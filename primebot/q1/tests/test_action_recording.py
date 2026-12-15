@@ -3,7 +3,7 @@ from pathlib import Path
 import sys
 from threading import Event, Thread
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 Q1 = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(Q1.parents[1]))
@@ -11,6 +11,10 @@ sys.path.insert(0, str(Q1))
 
 from action_recording import ActionRecordingCard
 from common.vendor_runtime import DriverBundle
+
+
+END = {"resource_name": "demo-1", "task_type": 4, "is_playing": False,
+       "start_time_ms": 1200, "finish_time_ms": 3200, "finish_reason": 4}
 
 
 class Vendor:
@@ -33,7 +37,7 @@ class Vendor:
         if not any(entry["resource_key"] == key for entry in self.records):
             return {"accepted": False, "message": "动作已不存在"}
         self.writes.append(("play", key))
-        return {"accepted": True}
+        return {"accepted": True, "_playback_after_ms": 1000}
 
     def stop_playback(self, key):
         self.writes.append(("stop", key))
@@ -47,27 +51,100 @@ class RecordingCardTests(unittest.TestCase):
     def setUp(self):
         self.vendor = Vendor()
         self.card = ActionRecordingCard(0, robot=self.vendor)
+        self.card._notify = Mock()
         self.bundle = DriverBundle([self.card])
+        self.addCleanup(self.bundle.stop_all)
 
     def call(self, action, instance="test", **args):
         return self.bundle.dispatch("action_recording", {"action": action, "instance_id": instance, **args})
 
     def test_gear_detection_returns_current_options_without_selecting_first(self):
-        self.bundle.start_all()
         self.assertEqual(self.call("start")["state"], "ready")
         field = self.card.get_tool()["configSchema"]["properties"]["resource_key"]
         self.assertEqual(field["x-options-action"], "list_recordings")
         fresh = self.call(field["x-options-action"])
         options = fresh["options"]["resource_key"]
         self.assertEqual([item["const"] for item in options], ["demo-1"])
-        self.assertIn("友好问候", options[0]["title"])
+        self.assertEqual(options[0]["title"], "demo-1")
         self.assertEqual(self.card.get_tool()["configSchema"]["properties"]["resource_key"]["oneOf"], options)
         self.assertFalse(self.call("play_recording")["accepted"])
         self.vendor.records.clear()
         self.assertEqual(self.call("list_recordings")["count"], 0)
         self.assertEqual(self.call("stop")["state"], "idle")
-        self.bundle.stop_all()
         self.assertEqual(self.vendor.writes, [])
+
+    def test_start_warms_playback_only_without_selecting_or_authorizing_edits(self):
+        with patch("action_recording.Thread") as launch:
+            self.bundle.start_all()
+            launch.return_value.start.assert_called_once()
+            launch.call_args.kwargs["target"]()
+        props = self.card.get_tool()["inputSchema"]["properties"]
+        self.assertEqual(props["resource_key"]["enum"], ["", "demo-1"])
+        self.assertNotIn("enum", props["target_recording"])
+        self.assertFalse(self.call("play_recording")["accepted"])
+        self.assertEqual(self.vendor.writes, [])
+
+    def test_playback_choices_only_show_user_names_and_keep_edit_identity(self):
+        self.vendor.records = [{"resource_key": "问好", "name": "问好_1234_15.csv", "timestamp": 1234, "duration": 15}]
+        response = self.call("list_recordings")
+        choice = {"const": "问好", "title": "问好"}
+        self.assertEqual(response["options"]["resource_key"], [choice])
+        tool = self.card.get_tool()
+        self.assertEqual(tool["configSchema"]["properties"]["resource_key"]["oneOf"], [choice])
+        schema = tool["inputSchema"]
+        field = schema["properties"]["resource_key"]
+        self.assertEqual(field["enum"], ["", "问好"])
+        self.assertEqual(field["oneOf"][1], choice)
+        self.assertEqual(schema["properties"]["target_recording"]["enum"][1], "问好_1234_15.csv")
+        self.assertEqual(schema["x-completion"]["actions"], ["play_recording"])
+
+    def _observe(self, receipt, *samples, timeout=5):
+        done = Event()
+        self.card._notify.side_effect = lambda *args, **kwargs: done.set()
+        self.vendor.playback_info = Mock(side_effect=samples)
+        with patch("action_recording.PLAYBACK_POLL", 0.001), patch("action_recording.PLAYBACK_TIMEOUT", timeout):
+            self.bundle.action_response_sent(receipt["action_id"])
+            self.assertTrue(done.wait(1), "no playback completion")
+        self.assertEqual(self.vendor.playback_info.call_count, len(samples))
+        action_id, status, result, tool = self.card._notify.call_args.args
+        self.assertEqual((action_id, tool), (receipt["action_id"], "action_recording"))
+        return status, result
+
+    def test_matching_native_end_releases_session_and_same_key_replay_ignores_old_result(self):
+        first = self.call("play_recording", resource_key="demo-1")
+        self.assertNotIn("_playback_after_ms", first)
+        self.assertFalse(first["execution_confirmed"])
+        self.card._notify.assert_not_called()
+        self.assertFalse(self.call("confirm_session_ended")["accepted"])
+        running = dict(END, is_playing=True, finish_time_ms=0, finish_reason=0)
+        status, result = self._observe(first, None, dict(END, resource_name=""), dict(END, task_type=3),
+                                       dict(END, start_time_ms=500), dict(END, resource_name="other"),
+                                       running, dict(END, start_time_ms=1250), END)
+        self.assertEqual(status, "completed")
+        self.assertTrue(result["execution_confirmed"])
+        self.assertIsNone(self.call("info")["session"])
+        second = self.call("play_recording", resource_key="demo-1")
+        self.assertNotEqual(first["action_id"], second["action_id"])
+        self.bundle.action_response_sent(first["action_id"])
+        status, _ = self._observe(second, END, dict(END, start_time_ms=4200, finish_time_ms=6200))
+        self.assertEqual(status, "completed")
+        self.assertEqual(self.card._notify.call_count, 2)
+        self.assertEqual(self.call("info")["last_playback"]["finish_time_ms"], 6200)
+        self.vendor.records.append(dict(self.vendor.records[0], resource_key="other", name="other_1_2.csv"))
+        self.assertTrue(self.call("play_recording", resource_key="other")["accepted"])
+        self.assertEqual(self.vendor.writes, [("play", "demo-1")] * 2 + [("play", "other")])
+
+    def test_failure_is_not_success_and_timeout_never_automatically_unlocks(self):
+        receipt = self.call("play_recording", resource_key="demo-1")
+        status, result = self._observe(receipt, dict(END, finish_reason=3))
+        self.assertEqual(status, "error")
+        self.assertFalse(result["execution_confirmed"])
+        receipt = self.call("play_recording", resource_key="demo-1")
+        status, result = self._observe(receipt, timeout=0)
+        self.assertEqual((status, result["state"]), ("error", "unknown"))
+        self.assertFalse(self.call("play_recording", resource_key="demo-1")["accepted"])
+        self.assertTrue(self.call("info")["result_unknown"])
+        self.assertEqual(self.call("confirm_session_ended")["state"], "idle")
 
     def test_named_teaching_uses_the_name_from_start_only_after_save(self):
         self.vendor.rename_saved = Mock(return_value={"accepted": True, "catalog_confirmed": True})
@@ -117,12 +194,16 @@ class RecordingCardTests(unittest.TestCase):
         self.vendor.rename_recording = Mock(return_value={"accepted": True, "catalog_confirmed": True})
         self.vendor.delete_recording = Mock()
         self.call("list_recordings")
-        self.call("play_recording", resource_key="demo-1")
+        receipt = self.call("play_recording", resource_key="demo-1")
         args = {"target_recording": "友好问候", "recording_name": "新名字"}
         self.assertFalse(self.call("rename_recording", **args)["accepted"])
         self.assertFalse(self.call("delete_recording", target_recording="友好问候", confirm_delete=True)["accepted"])
         self.vendor.delete_recording.assert_not_called()
         self.call("stop_playback")
+        self.assertFalse(self.call("rename_recording", **args)["accepted"])
+        status, result = self._observe(receipt, dict(END, finish_reason=2))
+        self.assertEqual(status, "cancelled")
+        self.assertFalse(result["execution_confirmed"])
         self.assertEqual(self.call("rename_recording", **args)["state"], "renamed")
         self.vendor.rename_recording.assert_called_once_with(self.vendor.records[0], "新名字")
 

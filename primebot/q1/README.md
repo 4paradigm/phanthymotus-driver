@@ -156,15 +156,24 @@ the library before taking any further action if the result is `unknown`.
 
 ### Playback
 
-Open **action_recording** settings in the Core sidebar and click **检测** to
-refresh **回放动作** from this robot. Select a recording, save the settings and
-choose **play_recording** on the canvas. Use **stop_playback** to request a stop.
-**list_recordings** also returns the library through MCP. A fresh library can be empty.
+Choose **play_recording** and select the recording by its user-given name, such as
+`test1`. If the canvas still shows older choices, click **检测** in the sidebar
+settings, select **回放动作**, save and choose **使用卡片设置中的选择** on the canvas.
+Use **stop_playback** to request a stop. The edit and delete selectors retain full
+file names so that you can check the exact recording before changing it.
 
-A successful write means the manufacturer accepted the request. The card receives
-no completion event tied to an individual playback. After observing a natural end,
-use **confirm_session_ended** to clear the card's local session. This command sends
-nothing to the robot. Keep other motion cards idle during teaching and playback.
+The initial reply acknowledges the request. The driver polls the Q1's `GetTaskInfo`
+service for teaching playback (task type 4). It checks the resource key and the
+robot's start and finish timestamps, then releases the session automatically and
+reports the outcome to Core through ACP. A normal end has `finish_reason=4`.
+After that, you can play another recording immediately. **info** shows the last
+outcome in `last_playback`.
+
+Q1 returns a saved end result only once. Avoid querying the same playback task
+from another client while this card is tracking it. An idle reply, an elapsed
+file duration or a stop acknowledgement alone cannot release a playback. If the
+result stays unknown after the tracking timeout, check on site that motion has
+stopped before using **confirm_session_ended** for recovery.
 
 ## Locomotion
 

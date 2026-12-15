@@ -1,4 +1,5 @@
 """App-compatible upper-body teaching and playback on the Q1 vendor DDS domain."""
+import json
 import math
 import multiprocessing
 import os
@@ -11,6 +12,7 @@ from threading import Event, Lock
 SERVICE_PREFIX = "/aimdk_5Fmsgs/srv/"
 SOURCE = "motus_q1_action_recording"
 FRESH_SECONDS = 0.5
+PLAYBACK_QUERY_S = 0.3
 CUSTOM_MOTION = 3  # ResourceUpdate.RESOURCE_TYPE_CUSTOM_MOTION (not the playback enum)
 DEFAULT_KEY = "unnamed"
 VENDOR_STATES = {0: "unknown", 1: "success", 2: "failure", 3: "aborted", 4: "timeout",
@@ -109,7 +111,7 @@ class _Vendor:
         import rclpy
         from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy
         from aimdk_msgs.msg import McCommonState
-        from aimdk_msgs.srv import (DeleteResource, GetCustomMotionList, GetMcAction,
+        from aimdk_msgs.srv import (DeleteResource, GetCustomMotionList, GetMcAction, GetTaskInfo,
                                     PlayCustomMotion, RecordMotion, RenameResource)
         from nav_msgs.msg import Odometry
         from sensor_msgs.msg import Imu
@@ -118,7 +120,7 @@ class _Vendor:
         self.node = node
         self.clients = {srv.__name__: self.node.create_client(srv, SERVICE_PREFIX + srv.__name__)
                         for srv in (GetCustomMotionList, GetMcAction, PlayCustomMotion, RecordMotion,
-                                    RenameResource, DeleteResource)}
+                                    RenameResource, DeleteResource, GetTaskInfo)}
         self.native = None
         self.orientations = {}
         qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT,
@@ -176,6 +178,29 @@ class _Vendor:
             raise RuntimeError(response.header.message or "读取厂家动作库失败")
         return _catalog(response.motion_list, strict=strict, reserved=reserved)
 
+    def playback_info(self, deadline):
+        name = "GetTaskInfo"
+        req = self._request(name, deadline)
+        req.task_type.task_type = req.task_type.TASK_PLAY_CUS_MOTION
+        response = self._rpc(name, req, deadline)
+        if response.header.header.code != 0 or response.header.status.value != 1:
+            raise RuntimeError(response.header.message or "读取机身回放状态失败")
+        try:
+            info = json.loads(response.data)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("机身回放状态不是有效 JSON") from exc
+        # An idle Q1 omits task_type and finish_time_ms. Do not coerce strings,
+        # booleans or missing timestamps to valid task state.
+        if (not isinstance(info, dict) or type(info.get("is_playing")) is not bool
+                or not isinstance(info.get("resource_name"), str)
+                or "start_time_ms" not in info or "finish_reason" not in info
+                or any(type(info[field]) is not int or info[field] < 0
+                       for field in ("task_type", "start_time_ms", "finish_time_ms", "finish_reason", "duration")
+                       if field in info)
+                or info.get("task_type", req.task_type.task_type) != req.task_type.task_type):
+            raise ValueError("机身回放状态字段无效")
+        return info
+
     def ready(self, deadline):
         name = "GetMcAction"
         response = self._rpc(name, self._request(name, deadline), deadline)
@@ -186,8 +211,12 @@ class _Vendor:
     def execute(self, action, target, deadline, channel):
         if action == "list":
             return self.catalog(deadline)
+        if action == "playback_info":
+            return self.playback_info(deadline)
         if action in ("rename_saved", "rename", "delete"):
             return self._edit(action, target, deadline, channel)
+        if action not in ("record", "save", "play", "stop"):
+            raise ValueError("未知的示教操作")
         baseline = None
         if action == "record":
             # RecordMotion creates a temporary "unnamed" entry. Never overwrite
@@ -207,8 +236,19 @@ class _Vendor:
             req.record_area = req.RECORD_AREA_UPPER
             req.operation_type = req.RECORD_OP_START if action == "record" else req.RECORD_OP_STOP
         else:
-            if action == "play" and not any(m["resource_key"] == target for m in self.catalog(deadline)):
-                raise ValueError("所选动作不在当前机身的示教动作库中，请重新检测")
+            if action == "play":
+                if not any(m["resource_key"] == target for m in self.catalog(deadline)):
+                    raise ValueError("所选动作不在当前机身的示教动作库中，请重新检测")
+                # GetTaskInfo consumes the last finish result. Drain it before
+                # dispatch so a repeat of the same name cannot finish early.
+                prior = self.playback_info(min(deadline, time.monotonic() + PLAYBACK_QUERY_S))
+                if prior["is_playing"]:
+                    raise ValueError("机身仍有回放任务，未发送新动作")
+                if prior["resource_name"] or prior["start_time_ms"] or prior.get("finish_time_ms") or prior["finish_reason"]:
+                    if (not prior["resource_name"] or prior.get("task_type") != 4
+                            or not prior["finish_reason"] or prior.get("finish_time_ms", 0) <= prior["start_time_ms"]):
+                        raise ValueError("机身回放状态不明确，未发送新动作")
+                after_ms = max(prior["start_time_ms"], prior.get("finish_time_ms", 0))
             req.operation_type = req.START_PLAY if action == "play" else req.STOP_PLAY
             req.resource_type = 2  # CustomMotionInfo.RESOURCE_TYPE_TEACH
             # Q1's task engine looks up resource_name by CustomMotionInfo.resource_key.
@@ -217,6 +257,8 @@ class _Vendor:
             self.ready(deadline)
         response = self._write(name, req, target, deadline, channel)
         result = _result(response.header)
+        if action == "play":
+            result["_playback_after_ms"] = after_ms
         if baseline is not None and result["accepted"] is True:
             result["_baseline"] = baseline
         return result
@@ -362,7 +404,10 @@ class RecordingRobot:
             peer.close()
 
     def _call(self, action, target=None):
-        if not self._lock.acquire(blocking=False):
+        # A stop can wait through a short status read plus the IPC grace period.
+        if not self._lock.acquire(timeout=PLAYBACK_QUERY_S + 0.4 if action == "stop" else 0):
+            if action == "playback_info":
+                return None
             if action == "list":
                 raise RuntimeError("上一次厂家服务调用仍在处理中")
             return {"accepted": False, "message": "上一次厂家服务调用仍在处理中"}
@@ -373,7 +418,11 @@ class RecordingRobot:
             if action == "stop" and (self._play_key is None or self._play_key != target):
                 return {"accepted": False, "message": "没有由此卡片发起的对应回放"}
             self._connect()
-            budget = min(self.timeout, 2.0) if action in ("rename_saved", "rename", "delete") else self.timeout
+            budget = self.timeout
+            if action == "playback_info":
+                budget = min(budget, PLAYBACK_QUERY_S)
+            elif action in ("rename_saved", "rename", "delete"):
+                budget = min(budget, 2.0)
             deadline = time.monotonic() + budget
             self._channel.send((action, target, deadline))
             while not self._closed.is_set() and time.monotonic() < deadline + 0.3:
@@ -381,6 +430,8 @@ class RecordingRobot:
                     continue
                 kind, value = self._channel.recv()
                 if kind == "ready":
+                    if action == "playback_info":
+                        raise RuntimeError("回放查询不能派发控制请求")
                     if self._closed.is_set() or time.monotonic() >= deadline:
                         raise TimeoutError("操作已过期，未向机器人下发")
                     if action in ("play", "stop") and value != target:
@@ -390,6 +441,11 @@ class RecordingRobot:
                         self._play_key = target
                     self._channel.send("dispatch")
                 elif kind == "error":
+                    if action == "playback_info":
+                        return None  # A failed read leaves the worker available for stop.
+                    if action == "play" and not sent:
+                        # Keep DDS discovery alive if GetTaskInfo is not yet ready.
+                        return {"accepted": False, "message": value}
                     raise RuntimeError(value)
                 elif kind == "result":
                     if (action == "stop" and value["accepted"] is True
@@ -399,6 +455,8 @@ class RecordingRobot:
             raise TimeoutError("厂家服务连接中断或等待超时")
         except Exception as exc:
             self._disconnect()
+            if action == "playback_info":
+                return None
             if action == "list":
                 raise RuntimeError(str(exc)) from exc
             return {"accepted": None if sent else False, "message": str(exc)}
@@ -425,6 +483,9 @@ class RecordingRobot:
 
     def play_recording(self, key):
         return self._call("play", key)
+
+    def playback_info(self):
+        return self._call("playback_info")
 
     def stop_playback(self, key):
         return self._call("stop", key)

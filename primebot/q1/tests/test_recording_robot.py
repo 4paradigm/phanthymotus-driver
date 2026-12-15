@@ -1,3 +1,4 @@
+import json
 import sys
 import time
 import unittest
@@ -16,6 +17,11 @@ def resource(key, path, kind=2):
 
 def header(code=0, state=1):
     return NS(header=NS(code=code), status=NS(value=state, reason=0), message="response")
+
+
+IDLE = {"duration": 0, "is_playing": False, "resource_name": "", "finish_reason": 0, "start_time_ms": 0}
+FINISHED = dict(IDLE, task_type=4, resource_name="test1", duration=15, start_time_ms=100,
+                finish_time_ms=15100, finish_reason=4)
 
 
 class RecordingTransportTests(unittest.TestCase):
@@ -66,6 +72,7 @@ class RecordingTransportTests(unittest.TestCase):
         vendor._rpc = Mock()
         vendor.ready = Mock()
         vendor.catalog = Mock(return_value=_catalog([resource("key", "/robot/示教.csv")]))
+        vendor.playback_info = Mock(return_value=IDLE)
         channel = Mock()
         channel.poll.return_value = False
         deadline = time.monotonic() + 2
@@ -82,17 +89,87 @@ class RecordingTransportTests(unittest.TestCase):
     def test_play_and_stop_send_the_resource_key_even_for_timestamped_files(self):
         vendor = object.__new__(_Vendor)
         vendor.catalog = Mock(return_value=_catalog([resource("test1", "/motions/test1_1234_12.csv")]))
+        vendor.playback_info = Mock(return_value=FINISHED)
         vendor.ready = Mock()
         vendor._request = Mock(side_effect=lambda *_: NS(token=NS(), START_PLAY=1, STOP_PLAY=2))
         vendor._write = Mock(return_value=NS(header=header()))
         for action, op in (("play", 1), ("stop", 2)):
             with self.subTest(action=action):
-                vendor.execute(action, "test1", time.monotonic() + 2, Mock())
+                result = vendor.execute(action, "test1", time.monotonic() + 2, Mock())
+                if action == "play":
+                    self.assertEqual(result["_playback_after_ms"], FINISHED["finish_time_ms"])
+                else:
+                    self.assertNotIn("_playback_after_ms", result)
                 service, req, target = vendor._write.call_args.args[:3]
                 self.assertEqual((service, req.operation_type, req.resource_type), ("PlayCustomMotion", op, 2))
                 self.assertEqual((req.resource_name, target), ("test1", "test1"))
         vendor.catalog.assert_called_once()
+        vendor.playback_info.assert_called_once()
         vendor.ready.assert_called_once()
+
+    def test_playback_query_uses_task_four_and_never_writes(self):
+        vendor = object.__new__(_Vendor)
+        req = NS(task_type=NS(TASK_PLAY_CUS_MOTION=4))
+        vendor._request = Mock(return_value=req)
+        vendor._rpc = Mock(return_value=NS(header=header(), data=json.dumps(FINISHED)))
+        vendor._write = Mock()
+        deadline = time.monotonic() + 1
+        self.assertEqual(vendor.execute("playback_info", None, deadline, Mock()), FINISHED)
+        vendor._rpc.assert_called_once_with("GetTaskInfo", req, deadline)
+        self.assertEqual(req.task_type.task_type, 4)
+        with self.assertRaises(ValueError):
+            vendor.execute("unexpected", None, deadline, Mock())
+        vendor._write.assert_not_called()
+
+    def test_play_requires_valid_idle_or_previous_terminal_state(self):
+        vendor = object.__new__(_Vendor)
+        vendor.catalog = Mock(return_value=_catalog([resource("test1", "/motions/test1.csv")]))
+        req = NS(token=NS(), START_PLAY=1, task_type=NS(TASK_PLAY_CUS_MOTION=4))
+        vendor._request = Mock(return_value=req)
+        vendor._rpc = Mock()
+        vendor._write = Mock(return_value=NS(header=header()))
+        vendor.ready = Mock()
+        for data in ([], {}, dict(IDLE, task_type=3), dict(IDLE, is_playing=0),
+                     dict(IDLE, start_time_ms=False), dict(IDLE, finish_time_ms="123"),
+                     dict(IDLE, is_playing=True), dict(IDLE, resource_name="other")):
+            vendor._rpc.return_value = NS(header=header(), data=json.dumps(data))
+            with self.subTest(data=data), self.assertRaises(ValueError):
+                vendor.execute("play", "test1", time.monotonic() + 2, Mock())
+        vendor._rpc.return_value = NS(header=header(code=1), data=json.dumps(IDLE))
+        with self.assertRaises(RuntimeError):
+            vendor.execute("play", "test1", time.monotonic() + 2, Mock())
+        vendor._write.assert_not_called()
+        vendor._rpc.return_value = NS(header=header(), data=json.dumps(IDLE))
+        result = vendor.execute("play", "test1", time.monotonic() + 2, Mock())
+        self.assertEqual(result["_playback_after_ms"], 0)
+        vendor._write.assert_called_once()
+
+    def test_busy_or_failed_status_query_preserves_worker_and_stop_target(self):
+        robot = RecordingRobot(0)
+        robot._connect = Mock()
+        robot._play_key = "test1"
+        channel = robot._channel = Mock()
+        channel.recv.side_effect = [("error", "timeout"), ("result", FINISHED),
+                                    ("ready", "test1"), ("result", {"accepted": True})]
+        with robot._lock:
+            self.assertIsNone(robot.playback_info())
+        channel.send.assert_not_called()
+        before = time.monotonic()
+        self.assertIsNone(robot.playback_info())
+        self.assertLessEqual(channel.send.call_args.args[0][2], before + 0.4)
+        self.assertEqual(robot.playback_info(), FINISHED)
+        channel.close.assert_not_called()
+        self.assertTrue(robot.stop_playback("test1")["accepted"])
+
+    def test_unavailable_preflight_leaves_dds_discovery_running_without_dispatch(self):
+        robot = RecordingRobot(0)
+        robot._connect = Mock()
+        channel = robot._channel = Mock()
+        channel.recv.return_value = ("error", "GetTaskInfo 未就绪")
+        self.assertFalse(robot.play_recording("test1")["accepted"])
+        channel.close.assert_not_called()
+        self.assertEqual(channel.send.call_count, 1)
+        self.assertIsNone(robot._play_key)
 
     def test_stop_only_addresses_this_cards_dispatched_key(self):
         robot = RecordingRobot(0)
