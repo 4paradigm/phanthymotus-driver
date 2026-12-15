@@ -6,7 +6,6 @@ plugins:
   waist_control:
     enabled: true
     backend: simulation
-    mode: run
     supported_low_level_bench: false
   state:
     enabled: true

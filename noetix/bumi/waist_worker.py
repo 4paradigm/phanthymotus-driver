@@ -114,4 +114,11 @@ def main():
 
 
 if __name__ == "__main__":
+    # A new interpreter does not inherit the bundle's atomic log writer.
+    try:
+        from common import logsafe
+    except ImportError:
+        pass  # Standalone SDK test without the packaged common module.
+    else:
+        logsafe.install(check_fd=False)
     main()

@@ -21,7 +21,7 @@ def target_angle(mode, value):
     if mode == "reset":
         return 0.0
     if mode != "run":
-        raise ValueError("mode must be run or reset")
+        raise ValueError("action must be run or reset")
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError("angle_deg must be a number")
     angle = float(value)
@@ -39,8 +39,8 @@ class SimulatedWaistSession:
         if self.closed:
             raise RuntimeError("session is closed")
         self.angle = angle
-        return {"state": "completed", "angle_deg": angle,
-                "position_verified": True, "verification_source": "simulation",
+        return {"state": "simulated", "message": "仅模拟，未向机器人发送指令，未验证实际腰角。",
+                "angle_deg": angle, "position_verified": False, "verification_source": "simulation",
                 "hardware_command": False}
 
     def close(self):
@@ -122,8 +122,6 @@ class SDKWaistSession:
 class WaistControlPlugin:
     def __init__(self, plugin_config, namespace, executor, high_ctrl=None,
                  *, session_factory=None):
-        self._mode = plugin_config.get("mode", "run")
-        target_angle(self._mode, 0)
         self._backend = plugin_config.get("backend", "simulation")
         if self._backend not in ("simulation", "sdk"):
             raise ValueError("waist backend must be simulation or sdk")
@@ -151,26 +149,27 @@ class WaistControlPlugin:
             "name": CARD, "title": "Bumi 转腰控制", "type": "actuator",
             "multiInstance": False, "topic_in": [], "topic_out": [],
             "description": ("Bumi 转腰控制。输入腰部绝对角度 [-90,90] 度，右转为正。"
-                            "配置 run 后执行角度，reset 后执行回正并忽略角度。"
+                            "拖入画布后选择 action，run 执行输入角度，reset 回正并忽略角度。"
                             + ("当前为 SDK 台架模式，涉及全部 21 个关节，每次执行前须人工确认。"
-                               if sdk else "当前为模拟模式，不向机器人发送指令。")),
-            "configSchema": {"type": "object", "properties": {
-                "mode": {"type": "string", "enum": ["reset", "run"],
-                         "default": "run", "description": "reset 回正，run 执行输入角度"}}},
+                               if sdk else "当前仅模拟，不向机器人发送指令。")),
             "inputSchema": {
                 "type": "object", "required": ["action"],
                 "properties": {
-                    "action": {"type": "string", "enum": ["info", "start", "stop", "execute", "config"]},
+                    "action": {"type": "string", "enum": ["run", "reset", "info", "start", "stop"],
+                               "oneOf": [{"const": key, "title": key + " · " + label}
+                                         for key, label in (
+                                             ("run", "台架转腰" if sdk else "模拟转腰，不驱动真机"),
+                                             ("reset", "台架回正" if sdk else "模拟回正，不驱动真机"),
+                                             ("info", "状态"), ("start", "准备"), ("stop", "停止"))]},
                     "angle_deg": {"type": "number", "minimum": -90, "maximum": 90,
-                                  "default": 0, "description": "绝对腰角，右转为正，reset 时忽略"},
-                    "mode": {"type": "string", "enum": ["reset", "run"]},
+                                  "description": "绝对腰角 −90° 至 90°，右转为正"},
                 },
                 "x-action-params": {
-                    "info": {"params": [], "description": "查看后端、模式、当前动作和上次结果"},
+                    "info": {"params": [], "description": "查看后端、只读腰部反馈、当前动作和上次结果"},
                     "start": {"params": [], "description": "准备卡片，不执行动作"},
                     "stop": {"params": [], "description": "取消当前动作并释放控制"},
-                    "config": {"params": ["mode"], "description": "设置下一次执行的模式"},
-                    "execute": {"params": ["angle_deg"], "description": "执行转腰或回正"},
+                    "run": {"params": ["angle_deg"], "description": "按输入的绝对腰角执行"},
+                    "reset": {"params": [], "description": "忽略输入角度并回正到 0°"},
                 },
                 "x-is-dangerous": True, "x-resource": ["base", "joints"],
                 "x-hooks": {"on_interrupt_all": {"action": "stop"},
@@ -185,15 +184,47 @@ class WaistControlPlugin:
                           {"const": True, "title": "已人工确认本次台架动作"}],
                 "description": "每次执行前均需现场人员确认，回正也需确认。执行后请恢复为未确认。",
             }
-            schema["x-action-params"]["execute"]["params"].append("confirm")
-            schema["x-completion"] = {"actions": ["execute"], "timeout": 60}
+            for action in ("run", "reset"):
+                schema["x-action-params"][action]["params"].append("confirm")
+            schema["x-completion"] = {"actions": ["run", "reset"], "timeout": 60}
         return tool
 
     def start(self):
         with self._lock:
             if self._state == "idle":
                 self._state = "ready"
-        return self.dispatch("info", {})
+            return self._status()
+
+    def _status(self):
+        return {"state": self._state, "backend": self._backend,
+                "control_scope": "all_21_joints" if self._backend == "sdk" else "simulation",
+                "hardware_command": False, "last_result": self._last,
+                "active_action_id": self._action_id, "topic_in": [], "topic_out": []}
+
+    def _waist_feedback(self):
+        """Read only the existing HighController buffer. Never infer freshness or balance."""
+        data = {"position_verified": False, "standing_waist_supported": False}
+        if self._high is None:
+            return {**data, "available": False, "reason": "未连接高层控制器，无法读取实际腰角。"}
+        try:
+            mode = self._high.get_mode()
+            if type(mode) is int:
+                data["workmode"] = mode
+            states = list(self._high.get_joint_state())
+            if len(states) != 21 or {s.motor_id for s in states} != set(range(21)):
+                raise ValueError("incomplete joint IDs")
+            waist = next(s for s in states if s.motor_id == 20)
+            data["raw_error"] = int(waist.error)
+            if data["raw_error"] != 0:
+                return {**data, "available": False, "reason": "腰关节状态码非零，未采用角度读数。"}
+            raw = float(waist.pos)
+            if not math.isfinite(raw) or abs(raw) > 1.58:
+                raise ValueError("invalid waist feedback")
+            return {**data, "available": True, "raw_joint_rad": raw,
+                    "right_positive_deg": -math.degrees(raw), "timestamp_available": False,
+                    "message": "20 号腰关节缓存读数，时效和方向待核实。地面站立转腰未启用。"}
+        except Exception:
+            return {**data, "available": False, "reason": "无法读取有效的 21 关节反馈。"}
 
     def _release(self, session):
         # stop and the worker may both request shutdown. Keep ownership on
@@ -230,24 +261,21 @@ class WaistControlPlugin:
         if action == "stop":
             return self.stop()
         if action == "info":
+            feedback = self._waist_feedback()
             with self._lock:
-                return {"state": self._state, "mode": self._mode, "backend": self._backend,
-                        "control_scope": "all_21_joints" if self._backend == "sdk" else "simulation",
-                        "hardware_command": False, "last_result": self._last,
-                        "active_action_id": self._action_id,
-                        "topic_in": [], "topic_out": []}
-        if action == "config":
-            mode = args.get("mode")
-            target_angle(mode, 0)
-            with self._lock:
-                self._mode = mode
-            return {"state": "configured", "mode": mode, "hardware_command": False}
-        if action != "execute":
+                return {"waist_feedback": feedback, **self._status()}
+        if action in ("config", "execute"):
+            return {"state": "error", "error": "卡片已更新，请刷新并在画布的 action 中选择 run 或 reset。",
+                    "position_verified": False, "hardware_command": False}
+        if action not in ("run", "reset"):
             return None
+        if args.get("backend", self._backend) != self._backend:
+            return {"state": "error", "hardware_command": False, "position_verified": False,
+                    "backend": self._backend, "error": "请求的后端不可用。地面站立转腰未启用。"}
         if self._backend == "sdk":
             if args.get("confirm") is not True:
                 return {"state": "error", "hardware_command": False,
-                        "error": "SDK execute requires explicit human confirmation (confirm=true) for each action"}
+                        "error": "SDK motion requires explicit human confirmation (confirm=true) for each action"}
             if not self._bench_enabled:
                 return {"state": "error", "hardware_command": False,
                         "error": "SDK mode requires supported_low_level_bench=true and exclusive low-level control"}
@@ -259,8 +287,7 @@ class WaistControlPlugin:
             if self._backend == "sdk" and self._session is not None:
                 return {"state": "error", "control_released": False, "hardware_command": False,
                         "error": "Previous SDK session has not closed. Retry stop before executing."}
-            mode = self._mode
-            angle = target_angle(mode, args.get("angle_deg"))
+            angle = target_angle(action, args.get("angle_deg"))
             generation = self._generation
             self._busy = True
             self._state = "running"
@@ -284,7 +311,7 @@ class WaistControlPlugin:
                 self._action_id = action_id
                 try:
                     threading.Thread(target=self._run,
-                                     args=(mode, angle, generation, action_id, response_sent),
+                                     args=(action, angle, generation, action_id, response_sent),
                                      name=action_id, daemon=False).start()
                 except Exception as exc:
                     self._busy = False
@@ -292,15 +319,16 @@ class WaistControlPlugin:
                     self._state = "error"
                     return {"state": "error", "hardware_command": False, "error": str(exc)}
                 return {"state": "queued", "action_id": action_id, "backend": "sdk",
-                        "mode": mode, "requested_angle_deg": angle, "position_verified": False}
-        return self._run(mode, angle, generation, None)
+                        "action": action, "requested_angle_deg": angle, "position_verified": False}
+        return self._run(action, angle, generation, None)
 
-    def _run(self, mode, angle, generation, action_id, response_sent=None):
+    def _run(self, action, angle, generation, action_id, response_sent=None):
         # This worker alone owns the terminal event. Keep the slot through
         # sender shutdown so a racing stop cannot leave two live senders.
         try:
             result = self._move(angle, generation)
-            if result.get("state") not in ("completed", "cancelled", "error"):
+            success = "completed" if action_id else "simulated"
+            if result.get("state") not in (success, "cancelled", "error"):
                 raise RuntimeError("invalid waist worker terminal state")
         except Exception as exc:
             result = {"state": "error", "error": str(exc),
@@ -311,7 +339,7 @@ class WaistControlPlugin:
                 result.update(state="error", control_released=False, position_verified=False)
             elif generation != self._generation:
                 result = {"state": "cancelled", "hardware_command": None, "position_verified": False}
-            result = {**result, "mode": mode, "requested_angle_deg": angle, "backend": self._backend}
+            result = {**result, "action": action, "requested_angle_deg": angle, "backend": self._backend}
             if action_id:
                 result["action_id"] = action_id
             if generation == self._generation or release_failed:
@@ -344,7 +372,7 @@ class WaistControlPlugin:
         keep_open = False
         try:
             result = session.move(angle)
-            keep_open = self._backend == "simulation" and result.get("state") == "completed"
+            keep_open = self._backend == "simulation" and result.get("state") == "simulated"
             return result
         finally:
             if not keep_open:
@@ -353,11 +381,11 @@ class WaistControlPlugin:
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Local simulated Bumi waist card")
-    parser.add_argument("--mode", choices=["run", "reset"], default="run")
+    parser.add_argument("--action", "--mode", choices=["run", "reset"], default="run")
     parser.add_argument("--angle-deg", type=float, default=0)
     options = parser.parse_args()
-    card = WaistControlPlugin({"mode": options.mode}, "local", None)
+    card = WaistControlPlugin({}, "local", None)
     try:
-        print(json.dumps(card.dispatch("execute", {"angle_deg": options.angle_deg}), ensure_ascii=False))
+        print(json.dumps(card.dispatch(options.action, {"angle_deg": options.angle_deg}), ensure_ascii=False))
     finally:
         card.stop()

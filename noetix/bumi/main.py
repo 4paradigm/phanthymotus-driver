@@ -375,7 +375,7 @@ def make_handler():
                     # Per-request, never taken from MCP arguments. An info or
                     # stop response cannot open another call's admission gate.
                     gate = (threading.Event() if name == "waist_control"
-                            and args.get("action") == "execute" else None)
+                            and args.get("action") in ("run", "reset") else None)
                     try:
                         if gate is None:
                             result = _bundle.dispatch(name, args)
