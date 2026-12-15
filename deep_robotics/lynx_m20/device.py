@@ -6,8 +6,12 @@ from __future__ import annotations
 import json
 import threading
 import time
+from contextlib import nullcontext as _nullcontext
 
-from basic_server import BasicServerClient
+import loco_servo_spec
+from loco_servo_plugin import M20LocoServoPlugin
+
+from basic_server import BasicServerClient, response_accepted
 from common.vendor_runtime import action_schema, jsonable, tool
 
 
@@ -37,6 +41,10 @@ class M20Nodes:
         self.nav_cmd_pub = self.robot.create_publisher(NavCmd, topics.get("nav_cmd", "/NAV_CMD"), 10)
         self.charge_pub = self.robot.create_publisher(StdMsgInt32, topics.get("charge", "/CHARGE"), 10)
         self.lock = threading.Lock()
+        # 底盘仲裁锁：显式 motion / navigation 的「检查占用 + 抢占 + 下发」与
+        # loco_servo 的「检查占用 + 置 running」必须互斥。拿锁顺序固定为
+        # chassis_lock -> 各自插件锁，两边都按这个顺序取，不会绕成环。
+        self.chassis_lock = threading.RLock()
         self._event_lock = threading.Lock()
         self._header_lock = threading.Lock()
         self.values = {}
@@ -46,6 +54,11 @@ class M20Nodes:
         self._motion_condition = threading.Condition(threading.Lock())
         self._motion_command = None
         self._motion_shutdown = False
+        # 导航占用底盘的租约：导航是 1003/2101 的一次性请求，没有可靠的完成回执，
+        # 所以按「最后一次导航指令 + 租约时长」判定占用，过期自动失效，避免把
+        # 底盘永久锁死。loco_servo 用它在导航期间拒绝启动。
+        self.navigation_lease_seconds = float(config.get("navigation_lease_seconds", 600.0))
+        self._navigation_at = None
         self.motion_event_topic = f"/{namespace}/lynx_m20/motion_events"
         self.motion_event_pub = self.core.create_publisher(String, self.motion_event_topic, 50)
         self._motion_event_seq = 0
@@ -170,12 +183,57 @@ class M20Nodes:
             "duration": duration, "auto_stop": duration > 0,
         }
 
+    def open_servo_stream(self, command: int, values: dict) -> dict:
+        """loco_servo 专用的同步流接口：在既有 20 Hz 原生流里更新目标值。
+
+        为什么不直接发裸帧、也不复用 ``set_native_velocity``：前者绕过了
+        ``native_velocity_command`` 的跟踪，``stop_velocity()`` 会回落到 Cmd=25，
+        零帧停不住 Cmd=21；后者每次调用都会先发三帧零帧再重启流，20 Hz 下机器人
+        会一顿一顿地走。这里只更新在飞流的 ``values`` 并续上 ``last_send``，节奏
+        交给 ``_motion_stream_loop``，停止由 ``stop_velocity()`` 用同一路 Cmd 发三帧零。
+        """
+        self.native_velocity_command = int(command)
+        with self._motion_condition:
+            existing = self._motion_command
+            if existing is not None and existing.get("owner") == "loco_servo":
+                existing["values"] = dict(values)
+                existing["last_send"] = time.monotonic()
+                return {"state": "streaming", "command": existing["command"]}
+        motion = {"action": "servo_velocity", "transport": "native",
+                  "x": values.get("X", 0.0), "y": values.get("Y", 0.0), "yaw": values.get("Yaw", 0.0)}
+        self._start_motion_stream("native", int(command), dict(values), 0, motion)
+        with self._motion_condition:
+            if self._motion_command is not None:
+                self._motion_command["owner"] = "loco_servo"
+        return {"state": "streaming", "command": int(command)}
+
+    def close_servo_stream(self, reason: str = "loco_servo_silence") -> bool:
+        """停掉 servo 流并发 Cmd=21 零帧。没有在飞的 servo 流时返回 False。"""
+        with self._motion_condition:
+            command = self._motion_command
+            if command is None or command.get("owner") != "loco_servo":
+                return False
+        self.stop_velocity(reason=reason)
+        return True
+
+    def mark_navigation(self, active: bool = True) -> None:
+        """记录导航占用底盘的起始时间（导航不走 ``_motion_command``）。"""
+        with self._motion_condition:
+            self._navigation_at = time.monotonic() if active else None
+
+    def navigation_active(self) -> bool:
+        """导航租约是否仍在有效期内。"""
+        with self._motion_condition:
+            started = self._navigation_at
+        if started is None:
+            return False
+        return (time.monotonic() - started) < self.navigation_lease_seconds
+
     def _publish_nav_cmd(self, velocity):
         from drdds.msg import NavCmd
         msg = NavCmd(); self._header(msg)
         msg.data.x_vel, msg.data.y_vel, msg.data.yaw_vel = velocity
         self.nav_cmd_pub.publish(msg)
-
     @staticmethod
     def _native_zero():
         return {key: 0.0 for key in ("X", "Y", "Z", "Roll", "Pitch", "Yaw")}
@@ -411,7 +469,22 @@ class M20MotionPlugin:
     }))
     def start(self): pass
     def stop(self): self.nodes.stop_velocity()
+    def _chassis(self):
+        """底盘仲裁锁；测试替身没有这把锁时退化成空上下文。"""
+        return getattr(self.nodes, "chassis_lock", None) or _nullcontext()
+
     def dispatch(self, action, args):
+        servo = getattr(self.nodes, "loco_servo", None)
+        if servo is None or action not in self.ACTIONS:
+            return self._dispatch_guarded(action, args)
+        # 抢占与下发要原子：只在暂停之后、下发之前松开仲裁的话，loco_servo 可能
+        # 在这中间 start 成功，随后我们这条显式指令和它同时写底盘。
+        with self._chassis():
+            # 显式指令（人/LLM）优先于运行中的策略流：先让 loco_servo 停流。
+            servo.pause_for_explicit_command(reason=f"motion.{action}")
+            return self._dispatch_guarded(action, args)
+
+    def _dispatch_guarded(self, action, args):
         try:
             return self._dispatch(action, args)
         except Exception as exc:
@@ -537,17 +610,60 @@ class M20ProNavigationPlugin:
             {"x": {"type": "number"}, "y": {"type": "number"}, "z": {"type": "number"}, "yaw": {"type": "number"}, "point_type": {"type": "integer"}, "gait": {"type": "string", "enum": ["agile_flat", "agile_stairs"]}, "speed": {"type": "integer", "minimum": 0, "maximum": 2}, "reverse": {"type": "boolean"}, "avoid_obstacles": {"type": "boolean"}, "autonomous": {"type": "boolean"}},
         ))
     def start(self): pass
-    def stop(self): pass
+    def stop(self): self.nodes.mark_navigation(False)
+    def _pause_servo(self, reason):
+        """显式导航指令优先：先停掉策略速度流，避免两路同时写底盘。"""
+        servo = getattr(self.nodes, "loco_servo", None)
+        if servo is not None:
+            try:
+                servo.pause_for_explicit_command(reason=reason)
+            except Exception:
+                pass
+    def _chassis(self):
+        """底盘仲裁锁；测试替身没有这把锁时退化成空上下文。"""
+        return getattr(self.nodes, "chassis_lock", None) or _nullcontext()
+
     def dispatch(self, action, args):
-        if action == "cancel": return self.nodes.native.request(1004, 1)
-        if action == "status": return self.nodes.native.request(1007, 1)
-        if action == "localize": return self.nodes.native.request(2101, 1, {"PosX": args["x"], "PosY": args["y"], "PosZ": args.get("z", 0), "Yaw": args["yaw"]})
-        items = {"Value": 0, "MapID": 0, "PosX": args["x"], "PosY": args["y"], "PosZ": args.get("z", 0), "AngleYaw": args["yaw"], "PointInfo": args.get("point_type", 1), "Gait": GAITS[args.get("gait", "agile_flat")], "Speed": args.get("speed", 0), "Manner": int(bool(args.get("reverse", False))), "ObsMode": 0 if args.get("avoid_obstacles", True) else 1, "NavMode": int(bool(args.get("autonomous", True)))}
-        return self.nodes.native.request(1003, 1, items)
+        # 显式导航指令与 loco_servo 的启动互斥：先抢底盘再停流再下发，
+        # 否则 servo 可能在「我们检查完」与「我们下发」之间插进来。
+        with self._chassis():
+            if action == "cancel":
+                self._pause_servo("navigation cancel")
+                # 先发请求、再放租约：取消被拒绝时导航可能还在跑，这时松手会让
+                # loco_servo 立刻抢到底盘，和仍在执行的导航打架。
+                result = self.nodes.native.request(1004, 1)
+                if response_accepted(result):
+                    self.nodes.mark_navigation(False)
+                return result
+            if action == "status":
+                # 查询本身不占用底盘，只在已有导航租约时续租。
+                if self.nodes.navigation_active():
+                    self.nodes.mark_navigation(True)
+                return self.nodes.native.request(1007, 1)
+            if action == "localize":
+                self._pause_servo("navigation localize")
+                result = self.nodes.native.request(2101, 1, {"PosX": args["x"], "PosY": args["y"], "PosZ": args.get("z", 0), "Yaw": args["yaw"]})
+            else:
+                items = {"Value": 0, "MapID": 0, "PosX": args["x"], "PosY": args["y"], "PosZ": args.get("z", 0), "AngleYaw": args["yaw"], "PointInfo": args.get("point_type", 1), "Gait": GAITS[args.get("gait", "agile_flat")], "Speed": args.get("speed", 0), "Manner": int(bool(args.get("reverse", False))), "ObsMode": 0 if args.get("avoid_obstacles", True) else 1, "NavMode": int(bool(args.get("autonomous", True)))}
+                self._pause_servo("navigation goal")
+                result = self.nodes.native.request(1003, 1, items)
+            # 只在设备答「接受」之后才记租约：抛错说明导航没起来，回执带非零错误
+            # 说明设备拒了这个请求，两种都不该占住底盘。
+            if response_accepted(result):
+                self.nodes.mark_navigation(True)
+            return result
 
 
 def build_plugins(config, namespace, ros2):
     nodes = M20Nodes(config, namespace, ros2)
     plugins = [M20StatePlugin(nodes), M20MotionPlugin(nodes), M20MotionEventsPlugin(nodes), M20ChargePlugin(nodes), M20DevicePlugin(nodes)]
+    cards_cfg = config.get("plugins", {})
+    if cards_cfg.get("loco_servo", {}).get("enabled", False):
+        servo = M20LocoServoPlugin(nodes, ros2=ros2)
+        nodes.loco_servo = servo  # motion/navigation 用它做显式指令仲裁
+        plugins.append(servo)
+        print("[bundle] M20LocoServoPlugin loaded", flush=True)
+    else:
+        print("[bundle] M20LocoServoPlugin skipped: disabled in config", flush=True)
     if nodes.is_pro: plugins.append(M20ProNavigationPlugin(nodes))
     return plugins
