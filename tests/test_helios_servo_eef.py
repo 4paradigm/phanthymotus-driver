@@ -11,7 +11,10 @@ from unittest.mock import Mock
 import pytest
 
 from rokae.helios.inex_sdk_worker import serve
-from rokae.helios.servo_eef import CARTESIAN, JOINT, PLAN, HeliosServoEef, planner_snapshot, read_pose
+from rokae.helios.servo_eef import (
+    CARTESIAN, ESTOP, JOINT, PLAN, SERVO_L_MODE, SYSTEM, HeadFeedback, HeliosServoEef,
+    ServoSession, planner_snapshot, read_pose,
+)
 
 
 WIRE = SimpleNamespace(FMT_MOTION_REP="<IIIII", FMT_WP_LOAD_REP="<II", FMT_PART="<I",
@@ -44,6 +47,67 @@ def test_servol_wire_has_selected_arm_and_vendor_quaternion_order():
     assert values[23:] == (*POSE[:3], 0.8, 0.0, 0.0, 0.6, 0.02, 0.0, 0.0)
     assert "unsupported" in replies[1]["error"]
     assert "expired" in replies[-1]["error"]
+
+
+@pytest.fixture
+def headless_plan():
+    plan = {key: {"planner_state": 0, "plan_mode": 0, "last_fault": 0}
+            for key in ("body", "left_arm", "right_arm")}
+    plan["global_active"] = 0
+    now = time.monotonic()
+    messages = {PLAN: (now, plan), ESTOP: (now, {"estop_active": 0}),
+                SYSTEM: (now, {"state": 1, "powered_mask": 3, "cart_ref_frame_right": 0,
+                               "robot_mode": 2, "profile": 1})}
+    session = SimpleNamespace(messages=messages, part=2, side="right", group="right_arm",
+                              head_feedback=HeadFeedback())
+    for i in (2, 1, 0):
+        messages[JOINT] = (now - i * 0.02, {"pos": {"head": [0.1, 0.0]}, "vel": {"head": [0, 0]}})
+        session.head_feedback.observe(messages)
+    return session
+
+
+def test_without_head_planner_requires_fresh_stationary_joints(headless_plan):
+    session = headless_plan
+    ServoSession.check(session, streaming=False)
+    session.messages[PLAN][1]["right_arm"]["plan_mode"] = SERVO_L_MODE
+    ServoSession.check(session, streaming=True)
+    session.messages[JOINT] = (time.monotonic(), {"pos": {"head": [0.1, 0]}, "vel": {"head": [0, 1]}})
+    with pytest.raises(RuntimeError, match="head velocity"):
+        ServoSession.check(session, streaming=True)
+
+
+@pytest.mark.parametrize("fault", ["global", "arm", "body", "missing", "nan", "replay", "lost", "busy",
+                                   "stale", "drift", "alias"])
+def test_no_implicit_idle_when_head_is_missing(headless_plan, fault):
+    session = headless_plan
+    plan = session.messages[PLAN][1]
+    _, joints = session.messages[JOINT]
+    if fault == "global":
+        plan["global_active"] = 1
+    elif fault == "arm":
+        plan["left_arm"]["planner_state"] = 1
+    elif fault == "body":
+        del plan["body"]
+    elif fault == "missing":
+        del joints["vel"]
+    elif fault == "nan":
+        joints["vel"]["head"][1] = float("nan")
+    elif fault == "drift":
+        joints["pos"]["head"][1] = 0.5
+    elif fault == "replay":
+        session.head_feedback = HeadFeedback()
+    elif fault == "lost":
+        plan["head"] = {"planner_state": 0}
+        ServoSession.check(session, streaming=False)
+        del plan["head"]
+    elif fault == "busy":
+        plan["head"] = {"planner_state": 1}
+    elif fault == "alias":
+        plan["neck"] = {"planner_state": 1}
+    session.messages[JOINT] = (time.monotonic() - (1 if fault == "stale" else 0), joints)
+    for _ in range(3):
+        with pytest.raises(RuntimeError):
+            ServoSession.check(session, streaming=False)
 
 
 def test_planner_diagnostics_distinguish_missing_from_busy():

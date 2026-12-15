@@ -94,6 +94,68 @@ def planner_snapshot(plan):
     return snapshot
 
 
+class HeadFeedback:
+    """Track distinct joint samples for controllers without a separate head planner."""
+
+    def __init__(self):
+        self.seen_planner = False
+        self.last = None
+        self.anchor = None
+        self.count = 0
+        self.reason = "waiting for head joint feedback"
+
+    def observe(self, messages):
+        plan = messages[PLAN][1]
+        if "head" in plan:
+            self.seen_planner = True
+            self.reason = None
+            return
+        if self.seen_planner:
+            self.reason = "head planner disappeared"
+            return
+        if any(isinstance(value, dict) and "planner_state" in value
+               for key, value in plan.items() if key not in PLANNER_GROUPS):
+            self.reason = "unrecognized planner group"
+            self.count = 0
+            return
+        stamp, joints = messages[JOINT]
+        if stamp == self.last:
+            return
+        if self.last is not None and not 0 < stamp - self.last <= FEEDBACK_TIMEOUT_S:
+            self.count = 0
+        self.last = stamp
+        axes = []
+        for name in ("pos", "vel"):
+            groups = joints.get(name)
+            values = groups.get("head") if isinstance(groups, dict) else None
+            if (not isinstance(values, list) or len(values) != 2
+                    or not all(type(v) in (int, float) and math.isfinite(v) for v in values)):
+                self.reason = f"missing or invalid joint/state {name}.head"
+                self.count = 0
+                return
+            axes.append(values)
+        position, velocity = axes
+        limit = math.radians(STATIONARY_SPEED_DEG_S)
+        if max(map(abs, velocity)) > limit:
+            self.reason = "head velocity exceeds stationary limit"
+            self.count = 0
+            return
+        if not self.count:
+            self.anchor = tuple(position)
+        if max(abs(a - b) for a, b in zip(position, self.anchor)) > limit * FEEDBACK_TIMEOUT_S:
+            self.reason = "head position changed"
+            self.count = 0
+            return
+        self.count += 1
+        self.reason = None if self.count >= 3 else "waiting for three stationary head samples"
+
+    def require_stationary(self, now):
+        if self.seen_planner or self.reason:
+            raise RuntimeError(self.reason or "head planner disappeared")
+        if self.last is None or not 0 <= now - self.last <= FEEDBACK_TIMEOUT_S:
+            raise RuntimeError("head joint feedback is stale")
+
+
 class ServoSession(InexSession):
     topics = (*InexSession.topics, CARTESIAN)
     lease_name = "Motus Helios Servo EEF"
@@ -115,6 +177,9 @@ class ServoSession(InexSession):
             return None
         if any(time.monotonic() - self.messages[topic][0] > FEEDBACK_TIMEOUT_S for topic in self.topics):
             raise RuntimeError("iNex ServoL feedback is stale")
+        if not hasattr(self, "head_feedback"):
+            self.head_feedback = HeadFeedback()
+        self.head_feedback.observe(self.messages)
         system = self.messages[SYSTEM][1]
         if system.get(f"cart_ref_frame_{self.side}") != 0:
             raise RuntimeError("select the whole-body base Cartesian frame in iNex")
@@ -131,8 +196,12 @@ class ServoSession(InexSession):
             raise RuntimeError("select the whole-body base Cartesian frame in iNex")
         if system.get("robot_mode") not in (self.part - 1, 2, 3):
             raise RuntimeError("selected arm is outside the active iNex robot mode")
+        phase = "streaming" if streaming else "preflight"
+        self.head_feedback.observe(self.messages)
         for group, planner in planner_snapshot(plan).items():
-            phase = "streaming" if streaming else "preflight"
+            if group == "head" and group not in plan:
+                self.head_feedback.require_stationary(time.monotonic())
+                continue
             if type(planner) is not int:
                 raise RuntimeError(f"iNex {phase}: {group} invalid planner_state={planner!r}")
             state = plan[group]
@@ -142,7 +211,8 @@ class ServoSession(InexSession):
                     raise RuntimeError("iNex ServoL planner is inactive, braking or faulted")
             elif planner not in (0, 3):
                 raise RuntimeError(f"iNex {phase}: {group} planner_state={planner}, expected 0 or 3")
-        if not streaming and (system.get("profile") != 1 or plan.get("global_active") != 0
+        if not streaming and (system.get("profile") != 1 or type(plan.get("global_active")) is not int
+                              or plan["global_active"] != 0
                               or plan[self.group].get("plan_mode") == SERVO_L_MODE):
             raise RuntimeError("select idle joint-position mode in iNex before starting ServoL")
 
@@ -388,7 +458,10 @@ class HeliosServoEef:
         received = min(session.messages[t][0] for t in (JOINT, CARTESIAN))
         if PLAN in session.messages:
             plan_time, plan = session.messages[PLAN]
-            self._report(planner_states=planner_snapshot(plan),
+            head = getattr(session, "head_feedback", None)
+            self._report(planner_states=planner_snapshot(plan), global_active=plan.get("global_active"),
+                         head_check="planner" if "head" in plan else "joint/state",
+                         head_reason=head.reason if head else "unavailable",
                          planner_stamp_ms=int((time.time() - (time.monotonic() - plan_time)) * 1000))
         stamp_ms = int((time.time() - (time.monotonic() - received)) * 1000)
         self.publisher.publish(String(data=json.dumps({
