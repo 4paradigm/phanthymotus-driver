@@ -137,13 +137,11 @@ def test_public_contract_and_phone_qr(tmp_path):
     spec, resource = bundle.get_all_tools()
     assert resource["name"] == "model"
     assert [out["format"] for out in spec["topic_out"]] == ["sensor/skeleton", "data/json"]
-    board_spec = spec["configSchema"]["properties"]["board"]
-    assert board_spec["format"] == "qr"
-    assert board_spec["x-qr-options"][0]["url"] == geo.BOARD_URL
+    assert "configSchema" not in spec
     assert "x-workbench" not in spec["inputSchema"]
     props = spec["inputSchema"]["properties"]
     assert spec["title"] == "Dual-arm world calibration"
-    assert board_spec["title"] == "Calibration board"
+    assert {"const": "calibration_board", "title": "Calibration board"} in props["action"]["oneOf"]
     for field in ("action", "view", "side", "source", "target"):
         options = props[field]["oneOf"]
         assert [o["const"] for o in options] == props[field]["enum"]
@@ -155,6 +153,27 @@ def test_public_contract_and_phone_qr(tmp_path):
         subscribe.assert_called_once()
         assert bundle.dispatch(card.name, {"action": "stop"})["state"] == "idle"
     assert "move" not in spec["inputSchema"]["properties"]["action"]["enum"]
+
+
+def test_calibration_board_stream_and_return_to_skeleton(tmp_path):
+    card = WorldCard(config(tmp_path), "bench", None)
+    bundle = DriverBundle([card])
+    with pytest.raises(ValueError, match="Start"):
+        card.dispatch("calibration_board", {})
+    card.resources = ExitStack()
+    detail = {"action": "info", "instance_id": "dual-card"}
+    assert bundle.dispatch(card.name, detail)["topic_out"] == card.outputs
+    for action in ("read", "begin", "stop"):
+        result = bundle.dispatch(card.name, {"action": "calibration_board"})
+        assert result["topic_out"] == [{"topic": "/bench/piper/world/board", "format": "image/jpeg"}]
+        jpeg = np.frombuffer(card.streams.board_jpeg, np.uint8)
+        image = cv2.imdecode(jpeg, cv2.IMREAD_GRAYSCALE)
+        assert cv2.QRCodeDetector().detectAndDecode(image)[0] == geo.BOARD_URL
+        assert bundle.dispatch(card.name, {"action": "info"})["topic_out"] == card.outputs
+        assert bundle.dispatch(card.name, detail)["topic_out"] == [card.board_output, *card.outputs]
+        bundle.dispatch(card.name, {"action": action, "width_mm": WIDTH})
+        assert bundle.dispatch(card.name, detail)["topic_out"] == card.outputs
+        assert card.streams.board_jpeg is None
 
 
 def test_shared_urdf_and_numeric_monitor(tmp_path):

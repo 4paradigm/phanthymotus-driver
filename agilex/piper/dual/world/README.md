@@ -28,15 +28,18 @@ ending in `down`. The saved calibration stays in the host data directory.
 
 ## Canvas and monitor
 
-Add **Dual-arm world calibration** from **PiPER Dual-Arm System**. Before starting the project, open its settings
-gear and scan **Calibration board**. The QR opens the public
+Add **Dual-arm world calibration** from **PiPER Dual-Arm System** and start
+the project with both Joints streams and the three color cameras. Select
+**Calibration board** (`calibration_board`), click **执行**, then click
+**查看数据流**. Scan the QR code with your phone. It opens the public
 [OpenCV pattern](https://cdn.jsdelivr.net/gh/opencv/opencv@4.11.0/doc/pattern.png)
 over the phone's internet connection. Show the entire checkerboard and
 white margins. Lock orientation and scale, keep the screen awake, and measure
 all ten squares along the long edge in mm, excluding the margins.
 
-Start the two Joints streams, three color streams and calibration card.
-**查看数据流** opens the combined skeleton. The monitor lists two topics.
+Close the QR view. Run **Get status** or **New calibration** and click
+**查看数据流** again for the combined skeleton. The QR stream does not
+interrupt sampling or either of the two permanent monitor outputs.
 
 | Topic suffix | Display |
 | --- | --- |

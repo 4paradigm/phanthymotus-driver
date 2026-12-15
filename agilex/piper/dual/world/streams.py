@@ -10,7 +10,7 @@ import numpy as np
 
 from agilex.piper.monitor import JOINT_NAMES, MAX_FEEDBACK_AGE
 
-from .geometry import ARMS, VIEWS
+from .geometry import ARMS, BOARD_URL, VIEWS
 
 
 class Streams:
@@ -22,8 +22,18 @@ class Streams:
         self.lock = Lock()
         self.joints = {s: deque(maxlen=32) for s in ARMS}
         self.images = {}
+        self.board_jpeg = None
 
-    def subscribe(self, ros, namespace, outputs, frame, collect):
+    def show_board(self):
+        qr = cv2.QRCodeEncoder_create().encode(BOARD_URL)
+        qr = cv2.copyMakeBorder(qr, 4, 4, 4, 4, cv2.BORDER_CONSTANT, value=255)
+        pixels = cv2.resize(qr, None, fx=12, fy=12, interpolation=cv2.INTER_NEAREST)
+        ok, data = cv2.imencode(".jpg", pixels, [cv2.IMWRITE_JPEG_QUALITY, 98])
+        if not ok:
+            raise ValueError("Could not encode the calibration board QR code.")
+        self.board_jpeg = data.tobytes()
+
+    def subscribe(self, ros, namespace, outputs, board_topic, frame, collect):
         from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
         from rclpy.node import Node
         from rclpy.qos import qos_profile_sensor_data
@@ -50,6 +60,17 @@ class Streams:
             publishers = [
                 node.create_publisher(String, out["topic"], qos_profile_sensor_data) for out in outputs
             ]
+            board = node.create_publisher(CompressedImage, board_topic, qos_profile_sensor_data)
+
+            def publish_board():
+                jpeg = self.board_jpeg
+                if jpeg is None:
+                    return
+                msg = CompressedImage()
+                msg.header.stamp = node.get_clock().now().to_msg()
+                msg.format = "jpeg"
+                msg.data = jpeg
+                board.publish(msg)
 
             def publish():
                 for pub, data in zip(publishers, frame()):
@@ -57,6 +78,7 @@ class Streams:
                         pub.publish(String(data=json.dumps(data, ensure_ascii=False, allow_nan=False)))
 
             node.create_timer(0.1, publish, callback_group=MutuallyExclusiveCallbackGroup())
+            node.create_timer(1.0, publish_board)
             node.create_timer(0.4, collect, callback_group=MutuallyExclusiveCallbackGroup())
             ros.executor_core.add_node(node)
             stack.callback(ros.executor_core.remove_node, node)

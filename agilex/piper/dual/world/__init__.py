@@ -43,6 +43,7 @@ class WorldCard:
             {"topic": prefix + "/joints", "format": "sensor/skeleton"},
             {"topic": prefix + "/poses", "format": "data/json"},
         ]
+        self.board_output = {"topic": prefix + "/board", "format": "image/jpeg"}
         self.lock = RLock()
         self.resources = self.session = self.collecting = None
         self.path = Path(config["data_dir"]) / "dual_world.json"
@@ -58,6 +59,7 @@ class WorldCard:
     def get_tools(self):
         actions = {
             "read": ([], "Read both arms' joint angles, link 6 poses and sample counts."),
+            "calibration_board": ([], "Open the data stream and scan the QR code for the checkerboard."),
             "begin": (["width_mm"], "Start a new draft with the measured width of ten squares in mm."),
             "collect_lens": (["view"], "Move the board and hold it still at 12 or more angles per camera."),
             "fit": (["view"], "Estimate intrinsics for the selected camera."),
@@ -102,6 +104,7 @@ class WorldCard:
         )
         labels = {
             "read": "Get status",
+            "calibration_board": "Calibration board",
             "begin": "New calibration",
             "collect_lens": "Collect camera samples",
             "fit": "Calibrate camera",
@@ -124,26 +127,12 @@ class WorldCard:
             self.name,
             "actuator",
             "Calibrate a shared world frame for two PiPER arms using the front and wrist cameras. "
-            "Scan the checkerboard QR code in card settings. Monitor both arms in one 3D view "
+            "Run Calibration board and open the data stream to scan the QR code. Monitor both arms in one 3D view "
             "and read live poses and joint angles. No motion commands.",
             schema,
             topic_out=self.outputs,
         )
         card["title"] = "Dual-arm world calibration"
-        card["configSchema"] = {
-            "type": "object",
-            "properties": {
-                "board": {
-                    "type": "string",
-                    "format": "qr",
-                    "scope": "instance",
-                    "title": "Calibration board",
-                    "description": "Scan with your phone. Keep the white border visible, lock the orientation "
-                    "and zoom, then measure the width of ten squares in mm.",
-                    "x-qr-options": [{"label": "OpenCV 10 × 7", "url": geo.BOARD_URL}],
-                }
-            },
-        }
         resource = tool(
             "model",
             "resource",
@@ -156,7 +145,7 @@ class WorldCard:
         with self.lock:
             if self.resources is None:
                 self.resources = self.streams.subscribe(
-                    self.ros, self.namespace, self.outputs, self.frame, self.capture
+                    self.ros, self.namespace, self.outputs, self.board_output["topic"], self.frame, self.capture
                 )
 
     def stop(self):
@@ -265,6 +254,25 @@ class WorldCard:
         with self.lock:
             if action == "model":
                 return model(self.profile)
+            if action == "calibration_board":
+                if self.resources is None:
+                    raise ValueError("Start the card before opening the calibration board.")
+                self.streams.show_board()
+                return {
+                    "topic_out": [self.board_output],
+                    "message": "Open the data stream and scan the QR code. Measure the ten squares "
+                    "along the long edge in mm, excluding the white border. "
+                    "Run Get status or New calibration and reopen the stream to see the arms.",
+                }
+            if action == "info":
+                status = self._status()[0]
+                # Canvas requests a card ID for stream details. Device discovery
+                # has no card ID and must retain the two permanent monitor ports.
+                if args.get("instance_id") and self.streams.board_jpeg is not None:
+                    status["topic_out"] = [self.board_output, *self.outputs]
+                return status
+            if action not in ("start", "config"):
+                self.streams.board_jpeg = None
             if action == "start":
                 self.start()
             elif action == "stop":
@@ -282,7 +290,7 @@ class WorldCard:
             elif action == "begin":
                 self.session = Session(float(args.get("width_mm", 0)))
                 self.collecting, self.notice = None, "先采集三路内参"
-            elif action not in ("read", "info", "config"):
+            elif action not in ("read", "config"):
                 self._calibrate(action, args)
             return self._status()[0]
 
