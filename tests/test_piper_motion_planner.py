@@ -112,9 +112,11 @@ def test_schema_exposes_requested_inputs_and_motion_safety_metadata():
     assert schema['properties']['speed_percent']['minimum'] == 0
     assert schema['properties']['speed_percent']['maximum'] == 100
     assert schema['x-resource'] == 'arm'
+    assert schema['x-manual-execution'] is True
     assert schema['x-completion']['actions'] == ['run', 'reset']
     assert schema['x-completion']['timeout'] == 75
-    assert schema['x-hooks']['on_interrupt_motion'] == {'action': 'stop_motion'}
+    for hook in ('on_interrupt_motion', 'on_interrupt_all'):
+        assert schema['x-hooks'][hook] == {'action': 'stop_motion'}
 
 
 def test_run_passes_base_pose_and_speed_to_moveit_backend():
@@ -500,21 +502,111 @@ def test_canvas_stop_works_with_motion_blocked_and_stale_fields():
 
 
 @pytest.mark.parametrize('action', ['run', 'reset'])
-def test_motion_requires_matching_physical_confirmation_before_reservation(action):
+def test_motion_uses_execute_without_an_extra_confirmation(action):
     planner = plugin()
     schema = planner.get_tools()[0]['inputSchema']
-    assert set(schema['x-confirmation']) == {'run', 'reset'}
-    assert 'motion_confirmation' in schema['x-action-params'][action]['params']
+    assert 'x-confirmation' not in schema
+    assert 'motion_confirmation' not in schema['properties']
+    assert 'motion_confirmation' not in schema['x-action-params'][action]['params']
     args = dict(arm_side='left', speed_percent=10, x=.2, y=0, z=.3, roll=0, pitch=0, yaw=0)
-    other = 'confirm_reset' if action == 'run' else 'confirm_run'
-    for value in (None, True, 'unconfirmed', other):
-        if value is not None:
-            args['motion_confirmation'] = value
-        with pytest.raises(ValueError, match='confirm_' + action):
-            planner.dispatch(action, args)
-    assert not planner.runtime.completions.snapshot() and not FakeBackend.instances
-    args.update(schema['x-confirmation'][action]['execute'])
     assert planner.dispatch(action, args)['state'] == 'completed'
+
+
+def test_default_image_requires_an_explicit_arm_device_binding(monkeypatch):
+    import yaml
+
+    config = yaml.safe_load((ROOT / 'agilex/piper/config.yaml').read_text(encoding='utf-8'))
+    monkeypatch.delenv('PIPER_PLANNER_ARM_SIDE', raising=False)
+    planner = plugin(config)
+    assert planner.info()['moveit_backend'] == 'bundled'
+    assert planner.info()['state'] == 'disabled'
+    with pytest.raises(RuntimeError, match='PIPER_PLANNER_ARM_SIDE.*PIPER_CAN_INTERFACE'):
+        planner.dispatch('reset', {'speed_percent': 2})
+    assert planner.backend is None
+
+    monkeypatch.setenv('PIPER_PLANNER_ARM_SIDE', 'right')
+    planner = plugin({**config, 'can_transport': 'gs_usb', 'usb_serial': 'right-adapter'})
+    assert planner.info()['state'] == 'ready'
+    assert planner.get_tools()[0]['inputSchema']['properties']['arm_side']['enum'] == ['right']
+    with pytest.raises(ValueError, match='未绑定'):
+        planner.dispatch('reset', {'arm_side': 'left', 'speed_percent': 2})
+    assert planner.backend is None
+
+
+def test_bundled_moveit_checks_the_entire_path_before_commanding():
+    from agilex.piper.motion_planner import JOINT_NAMES
+    from agilex.piper.moveit_bundled import planned_path
+
+    start = (0.,) * 6
+    trajectory = SimpleNamespace(joint_names=list(reversed(JOINT_NAMES)), points=[
+        SimpleNamespace(positions=start),
+        SimpleNamespace(positions=(0., 0., 0., 0., 0., math.radians(2))),
+    ])
+    bounds = [(-15., 15.)] * 6
+    assert planned_path(trajectory, start, bounds) == [start, (2., 0., 0., 0., 0., 0.)]
+    trajectory.points.insert(1, SimpleNamespace(positions=(math.radians(13), *start[1:])))
+    with pytest.raises(RuntimeError, match='12°'):
+        planned_path(trajectory, start, bounds)
+    trajectory.points[1].positions = (0., 0., 0., 0., 0., math.nan)
+    with pytest.raises(RuntimeError, match='无效'):
+        planned_path(trajectory, start, bounds)
+
+
+def test_bundled_path_execution_observes_stop_and_checks_feedback(monkeypatch):
+    from agilex.piper.motion_planner import JOINT_NAMES
+    from agilex.piper.moveit_bundled import BundledMoveItBackend
+
+    backend = BundledMoveItBackend.__new__(BundledMoveItBackend)
+    backend.deadline = math.inf
+    backend.settings = {'execution_timeout': 60}
+    state = SimpleNamespace(joints_deg=(0.,) * 6)
+    width = SimpleNamespace(width_mm=30., error_code=0)
+    calls = []
+
+    def move(point, speed, sdk_speed, *, check_continue):
+        check_continue()
+        calls.append((point, speed, sdk_speed))
+        backend._cancel_requested = True
+        return SimpleNamespace(joints_deg=point)
+
+    backend._cancel_requested = False
+    backend.runtime = SimpleNamespace(require_motion_permission=lambda: None)
+    backend.driver = SimpleNamespace(get_state=lambda: state, get_gripper=lambda: width,
+                                     joint_bounds_deg=lambda: [(-15., 15.)] * 6, _move_joint_target=move)
+    monkeypatch.setattr('agilex.piper.moveit_bundled.ready_to_move', lambda state: None)
+    backend.start_state = SimpleNamespace(position=(0.,) * 8)
+    backend.gripper_width = 30.
+    backend.speed_percent = 100
+    trajectory = SimpleNamespace(joint_names=JOINT_NAMES, points=[
+        SimpleNamespace(positions=(math.radians(value), 0., 0., 0., 0., 0.))
+        for value in (0., 1., 2.)
+    ])
+    result = SimpleNamespace(planned_trajectory=SimpleNamespace(joint_trajectory=trajectory), planning_time=.1)
+    width.width_mm = 35.
+    with pytest.raises(RuntimeError, match='夹爪状态已变化'):
+        backend._result(result, 1)
+    assert not calls
+    width.width_mm = 30.
+    with pytest.raises(RuntimeError, match='已取消'):
+        backend._result(result, 1)
+    assert calls == [((1., 0., 0., 0., 0., 0.), 5., 10)]
+
+
+def test_linux_usb_binding_rejects_ambiguous_serials(tmp_path):
+    from agilex.piper.mac_can import linux_address
+
+    for address, serial in (('3', 'left'), ('7', 'right')):
+        adapter = tmp_path / address
+        adapter.mkdir()
+        for name, value in {'idVendor': '1d50', 'idProduct': '606f', 'serial': serial,
+                            'busnum': '1', 'devnum': address}.items():
+            (adapter / name).write_text(value)
+    assert linux_address('right', tmp_path) == (1, 7)
+    with pytest.raises(RuntimeError, match='唯一'):
+        linux_address('unknown', tmp_path)
+    (tmp_path / '3' / 'serial').write_text('right')
+    with pytest.raises(RuntimeError, match='唯一'):
+        linux_address('right', tmp_path)
 
 
 @pytest.mark.parametrize('field', ['groups', 'end_effector_links'])

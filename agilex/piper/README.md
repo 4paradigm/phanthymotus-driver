@@ -19,48 +19,47 @@ motor state, faults, capabilities and actual task outcomes.
 
 ## MoveIt 2 motion planner card
 
-`motion_planner` is an optional actuator card for collision-aware pose planning.
-It connects to a separately launched MoveIt 2 `move_group` action server; the
-Driver image contains the ROS messages and client only, not a second hardware
-controller or an implicit MoveIt launch. Keep it disabled until the installed
-PiPER MoveIt configuration, controller, base frame, end-effector link and joint
-names have been verified on that workstation.
+The release Dockerfile packages MoveIt 2, OMPL, the KDL solver, and the official
+PiPER arm and gripper meshes. The default `motion_planner.backend: bundled`
+starts `move_group` inside the container on the first motion request. It feeds
+MoveIt measured joint positions and gripper width. MoveIt plans the path, and
+the existing PiPER driver follows its waypoints using live CAN feedback.
+`info` reports the motion permission and physical arm binding.
 
-Before each motion, verify the selected arm, target and speed, and confirm
-that the workspace is clear. Set `motion_confirmation` to `confirm_run` for
-the selected pose or `confirm_reset` for the zero target. The default
-`unconfirmed` and mismatched confirmations are rejected before reserving
-the arm. Clear the selection after use if the client retains form values.
-Neither local nor global stop requires confirmation. Both request cancellation
-and keep the arm reserved until MoveIt reports a terminal result.
+For a supervised first test, leave the other arm and surrounding objects
+outside the selected arm's working area. The bundled collision model covers
+one stock PiPER and its gripper. It has no model of the second arm, the table,
+or site attachments. Verify which cable goes to the arm you select, then
+set `PIPER_PLANNER_ARM_SIDE=left` or `right` in the service configuration.
+Choose the transport in the same configuration.
 
-Check `info` before using `run` or `reset`. Both require independent opt-ins.
-After verifying the mapping in simulation, set `motion_planner.enabled: true`
-in the driver's active YAML (default `/work/agilex/piper/config.yaml`, or the
-file selected by `CONFIG_PATH`). Mount the complete edited file read-only.
-An authorized operator must also set `PIPER_MOTION_ENABLED=1` in the service
-environment and recreate the driver container. This permits motion across
-the driver. Verify `motion_enabled` and `planner_enabled` in `info` before
-testing. These flags do not check server or controller availability.
+- Existing SocketCAN: set `PIPER_CAN_INTERFACE` to the interface bound to
+  that arm.
+- Direct candleLight USB: set `PIPER_USB_CAN_SERIAL` to that adapter's serial
+  and `PIPER_USB_CAN_DEVICE` to its current `/dev/bus/usb/BBB/DDD` path.
+  Merge [the USB Compose override](deploy/usb-can.compose.yml) or apply that
+  single device mapping in the deployment tool. This requires the adapter to
+  be available to libusb. It works without installing a Jetson kernel
+  module. If USB re-enumerates, update the device path and recreate the service.
 
-Configure `motion_planner.groups.left` and/or `.right` with the MoveIt planning
-group for each physical arm. Omit unused sides. Each declared group and
-end-effector link must be a nonblank string. Invalid mappings fail startup
-with the offending field name. An unconfigured side is rejected. `run` accepts a
-base-frame target `[x,y,z]` in metres and RPY in degrees, plus a 0–100 speed
-percentage; MoveIt plans and executes the goal with collision checking. A speed
-of 0 maps to MoveIt's minimum non-zero scale (1%), because MoveIt does not use
-zero as a valid "slowest" trajectory scale. `reset` ignores pose inputs and
-plans to the configured six-joint zero target. `stop` cancels the active
-`/move_action` goal; it is a controlled stop request, not a hardware emergency
-stop. The lifecycle response `state: idle` refers to the card only. While
-`operation_stopping` is true, wait for the terminal result before issuing
-another motion. The canvas exposes cancellation as `stop_motion` because the
-dashboard hides the lifecycle action `stop`. Select Stop trajectory and execute
-it without pose or speed inputs. XYZ are absolute coordinates in the base
-frame, not offsets from the current pose. Validate planning in simulation
-before supervised real-arm use.
-| Get status | Passive actual feedback and per-action task/completion-delivery records |
+Set `PIPER_MOTION_ENABLED=1` in the service environment and recreate the driver
+container for the supervised test. Use the existing controls to establish CAN
+control and enable the six motors. The planner does not switch modes or enable
+motors. A blank arm or adapter binding blocks planning.
+
+Enter the absolute XYZ target in metres in `base_link`, the RPY angles in
+degrees for `link6`, and speed, then click Execute. `reset` plans to the
+six-joint zero target. In bundled mode each joint must stay within 12° of its
+starting position for the entire path, and speed is limited to 0.5–5°/s and
+1–10% SDK speed. A distant zero target can therefore be rejected. Use Stop
+trajectory to cancel an active request. Wait for its terminal result before
+sending another movement.
+
+For a calibrated external MoveIt installation, use `motion_planner.backend:
+external` in the active YAML selected by `CONFIG_PATH`. Set `enabled: true`,
+`action_name`, `base_frame`, and the `groups`, `end_effector_links`, and
+`joint_names` mappings for each supported side. The external stack owns
+trajectory execution. Older configurations without `backend` retain this mode.
 
 Absolute arrays permit `null` to retain a fresh measured component and require
 at least one numeric target. Relative arrays require numbers; use 0 for no
@@ -160,8 +159,10 @@ credential or site configuration is committed.
 `deploy/service.yml` uses host networking for host SocketCAN and loopback DDS,
 with all Linux capabilities dropped and `no-new-privileges`. It grants no host
 `/dev` mount, privileged mode, device wildcard or NET_ADMIN. Configure and bring up
-the CAN interface on the host before starting the driver. The standard fragment
-keeps camera permission at 0 and needs no camera node to exist.
+the CAN interface on the host if using SocketCAN. For a candleLight adapter
+with no host driver attached, use the single-device USB override described
+above. The standard fragment keeps camera permission at 0 and needs no camera
+node to exist.
 
 For camera-enabled deployments, merge `deploy/camera.compose.yml` into the site's
 Compose configuration and set `PIPER_CAMERA_DEVICE` to the explicitly bound color

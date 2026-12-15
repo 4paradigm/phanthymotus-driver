@@ -30,9 +30,12 @@ RUN python3 -c "import urllib.request; urllib.request.urlretrieve('${ROS_APT_SOU
     && apt-get update \
     && apt-get install -y --download-only --no-install-recommends \
        ros-humble-moveit-msgs=2.2.3-1jammy.20261106.144937 \
+       ros-humble-moveit-ros-move-group ros-humble-moveit-planners-ompl ros-humble-moveit-kinematics \
     && for package in /var/cache/apt/archives/*.deb; do dpkg-deb -x "$package" /; done \
     && . /opt/ros/humble/setup.sh \
     && python3 -c "from rclpy.action import ActionClient; from rclpy.node import Node; from action_msgs.msg import GoalStatus; from geometry_msgs.msg import PoseStamped; from moveit_msgs.action import MoveGroup; from moveit_msgs.msg import Constraints, JointConstraint, OrientationConstraint, PositionConstraint; from shape_msgs.msg import SolidPrimitive" \
+    && deps="$(ldd /opt/ros/humble/lib/moveit_ros_move_group/move_group)" \
+    && ! printf '%s\n' "$deps" | grep -F 'not found' \
     && rm -rf /var/cache/apt/archives/*.deb /var/lib/apt/lists/*
 WORKDIR /work
 COPY requirements.txt /work/agilex/piper/requirements.txt
@@ -53,9 +56,21 @@ COPY unified_control.py user_motion.py path_capability.py preset.py /work/agilex
 COPY completion.py /work/agilex/piper/
 COPY camera_live.py camera_worker.py camera_owner.py camera_depth.py /work/agilex/piper/
 COPY motion_planner.py /work/agilex/piper/
+COPY moveit_bundled.py /work/agilex/piper/
 COPY three_view_card.py /work/agilex/piper/
 COPY resource/ /work/agilex/piper/resource/
 COPY deploy/ /deploy/
+ARG PIPER_MODEL_REV=ac41fcbcdda598f01b51cf6175ed9a24d0dacadc
+ARG PIPER_SRDF_REV=017ffefa64511bc6325bd77ddc4e16065c152051
+# Match the vendored URDF to its upstream CAD meshes and the official arm SRDF.
+RUN mkdir -p /work/agilex/piper/resource/moveit \
+    && python3 -c "from urllib.request import urlretrieve; urlretrieve('https://codeload.github.com/agilexrobotics/piper_ros/tar.gz/${PIPER_MODEL_REV}', '/tmp/piper-model.tar.gz'); urlretrieve('https://raw.githubusercontent.com/agilexrobotics/piper_ros/${PIPER_SRDF_REV}/src/piper_moveit/piper_with_gripper_moveit/config/piper.srdf', '/work/agilex/piper/resource/moveit/piper.srdf')" \
+    && echo 'a26f19acbc18468063c0835336e579e6bbf4e2458164040d46beb8a61e151e00  /tmp/piper-model.tar.gz' | sha256sum -c - \
+    && echo '957776fb5bf060de0a3924a3abbf83be6e3c7662689c5ac54f8e1d8a8005f371  /work/agilex/piper/resource/moveit/piper.srdf' | sha256sum -c - \
+    && tar -xzf /tmp/piper-model.tar.gz -C /work/agilex/piper/resource/moveit --strip-components=3 \
+       "piper_ros-${PIPER_MODEL_REV}/src/piper_description/meshes" \
+    && rm /tmp/piper-model.tar.gz \
+    && PYTHONPATH=/work python3 -c "from agilex.piper.moveit_bundled import move_group_parameters; move_group_parameters('/piper_ci')"
 ENV PYTHONPATH=/work PYTHONUNBUFFERED=1 RCUTILS_COLORIZED_OUTPUT=0 \
     RMW_IMPLEMENTATION=rmw_fastrtps_cpp ROS_LOCALHOST_ONLY=0 PIPER_MOTION_ENABLED=0 PIPER_CAMERA_ENABLED=0
 EXPOSE 15741

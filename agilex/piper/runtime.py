@@ -262,6 +262,7 @@ class PiperRuntime:
                     candidate = self.factory(self.config.get("can_interface", "can0"))
                     candidate.can_transport = self.config.get("can_transport", "socketcan")
                     candidate.usb_index = self.config.get("usb_index", 0)
+                    candidate.usb_serial = self.config.get("usb_serial")
                     candidate.joint_limits_deg = self.config.get("joint_limits_deg")
                     candidate.gripper_limits_mm = tuple(self.config.get("gripper_limits_mm", (0.,70.)))
                     candidate.connect()
@@ -392,8 +393,9 @@ class PiperRuntime:
             self.previews.invalidate()
 
     def motion_permission(self, action):
-        if self.config.get("can_transport", "socketcan") != "socketcan":
-            raise RuntimeError("本卡片开关仅支持 Ubuntu SocketCAN；Mac USB-CAN 仍需主机授权")
+        if action != "block_motion" and self.config.get("can_transport", "socketcan") != "socketcan" \
+                and os.environ.get("PIPER_MOTION_ENABLED", "0") != "1":
+            raise RuntimeError("USB-CAN 运动许可须由部署环境显式开启")
         if action == "block_motion":
             # Closing permission must remain available while a worker owns the
             # operation gate. Cancellation preserves torque via its hold path.

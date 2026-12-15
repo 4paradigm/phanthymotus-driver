@@ -1,23 +1,18 @@
 mcp_port: 15741
 name: "PiPER 单臂与 D435"
 ros_namespace: ""
-can_interface: can0
+# Standalone callers use can0 by default. The bundled planner also requires an
+# explicit CAN interface or USB serial to bind the selected physical arm.
 data_dir: /opt/phanthy-motus/data/piper
 async_actions: true
-# Optional MoveIt 2 planner. The MoveIt stack is launched separately and must
-# publish /move_action in this ROS domain. Only explicitly mapped sides execute.
+# The release image starts a local planner for one explicitly bound arm.
+# Set backend: external and supply the group/link/joint mappings for a
+# separately calibrated single- or dual-arm MoveIt installation.
 motion_planner:
-  enabled: false
-  action_name: /move_action
-  base_frame: base_link
+  enabled: true
+  backend: bundled
   planning_time: 5
   execution_timeout: 60
-  groups:
-    left: arm
-  end_effector_links:
-    left: link6
-  joint_names:
-    left: [joint1, joint2, joint3, joint4, joint5, joint6]
 # Deployment may narrow these limits; SDK limits always apply as well.
 joint_limits_deg:
   - [-150, 150]

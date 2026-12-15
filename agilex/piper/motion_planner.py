@@ -1,11 +1,14 @@
 """MoveIt 2 pose planner card for one or two configured PiPER arms."""
 
 import math
+import os
 import threading
 import time
 
 from common.vendor_runtime import action_schema, tool
 from agilex.piper.completion import run_async
+
+JOINT_NAMES = tuple(f'joint{i}' for i in range(1, 7))
 
 
 def _finite_number(value, name):
@@ -46,8 +49,18 @@ def planner_settings(config):
     enabled = raw.get('enabled', False)
     if type(enabled) is not bool:
         raise ValueError('motion_planner.enabled 必须是布尔值')
+    backend = raw.get('backend', 'external')
+    if backend not in ('bundled', 'external'):
+        raise ValueError('motion_planner.backend 必须为 bundled 或 external')
+    if backend == 'bundled':
+        side = os.environ.get('PIPER_PLANNER_ARM_SIDE') or raw.get('arm_side')
+        if side not in ('left', 'right', None):
+            raise ValueError('PIPER_PLANNER_ARM_SIDE 必须为 left 或 right')
+        raw = {**raw, 'base_frame': 'base_link', 'groups': {side: 'arm'} if side else {},
+               'end_effector_links': {side: 'link6'} if side else {},
+               'joint_names': {side: list(JOINT_NAMES)} if side else {}}
     groups = _side_names(raw, 'groups', {'left': 'arm'})
-    if enabled and not groups:
+    if enabled and not groups and backend == 'external':
         raise ValueError('启用 motion_planner 时至少配置一侧的 MoveIt planning group')
     joint_names = raw.get('joint_names', {})
     if not isinstance(joint_names, dict):
@@ -64,7 +77,7 @@ def planner_settings(config):
         missing_joints = set(groups) - set(clean_joints)
         if missing_links or missing_joints:
             raise ValueError('每个已启用机械臂都必须配置末端 link 和六个回正关节名')
-    values = dict(enabled=enabled, groups=groups, joint_names=clean_joints,
+    values = dict(enabled=enabled, backend=backend, groups=groups, joint_names=clean_joints,
                   base_frame=str(raw.get('base_frame', 'base_link')).strip(),
                   end_effector_links=links,
                   action_name=str(raw.get('action_name', '/move_action')).strip(),
@@ -81,6 +94,8 @@ class MoveItBackend:
     """Small action client; the separately launched MoveIt stack owns planning/execution."""
 
     SUCCESS = 1
+    plan_only = False
+    server_timeout = 5
 
     def __init__(self, ros2, settings):
         from rclpy.action import ActionClient
@@ -123,6 +138,8 @@ class MoveItBackend:
         try:
             outcome = self._wait(terminal, 10)
         except TimeoutError:
+            if self.plan_only:
+                raise
             # Fail closed: the caller still owns runtime.operation(), so wait
             # until MoveIt proves the trajectory terminal instead of allowing
             # another controller to overlap a possibly moving arm.
@@ -154,7 +171,7 @@ class MoveItBackend:
         request.max_velocity_scaling_factor = scale
         request.max_acceleration_scaling_factor = scale
         request.start_state.is_diff = True
-        goal.planning_options.plan_only = False
+        goal.planning_options.plan_only = self.plan_only
         goal.planning_options.replan = False
         goal.planning_options.look_around = False
         goal.planning_options.planning_scene_diff.is_diff = True
@@ -172,7 +189,7 @@ class MoveItBackend:
             self._inflight = True
         handle = terminal = None
         try:
-            if not self.client.wait_for_server(timeout_sec=5):
+            if not self.client.wait_for_server(timeout_sec=self.server_timeout):
                 raise RuntimeError('MoveIt /move_action 不可用；请先启动对应 PiPER MoveIt 2 配置')
             with self._lock:
                 if self._stopping() or self._closed:
@@ -181,6 +198,8 @@ class MoveItBackend:
             try:
                 handle = self._wait(submitted, 5)
             except TimeoutError:
+                if self.plan_only:
+                    raise
                 # A late acceptance can still move the arm. Retain the reservation.
                 with self._lock:
                     self._cancel_requested = True
@@ -224,6 +243,9 @@ class MoveItBackend:
         code = int(result.error_code.val)
         if outcome.status != GoalStatus.STATUS_SUCCEEDED or code != self.SUCCESS:
             raise RuntimeError(f'MoveIt 规划或执行失败（action_status={outcome.status}, error_code={code}）')
+        return self._result(result, code)
+
+    def _result(self, result, code):
         points = result.planned_trajectory.joint_trajectory.points
         return {'state': 'completed', 'moveit_error_code': code,
                 'planning_time_s': float(result.planning_time), 'trajectory_points': len(points)}
@@ -314,7 +336,8 @@ class PiperMotionPlanner:
                    'stop': ([], 'Stop the card and request cancellation' if english else '停止卡片并请求取消轨迹'),
                    'start': ([], 'Start the card without motion' if english else '启动卡片；不移动'),
                    'info': ([], 'Read planner status' if english else '查看状态')}
-        side = {'type': 'string', 'enum': ['left', 'right'], 'default': 'left',
+        sides = list(self.settings['groups']) or ['left', 'right']
+        side = {'type': 'string', 'enum': sides, 'default': sides[0],
                 'title': 'Arm side' if english else '机械臂'}
         props = {'arm_side': side,
                  'x': {'type': 'number', 'title': 'X (m, base frame)' if english else 'X（m，相对基座）'},
@@ -343,35 +366,21 @@ class PiperMotionPlanner:
             props[key]['description'] = f"{key.capitalize() if english else name} (°) −180 … 180"
         props['speed_percent']['description'] = ('Speed 0–100% (0 maps to 1%)' if english
                                                  else '速度 0–100%（0 按 1% 执行）')
-        # Explicit per-action consent, including clients that ignore x-confirmation.
-        choices = {
-            'unconfirmed': 'Not confirmed' if english else '未确认（禁止运动）',
-            'confirm_run': 'Area clear, execute pose' if english else '工作区安全，确认执行本次位姿',
-            'confirm_reset': 'Area clear, return to zero' if english else '工作区安全，确认本次回正',
-        }
-        props['motion_confirmation'] = {
-            'type': 'string', 'default': 'unconfirmed', 'enum': list(choices),
-            'oneOf': [{'const': key, 'title': label} for key, label in choices.items()],
-        }
-        for action in ('run', 'reset'):
-            actions[action][0].append('motion_confirmation')
         schema = action_schema(actions, props)
-        schema['x-confirmation'] = {
-            action: {'execute': {'motion_confirmation': 'confirm_' + action},
-                     'message': choices['confirm_' + action]}
-            for action in ('run', 'reset')
-        }
         schema['properties']['action']['oneOf'] = [
             {'const': key, 'title': labels.get(key, key)} for key in actions
         ]
         schema['additionalProperties'] = False
+        schema['x-manual-execution'] = True
         schema['x-resource'] = 'arm'
         schema['x-is-dangerous'] = True
         schema['x-completion'] = {
             'actions': ['run', 'reset'],
-            'timeout': math.ceil(self.settings['execution_timeout'] + self.settings['planning_time'] + 10),
+            'timeout': math.ceil(self.settings['execution_timeout'] + self.settings['planning_time']
+                                 + (35 if self.settings['backend'] == 'bundled' else 10)),
         }
-        schema['x-hooks'] = {'on_interrupt_motion': {'action': 'stop_motion'}}
+        schema['x-hooks'] = {hook: {'action': 'stop_motion'}
+                             for hook in ('on_interrupt_motion', 'on_interrupt_all')}
         description = ('Collision-aware planning through MoveIt 2; controls only explicitly configured PiPER arms.'
                        if english else '使用 MoveIt 2 进行碰撞感知轨迹规划；只控制配置绑定的 PiPER 机械臂。')
         definition = tool(self.NAME, 'actuator', description, schema)
@@ -385,7 +394,12 @@ class PiperMotionPlanner:
             if self.backend is None:
                 if self.ros2 is None:
                     raise RuntimeError('ROS 2 不可用，无法连接 MoveIt')
-                self.backend = self.backend_factory(self.ros2, self.settings)
+                if self.settings['backend'] == 'bundled':
+                    from agilex.piper.moveit_bundled import BundledMoveItBackend
+
+                    self.backend = BundledMoveItBackend(self.runtime, self.ros2, self.settings)
+                else:
+                    self.backend = self.backend_factory(self.ros2, self.settings)
             return self.backend
 
     def start(self):
@@ -419,6 +433,14 @@ class PiperMotionPlanner:
                 reasons.append(str(error))
         if not self.settings['enabled']:
             reasons.append('motion_planner 未启用，请核对 MoveIt 配置及 motion_planner.enabled=true')
+        if self.settings['backend'] == 'bundled':
+            if not self.settings['groups']:
+                reasons.append('请先用 PIPER_PLANNER_ARM_SIDE 绑定要控制的机械臂（left 或 right）')
+            transport = self.runtime.config.get('can_transport', 'socketcan')
+            if transport == 'socketcan' and not self.runtime.config.get('can_interface'):
+                reasons.append('请配置该机械臂的 CAN 接口 PIPER_CAN_INTERFACE 或 USB 适配器序列号')
+            elif transport == 'gs_usb' and not self.runtime.config.get('usb_serial'):
+                reasons.append('请配置该机械臂的 USB-CAN 适配器序列号')
         return reasons
 
     def info(self):
@@ -427,10 +449,14 @@ class PiperMotionPlanner:
                 'blockers': reasons, 'planner_enabled': self.settings['enabled'],
                 'motion_enabled': getattr(self.runtime, 'motion_enabled', None),
                 'configured_sides': sorted(self.settings['groups']),
-                'moveit_action': self.settings['action_name'], 'busy': self._pending or self._operation_lock.locked(),
+                'moveit_backend': self.settings['backend'],
+                'moveit_action': (self.settings['action_name'] if self.settings['backend'] == 'external'
+                                  else None),
+                'busy': self._pending or self._operation_lock.locked(),
                 'last_result': self._last_result}
 
     def dispatch(self, action, args):
+        # Existing dashboard cards can still send their saved confirmation field.
         allowed = {'motion_confirmation', '_tool_name', 'instance_id', 'arm_side', 'x', 'y', 'z', 'roll', 'pitch', 'yaw', 'speed_percent'}
         if set(args) - allowed:
             raise ValueError('运动轨迹规划器收到未知参数')
@@ -451,10 +477,6 @@ class PiperMotionPlanner:
             raise RuntimeError(' / '.join(reasons))
         args = dict(args)
         self._motion_args(action, args)
-        if args.get('motion_confirmation') != 'confirm_' + action:
-            raise ValueError('Confirm the workspace is clear and approve this motion: confirm_' + action
-                             if getattr(self.runtime, 'interface_language', None) == 'en'
-                             else '请确认工作区安全并选择本次动作对应的确认项：confirm_' + action)
         with self._lock:
             if self._closing:
                 raise RuntimeError('MoveIt 正在关闭')
@@ -475,6 +497,8 @@ class PiperMotionPlanner:
 
     def _motion_args(self, action, args):
         side = args.get('arm_side')
+        if side is None and len(self.settings['groups']) == 1:
+            side = next(iter(self.settings['groups']))
         if side not in self.settings['groups']:
             raise ValueError(f'{side or "所选机械臂"} 未绑定 MoveIt planning group')
         speed = args.get('speed_percent')

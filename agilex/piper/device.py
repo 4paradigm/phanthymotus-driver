@@ -1,6 +1,7 @@
 """Ten focused cards on one shared PiPER runtime and CAN connection."""
 from dataclasses import asdict
 import math
+import os
 import time
 
 from agilex.piper.cards import TITLES, build_tools
@@ -234,6 +235,15 @@ def build_plugins(config, namespace, ros2):
     from agilex.piper.camera_depth import PiperCameraDepth
     from agilex.piper.motion_planner import PiperMotionPlanner
 
+    config = {**config}
+    can_interface = os.environ.get('PIPER_CAN_INTERFACE')
+    usb_serial = os.environ.get('PIPER_USB_CAN_SERIAL')
+    if can_interface and usb_serial:
+        raise ValueError('只能指定 PIPER_CAN_INTERFACE 或 PIPER_USB_CAN_SERIAL 其中之一')
+    if can_interface:
+        config.update(can_transport='socketcan', can_interface=can_interface)
+    if usb_serial:
+        config.update(can_transport='gs_usb', usb_serial=usb_serial, can_interface=f'usb:{usb_serial}')
     runtime = UnifiedControlPlugin(config, namespace, ros2)
     plugins = add_intent_monitor([runtime], config, ros2, joints_card=True)
     plugins = [*add_camera_live(plugins, config, ros2, sensor_card=True), PiperCameraDepth(runtime, ros2),
