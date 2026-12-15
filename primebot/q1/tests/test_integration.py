@@ -14,7 +14,7 @@ class IntegratedEntryContract(unittest.TestCase):
         tree = ast.parse(path.read_text())
         function = next(n for n in tree.body
                         if isinstance(n, ast.FunctionDef) and n.name == function_name)
-        names = ("BatteryCard", "JointsCard", "ExpressionCard", "MicCard",
+        names = ("BatteryCard", "JointsCard", "ExpressionCard", "LedCard", "MicCard",
                  "PresetPosturesCard", "VendorLink", "LocoCard", "LocoStateCard",
                  "VisionCaptureCard", "ActionRecordingCard")
         scope = {name: Mock(name=name, return_value=name) for name in names}
@@ -31,10 +31,11 @@ class IntegratedEntryContract(unittest.TestCase):
     def test_dashboard_registers_bundle_with_action_recording(self):
         result, constructors = self.build(Q1 / "main.py", "build_plugins")
         self.assertEqual(result, [
-            constructors["LocoStateCard"].return_value, "BatteryCard", "PresetPosturesCard",
-            "ActionRecordingCard", constructors["MicCard"].from_ros.return_value,
+            constructors["LocoStateCard"].return_value, "BatteryCard", "LedCard",
+            "PresetPosturesCard", "ActionRecordingCard", constructors["MicCard"].from_ros.return_value,
             "LocoCard", "JointsCard", "ExpressionCard", "VisionCaptureCard",
         ])
+        constructors["LedCard"].assert_called_once_with(constructors["VendorLink"].return_value, {})
         constructors["ActionRecordingCard"].assert_called_once_with(17)
         constructors["VisionCaptureCard"].assert_called_once_with(
             {}, pulse_server="server", pulse_source="source")

@@ -6,6 +6,7 @@ from action_recording import ActionRecordingCard
 from battery import BatteryCard
 from expression import ExpressionCard
 from joints import JointsCard
+from led import LedCard
 from mic import MicCard
 from preset_postures import PresetPosturesCard
 from loco import LocoCard
@@ -14,6 +15,8 @@ from vendor_link import VendorLink, run_link
 from vision_capture import VisionCaptureCard
 
 def build_plugins(config, namespace, ros):
+    # Battery, light, presets and locomotion share the link. Recording has its own worker.
+    # The microphone publishes straight to the core domain.
     state = LocoStateCard(namespace, ros)
     link = VendorLink(config["ros"]["robot_domain_id"],
                       target=partial(run_link, loco_state_output=state.samples, locomotion=True))
@@ -21,6 +24,7 @@ def build_plugins(config, namespace, ros):
     return [
         state,
         BatteryCard(namespace, ros, link),
+        LedCard(link, config.get("light", {})),
         PresetPosturesCard(link),
         ActionRecordingCard(config["ros"]["robot_domain_id"]),
         mic,
