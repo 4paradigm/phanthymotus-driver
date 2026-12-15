@@ -365,6 +365,7 @@ class HeliosServoEef:
 
         def new_sink(pose):
             candidate = ControlSink(descriptor(self.side), lambda *_: None,
+                                    require_observation=True,
                                     min_stamp_ms=int(time.time() * 1000),
                                     future_tolerance_ms=20, require_live_lease=True)
             candidate.rebase(pose)

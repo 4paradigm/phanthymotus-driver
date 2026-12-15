@@ -52,6 +52,47 @@ def test_hmi_tcp_is_converted_from_millimetres_to_motus_pose():
         read_pose({}, "right_arm")
 
 
+def _command(seq):
+    now_ms = int(time.time() * 1000)
+    return {"schema": "motus.control/1", "mode": "eef_pose", "dof": 7,
+            "source": "policy", "seq": seq, "stamp_ms": now_ms, "obs_stamp_ms": now_ms - 10,
+            "ttl_ms": 100, "values": [POSE[0] + 0.001, *POSE[1:]]}
+
+
+@pytest.mark.parametrize("observation,reason", [("missing", "obs_stamp_ms"), ("stale", "limit 500 ms")])
+def test_invalid_observation_rejected_before_acquiring_control(monkeypatch, observation, reason):
+    class Session:
+        async def connect_feedback(self, url):
+            pass
+
+        async def read(self):
+            return POSE
+
+        async def close(self):
+            pass
+
+    session = Session()
+    session.acquire_lease = Mock()
+    card = HeliosServoEef({"state_url": "ws://localhost:8888/ws"}, "helios", None, threading.Lock(),
+                          session_factory=lambda side: session)
+    card.side = "right"
+    monkeypatch.setattr(card, "_publish", Mock())
+
+    def take():
+        card.cancelled.set()  # Finish the loop after processing this packet.
+        packet = _command(1)
+        if observation == "missing":
+            del packet["obs_stamp_ms"]
+        else:
+            packet["obs_stamp_ms"] = packet["stamp_ms"] - 501
+        return packet
+
+    monkeypatch.setattr(card, "_take", take)
+    asyncio.run(card._run())
+    assert reason in card.info()["command_rejection"]
+    session.acquire_lease.assert_not_called()
+
+
 @pytest.mark.parametrize("finish", ["watchdog", "pause", "feedback_lost", "halt_failed"])
 def test_servo_flow_stops_before_releasing_control(monkeypatch, finish):
     events = []
@@ -75,9 +116,7 @@ def test_servo_flow_stops_before_releasing_control(monkeypatch, finish):
                 return POSE
             seq += 1
             with card.lock:
-                card.pending = {"schema": "motus.control/1", "mode": "eef_pose", "dof": 7,
-                                "source": "policy", "seq": seq, "stamp_ms": int(time.time() * 1000),
-                                "ttl_ms": 100, "values": [POSE[0] + 0.001, *POSE[1:]]}
+                card.pending = _command(seq)
             return POSE
 
         def check(self, *, streaming):
