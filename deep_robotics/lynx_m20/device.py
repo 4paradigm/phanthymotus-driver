@@ -550,4 +550,8 @@ def build_plugins(config, namespace, ros2):
     nodes = M20Nodes(config, namespace, ros2)
     plugins = [M20StatePlugin(nodes), M20MotionPlugin(nodes), M20MotionEventsPlugin(nodes), M20ChargePlugin(nodes), M20DevicePlugin(nodes)]
     if nodes.is_pro: plugins.append(M20ProNavigationPlugin(nodes))
+    if config.get("thermometry", {}).get("enabled") is True:
+        from thermometry import Thermometry
+        plugin = Thermometry(config["thermometry"])
+        plugins.append(plugin)
     return plugins
