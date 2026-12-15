@@ -71,7 +71,7 @@ class NavigationPreviewTest(unittest.TestCase):
     def start_preview(self):
         return self.call("start", input_topics=[RGB_TOPIC, OBJECTS_TOPIC, DEPTH_TOPIC])
 
-    def test_only_advertises_preview_streams(self):
+    def test_advertises_navigation_velocity_and_debug_streams(self):
         definition, = self.bundle.get_all_tools()
         self.assertEqual((definition["name"], definition["type"]), ("navi", "processor"))
         metadata = Path(__file__).resolve().parents[1] / "driver.yaml"
@@ -80,11 +80,27 @@ class NavigationPreviewTest(unittest.TestCase):
         self.assertEqual(self.bundle.dispatch("navi", {}), self.call("info"))
         self.assertEqual([(p["topic"], p["format"]) for p in definition["topic_out"]],
                          [(PLAN_TOPIC, "control/velocity"), (VIEW_TOPIC, "image/jpeg")])
+        self.assertIn("loco_servo", definition["description"])
+        actions = definition["inputSchema"]["x-action-params"]
+        self.assertNotIn("preview", actions["start"]["description"].lower())
         self.assertEqual(definition["inputSchema"]["x-completion"],
                          {"actions": ["navigate_to"], "timeout": 300})
         info = self.call("info")
         self.assertTrue(info["preview_only"])
         self.assertEqual(info["topic_out"], definition["topic_out"])
+
+    def test_info_requires_explicit_live_descriptor_to_leave_preview_mode(self):
+        cases = (
+            ({}, True),
+            ({"control_interface": "motus.control/1"}, True),
+            ({"dry_run": True}, True),
+            ({"dry_run": 0}, True),
+            ({"dry_run": False}, False),
+        )
+        for descriptor, preview_only in cases:
+            with self.subTest(descriptor=descriptor):
+                self.preview._descriptor = descriptor
+                self.assertIs(self.call("info")["preview_only"], preview_only)
 
     def test_lifecycle_schema_declares_canvas_start_parameters(self):
         definition, = self.bundle.get_all_tools()
