@@ -404,16 +404,37 @@ def test_bundle_metadata_and_image_package_the_card():
     assert '110b9a462d55252decb8b7c816f61c2ba0d9890ce5fb93ac504e97cae5860d76' in dockerfile
     assert 'sha256sum -c -' in dockerfile
     assert 'bash /tmp/install_moveit.sh' in dockerfile
-    for name in ('moveit-msgs', 'moveit-ros-move-group', 'moveit-planners-ompl', 'moveit-kinematics', 'ompl'):
+    for name in ('moveit-msgs', 'moveit-ros-move-group', 'moveit-planners-ompl', 'moveit-kinematics',
+                 'moveit-simple-controller-manager', 'ompl'):
         assert f'ros-humble-{name}=' in installer
     assert 'dpkg-deb --fsys-tarfile' in installer and 'tar --keep-directory-symlink' in installer
     assert 'libmoveit_ompl_planner_plugin.so' in dockerfile
     assert 'libmoveit_kdl_kinematics_plugin.so' in dockerfile
+    assert 'libmoveit_simple_controller_manager.so' in dockerfile
     assert 'from shape_msgs.msg import SolidPrimitive' in dockerfile
     overlay = (ROOT / 'agilex/piper/Dockerfile.arm64-dev').read_text(encoding='utf-8')
     for module in ('motion_planner.py', 'moveit_bundled.py'):
         assert module in dockerfile and module in overlay
     assert 'PiperMotionPlanner(runtime, ros2)' in device
+
+
+def test_bundled_move_group_has_controller_manager_without_execution(tmp_path):
+    from agilex.piper.moveit_bundled import move_group_parameters
+    from xml.etree import ElementTree
+
+    resource = ROOT / 'agilex/piper/resource'
+    (tmp_path / 'upstream').mkdir()
+    urdf = (resource / 'upstream/piper_description.urdf').read_bytes()
+    (tmp_path / 'upstream/piper_description.urdf').write_bytes(urdf)
+    meshes = tmp_path / 'moveit/meshes'
+    meshes.mkdir(parents=True)
+    for mesh in ElementTree.fromstring(urdf).iter('mesh'):
+        (meshes / Path(mesh.get('filename')).name).touch()
+    (tmp_path / 'moveit/piper.srdf').write_text('<robot name="piper"/>')
+    params = move_group_parameters('/test', tmp_path)
+    assert params['moveit_controller_manager'] == 'moveit_simple_controller_manager/MoveItSimpleControllerManager'
+    assert params['moveit_manage_controllers'] is False
+    assert params['allow_trajectory_execution'] is False
 
 
 def test_model_manifest_covers_all_planning_meshes():

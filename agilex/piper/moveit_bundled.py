@@ -49,6 +49,10 @@ def move_group_parameters(namespace, resource=RESOURCE):
             'arm': {'planner_configs': ['RRTConnect'], 'default_planner_config': 'RRTConnect',
                     'longest_valid_segment_fraction': .001},
         },
+        # Humble creates a controller manager even for plan-only goals. Leave
+        # its controller list empty. Only the checked SDK path drives PiPER.
+        'moveit_controller_manager': 'moveit_simple_controller_manager/MoveItSimpleControllerManager',
+        'moveit_manage_controllers': False,
         'allow_trajectory_execution': False,
     }
 
@@ -133,6 +137,11 @@ class BundledMoveItBackend(MoveItBackend):
             config = Path(self.params_dir.name) / 'move_group.yaml'
             config.write_text(yaml.safe_dump({'/**': {'ros__parameters': params}}), encoding='utf-8')
             env = {**os.environ, 'ROS_DOMAIN_ID': str(self.runtime.config.get('ros', {}).get('robot_domain_id', 0))}
+            # On Humble/ARM64 pluginlib can unload action callbacks before
+            # rclcpp destroys its callback groups (SIGSEGV on shutdown).
+            # Keep the capabilities library loaded only in the child process.
+            capabilities = '/opt/ros/humble/lib/libmoveit_move_group_default_capabilities.so'
+            env['LD_PRELOAD'] = (capabilities + ' ' + env.get('LD_PRELOAD', '')).strip()
             self.process = subprocess.Popen(
                 [MOVE_GROUP, '--ros-args', '-r', f'__ns:={self.namespace}', '--params-file', str(config)],
                 env=env,

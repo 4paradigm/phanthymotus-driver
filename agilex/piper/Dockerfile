@@ -30,6 +30,7 @@ RUN timeout 120s python3 -c "from urllib.request import urlopen; from pathlib im
     && python3 -c "from rclpy.action import ActionClient; from rclpy.node import Node; from action_msgs.msg import GoalStatus; from geometry_msgs.msg import PoseStamped; from moveit_msgs.action import MoveGroup; from moveit_msgs.msg import Constraints, JointConstraint, OrientationConstraint, PositionConstraint; from shape_msgs.msg import SolidPrimitive" \
     && deps="$(ldd /opt/ros/humble/lib/moveit_ros_move_group/move_group \
                    /opt/ros/humble/lib/libmoveit_ompl_planner_plugin.so \
+                   /opt/ros/humble/lib/libmoveit_simple_controller_manager.so \
                    /opt/ros/humble/lib/libmoveit_kdl_kinematics_plugin.so)" \
     && if printf '%s\n' "$deps" | grep -F 'not found'; then exit 1; fi \
     && rm -rf /var/lib/apt/lists/*

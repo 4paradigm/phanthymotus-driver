@@ -7,6 +7,7 @@ export LC_ALL=C
 # Humble packages have different rebuild timestamps on amd64 and arm64.
 if [ "$(dpkg --print-architecture)" = arm64 ]; then
     packages=(
+        ros-humble-moveit-simple-controller-manager=2.5.10-1jammy.20261106.233940
         ros-humble-moveit-msgs=2.2.3-1jammy.20261106.144937
         ros-humble-moveit-ros-move-group=2.5.10-1jammy.20261107.004435
         ros-humble-moveit-planners-ompl=2.5.10-1jammy.20261107.003434
@@ -14,7 +15,8 @@ if [ "$(dpkg --print-architecture)" = arm64 ]; then
         ros-humble-ompl=1.7.0-4jammy.20261027.201542
     )
 else
-    packages=('ros-humble-moveit-msgs=2.2.3-1jammy.*'
+    packages=('ros-humble-moveit-simple-controller-manager=2.5.10-1jammy.*'
+              'ros-humble-moveit-msgs=2.2.3-1jammy.*'
               'ros-humble-moveit-ros-move-group=2.5.10-1jammy.*'
               'ros-humble-moveit-planners-ompl=2.5.10-1jammy.*'
               'ros-humble-moveit-kinematics=2.5.10-1jammy.*'

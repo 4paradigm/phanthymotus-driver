@@ -17,19 +17,20 @@ the helper permits a native ARM64 Docker build without installing a CLI plugin,
 emulator or changing the Docker daemon. A cross-platform build without buildx
 fails explicitly. The amd64 helper retains its existing default.
 
-For offline development, after importing the already-built ARM64 dependency
-image, rebuild only source layers:
+For offline development, import a verified ARM64 CI image containing
+`libmoveit_simple_controller_manager.so` and set `PIPER_DEV_BASE_IMAGE` to
+its registry reference with digest. Earlier builds such as
+`release.261215.c154691` and `release.261215.b652bfc` lack the plugin.
 
 ```bash
 bash agilex/piper/build-arm64.sh piper-arm64-dev:local \
   -f "$PWD/agilex/piper/Dockerfile.arm64-dev" \
+  --build-arg PIPER_DEV_BASE_IMAGE="${PIPER_DEV_BASE_IMAGE:?Set the verified ARM64 CI base}" \
   --build-arg PIPER_SOURCE_REV="$(git rev-parse HEAD)" \
   --memory 1g --cpu-period 100000 --cpu-quota 50000 --network none
 ```
 
-The default developer base is the ARM64 Bot image `release.261215.c154691`.
-It includes MoveIt, OMPL, KDL and the arm model. The overlay checks for
-`move_group` and verifies the model hashes before accepting the base.
+The overlay checks for `move_group`, its controller manager and verifies the model hashes before accepting the base.
 This development overlay is not a new Bot Version or a clean release build.
 The normal Dockerfile and SDK commit/SHA256/source are retained; COS publication
 remains a separate paused task. No CUDA/GPU dependency is introduced.

@@ -159,8 +159,8 @@ selects the pinned official multi-architecture Humble base. Existing ROS/APT
 packages are reused; explicit build assertions/fallback installation prevent
 silently assuming dependencies exist. See [IMAGE_ACCOUNTING.md](IMAGE_ACCOUNTING.md)
 for exact base digests, dependency inventory, image-layer sizes and reproducible
-measurement commands. `Dockerfile.arm64-dev` is a digest-pinned operator-only
-source overlay; it is not the clean production release build.
+measurement commands. `Dockerfile.arm64-dev` requires a verified ARM64 CI base for the
+operator-only source overlay; it is not the clean production release build.
 
 PiPER SDK commit `8d4dc29bd6e753066dedee235c008e90ecb2ab4a` and SHA-256
 `89dfa296331abc04b8d7ca5ebbc4dbe21bed44e521e85e8c4716a81e41305c29`

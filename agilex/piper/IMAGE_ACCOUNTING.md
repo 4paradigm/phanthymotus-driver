@@ -19,15 +19,16 @@ additional compressed bytes. The model layer is 3,132,900 compressed bytes.
 `install_moveit.sh` now filters development packages, compilers and LLVM
 offload tooling from APT's plan before downloading. Replaying the previous
 234-package list selects 125 packages (about 53 MB of debs instead of 175 MB).
-Measure the next CI image separately. ARM64 pins the five direct ROS requests.
+Measure the next CI image separately. ARM64 pins the six direct ROS requests,
+including the controller manager required by Humble even in plan-only mode.
 Transitive updates still depend on the active APT indexes. The build checks
-Python imports, shared libraries for move_group, OMPL and KDL, and all
+Python imports, shared libraries for move_group, the controller manager, OMPL and KDL, and all
 [model hashes](resource/SOURCE.md).
 
 ## Source overlay
 
-`Dockerfile.arm64-dev` overlays sources on `release.261215.c154691` pinned by
-manifest digest `sha256:bb4feb5097558a45d8dc398fe1e9d050302934e195afbe6120a92b61620c41b4`.
+`Dockerfile.arm64-dev` requires an explicit `PIPER_DEV_BASE_IMAGE` with the
+controller manager. See [Jetson instructions](JETSON_ARM64.md).
 It inherits that image's runtime and resources. Dependency changes require
 a clean release build and a new verified base digest.
 
