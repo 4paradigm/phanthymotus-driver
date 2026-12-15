@@ -162,6 +162,10 @@ class WaistCard:
             pool, self._pool = self._pool, None
         if pool is not None:
             pool.shutdown(wait=True, cancel_futures=True)
+        with self._lock:
+            active = self._active
+        if not active:
+            self.control.release()
         return {"state": "idle"}
 
     def dispatch(self, action, args):
@@ -194,6 +198,9 @@ class WaistCard:
             active = self._active
         result["accepting"] = accepting
         result["active_job"] = active
+        if result.get("cleanup_error"):
+            result["state"] = "error"
+            result["not_ready"] = result["cleanup_error"]
         if not accepting:
             result["state"] = "stopped"
         return result

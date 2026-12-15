@@ -1,0 +1,215 @@
+"""Regression tests for timeout and lease cleanup; no hardware commands."""
+
+import asyncio
+import threading
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+
+from rokae.helios_waist import card, controller
+
+
+def test_timeout_waits_for_coroutine_finally_before_returning():
+    backend = controller.InexWaistController({"state_url": "ws://localhost/ws"})
+    backend._start_loop()
+    started = threading.Event()
+    finished = threading.Event()
+
+    async def operation():
+        started.set()
+        try:
+            await asyncio.sleep(30)
+        finally:
+            await asyncio.sleep(0.02)
+            finished.set()
+
+    try:
+        with pytest.raises(TimeoutError, match="task cancelled"):
+            backend._wait(operation(), 0.05)
+        assert started.is_set()
+        assert finished.is_set()
+        assert backend._wait(asyncio.sleep(0, result="still usable"), 1) == "still usable"
+    finally:
+        backend.release()
+    assert backend._loop is None
+
+
+def test_close_cleans_transports_even_when_release_lock_is_stuck(monkeypatch):
+    monkeypatch.setattr(controller, "LEASE_RELEASE_TIMEOUT_S", 0.02)
+
+    async def run():
+        session = controller.InexWaistSession()
+        websocket = SimpleNamespace(close=AsyncMock())
+        client = SimpleNamespace(close=AsyncMock())
+        session.socket, session.client, session.owned = websocket, client, True
+        session.rpc = AsyncMock()
+        await session.lock.acquire()
+        try:
+            with pytest.raises(RuntimeError, match="release/cleanup failed"):
+                await asyncio.wait_for(session.close(), 1)
+            websocket.close.assert_awaited_once()
+            client.close.assert_awaited_once()
+            assert session.socket is None and session.client is None
+            assert not session.owned
+            session.rpc.assert_not_awaited()
+        finally:
+            session.lock.release()
+
+    asyncio.run(run())
+
+
+def test_close_reaps_worker_even_if_its_first_wait_fails():
+    async def run():
+        session = controller.InexWaistSession()
+        websocket = SimpleNamespace(close=AsyncMock())
+        client = SimpleNamespace(close=AsyncMock())
+        worker = SimpleNamespace(
+            wait=AsyncMock(side_effect=[RuntimeError("SDK wait failed"), 0]),
+            kill=MagicMock(),
+        )
+        session.socket, session.client, session.native = websocket, client, worker
+        session.native_writer = SimpleNamespace(close=MagicMock())
+        await session.close()
+        websocket.close.assert_awaited_once()
+        client.close.assert_awaited_once()
+        worker.kill.assert_called_once()
+        assert worker.wait.await_count == 2
+        assert session.native is None and session.socket is None
+
+    asyncio.run(run())
+
+
+def test_release_reports_failure_after_closing_all_resources(monkeypatch):
+    monkeypatch.setattr(controller, "LEASE_RELEASE_TIMEOUT_S", 0.02)
+    backend = controller.InexWaistController({"state_url": "ws://localhost/ws"})
+    backend._start_loop()
+
+    async def prepare():
+        session = backend._session = controller.InexWaistSession()
+        session.socket = SimpleNamespace(close=AsyncMock())
+        session.client = SimpleNamespace(close=AsyncMock())
+        session.owned = True
+
+        async def stalled_rpc(*args, **kwargs):
+            await asyncio.sleep(30)
+
+        session.rpc = stalled_rpc
+        return session
+
+    session = backend._wait(prepare(), 1)
+    with pytest.raises(RuntimeError, match="release/cleanup failed"):
+        backend.release()
+    assert session.socket is None and session.client is None
+    assert backend._session is None and backend._loop is None
+    assert backend.cleanup_error is not None
+
+
+def test_read_only_open_failure_also_closes_partial_session(monkeypatch):
+    closed = threading.Event()
+
+    class PartialSession:
+        async def open(self, *args, **kwargs):
+            raise RuntimeError("feedback startup failed")
+
+        async def close(self):
+            closed.set()
+
+    monkeypatch.setattr(controller, "InexWaistSession", PartialSession)
+    backend = controller.InexWaistController({"state_url": "ws://localhost/ws"})
+    with pytest.raises(RuntimeError, match="feedback startup failed"):
+        backend.status()
+    assert closed.is_set()
+
+
+def test_repeated_timeout_and_release_do_not_leave_threads():
+    baseline = {thread.ident for thread in threading.enumerate()}
+    backend = controller.InexWaistController({"state_url": "ws://localhost/ws"})
+    for _ in range(5):
+        backend._start_loop()
+        with pytest.raises(TimeoutError):
+            backend._wait(asyncio.sleep(30), 0.01)
+        backend.release()
+    assert not [thread for thread in threading.enumerate()
+                if thread.name == "helios-waist" and thread.ident not in baseline]
+
+
+def test_incomplete_cleanup_keeps_session_reachable_for_retry():
+    backend = controller.InexWaistController({"state_url": "ws://localhost/ws"})
+    backend._start_loop()
+    session = SimpleNamespace(socket=object(), client=None, native=None, close=AsyncMock())
+    backend._session = session
+    try:
+        with pytest.raises(RuntimeError, match="resources remain open"):
+            backend.release()
+        assert backend._session is session
+        assert backend._thread.is_alive()
+        session.socket = None
+        backend.release()
+        assert backend._loop is None
+        assert backend.cleanup_error is None
+    finally:
+        if backend._loop is not None:
+            session.socket = None
+            backend.release()
+
+
+def test_acquire_failure_closes_partial_session(monkeypatch):
+    closed = threading.Event()
+
+    class PartialSession:
+        async def open(self, *args, **kwargs):
+            raise RuntimeError("SDK startup failed")
+
+        async def close(self):
+            closed.set()
+
+    monkeypatch.setattr(controller, "InexWaistSession", PartialSession)
+    backend = controller.InexWaistController({"state_url": "ws://localhost/ws"})
+    with pytest.raises(RuntimeError, match="SDK startup failed"):
+        backend.acquire()
+    assert closed.is_set()
+    assert backend._session is None and backend._loop is None
+
+
+def test_cancelled_motion_coroutine_runs_safe_stop():
+    async def run():
+        session = controller.InexWaistSession()
+        monitoring = asyncio.Event()
+        first_sample = True
+
+        async def sample():
+            nonlocal first_sample
+            if first_sample:
+                first_sample = False
+                return SimpleNamespace(not_ready=None)
+            monitoring.set()
+            await asyncio.sleep(30)
+
+        session.sample = sample
+        session.rpc = AsyncMock(return_value={})
+        session._native_command = AsyncMock(return_value={})
+        session.safe_stop = AsyncMock()
+        task = asyncio.create_task(session.move(
+            [0, 0, 0, 3], 5, threading.Event(), timeout=10,
+            start_timeout=2, tolerance=1,
+        ))
+        await asyncio.wait_for(monitoring.wait(), 1)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        session.safe_stop.assert_awaited_once()
+
+    asyncio.run(run())
+
+
+def test_card_status_exposes_cleanup_fault(monkeypatch):
+    backend = MagicMock()
+    backend.status.return_value = {
+        "state": "ready", "cleanup_error": "iNex resources remain open",
+    }
+    monkeypatch.setattr(card, "InexWaistController", lambda config: backend)
+    plugin = card.WaistCard({"state_url": "ws://localhost/ws"})
+    status = plugin.dispatch("status", {})
+    assert status["state"] == "error"
+    assert status["not_ready"] == "iNex resources remain open"

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 from dataclasses import dataclass
 import json
 import math
@@ -32,6 +33,9 @@ SYSTEM, PLAN, ESTOP, JOINT = (
 )
 TOPICS = (SYSTEM, PLAN, ESTOP, JOINT)
 STATIONARY_DEG_S = 0.1
+LEASE_RELEASE_TIMEOUT_S = 3
+RESOURCE_CLOSE_TIMEOUT_S = 1
+CANCEL_SETTLE_TIMEOUT_S = 15
 
 
 class WaistNotReady(RuntimeError):
@@ -176,36 +180,85 @@ class InexWaistSession:
         return (await self._native_reply())["result"]
 
     async def close(self):
-        if self.keepalive is not None:
-            self.keepalive.cancel()
-            await asyncio.gather(self.keepalive, return_exceptions=True)
-            self.keepalive = None
-        if self.owned and self.socket is not None:
-            try:
-                async with self.lock:
-                    await self.rpc("session/release", {}, lease=False)
-            except Exception:
-                pass
+        failure = None
+        try:
+            if self.keepalive is not None:
+                heartbeat, self.keepalive = self.keepalive, None
+                heartbeat.cancel()
+                await asyncio.wait_for(
+                    asyncio.gather(heartbeat, return_exceptions=True),
+                    RESOURCE_CLOSE_TIMEOUT_S,
+                )
+            if self.owned and self.socket is not None:
+                async def release_lease():
+                    async with self.lock:
+                        reply = await self.rpc("session/release", {}, lease=False)
+                        if reply.get("ok") is False or reply.get("held") is True:
+                            raise RuntimeError("iNex did not confirm lease release")
+
+                # Bound lock acquisition as well as the RPC. A timed-out operation
+                # must not prevent the independent transport cleanup below.
+                await asyncio.wait_for(release_lease(), LEASE_RELEASE_TIMEOUT_S)
+        except BaseException as exc:
+            failure = exc
+        finally:
+            errors = await self._close_resources()
             self.owned = False
-        if self.native is not None:
-            if self.native_writer is not None:
-                self.native_writer.close()
+        if isinstance(failure, asyncio.CancelledError):
+            raise failure
+        if failure is not None or errors:
+            detail = (str(failure) or type(failure).__name__) if failure is not None else ""
+            raise RuntimeError(
+                "iNex session release/cleanup failed: " + "; ".join(
+                    part for part in (detail, *errors) if part
+                )
+            ) from failure
+
+    async def _close_resources(self):
+        """Close every resource even if lease release or another close fails."""
+        errors = []
+        socket_closed = self.socket is None
+        if self.socket is not None:
             try:
-                await asyncio.wait_for(self.native.wait(), 1)
-            except asyncio.TimeoutError:
-                self.native.kill()
-                await self.native.wait()
-            self.native = None
-            self.native_reader = self.native_writer = None
+                await asyncio.wait_for(self.socket.close(), RESOURCE_CLOSE_TIMEOUT_S)
+                socket_closed = True
+            except (Exception, asyncio.CancelledError) as exc:
+                errors.append(f"WebSocket close: {type(exc).__name__}")
         if self.client is not None:
-            if self.socket is not None:
+            try:
+                await asyncio.wait_for(self.client.close(), RESOURCE_CLOSE_TIMEOUT_S)
+                self.client = None
+                socket_closed = True  # ClientSession closes its transports too.
+            except (Exception, asyncio.CancelledError) as exc:
+                errors.append(f"HTTP client close: {type(exc).__name__}")
+        if socket_closed:
+            self.socket = None
+        if self.native_writer is not None:
+            try:
+                self.native_writer.close()
+            except Exception as exc:
+                errors.append(f"worker channel close: {type(exc).__name__}")
+        if self.native is not None:
+            try:
+                await asyncio.wait_for(self.native.wait(), RESOURCE_CLOSE_TIMEOUT_S)
+            except (Exception, asyncio.CancelledError):
                 try:
-                    await asyncio.wait_for(self.socket.close(), 1)
-                except asyncio.TimeoutError:
+                    self.native.kill()
+                except ProcessLookupError:
                     pass
-                self.socket = None
-            await self.client.close()
-            self.client = None
+                except Exception as exc:
+                    errors.append(f"worker kill: {type(exc).__name__}")
+                try:
+                    await asyncio.wait_for(self.native.wait(), RESOURCE_CLOSE_TIMEOUT_S)
+                except (Exception, asyncio.CancelledError) as exc:
+                    errors.append(f"worker reap: {type(exc).__name__}")
+                else:
+                    self.native = None
+            else:
+                self.native = None
+        if self.native is None:
+            self.native_reader = self.native_writer = None
+        return errors
 
     async def heartbeat(self):
         try:
@@ -446,7 +499,7 @@ class InexWaistSession:
                 if time.monotonic() >= deadline:
                     raise TimeoutError(f"waist move did not finish within {timeout}s")
                 await asyncio.sleep(0.05)
-        except Exception:
+        except (Exception, asyncio.CancelledError):
             await self.safe_stop()
             raise
 
@@ -492,15 +545,21 @@ class InexWaistController:
         self._session = None
         self._loop = None
         self._thread = None
+        self.cleanup_error = None
 
-    def acquire(self):
-        if self._session is not None:
-            raise RuntimeError("iNex waist session is already open")
+    def _start_loop(self):
+        if self._loop is not None:
+            raise RuntimeError("previous iNex session cleanup is still pending")
         self._loop = asyncio.new_event_loop()
         self._thread = threading.Thread(
             target=self._loop.run_forever, name="helios-waist", daemon=True
         )
         self._thread.start()
+
+    def acquire(self):
+        if self._session is not None:
+            raise RuntimeError("iNex waist session is already open")
+        self._start_loop()
 
         async def open_session():
             self._session = InexWaistSession()
@@ -518,8 +577,29 @@ class InexWaistController:
             raise
 
     def _wait(self, coroutine, timeout):
-        future = asyncio.run_coroutine_threadsafe(coroutine, self._loop)
-        return future.result(timeout=timeout)
+        finished = threading.Event()
+
+        async def invoke():
+            try:
+                return await coroutine
+            finally:
+                finished.set()
+
+        future = asyncio.run_coroutine_threadsafe(invoke(), self._loop)
+        try:
+            return future.result(timeout=timeout)
+        except concurrent.futures.TimeoutError:
+            if finished.is_set():
+                raise  # The coroutine itself raised TimeoutError.
+            future.cancel()
+            # Future.cancel() alone is not proof that the asyncio task ended.
+            if not finished.wait(CANCEL_SETTLE_TIMEOUT_S):
+                raise RuntimeError(
+                    "iNex operation timed out; task cancellation is unconfirmed"
+                ) from None
+            raise TimeoutError(
+                f"iNex operation timed out after {timeout:g}s; task cancelled"
+            ) from None
 
     def _call(self, name, *args, wait_timeout=8, **kwargs):
         if self._session is None:
@@ -555,51 +635,75 @@ class InexWaistController:
     def release(self):
         if self._loop is None:
             return
+        failure = None
         try:
             if self._session is not None:
-                self._wait(self._session.close(), 5)
-        finally:
-            self._loop.call_soon_threadsafe(self._loop.stop)
-            self._thread.join(timeout=3)
-            if not self._thread.is_alive():
-                self._loop.close()
-            self._session = None
-            self._loop = None
-            self._thread = None
+                self._wait(self._session.close(), 12)
+        except Exception as exc:
+            failure = exc
+        if self._session is not None and any(
+            getattr(self._session, name, None) is not None
+            for name in ("socket", "client", "native")
+        ):
+            self.cleanup_error = str(failure) if failure is not None else "iNex resources remain open"
+            # Keep the loop/session reachable so cleanup can be retried. Never
+            # discard a live socket/process and create a second control session.
+            raise RuntimeError(self.cleanup_error)
+
+        async def drain_tasks():
+            pending = [task for task in asyncio.all_tasks()
+                       if task is not asyncio.current_task() and not task.done()]
+            for task in pending:
+                task.cancel()
+            if pending:
+                _, remaining = await asyncio.wait(pending, timeout=2)
+                if remaining:
+                    raise RuntimeError("iNex tasks remain during shutdown")
+                await asyncio.gather(*pending, return_exceptions=True)
+
+        try:
+            self._wait(drain_tasks(), 3)
+        except Exception as exc:
+            self.cleanup_error = str(exc)
+            raise
+        self._loop.call_soon_threadsafe(self._loop.stop)
+        self._thread.join(timeout=3)
+        if self._thread.is_alive():
+            self.cleanup_error = "iNex event loop did not stop"
+            raise RuntimeError(self.cleanup_error)
+        self._loop.close()
+        self._session = self._loop = self._thread = None
+        self.cleanup_error = str(failure) if failure is not None else None
+        if failure is not None:
+            raise RuntimeError(self.cleanup_error) from failure
 
     def status(self):
-        loop = asyncio.new_event_loop()
-        thread = threading.Thread(target=loop.run_forever, daemon=True)
-        thread.start()
-        session = InexWaistSession()
+        reader = InexWaistController({"state_url": self.url})
+        reader.sdk_root = self.sdk_root
+        reader.machine_id_file = self.machine_id_file
+        reader._start_loop()
 
         async def read():
+            session = reader._session = InexWaistSession()
             await session.open(
                 self.url,
                 acquire=False,
                 sdk_root=self.sdk_root,
                 machine_id_file=self.machine_id_file,
             )
+            sample = await session.sample()
+            owner = await session.session_owner()
+            limits = None
             try:
-                sample = await session.sample()
-                owner = await session.session_owner()
+                limits = await session.soft_limits(lease=False)
+            except Exception:
                 limits = None
-                try:
-                    limits = await session.soft_limits(lease=False)
-                except Exception:
-                    limits = None
-                return sample, owner, limits
-            finally:
-                await session.close()
+            return sample, owner, limits
 
         try:
-            future = asyncio.run_coroutine_threadsafe(read(), loop)
-            sample, owner, limits = future.result(timeout=6)
+            sample, owner, limits = reader._wait(read(), 10)
         finally:
-            loop.call_soon_threadsafe(loop.stop)
-            thread.join(timeout=3)
-            if not thread.is_alive():
-                loop.close()
+            reader.release()
         return {
             "state": sample.state,
             "powered": sample.powered,
@@ -613,4 +717,5 @@ class InexWaistController:
             "not_ready": sample.not_ready,
             "limits_deg": [[round(lo, 3), round(hi, 3)] for lo, hi in limits] if limits else None,
             "session": owner,
+            "cleanup_error": self.cleanup_error,
         }
