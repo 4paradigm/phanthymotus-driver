@@ -4,8 +4,6 @@ import math
 import time
 from queue import Full
 
-from common.control.rotation import roll_pitch_yaw
-
 FULL_IMU = "/aima/hal/imu/state"
 TORSO_ORIENTATION = "/torso_imu_orientation"
 FRESH_SECONDS = .5
@@ -27,6 +25,16 @@ def imu_quaternion(topic, msg):
     quaternion = (orientation.x, orientation.y, orientation.z, orientation.w)
     norm = math.hypot(*quaternion)
     return [value / norm for value in quaternion] if math.isfinite(norm) and norm >= 1e-8 else None
+
+
+def roll_pitch_yaw(quaternion):
+    """Roll, pitch and yaw in radians from a unit XYZW quaternion."""
+    x, y, z, w = quaternion
+    return (
+        math.atan2(2 * (w * x + y * z), 1 - 2 * (x * x + y * y)),
+        math.asin(max(-1.0, min(1.0, 2 * (w * y - z * x)))),
+        math.atan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z)),
+    )
 
 
 def vector(value, covariance):

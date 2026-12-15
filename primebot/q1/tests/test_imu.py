@@ -1,15 +1,36 @@
 """Validate ROS IMU field conversion and non-blocking vendor telemetry sampling."""
 
+import math
 import sys
 from pathlib import Path
 from queue import Queue
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
-from imu_source import FULL_IMU, TORSO_ORIENTATION, forward_imu, imu_reading
+from imu_source import FULL_IMU, TORSO_ORIENTATION, forward_imu, imu_reading, roll_pitch_yaw
+from loco_state import rpy_degrees
+
+
+@pytest.mark.parametrize("q, expected", [
+    ((0, 0, 0, 1), (0, 0, 0)),
+    ((0.5, 0, 0, math.sqrt(0.75)), (60, 0, 0)),
+    ((0, -0.5, 0, math.sqrt(0.75)), (0, -60, 0)),
+    ((0, 0, 0.5, math.sqrt(0.75)), (0, 0, 60)),
+])
+def test_imu_radians_and_walking_state_degrees(q, expected):
+    assert roll_pitch_yaw(q) == pytest.approx(tuple(map(math.radians, expected)))
+    assert rpy_degrees(q) == pytest.approx(dict(zip(("roll", "pitch", "yaw"), expected)))
+
+
+@pytest.mark.parametrize("sign", [-1, 1])
+def test_pitch_clamps_roundoff_at_gimbal_lock(sign):
+    s = math.sqrt(0.5)  # 2 * s * s rounds just above 1
+    assert roll_pitch_yaw((0, sign * s, 0, s))[1] == pytest.approx(sign * math.pi / 2)
 
 
 def full_imu():

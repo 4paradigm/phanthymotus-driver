@@ -6,9 +6,9 @@ import time
 from queue import Empty, Full
 from threading import Lock
 
-from common.control.rotation import roll_pitch_yaw
 from common.odom import AXES, build_interface, build_sample, is_fresh, mean_twist
 from common.vendor_runtime import action_schema, tool
+from imu_source import roll_pitch_yaw
 
 SOURCE_TOPIC = "/odom"
 RATE_HZ = 10
