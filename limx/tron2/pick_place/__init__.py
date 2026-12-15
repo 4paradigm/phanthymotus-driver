@@ -1,6 +1,7 @@
 """Single-owner, one-observation TRON2 pick and place on the adapter loop."""
 import asyncio
 import copy
+import logging
 import time
 from uuid import uuid4
 
@@ -333,7 +334,10 @@ class PickPlacePlugin:
             if cancel.is_set() or motion.motion_blocked or motion.holding_object_possible:
                 raise RuntimeError('Recovery required')
             status = 'completed'
-        except (Exception, asyncio.CancelledError):
+        except (Exception, asyncio.CancelledError) as exc:
+            logging.getLogger('tron2').warning(
+                '%s action_id=%s stage=%s failed: %s: %s',
+                self.name, job['action_id'], job['state'], type(exc).__name__, exc)
             status = 'cancelled' if cancel.is_set() and not job.get('timed_out') else 'error'
             self.observation = None
             result.update(message='Action interrupted or checks failed; do not retry automatically')

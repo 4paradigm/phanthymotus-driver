@@ -263,6 +263,56 @@ class PressDriver(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(result['holding_object_possible'])
         self.assertEqual([m['data']['left_opening'] for m in self.reader.commands if m['title'] == CLAW], [0])
 
+    async def test_press_inherits_only_pre_contact_xy_bias(self):
+        await self.run_job(OBSERVE)
+        contact = []
+
+        def sag(title, reply):
+            if title != MOVE:
+                return
+            xyz = self.ws.pos[:3]
+            # Inject constant tracking error at pre-contact, its correction and the press.
+            if (not contact and abs(xyz[2] + .437) < 1e-8) or 0 < len(contact) < 3:
+                contact.append(xyz)
+                self.ws.pos = self.ws.pos.copy()  # Preserve the submitted command.
+                for i, error in enumerate((.005, .004, .0035)):
+                    self.ws.pos[i] -= error
+
+        self.ws.fault = sag
+        result = await self.run_job(REQUEST)
+        self.assertTrue(result['press_motion_completed'] and result['return_completed'])
+        # Press feedback meets the original XY goal but misses the biased command by >6 mm.
+        self.assertEqual(len(contact), 3)
+        expected = ([.42, .26, -.437], [.425, .264, -.4335], [.425, .264, -.449])
+        for actual, goal in zip(contact, expected):
+            for value, target in zip(actual, goal):
+                self.assertAlmostEqual(value, target)
+        moves = [m['data']['pos'][:3] for m in self.reader.commands if m['title'] == MOVE]
+        self.assertEqual(sum(z < -.448 for _, _, z in moves), 1)
+        retract = moves[moves.index(contact[-1]) + 1:]
+        self.assertAlmostEqual(min(p[2] for p in retract), -.4325)
+        for x, y, _ in retract:
+            self.assertAlmostEqual(x, .42)
+            self.assertAlmostEqual(y, .26)
+
+    async def test_press_over_one_segment_rejected_before_descent(self):
+        await self.run_job(OBSERVE)
+        self.a.press_button.observation['aligned_depth'].fill(.338)  # 12 mm above table
+        moves = []
+
+        def stop_short(title, reply):
+            if title == MOVE:
+                moves.append(self.ws.pos[2])
+                if abs(self.ws.pos[2] + .430) < 1e-8:
+                    self.ws.pos = self.ws.pos.copy()
+                    self.ws.pos[2] += .0025  # Accepted pre-contact; actual stroke now 20.5 mm.
+
+        self.ws.fault = stop_short
+        result = await self.run_job(dict(REQUEST, press_depth_mm=10), 'error')
+        self.assertTrue(result['motion_blocked'])
+        self.assertAlmostEqual(moves[-1], -.430)
+        self.assertAlmostEqual(min(moves), -.430)
+
     async def test_early_contact_never_retries_press(self):
         await self.run_job(OBSERVE)
         hits = []

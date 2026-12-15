@@ -355,19 +355,105 @@ class MotionTests(unittest.IsolatedAsyncioTestCase):
                 def residual(title, reply):
                     if title == MOVE and len(r.commands) <= misses:
                         r.ws.pos = list(r.ws.pos)
-                        r.ws.pos[0] -= offset
+                        r.ws.pos[0] = .43 - offset  # Fixed physical stop, independent of command.
+                    elif title == MOVE and len(r.commands) == 3:
+                        r.ws.pos = [.43, *r.ws.pos[1:]]  # Stop released; reached the original goal.
 
                 r.ws.fault = residual
                 steps = [('down', [.43, *START[1:]]), *STEPS[1:]]
                 if misses == 2:
                     await job.transfer(obs, steps)
-                    self.assertEqual(r.commands[count]['title'], CLAW)
+                    self.assertEqual([c['title'] for c in r.commands[:4]], [MOVE]*3 + [CLAW])
                     self.assertFalse(job.motion_blocked)
                 else:
-                    with self.assertRaises(ValueError):
+                    with self.assertRaises(ValueError) as error:
                         await job.transfer(obs, steps)
                     self.assertEqual([m['title'] for m in r.commands], [MOVE]*count)
                     self.assertTrue(job.motion_blocked)
+                    if offset == .005:
+                        self.assertIn('5.00 mm, 0.0000 rad', str(error.exception))
+                if offset == .005:
+                    for c, x in zip(r.commands[:3], (.43, .435, .438)):
+                        self.assertAlmostEqual(c['data']['pos'][0], x)
+
+    async def _endpoint(self, goal, right=RIGHT, **kwargs):
+        await self.job.observe()
+        self.commands.clear()
+        self.job.peer_q = self.job.q[7:]
+        with self.reader.pose_feedback(), self.reader.pose_servo({'motion_tool': 'vision_pick_and_drop'}) as token:
+            self.job.token = token
+            try:
+                return await self.job._move(goal, right, **kwargs)
+            finally:
+                self.job.token = None
+
+    async def test_constant_droop_corrects_once_against_original_goal(self):
+        def droop(title, reply):
+            if title == MOVE:
+                self.ws.pos = self.ws.pos.copy()
+                self.ws.pos[2] -= .005
+
+        self.ws.fault = droop
+        goal = [.43, *START[1:]]
+        bias = await self._endpoint(goal)
+        self.assertEqual(len(self.commands), 2)
+        self.assertAlmostEqual(self.commands[-1]['data']['pos'][2], goal[2]+.005)
+        self.assertAlmostEqual(bias[2], .005)
+        self.assertAlmostEqual(math.dist(self.job.tcp[:3], goal[:3]), 0.)
+        self.assertFalse(self.job.motion_blocked)
+        self.assertEqual(await self.job._move(goal, RIGHT, bias=bias), (0., 0., 0.))
+        self.assertEqual(len(self.commands), 2)
+
+    async def test_bounded_endpoint_commands(self):
+        for start, goal, initial, miss, limit in [
+                ((.42, .26, .32), (.425, .26, .32), (.008, .008, 0.), None, .010),
+                ((.72, .26, .32), (.731, .26, .32), None, (.005, 0., 0.), .001),
+                ((.42, .26, -.45), (.42, .26, -.459), None, (0., 0., -.005), .001)]:
+            with self.subTest(goal=goal):
+                self.ws.pos[:3] = start
+
+                def residual(title, reply):
+                    if title == MOVE:
+                        delta = miss if miss and len(self.commands) == 1 else (0., 0., 0.)
+                        self.ws.pos = [*(x-d for x, d in zip(goal, delta)), *self.ws.pos[3:]]
+
+                self.ws.fault = residual
+                bias = await self._endpoint([*goal, *START[3:]], bias=initial)
+                self.assertEqual(len(self.commands), 1 if initial else 2)
+                sent = self.commands[-1]['data']['pos'][:3]
+                self.assertAlmostEqual(math.dist(sent, goal), limit)
+                self.assertLessEqual(sent[0], .732)
+                self.assertGreaterEqual(sent[2], self.job.floor)
+                for x, g, b in zip(sent, goal, bias):
+                    self.assertAlmostEqual(x-g, b)
+                    self.assertLessEqual(abs(b), .008 + 1e-12)
+
+    async def test_press_drops_z_bias_and_never_retries(self):
+        def early_stop(title, reply):
+            if title == MOVE:
+                self.ws.pos = self.ws.pos.copy()
+                self.ws.pos[2] += .006
+
+        self.ws.fault = early_stop
+        with self.assertRaisesRegex(ValueError, 'mm.*rad'):
+            await self._endpoint([.42, .26, .31, *START[3:]], pressing=True, bias=(0., 0., .007))
+        self.assertEqual(len(self.commands), 1)
+        self.assertAlmostEqual(self.commands[0]['data']['pos'][2], .31)
+        self.assertTrue(self.job.motion_blocked)
+
+    async def test_bias_cannot_approach_right_tcp(self):
+        right = [.42, .07, .32, *RIGHT[3:]]
+        self.ws.pos[7:10] = right[:3]
+        with self.assertRaises(ValueError):
+            await self._endpoint([.42, .251, .32, *START[3:]], right, bias=(0., -.005, 0.))
+        self.assertEqual(self.commands, [])
+
+    async def test_clear_command_endpoints_can_have_an_unsafe_segment(self):
+        right = [.43, .0801, .32, *RIGHT[3:]]
+        self.ws.pos[7:10] = right[:3]
+        with self.assertRaises(ValueError):
+            await self._endpoint([.44, .26, .32, *START[3:]], right)
+        self.assertEqual(self.commands, [])
 
     async def test_return_checks_joint_target_not_old_tcp_repeatability(self):
         obs = await self.job.observe()
