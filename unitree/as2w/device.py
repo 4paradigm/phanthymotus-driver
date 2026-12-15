@@ -28,12 +28,31 @@ except ImportError:
 
 
 _STATE_PUBLISH_HZ = 60.0
+_SPORT_STATE_TOPIC = "rt/lf/sportmodestate"
+_DIAGNOSTICS_CARD = "device_diagnostics"
+_DIAGNOSTICS_PATH = "state/device_diagnostics"
+_DIAGNOSTICS_PERIOD_S = 0.2
+_DIAGNOSTICS_MAX_AGE_S = 1.0
 _REMOTE_PUBLISH_HZ = 10.0
 _REMOTE_FRESH_S = 0.5
 _REMOTE_DEADZONE = 0.1
 _REMOTE_FRAME_HEADER = b"\x55\x51"
 _BODY_HEIGHT_MIN_M = 0.17
 _BODY_HEIGHT_MAX_M = 0.50
+
+
+def _diagnostics_snapshot(sample, now):
+    age = received_ms = code = None
+    if sample is not None:
+        code, received_mono, received_ms = sample
+        age = now - received_mono
+    fresh = age is not None and age < _DIAGNOSTICS_MAX_AGE_S
+    valid = fresh and type(code) is int and 0 <= code <= 0xFFFFFFFF
+    status = ("waiting" if age is None else "stale" if not fresh else
+              "fresh" if valid else "invalid")
+    return {"status": status, "fresh": fresh,
+            "error_code": code if valid else None,
+            "last_received_at_ms": received_ms, "age_s": age}
 
 
 def _unavailable_remote():
@@ -284,7 +303,12 @@ class _StateNode:
         self._low = ChannelSubscriber("rt/lowstate", LowState_)
         self._bms = ChannelSubscriber("rt/lf/bmsstate", BmsState_)
         # AS2/As2W's official sport-state example uses the lf namespace.
-        self._sport = ChannelSubscriber("rt/lf/sportmodestate", SportModeState_)
+        self._sport = ChannelSubscriber(_SPORT_STATE_TOPIC, SportModeState_)
+        self._diagnostics_pub = self.node.create_publisher(
+            String, f"/{namespace}/{_DIAGNOSTICS_PATH}", _LOW_LAT_QOS or 1)
+        self.diagnostics_enabled = threading.Event()
+        self._diagnostics_sample = None
+        self._last_diagnostics_publish = 0.0
         # DDS callbacks must do almost no work.  In particular, JSON encoding
         # and ROS publication from the callback can make the callback queue
         # fall behind the robot's LowState stream.  Keep only the newest
@@ -378,6 +402,7 @@ class _StateNode:
                 self._published_sport_generation = sport_generation
             self._maybe_publish_odom()
             self._maybe_publish_remote()
+            self._maybe_publish_diagnostics()
             self._stop_event.wait(wait_for)
 
     def _on_low(self, msg):
@@ -499,6 +524,8 @@ class _StateNode:
         self._publish(self.battery, battery)
 
     def _on_sport(self, msg):
+        received = time.monotonic()
+        received_ms = int(time.time() * 1000)
         # Accumulate every vendor reading before the latest-value cache drops
         # older samples. Odom failures are isolated from the legacy state path.
         try:
@@ -512,8 +539,22 @@ class _StateNode:
         with latest_lock:
             self._latest_sport = msg
             self._sport_generation += 1
+            self._diagnostics_sample = (getattr(msg, "error_code", None), received, received_ms)
         if getattr(self, "_publisher_thread", None) is None:
             self._publish_sport(msg)
+
+    def diagnostics_snapshot(self):
+        with self._latest_lock:
+            sample = self._diagnostics_sample
+        return _diagnostics_snapshot(sample, time.monotonic())
+
+    def _maybe_publish_diagnostics(self):
+        if not self.diagnostics_enabled.is_set():
+            return
+        now = time.monotonic()
+        if now - self._last_diagnostics_publish >= _DIAGNOSTICS_PERIOD_S:
+            self._last_diagnostics_publish = now
+            self._publish(self._diagnostics_pub, self.diagnostics_snapshot())
 
     def _publish_sport(self, msg):
         velocity = list(getattr(msg, "velocity", []))
@@ -660,7 +701,37 @@ class StatePlugin:
             "standing. The state/odom output converts velocity to body frame, "
             "where +X is forward and +Y is left, for navigation.")
         loco_state["topic_out"] = self._loco_state_topics()
+        tools.append({
+            "name": _DIAGNOSTICS_CARD, "type": "sensor", "multiInstance": False,
+            "description": "Read the raw As2W sport-state error code and data freshness. "
+                           "The code is unavailable when telemetry is missing, invalid or stale.",
+            "inputSchema": {"type": "object", "properties": {
+                "action": {"type": "string", "enum": ["read"]}}, "required": ["action"]},
+            "topic_out": self._diagnostics_topics(),
+        })
         return tools
+
+    def _diagnostics_topics(self):
+        return [{"topic": f"/{self._namespace}/{_DIAGNOSTICS_PATH}", "format": "data/json"}]
+
+    def _dispatch_diagnostics(self, action):
+        if action == "start":
+            self.start()
+            self._state.diagnostics_enabled.set()
+            return {"state": "running", "topic_out": self._diagnostics_topics()}
+        state = self._state
+        if action == "stop":
+            if state is not None:
+                state.diagnostics_enabled.clear()
+            return {"state": "idle"}
+        if action in ("info", "read", _DIAGNOSTICS_CARD):
+            snapshot = (state.diagnostics_snapshot() if state is not None
+                        else _diagnostics_snapshot(None, time.monotonic()))
+            if action == "info":
+                return {"state": "running" if state is not None and state.diagnostics_enabled.is_set() else "idle",
+                        "topic_out": self._diagnostics_topics(), **snapshot}
+            return snapshot
+        return None
 
     def _loco_state_topics(self):
         return [
@@ -705,6 +776,8 @@ class StatePlugin:
             self._state = None
     def dispatch(self, action, args):
         name = args.get("_tool_name")
+        if name == _DIAGNOSTICS_CARD:
+            return self._dispatch_diagnostics(action)
         if name == "remote_controller":
             if action == "start":
                 if self._state is None:

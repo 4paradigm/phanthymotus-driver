@@ -26,5 +26,6 @@ cards:
   - { name: joint_state, type: sensor }
   - { name: battery, type: sensor }
   - { name: loco_state, type: sensor }
+  - { name: device_diagnostics, type: sensor }
   - { name: remote_controller, type: sensor }
   - { name: lidar_cloud, type: sensor }

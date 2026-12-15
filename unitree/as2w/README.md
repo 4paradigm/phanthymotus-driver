@@ -55,6 +55,14 @@ as `[vx, vy, vz, wx, wy, wz]`, with unmeasured axes represented by `null`.
 It reports vx, vy and yaw speed; no pose is declared. `start` and `info`
 return both output ports and the `odom_interface` declaration.
 
+The `device_diagnostics` sensor publishes `data/json` at
+`/<namespace>/state/device_diagnostics` while started. Its `read` action
+returns the same snapshot. `error_code` is the raw vendor sport-state value
+and becomes `null` when the observation is missing, invalid, or at least
+one second old. `status`, `fresh`, `age_s` and `last_received_at_ms` describe
+the sample. The driver's local receive time is used for freshness.
+Interpret code values using the robot's firmware-specific documentation.
+
 The vendor-shaped `loco/state` JSON names its vectors explicitly as
 `velocity_x/y/z` and `position_x/y/z`; numeric suffixes are not published.
 Its planar velocity and position retain the firmware's odometry-world axes.
