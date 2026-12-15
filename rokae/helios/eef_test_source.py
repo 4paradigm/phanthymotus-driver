@@ -19,6 +19,8 @@ class EefTestSource:
     MODES = ("preview", "missing_obs", "stale_obs", "hold", "micro_z")
     LIFT_M = 0.003
     PERIOD_S = 4.0
+    START_TIMEOUT_S = 8.0
+    HOLD_S = 2.0
     MOTION = {"execute_hold": "hold", "execute_micro_z": "micro_z"}
 
     def __init__(self, namespace, ros2, servo, *, completion=None):
@@ -176,7 +178,7 @@ class EefTestSource:
         self.last_target = origin
         self.last_tick = now
         self.motion_start = None
-        self.deadline = now + 2.0
+        self.deadline = now + self.START_TIMEOUT_S
         self.result = {"state": "running", "sent": 0, "side": side, "peak_actual_mm": 0.0}
 
     def _micro_target(self, packet, status, now):
@@ -204,7 +206,7 @@ class EefTestSource:
             try:
                 now = time.monotonic()
                 if now >= self.deadline:
-                    if self.mode == "micro_z" and self.motion_start is None:
+                    if self.mode in self.MOTION.values() and self.motion_start is None:
                         self._finish("error", "Servo did not enter running state")
                     else:
                         self._finish("completed", "End of stream")
@@ -212,17 +214,46 @@ class EefTestSource:
                 status = self.servo.info()
                 if (self.servo.thread is not self.session or status["side"] != self.side
                         or status["input_topic"] != self.topic or not status["enabled"]
-                        or status["state"] not in ("waiting", "running") or self.servo.cancelled.is_set()):
+                        or status["state"] not in ("waiting", "preparing", "running")
+                        or self.servo.cancelled.is_set()):
                     self._finish("error", "Servo session changed or stopped")
+                    return
+                if status["state"] == "preparing" and self.motion_start is None:
+                    if self.mode == "micro_z":
+                        self.last_tick = now
+                    return
+                if status["state"] != "running" and self.motion_start is not None:
+                    self._finish("error", "Servo no longer running")
                     return
                 packet = self._packet(status, int(time.time() * 1000))
                 if self.mode == "micro_z":
                     self._micro_target(packet, status, now)
+                elif self.mode == "hold" and self.motion_start is None and status["state"] == "running":
+                    self.motion_start = now
+                    self.deadline = now + self.HOLD_S
                 self.publish(json.dumps(packet, allow_nan=False))
                 self.seq += 1
                 self.result.update(last_packet=packet, sent=self.result["sent"] + 1)
             except Exception as exc:
                 self._finish("error", str(exc))
+
+    def _receiver_blocker(self, status):
+        if not status["enabled"]:
+            return "servo_eef is disabled in this deployment"
+        topic = status["input_topic"]
+        if not topic:
+            return "servo_eef has no input topic; connect this source and start the receiver"
+        if topic != self.topic:
+            return f"servo_eef is connected to {topic}; expected {self.topic}"
+        state = status["state"]
+        if state != "waiting":
+            detail = status.get("reason")
+            return f"servo_eef is {state}" + (f": {detail}" if detail else "; expected waiting")
+        if self.servo.cancelled.is_set():
+            return "servo_eef is stopping; wait for the receiver to stop"
+        if self.servo.thread is None:
+            return "servo_eef has no active session; start or resume the receiver"
+        return None
 
     def dispatch(self, action, args):
         with self.lock:
@@ -244,31 +275,34 @@ class EefTestSource:
                     raise RuntimeError("Test already running")
                 if action == "run_test" and self.mode == "hold":
                     raise ValueError("Use execute_hold with confirm=true")
+                if action in self.MOTION and (args.get("confirm") is not True or self.mode != self.MOTION[action]):
+                    raise ValueError(f"{action} requires matching mode and confirm=true")
+                status = self.servo.info()
+                if self.mode != "preview":
+                    blocker = self._receiver_blocker(status)
+                    if blocker:
+                        return {"state": "unavailable", "reason": blocker,
+                                "receiver_state": status["state"], "receiver_input_topic": status["input_topic"]}
                 if action in self.MOTION:
-                    if args.get("confirm") is not True or self.mode != self.MOTION[action]:
-                        raise ValueError(f"{action} requires matching mode and confirm=true")
                     callback = self.completion
                     if callback is None:
                         endpoint = os.environ.get("AGENT_CORE_URL", "https://127.0.0.1:15678").rstrip("/")
                         callback = partial(notify_core, endpoint=endpoint,
                                            context=core_tls_context(endpoint), tool_name=self.PREFIX)
                     admission = AcceptedTeachAction(self.PREFIX)
-                status = self.servo.info()
                 now = int(time.time() * 1000)
                 if self.mode == "preview":
                     sample = {"actual_tcp": [0, 0, 0, 0, 0, 0, 1], "actual_tcp_stamp_ms": now}
                     self.result = {"state": "preview", "sent": 0, "sample": self._packet(sample, now)}
                 else:
-                    if (not status["enabled"] or status["input_topic"] != self.topic
-                            or status["state"] != "waiting" or self.servo.thread is None
-                            or self.servo.cancelled.is_set()):
-                        return {"state": "unavailable", "reason": "Connect and start servo_eef first"}
                     packet = self._packet(status, now)
                     if self.mode == "micro_z":
                         self._prepare_micro(action, status, packet["values"])
                     else:
                         self.side = status["side"]
-                        self.deadline = time.monotonic() + 2.0
+                        self.motion_start = None
+                        timeout = self.START_TIMEOUT_S if self.mode == "hold" else self.HOLD_S
+                        self.deadline = time.monotonic() + timeout
                         self.session = self.servo.thread
                         self.result = {"state": "running", "sent": 0, "side": self.side}
                     if action in self.MOTION:

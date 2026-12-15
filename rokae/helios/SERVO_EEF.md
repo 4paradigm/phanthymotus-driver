@@ -10,7 +10,7 @@
 2. 在受控验收环境确认 `receiver.enabled=true`，连接 `eef_test_source` 的 `control/eef` 输出到 `servo_eef` 的输入。无需回接状态线，源卡从同一进程读取选定臂的实际 TCP。
 3. 选择测试模式，启动两张卡。启动源卡只准备话题。确认 `receiver.side` 和实际手臂一致，接收端为 `waiting` 且已有 `actual_tcp`。`run_test` 仅用于预览和时间戳拒绝测试，不能执行保持或微动。
 4. 先分别验证 `missing_obs` 和 `stale_obs`，查看 `receiver.command_rejection` 是否对应缺失和过期。切换用例前停止两张卡并重新启动，避免混用旧状态。
-5. `hold` 的独立动作 `execute_hold` 会申请真实控制权并进入 ServoL，仅限现场具备停机条件时使用。它只回送新鲜实测位姿，2 秒后断流。源卡 `stop_sending` 只停止发包，主动停机使用接收端 `pause` 或 `stop_and_disconnect`。
+5. `hold` 的独立动作 `execute_hold` 会申请真实控制权并进入 ServoL，仅限现场具备停机条件时使用。测试源在准备阶段暂停发包。接收端确认开始跟随后，测试源回送新鲜实测位姿 2 秒，再停止发包。源卡 `stop_sending` 只停止发包，主动停机使用接收端 `pause` 或 `stop_and_disconnect`。
 
 `execute_hold` 和 `execute_micro_z` 每次都要求本次调用明确传入布尔值 `confirm=true`。首次响应中的 `action_id` 只表示受理。`stopping` 表示等待停止结果；同一会话停止确认后才可通过 ACP 返回 `completed`。核对 `receiver.stop_confirmed` 和实际停稳情况；`acp_error` 表示回执未确认送达。
 
@@ -41,7 +41,7 @@ ServoL 只向选定臂发送目标（左臂 `part=1`，右臂 `part=2`）。按 
 每条指令必须携带 `obs_stamp_ms`，即生成该指令所依据的观测采集时间（Unix 毫秒）。缺少该字段或观测已过期（有效期 500 ms）时，驱动拒绝指令。不要用指令生成时间 `stamp_ms` 代替采集时间。
 
 - 卡片设置选择左右臂，连接上游的 `control/eef`。驱动先读状态，收到有效目标后才申请 iNex 控制权并进入 ServoL。
-- `motus.control/1` 的 `mode` 为 `eef_pose`，`dof` 为 7，`values` 的顺序为 `[x,y,z,qx,qy,qz,qw]`。位置用米，姿态用单位四元数，坐标系为 iNex 整机基座 `world`。设备在 HMI 中应已准备好选定臂、静止且处于关节位置档或笛卡尔位置档。若选定臂只留下空闲的 ServoL 模式，卡片取得控制权后会先清回空闲规划档，再进入新会话。结束时恢复进入前上报的位置档。
+- `motus.control/1` 的 `mode` 为 `eef_pose`，`dof` 为 7，`values` 的顺序为 `[x,y,z,qx,qy,qz,qw]`。位置用米，姿态用单位四元数，坐标系为 iNex 整机基座 `world`。设备在 HMI 中应已准备好选定臂、静止且处于关节位置档或笛卡尔位置档。若选定臂只留下空闲的 ServoL 模式，卡片取得控制权后会先清回空闲规划档，再进入新会话。模式切换会等待控制器连续上报两帧匹配的规划档和位置档。准备阶段显示 `preparing`，确认后重新发布实测 TCP 并等待新指令。结束时恢复进入前上报的位置档。
 - `state/joint` 的输出描述见 `info.state_interface`。`fields.values` 描述消息的 `values`：按 `joint_names` 排列的七轴关节角（弧度）。`fields.eef` 描述消息的 `eef`：实测 TCP，复用 `info.control_interface` 的顺序、单位和坐标系（`world`，米，四元数 `xyzw`）。比较指令和反馈时，用指令的 `values` 对比反馈的 `eef`。`stamp_ms` 为反馈接收时间（Unix 毫秒）。
 - 驱动从最多 50 Hz 的连续目标中只保留未处理的最新一条。
 - 会话内的目标限于启用时实测 TCP 周围 50 mm 和 15°。主动暂停、目标过期、反馈丢失或超出边界时退出跟随。驱动请求停止、核对停稳并退出 ServoL 后才确认停止。暂停后需要 `resume` 和新指令。

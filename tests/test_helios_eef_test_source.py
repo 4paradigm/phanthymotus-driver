@@ -59,6 +59,44 @@ def test_motion_requires_explicit_boolean_each_time(pair, mode, action):
     source.completion.assert_not_awaited()
 
 
+@pytest.mark.parametrize("blocker,expected", [
+    ("disabled", "disabled in this deployment"),
+    ("unwired", "no input topic"),
+    ("wrong_topic", "connected to /other/target"),
+    ("paused", "is paused: TCP command stream expired"),
+    ("preparing", "is preparing"),
+    ("error", "is error: iNex planner fault"),
+    ("stopping", "is stopping"),
+    ("no_thread", "no active session"),
+])
+def test_hold_reports_why_receiver_is_unavailable(pair, blocker, expected):
+    source, servo = pair
+    source.dispatch("start", {"mode": "hold"})
+    if blocker == "disabled":
+        servo.enabled = False
+    elif blocker == "unwired":
+        servo.input_topic = None
+    elif blocker == "wrong_topic":
+        servo.input_topic = "/other/target"
+    elif blocker == "stopping":
+        servo.cancelled.set()
+    elif blocker == "no_thread":
+        servo.thread = None
+    else:
+        reasons = {"paused": "TCP command stream expired", "error": "iNex planner fault"}
+        servo._report(state=blocker, reason=reasons.get(blocker))
+
+    response = source.dispatch("execute_hold", {"confirm": True})
+    assert response["state"] == "unavailable"
+    assert expected in response["reason"]
+    assert response["receiver_state"] == servo.info()["state"]
+    assert response["receiver_input_topic"] == servo.input_topic
+    assert "action_id" not in response
+    source._tick()
+    assert servo._take() is None
+    source.completion.assert_not_awaited()
+
+
 def test_canvas_stop_sending_cancels_preview_and_active_stream(pair):
     source, servo = pair
     assert "stop_sending" in source.get_tool()["inputSchema"]["x-action-params"]
@@ -112,6 +150,38 @@ def test_wire_admission_and_stop(pair, mode, expected):
     source.dispatch("stop", {})
     source._tick()
     assert servo._take() is None
+
+
+def test_hold_waits_for_mode_transition_before_timing_the_hold(pair, monkeypatch):
+    source, servo = pair
+    now = 10.0
+    monkeypatch.setattr(time, "monotonic", lambda: now)
+    source.dispatch("start", {"mode": "hold"})
+    action_id = execute(source, "execute_hold")
+    source._tick()
+    assert servo._take() is not None
+
+    servo._report(state="preparing", actual_tcp_stamp_ms=0)
+    now += 3
+    source._tick()
+    assert source.dispatch("info", {})["sent"] == 1
+    assert servo._take() is None
+    source.completion.assert_not_awaited()
+
+    servo._report(state="waiting", actual_tcp_stamp_ms=int(time.time() * 1000))
+    source._tick()
+    assert servo._take()["values"] == list(POSE)
+    assert source.motion_start is None
+
+    servo._report(state="running")
+    source._tick()
+    assert servo._take()["values"] == list(POSE)
+    assert source.deadline == now + 2
+    now += 2.01
+    servo._report(state="paused", reason="TCP command stream expired", stop_confirmed=True)
+    source._tick()
+    result = receipt(source)
+    assert (result["action_id"], result["state"], result["stop_confirmed"]) == (action_id, "completed", True)
 
 
 @pytest.mark.parametrize("event", ["expired", "restart", "cancel", "stale_feedback"])

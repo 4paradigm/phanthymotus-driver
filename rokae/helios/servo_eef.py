@@ -24,6 +24,7 @@ SERVO_L_MODE = 5
 JOINT_POSITION = 1
 CARTESIAN_POSITION = 3
 FEEDBACK_TIMEOUT_S = 0.25
+MODE_CONFIRM_TIMEOUT_S = 1.5
 COMMAND_TIMEOUT_MS = 250
 POSE_NAMES = ("x", "y", "z", "qx", "qy", "qz", "qw")
 # Bound the first deployment to a small neighbourhood of its measured start.
@@ -251,6 +252,31 @@ class ServoSession(InexSession):
                                f"last_fault={selected.get('last_fault')!r}, "
                                f"waypoint_total={selected.get('waypoint_total')!r})")
 
+    async def confirm_plan_mode(self, mode, profile):
+        # An SDK acknowledgement does not drain HMI messages already queued
+        # on the WebSocket. Allow the reported mode and profile time to converge.
+        deadline = time.monotonic() + MODE_CONFIRM_TIMEOUT_S
+        observed_mode = observed_profile = None
+        matches = 0
+        while (now := time.monotonic()) < deadline:
+            self.require_lease()
+            if now - self.lease_renewed_at >= LEASE_HEARTBEAT_S:
+                await asyncio.wait_for(self.renew_lease(), timeout=deadline - now)
+            try:
+                await self.sample(deadline=deadline)
+            except (asyncio.TimeoutError, TimeoutError):
+                break
+            observed_mode = self.messages[PLAN][1][self.group].get("plan_mode")
+            observed_profile = self.messages[SYSTEM][1].get("profile")
+            if (observed_mode, observed_profile) == (mode, profile):
+                matches += 1
+                if matches == 2:
+                    return
+            else:
+                matches = 0
+        raise TimeoutError(f"iNex {self.group} did not confirm plan_mode={mode}, profile={profile} "
+                           f"(last plan_mode={observed_mode!r}, profile={observed_profile!r})")
+
     async def enter(self):
         async with self.lock:
             await self.ready_feedback()
@@ -261,18 +287,15 @@ class ServoSession(InexSession):
                 # A previous owner can leave an idle ServoL planner behind.
                 # Reset the selected partition under the lease before arming a new stream.
                 await self.exchange_native("servo_l_idle", ())
-                await self.sample()
+                await self.confirm_plan_mode(0, profile)
                 self.check(streaming=False)
-                if (self.messages[PLAN][1][self.group]["plan_mode"] != 0
-                        or self.messages[SYSTEM][1]["profile"] != profile):
-                    raise RuntimeError("iNex did not confirm the idle planner reset in the original position profile")
             # A write whose reply is lost can still switch the profile or arm ServoL.
             # Publish the cleanup marker only after the last read-only preflight.
             self.restore_profile = profile
             if profile == JOINT_POSITION:
                 await self.rpc("robot/set_motion_profile", {"part": self.part, "profile": CARTESIAN_POSITION})
             await self.exchange_native("servo_l_mode", ())
-            await self.sample()
+            await self.confirm_plan_mode(SERVO_L_MODE, CARTESIAN_POSITION)
             self.check(streaming=True)
 
     async def send(self, pose, deadline, cancelled):
@@ -309,9 +332,7 @@ class ServoSession(InexSession):
                 # Reapplying the same Cartesian profile can leave the plan mode unchanged.
                 # Standstill is already confirmed before explicitly selecting idle.
                 await self.exchange_native("servo_l_idle", ())
-                await self.sample()
-            if self.messages[PLAN][1].get(self.group, {}).get("plan_mode") != 0:
-                raise RuntimeError("iNex did not confirm exit from ServoL")
+            await self.confirm_plan_mode(0, self.restore_profile)
 
 
 class HeliosServoEef:
@@ -608,6 +629,7 @@ class HeliosServoEef:
                     if not self.motion_gate.acquire(blocking=False):
                         raise RuntimeError("a Helios teaching or ServoL session already owns the arm")
                     acquired = True
+                    self._report(state="preparing")
                     await session.acquire_lease()
                     await session.open_native(self.url, self.side)
                     if self.cancelled.is_set():
@@ -620,6 +642,9 @@ class HeliosServoEef:
                     anchor = pose
                     sink = new_sink(pose)
                     self._take()
+                    stamp = self._publish(session, pose)
+                    self._report(state="waiting", actual_tcp=pose, actual_tcp_stamp_ms=stamp)
+                    next_feedback = time.monotonic() + 0.1
                     deadline = time.monotonic() + COMMAND_TIMEOUT_MS / 1000
                     continue
                 deadline = outcome.expires_at_ms / 1000
