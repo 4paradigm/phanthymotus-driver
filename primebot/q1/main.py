@@ -5,6 +5,7 @@ from common.vendor_runtime import run_driver
 from battery import BatteryCard
 from expression import ExpressionCard
 from joints import JointsCard
+from led import LedCard
 from mic import MicCard
 from preset_postures import PresetPosturesCard
 from loco import LocoCard
@@ -13,9 +14,8 @@ from vendor_link import VendorLink, run_link
 from tts import NativeTtsCard
 from vision_capture import VisionCaptureCard
 
-
 def build_plugins(config, namespace, ros):
-    # One vendor DDS process serves battery, postures, locomotion, state and TTS.
+    # The vendor DDS cards share a single connection to the Q1.
     # The microphone publishes straight to the core domain.
     state = LocoStateCard(namespace, ros)
     link = VendorLink(config["ros"]["robot_domain_id"],
@@ -24,6 +24,7 @@ def build_plugins(config, namespace, ros):
     return [
         state,
         BatteryCard(namespace, ros, link),
+        LedCard(link, config.get("light", {})),
         PresetPosturesCard(link),
         NativeTtsCard(link),
         mic,
@@ -33,7 +34,6 @@ def build_plugins(config, namespace, ros):
         VisionCaptureCard(config.get("vision_capture", {}),
                           pulse_server=mic.pulse_server, pulse_source=mic.source),
     ]
-
 
 if __name__ == "__main__":
     run_driver(__file__, "primebot-q1-driver", "primebot-q1-device-bundle", build_plugins)

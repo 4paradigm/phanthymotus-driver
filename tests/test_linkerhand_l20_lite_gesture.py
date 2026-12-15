@@ -19,13 +19,39 @@ from modbus_device import build_plugins
 
 
 class FakeHand:
+    """Stands in for MultiHandPlugin: owns the bus lock, the command lock and
+    the peer registries every card on this RS-485 bus goes through."""
+
     def __init__(self, sides=None):
         self.config = {"side": "right", "serial_port": "/dev/fake"}
         self._bus_lock = threading.RLock()
+        self.command_lock = threading.RLock()
         self.sides = sides or {"right": "/dev/fake"}
+        self.motion_peers = []
+        self.stream_peers = []
+        self.preempted = []
 
     def _discover(self):
         return dict(self.sides)
+
+    def open_connection(self, side, port):
+        from modbus_device import L20LiteConnection
+
+        return L20LiteConnection({**self.config, "side": side, "serial_port": port})
+
+    def register_motion_peer(self, peer):
+        self.motion_peers.append(peer)
+
+    def register_stream_peer(self, peer):
+        self.stream_peers.append(peer)
+
+    def preempt_streams(self, reason):
+        self.preempted.append(reason)
+        for peer in list(self.stream_peers):
+            peer.pause_all_streams(reason)
+
+    def is_moving(self):
+        return any(peer.is_moving() for peer in self.motion_peers)
 
 
 def config():
