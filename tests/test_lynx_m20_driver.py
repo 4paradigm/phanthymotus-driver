@@ -404,6 +404,65 @@ class LynxM20ContractTests(unittest.TestCase):
         sleep = plugin.dispatch("auto_sleep", {"enabled": True, "minutes": 10})
         self.assertEqual({"Auto": True, "Sleep": False, "Time": 10}, sleep["items"])
 
+    def test_all_card_lifecycle_dispatch_is_separate_from_business_commands(self):
+        from unittest.mock import Mock
+        from common.vendor_runtime import DriverBundle
+
+        nodes = Mock()
+        nodes.streams = {"imu": {"topic": "/host/lynx_m20/imu", "format": "data/json"},
+                         "odometry": {"topic": "/host/lynx_m20/odometry", "format": "data/odometry"}}
+        nodes.rtsp_streams = {"camera_front": {"url": "rtsp://robot/front", "format": "video/h265"}}
+        nodes.diagnostic_topics = {name: [{"topic": f"/host/lynx_m20/{name}", "format": "data/json"}]
+                                   for name in m20.DIAGNOSTICS}
+        nodes.motion_event_topic = "/host/lynx_m20/motion_events"
+        plugins = [m20.M20StatePlugin(nodes), m20.M20MotionPlugin(nodes),
+                   m20.M20MotionEventsPlugin(nodes), m20.M20ChargePlugin(nodes),
+                   m20.M20DevicePlugin(nodes), m20.M20ProNavigationPlugin(nodes)]
+        bundle = DriverBundle(plugins)
+        for definition in bundle.get_all_tools():
+            name = definition["name"]
+            with self.subTest(card=name):
+                nodes.reset_mock()
+                if definition["type"] == "resource":
+                    self.assertIn("urdf", bundle.dispatch(name, {}))
+                    continue
+                self.assertEqual("ready", bundle.dispatch(name, {"action": "info"})["state"])
+                expected = "running" if definition["type"] == "sensor" else "ready"
+                self.assertEqual(expected, bundle.dispatch(name, {"action": "start"})["state"])
+                self.assertEqual("idle", bundle.dispatch(name, {"action": "stop"})["state"])
+                nodes.native.request.assert_not_called()
+                nodes.charge_pub.publish.assert_not_called()
+                nodes.publish_motion_state.assert_not_called()
+                nodes.publish_motion_event.assert_not_called()
+                if name == "motion":
+                    nodes.stop_velocity.assert_called_once()
+                else:
+                    nodes.stop_velocity.assert_not_called()
+                nodes.close.assert_not_called()
+
+    def test_charging_actions_have_distinct_names_and_keep_protocol(self):
+        from unittest.mock import Mock
+        nodes = Mock()
+        plugin = m20.M20ChargePlugin(nodes)
+        actions = plugin.get_tool()["inputSchema"]["properties"]["action"]["enum"]
+        self.assertEqual({"start_charging", "stop_charging", "reset"}, set(actions))
+        for action, value in (("start_charging", 1), ("stop_charging", 0), ("reset", 2)):
+            plugin.dispatch(action, {"transport": "native"})
+            nodes.native.request.assert_called_with(2, 24, {"Charge": value})
+        nodes.reset_mock()
+        with self.assertRaises(ValueError):
+            plugin.dispatch("unknown", {})
+        nodes.native.request.assert_not_called()
+
+    def test_unknown_device_and_navigation_actions_fail_without_commands(self):
+        from unittest.mock import Mock
+        for cls in (m20.M20DevicePlugin, m20.M20ProNavigationPlugin):
+            nodes = Mock()
+            plugin = cls(nodes)
+            with self.assertRaises(ValueError):
+                plugin.dispatch("unknown", {"enabled": True, "x": 1, "y": 2, "yaw": 0})
+            nodes.native.request.assert_not_called()
+
     def test_standard_and_pro_boundaries_are_explicit(self):
         config = (DRIVER / "config.yaml").read_text()
         source = (DRIVER / "device.py").read_text()
@@ -447,6 +506,11 @@ class LynxM20ContractTests(unittest.TestCase):
         text_suffixes = {".md", ".py", ".yaml", ".yml", ".txt", ""}
         files = [path for path in DRIVER.glob("*") if path.suffix in text_suffixes]
         stale = [str(path) for path in files if path.is_file() and old_model in path.read_text().lower()]
+        # The repository also supports the other robot; only inspect the M20 rows.
+        for path in (ROOT / "README.md", ROOT / "README_zh.md"):
+            rows = [line for line in path.read_text(encoding="utf-8").splitlines() if "deep_robotics/lynx_m20" in line]
+            if any(old_model in row.lower() for row in rows):
+                stale.append(str(path))
         self.assertEqual([], stale)
 
     def test_build_selector_metadata_is_english(self):

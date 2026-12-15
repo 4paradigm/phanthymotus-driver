@@ -1,91 +1,149 @@
-"""Publish Core DDS samples in a process with its own FastDDS profile."""
-
+"""Process-isolated Core DDS publishing with bounded per-topic queues."""
 from __future__ import annotations
 
 import multiprocessing
 import os
+import signal
+import threading
 from pathlib import Path
 from queue import Empty, Full
 from types import SimpleNamespace
 
-from common import logsafe
+
+def enqueue_sample(pending, sample, *, latest_only):
+    """Keep newest continuous samples; never evict an accepted ordered event."""
+    try:
+        pending.put_nowait(sample)
+        return True
+    except Full:
+        if not latest_only:
+            return False
+    try:
+        pending.get_nowait()
+    except Empty:
+        pass
+    try:
+        pending.put_nowait(sample)
+        return True
+    except Full:
+        return False
+
+
+CORE_DOMAIN = 42
 
 
 class CoreBridge:
-    def __init__(self, profile, domain, clock):
+    def __init__(self, profile):
         if not Path(profile).is_file():
             raise RuntimeError(f"Missing Agent Core FastDDS profile: {profile}")
-        self._profile = profile
-        self._domain = domain
-        self._clock = clock
+        self._profile = str(profile)
         self._context = multiprocessing.get_context("spawn")
         self._stop = self._context.Event()
         self._lanes = []
         self._worker = None
 
-    def get_clock(self):
-        return self._clock
-
-    def create_publisher(self, msg_type, topic, _depth):
+    def create_publisher(self, msg_type, topic, depth, *, latest_only=None):
         from rclpy.serialization import serialize_message
 
-        pending = self._context.Queue(maxsize=1)
+        if self._worker is not None or self._stop.is_set():
+            raise RuntimeError("Register Core publishers before bridge startup")
+        depth = int(depth)
+        if depth < 1 or any(lane[1] == str(topic) for lane in self._lanes):
+            raise ValueError("Invalid queue depth or duplicate Core topic")
+        if latest_only is None:
+            latest_only = not str(topic).endswith("/motion_events")
+        pending = self._context.Queue(maxsize=1 if latest_only else depth)
         package = msg_type.__module__.split(".", 1)[0]
-        self._lanes.append((pending, str(topic), f"{package}/msg/{msg_type.__name__}"))
+        self._lanes.append((pending, str(topic), f"{package}/msg/{msg_type.__name__}", depth))
+        dropped = 0
+        lock = threading.Lock()
 
         def publish(message):
-            if self._stop.is_set():
+            nonlocal dropped
+            if self._stop.is_set() or (self._worker is not None and not self._worker.is_alive()):
+                # The watchdog initiates safe shutdown; telemetry failures must
+                # not prevent the existing motion-stop and resource cleanup.
                 return
             encoded = serialize_message(message)
-            try:
-                pending.put_nowait(encoded)
-            except Full:
+            with lock:
                 try:
-                    pending.get_nowait()
-                    pending.put_nowait(encoded)
-                except (Empty, Full):
-                    pass
-            except ValueError:
-                if not self._stop.is_set():
+                    accepted = enqueue_sample(pending, encoded, latest_only=latest_only)
+                except ValueError:
+                    if self._stop.is_set():
+                        return
                     raise
+                if not accepted:
+                    dropped += 1
+                    if dropped == 1 or dropped % 100 == 0:
+                        print(f"[dds-bridge] dropped samples topic={topic!r} count={dropped}", flush=True)
 
         return SimpleNamespace(publish=publish)
 
     def start(self):
+        if self._worker is not None or self._stop.is_set():
+            raise RuntimeError("Core bridge already started or stopped")
         ready = self._context.Event()
         self._worker = self._context.Process(
             target=_publish_core,
-            args=(self._profile, self._domain, self._lanes, self._stop, ready),
-            name="lynx-m20-core-dds",
-            daemon=True,
+            args=(self._profile, CORE_DOMAIN, self._lanes, self._stop, ready),
+            name="lynx-m20-core-dds", daemon=True,
         )
-        self._worker.start()
-        if not ready.wait(10):
+        try:
+            self._worker.start()
+            for _ in range(100):
+                if ready.wait(0.1) and self._worker.is_alive():
+                    break
+                if not self._worker.is_alive():
+                    raise RuntimeError("Agent Core DDS publisher exited during startup")
+            else:
+                raise RuntimeError("Agent Core DDS publisher did not start")
+        except BaseException:
             self.destroy_node()
-            raise RuntimeError("Agent Core DDS publisher did not start")
+            raise
+        threading.Thread(target=self._monitor_worker, daemon=True,
+                         name="lynx-m20-core-watchdog").start()
+
+    def _monitor_worker(self):
+        # Reuse the existing Driver shutdown/restart lifecycle, rather than
+        # keep an HTTP endpoint registered after all Core telemetry stops.
+        while not self._stop.wait(0.25):
+            if self._worker is not None and not self._worker.is_alive():
+                if not self._stop.is_set():
+                    os.kill(os.getpid(), signal.SIGTERM)
+                return
 
     def destroy_node(self):
         if self._stop.is_set():
             return
         self._stop.set()
-        if self._worker is not None:
+        if self._worker is not None and self._worker.pid is not None:
             self._worker.join(timeout=2)
             if self._worker.is_alive():
                 self._worker.terminate()
                 self._worker.join(timeout=1)
-        for pending, _, _ in self._lanes:
+            if self._worker.is_alive():
+                self._worker.kill()
+                self._worker.join(timeout=1)
+        for pending, *_ in self._lanes:
             pending.cancel_join_thread()
             pending.close()
 
 
 def _publish_core(profile, domain, lanes, stop, ready):
+    from common import logsafe
     logsafe.install(check_fd=False)
+
+    # A spawned child selects its own profile before any ROS participant.
+    for key in ("FASTDDS_DEFAULT_PROFILES_FILE", "FASTDDS_BUILTIN_TRANSPORTS",
+                "ROS_DISCOVERY_SERVER", "ROS_SUPER_CLIENT"):
+        os.environ.pop(key, None)
     os.environ["FASTRTPS_DEFAULT_PROFILES_FILE"] = profile
     os.environ["ROS_DOMAIN_ID"] = str(domain)
+    os.environ["RMW_IMPLEMENTATION"] = "rmw_fastrtps_cpp"
+    os.environ["ROS_LOCALHOST_ONLY"] = "0"
 
     import rclpy
     from rclpy.node import Node
-    from rclpy.qos import qos_profile_sensor_data
     from rclpy.serialization import deserialize_message
     from rosidl_runtime_py.utilities import get_message
 
@@ -93,9 +151,10 @@ def _publish_core(profile, domain, lanes, stop, ready):
     node = Node("lynx_m20_driver_core")
     try:
         publishers = []
-        for pending, topic, type_name in lanes:
+        for pending, topic, type_name, depth in lanes:
             msg_type = get_message(type_name)
-            publishers.append((pending, msg_type, node.create_publisher(msg_type, topic, qos_profile_sensor_data)))
+            # Preserve the existing integer-depth (reliable) publisher QoS.
+            publishers.append((pending, msg_type, node.create_publisher(msg_type, topic, depth)))
         ready.set()
         while not stop.is_set():
             for pending, msg_type, publisher in publishers:
@@ -106,6 +165,8 @@ def _publish_core(profile, domain, lanes, stop, ready):
                 publisher.publish(deserialize_message(data, msg_type))
             stop.wait(0.005)
     finally:
-        node.destroy_node()
-        if rclpy.ok():
-            rclpy.shutdown()
+        try:
+            node.destroy_node()
+        finally:
+            if rclpy.ok():
+                rclpy.shutdown()

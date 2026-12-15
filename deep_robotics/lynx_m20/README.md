@@ -38,10 +38,46 @@ Dockerfile 会在解压和编译前再次校验 SHA256。归档内保留上游 `
 
 供应商文档未提供舞蹈、自定义特技或关节位置控制接口，本 Driver 不虚构这些能力。
 
-## 验证状态
+## 标准部署与共享运行时
 
-镜像将 `deploy/service.yml` 打包为 `/deploy/service.yml`，供 Motus 画布部署和 PR Bot 的 `run-pr-image.sh` 使用。服务默认启动 M20 Pro，注册 Sensor 和 Actuator 卡。标准版机器可设置 `M20_MODEL_VARIANT=standard`。机身 DDS 使用通往 `basic_server` 的本机网卡，画布 DDS 由独立进程使用宿主机的 loopback 配置。
+- 使用公司 Dashboard / PR 镜像部署流程；镜像内的 `/deploy/service.yml` 是正式部署契约。使用 host 网络、只读 fleet DDS profile、固定 Driver ID 与有界日志。
+- 本体 ROS Domain 0 由内核到 basic_server 的路由选择机器人侧 IPv4 地址（已知 10.21.31.0/24 或 10.21.33.0/24），不允许回退到全网卡。独立 spawn 进程（`domain_bridge.py`）负责 Core Domain 42，使用 fleet 的 `dds-local.xml`；父进程不创建 Core DDS context，因此 `config.yaml` 中 `ros.core_domain_id` 为 `null`。缺失 profile 或机器人路由时启动失败，避免不隔离的 DDS。共享进程异常退出时 Driver 进入原有停止/容器重启流程。
+- 现场 M20 Pro 在公司 Compose 项目的持久部署环境中明确设置 `M20_MODEL_VARIANT=pro`，启动时环境变量优先于镜像配置；未设置时保持 standard 兼容。禁止用 Standard 镜像默认值替代现场 Pro 确认。不要直接修改运行容器的配置。Core 侧部署配置应核对实际生效值。
+- 各 Card 在组装阶段通过共享 `nodes.core.create_publisher` 注册 Topic，Bridge 启动前完成注册。连续数据采用有界最新值队列，运动事件保留已入队顺序，队满拒绝新事件并记录丢弃；不是可靠持久化事件总线。后续音频输入/控制订阅需独立验证其队列和生命周期，不能直接假定与输出等价。
+- 保留原有 Card、Topic 格式、原厂协议与控制路径。选配气体/云台授权及 Secret 由对应适配层声明，不纳入通用 Runtime。
+- Card 生命周期与业务动作分离：`info` 返回 `ready`，`start` 对传感器返回 `running`、对执行器返回 `ready`，`stop` 返回 `idle`；不得把通用启停映射为充电、导航或休眠命令。实际充电使用 `start_charging`/`stop_charging`（原 `start`/`stop` 名称保留给生命周期），实际运动停止使用 `stopmotion`，运动 Card 的生命周期停止仍执行安全停止。共享状态/运动事件发布器由 bundle 管理，Canvas 停止不会关闭其他 Card 的共享资源；该响应不证明硬件已停止发布。独立采样、录音或控制资源必须按各自 Card 契约验证停止及释放。
+- 新增或迁移 Card 必须通过生命周期/业务命令分离、共享资源所有权、显式业务动作与错误参数回归测试。注册和生命周期通过不代表真实硬件功能验收通过。
+- 回滚：使用公司部署入口恢复之前核验的镜像与持久配置；同一设备只运行一个完整 Driver。公共契约检查：`python scripts/check_service_yml.py deep_robotics/lynx_m20`，回归：`python -m unittest discover -s tests -p 'test_lynx_m20*.py'`。
+
+## 验证状态
 
 已在静止的 M20 Pro 实机上只读订阅 `/JOINTS_DATA` 和 `/IMU`，并确认现有驱动会持续转发原始关节数据。采集到的关节数据已在开发机回放，验证每帧能转换为完整的 16 关节骨架数据。
 
 新镜像的 `errors` 自动查询、画布骨架与实机动作的姿态和方向同步，仍需现场验证。运动状态转换、速度方向、选配件、充电及 Pro 导航也有待实机验收。联调前请确认系统版本为 V1.1.8、外接主机接入 `10.21.31.x` 或 `10.21.33.x` 网段，并确保没有与 `planner` 或 `charge_manager` 并发发布 `/NAV_CMD`。
+
+## Battery
+
+The read-only `battery` sensor uses `/BATTERY_DATA` (`drdds/msg/BatteryData`)
+in the robot domain and publishes JSON on `/{namespace}/state/battery` in the
+Core domain. Use `query` for the latest sample and `info` for source and stream
+status. Canvas `start` and `stop` control publication. Set
+`battery.enabled: false` to omit the card.
+
+The card reports SOC and confirmed units per slot (V, A, Ah). Empty slots
+report null SOC. The source timestamp is populated when the vendor sets it.
+Receipt time and freshness use the local wall and monotonic clocks,
+respectively. After three seconds without a frame, the card reports stale
+and clears measurements until a new frame arrives. The stream follows
+the BMS cadence (about 1 Hz). Aggregate SOC and temperature unit are unknown.
+The monitor and topic contract are based on PR #799.
+
+Canvas telemetry uses flat `bat1_` and `bat2_` prefixes for vendor slots 0
+and 1. Each exposes state, SOC (%), voltage (V), current (A), remaining and
+nominal capacity (Ah), and cycle count. The stream also includes freshness,
+data quality, SOC/voltage differences and minimum SOC. Field issues appear
+only when present. `query` adds the nested per-slot snapshot, receipt and
+source timestamps; `info` reports the stream status. Other BMS fields
+(production date, balancing, MOS, cell/NTC counts, serial number,
+temperatures) are not decoded.
+Consumers of the former `battery_0_*`/`battery_1_*` stream keys must switch
+to `bat1_*`/`bat2_*` respectively. The output topic and units are unchanged.

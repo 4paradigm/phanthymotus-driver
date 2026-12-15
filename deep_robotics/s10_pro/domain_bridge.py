@@ -154,10 +154,23 @@ class CoreSubscriber:
     def __init__(self, profile: str, topic: str, domain: int = 42):
         self._ctx = mp.get_context("spawn")
         self._messages = self._ctx.Queue(maxsize=1)
+        ready, notify = self._ctx.Pipe(duplex=False)
         self._process = self._ctx.Process(
-            target=_run_subscriber, args=(self._messages, profile, topic, int(domain)),
+            target=_run_subscriber, args=(self._messages, profile, topic, int(domain), notify),
             name="s10-pro-domain42-control", daemon=True)
-        self._process.start()
+        try:
+            try:
+                self._process.start()
+            finally:
+                notify.close()
+            if not ready.poll(10):
+                raise RuntimeError("Core velocity subscription startup timed out")
+            ready.recv_bytes()
+        except Exception as exc:
+            self.stop()
+            raise RuntimeError(f"Core velocity subscription did not start: {exc}") from exc
+        finally:
+            ready.close()
         self._dropped = 0
 
     def latest(self):
@@ -169,9 +182,13 @@ class CoreSubscriber:
                 return item
 
     def stop(self):
-        if self._process.is_alive():
-            self._process.terminate()
+        if self._process.pid is not None:
+            if self._process.is_alive():
+                self._process.terminate()
             self._process.join(timeout=1)
+            if self._process.is_alive():
+                self._process.kill()
+                self._process.join()
         self._messages.close()
 
 
@@ -245,7 +262,7 @@ def _run_audio_subscriber(messages, profile, topic, domain):
             rclpy.shutdown()
 
 
-def _run_subscriber(messages, profile, topic, domain):
+def _run_subscriber(messages, profile, topic, domain, ready):
     from common import logsafe
     logsafe.install(check_fd=False)
     os.environ["RMW_IMPLEMENTATION"] = "rmw_fastrtps_cpp"
@@ -260,6 +277,8 @@ def _run_subscriber(messages, profile, topic, domain):
     def receive(message):
         _put_latest(messages, message.data)
     node.create_subscription(String, topic, receive, 1)
+    ready.send_bytes(b"ready")
+    ready.close()
     try:
         rclpy.spin(node)
     except Exception as exc:
