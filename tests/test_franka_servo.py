@@ -437,6 +437,7 @@ class FrankaServoTests(unittest.TestCase):
         class FakeGripperSession:
             def __init__(self):
                 self.control_ready = True
+                self.fail_command = False
                 self.width = 0.04
                 self.max_width = 0.08
                 self.commands = []
@@ -453,6 +454,8 @@ class FrankaServoTests(unittest.TestCase):
                 }
 
             def command(self, owner, action, **kwargs):
+                if self.fail_command:
+                    raise RuntimeError("Franka Hand disconnected during command")
                 self.commands.append((owner, action, kwargs))
 
         class FakeMgr:
@@ -543,6 +546,17 @@ class FrankaServoTests(unittest.TestCase):
         self.assertEqual(rej.verdict, Verdict.REJECTED)
         self.assertIn("not homed", rej.reason.lower())
         # Preflight must reject before sending any arm target for the failed 8-DOF frame.
+        self.assertEqual(len(arm_sess.targets), 1)
+
+        # Even when snapshot reports ready, if grip.command() raises during dispatch,
+        # the frame must be rejected and no arm target may be transmitted.
+        grip_sess.control_ready = True
+        grip_sess.fail_command = True
+        clock.advance(33)
+        q_cmd_fail = [0.105, -0.2, 0.0, -1.5, 0.0, 1.5, 0.0, 0.0]
+        rej_dispatch = ok_plugin.ingest(make_command(clock, q_cmd_fail, seq=3))
+        self.assertEqual(rej_dispatch.verdict, Verdict.REJECTED)
+        self.assertIn("disconnected during command", rej_dispatch.reason.lower())
         self.assertEqual(len(arm_sess.targets), 1)
 
     def test_first_step_rebase_observation_requirement_and_max_ttl(self):

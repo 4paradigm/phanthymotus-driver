@@ -537,12 +537,15 @@ class FrankaServoPlugin:
                 self._announce_transition("motion_resumed", f"first_command_after_{resumed_from}")
             self._apply_fn(list(values), gripper)
             return
-        # Preflight gripper readiness before transmitting any arm target so a
-        # rejected 8-DOF command never causes an arm-only motion side effect.
+        # Preflight gripper readiness and arm servo session, then dispatch the
+        # gripper command before transmitting the arm target so a gripper
+        # dispatch failure never sends an arm-only target on a rejected frame.
         pending_gripper = self._prepare_gripper(values[ARM_DOF]) if len(values) > ARM_DOF else None
         arm_targets = list(values[:ARM_DOF])
         with self._lock:
             session, command_id = self._ensure_native_servo_locked()
+        if pending_gripper is not None:
+            self._dispatch_gripper(*pending_gripper)
         try:
             session.send_servo_target(self._owner, command_id, arm_targets)
         except RuntimeError as exc:
@@ -557,8 +560,6 @@ class FrankaServoPlugin:
                 session.send_servo_target(self._owner, command_id, arm_targets)
             else:
                 raise
-        if pending_gripper is not None:
-            self._dispatch_gripper(*pending_gripper)
         resumed_from = None
         with self._lock:
             if self._hold_reason is not None:
