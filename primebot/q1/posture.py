@@ -96,6 +96,10 @@ class PostureCard:
         pass
 
     def dispatch(self, action, args):
+        if action == "start":
+            return {"state": "running"}
+        if action == "stop":
+            return {"state": "idle"}
         if action != "info":
             return None
         with self.joints_card.lock:

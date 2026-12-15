@@ -53,6 +53,8 @@ class PostureEstimate(unittest.TestCase):
         joints._payload.return_value = payload(knee=1.8)
         card = PostureCard(joints)
         self.assertEqual(card.PREFIX, "posture")
+        self.assertEqual(card.dispatch("start", {}), {"state": "running"})
+        self.assertEqual(card.dispatch("stop", {}), {"state": "idle"})
         self.assertEqual(card.dispatch("info", {})["posture"], "squat")
         self.assertIsNone(card.dispatch("unsupported", {}))
 
