@@ -584,6 +584,15 @@ class Worker:
         reason = "cap_reached"
         stop_confirmed = False
         release_confirmed = False
+        # Sampled alignment trace for on-robot direction verification.
+        align_trace = []
+        last_trace_at = 0.0
+        if align:
+            try:
+                open(str(getattr(self, "vision_state_path",
+                                 "/tmp/helios-dock-vision.json")) + ".trace", "w").close()
+            except OSError:
+                pass
 
         # Safety cap must exceed nothing weird, and speed tiers must be sane.
         max_distance = max(0.05, min(float(max_distance), 1.0))
@@ -630,8 +639,27 @@ class Worker:
                         # lateral response, so a left-offset post (e_lat>0)
                         # needs a right nose bias (negative yaw).
                         yaw = -k_lat * e_lat + k_ang * e_ang
-                        twist.angular.z = max(-max_yaw_rate,
-                                              min(max_yaw_rate, yaw))
+                        yaw = max(-max_yaw_rate, min(max_yaw_rate, yaw))
+                        twist.angular.z = yaw
+                        # Sample ~5 Hz for the verification trace.  Also write
+                        # to a file so the on-robot direction can be observed
+                        # live (worker logs are suppressed by logsafe).
+                        if now - last_trace_at >= 0.2:
+                            sample = {"y": round(feats["y_median"], 3),
+                                      "a": round(feats["main_angle"], 1),
+                                      "e_lat": round(e_lat, 3),
+                                      "e_ang": round(e_ang, 1),
+                                      "yaw": round(yaw, 3)}
+                            align_trace.append(sample)
+                            last_trace_at = now
+                            try:
+                                trace_path = str(getattr(
+                                    self, "vision_state_path",
+                                    "/tmp/helios-dock-vision.json")) + ".trace"
+                                with open(trace_path, "a") as tf:
+                                    tf.write(json.dumps(sample) + "\n")
+                            except (OSError, ValueError):
+                                pass
                 if _task_error(await nav.async_send_third_expected_speed(twist),
                                "VMR speed command"):
                     reason = "speed_command_rejected"
@@ -658,8 +686,11 @@ class Worker:
             raise RuntimeError(
                 "VMR V-slot reverse stop not confirmed "
                 f"(zero={stop_confirmed}, release={release_confirmed})")
-        return {"state": "completed", "distance_m": round(travelled, 3),
-                "reason": reason, "duration_s": round(time.monotonic() - started, 2)}
+        result = {"state": "completed", "distance_m": round(travelled, 3),
+                  "reason": reason, "duration_s": round(time.monotonic() - started, 2)}
+        if align_trace:
+            result["align_trace"] = align_trace
+        return result
 
     async def _charge_async(self, job_id, pose, timeout, approach=True,
                             avoidance=None, coarse_dock=True, coarse_max_distance=0.3,

@@ -33,7 +33,7 @@ vslot_slow_when_remaining_m: 0.2  # 剩余距离小于此值时切慢速
 # 后深度相机闭环对准（独立进程 dock_vision 订阅 LOC -2，算 y中位数+主轴角）
 # 默认 false：真机先验证纠偏方向，确认后再打开。
 dock_vision_enabled: true     # 是否启动感知进程（写 /tmp/helios-dock-vision.json）
-vslot_align: false            # 是否在倒车最后一段启用闭环纠偏（验证后再改 true）
+vslot_align: true             # 验证版：启用后深度相机闭环纠偏（保守增益，验证符号）
 vslot_align_from_m: 0.35      # 剩余距离小于此值才开始纠偏（米）
 vslot_y_ref: -0.071           # 对准基准：车尾近处点云 y 中位数（米，实测）
 vslot_angle_ref: 90.2         # 对准基准：点云主轴角（度，实测）
