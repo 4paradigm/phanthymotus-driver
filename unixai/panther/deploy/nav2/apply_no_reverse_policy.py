@@ -13,7 +13,7 @@ from pathlib import Path
 
 ROTATION_SHIM = "nav2_rotation_shim_controller::RotationShimController"
 MPPI_CONTROLLER = "nav2_mppi_controller::MPPIController"
-FOLLOW_PATH_VX_MIN = "-0.20"
+FOLLOW_PATH_VX_MIN = "-0.10"
 PREFER_FORWARD_CRITIC = "PreferForwardCritic"
 LATTICE_PLANNER = "GridBased_SmacPlannerLattice"
 STRAIGHT_LINE_PLANNER = "GridBased_StraightLinePlanner"

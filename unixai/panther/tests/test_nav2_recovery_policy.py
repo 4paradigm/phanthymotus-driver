@@ -118,7 +118,7 @@ class Nav2RecoveryPolicyTest(unittest.TestCase):
         self.assertIn("xy_goal_tolerance: 0.15", patched)
         self.assertNotIn("xy_goal_tolerance: 0.10", patched)
         self.assertNotIn("xy_goal_tolerance: 0.25", patched)
-        self.assertIn("vx_min: -0.20", patched)
+        self.assertIn("vx_min: -0.10", patched)
         self.assertIn(
             'planner_plugins: ["GridBased_SmacPlanner2D_Planner"]',
             patched,
@@ -133,6 +133,7 @@ class Nav2RecoveryPolicyTest(unittest.TestCase):
         self.assertEqual(patched.count("track_unknown_space: true"), 2)
         self.assertNotIn("track_unknown_space: false", patched)
         self.assertNotIn("vx_min: 0.0", patched)
+        self.assertNotIn("vx_min: -0.20", patched)
         self.assertNotIn("vx_min: -0.4", patched)
         for line in ("vy_max: 0.15", "vy_min: -0.15", "vy_std: 0.02",
                      "ay_max: 0.3", "ay_min: -0.3"):

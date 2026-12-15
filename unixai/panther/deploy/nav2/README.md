@@ -5,7 +5,8 @@ negative `vx`, so the local controller can choose reverse motion even when the
 global path does not require it. The default recovery tree may also contain a
 `BackUp` action.
 
-`apply_no_reverse_policy.py` changes the deployed host files so that:
+`apply_no_reverse_policy.py` retains its legacy filename but changes the
+deployed host files to a forward-first policy with limited safe reverse:
 
 - `navigate_to_tag` and `navigate_to_pose` use the position-only
   `SmacPlanner2D` as the default planner; route mode remains unchanged.
@@ -16,8 +17,9 @@ global path does not require it. The default recovery tree may also contain a
 - `rotate_to_goal_heading` is disabled, so a matching final yaw cannot suppress
   the in-place turn toward the path direction.
 - During successful path following, MPPI may reverse at no more than
-  `0.20 m/s` (`vx_min: -0.20`). This supports final approaches where the goal
-  is behind the robot without permitting high-speed reverse motion.
+  `0.10 m/s` (`vx_min: -0.10`). This supports final approaches where the goal
+  is behind the robot without permitting high-speed reverse motion. MPPI
+  trajectories remain subject to full-footprint collision checking.
 - MPPI uses `PreferForwardCritic` with a `20.0` weight. Forward
   trajectories are preferred while the robot is more than `0.5 m` from the
   goal, with slow reverse remaining available as a final fallback.
@@ -49,7 +51,8 @@ global path does not require it. The default recovery tree may also contain a
 - Local and global costmaps use `track_unknown_space: true`, preserving unknown
   cells as non-free space.
 - The complete wrapped `BackUp` recovery branch is removed, so a planner
-  failure never triggers reverse recovery motion.
+  failure does not invoke Nav2's standalone `BackUp` action. This does not
+  disable bounded safe reverse in the `controlled_spatial` footprint escape.
 - The Nav2 behavior tree clears the costmaps and performs one
   collision-checked 360-degree in-place search per goal attempt.
 - If the search cannot complete because the footprint sweep is blocked, the
@@ -110,6 +113,8 @@ python3 deploy/nav2/apply_no_reverse_policy.py \
 ```
 
 The behavior tree remains safety-oriented: it clears costmaps, spins, and
-waits; it no longer drives the robot backward as a recovery action. Restart
-the host navigation launch after applying so the controller plugin and
-behavior tree are loaded again. Do not apply this during an active goal.
+waits; it no longer invokes the standalone `BackUp` action. Bounded safe
+reverse remains available through MPPI final approach control and the
+`controlled_spatial` footprint escape. Restart the host navigation launch after
+applying so the controller plugin and behavior tree are loaded again. Do not
+apply this during an active goal.

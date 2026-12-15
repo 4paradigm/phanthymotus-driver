@@ -279,8 +279,13 @@ the required pose checks complete.
   toward the clearer side. It then rotates toward the target path. If that
   still leaves the start lethal, it falls back to a 360-degree scan in
   15-degree steps and prefers a full-step-clear heading closest to the path.
-  Motion is limited to `0.05 m/s` and `0.20 rad/s` for at most 5 seconds. It
-  never backs up; any raw-collision or map-data failure returns to waiting.
+  Escape motion is limited to `0.15 m/s` and `0.20 rad/s`, with a shortest
+  clear-distance target and a deadline. Reverse is allowed as a limited safety
+  fallback, not as unrestricted recovery: candidate translations are sampled
+  along the path and require a clear rectangular footprint without increasing
+  footprint hazard. Execution stops or reselects a direction if hazard rises,
+  the robot leaves its translation corridor, map data becomes stale, or the
+  deadline expires.
   When the global costmap reaches cost 95 within the current heading lookahead,
   the Nav2 speed limiter publishes a 38% speed limit, which is about `0.15 m/s`
   for the configured `0.40 m/s` maximum speed. This limiter does not change the
