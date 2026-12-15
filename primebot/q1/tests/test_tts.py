@@ -65,7 +65,7 @@ def test_firmware_terminal(env, stop_mode, terminal, result):
         begin(env, args={"text": "test", "_trace": trace, "_completion": writer})
         wire_trace = trace + "_145z7tKg8FcZ530DKmvZo2g"
         observe(session, trace, 4, "other")
-        observe(session, wire_trace + "x", 4, "")
+        observe(session, wire_trace + "!", 4, "")
         for status in (1, 2):
             observe(session, wire_trace, status, "")
         if stop_mode == "preempt":
@@ -86,6 +86,22 @@ def test_firmware_terminal(env, stop_mode, terminal, result):
             session.tick()
         assert reader.poll() and reader.recv()["state"] == result
         assert trace not in session.playing and trace not in session.stop_requests
+
+
+@pytest.mark.parametrize("sequence", ["8", "28", "100"], ids=["22-chars", "23-chars", "24-chars"])
+def test_firmware_trace_with_variable_suffix(env, sequence):
+    session, _, _ = env
+    trace = "q1-tts-" + "a" * 32
+    suffix = sequence + "tEhFZ1q3qfs7LXmVt6dN1"
+    reader, writer = mp.Pipe(duplex=False)
+    with reader, writer:
+        begin(env, args={"text": "test", "_trace": trace, "_completion": writer})
+        observe(session, "q1-tts-" + "b" * 32 + "_" + suffix, 4, "")
+        assert not reader.poll()
+        observe(session, trace + "_" + suffix, 4, "")
+        assert reader.poll()
+        result = reader.recv()
+        assert (result["trace_id"], result["state"]) == (trace, "completed")
 
 
 @pytest.mark.parametrize("terminal,state", [(3, "completed"), (4, "completed"), (5, "failed")])

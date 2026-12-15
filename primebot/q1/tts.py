@@ -19,7 +19,7 @@ PRIORITY_LEVEL = 6
 BEGIN, PLAYING, END, STOP = 1, 2, 3, 4
 FAILURE_STATES = (5, 7)
 STOPPING = ("interrupt", "interrupt_all")
-FIRMWARE_TRACE = re.compile(r"(q1-tts-[0-9a-f]{32})_[A-Za-z0-9]{23}")
+FIRMWARE_TRACE = re.compile(r"(q1-tts-[0-9a-f]{32})_[A-Za-z0-9]+")
 
 
 def failure(code, message, uncertain=False, **extra):
