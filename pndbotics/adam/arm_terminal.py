@@ -20,6 +20,7 @@ MISSED = {
 }
 PHASES = {
     "AT_TARGET": "实测在容差内，满足到位条件", "INTERPOLATING": "指令插值中", "OBSERVING": "等待连续反馈",
+    "OFFSET_WARNING": "实测已稳定，仍有偏差。本段未到位，终端继续保持。",
     "IDLE": "空闲", "STALE": "反馈过期", "RELEASING": "正在交接", "FAULT": "故障",
     **MISSED,
 }
@@ -91,6 +92,10 @@ def show(s, plan=None):
     phase = s.get("motion_phase")
     if phase:
         print(phase, PHASES.get(phase, "未知阶段"))
+    if phase == "OFFSET_WARNING":
+        print("超差关节", "  ".join(f"{k} {s['joints'][k]['error_deg']:.5f}°"
+                                    for k in s["offset_joints"]))
+        print("未确认响应的超差关节不能再加大偏差。若疑似受阻或反馈异常，请停止测试。")
     if s.get("arrival_mode"):
         observed = {None: "未评估", True: "有", False: "未确认"}[s.get("motion_observed")]
         print(f"插值中或未降至到位速度={s['moving']}   角度在容差内={s['within_tolerance']}   本段可测响应={observed}   "
@@ -152,6 +157,10 @@ def wait_for_arrival(result):
             show(s)
             print("本段已满足实测到位判据。驱动继续保持。下一段提交时将重新检查。")
             return s
+        if s.get("motion_phase") == "OFFSET_WARNING":
+            show(s)
+            print("未自动重发或释放。下一段仍须手动预览和确认。")
+            return s
         if s.get("motion_phase") in MISSED:
             show(s)
             raise IncompleteStep("本段未到位，控制权仍在终端。没有自动追加动作或释放。")
@@ -174,6 +183,13 @@ def send(plan, seconds=None, *, precise=False):
     require(preview.get("arrival_mode") == mode, "客户端与驱动的到位判据版本不一致，本次未提交。")
     require(preview["joints_deg"] == plan, "目标与驱动预览不一致")
     show(preview["snapshot"], plan)
+    offset = preview.get("offset_segment")
+    ack = {}
+    if preview["snapshot"].get("motion_phase") == "OFFSET_WARNING":
+        require(type(offset) is int and offset == preview["snapshot"]["segment_id"]
+                and not preview["initial_takeover"] and not precise, "上一段偏差信息不一致，未提交")
+        print(f"第 {offset} 段未到位。SEND 表示已复核上方偏差并确认当前新目标。")
+        ack["confirm_offset"] = offset
     print("新段采用原精细判据" if precise else
           f"新段每轴容差 ±{preview['tolerance_deg']:.2f}°。运动响应和全身状态单独检查。")
     print("本次绝对角度", json.dumps(plan, ensure_ascii=False, allow_nan=False))
@@ -183,7 +199,7 @@ def send(plan, seconds=None, *, precise=False):
     print("未验证自碰撞、环境碰撞、腕部联合限位或平衡。首次测试空载。")
     if not confirm("TAKEOVER" if preview["initial_takeover"] else "SEND"):
         return
-    result = rpc("commit_step", step_id=preview["step_id"])
+    result = rpc("commit_step", step_id=preview["step_id"], **ack)
     require(result.get("write_confirmed") is True, "首帧写入未确认")
     print(f"第 {result['segment_id']} 段首帧已写入。等待实测到位，预计插值 {result['span_s']:.2f} 秒。")
     return wait_for_arrival(result)
@@ -303,7 +319,10 @@ def main():
         hold()
     else:
         items = args.targets or input("关节名=绝对度数，空格分开，或 @文件.json > ").split()
-        send(parse(items), args.seconds, precise=args.precise)
+        result = send(parse(items), args.seconds, precise=args.precise)
+        if result and not result["settled"]:
+            # A one-shot caller must not infer success and chain another point.
+            raise SystemExit(2)
 
 
 if __name__ == "__main__":

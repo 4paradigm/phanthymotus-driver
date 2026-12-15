@@ -426,11 +426,142 @@ class TerminalTests(unittest.TestCase):
             until(lambda: self.status()["ready_for_next"])
             self.assertEqual(self.status()["joints"]["left_elbow"]["error_deg"], 1.5)
             self.reader.q[20] = math.radians(l + math.copysign(.00001, l+2.))
-            until(lambda: self.phase() == "OFFSET_BLOCKED")
+            until(lambda: self.phase() == "OFFSET_WARNING")
             self.assertFalse(self.status()["within_tolerance"])
-            self.assertFalse(self.status()["ready_for_next"])
-            self.assertEqual(self.plan()["code"], "OFFSET_BLOCKED")
+            self.assertFalse(self.status()["settled"])
+            self.assertTrue(self.status()["ready_for_next"])
+            self.assertEqual(self.plan()["offset_segment"], 1)
             self.assertFalse(self.hold_plan()["success"])
+
+    def warning_fixture(self):
+        self.arm._PLATEAU_S = .14
+        self.writer.follow = False
+        self.assertTrue(self.commit(self.plan(left_elbow=-2.))["success"])
+        until(lambda: self.arm._final_at is not None)
+        self.reader.q[20] = math.radians(-.25)
+        until(lambda: self.phase() == "OFFSET_WARNING")
+
+    def test_offset_confirmation_is_bound_to_preview_and_segment(self):
+        self.warning_fixture()
+        for wrong in (True, 2, None):
+            p = self.plan(left_elbow=-1.)
+            self.assertEqual(p["offset_segment"], 1)
+            fail = self.arm.dispatch("commit_step", {"step_id": p["step_id"], "confirm_offset": wrong})
+            self.assertEqual(fail["code"], "REVIEW_CHANGED")
+            self.assertEqual(self.commit(p)["code"], "UNKNOWN_STEP")
+        self.assertEqual(self.status()["segment_id"], 1)
+        self.assertFalse(self.arm.dispatch("prepare_step", {
+            "joints": {"left_elbow": -1.}, "arrival_mode": "precise"})["success"])
+        self.assertFalse(self.hold_plan()["success"])
+
+    def test_warning_rechecks_speed_and_continuous_stability(self):
+        self.warning_fixture()
+        p = self.plan(left_elbow=-1.)
+        self.reader.dq[3] = math.radians(-5.43588)
+        until(lambda: not self.status()["ready_for_next"])
+        self.assertEqual(self.plan()["code"], "NOT_STILL")
+        result = self.arm.dispatch("commit_step", {"step_id": p["step_id"], "confirm_offset": 1})
+        self.assertEqual(result["code"], "NOT_STILL")
+        self.reader.dq[3] = 0.
+        self.wait_quiet()
+        p = self.plan(left_elbow=-1.)
+        self.reader.dq[20] = math.radians(.5)
+        until(lambda: self.phase() == "OBSERVING")
+        self.assertFalse(self.status()["ready_for_next"])
+        self.reader.dq[20] = 0.
+        until(lambda: self.phase() == "OFFSET_WARNING")
+        r = self.arm.dispatch("commit_step", {"step_id": p["step_id"], "confirm_offset": 1})
+        self.assertEqual(r["code"], "REVIEW_CHANGED")
+        self.assertEqual(self.status()["segment_id"], 1)
+
+    def test_warning_cannot_use_normal_send_review(self):
+        self.writer.follow = False
+        self.arm._PLATEAU_S = .13
+        self.assertTrue(self.commit(self.plan(left_elbow=-2.))["success"])
+        until(lambda: self.arm._final_at is not None)
+        self.reader.q[20] = math.radians(-.501)
+        until(lambda: self.status()["settled"])
+        p = self.plan(left_elbow=-1.)
+        self.reader.q[20] = math.radians(-.499)
+        until(lambda: self.phase() == "OFFSET_WARNING")
+        self.assertEqual(self.commit(p)["code"], "REVIEW_CHANGED")
+        self.assertFalse(self.status()["settled"])
+
+    def test_offset_does_not_suppress_hard_tracking_fault(self):
+        self.warning_fixture()
+        self.reader.q[20] = math.radians(1.001)
+        until(lambda: self.phase() == "FAULT")
+        self.assertEqual(self.plan()["code"], "ARM_FAULT")
+        self.assertFalse(self.status()["ready_for_next"])
+
+    def test_warning_allows_other_joint_without_claiming_arrival(self):
+        self.arm._PLATEAU_S = .14
+        self.writer.follow = False
+        self.assertTrue(self.commit(self.plan(left_elbow=-1., left_wrist_pitch=-1.8))["success"])
+        until(lambda: self.arm._final_at is not None)
+        self.reader.q[20] = math.radians(-1.)
+        until(lambda: self.phase() == "OFFSET_WARNING")
+        p = self.plan(left_elbow=-1.3)
+        self.assertTrue(p["success"], p)
+        self.assertFalse(p["initial_takeover"])
+        result = self.arm.dispatch("commit_step", {"step_id": p["step_id"], "confirm_offset": 1})
+        self.assertTrue(result["success"], result)
+        until(lambda: self.arm._final_at is not None)
+        self.reader.q[20] = math.radians(-1.3)
+        until(lambda: self.phase() == "OFFSET_WARNING")
+        s = self.status()
+        self.assertEqual((s["segment_id"], s["owner"]), (2, "terminal"))
+        self.assertFalse(s["settled"])
+        self.assertTrue(s["ready_for_next"])
+        self.assertEqual(s["joints"]["left_wrist_pitch"]["target_deg"], -1.8)
+        self.assertEqual(self.plan(left_wrist_pitch=-2.1)["code"], "NO_PROGRESS")
+
+    def test_logged_offset_multiple_axes_and_manual_next(self):
+        # Recorded endpoints at rows 004 and 006. The intermediate feedback
+        # and all subsequent movement are synthetic, with no hardware calls.
+        left = cli.NAMES[:7]
+        before = [-7.524, .056, .090, -13.891, -.234, .000, -.144]
+        target = [-4.26076, 1.61919, -.55281, -16.96909, 1.24718, -1.81583, .17187]
+        after = [-5.492, .100, .090, -16.215, -.232, -.004, -.143]
+        self.reader.q[17:24] = map(math.radians, before)
+        until(lambda: self.status()["joints"]["left_elbow"]["measured_deg"] == -13.891)
+        self.arm._PLATEAU_S = .14
+        self.writer.follow = False
+        self.assertTrue(self.commit(self.plan(**dict(zip(left, target))))["success"])
+        until(lambda: self.arm._elapsed >= .4 * self.arm._seg_span)
+        self.reader.q[17:24] = map(math.radians, after)
+        with self.local_cli() as out:
+            s = cli.wait_for_arrival({"segment_id": 1, "span_s": 2.})
+            self.assertFalse(s["settled"])
+            self.assertEqual(s["motion_phase"], "OFFSET_WARNING")
+            self.assertTrue(s["ready_for_next"])
+            self.assertEqual(set(s["offset_joints"]), {"left_shoulder_roll", "left_wrist_pitch"})
+            self.assertIn("left_wrist_pitch 1.81183°", out.getvalue())
+            self.assertFalse(self.hold_plan()["success"])
+            bad = self.plan(left_shoulder_roll=1.92117, left_wrist_pitch=-2.13834)
+            self.assertEqual(bad["code"], "NO_PROGRESS")
+            self.assertEqual(set(bad["joints"]), set(s["offset_joints"]))
+            self.assertEqual(bad["joints"]["left_wrist_pitch"],
+                             {"current_error_deg": 1.81183, "requested_gap_deg": 2.13434})
+            with patch.object(cli, "confirm", return_value=False) as confirm:
+                cli.send({"left_elbow": -16.}, .15)
+                confirm.assert_called_once_with("SEND")
+            self.assertEqual(self.status()["segment_id"], 1)
+            wait = cli.wait_for_arrival
+
+            def follow_next(response):
+                self.writer.follow = True
+                return wait(response)
+
+            with patch.object(cli, "wait_for_arrival", follow_next), \
+                    patch.object(cli, "confirm", return_value=True) as confirm:
+                # Closer setpoints for the unresponsive axes, same takeover.
+                result = cli.send({"left_shoulder_roll": .4, "left_wrist_pitch": -.4,
+                                   "left_elbow": -16.}, .25)
+                confirm.assert_called_once_with("SEND")
+            self.assertTrue(result["settled"])
+            self.assertEqual((result["owner"], result["segment_id"]), ("terminal", 2))
+            self.assertIn("已复核上方偏差", out.getvalue())
 
     def test_small_move_is_in_band_but_does_not_fake_response(self):
         self.arm._PLATEAU_S = .13

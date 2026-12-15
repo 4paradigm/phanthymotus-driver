@@ -1831,6 +1831,13 @@ class ArmControlPlugin:
             elif self._settled_since is None:
                 self._settled_since = now
             self._observe_plateau(now, q, dq)
+            if review and review.get("offset_segment") is not None:
+                # The confirmation belongs to this exact stable observation.
+                # Motion followed by a return to the preview pose invalidates it.
+                if (self._quiet_since != review["quiet_since"]
+                        or tuple(self._misses()) != review["offset_axes"]
+                        or self._progress_error()):
+                    review["invalid"] = True
             if review and review.get("hold_segment") is not None:
                 # A review is tied to a continuous observation, even if the
                 # arm moves away and returns to the same angle before commit.
@@ -1916,7 +1923,7 @@ class ArmControlPlugin:
         missed = self._misses()
         if self._fixed_arrival:
             # Numerical proximity alone cannot prove a command was followed.
-            return self._progress_error() or ("OFFSET_BLOCKED" if missed else "OBSERVING")
+            return self._progress_error() or ("OFFSET_WARNING" if missed else "OBSERVING")
         if not missed:
             return "OBSERVING"
         if self._hold_record is not None:
@@ -2312,7 +2319,7 @@ class ArmControlPlugin:
                 return self._error("DDS_UNAVAILABLE", "No matched rt/lowcmd reader")
             return None
 
-    def _step_error(self, now, hold_segment=None):
+    def _step_error(self, now, hold_segment=None, arrival="fixed"):
         error = self._ready_error()
         if error:
             return error
@@ -2330,8 +2337,30 @@ class ArmControlPlugin:
                 return self._error("ARM_MOVING", "Previous interpolation is still in progress")
             if phase == "STABLE_OFFSET":
                 return self._error(phase, "实测稳定但未到位。排除接触和故障后可单独预览 hold")
+            if phase == "OFFSET_WARNING" and arrival == "fixed":
+                return self._measurement_error()
             return self._error(phase, "未达到实测到位条件，禁止追加目标。请查看 state")
         return self._measurement_error()
+
+    def _offset_conflicts(self, targets):
+        # A lagging joint that did not respond must not be driven farther
+        # away from its measurement. Never rewrite or drop a requested angle.
+        responses = dict(self._responses())
+        conflicts = {}
+        for i in self._misses():
+            name = ADAM_PRO_JOINTS[i]
+            if name not in targets or responses.get(i) == "moved":
+                continue
+            q = self._current_q[i]
+            current, proposed = abs(self._target_q[i] - q), abs(targets[name] - q)
+            if proposed > current + self._ANGLE_EPS:
+                key = next(k for k, v in ARM_JOINT_CONTROLS.items() if v[1] == name)
+                conflicts[key] = {"current_error_deg": round(math.degrees(current), 5),
+                                  "requested_gap_deg": round(math.degrees(proposed), 5)}
+        if conflicts:
+            return {**self._error("NO_PROGRESS", "以下关节已超差且未确认响应，新目标会继续增大偏差。本段未提交。"),
+                    "joints": conflicts}
+        return None
 
     def _measurement_error(self):
         if not self._speed_ok:
@@ -2375,9 +2404,15 @@ class ArmControlPlugin:
 
     def _review_step(self, targets, span, hold_segment, raw=None, arrival="hold"):
         now = time.monotonic()
-        error = self._step_error(now, hold_segment)
+        error = self._step_error(now, hold_segment, arrival)
         if error:
             return error
+        offset = self._segment_id if self._phase(now) == "OFFSET_WARNING" else None
+        if offset is not None:
+            error = self._offset_conflicts(targets)
+            if error:
+                self._prepared = None
+                return error
         if hold_segment is not None:
             i, = self._misses()
             name = ADAM_PRO_JOINTS[i]
@@ -2389,10 +2424,12 @@ class ArmControlPlugin:
             "token": token, "created": now, "tick": self._tick, "pose": self._current_q.copy(),
             "targets": targets, "span": span, "invalid": False,
             "hold_segment": hold_segment, "quiet_since": self._quiet_since, "arrival": arrival,
+            "offset_segment": offset, "offset_axes": tuple(self._misses()) if offset is not None else (),
         }
         return {"success": True, "step_id": token, "expires_s": self._REVIEW_SECONDS,
                 "joints_deg": raw.copy(), "initial_takeover": not self._active,
                 "hold_segment": hold_segment, "arrival_mode": arrival,
+                "offset_segment": offset,
                 "tolerance_deg": math.degrees(self._MANUAL_TOL) if arrival == "fixed" else None,
                 "snapshot": self._joint_state()}
 
@@ -2401,6 +2438,11 @@ class ArmControlPlugin:
             plan = self._prepared
             if plan is None or args.get("step_id") != plan["token"]:
                 return self._error("UNKNOWN_STEP", "Step missing, already used or replaced")
+            if plan["offset_segment"] is not None and (
+                    type(args.get("confirm_offset")) is not int
+                    or args["confirm_offset"] != plan["offset_segment"]):
+                self._prepared = None
+                return self._error("REVIEW_CHANGED", "须确认本次预览显示的上一段偏差")
             if plan["hold_segment"] is not None and (
                     type(args.get("confirm_hold")) is not int
                     or args["confirm_hold"] != plan["hold_segment"]):
@@ -2428,9 +2470,16 @@ class ArmControlPlugin:
                 return self._error("RESOURCE_BUSY", "Previous DDS write pending")
             now = time.monotonic()
             if review is not None:
-                error = self._step_error(now, review["hold_segment"])
+                error = self._step_error(now, review["hold_segment"], review["arrival"])
                 if error:
                     return error
+                offset = self._segment_id if self._phase(now) == "OFFSET_WARNING" else None
+                if offset != review["offset_segment"]:
+                    return self._error("REVIEW_CHANGED", "偏差状态已改变，请重新预览")
+                if offset is not None:
+                    error = self._offset_conflicts(targets)
+                    if error:
+                        return error
                 if (review["invalid"] or now - review["created"] > self._REVIEW_SECONDS
                         or self._tick == review["tick"]):
                     return self._error("REVIEW_CHANGED", "Expired, no new feedback or pose drifted")
@@ -2548,6 +2597,7 @@ class ArmControlPlugin:
                             fresh and not self._last_error and self._release_started_at is None)
             responses = dict(self._responses()) if tracking and self._fixed_arrival else {}
             phase = self._phase(now)
+            offsets = set(self._misses()) if phase == "OFFSET_WARNING" else set()
             worker = bool(self._thread and self._thread.is_alive())
             block = self._step_error(now) if tracking else None
             ready = tracking and worker and block is None
@@ -2578,6 +2628,8 @@ class ArmControlPlugin:
                 "owner": "terminal" if self._terminal else "card" if self._active else None,
                 "tracking_joint_count": len(self._target_q), "settled": self._settled(now),
                 "motion_phase": phase,
+                "offset_joints": [k for k, (_, name, _, _) in ARM_JOINT_CONTROLS.items()
+                                  if self._joint_index(name) in offsets] if offsets else [],
                 "arrival_mode": ("fixed" if self._fixed_arrival else
                                  "hold" if self._hold_record else "precise") if tracking else None,
                 "within_tolerance": not self._misses() if tracking else None,
