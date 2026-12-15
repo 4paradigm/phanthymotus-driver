@@ -53,6 +53,20 @@ def descriptor(side):
     }
 
 
+def state_interface(control, side, topic):
+    """Describe both vectors in a state/joint sample; only eef mirrors the command."""
+    joints = [f"{side}_joint_{i}" for i in range(1, 8)]
+    return {
+        "topic": topic, "format": "state/joint", "schema": control["control_interface"],
+        "kind": "joint_state", "stamp_ms": "unix_ms",
+        "fields": {
+            "values": {"mode": "joint_position", "dof": len(joints), "joint_names": joints,
+                       "units": {"angle": "rad"}},
+            "eef": {key: control[key] for key in ("mode", "dof", "joint_names", "units", "frame")},
+        },
+    }
+
+
 def read_pose(data, group):
     arm = data.get(group)
     if not isinstance(arm, dict):
@@ -195,16 +209,19 @@ class HeliosServoEef:
         })
         definition = tool(self.PREFIX, "actuator", "Track absolute TCP targets for one Helios arm.",
                           schema, topic_in=[{"format": "control/eef", "desc": "Motus TCP targets"}],
-                          topic_out=[{"topic": self.topic, "format": "state/joint", "desc": "Actual joints and TCP"}])
+                          topic_out=[{"topic": self.topic, "format": "state/joint",
+                                      "desc": "values: joint angles (rad); eef: measured TCP in command order (m, xyzw)"}])
         definition["configSchema"] = {"type": "object", "properties": {
             "side": {"type": "string", "enum": list(PARTS), "default": "left", "title": "Arm"}}}
         return definition
 
     def info(self):
         with self.lock:
+            control = descriptor(self.side)
             return {**self.result, "enabled": self.enabled, "side": self.side,
                     "input_topic": self.input_topic, "topic_out": self.get_tool()["topic_out"],
-                    "control_interface": descriptor(self.side)}
+                    "control_interface": control,
+                    "state_interface": state_interface(control, self.side, self.topic)}
 
     def _report(self, **fields):
         with self.lock:
@@ -337,16 +354,22 @@ class HeliosServoEef:
     def _publish(self, session, pose):
         from std_msgs.msg import String
 
+        state = state_interface(descriptor(self.side), self.side, self.topic)
+        joints = state["fields"]["values"]
+        tcp = state["fields"]["eef"]
         joint = session.messages[JOINT][1].get("pos", {}).get(session.group)
-        if not isinstance(joint, list) or len(joint) != 7 or not all(map(finite, joint)):
+        if not isinstance(joint, list) or len(joint) != joints["dof"] or not all(map(finite, joint)):
             raise RuntimeError("invalid ServoL joint feedback")
+        if (not isinstance(pose, (list, tuple)) or len(pose) != tcp["dof"]
+                or not all(map(finite, pose)) or not rotation.is_unit(pose[3:])):
+            raise RuntimeError("invalid ServoL TCP feedback")
         # Preserve the receive timestamp even when a frame is published twice.
         received = min(session.messages[t][0] for t in (JOINT, CARTESIAN))
         stamp_ms = int((time.time() - (time.monotonic() - received)) * 1000)
         self.publisher.publish(String(data=json.dumps({
-            "schema": "motus.control/1", "kind": "joint_state", "dof": 7,
-            "joint_names": [f"{self.side}_joint_{i}" for i in range(1, 8)],
-            "values": joint, "eef": pose, "stamp_ms": stamp_ms, "frame": "world",
+            "schema": state["schema"], "kind": state["kind"], "dof": joints["dof"],
+            "joint_names": joints["joint_names"], "mode": joints["mode"], "units": joints["units"],
+            "values": joint, "eef": pose, "stamp_ms": stamp_ms, "frame": tcp["frame"],
         }, allow_nan=False)))
         return stamp_ms
 

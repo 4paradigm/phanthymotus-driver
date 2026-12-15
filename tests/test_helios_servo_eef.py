@@ -2,6 +2,7 @@ import asyncio
 import json
 import math
 import struct
+import sys
 import threading
 import time
 from types import SimpleNamespace
@@ -10,7 +11,7 @@ from unittest.mock import Mock
 import pytest
 
 from rokae.helios.inex_sdk_worker import serve
-from rokae.helios.servo_eef import HeliosServoEef, read_pose
+from rokae.helios.servo_eef import CARTESIAN, JOINT, HeliosServoEef, read_pose
 
 
 WIRE = SimpleNamespace(FMT_MOTION_REP="<IIIII", FMT_WP_LOAD_REP="<II", FMT_PART="<I",
@@ -50,6 +51,43 @@ def test_hmi_tcp_is_converted_from_millimetres_to_motus_pose():
                      "left_arm") == pytest.approx(POSE)
     with pytest.raises(RuntimeError, match="missing"):
         read_pose({}, "right_arm")
+
+
+@pytest.mark.parametrize("side", ["left", "right"])
+def test_published_feedback_matches_advertised_fields(monkeypatch, side):
+    monkeypatch.setitem(sys.modules, "std_msgs.msg", SimpleNamespace(String=SimpleNamespace))
+    card = HeliosServoEef({"state_url": "ws://localhost:8888/ws"}, "helios", None, threading.Lock())
+    card.dispatch("config", {"side": side})
+    card.publisher = Mock()
+    info = card.dispatch("info", {})
+    control, state = info["control_interface"], info["state_interface"]
+    group = f"{side}_arm"
+    angles = [0.1, -0.2, 0.3, -0.4, 0.5, -0.6, 0.7]
+    now = time.monotonic()
+    session = SimpleNamespace(group=group, messages={
+        JOINT: (now, {"pos": {group: angles}}), CARTESIAN: (now, {})})
+    stamp = card._publish(session, POSE)
+    sample = json.loads(card.publisher.publish.call_args.args[0].data)
+    assert state["topic"] == info["topic_out"][0]["topic"]
+    assert state["format"] == info["topic_out"][0]["format"] == "state/joint"
+    assert sample["stamp_ms"] == stamp
+    assert sample["schema"] == state["schema"] == control["control_interface"]
+    assert sample["kind"] == state["kind"] == "joint_state"
+    joints, tcp = state["fields"]["values"], state["fields"]["eef"]
+    assert sample["values"] == angles
+    assert sample["mode"] == joints["mode"] == "joint_position"
+    assert sample["units"] == joints["units"] == {"angle": "rad"}
+    assert len(angles) == joints["dof"] == sample["dof"]
+    assert sample["joint_names"] == joints["joint_names"] == [f"{side}_joint_{i}" for i in range(1, 8)]
+    assert sample["eef"] == list(POSE)
+    assert len(sample["eef"]) == tcp["dof"] == control["dof"]
+    assert sample["frame"] == tcp["frame"] == control["frame"] == "world"
+    assert tcp["mode"] == control["mode"] == "eef_pose"
+    assert tcp["units"] == control["units"]
+    assert tcp["joint_names"] == control["joint_names"]
+    with pytest.raises(RuntimeError, match="TCP feedback"):
+        card._publish(session, angles)
+    card.publisher.publish.assert_called_once()
 
 
 def test_canvas_can_replay_arm_config_without_reconnecting():
