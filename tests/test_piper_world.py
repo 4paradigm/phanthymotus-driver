@@ -141,6 +141,14 @@ def test_public_contract_and_phone_qr(tmp_path):
     assert board_spec["format"] == "qr"
     assert board_spec["x-qr-options"][0]["url"] == geo.BOARD_URL
     assert "x-workbench" not in spec["inputSchema"]
+    props = spec["inputSchema"]["properties"]
+    assert spec["title"] == "Dual-arm world calibration"
+    assert board_spec["title"] == "Calibration board"
+    for field in ("action", "view", "side", "source", "target"):
+        options = props[field]["oneOf"]
+        assert [o["const"] for o in options] == props[field]["enum"]
+        assert all(o["title"].isascii() and o["title"][0].isupper() for o in options)
+    assert set(props["action"]["enum"]) == set(spec["inputSchema"]["x-action-params"])
     with patch.object(card.streams, "subscribe", return_value=ExitStack()) as subscribe:
         bundle.start_all()
         assert bundle.dispatch(card.name, {"action": "start"})["state"] == "ready"

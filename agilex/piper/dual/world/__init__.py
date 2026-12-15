@@ -8,6 +8,7 @@ from threading import RLock
 import cv2
 import numpy as np
 
+from agilex.piper.cards import choice
 from agilex.piper.monitor import JOINT_NAMES, MAX_FEEDBACK_AGE
 from agilex.piper.user_motion import vector
 from common.vendor_runtime import action_schema, tool
@@ -17,7 +18,16 @@ from .model import model
 from .session import Session
 from .streams import Streams
 
-FRAMES = ["world", "left", "right", "front", "left_link6", "right_link6", "left_camera", "right_camera"]
+FRAMES = [
+    ("world", "World"),
+    ("left", "Left base"),
+    ("right", "Right base"),
+    ("front", "Front camera"),
+    ("left_link6", "Left link 6"),
+    ("right_link6", "Right link 6"),
+    ("left_camera", "Left wrist camera"),
+    ("right_camera", "Right wrist camera"),
+]
 LABELS = {"front": "全局", "left": "左", "right": "右"}
 
 
@@ -47,20 +57,23 @@ class WorldCard:
 
     def get_tools(self):
         actions = {
-            "read": ([], "读取双臂位姿与采样进度"),
-            "begin": (["width_mm"], "新建标定 · 输入棋盘长边 10 格总宽 mm"),
-            "collect_lens": (["view"], "自动采集内参 · 移动手机，至少 12 组"),
-            "fit": (["view"], "计算所选相机内参"),
-            "collect_arm": (["side"], "自动采集外参 · 固定手机，每臂至少 13 组"),
-            "pause": ([], "暂停采样"),
-            "clear_poses": ([], "清空双臂外参样本，保留内参"),
-            "solve": ([], "求解并验证 · 每臂末 3 组留出"),
-            "apply": ([], "保存并应用 · 请重新打开模型数据流"),
-            "convert": (["source", "target", "pose_mm_deg"], "换算 XYZ 和欧拉角"),
-            "profile": ([], "读取已应用的内外参和验证误差"),
-            "start": ([], "启动订阅和监控"),
-            "stop": ([], "停止采样和监控"),
-            "info": ([], "查看状态"),
+            "read": ([], "Read both arms' joint angles, link 6 poses and sample counts."),
+            "begin": (["width_mm"], "Start a new draft with the measured width of ten squares in mm."),
+            "collect_lens": (["view"], "Move the board and hold it still at 12 or more angles per camera."),
+            "fit": (["view"], "Estimate intrinsics for the selected camera."),
+            "collect_arm": (["side"], "Keep the board fixed. Hold each arm still in at least 13 poses."),
+            "pause": ([], "Pause automatic sampling and keep the current draft."),
+            "clear_poses": ([], "Discard both arms' pose samples and keep camera intrinsics."),
+            "solve": ([], "Compute transforms and validate against the last three poses per arm."),
+            "apply": ([], "Save the calibration. Reopen the stream to refresh the model."),
+            "convert": (
+                ["source", "target", "pose_mm_deg"],
+                "Transform XYZ and roll, pitch, yaw between frames.",
+            ),
+            "profile": ([], "Read the active camera parameters, transforms and validation errors."),
+            "start": ([], "Start subscriptions and monitoring."),
+            "stop": ([], "Stop sampling and monitoring."),
+            "info": ([], "Read the current status."),
         }
         schema = action_schema(
             actions,
@@ -68,35 +81,55 @@ class WorldCard:
                 "width_mm": {
                     "type": "number",
                     "exclusiveMinimum": 0,
-                    "description": "去掉白边，实测 10 格总长",
+                    "title": "Board width (mm)",
+                    "description": "Measure all ten squares along the long edge, excluding the white border.",
                 },
-                "view": {"type": "string", "enum": list(geo.VIEWS)},
-                "side": {"type": "string", "enum": list(geo.ARMS)},
-                "source": {"type": "string", "enum": FRAMES},
-                "target": {"type": "string", "enum": FRAMES},
+                "view": choice(
+                    "Camera", [("front", "Front"), ("left", "Left wrist"), ("right", "Right wrist")], "front"
+                ),
+                "side": choice("Arm", [("left", "Left arm"), ("right", "Right arm")], "left"),
+                "source": choice("Source frame", FRAMES, "world"),
+                "target": choice("Target frame", FRAMES, "left"),
                 "pose_mm_deg": {
                     "type": "array",
                     "minItems": 6,
                     "maxItems": 6,
                     "items": {"type": "number"},
-                    "description": "[x,y,z,roll,pitch,yaw] mm / °",
+                    "title": "Pose in source frame",
+                    "description": "[x, y, z, roll, pitch, yaw] in mm and degrees",
                 },
             },
         )
-        schema["properties"]["action"]["oneOf"] = [
-            {"const": a, "title": desc} for a, (_, desc) in actions.items()
-        ]
+        labels = {
+            "read": "Get status",
+            "begin": "New calibration",
+            "collect_lens": "Collect camera samples",
+            "fit": "Calibrate camera",
+            "collect_arm": "Collect arm poses",
+            "pause": "Pause sampling",
+            "clear_poses": "Clear arm poses",
+            "solve": "Solve and validate",
+            "apply": "Save and apply",
+            "convert": "Transform pose",
+            "profile": "View calibration",
+            "start": "Start",
+            "stop": "Stop",
+            "info": "Info",
+        }
+        schema["properties"]["action"].update(choice("Action", labels.items(), "read"))
         for action, (fields, _) in actions.items():
             if fields:
                 schema["x-action-params"][action]["required"] = fields
         card = tool(
             self.name,
             "actuator",
-            "双臂世界标定。齿轮扫码打开棋盘，查看数据流显示双臂，监控 poses 最新值显示数值。无运动指令。",
+            "Calibrate a shared world frame for two PiPER arms using the front and wrist cameras. "
+            "Scan the checkerboard QR code in card settings. Monitor both arms in one 3D view "
+            "and read live poses and joint angles. No motion commands.",
             schema,
             topic_out=self.outputs,
         )
-        card["title"] = "双臂世界标定"
+        card["title"] = "Dual-arm world calibration"
         card["configSchema"] = {
             "type": "object",
             "properties": {
@@ -104,8 +137,9 @@ class WorldCard:
                     "type": "string",
                     "format": "qr",
                     "scope": "instance",
-                    "title": "手机标定板",
-                    "description": "手机扫码打开原图。保持四周白边，锁定方向与缩放，量取长边 10 格总宽度。",
+                    "title": "Calibration board",
+                    "description": "Scan with your phone. Keep the white border visible, lock the orientation "
+                    "and zoom, then measure the width of ten squares in mm.",
                     "x-qr-options": [{"label": "OpenCV 10 × 7", "url": geo.BOARD_URL}],
                 }
             },
@@ -113,7 +147,7 @@ class WorldCard:
         resource = tool(
             "model",
             "resource",
-            "双臂监控模型",
+            "Combined PiPER skeleton for the dual-arm monitor.",
             {"type": "object", "properties": {"topic": {"type": "string"}}},
         )
         return [card, resource]

@@ -28,8 +28,8 @@ ending in `down`. The saved calibration stays in the host data directory.
 
 ## Canvas and monitor
 
-Add **双臂世界标定** once from **PiPER Dual-Arm System**. Before starting the project, open its settings
-gear and scan **手机标定板**. The QR opens the public
+Add **Dual-arm world calibration** from **PiPER Dual-Arm System**. Before starting the project, open its settings
+gear and scan **Calibration board**. The QR opens the public
 [OpenCV pattern](https://cdn.jsdelivr.net/gh/opencv/opencv@4.11.0/doc/pattern.png)
 over the phone's internet connection. Show the entire checkerboard and
 white margins. Lock orientation and scale, keep the screen awake, and measure
