@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import math
 import threading
 import time
 
@@ -13,6 +14,38 @@ from common.vendor_runtime import action_schema, jsonable, tool
 
 GAITS = {"basic": 0x1001, "standard_stairs": 0x1003, "agile_flat": 0x3002, "agile_stairs": 0x3003}
 MOTION_STATES = {"idle": 0, "stand": 1, "soft_estop": 2, "damping": 3, "lie": 4, "rl_control": 17}
+
+
+def _imu_readout(value):
+    def vector(sample, field, axes):
+        covariance = sample.get(field + "_covariance")
+        if isinstance(covariance, list) and covariance and covariance[0] == -1:
+            return None
+        data = sample.get(field)
+        if not isinstance(data, dict):
+            return None
+        values = [data.get(axis) for axis in axes]
+        if not all(type(v) in (int, float) and math.isfinite(v) for v in values):
+            return None
+        if field == "orientation" and abs(sum(v*v for v in values) - 1) > 0.02:
+            return None
+        return dict(zip(axes, values))
+
+    sample = value if isinstance(value, dict) else {}
+    result = dict(sample)
+    channels = {"orientation": "xyzw", "angular_velocity": "xyz", "linear_acceleration": "xyz"}
+    result["imu_readout"] = {k: vector(sample, k, axes) for k, axes in channels.items()}
+    for field in channels:
+        data = sample.get(field)
+        if isinstance(data, dict):
+            result[field] = {k: None if isinstance(v, float) and not math.isfinite(v) else v
+                             for k, v in data.items()}
+        covariance = sample.get(field + "_covariance")
+        if isinstance(covariance, list):
+            result[field + "_covariance"] = [
+                None if isinstance(v, float) and not math.isfinite(v) else v for v in covariance
+            ]
+    return result
 
 
 class M20Nodes:
@@ -100,6 +133,8 @@ class M20Nodes:
                 if string_type is None:
                     raise RuntimeError("JSON state streams require std_msgs/msg/String")
                 output = string_type()
+                if key == "imu":
+                    value = _imu_readout(value)
                 output.data = json.dumps(value, ensure_ascii=False)
                 publisher.publish(output)
             else:
