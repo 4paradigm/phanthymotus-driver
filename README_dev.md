@@ -2485,3 +2485,43 @@ Checklist before you call it done:
 - [ ] the spec module is listed in the bundle's Dockerfile `COPY` lines
       (`tests/test_dockerfile_copies.py` checks this)
 - [ ] a unit test calls `parse()` on every declaration the driver can emit
+
+## LiDAR Scans (`motus.scan/1`)
+
+A planar or 3D scanner publishes its returns as `sensor/pointcloud` and says, in
+`info()`, where they are. Agent Core forwards that declaration to every card the
+scan feeds, as `start(scan_info={<topic>: <declaration>})`, the same way
+`camera_info` travels. The consumer today is ActuCore `navi` (obstacle fusion
+and wide head gaze); reference producer: `x-humanoid/tianyi2.0` `laser_scan`.
+
+**Payload.** `std_msgs/UInt8MultiArray`, little-endian
+`<u32 step><u32 N>` followed by `N` records of `step` bytes whose first three
+`float32` are `x` forward, `y` left, `z` up, in metres (`step=12` for XYZ,
+`step=16` for XYZI). Convert the vendor's native scan in the driver; consumers
+read only this layout, never a vendor JSON.
+
+**Declaration.** Return it from `info()` under `scan_interface`:
+
+```json
+{
+  "schema": "motus.scan/1",
+  "points_topic": "/<ns>/state/laser_scan/points",
+  "frame_id": "base_link",
+  "mount_to_base": {"x": 0.0, "y": 0.0, "yaw": 0.0, "source": "chassis_sdk"},
+  "self_filter_box": {"front": 0.30, "rear": 0.30, "half_width": 0.28},
+  "rate_hz": 8.0
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `frame_id` | `base_link` / `base_footprint` if the points are already body-frame; otherwise the sensor frame, and `mount_to_base` is applied |
+| `mount_to_base` | Sensor pose in `base_link` (`x`, `y` m, `yaw` rad, left-positive) |
+| `mount_to_base.source` | How the pose was obtained: `measured`, `chassis_sdk`, `vendor-spec` or `urdf`. Anything else — including a vendor's own name — is treated as **unverified** |
+| `self_filter_box` | Returns inside this box around `base_link` are the robot itself and are dropped |
+
+**Fail closed.** Without a declaration whose mount is verified, a consumer may
+still use the returns as obstacles but must not let them relax any safety check
+(`navi` will not widen head gaze or allow a short reverse on an unverified scan).
+Keep existing `topic_out` ports where they are and append the point cloud after
+them — saved canvases wire by port index.
