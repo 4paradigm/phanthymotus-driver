@@ -293,8 +293,11 @@ class HeliosServoEef:
                 return self._pause()
             if action == "config":
                 side = args.get("side", self.side)
-                if side not in PARTS or self.node is not None:
-                    raise ValueError("select left or right while servo_eef is stopped")
+                if not isinstance(side, str) or side not in PARTS:
+                    raise ValueError(f"invalid servo_eef side {side!r}; expected 'left' or 'right'")
+                # Canvas may replay the current configuration before a lifecycle action.
+                if self.node is not None and side != self.side:
+                    raise ValueError(f"stop servo_eef before switching from {self.side} to {side}")
                 self.side = side
                 return {"state": "configured", "side": side}
             if action == "resume":

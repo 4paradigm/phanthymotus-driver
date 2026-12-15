@@ -52,6 +52,32 @@ def test_hmi_tcp_is_converted_from_millimetres_to_motus_pose():
         read_pose({}, "right_arm")
 
 
+def test_canvas_can_replay_arm_config_without_reconnecting():
+    card = HeliosServoEef({"state_url": "ws://localhost:8888/ws"}, "helios", Mock(), threading.Lock())
+    card.dispatch("config", {"side": "right"})
+    node = card.node = Mock()
+    card.input_topic = "/policy/eef"
+    card._report(state="waiting")
+    for args in ({"side": "right"}, {}):
+        assert card.dispatch("config", args) == {"state": "configured", "side": "right"}
+    assert card.node is node and card.input_topic == "/policy/eef"
+    assert card.info()["state"] == "waiting"
+    with pytest.raises(ValueError, match="stop servo_eef before switching from right to left"):
+        card.dispatch("config", {"side": "left"})
+    assert card.side == "right"
+    card.dispatch("stop", {})
+    node.destroy_node.assert_called_once()
+    assert card.dispatch("config", {"side": "left"})["side"] == "left"
+
+
+@pytest.mark.parametrize("side", [None, "", "both", ["left"]])
+def test_invalid_arm_is_rejected_even_when_disconnected(side):
+    card = HeliosServoEef({"state_url": "ws://localhost:8888/ws"}, "helios", None, threading.Lock())
+    with pytest.raises(ValueError, match="invalid servo_eef side"):
+        card.dispatch("config", {"side": side})
+    assert card.side == "left" and card.node is None
+
+
 def _command(seq):
     now_ms = int(time.time() * 1000)
     return {"schema": "motus.control/1", "mode": "eef_pose", "dof": 7,
