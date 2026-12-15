@@ -166,7 +166,7 @@ plugins:
     enabled: true
     mode: "shadow"           # shadow (safe VR preview) | live (100Hz dual-arm override)
     position_scale: 1.0
-    max_joint_speed_rad_s: 1.0
+    max_joint_speed_rad_s: 1.5
     orientation_weight: 0.12
     entry_blend_sec: 0.4
     release_ramp_sec: 0.3

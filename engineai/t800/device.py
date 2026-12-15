@@ -650,11 +650,6 @@ class StatePlugin:
         with self._lock:
             return list(self._last_joint_positions)
 
-    def teleop_snapshot(self) -> dict:
-        """Read teleoperation streams under the same RLock, including their ages."""
-        with self._lock:
-            return {key: self._snapshot(key) for key in ("joints", "motion_state", "motor_health", "battery")}
-
     def register_health_provider(self, name: str, callback) -> None:
         """Add non-StatePlugin streams to the driver_health aggregation."""
         with self._lock:
@@ -3524,7 +3519,6 @@ class JointPlanPlugin:
         self._state_lock = threading.RLock()
         self._state_changed = threading.Condition(self._state_lock)
         self._last_state = {"state": "no_data"}
-        self._planner_updated = None
         self._last_request = {}
         self._executing_requests: set[int] = set()
         self._quiescent_requests: deque[int] = deque(maxlen=128)
@@ -3735,23 +3729,6 @@ class JointPlanPlugin:
                     raise TimeoutError(f"joint planner did not complete request {target}")
                 self._state_changed.wait(timeout=min(remaining, 0.2))
 
-    def teleop_blocker(self) -> str | None:
-        """Account for a request in flight even before EXECUTING is observed."""
-        with self._state_lock:
-            timeout = float(self._config["ros"].get("source_timeout_sec", 1.0))
-            if self._planner_updated is None or not 0 <= time.monotonic() - self._planner_updated <= timeout:
-                return "joint_plan_stale"
-            if self._last_state.get("status") != self._state_type.IDLE:
-                return "joint_plan_not_idle"
-            pending = self._last_request.get("request_id")
-            if pending is not None and self._last_state["request_id"] < pending:
-                return "joint_plan_pending"
-            if (pending is not None and self._last_state["request_id"] == pending
-                    and self._last_request["request_type"] != self._request_type.REQUEST_CANCEL
-                    and not self.request_is_quiescent(pending, self._last_state)):
-                return "joint_plan_pending"
-        return None
-
     def request_is_quiescent(self, request_id: int, state: dict) -> bool:
         """Return whether exact feedback proves the request is no longer active."""
         target = int(request_id)
@@ -3946,7 +3923,6 @@ class JointPlanPlugin:
         with self._state_changed:
             self._request_id = max(self._request_id, int(msg.request_id))
             self._last_state = payload
-            self._planner_updated = time.monotonic()
             if self._state_type is not None and int(msg.status) == int(self._state_type.EXECUTING):
                 self._executing_requests.add(int(msg.request_id))
             if (

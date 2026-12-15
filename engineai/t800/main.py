@@ -319,7 +319,7 @@ class T800DeviceBundle:
                     motion_interrupt_group.register(
                         name, stream.halt, lambda p=stream: p._stream.snapshot().active
                     )
-            instance = TeleopControlPlugin(config, namespace, ros2, state, planner=instances.get("joint_plan"))
+            instance = TeleopControlPlugin(config, namespace, ros2, state)
             instance.set_interrupt_group(motion_interrupt_group)
             motion_interrupt_group.register(
                 "teleop_control", instance.halt, instance.output_reserved
