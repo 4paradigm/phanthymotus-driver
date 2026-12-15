@@ -393,6 +393,7 @@ class Plugin:
         # G1-compatible display feedback: the canvas needs measured/IK/target
         # poses and alignment readiness, not just joint residuals.
         self._feedback_sequence = 0
+        self._server_epoch = uuid.uuid4().hex
         self._mapping_epoch = 0
         self._visualization = None
         # 只读诊断指标：最近一次 submit_frame 的耗时与双臂 IK 质量。
@@ -1280,6 +1281,16 @@ class Plugin:
             "ready": bool(all_solved),
             "error_reference": "ik" if all_solved else "requested_target",
         }
+        for side in SIDES:
+            reference = (ik[side] if all_solved and ik.get(side)
+                         else measured[side])
+            point = reference[-1] if reference else target_points[side]
+            alignment[side] = {
+                "position_error_m": float(math.dist(point, target_points[side])),
+                "orientation_error_rad": 0.0,
+                "position_tolerance_m": 0.03,
+                "orientation_tolerance_rad": math.radians(15),
+            }
         self._visualization = {
             "schema": "motus.g1-visualization.v1",
             "available": True,
@@ -1358,6 +1369,11 @@ class Plugin:
                          f"帧：{self._input_sequence} | "
                          f"下发：{self._enabled}"),
                 "instance_id": self._mapping_instance or "",
+                "control_instance_id": CARD,
+                "server_epoch": self._server_epoch,
+                "sequence": self._feedback_sequence,
+                "emitted_monotonic_ns": self._clock(),
+                "clock_id": self._clock_id,
                 "source_sequence": self._input_sequence,
                 "connection_epoch": identity[1] or 0,
                 "space_epoch": identity[2] or 0,

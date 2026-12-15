@@ -31,6 +31,7 @@ from pathlib import Path
 
 from common.logsafe import install as _install_logsafe
 from common.teleop_contract import (
+    FEEDBACK_SCHEMA,
     MAX_OPERATION_AGE_NS,
     canonical_instance,
     validate_input,
@@ -432,6 +433,13 @@ class TeleopForwarder:
         """把后台轮询到的卡片 info 回写会话状态（异步校准就绪/失败）。"""
         if not isinstance(info, dict) or info.get("error"):
             return
+        # Canvas starts the card directly; live must not require a second
+        # out-of-band begin operation just to start forwarding frames.
+        card_state = info.get("state")
+        if card_state == "active":
+            self.started = True
+        elif card_state == "idle":
+            self.started = False
         if info.get("calibrated") is True:
             self.calibrated = True
             self._calibrating = False
@@ -603,21 +611,6 @@ def main() -> None:
         depth=16,
     )
 
-    def publish_bridge_state(last_result):
-        message = String()
-        message.data = json.dumps({
-            "bridge": "q5_teleop_bridge",
-            "mode": resolved_mode,
-            "started": forwarder.started,
-            "calibrated": forwarder.calibrated,
-            "inputs": forwarder.inputs,
-            "operations": forwarder.operations,
-            "rejected": forwarder.rejected,
-            "coalesced": commands.coalesced,
-            "last_result": last_result,
-        }, ensure_ascii=False)
-        state_publisher.publish(message)
-
     last_warn_at = 0.0
     warn_lock = threading.Lock()
     commands = LatestCommandBuffer()
@@ -659,7 +652,6 @@ def main() -> None:
                 reason = _sanitize_reason(exc)
                 warn(reason)
                 result = {"error": reason}
-            publish_bridge_state(result)
 
     node.create_subscription(String, command_topic, on_command, qos)
     command_worker = threading.Thread(
@@ -671,9 +663,13 @@ def main() -> None:
         if card_info is None:
             return
         forwarder.sync_from_info(card_info)
+        feedback = card_info.get("feedback") if isinstance(card_info, dict) else None
+        # PICO's RobotFeedback accepts only motus.teleop.feedback/1 on
+        # /teleop/state. Never publish bridge diagnostics there.
+        if not isinstance(feedback, dict) or feedback.get("schema") != FEEDBACK_SCHEMA:
+            return
         message = String()
-        message.data = json.dumps(
-            {"bridge_feedback": True, "card_info": card_info}, ensure_ascii=False)
+        message.data = json.dumps(feedback, ensure_ascii=False)
         state_publisher.publish(message)
 
     node.create_timer(1.0 / feedback_hz, feedback_tick)
