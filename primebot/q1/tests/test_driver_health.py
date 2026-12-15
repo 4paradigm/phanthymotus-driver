@@ -1,4 +1,5 @@
 """Exercise the real Q1 info paths without ROS, DDS, audio or a robot."""
+import io
 import importlib.util
 import json
 import sys
@@ -14,7 +15,7 @@ Q1 = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(Q1.parents[1]))
 sys.path.insert(0, str(Q1))
 
-from common.vendor_runtime import DriverBundle
+from common.vendor_runtime import DriverBundle, make_handler
 from mic import Capture, STALL_TIMEOUT_S
 
 
@@ -61,20 +62,54 @@ class DriverHealthTest(unittest.TestCase):
         self.assertEqual(tool["inputSchema"]["properties"]["action"]["enum"], ["status"])
         with patch("mic.Popen") as spawn:
             self.card.start()
-            self.assertIsNone(self.bundle.dispatch("driver_health", {"action": "start"}))
+            self.assertEqual(self.bundle.dispatch("driver_health", {"action": "start"}), {"state": "ready"})
+            self.assertEqual(self.bundle.dispatch("driver_health", {"action": "info"}), {"state": "ready"})
+            self.assertEqual(self.bundle.dispatch("driver_health", {"action": "stop"}), {"state": "idle"})
+            self.assertIsNone(self.bundle.dispatch("driver_health", {"action": "unknown"}))
             self.live()
             report = self.status()
+            direct = self.bundle.dispatch("driver_health", {})
             self.card.stop()
             spawn.assert_not_called()
         self.assertEqual(report["state"], "ok")
+        self.assertEqual(direct["state"], "ok")
         self.assertEqual(report["checks"]["mic"]["state"], "idle")
         self.assertNotIn("quat", json.dumps(report, allow_nan=False))
         self.assertFalse(self.card.mic.closed)
-        self.link.battery.assert_called_once_with()
+        self.assertEqual(self.link.battery.call_count, 2)
         self.link.request.assert_not_called()
         self.link.start.assert_not_called()
         self.link.close.assert_not_called()
         self.card.joints.reader.start.assert_not_called()
+
+    def test_mcp_http_lifecycle_and_status(self):
+        handler_cls = make_handler(lambda: self.bundle, "primebot-q1-device-bundle", "primebot-q1-driver")
+
+        def rpc(method, params=None):
+            body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params or {}}).encode()
+            handler = handler_cls.__new__(handler_cls)
+            handler.path = "/mcp"
+            handler.headers = {"Content-Length": str(len(body))}
+            handler.rfile = io.BytesIO(body)
+            reply = {}
+            handler.send_json = lambda status, payload: reply.update(status=status, payload=payload)
+            handler.do_POST()
+            return reply["status"], reply["payload"]
+
+        status, listed = rpc("tools/list")
+        self.assertEqual(status, 200)
+        self.assertIn("driver_health", [t["name"] for t in listed["result"]["tools"]])
+        for action, expected in (("start", "ready"), ("info", "ready"), ("stop", "idle")):
+            status, resp = rpc("tools/call", {"name": "driver_health", "arguments": {"action": action}})
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(resp["result"]["content"][0]["text"]), {"state": expected})
+        self.live()
+        status, resp = rpc("tools/call", {"name": "driver_health", "arguments": {"action": "status"}})
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(resp["result"]["content"][0]["text"])["state"], "ok")
+        status, bad = rpc("tools/call", {"name": "driver_health", "arguments": {"action": "bogus"}})
+        self.assertEqual(status, 200)
+        self.assertEqual(bad["error"]["code"], -32601)
 
     def test_startup_and_recovery(self):
         self.link.state.return_value = "initializing"
@@ -85,7 +120,9 @@ class DriverHealthTest(unittest.TestCase):
             self.assertEqual(report["checks"][key]["state"], "waiting")
         self.live()
         self.link.state.return_value = "idle"
-        self.assertEqual(self.status()["state"], "degraded")
+        idle_report = self.status()
+        self.assertEqual(idle_report["state"], "degraded")
+        self.assertIn("重连", idle_report["checks"]["link"]["hint"])
         self.link.state.return_value = "ready"
         self.assertEqual(self.status()["state"], "ok")
 
@@ -127,6 +164,26 @@ class DriverHealthTest(unittest.TestCase):
         for key in ("battery", "joints", "imu", "odom", "motion"):
             self.assertEqual(report["checks"][key]["state"], "paused")
         self.assertFalse(self.card.loco_state.active or self.card.joints.enabled or self.card.battery.active)
+        # A crashed joint reader must still surface as degraded even while publishing is paused.
+        self.card.joints.error = "Joint reader exited"
+        errored = self.status()
+        self.assertEqual(errored["state"], "degraded")
+        self.assertEqual(errored["checks"]["joints"]["state"], "error")
+        self.assertEqual(errored["checks"]["imu"]["state"], "unknown")
+        self.assertIn("hint", errored["checks"]["imu"])
+
+    def test_mixed_summary_priority_and_waiting_imu(self):
+        self.live()
+        self.card.joints.sample[1]["_attitude"] = None
+        report = self.status()
+        self.assertEqual(report["state"], "waiting")
+        self.assertEqual(report["checks"]["imu"]["state"], "waiting")
+        self.live()
+        self.bundle.dispatch("battery", {"action": "stop"})
+        self.card.loco_state.latest_odom = None
+        self.assertEqual(self.status()["state"], "waiting")
+        self.card.loco_state.latest_odom = {"stamp_ms": time.time_ns() // 10**6 - 900}
+        self.assertEqual(self.status()["state"], "degraded")
 
     def test_audio_starting_running_and_stall(self):
         self.live()
@@ -136,7 +193,14 @@ class DriverHealthTest(unittest.TestCase):
         capture.last_chunk_at = time.monotonic()
         self.assertEqual(self.status()["state"], "ok")
         capture.last_chunk_at -= STALL_TIMEOUT_S + 1
-        self.assertEqual(self.status()["checks"]["mic"]["state"], "error")
+        stalled = self.status()
+        self.assertEqual(stalled["checks"]["mic"]["state"], "error")
+        self.assertIn("stop", stalled["checks"]["mic"]["hint"])
+        self.card.mic.capture = None
+        self.card.mic.start_error = "Configure Q1_MIC_PULSE_SERVER"
+        self.assertEqual(self.status()["state"], "degraded")
+        self.bundle.dispatch("mic", {"action": "stop"})
+        self.assertEqual(self.status()["state"], "ok")
 
     def test_failed_read_is_isolated_and_raw_errors_are_private(self):
         self.live()
@@ -157,6 +221,7 @@ class DriverHealthTest(unittest.TestCase):
             checks = self.status()["checks"]
         self.assertEqual(checks["joints"]["state"], "error")
         self.assertEqual(checks["imu"]["state"], "unknown")
+        self.assertIn("hint", checks["imu"])
 
 
 if __name__ == "__main__":
