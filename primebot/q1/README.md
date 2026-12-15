@@ -232,6 +232,24 @@ Speak into the onboard microphone and confirm that `asr` transcribes the utteran
 Stop the card and check that `info` reports `idle`. Card registration alone does not
 start the microphone.
 
+## Native speech with `tts`
+
+Add **PrimeBot Q1 Explorer Bundle → tts**. The card uses the Q1 vendor DDS link.
+
+| Action | Arguments | Result |
+| --- | --- | --- |
+| `speak` | `text` (1–360 characters), `interrupt` (default `false`) | firmware acceptance and an ACP action ID |
+| `interrupt` | `trace_id` from `speak` | requests a stop for that sentence |
+| `interrupt_all` | — | requests a stop for every pending sentence from this card |
+| `get_volume` / `set_volume` | `volume` 0–100 for set | firmware volume |
+
+`interrupt: true` requests pre-emption of the current same-priority sentence.
+ACP waits for a trace-matched terminal event on `/interaction/tts_status`.
+END reports completion. STOP reports cancellation when the card requested a
+stop or pre-emption, and completion otherwise. A stop by the vendor assistant
+can therefore be labelled completed on firmware that reports only STOP.
+ERROR, NOT_INQUE and a missing terminal event after 120 seconds report an error.
+
 ## Photos and video with `vision_capture`
 
 Add **PrimeBot Q1 Explorer Bundle → vision_capture**. `capture_photo` grabs one frame

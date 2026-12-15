@@ -10,6 +10,7 @@ import sys
 import threading
 import time
 import unittest
+from multiprocessing import Pipe
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -106,6 +107,57 @@ class DdsLinkTest(unittest.TestCase):
             ros.shutdown()
             canvas.destroy_node()
             robot.destroy_node()
+
+    def test_native_speech_uses_vendor_status(self):
+        import rclpy
+        from rclpy.executors import SingleThreadedExecutor
+        from rclpy.qos import qos_profile_sensor_data
+        from aimdk_msgs.msg import TtsStatus
+        from aimdk_msgs.srv import PlayTts
+        from tts import DOMAIN, TtsSession
+
+        rclpy.init(domain_id=93)
+        firmware = rclpy.create_node("q1_fake_tts")
+        driver = rclpy.create_node("q1_tts_client")
+        executor = SingleThreadedExecutor()
+        executor.add_node(firmware)
+        executor.add_node(driver)
+        replies = []
+        session = TtsSession(driver, replies.append)
+
+        def play(request, response):
+            response.tts_resp.is_success = True
+            response.tts_resp.trace_id = request.tts_req.trace_id
+            return response
+
+        def wait(check):
+            deadline = time.monotonic() + 4
+            while not check():
+                self.assertLess(time.monotonic(), deadline, "DDS callback timed out")
+                executor.spin_once(timeout_sec=0.05)
+                session.tick()
+
+        firmware.create_service(PlayTts, "/aimdk_5Fmsgs/srv/PlayTts", play)
+        status = firmware.create_publisher(TtsStatus, "/interaction/tts_status", qos_profile_sensor_data)
+        try:
+            wait(lambda: status.get_subscription_count() == 1)
+            reader, writer = Pipe(duplex=False)
+            with reader, writer:
+                session.handle("request", ("speak", {"text": "test", "_trace": "test",
+                               "_completion": writer}), time.monotonic() + 4)
+                wait(lambda: bool(replies))
+                self.assertTrue(replies[-1][2]["accepted"])
+                result = TtsStatus(domain=DOMAIN, trace_id="test")
+                result.tts_status.value = 4
+                status.publish(result)
+                wait(reader.poll)
+                self.assertEqual(reader.recv()["state"], "completed")
+        finally:
+            session.close()
+            executor.shutdown()
+            driver.destroy_node()
+            firmware.destroy_node()
+            rclpy.shutdown()
 
     def test_motions_finish_on_robot_state_and_can_be_interrupted(self):
         import rclpy
