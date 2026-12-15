@@ -350,7 +350,10 @@ def test_bundle_metadata_and_image_package_the_card():
     assert 'sha256sum -c -' in dockerfile
     assert 'ros-humble-moveit-msgs=2.2.3-1jammy.20261106.144937' in dockerfile
     assert 'apt-get install -y --download-only --no-install-recommends' in dockerfile
-    assert 'dpkg-deb -x "$package" /' in dockerfile
+    assert 'dpkg-deb -x "$package" /' not in dockerfile
+    assert 'dpkg-deb --fsys-tarfile "$package"' in dockerfile
+    assert 'tar --keep-directory-symlink' in dockerfile
+    assert 'bash -eo pipefail' in dockerfile
     assert 'from shape_msgs.msg import SolidPrimitive' in dockerfile
     assert 'COPY motion_planner.py' in dockerfile
     assert 'PiperMotionPlanner(runtime, ros2)' in device
