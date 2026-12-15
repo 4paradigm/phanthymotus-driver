@@ -78,6 +78,9 @@ def read_pose(data, group):
 
 
 PLANNER_GROUPS = ("body", "head", "left_arm", "right_arm")
+# iNex robot_wire.py RobotMode and RobotSystemStatus.powered_mask are independent.
+ARM_ONLY_MODES = (0, 1, 2)  # LeftOnly, RightOnly, DualArmOnly
+HEAD_POWER_BIT = 1 << 3
 
 
 def planner_snapshot(plan):
@@ -103,13 +106,16 @@ class HeadFeedback:
         self.anchor = None
         self.count = 0
         self.reason = "waiting for head joint feedback"
+        self.source = "joint/state"
 
     def observe(self, messages):
         plan = messages[PLAN][1]
         if "head" in plan:
+            self.source = "planner"
             self.seen_planner = True
             self.reason = None
             return
+        self.source = "joint/state"
         if self.seen_planner:
             self.reason = "head planner disappeared"
             return
@@ -117,6 +123,16 @@ class HeadFeedback:
                for key, value in plan.items() if key not in PLANNER_GROUPS):
             self.reason = "unrecognized planner group"
             self.count = 0
+            return
+        system = messages[SYSTEM][1]
+        mode, powered = system.get("robot_mode"), system.get("powered_mask")
+        if (type(mode) is int and mode in ARM_ONLY_MODES and type(powered) is int
+                and 0 <= powered <= 0x0F and not powered & HEAD_POWER_BIT):
+            # No head target or powered head in this partition. Discard old
+            # samples so a later activation cannot reuse a stationary verdict.
+            self.source = "outside_arm_partition"
+            self.count = 0
+            self.last = self.anchor = self.reason = None
             return
         stamp, joints = messages[JOINT]
         if stamp == self.last:
@@ -194,13 +210,17 @@ class ServoSession(InexSession):
             raise RuntimeError("iNex e-stop, power or readiness prevents ServoL")
         if system.get(f"cart_ref_frame_{self.side}") != 0:
             raise RuntimeError("select the whole-body base Cartesian frame in iNex")
-        if system.get("robot_mode") not in (self.part - 1, 2, 3):
+        mode = system.get("robot_mode")
+        if type(mode) is not int or mode not in (self.part - 1, 2, 3):
             raise RuntimeError("selected arm is outside the active iNex robot mode")
+        if powered < 0 or powered > 0x0F:
+            raise RuntimeError("invalid iNex powered_mask")
         phase = "streaming" if streaming else "preflight"
         self.head_feedback.observe(self.messages)
         for group, planner in planner_snapshot(plan).items():
             if group == "head" and group not in plan:
-                self.head_feedback.require_stationary(time.monotonic())
+                if self.head_feedback.source != "outside_arm_partition":
+                    self.head_feedback.require_stationary(time.monotonic())
                 continue
             if type(planner) is not int:
                 raise RuntimeError(f"iNex {phase}: {group} invalid planner_state={planner!r}")
@@ -459,8 +479,10 @@ class HeliosServoEef:
         if PLAN in session.messages:
             plan_time, plan = session.messages[PLAN]
             head = getattr(session, "head_feedback", None)
+            system = session.messages.get(SYSTEM, (None, {}))[1]
             self._report(planner_states=planner_snapshot(plan), global_active=plan.get("global_active"),
-                         head_check="planner" if "head" in plan else "joint/state",
+                         robot_mode=system.get("robot_mode"), powered_mask=system.get("powered_mask"),
+                         head_check=head.source if head else "unavailable",
                          head_reason=head.reason if head else "unavailable",
                          planner_stamp_ms=int((time.time() - (time.monotonic() - plan_time)) * 1000))
         stamp_ms = int((time.time() - (time.monotonic() - received)) * 1000)
