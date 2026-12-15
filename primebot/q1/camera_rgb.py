@@ -4,16 +4,14 @@ import os
 import re
 import select
 import socket
-import stat
 import subprocess
 import time
 from array import array
-from ipaddress import IPv4Address
-from pathlib import Path
 from threading import Event, Lock, Thread
 
 from common.camera_info import build as camera_info
 from common.vendor_runtime import action_schema, tool
+from primebot.q1.camera_isp import check_isp_device, isp_command, isp_settings, isp_tcp_address, stop_capture
 
 
 FRAME_ID = "primebot_q1_head_camera_optical"
@@ -22,95 +20,19 @@ FRAME_LIMIT = 4 * 1024 * 1024
 FIRST_FRAME_TIMEOUT = 10
 FRAME_TIMEOUT = 4
 STOP_TIMEOUT = 4
-ISP_WIDTH = 960
-ISP_HEIGHT = 696
-ISP_CAPS = f"video/x-raw,format=NV12,width={ISP_WIDTH},height={ISP_HEIGHT}"
-CONVERT_THREADS = 4
 DEVICE_REQUIRED = "Set Q1_CAMERA_ISP_DEVICE for local capture or Q1_CAMERA_ISP_TCP for the onboard relay."
-
-
-def isp_command(device, fps, quality, max_width):
-    width = min(max_width, ISP_WIDTH)
-    height = ISP_HEIGHT * width // (2 * ISP_WIDTH) * 2
-    return [
-        "gst-launch-1.0", "-q", "v4l2src", f"device={device}", "io-mode=mmap",
-        "!", f"{ISP_CAPS},framerate=30/1",
-        "!", "queue", "leaky=downstream", "max-size-buffers=1", "max-size-bytes=0", "max-size-time=0",
-        "!", "videorate", "drop-only=true", f"max-rate={fps}",
-        "!", f"video/x-raw,framerate={fps}/1",
-        "!", "videoscale", f"n-threads={CONVERT_THREADS}",
-        "!", f"video/x-raw,width={width},height={height}",
-        "!", "videoconvert", f"n-threads={CONVERT_THREADS}",
-        "!", "jpegenc", f"quality={quality}",
-        "!", "fdsink", "fd=1", "sync=false",
-    ]
-
-
-def check_isp_device(path):
-    device = Path(path).stat()
-    if not stat.S_ISCHR(device.st_mode):
-        raise ValueError("板载采集需要 V4L2 字符设备")
-    # Compose can rename the node, so verify its kernel device identity.
-    device_id = f"{os.major(device.st_rdev)}:{os.minor(device.st_rdev)}"
-    sysfs_name = Path("/sys/dev/char") / device_id / "name"
-    if sysfs_name.read_text(encoding="ascii").strip() != "rkisp_selfpath":
-        raise ValueError("板载采集只允许打开 rkisp_selfpath")
-
-
-def stop_capture(source):
-    try:
-        if source.poll() is None:
-            source.terminate()
-            try:
-                source.wait(timeout=1)
-            except subprocess.TimeoutExpired:
-                source.kill()
-                source.wait(timeout=1)
-    finally:
-        for pipe in (source.stdout, source.stderr):
-            if pipe is not None:
-                pipe.close()
-
-
-def isp_tcp_address(endpoint):
-    host, _, port = endpoint.partition(":")
-    try:
-        ip = IPv4Address(host)
-        number = int(port)
-        if not (ip.is_unspecified or ip.is_multicast) and 1 <= number <= 65535:
-            return str(ip), number
-    except ValueError:
-        pass
-    raise ValueError("Q1_CAMERA_ISP_TCP must be a specific IPv4 address and port")
 
 
 def routed_isp_relay(config):
     from primebot.q1.sdk_network import wired_endpoint
 
     robot_ip = os.environ.get("Q1_ROBOT_IP") or "10.1.1.100"
-    address = isp_tcp_address(f"{robot_ip}:{config['relay_port']}")
+    address = isp_tcp_address(f"{robot_ip}:{config.get('relay_port', 15848)}")
     try:
         wired = wired_endpoint(robot_ip)
     except (OSError, RuntimeError):
         return None, None
     return (address, (wired[1], 0)) if wired else (None, None)
-
-
-def isp_settings(config, *, connected, captures):
-    fps = config["isp_fps"]
-    quality = config["isp_jpeg_quality"]
-    width = config["max_width"]
-    if connected and (override := os.environ.get("Q1_CAMERA_ISP_FPS")):
-        fps = int(override)
-    if captures and (override := os.environ.get("Q1_CAMERA_ISP_JPEG_QUALITY")):
-        quality = int(override)
-    if type(fps) is not int or not 1 <= fps <= 30:
-        raise ValueError("camera_rgb.isp_fps 必须是 1–30 的整数")
-    if captures and (type(quality) is not int or not 1 <= quality <= 100):
-        raise ValueError("camera_rgb.isp_jpeg_quality 必须是 1–100 的整数")
-    if type(width) is not int or not 320 <= width <= 1920 or width % 2:
-        raise ValueError("camera_rgb.max_width 必须是 320–1920 的偶数")
-    return fps, quality, width
 
 
 def jpeg_size(frame):
@@ -148,7 +70,10 @@ class JpegPipe:
         self.stderr = bytearray()
 
     def _drain_stderr(self):
-        while self.stderr_fd is not None and select.select([self.stderr_fd], [], [], 0)[0]:
+        # Limit work per wakeup so a noisy process cannot starve stop or frame deadlines.
+        for _ in range(4):
+            if self.stderr_fd is None or not select.select([self.stderr_fd], [], [], 0)[0]:
+                break
             chunk = os.read(self.stderr_fd, 4096)
             if not chunk:
                 self.stderr_fd = None
@@ -188,15 +113,13 @@ class JpegPipe:
                 if start:
                     del self.buffer[:start]
                 end = self.buffer.find(b"\xff\xd9", 2)
+                size = end + 2 if end >= 0 else len(self.buffer)
+                if size > FRAME_LIMIT:
+                    raise ValueError("相机帧超过大小限制")
                 if end >= 0:
-                    size = end + 2
-                    if size > FRAME_LIMIT:
-                        raise ValueError("相机帧超过大小限制")
                     frame = bytes(self.buffer[:size])
                     del self.buffer[:size]
                     return frame
-                if len(self.buffer) > FRAME_LIMIT:
-                    raise ValueError("相机帧超过大小限制")
             self._fill(deadline)
 
 
@@ -211,18 +134,17 @@ class CameraRgbCard:
         self.isp_device = os.environ.get("Q1_CAMERA_ISP_DEVICE")
         endpoint = os.environ.get("Q1_CAMERA_ISP_TCP", "auto")
         self.isp_tcp = self.isp_source_address = None
-        if endpoint == "auto":
-            if not self.isp_device:
-                self.isp_tcp, self.isp_source_address = routed_isp_relay(config)
-        elif endpoint:
+        if endpoint == "auto" and not self.isp_device:
+            self.isp_tcp, self.isp_source_address = routed_isp_relay(config)
+        elif endpoint and endpoint != "auto":
+            if self.isp_device:
+                raise ValueError("Choose one Q1 camera source")
             self.isp_tcp = isp_tcp_address(endpoint)
-        if self.isp_device and self.isp_tcp:
-            raise ValueError("Choose one Q1 camera source")
         self.has_source = bool(self.isp_device or self.isp_tcp)
         self.fps, self.isp_jpeg_quality, self.max_width = isp_settings(
             config, connected=self.has_source, captures=bool(self.isp_device)
         )
-        self.autostart = config["autostart"]
+        self.autostart = config.get("autostart", True)
         if self.isp_device and not re.fullmatch(r"/dev/(?:q1-camera|video[0-9]+)", self.isp_device):
             raise ValueError("Q1_CAMERA_ISP_DEVICE 必须指定 /dev/q1-camera 或 /dev/videoN")
         if type(self.autostart) is not bool:

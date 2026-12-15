@@ -13,7 +13,7 @@ import yaml
 
 from common import logsafe
 
-from .camera_rgb import check_isp_device, isp_command, isp_settings, isp_tcp_address, stop_capture
+from .camera_isp import check_isp_device, isp_command, isp_settings, isp_tcp_address, stop_capture
 
 
 def serve(address, peer_ip, command):

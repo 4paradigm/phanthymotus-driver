@@ -32,19 +32,12 @@ class CameraLifecycleTest(unittest.TestCase):
             "rclpy.node": SimpleNamespace(Node=Mock()),
             "rclpy.qos": SimpleNamespace(QoSProfile=Mock(), ReliabilityPolicy=Mock()),
             "sensor_msgs.msg": SimpleNamespace(CompressedImage=Mock()),
-            "std_msgs.msg": SimpleNamespace(String=Mock()),
-            "audio_msgs.msg": SimpleNamespace(AudioChunk=Mock()),
         }
         source = {"Q1_CAMERA_ISP_DEVICE": "/dev/q1-camera", "Q1_CAMERA_ISP_TCP": "auto"}
         with patch.dict(sys.modules, modules), patch.dict(os.environ, source):
-            import battery
-            from primebot.q1.main import build_plugins
+            card = CameraRgbCard("test_q1", ros, config["camera_rgb"])
+            bundle = DriverBundle([card])
 
-            # Battery tests can import the real ROS Node before the fake modules are installed.
-            with patch.object(battery, "Node", Mock()):
-                bundle = DriverBundle(build_plugins(config, "test_q1", ros))
-
-        card = next(plugin for plugin in bundle.plugins if plugin.PREFIX == "camera_rgb")
         definition, = [tool for tool in bundle.get_all_tools() if tool["name"] == card.PREFIX]
         self.assertEqual(definition["type"], "sensor")
         self.assertEqual(definition["topic_out"], [{"topic": "/test_q1/camera_rgb", "format": "image/jpeg"}])
@@ -78,6 +71,12 @@ class CameraLifecycleTest(unittest.TestCase):
             stopped = bundle.dispatch("camera_rgb", {"action": "stop"})
             self.assertIsInstance(stopped, dict)
             self.assertEqual(stopped["state"], "idle")
+
+    def test_external_config_without_camera_section_uses_default_settings(self):
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(camera_rgb.isp_settings({}, connected=True, captures=True), (15, 80, 640))
+            with patch("primebot.q1.sdk_network.wired_endpoint", return_value=("eth0", "10.1.1.99")):
+                self.assertEqual(camera_rgb.routed_isp_relay({})[0], ("10.1.1.100", 15848))
 
     def test_native_jpeg_framing_handles_split_markers_and_multiple_frames(self):
         pipe = JpegPipe(-1, Event())

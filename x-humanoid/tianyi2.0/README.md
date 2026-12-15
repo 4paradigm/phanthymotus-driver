@@ -43,6 +43,20 @@ depth. After redeploying, refresh the card's port metadata and reconnect the
 depth wire to the new `/depth/visual_depth` topic with `image/depth-zlib`.
 No `lidar_depth` or `visual_depth` processing card is needed in this path.
 
+Once camera intrinsics arrive, `camera_depth.info.camera_info` declares the
+calibrated output intrinsics and a dynamic `vendor.body_mount`
+(`motus.camera_mount/1`, `mode: "dynamic"`, `parent_frame: "base_link"`,
+`origin: "ground_projected"`, `source: "calibrated_joint_fk"`,
+`accuracy_validated: false`) computed from live `/leg/status`, `/waist/status`,
+and `/head/status` joint angles interpolated at each depth frame's capture
+timestamp and cross-checked against `/ob_camera_head/accel/sample`. Each
+capture-time mount packet is published on
+`/{namespace}/camera/head/depth/body_mount` before the matching depth frame;
+missing/stale joint feedback or an IMU pitch mismatch > 10° emits
+`status: "unavailable"` so Navi safely degrades to 2D. Overriding
+`CAMERA_BODY_FRAME` to another frame omits `origin` unless configured as
+`base_footprint`.
+
 `camera_head.info.camera_info` now declares the actual RGB dimensions after the
 first successfully published JPEG, preserving the source header. The camera
 start call waits up to 10 seconds for this frame before reporting success, so
@@ -54,8 +68,18 @@ crop; `registration_to_color` remains `unknown` until verified on hardware.
 Host camera setup now preserves existing vendor launch arguments while changing
 only the three point-cloud/IMU enable flags.
 
-This conversion does not register raw depth to RGB or change the existing
-centre-crop/nearest-neighbour resize to 640x480. RGB/depth correspondence,
+When `/ob_camera_head/depth/camera_info` and `/ob_camera_head/color/camera_info`
+share the same optical `frame_id`, `camera_depth` resamples depth onto the
+640x480 RGB pixel grid and declares `registration_to_color: "registered"`.
+Otherwise it falls back to centre-crop and nearest-neighbour resize to 640x480
+with `registration_to_color: "unknown"`. The two `CameraInfo` topics arrive
+independently, so the first depth frame waits up to one second for the colour
+pairing and the choice is then **latched for that stream**: a colour
+`CameraInfo` showing up afterwards is reported as
+`registration_pending_restart: true` (restart the card to adopt it) instead of
+changing the declared geometry, which the mid-stream guard would read as a
+calibration change and which would stop the stream while the card still
+reported `running`. RGB/depth correspondence,
 camera intrinsics, and the vendor's millimetre scale still require hardware
 verification. Keep the servo paused while checking reported target distance
 against lens-to-target tape measurements at 1, 1.5, and 2 metres, both centrally
@@ -188,11 +212,10 @@ ratings. Non-finite values, unsupported axes and out-of-range commands are
 rejected. `ControlSink` checks the schema, TTL, observation age, sequence and
 source priority. Rejected/stale messages never feed the watchdog.
 
-The control descriptor declares a conservative navigation-posture footprint as
-`half_width: 0.39` m (`0.78` m overall envelope, source `estimate`), enlarged from the
-measured `0.55` m width. Navi owns the
+The control descriptor declares the measured navigation-posture footprint as
+`half_width: 0.275` m (`0.55` m overall width, source `measured`). Navi owns the
 separate dynamic clearance margin; with its default 0.15 m on each side the
-displayed avoidance corridor is therefore 1.08 m wide. The fallback used when
+displayed avoidance corridor is therefore 0.85 m wide. The fallback used when
 a chassis declares no footprint is 1.00 m wide.
 
 The domain-42 input uses the existing socket subscription bridge. Output now
