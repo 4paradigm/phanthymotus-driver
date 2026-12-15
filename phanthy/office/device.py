@@ -37,10 +37,26 @@ _DETECT_MESSAGES = {"preparing": "正在安装或升级前台电脑上的程序�
 # An async print (and its ACP barrier) is bounded to this. A first-time
 # install may not finish in time and returns `preparing`; 检测 installs it.
 PRINT_DEADLINE_S = 120
+# The job itself stops short of the barrier so result transport and the ACP
+# POST fit inside the advertised window instead of arriving after it.
+PRINT_JOB_S = 110
 
 
 def build_plugins(config: dict) -> list:
     return [VisitorBadgePlugin(config.get("plugins", {}).get("visitor_badge", {}))]
+
+
+def _remaining(deadline: float, job_timeout: float) -> float:
+    """Time left for one job; never start a job after its deadline.
+
+    Clamping an expired deadline up to a few seconds let a print run after
+    the ACP barrier had already timed out, so the receipt could say failed
+    while the badge still printed. Refuse instead.
+    """
+    left = min(job_timeout, deadline - time.monotonic())
+    if left <= 0:
+        raise FrontDeskError("timeout", "打印超过等待时间，请前台核对后再决定是否重打")
+    return left
 
 
 class VisitorBadgePlugin:
@@ -184,7 +200,7 @@ class VisitorBadgePlugin:
         """Run a job, installing or upgrading the front desk first when needed."""
         desk = self._desk(cfg)
         job = {"page_url": cfg["page_url"], "printer": cfg["printer"], **job}
-        remaining = lambda: max(10.0, min(job_timeout, deadline - time.monotonic()))
+        remaining = lambda: _remaining(deadline, job_timeout)
         try:
             result = desk.job(job, PACKAGE_VERSION, remaining())
         except FrontDeskError as exc:
@@ -265,7 +281,7 @@ class VisitorBadgePlugin:
                 # Bounded with the advertised completion timeout. A first-time
                 # install may not finish here and returns `preparing`; the
                 # settings 检测 installs it before the next print.
-                timeout = min(self._print_timeout_s, PRINT_DEADLINE_S)
+                timeout = min(self._print_timeout_s, PRINT_JOB_S)
                 deadline = time.monotonic() + timeout
                 result = {"status": "printed", **self._job(cfg, deadline, timeout,
                                                            action="print", name=name, host=host)}

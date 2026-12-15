@@ -1131,6 +1131,7 @@ def test_the_completion_timeout_matches_the_bounded_print_deadline():
     plugin = device.VisitorBadgePlugin({})
     schema = plugin.get_tool()["inputSchema"]
     assert schema["x-completion"]["timeout"] == device.PRINT_DEADLINE_S == 120
+    assert device.PRINT_JOB_S < device.PRINT_DEADLINE_S   # transport/ACP reserve
 
 
 def test_an_expired_login_snapshot_is_removed(tmp_path):
@@ -1139,3 +1140,11 @@ def test_an_expired_login_snapshot_is_removed(tmp_path):
     visitor_site._state_file(tmp_path).write_text(visitor_site.json.dumps(state))
     visitor_site.VisitorSite(CONFIG["page_url"], tmp_path)._restore_login_state()
     assert not visitor_site._state_file(tmp_path).exists()
+
+
+def test_an_exhausted_print_deadline_is_not_extended():
+    now = device.time.monotonic()
+    with pytest.raises(device.FrontDeskError) as exc:
+        device._remaining(now - 1, 120)
+    assert exc.value.code == "timeout"
+    assert 29 <= device._remaining(now + 30, 120) <= 30
