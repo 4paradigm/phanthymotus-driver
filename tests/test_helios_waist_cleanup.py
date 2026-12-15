@@ -1,11 +1,13 @@
 """Regression tests for timeout and lease cleanup; no hardware commands."""
 
 import asyncio
+from pathlib import Path
 import threading
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+import yaml
 
 from rokae.helios_waist import card, controller
 
@@ -247,3 +249,25 @@ def test_cancel_event_does_not_hide_stop_failure(monkeypatch, failure, expected)
         assert completions == [expected]
     finally:
         plugin.stop()
+
+
+def test_deployment_guards_ca_and_power_cleanup_deadline():
+    root = Path(__file__).resolve().parents[1]
+    service = yaml.safe_load(
+        (root / "rokae/helios_waist/deploy/service.yml").read_text()
+    )["rokae-helios-waist"]
+    volumes = service["volumes"]
+    ca_mounts = [
+        volume for volume in volumes
+        if isinstance(volume, dict)
+        and volume.get("target") == "/run/helios-core-ca/cert.pem"
+    ]
+    assert len(ca_mounts) == 1
+    ca = ca_mounts[0]
+    assert ca["type"] == "bind"
+    assert ca["read_only"] is True
+    assert ca["bind"]["create_host_path"] is False
+    assert ca["source"] == (
+        "${HELIOS_CORE_CA_HOST_PATH:-/opt/phanthy-motus/data/certs/cert.pem}"
+    )
+    assert service["stop_grace_period"] == "60s"

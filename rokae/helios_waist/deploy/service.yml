@@ -12,7 +12,12 @@ rokae-helios-waist:
     - /opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro
     - /opt/phanthy-motus/vendor/inex-sdk:/opt/helios-inex-sdk:ro
     - /opt/inex/config/machine_id:/opt/helios-machine-id:ro
-    - /opt/phanthy-motus/data/certs/cert.pem:/run/helios-core-ca/cert.pem:ro
+    - type: bind
+      source: ${HELIOS_CORE_CA_HOST_PATH:-/opt/phanthy-motus/data/certs/cert.pem}
+      target: /run/helios-core-ca/cert.pem
+      read_only: true
+      bind:
+        create_host_path: false
   environment:
     - PYTHONPATH=/driver
     - PYTHONDONTWRITEBYTECODE=1
@@ -30,5 +35,7 @@ rokae-helios-waist:
     options:
       max-size: "10m"
       max-file: "3"
-  stop_grace_period: 15s
+  # Power confirmation can block for 16s, followed by bounded cancellation and
+  # session cleanup. Keep enough time to release the iNex lease before SIGKILL.
+  stop_grace_period: 60s
   restart: always
