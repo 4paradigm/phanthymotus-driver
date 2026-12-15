@@ -12,13 +12,14 @@ AXES = ("shoulder_pitch", "shoulder_roll", "shoulder_yaw", "elbow",
         "wrist_yaw", "wrist_pitch", "wrist_roll")
 NAMES = [side + "_" + axis for side in ("left", "right") for axis in AXES]
 MISSED = {
+    "DIRECTION_ERROR": "检测到反向偏移，停止追加目标并核实现场。",
     "STABLE_OFFSET": "反馈稳定但未到位。排除接触、卡阻和反馈异常后才能预览 hold。",
     "NO_PROGRESS": "目标关节响应不足。请检查执行器、反馈及是否受阻，禁止追加动作。",
     "OFFSET_BLOCKED": "偏差过大、方向异常或多个关节未到位。请停止测试。",
     "HOLD_MISSED": "保持目标未跟上。不会再次重设目标，请停止测试。",
 }
 PHASES = {
-    "AT_TARGET": "实测已到位", "INTERPOLATING": "指令插值中", "OBSERVING": "等待连续反馈",
+    "AT_TARGET": "实测在容差内，满足到位条件", "INTERPOLATING": "指令插值中", "OBSERVING": "等待连续反馈",
     "IDLE": "空闲", "STALE": "反馈过期", "RELEASING": "正在交接", "FAULT": "故障",
     **MISSED,
 }
@@ -90,6 +91,19 @@ def show(s, plan=None):
     phase = s.get("motion_phase")
     if phase:
         print(phase, PHASES.get(phase, "未知阶段"))
+    if s.get("arrival_mode"):
+        observed = {None: "未评估", True: "有", False: "未确认"}[s.get("motion_observed")]
+        print(f"插值中或未降至到位速度={s['moving']}   角度在容差内={s['within_tolerance']}   本段可测响应={observed}   "
+              f"可申请下一段={s['ready_for_next']}")
+        block = s.get("next_block") or {}
+        if block.get("code") == "NOT_STILL":
+            print("NOT_STILL   tick", block.get("tick"), "超速关节 °/s", block.get("over_limit_deg_s"))
+        elif block.get("code") and block["code"] != phase:
+            print("下一段暂不可用", block["code"])
+        weak = [name for name in NAMES if s["joints"][name].get("response") in
+                ("unconfirmed", "reverse")]
+        if weak:
+            print("未确认向目标响应的关节", ", ".join(weak))
     if s.get("hold_record"):
         prev = s["hold_record"]
         print(f"上一段 {prev['segment_id']} 未到位，旧目标 {prev['previous_target_deg']:.5f}°，"
@@ -125,27 +139,43 @@ def confirm(word):
 
 def wait_for_arrival(result):
     end = time.monotonic() + result["span_s"] + 5.0
+    live = sys.stdout.isatty()
     while time.monotonic() < end:
         time.sleep(.1)
         s = state()
+        if live:
+            print("\r\033[K", end="", flush=True)
         require(s["state"] == "active" and s["owner"] == "terminal" and
                 s["segment_id"] == result["segment_id"] and s["feedback_fresh"],
                 f"当前动作中断或反馈无效，状态为 {s['state']}，错误为 {s['last_error']}")
         if s["settled"]:
             show(s)
-            print("本段已满足实测到位判据。驱动继续保持，空载交接请显式使用 release。")
-            return
+            print("本段已满足实测到位判据。驱动继续保持。下一段提交时将重新检查。")
+            return s
         if s.get("motion_phase") in MISSED:
             show(s)
             raise IncompleteStep("本段未到位，控制权仍在终端。没有自动追加动作或释放。")
+        if live:
+            errors = [(r["error_deg"], k, r) for k, r in s["joints"].items()
+                      if r.get("error_deg") is not None]
+            if errors:
+                error, name, joint = max(errors)
+                print(f"最大偏差 {name}  实测 {joint['measured_deg']:.3f}°  "
+                      f"目标 {joint['target_deg']:.3f}°  差 {error:.3f}°", end="\r", flush=True)
+    if live:
+        print()
     raise IncompleteStep("尚未确认到位或读数稳定，勿叠加或重发。请用 state 查看最新状态。")
 
 
-def send(plan, seconds=None):
+def send(plan, seconds=None, *, precise=False):
     state()  # Refuse an old image. Never fall back to a legacy motion verb.
-    preview = rpc("prepare_step", joints=plan, duration_s=seconds)
+    mode = "precise" if precise else "fixed"
+    preview = rpc("prepare_step", joints=plan, duration_s=seconds, arrival_mode=mode)
+    require(preview.get("arrival_mode") == mode, "客户端与驱动的到位判据版本不一致，本次未提交。")
     require(preview["joints_deg"] == plan, "目标与驱动预览不一致")
     show(preview["snapshot"], plan)
+    print("新段采用原精细判据" if precise else
+          f"新段每轴容差 ±{preview['tolerance_deg']:.2f}°。运动响应和全身状态单独检查。")
     print("本次绝对角度", json.dumps(plan, ensure_ascii=False, allow_nan=False))
     if preview["initial_takeover"]:
         print("首次接管全部 31 轴。腿、腰、颈和未指定手臂关节会收到保持角及增益。")
@@ -156,7 +186,7 @@ def send(plan, seconds=None):
     result = rpc("commit_step", step_id=preview["step_id"])
     require(result.get("write_confirmed") is True, "首帧写入未确认")
     print(f"第 {result['segment_id']} 段首帧已写入。等待实测到位，预计插值 {result['span_s']:.2f} 秒。")
-    wait_for_arrival(result)
+    return wait_for_arrival(result)
 
 
 def hold():
@@ -196,11 +226,12 @@ def release():
     return False
 
 
-def session(seconds):
+def session(seconds, *, precise=False):
     require(sys.stdin.isatty() and sys.stdout.isatty(), "session 须在交互终端中运行")
     s = state()
-    require("motion_phase" in s, "当前驱动尚未部署 session 版本")
+    require("ready_for_next" in s, "当前驱动尚未部署新版终端判据")
     show(s)
+    print("普通动作采用精细判据。" if precise else "普通动作每轴固定容差 ±1.5°。")
     print("直接输入关节名=绝对度数，多个用空格分开。每段需手动确认。")
     print("state 查看，hold 预览调整保持目标，release 空载交接后退出，quit 只退出客户端。")
     if not s["worker_running"] and s["state"] == "idle":
@@ -224,7 +255,7 @@ def session(seconds):
             elif line == "hold":
                 hold()
             else:
-                send(parse(line.split()), seconds)
+                send(parse(line.split()), seconds, precise=precise)
         except (IncompleteStep, ValueError) as exc:
             print(exc, "未自动重试。请核实现场和当前状态。", flush=True)
 
@@ -243,6 +274,8 @@ def main():
     p = sub.add_parser("send", help="确认后仅提交一次多关节绝对角并等待实测反馈")
     p.add_argument("targets", nargs="*", help="关节名=绝对度数，用空格分隔，或 @文件.json")
     p.add_argument("--seconds", type=float, help="期望过渡时间，驱动可按限速延长")
+    for cmd in (q, p):
+        cmd.add_argument("--precise", action="store_true", help="本次使用旧版精细判据，默认每轴 ±1.5°")
     args = parser.parse_args()
     if args.cmd == "state":
         show(state())
@@ -265,12 +298,12 @@ def main():
     elif args.cmd == "release":
         release()
     elif args.cmd == "session":
-        session(args.seconds)
+        session(args.seconds, precise=args.precise)
     elif args.cmd == "hold":
         hold()
     else:
         items = args.targets or input("关节名=绝对度数，空格分开，或 @文件.json > ").split()
-        send(parse(items), args.seconds)
+        send(parse(items), args.seconds, precise=args.precise)
 
 
 if __name__ == "__main__":

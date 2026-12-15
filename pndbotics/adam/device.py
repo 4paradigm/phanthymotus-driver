@@ -1672,6 +1672,7 @@ class ArmControlPlugin:
         self._current_dq = None
         self._step_origin = {}
         self._hold_record = None
+        self._fixed_arrival = False
         self._writing = False
         self._segment_id = 0
         self._accepted_id = self._last_write_at = None
@@ -1746,6 +1747,10 @@ class ArmControlPlugin:
     _HOLD_TOL = math.radians(.05)
     _HOLD_SPAN = 2.
     _POSITION_TOL = math.radians(0.5)
+    # Ordinary manual terminal steps only. Card, precise and hold tolerances
+    # remain independent of this acceptance threshold.
+    _MANUAL_TOL = math.radians(1.5)
+    _ANGLE_EPS = 1.e-12  # round-off from subtracting angles in radians
     _TERMINAL_INCREMENT = math.radians(0.2)
     _REVIEW_DRIFT = math.radians(0.2)
     _TRACKING_LIMIT = math.radians(3.0)
@@ -1793,6 +1798,7 @@ class ArmControlPlugin:
                 return  # a duplicate or an older sample must not refresh the clock
             if self._sample_time is None or now - self._sample_time > self._PLATEAU_GAP:
                 self._quiet_since = None
+                self._settled_since = None
             self._tick, self._sample_time = tick, now
             self._current_q, self._current_dq, self._motor_flags = q, dq, flags
             self._feedback_error = None
@@ -1818,8 +1824,9 @@ class ArmControlPlugin:
             if (not self._active or self._final_at is None or now <= self._final_at
                     or self._last_error or self._release_started_at is not None
                     or not self._target_q or any(
-                        abs(q[i] - v) > self._tolerances[i] or abs(dq[i]) > self._ARRIVAL_SPEED
-                        for i, v in self._target_q.items())):
+                        self._outside_tolerance(i) or abs(dq[i]) > self._ARRIVAL_SPEED
+                        for i in self._target_q)
+                    or (self._fixed_arrival and self._progress_error())):
                 self._settled_since = None
             elif self._settled_since is None:
                 self._settled_since = now
@@ -1856,9 +1863,40 @@ class ArmControlPlugin:
                 and now - self._sample_time <= self._PLATEAU_GAP
                 and self._sample_time - self._quiet_since >= self._PLATEAU_S)
 
+    def _outside_tolerance(self, i):
+        return abs(self._current_q[i] - self._target_q[i]) > self._tolerances[i] + self._ANGLE_EPS
+
     def _misses(self):
-        return [i for i, v in self._target_q.items()
-                if abs(self._current_q[i] - v) > self._tolerances[i]]
+        return [i for i in self._target_q if self._outside_tolerance(i)]
+
+    def _responses(self):
+        # Only changed setpoints can demonstrate a response. Do not count
+        # drift of another arm or a retained target as progress in this step.
+        for i, origin in self._step_origin.items():
+            expected = self._target_q[i] - origin
+            change = self._target_q[i] - self._seg_start[i]
+            if min(abs(change), abs(expected)) + self._ANGLE_EPS < self._MIN_RESPONSE:
+                continue
+            toward = (self._current_q[i] - origin) * math.copysign(1., expected)
+            if toward + self._ANGLE_EPS >= self._MIN_RESPONSE:
+                yield i, "moved"
+            elif toward <= -self._MIN_RESPONSE and change * expected > 0:
+                yield i, "reverse"
+            else:
+                yield i, "unconfirmed"
+
+    def _progress_error(self):
+        moved = unconfirmed = False
+        for _, response in self._responses():
+            if response == "reverse":
+                return "DIRECTION_ERROR"
+            if response == "moved":
+                moved = True
+            else:
+                unconfirmed = True
+        if unconfirmed and not moved:
+            return "NO_PROGRESS"
+        return None
 
     def _phase(self, now):
         if self._last_error:
@@ -1876,6 +1914,9 @@ class ArmControlPlugin:
         if not self._plateau(now):
             return "OBSERVING"
         missed = self._misses()
+        if self._fixed_arrival:
+            # Numerical proximity alone cannot prove a command was followed.
+            return self._progress_error() or ("OFFSET_BLOCKED" if missed else "OBSERVING")
         if not missed:
             return "OBSERVING"
         if self._hold_record is not None:
@@ -2294,7 +2335,11 @@ class ArmControlPlugin:
 
     def _measurement_error(self):
         if not self._speed_ok:
-            return self._error("NOT_STILL", "Latest 31-axis feedback exceeds the speed limit")
+            axes = {ADAM_PRO_JOINTS[i]: round(math.degrees(v), 5)
+                    for i, v in enumerate(self._current_dq or ()) if abs(v) > self._QUIET_SPEED}
+            return {**self._error("NOT_STILL", "Latest 31-axis feedback exceeds the speed limit"),
+                    "tick": self._tick, "limit_deg_s": math.degrees(self._QUIET_SPEED),
+                    "over_limit_deg_s": axes}
         for controls in (ARM_JOINT_CONTROLS, HEAD_JOINT_CONTROLS, WAIST_JOINT_CONTROLS):
             for _, name, lo, hi in controls.values():
                 if not lo <= math.degrees(self._current_q[self._joint_index(name)]) <= hi:
@@ -2310,6 +2355,9 @@ class ArmControlPlugin:
                 return self._error("INVALID_ARGUMENT", "hold requires just an integer segment id")
             with self._changed:
                 return self._review_step(None, self._HOLD_SPAN, args["hold_segment"])
+        arrival = args.get("arrival_mode", "fixed")
+        if arrival not in ("fixed", "precise"):
+            return self._error("INVALID_ARGUMENT", "arrival_mode must be fixed or precise")
         raw = args.get("joints")
         if not isinstance(raw, dict) or not raw:
             return self._error("INVALID_ARGUMENT", "Provide at least one arm angle in degrees")
@@ -2323,9 +2371,9 @@ class ArmControlPlugin:
         if error:
             return error
         with self._changed:
-            return self._review_step(targets, span, None, raw)
+            return self._review_step(targets, span, None, raw, arrival)
 
-    def _review_step(self, targets, span, hold_segment, raw=None):
+    def _review_step(self, targets, span, hold_segment, raw=None, arrival="hold"):
         now = time.monotonic()
         error = self._step_error(now, hold_segment)
         if error:
@@ -2340,11 +2388,13 @@ class ArmControlPlugin:
         self._prepared = {
             "token": token, "created": now, "tick": self._tick, "pose": self._current_q.copy(),
             "targets": targets, "span": span, "invalid": False,
-            "hold_segment": hold_segment, "quiet_since": self._quiet_since,
+            "hold_segment": hold_segment, "quiet_since": self._quiet_since, "arrival": arrival,
         }
         return {"success": True, "step_id": token, "expires_s": self._REVIEW_SECONDS,
                 "joints_deg": raw.copy(), "initial_takeover": not self._active,
-                "hold_segment": hold_segment, "snapshot": self._joint_state()}
+                "hold_segment": hold_segment, "arrival_mode": arrival,
+                "tolerance_deg": math.degrees(self._MANUAL_TOL) if arrival == "fixed" else None,
+                "snapshot": self._joint_state()}
 
     def _commit_step(self, args):
         with self._changed:
@@ -2396,6 +2446,7 @@ class ArmControlPlugin:
             self._terminal = review is not None
             self._pending_takeover = review if not self._active else None
             hold = review is not None and review["hold_segment"] is not None
+            self._fixed_arrival = review is not None and review["arrival"] == "fixed"
             self._stage_locked(targets, preferred_span, velocity_limit, hold=hold)
             serial = self._segment_id
             self._changed.wait_for(
@@ -2447,14 +2498,19 @@ class ArmControlPlugin:
             limit = min(limit, self._TERMINAL_INCREMENT * self._rate_hz)
         requested = self._DEFAULT_TRANSITION_SECONDS if preferred_span is None else max(0.1, preferred_span)
         self._seg_span = max(requested, self._EASE_PEAK_RATE * distance / limit) if distance else 0.25
-        for i, goal in changed.items():
-            # Avoid declaring a 0.2 degree nudge complete on stationary feedback.
-            delta = abs(goal - self._current_q[i])
-            self._tolerances[i] = (min(self._POSITION_TOL, delta / 2)
-                                   if self._terminal and delta >= math.radians(0.02)
-                                   else self._POSITION_TOL)
+        for i, goal in self._target_q.items():
             if hold:
-                self._tolerances[i] = self._HOLD_TOL
+                if i in changed:
+                    self._tolerances[i] = self._HOLD_TOL
+            elif self._fixed_arrival:
+                self._tolerances[i] = self._MANUAL_TOL
+            elif i in changed:
+                delta = abs(goal - self._current_q[i])
+                self._tolerances[i] = (min(self._POSITION_TOL, delta / 2)
+                                       if self._terminal and delta >= math.radians(.02)
+                                       else self._POSITION_TOL)
+            elif self._terminal:
+                self._tolerances[i] = min(self._tolerances[i], self._POSITION_TOL)
         self._active = self._streaming = True
 
     def _preferred_span(self, args: dict) -> tuple[float | None, dict | None]:
@@ -2488,6 +2544,13 @@ class ArmControlPlugin:
         with self._changed:
             now = time.monotonic()
             fresh = self._fresh(now)
+            tracking = bool(self._active and self._terminal and self._target_q and
+                            fresh and not self._last_error and self._release_started_at is None)
+            responses = dict(self._responses()) if tracking and self._fixed_arrival else {}
+            phase = self._phase(now)
+            worker = bool(self._thread and self._thread.is_alive())
+            block = self._step_error(now) if tracking else None
+            ready = tracking and worker and block is None
             joints = {}
             for key, (label, name, lo, hi) in ARM_JOINT_CONTROLS.items():
                 i = self._joint_index(name)
@@ -2498,6 +2561,7 @@ class ArmControlPlugin:
                     "measured_deg": round(math.degrees(measured), 5) if fresh else None,
                     "speed_deg_s": (round(math.degrees(self._current_dq[i]), 5)
                                     if fresh and self._current_dq is not None else None),
+                    "response": responses.get(i),
                     "commanded_deg": (round(math.degrees(self._seg_current[i]), 5)
                                       if self._active and self._last_write_at is not None else None),
                     "target_deg": round(math.degrees(goal), 5) if goal is not None else None,
@@ -2513,7 +2577,16 @@ class ArmControlPlugin:
                           else "active" if self._active else "idle"),
                 "owner": "terminal" if self._terminal else "card" if self._active else None,
                 "tracking_joint_count": len(self._target_q), "settled": self._settled(now),
-                "motion_phase": self._phase(now),
+                "motion_phase": phase,
+                "arrival_mode": ("fixed" if self._fixed_arrival else
+                                 "hold" if self._hold_record else "precise") if tracking else None,
+                "within_tolerance": not self._misses() if tracking else None,
+                "moving": (self._final_at is None or any(
+                    abs(self._current_dq[i]) > self._ARRIVAL_SPEED for i in self._target_q)
+                    if tracking else None),
+                "motion_observed": "moved" in responses.values() if responses else None,
+                "ready_for_next": ready,
+                "next_block": None if ready else (block or {"code": "ARM_STOPPED" if not worker else phase}),
                 "hold_record": dict(self._hold_record) if self._hold_record and self._active else None,
                 "segment_id": self._segment_id, "writes": self._writes,
                 "segment": {"span_s": round(self._seg_span, 4), "elapsed_s": round(self._elapsed, 4)},
@@ -2523,7 +2596,7 @@ class ArmControlPlugin:
                 "feedback_error": None if fresh else self._feedback_error or "stale LowState",
                 "motor_flags": self._motor_flags.copy(), "last_error": self._last_error,
                 "dds_matched": self._matched(), "power_ok": self._power_ok(),
-                "worker_running": bool(self._thread and self._thread.is_alive()),
+                "worker_running": worker,
                 "joints": joints, "protocol": "rt/lowcmd", "angle_source": "rt/lowstate",
             }
 

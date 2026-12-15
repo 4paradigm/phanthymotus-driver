@@ -365,13 +365,148 @@ class TerminalTests(unittest.TestCase):
         self.assertEqual("RELEASE_UNCONFIRMED", response["code"])
         self.assertFalse(response["success"])
 
+    def test_seven_axis_snapshot_then_next_without_releasing(self):
+        # Construct feedback from the logged start/end samples; the values
+        # between the snapshots are synthetic. No physical robot involved.
+        self.writer.follow = False
+        initial = [-11.620, -1.051, .090, -10.545, -.236, .005, -.143]
+        goal = [-11.56049, -.07571, .08187, -9.14064, -.24270, -.00566, -.15103]
+        end = [-11.622, -1.028, .090, -10.142, -.236, .005, -.143]
+        left = cli.NAMES[:7]
+        self.reader.q[17:24] = map(math.radians, initial)
+        until(lambda: self.status()["joints"]["left_elbow"]["measured_deg"] == -10.545)
+        p = self.plan(**dict(zip(left, goal)))
+        self.assertEqual(p["arrival_mode"], "fixed")
+        self.assertAlmostEqual(p["tolerance_deg"], 1.5)
+        self.assertTrue(self.commit(p)["success"])
+        self.assertFalse(self.status()["ready_for_next"])
+        until(lambda: self.arm._final_at is not None)
+        self.reader.q[17:24] = map(math.radians, end)
+        until(lambda: self.status()["settled"])
+        s = self.status()
+        self.assertTrue(s["within_tolerance"])
+        self.assertTrue(s["motion_observed"])
+        self.assertTrue(s["ready_for_next"])
+        self.assertFalse(s["moving"])
+        self.assertEqual(s["motion_phase"], "AT_TARGET")
+        self.assertTrue(all(s["joints"][k]["tolerance_deg"] == 1.5 for k in left))
+        self.assertEqual(s["joints"]["left_elbow"]["response"], "moved")
+        self.assertEqual(s["joints"]["left_shoulder_roll"]["response"], "unconfirmed")
+        self.assertEqual(s["joints"]["left_shoulder_pitch"]["response"], "unconfirmed")
+        self.assertFalse(self.hold_plan()["success"])
+        self.reader.dq[3] = math.radians(-6.197)
+        until(lambda: not self.status()["ready_for_next"])
+        blocked = self.status()
+        self.assertTrue(blocked["settled"])
+        self.assertEqual(blocked["next_block"]["code"], "NOT_STILL")
+        self.assertEqual(blocked["next_block"]["tick"], blocked["lowstate_tick"])
+        self.assertEqual(blocked["next_block"]["over_limit_deg_s"], {"kneePitch_Left": -6.197})
+        self.assertEqual(self.plan()["code"], "NOT_STILL")
+        self.reader.dq[3] = 0.
+        self.wait_quiet()
+        p2 = self.plan(**dict(zip(left, [-10.16434, .12017, .00852, -10.04538, -.07051, -.21486, -.11372])))
+        self.assertFalse(p2["initial_takeover"])
+        # Keep the measured offset through preview and commit. Switching
+        # on the simulated follower early would invalidate the preview.
+        result = self.commit(p2)
+        self.assertTrue(result["success"], result)
+        self.assertEqual(result["segment_id"], 2)
+        self.writer.follow = True
+        until(lambda: self.status()["ready_for_next"])
+        self.assertEqual(self.status()["owner"], "terminal")
+
+    def test_inclusive_tolerance_both_sides_and_outside(self):
+        self.arm._PLATEAU_S = .14
+        self.writer.follow = False
+        self.assertTrue(self.commit(self.plan(left_elbow=-2., right_elbow=-2.))["success"])
+        until(lambda: self.arm._final_at is not None)
+        for l, r in ((-3.5, -.5), (-.5, -3.5)):
+            self.reader.q[20], self.reader.q[27] = math.radians(l), math.radians(r)
+            until(lambda: self.status()["joints"]["left_elbow"]["measured_deg"] == l)
+            until(lambda: self.status()["ready_for_next"])
+            self.assertEqual(self.status()["joints"]["left_elbow"]["error_deg"], 1.5)
+            self.reader.q[20] = math.radians(l + math.copysign(.00001, l+2.))
+            until(lambda: self.phase() == "OFFSET_BLOCKED")
+            self.assertFalse(self.status()["within_tolerance"])
+            self.assertFalse(self.status()["ready_for_next"])
+            self.assertEqual(self.plan()["code"], "OFFSET_BLOCKED")
+            self.assertFalse(self.hold_plan()["success"])
+
+    def test_small_move_is_in_band_but_does_not_fake_response(self):
+        self.arm._PLATEAU_S = .13
+        self.writer.follow = False
+        self.assertTrue(self.commit(self.plan(left_elbow=-.22))["success"])
+        until(lambda: self.phase() == "NO_PROGRESS")
+        s = self.status()
+        self.assertTrue(s["within_tolerance"])
+        self.assertFalse(s["settled"] or s["motion_observed"] or s["ready_for_next"])
+        self.assertEqual(s["joints"]["left_elbow"]["tolerance_deg"], 1.5)
+        self.assertFalse(self.hold_plan()["success"])
+        self.reader.q[20] = math.radians(.14)
+        until(lambda: self.phase() == "DIRECTION_ERROR")
+        self.assertFalse(self.status()["ready_for_next"])
+
+    def test_no_response_can_not_borrow_a_retained_axis(self):
+        self.arm._PLATEAU_S = .13
+        self.assertTrue(self.commit(self.plan(left_elbow=-1.))["success"])
+        until(lambda: self.status()["ready_for_next"])
+        self.writer.follow = False
+        self.assertTrue(self.commit(self.plan(left_shoulder_pitch=.23))["success"])
+        self.reader.q[20] = math.radians(-1.2)
+        until(lambda: self.phase() == "NO_PROGRESS")
+        self.assertFalse(self.status()["ready_for_next"])
+        self.assertEqual(self.status()["joints"]["left_elbow"]["response"], None)
+
+    def test_new_arrival_mode_is_validated_at_prepare(self):
+        for invalid in ("hold", "off", None, 3., True):
+            p = self.arm.dispatch("prepare_step", {"joints": {"left_elbow": -.1}, "arrival_mode": invalid})
+            self.assertEqual(p["code"], "INVALID_ARGUMENT")
+        self.assertFalse(self.writer.frames)
+
+    def test_fixed_mcp_cli_labels_while_not_still(self):
+        with self.local_cli() as out:
+            with patch.object(cli, "confirm", return_value=True):
+                cli.send({"left_elbow": -.3}, .1)
+            self.assertIn("±1.50°", out.getvalue())
+            self.assertIn("可申请下一段=True", out.getvalue())
+            self.reader.dq[9] = math.radians(6.197)
+            until(lambda: not self.arm._speed_ok)
+            cli.show(cli.state())
+            self.assertIn("kneePitch_Right", out.getvalue())
+            self.assertIn("可申请下一段=False", out.getvalue())
+            self.assertEqual(self.status()["segment_id"], 1)
+
+    def test_session_confirms_each_step_and_keeps_takeover(self):
+        class Console(io.StringIO):
+            def isatty(self):
+                return True
+
+        lines = ("left_elbow=-1\nTAKEOVER\nleft_elbow=-2\nSEND\n"
+                 "left_elbow=-3\n\nquit\n")
+        with self.local_cli(), patch.object(sys, "stdin", Console(lines)), \
+                contextlib.redirect_stdout(Console()) as out:
+            cli.session(.25)
+            s = cli.state()
+        log = out.getvalue()
+        self.assertIn("最大偏差 left_elbow", log)
+        self.assertEqual(log.count("输入 TAKEOVER 确认"), 1)
+        self.assertEqual(log.count("输入 SEND 确认"), 2)
+        self.assertEqual(s["segment_id"], 2)
+        self.assertEqual(s["owner"], "terminal")
+        self.assertTrue(s["ready_for_next"])
+        self.assertEqual(s["joints"]["left_elbow"]["target_deg"], -2.)
+        self.assertEqual(s["joints"]["left_elbow"]["tolerance_deg"], 1.5)
+
     def offset_fixture(self, actual=-9.510, goal=-10., speed=0., extra=None):
         # Synthetic telemetry, not a replay of a real motion.
         self.writer.follow = False
         self.reader.q[20] = math.radians(-9.117)
         until(lambda: self.status()["joints"]["left_elbow"]["measured_deg"] == -9.117)
         target = dict(left_elbow=goal, **(extra or {}))
-        self.assertTrue(self.commit(self.plan(**target))["write_confirmed"])
+        # These tests explicitly exercise the optional legacy precision/hold path.
+        p = self.arm.dispatch("prepare_step", {"joints": target, "duration_s": .1,
+                                               "arrival_mode": "precise"})
+        self.assertTrue(self.commit(p)["write_confirmed"])
         until(lambda: self.arm._final_at is not None)
         self.reader.dq[20] = math.radians(speed)
         self.reader.q[20] = math.radians(actual)
