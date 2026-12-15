@@ -11,7 +11,7 @@ from unittest.mock import Mock
 import pytest
 
 from rokae.helios.inex_sdk_worker import serve
-from rokae.helios.servo_eef import CARTESIAN, JOINT, HeliosServoEef, read_pose
+from rokae.helios.servo_eef import CARTESIAN, JOINT, PLAN, HeliosServoEef, planner_snapshot, read_pose
 
 
 WIRE = SimpleNamespace(FMT_MOTION_REP="<IIIII", FMT_WP_LOAD_REP="<II", FMT_PART="<I",
@@ -46,6 +46,12 @@ def test_servol_wire_has_selected_arm_and_vendor_quaternion_order():
     assert "expired" in replies[-1]["error"]
 
 
+def test_planner_diagnostics_distinguish_missing_from_busy():
+    assert planner_snapshot({"head": {}, "left_arm": {"planner_state": 1},
+                             "right_arm": {"planner_state": 0}}) == {
+        "body": "missing group", "head": "missing planner_state", "left_arm": 1, "right_arm": 0}
+
+
 def test_hmi_tcp_is_converted_from_millimetres_to_motus_pose():
     assert read_pose({"left_arm": dict(x=250, y=200, z=400, qw=0.8, qx=0, qy=0, qz=0.6)},
                      "left_arm") == pytest.approx(POSE)
@@ -66,7 +72,10 @@ def test_published_feedback_matches_advertised_fields(monkeypatch, side):
     now = time.monotonic()
     session = SimpleNamespace(group=group, messages={
         JOINT: (now, {"pos": {group: angles}}), CARTESIAN: (now, {})})
+    session.messages[PLAN] = (now, {group: {"planner_state": 3}})
     stamp = card._publish(session, POSE)
+    assert card.info()["planner_states"][group] == 3
+    assert card.info()["planner_stamp_ms"] > 0
     sample = json.loads(card.publisher.publish.call_args.args[0].data)
     assert state["topic"] == info["topic_out"][0]["topic"]
     assert state["format"] == info["topic_out"][0]["format"] == "state/joint"
