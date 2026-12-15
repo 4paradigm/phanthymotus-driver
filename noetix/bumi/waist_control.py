@@ -216,7 +216,8 @@ class WaistControlPlugin:
             waist = next(s for s in states if s.motor_id == 20)
             data["raw_error"] = int(waist.error)
             if data["raw_error"] != 0:
-                return {**data, "available": False, "reason": "腰关节状态码非零，未采用角度读数。"}
+                return {**data, "available": False,
+                        "reason": f"腰关节状态码 {data['raw_error']}，未采用角度读数。"}
             raw = float(waist.pos)
             if not math.isfinite(raw) or abs(raw) > 1.58:
                 raise ValueError("invalid waist feedback")
@@ -225,6 +226,20 @@ class WaistControlPlugin:
                     "message": "20 号腰关节缓存读数，时效和方向待核实。地面站立转腰未启用。"}
         except Exception:
             return {**data, "available": False, "reason": "无法读取有效的 21 关节反馈。"}
+
+    def _detail(self, feedback, last):
+        # Canvas displays info.description but not arbitrary structured fields.
+        parts = [self.get_tool()["description"]]
+        if last and last.get("state") == "simulated":
+            parts.append(f"上次模拟目标 {last['requested_angle_deg']:.2f}°。")
+        if "workmode" in feedback:
+            parts.append(f"读取时控制模式 {feedback['workmode']}。")
+        if feedback["available"]:
+            parts.append(f"腰部缓存角度（右正）{feedback['right_positive_deg']:.2f}°。")
+            parts.append(feedback["message"])
+        else:
+            parts.append(feedback["reason"])
+        return " ".join(parts)
 
     def _release(self, session):
         # stop and the worker may both request shutdown. Keep ownership on
@@ -263,7 +278,9 @@ class WaistControlPlugin:
         if action == "info":
             feedback = self._waist_feedback()
             with self._lock:
-                return {"waist_feedback": feedback, **self._status()}
+                status = self._status()
+            return {"description": self._detail(feedback, status["last_result"]),
+                    "waist_feedback": feedback, **status}
         if action in ("config", "execute"):
             return {"state": "error", "error": "卡片已更新，请刷新并在画布的 action 中选择 run 或 reset。",
                     "position_verified": False, "hardware_command": False}

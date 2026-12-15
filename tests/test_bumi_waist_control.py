@@ -77,6 +77,9 @@ def test_standing_feedback_is_read_only_and_separate_from_simulated_target():
     info = card.dispatch("info", {})
     assert info["last_result"]["angle_deg"] == 90 and info["hardware_command"] is False
     actual = info["waist_feedback"]
+    assert "当前仅模拟" in info["description"]
+    assert "3.00°" in info["description"] and "模式 2" in info["description"]
+    assert "90.00°" in info["description"] and "上次模拟目标" in info["description"]
     assert len(reads) == 1 and actual["workmode"] == 2 and actual["available"]
     assert actual["right_positive_deg"] == pytest.approx(3)
     assert not actual["position_verified"] and not actual["standing_waist_supported"]
@@ -100,11 +103,14 @@ def test_unreliable_observation_never_reports_measured_degrees(problem):
     else:
         high = None
     card = card_module.WaistControlPlugin({}, "test", None, high)
-    feedback = card.dispatch("info", {})["waist_feedback"]
+    info = card.dispatch("info", {})
+    feedback = info["waist_feedback"]
+    assert feedback["reason"] in info["description"]
     assert not feedback["available"] and "right_positive_deg" not in feedback
     assert not feedback["position_verified"]
     if problem == "raw_error":
         assert feedback["raw_error"] == 1
+        assert "状态码 1" in info["description"]
 
 
 def test_canvas_actions_and_lifecycle_never_reuse_a_saved_mode():
