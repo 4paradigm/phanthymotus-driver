@@ -742,6 +742,32 @@ def test_navigation_requires_exact_tag_in_active_map(vmr_sensor, mcp_http, acp_p
     assert all(call.args[0] == "pose" for call in commands.call_args_list)
 
 
+def test_navigation_rejects_non_numeric_inputs_before_submission(vmr_sensor, mcp_http, acp_posts, monkeypatch):
+    control, _ = mcp_http
+    control("start")
+    wait_for(lambda: vmr_sensor.payload()["state"] == "online")
+    assert control("tag_place", name="desk")["status"] == "tagged"
+    commands = Mock(wraps=vmr_sensor.command)
+    monkeypatch.setattr(vmr_sensor, "command", commands)
+    pose = {"x": 1, "y": -0.5, "yaw": 0}
+    for key in pose:
+        for value in (True, False, "1", None, float("nan")):
+            result = control("navigate_to_pose", **{**pose, key: value})
+            assert key in result["error"] and "action_id" not in result
+    for action, target in (("navigate_to_pose", pose), ("navigate_to_tag", {"tag_name": "desk"})):
+        for value in (True, False, "3", None, 0, -1, float("inf")):
+            result = control(action, **target, stall_timeout=value)
+            assert "stall_timeout" in result["error"] and "action_id" not in result
+    assert not any(call.args[0] == "navigate" for call in commands.call_args_list)
+    assert acp_posts.empty()
+
+    accepted = control("navigate_to_pose", **pose, stall_timeout=2.5)
+    assert accepted["target_pose"] == pose
+    assert commands.call_args.kwargs["stall_timeout"] == 2.5
+    _, completion = acp_posts.get(timeout=4)
+    assert (completion["action_id"], completion["status"]) == (accepted["action_id"], "completed")
+
+
 def test_navigation_requires_complete_pose(vmr_sensor, mcp_http, acp_posts, monkeypatch):
     control, _ = mcp_http
     control("start")

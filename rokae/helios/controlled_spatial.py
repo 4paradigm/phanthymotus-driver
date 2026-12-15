@@ -13,6 +13,7 @@ from urllib.parse import urlsplit
 import aiohttp
 
 from common.vendor_runtime import action_schema, tool
+from .feedback import positive_number
 from .spatial_map_worker import Navigation
 
 
@@ -97,6 +98,16 @@ class NavigationCompletion:
         print(f"[helios] ACP completion {result['action_id']} failed: {error}", file=sys.stderr)
 
 
+def _pose_coordinates(values):
+    coords = {}
+    for key in ("x", "y", "yaw"):
+        value = values.get(key)
+        if type(value) not in (int, float) or not math.isfinite(value):
+            raise ValueError(f"{key} must be a finite number")
+        coords[key] = float(value)
+    return coords
+
+
 class ControlledSpatial:
     def __init__(self, path):
         self.path = Path(path)
@@ -145,10 +156,7 @@ class ControlledSpatial:
             name = args.get("map_name")
             if not isinstance(name, str) or not name.strip():
                 raise ValueError("map_name is required")
-            coords = {key: args.get(key) for key in ("x", "y", "yaw")}
-            if not all(type(value) in (int, float) and math.isfinite(value) for value in coords.values()):
-                raise ValueError("Relocalization requires finite x, y and yaw")
-            return sensor.command(action, map_name=name, **coords)
+            return sensor.command(action, map_name=name, **_pose_coordinates(args))
         if action not in ("tag_place", "untag_place", "list_tags", "navigate_to_tag", "navigate_to_pose"):
             raise ValueError(f"Unknown action: {action}")
         current = sensor.command("pose", map_name=self.building)
@@ -194,14 +202,13 @@ class ControlledSpatial:
             row = self.db.execute("SELECT x,y,yaw FROM tags WHERE map=? AND name=?", (name, tag)).fetchone()
             if not row:
                 return {"error": f"Tag '{tag}' not found", "available": [t["name"] for t in self.tags(name)]}
-            coords = dict(row)
+            target = dict(row)
         else:
             if not {"x", "y", "yaw"}.issubset(args):
                 raise ValueError("navigate_to_pose requires x, y and yaw")
-            coords = {k: float(args[k]) for k in ("x", "y", "yaw")}
-        timeout = float(args.get("stall_timeout", 90))
-        if not all(map(math.isfinite, (*coords.values(), timeout))) or timeout <= 0:
-            raise ValueError("Coordinates must be finite and stall_timeout must be positive")
+            target = args
+        coords = _pose_coordinates(target)
+        timeout = positive_number(args.get("stall_timeout", 90), "stall_timeout")
         result = sensor.command("navigate", map_name=name, target=tag or "pose",
                                 speed_factor=factor, stall_timeout=timeout, **coords)
         return {"status": "navigating", "action_id": result["action_id"], "speed_factor": factor,
