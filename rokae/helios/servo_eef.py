@@ -79,7 +79,6 @@ def read_pose(data, group):
 
 PLANNER_GROUPS = ("body", "head", "left_arm", "right_arm")
 # iNex robot_wire.py RobotMode and RobotSystemStatus.powered_mask are independent.
-ARM_ONLY_MODES = (0, 1, 2)  # LeftOnly, RightOnly, DualArmOnly
 HEAD_POWER_BIT = 1 << 3
 
 
@@ -125,12 +124,11 @@ class HeadFeedback:
             self.count = 0
             return
         system = messages[SYSTEM][1]
-        mode, powered = system.get("robot_mode"), system.get("powered_mask")
-        if (type(mode) is int and mode in ARM_ONLY_MODES and type(powered) is int
-                and 0 <= powered <= 0x0F and not powered & HEAD_POWER_BIT):
-            # No head target or powered head in this partition. Discard old
-            # samples so a later activation cannot reuse a stationary verdict.
-            self.source = "outside_arm_partition"
+        powered = system.get("powered_mask")
+        if type(powered) is int and 0 <= powered <= 0x0F and not powered & HEAD_POWER_BIT:
+            # WholeBody also accepts a single arm part. RobotMode selects the
+            # allowed targets; powered_mask indicates whether the head is on.
+            self.source = "head_unpowered"
             self.count = 0
             self.last = self.anchor = self.reason = None
             return
@@ -219,7 +217,7 @@ class ServoSession(InexSession):
         self.head_feedback.observe(self.messages)
         for group, planner in planner_snapshot(plan).items():
             if group == "head" and group not in plan:
-                if self.head_feedback.source != "outside_arm_partition":
+                if self.head_feedback.source != "head_unpowered":
                     self.head_feedback.require_stationary(time.monotonic())
                 continue
             if type(planner) is not int:

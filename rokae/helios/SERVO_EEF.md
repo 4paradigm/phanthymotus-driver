@@ -31,8 +31,8 @@
 ServoL 只向选定臂发送目标（左臂 `part=1`，右臂 `part=2`）。按 iNex `robot_rpc_guide.md` 的分区表及 `RobotSystemStatus` 定义，`robot_mode` 和 `powered_mask` 分别反映实际激活分区与上电状态。画布选臂不会切换控制器分区。`info` 中的 `head_check` 表示当前检查来源：
 
 - `planner`：有独立头部规划器，检查其状态。已有规划器消失会阻止运行。
-- `outside_arm_partition`：从未收到独立头部规划器，实际分区为匹配的左臂（0）、右臂（1）或双臂（2），且头部未上电（`powered_mask` 的 bit 3 为 0）。此时不依赖未激活头部的速度。`planner_states.head` 仍如实显示 `missing group`。
-- `joint/state`：整机分区或头部已上电且缺少头部规划器时，要求两轴反馈连续三帧静止并持续监测。`head_reason` 记录拒绝原因。
+- `head_unpowered`：会话中未出现独立头部规划器，且头部未上电（`powered_mask` 的 bit 3 为 0）。整机分区也可单独选臂，例如 `robot_mode=3`、`powered_mask=7` 时选右臂只发送 `part=2`，不依赖头部速度。
+- `joint/state`：头部已上电且缺少头部规划器时，要求两轴反馈连续三帧静止并持续监测。`head_reason` 记录拒绝原因。
 
 仍需在独占验收环境中确认选臂上电、躯干和双臂规划器空闲且启动前 `global_active=0`。SDK 分区定义不证明多个控制客户端可以并发运行。
 
