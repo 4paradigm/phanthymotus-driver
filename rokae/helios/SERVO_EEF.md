@@ -1,5 +1,19 @@
 # Helios 末端连续伺服
 
+## 联调分支：画布测试
+
+本分支在同一个 Helios 镜像中注册 `eef_test_source` 和 `servo_eef`。正式分支的旧镜像没有测试源。
+
+1. 先单独使用 `eef_test_source`，选 `preview` 并执行 `run_test`。在 `info` 中查看 `sample` 和 `sent=0`；预览不发布消息。
+2. 在受控验收环境确认 `receiver.enabled=true`，连接 `eef_test_source` 的 `control/eef` 输出到 `servo_eef` 的输入。无需回接状态线，源卡从同一进程读取选定臂的实际 TCP。
+3. 选择测试模式，启动两张卡。启动源卡只准备话题。确认 `receiver.side` 和实际手臂一致，接收端为 `waiting` 且已有 `actual_tcp` 后，手动执行源卡 `run_test`。每次最多发布 2 秒，目标频率 20 Hz。
+4. 先分别验证 `missing_obs` 和 `stale_obs`，查看 `receiver.command_rejection` 是否对应缺失和过期。切换用例前停止两张卡并重新启动，避免混用旧状态。
+5. `hold` 会申请真实控制权并进入 ServoL，仅限现场具备停机条件时使用。它只回送新鲜实测位姿，不主动添加位移。断流后核对 `receiver.watchdog_reason`、`receiver.stop_confirmed` 和实际停稳情况。源卡 `completed` 只表示发送结束；源卡 `stop` 只停止发包，主动停机使用接收端 `pause` 或 `stop`。
+
+此测试不验证非零轨迹跟随精度。联调结果不能替代正式镜像验收。
+
+## 运行条件
+
 `servo_eef` 订阅 Motus `control/eef`，连续跟踪选定手臂的 TCP 位姿。第一版使用 iNex SDK 1.0.3 的单臂 ServoL，支持左臂或右臂。标准部署和直接运行均默认关闭，只有显式设置 `HELIOS_SERVO_EEF_ENABLED=1` 才允许启动。真机验收完成并记录结果前，仅在受控验证环境中启用。
 
 ## 画布和数据

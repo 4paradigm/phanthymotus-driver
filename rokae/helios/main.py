@@ -14,6 +14,7 @@ from common.vendor_runtime import DriverBundle, load_config, make_handler, resol
 from .arm_teach import ArmTeach
 from .trajectory_teach import TrajectoryTeach
 from .servo_eef import HeliosServoEef
+from .eef_test_source import EefTestSource
 from .device import HeliosJoints
 from .battery import HeliosBattery
 from .camera import HeliosCamera
@@ -43,6 +44,7 @@ def main():
     arm_control = None
     if os.environ.get("HELIOS_JOINT_MOVE_ENABLED", "1") == "1":
         arm_control = InexJointController(os.environ.get("HELIOS_STATE_URL", config["state_url"]))
+    servo = HeliosServoEef(config, namespace, ros2, motion_gate)
     plugins = [HeliosJoints(config, namespace, ros2),
                HeliosBattery(config, namespace, ros2, client=chassis["batteries"]),
                HeliosCamera(config, namespace, ros2),
@@ -52,7 +54,7 @@ def main():
                HeliosRelativeMove(config),
                HeliosJointMove(config, controller=arm_control),
                ArmTeach(config, motion_gate=motion_gate), TrajectoryTeach(config, motion_gate=motion_gate),
-               HeliosServoEef(config, namespace, ros2, motion_gate),
+               servo, EefTestSource(namespace, ros2, servo),
                HeliosMic(config, namespace, ros2),
                HeliosSpeaker(config, ros2)]
     bundle = DriverBundle(plugins)

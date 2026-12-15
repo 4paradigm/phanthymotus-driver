@@ -24,3 +24,4 @@ cards:
   - {name: point2point_teach, type: actuator}
   - {name: trajectory_teach, type: actuator}
   - {name: servo_eef, type: actuator}
+  - {name: eef_test_source, type: actuator}

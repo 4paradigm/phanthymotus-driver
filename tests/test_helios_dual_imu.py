@@ -63,6 +63,7 @@ def test_main_driver_descriptor_advertises_imu_with_existing_cards():
         "mic": "sensor", "speaker": "actuator",
         "point2point_teach": "actuator", "trajectory_teach": "actuator",
         "servo_eef": "actuator",
+        "eef_test_source": "actuator",
     }
 
 
