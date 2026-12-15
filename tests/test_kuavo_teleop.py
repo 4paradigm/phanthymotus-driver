@@ -776,11 +776,12 @@ class RecordingTest(unittest.TestCase):
 class TeachingCardTest(unittest.TestCase):
     def make(self, folder):
         from kuavo_teleop.teaching import KuavoTeachingPlugin
-        from kuavo_teleop.teach import Recorder
         bundle = FakeBundle([0.] * 20)
-        bundle.teleop_recorder = Recorder(folder)
-        bundle.plugins = []
+        control = KuavoTeleopPlugin({'mode': 'live', 'live': {'recording_dir': folder}},
+                                   'test', None, bundle=bundle)
+        bundle.plugins = [control]
         plugin = KuavoTeachingPlugin({}, "test", None, bundle=bundle)
+        bundle.plugins.append(plugin)
         return plugin, bundle
 
     def record(self, plugin):
@@ -917,13 +918,46 @@ class TeachingCardTest(unittest.TestCase):
                     'workspace_clear': True, 'take_control': True})
             self.assertEqual(bundle.ros1.published, [])
 
+    def test_run_and_trial_require_a_loaded_live_control_even_after_confirmation(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as folder:
+            plugin, bundle = self.make(folder)
+            name = self.record(plugin)
+            draft = self.trial(plugin, name)
+            saved = plugin.dispatch('save', {'draft_id': draft['id'], 'name': '测试',
+                'conditions': '路径畅通', 'effect_confirmed': True})
+            draft = plugin.dispatch('new', {'filename': name})
+            bundle.ros1.published.clear()
+            bundle.start_motion = Mock(side_effect=AssertionError('must not prepare BaseArm'))
+            for mode in (None, 'preview', 'live_without_executor'):
+                with self.subTest(mode=mode):
+                    bundle.plugins = [plugin]
+                    if mode is not None:
+                        bundle.plugins.append(types.SimpleNamespace(PREFIX='teleop_control',
+                            mode='live' if mode == 'live_without_executor' else mode,
+                            _executor=None, _generation=0,
+                            session=types.SimpleNamespace(server_epoch=0, run_id=0),
+                            dispatch=lambda action, args: {'state': 'idle'}))
+                    for preview_action, action, args in (
+                            ('preview', 'run', {'asset_id': saved['asset_id']}),
+                            ('trial', 'trial', {'draft_id': draft['id']})):
+                        preview = plugin.dispatch(preview_action, args)
+                        self.assertFalse(preview['executed'])
+                        result = plugin.dispatch(action, dict(args, execute=True,
+                            preview_id=preview['preview_id'], workspace_clear=True, take_control=True))
+                        self.assertEqual(result['state'], 'error')
+                        self.assertEqual(result['error'], 'teaching_playback_requires_explicit_live_teleop')
+                        self.assertFalse(plugin.adapter.player.status()['playing'])
+                        self.assertFalse(bundle.tracker.active)
+                        self.assertEqual(bundle.ros1.published, [])
+            bundle.start_motion.assert_not_called()
+
     def test_http_trial_reply_confirms_playback_and_allows_save(self):
         import io
         import tempfile
         from email.message import Message
         with tempfile.TemporaryDirectory() as folder:
             plugin, bundle = self.make(folder)
-            bundle.plugins = [plugin]
             name = self.record(plugin)
             draft = plugin.dispatch('new', {'filename': name})
             preview = plugin.dispatch('trial', {'draft_id': draft['id']})
@@ -1244,7 +1278,7 @@ class PluginTest(unittest.TestCase):
         self.assertEqual(results[0]["state"], "error")
         plugin.stop()
 
-    def test_real_bundle_discovers_the_card_without_ros_or_vendor_imports(self):
+    def _bundle_factory_without_ros(self):
         # Run the real bundle methods, with existing unrelated cards replaced
         # by inert collaborators. No ROS1 publisher or controller can be used.
         import __future__
@@ -1267,7 +1301,41 @@ class PluginTest(unittest.TestCase):
                        flags=__future__.annotations.compiler_flag)
         exec(code, namespace)
         ros1 = types.SimpleNamespace(advertise=lambda *args: None)
-        bundle = namespace["KuavoBundle"]({"plugins": {"teleop_control": {"enabled": True, "mode": "preview"}}}, "test", ros1, None)
+        return namespace['KuavoBundle'], ros1
+
+    def test_teaching_only_configuration_cannot_execute_a_recording(self):
+        import tempfile
+        bundle_type, ros1 = self._bundle_factory_without_ros()
+        for explicit_disabled in (False, True):
+            with self.subTest(explicit_disabled=explicit_disabled), tempfile.TemporaryDirectory() as folder:
+                plugins = {'kuavo5w_teaching': {'enabled': True, 'recording_dir': folder}}
+                if explicit_disabled:
+                    plugins['teleop_control'] = {'enabled': False}
+                bundle = bundle_type({'plugins': plugins}, 'test', ros1, None)
+                self.assertEqual([t['name'] for t in bundle.get_all_tools()], ['kuavo5w_teaching'])
+                bundle.sensors, bundle.ros1 = FakeSensors([0.] * 20), FakeROS1()
+                bundle.state, bundle.tracker = FakeState(), FakeTracker()
+                bundle.start_motion = Mock(side_effect=AssertionError('must not prepare BaseArm'))
+                plugin = next(p for p in bundle.plugins if p.PREFIX == 'kuavo5w_teaching')
+                self.assertIsNone(plugin.adapter.control)
+                plugin.recorder.start({})
+                plugin.recorder.append([0.] * 14, [0., 0.])
+                plugin.recorder.append([.01] * 14, [0., 0.])
+                name = plugin.recorder.stop()['file']
+                draft = plugin.dispatch('new', {'filename': name})
+                args = {'draft_id': draft['id']}
+                preview = plugin.dispatch('trial', args)
+                self.assertFalse(preview['executed'])
+                result = plugin.dispatch('trial', dict(args, execute=True,
+                    preview_id=preview['preview_id'], workspace_clear=True, take_control=True))
+                self.assertEqual(result['error'], 'teaching_playback_requires_explicit_live_teleop')
+                bundle.start_motion.assert_not_called()
+                self.assertEqual(bundle.ros1.published, [])
+                self.assertFalse(bundle.tracker.active)
+
+    def test_real_bundle_discovers_the_card_without_ros_or_vendor_imports(self):
+        bundle_type, ros1 = self._bundle_factory_without_ros()
+        bundle = bundle_type({"plugins": {"teleop_control": {"enabled": True, "mode": "preview"}}}, "test", ros1, None)
         self.assertEqual([t["name"] for t in bundle.get_all_tools()],
                          ["teleop_control", "kuavo5w_teaching"])
         self.assertEqual(bundle.dispatch("teleop_control", {"action": "info"})["state"], "idle")
@@ -1276,20 +1344,20 @@ class PluginTest(unittest.TestCase):
         self.assertEqual(bundle.dispatch("teleop_control", {"action": "stop"})["state"], "idle")
         self.assertIn('playback_requires_explicit_live_teleop',
                       bundle.dispatch('teleop_control', {'action': 'play', 'filename': 'clip.jsonl'})['error'])
-        enabled_without_mode = namespace["KuavoBundle"](
+        enabled_without_mode = bundle_type(
             {"plugins": {"teleop_control": {"enabled": True}}}, "test", ros1, None)
         self.assertEqual(enabled_without_mode.dispatch('teleop_control', {'action': 'info'})['mode'], 'preview')
         self.assertIn('playback_requires_explicit_live_teleop',
                       enabled_without_mode.dispatch('teleop_control', {'action': 'play'})['error'])
-        old_config = namespace["KuavoBundle"]({"plugins": {"arm": {"enabled": True}}}, "test", ros1, None)
+        old_config = bundle_type({"plugins": {"arm": {"enabled": True}}}, "test", ros1, None)
         self.assertNotIn('teleop_control', [t['name'] for t in old_config.get_all_tools()])
         self.assertNotIn('kuavo5w_teaching', [t['name'] for t in old_config.get_all_tools()])
-        no_plugins = namespace["KuavoBundle"]({}, "test", ros1, None)
+        no_plugins = bundle_type({}, "test", ros1, None)
         self.assertFalse(no_plugins._teleop_loaded)
         self.assertFalse(no_plugins._teaching_loaded)
         with self.assertRaisesRegex(ValueError, 'plugins.teleop_control.enabled must be a YAML boolean'):
-            namespace["KuavoBundle"]({"plugins": {"teleop_control": {"enabled": "false"}}}, "test", ros1, None)
-        disabled = namespace["KuavoBundle"]({"plugins": {"teleop_control": {"enabled": False}}}, "test", ros1, None)
+            bundle_type({"plugins": {"teleop_control": {"enabled": "false"}}}, "test", ros1, None)
+        disabled = bundle_type({"plugins": {"teleop_control": {"enabled": False}}}, "test", ros1, None)
         self.assertEqual(disabled.get_all_tools(), [])
 
 

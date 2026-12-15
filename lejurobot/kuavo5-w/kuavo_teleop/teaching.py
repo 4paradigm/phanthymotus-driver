@@ -26,7 +26,6 @@ except ModuleNotFoundError as exc:
     spec.loader.exec_module(module)
     TeachingPlugin = module.TeachingPlugin
 
-from .live import LiveExecutor
 from .model import ARM_NAMES, SIDES
 from .teach import (COMPLETION_TIMEOUT, MAX_BYTES, Player, Recorder, SCHEMA, checked_playback_frames, check_playback_duration,
                     list_recordings, read_recording, read_recording_bytes, recording_path,
@@ -235,15 +234,12 @@ class KuavoTeachingAdapter:
             preview = self.preview
             if not preview or preview[0] != args["preview_id"] or preview[1] <= time.monotonic() or preview[2] != signature:
                 raise ValueError("teaching_preview_mismatch_or_expired")
-            if self.control and (self.control.mode != "live" or self.control._executor is None):
+            control = self.control
+            if control is None or control.mode != "live" or control._executor is None:
                 raise ValueError("teaching_playback_requires_explicit_live_teleop")
+            executor = control._executor
             self.preview = None
-            if self.control:
-                self._call("stop")
-            executor = self.control._executor if self.control else None
-            if executor is None:
-                executor = LiveExecutor(self.bundle, {'recording_dir': str(self.recorder.directory)})
-                self.bundle.teleop_recorder = self.recorder
+            self._call("stop")
             executor.prepare()
             result = self.player.play(filename, speed=speed)
             return dict(result, state="running")
