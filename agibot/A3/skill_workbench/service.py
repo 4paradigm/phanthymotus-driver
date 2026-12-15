@@ -286,11 +286,14 @@ class TeachingPlugin:
             raise RuntimeError("robot_busy_wait_for_completion")
         result = self.adapter.play(recording["filename"], args)
         if result.get("state") == "running":
-            self.pending = {"action_id": result["action_id"], "purpose": purpose}
+            # Only the play reply may carry the completion gate's response mark.
+            # Concurrent info calls include the draft and must never release it.
+            action_id = str(result["action_id"])
+            self.pending = {"action_id": action_id, "purpose": purpose}
             if purpose == "trial":
-                self.draft["trial"] = {"status": "running", "action_id": result["action_id"]}
+                self.draft["trial"] = {"status": "running", "action_id": action_id}
             self.observer = threading.Thread(target=self._observe,
-                args=(result["action_id"], purpose, draft_id), name="teaching-completion", daemon=True)
+                args=(action_id, purpose, draft_id), name="teaching-completion", daemon=True)
             self.observer.start()
         return result
 

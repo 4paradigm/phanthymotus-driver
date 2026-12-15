@@ -1,4 +1,5 @@
 """A3 Teaching speed controls with temporary recordings and a simulated Control card."""
+from contextlib import contextmanager
 from pathlib import Path
 import sys
 import tempfile
@@ -8,6 +9,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 from agibot.A3.teaching import teaching_plugin
 from agibot.A3.tests.test_teaching import FakeControl
+from common.vendor_runtime import marked_strings
 
 
 class TeachingSpeedTests(unittest.TestCase):
@@ -99,6 +101,26 @@ class TeachingSpeedTests(unittest.TestCase):
         with patch.object(self.control, "teaching", return_value={"active": False, "speed_scale": 1.}) as request:
             self.assertFalse(self.call("speed_info", {})["active"])
             request.assert_called_once_with("speed_info", "epoch", action_id=run["action_id"])
+
+    def test_status_does_not_release_the_trial_completion_gate(self):
+        result = self.trial()
+        self.assertEqual(marked_strings(result), [result["action_id"]])
+        # The real Control stores a plain ID in last_action and marks only its play reply.
+        self.control.last_action["action_id"] = str(result["action_id"])
+        self.assertEqual(marked_strings(self.call("info", {})), [])
+        self.assertEqual(marked_strings(self.service.pending), [])
+
+    def test_implicit_speed_request_cannot_follow_a_trial_change_while_waiting(self):
+        @contextmanager
+        def admit_during_wait():
+            self.service.pending = {"action_id": "new", "session_id": "epoch"}
+            yield
+
+        with patch.object(self.service, "lock", admit_during_wait()), patch.object(self.control, "teaching") as call:
+            with self.assertRaisesRegex(ValueError, "teaching_replay_changed"):
+                self.call("set_speed", {"speed_scale": 2.})
+            call.assert_not_called()
+        self.service.pending = None
 
     def test_live_speed_uses_original_session_and_action_without_extra_queries(self):
         ident = self.trial()["action_id"]

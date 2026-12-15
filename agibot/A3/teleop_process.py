@@ -284,7 +284,10 @@ class TeleopProcessCard:
         if action == "play" and "speed_scale" in args:
             clean["speed_scale"] = args["speed_scale"]
         if action in ("set_speed", "speed_info"):
-            clean = {k: args[k] for k in ("action_id", "speed_scale") if k in args}
+            # A play may finish loading while this call waits for the lock.
+            # Bind an implicit request to the action visible at entry, even if idle.
+            clean = {"action_id": args.get("action_id", (self.last_action or {}).get("action_id")),
+                     "speed_scale": args.get("speed_scale")}
         with self.lock:
             return self._request(action, clean)
 
@@ -307,7 +310,7 @@ class TeleopProcessCard:
             # The parent serializes admission, completion and tempo RPCs. Never
             # let a late workbench request adjust the next replay or session.
             if (not running or not self.process or self.cancel.is_set() or
-                    args.get("action_id", self.last_action["action_id"]) != self.last_action["action_id"]):
+                    args.get("action_id") != self.last_action["action_id"]):
                 if action == "speed_info":
                     return {"active": False, "speed_scale": 1.}
                 return {"state": "error", "error": "no_adjustable_replay"}

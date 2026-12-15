@@ -245,11 +245,11 @@ class A3TeachingPlugin(TeachingPlugin):
             result["execution_arguments"]["speed_scale"] = args["speed_scale"]
         return result
 
-    def _speed(self, action, args):
+    def _speed(self, action, args, expected_id):
         # Bind both identifiers at admission. A replaced replay must never inherit this request.
         pending = self.pending or {}
         ident, session = pending.get("action_id"), pending.get("session_id")
-        if not ident or not session or args.get("action_id", ident) != ident:
+        if not ident or not session or expected_id != ident:
             if action == "speed_info":
                 return {"active": False, "speed_scale": 1.}
             raise ValueError("teaching_replay_changed" if pending else "no_active_teaching_replay")
@@ -320,6 +320,9 @@ class A3TeachingPlugin(TeachingPlugin):
         if action not in ("record", "new", "draft_open", "import", "name_recording", "delete_recording",
                           "set_speed", "speed_info"):
             return super().dispatch(action, args)
+        if action in ("set_speed", "speed_info"):
+            # A queued request must not pick up a trial started while waiting for this lock.
+            expected_id = args.get("action_id", (self.pending or {}).get("action_id"))
         with self.lock:
             if action in ("new", "draft_open", "import"):
                 result = super().dispatch(action, args)
@@ -332,7 +335,7 @@ class A3TeachingPlugin(TeachingPlugin):
             if self.closed:
                 raise RuntimeError("teaching_service_closed")
             if action in ("set_speed", "speed_info"):
-                return self._speed(action, args)
+                return self._speed(action, args, expected_id)
             if action in ("name_recording", "delete_recording"):
                 return self._manage_recording(action, args)
             draft = self._current(args)

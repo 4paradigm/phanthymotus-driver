@@ -1,4 +1,5 @@
 """Real coordinator isolation, lifecycle races and parent-only GIL pressure."""
+from contextlib import contextmanager
 from pathlib import Path
 import os
 import signal
@@ -147,6 +148,23 @@ class ProcessCardTests(unittest.TestCase):
             rpc.assert_called_with("speed_info", {}, 3.)
             self.assertEqual(speed.dispatch("stop", {})["state"], "idle")
             self.assertEqual(card.last_action, {"action_id": "clip", "status": "running"})
+
+    def test_preset_cannot_bind_to_a_replay_admitted_while_waiting_for_the_lock(self):
+        card = TeleopProcessCard()
+        card.process = Mock()
+        speed = PlaybackSpeedCard(card)
+
+        @contextmanager
+        def admit_during_wait():
+            card.last_action = {"action_id": "new", "status": "running"}
+            yield
+
+        for original in (None, {"action_id": "old", "status": "running"}):
+            card.last_action = original
+            with patch.object(card, "lock", admit_during_wait()), patch.object(card, "_rpc") as rpc:
+                result = speed.dispatch("preset", {"preset": "2x"})
+                rpc.assert_not_called()
+                self.assertEqual(result["error"], "no_adjustable_replay")
 
     def test_direct_play_forwards_only_confirmed_valid_speed_and_reports_applied_limit(self):
         card = TeleopProcessCard()
