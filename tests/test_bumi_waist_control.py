@@ -3,6 +3,7 @@ import importlib.util
 import json
 import math
 from pathlib import Path
+import queue
 import threading
 from types import SimpleNamespace
 
@@ -85,7 +86,9 @@ def test_sdk_preflight_blocks_before_any_worker(config, high):
     def forbidden():
         pytest.fail("unready SDK control opened a process")
     card = card_module.WaistControlPlugin(config, "test", None, high, session_factory=forbidden)
-    result = card.dispatch("execute", {"angle_deg": 10})
+    card._notify = lambda *args: pytest.fail("refused request sent ACP")
+    result = card.dispatch("execute", {"angle_deg": 10, "confirm": True})
+    assert "action_id" not in result
     assert result["state"] == "error"
     assert result["hardware_command"] is False
 
@@ -126,13 +129,161 @@ def test_stop_during_preflight_does_not_restart_worker():
         {"backend": "sdk", "supported_low_level_bench": True}, "test", None,
         SimpleNamespace(get_mode=mode), session_factory=forbidden)
     results = []
-    thread = threading.Thread(target=lambda: results.append(card.dispatch("execute", {"angle_deg": 20})))
+    thread = threading.Thread(target=lambda: results.append(
+        card.dispatch("execute", {"angle_deg": 20, "confirm": True})))
     thread.start()
     assert entered.wait(2)
     card.stop()
     release.set()
     thread.join(2)
-    assert results[0]["state"] == "cancelled"
+    assert results == [{"state": "cancelled", "hardware_command": False}]
+    assert card.dispatch("info", {})["state"] == "idle"
+
+
+def sdk_card(factory):
+    return card_module.WaistControlPlugin(
+        {"backend": "sdk", "supported_low_level_bench": True}, "test", None,
+        SimpleNamespace(get_mode=lambda: 0), session_factory=factory)
+
+
+@pytest.mark.parametrize("mode", ["run", "reset"])
+def test_sdk_confirmation_is_strict_per_execute_and_not_configurable(mode):
+    card = sdk_card(lambda: pytest.fail("unconfirmed SDK session"))
+    card.dispatch("config", {"mode": mode, "confirm": True})
+    for attrs in [{}, *({"confirm": v} for v in (None, False, 1, 1.0, "true", [True]))]:
+        reply = card.dispatch("execute", {"angle_deg": 1, **attrs})
+        assert reply["state"] == "error" and "confirm" in reply["error"]
+        assert "action_id" not in reply and reply["hardware_command"] is False
+    assert card.dispatch("info", {})["active_action_id"] is None
+
+
+def test_backend_specific_form_and_completion_contract():
+    sim = card_module.WaistControlPlugin({}, "test", None)
+    for card in (sim, sdk_card(None)):
+        schema = card.get_tool()["inputSchema"]
+        actions = schema["x-action-params"]
+        assert set(actions) == set(schema["properties"]["action"]["enum"])
+        assert all(actions[name]["params"] == [] for name in ("start", "stop", "info"))
+        assert actions["config"]["params"] == ["mode"]
+        assert schema["x-is-dangerous"] is True
+        if card is sim:
+            assert "x-completion" not in schema and "confirm" not in schema["properties"]
+            assert actions["execute"]["params"] == ["angle_deg"]
+        else:
+            assert schema["x-completion"] == {"actions": ["execute"], "timeout": 60}
+            assert actions["execute"]["params"] == ["angle_deg", "confirm"]
+            assert schema["properties"]["confirm"]["default"] is False
+            assert schema["properties"]["confirm"]["type"] == "boolean"
+            assert schema["properties"]["confirm"]["enum"] == [False, True]
+
+
+def test_sdk_terminal_post_success_error_cancel_and_next_action(monkeypatch):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    events = queue.Queue()
+
+    class Receiver(BaseHTTPRequestHandler):
+        def do_POST(self):
+            data = self.rfile.read(int(self.headers["Content-Length"]))
+            events.put((self.path, json.loads(data)))
+            self.send_response(200)
+            self.end_headers()
+
+    class Session:
+        def __init__(self):
+            self.entered, self.closed = threading.Event(), threading.Event()
+
+        def move(self, angle):
+            self.entered.set()
+            if angle == 10:
+                raise RuntimeError("test fault")
+            if angle == 20:
+                assert self.closed.wait(3)
+            return {"state": "completed", "angle_deg": angle, "position_verified": False}
+
+        def close(self):
+            self.closed.set()
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Receiver) as server:
+        monkeypatch.setenv("AGENT_CORE_URL", f"http://127.0.0.1:{server.server_port}/")
+        monkeypatch.setenv("no_proxy", "127.0.0.1")
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        seen = set()
+        sessions = queue.Queue()
+        card = sdk_card(sessions.get_nowait)
+        try:
+            for angle, status in [(0, "completed"), (10, "error"), (20, "cancelled"), (30, "completed")]:
+                session = Session()
+                sessions.put(session)
+                args = {"angle_deg": angle, "confirm": True}
+                reply = card.dispatch("execute", args)
+                assert reply["state"] == "queued"
+                action_id = reply["action_id"]
+                assert action_id and action_id not in seen
+                seen.add(action_id)
+                assert session.entered.wait(2)
+                if status == "cancelled":
+                    assert card.dispatch("info", {})["active_action_id"] == action_id
+                    assert card.dispatch("execute", args) == {"state": "busy", "hardware_command": False}
+                    card.stop()
+                    card.stop()
+                path, event = events.get(timeout=4)
+                assert path == "/api/acp/complete"
+                assert session.closed.is_set()
+                assert (event["action_id"], event["status"], event["tool"]) == (action_id, status, "waist_control")
+                assert event["result"]["state"] == status
+                assert event["result"]["requested_angle_deg"] == angle
+                info = card.dispatch("info", {})
+                assert info["active_action_id"] is None
+                if status == "cancelled":
+                    assert info["state"] == "idle" and info["last_result"]["action_id"] != action_id
+                else:
+                    assert info["last_result"] == event["result"]
+                assert card.dispatch("execute", {"angle_deg": angle})["state"] == "error"
+        finally:
+            card.stop()
+            server.shutdown()
+            thread.join(3)
+        assert events.empty()
+
+
+def test_thread_start_failure_leaves_slot_available(monkeypatch):
+    card = sdk_card(lambda: pytest.fail("failed worker opened a session"))
+    def fail_start(self):
+        raise RuntimeError("cannot start worker")
+    monkeypatch.setattr(threading.Thread, "start", fail_start)
+    for _ in range(2):
+        reply = card.dispatch("execute", {"angle_deg": 10, "confirm": True})
+        assert reply["state"] == "error" and "action_id" not in reply
+        assert card.dispatch("info", {})["active_action_id"] is None
+
+
+def test_sdk_shutdown_failure_retains_sender_until_stop_succeeds():
+    class Session:
+        attempts = 0
+        def move(self, angle):
+            return {"state": "completed"}
+        def close(self):
+            self.attempts += 1
+            if self.attempts <= 2:
+                raise RuntimeError("still running")
+    session = Session()
+    card = sdk_card(lambda: session)
+    events = queue.Queue()
+    card._notify = lambda *args: events.put(args)
+    args = {"confirm": True, "angle_deg": 10}
+    first = card.dispatch("execute", args)
+    action_id, status, terminal, _ = events.get(timeout=2)
+    assert (action_id, status) == (first["action_id"], "error")
+    assert terminal["control_released"] is False
+    assert card.stop()["control_released"] is False
+    assert card.dispatch("execute", args)["control_released"] is False
+    assert card.stop()["control_released"] is True
+    card.dispatch("config", {"mode": "reset"})
+    second = card.dispatch("execute", {"confirm": True, "angle_deg": 999})
+    action_id, status, terminal, _ = events.get(timeout=2)
+    assert (action_id, status) == (second["action_id"], "completed")
+    assert terminal["requested_angle_deg"] == 0 and events.empty()
 
 
 class Clock:
@@ -261,8 +412,14 @@ def test_real_http_mcp_contract_for_mode_switch_and_execution(monkeypatch):
     monkeypatch.setitem(sys.modules, "rclpy.executors", fake_ros.executors)
     monkeypatch.syspath_prepend(str(BUMI))
     main = load("waist_http_bundle_test", BUMI / "main.py")
+    monkeypatch.delenv("CONFIG_PATH", raising=False)
+    cfg = main._load_config()
+    waist = cfg["plugins"]["waist_control"]
+    assert waist["enabled"] is True and waist["backend"] == "simulation"
+    assert waist["supported_low_level_bench"] is False
+    # Isolate all other hardware plugins without overriding the waist settings.
     main._bundle = main.BumiDeviceBundle(
-        {"plugins": {"waist_control": {"enabled": True}}}, "test", None, None, None)
+        {"plugins": {"waist_control": waist}}, "test", None, None, None)
     server = ThreadingHTTPServer(("127.0.0.1", 0), main.make_handler())
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -278,7 +435,9 @@ def test_real_http_mcp_contract_for_mode_switch_and_execution(monkeypatch):
         def call(arguments):
             response = rpc("tools/call", {"name": "waist_control", "arguments": arguments})
             return json.loads(response["result"]["content"][0]["text"])
-        assert call({"action": "execute", "angle_deg": -90})["angle_deg"] == -90
+        reply = call({"action": "execute", "angle_deg": -90})
+        assert reply["angle_deg"] == -90 and reply["backend"] == "simulation"
+        assert reply["hardware_command"] is False and "action_id" not in reply
         assert call({"action": "config", "mode": "reset"})["mode"] == "reset"
         assert call({"action": "execute", "angle_deg": "ignored"})["angle_deg"] == 0
         assert call({"action": "stop"})["control_released"] is True
@@ -297,13 +456,23 @@ def test_waist_files_and_low_level_binding_are_packaged():
     assert "highcontrol_py lowcontrol_py mediacontrol_py" in docker
 
 
-def test_local_bundle_wires_real_card_and_prohibits_mixed_sdk_writers(monkeypatch):
+def test_local_bundle_wires_real_card_and_prohibits_mixed_sdk_writers(monkeypatch, tmp_path):
     import sys
     fake_ros = SimpleNamespace(executors=SimpleNamespace())
     monkeypatch.setitem(sys.modules, "rclpy", fake_ros)
     monkeypatch.setitem(sys.modules, "rclpy.executors", fake_ros.executors)
     monkeypatch.syspath_prepend(str(BUMI))
     main = load("waist_real_bundle_test", BUMI / "main.py")
+    config_path = tmp_path / "mounted.yaml"
+    monkeypatch.setenv("CONFIG_PATH", str(config_path))
+    config_path.write_text("plugins: {}", encoding="utf-8")
+    legacy = main.BumiDeviceBundle(main._load_config(), "test", None, None, None)
+    assert legacy.dispatch("waist_control", {"action": "info"})["backend"] == "simulation"
+    for attrs in ({"enabled": False}, {"backend": "sdk", "supported_low_level_bench": True}):
+        cfg = {"plugins": {"waist_control": attrs}}
+        config_path.write_text(json.dumps(cfg), encoding="utf-8")
+        assert main._load_config() == cfg
+        assert main.BumiDeviceBundle(main._load_config(), "test", None, None, None).get_all_tools() == []
     for disabled in (False, "false", "true", 1):
         cfg = {"plugins": {"waist_control": {"enabled": disabled}}}
         assert main.BumiDeviceBundle(cfg, "test", None, None, None).get_all_tools() == []

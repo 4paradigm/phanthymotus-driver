@@ -45,8 +45,13 @@ import rclpy.executors
 
 def _load_config() -> dict:
     config_path = os.environ.get("CONFIG_PATH", str(Path(__file__).parent / "config.yaml"))
-    with open(config_path) as f:
-        return yaml.safe_load(f)
+    with open(config_path, encoding="utf-8") as f:
+        cfg = yaml.safe_load(f)
+    # A mounted config from before this card may omit the entire section.
+    # Never fill in an enable flag for an existing (possibly SDK) profile.
+    cfg.setdefault("plugins", {}).setdefault(
+        "waist_control", {"enabled": True, "backend": "simulation"})
+    return cfg
 
 
 def _resolve_namespace(cfg: dict) -> str:

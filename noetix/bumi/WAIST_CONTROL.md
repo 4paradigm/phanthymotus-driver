@@ -2,6 +2,13 @@
 
 `waist_control` 是单独调用的执行器，无需连接数据线。角度是相对腰部机械零位的绝对目标，范围为 `[-90, 90]` 度，右转为正。卡片设置提供 `run`、`reset` 两种模式。设置保存后点击 `execute`，`run` 执行 `angle_deg`，`reset` 回到零位并忽略角度，包括未填或无效的角度值。`start` 只准备卡片，`stop` 释放本卡持有的控制进程。
 
+## 在画布试用
+
+1. 在画布搜索 `waist_control` 或「Bumi 转腰控制」，将卡片拖入画布，无需连线。打开齿轮，将 `mode` 选为 `run` 并保存。设置在下一次执行时生效。
+2. 在执行面板填写 `angle_deg=30` 并执行，核对结果为 30°。再把 `mode` 改成 `reset` 并保存，保留原输入再次执行，核对结果为 0°。
+
+出厂配置默认显示这张卡，两次执行都应返回 `backend=simulation` 和 `hardware_command=false`。模拟只计算结果，机器人不会动作。旧配置完全缺少转腰卡时也默认使用模拟。已有的转腰配置保持原样，包括显式关闭。
+
 ## 在本机试用
 
 在仓库根目录运行以下命令。回执的 `backend` 为 `simulation`，`hardware_command` 为 `false`。
@@ -11,7 +18,7 @@ python noetix/bumi/waist_control.py --mode run --angle-deg 30
 python noetix/bumi/waist_control.py --mode reset --angle-deg 999
 ```
 
-在 Bumi 驱动的 `config.yaml` 中将 `plugins.waist_control.enabled` 设为布尔值 `true`，保留 `backend: simulation`，重启驱动并刷新工具列表。将 Bumi 转腰控制卡拖入画布，齿轮设置中的 `mode` 保存后在下一次执行时生效。先选 `run` 输入 30，核对返回值 `angle_deg=30`，再选 `reset` 保留原输入，核对返回值为 0。两次都应显示 `hardware_command=false`。MCP 同样支持以下调用。
+模拟模式也支持通过 MCP 依次调用以下操作。
 
 ```json
 {"name":"waist_control","arguments":{"action":"config","mode":"run"}}
@@ -21,6 +28,10 @@ python noetix/bumi/waist_control.py --mode reset --angle-deg 999
 ```
 
 ## SDK 台架后端
+
+SDK 模式下，`run` 和 `reset` 每次执行都要由现场人员单独确认。驱动逐次检查 `execute` 的 `confirm` 字段，只接受布尔值 `true`，不从卡片设置继承。画布可能保留表单选择，执行后请恢复为“未确认，不执行”。该字段不能验证操作者身份。
+
+受理后立即返回 `state=queued` 和唯一的 `action_id`。同一时间只接受一个动作。使用 `info` 可查看 `active_action_id` 和上次结果。动作完成、出错或被停止后，驱动向 Agent Core 的 `/api/acp/complete` 发送相同编号的 `completed`、`error` 或 `cancelled` 回执。收到编号只表示受理，不能据此判断腰部到位。模拟模式直接返回结果。
 
 公开 LowController 的 [`set_joint`](noetix_sdk_bumi/src/lowcontrol_pybind.cpp#L95) 接受完整的 21 条电机命令，SDK 发送线程会持续发布。独立子进程只加载低层绑定，每次写入前向主进程的 HighController 查询模式。成功、异常或 `stop` 均结束该发送器，指令之间不持续保持。执行过程中其余 20 个关节的目标为本次动作开始时的实测位置，回执标为 `all_21_joints`。
 
