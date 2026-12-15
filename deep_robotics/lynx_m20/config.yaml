@@ -13,6 +13,7 @@ basic_server:
   udp_port: 30000
   tcp_port: 30001
   timeout: 1.5
+depth_image_topic: ""  # Verified ROS 2 Image topic, 16UC1 millimetres
 topics:
   motion_info: "/MOTION_INFO"
   motion_state: "/MOTION_STATE"
