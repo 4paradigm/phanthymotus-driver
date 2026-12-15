@@ -180,6 +180,11 @@ def _handler():
         def do_POST(self):
             if not self._local_request():
                 return
+            # Core forwards a format:file argument here before calling import.
+            # The returned absolute path belongs to this driver container.
+            from common.file_intake import serve_upload
+            if serve_upload(self):
+                return
             if self.path.split("?", 1)[0] != "/mcp":
                 self._error(-32601, "Not found", status=404)
                 return

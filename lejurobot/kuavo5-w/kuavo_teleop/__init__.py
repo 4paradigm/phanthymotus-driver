@@ -249,7 +249,11 @@ class KuavoTeleopPlugin:
                                   args.get("speed"))
             if action == "action_status":
                 player = self._player
-                return player.status() if player is not None else {"state": "idle"}
+                status = player.status() if player is not None else {"state": "idle"}
+                requested = args.get("action_id")
+                if requested and str(requested) != status.get("action_id"):
+                    raise ValueError('action_id_not_current')
+                return status
             if action == "prepare":
                 result = self._executor.prepare()
                 self.session.reset_mapping()

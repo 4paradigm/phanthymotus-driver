@@ -12,6 +12,10 @@
 
 画布先启动 `teleop_control`，再调用 `record_start` 开始录制；这个动作不负责接通运动，在 PICO 上双握后双臂才跟随。若画布未启动，`record_start` 会返回明确错误，避免生成空录制。录制文件保留头部实测值作为旧格式字段，回放只执行双臂关节。
 
+`teleop_control.start_difference` 传录制文件的 `filename`，只读返回当前双臂关节减去录制首帧关节的 14 个弧度差及最大绝对差；它不会移动机器人。`teleop_control.play` 返回的 `action_id` 可传给 `action_status` 查看该次回放是否仍在运行、已完成或出错；此接口只保留最近一次回放，不查询示教卡的试运行。示教卡试运行结果看 `kuavo5w_teaching.info` 的 `draft.trial`。
+
+保存技能返回的 `asset_id` 与该草稿的 `id` 相同，也是技能定义中 `taught-<asset_id>` 的后缀。导出时调用 `kuavo5w_teaching.export` 并传 `asset_id`，返回动作包的设备路径；导入时在 `kuavo5w_teaching.import` 选择 `.motus-skill` 文件，上传后会生成待本机试运行的草稿，不会直接执行或启用。标准部署的持久目录为 `/opt/phanthy-motus/data/kuavo5w/`：录制在 `teleop_recordings/`，技能资产在 `skills/<asset_id>.json`，导出包在 `skills/exports/<asset_id>.motus-skill`，导入草稿在 `skills/drafts/`。上传原件暂存在驱动容器的 `/work/uploads/`；若设置了 `KUAVO_DATA_DIR` 或自定义 `recording_dir`，以相应配置和 `export.path` 返回值为准。
+
 ## 控制与停止
 
 仅双臂通过 `/kuavo_arm_traj` 下发，头部不受本卡控制，也不会因头部当前角度超出遥操范围而拒绝双臂运动。实时双臂默认每关节最多 0.3 rad/s、30 Hz。运行时 URDF 和实测关节构成基准，输入超时、反馈过期、控制权丢失或双臂跟随误差过大都会暂停发布，并在 `info.live.error` 和 PICO 反馈中报告原因。回放限速移向起点，每次下发前复核双臂反馈和控制权。停止表示停止发送指令和释放软件租约，不等于物理静止确认。

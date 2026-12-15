@@ -1030,6 +1030,44 @@ class PluginTest(unittest.TestCase):
 
 
 class WireAndOfflineTest(unittest.TestCase):
+    def test_kuavo_http_handler_accepts_import_upload_before_mcp_routing(self):
+        import io
+        import os
+        import tempfile
+        from email.message import Message
+        from common import file_intake
+
+        spec = importlib.util.spec_from_file_location('kuavo_upload_test', DRIVER / 'main.py')
+        main = importlib.util.module_from_spec(spec)
+        with patch.dict(sys.modules, {'yaml': types.ModuleType('yaml')}):
+            spec.loader.exec_module(main)
+        boundary = 'kuavo-import-test'
+        data = b'example-action-package'
+        body = (f'--{boundary}\r\nContent-Disposition: form-data; name="file"; '
+                'filename="demo.motus-skill"\r\nContent-Type: application/octet-stream\r\n\r\n').encode()
+        body += data + f'\r\n--{boundary}--\r\n'.encode()
+        handler_class = main._handler()
+        handler = handler_class.__new__(handler_class)
+        handler.client_address = ('127.0.0.1', 12345)
+        handler.server = types.SimpleNamespace(server_port=15749)
+        handler.path = '/file/upload'
+        handler.headers = Message()
+        handler.headers.add_header('Host', 'localhost:15749')
+        handler.headers.add_header('Content-Type', f'multipart/form-data; boundary={boundary}')
+        handler.headers.add_header('Content-Length', str(len(body)))
+        handler.headers.add_header('X-Access-Token', 'upload-test-token')
+        handler.rfile, handler.wfile = io.BytesIO(body), io.BytesIO()
+        handler.send_response = lambda status: None
+        handler.send_header = lambda *args: None
+        handler.end_headers = lambda: None
+        with tempfile.TemporaryDirectory() as folder, \
+                patch.dict(os.environ, {'ACCESS_TOKEN': 'upload-test-token'}), \
+                patch.object(file_intake, 'DEFAULT_BASE_DIR', folder):
+            handler.do_POST()
+            result = json.loads(handler.wfile.getvalue())
+            self.assertTrue(result['ok'])
+            self.assertEqual(Path(result['path']).read_bytes(), data)
+
     def test_duplicate_fields_non_objects_and_oversize_packets_fail(self):
         for text in ['{"sequence":1,"sequence":2}', '[]', 'null', '"x"', 'x'*65537]:
             with self.subTest(text=text[:40]), self.assertRaises(ValueError):
@@ -1184,6 +1222,17 @@ class LiveExecutorTest(unittest.TestCase):
 
     def baseline(self, executor):
         executor.baseline()
+
+    def test_action_status_checks_the_requested_playback_id(self):
+        executor, bundle = self.make()
+        plugin = KuavoTeleopPlugin({'mode': 'live'}, 'test', None,
+                                   bundle=bundle, executor_factory=lambda *_: executor)
+        plugin._player = types.SimpleNamespace(status=lambda: {
+            'state': 'idle', 'status': 'completed', 'action_id': 'play-1'})
+        self.assertEqual(plugin.dispatch('action_status', {'action_id': 'play-1'})['status'],
+                         'completed')
+        self.assertEqual(plugin.dispatch('action_status', {'action_id': 'play-2'})['error'],
+                         'action_id_not_current')
 
     def test_live_requires_a_measured_baseline_before_any_output(self):
         executor, bundle = self.make()
