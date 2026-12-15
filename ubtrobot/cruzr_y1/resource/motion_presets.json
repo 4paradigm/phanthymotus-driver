@@ -1,0 +1,700 @@
+[
+  {
+    "id": "posture",
+    "label": "Posture and preparation",
+    "presets": [
+      {
+        "id": "avatar_downward",
+        "label": "Arms down"
+      },
+      {
+        "id": "avatar_home",
+        "label": "Arms horizontal"
+      },
+      {
+        "id": "clamp_avatar_back_to_ready",
+        "label": "Return to ready posture"
+      },
+      {
+        "id": "clamp_avatar_put_ready_long_side",
+        "label": "Long-side box placement preparation"
+      },
+      {
+        "id": "clamp_avatar_put_ready_short_side",
+        "label": "Short-side box placement preparation"
+      },
+      {
+        "id": "clamp_avatar_ready",
+        "label": "Arms ready"
+      },
+      {
+        "id": "clamp_avatar_ready_carton",
+        "label": "Box handling preparation"
+      },
+      {
+        "id": "clamp_avatar_ready_for_carton_3rd_level",
+        "label": "Third-level box preparation"
+      },
+      {
+        "id": "clamp_avatar_ready_for_flipped_clamp",
+        "label": "Flipped-clamp preparation"
+      },
+      {
+        "id": "clamp_avatar_ready_for_nav",
+        "label": "Carrying navigation preparation"
+      },
+      {
+        "id": "clamp_avatar_ready_for_nav_from_downward",
+        "label": "Arms down to navigation preparation"
+      },
+      {
+        "id": "clamp_avatar_ready_long_side",
+        "label": "Long-side clamping preparation"
+      },
+      {
+        "id": "clamp_avatar_ready_nav_narrow",
+        "label": "Narrow-aisle navigation preparation"
+      },
+      {
+        "id": "clamp_avatar_ready_short_side",
+        "label": "Short-side clamping preparation"
+      },
+      {
+        "id": "greetings",
+        "label": "Wave greeting"
+      },
+      {
+        "id": "push_case_forward_ready",
+        "label": "Forward box pushing preparation"
+      }
+    ]
+  },
+  {
+    "id": "box_handling",
+    "label": "Box handling",
+    "presets": [
+      {
+        "id": "clamp_avatar_align_with_carton_downward_left",
+        "label": "Align box downward on left"
+      },
+      {
+        "id": "clamp_avatar_align_with_carton_downward_right",
+        "label": "Align box downward on right"
+      },
+      {
+        "id": "clamp_avatar_carton_up",
+        "label": "Vision-assisted box lift"
+      },
+      {
+        "id": "clamp_avatar_dual_lift_carton",
+        "label": "Lift box with both arms"
+      },
+      {
+        "id": "clamp_avatar_insert_downward_left",
+        "label": "Insert downward on left"
+      },
+      {
+        "id": "clamp_avatar_insert_downward_right",
+        "label": "Insert downward on right"
+      },
+      {
+        "id": "clamp_avatar_insert_forward_right",
+        "label": "Insert forward on right"
+      },
+      {
+        "id": "clamp_avatar_pitch_carton_clamp",
+        "label": "Adjust box clamping pitch"
+      },
+      {
+        "id": "clamp_avatar_push_carton_left",
+        "label": "Push box on left"
+      },
+      {
+        "id": "clamp_avatar_push_carton_right",
+        "label": "Push box on right"
+      },
+      {
+        "id": "clamp_avatar_retract_left_down_roll",
+        "label": "Retract and roll down on left"
+      },
+      {
+        "id": "clamp_avatar_retract_right_down_roll",
+        "label": "Retract and roll down on right"
+      },
+      {
+        "id": "clamp_avatar_sim",
+        "label": "Simulation preset",
+        "blocked_reason": "simulation_preset_not_verified"
+      },
+      {
+        "id": "clamp_avatar_to_platform",
+        "label": "Place box on platform: full workflow"
+      },
+      {
+        "id": "clamp_avatar_to_platform_down",
+        "label": "Place box on platform: lower"
+      },
+      {
+        "id": "clamp_avatar_to_platform_forward",
+        "label": "Place box on platform: extend"
+      },
+      {
+        "id": "clamp_avatar_to_shelf",
+        "label": "Place box on shelf: workflow"
+      },
+      {
+        "id": "clamp_avatar_to_shelf_down",
+        "label": "Place box on shelf: lower"
+      },
+      {
+        "id": "clamp_avatar_to_shelf_forward",
+        "label": "Place box on shelf: extend"
+      },
+      {
+        "id": "clamp_long_side",
+        "label": "Clamp box on long side"
+      },
+      {
+        "id": "clamp_short_side",
+        "label": "Clamp box on short side"
+      },
+      {
+        "id": "lift_case_back",
+        "label": "Retract after box lift"
+      },
+      {
+        "id": "lift_case_back_high",
+        "label": "Retract after high box lift"
+      },
+      {
+        "id": "lift_case_back_low",
+        "label": "Retract after low box lift"
+      },
+      {
+        "id": "lift_case_back_powerless",
+        "label": "Retract after box lift: powerless variant"
+      },
+      {
+        "id": "lift_case_bilateral_long_side_up",
+        "label": "Lift box on both long sides"
+      },
+      {
+        "id": "lift_case_bilateral_short_side_up",
+        "label": "Lift box on both short sides"
+      },
+      {
+        "id": "lift_case_left_long_side_up",
+        "label": "Lift box on left long side"
+      },
+      {
+        "id": "lift_case_left_short_side_up",
+        "label": "Lift box on left short side"
+      },
+      {
+        "id": "lift_case_right_long_side_up",
+        "label": "Lift box on right long side"
+      },
+      {
+        "id": "lift_case_right_short_side_up",
+        "label": "Lift box on right short side"
+      },
+      {
+        "id": "place_case_on_shelf_by_image",
+        "label": "Vision-guided shelf placement"
+      },
+      {
+        "id": "push_case_forward",
+        "label": "Push box forward"
+      },
+      {
+        "id": "put_avatar_carton",
+        "label": "Lower and release box"
+      },
+      {
+        "id": "put_avatar_carton_with_flipped_clamp",
+        "label": "Lower box with flipped clamp"
+      },
+      {
+        "id": "put_bin_down_with_contact_detection",
+        "label": "Lower and release bin with contact detection"
+      },
+      {
+        "id": "put_case_forward",
+        "label": "Place box forward"
+      },
+      {
+        "id": "put_case_forward_high",
+        "label": "Place box forward at high level"
+      },
+      {
+        "id": "put_case_forward_low",
+        "label": "Place box forward at low level"
+      }
+    ]
+  },
+  {
+    "id": "depalletize",
+    "label": "Depalletizing",
+    "presets": [
+      {
+        "id": "clamp_avatar_depalletize_carton1_left_insert_navigation",
+        "label": "Box group 1: left insertion depalletizing"
+      },
+      {
+        "id": "clamp_avatar_depalletize_carton1_left_insert_navigation_1layer",
+        "label": "Box group 1: left insertion, single layer"
+      },
+      {
+        "id": "clamp_avatar_depalletize_carton1_left_insert_navigation_without_wrist_vision",
+        "label": "Box group 1: left insertion, without wrist vision"
+      },
+      {
+        "id": "clamp_avatar_depalletize_carton1_left_insert_navigation_without_wrist_vision_1layer",
+        "label": "Box group 1: left insertion, single layer, without wrist vision"
+      },
+      {
+        "id": "clamp_avatar_depalletize_carton1_left_press",
+        "label": "Box group 1: left pressing depalletizing"
+      },
+      {
+        "id": "clamp_avatar_depalletize_carton1_right_insert_navigation",
+        "label": "Box group 1: right insertion depalletizing"
+      },
+      {
+        "id": "clamp_avatar_depalletize_carton1_right_insert_navigation_1layer",
+        "label": "Box group 1: right insertion, single layer"
+      },
+      {
+        "id": "clamp_avatar_depalletize_carton1_right_insert_navigation_without_wrist_vision",
+        "label": "Box group 1: right insertion, without wrist vision"
+      },
+      {
+        "id": "clamp_avatar_depalletize_carton1_right_insert_navigation_without_wrist_vision_1layer",
+        "label": "Box group 1: right insertion, single layer, without wrist vision"
+      },
+      {
+        "id": "clamp_avatar_depalletize_carton1_right_press",
+        "label": "Box group 1: right pressing depalletizing"
+      },
+      {
+        "id": "clamp_avatar_depalletize_carton234_left_insert_navigation",
+        "label": "Box groups 2/3/4: left insertion depalletizing"
+      },
+      {
+        "id": "clamp_avatar_depalletize_carton234_left_insert_navigation_1layer",
+        "label": "Box groups 2/3/4: left insertion, single layer"
+      },
+      {
+        "id": "clamp_avatar_depalletize_carton234_left_press",
+        "label": "Box groups 2/3/4: left pressing depalletizing"
+      },
+      {
+        "id": "clamp_avatar_depalletize_carton234_right_insert_navigation",
+        "label": "Box groups 2/3/4: right insertion depalletizing"
+      },
+      {
+        "id": "clamp_avatar_depalletize_carton234_right_insert_navigation_1layer",
+        "label": "Box groups 2/3/4: right insertion, single layer"
+      },
+      {
+        "id": "clamp_avatar_depalletize_carton234_right_press",
+        "label": "Box groups 2/3/4: right pressing depalletizing"
+      },
+      {
+        "id": "clamp_avatar_depalletize_carton_left_dual_lift_navigation",
+        "label": "Left-side workflow: lift with both arms"
+      },
+      {
+        "id": "clamp_avatar_depalletize_carton_right_dual_lift_navigation",
+        "label": "Right-side workflow: lift with both arms"
+      },
+      {
+        "id": "clamp_avatar_depalletize_carton_small_left",
+        "label": "Small box: left depalletizing"
+      },
+      {
+        "id": "clamp_avatar_depalletize_carton_small_left_flipped",
+        "label": "Small box: left depalletizing with flipped clamp"
+      },
+      {
+        "id": "clamp_avatar_depalletize_carton_small_right",
+        "label": "Small box: right depalletizing"
+      },
+      {
+        "id": "clamp_avatar_depalletize_carton_small_right_flipped",
+        "label": "Small box: right depalletizing with flipped clamp"
+      }
+    ]
+  },
+  {
+    "id": "pick_place",
+    "label": "Single-arm picking and shelf handling",
+    "presets": [
+      {
+        "id": "grip_left",
+        "label": "Left complete pick",
+        "blocked_reason": "electric_end_effector_not_verified"
+      },
+      {
+        "id": "grip_left_arm_ready",
+        "label": "Left arm pick preparation"
+      },
+      {
+        "id": "grip_left_arm_ready_for_shelf",
+        "label": "Left arm initial shelf posture"
+      },
+      {
+        "id": "grip_left_arm_up",
+        "label": "Raise left arm"
+      },
+      {
+        "id": "grip_left_arm_up_0.05",
+        "label": "Raise left arm: 0.05 variant"
+      },
+      {
+        "id": "grip_left_close",
+        "label": "Close left end effector",
+        "blocked_reason": "electric_end_effector_not_verified"
+      },
+      {
+        "id": "grip_left_down",
+        "label": "Left pick approach: lower"
+      },
+      {
+        "id": "grip_left_down2",
+        "label": "Left pick: second lowering stage"
+      },
+      {
+        "id": "grip_left_down2_for_shelf",
+        "label": "Left shelf: second lowering stage"
+      },
+      {
+        "id": "grip_left_down_0.01",
+        "label": "Left lowering: 0.01 variant"
+      },
+      {
+        "id": "grip_left_down_for_shelf",
+        "label": "Left shelf approach: lower"
+      },
+      {
+        "id": "grip_left_down_json",
+        "label": "Left parameterized lowering",
+        "blocked_reason": "vendor_parameters_not_integrated"
+      },
+      {
+        "id": "grip_left_open",
+        "label": "Open left end effector",
+        "blocked_reason": "electric_end_effector_not_verified"
+      },
+      {
+        "id": "grip_left_ready",
+        "label": "Left initial picking posture"
+      },
+      {
+        "id": "grip_left_ready_for_shelf",
+        "label": "Left shelf picking preparation"
+      },
+      {
+        "id": "grip_left_release",
+        "label": "Left release and retract",
+        "blocked_reason": "electric_end_effector_not_verified"
+      },
+      {
+        "id": "grip_left_release_shelf",
+        "label": "Left shelf release and retract",
+        "blocked_reason": "electric_end_effector_not_verified"
+      },
+      {
+        "id": "grip_left_up",
+        "label": "Left close and lift",
+        "blocked_reason": "electric_end_effector_not_verified"
+      },
+      {
+        "id": "grip_left_up_0.01",
+        "label": "Left lift: 0.01 variant"
+      },
+      {
+        "id": "grip_left_up_0.05",
+        "label": "Left lift: 0.05 variant"
+      },
+      {
+        "id": "grip_ready",
+        "label": "Both arms picking preparation"
+      },
+      {
+        "id": "grip_ready_for_shelf",
+        "label": "Both arms shelf preparation"
+      },
+      {
+        "id": "grip_res_clamp_ready",
+        "label": "Combined picking and clamping preparation"
+      },
+      {
+        "id": "grip_right",
+        "label": "Right complete pick",
+        "blocked_reason": "electric_end_effector_not_verified"
+      },
+      {
+        "id": "grip_right_all",
+        "label": "Right multi-stage pick",
+        "blocked_reason": "electric_end_effector_not_verified"
+      },
+      {
+        "id": "grip_right_arm_ready",
+        "label": "Right arm pick preparation"
+      },
+      {
+        "id": "grip_right_arm_ready_for_shelf",
+        "label": "Right arm initial shelf posture"
+      },
+      {
+        "id": "grip_right_arm_up",
+        "label": "Raise right arm"
+      },
+      {
+        "id": "grip_right_arm_up_0.05",
+        "label": "Raise right arm: 0.05 variant"
+      },
+      {
+        "id": "grip_right_close",
+        "label": "Close right end effector",
+        "blocked_reason": "electric_end_effector_not_verified"
+      },
+      {
+        "id": "grip_right_close_0.0072",
+        "label": "Close right end effector: 0.0072 target",
+        "blocked_reason": "electric_end_effector_not_verified"
+      },
+      {
+        "id": "grip_right_down",
+        "label": "Right pick approach: lower"
+      },
+      {
+        "id": "grip_right_down2",
+        "label": "Right pick: second lowering stage"
+      },
+      {
+        "id": "grip_right_down2_for_shelf",
+        "label": "Right shelf: second lowering stage"
+      },
+      {
+        "id": "grip_right_down_0.01",
+        "label": "Right lowering: 0.01 variant"
+      },
+      {
+        "id": "grip_right_down_for_shelf",
+        "label": "Right shelf approach: lower"
+      },
+      {
+        "id": "grip_right_down_json",
+        "label": "Right parameterized lowering",
+        "blocked_reason": "vendor_parameters_not_integrated"
+      },
+      {
+        "id": "grip_right_open",
+        "label": "Open right end effector",
+        "blocked_reason": "electric_end_effector_not_verified"
+      },
+      {
+        "id": "grip_right_ready",
+        "label": "Right initial picking posture"
+      },
+      {
+        "id": "grip_right_ready_for_shelf",
+        "label": "Right shelf picking preparation"
+      },
+      {
+        "id": "grip_right_release",
+        "label": "Right release and retract",
+        "blocked_reason": "electric_end_effector_not_verified"
+      },
+      {
+        "id": "grip_right_release_shelf",
+        "label": "Right shelf release and retract",
+        "blocked_reason": "electric_end_effector_not_verified"
+      },
+      {
+        "id": "grip_right_up",
+        "label": "Right close and lift",
+        "blocked_reason": "electric_end_effector_not_verified"
+      },
+      {
+        "id": "grip_right_up_0.01",
+        "label": "Right lift: 0.01 variant"
+      },
+      {
+        "id": "grip_right_up_0.05",
+        "label": "Right lift: 0.05 variant"
+      }
+    ]
+  },
+  {
+    "id": "eef_cnc",
+    "label": "End effectors and CNC",
+    "presets": [
+      {
+        "id": "cnc_left_arm_attract",
+        "label": "CNC left arm: pick material",
+        "blocked_reason": "electric_end_effector_not_verified"
+      },
+      {
+        "id": "cnc_left_arm_drop",
+        "label": "CNC left arm: place material",
+        "blocked_reason": "electric_end_effector_not_verified"
+      },
+      {
+        "id": "cnc_left_arm_drop_action",
+        "label": "CNC left arm: multi-stage placement",
+        "blocked_reason": "electric_end_effector_not_verified"
+      },
+      {
+        "id": "cnc_left_arm_point",
+        "label": "CNC left arm: positioning"
+      },
+      {
+        "id": "cnc_left_arm_ready",
+        "label": "CNC left arm: ready"
+      },
+      {
+        "id": "dual_eef_aligned_input_pose",
+        "label": "Align both end effectors to input pose",
+        "blocked_reason": "vendor_parameters_not_integrated"
+      },
+      {
+        "id": "dual_eef_aligned_visual_pose",
+        "label": "Vision alignment of both end effectors"
+      },
+      {
+        "id": "dual_eef_motion_collision_stop",
+        "label": "Both end effectors: collision-stop workflow"
+      },
+      {
+        "id": "dual_grippers_control",
+        "label": "Parameterized dual electric end-effector control",
+        "blocked_reason": "vendor_parameters_not_integrated"
+      },
+      {
+        "id": "gripper_left_attract",
+        "label": "Left end effector: suction command",
+        "blocked_reason": "electric_end_effector_not_verified"
+      },
+      {
+        "id": "gripper_left_open",
+        "label": "Left end effector: release command",
+        "blocked_reason": "electric_end_effector_not_verified"
+      },
+      {
+        "id": "gripper_right_close",
+        "label": "Right end effector: close command",
+        "blocked_reason": "electric_end_effector_not_verified"
+      },
+      {
+        "id": "gripper_right_open",
+        "label": "Right end effector: open command",
+        "blocked_reason": "electric_end_effector_not_verified"
+      },
+      {
+        "id": "left_gripper_control",
+        "label": "Parameterized left electric end-effector control",
+        "blocked_reason": "vendor_parameters_not_integrated"
+      },
+      {
+        "id": "right_gripper_control",
+        "label": "Parameterized right electric end-effector control",
+        "blocked_reason": "vendor_parameters_not_integrated"
+      }
+    ]
+  },
+  {
+    "id": "lift_planning",
+    "label": "Combined planning examples",
+    "presets": [
+      {
+        "id": "avatar_package_planning",
+        "label": "Combined motion planning",
+        "blocked_reason": "planning_example_parameters_not_verified"
+      },
+      {
+        "id": "plan_depalletizing_example",
+        "label": "Depalletizing planning example",
+        "blocked_reason": "planning_example_parameters_not_verified"
+      }
+    ]
+  },
+  {
+    "id": "maintenance",
+    "label": "Calibration and maintenance",
+    "presets": [
+      {
+        "id": "avatar_downward_for_torque_sensor_calibration",
+        "label": "Torque calibration preparation posture",
+        "blocked_reason": "maintenance_not_validated"
+      },
+      {
+        "id": "calibration_validation_hqp",
+        "label": "HQP calibration validation",
+        "blocked_reason": "maintenance_not_validated"
+      },
+      {
+        "id": "calibration_validation_ik",
+        "label": "Inverse-kinematics calibration validation",
+        "blocked_reason": "maintenance_not_validated"
+      },
+      {
+        "id": "clamp_avatar_depalletize_left_wrist_threshold_calibration",
+        "label": "Left wrist depalletizing threshold calibration",
+        "blocked_reason": "maintenance_not_validated"
+      },
+      {
+        "id": "clamp_avatar_depalletize_right_wrist_threshold_calibration",
+        "label": "Right wrist depalletizing threshold calibration",
+        "blocked_reason": "maintenance_not_validated"
+      },
+      {
+        "id": "grip_left_down_for_shelf_tunning",
+        "label": "Left shelf lowering tuning",
+        "blocked_reason": "maintenance_not_validated"
+      },
+      {
+        "id": "grip_left_down_for_tunning",
+        "label": "Left pick lowering tuning",
+        "blocked_reason": "maintenance_not_validated"
+      },
+      {
+        "id": "grip_right_down_for_shelf_tunning",
+        "label": "Right shelf lowering tuning",
+        "blocked_reason": "maintenance_not_validated"
+      },
+      {
+        "id": "grip_right_down_for_tunning",
+        "label": "Right pick lowering tuning",
+        "blocked_reason": "maintenance_not_validated"
+      },
+      {
+        "id": "move_avatar_joint_limits",
+        "label": "Both arms joint-limit test",
+        "blocked_reason": "maintenance_not_validated"
+      },
+      {
+        "id": "servo_disable",
+        "label": "Disable servos",
+        "blocked_reason": "maintenance_not_validated"
+      },
+      {
+        "id": "servo_enable",
+        "label": "Enable servos",
+        "blocked_reason": "maintenance_not_validated"
+      },
+      {
+        "id": "start_manipulation_controller",
+        "label": "Start manipulation controller",
+        "blocked_reason": "maintenance_not_validated"
+      },
+      {
+        "id": "stop_manipulation_controller",
+        "label": "Stop manipulation controller",
+        "blocked_reason": "maintenance_not_validated"
+      }
+    ]
+  }
+]

@@ -1,6 +1,5 @@
 """Q1 battery sensor card on the Motus DDS domain."""
 import json
-import multiprocessing
 import time
 from threading import Lock
 
@@ -8,29 +7,23 @@ from rclpy.node import Node
 from std_msgs.msg import String
 
 from common.vendor_runtime import action_schema, tool
-from robot import read_robot
-
-RESTART_DELAY_S = 5
 
 
 class BatteryCard:
     PREFIX = "battery"
 
-    def __init__(self, namespace, ros, robot_domain):
+    def __init__(self, namespace, ros, link):
         self.topic = f"/{namespace}/{self.PREFIX}"
         self.output = [{"topic": self.topic, "format": "data/json"}]
         self.node = Node("primebot_q1_battery", context=ros.ctx_core)
         self.publisher = self.node.create_publisher(String, self.topic, 5)
         ros.executor_core.add_node(self.node)
         self.lock = Lock()
-        self.latest = None
         self.active = True
-        # Fast DDS profiles are process-wide. Only the vendor reader uses the physical LAN.
-        self.robot_domain = robot_domain
-        self.mp = multiprocessing.get_context("spawn")
-        self.stopping = self.mp.Event()
-        self.reader = self.receiver = None
-        self.reader_started = 0.0
+        # BMS samples arrive through the vendor link process (vendor_link.py);
+        # this process stays on Core's domain only.
+        self.link = link
+        self.stopped = False
         self.tick_failed = False
         self.timer = None
 
@@ -51,63 +44,36 @@ class BatteryCard:
             topic_out=self.output,
         )
 
-    def spawn_reader(self):
-        self.receiver, sender = self.mp.Pipe(duplex=False)
-        self.reader = self.mp.Process(target=read_robot, args=(self.robot_domain, sender, self.stopping),
-                                      daemon=True)
-        self.reader.start()
-        sender.close()
-        self.reader_started = time.monotonic()
-
-    def end_reader(self):
-        if self.reader is not None:
-            self.reader.join(timeout=3)
-            if self.reader.is_alive():
-                self.reader.terminate()
-                self.reader.join()
-        if self.receiver is not None:
-            self.receiver.close()
-
     def start(self):
-        with self.lock:
-            self.spawn_reader()
+        self.link.start()
         self.timer = self.node.create_timer(0.5, self.tick)
 
     def stop(self):
-        if self.stopping.is_set():
-            return
-        self.stopping.set()
-        if self.timer:
-            self.timer.cancel()
         with self.lock:
-            self.end_reader()
+            if self.stopped:
+                return
+            self.stopped = True
+            if self.timer:
+                self.timer.cancel()
             self.node.destroy_node()
+        self.link.close()
 
     def snapshot(self):
-        if self.latest is None:
+        latest = self.link.battery()
+        if latest is None:
             return {"battery": {"state": "waiting"}}
-        stamp, values = self.latest
+        stamp, values = latest
         age = max(0, time.monotonic() - stamp)
         return {"battery": {"state": "live" if age <= 5 else "stale",
                             "age_s": round(age, 2), **values}}
 
     def tick(self):
         with self.lock:
-            if self.stopping.is_set():
+            if self.stopped:
                 return
             # A timer on the shared core executor: an exception here ends its spin
             # loop and stops every core topic of this driver.
             try:
-                try:
-                    while self.receiver.poll():
-                        self.latest = self.receiver.recv()
-                except EOFError:
-                    pass
-                if (not self.reader.is_alive()
-                        and time.monotonic() - self.reader_started >= RESTART_DELAY_S):
-                    print(f"[q1] battery reader exited ({self.reader.exitcode}); restarting", flush=True)
-                    self.end_reader()
-                    self.spawn_reader()
                 if self.active:
                     self.publisher.publish(String(data=json.dumps(self.snapshot(), ensure_ascii=False)))
                 self.tick_failed = False

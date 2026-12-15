@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from copy import deepcopy
+from dataclasses import asdict
 from datetime import datetime, timezone
 import json
 import math
@@ -185,6 +186,16 @@ def _finite(value):
         return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
     except OverflowError:
         return False
+
+
+def fresh_gripper(grip, max_age=.5):
+    """The one passive freshness check for an SDK gripper sample; returns it as a dict."""
+    if not all(math.isfinite(v) for v in (grip.width_mm, grip.effort_nm, grip.feedback_time)):
+        raise RuntimeError("Gripper feedback contains non-finite values.")
+    age = time.time() - grip.feedback_time
+    if not 0 <= age <= max_age:
+        raise RuntimeError("Gripper feedback timestamp is in the future." if age < 0 else "Gripper feedback is stale.")
+    return asdict(grip)
 
 
 def _vector(value, length):

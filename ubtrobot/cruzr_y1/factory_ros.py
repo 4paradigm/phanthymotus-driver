@@ -1,0 +1,191 @@
+"""One bounded WebSocket reader per requested camera stream or joint feed.
+
+Read existing factory streams, never claim USB or switch controller modes.
+Reconnection replays subscriptions only; it never replays motion commands.
+"""
+from __future__ import annotations
+import base64
+import json
+import math
+import threading
+import time
+from telemetry import source_timing
+
+CAMERAS = {'camera-head-rgbd': 'head_front_rgbd',
+           'camera-left-arm-rgbd': 'wrist_left_rgbd', 'camera-right-arm-rgbd': 'wrist_right_rgbd'}
+
+
+def text_field(value):
+    if isinstance(value, str):
+        return value
+    if not isinstance(value, dict) or type(value.get('size')) is not int or not 0 <= value['size'] <= 256:
+        raise ValueError('invalid_factory_fixed_string')
+    return base64.b64decode(value['data'], validate=True)[:value['size']].decode('utf-8')
+
+
+def image_frame(message, stream_id):
+    width, height, step = [message.get(k) for k in ('width', 'height', 'step')]
+    if any(type(v) is not int or v <= 0 for v in (width, height, step)) or step*height > 8*1024*1024:
+        raise ValueError('factory_image_geometry_invalid')
+    raw = base64.b64decode(message['data'], validate=True)
+    if len(raw) < step*height:
+        raise ValueError('factory_image_truncated')
+    header = dict(message.get('header') or {})
+    header['frame_id'] = text_field(header.get('frame_id', ''))
+    return {'stream_id': stream_id, 'width': width, 'height': height, 'step': step,
+            'encoding': text_field(message['encoding']), 'frame_id': header['frame_id'],
+            'header': header, 'timing': source_timing({'header': header}),
+            'is_big_endian': bool(message.get('is_bigendian')),
+            'data_bytes': raw[:step*height],
+            'timestamp': (header.get('stamp') or {}), 'source': 'factory_rosbridge'}
+
+
+class Subscription:
+    def __init__(self, url, topics, convert, max_age=1, throttle_ms=100):
+        self.url, self.topics, self.convert = url, topics, convert
+        self.max_age = max_age
+        self.throttle_ms = throttle_ms
+        self.lock, self.stop_event = threading.Lock(), threading.Event()
+        self.latest = None
+        self.received = None
+        self.ws = None
+        self.thread = None
+        self.error = 'waiting_for_factory_stream'
+        self.info = None
+
+    def start(self):
+        self.thread = threading.Thread(target=self._run, daemon=True, name='y1-factory-reader')
+        self.thread.start()
+        return self
+
+    def _run(self):
+        import websocket
+        while not self.stop_event.is_set():
+            ws = None
+            try:
+                ws = websocket.create_connection(self.url, timeout=2, http_proxy_host=None,
+                                                  enable_multithread=True, skip_utf8_validation=True)
+                with self.lock:
+                    if self.stop_event.is_set():
+                        return
+                    self.ws = ws
+                for index, (topic, kind) in enumerate(self.topics):
+                    ws.send(json.dumps({'op': 'subscribe', 'id': str(index), 'topic': topic,
+                                        'type': kind, 'queue_length': 1, 'throttle_rate': self.throttle_ms}))
+                while not self.stop_event.is_set():
+                    try:
+                        raw = ws.recv()
+                    except websocket.WebSocketTimeoutException:
+                        continue
+                    if len(raw) > 12*1024*1024:
+                        raise ValueError('factory_packet_too_large')
+                    packet = json.loads(raw)
+                    if packet.get('op') != 'publish':
+                        continue
+                    if packet['topic'].endswith('/info'):
+                        with self.lock:
+                            self.info = packet['msg']
+                        continue
+                    value = self.convert(packet['msg'])
+                    with self.lock:
+                        # Do not refresh a cached source frame's receipt age.
+                        old_stamp = (self.latest or {}).get('timing', {}).get('source_stamp_ns')
+                        stamp = value.get('timing', {}).get('source_stamp_ns')
+                        if stamp is not None and old_stamp is not None and stamp <= old_stamp:
+                            continue
+                        self.latest = value
+                        self.received = time.monotonic()
+                        self.error = ''
+            except Exception as exc:
+                with self.lock:
+                    self.error = type(exc).__name__
+            finally:
+                if ws is not None:
+                    ws.close()
+                with self.lock:
+                    self.ws = None
+                    self.latest = None
+                    self.received = None
+            self.stop_event.wait(1)
+
+    def snapshot(self):
+        with self.lock:
+            if self.latest is None or self.received is None:
+                raise RuntimeError('factory_source_loading: '+self.error)
+            if time.monotonic()-self.received > self.max_age:
+                raise RuntimeError('factory_source_stale')
+            return {**self.latest, 'camera_info_raw': self.info,
+                    'transport':{'source':'factory_rosbridge','subscription_throttle_ms':self.throttle_ms,
+                                 'wire_encoding':'binary' if 'data_bytes' in self.latest else 'json',
+                                 'receive_age_s':time.monotonic()-self.received,
+                                 'raw_queue_length':1}}
+
+    def close(self):
+        self.stop_event.set()
+        with self.lock:
+            ws = self.ws
+        if ws is not None:
+            ws.close()
+        if self.thread is not None:
+            self.thread.join(timeout=3)
+
+
+def joint_sample(message):
+    names, positions = message.get('name'), message.get('position')
+    if (not isinstance(names, list) or not isinstance(positions, list) or not names or
+            len(names) != len(positions) or len(names) > 200 or len(set(names)) != len(names)):
+        raise ValueError('factory_joint_shape_invalid')
+    states = []
+    for index, (name, position) in enumerate(zip(names, positions)):
+        if not isinstance(name, str) or not isinstance(position, (int, float)) or not math.isfinite(position):
+            raise ValueError('factory_joint_value_invalid')
+        item = {'joint_id': name, 'position': position}
+        for field in ('velocity', 'effort'):
+            values = message.get(field) or []
+            if index < len(values) and isinstance(values[index], (float, int)) and math.isfinite(values[index]):
+                item[field] = values[index]
+        states.append(item)
+    return {'states': states, 'coverage': names, 'all_joints': False,
+            'source': '/mc/joint_states', 'header': message.get('header'), 'timing': source_timing(message)}
+
+
+class FactorySensors:
+    def __init__(self, url='ws://192.168.1.112:9090'):
+        self.url, self.lock, self.readers = url, threading.RLock(), {}
+
+    def start(self, camera_id=None, stream='color'):
+        key = (camera_id, stream) if camera_id else ('joints', '')
+        with self.lock:
+            if key not in self.readers:
+                if camera_id:
+                    name = CAMERAS[camera_id]
+                    base = f'/sensor/camera/{name}/{stream}'
+                    reader = Subscription(self.url, [(base+'/raw', 'shm_msgs/Image512k'),
+                                                       (base+'/info', 'sensor_msgs/CameraInfo')],
+                                          lambda msg: image_frame(msg, stream), throttle_ms=167)
+                else:
+                    reader = Subscription(self.url, [('/mc/joint_states', 'sensor_msgs/JointState')], joint_sample, throttle_ms=33)
+                self.readers[key] = reader.start()
+        return {'streams': [stream], 'read_only': True}
+
+    def read(self, camera_id=None, stream='color'):
+        key = (camera_id, stream) if camera_id else ('joints', '')
+        with self.lock:
+            reader = self.readers.get(key)
+        if reader is None:
+            raise RuntimeError('factory_subscription_not_started')
+        return reader.snapshot()
+
+    def stop(self, camera_id=None, stream='color'):
+        key = (camera_id, stream) if camera_id else ('joints', '')
+        with self.lock:
+            reader = self.readers.pop(key, None)
+        if reader:
+            reader.close()
+        return {'state': 'idle', 'read_only': True}
+
+    def close(self):
+        with self.lock:
+            readers, self.readers = list(self.readers.values()), {}
+        for reader in readers:
+            reader.close()

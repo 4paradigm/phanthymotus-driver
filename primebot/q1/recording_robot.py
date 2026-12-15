@@ -4,7 +4,7 @@ import multiprocessing
 import os
 import time
 from collections import Counter
-from pathlib import Path, PurePosixPath
+from pathlib import PurePosixPath
 from threading import Event, Lock
 
 
@@ -84,8 +84,7 @@ def _guard(info, native, orientations, now):
 
 
 class _Vendor:
-    def __init__(self, domain):
-        from ament_index_python.packages import get_package_share_directory
+    def __init__(self, node):
         import rclpy
         from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy
         from aimdk_msgs.msg import McCommonState
@@ -93,12 +92,8 @@ class _Vendor:
         from nav_msgs.msg import Odometry
         from sensor_msgs.msg import Imu
 
-        profile = Path(get_package_share_directory("aimdk_msgs")) / "config/fastdds_profiles.xml"
-        for var in ("FASTRTPS_DEFAULT_PROFILES_FILE", "FASTDDS_DEFAULT_PROFILES_FILE"):
-            os.environ[var] = os.environ.get("Q1_FASTDDS_PROFILE", str(profile))
         self.ros = rclpy
-        rclpy.init(domain_id=domain)
-        self.node = rclpy.create_node(f"q1_action_recording_{os.getpid()}", start_parameter_services=False)
+        self.node = node
         self.clients = {srv.__name__: self.node.create_client(srv, SERVICE_PREFIX + srv.__name__)
                         for srv in (GetCustomMotionList, GetMcAction, PlayCustomMotion, RecordMotion)}
         self.native = None
@@ -199,38 +194,34 @@ class _Vendor:
         req.header.header.stamp = self.node.get_clock().now().to_msg()
         return _result(self._rpc(name, req, deadline).header)
 
-    def close(self):
-        self.node.destroy_node()
-        self.ros.try_shutdown()
-
 
 def _worker(domain, channel):
     from common import logsafe
     logsafe.install(check_fd=False)
-    vendor = None
     try:
-        vendor = _Vendor(domain)
-        while vendor.ros.ok():
-            if not channel.poll():
-                vendor.ros.spin_once(vendor.node, timeout_sec=0.05)
-                continue
-            packet = channel.recv()
-            if packet is None:
-                return
-            try:
-                result = vendor.execute(*packet, channel)
-            except Exception as exc:
-                channel.send(("error", str(exc)))
-            else:
-                channel.send(("result", result))
+        from sdk_network import vendor_node
+
+        with vendor_node(f"q1_action_recording_{os.getpid()}", domain) as node:
+            vendor = _Vendor(node)
+            while vendor.ros.ok():
+                if not channel.poll():
+                    vendor.ros.spin_once(node, timeout_sec=0.05)
+                    continue
+                packet = channel.recv()
+                if packet is None:
+                    return
+                try:
+                    result = vendor.execute(*packet, channel)
+                except Exception as exc:
+                    channel.send(("error", str(exc)))
+                else:
+                    channel.send(("result", result))
     except (EOFError, BrokenPipeError):
         pass
     except Exception as exc:
         channel.send(("error", str(exc)))
     finally:
         channel.close()
-        if vendor is not None:
-            vendor.close()
 
 
 class RecordingRobot:
