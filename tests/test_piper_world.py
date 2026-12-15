@@ -11,9 +11,9 @@ import numpy as np
 import pytest
 import yaml
 
-from agilex.piper.world import WorldCard, geo
-from agilex.piper.world.session import Session
-from agilex.piper.world.streams import stationary
+from agilex.piper.dual.world import WorldCard, geo
+from agilex.piper.dual.world.session import Session
+from agilex.piper.dual.world.streams import stationary
 from common.vendor_runtime import DriverBundle
 
 ROOT = Path(__file__).resolve().parents[1] / "agilex/piper"
@@ -27,7 +27,7 @@ FRONT = geo.from_pose([0, 170, 610, 180, 0, 0])
 
 
 def config(tmp_path):
-    cfg = yaml.safe_load((ROOT / "world/config.yaml").read_text())
+    cfg = yaml.safe_load((ROOT / "dual/config.yaml").read_text())
     cfg["data_dir"] = str(tmp_path)
     return cfg
 
@@ -175,7 +175,7 @@ def test_shared_urdf_and_numeric_monitor(tmp_path):
                 }
             ),
         )
-    with patch("agilex.piper.world.time.time", return_value=12.1):
+    with patch("agilex.piper.dual.world.time.time", return_value=12.1):
         skeleton, values = card.frame()
         assert len(skeleton["joints"]) == 12
         assert {j["name"] for j in skeleton["joints"]} == {
@@ -194,7 +194,7 @@ def test_capture_continues_without_a_browser(tmp_path):
     card.dispatch("collect_lens", {"view": "front"})
     jpg = cv2.imencode(".jpg", board())[1].tobytes()
     for t in [12, 12.4]:
-        with patch("agilex.piper.world.time.time", return_value=t):
+        with patch("agilex.piper.dual.world.time.time", return_value=t):
             card.streams.images["front"] = (t, jpg)
             card.capture()
     assert card.frame()[1]["进度"] == "1 / 12"
@@ -231,7 +231,7 @@ def test_commit_reload_transform_and_expiry(tmp_path):
         "joints": [{"name": f"joint{i}", "q": 0.1 * i} for i in range(6, 0, -1)],
     }
     restored.streams.receive("left", json.dumps(msg))
-    with patch("agilex.piper.world.time.time", return_value=12.1):
+    with patch("agilex.piper.dual.world.time.time", return_value=12.1):
         arm = restored.dispatch("info", {})["arms"]["left"]
         np.testing.assert_allclose(
             arm["link6_mm_deg"], geo.pose(LEFT @ geo.chain(np.arange(1, 7) * 0.1)[-1]), atol=1e-5

@@ -1,13 +1,13 @@
 services:
-  piper-world:
-    image: ${PIPER_WORLD_IMAGE:?Set PIPER_WORLD_IMAGE to the PiPER image}
-    container_name: embodied-piper-world
-    command: ["/bin/bash", "-c", "source /opt/ros/humble/setup.bash && exec python3 -m agilex.piper.world"]
+  piper-dual-system:
+    image: ${PIPER_DUAL_IMAGE:?Set PIPER_DUAL_IMAGE to the PiPER image}
+    container_name: embodied-piper-dual-system
+    command: ["/bin/bash", "-c", "source /opt/ros/humble/setup.bash && exec python3 -m agilex.piper.dual"]
     network_mode: host
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     volumes:
-      - /opt/phanthy-motus/data/piper_world:/opt/phanthy-motus/data/piper_world
+      - /opt/phanthy-motus/data/piper_dual:/opt/phanthy-motus/data/piper_dual
       - /opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro
     environment:
       ROS_DOMAIN_ID: "42"

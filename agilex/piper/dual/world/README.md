@@ -6,28 +6,29 @@ and three color images on the Core DDS domain. It sends no robot commands.
 
 ## Run alongside the two arms and fixed camera
 
-Check [config.yaml](config.yaml) against the workstation. Bind the left wrist
+Check [dual/config.yaml](../config.yaml) against the workstation. Bind the left wrist
 and left Joints by physical side as viewed by the operator, likewise the
 right pair. The fixed camera must see the board throughout both arm captures.
 The three streams must share the host clock with the joint publishers.
 
 Use the PiPER image and the site's existing DDS profile. From the Driver
-repository root, with `PIPER_WORLD_IMAGE` set to the full PiPER image reference, run
+repository root, with `PIPER_DUAL_IMAGE` set to the full PiPER image reference, run
 
 ```sh
-docker compose -p piper-world -f agilex/piper/deploy/world.compose.yml up -d
+docker compose -p piper-dual-system -f agilex/piper/deploy/dual-system.compose.yml up -d
 ```
 
-The separate module `python3 -m agilex.piper.world` registers on localhost
-port 15752. It needs no camera or CAN device mounts. For a different topic
+The module `python3 -m agilex.piper.dual` registers **PiPER Dual-Arm System** as
+`agilex-piper-dual-system-driver` on localhost port 15752. It needs no camera or CAN device mounts. For a different topic
 layout, mount the edited configuration at
-`/work/agilex/piper/world/config.yaml`. The normal single-arm entry point
+`/work/agilex/piper/dual/config.yaml` or set `CONFIG_PATH` to the absolute
+in-container path of a mounted replacement. The normal single-arm entry point
 stays unchanged. Remove just this service with the same Compose command
 ending in `down`. The saved calibration stays in the host data directory.
 
 ## Canvas and monitor
 
-Add **双臂世界标定** once. Before starting the project, open its settings
+Add **双臂世界标定** once from **PiPER Dual-Arm System**. Before starting the project, open its settings
 gear and scan **手机标定板**. The QR opens the public
 [OpenCV pattern](https://cdn.jsdelivr.net/gh/opencv/opencv@4.11.0/doc/pattern.png)
 over the phone's internet connection. Show the entire checkerboard and

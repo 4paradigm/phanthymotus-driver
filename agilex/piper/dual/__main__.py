@@ -2,7 +2,7 @@
 
 from common.vendor_runtime import run_driver
 
-from . import WorldCard
+from .world import WorldCard
 
 
 def build_plugins(config, namespace, ros):
@@ -11,5 +11,9 @@ def build_plugins(config, namespace, ros):
 
 if __name__ == "__main__":
     run_driver(
-        __file__, "agilex-piper-world-driver", "agilex-piper-world", build_plugins, listen_host="127.0.0.1"
+        __file__,
+        "agilex-piper-dual-system-driver",
+        "agilex-piper-dual-system",
+        build_plugins,
+        listen_host="127.0.0.1",
     )

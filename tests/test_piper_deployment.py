@@ -1,6 +1,9 @@
 """Offline deployment contracts: no Docker, ROS or robot required."""
 from pathlib import Path
 import json
+import threading
+from http.server import ThreadingHTTPServer
+from urllib.request import Request, urlopen
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -10,7 +13,7 @@ import yaml
 from scripts.check_service_yml import check, env_map
 from agilex.piper.deploy import diagnose
 from agilex.piper.device import build_plugins
-from common.vendor_runtime import DriverBundle
+from common.vendor_runtime import DriverBundle, make_handler
 from test_piper_intent import IntentDriver
 
 
@@ -28,18 +31,44 @@ class PiperDeploymentTests(unittest.TestCase):
         self.assertEqual(self.service.get("network_mode"), "host")
         self.assertNotIn("ports", self.service)
 
-    def test_world_service_dds_and_log_rotation(self):
-        compose = yaml.safe_load((SERVICE.parent / "world.compose.yml").read_text())
-        world = compose["services"]["piper-world"]
-        self.assertEqual(world["network_mode"], "host")
+    def test_dual_system_dds_and_log_rotation(self):
+        compose = yaml.safe_load((SERVICE.parent / "dual-system.compose.yml").read_text())
+        dual = compose["services"]["piper-dual-system"]
+        self.assertIn("python3 -m agilex.piper.dual", dual["command"][-1])
+        self.assertEqual(dual["network_mode"], "host")
         profile = "/opt/phanthy-motus/dds-local.xml"
-        self.assertIn(f"{profile}:{profile}:ro", world["volumes"])
-        self.assertEqual(world["environment"]["FASTRTPS_DEFAULT_PROFILES_FILE"], profile)
-        self.assertEqual(world["environment"]["RMW_IMPLEMENTATION"], "rmw_fastrtps_cpp")
-        self.assertEqual(world["environment"]["ROS_DOMAIN_ID"], "42")
-        self.assertEqual(world["logging"], {
+        self.assertIn(f"{profile}:{profile}:ro", dual["volumes"])
+        self.assertEqual(dual["environment"]["FASTRTPS_DEFAULT_PROFILES_FILE"], profile)
+        self.assertEqual(dual["environment"]["RMW_IMPLEMENTATION"], "rmw_fastrtps_cpp")
+        self.assertEqual(dual["environment"]["ROS_DOMAIN_ID"], "42")
+        self.assertEqual(dual["logging"], {
             "driver": "local", "options": {"max-size": "10m", "max-file": "3"},
         })
+
+    def test_dual_system_has_its_own_mcp_catalogue(self):
+        from agilex.piper.dual.__main__ import build_plugins as build_dual
+
+        config = yaml.safe_load((ROOT / "agilex/piper/dual/config.yaml").read_text())
+        self.assertEqual(config["mcp_port"], 15752)
+        self.assertEqual(config["name"], "PiPER Dual-Arm System")
+        with tempfile.TemporaryDirectory() as directory:
+            config["data_dir"] = directory
+            bundle = DriverBundle(build_dual(config, config["ros_namespace"], None))
+            handler = make_handler(lambda: bundle, "agilex-piper-dual-system", "agilex-piper-dual-system-driver")
+            with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
+                thread = threading.Thread(target=server.serve_forever, daemon=True)
+                thread.start()
+                try:
+                    request = Request(f"http://127.0.0.1:{server.server_port}/mcp",
+                                      data=b'{"jsonrpc":"2.0","id":1,"method":"tools/list"}',
+                                      headers={"Content-Type": "application/json"})
+                    with urlopen(request, timeout=3) as response:
+                        tools = json.load(response)["result"]["tools"]
+                finally:
+                    server.shutdown()
+                    thread.join()
+        self.assertEqual({t["name"]: t["type"] for t in tools},
+                         {"piper_world_calibration": "actuator", "model": "resource"})
 
     def test_exact_readonly_dds_profile_is_mounted_and_selected(self):
         profile = "/opt/phanthy-motus/dds-local.xml"
