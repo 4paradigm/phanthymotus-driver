@@ -3159,15 +3159,16 @@ cam_0: {image_width: 126, image_height: 126, cam_model: FishPoly}
         entered, release = threading.Event(), threading.Event()
         workers = []
 
-        run = camera.Fusion.run
+        run = camera.FusionProcess.run
 
         def block(model, xyz, image_data):
+            result = run(model, xyz, image_data)
             workers.append(threading.current_thread())
             entered.set()
             release.wait(2)
-            return run(model, xyz, image_data)
+            return result
 
-        with mock.patch.object(camera.Fusion, "run", block), \
+        with mock.patch.object(camera.FusionProcess, "run", block), \
              mock.patch.object(camera, "PointField", type("Field", (), {"FLOAT32": 7, "UINT32": 6})), \
              mock.patch.object(plugin, "_publish", wraps=plugin._publish) as publish:
             plugin._subscription.callback(cloud)
@@ -3183,6 +3184,51 @@ cam_0: {image_width: 126, image_height: 126, cam_model: FishPoly}
             self.assertEqual([], plugin._native_color_cloud_pub.messages)
             self.assertEqual([], plugin._color_cloud_pub.messages)
             self.assertIsNone(plugin.dispatch("status", {})["fusion_error"])
+
+    def test_fusion_child_reuse_and_recovery(self):
+        from camera_pointcloud_fusion import Fusion, FusionProcess, image_data, xyz_data
+
+        plugin, cloud, image = self._fusion_fixture()
+        child = FusionProcess(plugin._calibration, 3)
+        self.addCleanup(child.close)
+        xyz, bgr = xyz_data(cloud), image_data(image)
+        expected = Fusion(plugin._calibration.read_text(), 63, 63).run(xyz, bgr)
+        result, elapsed = child.run(xyz, bgr)
+        self.assertEqual(expected.tobytes(), result.tobytes())
+        self.assertGreaterEqual(elapsed, 0)
+        first = child.process
+        self.assertNotEqual(os.getpid(), first.pid)
+        child.run(xyz, bgr)
+        self.assertIs(first, child.process)
+        first.kill()
+        first.wait(timeout=2)
+        with self.assertRaises((OSError, EOFError)):
+            child.run(xyz, bgr)
+        self.assertIsNone(child.process)
+        child.retry_after = 0
+        self.assertEqual(expected.tobytes(), child.run(xyz, bgr)[0].tobytes())
+        second = child.process
+        child.close()
+        self.assertIsNotNone(second.poll())
+
+    def test_fusion_stop_reaps_active_child(self):
+        import camera_pointcloud as camera
+
+        plugin, cloud, image = self._fusion_fixture()
+        child = plugin._child
+        with mock.patch.object(camera, "PointField", type("Field", (), {"FLOAT32": 7, "UINT32": 6})):
+            plugin._subscription.callback(cloud)
+            plugin._image_subscription.callback(image)
+            deadline = time.monotonic() + 4
+            while not plugin._frames and time.monotonic() < deadline:
+                time.sleep(0.01)
+        stats = plugin.dispatch("status", {})["performance"]
+        self.assertIsNotNone(stats["compute_ms"])
+        self.assertGreaterEqual(stats["ipc_ms"], 0)
+        process = child.process
+        plugin.stop()
+        self.assertTrue(child.cancelled)
+        self.assertEqual(0, process.wait(timeout=2))
 
     def test_fusion_missing_calibration_reports_error_without_fallback(self):
         plugin, cloud, image = self._fusion_fixture()

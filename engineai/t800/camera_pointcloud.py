@@ -15,7 +15,7 @@ from sensor_msgs.msg import Image
 from sensor_msgs.msg import PointCloud2, PointField
 from std_msgs.msg import UInt8MultiArray
 
-from camera_pointcloud_fusion import Fusion, image_data, xyz_data
+from camera_pointcloud_fusion import FusionProcess, image_data, xyz_data
 from control import sensor_tool
 
 
@@ -40,6 +40,7 @@ class CameraPointCloudPlugin:
             self._interval = int(opts.get("sampling_interval", 3))
             self._tolerance_ns = int(float(opts.get("sync_tolerance_ms", 40)) * 1e6)
             self._images = deque(maxlen=10)
+            self._child = None
             self._clouds = deque(maxlen=5)
             self._pending = self._image_subscription = None
             self._reset_metrics()
@@ -105,7 +106,8 @@ class CameraPointCloudPlugin:
                         ("cloud", "image", "paired", "fused", "output")}
         self._drops = dict(invalid_stamp=0, cloud_overflow=0, sync_miss=0,
                            pending_replaced=0, worker_error=0)
-        self._timings = {"fusion_ms": None, "publish_ms": None}
+        self._timings = {"fusion_ms": None, "compute_ms": None, "ipc_ms": None,
+                         "input_ms": None, "publish_ms": None}
 
     def _metrics(self):
         # Called under _lock. Use wall time so rates fall to zero on a stall.
@@ -140,7 +142,8 @@ class CameraPointCloudPlugin:
         self._running = True
         self._fusion_error = None
         self._delta_ms = None
-        threading.Thread(target=self._worker, args=(generation,), daemon=True,
+        self._child = FusionProcess(self._calibration, self._interval)
+        threading.Thread(target=self._worker, args=(generation, self._child), daemon=True,
                          name="t800-camera-fusion").start()
 
     def _enqueue(self, msg, image, generation):
@@ -181,8 +184,13 @@ class CameraPointCloudPlugin:
                 self._pending = (cloud, frame, (it - ts) / 1e6)
                 self._ready.notify_all()
 
-    def _worker(self, generation):
-        model = None
+    def _worker(self, generation, child):
+        try:
+            self._process_pairs(generation, child)
+        finally:
+            child.close()
+
+    def _process_pairs(self, generation, child):
         while True:
             with self._ready:
                 self._ready.wait_for(lambda: not self._running or
@@ -192,16 +200,20 @@ class CameraPointCloudPlugin:
                 cloud, image, delta = self._pending
                 self._pending = None
             try:
-                if model is None or model.size != (image.width, image.height):
-                    model = Fusion(self._calibration.read_text(), image.width, image.height,
-                                   self._interval)
                 started = time.monotonic()
-                points = model.run(xyz_data(cloud), image_data(image))
+                xyz, bgr = xyz_data(cloud), image_data(image)
+                prepared = time.monotonic()
+                points, compute_ms = child.run(xyz, bgr)
                 finished = time.monotonic()
                 with self._lock:
                     if self._running and generation == self._generation:
                         self._events["fused"].append(finished)
-                        self._timings["fusion_ms"] = round((finished - started) * 1000, 2)
+                        self._timings.update(
+                            fusion_ms=round((finished - started) * 1000, 2),
+                            input_ms=round((prepared - started) * 1000, 2),
+                            compute_ms=round(compute_ms, 2),
+                            ipc_ms=round(max(0, (finished - prepared) * 1000 - compute_ms), 2),
+                        )
                 msg = self._native_message(cloud.header, points)
                 self._publish(msg, generation, delta)
             except Exception as exc:
@@ -236,6 +248,9 @@ class CameraPointCloudPlugin:
             self._running = False
             self._updated = None
             if self._mode == "fusion":
+                if self._child is not None:
+                    self._child.cancel()
+                    self._child = None
                 self._images.clear()
                 self._clouds.clear()
                 self._pending = None

@@ -194,6 +194,10 @@ Sobel 边缘抑制和最近邻上采样均由众擎节点完成。使用 `depth`
 `cloud/slam` 是重力对齐的 odom 标准坐标系，适合作为监控页默认源；仍可用
 **新版默认模式 fusion** 直接订阅 `topics.vision_cloud_raw` 与 `topics.vision_camera_raw`，按时间戳选取最近图像（默认容差 40 ms），使用与图像尺寸匹配的 FishPoly 标定和 Tcl_0 外参生成 XYZRGB。每隔 3 个像素采样，保留 raw 的时间戳和坐标系。原生输出是融合结果，不能与厂家 depth_cloud 逐字节比较。画布仍只显示 XYZ 高度色。status 增加 mode、image_topic、sync_delta_ms 和 fusion_error。支持 RGB8、BGR8、RGBA8、BGRA8。
 
+融合模式在首对数据到达时启动容器内的独立 Python 子进程，不需要额外服务。父进程保留 ROS 订阅、时间配对和发布，子进程复用标定与投影表。一次仅处理一对输入，忙时仅保留最新待处理帧。停止时中断通信并回收子进程。子进程意外退出后，后续帧会在约一秒退避后触发重建。
+
+`status.performance` 中各频率取最近 5 秒，耗时为最近一次成功样本。`fusion_ms` 包含输入解析 `input_ms`、子进程计算 `compute_ms` 和其余往返开销 `ipc_ms`（含调度、拷贝及首次启动）。`publish_ms` 单独统计两路发布调用，`drops.pending_replaced` 统计本轮被替换的待处理帧数。
+
 部署时请先确认宿主机 `/home/ubuntu/odin-depth-ws/calib.yaml` 存在，或通过 `T800_ODIN_CALIB_FILE` 指向本机标定文件。容器只读挂载至 `/etc/odin2/calib.yaml`。标定异常时检查 fusion_error，不会自动混用两种来源。
 
 **厂家透传模式 passthrough** 保留以下原有行为。设置 `T800_CAMERA_POINTCLOUD_MODE=passthrough` 或将 `plugins.camera_pointcloud.mode` 设为 `passthrough` 后重新部署。旧配置未指定模式时沿用透传。

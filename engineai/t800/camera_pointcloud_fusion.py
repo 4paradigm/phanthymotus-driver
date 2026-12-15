@@ -1,5 +1,13 @@
 """Odin2 FishPoly projection and RGB lookup, independent of the vendor depth node."""
 
+import os
+import socket
+import struct
+import subprocess
+import sys
+import time
+from pathlib import Path
+
 import numpy as np
 import yaml
 
@@ -136,3 +144,125 @@ def image_data(msg):
     image = np.ndarray((msg.height, msg.width, 3), "u1", buffer=msg.data,
                        strides=(msg.step, channels, 1))
     return image[:, :, ::-1] if encoding.startswith("r") else image
+
+
+# Private socket pair, one request in flight. Only numeric arrays cross the
+# process boundary. The parent retains the ROS header and generation token.
+_REQUEST = struct.Struct("<III")  # rows, columns, XYZ count
+_REPLY = struct.Struct("<id")  # point count (negative error byte length), compute ms
+
+
+def _read(sock, size):
+    data = bytearray(size)
+    remaining = memoryview(data)
+    while remaining:
+        n = sock.recv_into(remaining)
+        if not n:
+            raise EOFError("Fusion peer disconnected")
+        remaining = remaining[n:]
+    return data
+
+
+def _serve(sock, calibration_path, interval):
+    model = None
+    while True:
+        height, width, count = _REQUEST.unpack(_read(sock, _REQUEST.size))
+        xyz = np.frombuffer(_read(sock, count * 12), "<f4").reshape(count, 3)
+        bgr = np.frombuffer(_read(sock, height * width * 3), "u1").reshape(height, width, 3)
+        try:
+            started = time.monotonic()
+            if model is None or model.size != (width, height):
+                model = Fusion(calibration_path.read_text(), width, height, interval)
+            points = model.run(xyz, bgr)
+            elapsed = (time.monotonic() - started) * 1000
+        except Exception as exc:
+            error = (str(exc) or type(exc).__name__).encode()[:4096]
+            sock.sendall(_REPLY.pack(-len(error), 0) + error)
+            continue
+        sock.sendall(_REPLY.pack(len(points), elapsed))
+        sock.sendall(points)
+
+
+class FusionProcess:
+    """One persistent, ROS-free interpreter per active fusion generation."""
+
+    def __init__(self, calibration_path, interval):
+        self.path = calibration_path
+        self.interval = interval
+        self.process = self.sock = None
+        self.retry_after = 0.0
+        self.cancelled = False
+
+    def cancel(self):
+        # stop() may interrupt a blocked send/receive. Only the worker closes
+        # descriptors and reaps the child, avoiding cross-thread fd reuse.
+        self.cancelled = True
+        sock = self.sock
+        if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+    def _launch(self):
+        if time.monotonic() < self.retry_after:
+            raise RuntimeError("Fusion child restart pending")
+        parent, child = socket.socketpair()
+        with child:
+            try:
+                parent.settimeout(5)
+                self.process = subprocess.Popen(
+                    [sys.executable, "-B", __file__, str(child.fileno()), str(self.path),
+                     str(self.interval)], pass_fds=(child.fileno(),), stdin=subprocess.DEVNULL,
+                    env=dict(os.environ, OPENBLAS_NUM_THREADS="1", OMP_NUM_THREADS="1"),
+                )
+            except Exception:
+                parent.close()
+                raise
+        self.sock = parent
+
+    def run(self, xyz, bgr):
+        xyz = np.ascontiguousarray(xyz, dtype="<f4")
+        bgr = np.ascontiguousarray(bgr, dtype="u1")
+        height, width, channels = bgr.shape
+        if channels != 3 or xyz.shape != (len(xyz), 3) or not len(xyz):
+            raise ValueError("Expected XYZ and BGR triplets")
+        try:
+            if self.cancelled:
+                raise InterruptedError("Fusion stopped")
+            if self.process is None:
+                self._launch()
+            if self.cancelled:
+                raise InterruptedError("Fusion stopped")
+            self.sock.sendall(_REQUEST.pack(height, width, len(xyz)))
+            self.sock.sendall(xyz)
+            self.sock.sendall(bgr)
+            count, compute_ms = _REPLY.unpack(_read(self.sock, _REPLY.size))
+            if count < 0:
+                raise ValueError(_read(self.sock, -count).decode(errors="replace"))
+            payload = _read(self.sock, count * 16)
+            return np.frombuffer(payload, "<f4").reshape(count, 4), compute_ms
+        except (OSError, EOFError):
+            self.close()
+            self.retry_after = time.monotonic() + 1
+            raise
+
+    def close(self):
+        if self.sock is not None:
+            self.sock.close()
+            self.sock = None
+        if self.process is not None:
+            try:
+                self.process.wait(timeout=0.3)
+            except subprocess.TimeoutExpired:
+                self.process.kill()
+                self.process.wait()
+            self.process = None
+
+
+if __name__ == "__main__":
+    with socket.socket(fileno=int(sys.argv[1])) as channel:
+        try:
+            _serve(channel, Path(sys.argv[2]), int(sys.argv[3]))
+        except (EOFError, BrokenPipeError, ConnectionResetError):
+            pass
