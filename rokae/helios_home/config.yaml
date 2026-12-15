@@ -35,11 +35,12 @@ vslot_slow_when_remaining_m: 0.2  # 剩余距离小于此值时切慢速
 dock_vision_enabled: true     # 是否启动感知进程（写 /tmp/helios-dock-vision.json）
 vslot_align: true             # 验证版：启用后深度相机闭环纠偏（保守增益，验证符号）
 vslot_align_from_m: 0.35      # 剩余距离小于此值才开始纠偏（米）
-vslot_y_ref: -0.071           # 对准基准：车尾近处点云 y 中位数（米，实测）
-vslot_angle_ref: 90.2         # 对准基准：点云主轴角（度，实测）
+# V型块双线拟合基准（RANSAC+正交最小二乘, 12帧实测中位; 详见 dock_vision.py）
+vslot_y_ref: -0.046           # 对准基准：V槽顶点横向 apex_y（米，实测）
+vslot_angle_ref: 92.8         # 对准基准：角平分线角 bis（度，实测）
 vslot_k_lat: 0.8              # 横向纠偏增益（保守，真机验证后可调）
-vslot_k_ang: 0.01             # 角度纠偏增益（度→rad/s，保守）
-vslot_max_yaw_rate_rps: 0.25  # 纠偏角速度上限（rad/s，安全限幅）
+vslot_k_ang: 0.02             # 角度纠偏增益（度→rad/s，保守）
+vslot_max_yaw_rate_rps: 0.20  # 纠偏角速度上限（rad/s，安全限幅）
 undock_distance_m: 0.4
 undock_angle_deg: 180
 ros_namespace: rokae_helios

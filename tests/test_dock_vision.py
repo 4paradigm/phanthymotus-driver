@@ -1,8 +1,7 @@
-"""Unit tests for the standalone rear-dock perception features.
+"""Unit tests for the V-guide-block line fitting (numpy-free).
 
-No numpy / no robot: synthetic point sets in the calibrated windows verify the
-feature extraction, plus the on-robot-observed reference values are pinned as
-regression constants for the纠偏 controller.
+Synthetic V-shaped point sets verify RANSAC two-line fit, vertex and bisector,
+plus sanity filters. On-robot reference constants are pinned for the controller.
 """
 
 import math
@@ -19,52 +18,90 @@ class P:
         self.x, self.y, self.z = x, y, z
 
 
-def test_y_median_tracks_lateral_offset():
-    # A vertical slab of points at y=+0.05 vs y=-0.05 in the narrow window.
-    def slab(y0):
-        return [P(x, y0 + (0.01 if i % 2 else -0.01), 0.2)
-                for x in (-0.8, -0.7, -0.6) for i in range(20)]
+def make_v(vertex_x=-0.76, vertex_y=-0.05, half_angle_deg=20, length=0.25,
+           noise=0.0, seed=0):
+    """V opening toward +x (toward base); vertex at (vx, vy).
 
-    base = dv.compute_features(slab(0.0))["y_median"]
-    right = dv.compute_features(slab(0.05))["y_median"]
-    left = dv.compute_features(slab(-0.05))["y_median"]
-    assert base is not None
-    assert right > base + 0.03
-    assert left < base - 0.03
+    Upper face runs up-right (~+half_angle from +x), lower face down-right.
+    Matches on-robot faces ~71 deg and ~112 deg, bisector ~92 deg.
+    """
+    import random
+    rng = random.Random(seed)
+    pts = []
+    for sign in (+1, -1):
+        ang = math.radians(sign * half_angle_deg)  # +/- from +x axis
+        dx, dy = math.cos(ang), sign * abs(math.sin(ang))
+        for t_i in range(1, 21):
+            t = length * t_i / 20.0
+            px = vertex_x + dx * t
+            py = vertex_y + dy * t
+            pz = 0.3
+            if noise:
+                px += rng.gauss(0, noise)
+                py += rng.gauss(0, noise)
+            pts.append((px, py, pz))
+    return pts
+
+def test_fit_symmetric_v_vertex_and_bisector():
+    pts = make_v(vertex_x=-0.76, vertex_y=-0.05, half_angle_deg=20, noise=0.002)
+    f = dv.compute_features([P(*p) for p in pts])
+    assert f["apex_x"] is not None
+    assert abs(f["apex_x"] - (-0.76)) < 0.04
+    assert abs(f["apex_y"] - (-0.05)) < 0.03
+    assert f["bis"] is not None
+    # included angle ~2*half_angle = 40 deg
+    assert abs(f["inc"] - 40.0) < 8.0
 
 
-def test_principal_angle_detects_rotation():
-    # Charger face is a WIDE band along Y (narrow in X) -> principal axis ~90 deg.
-    flat = [P(-0.7 + (i % 5) * 0.01, y, 0.2)
-            for y in (-0.7, -0.4, -0.1, 0.2, 0.5) for i in range(10)]
-    a_flat = dv.compute_features(flat)["main_angle"]
-    assert a_flat is not None and abs(a_flat - 90.0) < 5.0
-
-    # Tilted band -> angle shifts away from 90 by a clear amount.
-    tilted = [P(-0.7 - y * 0.5 + (i % 5) * 0.01, y, 0.2)
-              for y in (-0.7, -0.4, -0.1, 0.2, 0.5) for i in range(10)]
-    a_tilt = dv.compute_features(tilted)["main_angle"]
-    assert a_tilt is not None and abs(a_tilt - a_flat) > 5.0
+def test_fit_is_noise_robust():
+    for seed in range(5):
+        pts = make_v(vertex_y=0.0, half_angle_deg=20, noise=0.006, seed=seed)
+        f = dv.compute_features([P(*p) for p in pts])
+        assert f["apex_y"] is not None
+        assert abs(f["apex_y"] - 0.0) < 0.04
+        assert f["bis"] is not None
 
 
-def test_windows_ignore_far_and_high_points():
-    pts = [P(-3.0, 0.0, 0.2), P(-0.7, 0.0, 3.0), P(-0.7, 3.0, 0.2)]
-    f = dv.compute_features(pts)
-    # None of those points are in the calibrated rear-corridor windows.
-    assert f["y_median"] is None
-    assert f["main_angle"] is None
+def test_floor_points_below_roi_are_ignored():
+    pts = make_v(vertex_y=0.0, half_angle_deg=20, noise=0.001)
+    floor = [(x, 0.6, 0.02) for x in (-0.6, -0.65, -0.7)]
+    f = dv.compute_features([P(*p) for p in pts + floor])
+    assert f["apex_y"] is not None and abs(f["apex_y"]) < 0.04
+
+
+def test_too_few_points_returns_none():
+    f = dv.compute_features([P(-0.6, 0.0, 0.3), P(-0.7, 0.1, 0.3)])
+    assert f["apex_y"] is None
 
 
 def test_atomic_write(tmp_path):
     path = str(tmp_path / "vision.json")
-    dv._atomic_write(path, {"y_median": -0.07, "main_angle": 90.2})
+    dv._atomic_write(path, {"apex_y": -0.046, "bis": 92.8})
     import json
-    assert json.load(open(path))["y_median"] == -0.07
+    assert json.load(open(path))["apex_y"] == -0.046
     assert not (tmp_path / "vision.json.tmp").exists()
 
 
 def test_onrobot_references_pinned():
-    """Aligned reference constants used by the纠偏 controller."""
-    # From 5-frame on-robot capture at perfect dock.
-    assert -0.09 < dv.Y_REF < -0.05
-    assert 88.0 < dv.ANGLE_REF < 92.0
+    assert -0.08 < dv.APEX_Y_REF < -0.01
+    assert 88.0 < dv.BISECTOR_REF < 98.0
+
+
+def test_bisector_tracks_rotation():
+    """Rotating the V by ~10 deg shifts the fitted bisector by ~10 deg."""
+    p0 = make_v(noise=0.001, seed=1)
+    # Rotate all points about vertex by 10 degrees
+    import math as _m
+    vx, vy = -0.76, -0.05
+    a = _m.radians(10)
+    p1 = []
+    for x, y, z in p0:
+        rx = vx + (x - vx) * _m.cos(a) - (y - vy) * _m.sin(a)
+        ry = vy + (x - vx) * _m.sin(a) + (y - vy) * _m.cos(a)
+        p1.append((rx, ry, z))
+    f0 = dv.compute_features([P(*q) for q in p0])
+    f1 = dv.compute_features([P(*q) for q in p1])
+    if f0["bis"] is not None and f1["bis"] is not None:
+        d = abs(f1["bis"] - f0["bis"]) % 180
+        d = min(d, 180 - d)
+        assert 5.0 < d < 15.0

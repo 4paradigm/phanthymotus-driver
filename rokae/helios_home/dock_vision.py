@@ -5,20 +5,24 @@ in its OWN process, so the high-rate C++ callback never competes for the GIL
 with the main worker's RPC/socket threads (that contention made every snapshot
 time out when the subscription lived in the worker).
 
-It computes two cheap, on-robot-validated features of the charger/V-block and
-writes them atomically to a JSON file that the worker reads on demand:
+It fits the charger's V-shaped guide block from the point cloud following the
+literature method (Zhu 2021 IEEE Access: split-merge + least-squares line fit +
+angle bisector; arXiv:2611.24191: RANSAC + orthogonal least squares; patent
+CN115480256A: cluster -> RANSAC two lines -> intersection).  Unlike a global
+PCA axis (which drifts with point distribution and caused violent yaw), the
+two guide faces are fitted separately and their intersection + bisector give a
+geometric, distribution-independent pose reference.
 
-  y_median   - median lateral coordinate of the low rear-corridor points.
-               Aligned reference ~ -0.068 m (sensor mount offset).
-  main_angle - principal axis angle (deg) of those points in the base XY plane.
-               Aligned reference ~ 90.3 deg (charger face parallel to tail).
+Features written atomically to a JSON file for the worker:
 
-Both features were verified frame-stable (<1 cm / <0.5 deg) and responsive:
-moving the post 4 cm left shifted y_median by +4.1 cm; turning the base shifted
-main_angle by +13 deg.
+  apex_x, apex_y - V guide-block vertex in base frame (m).  apex_y tracks
+                   lateral offset; aligned reference ~ -0.046 m.
+  bis            - angle-bisector direction (deg, [0,180)).  aligned ~92.8 deg
+                   (deviation from 90 deg = relative heading error).
+  inc            - included angle of the two faces (deg), sanity check ~40 deg.
 
-Deliberately dependency-light: the SDK python has NO numpy, so everything is
-plain Python over a bounded sample of the frame.
+On-robot 12-frame validation: apex_y jitter <1.6 cm, bis <1.8 deg, fit RMS
+~6 mm.  Deliberately numpy-free: the SDK python has NO numpy.
 """
 
 from __future__ import annotations
@@ -26,78 +30,94 @@ from __future__ import annotations
 import json
 import math
 import os
+import random
 import sys
 import time
 
 
-# Two calibrated windows (metres, base frame). On-robot data showed:
-#   - a NARROW window gives a y-median that tracks LATERAL translation
-#     (post moved 4.2 cm left -> y_median -0.071 -> -0.029), but barely
-#     responds to rotation.
-#   - a WIDE window gives a principal-axis angle that tracks ROTATION
-#     (base turned right -> angle 90.2 -> 102.1 deg), robust to translation.
-# The two features are thus complementary.
-NARROW = (-0.9, -0.5, -0.1, 0.5, 1.6)   # x_lo, x_hi, z_lo, z_hi, |y|_max
-WIDE = (-1.2, -0.5, 0.0, 0.6, 0.8)
+# ROI for the vertical V guide faces (metres, base frame).  z>0.12 excludes the
+# floor / floor guide line that polluted earlier fits; x in rear-near field.
+VX_LO, VX_HI = -0.82, -0.44
+VZ_LO, VZ_HI = 0.12, 0.50
+VY_LO, VY_HI = -0.40, 0.30
 MAX_SAMPLE = 3000  # bound work per frame (plain Python)
+RANSAC_ITERS = 150
+RANSAC_THR = 0.012   # 12 mm inlier threshold
+RANSAC_MIN = 12
 
-# On-robot aligned references.
-Y_REF = -0.071
-ANGLE_REF = 90.2
+# On-robot aligned references (12-frame medians).
+APEX_Y_REF = -0.046
+BISECTOR_REF = 92.8
 
 # Where the worker reads the latest features.
 DEFAULT_STATE_PATH = "/tmp/helios-dock-vision.json"
 
 
-def _median(values):
-    if not values:
+def _eig_main(pts):
+    """Principal direction of a 2D point set via the 2x2 covariance."""
+    n = len(pts)
+    if n < 6:
         return None
-    s = sorted(values)
-    n = len(s)
-    mid = n // 2
-    return float(s[mid] if n % 2 else (s[mid - 1] + s[mid]) / 2.0)
-
-
-def _principal_angle(xy):
-    """Principal-axis angle (deg, [0,180)) of (x,y) points."""
-    n = len(xy)
-    if n < 8:
-        return None
-    mx = sum(a for a, _ in xy) / n
-    my = sum(b for _, b in xy) / n
-    sxx = sum((a - mx) ** 2 for a, _ in xy) / n
-    syy = sum((b - my) ** 2 for _, b in xy) / n
-    sxy = sum((a - mx) * (b - my) for a, b in xy) / n
-    # Eigenvector for the LARGEST eigenvalue of the 2x2 covariance.
+    mx = sum(a for a, b in pts) / n
+    my = sum(b for a, b in pts) / n
+    sxx = sum((a - mx) ** 2 for a, b in pts) / n
+    syy = sum((b - my) ** 2 for a, b in pts) / n
+    sxy = sum((a - mx) * (b - my) for a, b in pts) / n
     tr = sxx + syy
     disc = math.sqrt(max(0.0, (sxx - syy) ** 2 + 4.0 * sxy * sxy))
-    lam_max = 0.5 * (tr + disc)
+    lam = 0.5 * (tr + disc)
     if abs(sxy) > 1e-12:
-        vx, vy = lam_max - syy, sxy
+        dx, dy = lam - syy, sxy
     elif sxx >= syy:
-        vx, vy = 1.0, 0.0
+        dx, dy = 1.0, 0.0
     else:
-        vx, vy = 0.0, 1.0
-    angle = math.degrees(math.atan2(vy, vx)) % 180.0
-    return angle
+        dx, dy = 0.0, 1.0
+    nn = math.hypot(dx, dy)
+    if nn < 1e-12:
+        return None
+    dx, dy = dx / nn, dy / nn
+    nx, ny = -dy, dx
+    rms = math.sqrt(sum(((a - mx) * nx + (b - my) * ny) ** 2
+                        for a, b in pts) / n)
+    return {"c": (mx, my), "d": (dx, dy), "n": (nx, ny),
+            "rms": rms, "cnt": n}
+
+
+def _ransac_line(pts, iters=RANSAC_ITERS, thr=RANSAC_THR, seed=3):
+    """RANSAC + orthogonal least-squares refinement of one guide face."""
+    rng = random.Random(seed)
+    n = len(pts)
+    if n < 8:
+        return None
+    best = None
+    for _ in range(iters):
+        idx = rng.sample(range(n), 8)
+        m = _eig_main([pts[i] for i in idx])
+        if m is None:
+            continue
+        cx, cy = m["c"]
+        nx, ny = m["n"]
+        inliers = [p for p in pts
+                   if abs((p[0] - cx) * nx + (p[1] - cy) * ny) < thr]
+        if len(inliers) < RANSAC_MIN:
+            continue
+        r = _eig_main(inliers)
+        if r is not None and (best is None or r["cnt"] > best["cnt"]):
+            best = r
+    return best
 
 
 def compute_features(points):
-    """Return {'y_median', 'main_angle', 'count'} from a rear point cloud.
+    """Fit the V guide block; return vertex, bisector and included angle.
 
     points: iterable of objects/float-triples with .x/.y/.z (SDK PointXYZ).
-    Uses a bounded stride sample to stay cheap in plain Python.
-
-    y_median  comes from the NARROW window (tracks lateral translation).
-    main_angle comes from the WIDE window (tracks rotation).
     """
-    step = 1
     total = len(points) if hasattr(points, "__len__") else 0
+    step = 1
     if total > MAX_SAMPLE:
         step = total // MAX_SAMPLE + 1
 
-    narrow_ys = []
-    wide_xy = []
+    roi = []
     idx = 0
     for p in points:
         if idx % step:
@@ -111,20 +131,49 @@ def compute_features(points):
                 x, y, z = float(p[0]), float(p[1]), float(p[2])
             except Exception:
                 continue
+        if VX_LO <= x < VX_HI and VZ_LO <= z < VZ_HI and VY_LO < y < VY_HI:
+            roi.append((x, y))
 
-        nx0, nx1, nz0, nz1, ny = NARROW
-        if nx0 <= x < nx1 and nz0 <= z < nz1 and abs(y) <= ny:
-            narrow_ys.append(y)
+    if len(roi) < 40:
+        return {"apex_x": None, "apex_y": None, "bis": None,
+                "inc": None, "count": len(roi)}
 
-        wx0, wx1, wz0, wz1, wy = WIDE
-        if wx0 <= x < wx1 and wz0 <= z < wz1 and abs(y) <= wy:
-            wide_xy.append((x, y))
+    ys = sorted(p[1] for p in roi)
+    ymid = ys[len(ys) // 2]
+    upper = [p for p in roi if p[1] >= ymid]   # +y face
+    lower = [p for p in roi if p[1] < ymid]    # -y face
+    U = _ransac_line(upper)
+    L = _ransac_line(lower)
+    if U is None or L is None:
+        return {"apex_x": None, "apex_y": None, "bis": None,
+                "inc": None, "count": len(roi)}
 
-    return {
-        "y_median": _median(narrow_ys),
-        "main_angle": _principal_angle(wide_xy),
-        "count": len(wide_xy),
-    }
+    ux, uy = U["d"]
+    lx, ly = L["d"]
+    det = ux * (-ly) - (-lx) * uy
+    if abs(det) < 1e-6:
+        return {"apex_x": None, "apex_y": None, "bis": None,
+                "inc": None, "count": len(roi)}
+    cxp, cyp = U["c"]
+    cxl, cyl = L["c"]
+    dx, dy = cxl - cxp, cyl - cyp
+    t = (dx * (-ly) - (-lx) * dy) / det
+    ax, ay = cxp + t * ux, cyp + t * uy
+
+    # Bisector direction: sum of the two unit directions (aligned to same sign).
+    if ux * lx + uy * ly < 0:
+        lx, ly = -lx, -ly
+    bx, by = ux + lx, uy + ly
+    bl = math.hypot(bx, by)
+    bis = math.degrees(math.atan2(by, bx)) % 180.0 if bl > 1e-6 else None
+    aU = math.degrees(math.atan2(uy, ux)) % 180.0
+    aL = math.degrees(math.atan2(ly, lx)) % 180.0
+    inc = abs(aU - aL)
+    inc = min(inc, 180.0 - inc)
+
+    return {"apex_x": round(ax, 4), "apex_y": round(ay, 4),
+            "bis": round(bis, 2) if bis is not None else None,
+            "inc": round(inc, 1), "count": len(roi)}
 
 
 def _atomic_write(path, payload):
@@ -177,8 +226,8 @@ def main():
                                    "ts": time.time()})
         time.sleep(1.0)
 
-    latest = {"y_median": None, "main_angle": None, "count": 0,
-              "ts": 0.0, "frame_ts_ns": None}
+    latest = {"apex_x": None, "apex_y": None, "bis": None, "inc": None,
+              "count": 0, "ts": 0.0, "frame_ts_ns": None}
     stale_after = 0.6
     prev_write = 0.0
 

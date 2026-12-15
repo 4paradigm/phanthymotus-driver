@@ -521,11 +521,10 @@ class Worker:
             return False
 
     def _dock_vision_features(self, max_age_s=0.4):
-        """Read latest rear-dock features from the standalone vision process.
+        """Read latest V-guide fit from the standalone vision process.
 
-        Returns {'y_median', 'main_angle'} (metres / degrees) or None when the
-        data is missing/stale.  The file is written atomically by dock_vision,
-        so a read is always a complete snapshot.
+        Returns {'apex_x', 'apex_y', 'bis', 'inc'} or None if stale/missing.
+        The file is written atomically by dock_vision, so a read is a snapshot.
         """
         path = getattr(self, "vision_state_path", "/tmp/helios-dock-vision.json")
         try:
@@ -538,18 +537,17 @@ class Worker:
         ts = d.get("ts")
         if not _finite(ts) or (time.monotonic() - float(ts)) > max_age_s:
             return None
-        ym = d.get("y_median")
-        ang = d.get("main_angle")
-        if not _finite(ym) or not _finite(ang):
+        ax, ay, bis = d.get("apex_x"), d.get("apex_y"), d.get("bis")
+        if not (_finite(ax) and _finite(ay) and _finite(bis)):
             return None
-        return {"y_median": float(ym), "main_angle": float(ang)}
+        return {"apex_x": float(ax), "apex_y": float(ay), "bis": float(bis)}
 
     async def _vslot_dock(self, job, timeout, max_distance=0.6,
                           fast_speed=0.15, slow_speed=0.05,
                           slow_when_remaining=0.2, tick=0.05,
-                          align=False, k_lat=0.8, k_ang=0.01,
-                          y_ref=-0.071, angle_ref=90.2,
-                          max_yaw_rate=0.25, align_from_m=0.35):
+                          align=False, k_lat=0.8, k_ang=0.02,
+                          y_ref=-0.046, angle_ref=92.8,
+                          max_yaw_rate=0.20, align_from_m=0.35):
         """Low-speed reverse into the V-block dock, decided frame-by-frame.
 
         Safety design (no hard reverse into the post):
@@ -625,28 +623,32 @@ class Worker:
                 twist.linear.y = 0.0
                 twist.angular.z = 0.0
 
-                # Optional closed-loop alignment from the standalone rear-camera
-                # vision process.  Only engages in the final ``align_from_m``
-                # so approach stays straight and safe.  Both gains are small
-                # and yaw is hard-limited for first-run direction verification.
+                # Optional closed-loop alignment from the standalone V-guide
+                # fit.  Only engages in the final ``align_from_m`` so approach
+                # stays straight and safe.  Gains are small and yaw is hard
+                # limited for first-run direction verification on real robot.
+                #
+                # Geometric references (on-robot 12-frame medians):
+                #   apex_y ~ -0.046 m  (V vertex lateral, ~ car axis)
+                #   bis    ~ 92.8 deg  (bisector, ~ perpendicular to travel)
+                # e_lat = apex_y - ref: post left of car -> positive.
+                # e_ang = bis - ref:    relative rotation.
+                # Signs derived from base frame (+y left, +yaw CCW/left) and
+                # verified against on-robot samples; kept conservative and
+                # logged to trace for live direction confirmation.
                 if align and remaining <= align_from_m:
                     feats = self._dock_vision_features()
                     if feats is not None:
-                        e_lat = feats["y_median"] - y_ref
-                        e_ang = feats["main_angle"] - angle_ref
-                        # Signs from on-robot geometry + base-frame convention
-                        # (+y = left, +yaw = CCW/left).  Reversing inverts the
-                        # lateral response, so a left-offset post (e_lat>0)
-                        # needs a right nose bias (negative yaw).
+                        e_lat = feats["apex_y"] - y_ref
+                        e_ang = feats["bis"] - angle_ref
                         yaw = -k_lat * e_lat + k_ang * e_ang
                         yaw = max(-max_yaw_rate, min(max_yaw_rate, yaw))
                         twist.angular.z = yaw
-                        # Sample ~5 Hz for the verification trace.  Also write
-                        # to a file so the on-robot direction can be observed
-                        # live (worker logs are suppressed by logsafe).
+                        # Sample ~5 Hz to trace file (logsafe suppresses logs)
                         if now - last_trace_at >= 0.2:
-                            sample = {"y": round(feats["y_median"], 3),
-                                      "a": round(feats["main_angle"], 1),
+                            sample = {"ay": round(feats["apex_y"], 3),
+                                      "ax": round(feats["apex_x"], 3),
+                                      "bis": round(feats["bis"], 1),
                                       "e_lat": round(e_lat, 3),
                                       "e_ang": round(e_ang, 1),
                                       "yaw": round(yaw, 3)}
@@ -724,10 +726,10 @@ class Worker:
                         slow_when_remaining=opts.get("slow_when_remaining", 0.2),
                         align=bool(opts.get("align", False)),
                         k_lat=opts.get("k_lat", 0.8),
-                        k_ang=opts.get("k_ang", 0.01),
-                        y_ref=opts.get("y_ref", -0.071),
-                        angle_ref=opts.get("angle_ref", 90.2),
-                        max_yaw_rate=opts.get("max_yaw_rate", 0.25),
+                        k_ang=opts.get("k_ang", 0.02),
+                        y_ref=opts.get("y_ref", -0.046),
+                        angle_ref=opts.get("angle_ref", 92.8),
+                        max_yaw_rate=opts.get("max_yaw_rate", 0.20),
                         align_from_m=opts.get("align_from_m", 0.35))
                 else:
                     # Legacy point-cloud corridor alignment (kept for opt-in).

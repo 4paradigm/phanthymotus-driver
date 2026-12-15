@@ -74,10 +74,10 @@ class HomeCard:
             # Rear-camera closed-loop alignment (standalone dock_vision process).
             "align": bool(config.get("vslot_align", False)),
             "k_lat": float(config.get("vslot_k_lat", 0.8)),
-            "k_ang": float(config.get("vslot_k_ang", 0.01)),
-            "y_ref": float(config.get("vslot_y_ref", -0.071)),
-            "angle_ref": float(config.get("vslot_angle_ref", 90.2)),
-            "max_yaw_rate": float(config.get("vslot_max_yaw_rate_rps", 0.25)),
+            "k_ang": float(config.get("vslot_k_ang", 0.02)),
+            "y_ref": float(config.get("vslot_y_ref", -0.046)),
+            "angle_ref": float(config.get("vslot_angle_ref", 92.8)),
+            "max_yaw_rate": float(config.get("vslot_max_yaw_rate_rps", 0.20)),
             "align_from_m": float(config.get("vslot_align_from_m", 0.35)),
         }
         self._lock = threading.RLock()

@@ -1296,25 +1296,25 @@ def test_dock_vision_features_reads_and_rejects_stale(tmp_path):
     # missing -> None
     assert worker._dock_vision_features() is None
     # fresh good data
-    _json.dump({"y_median": -0.071, "main_angle": 90.2, "ts": _time.monotonic()},
-               open(path, "w"))
+    _json.dump({"apex_x": -0.745, "apex_y": -0.046, "bis": 92.8,
+                "ts": _time.monotonic()}, open(path, "w"))
     f = worker._dock_vision_features()
-    assert f == {"y_median": -0.071, "main_angle": 90.2}
+    assert f == {"apex_x": -0.745, "apex_y": -0.046, "bis": 92.8}
     # stale -> None
-    _json.dump({"y_median": -0.071, "main_angle": 90.2, "ts": _time.monotonic() - 5},
-               open(path, "w"))
+    _json.dump({"apex_x": -0.745, "apex_y": -0.046, "bis": 92.8,
+                "ts": _time.monotonic() - 5}, open(path, "w"))
     assert worker._dock_vision_features() is None
     # flagged stale -> None
-    _json.dump({"y_median": -0.071, "main_angle": 90.2,
+    _json.dump({"apex_x": -0.745, "apex_y": -0.046, "bis": 92.8,
                 "ts": _time.monotonic(), "stale": True}, open(path, "w"))
     assert worker._dock_vision_features() is None
 
 
 def test_vslot_dock_alignment_signs():
-    """Alignment steers with the verified on-robot sign convention.
+    """Alignment steers with the V-guide fit sign convention.
 
-    +y = left, +yaw = CCW/left. Left-offset post (e_lat>0) -> negative yaw;
-    main_angle above ref (relative right-turn) -> positive yaw to correct.
+    +y = left, +yaw = CCW/left. apex_y above ref (post/car left offset,
+    e_lat>0) -> negative yaw. bis above ref (e_ang>0) -> positive yaw.
     """
     from rokae.helios_home.vmr_worker import Worker
 
@@ -1338,16 +1338,15 @@ def test_vslot_dock_alignment_signs():
         w._on_dock = lambda: False
         w._dock_vision_features = lambda: features
         job = {"cancel": threading.Event()}
-        # Force alignment to engage immediately: align_from_m=0
         asyncio.run(w._vslot_dock(
             job, 0.5, max_distance=0.5, fast_speed=0.15, slow_speed=0.05,
-            tick=0.01, align=True, k_lat=0.8, k_ang=0.01,
-            y_ref=-0.071, angle_ref=90.2, max_yaw_rate=0.25, align_from_m=0.6))
+            tick=0.01, align=True, k_lat=0.8, k_ang=0.02,
+            y_ref=-0.046, angle_ref=92.8, max_yaw_rate=0.20, align_from_m=0.6))
         return [z for _, z in w.nav.states if z != 0.0]
 
-    # Post 4 cm to the LEFT (y_median higher than ref) -> yaw must be negative.
-    yaw_left = run({"y_median": -0.031, "main_angle": 90.2})
+    # Post 4 cm left (apex_y above ref, e_lat>0) -> yaw negative.
+    yaw_left = run({"apex_x": -0.745, "apex_y": -0.006, "bis": 92.8})
     assert yaw_left and all(z < 0 for z in yaw_left)
-    # Relative angle +12 deg (right-turn) with lateral neutral -> yaw positive.
-    yaw_angle = run({"y_median": -0.071, "main_angle": 102.0})
+    # bis +10 deg above ref (e_ang>0) with lateral neutral -> yaw positive.
+    yaw_angle = run({"apex_x": -0.745, "apex_y": -0.046, "bis": 102.8})
     assert yaw_angle and all(z > 0 for z in yaw_angle)
