@@ -17,6 +17,13 @@ read-only `rokae/helios` driver.
 | `stop_motion` | none | halt the body path and clear the body queue |
 | `start` / `stop` | none | card lifecycle only |
 
+All card descriptions and parameter notes are in English. Each `j1..j4`
+parameter is labelled with its soft-limit range, and the `move_waist` action
+also shows the current joint angles; both are read from the robot on a read-only
+probe (or fall back to the configured reference limits if the robot is offline).
+These labels are informational only — motion still validates targets against
+live controller limits at call time.
+
 Only the actions above are supported. An unrecognised `action` returns no result,
 so the MCP runtime reports it through its unsupported-action path (`-32601`) rather
 than as invalid parameters. Invalid arguments to a supported action (missing

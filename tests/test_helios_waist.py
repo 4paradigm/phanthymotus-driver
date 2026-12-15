@@ -565,3 +565,40 @@ def test_acp_delivery_retries_mismatched_action_id(monkeypatch):
     ])
     plugin._deliver("aid-3", "completed", {})
     assert len(calls) == 2  # first ack does not match, second succeeds
+
+
+def test_card_descriptions_are_english(waist):
+    plugin, _ = waist
+    tool = plugin.get_tool()
+    texts = [tool["description"]]
+    schema = tool["inputSchema"]
+    texts += [p["description"] for p in schema["properties"].values()]
+    texts += [a["description"] for a in schema["x-action-params"].values()
+              if "description" in a]
+    assert not any("\u4e00" <= ch <= "\u9fff" for t in texts for ch in t)
+
+
+def test_joint_parameters_show_soft_limits(waist):
+    plugin, _ = waist
+    props = plugin.get_tool()["inputSchema"]["properties"]
+    for index, field in enumerate(("j1", "j2", "j3", "j4")):
+        low, high = plugin._display_limits[index]
+        desc = props[field]["description"]
+        assert "Soft limits" in desc
+        assert f"{low:g}..{high:g} deg" in desc
+
+
+def test_absolute_motion_shows_current_angles(waist):
+    plugin, backend = waist
+    backend.status.return_value = {
+        "angles_deg": [11.0, -22.0, 33.0, -44.0],
+        "limits_deg": [(-80, 10), (-95, 145), (-95, 95), (-185, 95)],
+    }
+    tool = plugin.get_tool()
+    schema = tool["inputSchema"]
+    move_desc = schema["x-action-params"]["move_waist"]["description"]
+    assert "j1=11.0" in move_desc and "j4=-44.0" in move_desc
+    assert "Current angles" in move_desc
+    limits = [(-80, 10), (-95, 145), (-95, 95), (-185, 95)]
+    for field, (low, high) in zip(("j1", "j2", "j3", "j4"), limits):
+        assert f"{low:g}..{high:g} deg" in schema["properties"][field]["description"]

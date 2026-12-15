@@ -47,6 +47,9 @@ def _finite(value):
 
 class WaistCard:
     PREFIX = "waist"
+    # Reference limits used only to label the joint parameters. Real motion
+    # validation always reads limits from the controller at call time.
+    DEFAULT_LIMITS = ((-70, 5), (-90, 140), (-90, 90), (-180, 90))
 
     def __init__(self, config, notify=None):
         self.config = config
@@ -65,13 +68,57 @@ class WaistCard:
         self._cancel = threading.Event()
         self._pool = None
         self._job = None
+        self._display_limits = [tuple(pair) for pair in
+                                config.get("joint_limits_deg", self.DEFAULT_LIMITS)]
+        self._display_angles = None
+        self._display_tried = False
+
+    def _refresh_display(self):
+        """Fill schema annotations from a read-only status probe, once.
+
+        Limits and current angles come from the controller, not from constants.
+        Only try once so tools/list never repeatedly blocks on the robot; a
+        later status() call refreshes the cached values.
+        """
+        if self._display_tried:
+            return
+        self._display_tried = True
+        try:
+            sample = self.control.status()
+            limits = sample.get("limits_deg")
+            angles = sample.get("angles_deg")
+            if limits and len(limits) == len(ANGLES):
+                self._display_limits = [tuple(pair) for pair in limits]
+            if angles and len(angles) == len(ANGLES):
+                self._display_angles = list(angles)
+        except Exception as exc:
+            print(f"[{self.PREFIX}] display probe failed ({type(exc).__name__}); "
+                  f"using configured limits", flush=True)
+
+    def _limit_note(self, index):
+        low, high = self._display_limits[index]
+        return (f"Soft limits {low:g}..{high:g} deg "
+                f"(controller values, not constants)")
+
+    def _current_note(self):
+        if self._display_angles is None:
+            return ("Current angles: unavailable (call status on the robot to "
+                    "refresh)")
+        pairs = ", ".join(
+            f"{field}={value:.1f}" for field, value in zip(ANGLES, self._display_angles)
+        )
+        return f"Current angles: {pairs} deg"
 
     def get_tool(self):
+        self._refresh_display()
         properties = {
             field: {
                 "type": "number",
-                "description": f"body_joint_{index} 目标角度（度）；"
-                               f"move_waist 为绝对值，rel_waist 为相对偏移",
+                "description": (
+                    f"body_joint_{index} target angle in degrees. "
+                    f"{self._limit_note(index - 1)}. "
+                    "move_waist uses absolute angles; rel_waist uses relative offsets"
+                ),
             }
             for index, field in enumerate(ANGLES, 1)
         }
@@ -82,31 +129,40 @@ class WaistCard:
                     "minimum": self.min_speed,
                     "maximum": self.max_speed,
                     "default": self.default_speed,
-                    "description": f"速度百分比 {self.min_speed}–{self.max_speed}%，默认 {self.default_speed}%",
+                    "description": (
+                        f"Speed percent {self.min_speed}-{self.max_speed} "
+                        f"(default {self.default_speed}%)"
+                    ),
                 },
                 "confirm_move": {
                     "type": "boolean",
-                    "description": "必须手动输入 true，确认本次运动或上下电操作",
+                    "description": (
+                        "Must be explicitly true to confirm this motion or "
+                        "power action"
+                    ),
                 },
             }
         )
         schema = action_schema(
             {
-                "info": ([], "查看腰部卡功能、参数、限位和安全说明"),
-                "status": ([], "只读查看腰部角度、速度、上电、模式、急停和控制权"),
+                "info": ([], "Show waist card capabilities, parameters, limits and safety notes"),
+                "status": ([], "Read-only waist angles, velocity, power, mode, e-stop and control owner"),
                 "move_waist": (
                     [*ANGLES, "speed", "confirm_move"],
-                    "绝对角度（度），至少填写一轴；留空保持当前角度",
+                    "Absolute target angles in degrees; fill at least one axis, "
+                    f"omitted axes hold their current angle. {self._current_note()}",
                 ),
                 "rel_waist": (
                     [*ANGLES, "speed", "confirm_move"],
-                    "相对角度（度），至少填写一轴；留空按 0，最终目标须在软限位内",
+                    "Relative target angles in degrees; fill at least one axis, "
+                    "omitted axes are treated as zero; final target must be "
+                    "within the soft limits",
                 ),
-                "stop_motion": ([], "停止腰部当前运动并等待停稳"),
-                "power_on": (["confirm_move"], "腰部上电，不改变机器人模式"),
-                "power_off": (["confirm_move"], "腰部下电"),
-                "start": ([], "启动腰部卡，不发送运动指令"),
-                "stop": ([], "停止腰部卡"),
+                "stop_motion": ([], "Stop the current waist motion and wait until it settles"),
+                "power_on": (["confirm_move"], "Power on the body group without changing robot mode"),
+                "power_off": (["confirm_move"], "Power off the body group"),
+                "start": ([], "Start the waist card without sending any motion"),
+                "stop": ([], "Stop the waist card"),
             },
             properties,
         )
@@ -120,28 +176,31 @@ class WaistCard:
             "on_interrupt_motion": {"action": "stop_motion", "params": {}}
         }
         schema["x-action-params"] = {
-            "info": {"params": []},
-            "status": {"params": [], "description": "只读状态"},
+            "info": {"params": [], "description": "Show capabilities, parameters, limits and safety notes"},
+            "status": {"params": [], "description": "Read-only status"},
             "move_waist": {
                 "params": [*ANGLES, "speed", "confirm_move"],
-                "description": "绝对角度运动",
+                "description": (
+                    f"Absolute angle motion. {self._current_note()}"
+                ),
             },
             "rel_waist": {
                 "params": [*ANGLES, "speed", "confirm_move"],
-                "description": "相对角度运动",
+                "description": "Relative angle motion within soft limits",
             },
-            "stop_motion": {"params": [], "description": "停止腰部运动"},
-            "power_on": {"params": ["confirm_move"], "description": "腰部上电"},
-            "power_off": {"params": ["confirm_move"], "description": "腰部下电"},
-            "start": {"params": []},
-            "stop": {"params": []},
+            "stop_motion": {"params": [], "description": "Stop waist motion"},
+            "power_on": {"params": ["confirm_move"], "description": "Power on the body group"},
+            "power_off": {"params": ["confirm_move"], "description": "Power off the body group"},
+            "start": {"params": [], "description": "Start the waist card without sending motion"},
+            "stop": {"params": [], "description": "Stop the waist card"},
         }
         return tool(
             self.PREFIX,
             "actuator",
-            "ROKAE Helios 四轴腰部：绝对/相对关节运动、停止、上下电和只读状态；"
-            "目标受 iNex 软限位约束，单次最多移动 "
-            f"{self.max_delta:.0f}°，速度上限 {self.max_speed}%。",
+            "ROKAE Helios four-axis waist: absolute/relative joint motion, stop, "
+            "power control and read-only status; targets are constrained by iNex "
+            f"soft limits, at most {self.max_delta:.0f} deg per request, speed "
+            f"capped at {self.max_speed}%.",
             schema,
         )
 
@@ -198,6 +257,13 @@ class WaistCard:
 
     def _status(self):
         result = dict(self.control.status())
+        limits = result.get("limits_deg")
+        angles = result.get("angles_deg")
+        if limits and len(limits) == len(ANGLES):
+            self._display_limits = [tuple(pair) for pair in limits]
+        if angles and len(angles) == len(ANGLES):
+            self._display_angles = list(angles)
+        self._display_tried = True
         with self._lock:
             accepting = self._accepting
             active = self._active
