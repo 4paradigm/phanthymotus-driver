@@ -119,8 +119,9 @@ class Stream:
     def __init__(self, open_output, *, live=False, open_immediately=False):
         self.open_output = open_output
         self.live = live
-        self.preroll = live and open_immediately
-        self.queue_limit = LIVE_PULSE_QUEUE_LIMIT_S if self.preroll else LIVE_MAX_QUEUE_AGE_S
+        self.live_pulse = live and open_immediately
+        self.queue_limit = LIVE_PULSE_QUEUE_LIMIT_S if self.live_pulse else LIVE_MAX_QUEUE_AGE_S
+        self.input_lock = Lock()
         self.blocks = LiveQueue() if live else queue.Queue(maxsize=FILE_MAX_BLOCKS + 1)
         self.stopping = Event()
         self.received = self.sent = self.dropped = self.invalid = 0
@@ -134,18 +135,48 @@ class Stream:
         self.error = ""
         self.next_send = 0.0
         self.resample = Resample()
-        self.thread = Thread(target=self.run, name="q1-pcm-output", daemon=True)
         if open_immediately:
             self._connect()
+        self._start_writer()
+
+    def _start_writer(self):
         try:
+            self.thread = Thread(target=self.run, name="q1-pcm-output", daemon=True)
             self.thread.start()
         except RuntimeError:
             self._disconnect()
             raise
 
     def close(self):
-        self.stopping.set()
-        self.thread.join()
+        with self.input_lock:
+            self.stopping.set()
+            if self.blocks.empty():
+                self.blocks.put_nowait((None, 0))  # Wake an idle writer.
+        if self.thread.is_alive():
+            self.thread.join()
+
+    def pause(self):
+        self.close()
+        # The DDS subscription stays attached. No old PCM may cross a TTS handoff.
+        while not self.blocks.empty():
+            block, _ = self.blocks.get_nowait()
+            if block is not None:
+                self.dropped += len(block) // 2
+        self.last_input_at = None
+        self.playback_buffer_ms = None
+        if self.live:
+            self.blocks.recovering = False
+            self.blocks.burst_end = 0.0
+
+    def resume(self):
+        # Reconnect on the first fresh frame, outside the ACP completion thread.
+        with self.input_lock:
+            self.stopping.clear()
+            try:
+                self._start_writer()
+            except RuntimeError as exc:
+                self.stopping.set()
+                self.error = f"无法恢复播放：{exc}"
 
     def _arrival(self, msg, now):
         stamp = getattr(getattr(msg, "header", None), "stamp", None)
@@ -168,7 +199,12 @@ class Stream:
             return False
 
     def offer(self, msg):
-        if self.stopping.is_set() or len(msg.data) == 0:
+        with self.input_lock:
+            if not self.stopping.is_set():
+                self._offer(msg)
+
+    def _offer(self, msg):
+        if len(msg.data) == 0:
             return
         size = len(msg.data)
         if msg.format not in PCM_FORMATS or size % 2 or size > INPUT_BYTES_PER_SECOND:
@@ -259,6 +295,7 @@ class Stream:
 
     def run(self):
         retry_after = 0.0
+        preroll = self.live_pulse
         idle = time.monotonic()
         try:
             while not self.stopping.is_set():
@@ -273,14 +310,15 @@ class Stream:
                     self._disconnect(finish=True)
                     continue
                 # A full 256 ms burst already supplies the initial reserve.
-                if self.preroll:
-                    self.preroll = False
-                    if self.stopping.wait(max(0, arrival + LIVE_BLOCK_S - time.monotonic())):
-                        break
-                    remaining = arrival + LIVE_PULSE_PREROLL_S - time.monotonic()
-                    if self.blocks.qsize() < LIVE_BURST_BLOCKS - 1 and self.stopping.wait(max(0, remaining)):
-                        break
-                if not self.live and self.stopping.wait(max(0.0, self.next_send - time.monotonic())):
+                if preroll:
+                    preroll = False
+                    self.stopping.wait(max(0, arrival + LIVE_BLOCK_S - time.monotonic()))
+                    if self.blocks.qsize() < LIVE_BURST_BLOCKS - 1:
+                        self.stopping.wait(max(0, arrival + LIVE_PULSE_PREROLL_S - time.monotonic()))
+                elif not self.live:
+                    self.stopping.wait(max(0.0, self.next_send - time.monotonic()))
+                if self.stopping.is_set():
+                    self.dropped += len(block) // 2
                     break
                 now = time.monotonic()
                 if now < retry_after or (self.live and now - arrival > self.queue_limit):
@@ -317,6 +355,21 @@ class SpeakerCard:
         self.volume = RobotVolume(link, self.timeout, pulse_sink=self.pulse_sink)
         self.lock = Lock()
         self.node = self.stream = self.topic = None
+        self.speech_traces = set()
+
+    def pause_for_speech(self, trace):
+        with self.lock:
+            if not self.speech_traces and self.stream is not None:
+                self.stream.pause()
+            self.speech_traces.add(trace)
+
+    def finish_speech(self, trace):
+        with self.lock:
+            if trace not in self.speech_traces:
+                return
+            self.speech_traces.remove(trace)
+            if not self.speech_traces and self.stream is not None:
+                self.stream.resume()
 
     def get_tool(self):
         schema = action_schema({
@@ -410,8 +463,13 @@ class SpeakerCard:
     def _info(self):
         stream = self.stream
         live = stream.blocks if stream and stream.live else None
+        state = "idle"
+        if stream is not None:
+            state = "running" if stream.thread.is_alive() else "error"
+            if self.speech_traces:
+                state = "paused"
         return {
-            "state": ("running" if stream.thread.is_alive() else "error") if stream else "idle",
+            "state": state,
             "topic_in": [{**AUDIO_INPUT, "topic": self.topic}] if self.topic else [],
             "output_sample_rate_hz": OUTPUT_RATE,
             "input_samples": stream.received if stream else 0,
@@ -438,6 +496,8 @@ class SpeakerCard:
                 return {"ret": 0, "volume": self.volume.call(level)}
             with self.lock:
                 if action == "start":
+                    if self.speech_traces:
+                        raise SpeakerError("Q1 正在语音播报，请在播报结束后启动扬声器")
                     self._attach(args.get("input_topic"))
                     return {**self._info(), "state": "ready"}
                 elif action == "stop":

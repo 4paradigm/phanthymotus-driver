@@ -237,10 +237,18 @@ converts 16 kHz mono S16LE PCM to the 48 kHz mono S16LE format used for playback
 
 - `start` subscribes to the canvas-provided `input_topic`. `stop` unsubscribes,
   discards queued audio and closes the playback connection.
-- `get_volume` reads the current output volume. `set_volume` takes an integer
-  from 0 to 100.
+- `get_volume` reads the output volume (the highest channel on Pulse).
+  `set_volume` takes an integer from 0 to 100 and checks the readback.
+  Pulse must report the requested percentage on every channel.
 - `info` reports the input topic, sample counts, dropped samples and playback
   errors. With Pulse it also reports the negotiated buffer duration.
+
+Native `tts.speak` takes priority over PCM. Before sending a sentence to the
+firmware, the driver closes the PCM output and discards queued audio. The
+subscription remains attached, `info` reports `paused` and new PCM is ignored.
+A new `start` is refused while native speech owns the output. After the last
+sentence ends, fails or is cancelled, playback resumes on fresh input unless
+`speaker.stop` was called. A rejected request releases its hold immediately.
 
 For live input on `/remote_control/mic`, DDS and the playback queue each
 hold up to twelve 32 ms blocks so two browser bursts can briefly overlap.

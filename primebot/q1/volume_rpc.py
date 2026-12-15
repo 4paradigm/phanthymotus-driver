@@ -46,7 +46,13 @@ class RobotVolume:
         try:
             sinks = json.loads(pactl("--format=json", "list", "sinks"))
             sink = next(item for item in sinks if item["name"] == self.pulse_sink)
-            peak = max(channel["value"] for channel in sink["volume"].values())
-            return round(100 * peak / 65536)  # PulseAudio PA_VOLUME_NORM.
+            # pactl sets every channel. A matching maximum alone can hide a quieter channel.
+            values = [channel["value"] for channel in sink["volume"].values()]
+            if not values or any(type(v) is not int or not 0 <= v <= 65536 for v in values):
+                raise SpeakerError("Q1 本机音量超出 0 到 100 的范围")
+            levels = [round(100 * v / 65536) for v in values]  # PulseAudio PA_VOLUME_NORM.
+            if level is not None and any(v != level for v in levels):
+                raise SpeakerError(f"Q1 本机音量回读不符，设置 {level}，各声道返回 {levels}")
+            return max(levels)
         except (KeyError, ValueError, StopIteration, TypeError) as exc:
             raise SpeakerError(f"Q1 无法读取扬声器音量：{self.pulse_sink}") from exc

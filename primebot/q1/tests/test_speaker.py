@@ -2,6 +2,7 @@
 
 import ctypes
 import json
+import multiprocessing
 import os
 import queue
 import socketserver
@@ -321,6 +322,104 @@ class SpeakerTest(unittest.TestCase):
                              [["pactl", "set-sink-volume", "local", "50%"],
                               ["pactl", "--format=json", "list", "sinks"]])
         link.request.assert_not_called()
+
+    def test_pulse_checks_each_channel_against_requested_volume(self):
+        with patch.dict(os.environ, {"Q1_PULSE_PLAYBACK_SINK": "local"}):
+            card = SpeakerCard(Mock(), Mock(), {})
+        with patch("volume_rpc.run") as run:
+            for left, right in ((35, 35), (30, 25), (101, 101)):
+                with self.subTest(left=left, right=right):
+                    channels = {k: {"value": round(v * 65536 / 100)}
+                                for k, v in (("left", left), ("right", right))}
+                    run.return_value.stdout = json.dumps([{"name": "local", "volume": channels}])
+                    self.assertEqual(card.dispatch("set_volume", {"volume": 30})["state"], "error")
+            self.assertEqual(card.dispatch("get_volume", {})["state"], "error")
+
+    def test_pause_discards_queued_audio_and_the_block_in_preroll(self):
+        output = Mock(target_buffer_ms=48)
+        stream = Stream(lambda: output, live=True, open_immediately=True)
+        self.addCleanup(stream.close)
+        waiting = threading.Event()
+        wait = stream.stopping.wait
+
+        def hold_preroll(seconds):
+            waiting.set()
+            return wait(2)
+
+        with patch.object(stream.stopping, "wait", side_effect=hold_preroll):
+            stream.offer(_make_chunk(bytes(4096)))
+            self.assertTrue(waiting.wait(2))
+            stream.pause()
+        self.assertTrue(stream.blocks.empty())
+        self.assertEqual((stream.received, stream.dropped), (2048, 2048))
+        self.assertIsNone(stream.playback_buffer_ms)
+        output.sendall.assert_not_called()
+
+    def test_native_speech_holds_pcm_until_the_last_terminal_event(self):
+        from tts import NativeTtsCard
+
+        link = Mock(mp=multiprocessing.get_context("spawn"))
+        card = SpeakerCard(Mock(), link, {})
+        speech = NativeTtsCard(link, speaker=card)
+        first, second = Mock(target_buffer_ms=48), Mock(target_buffer_ms=48)
+        consumed = threading.Event()
+
+        def write(pcm):
+            consumed.set()
+            return len(pcm)
+
+        first.sendall.side_effect = second.sendall.side_effect = write
+        opened = Mock(side_effect=[first, second])
+        card.topic = "/remote_control/mic"
+        card.stream = Stream(opened, live=True, open_immediately=True)
+        self.addCleanup(card.stop)
+        frame = _make_chunk(struct.pack("<h", 700) * 512)
+        card.stream.offer(frame)
+        self.assertTrue(consumed.wait(2))
+        consumed.clear()
+
+        def accept(kind, request, timeout, **kwargs):
+            first.close.assert_called_once()
+            self.assertFalse(card.stream.thread.is_alive())
+            request[1]["_completion"].send({"state": "completed"})
+            return {"ret": 0}
+
+        link.request.side_effect = accept
+        a, b = [speech.dispatch("speak", {"text": text})["action_id"] for text in ("one", "two")]
+        self.assertEqual(card.dispatch("info", {})["state"], "paused")
+        self.assertEqual(card.dispatch("start", {"input_topic": card.topic})["state"], "error")
+        card.stream.offer(_make_chunk(bytes(1024)))
+        with patch("acp.acp_notify") as notify, patch("acp.Thread", side_effect=RuntimeError):
+            speech.response_sent(b)
+            self.assertEqual(card.dispatch("info", {})["state"], "paused")
+            speech.response_sent(a)
+            self.assertEqual(notify.call_count, 2)
+        self.assertEqual(card.dispatch("info", {})["state"], "running")
+        card.stream.offer(frame)
+        self.assertTrue(consumed.wait(2))
+        self.assertEqual(second.sendall.call_count, 1)
+        self.assertEqual(struct.unpack("<h", second.sendall.call_args.args[0][-2:])[0], 700)
+
+    def test_rejected_speech_releases_pcm_and_stop_prevents_resume(self):
+        from tts import NativeTtsCard
+
+        link = Mock(mp=multiprocessing.get_context("spawn"))
+        card = SpeakerCard(Mock(), link, {})
+        speech = NativeTtsCard(link, speaker=card)
+        card.stream = Stream(Mock())
+        self.addCleanup(card.stop)
+        link.request.return_value = {"ret": 1, "error": "vendor_rejected"}
+        self.assertEqual(speech.dispatch("speak", {"text": "one"})["ret"], 1)
+        self.assertEqual(card.dispatch("info", {})["state"], "running")
+        link.request.return_value = {"ret": 1, "execution_uncertain": True}
+        action = speech.dispatch("speak", {"text": "two"})["action_id"]
+        self.assertEqual(card.dispatch("info", {})["state"], "paused")
+        card.stop()
+        # No writer remains, so EOF must also release ownership.
+        with patch("acp.acp_notify"), patch("acp.Thread", side_effect=RuntimeError):
+            speech.response_sent(action)
+        self.assertEqual(card.dispatch("info", {})["state"], "idle")
+        self.assertFalse(card.speech_traces)
 
     def test_speaker_endpoint_follows_wired_q1_or_override(self):
         with patch.dict(os.environ, {"Q1_ROBOT_IP": "10.1.1.100", "Q1_SPEAKER_HOST": "",

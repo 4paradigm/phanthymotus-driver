@@ -39,7 +39,7 @@ class IntegratedEntryContract(unittest.TestCase):
                           "NativeTtsCard", "MicCard", "LocoCard", "JointsCard", "ExpressionCard",
                           "VisionCaptureCard"])
         link = constructors["VendorLink"].return_value
-        constructors["NativeTtsCard"].assert_called_once_with(link)
+        constructors["NativeTtsCard"].assert_called_once_with(link, speaker=constructors["SpeakerCard"].return_value)
         self.assertIs(constructors["SpeakerCard"].call_args.args[1], link)
 
     def test_jetson_serves_both_new_cards_without_robot_bundle(self):

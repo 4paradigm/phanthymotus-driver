@@ -22,13 +22,14 @@ def build_plugins(config, namespace, ros):
     link = VendorLink(config["ros"]["robot_domain_id"],
                       target=partial(run_link, loco_state_output=state.samples, locomotion=True))
     mic = MicCard.from_ros(namespace, ros, config.get("mic", {}))
+    speaker = SpeakerCard(ros, link, config.get("speaker", {}))
     return [
         state,
         BatteryCard(namespace, ros, link),
         LedCard(link, config.get("light", {})),
         PresetPosturesCard(link),
-        SpeakerCard(ros, link, config.get("speaker", {})),
-        NativeTtsCard(link),
+        speaker,
+        NativeTtsCard(link, speaker=speaker),
         mic,
         LocoCard(link),
         JointsCard(namespace, ros, config["ros"]["robot_domain_id"]),

@@ -57,7 +57,8 @@ def _payload(action, args):
 class NativeTtsCard:
     PREFIX = "tts"
 
-    def __init__(self, link):
+    def __init__(self, link, *, speaker=None):
+        self.speaker = speaker
         self.link, self._lock, self._cancelled = link, threading.Lock(), threading.Event()
 
     def get_tool(self):
@@ -84,7 +85,7 @@ class NativeTtsCard:
 
     def response_sent(self, action_id):
         if isinstance(action_id, SpeechAction):
-            action_id.notify_completion()
+            action_id.notify_completion(self.speaker.finish_speech if self.speaker else None)
 
     def start(self):
         with self._lock:
@@ -115,6 +116,11 @@ class NativeTtsCard:
             cleanup.callback(receiver.close)
             cleanup.callback(writer.close)
             trace = "q1-tts-" + uuid4().hex
+            if self.speaker is not None:
+                self.speaker.pause_for_speech(trace)
+                # Rejection releases immediately. Accepted or uncertain calls transfer
+                # ownership to the same terminal event that completes the ACP action.
+                cleanup.callback(self.speaker.finish_speech, trace)
             result = self._request(action, {**payload, "_trace": trace, "_completion": writer}, cancelled)
             if result["ret"] == 0 or result.get("execution_uncertain"):
                 # The child holds its own copy of the writer; ours must close so
