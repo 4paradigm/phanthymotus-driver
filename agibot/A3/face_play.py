@@ -107,28 +107,28 @@ class SkillPilotFaceScreen:
     ``idle_hold``：空闲时循环播 ``idle_e_path``（一般是自制中性脸）、不调 Stop；
     已经停在这张脸上时 ``clear()`` 不发 RPC，免得每轮结束都重启动画。
 
-    切换动画（``transitions``，可选）：固件换文件是硬切。表情库里如果有和某张脸同目录
-    并列的 ``<名字>_in``（静止姿势 → 这张脸第 0 帧）和 ``<名字>_out_NN``（这张脸循环
-    第 NN 段相位 → 静止姿势），``show`` 按「当前脸的退出段 → 目标脸的进入段 → 目标」
-    依次播：第一段同步发（被拒时原样抛出、状态不变），后面的按片段时长定时接上。
-    退出段按当前播放到的相位挑，切走时从哪一帧的姿势出发就用哪一段。过渡片段末尾
-    带 ``TRANSITION_TAIL_SEC`` 的静止尾巴（``scripts/a3/make_faces_v5.py``），下一段在
-    尾巴之前接上，固件稍晚切也不会露出原厂画面。返回值的 ``lead_s`` 是目标脸第 0 帧
-    开始前的过渡时长。``transitions(e_path)`` 返回 None 或
-    ``{"loop_sec": 秒, "in": (路径, 秒) | None, "outs": [(路径, 秒), ...]}``。
+    切换动画（``transitions``，可选）：固件换文件是硬切，而且每换一个文件约三成概率有一次
+    ≥ 0.2 s 的加载（A3 屏幕心跳实测），所以一次换脸只换两个文件：过渡段 → 目标。过渡段
+    ``<源>_to_<目标>_NN`` 和两张脸同目录并列，从源脸循环第 NN 段相位的姿势直接变到目标
+    第 0 帧（``scripts/a3/make_faces_v6.py``）。``show`` 按当前播放到的相位挑一段：过渡段
+    同步发（被拒时原样抛出、状态不变），目标在过渡段结束时定时接上，任何新的换脸都会
+    作废没接上的目标。过渡段末尾带 ``TRANSITION_TAIL_SEC`` 的静止尾巴，目标在尾巴之前
+    接上，固件稍晚切也不会露出原厂画面。返回值的 ``lead_s`` 是目标第 0 帧开始前的过渡
+    时长。``transitions(当前, 目标)`` 返回 None 或 ``{"loop_sec": 当前脸循环秒数,
+    "bridges": [(路径, 秒), ...]}``（按相位排列）。
     """
 
     TRANSITION_TAIL_SEC = 0.2
 
     def __init__(self, rpc, idle_e_path: str | None = None, idle_hold: bool = False, *,
-                 transitions: Callable[[str], dict | None] | None = None,
+                 transitions: Callable[[str, str], dict | None] | None = None,
                  clock: Callable[[], float] = time.monotonic,
                  schedule: Callable[[float, Callable[[], None]], None] | None = None):
         self.rpc = rpc
         self.idle_e_path = idle_e_path or None
         self.idle_hold = bool(idle_hold and self.idle_e_path)
         self.loop: str | None = None   # 本卡播出、还没收尾的循环文件
-        self._transitions = transitions or (lambda _path: None)
+        self._transitions = transitions or (lambda _current, _target: None)
         self._clock = clock
         self._schedule = schedule or _start_timer
         self._current: str | None = None   # 屏上本卡的目标脸（循环或单次）
@@ -138,7 +138,7 @@ class SkillPilotFaceScreen:
     def show(self, e_path: str, repeat: int) -> dict:
         now = self._clock()
         target_repeat = ROBOT_LOOP if repeat == 0 else repeat
-        steps = [step for step in (self._exit_clip(now), self._enter_clip(e_path)) if step]
+        steps = [step for step in (self._bridge(now, e_path),) if step]
         chain = [(path, 1) for path, _ in steps] + [(e_path, target_repeat)]
         response = self.rpc.play_emoticon(chain[0][0], chain[0][1], PRIORITY)
         self._gen += 1
@@ -180,22 +180,19 @@ class SkillPilotFaceScreen:
         if gen == self._gen:   # 期间又换了脸：这一步作废
             self.rpc.play_emoticon(path, repeat, PRIORITY)
 
-    def _exit_clip(self, now: float):
-        """当前脸按播放相位对应的退出段 (路径, 秒)；没有就 None。"""
-        info = self._transitions(self._current) if self._current else None
-        outs = (info or {}).get("outs") or []
-        loop_sec = (info or {}).get("loop_sec") or 0
-        if not outs or loop_sec <= 0:
+    def _bridge(self, now: float, target: str):
+        """当前脸按播放相位到目标的过渡段 (路径, 秒)；没有就 None（硬切）。"""
+        if not self._current or self._current == target:
             return None
-        elapsed = max(now - self._since, 0.0)   # 还在进入段里：按第 0 帧算
+        info = self._transitions(self._current, target) or {}
+        bridges, loop_sec = info.get("bridges") or [], info.get("loop_sec") or 0
+        if not bridges or loop_sec <= 0:
+            return None
+        elapsed = max(now - self._since, 0.0)   # 还在上一段过渡里：按第 0 帧算
         if self._current != self.loop and elapsed >= loop_sec:
-            return None                          # 单次表情已经播完
-        step = loop_sec / len(outs)
-        return outs[int(round((elapsed % loop_sec) / step)) % len(outs)]
-
-    def _enter_clip(self, e_path: str):
-        info = self._transitions(e_path)
-        return (info or {}).get("in")
+            return None                          # 单次表情已经播完，屏上不是它了
+        step = loop_sec / len(bridges)
+        return bridges[int(round((elapsed % loop_sec) / step)) % len(bridges)]
 
 
 class FaceArbiter:

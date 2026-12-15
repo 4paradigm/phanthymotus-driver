@@ -5248,40 +5248,35 @@ class FacePlayPlugin:
         self._heartbeat = None
         self.watchdog = None
 
-    _TRANSITION_CLIP = re.compile(r"_(in|out_\d{2})$")
+    _TRANSITION_CLIP = re.compile(r"_to_\w+_\d{2}$|_(in|out_\d{2})$")
 
     @classmethod
     def _is_transition_clip(cls, path):
-        """``<名字>_in`` / ``<名字>_out_NN``：切换动画片段，不进下拉框和 list。"""
+        """``<源>_to_<目标>_NN``（以及 v5 的 ``_in`` / ``_out_NN``）：切换动画片段，
+        不进下拉框和 list。"""
         return bool(cls._TRANSITION_CLIP.search(os.path.basename(os.path.dirname(path))))
 
-    def _transitions_of(self, e_path):
-        """表情库里和 e_path 同目录并列的进入 / 退出片段（见 SkillPilotFaceScreen）。
+    def _transitions_of(self, current, target):
+        """表情库里 ``<当前>_to_<目标>_NN`` 过渡段（见 SkillPilotFaceScreen），按相位排列。
 
-        片段时长取表情库时长减去末尾静止尾巴；表情库还没读到、或没有片段时返回 None，
-        屏幕直接硬切。
+        两张脸要在同一目录下；片段时长取表情库时长减去末尾静止尾巴。表情库还没读到、
+        或没有过渡段时返回 None，屏幕直接硬切。
         """
         from face_play import SkillPilotFaceScreen
         by_path = {e["path"]: e for e in self._emoticons}
-        me = by_path.get(e_path)
-        if not me or not me["duration_ms"]:
+        me = by_path.get(current)
+        parent = os.path.dirname(os.path.dirname(current))
+        if not me or not me["duration_ms"] or os.path.dirname(os.path.dirname(target)) != parent:
             return None
-        parent, name = os.path.dirname(os.path.dirname(e_path)), os.path.basename(os.path.dirname(e_path))
+        src, dst = os.path.basename(os.path.dirname(current)), os.path.basename(os.path.dirname(target))
         tail = SkillPilotFaceScreen.TRANSITION_TAIL_SEC
-
-        def clip(clip_name):
-            e = by_path.get(f"{parent}/{clip_name}/{os.path.basename(e_path)}")
-            if e and e["duration_ms"] and e["duration_ms"] / 1000.0 > tail:
-                return (e["path"], e["duration_ms"] / 1000.0 - tail)
-            return None
-
-        outs = []
-        while (out := clip(f"{name}_out_{len(outs):02d}")) is not None:
-            outs.append(out)
-        enter = clip(f"{name}_in")
-        if enter is None and not outs:
-            return None
-        return {"loop_sec": me["duration_ms"] / 1000.0, "in": enter, "outs": outs}
+        bridges = []
+        while True:
+            e = by_path.get(f"{parent}/{src}_to_{dst}_{len(bridges):02d}/{os.path.basename(current)}")
+            if not e or not e["duration_ms"] or e["duration_ms"] / 1000.0 <= tail:
+                break
+            bridges.append((e["path"], e["duration_ms"] / 1000.0 - tail))
+        return {"loop_sec": me["duration_ms"] / 1000.0, "bridges": bridges} if bridges else None
 
     def _duration_of(self, e_path):
         """表情库里这个文件一遍的秒数；表情库还没读到或没有时长时为 None。"""

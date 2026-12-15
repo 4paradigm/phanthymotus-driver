@@ -6266,31 +6266,34 @@ class FacePlayWiringTests(unittest.TestCase):
     TRANSITION_CATALOG = {"ResourceService": {"header": {"code": "0"}, "resources": [
         {"id": k + 1, "resource_name": name, "duration": ms,
          "resource_path": f"/agibot/data/resources/custom/emoticon/{name}/emoticon.mp4"}
-        for k, (name, ms) in enumerate([("thinking", 4800), ("thinking_in", 650),
-                                        ("thinking_out_00", 550), ("thinking_out_01", 550),
-                                        ("neutral", 8000)])]}}
+        for k, (name, ms) in enumerate([("thinking", 4800), ("neutral", 8000),
+                                        ("neutral_to_thinking_00", 500), ("neutral_to_thinking_01", 500),
+                                        ("thinking_to_neutral_00", 500), ("thinking_in", 650),
+                                        ("thinking_out_00", 550)])]}}
+    E = "/agibot/data/resources/custom/emoticon"
 
     def test_transition_clips_are_found_and_hidden(self):
         face, _, _ = self._face(None, self.TRANSITION_CATALOG)
         out = face.dispatch("list", {})
         self.assertEqual([e["name"] for e in out["emoticons"]], ["thinking（自建）", "neutral（自建）"])
         self.assertEqual(len(face.get_tool()["inputSchema"]["properties"]["expression"]["enum"]), 2)
-        info = face._transitions_of("/agibot/data/resources/custom/emoticon/thinking/emoticon.mp4")
-        self.assertEqual(info["loop_sec"], 4.8)
-        self.assertEqual(info["in"][0], "/agibot/data/resources/custom/emoticon/thinking_in/emoticon.mp4")
-        self.assertAlmostEqual(info["in"][1], 0.45)
-        self.assertEqual([round(d, 2) for _, d in info["outs"]], [0.35, 0.35])
-        self.assertIsNone(face._transitions_of("/agibot/data/resources/custom/emoticon/neutral/emoticon.mp4"))
+        info = face._transitions_of(f"{self.E}/neutral/emoticon.mp4", f"{self.E}/thinking/emoticon.mp4")
+        self.assertEqual(info["loop_sec"], 8.0)
+        self.assertEqual([p.rsplit("/", 2)[1] for p, _ in info["bridges"]],
+                         ["neutral_to_thinking_00", "neutral_to_thinking_01"])
+        self.assertAlmostEqual(info["bridges"][0][1], 0.3)
+        self.assertIsNone(face._transitions_of(f"{self.E}/thinking/emoticon.mp4", "/elsewhere/x/emoticon.mp4"))
 
-    def test_switch_plays_the_transition_chain(self):
-        thinking = "/agibot/data/resources/custom/emoticon/thinking/emoticon.mp4"
-        face, transport, _ = self._face({"effects": {"on_thinking": {"e_path": thinking, "repeat": 0}}},
-                                        self.TRANSITION_CATALOG)
+    def test_switch_plays_bridge_then_target(self):
+        thinking, neutral = f"{self.E}/thinking/emoticon.mp4", f"{self.E}/neutral/emoticon.mp4"
+        face, transport, _ = self._face({"effects": {"on_thinking": {"e_path": thinking, "repeat": 0}},
+                                         "idle_e_path": neutral, "idle_hold": True}, self.TRANSITION_CATALOG)
         face.dispatch("list", {})
-        face.arbiter.screen._schedule = lambda delay, cb: cb()   # 立刻接上后续步骤
+        face.arbiter.screen._schedule = lambda delay, cb: cb()   # 立刻接上目标
+        face.arbiter.start_idle()
         face.dispatch("effect", {"hook_id": "on_thinking"})
         self.assertEqual([c[1].rsplit("/", 2)[1] for c in self._emoticon_calls(transport)],
-                         ["thinking_in", "thinking"])
+                         ["neutral", "neutral_to_thinking_00", "thinking"])
 
     def test_without_idle_hold_start_touches_no_screen(self):
         face, transport, _ = self._face({"effects": self.EFFECTS})

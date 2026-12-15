@@ -167,20 +167,20 @@ class ScreenTests(unittest.TestCase):
 
 
 class TransitionTests(unittest.TestCase):
-    """切换动画：当前脸按相位的退出段 → 目标脸的进入段 → 目标。"""
+    """切换动画：当前脸按相位的过渡段 → 目标（一次换脸只换两个文件）。"""
 
-    TABLE = {
-        "/think": {"loop_sec": 4.8, "in": ("/think_in", 0.45),
-                   "outs": [(f"/think_out_{k:02d}", 0.35) for k in range(8)]},
-        "/speak": {"loop_sec": 6.0, "in": ("/speak_in", 0.35),
-                   "outs": [(f"/speak_out_{k:02d}", 0.35) for k in range(10)]},
-        "/idle": {"loop_sec": 8.0, "in": None,
-                  "outs": [(f"/idle_out_{k:02d}", 0.35) for k in range(13)]},
-    }
+    LOOPS = {"/think": 4.8, "/speak": 6.0, "/idle": 8.0}
+
+    def table(self, current, target):
+        if current not in self.LOOPS or target not in self.LOOPS:
+            return None
+        n = int(round(self.LOOPS[current] / 0.6))
+        name = f"{current[1:]}_to_{target[1:]}"
+        return {"loop_sec": self.LOOPS[current], "bridges": [(f"/{name}_{k:02d}", 0.3) for k in range(n)]}
 
     def setUp(self):
         self.rpc, self.clock, self.timers = FakeRpc(), Clock(), []
-        self.screen = SkillPilotFaceScreen(self.rpc, "/idle", idle_hold=True, transitions=self.TABLE.get,
+        self.screen = SkillPilotFaceScreen(self.rpc, "/idle", idle_hold=True, transitions=self.table,
                                            clock=self.clock,
                                            schedule=lambda d, cb: self.timers.append((d, cb)))
 
@@ -192,50 +192,52 @@ class TransitionTests(unittest.TestCase):
     def played(self):
         return [(c[1], c[2]) for c in self.rpc.calls if c[0] == "play"]
 
-    def test_first_face_has_no_exit(self):
+    def test_first_face_is_shown_directly(self):
         out = self.screen.show("/think", 0)
-        self.assertEqual(out["lead_s"], 0.45)
-        self.assertEqual(self.played(), [("/think_in", 1)])
-        self.assertEqual(self.timers[0][0], 0.45)
-        self.run_timers()
-        self.assertEqual(self.played()[-1], ("/think", -1))
+        self.assertEqual(out["lead_s"], 0.0)
+        self.assertEqual(self.played(), [("/think", -1)])
+        self.assertEqual(self.timers, [])
 
-    def test_exit_matches_the_loop_phase(self):
+    def test_bridge_matches_the_loop_phase(self):
         self.screen.show("/think", 0)
-        self.run_timers()
-        self.clock.now += 0.45 + 2.5                # 循环播到 2.5 s：最近的退出段是 2.4 s 那段（第 4 段）
+        self.clock.now += 2.5                       # 循环播到 2.5 s：最近的是 2.4 s 那段（第 4 段）
         out = self.screen.show("/speak", 0)
-        self.assertEqual(out["lead_s"], 0.35 + 0.35)
+        self.assertEqual(out["lead_s"], 0.3)
+        self.assertEqual(self.played()[-1], ("/think_to_speak_04", 1))
+        self.assertEqual(self.timers[0][0], 0.3)
         self.run_timers()
-        self.assertEqual(self.played()[-3:], [("/think_out_04", 1), ("/speak_in", 1), ("/speak", -1)])
+        self.assertEqual(self.played()[-1], ("/speak", -1))
 
-    def test_return_to_idle_goes_through_the_exit(self):
+    def test_return_to_idle_goes_through_a_bridge(self):
         self.screen.show("/speak", 0)
-        self.run_timers()
-        self.clock.now += 0.35 + 6.0 * 3 + 0.1       # 第 4 遍刚开始：相位 0.1 → 第 0 段
+        self.clock.now += 6.0 * 3 + 0.1             # 第 4 遍刚开始：相位 0.1 → 第 0 段
         self.screen.clear()
         self.run_timers()
-        self.assertEqual(self.played()[-2:], [("/speak_out_00", 1), ("/idle", -1)])
+        self.assertEqual(self.played()[-2:], [("/speak_to_idle_00", 1), ("/idle", -1)])
         self.assertIsNone(self.screen.clear()["robot_state"])   # 已在空闲脸：不重发
 
-    def test_newer_switch_voids_pending_steps(self):
+    def test_newer_switch_voids_the_pending_target(self):
         self.screen.show("/think", 0)
-        pending = self.timers.pop()
-        self.screen.show("/speak", 0)                # 进入段还没播完就换脸
-        pending[1]()                                 # 旧的「接上思考循环」作废
-        self.assertNotIn(("/think", -1), self.played())
-        self.assertEqual(self.played()[-1], ("/think_out_00", 1))   # 进入段里按第 0 帧退出
-
-    def test_finished_single_play_has_no_exit(self):
-        self.screen.show("/think", 1)
-        self.run_timers()
-        self.clock.now += 0.45 + 5.0                 # 单次已播完（4.8 s）
         self.screen.show("/speak", 0)
-        self.assertEqual(self.played()[-1], ("/speak_in", 1))
+        pending = self.timers.pop()
+        self.screen.show("/idle", 0)                # 过渡段还没播完就又换脸
+        pending[1]()                                # 旧的「接上说话循环」作废
+        self.assertNotIn(("/speak", -1), self.played())
+        self.assertEqual(self.played()[-1], ("/speak_to_idle_00", 1))   # 过渡里按第 0 帧算
 
-    def test_rejected_first_step_changes_nothing(self):
+    def test_finished_single_play_is_cut_directly(self):
+        self.screen.show("/think", 1)
+        self.clock.now += 5.0                       # 单次已播完（4.8 s）
+        self.screen.show("/speak", 0)
+        self.assertEqual(self.played()[-1], ("/speak", -1))
+
+    def test_no_bridge_means_hard_cut(self):
         self.screen.show("/think", 0)
-        self.run_timers()
+        self.screen.show("/other", 0)
+        self.assertEqual(self.played()[-1], ("/other", -1))
+
+    def test_rejected_bridge_changes_nothing(self):
+        self.screen.show("/think", 0)
         self.rpc.reject.add("play")
         with self.assertRaises(Rejected):
             self.screen.show("/speak", 0)
@@ -244,17 +246,17 @@ class TransitionTests(unittest.TestCase):
 
     def test_reassert_skips_transitions(self):
         self.screen.show("/think", 0)
-        self.run_timers()
         self.screen.reassert()
         self.assertEqual(self.played()[-1], ("/think", -1))
 
     def test_arbiter_adds_the_lead_to_single_play_timers(self):
         timers = []
+        self.screen.show("/idle", 0)
         arbiter = FaceArbiter(self.screen, {"on_hearing": {"e_path": "/think", "repeat": 1}},
                               clock=self.clock, schedule=lambda d, cb: timers.append(d),
                               duration_of={"/think": 4.8}.get)
         arbiter.on_hook("on_hearing")
-        self.assertAlmostEqual(timers[0], 0.45 + 4.8 - FaceArbiter.HANDBACK_EARLY_SEC)
+        self.assertAlmostEqual(timers[0], 0.3 + 4.8 - FaceArbiter.HANDBACK_EARLY_SEC)
 
 
 class ArbiterTests(unittest.TestCase):
