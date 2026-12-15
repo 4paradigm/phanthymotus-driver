@@ -166,6 +166,32 @@ def test_rpc_and_interrupt(env):
     clients["speak"].remove_pending_request.assert_called_once()
 
 
+@pytest.mark.parametrize("method,uncertain", [("service_is_ready", False), ("call_async", True)])
+def test_speech_sdk_exception_replies_and_cleans_up(env, method, uncertain):
+    session, clients, replies = env
+    trace = "q1-tts-" + "a" * 32
+    sdk_method = getattr(clients["speak"], method)
+    sdk_method.side_effect = RuntimeError("SDK disconnected")
+    reader, writer = mp.Pipe(duplex=False)
+    with reader, writer:
+        begin(env, args={"text": "test", "_trace": trace, "_completion": writer})
+        assert replies == [("reply", "a", {
+            "ret": 1, "error": "sdk_error", "message": "SDK disconnected",
+            "execution_uncertain": uncertain,
+        })]
+        assert not session.pending
+        if uncertain:
+            # The SDK may already have sent the request. Keep tracking playback
+            # until a terminal status arrives or the playback deadline expires.
+            assert not reader.poll()
+            with patch("tts.time.monotonic", return_value=session.playing[trace][1]):
+                session.tick()
+        assert reader.poll()
+        assert reader.recv()["state"] == "failed"
+        assert trace not in session.playing
+        sdk_method.assert_called_once()
+
+
 @pytest.mark.parametrize("ready", [False, True])
 def test_sentence_stop_preserves_other_playback(env, ready):
     s, clients, replies = env
