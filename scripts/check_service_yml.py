@@ -67,7 +67,6 @@ OWN_PROFILE = {
                               'robot-interface profile; core-domain publishers run in '
                               'separate spawned processes using a loopback-only profile '
                               'and bounded IPC queues (domain_bridge.py).',
-    'deep_robotics/lynx_m20': 'the bridge loads the mounted Core profile in a separate process.',
 }
 
 REQUIRED_ENV = {
@@ -126,7 +125,7 @@ def check(path, driver):
 
     gap = KNOWN_GAPS.get(driver)
 
-    if MOUNT not in volumes and (driver not in OWN_PROFILE or profile_env):
+    if MOUNT not in volumes and driver not in OWN_PROFILE:
         # A read-write mount also works, but ro is the intent and a typo'd path is the
         # failure mode we are actually guarding against: Docker silently creates a
         # *directory* of that name, FastDDS falls back to every interface, nothing logs.

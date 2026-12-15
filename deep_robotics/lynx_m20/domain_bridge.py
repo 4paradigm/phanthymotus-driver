@@ -1,98 +1,183 @@
-"""Publish to Agent Core using a separate loopback-only Fast DDS profile."""
+"""Process-isolated Core DDS publishing with bounded per-topic queues."""
+from __future__ import annotations
 
 import multiprocessing
 import os
 import signal
-from contextlib import suppress
+import threading
+from pathlib import Path
 from queue import Empty, Full
 from types import SimpleNamespace
 
 
-class CoreBridge:
-    def __init__(self, profile, domain):
-        if not os.path.isfile(profile):
-            raise RuntimeError(f"Missing Agent Core DDS profile: {profile}")
-        self.context = multiprocessing.get_context("spawn")
-        self.stop, self.ready = self.context.Event(), self.context.Event()
-        self.lanes = []
-        self.closing = False
-        self.worker = self.context.Process(target=_publish_core, daemon=True,
-                                           args=(profile, domain, self.lanes, self.stop, self.ready))
+def enqueue_sample(pending, sample, *, latest_only):
+    """Keep newest continuous samples; never evict an accepted ordered event."""
+    try:
+        pending.put_nowait(sample)
+        return True
+    except Full:
+        if not latest_only:
+            return False
+    try:
+        pending.get_nowait()
+    except Empty:
+        pass
+    try:
+        pending.put_nowait(sample)
+        return True
+    except Full:
+        return False
 
-    def create_publisher(self, msg_type, topic, depth):
-        pending = self.context.Queue(maxsize=depth)
-        pending.cancel_join_thread()  # A stopped reader may leave a full pipe at shutdown.
-        failed = self.context.RawValue("b", False)
-        self.lanes.append((pending, msg_type, topic, depth, failed))
+
+CORE_DOMAIN = 42
+
+
+class CoreBridge:
+    def __init__(self, profile):
+        if not Path(profile).is_file():
+            raise RuntimeError(f"Missing Agent Core FastDDS profile: {profile}")
+        self._profile = str(profile)
+        self._context = multiprocessing.get_context("spawn")
+        self._stop = self._context.Event()
+        self._lanes = []
+        self._worker = None
+
+    def create_publisher(self, msg_type, topic, depth, *, latest_only=None):
+        from rclpy.serialization import serialize_message
+
+        if self._worker is not None or self._stop.is_set():
+            raise RuntimeError("Register Core publishers before bridge startup")
+        depth = int(depth)
+        if depth < 1 or any(lane[1] == str(topic) for lane in self._lanes):
+            raise ValueError("Invalid queue depth or duplicate Core topic")
+        if latest_only is None:
+            latest_only = not str(topic).endswith("/motion_events")
+        pending = self._context.Queue(maxsize=1 if latest_only else depth)
+        package = msg_type.__module__.split(".", 1)[0]
+        failed = self._context.RawValue("b", False)
+        self._lanes.append((pending, str(topic), f"{package}/msg/{msg_type.__name__}", depth, failed))
+        dropped = 0
+        lock = threading.Lock()
 
         def publish(message):
-            if self.closing or self.worker.exitcode is not None:
+            nonlocal dropped
+            if self._stop.is_set() or (self._worker is not None and not self._worker.is_alive()):
+                # The watchdog initiates safe shutdown; telemetry failures must
+                # not prevent the existing motion-stop and resource cleanup.
                 return
-            with suppress(Full, ValueError):  # A concurrent read or shutdown can change the queue.
-                if pending.full():
-                    with suppress(Empty):
-                        pending.get_nowait()
-                pending.put_nowait(message)
+            encoded = serialize_message(message)
+            with lock:
+                try:
+                    accepted = enqueue_sample(pending, encoded, latest_only=latest_only)
+                except ValueError:
+                    if self._stop.is_set():
+                        return
+                    raise
+                if not accepted:
+                    dropped += 1
+                    if dropped == 1 or dropped % 100 == 0:
+                        print(f"[dds-bridge] dropped samples topic={topic!r} count={dropped}", flush=True)
+
         return SimpleNamespace(publish=publish)
 
     def start(self):
-        self.worker.start()
-        if not self.ready.wait(5) or not self.worker.is_alive():
+        if self._worker is not None or self._stop.is_set():
+            raise RuntimeError("Core bridge already started or stopped")
+        ready = self._context.Event()
+        self._worker = self._context.Process(
+            target=_publish_core,
+            args=(self._profile, CORE_DOMAIN, self._lanes, self._stop, ready),
+            name="lynx-m20-core-dds", daemon=True,
+        )
+        try:
+            self._worker.start()
+            for _ in range(100):
+                if ready.wait(0.1) and self._worker.is_alive():
+                    break
+                if not self._worker.is_alive():
+                    raise RuntimeError("Agent Core DDS publisher exited during startup")
+            else:
+                raise RuntimeError("Agent Core DDS publisher did not start")
+        except BaseException:
             self.destroy_node()
-            raise RuntimeError("Agent Core DDS publishers did not start")
+            raise
+        threading.Thread(target=self._monitor_worker, daemon=True,
+                         name="lynx-m20-core-watchdog").start()
 
     def errors(self):
-        dead = self.worker.exitcode is not None
+        dead = self._worker is not None and not self._worker.is_alive()
         return {topic: "worker_exited" if dead else "publish_failed"
-                for _, _, topic, _, failed in self.lanes if dead or failed.value}
+                for _, topic, _, _, failed in self._lanes if dead or failed.value}
 
-    def check_worker(self):
-        # A dead reader may leave broken queues. Let Compose restart the cleanly stopped driver.
-        if not self.closing and self.worker.exitcode is not None:
-            self.closing = True
-            self.ready.clear()
-            print(f"[dds] Core publisher exited ({self.worker.exitcode}), stopping driver", flush=True)
-            signal.raise_signal(signal.SIGTERM)
+    def _monitor_worker(self):
+        # Reuse the existing Driver shutdown/restart lifecycle, rather than
+        # keep an HTTP endpoint registered after all Core telemetry stops.
+        while not self._stop.wait(0.25):
+            if self._worker is not None and not self._worker.is_alive():
+                if not self._stop.is_set():
+                    os.kill(os.getpid(), signal.SIGTERM)
+                return
 
     def destroy_node(self):
-        self.closing = True
-        if self.worker.is_alive():
-            self.stop.set()
-        self.worker.join(timeout=1)
-        if self.worker.is_alive():
-            self.worker.kill()
-            self.worker.join(timeout=1)
-        for pending, *_ in self.lanes:
+        if self._stop.is_set():
+            return
+        self._stop.set()
+        if self._worker is not None and self._worker.pid is not None:
+            self._worker.join(timeout=2)
+            if self._worker.is_alive():
+                self._worker.terminate()
+                self._worker.join(timeout=1)
+            if self._worker.is_alive():
+                self._worker.kill()
+                self._worker.join(timeout=1)
+        for pending, *_ in self._lanes:
+            pending.cancel_join_thread()
             pending.close()
 
 
 def _publish_core(profile, domain, lanes, stop, ready):
-    from common import logsafe
-    logsafe.install()
-    os.environ.pop("FASTDDS_DEFAULT_PROFILES_FILE", None)
+    # A spawned child selects its own profile before any ROS participant.
+    for key in ("FASTDDS_DEFAULT_PROFILES_FILE", "FASTDDS_BUILTIN_TRANSPORTS",
+                "ROS_DISCOVERY_SERVER", "ROS_SUPER_CLIENT"):
+        os.environ.pop(key, None)
     os.environ["FASTRTPS_DEFAULT_PROFILES_FILE"] = profile
+    os.environ["ROS_DOMAIN_ID"] = str(domain)
+    os.environ["RMW_IMPLEMENTATION"] = "rmw_fastrtps_cpp"
+    os.environ["ROS_LOCALHOST_ONLY"] = "0"
+    from common import logsafe
+    logsafe.install(check_fd=False)
+
     import rclpy
     from rclpy.node import Node
+    from rclpy.serialization import deserialize_message
+    from rosidl_runtime_py.utilities import get_message
+
     rclpy.init(domain_id=domain)
     node = Node("lynx_m20_driver_core")
     try:
-        publishers = [(pending, node.create_publisher(cls, topic, depth), topic, failed)
-                      for pending, cls, topic, depth, failed in lanes]
+        publishers = []
+        for pending, topic, type_name, depth, failed in lanes:
+            msg_type = get_message(type_name)
+            # Preserve the existing integer-depth (reliable) publisher QoS.
+            publishers.append((pending, msg_type, node.create_publisher(msg_type, topic, depth), topic, failed))
         ready.set()
-        while not stop.wait(0.005):
-            for pending, publisher, topic, failed in publishers:
+        while not stop.is_set():
+            for pending, msg_type, publisher, topic, failed in publishers:
                 try:
-                    message = pending.get_nowait()
+                    data = pending.get_nowait()
                 except Empty:
                     continue
                 try:
-                    publisher.publish(message)
+                    publisher.publish(deserialize_message(data, msg_type))
                     failed.value = False
                 except Exception as exc:
                     if not failed.value:
-                        print(f"[dds] {topic} publish failed ({type(exc).__name__})", flush=True)
+                        print(f"[dds-bridge] {topic} publish failed ({type(exc).__name__})", flush=True)
                     failed.value = True
+            stop.wait(0.005)
     finally:
-        ready.clear()
-        node.destroy_node()
-        rclpy.try_shutdown()
+        try:
+            node.destroy_node()
+        finally:
+            if rclpy.ok():
+                rclpy.shutdown()

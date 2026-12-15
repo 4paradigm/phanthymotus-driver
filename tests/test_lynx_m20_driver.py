@@ -335,6 +335,61 @@ class LynxM20ContractTests(unittest.TestCase):
         sleep = plugin.dispatch("auto_sleep", {"enabled": True, "minutes": 10})
         self.assertEqual({"Auto": True, "Sleep": False, "Time": 10}, sleep["items"])
 
+    def test_all_card_lifecycle_dispatch_is_separate_from_business_commands(self):
+        from unittest.mock import Mock
+        from common.vendor_runtime import DriverBundle
+
+        nodes = Mock()
+        nodes.state_output = [{"topic": "/host/lynx_m20/state", "format": "data/json"}]
+        nodes.streams = {"imu": {"topic": "/host/lynx_m20/imu", "format": "data/json"},
+                         "odometry": {"topic": "/host/lynx_m20/odometry", "format": "data/odometry"}}
+        nodes.rtsp_streams = {"camera_front": {"url": "rtsp://robot/front", "format": "video/h265"}}
+        nodes.motion_event_topic = "/host/lynx_m20/motion_events"
+        plugins = [m20.M20StatePlugin(nodes), m20.M20MotionPlugin(nodes),
+                   m20.M20MotionEventsPlugin(nodes), m20.M20ChargePlugin(nodes),
+                   m20.M20DevicePlugin(nodes), m20.M20ProNavigationPlugin(nodes)]
+        bundle = DriverBundle(plugins)
+        for definition in bundle.get_all_tools():
+            name = definition["name"]
+            with self.subTest(card=name):
+                nodes.reset_mock()
+                self.assertEqual("ready", bundle.dispatch(name, {"action": "info"})["state"])
+                expected = "running" if definition.get("topic_out") else "ready"
+                self.assertEqual(expected, bundle.dispatch(name, {"action": "start"})["state"])
+                self.assertEqual("idle", bundle.dispatch(name, {"action": "stop"})["state"])
+                nodes.native.request.assert_not_called()
+                nodes.charge_pub.publish.assert_not_called()
+                nodes.publish_motion_state.assert_not_called()
+                nodes.publish_motion_event.assert_not_called()
+                if name == "motion":
+                    nodes.stop_velocity.assert_called_once()
+                else:
+                    nodes.stop_velocity.assert_not_called()
+                nodes.close.assert_not_called()
+
+    def test_charging_actions_have_distinct_names_and_keep_protocol(self):
+        from unittest.mock import Mock
+        nodes = Mock()
+        plugin = m20.M20ChargePlugin(nodes)
+        actions = plugin.get_tool()["inputSchema"]["properties"]["action"]["enum"]
+        self.assertEqual({"start_charging", "stop_charging", "reset"}, set(actions))
+        for action, value in (("start_charging", 1), ("stop_charging", 0), ("reset", 2)):
+            plugin.dispatch(action, {"transport": "native"})
+            nodes.native.request.assert_called_with(2, 24, {"Charge": value})
+        nodes.reset_mock()
+        with self.assertRaises(ValueError):
+            plugin.dispatch("unknown", {})
+        nodes.native.request.assert_not_called()
+
+    def test_unknown_device_and_navigation_actions_fail_without_commands(self):
+        from unittest.mock import Mock
+        for cls in (m20.M20DevicePlugin, m20.M20ProNavigationPlugin):
+            nodes = Mock()
+            plugin = cls(nodes)
+            with self.assertRaises(ValueError):
+                plugin.dispatch("unknown", {"enabled": True, "x": 1, "y": 2, "yaw": 0})
+            nodes.native.request.assert_not_called()
+
     def test_standard_and_pro_boundaries_are_explicit(self):
         config = (DRIVER / "config.yaml").read_text()
         source = (DRIVER / "device.py").read_text()
@@ -377,6 +432,11 @@ class LynxM20ContractTests(unittest.TestCase):
         text_suffixes = {".md", ".py", ".yaml", ".yml", ".txt", ""}
         files = [path for path in DRIVER.glob("*") if path.suffix in text_suffixes]
         stale = [str(path) for path in files if path.is_file() and old_model in path.read_text().lower()]
+        # The repository also supports the other robot; only inspect the M20 rows.
+        for path in (ROOT / "README.md", ROOT / "README_zh.md"):
+            rows = [line for line in path.read_text(encoding="utf-8").splitlines() if "deep_robotics/lynx_m20" in line]
+            if any(old_model in row.lower() for row in rows):
+                stale.append(str(path))
         self.assertEqual([], stale)
 
     def test_build_selector_metadata_is_english(self):
@@ -391,6 +451,7 @@ class LynxM20LidarDeploymentTests(unittest.TestCase):
         self.nodes.lock = threading.Lock()
         self.nodes.values, self.nodes._received_at = {}, {}
         self.nodes.robot = Mock()
+        self.nodes.core = SimpleNamespace(errors=dict)
         self.nodes.native = protocol.BasicServerClient({})
         self.nodes.streams = {"lidar": {"topic": "/core/lidar", "robot_topic": "/LIDAR/POINTS"}}
 
@@ -474,7 +535,9 @@ class LynxM20LidarDeploymentTests(unittest.TestCase):
         robot, core, outputs = Mock(), Mock(), {}
         core.create_publisher.side_effect = lambda cls, topic, depth: outputs.setdefault(topic, Mock())
         modules = {name: Mock() for name in ("drdds.msg", "nav_msgs.msg", "sensor_msgs.msg", "rclpy.qos")}
-        modules["rclpy.node"] = Mock(Node=Mock(side_effect=[robot, core]))
+        modules["rclpy.node"] = Mock(Node=Mock(return_value=robot))
+        modules["domain_bridge"] = Mock(CoreBridge=Mock(return_value=core))
+        core.errors.return_value = {}
         array_type = Mock(side_effect=SimpleNamespace)
         modules["std_msgs.msg"] = SimpleNamespace(String=SimpleNamespace, UInt8MultiArray=array_type)
         with (patch.dict(sys.modules, modules), patch.dict(os.environ, {}, clear=True), patch("threading.Thread")):
@@ -511,24 +574,28 @@ class LynxM20LidarDeploymentTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         core = str(Path(temp.name) / "core.xml")
         Path(core).write_text("<dds/>")
-        config = {"basic_server": {"host": "10.21.33.103"}}
+        config = {"basic_server": {"host": "10.21.33.103"}, "ros": {"core_domain_id": None}}
 
         def check_profiles(*_, config):
             self.assertIsNone(config["ros"]["core_domain_id"])
-            self.assertEqual(42, config["ros"]["bridge_domain_id"])
             robot = os.environ["FASTRTPS_DEFAULT_PROFILES_FILE"]
             xml = ET.parse(robot)
             for tag in ("interfaceWhiteList", "defaultUnicastLocatorList", "metatrafficUnicastLocatorList"):
                 addresses = xml.findall(f".//{{*}}{tag}//{{*}}address")
                 self.assertEqual(["127.0.0.1", "10.21.33.212"], [a.text for a in addresses])
-            with patch.object(bridge.multiprocessing, "get_context") as context:
-                bridge.CoreBridge(os.environ["M20_CORE_FASTDDS_PROFILE"], 42).start()
+            with patch.object(bridge.multiprocessing, "get_context") as context, patch("threading.Thread"):
+                publisher = bridge.CoreBridge(os.environ["M20_CORE_FASTDDS_PROFILE"])
+                publisher._stop.is_set.return_value = False
+                publisher.start()
+                publisher._stop.is_set.return_value = True
             context.assert_called_once_with("spawn")
             context.return_value.Process.return_value.start.assert_called_once()
             worker = context.return_value.Process.call_args.kwargs
             ros = Mock()
             ros.init.side_effect = lambda **_: self.assertEqual(core, os.environ["FASTRTPS_DEFAULT_PROFILES_FILE"])
-            with (patch.dict(sys.modules, {"rclpy": ros, "rclpy.node": Mock()}), patch("common.logsafe.install"),
+            modules = {"rclpy": ros, "rclpy.node": Mock(), "rclpy.serialization": Mock(),
+                       "rosidl_runtime_py.utilities": Mock()}
+            with (patch.dict(sys.modules, modules), patch("common.logsafe.install"),
                   patch.dict(os.environ, {"FASTDDS_DEFAULT_PROFILES_FILE": robot})):
                 worker["target"](*worker["args"])
                 self.assertNotIn("FASTDDS_DEFAULT_PROFILES_FILE", os.environ)
@@ -536,7 +603,7 @@ class LynxM20LidarDeploymentTests(unittest.TestCase):
             self.assertEqual(robot, os.environ["FASTRTPS_DEFAULT_PROFILES_FILE"])
 
         for setting in ({}, {"M20_MODEL_VARIANT": "pro"}, {"M20_MODEL_VARIANT_DEFAULT": "pro"}):
-            env = {"M20_CORE_FASTDDS_PROFILE": core, **setting}
+            env = {"M20_CORE_FASTDDS_PROFILE": core, "FASTRTPS_DEFAULT_PROFILES_FILE": core, **setting}
             with (patch.dict(os.environ, env, clear=True), patch.object(entry.socket, "socket") as factory,
                   patch.object(entry, "load_config", return_value=config.copy()),
                   patch.object(entry, "run_driver", side_effect=check_profiles) as run):
@@ -551,30 +618,33 @@ class LynxM20LidarDeploymentTests(unittest.TestCase):
         front, rear, stop, node = Mock(), Mock(), Mock(), Mock()
         front.publish.side_effect = [RuntimeError(), None]
         node.create_publisher.side_effect = [front, rear]
-        lanes = [(Mock(), str, name, 1, SimpleNamespace(value=False)) for name in ("front", "rear")]
-        stop.wait.side_effect = [False, False, True]
+        lanes = [(Mock(), name, "std_msgs/msg/UInt8MultiArray", 1, SimpleNamespace(value=False))
+                 for name in ("front", "rear")]
+        stop.is_set.side_effect = [False, False, True]
         errors = []
         rear.publish.side_effect = lambda _: errors.append(bool(lanes[0][-1].value))
-        modules = {"rclpy": Mock(), "rclpy.node": Mock(Node=Mock(return_value=node))}
+        modules = {"rclpy": Mock(), "rclpy.node": Mock(Node=Mock(return_value=node)),
+                   "rclpy.serialization": Mock(), "rosidl_runtime_py.utilities": Mock()}
         with patch.dict(sys.modules, modules), patch("common.logsafe.install"), patch.dict(os.environ):
             bridge._publish_core("core.xml", 42, lanes, stop, Mock())
         self.assertEqual([True, False], errors)
 
     def test_dead_dds_worker_marks_stream_and_requests_restart_once(self):
         bridge = load("m20_bridge", DRIVER / "domain_bridge.py")
-        with patch.object(bridge.multiprocessing, "get_context") as context:
-            core = self.nodes.bridge = bridge.CoreBridge(__file__, 42)
+        with patch.object(bridge.multiprocessing, "get_context") as context, patch.dict(sys.modules, {"rclpy.serialization": Mock()}):
+            core = self.nodes.core = bridge.CoreBridge(__file__)
+            core._stop.is_set.return_value = False
             publisher = core.create_publisher(str, "/core/lidar", 1)
-        core.worker.exitcode = 1
+        core._worker = Mock(exitcode=1)
+        core._worker.is_alive.return_value = False
         publisher.publish("lost")
         context.return_value.Queue.return_value.put_nowait.assert_not_called()
         self.assertEqual("publish_error", self.nodes.lidar_status("lidar")["state"])
         self.assertEqual({"/core/lidar": "worker_exited"}, self.nodes.snapshot()["publish_errors"])
-        with patch.object(bridge.signal, "raise_signal") as signal:
-            core.check_worker()
-            core.check_worker()
-            signal.assert_called_once_with(bridge.signal.SIGTERM)
-        core.ready.clear.assert_called_once()
+        core._stop.wait.return_value = False
+        with patch.object(bridge.os, "kill") as kill:
+            core._monitor_worker()
+            kill.assert_called_once_with(os.getpid(), bridge.signal.SIGTERM)
 
     def test_robot_dds_rejects_unassigned_address(self):
         entry = load_entry()
@@ -582,7 +652,7 @@ class LynxM20LidarDeploymentTests(unittest.TestCase):
               patch.object(entry.socket, "socket") as factory):
             factory.return_value.__enter__.return_value.bind.side_effect = OSError("not assigned")
             with self.assertRaisesRegex(ValueError, "Cannot select"):
-                entry.configure_robot_dds({"ros": {"robot_dds_address": "10.21.33.99"}}, Path(tmp))
+                entry.configure_body_dds(Path(tmp) / "body.xml", {"ros": {"robot_dds_address": "10.21.33.99"}})
 
 
 if __name__ == "__main__":

@@ -31,6 +31,7 @@ from pathlib import Path
 import numpy as np
 
 from estop import EStopPlugin
+from leg_odometry import AdamLegOdometry, odom_interface as leg_odom_interface
 from battery_status import BatteryStatusReceiver
 try:
     from common import lifecycle as _lifecycle
@@ -660,11 +661,14 @@ class _StatePublisherNode(Node):
 
     _BATTERY_INTERVAL_S = 1.0
 
-    def __init__(self, namespace: str, variant: str, publish_rate_hz: float):
+    def __init__(self, namespace: str, variant: str, publish_rate_hz: float,
+                 leg_odom_enabled: bool = True, leg_odom_rate_hz: float = 10.0):
         super().__init__("adam_state_publisher")
         self._namespace = namespace
         self._variant = variant
         self._joints = VARIANT_JOINTS[variant]
+        self._leg_odom_enabled = bool(leg_odom_enabled and str(variant).lower() == "pro")
+        self._leg_odom_rate_hz = max(1.0, min(50.0, float(leg_odom_rate_hz)))
 
         qos = _reliable_qos()
 
@@ -673,32 +677,92 @@ class _StatePublisherNode(Node):
         self._topic_battery = f"/{namespace}/state/battery"
         self._topic_robot_state = f"/{namespace}/state/robot"
         self._topic_motor_state = f"/{namespace}/state/motors"
+        self._topic_leg_odom_json = f"/{namespace}/state/leg_odometry"
+        self._topic_leg_odom = f"/{namespace}/state/odom"
 
         self._pub_skeleton = self.create_publisher(String, self._topic_skeleton, qos)
         self._pub_imu = self.create_publisher(String, self._topic_imu, qos)
         self._pub_battery = self.create_publisher(String, self._topic_battery, qos)
         self._pub_robot_state = self.create_publisher(String, self._topic_robot_state, qos)
         self._pub_motor_state = self.create_publisher(String, self._topic_motor_state, qos)
+        self._pub_leg_odom_json = (
+            self.create_publisher(String, self._topic_leg_odom_json, qos)
+            if self._leg_odom_enabled else None
+        )
+        self._pub_leg_odom = (
+            self.create_publisher(String, self._topic_leg_odom, qos)
+            if self._leg_odom_enabled else None
+        )
+        self._leg_odom = (
+            AdamLegOdometry(rate_hz=self._leg_odom_rate_hz)
+            if self._leg_odom_enabled else None
+        )
 
         self._battery_receiver = None
         self._latest_state = None
         self._latest_state_at_ms = None
         self._active = False
+        self._leg_odom_active = self._leg_odom_enabled
         self._lock = threading.Lock()
 
         interval = 1.0 / publish_rate_hz
         self._timer = self.create_timer(interval, self._publish)
         self._battery_timer = self.create_timer(
             self._BATTERY_INTERVAL_S, self._publish_battery)
+        self._leg_odom_timer = (
+            self.create_timer(1.0 / self._leg_odom_rate_hz, self._publish_leg_odom)
+            if self._leg_odom_enabled else None
+        )
 
     def update_state(self, state):
+        now_s = time.monotonic()
+        now_ms = int(time.time() * 1000)
         with self._lock:
             self._latest_state = state
-            self._latest_state_at_ms = int(time.time() * 1000)
+            self._latest_state_at_ms = now_ms
+            leg_odom_active = self._active and self._leg_odom_active
+        if leg_odom_active and self._leg_odom is not None and state is not None:
+            motors = getattr(state, "motor_state", None)
+            imu = getattr(state, "imu_state", None)
+            if motors is not None and len(motors) >= 12 and imu is not None:
+                try:
+                    motor_q = [float(motors[i].q) for i in range(12)]
+                    quat = tuple(float(v) for v in list(imu.quaternion)[:4])
+                    gyro = tuple(float(v) for v in list(imu.gyroscope)[:3])
+                    self._leg_odom.update(motor_q, quat, gyro, now_s, now_ms)
+                except Exception:
+                    pass
+
+    def set_leg_odom_active(self, active: bool):
+        """Enable or pause leg odometry acquisition/publishing while preserving pose."""
+        with self._lock:
+            self._leg_odom_active = bool(active)
+        if not active and self._leg_odom is not None:
+            self._leg_odom.pause()
+
+    def _publish_leg_odom(self):
+        with self._lock:
+            active = self._active and self._leg_odom_active
+        if not active or self._leg_odom is None:
+            return
+        samples = self._leg_odom.build_samples(now_s=time.monotonic())
+        if samples is None:
+            return
+        flat_sample, odom_sample = samples
+        if self._pub_leg_odom_json is not None:
+            msg_json = String()
+            msg_json.data = json.dumps(flat_sample)
+            self._pub_leg_odom_json.publish(msg_json)
+        if self._pub_leg_odom is not None:
+            msg_odom = String()
+            msg_odom.data = json.dumps(odom_sample)
+            self._pub_leg_odom.publish(msg_odom)
 
     def set_active(self, active: bool):
         with self._lock:
             self._active = bool(active)
+        if not active and self._leg_odom is not None:
+            self._leg_odom.pause()
 
     def _publish(self):
         with self._lock:
@@ -803,7 +867,22 @@ class StatePlugin:
         self._poll_stop_event = None
 
         rate = plugin_config.get("publish_rate_hz", 50)
-        self._node = _StatePublisherNode(namespace, variant, rate)
+        leg_odom_cfg = kwargs.get("leg_odometry_config") or {}
+        self._leg_odom_enabled = bool(
+            leg_odom_cfg.get("enabled", True) and str(variant).lower() == "pro"
+        )
+        self._leg_odom_rate_hz = max(
+            1.0, min(50.0, float(leg_odom_cfg.get("publish_rate_hz", 10.0)))
+        )
+        self._leg_odom_interface = (
+            leg_odom_interface(self._leg_odom_rate_hz)
+            if self._leg_odom_enabled else None
+        )
+        self._node = _StatePublisherNode(
+            namespace, variant, rate,
+            leg_odom_enabled=self._leg_odom_enabled,
+            leg_odom_rate_hz=self._leg_odom_rate_hz,
+        )
         executor.add_node(self._node)
         battery_cfg = plugin_config.get("battery_pac", {})
         self._battery_receiver = BatteryStatusReceiver(
@@ -877,6 +956,20 @@ class StatePlugin:
                     {"topic": self._node._topic_battery, "format": "data/json"}
                 ],
             },
+            *([{
+                "name": "leg_odometry",
+                "type": "sensor",
+                "description": (
+                    "Adam Pro read-only kinematic leg odometry from 12 leg joints "
+                    "and IMU — flat data/json dashboard stream plus standard "
+                    "motus.odom/1 on state/odom"
+                ),
+                "inputSchema": {"type": "object", "properties": {}},
+                "topic_out": [
+                    {"topic": self._node._topic_leg_odom_json, "format": "data/json"},
+                    {"topic": self._node._topic_leg_odom, "format": "state/odom"},
+                ],
+            }] if self._leg_odom_enabled else []),
         ]
 
     def start(self):
@@ -938,6 +1031,33 @@ class StatePlugin:
         self._cleanup(resources)
 
     def dispatch(self, action: str, args: dict) -> dict:
+        if args.get("_tool_name") == "leg_odometry":
+            leg_topics = [
+                {"topic": self._node._topic_leg_odom_json, "format": "data/json"},
+                {"topic": self._node._topic_leg_odom, "format": "state/odom"},
+            ]
+            if action == "start":
+                if not self._running:
+                    self.start()
+                self._node.set_leg_odom_active(True)
+                return {
+                    "state": "running",
+                    "odom_interface": self._leg_odom_interface,
+                    "topic_out": leg_topics,
+                }
+            if action == "stop":
+                self._node.set_leg_odom_active(False)
+                return {
+                    "state": "idle",
+                    "topic_out": leg_topics,
+                }
+            if action in ("info", "leg_odometry"):
+                leg_running = self._running and self._node._leg_odom_active
+                return {
+                    "state": "running" if leg_running else "idle",
+                    "odom_interface": self._leg_odom_interface,
+                    "topic_out": leg_topics,
+                }
         if args.get("_tool_name") == "battery" and action in ("get", "info", "battery"):
             return {"state": "running" if self._running else "idle",
                     "data": self._node.battery_data(),
@@ -5003,6 +5123,7 @@ class AdamDeviceBundle:
                 plugins_cfg.get("state", {}), namespace, executor,
                 variant=variant,
                 dds_lowstate_sub=dds_lowstate_sub,
+                leg_odometry_config=plugins_cfg.get("leg_odometry", {}),
                 pac_url=plugins_cfg.get("estop", {}).get("pac_url") or
                     "http://{}:8626".format(os.environ.get("GRPC_HOST", config.get("grpc_host", "localhost"))),
             )
