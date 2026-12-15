@@ -67,7 +67,9 @@ class PiperDiagnosticTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         motion_env = patch.dict('os.environ', {'PIPER_MOTION_ENABLED': '0'})
         motion_env.start(); self.addCleanup(motion_env.stop)
-        self.plugins = build_plugins({'data_dir': self.tmp.name, 'async_actions': False}, 'agilex', None)
+        self.plugins = build_plugins({'data_dir': self.tmp.name, 'async_actions': False,
+                                      'garment_detection': {'weights': '/opt/models/garment/model.pt'}},
+                                     'agilex', None)
         self.runtime, self.background = self.plugins[:2]
         self.background.auto_connect = False
         self.runtime.factory = IntentDriver
@@ -86,7 +88,8 @@ class PiperDiagnosticTests(unittest.TestCase):
             self.assertEqual(method, 'tools/call')
             name, args = params['name'], params['arguments']
             self.assertIn((name, args.get('action')),
-                          [('arm_control', 'info'), ('model', None), ('piper_camera_live', 'info'), ('piper_camera_depth', 'info'),
+                          [('arm_control', 'info'), ('model', None), ('piper_camera_live', 'info'),
+                           ('piper_camera_depth', 'info'), ('garment_detection', 'info'),
                            ('piper_photo', 'capture'), ('piper_photo', 'info')])
             value = self.bundle.dispatch(name, args)
             if name == 'arm_control':
@@ -105,13 +108,16 @@ class PiperDiagnosticTests(unittest.TestCase):
                 self.runtime.config['can_interface'] = 'can1'
                 result = diagnose.diagnose('http://fake/mcp')
                 self.assertTrue(result['passed'], result['errors'])
-                self.assertEqual(set(result['cards']), {'arm_control', 'joints', 'model', 'piper_photo', 'piper_camera_live', 'piper_camera_depth'})
+                self.assertEqual(set(result['cards']), {'arm_control', 'joints', 'model', 'piper_photo',
+                                                       'piper_camera_live', 'piper_camera_depth',
+                                                       'garment_detection', 'garment_folding'})
                 calls = [p for method, p in self.requests if method == 'tools/call']
                 self.assertEqual(calls, [
                     {'name': 'arm_control', 'arguments': {'action': 'info'}},
                     {'name': 'model', 'arguments': {}},
                     {'name': 'piper_camera_live', 'arguments': {'action': 'info'}},
                     {'name': 'piper_camera_depth', 'arguments': {'action': 'info'}},
+                    {'name': 'garment_detection', 'arguments': {'action': 'info'}},
                     {'name': 'arm_control', 'arguments': {'action': 'info'}}])
                 self.host.assert_any_call(['ip', '-details', 'link', 'show', 'can1'])
                 self.assertTrue(result['unchanged'])

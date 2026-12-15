@@ -1,5 +1,6 @@
 """PiPER's RealSense depth stream, read beside the V4L2 color stream."""
 from contextlib import ExitStack
+from copy import deepcopy
 from functools import partial
 import math
 import os
@@ -52,6 +53,52 @@ def intrinsics(profile):
                 vendor={'realsense_distortion_model': model})
 
 
+def color_profile(device, rs):
+    """Pick the matching 640x480 color profile without opening the color sensor."""
+    try:
+        sensor = device.first_color_sensor()
+    except Exception:
+        return None
+    profiles = [profile.as_video_stream_profile() for profile in sensor.get_stream_profiles()
+                if profile.stream_type() == rs.stream.color
+                and profile.format() in (rs.format.yuyv, rs.format.rgb8, rs.format.bgr8)
+                and 0 < profile.fps() <= 30
+                and (profile.width(), profile.height()) == (WIDTH, HEIGHT)]
+    return max(profiles, key=lambda profile: profile.fps()) if profiles else None
+
+
+def depth_to_color(profile, color):
+    """Factory depth-to-color extrinsics, rotation column-major, translation in m."""
+    import numpy as np
+
+    extrinsics = profile.get_extrinsics_to(color)
+    rotation = [float(value) for value in extrinsics.rotation]
+    translation = [float(value) for value in extrinsics.translation]
+    if (len(rotation) != 9 or len(translation) != 3
+            or not all(map(math.isfinite, (*rotation, *translation)))
+            or not abs(np.linalg.det(np.asarray(rotation).reshape(3, 3, order="F"))) > .99
+            or not 0 < np.linalg.norm(translation) < 1):
+        raise ValueError('RealSense reported invalid depth-to-color extrinsics')
+    return dict(rotation=rotation, translation=translation)
+
+
+def calibration_metadata(device, rs, profile):
+    """Colour intrinsics and depth-to-color alignment for the review-only depth path."""
+    serial = (device.get_info(rs.camera_info.serial_number)
+              if device.supports(rs.camera_info.serial_number) else None)
+    result = {"serial": serial,
+              "depth": {**intrinsics(profile), "width": WIDTH, "height": HEIGHT}}
+    color = color_profile(device, rs)
+    if color is None:
+        return result
+    try:
+        result["color"] = {**intrinsics(color), "width": WIDTH, "height": HEIGHT}
+        result["depth_to_color"] = depth_to_color(profile, color)
+    except (ValueError, RuntimeError):
+        return result
+    return result
+
+
 def select_device(rs, serial):
     devices = [device for device in rs.context().query_devices()
                if device.supports(rs.camera_info.serial_number)]
@@ -87,7 +134,9 @@ def depth_worker(settings, mailbox, stop):
             sensor.open(profile)
             cleanup.callback(sensor.close)
             scale = sensor.get_depth_scale()
-            mailbox.set_metadata(intrinsics(profile))
+            metadata = calibration_metadata(device, rs, profile)
+            metadata["depth_scale_m"] = scale
+            mailbox.set_metadata(metadata)
             sensor.start(frames)
             cleanup.callback(sensor.stop)
             last_number = received_at = None
@@ -135,8 +184,28 @@ class PiperCameraDepth(PiperCameraLive):
         with self._lock:
             result = super().info()
             metadata = self._metadata or {}
+            depth = metadata.get('depth') if isinstance(metadata.get('depth'), dict) else metadata
+            intrinsics_only = {key: value for key, value in depth.items()
+                               if key not in ('width', 'height')}
             result['camera_info'] = [build(
                 topic=self.topic, id='intel/realsense/depth', format=self.FORMAT,
-                width=WIDTH, height=HEIGHT, source='derived-from-K' if metadata.get('K') else 'unknown',
-                **metadata)]
+                width=WIDTH, height=HEIGHT,
+                source='derived-from-K' if intrinsics_only.get('K') else 'unknown',
+                **intrinsics_only)]
+            result['serial'] = metadata.get('serial')
+            result['color_calibrated'] = bool(
+                metadata.get('color') and metadata.get('depth_to_color'))
+            color = metadata.get('color')
+            if isinstance(color, dict):
+                color_only = {key: value for key, value in color.items()
+                              if key not in ('width', 'height')}
+                result['color_camera_info'] = [build(
+                    topic=self.topic.rsplit('/', 1)[0] + '/camera/live',
+                    id='intel/realsense/color', format='image/jpeg',
+                    width=WIDTH, height=HEIGHT, **color_only)]
             return result
+
+    def calibration(self):
+        """Snapshot the last depth-card calibration for the garment processor."""
+        with self._lock:
+            return deepcopy(self._metadata) if self._metadata else None

@@ -1,8 +1,9 @@
 # PiPER arm control and monitoring
 
 The canvas provides **Arm control** (`arm_control`), **Joints** (`joints`),
-**On camera** (`piper_camera_live`) and **Depth camera** (`piper_camera_depth`).
-The three sensors are read-only. They share the existing driver lifecycle and
+**On camera** (`piper_camera_live`), **Depth camera** (`piper_camera_depth`) and
+**Garment detection** (`garment_detection`).
+The sensor and processor cards are read-only. They share the existing driver lifecycle and
 keep monitoring when the control card stops. No Parameters or
 `state/parameters` stream is published; **Get status** returns feedback, limits,
 motor state, faults, capabilities and actual task outcomes.
@@ -162,6 +163,22 @@ Image-only upgrades preserve old Compose grants. When adopting this fragment,
 remove old `privileged` and `/dev:/dev` entries from the site service as well.
 Existing deployments are not rewritten by a source/PR update.
 
+### Garment recognition
+
+**Garment detection** (`garment_detection`, processor) is migrated from the
+Franka FR3 card. It subscribes to the existing PiPER color topic
+(`<namespace>/piper/camera/live`), segments one flat short-sleeved shirt and
+publishes pixel landmarks plus a review-only fold preview. When the sibling depth
+card streams, factory depth-to-color alignment adds optical millimetres; an
+operator camera-to-base file or a plain-checkerboard table calibration adds
+`base_link` coordinates. It never sends motion.
+The `piper_camera_live` card must be running with camera consent (merge
+`deploy/camera.compose.yml`); depth also needs `deploy/depth.compose.yml`. Weights
+and calibration files are mounted read-only from
+`/opt/phanthy-motus/models/garment`; set `garment_detection.weights` to an empty
+string to keep the card unregistered. Calibration and verification steps are in
+[GARMENT_DETECTION.md](GARMENT_DETECTION.md).
+
 On the ARM64 Jetson, an isolated container with all capabilities dropped received
 a CAN frame without sending one. A second isolated container with only the exact
 camera node opened it and completed V4L2 QUERYCAP without starting capture. CAN TX
@@ -171,7 +188,9 @@ camera streaming/replug, physical motion or full deployment acceptance.
 ## Verification and operational records
 
 ```bash
-python -m pytest -q tests/test_piper_deployment.py tests/test_piper_arm64_build.py
+python -m pytest -q tests/test_piper_deployment.py tests/test_piper_arm64_build.py \
+  tests/test_piper_garment.py tests/test_piper_garment_calibration.py \
+  tests/test_piper_chessboard.py
 python scripts/check_service_yml.py agilex/piper
 python3 agilex/piper/deploy/diagnose.py --output readonly.json
 ```

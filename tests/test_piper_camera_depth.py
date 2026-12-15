@@ -180,5 +180,54 @@ class DepthDeviceTests(unittest.TestCase):
                 intrinsics(profile(**bad))
 
 
+class DepthCalibrationTests(unittest.TestCase):
+    def rs(self):
+        return SimpleNamespace(
+            stream=SimpleNamespace(color=1, depth=2),
+            format=SimpleNamespace(yuyv=10, rgb8=11, bgr8=12),
+            camera_info=SimpleNamespace(serial_number='serial'))
+
+    def profile(self, kind=1, rotation=None, translation=None):
+        intr = SimpleNamespace(fx=600., fy=601., ppx=320., ppy=240., coeffs=[0.] * 5,
+                               model='distortion.none')
+        extr = SimpleNamespace(rotation=rotation or np.eye(3).reshape(9, order='F').tolist(),
+                               translation=translation or [.015, 0., 0.])
+        result = SimpleNamespace(
+            as_video_stream_profile=lambda: result,
+            stream_type=lambda: kind, format=lambda: 10, fps=lambda: 30,
+            width=lambda: 640, height=lambda: 480,
+            get_intrinsics=lambda: intr, get_extrinsics_to=lambda _: extr)
+        return result
+
+    def device(self, color=True):
+        profile = self.profile()
+        sensor = SimpleNamespace(get_stream_profiles=lambda: [profile])
+        return SimpleNamespace(first_color_sensor=lambda: sensor,
+                               supports=lambda field: True, get_info=lambda field: 'serial')
+
+    def test_factory_color_alignment_is_published(self):
+        from agilex.piper.camera_depth import calibration_metadata
+        metadata = calibration_metadata(self.device(), self.rs(), self.profile(2))
+        self.assertEqual(metadata['serial'], 'serial')
+        self.assertEqual(metadata['color']['width'], 640)
+        self.assertEqual(metadata['depth']['K'], K)
+        self.assertEqual(metadata['depth_to_color']['translation'], [.015, 0., 0.])
+
+    def test_missing_color_sensor_keeps_depth_only(self):
+        from agilex.piper.camera_depth import calibration_metadata
+        device = self.device()
+        device.first_color_sensor = lambda: (_ for _ in ()).throw(RuntimeError('no color'))
+        metadata = calibration_metadata(device, self.rs(), self.profile(2))
+        self.assertNotIn('color', metadata)
+        self.assertNotIn('depth_to_color', metadata)
+
+    def test_invalid_extrinsics_are_rejected(self):
+        from agilex.piper.camera_depth import depth_to_color
+        with self.assertRaises(ValueError):
+            depth_to_color(self.profile(2, translation=[0., 0., 2.]), self.profile(1))
+        with self.assertRaises(ValueError):
+            depth_to_color(self.profile(2, rotation=[0.] * 9), self.profile(1))
+
+
 if __name__ == '__main__':
     unittest.main()

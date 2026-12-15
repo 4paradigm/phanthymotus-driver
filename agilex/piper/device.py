@@ -232,10 +232,22 @@ def build_plugins(config, namespace, ros2):
     from agilex.piper.intent_monitor import add_intent_monitor
     from agilex.piper.camera_live import add_camera_live
     from agilex.piper.camera_depth import PiperCameraDepth
+    from agilex.piper.garment_plugin import GarmentPlugin
 
     runtime = UnifiedControlPlugin(config, namespace, ros2)
     plugins = add_intent_monitor([runtime], config, ros2, joints_card=True)
-    plugins = [*add_camera_live(plugins, config, ros2, sensor_card=True), PiperCameraDepth(runtime, ros2)]
+    depth = PiperCameraDepth(runtime, ros2)
+    plugins = [*add_camera_live(plugins, config, ros2, sensor_card=True), depth]
+    garment = config.get('garment_detection') or {}
+    if garment.get('weights'):
+        plugins.append(GarmentPlugin(runtime, ros2, garment.get('weights'),
+                                     stage=garment.get('stage', 'flat'), depth=depth,
+                                     extrinsics=garment.get('extrinsics'),
+                                     base_frame=garment.get('base_frame', 'base_link'),
+                                     table_calibration=garment.get('table_calibration'),
+                                     input_topic=garment.get('input_topic') or None))
+        from agilex.piper.garment_folding import FoldingPlugin
+        plugins.append(FoldingPlugin(plugins[-1]))
     three_view = config.get('three_view') or {}
     if three_view.get('enabled', False):
         from agilex.piper.three_view_card import ThreeViewLive
