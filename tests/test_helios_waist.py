@@ -503,3 +503,65 @@ def test_power_job_is_not_cancellable():
     assert reply["state"] == "running"
     assert reply["reason"] == "power action is not cancellable"
     assert not cancellation.is_set()
+
+
+def test_waist_card_declares_prefix(waist):
+    plugin, _ = waist
+    assert plugin.PREFIX == "waist"
+    assert plugin.get_tool()["name"] == plugin.PREFIX
+
+
+class _FakeAcpResponse:
+    def __init__(self, body):
+        self._body = json.dumps(body).encode()
+
+    def read(self):
+        return self._body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+def _make_acp_plugin(monkeypatch, replies):
+    monkeypatch.setenv("AGENT_CORE_CA_CERT", "/fake/ca.pem")
+    monkeypatch.setenv("AGENT_CORE_URL", "https://localhost:15678")
+    monkeypatch.setattr(card.ssl, "create_default_context", lambda cafile: SimpleNamespace())
+    monkeypatch.setattr(card.time, "sleep", lambda _: None)
+    calls = []
+
+    def fake_urlopen(request, timeout, context):
+        calls.append(json.loads(request.data))
+        return _FakeAcpResponse(replies[len(calls) - 1])
+
+    monkeypatch.setattr(card, "urlopen", fake_urlopen)
+    plugin = card.WaistCard({"state_url": "ws://localhost/ws"})
+    return plugin, calls
+
+
+def test_acp_delivery_accepts_matching_acknowledgement(monkeypatch):
+    plugin, calls = _make_acp_plugin(monkeypatch, [{"ok": True, "action_id": "aid-1"}])
+    plugin._deliver("aid-1", "completed", {"state": "completed"})
+    assert len(calls) == 1
+    assert calls[0]["tool"] == plugin.PREFIX
+
+
+def test_acp_delivery_retries_application_rejection_in_2xx(monkeypatch):
+    plugin, calls = _make_acp_plugin(monkeypatch, [
+        {"ok": False, "error": "unknown_pending"},
+        {"ok": False, "error": "unknown_pending"},
+        {"ok": False, "error": "unknown_pending"},
+    ])
+    plugin._deliver("aid-2", "completed", {})
+    assert len(calls) == 3  # no early return on a 2xx application-level rejection
+
+
+def test_acp_delivery_retries_mismatched_action_id(monkeypatch):
+    plugin, calls = _make_acp_plugin(monkeypatch, [
+        {"ok": True, "action_id": "other"},
+        {"ok": True, "action_id": "aid-3"},
+    ])
+    plugin._deliver("aid-3", "completed", {})
+    assert len(calls) == 2  # first ack does not match, second succeeds

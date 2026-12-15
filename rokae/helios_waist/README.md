@@ -42,9 +42,13 @@ The driver uses `ws://192.168.0.161:8888/ws` by default and can be overridden wi
 `HELIOS_STATE_URL`.
 
 The card acquires the iNex HMI control lease for each motion and releases it
-afterwards. It refuses to move while another HMI client owns control. Body
-collision detection and the body safety monitor are vendor configuration; this
-driver does not enable them and does not provide collision planning.
+afterwards. It refuses to move while another HMI client owns control. Long
+actions report completion to Agent Core over the CA-pinned callback and only
+accept a matching `{"ok": true, "action_id": ...}` acknowledgement; a 2xx body
+that rejects or misidentifies the action is retried instead of being treated as
+delivered. Body collision detection and the body safety monitor are vendor
+configuration; this driver does not enable them and does not provide collision
+planning.
 
 Worker commands and replies use a dedicated socket pair. Standard output and
 standard error remain available for logs without descriptor replacement.

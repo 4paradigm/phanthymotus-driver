@@ -46,6 +46,8 @@ def _finite(value):
 
 
 class WaistCard:
+    PREFIX = "waist"
+
     def __init__(self, config, notify=None):
         self.config = config
         self.control = InexWaistController(config)
@@ -135,7 +137,7 @@ class WaistCard:
             "stop": {"params": []},
         }
         return tool(
-            "waist",
+            self.PREFIX,
             "actuator",
             "ROKAE Helios 四轴腰部：绝对/相对关节运动、停止、上下电和只读状态；"
             "目标受 iNex 软限位约束，单次最多移动 "
@@ -386,15 +388,18 @@ class WaistCard:
         context = ssl.create_default_context(cafile=ca)
         context.check_hostname = False
         payload = {"action_id": action_id, "status": status, "result": result,
-                   "tool": "waist", "ts": time.time()}
+                   "tool": self.PREFIX, "ts": time.time()}
         request = Request(url + "/api/acp/complete", data=json.dumps(payload).encode(),
                           headers={"Content-Type": "application/json"}, method="POST")
         for attempt in range(3):
             try:
                 with urlopen(request, timeout=5, context=context) as response:
-                    if 200 <= response.status < 300:
-                        return
+                    acknowledgement = json.load(response)
+                if (acknowledgement.get("ok") is not True
+                        or acknowledgement.get("action_id") != action_id):
+                    raise RuntimeError("Agent Core did not acknowledge this action_id")
+                return
             except Exception:
                 if attempt == 2:
-                    print(f"[waist] ACP report failed for {action_id}", flush=True)
+                    print(f"[{self.PREFIX}] ACP report failed for {action_id}", flush=True)
                 time.sleep(0.3)
