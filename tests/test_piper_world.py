@@ -1,9 +1,11 @@
 """PiPER native streams with simulated joint feedback and camera geometry."""
 
 import json
+import time
 import xml.etree.ElementTree as ET
 from contextlib import ExitStack
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import cv2
@@ -146,7 +148,9 @@ def test_public_contract_and_phone_qr(tmp_path):
     assert "x-workbench" not in spec["inputSchema"]
     props = spec["inputSchema"]["properties"]
     assert spec["title"] == "Dual-Arm Joints"
-    assert set(props) == {"action"}
+    assert set(props) == {"action", "width_mm"}
+    assert props["width_mm"]["default"] == 200 and "A4" in props["width_mm"]["description"]
+    assert spec["inputSchema"]["x-action-params"]["auto_calibrate"]["params"] == ["width_mm"]
     options = [a["title"] for a in props["action"]["oneOf"] if a["const"] not in ("start", "stop", "info")]
     assert options == ["Auto Calibrate", "Get Calibration Board", "Stop Calibration"]
     assert transform["type"] == "resource" and transform["name"] == "piper_transform_pose"
@@ -179,6 +183,10 @@ def test_calibration_board_stream_and_return_to_skeleton(tmp_path):
         assert bundle.dispatch(card.name, {"action": "info"})["topic_out"] == card.outputs
         assert bundle.dispatch(card.name, detail)["topic_out"] == [card.board_output, *card.outputs]
         bundle.dispatch(card.name, {"action": action, "width_mm": WIDTH})
+        if action == "auto_calibrate":
+            assert card.session.width == WIDTH
+            assert bundle.dispatch(card.name, detail)["topic_out"][0] == card.board_output
+            bundle.dispatch(card.name, {"action": "stop_calibration"})
         assert bundle.dispatch(card.name, detail)["topic_out"] == card.outputs
         assert card.streams.board_jpeg is None
 
@@ -468,6 +476,8 @@ def bench(tmp_path, monkeypatch):
             },
         }
 
+    tick = iter(range(100000))
+    monkeypatch.setattr(auto, "time", SimpleNamespace(time=time.time, monotonic=lambda: next(tick) / 20))
     monkeypatch.setattr(auto, "arm_call", call)
     monkeypatch.setattr(auto, "observe", observe)
     monkeypatch.setattr(card.streams, "snapshot", snapshot)
@@ -499,8 +509,12 @@ def test_automatic_round_trip_and_reload(bench, reuse):
 def test_auto_refuses_uncommissioned_or_unready_station(bench):
     card, station, calls, _ = bench
     card.route_path.unlink()
-    with pytest.raises(RuntimeError, match="Read-only"):
-        card.dispatch("auto_calibrate", {})
+    result = card.dispatch("auto_calibrate", {})
+    assert result["state"] == "preview" and result["width_mm"] == 200
+    assert card.frame()[1]["状态"] == "Preview only"
+    assert card.detail_frame().startswith(b"\xff\xd8")
+    assert "No motion" in card.frame()[1]["提示"]
+    card.dispatch("stop_calibration", {})
     station["arms"]["right"]["serial"] = "other"
     card.route_path.write_text(json.dumps(station))
     with pytest.raises(RuntimeError, match="binding"):
@@ -517,8 +531,10 @@ def test_cancel_during_waypoint_stops_once_and_preserves_profile(bench, monkeypa
             card.dispatch("stop_calibration", {})
 
     monkeypatch.setattr(card.cancel, "wait", cancel)
-    with pytest.raises(RuntimeError, match="cancelled"):
-        card.dispatch("auto_calibrate", {})
+    with card.operation(card.name, "auto_calibrate"), pytest.raises(RuntimeError, match="cancelled"):
+        card.dispatch_sync(
+            "auto_calibrate", {"station": json.loads(card.route_path.read_text()), "width_mm": 200}
+        )
     assert card.phase == "Calibration cancelled"
     assert len(calls) == 2 and calls[-1] == ("left", "stop")
     assert card.path.read_bytes() == old
@@ -527,7 +543,7 @@ def test_cancel_during_waypoint_stops_once_and_preserves_profile(bench, monkeypa
 def test_holdout_limits_and_failed_result_preserve_profile(bench):
     from agilex.piper.dual.world.automatic import validate
 
-    card, _, _, _ = bench
+    card, station, _, _ = bench
     original = card.path.read_bytes()
     rows = {s: [{"mm": 30.0, "deg": 3.0} for i in range(3)] for s in geo.ARMS}
     validate({"holdout": rows})
@@ -541,7 +557,7 @@ def test_holdout_limits_and_failed_result_preserve_profile(bench):
         patch.object(geo, "solve", return_value={"holdout": rows}),
         pytest.raises(ValueError, match="exceeds limits"),
     ):
-        card.dispatch_sync("auto_calibrate", {})
+        card.dispatch_sync("auto_calibrate", {"station": station, "width_mm": 200})
     assert card.path.read_bytes() == original
     assert card.phase == "Calibration failed"
 
@@ -586,14 +602,14 @@ def test_failed_preflight_never_submits_a_target(bench, monkeypatch, problem):
         station["front_corners_px"][0][0] += 50
         card.route_path.write_text(json.dumps(station))
     with pytest.raises(RuntimeError):
-        card.dispatch_sync("auto_calibrate", {})
+        card.dispatch_sync("auto_calibrate", {"station": station, "width_mm": 200})
     assert not calls
 
 
 def test_failed_feedback_stops_active_waypoint_and_reports_unconfirmed_stop(bench, monkeypatch):
     from agilex.piper.dual.world import automatic
 
-    card, _, calls, _ = bench
+    card, station, calls, _ = bench
     request = automatic.arm_call
 
     def interrupted(port, action, **kwargs):
@@ -606,6 +622,105 @@ def test_failed_feedback_stops_active_waypoint_and_reports_unconfirmed_stop(benc
 
     monkeypatch.setattr(automatic, "arm_call", interrupted)
     with pytest.raises(automatic.StopUnconfirmed):
-        card.dispatch_sync("auto_calibrate", {})
+        card.dispatch_sync("auto_calibrate", {"station": station, "width_mm": 200})
     assert calls[-1] == (0, "stop_motion") and len(calls) == 2
     assert card.phase == "Stop unconfirmed"
+
+
+@pytest.mark.parametrize("width", [0, -10, False, float("nan"), float("inf")])
+def test_invalid_width_never_arms(bench, width):
+    card, _, calls, _ = bench
+    with pytest.raises(ValueError):
+        card.dispatch("auto_calibrate", {"width_mm": width})
+    assert not calls and card.collecting is None
+
+
+def test_preview_works_without_motion_or_saving(bench, monkeypatch):
+    card, station, calls, _ = bench
+    station["accepted"] = False
+    card.route_path.write_text(json.dumps(station))
+    saved = card.path.read_bytes()
+    state = card.dispatch("auto_calibrate", {"width_mm": 137.5})
+    assert state["state"] == "preview" and state["width_mm"] == 137.5
+    assert card.dispatch("info", {"instance_id": "one"})["topic_out"][0] == card.board_output
+    assert card.dispatch("info", {})["topic_out"] == card.outputs
+    assert card.detail_frame().startswith(b"\xff\xd8")
+    assert card.frame()[1]["棋盘 (mm)"] == 137.5
+    assert "front" in card.frame()[1]["进度"]
+    jpeg = cv2.imencode(".jpg", board())[1].tobytes()
+    monkeypatch.setattr(
+        card.streams, "snapshot", lambda t: ({"left": [], "right": []}, {v: (t, jpeg) for v in geo.VIEWS})
+    )
+    assert card.detail_frame()
+    assert "visible in all three" in card.frame()[1]["进度"]
+    card.dispatch("stop_calibration", {})
+    assert card.detail_frame() is None and card.path.read_bytes() == saved and not calls
+
+
+@pytest.mark.parametrize("cause", ["stop", "occlusion", "movement", "frozen", "permission"])
+def test_countdown_interrupt_never_moves(bench, monkeypatch, cause):
+    from agilex.piper.dual.world import automatic
+
+    card, station, calls, _ = bench
+    old = card.path.read_bytes()
+    observe_original = automatic.observe
+    original = automatic.arm_call
+
+    def detect(images, views):
+        detected = observe_original(images, views)
+        if card.phase == "Motion countdown":
+            t, size, points = detected["right"]
+            if cause == "occlusion":
+                detected["right"] = None
+            if cause == "movement":
+                detected["right"] = t, size, points + 8
+            if cause == "frozen":
+                detected["right"] = t - 1, size, points
+            if cause == "stop":
+                card.dispatch("stop_calibration", {})
+        return detected
+
+    def call(*args, **kwargs):
+        response = original(*args, **kwargs)
+        if cause == "permission" and card.phase == "Motion countdown":
+            response["snapshot"]["motion_enabled"] = False
+        return response
+
+    monkeypatch.setattr(automatic, "observe", detect)
+    monkeypatch.setattr(automatic, "arm_call", call)
+    with (
+        card.operation(card.name, "auto_calibrate"),
+        pytest.raises(RuntimeError, match="cancelled|permission"),
+    ):
+        card.dispatch_sync("auto_calibrate", {"station": station, "width_mm": 200})
+    assert calls == [] and card.path.read_bytes() == old
+
+
+def test_no_commands_until_board_visible_stable_and_five_seconds_elapsed(bench, monkeypatch):
+    from agilex.piper.dual.world import automatic
+
+    card, station, calls, _ = bench
+    real = automatic.observe
+    clock = 0.0
+    phases = []
+
+    def observe(images, views):
+        result = real(images, views)
+        if clock < 1:
+            result["left"] = None
+        return result
+
+    def tick(delay):
+        nonlocal clock
+        phases.append((card.phase, card.progress, clock, len(calls)))
+        clock += delay
+
+    monkeypatch.setattr(automatic.time, "monotonic", lambda: clock)
+    monkeypatch.setattr(automatic, "observe", observe)
+    monkeypatch.setattr(card.cancel, "wait", tick)
+    card.dispatch_sync("auto_calibrate", {"station": station, "width_mm": 200})
+    steps = [(n, t, c) for name, n, t, c in phases if name == "Motion countdown"]
+    assert [*dict.fromkeys(n for n, t, c in steps)] == ["5 s", "4 s", "3 s", "2 s", "1 s"]
+    assert all(not c for _, _, c in steps)
+    assert min(t for name, n, t, c in phases if c) - steps[0][1] >= 5
+    assert steps[0][1] > 1

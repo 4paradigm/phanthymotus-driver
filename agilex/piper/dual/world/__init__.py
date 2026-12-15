@@ -16,6 +16,7 @@ from common.vendor_runtime import action_schema, tool
 
 from . import geometry as geo
 from .automatic import BOARD_MM, Sequence, StopUnconfirmed
+from .guide import guide_frame
 from .model import model
 from .session import Session, observe
 from .streams import Streams
@@ -62,6 +63,8 @@ class WorldCard:
         self.last_actions = {}
         self.completions = ActionCompletions(self)
         self.phase, self.progress = "Idle", ""
+        self.guiding = False
+        self.width_mm = BOARD_MM
         self.profile = None
         self.notice = ""
         if self.path.exists():
@@ -90,15 +93,23 @@ class WorldCard:
             {
                 "calibration_board": ([], "Open the data stream to scan the QR code."),
                 "auto_calibrate": (
-                    [],
-                    "Run the accepted arm route with a stationary 200 mm board. Keep clear.",
+                    ["width_mm"],
+                    "Place the board flat. Leave the workspace before the five-second countdown.",
                 ),
                 "stop_calibration": ([], "Cancel calibration and request a stop of the active arm."),
                 "start": ([], "Start passive monitoring."),
                 "stop": ([], "Cancel calibration and stop monitoring."),
                 "info": ([], "Read joint angles, poses and calibration status."),
             },
-            {},
+            {
+                "width_mm": {
+                    "type": "number",
+                    "exclusiveMinimum": 0,
+                    "default": BOARD_MM,
+                    "title": "Board width (mm)",
+                    "description": "Blank = A4 (200 mm). Otherwise enter the width of 10 squares without margins.",
+                }
+            },
         )
         schema["properties"]["action"].update(choice("Action", labels.items(), "auto_calibrate"))
         schema.update(
@@ -115,8 +126,8 @@ class WorldCard:
         card = tool(
             self.name,
             "actuator",
-            "Monitor both PiPER arms in 3D. Place the 200 mm board flat and select Auto Calibrate. "
-            "The arms move one at a time. Keep the workspace clear.",
+            "Monitor both PiPER arms in 3D. Select Auto Calibrate and open the stream for guidance. "
+            "Keep clear. Motion starts after a five-second countdown on commissioned stations.",
             schema,
             topic_out=self.outputs,
         )
@@ -152,7 +163,7 @@ class WorldCard:
         pattern = tool(
             "calibration_pattern",
             "resource",
-            "Phone checkerboard URL and QR stream for Calibration board.",
+            "Checkerboard URL, QR code and live calibration guidance.",
             topic_out=[self.board_output],
         )
         return [card, resource, pattern, transform]
@@ -167,11 +178,13 @@ class WorldCard:
                     self.board_output["topic"],
                     self.frame,
                     self.capture,
+                    self.detail_frame,
                 )
 
     def stop(self):
         with self.lock:
             self._cancel()
+            self.guiding = False
             resources, self.resources = self.resources, None
         self.completions.wait(timeout=5)
         if resources is not None:
@@ -182,12 +195,42 @@ class WorldCard:
 
     def _cancel(self):
         self.streams.board_jpeg = None
+        if self.phase == "Board QR":
+            self.phase, self.notice = "Idle", ""
         if self.collecting == "auto" and self.phase != "Calibration successful":
             self.cancel.set()
             self.phase = "Stopping calibration"
         elif self.collecting == "lens":
+            self.guiding = False
             self.collecting, self.session = None, None
             self.phase, self.notice = "Camera setup stopped", "Completed cameras are saved."
+        elif self.guiding:
+            self.guiding = False
+            if self.phase == "Preview only":
+                self.phase, self.notice, self.progress = "Idle", "", ""
+
+    def detail_frame(self):
+        with self.lock:
+            if not self.guiding:
+                return self.streams.board_jpeg
+            phase, progress, notice = self.phase, self.progress, self.notice
+            width = self.width_mm
+            _, images = self.streams.snapshot(time.time())
+        if phase == "Preview only":
+            detections = observe(images, geo.VIEWS)
+            offline = [v for v in geo.VIEWS if detections[v] is None]
+            missing = [v for v in geo.VIEWS if detections[v] and detections[v][2] is None]
+            if offline:
+                progress = "Check camera streams: " + ", ".join(offline)
+            elif missing:
+                progress = "Place the board flat. Show all squares to: " + ", ".join(missing)
+            else:
+                progress = "Board visible in all three views."
+            with self.lock:
+                if not self.guiding or self.phase != phase:
+                    return None
+                self.progress = progress
+        return guide_frame(images.get("front"), phase, progress, notice, width)
 
     def capture(self):
         with self.lock:
@@ -201,11 +244,11 @@ class WorldCard:
             if self.session is not session or self.collecting != "lens":
                 return
             count = len(session.cameras)
-            messages = session.capture_lenses(detections)
+            session.capture_lenses(detections)
             if len(session.cameras) != count:
                 result = {
                     "sources": self.streams.topics,
-                    "width_mm": BOARD_MM,
+                    "width_mm": session.width,
                     "cameras": session.cameras.copy(),
                 }
                 try:
@@ -217,10 +260,14 @@ class WorldCard:
                 self.lenses = result
             if len(session.cameras) == len(geo.VIEWS):
                 self.collecting, self.session = None, None
-                self.phase = "Cameras ready"
+                self.phase, self.progress = "Cameras ready", ""
                 self.notice = "Lay the board flat. Run Auto Calibrate when the workspace is clear."
                 return
-            self.notice = " · ".join(LABELS[v] + " " + msg for v, msg in messages.items())
+            self.progress = "  ".join(
+                f"{v}: " + ("OK" if v in session.cameras else f"{len(session.images[v])}/{geo.MIN_INTRINSIC}")
+                for v in geo.VIEWS
+            )
+            self.notice = "Tilt the board in different directions. Keep all white margins visible."
 
     @contextmanager
     def operation(self, name, action):
@@ -239,22 +286,20 @@ class WorldCard:
     def acp_complete(self, action_id, status, result, name):
         return self.completions.send(action_id, status, result, name)
 
-    def _report(self, phase, progress):
+    def _report(self, phase, progress, notice="Keep clear. Use Stop Calibration to cancel."):
         with self.lock:
             if not self.cancel.is_set():
-                self.phase, self.progress = phase, progress
+                self.phase, self.progress, self.notice = phase, progress, notice
 
     def dispatch_sync(self, action, args):
         try:
             self._report("Checking station", "")
-            if not self.route_path.exists():
-                raise RuntimeError("Read-only station. Verify the starting poses and route on site first.")
-            station = json.loads(self.route_path.read_text())
+            station = args["station"]
             cameras = self.lenses["cameras"]
             mounts = None
             if self.profile and self.profile["cameras"] == cameras and station.get("reuse_mounts") is True:
                 mounts = self.profile["link6_from_camera"]
-            session = Session(BOARD_MM, cameras, mounts)
+            session = Session(args["width_mm"], cameras, mounts)
             sequence = Sequence(station, session, self.streams, self.cancel, self._report)
             candidate = sequence.run()
             with self.lock:
@@ -293,7 +338,7 @@ class WorldCard:
             "collecting": self.collecting,
             "calibrated": self.profile is not None,
             "saved_cameras": list(self.lenses.get("cameras", {})),
-            "board_width_mm": self.lenses.get("width_mm"),
+            "board_width_mm": self.width_mm if self.guiding else self.lenses.get("width_mm"),
             "draft": self.session.summary() if self.session else None,
         }
         if self.profile:
@@ -324,11 +369,12 @@ class WorldCard:
             session, collecting = self.session, self.collecting
             values = {
                 "状态": self.phase,
+                "提示": self.notice or "—",
+                "进度": self.progress or "—",
+                "棋盘 (mm)": status["board_width_mm"],
                 "标定": "世界坐标" if self.profile else "示意间距，未标定",
                 "关节反馈": "、".join(LABELS[s] for s in status["arms"]) or "已过期",
                 "彩色相机": "、".join(LABELS[v] for v in geo.VIEWS if v in status["cameras"]) or "无",
-                "进度": self.progress or "—",
-                "提示": self.notice or "—",
             }
             if collecting == "lens":
                 progress = []
@@ -337,7 +383,7 @@ class WorldCard:
                     label = f"{n}/{geo.MIN_INTRINSIC}" if n < geo.MIN_INTRINSIC else f"{n}张，补倾角"
                     progress.append(LABELS[v] + ("✓" if v in session.cameras else label))
                 values["进度"] = " ".join(progress)
-            elif self.profile and not collecting:
+            elif self.profile and not collecting and not self.progress:
                 values["进度"] = f"臂距 {self.profile['base_spacing_mm']:.1f} mm"
         joints = []
         for i, side in enumerate(geo.ARMS):
@@ -384,7 +430,10 @@ class WorldCard:
                 }
             if action == "info":
                 status = self._status()[0]
-                if args.get("instance_id") and self.streams.board_jpeg is not None:
+                if args.get("instance_id") and (
+                    self.streams.board_jpeg is not None
+                    or (self.guiding and self.phase != "Calibration successful")
+                ):
                     status["topic_out"] = [self.board_output, *self.outputs]
                 return status
             if action == "start":
@@ -393,28 +442,49 @@ class WorldCard:
                 self._cancel()
             elif action in ("calibration_board", "auto_calibrate"):
                 if self.resources is None:
-                    raise ValueError("Start the card first.")
+                    raise ValueError("Start the project to receive the three camera and two Joints streams.")
                 if self.collecting:
                     raise ValueError("Calibration is already running.")
                 if action == "calibration_board":
+                    self.guiding = False
+                    self.phase, self.progress, self.notice = (
+                        "Board QR",
+                        "",
+                        "Scan the QR code in the data stream.",
+                    )
                     self.streams.show_board()
                     return {
                         "topic_out": [self.board_output],
-                        "message": "Open the data stream and scan. Use a 200 mm checkerboard, excluding margins.",
+                        "message": "Scan the QR code. For other sizes, measure ten squares and enter the width in Auto Calibrate.",
                     }
+                width = vector([args.get("width_mm", BOARD_MM)], 1, "width_mm")[0]
+                if width <= 0:
+                    raise ValueError("Measure all ten squares in mm, excluding the margins.")
+                self.width_mm = width
                 self.streams.board_jpeg = None
+                self.guiding, self.progress = True, ""
                 if len(self.lenses.get("cameras", {})) != len(geo.VIEWS):
-                    self.session = Session(BOARD_MM, self.lenses.get("cameras"))
+                    self.session = Session(width, self.lenses.get("cameras"))
                     self.collecting, self.phase = "lens", "First-time camera setup"
                     self.notice = "Move and tilt the board for each camera. The arms will stay still."
                     return {"state": "setup", "message": self.notice}
-                if self.lenses["width_mm"] != BOARD_MM:
-                    raise ValueError("Camera setup requires a 200 mm board.")
+                station = json.loads(self.route_path.read_text()) if self.route_path.exists() else {}
+                if station.get("accepted") is not True or station.get("sources") != self.streams.topics:
+                    self.phase = "Preview only"
+                    self.progress = "Place the board flat between both arms."
+                    self.notice = "No motion. The station route needs on-site verification."
+                    return {
+                        "state": "preview",
+                        "message": "Open the data stream to check placement. " + self.notice,
+                        "width_mm": width,
+                    }
             elif action not in ("stop", "config"):
                 raise ValueError("Refresh Dual-Arm Joints to see the available actions.")
             if action != "auto_calibrate":
                 return self._status()[0]
-        result = run_async(self, self.name, action, {})
+        result = run_async(self, self.name, action, {"station": station, "width_mm": width})
         if result["state"] == "running":
-            result["reminder"] = "Check Monitor → world/poses → Latest for the final result."
+            result["reminder"] = (
+                "Open the data stream or Monitor. Keep clear during the countdown and motion."
+            )
         return result

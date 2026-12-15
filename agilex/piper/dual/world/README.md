@@ -2,8 +2,9 @@
 
 `dual_arm_joints` displays one rotatable model and live values for both PiPER
 arms. It starts in monitoring mode. To run a commissioned calibration,
-place the 200 mm board flat, clear the workspace, select **Auto Calibrate**
-and click **执行** once.
+select **Auto Calibrate** and click **执行** once. Open **查看数据流** for
+the front camera and setup instructions. Follow the status in the monitor
+even if the image panel is closed.
 
 ## Run alongside the two arms and fixed camera
 
@@ -33,19 +34,37 @@ Add **Dual-Arm Joints** from **PiPER Dual-Arm System**. Keep the two Joints
 and three color camera publishers running. **查看数据流** opens the model.
 Use **监控 → world/poses → 最新** for live progress and the final result.
 
-- **Auto Calibrate** checks the station, observes both wrists at their
-  verified starts, then visits the left arm's sampling points and returns
+- **Auto Calibrate** uses a 200 mm checkerboard by default (A4 template
+  at 100% scale). For another size enter the measured width of all ten
+  squares in `width_mm`, excluding margins. This value sets the geometry
+  for the current run. It leaves the saved profile unchanged until success.
+  The card checks the station, then guides board placement. When all three
+  views are clear and stable at the verified start, a five-second countdown
+  appears in the image and numeric streams. Stay outside the workspace.
+  The system visits the left arm's sampling points and returns
   by the same waypoints before moving the right arm. It solves and checks
   both arms and updates the saved world frame without a second save action.
 - **Get Calibration Board** shows a QR code in **查看数据流**. The phone
   opens the [OpenCV pattern](https://cdn.jsdelivr.net/gh/opencv/opencv@4.11.0/doc/pattern.png).
-  For screen or print, measure all ten squares across the long edge at
-  200 mm, excluding white margins. Leave all four margins visible.
+  For screen or print, measure the long edge of the ten squares,
+  excluding white margins. Leave all four margins visible.
 - **Stop Calibration** cancels further waypoints and requests a stop from
-  the moving arm. It also closes QR mode and stops first-time camera setup.
+  the moving arm. It also closes preview or QR mode and stops first-time camera setup.
   A stop request can take time to reach the controller. If the monitor
   reports **Stop unconfirmed**, check the controller on site. No automatic
   homing, return or recovery runs after interruption.
+
+An uncommissioned station shows **Preview only**. It checks board visibility
+without querying motion services, counting down, or saving a world pose.
+Use **Stop Calibration** to return to the model. The two regular monitor
+streams stay available throughout. Reopen the data stream after changing modes.
+
+On a commissioned station, setup waits up to two minutes for the board.
+A blocked view, board movement, stale frame or lost permission during the
+countdown aborts the run. Clear the fault and explicitly start a new run.
+Board visibility cannot confirm that the workspace is clear. Changing the
+physical board requires checking its coverage on the commissioned route.
+The four reference corners are always checked, regardless of the width input.
 
 **Calibration successful** means both arms returned to their starts,
 all six held-out poses passed and the new profile was written. Each of the

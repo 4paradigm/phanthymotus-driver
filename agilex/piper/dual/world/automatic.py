@@ -2,6 +2,7 @@
 
 import http.client
 import json
+import math
 import time
 
 import numpy as np
@@ -13,6 +14,7 @@ from . import geometry as geo
 from .session import observe, separation
 
 BOARD_MM = 200.0
+COUNTDOWN = 5
 MAX_MM = 30.0
 MAX_DEG = 3.0
 START_TOLERANCE = 1.0
@@ -107,8 +109,10 @@ class Sequence:
             or state["capabilities"]["point_to_point"]["device_serial"] != device["serial"]
         ):
             raise RuntimeError(f"{side}: controller binding changed")
-        if not state["connected"] or not state["fresh"] or not state["motion_enabled"]:
-            raise RuntimeError(f"{side}: check feedback and station motion permission")
+        if not state["connected"] or not state["fresh"]:
+            raise RuntimeError(f"{side}: waiting for fresh joint feedback")
+        if not state["motion_enabled"]:
+            raise RuntimeError(f"{side}: station motion permission is off. Contact the station operator.")
         if not state["control_mode"].startswith("CAN_CTRL") or state["enabled"] != [True] * 6:
             raise RuntimeError(f"{side}: controller is not ready in CAN mode")
         if not faults["arm_status"].startswith("NORMAL") or faults["error_code"] or faults["motor_faults"]:
@@ -137,22 +141,70 @@ class Sequence:
                 raise RuntimeError(f"{s}: joint feedback differs from the verified waypoint")
         return joints, images
 
+    def placement(self, pixels):
+        corners = pixels[[0, 8, 53, 45]]
+        if np.max(np.linalg.norm(self.reference - corners, axis=1)) <= 20:
+            return ""
+        x, y = (self.reference - corners).mean(axis=0)
+        if max(abs(x), abs(y)) < 5:
+            return "Check board orientation and printed size."
+        direction = ("right" if x > 0 else "left") if abs(x) > abs(y) else ("down" if y > 0 else "up")
+        return f"Move the board {direction} in the front view."
+
+    def countdown(self):
+        self.report("Place the board", "", "Lay the board flat between the arms, then step clear.")
+        expires = time.monotonic() + 120
+        previous = anchor = None
+        started = 0.0
+        while True:
+            for side in geo.ARMS:
+                self.status(side)
+            _, images = self.feedback()
+            views = observe(images, geo.VIEWS)
+            self.check()
+            now = time.monotonic()
+            if now > expires:
+                raise RuntimeError("Board setup timed out. Check placement and run Auto Calibrate again.")
+            missing = [v for v in geo.VIEWS if not views.get(v) or views[v][2] is None]
+            if any(views[v][1] != self.session.sizes[v] for v in geo.VIEWS if views.get(v)):
+                raise RuntimeError("Camera resolution changed. Repeat camera setup.")
+            hint = (
+                "Show the full board to: " + ", ".join(missing)
+                if missing
+                else self.placement(views["front"][2])
+            )
+            if anchor is not None:
+                if hint or any(separation(anchor[v][2], views[v][2]) > 3 for v in geo.VIEWS):
+                    raise RuntimeError("Countdown cancelled. Check the board and start again.")
+                if any(views[v][0] <= previous[v][0] for v in geo.VIEWS):
+                    raise RuntimeError("Countdown cancelled. Check camera timestamps.")
+                remaining = math.ceil(started + COUNTDOWN - now)
+                if remaining <= 0:
+                    self.session.anchor = anchor["front"][2]
+                    return
+            elif hint:
+                self.report("Place the board", "", hint)
+            elif previous is not None and all(
+                views[v][0] > previous[v][0] and separation(previous[v][2], views[v][2]) <= 1.5
+                for v in geo.VIEWS
+            ):
+                started, anchor, remaining = now, views, COUNTDOWN
+            else:
+                self.report("Keep the board still", "", "Keep the board flat and leave the workspace.")
+            if anchor is not None:
+                self.report(
+                    "Motion countdown", f"{remaining} s", "Step clear. Stop Calibration cancels motion."
+                )
+            previous = None if hint else views
+            self.cancel.wait(0.25)
+
     def front(self, detection):
         if detection is None or detection[2] is None:
             raise RuntimeError("Show the entire checkerboard in the front camera")
         _, size, pixels = detection
         if size != self.session.sizes["front"]:
             raise RuntimeError("Front camera resolution changed")
-        if self.session.anchor is None:
-            corners = pixels[[0, 8, 53, 45]]
-            if np.max(np.linalg.norm(self.reference - corners, axis=1)) > 20:
-                x, y = (self.reference - corners).mean(axis=0)
-                direction = ("right" if x > 0 else "left") if abs(x) > abs(y) else ("down" if y > 0 else "up")
-                if max(abs(x), abs(y)) < 5:
-                    raise RuntimeError("Align the board with the marked orientation")
-                raise RuntimeError(f"Move the board {direction} in the front camera before starting")
-            self.session.anchor = pixels
-        elif separation(self.session.anchor, pixels) > 3:
+        if separation(self.session.anchor, pixels) > 3:
             raise RuntimeError("Board moved during calibration")
 
     def sample(self, side):
@@ -218,8 +270,7 @@ class Sequence:
             raise
 
     def run(self):
-        for side in geo.ARMS:
-            self.status(side)
+        self.countdown()
         self.report("Checking calibration board", "")
         # Both stationary wrists must see the same fixed board before any motion.
         for side in geo.ARMS:

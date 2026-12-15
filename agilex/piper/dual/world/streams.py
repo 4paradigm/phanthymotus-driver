@@ -33,7 +33,7 @@ class Streams:
             raise ValueError("Could not encode the calibration board QR code.")
         self.board_jpeg = data.tobytes()
 
-    def subscribe(self, ros, namespace, outputs, board_topic, frame, collect):
+    def subscribe(self, ros, namespace, outputs, board_topic, frame, collect, detail):
         from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
         from rclpy.node import Node
         from rclpy.qos import qos_profile_sensor_data
@@ -63,7 +63,7 @@ class Streams:
             board = node.create_publisher(CompressedImage, board_topic, qos_profile_sensor_data)
 
             def publish_board():
-                jpeg = self.board_jpeg
+                jpeg = detail()
                 if jpeg is None:
                     return
                 msg = CompressedImage()
@@ -78,7 +78,7 @@ class Streams:
                         pub.publish(String(data=json.dumps(data, ensure_ascii=False, allow_nan=False)))
 
             node.create_timer(0.1, publish, callback_group=MutuallyExclusiveCallbackGroup())
-            node.create_timer(1.0, publish_board)
+            node.create_timer(0.25, publish_board, callback_group=MutuallyExclusiveCallbackGroup())
             node.create_timer(0.4, collect, callback_group=MutuallyExclusiveCallbackGroup())
             ros.executor_core.add_node(node)
             stack.callback(ros.executor_core.remove_node, node)
