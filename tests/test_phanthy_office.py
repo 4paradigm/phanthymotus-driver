@@ -956,6 +956,10 @@ def test_a_job_reuses_the_open_login_window_instead_of_closing_it(edge, tmp_path
     visitor_site.VisitorSite(CONFIG["page_url"], tmp_path)._browser()
     assert [url for url, _ in state["connected"]] == ["http://127.0.0.1:9222"]
     assert launched == [], "the open window is reused, not replaced"
+    # The print-page hook must be installed on the reused window too, or
+    # __badgePrint never exists and every print waits out the submit timeout.
+    browser = state["connected"][0][1]
+    assert any("__badgePrint" in (script or "") for script in browser.contexts[0].scripts)
 
 
 def test_the_documented_login_snapshot_path_is_the_real_one(tmp_path):

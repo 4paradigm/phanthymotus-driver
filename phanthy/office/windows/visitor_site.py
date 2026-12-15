@@ -636,6 +636,10 @@ class VisitorSite:
                 contexts = self._cdp.contexts
                 if contexts:
                     self._context, self._headless, self._attached = contexts[0], False, True
+                    # The window was started outside Playwright, so install the
+                    # print-page hook here too. Without it __badgePrint never
+                    # appears and every print waits out the full submit timeout.
+                    self._context.add_init_script(script=_PRINT_READY_JS)
                 else:
                     self._cdp.close()
                     self._cdp = None
