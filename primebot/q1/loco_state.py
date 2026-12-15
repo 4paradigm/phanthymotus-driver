@@ -69,6 +69,7 @@ class LocoStateReader:
         self.readings.append((wall_time_ms(), source_stamp_ns, pose, twist))
 
     def observe_motion(self, msg):
+        status = msg.motion_status
         self.motion = {
             "stamp_ms": wall_time_ms(),
             "mode": msg.action_info.action_desc or None,
@@ -76,6 +77,25 @@ class LocoStateReader:
             "is_moving": msg.is_moving,
             "is_fallen": msg.is_fallen,
             "is_lifted": msg.lift_state.is_lifted,
+            "action": {
+                "value": msg.action_info.current_action.value,
+                "status": msg.action_info.status.value,
+                "source": msg.action_info.source,
+            },
+            "motion": {
+                "name": status.motion or None,
+                "type": status.type.value,
+                "player_state": status.player_state.value,
+                "current_steps": status.current_steps,
+            },
+            "fsm_state": msg.fsm_state.current_state,
+            "form": msg.form_state.current_form,
+            "posture": {
+                "roll": msg.posture.roll,
+                "pitch": msg.posture.pitch,
+                "yaw": msg.posture.yaw,
+            },
+            "task_id": msg.task_info.task_id,
         }
 
     def odom_sample(self):
@@ -116,9 +136,11 @@ class LocoStateCard:
             {"topic": f"/{namespace}/loco/state", "format": "data/json"},
             {"topic": f"/{namespace}/state/odom", "format": "state/odom"},
         ]
+        self.motion_output = [{"topic": f"/{namespace}/loco/motion_state", "format": "data/json"}]
         self.node = Node("primebot_q1_loco_state", context=ros.ctx_core)
         self.display_publisher = self.node.create_publisher(String, self.output[0]["topic"], 1)
         self.odom_publisher = self.node.create_publisher(String, self.output[1]["topic"], 1)
+        self.motion_publisher = self.node.create_publisher(String, self.motion_output[0]["topic"], 1)
         ros.executor_core.add_node(self.node)
         self.samples = multiprocessing.get_context("spawn").Queue(maxsize=4)
         self.lock = Lock()
@@ -129,12 +151,18 @@ class LocoStateCard:
         self.timer = None
         self.closed = False
 
-    def get_tool(self):
-        return tool(self.PREFIX, "sensor", "Live Q1 walking state, base pose, and body-frame velocity",
-                    action_schema({"info": ([], "Get the card status, output topics, and latest walking state"),
-                                   "start": ([], "Resume publishing walking state and odometry"),
-                                   "stop": ([], "Pause publishing walking state and odometry")}, {}),
-                    topic_out=self.output)
+    def get_tools(self):
+        actions = {"info": ([], "Get card status and the latest state"),
+                   "start": ([], "Resume publishing"),
+                   "stop": ([], "Pause publishing")}
+        schema = action_schema(actions, {})
+        return [
+            tool(self.PREFIX, "sensor", "Live Q1 walking state, base pose, and body-frame velocity",
+                 schema, topic_out=self.output),
+            tool("loco_motion_state", "sensor",
+                 "Live Q1 motion-controller state — action mode and source, motion/player progress, FSM state, robot form, posture, fall/lift state, and task ID",
+                 schema, topic_out=self.motion_output),
+        ]
 
     def start(self):
         self.timer = self.node.create_timer(1 / (2 * RATE_HZ), self.tick)
@@ -166,6 +194,7 @@ class LocoStateCard:
             except Empty:
                 pass
             states = self.source_states()
+            previous_states = self.display_states
             display_updated = odom_updated or motion_updated or states != self.display_states
             self.display_states = states
             if not self.active:
@@ -176,6 +205,9 @@ class LocoStateCard:
             if display_updated:
                 data = json.dumps(self.display_data(states), allow_nan=False)
                 self.display_publisher.publish(self.message_type(data=data))
+            if motion_updated or states[1] != previous_states[1]:
+                data = json.dumps(self.motion_data(states[1]), allow_nan=False)
+                self.motion_publisher.publish(self.message_type(data=data))
 
     def source_states(self):
         now_ms = wall_time_ms()
@@ -193,15 +225,22 @@ class LocoStateCard:
             "motion": self.latest_motion if motion_state == "live" else None,
         }
 
+    def motion_data(self, state):
+        return {"state": state, "data": self.latest_motion if state == "live" else None}
+
     def dispatch(self, action, args):
         with self.lock:
             if action == "start":
                 self.active = True
             elif action == "stop":
                 self.active = False
-            elif action not in ("info", self.PREFIX):
+            elif action not in ("info", self.PREFIX, "loco_motion_state"):
                 return None
             states = self.source_states()
+            if args.get("_tool_name") == "loco_motion_state":
+                return {"state": "running" if self.active else "idle", "source_state": states[1],
+                        "topic_out": self.motion_output,
+                        "data": self.motion_data(states[1]) if states[1] != "waiting" else None}
             return {"state": "running" if self.active else "idle", "source_state": states[0],
                     "motion_source_state": states[1], "topic_out": self.output, "odom_interface": self.interface,
                     "data": self.display_data(states) if states != ("waiting", "waiting") else None}

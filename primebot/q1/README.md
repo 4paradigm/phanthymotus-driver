@@ -81,6 +81,12 @@ The display stream is `/primebot_q1/loco/state` (`data/json`). The standard
 freshness and the card publishes at up to 10 Hz. Replace any saved `odom` card
 with `loco_state` and reconnect its display stream.
 
+The companion **loco_motion_state** sensor publishes the authoritative
+`/aima/mc/common/state` snapshot to `/primebot_q1/loco/motion_state` (`data/json`).
+It includes the active mode and source, motion player and step progress, FSM state,
+robot form, roll/pitch/yaw, fall/lift/movement flags, and task ID. `info` reports
+`waiting`, `live`, or `stale`; stale snapshots are withheld from the stream.
+
 ## Factory motions with `preset_postures`
 
 In Core, add **Actuator → preset_postures** and select an action from the dropdown.

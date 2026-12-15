@@ -89,14 +89,30 @@ class LocoStateTest(unittest.TestCase):
         motion = McCommonState()
         motion.action_info.action_desc = "BIPED_WALK_RUN"
         motion.action_info.switch_ready = True
+        motion.action_info.current_action.value = 17
+        motion.action_info.status.value = 2
+        motion.action_info.source = "test_source"
+        motion.motion_status.motion = "wave"
+        motion.motion_status.type.value = 3
+        motion.motion_status.player_state.value = 2
+        motion.motion_status.current_steps = 8
+        motion.fsm_state.current_state = 3
+        motion.form_state.current_form = 2
+        motion.posture.roll = 0.1
+        motion.posture.pitch = 0.2
+        motion.posture.yaw = 0.3
+        motion.task_info.task_id = 456
         motion.is_moving = True
         bms = Bms(remaining_capacity_percentage=73)
         plugins = build_plugins({"ros": {"robot_domain_id": 91}}, "test_q1", ros)
         battery = next(card for card in plugins if card.PREFIX == "battery")
         bundle = DriverBundle(plugins)
         tools = {entry["name"]: entry for entry in bundle.get_all_tools()}
-        self.assertTrue({"battery", "loco_state", "mic", "preset_postures"} <= tools.keys())
+        self.assertTrue({"battery", "loco_state", "loco_motion_state", "mic", "preset_postures"} <= tools.keys())
         self.assertEqual(tools["loco_state"]["type"], "sensor")
+        self.assertEqual(tools["loco_motion_state"]["type"], "sensor")
+        self.assertEqual(tools["loco_motion_state"]["topic_out"],
+                         [{"topic": "/test_q1/loco/motion_state", "format": "data/json"}])
         ports = tools["loco_state"]["topic_out"]
         self.assertEqual(ports, [{"topic": "/test_q1/loco/state", "format": "data/json"},
                                  {"topic": "/test_q1/state/odom", "format": "state/odom"}])
@@ -104,6 +120,9 @@ class LocoStateTest(unittest.TestCase):
         for port, received in zip(ports, frames):
             canvas.create_subscription(String, port["topic"],
                                        lambda msg, received=received: received.append(json.loads(msg.data)), 5)
+        motion_frames = []
+        canvas.create_subscription(String, "/test_q1/loco/motion_state",
+                                   lambda msg: motion_frames.append(json.loads(msg.data)), 5)
         battery_frames = []
         canvas.create_subscription(String, "/test_q1/battery",
                                    lambda msg: battery_frames.append(json.loads(msg.data)["battery"]), 5)
@@ -134,6 +153,10 @@ class LocoStateTest(unittest.TestCase):
             self.assertEqual(info["source_state"], "waiting")
             self.assertEqual(info["motion_source_state"], "waiting")
             self.assertIsNone(info["data"])
+            motion_info = bundle.dispatch("loco_motion_state", {"action": "info"})
+            self.assertEqual(motion_info["source_state"], "waiting")
+            self.assertEqual(motion_info["topic_out"], tools["loco_motion_state"]["topic_out"])
+            self.assertIsNone(motion_info["data"])
             interface = parse_interface(info["odom_interface"])
             self.assertEqual((interface.frame, interface.pose_drift, interface.rate_hz),
                              ("body", "unbounded", 10))
@@ -141,6 +164,18 @@ class LocoStateTest(unittest.TestCase):
             self.assertTrue(send_until(lambda: bool(frames[0]), 12, send_odom=False))
             self.assertEqual(frames[0][-1]["odom_state"], "waiting")
             self.assertEqual(frames[0][-1]["motion"]["mode"], "BIPED_WALK_RUN")
+            self.assertTrue(send_until(lambda: bool(motion_frames), 5, send_odom=False))
+            motion_data = motion_frames[-1]
+            self.assertEqual(motion_data["state"], "live")
+            self.assertEqual(motion_data["data"]["action"],
+                             {"value": 17, "status": 2, "source": "test_source"})
+            self.assertEqual(motion_data["data"]["motion"],
+                             {"name": "wave", "type": 3, "player_state": 2, "current_steps": 8})
+            self.assertEqual(motion_data["data"]["fsm_state"], 3)
+            self.assertEqual(motion_data["data"]["form"], 2)
+            self.assertEqual(motion_data["data"]["posture"],
+                             {"roll": 0.1, "pitch": 0.2, "yaw": 0.3})
+            self.assertEqual(motion_data["data"]["task_id"], 456)
             self.assertFalse(frames[1], "Motion telemetry alone must not publish odometry")
             self.assertTrue(send_until(combined, 5), "Both ports must receive native odometry")
             display, odom = frames[0][-1], frames[1][-1]
