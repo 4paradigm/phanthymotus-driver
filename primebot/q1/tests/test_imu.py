@@ -9,8 +9,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
-from imu import forward_imu, imu_reading
-from preset_robot import FULL_IMU
+from imu_source import FULL_IMU, TORSO_ORIENTATION, forward_imu, imu_reading
 
 
 def full_imu():
@@ -43,10 +42,27 @@ def test_full_queue_drops_frames_without_delaying_the_latest_reading():
     first, latest = full_imu(), full_imu()
     latest.header.stamp.nanosec = 56
     output.put_nowait("backpressure")
-    with patch("imu.time.monotonic", return_value=10.2):
+    with patch("imu_source.time.monotonic", return_value=10.2):
         forward_imu({FULL_IMU: (10.0, first)}, output)
         assert output.get_nowait() == "backpressure"
         forward_imu({FULL_IMU: (10.1, latest)}, output)
         received, reading = output.get_nowait()
     assert received == 10.1
     assert reading["source_stamp_ns"] == "123000000056"
+
+
+def test_only_fresh_samples_reach_the_card():
+    output = Queue(maxsize=1)
+    full = full_imu()
+    torso = SimpleNamespace(header=full.header, pose=SimpleNamespace(
+        pose=SimpleNamespace(orientation=full.orientation)))
+    samples = {FULL_IMU: (9.4, full), TORSO_ORIENTATION: (9.5, torso)}
+    with patch("imu_source.time.monotonic", return_value=10.0):
+        forward_imu(samples, output)
+        received, reading = output.get_nowait()
+        assert received == 9.5
+        assert reading["source_topic"] == TORSO_ORIENTATION
+        assert reading["gyroscope"] is None and reading["accelerometer"] is None
+        samples[TORSO_ORIENTATION] = (10.1, torso)
+        forward_imu(samples, output)
+        assert output.empty()

@@ -168,14 +168,15 @@ def run_link(domain, conn, cancelled, *, loco_state_output=None, imu_output=None
                 node.create_subscription(McCommonState, "/aima/mc/common/state",
                                          observe_motion, qos_profile_sensor_data)
             transport = RobotTransport(node, cancelled, float("inf"))
-            if imu_output is not None:
-                from imu import PUBLISH_PERIOD_S, forward_imu
-
-                node.create_timer(PUBLISH_PERIOD_S, lambda: forward_imu(transport.imu, imu_output))
             session = LinkSession(transport, conn.send, motion, LedTransport(node, conn.send))
             # Discovery and RPC endpoint matching happen before any request is
             # accepted, so a cold start never holds a motion for later.
             # Nothing but a close (None) can arrive before "initialized".
+            # Keep publishing IMU even when no motion services are present.
+            if imu_output is not None:
+                from imu_source import PUBLISH_PERIOD_S, forward_imu
+
+                node.create_timer(PUBLISH_PERIOD_S, lambda: forward_imu(transport.imu, imu_output))
             end = time.monotonic() + DISCOVERY_S
             while not all(transport.services().values()) and time.monotonic() < end and rclpy.ok():
                 if conn.poll() and conn.recv() is None:

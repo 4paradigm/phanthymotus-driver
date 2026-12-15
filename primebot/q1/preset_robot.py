@@ -1,25 +1,13 @@
 """Q1 motion transport: vendor DDS configuration never leaks into Motus DDS."""
-import math
 import time
 
+from imu_source import FULL_IMU, TORSO_ORIENTATION, fresh_imu_samples, imu_quaternion
 from preset_postures import MODE_NAMES
 
 SERVICE_PREFIX = "/aimdk_5Fmsgs/srv/"
 SOURCE = "motus_q1_preset_postures"
-FULL_IMU = "/aima/hal/imu/state"
-TORSO_ORIENTATION = "/torso_imu_orientation"
 MC_STATE = "/aima/mc/common/state"
 FRESH_SECONDS = .5
-
-
-def imu_quaternion(topic, msg):
-    """Read a valid, normalized ROS orientation in XYZW order."""
-    if topic == FULL_IMU and msg.orientation_covariance[0] == -1:
-        return None
-    orientation = msg.orientation if topic == FULL_IMU else msg.pose.pose.orientation
-    quaternion = (orientation.x, orientation.y, orientation.z, orientation.w)
-    norm = math.hypot(*quaternion)
-    return [value / norm for value in quaternion] if math.isfinite(norm) and norm >= 1e-8 else None
 
 
 def action_info(info):
@@ -59,13 +47,6 @@ def reconcile_action(rpc, common, now):
         if not consistent:
             result["switch_ready"] = False
     return result
-
-
-def fresh_imu_samples(samples, now):
-    for topic in (FULL_IMU, TORSO_ORIENTATION):
-        sample = samples.get(topic)
-        if sample and 0 <= now - sample[0] <= FRESH_SECONDS:
-            yield topic, sample[0], sample[1]
 
 
 def select_posture(samples, now):

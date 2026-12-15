@@ -90,6 +90,9 @@ sample is at most 0.5 s old, and `stale` afterward. Unavailable and stale measur
 are `null`. `info` returns the latest reading, and `start` and `stop` resume and pause
 publication independently of the other cards.
 
+The local DDS test in `test_dds_link.py` forwards simulated IMU samples
+from domain 93 to Core on domain 94.
+
 ## Walking state and odometry
 
 Add **PrimeBot Q1 Explorer Bundle → loco_state** to see base pose, body-frame twist,
@@ -254,8 +257,9 @@ PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest primebot/q1/tests --ignore=pr
 
 Two tests run inside the driver image, against local publishers on isolated domains and
 never the robot: `test_battery.py` (a BMS publisher on domains 87/88, through the link
-process) and `test_dds_link.py` (a fake Q1 controller on domain 93 with SDK services and
-`McCommonState` for posture and motion regressions, and IMU samples forwarded to Core on domain 94):
+process) and `test_dds_link.py` (a fake Q1 controller on domain 93 with the SDK services and
+`McCommonState` playback states: a gesture completing, a routine interrupted by
+`stop_motion`, a basic posture settling):
 
 ```bash
 docker run --rm --network none \

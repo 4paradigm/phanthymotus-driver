@@ -26,7 +26,7 @@ class DdsLinkTest(unittest.TestCase):
 
         from common.vendor_runtime import DriverBundle, DualDomainROS2
         from main import build_plugins
-        from preset_robot import FULL_IMU, TORSO_ORIENTATION
+        from imu_source import FULL_IMU, TORSO_ORIENTATION
 
         ros = DualDomainROS2(93, 94)
         robot = Node("q1_imu_fixture", context=ros.ctx_robot)

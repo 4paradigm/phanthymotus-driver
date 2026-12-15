@@ -1,0 +1,69 @@
+"""Q1 IMU telemetry shared by posture checks and the read-only sensor."""
+
+import math
+import time
+from queue import Full
+
+from common.control.rotation import roll_pitch_yaw
+
+FULL_IMU = "/aima/hal/imu/state"
+TORSO_ORIENTATION = "/torso_imu_orientation"
+FRESH_SECONDS = .5
+PUBLISH_PERIOD_S = .1
+
+
+def fresh_imu_samples(samples, now):
+    for topic in (FULL_IMU, TORSO_ORIENTATION):
+        sample = samples.get(topic)
+        if sample and 0 <= now - sample[0] <= FRESH_SECONDS:
+            yield topic, sample[0], sample[1]
+
+
+def imu_quaternion(topic, msg):
+    """Read a valid, normalized ROS orientation in XYZW order."""
+    if topic == FULL_IMU and msg.orientation_covariance[0] == -1:
+        return None
+    orientation = msg.orientation if topic == FULL_IMU else msg.pose.pose.orientation
+    quaternion = (orientation.x, orientation.y, orientation.z, orientation.w)
+    norm = math.hypot(*quaternion)
+    return [value / norm for value in quaternion] if math.isfinite(norm) and norm >= 1e-8 else None
+
+
+def vector(value, covariance):
+    components = [value.x, value.y, value.z]
+    if covariance[0] != -1 and all(math.isfinite(component) for component in components):
+        return components
+    return None
+
+
+def imu_reading(topic, msg):
+    quaternion = imu_quaternion(topic, msg)
+    gyro = accel = None
+    if topic == FULL_IMU:
+        gyro = vector(msg.angular_velocity, msg.angular_velocity_covariance)
+        accel = vector(msg.linear_acceleration, msg.linear_acceleration_covariance)
+    if quaternion is None and gyro is None and accel is None:
+        return None
+    stamp = msg.header.stamp
+    stamp_ns = stamp.sec * 1_000_000_000 + stamp.nanosec
+    return {
+        "quaternion": [quaternion[3], *quaternion[:3]] if quaternion else None,
+        "gyroscope": gyro,
+        "accelerometer": accel,
+        "rpy": list(roll_pitch_yaw(quaternion)) if quaternion else None,
+        "source_topic": topic,
+        "frame_id": msg.header.frame_id or None,
+        "source_stamp_ns": str(stamp_ns) if stamp_ns else None,
+    }
+
+
+def forward_imu(samples, output):
+    """Send the best fresh sample without blocking the vendor executor."""
+    for topic, received, msg in fresh_imu_samples(samples, time.monotonic()):
+        reading = imu_reading(topic, msg)
+        if reading is not None:
+            try:
+                output.put_nowait((received, reading))
+            except Full:
+                pass
+            return

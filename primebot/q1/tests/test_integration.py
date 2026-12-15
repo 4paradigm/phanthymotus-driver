@@ -34,12 +34,14 @@ class IntegratedEntryContract(unittest.TestCase):
 
     def test_dashboard_registers_upstream_cards_and_the_new_pair(self):
         result, constructors = self.build(Q1 / "main.py", "build_plugins")
-        self.assertEqual([type(x).__name__ if not isinstance(x, str) else x for x in result],
-                         ["LocoStateCard", "ImuCard", "BatteryCard", "LedCard",
-                          "PresetPosturesCard", "MicCard", "LocoCard", "JointsCard",
-                          "ExpressionCard", "VisionCaptureCard"])
         vendor_target = constructors["VendorLink"].call_args.kwargs["target"]
-        self.assertIs(vendor_target.keywords["imu_output"], result[1].samples)
+        imu = result.pop(1)
+        self.assertIs(imu, constructors["ImuCard"].return_value)
+        self.assertIs(vendor_target.keywords["imu_output"], imu.samples)
+        self.assertEqual([type(x).__name__ if not isinstance(x, str) else x for x in result],
+                         ["LocoStateCard", "BatteryCard", "LedCard", "PresetPosturesCard",
+                          "MicCard", "LocoCard", "JointsCard", "ExpressionCard",
+                          "VisionCaptureCard"])
 
     def test_jetson_serves_both_new_cards_without_robot_bundle(self):
         result, constructors = self.build(Q1 / "deploy/jetson_main.py", "plugins")

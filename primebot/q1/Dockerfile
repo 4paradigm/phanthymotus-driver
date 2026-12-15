@@ -18,8 +18,8 @@ RUN if ! command -v ffmpeg >/dev/null; then \
 WORKDIR /work
 COPY deploy/service.yml /deploy/service.yml
 COPY common/ common/
-COPY main.py battery.py imu.py led.py led_robot.py loco_state.py loco.py motion.py relative_motion.py acp.py \
-     vendor_link.py sdk_network.py preset_postures.py preset_robot.py mic.py \
+COPY main.py battery.py led.py led_robot.py loco_state.py loco.py motion.py relative_motion.py acp.py \
+     vendor_link.py sdk_network.py imu.py imu_source.py preset_postures.py preset_robot.py mic.py \
      joints.py joints_reader.py skeleton_model.py expression.py vision_capture.py config.yaml primebot/q1/
 COPY deploy/jetson_main.py /work/primebot/q1/jetson_main.py
 ENV PYTHONPATH=/work PYTHONUNBUFFERED=1 RCUTILS_COLORIZED_OUTPUT=0 RMW_IMPLEMENTATION=rmw_fastrtps_cpp

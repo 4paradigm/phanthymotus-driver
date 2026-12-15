@@ -1,59 +1,16 @@
 """Read-only PrimeBot Q1 IMU sensor for the Motus Core domain."""
 
 import json
-import math
 import multiprocessing
 import time
-from queue import Empty, Full
+from queue import Empty
 from threading import Lock
 
-from common.control.rotation import roll_pitch_yaw
 from common.vendor_runtime import action_schema, tool
-from preset_robot import FRESH_SECONDS, FULL_IMU, fresh_imu_samples, imu_quaternion
+from imu_source import FRESH_SECONDS, PUBLISH_PERIOD_S
 
-PUBLISH_PERIOD_S = 0.1
 READING_FIELDS = ("quaternion", "gyroscope", "accelerometer", "rpy",
                   "source_topic", "frame_id", "source_stamp_ns")
-
-
-def vector(value, covariance):
-    components = [value.x, value.y, value.z]
-    if covariance[0] != -1 and all(math.isfinite(component) for component in components):
-        return components
-    return None
-
-
-def imu_reading(topic, msg):
-    quaternion = imu_quaternion(topic, msg)
-    gyro = accel = None
-    if topic == FULL_IMU:
-        gyro = vector(msg.angular_velocity, msg.angular_velocity_covariance)
-        accel = vector(msg.linear_acceleration, msg.linear_acceleration_covariance)
-    if quaternion is None and gyro is None and accel is None:
-        return None
-    stamp = msg.header.stamp
-    stamp_ns = stamp.sec * 1_000_000_000 + stamp.nanosec
-    return {
-        "quaternion": [quaternion[3], *quaternion[:3]] if quaternion else None,
-        "gyroscope": gyro,
-        "accelerometer": accel,
-        "rpy": list(roll_pitch_yaw(quaternion)) if quaternion else None,
-        "source_topic": topic,
-        "frame_id": msg.header.frame_id or None,
-        "source_stamp_ns": str(stamp_ns) if stamp_ns else None,
-    }
-
-
-def forward_imu(samples, output):
-    """Send the best fresh sample without blocking the vendor executor."""
-    for topic, received, msg in fresh_imu_samples(samples, time.monotonic()):
-        reading = imu_reading(topic, msg)
-        if reading is not None:
-            try:
-                output.put_nowait((received, reading))
-            except Full:
-                pass
-            return
 
 
 class ImuCard:
