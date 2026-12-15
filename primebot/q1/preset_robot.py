@@ -12,21 +12,14 @@ MC_STATE = "/aima/mc/common/state"
 FRESH_SECONDS = .5
 
 
-def upright_quaternion(msg):
-    if msg.orientation_covariance[0] == -1:
+def imu_quaternion(topic, msg):
+    """Read a valid, normalized ROS orientation in XYZW order."""
+    if topic == FULL_IMU and msg.orientation_covariance[0] == -1:
         return None
-    return upright_orientation(msg.orientation)
-
-
-def upright_orientation(orientation):
-    q = [getattr(orientation, name) for name in ("w", "x", "y", "z")]
-    if not all(math.isfinite(v) for v in q):
-        return None
-    norm = math.hypot(*q)
-    if norm < 1e-8:
-        return None
-    w, x, y, z = [v / norm for v in q]
-    return 1 - 2 * (x * x + y * y) > .85
+    orientation = msg.orientation if topic == FULL_IMU else msg.pose.pose.orientation
+    quaternion = (orientation.x, orientation.y, orientation.z, orientation.w)
+    norm = math.hypot(*quaternion)
+    return [value / norm for value in quaternion] if math.isfinite(norm) and norm >= 1e-8 else None
 
 
 def action_info(info):
@@ -68,11 +61,19 @@ def reconcile_action(rpc, common, now):
     return result
 
 
-def select_posture(samples, now):
+def fresh_imu_samples(samples, now):
     for topic in (FULL_IMU, TORSO_ORIENTATION):
         sample = samples.get(topic)
-        if sample and 0 <= now - sample[0] <= FRESH_SECONDS and sample[1] is not None:
-            return {"upright": sample[1], "source": topic, "age_s": now - sample[0]}
+        if sample and 0 <= now - sample[0] <= FRESH_SECONDS:
+            yield topic, sample[0], sample[1]
+
+
+def select_posture(samples, now):
+    for topic, received, msg in fresh_imu_samples(samples, now):
+        quaternion = imu_quaternion(topic, msg)
+        if quaternion is not None:
+            x, y, _, _ = quaternion
+            return {"upright": 1 - 2 * (x * x + y * y) > .85, "source": topic, "age_s": now - received}
     return {"upright": None, "source": None, "age_s": None,
             "reason": "未收到新鲜有效的姿态数据；不能据此判断未站立"}
 
@@ -102,10 +103,10 @@ class RobotTransport:
         self.node.create_subscription(McCommonState, MC_STATE, self._common, qos_profile_sensor_data)
 
     def _imu(self, msg):
-        self.imu[FULL_IMU] = (time.monotonic(), upright_quaternion(msg))
+        self.imu[FULL_IMU] = (time.monotonic(), msg)
 
     def _torso(self, msg):
-        self.imu[TORSO_ORIENTATION] = (time.monotonic(), upright_orientation(msg.pose.pose.orientation))
+        self.imu[TORSO_ORIENTATION] = (time.monotonic(), msg)
 
     def _common(self, msg):
         self.common = (time.monotonic(), common_state(msg))

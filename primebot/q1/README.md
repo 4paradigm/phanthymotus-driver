@@ -71,6 +71,25 @@ A light write is also refused with a `busy` state while a motion RPC is in
 flight, because the link process answers one request at a time; the reverse does
 not hold, so a light awaiting its receipt never delays a stop.
 
+## Body IMU
+
+Add **PrimeBot Q1 Explorer Bundle → imu** to the canvas and open its data stream.
+The card publishes `data/json` on `/primebot_q1/state/imu` at 10 Hz. Its fields are
+`quaternion` in WXYZ order, `rpy` as roll, pitch, and yaw in radians, `gyroscope` in rad/s, and
+`accelerometer` in m/s² including gravity. `source_topic`, `frame_id` and
+`source_stamp_ns` identify the original ROS message. The nanosecond timestamp
+is a string to preserve precision.
+
+The card prefers `/aima/hal/imu/state` (`sensor_msgs/msg/Imu`), which the Q1 SDK
+documents for low-level control mode. When the full stream is unavailable,
+`/torso_imu_orientation` can supply the quaternion and RPY. In that case the
+gyroscope and accelerometer fields are `null`. The card only subscribes to telemetry.
+
+The stream reports `waiting` before the first valid sample, `live` while the latest
+sample is at most 0.5 s old, and `stale` afterward. Unavailable and stale measurements
+are `null`. `info` returns the latest reading, and `start` and `stop` resume and pause
+publication independently of the other cards.
+
 ## Walking state and odometry
 
 Add **PrimeBot Q1 Explorer Bundle → loco_state** to see base pose, body-frame twist,
@@ -148,8 +167,8 @@ After a successful stop, the originating card reports `cancelled` to Core using 
 
 Deploy from the web console, which merges [the service fragment](deploy/service.yml) into the
 host's Compose file. One process, `vendor_link.py`, joins the Q1's domain 0 with the SDK
-profile for battery, walking state, and commands from the light, preset and locomotion cards. The
-driver process itself only talks to Core on domain 42 with Core's loopback DDS profile; Fast
+profile for battery, body IMU, walking state, and commands from the light, preset and locomotion
+cards. The driver process itself only talks to Core on domain 42 with Core's loopback DDS profile. Fast
 DDS profiles are process-wide, which is why the two never share a process. If the link
 process dies it is restarted after 5 s, and no request is ever replayed.
 
@@ -235,9 +254,8 @@ PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest primebot/q1/tests --ignore=pr
 
 Two tests run inside the driver image, against local publishers on isolated domains and
 never the robot: `test_battery.py` (a BMS publisher on domains 87/88, through the link
-process) and `test_dds_link.py` (a fake Q1 controller on domain 93 with the SDK services and
-`McCommonState` playback states: a gesture completing, a routine interrupted by
-`stop_motion`, a basic posture settling):
+process) and `test_dds_link.py` (a fake Q1 controller on domain 93 with SDK services and
+`McCommonState` for posture and motion regressions, and IMU samples forwarded to Core on domain 94):
 
 ```bash
 docker run --rm --network none \

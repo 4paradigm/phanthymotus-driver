@@ -39,6 +39,16 @@ def normalize(quaternion) -> tuple[float, float, float, float]:
     return (x, y, z, w)
 
 
+def roll_pitch_yaw(quaternion) -> tuple[float, float, float]:
+    """Roll, pitch and yaw in radians from a unit XYZW quaternion."""
+    x, y, z, w = quaternion
+    return (
+        math.atan2(2 * (w * x + y * z), 1 - 2 * (x * x + y * y)),
+        math.asin(max(-1.0, min(1.0, 2 * (w * y - z * x)))),
+        math.atan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z)),
+    )
+
+
 def angle_between(a, b) -> float:
     """Rotation angle in radians between two orientations, in [0, pi].
 

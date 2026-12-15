@@ -1,7 +1,7 @@
 """The single process that talks to the Q1 over its vendor Fast DDS network.
 
 Fast DDS profiles are process-wide, so everything on the Q1's domain 0 lives in
-one child process: the BMS subscription, the motion-control state, the SDK
+one child process: the BMS and IMU subscriptions, the motion-control state, the SDK
 service clients and the tracking of a running motion. The driver process keeps
 only Core's domain 42. `VendorLink` is the driver-side handle; it restarts the
 child when it dies and never replays a request.
@@ -123,7 +123,7 @@ class LinkSession:
             self.tracker = self.tracker_id = self.outcome = None
 
 
-def run_link(domain, conn, cancelled, *, loco_state_output=None, locomotion=False):
+def run_link(domain, conn, cancelled, *, loco_state_output=None, imu_output=None, locomotion=False):
     from common import logsafe
     logsafe.install(check_fd=False)
     motion = None
@@ -168,6 +168,10 @@ def run_link(domain, conn, cancelled, *, loco_state_output=None, locomotion=Fals
                 node.create_subscription(McCommonState, "/aima/mc/common/state",
                                          observe_motion, qos_profile_sensor_data)
             transport = RobotTransport(node, cancelled, float("inf"))
+            if imu_output is not None:
+                from imu import PUBLISH_PERIOD_S, forward_imu
+
+                node.create_timer(PUBLISH_PERIOD_S, lambda: forward_imu(transport.imu, imu_output))
             session = LinkSession(transport, conn.send, motion, LedTransport(node, conn.send))
             # Discovery and RPC endpoint matching happen before any request is
             # accepted, so a cold start never holds a motion for later.
