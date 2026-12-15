@@ -186,6 +186,12 @@ def _atomic_write(path, payload):
 
 
 def main():
+    # Install the atomic, control-char-safe line writer before importing the
+    # vendor SDK: stderr is inherited by the container, so SDK diagnostics /
+    # tracebacks must not interleave torn records with the main process.
+    from common import logsafe
+    logsafe.install()
+
     state_path = sys.argv[1] if len(sys.argv) > 1 else DEFAULT_STATE_PATH
     host = os.environ.get("VMR_HOST", "192.168.0.100")
     port = int(os.environ.get("VMR_PORT", "9003"))

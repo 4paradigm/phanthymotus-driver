@@ -105,3 +105,15 @@ def test_bisector_tracks_rotation():
         d = abs(f1["bis"] - f0["bis"]) % 180
         d = min(d, 180 - d)
         assert 5.0 < d < 15.0
+
+
+def test_main_installs_logsafe_before_sdk_import():
+    """dock_vision is a spawned child with inherited stderr; it must install
+    the atomic log writer before importing the vendor SDK (review finding)."""
+    import inspect
+    src = inspect.getsource(dv.main)
+    log_pos = src.find("logsafe.install()")
+    sdk_pos = src.find("import py_client_common")
+    assert log_pos != -1, "main() must call logsafe.install()"
+    assert sdk_pos != -1
+    assert log_pos < sdk_pos, "logsafe.install() must precede SDK import"
