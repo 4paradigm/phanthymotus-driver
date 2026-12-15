@@ -21,6 +21,8 @@ from .joint_move import STATIONARY_SPEED_DEG_S, finite
 
 CARTESIAN = "cartesian/state"
 SERVO_L_MODE = 5
+JOINT_POSITION = 1
+CARTESIAN_POSITION = 3
 FEEDBACK_TIMEOUT_S = 0.25
 COMMAND_TIMEOUT_MS = 250
 POSE_NAMES = ("x", "y", "z", "qx", "qy", "qz", "qw")
@@ -177,6 +179,7 @@ class ServoSession(InexSession):
     def __init__(self, side):
         super().__init__(side)
         self.side = side
+        self.restore_profile = None
 
     async def read(self):
         async with self.lock:
@@ -229,17 +232,45 @@ class ServoSession(InexSession):
                     raise RuntimeError("iNex ServoL planner is inactive, braking or faulted")
             elif planner not in (0, 3):
                 raise RuntimeError(f"iNex {phase}: {group} planner_state={planner}, expected 0 or 3")
-        if not streaming and (system.get("profile") != 1 or type(plan.get("global_active")) is not int
-                              or plan["global_active"] != 0
-                              or plan[self.group].get("plan_mode") == SERVO_L_MODE):
-            raise RuntimeError("select idle joint-position mode in iNex before starting ServoL")
+        if streaming:
+            return
+        profile = system.get("profile")
+        if type(profile) is not int or profile not in (JOINT_POSITION, CARTESIAN_POSITION):
+            raise RuntimeError(f"select joint or Cartesian position mode in iNex (profile={profile!r})")
+        active = plan.get("global_active")
+        if type(active) is not int or active != 0:
+            raise RuntimeError(f"iNex planner is not idle (global_active={active!r})")
+        selected = plan[self.group]
+        if selected.get("plan_mode") == SERVO_L_MODE and (
+            profile != CARTESIAN_POSITION or system.get("activity") != 0
+            or selected["planner_state"] != 0 or selected.get("last_fault") != 0
+            or selected.get("waypoint_total") != 0
+        ):
+            raise RuntimeError(f"iNex {self.group} has a ServoL plan that is not confirmed idle "
+                               f"(activity={system.get('activity')!r}, planner_state={selected['planner_state']}, "
+                               f"last_fault={selected.get('last_fault')!r}, "
+                               f"waypoint_total={selected.get('waypoint_total')!r})")
 
     async def enter(self):
         async with self.lock:
             await self.ready_feedback()
-            self.check(streaming=False)
             await self.renew_lease()
-            await self.rpc("robot/set_motion_profile", {"part": self.part, "profile": 3})
+            self.check(streaming=False)
+            profile = self.messages[SYSTEM][1]["profile"]
+            if self.messages[PLAN][1][self.group]["plan_mode"] == SERVO_L_MODE:
+                # A previous owner can leave an idle ServoL planner behind.
+                # Reset the selected partition under the lease before arming a new stream.
+                await self.exchange_native("servo_l_idle", ())
+                await self.sample()
+                self.check(streaming=False)
+                if (self.messages[PLAN][1][self.group]["plan_mode"] != 0
+                        or self.messages[SYSTEM][1]["profile"] != profile):
+                    raise RuntimeError("iNex did not confirm the idle planner reset in the original position profile")
+            # A write whose reply is lost can still switch the profile or arm ServoL.
+            # Publish the cleanup marker only after the last read-only preflight.
+            self.restore_profile = profile
+            if profile == JOINT_POSITION:
+                await self.rpc("robot/set_motion_profile", {"part": self.part, "profile": CARTESIAN_POSITION})
             await self.exchange_native("servo_l_mode", ())
             await self.sample()
             self.check(streaming=True)
@@ -271,8 +302,14 @@ class ServoSession(InexSession):
                     raise TimeoutError("ServoL halt did not reach standstill")
                 if time.monotonic() - self.lease_renewed_at >= LEASE_HEARTBEAT_S:
                     await self.renew_lease()
-            await self.rpc("robot/set_motion_profile", {"part": self.part, "profile": 1})
+            await self.renew_lease()
+            await self.rpc("robot/set_motion_profile", {"part": self.part, "profile": self.restore_profile})
             await self.sample()
+            if self.messages[PLAN][1].get(self.group, {}).get("plan_mode") == SERVO_L_MODE:
+                # Reapplying the same Cartesian profile can leave the plan mode unchanged.
+                # Standstill is already confirmed before explicitly selecting idle.
+                await self.exchange_native("servo_l_idle", ())
+                await self.sample()
             if self.messages[PLAN][1].get(self.group, {}).get("plan_mode") != 0:
                 raise RuntimeError("iNex did not confirm exit from ServoL")
 
@@ -575,8 +612,8 @@ class HeliosServoEef:
                     await session.open_native(self.url, self.side)
                     if self.cancelled.is_set():
                         break
-                    entered = True  # A lost reply can still mean the mode was changed.
                     await session.enter()
+                    entered = True
                     pose = await session.read()
                     if pose is None:
                         raise RuntimeError("no TCP feedback after entering ServoL")
@@ -592,7 +629,7 @@ class HeliosServoEef:
                     next_send = time.monotonic() + SERVO_PERIOD_S
         finally:
             try:
-                if entered:
+                if session.restore_profile is not None:
                     try:
                         await session.stop_stream()
                     except Exception as exc:

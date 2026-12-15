@@ -6,7 +6,7 @@ import sys
 import threading
 import time
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -19,7 +19,7 @@ from rokae.helios.servo_eef import (
 
 WIRE = SimpleNamespace(FMT_MOTION_REP="<IIIII", FMT_WP_LOAD_REP="<II", FMT_PART="<I",
                        FMT_HALT="<II", FMT_START_WP="<II", FMT_ROBOT_SET_MODE="<IIQ",
-                       FMT_ROBOT_SET_MODE_REP="<IIi", PLAN_MODE_SERVO_L=5,
+                       FMT_ROBOT_SET_MODE_REP="<IIi", PLAN_MODE_SERVO_L=5, PLAN_MODE_IDLE=0,
                        FMT_SERVO_CMD="<QIII4x6d6d7d7d3d", PLAN_SERVO_CMD_L=1)
 POSE = (0.25, 0.2, 0.4, 0.0, 0.0, 0.6, 0.8)
 
@@ -49,6 +49,25 @@ def test_servol_wire_has_selected_arm_and_vendor_quaternion_order():
     assert "expired" in replies[-1]["error"]
 
 
+def test_worker_idle_mode_disarms_targets_for_the_selected_arm():
+    client = Mock()
+    client.connect.return_value = 0
+    client.call_rpc.return_value = (0, struct.pack("<IIi", 0, 0, 0))
+    requests = [json.dumps(command) for command in (
+        ("servo_l_mode", ()),
+        ("servo_l_idle", ()),
+        ("servo_l_target", (POSE, time.monotonic() + 2)),
+    )]
+    replies = []
+    serve(client, WIRE, "right", requests, replies.append)
+    assert [call.args for call in client.call_rpc.call_args_list] == [
+        ("robot/set_mode", struct.pack("<IIQ", 2, 5, 0), 1000),
+        ("robot/set_mode", struct.pack("<IIQ", 2, 0, 0), 1000),
+    ]
+    assert "unsupported" in replies[-1]["error"]
+    client.publish.assert_not_called()
+
+
 @pytest.fixture
 def headless_plan():
     plan = {key: {"planner_state": 0, "plan_mode": 0, "last_fault": 0}
@@ -64,6 +83,88 @@ def headless_plan():
         messages[JOINT] = (now - i * 0.02, {"pos": {"head": [0.1, 0.0]}, "vel": {"head": [0, 0]}})
         session.head_feedback.observe(messages)
     return session
+
+
+@pytest.mark.parametrize("profile,initial_mode,entry_calls", [
+    (1, 0, [("profile", 3), ("servo_l_mode",)]),
+    (3, 0, [("servo_l_mode",)]),
+    (3, 5, [("servo_l_idle",), ("servo_l_mode",)]),
+])
+def test_position_profile_entry_clears_only_an_idle_servol_and_restores_profile(
+    headless_plan, profile, initial_mode, entry_calls
+):
+    async def run():
+        session = ServoSession("right")
+        session.messages = headless_plan.messages
+        session.head_feedback = headless_plan.head_feedback
+        system = session.messages[SYSTEM][1]
+        selected = session.messages[PLAN][1]["right_arm"]
+        system.update(profile=profile, activity=0)
+        selected.update(plan_mode=initial_mode, waypoint_total=0)
+        calls = []
+
+        async def rpc(method, params):
+            assert params["part"] == 2
+            if method == "robot/set_motion_profile":
+                calls.append(("profile", params["profile"]))
+                system["profile"] = params["profile"]
+                # Simulate a controller that leaves this mode set after a profile request.
+            else:
+                assert method == "robot/halt"
+                calls.append(("halt",))
+
+        async def native(action, args):
+            calls.append((action,))
+            selected["plan_mode"] = {"servo_l_idle": 0, "servo_l_mode": 5}[action]
+
+        session.rpc = rpc
+        session.exchange_native = native
+        session.ready_feedback = AsyncMock()
+        session.renew_lease = AsyncMock()
+        session.sample = AsyncMock(return_value=SimpleNamespace(state="idle", velocities_deg_s=[0] * 7))
+
+        await session.enter()
+        assert calls == entry_calls
+        assert session.restore_profile == profile
+        await session.stop_stream()
+        assert calls == entry_calls + [("halt",), ("profile", profile), ("servo_l_idle",)]
+        assert system["profile"] == profile
+        assert selected["plan_mode"] == 0
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("location,field,value,reason", [
+    (SYSTEM, "profile", 4, "select joint or Cartesian"),
+    (SYSTEM, "activity", 1, "not confirmed idle"),
+    (PLAN, "global_active", 1, "global_active=1"),
+    ("right_arm", "planner_state", 3, "not confirmed idle"),
+    ("right_arm", "last_fault", 2, "not confirmed idle"),
+    ("right_arm", "waypoint_total", 1, "not confirmed idle"),
+])
+def test_existing_servol_must_have_no_activity_fault_or_queued_waypoints(
+    headless_plan, location, field, value, reason
+):
+    async def run():
+        session = ServoSession("right")
+        session.messages = headless_plan.messages
+        session.head_feedback = headless_plan.head_feedback
+        session.messages[SYSTEM][1].update(profile=3, activity=0)
+        selected = session.messages[PLAN][1]["right_arm"]
+        selected.update(plan_mode=5, waypoint_total=0)
+        data = selected if location == "right_arm" else session.messages[location][1]
+        data[field] = value
+        session.ready_feedback = AsyncMock()
+        session.renew_lease = AsyncMock()
+        session.rpc = AsyncMock()
+        session.exchange_native = AsyncMock()
+        with pytest.raises(RuntimeError, match=reason):
+            await session.enter()
+        session.rpc.assert_not_awaited()
+        session.exchange_native.assert_not_awaited()
+        assert session.restore_profile is None
+
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize("side,part,mode,powered", [("left", 1, 0, 1), ("right", 2, 1, 2),
@@ -275,6 +376,7 @@ def test_invalid_observation_rejected_before_acquiring_control(monkeypatch, obse
             pass
 
     session = Session()
+    session.restore_profile = None
     session.acquire_lease = Mock()
     card = HeliosServoEef({"state_url": "ws://localhost:8888/ws"}, "helios", None, threading.Lock(),
                           session_factory=lambda side: session)
@@ -296,7 +398,8 @@ def test_invalid_observation_rejected_before_acquiring_control(monkeypatch, obse
     session.acquire_lease.assert_not_called()
 
 
-@pytest.mark.parametrize("finish", ["watchdog", "no_first_target", "pause", "feedback_lost", "halt_failed"])
+@pytest.mark.parametrize("finish", ["watchdog", "no_first_target", "pause", "feedback_lost",
+                                    "halt_failed", "preflight_failed", "mode_ack_lost"])
 def test_servo_flow_stops_before_releasing_control(monkeypatch, finish):
     events = []
     lock = threading.Lock()
@@ -306,6 +409,7 @@ def test_servo_flow_stops_before_releasing_control(monkeypatch, finish):
     class Session:
         def __init__(self, side):
             assert side == "right"
+            self.restore_profile = None
 
         async def connect_feedback(self, url):
             events.append("connect")
@@ -336,6 +440,11 @@ def test_servo_flow_stops_before_releasing_control(monkeypatch, finish):
 
         async def enter(self):
             events.append("enter")
+            if finish == "preflight_failed":
+                raise RuntimeError("preflight failed before mode change")
+            self.restore_profile = 1
+            if finish == "mode_ack_lost":
+                raise RuntimeError("mode acknowledgement lost")
 
         async def send(self, pose, deadline, cancellation):
             nonlocal sent
@@ -362,9 +471,11 @@ def test_servo_flow_stops_before_releasing_control(monkeypatch, finish):
     monkeypatch.setattr(card, "_publish", Mock())
     asyncio.run(asyncio.wait_for(asyncio.to_thread(card._work), 2))
     expected = ["connect", "acquire", "native", "enter"]
-    if finish != "no_first_target":
+    if finish not in ("no_first_target", "preflight_failed", "mode_ack_lost"):
         expected.append("send")
-    assert events == expected + ["halt", "close"]
+    if finish != "preflight_failed":
+        expected.append("halt")
+    assert events == expected + ["close"]
     if finish == "no_first_target":
         assert card.info()["watchdog_reason"] == "TCP command deadline reached"
     elif finish in ("watchdog", "halt_failed"):
@@ -372,8 +483,10 @@ def test_servo_flow_stops_before_releasing_control(monkeypatch, finish):
     else:
         assert card.info()["watchdog_reason"] is None
     assert not lock.locked()
-    assert card.info()["stop_confirmed"] is (finish != "halt_failed")
-    assert card.info()["state"] == ("error" if finish in ("feedback_lost", "halt_failed") else "paused")
+    expected_stop = None if finish == "preflight_failed" else finish != "halt_failed"
+    assert card.info().get("stop_confirmed") is expected_stop
+    errors = ("feedback_lost", "halt_failed", "preflight_failed", "mode_ack_lost")
+    assert card.info()["state"] == ("error" if finish in errors else "paused")
 
 
 @pytest.mark.parametrize("enabled,reason", [
