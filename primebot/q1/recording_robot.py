@@ -294,11 +294,12 @@ class _Vendor:
             result["save_confirmed"] = False
             if result["accepted"] is True:
                 try:
-                    self._saved_recording(baseline, min(deadline, time.monotonic() + SAVE_VERIFY_S))
+                    rows, _ = self._saved_recording(baseline, min(deadline, time.monotonic() + SAVE_VERIFY_S))
                 except Exception as exc:
                     result["message"] = f"保存请求已受理，保存结果未确认（{exc}）。请核对动作库，勿重复提交。"
                 else:
                     result["save_confirmed"] = True
+                    result["_catalog"] = rows
         return result
 
     def _write(self, name, req, target, deadline, channel):
@@ -386,7 +387,7 @@ class _Vendor:
         if not verified:
             return {**result, "accepted": None, "message": "动作库变更尚未确认，请重新检测，勿重复提交"}
         return {**result, "accepted": True, "resource_key": key if deleting else req.new_resource_name,
-                "previous_key": key, "catalog_confirmed": True}
+                "previous_key": key, "catalog_confirmed": True, "_catalog": current}
 
 
 def _worker(domain, channel):

@@ -8,12 +8,39 @@ import sys
 import unittest
 from collections import OrderedDict
 from pathlib import Path
+from threading import Event
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from common.vendor_runtime import DriverBundle  # noqa: E402
+from common.vendor_runtime import DriverBundle, start_registration  # noqa: E402
+
+
+class RegistrationTests(unittest.TestCase):
+    def test_change_during_registration_wakes_next_post_and_is_consumed(self):
+        class StopLoop(BaseException):
+            pass
+
+        changed = Event()
+        waits = []
+
+        def wait(seconds):
+            waits.append((seconds, changed.is_set()))
+            if len(waits) == 2:
+                raise StopLoop()
+            return changed.is_set()
+
+        with patch("common.vendor_runtime.threading.Thread") as launch, \
+                patch("urllib.request.urlopen") as post, patch("time.sleep", side_effect=StopLoop), \
+                patch.object(changed, "wait", side_effect=wait):
+            post.return_value.__enter__.side_effect = lambda: changed.set() if post.call_count == 1 else None
+            start_registration(15748, {}, "q1", tools_changed=changed)
+            with self.assertRaises(StopLoop):
+                launch.call_args.kwargs["target"]()
+        self.assertEqual(post.call_count, 2)
+        self.assertEqual(waits, [(30, True), (30, False)])
 
 
 class DriverBundleCollectionTests(unittest.TestCase):

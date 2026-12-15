@@ -61,9 +61,10 @@ class ActionRecordingCard:
     PREFIX = "action_recording"
     _notify = staticmethod(acp_notify)
 
-    def __init__(self, domain, *, motion_link, robot=None):
+    def __init__(self, domain, *, motion_link, robot=None, tools_changed=None):
         self.robot = RecordingRobot(domain) if robot is None else robot
         self._motion_link = motion_link
+        self._tools_changed = tools_changed
         self._lock = Lock()
         self._operation = Lock()
         self._shutdown = Event()
@@ -71,13 +72,14 @@ class ActionRecordingCard:
         self._last_playback = None
         self._session = None
         self._selected = {}
-        self._options = []
-        self._targets = {}
+        # Distinguish an unknown library from a verified empty one.
+        self._options = None
+        self._targets = None
 
     def get_tool(self):
         with self._lock:
-            options = list(self._options)
-            targets = _target_choices(self._targets.values())
+            options = list(self._options) if self._options is not None else None
+            targets = _target_choices(self._targets.values()) if self._targets is not None else None
         actions = {
             "start": ([], "启用卡片"),
             "stop": ([], "停用卡片"),
@@ -93,14 +95,14 @@ class ActionRecordingCard:
             "confirm_session_ended": ([], "仅供异常恢复：结果未知时，在现场确认已停止后清除会话"),
         }
         key_schema = {"type": "string", "title": "回放动作", "description": "在卡片设置中点检测刷新动作库"}
-        if options:
+        if options is not None:
             # Core selects the first entry, so leave the first value empty.
-            choices = [{"const": "", "title": "使用卡片设置中的选择"}, *options]
+            choices = [{"const": "", "title": "使用卡片设置中的选择" if options else "暂无已录动作"}, *options]
             key_schema.update(enum=[item["const"] for item in choices], oneOf=choices)
         target_schema = {"type": "string", "title": "指定动作",
                          "description": "先检测动作库，再按名称选择要删除或改名的动作。"}
-        if targets:
-            choices = [{"const": "", "title": "请选择要操作的动作"}, *targets]
+        if targets is not None:
+            choices = [{"const": "", "title": "请选择要操作的动作" if targets else "暂无已录动作"}, *targets]
             target_schema.update(enum=[item["const"] for item in choices], oneOf=choices)
         schema = action_schema(actions, {
             "resource_key": key_schema,
@@ -134,7 +136,7 @@ class ActionRecordingCard:
         definition["configSchema"] = {"type": "object", "properties": {"resource_key": {
             "type": "string", "title": "回放动作", "scope": "shared", "x-sensitive": True,
             "description": "点击检测读取这台 Q1 保存的动作，选择后保存。",
-            "oneOf": options, "x-options-action": "list_recordings",
+            "oneOf": options or [], "x-options-action": "list_recordings",
         }}}
         return definition
 
@@ -146,7 +148,9 @@ class ActionRecordingCard:
         if not self._operation.acquire(blocking=False):
             return
         try:
-            if not self._shutdown.is_set() and not self._session:
+            # A user query may have populated both selectors before this
+            # background thread got the operation lock.
+            if not self._shutdown.is_set() and not self._session and self._options is None:
                 self._list(playback_only=True)
         finally:
             self._operation.release()
@@ -159,16 +163,10 @@ class ActionRecordingCard:
         try:
             recordings = self.robot.list_recordings()
         except Exception as exc:
-            self._invalidate()
+            self._update_catalog(None)
             error = f"无法读取机身动作库：{exc}"
             return {"state": "unavailable", "error": error, "help": {"resource_key": error}}
-        # The firmware's resource key is the user-given name. The versioned
-        # file name is only needed for explicit edit/delete target checks.
-        options = [{"const": r["resource_key"], "title": r["resource_key"]} for r in recordings]
-        with self._lock:
-            self._options = options
-            if not playback_only:
-                self._targets = {r["name"]: dict(r) for r in recordings}
+        options = self._update_catalog(recordings, playback_only=playback_only)
         help_text = f"机身共有 {len(options)} 个可选示教动作。" if options else "动作库为空。结束并保存录制后，再次点击检测。"
         return {"state": "ready", "recordings": recordings, "count": len(options),
                 "options": {"resource_key": options, "target_recording": _target_choices(recordings)},
@@ -178,13 +176,23 @@ class ActionRecordingCard:
     def _reject(message):
         return {"state": "rejected", "accepted": False, "message": message}
 
-    def _invalidate(self, key=None):
+    def _update_catalog(self, recordings, *, playback_only=False, forget=None):
+        # Publish both selectors from the same read. Only the versioned file
+        # name can identify an edit target, never the playback selection.
+        options = targets = None
+        if recordings is not None:
+            options = [{"const": r["resource_key"], "title": r["resource_key"]} for r in recordings]
+            if not playback_only:
+                targets = {r["name"]: dict(r) for r in recordings}
+        keys = {item["const"] for item in options} if options is not None else None
         with self._lock:
-            self._options = []
-            self._targets = {}
-            if key:
-                self._selected = {owner: selected for owner, selected in self._selected.items()
-                                  if selected != key}
+            changed = self._options != options or self._targets != targets
+            self._options, self._targets = options, targets
+            self._selected = {owner: key for owner, key in self._selected.items()
+                              if key != forget and (keys is None or key in keys)}
+        if changed and self._tools_changed is not None:
+            self._tools_changed.set()
+        return options
 
     def _edit(self, action, args, name):
         target = args.get("target_recording")
@@ -193,7 +201,7 @@ class ActionRecordingCard:
         with self._lock:
             if self._session:
                 return self._reject("请先结束当前录制或回放，再修改动作库")
-            recording = self._targets.get(target) if isinstance(target, str) else None
+            recording = (self._targets or {}).get(target) if isinstance(target, str) else None
         if not recording:
             return self._reject("请先检测动作库，并单独选择要操作的动作")
         try:
@@ -201,7 +209,9 @@ class ActionRecordingCard:
                       else self.robot.rename_recording(recording, name))
         except Exception as exc:
             result = {"accepted": None, "message": str(exc)}
-        self._invalidate(recording["resource_key"] if result.get("accepted") is not False else None)
+        rows = result.pop("_catalog", None)
+        self._update_catalog(rows if result.get("catalog_confirmed") else None,
+                             forget=recording["resource_key"] if result.get("accepted") is not False else None)
         if result.get("catalog_confirmed"):
             state = "deleted" if action == "delete_recording" else "renamed"
         else:
@@ -381,9 +391,12 @@ class ActionRecordingCard:
                 result["action_id"] = PlaybackAction(session.action_id)
         if action == "stop_playback" and accepted is True:
             session = replace(session, stop_requested=True)
+        if action == "finish_and_save_recording" and accepted is None:
+            self._update_catalog(None, forget=DEFAULT_KEY)
         if action == "finish_and_save_recording" and accepted is True:
-            self._invalidate(DEFAULT_KEY)
+            rows = result.pop("_catalog", None)
             if result.get("save_confirmed") is not True:
+                self._update_catalog(None, forget=DEFAULT_KEY)
                 with self._lock:
                     self._session = replace(session, uncertain=True)
                 return {**result, "state": "unknown", "execution_confirmed": False,
@@ -397,12 +410,17 @@ class ActionRecordingCard:
                     naming = self.robot.rename_saved(session.recording_name, session.baseline)
                 except Exception as exc:
                     naming = {"accepted": None, "message": str(exc)}
+                # The temporary unnamed row may already be gone. Publish only
+                # the verified final snapshot, never the intermediate selection.
+                rows = naming.pop("_catalog", None)
                 result["naming"] = naming
                 if naming.get("catalog_confirmed"):
                     result["recording_name"] = session.recording_name
                     result["message"] = f"已保存并命名为“{session.recording_name}”"
                 else:
+                    rows = None
                     result["message"] = "已保存，命名未确认，请检测动作库后按需改名。"
+            self._update_catalog(rows, forget=DEFAULT_KEY)
             saved = {**result, "state": "saved", "execution_confirmed": True}
             self._end_teaching(session, "completed", saved)
             return saved
@@ -433,7 +451,8 @@ class ActionRecordingCard:
             if not isinstance(key, str):
                 return {"state": "error", "adapter_ok": False, "error": "动作标识必须为字符串。"}
             with self._lock:
-                if key:
+                # Core can replay a saved setting after deletion or rename.
+                if key and (self._options is None or any(item["const"] == key for item in self._options)):
                     self._selected[owner] = key
                 else:
                     self._selected.pop(owner, None)

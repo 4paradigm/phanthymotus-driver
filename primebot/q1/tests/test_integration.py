@@ -10,7 +10,7 @@ Q1 = Path(__file__).resolve().parents[1]
 
 
 class IntegratedEntryContract(unittest.TestCase):
-    def build(self, path, function_name):
+    def build(self, path, function_name, **kwargs):
         tree = ast.parse(path.read_text())
         function = next(n for n in tree.body
                         if isinstance(n, ast.FunctionDef) and n.name == function_name)
@@ -25,11 +25,12 @@ class IntegratedEntryContract(unittest.TestCase):
         scope['run_link'] = Mock()
         exec(compile(ast.Module(body=[function], type_ignores=[]), str(path), "exec"), scope)
         ros = object()
-        result = scope[function_name]({"ros": {"robot_domain_id": 17}}, "test_q1", ros)
+        result = scope[function_name]({"ros": {"robot_domain_id": 17}}, "test_q1", ros, **kwargs)
         return result, scope
 
     def test_dashboard_registers_bundle_with_action_recording(self):
-        result, constructors = self.build(Q1 / "main.py", "build_plugins")
+        changed = object()
+        result, constructors = self.build(Q1 / "main.py", "build_plugins", tools_changed=changed)
         self.assertEqual(result, [
             constructors["LocoStateCard"].return_value, "BatteryCard", "LedCard",
             "PresetPosturesCard", "ActionRecordingCard", constructors["MicCard"].from_ros.return_value,
@@ -37,7 +38,7 @@ class IntegratedEntryContract(unittest.TestCase):
         ])
         constructors["LedCard"].assert_called_once_with(constructors["VendorLink"].return_value, {})
         link = constructors["VendorLink"].return_value
-        constructors["ActionRecordingCard"].assert_called_once_with(17, motion_link=link)
+        constructors["ActionRecordingCard"].assert_called_once_with(17, motion_link=link, tools_changed=changed)
         constructors["PresetPosturesCard"].assert_called_once_with(link)
         constructors["LocoCard"].assert_called_once_with(link)
         constructors["VisionCaptureCard"].assert_called_once_with(

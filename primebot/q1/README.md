@@ -132,6 +132,11 @@ The driver allows 2.5 seconds for a standalone library query, including DDS
 discovery. If a reply times out, it retries the read once within that budget.
 Recording, playback and library changes are never automatically resent.
 
+After a verified save, rename or deletion, the driver reuses the verified library
+to update the playback and edit choices together. It wakes the registration
+thread so Core can fetch the updated tool definition immediately. An open canvas
+may still display cached choices. Use **检测** to check the live library.
+
 Each **start_recording** and **play_recording** call requires explicit boolean
 `confirm=true`. Check the robot's stance, arm clearance and emergency stop access
 before confirming. Saving a playback selection does not store confirmation.
@@ -173,8 +178,8 @@ The playback setting is never used as the edit target.
   an explicit boolean `confirm_delete=true`. This also removes it from the app's library.
 
 Both edits require an idle card and a matching live library entry. Only a verified
-catalog change produces `renamed` or `deleted`. Refresh after each change and check
-the library before taking any further action if the result is `unknown`.
+catalog change produces `renamed` or `deleted`. If the result is `unknown`, refresh
+the library before taking any further action.
 
 ### Playback
 

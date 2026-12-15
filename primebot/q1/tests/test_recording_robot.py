@@ -338,6 +338,7 @@ class RecordingLibraryTests(unittest.TestCase):
         self.assertEqual(start["_baseline"], {("Wave", "Wave_1234_12.csv", 1234, 12)})
         saved = self.execute("save", start["_baseline"], [self.old, self.new])
         self.assertTrue(saved["save_confirmed"])
+        self.assertEqual(saved["_catalog"], [self.old, self.new])
         renamed = dict(self.new, resource_key="问好", name="问好_1234_12.csv")
         result = self.execute("rename_saved", {"new_name": "问好", "baseline": start["_baseline"]},
                               [self.old, self.new], [renamed, self.old])
@@ -346,6 +347,7 @@ class RecordingLibraryTests(unittest.TestCase):
         self.assertEqual((req.resource_type, req.old_resource_name, req.new_resource_name,
                           req.duration), (3, "unnamed", "问好", 12))
         self.assertTrue(result["catalog_confirmed"])
+        self.assertEqual(result["_catalog"], [renamed, self.old])
 
     def test_unnamed_save_waits_only_for_catalog_and_sends_stop_once(self):
         start = self.execute("record", "", [])
@@ -373,6 +375,7 @@ class RecordingLibraryTests(unittest.TestCase):
                 saved = self.execute("save", baseline, change)
                 self.assertIs(saved["accepted"], True)
                 self.assertIs(saved["save_confirmed"], False)
+                self.assertNotIn("_catalog", saved)
                 self.assertIn("未确认", saved["message"])
                 self.vendor._write.assert_called_once()
 
@@ -429,6 +432,7 @@ class RecordingLibraryTests(unittest.TestCase):
                 self.assertEqual((service, req.custome_motion_files), ("DeleteResource", ["Wave"]))
                 self.assertIs(result["accepted"], accepted)
                 self.assertEqual(result.get("catalog_confirmed", False), accepted is True)
+                self.assertEqual(result.get("_catalog"), after if accepted is True else None)
 
 
 if __name__ == "__main__":
