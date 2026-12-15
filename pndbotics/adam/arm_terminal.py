@@ -20,6 +20,7 @@ MISSED = {
 PHASES = {
     "AT_TARGET": "实测在容差内，满足到位条件", "INTERPOLATING": "指令插值中", "OBSERVING": "等待连续反馈",
     "OFFSET_WARNING": "实测已稳定，仍有偏差。本段未到位，终端继续保持。",
+    "PATH_PAUSED": "轨迹暂停，未完成剩余行。驱动保持最后指令，未释放。",
     "IDLE": "空闲", "STALE": "反馈过期", "RELEASING": "正在交接", "FAULT": "故障",
     **MISSED,
 }
@@ -91,6 +92,12 @@ def show(s, plan=None):
     phase = s.get("motion_phase")
     if phase:
         print(phase, PHASES.get(phase, "未知阶段"))
+    if s.get("tracking_fault"):
+        print("故障首帧", s["tracking_fault"])
+    if s.get("path"):
+        path = s["path"]
+        print("批次起始行", path["first"], "已发送", path["written"], "/", path["count"],
+              "暂停原因", path["reason"])
     if phase == "OFFSET_WARNING":
         print("超差关节", "  ".join(f"{k} {s['joints'][k]['error_deg']:.5f}°"
                                     for k in s["offset_joints"]))

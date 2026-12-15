@@ -30,6 +30,7 @@ from pathlib import Path
 
 import numpy as np
 
+from arm_path import ArmPath
 from estop import EStopPlugin
 from leg_odometry import AdamLegOdometry, odom_interface as leg_odom_interface
 from battery_status import BatteryStatusReceiver
@@ -1676,6 +1677,7 @@ class ArmControlPlugin:
         self._writing = False
         self._segment_id = 0
         self._accepted_id = self._last_write_at = None
+        self._path = self._tracking_fault = None
         self._prepared = None
         # Only an idle -> terminal transition with no DDS write attempted.
         self._pending_takeover = None
@@ -1819,7 +1821,14 @@ class ArmControlPlugin:
             if flags and self._active:
                 self._fault(f"nonzero motor state: {flags}")
             if self._terminal and self._active and self._release_started_at is None:
-                if max(abs(a - b) for a, b in zip(q, self._seg_current)) > self._TRACKING_LIMIT:
+                worst = max(range(self._DOF), key=lambda i: abs(q[i]-self._seg_current[i]))
+                if abs(q[worst]-self._seg_current[worst]) > self._TRACKING_LIMIT:
+                    if self._tracking_fault is None:
+                        self._tracking_fault = dict(
+                            tick=tick, axis=worst, joint=ADAM_PRO_JOINTS[worst],
+                            measured_deg=round(math.degrees(q[worst]), 5),
+                            commanded_deg=round(math.degrees(self._seg_current[worst]), 5),
+                            error_deg=round(math.degrees(abs(q[worst]-self._seg_current[worst])), 5))
                     self._fault("tracking deviation exceeds terminal limit")
             if (not self._active or self._final_at is None or now <= self._final_at
                     or self._last_error or self._release_started_at is not None
@@ -1891,13 +1900,15 @@ class ArmControlPlugin:
                 yield i, "unconfirmed"
 
     def _progress_error(self):
+        if self._path and self._path.observed:
+            return None
         moved = unconfirmed = False
         for _, response in self._responses():
             if response == "moved":
                 moved = True
             else:
                 unconfirmed = True
-        if unconfirmed and not moved:
+        if not moved and (unconfirmed or (self._path and self._path.motion_requested)):
             return "NO_PROGRESS"
         return None
 
@@ -1910,6 +1921,8 @@ class ArmControlPlugin:
             return "IDLE"
         if not self._fresh(now):
             return "STALE"
+        if self._path and self._path.reason:
+            return "PATH_PAUSED"
         if self._final_at is None:
             return "INTERPOLATING"
         if self._settled(now):
@@ -1992,6 +2005,7 @@ class ArmControlPlugin:
 
     def _cancel_takeover_locked(self, error):
         # No publisher call yet. Do not start a hold or a release sequence.
+        self._path = None
         self._pending_takeover["rejection"] = error
         self._pending_takeover = None
         self._active = self._streaming = self._terminal = False
@@ -2025,6 +2039,8 @@ class ArmControlPlugin:
             serial = self._segment_id
             current = list(self._seg_current)
             elapsed = self._elapsed
+            path = self._path
+            crossed = False
             if release is None:
                 if self._terminal:
                     # First frame holds the acquisition pose. Never make up
@@ -2033,9 +2049,21 @@ class ArmControlPlugin:
                         elapsed += max(0.0, min(dt, 1.0 / self._rate_hz, now - self._last_write_at))
                 else:
                     elapsed = max(0.0, now - self._seg_started_at)
-                eased = self._ease(elapsed / self._seg_span)
-                for i, start in self._seg_start.items():
-                    current[i] = start + (self._target_q[i] - start) * eased
+                if path is not None:
+                    result = path.sample(elapsed, now, self._current_q)
+                    if result is None:
+                        # Keep the last successfully written setpoint. A pause
+                        # must never mark the rest of this path as completed.
+                        elapsed = self._elapsed
+                    else:
+                        elapsed, values, crossed = result
+                        for i, value in zip(path.ids, values):
+                            current[i] = value
+                else:
+                    eased = self._ease(elapsed / self._seg_span)
+                    for i, start in self._seg_start.items():
+                        current[i] = start + (self._target_q[i] - start) * eased
+                for i in self._seg_start:
                     if self._terminal and abs(current[i] - self._seg_current[i]) > self._TERMINAL_INCREMENT + 1e-10:
                         self._fault("terminal increment exceeded")
                         return
@@ -2087,15 +2115,22 @@ class ArmControlPlugin:
             self._last_write_at = time.monotonic()
             self._seg_current = current
             self._elapsed = elapsed
+            if crossed:
+                path.crossed(self._current_q, self._tick, elapsed)
+                if path.pause_at == len(path.events) and not path.reason:
+                    self._target_q = {i: current[i] for i in path.ids}
+                    self._seg_span = elapsed
             if release is not None and ratio >= 1.0:
                 self._release_started_at = None
                 self._active = self._streaming = self._terminal = False
+                self._path = None
                 self._target_q.clear()
                 self._seg_start.clear()
                 self._stop_event.set()
             elif release is None and self._release_started_at is None and not self._last_error:
                 self._accepted_id = serial
-                if elapsed >= self._seg_span and self._final_at is None:
+                if (elapsed >= self._seg_span and self._final_at is None
+                        and not (path and path.reason)):
                     self._final_at = self._last_write_at
             self._changed.notify_all()
 
@@ -2351,7 +2386,67 @@ class ArmControlPlugin:
                     return self._error("MEASURED_LIMIT", f"{name} outside card range")
         return None
 
+    def _prepare_path(self, args):
+        # Same localhost-only review/commit and same DDS publisher as manual steps.
+        fields = {"points", "first", "previous", "duration_s"}
+        if set(args) - {"_tool_name"} != fields:
+            return self._error("INVALID_ARGUMENT", "Unexpected path arguments")
+        points, first = args["points"], args["first"]
+        if (type(first) is not int or first < 1 or not isinstance(points, list)
+                or not 1 <= len(points) <= ArmPath.MAX_POINTS):
+            return self._error("INVALID_ARGUMENT", "Expected 1-10 points and a positive row number")
+        names = tuple(k for k in ARM_JOINT_CONTROLS if k.startswith("left_"))
+        ids = tuple(self._joint_index(ARM_JOINT_CONTROLS[k][1]) for k in names)
+        def read_row(row):
+            if (not isinstance(row, dict) or set(row) != set(names)
+                    or any(type(v) not in (float, int) for v in row.values())):
+                raise ValueError("Each point needs exactly seven left-arm absolute angles")
+            return tuple(_arm_target_radians(k, row[k])[1] for k in names)
+        try:
+            previous = read_row(args["previous"])
+            goals = [read_row(row) for row in points]
+            if type(args["duration_s"]) not in (float, int) or not 2 <= args["duration_s"] <= 60:
+                raise ValueError("Expected 2-60 seconds per point")
+            # The supplied table is sampled at no more than 1.5 degrees per axis.
+            for a, b in zip([previous] + goals, goals):
+                if max(abs(x-y) for x,y in zip(a,b)) > math.radians(1.5) + self._ANGLE_EPS:
+                    raise ValueError("Discontinuous path, resample before submission")
+        except (TypeError, ValueError, OverflowError) as exc:
+            return self._error("INVALID_ARGUMENT", str(exc))
+        with self._changed:
+            now = time.monotonic()
+            error = self._step_error(now)
+            if error:
+                return error
+            actual = tuple(self._current_q[i] for i in ids)
+            if self._active:
+                if (set(self._target_q) != set(ids) or
+                        any(abs(self._seg_current[i]-y) > math.radians(.00001)
+                            for i,y in zip(ids, previous))):
+                    return self._error("START_MISMATCH", "Previous commanded row does not match")
+            elif max(abs(x-y) for x,y in zip(actual, previous)) > self._MANUAL_TOL:
+                return self._error("START_MISMATCH", "Idle pose differs from the start reference")
+            targets = {ADAM_PRO_JOINTS[i]: v for i,v in zip(ids, goals[-1])}
+            reply = self._review_step(targets, args["duration_s"], None, points[-1], "fixed")
+            if not reply.get("success"):
+                return reply
+            self._prepared["path"] = (first, names, ids, goals)
+            reply.update(path_api=1, first=first, points=[row.copy() for row in points],
+                         previous=args["previous"].copy(), seconds=args["duration_s"])
+            return reply
+
+    def _path_pulse(self, args):
+        with self._changed:
+            path = self._path
+            if (not path or args.get("step_id") != path.token or
+                    args.get("segment_id") != self._segment_id or not self._terminal):
+                return self._error("PATH_CHANGED", "Path token or owner changed")
+            path.pulse(time.monotonic(), args.get("pause") is True)
+            return self._joint_state()
+
     def _prepare_step(self, args):
+        if "points" in args:
+            return self._prepare_path(args)
         if "hold_segment" in args:
             # Use the same localhost-only two-phase protocol. A hold cannot
             # take a caller-supplied angle, custom speed or arbitrary duration.
@@ -2459,11 +2554,24 @@ class ArmControlPlugin:
             if not self._thread or not self._thread.is_alive():
                 return self._error("ARM_STOPPED", "Start the feedback and writer threads first")
             self._prepared = None
+            self._path = None
+            if review and "path" in review:
+                first, names, ids, goals = review["path"]
+                start = self._seg_current if self._active else self._current_q
+                self._path = ArmPath(
+                    review["token"], first, names, ids, [start[i] for i in ids],
+                    [self._current_q[i] for i in ids], goals, preferred_span,
+                    min(self._MAX_VELOCITY_RAD_S, self._TERMINAL_INCREMENT*self._rate_hz),
+                    self._MANUAL_TOL, self._MIN_RESPONSE,
+                    self._TRACKING_LIMIT-self._TERMINAL_INCREMENT)
+                self._path.until = now + ArmPath.LEASE_S
             self._terminal = review is not None
             self._pending_takeover = review if not self._active else None
             hold = review is not None and review["hold_segment"] is not None
             self._fixed_arrival = review is not None and review["arrival"] == "fixed"
             self._stage_locked(targets, preferred_span, velocity_limit, hold=hold)
+            if self._path:
+                self._seg_span = self._path.duration
             serial = self._segment_id
             self._changed.wait_for(
                 lambda: self._accepted_id == serial or self._segment_id != serial
@@ -2589,7 +2697,9 @@ class ArmControlPlugin:
                     "limits_deg": {"minimum": lo, "maximum": hi},
                 }
             return {
-                "terminal_api": 1,
+                "terminal_api": 1, "path_api": 1,
+                "path": self._path.report() if self._path else None,
+                "tracking_fault": self._tracking_fault,
                 "state": ("error" if self._last_error else "releasing" if self._release_started_at
                           else "active" if self._active else "idle"),
                 "owner": "terminal" if self._terminal else "card" if self._active else None,
@@ -2603,7 +2713,8 @@ class ArmControlPlugin:
                 "moving": (self._final_at is None or any(
                     abs(self._current_dq[i]) > self._ARRIVAL_SPEED for i in self._target_q)
                     if tracking else None),
-                "motion_observed": "moved" in responses.values() if responses else None,
+                "motion_observed": (True if self._path and self._path.observed else
+                                    "moved" in responses.values() if responses else None),
                 "ready_for_next": ready,
                 "next_block": None if ready else (block or {"code": "ARM_STOPPED" if not worker else phase}),
                 "hold_record": dict(self._hold_record) if self._hold_record and self._active else None,
@@ -2651,6 +2762,8 @@ class ArmControlPlugin:
             return self.start() or {"state": "ready"}
         if action == "stop":
             return self._stop_and_wait(expected_segment=args.get("expected_segment"))
+        if action == "path_pulse":
+            return self._path_pulse(args)
         if action == "prepare_step":
             return self._prepare_step(args)
         if action == "commit_step":
