@@ -14,7 +14,6 @@ import subprocess
 import threading
 import time
 
-import yaml
 from pathlib import Path
 
 MAX_JPEG_BYTES = 2 * 1024 * 1024
@@ -312,12 +311,8 @@ class CameraSources:
     """Own one native producer per physical camera while preview or capture uses it."""
 
     def __init__(self, config, *, factory=CameraCapture):
-        if "camera_publish_fps" not in config:
-            # Older partial configurations inherit the packaged camera setting.
-            with Path(__file__).with_name("config.yaml").open(encoding="utf-8") as handle:
-                config = yaml.safe_load(handle)
-        self.fps = config["camera_publish_fps"]
-        if isinstance(self.fps, bool) or not isinstance(self.fps, int) or not 1 <= self.fps <= 15:
+        self.fps = config.get("camera_publish_fps", 15)
+        if type(self.fps) is not int or not 1 <= self.fps <= 15:
             raise ValueError("camera_publish_fps must be an integer from 1 to 15")
         self._factory = factory
         self._locks = {camera: threading.Lock() for camera in SOURCES}

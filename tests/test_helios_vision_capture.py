@@ -245,19 +245,21 @@ def test_plain_core_recordings_release_on_last_card_stop(camera_rig, tmp_path):
     "https://127.0.0.1:15678",
     "https://localhost:15678/",
     "https://helios-core:15678",
+    "https://example.invalid:15678",
 ])
 def test_acp_uses_core_tls_policy_for_configured_url(core_url, monkeypatch, tmp_path):
     monkeypatch.setenv("AGENT_CORE_URL", core_url)
     received = []
 
     def complete(request, *, timeout, context):
-        assert context.check_hostname is False
-        assert context.verify_mode == ssl.CERT_NONE
+        verify = "example.invalid" in core_url
+        assert context.check_hostname is verify
+        assert context.verify_mode == (ssl.CERT_REQUIRED if verify else ssl.CERT_NONE)
         assert timeout == 3
         received.append((request.full_url, json.loads(request.data)))
         return nullcontext()
 
-    monkeypatch.setattr(vision_capture, "urlopen", complete)
+    monkeypatch.setattr("urllib.request.urlopen", complete)
     card = VisionCapture(CameraSources({}), folder=tmp_path)
     result = {"state": "recorded", "channel_reply_path": "/work/resource/images/clip.mp4"}
     card.notify({"id": "capture-job"}, result)
@@ -274,11 +276,11 @@ def test_acp_failure_logs_action_id(monkeypatch, tmp_path, capsys):
     def unavailable(*args, **kwargs):
         raise URLError("Core is unreachable")
 
-    monkeypatch.setattr(vision_capture, "urlopen", unavailable)
+    monkeypatch.setattr("urllib.request.urlopen", unavailable)
     card = VisionCapture(CameraSources({}), folder=tmp_path)
     card.notify({"id": "capture-job"}, {"state": "recorded"})
-    log = capsys.readouterr().err
-    assert "ACP delivery failed for action_id=capture-job" in log
+    log = capsys.readouterr().out
+    assert "ACP callback failed for action capture-job" in log
     assert "Core is unreachable" in log
 
 
@@ -323,3 +325,11 @@ def test_custom_media_directory_needs_explicit_channel_mount(tmp_path, monkeypat
     monkeypatch.delenv("PHANTHY_CHANNEL_OUTPUT_DIR", raising=False)
     with pytest.raises(ValueError, match="PHANTHY_CHANNEL_OUTPUT_DIR"):
         VisionCapture(CameraSources({}), folder=tmp_path)
+
+@pytest.mark.parametrize("duration", [True, None, "5", 0, 61, float("nan")])
+def test_bad_duration_never_opens_a_camera(camera_rig, tmp_path, duration):
+    pool, workers = camera_rig
+    card = VisionCapture(pool, folder=tmp_path)
+    result = card.dispatch("record_video", {"camera": "head_rgb", "duration": duration})
+    assert result["state"] == "error"
+    assert not workers
