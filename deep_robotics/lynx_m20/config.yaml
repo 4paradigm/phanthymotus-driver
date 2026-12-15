@@ -2,7 +2,8 @@ mcp_port: 15716
 ros_namespace: ""
 name: "云深处山猫 M20"
 model_variant: "standard"
-# Add only the positive /GPS codes verified on the deployed firmware.
+# Positive int32 /GPS codes verified on this firmware. An empty or malformed
+# list disables derived coordinates and leaves raw diagnostics available.
 gps_verified_fix_qualities: []
 velocity_command_timeout: 0.5
 ros:

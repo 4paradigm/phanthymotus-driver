@@ -20,6 +20,7 @@ MOTION_STATES = {"idle": 0, "stand": 1, "soft_estop": 2, "damping": 3, "lie": 4,
 STREAM_STALE_AFTER_S = 3.0
 MAX_LIDAR_POINTS = 10000
 LIDAR_CARDS = ("lidar", "lidar_rear")
+READOUTS: dict[str, tuple[str, str]] = {}
 
 
 def _state_json_value(value):
@@ -28,37 +29,6 @@ def _state_json_value(value):
     if isinstance(value, list):
         return [_state_json_value(item) for item in value]
     return None if isinstance(value, float) and not math.isfinite(value) else value
-
-
-def _gps_readout(value, verified_fix_qualities):
-    data = value.get("data")
-    data = data if isinstance(data, dict) else {}
-    latitude, longitude = data.get("latitude"), data.get("longitude")
-    quality = data.get("fixquality")
-    count = data.get("numsatellites")
-    coordinates_valid = (
-        type(latitude) in (int, float) and -90 <= latitude <= 90
-        and type(longitude) in (int, float) and -180 <= longitude <= 180
-    )
-    satellite_count = count if type(count) is int and count >= 0 else None
-    if type(quality) is not int or quality < 0:
-        state = "unknown"
-    elif quality == 0:
-        state = "no_fix"
-    elif quality not in verified_fix_qualities:
-        state = "unverified_fix"
-    elif not coordinates_valid:
-        state = "invalid_coordinates"
-    elif not satellite_count:
-        state = "inconsistent_fix"
-    else:
-        state = "fixed"
-    return {
-        "state": state,
-        "fix_quality_raw": quality if type(quality) is int else None,
-        "satellite_count": satellite_count,
-        "coordinates_deg": {"latitude": latitude, "longitude": longitude} if state == "fixed" else None,
-    }
 
 
 def pack_lidar_cloud(msg, *, reject_combined=True):
@@ -105,6 +75,59 @@ def resolve_model_variant(config):
     return variant
 
 
+READOUTS["gps"] = ("gps_readout", "山猫 M20 选配 GNSS 定位质量、卫星数量及有效坐标")
+INT32_MAX = 2**31 - 1
+
+
+def _verified_fix_qualities(codes: object) -> frozenset[int]:
+    """A malformed allowlist must never enable a subset of its codes."""
+    if not isinstance(codes, list) or any(
+        type(code) is not int or not 0 < code <= INT32_MAX for code in codes
+    ):
+        return frozenset()
+    return frozenset(codes)
+
+
+def _satellite_count(count: object) -> int | None:
+    return count if type(count) is int and 0 <= count <= INT32_MAX else None
+
+
+def _gps_readout(value: dict, verified_fix_qualities: frozenset[int]) -> dict:
+    """Interpret drdds/NavSatValue. Firmware quality codes must be verified locally."""
+    data = value.get("data")
+    data = data if isinstance(data, dict) else {}
+    latitude, longitude = data.get("latitude"), data.get("longitude")
+    quality = data.get("fixquality")
+    used = _satellite_count(data.get("numsatellites"))
+    visible = _satellite_count(data.get("visiblesatellites"))
+    coordinates_valid = (
+        type(latitude) in (int, float)
+        and -90 <= latitude <= 90
+        and type(longitude) in (int, float)
+        and -180 <= longitude <= 180
+    )
+    if type(quality) is not int or not 0 <= quality <= INT32_MAX:
+        state = "unknown"
+    elif quality == 0:
+        state = "no_fix"
+    elif quality not in verified_fix_qualities:
+        state = "unverified_fix"
+    elif not coordinates_valid:
+        state = "invalid_coordinates"
+    elif not used:
+        state = "inconsistent_fix"
+    else:
+        state = "fixed"
+    coordinates = {"latitude": latitude, "longitude": longitude} if state == "fixed" else None
+    return {
+        "state": state,
+        "fix_quality_raw": quality if type(quality) is int else None,
+        "satellite_count": used,
+        "visible_satellite_count": visible,
+        "coordinates_deg": coordinates,
+    }
+
+
 class M20Nodes:
     def __init__(self, config, namespace, ros2):
         from drdds.msg import Gait, JointsData, MotionInfo, MotionState, NavCmd, NavSat, StdMsgInt32, StdStatus
@@ -115,10 +138,9 @@ class M20Nodes:
         from rclpy.qos import QoSProfile, ReliabilityPolicy
 
         self.config = config
-        fix_qualities = config.get("gps_verified_fix_qualities", [])
-        self.gps_verified_fix_qualities = frozenset(
-            code for code in fix_qualities if type(code) is int and 0 < code <= 2**31 - 1
-        ) if isinstance(fix_qualities, list) else frozenset()
+        self.gps_verified_fix_qualities = _verified_fix_qualities(
+            config.get("gps_verified_fix_qualities", [])
+        )
         self.variant = str(config.get("model_variant", "standard")).lower()
         self.is_pro = self.variant == "pro"
         self._closed = False
@@ -476,6 +498,10 @@ class M20Nodes:
         with self.lock:
             now = time.monotonic()
             values = dict(self.values, stream_status={key: self._stream_status(key, now, errors) for key in self.streams})
+        # Keep raw diagnostics but never expose a stale readout as current in state.
+        for key, (field, _) in READOUTS.items():
+            if key in values and values["stream_status"][key]["state"] != "fresh":
+                values[key] = {**values[key], field: None}
         if errors:
             values["publish_errors"] = errors
         motion = values.get("motion_info", {})
@@ -499,13 +525,19 @@ class M20Nodes:
         return dict(robot_topic=self.streams[key]["robot_topic"], state=state,
                     age_s=None if age is None else round(age, 3))
 
-    def gps_status(self):
+    def telemetry_readout(self, key: str, field: str) -> dict:
+        """Take the status, header and derived fields from a single cached sample."""
         errors = self.core.errors()
         with self.lock:
-            status = self._stream_status("gps", time.monotonic(), errors)
-            sample = self.values.get("gps", {}) if status["state"] == "fresh" else {}
-        return {"data_status": status, "sample_header": sample.get("header"),
-                "gps_readout": sample.get("gps_readout")}
+            status = self._stream_status(key, time.monotonic(), errors)
+            sample = self.values.get(key, {}) if status["state"] == "fresh" else {}
+        if status["state"] == "publish_error":
+            status["error"] = errors[self.streams[key]["topic"]]
+        return {
+            "data_status": status,
+            "sample_header": sample.get("header"),
+            field: sample.get(field),
+        }
 
     def lidar_status(self, key):
         errors = self.core.errors()
@@ -552,12 +584,19 @@ class M20StatePlugin:
         result = [tool("state", "sensor", "山猫 M20 ROS 2 与 basic_server 聚合状态", topic_out=self._topic_out("state"))]
         for key in self.nodes.streams:
             schema = None
-            if key == "gps":
-                schema = action_schema({"info": ([], "读取数据流状态"),
-                                        "start": ([], "连接共享数据流"),
-                                        "stop": ([], "断开画布数据流"),
-                                        "query": ([], "读取最新卫星定位状态和有效坐标")}, {})
-            result.append(tool(key, "sensor", f"山猫 M20 {key} 数据流", schema, topic_out=self._topic_out(key)))
+            description = f"山猫 M20 {key} 数据流"
+            if key in READOUTS:
+                _, description = READOUTS[key]
+                schema = action_schema(
+                    {
+                        "info": ([], "查看共享数据流及数据新鲜度"),
+                        "start": ([], "连接共享数据流"),
+                        "stop": ([], "断开画布数据流，保留共享订阅"),
+                        "query": ([], "读取最新样本、源消息头和数据新鲜度"),
+                    },
+                    {},
+                )
+            result.append(tool(key, "sensor", description, schema, topic_out=self._topic_out(key)))
         result.extend(tool(key, "sensor", f"山猫 M20 {key} RTSP 视频流", topic_out=self._topic_out(key)) for key in self.nodes.rtsp_streams)
         result.extend([
             tool("native_motion_status", "sensor", "查询运控与 16 关节状态（Type=1002 Cmd=4）"),
@@ -571,8 +610,22 @@ class M20StatePlugin:
     def stop(self): self.nodes.close()
     def dispatch(self, action, args):
         name = args.get("_tool_name")
-        if name == "gps" and action in ("query", "gps"):
-            return {"state": "running", "topic_out": self._topic_out(name), **self.nodes.gps_status()}
+        if name in READOUTS and name in self.nodes.streams:
+            if action == "stop":
+                return {"state": "idle"}
+            if action not in ("query", name, "info", "start"):
+                raise ValueError(f"Unsupported {name} action: {action}")
+            field, _ = READOUTS[name]
+            sample = self.nodes.telemetry_readout(name, field)
+            result = {
+                "state": "ready" if action == "info" else "running",
+                "topic_out": self._topic_out(name),
+                "data_status": sample["data_status"],
+            }
+            if action in ("query", name):
+                result.update(self.nodes.streams[name])
+                result.update(sample)
+            return result
         if action in ("info", "start"):
             if output := self._topic_out(name):
                 return {"state": "running" if action == "start" else "ready", "topic_out": output}
