@@ -56,7 +56,25 @@ PALM_OFFSET_M = 0.060
 IMAGE_FIELDS = ("image_x", "image_y")
 VOP_MAX_AGE_S = 1.0
 # Canvas injects connected topics on manual execution. Only start binds them.
-ACTION_FIELDS = {"side", "target", "instance_id", *IMAGE_FIELDS, "offset_m", "input_topic", "input_topics"}
+ACTION_FIELDS = {"operation", "selector", "side", "target", "instance_id", *IMAGE_FIELDS,
+                 "offset_m", "input_topic", "input_topics"}
+
+IMAGE_RANK = {
+    "leftmost": lambda xy: xy[0],
+    "rightmost": lambda xy: -xy[0],
+    "topmost": lambda xy: xy[1],
+    "bottommost": lambda xy: -xy[1],
+    "center": lambda xy: math.hypot(*xy),
+}
+SELECTORS = ("unique", *IMAGE_RANK, "nearest", "farthest")
+
+
+def _select_best(positions, score):
+    scores = [score(xy) for xy in positions]
+    best = min(scores)
+    if sum(math.isclose(value, best, abs_tol=1e-12) for value in scores) != 1:
+        raise MotionError("TARGET_AMBIGUOUS", "Multiple objects tie for the selected position")
+    return positions[scores.index(best)]
 
 
 class InvalidPath(Exception):
@@ -319,7 +337,7 @@ class DepthCamera:
         self._depth_subscription = replacement
         self.node.get_logger().info(f"Recreated aligned depth subscription after {now - last_frame:.1f} s without depth")
 
-    def locate(self, x, y):
+    def locate(self, x, y, *, candidates=None, selector=None):
         """Return the surface point and color optical origin in base_link."""
         from rclpy.time import Time
         from tf2_ros import ExtrapolationException
@@ -371,7 +389,18 @@ class DepthCamera:
             if not stamp.nanoseconds:
                 raise CameraError("DEPTH_INVALID", "The depth image has no capture timestamp")
             try:
-                return self._locate_frame(depth, info, x, y, stamp)
+                if candidates:
+                    # Compare optical Z from one aligned frame. Missing depth on
+                    # any candidate makes the ordering unknown. Re-rank on TF retry.
+                    def score(xy):
+                        z = float(_back_project_depth(depth, info, *xy)[0][2])
+                        return z if selector == "nearest" else -z
+
+                    x, y = _select_best(candidates, score)
+                result = self._locate_frame(depth, info, x, y, stamp)
+                if candidates:
+                    result["position"] = (x, y)
+                return result
             except CameraError as exc:
                 if not isinstance(exc.__cause__, ExtrapolationException) or time.monotonic() >= deadline:
                     raise
@@ -434,7 +463,33 @@ class _RosTransport:
         self.service = self.node.create_client(StringMessage, "/teleoperation/service")
         self.lifecycle_service = self.node.create_client(GetState, "/motion_manager/get_state")
         self.lifecycle_request = GetState.Request
+        self._prepare_clients = {}
         executor.add_node(self.node)
+
+    def prepare_step(self, service_name, deadline, check_state):
+        from std_srvs.srv import Trigger
+        from xbot_common_interfaces.srv import DynamicLaunch
+
+        launch = service_name == "/dynamic_launch"
+        kind = DynamicLaunch if launch else Trigger
+        if service_name not in self._prepare_clients:
+            self._prepare_clients[service_name] = self.node.create_client(kind, service_name)
+        client = self._prepare_clients[service_name]
+        if not client.wait_for_service(timeout_sec=min(5, max(0, deadline - time.monotonic()))):
+            raise MotionError("PREPARE_UNAVAILABLE", f"{service_name} unavailable")
+        check_state()
+        request = kind.Request()
+        if launch:
+            request.app_name, request.sync_control, request.launch_mode = "", False, "pos"
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise MotionError("PREPARE_TIMEOUT", "Preparation deadline exceeded")
+        # stop can prevent subsequent calls, but cannot recall an in-flight
+        # vendor service. Wait for its response or the preparation deadline.
+        response = self._service_result(client, request, remaining, "PREPARE_TIMEOUT",
+                                        f"{service_name} timed out; check robot state")
+        if not response.success:
+            raise MotionError("PREPARE_FAILED", f"{service_name}: {response.message}")
 
     def query_mpc(self):
         """Read the controller interlock for direct joint commands."""
@@ -492,6 +547,7 @@ class Plugin:
         self._close_camera_on_idle = False
         self._state_lock = threading.Lock()
         self._active = None
+        self._preparing = False
         self._cancel = threading.Event()
         self._latest = None
         self._moving_joints = ()
@@ -532,7 +588,9 @@ class Plugin:
             "inputSchema": {
                 "type": "object", "properties": {
                     "action": {"type": "string",
-                               "enum": ["start", "move_to_object", "move_to_image", "pose", "stop", "info"]},
+                               "enum": ["control", "move_to_object", "move_to_image", "start", "stop", "info"]},
+                    "operation": {"type": "string", "enum": ["pose", "prepare"], "default": "pose",
+                                  "description": "Read both wrist positions or prepare position control."},
                     "side": {"type": "string", "enum": ["left", "right"]},
                     "image_x": {"type": "number", "minimum": -1, "maximum": 1,
                                 "description": "Normalized Q5 color-image coordinate, positive to the right."},
@@ -541,7 +599,9 @@ class Plugin:
                     "offset_m": {"type": "number", "exclusiveMinimum": 0,
                                  "default": self._palm_clearance_m + self._tolerance,
                                  "description": "Palm standoff in meters along negative base_link X. Surface Y and Z are unchanged. This is not a collision clearance."},
-                    "target": {"type": "string", "minLength": 1, "description": "Unique VOP object name."},
+                    "target": {"type": "string", "minLength": 1, "description": "VOP object name."},
+                    "selector": {"type": "string", "enum": list(SELECTORS), "default": "unique",
+                                 "description": "Image directions and center use normalized coordinates. Nearest/farthest use optical depth."},
                     "input_topic": {"type": "string"},
                     "input_topics": {"type": "array", "items": {"type": "string"}},
                     "instance_id": {"type": "string"},
@@ -558,15 +618,15 @@ class Plugin:
                 "x-is-dangerous": True,
                 "x-action-params": {
                     "start": {"params": []},
-                    "move_to_object": {"params": ["side", "target", "offset_m"],
-                                       "description": "Move once to a unique named object from the connected VOP."},
+                    "move_to_object": {"params": ["side", "target", "selector", "offset_m"],
+                                       "description": "Move once to a selected named object from the connected VOP."},
                     "move_to_image": {"params": ["side", *IMAGE_FIELDS, "offset_m"],
                                       "description": "Move the palm center to (surface_x - offset_m, surface_y, surface_z) in base_link for a stationary scene."},
-                    "pose": {"params": [],
-                             "description": "Report the current left/right wrist mounting-face centers in base_link; points.hand_ee is the vendor virtual point."},
+                    "control": {"params": ["operation"],
+                                "description": "pose reads both wrists. prepare requests position control without preset trajectories."},
                     "stop": {"params": []}, "info": {"params": []},
                 },
-                "x-completion": {"actions": ["move_to_object", "move_to_image"], "timeout": ACTION_TIMEOUT_S},
+                "x-completion": {"actions": ["control", "move_to_object", "move_to_image"], "timeout": ACTION_TIMEOUT_S},
                 "x-resource": ["arm_l", "arm_r", "waist", "leg"],
             },
         }
@@ -650,7 +710,9 @@ class Plugin:
     def _info(self):
         state = "idle"
         if self._active:
-            state = "stopping" if self._cancel.is_set() else "moving"
+            state = "preparing" if self._preparing else "moving"
+            if self._cancel.is_set():
+                state = "stopping"
         return {"state": state,
                 "topic_in": ([{"format": "data/json", "topic": self._vop_topic}] if self._vop_topic else []),
                 "hardware_enable": self._hardware_enable, "ros_available": self._transport is not None,
@@ -692,6 +754,7 @@ class Plugin:
         return topics[0] if topics else None
 
     def dispatch(self, action, args):
+        topic = None
         if action in ("start", "move_to_object"):
             try:
                 topic = self._canvas_topic(args)
@@ -707,13 +770,22 @@ class Plugin:
         if action == "info":
             with self._state_lock:
                 return self._info()
-        if action == "pose":
-            # Read-only: the canvas still sends the hidden fields of other actions.
+        if action in ("control", "pose"):
+            # Older saved canvases can still query pose. Never let a hidden
+            # operation parameter turn that read-only request into preparation.
             if set(args) - ACTION_FIELDS:
-                return _error("BAD_ARGUMENT", "pose takes no arguments")
-            return self._poses()
+                return _error("BAD_ARGUMENT", "Unexpected control argument")
+            operation = "pose" if action == "pose" else args.get("operation", "pose")
+            if operation == "pose":
+                return self._poses()
+            if operation == "prepare":
+                return self._launch(self._prepare)
+            return _error("BAD_ARGUMENT", "Expected pose or prepare")
         if action not in ("move_to_object", "move_to_image"):
-            return _error("BAD_ARGUMENT", "Expected start, move_to_object, move_to_image, pose, stop or info")
+            return _error("BAD_ARGUMENT", "Expected control, move_to_object, move_to_image, start, stop or info")
+        selector = args.get("selector", "unique") if action == "move_to_object" else "unique"
+        if selector not in SELECTORS:
+            return _error("BAD_ARGUMENT", "Unknown object selector")
         side = args.get("side")
         if side not in ("left", "right"):
             return _error("BAD_ARGUMENT", "Provide side (left or right)")
@@ -737,10 +809,16 @@ class Plugin:
                 raise ValueError
         except (ValueError, OverflowError):
             return _error("BAD_ARGUMENT", "Provide a finite positive offset_m in meters")
+        return self._launch(self._move, f"{side}_pose", target,
+                            topic=topic,
+                            image_offset_m=image_offset_m, selector=selector)
+
+    def _launch(self, task, *args, topic=None, **kwargs):
+        preparing = task == self._prepare
         with self._state_lock:
             if self._active:
-                return _error("BUSY", "Another arm_pose move is in progress")
-            if action == "move_to_object" and topic and self._vop_topic and topic != self._vop_topic:
+                return _error("BUSY", "Another arm_pose operation is in progress")
+            if topic and self._vop_topic and topic != self._vop_topic:
                 return _error("VOP_TOPIC_MISMATCH", "Canvas input changed. Restart arm_pose to bind the new topic")
             if not self._hardware_enable:
                 return _error("ARM_POSE_DISABLED", "arm_pose hardware_enable is disabled")
@@ -749,16 +827,17 @@ class Plugin:
             action_id = f"{CARD}_{uuid4().hex}"
             self._active = action_id
             self._cancel.clear()
-            worker = threading.Thread(target=self._move, args=(action_id, f"{side}_pose", target),
-                                      kwargs={"image_offset_m": image_offset_m},
-                                      name="q5_arm_pose_move", daemon=True)
+            self._preparing = preparing
+            worker = threading.Thread(target=task, args=(action_id, *args), kwargs=kwargs,
+                                      name="q5_arm_pose_prepare" if preparing else "q5_arm_pose_move", daemon=True)
             try:
                 worker.start()
             except RuntimeError:
                 self._active = None
+                self._preparing = False
                 return _error("INTERNAL_ERROR", "Could not start arm_pose worker")
             self._worker = worker
-        return {"state": "moving", "action_id": action_id}
+        return {"state": "preparing" if preparing else "moving", "action_id": action_id}
 
     def _on_feedback(self, message):
         poses = [getattr(message, name) for name in CHANNELS]
@@ -770,14 +849,105 @@ class Plugin:
                 return
             self._latest = (message, time.monotonic(), stamps)
 
-    def _guard(self):
+    def _fsm_state(self):
         if self._cancel.is_set():
-            raise MotionError("CANCELLED", "Move cancelled")
+            raise MotionError("CANCELLED", "Operation cancelled")
         fsm = self._client.sensor_snapshot("robot_status")
         age_ms = fsm.get("age_ms")
-        if not (fsm.get("available") and fsm.get("fresh") and fsm.get("state") == 4
-                and age_ms is not None and 0 <= age_ms <= CONTROL_STATE_MAX_AGE_S * 1000):
+        if not (fsm.get("available") and fsm.get("fresh") and age_ms is not None
+                and 0 <= age_ms <= CONTROL_STATE_MAX_AGE_S * 1000):
+            raise MotionError("NOT_READY", "Fresh Q5 FSM feedback required")
+        return fsm.get("state")
+
+    def _guard(self):
+        if self._fsm_state() != 4:
             raise MotionError("NOT_READY", "Q5 FSM must report fresh ACTIVE")
+
+    def _wait_transition(self, previous, expected, deadline):
+        while True:
+            state = self._fsm_state()
+            if state == expected:
+                return
+            if state != previous:
+                raise MotionError("NOT_READY", f"Unexpected Q5 FSM state {state}")
+            if time.monotonic() >= deadline:
+                raise MotionError("PREPARE_TIMEOUT", f"Q5 did not reach state {expected}")
+            self._cancel.wait(0.1)
+
+    def _prepare_step(self, service, expected, deadline):
+        def check_state():
+            if self._fsm_state() != expected:
+                raise MotionError("NOT_READY", f"Q5 state changed before {service}")
+
+        check_state()
+        self._transport.prepare_step(service, deadline, check_state)
+
+    def _require_prepare_feedback(self, names):
+        self._joint_feedback(names)
+        if self._feedback() is None:
+            raise MotionError("NOT_READY", "Fresh wrist poses required")
+
+    def _prepare(self, action_id):
+        # No SimpleActions, joint commands or shared arm_control preparation flag.
+        deadline = time.monotonic() + ACTION_TIMEOUT_S - ACP_RESERVE_S
+        acquired = False
+        status = "error"
+        try:
+            acquired = self._router.acquire(CARD)
+            if not acquired:
+                raise MotionError("COMMAND_IN_PROGRESS", "Another Q5 body card owns control")
+            state = self._fsm_state()
+            if state not in (2, 3, 4):
+                raise MotionError("NOT_READY", "Preparation requires IDLE, READY or ACTIVE")
+            self._require_exclusive_publisher()
+            if state == 2:
+                self._prepare_step("/dynamic_launch", 2, deadline)
+                self._prepare_step("/ready_service", 2, deadline)
+                self._wait_transition(2, 3, deadline)
+            if state != 4:
+                self._prepare_step("/activate_service", 3, deadline)
+                self._wait_transition(3, 4, deadline)
+            names = FIXED_BODY_JOINTS + _arm_joint_names("left") + _arm_joint_names("right")
+            feedback_deadline = min(deadline, time.monotonic() + 5)
+            while True:
+                self._guard()
+                try:
+                    self._require_active_motion_manager()
+                    self._require_prepare_feedback(names)
+                    break
+                except MotionError as exc:
+                    if exc.code not in ("NOT_READY", "LIFECYCLE_NOT_ACTIVE") or time.monotonic() >= feedback_deadline:
+                        raise
+                    self._cancel.wait(0.1)
+            self._require_mpc_idle()
+            self._guard()
+            if time.monotonic() >= deadline:
+                raise MotionError("PREPARE_TIMEOUT", "Preparation deadline exceeded")
+            # The MPC query can outlast the feedback freshness window.
+            self._require_prepare_feedback(names)
+            status = "completed"
+            result = {"state": "ready", "fsm": "ACTIVE", "already_active": state == 4}
+        except MotionError as exc:
+            status = "cancelled" if exc.code == "CANCELLED" else "error"
+            result = _error(exc.code, str(exc))
+            if status == "cancelled":
+                result["state"] = "cancelled"
+        except Exception as exc:
+            result = _error("INTERNAL_ERROR", str(exc))
+        finally:
+            self._finish_worker(acquired)
+        notify(action_id, status, result, CARD)
+
+    def _finish_worker(self, acquired):
+        with self._state_lock:
+            if acquired:
+                self._router.release(CARD)
+            self._active = None
+            self._preparing = False
+            if self._worker is threading.current_thread():
+                self._worker = None
+            if self._close_camera_on_idle:
+                self._close_camera()
 
     def _require_active_motion_manager(self):
         if self._transport.query_motion_manager() != "active":
@@ -863,7 +1033,7 @@ class Plugin:
                     "residual_m": residual, "frame_id": FRAME}
         return None
 
-    def _image_location(self, coordinates):
+    def _image_location(self, coordinates, **selection):
         with self._state_lock:
             if self._cancel.is_set():
                 raise MotionError("CANCELLED", "Move cancelled before camera localization")
@@ -872,11 +1042,11 @@ class Plugin:
             except Exception as exc:
                 raise MotionError("DEPTH_UNAVAILABLE", f"Could not start camera: {exc}") from exc
         try:
-            return camera.locate(*coordinates)
+            return camera.locate(*coordinates, **selection)
         except CameraError as exc:
             raise MotionError(exc.code, str(exc)) from exc
 
-    def _object_position(self, name):
+    def _object_positions(self, name, selector):
         if not self._vop_topic:
             raise MotionError("VOP_NOT_CONNECTED", "Connect VOP objects to arm_pose")
         frame = self._vop_bridge.latest_vop()
@@ -896,15 +1066,18 @@ class Plugin:
         matches = [obj for obj in objects if obj["name"].strip().casefold() == name.casefold()]
         if not matches:
             raise MotionError("TARGET_NOT_FOUND", f"No VOP object named {name}")
-        if len(matches) != 1:
+        if selector == "unique" and len(matches) != 1:
             raise MotionError("TARGET_AMBIGUOUS", f"Multiple VOP objects named {name}")
-        position = matches[0].get("position")
-        if not _valid_image_position(position):
+        if not all(_valid_image_position(obj.get("position")) for obj in matches):
             raise MotionError("INVALID_TARGET_POSITION", "Expected a normalized VOP position")
-        return tuple(position), (received, stamp)
+        positions = [tuple(obj["position"]) for obj in matches]
+        if selector in IMAGE_RANK:
+            positions = [_select_best(positions, IMAGE_RANK[selector])]
+        return positions, (received, stamp)
 
-    def _move(self, action_id, channel, target, *, image_offset_m):
-        action_deadline = time.monotonic() + ACTION_TIMEOUT_S
+    def _move(self, action_id, channel, target, *, image_offset_m, selector="unique"):
+        started = time.monotonic()
+        action_deadline = started + ACTION_TIMEOUT_S
         acquired = False
         status = "error"
         vision = {}
@@ -916,13 +1089,17 @@ class Plugin:
             if not acquired:
                 raise MotionError("COMMAND_IN_PROGRESS", "Another Q5 body card owns arm control")
             if isinstance(target, str):
-                vision["object_name"] = target
-                target, observation = self._object_position(target)
-                vision.update(position=target, vop_timestamp=observation[1])
-            location = self._image_location(target)
+                vision.update(object_name=target, selector=selector)
+                positions, observation = self._object_positions(target, selector)
+                selection = {"candidates": positions, "selector": selector} if len(positions) > 1 else {}
+                location = self._image_location(positions[0], **selection)
+            else:
+                location = self._image_location(target)
             self._guard()
             if observation:
                 _check_vop_age(*observation)
+                vision.update(position=location["position"] if selection else positions[0],
+                              vop_timestamp=observation[1])
             vision.update(frame_id=FRAME, surface_point=location["point"], offset_m=image_offset_m,
                           camera_origin=location["camera_origin"], pixel=location["pixel"],
                           depth_m=location["depth_m"], depth_stamp_ns=location["depth_stamp_ns"],
@@ -988,14 +1165,16 @@ class Plugin:
                         result.update(_error("HOLD_FAILED", hold_error))
                     else:
                         result["hold_error"] = hold_error
-            with self._state_lock:
-                if acquired:
-                    self._router.release(CARD)
-                self._active = None
-                if self._worker is threading.current_thread():
-                    self._worker = None
-                if self._close_camera_on_idle:
-                    self._close_camera()
+            self._finish_worker(acquired)
+        if status == "completed":
+            summary = {"side": channel.removesuffix("_pose"), "depth_m": vision["depth_m"],
+                       "palm_target": [round(v, 5) for v in vision["palm_target"]],
+                       "residual_m": round(result["residual_m"], 6),
+                       "planning_elapsed_s": round(result.get("planning_elapsed_s", 0.0), 3),
+                       "total_elapsed_s": round(time.monotonic() - started, 3)}
+            if "object_name" in vision:
+                summary["target"] = vision["object_name"]
+            print(f"[{CARD}] action_id={action_id} completed {json.dumps(summary)}", flush=True)
         notify(action_id, status, {**result, **vision}, CARD)
 
     def _follow(self, channel, target, baseline, settle_deadline, tolerance, speed, *, approach):
@@ -1013,8 +1192,10 @@ class Plugin:
             raise MotionError("NOT_READY", "Unable to initialize Q5 flange IK") from exc
         self._check_reach(chain, target)
         motion_deadline = settle_deadline - SETTLE_TIMEOUT_S
+        planning_start = time.monotonic()
         points = self._plan(channel, baseline, start, target, motion_deadline=motion_deadline,
                             speed=speed, chain=chain)
+        planning_s = time.monotonic() - planning_start
         position, _, _ = chain.forward(points[-1].joints)
         if approach.palm_clearance(position) < approach.min_clearance_m or math.dist(position, target) > tolerance:
             raise MotionError("IMAGE_CLEARANCE_UNREACHABLE", "Planned palm position or standoff is outside tolerance")
@@ -1058,6 +1239,7 @@ class Plugin:
                     result = {"state": "done", "target": target, "reached": reached,
                               "residual_m": residual, "frame_id": FRAME}
                     result["palm_clearance_estimate_m"] = clearance
+                    result["planning_elapsed_s"] = planning_s
                     result["wrist_target"] = final.position
                     result["wrist_reached"] = _xyz(pose)
                     return result

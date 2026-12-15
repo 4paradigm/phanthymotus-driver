@@ -124,6 +124,31 @@ def make_camera():
 
 
 class CameraPointTests(unittest.TestCase):
+    def test_object_depth_selection_uses_one_frame_and_rejects_missing_or_tied_depth(self):
+        camera = make_camera()
+        header = SimpleNamespace(frame_id="rgb", stamp=SimpleNamespace(nanoseconds=12))
+        info = SimpleNamespace(header=header, width=4, height=1, k=(1, 0, 0, 0, 1, 0, 0, 0, 1), d=[])
+        depth = SimpleNamespace(header=header, width=4, height=1, step=8, encoding="16UC1",
+                                is_bigendian=False, data=struct.pack("<4H", 1700, 500, 500, 0))
+        camera._on_depth(depth)
+        camera._on_camera_info(info)
+        modules = {"rclpy.time": SimpleNamespace(Time=SimpleNamespace(from_msg=lambda msg: msg)),
+                   "tf2_ros": SimpleNamespace(ExtrapolationException=LookupError)}
+        far, near, tied, missing = (-1, 0), (-0.5, 0), (0, 0), (0.5, 0)
+        with patch.dict("sys.modules", modules), patch.object(camera, "_locate_frame",
+                                                             side_effect=lambda *args: {}) as locate:
+            for selector, expected in (("nearest", near), ("farthest", far)):
+                result = camera.locate(*far, candidates=[far, near], selector=selector)
+                self.assertEqual(result["position"], expected)
+                locate.assert_called_with(depth, info, *expected, header.stamp)
+            with self.assertRaises(arm_pose.MotionError) as err:
+                camera.locate(*near, candidates=[near, tied], selector="nearest")
+            self.assertEqual(err.exception.code, "TARGET_AMBIGUOUS")
+            with self.assertRaises(arm_pose.CameraError) as err:
+                camera.locate(*near, candidates=[near, missing], selector="farthest")
+            self.assertEqual(err.exception.code, "DEPTH_INVALID")
+            self.assertEqual(locate.call_count, 2)
+
     def test_cancellation_wakes_a_wait_for_depth(self):
         camera = make_camera()
         waiting = threading.Event()
@@ -482,7 +507,7 @@ class ArmPoseTests(unittest.TestCase):
         return card
 
     def run_move(self, card, target=GOAL, *, feedback_age=0.0, cancel=False, image_xy=None,
-                 offset_m=None, object_name=None):
+                 offset_m=None, object_name=None, selector="unique"):
         now = 1.0
         frame = 1
 
@@ -517,7 +542,7 @@ class ArmPoseTests(unittest.TestCase):
                 }
                 image_xy = (0, 0)
             action = "move_to_object" if object_name is not None else "move_to_image"
-            args.update(image_x=image_xy[0], image_y=image_xy[1], target=object_name or "")
+            args.update(image_x=image_xy[0], image_y=image_xy[1], target=object_name or "", selector=selector, operation="pose")
             if offset_m is not None:
                 args["offset_m"] = offset_m
             started = card.dispatch(action, args)
@@ -534,12 +559,12 @@ class ArmPoseTests(unittest.TestCase):
     def test_public_start_schema_and_disabled_hardware(self):
         card = self.start_card()
         schema = card.get_tool()["inputSchema"]
-        actions = {"start", "move_to_object", "move_to_image", "pose", "stop", "info"}
+        actions = {"start", "move_to_object", "move_to_image", "control", "stop", "info"}
         self.assertEqual(set(schema["properties"]["action"]["enum"]), actions)
         self.assertEqual(set(schema["x-action-params"]), actions)
         self.assertIs(schema["x-is-dangerous"], True)
         self.assertNotIn("confirm", schema["properties"])
-        self.assertEqual(schema["x-action-params"]["move_to_object"]["params"], ["side", "target", "offset_m"])
+        self.assertEqual(schema["x-action-params"]["move_to_object"]["params"], ["side", "target", "selector", "offset_m"])
         self.assertFalse(set("xyz").intersection(schema["properties"]))
         self.assertEqual(card.get_tool()["topic_in"][0]["format"], "data/json")
         self.assertEqual(card.dispatch("move", {})["error_code"], "BAD_ARGUMENT")
@@ -547,17 +572,150 @@ class ArmPoseTests(unittest.TestCase):
                          ["side", "image_x", "image_y", "offset_m"])
         self.assertEqual(schema["allOf"][0]["then"]["required"], ["side", "image_x", "image_y"])
         self.assertEqual(schema["properties"]["offset_m"]["default"], 0.04)
-        self.assertEqual(schema["x-action-params"]["pose"]["params"], [])
+        self.assertEqual(schema["x-action-params"]["control"]["params"], ["operation"])
+        self.assertEqual(schema["properties"]["operation"]["default"], "pose")
+        self.assertEqual(schema["properties"]["operation"]["enum"], ["pose", "prepare"])
+        self.assertEqual(schema["properties"]["selector"]["default"], "unique")
+        self.assertEqual(schema["properties"]["selector"]["enum"], [
+            "unique", "leftmost", "rightmost", "topmost", "bottommost", "center", "nearest", "farthest"])
         self.assertIn("palm center", card.get_tool()["description"])
         for action in ("start", "stop", "info"):
             self.assertEqual(schema["x-action-params"][action]["params"], [])
         self.assertEqual(schema["properties"]["image_x"]["maximum"], 1)
         self.assertEqual(set(schema["x-resource"]), {"arm_l", "arm_r", "waist", "leg"})
-        self.assertEqual(schema["x-completion"]["actions"], ["move_to_object", "move_to_image"])
+        self.assertEqual(schema["x-completion"]["actions"], ["control", "move_to_object", "move_to_image"])
         self.assertEqual(card.dispatch("info", {})["state"], "idle")
         reply = card.dispatch("move_to_object", {"side": "right", "target": "cup"})
         self.assertEqual(reply["error_code"], "ARM_POSE_DISABLED")
         self.assertFalse(self.mpc.requests or self.mpc.waypoints)
+
+    def test_control_defaults_to_read_only_pose_and_validates_operation(self):
+        card = self.start_card()
+        card._on_feedback(self.mpc.feedback(1))
+        for action, args in (("control", {}), ("control", {"operation": "pose", "side": "left"}),
+                             ("pose", {"operation": "prepare"})):
+            self.assertEqual(card.dispatch(action, args)["state"], "ok")
+        for operation, code in (("other", "BAD_ARGUMENT"), ("prepare", "ARM_POSE_DISABLED")):
+            self.assertEqual(card.dispatch("control", {"operation": operation})["error_code"], code)
+        self.assertFalse(self.mpc.commands or self.mpc.requests)
+
+    def run_prepare(self, card):
+        with patch.object(arm_pose, "notify") as notify, patch.object(arm_pose, "threading") as threads:
+            reply = card.dispatch("control", {"operation": "prepare"})
+            self.assertEqual(reply["state"], "preparing")
+            self.assertEqual(card.dispatch("info", {})["state"], "preparing")
+            self.assertEqual(card.dispatch("control", {"operation": "prepare"})["error_code"], "BUSY")
+            worker = threads.Thread.call_args.kwargs
+            worker["target"](*worker["args"], **worker["kwargs"])
+            notify.assert_called_once()
+            action_id, status, result, tool = notify.call_args.args
+            self.assertEqual((action_id, tool), (reply["action_id"], "arm_pose"))
+            self.assertEqual(card.dispatch("info", {})["state"], "idle")
+            card._router.publish.assert_not_called()
+            self.assertFalse(self.mpc.commands)
+            self.assertFalse(hasattr(self.client, "q5_position_control_prepared"))
+            return status, result
+
+    def test_prepare_only_requests_missing_transitions(self):
+        card = self.start_card(hardware_enable=True)
+        def step(service, deadline, check):
+            check()
+            if service == "/ready_service":
+                self.client.fsm_state = 3
+            if service == "/activate_service":
+                self.client.fsm_state = 4
+        for state, expected in ((2, ["/dynamic_launch", "/ready_service", "/activate_service"]),
+                                (3, ["/activate_service"]), (4, [])):
+            self.client.fsm_state = state
+            self.mpc.prepare_step = Mock(side_effect=step)
+            card._on_feedback(self.mpc.feedback(state))
+            status, result = self.run_prepare(card)
+            self.assertEqual(status, "completed", result)
+            self.assertEqual(result["already_active"], state == 4)
+            self.assertEqual([c.args[0] for c in self.mpc.prepare_step.call_args_list], expected)
+
+    def test_prepare_refuses_fault_stale_busy_and_active_mpc(self):
+        card = self.start_card(hardware_enable=True)
+        self.mpc.prepare_step = Mock()
+        for state, age in ((0, 0), (1, 0), (5, 0), (6, 0), (2, 3000)):
+            self.client.fsm_state, self.client.fsm_age_ms = state, age
+            self.assertEqual(self.run_prepare(card)[1]["error_code"], "NOT_READY")
+        self.client.fsm_state, self.client.fsm_age_ms = 4, 0
+        self.assertTrue(card._router.acquire("arm_control"))
+        self.assertEqual(self.run_prepare(card)[1]["error_code"], "COMMAND_IN_PROGRESS")
+        card._router.release("arm_control")
+        self.mpc.running = True
+        card._on_feedback(self.mpc.feedback(1))
+        self.assertEqual(self.run_prepare(card)[1]["error_code"], "MPC_ACTIVE")
+        self.mpc.prepare_step.assert_not_called()
+
+    def test_prepare_ros_requests_and_failure(self):
+        transport = arm_pose._RosTransport.__new__(arm_pose._RosTransport)
+        transport.node, transport._prepare_clients = Mock(), {}
+        dynamic = SimpleNamespace(Request=SimpleNamespace)
+        trigger = SimpleNamespace(Request=SimpleNamespace)
+        modules = {"xbot_common_interfaces.srv": SimpleNamespace(DynamicLaunch=dynamic),
+                   "std_srvs.srv": SimpleNamespace(Trigger=trigger)}
+        transport._service_result = Mock(return_value=SimpleNamespace(success=True))
+        deadline = time.monotonic() + 10
+        check = Mock()
+        with patch.dict("sys.modules", modules):
+            transport.prepare_step("/dynamic_launch", deadline, check)
+            request = transport._service_result.call_args.args[1]
+            self.assertEqual(vars(request), {"app_name": "", "launch_mode": "pos", "sync_control": False})
+            transport._service_result.return_value = SimpleNamespace(success=False, message="denied")
+            with self.assertRaises(arm_pose.MotionError) as failure:
+                transport.prepare_step("/ready_service", deadline, check)
+            self.assertEqual(failure.exception.code, "PREPARE_FAILED")
+            self.assertEqual(check.call_count, 2)
+            transport.node.create_client.return_value.wait_for_service.return_value = False
+            with self.assertRaises(arm_pose.MotionError) as failure:
+                transport.prepare_step("/activate_service", deadline, check)
+            self.assertEqual(failure.exception.code, "PREPARE_UNAVAILABLE")
+            self.assertEqual(transport._service_result.call_count, 2)
+
+    def test_prepare_requires_actual_fsm_transition_and_fresh_feedback(self):
+        card = self.start_card(hardware_enable=True)
+        self.client.fsm_state = 3
+        self.mpc.prepare_step = Mock()
+        with patch.object(arm_pose, "time") as clock:
+            clock.monotonic.side_effect = [0, 55]
+            self.assertEqual(self.run_prepare(card)[1]["error_code"], "PREPARE_TIMEOUT")
+        self.client.fsm_state = 4
+        with patch.object(arm_pose, "time") as clock:
+            clock.monotonic.side_effect = [0, 0, 6]
+            self.assertEqual(self.run_prepare(card)[1]["error_code"], "NOT_READY")
+        self.mpc.prepare_step.assert_called_once()
+
+    def test_prepare_rechecks_feedback_after_mpc_query(self):
+        card = self.start_card(hardware_enable=True)
+        query = self.mpc.query_mpc
+        for index, stale in enumerate(("wrist", "joints"), 1):
+            with self.subTest(stale=stale), patch.object(arm_pose, "time") as clock:
+                clock.monotonic.return_value = 1.0
+                card._on_feedback(self.mpc.feedback(index))
+                snapshot = self.client.snapshot()
+
+                def slow_query():
+                    clock.monotonic.return_value += 0.55
+                    if stale == "joints":
+                        snapshot["age_ms"] = 550
+                        card._on_feedback(self.mpc.feedback(index + 1))
+                    return query()
+
+                with patch.object(self.client, "snapshot", return_value=snapshot), \
+                     patch.object(self.mpc, "query_mpc", side_effect=slow_query) as mpc:
+                    status, result = self.run_prepare(card)
+                mpc.assert_called_once()
+                self.assertEqual((status, result.get("error_code")), ("error", "NOT_READY"))
+
+    def test_prepare_cancel_during_launch_prevents_next_service(self):
+        card = self.start_card(hardware_enable=True)
+        self.client.fsm_state = 2
+        self.mpc.prepare_step = Mock(side_effect=lambda *_: card._cancel.set())
+        self.assertEqual(self.run_prepare(card)[0], "cancelled")
+        self.mpc.prepare_step.assert_called_once()
+        self.assertTrue(card._router.acquire("arm_control"))
 
     def object_card(self):
         self.client.arm_pose_bridge = Mock()
@@ -631,12 +789,75 @@ class ArmPoseTests(unittest.TestCase):
             args = dict(fields, side="left", image_x=0, image_y=0)
             self.assertEqual(card.dispatch("move_to_image", args)["error_code"], "ARM_POSE_DISABLED")
 
+    def test_direction_and_center_select_unique_image_positions(self):
+        positions = [(-0.8, 0.1), (0.7, 0), (0, -0.9), (0.1, 0.8), (0.1, -0.1)]
+        for selector, expected in zip(("leftmost", "rightmost", "topmost", "bottommost", "center"), positions):
+            with self.subTest(selector=selector):
+                self.setUp()
+                card = self.object_card()
+                objects = [{"name": "cup", "position": p} for p in positions]
+                objects.append({"name": "other", "position": [-1, -1]})
+                self.client.arm_pose_bridge.latest_vop.return_value = (
+                    1, json.dumps({"timestamp": 1001, "objects": objects}))
+                status, result = self.run_move(card, object_name="cup", selector=selector)
+                self.assertEqual(status, "completed", result)
+                card._camera.locate.assert_called_once_with(*expected)
+                self.assertEqual(result["position"], expected)
+
+    def test_nearest_uses_selected_position_in_result_and_log(self):
+        card = self.object_card()
+        positions = [(-0.5, 0), (0.25, 0.3)]
+        objects = [{"name": "cup", "position": p} for p in positions]
+        self.client.arm_pose_bridge.latest_vop.return_value = (
+            1, json.dumps({"timestamp": 1001, "objects": objects}))
+        palm = arm_pose._palm_position(self.mpc.feedback(1).right_pose)
+        card._camera = Mock()
+        card._camera.locate.return_value = {
+            "point": {"x": palm[0] + 0.04, "y": palm[1], "z": palm[2]},
+            "camera_origin": {}, "pixel": {}, "depth_m": 0.5, "position": positions[1],
+            "depth_stamp_ns": 123, "transform_source": "test",
+        }
+        with patch("builtins.print") as output:
+            status, result = self.run_move(card, object_name="cup", selector="nearest", image_xy=(0, 0))
+        card._camera.locate.assert_called_once_with(*positions[0], candidates=positions, selector="nearest")
+        self.assertEqual(status, "completed", result)
+        self.assertEqual(result["position"], positions[1])
+        self.assertEqual(result["state"], "already_at_target")
+        summary = json.loads(output.call_args.args[0].split(" completed ")[1])
+        self.assertEqual(summary["planning_elapsed_s"], 0)
+        self.assertEqual(summary["depth_m"], 0.5)
+        self.assertFalse(self.mpc.commands)
+
+    def test_selector_ties_and_unknown_selector_do_not_move(self):
+        card = self.object_card()
+        objects = [{"name": "cup", "position": [0, y]} for y in (-0.2, 0.2)]
+        self.client.arm_pose_bridge.latest_vop.return_value = (
+            1, json.dumps({"timestamp": 1001, "objects": objects}))
+        for selector in ("leftmost", "center"):
+            result = self.run_move(card, object_name="cup", selector=selector)[1]
+            self.assertEqual(result["error_code"], "TARGET_AMBIGUOUS")
+            card._camera.locate.assert_not_called()
+        for selector in ("highest_confidence", 2, None):
+            result = card.dispatch("move_to_object", {"side": "left", "target": "cup", "selector": selector})
+            self.assertEqual(result["error_code"], "BAD_ARGUMENT")
+        self.assertFalse(self.mpc.commands)
+
     def test_object_uses_one_frame_and_runs_palm_motion(self):
         card = self.object_card()
         frame = {"timestamp": 1000.9, "objects": [{"name": "other"}, {"name": " Bottle ", "position": [-0.2, 0.4]}]}
         bridge = self.client.arm_pose_bridge
         bridge.latest_vop.return_value = (0.95, json.dumps(frame).encode())
-        status, result = self.run_move(card, object_name=" bottle ", offset_m=0.05)
+        with patch("builtins.print") as output:
+            status, result = self.run_move(card, object_name=" bottle ", offset_m=0.05)
+        output.assert_called_once()
+        line = output.call_args.args[0]
+        summary = json.loads(line.split(" completed ")[1])
+        self.assertEqual(summary["target"], "bottle")
+        self.assertEqual(summary["side"], "right")
+        self.assertEqual(summary["depth_m"], result["depth_m"])
+        self.assertLess(math.dist(summary["palm_target"], result["palm_target"]), 1e-5)
+        self.assertAlmostEqual(summary["residual_m"], result["residual_m"], places=5)
+        self.assertGreater(summary["total_elapsed_s"], summary["planning_elapsed_s"])
         self.assertEqual(status, "completed", result)
         self.assertEqual(result["object_name"], "bottle")
         self.assertEqual(result["offset_m"], 0.05)
