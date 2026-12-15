@@ -368,9 +368,26 @@ class FrankaServoPlugin:
             self._apply_fn(list(values), gripper)
             return
         arm_targets = list(values[:ARM_DOF])
-        with self._lock:
-            session, command_id = self._ensure_native_servo_locked()
-        session.send_servo_target(self._owner, command_id, arm_targets)
+        try:
+            with self._lock:
+                session, command_id = self._ensure_native_servo_locked()
+            try:
+                session.send_servo_target(self._owner, command_id, arm_targets)
+            except RuntimeError as exc:
+                # If the previous native SERVO_START session ended (e.g., after
+                # a hardware reflex/stop), clear the stale ID and re-arm once.
+                if "No active servo session" in str(exc) or "no longer active" in str(exc):
+                    with self._lock:
+                        self._servo_command_id = None
+                        session, command_id = self._ensure_native_servo_locked()
+                    session.send_servo_target(self._owner, command_id, arm_targets)
+                else:
+                    raise
+        except Exception as exc:
+            log.warning("[fr3-servo] arm apply failed: %s", exc)
+            with self._lock:
+                self._record_reject(f"apply_error: {exc}")
+            return
         if len(values) > ARM_DOF:
             self._apply_gripper(values[ARM_DOF])
 
@@ -508,7 +525,13 @@ class FrankaServoPlugin:
             with self._lock:
                 self._record_reject(f"invalid_json: {exc}")
             return
-        self.ingest(payload)
+        # Never allow an unhandled exception to escape into ros2.executor_core.
+        try:
+            self.ingest(payload)
+        except Exception as exc:
+            log.warning("[fr3-servo] message handling error: %s", exc)
+            with self._lock:
+                self._record_reject(f"ingest_error: {exc}")
 
     def ingest(self, payload: dict):
         """Process one decoded motus.control/1 command dict (also callable in tests)."""
