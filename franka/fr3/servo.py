@@ -119,6 +119,7 @@ class FrankaServoPlugin:
         self._descriptor = parse_descriptor(self._descriptor_raw)
 
         self._lock = threading.RLock()
+        self._card_config: dict = {}
         self._sink: ControlSink | None = None
         self._node = None
         self._spin_stop = threading.Event()
@@ -173,20 +174,48 @@ class FrankaServoPlugin:
         }
         schema["x-is-dangerous"] = True
         schema["x-resource"] = "arm"
-        return [
-            tool(
-                self.PREFIX,
-                "actuator",
-                f"Continuous Franka FR3 joint control from a motus.control/1 stream (up to {self._expected_hz:g} Hz)",
-                schema,
-                topic_in=[
-                    {
-                        "format": "control/joint",
-                        "desc": "motus.control/1 joint_position commands",
-                    }
-                ],
-            )
-        ]
+        definition = tool(
+            self.PREFIX,
+            "actuator",
+            f"Continuous Franka FR3 joint control from a motus.control/1 stream (up to {self._expected_hz:g} Hz)",
+            schema,
+            topic_in=[
+                {
+                    "format": "control/joint",
+                    "desc": "motus.control/1 joint_position commands",
+                }
+            ],
+        )
+        cfg_props = {
+            "confirm_motion": {
+                "type": "boolean",
+                "title": "Confirm continuous motion",
+                "default": False,
+                "scope": "instance",
+                "description": "Explicit operator confirmation required to arm continuous FR3 servo motion.",
+            },
+        }
+        if self._controller_configuration is not None:
+            cfg_props["arm"] = {
+                "type": "string",
+                "title": "Arm",
+                "enum": ["left", "right"],
+                "default": "left",
+                "scope": "instance",
+                "description": "Select which FR3 arm to drive.",
+            }
+        else:
+            cfg_props["robot_ip"] = {
+                "type": "string",
+                "title": "Robot IP",
+                "scope": "instance",
+                "description": "FR3 controller IP address.",
+            }
+        definition["configSchema"] = {
+            "type": "object",
+            "properties": cfg_props,
+        }
+        return [definition]
 
     def start(self):
         """Bundle lifecycle: never auto-stream on container restart."""
@@ -197,6 +226,8 @@ class FrankaServoPlugin:
     def dispatch(self, action, args):
         if args.get("_tool_name", self.PREFIX) != self.PREFIX:
             return None
+        if action == "config":
+            return self._configure(args)
         if action == "start":
             return self._start(args)
         if action == "stop":
@@ -209,18 +240,26 @@ class FrankaServoPlugin:
             return self._info()
         return None
 
+    def _configure(self, args):
+        with self._lock:
+            for key in ("confirm_motion", "arm", "robot_ip"):
+                if key in args:
+                    self._card_config[key] = args[key]
+        return self._info()
+
     def _resolve_robot_ip(self, args) -> str:
-        if args.get("robot_ip"):
-            return canonical_ip(args["robot_ip"])
+        merged = {**self._card_config, **args}
+        if merged.get("robot_ip"):
+            return canonical_ip(merged["robot_ip"])
         if self._controller_configuration is not None:
             snap = self._controller_configuration.snapshot()
             arm_ips = snap[1] if isinstance(snap, tuple) and len(snap) >= 2 else {}
-            arm = args.get("arm") or ("left" if "left" in arm_ips else next(iter(arm_ips), None))
+            arm = merged.get("arm") or ("left" if "left" in arm_ips else next(iter(arm_ips), None))
             if arm and arm in arm_ips:
                 return canonical_ip(arm_ips[arm])
         cfg_ips = self._config.get("motion_arm_ips") or {}
         if isinstance(cfg_ips, dict) and cfg_ips:
-            arm = args.get("arm") or ("left" if "left" in cfg_ips else next(iter(cfg_ips), None))
+            arm = merged.get("arm") or ("left" if "left" in cfg_ips else next(iter(cfg_ips), None))
             if arm and arm in cfg_ips:
                 return canonical_ip(cfg_ips[arm])
         raise ValueError("robot_ip or configured arm is required to start FR3 servo")
@@ -301,10 +340,15 @@ class FrankaServoPlugin:
                 "state": "error",
                 "message": "FRANKA_MOTION_ENABLED is disabled; continuous FR3 servo motion is blocked",
             }
-        if args.get("confirm_motion") is not True:
+        with self._lock:
+            confirmed = (
+                args.get("confirm_motion") is True
+                or self._card_config.get("confirm_motion") is True
+            )
+        if not confirmed:
             return {
                 "state": "error",
-                "message": "confirm_motion=true is required to arm continuous FR3 servo motion",
+                "message": "Enable confirm_motion in the servo card configuration before starting continuous FR3 servo",
             }
         topic = (args.get("input_topic") or "").strip()
         if not topic:

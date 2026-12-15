@@ -105,6 +105,18 @@ class FrankaServoTests(unittest.TestCase):
         self.assertEqual(blocked["state"], "error")
         self.assertIn("FRANKA_MOTION_ENABLED", blocked["message"])
 
+        # Configuring confirm_motion via canvas configSchema allows canvas start without extra start args.
+        self.plugin.dispatch(
+            "config",
+            {"_tool_name": "servo", "confirm_motion": True, "robot_ip": "172.16.0.3"},
+        )
+        started = self.plugin.dispatch(
+            "start",
+            {"_tool_name": "servo", "input_topic": "/vla/control/joint"},
+        )
+        self.assertEqual(started["state"], "running")
+        self.plugin.dispatch("stop", {"_tool_name": "servo"})
+
     def test_start_ingest_pause_resume_and_hard_limit_rejection(self):
         started = self.plugin.dispatch(
             "start",
