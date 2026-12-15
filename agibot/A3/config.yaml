@@ -146,8 +146,6 @@ plugins:
     idle_e_path: ""
     # 空闲时循环停在 idle_e_path（一般填自制中性脸），不回原厂画面。
     idle_hold: false
-  skill_play:
-    enabled: true
   # --- advanced modules, opt-in like X2's slam ---
   controlled_spatial:
     enabled: true
