@@ -147,7 +147,11 @@ class FaceArbiter:
       TTS 是异步动作，回合可能先说完，要等 ``release_after_speech``。
       ``idle_hold`` 时总是交回，让空闲画面回到 idle_e_path。
     - 有限遍数的表情（状态钩子配 repeat ≥ 1、手动 play）按表情库时长挂定时器，
-      播完交回；否则单次表情播完，固件自己回原厂画面，仲裁还以为它在屏上。
+      提前 ``HANDBACK_EARLY_SEC`` 交回（换文件立刻替换，尾巴看不出来）；否则单次表情
+      播完，固件自己回原厂画面，仲裁还以为它在屏上。
+    - 同一个单次表情还没播完时不重发：固件对同一文件再发 ``repeat=1`` 不会重播，
+      只是「播完这一遍就停」，而定时器会按重发时刻往后推，中间露出原厂画面
+      （A3 实测：VAD 每隔几秒触发一次 on_hearing，wake_up 播到第 8 s 掉回原厂）。
     - ``restore``（看门狗）：屏幕掉回原厂空闲画面时，循环表情重播、单次表情直接交回。
     - 屏幕 RPC 抛异常时状态不变，异常原样抛出。
     """
@@ -157,6 +161,7 @@ class FaceArbiter:
     THROTTLE_SEC = 0.5
     MANUAL_HOLD_SEC = 10.0
     ERROR_HOLD_SEC = 3.0
+    HANDBACK_EARLY_SEC = 0.3
 
     def __init__(self, screen, effects=None, *,
                  standing: Callable[[], bool] = lambda: True,
@@ -180,6 +185,7 @@ class FaceArbiter:
         self.show_seq = 0                 # 每次换脸 / 交回加一，过期的播完定时器据此作废
         self._looping = False             # 屏上本卡的表情是否循环
         self._speaking = False            # on_speaking 之后、这句话说完之前
+        self._single: tuple[str, float] | None = None   # 屏上单次表情 (文件, 预计播完时刻)
         self.skipped = 0
 
     @staticmethod
@@ -237,6 +243,8 @@ class FaceArbiter:
             e_path, repeat = effect
             if hook == "on_error":
                 repeat = 0   # 循环撑满保持窗口，避免单次播完闪回原厂画面
+            elif repeat and self._single_running(e_path, now):
+                return self._skip()   # 重发只会让它提前停，原定时器照旧
             result = self.screen.show(e_path, repeat)
             self._last[hook] = now
             self._shown(hook, repeat)
@@ -265,9 +273,12 @@ class FaceArbiter:
         with self._lock:
             result = self.screen.show(e_path, repeat)
             self._shown("manual", repeat)
-            self._manual_until = self._clock() + self.MANUAL_HOLD_SEC * max(repeat, 1)
+            now = self._clock()
+            self._manual_until = now + self.MANUAL_HOLD_SEC * max(repeat, 1)
             if repeat and duration_s:
-                self._schedule(duration_s, lambda seq=self.show_seq: self._play_expired(seq))
+                self._single = (e_path, now + duration_s)
+                self._schedule(self._handback_delay(duration_s),
+                               lambda seq=self.show_seq: self._play_expired(seq))
             return {"state": "playing", "e_path": e_path, "repeat": repeat, **result}
 
     def start_idle(self) -> dict:
@@ -327,11 +338,21 @@ class FaceArbiter:
             return
         seconds = self._duration_of(e_path)
         if seconds:
-            self._schedule(seconds * repeat, lambda seq=self.show_seq: self._play_expired(seq))
+            self._single = (e_path, self._clock() + seconds * repeat)
+            self._schedule(self._handback_delay(seconds * repeat),
+                           lambda seq=self.show_seq: self._play_expired(seq))
+
+    def _handback_delay(self, total: float) -> float:
+        return max(total - self.HANDBACK_EARLY_SEC, total / 2)
+
+    def _single_running(self, e_path: str, now: float) -> bool:
+        return (self._single is not None and self._single[0] == e_path
+                and self.showing is not None and not self._looping and now < self._single[1])
 
     def _shown(self, showing: str, repeat: int) -> None:
         self.showing, self._looping = showing, repeat == 0 or showing == "on_error"
         self._error_until = 0.0
+        self._single = None
         self.show_seq += 1
 
     def _turn_end(self) -> dict:
@@ -346,6 +367,7 @@ class FaceArbiter:
         result = self.screen.clear()
         self.showing, self._manual_until, self._error_until = None, 0.0, 0.0
         self._looping = False
+        self._single = None
         self.show_seq += 1
         return {"state": "stopped", **result}
 

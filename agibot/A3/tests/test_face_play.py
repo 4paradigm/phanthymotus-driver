@@ -387,7 +387,7 @@ class TimedReleaseTests(unittest.TestCase):
     def test_single_play_hook_returns_to_idle_when_done(self):
         self.arbiter.on_hook("on_hearing")
         delay, expire = self.timers[0]
-        self.assertEqual(delay, 8.0)
+        self.assertEqual(delay, 8.0 - FaceArbiter.HANDBACK_EARLY_SEC)   # 提前一点换走，不露原厂画面
         self.assertEqual(expire()["state"], "stopped")
         self.assertEqual(self.screen.calls, [("show", "/hear", 1), ("clear",)])
         self.assertIsNone(self.arbiter.showing)
@@ -408,9 +408,35 @@ class TimedReleaseTests(unittest.TestCase):
     def test_manual_finite_play_returns_to_idle(self):
         self.arbiter.manual_play("/smile", 2, duration_s=4.0)
         delay, expire = self.timers[0]
-        self.assertEqual(delay, 4.0)
+        self.assertEqual(delay, 4.0 - FaceArbiter.HANDBACK_EARLY_SEC)
         self.assertEqual(expire()["state"], "stopped")
         self.assertIsNone(self.arbiter.showing)
+
+    def test_running_single_play_is_not_resent(self):
+        # 固件对同一文件再发 repeat=1 只会让它播完这一遍就停；定时器若按重发时刻往后推，
+        # 中间就露出原厂画面（A3 实测：VAD 连续触发 on_hearing）。
+        self.arbiter.on_hook("on_hearing")
+        self.clock.now += 3.0
+        self.assertEqual(self.arbiter.on_hook("on_hearing")["state"], "skipped")
+        self.assertEqual(self.screen.calls, [("show", "/hear", 1)])
+        self.assertEqual(len(self.timers), 1)                    # 只有第一次的定时器
+        self.assertEqual(self.timers[0][1]()["state"], "stopped")
+
+    def test_same_file_from_another_hook_is_not_resent(self):
+        effects = {"on_kws_wakeup": {"e_path": "/wake", "repeat": 1},
+                   "on_hearing": {"e_path": "/wake", "repeat": 1}}
+        arbiter = FaceArbiter(self.screen, effects, clock=self.clock,
+                              schedule=lambda d, cb: self.timers.append((d, cb)),
+                              duration_of={"/wake": 8.0}.get)
+        arbiter.on_hook("on_kws_wakeup")
+        self.clock.now += 1.0
+        self.assertEqual(arbiter.on_hook("on_hearing")["state"], "skipped")
+
+    def test_single_play_can_replay_after_it_ends(self):
+        self.arbiter.on_hook("on_hearing")
+        self.timers[0][1]()                                       # 播完交回
+        self.clock.now += 9.0
+        self.assertEqual(self.arbiter.on_hook("on_hearing")["state"], "playing")
 
     def test_manual_loop_gets_no_timer(self):
         self.arbiter.manual_play("/smile", 0, duration_s=None)
