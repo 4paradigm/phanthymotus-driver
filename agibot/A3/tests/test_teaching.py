@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 from agibot.A3.teaching import teaching_plugin
-from agibot.A3.teleop_process import _AdmittedReplay
+from agibot.A3.teleop_process import TeleopProcessCard, _AdmittedReplay
 from agibot.A3.teleop_trajectory import Capture, trajectory_store
 from common.vendor_runtime import DriverBundle
 
@@ -320,6 +320,31 @@ class TeachingTests(unittest.TestCase):
             self.assertIn(source, store.names())
             if change != "removed":
                 self.assertNotEqual(store.load(source), store.load(target))
+
+    def test_older_clip_replaces_latest_recording_metadata_until_deleted_or_superseded(self):
+        def latest_recording():
+            # The live worker still returns the original unnamed capture after a workbench rename.
+            return TeleopProcessCard._latest_recording(self.control, self.control.status["last_recording"])
+
+        older = self.record()
+        self.control.status["session"]["mapped"] = True
+        self.begin_recording()
+        self.control.capture.append(20_000_000, (0.,)*14)
+        self.call("finish", draft_id=self.draft_id)
+        target = self.call("name_recording", draft_id=self.draft_id, name="抬手")["filename"]
+        self.assertEqual(self.control.last_recording["frames"], 3)
+
+        args = dict(draft_id=self.call("new", filename=older)["id"], name="抬手")
+        preview = self.call("name_recording", **args)
+        self.call("name_recording", **args, execute=True, preview_id=preview["preview_id"])
+        latest = latest_recording()
+        self.assertEqual((latest["filename"], latest["frames"], latest["duration_s"]), (target, 2, .01))
+        self.assertNotIn("sent_frames", latest)
+        self.assertNotIn("transition_frames", latest)
+        self.call("delete_recording", **self.delete_args(target))
+        self.assertIsNone(latest_recording())
+        self.control.status["session"]["mapped"] = True
+        self.assertEqual(self.record(), latest_recording()["filename"])
 
     def test_skill_reference_and_ambiguous_old_names_offer_no_overwrite(self):
         source, target = self.duplicate_title()

@@ -295,6 +295,33 @@ class PlayerHandoffTests(unittest.TestCase):
         self.assertIsNone(self.card.process)
         self.assertEqual(self.operations, ["start_app"])
 
+    def test_stop_while_live_bridge_is_loading_still_obtains_the_release_receipt(self):
+        entered = threading.Event()
+        interrupted = threading.Event()
+        self.card._signal_group.side_effect = lambda *args: interrupted.set()
+
+        def slow_start(action, args, timeout):
+            if action == "start":
+                entered.set()
+                self.assertTrue(self.card.cancel.wait(2.))
+                # Model a coordinator still loading its live bridge when the
+                # normal 150 ms interrupt would close the RPC socket.
+                if interrupted.wait(.3):
+                    raise EOFError("startup_channel_closed")
+            return self.rpc(action, args, timeout)
+
+        self.card._rpc.side_effect = slow_start
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            starting = pool.submit(self.start)
+            self.assertTrue(entered.wait(2.))
+            stopped = self.card.dispatch("stop", {})
+            self.assertEqual(starting.result(2.)["error"], "coordinator_request_cancelled")
+        self.assertEqual(stopped["state"], "idle")
+        self.assertEqual([c.args[0] for c in self.card._rpc.call_args_list], ["start", "stop"])
+        self.assertEqual(self.operations, ["stop_app", "start_app"])
+        self.card._rpc.side_effect = self.rpc
+        self.assertEqual(self.start()["state"], "ready")
+
     def test_missing_replay_release_receipt_cannot_report_completion(self):
         self.player = "stopped"
         self.start()

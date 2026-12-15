@@ -487,6 +487,30 @@ class ToolInventoryTests(unittest.TestCase):
             spawn.assert_not_called()
             self.assertFalse(motion._play_lock.locked())
 
+    def test_failed_motion_reset_keeps_player_reserved_until_successful_retry(self):
+        config = json.loads(json.dumps(BASE_CONFIG))
+        config["plugins"]["teleop_control"] = {"enabled": True, "default_mode": "live"}
+        config["plugins"]["motion_play"] = {"enabled": True}
+        with tempfile.TemporaryDirectory() as folder, patch.object(device, "_acp_notify") as notify:
+            config["arm_output_lock"] = str(Path(folder) / "arm.lock")
+            plugins, transport = build_bundle_plugins(config)
+            card, motion = plugins["teleop_control"], plugins["motion_play"]
+            motion._play_action_id = "ongoing"
+            transport.responses["MotionCommandService"] = {"state": "CommonState_FAILURE"}
+            with self.assertRaises(device.RpcError):
+                motion.dispatch("reset", {})
+            with patch.object(card.player, "set_running") as switch, \
+                    patch.object(card, "_spawn", side_effect=RuntimeError("unexpected_spawn")):
+                result = card.dispatch("start", {"input_topic": "/teleop/command"})
+                self.assertEqual(result["error"], "motion_play_busy")
+                switch.assert_not_called()
+            self.assertEqual(motion._play_action_id, "ongoing")
+            notify.assert_not_called()
+            transport.responses.clear()
+            self.assertEqual(motion.dispatch("stop", {})["state"], "stopped")
+            notify.assert_called_once_with("ongoing", "cancelled", {"reason": "cancelled_by_framework"}, "motion_play")
+            self.assertIsNone(motion._play_action_id)
+
     def test_live_teleop_cannot_switch_player_until_motion_reset_returns(self):
         config = json.loads(json.dumps(BASE_CONFIG))
         config["plugins"]["teleop_control"] = {"enabled": True, "default_mode": "live"}
@@ -517,12 +541,13 @@ class ToolInventoryTests(unittest.TestCase):
                 reset = pool.submit(motion.dispatch, "reset", {})
                 try:
                     self.assertTrue(entered.wait(2.))
-                    notify.assert_called_once_with("ongoing", "cancelled", {"reason": "reset"}, "motion_play")
+                    notify.assert_not_called()
                     self.assertEqual(card.dispatch("start", args)["error"], "motion_play_busy")
                     switch.assert_not_called()
                 finally:
                     reply.set()
                 self.assertEqual(reset.result(timeout=2.), {"reset": "confirmed"})
+                notify.assert_called_once_with("ongoing", "cancelled", {"reason": "reset"}, "motion_play")
                 self.assertEqual(card.dispatch("start", args)["state"], "ready")
                 switch.assert_called_once_with(False)
                 card.stop()

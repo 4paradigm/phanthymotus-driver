@@ -340,8 +340,14 @@ class A3TeachingPlugin(TeachingPlugin):
                 store.delete(filename, identity)
                 if selected:
                     self.draft = self.record_started = None
-            if (control.last_recording or {}).get("filename") == filename:
+            latest = (control.last_recording or {}).get("filename")
+            if latest == filename:
                 control.last_recording = dict(control.last_recording, filename=new) if renaming else None
+            elif renaming and replace and latest == new:
+                # 保存的轨迹只包含合并后的帧，无法还原原始发送和过渡帧各自的数量。
+                control.last_recording = {"filename": new, "complete": True, "active": False, "paused": False,
+                                          "reason": "recording_overwritten", "frames": clip["frames"],
+                                          "duration_s": clip["duration_s"]}
         self.adapter.preview = self.delete_preview = self.overwrite_preview = None
         if renaming:
             return {"filename": new, "name": current["name"], "overwritten": bool(replace)}

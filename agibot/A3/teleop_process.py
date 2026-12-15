@@ -49,7 +49,7 @@ class TeleopProcessCard:
         self.state_lock = threading.Lock()
         self.cancel = threading.Event()
         self.process = self.channel = None
-        self.saving = False
+        self.pending_idle_rpc = None
         self.epoch = None
         self.serial = 0
         self.error = None
@@ -302,11 +302,15 @@ class TeleopProcessCard:
                 if self.cancel.is_set():
                     raise ValueError("coordinator_start_cancelled")
                 self.output_released = False
-            self.saving = action in ("finish", "record_stop")
+            if live_start or action in ("finish", "record_stop"):
+                self.pending_idle_rpc = action
             try:
                 result = self._rpc(action, args, 25.)
             finally:
-                self.saving = False
+                self.pending_idle_rpc = None
+            if initial and result.get("state") == "error":
+                self.output_released = result.get("output_active") is False
+                raise ValueError(result.get("error") or "preview_start_failed")
             if live_start and result.get("state") == "ready":
                 # On normal project exit always enable the shared player,
                 # including when it was already stopped before this session.
@@ -316,9 +320,6 @@ class TeleopProcessCard:
                 # the RPC channel intact so it can obtain the stop receipt.
                 return {"state": "error", "error": "coordinator_request_cancelled"}
             if result.get("state") == "error":
-                if initial:
-                    self.output_released = result.get("output_active") is False
-                    raise ValueError(result.get("error") or "preview_start_failed")
                 return result
             if action == "start":
                 self.input_topic = args["input_topic"]
@@ -382,11 +383,12 @@ class TeleopProcessCard:
         with self.stop_lock:
             self._stop(restart_player=True)
 
-    def _wait_for_idle_save(self):
-        # A long recording can still be writing after Teaching has released
-        # both arms. Only give it time to finish if no writer owns the lease.
-        # The normal stop RPC must still confirm release before service startup.
-        if not self.saving or self.plugin_config.get("default_mode") != "live":
+    def _wait_for_idle_rpc(self):
+        # Loading the live bridge and saving a clip can outlast the normal
+        # interrupt deadline. Only wait while the arms are unclaimed, and
+        # still require the stop receipt before handing back to motion_player.
+        action = self.pending_idle_rpc
+        if not action or self.plugin_config.get("default_mode") != "live":
             return False
         lease = ArmLease(self.player_lease.path)
         try:
@@ -394,7 +396,7 @@ class TeleopProcessCard:
         except (OSError, ValueError):
             return False
         try:
-            return self.lock.acquire(timeout=5.)
+            return self.lock.acquire(timeout=25. if action == "start" else 5.)
         finally:
             lease.release()
 
@@ -403,7 +405,7 @@ class TeleopProcessCard:
         # Normal stop requests runtime cleanup first. If a lifecycle call is
         # blocked, interrupt its entire process group instead of waiting on it.
         interrupted = False
-        if not self.lock.acquire(timeout=.15) and not self._wait_for_idle_save():
+        if not self.lock.acquire(timeout=.15) and not self._wait_for_idle_rpc():
             if self.process is not None:
                 self._interrupt()
                 interrupted = True

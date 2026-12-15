@@ -4538,14 +4538,15 @@ class MotionPlayPlugin:
             _acp_notify(action_id, status, detail, "motion_play")
 
     def _reset(self, reason, only_if_active=False):
-        """Settle the ACP action as cancelled, then abort playback on the robot."""
+        """Cancel the ACP action only after the robot accepts the reset."""
         with self._play_lock:
             if only_if_active and self._play_action_id is None:
                 return None
+            # A rejected or timed-out reset must leave the player reserved.
+            response = self.nodes.rpc.send_motion_command(
+                motion_id="", cmd_end=False, cmd_reset=True)
             self._settle_active("cancelled", {"reason": reason})
-            # Keep reserve_player() out until the reset RPC returns, even after ACP cancellation.
-            return jsonable(self.nodes.rpc.send_motion_command(
-                motion_id="", cmd_end=False, cmd_reset=True))
+            return jsonable(response)
 
     def stop(self):
         # 插件生命周期卸载：有动作在跑就先物理停掉并结算，
