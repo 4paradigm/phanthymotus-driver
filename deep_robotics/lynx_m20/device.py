@@ -15,9 +15,26 @@ GAITS = {"basic": 0x1001, "standard_stairs": 0x1003, "agile_flat": 0x3002, "agil
 MOTION_STATES = {"idle": 0, "stand": 1, "soft_estop": 2, "damping": 3, "lie": 4, "rl_control": 17}
 
 
+def _battery_readout(value):
+    rows = value.get("data") if isinstance(value, dict) else None
+    slots = []
+    for index, row in enumerate(rows if isinstance(rows, list) else []):
+        slot = {"slot": index, "state": "unavailable", "soc_percent": None}
+        if isinstance(row, dict):
+            level, voltage = row.get("battery_level"), row.get("voltage")
+            if type(voltage) is int and voltage > 0 and type(level) is int and 0 <= level <= 100:
+                slot.update(state="observed", soc_percent=level, voltage_v=voltage / 100)
+                for source, target in (("current", "current_a"), ("remaining_capacity", "remaining_ah")):
+                    reading = row.get(source)
+                    slot[target] = reading / 100 if type(reading) is int else None
+        slots.append(slot)
+    return {"state": "received" if any(s["state"] == "observed" for s in slots) else "unavailable",
+            "received_count": len(slots), "slots": slots}
+
+
 class M20Nodes:
     def __init__(self, config, namespace, ros2):
-        from drdds.msg import Gait, JointsData, MotionInfo, MotionState, NavCmd, NavSat, StdMsgInt32, StdStatus
+        from drdds.msg import BatteryData, Gait, JointsData, MotionInfo, MotionState, NavCmd, NavSat, StdMsgInt32, StdStatus
         from nav_msgs.msg import Odometry
         from sensor_msgs.msg import Imu, PointCloud2
         from std_msgs.msg import String
@@ -64,6 +81,7 @@ class M20Nodes:
         self._motion_thread.start()
 
         streams = [
+            ("battery", BatteryData, "/BATTERY_DATA", "data/json", 10),
             ("motion_info", MotionInfo, "/MOTION_INFO", "data/json", 20),
             ("imu", Imu, "/IMU", "data/json", 50),
             ("lidar", PointCloud2, "/LIDAR/POINTS", "pointcloud/ros2", 10),
@@ -96,6 +114,8 @@ class M20Nodes:
                 value = {"received": True, "frame_id": getattr(header, "frame_id", ""), "timestamp": time.time()}
             else:
                 value = jsonable(msg)
+            if key == "battery":
+                value = _battery_readout(value)
             if as_json:
                 if string_type is None:
                     raise RuntimeError("JSON state streams require std_msgs/msg/String")

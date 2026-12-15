@@ -14,6 +14,7 @@ basic_server:
   tcp_port: 30001
   timeout: 1.5
 topics:
+  battery: "/BATTERY_DATA"
   motion_info: "/MOTION_INFO"
   motion_state: "/MOTION_STATE"
   gait: "/GAIT"
