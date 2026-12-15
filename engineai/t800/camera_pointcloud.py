@@ -40,7 +40,9 @@ class CameraPointCloudPlugin:
             self._interval = int(opts.get("sampling_interval", 3))
             self._tolerance_ns = int(float(opts.get("sync_tolerance_ms", 40)) * 1e6)
             self._images = deque(maxlen=10)
-            self._cloud = self._pending = self._image_subscription = None
+            self._clouds = deque(maxlen=5)
+            self._pending = self._image_subscription = None
+            self._reset_metrics()
             self._fusion_error = self._delta_ms = None
         self._color_cloud_topic = f"/{namespace}/vision/camera_pointcloud"
         self._native_color_cloud_topic = f"{self._color_cloud_topic}/points"
@@ -49,6 +51,9 @@ class CameraPointCloudPlugin:
         self._pub_node = Node("t800_camera_pointcloud_pub", context=ros2.ctx_core)
         ros2.executor_robot.add_node(self._sub_node)
         ros2.executor_core.add_node(self._pub_node)
+        # Lifecycle changes and both publishes are atomic with respect to each
+        # other. Input callbacks never acquire this gate or wait on DDS writes.
+        self._publish_gate = threading.Lock()
         self._lock = threading.Lock()
         self._ready = threading.Condition(self._lock)
         self._running = False
@@ -68,7 +73,7 @@ class CameraPointCloudPlugin:
         )
 
     def start(self) -> None:
-        with self._lock:
+        with self._publish_gate, self._lock:
             if self._subscription is None:
                 qos = QoSProfile(
                     reliability=ReliabilityPolicy.BEST_EFFORT,
@@ -85,7 +90,7 @@ class CameraPointCloudPlugin:
                         PointCloud2, self._native_color_cloud_topic, qos
                     )
                 if self._mode == "fusion":
-                    self._start_fusion(qos)
+                    self._start_fusion()
                     return
                 self._subscription = self._sub_node.create_subscription(
                     PointCloud2, self._source_topic, self._on_cloud, qos
@@ -94,7 +99,30 @@ class CameraPointCloudPlugin:
                 self._generation += 1
                 self._running = True
 
-    def _start_fusion(self, qos):
+    def _reset_metrics(self):
+        self._started_at = time.monotonic()
+        self._events = {key: deque(maxlen=512) for key in
+                        ("cloud", "image", "paired", "fused", "output")}
+        self._drops = dict(invalid_stamp=0, cloud_overflow=0, sync_miss=0,
+                           pending_replaced=0, worker_error=0)
+        self._timings = {"fusion_ms": None, "publish_ms": None}
+
+    def _metrics(self):
+        # Called under _lock. Use wall time so rates fall to zero on a stall.
+        now = time.monotonic()
+        window = min(5.0, now - self._started_at)
+        rates = {key + "_hz": round(sum(t > now - window for t in events) / window, 2)
+                 if window >= 0.5 else None for key, events in self._events.items()}
+        return {**rates, **self._timings, "drops": self._drops.copy(),
+                "waiting_clouds": len(self._clouds)}
+
+    def _start_fusion(self):
+        qos = QoSProfile(
+            reliability=ReliabilityPolicy.BEST_EFFORT,
+            history=HistoryPolicy.KEEP_LAST,
+            depth=5,
+            durability=DurabilityPolicy.VOLATILE,
+        )
         generation = self._generation + 1
         cloud = self._sub_node.create_subscription(
             PointCloud2, self._source_topic,
@@ -107,6 +135,7 @@ class CameraPointCloudPlugin:
             self._sub_node.destroy_subscription(cloud)
             raise
         self._subscription, self._image_subscription = cloud, image
+        self._reset_metrics()
         self._generation = generation
         self._running = True
         self._fusion_error = None
@@ -120,28 +149,37 @@ class CameraPointCloudPlugin:
         with self._ready:
             if not self._running or generation != self._generation:
                 return
+            now = time.monotonic()
+            self._events["image" if image else "cloud"].append(now)
             if ns <= 0:
+                self._drops["invalid_stamp"] += 1
                 self._fusion_error = "Missing input timestamp"
                 return
             if image:
                 self._images.append((ns, msg))
             else:
-                self._cloud = (ns, msg)
-            if not self._cloud or not self._images:
-                return
-            ts, cloud = self._cloud
-            # Wait for the first image at/after this cloud before choosing the closest.
-            if self._images[-1][0] < ts:
-                if ts - self._images[-1][0] > self._tolerance_ns:
-                    self._fusion_error = "Waiting for synchronized camera0 frames"
-                return
-            self._cloud = None
-            it, frame = min(self._images, key=lambda entry: abs(entry[0] - ts))
-            if abs(it - ts) > self._tolerance_ns:
-                self._fusion_error = "Image/cloud timestamp gap exceeds tolerance"
-                return
-            self._pending = (cloud, frame, (it - ts) / 1e6)
-            self._ready.notify_all()
+                if len(self._clouds) == self._clouds.maxlen:
+                    self._drops["cloud_overflow"] += 1
+                self._clouds.append((ns, msg))
+
+            # Inputs from the same writer are ordered. Retain unmatched clouds
+            # across callbacks until a bracketing image arrives or the FIFO fills.
+            while self._clouds and self._images:
+                ts, cloud = self._clouds[0]
+                if self._images[-1][0] < ts:
+                    break
+                self._clouds.popleft()
+                it, frame = min(self._images, key=lambda entry: abs(entry[0] - ts))
+                if abs(it - ts) > self._tolerance_ns:
+                    self._drops["sync_miss"] += 1
+                    self._fusion_error = "Image/cloud timestamp gap exceeds tolerance"
+                    continue
+                self._events["paired"].append(now)
+                # Bound latency when the worker is slower than the inputs.
+                if self._pending is not None:
+                    self._drops["pending_replaced"] += 1
+                self._pending = (cloud, frame, (it - ts) / 1e6)
+                self._ready.notify_all()
 
     def _worker(self, generation):
         model = None
@@ -157,12 +195,19 @@ class CameraPointCloudPlugin:
                 if model is None or model.size != (image.width, image.height):
                     model = Fusion(self._calibration.read_text(), image.width, image.height,
                                    self._interval)
+                started = time.monotonic()
                 points = model.run(xyz_data(cloud), image_data(image))
+                finished = time.monotonic()
+                with self._lock:
+                    if self._running and generation == self._generation:
+                        self._events["fused"].append(finished)
+                        self._timings["fusion_ms"] = round((finished - started) * 1000, 2)
                 msg = self._native_message(cloud.header, points)
                 self._publish(msg, generation, delta)
             except Exception as exc:
                 with self._lock:
                     if self._running and generation == self._generation:
+                        self._drops["worker_error"] += 1
                         self._fusion_error = str(exc)
 
     @staticmethod
@@ -187,12 +232,13 @@ class CameraPointCloudPlugin:
         return msg
 
     def stop(self) -> None:
-        with self._lock:
+        with self._publish_gate, self._lock:
             self._running = False
             self._updated = None
             if self._mode == "fusion":
                 self._images.clear()
-                self._cloud = self._pending = None
+                self._clouds.clear()
+                self._pending = None
                 self._ready.notify_all()
                 if self._subscription is not None:
                     self._sub_node.destroy_subscription(self._subscription)
@@ -223,7 +269,7 @@ class CameraPointCloudPlugin:
                 "frames": self._frames,
                 "mode": self._mode,
                 **({"image_topic": self._image_topic, "sync_delta_ms": self._delta_ms,
-                    "fusion_error": self._fusion_error} if self._mode == "fusion" else {}),
+                    "fusion_error": self._fusion_error, "performance": self._metrics()} if self._mode == "fusion" else {}),
                 "source_topic": self._source_topic,
                 "topic_out": self.get_tool()["topic_out"],
                 "native_topic": self._native_color_cloud_topic,
@@ -287,13 +333,20 @@ class CameraPointCloudPlugin:
         out = UInt8MultiArray()
         header = struct.pack("<II", preview.strides[0], sampled.size)
         out.data = array("B", header + preview.tobytes())
-        with self._lock:
-            # A stop/start during conversion invalidates both outputs.
-            if self._running and generation == self._generation:
-                self._native_color_cloud_pub.publish(msg)
-                self._color_cloud_pub.publish(out)
+        with self._publish_gate:
+            # start/stop also hold this gate, so the generation cannot change
+            # between the check and completion of the two writes.
+            if not self._running or generation != self._generation:
+                return
+            started = time.monotonic()
+            self._native_color_cloud_pub.publish(msg)
+            self._color_cloud_pub.publish(out)
+            finished = time.monotonic()
+            with self._lock:
                 if self._mode == "fusion":
+                    self._events["output"].append(finished)
+                    self._timings["publish_ms"] = round((finished - started) * 1000, 2)
                     self._fusion_error = None
                     self._delta_ms = delta
                 self._frames += 1
-                self._updated = time.monotonic()
+                self._updated = finished
