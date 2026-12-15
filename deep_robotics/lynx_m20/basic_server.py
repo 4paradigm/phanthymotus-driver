@@ -107,21 +107,19 @@ class BasicServerClient:
 
     def _remember(self, payload: dict) -> None:
         body = payload.get("PatrolDevice", {})
-        message_type, command = body.get("Type"), body.get("Command")
-        key = f"{message_type}:{command}"
+        key = f"{body.get('Type')}:{body.get('Command')}"
         items = body.get("Items")
-        status_key = {5: "GPS", 6: "BasicStatus"}.get(command)
+        field = {"1002:5": "GPS", "1002:6": "BasicStatus"}.get(key)
         with self._state_lock:
             self.latest[key] = payload
-            if message_type == 1002 and status_key and isinstance(items, dict):
-                status = items.get(status_key)
-                if isinstance(status, dict) and not items.get("ErrorCode"):
-                    self._status_reports[command] = (time.monotonic(), status)
+            # A failed query can share the same key as a valid heartbeat report.
+            if field and isinstance(items, dict) and not items.get("ErrorCode"):
+                if isinstance(items.get(field), dict):
+                    self._status_reports[key] = (time.monotonic(), items[field])
 
     def status_report(self, command: int):
-        """Return the latest valid status report and its local receive time."""
         with self._state_lock:
-            return self._status_reports.get(command)
+            return self._status_reports.get(f"1002:{command}")
 
     def request(self, message_type: int, command: int, items: dict | None = None) -> dict:
         if not self.enabled:
@@ -132,8 +130,10 @@ class BasicServerClient:
             self._tcp.sendall(encode_frame(message_id, message_type, command, items))
             deadline = time.monotonic() + self.timeout
             while time.monotonic() < deadline:
-                for received_id, payload in self._decoder.feed(self._tcp.recv(65536)):
+                frames = self._decoder.feed(self._tcp.recv(65536))
+                for _, payload in frames:
                     self._remember(payload)
+                for received_id, payload in frames:
                     body = payload.get("PatrolDevice", {})
                     if received_id == message_id and body.get("Type") == int(message_type) and body.get("Command") == int(command):
                         return payload

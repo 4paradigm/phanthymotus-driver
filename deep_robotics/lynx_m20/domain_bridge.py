@@ -28,13 +28,11 @@ class CoreBridge:
     def create_publisher(self, msg_type, topic, depth, *, latest_only=True):
         from rclpy.serialization import serialize_message
 
-        queue_depth = 1 if latest_only else depth
-        if queue_depth < 1:
+        if depth < 1:
             raise ValueError("Core DDS queue depth must be positive")
-        pending = self._context.Queue(maxsize=queue_depth)
+        pending = self._context.Queue(maxsize=1 if latest_only else depth)
         package = msg_type.__module__.split(".", 1)[0]
-        event_depth = None if latest_only else depth
-        self._lanes.append((pending, str(topic), f"{package}/msg/{msg_type.__name__}", event_depth))
+        self._lanes.append((pending, str(topic), f"{package}/msg/{msg_type.__name__}", None if latest_only else depth))
 
         def publish(message):
             if self._stop.is_set():
@@ -43,8 +41,7 @@ class CoreBridge:
             try:
                 pending.put_nowait(encoded)
             except Full:
-                if not latest_only:
-                    # Preserve queued events without blocking the robot callback.
+                if not latest_only:  # Keep queued events in order without blocking the callback.
                     return
                 try:
                     pending.get_nowait()
@@ -79,7 +76,7 @@ class CoreBridge:
             if self._worker.is_alive():
                 self._worker.terminate()
                 self._worker.join(timeout=1)
-        for pending, _, _, _ in self._lanes:
+        for pending, *_ in self._lanes:
             pending.cancel_join_thread()
             pending.close()
 
@@ -103,10 +100,8 @@ def _publish_core(profile, domain, lanes, stop, ready):
         publishers = []
         for pending, topic, type_name, event_depth in lanes:
             msg_type = get_message(type_name)
-            qos = qos_profile_sensor_data
-            if event_depth is not None:
-                qos = copy(qos)
-                qos.depth = event_depth
+            qos = copy(qos_profile_sensor_data)
+            qos.depth = event_depth or qos.depth
             publishers.append((pending, msg_type, node.create_publisher(msg_type, topic, qos)))
         ready.set()
         while not stop.is_set():
