@@ -451,7 +451,9 @@ def build_plugins(config, namespace, device):
     if on("teleop_control"):
         from device import _notify_completion
         from teleop_control import TeleopControlPlugin
-        plugins.append(TeleopControlPlugin(device, enabled["teleop_control"], notify=_notify_completion))
+        from panther_teaching import PantherTeaching
+        control = TeleopControlPlugin(device, enabled["teleop_control"], notify=_notify_completion)
+        plugins.extend([control, PantherTeaching(control)])
     if on("gripper"):
         schema = _action_schema(
             ["start", "info", "set", "open", "close", "stop"],

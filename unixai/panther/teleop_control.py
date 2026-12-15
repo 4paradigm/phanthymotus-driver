@@ -636,7 +636,7 @@ class TeleopControlPlugin:
         if self._stop_event.is_set() and self._state != "idle":
             raise ValueError("teleop_stopping")
 
-    def _play(self, args) -> dict:
+    def _play(self, args, *, expected_generation=None, expected_sha256=None, expires_at=None) -> dict:
         if args.get("execute") is False:
             raise ValueError("use_inspect_before_replay")
         if args.get("confirm") is not True:
@@ -651,6 +651,12 @@ class TeleopControlPlugin:
             if generation != self._generation:
                 raise ValueError("replay_cancelled")
             self._check_replay_idle()
+            if expected_generation is not None and generation != expected_generation:
+                raise ValueError("replay_cancelled")
+            if expected_sha256 is not None and recording["sha256"] != expected_sha256:
+                raise ValueError("recording_changed_record_again")
+            if expires_at is not None and time.monotonic() >= expires_at:
+                raise ValueError("teaching_preview_expired")
             if grippers and not self._enable_gripper:
                 raise ValueError("recording_requires_gripper_enabled")
             action_id = "panther_replay_" + secrets.token_hex(8)
@@ -661,6 +667,7 @@ class TeleopControlPlugin:
             replay["thread"] = worker
             if self._notify:
                 self._completion_gate.open(action_id)
+            self._generation += 1  # Invalidate any earlier teaching preview.
             self._replay = replay
             try:
                 worker.start()
@@ -799,6 +806,8 @@ class TeleopControlPlugin:
                     if self._authority_reserved:
                         self.device.teleop_set_gripper_enabled(mode == "live" and gripper)
                     self._last_gripper_cmd.clear()
+                if (mode, scale, gripper) != (self._mode, self._position_scale, self._enable_gripper):
+                    self._generation += 1
                 self._mode = mode
                 self._position_scale = scale
                 self._enable_gripper = gripper

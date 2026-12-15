@@ -470,6 +470,30 @@ bundled joint limit intersection and rejects an active PICO session. Completion
 reports that the command sequence finished and the Driver released its arm and
 gripper reservations. Physical tracking accuracy is assessed on the robot.
 
+### Panther teaching workbench
+
+The same Driver registers `panther_teaching` alongside `teleop_control`. Connect
+PICO to the latter and the teaching card to the decision core. Both cards
+share a single controller. No additional port or service is needed.
+
+1. Open the teaching card's `ui` action. Check devices and use the existing
+   live teleop calibration. Opening the workbench never activates an arm.
+2. Create a draft, record a demonstration and finish it. Finish clears the
+   mapping and releases the lease. Calibrate again before recording another
+   clip. Alternatively load an existing complete recording.
+3. Inspect the start difference and preview the trial. Verify the approach
+   path, grippers and workspace before confirming. Shadow cannot execute.
+4. After the matching action reports completion, check the physical outcome.
+   Confirm the effect and supply a name and conditions. Core installs the
+   returned Skill. The driver stores the asset under the sibling `skills/`
+   directory. Keep the original recording and asset together.
+5. For each invocation, preview the asset, obtain operator confirmation and
+   run using the one-use preview ID within 60 seconds. Check the matching
+   completion event or `info.last_run`. Stop routes to the original controller.
+
+This is fixed-trajectory playback. Cross-device packages, automatic execution
+and variable playback speed are outside this initial version.
+
 ### Teleop timing
 
 In shadow and live mode the IK position tolerance is 0.4 mm. Each tick blends

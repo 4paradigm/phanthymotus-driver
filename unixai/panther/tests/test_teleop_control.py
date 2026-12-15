@@ -532,6 +532,132 @@ class TestPantherTeleopTrajectory(unittest.TestCase):
         self.assertEqual(stats["ik_cost_max_ms"], 320)
         self.assertEqual(stats["pause_counts"], {"input_stale": 1})
 
+    def teaching_clip(self):
+        from panther_teaching import PantherTeaching
+        control, device = self.make_plugin()
+        card = PantherTeaching(control)
+        self.calibrate(control)
+        self.assertTrue(card.dispatch("check", {})["ready"])
+        draft = {"draft_id": card.dispatch("new", {})["id"]}
+        card.dispatch("record", draft)
+        for offset in (0.001, 0.002, 0.003):
+            self.send(control, left_grip=1, right_grip=1, left_trigger=0.25,
+                      left_pos=(0.2 + offset, 0.25, 1.0))
+        self.send(control)
+        self.assertTrue(card.dispatch("finish", draft)["complete"])
+        self.assertFalse(device.teleop_active)
+        return card, device, draft
+
+    def test_teaching_bundle_uses_one_owner_and_opens_without_motion(self):
+        import plugins
+        from common.vendor_runtime import DriverBundle
+        device = _FakePantherDevice()
+        bundle = DriverBundle(plugins.build_plugins(
+            {"plugins": {"teleop_control": {"enabled": True}}}, "test", device))
+        self.addCleanup(bundle.stop_all)
+        tools = {t["name"]: t for t in bundle.get_all_tools()}
+        self.assertEqual(set(tools), {"teleop_control", "panther_teaching"})
+        self.assertIs(bundle.plugins[1].control, bundle.plugins[0])
+        spec = tools["panther_teaching"]["inputSchema"]["x-workbench"]
+        self.assertEqual(spec["kind"], "skill-authoring")
+        ui = bundle.dispatch("panther_teaching", {"action": "ui"})
+        self.assertEqual(ui["protocol"], spec["protocol"])
+        self.assertIn("试运行", ui["html"])
+        self.assertFalse(bundle.dispatch("panther_teaching", {"action": "check"})["ready"])
+        self.assertEqual(device.prepared_live, [])
+
+    def test_teaching_trial_and_saved_skill_after_restart(self):
+        from panther_teaching import PantherTeaching
+        card, device, draft = self.teaching_clip()
+        writes = len(device.arm_cmds)
+        inspection = card.dispatch("inspect", draft)
+        self.assertEqual(len(inspection["recording"]["preview"][0]["joints"]), 16)
+        self.assertEqual(inspection["recording"]["preview"][0]["grippers"]["left"], .25)
+        save = dict(draft, name="递水", conditions="水瓶在原位", effect_confirmed=True)
+        with self.assertRaisesRegex(ValueError, "successful_trial_required"):
+            card.dispatch("save", save)
+        token = card.dispatch("trial", draft)["preview_id"]
+        args = dict(draft, preview_id=token, execute=True, take_control=True, workspace_clear=True)
+        with self.assertRaisesRegex(ValueError, "user_confirmation_required"):
+            card.dispatch("trial", dict(args, workspace_clear=1))
+        self.assertEqual(len(device.arm_cmds), writes)
+        trial = card.dispatch("trial", args)
+        self.assertEqual(self.await_replay(card.control, trial["action_id"])["status"], "completed")
+        with self.assertRaisesRegex(ValueError, "teaching_preview_expired"):
+            card.dispatch("trial", args)
+        with self.assertRaisesRegex(ValueError, "user_effect_confirmation_required"):
+            card.dispatch("save", dict(save, effect_confirmed=False))
+        saved = card.dispatch("save", save)
+        self.assertEqual(saved["skill"]["requiredTools"], ["panther_teaching"])
+        replay, robot = self.make_plugin()
+        restarted = PantherTeaching(replay)
+        asset = {"asset_id": saved["asset_id"]}
+        preview = restarted.dispatch("preview", asset)
+        self.assertTrue(preview["confirmation_required"])
+        self.assertEqual(robot.arm_cmds, [])
+        run = dict(preview["execution_arguments"], workspace_clear=True, take_control=True)
+        result = restarted.dispatch("run", run)
+        self.assertEqual(self.await_replay(replay, result["action_id"])["status"], "completed")
+        self.assertEqual(restarted.dispatch("info", {})["last_run"]["status"], "completed")
+        self.assertTrue(robot.arm_cmds)
+        self.assertFalse(robot.teleop_active)
+
+    def test_teaching_preview_rejects_stop_expiry_and_clip_substitution(self):
+        card, device, draft = self.teaching_clip()
+        writes = len(device.arm_cmds)
+        args = dict(draft, execute=True, take_control=True, workspace_clear=True)
+        args["preview_id"] = card.dispatch("trial", draft)["preview_id"]
+        card.dispatch("stop", {})
+        with self.assertRaisesRegex(ValueError, "teaching_preview_expired"):
+            card.dispatch("trial", args)
+        args["preview_id"] = card.dispatch("trial", draft)["preview_id"]
+        with mock.patch("panther_teaching.time.monotonic", return_value=time.monotonic()+61):
+            with self.assertRaisesRegex(ValueError, "teaching_preview_expired"):
+                card.dispatch("trial", args)
+        args["preview_id"] = card.dispatch("trial", draft)["preview_id"]
+        load = card.control._load_recording
+        calls = []
+        def swap(name):
+            clip, limits = load(name)
+            calls.append(name)
+            if len(calls) == 2:
+                clip["sha256"] = "changed"
+            return clip, limits
+        with mock.patch.object(card.control, "_load_recording", side_effect=swap):
+            with self.assertRaisesRegex(ValueError, "recording_changed_record_again"):
+                card.dispatch("trial", args)
+        self.assertEqual(len(device.arm_cmds), writes)
+
+    def test_teaching_finish_requires_recalibration_and_preserves_input_bridge(self):
+        card, device, draft = self.teaching_clip()
+        control = card.control
+        before = len(device.arm_cmds)
+        self.assertTrue(control.info()["binding"])
+        self.assertFalse(control.info()["mapped"])
+        self.send(control, left_grip=1, right_grip=1)
+        self.assertEqual(len(device.arm_cmds), before)
+        token = card.dispatch("trial", draft)["preview_id"]
+        control.dispatch("config", {"position_scale": 0.5})
+        with self.assertRaisesRegex(ValueError, "teaching_preview_expired"):
+            card.dispatch("trial", dict(draft, preview_id=token, execute=True,
+                                        workspace_clear=True, take_control=True))
+        self.assertEqual(len(device.arm_cmds), before)
+
+    def test_teaching_can_use_existing_recording_without_starting_pico(self):
+        from panther_teaching import PantherTeaching
+        plugin, _ = self.make_plugin()
+        self.record(plugin)
+        filename = self.finish(plugin)
+        plugin.stop()
+        shadow, device = self.make_plugin(mode="shadow")
+        card = PantherTeaching(shadow)
+        draft = card.dispatch("new", {"filename": filename})
+        args = {"draft_id": draft["id"]}
+        self.assertFalse(card.dispatch("inspect", args)["start"]["can_trial"])
+        with self.assertRaisesRegex(ValueError, "live_mode_required_for_replay"):
+            card.dispatch("trial", args)
+        self.assertEqual(device.arm_cmds, [])
+
     def test_canvas_fields_follow_g1_trajectory_actions(self):
         plugin, _ = self.make_plugin(mode="shadow")
         tool = plugin.get_tool()
