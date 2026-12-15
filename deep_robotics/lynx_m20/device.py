@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import math
 import threading
 import time
 
@@ -13,6 +14,36 @@ from common.vendor_runtime import action_schema, jsonable, tool
 
 GAITS = {"basic": 0x1001, "standard_stairs": 0x1003, "agile_flat": 0x3002, "agile_stairs": 0x3003}
 MOTION_STATES = {"idle": 0, "stand": 1, "soft_estop": 2, "damping": 3, "lie": 4, "rl_control": 17}
+
+
+def _joint_readout(value):
+    data = value.get("data") if isinstance(value, dict) else None
+    received = data.get("joints_data") if isinstance(data, dict) else None
+    joints = received if isinstance(received, list) else []
+    invalid_slots = []
+    sanitized = []
+    for slot, joint in enumerate(joints):
+        if not isinstance(joint, dict):
+            invalid_slots.append(slot)
+            sanitized.append(None)
+            continue
+        cleaned = {
+            key: None if isinstance(field, float) and not math.isfinite(field) else field
+            for key, field in joint.items()
+        }
+        if type(cleaned.get("position")) not in (int, float):
+            invalid_slots.append(slot)
+        sanitized.append(cleaned)
+    result = dict(value) if isinstance(value, dict) else {}
+    if isinstance(received, list):
+        result["data"] = {**data, "joints_data": sanitized}
+    result["joint_readout"] = {
+        "state": "complete" if len(joints) == 16 and not invalid_slots else "incomplete",
+        "received_count": len(joints),
+        "expected_count": 16,
+        "invalid_position_slots": invalid_slots,
+    }
+    return result
 
 
 class M20Nodes:
@@ -96,6 +127,8 @@ class M20Nodes:
                 value = {"received": True, "frame_id": getattr(header, "frame_id", ""), "timestamp": time.time()}
             else:
                 value = jsonable(msg)
+                if key == "joints":
+                    value = _joint_readout(value)
             if as_json:
                 if string_type is None:
                     raise RuntimeError("JSON state streams require std_msgs/msg/String")
