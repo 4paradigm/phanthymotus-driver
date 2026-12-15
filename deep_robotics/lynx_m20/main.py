@@ -39,10 +39,16 @@ def configure_robot_dds(config, directory):
 
 def main():
     config = load_config(__file__)
+    isolated = os.getenv("M20_CORE_FASTDDS_PROFILE")
     with TemporaryDirectory(prefix="lynx-m20-") as scratch:
-        if os.getenv("M20_CORE_FASTDDS_PROFILE") or resolve_model_variant(config) == "pro":
+        if isolated or resolve_model_variant(config) == "pro":
             configure_robot_dds(config, Path(scratch))
-        run_driver(__file__, "deep-robotics-lynx-m20-driver", "deep-robotics-lynx-m20-device-bundle", build_plugins)
+        if isolated:
+            ros = config.setdefault("ros", {})
+            ros["bridge_domain_id"] = ros.get("core_domain_id", 42)
+            ros["core_domain_id"] = None  # Only the child owns a Core context.
+        run_driver(__file__, "deep-robotics-lynx-m20-driver", "deep-robotics-lynx-m20-device-bundle",
+                   build_plugins, config=config)
 
 
 if __name__ == "__main__":

@@ -379,6 +379,47 @@ class LynxM20ContractTests(unittest.TestCase):
 
 
 class LynxM20LidarDeploymentTests(unittest.TestCase):
+    def setUp(self):
+        self.nodes = object.__new__(m20.M20Nodes)
+        self.nodes.lock = threading.Lock()
+        self.nodes.values, self.nodes._received_at = {}, {}
+        self.nodes.robot = Mock()
+        self.nodes.native = protocol.BasicServerClient({})
+        self.nodes.streams = {"lidar": {"topic": "/core/lidar", "robot_topic": "/LIDAR/POINTS"}}
+
+    def test_replayed_cloud_goes_stale_and_reset_needs_progress(self):
+        publisher = Mock()
+        receive = self.nodes._lidar_callback("lidar", publisher, SimpleNamespace)
+        cloud = self.cloud([(1, 2, 3, 0)])
+        with patch.object(time, "monotonic") as now:
+            for at, sec in ((0, 100), (1, 100), (3, 100), (6, 100), (7, 0), (9, 90)):
+                now.return_value, cloud.header.stamp.sec = at, sec
+                receive(cloud)
+            publisher.publish.assert_called_once()
+            self.assertEqual("stale", self.nodes.lidar_status("lidar")["state"])
+            cloud.header.stamp.nanosec = 100_000_000
+            receive(cloud)
+            self.assertEqual(2, publisher.publish.call_count)
+            self.assertEqual("fresh", self.nodes.lidar_status("lidar")["state"])
+            now.return_value = 10
+            cloud.header.stamp.sec += 1
+            cloud.data = b""
+            receive(cloud)
+            status = self.nodes.lidar_status("lidar")
+            self.assertEqual(("invalid", 1.0), (status["state"], status["age_s"]))
+
+    def test_motion_json_keeps_payload_and_normalizes_nonfinite_values(self):
+        pub = Mock()
+        self.nodes._last_motion_state = self.nodes._last_gait = None
+        receive = self.nodes._callback("motion_info", pub, as_json=True, string_type=SimpleNamespace)
+        for load in (0.0, 6.25):
+            receive({"data": {"payload": load, "vel_x": float("nan")}})
+            wire = json.loads(pub.publish.call_args.args[0].data)
+            self.assertEqual({"payload": load, "vel_x": None}, wire["data"])
+            cached = self.nodes.snapshot()["motion_info"]["data"]
+            self.assertIsNone(cached["vel_x"])
+            self.assertEqual(load or None, cached.get("payload"))
+
     def test_compose_model_selection(self):
         import yaml
         config = yaml.safe_load((DRIVER / "config.yaml").read_text(encoding="utf-8"))
@@ -465,7 +506,9 @@ class LynxM20LidarDeploymentTests(unittest.TestCase):
         Path(core).write_text("<dds/>")
         config = {"basic_server": {"host": "10.21.33.103"}}
 
-        def check_profiles(*_):
+        def check_profiles(*_, config):
+            self.assertIsNone(config["ros"]["core_domain_id"])
+            self.assertEqual(42, config["ros"]["bridge_domain_id"])
             robot = os.environ["FASTRTPS_DEFAULT_PROFILES_FILE"]
             xml = ET.parse(robot)
             for tag in ("interfaceWhiteList", "defaultUnicastLocatorList", "metatrafficUnicastLocatorList"):
@@ -488,13 +531,43 @@ class LynxM20LidarDeploymentTests(unittest.TestCase):
         for setting in ({}, {"M20_MODEL_VARIANT": "pro"}, {"M20_MODEL_VARIANT_DEFAULT": "pro"}):
             env = {"M20_CORE_FASTDDS_PROFILE": core, **setting}
             with (patch.dict(os.environ, env, clear=True), patch.object(entry.socket, "socket") as factory,
-                  patch.object(entry, "load_config", return_value=config),
+                  patch.object(entry, "load_config", return_value=config.copy()),
                   patch.object(entry, "run_driver", side_effect=check_profiles) as run):
                 sock = factory.return_value.__enter__.return_value
                 sock.getsockname.return_value = ("10.21.33.212", 0)
                 entry.main()
                 run.assert_called_once()
                 sock.connect.assert_called_once_with(("10.21.33.103", 30001))
+
+    def test_dds_failure_is_local_and_clears_after_success(self):
+        bridge = load("m20_bridge", DRIVER / "domain_bridge.py")
+        front, rear, stop, node = Mock(), Mock(), Mock(), Mock()
+        front.publish.side_effect = [RuntimeError(), None]
+        node.create_publisher.side_effect = [front, rear]
+        lanes = [(Mock(), str, name, 1, SimpleNamespace(value=False)) for name in ("front", "rear")]
+        stop.wait.side_effect = [False, False, True]
+        errors = []
+        rear.publish.side_effect = lambda _: errors.append(bool(lanes[0][-1].value))
+        modules = {"rclpy": Mock(), "rclpy.node": Mock(Node=Mock(return_value=node))}
+        with patch.dict(sys.modules, modules), patch("common.logsafe.install"), patch.dict(os.environ):
+            bridge._publish_core("core.xml", 42, lanes, stop, Mock())
+        self.assertEqual([True, False], errors)
+
+    def test_dead_dds_worker_marks_stream_and_requests_restart_once(self):
+        bridge = load("m20_bridge", DRIVER / "domain_bridge.py")
+        with patch.object(bridge.multiprocessing, "get_context") as context:
+            core = self.nodes.bridge = bridge.CoreBridge(__file__, 42)
+            publisher = core.create_publisher(str, "/core/lidar", 1)
+        core.worker.exitcode = 1
+        publisher.publish("lost")
+        context.return_value.Queue.return_value.put_nowait.assert_not_called()
+        self.assertEqual("publish_error", self.nodes.lidar_status("lidar")["state"])
+        self.assertEqual({"/core/lidar": "worker_exited"}, self.nodes.snapshot()["publish_errors"])
+        with patch.object(bridge.signal, "raise_signal") as signal:
+            core.check_worker()
+            core.check_worker()
+            signal.assert_called_once_with(bridge.signal.SIGTERM)
+        core.ready.clear.assert_called_once()
 
     def test_robot_dds_rejects_unassigned_address(self):
         entry = load("m20_entry", DRIVER / "main.py")
