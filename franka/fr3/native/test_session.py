@@ -3,6 +3,17 @@
 Run with python3 -m unittest discover -s franka/fr3/native -p 'test_session.py'.
 The separate joint_motion executable checks trajectory math at high resolution.
 """
+
+# =============================================================================
+# 文件：franka/fr3/native/test_session.py
+# 作用：用假 SDK 跑真实的 read_state.cpp 进程（不接机器人），验证状态发布、实时内核策略、
+#       运动拒绝与执行。新版新增 test_state_publishes_external_wrench_read_only：
+#       断言 O_F_ext_hat_K / tau_ext_hat_filtered 被发布、capabilities 含 external_wrench，
+#       且"只读字段不影响运动成功"。
+# 主要定义：class Robot（假 SDK）、NativeSessionTest（各用例）
+# 上游：python3 -m unittest；下游：native/read_state.cpp、native/test_support.py。
+# =============================================================================
+
 import json
 import os
 import subprocess
@@ -26,6 +37,8 @@ enum class RealtimeConfig { kIgnore, kEnforce };
 enum class ControllerMode { kJointImpedance };
 struct RobotState {
   std::array<double,7> q{0,-0.5,0,-1.5,0,1.5,0}, q_d=q, dq{}, tau_J{};
+  std::array<double,6> O_F_ext_hat_K{1,2,3,4,5,6};
+  std::array<double,7> tau_ext_hat_filtered{7,8,9,10,11,12,13};
   RobotMode robot_mode=RobotMode::kIdle;
   std::array<double,16> O_T_EE{1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1}, F_T_EE=O_T_EE;
   bool current_errors=false;
@@ -120,6 +133,16 @@ class NativeSessionTest(NativeProcessCase):
     def terminal(self, item):
         return self.wait_for(item, lambda r: r.get("event") == "motion" and
                              r["status"] in ("succeeded", "failed", "cancelled", "rejected"))
+
+    def test_state_publishes_external_wrench_read_only(self):
+        item = self.start()
+        state = self.wait_for(item, lambda r: r.get("type") == "state")
+        self.assertEqual(state["O_F_ext_hat_K"], [1, 2, 3, 4, 5, 6])
+        self.assertEqual(state["tau_ext_hat_filtered"], [7, 8, 9, 10, 11, 12, 13])
+        self.assertIn("external_wrench", state["capabilities"])
+        # The new fields are telemetry only: a motion still succeeds unchanged.
+        self.move(item)
+        self.assertEqual(self.terminal(item)["status"], "succeeded")
 
     def test_non_rt_kernel_with_fifo_refuses_motion_but_keeps_state(self):
         item = self.start(realtime=False, FR3_FAKE_EXPECT_CONFIG="ignore")

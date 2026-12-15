@@ -1,4 +1,13 @@
 """Detect and supervise the connected PNP masters."""
+
+# =============================================================================
+# 文件：franka/fr3/deploy/pnp-remote/run_right.py
+# 作用：检测并监管已连接的 PNP master：拉起厂商臂脚本、可选回放一段录制轨迹、按阶段释放。
+# 主要定义：check / check_bind / launch / stop_workers / playback_group_stage /
+#           launch_playback / run_playback_arm / run_arm(side)
+# 上游：systemd 服务（pnp-fr3-right-teleop.service）；下游：run_vendor.py、playback.py、arm_config.py。
+# =============================================================================
+
 import errno
 import json
 import os

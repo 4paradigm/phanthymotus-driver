@@ -1,4 +1,23 @@
 """FR3 kinematics and sampled arm clearance in the captured SDK EE frame."""
+
+# =============================================================================
+# 文件：franka/fr3/pick_place/kinematics.py
+# 作用：轻量正运动学与自碰撞距离采样（用仓库内 fr3.urdf，不依赖 ROS），
+#       供轨迹抽样校验使用；同一份代码会被复制到控制器 worker 里执行。
+#
+# 主要定义：
+#   segment_distances(a, b, c, d) -> np.ndarray   两组线段之间的最近距离（胶囊碰撞用）
+#   Kinematics(q, actual, *, urdf=None, limits=None)
+#       frames(q) -> list                         各连杆位姿
+#       geometry(samples) -> (chains, starts, ends)  批量几何
+#       sample_clearances(starts, ends) -> np.ndarray 批量最小间隙
+#       pose(q) -> 4x4                            末端位姿
+#       clearance(q) / table_clearance(q, table, normal)   单点间隙
+#
+# 上游调用本文件的：remote_execution.py（validate_path）、spline_worker.py（worker 内构造）。
+# 本文件调用的：urdf 文件、arm_collision.py（胶囊数据）。
+# =============================================================================
+
 import itertools
 from pathlib import Path
 import xml.etree.ElementTree as ET

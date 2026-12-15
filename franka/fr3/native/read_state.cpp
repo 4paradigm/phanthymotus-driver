@@ -1,3 +1,27 @@
+// ============================================================================
+// 文件：franka/fr3/native/read_state.cpp
+// 作用：libfranka 侧的常驻进程 /usr/local/bin/franka-state-reader <robot_ip>。
+//       1 kHz 控制回路 + 30 Hz 状态发布；从 stdin 读 MOVE/PATH/TIMED/STOP/QUIT，
+//       向 stdout 写 state / motion / stop 事件（一行一个 JSON）。
+//       【本次改动】只新增只读字段 O_F_ext_hat_K、tau_ext_hat_filtered 与 capabilities 里的
+//       external_wrench；控制律、限速、STOP 语义均未改动。
+//
+// 主要结构：
+//   struct Sample                          一帧采样（q/q_d/dq/tau + 新版外力/外力矩 + O_T_EE/F_T_EE）
+//   class Samples                         采样队列（30 Hz 节流）
+//   class Session
+//       sample(state)                      节流入队（新版多拷两个字段）
+//       control loop                       按 TimedTrajectory/PathTrajectory 输出关节位置（kJointImpedance）
+//       output_loop()                      打印 state JSON 与事件
+//       accept(line)                       解析命令：STOP 置 cancelled_，其他入队
+//       input_loop()                       stdin 读取 + 停止/超时看门狗
+//   main(argc, argv)                       连接机器人、起线程、按退出码收尾
+//
+// 输入：stdin 命令行；输出：stdout JSON（state/motion/stop）。
+// 上游（Python 侧）：franka/fr3/hardware.py:RobotSession（Popen 本进程、写命令、读 JSON）。
+// 本文件依赖：native/joint_motion.h（命令解析、轨迹类型）、libfranka。
+// ============================================================================
+
 #include <franka/rate_limiting.h>
 // One connection per robot: idle state reads and joint control never overlap.
 // stdin: MOVE id speed_rad_s tolerance_rad timeout_s q1..q7 | STOP id | QUIT
@@ -136,6 +160,10 @@ class RobotLock {
 
 struct Sample {
   fr3::Joints q{}, q_d{}, dq{}, tau{};
+  // Read-only estimates from the robot's internal force library. They are
+  // published for contact/support detection; the control loop never uses them.
+  std::array<double, 6> O_F_ext_hat_K{};
+  std::array<double, 7> tau_ext_hat_filtered{};
   int mode = 0;
   Clock::time_point captured{};
   std::array<double, 16> O_T_EE{};
@@ -199,7 +227,9 @@ class Session {
   void sample(const franka::RobotState& state) {
     const auto now = Clock::now();
     if (now < next_sample_) return;
-    samples_.push({state.q, state.q_d, state.dq, state.tau_J, static_cast<int>(state.robot_mode), now, state.O_T_EE, state.F_T_EE});
+    samples_.push({state.q, state.q_d, state.dq, state.tau_J,
+                   state.O_F_ext_hat_K, state.tau_ext_hat_filtered,
+                   static_cast<int>(state.robot_mode), now, state.O_T_EE, state.F_T_EE});
     next_sample_ = now + std::chrono::microseconds(33333);
   }
 
@@ -231,6 +261,10 @@ class Session {
           write_array(std::cout, "dq", current.dq); std::cout << ',';
           write_array(std::cout, "tau_J", current.tau);
           std::cout << ',';
+          write_array(std::cout, "O_F_ext_hat_K", current.O_F_ext_hat_K);
+          std::cout << ',';
+          write_array(std::cout, "tau_ext_hat_filtered", current.tau_ext_hat_filtered);
+          std::cout << ',';
           write_array(std::cout, "O_T_EE", current.O_T_EE);
           std::cout << ',';
           write_array(std::cout, "F_T_EE", current.F_T_EE);
@@ -240,7 +274,7 @@ class Session {
           std::cout << ",\"captured_ns\":" << ns(current.captured)
                     << ",\"published_ns\":" << ns(Clock::now())
                     << ",\"robot_mode\":" << current.mode
-                    << ",\"capabilities\":[\"joint_position\"],";
+                    << ",\"capabilities\":[\"joint_position\",\"external_wrench\"],";
           write_realtime(std::cout, rt_);
           std::cout << "}\n";
         }

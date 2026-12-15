@@ -1,4 +1,35 @@
 """FR3 wrist observation and RealMan-compatible pick-and-place actions."""
+
+# =============================================================================
+# 文件：franka/fr3/pick_place/__init__.py
+# 作用：视觉抓放卡片（vision_pick_and_drop）的对外门面与主编排。它把"观察 -> 规划 -> 抓取 ->
+#       搬运 -> 守护放置 -> 松爪 -> 回位"串成一次后台任务，并通过 ACP 回传结果。
+#       本文件只做流程编排，几何/规划/执行分别落在同目录其它模块。
+#
+# 主要定义：
+#   joint_target(value) -> list[float]     解析并校验观察位 7 个关节角（度）
+#   pose_vector(matrix) -> list[float]     4x4 位姿 -> [x,y,z,rx,ry,rz]
+#   PickPlacePlugin
+#       __init__(config, manager, camera, ros2, callback=None, ...)   读配置、建默认参数与 planners
+#       apply_arm_mapping(addresses)        左右臂 IP 热更新（忙时拒绝、持物时拒绝）
+#       get_tools() -> list[dict]           卡片描述 + configSchema（新版含全部 place_* 字段）
+#       dispatch(action, args) -> dict      info/config/start/stop/cancel/observe/grab_to/grab_by 分发
+#       state(active, *, settling=False, sample=None) -> dict   校验"可安全运动"的新鲜状态
+#       controller(active)                  上下文管理器：独占 MoveIt 规划实例 + 本机 native 会话
+#       observe_on_controller(active, arm, hand) -> dict        回观察位并抓一帧
+#       acquire_hand(active) -> session     取手爪（必要时先 homing）
+#       initialize_hand(active, hand, *, force=False)           手爪 homing 并确认已松开
+#       run_observation(active) -> (status, result)             同步观察（observe 动作）
+#       capture(active) -> dict             稳定后取一帧 RGB-D/VOP 并存为 self.observation
+#       complete(active, status, result)    写 last_result 并触发 ACP 回调（重试 3 次）
+#       run_transfer(active)                抓放主流程（新版：称重 + 守护下降 + 慢开爪 + 脱手确认）
+#
+# 上游调用本文件的：device.py:build_plugins（构造卡片）、common/vendor_runtime.py（MCP 分发）。
+# 本文件调用的：execution.py、contact.py、inputs.py、alignment.py、scene.py、planning.py、
+#               transfer.py、remote_execution.py、controller_session.py、hand_collision.py、
+#               hardware.py（经 session）、gripper.py（经 manager）、device.py（ACP 回调）。
+# =============================================================================
+
 import copy
 import logging
 from contextlib import contextmanager
@@ -10,7 +41,9 @@ from uuid import uuid4
 import numpy as np
 from common.vendor_runtime import action_schema, tool
 from hardware import JOINT_LOWER, JOINT_UPPER, JOINT_MARGIN
-from .execution import OBSERVATION_TOLERANCE_DEG, SPEED_CONFIG, PickExecution
+from .execution import (OBSERVATION_TOLERANCE_DEG, SPEED_CONFIG, PLACE_CONFIG,
+                        PLACE_LIFT_MM, PLACE_SEARCH_STEP_MM, PickExecution, place_parameters)
+from .contact import PlacementDetector
 from .inputs import ObservationInputs, resolve_topics
 from franka.fr3.arm_ips import mapping
 
@@ -65,7 +98,10 @@ class PickPlacePlugin:
                            x_compensation_mm=0, y_compensation_mm=0, z_compensation_mm=0,
                            observe_after_transfer=profile.get('observe_after_transfer', False),
                            force_n=profile.get('force_n'),
-                           **{key: spec[2] for key, spec in SPEED_CONFIG.items()})
+                           **{key: spec[2] for key, spec in SPEED_CONFIG.items()},
+                           **{key: profile.get(key, spec[2]) for key, spec in PLACE_CONFIG.items()},
+                           place_shadow=profile.get('place_shadow', True),
+                           on_no_contact=profile.get('on_no_contact', 'error'))
         self.arm_configs = {self.arm: dict(self.config)}
         if callback is None:
             from device import JointControlPlugin
@@ -156,7 +192,21 @@ class PickPlacePlugin:
             'force_n': {'type': 'number', 'minimum': 30, 'maximum': 70, 'scope': 'instance',
                 'description': 'Set the grasp force in newtons before running a transfer.'},
             'observe_after_transfer': {'type': 'boolean', 'default': False, 'scope': 'instance',
-                'description': 'Capture a fresh observation after returning to the observation pose.'}}}
+                'description': 'Capture a fresh observation after returning to the observation pose.'},
+            **{name: {'type': 'number', 'minimum': low,
+                      **({'maximum': high} if math.isfinite(high) else {}),
+                      'default': default, 'title': title, 'scope': 'instance'}
+               for name, (low, high, default, title) in PLACE_CONFIG.items()},
+            'place_debounce': {'type': 'integer', 'minimum': 1, 'maximum': 20, 'default': 4,
+                'title': 'Consecutive detector samples', 'scope': 'instance'},
+            'place_force_sign': {'type': 'number', 'enum': [-1, 1], 'default': 1,
+                'title': 'Sign of external force along table normal', 'scope': 'instance'},
+            'place_shadow': {'type': 'boolean', 'default': True, 'scope': 'instance',
+                'title': 'Shadow mode',
+                'description': 'Log support detection but descend to the planned point without stopping.'},
+            'on_no_contact': {'type': 'string', 'enum': ['error', 'open'], 'default': 'error',
+                'scope': 'instance', 'title': 'No-contact fallback',
+                'description': 'error: hold the object and report; open: release at the search bottom.'}}}
         return [definition]
 
     def start(self):
@@ -225,7 +275,10 @@ class PickPlacePlugin:
                                     x_compensation_mm=0, y_compensation_mm=0, z_compensation_mm=0,
                                     observe_after_transfer=profile.get('observe_after_transfer', False),
                                     force_n=profile.get('force_n', self.config['force_n']),
-                                    **{key: self.config[key] for key in SPEED_CONFIG})
+                                    **{key: self.config[key] for key in SPEED_CONFIG},
+                                    **{key: profile.get(key, self.config[key]) for key in PLACE_CONFIG},
+                                    place_shadow=profile.get('place_shadow', self.config['place_shadow']),
+                                    on_no_contact=profile.get('on_no_contact', self.config['on_no_contact']))
                     saved = self.arm_configs.get(arm, defaults)
                     cfg = {**saved, **updates}
                     joint_target(cfg['observation_joints_deg'])
@@ -235,11 +288,19 @@ class PickPlacePlugin:
                         raise ValueError('Selected arm hand-eye identity does not match its robot and camera')
                     if type(cfg['observe_after_transfer']) is not bool:
                         raise ValueError('observe_after_transfer must be a boolean')
-                    for name, low, high in (('force_n', 30, 70), *((name, spec[0], spec[1]) for name, spec in SPEED_CONFIG.items()), *((f'{axis}_compensation_mm', -50, 50) for axis in 'xyz')):
+                    for name, low, high in (('force_n', 30, 70), *((name, spec[0], spec[1]) for name, spec in SPEED_CONFIG.items()), *((name, spec[0], spec[1]) for name, spec in PLACE_CONFIG.items()), *((f'{axis}_compensation_mm', -50, 50) for axis in 'xyz')):
                         value = cfg[name]
                         if name == 'force_n' and value is None: continue
                         if type(value) not in (int, float) or not math.isfinite(value) or not low <= value <= high:
                             raise ValueError(f'{name} must be configured in [{low}, {high}]')
+                        if name == 'place_debounce' and type(value) is not int:
+                            raise ValueError('place_debounce must be an integer')
+                        if name == 'place_force_sign' and value not in (-1, 1):
+                            raise ValueError('place_force_sign must be +1 or -1')
+                    if type(cfg['place_shadow']) is not bool:
+                        raise ValueError('place_shadow must be a boolean')
+                    if cfg['on_no_contact'] not in ('error', 'open'):
+                        raise ValueError('on_no_contact must be error or open')
                 except (ValueError, OverflowError) as exc:
                     return dict(ok=False,code='INVALID_CONFIG',message=str(exc))
                 if cfg != self.config:
@@ -266,7 +327,8 @@ class PickPlacePlugin:
                     topics = [topic for topic in topics if not (
                         isinstance(topic, str) and topic.endswith('/arm_ip_sync'))]
                 camera_topics = resolve_topics(dict(input_topics=topics))
-                config_fields = ('arm', *SPEED_CONFIG, 'force_n', 'observe_after_transfer')
+                config_fields = ('arm', *SPEED_CONFIG, *PLACE_CONFIG, 'force_n',
+                                 'observe_after_transfer', 'place_shadow', 'on_no_contact')
                 updates = {key: args[key] for key in config_fields if key in args}
                 if updates:
                     configured = self.dispatch('config', updates)
@@ -306,6 +368,7 @@ class PickPlacePlugin:
                 from .transfer import parameters as transfer_parameters
                 try:
                     options = parameters(self.config)
+                    options.update(place_parameters(self.config))
                     transfer = transfer_parameters(action,args)
                 except (ValueError, OverflowError) as exc:
                     return dict(state='error',message=str(exc))
@@ -577,8 +640,8 @@ class PickPlacePlugin:
 
     def run_transfer(self, active):
         from .alignment import decode_depth
-        from .remote_execution import GraspMiss, RemoteExecution
-        from .hand_collision import TableClearanceError
+        from .remote_execution import GraspMiss, RemoteExecution, SafetyStop
+        from .hand_collision import TableClearanceError, table_clearance
         from .planning import grasp_targets
         from .scene import estimate
         from .transfer import destination, moveit_targets
@@ -619,6 +682,7 @@ class PickPlacePlugin:
                 validation_ready = time.monotonic()
                 if executor.fresh(hand)['is_grasped']:
                     raise RuntimeError('Hand already reports a held object')
+                executor.measure_empty_weight()
                 opening = min(executor.fresh(hand)['max_width'], .08)
                 errors = []
                 deadline = time.monotonic() + 120
@@ -642,7 +706,8 @@ class PickPlacePlugin:
                     try:
                         if not 0 < pick['grasp_width_mm'] / 1000 < opening:
                             raise ValueError('Target does not fit the calibrated opening')
-                        targets = moveit_targets(photo, pick, scene, profile['handeye'], active['transfer'], delta=delta)
+                        targets = moveit_targets(photo, pick, scene, profile['handeye'], active['transfer'],
+                                                 delta=delta, pre_mm=active['options']['place_pre_mm'])
                         descents = []
                         for retreat_mm in range(6):
                             executor.check()
@@ -651,7 +716,8 @@ class PickPlacePlugin:
                                 if retreat_mm:
                                     candidate = grasp_targets(photo, scene, profile, extra_retreat_mm=retreat_mm,
                                                               only_yaw=pick['yaw_deg'])[0]
-                                    goals = moveit_targets(photo, candidate, scene, profile['handeye'], active['transfer'], delta=delta)
+                                    goals = moveit_targets(photo, candidate, scene, profile['handeye'], active['transfer'],
+                                                           delta=delta, pre_mm=active['options']['place_pre_mm'])
                                 width = candidate['grasp_width_mm'] / 1000
                                 if not 0 < width < opening:
                                     raise ValueError('Target does not fit the calibrated opening')
@@ -698,23 +764,36 @@ class PickPlacePlugin:
                         continue
                     try:
                         lift = executor.prepare('lift', [goals['lift']], cartesian=True)
-                        carry = executor.prepare('move_to_place', goals['carry'][:-1], cartesian=True)
                         land = goals['carry'][-1]
                         normal = np.asarray(scene['table_normal_base'])
+                        pre_place = goals.get('pre_place')
+                        if pre_place is None:
+                            pre_place = land.copy()
+                            pre_place[:3, 3] += normal * (active['options']['place_pre_mm'] / 1000.)
+                        carry = executor.prepare('move_to_place',
+                                                 [*goals['carry'][:-1], pre_place], cartesian=True)
                         carry_end = list(executor.q)
-                        for place_retreat_mm in range(6):
-                            executor.q = list(carry_end)
+                        shadow = active['options']['place_shadow']
+                        # 放置段不再用桌面余量裁剪搜索深度：place_search_mm 就是预算，
+                        # 从预放置高度按固定步长一段段往下走，任何一段检测到支撑就停。
+                        # 最后的兜底是 Franka reflex（robot_mode=4 → SafetyStop）。
+                        search_mm = 0. if shadow else float(active['options']['place_search_mm'])
+                        start_depth_mm = float(
+                            (np.asarray(pre_place[:3, 3]) - np.asarray(land[:3, 3])) @ normal * 1000.)
+                        place_descents = []
+                        depth_mm = start_depth_mm
+                        executor.q = list(carry_end)
+                        while depth_mm > -search_mm + 1e-9:
+                            depth_mm = max(depth_mm - PLACE_SEARCH_STEP_MM, -search_mm)
                             landing = land.copy()
-                            landing[:3, 3] += normal * (place_retreat_mm / 1000)
-                            try:
-                                executor.check_descent_target(landing, 'place_descend')
-                                place_descent = executor.prepare('place_descend', [landing], cartesian=True)
-                                break
-                            except TableClearanceError:
-                                if place_retreat_mm == 5:
-                                    raise
+                            landing[:3, 3] += normal * (depth_mm / 1000.)
+                            place_descents.append(
+                                executor.prepare('place_descend', [landing], cartesian=True))
+                        # 抬起从预放置位姿起算：place_descend 的链式规划会把 executor.q
+                        # 推到搜索区间底部（land - search_mm），若沿用它规划 place_lift，
+                        # 轨迹起点就在桌面下方，桌面余量检查必然报 clearance。
                         release_lift = goals['place_lift'].copy()
-                        release_lift[:3, 3] += normal * (place_retreat_mm / 1000)
+                        executor.q = list(carry_end)
                         place_lift = executor.prepare('place_lift', [release_lift], cartesian=True)
                         home = executor.prepare('return_to_observation',
                                                 list(map(math.radians, active['target'])), joint=True)
@@ -733,9 +812,18 @@ class PickPlacePlugin:
                     print(f"[fr3 descent retreat] action={active['action_id']} retreat_mm={retreat_mm} "
                           f"minimum_clearance_bound_mm={descent[1]['descent_gap_bound_mm']:.3f}", flush=True)
                 executor.planning_deadline = None
-                if place_retreat_mm:
-                    print(f'[fr3 place retreat] action={active["action_id"]} retreat_mm={place_retreat_mm}',
-                          flush=True)
+                if place_descents:
+                    # 起点几何必须打出来：下探预算是 place_search_mm，不再按桌面余量裁剪，
+                    # 一旦 land 落在桌面下方，这里就是唯一能提前发现"要往桌子里钻"的地方。
+                    from .hand_collision import table_clearance as _gap
+                    _state = executor.fresh(executor.arm)
+                    _ee = np.asarray(_state['O_T_EE']).reshape(4, 4, order='F')
+                    _planes, _ = executor.descent_limits()
+                    _gap_mm = min(_gap(_ee, executor.hand_points, _t, _n) for _t, _n in _planes) * 1000
+                    print(f'[fr3 place search] action={active["action_id"]} '
+                          f'steps={len(place_descents)} step_mm={PLACE_SEARCH_STEP_MM:g} '
+                          f'search_mm={search_mm:g} start_depth_mm={start_depth_mm:.3f} '
+                          f'hand_gap_mm={_gap_mm:.3f} shadow={shadow}', flush=True)
                 active['grasp_retreat_mm'] = retreat_mm
                 executor.open_hand('pick_open')
                 executor.move_remote(approach)
@@ -766,11 +854,64 @@ class PickPlacePlugin:
                 executor.move_remote(lift)
                 if not executor.fresh(hand)['is_grasped']:
                     raise RuntimeError('Grasp feedback lost during lift')
+                weight_n = executor.measure_object_weight(
+                    default_n=active['options']['place_weight_default_n'])
                 executor.move_remote(carry)
-                executor.move_remote(place_descent)
-                executor.open_hand('place_open')
-                active.update(holding_object_possible=False, release_completed=True, transfer_completed=True)
+                detector = PlacementDetector(
+                    weight_n, normal,
+                    alpha=active['options']['place_support_alpha'],
+                    contact_min_n=active['options']['place_contact_min_n'],
+                    debounce=int(active['options']['place_debounce']),
+                    force_sign=active['options']['place_force_sign'],
+                    following_error_deg=active['options']['place_following_error_deg'])
+                outcome = {}
+                for descent_step in place_descents:
+                    outcome = executor.move_remote(descent_step, detector=detector,
+                                                   shadow=shadow) or {}
+                    if outcome.get('contact') or (shadow and outcome.get('shadow_hit')):
+                        break
+                active.update(contact_detected=bool(outcome.get('contact')),
+                              support_ratio=outcome.get('support_ratio'),
+                              contact_force_n=outcome.get('support_n'),
+                              detector_mode=outcome.get('detector_mode'),
+                              shadow_hit=bool(outcome.get('shadow_hit')),
+                              weight_n=weight_n, search_depth_mm=search_mm,
+                              place_shadow=shadow)
+                if shadow:
+                    print(f'[fr3 place shadow] action={active["action_id"]} '
+                          f'shadow_hit={bool(outcome.get("shadow_hit"))} '
+                          f'ratio={active["support_ratio"]} search_mm=0', flush=True)
+                elif not outcome.get('contact'):
+                    if active['options']['on_no_contact'] == 'error':
+                        active['holding_object_possible'] = True
+                        raise RuntimeError(f'No table support detected within {search_mm:.2f} mm; '
+                                           f'the object is still held')
+                    print(f'[fr3 place fallback] action={active["action_id"]} '
+                          f'no support within {search_mm:.2f} mm; opening at search bottom', flush=True)
+                executor.release_baseline()
+                executor.open_hand('place_open', speed_mm_s=active['options']['place_open_speed_mm_s'])
+                # 开爪命令成功返回时宽度已到位且 is_grasped=False，那一刻物体就已离开夹爪；
+                # 力判据只做同位置的事后核对，不再决定是否继续。
+                active.update(holding_object_possible=False, release_completed=True)
+                try:
+                    # 不传 support_n：接触判据现在是"本段 5 mm 内的力跳变"，跳变量不是
+                    # "已转移到桌面的负载"，传进来会把 carried 算成 0，脱手核对就失效了。
+                    active['release_check'] = executor.confirm_release(weight_n)
+                except RuntimeError as exc:
+                    active['release_warning'] = str(exc)
+                    print(f'[fr3 release warn] action={active["action_id"]} {exc}', flush=True)
+                active['transfer_completed'] = True
+                # 抬起目标按"实测姿态 + 固定抬升量"现算：搜索停止点是实测的，
+                # 规划期按预放置位姿算出的 lift 起点已经不成立。
+                executor.q = list(executor.idle()['q'])
+                measured = np.asarray(executor.fresh(executor.arm)['O_T_EE']).reshape(4, 4, order='F')
+                lift_goal = measured.copy()
+                lift_goal[:3, 3] += normal * (PLACE_LIFT_MM / 1000)
+                place_lift = executor.prepare('place_lift', [lift_goal], cartesian=True)
                 executor.move_remote(place_lift)
+                executor.q = list(executor.idle()['q'])
+                home = executor.prepare('return_to_observation',
+                                        list(map(math.radians, active['target'])), joint=True)
                 executor.move_remote(home)
                 active['return_completed'] = True
                 rotation = active['transfer']['rotation_deg']
@@ -779,6 +920,17 @@ class PickPlacePlugin:
                               grasp_retreat_mm=retreat_mm,
                               observation_id=pick['observation_id'], rotation_deg=rotation,
                               rotation_completed=bool(rotation), grasp_checked=True,
+                              contact_detected=bool(active.get('contact_detected')),
+                              support_ratio=active.get('support_ratio'),
+                              support_force_n=active.get('contact_force_n'),
+                              detector_mode=active.get('detector_mode'),
+                              shadow_hit=bool(active.get('shadow_hit')),
+                              weight_n=active.get('weight_n'),
+                              search_depth_mm=active.get('search_depth_mm'),
+                              place_shadow=bool(active.get('place_shadow')),
+                              release_check=active.get('release_check'),
+                              release_warning=active.get('release_warning'),
+                              safety_stop=False,
                               last_completed_stage='return_to_observation', arm_path_commands=executor.arm_commands,
                               feedback_recoveries=active.get('feedback_recoveries', 0),
                               observe_after_transfer=active['config']['observe_after_transfer'],
@@ -789,6 +941,10 @@ class PickPlacePlugin:
                 status = 'completed'
         except Exception as exc:
             status = 'cancelled' if active['cancel'].is_set() else 'error'
+            safety_stop = isinstance(exc, SafetyStop)
+            if safety_stop:
+                active['holding_object_possible'] = True
+                active['recovery_required'] = True
             # A rejected target before session acquisition has not changed the scene.
             # Keep the photograph so the user can correct coordinates without recapturing.
             if status=='error' and active['session'] is None:
@@ -805,7 +961,16 @@ class PickPlacePlugin:
                                              or active.get('recovery_required', False)),
                           release_completed=active.get('release_completed',False),
                           rotation_deg=(active.get('transfer') or {}).get('rotation_deg',0),
-                          rotation_completed=active.get('rotation_completed',False))
+                          rotation_completed=active.get('rotation_completed',False),
+                          contact_detected=bool(active.get('contact_detected')),
+                          support_ratio=active.get('support_ratio'),
+                          support_force_n=active.get('contact_force_n'),
+                          detector_mode=active.get('detector_mode'),
+                          shadow_hit=bool(active.get('shadow_hit')),
+                          weight_n=active.get('weight_n'),
+                          search_depth_mm=active.get('search_depth_mm'),
+                          place_shadow=bool(active.get('place_shadow')),
+                          safety_stop=safety_stop)
             if active.get('transfer_completed') and active['config']['observe_after_transfer']:
                 result['observation'] = dict(ok=False, message=str(exc))
             else:

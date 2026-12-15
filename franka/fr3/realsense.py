@@ -1,4 +1,23 @@
 """Shared RealSense RGB/depth/infrared capture for FR3 ext_camera cards."""
+
+# =============================================================================
+# 文件：franka/fr3/realsense.py
+# 作用：RealSense RGB/深度/红外采集实现。一个 RealSenseSession 对应一台物理相机，
+#       内部起采集线程按 route 把图像编码后发布到 ROS；深度统一编码为 zlib(uint16 毫米)。
+#
+# 主要定义：
+#   find_device_by_serial(rs, context, serial_number) -> device   按序列号定位设备
+#   encode_depth(raw, scale) -> bytes                            深度编码
+#   _capture(...) / _capture_once(...)                           采集线程主体（对齐、节流、发布）
+#   RealSenseSession(namespace, serial_number)
+#       start(instance_id, channel) -> None                      启动某一路
+#       stop(instance_id) -> None                                停止
+#       info(instance_id, channel) -> dict                        状态
+#
+# 上游调用本文件的：camera.py、camera_backend.py。
+# 本文件调用的：camera_contract.py（坐标系/语义）、pyrealsense2 SDK。
+# =============================================================================
+
 from __future__ import annotations
 
 import copy

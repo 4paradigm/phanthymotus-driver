@@ -1,4 +1,12 @@
 """Release only freshly confirmed aligned workers in this service session."""
+
+# =============================================================================
+# 文件：franka/fr3/deploy/pnp-remote/release_follow.py
+# 作用：只释放"本次服务会话内、刚被确认对齐"的 worker，避免误放其他进程占用的资源。
+# 主要定义：release(record=False)
+# 上游：pnp-card-ctl / run_*.py；下游：vendor_alignment.py 的状态文件。
+# =============================================================================
+
 import json
 from pathlib import Path
 import time

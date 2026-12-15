@@ -1,4 +1,28 @@
 """Own one isolated official MoveIt instance for a visual card action."""
+
+# =============================================================================
+# 文件：franka/fr3/pick_place/controller_session.py
+# 作用：与 PNP 控制器上的 MoveIt 实例打交道：每个抓放动作独占一个（随机 ROS 域）MoveIt 进程，
+#       规划完即回收；空闲时保留一个"假硬件"规划实例用于预热。
+#
+# 主要定义：
+#   PlanningCache()                         规划实例缓存
+#       warm(connection, address) -> Future 预热/复用实例
+#       use(ready, cancel, local)           上下文管理器：把实例与本地 native 会话配对
+#       close()                             关闭缓存
+#   ControllerSession(endpoint, username, password, cancel, *, local)
+#       start()                             通过 SSH 起 MoveIt（含 controller spawner）
+#       call(source, payload, timeout)      在远端 worker 里执行一段源码 + payload
+#       plan_joint(joints, start=None)      MoveIt 关节规划
+#       solve_ik(pose, start)               MoveIt IK
+#       plan_cartesian(poses, speed_scale, start)  笛卡尔规划
+#       flange_at(joints) / snapshot() / motion() / wait() / stop_motion()   转发给本地会话
+#
+# 上游调用本文件的：pick_place/__init__.py（controller 上下文）、remote_execution.py（规划与 IK）、
+#                   spline_worker.py（call 执行 worker 脚本）。
+# 本文件调用的：controller_ssh.py（SSH 命令）、controller_plan.py（远端 ROS 脚本）、hardware.py（本地会话）。
+# =============================================================================
+
 from concurrent.futures import Future, wait
 from contextlib import contextmanager
 from copy import copy

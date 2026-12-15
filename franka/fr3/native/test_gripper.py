@@ -2,6 +2,15 @@
 
 python3 -m unittest discover -s franka/fr3/native -p 'test_gripper.py'
 """
+
+# =============================================================================
+# 文件：franka/fr3/native/test_gripper.py
+# 作用：用假 SDK 跑真实的夹爪 native 进程（不接硬件），验证启动/回零/夹取/停止的协议行为。
+# 主要定义：class Gripper（假 SDK）、NativeGripperTest（各用例）
+# 运行：python3 -m unittest discover -s franka/fr3/native -p 'test_gripper.py'
+# 上游：无（测试入口）；下游：native/gripper.cpp（子进程）、native/test_support.py。
+# =============================================================================
+
 import fcntl
 import json
 import os

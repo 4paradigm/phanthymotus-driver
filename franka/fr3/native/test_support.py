@@ -1,4 +1,13 @@
 """Shared hardware-free fixtures for native SDK and Python pipe boundary tests."""
+
+# =============================================================================
+# 文件：franka/fr3/native/test_support.py
+# 作用：native 层无硬件测试的公共夹具：起进程、读写管道、等待事件、断言超时。
+# 主要定义：eventually(predicate, timeout)、NativeProcessCase（setUp/spawn/reap/wait_for/send）、
+#           PipeFactory（构造可控 stdin/stdout 管道）
+# 上游：native/test_session.py、native/test_gripper.py；下游：标准库。
+# =============================================================================
+
 import json
 import queue
 import shutil

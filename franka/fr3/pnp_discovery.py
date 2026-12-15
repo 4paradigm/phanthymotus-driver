@@ -1,4 +1,19 @@
 """Discover a wired PNP host and verify its two USB master identities."""
+
+# =============================================================================
+# 文件：franka/fr3/pnp_discovery.py
+# 作用：发现有线网络里的 PNP 工作站，并核验它名下两台 USB-CAN master 的身份，
+#       从而确认"哪台机器才是可信控制器"（后续 SSH、MoveIt 都依赖它）。
+#
+# 主要定义：
+#   wired_interfaces(networks=None) -> list        枚举有线网卡
+#   arp_hosts(interface, local, mac, networks) -> list    ARP 扫描候选主机
+#   discover(slave_ips, user, password, progress) -> dict  逐个核验并返回控制器信息
+#
+# 上游调用本文件的：arm_ip_sync.py。
+# 本文件调用的：ssh/arp 命令与并发线程池。
+# =============================================================================
+
 from concurrent.futures import ThreadPoolExecutor
 import ipaddress
 import json
