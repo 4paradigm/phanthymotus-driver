@@ -67,8 +67,13 @@ class PiperDeploymentTests(unittest.TestCase):
                 finally:
                     server.shutdown()
                     thread.join()
-        self.assertEqual({t["name"]: t["type"] for t in tools},
-                         {"piper_world_calibration": "actuator", "model": "resource"})
+        self.assertEqual({t["name"]: t["type"] for t in tools}, {
+            "piper_world_calibration": "actuator", "model": "resource", "calibration_pattern": "resource",
+        })
+        pattern = next(t for t in tools if t["name"] == "calibration_pattern")
+        self.assertEqual(pattern["topic_out"], [
+            {"topic": "/piper_dual/piper/world/board", "format": "image/jpeg"},
+        ])
 
     def test_exact_readonly_dds_profile_is_mounted_and_selected(self):
         profile = "/opt/phanthy-motus/dds-local.xml"

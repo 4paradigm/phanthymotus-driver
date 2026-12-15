@@ -135,8 +135,13 @@ def test_automatic_lens_and_arm_sampling():
 def test_public_contract_and_phone_qr(tmp_path):
     card = WorldCard(config(tmp_path), "bench", None)
     bundle = DriverBundle([card])
-    spec, resource = bundle.get_all_tools()
+    spec, resource, pattern = bundle.get_all_tools()
     assert resource["name"] == "model"
+    assert pattern["name"] == "calibration_pattern"
+    assert pattern["type"] == "resource"
+    assert pattern["topic_out"] == [card.board_output]
+    assert bundle.dispatch(pattern["name"], {}) == {"url": geo.BOARD_URL, "topic_out": [card.board_output]}
+    assert card.streams.board_jpeg is None
     assert [out["format"] for out in spec["topic_out"]] == ["sensor/skeleton", "data/json"]
     assert "configSchema" not in spec
     assert "x-workbench" not in spec["inputSchema"]

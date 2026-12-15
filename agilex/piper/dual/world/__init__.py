@@ -130,7 +130,15 @@ class WorldCard:
             "Combined PiPER skeleton for the dual-arm monitor.",
             {"type": "object", "properties": {"topic": {"type": "string"}}},
         )
-        return [card, resource]
+        # Register the QR topic at discovery without adding an idle image
+        # panel to the canvas card's two live monitor outputs.
+        pattern = tool(
+            "calibration_pattern",
+            "resource",
+            "Phone checkerboard URL and QR stream for Calibration board.",
+            topic_out=[self.board_output],
+        )
+        return [card, resource, pattern]
 
     def start(self):
         with self.lock:
@@ -272,6 +280,8 @@ class WorldCard:
         with self.lock:
             if action == "model":
                 return model(self.profile)
+            if action == "calibration_pattern":
+                return {"url": geo.BOARD_URL, "topic_out": [self.board_output]}
             if action == "calibration_board":
                 if self.resources is None:
                     raise ValueError("Start the card before opening the calibration board.")
