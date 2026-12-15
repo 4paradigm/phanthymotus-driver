@@ -233,6 +233,9 @@ plugins:
       clearance_margin_m: 0.0
       sample_step_m: 0.05
       rotation_step_deg: 5.0
+    nav2_final_position:
+      tolerance_m: 0.20
+      correction_limit: 10
     nav2_speed_limit:
       enabled: true
       cost_threshold: 95

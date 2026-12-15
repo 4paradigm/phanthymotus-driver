@@ -14,6 +14,11 @@ from apply_no_reverse_policy import patch_behavior_tree, patch_params
 PARAMS = """\
 controller_server:
   ros__parameters:
+    general_goal_checker:
+      stateful: true
+      plugin: "nav2_controller::SimpleGoalChecker"
+      xy_goal_tolerance: 0.25
+      yaw_goal_tolerance: 0.10
     FollowPath:
       plugin: "nav2_mppi_controller::MPPIController"
       vx_max: 0.4
@@ -55,10 +60,15 @@ global_costmap:
   global_costmap:
     ros__parameters:
       track_unknown_space: false
+      plugins: ["static_layer", "inflation_layer"]
+      static_layer:
+        plugin: "nav2_costmap_2d::StaticLayer"
+      inflation_layer:
+        plugin: "nav2_costmap_2d::InflationLayer"
+        cost_scaling_factor: 3.0
+        inflation_radius: 0.55
       # footprint: "legacy"
       robot_radius: 0.25
-      inflation_layer:
-        inflation_radius: 0.55
 """
 
 TREE = """\
@@ -105,6 +115,9 @@ class Nav2RecoveryPolicyTest(unittest.TestCase):
         self.assertNotIn("use_path_orientations: false", patched)
         self.assertIn("cost_weight: 15.0", patched)
         self.assertIn("offset_from_furthest: 15", patched)
+        self.assertIn("xy_goal_tolerance: 0.15", patched)
+        self.assertNotIn("xy_goal_tolerance: 0.10", patched)
+        self.assertNotIn("xy_goal_tolerance: 0.25", patched)
         self.assertIn("vx_min: -0.20", patched)
         self.assertIn(
             'planner_plugins: ["GridBased_SmacPlanner2D_Planner"]',
@@ -125,6 +138,18 @@ class Nav2RecoveryPolicyTest(unittest.TestCase):
                      "ay_max: 0.3", "ay_min: -0.3"):
             self.assertIn(line, patched)
         self.assertEqual(patched.count("inflation_radius: 0.47"), 2)
+        self.assertIn(
+            'plugins: ["static_layer", "inflation_layer", "clearance_layer"]',
+            patched,
+        )
+        self.assertIn("clearance_layer:\n", patched)
+        clearance = patched.split("clearance_layer:", 1)[1]
+        self.assertIn(
+            'plugin: "nav2_costmap_2d::InflationLayer"', clearance)
+        self.assertIn("enabled: true", clearance)
+        self.assertIn("inflation_radius: 0.90", clearance)
+        self.assertIn("cost_scaling_factor: 1.5", clearance)
+        self.assertIn("inflate_unknown: false", clearance)
         self.assertNotIn("inflation_radius: 0.18", patched)
         self.assertNotIn("inflation_radius: 0.20", patched)
         self.assertNotIn("inflation_radius: 0.25", patched)

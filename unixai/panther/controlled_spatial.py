@@ -1296,6 +1296,40 @@ def nav2_path_preflight_settings(config):
     return result
 
 
+def nav2_final_position_settings(config):
+    """Validate final-position rechecks before declaring Nav2 arrival."""
+    raw = (config or {}).get('nav2_final_position') or {}
+    if not isinstance(raw, dict):
+        raise ValueError('nav2_final_position must be an object')
+    try:
+        tolerance_m = float(raw.get('tolerance_m', 0.20))
+        correction_limit_raw = raw.get('correction_limit', 10)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(
+            'nav2_final_position numeric values are invalid') from exc
+    if isinstance(correction_limit_raw, bool):
+        raise ValueError(
+            'nav2_final_position.correction_limit must be an integer')
+    try:
+        correction_limit = int(correction_limit_raw)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(
+            'nav2_final_position.correction_limit must be an integer') from exc
+    if float(correction_limit_raw) != correction_limit:
+        raise ValueError(
+            'nav2_final_position.correction_limit must be an integer')
+    if not math.isfinite(tolerance_m) or not 0.02 <= tolerance_m <= 0.50:
+        raise ValueError(
+            'nav2_final_position.tolerance_m must be between 0.02 and 0.50')
+    if not 0 <= correction_limit <= 20:
+        raise ValueError(
+            'nav2_final_position.correction_limit must be between 0 and 20')
+    return {
+        'tolerance_m': tolerance_m,
+        'correction_limit': correction_limit,
+    }
+
+
 def estop_state_from_diagnostics(message):
     """Return (active, detail) from the vendor /hardware_states message."""
     normal_values = {'', '0', 'false', 'normal', 'ok', 'released', '正常'}
@@ -2211,6 +2245,7 @@ class ControlledSpatialPlugin:
         self.local_costmap_raw_received = 0.0
         self.nav2_obstacle_settings = nav2_obstacle_settings(config)
         self.nav2_path_preflight_settings = nav2_path_preflight_settings(config)
+        self.nav2_final_position_settings = nav2_final_position_settings(config)
         self.nav2_speed_limit_settings = nav2_speed_limit_settings(config)
         self.straight_settings = straight_nav_settings(self.config)
         self.straight_cmd_pub = None
@@ -3633,6 +3668,11 @@ class ControlledSpatialPlugin:
             speed_limit_settings = getattr(self, 'nav2_speed_limit_settings', None)
             if speed_limit_settings is None:
                 speed_limit_settings = nav2_speed_limit_settings(self.config)
+            final_position_settings = getattr(
+                self, 'nav2_final_position_settings', None)
+            if final_position_settings is None:
+                final_position_settings = nav2_final_position_settings(
+                    self.config)
             active_mode = navigation.get('mode') if navigation else None
             if active_mode == 'nav2':
                 navigation_mode = 'nav2'
@@ -3706,6 +3746,17 @@ class ControlledSpatialPlugin:
                             self, 'speed_limit_pub', None) is not None,
                         'last_percentage': getattr(
                             self, 'last_speed_limit_percentage', None),
+                    },
+                    'nav2_final_position': {
+                        'tolerance_m': final_position_settings['tolerance_m'],
+                        'correction_limit': final_position_settings[
+                            'correction_limit'],
+                        'current_error_m': (
+                            navigation.get('final_position_error_m')
+                            if navigation else None),
+                        'corrections': (
+                            navigation.get('final_position_corrections', 0)
+                            if navigation else 0),
                     },
                     'straight_nav': {
                         'enabled': self.straight_settings['enabled'],
@@ -4841,6 +4892,8 @@ class ControlledSpatialPlugin:
             'pre_rotation_cancel_event': None,
             'final_yaw_thread': None,
             'final_yaw_cancel_event': None,
+            'final_position_error_m': None,
+            'final_position_corrections': 0,
             'escape_heading': None,
             'escape_stage': None,
             'escape_side': None,
@@ -4965,9 +5018,9 @@ class ControlledSpatialPlugin:
                     self._send_nav2_goal_locked(nav)
         except Exception as exc:
             settings = self.nav2_path_preflight_settings
-            start_inscribed_cost = None
+            lethal_start_cost = None
             if self.nav2_obstacle_settings['enabled']:
-                start_inscribed_cost = self._start_cost_above(253)
+                lethal_start_cost = self._lethal_start_cost()
             begin_escape = False
             with self.lock:
                 if (self.nav is not nav or cancel_event.is_set()
@@ -4978,7 +5031,7 @@ class ControlledSpatialPlugin:
                 nav['planning_failures'] = nav.get('planning_failures', 0) + 1
                 nav['last_error'] = f'Nav2 path planning failed: {exc}'
                 self.last_error = nav['last_error']
-                if start_inscribed_cost is not None:
+                if lethal_start_cost is not None:
                     begin_escape = True
                 else:
                     nav['planning_retry'] = True
@@ -5541,18 +5594,44 @@ class ControlledSpatialPlugin:
 
     def _final_yaw_loop(self, nav, cancel_event):
         blocked_since = None
+        settings = getattr(self, 'nav2_final_position_settings', None)
+        if settings is None:
+            settings = nav2_final_position_settings(
+                getattr(self, 'config', {}))
         try:
             while not cancel_event.is_set():
                 with self.lock:
-                    if self.nav is not nav:
+                    if (self.nav is not nav
+                            or nav.get('state') != 'rotating_final'):
                         return
                     target_yaw = float(nav['final_yaw'])
+                    target = dict(nav.get('target') or {})
                 pose, pose_age = self._strict_pose_snapshot()
                 if pose is None or pose_age > self.straight_settings['pose_timeout_s']:
                     self._finish(
                         nav, 'error',
                         'Nav2 position reached but final-yaw pose is unavailable',
                     )
+                    return
+                try:
+                    target_x = float(target['x'])
+                    target_y = float(target['y'])
+                except (KeyError, TypeError, ValueError):
+                    self._finish(
+                        nav, 'error',
+                        'Final-position check has no valid target coordinates',
+                    )
+                    return
+                position_error = math.hypot(
+                    float(pose['x']) - target_x,
+                    float(pose['y']) - target_y,
+                )
+                with self.lock:
+                    if self.nav is nav:
+                        nav['final_position_error_m'] = round(position_error, 3)
+                if position_error > float(settings['tolerance_m']):
+                    self._restart_nav2_for_final_position(
+                        nav, cancel_event, position_error)
                     return
                 error = normalize_angle(target_yaw - pose['yaw'])
                 tolerance = self.straight_settings['yaw_tolerance_rad']
@@ -5603,6 +5682,40 @@ class ControlledSpatialPlugin:
         finally:
             if cancel_event.is_set():
                 self._stop_straight_cmd()
+
+    def _restart_nav2_for_final_position(
+            self, nav, cancel_event, position_error_m):
+        """Replan when final rotation lost the required goal position."""
+        self._stop_straight_cmd()
+        settings = getattr(self, 'nav2_final_position_settings', None)
+        if settings is None:
+            settings = nav2_final_position_settings(
+                getattr(self, 'config', {}))
+        with self.lock:
+            if (self.nav is not nav
+                    or nav.get('state') != 'rotating_final'
+                    or cancel_event.is_set()):
+                return
+            corrections = int(nav.get('final_position_corrections', 0))
+            exhausted = corrections >= int(settings['correction_limit'])
+            if not exhausted:
+                nav['final_position_corrections'] = corrections + 1
+                nav['final_position_error_m'] = round(
+                    float(position_error_m), 3)
+                nav['final_yaw_thread'] = None
+                nav['final_yaw_cancel_event'] = None
+                nav['attempt'] = int(nav.get('attempt', 0)) + 1
+        if exhausted:
+            self._finish(
+                nav,
+                'error',
+                'Final position remained outside '
+                f'{float(settings["tolerance_m"]):.3f} m after '
+                f'{int(settings["correction_limit"])} corrections '
+                f'({float(position_error_m):.3f} m)',
+            )
+            return
+        self._start_nav2_planning_locked(nav)
 
     def _queue_nav2_retry_locked(self, nav):
         settings = self.nav2_obstacle_settings
@@ -5931,6 +6044,9 @@ class ControlledSpatialPlugin:
 
     def _nav2_lethal_escape_tick(self, nav):
         settings = self.nav2_obstacle_settings
+        path_settings = getattr(self, 'nav2_path_preflight_settings', None)
+        if path_settings is None:
+            path_settings = nav2_path_preflight_settings({})
         now = time.monotonic()
         with self.lock:
             if self.nav is not nav or nav.get('state') != 'escaping':
@@ -5959,6 +6075,16 @@ class ControlledSpatialPlugin:
         except Exception as exc:
             self._stop_nav2_escape_wait(nav, f'Lethal start escape TF failed: {exc}')
             return
+        half_length, half_width = self._nav2_collision_footprint()
+        collision_threshold = float(
+            path_settings['collision_cost_threshold'])
+        footprint_clear = rectangular_footprint_clear(
+            local_message,
+            local_pose,
+            half_length,
+            half_width,
+            collision_threshold,
+        )
         if stage == 'unsafe_translate':
             if now >= deadline:
                 self._stop_nav2_escape_wait(
@@ -5975,7 +6101,7 @@ class ControlledSpatialPlugin:
                 self._stop_nav2_escape_wait(nav, 'Lethal start escape timed out')
             return
         if stage == 'lateral':
-            if reason is None and current_cost < settings['escape_cost_threshold']:
+            if footprint_clear:
                 with self.lock:
                     if self.nav is nav:
                         nav['escape_stage'] = 'rotate'
@@ -5984,12 +6110,6 @@ class ControlledSpatialPlugin:
                 stage = 'rotate'
                 heading = path_heading
             else:
-                if not circular_footprint_clear(
-                        local_message, local_pose,
-                        settings['half_width_m'], settings['cost_threshold']):
-                    self._fallback_nav2_scan_escape(
-                        nav, local_message, local_pose, global_message, pose)
-                    return
                 side_heading = local_pose['yaw'] + (
                     math.pi / 2.0 if side == 'left' else -math.pi / 2.0
                 )
@@ -5999,7 +6119,7 @@ class ControlledSpatialPlugin:
                     'front_edge_m': 0.0,
                     'lookahead_m': settings['escape_shift_m'],
                     'half_width_m': settings['half_width_m'],
-                    'cost_threshold': settings['cost_threshold'],
+                    'cost_threshold': collision_threshold,
                 }
                 if forward_obstacle_in_costmap(
                         local_message, side_pose, path_settings)['detected']:
@@ -6034,9 +6154,7 @@ class ControlledSpatialPlugin:
         if heading is None or path_heading is None:
             self._stop_nav2_escape_wait(nav, 'Lethal start escape has no heading')
             return
-        if not circular_footprint_clear(
-                local_message, local_pose,
-                settings['half_width_m'], settings['cost_threshold']):
+        if not footprint_clear:
             self._stop_nav2_escape_wait(nav, 'Lethal start escape footprint is not clear')
             return
         yaw_error = normalize_angle(heading - pose['yaw'])
@@ -6051,7 +6169,7 @@ class ControlledSpatialPlugin:
                 self._stop_nav2_escape_wait(
                     nav, f'Lethal start escape rotation failed: {exc}')
             return
-        if reason is None and current_cost < settings['escape_cost_threshold']:
+        if footprint_clear:
             self._resume_nav2_after_escape(nav)
             return
         if stage == 'rotate':

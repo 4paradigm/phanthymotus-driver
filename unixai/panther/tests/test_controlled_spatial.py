@@ -3837,6 +3837,133 @@ class Nav2ObstacleGateTests(unittest.TestCase):
         plugin._begin_final_yaw_locked.assert_called_once()
         plugin._finish.assert_not_called()
 
+    def test_final_yaw_rechecks_position_before_completing(self):
+        settings = MODULE.nav2_final_position_settings({
+            'nav2_final_position': {
+                'tolerance_m': 0.10,
+            },
+        })
+        default_settings = MODULE.nav2_final_position_settings({})
+        self.assertEqual(default_settings['tolerance_m'], 0.20)
+        self.assertEqual(settings['correction_limit'], 10)
+        plugin = MODULE.ControlledSpatialPlugin.__new__(
+            MODULE.ControlledSpatialPlugin)
+        plugin.lock = threading.RLock()
+        plugin.nav2_final_position_settings = settings
+        plugin.straight_settings = {
+            'pose_timeout_s': 0.5,
+            'yaw_tolerance_rad': 0.035,
+        }
+        nav = {
+            'action_id': 'final-position-ok',
+            'mode': 'nav2',
+            'state': 'rotating_final',
+            'attempt': 0,
+            'target': {'x': 1.0, 'y': 2.0, 'yaw': 1.5},
+            'final_yaw': 1.5,
+            'final_position_error_m': None,
+            'final_position_corrections': 0,
+        }
+        plugin.nav = nav
+        plugin._strict_pose_snapshot = Mock(return_value=(
+            {'x': 1.05, 'y': 2.05, 'yaw': 1.5}, 0.1,
+        ))
+        plugin._stop_straight_cmd = Mock()
+        plugin._finish = Mock()
+
+        plugin._final_yaw_loop(nav, threading.Event())
+
+        plugin._finish.assert_called_once_with(
+            nav, 'completed', 'Nav2 position reached; final yaw aligned')
+        self.assertAlmostEqual(nav['final_position_error_m'], 0.071, places=3)
+        plugin._stop_straight_cmd.assert_called_once()
+
+    def test_final_yaw_replans_when_position_left_tolerance(self):
+        plugin = MODULE.ControlledSpatialPlugin.__new__(
+            MODULE.ControlledSpatialPlugin)
+        plugin.lock = threading.RLock()
+        plugin.straight_settings = {
+            'pose_timeout_s': 0.5,
+            'yaw_tolerance_rad': 0.035,
+        }
+        plugin.nav2_final_position_settings = (
+            MODULE.nav2_final_position_settings({
+                'nav2_final_position': {
+                    'tolerance_m': 0.10,
+                    'correction_limit': 10,
+                },
+            })
+        )
+        nav = {
+            'action_id': 'final-position-replan',
+            'mode': 'nav2',
+            'state': 'rotating_final',
+            'attempt': 2,
+            'target': {'x': 1.0, 'y': 2.0, 'yaw': 1.5},
+            'final_yaw': 1.5,
+            'final_position_error_m': None,
+            'final_position_corrections': 0,
+            'final_yaw_thread': object(),
+            'final_yaw_cancel_event': threading.Event(),
+        }
+        plugin.nav = nav
+        plugin._strict_pose_snapshot = Mock(return_value=(
+            {'x': 1.30, 'y': 2.0, 'yaw': 1.5}, 0.1,
+        ))
+        plugin._stop_straight_cmd = Mock()
+        plugin._start_nav2_planning_locked = Mock()
+        plugin._finish = Mock()
+
+        plugin._final_yaw_loop(nav, threading.Event())
+
+        plugin._start_nav2_planning_locked.assert_called_once_with(nav)
+        plugin._finish.assert_not_called()
+        self.assertEqual(nav['final_position_corrections'], 1)
+        self.assertEqual(nav['attempt'], 3)
+        self.assertEqual(nav['final_position_error_m'], 0.3)
+
+    def test_final_yaw_stops_after_ten_position_corrections(self):
+        plugin = MODULE.ControlledSpatialPlugin.__new__(
+            MODULE.ControlledSpatialPlugin)
+        plugin.lock = threading.RLock()
+        plugin.straight_settings = {
+            'pose_timeout_s': 0.5,
+            'yaw_tolerance_rad': 0.035,
+        }
+        plugin.nav2_final_position_settings = (
+            MODULE.nav2_final_position_settings({
+                'nav2_final_position': {
+                    'tolerance_m': 0.10,
+                    'correction_limit': 10,
+                },
+            })
+        )
+        nav = {
+            'action_id': 'final-position-exhausted',
+            'mode': 'nav2',
+            'state': 'rotating_final',
+            'attempt': 12,
+            'target': {'x': 1.0, 'y': 2.0, 'yaw': 1.5},
+            'final_yaw': 1.5,
+            'final_position_error_m': None,
+            'final_position_corrections': 10,
+        }
+        plugin.nav = nav
+        plugin._strict_pose_snapshot = Mock(return_value=(
+            {'x': 1.30, 'y': 2.0, 'yaw': 1.5}, 0.1,
+        ))
+        plugin._stop_straight_cmd = Mock()
+        plugin._start_nav2_planning_locked = Mock()
+        plugin._finish = Mock()
+
+        plugin._final_yaw_loop(nav, threading.Event())
+
+        plugin._start_nav2_planning_locked.assert_not_called()
+        plugin._finish.assert_called_once()
+        args = plugin._finish.call_args.args
+        self.assertEqual(args[:2], (nav, 'error'))
+        self.assertIn('after 10 corrections', args[2])
+
     def test_lethal_escape_tick_moves_laterally_only_after_local_checks(self):
         plugin = MODULE.ControlledSpatialPlugin.__new__(
             MODULE.ControlledSpatialPlugin)
@@ -3854,6 +3981,13 @@ class Nav2ObstacleGateTests(unittest.TestCase):
                 'escape_max_s': 5.0,
             },
         })
+        plugin.nav2_path_preflight_settings = (
+            MODULE.nav2_path_preflight_settings({
+                'nav2_path_preflight': {
+                    'collision_cost_threshold': 254,
+                },
+            })
+        )
         plugin.nav = {
             'action_id': 'escape-tick',
             'mode': 'nav2',
@@ -3869,6 +4003,7 @@ class Nav2ObstacleGateTests(unittest.TestCase):
         }
         plugin.pose = {'x': 0.0, 'y': 0.0, 'yaw': 0.0}
         plugin.local_costmap_raw = self.costmap(width=120, height=80)
+        plugin.local_costmap_raw.data[57 * 120 + 60] = 254
         plugin.local_costmap_raw.header = SimpleNamespace(
             frame_id='odom', stamp=stamp())
         plugin.local_costmap_raw_received = time.monotonic()
@@ -3885,6 +4020,66 @@ class Nav2ObstacleGateTests(unittest.TestCase):
         plugin._stop_escape_cmd = Mock()
         plugin._nav2_lethal_escape_tick(plugin.nav)
         plugin._publish_escape_cmd.assert_called_once_with(0.0, 0.05, 0.0)
+
+    def test_lethal_escape_resumes_after_only_253_inflation_remains(self):
+        plugin = MODULE.ControlledSpatialPlugin.__new__(
+            MODULE.ControlledSpatialPlugin)
+        plugin.lock = threading.RLock()
+        plugin.node = fake_node()
+        plugin.nav2_obstacle_settings = MODULE.nav2_obstacle_settings({
+            'nav2_obstacle_gate': {
+                'enabled': True,
+                'footprint_half_length_m': 0.225,
+                'footprint_half_width_m': 0.325,
+                'escape_speed_mps': 0.15,
+                'escape_max_s': 5.0,
+            },
+        })
+        plugin.nav2_path_preflight_settings = (
+            MODULE.nav2_path_preflight_settings({
+                'nav2_path_preflight': {
+                    'collision_cost_threshold': 254,
+                },
+            })
+        )
+        plugin.nav = {
+            'action_id': 'inflated-only',
+            'mode': 'nav2',
+            'state': 'escaping',
+            'attempt': 0,
+            'escape_heading': 0.0,
+            'escape_stage': 'lateral',
+            'escape_side': 'left',
+            'escape_path_heading': 0.0,
+            'escape_start_x': 0.0,
+            'escape_start_y': 0.0,
+            'escape_deadline': time.monotonic() + 5.0,
+        }
+        plugin.pose = {'x': 0.0, 'y': 0.0, 'yaw': 0.0}
+        plugin.local_costmap_raw = self.costmap(width=120, height=80)
+        plugin.local_costmap_raw.data[57 * 120 + 60] = 253
+        plugin.local_costmap_raw.header = SimpleNamespace(
+            frame_id='odom', stamp=stamp())
+        plugin.local_costmap_raw_received = time.monotonic()
+        plugin.global_costmap = self.costmap(width=120, height=80)
+        plugin.global_costmap.data[60 * 120 + 60] = 99
+        plugin.global_costmap.header = SimpleNamespace(
+            frame_id='map', stamp=stamp())
+        plugin.global_costmap_received = time.monotonic()
+        plugin._transform_pose_in_frame = lambda frame: {
+            'x': 3.0, 'y': 3.0, 'yaw': 0.0,
+        }
+        plugin._publish_escape_cmd = Mock()
+        plugin._stop_escape_cmd = Mock()
+        plugin._fallback_nav2_scan_escape = Mock()
+        plugin._resume_nav2_after_escape = Mock()
+
+        plugin._nav2_lethal_escape_tick(plugin.nav)
+        self.assertEqual(plugin.nav['escape_stage'], 'rotate')
+
+        plugin._resume_nav2_after_escape.assert_called_once_with(plugin.nav)
+        plugin._publish_escape_cmd.assert_not_called()
+        plugin._fallback_nav2_scan_escape.assert_not_called()
 
     def test_forward_obstacle_uses_front_edge_and_actual_width(self):
         settings = MODULE.nav2_obstacle_settings({
@@ -4279,7 +4474,7 @@ class Nav2ObstacleGateTests(unittest.TestCase):
         self.assertEqual(nav['planning_failures'], 1)
         plugin.client.send_goal_async.assert_not_called()
 
-    def test_nav2_inscribed_start_failure_routes_to_unsafe_escape(self):
+    def test_nav2_inscribed_start_failure_retries_without_escape(self):
         plugin = MODULE.ControlledSpatialPlugin.__new__(
             MODULE.ControlledSpatialPlugin)
         plugin.lock = threading.RLock()
@@ -4301,7 +4496,55 @@ class Nav2ObstacleGateTests(unittest.TestCase):
             'nav2_obstacle_gate': {'enabled': True},
         })
         plugin._lethal_start_cost = lambda: None
-        plugin._start_cost_above = lambda threshold: 253
+        plugin._compute_validated_nav2_path = Mock(
+            side_effect=RuntimeError(
+                'Nav2 path planner terminal status 6'))
+
+        def begin_escape(nav):
+            nav['state'] = 'escaping'
+            return True
+
+        plugin._begin_nav2_lethal_escape_locked = Mock(
+            side_effect=begin_escape)
+        nav = {
+            'action_id': 'planning-escape',
+            'mode': 'nav2',
+            'state': 'planning',
+            'attempt': 0,
+            'planning_failures': 0,
+            'target': {'x': 2.0, 'y': 0.0, 'yaw': 0.0},
+        }
+        plugin.nav = nav
+
+        plugin._run_nav2_planning(nav, threading.Event())
+
+        self.assertEqual(nav['state'], 'waiting_retry')
+        self.assertTrue(nav['planning_retry'])
+        self.assertEqual(nav['planning_failures'], 1)
+        plugin._begin_nav2_lethal_escape_locked.assert_not_called()
+
+    def test_nav2_physical_start_failure_routes_to_escape(self):
+        plugin = MODULE.ControlledSpatialPlugin.__new__(
+            MODULE.ControlledSpatialPlugin)
+        plugin.lock = threading.RLock()
+        plugin.pose = {'x': 0.0, 'y': 0.0, 'yaw': 0.0}
+        plugin.pose_received = time.monotonic()
+        plugin.stop_generation = 0
+        plugin.last_error = ''
+        plugin.straight_settings = {'pose_timeout_s': 0.5}
+        plugin.nav2_path_preflight_settings = (
+            MODULE.nav2_path_preflight_settings({
+                'nav2_path_preflight': {
+                    'enabled': True,
+                    'max_attempts': 2,
+                    'retry_hold_s': 0.0,
+                },
+            })
+        )
+        plugin.nav2_obstacle_settings = MODULE.nav2_obstacle_settings({
+            'nav2_obstacle_gate': {'enabled': True},
+        })
+        plugin._lethal_start_cost = lambda: 254
         plugin._compute_validated_nav2_path = Mock(
             side_effect=RuntimeError(
                 'Nav2 path planner terminal status 6'))
@@ -4325,7 +4568,6 @@ class Nav2ObstacleGateTests(unittest.TestCase):
         plugin._run_nav2_planning(nav, threading.Event())
 
         self.assertEqual(nav['state'], 'escaping')
-        self.assertEqual(nav['planning_failures'], 1)
         plugin._begin_nav2_lethal_escape_locked.assert_called_once_with(nav)
 
     def test_nav2_path_preflight_defers_start_blocked_to_lethal_escape(self):

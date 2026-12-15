@@ -21,6 +21,7 @@ DEFAULT_PLANNER_2D = "GridBased_SmacPlanner2D_Planner"
 POSITION_PLANNER_COST_MULTIPLIER = "4.0"
 PATH_ALIGN_COST_WEIGHT = "15.0"
 PATH_ALIGN_OFFSET = "15"
+GOAL_XY_TOLERANCE = "0.15"
 
 ROTATION_SETTINGS = (
     ("primary_controller", f'"{MPPI_CONTROLLER}"'),
@@ -43,6 +44,9 @@ LATERAL_SETTINGS = (
 
 ROBOT_RADIUS = "0.395"
 INFLATION_RADIUS = "0.47"
+CLEARANCE_LAYER = "clearance_layer"
+CLEARANCE_INFLATION_RADIUS = "0.90"
+CLEARANCE_COST_SCALING_FACTOR = "1.5"
 LOCAL_FOOTPRINT = "[ [0.225, 0.325], [0.225, -0.325], [-0.225, -0.325], [-0.225, 0.325] ]"
 GLOBAL_FOOTPRINT = "[]"
 
@@ -127,6 +131,53 @@ def _set_nested_parameter(lines, sections, key, value):
     for indent, header in sections:
         start, end = _find_section(lines, header, indent, start, end)
     _set_direct_parameter(lines, start, end, key, value, sections[-1][0] + 2)
+
+
+def _ensure_nested_section(lines, sections, header, indent):
+    """Return an existing nested section or append one inside its parent."""
+    target_header = header if header.endswith(":") else f"{header}:"
+    start, end = 0, len(lines)
+    for section_indent, parent_header in sections:
+        start, end = _find_section(
+            lines, parent_header, section_indent, start, end)
+    existing = next(
+        (index for index in range(start + 1, end)
+         if _indent(lines[index]) == indent
+         and lines[index].strip() == target_header),
+        None,
+    )
+    if existing is not None:
+        return _find_section(lines, target_header, indent, start, end)
+    lines.insert(end, " " * indent + f"{target_header}\n")
+    return end, end + 1
+
+
+def _ensure_global_costmap_plugin(lines, plugin_name):
+    """Append one layer name to global_costmap.ros__parameters.plugins."""
+    sections = (
+        (0, "global_costmap:"),
+        (2, "global_costmap:"),
+        (4, "ros__parameters:"),
+    )
+    start, end = 0, len(lines)
+    for section_indent, header in sections:
+        start, end = _find_section(lines, header, section_indent, start, end)
+    plugins_index = next(
+        (index for index in range(start + 1, end)
+         if _indent(lines[index]) == 6
+         and lines[index].strip().startswith("plugins:")),
+        None,
+    )
+    names = []
+    if plugins_index is not None:
+        names = re.findall(r'"([^"]+)"', lines[plugins_index])
+    if plugin_name not in names:
+        names.append(plugin_name)
+    value = "[" + ", ".join(f'"{name}"' for name in names) + "]"
+    if plugins_index is None:
+        _set_direct_parameter(lines, start, end, "plugins", value, 6)
+    else:
+        lines[plugins_index] = _value_line("plugins", value, 6)
 
 
 def patch_params(text):
@@ -276,6 +327,24 @@ def patch_params(text):
         "track_unknown_space",
         "true",
     )
+    global_costmap_sections = (
+        (0, "global_costmap:"),
+        (2, "global_costmap:"),
+        (4, "ros__parameters:"),
+    )
+    _ensure_global_costmap_plugin(lines, CLEARANCE_LAYER)
+    _ensure_nested_section(
+        lines, global_costmap_sections, CLEARANCE_LAYER, 6)
+    clearance_sections = global_costmap_sections + (
+        (6, f"{CLEARANCE_LAYER}:"),
+    )
+    for key, value in (
+            ("plugin", '"nav2_costmap_2d::InflationLayer"'),
+            ("enabled", "true"),
+            ("inflation_radius", CLEARANCE_INFLATION_RADIUS),
+            ("cost_scaling_factor", CLEARANCE_COST_SCALING_FACTOR),
+            ("inflate_unknown", "false")):
+        _set_nested_parameter(lines, clearance_sections, key, value)
     _set_nested_parameter(
         lines,
         (
@@ -285,6 +354,16 @@ def patch_params(text):
         ),
         "track_unknown_space",
         "true",
+    )
+    _set_nested_parameter(
+        lines,
+        (
+            (0, "controller_server:"),
+            (2, "ros__parameters:"),
+            (4, "general_goal_checker:"),
+        ),
+        "xy_goal_tolerance",
+        GOAL_XY_TOLERANCE,
     )
 
     follow_start, follow_end = _find_controller_follow_path(lines)
@@ -562,6 +641,11 @@ def main():
     print(f"follow_path_vx_min={FOLLOW_PATH_VX_MIN}")
     print(f"robot_radius={ROBOT_RADIUS}")
     print(f"inflation_radius={INFLATION_RADIUS}")
+    print(
+        f"global_clearance_layer={CLEARANCE_LAYER} "
+        f"radius={CLEARANCE_INFLATION_RADIUS} "
+        f"cost_scaling_factor={CLEARANCE_COST_SCALING_FACTOR}"
+    )
     print(f"global_footprint={GLOBAL_FOOTPRINT} radius={ROBOT_RADIUS}")
     print(f"local_footprint={LOCAL_FOOTPRINT}")
     print(f"removed_backup_actions={removed_backups}")

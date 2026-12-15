@@ -25,6 +25,10 @@ global path does not require it. The default recovery tree may also contain a
   replaces SmacPlanner2D's empty orientations with the tangent of each planned
   segment. The controller therefore follows the same oriented geometry that
   was validated before `FollowPath` was sent.
+- `general_goal_checker.xy_goal_tolerance` is set to `0.15 m`. Before the
+  supervisor declares arrival, it rechecks the robot position against the
+  target; if the final rotation drifted outside tolerance, it replans up to
+  ten times.
 - Lateral and diagonal motion is capped at `0.15 m/s` with
   `0.3 m/s^2` lateral acceleration.
 - MPPI `CostCritic.consider_footprint` is set to `true`, so trajectories are
@@ -35,6 +39,11 @@ global path does not require it. The default recovery tree may also contain a
   the planner receives a conservative centerline corridor.
 - The global planning costmap uses an empty footprint, so it uses the
   `0.395 m` circular radius.
+- The global planning costmap adds a separate `clearance_layer` using a
+  second `InflationLayer` with `inflation_radius: 0.90` and
+  `cost_scaling_factor: 1.5`. It adds ordinary traversable cost outside the
+  `0.47 m` safety inflation band so the planner prefers corridor centers
+  without creating new lethal cells.
 - The local control costmap keeps the 0.45 m by 0.65 m rectangular footprint.
 - `SmacPlanner2D.allow_unknown` is set to `false`.
 - Local and global costmaps use `track_unknown_space: true`, preserving unknown
