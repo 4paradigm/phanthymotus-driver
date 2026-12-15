@@ -1,8 +1,11 @@
 """EngineAI T800 head continuous angular velocity servo: domain 42 twist -> domain 69 /motion/joint_override_command.
 
-Consumes `motus.control/1` `twist` messages (e.g. from ActuCore `navi` in
-`rotate_to` mode) on domain 42 (`ctx_core`) and converts angular velocity
-`(wy, wz)` into bounded head joint position targets on domain 69 (`ctx_robot`):
+`head` in device.py is the call-shaped path (`look`, `nod`, one `tools/call`
+per motion). This card is the stream-shaped path, the head counterpart of
+`unitree/r1/loco_servo.py`: a policy (ActuCore `navi`'s `head_cmd` port)
+streams a `motus.control/1` `twist` on domain 42 (`ctx_core`), and the card
+turns angular velocity `(wy, wz)` into bounded head joint position targets on
+domain 69 (`ctx_robot`):
 
 - `wy` (index 4): head pitch angular velocity, rad/s, down-positive
   (matches T800 `J23_HEAD_PITCH` and `HeadActuatorPlugin` convention: up < 0, down > 0).
@@ -14,6 +17,36 @@ Consumes `motus.control/1` `twist` messages (e.g. from ActuCore `navi` in
 No motion occurs on bundle startup; only MCP `action: "start"` subscribes.
 Hardware output requires T800 to be in `lower_body_balance` mode and releases
 head joint override (`weight=0.0`) on pause, stop, interrupt, or safety block.
+
+── velocity in, position out ──────────────────────────────────────────────
+
+R1's chassis takes a velocity, so `loco_servo` forwards one. T800's head is
+only reachable through `JointOverrideCommand`, which carries a **position**.
+So the twist is integrated into a target angle by a fixed-rate control loop
+(`control_rate_hz`, default 100 Hz) that is independent of the input rate
+(`expected_hz`, ~15 Hz from vision). That loop is the reason this file is
+longer than R1's; `ControlSink` still owns admission, step clamping and the
+command watchdog, exactly as on R1.
+
+`max_lead_deg` bounds how far the integrated target may run ahead of the
+measured angle. Without it a head that is slower than the command (or briefly
+blocked) accumulates lead, and when the command reverses the joint keeps
+swinging the old way until the target crosses back — the "甩尾" seen on the
+first rig runs.
+
+── an explicit command outranks the stream ────────────────────────────────
+
+Same rule as R1 (README_dev § "x-resource is a label, not a lock"): when a
+person or the LLM drives the head — or anything else that moves joints — the
+bundle calls `pause_for_explicit_command()` first, which releases the override
+before that command runs. The servo never refuses an explicit command. If the
+release itself fails, `motion_active()` turns true and the bundle's ordinary
+"motion output is active" gate refuses the explicit command instead: fail
+closed, not fight over the joints.
+
+The descriptor declares `force_torque: null` and no `footprint` on purpose: a
+head reports no force-torque, and what it would hit things with is the body,
+which this card does not move.
 """
 
 from __future__ import annotations
@@ -26,7 +59,7 @@ import time
 
 from common.control import ControlSink, parse_descriptor
 
-INPUT_TOPIC = "/actucore/navi/cmd"
+INPUT_TOPIC = "/actucore/navi/head_cmd"  # navi port 2, not its chassis `cmd`
 TOPIC_FORMAT = "control/head_velocity"
 DEFAULT_OVERRIDE_TOPIC = "/motion/joint_override_command"
 
@@ -60,6 +93,10 @@ DEFAULT_MAX_WZ = 1.0
 MAX_WY_CEILING = 1.5
 MAX_WZ_CEILING = 2.0
 DEFAULT_ANGULAR_ACCEL = 3.0
+# Pinned axes still need a positive `max_delta_per_step` (parse_descriptor), but
+# lower == upper == 0 already rejects any non-zero value; keep the step tiny so
+# nothing reads it as an allowance. Same as R1's PINNED_ACCEL.
+PINNED_STEP = 1e-6
 DEFAULT_MAX_LEAD_DEG = 8.0
 
 # Official T800 head PD gains matching config.yaml motion_recorder last two joints.
@@ -149,7 +186,7 @@ def build_descriptor(
             "lower": [0.0, 0.0, 0.0, 0.0, -max_wy, -max_wz],
             "upper": [0.0, 0.0, 0.0, 0.0, max_wy, max_wz],
             "min_magnitude": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-            "max_delta_per_step": [step, step, step, step, step, step],
+            "max_delta_per_step": [PINNED_STEP] * 4 + [step, step],
             "zero_immediate": True,
         },
         "groups": [
@@ -171,6 +208,26 @@ def build_descriptor(
     }
 
 
+def head_conflict(peers: dict) -> str:
+    """Why head_servo may not start/resume now, given the bundle's other cards.
+
+    Only cards that can drive J23/J24 matter; each reports through its own
+    `motion_active()` (or `joint_plan.head_status()` for planner ownership), so
+    nothing here guesses from action names.
+    """
+    for key in ("head", "dance", "gesture", "motion_recorder", "joint_override", "joint_bridge"):
+        plugin = peers.get(key)
+        active = getattr(plugin, "motion_active", None)
+        if callable(active) and active():
+            return f"{key} is currently active; stop {key} before starting/resuming head_servo"
+    joint_plan = peers.get("joint_plan")
+    head_status = getattr(joint_plan, "head_status", None)
+    owner = (head_status() or {}).get("owner") if callable(head_status) else None
+    if owner:
+        return f"joint_plan head is owned by {owner}; stop {owner} before starting/resuming head_servo"
+    return ""
+
+
 def _clamp(value: float, low: float, high: float) -> float:
     return max(low, min(high, value))
 
@@ -179,6 +236,11 @@ class HeadServoPlugin:
     """Continuous head pitch/yaw angular-velocity servo for EngineAI T800."""
 
     PREFIX = "head_servo"
+    # These actions move nothing by themselves; every command that would move the
+    # head is checked against `conflict` and the safety gate as it arrives. So the
+    # bundle's generic settling gate (which also counts the speaker's start-project
+    # chime) does not apply to them — the canvas runs config -> start at startup.
+    SELF_ARBITRATED_ACTIONS = frozenset({"config", "start", "resume"})
 
     def __init__(
         self,
@@ -289,8 +351,8 @@ class HeadServoPlugin:
         self._cmd_sub = None
         self._pub_node = None
         self._cmd_pub = None
-        self._watchdog_stop = threading.Event()
-        self._watchdog_thread: threading.Thread | None = None
+        self._loop_stop = threading.Event()
+        self._loop_thread: threading.Thread | None = None
 
         self._target_rad: dict[int, float] | None = None
         self._last_apply_at: float | None = None
@@ -325,23 +387,33 @@ class HeadServoPlugin:
         with self._lock:
             return self._release_failed
 
-    def reserves_head(self) -> bool:
-        with self._lock:
-            return (self._running and not self._paused) or self._release_failed
+    def pause_for_explicit_command(self, reason: str = "") -> bool:
+        """Called by the bundle before an explicit motion command runs.
+
+        Releases the head override so the explicit command owns the joints.
+        Returns whether this card was actually streaming, so the caller can say so.
+        A failed release leaves `motion_active()` true, which makes the bundle
+        refuse the explicit command rather than let two writers fight.
+        """
+        return self._pause_and_release("explicit command" + (f" {reason}" if reason else ""))
 
     def halt(self) -> None:
         """Immediately pause head servo and release any active JointOverrideCommand."""
+        self._pause_and_release("motion interrupt")
+
+    def _pause_and_release(self, why: str) -> bool:
         with self._lock:
             if not self._running:
                 if self._override_active or self._release_failed:
                     self._publish_release()
-                return
+                return False
             was_paused = self._paused
             self._paused = True
             self._holding_state = "paused"
             self._hold(source="halt", release_override=True)
             if not was_paused:
-                self._announce("paused", "motion interrupt")
+                self._announce("paused", why)
+            return not was_paused
 
     def get_tool(self) -> dict:
         tool = {
@@ -349,9 +421,9 @@ class HeadServoPlugin:
             "type": "actuator",
             "multiInstance": False,
             "description": (
-                "众擎 T800 头部连续角速度伺服：接收 navi（rotate_to）的 twist 速度流，"
+                "众擎 T800 头部连续角速度伺服：接收 navi 头部端口（head_cmd）的 twist 速度流，"
                 "按 wy（俯仰下正上负）和 wz（偏航左正右负）平滑积分驱动 J23/J24 头部跟踪目标；"
-                "真机输出需处于 lower_body_balance 模式，默认空跑（dry_run=true）。"
+                "真机输出需处于 lower_body_balance 模式，默认空跑（dry_run=true）；其它卡的明确运动指令会先暂停本卡，需要时 resume。"
             ),
             "inputSchema": {
                 "type": "object",
@@ -648,7 +720,7 @@ class HeadServoPlugin:
             self._lease_expires_at_ms = None
             self._last = None
             self._last_error = ""
-            self._start_watchdog()
+            self._start_control_loop()
         print(f"[head_servo] streaming from {topic} (dry_run={self._dry_run})", flush=True)
         return self._info()
 
@@ -669,15 +741,15 @@ class HeadServoPlugin:
             topic = self._input_topic
             self._input_topic = ""
             cmd_sub, self._cmd_sub = self._cmd_sub, None
-            self._watchdog_stop.set()
-            watchdog, self._watchdog_thread = self._watchdog_thread, None
+            self._loop_stop.set()
+            loop, self._loop_thread = self._loop_thread, None
             release_failed = self._release_failed
             last_error = self._last_error
-        # Tear down subscription and watchdog outside _lock; keep persistent
+        # Tear down subscription and control loop outside _lock; keep persistent
         # domain-69/domain-42 nodes intact so executor spin threads are never disturbed.
         self._destroy_subscription(cmd_sub)
-        if watchdog is not None and watchdog is not threading.current_thread():
-            watchdog.join(timeout=1.0)
+        if loop is not None and loop is not threading.current_thread():
+            loop.join(timeout=1.0)
         print(f"[head_servo] stopped ({topic})", flush=True)
         if release_failed:
             return {"state": "error", "error": last_error}
@@ -753,8 +825,8 @@ class HeadServoPlugin:
             self._session_stamp_ms = int(time.time() * 1000)
             if self._sink is not None:
                 self._sink.rebase([0.0] * 6)
-            if self._watchdog_thread is None or not self._watchdog_thread.is_alive():
-                self._start_watchdog()
+            if self._loop_thread is None or not self._loop_thread.is_alive():
+                self._start_control_loop()
             if was_paused:
                 self._announce("resumed_from_pause", "explicit resume")
         return self._info()
@@ -864,7 +936,7 @@ class HeadServoPlugin:
                 "max_ttl_ms": MAX_TTL_MS,
                 "control_rate_hz": self._control_hz,
                 "control_thread_alive": (
-                    self._watchdog_thread is not None and self._watchdog_thread.is_alive()
+                    self._loop_thread is not None and self._loop_thread.is_alive()
                 ),
                 "lease_remaining_ms": (
                     max(0.0, round(self._lease_expires_at_ms - time.monotonic() * 1000, 1))
@@ -960,10 +1032,10 @@ class HeadServoPlugin:
             except (RuntimeError, OSError, AttributeError) as exc:
                 print(f"[head_servo] node destroy_subscription ignored: {exc}", flush=True)
 
-    def _start_watchdog(self) -> None:
-        """启动独立执行循环；视觉输入与硬件输出使用不同频率。"""
-        self._watchdog_stop = threading.Event()
-        stop_ev = self._watchdog_stop
+    def _start_control_loop(self) -> None:
+        """Start the fixed-rate integration loop (see module docstring); input and output rates differ."""
+        self._loop_stop = threading.Event()
+        stop_ev = self._loop_stop
 
         def _loop() -> None:
             period = 1.0 / self._control_hz
@@ -973,7 +1045,7 @@ class HeadServoPlugin:
                     self._tick(stop_ev)
                 except Exception as exc:  # noqa: BLE001 - 执行线程边界必须对意外异常释放覆盖。
                     with self._lock:
-                        if self._watchdog_stop is not stop_ev:
+                        if self._loop_stop is not stop_ev:
                             return
                         self._paused = True
                         self._holding_state = "paused"
@@ -993,7 +1065,7 @@ class HeadServoPlugin:
         thread = threading.Thread(
             target=_loop, name="t800-head-servo-control", daemon=True
         )
-        self._watchdog_thread = thread
+        self._loop_thread = thread
         thread.start()
 
     # ── callbacks & control execution ────────────────────────────────────────
@@ -1092,7 +1164,7 @@ class HeadServoPlugin:
     def _tick(self, stop_event=None) -> None:
         with self._lock:
             if stop_event is not None and (
-                stop_event is not self._watchdog_stop or stop_event.is_set()
+                stop_event is not self._loop_stop or stop_event.is_set()
             ):
                 return
             sink = self._sink

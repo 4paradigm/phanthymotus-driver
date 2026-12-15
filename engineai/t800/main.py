@@ -303,18 +303,18 @@ class T800DeviceBundle:
             instances["head"] = instance
             self._plugins.append(instance)
 
-        self._head_command_lock = threading.RLock()
-        self._head_instances = instances
-        self._head_servo = None
+        # Stream-shaped cards an explicit motion command pauses first (see
+        # `_pause_streams_for`). Same rule as unitree/r1 loco -> loco_servo.
+        self._streaming_servos = {}
         if plugins.get("head_servo", {}).get("enabled", False):
-            from head_servo import HeadServoPlugin
+            from head_servo import HeadServoPlugin, head_conflict
 
             instance = HeadServoPlugin(
                 config,
                 namespace,
                 ros2,
                 state=state,
-                conflict=self._head_motion_problem,
+                conflict=lambda: head_conflict(instances),
                 on_activity=self._report_head_servo_activity,
             )
             instance.set_interrupt_group(motion_interrupt_group)
@@ -322,7 +322,7 @@ class T800DeviceBundle:
                 "head_servo", instance.halt, instance.motion_active
             )
             instances["head_servo"] = instance
-            self._head_servo = instance
+            self._streaming_servos["head_servo"] = instance
             self._plugins.append(instance)
 
         virtual_gamepad_config = plugins.get("virtual_gamepad", {})
@@ -482,6 +482,7 @@ class T800DeviceBundle:
                     safe_action = (
                         action in interrupt_actions
                         or action in self._SAFE_WHILE_MOTION_SETTLING
+                        or action in getattr(plugin, "SELF_ARBITRATED_ACTIONS", ())
                     )
                     if (
                         tool_name == "gesture"
@@ -489,21 +490,9 @@ class T800DeviceBundle:
                         and bool(args.get("reset_after", False))
                     ):
                         safe_action = False
-                    if tool_name == "head_servo" and action == "start":
-                        effective_dry_run = args.get(
-                            "dry_run",
-                            getattr(getattr(self, "_head_servo", None), "_dry_run", True),
-                        )
-                        if effective_dry_run is not True:
-                            safe_action = False
                     if not safe_action:
+                        self._pause_streams_for(tool_name, action)
                         blocking_outputs = interrupt_group.blocking_outputs()
-                        if tool_name == "head_servo":
-                            # Speaker startup audio chime sets motion_active() during canvas
-                            # start-project and has no physical overlap with head joints.
-                            blocking_outputs = [
-                                name for name in blocking_outputs if name != "speaker"
-                            ]
                         if blocking_outputs:
                             return {
                                 "error": "motion output is active or still settling",
@@ -512,30 +501,7 @@ class T800DeviceBundle:
                                 "blocking_outputs": blocking_outputs,
                             }
                 try:
-                    head_servo = getattr(self, "_head_servo", None)
-                    head_lock = getattr(self, "_head_command_lock", None)
-                    if (
-                        head_servo is not None
-                        and head_lock is not None
-                        and (
-                            tool_name == "head_servo"
-                            or self._action_touches_head(tool_name, action, args)
-                        )
-                    ):
-                        with head_lock:
-                            if tool_name != "head_servo" and head_servo.reserves_head():
-                                result = {
-                                    "state": "error",
-                                    "owner": "head_servo",
-                                    "error": (
-                                        "head_servo reserves the head for velocity following; "
-                                        f"pause/stop head_servo before {tool_name}.{action}"
-                                    ),
-                                }
-                            else:
-                                result = plugin.dispatch(action, args)
-                    else:
-                        result = plugin.dispatch(action, args)
+                    result = plugin.dispatch(action, args)
                 except Exception as exc:
                     if self._motion_events is not None:
                         self._motion_events.record_exception(tool_name, action, args, exc)
@@ -549,39 +515,23 @@ class T800DeviceBundle:
                 return result
         return None
 
-    @staticmethod
-    def _action_touches_head(tool_name: str, action: str, args: dict) -> bool:
-        if tool_name == "head":
-            return action in ("nod", "shake", "look", "rotate_to", "reset")
-        if tool_name == "dance":
-            return action == "play"
-        if tool_name == "gesture":
-            return action in ("play", "sequence")
-        if tool_name == "motion_recorder":
-            return action in ("record_start", "play")
-        if tool_name == "joint_bridge":
-            return action == "command"
-        head_indices = {23, 24}
-        head_names = {"J23_HEAD_PITCH", "J24_HEAD_YAW"}
-        if tool_name == "joint_override" and action == "command":
-            raw_indices = args.get("joint_indices")
-            if not isinstance(raw_indices, list):
-                return False
-            return any(idx in head_indices for idx in raw_indices)
-        if tool_name == "joint_plan":
-            if action in ("head_pose", "reset", "hold_current", "preset"):
-                return True
-            if action == "plan":
-                raw_indices = args.get("joint_indices")
-                return isinstance(raw_indices, list) and any(
-                    idx in head_indices for idx in raw_indices
-                )
-            if action == "plan_named":
-                raw_names = args.get("joint_names")
-                return isinstance(raw_names, list) and any(
-                    str(name) in head_names for name in raw_names
-                )
-        return False
+    # Outputs that cannot move a joint; an explicit command to them leaves a
+    # streaming servo running (the robot may talk while it tracks a face).
+    _NON_JOINT_OUTPUTS = frozenset({"speaker"})
+
+    def _pause_streams_for(self, tool_name: str, action: str) -> None:
+        """An explicit motion command outranks a running policy stream.
+
+        Every motion output except audio pauses the stream-shaped cards first;
+        no list of "actions that touch the head" to keep in sync. A stream whose
+        release failed stays `motion_active()`, so the gate that follows refuses
+        the explicit command instead of letting two writers fight.
+        """
+        if tool_name in self._NON_JOINT_OUTPUTS:
+            return
+        for name, servo in getattr(self, "_streaming_servos", {}).items():
+            if name != tool_name:
+                servo.pause_for_explicit_command(f"{tool_name}.{action}")
 
     def _report_head_servo_activity(self, entry: dict) -> None:
         motion_events = getattr(self, "_motion_events", None)
@@ -610,46 +560,6 @@ class T800DeviceBundle:
             summary=summary,
             detail=dict(entry),
         )
-
-    def _head_motion_problem(self) -> str:
-        instances = getattr(self, "_head_instances", {})
-        for key in ("head", "dance", "gesture", "motion_recorder"):
-            plugin = instances.get(key)
-            if (
-                plugin is not None
-                and callable(getattr(plugin, "motion_active", None))
-                and plugin.motion_active()
-            ):
-                return (
-                    f"{key} is currently active; stop {key} before "
-                    "starting/resuming head_servo"
-                )
-        joint_plan = instances.get("joint_plan")
-        if joint_plan is not None and callable(getattr(joint_plan, "head_status", None)):
-            owner = (joint_plan.head_status() or {}).get("owner")
-            if owner:
-                return (
-                    f"joint_plan head is owned by {owner}; stop {owner} before "
-                    "starting/resuming head_servo"
-                )
-        for key in ("joint_override", "joint_bridge"):
-            plugin = instances.get(key)
-            if plugin is None:
-                continue
-            active = False
-            motion_active = getattr(plugin, "motion_active", None)
-            if callable(motion_active):
-                active = bool(motion_active())
-            elif callable(getattr(plugin, "_status", None)):
-                status = plugin._status() or {}
-                stream = status.get("stream")
-                active = bool(stream.get("active")) if isinstance(stream, dict) else False
-            if active:
-                return (
-                    f"{key} stream is active; release/stop {key} before "
-                    "starting/resuming head_servo"
-                )
-        return ""
 
 
 _bundle: T800DeviceBundle | None = None

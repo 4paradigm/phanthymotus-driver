@@ -5,7 +5,6 @@ from __future__ import annotations
 import importlib
 import math
 import sys
-import threading
 import time
 import types
 from pathlib import Path
@@ -219,7 +218,7 @@ def test_control_sink_requires_fresh_observation_and_bounded_ttl(monkeypatch):
 
     plugin = _make_plugin(dry_run=True, state=FakeState())
     monkeypatch.setattr(plugin, "_open_ros", lambda _topic: None)
-    monkeypatch.setattr(plugin, "_start_watchdog", lambda: None)
+    monkeypatch.setattr(plugin, "_start_control_loop", lambda: None)
 
     started = plugin.dispatch("start", {})
     assert started["state"] == "running"
@@ -340,7 +339,6 @@ def test_watchdog_resume_activity_wired_to_motion_events(monkeypatch):
     bundle = object.__new__(MAIN.T800DeviceBundle)
     bundle._motion_events = RecordingMotionEvents()
     bundle._motion_interrupt_group = None
-    bundle._head_command_lock = threading.RLock()
 
     state = FakeState(motion="lower_body_balance")
     servo = HS.HeadServoPlugin(
@@ -351,7 +349,7 @@ def test_watchdog_resume_activity_wired_to_motion_events(monkeypatch):
         on_activity=bundle._report_head_servo_activity,
     )
     monkeypatch.setattr(servo, "_open_ros", lambda _topic: None)
-    monkeypatch.setattr(servo, "_start_watchdog", lambda: None)
+    monkeypatch.setattr(servo, "_start_control_loop", lambda: None)
     servo._cmd_pub = pub
 
     try:
@@ -601,7 +599,6 @@ def test_pause_stop_halt_dry_run_switch_and_fail_closed_release(monkeypatch):
     plugin.halt()
     assert plugin._release_failed is True
     assert plugin.motion_active() is True
-    assert plugin.reserves_head() is True
     # Resume is refused while previous release failed.
     denied = plugin.dispatch("resume", {"confirm": True})
     assert denied["state"] == "error"
@@ -638,7 +635,7 @@ def test_live_output_requires_explicit_confirm_true(monkeypatch):
     state = FakeState()
     plugin = _make_plugin(dry_run=True, state=state)
     monkeypatch.setattr(plugin, "_open_ros", lambda _topic: None)
-    monkeypatch.setattr(plugin, "_start_watchdog", lambda: None)
+    monkeypatch.setattr(plugin, "_start_control_loop", lambda: None)
 
     tool = plugin.get_tool()
     assert "confirm" in tool["inputSchema"]["properties"]
@@ -662,7 +659,7 @@ def test_live_output_requires_explicit_confirm_true(monkeypatch):
     # Pre-configured dry_run=False still requires confirm=true on start and resume.
     live_plugin = _make_plugin(dry_run=False, state=state)
     monkeypatch.setattr(live_plugin, "_open_ros", lambda _topic: None)
-    monkeypatch.setattr(live_plugin, "_start_watchdog", lambda: None)
+    monkeypatch.setattr(live_plugin, "_start_control_loop", lambda: None)
 
     assert live_plugin.dispatch("start", {})["state"] == "error"
     assert live_plugin._running is False
@@ -692,7 +689,7 @@ def test_safety_blocked_messages_do_not_advance_sink_ramp_or_watchdog(monkeypatc
         state=state,
     )
     monkeypatch.setattr(plugin, "_open_ros", lambda _topic: None)
-    monkeypatch.setattr(plugin, "_start_watchdog", lambda: None)
+    monkeypatch.setattr(plugin, "_start_control_loop", lambda: None)
     plugin._cmd_pub = pub
 
     started = plugin.dispatch("start", {"confirm": True})
@@ -752,14 +749,15 @@ def test_control_sink_uses_published_max_delta_per_step_on_start_and_reconfigure
         state=state,
     )
     monkeypatch.setattr(plugin, "_open_ros", lambda _topic: None)
-    monkeypatch.setattr(plugin, "_start_watchdog", lambda: None)
+    monkeypatch.setattr(plugin, "_start_control_loop", lambda: None)
     plugin._cmd_pub = pub
 
     try:
         started = plugin.dispatch("start", {"confirm": True})
         assert started["state"] == "running"
         expected_step = tuple(started["control_interface"]["limits"]["max_delta_per_step"])
-        assert expected_step == pytest.approx((0.2,) * 6)
+        # Pinned axes get a token step (R1's PINNED_ACCEL); wy/wz get accel / expected_hz.
+        assert expected_step == pytest.approx((1e-6,) * 4 + (0.2, 0.2))
         assert plugin._sink.descriptor.max_delta_per_step == expected_step
 
         # Step clamp is performed by ControlSink itself using the published descriptor.
@@ -891,15 +889,15 @@ def _make_plugin_with_fake_ros(monkeypatch):
 @pytest.mark.parametrize(
     ("args", "topic"),
     [
-        ({}, "/actucore/navi/cmd"),
-        ({"input_topic": "/actucore/navi/head_cmd"}, "/actucore/navi/head_cmd"),
+        ({}, "/actucore/navi/head_cmd"),  # navi's head port, never its chassis `cmd`
+        ({"input_topic": "/custom/head_cmd"}, "/custom/head_cmd"),
     ],
 )
 def test_start_subscribes_to_reported_head_velocity_topic(monkeypatch, args, topic):
     import json
 
     plugin, _, _ = _make_plugin_with_fake_ros(monkeypatch)
-    monkeypatch.setattr(plugin, "_start_watchdog", lambda: None)
+    monkeypatch.setattr(plugin, "_start_control_loop", lambda: None)
     try:
         assert plugin.dispatch("start", args)["state"] == "running"
         assert plugin._cmd_sub.topic == topic
@@ -933,7 +931,27 @@ def test_open_ros_registers_persistent_nodes_on_both_executors(monkeypatch):
     assert plugin._cmd_sub.topic == "/actucore/navi/head_cmd"
 
 
-def test_bidirectional_head_arbitration_in_bundle(monkeypatch):
+class _Group:
+    """Stand-in MotionInterruptGroup: active outputs come from each card's motion_active()."""
+
+    def __init__(self, cards):
+        self.cards = cards
+
+    def blocking_outputs(self):
+        return [name for name, card in self.cards.items()
+                if callable(getattr(card, "motion_active", None)) and card.motion_active()]
+
+
+def _wire_bundle(MAIN, servo, active_plugins, group=None):
+    bundle = object.__new__(MAIN.T800DeviceBundle)
+    bundle._motion_events = None
+    bundle._motion_interrupt_group = group
+    bundle._streaming_servos = {"head_servo": servo}
+    bundle._active_plugins = list(active_plugins)
+    return bundle
+
+
+def test_explicit_commands_pause_head_servo_in_bundle(monkeypatch):
     rclpy_mod = types.ModuleType("rclpy")
     rclpy_mod.__path__ = []
     exec_mod = types.ModuleType("rclpy.executors")
@@ -959,11 +977,6 @@ def test_bidirectional_head_arbitration_in_bundle(monkeypatch):
     sys.modules.pop("main", None)
     MAIN = importlib.import_module("main")
 
-    bundle = object.__new__(MAIN.T800DeviceBundle)
-    bundle._motion_events = None
-    bundle._motion_interrupt_group = None
-    bundle._head_command_lock = threading.RLock()
-
     head_active = [True]
     dispatched = []
 
@@ -984,60 +997,54 @@ def test_bidirectional_head_arbitration_in_bundle(monkeypatch):
 
     head_plugin = DummyPlugin("head", head_active)
     loco_plugin = DummyPlugin("loco")
-    override_plugin = DummyPlugin("joint_override")
+    speaker_plugin = DummyPlugin("speaker")
+    peers = {"head": head_plugin}
 
     servo = HS.HeadServoPlugin(
         {"dry_run": True},
         "ubuntu",
         ros2=types.SimpleNamespace(),
         state=FakeState(),
-        conflict=bundle._head_motion_problem,
+        conflict=lambda: HS.head_conflict(peers),
     )
     monkeypatch.setattr(servo, "_open_ros", lambda _topic: None)
-    monkeypatch.setattr(servo, "_start_watchdog", lambda: None)
+    monkeypatch.setattr(servo, "_start_control_loop", lambda: None)
+    group = _Group({"head": head_plugin, "head_servo": servo})
+    bundle = _wire_bundle(MAIN, servo, [head_plugin, loco_plugin, speaker_plugin, servo], group)
 
-    bundle._head_servo = servo
-    bundle._head_instances = {"head": head_plugin}
-    bundle._active_plugins = [head_plugin, loco_plugin, override_plugin, servo]
-
-    # 1) While head action is active, head_servo start is rejected.
+    # 1) While head is moving, head_servo refuses to start (its own conflict check).
     blocked = bundle.dispatch("head_servo", {"action": "start"})
     assert blocked["state"] == "error"
     assert "head" in blocked["error"]
-    assert not servo.reserves_head()
 
-    # 2) Once head is idle, head_servo starts and blocks head-touching actions only.
+    # 2) An explicit head command pauses the running stream and then runs.
     head_active[0] = False
-    started = bundle.dispatch("head_servo", {"action": "start"})
-    assert started["state"] == "running"
-    assert servo.reserves_head()
+    assert bundle.dispatch("head_servo", {"action": "start"})["state"] == "running"
+    assert bundle.dispatch("head", {"action": "nod"}) == {"state": "ok"}
+    assert ("head", "nod") in dispatched
+    assert servo._paused is True
+    assert servo._events[-1]["reason"] == "explicit command head.nod"
 
-    denied_head = bundle.dispatch("head", {"action": "nod"})
-    assert denied_head["state"] == "error"
-    assert denied_head["owner"] == "head_servo"
+    # 3) So does any other joint output (R1: `loco` pauses `loco_servo`).
+    assert bundle.dispatch("head_servo", {"action": "resume"})["state"] == "running"
+    assert bundle.dispatch("loco", {"action": "move", "vx": 0.1}) == {"state": "ok"}
+    assert servo._paused is True
 
-    denied_override_head = bundle.dispatch(
-        "joint_override", {"action": "command", "joint_indices": [23, 24]}
-    )
-    assert denied_override_head["state"] == "error"
+    # 4) Read-only actions and audio leave the stream running.
+    assert bundle.dispatch("head_servo", {"action": "resume"})["state"] == "running"
+    assert bundle.dispatch("head", {"action": "status"}) == {"state": "ok"}
+    assert bundle.dispatch("speaker", {"action": "play"}) == {"state": "ok"}
+    assert servo._paused is False
 
-    # Non-head actions (loco, arm-only joint_override, head.status) remain allowed.
-    ok_loco = bundle.dispatch("loco", {"action": "move", "vx": 0.1})
-    assert ok_loco == {"state": "ok"}
-    ok_arm = bundle.dispatch(
-        "joint_override", {"action": "command", "joint_indices": [13, 14]}
-    )
-    assert ok_arm == {"state": "ok"}
-    ok_status = bundle.dispatch("head", {"action": "status"})
-    assert ok_status == {"state": "ok"}
+    # 5) A failed release keeps head_servo motion_active(): the explicit command is
+    #    refused by the ordinary gate instead of two writers fighting over J23/J24.
+    servo._release_failed = True
+    dispatched.clear()
+    refused = bundle.dispatch("head", {"action": "nod"})
+    assert refused["blocking_outputs"] == ["head_servo"]
+    assert dispatched == []
 
-    # 3) Pausing head_servo releases reservation so head actions succeed again.
-    paused = bundle.dispatch("head_servo", {"action": "pause"})
-    assert paused["state"] == "paused"
-    assert not servo.reserves_head()
-    ok_nod = bundle.dispatch("head", {"action": "nod"})
-    assert ok_nod == {"state": "ok"}
-
+    servo._release_failed = False
     servo.stop()
 
 
@@ -1074,46 +1081,37 @@ def test_head_servo_start_blocked_while_motion_interrupt_settling(monkeypatch):
         def blocking_outputs(self):
             return list(self.outputs)
 
+    recorder_active = [True]
+    recorder = types.SimpleNamespace(motion_active=lambda: recorder_active[0])
     servo = HS.HeadServoPlugin(
         {"dry_run": True},
         "ubuntu",
         ros2=types.SimpleNamespace(),
         state=FakeState(),
+        conflict=lambda: HS.head_conflict({"motion_recorder": recorder}),
     )
     monkeypatch.setattr(servo, "_open_ros", lambda _topic: None)
-    monkeypatch.setattr(servo, "_start_watchdog", lambda: None)
-
+    monkeypatch.setattr(servo, "_start_control_loop", lambda: None)
     group = SettlingGroup(["motion_recorder"])
-    bundle = object.__new__(MAIN.T800DeviceBundle)
-    bundle._motion_events = None
-    bundle._motion_interrupt_group = group
-    bundle._head_command_lock = threading.RLock()
-    bundle._head_servo = servo
-    bundle._head_instances = {}
-    bundle._active_plugins = [servo]
+    bundle = _wire_bundle(MAIN, servo, [servo], group)
 
-    # Live start or resume is blocked while a physical motion output is settling.
+    # start/resume move nothing themselves; head_servo arbitrates them (and every
+    # incoming command) against the cards that can drive the head.
     blocked_live_start = bundle.dispatch(
         "head_servo", {"action": "start", "dry_run": False, "confirm": True}
     )
-    assert "error" in blocked_live_start
-    assert blocked_live_start["blocking_outputs"] == ["motion_recorder"]
-
-    blocked_resume = bundle.dispatch("head_servo", {"action": "resume"})
-    assert "error" in blocked_resume
-    assert blocked_resume["blocking_outputs"] == ["motion_recorder"]
+    assert blocked_live_start["state"] == "error"
+    assert "motion_recorder" in blocked_live_start["error"]
 
     # Safe stop/pause/info actions remain allowed while settling.
-    info = bundle.dispatch("head_servo", {"action": "info"})
-    assert info["state"] == "idle"
-    paused = bundle.dispatch("head_servo", {"action": "pause"})
-    assert paused["state"] == "idle"
-    stopped = bundle.dispatch("head_servo", {"action": "stop"})
-    assert stopped["state"] == "idle"
+    assert bundle.dispatch("head_servo", {"action": "info"})["state"] == "idle"
+    assert bundle.dispatch("head_servo", {"action": "pause"})["state"] == "idle"
+    assert bundle.dispatch("head_servo", {"action": "stop"})["state"] == "idle"
 
-    # Regression: speaker's async startup chime during canvas start-project must NOT
-    # block head_servo start (dry_run or live) or resume.
+    # Audio (speaker's start-project chime) blocks none of config/start/resume.
+    recorder_active[0] = False
     group.outputs = ["speaker"]
+    assert bundle.dispatch("head_servo", {"action": "config", "max_wz": 0.8})["state"] == "idle"
     dry_started = bundle.dispatch("head_servo", {"action": "start"})
     assert dry_started["state"] == "running"
     assert dry_started["dry_run"] is True
@@ -1131,8 +1129,6 @@ def test_head_servo_start_blocked_while_motion_interrupt_settling(monkeypatch):
 
 def test_head_servo_arbitration_blocks_on_real_joint_override_and_bridge_streams(monkeypatch):
     """Regression: _JointStreamBase._status() always reports state='ready'; detect active stream."""
-    from dataclasses import asdict
-
     from control import RepeatingCommand
 
     rclpy_mod = types.ModuleType("rclpy")
@@ -1179,46 +1175,21 @@ def test_head_servo_arbitration_blocks_on_real_joint_override_and_bridge_streams
                 rate_hz=20.0,
             )
 
-    class StatusOnlyStreamPlugin:
-        """Uses the exact real _JointStreamBase._status() shape without motion_active()."""
-
-        def __init__(self):
-            self._stream = RepeatingCommand(
-                lambda _payload: None,
-                lambda: None,
-                rate_hz=20.0,
-            )
-
-        def _status(self):
-            return {"state": "ready", "stream": asdict(self._stream.snapshot())}
-
-        def stop(self):
-            self._stream.stop()
-
+    # Both JointOverridePlugin and JointBridgePlugin inherit motion_active().
     override_plugin = RealStreamPlugin()
-    bridge_plugin = StatusOnlyStreamPlugin()
-
-    bundle = object.__new__(MAIN.T800DeviceBundle)
-    bundle._motion_events = None
-    bundle._motion_interrupt_group = None
-    bundle._head_command_lock = threading.RLock()
+    bridge_plugin = RealStreamPlugin()
+    peers = {"joint_override": override_plugin, "joint_bridge": bridge_plugin}
 
     servo = HS.HeadServoPlugin(
         {"dry_run": True},
         "ubuntu",
         ros2=types.SimpleNamespace(),
         state=FakeState(),
-        conflict=bundle._head_motion_problem,
+        conflict=lambda: HS.head_conflict(peers),
     )
     monkeypatch.setattr(servo, "_open_ros", lambda _topic: None)
-    monkeypatch.setattr(servo, "_start_watchdog", lambda: None)
-
-    bundle._head_servo = servo
-    bundle._head_instances = {
-        "joint_override": override_plugin,
-        "joint_bridge": bridge_plugin,
-    }
-    bundle._active_plugins = [servo]
+    monkeypatch.setattr(servo, "_start_control_loop", lambda: None)
+    bundle = _wire_bundle(MAIN, servo, [servo])
 
     try:
         # 1) Continuous joint_override stream (joints 23/24): _status() has state="ready"
@@ -1232,7 +1203,6 @@ def test_head_servo_arbitration_blocks_on_real_joint_override_and_bridge_streams
         blocked_override = bundle.dispatch("head_servo", {"action": "start"})
         assert blocked_override["state"] == "error"
         assert "joint_override" in blocked_override["error"]
-        assert not servo.reserves_head()
 
         # Releasing joint_override lets head_servo start.
         override_plugin.stop()
@@ -1240,7 +1210,7 @@ def test_head_servo_arbitration_blocks_on_real_joint_override_and_bridge_streams
         started = bundle.dispatch("head_servo", {"action": "start"})
         assert started["state"] == "running"
 
-        # 2) Pause head_servo, start continuous joint_bridge stream (real status shape only)
+        # 2) Pause head_servo, start continuous joint_bridge stream
         #    -> resume must be blocked until bridge stream stops.
         bundle.dispatch("head_servo", {"action": "pause"})
         bridge_plugin._stream.start({"position": [0.0] * 25}, duration=-1.0)
@@ -1339,24 +1309,16 @@ def test_head_servo_arbitration_blocks_dance_in_both_directions(monkeypatch):
     motion_mode = FakeMotionMode(motion_state)
     dance_plugin = DEVICE.DancePlugin(motion_mode, motion_state)
 
-    bundle = object.__new__(MAIN.T800DeviceBundle)
-    bundle._motion_events = None
-    bundle._motion_interrupt_group = None
-    bundle._head_command_lock = threading.RLock()
-
     servo = HS.HeadServoPlugin(
         {"dry_run": True},
         "ubuntu",
         ros2=types.SimpleNamespace(),
         state=FakeState(),
-        conflict=bundle._head_motion_problem,
+        conflict=lambda: HS.head_conflict({"dance": dance_plugin}),
     )
     monkeypatch.setattr(servo, "_open_ros", lambda _topic: None)
-    monkeypatch.setattr(servo, "_start_watchdog", lambda: None)
-
-    bundle._head_servo = servo
-    bundle._head_instances = {"dance": dance_plugin}
-    bundle._active_plugins = [dance_plugin, servo]
+    monkeypatch.setattr(servo, "_start_control_loop", lambda: None)
+    bundle = _wire_bundle(MAIN, servo, [dance_plugin, servo], _Group({"head_servo": servo}))
 
     try:
         # 1) Active firmware dance state blocks head_servo.start.
@@ -1364,29 +1326,25 @@ def test_head_servo_arbitration_blocks_dance_in_both_directions(monkeypatch):
         blocked_start = bundle.dispatch("head_servo", {"action": "start"})
         assert blocked_start["state"] == "error"
         assert "dance" in blocked_start["error"]
-        assert not servo.reserves_head()
 
-        # 2) Once dance finishes, head_servo starts and blocks dance.play.
+        # 2) Once dance finishes, head_servo starts; read-only dance actions leave it running.
         motion_state.current = "lower_body_balance"
         assert dance_plugin.motion_active() is False
         started = bundle.dispatch("head_servo", {"action": "start"})
         assert started["state"] == "running"
-        assert servo.reserves_head()
-
-        denied_play = bundle.dispatch("dance", {"action": "play", "name": "dance"})
-        assert denied_play["state"] == "error"
-        assert denied_play["owner"] == "head_servo"
-        assert motion_mode.requests == []
-
-        # Read-only and stop_dance actions remain allowed while head_servo runs.
         assert bundle.dispatch("dance", {"action": "status"})["state"] == "idle"
         assert bundle.dispatch("dance", {"action": "list"})["state"] == "ready"
+        assert servo._paused is False
+
+        # An explicit dance.play pauses head_servo (releasing the head) and runs.
+        played = bundle.dispatch("dance", {"action": "play", "name": "dance"})
+        assert played["state"] == "completed"
+        assert servo._paused is True
+        assert motion_mode.requests
         assert bundle.dispatch("dance", {"action": "stop_dance"})["state"] == "completed"
 
-        # 3) Pause head_servo, launch async dance.play(wait=False): even before firmware
-        #    reports current="dance", dance.motion_active() must remain True and block resume.
-        assert bundle.dispatch("head_servo", {"action": "pause"})["state"] == "paused"
-        assert not servo.reserves_head()
+        # 3) Async dance.play(wait=False): even before firmware reports
+        #    current="dance", dance.motion_active() must remain True and block resume.
         motion_state.current = "pd_stand"
         req = bundle.dispatch("dance", {"action": "play", "name": "dance", "wait": False})
         assert req["state"] == "requested"

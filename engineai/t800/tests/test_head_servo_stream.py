@@ -30,7 +30,7 @@ def servo_clock(monkeypatch):
     plugin = _make_plugin(dry_run=False, state=state)
     plugin._cmd_pub = pub
     monkeypatch.setattr(plugin, "_open_ros", lambda _topic: None)
-    monkeypatch.setattr(plugin, "_start_watchdog", lambda: None)
+    monkeypatch.setattr(plugin, "_start_control_loop", lambda: None)
     assert plugin.dispatch("start", {"confirm": True})["state"] == "running"
     seq = [0]
 
@@ -232,7 +232,7 @@ def test_release_during_joint_telemetry_error(servo_clock, monkeypatch, trigger)
         publisher = s.plugin._cmd_pub
         s.plugin._cmd_pub = None
         assert s.plugin.stop()["state"] == "error"
-        assert s.plugin.reserves_head()
+        assert s.plugin.motion_active()  # failed release keeps the head fail-closed
         s.plugin._cmd_pub = publisher
     if trigger in {"stop", "retry_stop"}:
         assert s.plugin.stop()["state"] == "idle"
@@ -436,7 +436,7 @@ def test_fixed_source_sequence_restarts_with_the_driver(servo_clock):
     s.send(seq=1)
     assert s.plugin._counts["accepted"] == 1
     assert s.plugin._counts["dropped"] == 1
-    old_stop_event = s.plugin._watchdog_stop
+    old_stop_event = s.plugin._loop_stop
     s.plugin.stop()
     s.advance()
     assert s.plugin.dispatch("start", {"confirm": True})["state"] == "running"
@@ -467,7 +467,7 @@ def test_control_thread_stops_and_restarts_without_late_publication(monkeypatch)
         assert plugin.dispatch("start", {"confirm": True})["state"] == "running"
         plugin._on_message(types.SimpleNamespace(data=json.dumps(_twist_msg(0, 0.3))))
         assert activated.wait(0.5)
-        first_thread = plugin._watchdog_thread
+        first_thread = plugin._loop_thread
         assert first_thread.is_alive()
         plugin.stop()
         assert not first_thread.is_alive()
@@ -476,11 +476,11 @@ def test_control_thread_stops_and_restarts_without_late_publication(monkeypatch)
         assert len(published) == before
         activated.clear()
         assert plugin.dispatch("start", {"confirm": True})["state"] == "running"
-        assert plugin._watchdog_thread is not first_thread
+        assert plugin._loop_thread is not first_thread
         plugin._on_message(types.SimpleNamespace(data=json.dumps(_twist_msg(0, 0.3))))
         assert activated.wait(0.5)
     finally:
-        thread = plugin._watchdog_thread
+        thread = plugin._loop_thread
         plugin.stop()
         assert thread is None or not thread.is_alive()
 
@@ -509,7 +509,7 @@ def test_unexpected_control_thread_error_releases_and_requires_explicit_resume(m
 
         monkeypatch.setattr(plugin, "_safety_check", unexpected_failure)
         assert released.wait(0.5)
-        plugin._watchdog_thread.join(timeout=0.5)
+        plugin._loop_thread.join(timeout=0.5)
         info = plugin._info()
         assert info["state"] == "paused"
         assert info["holding_state"] == "paused"
