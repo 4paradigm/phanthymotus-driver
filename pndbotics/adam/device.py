@@ -1661,7 +1661,8 @@ class ArmControlPlugin:
         self._lifecycle = threading.Lock()
         self._estop = kwargs.get("estop")
         self._reader_thread = self._power_thread = None
-        self._tick = self._sample_time = self._quiet_since = None
+        self._tick = self._sample_time = None
+        self._speed_ok = False
         self._motor_flags = {}
         self._feedback_error = "waiting for rt/lowstate"
         self._settled_since = self._final_at = None
@@ -1724,8 +1725,10 @@ class ArmControlPlugin:
     # One dedicated LowState reader. Its blocking Read never runs on the
     # periodic writer. All timeouts here are monotonic, independent of ROS time.
     _FRESH_S = 0.25
-    _QUIET_S = 0.10
-    _QUIET_SPEED = math.radians(2.0)
+    # Whole-body admission and target-joint arrival have separate limits.
+    _QUIET_SPEED = math.radians(5.0)
+    _ARRIVAL_S = 0.10
+    _ARRIVAL_SPEED = math.radians(2.0)
     _POSITION_TOL = math.radians(0.5)
     _TERMINAL_INCREMENT = math.radians(0.2)
     _REVIEW_DRIFT = math.radians(0.2)
@@ -1751,7 +1754,8 @@ class ArmControlPlugin:
     def _invalidate_feedback(self, reason):
         self._state_ready.clear()
         self._feedback_error = reason
-        self._quiet_since = self._settled_since = self._prepared = None
+        self._speed_ok = False
+        self._settled_since = self._prepared = None
         if self._active:
             self._fault(reason)
 
@@ -1785,10 +1789,8 @@ class ArmControlPlugin:
             if self._prepared and (flags or max(abs(a - b) for a, b in zip(
                     q, self._prepared["pose"])) > self._REVIEW_DRIFT):
                 self._prepared["invalid"] = True
-            if flags or max(map(abs, dq)) > self._QUIET_SPEED:
-                self._quiet_since = None
-            elif self._quiet_since is None:
-                self._quiet_since = now
+            # Admission uses the latest complete sample. Arrival is independent.
+            self._speed_ok = not flags and max(map(abs, dq)) <= self._QUIET_SPEED
             if flags and self._active:
                 self._fault(f"nonzero motor state: {flags}")
             if self._terminal and self._active and self._release_started_at is None:
@@ -1797,7 +1799,7 @@ class ArmControlPlugin:
             if (not self._active or self._final_at is None or now <= self._final_at
                     or self._last_error or self._release_started_at is not None
                     or not self._target_q or any(
-                        abs(q[i] - v) > self._tolerances[i] or abs(dq[i]) > self._QUIET_SPEED
+                        abs(q[i] - v) > self._tolerances[i] or abs(dq[i]) > self._ARRIVAL_SPEED
                         for i, v in self._target_q.items())):
                 self._settled_since = None
             elif self._settled_since is None:
@@ -1819,7 +1821,7 @@ class ArmControlPlugin:
     def _settled(self, now):
         return bool(self._active and self._fresh(now) and not self._last_error
                     and self._release_started_at is None and self._settled_since is not None
-                    and self._sample_time - self._settled_since >= self._QUIET_S)
+                    and self._sample_time - self._settled_since >= self._ARRIVAL_S)
 
     def _matched(self):
         try:
@@ -2127,7 +2129,8 @@ class ArmControlPlugin:
                 else:
                     self._thread = self._reader_thread = self._power_thread = None
                 self._state_ready.clear()
-                self._sample_time = self._quiet_since = self._settled_since = None
+                self._sample_time = self._settled_since = None
+                self._speed_ok = False
                 if self._last_error:
                     return self._error("RELEASE_UNCONFIRMED", self._last_error)
                 return {"success": True, "state": "idle", "message": "Final release frame written locally"}
@@ -2156,8 +2159,8 @@ class ArmControlPlugin:
             return self._error("RESOURCE_BUSY", "Another upper-body action owns LowCmd")
         if self._active and not self._settled(now):
             return self._error("ARM_MOVING", "Previous step has not settled on measured feedback")
-        if self._quiet_since is None or self._sample_time - self._quiet_since < self._QUIET_S:
-            return self._error("NOT_STILL", "Waiting for stable 31-axis feedback")
+        if not self._speed_ok:
+            return self._error("NOT_STILL", "Latest 31-axis feedback exceeds the speed limit")
         for controls in (ARM_JOINT_CONTROLS, HEAD_JOINT_CONTROLS, WAIST_JOINT_CONTROLS):
             for _, name, lo, hi in controls.values():
                 if not lo <= math.degrees(self._current_q[self._joint_index(name)]) <= hi:

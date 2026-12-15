@@ -76,7 +76,33 @@ class TerminalTests(unittest.TestCase):
         self.addCleanup(factory.stop)
         self.addCleanup(self.finish)
         self.arm.start()
-        until(lambda: self.arm._quiet_since and self.arm._sample_time - self.arm._quiet_since >= .11)
+        self.wait_quiet()
+
+    def wait_quiet(self):
+        until(lambda: self.arm._speed_ok and self.status()["feedback_fresh"])
+
+    def test_speed_checked_on_latest_frame_only(self):
+        with self.arm._lock:
+            for sign in (1., -1.):
+                for v, passes in ((5.00001, False), (5., True), (6.2, False), (0., True)):
+                    sample = self.reader.Read(.01)
+                    sample.tick = self.arm._tick + 1
+                    sample.motor_state[9].dq = math.radians(sign * v)
+                    self.arm._feed(sample)
+                    error = self.arm._step_error(time.monotonic())
+                    if passes:
+                        self.assertIsNone(error)
+                    else:
+                        self.assertEqual(error["code"], "NOT_STILL")
+        self.assertFalse(self.writer.frames)
+
+    def test_overspeed_after_prepare_still_blocks_commit(self):
+        plan = self.plan()
+        self.reader.dq[0] = math.radians(5.0953)
+        until(lambda: not self.arm._speed_ok)
+        self.assertEqual(self.commit(plan)["code"], "NOT_STILL")
+        self.assertEqual(self.plan()["code"], "NOT_STILL")
+        self.assertFalse(self.writer.frames)
 
     def finish(self):
         self.arm._stop_and_wait(shutdown=True)
@@ -138,7 +164,10 @@ class TerminalTests(unittest.TestCase):
 
     def test_sensor_speed_prevents_settling(self):
         self.assertTrue(self.commit(self.plan())["success"])
-        self.reader.dq[20] = .1
+        self.assertEqual(self.arm._QUIET_SPEED, math.radians(5.))
+        self.assertEqual(self.arm._ARRIVAL_S, .10)
+        self.assertEqual(self.arm._ARRIVAL_SPEED, math.radians(2.))
+        self.reader.dq[20] = math.radians(3.)
         time.sleep(.36)
         self.assertFalse(self.status()["settled"])
         self.reader.dq[20] = 0.
@@ -222,7 +251,7 @@ class TerminalTests(unittest.TestCase):
         self.assertFalse(self.status()["worker_running"])
         self.reader.q[5] = .2
         self.arm.dispatch("start", {})
-        until(lambda: self.arm._quiet_since and self.arm._sample_time-self.arm._quiet_since > .11)
+        self.wait_quiet()
         self.assertEqual(count, len(self.writer.frames))
         self.assertTrue(self.commit(self.plan(left_elbow=-.4))["success"])
         self.assertEqual(self.writer.frames[count].motor_cmd[5].q, .2)
