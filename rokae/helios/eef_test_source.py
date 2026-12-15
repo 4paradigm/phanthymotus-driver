@@ -283,4 +283,4 @@ class EefTestSource:
                     "receiver": {key: status.get(key) for key in (
                         "enabled", "side", "state", "reason", "command_rejection",
                         "watchdog_reason", "stop_confirmed", "actual_tcp", "actual_tcp_stamp_ms",
-                        "planner_states", "planner_stamp_ms")}}
+                        "planner_states", "planner_stamp_ms", "global_active", "head_check", "head_reason")}}

@@ -28,6 +28,8 @@
 
 ## 画布和数据
 
+当 `plan/status` 从会话开始就不含 `head` 时，`planner_states.head` 仍显示 `missing group`。此时 `head_check=joint/state`，驱动检查两轴实测位置和速度，要求连续三帧静止并持续监测。`head_reason` 记录未通过的原因。曾经出现的头部规划器消失、未知规划器组、关节反馈缺失或过期均阻止执行。`global_active` 在启动前必须为 0。关节静止检查不证明没有排队任务，仍需在独占验收环境中核对控制器状态。
+
 画布动作 `stop_and_disconnect`（停止并断开）结束跟随并断开输入订阅。`pause` 保留订阅。断开后需重新 `start`；`idle` 仅表示卡片空闲，实际停稳应另核对 `stop_confirmed` 和现场状态。
 
 每条指令必须携带 `obs_stamp_ms`，即生成该指令所依据的观测采集时间（Unix 毫秒）。缺少该字段或观测已过期（有效期 500 ms）时，驱动拒绝指令。不要用指令生成时间 `stamp_ms` 代替采集时间。
