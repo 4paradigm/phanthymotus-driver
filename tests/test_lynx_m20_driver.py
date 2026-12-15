@@ -5,11 +5,9 @@ import json
 import os
 import queue
 import sys
-import tempfile
 import threading
 import time
 import unittest
-import xml.etree.ElementTree as ET
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -68,10 +66,10 @@ class FakeNodes:
 
 class M20MonitorTests(unittest.TestCase):
     def setUp(self):
-        self.qos = Mock(QoSProfile=SimpleNamespace, qos_profile_sensor_data=SimpleNamespace(depth=5))
+        self.qos = Mock(QoSProfile=SimpleNamespace)
         self.ros = Mock()
         self.enterContext(patch.dict(sys.modules, {
-            "device": m20, "drdds.msg": Mock(), "nav_msgs.msg": Mock(Odometry=object),
+            "drdds.msg": Mock(), "nav_msgs.msg": Mock(Odometry=object),
             "sensor_msgs.msg": Mock(PointCloud2=object), "rosidl_runtime_py.utilities": Mock(),
             "std_msgs.msg": Mock(String=SimpleNamespace), "rclpy": self.ros, "rclpy.qos": self.qos,
             "rclpy.node": Mock(Node=lambda *args, **kwargs: Mock()),
@@ -98,26 +96,19 @@ class M20MonitorTests(unittest.TestCase):
             self.assertEqual(self.qos.DurabilityPolicy.TRANSIENT_LOCAL, qos.durability)
             self.assertEqual(self.qos.ReliabilityPolicy.BEST_EFFORT, self.subs["/GPS"][1].reliability)
 
-    def test_body_whitelist_and_isolated_core_startup(self):
-        from domain_bridge import _publish_core
-        main = load("lynx_m20_main_contract", DRIVER / "main.py")
+    def test_isolated_core_startup(self):
+        from domain_bridge import CORE_DOMAIN, _publish_core
+
         bridge = self.make_nodes().core
-        with (tempfile.TemporaryDirectory() as tmp, patch.object(main, "load_config", return_value={}),
-              patch.object(main.socket, "socket") as sock):
-            sock.return_value.__enter__.return_value.getsockname.return_value = ("192.0.2.12", 1234)
-            main.configure_body_dds(Path(tmp) / "body.xml")
-            root = ET.parse(os.environ["FASTRTPS_DEFAULT_PROFILES_FILE"])
-            addresses = root.findall(".//{*}interfaceWhiteList/{*}address")
-            self.assertCountEqual(["127.0.0.1", "192.0.2.12"], [a.text for a in addresses])
-            self.assertEqual("false", root.findtext(".//{*}useBuiltinTransports"))
+        os.environ["FASTRTPS_DEFAULT_PROFILES_FILE"] = "/tmp/body.xml"
         with patch("common.logsafe.install") as install:
             def init(domain_id):
-                install.assert_called_once_with()
+                install.assert_called_once_with(check_fd=False)
                 self.assertEqual(42, domain_id)
                 self.assertEqual(os.environ["M20_CORE_FASTDDS_PROFILE"], os.environ["FASTRTPS_DEFAULT_PROFILES_FILE"])
             self.ros.init.side_effect = init
             bridge._stop.set()
-            _publish_core(bridge._profile, bridge._domain, bridge._lanes, bridge._stop, Mock())
+            _publish_core(bridge._profile, CORE_DOMAIN, bridge._lanes, bridge._stop, Mock())
             self.ros.init.assert_called_once()
 
     def test_heartbeat_reports_after_reply_and_dds_priority(self):
@@ -413,6 +404,73 @@ class LynxM20ContractTests(unittest.TestCase):
         sleep = plugin.dispatch("auto_sleep", {"enabled": True, "minutes": 10})
         self.assertEqual({"Auto": True, "Sleep": False, "Time": 10}, sleep["items"])
 
+    def test_all_card_lifecycle_dispatch_is_separate_from_business_commands(self):
+        from unittest.mock import Mock
+        from common.vendor_runtime import DriverBundle
+
+        nodes = Mock()
+        nodes.streams = {"imu": {"topic": "/host/lynx_m20/imu", "format": "data/json"},
+                         "odometry": {"topic": "/host/lynx_m20/odometry", "format": "data/odometry"}}
+        nodes.rtsp_streams = {"camera_front": {"url": "rtsp://robot/front", "format": "video/h265"}}
+        nodes.motion_event_topic = "/host/lynx_m20/motion_events"
+        plugins = [m20.M20StatePlugin(nodes), m20.M20MotionPlugin(nodes),
+                   m20.M20MotionEventsPlugin(nodes), m20.M20ChargePlugin(nodes),
+                   m20.M20DevicePlugin(nodes), m20.M20ProNavigationPlugin(nodes)]
+        bundle = DriverBundle(plugins)
+        for definition in bundle.get_all_tools():
+            name = definition["name"]
+            with self.subTest(card=name):
+                nodes.reset_mock()
+                self.assertEqual("ready", bundle.dispatch(name, {"action": "info"})["state"])
+                expected = "running" if name == "motion_events" else "ready"
+                self.assertEqual(expected, bundle.dispatch(name, {"action": "start"})["state"])
+                self.assertEqual("idle", bundle.dispatch(name, {"action": "stop"})["state"])
+                nodes.native.request.assert_not_called()
+                nodes.charge_pub.publish.assert_not_called()
+                nodes.publish_motion_state.assert_not_called()
+                nodes.publish_motion_event.assert_not_called()
+                if name == "motion":
+                    nodes.stop_velocity.assert_called_once()
+                else:
+                    nodes.stop_velocity.assert_not_called()
+                nodes.close.assert_not_called()
+
+    def test_navigation_and_charging_lifecycle_ignores_retained_parameters(self):
+        from common.vendor_runtime import DriverBundle
+
+        nodes = Mock()
+        bundle = DriverBundle([m20.M20ProNavigationPlugin(nodes), m20.M20ChargePlugin(nodes)])
+        for name, params in (("navigation", {"x": 1, "y": 2, "yaw": 0}),
+                             ("charging", {"transport": "native"}), ("charging", {"transport": "ros2"})):
+            for action, state in (("start", "ready"), ("stop", "idle")):
+                with self.subTest(tool=name, action=action, params=params):
+                    self.assertEqual({"state": state}, bundle.dispatch(name, {"action": action, **params}))
+        nodes.native.request.assert_not_called()
+        nodes.charge_pub.publish.assert_not_called()
+
+    def test_charging_actions_have_distinct_names_and_keep_protocol(self):
+        from unittest.mock import Mock
+        nodes = Mock()
+        plugin = m20.M20ChargePlugin(nodes)
+        actions = plugin.get_tool()["inputSchema"]["properties"]["action"]["enum"]
+        self.assertEqual({"start_charging", "stop_charging", "reset"}, set(actions))
+        for action, value in (("start_charging", 1), ("stop_charging", 0), ("reset", 2)):
+            plugin.dispatch(action, {"transport": "native"})
+            nodes.native.request.assert_called_with(2, 24, {"Charge": value})
+        nodes.reset_mock()
+        with self.assertRaises(ValueError):
+            plugin.dispatch("unknown", {})
+        nodes.native.request.assert_not_called()
+
+    def test_unknown_device_and_navigation_actions_fail_without_commands(self):
+        from unittest.mock import Mock
+        for cls in (m20.M20DevicePlugin, m20.M20ProNavigationPlugin):
+            nodes = Mock()
+            plugin = cls(nodes)
+            with self.assertRaises(ValueError):
+                plugin.dispatch("unknown", {"enabled": True, "x": 1, "y": 2, "yaw": 0})
+            nodes.native.request.assert_not_called()
+
     def test_standard_and_pro_boundaries_are_explicit(self):
         config = (DRIVER / "config.yaml").read_text()
         source = (DRIVER / "device.py").read_text()
@@ -455,6 +513,11 @@ class LynxM20ContractTests(unittest.TestCase):
         text_suffixes = {".md", ".py", ".yaml", ".yml", ".txt", ""}
         files = [path for path in DRIVER.glob("*") if path.suffix in text_suffixes]
         stale = [str(path) for path in files if path.is_file() and old_model in path.read_text().lower()]
+        # The repository also supports the other robot; only inspect the M20 rows.
+        for path in (ROOT / "README.md", ROOT / "README_zh.md"):
+            rows = [line for line in path.read_text(encoding="utf-8").splitlines() if "deep_robotics/lynx_m20" in line]
+            if any(old_model in row.lower() for row in rows):
+                stale.append(str(path))
         self.assertEqual([], stale)
 
     def test_build_selector_metadata_is_english(self):

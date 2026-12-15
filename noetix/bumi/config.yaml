@@ -50,6 +50,13 @@ plugins:
     #   systemctl disable --now noetix-video-capture.service
     # Set false only when official App video transfer must retain the camera.
     disable_vendor_capture_service: true
+    # Measured camera-to-body transform (10 deg downward pitch, 0.9 m height
+    # above the ground-projected base_link origin), translation in metres and
+    # rotation in xyzw. Optical +Z maps to [cos(10 deg), 0, -sin(10 deg)].
+    calibration:
+      camera_to_body:
+        translation: [0.0, 0.0, 0.9]
+        quaternion: [-0.54167522, 0.54167522, -0.454519478, 0.454519478]
   # 只读 RGB-D 视觉里程计（RTAB-Map rgbd_odometry，在 bundle 进程内运行）。
   # 内置 IMU 只辅助旋转初值；无惯性位移积分/EKF，不参与运动控制；
   # 停止本卡片只回收它自己的估计子进程和私有话题，不影响相机/媒体/动作卡。

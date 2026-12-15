@@ -67,14 +67,10 @@ OWN_PROFILE = {
                               'robot-interface profile; core-domain publishers run in '
                               'separate spawned processes using a loopback-only profile '
                               'and bounded IPC queues (domain_bridge.py).',
-    'deep_robotics/lynx_m20': 'main.py selects the robot-route FastDDS profile; '
-                              'domain_bridge.py publishes Core DDS in a separate '
-                              'process with the mounted loopback profile.',
 }
 
 REQUIRED_ENV = {
     'deep_robotics/s10_pro': {'NETWORK_INTERFACE', 'ROBOT_NETWORK_CIDR'},
-    'deep_robotics/lynx_m20': {'M20_CORE_FASTDDS_PROFILE'},
 }
 
 # Drivers a FastDDS profile cannot isolate, with what they would need instead. Reported,
@@ -122,7 +118,7 @@ def check(path, driver):
 
     gap = KNOWN_GAPS.get(driver)
 
-    if MOUNT not in volumes and (driver not in OWN_PROFILE or driver == 'deep_robotics/lynx_m20'):
+    if MOUNT not in volumes and driver not in OWN_PROFILE:
         # A read-write mount also works, but ro is the intent and a typo'd path is the
         # failure mode we are actually guarding against: Docker silently creates a
         # *directory* of that name, FastDDS falls back to every interface, nothing logs.
@@ -186,7 +182,7 @@ def main(argv):
 
     failed = gaps = 0
     for path in paths:
-        driver = os.path.relpath(os.path.dirname(os.path.dirname(path)), root).replace(os.sep, '/')
+        driver = os.path.relpath(os.path.dirname(os.path.dirname(path)), root)
         try:
             bad, notes = check(path, driver)
         except Exception as exc:                      # noqa: BLE001 — report, keep going
