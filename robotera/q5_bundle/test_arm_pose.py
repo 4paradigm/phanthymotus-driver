@@ -603,6 +603,34 @@ class ArmPoseTests(unittest.TestCase):
                 self.assertEqual(card.dispatch("start", {"input_topic": "/new/objects"})["state"], "ready")
                 bridge.configure_vop.assert_called_with("/new/objects")
 
+    def test_canvas_injected_topics_do_not_rebind_or_redirect_motion(self):
+        topic = "/nvidia_desktop/camera/rgb/objects"
+        self.client.arm_pose_bridge = Mock()
+        card = self.start_card(hardware_enable=True)
+        card.dispatch("start", {"input_topic": topic})
+        args = {"side": "left", "target": "laptop", "offset_m": 1.0}
+        with patch.object(arm_pose.threading, "Thread") as worker:
+            for fields in ({"input_topic": "/other/objects"},
+                           {"input_topic": topic, "input_topics": [topic, "/other/objects"]},
+                           {"input_topics": topic}, {"input_topic": topic, "extra": True}):
+                result = card.dispatch("move_to_object", {**args, **fields})
+                self.assertEqual(result["state"], "error")
+            worker.assert_not_called()
+            result = card.dispatch("move_to_object", {**args, "input_topic": topic})
+            self.assertEqual(result["state"], "moving", result)
+            self.assertEqual(worker.call_args.kwargs["args"][1:], ("left_pose", "laptop"))
+            worker.return_value.start.assert_called_once()
+        self.client.arm_pose_bridge.configure_vop.assert_called_once_with(topic)
+
+    def test_canvas_topic_metadata_on_image_and_pose(self):
+        card = self.start_card()
+        card._on_feedback(self.mpc.feedback(1))
+        for fields in ({"input_topic": "/cam/objects"}, {"input_topics": ["/cam/objects"]},
+                       {"input_topic": "", "input_topics": []}):
+            self.assertEqual(card.dispatch("pose", fields)["state"], "ok")
+            args = dict(fields, side="left", image_x=0, image_y=0)
+            self.assertEqual(card.dispatch("move_to_image", args)["error_code"], "ARM_POSE_DISABLED")
+
     def test_object_uses_one_frame_and_runs_palm_motion(self):
         card = self.object_card()
         frame = {"timestamp": 1000.9, "objects": [{"name": "other"}, {"name": " Bottle ", "position": [-0.2, 0.4]}]}

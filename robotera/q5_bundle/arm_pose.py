@@ -55,7 +55,8 @@ HAND_EE_OFFSET_M = 0.064
 PALM_OFFSET_M = 0.060
 IMAGE_FIELDS = ("image_x", "image_y")
 VOP_MAX_AGE_S = 1.0
-ACTION_FIELDS = {"side", "target", "instance_id", *IMAGE_FIELDS, "offset_m"}
+# Canvas injects connected topics on manual execution. Only start binds them.
+ACTION_FIELDS = {"side", "target", "instance_id", *IMAGE_FIELDS, "offset_m", "input_topic", "input_topics"}
 
 
 class InvalidPath(Exception):
@@ -677,18 +678,29 @@ class Plugin:
                                        "right": point(_hand_ee(right))}},
                 "feedback_age_s": round(age_s, 4)}
 
+    @staticmethod
+    def _canvas_topic(args):
+        topics = args.get("input_topics", [])
+        if not isinstance(topics, list):
+            raise ValueError("input_topics must be an array")
+        single = args.get("input_topic")
+        if single is not None and single != "":
+            topics = [single, *topics]
+        if any(not isinstance(t, str) or not re.fullmatch(r"(/[A-Za-z_][A-Za-z_0-9]*)+", t)
+               for t in topics) or len(set(topics)) > 1:
+            raise ValueError("Connect a single absolute VOP objects topic")
+        return topics[0] if topics else None
+
     def dispatch(self, action, args):
-        if action == "start":
-            topics = args.get("input_topics", [])
-            if not isinstance(topics, list):
-                return self._reject_vop_input("input_topics must be an array")
-            single = args.get("input_topic")
-            if single is not None and single != "":
-                topics = [single, *topics]
-            if any(not isinstance(t, str) or not re.fullmatch(r"(/[A-Za-z_][A-Za-z_0-9]*)+", t)
-                   for t in topics) or len(set(topics)) > 1:
-                return self._reject_vop_input("Connect a single absolute VOP objects topic")
-            return self.start(topics[0] if topics else None)
+        if action in ("start", "move_to_object"):
+            try:
+                topic = self._canvas_topic(args)
+            except ValueError as exc:
+                if action == "start":
+                    return self._reject_vop_input(str(exc))
+                return _error("BAD_ARGUMENT", str(exc))
+            if action == "start":
+                return self.start(topic)
         if action == "stop":
             # Canvas cancellation keeps depth and TF warm until bundle shutdown.
             return self._cancel_motion()
@@ -728,6 +740,8 @@ class Plugin:
         with self._state_lock:
             if self._active:
                 return _error("BUSY", "Another arm_pose move is in progress")
+            if action == "move_to_object" and topic and self._vop_topic and topic != self._vop_topic:
+                return _error("VOP_TOPIC_MISMATCH", "Canvas input changed. Restart arm_pose to bind the new topic")
             if not self._hardware_enable:
                 return _error("ARM_POSE_DISABLED", "arm_pose hardware_enable is disabled")
             if self._transport is None:
