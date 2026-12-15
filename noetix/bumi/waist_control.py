@@ -142,6 +142,9 @@ class WaistControlPlugin:
         self._generation = 0
         self._state = "idle"
         self._last = None
+        self._check_cancel = None
+        self._last_check = None
+        self._trace = None
 
     def get_tool(self):
         sdk = self._backend == "sdk"
@@ -149,22 +152,24 @@ class WaistControlPlugin:
             "name": CARD, "title": "Bumi 转腰控制", "type": "actuator",
             "multiInstance": False, "topic_in": [], "topic_out": [],
             "description": ("Bumi 转腰控制。输入腰部绝对角度 [-90,90] 度，右转为正。"
-                            "拖入画布后选择 action，run 执行输入角度，reset 回正并忽略角度。"
+                            "拖入画布后选择 action。check 只读检查真机反馈，run 执行输入角度，reset 回正。"
                             + ("当前为 SDK 台架模式，涉及全部 21 个关节，每次执行前须人工确认。"
                                if sdk else "当前仅模拟，不向机器人发送指令。")),
             "inputSchema": {
                 "type": "object", "required": ["action"],
                 "properties": {
-                    "action": {"type": "string", "enum": ["run", "reset", "info", "start", "stop"],
+                    "action": {"type": "string", "enum": ["run", "reset", "check", "info", "start", "stop"],
                                "oneOf": [{"const": key, "title": key + " · " + label}
                                          for key, label in (
                                              ("run", "台架转腰" if sdk else "模拟转腰，不驱动真机"),
                                              ("reset", "台架回正" if sdk else "模拟回正，不驱动真机"),
+                                             ("check", "真机只读检查，不动作"),
                                              ("info", "状态"), ("start", "准备"), ("stop", "停止"))]},
                     "angle_deg": {"type": "number", "minimum": -90, "maximum": 90,
                                   "description": "绝对腰角 −90° 至 90°，右转为正"},
                 },
                 "x-action-params": {
+                    "check": {"params": [], "description": "仅读取关节与 IMU，约 4 秒，不驱动机器人"},
                     "info": {"params": [], "description": "查看后端、只读腰部反馈、当前动作和上次结果"},
                     "start": {"params": [], "description": "准备卡片，不执行动作"},
                     "stop": {"params": [], "description": "取消当前动作并释放控制"},
@@ -227,11 +232,15 @@ class WaistControlPlugin:
         except Exception:
             return {**data, "available": False, "reason": "无法读取有效的 21 关节反馈。"}
 
-    def _detail(self, feedback, last):
+    def _detail(self, feedback, last, check):
         # Canvas displays info.description but not arbitrary structured fields.
         parts = [self.get_tool()["description"]]
+        if check:
+            parts.insert(0, "上次检查（历史记录）" + check["message"])
         if last and last.get("state") == "simulated":
             parts.append(f"上次模拟目标 {last['requested_angle_deg']:.2f}°。")
+        if check:
+            return " ".join(parts)
         if "workmode" in feedback:
             parts.append(f"读取时控制模式 {feedback['workmode']}。")
         if feedback["available"]:
@@ -255,6 +264,10 @@ class WaistControlPlugin:
     def stop(self):
         with self._lock:
             self._generation += 1
+            if self._check_cancel is not None:
+                self._check_cancel.set()
+            self._trace = None
+            self._last_check = None
             session = self._session
             self._state = "idle"
         if session is not None:
@@ -268,6 +281,34 @@ class WaistControlPlugin:
         return {"state": "idle", "hardware_command": False,
                 "control_released": True, "position_verified": False}
 
+    def _check(self):
+        # A check never acquires a controller. Share admission with both motion
+        # actions, including a sender whose close failed and needs another stop.
+        flags = {"action": "check", "hardware_command": False,
+                 "position_verified": False, "standing_waist_supported": False}
+        with self._lock:
+            if self._busy or (self._backend == "sdk" and self._session is not None):
+                return {"state": "busy", "message": "卡片正在执行或尚未释放控制。", **flags}
+            self._busy = True
+            self._check_cancel = cancel = threading.Event()
+            self._last_check = None
+            self._trace = None
+        trace = None
+        try:
+            from waist_check import capture
+            report, trace = capture(cancel)
+        except Exception:
+            report = {"state": "unavailable", "reason": "CHECK_FAILED",
+                      "message": "只读检查失败。未下发动作，请核对采集组件。"}
+        with self._lock:
+            self._check_cancel = None
+            self._busy = False
+            if cancel.is_set():
+                return {"state": "cancelled", "message": "已取消只读检查。", **flags}
+            self._last_check = {**report, **flags}
+            self._trace = trace
+            return self._last_check.copy()
+
     def dispatch(self, action, args, *, response_sent=None):
         if not isinstance(args, dict):
             raise ValueError("waist arguments must be an object")
@@ -275,11 +316,22 @@ class WaistControlPlugin:
             return self.start()
         if action == "stop":
             return self.stop()
+        if action == "check":
+            return self._check()
         if action == "info":
-            feedback = self._waist_feedback()
             with self._lock:
                 status = self._status()
-            return {"description": self._detail(feedback, status["last_result"]),
+                check = self._last_check
+                sampling = self._check_cancel is not None
+            # Never substitute a controller cache for a missing, ambiguous or flagged DDS sample.
+            if check or sampling:
+                feedback = {"available": False, "position_verified": False,
+                            "standing_waist_supported": False,
+                            "reason": "正在只读采集，请稍后查看结果。" if sampling else "本次以只读检查结果为准。"}
+            else:
+                feedback = self._waist_feedback()
+            return {"description": self._detail(feedback, status["last_result"], check),
+                    "last_check": check,
                     "waist_feedback": feedback, **status}
         if action in ("config", "execute"):
             return {"state": "error", "error": "卡片已更新，请刷新并在画布的 action 中选择 run 或 reset。",

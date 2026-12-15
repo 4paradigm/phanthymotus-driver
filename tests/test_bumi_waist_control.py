@@ -132,7 +132,8 @@ def test_canvas_actions_and_lifecycle_never_reuse_a_saved_mode():
     schema = card.get_tool()
     assert "configSchema" not in schema
     assert "mode" not in schema["inputSchema"]["properties"]
-    assert schema["inputSchema"]["properties"]["action"]["enum"] == ["run", "reset", "info", "start", "stop"]
+    assert schema["inputSchema"]["properties"]["action"]["enum"] == ["run", "reset", "check", "info", "start", "stop"]
+    assert schema["inputSchema"]["x-action-params"]["check"]["params"] == []
     assert schema["inputSchema"]["properties"]["angle_deg"]["minimum"] == -90
     assert schema["inputSchema"]["properties"]["angle_deg"]["maximum"] == 90
 

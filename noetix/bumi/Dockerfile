@@ -144,6 +144,8 @@ COPY common/ /work/common/
 COPY main.py   /work/main.py
 COPY device.py bumi_av_recording.py /work/
 COPY waist_control.py waist_worker.py /work/
+COPY waist_check.py waist_status.cpp waist_status_build.py /work/
+RUN cd /work && python3 waist_status_build.py /work/noetix_sdk_bumi /work/waist_status && test -x /work/waist_status
 # Navi support modules are independent from device.py for ROS-free tests.
 COPY loco_servo.py /work/loco_servo.py
 COPY imu_distance_control.py /work/imu_distance_control.py
