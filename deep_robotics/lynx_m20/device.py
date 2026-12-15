@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import os
 import threading
 import time
 
@@ -13,6 +14,14 @@ from common.vendor_runtime import action_schema, jsonable, tool
 
 GAITS = {"basic": 0x1001, "standard_stairs": 0x1003, "agile_flat": 0x3002, "agile_stairs": 0x3003}
 MOTION_STATES = {"idle": 0, "stand": 1, "soft_estop": 2, "damping": 3, "lie": 4, "rl_control": 17}
+
+
+def resolve_model_variant(config):
+    """Deployment environment overrides the image configuration."""
+    variant = str(os.environ.get("M20_MODEL_VARIANT", config.get("model_variant", "standard"))).strip().lower()
+    if variant not in ("standard", "pro"):
+        raise ValueError("model_variant must be standard or pro")
+    return variant
 
 
 class M20Nodes:
@@ -26,11 +35,14 @@ class M20Nodes:
         self.config = config
         self.variant = str(config.get("model_variant", "standard")).lower()
         self.is_pro = self.variant == "pro"
+        self._closed = False
         self.native = BasicServerClient(config)
         self.robot = Node("lynx_m20_driver_robot", context=ros2.ctx_robot)
-        self.core = Node("lynx_m20_driver_core", context=ros2.ctx_core)
         ros2.executor_robot.add_node(self.robot)
-        ros2.executor_core.add_node(self.core)
+        # Core domain 42 is published from a spawned process (see main.py):
+        # one FastDDS profile per process, and this one is robot-facing.
+        from domain_bridge import CoreBridge
+        self.core = CoreBridge(os.environ.get("M20_CORE_FASTDDS_PROFILE", "/opt/phanthy-motus/dds-local.xml"))
         topics = config.get("topics", {})
         self.motion_state_pub = self.robot.create_publisher(MotionState, topics.get("motion_state", "/MOTION_STATE"), 10)
         self.gait_pub = self.robot.create_publisher(Gait, topics.get("gait", "/GAIT"), 10)
@@ -61,8 +73,6 @@ class M20Nodes:
             daemon=True,
             name="m20-motion-stream",
         )
-        self._motion_thread.start()
-
         streams = [
             ("motion_info", MotionInfo, "/MOTION_INFO", "data/json", 20),
             ("imu", Imu, "/IMU", "data/json", 50),
@@ -88,6 +98,7 @@ class M20Nodes:
                 depth,
             )
             self.streams[key] = {"robot_topic": robot_topic, "topic": core_topic, "format": fmt}
+        self._motion_thread.start()
 
     def _callback(self, key, publisher, *, as_json=False, string_type=None):
         def callback(msg):
@@ -317,14 +328,26 @@ class M20Nodes:
         values["basic_server"] = self.native.snapshot()
         return values
 
-    def close(self):
-        self.stop_velocity(reason="driver_shutdown")
-        with self._motion_condition:
-            self._motion_shutdown = True
-            self._motion_condition.notify_all()
-        if self._motion_thread.is_alive():
-            self._motion_thread.join(timeout=1.0)
-        self.native.close(); self.robot.destroy_node(); self.core.destroy_node()
+    def close(self, *, stop_motion=True):
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            if stop_motion:
+                self.stop_velocity(reason="driver_shutdown")
+        finally:
+            with self._motion_condition:
+                self._motion_shutdown = True
+                self._motion_condition.notify_all()
+            if self._motion_thread.is_alive():
+                self._motion_thread.join(timeout=1.0)
+            try:
+                self.native.close()
+            finally:
+                try:
+                    self.robot.destroy_node()
+                finally:
+                    self.core.destroy_node()
 
 
 class M20StatePlugin:
@@ -422,7 +445,10 @@ class M20MotionPlugin:
             raise
 
     def _dispatch(self, action, args):
-        if action == "start": return {"state": "ready"}
+        if action in ("start", "info"): return {"state": "ready"}
+        if action == "stop":
+            self.nodes.stop_velocity(reason="command")
+            return {"state": "idle"}
         transport = args.get("transport", "native")
         self.nodes.publish_motion_event("motion_requested", action=action, transport=transport, arguments={key: value for key, value in args.items() if not key.startswith("_")})
         if action in ("stand", "lie", "soft_estop"):
@@ -455,11 +481,8 @@ class M20MotionPlugin:
             if transport != "native": raise ValueError("axis 仅对应 basic_server Cmd=21")
             if any(abs(values[key]) > 1 for key in ("X", "Y", "Yaw")): raise ValueError("axis 的 x/y/yaw 必须在 [-1, 1]")
             return self.nodes.set_native_velocity(21, values, duration)
-        if action in ("velocity", "stopmotion", "stop"):
-            # Keep the old hidden alias for API compatibility.  Only
-            # stopmotion is advertised in the card because "stop" is a
-            # lifecycle word reserved by Agent Core.
-            if action in ("stopmotion", "stop"):
+        if action in ("velocity", "stopmotion"):
+            if action == "stopmotion":
                 self.nodes.stop_velocity(reason="command")
                 return {"state": "stopped"}
             if transport == "native":
@@ -478,20 +501,29 @@ class M20MotionEventsPlugin:
     def start(self): pass
     def stop(self): pass
     def dispatch(self, action, args):
-        return {"state": "running", "topic": self.nodes.motion_event_topic, "format": "data/json"}
+        if action == "stop":
+            # The bundle owns the shared audit publisher, not an individual Canvas.
+            return {"state": "idle"}
+        return {"state": "ready" if action == "info" else "running",
+                "topic": self.nodes.motion_event_topic, "format": "data/json"}
 
 
 class M20ChargePlugin:
     def __init__(self, nodes): self.nodes = nodes
     def get_tool(self):
         return tool("charging", "actuator", "山猫 M20 选配自主充电（机器人需已位于充电桩前）", action_schema(
-            {"start": ([], "进桩充电"), "stop": ([], "退出充电"), "reset": ([], "异常时强制复位")},
+            {"start_charging": ([], "进桩充电"), "stop_charging": ([], "退出充电"), "reset": ([], "异常时强制复位")},
             {"transport": {"type": "string", "enum": ["native", "ros2"], "default": "native"}},
         ))
     def start(self): pass
     def stop(self): pass
     def dispatch(self, action, args):
-        value = {"stop": 0, "start": 1, "reset": 2}[action]
+        if action in ("start", "info"): return {"state": "ready"}
+        if action == "stop": return {"state": "idle"}
+        values = {"stop_charging": 0, "start_charging": 1, "reset": 2}
+        if action not in values:
+            raise ValueError(f"Unsupported charging action: {action}")
+        value = values[action]
         if args.get("transport", "native") == "native": return self.nodes.native.request(2, 24, {"Charge": value})
         from drdds.msg import StdMsgInt32
         msg = StdMsgInt32(); msg.value = value; self.nodes.charge_pub.publish(msg)
@@ -519,11 +551,15 @@ class M20DevicePlugin:
     def start(self): pass
     def stop(self): pass
     def dispatch(self, action, args):
+        if action in ("start", "info"): return {"state": "ready"}
+        if action == "stop": return {"state": "idle"}
         if action == "lights": return self.nodes.native.request(1101, 2, {"Front": int(args["front"]), "Back": int(args["rear"])})
         if action == "mode": return self.nodes.native.request(1101, 5, {"Mode": {"normal": 0, "navigation": 1, "assist": 2}[args["mode"]]})
         if action == "sleep": return self.nodes.native.request(1101, 6, {"Sleep": True})
         if action == "wake": return self.nodes.native.request(1101, 6, {"Sleep": False})
         if action == "sleep_status": return self.nodes.native.request(1101, 7)
+        if action != "auto_sleep":
+            raise ValueError(f"Unsupported device action: {action}")
         items = {"Auto": bool(args["enabled"])}
         if items["Auto"]: items.update({"Sleep": False, "Time": int(args.get("minutes", 5))})
         return self.nodes.native.request(1101, 6, items)
@@ -539,15 +575,33 @@ class M20ProNavigationPlugin:
     def start(self): pass
     def stop(self): pass
     def dispatch(self, action, args):
+        if action in ("start", "info"): return {"state": "ready"}
+        if action == "stop": return {"state": "idle"}
         if action == "cancel": return self.nodes.native.request(1004, 1)
         if action == "status": return self.nodes.native.request(1007, 1)
         if action == "localize": return self.nodes.native.request(2101, 1, {"PosX": args["x"], "PosY": args["y"], "PosZ": args.get("z", 0), "Yaw": args["yaw"]})
+        if action != "goal":
+            raise ValueError(f"Unsupported navigation action: {action}")
         items = {"Value": 0, "MapID": 0, "PosX": args["x"], "PosY": args["y"], "PosZ": args.get("z", 0), "AngleYaw": args["yaw"], "PointInfo": args.get("point_type", 1), "Gait": GAITS[args.get("gait", "agile_flat")], "Speed": args.get("speed", 0), "Manner": int(bool(args.get("reverse", False))), "ObsMode": 0 if args.get("avoid_obstacles", True) else 1, "NavMode": int(bool(args.get("autonomous", True)))}
         return self.nodes.native.request(1003, 1, items)
 
 
 def build_plugins(config, namespace, ros2):
+    config = dict(config)
+    config["model_variant"] = resolve_model_variant(config)
     nodes = M20Nodes(config, namespace, ros2)
     plugins = [M20StatePlugin(nodes), M20MotionPlugin(nodes), M20MotionEventsPlugin(nodes), M20ChargePlugin(nodes), M20DevicePlugin(nodes)]
     if nodes.is_pro: plugins.append(M20ProNavigationPlugin(nodes))
+    try:
+        if config.get("battery", {}).get("enabled", True) is True:
+            from deep_robotics.lynx_m20.battery_plugin import M20BatteryPlugin
+
+            battery = M20BatteryPlugin(nodes, config, namespace)
+            battery.prepare_publisher()
+            plugins.append(battery)
+        nodes.core.start()
+    except BaseException:
+        # No native heartbeat or motion command has been started yet.
+        nodes.close(stop_motion=False)
+        raise
     return plugins
