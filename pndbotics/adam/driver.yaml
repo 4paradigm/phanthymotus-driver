@@ -6,12 +6,12 @@ hardware_model: "adam"
 image_name: pndbotics-adam
 port: 15722
 mcp_url: "http://localhost:15722/mcp"
-description: "PNDbotics Adam — RL gRPC运动控制 + FSM/动作/安全执行 + 状态感知/腿部里程计 + 实体急停 + ZED拍照 + 手臂/手部/腰部/头部控制 + 3D模型 + DJI Mic Mini 2麦克风"
+description: "PNDbotics Adam — 传统 MPC gRPC 定时移动与停止 + 状态感知/腿部里程计 + 实体急停 + ZED拍照 + 手臂/手部/腰部/头部控制 + 3D模型 + DJI Mic Mini 2麦克风"
 build_context_extras:
   - ../../common
 # Cards this bundle exposes, for resource-center's driver marketplace listing.
 # Kept in sync by hand with config.yaml's `plugins.*.enabled` — the state,
-# estop, loco, focused RL execution, camera, capture, arm, hand, hand_state and
+# estop, loco_mpc, camera, capture, arm, hand, hand_state and
 # model and mic plugins are enabled, so every tool
 # they expose is listed. camera_pointcloud is included even though its nested
 # `camera.pointcloud.enabled` defaults to false — that only gates whether the
@@ -25,8 +25,7 @@ cards:
   - { name: leg_odometry,       type: sensor }
   - { name: battery,            type: sensor }
   - { name: estop,              type: sensor }
-  - { name: loco,               type: actuator }
-  - { name: motion,             type: actuator }
+  - { name: loco_mpc,           type: actuator }
   - { name: arm_control,        type: actuator }
   - { name: waist_control,       type: actuator }
   - { name: head_control,        type: actuator }

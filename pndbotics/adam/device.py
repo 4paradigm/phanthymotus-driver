@@ -1369,6 +1369,109 @@ class RlLocoPlugin:
         return None
 
 
+class MpcLocoPlugin(RlLocoPlugin):
+    """Independent traditional card sharing only the schema and initialization."""
+
+    PREFIX = "loco_mpc"
+
+    def get_tool(self):
+        tool = super().get_tool()
+        tool["name"] = self.PREFIX
+        tool["description"] = "Adam Pro 传统 MPC 控制，定时移动与停止，不切换控制域"
+        schema = tool["inputSchema"]
+        props = schema["properties"]
+        del props["height"], schema["x-action-params"]["set_height"]
+        props["action"]["enum"] = ["move", "stop"]
+        props["action"]["oneOf"] = [v for v in props["action"]["oneOf"]
+                                    if v["const"] != "set_height"]
+        props["duration_s"].update(maximum=5.0, description="必填，0.1–5 秒。再次移动前请先停止。")
+        return tool
+
+    def _finish(self, expected=None, *, timed=False):
+        with self._move_lock:
+            current = self._pending_action_id
+            if expected is not None and current != expected:
+                return
+            self._move_generation += 1
+            self._pending_action_id = None
+            result = self._grpc.set_velocity(0.0, 0.0, 0.0)
+        if current:
+            status = "completed" if timed else "cancelled"
+            _notify_action_completion(current, status if result.get("success") else "failed",
+                                      result, self.PREFIX)
+        return result
+
+    def stop(self):
+        with self._move_lock:
+            self._move_generation += 1
+            current = self._pending_action_id
+        if current:
+            return self._finish(current)
+
+    def dispatch(self, action, args):
+        if action in ("start", "info"):
+            return {"state": "ready", "grpc_api": "mpc"}
+        if action == "stop":
+            return self._finish()
+        if action != "move":
+            return {"success": False, "code": "UNSUPPORTED_IN_MPC", "message": str(action)}
+        duration = args.get("duration_s")
+        speeds = tuple(args.get(k, 0.0) for k in ("vx", "vy", "vyaw"))
+        if (type(duration) not in (int, float) or not 0.1 <= duration <= 5
+                or any(type(v) not in (int, float) or not -1 <= v <= 1 for v in speeds)):
+            return {"success": False, "code": "INVALID_ARGUMENT",
+                    "message": "duration_s must be in [0.1, 5], velocities in [-1, 1]"}
+        if not any(speeds):
+            return self._finish()
+
+        # Stop invalidates a move even while the FSM transition is pending.
+        with self._move_lock:
+            if self._pending_action_id:
+                return {"success": False, "code": "BUSY", "message": "Stop the active move first"}
+            self._move_generation += 1
+            generation = self._move_generation
+        deadline = time.monotonic() + 5
+        requested = False
+        cancelled = {"success": False, "code": "CANCELLED", "message": "Move superseded"}
+        while time.monotonic() < deadline:
+            state = self._grpc.check_walk()
+            if not state.get("success"):
+                return state
+            mode = state.get("fsm_state")
+            with self._move_lock:
+                if generation != self._move_generation:
+                    return cancelled
+                if mode == "Walk":
+                    break
+                if not requested and mode == "Stand" and "Walk" in state["mode_enable_list"]:
+                    transition = self._grpc.enter_walk()
+                    if not transition.get("success"):
+                        return transition
+                    requested = True
+                elif not requested or mode not in ("Stand", "S2W"):
+                    return {"success": False, "code": "WALK_NOT_ALLOWED",
+                            "message": "Expected Walk or Stand with Walk enabled", "state": state}
+            time.sleep(0.1)
+        else:
+            return {"success": False, "code": "WALK_TIMEOUT", "message": "Walk not confirmed"}
+
+        with self._move_lock:
+            if generation != self._move_generation:
+                return cancelled
+            action_id = f"adam_loco_mpc_move_{uuid.uuid4().hex[:8]}"
+            started = time.monotonic()
+            result = self._grpc.set_velocity(*speeds)
+            if not result.get("success"):
+                # A lost reply does not mean the controller missed the request.
+                return dict(result, stop_result=self._grpc.set_velocity(0.0, 0.0, 0.0))
+            self._pending_action_id = action_id
+            timer = threading.Timer(max(0, started + duration - time.monotonic()),
+                                    self._finish, args=(action_id,), kwargs={"timed": True})
+            timer.daemon = True
+            timer.start()
+            return dict(result, duration_s=duration, auto_stop=True, action_id=action_id)
+
+
 def _ensure_rl_locomotion(grpc_client):
     """Select RL and enter its walking state without exposing FSM controls."""
     control = grpc_client.set_control_mode(1)
@@ -5139,11 +5242,11 @@ class AdamDeviceBundle:
             )
             self._plugins.append(p)
 
-        # The default LocoPlugin preserves the historic dashboard contract;
-        # the RL variant exposes the full pnd.robot gRPC API.
-        loco_cfg = plugins_cfg.get("loco", {})
+        mpc = getattr(grpc_client, "api", "rl") == "mpc"
+        loco_cfg = plugins_cfg.get("loco_mpc" if mpc else "loco", {})
         if loco_cfg.get("enabled", True):
-            p = RlLocoPlugin(
+            loco_class = MpcLocoPlugin if mpc else RlLocoPlugin
+            p = loco_class(
                 loco_cfg, namespace, executor,
                 grpc_client=grpc_client,
             )
@@ -5157,7 +5260,7 @@ class AdamDeviceBundle:
                     ("tracking_motion", TrackingMotionPlugin))
         for card_name, card_class in rl_cards:
             card_cfg = plugins_cfg.get(card_name, {})
-            if card_cfg.get("enabled", False):
+            if not mpc and card_cfg.get("enabled", False):
                 self._plugins.append(card_class(
                     card_cfg, namespace, executor, grpc_client=grpc_client,
                 ))

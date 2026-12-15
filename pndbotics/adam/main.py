@@ -13,7 +13,7 @@ Environment variables:
     AGENT_CORE_URL — Agent Core URL (default: https://localhost:15678)
     GRPC_HOST — gRPC host override (default from config.yaml)
     GRPC_PORT — gRPC port override (default from config.yaml)
-    GRPC_API — "rl" for the reinforcement-learning API, otherwise legacy API
+    GRPC_API — "mpc" for loco_mpc or "rl" for the original loco card
 """
 
 from __future__ import annotations
@@ -333,14 +333,20 @@ def main():
 
     # gRPC client
     grpc_host = os.environ.get("GRPC_HOST", cfg.get("grpc_host", "localhost"))
-    loco_cfg = cfg.get("plugins", {}).get("loco", {})
-    grpc_api = os.environ.get("GRPC_API", loco_cfg.get("grpc_api", "rl")).lower()
-    if grpc_api != "rl":
-        raise ValueError(
-            "Adam bundle supports the RL gRPC API only; set GRPC_API=rl")
-    grpc_port = int(os.environ.get("GRPC_PORT", cfg.get("grpc_port", 50051)))
-    from grpc_client import AdamGrpcClient
-    grpc_client = AdamGrpcClient(grpc_host, grpc_port)
+    plugins = cfg.get("plugins", {})
+    fallback = plugins.get("loco", {}).get("grpc_api", "rl")
+    default_api = "mpc" if plugins.get("loco_mpc", {}).get("enabled") else fallback
+    grpc_api = os.environ.get("GRPC_API", default_api).lower()
+    from grpc_client import AdamGrpcClient, MpcGrpcClient
+    clients = {"mpc": (MpcGrpcClient, 6666), "rl": (AdamGrpcClient, 50051)}
+    if grpc_api not in clients:
+        raise ValueError("GRPC_API must be mpc or rl")
+    client_type, default_port = clients[grpc_api]
+    configured_port = cfg.get("grpc_port", default_port) if grpc_api == default_api else default_port
+    grpc_port = int(os.environ.get("GRPC_PORT", configured_port))
+    if grpc_port in (6666, 50051) and grpc_port != default_port:
+        raise ValueError(f"Incompatible GRPC_PORT for {grpc_api}, expected {default_port}")
+    grpc_client = client_type(grpc_host, grpc_port)
     grpc_client.connect()
     print(f"[adam] gRPC {grpc_api} client → {grpc_host}:{grpc_port}")
 
