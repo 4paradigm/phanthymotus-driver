@@ -1,11 +1,5 @@
-"""Q1 native TTS and volume, served by the existing vendor link.
-
-``NativeTtsCard`` runs in the driver process and validates calls; ``TtsSession``
-runs in the vendor-link child, next to the motion session, and owns the ROS
-clients. The AudioSDK outcome service confirms playback completion or interruption
-for each trace. The firmware status topic supplies trace-matched failures.
-"""
-import json
+"""Q1 native speech, volume and ACP completion over the vendor DDS link."""
+import re
 import threading
 import time
 from contextlib import ExitStack, suppress
@@ -13,23 +7,19 @@ from uuid import uuid4
 
 from acp import PipeAction
 from common.vendor_runtime import action_schema, tool
-from tts_bootstrap import OutcomeBootstrap
 
 SERVICES = {"speak": "PlayTts", "get_volume": "GetVolume", "set_volume": "SetVolume",
             "interrupt": "StopTtsTraceId"}
 DOMAIN = "motus_q1_native_tts"
-PLAYBACK_TIMEOUT_S = 120      # no terminal event by then: report an error, never success
+MAX_TEXT_LENGTH = 360  # At 4 characters/s, leaves 30 seconds in the playback timeout.
+PLAYBACK_TIMEOUT_S = 120
 REQUEST_TIMEOUT_S = 13
-BOOTSTRAP_WAIT_S = 24
-SPEAK_REQUEST_TIMEOUT_S = 37
 MAX_PLAYING = 16
 PRIORITY_LEVEL = 6
-# ERROR and NOT_INQUE are failures when the firmware echoes our domain and trace.
-# The raw topic collapses successful playback and interruption into STOP.
+BEGIN, PLAYING, END, STOP = 1, 2, 3, 4
 FAILURE_STATES = (5, 7)
 STOPPING = ("interrupt", "interrupt_all")
-COMPLETION_TOPIC = "/motus/q1/tts_outcomes"
-COMPLETION_STALE_S = 2
+FIRMWARE_TRACE = re.compile(r"(q1-tts-[0-9a-f]{32})_[A-Za-z0-9]{23}")
 
 
 def failure(code, message, uncertain=False, **extra):
@@ -46,8 +36,8 @@ def _payload(action, args):
         raise ValueError("arguments must be an object")
     if action == "speak":
         text, interrupt = args.get("text"), args.get("interrupt", False)
-        if not isinstance(text, str) or not text.strip() or len(text) > 4096:
-            raise ValueError("text must contain 1–4096 characters, including non-whitespace")
+        if not isinstance(text, str) or not text.strip() or len(text) > MAX_TEXT_LENGTH:
+            raise ValueError(f"text must contain 1–{MAX_TEXT_LENGTH} characters, including non-whitespace")
         if type(interrupt) is not bool:
             raise ValueError("interrupt must be boolean")
         return {"text": text, "interrupt": interrupt}
@@ -77,7 +67,7 @@ class NativeTtsCard:
             "set_volume": (["volume"], "设置音量。"),
             "interrupt": (["trace_id"], "停止本卡发出的指定句子。"),
             "interrupt_all": ([], "停止本卡发出的全部播报。"),
-        }, {"text": {"type": "string", "minLength": 1, "maxLength": 4096},
+        }, {"text": {"type": "string", "minLength": 1, "maxLength": MAX_TEXT_LENGTH},
             "interrupt": {"type": "boolean", "default": False},
             "trace_id": {"type": "string", "minLength": 1, "maxLength": 128},
             "volume": {"type": "integer", "minimum": 0, "maximum": 100}})
@@ -90,7 +80,7 @@ class NativeTtsCard:
             "allOf": [{"if": {"properties": {"action": {"const": "interrupt"}}, "required": ["action"]},
                        "then": {"required": ["trace_id"]}}],
         })
-        return tool("tts", "actuator", "Q1 原生语音播报、音量与按句打断；播完才报告完成。", schema)
+        return tool("tts", "actuator", "Q1 原生语音播报、音量与按句打断。", schema)
 
     def response_sent(self, action_id):
         if isinstance(action_id, SpeechAction):
@@ -135,8 +125,7 @@ class NativeTtsCard:
             return result
 
     def _request(self, action, payload, cancelled):
-        timeout = SPEAK_REQUEST_TIMEOUT_S if action == "speak" else REQUEST_TIMEOUT_S
-        result = self.link.request("tts", (action, payload), timeout, cancelled=cancelled)
+        result = self.link.request("tts", (action, payload), REQUEST_TIMEOUT_S, cancelled=cancelled)
         if "ret" in result:
             return result
         return failure(result["state"], result["message"], result["state"] == "unknown")
@@ -149,53 +138,44 @@ class TtsSession:
         from aimdk_msgs import srv
         from aimdk_msgs.msg import TtsStatus
         from rclpy.qos import qos_profile_sensor_data
-        from std_msgs.msg import String
         self.node, self.send = node, send
         self.pending = {}   # rid -> {"action", "args", "future", "deadline", "until"}
         self.playing = {}   # trace -> (completion writer, expiry)
         self.clients = {action: node.create_client(getattr(srv, name), "/aimdk_5Fmsgs/srv/" + name)
                         for action, name in SERVICES.items()}
-        self.outcomes_seen = float("-inf")
-        self.bootstrap = OutcomeBootstrap()
-        node.create_subscription(String, COMPLETION_TOPIC, self.observe_outcomes, 1)
+        self.active_trace = None
+        self.stop_requests = {}  # trace -> set of local RPC IDs that can stop it
         node.create_subscription(TtsStatus, "/interaction/tts_status", self.observe, qos_profile_sensor_data)
 
     # -- playback --------------------------------------------------------------
 
     def ended(self, trace, state, message=""):
         item = self.playing.pop(trace, None)
+        self.stop_requests.pop(trace, None)
+        if self.active_trace == trace:
+            self.active_trace = None
         if item is not None:
             with item[0] as writer, suppress(BrokenPipeError, OSError):
                 writer.send({"state": state, "trace_id": trace, "message": message,
                              "execution_confirmed": state in ("completed", "stopped")})
 
     def observe(self, msg):
-        if msg.domain == DOMAIN and msg.tts_status.value in FAILURE_STATES:
-            self.ended(msg.trace_id, "failed", msg.error_message)
-
-    def observe_outcomes(self, msg):
-        try:
-            outcomes = json.loads(msg.data)
-        except ValueError:
+        trace, status = msg.trace_id, msg.tts_status.value
+        if not msg.domain:
+            # Some Q1 firmware clears the domain and appends a vendor item ID.
+            match = FIRMWARE_TRACE.fullmatch(trace)
+            trace = match[1] if match is not None else None
+        elif msg.domain != DOMAIN:
             return
-        if not isinstance(outcomes, dict) or self.node.count_publishers(COMPLETION_TOPIC) != 1:
+        if trace not in self.playing or self.playing[trace][1] == float("inf"):
             return
-        self.outcomes_seen = time.monotonic()
-        for trace in self.playing.keys() & outcomes.keys():
-            state = outcomes[trace]
-            if state in ("completed", "stopped"):
-                self.ended(trace, state)
-
-    def outcomes_ready(self, now):
-        return (now - self.outcomes_seen <= COMPLETION_STALE_S and
-                self.node.count_publishers(COMPLETION_TOPIC) == 1)
-
-    def _can_speak(self, now, start=False):
-        ready = self.outcomes_ready(now)
-        heartbeat = self.outcomes_seen if ready else float("-inf")
-        # An installer must never restart the bridge while it owes a terminal result.
-        may_repair = start and all(expiry == float("inf") for _, expiry in self.playing.values())
-        return self.bootstrap.prepare(now, heartbeat, may_repair) and ready
+        if status in (BEGIN, PLAYING):
+            self.active_trace = trace
+        elif status in (END, STOP):
+            stopped = status == STOP and self.stop_requests.get(trace)
+            self.ended(trace, "stopped" if stopped else "completed")
+        elif status in FAILURE_STATES:
+            self.ended(trace, "failed", msg.error_message)
 
     def close(self):
         for trace in list(self.playing):
@@ -223,16 +203,17 @@ class TtsSession:
         if completion is not None:
             self.playing[trace] = (completion, float("inf"))
             args["trace"] = trace
-        wait = BOOTSTRAP_WAIT_S if action == "speak" and self.bootstrap.enabled else 5
         self.pending[rid] = {"action": action, "args": args, "future": None,
-                             "deadline": deadline, "until": min(deadline, time.monotonic() + wait)}
+                             "deadline": deadline, "until": min(deadline, time.monotonic() + 5)}
         if completion is not None and len(self.playing) > MAX_PLAYING:
             self.finish(rid, failure("busy", "播报任务过多，未发送"))
 
     def finish(self, rid, result):
         item = self.pending.pop(rid)
-        if item["action"] == "speak" and result.get("ret") and not result.get("execution_uncertain"):
-            self.ended(item["args"].get("trace"), "failed", result.get("message", "未发送"))
+        if result.get("ret") and not result.get("execution_uncertain"):
+            self.stop_requests.get(item.get("stop_target"), set()).discard(rid)
+            if item["action"] == "speak":
+                self.ended(item["args"].get("trace"), "failed", result.get("message", "未发送"))
         future = item["future"]
         if future is not None and not future.done():
             with suppress(Exception):   # cleanup must not lose the original reply
@@ -243,7 +224,7 @@ class TtsSession:
     def cancel(self, rid):
         if rid in self.pending:
             self.finish(rid, failure("cancelled", "本地等待取消，不保证已受理播报停止",
-                                     self.pending[rid]["future"] is not None))
+                                     self.pending[rid].get("attempted", False)))
 
     def tick(self):
         now = time.monotonic()
@@ -252,30 +233,25 @@ class TtsSession:
                 self.ended(trace, "failed", "未收到真实终态，不报告完成")
         for rid, item in list(self.pending.items()):
             if now >= item["until"]:
-                sent = item["future"] is not None
-                if not sent and item["action"] == "speak" and not self._can_speak(now):
-                    result = failure("completion_unavailable", "Q1 原生播报终态服务未就绪，本次未发送")
-                else:
-                    result = failure("response_timeout" if sent else "service_unavailable",
-                                     "厂家服务超时，不自动重试", sent)
-                self.finish(rid, result)
+                sent = item.get("attempted", False)
+                self.finish(rid, failure("response_timeout" if sent else "service_unavailable",
+                                         "厂家服务超时，不自动重试", sent))
                 continue
             try:
                 if item["future"] is None:
-                    self._call(item, now)
+                    self._call(rid, item, now)
                 elif item["future"].done():
                     self._answered(rid, item, now)
             except Exception as exc:
                 if rid in self.pending:
                     self.finish(rid, failure("sdk_error", str(exc), item.get("attempted", False)))
 
-    def _call(self, item, now):
+    def _call(self, rid, item, now):
         action, args = item["action"], item["args"]
         client = self.clients[action]
         if not client.service_is_ready():
             return
-        if action == "speak" and not self._can_speak(now, start=True):
-            return
+        stop_target = None
         request = client.srv_type.Request()
         header = request.header if action in ("speak", "interrupt") else request.request
         header.header.stamp = self.node.get_clock().now().to_msg()
@@ -284,14 +260,20 @@ class TtsSession:
             req.text, req.priority_level.value, req.priority_weight = args["text"], PRIORITY_LEVEL, 0
             req.domain, req.trace_id = DOMAIN, args.get("trace") or "q1-tts-" + uuid4().hex
             req.is_interrupted = args.get("interrupt", False)
+            if req.is_interrupted:
+                stop_target = self.active_trace
             if req.trace_id in self.playing:
                 writer, _ = self.playing[req.trace_id]
                 self.playing[req.trace_id] = (writer, now + PLAYBACK_TIMEOUT_S)
         elif action == "interrupt":
             request.trace_id = args["targets"][0]
+            stop_target = request.trace_id
         elif action == "set_volume":
             request.audio_volume = args["volume"]
         item["attempted"] = True   # a send exception can still mean the vendor accepted it
+        if stop_target in self.playing:
+            item["stop_target"] = stop_target
+            self.stop_requests.setdefault(stop_target, set()).add(rid)
         item["future"], item["until"] = client.call_async(request), min(item["deadline"], now + 8)
 
     def _answered(self, rid, item, now):
@@ -299,6 +281,7 @@ class TtsSession:
         targets = item["args"].get("targets")
         if item["action"] == "interrupt" and result["ret"] == 0:
             targets.pop(0)
+            item.pop("stop_target", None)
             if targets:   # the firmware stops one trace per call
                 item.update(future=None, until=min(item["deadline"], now + 5))
                 return

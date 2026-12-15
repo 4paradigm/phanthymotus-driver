@@ -1,5 +1,4 @@
 """TTS contract, real-terminal correlation, RPC failures and shared-link isolation."""
-import json
 import sys
 import time
 import multiprocessing as mp
@@ -10,9 +9,7 @@ from contextlib import ExitStack
 from unittest.mock import Mock, patch
 import pytest
 sys.path[:0] = [str(Path(__file__).resolve().parents[i]) for i in (1, 3)]
-from tts import DOMAIN, NativeTtsCard, SERVICES, SpeechAction, TtsSession
-from tts_bootstrap import INSTALL_REQUIRED, install_outcomes
-from tts_outcome_bridge import Outcomes, RETENTION_S, follow_agent, read_records
+from tts import DOMAIN, MAX_TEXT_LENGTH, NativeTtsCard, SERVICES, SpeechAction, TtsSession
 from loco import LocoCard
 
 
@@ -27,12 +24,9 @@ def env():
         c.srv_type = kinds[action]
         c.service_is_ready.return_value, c.call_async.side_effect = True, lambda _: Future()
     modules = {"aimdk_msgs": N(srv=N(**{SERVICES[a]: k for a, k in kinds.items()})),
-               "aimdk_msgs.msg": N(TtsStatus=object), "rclpy.qos": N(qos_profile_sensor_data=None),
-               "std_msgs.msg": N(String=object)}
+               "aimdk_msgs.msg": N(TtsStatus=object), "rclpy.qos": N(qos_profile_sensor_data=None)}
     with patch.dict(sys.modules, modules):
         session = TtsSession(node, replies.append)
-    node.count_publishers.return_value = 1
-    session.observe_outcomes(N(data="{}"))
     yield session, clients, replies
     session.close()
 
@@ -44,7 +38,7 @@ def begin(env, action="speak", args=None, rid="a"):
     return s.pending.get(rid)
 
 
-@pytest.mark.parametrize("action,args", [("speak", {"text": x}) for x in ("", " ", None, [], "x"*4097)]
+@pytest.mark.parametrize("action,args", [("speak", {"text": x}) for x in ("", " ", None, [], "x" * (MAX_TEXT_LENGTH + 1))]
                          + [("speak", {"text": "x", "interrupt": x}) for x in ("true", 1)]
                          + [("set_volume", {"volume": x}) for x in (-1, 101, True, 1.5, "30")]
                          + [("interrupt", {"trace_id": x}) for x in (None, "", " ", 1, "x"*129)])
@@ -53,147 +47,45 @@ def test_validation(action, args):
         NativeTtsCard(Mock()).dispatch(action, args)
 
 
-@pytest.mark.parametrize("code,expected", [(3, None), (4, None), (5, "failed"), (7, "failed"), (6, None)])
-def test_terminal(env, code, expected):
-    s, clients, replies = env
-    reader, writer = mp.Pipe(duplex=False)
-    with reader, writer:
-        begin(env, args={"text": "x", "_trace": "owned", "_completion": writer})
-        for domain, trace in (("other", "owned"), (DOMAIN, "other")):
-            s.observe(N(domain=domain, trace_id=trace, tts_status=N(value=7), error_message=""))
-            assert not reader.poll()
-        if code == 4:
-            stop = begin(env, "interrupt", {"trace_id": "owned"}, rid="stop")
-            assert clients["interrupt"].call_async.call_args.args[0].trace_id == "owned"
-            stop["future"].set_result(N(header=N(header=N(code=0), status=N(value=1), message="")))
-            s.tick()
-            assert not reader.poll()
-        s.observe(N(domain=DOMAIN, trace_id="owned", tts_status=N(value=code), error_message=""))
-        assert (reader.recv()["state"] if reader.poll() else None) == expected
-        if expected is None:
-            s.playing["owned"] = (writer, 0)
-            s.tick()
-            assert reader.recv()["state"] == "failed"
+def observe(session, trace, status, domain=DOMAIN):
+    session.observe(N(domain=domain, trace_id=trace, tts_status=N(value=status), error_message=""))
 
 
-@pytest.mark.parametrize("kind,state", [(0, "completed"), (1, "stopped")])
-def test_native_outcome_after_link_outage(env, kind, state):
+@pytest.mark.parametrize("stop_mode,terminal,result", [
+    (None, 3, "completed"), (None, 4, "completed"), ("interrupt", 4, "stopped"),
+    ("interrupt_all", 4, "stopped"), ("preempt", 4, "stopped"), ("reject", 4, "completed"),
+    ("interrupt", 3, "completed"), (None, 5, "failed"), (None, 7, "failed"),
+    (None, 6, "failed"),
+])
+def test_firmware_terminal(env, stop_mode, terminal, result):
     session, clients, _ = env
     trace = "q1-tts-" + "a" * 32
     reader, writer = mp.Pipe(duplex=False)
     with reader, writer:
-        item = begin(env, args={"text": "test", "_trace": trace, "_completion": writer})
-        clients["speak"].call_async.assert_called_once()
-        item["future"].set_result(N(header=N(header=N(code=0), status=N(value=1), message=""),
-                                   tts_resp=N(is_success=True, trace_id=trace)))
-        session.tick()
-        session.observe(N(domain=DOMAIN, trace_id=trace, tts_status=N(value=4), error_message=""))
-        session.observe(N(domain="", trace_id=trace + "_15PzB0MTAKhetz9bod1BMgV",
-                          tts_status=N(value=4), error_message=""))
+        begin(env, args={"text": "test", "_trace": trace, "_completion": writer})
+        wire_trace = trace + "_145z7tKg8FcZ530DKmvZo2g"
+        observe(session, trace, 4, "other")
+        observe(session, wire_trace + "x", 4, "")
+        for status in (1, 2):
+            observe(session, wire_trace, status, "")
+        if stop_mode == "preempt":
+            begin(env, args={"text": "replace", "interrupt": True}, rid="replace")
+        elif stop_mode:
+            action = "interrupt_all" if stop_mode == "interrupt_all" else "interrupt"
+            stop = begin(env, action, {"trace_id": trace}, rid="stop")
+            assert clients["interrupt"].call_async.call_args.args[0].trace_id == trace
+            code = 1 if stop_mode == "reject" else 0
+            stop["future"].set_result(N(header=N(header=N(code=code), status=N(value=1), message="")))
+            session.tick()
         assert not reader.poll()
-
-        binding = (f"[2026-12-11 19:57:34.801765][Info][5050][audio.cpp:876] "
-                   f"AudioSDK playback terminal accepted: run_id=run:abcd-1 session_id=playback:abcd-10 "
-                   f"trace_id={trace}_15PzB0MTAKhetz9bod1BMgV input_kind=0 kind={kind} active_matches=true").encode()
-        reason = "<none>" if kind == 0 else "0"
-        diagnostic = json.dumps({"instance": "q1", "category": "diagnostic", "message":
-                                 f"run=1; severity=0; kind=1; playback terminal: session_id=playback:abcd-10, "
-                                 f"kind={kind}, accepted_bytes=115200, actual_sink=speaker, "
-                                 f"stop_reason={reason}, error=<none>"}).encode()
-        outcomes = Outcomes("q1")
-        assert outcomes.update([binding], [diagnostic.replace(b'"q1"', b'"other"')], 10) == {}
-        assert outcomes.update([], [diagnostic], 11) == {trace: state}
-        session.node.count_publishers.return_value = 0
-        retained = N(data=json.dumps(outcomes.update([], [], 51)))
-        session.observe_outcomes(retained)
-        assert not reader.poll()
-
-        session.node.count_publishers.return_value = 1
-        session.observe_outcomes(retained)
-        assert reader.poll()
-        result = reader.recv()
-        assert result["state"] == state and result["execution_confirmed"] is True
-        assert result["trace_id"] == trace and trace not in session.playing
-        session.observe_outcomes(retained)  # repeated snapshots have no recipient
-        assert outcomes.update([], [], 11 + RETENTION_S + 1) == {}
-
-
-def test_missing_outcome_service_rejects_speech_before_vendor_send(env):
-    session, clients, replies = env
-    session.node.count_publishers.return_value = 0
-    waiting = begin(env)
-    assert waiting["future"] is None
-    waiting["until"] = 0
-    session.tick()
-    assert replies[-1][2]["error"] == "completion_unavailable"
-    clients["speak"].call_async.assert_not_called()
-
-
-def test_bootstrap_waits_for_new_heartbeat_and_preserves_pending_outcome(env):
-    s, clients, _ = env
-    s.bootstrap.enabled = True
-    with patch.object(s.bootstrap, "_install") as install:
-        item = begin(env)
-        s.bootstrap.worker.join()
-        install.assert_called_once()
-    s.bootstrap.verified_at = time.monotonic()
-    s.tick()
-    assert item["future"] is None
-    with ExitStack() as cleanup:
-        reader, writer = mp.Pipe(duplex=False)
-        cleanup.enter_context(reader)
-        cleanup.enter_context(writer)
-        s.observe_outcomes(N(data="{}"))
-        s.tick()
-        assert item["future"] is not None
-        begin(env, args={"text": "long", "_trace": "trace", "_completion": writer}, rid="playing")
-        s.outcomes_seen = 0
-        s.bootstrap.retry_at = 0
-        with patch.object(s.bootstrap, "_install") as install:
-            waiting = begin(env, rid="waiting")
-            assert waiting["future"] is None
-            install.assert_not_called()
-        s.observe_outcomes(N(data='{"trace":"completed"}'))
-        s.tick()
-        assert reader.poll()
-        assert reader.recv()["state"] == "completed" and waiting["future"] is not None
-
-
-@pytest.mark.parametrize("status, uploads", [(0, False), (INSTALL_REQUIRED, True), (255, False)])
-def test_ssh_only_uploads_if_service_needs_setup(tmp_path, status, uploads):
-    import subprocess
-    from tts_bootstrap import FILES
-    for name in FILES:
-        (tmp_path / name).write_text(name)
-    with patch("tts_bootstrap.subprocess.run") as run, patch("tts_bootstrap.subprocess.check_output") as tar:
-        run.return_value = subprocess.CompletedProcess(["ssh"], status)
-        if status == 255:
-            with pytest.raises(subprocess.CalledProcessError):
-                install_outcomes("10.1.1.100", "run", tmp_path, tmp_path)
-        else:
-            install_outcomes("10.1.1.100", "run", tmp_path, tmp_path)
-        assert tar.called is uploads
-        command = run.call_args_list[0].args[0]
-        assert "BatchMode=yes" in command and "StrictHostKeyChecking=yes" in command
-
-
-def test_outcome_reader_waits_for_complete_record_and_follows_rotation(tmp_path):
-    path = tmp_path / "agent.log"
-    path.write_bytes(b"first\npar")
-    stream = path.open("rb")
-    try:
-        assert read_records(stream) == [b"first"]
-        assert read_records(stream) == ()
-        path.rename(tmp_path / "agent.log_1")
-        with (tmp_path / "agent.log_1").open("ab") as old:
-            old.write(b"tial\n")
-        path.write_bytes(b"next\n")
-        stream, records = follow_agent(stream, path)
-        assert records == [b"partial"]
-        stream, records = follow_agent(stream, path)
-        assert records == [b"next"]
-    finally:
-        stream.close()
+        observe(session, wire_trace if terminal == 4 else trace, terminal,
+                "" if terminal == 4 else DOMAIN)
+        if terminal == 6:
+            assert not reader.poll()
+            session.playing[trace] = (writer, 0)
+            session.tick()
+        assert reader.poll() and reader.recv()["state"] == result
+        assert trace not in session.playing and trace not in session.stop_requests
 
 
 def test_rpc_and_interrupt(env):
@@ -224,7 +116,7 @@ def test_sentence_stop_preserves_other_playback(env, ready):
         begin(env, "interrupt", {"trace_id": "one"}, rid="stop-one")
         if ready:
             assert clients["interrupt"].call_async.call_args.args[0].trace_id == "one"
-            s.observe_outcomes(N(data='{"one": "stopped"}'))
+            observe(s, "one", 4)
         assert readers["one"].poll() and not readers["two"].poll() and "two" in s.playing
         begin(env, "interrupt_all", rid="stop-all")
         if ready:
@@ -247,7 +139,7 @@ def test_contract_lifecycle_and_acp():
     card.link.request.assert_not_called()
     card.start()
     with patch("acp.Thread") as thread:
-        action = card.dispatch("speak", {"text": "x"})["action_id"]
+        action = card.dispatch("speak", {"text": "x" * MAX_TEXT_LENGTH})["action_id"]
         assert isinstance(action, SpeechAction)
         LocoCard(link).response_sent(action)
         thread.assert_not_called()
