@@ -59,6 +59,7 @@ class HeliosSpatialMap:
         self._callbacks = ThreadPoolExecutor(max_workers=1, thread_name_prefix="helios-acp")
         self._operations = threading.RLock()
         self._motion = threading.Lock()
+        self._stop_count = 0
         self._python = Path(os.getenv("HELIOS_SDK_PYTHON_DIR", "/opt/sdk-python")) / "bin/python3.12"
         self._sdk = Path("/opt/helios-spatial-sdk") / "lib"
         self._host = os.getenv("HELIOS_VMR_HOST") or config.get("spatial_map_sdk_host", "192.168.0.100")
@@ -492,18 +493,27 @@ class HeliosSpatialMap:
                 state = "running" if key == self.PREFIX else "ready"
             return self._info(state) if key == self.PREFIX else {"state": state}
 
+    def _stop_navigation(self, args):
+        # Invalidate goals queued behind a map operation before acknowledging the stop.
+        with self._motion:
+            self._stop_count += 1
+            with self._lock:
+                if not self._navigation and not self._navigation_uncertain and self._process is None:
+                    return {"status": "stopped"}
+            return self.control.execute("stop_nav", args, self)
+
     def dispatch(self, action, args):
         key = args.get("_tool_name", self.PREFIX)
+        stops = self._stop_count
         try:
             if key == self.PREFIX and action == "inspect":
                 return self._inspect()
-            # Interrupts serialize with goal submission, without waiting for cloud I/O.
-            if key == "controlled_spatial" and action == "stop_nav" and args.get("confirm_inactive") is not True:
-                with self._motion:
-                    with self._lock:
-                        if not self._navigation and not self._navigation_uncertain and self._process is None:
-                            return {"status": "stopped"}
-                    return self.control.execute(action, args, self)
+            if key == "controlled_spatial" and action == "stop_nav":
+                # Operator confirmation may restart the worker. Interrupts bypass cloud I/O.
+                if args.get("confirm_inactive") is True:
+                    with self._operations:
+                        return self._stop_navigation(args)
+                return self._stop_navigation(args)
             with self._operations:
                 if action == "info":
                     return self._card_info(key)
@@ -515,6 +525,7 @@ class HeliosSpatialMap:
                             self._stop_recording()
                         if key == "controlled_spatial":
                             with self._motion:
+                                self._stop_count += 1
                                 if self._navigation:
                                     self.command("stop_nav")
                     finally:
@@ -526,14 +537,17 @@ class HeliosSpatialMap:
                     return self._card_info(key)
                 if key == self.PREFIX and self._unsaved_cloud and action in ("stop_record_cloud", "save_cloud"):
                     return self._preview(action, args)
+                if key == "controlled_spatial" and action in ("navigate_to_pose", "navigate_to_tag", "pause_nav", "resume_nav"):
+                    with self._motion:
+                        if stops != self._stop_count:
+                            return {"error": "Navigation interrupted before dispatch"}
+                        self._enable(key)
+                        return self.control.execute(action, args, self)
                 self._enable(key)
                 if key == self.PREFIX:
                     return self._preview(action, args)
                 if action == "start":
                     return {"state": "ready"}
-                if action in ("navigate_to_pose", "navigate_to_tag", "pause_nav", "resume_nav", "stop_nav"):
-                    with self._motion:
-                        return self.control.execute(action, args, self)
                 return self.control.execute(action, args, self)
         except (ValueError, OSError, RuntimeError) as exc:
             return {"error": str(exc)}

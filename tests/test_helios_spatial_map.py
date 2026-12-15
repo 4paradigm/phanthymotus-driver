@@ -14,7 +14,7 @@ import subprocess
 import sys
 import threading
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 import pytest
 
@@ -694,6 +694,34 @@ def test_interrupt_cancels_navigation_during_cloud_io(vmr_sensor, mcp_http, acp_
         finally:
             release.set()
         assert "error" not in preview.result(timeout=3)
+
+
+def test_interrupt_discards_a_goal_waiting_for_map_io(vmr_sensor, mcp_http, acp_posts, monkeypatch):
+    sensor = vmr_sensor
+    control, _ = mcp_http
+    control("start")
+    wait_for(lambda: sensor.payload()["state"] == "online")
+    operations = sensor._operations
+    queued = threading.Event()
+
+    def enter():
+        queued.set()
+        return operations.__enter__()
+
+    gate = MagicMock(wraps=operations)
+    gate.__enter__.side_effect = enter
+    gate.__exit__.side_effect = operations.__exit__
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        with operations, monkeypatch.context() as patch:
+            patch.setattr(sensor, "_operations", gate)
+            goal = pool.submit(control, "navigate_to_pose", x=2, y=0, yaw=0)
+            assert queued.wait(3)
+            assert pool.submit(control, "stop_nav").result(timeout=3) == {"status": "stopped"}
+        assert "interrupted" in goal.result(timeout=3)["error"]
+    assert sensor._navigation is None and acp_posts.empty()
+    accepted = control("navigate_to_pose", x=1, y=0, yaw=0)
+    _, result = acp_posts.get(timeout=3)
+    assert (result["action_id"], result["status"]) == (accepted["action_id"], "completed")
 
 
 def test_navigation_requires_exact_tag_in_active_map(vmr_sensor, mcp_http, acp_posts, monkeypatch):
