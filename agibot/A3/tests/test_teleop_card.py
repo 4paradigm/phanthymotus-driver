@@ -178,13 +178,19 @@ class CardTests(unittest.TestCase):
         actions = {
             "info": [], "config": [], "start": ["input_topic"], "stop": [],
             "record_start": [], "record_stop": [], "recordings": [], "inspect": ["filename"],
-            "start_difference": ["filename"], "play": ["filename"], "action_status": ["action_id"],
+            "start_difference": ["filename"], "play": ["filename", "execute"], "action_status": ["action_id"],
         }
         self.assertEqual(schema["properties"]["action"]["enum"], list(actions))
-        self.assertEqual(schema["x-action-params"], {name: {"params": args} for name, args in actions.items()})
+        self.assertEqual({key: value["params"] for key, value in schema["x-action-params"].items()}, actions)
+        self.assertEqual(schema["x-action-params"]["play"]["required"], ["filename", "execute"])
+        self.assertEqual(schema["required"], ["action"])
+        execute = schema["properties"]["execute"]
+        self.assertEqual(execute["type"], "boolean")
+        self.assertEqual(execute["title"], "确认执行")
+        self.assertIs(execute["default"], False)
         self.assertEqual(schema["x-completion"]["actions"], ["play"])
         self.assertEqual(schema["x-resource"], ["arm_l", "arm_r"])
-        self.assertEqual(list(schema["properties"]), ["action", "input_topic", "filename", "action_id"])
+        self.assertEqual(list(schema["properties"]), ["action", "input_topic", "filename", "execute", "action_id"])
         self.assertEqual(self.card.dispatch("prepare", {})["state"], "error")
 
     def test_advertised_start_rebuilds_only_a_retired_worker_without_rearming(self):
@@ -635,7 +641,8 @@ class LiveTeleopCardTests(unittest.TestCase):
         inspected = self.card.dispatch("inspect", args)
         self.assertEqual(inspected["joint_names"], list(JOINT_NAMES))
         self.assertEqual([f["target_q"] for f in inspected["preview"]], [list(f[1]) for f in self.published])
-        self.assertEqual(self.card.dispatch("play", args)["error"], "stop_following_and_recording_before_replay")
+        play = {**args, "execute": True}
+        self.assertEqual(self.card.dispatch("play", play)["error"], "stop_following_and_recording_before_replay")
         self.positions[0] += .06
         self._live_tick(grips=(0., 0.))
         delta = self.card.dispatch("start_difference", args)
@@ -644,7 +651,7 @@ class LiveTeleopCardTests(unittest.TestCase):
         self.assertTrue(delta["can_trial"])
         self.assertEqual(delta["mode"], "move_to_start")
         self.assertEqual(len(self.published), 2)
-        self.assertEqual(self.card.dispatch("play", args)["state"], "running")
+        self.assertEqual(self.card.dispatch("play", play)["state"], "running")
         self._live_tick()
         self.assertEqual(len(self.published), 3)
         self.assertAlmostEqual(self.published[-1][1][0], self.positions[0] - .001)
@@ -795,8 +802,22 @@ class LiveTeleopCardTests(unittest.TestCase):
         self.card.store.save(replacement)
         self.assertTrue(self.card.dispatch("start_difference", args)["ready"])
         for action in ("start_difference", "play"):
-            result = self.card.dispatch(action, {**args, "expected_checksum": checksum})
+            result = self.card.dispatch(action, {**args, "expected_checksum": checksum, "execute": True})
             self.assertEqual(result["error"], "recording_changed_record_again")
+        self.assertIsNone(self.card.info()["replay"])
+        self.assertIsNone(self.card.executor.bus.owner)
+        self.assertEqual(len(self.published), 2)
+
+    def test_replay_needs_explicit_boolean_confirmation_before_loading_or_moving(self):
+        args = self._capture_live_frames()
+        self.card.dispatch("record_stop", {})
+        self._live_tick(grips=(0., 0.))
+        with patch.object(self.card.store, "read", wraps=self.card.store.read) as read:
+            for extra in ({}, {"execute": False}, {"execute": None}, {"execute": 1}, {"execute": "true"}):
+                with self.subTest(extra=extra):
+                    result = self.card.dispatch("play", {**args, **extra})
+                    self.assertEqual(result["error"], "use_inspect_before_replay")
+            read.assert_not_called()
         self.assertIsNone(self.card.info()["replay"])
         self.assertIsNone(self.card.executor.bus.owner)
         self.assertEqual(len(self.published), 2)
@@ -806,7 +827,7 @@ class LiveTeleopCardTests(unittest.TestCase):
         mapping = self.card.info()["session"]["mapping_epoch"]
         self.card.dispatch("record_stop", {})
         self._live_tick(grips=(0., 0.))
-        result = self.card.dispatch("play", {**args, "park_after_replay": True})
+        result = self.card.dispatch("play", {**args, "execute": True, "park_after_replay": True})
         self.assertEqual(result["state"], "running")
         for _ in range(3):
             self._live_tick(grips=(1., 1.))
@@ -833,7 +854,7 @@ class LiveTeleopCardTests(unittest.TestCase):
         self.card.dispatch("record_stop", {})
         self._live_tick(grips=(0., 0.))
         self.assertTrue(self.card.dispatch("start_difference", args)["ready"])
-        self.assertEqual(self.card.dispatch("play", args)["state"], "running")
+        self.assertEqual(self.card.dispatch("play", {**args, "execute": True})["state"], "running")
         self._live_tick(grips=(1., 1.))
         self.assertTrue(self.card.info()["output_active"])
         self.assertTrue(self.card.dispatch("action_status", {})["active"])
@@ -862,7 +883,7 @@ class LiveTeleopCardTests(unittest.TestCase):
         self.input.now += 1_000_000_000
         self.card.bridge.events.extend([self._mode_event(), self._estop_event(), self._feedback_event()])
         self.card.step()
-        self.assertEqual(self.card.dispatch("play", args)["state"], "running")
+        self.assertEqual(self.card.dispatch("play", {**args, "execute": True})["state"], "running")
         self._live_tick()
         bus = self.card.executor.bus
         self.assertTrue(bus.transmitted)

@@ -13,7 +13,13 @@
 - **`preview` 模式（在驱动配置中设置 `default_mode: "preview"` 并重启驱动）**：
   - 只读接收 PICO 输入与关节反馈，离线计算 FK/IK；机器人域子进程不创建任何命令发布器，头显反馈为 `preview/hold`。
 
-在 [#699](https://github.com/4paradigm/phanthymotus-driver/pull/699) 的基础上增加 [G1 风格画布和双臂轨迹录放](README.md#pico-双臂遥操) 及 [PICO 转发](../../scripts/a3-pico-forward/README.md)。下列实测记录和镜像体积来自 #699，不代表本次集成后已通过现场验证。
+在 [#699](https://github.com/4paradigm/phanthymotus-driver/pull/699) 的基础上增加 [G1 风格画布和双臂轨迹录放](README.md#画布操作) 及 [PICO 转发](../../scripts/a3-pico-forward/README.md)。下列 #699 的实测记录不代表本次集成后已通过现场验证。
+
+## 发布与更新
+
+- **ADU** 只更新 A3 驱动镜像。双臂正逆运动学所需的数值依赖在精简后占约 295 MB，实测 `release.261215.6a7bcba` 镜像总大小为 1,732,836,859 字节。PICO 和 G1 镜像保持原样。
+- **HDU** 由现场运维人员独立安装和更新[转发自启服务](../../scripts/a3-pico-forward/README.md#hdu-开机自启)。更新 A3 容器不会同步 HDU 文件。转发脚本或服务文件变更时，在头显断开后按安装说明更新这两个文件、重新加载 systemd 并重启对应实例，再验证配对页。
+- **已有 Control 回放调用** 请在确认本次执行后传入布尔值 `execute=true`。只读检查仍使用 `inspect` 和 `start_difference`。Teaching 的试运行步骤保持不变。
 
 实机跟踪沿用 300 ms 输入时效、200 ms 反馈时效和 150 ms 求解预算，取各自到期时间中的最早值。已经发令后，单次调度间隔超过 30 ms 会停发。桥接进程沿用原始指令截止时间。录制不会延长上述时间。
 

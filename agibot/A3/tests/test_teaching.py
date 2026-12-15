@@ -198,7 +198,7 @@ class TeachingTests(unittest.TestCase):
             self.call("save", **save, effect_confirmed=True)
         result = self.call("trial", **args)
         self.assertIsInstance(result["action_id"], _AdmittedReplay)
-        expected = {"filename": filename, "expected_mapping": 7, "expected_checksum": recording["sha256"]}
+        expected = {"filename": filename, "execute": True, "expected_mapping": 7, "expected_checksum": recording["sha256"]}
         self.assertEqual(self.control.plays, [expected])
         self.assertTrue(self.call("info")["busy"])
         self.complete()

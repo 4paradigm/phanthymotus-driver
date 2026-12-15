@@ -184,7 +184,7 @@ class A3TeachingAdapter:
         if not preview or preview[0] != args.get("preview_id") or time.monotonic() >= preview[1] or preview[2] != signature:
             raise ValueError("teaching_preview_expired")
         self.preview = None
-        return self._call("play", session, filename=filename, expected_mapping=mapping,
+        return self._call("play", session, filename=filename, execute=True, expected_mapping=mapping,
                           expected_checksum=recording["sha256"])
 
     def wait(self, action_id):

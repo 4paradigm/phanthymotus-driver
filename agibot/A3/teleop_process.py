@@ -284,7 +284,7 @@ class TeleopProcessCard:
                 return {"state": "error", "error": "preview_command_connection_required"}
         elif self.process is None:
             return {"state": "error", "error": "preview_not_running"}
-        if action == "play" and args.get("execute") is False:
+        if action == "play" and args.get("execute") is not True:
             return {"state": "error", "error": "use_inspect_before_replay"}
         if action == "record_start" and self.parked:
             return {"state": "error", "error": "restart_teleop_after_replay"}

@@ -65,8 +65,12 @@ class TeleopPreviewCard:
         actions = {
             "info": [], "config": [], "start": ["input_topic"], "stop": [],
             "record_start": [], "record_stop": [], "recordings": [], "inspect": ["filename"],
-            "start_difference": ["filename"], "play": ["filename"], "action_status": ["action_id"],
+            "start_difference": ["filename"], "play": ["filename", "execute"], "action_status": ["action_id"],
         }
+        action_params = {action: {"params": params} for action, params in actions.items()}
+        action_params["play"].update(
+            required=["filename", "execute"],
+            description="先用 inspect 预览轨迹、start_difference 检查起点。仅当用户明确确认本次双臂回放时传 execute=true。")
         return {
             "name": "teleop_control", "type": "actuator", "multiInstance": False,
             "description": (
@@ -75,16 +79,19 @@ class TeleopPreviewCard:
                 "松键后双握接通。松开任一握把暂停，双松再双握继续。"
                 "用 a3_teaching 工作台示教，或用 record_start 和 record_stop 录制双臂。"
                 "松握或重新长按 X+A 可暂停并续录同一段，单段 10 分钟，暂停不计时。长按 Y+B 一秒结束本轮。"
-                "play 先低速移至录制起点再回放，请确认两段路径畅通。回放结束或求解进程异常后重新执行 start。停止项目结束遥操。"),
+                "play 先低速移至录制起点再回放，请确认两段路径畅通后勾选「确认执行」。回放结束或求解进程异常后重新执行 start。停止项目结束遥操。"),
             "configSchema": {"type": "object", "additionalProperties": False, "properties": {
                 "usage_guide": {"type": "string", "title": "使用说明（固定，无需配置）",
                                 "enum": ["无需配置"], "default": "无需配置", "scope": "instance"}}},
             "inputSchema": {"type": "object", "required": ["action"], "properties": {
                 "action": {"type": "string", "enum": list(actions)}, "input_topic": {"type": "string"},
-                "filename": {"type": "string"}, "action_id": {"type": "string"}},
+                "filename": {"type": "string"},
+                "execute": {"type": "boolean", "title": "确认执行", "default": False,
+                            "description": "仅在用户确认本次移动到起点及回放路径畅通后设为 true。"},
+                "action_id": {"type": "string"}},
                 "x-completion": {"actions": ["play"], "timeout": COMPLETION_TIMEOUT},
                 "x-resource": ["arm_l", "arm_r"],
-                "x-action-params": {action: {"params": params} for action, params in actions.items()}},
+                "x-action-params": action_params},
             "topic_in": [{"port_id": "command", "format": "data/teleop-cmd",
                           **({"topic": self.input_topic} if getattr(self, "input_topic", None) else {})}],
             "topic_out": [{"port_id": "state", "topic": "/teleop/state", "format": "data/teleop-state"}],
@@ -155,7 +162,7 @@ class TeleopPreviewCard:
             return {"recordings": self.store.names()}
         if action == "inspect":
             return self.store.inspect(filename)
-        if action == "play" and args.get("execute") is False:
+        if action == "play" and args.get("execute") is not True:
             raise ValueError("use_inspect_before_replay")
         frames = None
         if action in ("start_difference", "play"):

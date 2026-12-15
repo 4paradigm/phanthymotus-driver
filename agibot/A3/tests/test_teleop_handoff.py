@@ -48,6 +48,7 @@ class HandoffTests(unittest.TestCase):
         if action == "action_status":
             return {"active": False, "reason": "replay_completed", "released": self.released}
         if action == "play":
+            self.assertIs(args.get("execute"), True)
             self.assertTrue(args.get("park_after_replay"))
             return {"state": "running"}
         if action == "start_difference":
@@ -63,7 +64,7 @@ class HandoffTests(unittest.TestCase):
 
     def play(self):
         self.done.clear()
-        result = self.card.teaching("play", "test_epoch", filename="file", expected_checksum="bound")
+        result = self.card.teaching("play", "test_epoch", filename="file", execute=True, expected_checksum="bound")
         self.assertEqual(result["state"], "running", result)
         self.card.response_sent(result["action_id"])
         self.assertTrue(self.done.wait(2.))
@@ -93,14 +94,26 @@ class HandoffTests(unittest.TestCase):
         self.card.stop()
         self.assertEqual(self.operations, ["stop_app", "start_app"])
 
+    def test_unconfirmed_control_play_never_reclaims_the_player(self):
+        self.start()
+        self.assertEqual(self.play()["status"], "completed")
+        self.card._rpc.reset_mock()
+        for extra in ({}, {"execute": False}, {"execute": None}, {"execute": 1}, {"execute": "true"}):
+            with self.subTest(extra=extra):
+                result = self.card.dispatch("play", {"filename": "file", **extra})
+                self.assertEqual(result["error"], "use_inspect_before_replay")
+        self.card._rpc.assert_not_called()
+        self.assertEqual(self.operations, ["stop_app", "start_app"])
+        self.assertEqual(self.player, "active")
+
     def test_completed_replay_hands_back_before_notification_and_can_replay_again(self):
         self.start()
         self.assertEqual(self.play()["status"], "completed")
         self.assertTrue(self.card.info()["parked"])
         self.assertEqual(self.player, "active")
         self.feedback_fresh = False
-        for args in ({"filename": "file"}, {"filename": "file", "execute": False}):
-            self.assertEqual(self.card.dispatch("play", args)["state"], "error")
+        result = self.card.dispatch("play", {"filename": "file", "execute": True})
+        self.assertEqual(result["error"], "feedback_stale")
         self.assertEqual(self.operations, ["stop_app", "start_app"])
         self.feedback_fresh = True
         self.assertEqual(self.play()["status"], "completed")
@@ -167,7 +180,7 @@ class HandoffTests(unittest.TestCase):
         self.start()
         self.released = False
         self.assertEqual(self.play()["status"], "error")
-        self.assertEqual(self.card.dispatch("play", {"filename": "file"})["state"], "error")
+        self.assertEqual(self.card.dispatch("play", {"filename": "file", "execute": True})["state"], "error")
         self.assertEqual(self.start()["error"], "arm_stop_unconfirmed")
         self.card.stop()
         self.assertEqual(self.start()["state"], "error")

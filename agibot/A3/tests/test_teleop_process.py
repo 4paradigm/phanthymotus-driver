@@ -49,7 +49,10 @@ class ProcessCardTests(unittest.TestCase):
         pid = card.process.pid
         self.assertEqual(card.get_tool()["topic_in"][0]["topic"], "/teleop/command")
         for action in ("record_start", "record_stop", "play", "inspect", "start_difference"):
-            self.assertEqual(card.dispatch(action, {"filename": "../bad"})["state"], "error")
+            args = {"filename": "../bad"}
+            if action == "play":
+                args["execute"] = True
+            self.assertEqual(card.dispatch(action, args)["state"], "error")
         self.assertEqual(card.info()["coordinator_pid"], pid)
         self.assertEqual(card.dispatch("action_status", {"action_id": "bad"})["state"], "error")
 
@@ -92,9 +95,9 @@ class ProcessCardTests(unittest.TestCase):
                 {"active": False, "reason": "replay_completed", "frame": 5}]), \
                 patch("agibot.A3.teleop_process.acp_notify", side_effect=lambda *a, **kw: done.set()) as notify:
             try:
-                reply = card.dispatch("play", {"filename": "example"})
+                reply = card.dispatch("play", {"filename": "example", "execute": True})
                 key = {"action_id": str(reply["action_id"])}
-                self.assertEqual(card.dispatch("play", {"filename": "other"})["error"], "replay_active")
+                self.assertEqual(card.dispatch("play", {"filename": "other", "execute": True})["error"], "replay_active")
                 deadline = time.monotonic() + 1.
                 while time.monotonic() < deadline:
                     final = card.dispatch("action_status", key)
@@ -154,7 +157,7 @@ class ProcessCardTests(unittest.TestCase):
 
         card._rpc = Mock(side_effect=rpc)
         replies = []
-        args = {"filename": "example"} if action == "play" else {}
+        args = {"filename": "example", "execute": True} if action == "play" else {}
         thread = threading.Thread(target=lambda: replies.append(card.dispatch(action, args)))
         thread.start()
         self.assertTrue(entered.wait(1.))
