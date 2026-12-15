@@ -1,0 +1,18 @@
+services:
+  piper-world:
+    image: ${PIPER_WORLD_IMAGE:?Set PIPER_WORLD_IMAGE to the PiPER image}
+    container_name: embodied-piper-world
+    command: ["/bin/bash", "-c", "source /opt/ros/humble/setup.bash && exec python3 -m agilex.piper.world"]
+    network_mode: host
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    volumes:
+      - /opt/phanthy-motus/data/piper_world:/opt/phanthy-motus/data/piper_world
+      - /opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro
+    environment:
+      ROS_DOMAIN_ID: "42"
+      RMW_IMPLEMENTATION: rmw_fastrtps_cpp
+      FASTRTPS_DEFAULT_PROFILES_FILE: /opt/phanthy-motus/dds-local.xml
+      ROS_LOCALHOST_ONLY: "0"
+      AGENT_CORE_URL: https://localhost:15678
+    restart: unless-stopped

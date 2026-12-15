@@ -1,0 +1,15 @@
+mcp_port: 15752
+name: PiPER 双臂标定
+ros_namespace: piper_world
+data_dir: /opt/phanthy-motus/data/piper_world
+# Bind by physical side as seen from the operator's position.
+sources:
+  front: /piper_front/piper/camera/live
+  left: /piper_a/piper/camera/live
+  right: /piper_b/piper/camera/live
+  left_joints: /piper_a/piper/state/joints
+  right_joints: /piper_b/piper/state/joints
+ros:
+  robot_domain_id: 42
+  core_domain_id: 42
+  robot_interface: lo

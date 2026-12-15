@@ -97,13 +97,18 @@ class UnifiedTests(unittest.TestCase):
 
     def test_driver_catalog_matches_runtime_tools(self):
         import yaml
+        from agilex.piper.world.__main__ import build_plugins as world_plugins
         from pathlib import Path
         definition = yaml.safe_load((Path(__file__).resolve().parents[1] / 'agilex/piper/driver.yaml').read_text())
         config = {**self.config, 'three_view': {'enabled': True, 'sources': THREE_VIEW_SOURCES}}
+        world = yaml.safe_load((Path(__file__).resolve().parents[1] / 'agilex/piper/world/config.yaml').read_text())
+        world['data_dir'] = self.tmp.name
         bundle = DriverBundle(build_plugins(config, 'piper_arm1', None))
+        pair = DriverBundle(world_plugins(world, 'piper_world', None))
         self.addCleanup(bundle.stop_all)
+        self.addCleanup(pair.stop_all)
         self.assertEqual({(card['name'], card['type']) for card in definition['cards']},
-                         {(tool['name'], tool['type']) for tool in bundle.get_all_tools()})
+                         {(tool['name'], tool['type']) for tool in bundle.get_all_tools() + pair.get_all_tools()})
 
     def test_read_feedback_uses_only_the_connected_gripper(self):
         self.runtime.motion_enabled = False

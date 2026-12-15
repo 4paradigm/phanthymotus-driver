@@ -42,6 +42,13 @@ limit. Reset is a trajectory, not firmware reset, zero calibration or error
 clearing; its target and source appear in Get status. Physical return paths and
 stopping latency require separate supervised acceptance.
 
+## Dual-arm world calibration
+
+Run the [world calibration card](world/README.md) alongside both PiPER instances
+and the fixed camera. It subscribes to two Joints streams and three color
+streams, fits a shared coordinate frame and shows both arms in one 3D view.
+The single-arm entry point and its device access are unchanged.
+
 ## Three-view live video on ALOHA
 
 Set `enabled` to `true` under `three_view` in the PiPER driver configuration
