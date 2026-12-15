@@ -22,7 +22,7 @@ from common.vendor_runtime import DualDomainROS2
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from pulse_playback import PulsePlayback
-from speaker import LIVE_PULSE_PREROLL_S, SpeakerCard, Stream
+from speaker import LIVE_BLOCK_S, LIVE_PULSE_PREROLL_S, LiveQueue, SpeakerCard, Stream
 
 try:
     from aimdk_msgs.msg import CommonState
@@ -52,8 +52,81 @@ def _make_chunk(pcm, stamp_sec=0):
 
 
 class SpeakerTest(unittest.TestCase):
+    def test_only_shorten_a_pause_when_queued_audio_covers_the_next_packet(self):
+        frames = LiveQueue()
+        quiet = struct.pack("<h", 9) * 512
+        speech = struct.pack("<h", -400) * 512
+        frames.put((quiet, 0))
+        frames.put((speech, 0))
+        self.assertFalse(frames.skip_pause(quiet, 1, 1))  # Keep the two-block reserve.
+        frames.put((speech, 0))
+        frames.burst_end = 1.256
+        self.assertFalse(frames.skip_pause(quiet, 1, 1.14))
+        self.assertFalse(frames.skip_pause(quiet, 1.14, 1.14, buffered=True))
+        self.assertTrue(frames.skip_pause(quiet, 1.15, 1.15, buffered=True))
+        self.assertFalse(frames.skip_pause(speech, 1, 1.2))
+        self.assertFalse(frames.skip_pause(quiet[:100], 1, 1.2))
+        self.assertEqual((frames.skipped_quiet, frames.trimmed), (512, 0))
+
+    def test_backlog_trims_late_silence_without_waiting_a_second_or_crossing_eof(self):
+        frames = LiveQueue()
+        quiet = bytes(1024)
+        for _ in range(4):
+            frames.put((quiet, 0))
+        frames.put((None, 0))
+        frames.put((struct.pack("<h", 1000) * 512, 0))
+        self.assertFalse(frames.skip_pause(quiet, 1, 1.03))
+        self.assertTrue(frames.skip_pause(quiet, 1, 1.09))
+        frames.get_nowait()
+        self.assertFalse(frames.skip_pause(quiet, 1, 1.09))
+        self.assertEqual((frames.skipped_quiet, frames.trimmed), (0, 512))
+
+    def test_late_burst_does_not_move_the_next_packet_deadline(self):
+        with patch("speaker.Thread"), patch("speaker.time") as clock:
+            stream = Stream(Mock(), live=True)
+            clock.monotonic.return_value = 10.0
+            stream.offer(_make_chunk(bytes(8192)))
+            for _ in range(8):
+                stream.blocks.get_nowait()
+            # Next browser packet catches up 53 ms later. Its DDS chunks still
+            # play in order, independently of the prior 256 ms burst.
+            clock.monotonic.return_value = 10.053
+            for _ in range(3):
+                stream.offer(_make_chunk(bytes(1024)))
+            for i in range(3):
+                _, due = stream.blocks.get_nowait()
+                self.assertAlmostEqual(due, 10.053 + i * LIVE_BLOCK_S)
+
+    def test_overflow_protects_louder_frames_and_releases_the_reserve_after_recovery(self):
+        with patch("speaker.Thread"):
+            stream = Stream(Mock(), live=True)
+            q = stream.blocks
+
+            def push(value):
+                stream.offer(_make_chunk(struct.pack("<h", value) * 512))
+
+            # The quietest block of the new packet must survive overflow.
+            for value in [900, -20, 1000, 1000, 0] + [1000] * (q.maxsize - 5):
+                push(value)
+            push(1100)
+            self.assertEqual(stream.dropped, 512)
+            self.assertEqual(q.get_nowait()[0], struct.pack("<h", 900) * 512)
+            self.assertEqual(q.get_nowait()[0], struct.pack("<h", 1000) * 512)
+            self.assertEqual(q.get_nowait()[0], struct.pack("<h", 1000) * 512)
+            self.assertEqual(q.get_nowait()[0], bytes(1024))
+            # Don't refill the extra slots as soon as the writer frees them.
+            depth = q.qsize()
+            push(1200)
+            self.assertEqual(q.qsize(), depth)
+            while q.qsize() > 2:
+                q.get_nowait()
+            for _ in range(q.maxsize - 2):
+                push(1300)
+            self.assertTrue(q.full())
+            self.assertEqual(stream.dropped, 1024)
+
     def test_live_pulse_builds_one_reserve_and_still_rejects_stale_input(self):
-        output = Mock()
+        output = Mock(target_buffer_ms=48)
         played = threading.Event()
         samples = []
 
@@ -79,8 +152,8 @@ class SpeakerTest(unittest.TestCase):
                     stream.offer(_make_chunk(struct.pack("<h", 10) * 512))
                     stream.offer(_make_chunk(struct.pack("<h", 20) * 512))
                     self.assertTrue(played.wait(2))
-                    wait.assert_called_once()
-                    self.assertAlmostEqual(wait.call_args.args[0], LIVE_PULSE_PREROLL_S)
+                    self.assertAlmostEqual(wait.call_args_list[0].args[0], LIVE_BLOCK_S)
+                    self.assertAlmostEqual(sum(call.args[0] for call in wait.call_args_list), LIVE_PULSE_PREROLL_S)
             finally:
                 stream.close()
         self.assertEqual(samples, [10, 20])
@@ -105,7 +178,7 @@ class SpeakerTest(unittest.TestCase):
                 last_write.set()
             return len(pcm)
 
-        output = Mock()
+        output = Mock(target_buffer_ms=48)
         output.sendall.side_effect = sendall
         open_output = Mock(return_value=output)
         with patch("speaker.time") as clock, patch("speaker.LIVE_MAX_BLOCKS", 3):
@@ -155,7 +228,7 @@ class SpeakerTest(unittest.TestCase):
                             complete.set()
                         return len(pcm)
 
-                    output = Mock(sendall=sendall)
+                    output = Mock(sendall=sendall, target_buffer_ms=48)
                     stream = Stream(lambda: output, live=True, open_immediately=True)
                     try:
                         for packet in packets:
@@ -171,7 +244,7 @@ class SpeakerTest(unittest.TestCase):
     def test_live_stream_ignores_mismatched_clock_domain_stamps(self):
         played = threading.Event()
         writes = []
-        output = Mock()
+        output = Mock(target_buffer_ms=48)
 
         def sendall(pcm):
             writes.append(struct.unpack("<6h", pcm)[-1])

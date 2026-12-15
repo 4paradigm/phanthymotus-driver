@@ -222,12 +222,30 @@ converts 16 kHz mono S16LE PCM to the 48 kHz mono S16LE format used for playback
 - `info` reports the input topic, sample counts, dropped samples and playback
   errors. With Pulse it also reports the negotiated buffer duration.
 
-For live input on `/remote_control/mic`, the driver uses DDS depth 8 and queues up
-to eight 32 ms blocks. It rejects incoming frames older than 80 ms. Live Pulse
-playback opens before subscribing and builds a 112 ms reserve once at startup
-to absorb Wi-Fi jitter. The writer skips blocks more than 128 ms behind schedule,
-including that reserve. The live TCP queue limit is 80 ms. File and TTS streams
-retain paced playback.
+For live input on `/remote_control/mic`, DDS and the playback queue each
+hold up to twelve 32 ms blocks so two browser bursts can briefly overlap.
+Chunks arriving less than 16 ms apart share a schedule for up to one burst.
+A later packet starts its own schedule, even when earlier audio arrived late.
+Live Pulse playback opens before subscribing. It waits 32 ms for a full
+eight-block burst, or up to 112 ms for smaller packets. Timestamped input
+older than 80 ms is rejected. The writer skips blocks more than 128 ms
+behind schedule on Pulse or 80 ms on TCP.
+
+The live writer can shorten a pause when speech is waiting. It keeps two
+blocks in reserve and estimates when the next browser packet is due to avoid
+creating a gap inside a word. It can also trim quiet blocks more than 64 ms
+behind schedule. Both policies only skip full blocks with a peak at or
+below 120 in signed 16-bit PCM.
+
+After an overflow, the writer drains the four extra slots. While at least
+eight blocks remain, each new block replaces the quietest of the oldest
+four. Once two or fewer blocks remain, the queue accepts overlapping bursts
+again. Severe stalls can still cause lost syllables.
+
+`info` reports the input samples skipped by each policy as
+`skipped_quiet_samples` and `trimmed_samples`, separately from
+`dropped_input_samples` (overflows, late or unwritten audio). File and TTS
+playback remain paced and bypass both policies.
 
 Onboard, the default backend sends PCM to the vendor TCP endpoint at `127.0.0.1:6001`
 and calls the SDK volume services through the shared vendor link. On an external Jetson Orin connected via the wired

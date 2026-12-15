@@ -23,8 +23,12 @@ LIVE_BLOCK_BYTES = 1024  # One 32 ms remote_mic frame.
 LIVE_MAX_QUEUE_AGE_S = 0.08
 LIVE_PULSE_PREROLL_S = 0.112  # Absorb a late Wi-Fi burst before the first write.
 LIVE_PULSE_QUEUE_LIMIT_S = 0.128  # Include the initial reserve and 16 ms scheduling slack.
-LIVE_MAX_BLOCKS = 8  # One legacy 4096-sample browser burst.
-LIVE_MAX_BURST_S = LIVE_MAX_BLOCKS * LIVE_BLOCK_BYTES / INPUT_BYTES_PER_SECOND
+LIVE_BURST_BLOCKS = 8  # One legacy 4096-sample browser burst.
+LIVE_OVERLAP_BLOCKS = 4  # Four extra blocks when browser bursts overlap.
+LIVE_MAX_BLOCKS = LIVE_BURST_BLOCKS + LIVE_OVERLAP_BLOCKS
+LIVE_BLOCK_S = LIVE_BLOCK_BYTES / INPUT_BYTES_PER_SECOND
+LIVE_RESERVE_BLOCKS = 2  # Keep 64 ms against jitter when shortening pauses.
+LIVE_QUIET_PEAK = 120  # Conservative pause threshold, about -49 dBFS in S16LE.
 MAX_STAMP_AGE_NS = 10_000_000_000
 AUDIO_INPUT = {"format": FORMAT, "message_type": "audio_msgs/msg/AudioChunk"}
 
@@ -52,17 +56,74 @@ class Resample:
         return output.tobytes()
 
 
+def _peak(block):
+    samples = array("h", block)
+    if sys.byteorder != "little":
+        samples.byteswap()
+    return max(max(samples), -min(samples))
+
+
+class LiveQueue(queue.Queue):
+    def __init__(self):
+        super().__init__(maxsize=LIVE_MAX_BLOCKS)
+        self.burst_end = 0.0
+        self.recovering = False
+        self.skipped_quiet = self.trimmed = 0
+
+    def make_room(self):
+        # Once a burst overflows, stop refilling the overlap reserve until
+        # playback catches up. Limit eviction to the oldest four blocks.
+        with self.mutex:
+            depth = len(self.queue)
+            if depth >= self.maxsize:
+                self.recovering = True
+            elif depth <= LIVE_RESERVE_BLOCKS:
+                self.recovering = False
+            if not self.recovering or depth < min(self.maxsize, LIVE_BURST_BLOCKS):
+                return 0
+            candidates = ((_peak(pcm), i) for i, (pcm, _) in enumerate(self.queue)
+                          if pcm is not None and i < LIVE_OVERLAP_BLOCKS)
+            _, index = min(candidates, default=(0, None))
+            if index is None:
+                return 0
+            block, _ = self.queue[index]
+            del self.queue[index]
+            return len(block) // 2
+
+    def skip_pause(self, block, arrival, now, buffered=False):
+        if len(block) != LIVE_BLOCK_BYTES or _peak(block) > LIVE_QUIET_PEAK:
+            return False
+        with self.mutex:
+            pending = []
+            for frame, _ in self.queue:
+                if frame is None:
+                    break
+                pending.append(frame)
+        depth = sum(map(len, pending)) // LIVE_BLOCK_BYTES
+        # Only credit half a block in Pulse: a previous write may already be
+        # partly played by the time the next packet arrives.
+        coverage = (depth + (0.5 if buffered else 0)) * LIVE_BLOCK_S
+        if depth <= LIVE_RESERVE_BLOCKS or now + coverage < self.burst_end:
+            return False
+        if depth > LIVE_RESERVE_BLOCKS + 1 and now - arrival > LIVE_RESERVE_BLOCKS * LIVE_BLOCK_S:
+            self.trimmed += len(block) // 2
+        elif any(_peak(frame) > LIVE_QUIET_PEAK for frame in pending):
+            self.skipped_quiet += len(block) // 2
+        else:
+            return False
+        return True
+
+
 class Stream:
     def __init__(self, open_output, *, live=False, open_immediately=False):
         self.open_output = open_output
         self.live = live
         self.preroll = live and open_immediately
         self.queue_limit = LIVE_PULSE_QUEUE_LIMIT_S if self.preroll else LIVE_MAX_QUEUE_AGE_S
-        self.blocks = queue.Queue(maxsize=LIVE_MAX_BLOCKS if live else 200)
+        self.blocks = LiveQueue() if live else queue.Queue(maxsize=200)
         self.stopping = Event()
         self.received = self.sent = self.dropped = self.invalid = 0
         self.last_input_at = None
-        self.next_live_at = None
         self.max_input_gap_ms = 0.0
         self.max_queue_wait_ms = 0.0
         self.max_output_write_ms = 0.0
@@ -86,9 +147,6 @@ class Stream:
         self.thread.join()
 
     def _arrival(self, msg, now):
-        if self.last_input_at is not None:
-            self.max_input_gap_ms = max(self.max_input_gap_ms, 1000 * (now - self.last_input_at))
-        self.last_input_at = now
         stamp = getattr(getattr(msg, "header", None), "stamp", None)
         if stamp is not None and (stamp.sec or stamp.nanosec):
             lag_ns = time.time_ns() - (stamp.sec * 1_000_000_000 + stamp.nanosec)
@@ -97,20 +155,13 @@ class Stream:
         return now
 
     def _enqueue(self, block, arrival):
+        if self.live:
+            self.dropped += self.blocks.make_room()
         try:
             self.blocks.put_nowait((block, arrival))
+            return True
         except queue.Full:
-            if not self.live:
-                return False
-            # Recover at the live edge by dropping the oldest microphone block.
-            try:
-                previous, _ = self.blocks.get_nowait()
-            except queue.Empty:
-                previous = None
-            if previous is not None:
-                self.dropped += len(previous) // 2
-            self.blocks.put_nowait((block, arrival))
-        return True
+            return False
 
     def offer(self, msg):
         if self.stopping.is_set() or len(msg.data) == 0:
@@ -122,7 +173,7 @@ class Stream:
         pcm = bytes(msg.data)
         now = time.monotonic()
         if pcm == EOF_MARKER:
-            self.next_live_at = None
+            self.last_input_at = None
             self._enqueue(None, now)
             return
         self.received += size // 2
@@ -132,18 +183,24 @@ class Stream:
             if now - arrival > LIVE_MAX_QUEUE_AGE_S:
                 self.dropped += size // 2
                 return
-            if self.next_live_at is not None:
-                arrival = max(arrival, self.next_live_at)
+            # Only consecutive DDS chunks of one packet share a playback
+            # clock. A late packet must not postpone the next packet.
+            if self.last_input_at is not None:
+                gap = now - self.last_input_at
+                self.max_input_gap_ms = max(self.max_input_gap_ms, 1000 * gap)
+                if gap < LIVE_BLOCK_S / 2:
+                    arrival = max(arrival, self.blocks.burst_end)
+            self.last_input_at = now
+            horizon = now + LIVE_BURST_BLOCKS * LIVE_BLOCK_S
+            self.blocks.burst_end = min(arrival + size / INPUT_BYTES_PER_SECOND, horizon)
         block_bytes = LIVE_BLOCK_BYTES if self.live else BLOCK_BYTES
         for offset in range(0, size, block_bytes):
             block = pcm[offset:offset + block_bytes]
-            # Keep the order of co-arriving frames, with at most one burst of lookahead.
-            if (self.live and arrival - now >= LIVE_MAX_BURST_S) or not self._enqueue(block, arrival):
+            if not self._enqueue(block, arrival):
                 self.dropped += (size - offset) // 2
                 break
             if self.live:
-                arrival += len(block) / INPUT_BYTES_PER_SECOND
-                self.next_live_at = arrival
+                arrival = min(arrival + len(block) / INPUT_BYTES_PER_SECOND, horizon)
 
     def _connect(self):
         self.output = self.open_output()
@@ -211,12 +268,13 @@ class Stream:
                 if block is None:
                     self._disconnect(finish=True)
                     continue
-                # Let incoming PCM build a small reserve once. The Pulse writer
-                # then paces the stream through its writable-space callback.
+                # A full 256 ms burst already supplies the initial reserve.
                 if self.preroll:
                     self.preroll = False
+                    if self.stopping.wait(max(0, arrival + LIVE_BLOCK_S - time.monotonic())):
+                        break
                     remaining = arrival + LIVE_PULSE_PREROLL_S - time.monotonic()
-                    if remaining > 0 and self.stopping.wait(remaining):
+                    if self.blocks.qsize() < LIVE_BURST_BLOCKS - 1 and self.stopping.wait(max(0, remaining)):
                         break
                 if not self.live and self.stopping.wait(max(0.0, self.next_send - time.monotonic())):
                     break
@@ -224,6 +282,10 @@ class Stream:
                 if now < retry_after or (self.live and now - arrival > self.queue_limit):
                     self.dropped += len(block) // 2
                     continue
+                if self.live:
+                    buffered = self.sent > 0 and (self.playback_buffer_ms or 0) >= LIVE_BLOCK_S * 1000
+                    if self.blocks.skip_pause(block, arrival, now, buffered):
+                        continue
                 idle = now
                 try:
                     self._write(block, arrival, now)
@@ -343,6 +405,7 @@ class SpeakerCard:
 
     def _info(self):
         stream = self.stream
+        live = stream.blocks if stream and stream.live else None
         return {
             "state": ("running" if stream.thread.is_alive() else "error") if stream else "idle",
             "topic_in": [{**AUDIO_INPUT, "topic": self.topic}] if self.topic else [],
@@ -350,6 +413,8 @@ class SpeakerCard:
             "input_samples": stream.received if stream else 0,
             "output_samples": stream.sent if stream else 0,
             "dropped_input_samples": stream.dropped if stream else 0,
+            "skipped_quiet_samples": live.skipped_quiet if live else 0,
+            "trimmed_samples": live.trimmed if live else 0,
             "invalid_chunks": stream.invalid if stream else 0,
             "max_input_gap_ms": round(stream.max_input_gap_ms, 1) if stream else 0,
             "max_queue_wait_ms": round(stream.max_queue_wait_ms, 1) if stream else 0,
