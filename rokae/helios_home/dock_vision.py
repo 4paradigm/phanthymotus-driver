@@ -150,14 +150,29 @@ def main():
     # The driver can start before the VMR device streams are ready (seen on
     # real robot right after container restart).  Retry init until it works;
     # never give up on a transient failure.
-    while not rpc.init_client(cfg):
+    def _client_ready():
+        try:
+            return bool(rpc.init_client(cfg))
+        except Exception:
+            return False
+
+    while not _client_ready():
         _atomic_write(state_path, {"error": "VMR client init failed, retrying",
                                    "ts": time.time()})
         time.sleep(1.0)
 
     import point_cloud
+
+    def _device_ready():
+        try:
+            return bool(getattr(point_cloud, "has_point_cloud_dev", lambda: True)())
+        except Exception:
+            # SDK can raise IndexError("timeout or deferred") when the stream
+            # is in flux; treat as not-ready rather than crashing the process.
+            return False
+
     # Likewise wait for the point-cloud device to come up.
-    while not getattr(point_cloud, "has_point_cloud_dev", lambda: True)():
+    while not _device_ready():
         _atomic_write(state_path, {"error": "no point cloud device, retrying",
                                    "ts": time.time()})
         time.sleep(1.0)
@@ -166,7 +181,6 @@ def main():
               "ts": 0.0, "frame_ts_ns": None}
     stale_after = 0.6
     prev_write = 0.0
-    prev_retry_dev = 0.0
 
     def on_cloud(cloud):
         nonlocal latest
@@ -183,16 +197,11 @@ def main():
     point_cloud.point_cloud_pub(on_cloud)
 
     # Emit at ~20 Hz regardless of callback rate; mark stale if no frames.
-    # If the device drops later, periodically re-check and re-subscribe.
+    # If the stream silently stops, ``stale`` tells the worker to fall back to
+    # straight reverse.  We do NOT re-subscribe here: repeated pub() calls can
+    # stack callbacks, and the SDK callback itself is what delivers frames.
     while True:
         now = time.monotonic()
-        if (now - prev_retry_dev) > 2.0 and not point_cloud.has_point_cloud_dev():
-            # Device vanished; re-subscribe in case the stream restarted.
-            try:
-                point_cloud.point_cloud_pub(on_cloud)
-            except Exception:
-                pass
-            prev_retry_dev = now
         out = dict(latest)
         if latest["ts"] and (now - latest["ts"]) > stale_after:
             out["stale"] = True
