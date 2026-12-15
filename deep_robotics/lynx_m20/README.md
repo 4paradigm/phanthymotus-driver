@@ -32,6 +32,16 @@ Dockerfile 会在解压和编译前再次校验 SHA256。归档内保留上游 `
 - 双路相机：返回官方 H.265 RTSP 地址 `video1`/`video2`；文档明确相机不发布 ROS 2/DDS 话题。
 - M20 Pro：将 `model_variant` 改为 `pro` 后，额外开放里程计、定位初始化、单点导航、取消和状态查询。
 
+## 原厂 TCP 心跳诊断
+
+标准版和 Pro 均提供只读 `tcp_heartbeat` 卡。在画布添加并启动该卡，从 `/<namespace>/lynx_m20/tcp_heartbeat` 每秒读取一帧 `data/json`；也可随时用 MCP `info` 或 `read` 查询。停止卡片只结束数据发布，驱动原有的 TCP 心跳继续运行。
+
+- `status` 区分等待首个结果（`waiting`）、最近成功（`healthy`）、最近失败（`failed`）、成功数据过期（`stale`）、禁用（`disabled`）和驱动停止（`stopped`）。自最近一次成功超过两倍的「心跳间隔 + TCP 超时」且未记录新结果时，状态显示为 `stale`。
+- `last_success_unix_ms` 和 `last_success_age_ms` 分别是最近一次成功的 Unix 时间和距今时长。`last_response_ms` 是最近一次成功请求的总耗时，包含可能的排队和 TCP 建连时间。成功前这三个字段为 `null`。
+- `success_count`、`failure_count`、`timeout_count` 和 `consecutive_failures` 为当前驱动进程内的心跳计数。成功后连续失败数归零，累计计数保留。`last_error` 随恢复清除。
+
+验收时先确认成功计数随心跳增长且耗时有值，再通过模拟 TCP 服务验证超时、恢复和卡片停发，核对停发后 MCP 查询仍能读取最新计数。
+
 ## 型号边界
 
 默认 `model_variant: standard`。供应商文档明确建图、定位和内置导航仅 M20 Pro 支持，因此标准版不会注册导航工具。建图由 Pro 机载 `drmap` 命令管理，不通过本 Driver 远程执行高权限 shell。

@@ -12,6 +12,7 @@ from datetime import datetime
 
 SYNC = b"\xeb\x91\xeb\x90"
 HEADER = struct.Struct("<4sHHB7x")
+HEARTBEAT_INTERVAL_S = 1.0
 
 
 def encode_frame(message_id: int, message_type: int, command: int, items: dict | None = None) -> bytes:
@@ -93,6 +94,15 @@ class BasicServerClient:
         self._thread = None
         self.latest = {}
         self.last_error = None
+        self._heartbeat = {
+            "success_count": 0,
+            "failure_count": 0,
+            "timeout_count": 0,
+            "consecutive_failures": 0,
+            "last_success_unix_ms": None,
+            "last_response_ms": None,
+        }
+        self._last_heartbeat_success = None
 
     def _next_id(self) -> int:
         with self._message_id_lock:
@@ -139,16 +149,62 @@ class BasicServerClient:
     def start(self) -> None:
         if not self.enabled or self._thread:
             return
+
         def heartbeat():
-            while not self._stop.wait(1.0):
-                try:
-                    self.request(100, 100)
-                    self.last_error = None
-                except Exception as exc:
-                    self.last_error = str(exc)
-                    self._close_tcp()
+            while not self._stop.wait(HEARTBEAT_INTERVAL_S):
+                self._heartbeat_once()
+
         self._thread = threading.Thread(target=heartbeat, daemon=True, name="m20-basic-server")
         self._thread.start()
+
+    def _heartbeat_once(self) -> None:
+        started = time.monotonic()
+        try:
+            self.request(100, 100)
+        except Exception as exc:
+            with self._state_lock:
+                self.last_error = str(exc) or type(exc).__name__
+                self._heartbeat["failure_count"] += 1
+                self._heartbeat["consecutive_failures"] += 1
+                if isinstance(exc, TimeoutError):
+                    self._heartbeat["timeout_count"] += 1
+            self._close_tcp()
+        else:
+            completed = time.monotonic()
+            with self._state_lock:
+                self.last_error = None
+                self._heartbeat["success_count"] += 1
+                self._heartbeat["consecutive_failures"] = 0
+                self._heartbeat["last_success_unix_ms"] = time.time_ns() // 1_000_000
+                self._heartbeat["last_response_ms"] = round((completed - started) * 1_000, 1)
+                self._last_heartbeat_success = completed
+
+    def heartbeat_snapshot(self) -> dict:
+        stale_after_s = 2 * (HEARTBEAT_INTERVAL_S + self.timeout)
+        with self._state_lock:
+            age_s = None
+            if self._last_heartbeat_success is not None:
+                age_s = time.monotonic() - self._last_heartbeat_success
+
+            if not self.enabled:
+                status = "disabled"
+            elif self._stop.is_set():
+                status = "stopped"
+            elif self._heartbeat["consecutive_failures"]:
+                status = "failed"
+            elif age_s is None:
+                status = "waiting"
+            elif age_s > stale_after_s:
+                status = "stale"
+            else:
+                status = "healthy"
+
+            return {
+                **self._heartbeat,
+                "status": status,
+                "last_success_age_ms": None if age_s is None else round(age_s * 1_000, 1),
+                "last_error": self.last_error,
+            }
 
     def snapshot(self) -> dict:
         with self._state_lock:

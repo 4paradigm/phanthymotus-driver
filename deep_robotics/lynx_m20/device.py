@@ -376,6 +376,66 @@ class M20StatePlugin:
         }
 
 
+class M20TCPHeartbeatPlugin:
+    """只读报告现有 basic_server 心跳的结果。"""
+
+    name = "tcp_heartbeat"
+
+    def __init__(self, nodes, namespace):
+        from std_msgs.msg import String
+
+        prefix = f"/{namespace}" if namespace else ""
+        topic = f"{prefix}/lynx_m20/{self.name}"
+        self.topic_out = [{"topic": topic, "format": "data/json"}]
+        self._client = nodes.native
+        self._message_type = String
+        self._publisher = nodes.core.create_publisher(String, topic, 10)
+        self._lock = threading.Lock()
+        self._streaming = False
+        nodes.core.create_timer(1.0, self._publish)
+
+    def get_tool(self):
+        return tool(
+            self.name,
+            "sensor",
+            "山猫 M20 原厂 TCP 心跳诊断：最近成功时间、请求耗时及失败计数",
+            action_schema({
+                "info": ([], "查看诊断和输出话题"),
+                "read": ([], "读取最新诊断"),
+                "start": ([], "在画布发布诊断"),
+                "stop": ([], "停止发布诊断"),
+            }, {}),
+            topic_out=self.topic_out,
+        )
+
+    def start(self):
+        pass
+
+    def stop(self):
+        with self._lock:
+            self._streaming = False
+
+    def dispatch(self, action, args):
+        if action not in ("info", "read", "start", "stop", self.name):
+            return None
+        with self._lock:
+            if action in ("start", "stop"):
+                self._streaming = action == "start"
+            return {
+                "state": "running" if self._streaming else "idle",
+                "topic_out": self.topic_out,
+                "data": self._client.heartbeat_snapshot(),
+            }
+
+    def _publish(self):
+        with self._lock:
+            if not self._streaming:
+                return
+            message = self._message_type()
+            message.data = json.dumps(self._client.heartbeat_snapshot(), ensure_ascii=False)
+            self._publisher.publish(message)
+
+
 class M20MotionPlugin:
     ACTIONS = {
         "stand": (["transport"], "起立；原生协议自动推进状态机，ROS 2 按 1→17 推进"),
@@ -548,6 +608,13 @@ class M20ProNavigationPlugin:
 
 def build_plugins(config, namespace, ros2):
     nodes = M20Nodes(config, namespace, ros2)
-    plugins = [M20StatePlugin(nodes), M20MotionPlugin(nodes), M20MotionEventsPlugin(nodes), M20ChargePlugin(nodes), M20DevicePlugin(nodes)]
+    plugins = [
+        M20StatePlugin(nodes),
+        M20MotionPlugin(nodes),
+        M20MotionEventsPlugin(nodes),
+        M20ChargePlugin(nodes),
+        M20DevicePlugin(nodes),
+        M20TCPHeartbeatPlugin(nodes, namespace),
+    ]
     if nodes.is_pro: plugins.append(M20ProNavigationPlugin(nodes))
     return plugins

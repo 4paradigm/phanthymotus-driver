@@ -5,8 +5,10 @@ import json
 import sys
 import threading
 import time
+import types
 import unittest
 from pathlib import Path
+from unittest.mock import Mock, call, patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -100,6 +102,97 @@ class LynxM20ContractTests(unittest.TestCase):
         self.assertEqual([], decoder.feed(first[:9]))
         decoded = decoder.feed(first[9:] + second)
         self.assertEqual([1, 2], [item[0] for item in decoded])
+
+    def test_tcp_heartbeat_counters_and_recovery(self):
+        client = protocol.BasicServerClient({})
+        initial = client.heartbeat_snapshot()
+        self.assertEqual("waiting", initial["status"])
+        self.assertIsNone(initial["last_success_unix_ms"])
+        self.assertIsNone(initial["last_response_ms"])
+        self.assertIsNone(initial["last_success_age_ms"])
+
+        outcomes = [{}, TimeoutError("simulated timeout"), OSError("simulated link error"), {}]
+        with patch.object(client, "request", side_effect=outcomes) as request:
+            with patch.object(protocol.time, "monotonic", side_effect=[10.0, 10.025, 10.125]):
+                client._heartbeat_once()
+                healthy = client.heartbeat_snapshot()
+            self.assertEqual("healthy", healthy["status"])
+            self.assertEqual(25.0, healthy["last_response_ms"])
+            self.assertEqual(100.0, healthy["last_success_age_ms"])
+
+            client._heartbeat_once()
+            client._heartbeat_once()
+            failed = client.heartbeat_snapshot()
+            self.assertEqual("failed", failed["status"])
+            self.assertEqual(2, failed["failure_count"])
+            self.assertEqual(2, failed["consecutive_failures"])
+            self.assertEqual(1, failed["timeout_count"])
+            self.assertEqual("simulated link error", failed["last_error"])
+            self.assertEqual(failed["last_success_unix_ms"], healthy["last_success_unix_ms"])
+
+            client._heartbeat_once()
+            recovered = client.heartbeat_snapshot()
+            self.assertEqual("healthy", recovered["status"])
+            self.assertEqual(0, recovered["consecutive_failures"])
+            self.assertEqual(2, recovered["success_count"])
+            self.assertEqual(2, recovered["failure_count"])
+            self.assertEqual(1, recovered["timeout_count"])
+            self.assertIsNone(recovered["last_error"])
+            self.assertEqual([call(100, 100)] * 4, request.call_args_list)
+
+    def test_tcp_heartbeat_distinguishes_stale_disabled_and_stopped(self):
+        self.assertEqual(
+            "disabled",
+            protocol.BasicServerClient({"basic_server": {"enabled": False}}).heartbeat_snapshot()["status"],
+        )
+        client = protocol.BasicServerClient({"basic_server": {"timeout": 1.5}})
+        with patch.object(client, "request", return_value={}), patch.object(
+            protocol.time, "monotonic", side_effect=[10.0, 10.01, 15.1]
+        ):
+            client._heartbeat_once()
+            self.assertEqual("stale", client.heartbeat_snapshot()["status"])
+        client.close()
+        self.assertEqual("stopped", client.heartbeat_snapshot()["status"])
+
+    def test_tcp_heartbeat_card_registers_and_only_controls_publication(self):
+        from common.vendor_runtime import DriverBundle
+
+        class String:
+            data = ""
+
+        nodes = types.SimpleNamespace(native=protocol.BasicServerClient({}), core=Mock(), is_pro=False)
+        messages = types.ModuleType("std_msgs.msg")
+        messages.String = String
+        with patch.dict(sys.modules, {"std_msgs.msg": messages}), patch.object(m20, "M20Nodes", return_value=nodes):
+            plugins = m20.build_plugins({}, "host", None)
+        plugin = next(item for item in plugins if isinstance(item, m20.M20TCPHeartbeatPlugin))
+        bundle = DriverBundle([plugin])
+        topic_out = [{"topic": "/host/lynx_m20/tcp_heartbeat", "format": "data/json"}]
+        definition, = bundle.get_all_tools()
+        self.assertEqual(("tcp_heartbeat", "sensor", False), (
+            definition["name"], definition["type"], definition["multiInstance"],
+        ))
+        self.assertEqual(topic_out, definition["topic_out"])
+        self.assertIn("{ name: tcp_heartbeat,", (DRIVER / "driver.yaml").read_text(encoding="utf-8"))
+        period, tick = nodes.core.create_timer.call_args.args
+        self.assertEqual(1.0, period)
+        publisher = nodes.core.create_publisher.return_value
+        with patch.object(nodes.native, "request") as request:
+            self.assertEqual("waiting", bundle.dispatch("tcp_heartbeat", {"action": "read"})["data"]["status"])
+            tick()
+            publisher.publish.assert_not_called()
+
+            started = bundle.dispatch("tcp_heartbeat", {"action": "start"})
+            self.assertEqual("running", started["state"])
+            self.assertEqual(topic_out, started["topic_out"])
+            tick()
+            self.assertEqual(started["data"], json.loads(publisher.publish.call_args.args[0].data))
+
+            self.assertEqual("idle", bundle.dispatch("tcp_heartbeat", {"action": "stop"})["state"])
+            tick()
+            self.assertEqual(1, publisher.publish.call_count)
+            self.assertEqual("waiting", bundle.dispatch("tcp_heartbeat", {})["data"]["status"])
+            request.assert_not_called()
 
     def test_official_motion_commands_use_documented_values(self):
         plugin = m20.M20MotionPlugin(FakeNodes())
