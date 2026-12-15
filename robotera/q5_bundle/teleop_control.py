@@ -1,9 +1,10 @@
 """Q5 双臂遥操控制卡（PICO 遥操链路的 Q5 接收适配）。
 
 把 PICO 输入帧映射成 Q5 双臂关节角：相对映射输出每臂末端目标，再用数值逆解
-得到 7 个手臂关节。默认 shadow 模式只算不发；live 模式经共享 BodyCommandRouter
-发往 /wr1_controller/commands，且所有 live 输出都经过 common.control.ControlSink
-的契约/新鲜度/仲裁/步长钳制/硬限位/看门狗检查。
+得到 7 个手臂关节。与 G1 一致，live 是默认模式，PICO 输入不做配对/HMAC；
+操作员边界由 X+A 基准、双握把 deadman、preview 确认、Y+B 复位和 identity
+失效保护。所有 live 输出都经过 common.control.ControlSink 的契约/新鲜度/
+仲裁/步长钳制/硬限位/看门狗检查。
 
 安全要点：
 - 校准必须基于新鲜关节反馈，反馈缺失或过期直接拒绝，绝不回退到 HOME 假姿态；
@@ -40,7 +41,6 @@ from common.teleop_contract import (
 )
 from control_contract import q5_is_control_ready
 from q5_acp import notify as _acp_notify
-from source_auth import SourceAuthenticator
 from trajectory_control import TrajectoryControl
 
 CARD = "teleop_control"
@@ -393,17 +393,7 @@ class Plugin:
         self._buttons = {}
         self._operator_state = "idle"
         self._operator_reason = None
-        # 卡片侧来源准入：G1 默认可信 PICO 输入，不做 PICO HMAC。Q5 仅在
-        # 显式配置白名单/密钥时挂可选准入；live 不再强制签名密钥。
-        _allowed = os.environ.get("Q5_TELEOP_ALLOWED_DEVICE_ID") \
-            or plugin_config.get("allowed_device_id")
-        if isinstance(_allowed, str):
-            _allowed = _allowed.strip() or None
-        _secret = os.environ.get("Q5_TELEOP_PAIRING_SECRET")
-        self._source_auth = SourceAuthenticator(
-            allowed_device_id=_allowed,
-            pairing_secret=_secret,
-            require_signature=False) if (_allowed or _secret) else None
+        # 与 G1 一致：PICO 输入不做 HMAC/配对，卡片不构造来源准入器。
         # 厂商位置直控准备与看门狗定时器都依赖 rclpy，STUB 环境降级为 None。
         if self._mode == "live":
             try:
@@ -681,10 +671,9 @@ class Plugin:
     def _check_replay(self, frame):
         """卡片侧防重放/乱序/代次回退。
 
-        sequence 与代次字段都在发布端签名覆盖范围内，直连方篡改会破坏 HMAC；
+        与 G1 一致，PICO 输入不做 HMAC；这里只做本地可判的序列号与代次单调。
         同身份下 sequence 必须严格前进，连接/空间代次不得回退。monotonic 新鲜度
-        由 bridge 的 DDS 侧负责（跨主机 monotonic 不可比），这里只做本地可判的
-        序列号与代次单调。
+        由 bridge 的 DDS 侧负责（跨主机 monotonic 不可比）。
         """
         seq = frame.get("sequence")
         if type(seq) is not int or isinstance(seq, bool) or seq < 0:
@@ -700,14 +689,6 @@ class Plugin:
                 raise ValueError("old_input_sequence")
             self._input_identity = identity
             self._input_sequence = seq
-
-    def _check_source(self, frame):
-        """卡片侧来源准入：直连 MCP 提交的帧也必须来自配对源。
-
-        与 bridge 的 DDS 侧校验形成两侧纵深；未配置 authenticator 时跳过。
-        """
-        if self._source_auth is not None:
-            self._source_auth.admit(frame)
 
     # 机器人锚点：必须基于当前真实关节反馈，任一关节缺失即拒绝，不回退 HOME。
     def _robot_anchor_poses(self, snap):
@@ -750,14 +731,13 @@ class Plugin:
             raise RuntimeError("publish_unavailable")
 
     def _capture_wall_ms(self, frame):
-        """把签名内 `received_monotonic_ns`（接收主机单调时钟）经本机
+        """把 `received_monotonic_ns`（接收主机单调时钟）经本机
         monotonic→wall 偏移反推成 Unix 时间。
 
         `received_monotonic_ns` 由 PICO driver 在接收主机上用与机器人同内核的
-        boot monotonic 打出，时钟域可比；它在 HMAC 签名覆盖范围内，直连方篡改会
-        破坏签名。`source_monotonic_ns` 是头显客户端自身时钟，跨设备不可比，只用于
-        追踪来源，**不参与观测年龄计算**。不采纳未签名的 `capture_wall_ms` 传输注解。
-        字段缺失/异常时回退本地接收时刻兜底。
+        boot monotonic 打出，时钟域可比。`source_monotonic_ns` 是头显客户端自身
+        时钟，跨设备不可比，只用于追踪来源，**不参与观测年龄计算**。不采纳
+        `capture_wall_ms` 传输注解。字段缺失/异常时回退本地接收时刻兜底。
         """
         received = frame.get("received_monotonic_ns")
         if (type(received) is not int or isinstance(received, bool)
@@ -1049,7 +1029,6 @@ class Plugin:
     def calibrate(self, frame):
         frame = self._check_frame(frame)
         frame = self._check_contract(frame)
-        self._check_source(frame)
         self._check_replay(frame)
         return self._calibrate_impl(frame)
 
@@ -1066,7 +1045,6 @@ class Plugin:
                     self._stop_output_locked(reason, release=True)
             raise
         frame = self._check_contract(frame)
-        self._check_source(frame)
         self._check_replay(frame)
         if not self._started:
             return _failure("NOT_STARTED", "请先 start 建立操作员会话")

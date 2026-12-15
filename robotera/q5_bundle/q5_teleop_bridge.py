@@ -6,13 +6,13 @@ Q5 本体在 Domain 211（CycloneDDS），PICO driver 在共享层 Domain 42（F
 （std_msgs/String，data 为 JSON），把输入帧通过本地 MCP 转发给 teleop_control：
 operation 动作映射到 start/calibrate/stop，input 帧映射到 calibrate/submit_frame。
 
-安全边界：
-- 所有消息先过 common.teleop_contract 的版本/来源/序列号/新鲜度/单位四元数校验，
-  再决定是否转发，杜绝任意 Domain-42 发布者冒充 PICO 或重放旧数据；
+安全边界（与 G1 一致）：
+- 所有消息先过 common.teleop_contract 的版本/序列号/新鲜度/单位四元数校验，
+  再决定是否转发；PICO 输入不做配对/HMAC；
 - clock_id 取本机内核 boot_id，与 G1 一致，要求 PICO driver 与本 driver 同主机部署；
 - 模式真相源只有卡片 config：启动时通过 MCP info 同步卡片 mode，bridge 不自行决定；
-  若显式 Q5_TELEOP_MODE 与卡片不一致则拒绝启动。live 下 input 帧只缓存，绝不自动
-  start 或触发厂商准备，必须等显式 operation(begin/calibrate)；
+  若显式 Q5_TELEOP_MODE 与卡片不一致则拒绝启动。live 下未校准帧也送到卡片，
+  由卡片内的 X+A/握把状态机决定是否建立基准；
 - 观测时间戳用 PICO driver 记录的 received_monotonic_ns 换算 wall 时间，DDS 排队
   延迟不会让旧帧变新鲜；诊断 info 在后台线程拉取，不阻塞输入回调；
 - 进程不直接访问 Q5 SDK 或控制话题，只通过 MCP 调用 teleop_control 这一张卡，
@@ -583,12 +583,7 @@ def main() -> None:
     if explicit_mode is not None:
         explicit_mode = explicit_mode.strip().lower()
 
-    # 配对源准入：白名单 + （live）HMAC 签名；设备 id 从 config.yaml 读取、
-    # 环境变量可覆盖，密钥经环境注入、不走 DDS。
-    # 准入策略依赖解析出的 live/shadow，因此先同步模式，再构造并挂载准入器。
-    allowed_device_id = resolve_allowed_device_id()
-    pairing_secret = os.environ.get("Q5_TELEOP_PAIRING_SECRET")
-
+    # 与 G1 一致：PICO 输入不做配对/HMAC，bridge 不挂来源准入器。
     rclpy.init()
     node = Node("q5_teleop_bridge")
     mcp_client = McpClient(driver_url)
@@ -597,12 +592,6 @@ def main() -> None:
     # 以卡片 config 为唯一真相源同步模式；不一致直接退出，不进入运行态。
     # 启动竞态下等待 MCP server 就绪，连接类错误退避重试。
     resolved_mode = _wait_for_mcp_sync(forwarder)
-    # live fail-closed 始终挂准入；shadow 缺省不挂，配置了白名单/密钥才校验。
-    authenticator = build_source_authenticator(
-        resolved_mode=resolved_mode,
-        allowed_device_id=allowed_device_id,
-        pairing_secret=pairing_secret)
-    forwarder.set_source_auth(authenticator)
     state_publisher = node.create_publisher(String, state_topic, 16)
 
     poller = InfoPoller(mcp_client, 1.0 / feedback_hz)

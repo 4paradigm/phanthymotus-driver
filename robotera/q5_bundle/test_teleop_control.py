@@ -172,9 +172,6 @@ def _live_async_plugin(preparer):
     plugin._mode = "live"
     _arm_test_clock(plugin)
     plugin.begin_session()
-    plugin._source_auth = SourceAuthenticator(
-        allowed_device_id="pico-device", pairing_secret=None,
-        require_signature=False)
     joints = {n: 0.0 for n in plugin._joint_order}
     plugin._client = LiveReadyClient(True, joints)
     plugin._preparer = preparer
@@ -493,9 +490,6 @@ def _live_plugin_ready():
     _arm_test_clock(plugin)
     plugin.begin_session()  # 创建 ControlSink
     # 注入已配对、不强制签名的准入器，隔离 live fail-closed 配置要求。
-    plugin._source_auth = SourceAuthenticator(
-        allowed_device_id="pico-device", pairing_secret=None,
-        require_signature=False)
     joints = {n: 0.0 for n in plugin._joint_order}
     plugin._client = MockClient(True, joints)
     robot_poses = plugin._robot_anchor_poses(plugin._client.snapshot())
@@ -851,12 +845,9 @@ def t_rejected_operation_does_not_bind():
     assert fwd._instance_id is not None
 
 
-# 卡片直连 MCP：未配对源帧被卡片侧拦截，不触达 live 下发
+# 卡片直连 MCP：来源 identity 变化立即失效映射，不触达 live 下发
 def t_card_rejects_foreign_direct():
     plugin = _live_plugin_ready()
-    plugin._source_auth = SourceAuthenticator(
-        allowed_device_id=PAIRED_DEVICE, pairing_secret=PAIRING_SECRET,
-        require_signature=False)
     applied = []
     plugin._sink._apply = lambda values, gripper: applied.append(list(values))
     frames_before = plugin._frames
@@ -868,32 +859,17 @@ def t_card_rejects_foreign_direct():
     assert plugin._frames == frames_before
 
 
-# 配对源帧通过卡片侧白名单（不误杀）
-def t_card_paired_source_passes():
-    plugin = _live_plugin_ready()
-    plugin._source_auth = SourceAuthenticator(
-        allowed_device_id=PAIRED_DEVICE, pairing_secret=PAIRING_SECRET,
-        require_signature=False)
-    frame = make_frame(2, 1_033_000_000)
-    frame["device_id"] = PAIRED_DEVICE
-    plugin._check_source(frame)
-
-
-# 直连 live：签名正确但已陈旧的帧被契约新鲜度拦截，不触达 sink/router
+# 直连 live：陈旧帧被契约新鲜度拦截，不触达 sink/router
 def t_direct_stale_signed_frame_rejected():
     plugin = _live_plugin_ready()
-    plugin._source_auth = SourceAuthenticator(
-        allowed_device_id=PAIRED_DEVICE, pairing_secret=PAIRING_SECRET,
-        require_signature=True)
     applied = []
     published = []
     plugin._sink._apply = lambda values, gripper: applied.append(list(values))
     plugin._router.publish = lambda positions: published.append(dict(positions))
     frame = make_frame(2, 1_000_000_000)
     frame["device_id"] = PAIRED_DEVICE
-    signed = sign_frame(PAIRING_SECRET, frame)
     CLOCK[0] = 2_000_000_000  # 距接收已超 300ms 新鲜窗口
-    r = plugin.dispatch("submit_frame", {"frame": signed})
+    r = plugin.dispatch("submit_frame", {"frame": frame})
     assert r.get("ok") is False
     assert "input_stale" in r.get("message", "")
     assert applied == [] and published == []
@@ -924,19 +900,7 @@ def t_live_mode_available():
     assert plugin.info()["live_blocked_reason"] is None
 
 
-# live 未配置配对源即 fail-closed：直连 MCP 帧被卡片拦截，不触达硬件
-def t_live_unconfigured_rejects_direct():
-    plugin = Plugin({"mode": "shadow"}, "", None, MockClient(False))
-    plugin._mode = "live"
-    _arm_test_clock(plugin)
-    plugin._source_auth = SourceAuthenticator(
-        allowed_device_id=None, pairing_secret=None, require_signature=True)
-    r = plugin.dispatch("submit_frame", {"frame": make_frame(1, 1_000_000_000)})
-    assert r.get("ok") is False
-    assert "not_configured" in r.get("message", "")
-
-
-# bridge 注入 capture_wall_ms 传输注解后，已签名帧在卡片侧验签仍通过
+# bridge 注入 capture_wall_ms 传输注解后，canonical payload 不受传输注解影响
 def t_signed_frame_survives_stamp():
     auth = SourceAuthenticator(
         allowed_device_id=PAIRED_DEVICE, pairing_secret=PAIRING_SECRET)
@@ -1497,10 +1461,8 @@ CASES = [
     ("未认证 input 不绑定", t_rejected_input_does_not_bind),
     ("未认证 operation 不绑定", t_rejected_operation_does_not_bind),
     ("卡片拦截直连未配对帧", t_card_rejects_foreign_direct),
-    ("配对源通过卡片白名单", t_card_paired_source_passes),
-    ("陈旧签名帧直连被新鲜度拦截", t_direct_stale_signed_frame_rejected),
+    ("陈旧帧直连被新鲜度拦截", t_direct_stale_signed_frame_rejected),
     ("首次看门狗即回发当前位置 hold", t_watchdog_hold_publishes_current_pose),
-    ("可选签名未配置时拒绝直连", t_live_unconfigured_rejects_direct),
     ("签名帧越过时间戳注解仍通过", t_signed_frame_survives_stamp),
     ("重复/回退序列拦截", t_replay_sequence_rejected),
     ("代次回退拦截", t_old_generation_rejected),

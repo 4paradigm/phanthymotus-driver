@@ -146,15 +146,12 @@ plugins:
     enabled: true
   teleop_control:
     enabled: true
-    # 与 G1 相同的 live 状态机：X+A 建立基准、双握把 deadman、Y+B 复位、
-    # 握把上升沿确认 preview 后才下发；identity 变化立即 hold 并要求重校准。
+    # 与 G1 相同：live 是默认模式。PICO 输入不做 HMAC/配对，操作员边界由
+    # X+A 基准、双握把 deadman、preview 和 identity 失效保护。
     mode: "live"
     position_scale: 0.5
     # 示教轨迹与技能包落盘目录（容器内路径，宿主 /opt/phanthy-motus/data 挂载）。
     data_dir: "/opt/phanthy-motus/data/q5"
-    # 可选来源准入，默认留空（G1 不做 PICO 输入 HMAC）。填入 capture_id 后
-    # 只接受该源；配置 Q5_TELEOP_PAIRING_SECRET 时再逐帧校验 HMAC。
-    allowed_device_id: ""
   teaching:
     enabled: true
   robot_status:
