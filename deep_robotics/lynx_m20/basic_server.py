@@ -92,6 +92,7 @@ class BasicServerClient:
         self._stop = threading.Event()
         self._thread = None
         self.latest = {}
+        self._received_at: dict[str, float] = {}
         self.last_error = None
 
     def _next_id(self) -> int:
@@ -109,6 +110,14 @@ class BasicServerClient:
         key = f"{body.get('Type')}:{body.get('Command')}"
         with self._state_lock:
             self.latest[key] = payload
+            self._received_at[key] = time.monotonic()
+
+    def cached_report(self, message_type: int, command: int) -> tuple[dict | None, float | None]:
+        key = f"{message_type}:{command}"
+        with self._state_lock:
+            payload = self.latest.get(key)
+            received_at = self._received_at.get(key)
+        return payload, None if received_at is None else time.monotonic() - received_at
 
     def request(self, message_type: int, command: int, items: dict | None = None) -> dict:
         if not self.enabled:
@@ -119,11 +128,20 @@ class BasicServerClient:
             self._tcp.sendall(encode_frame(message_id, message_type, command, items))
             deadline = time.monotonic() + self.timeout
             while time.monotonic() < deadline:
-                for received_id, payload in self._decoder.feed(self._tcp.recv(65536)):
+                data = self._tcp.recv(65536)
+                if not data:
+                    raise ConnectionError("basic_server TCP 连接已关闭")
+                response = None
+                for received_id, payload in self._decoder.feed(data):
+                    body = payload.get("PatrolDevice") if isinstance(payload, dict) else None
+                    if not isinstance(body, dict):
+                        continue
                     self._remember(payload)
-                    body = payload.get("PatrolDevice", {})
                     if received_id == message_id and body.get("Type") == int(message_type) and body.get("Command") == int(command):
-                        return payload
+                        response = payload
+                # Keep unsolicited state reports even when they follow the reply in this TCP read.
+                if response is not None:
+                    return response
             raise TimeoutError("basic_server TCP 响应超时")
 
     def send_velocity(self, command: int, items: dict) -> dict:
