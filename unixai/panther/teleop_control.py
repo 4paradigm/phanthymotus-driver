@@ -328,6 +328,7 @@ class TeleopControlPlugin:
         self._needs_calibration = True
         self._release_seen = False
         self._buttons: dict[str, tuple[int, int, bool]] = {}
+        self._last_delta: dict[str, np.ndarray] = {}
         self._cmd_q: dict[str, np.ndarray] | None = None
         self._nominal_q: dict[str, np.ndarray] | None = None
         self._last_step_ns: int | None = None
@@ -724,6 +725,24 @@ class TeleopControlPlugin:
                 last_write = time.monotonic()
         return current, last_write
 
+    def _replay_interval(self, replay, current, last_write, start, previous, frame):
+        """Subdivide only consecutive active targets, preserving holds and endpoints."""
+        gap_ns = frame["t_ns"] - (previous["t_ns"] if previous else 0)
+        duration = gap_ns / 1e9
+        count = 1
+        if (previous and previous["kind"] == frame["kind"] == "target"
+                and gap_ns <= MAX_INPUT_AGE_NS):
+            count = max(1, int(duration * min(200.0, self._rate_hz)))
+        origin = current
+        target = np.asarray(frame["target_q"])
+        for index in range(1, count + 1):
+            self._wait_replay(replay, start + duration * index / count)
+            if frame["kind"] == "target":
+                point = target if index == count else origin + (target - origin) * (index / count)
+                current, last_write = self._replay_move(
+                    replay, current, point, last_write, self._max_joint_speed_rad_s)
+        return current, last_write
+
     def _run_replay(self, replay, recording, limits):
         status = "error"
         result = {"filename": recording["filename"], "sha256": recording["sha256"]}
@@ -748,12 +767,13 @@ class TeleopControlPlugin:
                 self._last_action["phase"] = self._reason = "replaying"
 
             due, last_stamp, grippers = time.monotonic(), 0, {}
+            previous = None
             for frame in frames:
+                current, last_write = self._replay_interval(
+                    replay, current, last_write, due, previous, frame)
+                previous = frame
                 due += (frame["t_ns"] - last_stamp) / 1e9
-                self._wait_replay(replay, due)
                 if frame["kind"] == "target":
-                    current, last_write = self._replay_move(replay, current, frame["target_q"], last_write,
-                                                            self._max_joint_speed_rad_s)
                     with self._lock:
                         if replay["cancel"].is_set():
                             raise RuntimeError("replay_cancelled")
@@ -1199,6 +1219,7 @@ class TeleopControlPlugin:
             alpha = -math.expm1(-dt_s / JOINT_SMOOTHING_S)
             ik_start = self._clock()
             next_q: dict[str, np.ndarray] = {}
+            steps = {}
             for side, target in (("left", left_target), ("right", right_target)):
                 q_prev = self._cmd_q[side]
                 q_sol, pos_err, _ = kin.solve_ik(
@@ -1209,7 +1230,15 @@ class TeleopControlPlugin:
                     pos_tol_m=TELEOP_POS_TOL_M,
                 )
                 delta = np.clip(alpha * (q_sol - q_prev), -max_step, max_step)
+                # Ease the first reversing step without drifting past a stationary
+                # target. Never carry motion across a pause, recalibration or gap.
+                previous = self._last_delta.get(side)
+                if (previous is not None and self._state == "active"
+                        and self._last_step_ns is not None
+                        and 0 < now_ns - self._last_step_ns <= MAX_INPUT_AGE_NS):
+                    delta = np.where(previous * delta < 0, alpha * delta, delta)
                 next_q[side] = kin.clamp(side, q_prev + delta)
+                steps[side] = next_q[side] - q_prev
                 self._last_ik_err_m[side] = round(pos_err, 4)
 
             solved_ns = self._clock()
@@ -1232,6 +1261,7 @@ class TeleopControlPlugin:
 
             self._timing.output(self._clock(), self._input_sequence, self._state == "active",
                                 self._cmd_q, next_q)
+            self._last_delta = steps
             self._cmd_q = next_q
             self._last_step_ns = now_ns
             self._state, self._reason = "active", None

@@ -243,6 +243,17 @@ def _independent_urdf_fk(side: str, q: list[float], include_tool: bool = True) -
 
 
 class TestPantherTeleopKinematics(unittest.TestCase):
+    def test_cached_jacobian_matches_tool_tip_finite_differences(self):
+        kin = PantherArmKinematics()
+        for side in ("left", "right"):
+            q = np.linspace(-0.3, 0.4, 8)
+            _, _, jac = kin.fk_and_jacobian(side, q)
+            for j, delta in enumerate(np.eye(8) * 1e-6):
+                plus = np.asarray(kin.ee_pose_7(side, q + delta)[:3])
+                minus = np.asarray(kin.ee_pose_7(side, q - delta)[:3])
+                np.testing.assert_allclose(jac[:3, j], (plus - minus) / 2e-6, atol=1e-8)
+
+
     def test_urdf_chains_and_ik_accuracy(self):
         kin = PantherArmKinematics()
         self.assertEqual(len(kin.chains["left"]), 8)
@@ -705,6 +716,83 @@ class TestPantherTeleopTrajectory(unittest.TestCase):
         self.assertEqual(robot.prepared_live, [])
         self.assertEqual(robot.arm_cmds, [])
         self.assertEqual(robot.gripper_cmds, [])
+
+    def test_reversal_is_damped_without_coasting_or_surviving_release(self):
+        plugin, device = self.make_plugin()
+        self.calibrate(plugin)
+        grips = dict(left_grip=0.9, right_grip=0.9, advance_ms=140)
+        sign = 1
+
+        def solve(side, q, pose, **kwargs):
+            out = q.copy()
+            out[0] += sign * 0.1
+            return out, 0, 0
+
+        with mock.patch.object(plugin._get_kinematics(), "solve_ik", side_effect=solve):
+            start = device.q16[0]
+            self.send(plugin, **grips)
+            forward = device.q16[0]
+            sign = -1
+            self.send(plugin, **grips)
+            reverse = device.q16[0]
+            self.assertLess(reverse, forward)
+            self.assertGreater(reverse, start)
+            self.send(plugin)
+            self.assertEqual(len(device.arm_cmds), 2)
+            sign = 1
+            self.send(plugin, **grips)
+            self.assertAlmostEqual(device.q16[0] - reverse, forward - start)
+            sign = 0
+            stationary = device.q16[0]
+            self.send(plugin, **grips)
+            self.assertEqual(device.q16[0], stationary)
+
+    def simulate_interval(self, gap_ms, previous="target", kind="target", cancel=False, delta=0.01):
+        plugin, device = self.make_plugin()
+        device.teleop_prepare()
+        now = [0.0]
+        event = threading.Event()
+        event.wait = lambda delay: now.__setitem__(0, now[0] + delay)
+        replay = dict(cancel=event, live_limits=plugin._live_arm_limits(), deadline=5.0, checked_at=0.0)
+        origin = np.array(device.q16)
+        target = origin.copy()
+        target[0] += delta
+        before = dict(kind=previous, t_ns=0) if previous else None
+        frame = dict(kind=kind, target_q=target.tolist(), t_ns=int(gap_ms * 1e6))
+        log = []
+
+        def publish(q):
+            log.append((now[0], q[0] - origin[0]))
+            if cancel:
+                event.set()
+
+        device.teleop_publish_arms = publish
+        with mock.patch("teleop_control.time.monotonic", side_effect=lambda: now[0]):
+            if cancel:
+                with self.assertRaisesRegex(RuntimeError, "replay_cancelled"):
+                    plugin._replay_interval(replay, origin, 0.0, 0.0, before, frame)
+            else:
+                plugin._replay_interval(replay, origin, 0.0, 0.0, before, frame)
+        return log
+
+    def test_sparse_replay_distributes_motion_and_hits_exact_deadline(self):
+        log = self.simulate_interval(140)
+        np.testing.assert_allclose(log, [(i * 0.02, i * 0.01 / 7) for i in range(1, 8)])
+
+    def test_replay_never_blends_across_holds_start_or_stale_gaps(self):
+        for prior, gap in ((None, 140), ("hold", 140), ("target", 400)):
+            np.testing.assert_allclose(self.simulate_interval(gap, prior), [(gap / 1000, 0.01)])
+        self.assertEqual(self.simulate_interval(140, kind="hold"), [])
+
+    def test_replay_cancel_interrupts_interpolated_interval(self):
+        self.assertEqual(len(self.simulate_interval(140, cancel=True)), 1)
+
+    def test_interpolated_replay_stretches_for_speed_limit(self):
+        log = self.simulate_interval(100, delta=0.2)
+        self.assertAlmostEqual(log[-1][1], 0.2)
+        self.assertGreater(log[-1][0], 0.1)
+        times, steps = np.diff(np.asarray([(0, 0)] + log), axis=0).T
+        self.assertTrue(np.all(steps <= math.radians(45) * times + 1e-10))
 
     def test_records_published_targets_and_pause_then_replays_saved_clip(self):
         controller, device = self.make_plugin()

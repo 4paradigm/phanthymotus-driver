@@ -267,35 +267,43 @@ class PantherArmKinematics:
             for side, chain in self.chains.items()
         }
 
+        # Cache constant local transforms; never share mutable solver buffers.
+        self._joint_frames = {}
+        self._tools = {}
+        for side, chain in self.chains.items():
+            self._joint_frames[side] = tuple(
+                (np.asarray(j.xyz), _rot_rpy(*j.rpy) if any(j.rpy) else None,
+                 np.asarray(j.axis), j.axis) for j in chain
+            )
+            tip, orientation = np.zeros(3), np.eye(3)
+            for tf in self.tool_transforms[side]:
+                tip += orientation @ tf.xyz
+                orientation = orientation @ _rot_rpy(*tf.rpy)
+            self._tools[side] = tip, orientation
+
     def clamp(self, side: str, q: np.ndarray | list[float]) -> np.ndarray:
         return np.clip(np.asarray(q, dtype=np.float64), self._lower[side], self._upper[side])
 
     def fk_and_jacobian(self, side: str, q: np.ndarray | list[float]) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Return (ee_pos[3], ee_rot[3,3], jacobian[6,8]) in body_link frame."""
-        chain = self.chains[side]
-        q_arr = np.asarray(q, dtype=np.float64)
-        rot = np.eye(3, dtype=np.float64)
-        pos = np.zeros(3, dtype=np.float64)
-        origins = np.zeros((len(chain), 3), dtype=np.float64)
-        axes = np.zeros((len(chain), 3), dtype=np.float64)
-
-        for idx, spec in enumerate(chain):
-            pos = pos + rot @ np.array(spec.xyz, dtype=np.float64)
-            if spec.rpy != (0.0, 0.0, 0.0):
-                rot = rot @ _rot_rpy(*spec.rpy)
+        frames = self._joint_frames[side]
+        rot, pos = np.eye(3), np.zeros(3)
+        origins = np.empty((len(frames), 3))
+        axes = np.empty_like(origins)
+        for idx, (xyz, fixed, axis, local_axis) in enumerate(frames):
+            pos += rot @ xyz
+            if fixed is not None:
+                rot = rot @ fixed
             origins[idx] = pos
-            axes[idx] = rot @ np.array(spec.axis, dtype=np.float64)
-            rot = rot @ _rot_axis(spec.axis, float(q_arr[idx]))
+            axes[idx] = rot @ axis
+            rot = rot @ _rot_axis(local_axis, float(q[idx]))
 
-        for tf in self.tool_transforms[side]:
-            pos = pos + rot @ np.array(tf.xyz, dtype=np.float64)
-            if tf.rpy != (0.0, 0.0, 0.0):
-                rot = rot @ _rot_rpy(*tf.rpy)
-
-        jac = np.zeros((6, len(chain)), dtype=np.float64)
-        for idx in range(len(chain)):
-            jac[:3, idx] = np.cross(axes[idx], pos - origins[idx])
-            jac[3:, idx] = axes[idx]
+        tip, orientation = self._tools[side]
+        pos += rot @ tip
+        rot = rot @ orientation
+        jac = np.empty((6, len(frames)))
+        jac[:3] = np.cross(axes, pos - origins).T
+        jac[3:] = axes.T
         return pos, rot, jac
 
     def ee_pose_7(self, side: str, q: np.ndarray | list[float]) -> list[float]:
@@ -328,8 +336,7 @@ class PantherArmKinematics:
 
         weights = np.array([1.0, 1.0, 1.0, rot_weight, rot_weight, rot_weight], dtype=np.float64)
         lam2 = damping * damping
-        eye6 = np.eye(6, dtype=np.float64)
-        eye8 = np.eye(len(q), dtype=np.float64)
+        regularizer = lam2 * np.eye(6)
 
         pos_err_norm = 0.0
         rot_err_norm = 0.0
@@ -340,15 +347,14 @@ class PantherArmKinematics:
             pos_err_norm = float(np.linalg.norm(pos_err))
             rot_err_norm = float(np.linalg.norm(rot_err))
             if pos_err_norm <= pos_tol_m and rot_err_norm <= rot_tol_rad:
-                break
+                return q, pos_err_norm, rot_err_norm
 
             err6 = np.concatenate([pos_err, rot_err]) * weights
             jw = jac * weights[:, None]
-            jjt = jw @ jw.T + lam2 * eye6
-            j_pinv = jw.T @ np.linalg.solve(jjt, eye6)
-            dq_primary = j_pinv @ err6
-            dq_null = nullspace_gain * ((eye8 - j_pinv @ jw) @ (q_ref - q))
-            dq = np.clip(dq_primary + dq_null, -0.25, 0.25)
+            # J+ e + (I - J+ J) b = b + J+ (e - J b). Solve one RHS, not six.
+            bias = nullspace_gain * (q_ref - q)
+            correction = np.linalg.solve(jw @ jw.T + regularizer, err6 - jw @ bias)
+            dq = np.clip(bias + jw.T @ correction, -0.25, 0.25)
             q = self.clamp(side, q + dq)
 
         pos, rot, _ = self.fk_and_jacobian(side, q)

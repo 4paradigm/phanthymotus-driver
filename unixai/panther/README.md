@@ -498,10 +498,14 @@ and variable playback speed are outside this initial version.
 
 In shadow and live mode the IK position tolerance is 0.4 mm. Each tick blends
 the solution toward the new goal from the last accepted joint target (20 ms
-time constant), then enforces speed and joint limits. A late tick gets no
+time constant), then enforces speed and joint limits. A reversing joint takes
+a reduced first step toward its new target without coasting. A late tick gets no
 extra catch-up travel. Grip release, tracking loss and stale input bypass
-smoothing. Recording captures the emitted targets. Playback does not filter
-them again.
+smoothing. Recording captures the emitted targets. Playback linearly subdivides
+consecutive active targets up to 300 ms apart at the configured cadence
+(capped at 200 Hz). It preserves recorded endpoints and gripper events, never
+interpolates through a hold or initial wait, and stretches speed-limited moves
+rather than catching up. Old recordings retain any original tracking error.
 
 Use `info.timing` during or after a run. Each p95 and maximum uses up to
 512 recent samples. Rates describe those windows, not instantaneous activity.
