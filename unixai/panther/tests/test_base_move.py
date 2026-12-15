@@ -174,6 +174,18 @@ class BaseMoveTest(unittest.TestCase):
         self.executor = SimpleNamespace(add_node=lambda n: None, remove_node=lambda n: None)
         self.card = base_move.BaseMovePlugin(self.device, config(), self.executor,
                                              notify=lambda *a: self.notes.append(a))
+        # Settle in the calling thread; each tick delivers a fresh /odom sample.
+        self.card._spawn = lambda fn: fn()
+        self.coast = []
+        self.card._sleep = self._tick
+
+    def _tick(self, _seconds):
+        hook = self.coast.pop(0) if self.coast else None
+        if callable(hook):
+            hook()
+        elif hook is not None:
+            self.device.odom = hook
+        self.device.odom_time += base_move.SETTLE_TICK_S
 
     def sent(self, kind):
         return self.card.clients[kind].sent
@@ -302,6 +314,51 @@ class BaseMoveTest(unittest.TestCase):
         self.assertIn("obstacle", result["message"])
         self.assertEqual(result["odom_distance_m"], 0.31)
 
+    def test_result_waits_until_the_base_stops_and_reports_that_pose(self):
+        # Measured on Panther: the base coasts about 5 cm after Nav2 succeeds.
+        held = []
+        self.coast = [lambda: held.append((self.card.goal or {}).get("state")),
+                      odom(x=0.53), odom(x=0.55)]
+        with fake_ros():
+            self.card.dispatch("move_by", {"distance_m": 0.5})
+            _goal, feedback, future = self.sent("drive_on_heading")[0]
+            handle = Handle()
+            future.set(handle)
+            feedback(SimpleNamespace(feedback=SimpleNamespace(distance_traveled=0.5)))
+            self.device.odom = odom(x=0.50)
+            handle.result_future.set(SimpleNamespace(status=4))
+        self.assertEqual(held, ["settling"])  # chassis still owned while coasting
+        (_id, status, result, _tool), = self.notes
+        self.assertEqual(status, "completed")
+        self.assertEqual(result["nav2_distance_m"], 0.5)
+        self.assertEqual(result["odom_distance_m"], 0.55)
+        self.assertTrue(result["settled"])
+        self.assertIsNone(self.card.goal)
+
+    def test_settling_gives_up_after_settle_timeout(self):
+        ticks = math.ceil(self.card.settle_timeout / base_move.SETTLE_TICK_S)
+        self.coast = [odom(yaw=math.radians(2 * i)) for i in range(1, ticks + 2)]  # 40 deg/s
+        with fake_ros():
+            self.card.dispatch("rotate", {"angle_deg": 90})
+            handle = Handle()
+            self.sent("spin")[0][2].set(handle)
+            handle.result_future.set(SimpleNamespace(status=4))
+        (_id, status, result, _tool), = self.notes
+        self.assertEqual(status, "completed")
+        self.assertFalse(result["settled"])
+
+    def test_cancel_while_settling_leaves_nav2_alone(self):
+        answers = []
+        self.coast = [lambda: answers.append(self.card.dispatch("cancel", {}))]
+        with fake_ros():
+            r = self.card.dispatch("move_by", {"distance_m": 0.5})
+            handle = Handle()
+            self.sent("drive_on_heading")[0][2].set(handle)
+            handle.result_future.set(SimpleNamespace(status=6))
+        self.assertEqual(answers, [{"state": "settling", "action_id": r["action_id"]}])
+        self.assertEqual(handle.cancels, 0)
+        self.assertEqual(self.notes[0][1], "error")
+
     def test_cancel_before_acceptance_cancels_once_accepted(self):
         with fake_ros():
             self.card.dispatch("move_by", {"distance_m": 0.5})
@@ -374,8 +431,8 @@ class BaseMoveTest(unittest.TestCase):
 
     def test_completion_timeout_covers_the_slowest_terminal_path(self):
         schema_timeout = self.card.get_tool()["inputSchema"]["x-completion"]["timeout"]
-        # 60 s allowance + 10 s driver cancel + 10 s result grace, plus margin.
-        self.assertEqual(schema_timeout, 85.0)
+        # 60 s allowance + 10 s driver cancel + 10 s result grace + 3 s settle, plus margin.
+        self.assertEqual(schema_timeout, 88.0)
         with fake_ros():
             # Longest move the card accepts: allowance exactly max_time_s.
             distance = self.card.max_distance
@@ -388,7 +445,7 @@ class BaseMoveTest(unittest.TestCase):
             self.sent("drive_on_heading")[0][2].set(Handle())
             # Last moment the watchdog can still be waiting, relative to the start.
             give_up_after = record["deadline"] + self.card.result_grace - record["started"]
-        self.assertLessEqual(give_up_after + 0.5, schema_timeout - 1.0)
+        self.assertLessEqual(give_up_after + self.card.settle_timeout + 0.5, schema_timeout - 1.0)
         # Even when Nav2 never accepts and accept_timeout_s is set very long.
         card = base_move.BaseMovePlugin(self.device, dict(config(), accept_timeout_s=200.0),
                                         self.executor, notify=lambda *a: None)

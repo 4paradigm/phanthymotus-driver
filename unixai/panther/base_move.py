@@ -26,6 +26,9 @@ ACTIONS = ("start", "info", "move_by", "rotate", "cancel", "stop")
 STATUS = {4: "completed", 5: "cancelled", 6: "error"}
 CANCEL_AFTER_S = 10.0       # driver cancels this long after Nav2's own time allowance
 COMPLETION_MARGIN_S = 5.0   # watchdog tick + completion POST
+SETTLE_TICK_S = 0.05        # /odom poll period while the base coasts to a stop
+SETTLE_SPEED_MPS = 0.01     # below both rates the base counts as still
+SETTLE_RATE_DEG_S = 1.0
 
 
 def _yaw(q) -> float:
@@ -71,15 +74,23 @@ class BaseMovePlugin:
         # it gives up waiting for a terminal result.
         self.accept_timeout = float(config.get("accept_timeout_s", 10.0))
         self.result_grace = float(config.get("result_grace_s", 10.0))
+        # The base keeps coasting after Nav2's terminal status (about 5 cm and
+        # 15-20 deg measured on Panther). The card keeps the chassis and waits
+        # until /odom has been still for settle_still_s, at most
+        # settle_timeout_s, so the reported odometry is where the base stopped.
+        self.settle_timeout = float(config.get("settle_timeout_s", 3.0))
+        self.settle_still = float(config.get("settle_still_s", 0.3))
         # Agent Core must wait at least as long as the slowest terminal path:
         # allowance <= max_time, driver cancel CANCEL_AFTER_S later, then
-        # result_grace (or accept_timeout if Nav2 never accepts), plus a margin
-        # for the 0.5 s watchdog tick and posting the completion.
-        self.completion_timeout = max(self.max_time + CANCEL_AFTER_S + self.result_grace,
-                                      self.accept_timeout) + COMPLETION_MARGIN_S
+        # result_grace (or accept_timeout if Nav2 never accepts), then settling,
+        # plus a margin for the 0.5 s watchdog tick and posting the completion.
+        self.completion_timeout = (max(self.max_time + CANCEL_AFTER_S + self.result_grace,
+                                       self.accept_timeout)
+                                   + self.settle_timeout + COMPLETION_MARGIN_S)
         if not (0 < self.min_distance < self.max_distance and 0 < self.default_speed <= self.max_speed
                 and 0 < self.min_angle < self.max_angle and self.max_spin > 0
                 and self.accept_timeout > 0 and self.result_grace > 0
+                and self.settle_timeout >= 0 and self.settle_still > 0
                 and self.max_time > self.allowance_margin):
             raise ValueError("base_move bounds are inconsistent")
         self.lock = threading.RLock()
@@ -90,6 +101,8 @@ class BaseMovePlugin:
         self.spin_speed = None
         self.generation = 0
         self._notify = notify
+        self._sleep = time.sleep
+        self._spawn = lambda fn: threading.Thread(target=fn, name="base_move_settle", daemon=True).start()
 
     # ── card declaration ────────────────────────────────────────────────
     def get_tool(self) -> dict:
@@ -172,7 +185,7 @@ class BaseMovePlugin:
     def stop(self):
         result = self.cancel()
         if result["state"] not in ("idle",):
-            deadline = time.monotonic() + 3.0
+            deadline = time.monotonic() + 3.0 + self.settle_timeout
             while self.goal is not None and time.monotonic() < deadline:
                 time.sleep(0.05)
             if self.goal is not None:
@@ -279,12 +292,16 @@ class BaseMovePlugin:
                 f"vendor spin speed {math.degrees(speed):.1f} deg/s exceeds the "
                 f"{math.degrees(self.max_spin):g} deg/s max_spin_deg_s cap; rotate refused")
 
+    @staticmethod
+    def _pose(msg):
+        p = msg.pose.pose
+        return (p.position.x, p.position.y, _yaw(p.orientation))
+
     def _odom_pose(self):
         msg, received = self.device._get("odom")
         if msg is None or not fresh(received, 1.0):
             return None
-        p = msg.pose.pose
-        return (p.position.x, p.position.y, _yaw(p.orientation))
+        return self._pose(msg)
 
     # ── motion ──────────────────────────────────────────────────────────
     def _validate(self, action, args):
@@ -400,9 +417,47 @@ class BaseMovePlugin:
             message = {4: "reached", 5: "cancelled",
                        6: "Nav2 aborted: obstacle ahead, time allowance exceeded or lost odometry/TF"
                        }.get(status, f"Nav2 terminal status {status}")
-            self._finish(record, outcome, message)
         except Exception as exc:
-            self._finish(record, "error", f"{exc}")
+            outcome, message = "error", f"{exc}"
+        self._settle_then_finish(record, outcome, message)
+
+    def _settle_then_finish(self, record, status, message):
+        with self.lock:
+            if self.goal is not record:
+                return
+            settle = self.settle_timeout > 0
+            if settle:
+                record["state"] = "settling"
+        if settle:
+            self._spawn(lambda: self._settle(record, status, message))
+        else:
+            self._finish(record, status, message)
+
+    def _settle(self, record, status, message):
+        """Hold the chassis until /odom shows the base still, then finish."""
+        settled, still_since, last = False, None, None
+        try:
+            for _ in range(max(1, math.ceil(self.settle_timeout / SETTLE_TICK_S))):
+                msg, received = self.device._get("odom")
+                if msg is not None and fresh(received, 1.0) and (last is None or received > last[1]):
+                    pose = self._pose(msg)
+                    if last is not None:
+                        dt = received - last[1]
+                        speed = math.hypot(pose[0] - last[0][0], pose[1] - last[0][1]) / dt
+                        rate = math.degrees(abs(_wrap(pose[2] - last[0][2]))) / dt
+                        if speed < SETTLE_SPEED_MPS and rate < SETTLE_RATE_DEG_S:
+                            still_since = last[1] if still_since is None else still_since
+                        else:
+                            still_since = None
+                        if still_since is not None and received - still_since >= self.settle_still:
+                            settled = True
+                            break
+                    last = (pose, received)
+                self._sleep(SETTLE_TICK_S)
+        except Exception:
+            settled = False
+        record["settled"] = settled
+        self._finish(record, status, message)
 
     def _measured(self, record):
         end = self._odom_pose()
@@ -428,6 +483,8 @@ class BaseMovePlugin:
         result = {"action": record["action"], "target": record["target"], "message": message,
                   "elapsed_s": round(time.monotonic() - record["started"], 2),
                   **self._measured(record), **(extra or {})}
+        if "settled" in record:
+            result["settled"] = record["settled"]
         if traveled is not None:
             key = "nav2_turned_deg" if record["kind"] == "spin" else "nav2_distance_m"
             result[key] = round(math.degrees(traveled) if record["kind"] == "spin" else traveled, 3)
@@ -444,6 +501,9 @@ class BaseMovePlugin:
             record = self.goal
             if record is None:
                 return {"state": "idle"}
+            if record["state"] == "settling":
+                # Nav2 has already ended the goal; the base is coasting to a stop.
+                return {"state": "settling", "action_id": record["action_id"]}
             record["state"] = "canceling"
             handle = record.get("handle")
         if handle is not None and handle.accepted:
@@ -457,7 +517,7 @@ class BaseMovePlugin:
         now = time.monotonic()
         with self.lock:
             record = self.goal
-            if record is None:
+            if record is None or record["state"] == "settling":
                 return
             handle = record.get("handle")
             if handle is None and now > record["accept_deadline"]:

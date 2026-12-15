@@ -102,8 +102,8 @@ plugins:
       source: "configured"
       provenance: "Operator-selected 0.33 m chassis half-width, checked against vendor CAD; retain vendor Nav2 0.37 m turning radius"
   base_move:
-    # Off and not listed in driver.yaml until measured on Panther hardware
-    # (distance/angle accuracy, obstacle stop, vendor spin speed). See README.
+    # Measured on Panther hardware (README). Off and not listed in driver.yaml
+    # until a Skill needs it and the vendor spin overshoot is addressed.
     enabled: false
     # Vendor Nav2 behavior server already running on the robot.
     behavior_server: "/behavior_server"
@@ -129,6 +129,11 @@ plugins:
     # the driver's own timeout cancel; the action then ends as an error.
     accept_timeout_s: 10.0
     result_grace_s: 10.0
+    # The base coasts after Nav2 ends a goal (about 5 cm / 15-20 deg on
+    # Panther, 2026-12-15). Hold the chassis until /odom is still this long,
+    # at most settle_timeout_s, and report the odometry there.
+    settle_timeout_s: 3.0
+    settle_still_s: 0.3
   arm_control:
     enabled: true
     max_duration_s: 20.0

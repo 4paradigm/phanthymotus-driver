@@ -17,7 +17,7 @@ required for discovery.
 - Sensors: `joints`/`model`, compact `robot_state`, `battery`, `imu`, `odom`,
   `laser_scan` point cloud, lazy `camera_color`, and lazy `camera_depth`.
 - Actuators: `base_drive`, `arm_control`, `gripper`, `lifting`, and `head`.
-- Off until validated on hardware: `base_move` (set-distance moves and turns).
+- Off by default: `base_move` (set-distance moves and turns; measured on hardware, see below).
 - Audio: `mic` publishes `audio/pcm-16k` from the host PulseAudio source;
   `speaker` plays a canvas-connected `audio/pcm-16k` stream through its sink.
 - Media: `vision_capture` takes JPEG photos, records silent MP4 clips, and lists or deletes saved files.
@@ -396,24 +396,55 @@ also cancels 10 s after that. If Nav2 does not accept a goal within
 after the driver's cancel, the action ends as `error` with
 `base_stop_confirmed: false` and the chassis is released; a goal accepted
 after that is cancelled at once. The `x-completion` timeout given to Agent Core
-covers this slowest path (60 + 10 + 10 s plus 5 s margin = 85 s). Nav2's terminal status is the completion sent to
+covers this slowest path (60 + 10 + 10 s, 3 s settling, 5 s margin = 88 s). Nav2's terminal status is the completion sent to
 Agent Core: succeeded → `completed`, cancelled → `cancelled`, aborted →
 `error` (obstacle ahead, time allowance exceeded or lost odometry; Humble
 gives no reason, see the `behavior_server` log). Each result reports Nav2's
-own distance or angle travelled and the `/odom` displacement (along/lateral in
-metres, or heading change in degrees within ±180°) between start and end.
+own distance or angle travelled at its terminal status and the `/odom`
+displacement (along/lateral in metres, or heading change in degrees within
+±180°) from the start to where the base stopped. The base keeps coasting after
+Nav2 ends the goal, so the card holds the chassis (`active.state: settling`;
+`cancel` then answers `settling`) until `/odom` has been still for
+`settle_still_s` (0.3 s), at most `settle_timeout_s` (3 s), and reports
+`settled: true` or `false`.
 
 `base_move` joins the chassis gate shared by `base_drive`, `base_servo` and
 `controlled_spatial`: a new move pauses a running `base_servo` stream first,
 other base motion is refused while a move is active, and `base_drive`
-`stop`/`cancel` cancels it.
+`stop`/`cancel` cancels it. Navigation started outside this driver, such as a
+`NavigateToPose` goal sent directly to Nav2, is not seen by the gate; both
+would command `/cmd_vel`.
 
-The card is **off by default and not listed in `driver.yaml`** until it has
-been measured on a Panther (distance/angle error, obstacle stop, stopping on
-cancel). A read-only check found the three actions active, the behavior
-server in the `odom` frame (no map needed) and publishing `/cmd_vel` straight
-to `movebase3_drive_controller`; there is no `collision_monitor`, and the
-costmap uses a 0.37 m circle, so a spin is not collision-checked in practice. To try
+### Measured on a Panther (2026-12-08, 2026-12-15)
+
+- Straight moves: Nav2 reports the target within about 1 cm; at 0.15 m/s the
+  base then coasts another 4–6 cm.
+- Turns: vendor `Spin` turns at a constant 1.0 rad/s and stops only at the
+  target, so the base overshoots by 15–20° (90° asked: about 111°; 40° asked:
+  62°). Reducing this needs a lower `max_rotational_vel` or deceleration
+  limits in the vendor behavior server; the card does not compensate.
+- Cancel: `canceling`, then `cancelled` as soon as Nav2 answers; the base
+  coasts about 5 cm.
+- Obstacles: Nav2 checks the local-costmap footprint (a 0.45 m × 0.65 m
+  rectangle on the robot checked) against lethal cells, looking
+  `simulate_ahead_time` (2 s) ahead but never past the target. A target inside
+  a wall is refused at once without moving (`Collision Ahead`); a move towards
+  a wall stops with the bumper about 0.3 m from it at 0.15 m/s, then coasts. A
+  target short of an obstacle is driven to in full, however close. Turns are
+  checked as well: one was aborted next to an obstacle.
+- Unexplained: one forward move aborted after 0.17 m with nothing in front
+  (2026-12-08); not seen again.
+
+These figures depend on the vendor Nav2 configuration that `controlled_spatial`
+navigation also uses (footprint, costmap, behavior-server speeds); re-measure
+after it changes. At every move the card checks that the behavior server is
+active, the needed action server is present and the spin speed is within
+`max_spin_deg_s`, and refuses with the reason otherwise.
+
+The card is **off by default and not listed in `driver.yaml`** until a Skill
+needs it and the turn overshoot above is addressed. The behavior
+server runs in the `odom` frame (no map needed) and publishes `/cmd_vel`
+straight to `movebase3_drive_controller`; there is no `collision_monitor`. To try
 it in a test container, set `plugins.base_move.enabled: true` in
 `/work/config.yaml` and restart the container; add
 `{name: base_move, type: actuator}` to `driver.yaml` once validated.
