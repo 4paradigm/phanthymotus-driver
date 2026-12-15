@@ -11,7 +11,7 @@ from unittest.mock import mock_open, patch
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from pick_place.geometry import align_depth, load_config, plan_transfer, validate_args
+from pick_place.geometry import _surface, align_depth, load_config, plan_transfer, validate_args
 
 
 OBS_Q = [.026899, .2612, -.02709991, -1.5477003, .265, .0180999, -.0614999,
@@ -224,6 +224,15 @@ class GeometryTests(unittest.TestCase):
         np.testing.assert_allclose(goals['rotate'][3:], [2**-.5, -2**-.5, 0, 0])
         np.testing.assert_allclose(goals['return'], self.obs['tcp'])
         self.assertEqual([p for s, p in steps if isinstance(p, str)], ['close', 'open'])
+
+    def test_grab_by_rejects_out_of_frame_destinations_before_sampling(self):
+        mm_per_pixel = 350 / 500  # Table depth (mm) / focal length (px).
+        for u, v in ((-1, 240), (320, -1), (640, 240), (320, 480)):
+            args = dict(BY, delta_x=(u - 320) * mm_per_pixel, delta_y=(v - 240) * mm_per_pixel)
+            with self.subTest(u=u, v=v), patch('pick_place.geometry._surface', wraps=_surface) as surface:
+                with self.assertRaisesRegex(ValueError, 'Destination is outside the camera view'):
+                    plan_transfer('grab_by', args, self.obs, self.cfg)
+                self.assertEqual([call.args[1:3] for call in surface.call_args_list], [(320, 240)])
 
     def test_grab_by_balances_both_projected_axes(self):
         def displacement(dx, dy):

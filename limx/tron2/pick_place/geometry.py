@@ -324,6 +324,8 @@ def _targets(action, args, obs, cfg, tcp, quat):
                 raise ValueError('Destination behind camera')
             a, b = _distort(ray[0] / ray[2], ray[1] / ray[2], rgb['D'])
             u, v = round(a * k[0] + k[2]), round(b * k[4] + k[5])
+            if not (0 <= u < width and 0 <= v < height):
+                raise ValueError('Destination is outside the camera view')
             place[2] = (origin + camera @ _surface(depth, u, v, k, rgb['D']))[2]
     if abs(place[2] - table) > .01:
         raise ValueError('Destination is not on the calibrated tabletop')
