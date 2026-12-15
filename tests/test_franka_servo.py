@@ -35,7 +35,7 @@ def make_command(clock: FakeClock, values, *, seq=1, ttl_ms=100, **overrides):
         "source": "vla",
         "priority": 50,
         "mode": "joint_position",
-        "dof": 7,
+        "dof": 8,
         "values": list(values),
     }
     payload.update(overrides)
@@ -66,8 +66,9 @@ class FrankaServoTests(unittest.TestCase):
     def test_descriptor_conforms_to_motus_control_1(self):
         raw = build_descriptor(30.0)
         parsed = parse_descriptor(raw)
-        self.assertEqual(parsed.dof, 7)
+        self.assertEqual(parsed.dof, 8)
         self.assertEqual(list(parsed.joint_names), list(JOINT_NAMES))
+        self.assertEqual([g["name"] for g in raw["groups"]], ["arm", "gripper"])
         self.assertIsNone(raw["force_torque"])
         self.assertEqual(raw["urdf_ref"], "model")
         self.assertEqual(raw["control_interface"], "motus.control/1")
@@ -129,14 +130,14 @@ class FrankaServoTests(unittest.TestCase):
         )
         self.assertEqual(started["state"], "running")
 
-        valid_q = [0.0, -0.2, 0.0, -1.5, 0.0, 1.5, 0.0]
+        valid_q = [0.0, -0.2, 0.0, -1.5, 0.0, 1.5, 0.0, 0.0]
         outcome = self.plugin.ingest(make_command(self.clock, valid_q, seq=1))
         self.assertEqual(outcome.verdict, Verdict.APPLIED)
         self.assertEqual(len(self.applied), 1)
 
         # Out-of-range joint 4 (above -0.1169 rad) must be rejected by ControlSink.
         self.clock.advance(33)
-        bad_q = [0.0, -0.2, 0.0, 0.5, 0.0, 1.5, 0.0]
+        bad_q = [0.0, -0.2, 0.0, 0.5, 0.0, 1.5, 0.0, 0.0]
         rejected = self.plugin.ingest(make_command(self.clock, bad_q, seq=2))
         self.assertEqual(rejected.verdict, Verdict.REJECTED)
         self.assertEqual(len(self.applied), 1)
@@ -245,14 +246,15 @@ class FrankaServoTests(unittest.TestCase):
         self.assertEqual(started["state"], "running")
         self.assertEqual(len(fake_mgr.acquired), 1)
 
-        q1 = [0.0, -0.2, 0.0, -1.5, 0.0, 1.5, 0.0]
-        q2 = [0.002, -0.2, 0.0, -1.5, 0.0, 1.5, 0.0]
+        q1 = [0.0, -0.2, 0.0, -1.5, 0.0, 1.5, 0.0, 0.0]
+        q2 = [0.002, -0.2, 0.0, -1.5, 0.0, 1.5, 0.0, 0.5]
         self.assertEqual(plugin.ingest(make_command(clock, q1, seq=1)).verdict, Verdict.APPLIED)
         clock.advance(33)
         self.assertEqual(plugin.ingest(make_command(clock, q2, seq=2)).verdict, Verdict.APPLIED)
-        # Single SERVO_START reused across multiple streamed targets.
+        # Single SERVO_START reused across multiple streamed targets (7 arm joints forwarded).
         self.assertEqual(len(fake_sess.started), 1)
         self.assertEqual(len(fake_sess.targets), 2)
+        self.assertEqual(len(fake_sess.targets[0][2]), 7)
         self.assertEqual(fake_sess.targets[0][1], "servo-cmd-1")
         self.assertEqual(fake_sess.targets[1][1], "servo-cmd-1")
 

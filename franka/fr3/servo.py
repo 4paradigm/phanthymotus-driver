@@ -39,35 +39,48 @@ except ImportError:
 
 log = logging.getLogger(__name__)
 
-JOINT_NAMES = tuple(f"fr3_joint{i}" for i in range(1, 8))
-# Conservative initial streaming limits matching joint_control's safe envelope;
-# native 1 kHz streaming will refine per-joint velocity caps.
+ARM_JOINT_NAMES = tuple(f"fr3_joint{i}" for i in range(1, 8))
+GRIPPER_JOINT_NAME = "fr3_gripper"
+JOINT_NAMES = (*ARM_JOINT_NAMES, GRIPPER_JOINT_NAME)
+ARM_DOF = 7
+DOF = 8
+# Streaming joint velocity cap (0.5 rad/s ≈ 28.6 deg/s, well below native kMaxServoSpeed 1.5 rad/s).
 DEFAULT_EXPECTED_HZ = 30.0
 MAX_HZ = 100.0
 WATCHDOG_MS = 200
 MAX_OBS_AGE_MS = 300
-MAX_JOINT_VELOCITY_RAD_S = math.radians(10.0)
+MAX_JOINT_VELOCITY_RAD_S = 0.5
+# Allow single-step binary gripper open/close transitions from VLA models;
+# physical finger speed is bounded by GRIPPER_SPEED_M_S at the Franka Hand SDK.
+GRIPPER_MAX_VELOCITY = 40.0  # normalized closure units / s
+GRIPPER_OPEN_WIDTH_M = 0.08
+GRIPPER_MIN_DELTA_M = 0.004
+GRIPPER_SPEED_M_S = 0.08
 
 
 def build_descriptor(expected_hz: float = DEFAULT_EXPECTED_HZ) -> dict:
-    """Build the FR3 motus.control/1 descriptor from the same limits as joint_control."""
-    lower = [lo + JOINT_MARGIN for lo in JOINT_LOWER]
-    upper = [hi - JOINT_MARGIN for hi in JOINT_UPPER]
-    max_velocity = [MAX_JOINT_VELOCITY_RAD_S] * len(JOINT_NAMES)
+    """Build the 8-DOF FR3 motus.control/1 descriptor (7-axis arm + 1-DOF Franka Hand)."""
+    lower = [lo + JOINT_MARGIN for lo in JOINT_LOWER] + [0.0]
+    upper = [hi - JOINT_MARGIN for hi in JOINT_UPPER] + [1.0]
+    max_velocity = [MAX_JOINT_VELOCITY_RAD_S] * ARM_DOF + [GRIPPER_MAX_VELOCITY]
     period = 1.0 / expected_hz
     max_delta = [speed * period for speed in max_velocity]
     return {
         "control_interface": "motus.control/1",
         "mode": "joint_position",
-        "dof": len(JOINT_NAMES),
+        "dof": DOF,
         "joint_names": list(JOINT_NAMES),
-        "units": {"angle": "rad", "time": "s"},
+        "units": {"angle": "rad", "normalized": "0-1", "time": "s"},
         "limits": {
             "lower": lower,
             "upper": upper,
             "max_velocity": max_velocity,
             "max_delta_per_step": max_delta,
         },
+        "groups": [
+            {"name": "arm", "offset": 0, "count": ARM_DOF, "unit": "rad", "resource": "arm"},
+            {"name": "gripper", "offset": ARM_DOF, "count": 1, "unit": "normalized", "resource": "gripper"},
+        ],
         "frame": "fr3_link0",
         "rate": {
             "max_hz": MAX_HZ,
@@ -76,7 +89,7 @@ def build_descriptor(expected_hz: float = DEFAULT_EXPECTED_HZ) -> dict:
             "max_obs_age_ms": MAX_OBS_AGE_MS,
         },
         # Explicitly null until native O_F_ext_hat_K / tau_ext_hat_filtered
-        # protection is wired into the 1 kHz control loop.
+        # protection is wired into ControlSink.
         "force_torque": None,
         "urdf_ref": "model",
     }
@@ -94,6 +107,7 @@ class FrankaServoPlugin:
         ros2=None,
         *,
         manager=None,
+        gripper_manager=None,
         controller_configuration=None,
         apply_fn=None,
         stop_fn=None,
@@ -105,6 +119,7 @@ class FrankaServoPlugin:
         self._namespace = (namespace or "franka").strip("/") or "franka"
         self._ros2 = ros2
         self._manager = manager
+        self._gripper_manager = gripper_manager
         self._controller_configuration = controller_configuration
         self._apply_fn = apply_fn
         self._stop_fn = stop_fn
@@ -126,6 +141,8 @@ class FrankaServoPlugin:
         self._input_topic = ""
         self._robot_ip = ""
         self._session = None
+        self._gripper_session = None
+        self._last_gripper_width_m: float | None = None
         self._servo_command_id: str | None = None
         self._owner = f"servo-{id(self)}"
         self._running = False
@@ -304,6 +321,41 @@ class FrankaServoPlugin:
         self._announce_transition("held", "abort")
         self._slow_stop()
 
+    def _apply_gripper(self, closure: float):
+        """Translate normalized closure (0=open..1=closed) to Franka Hand width_m."""
+        with self._lock:
+            grip = self._gripper_session
+            last_width = self._last_gripper_width_m
+        if grip is None:
+            return
+        try:
+            snap = grip.snapshot()
+            if not snap.get("connected") or not snap.get("control_ready"):
+                return
+            max_width = float(snap.get("max_width") or 0.0)
+            if max_width <= 0.0:
+                return
+            max_width = min(max_width, GRIPPER_OPEN_WIDTH_M)
+            clamped = max(0.0, min(1.0, float(closure)))
+            target_width = round((1.0 - clamped) * max_width, 4)
+            if last_width is not None and abs(target_width - last_width) < GRIPPER_MIN_DELTA_M:
+                return
+            motion = snap.get("motion") or {}
+            if motion.get("status") in ("submitted", "accepted", "running", "stopping"):
+                return
+            grip.command(
+                self._owner,
+                "set_position",
+                width_m=target_width,
+                speed_m_s=GRIPPER_SPEED_M_S,
+                speed_source="config",
+                timeout_s=5.0,
+            )
+            with self._lock:
+                self._last_gripper_width_m = target_width
+        except Exception as exc:
+            log.warning("[fr3-servo] gripper update skipped: %s", exc)
+
     def _apply(self, values, gripper=None):
         resumed_from = None
         with self._lock:
@@ -315,9 +367,12 @@ class FrankaServoPlugin:
         if self._apply_fn is not None:
             self._apply_fn(list(values), gripper)
             return
+        arm_targets = list(values[:ARM_DOF])
         with self._lock:
             session, command_id = self._ensure_native_servo_locked()
-        session.send_servo_target(self._owner, command_id, list(values))
+        session.send_servo_target(self._owner, command_id, arm_targets)
+        if len(values) > ARM_DOF:
+            self._apply_gripper(values[ARM_DOF])
 
     def _slow_stop(self):
         if self._stop_fn is not None:
@@ -381,9 +436,17 @@ class FrankaServoPlugin:
             if self._running:
                 return {"state": "error", "message": f"already running on {self._input_topic}"}
             session = None
+            gripper_session = None
             if self._manager is not None:
                 session = self._manager.acquire(robot_ip, self._owner)
+            if self._gripper_manager is not None:
+                try:
+                    gripper_session = self._gripper_manager.acquire(robot_ip, self._owner)
+                except Exception as exc:
+                    log.warning("[fr3-servo] gripper session unavailable: %s", exc)
             self._session = session
+            self._gripper_session = gripper_session
+            self._last_gripper_width_m = None
             self._robot_ip = robot_ip
             self._sink = sink
             self._input_topic = topic
@@ -492,6 +555,8 @@ class FrankaServoPlugin:
             node, self._node = self._node, None
             self._watchdog_timer = None
             session, self._session = self._session, None
+            gripper_session, self._gripper_session = self._gripper_session, None
+            self._last_gripper_width_m = None
             servo_cmd, self._servo_command_id = self._servo_command_id, None
             robot_ip = self._robot_ip
             self._sink = None
@@ -516,6 +581,8 @@ class FrankaServoPlugin:
                     log.warning("[fr3-servo] stop_motion failed: %s", exc)
         if self._manager is not None and session is not None and robot_ip:
             self._manager.release(robot_ip, self._owner)
+        if self._gripper_manager is not None and gripper_session is not None and robot_ip:
+            self._gripper_manager.release(robot_ip, self._owner)
         return self._info()
 
     def _info(self):

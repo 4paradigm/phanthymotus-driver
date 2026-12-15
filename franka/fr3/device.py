@@ -995,7 +995,8 @@ def build_plugins(config, namespace, ros2, access_configured=None):
         controller = JointControlPlugin(standalone, namespace, ros2,
             manager=sensor._manager, discovery=sensor._discovery)
         gripper = GripperPlugin(standalone, namespace, ros2, discovery=sensor._discovery)
-        servo = FrankaServoPlugin(standalone, namespace, ros2, manager=sensor._manager)
+        servo = FrankaServoPlugin(standalone, namespace, ros2, manager=sensor._manager,
+                                  gripper_manager=gripper._manager)
         return [sensor, controller, gripper,
                 ExtCameraPlugin(config.get("ext_camera", {}), namespace, ros2),
                 PnpRemoteTeleopPlugin(), servo]
@@ -1013,6 +1014,7 @@ def build_plugins(config, namespace, ros2, access_configured=None):
     pick = PickPlacePlugin(config, sensor._manager, camera, ros2, gripper_manager=gripper._manager,
                            controller_configuration=controller_configuration, acquire_gripper=gripper.acquire_for_vision)
     servo = FrankaServoPlugin(config, namespace, ros2, manager=sensor._manager,
+                              gripper_manager=gripper._manager,
                               controller_configuration=controller_configuration)
 
     return [controller_configuration, sensor, controller, gripper, camera, pick,
