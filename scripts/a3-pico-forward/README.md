@@ -51,6 +51,7 @@ export A3_PICO_CA='<本机 PICO CA 文件路径>'
 - `start` 用本机 CA 校验 `https://<HDU_IP>:15743/onboarding` 并要求 HTTP 200。ADU 的服务证书须覆盖该 IP。若验证失败，受管转发可能已启动，可查状态或停止。CA 文件留在本机。
 - `status` 只查受管进程，运行时返回 0，未运行返回 3。`stop` 可重复执行。两者都无需 CA。
 - 使用原脚本相同的 HDU 登录用户，沿用 `~/.local/state/a3-pico-forward/control.sock` 和 `launch.lock`。已有受管转发不会重复启动，其他服务占用端口时新转发会退出。更换监听地址前先停止旧转发。后台异常见同目录的 `relay.log`。
+- 自启服务的输出由 systemd 日志管理。仅手动后台模式追加写入 `relay.log`。长期采用手动模式时，建议由 HDU 运维人员配置日志轮转，每份 1 MiB、保留 3 份，使用 `copytruncate` 保持当前进程的文件描述符有效。脚本本身不安装轮转规则。
 
 ## 离线验证
 

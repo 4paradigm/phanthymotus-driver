@@ -1,4 +1,5 @@
 """Exercise the process lifecycle with a simulated coordinator and MDU."""
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import tempfile
 import threading
@@ -158,6 +159,43 @@ class HandoffTests(unittest.TestCase):
             self.assertEqual(self.start()["error"], "motion_player_stop_app_failed")
         self.card._rpc.assert_not_called()
         self.assertEqual(self.operations, ["stop_app", "start_app"])
+        self.assertIsNone(self.card.process)
+
+    def test_stop_waits_for_pending_player_handoff_and_cancels_before_live_start(self):
+        entered, resume, waiting = threading.Event(), threading.Event(), threading.Event()
+
+        def delayed_request(action):
+            if action == "stop_app":
+                entered.set()
+                self.assertTrue(resume.wait(3.))
+            self.request(action)
+
+        switching = self.card.switching.is_set
+
+        def check_handoff():
+            active = switching()
+            if active:
+                waiting.set()
+            return active
+
+        with patch("agibot.A3.teleop_motion_player._request", side_effect=delayed_request), \
+                patch.object(self.card.switching, "is_set", side_effect=check_handoff), \
+                ThreadPoolExecutor(max_workers=2) as pool:
+            starting = pool.submit(self.start)
+            try:
+                self.assertTrue(entered.wait(2.))
+                stopping = pool.submit(self.card.dispatch, "stop", {})
+                self.assertTrue(waiting.wait(2.))  # The first lock attempt has timed out.
+                self.assertFalse(stopping.done())
+                self.card._signal_group.assert_not_called()
+                self.card._rpc.assert_not_called()
+            finally:
+                resume.set()
+            self.assertEqual(starting.result(2.)["error"], "coordinator_request_cancelled")
+            self.assertEqual(stopping.result(2.)["state"], "idle")
+        self.assertEqual([c.args[0] for c in self.card._rpc.call_args_list], ["stop"])
+        self.assertEqual(self.operations, ["stop_app", "start_app"])
+        self.assertFalse(self.card.lock.locked())
         self.assertIsNone(self.card.process)
 
     def test_cancel_during_initial_start_uses_stop_receipt(self):

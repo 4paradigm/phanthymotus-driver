@@ -382,19 +382,21 @@ class TeleopProcessCard:
         self.cancel.set()
         # Normal stop requests runtime cleanup first. If a lifecycle call is
         # blocked, interrupt its entire process group instead of waiting on it.
-        acquired = self.lock.acquire(timeout=.15)
-        if not acquired:
-            acquired = self.switching.is_set()
-            if not acquired:
+        interrupted = False
+        if not self.lock.acquire(timeout=.15):
+            # Let a pending handoff finish or roll back under its own lock.
+            # Only a forced interruption prevents asking for a stop receipt.
+            if not self.switching.is_set():
                 self._interrupt()
+                interrupted = True
             self.lock.acquire()
         try:
             # A second stop without a coordinator provides no new evidence.
             # Keep an earlier stop error visible until the next explicit start.
             released = False
-            if not acquired or self.input_topic or self.process:
+            if interrupted or self.input_topic or self.process:
                 self.error = "coordinator_stop_unconfirmed"
-            if acquired and self.process and self.process.poll() is None:
+            if not interrupted and self.process and self.process.poll() is None:
                 try:
                     result = self._rpc("stop", {}, 5.)
                     released = result.get("released", result.get("state") == "idle") is True
