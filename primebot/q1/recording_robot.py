@@ -13,6 +13,10 @@ SERVICE_PREFIX = "/aimdk_5Fmsgs/srv/"
 SOURCE = "motus_q1_action_recording"
 FRESH_SECONDS = 0.5
 PLAYBACK_QUERY_S = 0.3
+CATALOG_SERVICE = "GetCustomMotionList"
+CATALOG_MATCH_S = 0.2
+CATALOG_REPLY_S = 0.75
+CATALOG_QUERY_S = 2.5
 CUSTOM_MOTION = 3  # ResourceUpdate.RESOURCE_TYPE_CUSTOM_MOTION (not the playback enum)
 DEFAULT_KEY = "unnamed"
 VENDOR_STATES = {0: "unknown", 1: "success", 2: "failure", 3: "aborted", 4: "timeout",
@@ -121,6 +125,7 @@ class _Vendor:
         self.clients = {srv.__name__: self.node.create_client(srv, SERVICE_PREFIX + srv.__name__)
                         for srv in (GetCustomMotionList, GetMcAction, PlayCustomMotion, RecordMotion,
                                     RenameResource, DeleteResource, GetTaskInfo)}
+        self._catalog_matched = False
         self.native = None
         self.orientations = {}
         qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT,
@@ -148,9 +153,17 @@ class _Vendor:
     def _request(self, name, deadline):
         client = self.clients[name]
         while not client.service_is_ready():
+            if name == CATALOG_SERVICE:
+                self._catalog_matched = False
             if time.monotonic() >= deadline:
                 raise TimeoutError(f"{name} 未就绪")
             self._spin(deadline)
+        if name == CATALOG_SERVICE and not self._catalog_matched:
+            # DDS can announce the service before both RPC endpoints match.
+            ready_at = time.monotonic() + CATALOG_MATCH_S
+            while time.monotonic() < ready_at:
+                self._spin(deadline)
+            self._catalog_matched = True
         req = client.srv_type.Request()
         header = req.request if name == "GetMcAction" else req.header
         header.header.stamp = self.node.get_clock().now().to_msg()
@@ -172,8 +185,19 @@ class _Vendor:
                 future.cancel()
 
     def catalog(self, deadline, *, strict=False, reserved=()):
-        name = "GetCustomMotionList"
-        response = self._rpc(name, self._request(name, deadline), deadline)
+        # Only retry this read. Never replay a surrounding command or GetTaskInfo.
+        for attempt in range(2):
+            request = self._request(CATALOG_SERVICE, deadline)
+            now = time.monotonic()
+            if now >= deadline:
+                raise TimeoutError("动作库查询已超时")
+            try:
+                response = self._rpc(CATALOG_SERVICE, request, min(deadline, now + CATALOG_REPLY_S))
+                break
+            except TimeoutError:
+                self._catalog_matched = False
+                if attempt or time.monotonic() + CATALOG_MATCH_S >= deadline:
+                    raise
         if response.header.header.code != 0 or response.header.status.value != 1:
             raise RuntimeError(response.header.message or "读取厂家动作库失败")
         return _catalog(response.motion_list, strict=strict, reserved=reserved)
@@ -366,7 +390,7 @@ def _worker(domain, channel):
     except (EOFError, BrokenPipeError):
         pass
     except Exception as exc:
-        channel.send(("error", str(exc)))
+        channel.send(("fatal", str(exc)))
     finally:
         channel.close()
 
@@ -412,6 +436,7 @@ class RecordingRobot:
                 raise RuntimeError("上一次厂家服务调用仍在处理中")
             return {"accepted": False, "message": "上一次厂家服务调用仍在处理中"}
         sent = False
+        kind = None
         try:
             if self._closed.is_set():
                 raise RuntimeError("动作录制驱动已关闭")
@@ -419,7 +444,9 @@ class RecordingRobot:
                 return {"accepted": False, "message": "没有由此卡片发起的对应回放"}
             self._connect()
             budget = self.timeout
-            if action == "playback_info":
+            if action == "list":
+                budget = min(budget, CATALOG_QUERY_S)
+            elif action == "playback_info":
                 budget = min(budget, PLAYBACK_QUERY_S)
             elif action in ("rename_saved", "rename", "delete"):
                 budget = min(budget, 2.0)
@@ -430,8 +457,8 @@ class RecordingRobot:
                     continue
                 kind, value = self._channel.recv()
                 if kind == "ready":
-                    if action == "playback_info":
-                        raise RuntimeError("回放查询不能派发控制请求")
+                    if action in ("list", "playback_info"):
+                        raise RuntimeError("只读查询不能派发控制请求")
                     if self._closed.is_set() or time.monotonic() >= deadline:
                         raise TimeoutError("操作已过期，未向机器人下发")
                     if action in ("play", "stop") and value != target:
@@ -440,6 +467,8 @@ class RecordingRobot:
                     if action == "play":
                         self._play_key = target
                     self._channel.send("dispatch")
+                elif kind == "fatal":
+                    raise RuntimeError(value)
                 elif kind == "error":
                     if action == "playback_info":
                         return None  # A failed read leaves the worker available for stop.
@@ -454,7 +483,10 @@ class RecordingRobot:
                     return value
             raise TimeoutError("厂家服务连接中断或等待超时")
         except Exception as exc:
-            self._disconnect()
+            # A complete list error leaves the pipe in sync and DDS discovery
+            # running. A lost IPC reply still requires a fresh worker.
+            if action != "list" or kind != "error":
+                self._disconnect()
             if action == "playback_info":
                 return None
             if action == "list":

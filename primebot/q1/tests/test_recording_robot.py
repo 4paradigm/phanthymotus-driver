@@ -2,9 +2,10 @@ import json
 import sys
 import time
 import unittest
+from concurrent.futures import Future
 from pathlib import Path
 from types import SimpleNamespace as NS
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from recording_robot import RecordingRobot, _Vendor, _catalog, _guard, _result, _upright
@@ -22,6 +23,73 @@ def header(code=0, state=1):
 IDLE = {"duration": 0, "is_playing": False, "resource_name": "", "finish_reason": 0, "start_time_ms": 0}
 FINISHED = dict(IDLE, task_type=4, resource_name="test1", duration=15, start_time_ms=100,
                 finish_time_ms=15100, finish_reason=4)
+
+
+class CatalogQueryTests(unittest.TestCase):
+    def setUp(self):
+        self.now = 0.0
+        clock = patch("recording_robot.time", NS(monotonic=lambda: self.now))
+        clock.start()
+        self.addCleanup(clock.stop)
+        self.client = Mock()
+        self.client.service_is_ready.return_value = True
+        self.client.srv_type.Request.side_effect = lambda: NS(header=NS(header=NS()))
+        self.vendor = object.__new__(_Vendor)
+        self.vendor.clients = {"GetCustomMotionList": self.client}
+        self.vendor._catalog_matched = False
+        self.vendor.ros = NS(spin_once=self.spin_once)
+        self.vendor.node = Mock()
+        self.vendor.node.get_clock().now().to_msg.side_effect = lambda: self.now
+
+    def spin_once(self, node, timeout_sec):
+        self.now += timeout_sec
+
+    @staticmethod
+    def reply(code=0):
+        future = Future()
+        future.set_result(NS(header=header(code), motion_list=[resource("Wave", "/Wave_1234_12.csv")]))
+        return future
+
+    def test_lost_first_read_retries_with_fresh_request_then_reuses_match(self):
+        lost = Future()
+        self.client.call_async.side_effect = [lost, self.reply(), self.reply()]
+        rows = self.vendor.catalog(2.5)
+        self.assertEqual(rows[0]["resource_key"], "Wave")
+        self.client.remove_pending_request.assert_called_once_with(lost)
+        self.assertTrue(lost.cancelled())
+        first, second = [c.args[0].header.header.stamp for c in self.client.call_async.call_args_list]
+        self.assertGreaterEqual(first, 0.2)
+        self.assertGreaterEqual(second - first, 0.75 + 0.2)
+        self.assertEqual(self.vendor.catalog(2.5), rows)
+        self.assertEqual(self.now, second)
+
+    def test_two_lost_reads_stop_at_shared_deadline(self):
+        pending = [Future(), Future()]
+        self.client.call_async.side_effect = pending
+        with self.assertRaises(TimeoutError):
+            self.vendor.catalog(1.5)
+        self.assertTrue(all(f.cancelled() for f in pending))
+        self.assertEqual(self.client.call_async.call_count, 2)
+        self.assertAlmostEqual(self.now, 1.5)
+
+    def test_no_send_past_deadline_and_no_retry_on_vendor_rejection(self):
+        with self.assertRaises(TimeoutError):
+            self.vendor.catalog(0.1)
+        self.client.call_async.assert_not_called()
+        self.client.call_async.return_value = self.reply(code=1)
+        with self.assertRaisesRegex(RuntimeError, "response"):
+            self.vendor.catalog(2.5)
+        self.client.call_async.assert_called_once()
+
+    def test_retry_verifying_a_delete_never_reissues_the_write(self):
+        self.vendor.clients["DeleteResource"] = Mock()
+        self.vendor._write = Mock(return_value=NS(header=header(), deleted_files=["Wave"], failed_files=[]))
+        self.client.call_async.side_effect = [self.reply(), Future(), Future()]
+        target = {"recording": _catalog(self.reply().result().motion_list)[0]}
+        with self.assertRaises(TimeoutError):
+            self.vendor.execute("delete", target, 2.0, Mock())
+        self.vendor._write.assert_called_once()
+        self.assertEqual(self.client.call_async.call_count, 3)
 
 
 class RecordingTransportTests(unittest.TestCase):
@@ -160,6 +228,32 @@ class RecordingTransportTests(unittest.TestCase):
         self.assertEqual(robot.playback_info(), FINISHED)
         channel.close.assert_not_called()
         self.assertTrue(robot.stop_playback("test1")["accepted"])
+
+    def test_list_reuses_worker_after_read_timeout_but_disconnects_on_lost_ipc(self):
+        robot = RecordingRobot(0)
+        robot._connect = Mock()
+        channel = robot._channel = Mock()
+        channel.recv.side_effect = [("error", "厂家服务回应超时"), ("result", []), EOFError()]
+        with self.assertRaisesRegex(RuntimeError, "厂家服务回应超时"):
+            robot.list_recordings()
+        self.assertLessEqual(channel.send.call_args.args[0][2], time.monotonic() + 2.5)
+        self.assertEqual(robot.list_recordings(), [])
+        channel.close.assert_not_called()
+        with self.assertRaises(RuntimeError):
+            robot.list_recordings()
+        channel.close.assert_called_once()
+
+    def test_list_never_dispatches_or_keeps_a_failed_worker(self):
+        for packet in (("ready", "Wave"), ("fatal", "DDS initialization failed")):
+            with self.subTest(packet=packet):
+                robot = RecordingRobot(0)
+                robot._connect = Mock()
+                channel = robot._channel = Mock()
+                channel.recv.return_value = packet
+                with self.assertRaises(RuntimeError):
+                    robot.list_recordings()
+                self.assertEqual(channel.send.call_count, 1)
+                channel.close.assert_called_once()
 
     def test_unavailable_preflight_leaves_dds_discovery_running_without_dispatch(self):
         robot = RecordingRobot(0)

@@ -128,6 +128,10 @@ or run **list_recordings** to read the Q1's teaching library. If an older record
 is still called `unnamed`, give it a name using **rename_recording** before starting.
 Q1 uses this temporary name for new recordings.
 
+The driver allows 2.5 seconds for a standalone library query, including DDS
+discovery. If a reply times out, it retries the read once within that budget.
+Recording, playback and library changes are never automatically resent.
+
 With the robot standing steadily, choose **start_recording**. Optionally set
 `recording_name` to a unique name such as `挥手问好` (1–32 letters, Chinese characters,
 digits or hyphens). Once teaching is active, guide its upper body by hand and choose
