@@ -1,4 +1,4 @@
-"""Q5 双臂遥操控制卡（PICO 遥操链路的 Q5 接收适配）。
+﻿"""Q5 双臂遥操控制卡（PICO 遥操链路的 Q5 接收适配）。
 
 把 PICO 输入帧映射成 Q5 双臂关节角：相对映射输出每臂末端目标，再用数值逆解
 得到 7 个手臂关节。与 G1 一致，live 是默认模式，PICO 输入不做配对/HMAC；
@@ -15,6 +15,7 @@
 """
 from __future__ import annotations
 
+import copy
 import hashlib
 import math
 import os
@@ -36,6 +37,7 @@ from common.teleop_contract import (
     COMMAND_FORMAT,
     COMMAND_TOPIC,
     FEEDBACK_FORMAT,
+    FEEDBACK_SCHEMA,
     STATE_TOPIC,
     validate_input,
 )
@@ -175,6 +177,20 @@ class UrdfArm:
             else:
                 M = M @ self._joint_transform(name, 0)
         return M[:3, 3].copy(), M[:3, :3].copy()
+
+    def chain_points(self, q):
+        """Return the kinematic chain positions, mirroring G1 visualization."""
+        M = np.eye(4)
+        qi = 0
+        points = []
+        for name in self.chain_joints:
+            if self.joints[name]["type"] == "revolute":
+                M = M @ self._joint_transform(name, q[qi])
+                qi += 1
+            else:
+                M = M @ self._joint_transform(name, 0)
+            points.append([float(v) for v in M[:3, 3]])
+        return points
 
     def jacobian(self, q):
         J = np.zeros((6, len(q)))
@@ -374,6 +390,11 @@ class Plugin:
         self._escalated = False
         self._last_guard = None
         self._last = None
+        # G1-compatible display feedback: the canvas needs measured/IK/target
+        # poses and alignment readiness, not just joint residuals.
+        self._feedback_sequence = 0
+        self._mapping_epoch = 0
+        self._visualization = None
         # 只读诊断指标：最近一次 submit_frame 的耗时与双臂 IK 质量。
         self._last_submit = None
         # 输入帧防重放基线：identity=(device_id, connection_epoch, space_epoch)
@@ -944,6 +965,7 @@ class Plugin:
                     self._mapping.calibrate(frame, robot_poses)
                     self._mapping_identity = self._identity(frame)
                     self._mapping_instance = frame.get("instance_id")
+                    self._mapping_epoch += 1
                     self._needs_calibration = False
                     self._input_changed = False
                     self._enabled = False
@@ -1011,6 +1033,7 @@ class Plugin:
             self._mapping.calibrate(frame, robot_poses)
             self._mapping_identity = self._identity(frame)
             self._mapping_instance = frame.get("instance_id")
+            self._mapping_epoch += 1
             self._needs_calibration = False
             self._input_changed = False
             self._enabled = False
@@ -1106,11 +1129,13 @@ class Plugin:
 
             targets = self._mapping.targets(frame)
             values14 = []
+            solutions = {}
             all_solved = True
             for side, arm in self._arms.items():
                 tp, tq = targets[side]
                 q, pres, rres, iters = arm.solve_ik(
                     tp, quat_to_R(tq), self._prev[side])
+                solutions[side] = q
                 # 统一转原生 Python 标量：numpy float64/bool_/int 不能被
                 # HTTP 层 json.dumps 序列化，会把成功响应变成 500。
                 pres, rres = float(pres), float(rres)
@@ -1134,6 +1159,7 @@ class Plugin:
                 "solved": bool(all_solved),
                 "monotonic_ns": self._clock(),
             }
+            self._update_visualization(frame, targets, solutions, all_solved)
             if all_solved and (self._mode == "shadow" or self._enabled):
                 self._record_frame(frame, values14)
             # 仅用于诊断：区分映射目标不可达、IK 迭代过多、还是 CPU/超时。
@@ -1223,6 +1249,130 @@ class Plugin:
         self._last = result
         return {"ok": True, **result}
 
+    def _update_visualization(self, frame, targets, solutions, all_solved):
+        """Build the G1-style measured/IK/target pose sample for the canvas."""
+        feedback = self._fresh_feedback()
+        now = self._clock()
+        if feedback is None:
+            self._visualization = {
+                "schema": "motus.g1-visualization.v1",
+                "available": False, "reason": "feedback_unavailable",
+                "sampled_ns": now, "mapping_epoch": self._mapping_epoch,
+                "measured": [], "ik": [], "command": [], "targets": [],
+                "alignment": {"state": "unavailable", "ready": False},
+            }
+            return
+        q_measured, _ = feedback
+        measured, ik, target_points = {}, {}, {}
+        split = len(self._arms["left"].names)
+        for index, (side, arm) in enumerate(self._arms.items()):
+            measured_q = np.asarray(
+                q_measured[index * split:(index + 1) * split], float)
+            chain = getattr(arm, "chain_points", None)
+            measured[side] = (chain(measured_q) if chain is not None
+                              else [arm.fk(measured_q)[0].tolist()])
+            if all_solved and side in solutions:
+                ik[side] = (chain(solutions[side]) if chain is not None
+                            else [arm.fk(solutions[side])[0].tolist()])
+            target_points[side] = [float(v) for v in targets[side][0]]
+        alignment = {
+            "state": "ready" if all_solved else "unreachable",
+            "ready": bool(all_solved),
+            "error_reference": "ik" if all_solved else "requested_target",
+        }
+        self._visualization = {
+            "schema": "motus.g1-visualization.v1",
+            "available": True,
+            "mode": self._mode,
+            "state": self._operator_state,
+            "reason": self._operator_reason or "",
+            "feedback_fresh": True,
+            "feedback_age_ms": 0.0,
+            "intent_received_ns": frame.get("received_monotonic_ns"),
+            "sampled_ns": now,
+            "valid_until_ns": now + 200_000_000,
+            "mapping_epoch": self._mapping_epoch,
+            "alignment": alignment,
+            "measured": [measured["left"], measured["right"]],
+            "ik": [ik["left"], ik["right"]] if all_solved else [],
+            "command": ([ik["left"], ik["right"]]
+                        if self._enabled and all_solved else []),
+            "targets": [target_points["left"], target_points["right"]],
+            "torso": [],
+        }
+
+    def display_feedback(self):
+        """Return the same visualization/alignment shape G1 exposes to Canvas."""
+        visual = copy.deepcopy(
+            self._visualization
+            or {"available": False, "reason": "feedback_unavailable"})
+        alignment = visual.pop(
+            "alignment", {"state": "unavailable", "ready": False})
+        now = self._clock()
+        valid = (self._calibrated and not self._needs_calibration
+                 and not self._input_changed and visual.get("available") is True)
+        if not valid:
+            visual.update(available=False, stale=False, measured=[], ik=[],
+                          command=[], targets=[], torso=[])
+            alignment = {"state": "unavailable", "ready": False}
+        else:
+            sampled = visual.get("sampled_ns", 0)
+            intent = visual.get("intent_received_ns") or sampled
+            visual["intent_age_ms"] = max(0.0, (now - intent) / 1e6)
+            visual["feedback_age_ms"] = max(0.0, (now - sampled) / 1e6)
+            visual["stale"] = (
+                not 0 <= now - sampled <= 200_000_000
+                or now >= visual.get("valid_until_ns", 0))
+            if visual["stale"]:
+                visual["feedback_fresh"] = False
+                alignment = {"state": "unavailable", "ready": False}
+            elif (self._enabled
+                  and alignment.get("state") not in ("unavailable",
+                                                      "unreachable")):
+                alignment.update(state="active", ready=False)
+        return {"visualization": visual, "alignment": alignment}
+
+    def feedback(self):
+        """G1-compatible feedback object consumed by the teleop canvas."""
+        with self._lock:
+            self._feedback_sequence += 1
+            input_status = self.input_status()
+            execution = {
+                "state": self._operator_state,
+                "reason": self._operator_reason,
+                "output_active": self._enabled,
+                "ownership_held": self._started,
+                "hold_confirmed": not self._watchdog_held,
+                "stop_confirmed": not self._started,
+                "applied_sequence": self._seq,
+                "armed": self._started,
+                "started": bool(self._operator),
+                "mode": self._mode,
+            }
+            identity = self._input_identity or (None, 0, 0)
+            visualization = self.display_feedback()
+            return {
+                "schema": FEEDBACK_SCHEMA,
+                "text": (f"遥操：{self._operator_state} | "
+                         f"输入：{input_status['state']} | "
+                         f"帧：{self._input_sequence} | "
+                         f"下发：{self._enabled}"),
+                "instance_id": self._mapping_instance or "",
+                "source_sequence": self._input_sequence,
+                "connection_epoch": identity[1] or 0,
+                "space_epoch": identity[2] or 0,
+                "operator_session_id": self._operator,
+                "mapping_epoch": self._mapping_epoch,
+                "state": self._operator_state,
+                "reason": self._operator_reason,
+                "input_status": input_status,
+                "execution": execution,
+                "decision": copy.deepcopy(self._decision),
+                "receipts": [],
+                "capabilities": [],
+                **visualization,
+            }
+
     def info(self):
         thread = self._calib_thread
         state = self._calib_state
@@ -1240,6 +1390,11 @@ class Plugin:
             "operator_state": self._operator_state,
             "operator_reason": self._operator_reason,
             "decision": self._decision,
+            "input_status": self.input_status(),
+            "mapped": bool(self._calibrated and not self._needs_calibration),
+            "operator_session_id": self._operator,
+            "mapping_epoch": self._mapping_epoch,
+            "feedback": self.feedback() if self._started else None,
             "calibration_state": state,
             "calibration_error": self._calib_error,
             "calibration_action_id": self._calib_action_id,
