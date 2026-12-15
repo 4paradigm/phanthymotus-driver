@@ -1,14 +1,16 @@
+import sys
+import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
-import sys
-import unittest
+
+from common.vendor_runtime import DriverBundle
 
 DRIVER = Path(__file__).resolve().parents[1] / "deep_robotics/lynx_m20"
-sys.path.insert(0, str(DRIVER))
-import device
-from basic_server import BasicServerClient, encode_frame
-from common.vendor_runtime import DriverBundle
+with patch.object(sys, "path", [str(DRIVER), *sys.path]):
+    from basic_server import BasicServerClient, encode_frame
+
+    from deep_robotics.lynx_m20 import device
 
 
 class LightCommandTests(unittest.TestCase):
@@ -20,9 +22,13 @@ class LightCommandTests(unittest.TestCase):
         return self.bundle.dispatch("device", {"action": action, **arguments})
 
     def test_boolean_inputs_are_sent_as_independent_vendor_fields(self):
-        self.native.request.return_value = {"PatrolDevice": {
-            "Type": 1101, "Command": 2, "Items": {"ErrorCode": 0},
-        }}
+        self.native.request.return_value = {
+            "PatrolDevice": {
+                "Type": 1101,
+                "Command": 2,
+                "Items": {"ErrorCode": 0},
+            }
+        }
         result = self.call("lights", front=False, rear=True)
         self.native.request.assert_called_once_with(1101, 2, {"Front": 0, "Back": 1})
         self.assertEqual(0, result["PatrolDevice"]["Items"]["ErrorCode"])
@@ -30,17 +36,25 @@ class LightCommandTests(unittest.TestCase):
         self.assertFalse(result["physical_state_confirmed"])
 
     def test_missing_or_coerced_values_do_not_send_a_command(self):
-        for args in ({"front": True}, {"front": "false", "rear": True},
-                     {"front": False, "rear": 1}, {"front": None, "rear": False}):
+        for args in (
+            {"front": True},
+            {"front": "false", "rear": True},
+            {"front": False, "rear": 1},
+            {"front": None, "rear": False},
+        ):
             with self.subTest(args=args):
                 with self.assertRaises(ValueError):
                     self.call("lights", **args)
         self.native.request.assert_not_called()
 
     def test_rejection_and_timeout_are_distinct(self):
-        self.native.request.return_value = {"PatrolDevice": {
-            "Type": 1101, "Command": 2, "Items": {"ErrorCode": 3},
-        }}
+        self.native.request.return_value = {
+            "PatrolDevice": {
+                "Type": 1101,
+                "Command": 2,
+                "Items": {"ErrorCode": 3},
+            }
+        }
         rejected = self.call("lights", front=True, rear=False)
         self.assertEqual(("rejected", 3), (rejected["state"], rejected["vendor_error_code"]))
         self.native.request.side_effect = TimeoutError
@@ -48,8 +62,40 @@ class LightCommandTests(unittest.TestCase):
         self.assertEqual(("unconfirmed", "reply_timeout"), (timeout["state"], timeout["reason"]))
         self.assertFalse(timeout["physical_state_confirmed"])
 
+    def test_command_never_infers_success_from_an_echo_or_a_bad_code(self):
+        for items, expected in (
+            ({"Front": 1, "Back": 0}, "unconfirmed"),
+            ({"ErrorCode": False}, "invalid_reply"),
+            ({"ErrorCode": "0"}, "acknowledged"),
+            ({"ErrorCode": "7"}, "rejected"),
+        ):
+            with self.subTest(items=items):
+                self.native.request.return_value = {
+                    "PatrolDevice": {"Type": 1101, "Command": 2, "Items": items}
+                }
+                result = self.call("lights", front=True, rear=False)
+                self.assertEqual(expected, result["state"])
+                self.assertEqual(
+                    (True, False), (result["requested_front"], result["requested_rear"])
+                )
+                self.assertFalse(result["physical_state_confirmed"])
+
+    def test_outer_error_overrides_nested_success(self):
+        self.native.request.return_value = {
+            "PatrolDevice": {"Type": 1101, "Command": 2, "Items": {"ErrorCode": 0}},
+            "ErrorCode": 9,
+        }
+        result = self.call("lights", front=True, rear=False)
+        self.assertEqual("rejected", result["state"])
+        self.assertEqual(9, result["vendor_error_code"])
+
     def test_lifecycle_never_writes_lights(self):
+        schema = self.bundle.get_all_tools()[0]["inputSchema"]
+        actions = schema["x-action-params"]
+        self.assertEqual(["front", "rear"], actions["lights"]["params"])
+        self.assertEqual([], actions["lights_status"]["params"])
         for action in ("start", "info", "stop"):
+            self.assertIn(action, actions)
             self.call(action)
         self.native.request.assert_not_called()
 
@@ -66,24 +112,73 @@ class LightStatusTests(unittest.TestCase):
 
     def test_report_following_heartbeat_ack_is_read_without_writes(self):
         self.link.recv.return_value = encode_frame(1, 100, 100) + encode_frame(
-            42, 1002, 5, {"Led": {"Fill": {"Front": 0, "Back": 1}}},
+            42,
+            1002,
+            5,
+            {"Led": {"Fill": {"Front": 0, "Back": 1}}},
         )
         self.native.request(100, 100)
         status = self.status()
-        self.assertEqual(("reported", False, True), (status["state"], status["front"], status["rear"]))
+        self.assertEqual(
+            ("reported", False, True), (status["state"], status["front"], status["rear"])
+        )
         self.link.sendall.assert_called_once()
 
     def test_waiting_stale_and_invalid_are_not_reported_as_off(self):
         self.assertEqual("waiting", self.status()["state"])
-        report = {"PatrolDevice": {"Type": 1002, "Command": 5,
-                                   "Items": {"Led": {"Fill": {"Front": 0, "Back": 0}}}}}
+        report = {
+            "PatrolDevice": {
+                "Type": 1002,
+                "Command": 5,
+                "Items": {"Led": {"Fill": {"Front": 0, "Back": 0}}},
+            }
+        }
         with patch.object(device.time, "monotonic", side_effect=[10, 13]):
             self.native._remember(report)
             stale = self.status()
         self.assertEqual(("stale", None, None), (stale["state"], stale["front"], stale["rear"]))
-        self.native._remember({"PatrolDevice": {"Type": 1002, "Command": 5,
-                                               "Items": {"Led": {"Fill": {"Front": True, "Back": 3}}}}})
+        self.native._remember(
+            {
+                "PatrolDevice": {
+                    "Type": 1002,
+                    "Command": 5,
+                    "Items": {"Led": {"Fill": {"Front": True, "Back": 3}}},
+                }
+            }
+        )
         self.assertEqual("invalid", self.status()["state"])
         self.native.enabled = False
         self.assertEqual("disabled", self.status()["state"])
         self.link.sendall.assert_not_called()
+
+    def test_disconnect_discards_status_and_partial_frame_without_retrying(self):
+        frame = encode_frame(42, 1002, 5, {"Led": {"Fill": {"Front": 1, "Back": 0}}})
+        self.link.recv.side_effect = [frame + encode_frame(1, 100, 100), frame[:20], b""]
+        self.native.request(100, 100)
+        self.assertEqual("reported", self.status()["state"])
+        result = self.bundle.dispatch(
+            "device", {"action": "lights", "front": False, "rear": False}
+        )
+        self.assertEqual("transport_error", result["reason"])
+        self.assertEqual("waiting", self.status()["state"])
+        self.assertEqual(2, self.link.sendall.call_count)
+        self.link.close.assert_called_once()
+        self.assertFalse(self.native._decoder.buffer)
+
+    def test_failed_device_report_cannot_supply_lamp_values(self):
+        items = {"ErrorCode": 5, "Led": {"Fill": {"Front": 1, "Back": 0}}}
+        self.link.recv.return_value = encode_frame(3, 1002, 5, items) + encode_frame(1, 100, 100)
+        self.native.request(100, 100)
+        result = self.status()
+        self.assertEqual("invalid", result["state"])
+        self.assertIsNone(result["front"])
+        self.assertIsNone(result["rear"])
+
+    def test_timeout_preserves_unsolicited_report_without_retrying(self):
+        frame = encode_frame(42, 1002, 5, {"Led": {"Fill": {"Front": 0, "Back": 1}}})
+        self.link.recv.side_effect = [frame, TimeoutError()]
+        result = self.bundle.dispatch("device", {"action": "lights", "front": True, "rear": False})
+        self.assertEqual("unconfirmed", result["state"])
+        self.link.sendall.assert_called_once()
+        status = self.status()
+        self.assertEqual((False, True), (status["front"], status["rear"]))

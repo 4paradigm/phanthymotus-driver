@@ -672,11 +672,39 @@ class M20ChargePlugin:
         return {"state": "published", "topic": self.nodes.config["topics"]["charge"], "value": value}
 
 
+def _light_reply(reply: object) -> dict:
+    """Preserve the native envelope. Only explicit success acknowledges a command."""
+    if not isinstance(reply, dict):
+        return {"state": "invalid_reply"}
+    result = _state_json_value(reply)
+    if result.get("state") == "disabled":
+        return result
+    body = result.get("PatrolDevice")
+    if not isinstance(body, dict) or (body.get("Type"), body.get("Command")) != (1101, 2):
+        return {**result, "state": "invalid_reply"}
+    acknowledged = False
+    for section in (body.get("Items"), body, result):
+        if not isinstance(section, dict) or "ErrorCode" not in section:
+            continue
+        code = section["ErrorCode"]
+        if type(code) not in (int, str) or code == "":
+            return {**result, "state": "invalid_reply"}
+        if code not in (0, "0"):
+            return {**result, "state": "rejected", "vendor_error_code": code}
+        acknowledged = True
+    if not acknowledged:
+        return {**result, "state": "unconfirmed", "reason": "missing_result"}
+    return {**result, "state": "acknowledged"}
+
+
 class M20DevicePlugin:
     def __init__(self, nodes): self.nodes = nodes
     def get_tool(self):
         return tool("device", "actuator", "山猫 M20 灯光、使用模式和休眠管理", action_schema(
             {
+                "start": ([], "准备设备卡，不改变灯光"),
+                "info": ([], "查看设备卡状态"),
+                "stop": ([], "停用设备卡，保留当前灯光"),
                 "lights": (["front", "rear"], "设置前后照明灯，返回原生命令回执"),
                 "lights_status": ([], "读取机器人最新上报的前后灯状态"),
                 "mode": (["mode"], "切换常规、导航或辅助模式"),
@@ -686,7 +714,8 @@ class M20DevicePlugin:
                 "sleep_status": ([], "查询休眠状态"),
             },
             {
-                "front": {"type": "boolean"}, "rear": {"type": "boolean"},
+                "front": {"type": "boolean", "description": "前照明灯开关"},
+                "rear": {"type": "boolean", "description": "后照明灯开关"},
                 "mode": {"type": "string", "enum": ["normal", "navigation", "assist"]},
                 "enabled": {"type": "boolean"}, "minutes": {"type": "integer", "minimum": 5, "maximum": 30},
             },
@@ -710,36 +739,34 @@ class M20DevicePlugin:
         if items["Auto"]: items.update({"Sleep": False, "Time": int(args.get("minutes", 5))})
         return self.nodes.native.request(1101, 6, items)
 
-    def _set_lights(self, front, rear):
-        if type(front) is not bool or type(rear) is not bool:
+    def _set_lights(self, front: object, rear: object) -> dict:
+        if not isinstance(front, bool) or not isinstance(rear, bool):
             raise ValueError("front and rear must both be booleans")
-        confirmation = {"physical_state_confirmed": False}
+        items = {"Front": int(front), "Back": int(rear)}
         try:
-            reply = self.nodes.native.request(1101, 2, {"Front": int(front), "Back": int(rear)})
+            reply = self.nodes.native.request(1101, 2, items)
         except TimeoutError:
-            return {**confirmation, "state": "unconfirmed", "reason": "reply_timeout"}
+            result = {"state": "unconfirmed", "reason": "reply_timeout"}
         except OSError:
-            return {**confirmation, "state": "unconfirmed", "reason": "transport_error"}
+            result = {"state": "unconfirmed", "reason": "transport_error"}
         except ValueError:
-            return {**confirmation, "state": "invalid_reply"}
-        if isinstance(reply, dict) and reply.get("state") == "disabled":
-            return {**reply, **confirmation}
-        result = {**_state_json_value(reply), **confirmation} if isinstance(reply, dict) else confirmation
-        body = result.get("PatrolDevice")
-        if not isinstance(body, dict) or (body.get("Type"), body.get("Command")) != (1101, 2):
-            return {**result, "state": "invalid_reply"}
-        for section in (body, body.get("Items")):
-            if not isinstance(section, dict) or "ErrorCode" not in section:
-                continue
-            code = section["ErrorCode"]
-            if type(code) not in (int, str):
-                return {**result, "state": "invalid_reply"}
-            if code not in (0, "0"):
-                return {**result, "state": "rejected", "vendor_error_code": code}
-        return {**result, "state": "acknowledged"}
+            result = {"state": "invalid_reply"}
+        else:
+            result = _light_reply(reply)
+        return {
+            **result,
+            "requested_front": front,
+            "requested_rear": rear,
+            "physical_state_confirmed": False,
+        }
 
-    def _lights_status(self):
-        result = {"source": "basic_server:1002:5", "front": None, "rear": None, "sample_age_s": None}
+    def _lights_status(self) -> dict:
+        result = {
+            "source": "basic_server:1002:5",
+            "front": None,
+            "rear": None,
+            "sample_age_s": None,
+        }
         if not self.nodes.native.enabled:
             return {**result, "state": "disabled"}
         report, age = self.nodes.native.cached_report(1002, 5)
@@ -748,8 +775,15 @@ class M20DevicePlugin:
         result["sample_age_s"] = round(age, 3)
         if age >= STREAM_STALE_AFTER_S:
             return {**result, "state": "stale"}
-        items = report["PatrolDevice"].get("Items")
-        led = items.get("Led") if isinstance(items, dict) else None
+        body = report["PatrolDevice"]
+        items = body.get("Items")
+        if not isinstance(items, dict):
+            return {**result, "state": "invalid"}
+        for section in (items, body, report):
+            code = section.get("ErrorCode", 0)
+            if type(code) not in (int, str) or code not in (0, "0"):
+                return {**result, "state": "invalid"}
+        led = items.get("Led")
         fill = led.get("Fill") if isinstance(led, dict) else None
         front = fill.get("Front") if isinstance(fill, dict) else None
         rear = fill.get("Back") if isinstance(fill, dict) else None

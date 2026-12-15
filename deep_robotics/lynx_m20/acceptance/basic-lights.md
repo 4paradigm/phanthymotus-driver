@@ -9,3 +9,9 @@ The vendor specifies the command and readback fields in the [Lynx M20 Software D
 1. Deploy this build with basic_server enabled. Add the `device` card and call `lights_status` before sending any control command.
 2. With the robot stationary and approved for the test, set front-only, rear-only, then both off through `lights`. After each action, compare the observed lamps and a fresh `lights_status` response. Record the command reply separately.
 3. Replay a heartbeat reply and a status report in one TCP read. Pause telemetry for three seconds and verify that the status becomes stale. Confirm that card start and stop send no lamp command.
+
+## Interpreting the result
+
+Send `{"action":"lights","front":true,"rear":false}` to `device`. Both switches are required. The `requested_front` and `requested_rear` fields echo the request. Only an explicit zero `ErrorCode` acknowledges it. A missing result or timeout is unconfirmed and never triggers an automatic retry.
+
+Read `{"action":"lights_status"}` separately. A cached sample can predate the command. Wait for a new report and compare both lamps with the robot. A failed report returns `invalid`. A disconnected session drops the cached sample and the next session starts in `waiting`.
