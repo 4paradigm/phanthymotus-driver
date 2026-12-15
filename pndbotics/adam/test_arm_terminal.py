@@ -572,8 +572,40 @@ class TerminalTests(unittest.TestCase):
         self.assertEqual(s["joints"]["left_elbow"]["tolerance_deg"], 1.5)
         self.assertFalse(self.hold_plan()["success"])
         self.reader.q[20] = math.radians(.14)
-        until(lambda: self.phase() == "DIRECTION_ERROR")
+        until(lambda: self.status()["joints"]["left_elbow"]["measured_deg"] == .14)
+        until(lambda: self.phase() == "NO_PROGRESS")
         self.assertFalse(self.status()["ready_for_next"])
+
+    def test_shoulder_roll_drift_does_not_veto_logged_arm_step(self):
+        # Recorded endpoints. Intermediate feedback and the next step are synthetic.
+        initial = [-5.582, -.011, .090, -16.185, -.230, -.003, -.142]
+        target = [-10.16434, .12017, .00852, -10.04538, -.07051, -.21486, -.11372]
+        final = [-10.112, -.505, .090, -10.511, -.230, .002, -.146]
+        following = [-8.74540, .41636, -.10239, -11.41341, .18985, -.53119, -.05729]
+        left = cli.NAMES[:7]
+        self.reader.q[17:24] = map(math.radians, initial)
+        until(lambda: self.status()["joints"]["left_elbow"]["measured_deg"] == initial[3])
+        write = self.writer.Write
+
+        def simulate(cmd):
+            result = write(cmd)
+            if self.arm._segment_id == 1:
+                u = (math.degrees(cmd.motor_cmd[20].q) - initial[3]) / (target[3] - initial[3])
+                self.reader.q[17:24] = [math.radians(x + (y-x)*u) for x, y in zip(initial, final)]
+            return result
+
+        with patch.object(self.writer, "Write", simulate):
+            self.assertTrue(self.commit(self.plan(**dict(zip(left, target))))["success"])
+            until(lambda: self.status()["ready_for_next"], 3.)
+            s = self.status()
+            self.assertEqual(s["motion_phase"], "AT_TARGET")
+            self.assertEqual(s["joints"]["left_shoulder_roll"]["measured_deg"], -.505)
+            self.assertEqual(s["joints"]["left_shoulder_roll"]["response"], "unconfirmed")
+            p = self.plan(**dict(zip(left, following)))
+            self.assertFalse(p["initial_takeover"])
+            self.assertTrue(self.commit(p)["write_confirmed"])
+            until(lambda: self.status()["settled"])
+            self.assertEqual(self.status()["segment_id"], 2)
 
     def test_no_response_can_not_borrow_a_retained_axis(self):
         self.arm._PLATEAU_S = .13

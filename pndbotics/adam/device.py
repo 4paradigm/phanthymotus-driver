@@ -1887,16 +1887,12 @@ class ArmControlPlugin:
             toward = (self._current_q[i] - origin) * math.copysign(1., expected)
             if toward + self._ANGLE_EPS >= self._MIN_RESPONSE:
                 yield i, "moved"
-            elif toward <= -self._MIN_RESPONSE and change * expected > 0:
-                yield i, "reverse"
             else:
                 yield i, "unconfirmed"
 
     def _progress_error(self):
         moved = unconfirmed = False
         for _, response in self._responses():
-            if response == "reverse":
-                return "DIRECTION_ERROR"
             if response == "moved":
                 moved = True
             else:

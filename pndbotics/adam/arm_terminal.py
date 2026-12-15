@@ -12,7 +12,6 @@ AXES = ("shoulder_pitch", "shoulder_roll", "shoulder_yaw", "elbow",
         "wrist_yaw", "wrist_pitch", "wrist_roll")
 NAMES = [side + "_" + axis for side in ("left", "right") for axis in AXES]
 MISSED = {
-    "DIRECTION_ERROR": "检测到反向偏移，停止追加目标并核实现场。",
     "STABLE_OFFSET": "反馈稳定但未到位。排除接触、卡阻和反馈异常后才能预览 hold。",
     "NO_PROGRESS": "目标关节响应不足。请检查执行器、反馈及是否受阻，禁止追加动作。",
     "OFFSET_BLOCKED": "偏差过大、方向异常或多个关节未到位。请停止测试。",
