@@ -8,6 +8,15 @@ import sys
 import time
 from pathlib import Path
 
+# The subprocess starts a fresh interpreter without the driver's log wrappers.
+if __name__ == "__main__":
+    try:
+        from common import logsafe
+    except ImportError as exc:  # Standalone runs outside the driver image.
+        sys.stderr.write(f"[camera_pointcloud] logsafe unavailable ({exc})\n")
+    else:
+        logsafe.install()
+
 import numpy as np
 import yaml
 

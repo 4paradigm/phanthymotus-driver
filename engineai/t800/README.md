@@ -259,6 +259,7 @@ REGISTRY= REGISTRY_USER= REGISTRY_PASSWORD= IMAGE_NAMESPACE= \
 T800_IMAGE=local/phanthy-motus/drivers/engineai/t800:<TAG>
 docker run --rm --network host --privileged \
   --add-host "${T800_AGENT_CORE_HOSTNAME:-phanthy-motus}:${T800_AGENT_CORE_ADDRESS:-127.0.0.1}" \
+  -v "${T800_ODIN_CALIB_FILE:-/home/ubuntu/odin-depth-ws/calib.yaml}:/etc/odin2/calib.yaml:ro" \
   -v /dev:/dev \
   -v /opt/phanthy-motus/data:/opt/phanthy-motus/data \
   -v ${T800_NATIVE_SDK_DIR:-/opt/engineai/native_sdk}:/opt/engineai/native_sdk \
