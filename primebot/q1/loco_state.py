@@ -33,6 +33,30 @@ def source_state(sample, now_ms):
     return "live" if is_fresh(sample, now_ms, MAX_AGE_MS) else "stale"
 
 
+def motion_events(previous, current):
+    """Describe meaningful Q1 motion-state transitions as compact JSON events."""
+    if previous is None:
+        return []
+    transitions = []
+    for field, rising, falling in (
+        ("is_moving", "motion_start", "motion_stop"),
+        ("is_fallen", "fall_detected", "fall_cleared"),
+        ("is_lifted", "lift_detected", "lift_cleared"),
+    ):
+        if previous.get(field) != current.get(field):
+            transitions.append(rising if current.get(field) else falling)
+    if previous.get("mode") and current.get("mode") and previous["mode"] != current["mode"]:
+        transitions.append("mode_change")
+    if current.get("task_id") and previous.get("task_id") != current["task_id"]:
+        transitions.append("task_start")
+    snapshot_fields = ("mode", "is_moving", "is_fallen", "is_lifted", "task_id")
+    previous_state = {key: previous.get(key) for key in snapshot_fields}
+    current_state = {key: current.get(key) for key in snapshot_fields}
+    return [{"type": event_type, "timestamp": current["stamp_ms"] / 1000,
+             "source": "/aima/mc/common/state", "previous": previous_state,
+             "current": current_state} for event_type in transitions]
+
+
 class LocoStateReader:
     def __init__(self, node, output, observe_pose=None):
         from nav_msgs.msg import Odometry
@@ -76,6 +100,7 @@ class LocoStateReader:
             "is_moving": msg.is_moving,
             "is_fallen": msg.is_fallen,
             "is_lifted": msg.lift_state.is_lifted,
+            "task_id": msg.task_info.task_id,
         }
 
     def odom_sample(self):
@@ -116,18 +141,31 @@ class LocoStateCard:
             {"topic": f"/{namespace}/loco/state", "format": "data/json"},
             {"topic": f"/{namespace}/state/odom", "format": "state/odom"},
         ]
+        self.event_output = [{"topic": f"/{namespace}/safety/motion_events", "format": "data/json"}]
         self.node = Node("primebot_q1_loco_state", context=ros.ctx_core)
         self.display_publisher = self.node.create_publisher(String, self.output[0]["topic"], 1)
         self.odom_publisher = self.node.create_publisher(String, self.output[1]["topic"], 1)
+        self.event_publisher = self.node.create_publisher(String, self.event_output[0]["topic"], 10)
         ros.executor_core.add_node(self.node)
         self.samples = multiprocessing.get_context("spawn").Queue(maxsize=4)
         self.lock = Lock()
         self.latest_odom = None
         self.latest_motion = None
+        self.previous_event_motion = None
         self.display_states = ("waiting", "waiting")
         self.active = True
+        self.events_active = True
         self.timer = None
         self.closed = False
+
+    def get_tools(self):
+        actions = {"info": ([], "Get the card state and output topic"),
+                   "start": ([], "Resume event publishing"),
+                   "stop": ([], "Pause event publishing")}
+        event_tool = tool("motion_events", "sensor",
+                          "Q1 native motion and safety transitions — movement start/stop, fall/lift changes, mode changes, and task starts",
+                          action_schema(actions, {}), topic_out=self.event_output)
+        return [self.get_tool(), event_tool]
 
     def get_tool(self):
         return tool(self.PREFIX, "sensor", "Live Q1 walking state, base pose, and body-frame velocity",
@@ -154,6 +192,7 @@ class LocoStateCard:
             if self.closed:
                 return
             odom_updated = motion_updated = False
+            events = []
             try:
                 while True:
                     odom, motion = self.samples.get_nowait()
@@ -161,6 +200,8 @@ class LocoStateCard:
                         self.latest_odom = odom
                         odom_updated = True
                     if motion is not None:
+                        events.extend(motion_events(self.previous_event_motion, motion))
+                        self.previous_event_motion = motion
                         self.latest_motion = motion
                         motion_updated = True
             except Empty:
@@ -168,14 +209,17 @@ class LocoStateCard:
             states = self.source_states()
             display_updated = odom_updated or motion_updated or states != self.display_states
             self.display_states = states
-            if not self.active:
-                return
-            if odom_updated and states[0] == "live":
-                data = json.dumps(self.latest_odom, allow_nan=False)
-                self.odom_publisher.publish(self.message_type(data=data))
-            if display_updated:
-                data = json.dumps(self.display_data(states), allow_nan=False)
-                self.display_publisher.publish(self.message_type(data=data))
+            if self.active:
+                if odom_updated and states[0] == "live":
+                    data = json.dumps(self.latest_odom, allow_nan=False)
+                    self.odom_publisher.publish(self.message_type(data=data))
+                if display_updated:
+                    data = json.dumps(self.display_data(states), allow_nan=False)
+                    self.display_publisher.publish(self.message_type(data=data))
+            if self.events_active:
+                for event in events:
+                    self.event_publisher.publish(
+                        self.message_type(data=json.dumps(event, allow_nan=False)))
 
     def source_states(self):
         now_ms = wall_time_ms()
@@ -195,6 +239,16 @@ class LocoStateCard:
 
     def dispatch(self, action, args):
         with self.lock:
+            if args.get("_tool_name") == "motion_events":
+                if action == "start":
+                    self.events_active = True
+                elif action == "stop":
+                    self.events_active = False
+                elif action != "info":
+                    return None
+                state = self.source_states()[1]
+                return {"state": "running" if self.events_active else "idle",
+                        "source_state": state, "topic_out": self.event_output}
             if action == "start":
                 self.active = True
             elif action == "stop":

@@ -10,7 +10,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from common.odom import parse_interface
 from common.vendor_runtime import DriverBundle, DualDomainROS2
-from loco_state import MAX_AGE_MS, LocoStateReader
+from loco_state import MAX_AGE_MS, LocoStateReader, motion_events
 
 
 def native_odom():
@@ -33,6 +33,23 @@ def native_odom():
     msg.twist.twist.angular.y = 0.3
     msg.twist.twist.angular.z = -0.4
     return msg
+
+
+class MotionEventsTest(unittest.TestCase):
+    def test_reports_only_state_transitions_after_initial_sample(self):
+        previous = {"stamp_ms": 9_000, "mode": "BIPED_WALK_RUN", "is_moving": False,
+                    "is_fallen": False, "is_lifted": False, "task_id": 0}
+        current = {"stamp_ms": 10_000, "mode": "BIPED_RUN", "is_moving": True,
+                   "is_fallen": True, "is_lifted": True, "task_id": 42}
+
+        self.assertEqual(motion_events(None, current), [])
+        events = motion_events(previous, current)
+        self.assertEqual([event["type"] for event in events],
+                         ["motion_start", "fall_detected", "lift_detected", "mode_change", "task_start"])
+        self.assertEqual(events[0]["timestamp"], 10.0)
+        self.assertEqual(events[0]["source"], "/aima/mc/common/state")
+        self.assertEqual(events[0]["previous"]["is_moving"], False)
+        self.assertEqual(events[0]["current"]["is_moving"], True)
 
 
 class LocoStateTest(unittest.TestCase):
@@ -95,8 +112,11 @@ class LocoStateTest(unittest.TestCase):
         battery = next(card for card in plugins if card.PREFIX == "battery")
         bundle = DriverBundle(plugins)
         tools = {entry["name"]: entry for entry in bundle.get_all_tools()}
-        self.assertTrue({"battery", "loco_state", "mic", "preset_postures"} <= tools.keys())
+        self.assertTrue({"battery", "loco_state", "motion_events", "mic", "preset_postures"} <= tools.keys())
         self.assertEqual(tools["loco_state"]["type"], "sensor")
+        self.assertEqual(tools["motion_events"]["type"], "sensor")
+        self.assertEqual(tools["motion_events"]["topic_out"],
+                         [{"topic": "/test_q1/safety/motion_events", "format": "data/json"}])
         ports = tools["loco_state"]["topic_out"]
         self.assertEqual(ports, [{"topic": "/test_q1/loco/state", "format": "data/json"},
                                  {"topic": "/test_q1/state/odom", "format": "state/odom"}])
@@ -104,6 +124,9 @@ class LocoStateTest(unittest.TestCase):
         for port, received in zip(ports, frames):
             canvas.create_subscription(String, port["topic"],
                                        lambda msg, received=received: received.append(json.loads(msg.data)), 5)
+        event_frames = []
+        canvas.create_subscription(String, "/test_q1/safety/motion_events",
+                                   lambda msg: event_frames.append(json.loads(msg.data)), 10)
         battery_frames = []
         canvas.create_subscription(String, "/test_q1/battery",
                                    lambda msg: battery_frames.append(json.loads(msg.data)["battery"]), 5)
@@ -134,6 +157,10 @@ class LocoStateTest(unittest.TestCase):
             self.assertEqual(info["source_state"], "waiting")
             self.assertEqual(info["motion_source_state"], "waiting")
             self.assertIsNone(info["data"])
+            event_info = bundle.dispatch("motion_events", {"action": "info"})
+            self.assertEqual(event_info["state"], "running")
+            self.assertEqual(event_info["source_state"], "waiting")
+            self.assertEqual(event_info["topic_out"], tools["motion_events"]["topic_out"])
             interface = parse_interface(info["odom_interface"])
             self.assertEqual((interface.frame, interface.pose_drift, interface.rate_hz),
                              ("body", "unbounded", 10))
@@ -153,6 +180,19 @@ class LocoStateTest(unittest.TestCase):
             self.assertTrue(display["motion"]["is_moving"])
             self.assertFalse(display["motion"]["is_fallen"])
             self.assertFalse(display["motion"]["is_lifted"])
+            motion.is_fallen = True
+            motion.is_lifted = True
+            motion.is_moving = False
+            def motion_transitions_received():
+                types = {event["type"] for event in event_frames}
+                return {"fall_detected", "lift_detected", "motion_stop"} <= types
+
+            self.assertTrue(send_until(motion_transitions_received, 5))
+            self.assertTrue(any(event["type"] == "lift_detected" for event in event_frames))
+            self.assertTrue(any(event["type"] == "motion_stop" for event in event_frames))
+            fall_event = next(event for event in event_frames if event["type"] == "fall_detected")
+            self.assertEqual(fall_event["source"], "/aima/mc/common/state")
+            self.assertTrue(fall_event["current"]["is_fallen"])
             self.assertNotIn("motion", odom)
             self.assertNotIn("rpy_deg", odom)
 
@@ -162,6 +202,9 @@ class LocoStateTest(unittest.TestCase):
             self.assertIsNone(frames[0][-1]["motion"])
 
             self.assertEqual(call("stop")["state"], "idle")
+            motion.is_fallen = False
+            self.assertTrue(send_until(lambda: any(event["type"] == "fall_cleared" for event in event_frames),
+                                       5, send_odom=False))
             time.sleep(0.2)
             counts = tuple(map(len, frames))
             paused_ms = time.time_ns() // 1_000_000

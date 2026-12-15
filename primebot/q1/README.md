@@ -81,6 +81,12 @@ The display stream is `/primebot_q1/loco/state` (`data/json`). The standard
 freshness and the card publishes at up to 10 Hz. Replace any saved `odom` card
 with `loco_state` and reconnect its display stream.
 
+The **motion_events** sensor publishes change events from the same native state feed to
+`/primebot_q1/safety/motion_events` (`data/json`): motion start/stop, detected or cleared
+fall/lift state, mode changes, and new task IDs. It emits only transitions after the first
+sample, so startup state is not reported as a new event. `start` and `stop` control this
+stream independently of `loco_state`.
+
 ## Factory motions with `preset_postures`
 
 In Core, add **Actuator → preset_postures** and select an action from the dropdown.
