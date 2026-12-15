@@ -241,4 +241,12 @@ def build_plugins(config, namespace, ros2):
         from agilex.piper.three_view_card import ThreeViewLive
 
         plugins.append(ThreeViewLive(namespace, ros2, three_view))
+    servo_config = config.get('servo', {})
+    if not isinstance(servo_config, dict) or type(servo_config.get('enabled', False)) is not bool:
+        raise ValueError('servo.enabled must be a boolean.')
+    if servo_config.get('enabled', False):
+        from agilex.piper.servo import PiperServo
+
+        runtime.servo = PiperServo(runtime)
+        plugins.append(runtime.servo)
     return plugins

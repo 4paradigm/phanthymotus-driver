@@ -42,6 +42,34 @@ limit. Reset is a trajectory, not firmware reset, zero calibration or error
 clearing; its target and source appear in Get status. Physical return paths and
 stopping latency require separate supervised acceptance.
 
+## Single-arm joint servo
+
+Set `servo.enabled: true` in the driver configuration to expose `piper_servo`.
+The card takes six absolute joint positions in radians, ordered `joint1` through
+`joint6`, on a `control/joint` ROS 2 topic in the Core domain. The wire format
+is [motus.control/1](../../README_dev.md#continuous-control-motuscontrol1).
+Use `info` for the connected arm's SDK/deployment limit intersection and session
+status. Gripper commands are rejected.
+
+`start` binds the topic. To accept targets the arm must already be in CAN
+control, with all six motors enabled, healthy fresh feedback and a stationary
+controller report. The existing motion permission must be on. Use `arm` with
+`workspace_clear` and `take_control` confirmed once the source is ready. While
+armed the servo holds the same operation reservation used by Arm control.
+
+The worker uses the SDK joint position path at 1% speed, up to 20 targets per
+second. It starts its step limit from measured angles, limits each target change
+to 0.1° per axis and aborts if a target is more than 0.5° from measured feedback.
+The first valid frame must arrive within one second. An expired command lease,
+stream loss, interruption or device fault ends the session. `disarm` ends the
+session and keeps the topic bound. `stop` also removes the subscription.
+
+After any command write is attempted, the driver tries to send a fresh measured
+joint hold on exit. A submitted hold is not a measured standstill. If it cannot
+be submitted, `info` reports `stop_unconfirmed`. The card requires explicit
+arming for each session. These rates and stopping behavior still need supervised
+validation on the installed firmware and CAN setup.
+
 ## Three-view live video on ALOHA
 
 Set `enabled` to `true` under `three_view` in the PiPER driver configuration
