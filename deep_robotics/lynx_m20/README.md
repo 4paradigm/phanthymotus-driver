@@ -38,15 +38,59 @@ Dockerfile 会在解压和编译前再次校验 SHA256。归档内保留上游 `
 
 供应商文档未提供舞蹈、自定义特技或关节位置控制接口，本 Driver 不虚构这些能力。
 
+## 标准部署与共享运行时
+
+- 使用公司 Dashboard / PR 镜像部署流程；镜像内的 `/deploy/service.yml` 是正式部署契约。使用 host 网络、只读 fleet DDS profile、固定 Driver ID 与有界日志。
+- 本体 ROS Domain 0 由内核到 basic_server 的路由选择机器人侧 IPv4 地址（已知 10.21.31.0/24 或 10.21.33.0/24），不允许回退到全网卡。独立 spawn 进程负责 Core Domain 42，仅绑定 127.0.0.1；父进程不创建 Core DDS context。缺失/非法 profile 或路由时启动失败，避免不隔离的 DDS。共享进程异常退出时 Driver 进入原有停止/容器重启流程。
+- 现场 M20 Pro 在公司 Compose 项目的持久部署环境中明确设置 `M20_MODEL_VARIANT=pro`，启动时环境变量优先于镜像配置；未设置时保持 standard 兼容。禁止用 Standard 镜像默认值替代现场 Pro 确认。不要直接修改运行容器的配置。Core 侧部署配置应核对实际生效值。
+- 各 Card 在组装阶段通过共享 `nodes.core.create_publisher` 注册 Topic，Bridge 启动前完成注册。连续数据采用有界最新值队列，运动事件保留已入队顺序，队满拒绝新事件并记录丢弃；不是可靠持久化事件总线。后续音频输入/控制订阅需独立验证其队列和生命周期，不能直接假定与输出等价。
+- 保留原有 Card、Topic 格式、原厂协议与控制路径。选配气体/云台授权及 Secret 由对应适配层声明，不纳入通用 Runtime。
+- Card 生命周期与业务动作分离：`info`/`start`/`stop` 分别按公司契约返回 `ready`、`ready`（流式可为 `running`）、`idle`；不得把通用启停映射为充电、导航或休眠命令。实际充电使用 `start_charging`/`stop_charging`（原 `start`/`stop` 名称保留给生命周期），实际运动停止使用 `stopmotion`，运动 Card 的生命周期停止仍执行安全停止。共享状态/运动事件发布器由 bundle 管理，Canvas 停止不会关闭其他 Card 的共享资源；该响应不证明硬件已停止发布。独立采样、录音或控制资源必须按各自 Card 契约验证停止及释放。
+- 新增或迁移 Card 必须通过生命周期/业务命令分离、共享资源所有权、显式业务动作与错误参数回归测试。注册和生命周期通过不代表真实硬件功能验收通过。
+- 回滚：使用公司部署入口恢复之前核验的镜像与持久配置；同一设备只运行一个完整 Driver。公共契约检查：`python scripts/check_service_yml.py deep_robotics/lynx_m20`，回归：`python -m unittest discover -s tests -p 'test_lynx_m20*.py'`。
+
 ## 验证状态
 
-机器人目前还没到位。协议编解码、能力契约、配置和 Python 语法已在开发机验证；Fast DDS 发现、真实状态机、速度方向、选配件存在性、充电及 Pro 导航仍需真机验真。首次联调前请确认系统版本为 V1.1.8、外接主机接入 `10.21.31.x` 或 `10.21.33.x` 网段，并确保没有与 `planner` 或 `charge_manager` 并发发布 `/NAV_CMD`。
+协议编解码、能力契约、配置和 Python 语法可在开发机验证；本次公共运行时的精确镜像尚待正式真机回归，Fast DDS 发现、真实状态机、速度方向、选配件存在性、充电及 Pro 导航仍需真机验真。首次联调前请确认系统版本为 V1.1.8、外接主机接入 `10.21.31.x` 或 `10.21.33.x` 网段，并确保没有与 `planner` 或 `charge_manager` 并发发布 `/NAV_CMD`。
+
+## Battery
+
+The read-only `battery` sensor uses `/BATTERY_DATA` (`drdds/msg/BatteryData`)
+in the robot domain and publishes JSON on `/{namespace}/state/battery` in the
+Core domain. Use `query` for the latest sample and `info` for source and stream
+status. Canvas `start` and `stop` control publication. Set
+`battery.enabled: false` to omit the card.
+
+The card reports SOC and confirmed units per slot (V, A, Ah). Empty slots
+report null SOC. The source timestamp is populated when the vendor sets it.
+Receipt time and freshness use the local wall and monotonic clocks,
+respectively. After three seconds without a frame, the card reports stale
+and clears measurements until a new frame arrives. The stream follows
+the BMS cadence (about 1 Hz). Aggregate SOC and temperature unit are unknown.
+The monitor and topic contract are based on PR #799.
+
+## host_health
+
+`host_health` is enabled by default, including with older configurations. Set
+`host_health.enabled: false` to disable it. Use `query` for raw CPU, memory, root
+filesystem, thermal zones and fan PWM visible to the Driver. `start` publishes
+flat `data/json` samples at 1 Hz by default, `info` provides raw detail, and
+`stop` ends sampling. CPU usage needs two counter samples. Memory and disk
+capacities in the stream use GiB, and thermal zones report °C. Missing values
+are null. `pwm_raw` is the read-only 0–255 value from the single verified
+`pwmfan` device. Fan RPM and remote AOS/NOS metrics are unavailable.
 
 ## network_status
 
-Read network links, counters and default IPv4 routes in the driver network namespace. Enabled by default; `network_status.enabled: false` explicitly disables registration. `start` starts periodic sampling (default `frequency_hz: 1`), publishing `data/json` to `/{namespace}/lynx_m20/network_status`; `stop` ends the stream, `info` returns its latest sample/status, and `query` reads independently. Per-interface `rx_rate_bps` and `tx_rate_bps` are bits per second computed from counter differences and monotonic elapsed time (`sample_interval_s`); first samples, missing counters, interface changes, link-down intervals and counter resets yield null rates. The optional ICMP default-gateway probe is disabled by default and runs only on demand, never in the periodic stream. Cellular authentication and signal metrics remain unknown; missing ping, probe failure or timeout leaves reachability and RTT null. No new package dependency.
+`network_status` is enabled by default. Set `network_status.enabled: false`
+to omit it. It uses the same sampling lifecycle as `host_health`.
+`query` and `info` preserve all observed links, counters and IPv4 default
+routes. The flat Canvas stream shows the lowest-metric default route or an
+active fallback interface, decimal Mbps and traffic totals. The first sample
+and any invalid counter or link transition produce null rates. Set
+`probe_default_gateway: true` to allow the optional on-demand ICMP probe.
+Cellular registration, signal metrics and internet reachability are unknown.
 
-Dockerfile copies only the two required Python sources and suppresses ROS colour escapes for log safety, with no new package dependency. The driver.yaml entry advertises the default-enabled sensor without adding an extra metadata file.
-
-For M20 Pro deployment set `M20_MODEL_VARIANT=pro`; the deployment environment takes precedence over packaged YAML. The shared Standard/Pro capability boundary is retained. Official image and Card-specific hardware/Canvas acceptance are pending for this PR.
-The live DDS stream intentionally uses a compact flat view for the existing Canvas renderer: `interface`, `selection`, `link`, `rx_mbps`, `tx_mbps`, `rx_total`, `tx_total`, `gateway`, `route_metric`, `gateway_reachable`, `gateway_rtt_ms`, and `sample_interval_s`. The first (lowest-metric) default route determines the interface; without a default route, an up interface is selected as a fallback. This is not an internet-connectivity test. Rates use decimal Mbps, traffic totals use decimal B/KB/MB/GB/TB; null remains distinct from zero. Error samples clear display fields. MCP `query` and `info` preserve the original full-precision raw schema, including every interface, route, cellular status and counter. The stream retains its topic, data/json format and lifecycle but changes its payload from nested raw diagnostics to flat display fields. Consumers needing full diagnostics should use MCP. No Core/front-end changes.
+Network query reports each interface primary IPv4 address and kernel IPv6 addresses.
+The flat stream includes the selected interface addresses; unavailable lookups
+remain null. These are Driver-namespace addresses, not internet reachability.

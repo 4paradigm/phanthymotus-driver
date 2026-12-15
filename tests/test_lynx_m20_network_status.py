@@ -80,6 +80,7 @@ class CardTest(unittest.TestCase):
             self.assertEqual("running", card.dispatch("start", {})["state"])
             self.assertEqual("running", card.dispatch("start", {})["state"])
             self.assertTrue(published.wait(2))
+            self.assertIsNone(samples[0]["rx_mbps"])
             self.assertEqual(0, samples[-1]["rx_mbps"])
             self.assertEqual("eth0", samples[-1]["interface"])
             self.assertNotIn("interfaces", samples[-1])
@@ -97,6 +98,11 @@ class CardTest(unittest.TestCase):
             self.assertEqual("ready", result["state"])
             self.assertIsNone(result["interfaces"]["eth0"]["rx_rate_bps"])
             self.assertEqual(0.5, result["gateway_rtt_ms"])
+            ping.assert_called_once()
+            self.assertEqual("running", card.dispatch("start", {})["state"])
+            self.assertTrue(published.wait(2))
+            self.assertIsNone(samples[count]["rx_mbps"])
+            self.assertEqual("idle", card.dispatch("stop", {})["state"])
             ping.assert_called_once()
 
     def test_conversion(self):test_conversion()
@@ -162,7 +168,7 @@ class CardTest(unittest.TestCase):
             pro = config.get("model_variant") == "pro"
             streams = {"odometry": {"robot_topic": "/ODOM", "topic": "/test/odometry",
                                     "format": "data/odometry"}} if pro else {}
-            return N(is_pro=pro, streams=streams, rtsp_streams={}, motion_event_topic="/test/motion_events")
+            return N(is_pro=pro, streams=streams, rtsp_streams={}, motion_event_topic="/test/motion_events", core_bridge=None)
 
         with patch.dict(os.environ, {"CONFIG_PATH": str(DRIVER / "config.yaml")}):
             shipped = load_config(str(DRIVER / "main.py"))
@@ -181,9 +187,9 @@ class CardTest(unittest.TestCase):
                             config.pop("network_status", None)
                         elif mode == "disabled":
                             config["network_status"] = {"enabled": False}
-                        bundle = DriverBundle(device.build_plugins(config, "test", None))
+                        bundle = DriverBundle(device.build_plugins({**config, "battery": {"enabled": False}}, "test", None))
                         names = {tool["name"] for tool in bundle.get_all_tools()}
-                        self.assertEqual(expected, config["model_variant"])
+                        self.assertEqual(yaml_variant, config["model_variant"])
                         self.assertEqual(expected == "pro", "odometry" in names)
                         self.assertEqual(expected == "pro", "navigation" in names)
                         self.assertEqual(mode != "disabled", "network_status" in names)
@@ -248,3 +254,42 @@ class DisplayContractTest(unittest.TestCase):
         down = display_sample({**sample, "interfaces": {"eth0": {"operstate": "down", "carrier": 0}},
                                "default_ipv4_routes": [{"interface": "eth0"}]})
         self.assertEqual("disconnected", down["link"])
+
+class AddressTests(unittest.TestCase):
+    def test_primary_ipv4_is_read_only_and_unavailable_stays_null(self):
+        import socket
+        import sys
+        from types import SimpleNamespace
+        from network_status import ipv4_address
+        response = bytes(20) + socket.inet_aton("10.21.31.104") + bytes(232)
+        ioctl = Mock(return_value=response)
+        sock = Mock()
+        sock.__enter__ = Mock(return_value=sock)
+        sock.__exit__ = Mock(return_value=False)
+        with patch.dict(sys.modules, {"fcntl": SimpleNamespace(ioctl=ioctl)}), patch(
+                "network_status.socket.socket", return_value=sock):
+            self.assertEqual("10.21.31.104", ipv4_address("eth0"))
+            self.assertEqual(0x8915, ioctl.call_args.args[1])
+            sock.connect.assert_not_called()
+            sock.send.assert_not_called()
+            ioctl.side_effect = OSError("interface removed")
+            self.assertIsNone(ipv4_address("eth0"))
+
+    def test_ipv6_addresses_and_unknown_fields_have_clear_display(self):
+        from network_status import ipv6_addresses, display_sample
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "if_inet6"
+            self.assertIsNone(ipv6_addresses("eth0", path))
+            path.write_text("fe800000000000000000000000000001 02 40 20 80 eth0\n"
+                            "20010db8000000000000000000000001 03 40 00 80 other\n"
+                            "invalid 02 40 20 80 eth0\n")
+            self.assertEqual(["fe80::1/64"], ipv6_addresses("eth0", path))
+            sample = display_sample({"state": "ready", "available": True,
+                "interfaces": {"eth0": {"operstate": "up", "carrier": 1,
+                    "ipv4_address": "10.21.31.104", "ipv6_addresses": ["fe80::1/64"]}},
+                "default_ipv4_routes": [{"interface": "eth0"}]})
+            self.assertEqual("10.21.31.104", sample["ipv4_address"])
+            self.assertEqual("fe80::1/64", sample["ipv6_addresses"])
+            failed = display_sample({"state": "error", "available": False})
+            self.assertIsNone(failed["ipv4_address"])
+            self.assertIsNone(failed["ipv6_addresses"])

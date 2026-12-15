@@ -38,12 +38,13 @@ agibot-a3:
     # Robot-domain (232) driver and relay share these servers.
     # Domain-42 bridge workers clear the variable before ROS initialization.
     - ROS_DISCOVERY_SERVER=10.42.10.10:11811;10.42.10.12:11811
-    # Subscribe all configured camera inputs at startup. The relay still bounds
-    # memory/CPU with resize, JPEG quality and newest-frame replacement; relying
-    # on canvas start/stop made the stream disappear when lifecycle callbacks
-    # were not delivered by the frontend.
+    # Offer all ten camera streams, start with none active. ext_camera writes
+    # the control file on card start/stop (raw subscriptions are created on
+    # start and destroyed on stop) and, on driver start, re-activates the
+    # cards that were running, so a restart does not need the canvas to
+    # re-send start.
     - A3_RELAY_STREAMS=head_left_fisheye,head_right_fisheye,head_rear_fisheye,head_stereo_left_fisheye,head_stereo_right_fisheye,armpit_right_fisheye,chest_front_d457_rgb,chest_front_d457_depth,waist_front_d415_rgb,waist_front_d415_depth
-    - A3_RELAY_ACTIVE_STREAMS=head_left_fisheye,head_right_fisheye,head_rear_fisheye,head_stereo_left_fisheye,head_stereo_right_fisheye,armpit_right_fisheye,chest_front_d457_rgb,chest_front_d457_depth,waist_front_d415_rgb,waist_front_d415_depth
+    - A3_RELAY_ACTIVE_STREAMS=
     - A3_RELAY_CONTROL_FILE=/opt/phanthy-motus/data/a3-relay/active_streams
     - PYTHONUNBUFFERED=1
   logging:

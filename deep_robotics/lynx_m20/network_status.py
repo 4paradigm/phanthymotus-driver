@@ -1,5 +1,5 @@
 """Read network state for the driver network namespace, not assumed cellular state."""
-import ipaddress,struct,subprocess,time
+import ipaddress,socket,struct,subprocess,time
 from pathlib import Path
 from optional_query import QueryCard
 
@@ -11,12 +11,46 @@ def number(path):
     try:return int(v)
     except (TypeError,ValueError):return None
 
+def ipv4_address(name):
+    """Read the kernel's primary IPv4 address; send no packet or configuration."""
+    try:
+        import fcntl
+        encoded = name.encode("utf-8")
+        if not encoded or len(encoded) > 15:
+            return None
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            result = fcntl.ioctl(sock.fileno(), 0x8915, struct.pack("256s", encoded))
+        return socket.inet_ntoa(result[20:24])
+    except (ImportError, OSError, ValueError, TypeError):
+        return None
+
+
+def ipv6_addresses(name, path=Path("/proc/net/if_inet6")):
+    raw = text(path)
+    if raw is None:
+        return None
+    addresses = set()
+    for row in raw.splitlines():
+        fields = row.split()
+        if len(fields) != 6 or fields[-1] != name or len(fields[0]) != 32:
+            continue
+        try:
+            prefix = int(fields[2], 16)
+            if not 0 <= prefix <= 128:
+                continue
+            addresses.add(f"{ipaddress.IPv6Address(int(fields[0], 16))}/{prefix}")
+        except ValueError:
+            continue
+    return sorted(addresses)
+
+
 def snapshot(sysfs=Path("/sys/class/net"),route=Path("/proc/net/route")):
     interfaces={}
     for p in sorted(sysfs.iterdir()):
         if p.name=="lo":continue
         interfaces[p.name]={"operstate":text(p/"operstate"),"carrier":number(p/"carrier"),"mtu":number(p/"mtu"),"ifindex":number(p/"ifindex"),
-            "rx_bytes":number(p/"statistics/rx_bytes"),"tx_bytes":number(p/"statistics/tx_bytes")}
+            "rx_bytes":number(p/"statistics/rx_bytes"),"tx_bytes":number(p/"statistics/tx_bytes"),
+            "ipv4_address":ipv4_address(p.name),"ipv6_addresses":ipv6_addresses(p.name)}
     routes=[]
     for line in (text(route) or "").splitlines()[1:]:
         f=line.split()
@@ -114,6 +148,8 @@ def display_sample(sample):
         "error": sample.get("error"),
         "interface": primary,
         "selection": selection,
+        "ipv4_address": iface.get("ipv4_address"),
+        "ipv6_addresses": ", ".join(iface.get("ipv6_addresses") or []) or None,
         "link": link,
         "rx_mbps": scale(iface.get("rx_rate_bps"), 1000000, 6),
         "tx_mbps": scale(iface.get("tx_rate_bps"), 1000000, 6),
@@ -132,11 +168,6 @@ def display_sample(sample):
 class NetworkStatusCard(QueryCard):
     PREFIX = "network_status"
 
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        publish = self._publish
-        self._publish = lambda sample: publish(display_sample(sample))
-
 def build(nodes,namespace,cfg):
     metrics = NetworkMetrics()
     stream_metrics = NetworkMetrics()
@@ -153,4 +184,5 @@ def build(nodes,namespace,cfg):
             except (OSError,subprocess.TimeoutExpired):pass
         return out
     return NetworkStatusCard("network_status","Driver namespace network link/counter/default gateway queries; cellular state unknown",cfg, query, namespace=namespace, nodes=nodes,
-                             stream_query=stream_metrics.snapshot, reset_stream=stream_metrics.reset)
+                             stream_query=stream_metrics.snapshot, reset_stream=stream_metrics.reset,
+                             stream_format=display_sample)

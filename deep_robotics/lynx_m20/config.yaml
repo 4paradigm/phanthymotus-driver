@@ -13,7 +13,11 @@ basic_server:
   udp_port: 30000
   tcp_port: 30001
   timeout: 1.5
+battery:
+  enabled: true
+  stale_after_s: 3.0
 topics:
+  battery: "/BATTERY_DATA"
   motion_info: "/MOTION_INFO"
   motion_state: "/MOTION_STATE"
   gait: "/GAIT"
@@ -27,6 +31,10 @@ topics:
   gps: "/GPS"
   joints: "/JOINTS_DATA"
   odometry: "/ODOM"
+
+host_health:
+  enabled: true
+  frequency_hz: 1
 
 network_status:
   enabled: true

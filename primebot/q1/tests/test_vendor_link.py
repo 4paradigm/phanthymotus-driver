@@ -3,6 +3,7 @@ import os
 import sys
 import time
 import unittest
+from unittest.mock import Mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -138,6 +139,26 @@ class SessionTest(unittest.TestCase):
         self.assertEqual(done[0][1:3], ("a1", "cancelled"))
         session.tick()
         self.assertEqual(len([event for event in sent if event[0] == "done"]), 1)
+
+    def test_preset_and_locomotion_share_the_base(self):
+        transport, sent, motion = FakeTransport(), [], Mock()
+        session = LinkSession(transport, sent.append, motion)
+        motion.state = {"busy": True}
+        deadline = time.monotonic() + 5
+        session.handle("motion", "r1", ("wave", "a1"), deadline)
+        self.assertEqual(sent[-1][2]["state"], "busy")
+        session.handle("status", "status", None, deadline)
+        self.assertEqual(sent[-1][2]["state"], "busy")
+        self.assertEqual(transport.calls, [])
+
+        motion.state = {"busy": False}
+        session.handle("motion", "r2", ("wave", "a2"), deadline)
+        self.assertEqual(sent[-1][2]["tracking"], "a2")
+        completion = Mock()
+        session.handle("locomotion", "r3", ("move", {"_completion": completion}), deadline)
+        self.assertIn("error", sent[-1][2])
+        motion.handle.assert_not_called()
+        completion.close.assert_called_once()
 
     def test_rejected_request_is_not_tracked(self):
         transport, sent = FakeTransport(mode=2), []

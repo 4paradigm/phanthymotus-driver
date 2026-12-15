@@ -37,5 +37,6 @@ cards:
   - { name: motion,                type: actuator }
   - { name: charging,              type: actuator }
   - { name: device,                type: actuator }
-  # Enabled by default; may be explicitly disabled in config.yaml.
-  - { name: network_status, type: sensor }
+  - { name: battery,               type: sensor }
+  - { name: host_health,           type: sensor }
+  - { name: network_status,        type: sensor }

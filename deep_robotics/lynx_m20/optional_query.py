@@ -11,24 +11,30 @@ def json_publisher(nodes, topic):
     # Register the Core lane before the DDS bridge starts, without sampling.
     from std_msgs.msg import String
 
-    publisher = nodes.core.create_publisher(String, topic, 10)
+    bridged = getattr(nodes, "core_bridge", None) is not None
+    publisher = nodes.core.create_publisher(String, topic, 10, **({"drainable": True} if bridged else {}))
 
     def publish(sample):
         msg = String()
         msg.data = json.dumps(sample, ensure_ascii=False, allow_nan=False)
         publisher.publish(msg)
 
+    if bridged:
+        publish.fence = publisher.fence
     return publish
 
 
 class QueryCard:
     def __init__(self, name, desc, cfg, query, *, namespace, nodes=None,
-                 publish=None, stream_query=None, reset_stream=None):
+                 publish=None, stream_query=None, reset_stream=None, stream_format=None):
         self.name, self.desc, self.cfg, self.query = name, desc, cfg, query
         self.topic = f"/{namespace}/lynx_m20/{name}"
         self._publish = publish if publish is not None else json_publisher(nodes, self.topic)
+        self._fence = getattr(self._publish, "fence", None)
+        self._needs_drain = False
         self._stream_query = stream_query if stream_query is not None else query
         self._reset_stream = reset_stream
+        self._stream_format = stream_format
         self._query_lock = threading.Lock()
         self._stream_lock = self._query_lock if stream_query is None else threading.Lock()
         self._lifecycle_lock = threading.Lock()
@@ -67,7 +73,8 @@ class QueryCard:
                 if halt.is_set():
                     break
                 try:
-                    self._publish(sample)
+                    self._needs_drain = self._fence is not None
+                    self._publish(self._stream_format(sample) if self._stream_format else sample)
                     self._latest = sample
                 except Exception:
                     self._latest = {"state": "error", "available": False,
@@ -85,6 +92,8 @@ class QueryCard:
         if self.cfg.get("enabled") is not True:
             return {"state": "error", "error": "disabled"}
         with self._lifecycle_lock, self.lock:
+            if self._needs_drain and not self._running():
+                return {"state": "error", "error": "previous stream drain not confirmed; retry stop"}
             if self._running():
                 return {"state": "running"}
             if self._worker is not None and self._worker.is_alive():
@@ -101,7 +110,11 @@ class QueryCard:
             self._halt = threading.Event()
             self._worker = threading.Thread(target=self._run, args=(self._halt, 1 / frequency),
                                             name=f"m20-{self.name}-stream", daemon=True)
-            self._worker.start()
+            try:
+                self._worker.start()
+            except RuntimeError:
+                self._worker = self._halt = None
+                return {"state": "error", "error": "could not start sampling thread"}
             return {"state": "running"}
 
     def stop(self):
@@ -115,12 +128,23 @@ class QueryCard:
                 worker.join(timeout=3)
                 if worker.is_alive():
                     return {"state": "error", "error": "stream still stopping"}
+            if self._needs_drain:
+                try:
+                    self._fence()
+                except (OSError, RuntimeError, TimeoutError):
+                    return {"state": "error", "error": "stream drain not confirmed; retry stop"}
+                self._needs_drain = False
             with self.lock:
                 self._worker = None
             return {"state": "idle"}
 
     def info(self):
         with self.lock:
+            if self._needs_drain and not self._running():
+                return {"state": "error", "available": False, "running": False,
+                        "stream_state": "stop_unconfirmed",
+                        "error": "stream drain not confirmed; retry stop",
+                        "topic_out": self.get_tool()["topic_out"]}
             if self._running():
                 sample = self._latest or {"state": "running", "available": False}
                 return {**sample, "running": True, "stream_state": "running",
