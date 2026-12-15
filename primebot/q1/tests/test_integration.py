@@ -36,7 +36,10 @@ class IntegratedEntryContract(unittest.TestCase):
             "LocoCard", "JointsCard", "ExpressionCard", "VisionCaptureCard",
         ])
         constructors["LedCard"].assert_called_once_with(constructors["VendorLink"].return_value, {})
-        constructors["ActionRecordingCard"].assert_called_once_with(17)
+        link = constructors["VendorLink"].return_value
+        constructors["ActionRecordingCard"].assert_called_once_with(17, motion_link=link)
+        constructors["PresetPosturesCard"].assert_called_once_with(link)
+        constructors["LocoCard"].assert_called_once_with(link)
         constructors["VisionCaptureCard"].assert_called_once_with(
             {}, pulse_server="server", pulse_source="source")
 

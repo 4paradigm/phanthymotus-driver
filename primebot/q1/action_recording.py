@@ -12,7 +12,8 @@ from preset_postures import BODY
 from recording_robot import DEFAULT_KEY, RecordingRobot
 
 
-PLAYBACK_TIMEOUT = 330  # Q1 allows 300 s of teaching. Expiry is never success.
+RECORDING_TIMEOUT = 315  # Firmware limit of 300 s plus time for saving.
+PLAYBACK_TIMEOUT = 330
 PLAYBACK_POLL = 0.3
 NATURAL_END = 4  # Q1 task engine's MC playback-ended result
 SESSION_START_ACTIONS = ("start_recording", "play_recording")
@@ -26,6 +27,21 @@ def _target_choices(recordings):
 
 class PlaybackAction(str):
     response_mark = "q1_recording_playback"
+
+
+class TeachingAction(str):
+    """Carry the terminal event even if save races the start response."""
+    response_mark = "q1_teaching"
+
+    def __init__(self, action_id):
+        self.watching = False
+        self.finished = Event()
+        self.outcome = None
+
+    def finish(self, status, result):
+        if not self.finished.is_set():
+            self.outcome = status, result
+            self.finished.set()
 
 
 @dataclass(frozen=True)
@@ -45,8 +61,9 @@ class ActionRecordingCard:
     PREFIX = "action_recording"
     _notify = staticmethod(acp_notify)
 
-    def __init__(self, domain, *, robot=None):
+    def __init__(self, domain, *, motion_link, robot=None):
         self.robot = RecordingRobot(domain) if robot is None else robot
+        self._motion_link = motion_link
         self._lock = Lock()
         self._operation = Lock()
         self._shutdown = Event()
@@ -67,7 +84,7 @@ class ActionRecordingCard:
             "config": (["resource_key"], "保存选中的回放动作"),
             "info": ([], "查看本卡发起的录制或回放请求"),
             "list_recordings": ([], "从机身刷新已录动作及回放选项"),
-            "start_recording": (["recording_name", "confirm"], "开始上肢示教录制，可指定保存时使用的动作名称"),
+            "start_recording": (["recording_name", "confirm"], "开始上肢示教录制，占用机身动作资源。请在原画布卡片结束并保存。"),
             "finish_and_save_recording": ([], "结束本卡发起的录制并请求厂家保存"),
             "play_recording": (["resource_key", "confirm"], "回放选定的动作，机身报告结束后自动解除本次会话"),
             "stop_playback": ([], "请求停止本卡发起的回放"),
@@ -96,7 +113,8 @@ class ActionRecordingCard:
                                "description": "确认从机身动作库永久删除所选动作，无法撤销。"},
         })
         schema["x-is-dangerous"] = True
-        schema["x-completion"] = {"actions": ["play_recording"], "timeout": PLAYBACK_TIMEOUT + 15}
+        schema["x-completion"] = {"actions": list(SESSION_START_ACTIONS),
+                                  "timeout": max(RECORDING_TIMEOUT, PLAYBACK_TIMEOUT) + 15}
         schema["x-resource"] = BODY
         for action in SESSION_START_ACTIONS:
             schema["x-action-params"][action]["required"] = ["confirm"]
@@ -191,7 +209,19 @@ class ActionRecordingCard:
         return {**result, "state": state}
 
     def response_sent(self, action_id):
-        """Only start polling once Core has the acceptance reply and its action ID."""
+        """Deliver terminal results only after Core receives the original action ID."""
+        if isinstance(action_id, TeachingAction):
+            with self._lock:
+                if action_id.watching:
+                    return
+                action_id.watching = True
+            try:
+                Thread(target=self._watch_teaching, args=(action_id,), name="q1-teaching", daemon=True).start()
+            except RuntimeError:
+                # The response is already written. This HTTP worker can wait
+                # while a separate request still finishes the recording.
+                self._watch_teaching(action_id)
+            return
         if not isinstance(action_id, PlaybackAction):
             return
         with self._lock:
@@ -203,6 +233,28 @@ class ActionRecordingCard:
             Thread(target=self._watch_playback, args=(session,), name="q1-playback", daemon=True).start()
         except RuntimeError:
             self._finish_playback(session, None)
+
+    def _watch_teaching(self, action_id):
+        if not action_id.finished.wait(RECORDING_TIMEOUT):
+            with self._operation, self._lock:
+                current = self._session
+                if current and current.action_id == action_id:
+                    # A timeout ends the ACP wait, but cannot prove the robot
+                    # left teaching mode. Keep the local motion guard engaged.
+                    self._session = replace(current, uncertain=True)
+                    action_id.finish("error", {"state": "unknown", "execution_confirmed": False,
+                                               "message": "录制结束未确认，请现场核对后再恢复。"})
+        if action_id.outcome:
+            status, result = action_id.outcome
+            self._notify(str(action_id), status, result, self.PREFIX, retries=2, verify_ack=True)
+
+    def _end_teaching(self, session, status, result):
+        # Only the owner can get here, under the command lock. An operator
+        # recovery after a timeout releases the local guard without a second ACP.
+        with self._lock:
+            self._session = None
+        self._motion_link.release_teaching(str(session.action_id))
+        session.action_id.finish(status, result)
 
     def _watch_playback(self, session):
         # GetTaskInfo consumes the last finish record. Only this reader polls
@@ -265,8 +317,11 @@ class ActionRecordingCard:
                 return self._reject("录制尚未结束，请使用 finish_and_save_recording 保存")
             if session and (not session.uncertain or self._watching):
                 return self._reject("当前操作尚未结束，回放会自动确认。需要中断时请使用 stop_playback")
-            with self._lock:
-                self._session = None
+            if session and session.kind == "recording":
+                self._end_teaching(session, "cancelled", {"state": "manually_cleared", "execution_confirmed": False})
+            else:
+                with self._lock:
+                    self._session = None
             return {"state": "idle", "message": "本卡会话记录已清除。"}
 
         starting = action in SESSION_START_ACTIONS
@@ -290,12 +345,17 @@ class ActionRecordingCard:
         elif session.stop_requested:
             return self._reject("已请求停止，正在等待机身报告回放结束")
 
+        if action == "start_recording":
+            action_id = TeachingAction(f"q1_record_{uuid4().hex}")
+            if not self._motion_link.reserve_teaching(str(action_id)):
+                return self._reject("机身动作资源忙或状态未知，未开始录制。")
+            session = replace(session, action_id=action_id)
         try:
             if action == "start_recording":
                 result = self.robot.start_recording(name) if name else self.robot.start_recording()
                 session = replace(session, baseline=result.pop("_baseline", None))
             elif action == "finish_and_save_recording":
-                result = self.robot.finish_recording()
+                result = self.robot.finish_recording(session.baseline)
             elif action == "play_recording":
                 # The transport resolves this exact key against a fresh device catalog.
                 result = self.robot.play_recording(session.key)
@@ -304,6 +364,12 @@ class ActionRecordingCard:
         except Exception as exc:
             result = {"accepted": None, "message": f"厂家请求结果未知：{exc}"}
         accepted = result.get("accepted")
+        if action == "start_recording":
+            if accepted is False:
+                self._motion_link.release_teaching(str(session.action_id))
+            else:
+                # A lost reply after dispatch may also mean teaching started.
+                result["action_id"] = session.action_id
         if action == "play_recording":
             after_ms = result.pop("_playback_after_ms", 0)
             if accepted is True:
@@ -317,6 +383,11 @@ class ActionRecordingCard:
             session = replace(session, stop_requested=True)
         if action == "finish_and_save_recording" and accepted is True:
             self._invalidate(DEFAULT_KEY)
+            if result.get("save_confirmed") is not True:
+                with self._lock:
+                    self._session = replace(session, uncertain=True)
+                return {**result, "state": "unknown", "execution_confirmed": False,
+                        "message": result.get("message") or "尚未确认本次录制已保存。请现场核对，勿重复提交。"}
             if session.recording_name:
                 # The save and the rename are separate vendor requests. Losing
                 # the rename reply must never cause a second stop/save command.
@@ -331,7 +402,10 @@ class ActionRecordingCard:
                     result["recording_name"] = session.recording_name
                     result["message"] = f"已保存并命名为“{session.recording_name}”"
                 else:
-                    result["message"] = "保存请求已受理，命名未确认，请检测动作库后按需改名。"
+                    result["message"] = "已保存，命名未确认，请检测动作库后按需改名。"
+            saved = {**result, "state": "saved", "execution_confirmed": True}
+            self._end_teaching(session, "completed", saved)
+            return saved
         with self._lock:
             if accepted is True:
                 self._session = session if starting or session.stop_requested else None
@@ -367,11 +441,14 @@ class ActionRecordingCard:
         if action in ("info", self.PREFIX):
             with self._lock:
                 session = self._session
+                running = self._watching
+                if session and session.kind == "recording" and not session.action_id.finished.is_set():
+                    running = str(session.action_id)
                 return {"state": "ready", "selected_resource_key": self._selected.get(owner, self._selected.get("")),
                         "session": session.kind if session else None,
                         "recording_name": session.recording_name if session else None,
                         "session_resource_key": session.key if session and session.key else None,
-                        "running_action_id": self._watching,
+                        "running_action_id": running,
                         "last_playback": self._last_playback,
                         "result_unknown": bool(session and session.uncertain)}
         if action not in ("list_recordings", "start_recording", "finish_and_save_recording", "play_recording",

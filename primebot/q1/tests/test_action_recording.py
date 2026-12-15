@@ -10,7 +10,8 @@ sys.path.insert(0, str(Q1.parents[1]))
 sys.path.insert(0, str(Q1))
 
 from action_recording import ActionRecordingCard
-from common.vendor_runtime import DriverBundle
+from common.vendor_runtime import DriverBundle, marked_strings
+from preset_postures import BODY
 
 
 END = {"resource_name": "demo-1", "task_type": 4, "is_playing": False,
@@ -27,11 +28,11 @@ class Vendor:
 
     def start_recording(self, name=""):
         self.writes.append("record")
-        return {"accepted": True, "_baseline": frozenset()} if name else {"accepted": True}
+        return {"accepted": True, "_baseline": frozenset()}
 
-    def finish_recording(self):
+    def finish_recording(self, baseline):
         self.writes.append("save")
-        return {"accepted": True}
+        return {"accepted": True, "save_confirmed": True}
 
     def play_recording(self, key):
         if not any(entry["resource_key"] == key for entry in self.records):
@@ -50,8 +51,11 @@ class Vendor:
 class RecordingCardTests(unittest.TestCase):
     def setUp(self):
         self.vendor = Vendor()
-        self.card = ActionRecordingCard(0, robot=self.vendor)
-        self.card._notify = Mock()
+        self.link = Mock()
+        self.link.reserve_teaching.return_value = True
+        self.card = ActionRecordingCard(0, motion_link=self.link, robot=self.vendor)
+        self.notified = Event()
+        self.card._notify = Mock(side_effect=lambda *args, **kwargs: self.notified.set())
         self.bundle = DriverBundle([self.card])
         self.addCleanup(self.bundle.stop_all)
 
@@ -89,6 +93,7 @@ class RecordingCardTests(unittest.TestCase):
                     self.assertNotIn("action_id", result)
         self.assertIsNone(self.call("info")["session"])
         self.assertEqual(self.card.robot.mock_calls, [])
+        self.link.reserve_teaching.assert_not_called()
 
     def test_confirmation_is_per_call_and_does_not_gate_save_or_stop(self):
         self.assertTrue(self.call("start_recording", confirm=True)["accepted"])
@@ -140,7 +145,89 @@ class RecordingCardTests(unittest.TestCase):
         self.assertEqual(response["options"]["target_recording"], [edit_choice])
         self.assertEqual(target["enum"], ["", edit_choice["const"]])
         self.assertEqual(target["oneOf"][1:], [edit_choice])
-        self.assertEqual(schema["x-completion"]["actions"], ["play_recording"])
+
+    def test_teaching_holds_body_until_owner_confirms_save(self):
+        schema = self.card.get_tool()["inputSchema"]
+        self.assertEqual(schema["x-resource"], BODY)
+        self.assertEqual(set(schema["x-completion"]["actions"]), {"start_recording", "play_recording"})
+        self.assertGreater(schema["x-completion"]["timeout"], 300)
+        start = self.call("start_recording", confirm=True)
+        token = start["action_id"]
+        self.assertEqual(marked_strings(start), [token])
+        self.link.reserve_teaching.assert_called_once_with(token)
+        self.bundle.action_response_sent(token)
+        info = self.call("info")
+        self.assertEqual(info["running_action_id"], token)
+        self.assertEqual(marked_strings(info), [])
+        self.assertFalse(self.call("finish_and_save_recording", instance="other")["accepted"])
+        self.assertFalse(self.call("confirm_session_ended")["accepted"])
+        self.card._notify.assert_not_called()
+        self.link.release_teaching.assert_not_called()
+        result = self.call("finish_and_save_recording")
+        self.assertEqual(result["state"], "saved")
+        self.assertNotIn("action_id", result)
+        self.assertTrue(self.notified.wait(1))
+        self.card._notify.assert_called_once_with(token, "completed", result, "action_recording",
+                                                retries=2, verify_ack=True)
+        self.link.release_teaching.assert_called_once_with(token)
+        self.assertIsNone(self.call("info")["running_action_id"])
+
+    def test_teaching_rejection_never_registers_a_pending_action(self):
+        self.link.reserve_teaching.return_value = False
+        self.assertFalse(self.call("start_recording", confirm=True)["accepted"])
+        self.assertEqual(self.vendor.writes, [])
+        self.link.release_teaching.assert_not_called()
+        self.link.reserve_teaching.return_value = True
+        self.vendor.start_recording = Mock(return_value={"accepted": False})
+        rejected = self.call("start_recording", confirm=True)
+        self.assertNotIn("action_id", rejected)
+        self.link.release_teaching.assert_called_once_with(self.link.reserve_teaching.call_args.args[0])
+        self.assertIsNone(self.call("info")["session"])
+
+    def test_save_racing_start_response_delivers_one_terminal_event(self):
+        start = self.call("start_recording", confirm=True)
+        self.vendor.finish_recording = Mock(side_effect=[{"accepted": False},
+                                                        {"accepted": True, "save_confirmed": True}])
+        self.assertFalse(self.call("finish_and_save_recording")["accepted"])
+        self.link.release_teaching.assert_not_called()
+        self.assertTrue(self.call("finish_and_save_recording")["save_confirmed"])
+        self.card._notify.assert_not_called()
+        self.bundle.action_response_sent(start["action_id"])
+        self.bundle.action_response_sent(start["action_id"])
+        self.assertTrue(self.notified.wait(1))
+        self.card._notify.assert_called_once()
+        self.assertEqual(self.card._notify.call_args.args[:2], (start["action_id"], "completed"))
+
+    def test_pending_save_never_releases_body_or_renames_until_operator_recovery(self):
+        start = self.call("start_recording", recording_name="问好", confirm=True)
+        self.bundle.action_response_sent(start["action_id"])
+        self.vendor.finish_recording = Mock(return_value={"accepted": True, "status": 200, "save_confirmed": False})
+        self.vendor.rename_saved = Mock()
+        result = self.call("finish_and_save_recording")
+        self.assertEqual(result["state"], "unknown")
+        self.assertFalse(result["execution_confirmed"])
+        self.assertFalse(self.call("finish_and_save_recording")["accepted"])
+        self.vendor.finish_recording.assert_called_once_with(frozenset())
+        self.vendor.rename_saved.assert_not_called()
+        self.link.release_teaching.assert_not_called()
+        self.card._notify.assert_not_called()
+        self.assertFalse(self.call("confirm_session_ended", instance="other")["accepted"])
+        self.assertEqual(self.call("confirm_session_ended")["state"], "idle")
+        self.assertTrue(self.notified.wait(1))
+        self.assertEqual(self.card._notify.call_args.args[:2], (start["action_id"], "cancelled"))
+        self.link.release_teaching.assert_called_once_with(start["action_id"])
+
+    def test_teaching_timeout_is_not_proof_of_stop(self):
+        token = self.call("start_recording", confirm=True)["action_id"]
+        with patch("action_recording.RECORDING_TIMEOUT", 0):
+            self.bundle.action_response_sent(token)
+            self.assertTrue(self.notified.wait(1))
+        self.assertEqual(self.card._notify.call_args.args[:2], (token, "error"))
+        self.assertTrue(self.call("info")["result_unknown"])
+        self.link.release_teaching.assert_not_called()
+        self.assertEqual(self.call("confirm_session_ended")["state"], "idle")
+        self.link.release_teaching.assert_called_once_with(token)
+        self.card._notify.assert_called_once()
 
     def test_delete_by_display_name_rejects_stale_selection_after_name_reuse(self):
         self.vendor.delete_recording = Mock(return_value={"accepted": True, "catalog_confirmed": True})
@@ -296,12 +383,18 @@ class RecordingCardTests(unittest.TestCase):
             raise TimeoutError("lost response")
 
         self.vendor.start_recording = lost_reply
-        self.assertIsNone(self.call("start_recording", confirm=True)["accepted"])
+        receipt = self.call("start_recording", confirm=True)
+        self.assertIsNone(receipt["accepted"])
+        self.bundle.action_response_sent(receipt["action_id"])
         self.assertTrue(self.call("info")["result_unknown"])
         self.assertFalse(self.call("start_recording", confirm=True)["accepted"])
         self.assertFalse(self.call("finish_and_save_recording")["accepted"])
         self.assertFalse(self.call("confirm_session_ended", instance="other")["accepted"])
+        self.link.release_teaching.assert_not_called()
         self.call("confirm_session_ended")
+        self.assertTrue(self.notified.wait(1))
+        self.assertEqual(self.card._notify.call_args.args[:2], (receipt["action_id"], "cancelled"))
+        self.link.release_teaching.assert_called_once_with(receipt["action_id"])
         self.assertEqual(self.vendor.writes, ["record"])
         self.assertIsNone(self.call("info")["session"])
 

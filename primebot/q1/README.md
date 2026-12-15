@@ -140,14 +140,25 @@ before confirming. Saving a playback selection does not store confirmation.
 With the robot standing steadily, choose **start_recording**. Optionally set
 `recording_name` to a unique name such as `挥手问好` (1–32 letters, Chinese characters,
 digits or hyphens). Once teaching is active, guide its upper body by hand and choose
-**finish_and_save_recording** on the same card. Keep the manufacturer's app and other
-controllers idle throughout recording and library changes.
+**finish_and_save_recording** directly on the same canvas card. A follow-up agent
+command for the body can wait behind the recording itself. Keep the manufacturer's
+app and other controllers idle throughout recording and library changes.
 
-The firmware saves to the same library used by the app. When a name was supplied,
-the driver compares the library before and after recording and renames only a single
-new `unnamed` entry. If saving was accepted but `naming.catalog_confirmed` is missing,
-refresh the list and rename the correct file manually if necessary. Do not repeat
-the save. Leaving the name empty keeps the firmware name.
+**start_recording** returns an `action_id` that holds the body channels in ACP.
+The Q1 bundle also checks for ongoing preset or walking movements before teaching
+and rejects new ones during teaching, including direct canvas calls. This local
+check covers the bundle's own cards. Independent controllers do not share it.
+
+After the save request, the driver checks the device library for exactly one new
+`unnamed` recording with the previous entries intact. Only then does it report
+`save_confirmed=true` and complete the original ACP action. If a name was supplied,
+check `naming.catalog_confirmed` separately. If naming failed, refresh the library
+and rename the saved entry manually. Do not repeat the save.
+
+If the save was rejected, the recording remains open. An unknown result or a
+315-second recording timeout keeps the local motion guard engaged. Check on site
+that teaching has ended before using **confirm_session_ended** on the original
+card. Manual recovery never reports a successful recording.
 
 ### Rename or delete one saved recording
 

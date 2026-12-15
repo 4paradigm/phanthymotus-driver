@@ -26,7 +26,7 @@ def build_plugins(config, namespace, ros):
         BatteryCard(namespace, ros, link),
         LedCard(link, config.get("light", {})),
         PresetPosturesCard(link),
-        ActionRecordingCard(config["ros"]["robot_domain_id"]),
+        ActionRecordingCard(config["ros"]["robot_domain_id"], motion_link=link),
         mic,
         LocoCard(link),
         JointsCard(namespace, ros, config["ros"]["robot_domain_id"]),

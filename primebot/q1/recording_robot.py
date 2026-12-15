@@ -17,6 +17,7 @@ CATALOG_SERVICE = "GetCustomMotionList"
 CATALOG_MATCH_S = 0.2
 CATALOG_REPLY_S = 0.75
 CATALOG_QUERY_S = 2.5
+SAVE_VERIFY_S = 2.0
 CUSTOM_MOTION = 3  # ResourceUpdate.RESOURCE_TYPE_CUSTOM_MOTION (not the playback enum)
 DEFAULT_KEY = "unnamed"
 VENDOR_STATES = {0: "unknown", 1: "success", 2: "failure", 3: "aborted", 4: "timeout",
@@ -102,7 +103,8 @@ def _guard(info, native, orientations, now):
     mode, status = info.current_action.value, info.status.value
     if ((mode, status) != (state.action_info.current_action.value, state.action_info.status.value)
             or status != 100 or mode not in STANDING_MODES or not state.action_info.switch_ready
-            or state.is_moving or state.is_fallen or state.lift_state.is_lifted):
+            or state.is_moving or state.is_fallen or state.lift_state.is_lifted
+            or state.motion_status.player_state.value != 0):
         raise ValueError("机身未稳定站立、运控未就绪或状态不一致")
     samples = [upright for stamp, upright in orientations.values()
                if 0 <= now - stamp <= FRESH_SECONDS and upright is not None]
@@ -252,7 +254,10 @@ class _Vendor:
                 raise ValueError("机身已有 unnamed 动作，请先用 rename_recording 为它改名")
             if target:
                 _check_name_available(rows, target)
-                baseline = _snapshot(rows)
+            baseline = _snapshot(rows)
+        elif action == "save":
+            # Keep the snapshot local to verification, out of the write handshake.
+            baseline, target = target, None
         name = "RecordMotion" if action in ("record", "save") else "PlayCustomMotion"
         req = self._request(name, deadline)
         req.token.source = SOURCE
@@ -283,8 +288,17 @@ class _Vendor:
         result = _result(response.header)
         if action == "play":
             result["_playback_after_ms"] = after_ms
-        if baseline is not None and result["accepted"] is True:
+        elif action == "record" and result["accepted"] is True:
             result["_baseline"] = baseline
+        elif action == "save":
+            result["save_confirmed"] = False
+            if result["accepted"] is True:
+                try:
+                    self._saved_recording(baseline, min(deadline, time.monotonic() + SAVE_VERIFY_S))
+                except Exception as exc:
+                    result["message"] = f"保存请求已受理，保存结果未确认（{exc}）。请核对动作库，勿重复提交。"
+                else:
+                    result["save_confirmed"] = True
         return result
 
     def _write(self, name, req, target, deadline, channel):
@@ -301,24 +315,33 @@ class _Vendor:
         req.header.header.stamp = self.node.get_clock().now().to_msg()
         return self._rpc(name, req, deadline)
 
+    def _saved_recording(self, before, deadline, *, reserved=()):
+        # RecordMotion returns no recording ID. Only a single new unnamed
+        # entry with all previous rows unchanged can confirm this save.
+        if before is None:
+            raise ValueError("缺少录制前的动作库快照")
+        if time.monotonic() >= deadline:
+            raise TimeoutError("核对动作库超时")
+        rows = self.catalog(deadline, strict=True, reserved=reserved)
+        while _snapshot(rows) == before and time.monotonic() + 0.15 < deadline:
+            time.sleep(0.1)
+            rows = self.catalog(deadline, strict=True, reserved=reserved)
+        selected = next((r for r in rows if r["resource_key"] == DEFAULT_KEY), None)
+        if (not selected or len(rows) != len(before) + 1
+                or _snapshot(rows) != before | _snapshot([selected])):
+            raise ValueError("无法唯一确定刚保存的动作")
+        return rows, selected
+
     def _edit(self, action, target, deadline, channel):
         deleting = action == "delete"
         service = "DeleteResource" if deleting else "RenameResource"
         req = self._request(service, deadline)
         reserved = () if deleting else (target["new_name"],)
-        rows = self.catalog(deadline, strict=True, reserved=reserved)
         if action == "rename_saved":
-            # The save receipt has no recording ID. Wait only for a read-only
-            # catalog update. An ambiguous delta must never trigger a rename.
-            before = target["baseline"]
-            while _snapshot(rows) == before and time.monotonic() + 0.15 < deadline:
-                time.sleep(0.1)
-                rows = self.catalog(deadline, strict=True, reserved=reserved)
-            selected = next((r for r in rows if r["resource_key"] == DEFAULT_KEY), None)
-            if (not selected or len(rows) != len(before) + 1
-                    or _snapshot(rows) != before | _snapshot([selected])):
-                raise ValueError("无法唯一确定刚保存的动作，未改名，请检测动作库")
+            # Recheck right before renaming even if the save was confirmed.
+            rows, selected = self._saved_recording(target["baseline"], deadline, reserved=reserved)
         else:
+            rows = self.catalog(deadline, strict=True, reserved=reserved)
             selected = target["recording"]
             if selected not in rows:
                 raise ValueError("所选动作已变化或不存在，请重新检测动作库")
@@ -501,8 +524,8 @@ class RecordingRobot:
     def start_recording(self, name=""):
         return self._call("record", name)
 
-    def finish_recording(self):
-        return self._call("save")
+    def finish_recording(self, baseline):
+        return self._call("save", baseline)
 
     def rename_saved(self, name, baseline):
         return self._call("rename_saved", {"new_name": name, "baseline": baseline})

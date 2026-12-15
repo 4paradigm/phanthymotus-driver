@@ -117,7 +117,8 @@ class RecordingTransportTests(unittest.TestCase):
 
     def test_guard_rejects_missing_stale_disagreeing_or_nonstanding_telemetry(self):
         info = NS(current_action=NS(value=201), status=NS(value=100), switch_ready=True)
-        common = NS(action_info=info, is_moving=False, is_fallen=False, lift_state=NS(is_lifted=False))
+        common = NS(action_info=info, is_moving=False, is_fallen=False, lift_state=NS(is_lifted=False),
+                    motion_status=NS(player_state=NS(value=0)))
         native, orientation = (2, common), {"torso": (2, True)}
         _guard(info, native, orientation, 2.2)
         for state, pose in ((None, orientation), ((1, common), orientation), (native, {}),
@@ -127,6 +128,11 @@ class RecordingTransportTests(unittest.TestCase):
         other = NS(current_action=NS(value=1005), status=NS(value=100))
         with self.assertRaises(ValueError):
             _guard(other, native, orientation, 2.2)
+        # The legs can be stationary while an upper-body preset still plays.
+        common.motion_status.player_state.value = 2
+        with self.assertRaises(ValueError):
+            _guard(info, native, orientation, 2.2)
+        common.motion_status.player_state.value = 0
         common.is_moving = True
         with self.assertRaises(ValueError):
             _guard(info, native, orientation, 2.2)
@@ -300,6 +306,18 @@ class RecordingTransportTests(unittest.TestCase):
         self.assertEqual(channel.send.call_args.args, ("dispatch",))
         self.assertIs(robot.stop_playback("different")["accepted"], False)
 
+    def test_finish_forwards_snapshot_and_never_retries_on_lost_stop_reply(self):
+        robot = RecordingRobot(0)
+        robot._connect = Mock()
+        channel = robot._channel = Mock()
+        channel.recv.side_effect = [("ready", None), EOFError("DDS worker exited")]
+        baseline = frozenset({("Wave", "Wave_1234_12.csv", 1234, 12)})
+        reply = robot.finish_recording(baseline)
+        self.assertIsNone(reply["accepted"])
+        self.assertEqual(channel.send.call_args_list[0].args[0][:2], ("save", baseline))
+        self.assertEqual(channel.send.call_count, 2)
+        self.assertEqual(channel.send.call_args.args, ("dispatch",))
+
 
 class RecordingLibraryTests(unittest.TestCase):
     def setUp(self):
@@ -318,6 +336,8 @@ class RecordingLibraryTests(unittest.TestCase):
     def test_named_recording_renames_only_the_new_unnamed_row(self):
         start = self.execute("record", "问好", [self.old])
         self.assertEqual(start["_baseline"], {("Wave", "Wave_1234_12.csv", 1234, 12)})
+        saved = self.execute("save", start["_baseline"], [self.old, self.new])
+        self.assertTrue(saved["save_confirmed"])
         renamed = dict(self.new, resource_key="问好", name="问好_1234_12.csv")
         result = self.execute("rename_saved", {"new_name": "问好", "baseline": start["_baseline"]},
                               [self.old, self.new], [renamed, self.old])
@@ -326,6 +346,52 @@ class RecordingLibraryTests(unittest.TestCase):
         self.assertEqual((req.resource_type, req.old_resource_name, req.new_resource_name,
                           req.duration), (3, "unnamed", "问好", 12))
         self.assertTrue(result["catalog_confirmed"])
+
+    def test_unnamed_save_waits_only_for_catalog_and_sends_stop_once(self):
+        start = self.execute("record", "", [])
+        self.assertEqual(start["_baseline"], frozenset())
+        self.vendor._write.reset_mock()
+        self.vendor.catalog.reset_mock()
+        with patch("recording_robot.time.sleep") as wait:
+            saved = self.execute("save", start["_baseline"], [], [self.new])
+        self.assertTrue(saved["save_confirmed"])
+        self.assertNotIn("_baseline", saved)
+        wait.assert_called_once()
+        self.vendor._write.assert_called_once()
+        service, req = self.vendor._write.call_args.args[:2]
+        self.assertEqual((service, req.operation_type), ("RecordMotion", req.RECORD_OP_STOP))
+        self.assertEqual(self.vendor.catalog.call_count, 2)
+        self.assertTrue(all(c.kwargs["strict"] for c in self.vendor.catalog.call_args_list))
+
+    def test_save_acceptance_alone_or_ambiguous_catalog_never_confirms(self):
+        baseline = self.execute("record", "", [self.old])["_baseline"]
+        self.vendor._write.return_value = NS(header=header(state=200))
+        for change in (TimeoutError("catalog"), [self.new], [dict(self.old, duration=9), self.new],
+                       [self.old, dict(self.new, resource_key="other")]):
+            with self.subTest(change=change):
+                self.vendor._write.reset_mock()
+                saved = self.execute("save", baseline, change)
+                self.assertIs(saved["accepted"], True)
+                self.assertIs(saved["save_confirmed"], False)
+                self.assertIn("未确认", saved["message"])
+                self.vendor._write.assert_called_once()
+
+    def test_save_verification_respects_call_deadline_and_two_second_limit(self):
+        with patch("recording_robot.time.monotonic", return_value=10):
+            for deadline, expected in ((10.5, 10.5), (20, 12)):
+                with self.subTest(deadline=deadline):
+                    self.vendor.catalog.return_value = [self.new]
+                    saved = self.vendor.execute("save", frozenset(), deadline, Mock())
+                    self.assertTrue(saved["save_confirmed"])
+                    self.assertEqual(self.vendor.catalog.call_args.args[0], expected)
+
+    def test_save_rejection_does_not_poll_or_repeat(self):
+        self.vendor._write.return_value = NS(header=header(state=2))
+        saved = self.execute("save", frozenset())
+        self.assertIs(saved["accepted"], False)
+        self.assertIs(saved["save_confirmed"], False)
+        self.vendor.catalog.assert_not_called()
+        self.vendor._write.assert_called_once()
 
     def test_name_collisions_and_ambiguous_catalog_changes_never_write(self):
         for name, rows in (("wave", [self.old]), ("问好", [self.new]), ("", [self.new])):
