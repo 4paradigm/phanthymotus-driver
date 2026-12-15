@@ -3126,6 +3126,35 @@ class DevicePluginContractTests(unittest.TestCase):
         self.assertEqual(1, len(plugin._sub_node.subscriptions))
         self.assertEqual(2, len(plugin._pub_node.publishers))
 
+    def test_camera_pointcloud_samples_evenly_across_valid_points(self):
+        import numpy as np
+        from camera_pointcloud import CameraPointCloudPlugin
+
+        plugin = CameraPointCloudPlugin(CONFIG, "robot", self.ros)
+        plugin.start()
+        for n in (1, 39_999, 40_000, 40_001, 63_808, 80_001):
+            with self.subTest(valid_points=n):
+                points = np.zeros((n + 1, 4), dtype="<f4")
+                points[:, 0] = np.arange(n + 1)
+                points[n // 2, 1] = np.nan
+                payload = points.tobytes()
+                msg = types.SimpleNamespace(
+                    width=n + 1, height=1, point_step=16, row_step=len(payload),
+                    is_bigendian=False, data=payload,
+                    fields=[types.SimpleNamespace(name=k, offset=4 * i, datatype=7)
+                            for i, k in enumerate(("x", "y", "z", "rgb"))],
+                )
+                plugin._on_cloud(msg)
+                raw = bytes(plugin._color_cloud_pub.messages[-1].data)
+                count = min(n, 40_000)
+                self.assertEqual((12, count), struct.unpack_from("<II", raw))
+                preview = np.frombuffer(raw, dtype="<f4", offset=8).reshape(count, 3)
+                valid = np.delete(points[:, 0], n // 2)
+                indices = [i * (n - 1) // max(1, count - 1) for i in range(count)]
+                np.testing.assert_array_equal(preview[:, 0], valid[indices])
+                self.assertIs(msg, plugin._native_color_cloud_pub.messages[-1])
+                self.assertEqual(payload, msg.data)
+
     def test_camera_pointcloud_discards_inflight_frame_after_restart(self):
         import camera_pointcloud as camera
 

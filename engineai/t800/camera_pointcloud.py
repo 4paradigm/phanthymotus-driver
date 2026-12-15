@@ -142,8 +142,12 @@ class CameraPointCloudPlugin:
         )
         if not rows.size:
             return
-        stride = (rows.size + self._PREVIEW_POINTS - 1) // self._PREVIEW_POINTS
-        sampled = cloud[rows[::stride], columns[::stride]]
+        if rows.size > self._PREVIEW_POINTS:
+            # Spread the full preview budget over valid points, including both ends.
+            limit = self._PREVIEW_POINTS
+            indices = np.arange(limit, dtype=np.int64) * (rows.size - 1) // (limit - 1)
+            rows, columns = rows[indices], columns[indices]
+        sampled = cloud[rows, columns]
         # The installed canvas renderer expects packed little-endian XYZ.
         preview = np.empty((sampled.size, len(xyz_names)), dtype="<f4")
         for column, name in enumerate(xyz_names):
