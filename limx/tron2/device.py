@@ -10,6 +10,7 @@ from urllib.parse import urlsplit
 
 import aiohttp
 from aiohttp import web
+import vision_capture
 from vendor import MoveError, RobotReader, validate_movej, reject_constant, motion_readiness
 from walk import Walk, form_number
 from sit_down import SitDown
@@ -36,6 +37,8 @@ TOPICS = {name: '/limx_tron2/' + name for name in
           ('joint_state',)}
 # Existing skeleton topics remain public; all JSON sensors use this map.
 SENSOR_TOPICS = {'joints':'/limx_tron2/state/joints','battery':'/limx_tron2/state/battery',**TOPICS}
+# vision_capture is callable as an MCP actuator but never owns a motor.
+READ_ONLY_CARDS = set(SENSOR_TOPICS) | set(IMAGE_SOURCES) | {'vision_capture'}
 DESCRIPTIONS = {
     'battery':'TRON2 battery telemetry (read-only, 1 Hz). soc is remaining charge (0–100%), current is signed current in mA, and cycle is the nonnegative charge-cycle count. BMS voltage, current validity and update time, temperatures, and any additional bms_ fields retain their vendor representation. Null means no valid reading.',
     'joints':'TRON2 skeleton selected by vendor ACCID. DACH reports 16 joints, WF/SF report 10. Publishes vendor joint names, q/dq/tau, and a separate model resource. Lower-body imu_quat is reported in w,x,y,z order when available.',
@@ -64,7 +67,7 @@ class Adapter:
         self._admissions = 0
         self.settings = settings
         self.enabled = settings['enabled_cards']
-        if set(self.enabled) - (set(SENSOR_TOPICS) | set(IMAGE_SOURCES) | ACTUATORS):
+        if set(self.enabled) - (READ_ONLY_CARDS | ACTUATORS):
             raise ValueError('Unknown TRON2 card in configuration')
         if 'head_visual_follow' in self.enabled and (not {'camera','move_head'} <= set(self.enabled) or not {'joint_state','joints'} & set(self.enabled)):
             raise ValueError('头部跟随需要joint_state、camera和move_head')
@@ -101,6 +104,7 @@ class Adapter:
                         for name, source in CAMERA_SOURCES.items()}
         self.camera = self.cameras['camera']
         self.streams = {**self.cameras, **self.depth_cameras}
+        self.vision_capture = vision_capture.VisionCapture(self.cameras)
         from arm_servo import ArmServoPlugin
         self.arm_servo = ArmServoPlugin(self, settings.get('loco_servo_arm', {}))
 
@@ -164,8 +168,10 @@ class Adapter:
         return await self._report_completion('move_head', action_id, status, result)
 
     async def _report_completion(self, tool, action_id, status, result):
-        if self.session is None:
+        if self.session is None or tool == 'vision_capture':
             return False
+        if isinstance(result, dict) and '_mcp_images' in result:
+            result = {k: v for k, v in result.items() if k != '_mcp_images'}
         url = os.environ.get('AGENT_CORE_URL', 'https://phanthy-motus:15678').rstrip('/')
         payload = {'action_id': action_id, 'status': status, 'result': result,
                    'tool': tool, 'ts': time.time()}
@@ -275,6 +281,8 @@ class Adapter:
         for name in getattr(self, 'depth_cameras', {}):
             if name in self.enabled:
                 tools.append(depth_tool(name, metadata_properties()))
+        if 'vision_capture' in self.enabled:
+            tools.append(vision_capture.tool(metadata_properties()))
         if 'vision_pick_and_drop' in self.enabled:
             tools.append(self.pick_place.tool())
         for name in self.enabled:
@@ -359,8 +367,8 @@ class Adapter:
             allowed |= {'side','opening_mm','speed','force'}
         if name in GRIPPER_SIDES:
             allowed |= {'opening_mm', 'opening', 'speed', 'force'}
-        # PickPlacePlugin validates its own action-specific arguments in dispatch.
-        if not isinstance(args, dict) or (name != 'vision_pick_and_drop' and set(args) - allowed):
+        # Both vision tools validate their own action-specific fields.
+        if not isinstance(args, dict) or (name not in ('vision_pick_and_drop', 'vision_capture') and set(args) - allowed):
             raise ValueError('Only action and Core instance_id/_trace_id metadata are accepted')
         # Core injects both fields after the model has selected a tool. Accept
         # bounded identifiers, but do not forward, log, or echo them as robot data.
@@ -369,6 +377,12 @@ class Adapter:
             if not isinstance(value, str) or len(value) > 128 or any(
                     ord(c) < 32 or ord(c) == 127 for c in value):
                 raise ValueError('Invalid Core metadata: ' + key)
+        if name == 'vision_capture':
+            if name not in self.enabled:
+                raise ValueError('Unknown tool')
+            if self.pick_place.closed or self._lower_closed:
+                raise ValueError('Driver is shutting down')
+            return vision_capture.validate_arguments(args)
         if name == 'loco_servo_arm' and name in self.enabled:
             if args.get('action', 'info') not in ('info', 'start', 'stop', 'pause', 'resume', 'config'):
                 raise ValueError('Unsupported loco_servo_arm action')
@@ -582,6 +596,8 @@ class Adapter:
                     break
                 await asyncio.sleep(.05)
         data = self.call(name, args)
+        if name == 'vision_capture':
+            return await self.vision_capture.dispatch(data)
         if name == 'vision_pick_and_drop':
             return await self.pick_place.dispatch(args)
         if name == 'loco_leg':
@@ -709,8 +725,12 @@ class Adapter:
                     if params.get('name') == 'move_head' and 'move_head' in self.enabled:
                         data['error_code'] = getattr(exc,'code',None)
                         data['head_motion'] = self.head.summary()
-                result = {'content': [{'type': 'text', 'text': json.dumps(data,
-                           ensure_ascii=False, allow_nan=False)}], 'isError': error}
+                images = data.pop('_mcp_images', None) if isinstance(data, dict) else None
+                content = [{'type': 'text', 'text': json.dumps(data, ensure_ascii=False, allow_nan=False)}]
+                if images and not error and params.get('name') == 'vision_capture':
+                    content.extend({'type': 'image', 'mimeType': img['mimeType'], 'data': img['data']}
+                                   for img in images)
+                result = {'content': content, 'isError': error}
             else:
                 return web.json_response({'jsonrpc': '2.0', 'id': rid,
                     'error': {'code': -32601, 'message': 'Method not found'}})
@@ -735,6 +755,7 @@ class Adapter:
             'grippers': {name: owner.info() for name, owner in self.grippers.items() if name in self.enabled or 'gripper' in self.enabled},
             'camera': self.camera.info() if 'camera' in self.enabled else None,
             'cameras': cameras,
+            'vision_capture': self.vision_capture.info() if 'vision_capture' in self.enabled else None,
             'configuration': dict(self.reader.configuration),
             'imu_subscription': getattr(self.reader, 'imu_subscription', None),
             'robot_connected': self.reader.connected, 'registered_mcp_id': self.registered_id,

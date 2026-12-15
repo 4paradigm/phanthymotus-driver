@@ -32,7 +32,7 @@ import yaml
 
 def load_settings():
     from camera import CAMERA_SOURCES
-    from device import ACTUATORS, IMAGE_SOURCES, SENSOR_TOPICS
+    from device import ACTUATORS, READ_ONLY_CARDS
     path = Path(os.environ.get('CONFIG_PATH', Path(__file__).with_name('config.yaml')))
     config = yaml.safe_load(path.read_text())
     if not isinstance(config, dict) or config.get('mcp_port') != 15791:
@@ -64,8 +64,7 @@ def load_settings():
     if settings['stale_after_seconds'] < settings['poll_interval_seconds']:
         raise ValueError('Stale threshold must cover the poll interval')
     plugins = config.get('plugins', {})
-    sensors = set(SENSOR_TOPICS) | set(IMAGE_SOURCES)
-    allowed = ACTUATORS | sensors
+    allowed = ACTUATORS | READ_ONLY_CARDS
     if not isinstance(plugins, dict) or set(plugins) - allowed:
         raise ValueError('Only TRON2 sensor, arm_control and gripper plugins may be configured')
     enabled = []
@@ -74,7 +73,7 @@ def load_settings():
             raise ValueError('Expected boolean enabled for ' + name)
         if value['enabled']:
             enabled.append(name)
-    if not set(enabled) & sensors:
+    if not set(enabled) & READ_ONLY_CARDS:
         raise ValueError('Enable at least one read-only sensor')
     if 'head_visual_follow' in enabled and (not {'camera','move_head'} <= set(enabled) or not {'joint_state','joints'} & set(enabled)):
         raise ValueError('头部跟随需要joint_state、camera和move_head')

@@ -18,6 +18,7 @@ plugins:
   camera: {enabled: true}
   camera_left: {enabled: true}
   camera_right: {enabled: true}
+  vision_capture: {enabled: true}
   camera_left_depth: {enabled: true}
   camera_right_depth: {enabled: true}
   vision_pick_and_drop: {enabled: true}
