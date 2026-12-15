@@ -4543,8 +4543,9 @@ class MotionPlayPlugin:
             if only_if_active and self._play_action_id is None:
                 return None
             self._settle_active("cancelled", {"reason": reason})
-        return jsonable(self.nodes.rpc.send_motion_command(
-            motion_id="", cmd_end=False, cmd_reset=True))
+            # Keep reserve_player() out until the reset RPC returns, even after ACP cancellation.
+            return jsonable(self.nodes.rpc.send_motion_command(
+                motion_id="", cmd_end=False, cmd_reset=True))
 
     def stop(self):
         # 插件生命周期卸载：有动作在跑就先物理停掉并结算，
@@ -6868,14 +6869,12 @@ def build_plugins(config, namespace, ros2):
     if enabled("teleop_control"):
         from agibot.A3.teaching import teaching_plugin
         from agibot.A3.teleop_process import TeleopProcessCard
-        from agibot.A3.teleop_speed import PlaybackSpeedCard
 
         if config.get("arm_output_lock"):
             teleop_config = {**teleop_config, "arm_output_lock": config["arm_output_lock"]}
         control = TeleopProcessCard(teleop_config, namespace, ros2.executor_core)
         plugins["teleop_control"] = control
         plugins["a3_teaching"] = teaching_plugin(control)
-        plugins["motion_speed_control"] = PlaybackSpeedCard(control)
     if enabled("hand_control"):
         plugins["hand_control"] = HandControlPlugin(nodes)
     if enabled("head_control"):

@@ -1,10 +1,12 @@
 """双臂轨迹兼容性、完整性和时长边界。"""
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
 from pathlib import Path
 import sys
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -141,6 +143,107 @@ class TrajectoryFiles(unittest.TestCase):
         self.assertEqual(self.store.names(), [other.name])
         self.assertEqual(other.read_bytes(), raw)
 
+    def _named_copy(self, title):
+        path = self.path.with_name(f"a3-{title}-{Capture().filename[3:]}")
+        path.write_bytes(self.path.read_bytes())
+        return path
+
+    def test_conflicts_use_trimmed_case_sensitive_titles_and_exclude_self_and_links(self):
+        self.store.save(self.capture)
+        first, second = self._named_copy(" 测试A "), self._named_copy("测试A")
+        lower = self._named_copy("测试a")
+        link = self.path.with_name("a3-测试A-" + Capture().filename[3:])
+        link.symlink_to(first)
+        name = self.path.name
+        self.assertEqual(self.store.conflicts(name, "  测试A  "), sorted([first.name, second.name]))
+        self.assertEqual(self.store.conflicts(name, "测试a"), [lower.name])
+        self.assertEqual(self.store.conflicts(second.name, "测试A"), [first.name])
+        original = self.store.identity(first.name)
+        self.assertEqual(self.store.rename(first.name, "测试A", original), first.name)
+        self.assertEqual(self.store.identity(first.name), original)
+        with self.assertRaisesRegex(ValueError, "recording_name_exists"):
+            self.store.rename(name, "测试A", self.store.identity(name))
+        with self.assertRaisesRegex(ValueError, "recording_name_exists"):
+            self.store.overwrite(name, second.name, self.store.identity(name), self.store.identity(second.name))
+        new = self.store.rename(name, "  新名  ", self.store.identity(name))
+        self.assertEqual(new, "a3-新名-" + name[3:])
+        self.assertEqual(self.store.conflicts(new, "新名"), [])
+
+    def test_two_stores_cannot_create_the_same_title_concurrently(self):
+        self.store.save(self.capture)
+        other = self._named_copy("旧名")
+        ready = threading.Barrier(2)
+
+        def rename(filename):
+            store = trajectory_store(self.path.parent)
+            identity = store.identity(filename)
+            ready.wait(2)
+            try:
+                return store.rename(filename, "同名", identity)
+            except ValueError as exc:
+                return str(exc)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(rename, (self.path.name, other.name)))
+        names = self.store.names()
+        self.assertEqual(len(names), 2)
+        winner, = [name for name in names if self.store.title(name) == "同名"]
+        self.assertCountEqual(results, [winner, "recording_name_exists"])
+
+    def test_overwrite_keeps_target_name_and_moves_source_only_on_success(self):
+        self.store.save(self.capture)
+        target = self._named_copy("抬臂")
+        self.capture.append(20_000_010, (.008,) + (0.,) * 13)
+        self.store.save(self.capture)
+        source_id, target_id = self.store.identity(self.path.name), self.store.identity(target.name)
+        args = self.path.name, target.name, source_id, target_id
+        with patch.object(trajectory.os, "replace", side_effect=PermissionError), self.assertRaises(PermissionError):
+            self.store.overwrite(*args)
+        self.assertEqual(self.store.identity(self.path.name), source_id)
+        self.assertEqual(self.store.identity(target.name), target_id)
+        self.assertEqual(self.store.overwrite(*args), target.name)
+        self.assertEqual(self.store.names(), [target.name])
+        self.assertEqual(self.store.identity(target.name)[:2], source_id[:2])
+        self.assertEqual(self.store.load(target.name), self.capture.frames)
+
+    def test_overwrite_rechecks_source_and_target_after_conflict_scan(self):
+        self.store.save(self.capture)
+        target = self._named_copy("示范")
+        scan = self.store._names
+        for path in (self.path, target):
+            args = self.path.name, target.name, self.store.identity(self.path.name), self.store.identity(target.name)
+            def replace_after_scan(*a, **kw):
+                result = scan(*a, **kw)
+                self._named_copy("替换").replace(path)
+                return result
+            with patch.object(self.store, "_names", side_effect=replace_after_scan), \
+                    self.assertRaisesRegex(ValueError, "recording_changed"):
+                self.store.overwrite(*args)
+            self.assertTrue(self.path.exists() and target.exists())
+
+    def test_overwrite_rejects_bad_paths_unnamed_targets_and_link_swaps(self):
+        self.store.save(self.capture)
+        target = self._named_copy("示范")
+        src, dst = self.path.name, target.name
+        ids = self.store.identity(src), self.store.identity(dst)
+        for a, b in ((src, "../" + dst), ("../" + src, dst), (dst, dst), (dst, src)):
+            with self.subTest(a=a, b=b), self.assertRaises(ValueError):
+                self.store.overwrite(a, b, *ids)
+        for path in (self.path, target):
+            for symlink in (True, False):
+                ids = self.store.identity(src), self.store.identity(dst)
+                backup = path.with_suffix(".backup")
+                path.rename(backup)
+                if symlink:
+                    path.symlink_to(backup)
+                else:
+                    os.link(backup, path)
+                with self.assertRaisesRegex(ValueError, "invalid_trajectory_file"):
+                    self.store.overwrite(src, dst, *ids)
+                self.assertTrue(self.path.exists() and target.exists() and backup.exists())
+                path.unlink()
+                backup.rename(path)
+
     def test_mutations_reject_invalid_names_stale_confirmation_and_occupied_target(self):
         self.store.save(self.capture)
         name = self.path.name
@@ -148,6 +251,8 @@ class TrajectoryFiles(unittest.TestCase):
         for title in (None, "", "  ", "../别的", "a/b", "x\\y", "a\nb", "a" * 49, "⭐"):
             with self.subTest(title=title), self.assertRaisesRegex(ValueError, "invalid_recording_title"):
                 self.store.rename(name, title, original)
+            with self.assertRaisesRegex(ValueError, "invalid_recording_title"):
+                self.store.conflicts(name, title)
         for invalid in ("../" + name, str(self.path), "a3-   -" + name[3:]):
             with self.assertRaisesRegex(ValueError, "invalid_trajectory_filename"):
                 self.store.delete(invalid, original)

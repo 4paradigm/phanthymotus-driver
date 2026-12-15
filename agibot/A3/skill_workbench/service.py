@@ -119,7 +119,7 @@ class TeachingPlugin:
                             "draft_open": (["draft_id"], "继续验证导入草稿，不执行动作")})
         if getattr(self.adapter, "presentation", {}).get("manage_recordings"):
             actions.update({
-                "name_recording": (["draft_id", "name"], "命名当前录制文件"),
+                "name_recording": (["draft_id", "name", "execute", "preview_id"], "命名当前录制，重名时可确认覆盖"),
                 "delete_recording": (["filename", "execute", "preview_id"], "预览或确认删除未被技能引用的录制"),
             })
         persistent = hasattr(self.adapter, 'execution_binding')

@@ -80,17 +80,19 @@ class FakeControl:
             if current and current["action_id"] == args["action_id"]:
                 return dict(current)
             return {"state": "error", "error": "unknown_action_id"}
-        if action == "stop":
-            self.calls.append((action, None, args))
-            if self.status["recording"]:
-                self.capture.finish("stopped")
-                saved = (self.store.save(self.capture) if len(self.capture.frames) >= 2 else
-                         {**self.capture.status(), "complete": False, "reason": "recording_too_short"})
-                self.status.update(state="idle", recording=None, last_recording=saved, session_id=None, session=None)
-            if current and current["status"] == "running":
-                current.update(status="cancelled", result={"reason": "stopped"})
-            return {"state": "idle", "authority_released": True}
         raise AssertionError(action)
+
+    def stop_teaching(self):
+        self.calls.append(("stop_teaching", None, {}))
+        if self.status["recording"]:
+            self.capture.finish("stopped")
+            saved = (self.store.save(self.capture) if len(self.capture.frames) >= 2 else
+                     {**self.capture.status(), "complete": False, "reason": "recording_too_short"})
+            self.status["last_recording"] = saved
+        if self.last_action and self.last_action["status"] == "running":
+            self.last_action.update(status="cancelled", result={"reason": "stopped"})
+        self.status.update(state="idle", recording=None, session_id=None, session=None, output_active=False)
+        return self.info()
 
 
 class TeachingTests(unittest.TestCase):
@@ -251,6 +253,95 @@ class TeachingTests(unittest.TestCase):
         with self.assertRaises(DELETE_ERRORS):
             self.call("delete_recording", **self.delete_args(draft["recording"]["filename"]))
         self.assertEqual(self.control.store.load(draft["recording"]["filename"]), original)
+
+    def duplicate_title(self):
+        source = self.record()
+        store = self.control.store
+        original = Capture()
+        original.frames = [(0, (0.,)*14), (10_000_000, (0.,)*14)]
+        store.save(original)
+        target = store.rename(original.filename, "抬手", store.identity(original.filename))
+        self.name_args = dict(name="抬手", draft_id=self.draft_id)
+        return source, target
+
+    def test_duplicate_title_can_be_changed_without_losing_either_recording(self):
+        source, target = self.duplicate_title()
+        store = self.control.store
+        before = [store.identity(f) for f in (source, target)]
+        warning = self.call("name_recording", **self.name_args)
+        self.assertTrue(warning["conflict"])
+        self.assertFalse(warning["executed"])
+        self.assertEqual((warning["filename"], warning["frames"], warning["duration_seconds"]), (target, 2, .01))
+        self.assertEqual([store.identity(f) for f in (source, target)], before)
+        renamed = self.call("name_recording", draft_id=self.draft_id, name="另一次抬手")
+        self.assertFalse(renamed["overwritten"])
+        self.assertCountEqual(store.names(), [target, renamed["filename"]])
+        with self.assertRaisesRegex(ValueError, "覆盖确认"):
+            self.call("name_recording", **self.name_args, execute=True, preview_id=warning["preview_id"])
+        self.assertEqual(store.identity(target), before[1])
+
+    def test_overwrite_requires_fresh_confirmation_and_updates_draft_and_playback(self):
+        source, target = self.duplicate_title()
+        store = self.control.store
+        frames = store.load(source)
+        with self.assertRaisesRegex(ValueError, "覆盖确认"):
+            self.call("name_recording", **self.name_args, execute=True)
+        preview = self.call("name_recording", **self.name_args)
+        confirm = dict(self.name_args, execute=True, preview_id=preview["preview_id"])
+        with self.assertRaisesRegex(ValueError, "覆盖确认"):
+            self.call("name_recording", **dict(confirm, preview_id="stale"))
+        self.assertCountEqual(store.names(), [source, target])
+        result = self.call("name_recording", **confirm)
+        self.assertTrue(result["overwritten"])
+        self.assertEqual(result["filename"], target)
+        self.assertEqual(store.names(), [target])
+        self.assertEqual(store.load(target), frames)
+        self.assertEqual(self.control.last_recording["filename"], target)
+        self.assertEqual(self.call("inspect", draft_id=self.draft_id)["recording"]["filename"], target)
+        with self.assertRaisesRegex(ValueError, "覆盖确认"):
+            self.call("name_recording", **confirm)
+        self.assertFalse(self.control.plays)
+
+    def test_overwrite_rechecks_both_files_and_cannot_turn_into_a_rename(self):
+        source, target = self.duplicate_title()
+        store = self.control.store
+        for change in (source, target, "expired", "removed"):
+            preview = self.call("name_recording", **self.name_args)
+            if change == "removed":
+                store.delete(target, store.identity(target))
+            elif change != "expired":
+                same = Capture()
+                same.filename, same.frames = change, store.load(change)
+                store.save(same)
+            offset = 61 if change == "expired" else 0
+            with self.subTest(change=change), patch("agibot.A3.teaching.time.monotonic",
+                    return_value=time.monotonic()+offset), self.assertRaisesRegex(ValueError, "覆盖确认"):
+                self.call("name_recording", **self.name_args, execute=True, preview_id=preview["preview_id"])
+            self.assertIn(source, store.names())
+            if change != "removed":
+                self.assertNotEqual(store.load(source), store.load(target))
+
+    def test_skill_reference_and_ambiguous_old_names_offer_no_overwrite(self):
+        source, target = self.duplicate_title()
+        store = self.control.store
+        old = self.call("new", filename=target)
+        self.draft_id = old["id"]
+        self.call("trial", **self.preview())
+        self.complete()
+        self.call("save", draft_id=old["id"], name="已有技能", conditions="路径畅通", effect_confirmed=True)
+        draft = self.call("new", filename=source)
+        args = dict(name="抬手", draft_id=draft["id"])
+        blocked = self.call("name_recording", **args)
+        self.assertIn("引用", blocked["reason"])
+        self.assertNotIn("preview_id", blocked)
+        second = Capture()
+        second.filename = "a3-抬手-" + second.filename[3:]
+        second.frames = store.load(target)
+        store.save(second)
+        ambiguous = self.call("name_recording", **args)
+        self.assertIn("多段同名", ambiguous["reason"])
+        self.assertNotIn("preview_id", ambiguous)
+        self.assertCountEqual(store.names(), [source, target, second.filename])
 
     def test_delete_requires_single_use_confirmation_and_clears_only_matching_draft(self):
         filename = self.record()
@@ -461,6 +552,14 @@ class TeachingTests(unittest.TestCase):
         self.assertEqual((trial["action_id"], trial["status"]), (old["action_id"], "cancelled"))
         self.assertEqual(self.control.status["last_action"]["status"], "running")
 
+    def test_stop_and_plugin_shutdown_use_only_the_teaching_stop(self):
+        self.control.status["motion_player"] = {"state": "stopped", "error": None}
+        result = self.call("stop")
+        self.assertEqual(result, self.control.info())
+        self.assertEqual(result["motion_player"]["state"], "stopped")
+        self.service.stop()
+        self.assertEqual(self.control.calls, [("stop_teaching", None, {})] * 2)
+
     def test_stop_invalidates_preview_and_cancels_only_active_trial(self):
         self.record()
         args = self.preview()
@@ -468,6 +567,8 @@ class TeachingTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "preview"):
             self.call("trial", **args)
         self.assertFalse(self.control.plays)
+        self.control.status.update(state="ready", session_id="next",
+                                   session={"mapped": True, "mapping_epoch": 8})
         result = self.call("trial", **self.preview())
         self.call("stop")
         self.service.observer.join(2)

@@ -8,7 +8,6 @@ from __future__ import annotations
 
 from contextlib import nullcontext
 import os
-from pathlib import Path
 import secrets
 import signal
 import socket
@@ -41,6 +40,8 @@ class TeleopProcessCard:
         self.command = command  # Internal fault fixture injection, never an MCP argument.
         self.lock = threading.Lock()
         self.player = MotionPlayer()
+        self.restore_error = None
+        self.stop_lock = threading.Lock()
         self.player_guard = nullcontext
         self.output_released = True
         self.player_lease = ArmLease(self.plugin_config.get("arm_output_lock") or os.environ.get(
@@ -48,6 +49,7 @@ class TeleopProcessCard:
         self.state_lock = threading.Lock()
         self.cancel = threading.Event()
         self.process = self.channel = None
+        self.saving = False
         self.epoch = None
         self.serial = 0
         self.error = None
@@ -58,20 +60,7 @@ class TeleopProcessCard:
         self.last_recording = None
 
     def get_tool(self):
-        tool = TeleopPreviewCard.get_tool(self)
-        schema = tool["inputSchema"]
-        # Keep service management in the card's operator page, outside the
-        # public teleoperation actions offered to automation.
-        actions = schema["properties"]["action"]
-        actions["enum"] = ["motion_player", *actions["enum"], "player_status", "player_start", "player_stop"]
-        titles = {"motion_player": "motion_player 开关", "set_speed": "实时调速", "speed_info": "查询当前倍速"}
-        actions["oneOf"] = [{"const": a, "title": titles.get(a, a)} for a in actions["enum"]]
-        schema["x-workbench"] = {
-            "protocol": "motus.workbench/1", "title": "A3 · motion_player 开关",
-            "entry": "motion_player", "actions": ["info", "stop", "player_status", "player_start", "player_stop"],
-        }
-        tool["description"] += "遥操前请在本卡选择「motion_player 开关」并点击执行，手动关闭服务。停止项目后手动开启服务。"
-        return tool
+        return TeleopPreviewCard.get_tool(self)
 
     def start(self):
         return self.info()
@@ -79,61 +68,38 @@ class TeleopProcessCard:
     def _idle(self):
         mode = self.plugin_config.get("default_mode", "preview")
         tool = self.get_tool()
-        return {"state": "error" if self.error else "idle", "error": self.error,
+        error = self.restore_error or self.error
+        return {"state": "error" if error else "idle", "error": error,
             "mode": mode, "preview_only": mode != "live", "output_active": False,
             "physical_confirmed": False, "authority_released": None,
             "last_action": self.last_action, "last_recording": self.last_recording,
             "motion_player": self.player.status(),
             "coordinator_pid": None, "topic_in": tool["topic_in"], "topic_out": tool["topic_out"]}
 
-    def _switch_blocked(self):
-        if self.plugin_config.get("default_mode") != "live":
-            return "preview_only"
-        if self.process is not None or (self.last_action and self.last_action["status"] == "running"):
-            return "teleop_active"
+    def _switch_player(self, running):
+        # Serialize with motion_play and the other arm writers only while
+        # switching. The live coordinator will claim the same lease itself.
         if not self.output_released:
-            return "arm_stop_unconfirmed"
-        return None
-
-    def _manual_player(self, action, args):
-        if action == "motion_player":
-            page = Path(__file__).with_name("skill_workbench") / "motion_player.html"
-            return {"protocol": "motus.workbench/1", "html": page.read_text(encoding="utf-8")}
-        if action == "player_status":
-            # No coordinator RPC or arm lease for a read, even during tracking.
-            value = MotionPlayer().refresh()
-            reason = self._switch_blocked() or value["error"]
-            if not reason:
-                try:
-                    with self.player_guard():
-                        pass
-                except RuntimeError as exc:
-                    reason = str(exc)
-            return {"state": value["state"], "can_switch": not reason, "reason": reason}
-        if args.get("execute") is not True:
-            return {"state": "error", "error": "user_confirmation_required"}
-        if not self.lock.acquire(blocking=False):
-            return {"state": "error", "error": "motion_player_arm_output_busy"}
-        try:
-            reason = self._switch_blocked()
-            if reason:
-                return {"state": "error", "error": reason}
-            with self.player_guard():
+            raise RuntimeError("arm_stop_unconfirmed")
+        with self.player_guard():
+            try:
                 self.player_lease.acquire()
-                try:
-                    value = self.player.set_running(action == "player_start")
-                finally:
-                    self.player_lease.release()
-            if value["state"] == "stopped" and self.error in (
-                    "motion_player_port_56444_still_listening", "motion_player_status_unverifiable"):
-                self.error = None
-            return {"state": value["state"], "can_switch": True, "reason": None}
-        except (OSError, ValueError):
-            return {"state": "error", "error": "motion_player_arm_output_busy"}
-        except RuntimeError as exc:
-            return {"state": "error", "error": str(exc)}
-        finally:
-            self.lock.release()
+            except (OSError, ValueError) as exc:
+                raise RuntimeError("motion_player_arm_output_busy") from exc
+            try:
+                self.player.set_running(running)
+            finally:
+                self.player_lease.release()
+
+    def _restart_player(self):
+        if not self.player.restart_pending or not self.output_released:
+            return
+        try:
+            self._switch_player(True)
+            self.restore_error = None
+        except (RuntimeError, OSError) as exc:
+            # Retain the pending restart so a subsequent Control stop can retry.
+            self.restore_error = str(exc) or "motion_player_start_app_failed"
 
     def _rpc(self, action, args, timeout):
         self.serial += 1
@@ -257,8 +223,9 @@ class TeleopProcessCard:
         acp_notify(action_id, status, result, self.PREFIX, retries=2)
 
     def dispatch(self, action, args):
-        if action in ("motion_player", "player_status", "player_start", "player_stop"):
-            return self._manual_player(action, args)
+        # Keep the cancellation token from entry. A queued action cannot
+        # outlive the stop that cancelled it, even if a new project starts.
+        cancel = self.cancel
         if action == "stop":
             self.stop()
             return self.info()
@@ -276,46 +243,32 @@ class TeleopProcessCard:
                 if self.last_action and self.last_action["action_id"] == args.get("action_id"):
                     return dict(self.last_action)
                 return {"state": "error", "error": "unknown_action_id"}
-        if action not in ("start", "record_start", "record_stop", "start_difference", "play", "set_speed", "speed_info"):
+        if action not in ("start", "record_start", "record_stop", "start_difference", "play"):
             return {**self._idle(), "state": "error", "error": "unsupported_preview_action"}
         # The teaching workbench's session binding is not an MCP parameter.
         clean = {k: v for k, v in args.items() if k in (
             "mode", "motion_player_stopped", "input_topic", "instance_id", "filename", "execute")}
         if action == "play" and "speed_scale" in args:
-            clean["speed_scale"] = args["speed_scale"]
-        if action in ("set_speed", "speed_info"):
-            # A play may finish loading while this call waits for the lock.
-            # Bind an implicit request to the action visible at entry, even if idle.
-            clean = {"action_id": args.get("action_id", (self.last_action or {}).get("action_id")),
-                     "speed_scale": args.get("speed_scale")}
+            # Never silently run an old slow-speed request at full speed.
+            return {"state": "error", "error": "use_teaching_for_speed_scale"}
         with self.lock:
+            if cancel.is_set():
+                return {"state": "error", "error": "coordinator_request_cancelled"}
             return self._request(action, clean)
 
     def teaching(self, action, session_id, **args):
+        cancel = self.cancel
         with self.lock:
-            if action not in ("record_start", "finish", "start_difference", "play", "set_speed", "speed_info"):
+            if action not in ("record_start", "finish", "start_difference", "play"):
                 raise ValueError("unsupported_teaching_action")
-            if not session_id or session_id != self.epoch or self.cancel.is_set():
-                if action == "speed_info":
-                    return {"active": False, "speed_scale": 1.}
+            if not session_id or session_id != self.epoch or cancel.is_set():
                 return {"state": "error", "error": "teaching_session_changed"}
-            if action in ("set_speed", "speed_info") and not args.get("action_id"):
-                return {"state": "error", "error": "no_adjustable_replay"}
+            if action == "play" and args.get("execute") is not True:
+                return {"state": "error", "error": "user_confirmation_required"}
             return self._request(action, args)
 
     def _request(self, action, args):
-        adjusting = action in ("set_speed", "speed_info")
-        running = self.last_action and self.last_action["status"] == "running"
-        if adjusting:
-            # The parent serializes admission, completion and tempo RPCs. Never
-            # let a late workbench request adjust the next replay or session.
-            if (not running or not self.process or self.cancel.is_set() or
-                    args.get("action_id") != self.last_action["action_id"]):
-                if action == "speed_info":
-                    return {"active": False, "speed_scale": 1.}
-                return {"state": "error", "error": "no_adjustable_replay"}
-            args = {"speed_scale": args.get("speed_scale")} if action == "set_speed" else {}
-        elif running:
+        if self.last_action and self.last_action["status"] == "running":
             return {"state": "error", "error": "replay_active"}
         initial = action == "start" and self.process is None
         if self.error == "arm_stop_unconfirmed" and self.process is not None:
@@ -327,26 +280,37 @@ class TeleopProcessCard:
                 return {"state": "error", "error": "preview_command_connection_required"}
         elif self.process is None:
             return {"state": "error", "error": "preview_not_running"}
-        if action == "play" and args.get("execute") is not True:
+        if action == "play" and args.get("execute", True) is not True:
             return {"state": "error", "error": "use_inspect_before_replay"}
-        if action in ("play", "set_speed"):
-            # Reject invalid JSON numbers before writing to the coordinator
-            # socket. A bad tempo must not terminate an in-flight session.
+        if action == "play":
+            # Reject invalid Teaching parameters before serializing the RPC.
             try:
                 validate_speed_scale(args.get("speed_scale", 1.))
             except ValueError as exc:
                 return {"state": "error", "error": str(exc)}
+        live_start = initial and self.plugin_config.get("default_mode") == "live"
+        restart_was_pending = self.player.restart_pending
         try:
             if initial:
-                self.cancel.clear()
                 self.error = None
-                if self.plugin_config.get("default_mode") == "live":
-                    self.player.require_stopped()
+                if live_start:
+                    self._switch_player(False)
+                    self.restore_error = None
+                    if self.cancel.is_set():
+                        raise ValueError("coordinator_start_cancelled")
                 self._spawn()
                 if self.cancel.is_set():
-                    return {"state": "error", "error": "coordinator_request_cancelled"}
+                    raise ValueError("coordinator_start_cancelled")
                 self.output_released = False
-            result = self._rpc(action, args, 3. if adjusting else 25.)
+            self.saving = action in ("finish", "record_stop")
+            try:
+                result = self._rpc(action, args, 25.)
+            finally:
+                self.saving = False
+            if live_start and result.get("state") == "ready":
+                # On normal project exit always enable the shared player,
+                # including when it was already stopped before this session.
+                self.player.restart_pending = True
             if self.cancel.is_set():
                 # A concurrent stop owns cleanup. Return the lock to it with
                 # the RPC channel intact so it can obtain the stop receipt.
@@ -356,8 +320,6 @@ class TeleopProcessCard:
                     self.output_released = result.get("output_active") is False
                     raise ValueError(result.get("error") or "preview_start_failed")
                 return result
-            if adjusting:
-                return {**result, "action_id": self.last_action["action_id"]}
             if action == "start":
                 self.input_topic = args["input_topic"]
                 self.error = None
@@ -374,6 +336,8 @@ class TeleopProcessCard:
             self.error = str(exc) or "coordinator_exited"
             self._interrupt()
             self._reap()
+            if live_start and not restart_was_pending:
+                self._restart_player()
             return self._idle()
 
     def _latest_recording(self, result):
@@ -394,21 +358,52 @@ class TeleopProcessCard:
                 value = self._rpc("info", {}, 3.)
                 if self.error:
                     value.update(state="error", error=self.error)
+                player = self.player.status()
+                if value.get("motion_player_stopped") is False:
+                    player = {"state": "unknown", "error": "motion_player_status_unverifiable"}
                 return {**value, "coordinator_pid": self.process.pid, "last_action": self.last_action,
                         "last_recording": self._latest_recording(value.get("last_recording")),
-                        "session_id": self.epoch, "motion_player": self.player.status()}
+                        "session_id": self.epoch, "motion_player": player}
             except Exception as exc:
                 self.error = str(exc)
                 self._interrupt()
                 self._reap()
                 return self._idle()
 
+    def stop_teaching(self):
+        # The workbench's Stop Motion ends arm output, not the canvas project.
+        with self.stop_lock:
+            self._stop(restart_player=False)
+        return self.info()
+
     def stop(self):
+        # Control and Teaching can receive shutdown concurrently. Never
+        # interrupt another stop while it is collecting the release receipt.
+        with self.stop_lock:
+            self._stop(restart_player=True)
+
+    def _wait_for_idle_save(self):
+        # A long recording can still be writing after Teaching has released
+        # both arms. Only give it time to finish if no writer owns the lease.
+        # The normal stop RPC must still confirm release before service startup.
+        if not self.saving or self.plugin_config.get("default_mode") != "live":
+            return False
+        lease = ArmLease(self.player_lease.path)
+        try:
+            lease.acquire()
+        except (OSError, ValueError):
+            return False
+        try:
+            return self.lock.acquire(timeout=5.)
+        finally:
+            lease.release()
+
+    def _stop(self, *, restart_player):
         self.cancel.set()
         # Normal stop requests runtime cleanup first. If a lifecycle call is
         # blocked, interrupt its entire process group instead of waiting on it.
         interrupted = False
-        if not self.lock.acquire(timeout=.15):
+        if not self.lock.acquire(timeout=.15) and not self._wait_for_idle_save():
             if self.process is not None:
                 self._interrupt()
                 interrupted = True
@@ -434,7 +429,10 @@ class TeleopProcessCard:
                     self.error = str(exc) or "coordinator_stop_unconfirmed"
             self._interrupt()
             self._reap()
+            if restart_player:
+                self._restart_player()
         finally:
+            self.cancel = threading.Event()
             self.lock.release()
 
 

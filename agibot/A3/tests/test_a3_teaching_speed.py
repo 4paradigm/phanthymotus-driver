@@ -1,5 +1,4 @@
-"""A3 Teaching speed controls with temporary recordings and a simulated Control card."""
-from contextlib import contextmanager
+"""A3 Teaching previews and fixed playback speeds with a simulated Control card."""
 from pathlib import Path
 import sys
 import tempfile
@@ -36,6 +35,8 @@ class TeachingSpeedTests(unittest.TestCase):
         self.service.observer.join(2)
         self.assertIsNone(self.service.pending)
         saved = self.call("save", dict(self.draft, effect_confirmed=True, name="双臂", conditions="路径畅通"))
+        self.assertIn("speed_scale", saved["skill"]["instruction"])
+        self.assertNotIn("set_speed", saved["skill"]["instruction"])
         return saved["asset_id"]
 
     def test_speed_schema_and_validation_before_any_control_call(self):
@@ -46,13 +47,12 @@ class TeachingSpeedTests(unittest.TestCase):
         for name in ("preview", "run"):
             self.assertIn("speed_scale", actions[name]["params"])
             self.assertNotIn("speed_scale", actions[name]["required"])
-        self.assertEqual(actions["set_speed"]["required"], ["speed_scale"])
-        self.assertIn("speed_info", actions)
-        self.assertTrue({"trial", "speed_info", "set_speed"} <= set(schema["x-workbench"]["actions"]))
+        self.assertIn("trial", schema["x-workbench"]["actions"])
+        self.assertNotIn("action_id", schema["properties"])
+        for names in (actions, schema["x-workbench"]["actions"], schema["properties"]["action"]["enum"]):
+            self.assertTrue({"speed_info", "set_speed"}.isdisjoint(names))
         with patch.object(self.control, "info") as info, patch.object(self.control, "teaching") as request:
-            with self.assertRaisesRegex(ValueError, "missing_speed_scale"):
-                self.call("set_speed", {})
-            for action in ("trial", "preview", "run", "set_speed"):
+            for action in ("trial", "preview", "run"):
                 for value in (True, None, "1", .49, 2.01, float("inf"), float("nan")):
                     with self.subTest(action=action, speed=value), self.assertRaisesRegex(ValueError, "invalid_speed_scale"):
                         self.call(action, {"speed_scale": value})
@@ -98,9 +98,6 @@ class TeachingSpeedTests(unittest.TestCase):
         run = self.call("run", args)
         self.assertEqual(run["speed_scale"], .5)
         self.assertEqual(self.control.plays[-1]["speed_scale"], .5)
-        with patch.object(self.control, "teaching", return_value={"active": False, "speed_scale": 1.}) as request:
-            self.assertFalse(self.call("speed_info", {})["active"])
-            request.assert_called_once_with("speed_info", "epoch", action_id=run["action_id"])
 
     def test_status_does_not_release_the_trial_completion_gate(self):
         result = self.trial()
@@ -110,46 +107,20 @@ class TeachingSpeedTests(unittest.TestCase):
         self.assertEqual(marked_strings(self.call("info", {})), [])
         self.assertEqual(marked_strings(self.service.pending), [])
 
-    def test_implicit_speed_request_cannot_follow_a_trial_change_while_waiting(self):
-        @contextmanager
-        def admit_during_wait():
-            self.service.pending = {"action_id": "new", "session_id": "epoch"}
-            yield
-
-        with patch.object(self.service, "lock", admit_during_wait()), patch.object(self.control, "teaching") as call:
-            with self.assertRaisesRegex(ValueError, "teaching_replay_changed"):
-                self.call("set_speed", {"speed_scale": 2.})
-            call.assert_not_called()
-        self.service.pending = None
-
-    def test_live_speed_uses_original_session_and_action_without_extra_queries(self):
-        ident = self.trial()["action_id"]
-        reply = dict(active=True, action_id=str(ident), speed_scale=.75, current_speed_scale=.92,
-                     requested_speed_scale=.75, min_speed_scale=.5, max_speed_scale=1.)
-        with patch.object(self.control, "info") as info, patch.object(self.control, "teaching", return_value=reply) as request:
-            self.assertEqual(self.call("set_speed", {"action_id": ident, "speed_scale": .75}), reply)
-            request.assert_called_once_with("set_speed", "epoch", action_id=ident, speed_scale=.75)
-            request.reset_mock()
-            self.assertEqual(self.call("speed_info", {"speed_scale": "stale"}), reply)
-            request.assert_called_once_with("speed_info", "epoch", action_id=ident)
-            request.reset_mock()
-            with self.assertRaisesRegex(ValueError, "teaching_replay_changed"):
-                self.call("set_speed", {"action_id": "old", "speed_scale": 1.})
-            self.assertFalse(self.call("speed_info", {"action_id": "old"})["active"])
+    def test_stale_live_speed_actions_cannot_affect_a_running_trial_or_block_stop(self):
+        trial = self.trial(speed_scale=.75)
+        self.assertNotIn("session_id", self.service.pending)
+        with patch.object(self.control, "teaching") as request:
+            for action in ("set_speed", "speed_info"):
+                with self.assertRaisesRegex(ValueError, "unknown_teaching_action"):
+                    self.call(action, {"action_id": trial["action_id"], "speed_scale": 2.})
             request.assert_not_called()
-            info.assert_not_called()
-
-    def test_other_controls_replay_is_out_of_scope_and_hidden_field_is_ignored(self):
-        self.control.status["last_action"] = {"status": "running", "action_id": "direct"}
+        self.assertEqual([p["speed_scale"] for p in self.control.plays], [.75])
         args = {"speed_scale": "hidden"}
         self.assertTrue(self.call("info", args)["busy"])
         self.assertEqual(args, {"speed_scale": "hidden"})
-        with patch.object(self.control, "teaching") as request:
-            self.assertEqual(self.call("speed_info", args), {"active": False, "speed_scale": 1.})
-            with self.assertRaisesRegex(ValueError, "no_active_teaching_replay"):
-                self.call("set_speed", {"speed_scale": 1., "action_id": "direct"})
-            request.assert_not_called()
         self.assertEqual(self.call("stop", args)["state"], "idle")
+        self.assertEqual(self.control.last_action["status"], "cancelled")
 
 
 if __name__ == "__main__":

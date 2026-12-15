@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import io
 import json
@@ -36,10 +37,24 @@ def _recording_name(filename):
     return match
 
 
+def _validated_title(title):
+    title = title.strip() if isinstance(title, str) else ""
+    if not re.fullmatch(_TITLE, title):
+        raise ValueError("invalid_recording_title")
+    return title
+
+
 def _identity(meta, links=1):
     if not stat.S_ISREG(meta.st_mode) or meta.st_nlink != links:
         raise ValueError("invalid_trajectory_file")
     return meta.st_dev, meta.st_ino, meta.st_size, meta.st_mtime_ns, meta.st_ctime_ns
+
+
+def _check_identity(fd, filename, expected):
+    current = _identity(os.lstat(filename, dir_fd=fd))
+    if current != expected:
+        raise ValueError("recording_changed")
+    return current
 
 
 def _encode(value):
@@ -220,31 +235,45 @@ class TrajectoryStore:
         return validated
 
     @contextmanager
-    def _folder(self):
+    def _folder(self, *, write=False):
         fd = os.open(self.directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
+            # 协调进程和工作台共用目录。重名检查和最终变更须在同一把锁内完成。
+            fcntl.flock(fd, fcntl.LOCK_EX if write else fcntl.LOCK_SH)
             yield fd
         finally:
             os.close(fd)
 
     @staticmethod
     def title(filename):
-        return _recording_name(filename)["title"] or ""
+        return (_recording_name(filename)["title"] or "").strip()
+
+    def _names(self, fd, *, exclude=None, title=None):
+        names = []
+        for name in os.listdir(fd):
+            try:
+                display = self.title(name)
+                if name == exclude or (title is not None and display != title):
+                    continue
+                _identity(os.lstat(name, dir_fd=fd))
+            except (FileNotFoundError, ValueError):
+                continue
+            names.append(name)
+        return sorted(names)
 
     def names(self):
-        names = []
         try:
             with self._folder() as fd:
-                for name in os.listdir(fd):
-                    try:
-                        _recording_name(name)
-                        _identity(os.lstat(name, dir_fd=fd))
-                    except (FileNotFoundError, ValueError):
-                        continue
-                    names.append(name)
+                return self._names(fd)
         except FileNotFoundError:
             return []
-        return sorted(names)
+
+    def conflicts(self, filename, title):
+        _recording_name(filename)
+        title = _validated_title(title)
+        with self._folder() as fd:
+            _identity(os.lstat(filename, dir_fd=fd))
+            return self._names(fd, exclude=filename, title=title)
 
     def identity(self, filename):
         _recording_name(filename)
@@ -253,15 +282,15 @@ class TrajectoryStore:
 
     def rename(self, filename, title, expected_identity):
         match = _recording_name(filename)
-        if not isinstance(title, str) or not title.strip() or not re.fullmatch(_TITLE, title):
-            raise ValueError("invalid_recording_title")
+        title = _validated_title(title)
         target = f"a3-{title}-{match['id']}.json"
-        with self._folder() as fd:
-            original = _identity(os.lstat(filename, dir_fd=fd))
-            if original != expected_identity:
-                raise ValueError("recording_changed")
-            if target == filename:
-                return target
+        with self._folder(write=True) as fd:
+            matches = self._names(fd, exclude=filename, title=title)
+            original = _check_identity(fd, filename, expected_identity)
+            if self.title(filename) == title:
+                return filename
+            if matches:
+                raise ValueError("recording_name_exists")
             try:
                 os.link(filename, target, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)
             except FileExistsError as exc:
@@ -281,11 +310,25 @@ class TrajectoryStore:
                 raise
         return target
 
+    def overwrite(self, filename, target, expected_identity, target_identity):
+        _recording_name(filename)
+        title = self.title(target)
+        if not title or filename == target or expected_identity == target_identity:
+            raise ValueError("invalid_overwrite_target")
+        with self._folder(write=True) as fd:
+            matches = self._names(fd, exclude=filename, title=title)
+            # 扫描后再检查两份文件，确认期间换过内容或身份都不能覆盖。
+            _check_identity(fd, filename, expected_identity)
+            _check_identity(fd, target, target_identity)
+            if matches != [target]:
+                raise ValueError("recording_name_exists")
+            os.replace(filename, target, src_dir_fd=fd, dst_dir_fd=fd)
+        return target
+
     def delete(self, filename, expected_identity):
         _recording_name(filename)
-        with self._folder() as fd:
-            if _identity(os.lstat(filename, dir_fd=fd)) != expected_identity:
-                raise ValueError("recording_changed")
+        with self._folder(write=True) as fd:
+            _check_identity(fd, filename, expected_identity)
             os.unlink(filename, dir_fd=fd)
 
     def compatibility(self):
@@ -352,7 +395,8 @@ class TrajectoryStore:
                 _recording_checksum({**self._header(), "frames": frames}, handle)
                 handle.flush()
                 os.fsync(handle.fileno())
-                os.replace(temporary, self.directory / capture.filename)
+                with self._folder(write=True) as fd:
+                    os.replace(temporary.name, capture.filename, src_dir_fd=fd, dst_dir_fd=fd)
             finally:
                 temporary.unlink(missing_ok=True)
         return {**capture.status(), "complete": True, "frames": len(frames),

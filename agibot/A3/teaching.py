@@ -25,12 +25,12 @@ class A3TeachingAdapter:
         "prepare_hint": "先连接 PICO 与 teleop_control 并启动画布项目，再检查本体反馈和运控状态。",
         "next_hint": "松开双握把，长按 X+A 一秒确认基准，松键后开始录制。",
         "record_hint": "松握暂停，双松后可长按 X+A 重新标定。松键再双握续录。单段 10 分钟，暂停不计时。",
-        "trial_hint": "确认执行后，双臂会先低速移动到录制起点，再回放轨迹。请确认移至起点、续录衔接和回放路径均畅通。",
+        "trial_hint": "双臂先低速移至起点，再按预设倍速回放。请确认全程路径畅通。",
         "conditions_placeholder": "例如：物体位置与示教时一致，双臂移至起点和回放的路径畅通。",
     }
     replay_instruction = ("先在画布启动 A3 遥操。执行时双臂先低速移动到录制起点，再回放轨迹。"
                           "preview 和 run 传入相同的 speed_scale，默认 1 倍，范围 0.5 到 2 倍。"
-                          "实际倍速受轨迹限速约束。运行中可用 speed_info 查询倍速，用 set_speed 调整本次回放。"
+                          "实际倍速受轨迹限速约束，回放开始后保持不变。"
                           "本次接管确认须覆盖移到起点和回放的完整路径。起点差值仅供显示。")
     checks = (
         ("feedback", "双臂与腰部反馈", "请检查本体连接及关节反馈。"),
@@ -137,7 +137,7 @@ class A3TeachingAdapter:
 
     def stop(self):
         self.preview = None
-        return self.control.dispatch("stop", {})
+        return self.control.stop_teaching()
 
     def compatibility(self):
         return self.store.compatibility()
@@ -196,7 +196,7 @@ class A3TeachingAdapter:
         options = {"speed_scale": requested} if "speed_scale" in args else {}
         result = self._call("play", session, filename=filename, execute=True, expected_mapping=mapping,
                             expected_checksum=recording["sha256"], **options)
-        return {**speed, **result, "session_id": session}
+        return {**speed, **result}
 
     def wait(self, action_id):
         # Only the motion owner sends ACP. A stale observer cannot stop a later session.
@@ -211,31 +211,28 @@ class A3TeachingAdapter:
         return {"action_id": action_id, "status": "error", "result": {"reason": "completion_timeout"}}
 
 
+class _RecordingInUse(ValueError):
+    pass
+
+
 class A3TeachingPlugin(TeachingPlugin):
     delete_preview = None
+    overwrite_preview = None
 
     def get_tools(self):
         tools = super().get_tools()
-        tools[0]["description"] = ("A3 双臂示教技能。preview 和 run 可指定相同的 speed_scale，默认 1 倍。"
-                                   "运行中可用 set_speed 调速，用 speed_info 查询倍速。实际倍速受轨迹限速约束。")
+        tools[0]["description"] = ("A3 双臂示教技能。回放前在 preview 和 run 中指定相同的 speed_scale，默认 1 倍。"
+                                   "实际倍速受轨迹限速约束，回放开始后保持不变。")
         schema = tools[0]["inputSchema"]
         schema["properties"]["speed_scale"] = {
             "type": "number", "minimum": MIN_SPEED_SCALE, "maximum": MAX_SPEED_SCALE, "default": 1.,
             "description": "本次回放倍速，0.5 到 2 倍。更改初始倍速后请重新预览。"}
-        schema["properties"]["action_id"] = {"type": "string", "x-ui-hidden": True}
         for name in ("preview", "run"):
             schema["x-action-params"][name]["params"].append("speed_scale")
-        for name, label, fields in (("set_speed", "实时调速", ["speed_scale"]), ("speed_info", "查询当前倍速", [])):
-            schema["properties"]["action"]["enum"].append(name)
-            schema["properties"]["action"]["oneOf"].append({"const": name, "title": label})
-            schema["x-action-params"][name] = {"params": fields, "required": fields}
-            schema["x-workbench"]["actions"].append(name)
         return tools
 
     def _validate(self, action, args):
         super()._validate(action, args)
-        if action == "set_speed" and "speed_scale" not in args:
-            raise ValueError("missing_speed_scale")
         if "speed_scale" in args:
             validate_speed_scale(args["speed_scale"])
 
@@ -245,26 +242,56 @@ class A3TeachingPlugin(TeachingPlugin):
             result["execution_arguments"]["speed_scale"] = args["speed_scale"]
         return result
 
-    def _speed(self, action, args, expected_id):
-        # Bind both identifiers at admission. A replaced replay must never inherit this request.
-        pending = self.pending or {}
-        ident, session = pending.get("action_id"), pending.get("session_id")
-        if not ident or not session or expected_id != ident:
-            if action == "speed_info":
-                return {"active": False, "speed_scale": 1.}
-            raise ValueError("teaching_replay_changed" if pending else "no_active_teaching_replay")
-        options = {"speed_scale": args["speed_scale"]} if action == "set_speed" else {}
-        return self.adapter._call(action, session, action_id=str(ident), **options)
-
     def _check_references(self, filename):
         if self.adapter.capture and self.adapter.capture[2] == filename:
-            raise ValueError("请先点击「结束录制」取回这段轨迹。")
+            raise _RecordingInUse("请先点击「结束录制」取回这段轨迹。")
         # Read only the small manifests, never deserialize every referenced trajectory.
         for directory, read in ((self.directory, self._asset_metadata),
                                 (self.directory / "drafts", self._load_draft)):
             for path in directory.glob("*.json"):
                 if read(path.stem)["recording"]["filename"] == filename:
-                    raise ValueError("录制已被保存的技能或待验证动作引用，不能改名或删除。")
+                    raise _RecordingInUse("录制已被保存的技能或待验证动作引用，不能改名、覆盖或删除。")
+
+    def _name_conflict(self, args, clip, identity):
+        """Bind explicit overwrite consent to the exact source, destination and draft."""
+        store = self.adapter.store
+        name = args.get("name")
+        matches = store.conflicts(clip["filename"], name)
+        if store.title(clip["filename"]) == name.strip():
+            matches = []
+        confirming = args.get("execute") is True
+        expired = "覆盖确认已失效，请重新输入录制名称。"
+        if confirming:
+            preview = self.overwrite_preview
+            if not preview or args.get("preview_id") != preview[0]:
+                raise ValueError(expired)
+        self.overwrite_preview = None
+        if confirming and len(matches) != 1:
+            raise ValueError(expired)
+        if not matches:
+            return None
+        conflict = {"conflict": True, "name": name.strip(), "executed": False}
+        if len(matches) != 1:
+            return {**conflict, "reason": "已有多段同名录制，无法确定要覆盖的文件，请更改名字。"}
+        target, = matches
+        try:
+            self._check_references(target)
+        except _RecordingInUse as exc:
+            if confirming:
+                raise
+            return {**conflict, "reason": str(exc)}
+        target_identity = store.identity(target)
+        original = store.inspect(target)
+        signature = (args["draft_id"], name, clip["filename"], identity, clip["sha256"],
+                     target, target_identity, original["sha256"])
+        if not confirming:
+            token = secrets.token_hex(16)
+            self.overwrite_preview = token, time.monotonic() + 60, signature
+            return {**conflict, "filename": target, "preview_id": token,
+                    "duration_seconds": original["duration_seconds"], "frames": original["frames"]}
+        if time.monotonic() >= preview[1] or signature != preview[2]:
+            raise ValueError(expired)
+        return {"target": target, "identity": target_identity}
 
     def _manage_recording(self, action, args):
         self._idle()
@@ -283,7 +310,11 @@ class A3TeachingPlugin(TeachingPlugin):
         clip = store.inspect(filename)
         if selected and current["sha256"] != clip["sha256"]:
             raise ValueError("recording_changed_record_again")
-        if not renaming:
+        if renaming:
+            replace = self._name_conflict(args, clip, identity)
+            if replace and replace.get("conflict"):
+                return replace
+        else:
             signature = (filename, identity, clip["sha256"], draft.get("id"))
             if args.get("execute") is not True:
                 token = secrets.token_hex(16)
@@ -300,7 +331,10 @@ class A3TeachingPlugin(TeachingPlugin):
             if (control.last_action or {}).get("status") == "running":
                 raise ValueError("robot_busy_wait_for_completion")
             if renaming:
-                new = store.rename(filename, args.get("name"), identity)
+                if replace:
+                    new = store.overwrite(filename, replace["target"], identity, replace["identity"])
+                else:
+                    new = store.rename(filename, args.get("name"), identity)
                 current.update(filename=new, name=store.title(new))
             else:
                 store.delete(filename, identity)
@@ -308,34 +342,28 @@ class A3TeachingPlugin(TeachingPlugin):
                     self.draft = self.record_started = None
             if (control.last_recording or {}).get("filename") == filename:
                 control.last_recording = dict(control.last_recording, filename=new) if renaming else None
-        self.adapter.preview = self.delete_preview = None
+        self.adapter.preview = self.delete_preview = self.overwrite_preview = None
         if renaming:
-            return {"filename": new, "name": current["name"]}
+            return {"filename": new, "name": current["name"], "overwritten": bool(replace)}
         return {"filename": filename, "deleted": True}
 
     def dispatch(self, action, args):
         # The canvas may retain a hidden speed input after the action changes.
-        if "speed_scale" in args and action not in ("preview", "run", "trial", "set_speed"):
+        if "speed_scale" in args and action not in ("preview", "run", "trial"):
             args = {key: value for key, value in args.items() if key != "speed_scale"}
-        if action not in ("record", "new", "draft_open", "import", "name_recording", "delete_recording",
-                          "set_speed", "speed_info"):
+        if action not in ("record", "new", "draft_open", "import", "name_recording", "delete_recording"):
             return super().dispatch(action, args)
-        if action in ("set_speed", "speed_info"):
-            # A queued request must not pick up a trial started while waiting for this lock.
-            expected_id = args.get("action_id", (self.pending or {}).get("action_id"))
         with self.lock:
             if action in ("new", "draft_open", "import"):
                 result = super().dispatch(action, args)
                 # A different draft cannot finish this draft's auto-saved clip.
                 self.adapter.capture = None
-                self.delete_preview = None
+                self.delete_preview = self.overwrite_preview = None
                 return result
 
             self._validate(action, args)
             if self.closed:
                 raise RuntimeError("teaching_service_closed")
-            if action in ("set_speed", "speed_info"):
-                return self._speed(action, args, expected_id)
             if action in ("name_recording", "delete_recording"):
                 return self._manage_recording(action, args)
             draft = self._current(args)
@@ -351,10 +379,7 @@ class A3TeachingPlugin(TeachingPlugin):
     def _play(self, recording, args, purpose, draft_id=None):
         # Carry the exact digest validated against the draft/asset into the
         # coordinator. A replacement file must never inherit a prior trial.
-        result = super()._play(recording, dict(args, _validated_recording=recording), purpose, draft_id)
-        if result.get("state") == "running":
-            self.pending["session_id"] = result["session_id"]
-        return result
+        return super()._play(recording, dict(args, _validated_recording=recording), purpose, draft_id)
 
 
 def teaching_plugin(control):

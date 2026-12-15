@@ -114,12 +114,12 @@ plugins:
     enabled: true
     # Also carries arm compliance enable/disable/check (former arm_compliance card).
   teleop_control:
-    # 同时注册 teleop_control、a3_teaching 和可选调速卡 motion_speed_control，共用一个双臂控制器。
+    # teleop_control 和 a3_teaching 共用双臂控制器。回放倍速可在 Teaching 中预先设置。
     enabled: true
-    # Canvas default is live 14-DOF teleop (actively verifies MDU motion_player port 56444 is closed,
-    # MOTION mode, estop clear, and no external arm commands). Set default_mode to preview for read-only IK.
+    # live 下，启动智能控制的遥操会话时关闭 motion_player，停止并确认交权后开启，即使原先已关闭。
+    # 实机控制会检查 MDU 56444 端口、MOTION 模式、急停状态及外部双臂指令。
+    # preview 仅做只读逆运动学预览，不切换 motion_player。
     default_mode: "live"
-    # Use the Control card to switch motion_player manually before and after teleop.
   hand_control:
     enabled: true
   head_control:

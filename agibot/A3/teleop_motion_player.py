@@ -1,4 +1,4 @@
-"""A3 Control 卡手动启停 MDU 的 motion_player。"""
+"""A3 实机遥操会话与 MDU motion_player 之间的交接。"""
 
 import errno
 import json
@@ -67,6 +67,7 @@ class MotionPlayer:
 
     def __init__(self):
         self._status = {"state": "unknown", "error": None}
+        self.restart_pending = False
 
     def status(self):
         return self._status.copy()
@@ -87,17 +88,19 @@ class MotionPlayer:
             raise RuntimeError(status["error"])
         return status["state"]
 
-    def require_stopped(self):
-        if self._observe() != "stopped":
-            self._fail("motion_player_port_56444_still_listening")
-
     def set_running(self, running: bool):
         if type(running) is not bool:
             raise RuntimeError("invalid_motion_player_running")
         expected = "active" if running else "stopped"
         if self._observe() == expected:
+            if running:
+                self.restart_pending = False
             return self.status()
 
+        # Roll back only a stop we actually requested if startup fails.
+        # A successful live session always hands back to motion_player.
+        if not running:
+            self.restart_pending = True
         action = "start_app" if running else "stop_app"
         # A lost response does not prove that the manager ignored the request.
         self._status = {"state": "unknown", "error": None}
@@ -122,4 +125,6 @@ class MotionPlayer:
             self._fail("motion_player_status_unverifiable")
         if state != expected:
             self._fail(f"motion_player_{action}_timeout")
+        if running:
+            self.restart_pending = False
         return self.status()

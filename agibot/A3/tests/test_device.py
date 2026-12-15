@@ -25,7 +25,7 @@ import types
 import unittest
 import xml.etree.ElementTree as ET
 import zlib
-from concurrent.futures import Future
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from io import BytesIO
 from pathlib import Path
@@ -405,30 +405,21 @@ class ToolInventoryTests(unittest.TestCase):
         factory.assert_called_once_with(control)
         bundle = DriverBundle(plugins)
         schemas = {tool["name"]: tool["inputSchema"] for tool in bundle.get_all_tools()}
-        self.assertEqual(set(schemas), {"teleop_control", "a3_teaching", "motion_speed_control"})
-        self.assertIs(plugins["motion_speed_control"].control, control)
-        self.assertEqual(schemas["motion_speed_control"]["x-resource"], "a3_replay_tempo")
-        self.assertEqual(bundle.dispatch("motion_speed_control", {"action": "info"})["active"], False)
+        self.assertEqual(set(schemas), {"teleop_control", "a3_teaching"})
         self.assertIsNone(control.process)
         self.assertEqual(schemas["a3_teaching"]["x-resource"], schemas["teleop_control"]["x-resource"])
         schema = schemas["teleop_control"]
-        control_page = schema["x-workbench"]
-        self.assertEqual(control_page["entry"], "motion_player")
-        self.assertEqual(control_page["protocol"], "motus.workbench/1")
-        self.assertTrue({"player_status", "player_start", "player_stop"} <= set(control_page["actions"]))
-        self.assertFalse({"player_start", "player_stop"} & set(schema["x-action-params"]))
-        actions = schema["properties"]["action"]["enum"]
-        visible = [a for a in actions if a == control_page["entry"] or a in schema["x-action-params"]]
-        self.assertEqual(visible, ["motion_player", *schema["x-action-params"]])
-        self.assertEqual(schema["properties"]["execute"]["enum"], [False, True])
-        with patch("agibot.A3.teleop_motion_player._request") as request:
-            panel = bundle.dispatch("teleop_control", {"action": "motion_player", "execute": True})
-            request.assert_not_called()
-        self.assertEqual(panel["protocol"], control_page["protocol"])
-        self.assertIn("关闭 motion_player", panel["html"])
-        self.assertIn("开启 motion_player", panel["html"])
+        self.assertNotIn("x-workbench", schema)
+        self.assertEqual(schema["properties"]["action"]["enum"], [
+            "info", "config", "start", "stop", "record_start", "record_stop", "recordings",
+            "inspect", "start_difference", "play", "action_status"])
+        self.assertEqual(schema["x-action-params"]["play"]["params"], ["filename"])
+        self.assertEqual(set(schema["properties"]), {"action", "input_topic", "filename", "action_id"})
+        speed = schemas["a3_teaching"]["properties"]["speed_scale"]
+        self.assertEqual((speed["minimum"], speed["default"], speed["maximum"]), (.5, 1., 2.))
         workbench = schemas["a3_teaching"]["x-workbench"]
         self.assertEqual(workbench["entry"], "ui")
+        self.assertFalse({"set_speed", "speed_info"} & set(workbench["actions"]))
         page = bundle.dispatch("a3_teaching", {"action": "ui"})
         self.assertEqual(page["protocol"], workbench["protocol"])
         self.assertIn("<html", page["html"])
@@ -442,34 +433,99 @@ class ToolInventoryTests(unittest.TestCase):
         self.assertNotIn("a3_teaching", plugins)
         self.assertNotIn("motion_speed_control", plugins)
 
-    def test_legacy_auto_motion_player_setting_cannot_restore_automation(self):
+    def test_only_live_canvas_start_stops_player_and_spawn_failure_rolls_back(self):
         shipped = yaml.safe_load((DEVICE_DIR / "config.yaml").read_text())
-        self.assertNotIn("auto_motion_player", shipped["plugins"]["teleop_control"])
         config = json.loads(json.dumps(BASE_CONFIG))
-        config["plugins"]["teleop_control"] = {"enabled": True, "default_mode": "live", "auto_motion_player": True}
-        plugins, _ = build_bundle_plugins(config)
-        card = plugins["teleop_control"]
-        with patch("agibot.A3.teleop_motion_player._probe", return_value="active"), \
-                patch("agibot.A3.teleop_motion_player._request") as request:
-            response = card.dispatch("start", {"input_topic": "/teleop/command"})
-            self.assertEqual(response["error"], "motion_player_port_56444_still_listening")
-            card.stop()
-            request.assert_not_called()
-            self.assertIsNone(card.process)
+        config["plugins"]["teleop_control"] = shipped["plugins"]["teleop_control"]
+        operations = []
+        state = "active"
+
+        def switch(action):
+            nonlocal state
+            operations.append(action)
+            state = {"stop_app": "stopped", "start_app": "active"}[action]
+
+        def failed_spawn():
+            operations.append("spawn")
+            raise RuntimeError("coordinator_start_failed")
+
+        with tempfile.TemporaryDirectory() as folder, \
+                patch("agibot.A3.teleop_motion_player._probe", side_effect=lambda: state), \
+                patch("agibot.A3.teleop_motion_player._request", side_effect=switch), \
+                patch("agibot.A3.teleop_process.TeleopProcessCard._spawn", side_effect=failed_spawn):
+            config["arm_output_lock"] = str(Path(folder) / "arm.lock")
+            plugins, _ = build_bundle_plugins(config)
+            bundle = DriverBundle(plugins)
+            bundle.start_all()
+            bundle.get_all_tools()
+            for action in ("config", "info"):
+                self.assertEqual(bundle.dispatch("teleop_control", {"action": action})["state"], "idle")
+            self.assertEqual(operations, [])
+            result = bundle.dispatch("teleop_control", {"action": "start", "input_topic": "/teleop/command"})
+            self.assertEqual(result["error"], "coordinator_start_failed")
+            bundle.stop_all()
+            self.assertEqual(operations, ["stop_app", "spawn", "start_app"])
+            self.assertIsNone(plugins["teleop_control"].process)
 
     def test_service_switch_respects_running_motion_play_and_its_lock(self):
         config = json.loads(json.dumps(BASE_CONFIG))
         config["plugins"]["teleop_control"] = {"enabled": True, "default_mode": "live"}
         config["plugins"]["motion_play"] = {"enabled": True}
-        plugins, _ = build_bundle_plugins(config)
-        card, motion = plugins["teleop_control"], plugins["motion_play"]
-        with patch("agibot.A3.teleop_motion_player._request") as request:
+        with tempfile.TemporaryDirectory() as folder, \
+                patch("agibot.A3.teleop_motion_player._probe", return_value="active"), \
+                patch("agibot.A3.teleop_motion_player._request") as request, \
+                patch("agibot.A3.teleop_process.TeleopProcessCard._spawn") as spawn:
+            config["arm_output_lock"] = str(Path(folder) / "arm.lock")
+            plugins, _ = build_bundle_plugins(config)
+            card, motion = plugins["teleop_control"], plugins["motion_play"]
+            args = {"input_topic": "/teleop/command"}
             with motion._play_lock:
-                self.assertEqual(card.dispatch("player_stop", {"execute": True})["error"], "motion_play_busy")
+                self.assertEqual(card.dispatch("start", args)["error"], "motion_play_busy")
             motion._play_action_id = "ongoing"
-            self.assertEqual(card.dispatch("player_stop", {"execute": True})["error"], "motion_play_busy")
+            self.assertEqual(card.dispatch("start", args)["error"], "motion_play_busy")
             request.assert_not_called()
+            spawn.assert_not_called()
             self.assertFalse(motion._play_lock.locked())
+
+    def test_live_teleop_cannot_switch_player_until_motion_reset_returns(self):
+        config = json.loads(json.dumps(BASE_CONFIG))
+        config["plugins"]["teleop_control"] = {"enabled": True, "default_mode": "live"}
+        config["plugins"]["motion_play"] = {"enabled": True}
+        entered, reply = threading.Event(), threading.Event()
+
+        def reset_rpc(**kwargs):
+            entered.set()
+            self.assertTrue(reply.wait(3.))
+            return {"reset": "confirmed"}
+
+        with tempfile.TemporaryDirectory() as folder:
+            config["arm_output_lock"] = str(Path(folder) / "arm.lock")
+            plugins, _ = build_bundle_plugins(config)
+            card, motion = plugins["teleop_control"], plugins["motion_play"]
+            motion._play_action_id = "ongoing"
+            args = {"input_topic": "/teleop/command"}
+
+            def spawn():
+                card.process = types.SimpleNamespace(pid=None, poll=lambda: None, wait=lambda timeout: 0)
+
+            with patch.object(device, "_acp_notify") as notify, \
+                    patch.object(motion.nodes.rpc, "send_motion_command", side_effect=reset_rpc), \
+                    patch.object(card.player, "set_running") as switch, \
+                    patch.object(card, "_spawn", side_effect=spawn), patch.object(card, "_signal_group"), \
+                    patch.object(card, "_rpc", side_effect=[{"state": "ready"}, {"state": "idle", "released": True}]), \
+                    ThreadPoolExecutor(max_workers=1) as pool:
+                reset = pool.submit(motion.dispatch, "reset", {})
+                try:
+                    self.assertTrue(entered.wait(2.))
+                    notify.assert_called_once_with("ongoing", "cancelled", {"reason": "reset"}, "motion_play")
+                    self.assertEqual(card.dispatch("start", args)["error"], "motion_play_busy")
+                    switch.assert_not_called()
+                finally:
+                    reply.set()
+                self.assertEqual(reset.result(timeout=2.), {"reset": "confirmed"})
+                self.assertEqual(card.dispatch("start", args)["state"], "ready")
+                switch.assert_called_once_with(False)
+                card.stop()
 
     def test_image_packages_local_teaching_workbench(self):
         manifest = yaml.safe_load((DEVICE_DIR / "driver.yaml").read_text())
@@ -481,8 +537,11 @@ class ToolInventoryTests(unittest.TestCase):
         copied = {source for line in dockerfile.splitlines()
                   if line.startswith("COPY ") and line.endswith("/work/agibot/A3/")
                   for source in line.split()[1:-1]}
-        self.assertTrue({"teaching.py", "teleop_motion_player.py", "teleop_speed.py"} <= copied)
-        self.assertIn("motion_speed_control", {card["name"] for card in manifest["cards"]})
+        self.assertTrue({"teaching.py", "teleop_motion_player.py"} <= copied)
+        self.assertNotIn("teleop_speed.py", copied)
+        cards = {card["name"] for card in manifest["cards"]}
+        self.assertTrue({"teleop_control", "a3_teaching"} <= cards)
+        self.assertNotIn("motion_speed_control", cards)
 
     def test_robot_discovery_servers_in_deployed_service(self):
         service = yaml.safe_load((DEVICE_DIR / "deploy/service.yml").read_text())

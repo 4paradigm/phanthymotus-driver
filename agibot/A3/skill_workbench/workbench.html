@@ -29,13 +29,11 @@ footer {position:fixed;bottom:0;left:0;right:0;display:flex;align-items:center;j
 footer.managing {z-index:4}
 .record-summary.managed>div:first-of-type {flex:1 1 150px;min-width:0;overflow-wrap:anywhere}
 .load.managed select {flex:1 1 180px}
-.speed {margin-top:16px;font-size:13px}
-.speed .row {flex-wrap:wrap;gap:8px}
-.speed label {font-weight:600;margin-right:auto}
+.speed {margin-top:8px;gap:6px 12px}
+.speed label {align-self:center}
+.speed .row {gap:6px}
 .speed input {width:84px;padding:8px 10px;background:var(--input);border:1px solid var(--line);border-radius:6px;font-variant-numeric:tabular-nums}
-.speed button {padding:8px 12px}
-.speed small {display:block;margin-top:6px}
-#speed-status {margin-top:8px;font-variant-numeric:tabular-nums}
+.speed small {grid-column:1/-1;margin-top:0}
 #confirm {overflow:auto;grid-template-columns:minmax(0,1fr)}
 #confirm-speed {margin-top:10px;font-weight:600}
 @media(max-width:480px){.recording-dialog {padding:14px 14px 150px}.recording-dialog .confirm-box {padding:18px}.recording-dialog .row {gap:8px}.recording-dialog button {padding:9px 12px}}
@@ -65,19 +63,18 @@ footer.managing {z-index:4}
       </div>
     </div>
       <div class="panel"><h2 class="section-title">试运行检查</h2><div class="check-row"><span>录制完整性</span><span id="clip-check" class="check-result">待检查</span></div><div class="check-row"><span>起点状态</span><span id="start-hint" class="check-result">待检查</span></div><div class="check-row"><span>物体布置与本次接管</span><span class="check-result">执行前确认</span></div>
-        <div class="speed">
-          <div class="row">
-            <label for="speed-scale">回放倍速</label>
-            <input id="speed-scale" type="number" inputmode="decimal" value="1" min="0.5" max="2" step="any" required aria-describedby="speed-hint"><span>×</span>
-            <button id="apply-speed" hidden disabled>应用倍速</button>
-          </div>
-          <small id="speed-hint">可输入 0.5–2，1 为原速。</small>
-          <p id="speed-status" role="status" hidden></p>
-        </div>
         <div class="trial-actions"><button id="inspect-btn">检查起点</button><button id="trial-btn" class="primary" disabled>开始试运行</button></div></div>
       <details id="motion-details" class="details-card"><summary>动作详情</summary><div class="chart"><div class="row between"><small>关节变化 · 相对起点</small><small id="cursor-time">0.00 s</small></div><svg id="plot" viewBox="0 0 620 210" role="img" aria-label="双臂目标关节相对起点的变化曲线"></svg><div class="legend"><span><i style="background:#C4673A"></i>左臂</span><span><i style="background:#78716C"></i>右臂</span><span>单位 °</span></div><input id="scrub" type="range" min="0" max="100" value="0" aria-label="浏览录制时间"></div><div id="frame-values" class="table-wrap"></div><div id="start-values" class="table-wrap"></div></details>
       <button id="again-btn" class="link" style="font-size:12px;margin-top:12px">重新录制</button>
-    </div><aside class="panel soft"><h3 id="trial-status" class="outcome" role="status">等待试运行</h3><p id="trial-help" class="note">先检查起点，再按设定倍速回放。</p><div id="import-summary" hidden><h3 id="import-name"></h3><label id="import-auto-row" class="effect" hidden><input id="import-auto-execute" type="checkbox"><span>启用后允许自动执行</span></label><p id="import-auto-hint" class="note" hidden></p><p id="import-conditions" class="note"></p><p class="note">点击“开始试运行”即确认本次路径与活动空间畅通、其他控制已停止，并允许接管双臂。</p><p class="note">可关闭页面稍后验证。回到本卡的“录制技能”，展开“待验证动作”继续验证。</p></div><label id="effect-label" class="effect"><input id="effect" type="checkbox" disabled><span>已观察真机，动作效果符合预期</span></label></aside>
+    </div><aside class="panel soft"><h3 id="trial-status" class="outcome" role="status">等待试运行</h3><p id="trial-help" class="note">先检查起点，再按设定倍速回放。</p>
+        <div class="check-row speed" id="trial-speed">
+          <label for="speed-scale">回放倍速</label>
+          <div class="row">
+            <input id="speed-scale" type="number" inputmode="decimal" value="1" min="0.5" max="2" step="any" required aria-describedby="speed-hint"><span>×</span>
+          </div>
+          <small id="speed-hint">可输入 0.5–2，1 为原速。</small>
+        </div>
+      <div id="import-summary" hidden><h3 id="import-name"></h3><label id="import-auto-row" class="effect" hidden><input id="import-auto-execute" type="checkbox"><span>启用后允许自动执行</span></label><p id="import-auto-hint" class="note" hidden></p><p id="import-conditions" class="note"></p><p class="note">点击“开始试运行”即确认本次路径与活动空间畅通、其他控制已停止，并允许接管双臂。</p><p class="note">可关闭页面稍后验证。回到本卡的“录制技能”，展开“待验证动作”继续验证。</p></div><label id="effect-label" class="effect"><input id="effect" type="checkbox" disabled><span>已观察真机，动作效果符合预期</span></label></aside>
   </section>
   <section id="save" hidden>
     <div id="skill-form" class="layout"><div class="panel"><h2 class="section-title">保存为技能</h2><label class="field"><span>技能名称</span><input id="skill-name" maxlength="100" placeholder="例如：零件放入托盘"></label><label class="field" style="margin-bottom:0"><span>使用条件</span><textarea id="skill-conditions" maxlength="1000" placeholder="例如：零件和托盘位置固定，双臂已恢复录制起点。"></textarea></label></div><aside class="panel soft"><div class="aside-block"><h3 class="success">✓ 试运行与效果已确认</h3></div><div id="compatibility-panel" class="aside-block" hidden><h3>适用设备</h3><p id="compatibility-label"></p><p class="note">型号与完整动作会一起保存在动作包中。</p></div><div id="save-auto-row" class="aside-block" hidden><label class="effect"><input id="save-auto-execute" type="checkbox"><span>保存后允许自动执行</span></label><p id="save-auto-hint" class="note"></p></div><div class="aside-block"><h3>以后可以这样说</h3><span id="phrase-preview" class="phrase">填写技能名称</span><p class="note">保存后加入现有技能库。</p></div></aside></div>
@@ -93,12 +90,21 @@ footer.managing {z-index:4}
   <div class="confirm-box" role="dialog" aria-labelledby="recording-name-title">
     <h2 id="recording-name-title">给录制命名</h2>
     <p id="recording-name-hint">录制已保存。现在可以命名，也可以稍后在试运行页改名。</p>
-    <label class="field"><span>录制名称</span>
+    <label class="field" id="recording-name-field"><span>录制名称</span>
       <input id="recording-name" maxlength="48" autocomplete="off" placeholder="例如：双臂抬起 01" aria-describedby="recording-name-format recording-name-error">
       <small id="recording-name-format">最多 48 个字，支持中文、英文字母、数字、空格、下划线和短横线。</small>
     </label>
+    <div id="recording-name-conflict" role="alert" hidden>
+      <p class="technical" id="recording-original-file"></p>
+      <p class="note warning" id="recording-name-warning"></p>
+    </div>
     <div class="error" id="recording-name-error" role="alert" hidden></div>
-    <div class="row"><button id="recording-name-cancel">保留默认名</button><button id="recording-name-save" class="primary">保存名称</button></div>
+    <div class="row">
+      <button id="recording-name-cancel">保留默认名</button>
+      <button id="recording-name-overwrite" class="stop" hidden>覆盖原文件</button>
+      <button id="recording-name-change" class="primary" hidden>更改名字</button>
+      <button id="recording-name-save" class="primary">保存名称</button>
+    </div>
   </div>
 </section>
 <section id="delete-recording-dialog" class="confirm-overlay recording-dialog" hidden>
@@ -117,15 +123,11 @@ footer.managing {z-index:4}
   let port, serial=0, pending=new Map(), status={}, draft={}, stage=0, busy=false, online=false, initialized=false;
   let preview, plotData, plottedId, inspection, checks, checkedAt=0, installed=false, approvedTrial, refreshVersion=0;
   let inspectedImport, autoExecuteChoice=null;
-  let speedInfo, speedRequest, speedEdited=false, trialVersion=0;
+  let trialVersion=0;
   let fileDialog, fileVersion=0;
   const errors={replay_start_mismatch_no_automatic_return:'起点不匹配，请手动恢复双臂与夹爪后重试。',robot_busy_wait_for_completion:'请等待当前动作结束。',successful_trial_required:'请先完成试运行。',complete_recording_required:'尚无完整录制，请结束录制或重新录制。',paired_preview_required:'确认已失效，请重新预览。',teaching_draft_changed_reload:'草稿已在其他页面更改，请重新操作。',teaching_preview_expired:'预览已失效，请重新检查并确认。',live_mapped_teleop_required:'请确认 VR 输入有效，并松握、长按 X+A 建立基准。',live_mapped_teleop_input_required:'请等待有效 VR 输入，并松开双手握键完成映射。',input_timeout_restart_required:'未收到 VR 输入，请检查头显后重新进入遥操。',input_stale_restart_required:'VR 输入已中断，请检查头显后重新进入遥操。',tracking_lost_restart_required:'跟踪已丢失，请恢复跟踪后重新进入遥操。'};
   Object.assign(errors,{
     invalid_speed_scale:'请输入 0.5 至 2 之间的回放倍速。',
-    missing_speed_scale:'请填写回放倍速。',
-    no_active_teaching_replay:'本次试运行已结束。',
-    no_adjustable_replay:'当前回放无法调速。',
-    teaching_replay_changed:'试运行已更换，请核对当前动作。',
     teaching_preview_mismatch:'预览编号不符，请重新预览。',
     start_teaching_teleop_first:'遥操会话已更换，请确认原录制已保存，再重新录制。',
     teaching_session_changed:'遥操会话或映射已更换，请检查当前录制状态后重试。',
@@ -189,29 +191,65 @@ footer.managing {z-index:4}
     $('delete-recording-btn').hidden=!enabled;
     $('delete-recording-btn').disabled=locked || moving || !$('recordings').value;
     $('rename-recording-btn').disabled=$('delete-current-btn').disabled=locked || moving;
-    $('recording-name-save').disabled=$('delete-recording-confirm').disabled=locked || moving;
+    $('recording-name').readOnly=$('recording-name-save').disabled=$('delete-recording-confirm').disabled=locked || moving;
+    $('recording-name-overwrite').disabled=locked || moving || !fileDialog?.conflict?.preview_id;
+    $('recording-name-change').disabled=!!fileDialog?.conflict && busy;
     $('recording-name-cancel').disabled=!!fileDialog?.naming && busy;
   }
   function askName(initial) {
     if(!canEditRecording() || status.busy || fileDialog)return;
-    $('recording-name-title').textContent=initial?'给录制命名':'修改录制名称';
+    $('recording-name').value=currentName();
+    openFileDialog('recording-name-dialog',{naming:true,initial,filename:draft.recording.filename},'recording-name');
+    setNameDialog();
+  }
+  function setNameDialog(conflict=null) {
+    const initial=fileDialog.initial && !conflict;
+    fileDialog.conflict=conflict;
+    $('recording-name-title').textContent=conflict?'已有同名录制「'+conflict.name+'」':initial?'给录制命名':'修改录制名称';
     $('recording-name-hint').hidden=!initial;
     $('recording-name-cancel').textContent=initial?'保留默认名':'取消';
     $('recording-name-error').hidden=true;
-    $('recording-name').value=currentName();
-    openFileDialog('recording-name-dialog',{naming:true,filename:draft.recording.filename},'recording-name');
-    $('recording-name').select();
+    $('recording-name-field').hidden=$('recording-name-save').hidden=!!conflict;
+    $('recording-name-conflict').hidden=$('recording-name-change').hidden=!conflict;
+    $('recording-name-overwrite').hidden=!conflict?.preview_id;
+    if(conflict){
+      $('recording-original-file').hidden=!conflict.preview_id;
+      $('recording-original-file').textContent=conflict.preview_id ?
+        conflict.filename+' · '+conflict.duration_seconds.toFixed(2)+' 秒 · '+conflict.frames+' 帧' : '';
+      $('recording-name-warning').textContent=conflict.preview_id ?
+        '覆盖后，原文件的动作将被当前录制替换。此操作不可撤销。' : conflict.reason || '这段录制不能覆盖，请更改名字。';
+      $('recording-name-change').focus();
+    } else {
+      $('recording-name').focus();
+      $('recording-name').select();
+    }
   }
-  async function saveName() {
+  async function saveName(overwrite=false) {
     const dialog=fileDialog;
-    if(!dialog?.naming || !canEditRecording() || status.busy)return;
+    if(!dialog?.naming || !canEditRecording() || status.busy || !online || !!dialog.conflict!==overwrite)return;
+    const conflict=dialog.conflict;
     const name=$('recording-name').value.trim();
     $('recording-name-error').hidden=true;
     try {
       if(!/^[\u3400-\u4dbf\u4e00-\u9fffA-Za-z0-9 _-]{1,48}$/u.test(name))throw new Error('invalid_recording_title');
-      await call('name_recording',{draft_id:dialog.draftId,name});
+      const args={draft_id:dialog.draftId,name};
+      if(overwrite){
+        if(!conflict.preview_id || conflict.name!==name)return setNameDialog();
+        Object.assign(args,{execute:true,preview_id:conflict.preview_id});
+      }
+      const result=await call('name_recording',args);
+      if(fileDialog!==dialog || name!==$('recording-name').value.trim())return;
+      if(result.name!==name)throw new Error('recording_changed');
+      if(!overwrite && result.conflict===true && result.executed===false){
+        if(result.preview_id && (result.reason || typeof result.preview_id!=='string' || !result.filename || result.filename===dialog.filename ||
+            !Number.isFinite(result.duration_seconds) || !Number.isInteger(result.frames)))throw new Error('recording_changed');
+        return setNameDialog(result);
+      }
+      if(!result.filename || result.conflict || result.executed===false ||
+          (overwrite && (result.overwritten!==true || result.filename!==conflict.filename)))throw new Error('recording_changed');
     } catch(error) {
       if(fileDialog!==dialog)return;
+      if(overwrite)setNameDialog();
       $('recording-name-error').textContent=readable(error.message);
       $('recording-name-error').hidden=false;
       $('recording-name').focus();
@@ -291,8 +329,11 @@ footer.managing {z-index:4}
     table($('frame-values'),['目标','数值'],rows);
   }
   async function inspect() {
+    const version=trialVersion;
     inspection=null;render();
-    const result=await call('inspect',{draft_id:draft.id});inspection=result;plot(result.recording);
+    const result=await call('inspect',{draft_id:draft.id});
+    if(version!==trialVersion)return;
+    inspection=result;plot(result.recording);
     const start=result.start;$('start-values').replaceChildren();
     if(start.joint_delta_deg){
       const rows=start.joint_delta_deg.map((v,i)=>[jointLabel(i),start.target_joints_deg[i].toFixed(3),v.toFixed(3)]);
@@ -301,7 +342,6 @@ footer.managing {z-index:4}
       table($('start-values'),['部位','起点','当前 − 起点'],rows);
     }
   }
-  const runningTrial=()=>draft.trial?.status==='running' ? draft.trial.action_id : null;
   const speedLabel=n=>Number(n.toFixed(3))+'×';
   const validSpeed=n=>Number.isFinite(n) && n>=0.5 && n<=2;
   function selectedSpeed() {
@@ -310,39 +350,17 @@ footer.managing {z-index:4}
     return n;
   }
   function renderSpeed() {
-    const id=runningTrial(),input=$('speed-scale'),n=input.valueAsNumber,valid=validSpeed(n);
-    const live=online && id && speedInfo?.active && speedInfo.action_id===id ? speedInfo : null;
-    const limits=live || inspection?.recording || draft.recording;
+    const input=$('speed-scale'),n=input.valueAsNumber,valid=validSpeed(n);
+    const limits=inspection?.recording || draft.recording;
     const target=Math.max(limits?.min_speed_scale ?? 0.5,Math.min(limits?.max_speed_scale ?? 2,n));
-    const locked=busy || !online || !!preview || !!status.saved;
-    input.disabled=locked || (status.busy && !id);
+    const running=draft.trial?.status==='running';
+    $('trial-speed').hidden=running;
+    input.disabled=busy || !online || !!preview || !!status.saved || !!status.busy || running;
     input.setAttribute('aria-invalid',String(!valid));
     $('speed-hint').classList.toggle('warning',!valid || n!==target);
     $('speed-hint').textContent=!valid ? errors.invalid_speed_scale : n!==target ?
       '受本段轨迹限制，目标倍速将调整为 '+speedLabel(target)+'。' : '可输入 0.5–2，1 为原速。仅本次试运行生效。';
-    $('trial-btn').disabled=locked || status.busy || !!id || !canTrial() || !valid;
-    $('apply-speed').hidden=!id;
-    $('apply-speed').disabled=locked || !valid || !live || n===live.requested_speed_scale;
-    $('speed-status').hidden=!id;
-    $('speed-status').textContent=live && Number.isFinite(live.current_speed_scale) && validSpeed(live.speed_scale)
-      ? '当前 '+speedLabel(live.current_speed_scale)+' · 目标 '+speedLabel(live.speed_scale)
-      : '暂未获取当前倍速';
-  }
-  // 跟随现有 info 刷新，只查询当前试运行，独立于停止和其他操作。
-  async function refreshSpeed() {
-    const id=runningTrial();
-    if(!id){speedRequest=speedInfo=null;return;}
-    if(stage!==2 || busy || speedRequest)return;
-    const request=speedRequest=call('speed_info',{action_id:id});
-    const result=await request.catch(()=>null);
-    if(request!==speedRequest)return;
-    speedRequest=null;
-    if(id!==runningTrial())return;
-    speedInfo=result;
-    if(!speedEdited && result?.active && result.action_id===id && validSpeed(result.requested_speed_scale)){
-      $('speed-scale').value=String(result.requested_speed_scale);
-    }
-    renderSpeed();
+    $('trial-btn').disabled=input.disabled || !canTrial() || !valid;
   }
   function render() {
     const rec=status.recording || {},clip=!!draft.recording,trial=draft.trial,moving=!!status.busy,locked=busy || !online;
@@ -364,7 +382,7 @@ footer.managing {z-index:4}
     }
     const compatible=status.compatibility;
     $('compatibility-panel').hidden=!compatible;
-    $('compatibility-label').textContent=compatible?[compatible.variant || compatible.model,presentation().recording_label,compatible.end_effectors==='fixed_hand'?'固定手':compatible.end_effectors].filter(Boolean).join(' · '):'';
+    $('compatibility-label').textContent=compatible?[compatible.variant || compatible.model,presentation().recording_label,compatible.end_effectors==='palm'?'手掌':compatible.end_effectors==='fixed_hand'?'固定手':compatible.end_effectors].filter(Boolean).join(' · '):'';
     ['prepare','record','review','save'].forEach((id,i)=>{$(id).hidden=i!==stage;});
     document.querySelectorAll('.steps li').forEach((el,i)=>{el.classList.toggle('current',i===stage);el.classList.toggle('done',i<stage);el.querySelector('b').textContent=i<stage?'✓':String(i+1);if(i===stage)el.setAttribute('aria-current','step');else el.removeAttribute('aria-current');});
     $('check-btn').hidden=stage!==0;$('next-btn').hidden=stage!==0;$('to-save-btn').hidden=stage!==2;$('save-btn').hidden=stage!==3 || installed;
@@ -412,12 +430,9 @@ footer.managing {z-index:4}
     for(const key of ['name','conditions'])$('skill-'+key).readOnly=!!status.saved;
     $('footer-hint').textContent=installed?'已加入本机技能库':moving?'请留意机器人，必要时停止动作。':['检查不会启动机器人动作。','结束录制后进入试运行。','先低速移至起点，再按设定倍速回放。','保存后沿用现有技能调用流程。'][stage];
   }
-  function resetSpeed() {
-    speedRequest=speedInfo=null;speedEdited=false;$('speed-scale').value='1';
-  }
   function reset(next) {
     ++trialVersion;
-    resetSpeed();
+    $('speed-scale').value='1';
     closeFileDialog();draft=next;autoExecuteChoice=null;installed=false;preview=null;plottedId=null;plotData=null;inspection=null;inspectedImport=null;checks=null;checkedAt=0;approvedTrial=null;$('effect').checked=false;$('confirm').hidden=true;$('motion-details').open=false;$('start-values').replaceChildren();
   }
   async function refresh() {
@@ -430,10 +445,8 @@ footer.managing {z-index:4}
       const previousTrial=draft.trial;
       draft=status.draft || {};
       // A short trial can finish between polls. Only reset on a transition, never on an idle poll.
-      if(previousTrial?.action_id!==draft.trial?.action_id || previousTrial?.status!==draft.trial?.status){
-        if(!runningTrial() || previousTrial?.status==='running')resetSpeed();
-        else speedEdited=false;
-      }
+      if(draft.trial?.status!=='running' && (previousTrial?.action_id!==draft.trial?.action_id ||
+          previousTrial?.status!==draft.trial?.status))$('speed-scale').value='1';
       if(!initialized || changed){
         stage=draft.recording?2:draft.teleop_id?1:0;initialized=true;
         if(draft.imported){for(const key of ['name','conditions'])$('skill-'+key).value=draft.imported.metadata[key] || '';updatePhrase();}
@@ -461,7 +474,7 @@ footer.managing {z-index:4}
         list.value=complete.some(r=>r.filename===old)?old:'';
       }
       if(status.saved){for(const key of ['name','conditions'])$('skill-'+key).value=status.saved[key];approvedTrial=draft.trial?.action_id;$('effect').checked=true;stage=3;updatePhrase();}
-      render();refreshSpeed();
+      render();
     } catch(error) {if(version!==refreshVersion)return;online=false;checks=null;checkedAt=0;$('connection').textContent='连接中断';$('connection-dot').classList.remove('online');fail(error);render();}
   }
   async function previewAction(action) {
@@ -527,8 +540,11 @@ footer.managing {z-index:4}
   $('recordings').onchange=render;
   $('rename-recording-btn').onclick=()=>askName(false);
   $('recording-name-save').onclick=()=>act(saveName);
+  $('recording-name-change').onclick=()=>{if(fileDialog?.conflict && !busy)setNameDialog();};
+  $('recording-name-overwrite').onkeydown=event=>{if(event.key==='Enter')event.preventDefault();};
+  $('recording-name-overwrite').onclick=()=>{if(fileDialog?.conflict?.preview_id)return act(()=>saveName(true));};
   $('recording-name').onkeydown=event=>{
-    if(event.key==='Enter' && !event.isComposing)$('recording-name-save').click();
+    if(event.key==='Enter' && !event.isComposing && !fileDialog?.conflict && !busy)$('recording-name-save').click();
   };
   $('recording-name-cancel').onclick=$('delete-recording-cancel').onclick=closeFileDialog;
   document.addEventListener('keydown',event=>{
@@ -539,19 +555,13 @@ footer.managing {z-index:4}
   $('delete-recording-confirm').onclick=()=>act(confirmDelete);
   $('load-btn').onclick=()=>act(async()=>{if(!$('recordings').value)throw new Error('请选择完整录制');reset(await call('new',{filename:$('recordings').value}));setStage(2);await inspect();});
   $('inspect-btn').onclick=()=>act(inspect);
-  $('speed-scale').oninput=()=>{speedEdited=true;renderSpeed();};
-  $('apply-speed').onclick=()=>act(async()=>{
-    const action_id=runningTrial(),speed_scale=selectedSpeed();
-    if(!action_id || !speedInfo?.active || action_id!==speedInfo.action_id)throw new Error('no_active_teaching_replay');
-    speedRequest=null;
-    const result=await call('set_speed',{action_id,speed_scale});
-    if(!result.active || result.action_id!==action_id || runningTrial()!==action_id)throw new Error('teaching_replay_changed');
-    speedInfo=result;speedEdited=false;
-  });
+  $('speed-scale').oninput=renderSpeed;
   $('trial-btn').onclick=()=>act(async()=>{
     const version=trialVersion;
     await inspect();
-    if(version===trialVersion)await preflight('trial',version);
+    if(version!==trialVersion)return;
+    if(!canTrial())throw new Error(inspection?.start.error || '请重新检查起点。');
+    await preflight('trial',version);
   });
   $('import-enable-btn').onclick=()=>act(async()=>{
     const result=await request('save',{draft_id:draft.id,effect_confirmed:true,...draft.imported.metadata,...automaticArgs()});

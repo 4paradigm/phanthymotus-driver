@@ -5,7 +5,7 @@
 `teleop_control` 支持两种运行模式，共用同一套隔离协调进程（`teleop_process.py`）、ROS 域隔离桥接（`teleop_bridge.py`）、T3D0 独立数值子进程（`teleop_worker.py`）和参考执行器（`teleop_executor.py`）：
 
 - **`live` 模式（`config.yaml` 默认启用，用于真机 14 关节双臂遥操）**：
-  - 启动实机项目前，先在 Control 的[「motion_player 开关」](#motion_player-手动开关)运维页手动关闭服务。启动时探测 MDU `10.42.10.12:56444`，端口开放或不可达时不启动跟随。
+  - 开启「智能控制」时，已连线的 Control [自动关闭 `motion_player`](#motion_player-自动启停)。若无法确认 MDU `10.42.10.12:56444` 已停止监听，实机遥操不会启动。
   - 实时监测 MDU `GetAction`（`MOTION` / `RUNNING`，4 秒低频查询）、急停开关（三路硬件/无线/软件急停显式解码）及 `/motion/control/arm_joint_command` 外部写入流；任一条件不满足或检测到外部命令立即暂停。
   - 通过共享 `RobotReferenceBus` + `RosJointReferenceWriter` 以 100 Hz 发布完整 14 关节 `JointState`（velocity/effort 置零，严格 `gap_policy=halt`，默认限速 `0.5 rad/s` + `120 ms` 平滑）。
   - 数值跟随使用连续指令种子与 `4 cm / 0.25 rad` 单步上限，避免小步长被静摩擦/重力下垂抵消；腰部平衡微动容差为 `0.15 rad`，超限时优雅暂停提示重标定。
@@ -19,8 +19,8 @@
 
 - **ADU** 只更新 A3 驱动镜像。双臂正逆运动学所需的数值依赖在精简后占约 295 MB，实测 `release.261215.6a7bcba` 镜像总大小为 1,732,836,859 字节。PICO 和 G1 镜像保持原样。
 - **HDU** 由现场运维人员独立安装和更新[转发自启服务](../../scripts/a3-pico-forward/README.md#hdu-开机自启)。更新 A3 容器不会同步 HDU 文件。转发脚本或服务文件变更时，在头显断开后按安装说明更新这两个文件、重新加载 systemd 并重启对应实例，再验证配对页。
-- **Control 直接回放** 的 `play` 动作要求布尔参数 `execute`。画布提供「未确认 / 确认执行」选择框，默认「未确认」。确认本次移至起点和回放的路径畅通后选择「确认执行」。脚本须显式传入 `execute=true`。只读检查仍使用 `inspect` 和 `start_difference`。
-- **[回放倍速](README.md#调整回放倍速)** 可在 Teaching 试运行或运行技能、Control 直接回放时设置，默认 1 倍，范围 0.5～2 倍。运行中可调速。倍速不影响 PICO 输入、录制和低速移至起点。
+- **Control 直接回放** 与 G1 一样，`play` 只填 `filename`。**点「执行」会直接低速移至录制起点，再原速回放，没有二次确认。** 执行前请确认全程路径畅通。只读检查用 `inspect` 和 `start_difference`。
+- **[回放倍速](README.md#调整回放倍速)** 仅在 Teaching 试运行或运行技能前设置，范围 0.5～2 倍，默认 1 倍。回放过程中倍速固定。关节限速继续生效，PICO 输入、录制和低速移至起点不受影响。
 
 实机跟踪沿用 300 ms 输入时效、200 ms 反馈时效和 150 ms 求解预算，取各自到期时间中的最早值。已经发令后，单次调度间隔超过 30 ms 会停发。桥接进程沿用原始指令截止时间。录制不会延长上述时间。
 
@@ -117,20 +117,29 @@ docker run --rm --network none --entrypoint /bin/bash <本项目镜像> -lc \
 部署位置为 ADU，不在 MDU 上安装或运行开发服务。不在机器人宿主机安装数值包或修改 ROS 域、系统配置。
 
 1. 在画布连接 `teleop_device` 输出（`/teleop/command`）与 `teleop_control` 输入。配对沿用[现有 PICO 驱动](../../pico/4ultra/README.md)。头显通过 HDU 访问配对入口时，按 [HDU 开机自启说明](../../scripts/a3-pico-forward/README.md#hdu-开机自启) 设置转发。`config.yaml` 默认 `default_mode: "live"`，只读检查需在驱动配置中设置 `default_mode: "preview"`。
-2. 实机启动前确认机器人无人占用，运控处于 `MOTION/RUNNING`。在 Control 中选择第一个动作「motion_player 开关」，点「执行」打开运维页。若服务运行，点「关闭 motion_player」，确认已关闭后再启动项目。画布 `start` 只接收连线传入的 `input_topic`，运行模式与 `motion_player` 状态不可由调用者覆盖。
+2. 确认机器人无人占用，运控处于 `MOTION/RUNNING`，再开启「智能控制」。画布通过连线传入 `input_topic` 并调用 Control 的 `start`。等待驱动确认 `motion_player` 已关闭且 Control 显示 `ready`。调用者不能覆盖运行模式或服务状态。
 3. 启动后，`teleop_control` 在独立协调进程及隔离域 42/232 桥接进程中运行；启动及每 4 秒持续探测 MDU `:56444` 确认 `motion_player` 未监听，持续监测 `GetAction`（`MOTION`）、三路急停开关和 `/motion/control/arm_joint_command` 外部写入流。任一前提不满足或超时均自动暂停输出。
 4. 松开握把，长按 X+A 1 秒标定。松键后握住两侧 Grip 开始跟随。松开任一握把暂停，双松后重握继续。长按 Y+B 1 秒结束本轮。
 5. 若数值进程异常退出，重新调用画布已有的 `start`。这会重建已退出的求解进程，清除旧目标，等待重新握持。健康会话重复启动不会重建。桥接故障或外部命令侵入时，先查明原因再停止并重启卡片。
 6. 示教请另加 `a3_teaching` 卡片，打开 A3 的[本地工作台](skill_workbench/)。工作台从 G1 复制后独立维护，A3 镜像只需要 A3 目录和 `common`。两张卡共用一个遥操会话。正常回放结束后，按第 4 步重新标定即可继续跟随，无需重新执行 `start`。参见[两张卡片的使用流程](README.md)。
-7. 交给其他人使用前，停止整个项目，确认双臂停稳，再回到「motion_player 开关」运维页，点「开启 motion_player」并确认页面显示「已开启」。启动项目、结束回放或停止项目都不会自动改变服务状态。
+7. 使用结束后关闭「智能控制」。等待 Control 的 `stop` 完成，确认双臂停稳且 `motion_player` 已开启，再交给其他人。
 
-### motion_player 手动开关
+### motion_player 自动启停
 
-在 Control 选择「motion_player 开关」后点「执行」，只会打开运维页并读取 MDU 上 `motion_player` 的实时状态。点「刷新」可重新查询。页面上只有一个开关按钮，服务运行时显示「关闭 motion_player」，服务已停时显示「开启 motion_player」。若状态未知，先检查 MDU 连通性并刷新。若报告 `arm_stop_unconfirmed`，先在现场核实停稳情况。
+部署前须核对 ADU 宿主 `agi` 账号到 MDU `agi@10.42.10.12` 的受限 SSH 密钥授权和主机密钥。沿用只允许执行 `motion_player` 启停请求的授权。驱动通过宿主的 PID 和网络环境核对 MDU 主机名，按 [AimDK v3.3 关节控制说明](https://open.agibot.com/docs/aimdk/a3-ultra/v3_3/dev_guide/07-01-motion_control) 访问 MDU 本机 `127.0.0.1:50080` 的 `stop_app` 和 `start_app`。驱动不会创建密钥或修改授权。
 
-日常启停无需手动 SSH。部署前需为 ADU 宿主的 `agi` 账号配置到 MDU `agi@10.42.10.12` 的免交互 SSH 密钥认证，并核验和保存 MDU 主机密钥。驱动使用现有 host PID 和网络环境，核对 MDU 主机名后，按 [AimDK v3.3 关节控制说明](https://open.agibot.com/docs/aimdk/a3-ultra/v3_3/dev_guide/07-01-motion_control) 仅向 MDU 本机 `127.0.0.1:50080` 提交 `motion_player` 的 `stop_app` 或 `start_app`。驱动不会创建密钥或修改主机配置。
+| 时机 | 服务行为 |
+|---|---|
+| 启动驱动、注册卡片、预览模式或同一会话重复 `start` | 不切换服务 |
+| 已连线的 Control 首次有效 `live` 启动 | 若服务正在运行则自动关闭。若已关闭则直接继续启动 |
+| 实机启动失败 | 仅尝试重新开启本次启动关闭的服务。原本已关闭的服务保持关闭 |
+| 松握暂停、结束录制或回放完成 | 保持关闭，遥操会话继续 |
+| Teaching 的「停止动作」 | 结束双臂控制，保持服务关闭。由 Control 停止时开启 |
+| 成功启动的实机会话收到 `stop` | 确认双臂停稳并释放控制权后自动开启服务，**即使启动前服务已关闭** |
 
-现场 `stop_app` 用时约 4.1 至 5.2 秒，56444 端口可能提前关闭。请等待页面返回结果。关闭成功需要管理接口回执和端口关闭两项确认。开启时若回执丢失但端口已恢复监听，按已开启处理。管理请求最多等待 12 秒，含 SSH 连接的外层等待上限为 15 秒。
+**未确认停臂时不会自动开启服务。** 若出现 `arm_stop_unconfirmed`，先在现场核实停稳情况。若停臂已确认但服务重开失败，检查 MDU 连通性与受限授权后，再次执行 Control 的 `stop` 即可重试开启。
+
+现场 `stop_app` 曾用时约 4.1 至 5.2 秒，56444 端口可能提前关闭。关闭成功需要管理接口回执和端口关闭两项确认。开启时若回执丢失但端口已恢复监听，按已开启处理。管理请求最多等待 12 秒，含 SSH 连接的外层等待上限为 15 秒。
 
 ### 双臂断流和停稳回执
 

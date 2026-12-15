@@ -14,7 +14,6 @@ START_SPEED_RAD_S = .1
 REPLAY_SPEED_RAD_S = .5
 MIN_SPEED_SCALE = .5
 MAX_SPEED_SCALE = 2.
-RAMP_RATE = 2.  # 与 G1 相同，每秒最多改变两个倍率单位。
 # 一拍最多覆盖的原始 100 Hz 帧数。限制极密导入轨迹的单次查找开销。
 MAX_ADVANCE = int(MAX_SPEED_SCALE * ReferenceExecutor.MAX_GAP_NS / ReferenceExecutor.PERIOD_NS)
 FEEDBACK_AGE_NS = 150_000_000
@@ -44,8 +43,8 @@ def validate_speed_scale(value):
     return float(value)
 
 
-def _recording_timing(frames):
-    """单次遍历计算最大倍率，以及原速和最慢回放的独立时限。"""
+def _recording_timing(frames, requested=1.):
+    """按整段最快的单关节片段限制倍率，同时预留回放和停稳时间。"""
     if len(frames) < 2 or type(frames[0][0]) is not int or frames[0][0] != 0:
         raise ValueError("trajectory_time")
     step = REPLAY_SPEED_RAD_S * ReferenceExecutor.PERIOD_NS / 1e9
@@ -64,16 +63,17 @@ def _recording_timing(frames):
         elapsed = max(elapsed, t1) + cost
         frame_cost += cost
     # 浮点角度作差后，恰好可执行的 2 倍可能变成 1.9999999999999。
-    bounds = MIN_SPEED_SCALE, max(1., round(maximum, 12))
-    # 变速时保留折返点会重设时间锚点，后续静止段不能抵消已产生的延迟。
-    # 按最慢录制时钟和逐帧开销之和预留，上限仍为原有总时限。
-    variable = math.ceil(frames[-1][0] / MIN_SPEED_SCALE) + frame_cost
-    return bounds, min(elapsed, MAX_PLAYBACK_NS) + SETTLE_NS, min(variable, MAX_PLAYBACK_NS) + SETTLE_NS
+    maximum = max(1., round(maximum, 12))
+    scale = min(requested, maximum)
+    if scale != 1.:
+        # 加速也保留折返点，后续静止段未必能抵消每拍产生的延迟。
+        elapsed = math.ceil(frames[-1][0] / scale) + frame_cost
+    return maximum, scale, min(elapsed, MAX_PLAYBACK_NS) + SETTLE_NS
 
 
 def recording_speed_bounds(frames):
     """以最快的单关节片段限制加速。原速仍逐拍执行物理限速。"""
-    return _recording_timing(frames)[0]
+    return MIN_SPEED_SCALE, _recording_timing(frames)[0]
 
 
 def _turn(previous, target, following):
@@ -104,14 +104,11 @@ class Replay:
         self.filename, self.bus, self.clock = filename, bus, clock
         self._requested = validate_speed_scale(speed_scale)
         self.frames = tuple((stamp, _joints(q)) for stamp, q in frames)
-        bounds, self._playback_budget, self._variable_budget = _recording_timing(self.frames)
-        self._min_scale, self._max_scale = bounds
-        self._goal = min(self._requested, self._max_scale)
-        self._anchor = None
-        self._lag = 0
+        self._max_scale, self._scale, self._playback_budget = _recording_timing(self.frames, self._requested)
+        self._elapsed_ns = 0
         self.active, self.reason = True, "moving_to_start"
         self._owner = self._previous = self._last_write = None
-        self._start_sent = self._started = self._end = None
+        self._start_sent = self._end = None
         self._expires = clock() + TIMEOUT_NS
         self._index = 0
 
@@ -120,47 +117,18 @@ class Replay:
                 "filename": self.filename, "active": self.active, "reason": self.reason,
                 "frame": self._index, "frames": len(self.frames)}
 
-    def _sample(self, now):
-        """在调速锚点上积分线性变速段和后续匀速段。查询不推进时钟。"""
-        if self._anchor is None:
-            return 0, self._goal
-        when, position, scale = self._anchor
-        dt = max(0, now - when)
-        delta = self._goal - scale
-        ramp = min(dt, abs(delta) * 1e9 / RAMP_RATE)
-        current = scale + math.copysign(RAMP_RATE * ramp / 1e9, delta)
-        return position + (scale + current) * .5 * ramp + self._goal * (dt - ramp), current
-
     def speed_info(self):
-        adjustable = self.active and self._end is None
-        stopped_at = self._end if self._end is not None else self._last_write
-        _, current = self._sample(self.clock() if adjustable else stopped_at)
-        return {"active": adjustable, "requested_speed_scale": self._requested,
-                "speed_scale": self._goal, "current_speed_scale": current,
-                "min_speed_scale": self._min_scale, "max_speed_scale": self._max_scale}
+        return {"active": self.active, "requested_speed_scale": self._requested,
+                "speed_scale": self._scale, "current_speed_scale": self._scale,
+                "min_speed_scale": MIN_SPEED_SCALE, "max_speed_scale": self._max_scale}
 
-    def set_speed(self, value):
-        if not self.active or self._end is not None:
-            raise ValueError("no_adjustable_replay")
-        requested = validate_speed_scale(value)
-        goal = min(requested, self._max_scale)
-        if self._started is not None and goal != self._goal:
-            now = self.clock()
-            if now < self._expires:
-                # 变速时限始终相对起点，反复调速不会续期，也不能恢复过期动作。
-                self._expires = max(self._expires, self._started + self._variable_budget)
-            position, scale = self._sample(now)
-            # 原速逐帧发送时可能落后于录制时间轴。变速从已发位置接续，不能追赶积压。
-            self._anchor = now, position - self._lag, scale
-            self._lag = 0
-        self._requested, self._goal = requested, goal
-        return self.speed_info()
-
-    def _waypoint(self, now, step):
-        elapsed, scale = self._sample(now)
+    def _waypoint(self, gap, step):
+        # 仅在完成起点过渡后按固定倍率推进录制时间，发令周期不变。
+        self._elapsed_ns += gap * self._scale
+        elapsed = round(self._elapsed_ns)
         index = self._index
         stamp, target = self.frames[index]
-        if scale > 1.:
+        if self._scale > 1.:
             # 100 Hz 的一拍可覆盖多帧；只合并限速内、不会越过折返点的相邻帧。
             for _ in range(MAX_ADVANCE - 1):
                 if elapsed <= stamp or index + 1 == len(self.frames):
@@ -170,6 +138,9 @@ class Replay:
                     break
                 index += 1
                 stamp, target = following
+            # 保留下一段内的零头，但不能在折返后跨多帧追赶积压。
+            if index + 1 < len(self.frames):
+                self._elapsed_ns = min(self._elapsed_ns, self.frames[index + 1][0])
         prior_stamp, prior = self.frames[index - 1]
         if elapsed < stamp:
             ratio = (elapsed - prior_stamp) / (stamp - prior_stamp)
@@ -177,14 +148,6 @@ class Replay:
         else:
             waypoint = target
         position = _approach(self._previous, waypoint, step)
-        self._lag = max(0, elapsed - stamp)
-        if scale > 1. and self._lag and index + 1 < len(self.frames):
-            # 折返点必须发出，但保留下一段内的零头，避免每次折返都损失一拍。
-            # 积压超过下一帧时才截断，避免迟到后跨多帧追赶。
-            next_stamp = self.frames[index + 1][0]
-            if elapsed > next_stamp:
-                self._anchor = now, next_stamp, scale
-                self._lag = next_stamp - stamp
         return index, position, position == target and elapsed >= stamp
 
     def stop(self, reason="stopped"):
@@ -252,7 +215,7 @@ class Replay:
                     deadline = min(deadline, self._start_sent + SETTLE_NS)
                     advance = advance and feedback_ns > self._start_sent
             else:
-                index, position, advance = self._waypoint(now, REPLAY_SPEED_RAD_S * dt)
+                index, position, advance = self._waypoint(gap, REPLAY_SPEED_RAD_S * dt)
 
         frame = ReferenceFrame(JOINT_NAMES, position, ZERO, ZERO, index, now, deadline, offline=False)
         self.bus.record(self._owner, frame)
@@ -262,10 +225,7 @@ class Replay:
             self._start_sent = now
         if advance:
             if self._index == 0:
-                self._started = now
-                self._anchor = now, 0, self._goal
-                reserve = self._variable_budget if self._goal != 1. else self._playback_budget
-                self._expires = max(self._expires, now + reserve)
+                self._expires = max(self._expires, now + self._playback_budget)
             self._index += 1
             if self._index == len(self.frames):
                 self._end, self.reason = now, "settling"

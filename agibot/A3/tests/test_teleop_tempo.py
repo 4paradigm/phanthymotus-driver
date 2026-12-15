@@ -1,4 +1,4 @@
-"""离线核对实际发令位置、录制时钟与倍率变化。"""
+"""离线核对回放前设定的固定倍率、录制时钟和实际发令位置。"""
 
 from pathlib import Path
 import sys
@@ -43,14 +43,19 @@ class ReplayTempoTest(unittest.TestCase):
         self.replay.tick(measured, self.now)
         return self.replay.reason
 
-    def test_invalid_request_neither_claims_nor_changes_current_tempo(self):
-        self.start(line())
+    def test_invalid_initial_speed_never_claims_the_arms(self):
         for bad in (False, True, None, "1", 0, .499, 2.001, float("nan"), float("inf")):
-            for call in (validate_speed_scale, self.replay.set_speed,
-                         lambda v: Replay("bad", line(), self.bus, speed_scale=v)):
+            for call in (validate_speed_scale, lambda v: Replay("bad", line(), self.bus, speed_scale=v)):
                 with self.assertRaisesRegex(ValueError, "^invalid_speed_scale$"):
                     call(bad)
         self.assertIsNone(self.bus.owner)
+
+    def test_new_playback_defaults_to_original_speed_after_a_fast_clip(self):
+        self.start(line(2), 2.)
+        self.tick()
+        self.assertEqual(self.tick(), "settling")
+        self.assertEqual(self.tick(), "replay_completed")
+        self.replay = Replay("next", line(), self.bus, clock=lambda: self.now)
         self.assertEqual(self.replay.speed_info(), {
             "active": True, "requested_speed_scale": 1., "speed_scale": 1., "current_speed_scale": 1.,
             "min_speed_scale": .5, "max_speed_scale": 2.})
@@ -60,7 +65,7 @@ class ReplayTempoTest(unittest.TestCase):
         self.assertEqual(recording_speed_bounds(frames), (.5, 1.25))
         self.start(frames, 2.)
         self.assertEqual(self.replay.status()["current_speed_scale"], 1.25)
-        self.assertEqual(self.replay.set_speed(2.)["requested_speed_scale"], 2.)
+        self.assertEqual(self.replay.speed_info()["requested_speed_scale"], 2.)
         self.assertEqual(self.replay.speed_info()["speed_scale"], 1.25)
         self.tick()
         self.tick()
@@ -87,13 +92,10 @@ class ReplayTempoTest(unittest.TestCase):
                 self.assertEqual(self.replay.reason, "settling")
                 self.assertEqual(self.replay.status()["frame"], 101)
                 self.assertTrue(self.replay.status()["active"])
-                self.assertFalse(self.replay.speed_info()["active"])
-                with self.assertRaisesRegex(ValueError, "no_adjustable_replay"):
-                    self.replay.set_speed(1.)
+                self.assertEqual(self.replay.speed_info()["speed_scale"], speed)
                 self.assertEqual(self.tick(), "replay_completed")
                 self.assertIsNone(self.bus.owner)
-                with self.assertRaisesRegex(ValueError, "no_adjustable_replay"):
-                    self.replay.set_speed(1.)
+                self.assertFalse(self.replay.speed_info()["active"])
 
     def test_reversals_and_right_angle_turns_are_not_skipped_at_double_speed(self):
         points = [pose(), pose(.002), pose(0.), pose(0., -.002), pose(.002, -.002)]
@@ -112,9 +114,8 @@ class ReplayTempoTest(unittest.TestCase):
         self.assertEqual(self.tick(), "replay_completed")
 
     def test_approach_is_unscaled_and_late_ticks_obey_actual_step_limit(self):
-        self.start(line(step=.0025))
+        self.start(line(step=.0025), 2.)
         self.assertEqual(self.tick(measured=pose(-.003)), "moving_to_start")
-        self.assertTrue(self.replay.set_speed(2.)["active"])
         self.tick()
         self.assertEqual(self.tick(), "replaying")
         self.assertEqual(self.writes, [pose(-.002), pose(-.001), pose()])
@@ -124,47 +125,6 @@ class ReplayTempoTest(unittest.TestCase):
         self.assertAlmostEqual(self.writes[-1][0], .016)
         self.assertEqual(self.tick(31), "command_deadline_missed")
         self.assertIsNone(self.bus.owner)
-
-    def test_mid_ramp_retarget_integrates_old_and_new_rate_without_jump(self):
-        self.start(line(300))
-        self.tick()
-        expiry = self.replay._expires
-        self.assertEqual(self.replay.set_speed(.5)["current_speed_scale"], 1.)
-        for _ in range(10):
-            self.tick()
-        self.assertAlmostEqual(self.writes[-1][0], .009)
-        self.assertAlmostEqual(self.replay.speed_info()["current_speed_scale"], .8)
-        self.tick(5)
-        self.assertAlmostEqual(self.replay.set_speed(2.)["current_speed_scale"], .79)
-        self.tick(5)
-        self.assertAlmostEqual(self.writes[-1][0], .009795)
-        for _ in range(60):
-            self.tick()
-        self.assertAlmostEqual(self.replay.speed_info()["current_speed_scale"], 2.)
-        self.assertAlmostEqual(self.writes[-1][0], .093795)
-        self.assertEqual(self.replay._expires, expiry)
-        self.replay.stop()
-        self.assertFalse(self.replay.speed_info()["active"])
-
-    def test_switch_from_delayed_default_playback_does_not_chase_old_targets(self):
-        self.start(line())
-        for _ in range(11):
-            self.tick(20)
-        self.assertAlmostEqual(self.writes[-1][0], .01)
-        self.replay.set_speed(2.)
-        self.tick()
-        self.assertAlmostEqual(self.writes[-1][0], .01101)
-
-    def test_settling_holds_the_last_speed_when_a_ramp_outlasts_the_recording(self):
-        self.start(line(1))
-        self.tick()
-        self.replay.set_speed(2.)
-        self.assertEqual(self.tick(), "settling")
-        speed = self.replay.speed_info()
-        self.assertAlmostEqual(speed["current_speed_scale"], 1.02)
-        self.assertEqual(self.tick(measured=pose(.05)), "settling")
-        self.assertEqual(self.replay.speed_info(), speed)
-        self.assertEqual(self.tick(), "replay_completed")
 
     def test_failed_write_does_not_count_skipped_frames(self):
         self.start(line(), 2.)
@@ -193,25 +153,21 @@ class ReplayTempoTest(unittest.TestCase):
             for i in range(12):
                 frames.append((frames[-1][0] + 10_000_000, pose(0. if i % 2 else .001)))
             frames.append((frames[-1][0] + 300_000_000, pose()))
-        for initial in (1., 2.):
-            self.start(frames, initial)
+        self.start(frames, 2.)
+        self.tick(30)
+        expiry = self.replay._expires
+        for _ in range(7000):
+            if not self.replay.active:
+                break
             self.tick(30)
-            self.replay.set_speed(2.)
-            expiry = self.replay._expires
-            for _ in range(7000):
-                if not self.replay.active:
-                    break
-                self.tick(30)
-            self.assertEqual(self.replay.reason, "replay_completed")
-            self.assertEqual(self.replay._expires, expiry)
-            self.assertEqual(self.writes.count(pose(.001)), 220 * 6)
+        self.assertEqual(self.replay.reason, "replay_completed")
+        self.assertEqual(self.replay._expires, expiry)
+        self.assertEqual(self.writes.count(pose(.001)), 220 * 6)
 
-    def test_ten_minute_sparse_recording_can_slow_to_half_speed_after_start(self):
-        self.start([(i * 300_000_000, pose()) for i in range(2001)])
+    def test_ten_minute_sparse_recording_can_play_at_half_speed(self):
+        self.start([(i * 300_000_000, pose()) for i in range(2001)], .5)
         self.tick()
         started = self.now
-        self.assertEqual(self.replay._expires - started, 600_530_000_000)
-        self.replay.set_speed(.5)
         expiry = self.replay._expires
         self.assertEqual(expiry - started, 1_260_500_000_000)
         for _ in range(40_010):

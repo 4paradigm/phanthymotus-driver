@@ -34,17 +34,6 @@ class MotionPlayerTest(unittest.TestCase):
         self.assertEqual(self.probe.call_count, 2)
         self.request.assert_not_called()
 
-    def test_require_stopped_checks_live_state_and_never_changes_it(self):
-        self.probe.side_effect = ["stopped", "active", "unknown", "stopped"]
-        self.player.require_stopped()
-        with self.assertRaisesRegex(RuntimeError, "motion_player_port_56444_still_listening"):
-            self.player.require_stopped()
-        with self.assertRaisesRegex(RuntimeError, "motion_player_status_unverifiable"):
-            self.player.require_stopped()
-        self.player.require_stopped()
-        self.assertEqual(self.player.status(), {"state": "stopped", "error": None})
-        self.request.assert_not_called()
-
     def test_only_booleans_allow_a_probe_or_change(self):
         for value in (0, 1, None, "false", "true"):
             with self.subTest(value=value), self.assertRaises(RuntimeError):
@@ -52,7 +41,7 @@ class MotionPlayerTest(unittest.TestCase):
         self.probe.assert_not_called()
         self.request.assert_not_called()
 
-    def test_manual_changes_are_idempotent_and_recheck_external_changes(self):
+    def test_transitions_are_idempotent_and_recheck_external_changes(self):
         self.probe.side_effect = ["active", "stopped", "stopped", "stopped", "active", "active", "stopped"]
         for running in (False, False, True, True, False):
             result = self.player.set_running(running)
