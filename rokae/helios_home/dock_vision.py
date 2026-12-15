@@ -147,19 +147,26 @@ def main():
     cfg.port = port
     cfg.connect_timeout_ms = 3000
     cfg.call_timeout_ms = 3000
-    if not rpc.init_client(cfg):
-        _atomic_write(state_path, {"error": "VMR client init failed", "ts": time.time()})
-        return 2
+    # The driver can start before the VMR device streams are ready (seen on
+    # real robot right after container restart).  Retry init until it works;
+    # never give up on a transient failure.
+    while not rpc.init_client(cfg):
+        _atomic_write(state_path, {"error": "VMR client init failed, retrying",
+                                   "ts": time.time()})
+        time.sleep(1.0)
 
     import point_cloud
-    if not getattr(point_cloud, "has_point_cloud_dev", lambda: True)():
-        _atomic_write(state_path, {"error": "no point cloud device", "ts": time.time()})
-        return 3
+    # Likewise wait for the point-cloud device to come up.
+    while not getattr(point_cloud, "has_point_cloud_dev", lambda: True)():
+        _atomic_write(state_path, {"error": "no point cloud device, retrying",
+                                   "ts": time.time()})
+        time.sleep(1.0)
 
     latest = {"y_median": None, "main_angle": None, "count": 0,
               "ts": 0.0, "frame_ts_ns": None}
     stale_after = 0.6
     prev_write = 0.0
+    prev_retry_dev = 0.0
 
     def on_cloud(cloud):
         nonlocal latest
@@ -176,8 +183,16 @@ def main():
     point_cloud.point_cloud_pub(on_cloud)
 
     # Emit at ~20 Hz regardless of callback rate; mark stale if no frames.
+    # If the device drops later, periodically re-check and re-subscribe.
     while True:
         now = time.monotonic()
+        if (now - prev_retry_dev) > 2.0 and not point_cloud.has_point_cloud_dev():
+            # Device vanished; re-subscribe in case the stream restarted.
+            try:
+                point_cloud.point_cloud_pub(on_cloud)
+            except Exception:
+                pass
+            prev_retry_dev = now
         out = dict(latest)
         if latest["ts"] and (now - latest["ts"]) > stale_after:
             out["stale"] = True
