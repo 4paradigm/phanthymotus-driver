@@ -12,6 +12,7 @@ from uuid import uuid4
 import aiohttp
 
 from common.logsafe import scrub
+from common.vendor_runtime import action_schema, tool
 
 
 TOPICS = ("joint/state", "robot/system_status", "safety/estop_status", "plan/status")
@@ -45,6 +46,43 @@ MOTION_ACTION_PARAMS = {
     "scan": ["scan_amplitude", "scan_hold", "cycles", "speed"],
     "reset": ["speed"],
 }
+
+
+def _parameter(label, minimum, maximum, default, *, integer=False, exclusive=False):
+    bounds = f">{minimum:g}, ≤{maximum:g}" if exclusive else f"{minimum:g}–{maximum:g}"
+    return {
+        "type": "integer" if integer else "number",
+        "exclusiveMinimum" if exclusive else "minimum": minimum,
+        "maximum": maximum, "default": default,
+        "description": f"Range {bounds}. Default {default:g}. {label}.",
+    }
+
+
+PARAMETERS = {
+    "cycles": _parameter("Cycles (integer)", 1, 5, 2, integer=True),
+    "speed": _parameter("Head speed (°/s)", HEAD_PTP_MIN_SPEED_DEG_S, HEAD_PTP_MAX_SPEED_DEG_S, HEAD_PTP_MAX_SPEED_DEG_S),
+    "scan_hold": _parameter("Dwell per side (s)", 0.2, 3, 1),
+    **{name: _parameter(label, HEAD_TARGET_TOLERANCE_DEG, maximum, default, exclusive=True)
+       for name, default, maximum, label in AMPLITUDES.values()},
+}
+
+
+def _motion_values(action, args):
+    values = {}
+    for name in MOTION_ACTION_PARAMS[action]:
+        spec = PARAMETERS[name]
+        value = args.get(name, spec["default"])
+        exclusive = "exclusiveMinimum" in spec
+        minimum = spec["exclusiveMinimum"] if exclusive else spec["minimum"]
+        maximum = spec["maximum"]
+        if (type(value) not in (int, float) or
+                spec["type"] == "integer" and type(value) is not int or
+                not minimum <= value <= maximum or exclusive and value == minimum):
+            lower_bound = "大于" if exclusive else "大于等于"
+            raise ValueError(f"{name} 必须{lower_bound} {minimum:g} 且小于等于 {maximum:g}"
+                             + ("且为整数" if spec["type"] == "integer" else ""))
+        values[name] = value
+    return values
 
 
 class InexRpcError(RuntimeError):
@@ -316,7 +354,8 @@ class _AdmittedHeadAction(str):
 class HeliosHead:
     PREFIX = "head_gesture"
 
-    def __init__(self, config):
+    def __init__(self, config, *, motion_gate=None):
+        self.motion_gate = motion_gate
         configured_url = os.environ.get("HELIOS_HEAD_CONTROL_URL") or config.get("head_control_url")
         self.url = configured_url or LOCAL_HEAD_CONTROL_URL
         self.motion_enabled = DEFAULT_HEAD_CONTROL_ENABLED
@@ -341,69 +380,32 @@ class HeliosHead:
 
     def get_tool(self):
         motion_actions = list(MOTION_ACTION_PARAMS)
-        tool = {
-            "name": self.PREFIX,
-            "type": "actuator",
-            "description": "Helios head gestures for nodding, shaking, scanning, recentering, and cancellation.",
-            "configSchema": {
-                "type": "object",
-                "properties": {
-                    "head_control": {
-                        "type": "string", "scope": "shared",
-                        "title": "Head Control",
-                        "default": "enabled" if DEFAULT_HEAD_CONTROL_ENABLED else "disabled",
-                        "oneOf": [{"const": "disabled", "title": "Disabled"},
-                                  {"const": "enabled", "title": "Enabled"}],
-                    },
-                },
-            },
-            "inputSchema": {
-                "type": "object",
-                "required": ["action"],
-                "properties": {
-                    "action": {"type": "string", "enum": [*motion_actions, "cancel"], "default": "nod"},
-                    "confirm_motion": {"type": "boolean", "const": True,
-                                       "description": "Set true after confirming the head can safely power on and move."},
-                    "cycles": {"type": "integer", "minimum": 1, "maximum": 5, "default": 2,
-                               "description": "Cycles (integer)"},
-                    "speed": {"type": "number", "minimum": HEAD_PTP_MIN_SPEED_DEG_S,
-                              "maximum": HEAD_PTP_MAX_SPEED_DEG_S, "default": HEAD_PTP_MAX_SPEED_DEG_S,
-                              "description": "Head speed (°/s)"},
-                    "scan_hold": {"type": "number", "minimum": 0.2, "maximum": 3.0,
-                                  "default": 1.0, "description": "Dwell per side (s)"},
-                    **{name: {"type": "number", "exclusiveMinimum": HEAD_TARGET_TOLERANCE_DEG,
-                              "maximum": maximum,
-                              "default": default, "description": description}
-                       for name, default, maximum, description in AMPLITUDES.values()},
-                },
-                "allOf": [{"if": {"properties": {"action": {"enum": motion_actions}}},
-                           "then": {"required": ["confirm_motion"]}}],
-                "x-is-dangerous": True,
-                "x-completion": {"actions": motion_actions, "timeout": 65},
-                "x-hooks": {
-                    "on_interrupt_motion": {"action": "cancel"},
-                    "on_interrupt_all": {"action": "cancel"},
-                },
-                "x-resource": "head",
-                "x-action-params": {
-                    **{action: {"params": [*params, "confirm_motion"], "required": ["confirm_motion"]}
-                       for action, params in MOTION_ACTION_PARAMS.items()},
-                    "cancel": {"params": []},
-                },
-            },
-        }
-        for field in tool["inputSchema"]["properties"].values():
-            if "maximum" not in field:
-                continue
-            maximum = field["maximum"]
-            if "exclusiveMinimum" in field:
-                bounds = f">{field['exclusiveMinimum']:g}, ≤{maximum:g}"
-            else:
-                bounds = f"{field['minimum']:g}–{maximum:g}"
-            field["description"] = (
-                f"Range {bounds}. Default {field['default']:g}. {field['description']}."
-            )
-        return tool
+        actions = {action: ([*params, "confirm_motion"], action) for action, params in MOTION_ACTION_PARAMS.items()}
+        actions["cancel"] = ([], "Cancel the current gesture")
+        schema = action_schema(actions, {
+            "confirm_motion": {"type": "boolean", "const": True,
+                               "description": "Confirm the head can safely power on and move."},
+            **{name: spec.copy() for name, spec in PARAMETERS.items()},
+        })
+        schema["properties"]["action"]["default"] = "nod"
+        for action in motion_actions:
+            schema["x-action-params"][action]["required"] = ["confirm_motion"]
+        schema.update({
+            "allOf": [{"if": {"properties": {"action": {"enum": motion_actions}}},
+                       "then": {"required": ["confirm_motion"]}}],
+            "x-is-dangerous": True,
+            "x-completion": {"actions": motion_actions, "timeout": 65},
+            "x-hooks": {"on_interrupt_motion": {"action": "cancel"}, "on_interrupt_all": {"action": "cancel"}},
+            "x-resource": "head",
+        })
+        definition = tool(self.PREFIX, "actuator", "Nod, shake, scan, recenter or cancel a head gesture.", schema)
+        definition["configSchema"] = {"type": "object", "properties": {
+            "head_control": {"type": "string", "scope": "shared", "title": "Head Control",
+                             "default": "enabled" if DEFAULT_HEAD_CONTROL_ENABLED else "disabled",
+                             "oneOf": [{"const": "disabled", "title": "Disabled"},
+                                       {"const": "enabled", "title": "Enabled"}]},
+        }}
+        return definition
 
     def dispatch(self, action, args):
         if action == "start":
@@ -429,32 +431,15 @@ class HeliosHead:
                     if not self.motion_enabled and self.cancelled is not None:
                         self.cancelled.set()
                 return {"state": "configured", "motion_enabled": self.motion_enabled}
-        if action == "stop":
+        if action in ("stop", "cancel"):
             self._request_cancel()
-            return {"state": "idle"}
-        if action == "cancel":
-            self._request_cancel()
-            return {"state": "cancel_requested"}
+            return {"state": "idle" if action == "stop" else "cancel_requested"}
         if action not in MOTION_ACTION_PARAMS:
             return {"error": "未知头部动作"}
         if args.get("confirm_motion") is not True:
             return {"error": "请确认头部周围安全，并传入 confirm_motion=true"}
         try:
-            properties = self.get_tool()["inputSchema"]["properties"]
-            values = {}
-            for name in MOTION_ACTION_PARAMS[action]:
-                spec = properties[name]
-                value = args.get(name, spec["default"])
-                exclusive = "exclusiveMinimum" in spec
-                minimum = spec["exclusiveMinimum"] if exclusive else spec["minimum"]
-                maximum = spec["maximum"]
-                if (type(value) not in (int, float) or
-                        spec["type"] == "integer" and type(value) is not int or
-                        not minimum <= value <= maximum or exclusive and value == minimum):
-                    lower_bound = "大于" if exclusive else "大于等于"
-                    raise ValueError(f"{name} 必须{lower_bound} {minimum:g} 且小于等于 {maximum:g}"
-                                     + ("且为整数" if spec["type"] == "integer" else ""))
-                values[name] = value
+            values = _motion_values(action, args)
             waypoints = self.build_waypoints(action, values)
         except ValueError as exc:
             return {"error": str(exc)}
@@ -477,11 +462,15 @@ class HeliosHead:
                 target=self.run_action, args=(action_id, waypoints, speed, result, cancelled),
                 name="helios-head-gesture", daemon=True,
             )
+            if self.motion_gate is not None and not self.motion_gate.acquire(blocking=False):
+                return {"error": "已有示教会话，请先结束录制、拖动或回放"}
             self.cancelled = cancelled
             self.worker = worker
             try:
                 worker.start()
             except RuntimeError:
+                if self.motion_gate is not None:
+                    self.motion_gate.release()
                 self.cancelled = None
                 self.worker = None
                 return {"error": "Could not start head action worker"}
@@ -504,6 +493,10 @@ class HeliosHead:
         except Exception as exc:
             status = "error"
             result = {**result, "error": type(exc).__name__}
+        finally:
+            # execute() has released iNex control. A slow ACP reply must not hold the teaching lock.
+            if self.motion_gate is not None:
+                self.motion_gate.release()
         completion_failed = False
         try:
             if not action_id.response_written.wait(MCP_RESPONSE_TIMEOUT_SECONDS):

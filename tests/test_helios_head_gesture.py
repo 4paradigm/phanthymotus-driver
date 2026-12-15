@@ -576,3 +576,22 @@ def test_unconfirmed_completion_blocks_next_motion(monkeypatch, capsys, reply_wr
     assert driver.dispatch("start", {}) == {"state": "ready", "motion_enabled": True}
     assert driver.dispatch("info", {})["completion_failed"] is False
     execute.assert_awaited_once()
+
+
+def test_head_and_teaching_share_motion_gate(monkeypatch):
+    gate = threading.Lock()
+    driver = HeliosHead({}, motion_gate=gate)
+    execute = AsyncMock()
+    monkeypatch.setattr(driver, "execute", execute)
+    complete = capture_completion(monkeypatch)
+    with gate:
+        assert "示教" in driver.dispatch("reset", {"confirm_motion": True})["error"]
+        execute.assert_not_called()
+    with monkeypatch.context() as failed:
+        failed.setattr(threading.Thread, "start", Mock(side_effect=RuntimeError))
+        assert "error" in driver.dispatch("reset", {"confirm_motion": True})
+        assert not gate.locked()
+    result = driver.dispatch("reset", {"confirm_motion": True})
+    driver.response_sent(result["action_id"])
+    assert complete()[1] == "completed"
+    assert not gate.locked()
