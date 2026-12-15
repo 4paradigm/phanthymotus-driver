@@ -23,6 +23,8 @@ Dockerfile 会在解压和编译前再次校验 SHA256。归档内保留上游 `
 
 Standard 和 Pro 的雷达卡都以 `sensor/pointcloud` 发布，每帧最多 10,000 个点。聚合状态仅记录点数、帧信息和数据新鲜度。解码使用 `python3-numpy` 批量读取带步长的 XYZ，Pro 还会检查采集时间以拒绝合流帧。这样可以避免在两路 ROS 回调内逐点执行 Python 解码。Ubuntu 22.04 ARM64 的 NumPy 包约 4 MB，安装后约 22 MB。这是软件包本身的大小，镜像实际增量取决于基础镜像和已有依赖。[Ubuntu 软件包](https://packages.ubuntu.com/jammy-updates/python/python3-numpy)
 
+前置相机输出 H.265。为方便浏览器播放，录像时使用 FFmpeg 的 `libx264` 转为 H.264，再用 `ffprobe` 校验时长。转码会占用机载 CPU。镜像通过 `--no-install-recommends` 安装 `ffmpeg`，新增的编解码库会增大镜像，实际增量取决于基础镜像已有的依赖。Compose 将 `/opt/phanthy-motus/data/vision_capture` 挂载到宿主机同名目录，容器重建后录像仍保留。
+
 ## 双雷达和状态监控
 
 M20 Pro 需要在 **GOS** 的雷达驱动配置 `/opt/robot/share/node_driver/config/config.yaml` 中启用 `send_separately: true`。确认 `rsdriver.service` 已加载该配置，前雷达 `lidar` 订阅 `/LIDAR/POINTS`，后雷达 `lidar_rear` 订阅 `/LIDAR/POINTS2`。合流时无法可靠区分两颗雷达，驱动不会把一路数据复制到两张卡上。

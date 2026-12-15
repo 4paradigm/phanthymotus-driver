@@ -33,13 +33,16 @@ def camera(monkeypatch, tmp_path):
     bundle.stop_all()
 
 
-@pytest.mark.parametrize("args, expected", [({}, 5), ({"duration_s": 1}, 1), ({"duration_s": 30}, 30)])
-def test_record_video(camera, tmp_path, args, expected):
+@pytest.mark.parametrize("args, expected, recorded", [
+    ({}, 5, 5.0), ({}, 5, 4.5), ({}, 5, 5.2),
+    ({"duration_s": 1}, 1, 1.1), ({"duration_s": 30}, 30, 29.9),
+])
+def test_record_video(camera, tmp_path, args, expected, recorded):
     bundle, process, events = camera
     schema = bundle.get_all_tools()[0]["inputSchema"]
     assert schema["x-completion"]["actions"] == ["record_video"]
     assert schema["properties"]["duration_s"] == {"type": "integer", "minimum": 1, "maximum": 30, "default": 5}
-    subprocess.check_output.return_value = str(expected)
+    subprocess.check_output.return_value = str(recorded)
     reply = bundle.dispatch("vision_capture", {"action": "record_video", **args})
     assert reply["state"] == "queued"
     bundle.action_response_sent(reply["action_id"])
@@ -48,7 +51,7 @@ def test_record_video(camera, tmp_path, args, expected):
     command = process.command
     assert command[command.index("-i") + 1] == "rtsp://robot/front"
     assert command[command.index("-t") + 1] == str(expected)
-    assert result["recorded_duration_s"] == expected
+    assert result["recorded_duration_s"] == recorded
     path = Path(result["file_path"])
     assert path.suffix == ".mp4" and path.read_bytes() == b"video"
     assert list((tmp_path / "videos").iterdir()) == [path]
@@ -62,7 +65,14 @@ def test_invalid_duration_never_starts_recording(camera, tmp_path):
     assert not (tmp_path / "videos").exists()
 
 
-@pytest.mark.parametrize("failure", ["encoder", "timeout", "short", "no_stream"])
+@pytest.mark.parametrize("requested, recorded", [(1, 0.89), (5, 5.51), (30, 29.49)])
+def test_reject_duration_outside_tolerance(camera, requested, recorded):
+    subprocess.check_output.return_value = str(recorded)
+    with pytest.raises(RuntimeError, match="Expected"):
+        M20VisionCapturePlugin._probe_duration("clip.mp4", requested)
+
+
+@pytest.mark.parametrize("failure", ["encoder", "timeout", "short", "no_stream", "probe_error", "probe_timeout"])
 def test_failed_recording_removes_partial_file(camera, tmp_path, failure):
     bundle, process, events = camera
     if failure == "encoder":
@@ -70,6 +80,10 @@ def test_failed_recording_removes_partial_file(camera, tmp_path, failure):
     elif failure == "timeout":
         process.wait.side_effect = [subprocess.TimeoutExpired("ffmpeg", 20), 0]
         process.poll.return_value = None
+    elif failure == "probe_error":
+        subprocess.check_output.side_effect = subprocess.CalledProcessError(1, "ffprobe")
+    elif failure == "probe_timeout":
+        subprocess.check_output.side_effect = subprocess.TimeoutExpired("ffprobe", 5)
     else:
         subprocess.check_output.return_value = "1.0" if failure == "short" else ""
     reply = bundle.dispatch("vision_capture", {"action": "record_video"})
@@ -79,6 +93,26 @@ def test_failed_recording_removes_partial_file(camera, tmp_path, failure):
     assert not list((tmp_path / "videos").iterdir())
     if failure == "timeout":
         process.terminate.assert_called_once()
+
+
+def test_stop_before_process_registration(camera, tmp_path, monkeypatch):
+    bundle, process, events = camera
+    launch = subprocess.Popen
+
+    def stop_during_launch(command):
+        child = launch(command)
+        bundle.dispatch("vision_capture", {"action": "stop"})
+        return child
+
+    monkeypatch.setattr(subprocess, "Popen", stop_during_launch)
+    process.poll.return_value = None
+    reply = bundle.dispatch("vision_capture", {"action": "record_video"})
+    bundle.action_response_sent(reply["action_id"])
+    assert events.get(timeout=2)[1] == "cancelled"
+    process.terminate.assert_called_once()
+    process.wait.assert_called_once()
+    subprocess.check_output.assert_not_called()
+    assert not list((tmp_path / "videos").iterdir())
 
 
 def test_stop_cancels_only_recording_and_rejects_overlap(camera, tmp_path):

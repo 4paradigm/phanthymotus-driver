@@ -9,6 +9,10 @@ from common.vendor_runtime import action_schema, tool
 CARD = "vision_capture"
 DEFAULT_DURATION_S = 5
 MAX_DURATION_S = 30
+ENCODE_GRACE_S = 15
+PROBE_TIMEOUT_S = 5
+# Reserve 15 seconds for process cleanup and ACP notification retries.
+COMPLETION_TIMEOUT_S = MAX_DURATION_S + ENCODE_GRACE_S + PROBE_TIMEOUT_S + 15
 
 
 class M20VisionCapturePlugin:
@@ -27,7 +31,7 @@ class M20VisionCapturePlugin:
             "duration_s": {"type": "integer", "minimum": 1, "maximum": MAX_DURATION_S,
                            "default": DEFAULT_DURATION_S},
         })
-        schema["x-completion"] = {"actions": ["record_video"], "timeout": MAX_DURATION_S + 30}
+        schema["x-completion"] = {"actions": ["record_video"], "timeout": COMPLETION_TIMEOUT_S}
         return tool(CARD, "actuator", "山猫 M20 前置 RGB 视频录制", schema)
 
     def start(self):
@@ -73,7 +77,8 @@ class M20VisionCapturePlugin:
             archive.remove_partial(temporary)
 
     def _encode(self, session, path):
-        command = ["ffmpeg", "-nostdin", "-loglevel", "error", "-rtsp_transport", "tcp",
+        # Transcode the camera's H.265 stream to H.264 for browser playback.
+        command = ["ffmpeg", "-nostdin", "-loglevel", "fatal", "-rtsp_transport", "tcp",
                    "-i", self._streams["camera_front"]["url"], "-map", "0:v:0", "-an",
                    "-vf", "setpts=PTS-STARTPTS", "-t", str(session.duration_s),
                    "-c:v", "libx264", "-preset", "ultrafast", "-threads", "2", "-pix_fmt", "yuv420p",
@@ -82,8 +87,11 @@ class M20VisionCapturePlugin:
         session.set_process(process)
         try:
             # stop() may have run before the process was registered.
-            if not session.cancelled and process.wait(timeout=session.duration_s + 15):
-                raise RuntimeError("FFmpeg recording failed")
+            if session.cancelled:
+                return
+            code = process.wait(timeout=session.duration_s + ENCODE_GRACE_S)
+            if code:
+                raise RuntimeError(f"FFmpeg recording failed (exit code {code})")
         except subprocess.TimeoutExpired:
             raise RuntimeError("FFmpeg recording timed out") from None
         finally:
@@ -95,9 +103,10 @@ class M20VisionCapturePlugin:
         result = subprocess.check_output([
             "ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=duration",
             "-of", "default=noprint_wrappers=1:nokey=1", str(path),
-        ], text=True, timeout=5).strip()
-        # RTSP can end early with exit code 0. Allow for frame rounding only.
+        ], text=True, timeout=PROBE_TIMEOUT_S).strip()
         duration = float(result) if result and result != "N/A" else 0.0
-        if not abs(duration - requested) <= 0.1:
+        # Allow RTSP timestamp jitter but still catch streams that end early with exit code 0.
+        tolerance = min(requested * 0.1, 0.5)
+        if not requested - tolerance <= duration <= requested + tolerance:
             raise RuntimeError(f"Expected {requested}s of video, got {duration}s")
         return duration
