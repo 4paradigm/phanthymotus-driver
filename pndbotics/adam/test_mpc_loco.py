@@ -104,9 +104,17 @@ class MpcTests(unittest.TestCase):
         self.controller.mode = "Walk"
         self.assertTrue(self.move(3)["success"])
         self.assertEqual("BUSY", self.move()["code"])
-        self.assertTrue(self.bundle.dispatch("loco_mpc", {"action": "stop"})["success"])
+        result = self.bundle.dispatch("loco_mpc", {"action": "stop"})
+        self.assertTrue(result["success"])
+        self.assertEqual("idle", result["state"])
         self.assertEqual("cancelled", self.notify.call_args.args[1])
         self.assertEqual((0, 0, 0, False), self.controller.calls[-1])
+
+    def test_rejected_stop_does_not_report_idle(self):
+        self.controller.reject_stop = True
+        result = self.bundle.dispatch("loco_mpc", {"action": "stop"})
+        self.assertFalse(result["success"])
+        self.assertNotIn("state", result)
 
     def test_stop_during_transition(self):
         plugin = self.bundle._tool_map["loco_mpc"]

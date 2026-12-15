@@ -1412,7 +1412,8 @@ class MpcLocoPlugin(RlLocoPlugin):
         if action in ("start", "info"):
             return {"state": "ready", "grpc_api": "mpc"}
         if action == "stop":
-            return self._finish()
+            result = self._finish()
+            return dict(result, state="idle") if result.get("success") else result
         if action != "move":
             return {"success": False, "code": "UNSUPPORTED_IN_MPC", "message": str(action)}
         duration = args.get("duration_s")
