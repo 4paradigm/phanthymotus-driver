@@ -20,7 +20,9 @@ class PreparationRejected(ValueError):
 def prepare_sample(folder, *, side="right", target_id="0", place_id="tray"):
     replay = replay_sample(folder, side=side, target_id=target_id, place_id=place_id, check_motion=True)
     if not replay["checks"]["checks_passed"]:
-        raise PreparationRejected("sample IK or proxy path check rejected: " + replay["checks"].get("phase", "unknown"))
+        checks = replay["checks"]
+        raise PreparationRejected("sample IK or proxy path check rejected: "
+                                  + checks.get("waypoint", checks.get("phase", "unknown")))
     files, _ = load_sample(folder)
     model = A3Model(side)
     checker = ProxyCollision(model, decode(files["scene.json"]))

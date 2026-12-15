@@ -19,16 +19,16 @@ def timing_limits(period_s, speed_rad_s, accel_rad_s2):
 
 
 def compile_trajectory(checks, start, model, checker, *, period_s=.01, speed_rad_s=.25, accel_rad_s2=1.):
-    if not checks.get("checks_passed") or len(checks.get("results", [])) != 6:
-        raise ValueError("all six IK/collision stages must pass before trajectory construction")
+    if not checks.get("checks_passed") or len(checks.get("results", [])) != len(checker.segments):
+        raise ValueError("all IK/collision segments must pass before trajectory construction")
     timing_limits(period_s, speed_rad_s, accel_rad_s2)
     model.validate(start)
     previous = dict(start)
     elapsed = 0.
     frames = []
-    phases = ("approach", "grasp", "lift", "transfer", "place", "retreat")
-    for expected, stage in zip(phases, checks["results"]):
-        if stage["phase"] != expected or not stage["ik"]["converged"] or not stage["collision"]["clear"]:
+    for (expected, waypoint), stage in zip(checker.segments, checks["results"]):
+        if ((stage["phase"], stage.get("waypoint", stage["phase"])) != (expected, waypoint)
+                or not stage["ik"]["converged"] or not stage["collision"]["clear"]):
             raise ValueError("invalid or out-of-order checked stage")
         end = stage["ik"]["joint_state"]
         model.validate(end)
@@ -56,7 +56,7 @@ def compile_trajectory(checks, start, model, checker, *, period_s=.01, speed_rad
             dq = {n: (end[n]-previous[n])*ds for n in previous}
             ddq = {n: (end[n]-previous[n])*dds for n in previous}
             model.validate(q)
-            if checker.check(q):
+            if checker.check(q, stay_in_front=waypoint == "table_entry"):
                 raise ValueError("collision in emitted trajectory: " + expected)
             if max(map(abs, dq.values())) > speed_rad_s + 1e-9 or max(map(abs, ddq.values())) > accel_rad_s2 + 1e-9:
                 raise ValueError("time-parameterized trajectory violates its limits")
@@ -64,10 +64,10 @@ def compile_trajectory(checks, start, model, checker, *, period_s=.01, speed_rad
             if index == count and expected in ("grasp", "place"):
                 event = "close" if expected == "grasp" else "release"
             frames.append({"time_s": elapsed + index*period_s, "phase": expected,
-                           "q": q, "dq": dq, "event": event})
+                           "waypoint": waypoint, "q": q, "dq": dq, "event": event})
         previous = dict(end)
         elapsed += duration
-    if checker.check(start):
+    if checker.check(start, stay_in_front=checker.table is not None):
         raise ValueError("initial state is in collision")
     payload = {"schema": "a3.offline.trajectory/1", "start": deepcopy(start), "frames": frames,
                "period_s": period_s, "speed_rad_s": speed_rad_s, "accel_rad_s2": accel_rad_s2,
@@ -87,14 +87,13 @@ def validate_trajectory(trajectory, model, checker):
     if trajectory["model_sha256"] != fingerprint(model.xml) or trajectory["scene_sha256"] != fingerprint(checker.scene):
         raise ValueError("model or scene changed after checking")
     model.validate(trajectory["start"])
-    if checker.check(trajectory["start"]):
+    if checker.check(trajectory["start"], stay_in_front=checker.table is not None):
         raise ValueError("start collision")
     last = 0.
     previous = trajectory["start"]
     previous_dq = {n: 0. for n in previous}
     events = []
-    last_phase = -1
-    phases = ("approach", "grasp", "lift", "transfer", "place", "retreat")
+    last_segment = -1
     for index, frame in enumerate(trajectory["frames"]):
         if frame["time_s"] <= last:
             raise ValueError("nonmonotonic trajectory")
@@ -103,7 +102,8 @@ def validate_trajectory(trajectory, model, checker):
             raise ValueError("unexpected trajectory interval")
         last = frame["time_s"]
         model.validate(frame["q"])
-        if checker.check(frame["q"]):
+        waypoint = frame.get("waypoint", frame["phase"])
+        if checker.check(frame["q"], stay_in_front=waypoint == "table_entry"):
             raise ValueError("trajectory collision")
         if set(frame["dq"]) != set(previous) or any(isinstance(v, bool) or not math.isfinite(v) for v in frame["dq"].values()):
             raise ValueError("invalid velocities")
@@ -113,10 +113,10 @@ def validate_trajectory(trajectory, model, checker):
             raise ValueError("inter-frame speed exceeded")
         if max(abs(frame["dq"][n] - previous_dq[n])/dt for n in previous) > trajectory["accel_rad_s2"] + 1e-8:
             raise ValueError("acceleration limit exceeded")
-        phase = phases.index(frame["phase"])
-        if phase < last_phase or phase > last_phase + 1:
+        segment = checker.segments.index((frame["phase"], waypoint))
+        if segment < last_segment or segment > last_segment + 1:
             raise ValueError("invalid phase order")
-        last_phase = phase
+        last_segment = segment
         if frame.get("event"):
             event = frame["event"]
             if (frame["phase"], event) not in (("grasp", "close"), ("place", "release")):
@@ -127,6 +127,6 @@ def validate_trajectory(trajectory, model, checker):
                 raise ValueError("hand event while arm is moving")
             events.append(event)
         previous, previous_dq = frame["q"], frame["dq"]
-    if events != ["close", "release"] or last_phase != 5:
+    if events != ["close", "release"] or last_segment != len(checker.segments) - 1:
         raise ValueError("incomplete checked trajectory")
     return deepcopy(trajectory)

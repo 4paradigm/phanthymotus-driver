@@ -67,6 +67,19 @@ config.yaml 新增 `plugins.vision_pick_and_drop.enabled: false`。只在后续�
 
 统一入口见 [OFFLINE_ENTRY.md](OFFLINE_ENTRY.md)；现场待确认项见 [MASTER_CHECKLIST.md](MASTER_CHECKLIST.md)，原始数据交付见 [CAPTURE_TEMPLATE.md](CAPTURE_TEMPLATE.md)。旧simulate为兼容演示，新检查链统一走offline操作。
 
+## 固定桌面与低位起手
+
+离线场景可以选有限桌板：在 pelvis_link 坐标系下给出桌板的 `table_box.min_m`、`table_box.max_m`，
+以及掌心相对桌板顶面的正净空 `table_clearance_m`。约定基座 +X 朝向桌面，桌板近沿位于盒体的最小 X。
+此配置替代旧的 `table_plane`。桌腿、柜体和书等物体仍使用 `boxes` 配置；需要在
+`spheres` 里为手指、手腕和前臂提供覆盖，在 `margin_m` 里给出工位误差裕量。
+
+有限桌板场景从记录的掌心起点生成 `table_entry`，保持起始腕姿态在桌沿外抬高手部。
+该段逐点检查配置的碰撞球是否越过近沿。随后才规划接近目标；放置后追加
+`table_exit` 返回高位，留在桌沿外。公开的 approach/retreat 阶段名称保持兼容，
+轨迹的 `waypoint` 字段区分新增路径段。任一段不可达或碰撞时拒绝生成轨迹。
+桌沿来源可以是已核验的固定工位或 D457 估计，当前卡片从场景配置读取桌板参数。
+
 ## 容器依赖与卡片启停
 
 容器里的 Python 用 NumPy 计算离线 IK、碰撞和轨迹。A3 的 requirements.txt 声明了 NumPy 1.x 范围，避免强制升级到 NumPy 2。现有 pip 安装层会复用同一解释器能看到且满足范围的版本。宿主 Jazzy relay 里的 NumPy 不满足容器内的依赖。基础镜像缺少兼容版本时，构建会安装 NumPy，镜像体积随安装内容增加。
