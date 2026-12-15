@@ -23,7 +23,12 @@ The release Dockerfile packages MoveIt 2, OMPL, the KDL solver, and the official
 PiPER arm and gripper meshes. The default `motion_planner.backend: bundled`
 starts `move_group` inside the container on the first motion request. It feeds
 MoveIt measured joint positions and gripper width. MoveIt plans the path, and
-the existing PiPER driver follows its waypoints using live CAN feedback.
+the PiPER joint controller follows its waypoints using live CAN feedback.
+The bundled driver interpolates joint positions within the configured speed
+cap. Supplied segment times are lower bounds. Untimed paths use the speed
+cap alone. This mode does not replay MoveIt velocities or accelerations.
+The controller must report idle before planning and before execution. Only
+the final target requires fresh, idle feedback within 0.5° for 0.5 seconds.
 `info` reports the motion permission and physical arm binding.
 
 For a supervised first test, leave the other arm and surrounding objects
@@ -60,6 +65,10 @@ external` in the active YAML selected by `CONFIG_PATH`. Set `enabled: true`,
 `action_name`, `base_frame`, and the `groups`, `end_effector_links`, and
 `joint_names` mappings for each supported side. The external stack owns
 trajectory execution. Older configurations without `backend` retain this mode.
+If goal acceptance or termination cannot be confirmed, the shared runtime
+blocks further arm commands, including those from other cards. Check the
+external controller and verify that motion has stopped before restarting
+the driver. An RPC timeout alone does not confirm a stop.
 
 Absolute arrays permit `null` to retain a fresh measured component and require
 at least one numeric target. Relative arrays require numbers; use 0 for no

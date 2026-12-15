@@ -70,25 +70,19 @@ uses `--no-cache-dir`; SDK/download temporary files are removed in the same RUN.
 The existing Python dependency increment is over 10 MB and is reported here for
 maintainer review rather than described as a source-only growth of a few KB.
 
-## MoveIt message-only addition
+## Bundled MoveIt runtime
 
-The PR review builder produced
-`agilex/piper:release.261213.b249845` successfully on 2026-12-13 in 8m57s.
-Its APT transaction resolved only three missing packages on the pinned project
-base: `ros-humble-moveit-msgs`, `ros-humble-octomap-msgs`, and
-`ros-humble-object-recognition-msgs`. The downloaded archives total 1,325.8 kB
-(1,082 + 81.8 + 162 kB), and APT reports 23.1 MB of uncompressed installed
-content for that resolved transaction. This is message/action type support only;
-the MoveIt planning server is intentionally not installed in the driver image.
+The current release image includes MoveIt messages, move_group, OMPL and KDL.
+The Dockerfile downloads their dependency closure and extracts the archives
+while preserving the base image's directory symlinks. It verifies the Python
+imports, shared library resolution and the pinned PiPER model resources.
+See [the runtime configuration](README.md#moveit-2-motion-planner-card).
 
-The builder does not publish `docker image inspect .Size` or per-layer descriptor
-sizes, and this workstation has no authenticated access to the private registry,
-so no unsupported total-image figure is inferred. The production Dockerfile now
-uses APT's dependency resolver in `--download-only` mode, extracts exactly the
-missing closure without running ARM64 maintainer scripts under QEMU, and verifies
-all Python message imports used by `MoveItBackend` during the image build. This
-is the smallest viable alternative to installing the full MoveIt stack while
-still checking transitive message dependencies against the selected base.
+The 23.1 MB APT estimate for the earlier message-only build
+`release.261213.b249845` does not cover the bundled planner or CAD meshes.
+The current image size remains unmeasured. The development overlay copies
+both planner modules but still requires a base containing those dependencies
+and model resources for planning.
 
 ## Source overlay limits
 

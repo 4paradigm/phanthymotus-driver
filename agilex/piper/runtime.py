@@ -72,6 +72,7 @@ class PiperRuntime:
         self.connection_lock = threading.RLock()
         self.owner_file = None
         self.cancel = threading.Event()
+        self.motion_interlock = None
         self.closed = False
         self.stopped_cards = set()
         self.active_card = None
@@ -232,6 +233,8 @@ class PiperRuntime:
             yield
             return
         with self.lifecycle:
+            if self.motion_interlock and name not in {'piper_photo', 'piper_status'}:
+                raise RuntimeError(self.motion_interlock)
             if self.closed or name in self.stopped_cards:
                 raise RuntimeError("卡片已停止；请先启动卡片再操作")
             if not self.gate.acquire(blocking=False):

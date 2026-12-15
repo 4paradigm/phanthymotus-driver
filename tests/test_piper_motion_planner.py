@@ -100,7 +100,15 @@ def test_settings_require_literal_enable_and_six_reset_joints():
         planner_settings(config(joint_names={'left': ['joint1']}))
     with pytest.raises(ValueError, match='末端 link'):
         planner_settings(config(end_effector_links={'left': 'left_link6'}))
+    with pytest.raises(ValueError, match='重复'):
+        planner_settings(config(groups={'left': 'arm'}, joint_names={'left': ['joint1', ' joint1 ', 'j3', 'j4', 'j5', 'j6']}))
     assert planner_settings(config())['groups'] == {'left': 'arm_left', 'right': 'arm_right'}
+
+
+@pytest.mark.parametrize('key, value', [('base_frame', None), ('action_name', False)])
+def test_invalid_ros_names_are_not_coerced_to_strings(key, value):
+    with pytest.raises(ValueError, match=key):
+        planner_settings(config(**{key: value}))
 
 
 def test_schema_exposes_requested_inputs_and_motion_safety_metadata():
@@ -152,6 +160,8 @@ def test_unconfigured_side_and_invalid_values_fail_before_backend_creation():
     with pytest.raises(ValueError, match='有限数字'):
         planner.dispatch('run', {'arm_side': 'left', 'x': float('nan'), 'y': 0, 'z': 0,
                                  'roll': 0, 'pitch': 0, 'yaw': 0, 'speed_percent': 10})
+    with pytest.raises(ValueError, match='180'):
+        planner.dispatch('run', dict(arm_side='left', x=0, y=0, z=0, roll=181, pitch=0, yaw=0, speed_percent=5))
     assert FakeBackend.instances == []
 
 
@@ -160,18 +170,6 @@ def test_disabled_card_is_visible_but_never_connects_or_moves():
     assert planner.info()['state'] == 'disabled'
     with pytest.raises(RuntimeError, match='未启用'):
         planner.dispatch('reset', {'motion_confirmation': 'confirm_reset', 'arm_side': 'left', 'speed_percent': 10})
-    assert FakeBackend.instances == []
-
-
-def test_second_motion_is_rejected_while_planning_or_executing():
-    planner = plugin()
-    assert planner._operation_lock.acquire(blocking=False)
-    try:
-        assert planner.info()['busy'] is True
-        with pytest.raises(RuntimeError, match='正在规划或执行'):
-            planner.dispatch('reset', {'motion_confirmation': 'confirm_reset', 'arm_side': 'left', 'speed_percent': 10})
-    finally:
-        planner._operation_lock.release()
     assert FakeBackend.instances == []
 
 
@@ -208,6 +206,9 @@ def test_long_move_returns_action_id_and_publishes_completion():
     assert accepted['action_id'].startswith('motion_planner_')
     assert entered.wait(1)
     assert planner.runtime.gate.locked()
+    assert planner.info()['busy']
+    with pytest.raises(RuntimeError, match='正在规划或执行'):
+        planner.dispatch('reset', {'arm_side': 'left', 'speed_percent': 10})
     release.set()
     planner.runtime.completions.wait()
     completed = planner.runtime.last_actions['motion_planner']
@@ -217,6 +218,12 @@ def test_long_move_returns_action_id_and_publishes_completion():
 
 
 class Future:
+    def cancelled(self):
+        return False
+
+    def exception(self):
+        return None
+
     def __init__(self, result=None, ready=True):
         self.value = result
         self.ready = threading.Event()
@@ -235,7 +242,6 @@ def bare_backend(client):
     backend.settings = {'execution_timeout': .05}
     backend.client = client
     backend._lock = threading.RLock()
-    backend._handle = None
     backend._inflight = False
     backend._cancel_requested = False
     backend._unsafe = False
@@ -246,7 +252,7 @@ def bare_backend(client):
 def fake_action_msgs(monkeypatch):
     package = types.ModuleType('action_msgs')
     message = types.ModuleType('action_msgs.msg')
-    message.GoalStatus = SimpleNamespace(STATUS_SUCCEEDED=4)
+    message.GoalStatus = SimpleNamespace(STATUS_SUCCEEDED=4, STATUS_CANCELED=5, STATUS_ABORTED=6)
     package.msg = message
     monkeypatch.setitem(sys.modules, 'action_msgs', package)
     monkeypatch.setitem(sys.modules, 'action_msgs.msg', message)
@@ -339,6 +345,55 @@ def test_timeout_keeps_operation_inflight_until_cancel_reaches_terminal(monkeypa
     assert backend._inflight is False
 
 
+@pytest.mark.parametrize('stage', ['accept', 'cancel'])
+def test_lost_external_response_blocks_other_controllers_without_hanging(monkeypatch, stage):
+    from concurrent.futures import Future as Pending
+    from agilex.piper.unified_control import UnifiedControlPlugin
+
+    fake_action_msgs(monkeypatch)
+    runtime = UnifiedControlPlugin(config())
+    runtime.motion_enabled = True
+    cancelled = threading.Event()
+    terminal, accepted = Pending(), Pending()
+    handle = SimpleNamespace(accepted=True, get_result_async=lambda: terminal,
+                             cancel_goal_async=lambda: cancelled.set() or Future(SimpleNamespace(goals_canceling=[1])))
+    if stage == 'cancel':
+        accepted.set_result(handle)
+    backend = bare_backend(SimpleNamespace(wait_for_server=lambda **kw: True, send_goal_async=lambda goal: accepted))
+    backend.settings['execution_timeout'] = 0
+    backend.reset = lambda *args: backend._execute(object())
+    def wait(future, timeout):
+        if not future.done():
+            raise TimeoutError
+        return future.result()
+    backend._wait = wait
+    backend.close = lambda: None
+    planner = PiperMotionPlanner(runtime, object(), lambda *_: backend)
+    try:
+        with pytest.raises(RuntimeError, match='未确认'):
+            planner.dispatch('reset', {'arm_side': 'left', 'speed_percent': 10})
+        assert not runtime.gate.locked()
+        assert planner.info()['state'] == 'disabled'
+        with pytest.raises(RuntimeError, match='未确认'):
+            with runtime.operation('arm_control', 'move'):
+                pytest.fail('unconfirmed external trajectory must exclude local motion')
+    finally:
+        if stage == 'accept':
+            accepted.set_result(handle)
+        terminal.set_result(SimpleNamespace(status=5, result=None))
+        planner.close()
+    assert cancelled.is_set()
+
+
+def test_confirmed_external_rejection_does_not_block_other_cards(monkeypatch):
+    fake_action_msgs(monkeypatch)
+    backend = bare_backend(SimpleNamespace(wait_for_server=lambda **kw: True,
+                                          send_goal_async=lambda goal: Future(SimpleNamespace(accepted=False))))
+    with pytest.raises(RuntimeError, match='拒绝'):
+        backend._execute(object())
+    assert not backend._unsafe
+
+
 def test_bundle_metadata_and_image_package_the_card():
     driver = (ROOT / 'agilex/piper/driver.yaml').read_text(encoding='utf-8')
     dockerfile = (ROOT / 'agilex/piper/Dockerfile').read_text(encoding='utf-8')
@@ -355,7 +410,9 @@ def test_bundle_metadata_and_image_package_the_card():
     assert 'tar --keep-directory-symlink' in dockerfile
     assert 'bash -eo pipefail' in dockerfile
     assert 'from shape_msgs.msg import SolidPrimitive' in dockerfile
-    assert 'COPY motion_planner.py' in dockerfile
+    overlay = (ROOT / 'agilex/piper/Dockerfile.arm64-dev').read_text(encoding='utf-8')
+    for module in ('motion_planner.py', 'moveit_bundled.py'):
+        assert module in dockerfile and module in overlay
     assert 'PiperMotionPlanner(runtime, ros2)' in device
 
 
@@ -555,44 +612,124 @@ def test_bundled_moveit_checks_the_entire_path_before_commanding():
         planned_path(trajectory, start, bounds)
 
 
-def test_bundled_path_execution_observes_stop_and_checks_feedback(monkeypatch):
+@pytest.fixture
+def bundled(monkeypatch):
+    from test_piper_intent import FastClock, IntentDriver
     from agilex.piper.motion_planner import JOINT_NAMES
     from agilex.piper.moveit_bundled import BundledMoveItBackend
 
+    clock = FastClock()
+    monkeypatch.setattr('agilex.piper.moveit_bundled.time', SimpleNamespace(monotonic=clock.now, sleep=clock.sleep))
     backend = BundledMoveItBackend.__new__(BundledMoveItBackend)
-    backend.deadline = math.inf
-    backend.settings = {'execution_timeout': 60}
-    state = SimpleNamespace(joints_deg=(0.,) * 6)
-    width = SimpleNamespace(width_mm=30., error_code=0)
-    calls = []
-
-    def move(point, speed, sdk_speed, *, check_continue):
-        check_continue()
-        calls.append((point, speed, sdk_speed))
-        backend._cancel_requested = True
-        return SimpleNamespace(joints_deg=point)
-
+    backend.deadline = 10
     backend._cancel_requested = False
     backend.runtime = SimpleNamespace(require_motion_permission=lambda: None)
-    backend.driver = SimpleNamespace(get_state=lambda: state, get_gripper=lambda: width,
-                                     joint_bounds_deg=lambda: [(-15., 15.)] * 6, _move_joint_target=move)
-    monkeypatch.setattr('agilex.piper.moveit_bundled.ready_to_move', lambda state: None)
-    backend.start_state = SimpleNamespace(position=(0.,) * 8)
-    backend.gripper_width = 30.
+    driver = backend.driver = IntentDriver()
+    start = driver.get_state().joints_deg
+    backend.start_state = SimpleNamespace(position=tuple(map(math.radians, start)))
+    backend.gripper_width = driver.arm.width
     backend.speed_percent = 100
-    trajectory = SimpleNamespace(joint_names=JOINT_NAMES, points=[
-        SimpleNamespace(positions=(math.radians(value), 0., 0., 0., 0., 0.))
-        for value in (0., 1., 2.)
-    ])
+    points = [SimpleNamespace(positions=(math.radians(start[0] + offset), *backend.start_state.position[1:]),
+                              time_from_start=SimpleNamespace(sec=0, nanosec=offset * 400_000_000))
+              for offset in (0, 1, 2)]
+    trajectory = SimpleNamespace(joint_names=JOINT_NAMES, points=points)
     result = SimpleNamespace(planned_trajectory=SimpleNamespace(joint_trajectory=trajectory), planning_time=.1)
-    width.width_mm = 35.
+    return backend, result, driver.arm, clock
+
+
+def test_bundled_rejects_busy_controller_even_if_angles_are_stationary(bundled):
+    backend, result, sdk, _ = bundled
+    sdk.reached = False
+    with pytest.raises(RuntimeError, match='still reports motion'):
+        backend._result(result, 1)
+    assert not sdk.calls
+
+
+def test_bundled_rechecks_idle_just_before_first_command(bundled, monkeypatch):
+    backend, result, sdk, clock = bundled
+    sleep = clock.sleep
+    def busy_on_first_sample(delay):
+        sleep(delay)
+        sdk.reached = False
+    monkeypatch.setattr('agilex.piper.moveit_bundled.time.sleep', busy_on_first_sample)
+    with pytest.raises(RuntimeError, match='still reports motion'):
+        backend._result(result, 1)
+    assert not sdk.calls
+
+
+def test_bundled_waits_for_idle_after_final_submission(bundled):
+    backend, result, sdk, clock = bundled
+    submit = sdk.JointCtrl
+    def busy(*args):
+        submit(*args)
+        sdk.reached = False
+    sdk.JointCtrl = busy
+    backend.deadline = 2
+    with pytest.raises(TimeoutError):
+        backend._result(result, 1)
+    assert sdk.calls and clock.now() >= 2
+
+
+def test_bundled_follows_segment_times_and_settles_only_at_end(bundled):
+    backend, result, sdk, clock = bundled
+    response = backend._result(result, 1)
+    assert response['motion_commanded'] and response['joints_deg'][0] == 3
+    assert 1.3 <= clock.now() < 1.6
+    sent = [args[0] for name, args, *_ in sdk.calls if name == 'joints']
+    assert 2000 in sent and sent[-1] == 3000
+    assert all(0 <= b - a <= 250 for a, b in zip([1000] + sent, sent))
+
+
+def test_untimed_path_obeys_speed_limit_and_rejects_short_deadline(bundled):
+    backend, result, sdk, clock = bundled
+    for point in result.planned_trajectory.joint_trajectory.points:
+        point.time_from_start.nanosec = 0
+    backend.speed_percent = 10
+    backend.deadline = 5
+    with pytest.raises(TimeoutError):
+        backend._result(result, 1)
+    assert not sdk.calls
+    backend.deadline = 10
+    backend._result(result, 1)
+    assert 6.5 <= clock.now() < 6.7
+
+
+def test_bundled_controller_rejection_never_sends_a_followup_hold(bundled):
+    backend, result, sdk, _ = bundled
+    submit = sdk.JointCtrl
+    def reject(*args):
+        submit(*args)
+        sdk.status = 'TARGET_POS_EXCEEDS_LIMIT(0x1)'
+    sdk.JointCtrl = reject
+    with pytest.raises(RuntimeError, match='outside its limits'):
+        backend._result(result, 1)
+    assert [call[0] for call in sdk.calls] == ['mode', 'joints']
+
+
+def test_bundled_rejects_bad_timing_before_submission(bundled):
+    backend, result, sdk, _ = bundled
+    result.planned_trajectory.joint_trajectory.points[-1].time_from_start.nanosec = 1
+    with pytest.raises(RuntimeError, match='时间'):
+        backend._result(result, 1)
+    assert not sdk.calls
+
+
+def test_bundled_path_execution_observes_stop_and_checks_feedback(bundled):
+    backend, result, sdk, _ = bundled
+    sdk.width += 5
     with pytest.raises(RuntimeError, match='夹爪状态已变化'):
         backend._result(result, 1)
-    assert not calls
-    width.width_mm = 30.
+    assert not sdk.calls
+    sdk.width -= 5
+    submit = sdk.JointCtrl
+    def cancel(*args):
+        submit(*args)
+        backend._cancel_requested = True
+    sdk.JointCtrl = cancel
     with pytest.raises(RuntimeError, match='已取消'):
         backend._result(result, 1)
-    assert calls == [((1., 0., 0., 0., 0., 0.), 5., 10)]
+    targets = [args[0] for name, args, *_ in sdk.calls if name == 'joints']
+    assert targets and len(set(targets)) == 1 and targets[0] < 2000
 
 
 def test_linux_usb_binding_rejects_ambiguous_serials(tmp_path):

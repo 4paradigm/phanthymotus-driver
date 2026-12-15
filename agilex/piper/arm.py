@@ -272,7 +272,7 @@ class PiperDriver:
         if self.cancelled.is_set():
             raise RuntimeError("Motion cancelled; motor torque is not released")
 
-    def _command(self, raw_target, speed_pct, allow_standby=False, expected_enabled=None, *, check_continue=None):
+    def _command(self, raw_target, speed_pct, allow_standby=False, expected_enabled=None):
         with self._send_lock:
             self._check_cancelled()
             _, feedback = self._healthy()
@@ -282,12 +282,8 @@ class PiperDriver:
                 raise RuntimeError("使能状态已变化，已取消旧目标")
             if tuple(raw_target) != self._bounded_target(raw_target):
                 raise RuntimeError("Target exceeds SDK limits; command refused")
-            if check_continue is not None:
-                check_continue()
             self._check_cancelled()
             self.arm.MotionCtrl_2(0x01, 0x01, speed_pct, 0x00)
-            if check_continue is not None:
-                check_continue()
             self._check_cancelled()
             self.arm.JointCtrl(*raw_target)
 
@@ -469,7 +465,7 @@ class PiperDriver:
                 "delta_deg": delta, "speed_deg_s": speed_deg_s, "speed_pct": speed_pct,
                 "duration_seconds": 1.5 * max(map(abs, delta)) / speed_deg_s}
 
-    def _move_joint_target(self, target, speed_deg_s=1., speed_pct=5, *, check_continue=None):
+    def _move_joint_target(self, target, speed_deg_s=1., speed_pct=5):
         """Internal interpolation for move_joint; other axes hold their feedback."""
         from agilex.piper.control import ready_to_move
         plan = self.joint_plan(target, speed_deg_s, speed_pct)
@@ -483,8 +479,6 @@ class PiperDriver:
         commanded = start
         try:
             while time.monotonic() < deadline:
-                if check_continue is not None:
-                    check_continue()
                 self._check_cancelled()
                 actual, state = self._healthy()
                 ready_to_move(state)
@@ -497,7 +491,7 @@ class PiperDriver:
                 u = min(1., elapsed / duration) if duration else 1.
                 blend = u*u*(3-2*u)
                 commanded = tuple(round(a+(b-a)*blend) for a,b in zip(start,finish))
-                self._command(commanded, speed_pct, expected_enabled=(True,) * 6, check_continue=check_continue)
+                self._command(commanded, speed_pct, expected_enabled=(True,) * 6)
                 if u >= 1 and all(abs(a-b) <= 500 for a,b in zip(actual,finish)):
                     if near_since is None:
                         near_since = now

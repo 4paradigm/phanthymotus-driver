@@ -12,7 +12,8 @@ from xml.etree import ElementTree
 
 import yaml
 
-from agilex.piper.control import ready_to_move
+from agilex.piper.intent_motion import checked_state
+from agilex.piper.user_motion import execute_target, require_controller_idle
 from agilex.piper.motion_planner import JOINT_NAMES, MoveItBackend
 
 
@@ -52,9 +53,9 @@ def move_group_parameters(namespace, resource=RESOURCE):
     }
 
 
-def planned_path(trajectory, start_deg, bounds):
+def planned_path(trajectory, start_deg, bounds, *, measured=None):
     names = list(trajectory.joint_names)
-    if len(names) != len(JOINT_NAMES) or set(names) != set(JOINT_NAMES) or not trajectory.points:
+    if len(bounds) != 6 or len(names) != len(JOINT_NAMES) or set(names) != set(JOINT_NAMES) or not trajectory.points:
         raise RuntimeError('MoveIt 未返回所选机械臂的六轴轨迹')
     order = [names.index(name) for name in JOINT_NAMES]
     path = []
@@ -64,12 +65,45 @@ def planned_path(trajectory, start_deg, bounds):
         degrees = tuple(math.degrees(point.positions[i]) for i in order)
         if not all(low <= value <= high for value, (low, high) in zip(degrees, bounds)):
             raise RuntimeError('MoveIt 轨迹超出部署或 SDK 关节限位')
-        if max(abs(value - initial) for value, initial in zip(degrees, start_deg)) > 12:
+        if any(abs(q - ref) > 12 for ref_pose in (start_deg, measured) if ref_pose is not None
+               for q, ref in zip(degrees, ref_pose)):
             raise RuntimeError('内置单臂规划每次各轴最多移动 12°，请选择更近的目标')
         path.append(degrees)
     if max(abs(value - initial) for value, initial in zip(path[0], start_deg)) > .1:
         raise RuntimeError('MoveIt 轨迹的起点与机械臂反馈不一致')
     return path
+
+
+def segment_times(points, path, speed):
+    # Untimed OMPL paths have all-zero stamps. Never shorten a timed segment.
+    stamps = [point.time_from_start.sec + point.time_from_start.nanosec * 1e-9 for point in points]
+    if stamps[0] != 0 or (any(stamps) and any(b <= a for a, b in zip(stamps, stamps[1:]))):
+        raise RuntimeError('MoveIt 轨迹时间必须从零开始并严格递增')
+    # The cubic below has a peak slope of 1.5.
+    return [max(stamps[i+1] - stamps[i], 1.5 * max(abs(a-b) for a, b in zip(start, end)) / speed)
+            for i, (start, end) in enumerate(zip(path, path[1:]))]
+
+
+def intermediate_joints(driver, path, durations):
+    # Never catch up with a jump after a scheduling pause. execute_target
+    # submits the last point and waits for fresh, stable feedback once.
+    previous = path[0]
+    for i, duration in enumerate(durations):
+        start, end = path[i:i+2]
+        steps = max(1, math.ceil(duration / .05))
+        for step in range(1, steps + 1):
+            time.sleep(duration / steps)
+            if i == 0 and step == 1:
+                require_controller_idle(driver)
+            actual = checked_state(driver, ready=True).joints_deg
+            if any(abs(a-b) > 3 for a, b in zip(actual, previous)):
+                raise RuntimeError('关节跟随偏差超过 3°，已取消旧目标')
+            if step == steps and i == len(durations) - 1:
+                return
+            u = step / steps
+            blend = u*u*(3-2*u)
+            previous = tuple(a+(b-a)*blend for a, b in zip(start, end))
+            yield previous
 
 
 class BundledMoveItBackend(MoveItBackend):
@@ -111,8 +145,7 @@ class BundledMoveItBackend(MoveItBackend):
     def _sample(self, driver):
         from sensor_msgs.msg import JointState
 
-        state = driver.get_state()
-        ready_to_move(state)
+        state = checked_state(driver, ready=True)
         gripper = driver.get_gripper()
         if gripper.error_code or not 0 <= gripper.width_mm <= 70:
             raise RuntimeError('夹爪反馈异常，无法核对碰撞模型')
@@ -140,6 +173,7 @@ class BundledMoveItBackend(MoveItBackend):
         if self._stopping():
             raise RuntimeError('MoveIt 动作已取消')
         driver = self.runtime.connected(cancel_event=self._runtime_cancel)
+        require_controller_idle(driver)
         if not driver.stationary():
             raise RuntimeError('机械臂必须静止才能开始规划')
         self.start_state, _, self.gripper_width = self._sample(driver)
@@ -176,9 +210,9 @@ class BundledMoveItBackend(MoveItBackend):
     def _result(self, result, code):
         driver = self.driver
         start = tuple(map(math.degrees, self.start_state.position[:6]))
-        path = planned_path(result.planned_trajectory.joint_trajectory, start, driver.joint_bounds_deg())
-        def check_continue():
-            self.runtime.require_motion_permission()
+        trajectory = result.planned_trajectory.joint_trajectory
+
+        def check_progress():
             if self._stopping():
                 raise RuntimeError('PiPER 轨迹执行已取消')
             if time.monotonic() >= self.deadline:
@@ -187,26 +221,28 @@ class BundledMoveItBackend(MoveItBackend):
             if gripper.error_code or not math.isfinite(gripper.width_mm) or abs(gripper.width_mm - self.gripper_width) > 1:
                 raise RuntimeError('夹爪状态已变化，PiPER 轨迹已取消')
 
-        check_continue()
-        state = driver.get_state()
-        ready_to_move(state)
-        if max(abs(value - initial) for value, initial in zip(state.joints_deg, start)) > .5:
+        self.runtime.require_motion_permission()
+        check_progress()
+        actual = checked_state(driver, ready=True).joints_deg
+        require_controller_idle(driver)
+        if max(abs(value - initial) for value, initial in zip(actual, start)) > .5:
             raise RuntimeError('规划期间机械臂位置发生变化，请重新执行')
-        speed = max(.5, self.speed_percent / 20.)
-        sdk_speed = max(1, min(10, math.ceil(self.speed_percent / 10.)))
-        previous_permission = getattr(driver, 'require_control_permission', None)
-        driver.require_control_permission = self.runtime.require_motion_permission
-        traversed = False
-        try:
-            for point in path[1:]:
-                check_continue()
-                if any(abs(goal - actual) > .05 for goal, actual in zip(point, state.joints_deg)):
-                    state = driver._move_joint_target(point, speed, sdk_speed, check_continue=check_continue)
-                    traversed = True
-            check_continue()
-        finally:
-            driver.require_control_permission = previous_permission
-        return {**super()._result(result, code), 'joints_deg': list(state.joints_deg),
+        path = planned_path(trajectory, start, driver.joint_bounds_deg(), measured=actual)
+        # Start interpolation from measured feedback so small planning drift
+        # cannot turn into an instantaneous first step.
+        path[0] = actual
+        durations = segment_times(trajectory.points, path, max(.5, self.speed_percent / 20.))
+        if sum(durations) + .5 > self.deadline - time.monotonic():
+            raise TimeoutError('轨迹超过执行时间限制，未下发运动指令')
+        traversed = any(abs(goal - q) > .05 for point in path[1:] for goal, q in zip(point, actual))
+        if traversed:
+            outcome = execute_target(
+                driver, path[-1], max(1, min(10, math.ceil(self.speed_percent / 10.))), 'joints',
+                require_permission=self.runtime.require_motion_permission, check_progress=check_progress,
+                intermediate_joints=intermediate_joints(driver, path, durations),
+                clock=time.monotonic, sleep=time.sleep)
+            actual = outcome['actual']
+        return {**super()._result(result, code), 'joints_deg': list(actual),
                 'motion_commanded': traversed}
 
     def close(self):
