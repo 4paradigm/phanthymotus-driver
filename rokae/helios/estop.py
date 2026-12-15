@@ -70,9 +70,12 @@ def parse_uptime(message):
 class HeliosEstop:
     PREFIX = "estop"
 
-    def __init__(self, config, namespace="rokae_helios", ros2=None,
-                 client=None, power_client=None, uptime_client=None):
-        self._config = config
+    def __init__(self, config, namespace="rokae_helios", ros2=None, *, clients=None):
+        self._connection = {
+            "connect_timeout_s": config.get("connect_timeout_s", 3),
+            "reconnect_delay_s": config.get("reconnect_delay_s", 1),
+        }
+        self._stale_timeout = config.get("estop_stale_timeout_s", 3)
         self._ros2 = ros2
         self._lock = threading.RLock()
         self._running = False
@@ -82,19 +85,19 @@ class HeliosEstop:
         self._last_publish_at = 0.0
         self._topics = [{"topic": f"/{namespace}/state/estop", "format": "data/json"}]
         self._state_url = os.getenv("HELIOS_STATE_URL") or config.get("state_url")
-        self._clients = self._new_clients(self._state_url, client, power_client, uptime_client)
+        self._clients = clients or self._new_clients(self._state_url)
 
-    def _new_clients(self, url, client=None, power_client=None, uptime_client=None):
+    def _new_clients(self, url):
+        # Each source must expire and reconnect even if the others keep sending.
         return (
-            client or self._new_subscription(url, SOURCE_TOPIC, parse_estop, "estop"),
-            power_client or self._new_subscription(url, POWER_TOPIC, parse_power, "power"),
-            uptime_client or StreamFeedbackClient(
+            self._new_subscription(url, SOURCE_TOPIC, parse_estop, "estop"),
+            self._new_subscription(url, POWER_TOPIC, parse_power, "power"),
+            StreamFeedbackClient(
                 url, parser=parse_uptime, data_key="uptime",
                 periodic_request={"jsonrpc": "2.0", "id": UPTIME_REQUEST_ID,
                                   "method": "system/uptime", "params": {}},
                 request_interval_s=UPTIME_POLL_S, stale_timeout_s=3 * UPTIME_POLL_S,
-                connect_timeout_s=self._config.get("connect_timeout_s", 3),
-                reconnect_delay_s=self._config.get("reconnect_delay_s", 1),
+                **self._connection,
             ),
         )
 
@@ -102,9 +105,7 @@ class HeliosEstop:
         return StreamFeedbackClient(
             url, parser=parser, data_key=key,
             subscription={"jsonrpc": "2.0", "method": "subscribe", "params": [topic]},
-            stale_timeout_s=self._config.get("estop_stale_timeout_s", 3),
-            connect_timeout_s=self._config.get("connect_timeout_s", 3),
-            reconnect_delay_s=self._config.get("reconnect_delay_s", 1),
+            stale_timeout_s=self._stale_timeout, **self._connection,
         )
 
     def configure_state_url(self, url):
@@ -131,7 +132,9 @@ class HeliosEstop:
 
     def start(self):
         with self._lock:
-            if self._node is None and self._ros2 is not None:
+            if self._running:
+                return
+            if self._ros2 is not None:
                 from rclpy.node import Node
                 from std_msgs.msg import String
 
@@ -146,9 +149,13 @@ class HeliosEstop:
                 self._node = node
                 self._publisher = publisher
                 self._message_type = String
-            for client in self._clients:
-                client.start()
-            self._running = True
+            try:
+                for client in self._clients:
+                    client.start()
+                self._running = True
+            except Exception:
+                self.stop()
+                raise
 
     def stop(self):
         with self._lock:

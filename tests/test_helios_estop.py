@@ -36,9 +36,9 @@ def test_estop_publishes_changed_state_before_periodic_refresh(monkeypatch):
                 "connected": True, "received_at_ms": 1000}
     power = {"power": False, "available": True}
     uptime = {"available": True, "uptime": 60, "age_ms": 1300}
-    card = HeliosEstop({}, client=SimpleNamespace(snapshot=lambda: snapshot),
-                      power_client=SimpleNamespace(snapshot=lambda: power),
-                      uptime_client=SimpleNamespace(snapshot=lambda: uptime))
+    card = HeliosEstop({}, clients=(SimpleNamespace(snapshot=lambda: snapshot),
+                                   SimpleNamespace(snapshot=lambda: power),
+                                   SimpleNamespace(snapshot=lambda: uptime)))
     card._publisher = SimpleNamespace(publish=lambda msg: samples.append(json.loads(msg.data)))
     card._message_type = SimpleNamespace
 
@@ -88,11 +88,13 @@ def test_estop_canvas_stop_releases_ros_resources_and_can_restart(monkeypatch):
     client.snapshot.return_value = {"available": False, "state": "idle"}
     power_client, uptime_client = Mock(), Mock()
     power_client.snapshot.return_value = uptime_client.snapshot.return_value = {"available": False}
-    card = HeliosEstop({}, ros2=ros2, client=client, power_client=power_client,
-                      uptime_client=uptime_client)
+    card = HeliosEstop({}, ros2=ros2, clients=(client, power_client, uptime_client))
     bundle = DriverBundle([card])
 
     assert bundle.dispatch("estop", {"action": "start"})["state"] == "running"
+    assert bundle.dispatch("estop", {"action": "start"})["state"] == "running"
+    for source in (client, power_client, uptime_client):
+        source.start.assert_called_once_with()
     ros2.executor_core.add_node.assert_called_once_with(first_node)
     timer_callback = first_node.create_timer.call_args.args[1]
     assert bundle.dispatch("estop", {"action": "stop"})["state"] == "idle"

@@ -73,15 +73,21 @@ class HeliosJoints:
                     self._publishers = []
                     node.destroy_node()
                     raise
-            self.client.start()
-            self.scope_client.start()
-            self._running = True
+            self._start_feedback()
+
+    def _start_feedback(self):
+        self.client.start()
+        self.scope_client.start()
+        self._running = True
+
+    def _stop_feedback(self):
+        self._running = False
+        self.client.stop()
+        self.scope_client.stop()
 
     def stop(self):
         with self._lock:
-            self._running = False
-            self.client.stop()
-            self.scope_client.stop()
+            self._stop_feedback()
             if self._node is not None:
                 self._ros2.executor_core.remove_node(self._node)
                 self._node.destroy_node()
@@ -116,18 +122,17 @@ class HeliosJoints:
             raise ValueError("state_url must be a string")
         value = value.strip()
         url = validate_url(self._default_url if value in ("", "default") else value)
-        if self._on_state_url_change is not None:
-            self._on_state_url_change(url)
         if url == self.client.url:
             return
         replacement = self._new_client(url)
         scope_replacement = self._new_client(url, scope=True)
-        self.client.stop()
-        self.scope_client.stop()
+        if self._on_state_url_change is not None:
+            self._on_state_url_change(url)
+        running = self._running
+        self._stop_feedback()
         self.client, self.scope_client = replacement, scope_replacement
-        if self._running:
-            self.client.start()
-            self.scope_client.start()
+        if running:
+            self._start_feedback()
 
     def dispatch(self, action, args):
         name = args.get("_tool_name", action)
@@ -150,15 +155,11 @@ class HeliosJoints:
             if action in ("start", "config"):
                 if "state_url" in args:
                     self._configure_state_url(args["state_url"])
-                if action == "start":
-                    self._running = True
-                    self.client.start()
-                    self.scope_client.start()
+                if action == "start" and not self._running:
+                    self._start_feedback()
                 return {"state": "running" if action == "start" else "configured", "topic_out": self._topics}
             if action == "stop":
-                self._running = False
-                self.client.stop()
-                self.scope_client.stop()
+                self._stop_feedback()
                 self._publish()  # Explicit idle + empty joints, never an invented zero pose.
                 return {"state": "idle", "topic_out": self._topics}
             raise ValueError(f"unsupported joints action: {action}")
