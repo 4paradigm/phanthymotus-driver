@@ -13,6 +13,7 @@ basic_server:
   udp_port: 30000
   tcp_port: 30001
   timeout: 1.5
+front_camera_jpeg: false
 topics:
   motion_info: "/MOTION_INFO"
   motion_state: "/MOTION_STATE"
