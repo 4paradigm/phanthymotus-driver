@@ -16,7 +16,8 @@ DEVICE_DIR = Path(__file__).resolve().parent.parent
 if str(DEVICE_DIR) not in sys.path:
     sys.path.insert(0, str(DEVICE_DIR))
 
-from face_play import FaceArbiter, SkillPilotFaceScreen, repeat_arg  # noqa: E402
+from face_play import (FACTORY_IDLE_PRIORITY, FaceArbiter, FaceWatchdog,  # noqa: E402
+                       SkillPilotFaceScreen, heartbeat_priority, protobuf_fields, repeat_arg)
 
 
 class Rejected(Exception):
@@ -65,10 +66,22 @@ class MemoryScreen:
             self._busy.release()
 
     def show(self, e_path, repeat):
-        return self._call(("show", e_path, repeat))
+        result = self._call(("show", e_path, repeat))
+        self.loop = e_path if repeat == 0 else None
+        return result
 
     def clear(self):
-        return self._call(("clear",))
+        result = self._call(("clear",))
+        self.loop = "/idle" if self.idle_hold else None
+        return result
+
+    def reassert(self):
+        path = self.loop or ("/idle" if self.idle_hold else None)
+        if path is None:
+            return None
+        result = self._call(("reassert", path))
+        self.loop = path
+        return result
 
 
 class Clock:
@@ -139,6 +152,15 @@ class ScreenTests(unittest.TestCase):
         screen.clear()
         screen.clear()   # 已经停在中性脸上：不再发，免得重启动画
         self.assertEqual(rpc.calls[1:], [("play", "/neutral", -1, 440)])
+
+    def test_reassert_replays_the_loop_or_the_idle_face(self):
+        rpc = FakeRpc()
+        screen = SkillPilotFaceScreen(rpc, "/idle", idle_hold=True)
+        self.assertEqual(screen.reassert()["robot_state"], "ok")   # 还没播过：空闲脸
+        screen.show("/think", 0)
+        screen.reassert()
+        self.assertEqual([c[1] for c in rpc.calls], ["/idle", "/think", "/think"])
+        self.assertIsNone(SkillPilotFaceScreen(FakeRpc()).reassert())   # 没开 idle_hold：不动
 
     def test_idle_hold_needs_a_path(self):
         self.assertFalse(SkillPilotFaceScreen(FakeRpc(), idle_hold=True).idle_hold)
@@ -305,6 +327,201 @@ class ConfigTests(unittest.TestCase):
                     {"on_thinking": {"e_path": "/x", "repeat": -1}}):
             with self.assertRaises(ValueError, msg=repr(bad)):
                 FaceArbiter.parse_effects(bad)
+
+
+class ErrorSpeechTests(unittest.TestCase):
+    """tts speak 带 error：先报错表情，保持窗口到期后换说话表情或交回。"""
+
+    def setUp(self):
+        self.screen, self.clock, self.timers = MemoryScreen(), Clock(), []
+        self.arbiter = FaceArbiter(self.screen, EFFECTS, clock=self.clock,
+                                   schedule=lambda d, cb: self.timers.append((d, cb)))
+
+    def test_error_speech_shows_error_then_speaking(self):
+        self.assertEqual(self.arbiter.on_hook("on_speaking", error=True)["hook"], "on_error")
+        self.assertEqual(self.screen.calls, [("show", "/error", 0)])
+        delay, expire = self.timers[0]
+        self.assertEqual(delay, FaceArbiter.ERROR_HOLD_SEC)
+        self.clock.now += delay
+        self.assertEqual(expire()["hook"], "on_speaking")   # 还在说：换说话表情
+        self.assertEqual(self.screen.calls[-1], ("show", "/speak", 0))
+        seq = self.arbiter.speech_seq
+        self.assertEqual(self.arbiter.release_after_speech(seq)["state"], "stopped")
+        self.assertIsNone(self.arbiter.showing)
+
+    def test_short_error_sentence_keeps_the_error_for_the_full_hold(self):
+        self.arbiter.on_hook("on_speaking", error=True)
+        seq = self.arbiter.speech_seq
+        self.assertEqual(self.arbiter.release_after_speech(seq)["state"], "skipped")
+        self.assertEqual(self.arbiter.showing, "on_error")   # 说完了，报错脸还要撑满 3 s
+        self.clock.now += FaceArbiter.ERROR_HOLD_SEC
+        self.assertEqual(self.timers[0][1]()["state"], "stopped")
+        self.assertEqual(self.screen.calls, [("show", "/error", 0), ("clear",)])
+
+    def test_turn_end_during_error_speech_is_held(self):
+        self.arbiter.on_hook("on_speaking", error=True)
+        self.clock.now += 1.0
+        self.assertEqual(self.arbiter.on_hook("on_idle")["state"], "skipped")
+
+    def test_error_flag_without_an_error_face_falls_back_to_speaking(self):
+        effects = {k: v for k, v in EFFECTS.items() if k != "on_error"}
+        arbiter = FaceArbiter(self.screen, effects)
+        self.assertEqual(arbiter.on_hook("on_speaking", error=True)["hook"], "on_speaking")
+        self.assertEqual(self.screen.calls, [("show", "/speak", 0)])
+
+    def test_plain_speaking_is_unchanged(self):
+        self.assertEqual(self.arbiter.on_hook("on_speaking")["hook"], "on_speaking")
+        self.assertEqual(self.timers, [])
+
+
+class TimedReleaseTests(unittest.TestCase):
+    """有限遍数的表情按表情库时长收尾，不留给固件回原厂。"""
+
+    def setUp(self):
+        self.screen, self.clock, self.timers = MemoryScreen(idle_hold=True), Clock(), []
+        durations = {"/wake": 8.0, "/hear": 8.0, "/smile": 2.0}
+        self.arbiter = FaceArbiter(self.screen, EFFECTS, clock=self.clock,
+                                   schedule=lambda d, cb: self.timers.append((d, cb)),
+                                   duration_of=durations.get)
+
+    def test_single_play_hook_returns_to_idle_when_done(self):
+        self.arbiter.on_hook("on_hearing")
+        delay, expire = self.timers[0]
+        self.assertEqual(delay, 8.0)
+        self.assertEqual(expire()["state"], "stopped")
+        self.assertEqual(self.screen.calls, [("show", "/hear", 1), ("clear",)])
+        self.assertIsNone(self.arbiter.showing)
+
+    def test_newer_face_voids_the_timer(self):
+        self.arbiter.on_hook("on_hearing")
+        self.clock.now += 1.0
+        self.arbiter.on_hook("on_thinking")
+        self.assertEqual(self.timers[0][1]()["state"], "skipped")
+        self.assertEqual(self.arbiter.showing, "on_thinking")
+
+    def test_loops_and_unknown_durations_get_no_timer(self):
+        self.arbiter.on_hook("on_thinking")             # repeat 0
+        arbiter = FaceArbiter(self.screen, EFFECTS, schedule=lambda d, cb: self.timers.append(d))
+        arbiter.on_hook("on_kws_wakeup")                  # 时长未知
+        self.assertEqual(self.timers, [])
+
+    def test_manual_finite_play_returns_to_idle(self):
+        self.arbiter.manual_play("/smile", 2, duration_s=4.0)
+        delay, expire = self.timers[0]
+        self.assertEqual(delay, 4.0)
+        self.assertEqual(expire()["state"], "stopped")
+        self.assertIsNone(self.arbiter.showing)
+
+    def test_manual_loop_gets_no_timer(self):
+        self.arbiter.manual_play("/smile", 0, duration_s=None)
+        self.assertEqual(self.timers, [])
+
+
+class IdleHoldTests(unittest.TestCase):
+    """idle_hold：启动就播空闲脸；看门狗把掉回原厂画面的屏幕拉回来。"""
+
+    def setUp(self):
+        self.screen, self.clock = MemoryScreen(idle_hold=True), Clock()
+        self.arbiter = FaceArbiter(self.screen, EFFECTS, clock=self.clock,
+                                   schedule=lambda d, cb: None)
+        self.watchdog = FaceWatchdog(self.arbiter, clock=self.clock)
+
+    def beat(self, priority, advance=0.1):
+        self.clock.now += advance
+        return self.watchdog.on_priority(priority)
+
+    def test_start_idle_shows_the_idle_face(self):
+        self.assertEqual(self.arbiter.start_idle()["state"], "idle_shown")
+        self.assertEqual(self.screen.calls, [("reassert", "/idle")])
+
+    def test_start_idle_without_idle_hold_does_nothing(self):
+        arbiter = FaceArbiter(MemoryScreen(), EFFECTS)
+        self.assertEqual(arbiter.start_idle()["state"], "skipped")
+
+    def test_start_idle_leaves_a_face_already_shown(self):
+        self.arbiter.on_hook("on_thinking")
+        self.assertEqual(self.arbiter.start_idle()["state"], "skipped")
+
+    def test_factory_screen_is_pulled_back_after_debounce(self):
+        self.arbiter.start_idle()
+        self.assertIsNone(self.beat(FACTORY_IDLE_PRIORITY))
+        self.assertIsNone(self.beat(FACTORY_IDLE_PRIORITY))          # 0.1 s：还在防抖
+        self.assertIsNone(self.beat(FACTORY_IDLE_PRIORITY, 0.1))     # 0.2 s
+        self.assertEqual(self.beat(FACTORY_IDLE_PRIORITY, 0.15)["state"], "restored")
+        self.assertEqual(self.screen.calls[-1], ("reassert", "/idle"))
+        self.assertEqual(self.watchdog.restores, 1)
+
+    def test_brief_factory_frame_is_ignored(self):
+        self.beat(FACTORY_IDLE_PRIORITY)
+        self.beat(440)                                   # 切换瞬间：马上又是本卡的表情
+        self.assertIsNone(self.beat(FACTORY_IDLE_PRIORITY, 0.5))
+        self.assertEqual(self.screen.calls, [])
+
+    def test_other_priorities_are_left_alone(self):
+        for _ in range(20):
+            self.assertIsNone(self.beat(200))            # 原厂更高优先级的提示：不碰
+        self.assertEqual(self.screen.calls, [])
+
+    def test_cooldown_between_restores(self):
+        for _ in range(5):                               # 0.4 s：过了防抖，补一次
+            self.beat(FACTORY_IDLE_PRIORITY)
+        self.assertEqual(self.watchdog.restores, 1)
+        calls = len(self.screen.calls)
+        for _ in range(10):                              # 1 s 内又掉回去：冷却中不补
+            self.beat(FACTORY_IDLE_PRIORITY)
+        self.assertEqual(len(self.screen.calls), calls)
+        for _ in range(12):
+            self.beat(FACTORY_IDLE_PRIORITY)
+        self.assertGreater(len(self.screen.calls), calls)
+
+    def test_restore_replays_a_looping_state_face(self):
+        self.arbiter.on_hook("on_thinking")
+        self.assertEqual(self.arbiter.restore()["state"], "restored")
+        self.assertEqual(self.screen.calls[-1], ("reassert", "/think"))
+        self.assertEqual(self.arbiter.showing, "on_thinking")
+
+    def test_restore_hands_back_a_cleared_single_play(self):
+        self.arbiter.on_hook("on_hearing")               # repeat 1，被别人提前清掉了
+        self.assertEqual(self.arbiter.restore()["state"], "stopped")
+        self.assertIsNone(self.arbiter.showing)
+
+    def test_restore_without_idle_hold_is_a_no_op(self):
+        arbiter = FaceArbiter(MemoryScreen(), EFFECTS)
+        self.assertEqual(arbiter.restore()["state"], "skipped")
+
+
+class HeartbeatParseTests(unittest.TestCase):
+    @staticmethod
+    def varint(n):
+        out = bytearray()
+        while True:
+            b = n & 0x7F
+            n >>= 7
+            out.append(b | (0x80 if n else 0))
+            if not n:
+                return bytes(out)
+
+    def message(self, path, priority, status=2):
+        p = path.encode()
+        header = b"\x12\x07\x18\x9b\xe6\xd5\x98\xa6\x34"   # 嵌套消息，跳过即可
+        return (b"\x0a" + self.varint(len(header)) + header
+                + b"\x12" + self.varint(len(p)) + p
+                + b"\x20" + self.varint(0) + b"\x30" + self.varint(priority)
+                + b"\x38" + self.varint(status) + b"\x41" + b"\x00" * 8)
+
+    def test_priority_and_path(self):
+        msg = self.message("/agibot/data/resources/default/emoticon/current_style/disable_voice/emoticon.mp4",
+                           1040)
+        self.assertEqual(heartbeat_priority(msg), 1040)
+        self.assertTrue(protobuf_fields(msg)[2].endswith(b"disable_voice/emoticon.mp4"))
+        self.assertEqual(heartbeat_priority(self.message("/x", 440)), 440)
+
+    def test_truncated_frame_raises(self):
+        with self.assertRaises(ValueError):
+            protobuf_fields(self.message("/x", 440)[:-12])
+
+    def test_missing_priority_is_none(self):
+        self.assertIsNone(heartbeat_priority(b"\x12\x02/x"))
 
 
 if __name__ == "__main__":

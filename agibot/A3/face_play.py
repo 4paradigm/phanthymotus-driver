@@ -3,6 +3,8 @@
 - ``SkillPilotFaceScreen``：``show(e_path, repeat)`` / ``clear()``，绕开量产固件
   StopEmoticon 停不掉循环的问题。
 - ``FaceArbiter``：agent 状态钩子和手动 ``play`` 谁占屏幕、什么时候交回。
+- ``FaceWatchdog``：屏幕掉回原厂空闲画面时，把仲裁认为该显示的脸播回去
+  （只在 ``idle_hold`` 时启用，心跳来自 MDU MQTT ``/aimmaster/face/heartbeat``）。
 
 不依赖 ROS 2，可单独测试（tests/test_face_play.py）。
 """
@@ -17,6 +19,55 @@ from typing import Callable
 PRIORITY = 440
 # PlayEmoticon 的循环值；卡片对外用 0 表示循环。
 ROBOT_LOOP = -1
+# 屏幕心跳（AimRT 经 MDU MQTT 转发，0.1–0.2 s 一条）。原厂内部协议，开发指南没写；
+# 字段按 A3 Ultra 实测：2 = 当前文件路径，6 = 当前画面的优先级。原厂空闲画面
+# （current_style/disable_voice）是 1040，本卡的表情是 440（2026-12-08/11 抓包）。
+HEARTBEAT_TOPIC = "/channel/%2Faimmaster%2Fface%2Fheartbeat/pb%3Aaimdk.protocol.HFAHeartbeat"
+FACTORY_IDLE_PRIORITY = 1040
+
+
+def protobuf_fields(data: bytes) -> dict:
+    """顶层 protobuf 字段 ``{编号: 值}``（varint 为 int，长度前缀为 bytes）。
+
+    心跳只用两个标量字段，自己解码就不必依赖 AimDK 的生成代码。
+    """
+    fields, i = {}, 0
+
+    def varint():
+        nonlocal i
+        value = shift = 0
+        while True:
+            if i >= len(data):
+                raise ValueError("truncated varint")
+            b = data[i]
+            i += 1
+            value |= (b & 0x7F) << shift
+            if not b & 0x80:
+                return value
+            shift += 7
+
+    while i < len(data):
+        key = varint()
+        number, wire = key >> 3, key & 7
+        if wire == 0:
+            fields[number] = varint()
+        elif wire == 2:
+            size = varint()
+            if i + size > len(data):
+                raise ValueError("truncated field")
+            fields[number] = data[i:i + size]
+            i += size
+        elif wire in (1, 5):
+            i += 8 if wire == 1 else 4
+        else:
+            raise ValueError(f"unsupported wire type {wire}")
+    return fields
+
+
+def heartbeat_priority(payload: bytes) -> int | None:
+    """心跳 protobuf 里当前画面的优先级；没有该字段时返回 None。"""
+    value = protobuf_fields(payload).get(6)
+    return value if isinstance(value, int) else None
 
 
 def repeat_arg(value) -> int:
@@ -66,6 +117,14 @@ class SkillPilotFaceScreen:
             self.loop = None   # Stop 被拒时重试只再调 Stop
         return {"robot_state": self.rpc.stop_emoticon(PRIORITY).get("state")}
 
+    def reassert(self) -> dict | None:
+        """屏幕被别人清回原厂画面后，把本卡的循环（空闲时是 idle_e_path）重新播上。
+
+        没有循环、也没开 idle_hold 时返回 None：那时原厂画面就是该显示的画面。
+        """
+        path = self.loop or (self.idle_e_path if self.idle_hold else None)
+        return None if path is None else self.show(path, 0)
+
 
 class FaceArbiter:
     """头部屏幕仲裁。
@@ -78,13 +137,18 @@ class FaceArbiter:
       都让路；on_error 例外。
     - 同一钩子 ``THROTTLE_SEC`` 内只处理一次。
     - on_hearing（VAD）不打断思考 / 说话表情：机器人自己的声音也会触发它。
-    - 报错表情固定循环显示 ``ERROR_HOLD_SEC``，到期由定时器自动交回空闲画面。
+    - 报错表情固定循环显示 ``ERROR_HOLD_SEC``，到期由定时器收尾：还在说话就换成
+      说话表情，否则交回空闲画面。tts 卡 speak 带 ``error`` 时，说话开头也走这条
+      （先报错、再说话）。
       不能只靠挡住同一轮的 on_idle：agent-core 每轮只发一次 on_idle，挡掉之后就
       没人再收尾，单次表情播完会自己回到原厂画面（2026-12-11 真机现象）。
       on_error 忽略 effects 里的 repeat —— 单次播放撑不满整个保持窗口。
     - on_idle（回合结束）只在屏幕被本卡占用时交回；说话表情在屏上时不交回 ——
       TTS 是异步动作，回合可能先说完，要等 ``release_after_speech``。
       ``idle_hold`` 时总是交回，让空闲画面回到 idle_e_path。
+    - 有限遍数的表情（状态钩子配 repeat ≥ 1、手动 play）按表情库时长挂定时器，
+      播完交回；否则单次表情播完，固件自己回原厂画面，仲裁还以为它在屏上。
+    - ``restore``（看门狗）：屏幕掉回原厂空闲画面时，循环表情重播、单次表情直接交回。
     - 屏幕 RPC 抛异常时状态不变，异常原样抛出。
     """
 
@@ -97,12 +161,14 @@ class FaceArbiter:
     def __init__(self, screen, effects=None, *,
                  standing: Callable[[], bool] = lambda: True,
                  clock: Callable[[], float] = time.monotonic,
-                 schedule: Callable[[float, Callable[[], None]], None] | None = None):
+                 schedule: Callable[[float, Callable[[], None]], None] | None = None,
+                 duration_of: Callable[[str], float | None] = lambda _path: None):
         self.screen = screen
         self._effects = self.parse_effects(effects)
         self._standing = standing
         self._clock = clock
         self._schedule = schedule or self._start_timer
+        self._duration_of = duration_of   # 表情文件 → 一遍的秒数（表情库）；未知为 None
         self.error_hold_sec = self.ERROR_HOLD_SEC
         self._lock = threading.Lock()
         self.showing: str | None = None   # 屏上本卡的表情：钩子名 / "manual"；None = 已交回
@@ -111,6 +177,9 @@ class FaceArbiter:
         self._last: dict[str, float] = {}
         self.speech_seq = 0               # 每次 on_speaking 加一，过期的说完事件据此作废
         self.error_seq = 0                # 每次 on_error 加一，过期的报错收尾定时器据此作废
+        self.show_seq = 0                 # 每次换脸 / 交回加一，过期的播完定时器据此作废
+        self._looping = False             # 屏上本卡的表情是否循环
+        self._speaking = False            # on_speaking 之后、这句话说完之前
         self.skipped = 0
 
     @staticmethod
@@ -142,12 +211,17 @@ class FaceArbiter:
                 bound[hook] = (e_path, repeat_arg(spec.get("repeat", 1)))
         return bound
 
-    def on_hook(self, hook: str) -> dict:
+    def on_hook(self, hook: str, *, error: bool = False) -> dict:
+        """处理状态钩子。``error``：tts 卡 speak 带了 error（这句话在报告失败），
+        on_speaking 先按 on_error 显示，保持窗口到期后再换成说话表情。"""
         if hook not in self.HOOKS:
             raise ValueError(f"face_play: 未知钩子 {hook!r}")
         with self._lock:
             if hook == "on_speaking":
                 self.speech_seq += 1
+                self._speaking = True
+                if error and "on_error" in self._effects:
+                    hook = "on_error"
             if hook == "on_idle":
                 return self._turn_end()
             effect = self._effects.get(hook)
@@ -165,28 +239,53 @@ class FaceArbiter:
                 repeat = 0   # 循环撑满保持窗口，避免单次播完闪回原厂画面
             result = self.screen.show(e_path, repeat)
             self._last[hook] = now
-            self.showing, self._manual_until = hook, 0.0
-            self._error_until = 0.0
+            self._shown(hook, repeat)
+            self._manual_until = 0.0
             if hook == "on_error":
                 self._error_until = now + self.error_hold_sec
                 self.error_seq += 1
                 self._schedule(self.error_hold_sec,
                                lambda seq=self.error_seq: self._error_expired(seq))
+            elif hook != "on_speaking":   # 说话表情由「说完」收尾，不按时长
+                self._expire_after(e_path, repeat)
             return {"state": "playing", "hook": hook, **result}
 
     def release_after_speech(self, seq: int) -> dict:
         """TTS 说完：屏幕还是这次说话的表情就交回。``seq`` 之后又开口了就作废。"""
         with self._lock:
-            if self.showing != "on_speaking" or seq != self.speech_seq:
+            if seq != self.speech_seq:
+                return self._skip()
+            self._speaking = False
+            if self.showing != "on_speaking":   # 例如报错表情还在保持窗口里，到期再收
                 return self._skip()
             return self._release()
 
-    def manual_play(self, e_path: str, repeat: int) -> dict:
+    def manual_play(self, e_path: str, repeat: int, duration_s: float | None = None) -> dict:
+        """手动播放。``duration_s``：有限遍数的总时长（表情库算出），到点交回。"""
         with self._lock:
             result = self.screen.show(e_path, repeat)
-            self.showing, self._error_until = "manual", 0.0
+            self._shown("manual", repeat)
             self._manual_until = self._clock() + self.MANUAL_HOLD_SEC * max(repeat, 1)
+            if repeat and duration_s:
+                self._schedule(duration_s, lambda seq=self.show_seq: self._play_expired(seq))
             return {"state": "playing", "e_path": e_path, "repeat": repeat, **result}
+
+    def start_idle(self) -> dict:
+        """驱动启动：开了 idle_hold 就先把空闲脸播上，不等第一个钩子。"""
+        with self._lock:
+            if self.showing is not None:
+                return self._skip()
+            result = self.screen.reassert()
+            return self._skip() if result is None else {"state": "idle_shown", **result}
+
+    def restore(self) -> dict:
+        """看门狗：屏幕掉回了原厂空闲画面。循环表情（含空闲脸）重播；
+        单次 / 手动有限遍数的表情已经被清掉了，直接交回。"""
+        with self._lock:
+            if self.showing is not None and not self._looping:
+                return self._release()
+            result = self.screen.reassert()
+            return self._skip() if result is None else {"state": "restored", **result}
 
     def cancel(self) -> dict:
         with self._lock:
@@ -207,7 +306,33 @@ class FaceArbiter:
         with self._lock:
             if self.showing != "on_error" or seq != self.error_seq:
                 return {"state": "skipped"}
+            speaking = self._effects.get("on_speaking")
+            if self._speaking and speaking:   # 报错的话还没说完：换成说话表情
+                e_path, repeat = speaking
+                result = self.screen.show(e_path, repeat)
+                self._shown("on_speaking", repeat)
+                self._error_until = 0.0
+                return {"state": "playing", "hook": "on_speaking", **result}
             return self._release()
+
+    def _play_expired(self, seq: int) -> dict:
+        """有限遍数的表情播完了：期间没换过脸就交回。"""
+        with self._lock:
+            if seq != self.show_seq or self.showing is None:
+                return {"state": "skipped"}
+            return self._release()
+
+    def _expire_after(self, e_path: str, repeat: int) -> None:
+        if repeat < 1:
+            return
+        seconds = self._duration_of(e_path)
+        if seconds:
+            self._schedule(seconds * repeat, lambda seq=self.show_seq: self._play_expired(seq))
+
+    def _shown(self, showing: str, repeat: int) -> None:
+        self.showing, self._looping = showing, repeat == 0 or showing == "on_error"
+        self._error_until = 0.0
+        self.show_seq += 1
 
     def _turn_end(self) -> dict:
         now = self._clock()
@@ -220,8 +345,102 @@ class FaceArbiter:
     def _release(self) -> dict:
         result = self.screen.clear()
         self.showing, self._manual_until, self._error_until = None, 0.0, 0.0
+        self._looping = False
+        self.show_seq += 1
         return {"state": "stopped", **result}
 
     def _skip(self) -> dict:
         self.skipped += 1
         return {"state": "skipped"}
+
+
+class FaceWatchdog:
+    """屏幕掉回原厂空闲画面时调 ``arbiter.restore()``。
+
+    只认原厂空闲画面这一档（优先级 ``FACTORY_IDLE_PRIORITY``）：别的程序用更高
+    优先级播的表情（原厂提示等）不碰。原厂画面要连续出现 ``DEBOUNCE_SEC`` 才算，
+    避开切换瞬间；两次补播至少隔 ``COOLDOWN_SEC``，不和固件来回拉锯。
+    """
+
+    DEBOUNCE_SEC = 0.3
+    COOLDOWN_SEC = 2.0
+
+    def __init__(self, arbiter: FaceArbiter, clock: Callable[[], float] = time.monotonic):
+        self.arbiter = arbiter
+        self._clock = clock
+        self._since: float | None = None
+        self._last_restore = float("-inf")
+        self.restores = 0
+
+    def on_priority(self, priority: int | None) -> dict | None:
+        now = self._clock()
+        if priority != FACTORY_IDLE_PRIORITY:
+            self._since = None
+            return None
+        if self._since is None:
+            self._since = now
+            return None
+        if now - self._since < self.DEBOUNCE_SEC or now - self._last_restore < self.COOLDOWN_SEC:
+            return None
+        self._since, self._last_restore = None, now
+        result = self.arbiter.restore()
+        if result.get("state") != "skipped":
+            self.restores += 1
+        return result
+
+
+class HeartbeatSubscriber:
+    """订阅 MDU MQTT 上的屏幕心跳，把优先级交给 ``on_priority``（paho-mqtt）。
+
+    帧格式同 skill_state：AimRT 序列化标签 + 元数据 + protobuf。解析失败、断线
+    只限频记日志，不影响卡片其他功能。
+    """
+
+    LOG_INTERVAL_S = 60.0
+
+    def __init__(self, host: str, on_priority: Callable[[int | None], object]):
+        import paho.mqtt.client as mqtt
+        from uuid import uuid4
+        try:
+            from .skill_state import protobuf_payload
+        except ImportError:
+            from skill_state import protobuf_payload
+        self._unwrap = protobuf_payload
+
+        self.client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2,
+                                  client_id=f"a3-face-watchdog-{uuid4().hex[:12]}")
+        self.client.on_connect = self._connected
+        self.client.on_message = self._receive
+        self.host = host
+        self._on_priority = on_priority
+        self._errors = 0
+        self._logged_at = float("-inf")
+
+    def start(self) -> None:
+        self.client.connect_async(self.host, 1883, keepalive=10)
+        self.client.loop_start()
+
+    def close(self) -> None:
+        self.client.disconnect()
+        self.client.loop_stop()
+
+    def _connected(self, client, _userdata, _flags, reason, _properties):
+        if reason.is_failure:
+            print(f"[face_play] heartbeat MQTT connection rejected: {reason}", flush=True)
+            return
+        rc, _ = client.subscribe(HEARTBEAT_TOPIC, qos=0)
+        if rc:
+            print(f"[face_play] heartbeat subscribe failed: {rc}", flush=True)
+
+    def _receive(self, _client, _userdata, message):
+        if message.topic != HEARTBEAT_TOPIC or message.retain:
+            return
+        try:
+            self._on_priority(heartbeat_priority(self._unwrap(message.payload)))
+        except Exception as exc:   # 坏帧或 restore 的 RPC 失败：限频记日志
+            self._errors += 1
+            now = time.monotonic()
+            if now - self._logged_at >= self.LOG_INTERVAL_S:
+                print(f"[face_play] heartbeat handling failed ({self._errors} so far): {exc}",
+                      flush=True)
+                self._logged_at = now

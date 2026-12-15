@@ -6012,6 +6012,73 @@ class FacePlayWiringTests(unittest.TestCase):
         self.assertEqual(fire.call_args_list, [
             call("on_speaking"), call("on_idle", {"after_speech": True})])
 
+    def test_tts_speak_error_flag(self):
+        # LLM 在报告失败的那句话上标 error：on_speaking 带上它，face_play 先放报错表情。
+        _, _, plugins = self._face(None, {"TTSService": {"header": {"code": "0"}, "trace_id": "t-1"}})
+        tts = find_plugin(plugins, "tts")
+        schema = tts.get_tool()["inputSchema"]
+        self.assertIn("error", schema["x-action-params"]["speak"]["params"])
+        self.assertEqual(schema["properties"]["error"]["type"], "boolean")
+        with patch.object(device, "_fire_hook") as fire, patch.object(device, "_acp_notify"):
+            tts.dispatch("speak", {"text": "抱歉，联网查天气失败了", "error": True})
+            with self.assertRaises(Exception):
+                tts.dispatch("speak", {"text": "x", "error": "yes"})
+            tts.stop()   # 结束轮询线程：loco 测试会全局 patch time
+        self.assertEqual(fire.call_args_list[0], call("on_speaking", {"error": True}))
+
+    def test_error_speech_effect_shows_error_then_speaking(self):
+        effects = {**self.EFFECTS, "on_error": {"e_path": "/emo/error", "repeat": 1}}
+        face, transport, _ = self._face({"effects": effects})
+        # 定时器不留到别的测试里：loco 测试会全局 patch time.monotonic。
+        face.arbiter._schedule = lambda delay, callback: None
+        out = face.dispatch("effect", {"hook_id": "on_speaking", "error": True})
+        self.assertEqual(out["hook"], "on_error")
+        self.assertEqual(self._emoticon_calls(transport), [("PlayEmoticon", "/emo/error", -1)])
+        # 不是布尔 true 的 error 不算（钩子参数来自外部 HTTP）
+        face2, transport2, _ = self._face({"effects": effects})
+        face2.arbiter._schedule = lambda delay, callback: None
+        face2.dispatch("effect", {"hook_id": "on_speaking", "error": "true"})
+        self.assertEqual(self._emoticon_calls(transport2), [("PlayEmoticon", "/emo/speak", -1)])
+
+    def test_manual_finite_play_passes_its_duration(self):
+        face, _, _ = self._face(None, self.CATALOG)
+        face.arbiter._schedule = lambda delay, callback: None
+        with patch.object(face.arbiter, "manual_play", wraps=face.arbiter.manual_play) as manual, \
+                patch.object(device, "_acp_notify"):
+            face.dispatch("play", {"expression": "default:144", "repeat": 2})
+            face.dispatch("play", {"expression": "default:144", "repeat": 0})
+        self.assertEqual(manual.call_args_list[0], call(self.WAKE, 2, 1.6))
+        self.assertEqual(manual.call_args_list[1], call(self.WAKE, 0, None))
+
+    def test_state_hook_single_play_uses_catalog_duration(self):
+        face, _, _ = self._face({"effects": {"on_hearing": {"e_path": self.WAKE, "repeat": 1}}},
+                                self.CATALOG)
+        face.dispatch("list", {})
+        self.assertEqual(face._duration_of(self.WAKE), 0.8)
+        self.assertIsNone(face._duration_of("/not/in/catalog"))
+
+    def test_idle_hold_start_shows_idle_and_survives_missing_mqtt(self):
+        face, transport, _ = self._face({"idle_e_path": "/emo/neutral", "idle_hold": True})
+        # start() 的后台线程失败会 sleep 重试；loco 测试全局 patch 了 time，不能留下它们。
+        face._list_emoticons = lambda: ([], [])
+        with patch.dict(sys.modules, {"paho": None, "paho.mqtt": None, "paho.mqtt.client": None}):
+            face.start()
+        deadline = time.monotonic() + 2
+        while not self._emoticon_calls(transport) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertIn(("PlayEmoticon", "/emo/neutral", -1), self._emoticon_calls(transport))
+        self.assertIsNone(face.watchdog)                 # 没有 paho：只少了看门狗
+        self.assertIsNone(face.dispatch("info", {})["watchdog_restores"])
+        face.stop()
+
+    def test_without_idle_hold_start_touches_no_screen(self):
+        face, transport, _ = self._face({"effects": self.EFFECTS})
+        face._list_emoticons = lambda: ([], [])
+        face.start()
+        time.sleep(0.1)
+        self.assertEqual(self._emoticon_calls(transport), [])
+        self.assertIsNone(face.watchdog)
+
     def test_list_and_dropdown(self):
         face, _, _ = self._face(None, self.CATALOG)
         out = face.dispatch("list", {})
@@ -6054,7 +6121,12 @@ class FacePlayWiringTests(unittest.TestCase):
             out = face.dispatch("play", {"expression": "default:144"})
             self.assertEqual((out["duration_ms"], out["state"]), (800, "playing"))
             self.assertTrue(settled.wait(3))
-        self.assertEqual(self._emoticon_calls(transport), [("PlayEmoticon", self.WAKE, 1)])
+            # 播完由仲裁的定时器交回（没开 idle_hold 时就是一次 Stop）。
+            deadline = time.monotonic() + 2
+            while len(self._emoticon_calls(transport)) < 2 and time.monotonic() < deadline:
+                time.sleep(0.02)
+        self.assertEqual(self._emoticon_calls(transport), [("PlayEmoticon", self.WAKE, 1),
+                                                           ("StopEmoticon", None, None)])
         action_id, status, _, tool_name = notify.call_args.args
         self.assertEqual((action_id, status, tool_name), (out["action_id"], "completed", "face_play"))
 
