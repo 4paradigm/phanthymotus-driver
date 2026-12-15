@@ -38,6 +38,18 @@ Dockerfile 会在解压和编译前再次校验 SHA256。归档内保留上游 `
 
 供应商文档未提供舞蹈、自定义特技或关节位置控制接口，本 Driver 不虚构这些能力。
 
+## M20 Pro 的 ROS 图诊断
+
+这组工具用于排查接线。比如 IMU 在预期的名字上显示什么类型，以及接入另一个节点后新出现了哪些话题。它们只读取机器人域的发现图，不调用运动或设备命令。
+
+1. 在驱动的 `config.yaml` 或环境变量 `CONFIG_PATH` 指定的配置副本中设置 `model_variant: pro`。确认 `ros.robot_domain_id`、`ros.core_domain_id` 以及 `topics` 下的四个来源。默认 IMU、GPS、关节和里程计分别使用 `/IMU`、`/GPS`、`/JOINTS_DATA`、`/ODOM`。配置在重启驱动后生效。标准版仍保留原有的单次图查询。
+2. 在画布上将 `ros_graph` 的 `data/json` 输出分别接到 `graph_sdk_contract` 和 `graph_topic_changes`，将各自的输出接到监视器。接线时处理卡的 `info(input_topic)` 会给出实际输出路径，即输入话题加上处理卡工具名。先准备监视器并启动处理卡，再启动源卡。只想读一次时可直接调用 `ros_graph` 或 `read`，不用启动数据流。
+3. 源卡启动后每秒查询一次，每条消息含 `topics` 和 `nodes`。`graph_sdk_contract` 的 `result.checks` 对四个配置名给出 `match`、`absent` 或 `type_mismatch`。`role_checks` 列出各来源的预期类型。检查的是展开后的配置名，运行时重映射可能使原配置名缺席。
+4. `graph_topic_changes` 第一条有效快照返回 `baseline_only: true`。在同一 ROS 域启动一个测试话题，等它出现在源快照中，核对 `added`；移除并等待发现图更新后核对 `removed`。两次采样之间的短暂变化可能看不到。收到坏快照后会清除基线，下一条有效快照重新开始比较。
+5. 停止处理卡后再停止源，用 `info` 核对状态已回到 idle。只停源时，处理卡仍在等待新输入。图中有匹配类型也可能仅因为驱动自身创建了订阅；确认设备在线还须观察真实发布端、消息及时间戳。
+
+在有 ROS 2 Humble、已构建的 `drdds` 消息和 Core 桥接源码的 Linux 环境，可从仓库根目录运行 `python3 tests/ros_lynx_m20_graph_smoke.py --help` 查看本机双域回放入口。它使用合成发布者，不需要连接机器人。
+
 ## 验证状态
 
 机器人目前还没到位。协议编解码、能力契约、配置和 Python 语法已在开发机验证；Fast DDS 发现、真实状态机、速度方向、选配件存在性、充电及 Pro 导航仍需真机验真。首次联调前请确认系统版本为 V1.1.8、外接主机接入 `10.21.31.x` 或 `10.21.33.x` 网段，并确保没有与 `planner` 或 `charge_manager` 并发发布 `/NAV_CMD`。
