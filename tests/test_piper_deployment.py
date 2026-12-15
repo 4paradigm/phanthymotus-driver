@@ -145,6 +145,43 @@ class PiperDiagnosticTests(unittest.TestCase):
         host = patch.object(diagnose, 'host_check', return_value={'returncode': 0, 'output': ''})
         self.host = host.start(); self.addCleanup(host.stop)
 
+    def test_dual_calibration_calls_production_arm_control_over_mcp(self):
+        from agilex.piper.dual.world.automatic import arm_call
+
+        # Use main.py's build_plugins bundle with the recording SDK from setUp.
+        arm = next(tool for tool in self.bundle.get_all_tools() if tool["name"] == "arm_control")
+        schema = arm["inputSchema"]
+        for action, params in {
+            "get_status": [],
+            "set_joints": ["joints_deg", "joint_mode", "speed_percent"],
+            "stop_motion": [],
+        }.items():
+            self.assertIn(action, schema["properties"]["action"]["enum"])
+            self.assertCountEqual(schema["x-action-params"][action]["params"], params)
+
+        self.runtime.motion_enabled = True
+        self.runtime.config["async_actions"] = True
+        handler = make_handler(lambda: self.bundle, "agilex-piper", "agilex-piper-driver")
+        with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server, patch.object(self.runtime, "acp_complete"):
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                port = server.server_port
+                target = [2, 11, -11, 1, 21, 1]
+                result = arm_call(port, "set_joints", joints_deg=target, joint_mode="absolute", speed_percent=1)
+                self.runtime.completions.wait()
+                status = arm_call(port, "get_status")
+                if result["state"] == "running":
+                    self.assertEqual(status["task"]["task_id"], result["action_id"])
+                else:
+                    self.assertEqual(result["state"], "completed")
+                self.assertEqual(status["task"]["state"], "completed")
+                self.assertEqual(status["snapshot"]["joints_deg"], target)
+                self.assertTrue(arm_call(port, "stop_motion")["controller_idle_confirmed"])
+            finally:
+                server.shutdown()
+                thread.join()
+
     def test_current_production_health_check_only_uses_passive_tools(self):
         for gate in (False, True):
             with self.subTest(gate=gate):
