@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import math
 import threading
 import time
 
@@ -338,6 +339,7 @@ class M20StatePlugin:
             tool("native_device_status", "sensor", "查询双电池、温度、灯光和相机状态（Type=1002 Cmd=5）"),
             tool("native_basic_status", "sensor", "查询运动、步态、模式、充电和休眠状态（Type=1002 Cmd=6）"),
             tool("errors", "sensor", "查询设备异常列表（Type=1002 Cmd=3）"),
+            tool("localization_status", "sensor", "查询山猫 M20 Pro 原生定位观测"),
             tool("capabilities", "sensor", "查询按 M20/M20 Pro 区分的能力"), tool("ros_graph", "sensor", "查看 M20 实时 ROS 2 图"),
         ])
         return result
@@ -365,6 +367,22 @@ class M20StatePlugin:
         if name in self.nodes.rtsp_streams: return {"state": "ready", **self.nodes.rtsp_streams[name]}
         native_queries = {"errors": (1002, 3), "native_motion_status": (1002, 4), "native_device_status": (1002, 5), "native_basic_status": (1002, 6)}
         if name in native_queries: return self.nodes.native.request(*native_queries[name])
+        if name == "localization_status":
+            raw, age = self.nodes.native.cached_observation(7, "LocationStatus")
+            result = {"state": "unavailable", "sample_age_s": age, "valid_position": None}
+            if age is None:
+                return result
+            if age > 3:
+                result["state"] = "stale"
+                return result
+            if not isinstance(raw, dict) or type(raw.get("Location")) is not int:
+                result["state"] = "invalid"
+                return result
+            confidence = raw.get("Confidence")
+            result.update(state="observed", status_code_raw=raw["Location"],
+                          confidence_raw=confidence if type(confidence) in (int, float)
+                          and math.isfinite(confidence) else None)
+            return result
         if name == "ros_graph": return {"topics": self.nodes.robot.get_topic_names_and_types(), "nodes": self.nodes.robot.get_node_names_and_namespaces()}
         if name == "capabilities": return {
             "model": "DEEPRobotics Lynx M20 Pro" if self.nodes.is_pro else "DEEPRobotics Lynx M20",
