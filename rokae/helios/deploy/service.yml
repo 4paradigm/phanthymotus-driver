@@ -84,6 +84,7 @@ rokae-helios:
     # lacks the SDK or machine ID needs no override, the card reports why.
     - HELIOS_JOINT_MOVE_ENABLED=${HELIOS_JOINT_MOVE_ENABLED:-1}
     - HELIOS_INEX_NATIVE_MOTION=${HELIOS_INEX_NATIVE_MOTION:-1}
+    - HELIOS_HEAD_CONTROL_URL=${HELIOS_HEAD_CONTROL_URL:-}
     - AGENT_CORE_CA_CERT=${AGENT_CORE_CA_CERT:-/run/helios-core-ca/cert.pem}
     - ROS_DOMAIN_ID=42
     - RMW_IMPLEMENTATION=rmw_fastrtps_cpp
@@ -94,7 +95,6 @@ rokae-helios:
     - RCUTILS_COLORIZED_OUTPUT=0
     - AGENT_CORE_URL=${HELIOS_AGENT_CORE_URL:-https://127.0.0.1:15678}
     - HELIOS_STATE_URL=${HELIOS_STATE_URL:-ws://192.168.0.161:8888/ws}
-    - HELIOS_HEAD_CONTROL_URL=${HELIOS_HEAD_CONTROL_URL:-}
     - HELIOS_BATTERY_STATE_URL=${HELIOS_BATTERY_STATE_URL:-ws://192.168.0.100/ws/AGVInfo}
   logging:
     driver: local
