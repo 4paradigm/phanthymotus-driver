@@ -4,17 +4,12 @@ from __future__ import annotations
 import argparse
 import json
 import math
-from pathlib import Path
-import queue
-import subprocess
 import sys
 import threading
-import time
 from uuid import uuid4
 
 
 CARD = "waist_control"
-RESULT_PREFIX = "BUMI_WAIST_RESULT "
 
 
 def target_angle(mode, value):
@@ -47,89 +42,23 @@ class SimulatedWaistSession:
         self.closed = True
 
 
-class SDKWaistSession:
-    """Own the SDK's persistent 500 Hz sender in a terminable child process."""
-
-    def __init__(self, mode_reader):
-        self._mode_reader = mode_reader
-        self._close_lock = threading.Lock()
-        self._messages = queue.Queue()
-        self._process = subprocess.Popen(
-            [sys.executable, str(Path(__file__).with_name("waist_worker.py"))],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL, text=True, encoding="utf-8", bufsize=1,
-        )
-        self._reader = threading.Thread(target=self._read, daemon=True)
-        self._reader.start()
-
-    def _read(self):
-        try:
-            for line in self._process.stdout:
-                if line.startswith(RESULT_PREFIX):
-                    try:
-                        self._messages.put(json.loads(line[len(RESULT_PREFIX):]))
-                    except ValueError:
-                        self._messages.put({"state": "error", "error": "invalid worker response"})
-        finally:
-            self._messages.put({"state": "error", "error": "SDK worker exited"})
-
-    def move(self, angle):
-        if self._process.poll() is not None:
-            raise RuntimeError("SDK worker is unavailable")
-        try:
-            self._process.stdin.write(json.dumps({"angle_deg": angle}) + "\n")
-            self._process.stdin.flush()
-            deadline = time.monotonic() + 25
-            while True:
-                result = self._messages.get(timeout=max(0, deadline - time.monotonic()))
-                if result.get("state") != "check_mode":
-                    return result
-                # Use the bundle's HighController. Its binding and lowcontrol_py
-                # register overlapping global pybind11 types.
-                mode = self._mode_reader()
-                if type(mode) is not int or mode != 0:
-                    raise RuntimeError("factory workmode changed during waist control")
-                if time.monotonic() >= deadline:
-                    raise RuntimeError("waist command timed out")
-                self._process.stdin.write("0\n")
-                self._process.stdin.flush()
-        except queue.Empty as exc:
-            raise RuntimeError("waist command timed out") from exc
-        finally:
-            # Never leave an unmonitored 21-motor sender holding between calls.
-            self.close()
-
-    def close(self):
-        with self._close_lock:
-            self._close_process()
-
-    def _close_process(self):
-        process = self._process
-        if process.poll() is None:
-            process.terminate()
-            try:
-                process.wait(timeout=3)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait(timeout=3)
-        if self._reader is not threading.current_thread():
-            self._reader.join(timeout=1)
-        for stream in (process.stdin, process.stdout):
-            if stream is not None:
-                stream.close()
-
-
 class WaistControlPlugin:
+    PREFIX = CARD
+
     def __init__(self, plugin_config, namespace, executor, high_ctrl=None,
                  *, session_factory=None):
         self._backend = plugin_config.get("backend", "simulation")
         if self._backend not in ("simulation", "sdk"):
             raise ValueError("waist backend must be simulation or sdk")
+        # The bundle never injects a session. Keep the asynchronous protocol
+        # testable with doubles, but never turn YAML or MCP arguments into a writer.
+        if self._backend == "sdk" and session_factory is None:
+            # A legacy mount must not take down the other cards or silently
+            # turn an intended hardware action into a simulated success.
+            self._backend = "read_only"
         self._bench_enabled = plugin_config.get("supported_low_level_bench") is True
         self._high = high_ctrl
-        self._session_factory = session_factory or (
-            (lambda: SDKWaistSession(self._high.get_mode))
-            if self._backend == "sdk" else SimulatedWaistSession)
+        self._session_factory = session_factory if session_factory is not None else SimulatedWaistSession
         self._lock = threading.RLock()
         self._release_lock = threading.Lock()
         self._busy = False
@@ -149,12 +78,12 @@ class WaistControlPlugin:
     def get_tool(self):
         sdk = self._backend == "sdk"
         tool = {
-            "name": CARD, "title": "Bumi 转腰控制", "type": "actuator",
+            "name": self.PREFIX, "title": "Bumi 转腰控制", "type": "actuator",
             "multiInstance": False, "topic_in": [], "topic_out": [],
             "description": ("Bumi 转腰控制。输入腰部绝对角度 [-90,90] 度，右转为正。"
                             "拖入画布后选择 action。check 只读检查真机反馈，run 执行输入角度，reset 回正。"
                             + ("当前为 SDK 台架模式，涉及全部 21 个关节，每次执行前须人工确认。"
-                               if sdk else "当前仅模拟，不向机器人发送指令。")),
+                               if sdk else "转腰与回正当前仅模拟，不向机器人发送指令。")),
             "inputSchema": {
                 "type": "object", "required": ["action"],
                 "properties": {
@@ -181,6 +110,15 @@ class WaistControlPlugin:
                             "on_interrupt_motion": {"action": "stop"}},
             },
         }
+        if self._backend == "read_only":
+            tool["description"] = "旧 SDK 写入配置已停用。请选择 check，只读检查真机反馈。"
+            schema = tool["inputSchema"]
+            schema["properties"].pop("angle_deg")
+            actions = schema["properties"]["action"]
+            actions["enum"] = ["check", "info", "start", "stop"]
+            actions["oneOf"] = [a for a in actions["oneOf"] if a["const"] in actions["enum"]]
+            for key in ("run", "reset"):
+                del schema["x-action-params"][key]
         if sdk:
             schema = tool["inputSchema"]
             schema["properties"]["confirm"] = {
@@ -202,7 +140,7 @@ class WaistControlPlugin:
 
     def _status(self):
         return {"state": self._state, "backend": self._backend,
-                "control_scope": "all_21_joints" if self._backend == "sdk" else "simulation",
+                "control_scope": "all_21_joints" if self._backend == "sdk" else self._backend,
                 "hardware_command": False, "last_result": self._last,
                 "active_action_id": self._action_id, "topic_in": [], "topic_out": []}
 
@@ -338,6 +276,9 @@ class WaistControlPlugin:
                     "position_verified": False, "hardware_command": False}
         if action not in ("run", "reset"):
             return None
+        if self._backend == "read_only":
+            return {"state": "error", "hardware_command": False, "position_verified": False,
+                    "backend": "read_only", "error": "旧 SDK 写入配置已停用，仅支持 check 只读检查。"}
         if args.get("backend", self._backend) != self._backend:
             return {"state": "error", "hardware_command": False, "position_verified": False,
                     "backend": self._backend, "error": "请求的后端不可用。地面站立转腰未启用。"}

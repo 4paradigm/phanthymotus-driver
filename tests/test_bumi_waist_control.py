@@ -223,7 +223,7 @@ def test_sdk_confirmation_is_strict_per_action_and_not_configurable(mode):
 
 def test_backend_specific_form_and_completion_contract():
     sim = card_module.WaistControlPlugin({}, "test", None)
-    for card in (sim, sdk_card(None)):
+    for card in (sim, sdk_card(lambda: pytest.fail("schema must not open a session"))):
         schema = card.get_tool()["inputSchema"]
         actions = schema["x-action-params"]
         assert set(actions) == set(schema["properties"]["action"]["enum"])
@@ -446,12 +446,21 @@ def test_sdk_sender_is_one_shot_and_checks_parent_mode(tmp_path, monkeypatch, mo
         "        return [SimpleNamespace(motor_id=i, pos=q, error=0) for i,q in enumerate(self.positions)]\n"
         "    def set_joint(self, commands):\n"
         "        self.positions = [c.pos for c in commands]\n", encoding="utf-8")
-    monkeypatch.setenv("PYTHONPATH", os.pathsep.join((str(tmp_path), str(ROOT))))
+    child = tmp_path / "stub_process.py"
+    child.write_text(
+        "from common import logsafe\n"
+        "logsafe.install(check_fd=False)\n"
+        "from lowcontrol_py import LowController, MotorCmd\n"
+        "from waist_worker import serve\n"
+        "fake = LowController.instance()\n"
+        "assert fake.init()\n"
+        "serve(fake, MotorCmd)\n", encoding="utf-8")
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join((str(tmp_path), str(ROOT), str(BUMI))))
     checks = []
     def mode():
         checks.append(1)
         return 26 if mode_change and len(checks) > 1 else 0
-    session = card_module.SDKWaistSession(mode)
+    session = worker.SDKWaistSession(mode, child)
     try:
         if mode_change:
             with pytest.raises(RuntimeError, match="workmode changed"):
@@ -579,12 +588,37 @@ def test_fast_sdk_failure_waits_for_queued_mcp_response(monkeypatch, action):
             card.stop()
 
 
-def test_waist_files_and_low_level_binding_are_packaged():
+def test_waist_image_excludes_sender_and_low_level_binding():
     packaging = load("waist_packaging_test", ROOT / "tests/test_dockerfile_copies.py")
     packaging.test_every_copied_path_exists(BUMI / "Dockerfile")
     docker = (BUMI / "Dockerfile").read_text(encoding="utf-8")
-    assert "COPY waist_control.py waist_worker.py /work/" in docker
-    assert "highcontrol_py lowcontrol_py mediacontrol_py" in docker
+    assert "COPY waist_control.py /work/" in docker
+    assert "waist_worker" not in docker and "lowcontrol_py" not in docker
+    assert "highcontrol_py mediacontrol_py" in docker
+    assert card_module.WaistControlPlugin.PREFIX == "waist_control"
+    assert card_module.WaistControlPlugin({}, "test", None).get_tool()["name"] == "waist_control"
+    assert not hasattr(card_module, "SDKWaistSession")
+    assert "from lowcontrol_py import" not in (BUMI / "waist_worker.py").read_text()
+
+
+@pytest.mark.parametrize("bench", [False, True])
+def test_even_confirmed_sdk_config_cannot_open_a_sender(bench):
+    legacy = card_module.WaistControlPlugin(
+        {"backend": "sdk", "supported_low_level_bench": bench, "confirm": True},
+        "test", None, SimpleNamespace(get_mode=lambda: 0))
+    schema = legacy.get_tool()["inputSchema"]
+    assert schema["properties"]["action"]["enum"] == ["check", "info", "start", "stop"]
+    assert set(schema["properties"]) == {"action"}
+    for action in ("run", "reset"):
+        for backend in ("simulation", "sdk", "read_only"):
+            reply = legacy.dispatch(action, {"backend": backend, "confirm": True, "angle_deg": 1})
+            assert reply["state"] == "error" and reply["hardware_command"] is False
+            assert legacy._session is None
+    card = card_module.WaistControlPlugin({}, "test", None, SimpleNamespace(get_mode=lambda: 0))
+    for action in ("run", "reset"):
+        result = card.dispatch(action, {"angle_deg": 1, "backend": "sdk", "confirm": True})
+        assert result["state"] == "error" and result["hardware_command"] is False
+        assert card._session is None
 
 
 def test_local_bundle_wires_real_card_and_prohibits_mixed_sdk_writers(monkeypatch, tmp_path):
@@ -611,6 +645,10 @@ def test_local_bundle_wires_real_card_and_prohibits_mixed_sdk_writers(monkeypatc
     assert [t["name"] for t in bundle.get_all_tools()] == ["waist_control"]
     assert bundle.dispatch("waist_control", {"action": "run", "angle_deg": 30})["angle_deg"] == 30
     assert bundle.dispatch("waist_control", {"action": "reset"})["angle_deg"] == 0
-    with pytest.raises(ValueError, match="requires loco"):
-        main.BumiDeviceBundle({"plugins": {"waist_control": {"enabled": True, "backend": "sdk"},
-                                            "loco": {"enabled": True}}}, "test", None, None, None)
+    # With no vendor controller, loco is inactive. Its presence in old config
+    # must not prevent bundle startup, and never allows a waist writer.
+    mounted = main.BumiDeviceBundle(
+        {"plugins": {"waist_control": {"enabled": True, "backend": "sdk"},
+                     "loco": {"enabled": True}}}, "test", None, None, None)
+    assert mounted.dispatch("waist_control", {"action": "info"})["backend"] == "read_only"
+    assert mounted.dispatch("waist_control", {"action": "run", "confirm": True})["state"] == "error"

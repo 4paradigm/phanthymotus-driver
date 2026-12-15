@@ -1,9 +1,16 @@
-"""Private SDK worker. The parent owns and terminates its persistent DDS sender."""
+"""Offline protocol exercise with injected doubles. Never installed in the image.
+
+No SDK imports, controller construction or executable entry point. Bench motion
+remains unavailable until the full-body controller is validated on supported hardware.
+"""
 from __future__ import annotations
 
 import json
 import math
 import select
+import queue
+import subprocess
+import threading
 import sys
 import time
 
@@ -99,26 +106,84 @@ def parent_mode():
     return 0
 
 
-def main():
+class SDKWaistSession:
+    """Exercise session shutdown and mode checks using an explicit test child."""
+
+    def __init__(self, mode_reader, child_script):
+        self._mode_reader = mode_reader
+        self._close_lock = threading.Lock()
+        self._messages = queue.Queue()
+        self._process = subprocess.Popen(
+            [sys.executable, str(child_script)],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, text=True, encoding="utf-8", bufsize=1,
+        )
+        self._reader = threading.Thread(target=self._read, daemon=True)
+        self._reader.start()
+
+    def _read(self):
+        try:
+            for line in self._process.stdout:
+                if line.startswith(PREFIX):
+                    try:
+                        self._messages.put(json.loads(line[len(PREFIX):]))
+                    except ValueError:
+                        self._messages.put({"state": "error", "error": "invalid worker response"})
+        finally:
+            self._messages.put({"state": "error", "error": "SDK worker exited"})
+
+    def move(self, angle):
+        if self._process.poll() is not None:
+            raise RuntimeError("SDK worker is unavailable")
+        try:
+            self._process.stdin.write(json.dumps({"angle_deg": angle}) + "\n")
+            self._process.stdin.flush()
+            deadline = time.monotonic() + 25
+            while True:
+                result = self._messages.get(timeout=max(0, deadline - time.monotonic()))
+                if result.get("state") != "check_mode":
+                    return result
+                # Use the bundle's HighController. Its binding and lowcontrol_py
+                # register overlapping global pybind11 types.
+                mode = self._mode_reader()
+                if type(mode) is not int or mode != 0:
+                    raise RuntimeError("factory workmode changed during waist control")
+                if time.monotonic() >= deadline:
+                    raise RuntimeError("waist command timed out")
+                self._process.stdin.write("0\n")
+                self._process.stdin.flush()
+        except queue.Empty as exc:
+            raise RuntimeError("waist command timed out") from exc
+        finally:
+            # Never leave an unmonitored 21-motor sender holding between calls.
+            self.close()
+
+    def close(self):
+        with self._close_lock:
+            self._close_process()
+
+    def _close_process(self):
+        process = self._process
+        if process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=3)
+        if self._reader is not threading.current_thread():
+            self._reader.join(timeout=1)
+        for stream in (process.stdin, process.stdout):
+            if stream is not None:
+                stream.close()
+
+
+def serve(controller, motor_type):
+    """Run one offline protocol exchange with a caller-supplied double."""
     try:
         request = json.loads(sys.stdin.readline())
-        from lowcontrol_py import LowController, MotorCmd
-        controller = LowController.instance()
-        if controller.init() is not True:
-            raise RuntimeError("LowController init failed")
-        result = move_waist(controller, MotorCmd, request["angle_deg"], mode_reader=parent_mode)
+        result = move_waist(controller, motor_type, request["angle_deg"], mode_reader=parent_mode)
     except Exception as exc:
         result = {"state": "error", "error": str(exc),
                   "hardware_command": None, "position_verified": False}
     print(PREFIX + json.dumps(result), flush=True)
-
-
-if __name__ == "__main__":
-    # A new interpreter does not inherit the bundle's atomic log writer.
-    try:
-        from common import logsafe
-    except ImportError:
-        pass  # Standalone SDK test without the packaged common module.
-    else:
-        logsafe.install(check_fd=False)
-    main()

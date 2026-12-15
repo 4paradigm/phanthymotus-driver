@@ -2,10 +2,10 @@
 
 The bundle exposes Bumi sensor, locomotion, audio, camera, motion-state, and independent sound-direction cards. The direction card is implemented in `direction_card.py`; the other cards remain in `device.py`.
 
-Add `waist_control` (Bumi 转腰控制) to Canvas, then select `run` or `reset`
-in the card's action menu. The default image reports `simulated` and sends no
-motor commands. Standing waist motion is unavailable. See [waist control](WAIST_CONTROL.md)
-for feedback, supported-bench restrictions and action completion reporting.
+Add `waist_control` (Bumi 转腰控制) to Canvas and choose `check` for a
+read-only capture of joint and IMU feedback. The `run` and `reset` actions
+simulate targets. This card ships without a hardware command backend.
+See [waist control](WAIST_CONTROL.md) for the status codes and limitations.
 
 ## `mic` and `sound_direction`
 

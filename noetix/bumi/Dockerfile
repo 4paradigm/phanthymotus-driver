@@ -127,12 +127,11 @@ RUN cd /work/noetix_sdk_bumi && \
     cmake .. \
         -DCMAKE_CXX_STANDARD=17 \
         -Dpybind11_DIR=$(python3 -c "import pybind11; print(pybind11.get_cmake_dir())") && \
-    make -j$(nproc) highcontrol_py lowcontrol_py mediacontrol_py && \
+    make -j$(nproc) highcontrol_py mediacontrol_py && \
     echo "[build] pybind modules built successfully"
 
 # Verify .so files exist
 RUN ls /work/noetix_sdk_bumi/build/highcontrol_py*.so && \
-    ls /work/noetix_sdk_bumi/build/lowcontrol_py*.so && \
     ls /work/noetix_sdk_bumi/build/mediacontrol_py*.so
 
 # ROS2 domain isolation
@@ -143,7 +142,7 @@ COPY resource/ /work/resource/
 COPY common/ /work/common/
 COPY main.py   /work/main.py
 COPY device.py bumi_av_recording.py /work/
-COPY waist_control.py waist_worker.py /work/
+COPY waist_control.py /work/
 COPY waist_check.py waist_status.cpp waist_status_build.py /work/
 RUN cd /work && python3 waist_status_build.py /work/noetix_sdk_bumi /work/waist_status && test -x /work/waist_status
 # Navi support modules are independent from device.py for ROS-free tests.
@@ -166,8 +165,6 @@ COPY deploy/     /deploy/
 ENV LD_LIBRARY_PATH=/work/noetix_sdk_bumi/dds/aarch64/lib:${LD_LIBRARY_PATH}
 ENV PYTHONPATH=/work:/work/noetix_sdk_bumi/build
 ENV PYTHONUNBUFFERED=1
-# Import the low-level binding alone, as in the isolated waist worker.
-RUN python3 -c "from lowcontrol_py import LowController, MotorCmd"
 # rclpy logs bypass the Python stdout guard; keep container logs plain text.
 ENV RCUTILS_COLORIZED_OUTPUT=0
 
