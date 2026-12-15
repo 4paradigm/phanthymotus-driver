@@ -11,6 +11,8 @@ from threading import Event, Lock
 SERVICE_PREFIX = "/aimdk_5Fmsgs/srv/"
 SOURCE = "motus_q1_action_recording"
 FRESH_SECONDS = 0.5
+CUSTOM_MOTION = 3  # ResourceUpdate.RESOURCE_TYPE_CUSTOM_MOTION (not the playback enum)
+DEFAULT_KEY = "unnamed"
 VENDOR_STATES = {0: "unknown", 1: "success", 2: "failure", 3: "aborted", 4: "timeout",
                  5: "invalid", 6: "in_manual", 100: "not_ready", 200: "pending",
                  300: "created", 400: "running"}
@@ -38,12 +40,14 @@ def _printable(value):
     return isinstance(value, str) and bool(value.strip()) and value.isprintable()
 
 
-def _catalog(motions):
+def _catalog(motions, *, strict=False, reserved=()):
     """A resource key selects a row. PlayCustomMotion takes the row's file name."""
     rows = []
     keys, names = Counter(), Counter()
+    other_keys = set()
     for motion in motions:
         if motion.resource_type != motion.RESOURCE_TYPE_TEACH:
+            other_keys.add(motion.resource_key.casefold())
             continue
         key, path = motion.resource_key, motion.resource_path
         name = PurePosixPath(path).name
@@ -57,7 +61,24 @@ def _catalog(motions):
             continue
         rows.append({"resource_key": key, "name": name,
                      "duration": motion.duration, "timestamp": motion.timestamp})
-    return [row for row in rows if keys[row["resource_key"]] == 1 and names[row["name"]] == 1]
+    unique = [row for row in rows if keys[row["resource_key"]] == 1 and names[row["name"]] == 1]
+    if strict:
+        normalized = {key.casefold() for key in keys}
+        if (len(unique) != sum(m.resource_type == m.RESOURCE_TYPE_TEACH for m in motions)
+                or len(normalized) != len(unique)
+                or other_keys & normalized
+                or any(key and key.casefold() in other_keys for key in reserved)):
+            raise ValueError("动作库存在重名或无效记录，无法安全修改，请在厂家 App 中核对")
+    return unique
+
+
+def _snapshot(rows):
+    return frozenset((r["resource_key"], r["name"], r["timestamp"], r["duration"]) for r in rows)
+
+
+def _check_name_available(rows, name):
+    if any(r["resource_key"].casefold() == name.casefold() for r in rows):
+        raise ValueError(f"动作名称“{name}”已存在，请换一个名称")
 
 
 def _upright(q):
@@ -88,14 +109,16 @@ class _Vendor:
         import rclpy
         from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy
         from aimdk_msgs.msg import McCommonState
-        from aimdk_msgs.srv import GetCustomMotionList, GetMcAction, PlayCustomMotion, RecordMotion
+        from aimdk_msgs.srv import (DeleteResource, GetCustomMotionList, GetMcAction,
+                                    PlayCustomMotion, RecordMotion, RenameResource)
         from nav_msgs.msg import Odometry
         from sensor_msgs.msg import Imu
 
         self.ros = rclpy
         self.node = node
         self.clients = {srv.__name__: self.node.create_client(srv, SERVICE_PREFIX + srv.__name__)
-                        for srv in (GetCustomMotionList, GetMcAction, PlayCustomMotion, RecordMotion)}
+                        for srv in (GetCustomMotionList, GetMcAction, PlayCustomMotion, RecordMotion,
+                                    RenameResource, DeleteResource)}
         self.native = None
         self.orientations = {}
         qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT,
@@ -146,12 +169,12 @@ class _Vendor:
                 client.remove_pending_request(future)
                 future.cancel()
 
-    def catalog(self, deadline):
+    def catalog(self, deadline, *, strict=False, reserved=()):
         name = "GetCustomMotionList"
         response = self._rpc(name, self._request(name, deadline), deadline)
         if response.header.header.code != 0 or response.header.status.value != 1:
             raise RuntimeError(response.header.message or "读取厂家动作库失败")
-        return _catalog(response.motion_list)
+        return _catalog(response.motion_list, strict=strict, reserved=reserved)
 
     def ready(self, deadline):
         name = "GetMcAction"
@@ -163,6 +186,20 @@ class _Vendor:
     def execute(self, action, target, deadline, channel):
         if action == "list":
             return self.catalog(deadline)
+        if action in ("rename_saved", "rename", "delete"):
+            return self._edit(action, target, deadline, channel)
+        baseline = None
+        if action == "record":
+            # RecordMotion creates a temporary "unnamed" entry. Never overwrite
+            # an earlier recording or start named teaching without rename support.
+            if target:
+                self._request("RenameResource", deadline)
+            rows = self.catalog(deadline, strict=True, reserved=(DEFAULT_KEY, target or ""))
+            if any(r["resource_key"].casefold() == DEFAULT_KEY for r in rows):
+                raise ValueError("机身已有 unnamed 动作，请先用 rename_recording 为它改名")
+            if target:
+                _check_name_available(rows, target)
+                baseline = _snapshot(rows)
         name = "RecordMotion" if action in ("record", "save") else "PlayCustomMotion"
         req = self._request(name, deadline)
         req.token.source = SOURCE
@@ -181,6 +218,13 @@ class _Vendor:
             req.resource_name = target
         if action in ("record", "play"):
             self.ready(deadline)
+        response = self._write(name, req, target, deadline, channel)
+        result = _result(response.header)
+        if baseline is not None and result["accepted"] is True:
+            result["_baseline"] = baseline
+        return result
+
+    def _write(self, name, req, target, deadline, channel):
         if time.monotonic() >= deadline:
             raise TimeoutError("请求已过期")
         # The parent acknowledges this barrier before any write. A deadline, a
@@ -192,7 +236,71 @@ class _Vendor:
         if time.monotonic() >= deadline:
             raise TimeoutError("操作已过期")
         req.header.header.stamp = self.node.get_clock().now().to_msg()
-        return _result(self._rpc(name, req, deadline).header)
+        return self._rpc(name, req, deadline)
+
+    def _edit(self, action, target, deadline, channel):
+        deleting = action == "delete"
+        service = "DeleteResource" if deleting else "RenameResource"
+        req = self._request(service, deadline)
+        reserved = () if deleting else (target["new_name"],)
+        rows = self.catalog(deadline, strict=True, reserved=reserved)
+        if action == "rename_saved":
+            # The save receipt has no recording ID. Wait only for a read-only
+            # catalog update. An ambiguous delta must never trigger a rename.
+            before = target["baseline"]
+            while _snapshot(rows) == before and time.monotonic() + 0.15 < deadline:
+                time.sleep(0.1)
+                rows = self.catalog(deadline, strict=True, reserved=reserved)
+            selected = next((r for r in rows if r["resource_key"] == DEFAULT_KEY), None)
+            if (not selected or len(rows) != len(before) + 1
+                    or _snapshot(rows) != before | _snapshot([selected])):
+                raise ValueError("无法唯一确定刚保存的动作，未改名，请检测动作库")
+        else:
+            selected = target["recording"]
+            if selected not in rows:
+                raise ValueError("所选动作已变化或不存在，请重新检测动作库")
+        key = selected["resource_key"]
+        if (key in (".", "..") or "/" in key or "\\" in key
+                or not selected["name"].startswith(f"{key}_{selected['timestamp']}_")
+                or not selected["name"].endswith(".csv")):
+            raise ValueError("文件名与机身动作标识或时间戳不匹配，未修改动作库")
+        if deleting:
+            # Despite the field name the Q1 resource manager resolves resource keys.
+            req.custome_motion_files = [key]
+        else:
+            _check_name_available(rows, target["new_name"])
+            req.resource_type = CUSTOM_MOTION
+            req.old_resource_name = key
+            req.new_resource_name = target["new_name"]
+            req.duration = selected["duration"]
+        response = self._write(service, req, key, deadline, channel)
+        result = _result(response.header)
+        if deleting:
+            result["deleted_files"] = list(response.deleted_files)
+            result["failed_files"] = list(response.failed_files)
+            if response.failed_files:
+                result.update(accepted=False, message="机身报告删除失败，请重新检测")
+        if result["code"] != 0:
+            result["accepted"] = False
+        if result["accepted"] is False:
+            return result
+
+        # A successful RPC alone is not evidence that the library changed.
+        current = self.catalog(deadline, strict=True)
+        remaining = _snapshot(rows) - _snapshot([selected])
+        if deleting:
+            deleted = result["deleted_files"]
+            verified = (len(deleted) == 1 and PurePosixPath(deleted[0]).name in (key, selected["name"])
+                        and _snapshot(current) == remaining)
+        else:
+            updated = next((r for r in current if r["resource_key"] == req.new_resource_name
+                            and r["timestamp"] == selected["timestamp"]
+                            and r["duration"] == selected["duration"]), None)
+            verified = updated is not None and _snapshot(current) == remaining | _snapshot([updated])
+        if not verified:
+            return {**result, "accepted": None, "message": "动作库变更尚未确认，请重新检测，勿重复提交"}
+        return {**result, "accepted": True, "resource_key": key if deleting else req.new_resource_name,
+                "previous_key": key, "catalog_confirmed": True}
 
 
 def _worker(domain, channel):
@@ -270,7 +378,8 @@ class RecordingRobot:
                     raise ValueError("没有由此卡片发起的对应回放")
                 target = self._play_target[1]
             self._connect()
-            deadline = time.monotonic() + self.timeout
+            budget = min(self.timeout, 2.0) if action in ("rename_saved", "rename", "delete") else self.timeout
+            deadline = time.monotonic() + budget
             self._channel.send((action, target, deadline))
             while not self._closed.is_set() and time.monotonic() < deadline + 0.3:
                 if not self._channel.poll(0.05):
@@ -302,11 +411,20 @@ class RecordingRobot:
     def list_recordings(self):
         return self._call("list")
 
-    def start_recording(self):
-        return self._call("record")
+    def start_recording(self, name=""):
+        return self._call("record", name)
 
     def finish_recording(self):
         return self._call("save")
+
+    def rename_saved(self, name, baseline):
+        return self._call("rename_saved", {"new_name": name, "baseline": baseline})
+
+    def rename_recording(self, recording, name):
+        return self._call("rename", {"recording": recording, "new_name": name})
+
+    def delete_recording(self, recording):
+        return self._call("delete", {"recording": recording})
 
     def play_recording(self, key):
         return self._call("play", key)

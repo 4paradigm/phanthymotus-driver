@@ -123,10 +123,38 @@ sends nothing.
 
 ## Upper-body recording and playback with `action_recording`
 
-Add **Actuator → action_recording** to the canvas. With the robot standing steadily,
-choose **start_recording**, guide its upper body by hand, then choose
-**finish_and_save_recording**. The Q1 firmware saves the recording in the same library
-used by the manufacturer's app.
+Add **Actuator → action_recording** to the canvas. Click **检测** in the card settings
+or run **list_recordings** to read the Q1's teaching library. If an older recording
+is still called `unnamed`, give it a name using **rename_recording** before starting.
+Q1 uses this temporary name for new recordings.
+
+With the robot standing steadily, choose **start_recording**. Optionally set
+`recording_name` to a unique name such as `挥手问好` (1–32 letters, Chinese characters,
+digits or hyphens). Once teaching is active, guide its upper body by hand and choose
+**finish_and_save_recording** on the same card. Keep the manufacturer's app and other
+controllers idle throughout recording and library changes.
+
+The firmware saves to the same library used by the app. When a name was supplied,
+the driver compares the library before and after recording and renames only a single
+new `unnamed` entry. If saving was accepted but `naming.catalog_confirmed` is missing,
+refresh the list and rename the correct file manually if necessary. Do not repeat
+the save. Leaving the name empty keeps the firmware name.
+
+### Rename or delete one saved recording
+
+Refresh the list first. In `target_recording`, choose the exact file or enter the
+`name` field returned by **list_recordings**, including the timestamp and `.csv`.
+The playback setting is never used as the edit target.
+
+- **rename_recording** takes a new `recording_name`.
+- **delete_recording** permanently deletes one recording from the Q1 and requires
+  an explicit boolean `confirm_delete=true`. This also removes it from the app's library.
+
+Both edits require an idle card and a matching live library entry. Only a verified
+catalog change produces `renamed` or `deleted`. Refresh after each change and check
+the library before taking any further action if the result is `unknown`.
+
+### Playback
 
 Open **action_recording** settings in the Core sidebar and click **检测** to
 refresh **回放动作** from this robot. Select a recording, save the settings and
@@ -172,8 +200,9 @@ process dies it is restarted after 5 s, and no request is ever replayed.
 
 `action_recording` starts a separate worker on demand using the same vendor DDS
 network settings. On an external Orin, the Q1 firmware must expose `RecordMotion`,
-`GetCustomMotionList` and `PlayCustomMotion` over the wired link. The driver reads
-the library from the Q1 and needs no host recordings directory.
+`GetCustomMotionList` and `PlayCustomMotion` over the wired link. Naming uses
+`RenameResource` and single-record deletion uses `DeleteResource`. The driver reads
+and updates the Q1 library through these services and needs no host recordings directory.
 
 ### External Jetson Orin
 

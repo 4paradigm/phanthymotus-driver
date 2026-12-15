@@ -1,0 +1,6 @@
+CommonRequest header
+string[] custome_motion_files
+---
+CommonResponse header
+string[] deleted_files
+string[] failed_files

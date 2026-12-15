@@ -99,5 +99,69 @@ class RecordingTransportTests(unittest.TestCase):
         self.assertIs(robot.stop_playback("different")["accepted"], False)
 
 
+class RecordingLibraryTests(unittest.TestCase):
+    def setUp(self):
+        self.vendor = object.__new__(_Vendor)
+        self.vendor.ready = Mock()
+        self.vendor.catalog = Mock()
+        self.vendor._request = Mock(side_effect=lambda *_: Mock())
+        self.vendor._write = Mock(return_value=NS(header=header()))
+        self.old, self.new = _catalog([resource("Wave", "/motions/Wave_1234_12.csv"),
+                                       resource("unnamed", "/motions/unnamed_1234_12.csv")])
+
+    def execute(self, action, target, *catalogs):
+        self.vendor.catalog.side_effect = catalogs
+        return self.vendor.execute(action, target, time.monotonic() + 2, Mock())
+
+    def test_named_recording_renames_only_the_new_unnamed_row(self):
+        start = self.execute("record", "问好", [self.old])
+        self.assertEqual(start["_baseline"], {("Wave", "Wave_1234_12.csv", 1234, 12)})
+        renamed = dict(self.new, resource_key="问好", name="问好_1234_12.csv")
+        result = self.execute("rename_saved", {"new_name": "问好", "baseline": start["_baseline"]},
+                              [self.old, self.new], [renamed, self.old])
+        service, req = self.vendor._write.call_args.args[:2]
+        self.assertEqual(service, "RenameResource")
+        self.assertEqual((req.resource_type, req.old_resource_name, req.new_resource_name,
+                          req.duration), (3, "unnamed", "问好", 12))
+        self.assertTrue(result["catalog_confirmed"])
+
+    def test_name_collisions_and_ambiguous_catalog_changes_never_write(self):
+        for name, rows in (("wave", [self.old]), ("问好", [self.new]), ("", [self.new])):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                self.execute("record", name, rows)
+        with self.assertRaises(ValueError):
+            self.execute("rename_saved", {"new_name": "问好", "baseline": frozenset()},
+                         [self.old, self.new])
+        self.vendor._write.assert_not_called()
+
+    def test_key_only_edits_reject_collisions_with_other_motion_types(self):
+        existing = resource("Wave", "/other/Wave.csv", kind=1)
+        with self.assertRaises(ValueError):
+            _catalog([existing, resource("Wave", "/teach/Wave.csv")], strict=True)
+        with self.assertRaises(ValueError):
+            _catalog([existing], strict=True, reserved=("wave",))
+
+    def test_delete_rejects_a_replaced_recording_even_with_the_same_key(self):
+        with self.assertRaises(ValueError):
+            self.execute("delete", {"recording": self.old}, [dict(self.old, timestamp=9999)])
+        self.vendor._write.assert_not_called()
+
+    def test_delete_sends_one_key_and_checks_failures_and_fresh_catalog(self):
+        rows = [self.old, self.new]
+        for failed, deleted, after, accepted in ((["Wave"], [], [self.new], False),
+                                                  ([], ["Wave"], rows, None),
+                                                  ([], ["other"], [self.new], None),
+                                                  ([], ["Wave"], [self.new], True)):
+            with self.subTest(accepted=accepted):
+                self.vendor._write.reset_mock()
+                self.vendor._write.return_value = NS(header=header(), failed_files=failed, deleted_files=deleted)
+                result = self.execute("delete", {"recording": self.old}, rows, after)
+                self.vendor._write.assert_called_once()
+                service, req = self.vendor._write.call_args.args[:2]
+                self.assertEqual((service, req.custome_motion_files), ("DeleteResource", ["Wave"]))
+                self.assertIs(result["accepted"], accepted)
+                self.assertEqual(result.get("catalog_confirmed", False), accepted is True)
+
+
 if __name__ == "__main__":
     unittest.main()
