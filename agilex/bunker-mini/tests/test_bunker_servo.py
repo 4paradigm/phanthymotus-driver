@@ -37,6 +37,8 @@ def device():
             unbind_control=removed.append))
     d.servo = BunkerServo(d)
     d._run_move = lambda *args: None
+    for name in ("_reserve_move", "_commit_move", "_release_move"):
+        setattr(d, name, getattr(BunkerMiniDevice, name).__get__(d))
     d.removed = removed
     return d
 
