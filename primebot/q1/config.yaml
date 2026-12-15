@@ -12,9 +12,9 @@ light:
 mic:
   pulse_server: ""
   source: alsa_input.platform-aw89403_sound.pro-input-0
-vision_capture:
-  rtsp_url: "rtsp://127.0.0.1:2554/live_head_monocular_centra"
 speaker:
   host: ""
   port: 6001
   timeout_s: 2
+vision_capture:
+  rtsp_url: "rtsp://127.0.0.1:2554/live_head_monocular_centra"

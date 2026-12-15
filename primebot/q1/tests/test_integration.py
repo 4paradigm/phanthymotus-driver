@@ -35,7 +35,8 @@ class IntegratedEntryContract(unittest.TestCase):
         result, _ = self.build(Q1 / "main.py", "build_plugins")
         self.assertEqual([type(x).__name__ if not isinstance(x, str) else x for x in result],
                          ["LocoStateCard", "BatteryCard", "LedCard", "PresetPosturesCard",
-                          "MicCard", "SpeakerCard", "LocoCard", "JointsCard", "ExpressionCard",
+                          "SpeakerCard",
+                          "MicCard", "LocoCard", "JointsCard", "ExpressionCard",
                           "VisionCaptureCard"])
 
     def test_jetson_serves_both_new_cards_without_robot_bundle(self):
