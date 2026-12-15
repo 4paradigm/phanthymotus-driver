@@ -8,9 +8,11 @@
 
 1. 先单独使用 `eef_test_source`，选 `preview` 并执行 `run_test`。在 `info` 中查看 `sample` 和 `sent=0`；预览不发布消息。
 2. 在受控验收环境确认 `receiver.enabled=true`，连接 `eef_test_source` 的 `control/eef` 输出到 `servo_eef` 的输入。无需回接状态线，源卡从同一进程读取选定臂的实际 TCP。
-3. 选择测试模式，启动两张卡。启动源卡只准备话题。确认 `receiver.side` 和实际手臂一致，接收端为 `waiting` 且已有 `actual_tcp` 后，手动执行源卡 `run_test`。每次最多发布 2 秒，目标频率 20 Hz。
+3. 选择测试模式，启动两张卡。启动源卡只准备话题。确认 `receiver.side` 和实际手臂一致，接收端为 `waiting` 且已有 `actual_tcp`。`run_test` 仅用于预览和时间戳拒绝测试，不能执行保持或微动。
 4. 先分别验证 `missing_obs` 和 `stale_obs`，查看 `receiver.command_rejection` 是否对应缺失和过期。切换用例前停止两张卡并重新启动，避免混用旧状态。
-5. `hold` 会申请真实控制权并进入 ServoL，仅限现场具备停机条件时使用。它只回送新鲜实测位姿，不主动添加位移。断流后核对 `receiver.watchdog_reason`、`receiver.stop_confirmed` 和实际停稳情况。源卡 `completed` 只表示发送结束；源卡 `stop` 只停止发包，主动停机使用接收端 `pause` 或 `stop`。
+5. `hold` 的独立动作 `execute_hold` 会申请真实控制权并进入 ServoL，仅限现场具备停机条件时使用。它只回送新鲜实测位姿，2 秒后断流。源卡 `stop_sending` 只停止发包，主动停机使用接收端 `pause` 或 `stop_and_disconnect`。
+
+`execute_hold` 和 `execute_micro_z` 每次都要求本次调用明确传入布尔值 `confirm=true`。首次响应中的 `action_id` 只表示受理。`stopping` 表示等待停止结果；同一会话停止确认后才可通过 ACP 返回 `completed`。核对 `receiver.stop_confirmed` 和实际停稳情况；`acp_error` 表示回执未确认送达。
 
 ### 单次微动 `micro_z`
 

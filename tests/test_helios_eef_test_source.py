@@ -1,6 +1,7 @@
 import threading
 import time
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -16,12 +17,46 @@ POSE = (0.25, 0.2, 0.4, 0.0, 0.0, 0.6, 0.8)
 def pair(monkeypatch):
     monkeypatch.setenv("HELIOS_SERVO_EEF_ENABLED", "1")
     servo = HeliosServoEef({"state_url": "ws://localhost:8888/ws"}, "helios", None, threading.Lock())
-    source = EefTestSource("helios", None, servo)
+    source = EefTestSource("helios", None, servo, completion=AsyncMock())
     source.publish = lambda data: servo._receive(SimpleNamespace(data=data))
     servo.input_topic = source.get_tool()["topic_out"][0]["topic"]
-    servo.thread = object()
+    servo.thread = Mock()
+    servo.thread.is_alive.return_value = False
     servo._report(state="waiting", actual_tcp=POSE, actual_tcp_stamp_ms=int(time.time() * 1000) - 10)
-    return source, servo
+    yield source, servo
+    source.stop()
+
+
+def execute(source, action):
+    result = source.dispatch(action, {"confirm": True})
+    source.response_sent(result["action_id"])
+    return result["action_id"]
+
+
+def receipt(source):
+    source.receipts.submit(lambda: None).result(timeout=2)
+    source.completion.assert_awaited_once()
+    return source.completion.await_args.args[0]
+
+
+@pytest.mark.parametrize("mode,action", [("hold", "execute_hold"), ("micro_z", "execute_micro_z")])
+def test_motion_requires_explicit_boolean_each_time(pair, mode, action):
+    source, servo = pair
+    schema = source.get_tool()["inputSchema"]
+    assert action in schema["x-completion"]["actions"]
+    assert schema["properties"]["confirm"]["default"] is False
+    source.dispatch("start", {"mode": mode, "confirm": True})
+    if mode == "micro_z":
+        source.dispatch("run_test", {})
+    else:
+        with pytest.raises(ValueError):
+            source.dispatch("run_test", {"confirm": True})
+    for args in ({}, {"confirm": 1}, {"confirm": "true"}, {"confirm": False}):
+        with pytest.raises(ValueError, match="confirm=true"):
+            source.dispatch(action, args)
+    source._tick()
+    assert servo._take() is None
+    source.completion.assert_not_awaited()
 
 
 def test_canvas_stop_sending_cancels_preview_and_active_stream(pair):
@@ -31,15 +66,16 @@ def test_canvas_stop_sending_cancels_preview_and_active_stream(pair):
     source.dispatch("run_test", {})
     assert source.dispatch("stop_sending", {})["state"] == "idle"
     with pytest.raises(ValueError, match="Preview"):
-        source.dispatch("execute_micro_z", {})
+        execute(source, "execute_micro_z")
     source.dispatch("start", {"mode": "hold"})
-    source.dispatch("run_test", {})
+    execute(source, "execute_hold")
     source._tick()
     assert servo._take() is not None
+    servo._report(state="paused", stop_confirmed=True)
     assert source.dispatch("stop_sending", {})["sent"] == 1
     source._tick()
     assert servo._take() is None
-    assert servo.info()["state"] == "waiting"
+    assert receipt(source)["state"] == "cancelled"
 
 
 def test_preview_never_publishes(pair):
@@ -58,7 +94,10 @@ def test_wire_admission_and_stop(pair, mode, expected):
     source.dispatch("start", {})
     source._tick()
     assert servo._take() is None
-    source.dispatch("run_test", {})
+    if mode == "hold":
+        execute(source, "execute_hold")
+    else:
+        source.dispatch("run_test", {})
     source._tick()
     packet = servo._take()
     assert packet["values"] == list(POSE)
@@ -79,7 +118,7 @@ def test_wire_admission_and_stop(pair, mode, expected):
 def test_stream_ends_without_replaying_target(pair, event):
     source, servo = pair
     source.dispatch("start", {"mode": "hold"})
-    source.dispatch("run_test", {})
+    execute(source, "execute_hold")
     if event == "expired":
         source.deadline = time.monotonic() - 1
     elif event == "restart":
@@ -90,7 +129,7 @@ def test_stream_ends_without_replaying_target(pair, event):
         servo._report(actual_tcp_stamp_ms=0)
     source._tick()
     assert servo._take() is None
-    assert source.dispatch("info", {})["state"] == ("completed" if event == "expired" else "error")
+    assert receipt(source)["state"] == "error"
 
 
 def test_micro_preview_and_one_round_trip(pair, monkeypatch):
@@ -99,12 +138,12 @@ def test_micro_preview_and_one_round_trip(pair, monkeypatch):
     monkeypatch.setattr(time, "monotonic", lambda: now)
     source.dispatch("start", {"mode": "micro_z"})
     with pytest.raises(ValueError):
-        source.dispatch("execute_micro_z", {})
+        execute(source, "execute_micro_z")
     preview = source.dispatch("run_test", {})
     assert preview["peak"][2] == pytest.approx(POSE[2] + 0.003)
     source._tick()
     assert servo._take() is None
-    source.dispatch("execute_micro_z", {})
+    action_id = execute(source, "execute_micro_z")
     source._tick()
     assert servo._take()["values"] == list(POSE)
     actual = POSE
@@ -121,9 +160,12 @@ def test_micro_preview_and_one_round_trip(pair, monkeypatch):
     assert heights[40] == pytest.approx(0.003)
     assert heights[-1] == 0
     now += 0.06
+    servo._report(state="paused", reason="TCP command stream expired", stop_confirmed=True)
     source._tick()
     assert servo._take() is None
-    assert source.dispatch("info", {})["state"] == "completed"
+    result = receipt(source)
+    assert result["state"] == "completed" and result["action_id"] == action_id
+    assert result["stop_confirmed"] is True
 
 
 @pytest.mark.parametrize("fault", ["restart", "drift", "timeout", "lag", "rejection"])
@@ -137,9 +179,9 @@ def test_micro_fault_does_not_publish(pair, fault):
         else:
             servo._report(actual_tcp=(0.251, *POSE[1:]))
         with pytest.raises(ValueError):
-            source.dispatch("execute_micro_z", {})
+            execute(source, "execute_micro_z")
     else:
-        source.dispatch("execute_micro_z", {})
+        execute(source, "execute_micro_z")
         if fault == "timeout":
             source.last_tick -= 0.2
         elif fault == "lag":
@@ -148,3 +190,22 @@ def test_micro_fault_does_not_publish(pair, fault):
             servo._report(command_rejection="rejected")
     source._tick()
     assert servo._take() is None
+    if fault not in ("restart", "drift"):
+        assert receipt(source)["state"] == "error"
+
+
+def test_receipt_waits_for_reply_and_halt_and_is_not_duplicated(pair):
+    source, servo = pair
+    source.dispatch("start", {"mode": "hold"})
+    action = source.dispatch("execute_hold", {"confirm": True})["action_id"]
+    joined = threading.Event()
+    servo.thread.join.side_effect = lambda timeout: joined.set()
+    servo._report(state="error", stop_confirmed=False, reason="halt failed")
+    source._tick()
+    assert joined.wait(1)
+    source.dispatch("stop_sending", {})
+    source.completion.assert_not_awaited()
+    source.response_sent(action)
+    result = receipt(source)
+    assert result["action_id"] == action and result["state"] == "error"
+    assert "halt failed" in result["reason"]

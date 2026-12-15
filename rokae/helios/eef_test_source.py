@@ -1,12 +1,17 @@
 """Canvas-only integration fixture for the local Helios ServoL card."""
 
+import asyncio
 import json
 import math
+import os
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 
 from common.control import rotation
 from common.vendor_runtime import action_schema, tool
+from .arm_teach import AcceptedTeachAction, core_tls_context, notify_core
 
 
 class EefTestSource:
@@ -14,8 +19,9 @@ class EefTestSource:
     MODES = ("preview", "missing_obs", "stale_obs", "hold", "micro_z")
     LIFT_M = 0.003
     PERIOD_S = 4.0
+    MOTION = {"execute_hold": "hold", "execute_micro_z": "micro_z"}
 
-    def __init__(self, namespace, ros2, servo):
+    def __init__(self, namespace, ros2, servo, *, completion=None):
         self.ros2 = ros2
         self.servo = servo
         self.topic = f"/{namespace}/eef_test_source/target"
@@ -26,6 +32,10 @@ class EefTestSource:
         self.seq = 0
         self.session = None
         self.preview = None
+        self.completion = completion
+        self.receipts = ThreadPoolExecutor(max_workers=1, thread_name_prefix="eef-test-acp")
+        self.admission = None
+        self.closing = False
         self.result = {"state": "idle", "sent": 0}
 
     def get_tool(self):
@@ -35,9 +45,14 @@ class EefTestSource:
             "stop": ([], "Stop publishing immediately"),
             "stop_sending": ([], "停止发送：取消测试和预览，仅停止源卡发包，不确认机械臂停稳"),
             "info": ([], "Inspect the last packet and receiver status"),
-            "run_test": ([], "micro_z 只预览；hold 会进入 ServoL"),
-            "execute_micro_z": ([], "已确认现场净空和急停：执行一次 world +Z 3 mm 往返"),
-        }, {"mode": mode})
+            "run_test": ([], "预览或发送时间戳拒绝测试；不执行保持和微动"),
+            "execute_hold": (["confirm"], "进入 ServoL 并保持实测位姿 2 秒"),
+            "execute_micro_z": (["confirm"], "执行一次 world +Z 3 mm 往返"),
+        }, {"mode": mode, "confirm": {"type": "boolean", "default": False,
+                                    "description": "确认本次实机动作，已核对选臂、净空和急停"}})
+        for action in self.MOTION:
+            schema["x-action-params"][action]["required"] = ["confirm"]
+        schema["x-completion"] = {"actions": list(self.MOTION), "timeout": 40}
         for action in ("start", "stop", "info"):
             schema["x-action-params"].pop(action)
         schema.update({"x-is-dangerous": True,
@@ -65,7 +80,10 @@ class EefTestSource:
         self.node = node
 
     def stop(self):
-        self.dispatch("stop", {})
+        with self.lock:
+            self.closing = True
+            self._finish("idle", "Driver shutdown")
+        self.receipts.shutdown(wait=True)
         if self.node is not None:
             self.ros2.executor_core.remove_node(self.node)
             self.node.destroy_node()
@@ -73,8 +91,48 @@ class EefTestSource:
 
     def _finish(self, state, reason):
         self.preview = None
+        session = self.session
         self.session = None
+        if self.admission is not None:
+            if session is None:
+                return  # Already waiting for this session's stop result.
+            self.result.update(state="stopping", reason=reason)
+            self.receipts.submit(self._complete, self.admission, session, state, dict(self.result), self.callback)
+            return
         self.result.update(state=state, reason=reason)
+
+    def response_sent(self, action_id):
+        with self.lock:
+            if action_id is self.admission and self.admission is not None and not action_id.written.done():
+                action_id.written.set_result(None)
+
+    def _complete(self, admission, session, outcome, result, callback):
+        # End of publication is not proof of a halt. Wait off the ROS executor.
+        try:
+            session.join(timeout=12)
+            with self.servo.lifecycle:
+                status = self.servo.info()
+                same_session = self.servo.thread is session
+            if session.is_alive() or not same_session:
+                raise RuntimeError("Servo session changed or stop timed out")
+            result["stop_confirmed"] = status.get("stop_confirmed")
+            if result["stop_confirmed"] is not True or status["state"] != "paused":
+                raise RuntimeError(status.get("reason") or "ServoL stop unconfirmed")
+            if outcome == "completed" and status.get("reason") != "TCP command stream expired":
+                raise RuntimeError("Servo stopped before expected stream expiry")
+            result["state"] = "cancelled" if outcome == "idle" else outcome
+        except Exception as exc:
+            result.update(state="error", reason=f"{result['reason']}: {exc}")
+        try:
+            admission.written.result(timeout=5)
+            asyncio.run(callback(dict(result)))
+        except Exception as exc:
+            result["acp_error"] = str(exc) or type(exc).__name__
+            print(f"[{self.PREFIX}] ACP {admission}: {result['acp_error']}", flush=True)
+        finally:
+            with self.lock:
+                self.result = result
+                self.admission = None
 
     def _packet(self, status, now_ms):
         stamp = status.get("actual_tcp_stamp_ms")
@@ -167,18 +225,31 @@ class EefTestSource:
         with self.lock:
             if action in ("config", "start"):
                 mode = args.get("mode", self.mode)
-                if mode not in self.MODES or self.session is not None:
+                if mode not in self.MODES:
                     raise ValueError("Select a supported mode while stopped")
+                if mode == self.mode:
+                    return {"state": "configured" if action == "config" else "ready", "topic_out": self.outputs}
+                if self.session is not None or self.admission is not None:
+                    raise RuntimeError("Stop the active test before changing modes")
                 self.mode = mode
                 self.preview = None
                 self.result = {"state": "configured" if action == "config" else "ready", "sent": 0}
             elif action in ("stop", "stop_sending"):
                 self._finish("idle", "Stopped by operator")
-            elif action in ("run_test", "execute_micro_z"):
-                if action == "execute_micro_z" and self.mode != "micro_z":
-                    raise ValueError("Select micro_z and preview first")
-                if self.session is not None:
+            elif action == "run_test" or action in self.MOTION:
+                if self.closing or self.session is not None or self.admission is not None:
                     raise RuntimeError("Test already running")
+                if action == "run_test" and self.mode == "hold":
+                    raise ValueError("Use execute_hold with confirm=true")
+                if action in self.MOTION:
+                    if args.get("confirm") is not True or self.mode != self.MOTION[action]:
+                        raise ValueError(f"{action} requires matching mode and confirm=true")
+                    callback = self.completion
+                    if callback is None:
+                        endpoint = os.environ.get("AGENT_CORE_URL", "https://127.0.0.1:15678").rstrip("/")
+                        callback = partial(notify_core, endpoint=endpoint,
+                                           context=core_tls_context(endpoint), tool_name=self.PREFIX)
+                    admission = AcceptedTeachAction(self.PREFIX)
                 status = self.servo.info()
                 now = int(time.time() * 1000)
                 if self.mode == "preview":
@@ -197,6 +268,11 @@ class EefTestSource:
                         self.deadline = time.monotonic() + 2.0
                         self.session = self.servo.thread
                         self.result = {"state": "running", "sent": 0, "side": self.side}
+                    if action in self.MOTION:
+                        self.callback = callback
+                        self.admission = admission
+                        self.result.update(action_id=str(admission), action=action)
+                        return {**self.result, "action_id": admission, "topic_out": self.outputs}
             elif action not in ("info", self.PREFIX):
                 return None
             status = self.servo.info()
