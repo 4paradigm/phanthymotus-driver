@@ -122,9 +122,7 @@ class FrankaServoPlugin:
         self._card_config: dict = {}
         self._sink: ControlSink | None = None
         self._node = None
-        self._spin_stop = threading.Event()
-        self._spin_thread: threading.Thread | None = None
-        self._watchdog_thread: threading.Thread | None = None
+        self._watchdog_timer = None
         self._input_topic = ""
         self._robot_ip = ""
         self._session = None
@@ -399,7 +397,6 @@ class FrankaServoPlugin:
             try:
                 if self._ros2 is not None:
                     self._subscribe(topic)
-                self._start_watchdog_locked()
             except Exception as exc:
                 self._running = False
                 self._sink = None
@@ -411,7 +408,6 @@ class FrankaServoPlugin:
         return self._info()
 
     def _subscribe(self, topic: str):
-        import rclpy
         from rclpy.node import Node
         from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
         from std_msgs.msg import String
@@ -422,48 +418,25 @@ class FrankaServoPlugin:
             history=HistoryPolicy.KEEP_LAST,
             durability=DurabilityPolicy.VOLATILE,
         )
-        self._spin_stop = threading.Event()
-        self._node = Node(
+        node = Node(
             f"franka_servo_{int(time.monotonic_ns() % 1_000_000_000)}",
             context=self._ros2.ctx_core,
         )
-        self._node.create_subscription(String, topic, self._on_ros_message, qos)
-        self._spin_thread = threading.Thread(
-            target=self._spin_loop,
-            args=(rclpy, self._spin_stop),
-            name="fr3-servo-sub",
-            daemon=True,
+        node.create_subscription(String, topic, self._on_ros_message, qos)
+        self._watchdog_timer = node.create_timer(
+            max(0.02, WATCHDOG_MS / 2000.0), self._tick
         )
-        self._spin_thread.start()
+        self._ros2.executor_core.add_node(node)
+        self._node = node
 
-    def _spin_loop(self, rclpy, stop_event: threading.Event):
-        while not stop_event.is_set() and self._node is not None:
+    def _tick(self):
+        with self._lock:
+            sink = self._sink if (self._running and not self._paused) else None
+        if sink is not None:
             try:
-                rclpy.spin_once(self._node, timeout_sec=0.02)
+                sink.tick()
             except Exception as exc:
-                log.warning("[fr3-servo] ROS spin error: %s", exc)
-                time.sleep(0.02)
-
-    def _start_watchdog_locked(self):
-        stop_event = self._spin_stop
-        self._watchdog_thread = threading.Thread(
-            target=self._watchdog_loop,
-            args=(stop_event,),
-            name="fr3-servo-watchdog",
-            daemon=True,
-        )
-        self._watchdog_thread.start()
-
-    def _watchdog_loop(self, stop_event: threading.Event):
-        interval = max(0.02, WATCHDOG_MS / 4000.0)
-        while not stop_event.wait(interval):
-            with self._lock:
-                sink = self._sink if (self._running and not self._paused) else None
-            if sink is not None:
-                try:
-                    sink.tick()
-                except Exception as exc:
-                    log.warning("[fr3-servo] watchdog tick error: %s", exc)
+                log.warning("[fr3-servo] watchdog tick error: %s", exc)
 
     def _on_ros_message(self, msg):
         try:
@@ -516,15 +489,23 @@ class FrankaServoPlugin:
             was_running = self._running
             self._running = False
             self._paused = False
-            self._spin_stop.set()
             node, self._node = self._node, None
-            spin_thread, self._spin_thread = self._spin_thread, None
-            wd_thread, self._watchdog_thread = self._watchdog_thread, None
+            self._watchdog_timer = None
             session, self._session = self._session, None
             servo_cmd, self._servo_command_id = self._servo_command_id, None
             robot_ip = self._robot_ip
             self._sink = None
             self._input_topic = ""
+        if node is not None:
+            try:
+                if self._ros2 is not None and getattr(self._ros2, "executor_core", None) is not None:
+                    self._ros2.executor_core.remove_node(node)
+            except Exception:
+                pass
+            try:
+                node.destroy_node()
+            except Exception:
+                pass
         if was_running:
             if self._stop_fn is not None:
                 self._stop_fn()
@@ -533,14 +514,6 @@ class FrankaServoPlugin:
                     session.stop_motion(owner=self._owner, command_id=servo_cmd)
                 except Exception as exc:
                     log.warning("[fr3-servo] stop_motion failed: %s", exc)
-        for thread in (spin_thread, wd_thread):
-            if thread is not None and thread.is_alive():
-                thread.join(timeout=1.5)
-        if node is not None:
-            try:
-                node.destroy_node()
-            except Exception:
-                pass
         if self._manager is not None and session is not None and robot_ip:
             self._manager.release(robot_ip, self._owner)
         return self._info()
