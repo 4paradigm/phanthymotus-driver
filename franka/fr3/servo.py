@@ -43,6 +43,10 @@ DEFAULT_EXPECTED_HZ = 30.0
 MAX_HZ = 100.0
 WATCHDOG_MS = 200
 MAX_OBS_AGE_MS = 300
+MAX_COMMAND_TTL_MS = WATCHDOG_MS
+FUTURE_TOLERANCE_MS = 50
+STATE_READY_TIMEOUT_S = 2.0
+STATE_MAX_AGE_MS = 500
 MAX_JOINT_VELOCITY_RAD_S = 0.5
 # Allow single-step binary gripper open/close transitions from VLA models;
 # physical finger speed is bounded by GRIPPER_SPEED_M_S at the Franka Hand SDK.
@@ -98,6 +102,7 @@ def build_descriptor(
             "expected_hz": expected_hz,
             "watchdog_ms": WATCHDOG_MS,
             "max_obs_age_ms": MAX_OBS_AGE_MS,
+            "max_command_ttl_ms": MAX_COMMAND_TTL_MS,
         },
         # Explicitly null until native O_F_ext_hat_K / tau_ext_hat_filtered
         # protection is wired into ControlSink.
@@ -126,6 +131,7 @@ class FrankaServoPlugin:
         controller_configuration=None,
         apply_fn=None,
         stop_fn=None,
+        state_fn=None,
         on_transition=None,
         clock=None,
         wall_clock=None,
@@ -138,6 +144,7 @@ class FrankaServoPlugin:
         self._controller_configuration = controller_configuration
         self._apply_fn = apply_fn
         self._stop_fn = stop_fn
+        self._state_fn = state_fn
         self._on_transition = on_transition
         self._clock = clock
         self._wall_clock = wall_clock
@@ -414,12 +421,8 @@ class FrankaServoPlugin:
         with self._lock:
             self._last_gripper_width_m = target_width
 
-    def state_vector(self) -> tuple[list[float], int] | None:
-        """Build the current proprioceptive state vector matching the descriptor."""
-        with self._lock:
-            session = self._session
-            grip = self._gripper_session
-            include_gripper = self._include_gripper
+    def _state_vector_from(self, session, grip) -> tuple[list[float], int] | None:
+        include_gripper = self._include_gripper
         if session is None:
             return None
         arm_snap = session.snapshot()
@@ -457,6 +460,47 @@ class FrankaServoPlugin:
                 stamps.append(int(grip_ts))
         stamp_ms = min(stamps) if stamps else int(time.time() * 1000)
         return values, stamp_ms
+
+    def state_vector(self) -> tuple[list[float], int] | None:
+        """Build the current proprioceptive state vector matching the descriptor."""
+        with self._lock:
+            session = self._session
+            grip = self._gripper_session
+        return self._state_vector_from(session, grip)
+
+    def _read_fresh_baseline(self, session, grip, timeout_s: float = 0.0) -> list[float]:
+        """Return a fresh measured joint vector matching descriptor.dof, or raise RuntimeError."""
+        if self._state_fn is not None:
+            raw = self._state_fn()
+            if not isinstance(raw, (list, tuple)) or len(raw) != self._descriptor.dof:
+                raise RuntimeError("Fresh measured joint state is unavailable for servo baseline")
+            vals = [float(v) for v in raw]
+            if not all(math.isfinite(v) for v in vals):
+                raise RuntimeError("Measured joint state contains non-finite values")
+            return vals
+
+        deadline = time.monotonic() + max(0.0, timeout_s)
+        while True:
+            if session is not None:
+                arm_snap = session.snapshot()
+                arm_age = arm_snap.get("data_age_ms")
+                arm_fresh = arm_age is None or (
+                    isinstance(arm_age, (int, float)) and math.isfinite(arm_age) and arm_age <= STATE_MAX_AGE_MS
+                )
+                grip_fresh = True
+                if self._include_gripper and grip is not None:
+                    grip_age = grip.snapshot().get("data_age_ms")
+                    grip_fresh = grip_age is None or (
+                        isinstance(grip_age, (int, float)) and math.isfinite(grip_age) and grip_age <= STATE_MAX_AGE_MS
+                    )
+                state = self._state_vector_from(session, grip)
+                if arm_fresh and grip_fresh and state is not None:
+                    return state[0]
+            if time.monotonic() >= deadline:
+                raise RuntimeError(
+                    "Fresh FR3 measured joint state is unavailable; verify FCI connection and gripper homing before starting servo"
+                )
+            time.sleep(0.02)
 
     def _publish_state(self):
         pub = self._state_pub
@@ -570,7 +614,14 @@ class FrankaServoPlugin:
         if self._ros2 is None and self._apply_fn is None:
             return {"state": "error", "message": "no ROS context; cannot subscribe"}
 
-        sink_kwargs = {}
+        wall_now = self._wall_clock() if self._wall_clock is not None else int(time.time() * 1000)
+        sink_kwargs = {
+            "max_ttl_ms": MAX_COMMAND_TTL_MS,
+            "future_tolerance_ms": FUTURE_TOLERANCE_MS,
+            "require_observation": True,
+            "min_stamp_ms": wall_now,
+            "require_live_lease": True,
+        }
         if self._clock is not None:
             sink_kwargs["clock"] = self._clock
         if self._wall_clock is not None:
@@ -586,27 +637,48 @@ class FrankaServoPlugin:
         with self._lock:
             if self._running:
                 return {"state": "error", "message": f"already running on {self._input_topic}"}
-            session = None
-            gripper_session = None
-            if self._manager is not None:
-                session = self._manager.acquire(robot_ip, self._owner)
-            if self._include_gripper and self._apply_fn is None:
-                if self._gripper_manager is None:
-                    if self._manager is not None and session is not None:
-                        self._manager.release(robot_ip, self._owner)
-                    return {
-                        "state": "error",
-                        "message": "Franka Hand gripper manager is unavailable for 8-DOF servo",
-                    }
-                try:
-                    gripper_session = self._gripper_manager.acquire(robot_ip, self._owner)
-                except Exception as exc:
-                    if self._manager is not None and session is not None:
-                        self._manager.release(robot_ip, self._owner)
-                    return {
-                        "state": "error",
-                        "message": f"Franka Hand gripper session unavailable: {exc}",
-                    }
+
+        session = None
+        gripper_session = None
+        if self._manager is not None:
+            session = self._manager.acquire(robot_ip, self._owner)
+        if self._include_gripper and self._apply_fn is None:
+            if self._gripper_manager is None:
+                if self._manager is not None and session is not None:
+                    self._manager.release(robot_ip, self._owner)
+                return {
+                    "state": "error",
+                    "message": "Franka Hand gripper manager is unavailable for 8-DOF servo",
+                }
+            try:
+                gripper_session = self._gripper_manager.acquire(robot_ip, self._owner)
+            except Exception as exc:
+                if self._manager is not None and session is not None:
+                    self._manager.release(robot_ip, self._owner)
+                return {
+                    "state": "error",
+                    "message": f"Franka Hand gripper session unavailable: {exc}",
+                }
+
+        try:
+            baseline = self._read_fresh_baseline(
+                session, gripper_session, timeout_s=STATE_READY_TIMEOUT_S
+            )
+            sink.rebase(baseline)
+        except Exception as exc:
+            if self._manager is not None and session is not None:
+                self._manager.release(robot_ip, self._owner)
+            if self._gripper_manager is not None and gripper_session is not None:
+                self._gripper_manager.release(robot_ip, self._owner)
+            return {"state": "error", "message": str(exc)}
+
+        with self._lock:
+            if self._running:
+                if self._manager is not None and session is not None:
+                    self._manager.release(robot_ip, self._owner)
+                if self._gripper_manager is not None and gripper_session is not None:
+                    self._gripper_manager.release(robot_ip, self._owner)
+                return {"state": "error", "message": f"already running on {self._input_topic}"}
             self._session = session
             self._gripper_session = gripper_session
             self._last_gripper_width_m = None
@@ -742,6 +814,14 @@ class FrankaServoPlugin:
         with self._lock:
             if not self._running:
                 return {"state": "idle", "message": "servo is not running"}
+            if not pause and self._sink is not None:
+                try:
+                    baseline = self._read_fresh_baseline(
+                        self._session, self._gripper_session, timeout_s=0.0
+                    )
+                    self._sink.rebase(baseline)
+                except Exception as exc:
+                    return {"state": "error", "message": str(exc)}
             self._paused = pause
             if pause:
                 self._hold_reason = "pause"

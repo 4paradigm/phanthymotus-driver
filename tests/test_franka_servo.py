@@ -52,11 +52,13 @@ class FrankaServoTests(unittest.TestCase):
         self.applied = []
         self.transitions = []
         self.stops = 0
+        self.measured_state = [0.0, -0.2, 0.0, -1.5, 0.0, 1.5, 0.0, 0.0]
         self.plugin = FrankaServoPlugin(
             {},
             namespace="franka",
             apply_fn=lambda values, gripper: self.applied.append((values, gripper)),
             stop_fn=self._on_stop,
+            state_fn=lambda: self.measured_state,
             on_transition=self.transitions.append,
             clock=self.clock,
             wall_clock=self.clock,
@@ -216,6 +218,14 @@ class FrankaServoTests(unittest.TestCase):
             def stop_motion(self, owner=None, command_id=None):
                 self.stopped.append((owner, command_id))
                 return {"status": "stopping"}
+
+            def snapshot(self):
+                return {
+                    "connected": True,
+                    "q": [0.0, -0.2, 0.0, -1.5, 0.0, 1.5, 0.0],
+                    "data_age_ms": 5,
+                    "timestamp_ms": 1000,
+                }
 
         class FakeManager:
             def __init__(self, sess):
@@ -534,6 +544,68 @@ class FrankaServoTests(unittest.TestCase):
         self.assertIn("not homed", rej.reason.lower())
         # Preflight must reject before sending any arm target for the failed 8-DOF frame.
         self.assertEqual(len(arm_sess.targets), 1)
+
+    def test_first_step_rebase_observation_requirement_and_max_ttl(self):
+        # 1) Start must fail when no valid/fresh measured pose is available for rebase.
+        bad_plugin = FrankaServoPlugin(
+            {},
+            namespace="franka",
+            apply_fn=lambda values, gripper: None,
+            state_fn=lambda: None,
+            clock=self.clock,
+            wall_clock=self.clock,
+        )
+        self.addCleanup(bad_plugin.stop)
+        bad_start = bad_plugin.dispatch(
+            "start",
+            {
+                "_tool_name": "servo",
+                "input_topic": "/vla/control/joint",
+                "robot_ip": "172.16.0.3",
+                "confirm_motion": True,
+            },
+        )
+        self.assertEqual(bad_start["state"], "error")
+        self.assertIn("measured joint state", bad_start["message"].lower())
+
+        # 2) Starting from a nonzero measured pose clamps a distant first command to
+        #    measured_pose + max_delta_per_step, and rejects missing obs_stamp_ms or over-limit TTL.
+        self.measured_state = [0.3, -0.4, 0.2, -1.8, 0.1, 1.9, -0.2, 0.2]
+        started = self.plugin.dispatch(
+            "start",
+            {
+                "_tool_name": "servo",
+                "input_topic": "/vla/control/joint",
+                "robot_ip": "172.16.0.3",
+                "confirm_motion": True,
+            },
+        )
+        self.assertEqual(started["state"], "running")
+        self.assertEqual(started["control_interface"]["rate"]["max_command_ttl_ms"], 200)
+
+        # Missing obs_stamp_ms must be rejected without applying motion.
+        no_obs = make_command(self.clock, self.measured_state, seq=1)
+        del no_obs["obs_stamp_ms"]
+        rej_obs = self.plugin.ingest(no_obs)
+        self.assertEqual(rej_obs.verdict, Verdict.REJECTED)
+        self.assertIn("obs_stamp_ms", rej_obs.reason)
+        self.assertEqual(len(self.applied), 0)
+
+        # Over-limit ttl_ms (> 200 ms) must be rejected without applying motion.
+        over_ttl = make_command(self.clock, self.measured_state, seq=2, ttl_ms=500)
+        rej_ttl = self.plugin.ingest(over_ttl)
+        self.assertEqual(rej_ttl.verdict, Verdict.REJECTED)
+        self.assertIn("ttl_ms", rej_ttl.reason)
+        self.assertEqual(len(self.applied), 0)
+
+        # Distant in-limit first command must be step-clamped relative to the rebased pose.
+        distant = [0.9, -0.4, 0.2, -1.8, 0.1, 1.9, -0.2, 0.2]
+        clamped_out = self.plugin.ingest(make_command(self.clock, distant, seq=3))
+        self.assertEqual(clamped_out.verdict, Verdict.CLAMPED)
+        self.assertTrue(any("step clamped" in w for w in clamped_out.warnings))
+        self.assertEqual(len(self.applied), 1)
+        max_delta = started["control_interface"]["limits"]["max_delta_per_step"][0]
+        self.assertAlmostEqual(self.applied[0][0][0], 0.3 + max_delta, places=6)
 
 
 if __name__ == "__main__":
