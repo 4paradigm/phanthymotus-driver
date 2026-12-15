@@ -90,7 +90,10 @@ MAX_VELOCITY_RADPS = 1.0
 # operator-facing timing on Q5 so the live state machine behaves identically.
 PREVIEW_TTL_NS = 300_000_000
 BUTTON_HOLD_NS = 1_000_000_000
-BUTTON_GAP_NS = 300_000_000
+# Q5 reaches PICO through the bridge/MCP path, not G1's direct TeleopBus.
+# A 300ms gap is too easy to hit when the card is busy; keep the 1s dwell but
+# allow the bridge to deliver the next fresh sample later.
+BUTTON_GAP_NS = 1_500_000_000
 
 
 # ---------- 基础变换 ----------
@@ -390,6 +393,9 @@ class Plugin:
         self._escalated = False
         self._last_guard = None
         self._last = None
+        # Latest validated PICO frame. Live calibration must anchor to the
+        # post-prepare identity, not to the frame that requested calibration.
+        self._latest_frame = None
         # G1-compatible display feedback: the canvas needs measured/IK/target
         # poses and alignment readiness, not just joint residuals.
         self._feedback_sequence = 0
@@ -953,6 +959,20 @@ class Plugin:
             if not self._calib_is_current(generation, cancel_event):
                 state, error = "failed", "calibration_cancelled"
                 return
+            # G1 refreshes the source sample after the prepare sequence; Q5 must
+            # do the same. PICO may reconnect during the multi-second vendor
+            # prepare, so the frame that requested calibration can already have
+            # a stale device/space identity.
+            with self._lock:
+                latest = copy.deepcopy(self._latest_frame)
+            if latest is not None:
+                received = latest.get("received_monotonic_ns")
+                if (type(received) is not int or isinstance(received, bool)
+                        or not 0 <= self._clock() - received
+                        <= MAX_OBS_AGE_MS * 1_000_000):
+                    state, error = "failed", "input_stale_for_calibration"
+                    return
+                frame = latest
             snap = self._client.snapshot()
             if not snap.get("fresh"):
                 state, error = "failed", "joint_state_stale"
@@ -1070,6 +1090,8 @@ class Plugin:
             raise
         frame = self._check_contract(frame)
         self._check_replay(frame)
+        with self._lock:
+            self._latest_frame = copy.deepcopy(frame)
         if not self._started:
             return _failure("NOT_STARTED", "请先 start 建立操作员会话")
         result = {"mode": self._mode, "arms": {}}
