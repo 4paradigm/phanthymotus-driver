@@ -38,7 +38,8 @@ Agent ── visitor_badge 卡片 ──SSH──> 前台 Windows 电脑：专�
 
 登录成功后，驱动会在关掉这个窗口前把 cookies/localStorage 存到 `data/edge-profile/auth_state.json`，之后每次启动
 自动化 Edge 都回放；会话 Cookie 会用 JWT 的到期时间补成持久 Cookie。这样每次任务完关掉、空闲退出、
-专用 Edge 重启都不会再掉登录，只有 JWT 真的过期才需要重新登录。
+专用 Edge 重启都不会再掉登录，只有 JWT 真的过期才需要重新登录。快照在登录/查询成功后刷新；JWT 过期时下次
+启动会删掉它，不长期保留明文；文件 ACL 只允许交互账号和管理员读取。
 
 `print` 在打印页调用 `window.print()`、把贴交给 Windows 后就报成功，不再等访客状态变「已入场」
 （那要等访客真正进门，会拖慢回执）。打印前后会查 `Win32_Printer` 和打印队列：离线、缺纸、卡纸、

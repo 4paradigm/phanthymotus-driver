@@ -391,10 +391,9 @@ def use_printer(name: str) -> None:
 _PRINTER_ERROR_STATE = {
     4: "缺纸", 6: "没碳粉", 7: "门没关", 8: "卡纸", 9: "离线", 10: "需要维护", 11: "出纸口满",
 }
-# Win32_Printer.PrinterState bits that mean it cannot print now.
-_PRINTER_STATE_BITS = {
-    2: "报错", 8: "卡纸", 16: "缺纸", 128: "离线", 131072: "没碳粉", 262144: "需要人工", 1048576: "门没关",
-}
+# Win32_Printer.PrinterState is an enumerated state, not a bit field. 2 is
+# Unknown (routine on healthy drivers), so only clear problem states fail.
+_PRINTER_STATE = {7: "离线", 8: "已暂停", 9: "报错", 11: "不可用"}
 # Win32_PrintJob.JobStatus bits that mean a queued job is stuck.
 _JOB_STATUS_BITS = {2: "出错", 32: "离线", 64: "缺纸", 512: "被阻塞", 1024: "需要人工"}
 
@@ -430,9 +429,8 @@ def printer_problem(name: str = "") -> str:
         return "离线"
     if error_state in _PRINTER_ERROR_STATE:
         return _PRINTER_ERROR_STATE[error_state]
-    for bit, reason in sorted(_PRINTER_STATE_BITS.items()):
-        if state & bit:
-            return reason
+    if state in _PRINTER_STATE:
+        return _PRINTER_STATE[state]
     return ""
 
 
@@ -673,6 +671,13 @@ class VisitorSite:
         try:
             state = json.loads(_state_file(self.profile_dir).read_text(encoding="utf-8"))
         except (OSError, ValueError):
+            return
+        if not _logged_in(state):
+            # An expired snapshot is not a login; do not retain the plaintext JWT.
+            try:
+                _state_file(self.profile_dir).unlink()
+            except OSError:
+                pass
             return
         cookies = state.get("cookies") or []
         if cookies:

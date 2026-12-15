@@ -82,11 +82,11 @@ class VisitorBadgePlugin:
             },
         })
         schema["properties"]["action"]["oneOf"] = [{"const": a, "title": t} for a, t in _ACTION_TITLES.items()]
-        # Printing now completes when the print page hands the badge to Windows;
-        # waiting for the site's 已入场 status is gone, so this no longer needs
-        # print_timeout_s + 300. A first-time install still runs past this and
-        # its action_complete arrives later.
-        schema["x-completion"] = {"actions": ["print"], "timeout": 120}
+        # The receipt now comes from the print page, but the job may still
+        # install/upgrade the front desk first (a few minutes). Keep the
+        # advertised timeout tied to the real async deadline so Agent Core does
+        # not release the barrier before that job reports.
+        schema["x-completion"] = {"actions": ["print"], "timeout": int(self._print_timeout_s) + 300}
         # The physical resource is the front-desk PC (its Edge and its printer),
         # not the robot's mouth: undeclared, every call waited for the robot to
         # finish speaking. Jobs on that PC are serialised by the Windows worker

@@ -1070,8 +1070,10 @@ def test_printer_problem_only_reports_explicit_errors(monkeypatch):
     assert visitor_site.printer_problem("QL") == "离线"
     monkeypatch.setattr(visitor_site, "_powershell", lambda *a, **k: _ps(stdout="False|4|0"))
     assert visitor_site.printer_problem("QL") == "缺纸"
-    monkeypatch.setattr(visitor_site, "_powershell", lambda *a, **k: _ps(stdout="False|0|16"))
-    assert visitor_site.printer_problem("QL") == "缺纸"
+    monkeypatch.setattr(visitor_site, "_powershell", lambda *a, **k: _ps(stdout="False|0|2"))
+    assert visitor_site.printer_problem("QL") == ""           # PrinterState 2 = Unknown
+    monkeypatch.setattr(visitor_site, "_powershell", lambda *a, **k: _ps(stdout="False|0|7"))
+    assert visitor_site.printer_problem("QL") == "离线"       # PrinterState 7 = Offline
     monkeypatch.setattr(visitor_site, "_powershell", lambda *a, **k: _ps(stdout="missing"))
     assert visitor_site.printer_problem("QL") == "“QL”没有安装"
 
@@ -1123,3 +1125,17 @@ def test_a_printer_problem_fails_even_when_the_page_submitted():
 def test_no_receipt_and_no_admission_is_unconfirmed():
     result = _worker_printing(visitor_site.NOT_ADMITTED, False, "")()
     assert result["ok"] is False and result["code"] == "print_unconfirmed"
+
+
+def test_the_completion_timeout_covers_the_print_deadline():
+    plugin = device.VisitorBadgePlugin({})
+    schema = plugin.get_tool()["inputSchema"]
+    assert schema["x-completion"]["timeout"] == int(plugin._print_timeout_s) + 300
+
+
+def test_an_expired_login_snapshot_is_removed(tmp_path):
+    state = {"cookies": [{"name": "token", "value": _jwt(1_000_000_000), "expires": 1_000_000_000}],
+             "origins": []}
+    visitor_site._state_file(tmp_path).write_text(visitor_site.json.dumps(state))
+    visitor_site.VisitorSite(CONFIG["page_url"], tmp_path)._restore_login_state()
+    assert not visitor_site._state_file(tmp_path).exists()
