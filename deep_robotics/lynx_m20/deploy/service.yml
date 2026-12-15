@@ -4,6 +4,7 @@ deep-robotics-lynx-m20:
   network_mode: host
   volumes:
     - /opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro
+    - /opt/phanthy-motus/data/vision_capture:/opt/phanthy-motus/data/vision_capture
   env_file:
     - /opt/phanthy-motus/.env
   environment:

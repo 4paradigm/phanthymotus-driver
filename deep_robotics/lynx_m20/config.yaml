@@ -18,6 +18,8 @@ basic_server:
 battery:
   enabled: true
   stale_after_s: 3.0
+vision_capture:
+  output_dir: /opt/phanthy-motus/data/vision_capture
 topics:
   battery: "/BATTERY_DATA"
   motion_info: "/MOTION_INFO"

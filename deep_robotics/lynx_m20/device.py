@@ -13,6 +13,7 @@ from array import array
 
 from basic_server import BasicServerClient
 from common.vendor_runtime import action_schema, jsonable, tool
+from deep_robotics.lynx_m20.vision_capture import M20VisionCapturePlugin
 
 
 GAITS = {"basic": 0x1001, "standard_stairs": 0x1003, "agile_flat": 0x3002, "agile_stairs": 0x3003}
@@ -741,6 +742,7 @@ def build_plugins(config, namespace, ros2):
             battery = M20BatteryPlugin(nodes, config, namespace)
             battery.prepare_publisher()
             plugins.append(battery)
+        plugins.append(M20VisionCapturePlugin(nodes.rtsp_streams, config.get("vision_capture", {})))
         nodes.core.start()
         ros2.executor_robot.add_node(nodes.robot)
     except BaseException:

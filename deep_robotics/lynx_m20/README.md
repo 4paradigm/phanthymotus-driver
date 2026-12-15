@@ -44,6 +44,7 @@ Agent Core 收到注册后会立即探测 MCP，所以共享运行时先绑定 H
 - 选配自主充电：开始、退出和异常强制复位。
 - 设备与状态：前后灯、常规/导航/辅助模式、休眠与自动休眠、16 关节反馈、双电池、温度和错误列表。
 - 双路相机：返回官方 H.265 RTSP 地址 `video1`/`video2`；文档明确相机不发布 ROS 2/DDS 话题。
+- RGB 录像通过 `vision_capture` 的 `record_video` 动作录制前置相机。`duration_s` 接受 1–30 的整数，省略时录制 5 秒。完成事件返回无声 H.264 MP4 的路径，默认保存在 `/opt/phanthy-motus/data/vision_capture/videos/`。`stop` 可取消本次录像。
 - M20 Pro：将 `model_variant` 改为 `pro` 后，额外开放里程计、定位初始化、单点导航、取消和状态查询。
 
 ## 型号边界

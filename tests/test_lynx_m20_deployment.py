@@ -40,7 +40,10 @@ class DeploymentTests(unittest.TestCase):
         self.assertEqual("42", env["ROS_DOMAIN_ID"])
         self.assertEqual("lynx_m20", env["ROS_NAMESPACE"])
         self.assertIn("M20_MODEL_VARIANT", svc["environment"])
-        self.assertEqual("standard", yaml.safe_load((DRIVER / "config.yaml").read_text(encoding="utf-8"))["model_variant"])
+        config = yaml.safe_load((DRIVER / "config.yaml").read_text(encoding="utf-8"))
+        self.assertEqual("standard", config["model_variant"])
+        directory = config["vision_capture"]["output_dir"]
+        self.assertIn(f"{directory}:{directory}", svc["volumes"])
         self.assertIn("/opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro", svc["volumes"])
         self.assertEqual(env["FASTRTPS_DEFAULT_PROFILES_FILE"], env["M20_CORE_FASTDDS_PROFILE"])
         self.assertEqual("always", svc["restart"])
@@ -49,6 +52,7 @@ class DeploymentTests(unittest.TestCase):
         self.assertIn("domain_bridge.py", dockerfile)
         self.assertIn("fastdds-robot.xml.in", dockerfile)
         self.assertIn("battery_plugin.py", dockerfile)
+        self.assertIn("vision_capture.py", dockerfile)
         self.assertIn("COPY deploy/ /deploy/", dockerfile)
         # Logging must remain safe even when started outside Compose.
         image_env = " ".join(line[4:] for line in dockerfile.splitlines() if line.startswith("ENV "))
