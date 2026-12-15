@@ -324,7 +324,7 @@ class Motion:
                 if await self._settle(duration=.2, poses=True, left=goal, right=right, refine=True,
                                       pressing=pressing, grip=grip):
                     return
-                if refinements >= 2:
+                if pressing or refinements >= 2:
                     raise ValueError('MoveP endpoint residual after refinement')
                 refinements += 1
                 continuous = False

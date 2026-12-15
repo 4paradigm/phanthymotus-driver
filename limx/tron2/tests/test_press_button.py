@@ -61,6 +61,15 @@ class PressGeometry(unittest.TestCase):
             with self.assertRaises(ValueError):
                 validate_press_args(args)
 
+    def test_press_depth_cannot_reach_table_despite_safe_tcp(self):
+        cfg, obs = dict(profile(), press_offset_m=.02), observation()
+        obs['aligned_depth'].fill(.345)
+        target_z = dict(plan_press(POINT, obs, cfg))['press'][2]
+        self.assertAlmostEqual(target_z - cfg['press_offset_m'], cfg['table_z_m'] + .001)
+        self.assertGreater(target_z - .002, cfg['table_z_min_m'])  # Even the 6 mm TCP is clear.
+        with self.assertRaisesRegex(ValueError, '^Press depth reaches calibrated table surface$'):
+            plan_press(dict(POINT, press_depth_mm=6), obs, cfg)
+
     def test_five_mm_remote_and_overhang(self):
         cfg, obs = dict(profile(), press_offset_m=.02), observation()
         obs['aligned_depth'].fill(.345)
@@ -79,12 +88,13 @@ class PressGeometry(unittest.TestCase):
         low = dict(plan_press(POINT, obs, dict(cfg, table_z_m=.25, table_z_min_m=.26)))
         self.assertAlmostEqual(low['raise'][2], .33)
         self.assertEqual(low['above_observation'][2], low['raise'][2])
+        shallow = dict(POINT, press_depth_mm=1)
         obs['aligned_depth'].fill(.347)
-        plan_press(POINT, obs, cfg)
+        plan_press(shallow, obs, cfg)
         for invalid in (.348, .149, 0.):
             obs['aligned_depth'].fill(invalid)
             with self.assertRaises(ValueError):
-                plan_press(POINT, obs, cfg)
+                plan_press(shallow, obs, cfg)
         obs['aligned_depth'].fill(.345)
         with self.assertRaises(ValueError):
             plan_press(POINT, obs, dict(cfg, press_offset_m=.008))
@@ -252,6 +262,24 @@ class PressDriver(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result['motion_blocked'])
         self.assertFalse(result['holding_object_possible'])
         self.assertEqual([m['data']['left_opening'] for m in self.reader.commands if m['title'] == CLAW], [0])
+
+    async def test_early_contact_never_retries_press(self):
+        await self.run_job(OBSERVE)
+        hits = []
+
+        def early_contact(title, reply):
+            if title == MOVE and self.ws.pos[2] < -.448:
+                hits.append(self.ws.pos[2])
+                self.ws.pos = self.ws.pos.copy()
+                self.ws.pos[2] += .006
+
+        self.ws.fault = early_contact
+        result = await self.run_job(REQUEST, 'error')
+        self.assertEqual(len(hits), 1)
+        self.assertAlmostEqual(hits[0], -.449)
+        self.assertTrue(result['motion_blocked'] and result['recovery_required'])
+        self.assertTrue(self.a.press_button.blocked)
+        self.assertIsNotNone(self.a.press_button.active)
 
     async def test_no_xy_compliance(self):
         await self.run_job(OBSERVE)

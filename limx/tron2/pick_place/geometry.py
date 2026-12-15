@@ -347,7 +347,7 @@ def _targets(action, args, obs, cfg, tcp, quat):
             if ray[2] <= 0:
                 raise ValueError('Destination behind camera')
             width, height = _size(rgb)
-            k = rgb['K']
+            k = _intrinsics(rgb)
             a, b = _distort(ray[0] / ray[2], ray[1] / ray[2], rgb['D'])
             u, v = round(a * k[0] + k[2]), round(b * k[4] + k[5])
             if not (0 <= u < width and 0 <= v < height):
@@ -397,9 +397,11 @@ def plan_press(args, observation, cfg) -> list:
     tcp, quat, steps, move = _path(observation, cfg)
     camera, origin = _camera_pose(cfg, tcp, quat)
     button = _image_point(args, '', observation, cfg['rgb_intrinsics'], camera, origin)
-    # Allow only floating-point subtraction noise at the 3 mm and 200 mm boundaries.
+    # Allow only floating-point subtraction noise at the height and fingertip clearance limits.
     if not .003 - 1e-12 <= button[2] - cfg['table_z_m'] <= .20 + 1e-12:
         raise ValueError('Button height outside the calibrated range')
+    if button[2] - depth_mm / 1000 < cfg['table_z_m'] + .001 - 1e-12:
+        raise ValueError('Press depth reaches calibrated table surface')
     contact = button + [0, 0, cfg.get('press_offset_m', cfg['grasp_offset_m'])]
     approach = contact + [0, 0, clearance]
     pre_contact = contact + [0, 0, .008]
