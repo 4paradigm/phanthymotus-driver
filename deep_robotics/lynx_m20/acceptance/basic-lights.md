@@ -1,14 +1,10 @@
 # M20 Pro Front and rear lights
 
-This draft defines acceptance for one basic card. Implementation, deployment, and device validation are pending.
+The existing device action checks that both inputs are JSON booleans before sending the existing native command. Its reply preserves the raw acknowledgement and explicitly leaves physical confirmation false. Physical lamp readback remains pending a verified source.
 
-## Current driver behavior
+## Remaining device validation
 
-[main device.py](https://github.com/4paradigm/phanthymotus-driver/blob/e020ad992e84555aa9fa77913ba07fb434c0c265/deep_robotics/lynx_m20/device.py#L501-L529) already sends separate front and rear light values through `device.lights`. The native device status query is available in [main device.py](https://github.com/4paradigm/phanthymotus-driver/blob/e020ad992e84555aa9fa77913ba07fb434c0c265/deep_robotics/lynx_m20/device.py#L330-L367). Related implementations are in [#724](https://github.com/4paradigm/phanthymotus-driver/pull/724), [#785](https://github.com/4paradigm/phanthymotus-driver/pull/785).
-
-## Scope
-
-Verify independent front and rear lighting using the existing command and any confirmed native feedback. Preserve the current control entry point and avoid a second writer for the same resource. Record whether each light is confirmed, pending, or unknown.
+Verify the physical states of both lamps. This draft has no verified readback source yet.
 
 ## Acceptance checks
 

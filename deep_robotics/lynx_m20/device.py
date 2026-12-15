@@ -503,7 +503,7 @@ class M20DevicePlugin:
     def get_tool(self):
         return tool("device", "actuator", "山猫 M20 灯光、使用模式和休眠管理", action_schema(
             {
-                "lights": (["front", "rear"], "独立设置前后照明灯"),
+                "lights": (["front", "rear"], "独立设置前后照明灯，命令回执不代表光源状态"),
                 "mode": (["mode"], "切换常规、导航或辅助模式"),
                 "sleep": ([], "进入休眠；仅趴下且处于常规/辅助模式时允许"),
                 "wake": ([], "退出休眠"),
@@ -519,7 +519,14 @@ class M20DevicePlugin:
     def start(self): pass
     def stop(self): pass
     def dispatch(self, action, args):
-        if action == "lights": return self.nodes.native.request(1101, 2, {"Front": int(args["front"]), "Back": int(args["rear"])})
+        if action == "lights":
+            front, rear = args.get("front"), args.get("rear")
+            if type(front) is not bool or type(rear) is not bool:
+                return {"state": "error", "error": "front and rear must both be booleans"}
+            reply = self.nodes.native.request(1101, 2, {"Front": int(front), "Back": int(rear)})
+            result = dict(reply) if isinstance(reply, dict) else {"state": "invalid_reply"}
+            result["physical_state_confirmed"] = False
+            return result
         if action == "mode": return self.nodes.native.request(1101, 5, {"Mode": {"normal": 0, "navigation": 1, "assist": 2}[args["mode"]]})
         if action == "sleep": return self.nodes.native.request(1101, 6, {"Sleep": True})
         if action == "wake": return self.nodes.native.request(1101, 6, {"Sleep": False})
