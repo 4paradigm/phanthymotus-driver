@@ -1,0 +1,457 @@
+"""Single-arm Motus TCP stream backed by the installed iNex ServoL SDK."""
+
+import asyncio
+import json
+import math
+import os
+import threading
+import time
+
+from common.control import ControlSink, rotation
+from common.vendor_runtime import action_schema, tool
+
+from .feedback import validate_url
+from .inex_sdk_rpc import SERVO_PERIOD_S
+from .joint_controller import (
+    ESTOP, JOINT, LEASE_HEARTBEAT_S, PARTS, PLAN, SYSTEM, InexSession,
+    missing_motion_artifacts,
+)
+from .joint_move import STATIONARY_SPEED_DEG_S, finite
+
+
+CARTESIAN = "cartesian/state"
+SERVO_L_MODE = 5
+FEEDBACK_TIMEOUT_S = 0.25
+COMMAND_TIMEOUT_MS = 250
+POSE_NAMES = ("x", "y", "z", "qx", "qy", "qz", "qw")
+# Bound the first deployment to a small neighbourhood of its measured start.
+MAX_TRAVEL_M = 0.05
+MAX_ROTATION_RAD = math.radians(15)
+MAX_TIP_SPEED_M_S = 0.02
+MAX_TIP_SPEED_RAD_S = 0.15
+
+
+def descriptor(side):
+    hz = 1 / SERVO_PERIOD_S
+    linear_step = MAX_TIP_SPEED_M_S * SERVO_PERIOD_S / math.sqrt(3)
+    angular_step = MAX_TIP_SPEED_RAD_S * SERVO_PERIOD_S
+    return {
+        "control_interface": "motus.control/1", "mode": "eef_pose", "dof": 7,
+        "joint_names": [f"{side}_tcp_{axis}" for axis in POSE_NAMES],
+        "frame": "world", "end_effector": {side: f"{side}_tcp"},
+        "units": {"length": "m", "rotation": "quat_xyzw", "time": "s"},
+        "limits": {
+            "lower": [-2.0] * 3 + [-1.0] * 4,
+            "upper": [2.0] * 3 + [1.0] * 4,
+            "max_delta_per_step": [linear_step] * 3 + [angular_step] * 4,
+        },
+        "groups": [{"name": f"arm_{side}", "offset": 0, "count": 7,
+                    "resource": "arm", "mode": "eef_pose", "unit": "m+quat"}],
+        "rate": {"max_hz": hz, "expected_hz": hz, "watchdog_ms": COMMAND_TIMEOUT_MS,
+                 "max_obs_age_ms": 500, "max_command_ttl_ms": COMMAND_TIMEOUT_MS},
+        "force_torque": None,
+    }
+
+
+def read_pose(data, group):
+    arm = data.get(group)
+    if not isinstance(arm, dict):
+        raise RuntimeError("missing iNex TCP feedback for selected arm")
+    pose = tuple(arm.get(axis) for axis in POSE_NAMES)
+    if not all(map(finite, pose)) or not rotation.is_unit(pose[3:]):
+        raise RuntimeError("invalid iNex TCP feedback")
+    return tuple(v / 1000 for v in pose[:3]) + rotation.normalize(pose[3:])
+
+
+class ServoSession(InexSession):
+    topics = (*InexSession.topics, CARTESIAN)
+    lease_name = "Motus Helios Servo EEF"
+
+    def __init__(self, side):
+        super().__init__(side)
+        self.side = side
+
+    async def read(self):
+        async with self.lock:
+            try:
+                # Drain a burst without starving heartbeat or the command loop.
+                deadline = time.monotonic() + SERVO_PERIOD_S / 2
+                for _ in range(32):
+                    await self.receive(deadline)
+            except (asyncio.TimeoutError, TimeoutError):
+                pass
+        if any(topic not in self.messages for topic in self.topics):
+            return None
+        if any(time.monotonic() - self.messages[topic][0] > FEEDBACK_TIMEOUT_S for topic in self.topics):
+            raise RuntimeError("iNex ServoL feedback is stale")
+        system = self.messages[SYSTEM][1]
+        if system.get(f"cart_ref_frame_{self.side}") != 0:
+            raise RuntimeError("select the whole-body base Cartesian frame in iNex")
+        return read_pose(self.messages[CARTESIAN][1], self.group)
+
+    def check(self, *, streaming):
+        system, plan, estop = (self.messages[topic][1] for topic in (SYSTEM, PLAN, ESTOP))
+        powered = system.get("powered_mask")
+        if (estop.get("estop_active") != 0 or type(powered) is not int
+                or not powered & (1 << (self.part - 1))
+                or system.get("state") not in ((1, 2) if streaming else (1,))):
+            raise RuntimeError("iNex e-stop, power or readiness prevents ServoL")
+        if system.get(f"cart_ref_frame_{self.side}") != 0:
+            raise RuntimeError("select the whole-body base Cartesian frame in iNex")
+        if system.get("robot_mode") not in (self.part - 1, 2, 3):
+            raise RuntimeError("selected arm is outside the active iNex robot mode")
+        for group in ("body", "head", "left_arm", "right_arm"):
+            state = plan.get(group, {})
+            if group == self.group and streaming:
+                if (state.get("plan_mode") != SERVO_L_MODE or state.get("last_fault") != 0
+                        or state.get("planner_state") not in (0, 1, 3)):
+                    raise RuntimeError("iNex ServoL planner is inactive, braking or faulted")
+            elif state.get("planner_state") not in (0, 3):
+                raise RuntimeError("another iNex motion is active")
+        if not streaming and (system.get("profile") != 1 or plan.get("global_active") != 0
+                              or plan[self.group].get("plan_mode") == SERVO_L_MODE):
+            raise RuntimeError("select idle joint-position mode in iNex before starting ServoL")
+
+    async def enter(self):
+        async with self.lock:
+            await self.ready_feedback()
+            self.check(streaming=False)
+            await self.renew_lease()
+            await self.rpc("robot/set_motion_profile", {"part": self.part, "profile": 3})
+            await self.exchange_native("servo_l_mode", ())
+            await self.sample()
+            self.check(streaming=True)
+
+    async def send(self, pose, deadline, cancelled):
+        self.require_lease()
+        lease_deadline = self.lease_renewed_at + LEASE_HEARTBEAT_S + FEEDBACK_TIMEOUT_S
+        deadline = min(lease_deadline, deadline, time.monotonic() + 2 * SERVO_PERIOD_S)
+        if cancelled.is_set():
+            return False
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("ServoL target or control lease expired")
+        await asyncio.wait_for(self.exchange_native("servo_l_target", (pose, deadline)), remaining)
+        return True
+
+    async def stop_stream(self):
+        # Use the HMI connection so a stalled SDK worker cannot block the stop.
+        async with self.lock:
+            await self.renew_lease()
+            await self.rpc("robot/halt", {"part": self.part, "brake_level": 0})
+            deadline = time.monotonic() + 4
+            stable = 0
+            while stable < 3:
+                sample = await self.sample(deadline=deadline)
+                stable = (stable + 1 if sample.state in ("idle", "fault")
+                          and max(map(abs, sample.velocities_deg_s)) <= STATIONARY_SPEED_DEG_S else 0)
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("ServoL halt did not reach standstill")
+                if time.monotonic() - self.lease_renewed_at >= LEASE_HEARTBEAT_S:
+                    await self.renew_lease()
+            await self.rpc("robot/set_motion_profile", {"part": self.part, "profile": 1})
+            await self.sample()
+            if self.messages[PLAN][1].get(self.group, {}).get("plan_mode") != 0:
+                raise RuntimeError("iNex did not confirm exit from ServoL")
+
+
+class HeliosServoEef:
+    PREFIX = "servo_eef"
+
+    def __init__(self, config, namespace, ros2, motion_gate, *, session_factory=ServoSession):
+        self.url = validate_url(os.environ.get("HELIOS_STATE_URL", config["state_url"]))
+        self.enabled = os.environ.get("HELIOS_SERVO_EEF_ENABLED", "0") == "1"
+        self.ros2 = ros2
+        self.topic = f"/{namespace}/servo_eef/state"
+        self.motion_gate = motion_gate
+        self.session_factory = session_factory
+        self.side = "left"
+        self.node = self.publisher = self.thread = None
+        self.input_topic = None
+        self.lifecycle = threading.Lock()
+        self.lock = threading.Lock()
+        self.cancelled = threading.Event()
+        self.pending = None
+        self.result = {"state": "idle"}
+
+    def start(self):
+        pass  # The canvas supplies the input topic.
+
+    def get_tool(self):
+        schema = action_schema({
+            "start": ([], "Connect to the upstream TCP stream"),
+            "stop": ([], "Stop following and disconnect the input"),
+            "info": ([], "Read selected arm, actual TCP and stream status"),
+            "pause": ([], "Stop following and confirm the arm has stopped"),
+            "resume": ([], "Accept new TCP commands after a pause"),
+        }, {"side": {"type": "string", "enum": list(PARTS)},
+            "input_topic": {"type": "string"}})
+        for action in ("start", "stop", "info"):
+            schema["x-action-params"].pop(action)
+        schema.update({
+            "x-resource": "arm", "x-is-dangerous": True,
+            "x-hooks": {"on_interrupt_motion": {"action": "pause"},
+                        "on_interrupt_all": {"action": "pause"}},
+        })
+        definition = tool(self.PREFIX, "actuator", "Track absolute TCP targets for one Helios arm.",
+                          schema, topic_in=[{"format": "control/eef", "desc": "Motus TCP targets"}],
+                          topic_out=[{"topic": self.topic, "format": "state/joint", "desc": "Actual joints and TCP"}])
+        definition["configSchema"] = {"type": "object", "properties": {
+            "side": {"type": "string", "enum": list(PARTS), "default": "left", "title": "Arm"}}}
+        return definition
+
+    def info(self):
+        with self.lock:
+            return {**self.result, "enabled": self.enabled, "side": self.side,
+                    "input_topic": self.input_topic, "topic_out": self.get_tool()["topic_out"],
+                    "control_interface": descriptor(self.side)}
+
+    def _report(self, **fields):
+        with self.lock:
+            self.result.update(fields)
+
+    def _take(self):
+        with self.lock:
+            packet, self.pending = self.pending, None
+        return packet
+
+    def _receive(self, message):
+        if len(message.data) > 8192:
+            return
+        try:
+            packet = json.loads(message.data)
+        except (ValueError, RecursionError):
+            return
+        if isinstance(packet, dict):
+            with self.lock:
+                if not self.cancelled.is_set():
+                    self.pending = packet
+
+    def _launch(self):
+        self._take()
+        self.cancelled.clear()
+        with self.lock:
+            self.result = {"state": "waiting", "stop_confirmed": None}
+        thread = threading.Thread(target=self._work, daemon=True, name=self.PREFIX)
+        try:
+            thread.start()
+        except RuntimeError:
+            self.cancelled.set()
+            self._report(state="error", reason="could not start the ServoL session thread")
+            raise
+        self.thread = thread
+
+    def _connect(self, topic):
+        from rclpy.node import Node
+        from rclpy.qos import qos_profile_sensor_data
+        from std_msgs.msg import String
+
+        node = Node("helios_servo_eef", context=self.ros2.ctx_core)
+        try:
+            node.create_subscription(String, topic, self._receive, qos_profile_sensor_data)
+            self.publisher = node.create_publisher(String, self.topic, 10)
+            self.ros2.executor_core.add_node(node)
+        except BaseException:
+            node.destroy_node()
+            raise
+        self.node = node
+        self.input_topic = topic
+
+    def _pause(self):
+        self.cancelled.set()
+        if self.thread is not None:
+            self.thread.join(timeout=12)
+            if self.thread.is_alive():
+                return {"state": "error", "reason": "ServoL stop is still unconfirmed", "stop_confirmed": False}
+            self.thread = None
+        result = self.info()
+        return result if result["state"] in ("error", "idle", "paused") else {**result, "state": "paused"}
+
+    def _stop(self):
+        result = self._pause()
+        if self.thread is None and self.node is not None:
+            self.ros2.executor_core.remove_node(self.node)
+            self.node.destroy_node()
+            self.node = self.publisher = self.input_topic = None
+        if self.thread is not None:
+            return result
+        self._report(state="idle")
+        return {"state": "idle", "stop_confirmed": result.get("stop_confirmed"),
+                "reason": result.get("reason")}
+
+    def stop(self):
+        with self.lifecycle:
+            return self._stop()
+
+    def dispatch(self, action, args):
+        if action in ("info", self.PREFIX):
+            return self.info()
+        with self.lifecycle:
+            if action == "stop":
+                return self._stop()
+            if action == "pause":
+                return self._pause()
+            if action == "config":
+                side = args.get("side", self.side)
+                if side not in PARTS or self.node is not None:
+                    raise ValueError("select left or right while servo_eef is stopped")
+                self.side = side
+                return {"state": "configured", "side": side}
+            if action == "resume":
+                if self.node is None:
+                    raise RuntimeError("connect an upstream TCP topic and start servo_eef first")
+                if self.thread is None or not self.thread.is_alive():
+                    self._launch()
+                return self.info()
+            if action != "start":
+                return None
+            if not self.enabled:
+                return {"state": "unavailable", "reason": "HELIOS_SERVO_EEF_ENABLED is off"}
+            missing = missing_motion_artifacts()
+            if missing:
+                return {"state": "unavailable", "reason": ", ".join(missing)}
+            topic = args.get("input_topic")
+            side = args.get("side", self.side)
+            if not isinstance(topic, str) or not topic.startswith("/") or topic == self.topic:
+                raise ValueError("servo_eef needs one upstream control/eef topic")
+            if side not in PARTS:
+                raise ValueError("select left or right")
+            if self.node is not None:
+                if (side, topic) != (self.side, self.input_topic):
+                    raise RuntimeError("stop servo_eef before changing its arm or input")
+            else:
+                self.side = side
+                self._connect(topic)
+                try:
+                    self._launch()
+                except BaseException:
+                    self.thread = None
+                    self._stop()
+                    raise
+            info = self.info()
+            return {**info, "state": "ready", "stream_state": info["state"]}
+
+    def _publish(self, session, pose):
+        from std_msgs.msg import String
+
+        joint = session.messages[JOINT][1].get("pos", {}).get(session.group)
+        if not isinstance(joint, list) or len(joint) != 7 or not all(map(finite, joint)):
+            raise RuntimeError("invalid ServoL joint feedback")
+        # Preserve the receive timestamp even when a frame is published twice.
+        received = min(session.messages[t][0] for t in (JOINT, CARTESIAN))
+        stamp_ms = int((time.time() - (time.monotonic() - received)) * 1000)
+        self.publisher.publish(String(data=json.dumps({
+            "schema": "motus.control/1", "kind": "joint_state", "dof": 7,
+            "joint_names": [f"{self.side}_joint_{i}" for i in range(1, 8)],
+            "values": joint, "eef": pose, "stamp_ms": stamp_ms, "frame": "world",
+        }, allow_nan=False)))
+        return stamp_ms
+
+    def _work(self):
+        try:
+            asyncio.run(self._run())
+        except Exception as exc:
+            self._report(state="error", reason=str(exc) or type(exc).__name__)
+
+    async def _run(self):
+        session = self.session_factory(self.side)
+        acquired = entered = False
+        anchor = None
+        next_send = next_feedback = 0.0
+        deadline = math.inf
+        last_pose = None
+        reason = "paused"
+        sink = None
+
+        def new_sink(pose):
+            candidate = ControlSink(descriptor(self.side), lambda *_: None,
+                                    min_stamp_ms=int(time.time() * 1000),
+                                    future_tolerance_ms=20, require_live_lease=True)
+            candidate.rebase(pose)
+            return candidate
+
+        try:
+            await session.connect_feedback(self.url)
+            feedback_deadline = time.monotonic() + 2
+            while not self.cancelled.is_set():
+                pose = await session.read()
+                now = time.monotonic()
+                if pose is None:
+                    if now > feedback_deadline:
+                        raise TimeoutError("iNex TCP feedback did not become ready")
+                    continue
+                if now >= next_feedback:
+                    stamp = self._publish(session, pose)
+                    self._report(actual_tcp=pose, actual_tcp_stamp_ms=stamp)
+                    next_feedback = now + 0.1
+                if entered:
+                    session.check(streaming=True)
+                    if (math.dist(anchor[:3], pose[:3]) > MAX_TRAVEL_M
+                            or rotation.angle_between(anchor[3:], pose[3:]) > MAX_ROTATION_RAD):
+                        raise RuntimeError("actual TCP exceeded the ServoL session envelope")
+                    if (last_pose is not None and
+                            (math.dist(last_pose[:3], pose[:3]) > 0.02
+                             or rotation.angle_between(last_pose[3:], pose[3:]) > math.radians(10))):
+                        raise RuntimeError("actual TCP is no longer tracking the ServoL target")
+                    if now >= deadline:
+                        reason = "TCP command stream expired"
+                        break
+                if sink is None:
+                    sink = new_sink(pose)
+                if now < next_send:
+                    continue
+                packet = self._take()
+                if packet is None:
+                    continue
+                if packet.get("frame", "world") != "world" or packet.get("gripper") is not None:
+                    self._report(command_rejection="expected world-frame arm-only TCP pose")
+                    continue
+                outcome = sink.submit(packet)
+                if not outcome.applied:
+                    self._report(command_rejection=outcome.reason)
+                    continue
+                target = packet["values"]
+                origin = anchor if entered else pose
+                if (math.dist(origin[:3], target[:3]) > MAX_TRAVEL_M
+                        or rotation.angle_between(origin[3:], target[3:]) > MAX_ROTATION_RAD):
+                    raise RuntimeError("requested TCP exceeds the ServoL session envelope")
+                if not entered:
+                    session.check(streaming=False)
+                    if not self.motion_gate.acquire(blocking=False):
+                        raise RuntimeError("a Helios teaching or ServoL session already owns the arm")
+                    acquired = True
+                    await session.acquire_lease()
+                    await session.open_native(self.url, self.side)
+                    if self.cancelled.is_set():
+                        break
+                    entered = True  # A lost reply can still mean the mode was changed.
+                    await session.enter()
+                    pose = await session.read()
+                    if pose is None:
+                        raise RuntimeError("no TCP feedback after entering ServoL")
+                    anchor = pose
+                    sink = new_sink(pose)
+                    self._take()
+                    deadline = time.monotonic() + COMMAND_TIMEOUT_MS / 1000
+                    continue
+                deadline = outcome.expires_at_ms / 1000
+                if await session.send(outcome.values, deadline, self.cancelled):
+                    last_pose = outcome.values
+                    self._report(state="running", command_rejection=None)
+                    next_send = time.monotonic() + SERVO_PERIOD_S
+        finally:
+            try:
+                if entered:
+                    try:
+                        await session.stop_stream()
+                    except Exception as exc:
+                        self._report(stop_confirmed=False)
+                        raise RuntimeError(f"ServoL stop unconfirmed, check iNex HMI: {exc}") from exc
+                    self._report(stop_confirmed=True)
+            finally:
+                try:
+                    await session.close()
+                finally:
+                    if acquired:
+                        self.motion_gate.release()
+        self._report(state="paused", reason=reason)

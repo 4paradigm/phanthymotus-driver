@@ -66,6 +66,9 @@ def missing_motion_artifacts():
 
 
 class InexSession:
+    topics = TOPICS
+    lease_name = "Motus Helios Joint Move"
+
     def __init__(self, side):
         self.part = PARTS[side]
         self.group = side + "_arm"
@@ -138,28 +141,38 @@ class InexSession:
             raise RuntimeError("cannot verify iNex control lease")
 
     async def _native_command(self, action, args, *, phase=None, cancel=None):
-        request = json.dumps([action, args], allow_nan=False).encode() + b"\n"
         await self.renew_lease()
         if cancel is not None and cancel.is_set():
             raise RuntimeError("motion interrupted")
         if phase is not None:
             # A failed write or a missing acknowledgement can leave a queue.
             self.phase = phase
-        self.native_writer.write(request)
-        await asyncio.wait_for(self.native_writer.drain(), 1)
-        result = (await self._native_reply())["result"]
+        result = await self.exchange_native(action, args)
         if action in ("start", "resume"):
             # The SDK reply can arrive with pre-start feedback still buffered
             # on the WebSocket. Consume earlier frames before sampling again.
             await self._confirm_lease()
         return result
 
+    async def exchange_native(self, action, args):
+        self.require_lease()
+        request = json.dumps([action, args], allow_nan=False).encode() + b"\n"
+        self.native_writer.write(request)
+        await asyncio.wait_for(self.native_writer.drain(), 1)
+        return (await self._native_reply())["result"]
+
     async def open(self, url):
+        await self.connect_feedback(url)
+        await self.acquire_lease()
+
+    async def connect_feedback(self, url):
         self.client = aiohttp.ClientSession()
         self.socket = await asyncio.wait_for(self.client.ws_connect(url, max_msg_size=256 * 1024), 3)
-        await self.socket.send_json({"jsonrpc": "2.0", "method": "subscribe", "params": list(TOPICS)})
+        await self.socket.send_json({"jsonrpc": "2.0", "method": "subscribe", "params": list(self.topics)})
+
+    async def acquire_lease(self):
         await self.ready_feedback(lease=False)
-        reply = await self.rpc("session/acquire", {"name": "Motus Helios Joint Move", "force": False}, lease=False)
+        reply = await self.rpc("session/acquire", {"name": self.lease_name, "force": False}, lease=False)
         if reply.get("mine") is not True:
             raise RuntimeError("iNex control is already owned")
         self.owned = True
@@ -219,7 +232,7 @@ class InexSession:
         if method == "session/control" and isinstance(data, dict) and data.get("mine") is False and self.owned:
             self.owned = False
             raise RuntimeError("iNex control lease was lost")
-        if method in TOPICS:
+        if method in self.topics:
             if not isinstance(data, dict):
                 raise RuntimeError(f"invalid iNex {method} feedback")
             self.messages[method] = (time.monotonic(), data)

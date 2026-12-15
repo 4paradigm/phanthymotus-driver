@@ -13,6 +13,7 @@ from types import SimpleNamespace
 from common.vendor_runtime import DriverBundle, load_config, make_handler, resolve_namespace, start_registration
 from .arm_teach import ArmTeach
 from .trajectory_teach import TrajectoryTeach
+from .servo_eef import HeliosServoEef
 from .device import HeliosJoints
 from .battery import HeliosBattery
 from .camera import HeliosCamera
@@ -51,6 +52,7 @@ def main():
                HeliosRelativeMove(config),
                HeliosJointMove(config, controller=arm_control),
                ArmTeach(config, motion_gate=motion_gate), TrajectoryTeach(config, motion_gate=motion_gate),
+               HeliosServoEef(config, namespace, ros2, motion_gate),
                HeliosMic(config, namespace, ros2),
                HeliosSpeaker(config, ros2)]
     bundle = DriverBundle(plugins)

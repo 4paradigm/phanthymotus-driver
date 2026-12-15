@@ -3,6 +3,10 @@
 from dataclasses import dataclass
 import math
 import struct
+import time
+
+
+SERVO_PERIOD_S = 0.02
 
 
 class InexRpcError(RuntimeError):
@@ -67,6 +71,7 @@ class InexSdkRpc:
 
     def __init__(self, client, wire):
         self._client = client
+        self._wire = wire
         self._motion_reply = struct.Struct(wire.FMT_MOTION_REP)
         self._load_reply = struct.Struct(wire.FMT_WP_LOAD_REP)
         self._part = struct.Struct(wire.FMT_PART)
@@ -78,6 +83,30 @@ class InexSdkRpc:
         if side not in ("left", "right"):
             raise ValueError("side must be left or right")
         return 1 if side == "left" else 2
+
+    def set_servo_l(self, side, *, timeout_ms=1000):
+        wire = self._wire
+        request = struct.pack(wire.FMT_ROBOT_SET_MODE, self._arm_part(side), wire.PLAN_MODE_SERVO_L, 0)
+        status, reject, error = self._call("robot/set_mode", request,
+                                          struct.Struct(wire.FMT_ROBOT_SET_MODE_REP), timeout_ms)
+        if status or reject or error:
+            raise InexRpcError(f"robot/set_mode: ServoL rejected ({status}/{reject}/{error})")
+
+    def publish_servo_l(self, side, sequence, pose, deadline):
+        """Publish one whole-body-base TCP target. The platform quaternion is xyzw."""
+        if (not isinstance(pose, (list, tuple)) or len(pose) != 7
+                or any(type(v) not in (int, float) or not math.isfinite(v) for v in pose)
+                or not math.isclose(math.hypot(*pose[3:]), 1, abs_tol=0.001)):
+            raise InexRpcError("invalid ServoL TCP pose")
+        wire = self._wire
+        x, y, z, qx, qy, qz, qw = pose
+        request = struct.pack(wire.FMT_SERVO_CMD, sequence, self._arm_part(side),
+                              wire.PLAN_SERVO_CMD_L, 0, *([0.0] * 19),
+                              x, y, z, qw, qx, qy, qz, SERVO_PERIOD_S, 0.0, 0.0)
+        if not math.isfinite(deadline) or time.monotonic() >= deadline:
+            raise InexRpcError("ServoL target expired before publishing")
+        if self._client.publish("plan/servo_cmd", request) != 0:
+            raise InexRpcError("iNex ServoL publication failed")
 
     def start_waypoints(self, side, *, timeout_ms=5000):
         return self.motion("robot/start_joint_waypoint_path", self._start.pack(self._arm_part(side), 0),

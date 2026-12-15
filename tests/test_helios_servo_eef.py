@@ -1,0 +1,133 @@
+import asyncio
+import json
+import math
+import struct
+import threading
+import time
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+
+from rokae.helios.inex_sdk_worker import serve
+from rokae.helios.servo_eef import HeliosServoEef, read_pose
+
+
+WIRE = SimpleNamespace(FMT_MOTION_REP="<IIIII", FMT_WP_LOAD_REP="<II", FMT_PART="<I",
+                       FMT_HALT="<II", FMT_START_WP="<II", FMT_ROBOT_SET_MODE="<IIQ",
+                       FMT_ROBOT_SET_MODE_REP="<IIi", PLAN_MODE_SERVO_L=5,
+                       FMT_SERVO_CMD="<QIII4x6d6d7d7d3d", PLAN_SERVO_CMD_L=1)
+POSE = (0.25, 0.2, 0.4, 0.0, 0.0, 0.6, 0.8)
+
+
+def test_servol_wire_has_selected_arm_and_vendor_quaternion_order():
+    client = Mock()
+    client.connect.return_value = client.publish.return_value = 0
+    client.call_rpc.return_value = (0, struct.pack(WIRE.FMT_ROBOT_SET_MODE_REP, 0, 0, 0))
+    future = time.monotonic() + 2
+    requests = [json.dumps(command) for command in (
+        ("servo_l_target", (POSE, future)),
+        ("servo_l_mode", ()),
+        ("servo_l_target", (POSE, future)),
+        ("servo_l_target", (POSE, time.monotonic() - 1)),
+    )]
+    replies = []
+    serve(client, WIRE, "right", requests, replies.append)
+    client.call_rpc.assert_called_once_with("robot/set_mode", struct.pack("<IIQ", 2, 5, 0), 1000)
+    client.publish.assert_called_once()
+    topic, data = client.publish.call_args.args
+    values = struct.unpack(WIRE.FMT_SERVO_CMD, data)
+    assert topic == "plan/servo_cmd"
+    assert values[:4] == (1, 2, 1, 0)
+    assert values[4:23] == (0.0,) * 19
+    assert values[23:] == (*POSE[:3], 0.8, 0.0, 0.0, 0.6, 0.02, 0.0, 0.0)
+    assert "unsupported" in replies[1]["error"]
+    assert "expired" in replies[-1]["error"]
+
+
+def test_hmi_tcp_is_converted_from_millimetres_to_motus_pose():
+    assert read_pose({"left_arm": dict(x=250, y=200, z=400, qw=0.8, qx=0, qy=0, qz=0.6)},
+                     "left_arm") == pytest.approx(POSE)
+    with pytest.raises(RuntimeError, match="missing"):
+        read_pose({}, "right_arm")
+
+
+@pytest.mark.parametrize("finish", ["watchdog", "pause", "feedback_lost", "halt_failed"])
+def test_servo_flow_stops_before_releasing_control(monkeypatch, finish):
+    events = []
+    lock = threading.Lock()
+    sent = False
+    seq = 0
+
+    class Session:
+        def __init__(self, side):
+            assert side == "right"
+
+        async def connect_feedback(self, url):
+            events.append("connect")
+
+        async def read(self):
+            nonlocal seq
+            await asyncio.sleep(0.002)
+            if sent:
+                if finish == "feedback_lost":
+                    raise RuntimeError("feedback lost")
+                return POSE
+            seq += 1
+            with card.lock:
+                card.pending = {"schema": "motus.control/1", "mode": "eef_pose", "dof": 7,
+                                "source": "policy", "seq": seq, "stamp_ms": int(time.time() * 1000),
+                                "ttl_ms": 100, "values": [POSE[0] + 0.001, *POSE[1:]]}
+            return POSE
+
+        def check(self, *, streaming):
+            pass
+
+        async def acquire_lease(self):
+            assert lock.locked()
+            events.append("acquire")
+
+        async def open_native(self, url, side):
+            events.append("native")
+
+        async def enter(self):
+            events.append("enter")
+
+        async def send(self, pose, deadline, cancellation):
+            nonlocal sent
+            assert deadline > time.monotonic()
+            assert pose[0] - POSE[0] <= 0.02 * 0.02 / math.sqrt(3) + 1e-12
+            sent = True
+            events.append("send")
+            if finish == "pause":
+                card.cancelled.set()
+            return True
+
+        async def stop_stream(self):
+            assert lock.locked()
+            events.append("halt")
+            if finish == "halt_failed":
+                raise RuntimeError("halt failed")
+
+        async def close(self):
+            events.append("close")
+
+    card = HeliosServoEef({"state_url": "ws://localhost:8888/ws"}, "helios", None, lock,
+                          session_factory=Session)
+    card.side = "right"
+    monkeypatch.setattr(card, "_publish", Mock())
+    asyncio.run(asyncio.wait_for(asyncio.to_thread(card._work), 2))
+    assert events == ["connect", "acquire", "native", "enter", "send", "halt", "close"]
+    assert not lock.locked()
+    assert card.info()["stop_confirmed"] is (finish != "halt_failed")
+    assert card.info()["state"] == ("error" if finish in ("feedback_lost", "halt_failed") else "paused")
+
+
+def test_start_disabled_never_opens_the_command_channel(monkeypatch):
+    monkeypatch.delenv("HELIOS_SERVO_EEF_ENABLED", raising=False)
+    card = HeliosServoEef({"state_url": "ws://localhost:8888/ws"}, "helios", None, threading.Lock())
+    assert card.dispatch("start", {"input_topic": "/policy/eef"})["state"] == "unavailable"
+    assert card.dispatch("stop", {})["state"] == "idle"
+    assert card.get_tool()["topic_in"][0]["format"] == "control/eef"
+    interface = card.dispatch("info", {})["control_interface"]
+    assert (interface["mode"], interface["dof"], interface["frame"]) == ("eef_pose", 7, "world")
