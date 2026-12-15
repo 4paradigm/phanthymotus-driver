@@ -31,16 +31,16 @@ class M20CameraPlugin:
     STARTUP_SECONDS = 10.0
     MISSING_REFERENCE = b"Could not find ref with POC"
 
-    def __init__(self, core_node, namespace: str, name: str, url: str, *, native):
+    def __init__(self, nodes, namespace: str, name: str, url: str):
         from sensor_msgs.msg import CompressedImage
 
-        self.core = core_node
-        self.native = native
+        self.clock = nodes.robot.get_clock()
+        self.native = nodes.native
         self.name = name
         self.url = url
         topic = f"/{namespace}/lynx_m20/{name}"
         self.topic_out = [{"topic": topic, "format": "image/jpeg"}]
-        self.publisher = core_node.create_publisher(CompressedImage, topic, 2)
+        self.publisher = nodes.core.create_publisher(CompressedImage, topic, 2)
         self._lifecycle = threading.Lock()
         self._lock = threading.Lock()
         self._stop = threading.Event()
@@ -208,7 +208,7 @@ class M20CameraPlugin:
         from sensor_msgs.msg import CompressedImage
 
         message = CompressedImage()
-        message.header.stamp = self.core.get_clock().now().to_msg()
+        message.header.stamp = self.clock.now().to_msg()
         message.format = "jpeg"
         message.data = array("B", frame)
         with self._lock:

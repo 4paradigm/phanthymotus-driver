@@ -1,4 +1,4 @@
-"""Shared DriverBundle accepts ordered plugin collections and mappings."""
+"""Shared vendor bundle and driver lifecycle contracts."""
 
 from __future__ import annotations
 
@@ -8,11 +8,14 @@ import sys
 import unittest
 from collections import OrderedDict
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, call, patch, sentinel
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from common import vendor_runtime  # noqa: E402
 from common.vendor_runtime import DriverBundle  # noqa: E402
 
 
@@ -26,6 +29,79 @@ class DriverBundleCollectionTests(unittest.TestCase):
         plugin = object()
         bundle = DriverBundle([plugin])
         self.assertEqual(bundle.plugins, [plugin])
+
+
+class DriverLifecycleTests(unittest.TestCase):
+    def test_bind_before_registration_and_stop_once(self):
+        events, handlers = Mock(), {}
+        server = events.bind.return_value
+
+        def serve():
+            for signum in (vendor_runtime.signal.SIGTERM, vendor_runtime.signal.SIGINT):
+                handlers[signum](signum, None)
+
+        server.serve_forever.side_effect = serve
+        with (patch.multiple(vendor_runtime, load_config=lambda _: {"mcp_port": 9000},
+                             configure_cyclonedds=Mock(), DualDomainROS2=events.ros,
+                             ThreadingHTTPServer=events.bind, start_registration=events.register),
+              patch.object(vendor_runtime.signal, "signal", handlers.__setitem__),
+              patch("threading.Thread", side_effect=lambda target, daemon: SimpleNamespace(start=target)),
+              patch("common.logsafe.install")):
+            vendor_runtime.run_driver(__file__, "driver", "server", lambda *_: [events.plugin])
+        self.assertEqual([c[0] for c in events.mock_calls], [
+            "ros", "ros().start_spin", "plugin.start", "bind", "register", "bind().serve_forever",
+            "plugin.stop", "bind().shutdown", "ros().shutdown",
+        ])
+
+    def test_isolated_driver_skips_core_executor_and_cleans_up_on_server_error(self):
+        events = Mock()
+        config = {"mcp_port": 9000, "ros": {"core_domain_id": None}}
+        events.server.return_value.serve_forever.side_effect = OSError
+        with (patch.multiple(vendor_runtime, load_config=Mock(side_effect=AssertionError),
+                             configure_cyclonedds=Mock(), DualDomainROS2=events.ros,
+                             ThreadingHTTPServer=events.server, start_registration=events.register),
+              patch.object(vendor_runtime.signal, "signal"), patch("common.logsafe.install"),
+              self.assertRaises(OSError)):
+            vendor_runtime.run_driver(__file__, "driver", "server", lambda *_: [events.plugin], config=config)
+        events.ros.assert_called_once_with(0, None)
+        events.plugin.stop.assert_called_once()
+        events.ros.return_value.shutdown.assert_called_once()
+
+    def test_request_while_stopping_is_refused_without_traceback(self):
+        import contextlib
+        import threading
+        import urllib.request
+        from http.server import ThreadingHTTPServer
+
+        def stopping():
+            raise vendor_runtime.DriverStopping("Driver is stopping")
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), vendor_runtime.make_handler(stopping, "server", "driver"))
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).encode()
+        request = urllib.request.Request(f"http://127.0.0.1:{server.server_port}/mcp", body,
+                                         {"Content-Type": "application/json"})
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr), contextlib.redirect_stdout(io.StringIO()):
+            reply = json.loads(urllib.request.urlopen(request, timeout=5).read())
+        self.assertEqual({"code": -32000, "message": "Driver is stopping"}, reply["error"])
+        self.assertNotIn("Traceback", stderr.getvalue())
+
+    def test_shutdown_joins_threads_after_both_contexts(self):
+        events = Mock()
+        ros = object.__new__(vendor_runtime.DualDomainROS2)
+        ros.rclpy, ros.ctx_robot, ros.ctx_core = events, sentinel.robot, sentinel.core
+        ros.executor_robot, ros.executor_core = events.robot, events.core
+        ros._threads = [events.first, events.second]
+        ros.shutdown()
+        self.assertEqual(events.mock_calls, [
+            call.robot.shutdown(), call.core.shutdown(),
+            call.ok(context=sentinel.robot), call.shutdown(context=sentinel.robot),
+            call.ok(context=sentinel.core), call.shutdown(context=sentinel.core),
+            call.first.join(timeout=1), call.second.join(timeout=1),
+        ])
 
 
 class ActionResponseHookTests(unittest.TestCase):
