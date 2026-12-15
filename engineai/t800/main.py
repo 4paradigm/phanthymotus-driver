@@ -319,7 +319,7 @@ class T800DeviceBundle:
                     motion_interrupt_group.register(
                         name, stream.halt, lambda p=stream: p._stream.snapshot().active
                     )
-            instance = TeleopControlPlugin(config, namespace, ros2, state)
+            instance = TeleopControlPlugin(config, namespace, ros2, state, planner=instances.get("joint_plan"))
             instance.set_interrupt_group(motion_interrupt_group)
             motion_interrupt_group.register(
                 "teleop_control", instance.halt, instance.output_reserved
@@ -449,11 +449,16 @@ class T800DeviceBundle:
             "registration": registration_status,
         }
 
+    @staticmethod
+    def _starts_output(tool_name, action):
+        # Other actuator start hooks only report readiness. Speaker starts playback.
+        return action == "start" and tool_name in {"teleop_control", "speaker"}
+
     def dispatch(self, tool_name: str, arguments: dict) -> dict | None:
         # Serialize admission through dispatch, without delaying stop or status.
         action = arguments.get("action", tool_name)
         gate = getattr(self, "_motion_gate", None)
-        guarded = (action not in self._SAFE_WHILE_MOTION_SETTLING or action == "start"
+        guarded = (action not in self._SAFE_WHILE_MOTION_SETTLING or self._starts_output(tool_name, action)
                    or (tool_name == "gesture" and action == "stop" and arguments.get("reset_after")))
         if gate is not None and tool_name in self._MOTION_OUTPUT_TOOLS and guarded:
             if not gate.acquire(blocking=False):
@@ -500,7 +505,7 @@ class T800DeviceBundle:
                         and bool(args.get("reset_after", False))
                     ):
                         safe_action = False
-                    if not safe_action or action == "start":
+                    if not safe_action or self._starts_output(tool_name, action):
                         blocking_outputs = interrupt_group.blocking_outputs()
                         if tool_name == "teleop_control" and action in ("start", "config"):
                             blocking_outputs = [n for n in blocking_outputs if n != tool_name]

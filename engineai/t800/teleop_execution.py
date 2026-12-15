@@ -6,8 +6,8 @@ import math
 import numpy as np
 
 from common.motion.protocol import vector
-from control import T800_JOINT_POSITION_LIMITS, validate_joint_positions
-from teleop_kinematics import DUAL_ARM_INDICES
+from control import T800_JOINT_NAMES, T800_JOINT_POSITION_LIMITS, validate_joint_positions
+from teleop_kinematics import DUAL_ARM_INDICES, TORSO_JOINT_INDEX
 
 ARM_BOUNDS = np.array([T800_JOINT_POSITION_LIMITS[i] for i in DUAL_ARM_INDICES])
 ZERO = (0.0,) * len(DUAL_ARM_INDICES)
@@ -24,7 +24,7 @@ def read_joints(snapshot):
     if not _fresh(sample, .1):
         return None, "joint_state_stale"
     rows = sample.get("joints") or []
-    if len(rows) < 23 or any(row.get("idx") != i for i, row in enumerate(rows)):
+    if len(rows) != len(T800_JOINT_NAMES) or any(not isinstance(row, dict) or row.get("idx") != i for i, row in enumerate(rows)):
         return None, "joint_state_incomplete"
     try:
         return vector([row.get("q") for row in rows], len(rows), "joints"), None
@@ -38,14 +38,19 @@ def live_feedback_error(snapshot, q):
         return "motion_state_stale"
     if motion.get("current_motion_task") != "lower_body_balance":
         return "lower_body_balance_required"
+    power = snapshot.get("battery") or {}
+    if not _fresh(power, 1.0):
+        return "power_state_stale"
+    if power.get("enabled") is not True or power.get("error_code") != 0:
+        return "power_disabled_or_fault"
     motor = snapshot.get("motor_health") or {}
     if not _fresh(motor, .3):
         return "motor_health_stale"
     for key in ("offline", "enabled", "error_code"):
         values = motor.get(key)
-        if not isinstance(values, (list, tuple)) or len(values) <= max(DUAL_ARM_INDICES):
+        if not isinstance(values, (list, tuple)) or len(values) != len(T800_JOINT_NAMES):
             return "motor_health_incomplete:" + key
-        for idx in DUAL_ARM_INDICES:
+        for idx in (TORSO_JOINT_INDEX, *DUAL_ARM_INDICES):
             value = values[idx]
             if type(value) not in (int, bool) or (key != "error_code" and value not in (0, 1)):
                 return f"motor_health_invalid:J{idx:02d}:{key}"
@@ -54,7 +59,8 @@ def live_feedback_error(snapshot, q):
             if value != int(key == "enabled"):
                 return f"J{idx:02d}:{key}={value}"
     try:
-        validate_joint_positions(list(DUAL_ARM_INDICES), [q[i] for i in DUAL_ARM_INDICES])
+        indices = [TORSO_JOINT_INDEX, *DUAL_ARM_INDICES]
+        validate_joint_positions(indices, [q[i] for i in indices])
     except ValueError as exc:
         return str(exc)
     return None

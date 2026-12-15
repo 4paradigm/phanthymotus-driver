@@ -6,6 +6,7 @@ import copy
 import math
 import sys
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 import numpy as np
@@ -52,15 +53,14 @@ class _FakeState:
         self.motor_enabled = [True] * len(T800_JOINT_NAMES)
 
     def teleop_snapshot(self):
-        return {key: self._snapshot(key) for key in ("joints", "motion_state", "motor_health")}
+        return {key: self._snapshot(key) for key in ("joints", "motion_state", "motor_health", "battery")}
 
-    def current_motion(self):
-        return self.motion, ["pd_stand", "lower_body_balance", "rl_basic"]
-
-    def joint_positions(self):
-        return list(self.joints)
+    def teleop_blocker(self):
+        return None
 
     def _snapshot(self, name: str):
+        if name == "battery":
+            return {"age_sec": .05, "enabled": True, "error_code": 0, "stale": False}
         if name == "motion_state":
             return {"current_motion_task": self.motion, "age_sec": .02, "stale": False}
         if name == "joints":
@@ -218,7 +218,7 @@ class TestT800TeleopControlPlugin(unittest.TestCase):
             },
         }
         plugin = TeleopControlPlugin(
-            cfg, "t800", ros2=None, state=state, clock=clock, clock_id="test-boot-clock", auto_loop=False
+            cfg, "t800", ros2=None, state=state, planner=state, clock=clock, clock_id="test-boot-clock", auto_loop=False
         )
         plugin.set_interrupt_group(group)
         overrides = []
@@ -242,12 +242,150 @@ class TestT800TeleopControlPlugin(unittest.TestCase):
         plugin.step()
         return seq + 1
 
+    def test_combo_overrides_held_grips_and_requires_regrip(self):
+        p, c, _, _, out, seq = self._engage()
+        for i in range(3):
+            c.advance_ms(20)
+            p.receive(_make_pico_frame(c.now_ns, seq=seq+i+1, grip_l=1., grip_r=1.,
+                                       x_pressed=i==0, a_pressed=i==0))
+            p.step()
+            self.assertFalse(p.info()["engaged"])
+            self.assertEqual(out[-1]["velocity"], [0.]*10)
+        for i, grip in enumerate((0., 1.)):
+            c.advance_ms(20)
+            p.receive(_make_pico_frame(c.now_ns, seq=seq+i+4, grip_l=grip, grip_r=grip))
+            p.step()
+        self.assertTrue(p.info()["engaged"])
+
+    def test_input_cannot_cross_session_even_during_validation(self):
+        import teleop_control
+        p, c, *_ = self._make_plugin()
+        self.addCleanup(p.halt)
+        queued = _make_pico_frame(c.now_ns, seq=1)
+        c.advance_ms(1)
+        p.dispatch("start", {"input_topic": COMMAND_TOPIC})
+        self.assertFalse(p.receive(queued))
+        validate = teleop_control.validate_input
+
+        def restart(*args, **kwargs):
+            p.halt()
+            p.dispatch("start", {"input_topic": COMMAND_TOPIC})
+            return validate(*args, **kwargs)
+
+        with patch.object(teleop_control, "validate_input", side_effect=restart):
+            self.assertFalse(p.receive(_make_pico_frame(c.now_ns, seq=2)))
+        self.assertIsNone(p.info()["bound_device_id"])
+
+    def test_full_model_and_torso_required(self):
+        for mutate in (lambda state: state.joints.pop(), lambda state: state.motor_error.__setitem__(12, 42),
+                       lambda state: state.joints.__setitem__(12, 10.)):
+            p, _, state, _, out, _ = self._make_plugin("live")
+            mutate(state)
+            self.assertEqual(p.dispatch("start", {"input_topic": COMMAND_TOPIC})["code"],
+                             "live_admission_refused")
+            self.assertFalse(out)
+
+    def test_stop_during_solve_cannot_publish_late_target(self):
+        import threading
+        p, c, _, _, out, seq = self._engage()
+        c.advance_ms(20)
+        p.receive(_make_pico_frame(c.now_ns, seq=seq+1, grip_l=1., grip_r=1.))
+        entered, finish = threading.Event(), threading.Event()
+        solve = p._solver.update
+
+        def delayed(*args):
+            result = solve(*args)
+            entered.set()
+            finish.wait(3)
+            return result
+
+        with patch.object(p._solver, "update", side_effect=delayed):
+            worker = threading.Thread(target=p.step)
+            worker.start()
+            self.assertTrue(entered.wait(2))
+            stopper = threading.Thread(target=p.halt)
+            stopper.start()
+            self.assertTrue(p._closed.wait(2))
+            finish.set()
+            worker.join(3)
+            stopper.join(3)
+            self.assertFalse(worker.is_alive() or stopper.is_alive())
+        self.assertEqual([v["weight"] for v in out], [1., 0.])
+        self.assertFalse(p.output_reserved())
+
+    def test_live_transition_invalidates_preview_anchor(self):
+        p, c, _, _, out, _ = self._make_plugin()
+        self.addCleanup(p.halt)
+        p.dispatch("start", {"input_topic": COMMAND_TOPIC})
+        seq = self._calibrate(p, c)
+        self.assertTrue(p.info()["calibrated"])
+        p.dispatch("config", {"mode": "live"})
+        c.advance_ms(20)
+        p.receive(_make_pico_frame(c.now_ns, seq=seq, grip_l=1., grip_r=1.))
+        p.step()
+        self.assertFalse(p.info()["calibrated"])
+        self.assertEqual(out, [])
+
+    def test_skeleton_age_and_no_feedback_without_device(self):
+        p, c, _, _, _, feedback = self._make_plugin()
+        self.addCleanup(p.halt)
+        p.dispatch("start", {"input_topic": COMMAND_TOPIC})
+        p.step()
+        self.assertEqual(feedback, [])
+        p.receive(_make_pico_frame(c.now_ns, seq=1))
+        p.step()
+        self.assertEqual(feedback[-1]["visualization"]["feedback_age_ms"], 20.)
+
+    def test_recheck_feedback_after_solve(self):
+        p, c, state, _, out, seq = self._engage()
+        solve = p._solver.update
+
+        def finish(*args):
+            result = solve(*args)
+            state.motor_error[22] = 8216
+            return result
+
+        c.advance_ms(20)
+        p.receive(_make_pico_frame(c.now_ns, seq=seq+1, grip_l=1., grip_r=1.))
+        with patch.object(p._solver, "update", side_effect=finish):
+            p.step()
+        self.assertEqual([o["weight"] for o in out], [1., 0.])
+        self.assertIn("J22", p.info()["first_fault"])
+
+    def test_loopback_profile_validation(self):
+        import tempfile
+        from teleop_bus import check_profile
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "bus.xml"
+            with self.assertRaises(ValueError):
+                check_profile(path, 42)
+            xml = ('<dds><transport_descriptor><transport_id>lo</transport_id><type>UDPv4</type>'
+                   '<interfaceWhiteList><address>127.0.0.1</address></interfaceWhiteList></transport_descriptor>'
+                   '<participant is_default_profile="true"><rtps><userTransports><transport_id>lo</transport_id>'
+                   '</userTransports><useBuiltinTransports>false</useBuiltinTransports></rtps></participant></dds>')
+            path.write_text(xml)
+            check_profile(path, 42)
+            with self.assertRaises(ValueError):
+                check_profile(path, 69)
+            path.write_text(xml.replace("127.0.0.1", "0.0.0.0"))
+            with self.assertRaises(ValueError):
+                check_profile(path, 42)
+
+    def test_bridge_loss_releases_output(self):
+        from types import SimpleNamespace
+        p, _, _, _, out, _ = self._engage()
+        p._fastdds_bridge = SimpleNamespace(running=False)
+        p.step()
+        self.assertEqual(out[-1]["weight"], 0.)
+        self.assertEqual(p.info()["first_fault"], "teleop_bridge_unavailable")
+
     def test_invalid_feedback_blocks_live_start_and_transition(self):
         for key, change in [
             ("motor_health", {"stale": True}), ("motor_health", {"error_code": [0]*22}),
             ("motor_health", {"enabled": []}), ("motor_health", {"offline": None}),
             ("motion_state", {"stale": True}), ("motion_state", {"age_sec": float("nan")}),
-            ("joints", {"age_sec": .5}), ("joints", {"joints": []}),
+            ("battery", {"age_sec": 1.5}), ("battery", {"enabled": False}),
+            ("battery", {"error_code": 8}), ("joints", {"age_sec": .5}), ("joints", {"joints": []}),
         ]:
             with self.subTest(key=key, fields=list(change)):
                 p, _, state, _, outputs, _ = self._make_plugin("live")
@@ -379,6 +517,23 @@ class TestT800TeleopControlPlugin(unittest.TestCase):
         state._on_motor_debug(SimpleNamespace(
             mos_temperature=[], motor_temperature=[], voltage=[], current=[],
             error_code=[0]*25, offline=[False]*25, enable=[True]*25))
+        state._on_power(SimpleNamespace(enable=True, percentage=.8, voltage=50.,
+                                        current=1., current_limit=3., error_code=0))
+        planner = device.JointPlanPlugin(CONFIG, "robot", FakeRos(), state)
+        planner.start()
+        self.assertEqual(planner.teleop_blocker(), "joint_plan_stale")
+        def report(request, status):
+            planner._on_state(SimpleNamespace(request_id=request, status=status, progress=0.))
+        report(0, 1)
+        self.assertIsNone(planner.teleop_blocker())
+        planner.dispatch("plan", {"joint_indices": [13], "target_positions": [0.]})
+        self.assertEqual(planner.teleop_blocker(), "joint_plan_pending")
+        report(1, 1)
+        self.assertEqual(planner.teleop_blocker(), "joint_plan_pending")
+        report(1, 2)
+        self.assertEqual(planner.teleop_blocker(), "joint_plan_not_idle")
+        report(1, 1)
+        self.assertIsNone(planner.teleop_blocker())
         cls = load_main_without_ros().T800DeviceBundle
         bundle = cls.__new__(cls)
         bundle._motion_gate = threading.Lock()
@@ -387,6 +542,7 @@ class TestT800TeleopControlPlugin(unittest.TestCase):
         p, *_ = self._make_plugin("live")
         self.addCleanup(p.halt)
         p._state = state
+        p._planner = planner
         p.set_interrupt_group(group)
         other = SimpleNamespace(get_tool=lambda: {"name": "gesture", "type": "actuator", "inputSchema": {}},
                                 dispatch=lambda *_: {"state": "called"})
@@ -401,6 +557,10 @@ class TestT800TeleopControlPlugin(unittest.TestCase):
             self.assertIn("error", bundle.dispatch("teleop_control", args))
         self.assertEqual(bundle.dispatch("teleop_control", args)["state"], "ready")
         self.assertIn("error", bundle.dispatch("gesture", {"action": "sequence"}))
+        self.assertEqual(bundle.dispatch("gesture", {"action": "start"})["state"], "called")
+        report(2, 2)
+        p.step()
+        self.assertEqual(p.info()["first_fault"], "joint_plan_not_idle")
         with bundle._motion_gate:
             self.assertEqual(bundle.dispatch("teleop_control", {"action": "stop"})["state"], "idle")
         self.assertEqual(bundle.dispatch("gesture", {"action": "sequence"})["state"], "called")
@@ -559,6 +719,9 @@ class TestT800TeleopControlPlugin(unittest.TestCase):
             {"max_joint_speed_rad_s": -1.0},
             {"max_joint_speed_rad_s": 0.0},
             {"max_joint_speed_rad_s": float("nan")},
+            {"position_scale": .09},
+            {"max_joint_speed_rad_s": .09},
+            {"max_joint_speed_rad_s": 10**400},
             {"position_scale": 0.0},
             {"position_scale": 1.5},
             {"mode": "turbo"},

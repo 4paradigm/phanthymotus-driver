@@ -30,8 +30,6 @@ import copy
 import json
 import math
 import multiprocessing
-import queue
-import os
 import secrets
 import threading
 import time
@@ -71,6 +69,7 @@ except ImportError:  # local checkout without /work on sys.path
     )
 
 from control import action_schema
+from teleop_bus import DEFAULT_FASTDDS_PROFILE, FastDdsTeleopBridge
 from teleop_execution import ARM_BOUNDS, ArmOutput, EnvelopeError, live_feedback_error, read_joints
 from teleop_kinematics import (
     ARM_INDICES,
@@ -112,7 +111,10 @@ def _unique_json_pairs(pairs):
 def _positive_finite(value, name: str, *, lower: float = 0.0, upper: float = 1e6, inclusive_lower: bool = False) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(f"invalid_{name}")
-    num = float(value)
+    try:
+        num = float(value)
+    except OverflowError as exc:
+        raise ValueError(f"invalid_{name}") from exc
     if not math.isfinite(num):
         raise ValueError(f"invalid_{name}")
     if inclusive_lower:
@@ -151,175 +153,13 @@ def _combo_pressed(frame: dict, left_btn: str, right_btn: str) -> bool:
 
 
 def _held_combo(frame):
-    if any(frame[side]["grip"] >= .5 for side in ("left", "right")):
-        return None
     confirm = _combo_pressed(frame, "x", "a")
     reset = _combo_pressed(frame, "y", "b")
-    if confirm != reset:
-        return "confirm" if confirm else "reset"
-    return None
-
-
-DEFAULT_FASTDDS_PROFILE = "/opt/phanthy-motus/dds-local.xml"
-
-
-def _fastdds_bridge_worker(profile_path: str, domain_id: int, conn, feedback) -> None:
-    """Isolated Domain-42 FastDDS bridge child process for PICO teleop interop.
-
-    T800's main driver process uses CycloneDDS on eth1 (domain 69), whereas
-    ``pico/4ultra`` uses FastDDS with the host loopback profile on domain 42.
-    Running the domain-42 pub/sub in a spawned child lets both RMWs coexist
-    cleanly without cross-contamination.
-    """
-    try:
-        from common import logsafe
-        logsafe.install(check_fd=False)
-    except Exception:  # noqa: BLE001
-        pass
-
-    os.environ["RMW_IMPLEMENTATION"] = "rmw_fastrtps_cpp"
-    os.environ["ROS_DOMAIN_ID"] = str(int(domain_id))
-    os.environ["FASTRTPS_DEFAULT_PROFILES_FILE"] = profile_path
-    os.environ.pop("CYCLONEDDS_URI", None)
-
-    import rclpy
-    from rclpy.node import Node
-    from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
-    from std_msgs.msg import String
-
-    rclpy.init()
-    node = Node("t800_teleop_fastdds_bridge")
-    qos = QoSProfile(
-        depth=16,
-        reliability=ReliabilityPolicy.RELIABLE,
-        history=HistoryPolicy.KEEP_LAST,
-        durability=DurabilityPolicy.VOLATILE,
-    )
-    pub = node.create_publisher(String, STATE_TOPIC, qos)
-
-    def on_cmd(msg):
-        try:
-            conn.send(("cmd", str(msg.data)))
-        except (BrokenPipeError, EOFError, OSError):
-            pass
-
-    node.create_subscription(String, COMMAND_TOPIC, on_cmd, qos)
-    try:
-        while rclpy.ok():
-            rclpy.spin_once(node, timeout_sec=0.01)
-            if conn.poll() and conn.recv() is None:
-                return
-            try:
-                payload = feedback.get_nowait()
-            except queue.Empty:
-                continue
-            msg = String()
-            msg.data = payload
-            pub.publish(msg)
-    except (EOFError, BrokenPipeError, KeyboardInterrupt):
-        pass
-    finally:
-        try:
-            node.destroy_node()
-        except Exception:  # noqa: BLE001
-            pass
-        try:
-            if rclpy.ok():
-                rclpy.shutdown()
-        except Exception:  # noqa: BLE001
-            pass
-        try:
-            conn.close()
-        except Exception:  # noqa: BLE001
-            pass
-
-
-class _FastDdsTeleopBridge:
-    """Parent-side handle to the isolated Domain-42 FastDDS bridge process."""
-
-    def __init__(self, profile_path: str, domain_id: int, on_raw_command: Callable[[str], None]):
-        self._profile_path = profile_path
-        self._domain_id = int(domain_id)
-        self._on_raw_command = on_raw_command
-        self._lock = threading.Lock()
-        self._closed = threading.Event()
-        self._conn = None
-        self._feedback = None
-        self._proc = None
-        self._reader: threading.Thread | None = None
-
-    def start(self) -> None:
-        with self._lock:
-            if self._proc is not None and self._proc.is_alive():
-                return
-            self._closed.clear()
-            ctx = multiprocessing.get_context("spawn")
-            parent_conn, child_conn = ctx.Pipe(duplex=True)
-            self._feedback = ctx.Queue(maxsize=1)
-            proc = ctx.Process(
-                target=_fastdds_bridge_worker,
-                args=(self._profile_path, self._domain_id, child_conn, self._feedback),
-                name="t800-teleop-fastdds",
-                daemon=True,
-            )
-            proc.start()
-            child_conn.close()
-            self._conn = parent_conn
-            self._proc = proc
-            self._reader = threading.Thread(
-                target=self._read_loop, args=(parent_conn,), name="t800-teleop-bridge-rx", daemon=True
-            )
-            self._reader.start()
-
-    def _read_loop(self, conn) -> None:
-        while not self._closed.is_set():
-            try:
-                if not conn.poll(0.05):
-                    continue
-                item = conn.recv()
-            except (EOFError, OSError):
-                return
-            if not item:
-                continue
-            kind, raw = item
-            if kind == "cmd":
-                self._on_raw_command(raw)
-
-    def publish_state(self, payload_str: str) -> None:
-        with self._lock:
-            if self._feedback is None or self._closed.is_set():
-                return
-            try:
-                self._feedback.put_nowait(payload_str)
-            except queue.Full:
-                pass  # Never stall joint output on headset feedback.
-
-    def stop(self) -> None:
-        self._closed.set()
-        with self._lock:
-            conn, self._conn = self._conn, None
-            if self._feedback is not None:
-                self._feedback.cancel_join_thread()
-                self._feedback.close()
-                self._feedback = None
-            proc, self._proc = self._proc, None
-            reader, self._reader = self._reader, None
-        if conn is not None:
-            try:
-                conn.send(None)
-            except Exception:  # noqa: BLE001
-                pass
-            try:
-                conn.close()
-            except Exception:  # noqa: BLE001
-                pass
-        if proc is not None and proc.is_alive():
-            proc.join(timeout=1.5)
-            if proc.is_alive():
-                proc.terminate()
-                proc.join(timeout=0.5)
-        if reader is not None and reader.is_alive():
-            reader.join(timeout=0.5)
+    if not (confirm or reset):
+        return None
+    if confirm and reset or any(frame[side]["grip"] >= .5 for side in ("left", "right")):
+        return "blocked"
+    return "confirm" if confirm else "reset"
 
 
 def _solve_pair(model, request):
@@ -333,6 +173,8 @@ def _solve_pair(model, request):
 
 def _ik_worker(conn, model):
     # No ROS handles or execution authority in the numerical child.
+    from common import logsafe
+    logsafe.install(check_fd=False)
     try:
         while True:
             request = conn.recv()
@@ -408,15 +250,16 @@ class TeleopControlPlugin:
         ros2,
         state,
         *,
+        planner=None,
         kinematics: T800ArmKinematics | None = None,
         clock: Callable[[], int] = time.monotonic_ns,
         clock_id: str | None = None,
         auto_loop: bool = True,
     ):
         self._config = config
-        self._ns = namespace
         self._ros2 = ros2
         self._state = state
+        self._planner = planner
         self._clock = clock
         self._clock_id = clock_id or _host_clock_id()
         self._auto_loop = bool(auto_loop)
@@ -450,7 +293,6 @@ class TeleopControlPlugin:
         self._started = False
         self._closed = threading.Event()
         self._thread: threading.Thread | None = None
-        self._binding: dict | None = None
         self._instance_id = self.PREFIX
         self._bound_instance_id: str | None = None
         self._bound_device_id: str | None = None
@@ -472,7 +314,7 @@ class TeleopControlPlugin:
         self._preview_arms = None
         self._preview_targets = {}
         self._last_ik: dict[str, IKResult] | None = None
-        self._last_measured_fk: dict | None = None
+        self._joint_stamp_ns = None
         self._last_feedback: dict | None = None
         self._feedback_sequence: int = 0
         self._last_feedback_pub_ns: int = 0
@@ -481,14 +323,10 @@ class TeleopControlPlugin:
         self._override_sent_count: int = 0
 
         # ROS handles (None in ROS-free unit tests)
-        self._core_node = None
         self._robot_node = None
-        self._cmd_sub = None
-        self._state_pub = None
-        self._fastdds_bridge: _FastDdsTeleopBridge | None = None
+        self._fastdds_bridge: FastDdsTeleopBridge | None = None
         self._override_pub = None
         self._override_msg_type = None
-        self._string_msg_type = None
         self._ros_initialized = False
 
         # Optional test hooks for ROS-free verification
@@ -500,9 +338,9 @@ class TeleopControlPlugin:
         if mode not in ("shadow", "live"):
             raise ValueError(f"invalid_mode: {mode!r}")
         self._mode = mode
-        self._position_scale = _positive_finite(cfg.get("position_scale", 1.0), "position_scale", lower=0.0, upper=1.0)
+        self._position_scale = _positive_finite(cfg.get("position_scale", 1.0), "position_scale", lower=0.1, upper=1.0, inclusive_lower=True)
         self._max_joint_speed_rad_s = _positive_finite(
-            cfg.get("max_joint_speed_rad_s", 1.0), "max_joint_speed_rad_s", lower=0.05, upper=1.0
+            cfg.get("max_joint_speed_rad_s", 1.0), "max_joint_speed_rad_s", lower=0.1, upper=1.0, inclusive_lower=True
         )
         self._orientation_weight = _positive_finite(
             cfg.get("orientation_weight", 0.12), "orientation_weight", lower=0.0, upper=1.0, inclusive_lower=True
@@ -564,7 +402,7 @@ class TeleopControlPlugin:
                     "minimum": 0.1,
                     "maximum": 1.0,
                     "default": self._position_scale,
-                    "description": "人手相对位移缩放比例 (0, 1.0]",
+                    "description": "人手相对位移缩放比例 [0.1, 1.0]",
                 },
                 "max_joint_speed_rad_s": {
                     "type": "number",
@@ -576,6 +414,7 @@ class TeleopControlPlugin:
             },
             "T800 PICO 双臂遥操动作",
         )
+        schema["x-is-dangerous"] = True
         schema["x-resource"] = ["arm_l", "arm_r"]
         schema["x-hooks"] = {
             "on_interrupt_motion": {"action": "stop"},
@@ -588,7 +427,7 @@ class TeleopControlPlugin:
             "description": (
                 "EngineAI T800 双臂 PICO 4 Ultra 遥操控制卡：在画布上连接 teleop_device → teleop_control。"
                 "默认 shadow 影子预览模式（头显显示橙色 IK 目标骨架，不发电机指令）；"
-                "确认方向无误且机器人在吊架保护下进入 lower_body_balance 后，可在配置中切为 live 真机跟随。"
+                "真机需 lower_body_balance，切换 live 后须用手柄重新确认基准。"
                 "手柄操作：双臂自然下垂松握长按 X+A 1 秒确认基准 → 松键后双握 Grip 跟随 → 松开任一 Grip 立即暂停 → "
                 "松握长按 Y+B 1 秒平滑交还控制权（weight=0 释放覆盖）。"
             ),
@@ -597,10 +436,8 @@ class TeleopControlPlugin:
                 "additionalProperties": False,
                 "properties": {
                     "mode": {
-                        "type": "string",
-                        "enum": ["shadow", "live"],
-                        "default": self._mode,
-                        "scope": "instance",
+                        "type": "string", "enum": ["shadow", "live"],
+                        "default": self._mode, "scope": "instance",
                         "title": "控制模式（shadow 预览 / live 真机）",
                     },
                     "position_scale": {
@@ -649,43 +486,28 @@ class TeleopControlPlugin:
         from interface_protocol.msg import JointOverrideCommand
         from rclpy.node import Node
         from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
-        from std_msgs.msg import String
-
-        teleop_qos = QoSProfile(
-            depth=16,
-            reliability=ReliabilityPolicy.RELIABLE,
-            history=HistoryPolicy.KEEP_LAST,
-            durability=DurabilityPolicy.VOLATILE,
+        core_domain = int(self._config["ros"]["core_domain_id"])
+        self._fastdds_bridge = FastDdsTeleopBridge(
+            DEFAULT_FASTDDS_PROFILE, core_domain, self._on_raw_command_str
         )
+        self._fastdds_bridge.start()
         override_qos = QoSProfile(
             depth=10,
             reliability=ReliabilityPolicy.RELIABLE,
             history=HistoryPolicy.KEEP_LAST,
             durability=DurabilityPolicy.VOLATILE,
         )
-        self._string_msg_type = String
-        self._override_msg_type = JointOverrideCommand
-        self._robot_node = Node("t800_teleop_robot", context=self._ros2.ctx_robot)
-        override_topic = self._config["topics"]["joint_override"]
-        self._override_pub = self._robot_node.create_publisher(
-            JointOverrideCommand, override_topic, override_qos
-        )
-        self._ros2.executor_robot.add_node(self._robot_node)
-
-        fastdds_profile = os.environ.get("FASTRTPS_DEFAULT_PROFILES_FILE", DEFAULT_FASTDDS_PROFILE)
-        core_domain = int((self._config.get("ros") or {}).get("core_domain_id", 42))
-        if Path(fastdds_profile).is_file():
-            self._fastdds_bridge = _FastDdsTeleopBridge(
-                fastdds_profile, core_domain, self._on_raw_command_str
+        try:
+            self._override_msg_type = JointOverrideCommand
+            self._robot_node = Node("t800_teleop_robot", context=self._ros2.ctx_robot)
+            override_topic = self._config["topics"]["joint_override"]
+            self._override_pub = self._robot_node.create_publisher(
+                JointOverrideCommand, override_topic, override_qos
             )
-            self._fastdds_bridge.start()
-        else:
-            self._core_node = Node("t800_teleop_core", context=self._ros2.ctx_core)
-            self._state_pub = self._core_node.create_publisher(String, STATE_TOPIC, teleop_qos)
-            self._cmd_sub = self._core_node.create_subscription(
-                String, COMMAND_TOPIC, self._on_ros_command, teleop_qos
-            )
-            self._ros2.executor_core.add_node(self._core_node)
+            self._ros2.executor_robot.add_node(self._robot_node)
+        except Exception:
+            self._fastdds_bridge.stop()
+            raise
         self._ros_initialized = True
 
     def halt(self) -> dict:
@@ -697,6 +519,11 @@ class TeleopControlPlugin:
         self._stop_session(reason="driver_shutdown")
         if self._fastdds_bridge is not None:
             self._fastdds_bridge.stop()
+        if self._robot_node is not None:
+            self._ros2.executor_robot.remove_node(self._robot_node)
+            self._robot_node.destroy_node()
+            self._robot_node = None
+        self._ros_initialized = False
 
     # ── MCP dispatch ──────────────────────────────────────────────────────────
 
@@ -767,6 +594,10 @@ class TeleopControlPlugin:
                 return {**self.info(), "state": "error", "code": "override_release_failed"}
             if self._started:
                 return self.info()
+            if "mode" in args and args["mode"] != self._mode:
+                return {"state": "error", "code": "use_config_for_mode", "error": "请使用 config 切换模式"}
+            if self._fastdds_bridge is not None and not self._fastdds_bridge.running:
+                return {**self.info(), "state": "error", "code": "teleop_bridge_unavailable"}
             if self._mode == "live":
                 problem = self._check_live_admission()
                 if problem is not None:
@@ -777,7 +608,6 @@ class TeleopControlPlugin:
                         "code": "live_admission_refused",
                         "error": problem,
                     }
-            self._binding = {"command_topic": input_topic, "feedback_topic": STATE_TOPIC}
             self._instance_id = str(args.get("instance_id") or self.PREFIX)
             self._bound_instance_id = None
             self._bound_device_id = None
@@ -803,11 +633,12 @@ class TeleopControlPlugin:
             self._input_pause = None
             self._solution_stamp = None
             self._confirm_latched = False
+            self._session_start_ns = self._clock()
             self._started = True
-            self._closed.clear()
-            if self._auto_loop and (self._thread is None or not self._thread.is_alive()):
+            self._closed = threading.Event()
+            if self._auto_loop:
                 self._thread = threading.Thread(
-                    target=self._loop, name="t800-teleop-control", daemon=True
+                    target=self._loop, args=(self._closed,), name="t800-teleop-control", daemon=True
                 )
                 self._thread.start()
         return self.info()
@@ -833,15 +664,14 @@ class TeleopControlPlugin:
             self._input_identity = None
             self._input_sequence = -1
             self._operator_session_id = None
-            self._closed.set()
             thread = self._thread
             solver, self._solver = self._solver, None
+            if was_live or self._output.release_error:
+                self._publish_override_release()
 
         if thread is not None and thread is not threading.current_thread() and thread.is_alive():
             thread.join(timeout=1.5)
 
-        if was_live or self._output.release_error:
-            self._publish_override_release()
         if solver is not None:
             solver.close()
 
@@ -862,15 +692,17 @@ class TeleopControlPlugin:
                         raise ValueError("invalid_mode")
                     new_mode = candidate_mode
                 if "position_scale" in args and args["position_scale"] is not None:
-                    new_scale = _positive_finite(args["position_scale"], "position_scale", lower=0.0, upper=1.0)
+                    new_scale = _positive_finite(args["position_scale"], "position_scale", lower=0.1, upper=1.0, inclusive_lower=True)
                 if "max_joint_speed_rad_s" in args and args["max_joint_speed_rad_s"] is not None:
                     new_speed = _positive_finite(
-                        args["max_joint_speed_rad_s"], "max_joint_speed_rad_s", lower=0.05, upper=1.0
+                        args["max_joint_speed_rad_s"], "max_joint_speed_rad_s", lower=0.1, upper=1.0, inclusive_lower=True
                     )
             except ValueError as exc:
                 return {"state": "error", "code": str(exc), "error": f"无效配置参数：{exc}"}
 
             # Dynamic shadow -> live switch must re-check live admission before arming motors.
+            if self._output.release_error:
+                return {**self.info(), "state": "error", "code": "override_release_failed"}
             if new_mode == "live" and self._mode != "live" and self._started:
                 problem = self._check_live_admission()
                 if problem is not None:
@@ -882,15 +714,18 @@ class TeleopControlPlugin:
                         "error": problem,
                     }
 
-            # Switching live -> shadow immediately releases physical arm override first.
+            # Serialize the mode change and immediate handback under the tick lock.
             need_release = new_mode == "shadow" and self._output.active
             if new_mode != self._mode or new_scale != self._position_scale:
                 self._generation += 1
                 self._last_ik = None
                 self._ready_after_release = True
             if new_mode != self._mode:
-                self._preview_arms = None
-                self._engaged = False
+                self._clear_mapping()
+                self._button_since.clear()
+                self._confirm_latched = self._reset_latched = False
+                self._latest_frame = None
+                self._session_start_ns = self._clock()
             self._mode = new_mode
             self._position_scale = new_scale
             self._mapping.set_scale(new_scale)
@@ -920,15 +755,21 @@ class TeleopControlPlugin:
     def _live_error(self, snapshot, q):
         if self._output.release_error:
             return self._output.release_error
+        if self._fastdds_bridge is not None and not self._fastdds_bridge.running:
+            return "teleop_bridge_unavailable"
         if self._interrupt_group is None:
             return "motion_interrupt_group_required"
         blockers = [name for name in self._interrupt_group.blocking_outputs() if name != self.PREFIX]
         if blockers:
             return "motion_busy:" + ",".join(blockers)
-        return live_feedback_error(snapshot, q)
+        if self._planner is None:
+            return "joint_plan_unavailable"
+        return live_feedback_error(snapshot, q) or self._planner.teleop_blocker()
 
     def _fault(self, reason, detail):
         with self._lock:
+            if self._session_state == "hold" and self._session_reason == reason and self._last_error == detail:
+                return
             self._first_fault = self._first_fault or detail
             self._last_error = detail
             self._session_state = "hold"
@@ -936,14 +777,10 @@ class TeleopControlPlugin:
             self._generation += 1
             self._clear_mapping()
             self._button_since.clear()
+            self._confirm_latched = self._reset_latched = False
             may_have_written = self._output.active or (reason == "control_error" and self._mode == "live")
             if may_have_written and not self._output.release_error:
                 self._publish_override_release()
-
-    def _on_ros_command(self, msg) -> None:
-        raw = getattr(msg, "data", "")
-        if isinstance(raw, str):
-            self._on_raw_command_str(raw)
 
     def _on_raw_command_str(self, raw: str) -> None:
         try:
@@ -964,7 +801,7 @@ class TeleopControlPlugin:
             if not self._started or self._closed.is_set():
                 return False
             bound_instance = self._bound_instance_id
-            bound_device = self._bound_device_id
+            session = self._solver
 
         frame = validate_input(
             payload,
@@ -978,15 +815,20 @@ class TeleopControlPlugin:
         with self._lock:
             if not self._started or self._closed.is_set():
                 return False
-            if bound_device is not None and frame["device_id"] != bound_device:
-                self._rejected_count += 1
+            if self._solver is not session or frame["received_monotonic_ns"] < self._session_start_ns:
+                return False
+            if self._bound_instance_id and canonical_instance(frame["instance_id"]) != self._bound_instance_id:
+                raise ValueError("input_binding_mismatch")
+            if self._bound_device_id is not None and frame["device_id"] != self._bound_device_id:
                 raise ValueError("device_binding_mismatch")
             old = self._input_identity
             if old is not None and (identity[1] < old[1] or identity[2] < old[2]):
-                self._rejected_count += 1
                 raise ValueError("old_input_generation")
-            if old == identity and frame["sequence"] <= self._input_sequence:
-                return False
+            if old == identity:
+                if frame["sequence"] <= self._input_sequence:
+                    return False
+                if self._latest_frame and frame["received_monotonic_ns"] < self._latest_frame["received_monotonic_ns"]:
+                    return False
 
             if self._bound_instance_id is None:
                 self._bound_instance_id = canonical_instance(frame["instance_id"])
@@ -1006,6 +848,9 @@ class TeleopControlPlugin:
             for name in ("confirm", "reset"):
                 if combo != name:
                     self._button_since.pop(name, None)
+            if combo and self._engaged:
+                self._input_pause = self._input_pause or "operator_pause"
+                self._ready_after_release = True
             self._input_identity = identity
             self._input_sequence = frame["sequence"]
             previous = self._latest_frame
@@ -1027,18 +872,21 @@ class TeleopControlPlugin:
 
     # ── Control & feedback loop ───────────────────────────────────────────────
 
-    def _loop(self) -> None:
+    def _loop(self, closed: threading.Event) -> None:
         period_s = 1.0 / self._rate_hz
         deadline = time.perf_counter()
-        while not self._closed.is_set():
-            self.step()
+        while not closed.is_set():
+            with self._tick_lock:
+                if closed.is_set():
+                    break
+                self.step()
             # Schedule against the monotonic clock, skipping missed slots.
             # Windows Event.wait can round a 10 ms tick up to ~16 ms.
             deadline += period_s
             now = time.perf_counter()
             if deadline < now:
                 deadline += (1 + int((now - deadline) / period_s)) * period_s
-            time.sleep(max(0., deadline - now))
+            closed.wait(max(0., deadline - now))
 
     def step(self) -> dict | None:
         with self._tick_lock:
@@ -1063,6 +911,8 @@ class TeleopControlPlugin:
         # Always refresh measured FK when joint state is fresh.
         snapshot = self._feedback_snapshot()
         q_25, joint_err = read_joints(snapshot)
+        self._joint_stamp_ns = (now_ns - int(1e9 * snapshot["joints"]["age_sec"])
+                                if q_25 is not None else None)
         if self._output.release_error:
             return self._maybe_publish_feedback(frame, None, now_ns, stale=True) if frame else None
         if mode == "live":
@@ -1078,8 +928,6 @@ class TeleopControlPlugin:
                         self._release_failure()
                 return self._maybe_publish_feedback(frame, None, now_ns, stale=True) if frame else None
         measured_fk = self._kinematics.fk_dual_arm(q_25) if q_25 is not None else None
-        with self._lock:
-            self._last_measured_fk = measured_fk
 
         if frame is None:
             with self._lock:
@@ -1109,6 +957,10 @@ class TeleopControlPlugin:
         both_gripped = left_grip >= 0.5 and right_grip >= 0.5
         both_released = left_grip < 0.5 and right_grip < 0.5
         combo = _held_combo(frame)
+        if combo == "blocked":
+            self._ready_after_release = True
+            self._enter_hold("release_buttons_then_regrip", q_25=q_25, now_ns=now_ns)
+            return self._maybe_publish_feedback(frame, measured_fk, now_ns, stale=False)
         confirm_combo = combo == "confirm"
         reset_combo = combo == "reset"
 
@@ -1131,6 +983,8 @@ class TeleopControlPlugin:
 
         # 2. Handle X+A (1.0 s hold with grips released): baseline calibration.
         if confirm_combo:
+            if self._output.active:
+                self._output.hold(now_ns)
             if self._confirm_latched:
                 return self._maybe_publish_feedback(frame, measured_fk, now_ns, stale=False)
             since = self._button_since.setdefault("confirm", frame["received_monotonic_ns"])
@@ -1202,6 +1056,8 @@ class TeleopControlPlugin:
             return self._maybe_publish_feedback(frame, measured_fk, now_ns, stale=False)
         _, self._solution_stamp, (solved_targets, measured_at_solve, seed_at_solve), (ik_left, ik_right) = result
         with self._lock:
+            if self._closed.is_set() or self._generation != generation:
+                return None
             self._preview_targets = solved_targets
             self._last_ik = {"left": ik_left, "right": ik_right}
 
@@ -1211,12 +1067,13 @@ class TeleopControlPlugin:
                 self._enter_hold("operator_pause", q_25=q_25, now_ns=now_ns)
             else:
                 with self._lock:
-                    self._session_state = "ready"
-                    self._session_reason = (
-                        "release_buttons_then_regrip" if self._ready_after_release else "regrip_required"
-                    )
+                    if not (self._ready_after_release and self._session_state == "hold"):
+                        self._session_state = "ready"
+                        self._session_reason = (
+                            "release_buttons_then_regrip" if self._ready_after_release else "regrip_required"
+                        )
                 if was_live and mode == "live":
-                    self._enter_hold("regrip_required", q_25=q_25, now_ns=now_ns)
+                    self._enter_hold(self._session_reason, q_25=q_25, now_ns=now_ns)
             return self._maybe_publish_feedback(frame, measured_fk, now_ns, stale=False)
 
         # 6. Both grips held -> engage shadow or live execution!
@@ -1240,11 +1097,20 @@ class TeleopControlPlugin:
         with self._lock:
             if self._closed.is_set() or generation != self._generation:
                 return None
-            if self._clock() - self._solution_stamp >= MAX_INPUT_AGE_NS:
+            # Solver latency counts toward both deadlines. Re-read the current
+            # robot position and health before authorizing this exact output.
+            latest = self._feedback_snapshot()
+            current, problem = read_joints(latest)
+            problem = problem or self._live_error(latest, current)
+            if problem:
+                self._fault("live_admission_lost", problem)
+                return self._maybe_publish_feedback(frame, None, self._clock(), stale=True)
+            now_ns = self._clock()
+            if not 0 <= now_ns - self._solution_stamp < MAX_INPUT_AGE_NS:
                 self._ready_after_release = True
                 self._enter_hold("ik_stale", q_25=q_25, now_ns=now_ns)
             else:
-                self._emit_live_target(target_arms, q_25, now_ns, freshly_engaged=not was_engaged,
+                self._emit_live_target(target_arms, current, now_ns, freshly_engaged=not was_engaged,
                                        snapshot=(measured_at_solve, seed_at_solve))
         return self._maybe_publish_feedback(frame, measured_fk, now_ns, stale=False)
 
@@ -1290,6 +1156,8 @@ class TeleopControlPlugin:
 
     def _publish_override(self, position: Sequence[float], velocity: Sequence[float], *, weight: float) -> None:
         if weight > 0:
+            if self._closed.is_set():
+                raise RuntimeError("teleop_session_closing")
             q = np.asarray(position, dtype=float)
             v = np.asarray(velocity, dtype=float)
             if (q.shape != (len(DUAL_ARM_INDICES),) or v.shape != q.shape
@@ -1330,6 +1198,7 @@ class TeleopControlPlugin:
 
     def _release_failure(self):
         self._session_state, self._session_reason = "error", "override_release_failed"
+        self._clear_mapping()
         self._first_fault = self._first_fault or self._output.release_error
 
     def _publish_override_release(self):
@@ -1368,6 +1237,7 @@ class TeleopControlPlugin:
             "stale": bool(stale or measured_fk is None),
             "feedback_fresh": measured_fk is not None and not stale,
             "intent_age_ms": intent_age_ms,
+            "feedback_age_ms": ((now_ns - self._joint_stamp_ns) / 1e6 if measured_fk is not None else None),
             "measured": (
                 [measured_fk[side]["chain_points"] for side in ("left", "right")]
                 if measured_fk is not None else []
@@ -1424,7 +1294,9 @@ class TeleopControlPlugin:
             "reason": reason,
             "capabilities": list(self.CAPABILITIES),
             "execution": {
-                "armed": mode == "live",
+                "armed": mode == "live" and state_str not in ("error", "idle") and reason != "live_admission_lost",
+                "ownership_held": live_auth,
+                "output_active": live_auth and engaged,
                 "started": bool(engaged or live_auth),
                 "mode": mode,
             },
@@ -1441,8 +1313,4 @@ class TeleopControlPlugin:
             self._fastdds_bridge.publish_state(
                 json.dumps(feedback, allow_nan=False, separators=(",", ":"))
             )
-        elif self._state_pub is not None and self._string_msg_type is not None:
-            msg = self._string_msg_type()
-            msg.data = json.dumps(feedback, allow_nan=False, separators=(",", ":"))
-            self._state_pub.publish(msg)
         return feedback
