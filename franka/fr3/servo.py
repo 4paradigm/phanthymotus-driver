@@ -46,6 +46,8 @@ MAX_OBS_AGE_MS = 300
 MAX_COMMAND_TTL_MS = WATCHDOG_MS
 FUTURE_TOLERANCE_MS = 50
 STATE_READY_TIMEOUT_S = 2.0
+# Minimum spacing between native SERVO_START re-arms after a failed/rejected session.
+NATIVE_REARM_INTERVAL_S = 1.0
 STATE_MAX_AGE_MS = 500
 MAX_JOINT_VELOCITY_RAD_S = 0.5
 # Allow single-step binary gripper open/close transitions from VLA models;
@@ -176,6 +178,10 @@ class FrankaServoPlugin:
         self._gripper_session = None
         self._last_gripper_width_m: float | None = None
         self._servo_command_id: str | None = None
+        self._last_native_end: dict | None = None
+        self._last_rearm_at = float("-inf")
+        self._rearm_blocked_until = 0.0
+        self._quick_native_failures = 0
         self._owner = f"servo-{id(self)}"
         self._running = False
         self._paused = False
@@ -327,13 +333,50 @@ class FrankaServoPlugin:
         if session is None:
             raise RuntimeError("FR3 servo session is not active")
         if self._servo_command_id is not None and hasattr(session, "motion"):
+            ended_id = self._servo_command_id
             try:
-                current = session.motion(self._servo_command_id)
-            except Exception:
-                current = {"status": "failed"}
-            if current.get("status") in ("succeeded", "cancelled", "failed", "rejected", "idle"):
+                current = session.motion(ended_id)
+            except Exception as exc:
+                current = {"status": "failed", "error": str(exc)}
+            status = current.get("status")
+            if status in ("succeeded", "cancelled", "failed", "rejected", "idle"):
                 self._servo_command_id = None
+                # Collect the terminal record so RobotSession's bounded motion
+                # table never fills up across native re-arms.
+                if hasattr(session, "wait"):
+                    try:
+                        session.wait(ended_id, timeout=0)
+                    except Exception:
+                        pass
+                self._last_native_end = {
+                    "status": status,
+                    "error": current.get("error"),
+                    "at_ms": int(time.time() * 1000),
+                }
+                log.warning(
+                    "[fr3-servo] native servo session ended: status=%s error=%s",
+                    status, current.get("error"),
+                )
+                if status in ("failed", "rejected"):
+                    now = time.monotonic()
+                    quick = now - self._last_rearm_at < NATIVE_REARM_INTERVAL_S
+                    if quick and self._quick_native_failures >= 1:
+                        # Back-to-back fast failures: stop hammering SERVO_START at
+                        # the command rate and surface the native reason instead.
+                        self._rearm_blocked_until = now + NATIVE_REARM_INTERVAL_S
+                        raise RuntimeError(
+                            f"native servo {status}: {current.get('error') or 'unknown error'}"
+                        )
+                    self._quick_native_failures = self._quick_native_failures + 1 if quick else 0
         if self._servo_command_id is None:
+            now = time.monotonic()
+            if now < self._rearm_blocked_until:
+                last_end = self._last_native_end or {}
+                raise RuntimeError(
+                    f"native servo {last_end.get('status') or 'failed'}: "
+                    f"{last_end.get('error') or 'unknown error'}"
+                )
+            self._last_rearm_at = now
             self._servo_command_id = session.start_servo(
                 self._owner,
                 max_speed_rad_s=MAX_JOINT_VELOCITY_RAD_S,
@@ -615,25 +658,7 @@ class FrankaServoPlugin:
         if self._ros2 is None and self._apply_fn is None:
             return {"state": "error", "message": "no ROS context; cannot subscribe"}
 
-        wall_now = self._wall_clock() if self._wall_clock is not None else int(time.time() * 1000)
-        sink_kwargs = {
-            "max_ttl_ms": MAX_COMMAND_TTL_MS,
-            "future_tolerance_ms": FUTURE_TOLERANCE_MS,
-            "require_observation": True,
-            "min_stamp_ms": wall_now,
-            "require_live_lease": True,
-        }
-        if self._clock is not None:
-            sink_kwargs["clock"] = self._clock
-        if self._wall_clock is not None:
-            sink_kwargs["wall_clock"] = self._wall_clock
-        sink = ControlSink(
-            self._descriptor,
-            self._apply,
-            on_watchdog=self._on_watchdog,
-            on_abort=self._on_abort,
-            **sink_kwargs,
-        )
+        sink = self._new_sink()
 
         with self._lock:
             if self._running:
@@ -693,6 +718,10 @@ class FrankaServoPlugin:
             self._transitions = []
             self._last_outcome = None
             self._rejects = []
+            self._last_native_end = None
+            self._last_rearm_at = float("-inf")
+            self._rearm_blocked_until = 0.0
+            self._quick_native_failures = 0
             try:
                 if self._ros2 is not None:
                     self._subscribe(topic)
@@ -811,6 +840,32 @@ class FrankaServoPlugin:
         if len(self._rejects) > 20:
             self._rejects = self._rejects[-20:]
 
+    def _new_sink(self) -> ControlSink:
+        """Build a strict admission sink whose freshness boundary is now.
+
+        Used on start and on every resume, so commands stamped before the
+        current start/resume (e.g. delayed in DDS across a pause) are rejected.
+        """
+        wall_now = self._wall_clock() if self._wall_clock is not None else int(time.time() * 1000)
+        sink_kwargs = {
+            "max_ttl_ms": MAX_COMMAND_TTL_MS,
+            "future_tolerance_ms": FUTURE_TOLERANCE_MS,
+            "require_observation": True,
+            "min_stamp_ms": wall_now,
+            "require_live_lease": True,
+        }
+        if self._clock is not None:
+            sink_kwargs["clock"] = self._clock
+        if self._wall_clock is not None:
+            sink_kwargs["wall_clock"] = self._wall_clock
+        return ControlSink(
+            self._descriptor,
+            self._apply,
+            on_watchdog=self._on_watchdog,
+            on_abort=self._on_abort,
+            **sink_kwargs,
+        )
+
     def _halt(self, pause: bool):
         with self._lock:
             if not self._running:
@@ -820,7 +875,13 @@ class FrankaServoPlugin:
                     baseline = self._read_fresh_baseline(
                         self._session, self._gripper_session, timeout_s=0.0
                     )
-                    self._sink.rebase(baseline)
+                    # Fresh admission boundary at resume time, seeded from the
+                    # measured pose so the first resumed step stays bounded.
+                    sink = self._new_sink()
+                    sink.rebase(baseline)
+                    self._sink = sink
+                    self._rearm_blocked_until = 0.0
+                    self._quick_native_failures = 0
                 except Exception as exc:
                     return {"state": "error", "message": str(exc)}
             self._paused = pause
@@ -898,6 +959,7 @@ class FrankaServoPlugin:
                 "last_transition": dict(self._last_transition) if self._last_transition else None,
                 "recent_transitions": list(self._transitions),
                 "recent_rejects": list(self._rejects),
+                "last_native_end": dict(self._last_native_end) if self._last_native_end else None,
                 "topic_in": [
                     {
                         "format": "control/joint",

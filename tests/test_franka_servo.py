@@ -559,6 +559,125 @@ class FrankaServoTests(unittest.TestCase):
         self.assertIn("disconnected during command", rej_dispatch.reason.lower())
         self.assertEqual(len(arm_sess.targets), 1)
 
+    def test_resume_rejects_commands_stamped_before_resume(self):
+        started = self.plugin.dispatch(
+            "start",
+            {
+                "_tool_name": "servo",
+                "input_topic": "/vla/control/joint",
+                "robot_ip": "172.16.0.3",
+                "confirm_motion": True,
+            },
+        )
+        self.assertEqual(started["state"], "running")
+        self.clock.advance(10)
+        self.assertEqual(
+            self.plugin.ingest(make_command(self.clock, self.measured_state, seq=1)).verdict,
+            Verdict.APPLIED,
+        )
+        # A command generated before pause but delayed in transit.
+        self.clock.advance(10)
+        stale = make_command(self.clock, self.measured_state, seq=2)
+        self.plugin.dispatch("pause", {"_tool_name": "servo"})
+        self.clock.advance(20)
+        self.plugin.dispatch("resume", {"_tool_name": "servo"})
+        applied_before = len(self.applied)
+        self.clock.advance(5)
+        outcome = self.plugin.ingest(stale)
+        self.assertEqual(outcome.verdict, Verdict.REJECTED)
+        self.assertIn("predates", outcome.reason)
+        self.assertEqual(len(self.applied), applied_before)
+        # A fresh post-resume command is accepted.
+        fresh = make_command(self.clock, self.measured_state, seq=3)
+        self.assertEqual(self.plugin.ingest(fresh).verdict, Verdict.APPLIED)
+
+    def test_native_failures_are_collected_and_rearm_is_rate_limited(self):
+        class FailingNativeSession:
+            def __init__(self):
+                self.records = {}
+                self.started = 0
+                self.targets = 0
+
+            def snapshot(self):
+                return {
+                    "connected": True,
+                    "q": [0.0, -0.2, 0.0, -1.5, 0.0, 1.5, 0.0],
+                    "data_age_ms": 5,
+                    "timestamp_ms": 1000,
+                }
+
+            def start_servo(self, owner, *, max_speed_rad_s, watchdog_s):
+                self.started += 1
+                cmd = f"s{self.started}"
+                self.records[cmd] = {"status": "running", "consumed": False}
+                return cmd
+
+            def send_servo_target(self, owner, command_id, target_rad):
+                self.targets += 1
+                # Native session dies immediately (e.g. libfranka reflex).
+                self.records[command_id]["status"] = "failed"
+                self.records[command_id]["error"] = "joint_motion_generator_velocity_discontinuity"
+
+            def motion(self, command_id):
+                rec = self.records[command_id]
+                return {"status": rec["status"], "error": rec.get("error")}
+
+            def wait(self, command_id, timeout=None):
+                self.records[command_id]["consumed"] = True
+                return self.motion(command_id)
+
+            def stop_motion(self, owner=None, command_id=None):
+                return {"status": "idle"}
+
+        class Mgr:
+            def __init__(self, sess):
+                self.sess = sess
+
+            def acquire(self, ip, owner):
+                return self.sess
+
+            def release(self, ip, owner):
+                pass
+
+        sess = FailingNativeSession()
+        clock = FakeClock()
+        plugin = FrankaServoPlugin(
+            {"servo": {"gripper": False}},
+            namespace="franka",
+            ros2=object(),
+            manager=Mgr(sess),
+            clock=clock,
+            wall_clock=clock,
+        )
+        plugin._subscribe = lambda _topic: None
+        self.addCleanup(plugin.stop)
+        started = plugin.dispatch(
+            "start",
+            {
+                "_tool_name": "servo",
+                "input_topic": "/vla/control/joint",
+                "robot_ip": "172.16.0.3",
+                "confirm_motion": True,
+            },
+        )
+        self.assertEqual(started["state"], "running")
+        q = [0.0, -0.2, 0.0, -1.5, 0.0, 1.5, 0.0]
+        verdicts = []
+        for seq in range(1, 31):
+            clock.advance(33)
+            verdicts.append(plugin.ingest(make_command(clock, q, seq=seq)).verdict)
+        # One immediate re-arm is allowed, then back-to-back fast failures stop
+        # hammering SERVO_START at the 30 Hz command rate.
+        self.assertLessEqual(sess.started, 2)
+        self.assertIn(Verdict.REJECTED, verdicts)
+        # Every terminal native record that was replaced has been collected.
+        replaced = [cmd for cmd, rec in sess.records.items() if rec["status"] == "failed"]
+        self.assertTrue(all(sess.records[c]["consumed"] for c in replaced[:-1]))
+        info = plugin.dispatch("info", {"_tool_name": "servo"})
+        self.assertEqual(info["last_native_end"]["status"], "failed")
+        self.assertIn("discontinuity", info["last_native_end"]["error"])
+        self.assertIn("discontinuity", info["recent_rejects"][-1])
+
     def test_first_step_rebase_observation_requirement_and_max_ttl(self):
         # 1) Start must fail when no valid/fresh measured pose is available for rebase.
         bad_plugin = FrankaServoPlugin(
