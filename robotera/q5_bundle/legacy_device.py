@@ -445,6 +445,7 @@ class MicPlugin:
         self._release_xos_chat = False
         self._retry_thread = None
         self._retry_wakeup = threading.Event()
+        self._cancel_event = threading.Event()
         self._frames_sent = 0
         self._lock = threading.RLock()
         _Q5_MIC_PLUGIN = self
@@ -459,6 +460,27 @@ class MicPlugin:
             "topic_out": [{"topic": self._topic, "format": "audio/pcm-16k"}],
         }
 
+    @staticmethod
+    def _terminate_process(proc):
+        if proc is None:
+            return
+        try:
+            proc.terminate()
+            proc.wait(timeout=1)
+        except (OSError, subprocess.TimeoutExpired):
+            try:
+                proc.kill()
+                proc.wait(timeout=1)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        for stream in (getattr(proc, "stdout", None), getattr(proc, "stderr", None)):
+            close = getattr(stream, "close", None)
+            if close is not None:
+                try:
+                    close()
+                except OSError:
+                    pass
+
     def _release_xos_chat_route(self):
         """Release XOS chat's audio route before taking ownership with live ALSA."""
         ok, error = _q5_xos_chat_set(self._xos_http_base, "/robot/chat/quit_chat?lang=zh")
@@ -468,13 +490,13 @@ class MicPlugin:
             self._xos_http_base,
             False,
             self._chat_poll_timeout,
-            cancel_event=self._retry_wakeup,
+            cancel_event=self._cancel_event,
         )
         if not ok:
             return False, error
         # XOS reports chat OFF slightly before its ALSA capture handle closes.
         if self._chat_route_settle:
-            self._retry_wakeup.wait(self._chat_route_settle)
+            self._cancel_event.wait(self._chat_route_settle)
         return True, None
 
     def start(self, *, release_xos_chat: bool = False, _from_retry: bool = False):
@@ -490,6 +512,7 @@ class MicPlugin:
                     self._wanted = True
                     if release_xos_chat:
                         self._release_xos_chat = True
+                    self._cancel_event.clear()
                     self._retry_wakeup.clear()
                     if self._running:
                         return
@@ -540,11 +563,19 @@ class MicPlugin:
                     proc = subprocess.Popen(
                         _q5_ssh_args(_q5_mic_capture_shell(command)),
                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
+                    abort_not_wanted = False
+                    aborted = False
                     with self._lock:
                         if not self._wanted or self._running:
-                            proc.terminate()
-                            return
-                        self._process = proc
+                            abort_not_wanted = not self._wanted
+                            aborted = True
+                        else:
+                            self._process = proc
+                    if aborted:
+                        self._terminate_process(proc)
+                        if abort_not_wanted:
+                            _stop_remote_mic_capture()
+                        return
                     _raise_if_remote_process_exited(proc, "microphone")
                     with self._lock:
                         if not self._wanted:
@@ -563,17 +594,9 @@ class MicPlugin:
                         if proc is not None and self._process is proc:
                             self._running = False
                             self._process = None
-                    if proc is not None:
-                        try:
-                            proc.terminate()
-                            proc.wait(timeout=1)
-                        except (OSError, subprocess.TimeoutExpired):
-                            try:
-                                proc.kill()
-                            except OSError:
-                                pass
+                    self._terminate_process(proc)
                     if attempt < 2:
-                        self._retry_wakeup.wait(0.8)
+                        self._cancel_event.wait(0.8)
                         with self._lock:
                             if not self._wanted:
                                 return
@@ -591,19 +614,27 @@ class MicPlugin:
         self._retry_thread.start()
 
     def _retry_after_chat_releases(self):
-        while True:
-            self._retry_wakeup.wait(1.0)
-            self._retry_wakeup.clear()
+        current = threading.current_thread()
+        try:
+            while True:
+                self._retry_wakeup.wait(1.0)
+                with self._lock:
+                    if not self._wanted or self._running:
+                        if self._retry_thread is current:
+                            self._retry_thread = None
+                        return
+                    self._retry_wakeup.clear()
+                    release = self._release_xos_chat
+                if release:
+                    self.start(release_xos_chat=True, _from_retry=True)
+                else:
+                    chat_on, _ = _q5_xos_chat_is_on(self._xos_http_base)
+                    if chat_on is not True:
+                        self.start(_from_retry=True)
+        finally:
             with self._lock:
-                if not self._wanted or self._running:
-                    return
-                release = self._release_xos_chat
-            if release:
-                self.start(release_xos_chat=True, _from_retry=True)
-            else:
-                chat_on, _ = _q5_xos_chat_is_on(self._xos_http_base)
-                if chat_on is not True:
-                    self.start(_from_retry=True)
+                if self._retry_thread is current:
+                    self._retry_thread = None
 
     def _stop_capture(self):
         self._running = False
@@ -651,21 +682,14 @@ class MicPlugin:
                     self._process = None
                     if self._wanted:
                         self._schedule_retry()
-            if detached is not None:
-                try:
-                    detached.terminate()
-                    detached.wait(timeout=1)
-                except (OSError, subprocess.TimeoutExpired):
-                    try:
-                        detached.kill()
-                    except OSError:
-                        pass
+            self._terminate_process(detached)
 
     def stop(self, *, preserve_release: bool = False):
         with self._lock:
             self._wanted = False
             if not preserve_release:
                 self._release_xos_chat = False
+            self._cancel_event.set()
             self._retry_wakeup.set()
             self._stop_capture()
 

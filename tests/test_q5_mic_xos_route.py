@@ -300,7 +300,7 @@ def test_alsa_busy_transient_retries_then_succeeds():
              patch.object(ld, "_stop_remote_mic_capture"), \
              patch.object(ld, "_raise_if_remote_process_exited", side_effect=fake_check), \
              patch.object(ld.subprocess, "Popen", side_effect=lambda *a, **kw: _FakeProc()) as popen:
-            mic._retry_wakeup.wait = lambda _t=None: False
+            mic._cancel_event.wait = lambda _t=None: False
             res = mic.dispatch("start", {})
         assert res["state"] == "running"
         assert popen.call_count == 2
@@ -316,7 +316,7 @@ def test_popen_oserror_retries_and_schedules_fallback_retry():
              patch.object(ld, "_stop_remote_mic_capture"), \
              patch.object(mic, "_schedule_retry") as sched, \
              patch.object(ld.subprocess, "Popen", side_effect=OSError("spawn failed")) as popen:
-            mic._retry_wakeup.wait = lambda _t=None: False
+            mic._cancel_event.wait = lambda _t=None: False
             res = mic.dispatch("start", {})
         assert res["state"] == "idle"
         assert popen.call_count == 3
@@ -354,3 +354,46 @@ def test_retry_thread_reattempts_explicit_xos_release():
     with patch.object(mic, "start", side_effect=fake_start):
         mic._retry_after_chat_releases()
     assert calls == [(True, True)]
+
+
+def test_retry_thread_exits_clearing_handle_without_clearing_cancel_event():
+    mic = _make_mic(chat_route_settle_s=0.0)
+    mic._wanted = False
+    mic._retry_thread = threading.current_thread()
+    mic._cancel_event.set()
+    mic._retry_wakeup.wait = lambda _t=None: True
+
+    mic._retry_after_chat_releases()
+
+    assert mic._retry_thread is None
+    assert mic._cancel_event.is_set() is True
+
+
+def test_stop_during_popen_terminates_reaps_and_stops_remote_capture():
+    mic = _make_mic(chat_route_settle_s=0.0)
+    stop_remote_calls = []
+
+    class _CountingProc(_FakeProc):
+        def __init__(self):
+            super().__init__()
+            self.waited = False
+
+        def wait(self, timeout=None):
+            del timeout
+            self.waited = True
+
+    proc = _CountingProc()
+
+    def stop_on_popen(*_a, **_kw):
+        with patch.object(ld, "_stop_remote_mic_capture", side_effect=lambda: stop_remote_calls.append("inner")):
+            mic.stop()
+        return proc
+
+    with patch.object(ld, "_q5_xos_chat_is_on", return_value=(False, None)), \
+         patch.object(ld, "_stop_remote_mic_capture", side_effect=lambda: stop_remote_calls.append("outer")), \
+         patch.object(ld.subprocess, "Popen", side_effect=stop_on_popen):
+        mic.dispatch("start", {})
+
+    assert proc.closed.is_set()
+    assert proc.waited is True
+    assert stop_remote_calls == ["outer", "inner", "outer"]
