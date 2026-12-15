@@ -1,21 +1,7 @@
-# M20 Pro native navigation task feedback
+# M20 Pro Native navigation command and feedback
 
-This is a scope and acceptance draft. Implementation, device validation, and deployment are pending.
+Explicitly rejects unsupported actions instead of falling through to a goal. Validates finite coordinates, movement options and a non-negative map identifier before dispatch, and annotates the goal response as a command acknowledgement rather than arrival. The existing map ID zero remains the default.
 
-## Current behavior
+## Remaining device validation
 
-The existing `M20ProNavigationPlugin.dispatch` passes raw goal, cancel, status, and localization requests and hardcodes `MapID` to `0`. [#752](https://github.com/4paradigm/phanthymotus-driver/pull/752) describes the navigation acceptance scope.
-
-## Proposed scope
-
-Use the verified active vendor map identifier in the native navigation contract. Verify that task identity and terminal results can be matched to a request. Expose accepted, in-progress, arrived, cancelled, failed, or unknown outcomes only where the vendor feedback supports them. Validate action routing and maintain the existing control arbitration contract.
-
-## Acceptance checks
-
-- Replay accepted, failed, cancelled, timed-out and unrecognized feedback. An acknowledgement must never be reported as arrival.
-- Reject invalid actions and requests with an unavailable or mismatched map before sending a command.
-- On authorized hardware, verify task arrival and cancellation separately in a controlled setting.
-
-## Implementation gates
-
-Keep the existing control safeguards. Coordinate with #752 and the M20 chassis arbitration work before enabling a runtime change.
+Confirm native task identity, active-map identity and terminal status codes on an authorized installation. This change does not claim verified completion or cancellation.

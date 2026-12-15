@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import math
 import threading
 import time
 
@@ -534,16 +535,38 @@ class M20ProNavigationPlugin:
     def get_tool(self):
         return tool("navigation", "actuator", "仅 M20 Pro：原生单点导航、取消、状态与定位初始化", action_schema(
             {"goal": (["x", "y", "yaw"], "下发单点导航"), "cancel": ([], "取消任务"), "status": ([], "查询任务状态"), "localize": (["x", "y", "yaw"], "初始化定位")},
-            {"x": {"type": "number"}, "y": {"type": "number"}, "z": {"type": "number"}, "yaw": {"type": "number"}, "point_type": {"type": "integer"}, "gait": {"type": "string", "enum": ["agile_flat", "agile_stairs"]}, "speed": {"type": "integer", "minimum": 0, "maximum": 2}, "reverse": {"type": "boolean"}, "avoid_obstacles": {"type": "boolean"}, "autonomous": {"type": "boolean"}},
+            {"x": {"type": "number"}, "y": {"type": "number"}, "z": {"type": "number"}, "yaw": {"type": "number"}, "map_id": {"type": "integer", "minimum": 0}, "point_type": {"type": "integer"}, "gait": {"type": "string", "enum": ["agile_flat", "agile_stairs"]}, "speed": {"type": "integer", "minimum": 0, "maximum": 2}, "reverse": {"type": "boolean"}, "avoid_obstacles": {"type": "boolean"}, "autonomous": {"type": "boolean"}},
         ))
     def start(self): pass
     def stop(self): pass
     def dispatch(self, action, args):
         if action == "cancel": return self.nodes.native.request(1004, 1)
         if action == "status": return self.nodes.native.request(1007, 1)
-        if action == "localize": return self.nodes.native.request(2101, 1, {"PosX": args["x"], "PosY": args["y"], "PosZ": args.get("z", 0), "Yaw": args["yaw"]})
-        items = {"Value": 0, "MapID": 0, "PosX": args["x"], "PosY": args["y"], "PosZ": args.get("z", 0), "AngleYaw": args["yaw"], "PointInfo": args.get("point_type", 1), "Gait": GAITS[args.get("gait", "agile_flat")], "Speed": args.get("speed", 0), "Manner": int(bool(args.get("reverse", False))), "ObsMode": 0 if args.get("avoid_obstacles", True) else 1, "NavMode": int(bool(args.get("autonomous", True)))}
-        return self.nodes.native.request(1003, 1, items)
+        if action not in ("goal", "localize"):
+            return {"state": "error", "error": "unsupported_action"}
+        x, y, z, yaw = args.get("x"), args.get("y"), args.get("z", 0), args.get("yaw")
+        if not all(type(v) in (int, float) and math.isfinite(v) for v in (x, y, z, yaw)):
+            return {"state": "error", "error": "invalid_pose"}
+        if action == "localize":
+            return self.nodes.native.request(2101, 1, {"PosX": x, "PosY": y, "PosZ": z, "Yaw": yaw})
+        map_id = args.get("map_id", 0)
+        speed, point_type = args.get("speed", 0), args.get("point_type", 1)
+        gait = args.get("gait", "agile_flat")
+        if type(map_id) is not int or map_id < 0:
+            return {"state": "error", "error": "invalid_map_id"}
+        if (type(speed) is not int or not 0 <= speed <= 2 or type(point_type) is not int
+                or gait not in ("agile_flat", "agile_stairs")
+                or any(key in args and type(args[key]) is not bool
+                       for key in ("reverse", "avoid_obstacles", "autonomous"))):
+            return {"state": "error", "error": "invalid_goal_options"}
+        items = {"Value": 0, "MapID": map_id, "PosX": x, "PosY": y, "PosZ": z,
+                 "AngleYaw": yaw, "PointInfo": point_type, "Gait": GAITS[gait], "Speed": speed,
+                 "Manner": int(args.get("reverse", False)), "ObsMode": 0 if args.get("avoid_obstacles", True) else 1,
+                 "NavMode": int(args.get("autonomous", True))}
+        reply = self.nodes.native.request(1003, 1, items)
+        result = dict(reply) if isinstance(reply, dict) else {"state": "invalid_reply"}
+        result["arrival_confirmed"] = False
+        return result
 
 
 def build_plugins(config, namespace, ros2):
