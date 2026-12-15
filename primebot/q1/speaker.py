@@ -21,6 +21,8 @@ BLOCK_BYTES = 640  # 20 ms of mono PCM16 at 16 kHz
 LIVE_MIC_TOPIC = "/remote_control/mic"
 LIVE_BLOCK_BYTES = 1024  # One 32 ms remote_mic frame.
 LIVE_MAX_QUEUE_AGE_S = 0.08
+LIVE_PULSE_PREROLL_S = 0.112  # Absorb a late Wi-Fi burst before the first write.
+LIVE_PULSE_QUEUE_LIMIT_S = 0.128  # Include the initial reserve and 16 ms scheduling slack.
 LIVE_MAX_BLOCKS = 8  # One legacy 4096-sample browser burst.
 LIVE_MAX_BURST_S = LIVE_MAX_BLOCKS * LIVE_BLOCK_BYTES / INPUT_BYTES_PER_SECOND
 MAX_STAMP_AGE_NS = 10_000_000_000
@@ -54,6 +56,8 @@ class Stream:
     def __init__(self, open_output, *, live=False, open_immediately=False):
         self.open_output = open_output
         self.live = live
+        self.preroll = live and open_immediately
+        self.queue_limit = LIVE_PULSE_QUEUE_LIMIT_S if self.preroll else LIVE_MAX_QUEUE_AGE_S
         self.blocks = queue.Queue(maxsize=LIVE_MAX_BLOCKS if live else 200)
         self.stopping = Event()
         self.received = self.sent = self.dropped = self.invalid = 0
@@ -168,7 +172,7 @@ class Stream:
         if self.output is None:
             self._connect()
         queue_wait = time.monotonic() - arrival
-        if self.live and queue_wait > LIVE_MAX_QUEUE_AGE_S:
+        if self.live and queue_wait > self.queue_limit:
             self.dropped += len(block) // 2
             return
         pcm = self.resample.convert(block)
@@ -207,10 +211,17 @@ class Stream:
                 if block is None:
                     self._disconnect(finish=True)
                     continue
+                # Let incoming PCM build a small reserve once. The Pulse writer
+                # then paces the stream through its writable-space callback.
+                if self.preroll:
+                    self.preroll = False
+                    remaining = arrival + LIVE_PULSE_PREROLL_S - time.monotonic()
+                    if remaining > 0 and self.stopping.wait(remaining):
+                        break
                 if not self.live and self.stopping.wait(max(0.0, self.next_send - time.monotonic())):
                     break
                 now = time.monotonic()
-                if now < retry_after or (self.live and now - arrival > LIVE_MAX_QUEUE_AGE_S):
+                if now < retry_after or (self.live and now - arrival > self.queue_limit):
                     self.dropped += len(block) // 2
                     continue
                 idle = now

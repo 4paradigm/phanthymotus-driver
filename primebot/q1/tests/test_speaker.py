@@ -22,7 +22,7 @@ from common.vendor_runtime import DualDomainROS2
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from pulse_playback import PulsePlayback
-from speaker import SpeakerCard, Stream
+from speaker import LIVE_PULSE_PREROLL_S, SpeakerCard, Stream
 
 try:
     from aimdk_msgs.msg import CommonState
@@ -52,6 +52,40 @@ def _make_chunk(pcm, stamp_sec=0):
 
 
 class SpeakerTest(unittest.TestCase):
+    def test_live_pulse_builds_one_reserve_and_still_rejects_stale_input(self):
+        output = Mock()
+        played = threading.Event()
+        samples = []
+
+        def sendall(pcm):
+            samples.append(struct.unpack("<h", pcm[-2:])[0])
+            if len(samples) == 2:
+                played.set()
+            return len(pcm)
+
+        output.sendall.side_effect = sendall
+        with patch("speaker.time") as clock:
+            clock.monotonic.return_value = 10.0
+            clock.time_ns.return_value = 1_100_000_000
+            stream = Stream(lambda: output, live=True, open_immediately=True)
+
+            def advance(seconds):
+                clock.monotonic.return_value += seconds
+                return False
+
+            try:
+                with patch.object(stream.stopping, "wait", side_effect=advance) as wait:
+                    stream.offer(_make_chunk(struct.pack("<h", 5) * 512, stamp_sec=1))
+                    stream.offer(_make_chunk(struct.pack("<h", 10) * 512))
+                    stream.offer(_make_chunk(struct.pack("<h", 20) * 512))
+                    self.assertTrue(played.wait(2))
+                    wait.assert_called_once()
+                    self.assertAlmostEqual(wait.call_args.args[0], LIVE_PULSE_PREROLL_S)
+            finally:
+                stream.close()
+        self.assertEqual(samples, [10, 20])
+        self.assertEqual(stream.dropped, 512)
+
     def test_live_stream_drops_old_audio_and_counts_unwritten_samples(self):
         first_write = threading.Event()
         resume_output = threading.Event()

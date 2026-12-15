@@ -222,10 +222,12 @@ converts 16 kHz mono S16LE PCM to the 48 kHz mono S16LE format used for playback
 - `info` reports the input topic, sample counts, dropped samples and playback
   errors. With Pulse it also reports the negotiated buffer duration.
 
-For live input on `/remote_control/mic`, the driver uses DDS depth 8, queues up
-to one legacy browser burst (eight 32 ms blocks). Frames in a burst keep their playback order, and frames more than 80 ms late for their scheduled time are dropped. With Pulse it
-opens the stream before subscribing and writes as space becomes available. File
-and TTS streams retain paced playback.
+For live input on `/remote_control/mic`, the driver uses DDS depth 8 and queues up
+to eight 32 ms blocks. It rejects incoming frames older than 80 ms. Live Pulse
+playback opens before subscribing and builds a 112 ms reserve once at startup
+to absorb Wi-Fi jitter. The writer skips blocks more than 128 ms behind schedule,
+including that reserve. The live TCP queue limit is 80 ms. File and TTS streams
+retain paced playback.
 
 Onboard, the default backend sends PCM to the vendor TCP endpoint at `127.0.0.1:6001`
 and calls the SDK volume services through the shared vendor link. On an external Jetson Orin connected via the wired
