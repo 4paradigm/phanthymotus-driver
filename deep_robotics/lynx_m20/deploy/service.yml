@@ -1,0 +1,14 @@
+deep-robotics-lynx-m20:
+  image: __IMAGE__
+  container_name: embodied-deep-robotics-lynx-m20
+  network_mode: host
+  volumes:
+    - /opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro
+  environment:
+    M20_CORE_FASTDDS_PROFILE: /opt/phanthy-motus/dds-local.xml
+  logging:
+    driver: local
+    options:
+      max-size: "10m"
+      max-file: "3"
+  restart: unless-stopped

@@ -67,6 +67,9 @@ OWN_PROFILE = {
                               'robot-interface profile; core-domain publishers run in '
                               'separate spawned processes using a loopback-only profile '
                               'and bounded IPC queues (domain_bridge.py).',
+    'deep_robotics/lynx_m20': 'the parent owns robot DDS; a spawned Core publisher '
+                              'loads the validated fleet loopback profile via '
+                              'M20_CORE_FASTDDS_PROFILE and bounded IPC (domain_bridge.py).',
 }
 
 REQUIRED_ENV = {

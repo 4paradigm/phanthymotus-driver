@@ -6,7 +6,7 @@ hardware_model: "lynx-m20"
 image_name: deep-robotics-lynx-m20
 port: 15716
 mcp_url: "http://localhost:15716/mcp"
-description: "Lynx M20 official ROS 2/Fast DDS motion and perception interfaces, native basic_server TCP/UDP control, and Standard/Pro capability isolation"
+description: "Lynx M20 official ROS 2/Fast DDS motion and perception interfaces, dual-battery monitoring, native basic_server TCP/UDP control, and Standard/Pro capability isolation"
 build_context_extras:
   - ../../common
 # Cards this bundle exposes, for resource-center's driver marketplace listing.
@@ -17,6 +17,7 @@ build_context_extras:
 # config.yaml currently sets model_variant: "standard".
 cards:
   - { name: state,                 type: sensor }
+  - { name: battery,               type: sensor, multiInstance: false }
   - { name: motion_info,           type: sensor }
   - { name: imu,                   type: sensor }
   - { name: lidar,                 type: sensor }
