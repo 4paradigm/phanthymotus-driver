@@ -36,11 +36,12 @@ def depth_coverage(data):
 
 
 def frame_key(msg):
+    """Return the source timestamp; frame_id names may differ across streams."""
     stamp = msg.header.stamp
-    if (not msg.header.frame_id or stamp.sec < 0 or not 0 <= stamp.nanosec < 10**9
+    if (stamp.sec < 0 or not 0 <= stamp.nanosec < 10**9
             or not (stamp.sec or stamp.nanosec)):
         return None
-    return msg.header.frame_id, stamp.sec, stamp.nanosec
+    return stamp.sec, stamp.nanosec
 
 
 def resolve_topics(args):
@@ -80,6 +81,7 @@ class NavigationPreflight:
         self._samples = {}
         self._rgb_frames = deque(maxlen=180)
         self._depth_key = None
+        self._depth_frame_id = ""
 
     def get_tool(self):
         topic_name = {"type": "string", "pattern": f"^{TOPIC.pattern}$"}
@@ -165,6 +167,7 @@ class NavigationPreflight:
             self._samples.clear()
             self._rgb_frames.clear()
             self._depth_key = None
+            self._depth_frame_id = ""
             return {"state": "idle"}
 
     def _observe(self, generation, kind, msg):
@@ -203,9 +206,10 @@ class NavigationPreflight:
             if generation != self._generation:
                 return
             if kind == "rgb" and key is not None:
-                self._rgb_frames.append((key, received))
+                self._rgb_frames.append((key, msg.header.frame_id, received))
             if kind == "depth":
                 self._depth_key = key
+                self._depth_frame_id = msg.header.frame_id
             if kind in ("rgb", "depth"):
                 details["has_frame_stamp"] = key is not None
             self._samples[kind] = Observation(received, error, details)
@@ -241,23 +245,42 @@ class NavigationPreflight:
                     state = "stale"
                 streams[kind] = {"state": state, "arrival_age_ms": None if age is None else round(age * 1000),
                                  "error": sample.error, **sample.details}
+            recent_rgb = [(key, frame_id, arrived)
+                          for key, frame_id, arrived in self._rgb_frames
+                          if now - arrived <= 2.0]
+            paired_frames = [(frame_id, arrived) for key, frame_id, arrived in recent_rgb
+                             if key == self._depth_key]
             paired = (streams["rgb"]["state"] == streams["depth"]["state"] == "ok"
-                      and self._depth_key is not None and any(
-                          key == self._depth_key and now - arrived <= 2.0
-                          for key, arrived in self._rgb_frames))
+                      and self._depth_key is not None and bool(paired_frames))
+            nearest_delta_ms = None
+            if self._depth_key is not None and recent_rgb:
+                depth_ns = self._depth_key[0] * 1_000_000_000 + self._depth_key[1]
+                nearest_delta_ms = round(min(
+                    abs(key[0] * 1_000_000_000 + key[1] - depth_ns)
+                    for key, _frame_id, _arrived in recent_rgb) / 1_000_000)
+            frame_id_match = (any(frame_id == self._depth_frame_id
+                                  for frame_id, _arrived in paired_frames)
+                              if paired else False)
             source = self._camera.source if self._camera else "unknown"
             intrinsics_declared = bool(self._camera and self._camera.K and source != "unknown"
                                        and self._camera.K[0] > 0 and self._camera.K[4] > 0)
-            blockers = [f"{kind}:{status['state']}" for kind, status in streams.items() if status["state"] != "ok"]
+            input_blockers = [f"{kind}:{status['state']}"
+                              for kind, status in streams.items()
+                              if status["state"] != "ok"]
             if not paired:
-                blockers.append("rgb_depth_frame_unverified")
+                input_blockers.append("rgb_depth_frame_unverified")
+            blockers = list(input_blockers)
             if not intrinsics_declared:
                 blockers.append("camera_intrinsics_missing")
             return {
                 "state": "running" if self._topics else "idle",
-                "input_checks_passed": not blockers,
+                "input_checks_passed": not input_blockers,
+                "input_blockers": input_blockers,
+                "navigation_ready": not blockers,
                 "blockers": blockers,
                 "rgb_depth_header_match": paired,
+                "rgb_depth_frame_id_match": frame_id_match,
+                "rgb_depth_stamp_delta_ms": nearest_delta_ms,
                 "camera_intrinsics_declared": intrinsics_declared,
                 "camera_info_source": source,
                 "streams": streams,

@@ -8,11 +8,11 @@
 | `visual_depth` | `image/depth-zlib`，话题为 `<RGB topic>/visual_depth` |
 | `loco_state` | `state/odom` |
 
-`streams.*.state` 有四种状态：`waiting` 尚未收到数据，`ok` 近期收到并通过载荷检查，`invalid` 格式或内容无效，`stale` 数据已过期。`arrival_age_ms` 用接收端单调时钟测量。`rgb_depth_header_match` 要求 `frame_id` 与时间戳均相等，以核对深度的源图身份。`camera_intrinsics_declared` 检查 RGB 卡是否提供有效的内参声明。`input_checks_passed` 汇报这些输入检查。
+`streams.*.state` 有四种状态：`waiting` 尚未收到数据，`ok` 近期收到并通过载荷检查，`invalid` 格式或内容无效，`stale` 数据已过期。`arrival_age_ms` 用接收端单调时钟测量。`rgb_depth_header_match` 用 RGB 与深度图的 ROS 源时间戳精确匹配同一帧；不同的 `frame_id` 会单独显示在 `rgb_depth_frame_id_match`，不会单独导致失败。`rgb_depth_stamp_delta_ms` 显示深度与最近 RGB 帧的时间差。没有有效时间戳时仍报告 `rgb_depth_frame_unverified`。`input_checks_passed` 只表示三路输入健康且 RGB/深度帧已匹配；`navigation_ready` 还要求有可信的相机内参。内参缺失时 `camera_intrinsics_missing` 会继续保留在 `blockers` 中。
 
 ## 监控面板
 
-启动包含 `navi_preflight` 的画布后，在 DATA STREAMS 中打开 `navi_preflight` 面板并切到「最新」。卡片每秒向 `/primebot_q1/navi_preflight` 发布一条 `data/json` 状态。面板显示 `input_checks_passed`、`blockers`、三路各自的状态和样本年龄，以及深度有效像素比例。停止卡片后，状态会更新为 `idle`，三路数据回到 `waiting`。
+启动包含 `navi_preflight` 的画布后，在 DATA STREAMS 中打开 `navi_preflight` 面板并切到「最新」。卡片每秒向 `/primebot_q1/navi_preflight` 发布一条 `data/json` 状态。面板显示 `input_checks_passed`、`navigation_ready`、`input_blockers` 与 `blockers`、RGB/深度帧诊断、三路各自的状态和样本年龄，以及深度有效像素比例。停止卡片后，状态会更新为 `idle`，三路数据回到 `waiting`。
 
 如果画布上已有旧版 `q1_navigation_preflight` 节点，升级镜像后请换成 `navi_preflight` 并重新接入三路输入。
 
