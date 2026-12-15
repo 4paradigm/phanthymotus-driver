@@ -32,6 +32,13 @@ protocol = load("lynx_m20_basic_server", DRIVER / "basic_server.py")
 m20 = load("lynx_m20_contract", DRIVER / "device.py")
 
 
+def load_entry():
+    # main.py does `from device import ...`; other drivers' tests leave their own
+    # top-level `device` in sys.modules, so pin it to M20's for the import.
+    with patch.dict(sys.modules, {"device": m20}):
+        return load("m20_entry", DRIVER / "main.py")
+
+
 class FakeNative:
     def __init__(self): self.velocity_calls = []
     def request(self, message_type, command, items=None):
@@ -498,7 +505,7 @@ class LynxM20LidarDeploymentTests(unittest.TestCase):
 
     def test_robot_and_core_use_separate_profiles(self):
         from xml.etree import ElementTree as ET
-        entry = load("m20_entry", DRIVER / "main.py")
+        entry = load_entry()
         bridge = load("m20_bridge", DRIVER / "domain_bridge.py")
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -570,7 +577,7 @@ class LynxM20LidarDeploymentTests(unittest.TestCase):
         core.ready.clear.assert_called_once()
 
     def test_robot_dds_rejects_unassigned_address(self):
-        entry = load("m20_entry", DRIVER / "main.py")
+        entry = load_entry()
         with (TemporaryDirectory() as tmp, patch.dict(os.environ, {}, clear=True),
               patch.object(entry.socket, "socket") as factory):
             factory.return_value.__enter__.return_value.bind.side_effect = OSError("not assigned")

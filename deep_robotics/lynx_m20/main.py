@@ -31,7 +31,7 @@ def configure_robot_dds(config, directory):
         raise ValueError(f"Cannot select the robot DDS address: {exc}") from exc
     if address.is_loopback or address.is_unspecified or address.is_multicast:
         raise ValueError(f"Expected a unicast robot interface, got {address}")
-    template = Path(__file__).with_name("fastdds-pro.xml.in").read_text(encoding="utf-8")
+    template = Path(__file__).with_name("fastdds-robot.xml.in").read_text(encoding="utf-8")
     profile = directory / "robot-fastdds.xml"
     profile.write_text(template.replace("@ROBOT_IPV4@", str(address)), encoding="utf-8")
     os.environ["FASTRTPS_DEFAULT_PROFILES_FILE"] = str(profile)
