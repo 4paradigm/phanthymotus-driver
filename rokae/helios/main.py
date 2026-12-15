@@ -23,6 +23,7 @@ from .joint_move import HeliosJointMove, TOOL_NAME
 from .joint_controller import InexJointController
 from .relative_move import HeliosRelativeMove
 from .audio import HeliosMic, HeliosSpeaker
+from .head import HeliosHead
 
 
 def main():
@@ -49,6 +50,7 @@ def main():
                HeliosImu(config, namespace, ros2),
                HeliosOdometry(config, namespace, ros2, client=chassis["speed_feedback"]),
                HeliosRelativeMove(config),
+               HeliosHead(config, motion_gate=motion_gate),
                HeliosJointMove(config, controller=arm_control),
                ArmTeach(config, motion_gate=motion_gate), TrajectoryTeach(config, motion_gate=motion_gate),
                HeliosMic(config, namespace, ros2),

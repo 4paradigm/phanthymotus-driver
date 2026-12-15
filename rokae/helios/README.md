@@ -12,6 +12,7 @@
 | `imu` | sensor | 头部和胸部相机的加速度、角速度及估算四元数，各自以约 10 Hz 发布 JSON |
 | `model` | resource | 运行时读取本机 iNex 的 URDF，骨架渲染器自动调用 |
 | `loco_relative_move` | actuator | 按起始机体系前进 / 左移后转向，闭环到位后通过 ACP 完成 |
+| `head_gesture` | actuator | 点头、摇头、左右观察、回正和取消，结果在画布卡片内查看 |
 | `mic` | sensor | AIUI 麦克风阵列选定声道，`audio/pcm-16k`，接 Perception ASR |
 | `speaker` | actuator | 播放 `audio/pcm-16k`（如 Perception TTS），见 [AUDIO_INTERFACE.md](AUDIO_INTERFACE.md) |
 | `arm_control` | actuator | 单臂七轴关节运动与双臂复位，默认启用 iNex 后端 |
@@ -159,6 +160,26 @@ image='<Bot 构建的 Helios 镜像完整名称>'
 默认读取上身 `ws://192.168.0.161:8888/ws` 及底盘 `ws://192.168.0.100/ws/AGVInfo`。可通过共享配置 `state_url` / `battery_state_url`，或环境变量 `HELIOS_STATE_URL` / `HELIOS_BATTERY_STATE_URL` 覆盖；`battery` 与 `loco_state` 共用同一条底盘订阅。地址字段声明为敏感配置，避免打包 Solution 时公开私有地址。
 
 `config.yaml` 控制发布、过期、连接和重连时间。MCP 仅监听 `127.0.0.1:15747`，ROS domain 42，复用 `common/vendor_runtime.py` 注册到 Core。传感器通过 WebSocket 只读订阅。示教卡通过 iNex 执行单臂模式切换与回放。里程计位姿与相对移动由镜像内的 VMR 客户端（`/opt/vmr-sdk`）在独立的 Python 3.12（`/opt/sdk-python`）子进程中读取，ROS 进程仍用基础镜像的 Python；两者均从 COS 下载并校验 SHA-256，机身无需准备 SDK 目录。SDK 地址默认 `192.168.0.100:9003`，由 `odometry_sdk_host` / `odometry_sdk_port` 覆盖。
+
+## 头部动作
+
+将 `head_gesture` 拖到画布，选择动作并确认后执行。卡片默认使用本机 iNex WebSocket `ws://127.0.0.1:8888/ws`。部署时也可显式设置 `HELIOS_HEAD_CONTROL_URL`，直接运行 Driver 时可设置 `config.yaml` 的 `head_control_url`。将卡片的 **Head Control** 设为 **Disabled** 会禁止新的头部动作并请求取消正在执行的动作。
+
+头部动作与单臂示教、回放互斥，忙时直接拒绝请求。执行时，卡片申请空闲的 iNex 控制权，检查急停、位置控制模式、规划器状态及软限位。动作需要移动且头部未上电时，卡片通过 iNex 只给头部上电，等待上电反馈后开始动作。动作结束时释放控制权，头部保持上电。控制权由其他会话持有时，先由当前操作员释放。
+
+| 参数 | 范围 | 默认值 |
+|---|---|---|
+| `nod_amplitude` | 点头正向俯仰，大于 0.5°，最大 40° | 12° |
+| `shake_amplitude`、`scan_amplitude` | 每侧偏航，大于 0.5°，最大 90° | 25° |
+| `speed` | 0.25–25°/s | 25°/s |
+| `cycles` | 1–5 次，整数 | 2 |
+| `scan_hold` | 每侧到位后停留 0.2–3 秒 | 1 秒 |
+
+偏航和俯仰的标称范围分别为 −90° 至 90°、−30° 至 40°，取自原厂 Helios-2.1 URDF。每次执行前读取 iNex 当前软限位，动作目标必须落在两者的交集内。速度取自 iNex 位置控制上限 `head_joint_max_vel_deg_s` 和网页支持的 1%–100% 比例。0.5° 是驱动的到位容差。幅度、速度、次数与停留时间的组合预计超过单次执行时限时，卡片会拒绝执行。
+
+执行 `nod`、`shake`、`scan` 或 `reset` 前，请确认头部周围安全并允许上电，在画布的 `CONFIRM_MOTION` 字段输入 `true`。通过 MCP 调用时传入布尔值 `confirm_motion: true`。`cancel` 可直接执行。
+
+`reset` 将头部回到中位。`cancel` 请求取消当前动作。动作受理后返回 `action_id`、按偏航和俯仰排列的 `targets_deg` 及 `speed_deg_s`。完成、失败或取消时，驱动按该 ID 向 Core 回报最终状态。
 
 ## RGB 相机
 
