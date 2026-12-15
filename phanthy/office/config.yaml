@@ -12,5 +12,5 @@ plugins:
     page_url: ""
     printer: ""
     list_timeout_s: 45      # under Agent Core's 60 s limit for an actuator call
-    print_timeout_s: 100    # 打印任务上限；更大也会按 100 秒截断（100 + SSH/ACP 20 = 120 秒回执窗口）
+    print_timeout_s: 90     # 打印任务上限；更大也会按 90 秒截断（90 + SSH/ACP/调度 30 = 120 秒回执窗口）
     known_hosts: /opt/phanthy-motus/data/visitor_badge/known_hosts

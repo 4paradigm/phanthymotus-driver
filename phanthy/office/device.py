@@ -39,7 +39,7 @@ _DETECT_MESSAGES = {"preparing": "正在安装或升级前台电脑上的程序�
 PRINT_DEADLINE_S = 120
 # The job itself stops short of the barrier so result transport and the ACP
 # POST fit inside the advertised window instead of arriving after it.
-PRINT_JOB_S = 100
+PRINT_JOB_S = 90
 
 
 def build_plugins(config: dict) -> list:
@@ -67,7 +67,7 @@ class VisitorBadgePlugin:
         self._cfg = {"host": "", "user": "", "password": "", "port": 22, "page_url": "", "printer": ""}
         self._cfg.update({k: cfg[k] for k in _CONFIG_KEYS if k in cfg})
         self._list_timeout_s = float(cfg.get("list_timeout_s", 45))
-        self._print_timeout_s = float(cfg.get("print_timeout_s", 100))
+        self._print_timeout_s = float(cfg.get("print_timeout_s", 90))
         self._known_hosts = str(cfg.get("known_hosts", "/opt/phanthy-motus/data/visitor_badge/known_hosts"))
         self._printing = False
         self._installer: threading.Thread | None = None

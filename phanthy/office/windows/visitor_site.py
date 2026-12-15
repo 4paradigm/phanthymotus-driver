@@ -434,23 +434,57 @@ def printer_problem(name: str = "") -> str:
     return ""
 
 
-def queued_job_problem(name: str = "") -> str:
-    """A stuck job for `name` in the Windows spooler, or "" when none is."""
-    quoted = name.replace("'", "''")
+def _queue_name(name: str) -> str:
+    """The printer name to match in the spooler, quoted for PowerShell."""
+    if name:
+        return name.replace("'", "''")
+    # Resolve the default printer here so another queue is not blamed.
+    return _powershell(
+        "(Get-CimInstance Win32_Printer | Where-Object Default | Select-Object -First 1).Name"
+    ).stdout.strip().replace("'", "''")
+
+
+def queued_job_ids(name: str = "") -> set[int]:
+    """Job ids already queued for `name`, captured before a print is clicked."""
+    quoted = _queue_name(name)
     if not quoted:
-        # Resolve the default printer here so another queue is not blamed.
-        quoted = _powershell(
-            "(Get-CimInstance Win32_Printer | Where-Object Default | Select-Object -First 1).Name"
-        ).stdout.strip().replace("'", "''")
+        return set()
     jobs = _powershell(
         "Get-CimInstance Win32_PrintJob -ErrorAction SilentlyContinue | "
-        f"Where-Object {{ $_.Name -like '*{quoted}*' }} | ForEach-Object {{ $_.JobStatus }}")
+        f"Where-Object {{ $_.Name -like '*{quoted}*' }} | ForEach-Object {{ $_.JobId }}")
+    if jobs.returncode:
+        return set()
+    ids = set()
+    for line in jobs.stdout.splitlines():
+        try:
+            ids.add(int(line.strip()))
+        except ValueError:
+            continue
+    return ids
+
+
+def queued_job_problem(name: str = "", ignore: set[int] | frozenset = frozenset()) -> str:
+    """A stuck job this print created, or "" when none is.
+
+    `ignore` holds the job ids that were already queued before the click: an
+    old paused/error job must not be blamed on this badge and cause a retry.
+    """
+    quoted = _queue_name(name)
+    if not quoted:
+        return ""
+    jobs = _powershell(
+        "Get-CimInstance Win32_PrintJob -ErrorAction SilentlyContinue | "
+        f"Where-Object {{ $_.Name -like '*{quoted}*' }} | "
+        "ForEach-Object { \"$($_.JobId)|$($_.JobStatus)\" }")
     if jobs.returncode:
         return ""   # the spooler check is advisory; a failed query is not a failure
     for line in jobs.stdout.splitlines():
+        job_id, _, status_text = line.strip().partition("|")
         try:
-            status = int(line.strip())
+            job_id, status = int(job_id), int(status_text)
         except ValueError:
+            continue
+        if job_id in ignore:
             continue
         for bit, reason in sorted(_JOB_STATUS_BITS.items()):
             if status & bit:
@@ -913,12 +947,14 @@ class VisitorSite:
         if not action.count():
             raise SiteError("print_action_missing", "页面上没有“打印访客贴”操作")
         before = set(self._context.pages)
+        before_jobs = queued_job_ids(printer)
         action.click(timeout=5000)
         submitted = self._wait_print_submitted(page, before)
         # Record where the site put the visitor, but do not wait for 已入场.
         status = self._refreshed_status(page, visit, day, seconds=2)
         # The page said it printed; the spooler is what can still say otherwise.
-        problem = printer_problem(printer) or queued_job_problem(printer)
+        # Only a job this attempt queued is evidence about this badge.
+        problem = printer_problem(printer) or queued_job_problem(printer, before_jobs)
         for extra in set(self._context.pages) - before:
             try:
                 extra.close()

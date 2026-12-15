@@ -1079,12 +1079,18 @@ def test_printer_problem_only_reports_explicit_errors(monkeypatch):
 
 
 def test_queued_job_problem_reports_stuck_spool_jobs(monkeypatch):
-    monkeypatch.setattr(visitor_site, "_powershell", lambda *a, **k: _ps(stdout="0\n"))
+    monkeypatch.setattr(visitor_site, "_powershell", lambda *a, **k: _ps(stdout="7|0\n"))
     assert visitor_site.queued_job_problem("QL") == ""
-    monkeypatch.setattr(visitor_site, "_powershell", lambda *a, **k: _ps(stdout="64\n"))
+    monkeypatch.setattr(visitor_site, "_powershell", lambda *a, **k: _ps(stdout="7|64\n"))
     assert visitor_site.queued_job_problem("QL") == "缺纸"
-    monkeypatch.setattr(visitor_site, "_powershell", lambda *a, **k: _ps(stdout="16\n"))   # Printing, not an error
+    monkeypatch.setattr(visitor_site, "_powershell", lambda *a, **k: _ps(stdout="7|16\n"))   # Printing, not an error
     assert visitor_site.queued_job_problem("QL") == ""
+
+
+def test_queued_job_problem_ignores_jobs_that_were_already_there(monkeypatch):
+    monkeypatch.setattr(visitor_site, "_powershell", lambda *a, **k: _ps(stdout="7|64\n8|0\n"))
+    assert visitor_site.queued_job_problem("QL", {7}) == ""   # old paper-out job ignored
+    assert visitor_site.queued_job_problem("QL", set()) == "缺纸"
 
 
 def _worker_printing(site_status, submitted, problem):
@@ -1133,7 +1139,7 @@ def test_the_completion_timeout_matches_the_bounded_print_deadline():
     assert schema["x-completion"]["timeout"] == device.PRINT_DEADLINE_S == 120
     # The job ends at PRINT_JOB_S, FrontDesk.job adds 15 s for SSH, and the
     # ACP POST gets the rest: the whole budget must fit the barrier.
-    assert device.PRINT_JOB_S + 15 + 5 <= device.PRINT_DEADLINE_S
+    assert device.PRINT_JOB_S + 15 + 5 <= device.PRINT_DEADLINE_S - 10
 
 
 def test_an_expired_login_snapshot_is_removed(tmp_path):
@@ -1158,7 +1164,8 @@ def test_print_badge_returns_the_post_print_printer_problem(monkeypatch, tmp_pat
     monkeypatch.setattr(visitor_site, "use_printer", lambda name: None)
     problems = iter(["", "缺纸"])          # before: fine, after: paper out
     monkeypatch.setattr(visitor_site, "printer_problem", lambda name="": next(problems))
-    monkeypatch.setattr(visitor_site, "queued_job_problem", lambda name="": "")
+    monkeypatch.setattr(visitor_site, "queued_job_ids", lambda name="": set())
+    monkeypatch.setattr(visitor_site, "queued_job_problem", lambda name="", ignore=frozenset(): "")
 
     class Row:
         def inner_text(self, timeout=0):
