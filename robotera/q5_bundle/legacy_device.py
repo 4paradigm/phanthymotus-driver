@@ -107,7 +107,7 @@ def _stop_active_mic_plugin() -> None:
     plugin = _Q5_MIC_PLUGIN
     if plugin is not None:
         try:
-            plugin.stop()
+            plugin.stop(preserve_release=True)
             return
         except Exception as exc:
             print(f"[Q5AudioRoute] mic cleanup failed: {exc}", flush=True)
@@ -146,16 +146,27 @@ def _q5_xos_chat_is_on(base: str):
     return str(response.get("data", "")).upper() == "ON", None
 
 
-def _q5_xos_chat_wait(base: str, wanted_on: bool, timeout: float = 8.0):
+def _q5_xos_chat_wait(
+    base: str,
+    wanted_on: bool,
+    timeout: float = 8.0,
+    cancel_event: threading.Event | None = None,
+):
     deadline = time.monotonic() + timeout
     last_error = None
     while time.monotonic() < deadline:
+        if cancel_event is not None and cancel_event.is_set():
+            return False, "XOS chat wait cancelled"
         state, error = _q5_xos_chat_is_on(base)
         if error:
             last_error = error
         elif state is wanted_on:
             return True, None
-        time.sleep(0.2)
+        if cancel_event is not None:
+            if cancel_event.wait(0.2):
+                return False, "XOS chat wait cancelled"
+        else:
+            time.sleep(0.2)
     return False, last_error or ("XOS chat did not reach " + ("ON" if wanted_on else "OFF"))
 
 
@@ -453,7 +464,12 @@ class MicPlugin:
         ok, error = _q5_xos_chat_set(self._xos_http_base, "/robot/chat/quit_chat?lang=zh")
         if not ok:
             return False, error
-        ok, error = _q5_xos_chat_wait(self._xos_http_base, False, self._chat_poll_timeout)
+        ok, error = _q5_xos_chat_wait(
+            self._xos_http_base,
+            False,
+            self._chat_poll_timeout,
+            cancel_event=self._retry_wakeup,
+        )
         if not ok:
             return False, error
         # XOS reports chat OFF slightly before its ALSA capture handle closes.
@@ -461,19 +477,23 @@ class MicPlugin:
             self._retry_wakeup.wait(self._chat_route_settle)
         return True, None
 
-    def start(self, *, release_xos_chat: bool = False):
+    def start(self, *, release_xos_chat: bool = False, _from_retry: bool = False):
         # Acquire _Q5_XOS_CHAT_LOCK outside self._lock (same lock order as
-        # AudioPlugin._play()) and keep self._lock free while polling XOS HTTP so
-        # stop() cannot deadlock or block on HTTP waits.
+        # AudioPlugin._play()) and keep self._lock free while running HTTP/SSH
+        # operations so stop() cannot deadlock or block on slow I/O.
         with _Q5_XOS_CHAT_LOCK:
             with self._lock:
-                self._wanted = True
-                if release_xos_chat:
-                    self._release_xos_chat = True
-                self._retry_wakeup.clear()
+                if _from_retry:
+                    if not self._wanted or self._running:
+                        return
+                else:
+                    self._wanted = True
+                    if release_xos_chat:
+                        self._release_xos_chat = True
+                    self._retry_wakeup.clear()
+                    if self._running:
+                        return
                 should_release = self._release_xos_chat
-                if self._running:
-                    return
 
             chat_on, chat_error = _q5_xos_chat_is_on(self._xos_http_base)
             if chat_on:
@@ -497,13 +517,16 @@ class MicPlugin:
             with self._lock:
                 if not self._wanted or self._running:
                     return
-                try:
-                    device = self._device if self._device is not None else _find_remote_mic_device()
-                except Exception as exc:
-                    self._stop_capture()
-                    print(f"[MicPlugin] capture unavailable: {exc}", flush=True)
-                    self._schedule_retry()
-                    return
+                configured_device = self._device
+
+            try:
+                device = configured_device if configured_device is not None else _find_remote_mic_device()
+            except Exception as exc:
+                print(f"[MicPlugin] capture unavailable: {exc}", flush=True)
+                with self._lock:
+                    if self._wanted and not self._running:
+                        self._schedule_retry()
+                return
 
             command = _q5_alsa_mic_command(device, self._rate, self._channels)
             last_error = None
@@ -511,12 +534,17 @@ class MicPlugin:
                 with self._lock:
                     if not self._wanted or self._running:
                         return
-                    _stop_remote_mic_capture()
+                _stop_remote_mic_capture()
+                proc = None
+                try:
                     proc = subprocess.Popen(
                         _q5_ssh_args(_q5_mic_capture_shell(command)),
                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
-                    self._process = proc
-                try:
+                    with self._lock:
+                        if not self._wanted or self._running:
+                            proc.terminate()
+                            return
+                        self._process = proc
                     _raise_if_remote_process_exited(proc, "microphone")
                     with self._lock:
                         if not self._wanted:
@@ -532,8 +560,18 @@ class MicPlugin:
                 except Exception as exc:
                     last_error = exc
                     with self._lock:
-                        if self._process is proc:
-                            self._stop_capture()
+                        if proc is not None and self._process is proc:
+                            self._running = False
+                            self._process = None
+                    if proc is not None:
+                        try:
+                            proc.terminate()
+                            proc.wait(timeout=1)
+                        except (OSError, subprocess.TimeoutExpired):
+                            try:
+                                proc.kill()
+                            except OSError:
+                                pass
                     if attempt < 2:
                         self._retry_wakeup.wait(0.8)
                         with self._lock:
@@ -561,11 +599,11 @@ class MicPlugin:
                     return
                 release = self._release_xos_chat
             if release:
-                self.start(release_xos_chat=True)
+                self.start(release_xos_chat=True, _from_retry=True)
             else:
                 chat_on, _ = _q5_xos_chat_is_on(self._xos_http_base)
-                if chat_on is False:
-                    self.start()
+                if chat_on is not True:
+                    self.start(_from_retry=True)
 
     def _stop_capture(self):
         self._running = False
@@ -580,25 +618,54 @@ class MicPlugin:
 
     def _pump(self):
         # 100 ms frames are the same size emitted by perception TTS.
-        while self._running and self._process and self._process.stdout:
-            chunk = self._process.stdout.read(3200)
-            if not chunk:
-                break
-            sender = getattr(self._client, "publish_audio", None)
-            if callable(sender):
-                sender(chunk)
-                self._frames_sent += 1
-                if self._frames_sent == 1:
-                    print(f"[MicPlugin] first 100 ms frame published -> {self._topic}", flush=True)
-                elif self._frames_sent % 100 == 0:
-                    print(f"[MicPlugin] {self._frames_sent} PCM frames forwarded to bridge", flush=True)
-        if self._running:
-            print("[MicPlugin] remote capture stream ended", flush=True)
+        with self._lock:
+            proc = self._process
+            stdout = proc.stdout if proc is not None else None
+        unexpected_end = False
+        try:
+            while proc is not None and stdout is not None:
+                with self._lock:
+                    if not self._running or self._process is not proc:
+                        break
+                chunk = stdout.read(3200)
+                if not chunk:
+                    with self._lock:
+                        unexpected_end = self._running and self._process is proc
+                    break
+                sender = getattr(self._client, "publish_audio", None)
+                if callable(sender):
+                    sender(chunk)
+                    self._frames_sent += 1
+                    if self._frames_sent == 1:
+                        print(f"[MicPlugin] first 100 ms frame published -> {self._topic}", flush=True)
+                    elif self._frames_sent % 100 == 0:
+                        print(f"[MicPlugin] {self._frames_sent} PCM frames forwarded to bridge", flush=True)
+            if unexpected_end:
+                print("[MicPlugin] remote capture stream ended", flush=True)
+        finally:
+            detached = None
+            with self._lock:
+                if proc is not None and self._process is proc:
+                    detached = proc
+                    self._running = False
+                    self._process = None
+                    if self._wanted:
+                        self._schedule_retry()
+            if detached is not None:
+                try:
+                    detached.terminate()
+                    detached.wait(timeout=1)
+                except (OSError, subprocess.TimeoutExpired):
+                    try:
+                        detached.kill()
+                    except OSError:
+                        pass
 
-    def stop(self):
+    def stop(self, *, preserve_release: bool = False):
         with self._lock:
             self._wanted = False
-            self._release_xos_chat = False
+            if not preserve_release:
+                self._release_xos_chat = False
             self._retry_wakeup.set()
             self._stop_capture()
 
