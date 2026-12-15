@@ -416,6 +416,33 @@ def test_bundle_metadata_and_image_package_the_card():
     assert 'PiperMotionPlanner(runtime, ros2)' in device
 
 
+def test_release_moveit_model_is_complete_offline(tmp_path):
+    from hashlib import sha256
+    import shutil
+    import tarfile
+    from xml.etree import ElementTree
+
+    from agilex.piper.moveit_bundled import move_group_parameters
+
+    driver = ROOT / 'agilex/piper'
+    dockerfile = (driver / 'Dockerfile').read_text(encoding='utf-8')
+    assert 'agilexrobotics/piper_ros' not in dockerfile
+    assert 'ADD third_party/piper-moveit.tar.xz /work/agilex/piper/resource/moveit/' in dockerfile
+    resource = shutil.copytree(driver / 'resource', tmp_path / 'resource')
+    hashes = (resource / 'moveit.sha256').read_text().splitlines()
+    expected = {name: digest for digest, name in (line.split() for line in hashes)}
+    with tarfile.open(driver / 'third_party/piper-moveit.tar.xz') as archive:
+        assert sorted(archive.getnames()) == sorted(expected)
+        assert all(member.isfile() for member in archive)
+        archive.extractall(resource / 'moveit', filter='data')
+    for name, digest in expected.items():
+        assert sha256((resource / 'moveit' / name).read_bytes()).hexdigest() == digest
+
+    params = move_group_parameters('/piper_ci', resource)
+    srdf = ElementTree.fromstring(params['robot_description_semantic'])
+    assert srdf.find("group[@name='arm']/chain").get('tip_link') == 'link6'
+
+
 def test_reset_reports_both_deployment_blockers_without_reserving_arm():
     planner = plugin(config(enabled=False), motion_allowed=False)
     planner.runtime.motion_enabled = False

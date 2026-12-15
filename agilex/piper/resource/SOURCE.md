@@ -1,4 +1,4 @@
-# PiPER monitoring model provenance
+# PiPER model provenance
 
 - Upstream: https://github.com/agilexrobotics/piper_ros
 - Branch at acquisition: `noetic`
@@ -9,7 +9,29 @@
 - License SHA256: `e32d78fd3761052ab0b2bb42fef8a7a9ad3f298d315d305333c349d2aff1f134`
 
 `upstream/piper_description.urdf` retains the original bytes and exporter notice.
-No mesh assets are bundled or fetched at runtime. `monitor.renderer_urdf`
+
+## MoveIt model in the release image
+
+The release Dockerfile extracts `third_party/piper-moveit.tar.xz` locally and
+checks each file against `moveit.sha256`. The archive contains unmodified
+files from two revisions of the same MIT-licensed upstream repository.
+Both revisions have the license above.
+
+- `meshes/*.STL` contains only the ten files referenced by the URDF, relative
+  to `src/piper_description/` at the pinned URDF commit above.
+  The [upstream archive](https://codeload.github.com/agilexrobotics/piper_ros/tar.gz/ac41fcbcdda598f01b51cf6175ed9a24d0dacadc)
+  has SHA256 `a26f19acbc18468063c0835336e579e6bbf4e2458164040d46beb8a61e151e00`.
+- [piper.srdf](https://raw.githubusercontent.com/agilexrobotics/piper_ros/017ffefa64511bc6325bd77ddc4e16065c152051/src/piper_moveit/piper_with_gripper_moveit/config/piper.srdf)
+  defines the arm and gripper planning groups.
+
+To reproduce the archive, put those files at `meshes/<name>.STL` and
+`piper.srdf` in a clean directory. From there, run
+`LC_ALL=C tar --format=ustar --owner=0 --group=0 --numeric-owner --mtime=@0 --mode=0644 -cJf ../piper-moveit.tar.xz meshes/*.STL piper.srdf`.
+Verify the extracted files with `sha256sum -c /path/to/resource/moveit.sha256`.
+
+## Monitor rendering
+
+The monitor uses no mesh assets. `monitor.renderer_urdf`
 exports the motion chain, removing upstream inertia/mesh/collision elements.
 `monitor.load_model()` then adds simple URDF box/cylinder visuals from
 `monitor_shapes.json`: wider base and joint housings, slimmer grey arm links,

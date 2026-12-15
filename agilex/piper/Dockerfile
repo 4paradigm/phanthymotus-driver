@@ -61,16 +61,10 @@ COPY moveit_bundled.py /work/agilex/piper/
 COPY three_view_card.py /work/agilex/piper/
 COPY resource/ /work/agilex/piper/resource/
 COPY deploy/ /deploy/
-ARG PIPER_MODEL_REV=ac41fcbcdda598f01b51cf6175ed9a24d0dacadc
-ARG PIPER_SRDF_REV=017ffefa64511bc6325bd77ddc4e16065c152051
-# Match the vendored URDF to its upstream CAD meshes and the official arm SRDF.
-RUN mkdir -p /work/agilex/piper/resource/moveit \
-    && python3 -c "from urllib.request import urlretrieve; urlretrieve('https://codeload.github.com/agilexrobotics/piper_ros/tar.gz/${PIPER_MODEL_REV}', '/tmp/piper-model.tar.gz'); urlretrieve('https://raw.githubusercontent.com/agilexrobotics/piper_ros/${PIPER_SRDF_REV}/src/piper_moveit/piper_with_gripper_moveit/config/piper.srdf', '/work/agilex/piper/resource/moveit/piper.srdf')" \
-    && echo 'a26f19acbc18468063c0835336e579e6bbf4e2458164040d46beb8a61e151e00  /tmp/piper-model.tar.gz' | sha256sum -c - \
-    && echo '957776fb5bf060de0a3924a3abbf83be6e3c7662689c5ac54f8e1d8a8005f371  /work/agilex/piper/resource/moveit/piper.srdf' | sha256sum -c - \
-    && tar -xzf /tmp/piper-model.tar.gz -C /work/agilex/piper/resource/moveit --strip-components=3 \
-       "piper_ros-${PIPER_MODEL_REV}/src/piper_description/meshes" \
-    && rm /tmp/piper-model.tar.gz \
+# Local ADD extracts only the pinned URDF meshes and SRDF. See resource/SOURCE.md.
+ADD third_party/piper-moveit.tar.xz /work/agilex/piper/resource/moveit/
+RUN cd /work/agilex/piper/resource/moveit \
+    && sha256sum -c ../moveit.sha256 \
     && PYTHONPATH=/work python3 -c "from agilex.piper.moveit_bundled import move_group_parameters; move_group_parameters('/piper_ci')"
 ENV PYTHONPATH=/work PYTHONUNBUFFERED=1 RCUTILS_COLORIZED_OUTPUT=0 \
     RMW_IMPLEMENTATION=rmw_fastrtps_cpp ROS_LOCALHOST_ONLY=0 PIPER_MOTION_ENABLED=0 PIPER_CAMERA_ENABLED=0
