@@ -39,18 +39,18 @@ def main():
     motion_gate = threading.Lock()
     namespace = resolve_namespace(config)
     depth_card = create_depth_card(config, ros2, namespace)
-    chassis = chassis_feedback(config)
+    feedback = chassis_feedback(config)
     arm_control = None
     if os.environ.get("HELIOS_JOINT_MOVE_ENABLED", "1") == "1":
         arm_control = InexJointController(os.environ.get("HELIOS_STATE_URL", config["state_url"]))
     plugins = [HeliosJoints(config, namespace, ros2),
-               HeliosBattery(config, namespace, ros2, client=chassis["batteries"]),
+               HeliosBattery(config, namespace, ros2, client=feedback["batteries"]),
                HeliosCamera(config, namespace, ros2),
                depth_card,
                HeliosImu(config, namespace, ros2),
-               HeliosOdometry(config, namespace, ros2, client=chassis["speed_feedback"]),
+               HeliosOdometry(config, namespace, ros2, client=feedback["speed_feedback"]),
                HeliosRelativeMove(config),
-               HeliosSpatialMap(config, namespace, ros2),
+               HeliosSpatialMap(config, namespace, ros2, client=feedback["chassis"]),
                HeliosJointMove(config, controller=arm_control),
                ArmTeach(config, motion_gate=motion_gate), TrajectoryTeach(config, motion_gate=motion_gate),
                HeliosMic(config, namespace, ros2),

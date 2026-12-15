@@ -3,29 +3,39 @@
 import json
 import math
 
+from google.protobuf.message import DecodeError
+
 from .chassis_battery_pb2 import UiDatagram
-from .feedback import StreamFeedbackClient
 
 
-class ChassisMapState(StreamFeedbackClient):
-    def __init__(self, url):
+class ChassisMapState:
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
         self.last_key = None
-        super().__init__(url, parser=self._parse, data_key="chassis", binary=True,
-                         stale_timeout_s=3, max_msg_size=8 * 1024 * 1024)
 
-    def _parse(self, raw):
-        frame = UiDatagram.FromString(raw)
+    def __call__(self, raw):
+        try:
+            frame = UiDatagram.FromString(raw)
+        except DecodeError as exc:
+            raise ValueError("invalid chassis Protobuf frame") from exc
         if not frame.HasField("robot_base"):
             return None
         base = frame.robot_base
         loc = base.locate
-        pool = json.loads(base.data_pool or "{}")
-        mode = pool.get("mapping")
-        key = (loc.update_time, loc.locate, mode)
-        if key == self.last_key or not loc.update_time:
+        if not loc.update_time:
             return None
-        self.last_key = key
+        pool = json.loads(base.data_pool or "{}")
+        if not isinstance(pool, dict):
+            raise ValueError("invalid chassis data pool")
+        mode = pool.get("mapping")
+        mapping = str(mode) == "1" if mode is not None else None
         pose = loc.current_state
         located = (loc.locate == 1 and loc.HasField("current_state")
                    and all(math.isfinite(v) for v in (pose.x, pose.y, pose.theta)))
-        return {"mapping": str(mode) == "1" if mode is not None else None, "located": located}
+        key = (loc.update_time, located, mapping)
+        if key == self.last_key:
+            return None
+        self.last_key = key
+        return {"mapping": mapping, "located": located}

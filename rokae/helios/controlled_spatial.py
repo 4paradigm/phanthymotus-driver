@@ -52,6 +52,10 @@ def definition():
     schema["x-action-params"]["navigate_to_pose"]["required"] = ["x", "y", "yaw"]
     schema["x-action-params"]["relocalize"]["required"] = ["map_name", "x", "y", "yaw"]
     schema["x-resource"] = "base"
+    schema["x-hooks"] = {
+        "on_interrupt_motion": {"action": "stop_nav"},
+        "on_interrupt_all": {"action": "stop_nav"},
+    }
     schema["x-completion"] = {"actions": ["navigate_to_tag", "navigate_to_pose"], "timeout": Navigation.TIMEOUT_S}
     return tool("controlled_spatial", "actuator",
                 "Controlled mapping & navigation — user manually drives the robot during mapping. "
@@ -187,8 +191,7 @@ class ControlledSpatial:
         if action == "navigate_to_tag":
             if not tag:
                 raise ValueError("tag_name is required")
-            row = self.db.execute("SELECT x,y,yaw FROM tags WHERE map=? AND name LIKE ? ORDER BY name=? DESC LIMIT 1",
-                                  (name, f"%{tag}%", tag)).fetchone()
+            row = self.db.execute("SELECT x,y,yaw FROM tags WHERE map=? AND name=?", (name, tag)).fetchone()
             if not row:
                 return {"error": f"Tag '{tag}' not found", "available": [t["name"] for t in self.tags(name)]}
             coords = dict(row)

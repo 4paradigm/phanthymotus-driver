@@ -2,6 +2,7 @@
 
 import asyncio
 import base64
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.request import Request, urlopen
 import json
@@ -92,6 +93,10 @@ def test_g1_card_contracts(g1_spatial):
     assert control["inputSchema"]["x-action-params"]["stop_nav"]["params"].pop() == "confirm_inactive"
     assert control["inputSchema"]["x-action-params"]["navigate_to_pose"].pop("required") == ["x", "y", "yaw"]
     schema = control["inputSchema"]
+    assert schema.pop("x-hooks") == {
+        "on_interrupt_motion": {"action": "stop_nav"},
+        "on_interrupt_all": {"action": "stop_nav"},
+    }
     schema["properties"]["action"]["enum"].remove("relocalize")
     assert schema["x-action-params"].pop("relocalize")["required"] == ["map_name", "x", "y", "yaw"]
     expected["inputSchema"]["properties"]["map_name"]["description"] = schema["properties"]["map_name"]["description"]
@@ -220,6 +225,30 @@ def point_cloud_pub(cb, x=1):
         yield sensor
     finally:
         sensor.stop()
+
+
+def test_card_info_tracks_each_user_of_the_worker(vmr_sensor):
+    sensor = vmr_sensor
+    bundle = DriverBundle([sensor])
+
+    def states():
+        return [bundle.dispatch(key, {"action": "info"})["state"] for key in ("controlled_spatial", sensor.PREFIX)]
+
+    assert states() == ["idle", "idle"]
+    for binding in sensor.get_tools()[1]["inputSchema"]["x-hooks"].values():
+        assert bundle.dispatch("controlled_spatial", binding) == {"status": "stopped"}
+    assert sensor._process is None and not sensor._users
+    bundle.dispatch("controlled_spatial", {"action": "start"})
+    assert states() == ["ready", "idle"]
+    bundle.dispatch(sensor.PREFIX, {"action": "start"})
+    assert states() == ["ready", "running"]
+    bundle.dispatch("controlled_spatial", {"action": "stop"})
+    assert states() == ["idle", "running"]
+    sensor._process.kill()
+    sensor._process.wait(timeout=3)
+    assert states() == ["idle", "unavailable"]
+    bundle.dispatch(sensor.PREFIX, {"action": "stop"})
+    assert states() == ["idle", "idle"] and sensor._process is None
 
 
 def test_map_rpc_survives_localization_service_restart(vmr_sensor):
@@ -507,7 +536,6 @@ def init_client(config):
 
 
 def test_fast_navigation_waits_for_mcp_response(vmr_sensor, mcp_http, acp_posts, monkeypatch):
-    from concurrent.futures import ThreadPoolExecutor
     call, handler = mcp_http
     assert call("start")["state"] == "ready"
     wait_for(lambda: vmr_sensor.payload()["state"] == "online")
@@ -576,6 +604,50 @@ def init_client(config):
     assert "vendor telemetry" not in out + err
 
 
+def test_repeat_record_keeps_the_same_unsaved_points(vmr_sensor, monkeypatch):
+    sensor = vmr_sensor
+    command = Mock(wraps=sensor.command)
+    monkeypatch.setattr(sensor, "command", command)
+    args = {"map_name": "survey", "overwrite": False}
+    first = sensor.dispatch("record_cloud", args)
+    assert first["status"] == "recording"
+    wait_for(lambda: bool(sensor.voxels))
+    before = set(sensor.voxels.values())
+    assert sensor.dispatch("record_cloud", args) == first
+    assert "error" in sensor.dispatch("record_cloud", {"map_name": "other"})
+    assert sensor.dispatch("save_cloud", {})["saved"]
+    assert sensor.dispatch("record_cloud", args) == first
+    command.assert_called_once_with("record_cloud")
+    assert sensor.dispatch("stop_record_cloud", {})["saved"]
+    with sensor.cloud_path("survey").open("rb") as saved:
+        assert before <= set(XYZ.iter_unpack(read_pcd(saved)))
+
+
+@pytest.mark.parametrize("stop, retry", [("stop_record_cloud", "stop_record_cloud"), ("stop", "save_cloud")])
+def test_failed_save_retains_stopped_cloud_for_retry(vmr_sensor, monkeypatch, stop, retry):
+    sensor = vmr_sensor
+    assert sensor.dispatch("record_cloud", {"map_name": "survey"})["status"] == "recording"
+    wait_for(lambda: bool(sensor.voxels))
+    failure = Mock(side_effect=OSError(28, "disk full"))
+    with monkeypatch.context() as patch:
+        patch.setattr("rokae.helios.spatial_map.save_pcd", failure)
+        assert "disk full" in sensor.dispatch(stop, {})["error"]
+    path, frozen = failure.call_args.args
+    assert path == sensor.cloud_path("survey") and frozen
+    info = sensor.dispatch("info", {})
+    assert info["unsaved_cloud"] == "survey" and not info["recording"]
+    if stop == "stop":
+        assert sensor._process is None and info["state"] == "idle"
+    else:
+        assert "error" in sensor.dispatch("record_cloud", {"map_name": "other"})
+    assert sensor.dispatch(retry, {})["saved"]
+    assert sensor.dispatch("info", {})["unsaved_cloud"] is None
+    if stop == "stop":
+        assert sensor._process is None
+    with path.open("rb") as saved:
+        assert read_pcd(saved) == frozen
+
+
 def test_stopping_disconnected_recording_preserves_buffer(vmr_sensor):
     sensor = vmr_sensor
     bundle = DriverBundle([sensor])
@@ -588,6 +660,58 @@ def test_stopping_disconnected_recording_preserves_buffer(vmr_sensor):
     with sensor.cloud_path("survey").open("rb") as cloud:
         assert read_pcd(cloud)
     assert bundle.dispatch(sensor.PREFIX, {"action": "start"})["recording"] is False
+
+
+@pytest.mark.parametrize("hook, operation", [("on_interrupt_motion", "inspect"), ("on_interrupt_all", "save_cloud")])
+def test_interrupt_cancels_navigation_during_cloud_io(vmr_sensor, mcp_http, acp_posts, monkeypatch, hook, operation):
+    sensor = vmr_sensor
+    control, _ = mcp_http
+    entered, release = threading.Event(), threading.Event()
+
+    def blocked(*args):
+        entered.set()
+        assert release.wait(6)
+        return XYZ.pack(1, 2, 3)
+
+    control("start")
+    wait_for(lambda: sensor.payload()["state"] == "online")
+    if operation == "save_cloud":
+        control("record_cloud", tool_name=sensor.PREFIX, map_name="survey")
+        wait_for(lambda: bool(sensor.voxels))
+        monkeypatch.setattr("rokae.helios.spatial_map.save_pcd", blocked)
+    else:
+        monkeypatch.setattr("rokae.helios.spatial_map.load_native_cloud", blocked)
+    accepted = control("navigate_to_pose", x=2, y=0, yaw=0)
+    binding = sensor.get_tools()[1]["inputSchema"]["x-hooks"][hook]
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        preview = pool.submit(control, operation, tool_name=sensor.PREFIX)
+        try:
+            assert entered.wait(3)
+            assert pool.submit(control, **binding).result(timeout=3) == {"status": "stopped"}
+            _, completion = acp_posts.get(timeout=2)
+            assert (completion["action_id"], completion["status"]) == (accepted["action_id"], "cancelled")
+            assert not preview.done()
+        finally:
+            release.set()
+        assert "error" not in preview.result(timeout=3)
+
+
+def test_navigation_requires_exact_tag_in_active_map(vmr_sensor, mcp_http, acp_posts, monkeypatch):
+    control, _ = mcp_http
+    control("start")
+    wait_for(lambda: vmr_sensor.payload()["state"] == "online")
+    for name in ("p1", "p10", "p11"):
+        assert control("tag_place", name=name)["status"] == "tagged"
+    assert control("navigate_to_tag", tag_name="p1")["target"] == "p1"
+    assert control("stop_nav")["status"] == "stopped"
+    assert acp_posts.get(timeout=3)[1]["status"] == "cancelled"
+    assert control("untag_place", name="p1")["status"] == "deleted"
+    commands = Mock(wraps=vmr_sensor.command)
+    monkeypatch.setattr(vmr_sensor, "command", commands)
+    for tag in ("p1", "p%", "p1_"):
+        assert control("navigate_to_tag", tag_name=tag) == {
+            "error": f"Tag '{tag}' not found", "available": ["p10", "p11"]}
+    assert all(call.args[0] == "pose" for call in commands.call_args_list)
 
 
 def test_navigation_requires_complete_pose(vmr_sensor, mcp_http, acp_posts, monkeypatch):

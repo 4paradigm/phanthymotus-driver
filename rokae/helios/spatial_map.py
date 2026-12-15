@@ -17,7 +17,7 @@ import uuid
 
 from common.vendor_runtime import tool
 from .controlled_spatial import ControlledSpatial, NavigationCompletion, definition
-from .spatial_state import ChassisMapState
+from .odometry import chassis_feedback
 from .spatial_cloud import MAX_POINTS, XYZ, SavedCloud, load_native_cloud, mapping_frame, save_pcd
 from . import spatial_cloud
 
@@ -37,19 +37,19 @@ class NavigationId(str):
 class HeliosSpatialMap:
     PREFIX = "controlled_spatial_map"
 
-    def __init__(self, config, namespace="rokae_helios", ros2=None):
+    def __init__(self, config, namespace="rokae_helios", ros2=None, client=None):
         self._ros2 = ros2
         self._node = self._map_publisher = None
         self._map_topic = f"/{namespace}/controlled_spatial/map"
         self.recording = None
+        self._unsaved_cloud = None
         self._sample_count = 0
         self._retried_localization_epoch = None
-        chassis_url = os.getenv("HELIOS_BATTERY_STATE_URL") or config.get("battery_state_url", "ws://192.168.0.100/ws/AGVInfo")
-        endpoint = urlsplit(chassis_url)
+        self.chassis = client or chassis_feedback(config)["chassis"]
+        endpoint = urlsplit(self.chassis.url)
         self.cloud = SavedCloud(("https://" if endpoint.scheme == "wss" else "http://") + endpoint.netloc)
         self.preview_map = None
         self._map_names = ()
-        self.chassis = ChassisMapState(chassis_url)
         self.control = ControlledSpatial(config.get("spatial_db", "/var/lib/helios-spatial/tags.db"))
         self.voxels = {}
         self._pending = {}
@@ -58,6 +58,7 @@ class HeliosSpatialMap:
         self._completion = None
         self._callbacks = ThreadPoolExecutor(max_workers=1, thread_name_prefix="helios-acp")
         self._operations = threading.RLock()
+        self._motion = threading.Lock()
         self._python = Path(os.getenv("HELIOS_SDK_PYTHON_DIR", "/opt/sdk-python")) / "bin/python3.12"
         self._sdk = Path("/opt/helios-spatial-sdk") / "lib"
         self._host = os.getenv("HELIOS_VMR_HOST") or config.get("spatial_map_sdk_host", "192.168.0.100")
@@ -301,7 +302,8 @@ class HeliosSpatialMap:
         with self._lock:
             owned = dict(self.control.db.execute("SELECT name, created_at FROM owned_maps")) if self.control.db else {}
             cached = (unquote(p.stem) for p in self.control.path.parent.glob("*.pcd"))
-            names = dict.fromkeys((*self._map_names, *cached, self.recording, self.control.building))
+            unsaved = self._unsaved_cloud[0] if self._unsaved_cloud else None
+            names = dict.fromkeys((*self._map_names, *cached, self.recording, self.control.building, unsaved))
             rows = [{"name": name, "pcd_path": str(self.native_path(name) if name in self._map_names else self.cloud_path(name)), "created_at": owned.get(name)}
                     for name in names if name]
             if tags:
@@ -319,15 +321,44 @@ class HeliosSpatialMap:
             return b"".join(XYZ.pack(*pt) for pt in self.voxels.values()), "recording" if self.recording else "dds"
         if not name:
             return b"", "none"
+        if self._unsaved_cloud and self._unsaved_cloud[0] == name:
+            return self._unsaved_cloud[1], "recording"
         source, points = self.cloud.read(name, self.cloud_path(name), self.native_path(name))
         return points, source
 
-    def _save(self, name):
-        points, _ = self._points(name)
+    def _save(self):
+        with self._lock:
+            if self._unsaved_cloud:
+                name, points = self._unsaved_cloud
+            else:
+                name = self.display_name()
+                points, _ = self._points(name)
         if not name or not points:
             return False
         save_pcd(self.cloud_path(name), points)
+        with self._lock:
+            self._unsaved_cloud = None
+            self.cloud.clear()
         return True
+
+    def _stop_recording(self):
+        recording = bool(self.recording)
+        name = self._unsaved_cloud[0] if self._unsaved_cloud else self.display_name()
+        try:
+            if recording:
+                self.command("stop_record_cloud", keep_capture=bool(self.control.building))
+        finally:
+            if recording:
+                # Freeze the final scan even on disconnect. Mapping can keep filling voxels.
+                with self._lock:
+                    points, _ = self._points(name)
+                    self.recording = None
+                    if points:
+                        self._unsaved_cloud = (name, points)
+                    if not self.control.building:
+                        self.voxels.clear()
+            saved = self._unsaved_cloud is not None and self._save()
+        return {"status": "stopped", "map_name": name, "was_recording": recording, "saved": saved}
 
     def _publish(self):
         if self.PREFIX not in self._users or self._map_publisher is None:
@@ -351,20 +382,13 @@ class HeliosSpatialMap:
 
     def _catalog_info(self, count):
         return {"active_map": self.display_name(), "cloud_dir": str(self.control.path.parent),
-                "map_count": count, "recording": bool(self.recording)}
+                "map_count": count, "recording": bool(self.recording),
+                "unsaved_cloud": self._unsaved_cloud[0] if self._unsaved_cloud else None}
 
     def _preview(self, action, args):
         if action == RELOCALIZATION_UI:
             path = Path(__file__).with_name("resource") / "relocalization.html"
             return {"protocol": WORKBENCH_PROTOCOL, "html": path.read_text(encoding="utf-8")}
-        if action == "inspect":
-            name = self.command("pose")["map_name"]
-            if not name:
-                raise ValueError("请先加载原厂地图")
-            points = load_native_cloud(self.cloud.origin, name, self.native_path(name))
-            if not points:
-                raise ValueError("当前原厂地图没有可显示的点")
-            return {"map_name": name, "xyz_f32le": base64.b64encode(points).decode("ascii")}
         if action == "relocalize":
             return self.control.execute(action, args, self)
         if action == "list_maps":
@@ -383,6 +407,11 @@ class HeliosSpatialMap:
                     self.preview_map = name
                     self._publish()
                 return self._info("selected")
+            result = {"status": "recording", "map_name": name, "cloud_path": str(self.cloud_path(name))}
+            if self.recording == name:
+                return result
+            if self._unsaved_cloud:
+                raise ValueError("Retry stop_record_cloud to save the previous recording first")
             if self.cloud_path(name).exists() and not args.get("overwrite", True):
                 raise ValueError("Cached cloud already exists")
             self.command("record_cloud")
@@ -390,25 +419,11 @@ class HeliosSpatialMap:
                 if not self.control.building:
                     self.voxels.clear()
                 self.recording = self.preview_map = name
-            return {"status": "recording", "map_name": name, "cloud_path": str(self.cloud_path(name))}
+            return result
         if action == "stop_record_cloud":
-            name, recording = self.display_name(), bool(self.recording)
-            try:
-                if recording:
-                    self.command("stop_record_cloud", keep_capture=bool(self.control.building))
-            finally:
-                with self._lock:
-                    try:
-                        saved = self._save(name)
-                    finally:
-                        self.recording = None
-                        if not self.control.building:
-                            self.voxels.clear()
-                        self.cloud.clear()
-            return {"status": "stopped", "map_name": name, "was_recording": recording, "saved": saved}
+            return self._stop_recording()
         if action == "save_cloud":
-            with self._lock:
-                saved = self._save(self.display_name())
+            saved = self._save()
             return {**self._info("saved" if saved else "ready"), "saved": saved}
         if action in (self.PREFIX, "refresh", "start"):
             self.maps(refresh=True)
@@ -456,32 +471,69 @@ class HeliosSpatialMap:
                 self._node = self._map_publisher = None
         self._callbacks.shutdown(wait=True)
 
+    def _inspect(self):
+        with self._operations:
+            self._enable(self.PREFIX)
+            name = self.command("pose")["map_name"]
+        if not name:
+            raise ValueError("请先加载原厂地图")
+        points = load_native_cloud(self.cloud.origin, name, self.native_path(name))
+        if not points:
+            raise ValueError("当前原厂地图没有可显示的点")
+        return {"map_name": name, "xyz_f32le": base64.b64encode(points).decode("ascii")}
+
+    def _card_info(self, key):
+        with self._lock:
+            if key not in self._users:
+                state = "idle"
+            elif self._data["state"] == "unavailable" or self._process is None or self._process.poll() is not None:
+                state = "unavailable"
+            else:
+                state = "running" if key == self.PREFIX else "ready"
+            return self._info(state) if key == self.PREFIX else {"state": state}
+
     def dispatch(self, action, args):
         key = args.get("_tool_name", self.PREFIX)
-        with self._operations:
-            try:
+        try:
+            if key == self.PREFIX and action == "inspect":
+                return self._inspect()
+            # Interrupts serialize with goal submission, without waiting for cloud I/O.
+            if key == "controlled_spatial" and action == "stop_nav" and args.get("confirm_inactive") is not True:
+                with self._motion:
+                    with self._lock:
+                        if not self._navigation and not self._navigation_uncertain and self._process is None:
+                            return {"status": "stopped"}
+                    return self.control.execute(action, args, self)
+            with self._operations:
                 if action == "info":
-                    return self._info("running") if key == self.PREFIX else {"state": "running"}
+                    return self._card_info(key)
                 if action == "config":
                     return {"state": "configured"}
                 if action == "stop":
                     try:
-                        if key == self.PREFIX and self.recording:
-                            self._preview("stop_record_cloud", {})
-                        if key == "controlled_spatial" and self._navigation:
-                            self.command("stop_nav")
+                        if key == self.PREFIX and (self.recording or self._unsaved_cloud):
+                            self._stop_recording()
+                        if key == "controlled_spatial":
+                            with self._motion:
+                                if self._navigation:
+                                    self.command("stop_nav")
                     finally:
                         with self._lock:
                             self._users.discard(key)
                             if key == self.PREFIX:
                                 self.preview_map = None
                             self._release_if_unused()
-                    return self._info("idle") if key == self.PREFIX else {"state": "idle"}
+                    return self._card_info(key)
+                if key == self.PREFIX and self._unsaved_cloud and action in ("stop_record_cloud", "save_cloud"):
+                    return self._preview(action, args)
                 self._enable(key)
                 if key == self.PREFIX:
                     return self._preview(action, args)
                 if action == "start":
                     return {"state": "ready"}
+                if action in ("navigate_to_pose", "navigate_to_tag", "pause_nav", "resume_nav", "stop_nav"):
+                    with self._motion:
+                        return self.control.execute(action, args, self)
                 return self.control.execute(action, args, self)
-            except (ValueError, OSError, RuntimeError) as exc:
-                return {"error": str(exc)}
+        except (ValueError, OSError, RuntimeError) as exc:
+            return {"error": str(exc)}
