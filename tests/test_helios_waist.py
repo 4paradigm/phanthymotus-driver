@@ -30,6 +30,12 @@ def waist(monkeypatch):
                            "async_actions": False}), backend
 
 
+def test_unknown_action_returns_none_for_runtime_unsupported_path(waist):
+    plugin, backend = waist
+    assert plugin.dispatch("not_a_waist_action", {}) is None
+    backend.acquire.assert_not_called()
+
+
 @pytest.mark.parametrize("action", ["move_waist", "rel_waist", "power_on", "power_off"])
 @pytest.mark.parametrize("confirm", [None, False, 1, "true"])
 def test_confirmation_rejects_without_opening_controller(waist, action, confirm):

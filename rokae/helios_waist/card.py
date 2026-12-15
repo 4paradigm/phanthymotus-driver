@@ -189,7 +189,10 @@ class WaistCard:
             if self.async_actions:
                 return self._start_job(action, args)
             return self._power(action == "power_on", args)
-        raise ValueError(f"unsupported waist action: {action}")
+        # Unknown actions follow the driver plugin contract: returning None lets
+        # the runtime report an unsupported action (-32601). Invalid arguments
+        # to a known action still raise ValueError above (-32602).
+        return None
 
     def _status(self):
         result = dict(self.control.status())

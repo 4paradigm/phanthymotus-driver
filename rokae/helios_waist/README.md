@@ -17,6 +17,12 @@ read-only `rokae/helios` driver.
 | `stop_motion` | none | halt the body path and clear the body queue |
 | `start` / `stop` | none | card lifecycle only |
 
+Only the actions above are supported. An unrecognised `action` returns no result,
+so the MCP runtime reports it through its unsupported-action path (`-32601`) rather
+than as invalid parameters. Invalid arguments to a supported action (missing
+`confirm_move`, non-finite axis, out-of-range speed) still raise a parameter error
+(`-32602`). This follows the driver plugin dispatch contract.
+
 The controller is the soft-limit authority: motion validates every target
 against `robot/get_soft_limits(part=BODY)` at call time. The example robot
 reported four axes around `J1 -70..5`, `J2 -90..140`, `J3 -90..90`,
@@ -49,10 +55,10 @@ Only read-only status was verified on the robot before this PR: body soft limits
 return four axes and the card registers in Core. Waist motion, body power and
 the body collision boundary were not exercised while the robot was in use.
 
-Hardware-free regression coverage includes action validation, soft limits,
-active-action exclusion, cancellation and lifecycle replies, native reply
-decoding, fresh feedback/unit conversion, power gating and subprocess IPC with
-a fake SDK that writes diagnostic output:
+Hardware-free regression coverage includes action validation, unsupported-action
+dispatch, soft limits, active-action exclusion, cancellation and lifecycle
+replies, native reply decoding, fresh feedback/unit conversion, power gating and
+subprocess IPC with a fake SDK that writes diagnostic output:
 
 ```bash
 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PYTHONPATH=. python -m pytest tests/test_helios_waist.py -q
