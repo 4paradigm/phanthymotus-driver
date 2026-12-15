@@ -117,11 +117,18 @@ class Worker:
         if action == "print":
             site = self.site(page_url)
             visit = choose(site.visits(today), str(job.get("name") or "").strip(), str(job.get("host") or "").strip())
-            status = site.print_badge(visit, str(job.get("printer") or ""), today)
-            if status not in (ADMITTED, LEFT):
-                return {"ok": False, "code": "print_unconfirmed",
-                        "error": "已点击打印，但访客状态没有变为已入场；请到前台核对打印机，不要直接重打"}
-            return {"ok": True, "name": visit.name, "host": visit.host}
+            status, submitted, problem = site.print_badge(visit, str(job.get("printer") or ""), today)
+            if problem:
+                # The badge may or may not have come out; the front desk has to
+                # check the printer before deciding whether to print again.
+                return {"ok": False, "code": "printer_unavailable",
+                        "error": f"打印机{problem}；贴可能已出也可能没出，请前台核对，不要直接重打"}
+            if submitted:
+                return {"ok": True, "name": visit.name, "host": visit.host, "site_status": status}
+            if status in (ADMITTED, LEFT):
+                return {"ok": True, "name": visit.name, "host": visit.host, "site_status": status}
+            return {"ok": False, "code": "print_unconfirmed",
+                    "error": "已点击打印，但没有收到打印页回执；请到前台核对打印机，不要直接重打"}
         raise SiteError("bad_action", f"不支持的动作：{action}")
 
 

@@ -1050,3 +1050,72 @@ def test_capture_login_state_ignores_a_missing_or_bad_devtools_port(tmp_path):
     assert visitor_site.capture_login_state(tmp_path) is False   # no DevToolsActivePort
     (tmp_path / "DevToolsActivePort").write_text("not-a-port\n")
     assert visitor_site.capture_login_state(tmp_path) is False
+
+
+# ── Print result: the print page, plus the Windows printer/queue ─────────────
+
+def _ps(returncode=0, stdout="", stderr=""):
+    import types
+    return types.SimpleNamespace(returncode=returncode, stdout=stdout, stderr=stderr)
+
+
+def test_printer_problem_only_reports_explicit_errors(monkeypatch):
+    monkeypatch.setattr(visitor_site, "_powershell", lambda *a, **k: _ps(stdout="False|0|0"))
+    assert visitor_site.printer_problem("QL") == ""          # unknown/healthy passes
+    monkeypatch.setattr(visitor_site, "_powershell", lambda *a, **k: _ps(stdout="True|0|0"))
+    assert visitor_site.printer_problem("QL") == "离线"
+    monkeypatch.setattr(visitor_site, "_powershell", lambda *a, **k: _ps(stdout="False|4|0"))
+    assert visitor_site.printer_problem("QL") == "缺纸"
+    monkeypatch.setattr(visitor_site, "_powershell", lambda *a, **k: _ps(stdout="False|0|16"))
+    assert visitor_site.printer_problem("QL") == "缺纸"
+    monkeypatch.setattr(visitor_site, "_powershell", lambda *a, **k: _ps(stdout="missing"))
+    assert visitor_site.printer_problem("QL") == "“QL”没有安装"
+
+
+def test_queued_job_problem_reports_stuck_spool_jobs(monkeypatch):
+    monkeypatch.setattr(visitor_site, "_powershell", lambda *a, **k: _ps(stdout="0\n"))
+    assert visitor_site.queued_job_problem("QL") == ""
+    monkeypatch.setattr(visitor_site, "_powershell", lambda *a, **k: _ps(stdout="64\n"))
+    assert visitor_site.queued_job_problem("QL") == "缺纸"
+    monkeypatch.setattr(visitor_site, "_powershell", lambda *a, **k: _ps(stdout="16\n"))   # Printing, not an error
+    assert visitor_site.queued_job_problem("QL") == ""
+
+
+def _worker_printing(site_status, submitted, problem):
+    visit = visitor_site.Visit("V1", "张三", host="李四", status=visitor_site.NOT_ADMITTED)
+
+    class FakeSite:
+        list_url = CONFIG["page_url"]
+
+        def visits(self, day):
+            return [visit]
+
+        def print_badge(self, v, printer, day):
+            return site_status, submitted, problem
+
+        def close(self):
+            pass
+
+    w = worker.Worker()
+    w._site = FakeSite()
+    return lambda: w.run({"action": "print", "page_url": CONFIG["page_url"], "name": "张三"})
+
+
+def test_print_succeeds_on_the_print_page_before_the_visit_is_admitted():
+    result = _worker_printing(visitor_site.NOT_ADMITTED, True, "")()
+    assert result["ok"] is True and result["site_status"] == visitor_site.NOT_ADMITTED
+
+
+def test_print_falls_back_to_an_already_admitted_visit():
+    assert _worker_printing(visitor_site.ADMITTED, False, "")()["ok"] is True
+
+
+def test_a_printer_problem_fails_even_when_the_page_submitted():
+    result = _worker_printing(visitor_site.NOT_ADMITTED, True, "缺纸")()
+    assert result["ok"] is False and result["code"] == "printer_unavailable"
+    assert "缺纸" in result["error"]
+
+
+def test_no_receipt_and_no_admission_is_unconfirmed():
+    result = _worker_printing(visitor_site.NOT_ADMITTED, False, "")()
+    assert result["ok"] is False and result["code"] == "print_unconfirmed"

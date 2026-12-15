@@ -386,6 +386,80 @@ def use_printer(name: str) -> None:
         raise SiteError("printer_switch_failed", f"无法把默认打印机切换为“{name}”")
 
 
+# Win32_Printer.DetectedErrorState values that mean it cannot print now. 0/1
+# ("unknown"/"other") are routine on healthy drivers, so they are not failures.
+_PRINTER_ERROR_STATE = {
+    4: "缺纸", 6: "没碳粉", 7: "门没关", 8: "卡纸", 9: "离线", 10: "需要维护", 11: "出纸口满",
+}
+# Win32_Printer.PrinterState bits that mean it cannot print now.
+_PRINTER_STATE_BITS = {
+    2: "报错", 8: "卡纸", 16: "缺纸", 128: "离线", 131072: "没碳粉", 262144: "需要人工", 1048576: "门没关",
+}
+# Win32_PrintJob.JobStatus bits that mean a queued job is stuck.
+_JOB_STATUS_BITS = {2: "出错", 32: "离线", 64: "缺纸", 512: "被阻塞", 1024: "需要人工"}
+
+
+def printer_problem(name: str = "") -> str:
+    """Why the target printer cannot print now, or "" when it looks usable.
+
+    `name` empty means the Windows default printer (what kiosk printing uses).
+    Only explicit error states are failures: healthy drivers often report
+    DetectedErrorState 0/1 ("unknown"), and treating that as an error would
+    block every normal print.
+    """
+    quoted = name.replace("'", "''")
+    select = (f"Get-CimInstance Win32_Printer | Where-Object Name -eq '{quoted}' | Select-Object -First 1"
+              if quoted else "Get-CimInstance Win32_Printer | Where-Object Default | Select-Object -First 1")
+    check = _powershell(
+        f"$p = {select}; "
+        "if (-not $p) { 'missing' } else { "
+        "\"$($p.WorkOffline)|$($p.DetectedErrorState)|$($p.PrinterState)\" }")
+    if check.returncode:
+        raise SiteError("printer_check_failed",
+                        "无法读取 Windows 打印机：" + (check.stderr or check.stdout).strip()[:200])
+    parts = check.stdout.strip().split("|")
+    if parts[0] == "missing":
+        return f"“{name}”没有安装" if name else "没有默认打印机"
+    try:
+        offline = parts[0].strip().lower() in ("true", "1")
+        error_state = int(parts[1])
+        state = int(parts[2])
+    except (IndexError, ValueError):
+        return ""   # unreadable output: do not invent a failure
+    if offline:
+        return "离线"
+    if error_state in _PRINTER_ERROR_STATE:
+        return _PRINTER_ERROR_STATE[error_state]
+    for bit, reason in sorted(_PRINTER_STATE_BITS.items()):
+        if state & bit:
+            return reason
+    return ""
+
+
+def queued_job_problem(name: str = "") -> str:
+    """A stuck job for `name` in the Windows spooler, or "" when none is."""
+    quoted = name.replace("'", "''")
+    if not quoted:
+        # Resolve the default printer here so another queue is not blamed.
+        quoted = _powershell(
+            "(Get-CimInstance Win32_Printer | Where-Object Default | Select-Object -First 1).Name"
+        ).stdout.strip().replace("'", "''")
+    jobs = _powershell(
+        "Get-CimInstance Win32_PrintJob -ErrorAction SilentlyContinue | "
+        f"Where-Object {{ $_.Name -like '*{quoted}*' }} | ForEach-Object {{ $_.JobStatus }}")
+    if jobs.returncode:
+        return ""   # the spooler check is advisory; a failed query is not a failure
+    for line in jobs.stdout.splitlines():
+        try:
+            status = int(line.strip())
+        except ValueError:
+            continue
+        for bit, reason in sorted(_JOB_STATUS_BITS.items()):
+            if status & bit:
+                return reason
+    return ""
+
+
 def close_profile_edge(profile_dir: Path) -> None:
     """Close any Edge window using this profile (e.g. the one left open for login).
 
@@ -808,9 +882,19 @@ class VisitorSite:
             page.wait_for_timeout(500)
         raise SiteError("visitor_row_missing", "打开了预约详情，但找不到这位访客")
 
-    def print_badge(self, visit: Visit, printer: str, day: str) -> str:
-        """Click "打印访客贴" for `visit`; return its status afterwards."""
+    def print_badge(self, visit: Visit, printer: str, day: str) -> tuple[str, bool, str]:
+        """Click "打印访客贴" for `visit`; report what the site and printer did.
+
+        Returns (site_status, submitted, printer_problem). `submitted` means the
+        print page ran window.print(), i.e. the badge was handed to Windows —
+        that is the success signal. The site's visitor status is only recorded:
+        it flips when the guest actually walks in, which is later than the
+        badge, and waiting for it delayed every receipt.
+        """
         use_printer(printer)
+        problem = printer_problem(printer)
+        if problem:
+            raise SiteError("printer_unavailable", f"打印机{problem}，请前台检查后再打")
         page = self._browser(headless=False)
         self._headers = self._load_list(page)
         row = self._open_guest_row(page, visit)
@@ -821,16 +905,17 @@ class VisitorSite:
             raise SiteError("print_action_missing", "页面上没有“打印访客贴”操作")
         before = set(self._context.pages)
         action.click(timeout=5000)
-        # Whether or not the print page reported progress, the refreshed
-        # status is what says the site took the print.
-        self._wait_print_submitted(page, before)
-        status = self._refreshed_status(page, visit, day)
+        submitted = self._wait_print_submitted(page, before)
+        # Record where the site put the visitor, but do not wait for 已入场.
+        status = self._refreshed_status(page, visit, day, seconds=2)
+        # The page said it printed; the spooler is what can still say otherwise.
+        problem = printer_problem(printer) or queued_job_problem(printer)
         for extra in set(self._context.pages) - before:
             try:
                 extra.close()
             except Exception:
                 pass
-        return status
+        return status, submitted, problem
 
     def _wait_print_submitted(self, page, before: set, seconds: float = 45) -> bool:
         deadline = time.monotonic() + seconds
