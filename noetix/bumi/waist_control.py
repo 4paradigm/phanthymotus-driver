@@ -63,10 +63,6 @@ class WaistControlPlugin:
         self._release_lock = threading.Lock()
         self._busy = False
         self._action_id = None
-        if self._backend == "sdk":
-            # Packaged with the driver. Standalone simulation needs no bundle imports.
-            from common.snapshot_archive import acp_notify
-            self._notify = acp_notify
         self._session = None
         self._generation = 0
         self._state = "idle"
@@ -105,6 +101,7 @@ class WaistControlPlugin:
                     "run": {"params": ["angle_deg"], "description": "按输入的绝对腰角执行"},
                     "reset": {"params": [], "description": "忽略输入角度并回正到 0°"},
                 },
+                "x-completion": {"actions": ["check"], "timeout": 15},
                 "x-is-dangerous": True, "x-resource": ["base", "joints"],
                 "x-hooks": {"on_interrupt_all": {"action": "stop"},
                             "on_interrupt_motion": {"action": "stop"}},
@@ -129,7 +126,7 @@ class WaistControlPlugin:
             }
             for action in ("run", "reset"):
                 schema["x-action-params"][action]["params"].append("confirm")
-            schema["x-completion"] = {"actions": ["run", "reset"], "timeout": 60}
+            schema["x-completion"] = {"actions": ["run", "reset", "check"], "timeout": 60}
         return tool
 
     def start(self):
@@ -174,7 +171,7 @@ class WaistControlPlugin:
         # Canvas displays info.description but not arbitrary structured fields.
         parts = [self.get_tool()["description"]]
         if check:
-            parts.insert(0, "上次检查（历史记录）" + check["message"])
+            parts.insert(0, f"上次检查（{check['state']}）" + check["message"])
         if last and last.get("state") == "simulated":
             parts.append(f"上次模拟目标 {last['requested_angle_deg']:.2f}°。")
         if check:
@@ -219,7 +216,22 @@ class WaistControlPlugin:
         return {"state": "idle", "hardware_command": False,
                 "control_released": True, "position_verified": False}
 
-    def _check(self):
+    @staticmethod
+    def _notify(*args, **kwargs):
+        # Local simulations do not need the bundle's ACP library.
+        from common.snapshot_archive import acp_notify
+        return acp_notify(*args, **kwargs)
+
+    def _complete(self, response_sent, action_id, status, result):
+        # Never hold the plugin lock across the HTTP reply or ACP call.
+        if response_sent is not None:
+            response_sent.wait()
+        try:
+            self._notify(action_id, status, result, CARD)
+        except Exception as exc:
+            print(f"[{CARD}] ACP callback failed for {action_id}: {exc}", file=sys.stderr, flush=True)
+
+    def _check(self, response_sent):
         # A check never acquires a controller. Share admission with both motion
         # actions, including a sender whose close failed and needs another stop.
         flags = {"action": "check", "hardware_command": False,
@@ -231,6 +243,21 @@ class WaistControlPlugin:
             self._check_cancel = cancel = threading.Event()
             self._last_check = None
             self._trace = None
+            self._state = "running"
+            self._action_id = action_id = f"waist_check_{uuid4().hex}"
+            try:
+                threading.Thread(target=self._read_status,
+                                 args=(action_id, cancel, flags, response_sent),
+                                 name=action_id, daemon=False).start()
+            except Exception:
+                self._check_cancel = self._action_id = None
+                self._busy = False
+                self._state = "error"
+                return {"state": "error", "error": "无法启动只读检查。未下发动作。", **flags}
+            return {"message": "正在只读检查，不发动作。约 4 秒后点卡片右上角详情查看结果。",
+                    "state": "queued", "action_id": action_id, **flags}
+
+    def _read_status(self, action_id, cancel, flags, response_sent):
         trace = None
         try:
             from waist_check import capture
@@ -239,13 +266,23 @@ class WaistControlPlugin:
             report = {"state": "unavailable", "reason": "CHECK_FAILED",
                       "message": "只读检查失败。未下发动作，请核对采集组件。"}
         with self._lock:
-            self._check_cancel = None
+            self._check_cancel = self._action_id = None
             self._busy = False
             if cancel.is_set():
-                return {"state": "cancelled", "message": "已取消只读检查。", **flags}
-            self._last_check = {**report, **flags}
-            self._trace = trace
-            return self._last_check.copy()
+                status = "cancelled"
+                result = {"state": "cancelled", "message": "已取消只读检查。",
+                          "action_id": action_id, **flags}
+            else:
+                # A flagged sample is still a completed diagnostic, never a
+                # successful motion. Report collection failures to ACP as errors.
+                status = "completed" if report["state"] in ("sampled", "attention") else "error"
+                self._state = "ready"
+                self._last_check = result = {**report, **flags, "action_id": action_id}
+                self._trace = trace
+            # Transfer ownership before waiting on HTTP. stop() or the next
+            # check must be able to remove the trace even if ACP is blocked.
+            trace = None
+        self._complete(response_sent, action_id, status, result)
 
     def dispatch(self, action, args, *, response_sent=None):
         if not isinstance(args, dict):
@@ -255,7 +292,7 @@ class WaistControlPlugin:
         if action == "stop":
             return self.stop()
         if action == "check":
-            return self._check()
+            return self._check(response_sent)
         if action == "info":
             with self._lock:
                 status = self._status()
@@ -358,14 +395,7 @@ class WaistControlPlugin:
             self._busy = False
             self._action_id = None
         if action_id:
-            # The sender is already released and no lock is held. Even a
-            # fast SDK failure must follow the HTTP reply carrying this ID.
-            if response_sent is not None:
-                response_sent.wait()
-            try:
-                self._notify(action_id, result["state"], result, CARD)
-            except Exception as exc:
-                print(f"[{CARD}] ACP callback failed for {action_id}: {exc}", file=sys.stderr, flush=True)
+            self._complete(response_sent, action_id, result["state"], result)
         return result
 
     def _move(self, angle, generation):

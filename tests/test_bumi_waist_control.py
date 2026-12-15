@@ -231,11 +231,12 @@ def test_backend_specific_form_and_completion_contract():
         assert "config" not in actions and "execute" not in actions
         assert schema["x-is-dangerous"] is True
         if card is sim:
-            assert "x-completion" not in schema and "confirm" not in schema["properties"]
+            assert schema["x-completion"] == {"actions": ["check"], "timeout": 15}
+            assert "confirm" not in schema["properties"]
             assert actions["run"]["params"] == ["angle_deg"]
             assert not actions["reset"]["params"]
         else:
-            assert schema["x-completion"] == {"actions": ["run", "reset"], "timeout": 60}
+            assert schema["x-completion"] == {"actions": ["run", "reset", "check"], "timeout": 60}
             assert actions["reset"]["params"] == ["confirm"]
             assert actions["run"]["params"] == ["angle_deg", "confirm"]
             assert schema["properties"]["confirm"]["default"] is False
@@ -524,8 +525,8 @@ def test_real_http_mcp_contract_for_canvas_actions(monkeypatch):
         main._bundle.stop_all()
 
 
-@pytest.mark.parametrize("action", ["run", "reset"])
-def test_fast_sdk_failure_waits_for_queued_mcp_response(monkeypatch, action):
+@pytest.mark.parametrize("action", ["run", "reset", "check"])
+def test_fast_failure_waits_for_queued_mcp_response(monkeypatch, action):
     import sys
     from http.server import ThreadingHTTPServer
     from urllib.request import Request, urlopen
@@ -543,7 +544,12 @@ def test_fast_sdk_failure_waits_for_queued_mcp_response(monkeypatch, action):
         failed.set()
         raise RuntimeError("SDK failed before HTTP reply")
 
-    card = sdk_card(fail_immediately)
+    if action == "check":
+        import waist_check
+        card = card_module.WaistControlPlugin({}, "test", None)
+        monkeypatch.setattr(waist_check, "capture", lambda cancel: fail_immediately())
+    else:
+        card = sdk_card(fail_immediately)
     main._bundle._plugins.append(card)
 
     def notify(action_id, status, result, tool):
@@ -574,12 +580,18 @@ def test_fast_sdk_failure_waits_for_queued_mcp_response(monkeypatch, action):
                 queued = json.loads(json.load(response)["result"]["content"][0]["text"])
                 assert queued["state"] == "queued" and queued["action_id"]
                 assert queued["action"] == action
-                assert queued["requested_angle_deg"] == (1 if action == "run" else 0)
+                if action == "check":
+                    assert "requested_angle_deg" not in queued and not queued["hardware_command"]
+                else:
+                    assert queued["requested_angle_deg"] == (1 if action == "run" else 0)
                 accepted.set()
             assert not replies.get(timeout=2), "ACP overtook the admission reply"
             action_id, status, result, tool, after_reply = completions.get(timeout=2)
             assert after_reply and (action_id, status, tool) == (queued["action_id"], "error", "waist_control")
-            assert result["error"] == "SDK failed before HTTP reply"
+            if action == "check":
+                assert result["state"] == "unavailable" and result["reason"] == "CHECK_FAILED"
+            else:
+                assert result["error"] == "SDK failed before HTTP reply"
             assert completions.empty()
         finally:
             accepted.set()
@@ -608,6 +620,7 @@ def test_even_confirmed_sdk_config_cannot_open_a_sender(bench):
         "test", None, SimpleNamespace(get_mode=lambda: 0))
     schema = legacy.get_tool()["inputSchema"]
     assert schema["properties"]["action"]["enum"] == ["check", "info", "start", "stop"]
+    assert schema["x-completion"] == {"actions": ["check"], "timeout": 15}
     assert set(schema["properties"]) == {"action"}
     for action in ("run", "reset"):
         for backend in ("simulation", "sdk", "read_only"):
