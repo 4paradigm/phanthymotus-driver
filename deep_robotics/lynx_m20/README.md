@@ -38,38 +38,43 @@ Dockerfile 会在解压和编译前再次校验 SHA256。归档内保留上游 `
 
 供应商文档未提供舞蹈、自定义特技或关节位置控制接口，本 Driver 不虚构这些能力。
 
+## 标准部署与共享运行时
+
+- 使用公司 Dashboard / PR 镜像部署流程；镜像内的 `/deploy/service.yml` 是正式部署契约。使用 host 网络、只读 fleet DDS profile、固定 Driver ID 与有界日志。
+- 本体 ROS Domain 0 由内核到 basic_server 的路由选择机器人侧 IPv4 地址（已知 10.21.31.0/24 或 10.21.33.0/24），不允许回退到全网卡。独立 spawn 进程负责 Core Domain 42，仅绑定 127.0.0.1；父进程不创建 Core DDS context。缺失/非法 profile 或路由时启动失败，避免不隔离的 DDS。共享进程异常退出时 Driver 进入原有停止/容器重启流程。
+- 现场 M20 Pro 在公司 Compose 项目的持久部署环境中明确设置 `M20_MODEL_VARIANT=pro`，启动时环境变量优先于镜像配置；未设置时保持 standard 兼容。禁止用 Standard 镜像默认值替代现场 Pro 确认。不要直接修改运行容器的配置。Core 侧部署配置应核对实际生效值。
+- 各 Card 在组装阶段通过共享 `nodes.core.create_publisher` 注册 Topic，Bridge 启动前完成注册。传感器遥测采用有界最新值队列，运动事件和 AudioChunk 按入队顺序传输，队满时拒绝新消息并记录丢弃。
+
+- 保留原有 Card、Topic 格式、原厂协议与控制路径。选配气体/云台授权及 Secret 由对应适配层声明，不纳入通用 Runtime。
+- Card 生命周期与业务动作分离：`info`/`start`/`stop` 分别按公司契约返回 `ready`、`ready`（流式可为 `running`）、`idle`；不得把通用启停映射为充电、导航或休眠命令。实际充电使用 `start_charging`/`stop_charging`（原 `start`/`stop` 名称保留给生命周期），实际运动停止使用 `stopmotion`，运动 Card 的生命周期停止仍执行安全停止。共享状态/运动事件发布器由 bundle 管理，Canvas 停止不会关闭其他 Card 的共享资源；该响应不证明硬件已停止发布。独立采样、录音或控制资源必须按各自 Card 契约验证停止及释放。
+- 新增或迁移 Card 必须通过生命周期/业务命令分离、共享资源所有权、显式业务动作与错误参数回归测试。注册和生命周期通过不代表真实硬件功能验收通过。
+- 回滚：使用公司部署入口恢复之前核验的镜像与持久配置；同一设备只运行一个完整 Driver。公共契约检查：`python scripts/check_service_yml.py deep_robotics/lynx_m20`，回归：`python -m unittest discover -s tests -p 'test_lynx_m20*.py'`。
+
+### M20 Pro 云台音频
+
+在完整 Pro 配置中选择 `audio.backend: hikvision`，启用所需 Card，并通过服务片段只读挂载设备凭据、设备证书和完整 Driver 配置。取得云台音频独占许可后配置 `audio.hikvision.exclusive: true`。音频 Card 的配置默认禁用。
+
+- 麦克风显式 start 后发布到 `/<namespace>/lynx_m20/microphone`。设备侧使用20 ms帧，Core侧合为40 ms、1280字节的16 kHz单声道S16_LE包，满足ASR最少1024字节的要求。stop停止该方向并清除尚未成包的数据，Bridge里此前的数据也会失效。`info`单列发布包数和丢弃的半包帧数。
+- 扬声器从 Canvas 上游的 `input_topic` 接收 `audio_msgs/msg/AudioChunk`。用 Best Effort 接入 Core TTS，播放队列上限为 800 ms，兼容 TTS 的 500 ms 初始突发。stop 和切换输入均清空旧数据。
+- 两卡共享一条 HIKMICRO TwoWayAudio 会话，最后停用的方向负责关闭会话并验证原配置恢复。链路中断时按方向做有限重连，并丢弃中断前未播放的队列。若设备重启使会话失效，恢复连接后通过 Card stop 和 start 重新建立会话。
+- `info` 提供分方向帧数、队列丢弃、短时重连和设备清理状态。驱动统计可以确认交给传输层的帧数，现场听测确认物理播放。
+
 ## 验证状态
 
-机器人目前还没到位。协议编解码、能力契约、配置和 Python 语法已在开发机验证；Fast DDS 发现、真实状态机、速度方向、选配件存在性、充电及 Pro 导航仍需真机验真。首次联调前请确认系统版本为 V1.1.8、外接主机接入 `10.21.31.x` 或 `10.21.33.x` 网段，并确保没有与 `planner` 或 `charge_manager` 并发发布 `/NAV_CMD`。
+协议编解码、能力契约、配置和 Python 语法可在开发机验证；本次公共运行时的精确镜像尚待正式真机回归，Fast DDS 发现、真实状态机、速度方向、选配件存在性、充电及 Pro 导航仍需真机验真。首次联调前请确认系统版本为 V1.1.8、外接主机接入 `10.21.31.x` 或 `10.21.33.x` 网段，并确保没有与 `planner` 或 `charge_manager` 并发发布 `/NAV_CMD`。
 
-## Optional speaker
+## Battery
 
-Uses the existing Core audio/pcm-16k (AudioChunk, mono S16_LE, 16 kHz).
-ALSA remains the default, and this card is disabled until explicitly enabled.
-For verified M20 Pro HIKMICRO deployments, choose audio.backend=hikvision with
-the approved isolated network, exclusive device audio access and a read-only
-credential mount at /run/secrets/m20_hikvision.json. Use the existing CONFIG_PATH
-deployment mechanism with the complete configuration, including model_variant:
-pro. For HTTP, explicitly set allow_http=true; HTTPS verification stays enabled.
-Never put credential values in Git. Audio starts only after an explicit MCP
-start action; stop releases the direction and closes/restores the last session.
-The other audio card is delivered separately and uses the same shared backend.
-Local tests do not establish production image or physical audio acceptance.
+The read-only `battery` sensor uses `/BATTERY_DATA` (`drdds/msg/BatteryData`)
+in the robot domain and publishes JSON on `/{namespace}/state/battery` in the
+Core domain. Use `query` for the latest sample and `info` for source and stream
+status. Canvas `start` and `stop` control publication. Set
+`battery.enabled: false` to omit the card.
 
-HIKMICRO HTTPS now requires the same mounted device certificate and certificate CN as the camera/PTZ cards (`/run/secrets/m20_hikvision_device_cert.pem`); certificate chain and hostname checks remain enabled. Speaker PUT uses standard HTTP chunked framing, replacing the earlier zero-length declaration; the revised framing still requires physical playback verification on this exact image. The component installs `requests` from `requirements.txt`, ALSA utilities for its optional ALSA backend and the shared `AudioChunk` message package. These dependencies increase the component image; apt uses `--no-install-recommends`, and source/build/log artifacts are removed after the ROS install tree is produced.
-
-
-## Optional HIKMICRO deployment files
-
-The standard `service.yml` does not enable any HIKMICRO hardware. The image also ships `/deploy/hikvision.override.yml` as an explicit Compose override for an approved HIKMICRO deployment. Supply absolute paths to three existing host files using `M20_HIKVISION_CREDENTIAL_FILE` (credential JSON), `M20_HIKVISION_CA_FILE` (device certificate) and `M20_HIKVISION_CONFIG_FILE` (complete Driver YAML based on this image's config). All mounts are read-only and missing files are not silently created. The override sets `CONFIG_PATH=/run/secrets/m20_hikvision_driver.yaml` and Pro model selection; preserve the standard DDS service configuration. Enable only the Card being tested in that complete YAML; keep PTZ controls disabled until onsite safety checks pass. No credential values belong in Git, PR descriptions or shell arguments.
-
-Use this override only through the approved Compose/Dashboard route. The project container workbench now has an opt-in HIKMICRO configuration panel for these three existing files. It validates the complete JSON configuration (also valid YAML), adds only the three read-only mounts and checks them after startup. Its 40 local tests pass; real Driver replacement through that path remains to be verified. Merely switching the image without preparing these files does not enable the hardware. Do not hand-edit company-generated Compose files. With the process-isolated bridge enabled, the parent runtime skips Core-domain participant creation; only the spawned child uses the fleet loopback profile.
-
-
-The normal `service.yml` now consumes the three `M20_HIKVISION_*_FILE` host-path variables directly. When unset, read-only `/dev/null` placeholders leave hardware disabled and preserve the image's default config. To activate an approved complete configuration, also set `M20_HIKVISION_CONFIG_PATH=/run/secrets/m20_hikvision_driver.yaml`. Set these deployment environment values before company Compose/Dashboard creation; the separately shipped override is an alternative for an explicitly composed deployment, not an automatically loaded fragment. The project workbench validates the same concrete files and supplies the equivalent mounts/CONFIG_PATH directly.
-
-
-For the optional host ALSA backend, the standard deployment intentionally supplies no sound device. To enable ALSA on a separately approved machine that actually has a sound card, apply `/deploy/alsa.override.yml` (maps `/dev/snd:/dev/snd` and sets `M20_ALSA_PASSTHROUGH=true`) along with an explicit enabled/device configuration. The factory rejects enabled ALSA before hardware initialization unless both the flag and mapped sound directory exist. The current M20 Pro HIKMICRO network-audio route needs no `/dev/snd` mapping.
-
-
-The optional ALSA backend is intentionally retained for explicitly mapped supported machines, so `alsa-utils` remains in this component image to supply aplay/arecord without runtime package installation. Splitting a second ALSA-specific image would duplicate this Driver; the current bounded package growth is accepted as the cost of the retained backend. A failed device close never prevents a separate configuration-restore attempt; readback is required before discarding the original configuration, and unresolved close/restore phases remain latched for retry.
+The card reports SOC and confirmed units per slot (V, A, Ah). Empty slots
+report null SOC. The source timestamp is populated when the vendor sets it.
+Receipt time and freshness use the local wall and monotonic clocks,
+respectively. After three seconds without a frame, the card reports stale
+and clears measurements until a new frame arrives. The stream follows
+the BMS cadence (about 1 Hz). Aggregate SOC and temperature unit are unknown.
+The monitor and topic contract are based on PR #799.

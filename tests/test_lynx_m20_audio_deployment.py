@@ -1,5 +1,6 @@
 """Offline checks for the isolated M20 audio bridge."""
 import sys
+import time
 import tempfile
 import unittest
 from pathlib import Path
@@ -25,6 +26,29 @@ def modules():
     return {"audio_msgs":pkg,"audio_msgs.msg":msg}
 
 class DeploymentTests(unittest.TestCase):
+    def test_both_cards_share_one_session_and_do_not_open_it_at_boot(self):
+        config = yaml.safe_load((DRIVER / "config.yaml").read_text(encoding="utf-8"))
+        config.update(model_variant="pro", battery={"enabled": False},
+                      host_health={"enabled": False}, network_status={"enabled": False},
+                      gas_sensor={"enabled": False},
+                      microphone={"enabled": True}, speaker={"enabled": True},
+                      audio={"backend": "hikvision"})
+        nodes = Mock(is_pro=True)
+        with patch.dict("os.environ", {}, clear=True), patch.dict(sys.modules, modules()), \
+             patch.object(device, "M20Nodes", return_value=nodes), \
+             patch("hikvision_audio.HikvisionTransport") as transport:
+            plugins = device.build_plugins(config, "test", None)
+            audio = {plugin.get_tool()["name"]: plugin for plugin in plugins[-2:]}
+            self.assertIs(audio["microphone"].audio, audio["speaker"].audio)
+            self.assertEqual("idle", audio["microphone"].dispatch("info", {})["state"])
+            self.assertEqual("idle", audio["speaker"].dispatch("info", {})["state"])
+            for plugin in audio.values():
+                plugin.start()
+            transport.assert_called_once()
+            transport.return_value.open.assert_not_called()
+        nodes.core.create_publisher.assert_called_once()
+        nodes.core_bridge.start.assert_called_once()
+
     def test_enabled_alsa_requires_explicit_device_passthrough(self):
         svc=yaml.safe_load((DRIVER/"deploy/alsa.override.yml").read_text())["services"]["deep-robotics-lynx-m20"]
         self.assertEqual(["/dev/snd:/dev/snd"],svc["devices"])
@@ -40,7 +64,7 @@ class DeploymentTests(unittest.TestCase):
             profile=Path(directory)/"core.xml"
             profile.write_text("<dds/>")
             with patch.dict(os.environ,{"M20_CORE_FASTDDS_PROFILE":str(profile)}), \
-                 patch.object(entry,"configure_body_dds"), patch.object(entry,"run_driver") as run:
+                 patch.object(entry,"validate_core_profile"), patch.object(entry,"configure_body_dds"), patch.object(entry,"run_driver") as run:
                 entry.main()
             self.assertIsNone(run.call_args.kwargs["core_domain_override"])
     def test_service_contract(self):
@@ -66,7 +90,10 @@ class DeploymentTests(unittest.TestCase):
             cb=Mock()
             with self.assertRaises(ValueError):
                 bridge.create_subscription(str,"/cmd",cb,10)
-            lane=bridge.create_subscription(AudioChunk,"/tts",cb,10)
+            serialization = SimpleNamespace(serialize_message=Mock(return_value=b""),
+                                            deserialize_message=Mock())
+            with patch.dict(sys.modules, {"rclpy.serialization": serialization}):
+                lane=bridge.create_subscription(AudioChunk,"/tts",cb,10)
             self.assertEqual(1,lane)
             self.assertEqual(("subscribe",1,"/tts",10),bridge._commands.get_nowait())
             bridge._replies.put(("unsubscribe",1,True))
@@ -95,7 +122,10 @@ class DeploymentTests(unittest.TestCase):
         packet = AudioChunk()
         packet.data = bytes(640)
         rclpy.spin_once.side_effect = lambda *a, **kw: node.create_subscription.call_args.args[2](packet)
-        fake = {**modules(), "rclpy":rclpy, "rclpy.node":node_module,
+        qos = ModuleType("rclpy.qos")
+        qos.QoSProfile = lambda **kwargs: SimpleNamespace(**kwargs)
+        qos.ReliabilityPolicy = SimpleNamespace(BEST_EFFORT="best_effort")
+        fake = {**modules(), "rclpy.qos":qos, "rclpy":rclpy, "rclpy.node":node_module,
                 "rclpy.serialization":serialization, "rosidl_runtime_py.utilities":utilities}
         from common import logsafe
         with patch.dict(sys.modules,fake),patch.dict("os.environ",{},clear=True),patch.object(logsafe,"install"):
@@ -103,7 +133,10 @@ class DeploymentTests(unittest.TestCase):
         rclpy.init.assert_called_once_with(domain_id=42)
         self.assertEqual(("subscribe",7,True),replies.get_nowait())
         self.assertEqual(("unsubscribe",7,True),replies.get_nowait())
-        self.assertEqual((7,b"pcm"),audio_in.get_nowait())
+        token, queued_at, encoded = audio_in.get_nowait()
+        self.assertEqual((7, b"pcm"), (token, encoded))
+        self.assertGreater(queued_at, 0)
+        self.assertEqual("best_effort", node.create_subscription.call_args.args[3].reliability)
         node.destroy_subscription.assert_called_once_with(node.create_subscription.return_value)
 
     def test_stop_releases_audio_on_bridge_error(self):
@@ -118,6 +151,28 @@ class DeploymentTests(unittest.TestCase):
         self.assertEqual("error",result["state"])
         self.assertEqual("core_subscription_cleanup_unconfirmed",result["last_error"])
         audio.stop.assert_called_once_with("tx")
+
+    def test_parent_drops_old_subscription_and_expired_dds_input(self):
+        import threading
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "dds.xml"
+            path.touch()
+            bridge = CoreBridge(path, 42, None)
+            accepted = []
+            bridge._audio_in = Queue()
+            bridge._subscription = (2, AudioChunk, accepted.append)
+            now = time.monotonic()
+            bridge._audio_in.put((1, now, b"old-topic"))
+            bridge._audio_in.put((2, now - 1, b"expired"))
+            bridge._audio_in.put((2, now, b"current"))
+            def decode(data, cls):
+                bridge._stop.set()
+                return data
+            with patch.dict(sys.modules, {"rclpy.serialization":
+                            SimpleNamespace(deserialize_message=decode)}):
+                bridge._receive_audio()
+            self.assertEqual([b"current"], accepted)
+            self.assertEqual(1, bridge.audio_in_dropped())
 
 if __name__=="__main__":
     unittest.main()

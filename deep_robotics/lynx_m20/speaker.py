@@ -14,6 +14,8 @@ class SpeakerPlugin:
         self.process = self.worker = self.subscription = self.topic = None
         self.frames = self.dropped = 0
         self.error = None
+        self._start_intent_lock = threading.Lock()
+        self._start_cancel = threading.Event()
 
     def get_tool(self):
         result = tool("speaker","actuator","Optional configured ALSA speaker; plays mono 16 kHz PCM from a connected audio card.", action_schema({"start":(["input_topic"],"Start playback"),"stop":([],"Stop playback"),"info":([],"Playback status")},{"input_topic":{"type":"string"}}), topic_in=[{"format":FORMAT,"message_type":MESSAGE_TYPE}])
@@ -47,14 +49,14 @@ class SpeakerPlugin:
             if process.poll() is None and not self.cancel.is_set():
                 process.terminate()
 
-    def _open(self, topic):
+    def _open(self, topic, cancelled=None):
         with self.lock:
             if self.cfg.get("enabled") is not True:
                 return {"state":"error","error":"speaker disabled; verify hardware and configure local ALSA device"}
-            if not isinstance(topic,str) or not re.fullmatch(r"/[A-Za-z_][A-Za-z0-9_/]*",topic) or "//" in topic or topic.endswith("/"):
+            if not isinstance(topic,str) or not re.fullmatch(r"(?:/[A-Za-z_][A-Za-z0-9_]*)+",topic) or "//" in topic or topic.endswith("/"):
                 return {"state":"error","error":"valid absolute input_topic required"}
             if self._info()["state"] == "running" and self.topic == topic: return self._info()
-            self.stop()
+            self.stop(cancel_pending=False)
             try:
                 argv = command("aplay", self.cfg.get("device"))
                 from audio_msgs.msg import AudioChunk
@@ -67,8 +69,10 @@ class SpeakerPlugin:
             def receive(msg):
                 if self.cancel.is_set() or self.process is not process: return
                 data = bytes(msg.data)
-                if msg.format != FORMAT or not data or data == EOF or len(data)%2 or len(data)>6400:
+                if msg.format != FORMAT or not data or len(data)%2 or len(data)>6400:
                     self.dropped += 1
+                    return
+                if data == EOF:
                     return
                 try: pending.put_nowait(data)
                 except queue.Full: self.dropped += 1
@@ -84,24 +88,46 @@ class SpeakerPlugin:
             self.worker.start()
             return self._info()
 
-    def stop(self):
+    def stop(self, *, cancel_pending=True):
+        if cancel_pending:
+            with self._start_intent_lock:
+                self._start_cancel.set()
         with self.lock:
             self.cancel.set()
+            subscription_error = None
             if self.subscription is not None:
-                self.nodes.core.destroy_subscription(self.subscription)
-                self.subscription = None
+                try:
+                    if self.nodes.core.destroy_subscription(self.subscription) is False:
+                        raise RuntimeError("subscription release not confirmed")
+                except Exception:
+                    subscription_error = "core_subscription_cleanup_unconfirmed"
+                finally:
+                    self.subscription = None
             close_process(self.process)
             if self.worker:
                 self.worker.join(2)
                 if self.worker.is_alive(): raise RuntimeError("playback worker has not stopped")
             self.worker = self.process = self.topic = None
+            if subscription_error:
+                self.error = subscription_error
+                return {**self._info(), "state": "error"}
             return self._info()
 
     def dispatch(self, action, args):
+        cancelled = None
+        with self._start_intent_lock:
+            if action == "stop":
+                self._start_cancel.set()
+            elif action == "start":
+                self._start_cancel.set()
+                self._start_cancel = cancelled = threading.Event()
         with self.lock:
+            if cancelled is not None and cancelled.is_set():
+                return self._info()
+
             if action == "start":
-                result = self._open(args.get("input_topic"))
-                if result.get("state") in ("starting", "running"):
+                result = self._open(args.get("input_topic"), cancelled)
+                if result.get("state") in ("starting", "running", "reconnecting"):
                     return {**result, "playback_state": result["state"], "state": "ready"}
                 return result
             if action == "stop": return self.stop()
@@ -116,31 +142,41 @@ class HikvisionSpeakerPlugin(SpeakerPlugin):
         super().__init__(nodes, cfg)
         self.audio = audio
         self._generation = 0
+        self._bridge_drop_start = 0
 
     def get_tool(self):
         result = super().get_tool()
         result["description"] = "Opt-in HIKMICRO speaker; plays connected Core PCM audio through the shared network audio session."
         return result
 
+    def _bridge_drops(self):
+        count = getattr(type(self.nodes.core), "audio_in_dropped", None)
+        return count(self.nodes.core) if count is not None else 0
+
     def _info(self):
         result = self.audio.info("tx")
         return {**result, "input_topic": self.topic, "frames_written": result["frames"],
-                "frames_dropped": self.dropped + result["frames_dropped"],
-                "playback_confirmed": False, "last_error": self.error or result["last_error"]}
+                "chunks_rejected": self.dropped + result.get("chunks_rejected", 0),
+                "bridge_queue_dropped": self._bridge_drops() - self._bridge_drop_start,
+                "playback_confirmed": False, "last_error": self.error or result["last_error"],
+                "topic_in": [{"topic": self.topic, "format": FORMAT, "message_type": MESSAGE_TYPE}]
+                if self.topic else []}
 
-    def _open(self, topic):
+    def _open(self, topic, cancelled=None):
         if self.cfg.get("enabled") is not True:
             return {"state": "error", "error": "speaker disabled; explicit authorization required"}
-        if not isinstance(topic, str) or not re.fullmatch(r"/[A-Za-z_][A-Za-z0-9_/]*", topic) or "//" in topic or topic.endswith("/"):
+        if not isinstance(topic, str) or not re.fullmatch(r"(?:/[A-Za-z_][A-Za-z0-9_]*)+", topic) or "//" in topic or topic.endswith("/"):
             return {"state": "error", "error": "valid absolute input_topic required"}
         current = self._info()
-        if current["state"] in ("starting", "running") and self.topic == topic:
+        if current["state"] in ("starting", "running", "reconnecting") and self.topic == topic:
             return current
-        stopped = self.stop()
+        stopped = self.stop(cancel_pending=False)
         if stopped["state"] == "error" and (stopped.get("session_error") or stopped.get("last_error") == "worker_stop_timeout"):
             return stopped
         self.topic, self.dropped, self.error = topic, 0, None
+        self._bridge_drop_start = self._bridge_drops()
         generation = self._generation
+
         def receive(msg):
             if generation != self._generation:
                 return
@@ -153,17 +189,25 @@ class HikvisionSpeakerPlugin(SpeakerPlugin):
             self.audio.offer(data)
         try:
             from audio_msgs.msg import AudioChunk
+            # Make the bounded playback queue available before DDS can deliver
+            # the upstream's initial TTS burst inside subscription setup.
+            state = self.audio.start("tx", cancelled=cancelled)["state"]
+            if state == "idle":
+                return self.stop(cancel_pending=False)
             self.subscription = self.nodes.core.create_subscription(AudioChunk, topic, receive, 10)
-            self.audio.start("tx")
             return self._info()
         except Exception as exc:
             self.stop()
             self.error = type(exc).__name__
             return {**self._info(), "state": "error"}
 
-    def stop(self):
+    def stop(self, *, cancel_pending=True):
+        if cancel_pending:
+            with self._start_intent_lock:
+                self._start_cancel.set()
         with self.lock:
             self._generation += 1
+            result = self.audio.stop("tx")
             subscription_error = None
             if self.subscription is not None:
                 try:
@@ -173,8 +217,6 @@ class HikvisionSpeakerPlugin(SpeakerPlugin):
                     subscription_error = "core_subscription_cleanup_unconfirmed"
                 finally:
                     self.subscription = None
-            # Stop physical output even if the DDS bridge could not acknowledge.
-            result = self.audio.stop("tx")
             self.topic = None
             if subscription_error:
                 self.error = subscription_error

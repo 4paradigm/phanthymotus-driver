@@ -23,13 +23,21 @@ speaker:
   enabled: false
   device: null
 
+microphone:
+  enabled: false
+  device: null
+
 basic_server:
   enabled: true
   host: "10.21.31.103"
   udp_port: 30000
   tcp_port: 30001
   timeout: 1.5
+battery:
+  enabled: true
+  stale_after_s: 3.0
 topics:
+  battery: "/BATTERY_DATA"
   motion_info: "/MOTION_INFO"
   motion_state: "/MOTION_STATE"
   gait: "/GAIT"
