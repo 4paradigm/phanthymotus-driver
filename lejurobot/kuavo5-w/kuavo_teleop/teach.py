@@ -7,9 +7,11 @@ frame at a bounded rate, and validates arm targets on every frame.
 """
 from __future__ import annotations
 
+import errno
 import json
 import math
 import os
+import stat
 import threading
 import time
 from pathlib import Path
@@ -58,6 +60,52 @@ class AcceptedActionId(str):
 def default_directory():
     base = os.environ.get('KUAVO_DATA_DIR') or '/config'
     return Path(base) / 'kuavo5w' / 'teleop_recordings'
+
+
+def recording_path(directory, filename, *, allow_stem=False):
+    if (not isinstance(filename, str) or not filename or '\x00' in filename
+            or Path(filename).name != filename or filename in ('.', '..')):
+        raise ValueError('invalid_recording_name')
+    if not filename.endswith('.jsonl'):
+        if not allow_stem:
+            raise ValueError('invalid_recording_name')
+        filename += '.jsonl'
+    path = Path(directory) / filename
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError('invalid_recording_file')
+    if info.st_size > MAX_BYTES:
+        raise ValueError('recording_too_large')
+    return path
+
+
+def _open_recording(path):
+    # Validate the opened inode too: a link swapped in after lstat must not be
+    # followed, and a FIFO must never block a card's read/stop handling.
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ValueError('invalid_recording_file') from exc
+        raise
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError('invalid_recording_file')
+        if info.st_size > MAX_BYTES:
+            raise ValueError('recording_too_large')
+        return os.fdopen(fd, 'r', encoding='utf-8')
+    except Exception:
+        os.close(fd)
+        raise
+
+
+def read_recording_bytes(path):
+    with _open_recording(path) as stream:
+        data = stream.buffer.read(MAX_BYTES + 1)
+    if len(data) > MAX_BYTES:
+        raise ValueError('recording_too_large')
+    return data
 
 
 def _numbers(value, size, name):
@@ -171,7 +219,8 @@ def list_recordings(directory=None):
     items = []
     for path in sorted(folder.glob('kuavo5w-*.jsonl')):
         try:
-            with path.open() as stream:
+            with _open_recording(path) as stream:
+                size = os.fstat(stream.fileno()).st_size
                 header = json.loads(stream.readline())
                 last = None
                 for line in stream:
@@ -184,7 +233,7 @@ def list_recordings(directory=None):
         items.append({'file': path.name, 'created_unix': header.get('created_unix'),
                       'frames': (last or {}).get('frames'),
                       'complete': (last or {}).get('type') == 'complete',
-                      'bytes': path.stat().st_size})
+                      'bytes': size})
     return items
 
 
@@ -198,11 +247,9 @@ def latest_recording(directory=None):
 
 
 def read_recording(path):
-    if Path(path).stat().st_size > MAX_BYTES:
-        raise ValueError('recording_too_large')
     frames, header = [], None
     summary = None
-    with Path(path).open() as stream:
+    with _open_recording(path) as stream:
         first = True
         for line in stream:
             if not line.strip():
@@ -301,9 +348,7 @@ class Player:
         with self._lock:
             if self._state == 'playing':
                 raise RuntimeError('playback_already_running')
-            if str(name).startswith('/') or '..' in str(name) or not str(name).endswith('.jsonl'):
-                raise ValueError('invalid_recording_name')
-            path = self.directory / name
+            path = recording_path(self.directory, name)
             _, frames = read_recording(path)
             frames, rounding_adjustments = checked_playback_frames(self.bundle.sensors, frames)
             if type(speed) not in (int, float) or not math.isfinite(speed) or not .1 <= speed <= 2.:

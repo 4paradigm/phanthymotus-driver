@@ -149,12 +149,12 @@ class KuavoTeleopPlugin:
         return self._recorder().directory
 
     def _inspect(self, name):
-        from .teach import read_recording
+        from .teach import read_recording, recording_path
         if not name:
             raise ValueError("inspect_requires_filename")
-        if not str(name).endswith(".jsonl"):
-            name = str(name) + ".jsonl"
-        header, frames = read_recording(self._recording_dir() / name)
+        path = recording_path(self._recording_dir(), name, allow_stem=True)
+        name = path.name
+        header, frames = read_recording(path)
         arms = [f["arms"] for f in frames]
         return {"file": name, "frames": len(frames),
                 "seconds": round(frames[-1]["t_ns"] / 1e9, 3),
@@ -163,12 +163,12 @@ class KuavoTeleopPlugin:
                               for i in range(14)]}
 
     def _difference(self, name):
-        from .teach import checked_playback_frames, read_recording
+        from .teach import checked_playback_frames, read_recording, recording_path
         if not name:
             raise ValueError("start_difference_requires_filename")
-        if not str(name).endswith(".jsonl"):
-            name = str(name) + ".jsonl"
-        _, frames = read_recording(self._recording_dir() / name)
+        path = recording_path(self._recording_dir(), name, allow_stem=True)
+        name = path.name
+        _, frames = read_recording(path)
         _, rounding_adjustments = checked_playback_frames(self._bundle.sensors, frames)
         measured = list(self._bundle.sensors.joint_positions()[0][4:18])
         first = frames[0]["arms"]
@@ -178,7 +178,7 @@ class KuavoTeleopPlugin:
                 "max_abs_rad": round(max(abs(v) for v in delta), 3)}
 
     def _play(self, name, speed=None):
-        from .teach import Player, latest_recording, validate_speed_scale
+        from .teach import Player, latest_recording, recording_path, validate_speed_scale
         speed = validate_speed_scale(1. if speed is None else speed)
         if self._bundle is None or self.mode != "live" or self._executor is None:
             raise ValueError(self._live_error or "playback_requires_explicit_live_teleop")
@@ -190,8 +190,7 @@ class KuavoTeleopPlugin:
             name = latest_recording(self._recording_dir())
             if not name:
                 raise ValueError("no_recordings: record_start then record_stop first")
-        if not str(name).endswith(".jsonl"):
-            name = str(name) + ".jsonl"
+        name = recording_path(self._recording_dir(), name, allow_stem=True).name
         if self._executor is not None:
             self._executor.prepare()
         if self._player is None:

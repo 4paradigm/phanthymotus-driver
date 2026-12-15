@@ -1,4 +1,6 @@
-# Build from the repository root. This image has no robot SDK/device access.
+# Test/CI only: build from the repository root for isolated ROS verification.
+# Never publish/deploy this image as a runtime driver; use the component Dockerfile.
+# This image has no robot SDK/device access.
 ARG ROS_BASE_IMAGE=ros:humble-ros-base
 FROM ${ROS_BASE_IMAGE}
 WORKDIR /src

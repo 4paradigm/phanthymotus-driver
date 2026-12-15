@@ -29,7 +29,8 @@ except ModuleNotFoundError as exc:
 from .live import LiveExecutor
 from .model import ARM_NAMES, SIDES
 from .teach import (COMPLETION_TIMEOUT, MAX_BYTES, Player, Recorder, SCHEMA, checked_playback_frames, check_playback_duration,
-                    list_recordings, read_recording, speed_scale_field, validate_speed_scale)
+                    list_recordings, read_recording, read_recording_bytes, recording_path,
+                    speed_scale_field, validate_speed_scale)
 
 
 class KuavoTeachingAdapter:
@@ -143,13 +144,7 @@ class KuavoTeachingAdapter:
                 self.bundle.ros1.connection]
 
     def _path(self, filename):
-        if (not isinstance(filename, str) or Path(filename).name != filename
-                or not filename.endswith(".jsonl")):
-            raise ValueError("invalid_recording_name")
-        path = self.recorder.directory / filename
-        if path.is_symlink() or path.stat().st_size > MAX_BYTES:
-            raise ValueError("invalid_recording_file")
-        return path
+        return recording_path(self.recorder.directory, filename)
 
     def compatibility(self):
         snapshot = self.bundle.sensors.teleop_snapshot()
@@ -164,7 +159,7 @@ class KuavoTeachingAdapter:
         current = self.inspect(recording['filename'])
         if current['sha256'] != recording['sha256']:
             raise ValueError('recording_changed_record_again')
-        return self._path(recording['filename']).read_bytes()
+        return read_recording_bytes(self._path(recording['filename']))
 
     def import_recording(self, manifest, data):
         if self.info()['busy']:
@@ -197,7 +192,7 @@ class KuavoTeachingAdapter:
         if binding["model_sha256"] != self.bundle.sensors.teleop_snapshot()["model_sha256"]:
             raise ValueError("recording_model_changed")
         stride = max(1, len(frames)//200)
-        return {"filename": filename, "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+        return {"filename": filename, "sha256": hashlib.sha256(read_recording_bytes(path)).hexdigest(),
                 "binding": binding, "frames": len(frames), "duration_seconds": frames[-1]["t_ns"]/1e9,
                 "preview": [{"t": f["t_ns"]/1e9, "kind": "target",
                              "joints": [math.degrees(v) for v in f["arms"]]}

@@ -38,6 +38,8 @@ PYTHONPYCACHEPREFIX=/tmp/kuavo-pycache python3 -m unittest discover -s tests -p 
 
 完整 ROS2 DDS 自检需要可用的 Docker/ROS Humble 环境：
 
+以下镜像仅供本地和 CI 隔离验证。驱动市场发布和现场部署使用 `lejurobot/kuavo5-w/Dockerfile`，不发布或部署此测试镜像。
+
 ```sh
 docker build -f tools/kuavo-teleop-preview.Dockerfile -t kuavo-teleop-preview:test .
 docker run --rm --network none --read-only --tmpfs /tmp kuavo-teleop-preview:test

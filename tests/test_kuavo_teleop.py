@@ -487,6 +487,38 @@ class OrientationFallbackTest(unittest.TestCase):
 
 
 class RecordingTest(unittest.TestCase):
+    def test_recording_reads_reject_links_even_after_path_validation(self):
+        import os
+        import tempfile
+        from kuavo_teleop.teach import Recorder, Player, recording_path, read_recording, read_recording_bytes
+        with tempfile.TemporaryDirectory() as folder:
+            rec = Recorder(folder)
+            rec.start({})
+            rec.append([0.] * 14, [0., 0.])
+            rec.append([0.] * 14, [0., 0.])
+            path = Path(folder) / rec.stop()['file']
+            target = Path(folder) / 'outside.jsonl'
+            target.write_bytes(path.read_bytes())
+            checked = recording_path(folder, path.name)
+            path.unlink()
+            path.symlink_to(target)
+            for read in (read_recording, read_recording_bytes):
+                with self.subTest(read=read.__name__), self.assertRaisesRegex(ValueError, 'invalid_recording_file'):
+                    read(checked)
+            bundle = FakeBundle([0.] * 20)
+            with self.assertRaisesRegex(ValueError, 'invalid_recording_file'):
+                Player(bundle, folder).play(path.name)
+            self.assertFalse(bundle.tracker.active)
+            self.assertEqual(bundle.ros1.published, [])
+            for invalid in (Path(folder) / 'directory.jsonl', Path(folder) / 'fifo.jsonl'):
+                if invalid.name == 'fifo.jsonl':
+                    os.mkfifo(invalid)
+                else:
+                    invalid.mkdir()
+                for read in (read_recording, read_recording_bytes):
+                    with self.subTest(path=invalid.name, read=read.__name__), self.assertRaisesRegex(ValueError, 'invalid_recording_file'):
+                        read(invalid)
+
     def test_slow_replay_cannot_outlive_the_completion_budget(self):
         import tempfile
         from kuavo_teleop.teach import Player, Recorder, PLAYBACK_BUDGET_SECONDS
@@ -1075,6 +1107,40 @@ class ModelTest(unittest.TestCase):
 
 
 class PluginTest(unittest.TestCase):
+    def test_inspect_and_start_difference_only_read_local_regular_recordings(self):
+        import tempfile
+        from kuavo_teleop.teach import Recorder, list_recordings, latest_recording
+        with tempfile.TemporaryDirectory() as folder:
+            store = Path(folder) / 'recordings'
+            bundle = FakeBundle([0.] * 20)
+            rec = bundle.teleop_recorder = Recorder(store)
+            rec.start({'created_unix': 1})
+            rec.append([0.] * 14, [0., 0.])
+            rec.append([.01] * 14, [0., 0.])
+            name = rec.stop()['file']
+            outside = Path(folder) / 'outside.jsonl'
+            outside.write_bytes((store / name).read_bytes())
+            link = store / 'kuavo5w-link.jsonl'
+            link.symlink_to(outside)
+            (store / 'kuavo5w-dangling.jsonl').symlink_to(Path(folder) / 'missing.jsonl')
+            (store / 'kuavo5w-directory.jsonl').mkdir()
+            plugin = KuavoTeleopPlugin({'mode': 'preview'}, 'test', None, bundle=bundle)
+            for action in ('inspect', 'start_difference'):
+                for filename in ('../outside.jsonl', '../outside', str(outside), './' + name,
+                                 'nested/' + name, link.name, 'kuavo5w-dangling.jsonl',
+                                 'kuavo5w-directory.jsonl', 123):
+                    with self.subTest(action=action, filename=filename):
+                        result = plugin.dispatch(action, {'filename': filename})
+                        self.assertEqual(result['state'], 'error')
+                        self.assertIn('invalid_recording_', result['error'])
+                for filename in (name, name[:-6]):
+                    result = plugin.dispatch(action, {'filename': filename})
+                    self.assertNotIn('error', result)
+                    self.assertEqual(result['file'], name)
+            self.assertEqual([r['file'] for r in list_recordings(store)], [name])
+            self.assertEqual(latest_recording(store), name)
+            self.assertEqual(bundle.ros1.published, [])
+
     def make(self, factory=None):
         return KuavoTeleopPlugin({}, "test", None, bus_factory=factory)
 
@@ -1228,6 +1294,33 @@ class PluginTest(unittest.TestCase):
 
 
 class WireAndOfflineTest(unittest.TestCase):
+    def test_repeated_tick_failures_are_sampled_and_status_retains_latest_error(self):
+        context = types.SimpleNamespace(get_domain_id=lambda: 42)
+        session = types.SimpleNamespace(input_topic='/teleop/command', set_execution=Mock())
+        bus = PreviewBus(types.SimpleNamespace(context=context), session, 1)
+        def fail(preview, engaged):
+            fail.count += 1
+            raise RuntimeError(f'write failed sequence {fail.count}')
+        fail.count = 0
+        bus.executor = types.SimpleNamespace(tick=fail, status=lambda: {'streaming': False})
+        with self.assertLogs('kuavo_teleop.transport', level='WARNING') as logs:
+            for _ in range(205):
+                bus._tick_executor(None, False)
+            status = bus.status()
+            self.assertEqual(status['tick_error_count'], 205)
+            self.assertIn('sequence 205', status['error'])
+            self.assertEqual(status['tick_error'], status['error'])
+            self.assertEqual(len(logs.records), 3)
+            bus.executor.tick = lambda *args: None
+            bus._tick_executor(None, False)
+            self.assertIsNone(bus.status()['error'])
+            self.assertEqual(bus.status()['tick_error_count'], 0)
+            bus.executor.tick = fail
+            bus._tick_executor(None, False)
+        self.assertEqual(len(logs.records), 4)
+        self.assertEqual([record.args[0] for record in logs.records], [1, 100, 200, 1])
+        self.assertEqual(session.set_execution.call_count, 207)
+
     def test_kuavo_http_handler_accepts_import_upload_before_mcp_routing(self):
         import io
         import os
@@ -1414,6 +1507,10 @@ class LiveExecutorTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             bundle = FakeBundle([0.] * 20)
             bundle.teleop_recorder = Recorder(folder)
+            bundle.teleop_recorder.start({})
+            bundle.teleop_recorder.append([0.] * 14, [0., 0.])
+            bundle.teleop_recorder.append([0.] * 14, [0., 0.])
+            name = bundle.teleop_recorder.stop()['file']
             executor = types.SimpleNamespace(baseline=lambda: None, prepare=Mock(),
                 recorder=bundle.teleop_recorder)
             plugin = KuavoTeleopPlugin({'mode': 'live'}, 'test', None, bundle=bundle,
@@ -1425,10 +1522,10 @@ class LiveExecutorTest(unittest.TestCase):
             executor.prepare.assert_not_called()
             plugin._player.play.assert_not_called()
             for scale in (.5, 1., 2.):
-                plugin.dispatch('play', {'filename': 'clip.jsonl', 'speed_scale': scale})
-                plugin._player.play.assert_called_with('clip.jsonl', speed=scale)
-            plugin.dispatch('play', {'filename': 'clip.jsonl'})
-            plugin._player.play.assert_called_with('clip.jsonl', speed=1.)
+                plugin.dispatch('play', {'filename': name, 'speed_scale': scale})
+                plugin._player.play.assert_called_with(name, speed=scale)
+            plugin.dispatch('play', {'filename': name})
+            plugin._player.play.assert_called_with(name, speed=1.)
 
     def make(self, q=None, **live):
         from kuavo_teleop.live import LiveExecutor

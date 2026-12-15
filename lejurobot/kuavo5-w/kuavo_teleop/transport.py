@@ -43,6 +43,8 @@ class PreviewBus:
         self._ready = threading.Event()
         self._status_lock = threading.Lock()
         self._error = None
+        self._tick_error = None
+        self._tick_error_count = 0
         self._state = "starting"
         self._thread = threading.Thread(target=self._run, name="kuavo-teleop-preview", daemon=True)
 
@@ -61,7 +63,8 @@ class PreviewBus:
 
     def status(self):
         with self._status_lock:
-            return {"state": self._state, "error": self._error, "domain_id": 42,
+            return {"state": self._state, "error": self._error or self._tick_error,
+                    "tick_error": self._tick_error, "tick_error_count": self._tick_error_count, "domain_id": 42,
                     "thread_alive": self._thread.is_alive()}
 
     def close(self):
@@ -76,6 +79,26 @@ class PreviewBus:
             self.session.receive(decode_input(message.data), self.run_id)
         except (ValueError, TypeError, RecursionError) as exc:
             self.session.reject(exc, self.run_id)
+
+    def _tick_executor(self, preview, engaged):
+        try:
+            self.executor.tick(preview, engaged)
+        except Exception as exc:
+            error = f'{type(exc).__name__}: {exc}'[:500]
+            with self._status_lock:
+                self._tick_error = error
+                self._tick_error_count += 1
+                count = self._tick_error_count
+            # Count consecutive failures even if the exception text changes;
+            # timestamps in error messages must not defeat log sampling.
+            if count == 1 or count % 100 == 0:
+                logging.getLogger(__name__).warning(
+                    'teleop tick raised (%d consecutive failures): %s', count, error)
+        else:
+            with self._status_lock:
+                self._tick_error = None
+                self._tick_error_count = 0
+        self.session.set_execution(self.executor.status())
 
     def _run(self):
         node = executor = None
@@ -108,14 +131,7 @@ class PreviewBus:
                     self.session.step(self.run_id)
                     if self.executor is not None:
                         preview, engaged = self.session.output()
-                        try:
-                            self.executor.tick(preview, engaged)
-                        except Exception as exc:
-                            # The executor handles its own recovery; a transport
-                            # fallback must never hold the operator session.
-                            logging.getLogger(__name__).warning(
-                                "teleop tick raised: %s", exc)
-                        self.session.set_execution(self.executor.status())
+                        self._tick_executor(preview, engaged)
                     feedback = self.session.feedback(self.run_id)
                     if feedback is not None:
                         message = String()
