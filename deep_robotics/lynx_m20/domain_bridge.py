@@ -9,30 +9,25 @@ from types import SimpleNamespace
 
 class CoreBridge:
     def __init__(self, profile, domain):
+        if not os.path.isfile(profile):
+            raise RuntimeError(f"Missing Agent Core DDS profile: {profile}")
         self.context = multiprocessing.get_context("spawn")
-        self.stop = self.context.Event()
-        self.ready = self.context.Event()
+        self.stop, self.ready = self.context.Event(), self.context.Event()
         self.lanes = []
-        self.worker = self.context.Process(
-            target=_publish_core, args=(profile, domain, self.lanes, self.stop, self.ready), daemon=True,
-        )
+        self.worker = self.context.Process(target=_publish_core, daemon=True,
+                                           args=(profile, domain, self.lanes, self.stop, self.ready))
 
     def create_publisher(self, msg_type, topic, depth):
         pending = self.context.Queue(maxsize=depth)
+        pending.cancel_join_thread()  # A stopped reader may leave a full pipe at shutdown.
         self.lanes.append((pending, msg_type, topic, depth))
 
         def publish(message):
-            if self.stop.is_set():
-                return
-            with suppress(ValueError):
-                try:
-                    pending.put_nowait(message)
-                except Full:
+            with suppress(Full, ValueError):  # A concurrent read or shutdown can change the queue.
+                if pending.full():
                     with suppress(Empty):
                         pending.get_nowait()
-                    with suppress(Full):
-                        pending.put_nowait(message)
-
+                pending.put_nowait(message)
         return SimpleNamespace(publish=publish)
 
     def start(self):
@@ -42,26 +37,22 @@ class CoreBridge:
             raise RuntimeError("Agent Core DDS publishers did not start")
 
     def destroy_node(self):
-        if self.stop.is_set():
-            return
         self.stop.set()
         self.worker.join(timeout=1)
         if self.worker.is_alive():
             self.worker.kill()
             self.worker.join(timeout=1)
         for pending, *_ in self.lanes:
-            pending.cancel_join_thread()
             pending.close()
 
 
 def _publish_core(profile, domain, lanes, stop, ready):
     from common import logsafe
-    import rclpy
-    from rclpy.node import Node
-
     logsafe.install()
     os.environ.pop("FASTDDS_DEFAULT_PROFILES_FILE", None)
     os.environ["FASTRTPS_DEFAULT_PROFILES_FILE"] = profile
+    import rclpy
+    from rclpy.node import Node
     rclpy.init(domain_id=domain)
     node = Node("lynx_m20_driver_core")
     try:

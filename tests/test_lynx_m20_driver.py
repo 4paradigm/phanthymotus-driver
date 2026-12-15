@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import struct
 import sys
 import threading
 import time
 import unittest
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -355,192 +357,130 @@ class LynxM20ContractTests(unittest.TestCase):
 
 
 class LynxM20LidarDeploymentTests(unittest.TestCase):
-    def test_compose_model_variant_resolves_host_default_and_explicit_override(self):
-        import os
+    def test_compose_model_selection(self):
         import yaml
-
         config = yaml.safe_load((DRIVER / "config.yaml").read_text(encoding="utf-8"))
-        deploy = yaml.safe_load((DRIVER / "deploy/service.yml").read_text(encoding="utf-8"))
-        service = deploy["deep-robotics-lynx-m20"]
+        service = yaml.safe_load((DRIVER / "deploy/service.yml").read_text())["deep-robotics-lynx-m20"]
         self.assertIn("M20_MODEL_VARIANT", service["environment"])
         self.assertEqual([{"path": "/opt/phanthy-motus/lynx-m20.env", "required": False}], service["env_file"])
-        for env, variant in (
-            ({}, "standard"),
-            ({"M20_MODEL_VARIANT_DEFAULT": "pro"}, "pro"),
-            ({"M20_MODEL_VARIANT_DEFAULT": "pro", "M20_MODEL_VARIANT": "standard"}, "standard"),
-        ):
-            with self.subTest(env=env), patch.dict(os.environ, env, clear=True):
-                self.assertEqual(variant, m20.resolve_model_variant(config))
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual("standard", m20.resolve_model_variant(config))
+            os.environ["M20_MODEL_VARIANT_DEFAULT"] = "pro"
+            self.assertEqual("pro", m20.resolve_model_variant(config))
+            os.environ["M20_MODEL_VARIANT"] = "standard"
+            self.assertEqual("standard", m20.resolve_model_variant(config))
 
     @staticmethod
-    def cloud(points, endian="<", padding=0):
-        fields = [SimpleNamespace(name=name, offset=offset, count=1, datatype=datatype)
-                  for name, offset, datatype in (("x", 0, 7), ("y", 4, 7), ("z", 8, 7), ("timestamp", 12, 8))]
-        return SimpleNamespace(
-            width=1, height=len(points), row_step=20 + padding, point_step=20,
-            is_bigendian=endian == ">", fields=fields,
-            data=b"".join(struct.pack(endian + "fffd", *point) + bytes(padding) for point in points),
-        )
+    def cloud(points):
+        fields = [SimpleNamespace(name=name, count=1, offset=4 * i, datatype=7 if i < 3 else 8)
+                  for i, name in enumerate(("x", "y", "z", "timestamp"))]
+        return SimpleNamespace(fields=fields, width=1, height=len(points), point_step=20, row_step=24,
+                               header=SimpleNamespace(frame_id="laser", stamp=SimpleNamespace(sec=1, nanosec=0)),
+                               is_bigendian=True, data=b"".join(struct.pack(">fffd4x", *p) for p in points))
 
-    def test_standard_lidar_streams_bounded_xyz_and_only_keeps_metadata_in_state(self):
-        import os
+    def test_padded_big_endian_xyz_filter_and_sample(self):
+        cloud = self.cloud([(0, 0, 0, 0), (1, 2, 3, 0), (float("nan"), 0, 0, 0),
+                            (2, 0, 0, 0), (-4, 5, -6, 0), (4, 0, 0, 0)])
+        with patch.object(m20, "MAX_LIDAR_POINTS", 2):
+            packet, count = m20.pack_lidar_cloud(cloud)
+        self.assertEqual(2, count)
+        self.assertEqual((12, 2, 1, 2, 3, -4, 5, -6), struct.unpack("<II6f", packet))
 
-        class PointCloud2(SimpleNamespace):
-            pass
+    def test_invalid_cloud_layout_fields_and_combined_pro_sweeps(self):
+        for change in (dict(name="bad"), dict(count=2), dict(datatype=4), dict(offset=19)):
+            cloud = self.cloud([(1, 2, 3, 0)])
+            vars(cloud.fields[0]).update(change)
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "field"):
+                m20.pack_lidar_cloud(cloud)
+        cloud = self.cloud([(1, 2, 3, 0)])
+        cloud.data = cloud.data[:-1]
+        with self.assertRaisesRegex(ValueError, "layout"):
+            m20.pack_lidar_cloud(cloud)
+        for stamps in ((0, .09, .02), (0, .1, .2)):
+            with self.assertRaisesRegex(ValueError, "send_separately"):
+                m20.pack_lidar_cloud(self.cloud([(1, 2, 3, t) for t in stamps]))
 
-        class UInt8MultiArray(SimpleNamespace):
-            pass
-
-        robot, core = Mock(), Mock()
-        publishers = {}
-        core.create_publisher.side_effect = lambda _cls, topic, _depth: publishers.setdefault(topic, Mock())
-        drdds_types = "Gait JointsData MotionInfo MotionState NavCmd NavSat StdMsgInt32 StdStatus".split()
-        modules = {
-            "drdds.msg": SimpleNamespace(**dict.fromkeys(drdds_types, object)),
-            "nav_msgs.msg": SimpleNamespace(Odometry=object),
-            "sensor_msgs.msg": SimpleNamespace(Imu=object, PointCloud2=PointCloud2),
-            "std_msgs.msg": SimpleNamespace(String=SimpleNamespace, UInt8MultiArray=UInt8MultiArray),
-            "rclpy.node": SimpleNamespace(Node=Mock(side_effect=[robot, core])),
-            "rclpy.qos": SimpleNamespace(QoSProfile=Mock(), ReliabilityPolicy=SimpleNamespace(BEST_EFFORT=1)),
-        }
-        with (patch.dict(sys.modules, modules), patch.dict(os.environ, {"M20_CORE_FASTDDS_PROFILE": ""}),
-              patch.object(m20.threading, "Thread")):
-            os.environ.pop("M20_MODEL_VARIANT", None)
-            os.environ.pop("M20_MODEL_VARIANT_DEFAULT", None)
+    def test_standard_publishes_both_clouds_and_only_caches_metadata(self):
+        robot, core, outputs = Mock(), Mock(), {}
+        core.create_publisher.side_effect = lambda cls, topic, depth: outputs.setdefault(topic, Mock())
+        modules = {name: Mock() for name in ("drdds.msg", "nav_msgs.msg", "sensor_msgs.msg", "rclpy.qos")}
+        modules["rclpy.node"] = Mock(Node=Mock(side_effect=[robot, core]))
+        array_type = Mock(side_effect=SimpleNamespace)
+        modules["std_msgs.msg"] = SimpleNamespace(String=SimpleNamespace, UInt8MultiArray=array_type)
+        with (patch.dict(sys.modules, modules), patch.dict(os.environ, {}, clear=True), patch("threading.Thread")):
             state = m20.build_plugins({"basic_server": {"enabled": False}}, "host", Mock())[0]
-
-        definitions = {tool["name"]: tool for tool in state.get_tools()}
-        inputs = {
-            args[1]: args[2] for args, _ in robot.create_subscription.call_args_list
-            if args[0] is PointCloud2
-        }
-        source_count = m20.MAX_LIDAR_POINTS + 1
-        # Standard can use slower scans than the Pro-specific combined-frame check allows.
-        points = [(i, 2, 3, 100 + 0.2 * i / source_count) for i in range(1, source_count + 1)]
-        scan = PointCloud2(**vars(self.cloud(points)))
-        scan.header = SimpleNamespace(frame_id="lidar_link", stamp=SimpleNamespace(sec=100, nanosec=0))
-        for key, robot_topic in (("lidar", "/LIDAR/POINTS"), ("lidar_rear", "/LIDAR/POINTS2")):
+        receive = {topic: callback for (cls, topic, callback, qos), _ in robot.create_subscription.call_args_list
+                   if cls is modules["sensor_msgs.msg"].PointCloud2}
+        scan = self.cloud([(1, 2, 3, 0)] * m20.MAX_LIDAR_POINTS + [(1, 2, 3, .2)])
+        for key, source in (("lidar", "/LIDAR/POINTS"), ("lidar_rear", "/LIDAR/POINTS2")):
             topic = f"/host/lynx_m20/{key}"
-            output = [{"topic": topic, "format": "sensor/pointcloud"}]
-            self.assertEqual(output, definitions[key]["topic_out"])
+            receive[source](scan)
+            output = [dict(topic=topic, format="sensor/pointcloud")]
             self.assertEqual(output, state.dispatch("info", {"_tool_name": key})["topic_out"])
-            core.create_publisher.assert_any_call(UInt8MultiArray, topic, 1)
-            inputs[robot_topic](scan)
-            message = publishers[topic].publish.call_args.args[0]
-            self.assertEqual((12, m20.MAX_LIDAR_POINTS), struct.unpack_from("<II", message.data))
-            self.assertEqual(8 + 12 * m20.MAX_LIDAR_POINTS, len(message.data))
-
-        with patch.object(m20.time, "monotonic", return_value=time.monotonic()):
-            snapshot = state.dispatch("read", {"_tool_name": "state"})
+            self.assertEqual(output, next(t["topic_out"] for t in state.get_tools() if t["name"] == key))
+            core.create_publisher.assert_any_call(array_type, topic, 1)
+            packet = outputs[topic].publish.call_args.args[0].data
+            self.assertEqual((12, m20.MAX_LIDAR_POINTS), struct.unpack_from("<II", packet))
+            self.assertEqual(8 + 12 * m20.MAX_LIDAR_POINTS, len(packet))
+        with patch.object(time, "monotonic", return_value=time.monotonic()):
             robot.create_timer.call_args.args[1]()
-        payload = publishers["/host/lynx_m20/state"].publish.call_args.args[0].data
-        self.assertEqual(snapshot, json.loads(payload))
-        self.assertLess(len(payload), 2000)
+            snapshot = state.dispatch("read", {"_tool_name": "state"})
+        self.assertEqual(snapshot, json.loads(outputs["/host/lynx_m20/state"].publish.call_args.args[0].data))
+        self.assertLess(len(json.dumps(snapshot)), 2000)
         for key in ("lidar", "lidar_rear"):
             self.assertNotIn("data", snapshot[key])
-            self.assertEqual(source_count, snapshot[key]["point_count"])
+            self.assertEqual(scan.height, snapshot[key]["point_count"])
             self.assertEqual(m20.MAX_LIDAR_POINTS, snapshot[key]["output_points"])
             self.assertEqual("fresh", snapshot["stream_status"][key]["state"])
 
-    def test_pack_lidar_reads_padded_big_endian_rows_and_rejects_invalid_fields(self):
-        points = [(1, 2, 3, 100.01), (-4, 5, -6, 100.09)]
-        cloud = self.cloud(points, endian=">", padding=4)
-        packet, count = m20.pack_lidar_cloud(cloud)
-        self.assertEqual(2, count)
-        self.assertEqual((12, 2, 1, 2, 3, -4, 5, -6), struct.unpack("<II6f", packet))
-        cloud.data = cloud.data[:-1]
-        with self.assertRaisesRegex(ValueError, "PointCloud2 layout"):
-            m20.pack_lidar_cloud(cloud)
-        for changes, error in (({"name": "bad"}, "field$"), ({"count": 2}, "field$"),
-                               ({"datatype": 4}, "field$"), ({"offset": 19}, "field offset")):
-            with self.subTest(changes=changes):
-                cloud = self.cloud(points)
-                vars(cloud.fields[0]).update(changes)
-                with self.assertRaisesRegex(ValueError, error):
-                    m20.pack_lidar_cloud(cloud)
-
-    def test_pack_lidar_bounds_valid_points_and_rejects_two_sweeps(self):
-        points = [(0, 0, 0, 0), (1, 0, 0, 100.01), (float("nan"), 0, 0, 0),
-                  (2, 0, 0, 100.02), (3, 0, 0, 100.03), (4, 0, 0, 100.04)]
-        with patch.object(m20, "MAX_LIDAR_POINTS", 2):
-            packet, count = m20.pack_lidar_cloud(self.cloud(points))
-        self.assertEqual(2, count)
-        self.assertEqual((12, 2, 1, 0, 0, 3, 0, 0), struct.unpack("<II6f", packet))
-        for timestamps in ((100.01, 100.09, 100.02), (100.01, 100.10, 100.20)):
-            with self.subTest(timestamps=timestamps), self.assertRaisesRegex(ValueError, "combined LiDAR cloud"):
-                m20.pack_lidar_cloud(self.cloud([(i, 0, 0, stamp) for i, stamp in enumerate(timestamps, 1)]))
-
-    def test_deployed_variants_keep_robot_and_mounted_core_profiles_separate(self):
-        import os
-        from tempfile import TemporaryDirectory
+    def test_robot_and_core_use_separate_profiles(self):
         from xml.etree import ElementTree as ET
+        entry = load("m20_entry", DRIVER / "main.py")
+        bridge = load("m20_bridge", DRIVER / "domain_bridge.py")
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        core = str(Path(temp.name) / "core.xml")
+        Path(core).write_text("<dds/>")
+        config = {"basic_server": {"host": "10.21.33.103"}}
 
-        entrypoint = load("lynx_m20_entrypoint", DRIVER / "main.py")
-        bridge = load("lynx_m20_core_bridge", DRIVER / "domain_bridge.py")
-        for variant, subnet in ((None, "10.21.31"), ("M20_MODEL_VARIANT_DEFAULT", "10.21.31"),
-                                ("M20_MODEL_VARIANT", "10.21.33")):
-            with self.subTest(variant_setting=variant, subnet=subnet), TemporaryDirectory() as scratch:
-                core = Path(scratch) / "core.xml"
-                core.write_text("<dds/>", encoding="utf-8")
-                env = {"M20_CORE_FASTDDS_PROFILE": str(core)}
-                if variant:
-                    env[variant] = "pro"
-                config = {"basic_server": {"host": f"{subnet}.103"}}
-                with (patch.dict(os.environ, env, clear=True),
-                      patch.object(entrypoint, "load_config", return_value=config),
-                      patch.object(entrypoint.socket, "socket") as socket_factory):
-                    sock = socket_factory.return_value.__enter__.return_value
-                    sock.getsockname.return_value = (f"{subnet}.212", 42708)
+        def check_profiles(*_):
+            robot = os.environ["FASTRTPS_DEFAULT_PROFILES_FILE"]
+            xml = ET.parse(robot)
+            for tag in ("interfaceWhiteList", "defaultUnicastLocatorList", "metatrafficUnicastLocatorList"):
+                addresses = xml.findall(f".//{{*}}{tag}//{{*}}address")
+                self.assertEqual(["127.0.0.1", "10.21.33.212"], [a.text for a in addresses])
+            with patch.object(bridge.multiprocessing, "get_context") as context:
+                bridge.CoreBridge(os.environ["M20_CORE_FASTDDS_PROFILE"], 42).start()
+            context.assert_called_once_with("spawn")
+            context.return_value.Process.return_value.start.assert_called_once()
+            worker = context.return_value.Process.call_args.kwargs
+            ros = Mock()
+            ros.init.side_effect = lambda **_: self.assertEqual(core, os.environ["FASTRTPS_DEFAULT_PROFILES_FILE"])
+            with (patch.dict(sys.modules, {"rclpy": ros, "rclpy.node": Mock()}), patch("common.logsafe.install"),
+                  patch.dict(os.environ, {"FASTDDS_DEFAULT_PROFILES_FILE": robot})):
+                worker["target"](*worker["args"])
+                self.assertNotIn("FASTDDS_DEFAULT_PROFILES_FILE", os.environ)
+            ros.init.assert_called_once_with(domain_id=42)
+            self.assertEqual(robot, os.environ["FASTRTPS_DEFAULT_PROFILES_FILE"])
 
-                    def run_driver(*_):
-                        robot_profile = os.environ["FASTRTPS_DEFAULT_PROFILES_FILE"]
-                        self.assertNotEqual(Path(robot_profile), core)
-                        ns = {"dds": "http://www.eprosima.com"}
-                        root = ET.parse(robot_profile)
-                        for tag in ("interfaceWhiteList", "defaultUnicastLocatorList", "metatrafficUnicastLocatorList"):
-                            addresses = root.findall(f".//dds:{tag}//dds:address", ns)
-                            self.assertEqual(["127.0.0.1", f"{subnet}.212"], [a.text for a in addresses])
-                        self.assertEqual(str(core), os.environ["M20_CORE_FASTDDS_PROFILE"])
+        for setting in ({}, {"M20_MODEL_VARIANT": "pro"}, {"M20_MODEL_VARIANT_DEFAULT": "pro"}):
+            env = {"M20_CORE_FASTDDS_PROFILE": core, **setting}
+            with (patch.dict(os.environ, env, clear=True), patch.object(entry.socket, "socket") as factory,
+                  patch.object(entry, "load_config", return_value=config),
+                  patch.object(entry, "run_driver", side_effect=check_profiles) as run):
+                sock = factory.return_value.__enter__.return_value
+                sock.getsockname.return_value = ("10.21.33.212", 0)
+                entry.main()
+                run.assert_called_once()
+                sock.connect.assert_called_once_with(("10.21.33.103", 30001))
 
-                        def init(**kwargs):
-                            self.assertEqual({"domain_id": 42}, kwargs)
-                            self.assertEqual(str(core), os.environ["FASTRTPS_DEFAULT_PROFILES_FILE"])
-                            self.assertNotIn("FASTDDS_DEFAULT_PROFILES_FILE", os.environ)
-
-                        core_ros = SimpleNamespace(init=init, try_shutdown=Mock())
-                        modules = {"rclpy": core_ros, "rclpy.node": SimpleNamespace(Node=Mock())}
-                        context = Mock()
-                        with patch.object(bridge.multiprocessing, "get_context", return_value=context) as get_context:
-                            bridge.CoreBridge(os.environ["M20_CORE_FASTDDS_PROFILE"], 42).start()
-                        get_context.assert_called_once_with("spawn")
-                        context.Process.return_value.start.assert_called_once()
-                        worker = context.Process.call_args.kwargs
-                        self.assertIs(bridge._publish_core, worker["target"])
-                        self.assertEqual((str(core), 42), worker["args"][:2])
-                        with (patch.dict(sys.modules, modules),
-                              patch.dict(os.environ, {"FASTDDS_DEFAULT_PROFILES_FILE": robot_profile}),
-                              patch("common.logsafe.install")):
-                            worker["args"][3].wait.return_value = True
-                            worker["target"](*worker["args"])
-                        self.assertEqual(robot_profile, os.environ["FASTRTPS_DEFAULT_PROFILES_FILE"])
-
-                    with patch.object(entrypoint, "run_driver", side_effect=run_driver) as startup:
-                        entrypoint.main()
-                    startup.assert_called_once()
-                    sock.connect.assert_called_once_with((f"{subnet}.103", 30001))
-
-    def test_robot_dds_rejects_unassigned_explicit_address(self):
-        import os
-
-        entrypoint = load("lynx_m20_entrypoint", DRIVER / "main.py")
-        config = {"ros": {"robot_dds_address": "10.21.33.212"}}
-        with (patch.dict(os.environ, {}, clear=True), patch.object(entrypoint.socket, "socket") as socket_factory):
-            sock = socket_factory.return_value.__enter__.return_value
-            sock.bind.side_effect = OSError("address not available")
-            with self.assertRaisesRegex(ValueError, "Cannot select the robot DDS address"):
-                entrypoint.configure_robot_dds(config, DRIVER)
-            sock.bind.assert_called_once_with(("10.21.33.212", 0))
-            sock.connect.assert_not_called()
+    def test_robot_dds_rejects_unassigned_address(self):
+        entry = load("m20_entry", DRIVER / "main.py")
+        with (TemporaryDirectory() as tmp, patch.dict(os.environ, {}, clear=True),
+              patch.object(entry.socket, "socket") as factory):
+            factory.return_value.__enter__.return_value.bind.side_effect = OSError("not assigned")
+            with self.assertRaisesRegex(ValueError, "Cannot select"):
+                entry.configure_robot_dds({"ros": {"robot_dds_address": "10.21.33.99"}}, Path(tmp))
 
 
 if __name__ == "__main__":

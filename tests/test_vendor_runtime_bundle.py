@@ -32,54 +32,40 @@ class DriverBundleCollectionTests(unittest.TestCase):
 
 
 class DriverLifecycleTests(unittest.TestCase):
-    def test_driver_binds_before_registering_and_stops_plugins_once(self):
-        sequence = Mock()
-        plugin = SimpleNamespace(start=sequence.start_plugin, stop=sequence.stop_plugin)
-        ros2 = SimpleNamespace(start_spin=sequence.start_spin, shutdown=sequence.shutdown_ros)
-        handlers = {}
+    def test_bind_before_registration_and_stop_once(self):
+        events, handlers = Mock(), {}
+        server = events.bind.return_value
 
         def serve():
-            sequence.serve()
             for signum in (vendor_runtime.signal.SIGTERM, vendor_runtime.signal.SIGINT):
                 handlers[signum](signum, None)
 
-        def bind(_address, _handler):
-            sequence.bind()
-            return SimpleNamespace(serve_forever=serve, shutdown=sequence.shutdown_http)
-
-        with (patch.object(vendor_runtime, "load_config", return_value={"mcp_port": 9000}),
-              patch.object(vendor_runtime, "configure_cyclonedds", return_value="test"),
-              patch.object(vendor_runtime, "DualDomainROS2", return_value=ros2),
-              patch.object(vendor_runtime, "ThreadingHTTPServer", side_effect=bind),
-              patch.object(vendor_runtime, "start_registration", side_effect=lambda *_: sequence.register()),
-              patch.object(vendor_runtime.signal, "signal", side_effect=handlers.__setitem__),
-              patch.object(vendor_runtime.threading, "Thread",
-                           side_effect=lambda target, daemon: SimpleNamespace(start=target)),
+        server.serve_forever.side_effect = serve
+        with (patch.multiple(vendor_runtime, load_config=lambda _: {"mcp_port": 9000},
+                             configure_cyclonedds=Mock(), DualDomainROS2=events.ros,
+                             ThreadingHTTPServer=events.bind, start_registration=events.register),
+              patch.object(vendor_runtime.signal, "signal", handlers.__setitem__),
+              patch("threading.Thread", side_effect=lambda target, daemon: SimpleNamespace(start=target)),
               patch("common.logsafe.install")):
-            vendor_runtime.run_driver(__file__, "test-driver", "test-server", lambda *_: [plugin])
+            vendor_runtime.run_driver(__file__, "driver", "server", lambda *_: [events.plugin])
+        self.assertEqual([c[0] for c in events.mock_calls], [
+            "ros", "ros().start_spin", "plugin.start", "bind", "register", "bind().serve_forever",
+            "bind().shutdown", "plugin.stop", "ros().shutdown",
+        ])
 
-        self.assertEqual([
-            call.start_spin(), call.start_plugin(), call.bind(), call.register(), call.serve(),
-            call.shutdown_http(), call.stop_plugin(), call.shutdown_ros(),
-        ], sequence.mock_calls)
-
-    def test_ros_shutdown_stops_executors_and_contexts_before_joining_threads(self):
-        sequence = Mock()
-        ros2 = object.__new__(vendor_runtime.DualDomainROS2)
-        ros2.ctx_robot, ros2.ctx_core = sentinel.robot, sentinel.core
-        ros2.rclpy = sequence.rclpy
-        ros2.rclpy.ok.return_value = True
-        ros2.executor_robot, ros2.executor_core = sequence.robot_executor, sequence.core_executor
-        ros2._threads = [sequence.robot_thread, sequence.core_thread]
-
-        ros2.shutdown()
-
-        self.assertEqual([
-            call.robot_executor.shutdown(), call.core_executor.shutdown(),
-            call.rclpy.ok(context=sentinel.robot), call.rclpy.shutdown(context=sentinel.robot),
-            call.rclpy.ok(context=sentinel.core), call.rclpy.shutdown(context=sentinel.core),
-            call.robot_thread.join(timeout=1), call.core_thread.join(timeout=1),
-        ], sequence.mock_calls)
+    def test_shutdown_joins_threads_after_both_contexts(self):
+        events = Mock()
+        ros = object.__new__(vendor_runtime.DualDomainROS2)
+        ros.rclpy, ros.ctx_robot, ros.ctx_core = events, sentinel.robot, sentinel.core
+        ros.executor_robot, ros.executor_core = events.robot, events.core
+        ros._threads = [events.first, events.second]
+        ros.shutdown()
+        self.assertEqual(events.mock_calls, [
+            call.robot.shutdown(), call.core.shutdown(),
+            call.ok(context=sentinel.robot), call.shutdown(context=sentinel.robot),
+            call.ok(context=sentinel.core), call.shutdown(context=sentinel.core),
+            call.first.join(timeout=1), call.second.join(timeout=1),
+        ])
 
 
 class ActionResponseHookTests(unittest.TestCase):
