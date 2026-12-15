@@ -1,16 +1,21 @@
 """Bridge the T800 Odin2 vendor-generated XYZRGB point cloud."""
 
+import os
 import struct
 import threading
 import time
 from array import array
+from collections import deque
+from pathlib import Path
 
 import numpy as np
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
+from sensor_msgs.msg import Image
 from sensor_msgs.msg import PointCloud2, PointField
 from std_msgs.msg import UInt8MultiArray
 
+from camera_pointcloud_fusion import Fusion, image_data, xyz_data
 from control import sensor_tool
 
 
@@ -23,6 +28,20 @@ class CameraPointCloudPlugin:
         self._source_topic = config["topics"].get(
             "vision_depth_cloud", "/manifold/ODIN2/device0/depth_cloud"
         )
+        opts = config.get("plugins", {}).get(self._NAME, {})
+        self._mode = os.getenv("T800_CAMERA_POINTCLOUD_MODE") or opts.get("mode", "passthrough")
+        if self._mode not in ("fusion", "passthrough"):
+            raise ValueError("Expected camera_pointcloud mode fusion or passthrough")
+        if self._mode == "fusion":
+            self._source_topic = config["topics"]["vision_cloud_raw"]
+            self._image_topic = config["topics"].get(
+                "vision_camera_raw", "/manifold/ODIN2/device0/camera0/raw")
+            self._calibration = Path(opts.get("calibration", "/etc/odin2/calib.yaml"))
+            self._interval = int(opts.get("sampling_interval", 3))
+            self._tolerance_ns = int(float(opts.get("sync_tolerance_ms", 40)) * 1e6)
+            self._images = deque(maxlen=10)
+            self._cloud = self._pending = self._image_subscription = None
+            self._fusion_error = self._delta_ms = None
         self._color_cloud_topic = f"/{namespace}/vision/camera_pointcloud"
         self._native_color_cloud_topic = f"{self._color_cloud_topic}/points"
         self._timeout = float(config["ros"].get("source_timeout_sec", 1.0))
@@ -31,6 +50,7 @@ class CameraPointCloudPlugin:
         ros2.executor_robot.add_node(self._sub_node)
         ros2.executor_core.add_node(self._pub_node)
         self._lock = threading.Lock()
+        self._ready = threading.Condition(self._lock)
         self._running = False
         self._generation = 0
         self._frames = 0
@@ -64,6 +84,9 @@ class CameraPointCloudPlugin:
                     self._native_color_cloud_pub = self._pub_node.create_publisher(
                         PointCloud2, self._native_color_cloud_topic, qos
                     )
+                if self._mode == "fusion":
+                    self._start_fusion(qos)
+                    return
                 self._subscription = self._sub_node.create_subscription(
                     PointCloud2, self._source_topic, self._on_cloud, qos
                 )
@@ -71,10 +94,110 @@ class CameraPointCloudPlugin:
                 self._generation += 1
                 self._running = True
 
+    def _start_fusion(self, qos):
+        generation = self._generation + 1
+        cloud = self._sub_node.create_subscription(
+            PointCloud2, self._source_topic,
+            lambda msg: self._enqueue(msg, False, generation), qos)
+        try:
+            image = self._sub_node.create_subscription(
+                Image, self._image_topic,
+                lambda msg: self._enqueue(msg, True, generation), qos)
+        except Exception:
+            self._sub_node.destroy_subscription(cloud)
+            raise
+        self._subscription, self._image_subscription = cloud, image
+        self._generation = generation
+        self._running = True
+        self._fusion_error = None
+        self._delta_ms = None
+        threading.Thread(target=self._worker, args=(generation,), daemon=True,
+                         name="t800-camera-fusion").start()
+
+    def _enqueue(self, msg, image, generation):
+        stamp = msg.header.stamp
+        ns = stamp.sec * 1_000_000_000 + stamp.nanosec
+        with self._ready:
+            if not self._running or generation != self._generation:
+                return
+            if ns <= 0:
+                self._fusion_error = "Missing input timestamp"
+                return
+            if image:
+                self._images.append((ns, msg))
+            else:
+                self._cloud = (ns, msg)
+            if not self._cloud or not self._images:
+                return
+            ts, cloud = self._cloud
+            # Wait for the first image at/after this cloud before choosing the closest.
+            if self._images[-1][0] < ts:
+                if ts - self._images[-1][0] > self._tolerance_ns:
+                    self._fusion_error = "Waiting for synchronized camera0 frames"
+                return
+            self._cloud = None
+            it, frame = min(self._images, key=lambda entry: abs(entry[0] - ts))
+            if abs(it - ts) > self._tolerance_ns:
+                self._fusion_error = "Image/cloud timestamp gap exceeds tolerance"
+                return
+            self._pending = (cloud, frame, (it - ts) / 1e6)
+            self._ready.notify_all()
+
+    def _worker(self, generation):
+        model = None
+        while True:
+            with self._ready:
+                self._ready.wait_for(lambda: not self._running or
+                                     generation != self._generation or self._pending is not None)
+                if not self._running or generation != self._generation:
+                    return
+                cloud, image, delta = self._pending
+                self._pending = None
+            try:
+                if model is None or model.size != (image.width, image.height):
+                    model = Fusion(self._calibration.read_text(), image.width, image.height,
+                                   self._interval)
+                points = model.run(xyz_data(cloud), image_data(image))
+                msg = self._native_message(cloud.header, points)
+                self._publish(msg, generation, delta)
+            except Exception as exc:
+                with self._lock:
+                    if self._running and generation == self._generation:
+                        self._fusion_error = str(exc)
+
+    @staticmethod
+    def _native_message(header, points):
+        # Preserve the existing PCL PointXYZRGB offsets, stride and source header.
+        msg = PointCloud2()
+        msg.header = header
+        msg.height, msg.width = 1, len(points)
+        msg.point_step, msg.row_step = 32, 32 * len(points)
+        msg.is_bigendian = msg.is_dense = False
+        msg.fields = []
+        for name, offset in zip(("x", "y", "z", "rgb"), (0, 4, 8, 16)):
+            field = PointField()
+            field.name, field.offset = name, offset
+            field.datatype, field.count = PointField.FLOAT32, 1
+            msg.fields.append(field)
+        packed = np.zeros((len(points), 8), dtype="<f4")
+        packed[:, :3] = points[:, :3]
+        packed[:, 3] = 1.0
+        packed.view("<u4")[:, 4] = points.view("<u4")[:, 3] | 0xff000000
+        msg.data = array("B", packed.tobytes())
+        return msg
+
     def stop(self) -> None:
         with self._lock:
             self._running = False
             self._updated = None
+            if self._mode == "fusion":
+                self._images.clear()
+                self._cloud = self._pending = None
+                self._ready.notify_all()
+                if self._subscription is not None:
+                    self._sub_node.destroy_subscription(self._subscription)
+                    self._sub_node.destroy_subscription(self._image_subscription)
+                    self._subscription = self._image_subscription = None
 
     def dispatch(self, action: str, args: dict) -> dict:
         if action == "start":
@@ -98,6 +221,9 @@ class CameraPointCloudPlugin:
                 "state": state,
                 "age_sec": age,
                 "frames": self._frames,
+                "mode": self._mode,
+                **({"image_topic": self._image_topic, "sync_delta_ms": self._delta_ms,
+                    "fusion_error": self._fusion_error} if self._mode == "fusion" else {}),
                 "source_topic": self._source_topic,
                 "topic_out": self.get_tool()["topic_out"],
                 "native_topic": self._native_color_cloud_topic,
@@ -110,6 +236,9 @@ class CameraPointCloudPlugin:
                 return
             generation = self._generation
 
+        self._publish(msg, generation)
+
+    def _publish(self, msg, generation, delta=None):
         width, height, step = msg.width, msg.height, msg.point_step
         if not width or not height or not step or msg.row_step < width * step:
             return
@@ -163,5 +292,8 @@ class CameraPointCloudPlugin:
             if self._running and generation == self._generation:
                 self._native_color_cloud_pub.publish(msg)
                 self._color_cloud_pub.publish(out)
+                if self._mode == "fusion":
+                    self._fusion_error = None
+                    self._delta_ms = delta
                 self._frames += 1
                 self._updated = time.monotonic()

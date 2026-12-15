@@ -17,6 +17,9 @@ from pathlib import Path
 from unittest import mock
 
 
+import yaml
+
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
@@ -3079,6 +3082,136 @@ class DevicePluginContractTests(unittest.TestCase):
         health = plugin.health_sources()["odin2_pointcloud"]
         self.assertEqual("running", health["state"])
         self.assertFalse(health["stale"])
+
+    def _fusion_fixture(self):
+        import camera_pointcloud as camera
+
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        path = Path(folder.name) / "calib.yaml"
+        path.write_text("""
+Tcl_0: [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]
+cam_0: {image_width: 63, image_height: 63, cam_model: FishPoly,
+        A11: 60, A22: 60, A12: 0, u0: 30, v0: 30,
+        k2: 0, k3: 0, k4: 0, k5: 0, k6: 0, k7: 0}
+cam_0: {image_width: 126, image_height: 126, cam_model: FishPoly}
+""")
+        opts = {"mode": "fusion", "calibration": str(path)}
+        config = dict(CONFIG, plugins={"camera_pointcloud": opts})
+        plugin = camera.CameraPointCloudPlugin(config, "robot", self.ros)
+        self.addCleanup(plugin.stop)
+        plugin.start()
+        ns = types.SimpleNamespace
+        cloud = ns(header=ns(stamp=ns(sec=1, nanosec=0), frame_id="device0/odom"),
+                   width=1, height=1, point_step=12, row_step=12, is_bigendian=True,
+                   fields=[ns(name=k, offset=4*i, datatype=7, count=1)
+                           for i, k in enumerate("xyz")], data=struct.pack(">fff", 0, 0, 2))
+        image = ns(header=ns(stamp=ns(sec=1, nanosec=1000000)), width=63, height=63,
+                   encoding="rgb8", step=190, data=(bytes([12, 45, 99])*63 + b"0")*63)
+        return plugin, cloud, image
+
+    def test_fusion_native_color_header_and_height_preview(self):
+        import camera_pointcloud as camera
+
+        plugin, cloud, image = self._fusion_fixture()
+        self.assertTrue(plugin._subscription.topic.endswith("/cloud/raw"))
+        self.assertTrue(plugin._image_subscription.topic.endswith("/camera0/raw"))
+        with mock.patch.object(camera, "PointField", type("Field", (), {"FLOAT32": 7, "UINT32": 6})):
+            plugin._subscription.callback(cloud)
+            plugin._image_subscription.callback(image)
+            deadline = time.monotonic() + 2
+            while not plugin._color_cloud_pub.messages and time.monotonic() < deadline:
+                time.sleep(0.01)
+        status = plugin.dispatch("status", {})
+        self.assertIsNone(status["fusion_error"])
+        self.assertEqual(1, status["frames"])
+        self.assertEqual(1.0, status["sync_delta_ms"])
+        native = plugin._native_color_cloud_pub.messages[0]
+        self.assertIs(native.header, cloud.header)
+        self.assertEqual([0, 4, 8, 16], [f.offset for f in native.fields])
+        self.assertEqual(32 * native.width, len(native.data))
+        self.assertEqual((99, 45, 12), struct.unpack_from("BBB", native.data, 16))
+        self.assertEqual(2, struct.unpack_from("<f", native.data, 8)[0])
+        preview = plugin._color_cloud_pub.messages[0]
+        self.assertEqual((12, native.width), struct.unpack_from("<II", preview.data))
+        self.assertEqual(-2, struct.unpack_from("<f", preview.data, 16)[0])
+
+    def test_fusion_rejects_unsynced_and_previous_generation(self):
+        plugin, cloud, image = self._fusion_fixture()
+        old_image = plugin._image_subscription.callback
+        image.header.stamp.nanosec = 50000000
+        plugin._subscription.callback(cloud)
+        old_image(image)
+        self.assertIn("timestamp", plugin.dispatch("status", {})["fusion_error"])
+        plugin.stop()
+        plugin.start()
+        image.header.stamp.nanosec = 0
+        old_image(image)
+        plugin._subscription.callback(cloud)
+        self.assertEqual(0, len(plugin._images))
+        self.assertEqual("waiting", plugin.dispatch("status", {})["state"])
+        self.assertEqual(2, len(plugin._sub_node.subscriptions))
+
+    def test_fusion_restart_during_worker_conversion(self):
+        import camera_pointcloud as camera
+
+        plugin, cloud, image = self._fusion_fixture()
+        entered, release = threading.Event(), threading.Event()
+        workers = []
+
+        run = camera.Fusion.run
+
+        def block(model, xyz, image_data):
+            workers.append(threading.current_thread())
+            entered.set()
+            release.wait(2)
+            return run(model, xyz, image_data)
+
+        with mock.patch.object(camera.Fusion, "run", block), \
+             mock.patch.object(camera, "PointField", type("Field", (), {"FLOAT32": 7, "UINT32": 6})), \
+             mock.patch.object(plugin, "_publish", wraps=plugin._publish) as publish:
+            plugin._subscription.callback(cloud)
+            plugin._image_subscription.callback(image)
+            self.assertTrue(entered.wait(2))
+            plugin.stop()
+            plugin.start()
+            release.set()
+            workers[0].join(2)
+            self.assertFalse(workers[0].is_alive())
+            publish.assert_called_once()
+            self.assertEqual("waiting", plugin.dispatch("status", {})["state"])
+            self.assertEqual([], plugin._native_color_cloud_pub.messages)
+            self.assertEqual([], plugin._color_cloud_pub.messages)
+            self.assertIsNone(plugin.dispatch("status", {})["fusion_error"])
+
+    def test_fusion_missing_calibration_reports_error_without_fallback(self):
+        plugin, cloud, image = self._fusion_fixture()
+        plugin._calibration.unlink()
+        plugin._subscription.callback(cloud)
+        plugin._image_subscription.callback(image)
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            status = plugin.dispatch("status", {})
+            if status["fusion_error"]:
+                break
+            time.sleep(0.01)
+        self.assertIn("calib.yaml", status["fusion_error"])
+        self.assertEqual("waiting", status["state"])
+        self.assertEqual([], plugin._native_color_cloud_pub.messages)
+        self.assertEqual([], plugin._color_cloud_pub.messages)
+
+    def test_fusion_default_config_and_passthrough_override(self):
+        from camera_pointcloud import CameraPointCloudPlugin
+
+        config = yaml.safe_load((ROOT / "config.yaml").read_text())
+        with mock.patch.dict(os.environ, {"T800_CAMERA_POINTCLOUD_MODE": ""}):
+            plugin = CameraPointCloudPlugin(config, "robot", self.ros)
+            self.assertEqual("fusion", plugin.dispatch("status", {})["mode"])
+        with mock.patch.dict(os.environ, {"T800_CAMERA_POINTCLOUD_MODE": "passthrough"}):
+            plugin = CameraPointCloudPlugin(config, "robot", self.ros)
+            self.addCleanup(plugin.stop)
+            self.assertEqual("passthrough", plugin.dispatch("start", {})["mode"])
+            self.assertEqual("/manifold/ODIN2/device0/depth_cloud", plugin._subscription.topic)
 
     def test_camera_pointcloud_negates_only_preview_z_and_preserves_native_xyzrgb(self):
         from camera_pointcloud import CameraPointCloudPlugin

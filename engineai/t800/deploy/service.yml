@@ -8,6 +8,7 @@ engineai-t800:
     - "${T800_AGENT_CORE_HOSTNAME:-phanthy-motus}:${T800_AGENT_CORE_ADDRESS:-127.0.0.1}"
   privileged: true
   volumes:
+    - ${T800_ODIN_CALIB_FILE:-/home/ubuntu/odin-depth-ws/calib.yaml}:/etc/odin2/calib.yaml:ro
     - /dev:/dev
     - /opt/phanthy-motus/data:/opt/phanthy-motus/data
     - ${T800_NATIVE_SDK_DIR:-/opt/engineai/native_sdk}:/opt/engineai/native_sdk
@@ -15,6 +16,7 @@ engineai-t800:
     - ${T800_PULSE_RUNTIME_DIR:-/run/user/1000/pulse}:/run/user/1000/pulse
     - ${T800_PULSE_CONFIG_DIR:-/home/ubuntu/.config/pulse}:/root/.config/pulse:ro
   environment:
+    - T800_CAMERA_POINTCLOUD_MODE=${T800_CAMERA_POINTCLOUD_MODE:-}
     - ROS_LOCALHOST_ONLY=0
     - NETWORK_INTERFACE=${T800_NETWORK_INTERFACE:-eth1}
     - PULSE_SERVER=unix:/run/user/1000/pulse/native

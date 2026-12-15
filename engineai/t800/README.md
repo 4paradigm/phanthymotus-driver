@@ -192,6 +192,12 @@ Sobel 边缘抑制和最近邻上采样均由众擎节点完成。使用 `depth`
 点云默认转发 `cloud/slam`。Odin2 的 `cloud/raw` 虽然数据稳定，但处于
 传感器坐标系，设备安装俯角会直接体现在画面中；仅做 z 取反不能消除该倾斜。
 `cloud/slam` 是重力对齐的 odom 标准坐标系，适合作为监控页默认源；仍可用
+**新版默认模式 fusion** 直接订阅 `topics.vision_cloud_raw` 与 `topics.vision_camera_raw`，按时间戳选取最近图像（默认容差 40 ms），使用与图像尺寸匹配的 FishPoly 标定和 Tcl_0 外参生成 XYZRGB。每隔 3 个像素采样，保留 raw 的时间戳和坐标系。原生输出是融合结果，不能与厂家 depth_cloud 逐字节比较。画布仍只显示 XYZ 高度色。status 增加 mode、image_topic、sync_delta_ms 和 fusion_error。支持 RGB8、BGR8、RGBA8、BGRA8。
+
+部署时请先确认宿主机 `/home/ubuntu/odin-depth-ws/calib.yaml` 存在，或通过 `T800_ODIN_CALIB_FILE` 指向本机标定文件。容器只读挂载至 `/etc/odin2/calib.yaml`。标定异常时检查 fusion_error，不会自动混用两种来源。
+
+**厂家透传模式 passthrough** 保留以下原有行为。设置 `T800_CAMERA_POINTCLOUD_MODE=passthrough` 或将 `plugins.camera_pointcloud.mode` 设为 `passthrough` 后重新部署。旧配置未指定模式时沿用透传。
+
 `camera_pointcloud` 订阅 `topics.vision_depth_cloud`。`status` 会返回数据状态（`waiting`、`running`、`stale` 或 `idle`）和 `native_topic`。下游 ROS 2 节点可在 Core 域订阅 `/<namespace>/vision/camera_pointcloud/points`（`sensor_msgs/msg/PointCloud2`，Best Effort），直接读取原生 XYZRGB、时间戳和 `frame_id`。画布预览使用现有 `sensor/pointcloud` 格式，颜色由画布按高度映射。每帧有效 XYZ 点不超过 40,000 个时全部保留，超过时按有效点的原始顺序均匀选取 40,000 个点，包含首尾点。采样仅用于预览，原生 XYZRGB 输出不降采样。
 
 `pointcloud` 工具的 `select_source` action 在 `raw`/`slam` 之间切换。Odin2 topic 带逐设备前缀 `/{topic_prefix}/{model}/device{N}/`，
