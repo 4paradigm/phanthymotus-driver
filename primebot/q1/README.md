@@ -23,6 +23,40 @@ Readings come from `/aima/hal/bms/state` (`aimdk_msgs/msg/Bms`). The `battery` o
 resume publishing. `battery.state` is `waiting` before the first sample, `live` while the
 sample is at most 5 s old and `stale` after that; `age_s` gives the sample age.
 
+## Driver health
+
+Add **driver_health** from the standard Q1 bundle and run **status** once. For
+example, use these MCP `tools/call` parameters:
+
+```json
+{"name": "driver_health", "arguments": {"action": "status"}}
+```
+
+The result contains a summary `state` and seven entries in `checks`. Each entry
+has a state and, when applicable, sample ages in seconds or a troubleshooting
+hint. The check reads the existing cards sequentially, without starting a
+microphone, opening a camera, subscribing to topics or sending robot commands.
+It is available in the full bundle only.
+
+| Check | What it measures |
+| --- | --- |
+| `link` | Local vendor worker initialization. A ready worker can still have stale data. |
+| `battery` | BMS sample freshness (5 s), independent of charge level. |
+| `joints` | Time since receipt (1 s) and source timestamp validity (1.5 s old or 5 s ahead allowed). |
+| `imu` | Orientation available to the skeleton (0.5 s). Unknown when joint data hides the attitude. |
+| `odom`, `motion` | Independent freshness of the two walking-state inputs (0.5 s each). |
+| `mic` | Existing recording state and published chunk count. Idle is normal and leaves audio untested. |
+
+Summary states in priority order are `degraded` (error, stale data or idle
+vendor worker), `waiting` (startup or missing first samples), `partial`
+(paused publishers), and `ok`. A paused card stays paused. An `ok` result
+does not certify robot safety or readiness to move.
+
+For example, if the skeleton freezes, compare `checks.joints.age_s` with
+`checks.joints.source_age_s`. A recent receipt with an old source timestamp
+points to clock skew or queued data. Check the hint and run **status** again
+after correcting the cause. No diagnostic history is retained.
+
 ## Chest light
 
 In Core, add **Actuator → light** to control the Q1's chest strip. The card
