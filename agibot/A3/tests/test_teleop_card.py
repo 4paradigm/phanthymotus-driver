@@ -701,9 +701,18 @@ class LiveTeleopCardTests(unittest.TestCase):
 
     def test_teaching_recalibration_before_first_frame_keeps_the_capture(self):
         args = self._start_teaching_capture()
-        self._live_tick(grips=(0., 0.))
-        self.assertEqual(self.card.info()["recording"]["frames"], 0)
-        self._calibrate_and_grip()
+        # The simulated clock advances through X+A faster than the solver
+        # thread can run. Deliver the old result only after recalibration.
+        previous = self.card.pipeline.future
+        with patch.object(previous, "done", return_value=False):
+            self._live_tick(grips=(0., 0.))
+            self.assertEqual(self.card.info()["recording"]["frames"], 0)
+            self._calibrate_and_grip()
+        previous.result(timeout=2)
+        self._live_tick()
+        self.assertEqual(self.card.last_result["reason"], "obsolete_or_expired_result")
+        self.assertFalse(self.published)
+        self.assertIsNot(self.card.pipeline.future, previous)
         self._send_teaching_frames()
         saved = self.card.dispatch("finish", args)
         self.assertTrue(saved["complete"], saved)
