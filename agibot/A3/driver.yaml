@@ -34,6 +34,7 @@ cards:
   - { name: arm_control,     type: actuator }
   - { name: teleop_control,  type: actuator }
   - { name: a3_teaching,     type: actuator }
+  - { name: motion_speed_control, type: actuator }
   - { name: hand_control,    type: actuator }
   - { name: head_control,    type: actuator }
   - { name: waist_control,   type: actuator }

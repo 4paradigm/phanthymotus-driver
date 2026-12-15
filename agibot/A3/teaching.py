@@ -5,7 +5,7 @@ import secrets
 import time
 
 from .skill_workbench import TeachingPlugin
-from .teleop_replay import COMPLETION_TIMEOUT
+from .teleop_replay import COMPLETION_TIMEOUT, MAX_SPEED_SCALE, MIN_SPEED_SCALE, validate_speed_scale
 
 
 def _degrees(values):
@@ -29,6 +29,8 @@ class A3TeachingAdapter:
         "conditions_placeholder": "例如：物体位置与示教时一致，双臂移至起点和回放的路径畅通。",
     }
     replay_instruction = ("先在画布启动 A3 遥操。执行时双臂先低速移动到录制起点，再回放轨迹。"
+                          "preview 和 run 传入相同的 speed_scale，默认 1 倍，范围 0.5 到 2 倍。"
+                          "实际倍速受轨迹限速约束。运行中可用 speed_info 查询倍速，用 set_speed 调整本次回放。"
                           "本次接管确认须覆盖移到起点和回放的完整路径。起点差值仅供显示。")
     checks = (
         ("feedback", "双臂与腰部反馈", "请检查本体连接及关节反馈。"),
@@ -163,27 +165,38 @@ class A3TeachingAdapter:
                 "message": "将先低速移动到录制起点，请确认移动路径畅通。"}
 
     def play(self, filename, args):
+        requested = validate_speed_scale(args.get("speed_scale", 1.))
         status = self.info()
         session, mapping = status["session_id"], status["mapping_epoch"]
         recording = args["_validated_recording"]
-        signature = (filename, session, mapping, recording["sha256"], args.get("asset_id"), args.get("draft_id"))
+        minimum, maximum = recording["min_speed_scale"], recording["max_speed_scale"]
+        speed = {"requested_speed_scale": requested, "speed_scale": max(minimum, min(requested, maximum)),
+                 "min_speed_scale": minimum, "max_speed_scale": maximum}
+        signature = (filename, session, mapping, recording["sha256"], args.get("asset_id"), args.get("draft_id"),
+                     requested)
         if status["busy"]:
             raise ValueError("robot_busy_wait_for_completion")
         if args.get("execute") is not True:
             self._call("start_difference", session, filename=filename, expected_checksum=recording["sha256"])
             token = secrets.token_hex(16)
             self.preview = token, time.monotonic() + 60, signature
-            return {"preview_id": token, "executed": False, "duration_seconds": recording["duration_seconds"],
+            return {**speed, "preview_id": token, "executed": False, "duration_seconds": recording["duration_seconds"],
                     "binding": recording["binding"], "binding_label": self.title,
                     "description": self.presentation["trial_hint"]}
         if args.get("workspace_clear") is not True or args.get("take_control") is not True:
             raise ValueError("user_confirmation_required")
         preview = self.preview
-        if not preview or preview[0] != args.get("preview_id") or time.monotonic() >= preview[1] or preview[2] != signature:
+        if preview and preview[0] != args.get("preview_id"):
+            # A delayed confirmation from another page must not invalidate the newer preview.
+            raise ValueError("teaching_preview_mismatch")
+        if not preview or time.monotonic() >= preview[1] or preview[2] != signature:
+            self.preview = None
             raise ValueError("teaching_preview_expired")
         self.preview = None
-        return self._call("play", session, filename=filename, execute=True, expected_mapping=mapping,
-                          expected_checksum=recording["sha256"])
+        options = {"speed_scale": requested} if "speed_scale" in args else {}
+        result = self._call("play", session, filename=filename, execute=True, expected_mapping=mapping,
+                            expected_checksum=recording["sha256"], **options)
+        return {**speed, **result, "session_id": session}
 
     def wait(self, action_id):
         # Only the motion owner sends ACP. A stale observer cannot stop a later session.
@@ -200,6 +213,48 @@ class A3TeachingAdapter:
 
 class A3TeachingPlugin(TeachingPlugin):
     delete_preview = None
+
+    def get_tools(self):
+        tools = super().get_tools()
+        tools[0]["description"] = ("A3 双臂示教技能。preview 和 run 可指定相同的 speed_scale，默认 1 倍。"
+                                   "运行中可用 set_speed 调速，用 speed_info 查询倍速。实际倍速受轨迹限速约束。")
+        schema = tools[0]["inputSchema"]
+        schema["properties"]["speed_scale"] = {
+            "type": "number", "minimum": MIN_SPEED_SCALE, "maximum": MAX_SPEED_SCALE, "default": 1.,
+            "description": "本次回放倍速，0.5 到 2 倍。更改初始倍速后请重新预览。"}
+        schema["properties"]["action_id"] = {"type": "string", "x-ui-hidden": True}
+        for name in ("preview", "run"):
+            schema["x-action-params"][name]["params"].append("speed_scale")
+        for name, label, fields in (("set_speed", "实时调速", ["speed_scale"]), ("speed_info", "查询当前倍速", [])):
+            schema["properties"]["action"]["enum"].append(name)
+            schema["properties"]["action"]["oneOf"].append({"const": name, "title": label})
+            schema["x-action-params"][name] = {"params": fields, "required": fields}
+            schema["x-workbench"]["actions"].append(name)
+        return tools
+
+    def _validate(self, action, args):
+        super()._validate(action, args)
+        if action == "set_speed" and "speed_scale" not in args:
+            raise ValueError("missing_speed_scale")
+        if "speed_scale" in args:
+            validate_speed_scale(args["speed_scale"])
+
+    def _run(self, args):
+        result = super()._run(args)
+        if result.get("executed") is False and "speed_scale" in args:
+            result["execution_arguments"]["speed_scale"] = args["speed_scale"]
+        return result
+
+    def _speed(self, action, args):
+        # Bind both identifiers at admission. A replaced replay must never inherit this request.
+        pending = self.pending or {}
+        ident, session = pending.get("action_id"), pending.get("session_id")
+        if not ident or not session or args.get("action_id", ident) != ident:
+            if action == "speed_info":
+                return {"active": False, "speed_scale": 1.}
+            raise ValueError("teaching_replay_changed" if pending else "no_active_teaching_replay")
+        options = {"speed_scale": args["speed_scale"]} if action == "set_speed" else {}
+        return self.adapter._call(action, session, action_id=str(ident), **options)
 
     def _check_references(self, filename):
         if self.adapter.capture and self.adapter.capture[2] == filename:
@@ -259,7 +314,11 @@ class A3TeachingPlugin(TeachingPlugin):
         return {"filename": filename, "deleted": True}
 
     def dispatch(self, action, args):
-        if action not in ("record", "new", "draft_open", "import", "name_recording", "delete_recording"):
+        # The canvas may retain a hidden speed input after the action changes.
+        if "speed_scale" in args and action not in ("preview", "run", "trial", "set_speed"):
+            args = {key: value for key, value in args.items() if key != "speed_scale"}
+        if action not in ("record", "new", "draft_open", "import", "name_recording", "delete_recording",
+                          "set_speed", "speed_info"):
             return super().dispatch(action, args)
         with self.lock:
             if action in ("new", "draft_open", "import"):
@@ -272,6 +331,8 @@ class A3TeachingPlugin(TeachingPlugin):
             self._validate(action, args)
             if self.closed:
                 raise RuntimeError("teaching_service_closed")
+            if action in ("set_speed", "speed_info"):
+                return self._speed(action, args)
             if action in ("name_recording", "delete_recording"):
                 return self._manage_recording(action, args)
             draft = self._current(args)
@@ -287,7 +348,10 @@ class A3TeachingPlugin(TeachingPlugin):
     def _play(self, recording, args, purpose, draft_id=None):
         # Carry the exact digest validated against the draft/asset into the
         # coordinator. A replacement file must never inherit a prior trial.
-        return super()._play(recording, dict(args, _validated_recording=recording), purpose, draft_id)
+        result = super()._play(recording, dict(args, _validated_recording=recording), purpose, draft_id)
+        if result.get("state") == "running":
+            self.pending["session_id"] = result["session_id"]
+        return result
 
 
 def teaching_plugin(control):

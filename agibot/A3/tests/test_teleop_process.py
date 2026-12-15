@@ -11,6 +11,7 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 from agibot.A3.teleop_process import TeleopProcessCard
+from agibot.A3.teleop_speed import PlaybackSpeedCard
 from agibot.A3.teleop_worker import python_command
 
 FIXTURE = Path(__file__).with_name("teleop_process_fixture.py")
@@ -114,6 +115,56 @@ class ProcessCardTests(unittest.TestCase):
                                                "teleop_control", retries=2)
             finally:
                 card.process = None
+
+    def test_speed_requests_are_bound_to_the_active_replay_and_never_spawn_or_replace_it(self):
+        card = TeleopProcessCard()
+        speed = PlaybackSpeedCard(card)
+        self.assertEqual(speed.dispatch("start", {}), {"state": "ready"})
+        self.assertEqual(speed.dispatch("info", {})["active"], False)
+        self.assertEqual(speed.dispatch("preset", {"preset": "2x"})["error"], "no_adjustable_replay")
+        self.assertIsNone(card.process)
+        card.process, card.epoch = Mock(), "current"
+        card.last_action = {"action_id": "clip", "status": "running"}
+        with patch.object(card, "_rpc", return_value={"active": True}) as rpc:
+            for invalid in (True, None, -1., float("inf"), float("nan"), 2.1):
+                result = speed.dispatch("set_speed", {"speed_scale": invalid})
+                self.assertEqual(result["error"], "invalid_speed_scale")
+            self.assertEqual(speed.dispatch("preset", {"preset": "3x"})["error"], "invalid_speed_preset")
+            self.assertEqual(card.teaching("set_speed", "old", action_id="clip", speed_scale=1.)["error"],
+                             "teaching_session_changed")
+            self.assertFalse(card.teaching("speed_info", "old", action_id="clip")["active"])
+            self.assertFalse(card.teaching("speed_info", "current", action_id="replaced")["active"])
+            for options in ({}, {"action_id": "replaced"}):
+                result = card.teaching("set_speed", "current", speed_scale=.5, **options)
+                self.assertEqual(result["error"], "no_adjustable_replay")
+            rpc.assert_not_called()
+            for scale in (.5, .75, 1, 1.05, 1.1, 1.25, 1.5, 2):
+                self.assertEqual(speed.dispatch("preset", {"preset": f"{scale}x"})["action_id"], "clip")
+                rpc.assert_called_with("set_speed", {"speed_scale": scale}, 3.)
+            self.assertTrue(card.teaching("set_speed", "current", action_id="clip", speed_scale=.8)["active"])
+            rpc.assert_called_with("set_speed", {"speed_scale": .8}, 3.)
+            self.assertEqual(card.dispatch("speed_info", {"speed_scale": "stale"})["action_id"], "clip")
+            rpc.assert_called_with("speed_info", {}, 3.)
+            self.assertEqual(speed.dispatch("stop", {})["state"], "idle")
+            self.assertEqual(card.last_action, {"action_id": "clip", "status": "running"})
+
+    def test_direct_play_forwards_only_confirmed_valid_speed_and_reports_applied_limit(self):
+        card = TeleopProcessCard()
+        card.process = Mock()
+        args = {"filename": "a", "speed_scale": 2.}
+        speed = {"speed_scale": 1.25, "requested_speed_scale": 2.}
+        with patch.object(card, "_rpc", return_value={"state": "running", "speed": speed}) as rpc, \
+                patch.object(card, "_monitor_replay"):
+            self.assertEqual(card.dispatch("play", args)["error"], "use_inspect_before_replay")
+            self.assertEqual(card.dispatch("play", dict(args, execute=True, speed_scale=float("nan")))["error"],
+                             "invalid_speed_scale")
+            rpc.assert_not_called()
+            result = card.dispatch("play", dict(args, execute=True, expected_mapping="hidden"))
+            rpc.assert_called_once_with("play", dict(args, execute=True), 25.)
+            self.assertEqual(result["speed_scale"], 1.25)
+            self.assertEqual(result["requested_speed_scale"], 2.)
+            self.assertEqual(result["action_id"], card.last_action["action_id"])
+            card.response_sent(result["action_id"])
 
     def test_stop_cancels_pending_replay_and_does_not_poll_a_new_process(self):
         card = self.card()

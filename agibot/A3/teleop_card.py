@@ -60,13 +60,15 @@ class TeleopPreviewCard:
         self.output_released = False
 
     def get_tool(self):
-        from .teleop_replay import COMPLETION_TIMEOUT
+        from .teleop_replay import COMPLETION_TIMEOUT, MIN_SPEED_SCALE, MAX_SPEED_SCALE
         actions = {
             "info": [], "config": [], "start": ["input_topic"], "stop": [],
             "record_start": [], "record_stop": [], "recordings": [], "inspect": ["filename"],
-            "start_difference": ["filename"], "play": ["filename", "execute"], "action_status": ["action_id"],
+            "start_difference": ["filename"], "play": ["filename", "speed_scale", "execute"],
+            "action_status": ["action_id"], "set_speed": ["speed_scale"], "speed_info": [],
         }
         action_params = {action: {"params": params} for action, params in actions.items()}
+        action_params["set_speed"]["required"] = ["speed_scale"]
         action_params["play"].update(
             required=["filename", "execute"],
             description="先用 inspect 预览轨迹、start_difference 检查起点。仅当用户明确确认本次双臂回放时传 execute=true。")
@@ -78,13 +80,17 @@ class TeleopPreviewCard:
                 "松键后双握接通。松开任一握把暂停，双松再双握继续。"
                 "用 a3_teaching 工作台示教，或用 record_start 和 record_stop 录制双臂。"
                 "松握或重新长按 X+A 可暂停并续录同一段，单段 10 分钟，暂停不计时。长按 Y+B 一秒结束本轮。"
-                "play 先低速移至录制起点再回放，请确认两段路径畅通后选择「确认执行」。回放后重新用 X+A 标定。求解进程异常后重新执行 start。停止项目结束遥操。"),
+                "play 先低速移至录制起点再按 speed_scale 回放，请确认两段路径畅通后选择「确认执行」。"
+                "set_speed 可实时调速，speed_info 查询本次回放倍速。回放后重新用 X+A 标定。求解进程异常后重新执行 start。停止项目结束遥操。"),
             "configSchema": {"type": "object", "additionalProperties": False, "properties": {
                 "usage_guide": {"type": "string", "title": "使用说明（固定，无需配置）",
                                 "enum": ["无需配置"], "default": "无需配置", "scope": "instance"}}},
             "inputSchema": {"type": "object", "required": ["action"], "properties": {
                 "action": {"type": "string", "enum": list(actions)}, "input_topic": {"type": "string"},
                 "filename": {"type": "string"},
+                "speed_scale": {"type": "number", "title": "回放倍速", "minimum": MIN_SPEED_SCALE,
+                                "maximum": MAX_SPEED_SCALE, "default": 1.,
+                                "description": "0.5～2 倍，默认 1 倍。实际倍速受轨迹限速约束，不影响移至起点的速度。"},
                 "execute": {"type": "boolean", "title": "确认执行", "default": False,
                             "enum": [False, True], "oneOf": [{"const": False, "title": "未确认"},
                                                              {"const": True, "title": "确认执行"}],
@@ -118,6 +124,16 @@ class TeleopPreviewCard:
         try:
             if action in ("info", "config"):
                 return self.info()
+            if action in ("speed_info", "set_speed"):
+                # Use the same lock as tick and stop. No file I/O or arm acquisition here.
+                with self.lock:
+                    if action == "speed_info":
+                        if self.replay and self.replay.active:
+                            return self.replay.speed_info()
+                        return {"active": False, "speed_scale": 1.}
+                    if not self.replay or not self.replay.active:
+                        raise ValueError("no_adjustable_replay")
+                    return self.replay.set_speed(args.get("speed_scale"))
             if action == "action_status":
                 with self.lock:
                     if not self.replay:
@@ -157,7 +173,7 @@ class TeleopPreviewCard:
         return result
 
     def _trajectory(self, action, args):
-        from .teleop_replay import Replay, REPLAY_START_TOLERANCE
+        from .teleop_replay import Replay, REPLAY_START_TOLERANCE, validate_speed_scale
         filename = args.get("filename")
         if action == "recordings":
             return {"recordings": self.store.names()}
@@ -165,6 +181,8 @@ class TeleopPreviewCard:
             return self.store.inspect(filename)
         if action == "play" and args.get("execute") is not True:
             raise ValueError("use_inspect_before_replay")
+        if action == "play":
+            speed = validate_speed_scale(args.get("speed_scale", 1.))
         frames = None
         if action in ("start_difference", "play"):
             frames, checksum, _ = self.store.read(filename)
@@ -175,7 +193,7 @@ class TeleopPreviewCard:
             # Replay acquires the bus only on the first admitted tick.
             replay = None
             if action == "play" and self.mode == "live" and self.executor is not None:
-                replay = Replay(filename, frames, self.executor.bus, self.clock)
+                replay = Replay(filename, frames, self.executor.bus, self.clock, speed_scale=speed)
             with self.lock:
                 if not self.running or self.preparing:
                     raise ValueError("start_teleop_before_recording_or_replay")
@@ -219,7 +237,7 @@ class TeleopPreviewCard:
                     self.pipeline.session.stop()
                     self.replay_epoch = feedback.epoch
                     self.replay = replay
-                    return {"state": "running", "replay": replay.status()}
+                    return {"state": "running", "replay": replay.status(), "speed": replay.speed_info()}
             return self._finish_recording(executor)
 
     def _end_demonstration(self, executor, filename, mapping):

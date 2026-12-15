@@ -22,6 +22,7 @@ from common.snapshot_archive import CompletionGate, acp_notify
 from .teleop_card import TeleopPreviewCard
 from .teleop_motion_player import MotionPlayer
 from .teleop_output import ArmLease
+from .teleop_replay import validate_speed_scale
 from .teleop_trajectory import DEFAULT_RECORDING_DIR, RECORDING_NAME, trajectory_store
 from .teleop_worker import DeadlineSocket, python_command
 
@@ -63,8 +64,8 @@ class TeleopProcessCard:
         # public teleoperation actions offered to automation.
         actions = schema["properties"]["action"]
         actions["enum"] = ["motion_player", *actions["enum"], "player_status", "player_start", "player_stop"]
-        actions["oneOf"] = [{"const": a, "title": "motion_player 开关" if a == "motion_player" else a}
-                            for a in actions["enum"]]
+        titles = {"motion_player": "motion_player 开关", "set_speed": "实时调速", "speed_info": "查询当前倍速"}
+        actions["oneOf"] = [{"const": a, "title": titles.get(a, a)} for a in actions["enum"]]
         schema["x-workbench"] = {
             "protocol": "motus.workbench/1", "title": "A3 · motion_player 开关",
             "entry": "motion_player", "actions": ["info", "stop", "player_status", "player_start", "player_stop"],
@@ -275,24 +276,43 @@ class TeleopProcessCard:
                 if self.last_action and self.last_action["action_id"] == args.get("action_id"):
                     return dict(self.last_action)
                 return {"state": "error", "error": "unknown_action_id"}
-        if action not in ("start", "record_start", "record_stop", "start_difference", "play"):
+        if action not in ("start", "record_start", "record_stop", "start_difference", "play", "set_speed", "speed_info"):
             return {**self._idle(), "state": "error", "error": "unsupported_preview_action"}
         # The teaching workbench's session binding is not an MCP parameter.
         clean = {k: v for k, v in args.items() if k in (
             "mode", "motion_player_stopped", "input_topic", "instance_id", "filename", "execute")}
+        if action == "play" and "speed_scale" in args:
+            clean["speed_scale"] = args["speed_scale"]
+        if action in ("set_speed", "speed_info"):
+            clean = {k: args[k] for k in ("action_id", "speed_scale") if k in args}
         with self.lock:
             return self._request(action, clean)
 
     def teaching(self, action, session_id, **args):
         with self.lock:
-            if action not in ("record_start", "finish", "start_difference", "play"):
+            if action not in ("record_start", "finish", "start_difference", "play", "set_speed", "speed_info"):
                 raise ValueError("unsupported_teaching_action")
             if not session_id or session_id != self.epoch or self.cancel.is_set():
+                if action == "speed_info":
+                    return {"active": False, "speed_scale": 1.}
                 return {"state": "error", "error": "teaching_session_changed"}
+            if action in ("set_speed", "speed_info") and not args.get("action_id"):
+                return {"state": "error", "error": "no_adjustable_replay"}
             return self._request(action, args)
 
     def _request(self, action, args):
-        if self.last_action and self.last_action["status"] == "running":
+        adjusting = action in ("set_speed", "speed_info")
+        running = self.last_action and self.last_action["status"] == "running"
+        if adjusting:
+            # The parent serializes admission, completion and tempo RPCs. Never
+            # let a late workbench request adjust the next replay or session.
+            if (not running or not self.process or self.cancel.is_set() or
+                    args.get("action_id", self.last_action["action_id"]) != self.last_action["action_id"]):
+                if action == "speed_info":
+                    return {"active": False, "speed_scale": 1.}
+                return {"state": "error", "error": "no_adjustable_replay"}
+            args = {"speed_scale": args.get("speed_scale")} if action == "set_speed" else {}
+        elif running:
             return {"state": "error", "error": "replay_active"}
         initial = action == "start" and self.process is None
         if self.error == "arm_stop_unconfirmed" and self.process is not None:
@@ -306,6 +326,13 @@ class TeleopProcessCard:
             return {"state": "error", "error": "preview_not_running"}
         if action == "play" and args.get("execute") is not True:
             return {"state": "error", "error": "use_inspect_before_replay"}
+        if action in ("play", "set_speed"):
+            # Reject invalid JSON numbers before writing to the coordinator
+            # socket. A bad tempo must not terminate an in-flight session.
+            try:
+                validate_speed_scale(args.get("speed_scale", 1.))
+            except ValueError as exc:
+                return {"state": "error", "error": str(exc)}
         try:
             if initial:
                 self.cancel.clear()
@@ -316,7 +343,7 @@ class TeleopProcessCard:
                 if self.cancel.is_set():
                     return {"state": "error", "error": "coordinator_request_cancelled"}
                 self.output_released = False
-            result = self._rpc(action, args, 25.)
+            result = self._rpc(action, args, 3. if adjusting else 25.)
             if self.cancel.is_set():
                 # A concurrent stop owns cleanup. Return the lock to it with
                 # the RPC channel intact so it can obtain the stop receipt.
@@ -326,6 +353,8 @@ class TeleopProcessCard:
                     self.output_released = result.get("output_active") is False
                     raise ValueError(result.get("error") or "preview_start_failed")
                 return result
+            if adjusting:
+                return {**result, "action_id": self.last_action["action_id"]}
             if action == "start":
                 self.input_topic = args["input_topic"]
                 self.error = None
@@ -333,7 +362,7 @@ class TeleopProcessCard:
             elif action == "play":
                 if result.get("state") != "running":
                     raise ValueError("replay_admission_unconfirmed")
-                return self._admit_replay(args["filename"])
+                return {**self._admit_replay(args["filename"]), **result.get("speed", {})}
             elif action in ("record_stop", "finish"):
                 result = self._latest_recording(result) or {"complete": False, "reason": "no_recording"}
                 self.last_recording = result

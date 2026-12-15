@@ -405,7 +405,11 @@ class ToolInventoryTests(unittest.TestCase):
         factory.assert_called_once_with(control)
         bundle = DriverBundle(plugins)
         schemas = {tool["name"]: tool["inputSchema"] for tool in bundle.get_all_tools()}
-        self.assertEqual(set(schemas), {"teleop_control", "a3_teaching"})
+        self.assertEqual(set(schemas), {"teleop_control", "a3_teaching", "motion_speed_control"})
+        self.assertIs(plugins["motion_speed_control"].control, control)
+        self.assertEqual(schemas["motion_speed_control"]["x-resource"], "a3_replay_tempo")
+        self.assertEqual(bundle.dispatch("motion_speed_control", {"action": "info"})["active"], False)
+        self.assertIsNone(control.process)
         self.assertEqual(schemas["a3_teaching"]["x-resource"], schemas["teleop_control"]["x-resource"])
         schema = schemas["teleop_control"]
         control_page = schema["x-workbench"]
@@ -436,6 +440,7 @@ class ToolInventoryTests(unittest.TestCase):
         plugins, _ = build_bundle_plugins(config)
         self.assertNotIn("teleop_control", plugins)
         self.assertNotIn("a3_teaching", plugins)
+        self.assertNotIn("motion_speed_control", plugins)
 
     def test_legacy_auto_motion_player_setting_cannot_restore_automation(self):
         shipped = yaml.safe_load((DEVICE_DIR / "config.yaml").read_text())
@@ -476,7 +481,8 @@ class ToolInventoryTests(unittest.TestCase):
         copied = {source for line in dockerfile.splitlines()
                   if line.startswith("COPY ") and line.endswith("/work/agibot/A3/")
                   for source in line.split()[1:-1]}
-        self.assertTrue({"teaching.py", "teleop_motion_player.py"} <= copied)
+        self.assertTrue({"teaching.py", "teleop_motion_player.py", "teleop_speed.py"} <= copied)
+        self.assertIn("motion_speed_control", {card["name"] for card in manifest["cards"]})
 
     def test_robot_discovery_servers_in_deployed_service(self):
         service = yaml.safe_load((DEVICE_DIR / "deploy/service.yml").read_text())

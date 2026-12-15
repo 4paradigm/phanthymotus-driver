@@ -325,7 +325,10 @@ class TrajectoryStore:
         return capture.filename
 
     def inspect(self, filename):
+        from .teleop_replay import recording_speed_bounds
+
         frames, checksum, binding = self.read(filename)
+        minimum, maximum = recording_speed_bounds(frames)
         duration = frames[-1][0] / 1e9
         sampled = frames[::math.ceil(len(frames) / 180)]
         if sampled[-1][0] != frames[-1][0]:
@@ -334,6 +337,7 @@ class TrajectoryStore:
         preview = [{"t": stamp / 1e9, "kind": "target", "target_q": list(values), "feedback_q": None}
                    for stamp, values in sampled]
         return {"filename": filename, "frames": len(frames), "duration_s": duration,
+                "min_speed_scale": minimum, "max_speed_scale": maximum,
                 "start_joints_rad": dict(zip(self._joint_limits, frames[0][1])),
                 "sha256": checksum, "binding": binding, "joint_names": binding["joint_names"],
                 "duration_seconds": duration, "complete": True, "preview": preview}

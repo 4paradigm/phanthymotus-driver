@@ -114,7 +114,7 @@ plugins:
     enabled: true
     # Also carries arm compliance enable/disable/check (former arm_compliance card).
   teleop_control:
-    # 同时注册遥操卡 teleop_control 和示教工作台 a3_teaching，共用双臂控制器及录制目录。
+    # 同时注册 teleop_control、a3_teaching 和可选调速卡 motion_speed_control，共用一个双臂控制器。
     enabled: true
     # Canvas default is live 14-DOF teleop (actively verifies MDU motion_player port 56444 is closed,
     # MOTION mode, estop clear, and no external arm commands). Set default_mode to preview for read-only IK.

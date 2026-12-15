@@ -178,7 +178,8 @@ class CardTests(unittest.TestCase):
         actions = {
             "info": [], "config": [], "start": ["input_topic"], "stop": [],
             "record_start": [], "record_stop": [], "recordings": [], "inspect": ["filename"],
-            "start_difference": ["filename"], "play": ["filename", "execute"], "action_status": ["action_id"],
+            "start_difference": ["filename"], "play": ["filename", "speed_scale", "execute"],
+            "action_status": ["action_id"], "set_speed": ["speed_scale"], "speed_info": [],
         }
         self.assertEqual(schema["properties"]["action"]["enum"], list(actions))
         self.assertEqual({key: value["params"] for key, value in schema["x-action-params"].items()}, actions)
@@ -190,7 +191,10 @@ class CardTests(unittest.TestCase):
         self.assertIs(execute["default"], False)
         self.assertEqual(schema["x-completion"]["actions"], ["play"])
         self.assertEqual(schema["x-resource"], ["arm_l", "arm_r"])
-        self.assertEqual(list(schema["properties"]), ["action", "input_topic", "filename", "execute", "action_id"])
+        self.assertEqual(list(schema["properties"]), ["action", "input_topic", "filename", "speed_scale", "execute", "action_id"])
+        speed = schema["properties"]["speed_scale"]
+        self.assertEqual((speed["minimum"], speed["maximum"], speed["default"]), (.5, 2., 1.))
+        self.assertEqual(schema["x-action-params"]["set_speed"]["required"], ["speed_scale"])
         self.assertEqual(self.card.dispatch("prepare", {})["state"], "error")
 
     def test_advertised_start_rebuilds_only_a_retired_worker_without_rearming(self):
@@ -830,6 +834,31 @@ class LiveTeleopCardTests(unittest.TestCase):
         self.assertIsNone(self.card.info()["replay"])
         self.assertIsNone(self.card.executor.bus.owner)
         self.assertEqual(len(self.published), 2)
+
+    def test_play_speed_is_checked_before_read_and_retimes_only_the_current_clip(self):
+        args = dict(self._capture_live_frames(), execute=True)
+        self.card.dispatch("record_stop", {})
+        self._live_tick(grips=(0., 0.))
+        with patch.object(self.card.store, "read", wraps=self.card.store.read) as read:
+            for value in (True, None, "1", float("nan"), .49, 2.01):
+                reply = self.card.dispatch("play", dict(args, speed_scale=value))
+                self.assertEqual(reply["error"], "invalid_speed_scale")
+            read.assert_not_called()
+        self.assertIsNone(self.card.replay)
+        result = self.card.dispatch("play", dict(args, speed_scale=.5))
+        self.assertEqual(result["speed"]["speed_scale"], .5)
+        self._live_tick()
+        self._live_tick()
+        self.assertEqual(self.card.replay.reason, "replaying")
+        self.assertEqual(self.card.dispatch("speed_info", {})["current_speed_scale"], .5)
+        self._live_tick()
+        self.assertEqual(self.card.replay.reason, "settling")
+        self.assertEqual(self.card.dispatch("set_speed", {"speed_scale": 1.})["error"], "no_adjustable_replay")
+        self._live_tick()
+        self.assertEqual(self.card.replay.reason, "replay_completed")
+        self.assertFalse(self.card.dispatch("speed_info", {})["active"])
+        self.assertEqual(self.card.dispatch("play", args)["speed"]["speed_scale"], 1.)
+        self.assertEqual(self.card.dispatch("set_speed", {"speed_scale": .75})["speed_scale"], .75)
 
     def test_replay_ignores_pico_and_requires_a_new_baseline(self):
         args = self._capture_live_frames()
