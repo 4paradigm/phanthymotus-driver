@@ -105,8 +105,10 @@ Gesture/Head 的 planner cancel 无论发布
 可再次调用 `stop_gesture` 重试。interrupt/stop 路径不会因
 `reset_after=true` 启动一个未纳入 ACP 的新复位动作。
 
-`head_servo` 提供 `motus.control/1` `twist`（`control/velocity`，6-DOF）头部连续
-角速度伺服接口，用于对接 ActuCore `navi`（`rotate_to`）等通用头部视觉跟随卡。
+`head_servo` 接收 `motus.control/1` `twist`（`control/head_velocity`，6-DOF）头部角速度流。
+`start` 默认订阅 `/actucore/navi/cmd`。`phanthymotus` PR #476 中，ActuCore `navi` 的
+port 2 通过 `/actucore/navi/head_cmd` 输出 `control/head_velocity`。使用该端口进行
+`rotate_to` 视觉跟随时，请在 `start` 中传入 `input_topic="/actucore/navi/head_cmd"`。
 描述符将 `vx/vy/vz/wx` 固定为 `[0, 0]`，仅开放 `wy`（俯仰，下正上负，默认
 `±0.6 rad/s`）与 `wz`（偏航，左正右负，默认 `±1.0 rad/s`）。卡片在 bundle
 启动时保持惰性，仅在 MCP `start` 后订阅 Domain 42 速度话题，并经

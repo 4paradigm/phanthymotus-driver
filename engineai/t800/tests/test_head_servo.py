@@ -178,10 +178,12 @@ def test_descriptor_and_tool_contract():
     assert tool["type"] == "actuator"
     assert tool["inputSchema"]["x-resource"] == ["head"]
     assert tool["inputSchema"]["x-hooks"]["on_interrupt_motion"] == {"action": "pause"}
-    assert tool["topic_in"][0]["format"] == "control/velocity"
+    assert tool["topic_in"][0]["format"] == "control/head_velocity"
     assert "topic_out" not in tool
 
-    info = plugin._info()
+    info = plugin.dispatch("info", {})
+    assert info["state"] == "idle"
+    assert info["topic_in"] == [{"topic": HS.INPUT_TOPIC, "format": "control/head_velocity"}]
     assert info["max_ttl_ms"] == HS.MAX_TTL_MS
     assert "activity_topic" not in info
     assert "topic_out" not in info
@@ -820,14 +822,15 @@ def test_stop_destroys_only_subscription_and_keeps_persistent_nodes():
     assert plugin._sub_node is not None
 
 
-def test_open_ros_registers_persistent_nodes_on_both_executors(monkeypatch):
+def _make_plugin_with_fake_ros(monkeypatch):
     _install_fake_interface_protocol(monkeypatch)
     added_core = []
     added_robot = []
 
     class FakeSub:
-        def __init__(self, topic):
+        def __init__(self, topic, callback):
             self.topic = topic
+            self.callback = callback
             self.destroyed = False
 
         def destroy(self):
@@ -845,7 +848,7 @@ def test_open_ros_registers_persistent_nodes_on_both_executors(monkeypatch):
             return types.SimpleNamespace(topic=topic)
 
         def create_subscription(self, msg_type, topic, cb, qos):
-            sub = FakeSub(topic)
+            sub = FakeSub(topic, cb)
             self.subs.append(sub)
             return sub
 
@@ -882,7 +885,39 @@ def test_open_ros_registers_persistent_nodes_on_both_executors(monkeypatch):
         executor_robot=FakeExec(added_robot),
     )
     plugin = HS.HeadServoPlugin({}, "ubuntu", ros2=ros2, state=FakeState())
+    return plugin, added_core, added_robot
 
+
+@pytest.mark.parametrize(
+    ("args", "topic"),
+    [
+        ({}, "/actucore/navi/cmd"),
+        ({"input_topic": "/actucore/navi/head_cmd"}, "/actucore/navi/head_cmd"),
+    ],
+)
+def test_start_subscribes_to_reported_head_velocity_topic(monkeypatch, args, topic):
+    import json
+
+    plugin, _, _ = _make_plugin_with_fake_ros(monkeypatch)
+    monkeypatch.setattr(plugin, "_start_watchdog", lambda: None)
+    try:
+        assert plugin.dispatch("start", args)["state"] == "running"
+        assert plugin._cmd_sub.topic == topic
+        twist = _twist_msg(0.1, -0.1)
+        plugin._cmd_sub.callback(types.SimpleNamespace(data=json.dumps(twist)))
+
+        info = plugin.dispatch("info", {})
+        assert info["topic_in"] == [{"topic": topic, "format": "control/head_velocity"}]
+        assert "topic_out" not in plugin.get_tool()
+        assert "topic_out" not in info
+        assert info["counts"]["accepted"] == 1
+        assert info["desired_command"] == pytest.approx(twist["values"])
+    finally:
+        plugin.stop()
+
+
+def test_open_ros_registers_persistent_nodes_on_both_executors(monkeypatch):
+    plugin, added_core, added_robot = _make_plugin_with_fake_ros(monkeypatch)
     plugin._open_ros("/actucore/navi/cmd")
     assert len(added_robot) == 1 and added_robot[0].name == "t800_head_servo_pub"
     assert len(added_core) == 1 and added_core[0].name == "t800_head_servo_sub"

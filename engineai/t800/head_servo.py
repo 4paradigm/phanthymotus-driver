@@ -27,6 +27,7 @@ import time
 from common.control import ControlSink, parse_descriptor
 
 INPUT_TOPIC = "/actucore/navi/cmd"
+TOPIC_FORMAT = "control/head_velocity"
 DEFAULT_OVERRIDE_TOPIC = "/motion/joint_override_command"
 
 HEAD_PITCH_INDEX = 23  # J23_HEAD_PITCH
@@ -402,8 +403,8 @@ class HeadServoPlugin:
             },
             "topic_in": [
                 {
-                    "format": "control/velocity",
-                    "desc": "motus.control/1 twist 速度流（使用 wy 俯仰与 wz 偏航）",
+                    "format": TOPIC_FORMAT,
+                    "desc": "motus.control/1 twist 头部角速度流（使用 wy 俯仰与 wz 偏航；vx/vy/vz/wx 置零）",
                 }
             ],
             "configSchema": {
@@ -859,6 +860,7 @@ class HeadServoPlugin:
             return {
                 "state": state,
                 "input_topic": self._input_topic,
+                "topic_in": [{"topic": self._input_topic or INPUT_TOPIC, "format": TOPIC_FORMAT}],
                 "max_ttl_ms": MAX_TTL_MS,
                 "control_rate_hz": self._control_hz,
                 "control_thread_alive": (
