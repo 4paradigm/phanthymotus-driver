@@ -123,10 +123,18 @@ def test_servo_flow_stops_before_releasing_control(monkeypatch, finish):
     assert card.info()["state"] == ("error" if finish in ("feedback_lost", "halt_failed") else "paused")
 
 
-def test_start_disabled_never_opens_the_command_channel(monkeypatch):
-    monkeypatch.delenv("HELIOS_SERVO_EEF_ENABLED", raising=False)
+@pytest.mark.parametrize("enabled,reason", [
+    (None, "iNex SDK is missing"),
+    ("0", "HELIOS_SERVO_EEF_ENABLED is off"),
+])
+def test_default_start_checks_artifacts_and_explicit_disable_blocks_start(monkeypatch, enabled, reason):
+    if enabled is None:
+        monkeypatch.delenv("HELIOS_SERVO_EEF_ENABLED", raising=False)
+    else:
+        monkeypatch.setenv("HELIOS_SERVO_EEF_ENABLED", enabled)
+    monkeypatch.setattr("rokae.helios.servo_eef.missing_motion_artifacts", lambda: ["iNex SDK is missing"])
     card = HeliosServoEef({"state_url": "ws://localhost:8888/ws"}, "helios", None, threading.Lock())
-    assert card.dispatch("start", {"input_topic": "/policy/eef"})["state"] == "unavailable"
+    assert card.dispatch("start", {"input_topic": "/policy/eef"}) == {"state": "unavailable", "reason": reason}
     assert card.dispatch("stop", {})["state"] == "idle"
     assert card.get_tool()["topic_in"][0]["format"] == "control/eef"
     interface = card.dispatch("info", {})["control_interface"]

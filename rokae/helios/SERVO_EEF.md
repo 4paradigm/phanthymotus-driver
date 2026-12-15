@@ -1,6 +1,6 @@
 # Helios 末端连续伺服
 
-`servo_eef` 订阅 Motus `control/eef`，连续跟踪选定手臂的 TCP 位姿。第一版使用 iNex SDK 1.0.3 的单臂 ServoL，支持左臂或右臂，默认关闭运动入口。现场测试通过 PR 镜像部署后，在服务环境中显式启用 `HELIOS_SERVO_EEF_ENABLED=1`。
+`servo_eef` 订阅 Motus `control/eef`，连续跟踪选定手臂的 TCP 位姿。第一版使用 iNex SDK 1.0.3 的单臂 ServoL，支持左臂或右臂，默认开启。需要关闭时可将服务环境设置为 `HELIOS_SERVO_EEF_ENABLED=0`。
 
 ## 画布和数据
 

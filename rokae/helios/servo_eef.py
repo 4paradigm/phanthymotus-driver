@@ -160,7 +160,7 @@ class HeliosServoEef:
 
     def __init__(self, config, namespace, ros2, motion_gate, *, session_factory=ServoSession):
         self.url = validate_url(os.environ.get("HELIOS_STATE_URL", config["state_url"]))
-        self.enabled = os.environ.get("HELIOS_SERVO_EEF_ENABLED", "0") == "1"
+        self.enabled = os.environ.get("HELIOS_SERVO_EEF_ENABLED", "1") == "1"
         self.ros2 = ros2
         self.topic = f"/{namespace}/servo_eef/state"
         self.motion_gate = motion_gate
