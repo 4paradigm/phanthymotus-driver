@@ -222,7 +222,7 @@ class WaistControlPlugin:
         return {"state": "idle", "hardware_command": False,
                 "control_released": True, "position_verified": False}
 
-    def dispatch(self, action, args):
+    def dispatch(self, action, args, *, response_sent=None):
         if not isinstance(args, dict):
             raise ValueError("waist arguments must be an object")
         if action == "start":
@@ -284,7 +284,7 @@ class WaistControlPlugin:
                 self._action_id = action_id
                 try:
                     threading.Thread(target=self._run,
-                                     args=(mode, angle, generation, action_id),
+                                     args=(mode, angle, generation, action_id, response_sent),
                                      name=action_id, daemon=False).start()
                 except Exception as exc:
                     self._busy = False
@@ -295,7 +295,7 @@ class WaistControlPlugin:
                         "mode": mode, "requested_angle_deg": angle, "position_verified": False}
         return self._run(mode, angle, generation, None)
 
-    def _run(self, mode, angle, generation, action_id):
+    def _run(self, mode, angle, generation, action_id, response_sent=None):
         # This worker alone owns the terminal event. Keep the slot through
         # sender shutdown so a racing stop cannot leave two live senders.
         try:
@@ -320,6 +320,10 @@ class WaistControlPlugin:
             self._busy = False
             self._action_id = None
         if action_id:
+            # The sender is already released and no lock is held. Even a
+            # fast SDK failure must follow the HTTP reply carrying this ID.
+            if response_sent is not None:
+                response_sent.wait()
             try:
                 self._notify(action_id, result["state"], result, CARD)
             except Exception as exc:

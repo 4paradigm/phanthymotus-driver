@@ -448,6 +448,67 @@ def test_real_http_mcp_contract_for_mode_switch_and_execution(monkeypatch):
         main._bundle.stop_all()
 
 
+def test_fast_sdk_failure_waits_for_queued_mcp_response(monkeypatch):
+    import sys
+    from http.server import ThreadingHTTPServer
+    from urllib.request import Request, urlopen
+
+    fake_ros = SimpleNamespace(executors=SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "rclpy", fake_ros)
+    monkeypatch.setitem(sys.modules, "rclpy.executors", fake_ros.executors)
+    monkeypatch.syspath_prepend(str(BUMI))
+    main = load("waist_ordering_test", BUMI / "main.py")
+    main._bundle = main.BumiDeviceBundle({}, "test", None, None, None)
+    failed, accepted, notified = threading.Event(), threading.Event(), threading.Event()
+    replies, completions = queue.Queue(), queue.Queue()
+
+    def fail_immediately():
+        failed.set()
+        raise RuntimeError("SDK failed before HTTP reply")
+
+    card = sdk_card(fail_immediately)
+    main._bundle._plugins.append(card)
+
+    def notify(action_id, status, result, tool):
+        completions.put((action_id, status, result, tool, accepted.is_set()))
+        notified.set()
+
+    card._notify = notify
+
+    class PausedHandler(main.make_handler()):
+        def _send(self, status, body):
+            # Force the worker to fail before writing any response bytes.
+            assert failed.wait(2)
+            replies.put(notified.wait(0.2))
+            super()._send(status, body)
+            # The client can now record the ID before the write hook runs.
+            assert accepted.wait(3)
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), PausedHandler) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            rpc = {"jsonrpc": "2.0", "method": "tools/call", "id": 1,
+                   "params": {"name": "waist_control",
+                              "arguments": {"action": "execute", "confirm": True, "angle_deg": 1}}}
+            req = Request(f"http://127.0.0.1:{server.server_port}/mcp",
+                          data=json.dumps(rpc).encode(), headers={"Content-Type": "application/json"})
+            with urlopen(req, timeout=5) as response:
+                queued = json.loads(json.load(response)["result"]["content"][0]["text"])
+                assert queued["state"] == "queued" and queued["action_id"]
+                accepted.set()
+            assert not replies.get(timeout=2), "ACP overtook the admission reply"
+            action_id, status, result, tool, after_reply = completions.get(timeout=2)
+            assert after_reply and (action_id, status, tool) == (queued["action_id"], "error", "waist_control")
+            assert result["error"] == "SDK failed before HTTP reply"
+            assert completions.empty()
+        finally:
+            accepted.set()
+            server.shutdown()
+            thread.join(3)
+            card.stop()
+
+
 def test_waist_files_and_low_level_binding_are_packaged():
     packaging = load("waist_packaging_test", ROOT / "tests/test_dockerfile_copies.py")
     packaging.test_every_copied_path_exists(BUMI / "Dockerfile")
