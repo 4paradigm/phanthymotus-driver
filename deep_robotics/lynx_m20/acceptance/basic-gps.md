@@ -1,14 +1,10 @@
 # M20 Pro Satellite positioning readout
 
-This draft defines acceptance for one basic card. Implementation, deployment, and device validation are pending.
+The existing GPS stream now provides `gps_readout` alongside the raw message. Set `gps_verified_fix_qualities` to the positive codes confirmed for the deployed firmware before consuming `coordinates_deg`. The default publishes no derived coordinates for unverified codes. Raw coordinates remain available for diagnosis.
 
-## Current driver behavior
+## Remaining device validation
 
-[main device.py](https://github.com/4paradigm/phanthymotus-driver/blob/e020ad992e84555aa9fa77913ba07fb434c0c265/deep_robotics/lynx_m20/device.py#L66-L108) relays `/GPS` data without interpreting whether a usable satellite fix exists. Related implementations are in [#798](https://github.com/4paradigm/phanthymotus-driver/pull/798), [#740](https://github.com/4paradigm/phanthymotus-driver/pull/740).
-
-## Scope
-
-Validate the existing `gps` card with the vendor fix quality, satellite count and coordinate fields. Expose fresh, verified coordinates when available. Show fix status independently of coordinates and keep an unavailable source separate from a reported no-fix state.
+Verify fix-quality meanings and compare one known fix with the vendor display.
 
 ## Acceptance checks
 

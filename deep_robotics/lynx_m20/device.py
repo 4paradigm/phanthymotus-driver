@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import math
 import threading
 import time
 
@@ -100,6 +101,8 @@ class M20Nodes:
                 if string_type is None:
                     raise RuntimeError("JSON state streams require std_msgs/msg/String")
                 output = string_type()
+                if key == "gps":
+                    value = self._with_gps_readout(value)
                 output.data = json.dumps(value, ensure_ascii=False)
                 publisher.publish(output)
             else:
@@ -311,6 +314,45 @@ class M20Nodes:
             "gait": data.get("gait_state", {}).get("gait"),
             "vel_x": data.get("vel_x"), "vel_y": data.get("vel_y"), "vel_yaw": data.get("vel_yaw"),
         }
+
+    def _with_gps_readout(self, value):
+        result = dict(value) if isinstance(value, dict) else {}
+        data = result.get("data")
+        data = data if isinstance(data, dict) else {}
+        latitude = data.get("latitude")
+        longitude = data.get("longitude")
+        quality = data.get("fixquality")
+        count = data.get("numsatellites")
+        configured = self.config.get("gps_verified_fix_qualities")
+        verified_codes = (
+            {code for code in configured if type(code) is int and code > 0}
+            if isinstance(configured, list) else set()
+        )
+        valid_coordinates = (
+            type(latitude) in (int, float) and -90 <= latitude <= 90
+            and type(longitude) in (int, float) and -180 <= longitude <= 180
+        )
+        if type(quality) is not int or quality < 0:
+            state = "unknown"
+        elif quality == 0:
+            state = "no_fix"
+        elif quality not in verified_codes:
+            state = "unverified_fix"
+        else:
+            state = "fixed" if valid_coordinates else "invalid_coordinates"
+        result["gps_readout"] = {
+            "state": state,
+            "fix_quality_raw": quality if type(quality) is int else None,
+            "satellite_count": count if type(count) is int and count >= 0 else None,
+            "coordinates_deg": {"latitude": latitude, "longitude": longitude}
+            if state == "fixed" else None,
+        }
+        if data:
+            result["data"] = {
+                key: None if isinstance(field, float) and not math.isfinite(field) else field
+                for key, field in data.items()
+            }
+        return result
 
     def snapshot(self):
         with self.lock: values = dict(self.values)
