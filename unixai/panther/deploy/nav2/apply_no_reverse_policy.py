@@ -19,6 +19,8 @@ LATTICE_PLANNER = "GridBased_SmacPlannerLattice"
 STRAIGHT_LINE_PLANNER = "GridBased_StraightLinePlanner"
 DEFAULT_PLANNER_2D = "GridBased_SmacPlanner2D_Planner"
 POSITION_PLANNER_COST_MULTIPLIER = "4.0"
+PATH_ALIGN_COST_WEIGHT = "15.0"
+PATH_ALIGN_OFFSET = "15"
 
 ROTATION_SETTINGS = (
     ("primary_controller", f'"{MPPI_CONTROLLER}"'),
@@ -34,14 +36,14 @@ ROTATION_SETTINGS = (
 LATERAL_SETTINGS = (
     ("vy_max", "0.15"),
     ("vy_min", "-0.15"),
-    ("vy_std", "0.10"),
+    ("vy_std", "0.02"),
     ("ay_max", "0.3"),
     ("ay_min", "-0.3"),
 )
 
-ROBOT_RADIUS = "0.46"
+ROBOT_RADIUS = "0.395"
 INFLATION_RADIUS = "0.47"
-LOCAL_FOOTPRINT = "[ [0.325, 0.325], [0.325, -0.325], [-0.325, -0.325], [-0.325, 0.325] ]"
+LOCAL_FOOTPRINT = "[ [0.225, 0.325], [0.225, -0.325], [-0.225, -0.325], [-0.225, 0.325] ]"
 GLOBAL_FOOTPRINT = "[]"
 
 
@@ -434,6 +436,27 @@ def patch_params(text):
         else:
             follow[orientation_index] = _value_line(
                 "use_path_orientations", "true", 8)
+        for key, value in (
+                ("cost_weight", PATH_ALIGN_COST_WEIGHT),
+                ("offset_from_furthest", PATH_ALIGN_OFFSET)):
+            path_align_end = next(
+                (index for index in range(path_align_start + 1, len(follow))
+                 if follow[index].strip() and _indent(follow[index]) <= 6),
+                len(follow),
+            )
+            parameter_index = next(
+                (index for index in range(path_align_start + 1, path_align_end)
+                 if _indent(follow[index]) == 8
+                 and follow[index].strip().startswith(f"{key}:")),
+                None,
+            )
+            if parameter_index is None:
+                follow.insert(
+                    path_align_start + 1,
+                    _value_line(key, value, 8),
+                )
+            else:
+                follow[parameter_index] = _value_line(key, value, 8)
 
     return "".join(lines[:follow_start] + follow + lines[follow_end:])
 

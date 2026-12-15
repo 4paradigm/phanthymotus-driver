@@ -882,6 +882,70 @@ class StraightPlanTests(unittest.TestCase):
             finally:
                 plugin.store.close()
 
+    def test_existing_map_yaml_preserves_unknown_pixels(self):
+        with tempfile.TemporaryDirectory() as root:
+            target = Path(root) / "room"
+            target.mkdir()
+            yaml_path = target / "room.yaml"
+            yaml_path.write_text(
+                "image: room.pgm\nfree_thresh: 0.25\n",
+                encoding="utf-8",
+            )
+            (target / "room.pgm").write_bytes(b"P5\n1 1\n255\n\xcd")
+            plugin = MODULE.ControlledSpatialPlugin.__new__(
+                MODULE.ControlledSpatialPlugin)
+
+            plugin._ensure_map_server_artifacts(target, "room")
+
+            self.assertIn(
+                "free_thresh: 0.196",
+                yaml_path.read_text(encoding="utf-8"),
+            )
+            backup = Path(str(yaml_path) + ".before_unknown_fix")
+            self.assertIn(
+                "free_thresh: 0.25",
+                backup.read_text(encoding="utf-8"),
+            )
+            self.assertFalse(
+                MODULE.ControlledSpatialPlugin._normalize_map_free_threshold(
+                    yaml_path))
+
+    def test_load_map_restarts_when_yaml_threshold_is_corrected(self):
+        with tempfile.TemporaryDirectory() as root:
+            root_path = Path(root)
+            target = root_path / "room"
+            target.mkdir()
+            (target / "room.yaml").write_text(
+                "image: room.pgm\nfree_thresh: 0.25\n",
+                encoding="utf-8",
+            )
+            plugin = MODULE.ControlledSpatialPlugin({
+                "static_map_mode": True,
+                "static_map_name": "room",
+                "native_slam_pcd_dir": root,
+                "native_slam_db_path": str(root_path / "spatial.db"),
+            }, namespace="", executor=None)
+            plugin.node = object()
+            plugin.active_map = "room"
+            plugin.localization_verified = True
+            plugin.pose = {"x": 0.0, "y": 0.0, "yaw": 0.0}
+            plugin.pose_received = time.monotonic()
+            plugin._localization_mode = Mock(return_value={"state": "static"})
+            plugin._wait_until = lambda *_: True
+
+            def missing_pose():
+                raise RuntimeError("no pose")
+
+            plugin.current_pose = missing_pose
+            try:
+                result = plugin._dispatch(
+                    "load_map", {"map_name": "room"}, map_worker=True)
+                self.assertEqual(result["state"], "localizing")
+                plugin._localization_mode.assert_called_once_with(
+                    "static", "room")
+            finally:
+                plugin.store.close()
+
     def test_start_mapping_rejects_stale_scan_before_mode_switch(self):
         with tempfile.TemporaryDirectory() as root:
             root_path = Path(root)
@@ -3381,6 +3445,7 @@ class Nav2ObstacleGateTests(unittest.TestCase):
         })
         self.assertTrue(settings['enabled'])
         self.assertEqual(settings['max_attempts'], 5)
+        self.assertEqual(settings['collision_cost_threshold'], 254)
         self.assertAlmostEqual(settings['clearance_margin_m'], 0.0)
         self.assertAlmostEqual(settings['rotation_step_rad'], math.radians(5))
         with self.assertRaises(ValueError):
@@ -3488,6 +3553,16 @@ class Nav2ObstacleGateTests(unittest.TestCase):
             message, pose, 0.225, 0.325, 95))
         self.assertFalse(MODULE.rectangular_footprint_clear(
             message, pose, 0.275, 0.375, 95))
+
+    def test_inflation_cost_253_is_not_a_physical_collision(self):
+        message = self.nav2_costmap(obstacle=(60, 46, 253))
+        message.header = SimpleNamespace(frame_id='map', stamp=stamp())
+        pose = {'x': 3.0, 'y': 2.0, 'yaw': 0.0}
+        self.assertTrue(MODULE.rectangular_footprint_clear(
+            message, pose, 0.325, 0.325, 254))
+        message.data[46 * 120 + 60] = 254
+        self.assertFalse(MODULE.rectangular_footprint_clear(
+            message, pose, 0.325, 0.325, 254))
 
     def test_nav2_final_rotation_uses_expanded_local_footprint(self):
         plugin = MODULE.ControlledSpatialPlugin.__new__(
@@ -3635,6 +3710,13 @@ class Nav2ObstacleGateTests(unittest.TestCase):
         self.assertTrue(result['detected'])
         self.assertEqual(result['source'], 'scan')
         self.assertAlmostEqual(result['distance_m'], 0.501, places=2)
+        mapped_wall = MODULE.forward_obstacle_in_scan(
+            scan,
+            base_from_laser,
+            settings,
+            ignored_point=lambda _x, _y: True,
+        )
+        self.assertFalse(mapped_wall['detected'])
 
     def test_raw_costmap_callback_accepts_nav2_costmap(self):
         plugin = MODULE.ControlledSpatialPlugin.__new__(
@@ -4028,10 +4110,15 @@ class Nav2ObstacleGateTests(unittest.TestCase):
         plugin = MODULE.ControlledSpatialPlugin.__new__(
             MODULE.ControlledSpatialPlugin)
         plugin.lock = threading.RLock()
-        plugin.pose = {'x': 0.0, 'y': 0.0, 'yaw': 0.0}
+        plugin.pose = {'x': 0.0, 'y': 0.0, 'yaw': math.pi / 2}
         plugin.pose_received = time.monotonic()
         plugin.stop_generation = 0
-        plugin.straight_settings = {'pose_timeout_s': 0.5}
+        plugin.straight_settings = {
+            'pose_timeout_s': 0.5,
+            'yaw_tolerance_rad': math.radians(2),
+            'angular_speed_radps': 0.6,
+            'tracking_min_angular_speed_radps': 0.03,
+        }
         plugin.config = {
             'follow_path_controller_id': 'FollowPath',
             'follow_path_goal_checker_id': 'GoalChecker',
@@ -4147,8 +4234,9 @@ class Nav2ObstacleGateTests(unittest.TestCase):
         self.assertEqual(summary['attempts'], 2)
         plugin._clear_nav2_costmaps.assert_called_once()
         validation_args = validator.call_args.args
-        self.assertAlmostEqual(validation_args[4], 0.325)
+        self.assertAlmostEqual(validation_args[4], 0.225)
         self.assertAlmostEqual(validation_args[5], 0.325)
+        self.assertEqual(validation_args[6], 254)
 
     def test_nav2_path_planning_failure_waits_without_follow_goal(self):
         plugin = MODULE.ControlledSpatialPlugin.__new__(
@@ -4172,6 +4260,7 @@ class Nav2ObstacleGateTests(unittest.TestCase):
             'nav2_obstacle_gate': {'enabled': True},
         })
         plugin._lethal_start_cost = lambda: None
+        plugin._start_cost_above = lambda _: None
         plugin._compute_validated_nav2_path = Mock(
             side_effect=RuntimeError('No footprint-safe Nav2 path'))
         plugin.client = Mock()
@@ -4189,6 +4278,55 @@ class Nav2ObstacleGateTests(unittest.TestCase):
         self.assertTrue(nav['planning_retry'])
         self.assertEqual(nav['planning_failures'], 1)
         plugin.client.send_goal_async.assert_not_called()
+
+    def test_nav2_inscribed_start_failure_routes_to_unsafe_escape(self):
+        plugin = MODULE.ControlledSpatialPlugin.__new__(
+            MODULE.ControlledSpatialPlugin)
+        plugin.lock = threading.RLock()
+        plugin.pose = {'x': 0.0, 'y': 0.0, 'yaw': 0.0}
+        plugin.pose_received = time.monotonic()
+        plugin.stop_generation = 0
+        plugin.last_error = ''
+        plugin.straight_settings = {'pose_timeout_s': 0.5}
+        plugin.nav2_path_preflight_settings = (
+            MODULE.nav2_path_preflight_settings({
+                'nav2_path_preflight': {
+                    'enabled': True,
+                    'max_attempts': 2,
+                    'retry_hold_s': 0.0,
+                },
+            })
+        )
+        plugin.nav2_obstacle_settings = MODULE.nav2_obstacle_settings({
+            'nav2_obstacle_gate': {'enabled': True},
+        })
+        plugin._lethal_start_cost = lambda: None
+        plugin._start_cost_above = lambda threshold: 253
+        plugin._compute_validated_nav2_path = Mock(
+            side_effect=RuntimeError(
+                'Nav2 path planner terminal status 6'))
+
+        def begin_escape(nav):
+            nav['state'] = 'escaping'
+            return True
+
+        plugin._begin_nav2_lethal_escape_locked = Mock(
+            side_effect=begin_escape)
+        nav = {
+            'action_id': 'planning-escape',
+            'mode': 'nav2',
+            'state': 'planning',
+            'attempt': 0,
+            'planning_failures': 0,
+            'target': {'x': 2.0, 'y': 0.0, 'yaw': 0.0},
+        }
+        plugin.nav = nav
+
+        plugin._run_nav2_planning(nav, threading.Event())
+
+        self.assertEqual(nav['state'], 'escaping')
+        self.assertEqual(nav['planning_failures'], 1)
+        plugin._begin_nav2_lethal_escape_locked.assert_called_once_with(nav)
 
     def test_nav2_path_preflight_defers_start_blocked_to_lethal_escape(self):
         plugin = MODULE.ControlledSpatialPlugin.__new__(
@@ -4258,7 +4396,12 @@ class Nav2ObstacleGateTests(unittest.TestCase):
                 'escape_cost_threshold': 95,
             },
         })
-        self.assertEqual(plugin._lethal_start_cost(), 253)
+        plugin.nav2_path_preflight_settings = (
+            MODULE.nav2_path_preflight_settings({}))
+        self.assertIsNone(plugin._lethal_start_cost())
+        self.assertEqual(plugin._start_cost_above(253), 253)
+        message.data[60 * 120 + 67] = 254
+        self.assertEqual(plugin._lethal_start_cost(), 254)
 
 
 class EmergencyStopSafetyTests(unittest.TestCase):

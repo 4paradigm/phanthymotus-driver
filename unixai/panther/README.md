@@ -251,8 +251,11 @@ the required pose checks complete.
   path against a `0.65 × 0.65 m` square envelope. The position planner uses a
   conservative `0.46 m` circular approximation, while the path and rotation
   validation uses the square envelope. Unknown, lethal, or configured high-cost
-  cells reject that candidate before any velocity is
-  published. An unsafe candidate is replanned up to five times; the action
+  cells reject that candidate before any velocity is published. The planner
+  uses the inflated-cost threshold for clearance, while the final physical
+  square footprint uses `collision_cost_threshold: 254`, so cost 253
+  inflation is not misclassified as a solid wall. An unsafe candidate is
+  replanned up to five times; the action
   returns an error only after every candidate is unsafe. Path planning itself
   never uses the current heading, and the first significant path segment sets
   the yaw that RotationShim aligns to before forward travel. In Nav2 mode,

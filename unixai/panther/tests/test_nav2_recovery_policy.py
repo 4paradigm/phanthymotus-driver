@@ -103,6 +103,8 @@ class Nav2RecoveryPolicyTest(unittest.TestCase):
         self.assertIn("threshold_to_consider: 0.5", patched)
         self.assertIn("use_path_orientations: true", patched)
         self.assertNotIn("use_path_orientations: false", patched)
+        self.assertIn("cost_weight: 15.0", patched)
+        self.assertIn("offset_from_furthest: 15", patched)
         self.assertIn("vx_min: -0.20", patched)
         self.assertIn(
             'planner_plugins: ["GridBased_SmacPlanner2D_Planner"]',
@@ -119,7 +121,8 @@ class Nav2RecoveryPolicyTest(unittest.TestCase):
         self.assertNotIn("track_unknown_space: false", patched)
         self.assertNotIn("vx_min: 0.0", patched)
         self.assertNotIn("vx_min: -0.4", patched)
-        for line in ("vy_max: 0.15", "vy_min: -0.15", "ay_max: 0.3", "ay_min: -0.3"):
+        for line in ("vy_max: 0.15", "vy_min: -0.15", "vy_std: 0.02",
+                     "ay_max: 0.3", "ay_min: -0.3"):
             self.assertIn(line, patched)
         self.assertEqual(patched.count("inflation_radius: 0.47"), 2)
         self.assertNotIn("inflation_radius: 0.18", patched)
@@ -127,10 +130,10 @@ class Nav2RecoveryPolicyTest(unittest.TestCase):
         self.assertNotIn("inflation_radius: 0.25", patched)
         self.assertNotIn("inflation_radius: 0.55", patched)
         self.assertNotIn("inflation_radius: 0.60", patched)
-        self.assertEqual(patched.count("robot_radius: 0.46"), 2)
+        self.assertEqual(patched.count("robot_radius: 0.395"), 2)
         self.assertNotIn("robot_radius: 0.40", patched)
         self.assertNotIn("robot_radius: 0.25", patched)
-        self.assertEqual(patched.count('footprint: "[ [0.325, 0.325]'), 1)
+        self.assertEqual(patched.count('footprint: "[ [0.225, 0.325]'), 1)
         self.assertIn('footprint: "[]"', patched)
         self.assertEqual(patched.count("footprint_padding: 0.0"), 2)
         self.assertIn("consider_footprint: true", patched)

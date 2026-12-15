@@ -203,8 +203,11 @@ plugins:
     nav2_obstacle_gate:
       enabled: true
       front_edge_m: 0.325
-      lookahead_m: 1.50
+      lookahead_m: 1.00
       half_width_m: 0.325
+      # Physical collision envelope: 0.45 m long x 0.65 m wide.
+      footprint_half_length_m: 0.225
+      footprint_half_width_m: 0.325
       hold_s: 5.0
       clear_reset_s: 2.0
       cost_threshold: 90
@@ -213,9 +216,12 @@ plugins:
       escape_scan_step_deg: 15.0
       escape_shift_m: 0.15
       escape_step_m: 0.30
-      escape_speed_mps: 0.05
+      escape_speed_mps: 0.15
       escape_angular_radps: 0.20
       escape_max_s: 5.0
+      # Recheck the full rotation sweep while shifting toward the clearer side.
+      rotation_escape_shift_m: 0.60
+      rotation_escape_attempt_limit: 2
     nav2_path_preflight:
       enabled: true
       planner_id: "GridBased_SmacPlanner2D_Planner"
@@ -223,6 +229,7 @@ plugins:
       retry_hold_s: 1.0
       request_timeout_s: 5.0
       cost_threshold: 95
+      collision_cost_threshold: 254
       clearance_margin_m: 0.0
       sample_step_m: 0.05
       rotation_step_deg: 5.0

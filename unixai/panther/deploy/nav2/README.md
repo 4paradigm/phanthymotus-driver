@@ -30,12 +30,12 @@ global path does not require it. The default recovery tree may also contain a
 - MPPI `CostCritic.consider_footprint` is set to `true`, so trajectories are
   checked with the configured full footprint rather than only a center-point
   approximation.
-- Global and local costmap `robot_radius` values are set to `0.46 m`.
+- Global and local costmap `robot_radius` values are set to `0.395 m`.
 - Local and global costmap `inflation_radius` values are set to `0.47 m` so
   the planner receives a conservative centerline corridor.
 - The global planning costmap uses an empty footprint, so it uses the
-  `0.46 m` circular radius.
-- The local control costmap keeps the 0.65 m by 0.65 m square footprint.
+  `0.395 m` circular radius.
+- The local control costmap keeps the 0.45 m by 0.65 m rectangular footprint.
 - `SmacPlanner2D.allow_unknown` is set to `false`.
 - Local and global costmaps use `track_unknown_space: true`, preserving unknown
   cells as non-free space.
@@ -54,16 +54,18 @@ global path does not require it. The default recovery tree may also contain a
 
 ## Rotation footprint
 
-The patch sets a `0.46 m` robot radius and `0.47 m` inflation radius. The
+The patch sets a `0.395 m` robot radius and `0.47 m` inflation radius. The
 global planning costmap uses an empty footprint, so SmacPlanner2D plans with
 the circular radius. The local control costmap keeps the arms-stowed
-`0.65 m by 0.65 m` square footprint, so MPPI checks the actual body shape at
+`0.45 m by 0.65 m` rectangular footprint, so MPPI checks the actual body shape at
 runtime.
 
 The controlled-spatial driver validates every planned path and rotation sweep
-against the same `0.65 m by 0.65 m` square envelope. The `0.46 m` planner
-radius is the square's half-diagonal, so SmacPlanner2D treats the square
-conservatively for every possible yaw.
+against the same `0.45 m by 0.65 m` rectangular envelope. The `0.395 m` planner
+radius is the rectangle's half-diagonal, so SmacPlanner2D treats the body
+conservatively for every possible yaw. Physical footprint rejection uses
+`collision_cost_threshold: 254`; inflated cost 253 is not treated as a solid
+wall.
 
 Review a deployment with a dry run first:
 
