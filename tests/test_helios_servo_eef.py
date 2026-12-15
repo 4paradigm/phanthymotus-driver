@@ -101,7 +101,10 @@ def test_position_profile_entry_clears_only_an_idle_servol_and_restores_profile(
         selected = session.messages[PLAN][1]["right_arm"]
         system.update(profile=profile, activity=0)
         selected.update(plan_mode=initial_mode, waypoint_total=0)
+        session.owned = True
+        session.lease_renewed_at = time.monotonic()
         calls = []
+        pending_modes = []
 
         async def rpc(method, params):
             assert params["part"] == 2
@@ -114,14 +117,22 @@ def test_position_profile_entry_clears_only_an_idle_servol_and_restores_profile(
                 calls.append(("halt",))
 
         async def native(action, args):
+            assert not pending_modes
             calls.append((action,))
-            selected["plan_mode"] = {"servo_l_idle": 0, "servo_l_mode": 5}[action]
+            destination = {"servo_l_idle": 0, "servo_l_mode": 5}[action]
+            # The first sample after each SDK acknowledgement still reports the old mode.
+            pending_modes[:] = [selected["plan_mode"], destination, destination]
+
+        async def sample(**kwargs):
+            if pending_modes:
+                selected["plan_mode"] = pending_modes.pop(0)
+            return SimpleNamespace(state="idle", velocities_deg_s=[0] * 7)
 
         session.rpc = rpc
         session.exchange_native = native
         session.ready_feedback = AsyncMock()
         session.renew_lease = AsyncMock()
-        session.sample = AsyncMock(return_value=SimpleNamespace(state="idle", velocities_deg_s=[0] * 7))
+        session.sample = sample
 
         await session.enter()
         assert calls == entry_calls
@@ -130,6 +141,33 @@ def test_position_profile_entry_clears_only_an_idle_servol_and_restores_profile(
         assert calls == entry_calls + [("halt",), ("profile", profile), ("servo_l_idle",)]
         assert system["profile"] == profile
         assert selected["plan_mode"] == 0
+
+    asyncio.run(run())
+
+
+def test_mode_confirmation_timeout_reports_planner_without_rearming(monkeypatch, headless_plan):
+    monkeypatch.setattr("rokae.helios.servo_eef.MODE_CONFIRM_TIMEOUT_S", 0.025)
+
+    async def run():
+        session = ServoSession("right")
+        session.owned = True
+        session.lease_renewed_at = time.monotonic()
+        session.messages = headless_plan.messages
+        session.head_feedback = headless_plan.head_feedback
+        session.messages[SYSTEM][1].update(profile=3, activity=0)
+        session.messages[PLAN][1]["right_arm"].update(plan_mode=5, waypoint_total=0)
+        session.ready_feedback = AsyncMock()
+        session.renew_lease = AsyncMock()
+        session.exchange_native = AsyncMock()
+
+        async def sample(**kwargs):
+            await asyncio.sleep(0.005)
+
+        session.sample = sample
+        with pytest.raises(TimeoutError, match="last plan_mode=5, profile=3"):
+            await session.enter()
+        session.exchange_native.assert_awaited_once_with("servo_l_idle", ())
+        assert session.restore_profile is None
 
     asyncio.run(run())
 
