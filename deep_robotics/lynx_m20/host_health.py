@@ -139,16 +139,11 @@ def display_sample(sample):
 class HostHealthCard(QueryCard):
     PREFIX = "host_health"
 
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        publish = self._publish
-        self._publish = lambda sample: publish(display_sample(sample))
-
-
 def build(nodes,namespace,cfg):
     metrics = HostMetrics()
     stream_metrics = HostMetrics()
     return HostHealthCard("host_health", "Driver-visible CPU, memory, disk, thermal and fan PWM metrics; remote hosts unknown",
                           cfg, metrics.snapshot, namespace=namespace, nodes=nodes,
                           stream_query=stream_metrics.snapshot,
-                          reset_stream=lambda: setattr(stream_metrics, "previous", None))
+                          reset_stream=lambda: setattr(stream_metrics, "previous", None),
+                          stream_format=display_sample)

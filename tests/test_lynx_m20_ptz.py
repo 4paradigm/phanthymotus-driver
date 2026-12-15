@@ -9,16 +9,98 @@ CAP=b'<PTZAbsoluteEx><azimuth min="0" max="360"/><elevation min="-20" max="90"/>
 POS=b"<PTZAbsoluteEx><azimuth>10</azimuth><elevation>5</elevation><absoluteZoom>2</absoluteZoom></PTZAbsoluteEx>"
 def cfg():
     return {"enabled":True,"allow_control":True,"exclusive_control_verified":True,"momentary_verified":True,
+            "installation_clearance_verified":True,
             "absolute_stop_verified":True,"channel_id":1,"speed_limit":10,"absolute_limits":{"azimuth":[0,30],"elevation":[0,20],"absoluteZoom":[1,5]}}
 
 class CardTest(unittest.TestCase):
+    def test_idle_lifecycle_does_not_write_even_when_authorized(self):
+        client=Mock()
+        card=PTZControl(cfg(),client)
+        self.assertEqual("ready",card.dispatch("start",{})["state"])
+        self.assertEqual("ready",card.dispatch("info",{})["state"])
+        self.assertEqual("idle",card.dispatch("stop",{})["state"])
+        client.request.assert_not_called()
+
+    def test_installation_and_timeout_guards_precede_device_io(self):
+        for changes in ({"installation_clearance_verified":False},{"request_timeout_s":True},
+                        {"request_timeout_s":5},{"speed_limit":True}):
+            client=Mock()
+            card=PTZControl({**cfg(),**changes},client)
+            self.assertEqual("error",card.dispatch("move",{"pan":1,"confirm":True})["state"])
+            client.request.assert_not_called()
+        for args in ({"pan":True,"confirm":True},{"zoom":1,"pan":2,"confirm":True}):
+            client=Mock()
+            card=PTZControl(cfg(),client)
+            action="zoom" if "zoom" in args else "move"
+            self.assertEqual("error",card.dispatch(action,args)["state"])
+            client.request.assert_not_called()
+
+    def test_busy_command_is_rejected_and_stop_interrupts_owner(self):
+        entered=threading.Event()
+        client=Mock()
+        def request(path,**kwargs):
+            if path.endswith("/momentary"):
+                entered.set()
+            return OK
+        client.request.side_effect=request
+        card=PTZControl(cfg(),client)
+        worker=threading.Thread(target=lambda:card.dispatch("move",{"pan":1,"duration_ms":1000,"confirm":True}))
+        worker.start()
+        self.assertTrue(entered.wait(1))
+        self.assertEqual("error",card.dispatch("zoom",{"zoom":1,"confirm":True})["state"])
+        card.stop()
+        worker.join(1)
+        self.assertFalse(worker.is_alive())
+        writes=[c for c in client.request.call_args_list if c.args[0].endswith("/momentary")]
+        self.assertEqual(1,len(writes))
+
+    def test_write_timeout_still_attempts_zero_and_stop_failure_latches(self):
+        client=Mock()
+        client.request.side_effect=[TimeoutError(),OSError()]
+        card=PTZControl(cfg(),client)
+        result=card.dispatch("move",{"pan":1,"confirm":True})
+        self.assertEqual("error",result["state"])
+        self.assertTrue(card.stop_unconfirmed)
+        self.assertTrue(client.request.call_args_list[-1].args[0].endswith("/continuous"))
+        self.assertTrue(all(c.kwargs["timeout"]==.5 for c in client.request.call_args_list))
+        client.request.side_effect=None
+        client.request.return_value=OK
+        self.assertEqual("idle",card.dispatch("stopmotion",{})["state"])
+        self.assertFalse(card.stop_unconfirmed)
+
+    def test_absolute_invalid_limit_and_duplicate_device_fields_fail_closed(self):
+        for limits in ({"azimuth":[10,10]},{"azimuth":[30,0]},{"azimuth":[False,30]}):
+            client=Mock()
+            card=PTZControl({**cfg(),"absolute_limits":limits},client)
+            self.assertEqual("error",card.dispatch("move_to",{"pan":10,"tilt":5,"zoom":2,"confirm":True})["state"])
+            client.request.assert_not_called()
+        client=Mock()
+        client.request.return_value=CAP.replace(b"</PTZAbsoluteEx>",b'<azimuth min="0" max="360"/></PTZAbsoluteEx>')
+        card=PTZControl(cfg(),client)
+        self.assertEqual("error",card.dispatch("move_to",{"pan":10,"tilt":5,"zoom":2,"confirm":True})["state"])
+        self.assertTrue(all(c.kwargs.get("method","GET")=="GET" for c in client.request.call_args_list))
+
+    def test_absolute_deadline_expiry_does_not_claim_target(self):
+        client=Mock()
+        client.request.side_effect=[CAP,OK,OK]
+        card=PTZControl(cfg(),client)
+        with patch("ptz.time.monotonic",side_effect=[0,0,3]):
+            result=card.dispatch("move_to",{"pan":10,"tilt":5,"zoom":2,"confirm":True})
+        self.assertEqual("error",result["state"])
+        self.assertFalse(result["feedback_confirmed"])
+        self.assertTrue(result["stop_acknowledged"])
+
     def test_enabled_control_registers_independent_feedback(self):
         import device
         from types import SimpleNamespace
         from common.vendor_runtime import DriverBundle
         nodes=SimpleNamespace(is_pro=True,streams={},rtsp_streams={},motion_event_topic="/test/events")
-        config={"model_variant":"pro","host_health":{"enabled":False},"network_status":{"enabled":False},"ptz":cfg()}
-        with patch.dict("os.environ",{},clear=True),patch.object(device,"M20Nodes",return_value=nodes):
+        config={"model_variant":"pro","battery":{"enabled":False},"host_health":{"enabled":False},
+                "ptz_state":{"enabled":True,"channel_id":1},"ptz":cfg()}
+        nodes.core=Mock()
+        nodes.core_bridge=Mock()
+        with patch.dict("os.environ",{},clear=True),patch.object(device,"M20Nodes",return_value=nodes), \
+             patch("optional_query.json_publisher",return_value=Mock()):
             bundle=DriverBundle(device.build_plugins(config,"test",None))
         names={tool["name"] for tool in bundle.get_all_tools()}
         self.assertTrue({"ptz","ptz_state"}<=names)
@@ -45,7 +127,8 @@ class CardTest(unittest.TestCase):
         self.assertTrue(zero.is_set())
         self.assertLess(time.monotonic()-begun,.5)
         self.assertTrue(stopped["stop_acknowledged"])
-        self.assertEqual("accepted",result[0]["state"])
+        self.assertEqual("error",result[0]["state"])
+        self.assertTrue(result[0]["interrupted"])
     def test_stopmotion_interrupts_absolute_feedback_poll(self):
         entered=threading.Event()
         client=Mock()
@@ -72,6 +155,9 @@ class CardTest(unittest.TestCase):
         self.assertTrue(stopped["stop_acknowledged"])
         self.assertEqual("error",result[0]["state"])
     def test_actuator_registration(self):
+        copies={name for line in (DRIVER/"Dockerfile").read_text(encoding="utf-8").splitlines()
+                if line.startswith("COPY ") for name in line.split()[1:-1]}
+        self.assertTrue({"ptz.py","ptz_state.py"}<=copies)
         self.assertEqual("actuator",build(None,"test",{}).get_tool()["type"])
         self.assertNotIn("name: ptz,", (DRIVER/"driver.yaml").read_text(encoding="utf-8"))
     def test_default_and_invalid_no_writes(self):

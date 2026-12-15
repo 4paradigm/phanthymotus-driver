@@ -39,13 +39,19 @@ def finite(value):
 
 class PTZControl:
     def __init__(self,cfg,client=None):
-        self.cfg,self.client=cfg,client or Client(cfg)
+        self.cfg,self.client=dict(cfg),client or Client(cfg)
         self.lock=threading.RLock()
+        self.state_lock=threading.Lock()
         self.stop_unconfirmed=False
         self.stop_event=threading.Event()
+        self.stopping=False
+        self.active=False
 
     def get_tool(self):
         schema=action_schema({
+            "info":([],"Report authorization without device I/O"),
+            "start":([],"Prepare lifecycle without moving"),
+            "stop":([],"Stop this Card's active command"),
             "move":(["pan","tilt","zoom","duration_ms","confirm"],"Bounded relative PTZ speed pulse"),
             "zoom":(["zoom","duration_ms","confirm"],"Bounded zoom pulse"),
             "move_to":(["pan","tilt","zoom","confirm"],"AbsoluteEx target in verified native units"),
@@ -60,13 +66,25 @@ class PTZControl:
     def start(self):pass
 
     def _allowed(self):
-        return all(self.cfg.get(k) is True for k in ("enabled","allow_control","exclusive_control_verified"))
+        return all(self.cfg.get(k) is True for k in
+                   ("enabled","allow_control","exclusive_control_verified","installation_clearance_verified"))
+
+    def _timeout(self):
+        value=self.cfg.get("request_timeout_s",.5)
+        if type(value) not in (int,float) or not math.isfinite(value) or not .1<=value<=1:
+            raise ValueError("request timeout must be in [0.1,1] seconds")
+        return value
+
+    def _get(self,suffix,timeout=None):
+        return self.client.request(self._base()+suffix,max_bytes=65536,
+                                   timeout=self._timeout() if timeout is None else min(self._timeout(),timeout))
 
     def _base(self):
         return f"/ISAPI/PTZCtrl/channels/{positive_id(self.cfg.get('channel_id'))}"
 
     def _put(self,suffix,body):
-        response_ok(self.client.request(self._base()+suffix,method="PUT",data=body))
+        response_ok(self.client.request(self._base()+suffix,method="PUT",data=body,
+                                       max_bytes=65536,timeout=self._timeout()))
 
     def _zero(self):
         try:
@@ -77,16 +95,25 @@ class PTZControl:
             self.stop_unconfirmed=True
             return False
 
-    def stop(self):
+    def stop(self,explicit=False):
         # Signal before acquiring the command lock: an active bounded pulse
         # wakes, sends its zero command in finally, then this call confirms it.
-        self.stop_event.set()
-        with self.lock:
-            if not self._allowed():
-                return {"state":"idle","physical_confirmed":False}
-            ok=self._zero()
-            return {"state":"idle" if ok else "error","stop_acknowledged":ok,
+        with self.state_lock:
+            self.stopping=True
+            self.stop_event.set()
+            needs_stop=self.active or self.stop_unconfirmed or (explicit and self._allowed())
+        if not self.lock.acquire(timeout=3):
+            self.stop_unconfirmed=True
+            return {"state":"error","stop_acknowledged":False,"physical_confirmed":False,
+                    "error":"command still stopping"}
+        try:
+            ok=self._zero() if needs_stop else True
+            return {"state":"idle" if ok else "error","stop_acknowledged":ok if needs_stop else None,
                     "physical_confirmed":False}
+        finally:
+            self.lock.release()
+            with self.state_lock:
+                self.stopping=False
 
     def _relative(self,action,args):
         if self.cfg.get("momentary_verified") is not True:
@@ -95,6 +122,8 @@ class PTZControl:
         if type(limit) is not int or not 1<=limit<=20:
             raise ValueError("invalid verified speed limit")
         values={}
+        if action=="zoom" and any(args.get(k,0)!=0 for k in ("pan","tilt")):
+            raise ValueError("zoom action cannot pan or tilt")
         for key in AXES:
             v=0 if action=="zoom" and key!="zoom" else args.get(key,0)
             if type(v) is not int or abs(v)>limit:
@@ -104,13 +133,19 @@ class PTZControl:
         if type(duration) is not int or not 100<=duration<=1000 or not any(values.values()):
             raise ValueError("invalid bounded pulse")
         accepted=False
+        interrupted=False
         try:
+            if self.stop_event.is_set():
+                raise ValueError("command cancelled")
+            self.active=True
             self._put("/momentary",xml("PTZData",values,duration))
             accepted=True
-            self.stop_event.wait(duration/1000)
+            interrupted=self.stop_event.wait(duration/1000)
         finally:
             stopped=self._zero()
-        return {"state":"accepted" if accepted and stopped else "error","stop_acknowledged":stopped,
+            self.active=False
+        return {"state":"accepted" if accepted and stopped and not interrupted else "error","stop_acknowledged":stopped,
+                "interrupted":interrupted,
                 "physical_confirmed":False,"feedback_confirmed":False}
 
     def _absolute(self,args):
@@ -120,10 +155,16 @@ class PTZControl:
         limits=self.cfg.get("absolute_limits",{})
         for k,v in target.items():
             low,high=limits[k]
-            if not finite(low)<=v<=finite(high):
+            if not finite(low)<finite(high) or not low<=v<=high:
                 raise ValueError("outside installation limits")
-        cap=parse_xml(self.client.request(self._base()+"/absoluteEx/capabilities"),"PTZAbsoluteEx")
-        fields={local_name(n.tag):n for n in cap}
+        deadline=time.monotonic()+2
+        cap=parse_xml(self._get("/absoluteEx/capabilities"),"PTZAbsoluteEx")
+        fields={}
+        for node in cap:
+            key=local_name(node.tag)
+            if key in fields:
+                raise ValueError("duplicate capability")
+            fields[key]=node
         for k,v in target.items():
             n=fields[k]
             if not finite(float(n.attrib["min"]))<=v<=finite(float(n.attrib["max"])):
@@ -131,39 +172,55 @@ class PTZControl:
         observed=False
         accepted=False
         try:
+            if self.stop_event.is_set() or time.monotonic()>=deadline:
+                raise ValueError("command cancelled or timed out")
+            self.active=True
             self._put("/absoluteEx",xml("PTZAbsoluteEx",target))
             accepted=True
-            deadline=time.monotonic()+2
             while time.monotonic()<deadline and not self.stop_event.is_set():
-                pos=parse_xml(self.client.request(self._base()+"/absoluteEx"),"PTZAbsoluteEx")
-                fields={local_name(n.tag):n.text for n in pos}
+                pos=parse_xml(self._get("/absoluteEx",max(.001,deadline-time.monotonic())),"PTZAbsoluteEx")
+                fields={}
+                for node in pos:
+                    key=local_name(node.tag)
+                    if key in fields:
+                        raise ValueError("duplicate position")
+                    fields[key]=node.text
                 if all(abs(finite(float(fields[k]))-v)<=0.1 for k,v in target.items()):
-                    observed=True
+                    observed=time.monotonic()<=deadline and not self.stop_event.is_set()
                     break
                 self.stop_event.wait(0.1)
         finally:
             stopped=self._zero()
+            self.active=False
         return {"state":"accepted" if accepted and observed and stopped else "error",
                 "feedback_confirmed":observed,"stop_acknowledged":stopped,"physical_confirmed":False,
                 "confirmation_scope":"reported native target only"}
 
     def dispatch(self,action,args):
         if action in ("info","start"):
-            return {"state":"ready" if self._allowed() and not self.stop_unconfirmed else "error",
+            return {"state":"ready" if not self.stop_unconfirmed else "error",
                     "allow_control":self._allowed(),"stop_unconfirmed":self.stop_unconfirmed}
         if action in ("stop","stopmotion"):
-            return self.stop()
+            return self.stop(explicit=action=="stopmotion")
         if action not in ("move","zoom","move_to"):
             return None
-        with self.lock:
-            if not self._allowed() or self.stop_unconfirmed or args.get("confirm") is not True:
+        if not self.lock.acquire(blocking=False):
+            return {"state":"error","error":"another PTZ command is active"}
+        try:
+            with self.state_lock:
+                if self.stopping or not self._allowed() or self.stop_unconfirmed or args.get("confirm") is not True:
+                    return {"state":"error","error":"control not authorized or stop unconfirmed"}
+                self.stop_event.clear()
+            if any(key not in (*AXES,"confirm","duration_ms","_tool_name") for key in args):
                 return {"state":"error","error":"control not authorized or stop unconfirmed"}
             try:
-                self.stop_event.clear()
+                self._timeout()
                 return self._absolute(args) if action=="move_to" else self._relative(action,args)
-            except (OSError,ValueError,TypeError,KeyError,RuntimeError):
+            except (OSError,ValueError,TypeError,KeyError,RuntimeError,OverflowError):
                 return {"state":"error","error":"invalid request or device failure",
                         "stop_unconfirmed":self.stop_unconfirmed,"physical_confirmed":False}
+        finally:
+            self.lock.release()
 
 
 def build(nodes,namespace,cfg):

@@ -31,6 +31,9 @@ deep-robotics-lynx-m20:
     # The main process selects the separate robot-interface profile before ROS init.
     - FASTRTPS_DEFAULT_PROFILES_FILE=/opt/phanthy-motus/dds-local.xml
     - M20_CORE_FASTDDS_PROFILE=/opt/phanthy-motus/dds-local.xml
+    - RMW_IMPLEMENTATION=rmw_fastrtps_cpp
+    - ROS_LOCALHOST_ONLY=0
+    - RCUTILS_COLORIZED_OUTPUT=0
     - PYTHONUNBUFFERED=1
     - CONFIG_PATH=${M20_HIKVISION_CONFIG_PATH:-/work/deep_robotics/lynx_m20/config.yaml}
   logging:
@@ -39,3 +42,4 @@ deep-robotics-lynx-m20:
       max-size: "10m"
       max-file: "3"
   restart: always
+  stop_grace_period: 30s
