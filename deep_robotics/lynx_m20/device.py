@@ -106,6 +106,8 @@ class M20Nodes:
                 publisher.publish(msg)
             with self.lock:
                 self.values[key] = value
+                if key == "charge_status":
+                    self.values["charge_status_received_at"] = time.monotonic()
             if key == "motion_info":
                 data = value.get("data", {}) if isinstance(value, dict) else {}
                 motion_state = data.get("motion_state", {}).get("state")
@@ -327,6 +329,20 @@ class M20Nodes:
         self.native.close(); self.robot.destroy_node(); self.core.destroy_node()
 
 
+def _charge_observation(value, stamp):
+    if stamp is None:
+        return {"state": "unavailable"}
+    age = max(0.0, time.monotonic() - stamp)
+    result = {"state": "stale" if age > 3 else "invalid", "sample_age_s": age}
+    if result["state"] == "stale" or not isinstance(value, dict):
+        return result
+    raw, code = value.get("state"), value.get("error_code")
+    if type(raw) is int and type(code) is int and code >= 0:
+        result.update(state="observed", vendor_state_raw=raw, vendor_error_code=code,
+                      fault_reported=code != 0)
+    return result
+
+
 class M20StatePlugin:
     def __init__(self, nodes): self.nodes = nodes
     def get_tools(self):
@@ -348,10 +364,13 @@ class M20StatePlugin:
         if action == "info":
             if name in self.nodes.streams:
                 stream = self.nodes.streams[name]
-                return {
-                    "state": "ready",
-                    "topic_out": [{"topic": stream["topic"], "format": stream["format"]}],
-                }
+                result = {"state": "ready", "topic_out": [{"topic": stream["topic"], "format": stream["format"]}]}
+                if name == "charge_status":
+                    with self.nodes.lock:
+                        current = self.nodes.values.get("charge_status")
+                        stamp = self.nodes.values.get("charge_status_received_at")
+                    result["charge_observation"] = _charge_observation(current, stamp)
+                return result
             if name in self.nodes.rtsp_streams:
                 stream = self.nodes.rtsp_streams[name]
                 return {
