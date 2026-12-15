@@ -7,12 +7,12 @@
 | `joints` | sensor | 关节骨架和逐轴状态，默认 10 Hz |
 | `battery` | sensor | 两块电池状态，默认 1 Hz |
 | `camera_rgb` | sensor，支持多实例 | 选择一路彩色相机，标准 JPEG / FPS 视图，默认 15 fps |
+| `vision_capture` | actuator，支持多实例 | 每张卡选一台相机，拍照保存 JPG，录像保存 MP4，返回文件与附件路径 |
 | `camera_depth` | sensor，支持多实例 | 每个实例选择头部或胸部，发布原生毫米深度，见 [深度部署与接口](DEPTH_INTERFACE.md) |
 | `loco_state` | sensor | 原厂里程计位置和朝向、机体系速度，默认 10 Hz |
 | `imu` | sensor | 头部和胸部相机的加速度、角速度及估算四元数，各自以约 10 Hz 发布 JSON |
 | `model` | resource | 运行时读取本机 iNex 的 URDF，骨架渲染器自动调用 |
 | `loco_relative_move` | actuator | 按起始机体系前进 / 左移后转向，闭环到位后通过 ACP 完成 |
-| `vision_capture` | actuator，支持多实例 | 每张卡选一台相机，拍照保存 JPG，录像保存 MP4，返回文件与附件路径 |
 | `mic` | sensor | AIUI 麦克风阵列选定声道，`audio/pcm-16k`，接 Perception ASR |
 | `speaker` | actuator | 播放 `audio/pcm-16k`（如 Perception TTS），见 [AUDIO_INTERFACE.md](AUDIO_INTERFACE.md) |
 | `arm_control` | actuator | 单臂七轴关节运动与双臂复位，默认启用 iNex 后端 |

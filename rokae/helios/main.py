@@ -17,6 +17,7 @@ from .device import HeliosJoints
 from .battery import HeliosBattery
 from .camera import HeliosCamera
 from .camera_capture import CameraSources
+from .vision_capture import VisionCapture
 from .depth import create_depth_card
 from .imu import HeliosImu
 from .odometry import HeliosOdometry, chassis_feedback
@@ -24,7 +25,6 @@ from .joint_move import HeliosJointMove, TOOL_NAME
 from .joint_controller import InexJointController
 from .relative_move import HeliosRelativeMove
 from .audio import HeliosMic, HeliosSpeaker
-from .vision_capture import VisionCapture
 
 
 def main():
