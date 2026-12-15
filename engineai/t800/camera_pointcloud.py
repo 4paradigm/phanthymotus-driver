@@ -32,6 +32,7 @@ class CameraPointCloudPlugin:
         ros2.executor_core.add_node(self._pub_node)
         self._lock = threading.Lock()
         self._running = False
+        self._generation = 0
         self._frames = 0
         self._updated = None
         self._color_cloud_pub = None
@@ -66,7 +67,9 @@ class CameraPointCloudPlugin:
                 self._subscription = self._sub_node.create_subscription(
                     PointCloud2, self._source_topic, self._on_cloud, qos
                 )
-            self._running = True
+            if not self._running:
+                self._generation += 1
+                self._running = True
 
     def stop(self) -> None:
         with self._lock:
@@ -102,8 +105,10 @@ class CameraPointCloudPlugin:
             }
 
     def _on_cloud(self, msg) -> None:
-        if not self._running:
-            return
+        with self._lock:
+            if not self._running:
+                return
+            generation = self._generation
 
         width, height, step = msg.width, msg.height, msg.point_step
         if not width or not height or not step or msg.row_step < width * step:
@@ -150,7 +155,8 @@ class CameraPointCloudPlugin:
         header = struct.pack("<II", preview.strides[0], sampled.size)
         out.data = array("B", header + preview.tobytes())
         with self._lock:
-            if self._running:
+            # A stop/start during conversion invalidates both outputs.
+            if self._running and generation == self._generation:
                 self._native_color_cloud_pub.publish(msg)
                 self._color_cloud_pub.publish(out)
                 self._frames += 1

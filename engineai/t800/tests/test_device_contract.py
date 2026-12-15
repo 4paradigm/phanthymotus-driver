@@ -3126,6 +3126,46 @@ class DevicePluginContractTests(unittest.TestCase):
         self.assertEqual(1, len(plugin._sub_node.subscriptions))
         self.assertEqual(2, len(plugin._pub_node.publishers))
 
+    def test_camera_pointcloud_discards_inflight_frame_after_restart(self):
+        import camera_pointcloud as camera
+
+        plugin = camera.CameraPointCloudPlugin(CONFIG, "robot", self.ros)
+        plugin.start()
+        msg = types.SimpleNamespace(
+            width=1, height=1, point_step=16, row_step=16, is_bigendian=False,
+            fields=[
+                types.SimpleNamespace(name=name, offset=i * 4, datatype=7)
+                for i, name in enumerate(("x", "y", "z", "rgb"))
+            ],
+            data=struct.pack("<fffI", 1.0, 2.0, 3.0, 0x00AE27F1),
+        )
+        make_preview = camera.UInt8MultiArray
+
+        # Force the lifecycle change during conversion, before either publish.
+        def restart_during_conversion():
+            plugin.stop()
+            self.assertEqual("waiting", plugin.dispatch("start", {})["state"])
+            return make_preview()
+
+        with mock.patch.object(camera, "UInt8MultiArray", side_effect=restart_during_conversion) as build:
+            plugin._on_cloud(msg)
+            build.assert_called_once()
+
+        self.assertEqual([], plugin._native_color_cloud_pub.messages)
+        self.assertEqual([], plugin._color_cloud_pub.messages)
+        status = plugin.dispatch("status", {})
+        self.assertEqual("waiting", status["state"])
+        self.assertIsNone(status["age_sec"])
+        self.assertEqual(0, status["frames"])
+
+        fresh = types.SimpleNamespace(**vars(msg))
+        plugin._on_cloud(fresh)
+        self.assertIs(fresh, plugin._native_color_cloud_pub.messages[0])
+        self.assertEqual(1, len(plugin._color_cloud_pub.messages))
+        status = plugin.dispatch("status", {})
+        self.assertEqual("running", status["state"])
+        self.assertEqual(1, status["frames"])
+
     def test_vision_defaults_to_slam_source(self):
         plugin = self.device.VisionPlugin(CONFIG, "robot", self.ros)
         self.assertEqual("slam", plugin._source)
