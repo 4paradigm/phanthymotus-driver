@@ -316,7 +316,12 @@ class FrankaServoPlugin:
         with self._lock:
             self._hold_reason = "watchdog"
         self._announce_transition("held", "watchdog")
-        self._slow_stop()
+        # In native 1 kHz SERVO_START mode, the C++ loop already decelerates and
+        # holds smoothly when no SERVO_TARGET arrives within watchdog_s, so we
+        # keep the active session alive for instant, race-free recovery. Only
+        # invoke injected test stop_fn when running without a native session.
+        if self._stop_fn is not None:
+            self._stop_fn()
 
     def _on_abort(self):
         with self._lock:
@@ -404,6 +409,8 @@ class FrankaServoPlugin:
         if session is not None and command_id is not None:
             try:
                 session.stop_motion(owner=self._owner, command_id=command_id)
+                if hasattr(session, "wait"):
+                    session.wait(command_id, timeout=3.0)
             except Exception as exc:
                 log.warning("[fr3-servo] stop_motion failed: %s", exc)
 
