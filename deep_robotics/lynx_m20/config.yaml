@@ -2,11 +2,14 @@ mcp_port: 15716
 ros_namespace: ""
 name: "云深处山猫 M20"
 model_variant: "standard"
+# Add only the positive /GPS codes verified on the deployed firmware.
 gps_verified_fix_qualities: []
 velocity_command_timeout: 0.5
 ros:
   robot_domain_id: 0
-  core_domain_id: 42
+  # null: the parent process opens no Core participant; domain_bridge.py
+  # publishes domain 42 from a spawned, loopback-profiled process.
+  core_domain_id: null
   robot_interface: "eth0"
 basic_server:
   enabled: true
@@ -14,7 +17,11 @@ basic_server:
   udp_port: 30000
   tcp_port: 30001
   timeout: 1.5
+battery:
+  enabled: true
+  stale_after_s: 3.0
 topics:
+  battery: "/BATTERY_DATA"
   motion_info: "/MOTION_INFO"
   motion_state: "/MOTION_STATE"
   gait: "/GAIT"

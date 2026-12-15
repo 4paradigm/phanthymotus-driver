@@ -1,13 +1,9 @@
 # M20 Pro Satellite positioning readout
 
-The existing GPS stream now provides `gps_readout` alongside the raw message. Set `gps_verified_fix_qualities` to the positive codes confirmed for the deployed firmware before consuming `coordinates_deg`. The default publishes no derived coordinates for unverified codes. Raw coordinates remain available for diagnosis.
-
-## Remaining device validation
-
-Verify fix-quality meanings and compare one known fix with the vendor display.
+The `gps` card reads the existing `/GPS` topic and publishes `gps_readout` alongside its vendor fields. The pinned DDS message defines coordinates in degrees. Set `gps_verified_fix_qualities` to positive codes verified for the installed firmware before using `coordinates_deg`. The default list is empty. A usable fix requires an admitted code, in-range coordinates and a positive satellite count. Query returns the same derived readout and its age. After three seconds without a frame, query reports `last_known` with a null readout.
 
 ## Acceptance checks
 
-- Compare a real GNSS fix with a simultaneous vendor reading and verify coordinate units.
-- Use recorded no-fix and missing-sample cases to check that absent data does not yield a map point.
-- Replay a valid zero coordinate together with a valid fix and confirm the value is preserved.
+1. Start `gps` on the canvas, open its JSON output and run `query`. Confirm the source topic, sample age and reported satellite count.
+2. Test an installation with GNSS reception. Match the vendor display and a simultaneous `/GPS` sample to establish the deployed firmware's fix code before adding that code to the configuration. Check longitude and latitude against the same sample.
+3. Replay missing, unknown-code, invalid-coordinate, zero-satellite and stale cases. Confirm that each withholds coordinates. Replay valid zero coordinates with an admitted fix and a positive satellite count.
