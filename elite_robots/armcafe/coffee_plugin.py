@@ -135,14 +135,9 @@ class CoffeePlugin:
             return True, f"coffee machine status unknown (status={last_busy.get('status')})"
         return False, ""
 
-    def get_tools(self) -> list[dict[str, Any]]:
-        coffee_state_tool = tool(
-            "coffee_state",
-            "sensor",
-            "千臂智能咖啡机在线状态、忙碌状态码（isBusy）与当前制作订单摘要",
-            topic_out=self._topics["coffee_state"],
-        )
-        coffee_state_tool["configSchema"] = {
+    @staticmethod
+    def _shared_config_schema() -> dict[str, Any]:
+        return {
             "type": "object",
             "properties": {
                 "base_url": {
@@ -154,13 +149,14 @@ class CoffeePlugin:
                 },
                 "account": {
                     "type": "string",
-                    "description": "ArmCafe 平台登录账号",
+                    "description": "ArmCafe 平台登录账号（启动咖啡机卡片前必填）",
                     "scope": "shared",
                     "x-sensitive": True,
                 },
                 "password": {
                     "type": "string",
-                    "description": "ArmCafe 平台登录密码",
+                    "format": "password",
+                    "description": "ArmCafe 平台登录密码（启动咖啡机卡片前必填）",
                     "scope": "shared",
                     "x-sensitive": True,
                 },
@@ -184,7 +180,17 @@ class CoffeePlugin:
                     "scope": "shared",
                 },
             },
+            "required": ["account", "password"],
         }
+
+    def get_tools(self) -> list[dict[str, Any]]:
+        coffee_state_tool = tool(
+            "coffee_state",
+            "sensor",
+            "千臂智能咖啡机在线状态、忙碌状态码（isBusy）与当前制作订单摘要",
+            topic_out=self._topics["coffee_state"],
+        )
+        coffee_state_tool["configSchema"] = self._shared_config_schema()
 
         maker_schema = action_schema(
             {
@@ -291,6 +297,7 @@ class CoffeePlugin:
             "千臂智能咖啡机设备查询、饮品菜单查询与单/多杯合并下单制作控制",
             schema=maker_schema,
         )
+        coffee_maker_tool["configSchema"] = self._shared_config_schema()
         return [coffee_state_tool, coffee_maker_tool]
 
     def _ensure_poller_started(self) -> None:
@@ -335,6 +342,9 @@ class CoffeePlugin:
     def start(self) -> None:
         with self._lock:
             self._order_shutdown_event.clear()
+        if not self.client.configured:
+            return
+        with self._lock:
             self._active_tools.update(("coffee_state", "coffee_maker"))
         self._ensure_poller_started()
 
@@ -617,6 +627,13 @@ class CoffeePlugin:
             self.ownership.release(lease)
             raise
 
+    def _require_authenticated_for_start(self, tool_name: str) -> None:
+        if not self.client.configured:
+            raise ValueError(
+                f"{tool_name} requires coffee account and password in shared config before starting"
+            )
+        self.client.login(force=False)
+
     def dispatch(self, action: str, args: dict[str, Any] | None = None) -> dict[str, Any] | None:
         args = dict(args or {})
         tool_name = str(args.get("_tool_name", action)).strip()
@@ -649,6 +666,7 @@ class CoffeePlugin:
                     "topics": self._topics["coffee_state"],
                 }
             if action == "start":
+                self._require_authenticated_for_start("coffee_state")
                 with self._lock:
                     self._active_tools.add("coffee_state")
                 self._ensure_poller_started()
@@ -677,6 +695,7 @@ class CoffeePlugin:
                     "ownership": self.ownership.snapshot(),
                 }
             if action == "start":
+                self._require_authenticated_for_start("coffee_maker")
                 with self._lock:
                     self._active_tools.add("coffee_maker")
                 return {"state": "ready", "configured": self.client.configured}

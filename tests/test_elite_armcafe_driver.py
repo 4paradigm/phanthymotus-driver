@@ -275,8 +275,16 @@ def test_driver_yaml_and_tool_schemas_contract():
     yaml_cards = [c["name"] for c in driver_yaml["cards"]]
     assert len(yaml_cards) == 9
 
+    def fake_coffee_req(url, payload, headers, timeout):
+        if url.endswith("/user/auth/login"):
+            return {"code": 200, "result": {"token": "tok_contract", "corpUUID": "corp_c", "mobile": "13800000000", "expire": 86400}}
+        if url.endswith("/order/place/isBusy"):
+            return {"code": 200, "result": {"status": 200}}
+        return {"code": 200, "result": {}}
+
+    coffee_cfg = {"coffee": {"account": "u", "password": "p", "equipment_id": 81, "poll_interval_s": 60.0}}
     ownership = ArmOwnership()
-    coffee = CoffeePlugin({}, ownership=ownership)
+    coffee = CoffeePlugin(coffee_cfg, client=CoffeeApiClient(coffee_cfg, requester=fake_coffee_req), ownership=ownership)
     arm = ArmPlugin({}, ownership=ownership, coffee_busy_check=coffee.is_machine_busy)
     assert CoffeePlugin.PREFIX == "coffee" and coffee.PREFIX == "coffee"
     assert ArmPlugin.PREFIX == "arm" and arm.PREFIX == "arm"
@@ -698,11 +706,17 @@ def test_sensitive_schema_fields_and_no_ineffective_rtsi_port():
     assert "rtsi_port" not in arm_client.config_summary()
 
     coffee_tools = {t["name"]: t for t in coffee.get_tools()}
-    coffee_props = coffee_tools["coffee_state"]["configSchema"]["properties"]
-    assert coffee_props["base_url"].get("x-sensitive") is True
-    assert coffee_props["account"].get("x-sensitive") is True
-    assert coffee_props["password"].get("x-sensitive") is True
-    assert coffee_props["corp_uuid"].get("x-sensitive") is True
+    for card_name in ("coffee_state", "coffee_maker"):
+        schema = coffee_tools[card_name]["configSchema"]
+        assert schema.get("required") == ["account", "password"]
+        coffee_props = schema["properties"]
+        assert coffee_props["base_url"].get("x-sensitive") is True
+        assert coffee_props["account"].get("x-sensitive") is True
+        assert coffee_props["password"].get("x-sensitive") is True
+        assert coffee_props["password"].get("format") == "password"
+        assert coffee_props["corp_uuid"].get("x-sensitive") is True
+        for prop in coffee_props.values():
+            assert prop.get("scope") == "shared"
 
 
 def test_https_acp_completion_requires_valid_ca_cert(monkeypatch, tmp_path):
@@ -1611,3 +1625,73 @@ def test_coffee_cloud_error_body_not_leaked_in_status_or_busy_reason(monkeypatch
     assert secret_sentinel not in reason
     assert "CoffeeApiError(code=502)" in reason
     coffee.stop()
+
+
+def test_coffee_cards_require_shared_credentials_and_login_to_start():
+    login_calls = []
+
+    def fake_requester(url, payload, headers, timeout):
+        if url.endswith("/user/auth/login"):
+            login_calls.append((payload.get("account"), payload.get("password")))
+            if payload.get("account") == "good_user" and payload.get("password") == "good_pass":
+                return {
+                    "code": 200,
+                    "result": {"token": "tok_ok", "corpUUID": "corp_ok", "mobile": "13800138000", "expire": 86400},
+                }
+            return {"code": 401, "message": "invalid credentials"}
+        if url.endswith("/order/place/isBusy"):
+            return {"code": 200, "result": {"status": 200}}
+        return {"code": 200, "result": {}}
+
+    ownership = ArmOwnership()
+    coffee_client = CoffeeApiClient({"coffee": {"equipment_id": 81, "poll_interval_s": 60.0}}, requester=fake_requester)
+    coffee = CoffeePlugin({"coffee": {"poll_interval_s": 60.0}}, client=coffee_client, ownership=ownership)
+    arm = ArmPlugin({}, client=ArmClient({}, sdk=FakeEliteSDK()), ownership=ownership, coffee_busy_check=coffee.is_machine_busy)
+    bundle = DriverBundle([coffee, arm])
+
+    try:
+        # Container startup without credentials leaves coffee cards idle and does not start poller.
+        coffee.start()
+        assert coffee._poll_thread is None
+        assert bundle.dispatch("coffee_state", {"action": "info"})["state"] == "idle"
+        assert bundle.dispatch("coffee_maker", {"action": "info"})["state"] == "idle"
+
+        # Starting coffee cards without credentials fails and keeps them idle.
+        with pytest.raises(ValueError, match="account and password"):
+            bundle.dispatch("coffee_state", {"action": "start"})
+        with pytest.raises(ValueError, match="account and password"):
+            bundle.dispatch("coffee_maker", {"action": "start"})
+        assert coffee._poll_thread is None
+        assert bundle.dispatch("coffee_state", {"action": "info"})["state"] == "idle"
+        assert bundle.dispatch("coffee_maker", {"action": "info"})["state"] == "idle"
+
+        # Arm cards do not require coffee credentials to start.
+        assert bundle.dispatch("joints", {"action": "start"})["state"] == "running"
+        assert bundle.dispatch("motor_power", {"action": "start"})["state"] == "ready"
+        assert bundle.dispatch("joints", {"action": "stop"})["state"] == "idle"
+        assert bundle.dispatch("motor_power", {"action": "stop"})["state"] == "idle"
+
+        # Invalid credentials configured via coffee_maker fail login on start and stay idle.
+        bundle.dispatch("coffee_maker", {"action": "config", "account": "bad_user", "password": "bad_pass"})
+        with pytest.raises(Exception, match="login failed"):
+            bundle.dispatch("coffee_maker", {"action": "start"})
+        with pytest.raises(Exception, match="login failed"):
+            bundle.dispatch("coffee_state", {"action": "start"})
+        assert coffee._poll_thread is None
+        assert bundle.dispatch("coffee_maker", {"action": "info"})["state"] == "idle"
+        assert bundle.dispatch("coffee_state", {"action": "info"})["state"] == "idle"
+
+        # Valid credentials configured once on coffee_maker (shared config) unlock both cards.
+        bundle.dispatch("coffee_maker", {"action": "config", "account": "good_user", "password": "good_pass"})
+        res_maker = bundle.dispatch("coffee_maker", {"action": "start"})
+        assert res_maker["state"] == "ready"
+        assert bundle.dispatch("coffee_maker", {"action": "info"})["state"] == "ready"
+
+        res_state = bundle.dispatch("coffee_state", {"action": "start"})
+        assert res_state["state"] == "running"
+        assert coffee._poll_thread is not None
+        assert bundle.dispatch("coffee_state", {"action": "info"})["state"] == "running"
+        assert ("good_user", "good_pass") in login_calls
+    finally:
+        arm.stop()
+        coffee.stop()
