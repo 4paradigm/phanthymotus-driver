@@ -1013,3 +1013,40 @@ def test_the_login_window_is_its_own_persistent_kiosk_print_task():
     assert "Visitor Login Window" in install and "login_window.ps1" in install
     window = (DRIVER / "windows" / "login_window.ps1").read_text(encoding="ascii")
     assert "--kiosk-printing" in window and "--remote-debugging-port=0" in window
+
+
+def test_capture_login_state_saves_a_logged_in_window(monkeypatch, tmp_path):
+    """The CDP handoff the bot flagged: capture must write a usable snapshot."""
+    import types
+    (tmp_path / "DevToolsActivePort").write_text("9222\n")
+    exp = 4_000_000_000
+    token = _jwt(exp)
+    captured = {"cookies": [{"name": "token", "value": token, "domain": "visit.example",
+                             "path": "/", "expires": exp}], "origins": []}
+
+    class FakeContext:
+        def storage_state(self):
+            return captured
+
+    class FakeBrowser:
+        contexts = [FakeContext()]
+
+        def close(self):
+            pass
+
+    pw = types.SimpleNamespace(chromium=types.SimpleNamespace(connect_over_cdp=lambda url: FakeBrowser()),
+                               stop=lambda: None)
+    api = types.ModuleType("playwright.sync_api")
+    api.sync_playwright = lambda: types.SimpleNamespace(start=lambda: pw)
+    monkeypatch.setitem(sys.modules, "playwright", types.ModuleType("playwright"))
+    monkeypatch.setitem(sys.modules, "playwright.sync_api", api)
+
+    assert visitor_site.capture_login_state(tmp_path) is True
+    saved = visitor_site.json.loads(visitor_site._state_file(tmp_path).read_text(encoding="utf-8"))
+    assert visitor_site._logged_in(saved)
+
+
+def test_capture_login_state_ignores_a_missing_or_bad_devtools_port(tmp_path):
+    assert visitor_site.capture_login_state(tmp_path) is False   # no DevToolsActivePort
+    (tmp_path / "DevToolsActivePort").write_text("not-a-port\n")
+    assert visitor_site.capture_login_state(tmp_path) is False

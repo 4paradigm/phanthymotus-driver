@@ -456,7 +456,7 @@ def open_for_login(profile_dir: Path, url: str) -> None:
                       "--remote-debugging-port=0", url or "about:blank"], creationflags=flags)
 
 
-def devtools_port(profile_dir: Path) -> int:
+def _devtools_port(profile_dir: Path) -> int:
     """The DevTools port Edge wrote for this profile, or 0 when it is not open."""
     try:
         return int((profile_dir / "DevToolsActivePort").read_text().split()[0])
@@ -552,7 +552,7 @@ class VisitorSite:
             if self._pw is None:
                 with timings.phase("playwright"):
                     self._pw = sync_playwright().start()
-            port = devtools_port(self.profile_dir)
+            port = _devtools_port(self.profile_dir)
             if port and login_window_open(self.profile_dir):
                 # Reuse the operator's window instead of closing it and starting
                 # a new one. That page, and the username/password already typed

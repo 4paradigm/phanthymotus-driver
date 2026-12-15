@@ -75,7 +75,7 @@ New-Item -ItemType Directory -Force -Path (Join-Path $app 'data\jobs') | Out-Nul
 # the worker writes into it - to the interactive account plus the built-in
 # System and Administrators SIDs. Yes/no prompts are avoided by using SIDs, and
 # an upgrade re-applies it because this script runs again on every version bump.
-$profileDir = Join-Path $app 'data\edge-profile'
+$profileDir = $edgeProfile
 New-Item -ItemType Directory -Force -Path $profileDir | Out-Null
 & icacls $profileDir /inheritance:r /grant:r `
     "*$($identity.User.Value):(OI)(CI)F" '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null

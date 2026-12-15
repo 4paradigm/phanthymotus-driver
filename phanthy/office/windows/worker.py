@@ -30,22 +30,20 @@ DATA = BASE / "data"
 JOBS = DATA / "jobs"
 PROFILE = DATA / "edge-profile"
 IDLE_EXIT_S = 90
-# Keep a visible print window brief so it does not linger on the front-desk
-# screen, while headless reads stay warm across a guest's list -> print flow.
+# A job that used the visible window leaves the worker idle sooner. The window
+# itself no longer closes with the worker: the login task owns it.
 VISIBLE_IDLE_EXIT_S = 10
 # Only a young worker stays warm. An old one leaves after a short idle, so the
-# next job starts a fresh one and a login window it opens gets the full wait
-# below instead of being cut off by the task limit.
+# next job starts a fresh one and gets the full login wait below.
 WARM_LIFE_S = 2 * 60
-# Edge started from the scheduled task goes down with it, so the worker stays
-# while the login window is open — up to this long.
+# The login window lives in its own task and survives the worker, but the worker
+# stays while it is open to keep re-snapshotting it — up to this long.
 LOGIN_WAIT_S = 15 * 60
 # While that window is open, re-snapshot it now and then: the operator may sign
-# in at any moment, and the task takes Edge away with it when it ends.
+# in at any moment.
 LOGIN_CAPTURE_S = 15
-# install.ps1 stops the task after 20 minutes, killing Edge and any print in
-# progress. Leave between jobs while there is still room for the longest one
-# (a print: 150 s by default).
+# install.ps1 stops the worker task after 20 minutes. Leave between jobs while
+# there is still room for the longest one (a print: 150 s by default).
 MAX_LIFE_S = 17 * 60
 
 
