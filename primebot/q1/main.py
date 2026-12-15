@@ -3,6 +3,7 @@ from functools import partial
 
 from common.vendor_runtime import run_driver
 from battery import BatteryCard
+from camera_rgb import CameraRgbCard
 from expression import ExpressionCard
 from joints import JointsCard
 from led import LedCard
@@ -31,6 +32,7 @@ def build_plugins(config, namespace, ros):
         LocoCard(link),
         JointsCard(namespace, ros, config["ros"]["robot_domain_id"]),
         ExpressionCard(config["ros"]["robot_domain_id"]),
+        CameraRgbCard(namespace, ros, config.get("camera_rgb", {})),
         VisionCaptureCard(config.get("vision_capture", {}),
                           pulse_server=mic.pulse_server, pulse_source=mic.source),
     ]
