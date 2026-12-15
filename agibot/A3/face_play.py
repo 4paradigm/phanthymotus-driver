@@ -81,6 +81,18 @@ def repeat_arg(value) -> int:
     return value
 
 
+def _start_timer(delay: float, callback: Callable[[], None]) -> None:
+    """后台定时器；RPC 失败只记日志，不能把异常留在 timer 线程里。"""
+    def fire():
+        try:
+            callback()
+        except Exception as exc:
+            print(f"[face_play] scheduled screen call failed: {exc}", flush=True)
+    timer = threading.Timer(delay, fire)
+    timer.daemon = True
+    timer.start()
+
+
 class SkillPilotFaceScreen:
     """MDU :52893 ``PlayEmoticon`` / ``StopEmoticon``。
 
@@ -94,24 +106,57 @@ class SkillPilotFaceScreen:
 
     ``idle_hold``：空闲时循环播 ``idle_e_path``（一般是自制中性脸）、不调 Stop；
     已经停在这张脸上时 ``clear()`` 不发 RPC，免得每轮结束都重启动画。
+
+    切换动画（``transitions``，可选）：固件换文件是硬切。表情库里如果有和某张脸同目录
+    并列的 ``<名字>_in``（静止姿势 → 这张脸第 0 帧）和 ``<名字>_out_NN``（这张脸循环
+    第 NN 段相位 → 静止姿势），``show`` 按「当前脸的退出段 → 目标脸的进入段 → 目标」
+    依次播：第一段同步发（被拒时原样抛出、状态不变），后面的按片段时长定时接上。
+    退出段按当前播放到的相位挑，切走时从哪一帧的姿势出发就用哪一段。过渡片段末尾
+    带 ``TRANSITION_TAIL_SEC`` 的静止尾巴（``scripts/a3/make_faces_v5.py``），下一段在
+    尾巴之前接上，固件稍晚切也不会露出原厂画面。返回值的 ``lead_s`` 是目标脸第 0 帧
+    开始前的过渡时长。``transitions(e_path)`` 返回 None 或
+    ``{"loop_sec": 秒, "in": (路径, 秒) | None, "outs": [(路径, 秒), ...]}``。
     """
 
-    def __init__(self, rpc, idle_e_path: str | None = None, idle_hold: bool = False):
+    TRANSITION_TAIL_SEC = 0.2
+
+    def __init__(self, rpc, idle_e_path: str | None = None, idle_hold: bool = False, *,
+                 transitions: Callable[[str], dict | None] | None = None,
+                 clock: Callable[[], float] = time.monotonic,
+                 schedule: Callable[[float, Callable[[], None]], None] | None = None):
         self.rpc = rpc
         self.idle_e_path = idle_e_path or None
         self.idle_hold = bool(idle_hold and self.idle_e_path)
         self.loop: str | None = None   # 本卡播出、还没收尾的循环文件
+        self._transitions = transitions or (lambda _path: None)
+        self._clock = clock
+        self._schedule = schedule or _start_timer
+        self._current: str | None = None   # 屏上本卡的目标脸（循环或单次）
+        self._since = 0.0                  # 目标脸第 0 帧开始的时刻（含过渡提前量）
+        self._gen = 0                      # 每次换脸加一，作废还没接上的过渡步骤
 
     def show(self, e_path: str, repeat: int) -> dict:
-        response = self.rpc.play_emoticon(e_path, ROBOT_LOOP if repeat == 0 else repeat, PRIORITY)
+        now = self._clock()
+        target_repeat = ROBOT_LOOP if repeat == 0 else repeat
+        steps = [step for step in (self._exit_clip(now), self._enter_clip(e_path)) if step]
+        chain = [(path, 1) for path, _ in steps] + [(e_path, target_repeat)]
+        response = self.rpc.play_emoticon(chain[0][0], chain[0][1], PRIORITY)
+        self._gen += 1
+        gen, at = self._gen, 0.0
+        for (_, seconds), (path, rep) in zip(steps, chain[1:]):
+            at += seconds
+            self._schedule(at, lambda path=path, rep=rep: self._step(gen, path, rep))
         self.loop = e_path if repeat == 0 else None
-        return {"robot_state": response.get("state")}
+        self._current, self._since = e_path, now + at
+        return {"robot_state": response.get("state"), "lead_s": at}
 
     def clear(self) -> dict:
         if self.idle_hold:
             if self.loop == self.idle_e_path:
                 return {"robot_state": None}
             return self.show(self.idle_e_path, 0)
+        self._gen += 1
+        self._current = None
         if self.loop is not None:
             self.rpc.play_emoticon(self.idle_e_path or self.loop, 1, PRIORITY)
             self.loop = None   # Stop 被拒时重试只再调 Stop
@@ -120,10 +165,37 @@ class SkillPilotFaceScreen:
     def reassert(self) -> dict | None:
         """屏幕被别人清回原厂画面后，把本卡的循环（空闲时是 idle_e_path）重新播上。
 
-        没有循环、也没开 idle_hold 时返回 None：那时原厂画面就是该显示的画面。
+        直接播目标、不走过渡：屏幕上已经是原厂画面，没有可以衔接的姿势。没有循环、
+        也没开 idle_hold 时返回 None：那时原厂画面就是该显示的画面。
         """
         path = self.loop or (self.idle_e_path if self.idle_hold else None)
-        return None if path is None else self.show(path, 0)
+        if path is None:
+            return None
+        response = self.rpc.play_emoticon(path, ROBOT_LOOP, PRIORITY)
+        self._gen += 1
+        self.loop, self._current, self._since = path, path, self._clock()
+        return {"robot_state": response.get("state"), "lead_s": 0.0}
+
+    def _step(self, gen: int, path: str, repeat: int) -> None:
+        if gen == self._gen:   # 期间又换了脸：这一步作废
+            self.rpc.play_emoticon(path, repeat, PRIORITY)
+
+    def _exit_clip(self, now: float):
+        """当前脸按播放相位对应的退出段 (路径, 秒)；没有就 None。"""
+        info = self._transitions(self._current) if self._current else None
+        outs = (info or {}).get("outs") or []
+        loop_sec = (info or {}).get("loop_sec") or 0
+        if not outs or loop_sec <= 0:
+            return None
+        elapsed = max(now - self._since, 0.0)   # 还在进入段里：按第 0 帧算
+        if self._current != self.loop and elapsed >= loop_sec:
+            return None                          # 单次表情已经播完
+        step = loop_sec / len(outs)
+        return outs[int(round((elapsed % loop_sec) / step)) % len(outs)]
+
+    def _enter_clip(self, e_path: str):
+        info = self._transitions(e_path)
+        return (info or {}).get("in")
 
 
 class FaceArbiter:
@@ -255,7 +327,7 @@ class FaceArbiter:
                 self._schedule(self.error_hold_sec,
                                lambda seq=self.error_seq: self._error_expired(seq))
             elif hook != "on_speaking":   # 说话表情由「说完」收尾，不按时长
-                self._expire_after(e_path, repeat)
+                self._expire_after(e_path, repeat, result.get("lead_s") or 0.0)
             return {"state": "playing", "hook": hook, **result}
 
     def release_after_speech(self, seq: int) -> dict:
@@ -274,10 +346,11 @@ class FaceArbiter:
             result = self.screen.show(e_path, repeat)
             self._shown("manual", repeat)
             now = self._clock()
-            self._manual_until = now + self.MANUAL_HOLD_SEC * max(repeat, 1)
+            lead = result.get("lead_s") or 0.0   # 先播的过渡片段
+            self._manual_until = now + lead + self.MANUAL_HOLD_SEC * max(repeat, 1)
             if repeat and duration_s:
-                self._single = (e_path, now + duration_s)
-                self._schedule(self._handback_delay(duration_s),
+                self._single = (e_path, now + lead + duration_s)
+                self._schedule(lead + self._handback_delay(duration_s),
                                lambda seq=self.show_seq: self._play_expired(seq))
             return {"state": "playing", "e_path": e_path, "repeat": repeat, **result}
 
@@ -333,13 +406,14 @@ class FaceArbiter:
                 return {"state": "skipped"}
             return self._release()
 
-    def _expire_after(self, e_path: str, repeat: int) -> None:
+    def _expire_after(self, e_path: str, repeat: int, lead: float = 0.0) -> None:
+        """有限遍数的表情播完交回。``lead``：目标脸开播前的过渡片段时长。"""
         if repeat < 1:
             return
         seconds = self._duration_of(e_path)
         if seconds:
-            self._single = (e_path, self._clock() + seconds * repeat)
-            self._schedule(self._handback_delay(seconds * repeat),
+            self._single = (e_path, self._clock() + lead + seconds * repeat)
+            self._schedule(lead + self._handback_delay(seconds * repeat),
                            lambda seq=self.show_seq: self._play_expired(seq))
 
     def _handback_delay(self, total: float) -> float:

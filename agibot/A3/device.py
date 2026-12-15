@@ -5237,7 +5237,8 @@ class FacePlayPlugin:
         _require(isinstance(idle_hold, bool) and (idle_e_path or not idle_hold),
                  "plugins.face_play.idle_hold 是布尔值，打开时需要 idle_e_path")
         self.arbiter = FaceArbiter(
-            SkillPilotFaceScreen(nodes.rpc, idle_e_path, idle_hold), config.get("effects"),
+            SkillPilotFaceScreen(nodes.rpc, idle_e_path, idle_hold, transitions=self._transitions_of),
+            config.get("effects"),
             standing=lambda: _motion_gate(nodes.rpc, "face_play") is None,
             duration_of=self._duration_of)
         self.idle_hold = bool(idle_hold and idle_e_path)
@@ -5247,6 +5248,41 @@ class FacePlayPlugin:
         self._heartbeat = None
         self.watchdog = None
 
+    _TRANSITION_CLIP = re.compile(r"_(in|out_\d{2})$")
+
+    @classmethod
+    def _is_transition_clip(cls, path):
+        """``<名字>_in`` / ``<名字>_out_NN``：切换动画片段，不进下拉框和 list。"""
+        return bool(cls._TRANSITION_CLIP.search(os.path.basename(os.path.dirname(path))))
+
+    def _transitions_of(self, e_path):
+        """表情库里和 e_path 同目录并列的进入 / 退出片段（见 SkillPilotFaceScreen）。
+
+        片段时长取表情库时长减去末尾静止尾巴；表情库还没读到、或没有片段时返回 None，
+        屏幕直接硬切。
+        """
+        from face_play import SkillPilotFaceScreen
+        by_path = {e["path"]: e for e in self._emoticons}
+        me = by_path.get(e_path)
+        if not me or not me["duration_ms"]:
+            return None
+        parent, name = os.path.dirname(os.path.dirname(e_path)), os.path.basename(os.path.dirname(e_path))
+        tail = SkillPilotFaceScreen.TRANSITION_TAIL_SEC
+
+        def clip(clip_name):
+            e = by_path.get(f"{parent}/{clip_name}/{os.path.basename(e_path)}")
+            if e and e["duration_ms"] and e["duration_ms"] / 1000.0 > tail:
+                return (e["path"], e["duration_ms"] / 1000.0 - tail)
+            return None
+
+        outs = []
+        while (out := clip(f"{name}_out_{len(outs):02d}")) is not None:
+            outs.append(out)
+        enter = clip(f"{name}_in")
+        if enter is None and not outs:
+            return None
+        return {"loop_sec": me["duration_ms"] / 1000.0, "in": enter, "outs": outs}
+
     def _duration_of(self, e_path):
         """表情库里这个文件一遍的秒数；表情库还没读到或没有时长时为 None。"""
         chosen = next((e for e in self._emoticons if e["path"] == e_path), None)
@@ -5254,10 +5290,11 @@ class FacePlayPlugin:
 
     def get_tool(self):
         expression = {"type": "string", "description": "list 返回的表情 ID，如 default:144、custom:2"}
-        if self._emoticons:
+        choices = [e for e in self._emoticons if not self._is_transition_clip(e["path"])]
+        if choices:
             # 画布执行器卡只在有 enum 时画下拉框，显示名取 oneOf。
-            expression["enum"] = [e["id"] for e in self._emoticons]
-            expression["oneOf"] = [{"const": e["id"], "title": e["name"]} for e in self._emoticons]
+            expression["enum"] = [e["id"] for e in choices]
+            expression["oneOf"] = [{"const": e["id"], "title": e["name"]} for e in choices]
         schema = action_schema(
             {"list": ([], "列出机器人表情库（ID、名称、风格、时长、文件路径）"),
              "play": (["expression", "e_path", "repeat"],
@@ -5449,7 +5486,7 @@ class FacePlayPlugin:
         if action == "list":
             emoticons, resources = self._list_emoticons()
             return {"emoticons": [{k: e[k] for k in ("id", "name", "style", "duration_ms", "path")}
-                                  for e in emoticons],
+                                  for e in emoticons if not self._is_transition_clip(e["path"])],
                     "resources": resources}
         if action == "play":
             return self._play(args)
