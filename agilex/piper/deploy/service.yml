@@ -11,9 +11,6 @@ agilex-piper:
   volumes:
     - /opt/phanthy-motus/data/piper:/opt/phanthy-motus/data/piper
     - /opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro
-    # Read-only YOLO weights and camera-to-base calibration for the garment
-    # card. Garment detection also needs camera consent (camera.compose.yml).
-    - /opt/phanthy-motus/models/garment:/opt/models:ro
   environment:
     - ROS_DOMAIN_ID=42
     - RMW_IMPLEMENTATION=rmw_fastrtps_cpp

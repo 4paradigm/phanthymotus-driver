@@ -43,8 +43,7 @@ class UnifiedTests(unittest.TestCase):
         gate.start(); self.addCleanup(gate.stop)
         self.config = {'data_dir': self.tmp.name, 'async_actions': False, 'intent_control': {
             'tcp_verified': True, 'tcp_offset_mm_deg': [0, 0, 0, 0, 0, 0],
-            'preset_joints_deg': [1, 10, -10, 0, 20, 0]},
-            'garment_detection': {'weights': '/opt/models/garment/deepfashion2_yolov8s-seg.pt'}}
+            'preset_joints_deg': [1, 10, -10, 0, 20, 0]}}
         self.plugins = build_plugins(self.config, 'piper_arm1', None)
         self.runtime, self.background = self.plugins[:2]
         # No unit test should accidentally post to a locally running Core.
@@ -73,8 +72,7 @@ class UnifiedTests(unittest.TestCase):
     def test_three_card_schema_topics_and_legacy_request_rejection(self):
         self.config['camera'] = {'live': {'enabled': True}}
         tools = {t['name']: t for t in self.bundle.get_all_tools()}
-        self.assertEqual(set(tools), {'arm_control', 'joints', 'model', 'piper_photo',
-                                      'piper_camera_live', 'piper_camera_depth', 'garment_detection', 'garment_folding'})
+        self.assertEqual(set(tools), {'arm_control', 'joints', 'model', 'piper_photo', 'piper_camera_live', 'piper_camera_depth'})
         arm = tools['arm_control']
         self.assertEqual(arm['title'], 'Arm control')
         schema = arm['inputSchema']
@@ -88,10 +86,7 @@ class UnifiedTests(unittest.TestCase):
         self.assertEqual(tools['joints']['topic_out'][0]['format'], 'sensor/skeleton')
         self.assertEqual(tools['joints']['title'], 'Joints')
         self.assertEqual(tools['joints']['type'], 'sensor')
-        self.assertFalse(any(t['format'] == 'data/json' for name, tool in tools.items()
-                             if name not in ('garment_detection', 'garment_folding') for t in tool.get('topic_out', [])))
-        self.assertEqual(tools['garment_detection']['topic_out'][0]['format'], 'data/json')
-        self.assertEqual(tools['garment_detection']['topic_in'][0]['topic'], '/piper_arm1/piper/camera/live')
+        self.assertFalse(any(t['format'] == 'data/json' for tool in tools.values() for t in tool.get('topic_out', [])))
         self.assertIn('tip-relative', arm['description'])
         self.assertIn('Every control action first exits', arm['description'])
         self.assertIn('Read feedback', arm['description'])

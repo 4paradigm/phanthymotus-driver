@@ -45,21 +45,6 @@ camera:
   device: ""
   warmup_seconds: 3
   min_contrast: 8
-# Review-only T-shirt perception from the live color topic. Leave weights empty
-# to keep the card unregistered. The model is mounted read-only at /opt/models.
-garment_detection:
-  weights: /opt/models/deepfashion2_yolov8s-seg.pt
-  stage: flat
-  # Optional operator camera-to-base calibration (T_base_camera, millimetres).
-  # Empty keeps results in the color/depth optical frames only.
-  extrinsics: ""
-  # Optional monocular table-plane calibration from deploy/garment_chessboard.py.
-  # Used when depth is unavailable; T_pixel_to_base plus table_z_mm.
-  table_calibration: ""
-  # Empty uses this driver's own camera. Set a fixed top/front camera topic to
-  # share one view between both arms; keep extrinsics/table files per base.
-  input_topic: ""
-  base_frame: base_link
 # Three-View Live: relays three existing CompressedImage JPEG streams. Set
 # `sources` to the topics the workstation's camera bridge publishes.
 three_view:

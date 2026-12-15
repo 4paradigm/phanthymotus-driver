@@ -86,6 +86,19 @@ class DepthCardTests(unittest.TestCase):
         self.wait(lambda: len(self.transports[0].messages) >= 2)
         self.assertTrue(all(payload.startswith(b'depth-') for payload, _ in self.transports[0].messages))
 
+    def test_factory_metadata_travels_on_depth_port(self):
+        from agilex.piper.camera_depth import calibration_metadata
+        sdk = DepthCalibrationTests()
+        plugin = self.make()
+        plugin._metadata = calibration_metadata(sdk.device(), sdk.rs(), sdk.profile(2))
+        port, = plugin.info()['camera_info']
+        self.assertEqual(port['K'], K)
+        self.assertEqual(port['topic'], '/agilex/piper/camera/depth')
+        pair = port['vendor']['realsense_rgbd']
+        self.assertEqual(pair['depth_to_color']['translation'], [.015, 0., 0.])
+        pair['color']['K'].clear()
+        self.assertEqual(plugin._metadata['color']['K'], K)
+
     def test_camera_consent_and_depth_override_are_both_required(self):
         for camera_enabled, depth_enabled in ((False, '1'), (True, '0')):
             with self.subTest(camera=camera_enabled, depth=depth_enabled), \
@@ -223,6 +236,8 @@ class DepthCalibrationTests(unittest.TestCase):
 
     def test_invalid_extrinsics_are_rejected(self):
         from agilex.piper.camera_depth import depth_to_color
+        with self.assertRaises(ValueError):
+            depth_to_color(self.profile(2, rotation=np.diag([-1, 1, 1]).flatten().tolist()), self.profile(1))
         with self.assertRaises(ValueError):
             depth_to_color(self.profile(2, translation=[0., 0., 2.]), self.profile(1))
         with self.assertRaises(ValueError):

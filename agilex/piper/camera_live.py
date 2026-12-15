@@ -32,6 +32,19 @@ def camera_settings(config):
     return settings
 
 
+def video_serial(device):
+    """Resolve a V4L2 character device to its nearest USB parent in sysfs."""
+    import os
+    try:
+        number = Path(device).stat().st_rdev
+        path = Path(f'/sys/dev/char/{os.major(number)}:{os.minor(number)}').resolve(strict=True)
+        for parent in path.parents:
+            if (parent / 'idVendor').is_file():
+                return (parent / 'serial').read_text(encoding='ascii').strip() or None
+    except (OSError, UnicodeError):
+        return None
+
+
 def offline_image(width, height):
     import cv2
     import numpy as np
@@ -161,6 +174,12 @@ class PiperCameraLive:
                 result['status'] = self._state
                 result['device'] = 'PiPER ' + self.runtime.config.get('can_interface', 'can0')
                 result['error'] = public_error(result['error']) if result['error'] else None
+            if self.FORMAT == 'image/jpeg':
+                from common.camera_info import build
+                result['camera_info'] = [build(
+                    topic=self.topic, id='agilex/piper/color', format=self.FORMAT,
+                    width=self.settings['width'], height=self.settings['height'], source='unknown',
+                    vendor={'serial': video_serial(self.settings['device'])})]
             return result
 
     def _enabled(self):

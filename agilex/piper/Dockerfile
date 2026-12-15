@@ -34,13 +34,6 @@ COPY intent_control.py intent_motion.py intent_monitor.py intent_teaching.py /wo
 COPY unified_control.py user_motion.py path_capability.py preset.py /work/agilex/piper/
 COPY completion.py /work/agilex/piper/
 COPY camera_live.py camera_worker.py camera_owner.py camera_depth.py /work/agilex/piper/
-# Review-only garment recognition migrated from the Franka card. CPU-only YOLO;
-# keep the headless OpenCV wheel and the existing numpy pin.
-RUN python3 -m pip install --no-cache-dir --only-binary=:all: --index-url https://download.pytorch.org/whl/cpu torch==2.6.0 torchvision==0.21.0 --extra-index-url "${PYPI_MIRROR}" \
-    && python3 -m pip install --no-cache-dir --only-binary=:all: -i "${PYPI_MIRROR}" numpy==1.26.4 matplotlib pillow requests psutil polars nvidia-ml-py "ultralytics-thop>=2.2.4" \
-    && python3 -m pip install --no-cache-dir --no-deps -i "${PYPI_MIRROR}" ultralytics==8.4.234
-COPY garment_detection.py garment_depth.py garment_frame.py garment_fold.py garment_fold2d.py garment_plugin.py garment_folding.py garment_table.py /work/agilex/piper/
-RUN PYTHONPATH=/work python3 -c "from agilex.piper.garment_plugin import GarmentPlugin; from agilex.piper.garment_folding import FoldingPlugin; from agilex.piper.garment_detection import GarmentDetector; from agilex.piper.garment_depth import measure; from agilex.piper.garment_fold import plan_folds; from agilex.piper.garment_fold2d import plan_from_outline; from agilex.piper.garment_table import load; from ultralytics import YOLO"
 COPY three_view_card.py /work/agilex/piper/
 COPY resource/ /work/agilex/piper/resource/
 COPY deploy/ /deploy/

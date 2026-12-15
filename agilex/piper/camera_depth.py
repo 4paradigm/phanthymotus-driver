@@ -76,22 +76,24 @@ def depth_to_color(profile, color):
     translation = [float(value) for value in extrinsics.translation]
     if (len(rotation) != 9 or len(translation) != 3
             or not all(map(math.isfinite, (*rotation, *translation)))
-            or not abs(np.linalg.det(np.asarray(rotation).reshape(3, 3, order="F"))) > .99
             or not 0 < np.linalg.norm(translation) < 1):
         raise ValueError('RealSense reported invalid depth-to-color extrinsics')
+    matrix = np.asarray(rotation).reshape(3, 3, order='F')
+    if not np.allclose(matrix.T @ matrix, np.eye(3), atol=1e-4) or np.linalg.det(matrix) < 0:
+        raise ValueError('Invalid depth-to-color rotation')
     return dict(rotation=rotation, translation=translation)
 
 
 def calibration_metadata(device, rs, profile):
-    """Colour intrinsics and depth-to-color alignment for the review-only depth path."""
+    """Keep native depth available when optional factory RGB metadata is absent."""
     serial = (device.get_info(rs.camera_info.serial_number)
               if device.supports(rs.camera_info.serial_number) else None)
     result = {"serial": serial,
               "depth": {**intrinsics(profile), "width": WIDTH, "height": HEIGHT}}
-    color = color_profile(device, rs)
-    if color is None:
-        return result
     try:
+        color = color_profile(device, rs)
+        if color is None:
+            return result
         result["color"] = {**intrinsics(color), "width": WIDTH, "height": HEIGHT}
         result["depth_to_color"] = depth_to_color(profile, color)
     except (ValueError, RuntimeError):
@@ -187,25 +189,12 @@ class PiperCameraDepth(PiperCameraLive):
             depth = metadata.get('depth') if isinstance(metadata.get('depth'), dict) else metadata
             intrinsics_only = {key: value for key, value in depth.items()
                                if key not in ('width', 'height')}
+            if metadata.get('color') and metadata.get('depth_to_color'):
+                intrinsics_only['vendor'] = {**intrinsics_only.get('vendor', {}),
+                                             'realsense_rgbd': deepcopy(metadata)}
             result['camera_info'] = [build(
                 topic=self.topic, id='intel/realsense/depth', format=self.FORMAT,
                 width=WIDTH, height=HEIGHT,
                 source='derived-from-K' if intrinsics_only.get('K') else 'unknown',
                 **intrinsics_only)]
-            result['serial'] = metadata.get('serial')
-            result['color_calibrated'] = bool(
-                metadata.get('color') and metadata.get('depth_to_color'))
-            color = metadata.get('color')
-            if isinstance(color, dict):
-                color_only = {key: value for key, value in color.items()
-                              if key not in ('width', 'height')}
-                result['color_camera_info'] = [build(
-                    topic=self.topic.rsplit('/', 1)[0] + '/camera/live',
-                    id='intel/realsense/color', format='image/jpeg',
-                    width=WIDTH, height=HEIGHT, **color_only)]
             return result
-
-    def calibration(self):
-        """Snapshot the last depth-card calibration for the garment processor."""
-        with self._lock:
-            return deepcopy(self._metadata) if self._metadata else None
