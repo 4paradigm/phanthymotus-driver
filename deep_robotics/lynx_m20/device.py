@@ -39,19 +39,10 @@ class M20Nodes:
         self.native = BasicServerClient(config)
         self.robot = Node("lynx_m20_driver_robot", context=ros2.ctx_robot)
         ros2.executor_robot.add_node(self.robot)
-        core_profile = os.environ.get("M20_CORE_FASTDDS_PROFILE")
-        self.core_bridge = None
-        if core_profile:
-            from domain_bridge import CoreBridge
-            self.core_bridge = CoreBridge(core_profile, config.get("ros", {}).get("core_domain_id", 42), self.robot.get_clock())
-            self.core = self.core_bridge
-        else:
-            # Programmatic callers can still supply an existing Core context.
-            # The production entry point always enables the isolated bridge.
-            if ros2.ctx_core is None:
-                raise RuntimeError("M20 Core DDS context or isolated bridge is required")
-            self.core = Node("lynx_m20_driver_core", context=ros2.ctx_core)
-            ros2.executor_core.add_node(self.core)
+        # Core domain 42 is published from a spawned process (see main.py):
+        # one FastDDS profile per process, and this one is robot-facing.
+        from domain_bridge import CoreBridge
+        self.core = CoreBridge(os.environ.get("M20_CORE_FASTDDS_PROFILE", "/opt/phanthy-motus/dds-local.xml"))
         topics = config.get("topics", {})
         self.motion_state_pub = self.robot.create_publisher(MotionState, topics.get("motion_state", "/MOTION_STATE"), 10)
         self.gait_pub = self.robot.create_publisher(Gait, topics.get("gait", "/GAIT"), 10)
@@ -608,8 +599,7 @@ def build_plugins(config, namespace, ros2):
             battery = M20BatteryPlugin(nodes, config, namespace)
             battery.prepare_publisher()
             plugins.append(battery)
-        if nodes.core_bridge is not None:
-            nodes.core_bridge.start()
+        nodes.core.start()
     except BaseException:
         # No native heartbeat or motion command has been started yet.
         nodes.close(stop_motion=False)

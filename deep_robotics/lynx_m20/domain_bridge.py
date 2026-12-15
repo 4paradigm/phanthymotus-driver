@@ -5,7 +5,6 @@ import multiprocessing
 import os
 import signal
 import threading
-import time
 from pathlib import Path
 from queue import Empty, Full
 from types import SimpleNamespace
@@ -30,24 +29,20 @@ def enqueue_sample(pending, sample, *, latest_only):
         return False
 
 
+CORE_DOMAIN = 42
+
+
 class CoreBridge:
-    def __init__(self, profile, domain, clock):
+    def __init__(self, profile):
         if not Path(profile).is_file():
-            raise RuntimeError("Missing Agent Core FastDDS profile")
+            raise RuntimeError(f"Missing Agent Core FastDDS profile: {profile}")
         self._profile = str(profile)
-        self._domain = int(domain)
-        if self._domain != 42:
-            raise ValueError("Agent Core domain must be 42")
-        self._clock = clock
         self._context = multiprocessing.get_context("spawn")
         self._stop = self._context.Event()
         self._lanes = []
         self._worker = None
 
-    def get_clock(self):
-        return self._clock
-
-    def create_publisher(self, msg_type, topic, depth, *, latest_only=None, drainable=False):
+    def create_publisher(self, msg_type, topic, depth, *, latest_only=None):
         from rclpy.serialization import serialize_message
 
         if self._worker is not None or self._stop.is_set():
@@ -59,9 +54,7 @@ class CoreBridge:
             latest_only = not str(topic).endswith("/motion_events")
         pending = self._context.Queue(maxsize=1 if latest_only else depth)
         package = msg_type.__module__.split(".", 1)[0]
-        drained = self._context.Event() if drainable else None
-        self._lanes.append((pending, str(topic), f"{package}/msg/{msg_type.__name__}", depth, drained))
-        fence_pending = False
+        self._lanes.append((pending, str(topic), f"{package}/msg/{msg_type.__name__}", depth))
         dropped = 0
         lock = threading.Lock()
 
@@ -84,25 +77,7 @@ class CoreBridge:
                     if dropped == 1 or dropped % 100 == 0:
                         print(f"[dds-bridge] dropped samples topic={topic!r} count={dropped}", flush=True)
 
-        def fence():
-            """Wait until the child has processed all queued messages on this lane."""
-            nonlocal fence_pending
-            deadline = time.monotonic() + 1
-            with lock:
-                if self._worker is None or not self._worker.is_alive() or self._stop.is_set():
-                    raise RuntimeError("Core DDS worker unavailable")
-                if not fence_pending:
-                    drained.clear()
-                    try:
-                        pending.put(None, timeout=max(0, deadline - time.monotonic()))
-                    except Full as exc:
-                        raise TimeoutError("Core DDS queue drain timed out") from exc
-                    fence_pending = True
-                if not drained.wait(max(0, deadline - time.monotonic())):
-                    raise TimeoutError("Core DDS queue drain timed out")
-                fence_pending = False
-
-        return SimpleNamespace(publish=publish, fence=fence) if drainable else SimpleNamespace(publish=publish)
+        return SimpleNamespace(publish=publish)
 
     def start(self):
         if self._worker is not None or self._stop.is_set():
@@ -110,7 +85,7 @@ class CoreBridge:
         ready = self._context.Event()
         self._worker = self._context.Process(
             target=_publish_core,
-            args=(self._profile, self._domain, self._lanes, self._stop, ready),
+            args=(self._profile, CORE_DOMAIN, self._lanes, self._stop, ready),
             name="lynx-m20-core-dds", daemon=True,
         )
         try:
@@ -175,21 +150,18 @@ def _publish_core(profile, domain, lanes, stop, ready):
     node = Node("lynx_m20_driver_core")
     try:
         publishers = []
-        for pending, topic, type_name, depth, drained in lanes:
+        for pending, topic, type_name, depth in lanes:
             msg_type = get_message(type_name)
             # Preserve the existing integer-depth (reliable) publisher QoS.
-            publishers.append((pending, msg_type, node.create_publisher(msg_type, topic, depth), drained))
+            publishers.append((pending, msg_type, node.create_publisher(msg_type, topic, depth)))
         ready.set()
         while not stop.is_set():
-            for pending, msg_type, publisher, drained in publishers:
+            for pending, msg_type, publisher in publishers:
                 try:
                     data = pending.get_nowait()
                 except Empty:
                     continue
-                if data is None and drained is not None:
-                    drained.set()
-                else:
-                    publisher.publish(deserialize_message(data, msg_type))
+                publisher.publish(deserialize_message(data, msg_type))
             stop.wait(0.005)
     finally:
         try:
