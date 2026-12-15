@@ -28,7 +28,13 @@
 
 ## 画布和数据
 
-当 `plan/status` 从会话开始就不含 `head` 时，`planner_states.head` 仍显示 `missing group`。此时 `head_check=joint/state`，驱动检查两轴实测位置和速度，要求连续三帧静止并持续监测。`head_reason` 记录未通过的原因。曾经出现的头部规划器消失、未知规划器组、关节反馈缺失或过期均阻止执行。`global_active` 在启动前必须为 0。关节静止检查不证明没有排队任务，仍需在独占验收环境中核对控制器状态。
+ServoL 只向选定臂发送目标（左臂 `part=1`，右臂 `part=2`）。按 iNex `robot_rpc_guide.md` 的分区表及 `RobotSystemStatus` 定义，`robot_mode` 和 `powered_mask` 分别反映实际激活分区与上电状态。画布选臂不会切换控制器分区。`info` 中的 `head_check` 表示当前检查来源：
+
+- `planner`：有独立头部规划器，检查其状态。已有规划器消失会阻止运行。
+- `outside_arm_partition`：从未收到独立头部规划器，实际分区为匹配的左臂（0）、右臂（1）或双臂（2），且头部未上电（`powered_mask` 的 bit 3 为 0）。此时不依赖未激活头部的速度。`planner_states.head` 仍如实显示 `missing group`。
+- `joint/state`：整机分区或头部已上电且缺少头部规划器时，要求两轴反馈连续三帧静止并持续监测。`head_reason` 记录拒绝原因。
+
+仍需在独占验收环境中确认选臂上电、躯干和双臂规划器空闲且启动前 `global_active=0`。SDK 分区定义不证明多个控制客户端可以并发运行。
 
 画布动作 `stop_and_disconnect`（停止并断开）结束跟随并断开输入订阅。`pause` 保留订阅。断开后需重新 `start`；`idle` 仅表示卡片空闲，实际停稳应另核对 `stop_confirmed` 和现场状态。
 

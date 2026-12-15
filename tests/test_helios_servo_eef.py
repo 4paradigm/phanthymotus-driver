@@ -57,13 +57,64 @@ def headless_plan():
     now = time.monotonic()
     messages = {PLAN: (now, plan), ESTOP: (now, {"estop_active": 0}),
                 SYSTEM: (now, {"state": 1, "powered_mask": 3, "cart_ref_frame_right": 0,
-                               "robot_mode": 2, "profile": 1})}
+                               "robot_mode": 3, "profile": 1})}
     session = SimpleNamespace(messages=messages, part=2, side="right", group="right_arm",
                               head_feedback=HeadFeedback())
     for i in (2, 1, 0):
         messages[JOINT] = (now - i * 0.02, {"pos": {"head": [0.1, 0.0]}, "vel": {"head": [0, 0]}})
         session.head_feedback.observe(messages)
     return session
+
+
+@pytest.mark.parametrize("side,part,mode,powered", [("left", 1, 0, 1), ("right", 2, 1, 2),
+                                                     ("left", 1, 2, 3), ("right", 2, 2, 3)])
+def test_arm_partition_without_powered_head(headless_plan, side, part, mode, powered):
+    session = headless_plan
+    session.part, session.side, session.group = part, side, side + "_arm"
+    system = session.messages[SYSTEM][1]
+    system.update(robot_mode=mode, powered_mask=powered, cart_ref_frame_left=0)
+    session.messages[JOINT][1]["vel"]["head"] = [1.0, 0.0]
+    session.head_feedback = HeadFeedback()
+    ServoSession.check(session, streaming=False)
+    assert session.head_feedback.source == "outside_arm_partition"
+    session.messages[PLAN][1][session.group]["plan_mode"] = SERVO_L_MODE
+    ServoSession.check(session, streaming=True)
+    system["powered_mask"] |= 8
+    with pytest.raises(RuntimeError, match="head velocity"):
+        ServoSession.check(session, streaming=True)
+
+
+@pytest.mark.parametrize("fault", ["wrong_side", "mode_bool", "bad_mask", "busy_head", "lost_head",
+                                   "other_arm", "body", "global", "unknown_group", "powered_head"])
+def test_arm_partition_keeps_conflict_checks(headless_plan, fault):
+    session = headless_plan
+    system, plan = session.messages[SYSTEM][1], session.messages[PLAN][1]
+    system.update(robot_mode=1, powered_mask=2)
+    if fault == "wrong_side":
+        system["robot_mode"] = 0
+    elif fault == "mode_bool":
+        system["robot_mode"] = True
+    elif fault == "bad_mask":
+        system["powered_mask"] = -1
+    elif fault == "busy_head":
+        plan["head"] = {"planner_state": 1}
+    elif fault == "lost_head":
+        plan["head"] = {"planner_state": 0}
+        ServoSession.check(session, streaming=False)
+        del plan["head"]
+    elif fault == "other_arm":
+        plan["left_arm"]["planner_state"] = 1
+    elif fault == "body":
+        plan["body"]["planner_state"] = 1
+    elif fault == "global":
+        plan["global_active"] = 1
+    elif fault == "unknown_group":
+        plan["neck"] = {"planner_state": 1}
+    else:
+        system["powered_mask"] |= 8
+        session.messages[JOINT] = (time.monotonic(), {})
+    with pytest.raises(RuntimeError):
+        ServoSession.check(session, streaming=False)
 
 
 def test_without_head_planner_requires_fresh_stationary_joints(headless_plan):
