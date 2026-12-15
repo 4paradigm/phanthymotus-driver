@@ -98,6 +98,33 @@ class DeploymentTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             bridge.CoreBridge("/nonexistent/dds-local.xml")
 
+    def test_core_polling_does_not_depend_on_wall_clock_deadlines(self):
+        from common import logsafe
+
+        ros, node, stop, ready = Mock(), Mock(), Mock(), Mock()
+        modules = {
+            "rclpy": ros,
+            "rclpy.node": SimpleNamespace(Node=Mock(return_value=node)),
+            "rclpy.serialization": SimpleNamespace(deserialize_message=lambda data, typ: data),
+            "rosidl_runtime_py.utilities": SimpleNamespace(get_message=lambda name: bytes),
+        }
+        pending = queue.Queue()
+        for value in (b"first", b"second", b"after-stop"):
+            pending.put(value)
+        stop.is_set.side_effect = [False, False, True]
+        # A timed process event wait can block across a Linux clock correction.
+        stop.wait.side_effect = AssertionError("wall-clock wait in the DDS polling loop")
+        lanes = [(pending, "/m20/state/battery", "std_msgs/msg/String", 10)]
+        with patch.dict(sys.modules, modules), patch.dict(os.environ, {}, clear=True), \
+                patch.object(logsafe, "install"):
+            bridge._publish_core("dds-local.xml", 42, lanes, stop, ready)
+        ready.set.assert_called_once_with()
+        calls = node.create_publisher.return_value.publish.call_args_list
+        self.assertEqual([c.args[0] for c in calls], [b"first", b"second"])
+        self.assertEqual(pending.get_nowait(), b"after-stop")
+        node.destroy_node.assert_called_once_with()
+        ros.shutdown.assert_called_once_with()
+
     def test_core_queue_does_not_replace_accepted_ordered_events(self):
         pending = queue.Queue(maxsize=2)
         self.assertTrue(bridge.enqueue_sample(pending, b"a", latest_only=False))

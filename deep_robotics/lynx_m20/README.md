@@ -41,7 +41,8 @@ Dockerfile 会在解压和编译前再次校验 SHA256。归档内保留上游 `
 ## 标准部署与共享运行时
 
 - 使用公司 Dashboard / PR 镜像部署流程；镜像内的 `/deploy/service.yml` 是正式部署契约。使用 host 网络、只读 fleet DDS profile、固定 Driver ID 与有界日志。
-- 本体 ROS Domain 0 由内核到 basic_server 的路由选择机器人侧 IPv4 地址（已知 10.21.31.0/24 或 10.21.33.0/24），不允许回退到全网卡。独立 spawn 进程（`domain_bridge.py`）负责 Core Domain 42，使用 fleet 的 `dds-local.xml`；父进程不创建 Core DDS context，因此 `config.yaml` 中 `ros.core_domain_id` 为 `null`（与 S10 Pro 相同，共享 `vendor_runtime` 无需改动）。缺失 profile 或机器人路由时启动失败，避免不隔离的 DDS。共享进程异常退出时 Driver 进入原有停止/容器重启流程。
+- 本体 ROS Domain 0 由内核到 basic_server 的路由选择机器人侧 IPv4 地址（已知 10.21.31.0/24 或 10.21.33.0/24），不允许回退到全网卡。独立 spawn 进程（`domain_bridge.py`）负责 Core Domain 42，使用 fleet 的 `dds-local.xml`。父进程不创建 Core DDS context，因此 `config.yaml` 中 `ros.core_domain_id` 为 `null`。缺失 profile 或机器人路由时启动失败，避免不隔离的 DDS。共享进程异常退出时 Driver 进入原有停止/容器重启流程。
+- 独立进程每轮发布后用单调时钟等待 5 毫秒，再检查停止信号，避免系统时间回拨延长整条发布队列的等待。各话题的队列深度和丢弃策略保持不变。
 - 现场 M20 Pro 在公司 Compose 项目的持久部署环境中明确设置 `M20_MODEL_VARIANT=pro`，启动时环境变量优先于镜像配置；未设置时保持 standard 兼容。禁止用 Standard 镜像默认值替代现场 Pro 确认。不要直接修改运行容器的配置。Core 侧部署配置应核对实际生效值。
 - 各 Card 在组装阶段通过共享 `nodes.core.create_publisher` 注册 Topic，Bridge 启动前完成注册。连续数据采用有界最新值队列，运动事件保留已入队顺序，队满拒绝新事件并记录丢弃；不是可靠持久化事件总线。后续音频输入/控制订阅需独立验证其队列和生命周期，不能直接假定与输出等价。
 - 保留原有 Card、Topic 格式、原厂协议与控制路径。选配气体/云台授权及 Secret 由对应适配层声明，不纳入通用 Runtime。
