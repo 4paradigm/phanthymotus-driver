@@ -92,6 +92,7 @@ class Motion:
         self.before_send = self.token = None
         self.motion_sent = self.holding_object_possible = False
         self.motion_blocked = self.closed_once = self.clean_cancel = False
+        self.contact_possible = False
         self.ack_until = None
         self.floor = cfg['table_z_min_m']
         self.grip_stamp = -1
@@ -305,7 +306,7 @@ class Motion:
             await self._settle(target=observation['q'], grip=grip, poses=True, verify=True,
                                left=observation['tcp'], right=observation['right_tcp'])
 
-    async def _move(self, goal, right, *, pressing=False, grip=None, bias=None):
+    async def _move(self, goal, right, *, pressing=False, grip=None, bias=None, no_downward_bias=False):
         if _near(self.tcp, goal):
             return (0., 0., 0.)
         validate_movep('left', goal)
@@ -315,17 +316,20 @@ class Motion:
         def compensate(offset):
             if not all(math.isfinite(v) for v in offset):
                 raise ValueError('Invalid MoveP bias')
-            delta = [max(-.008, min(.008, v)) for v in offset]
+            axis, norm = (.005, .005) if pressing else (.008, .010)
+            delta = [max(-axis, min(axis, v)) for v in offset]
             if pressing:
                 delta[2] = 0.
-            scale = .010 / max(.010, math.hypot(*delta))
+            elif no_downward_bias:
+                delta[2] = max(0., delta[2])
+            scale = norm / max(norm, math.hypot(*delta))
             command = list(goal)
             for i, (lo, hi) in enumerate(MOVE_P_BOUNDS['left']):
                 command[i] = max(lo, min(hi, goal[i] + scale*delta[i]))
             command[2] = max(self.floor, command[2])
             validate_movep('left', command)
             if math.dist(command[:3], right[:3]) < .18:
-                raise ValueError('MoveP bias violates right TCP clearance')
+                raise ValueError('MoveP target violates right TCP clearance')
             # Carry only what survived clipping, never the requested correction.
             return command, tuple(command[i] - goal[i] for i in range(3))
 
@@ -335,14 +339,25 @@ class Motion:
         def remaining(p):
             return max(math.dist(p[:3], command_goal[:3]) / .020, _angle(p, command_goal) / .10)
 
+        def guard():
+            self._guard(continuous=continuous)
+            if pressing:
+                self.contact_possible = True
+
         continuous = False
         stalled = refinements = 0
         for _ in range(128):
             start = self.tcp
-            waypoint = _segment(start, command_goal)
-            endpoint = _near(waypoint, command_goal, 1e-9, 1e-6)
-            if pressing and not endpoint:
-                raise ValueError('Press exceeds one MoveP segment')
+            duration = .2
+            if pressing:
+                distance = math.dist(start[:3], command_goal[:3])
+                if distance > .025 + 1e-12 or _angle(start, command_goal) > .10 + 1e-12:
+                    raise ValueError('Press exceeds one MoveP segment')
+                waypoint, endpoint = command_goal, True
+                duration = min(.25, max(.2, distance / .10))
+            else:
+                waypoint = _segment(start, command_goal)
+                endpoint = _near(waypoint, command_goal, 1e-9, 1e-6)
             # Safe endpoints alone cannot rule out crossing the right TCP exclusion zone.
             step = [waypoint[i] - start[i] for i in range(3)]
             length2 = sum(d*d for d in step)
@@ -350,23 +365,26 @@ class Motion:
             fraction = max(0., min(1., dot/length2)) if length2 else 0.
             closest = [start[i] + fraction*step[i] for i in range(3)]
             validate_movep('left', waypoint)
-            if waypoint[2] < self.floor or math.dist(closest, right[:3]) < .18:
+            if (waypoint[2] < self.floor or (no_downward_bias and waypoint[2] < goal[2])
+                    or math.dist(closest, right[:3]) < .18):
                 raise ValueError('Unsafe MoveP segment')
-            await self.reader.send_move_p(waypoint, right, .2, self.token,
-                                          guard=lambda: self._guard(continuous=continuous))
-            self.ack_until = monotonic() + .2
+            await self.reader.send_move_p(waypoint, right, duration, self.token, guard=guard)
+            self.ack_until = monotonic() + duration
             if endpoint:
-                if await self._settle(duration=.2, poses=True, left=goal, right=right, refine=True,
+                if await self._settle(duration=duration, poses=True, left=goal, right=right, refine=True,
                                       pressing=pressing, grip=grip):
                     return offset
-                if pressing or refinements >= 2:
-                    mm = math.dist(goal[:3], self.tcp[:3]) * 1000
-                    raise ValueError(f'MoveP endpoint residual: {mm:.2f} mm, {_angle(self.tcp, goal):.4f} rad')
-                correction = [offset[i] + (goal[i] - self.tcp[i]) for i in range(3)]
-                command_goal, offset = compensate(correction)
-                refinements += 1
-                continuous = False
-                continue
+                if not pressing and refinements < 2:
+                    correction = [offset[i] + (goal[i] - self.tcp[i]) for i in range(3)]
+                    command_goal, offset = compensate(correction)
+                    # Do not push again when the only correction would be a deeper descent.
+                    clipped = no_downward_bias and correction[2] < 0
+                    if not clipped or math.dist(command_goal[:3], waypoint[:3]) > 1e-12:
+                        refinements += 1
+                        continuous = False
+                        continue
+                mm = math.dist(goal[:3], self.tcp[:3]) * 1000
+                raise ValueError(f'MoveP endpoint residual: {mm:.2f} mm, {_angle(self.tcp, goal):.4f} rad')
 
             # Interior segments need fresh progress, not a stop/start at every waypoint.
             stamp, _, _ = self._joints()
@@ -411,7 +429,6 @@ class Motion:
 
         await self.verify_observation_closed(observation)
         self.peer_q = observation['q'][7:]
-        contact_possible = False
         with self.reader.pose_feedback():
             with self.reader.pose_servo({'motion_tool': 'press_button'}) as token:
                 self.token = token
@@ -425,17 +442,16 @@ class Motion:
                                 self._check()
                                 self._check_step(self._joints()[1])
                             continue
-                        if stage == 'press':
-                            contact_possible = True
                         applied = await self._move(
                             goal, right, pressing=stage == 'press', grip='closed_empty',
+                            no_downward_bias=stage == 'pre_contact',
                             bias=pre_contact_bias if stage == 'press' else None)
                         pre_contact_bias = (applied[0], applied[1], 0.) if stage == 'pre_contact' else None
                         if stage == 'retract':
-                            contact_possible = False
+                            self.contact_possible = False
                 finally:
                     self.token = None
-                    if contact_possible:
+                    if self.contact_possible:
                         # Stationary feedback cannot prove that the tool is clear of the button.
                         self.motion_blocked = True
                         self.clean_cancel = False
@@ -468,7 +484,7 @@ class Motion:
                         if isinstance(goal, str):
                             await self._grip(goal, right)
                         else:
-                            await self._move(goal, right)
+                            await self._move(goal, right, no_downward_bias=goal[2] < self.tcp[2])
                 finally:
                     self.token = None
             await self._joint(self.target)

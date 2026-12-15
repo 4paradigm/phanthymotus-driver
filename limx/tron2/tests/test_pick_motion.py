@@ -356,25 +356,78 @@ class MotionTests(unittest.IsolatedAsyncioTestCase):
                     if title == MOVE and len(r.commands) <= misses:
                         r.ws.pos = list(r.ws.pos)
                         r.ws.pos[0] = .43 - offset  # Fixed physical stop, independent of command.
-                    elif title == MOVE and len(r.commands) == 3:
-                        r.ws.pos = [.43, *r.ws.pos[1:]]  # Stop released; reached the original goal.
+                    # Once released, FakeSocket follows the command (including any overshoot).
 
                 r.ws.fault = residual
                 steps = [('down', [.43, *START[1:]]), *STEPS[1:]]
-                if misses == 2:
+                with self.assertRaises(ValueError) as error:
                     await job.transfer(obs, steps)
-                    self.assertEqual([c['title'] for c in r.commands[:4]], [MOVE]*3 + [CLAW])
-                    self.assertFalse(job.motion_blocked)
-                else:
-                    with self.assertRaises(ValueError) as error:
-                        await job.transfer(obs, steps)
-                    self.assertEqual([m['title'] for m in r.commands], [MOVE]*count)
-                    self.assertTrue(job.motion_blocked)
-                    if offset == .005:
-                        self.assertIn('5.00 mm, 0.0000 rad', str(error.exception))
+                self.assertEqual([m['title'] for m in r.commands], [MOVE]*count)
+                self.assertTrue(job.motion_blocked)
                 if offset == .005:
-                    for c, x in zip(r.commands[:3], (.43, .435, .438)):
+                    mm = 8 if misses == 2 else 5
+                    self.assertIn(f'{mm:.2f} mm, 0.0000 rad', str(error.exception))
+                    for c, x in zip(r.commands, (.43, .435, .438)):
                         self.assertAlmostEqual(c['data']['pos'][0], x)
+
+    async def test_transfer_never_compensates_below_descent_goal(self):
+        obs = await self.job.observe()
+        self.commands.clear()
+        goal = [.42, .26, .31, *START[3:]]
+
+        def obstacle(title, reply):
+            if title == MOVE:
+                self.ws.pos = self.ws.pos.copy()
+                self.ws.pos[2] = max(self.ws.pos[2], goal[2]+.005)
+
+        self.ws.fault = obstacle
+        with self.assertRaises(ValueError):
+            await self.job.transfer(obs, [('down', goal), *STEPS[1:]])
+        self.assertTrue(self.job.motion_blocked)
+        self.assertEqual([m['title'] for m in self.commands], [MOVE])
+        self.assertAlmostEqual(self.commands[0]['data']['pos'][2], goal[2])
+
+    async def test_descent_overshoot_blocks_unsafe_next_segment(self):
+        obs = await self.job.observe()
+        self.commands.clear()
+        goal = [.47, .26, .312, *START[3:]]
+
+        def overshoot(title, reply):
+            if title == MOVE and len(self.commands) == 1:
+                self.ws.pos = self.ws.pos.copy()
+                self.ws.pos[2] = .310
+
+        self.ws.fault = overshoot
+        with self.assertRaises(ValueError):
+            await self.job.transfer(obs, [('down', goal), *STEPS[1:]])
+        self.assertTrue(self.job.motion_blocked)
+        self.assertEqual([m['title'] for m in self.commands], [MOVE])
+        self.assertGreaterEqual(self.commands[0]['data']['pos'][2], goal[2])
+
+    async def test_press_guard_refusal_vs_lost_ack(self):
+        steps = [('pre_contact', [.42, .26, .31, *START[3:]]),
+                 ('press', [.42, .26, .30, *START[3:]]), ('hold', .1), ('retract', START)]
+        for sent in (False, True):
+            with self.subTest(sent=sent), fake_robot() as r:
+                job = motion.Motion(r, CFG, asyncio.Event())
+                obs = await job.observe_closed()
+                r.commands.clear()
+
+                def guard():
+                    if r.commands and not sent:
+                        raise ValueError('expired before press')
+
+                def lose_ack(title, reply):
+                    if title == MOVE and len(r.commands) == 2:
+                        raise asyncio.TimeoutError
+
+                job.before_send = guard
+                r.ws.fault = lose_ack
+                with self.assertRaises(MoveError if sent else ValueError):
+                    await job.press(obs, steps)
+                self.assertEqual([m['title'] for m in r.commands], [MOVE]*(2 if sent else 1))
+                self.assertAlmostEqual(r.commands[-1]['data']['pos'][2], .30 if sent else .31)
+                self.assertIs(job.motion_blocked, sent)
 
     async def _endpoint(self, goal, right=RIGHT, **kwargs):
         await self.job.observe()
