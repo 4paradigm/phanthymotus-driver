@@ -117,6 +117,36 @@ class HandoffTests(unittest.TestCase):
         self.assertEqual(self.operations, ["stop_app", "start_app"])
         self.assertIsNone(self.card.process)
 
+    def test_confirmed_listener_after_lost_restore_reply_preserves_replay_and_stop(self):
+        def lost_reply(action):
+            self.request(action)
+            if action == "start_app":
+                raise OSError("reply lost after the manager started the service")
+
+        with patch("agibot.A3.teleop_motion_player._request", side_effect=lost_reply):
+            self.assertEqual(self.start()["state"], "ready")
+            self.assertEqual(self.play()["status"], "completed")
+            self.assertFalse(self.card.restore_pending)
+            self.assertEqual(self.start()["state"], "ready")
+            stopped = self.card.dispatch("stop", {})
+            self.assertEqual(stopped["state"], "idle")
+            self.assertIsNone(stopped["motion_player"]["error"])
+            self.assertFalse(self.card.restore_pending)
+            self.card.stop()
+        self.assertEqual(self.operations, ["stop_app", "start_app"] * 2)
+
+    def test_missing_stop_ack_does_not_start_tracking_even_if_port_closed(self):
+        def lost_reply(action):
+            self.request(action)
+            if action == "stop_app":
+                raise OSError("lost stop acknowledgement")
+
+        with patch("agibot.A3.teleop_motion_player._request", side_effect=lost_reply):
+            self.assertEqual(self.start()["error"], "motion_player_stop_app_failed")
+        self.card._rpc.assert_not_called()
+        self.assertEqual(self.operations, ["stop_app", "start_app"])
+        self.assertIsNone(self.card.process)
+
     def test_cancel_during_initial_start_uses_stop_receipt(self):
         entered = threading.Event()
         def rpc(action, args, timeout):

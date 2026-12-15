@@ -8,6 +8,10 @@ import time
 
 
 _MDU = "10.42.10.12"
+# MDU allows 10 s for StopProcess. The RPC port can close several seconds
+# before that request completes, while the manager still rejects start_app.
+_APP_REQUEST_S = 12
+_SSH_TIMEOUT_S = _APP_REQUEST_S + 3  # 2 s connect timeout plus process overhead
 _TRANSITION_S = 1.5
 _SSH = (
     "/usr/bin/nsenter", "-t", "1", "-r", "--",
@@ -22,7 +26,7 @@ _SSH = (
 # redirects, and keep the response code separate from the JSON response body.
 _POST = (
     'test "$(/usr/bin/hostname -s)" = mdu && exec /usr/bin/curl -q --silent '
-    "--noproxy '*' --max-redirs 0 --max-time 2 --max-filesize 8192 "
+    f"--noproxy '*' --max-redirs 0 --max-time {_APP_REQUEST_S} --max-filesize 8192 "
     "--request POST --header 'Content-Type: application/json' "
     """--data '{"app_name":"motion_player"}' --write-out '\\n%{http_code}' """
     "http://127.0.0.1:50080/json/"
@@ -35,7 +39,7 @@ def _request(action):
         raise ValueError("invalid_motion_player_action")
     result = subprocess.run(
         [*_SSH, _COMMANDS[action]], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL, env={"PATH": "/usr/bin:/bin"}, cwd="/", timeout=5, check=True,
+        stderr=subprocess.DEVNULL, env={"PATH": "/usr/bin:/bin"}, cwd="/", timeout=_SSH_TIMEOUT_S, check=True,
     )
     body, _, code = result.stdout.rstrip().rpartition(b"\n")
     if code != b"200" or len(body) > 8192:
@@ -102,7 +106,9 @@ class MotionPlayerHandoff:
                 break
             time.sleep(min(.1, remaining))
         self._status = {**self._status, "owned": state != "active", "state": state}
-        if failed:
+        # As in restore(), a live listener already satisfies handback. Taking
+        # control still requires both the stop acknowledgement and a closed port.
+        if failed and not (action == "start_app" and state == "active"):
             self._fail(f"motion_player_{action}_failed")
         if state == "unknown":
             self._fail("motion_player_status_unverifiable")

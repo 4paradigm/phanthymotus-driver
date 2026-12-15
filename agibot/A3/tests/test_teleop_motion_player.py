@@ -2,6 +2,7 @@
 
 import errno
 from pathlib import Path
+import shlex
 import subprocess
 import sys
 import unittest
@@ -108,12 +109,24 @@ class HandoffTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "start_app_timeout"):
             self.handoff.restore()
         self.assertTrue(self.handoff.owned)
-        with self.assertRaisesRegex(RuntimeError, "start_app_failed"):
-            self.handoff.restore()
+        self.handoff.restore()
         self.assertFalse(self.handoff.owned)
         self.assertEqual(self.handoff.status()["state"], "active")
+        self.assertIsNone(self.handoff.status()["error"])
         self.handoff.restore()
         self.assertEqual(self.request.call_count, 3)
+
+    def test_lost_start_reply_without_listener_stays_pending(self):
+        self.probe.side_effect = ["active", "stopped", "stopped", "stopped", "stopped", "active"]
+        self.request.side_effect = [None, RuntimeError("motion_player_request_rejected"), None]
+        self.handoff.acquire()
+        with self.assertRaisesRegex(RuntimeError, "start_app_failed"):
+            self.handoff.restore()
+        self.assertTrue(self.handoff.owned)
+        self.assertEqual(self.handoff.status()["state"], "stopped")
+        self.handoff.restore()
+        self.assertFalse(self.handoff.owned)
+        self.assertEqual(self.request.call_args_list, [call("stop_app"), call("start_app"), call("start_app")])
 
     def test_delayed_transition_waits_for_port(self):
         self.probe.side_effect = ["active", "unknown", "active", "stopped"]
@@ -158,7 +171,12 @@ class TransportTest(unittest.TestCase):
             self.assertTrue(args[-1].endswith("http://127.0.0.1:50080/json/" + action))
             self.assertFalse(options.get("shell"))
             self.assertTrue(options["check"])
-            self.assertLessEqual(options["timeout"], 5)
+            # The MDU allows 10 s for stopping. Field replies took 4.17–5.21 s.
+            curl = shlex.split(args[-1])
+            http_timeout = float(curl[curl.index("--max-time") + 1])
+            self.assertGreater(http_timeout, 10)
+            self.assertGreater(options["timeout"], http_timeout + 2)
+            self.assertLessEqual(options["timeout"], 15)
             self.assertEqual(options["env"], {"PATH": "/usr/bin:/bin"})
 
     @patch.object(mp.subprocess, "run")
