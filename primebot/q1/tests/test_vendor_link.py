@@ -231,6 +231,7 @@ class VendorLinkTest(unittest.TestCase):
             pending.result(timeout=1)
             self.assertFalse(link.reserve_teaching("tracking"))
             link._route(("done", "m", "completed", {}))
+            link.cancel()
             for probe in ({"body_idle": False}, {}, {"body_idle": True}):
                 claim = pool.submit(link.reserve_teaching, "record")
                 kind, rid, _, _ = sent.get(timeout=1)
@@ -246,10 +247,14 @@ class VendorLinkTest(unittest.TestCase):
             self.assertFalse(link.request("motion", ("wave", "m3"), 1)["motion_request_sent"])
             self.assertFalse(link.request("stop_motion", None, 1)["mode_request_sent"])
             self.assertTrue(sent.empty())
-            for kind, payload in (("status", None), ("light", {}),
+            for kind, payload in (("tts", ("get_volume", {})), ("status", None), ("light", {}),
                                   ("locomotion", ("info", {})), ("locomotion", ("stop_move", {}))):
                 control = pool.submit(link.request, kind, payload, 1)
                 _, rid, _, _ = sent.get(timeout=1)
+                if kind == "tts":
+                    # Neither the teaching probe nor speech may clear motion cancellation.
+                    self.assertTrue(link._cancel.is_set())
+                    self.assertFalse(link.busy())
                 link._route(("reply", rid, {"state": "ready"}))
                 self.assertEqual(control.result(timeout=1)["state"], "ready")
 

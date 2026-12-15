@@ -13,10 +13,11 @@ from preset_postures import PresetPosturesCard
 from loco import LocoCard
 from loco_state import LocoStateCard
 from vendor_link import VendorLink, run_link
+from tts import NativeTtsCard
 from vision_capture import VisionCaptureCard
 
 def build_plugins(config, namespace, ros, *, tools_changed=None):
-    # Battery, light, presets and locomotion share the link. Recording has its own worker.
+    # Battery, light, presets, TTS and locomotion share the link. Recording has its own worker.
     # The microphone publishes straight to the core domain.
     state = LocoStateCard(namespace, ros)
     link = VendorLink(config["ros"]["robot_domain_id"],
@@ -28,6 +29,7 @@ def build_plugins(config, namespace, ros, *, tools_changed=None):
         LedCard(link, config.get("light", {})),
         PresetPosturesCard(link),
         ActionRecordingCard(config["ros"]["robot_domain_id"], motion_link=link, tools_changed=tools_changed),
+        NativeTtsCard(link),
         mic,
         LocoCard(link),
         JointsCard(namespace, ros, config["ros"]["robot_domain_id"]),
