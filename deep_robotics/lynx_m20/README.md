@@ -34,39 +34,64 @@ Dockerfile 会在解压和编译前再次校验 SHA256。归档内保留上游 `
 
 ## 型号边界
 
-部署环境变量 `M20_MODEL_VARIANT` 优先于 YAML 的 `model_variant`；公共镜像保留 `standard` 默认值。M20 Pro 真机部署应明确设置 `M20_MODEL_VARIANT=pro`，使里程计、导航及设备注册名称与实际型号一致。非法型号值会在硬件节点初始化前报错，不静默降级。供应商文档明确建图、定位和内置导航仅 M20 Pro 支持，因此标准版不会注册导航工具。建图由 Pro 机载 `drmap` 命令管理，不通过本 Driver 远程执行高权限 shell。
+默认 `model_variant: standard`。供应商文档明确建图、定位和内置导航仅 M20 Pro 支持，因此标准版不会注册导航工具。建图由 Pro 机载 `drmap` 命令管理，不通过本 Driver 远程执行高权限 shell。
 
 供应商文档未提供舞蹈、自定义特技或关节位置控制接口，本 Driver 不虚构这些能力。
 
+## 标准部署与共享运行时
+
+- 使用公司 Dashboard / PR 镜像部署流程；镜像内的 `/deploy/service.yml` 是正式部署契约。使用 host 网络、只读 fleet DDS profile、固定 Driver ID 与有界日志。
+- 本体 ROS Domain 0 由内核到 basic_server 的路由选择机器人侧 IPv4 地址（已知 10.21.31.0/24 或 10.21.33.0/24），不允许回退到全网卡。独立 spawn 进程负责 Core Domain 42，仅绑定 127.0.0.1；父进程不创建 Core DDS context。缺失/非法 profile 或路由时启动失败，避免不隔离的 DDS。共享进程异常退出时 Driver 进入原有停止/容器重启流程。
+- 现场 M20 Pro 在公司 Compose 项目的持久部署环境中明确设置 `M20_MODEL_VARIANT=pro`，启动时环境变量优先于镜像配置；未设置时保持 standard 兼容。禁止用 Standard 镜像默认值替代现场 Pro 确认。不要直接修改运行容器的配置。Core 侧部署配置应核对实际生效值。
+- 各 Card 在组装阶段通过共享 `nodes.core.create_publisher` 注册 Topic，Bridge 启动前完成注册。连续数据采用有界最新值队列，运动事件保留已入队顺序，队满拒绝新事件并记录丢弃；不是可靠持久化事件总线。后续音频输入/控制订阅需独立验证其队列和生命周期，不能直接假定与输出等价。
+- 保留原有 Card、Topic 格式、原厂协议与控制路径。选配气体/云台授权及 Secret 由对应适配层声明，不纳入通用 Runtime。
+- Card 生命周期与业务动作分离：`info`/`start`/`stop` 分别按公司契约返回 `ready`、`ready`（流式可为 `running`）、`idle`；不得把通用启停映射为充电、导航或休眠命令。实际充电使用 `start_charging`/`stop_charging`（原 `start`/`stop` 名称保留给生命周期），实际运动停止使用 `stopmotion`，运动 Card 的生命周期停止仍执行安全停止。共享状态/运动事件发布器由 bundle 管理，Canvas 停止不会关闭其他 Card 的共享资源；该响应不证明硬件已停止发布。独立采样、录音或控制资源必须按各自 Card 契约验证停止及释放。
+- 新增或迁移 Card 必须通过生命周期/业务命令分离、共享资源所有权、显式业务动作与错误参数回归测试。注册和生命周期通过不代表真实硬件功能验收通过。
+- 回滚：使用公司部署入口恢复之前核验的镜像与持久配置；同一设备只运行一个完整 Driver。公共契约检查：`python scripts/check_service_yml.py deep_robotics/lynx_m20`，回归：`python -m unittest discover -s tests -p 'test_lynx_m20*.py'`。
+
 ## 验证状态
 
-机器人已到位。2026-12-11 在 M20 Pro GOS 对 `host_health` 候选代码完成隔离式只读真机验证：真实 procfs/sysfs/rootfs 指标、临时 MCP query/start/stop/restart，以及 Core 跨容器 DDS 数据流通过；共收到 7 帧，停止期间 0 帧。该测试未切换正式镜像，生产 MCP 当前仍未注册本轮候选 `host_health`；官方镜像、生产 MCP 与 Dashboard/Canvas 验收仍待完成。其他 Fast DDS 状态机、速度方向、选配件、充电及 Pro 导航仍需各自独立真机验真。首次联调前请确认系统版本为 V1.1.8、外接主机接入 `10.21.31.x` 或 `10.21.33.x` 网段，并确保没有与 `planner` 或 `charge_manager` 并发发布 `/NAV_CMD`。
+协议编解码、能力契约、配置和 Python 语法可在开发机验证；本次公共运行时的精确镜像尚待正式真机回归，Fast DDS 发现、真实状态机、速度方向、选配件存在性、充电及 Pro 导航仍需真机验真。首次联调前请确认系统版本为 V1.1.8、外接主机接入 `10.21.31.x` 或 `10.21.33.x` 网段，并确保没有与 `planner` 或 `charge_manager` 并发发布 `/NAV_CMD`。
 
-## host_health
+## Battery
 
-Registered by default, including when an older configuration omits the `host_health` section. Set `host_health.enabled: false` to disable the card explicitly. Use the `query` action to read current metrics.
+The read-only `battery` sensor uses `/BATTERY_DATA` (`drdds/msg/BatteryData`)
+in the robot domain and publishes JSON on `/{namespace}/state/battery` in the
+Core domain. Use `query` for the latest sample and `info` for source and stream
+status. Canvas `start` and `stop` control publication. Set
+`battery.enabled: false` to omit the card.
 
-Read Linux procfs CPU delta, memory, thermal zones, root filesystem capacity and raw fan PWM on demand and in the periodic data stream. `pwm_raw` is read only from the container-visible `/sys/class/hwmon`; only the single `pwmfan` device's `pwm1` (0–255) is accepted. The GOS Driver container exposes `/sys` as a read-only sysfs mount; the Card never writes PWM or fan-control attributes. Missing, invalid or ambiguous values are null. It is not RPM, and no fan control is exposed. No remote SSH or arbitrary commands. Scope explicitly driver-visible, not proven host identity. Historical CPU104/106 types absent in pinned message package; remote AOS/NOS remain unknown, no fabricated three-host results.
-The live DDS stream intentionally uses a compact flat view for the existing Canvas renderer: `cpu_usage_pct`, `mem_used_pct`, `mem_used_gib`, `mem_total_gib`, `disk_used_pct`, `disk_used_gib`, `disk_total_gib`, `max_temp_c`, `soc_temp_c`, `gpu_temp_c`, `npu_temp_c`, and `pwm_raw` (not RPM). Memory/disk capacities use GiB (2^30 bytes). Temperatures are measured zones, not inferred CPU readings. Missing measurements are null, including error samples, and AOS/NOS remain unknown. MCP `query` and `info` preserve the original full-precision raw schema (byte counts and all thermal zones). The stream keeps its topic, data/json format, and lifecycle but changes its payload from nested raw diagnostics to flat display fields. Consumers needing the raw diagnostics should use MCP. No Core/front-end changes.
+The card reports SOC and confirmed units per slot (V, A, Ah). Empty slots
+report null SOC. The source timestamp is populated when the vendor sets it.
+Receipt time and freshness use the local wall and monotonic clocks,
+respectively. After three seconds without a frame, the card reports stale
+and clears measurements until a new frame arrives. The stream follows
+the BMS cadence (about 1 Hz). Aggregate SOC and temperature unit are unknown.
+The monitor and topic contract are based on PR #799.
 
-
-## 热像预览与抓拍
-
-- Card 默认禁用；经批准挂载设备凭据和证书后，显式启用 `thermal_camera.enabled`。
-- 预览循环从已验证的通道 201 原生 JPEG 接口读取新帧并发布到现有 `image/jpeg` Topic；没有携带凭据的 RTSP URL 或 FFmpeg 子进程。实际帧率取决于设备响应，连续三次失败后停止，`stop` 等待线程退出。
-- `snapshot` 单独获取一张原生 JPEG，检查最大 8 MiB 与 SOF 尺寸，发布到 `/snapshot`；不把灰度热图或叠字当测温矩阵。
-- HTTPS 通过只读挂载的设备证书与证书 CN 校验，凭据不进入进程参数。真机短时 Card 预览取得三张不同的 1920×1080 热像帧、正确停止并完成独立抓拍；正式镜像、MCP/Core/Canvas 和人工验收仍待做。
-
-## network_status
-
-Driver 网络命名空间的只读状态卡默认注册，`network_status.enabled: false` 可显式禁用。`query/info` 保留每个接口和路由的原始结构；启动后的 DDS 流输出适合 Canvas 展示的扁平标量，不改变网络配置。可选网关 ICMP 探测默认关闭，仅在显式启用后按需查询。
-
-
-## Optional HIKMICRO deployment files
-
-The standard `service.yml` does not enable any HIKMICRO hardware. The image also ships `/deploy/hikvision.override.yml` as an explicit Compose override for an approved HIKMICRO deployment. Supply absolute paths to three existing host files using `M20_HIKVISION_CREDENTIAL_FILE` (credential JSON), `M20_HIKVISION_CA_FILE` (device certificate) and `M20_HIKVISION_CONFIG_FILE` (complete Driver YAML based on this image's config). All mounts are read-only and missing files are not silently created. The override sets `CONFIG_PATH=/run/secrets/m20_hikvision_driver.yaml` and Pro model selection; preserve the standard DDS service configuration. Enable only the Card being tested in that complete YAML; keep PTZ controls disabled until onsite safety checks pass. No credential values belong in Git, PR descriptions or shell arguments.
-
-Use this override only through the approved Compose/Dashboard route. The project container workbench now has an opt-in HIKMICRO configuration panel for these three existing files. It validates the complete JSON configuration (also valid YAML), adds only the three read-only mounts and checks them after startup. Its 40 local tests pass; real Driver replacement through that path remains to be verified. Merely switching the image without preparing these files does not enable the hardware. Do not hand-edit company-generated Compose files. With the process-isolated bridge enabled, the parent runtime skips Core-domain participant creation; only the spawned child uses the fleet loopback profile.
+## HIKMICRO optical and thermal video
 
 
-The normal `service.yml` now consumes the three `M20_HIKVISION_*_FILE` host-path variables directly. When unset, read-only `/dev/null` placeholders leave hardware disabled and preserve the image's default config. To activate an approved complete configuration, also set `M20_HIKVISION_CONFIG_PATH=/run/secrets/m20_hikvision_driver.yaml`. Set these deployment environment values before company Compose/Dashboard creation; the separately shipped override is an alternative for an explicitly composed deployment, not an automatically loaded fragment. The project workbench validates the same concrete files and supplies the equivalent mounts/CONFIG_PATH directly.
+The optional Pro cards use separate physical inputs. `inspection_camera`
+previews RTSP 102 (704×576) and snapshots ISAPI 101 (2688×1520).
+`thermal_camera` previews RTSP 202 (640×512) and snapshots ISAPI 201
+(1920×1080). RTSP 101 and 201 are the corresponding main streams. Leave
+the device PIP mode set to its existing `normal` mode for independent views.
+
+Enable each card explicitly in the approved Pro configuration and mount its
+existing HIKMICRO credential JSON and TLS certificate read-only. The
+two previews publish `image/jpeg` on distinct Card topics. Use `start`,
+`info` and `stop` on each Card, then open the corresponding Canvas topic.
+`snapshot` publishes an on-demand full-resolution image on that Card's
+`/snapshot` topic, even while preview is stopped. The thermal image shows
+the device palette and overlays. For numeric temperature data use the
+separate thermometry interface.
+
+`preview_width` and `preview_height` bound the output without cropping or
+upscaling. `target_fps` caps preview rate without generating repeated frames.
+`jpeg_fallback` is disabled by default. When enabled, a failing RTSP stream
+can temporarily publish low-rate ISAPI JPEGs; `info` then reports
+`source=jpeg_fallback` and `degraded=true`. Each Card reconnects and releases
+its own decoder. It uses the existing credential Secret for Digest RTSP and
+the verified certificate for HTTPS snapshot requests. The decoder's
+credential input stays on its private stdin and is absent from process args.
