@@ -1,6 +1,7 @@
 """Motus actions for the Q1 walking controller."""
 import math
 import multiprocessing
+import os
 from uuid import uuid4
 
 from common.vendor_runtime import action_schema, tool
@@ -14,7 +15,7 @@ FIELDS = {
     "vx": ("前进速度（m/s，负值后退）", -0.5, 0.5, 0),
     "vy": ("左移速度（m/s，负值右移）", -0.5, 0.5, 0),
     "vyaw": ("左转角速度（°/s，负值右转）", -MAX_YAW_DEG_S, MAX_YAW_DEG_S, 0),
-    "duration": ("持续时间（秒）", 0.1, 5, 1),
+    "duration": ("名义时长（秒），标定速度下按方向调整发令时长，最长 5 秒", 0.1, 5, 1),
 }
 RELATIVE_TOOL = "loco_relative_move"
 TIMED = {"move": (list(FIELDS), "定时移动")}
@@ -31,6 +32,38 @@ CONTROLS = {
 }
 
 
+def timed_publish_duration(vx, vy, vyaw, duration):
+    """Map nominal seconds to command seconds at the calibrated single-axis speeds."""
+    if vy or (vx and vyaw):
+        return duration
+    if abs(vyaw) == 45:
+        key, default = ("Q1_LEFT_TURN_SCALE", 1.24) if vyaw > 0 else ("Q1_RIGHT_TURN_SCALE", 1.30)
+        scale = float(os.getenv(key) or default)
+        if not math.isfinite(scale) or scale < 0.1:
+            raise ValueError(f"{key} must be finite and at least 0.1")
+        return min(5.0, max(0.1, duration * scale))
+    if abs(vx) != 0.20:
+        return duration
+
+    # The middle anchor is 49 cm forward or 80 cm backward at 0.20 m/s.
+    if vx > 0:
+        key, middle, default = "Q1_FORWARD_TIMES_S", 2.45, "1.565,2,4.468"
+    else:
+        key, middle, default = "Q1_REVERSE_TIMES_S", 4.0, "2.573,4.133333333333333,5"
+    first, mid, last = map(float, (os.getenv(key) or default).split(","))
+    if not 0.1 <= first <= mid <= last <= 5:
+        raise ValueError(f"{key} must contain three nondecreasing times in [0.1, 5]")
+    if duration > middle:
+        return mid + (last - mid) * (duration - middle) / (5 - middle)
+
+    # Extend the first segment to 1 s, then taper to the minimum command at 0.1 s.
+    slope = (mid - first) / (middle - 2)
+    if duration < 1:
+        at_one = max(0.1, first - slope)
+        return 0.1 + (at_one - 0.1) * (duration - 0.1) / 0.9
+    return max(0.1, first + slope * (duration - 2))
+
+
 def move_parameters(args):
     values = {}
     for key, (label, minimum, maximum, default) in FIELDS.items():
@@ -44,6 +77,7 @@ def move_parameters(args):
         values[key] = float(value)
     if not any(values[key] for key in ("vx", "vy", "vyaw")):
         raise ValueError("至少填写一个非零速度，停车请使用 stop_move")
+    values["publish_duration"] = timed_publish_duration(**values)
     return values
 
 

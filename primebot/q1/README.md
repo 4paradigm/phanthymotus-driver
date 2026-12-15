@@ -79,7 +79,7 @@ The canvas exposes two locomotion actuators. Both use the Q1 base and return an 
 
 | Card | Action | Input and result |
 |---|---|---|
-| `loco` | `move` | Body-frame `vx`, `vy` (m/s), `vyaw` (°/s) and `duration` (0.1–5 s). After translation with zero yaw rate, the result includes commanded displacement and, when odometry is available, measured displacement and per-axis error. |
+| `loco` | `move` | Body-frame `vx`, `vy` (m/s), `vyaw` (°/s) and nominal `duration` (0.1–5 s). The [timing calibration](移动控制验证事项.md#定时移动标定) adjusts the publish time for straight travel at ±0.20 m/s and in-place turns at ±45°/s. After translation with zero yaw rate, the result includes commanded displacement and, when odometry is available, measured displacement and per-axis error. |
 | `loco_relative_move` | `move_distance` | `x_m` forward, `y_m` left, relative to the starting pose. Negative values move backward or right. Both axes can be set for diagonal travel while holding the starting heading. Straight forward travel (`x_m > 0`, `y_m = 0`) supports 0.30–1.00 m. Other translation targets support 0.10–1.00 m. |
 | `loco_relative_move` | `rotate` | Signed in-place `angle_deg` (positive left, absolute range 5–180°). |
 

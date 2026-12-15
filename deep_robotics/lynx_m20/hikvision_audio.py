@@ -15,7 +15,10 @@ import time
 import xml.etree.ElementTree as ET
 from pathlib import Path, PurePosixPath
 
+from requests import exceptions as http_errors
 from requests.adapters import HTTPAdapter
+
+from audio_common import FRAME_BYTES
 
 
 class DeviceTLSAdapter(HTTPAdapter):
@@ -36,10 +39,15 @@ class DeviceTLSAdapter(HTTPAdapter):
         options["ssl_context"] = self.device_context
         return host, options
 
-from audio_common import FRAME_BYTES
-
 WIRE_BYTES = FRAME_BYTES // 4
+# Core TTS begins with five 100 ms frames; retain that bounded prebuffer.
+MAX_QUEUE_FRAMES = 40
+MAX_QUEUE_AGE = 0.8
 CHANNEL = "/ISAPI/System/TwoWayAudio/channels/1"
+
+
+class AudioStreamEnded(OSError):
+    """An established audio stream ended without an explicit stop."""
 
 
 def _encode(sample):
@@ -103,6 +111,8 @@ class HikvisionTransport:
         if len(raw) > 8192:
             raise ValueError("invalid credential file")
         pair = json.loads(raw)
+        if not isinstance(pair, dict):
+            raise ValueError("invalid device credentials")
         values = (pair.get("username"), pair.get("password"))
         if not all(isinstance(v, str) and v for v in values):
             raise ValueError("invalid device credentials")
@@ -114,7 +124,7 @@ class HikvisionTransport:
             name = self.config.get("tls_server_name")
             if (not ca_file.is_absolute() or ca_file.parent != PurePosixPath("/run/secrets")
                     or not isinstance(name, str) or not name or len(name) > 253
-                    or any(char in name for char in "/\\:@?#")):
+                    or any(char in name for char in "/\\:@?#\r\n")):
                 raise ValueError("HTTPS requires mounted device certificate and TLS name")
             session.verify = str(ca_file)
             host = str(ipaddress.IPv4Address(self.config.get("host", "10.21.31.64")))
@@ -133,6 +143,8 @@ class HikvisionTransport:
             raw = response.raw.read(65537, decode_content=True)
         if len(raw) > 65536:
             raise ValueError("oversize ISAPI response")
+        if b"<!DOCTYPE" in raw.upper() or b"<!ENTITY" in raw.upper():
+            raise ValueError("unsupported ISAPI XML declaration")
         root = ET.fromstring(raw)
         if _fields(root).get("statusCode", "1") not in ("0", "1"):
             raise OSError("ISAPI operation rejected")
@@ -177,8 +189,9 @@ class HikvisionTransport:
             _, check = self._xml("GET", CHANNEL)
             if any(_fields(check).get(k) != v for k, v in target.items()):
                 raise OSError("temporary audio configuration readback mismatch")
-            self._xml("PUT", CHANNEL + "/open", b"")
+            # The device may apply the open even if its response is lost.
             self.opened = True
+            self._xml("PUT", CHANNEL + "/open", b"")
         except Exception:
             self.close()
             raise
@@ -223,7 +236,7 @@ class HikvisionTransport:
                         emit(bytes(buffer[:WIRE_BYTES]))
                         del buffer[:WIRE_BYTES]
         if not stop.is_set():
-            raise OSError("audio input ended unexpectedly")
+            raise AudioStreamEnded("audio input ended unexpectedly")
 
     def transmit(self, stop, frame):
         import requests
@@ -247,7 +260,7 @@ class HikvisionTransport:
                     if response.status_code != 200:
                         raise OSError("audio output HTTP " + str(response.status_code))
                     if not stop.is_set():
-                        raise OSError("audio output ended unexpectedly")
+                        raise AudioStreamEnded("audio output ended unexpectedly")
             except (requests.ConnectionError, requests.Timeout):
                 if not stop.is_set():
                     raise
@@ -272,7 +285,10 @@ class AudioSession:
     @staticmethod
     def _initial():
         return {"state": "idle", "frames": 0, "frames_dropped": 0,
-                "last_frame_at": None, "last_error": None, "transport_end": None}
+                "last_frame_at": None, "last_error": None, "transport_end": None,
+                "buffer_frames": 0, "buffer_high_water_frames": 0,
+                "max_queue_wait_ms": 0, "frames_expired": 0, "chunks_rejected": 0,
+                "reconnect_attempts": 0}
 
     def info(self, direction):
         with self._lock:
@@ -290,10 +306,12 @@ class AudioSession:
         except Exception as exc:
             self._cleanup_error = type(exc).__name__
 
-    def start(self, direction, emit=None):
+    def start(self, direction, emit=None, *, cancelled=None):
         if direction not in ("rx", "tx") or (direction == "rx" and not callable(emit)):
             raise ValueError("invalid audio direction")
         with self._api, self._lock:
+            if cancelled is not None and cancelled.is_set():
+                return self.info(direction)
             if direction in self._workers:
                 return self.info(direction)
             if self._cleanup_error:
@@ -307,14 +325,17 @@ class AudioSession:
                 except Exception:
                     # Transport.open is responsible for rolling back partial setup.
                     # A retained original snapshot indicates cleanup is unresolved.
-                    if getattr(self.transport, "original", None) is not None:
+                    if getattr(self.transport, "original", None) is not None or getattr(self.transport, "opened", False):
                         self._open = True
                         self._cleanup_error = "open_rollback_unconfirmed"
                     raise
+            if cancelled is not None and cancelled.is_set():
+                self._close_if_idle()
+                return self.info(direction)
             self._stats[direction] = self._initial()
             self._stats[direction]["state"] = "starting"
             cancel = threading.Event()
-            pending = queue.Queue(maxsize=32)
+            pending = queue.Queue(maxsize=MAX_QUEUE_FRAMES)
             thread = threading.Thread(target=self._run,
                                       args=(direction, cancel, pending, emit),
                                       name="m20-audio-"+direction, daemon=True)
@@ -324,38 +345,64 @@ class AudioSession:
 
     def _run(self, direction, cancel, pending, emit):
         state = self._stats[direction]
-        buffer = bytearray()
         def counted():
-            with self._lock:
-                state["state"] = "running"
-                state["frames"] += 1
-                state["last_frame_at"] = time.time()
+            state["state"] = "running"
+            state["frames"] += 1
+            state["last_frame_at"] = time.time()
+
         def receive(data):
             if not cancel.is_set():
                 emit(ulaw_to_pcm(data))
-                counted()
-        def frame():
-            while len(buffer) < FRAME_BYTES:
-                try:
-                    buffer.extend(pending.get_nowait())
-                except queue.Empty:
-                    break
-            chunk = bytes(buffer[:FRAME_BYTES])
-            del buffer[:FRAME_BYTES]
-            if chunk and not cancel.is_set():
-                counted()
-            elif not cancel.is_set():
                 with self._lock:
+                    if not cancel.is_set():
+                        counted()
+
+        def frame():
+            with self._lock:
+                if not cancel.is_set():
                     state["state"] = "running"
-            return pcm_to_ulaw(chunk.ljust(FRAME_BYTES, b"\0") if not cancel.is_set() else bytes(FRAME_BYTES))
+                    while not pending.empty():
+                        queued_at, chunk = pending.get_nowait()
+                        state["buffer_frames"] = pending.qsize()
+                        age = time.monotonic() - queued_at
+                        if age > MAX_QUEUE_AGE:
+                            state["frames_expired"] += 1
+                            state["frames_dropped"] += 1
+                            continue
+                        state["max_queue_wait_ms"] = max(state["max_queue_wait_ms"], round(age * 1000))
+                        counted()
+                        return pcm_to_ulaw(chunk)
+            return b"\xff" * WIRE_BYTES
+
         try:
-            if direction == "rx":
-                end = self.transport.receive(cancel, receive)
-            else:
-                end = self.transport.transmit(cancel, frame)
-            if not cancel.is_set():
-                raise OSError("audio worker ended unexpectedly")
-            state["transport_end"] = end
+            for attempt in range(3):
+                if cancel.is_set():
+                    break
+                try:
+                    if direction == "rx":
+                        end = self.transport.receive(cancel, receive)
+                    else:
+                        end = self.transport.transmit(cancel, frame)
+                    if not cancel.is_set():
+                        raise AudioStreamEnded("audio worker ended unexpectedly")
+                    state["transport_end"] = end
+                    break
+                except (AudioStreamEnded, http_errors.ConnectionError, http_errors.Timeout,
+                        http_errors.ChunkedEncodingError) as exc:
+                    if isinstance(exc, http_errors.SSLError):
+                        raise
+                    if cancel.is_set():
+                        break
+                    if attempt == 2:
+                        raise
+                    with self._lock:
+                        state["state"] = "reconnecting"
+                        state["reconnect_attempts"] += 1
+                        state["frames_dropped"] += pending.qsize()
+                        while not pending.empty():
+                            pending.get_nowait()
+                        state["buffer_frames"] = 0
+                    cancel.wait(0.5 * (attempt + 1))
         except Exception as exc:
             # Only the transport may classify an expected network termination
             # during cancellation. An arbitrary worker error is never success.
@@ -363,6 +410,7 @@ class AudioSession:
         finally:
             with self._lock:
                 state["state"] = "error" if state["last_error"] else "idle"
+                state["buffer_frames"] = 0
                 self._workers.pop(direction, None)
                 self._close_if_idle()
                 if self._cleanup_error:
@@ -373,14 +421,25 @@ class AudioSession:
             item = self._workers.get("tx")
             if not item or item[1].is_set():
                 return False
-            try:
-                if not pcm or len(pcm) % 2 or len(pcm) > 6400:
-                    raise ValueError("invalid PCM payload")
-                item[2].put_nowait(bytes(pcm))
-                return True
-            except (queue.Full, ValueError):
-                self._stats["tx"]["frames_dropped"] += 1
+            state = self._stats["tx"]
+            if not pcm or len(pcm) % 2 or len(pcm) > 6400:
+                state["chunks_rejected"] += 1
                 return False
+            frames = (len(pcm) + FRAME_BYTES - 1) // FRAME_BYTES
+            if state["state"] == "reconnecting":
+                state["frames_dropped"] += frames
+                return False
+            pending = item[2]
+            if pending.qsize() + frames > MAX_QUEUE_FRAMES:
+                state["frames_dropped"] += frames
+                return False
+            now = time.monotonic()
+            for offset in range(0, len(pcm), FRAME_BYTES):
+                frame = pcm[offset:offset + FRAME_BYTES].ljust(FRAME_BYTES, b"\0")
+                pending.put_nowait((now, frame))
+            state["buffer_frames"] = pending.qsize()
+            state["buffer_high_water_frames"] = max(state["buffer_high_water_frames"], state["buffer_frames"])
+            return True
 
     def stop(self, direction):
         with self._api:
@@ -390,13 +449,15 @@ class AudioSession:
                     item[1].set()
                     self._stats[direction]["state"] = "stopping"
             if item:
-                item[0].join(15)
+                item[0].join(25)
                 if item[0].is_alive():
                     with self._lock:
                         self._stats[direction]["state"] = "error"
                         self._stats[direction]["last_error"] = "worker_stop_timeout"
                     return self.info(direction)
             with self._lock:
-                if self._cleanup_error:
+                if self._cleanup_error and item is None:
                     self._close_if_idle()
+                if not self._cleanup_error and direction not in self._workers:
+                    self._stats[direction]["state"] = "idle"
                 return self.info(direction)
