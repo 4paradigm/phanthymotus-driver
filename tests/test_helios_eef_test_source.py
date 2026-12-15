@@ -73,3 +73,60 @@ def test_stream_ends_without_replaying_target(pair, event):
     source._tick()
     assert servo._take() is None
     assert source.dispatch("info", {})["state"] == ("completed" if event == "expired" else "error")
+
+
+def test_micro_preview_and_one_round_trip(pair, monkeypatch):
+    source, servo = pair
+    now = 10.0
+    monkeypatch.setattr(time, "monotonic", lambda: now)
+    source.dispatch("start", {"mode": "micro_z"})
+    with pytest.raises(ValueError):
+        source.dispatch("execute_micro_z", {})
+    preview = source.dispatch("run_test", {})
+    assert preview["peak"][2] == pytest.approx(POSE[2] + 0.003)
+    source._tick()
+    assert servo._take() is None
+    source.dispatch("execute_micro_z", {})
+    source._tick()
+    assert servo._take()["values"] == list(POSE)
+    actual = POSE
+    heights = []
+    for i in range(90):
+        now = 10.1 + i / 20
+        servo._report(state="running", actual_tcp=actual, actual_tcp_stamp_ms=int(time.time() * 1000))
+        source._tick()
+        actual = servo._take()["values"]
+        assert actual[:2] + actual[3:] == list(POSE[:2] + POSE[3:])
+        heights.append(actual[2] - POSE[2])
+    assert min(heights) >= 0
+    assert max(heights) == pytest.approx(0.003)
+    assert heights[40] == pytest.approx(0.003)
+    assert heights[-1] == 0
+    now += 0.06
+    source._tick()
+    assert servo._take() is None
+    assert source.dispatch("info", {})["state"] == "completed"
+
+
+@pytest.mark.parametrize("fault", ["restart", "drift", "timeout", "lag", "rejection"])
+def test_micro_fault_does_not_publish(pair, fault):
+    source, servo = pair
+    source.dispatch("start", {"mode": "micro_z"})
+    source.dispatch("run_test", {})
+    if fault in ("restart", "drift"):
+        if fault == "restart":
+            servo.thread = object()
+        else:
+            servo._report(actual_tcp=(0.251, *POSE[1:]))
+        with pytest.raises(ValueError):
+            source.dispatch("execute_micro_z", {})
+    else:
+        source.dispatch("execute_micro_z", {})
+        if fault == "timeout":
+            source.last_tick -= 0.2
+        elif fault == "lag":
+            servo._report(actual_tcp=(0.252, *POSE[1:]))
+        else:
+            servo._report(command_rejection="rejected")
+    source._tick()
+    assert servo._take() is None

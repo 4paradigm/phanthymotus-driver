@@ -11,7 +11,9 @@ from common.vendor_runtime import action_schema, tool
 
 class EefTestSource:
     PREFIX = "eef_test_source"
-    MODES = ("preview", "missing_obs", "stale_obs", "hold")
+    MODES = ("preview", "missing_obs", "stale_obs", "hold", "micro_z")
+    LIFT_M = 0.003
+    PERIOD_S = 4.0
 
     def __init__(self, namespace, ros2, servo):
         self.ros2 = ros2
@@ -23,6 +25,7 @@ class EefTestSource:
         self.mode = "preview"
         self.seq = 0
         self.session = None
+        self.preview = None
         self.result = {"state": "idle", "sent": 0}
 
     def get_tool(self):
@@ -31,14 +34,15 @@ class EefTestSource:
             "start": ([], "Prepare the source without sending commands"),
             "stop": ([], "Stop publishing immediately"),
             "info": ([], "Inspect the last packet and receiver status"),
-            "run_test": ([], "Run one bounded test; hold can engage ServoL"),
+            "run_test": ([], "micro_z 只预览；hold 会进入 ServoL"),
+            "execute_micro_z": ([], "已确认现场净空和急停：执行一次 world +Z 3 mm 往返"),
         }, {"mode": mode})
         for action in ("start", "stop", "info"):
             schema["x-action-params"].pop(action)
         schema.update({"x-is-dangerous": True,
                        "x-hooks": {key: {"action": "stop"} for key in
                                    ("on_interrupt_motion", "on_interrupt_all")}})
-        definition = tool(self.PREFIX, "actuator", "末端联调：预览、时间戳拒绝或保持实测位姿 2 秒后断流。",
+        definition = tool(self.PREFIX, "actuator", "末端联调：预览、时间戳拒绝、保持或单次 3 mm 微动。",
                           schema, topic_out=self.outputs)
         definition["configSchema"] = {"type": "object", "properties": {"mode": mode}}
         return definition
@@ -67,6 +71,7 @@ class EefTestSource:
             self.node = None
 
     def _finish(self, state, reason):
+        self.preview = None
         self.session = None
         self.result.update(state=state, reason=reason)
 
@@ -86,13 +91,61 @@ class EefTestSource:
             packet["obs_stamp_ms"] = stamp - 1000 if self.mode == "stale_obs" else stamp
         return packet
 
+    def _prepare_micro(self, action, status, pose):
+        now = time.monotonic()
+        session = self.servo.thread
+        if action == "run_test":
+            self.preview = (session, status["side"], tuple(pose), now + 15)
+            peak = list(pose)
+            peak[2] += self.LIFT_M
+            self.result = {"state": "preview", "sent": 0, "side": status["side"],
+                           "frame": "world", "origin": list(pose), "peak": peak,
+                           "return_to_start": True, "valid_seconds": 15}
+            return
+        preview, self.preview = self.preview, None
+        if preview is None:
+            raise ValueError("Preview micro_z first")
+        previous, side, origin, expires = preview
+        if (now >= expires or session is not previous or side != status["side"]
+                or math.dist(origin[:3], pose[:3]) > 0.0005
+                or rotation.angle_between(origin[3:], pose[3:]) > math.radians(0.5)):
+            raise ValueError("Preview expired or arm changed; preview again")
+        self.session, self.side, self.origin = session, side, origin
+        self.last_target = origin
+        self.last_tick = now
+        self.motion_start = None
+        self.deadline = now + 2.0
+        self.result = {"state": "running", "sent": 0, "side": side, "peak_actual_mm": 0.0}
+
+    def _micro_target(self, packet, status, now):
+        actual = packet["values"]
+        if (now - self.last_tick > 0.12 or status.get("command_rejection")
+                or math.dist(actual[:3], self.last_target[:3]) > 0.001
+                or rotation.angle_between(actual[3:], self.origin[3:]) > math.radians(1)):
+            raise ValueError("Micro test timing, admission or tracking fault")
+        self.last_tick = now
+        if status["state"] == "running" and self.motion_start is None:
+            self.motion_start = now
+            self.deadline = now + self.PERIOD_S + 0.5
+        if self.motion_start is not None and status["state"] != "running":
+            raise ValueError("Servo no longer running")
+        elapsed = 0 if self.motion_start is None else min(now - self.motion_start, self.PERIOD_S)
+        target = list(self.origin)
+        target[2] += self.LIFT_M * (1 - math.cos(math.tau * elapsed / self.PERIOD_S)) / 2
+        self.last_target = packet["values"] = target
+        self.result["peak_actual_mm"] = max(self.result["peak_actual_mm"], (actual[2] - self.origin[2]) * 1000)
+
     def _tick(self):
         with self.lock:
             if self.session is None:
                 return
             try:
-                if time.monotonic() >= self.deadline:
-                    self._finish("completed", "End of stream")
+                now = time.monotonic()
+                if now >= self.deadline:
+                    if self.mode == "micro_z" and self.motion_start is None:
+                        self._finish("error", "Servo did not enter running state")
+                    else:
+                        self._finish("completed", "End of stream")
                     return
                 status = self.servo.info()
                 if (self.servo.thread is not self.session or status["side"] != self.side
@@ -101,7 +154,8 @@ class EefTestSource:
                     self._finish("error", "Servo session changed or stopped")
                     return
                 packet = self._packet(status, int(time.time() * 1000))
-                # Only echo current feedback; never replay a stored absolute target.
+                if self.mode == "micro_z":
+                    self._micro_target(packet, status, now)
                 self.publish(json.dumps(packet, allow_nan=False))
                 self.seq += 1
                 self.result.update(last_packet=packet, sent=self.result["sent"] + 1)
@@ -115,10 +169,13 @@ class EefTestSource:
                 if mode not in self.MODES or self.session is not None:
                     raise ValueError("Select a supported mode while stopped")
                 self.mode = mode
+                self.preview = None
                 self.result = {"state": "configured" if action == "config" else "ready", "sent": 0}
             elif action == "stop":
                 self._finish("idle", "Stopped by operator")
-            elif action == "run_test":
+            elif action in ("run_test", "execute_micro_z"):
+                if action == "execute_micro_z" and self.mode != "micro_z":
+                    raise ValueError("Select micro_z and preview first")
                 if self.session is not None:
                     raise RuntimeError("Test already running")
                 status = self.servo.info()
@@ -131,11 +188,14 @@ class EefTestSource:
                             or status["state"] != "waiting" or self.servo.thread is None
                             or self.servo.cancelled.is_set()):
                         return {"state": "unavailable", "reason": "Connect and start servo_eef first"}
-                    self._packet(status, now)
-                    self.side = status["side"]
-                    self.deadline = time.monotonic() + 2.0
-                    self.session = self.servo.thread
-                    self.result = {"state": "running", "sent": 0, "side": self.side}
+                    packet = self._packet(status, now)
+                    if self.mode == "micro_z":
+                        self._prepare_micro(action, status, packet["values"])
+                    else:
+                        self.side = status["side"]
+                        self.deadline = time.monotonic() + 2.0
+                        self.session = self.servo.thread
+                        self.result = {"state": "running", "sent": 0, "side": self.side}
             elif action not in ("info", self.PREFIX):
                 return None
             status = self.servo.info()
