@@ -160,7 +160,7 @@ class HeliosServoEef:
 
     def __init__(self, config, namespace, ros2, motion_gate, *, session_factory=ServoSession):
         self.url = validate_url(os.environ.get("HELIOS_STATE_URL", config["state_url"]))
-        self.enabled = os.environ.get("HELIOS_SERVO_EEF_ENABLED", "1") == "1"
+        self.enabled = os.environ.get("HELIOS_SERVO_EEF_ENABLED") == "1"
         self.ros2 = ros2
         self.topic = f"/{namespace}/servo_eef/state"
         self.motion_gate = motion_gate
@@ -366,12 +366,14 @@ class HeliosServoEef:
         def new_sink(pose):
             candidate = ControlSink(descriptor(self.side), lambda *_: None,
                                     require_observation=True,
+                                    hold_on_command_expiry=True,
                                     min_stamp_ms=int(time.time() * 1000),
                                     future_tolerance_ms=20, require_live_lease=True)
             candidate.rebase(pose)
             return candidate
 
         try:
+            self._report(watchdog_reason=None)
             await session.connect_feedback(self.url)
             feedback_deadline = time.monotonic() + 2
             while not self.cancelled.is_set():
@@ -394,7 +396,11 @@ class HeliosServoEef:
                             (math.dist(last_pose[:3], pose[:3]) > 0.02
                              or rotation.angle_between(last_pose[3:], pose[3:]) > math.radians(10))):
                         raise RuntimeError("actual TCP is no longer tracking the ServoL target")
-                    if now >= deadline:
+                    # The new sink has no watchdog until its first accepted command.
+                    watchdog = sink.tick()
+                    if watchdog is not None or now >= deadline:
+                        self._report(watchdog_reason=watchdog.reason if watchdog is not None
+                                     else "TCP command deadline reached")
                         reason = "TCP command stream expired"
                         break
                 if sink is None:

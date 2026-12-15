@@ -93,7 +93,7 @@ def test_invalid_observation_rejected_before_acquiring_control(monkeypatch, obse
     session.acquire_lease.assert_not_called()
 
 
-@pytest.mark.parametrize("finish", ["watchdog", "pause", "feedback_lost", "halt_failed"])
+@pytest.mark.parametrize("finish", ["watchdog", "no_first_target", "pause", "feedback_lost", "halt_failed"])
 def test_servo_flow_stops_before_releasing_control(monkeypatch, finish):
     events = []
     lock = threading.Lock()
@@ -110,6 +110,8 @@ def test_servo_flow_stops_before_releasing_control(monkeypatch, finish):
         async def read(self):
             nonlocal seq
             await asyncio.sleep(0.002)
+            if finish == "no_first_target" and "enter" in events:
+                return POSE
             if sent:
                 if finish == "feedback_lost":
                     raise RuntimeError("feedback lost")
@@ -156,17 +158,27 @@ def test_servo_flow_stops_before_releasing_control(monkeypatch, finish):
     card.side = "right"
     monkeypatch.setattr(card, "_publish", Mock())
     asyncio.run(asyncio.wait_for(asyncio.to_thread(card._work), 2))
-    assert events == ["connect", "acquire", "native", "enter", "send", "halt", "close"]
+    expected = ["connect", "acquire", "native", "enter"]
+    if finish != "no_first_target":
+        expected.append("send")
+    assert events == expected + ["halt", "close"]
+    if finish == "no_first_target":
+        assert card.info()["watchdog_reason"] == "TCP command deadline reached"
+    elif finish in ("watchdog", "halt_failed"):
+        assert "command or observation expired" in card.info()["watchdog_reason"]
+    else:
+        assert card.info()["watchdog_reason"] is None
     assert not lock.locked()
     assert card.info()["stop_confirmed"] is (finish != "halt_failed")
     assert card.info()["state"] == ("error" if finish in ("feedback_lost", "halt_failed") else "paused")
 
 
 @pytest.mark.parametrize("enabled,reason", [
-    (None, "iNex SDK is missing"),
+    (None, "HELIOS_SERVO_EEF_ENABLED is off"),
     ("0", "HELIOS_SERVO_EEF_ENABLED is off"),
+    ("1", "iNex SDK is missing"),
 ])
-def test_default_start_checks_artifacts_and_explicit_disable_blocks_start(monkeypatch, enabled, reason):
+def test_start_requires_explicit_opt_in_before_artifact_checks(monkeypatch, enabled, reason):
     if enabled is None:
         monkeypatch.delenv("HELIOS_SERVO_EEF_ENABLED", raising=False)
     else:
