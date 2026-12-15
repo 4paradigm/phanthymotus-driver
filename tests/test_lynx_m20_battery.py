@@ -1,0 +1,201 @@
+from types import SimpleNamespace
+
+import pytest
+
+from deep_robotics.lynx_m20.battery import BatteryMonitor
+from deep_robotics.lynx_m20.battery_plugin import M20BatteryPlugin
+
+
+def pack(*, voltage=7515, current=-178, level=56, remaining=258, serial=None):
+    serial_bytes = [0] * 32 if serial is None else list(serial.encode("ascii")) + [0] * (32 - len(serial))
+    return SimpleNamespace(
+        battery_level=level,
+        voltage=voltage,
+        current=current,
+        remaining_capacity=remaining,
+        nominal_capacity=450,
+        cycles=11,
+        production_date=0,
+        balanced_low=0,
+        balanced_high=0,
+        protected_state=0,
+        software_version=1,
+        mos_state=1,
+        battery_quantity=16,
+        battery_ntc=5,
+        battery_temperature=[29.4, 33.1, 30.4],
+        battery_serialnum=serial_bytes,
+    )
+
+
+def monitor(**settings):
+    return BatteryMonitor(settings, "/BATTERY_DATA")
+
+
+def empty_slot():
+    return SimpleNamespace(
+        battery_level=0, voltage=0, current=0, remaining_capacity=0,
+        nominal_capacity=0, cycles=0, production_date=0, balanced_low=0,
+        balanced_high=0, protected_state=0, software_version=0, mos_state=0,
+        battery_quantity=0, battery_ntc=0, battery_temperature=[0.0, 0.0, 0.0],
+        battery_serialnum=[0] * 32,
+    )
+
+
+
+def test_live_shape_and_current_fields():
+    battery = monitor()
+    header = SimpleNamespace(stamp=SimpleNamespace(sec=10, nanosec=500))
+    battery.observe(SimpleNamespace(data=[pack(serial="private-test-id"), empty_slot()], header=header),
+                    now=1.0, wall_time=100.0)
+    sample = battery.snapshot(1.0)
+    assert sample["reported_slot_count"] == 2
+    assert sample["data_quality"] == "partial"
+    assert sample["source_stamp"] == {"sec": 10, "nanosec": 500}
+    assert sample["received_at_unix_s"] == 100.0
+    assert sample["slots"][0]["soc_percent"] == 56
+    assert sample["slots"][0]["voltage_v"] == 75.15
+    assert sample["slots"][0]["current_a"] == -1.78
+    assert sample["slots"][0]["remaining_capacity_ah"] == 2.58
+    assert sample["slots"][0]["nominal_capacity_ah"] == 4.50
+    assert sample["slots"][1]["state"] == "placeholder"
+    assert sample["slots"][1]["soc_percent"] is None
+    assert sample["summary"]["aggregate_soc_percent"] is None
+    assert "private-test-id" not in repr(sample)
+    assert sample["temperature_unit"] is None
+
+
+def test_actual_zero_soc_is_distinct_from_placeholder_and_stale():
+    battery = monitor()
+    battery.observe(SimpleNamespace(data=[pack(level=0), empty_slot()]), 1, 100)
+    assert battery.snapshot(2)["slots"][0]["soc_percent"] == 0
+    stale = battery.snapshot(4.1)
+    assert stale["state"] == "stale" and not stale["fresh"]
+    assert stale["slots"][0]["soc_percent"] is None
+    assert stale["summary"]["min_soc_percent"] is None
+    assert stale["received_at_unix_s"] == 100
+
+
+def test_invalid_wire_fields_do_not_turn_into_measurements():
+    battery = monitor()
+    battery.observe(SimpleNamespace(data=[pack(level=True, voltage=0, current=99999)]), 1, 100)
+    sample = battery.snapshot(1)
+    assert sample["state"] == "partial"
+    slot = sample["slots"][0]
+    assert slot["soc_percent"] is slot["voltage_v"] is slot["current_a"] is None
+    assert sample["slots"][1]["state"] == "missing"
+
+
+@pytest.fixture
+def stream(monkeypatch):
+    import sys
+    from unittest.mock import Mock
+
+    monkeypatch.setitem(sys.modules, "std_msgs.msg", SimpleNamespace(String=type("String", (), {})))
+    monkeypatch.setitem(sys.modules, "drdds.msg", SimpleNamespace(BatteryData=object))
+    monkeypatch.setitem(sys.modules, "rclpy.clock",
+                        SimpleNamespace(Clock=Mock(), ClockType=SimpleNamespace(STEADY_TIME=1)))
+    monkeypatch.setitem(sys.modules, "rclpy.qos", SimpleNamespace(
+        QoSProfile=Mock(), ReliabilityPolicy=SimpleNamespace(BEST_EFFORT=1),
+        DurabilityPolicy=SimpleNamespace(VOLATILE=1)))
+    core, robot = Mock(), Mock()
+    now = [1.0]
+    plugin = M20BatteryPlugin(SimpleNamespace(core=core, core_bridge=core, robot=robot), {},
+                              "test", monotonic=lambda: now[0], wall_time=lambda: 100)
+    plugin.prepare_publisher()
+    plugin.start()
+    yield plugin, core, robot, now
+    plugin.stop()
+
+
+def test_mcp_lifecycle_waits_for_new_data_and_recovers_after_timeout(stream):
+    import json
+    plugin, core, robot, now = stream
+    published = core.create_publisher.return_value.publish
+    fence = core.create_publisher.return_value.fence
+    receive = robot.create_subscription.call_args.args[2]
+    tick = robot.create_timer.call_args.args[1]
+    receive(SimpleNamespace(data=[pack(), empty_slot()]))
+    assert plugin.dispatch("query", {})["slots"][0]["soc_percent"] == 56
+    plugin.start()
+    for _ in range(2):
+        assert plugin.dispatch("start", {})["state"] == "running"
+    tick()
+    published.assert_not_called()
+
+    now[0] = 2
+    receive(SimpleNamespace(data=[pack(level=55), empty_slot()]))
+    tick()
+    assert json.loads(published.call_args.args[0].data)["battery_0_soc_percent"] == 55
+    now[0] = 5.1
+    tick()
+    stale = json.loads(published.call_args.args[0].data)
+    assert stale["state"] == "stale" and stale["battery_0_soc_percent"] is None
+    tick()
+    assert published.call_count == 2
+
+    now[0] = 6
+    receive(SimpleNamespace(data=[pack(level=54), empty_slot()]))
+    tick()
+    assert json.loads(published.call_args.args[0].data)["battery_0_soc_percent"] == 54
+    assert plugin.dispatch("stop", {})["state"] == "idle"
+    assert plugin.dispatch("stop", {})["state"] == "idle"
+    tick()
+    assert published.call_count == 3
+    fence.assert_called_once()
+    assert plugin.dispatch("start", {})["state"] == "running"
+    tick()
+    assert published.call_count == 3
+    receive(SimpleNamespace(data=[pack(level=53), empty_slot()]))
+    tick()
+    assert json.loads(published.call_args.args[0].data)["battery_0_soc_percent"] == 53
+    core.create_publisher.assert_called_once()
+    robot.create_subscription.assert_called_once()
+    robot.create_timer.assert_called_once()
+    core.destroy_node.assert_not_called()
+
+
+def test_stop_waiting_for_core_can_be_retried(stream):
+    plugin, core, _, _ = stream
+    publisher = core.create_publisher.return_value
+    publisher.fence.side_effect = [TimeoutError("slow Core"), None]
+    plugin.dispatch("start", {})
+    assert plugin.dispatch("stop", {})["state"] == "stop_unconfirmed"
+    assert plugin.dispatch("start", {})["state"] == "stop_unconfirmed"
+    assert plugin.dispatch("stop", {})["state"] == "idle"
+    assert plugin.dispatch("start", {})["state"] == "running"
+    core.destroy_node.assert_not_called()
+
+
+def test_bridge_drain_is_per_lane_and_acknowledges_worker_progress(monkeypatch, tmp_path):
+    import queue
+    import sys
+    import threading
+    from unittest.mock import Mock
+    from deep_robotics.lynx_m20 import domain_bridge
+
+    profile = tmp_path / "dds.xml"
+    profile.touch()
+    context = SimpleNamespace(Queue=lambda maxsize: queue.Queue(maxsize), Event=threading.Event)
+    monkeypatch.setattr(domain_bridge.multiprocessing, "get_context", lambda _: context)
+    monkeypatch.setitem(sys.modules, "rclpy.serialization",
+                        SimpleNamespace(serialize_message=lambda msg: msg))
+    bridge = domain_bridge.CoreBridge(profile, 42, None)
+    battery = bridge.create_publisher(type("String", (), {}), "/test/state/battery", 10, drainable=True)
+    other = bridge.create_publisher(type("String", (), {}), "/test/other", 10)
+    bridge._worker = Mock()
+    battery.publish(b"last")
+    other.publish(b"independent")
+    pending, _, _, _, ack = bridge._lanes[0]
+    observed = []
+
+    def consume():
+        observed.extend([pending.get(timeout=1), pending.get(timeout=1)])
+        ack.set()
+
+    consumer = threading.Thread(target=consume)
+    consumer.start()
+    battery.fence()
+    consumer.join(1)
+    assert observed == [b"last", None]
+    assert bridge._lanes[1][0].get_nowait() == b"independent"

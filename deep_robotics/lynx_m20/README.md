@@ -53,6 +53,22 @@ Dockerfile 会在解压和编译前再次校验 SHA256。归档内保留上游 `
 
 协议编解码、能力契约、配置和 Python 语法可在开发机验证；本次公共运行时的精确镜像尚待正式真机回归，Fast DDS 发现、真实状态机、速度方向、选配件存在性、充电及 Pro 导航仍需真机验真。首次联调前请确认系统版本为 V1.1.8、外接主机接入 `10.21.31.x` 或 `10.21.33.x` 网段，并确保没有与 `planner` 或 `charge_manager` 并发发布 `/NAV_CMD`。
 
+## Battery
+
+The read-only `battery` sensor uses `/BATTERY_DATA` (`drdds/msg/BatteryData`)
+in the robot domain and publishes JSON on `/{namespace}/state/battery` in the
+Core domain. Use `query` for the latest sample and `info` for source and stream
+status. Canvas `start` and `stop` control publication. Set
+`battery.enabled: false` to omit the card.
+
+The card reports SOC and confirmed units per slot (V, A, Ah). Empty slots
+report null SOC. The source timestamp is populated when the vendor sets it.
+Receipt time and freshness use the local wall and monotonic clocks,
+respectively. After three seconds without a frame, the card reports stale
+and clears measurements until a new frame arrives. The stream follows
+the BMS cadence (about 1 Hz). Aggregate SOC and temperature unit are unknown.
+The monitor and topic contract are based on PR #799.
+
 ## host_health
 
 `host_health` is enabled by default, including with older configurations. Set

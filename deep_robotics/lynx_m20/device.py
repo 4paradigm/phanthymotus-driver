@@ -602,6 +602,12 @@ def build_plugins(config, namespace, ros2):
     plugins = [M20StatePlugin(nodes), M20MotionPlugin(nodes), M20MotionEventsPlugin(nodes), M20ChargePlugin(nodes), M20DevicePlugin(nodes)]
     if nodes.is_pro: plugins.append(M20ProNavigationPlugin(nodes))
     try:
+        if config.get("battery", {}).get("enabled", True) is True:
+            from deep_robotics.lynx_m20.battery_plugin import M20BatteryPlugin
+
+            battery = M20BatteryPlugin(nodes, config, namespace)
+            battery.prepare_publisher()
+            plugins.append(battery)
         host_cfg = {"enabled": True, **config.get("host_health", {})}
         if host_cfg["enabled"] is True:
             from host_health import build as build_host_health
