@@ -1131,7 +1131,9 @@ def test_the_completion_timeout_matches_the_bounded_print_deadline():
     plugin = device.VisitorBadgePlugin({})
     schema = plugin.get_tool()["inputSchema"]
     assert schema["x-completion"]["timeout"] == device.PRINT_DEADLINE_S == 120
-    assert device.PRINT_JOB_S < device.PRINT_DEADLINE_S   # transport/ACP reserve
+    # The job ends at PRINT_JOB_S, FrontDesk.job adds 15 s for SSH, and the
+    # ACP POST gets the rest: the whole budget must fit the barrier.
+    assert device.PRINT_JOB_S + 15 + 5 <= device.PRINT_DEADLINE_S
 
 
 def test_an_expired_login_snapshot_is_removed(tmp_path):
@@ -1148,3 +1150,35 @@ def test_an_exhausted_print_deadline_is_not_extended():
         device._remaining(now - 1, 120)
     assert exc.value.code == "timeout"
     assert 29 <= device._remaining(now + 30, 120) <= 30
+
+
+def test_print_badge_returns_the_post_print_printer_problem(monkeypatch, tmp_path):
+    import types
+    site = visitor_site.VisitorSite(CONFIG["page_url"], tmp_path)
+    monkeypatch.setattr(visitor_site, "use_printer", lambda name: None)
+    problems = iter(["", "缺纸"])          # before: fine, after: paper out
+    monkeypatch.setattr(visitor_site, "printer_problem", lambda name="": next(problems))
+    monkeypatch.setattr(visitor_site, "queued_job_problem", lambda name="": "")
+
+    class Row:
+        def inner_text(self, timeout=0):
+            return "未入场"
+
+        def get_by_text(self, text, exact=False):
+            class Action:
+                def count(self):
+                    return 1
+
+                def click(self, timeout=0):
+                    pass
+
+            return Action()
+
+    monkeypatch.setattr(site, "_browser", lambda headless=False: object())
+    monkeypatch.setattr(site, "_load_list", lambda page: {})
+    monkeypatch.setattr(site, "_open_guest_row", lambda page, visit: Row())
+    monkeypatch.setattr(site, "_wait_print_submitted", lambda page, before: True)
+    monkeypatch.setattr(site, "_refreshed_status", lambda page, visit, day="", seconds=0: "未入场")
+    site._context = types.SimpleNamespace(pages=[])
+    visit = visitor_site.Visit("V1", "张三", status=visitor_site.NOT_ADMITTED)
+    assert site.print_badge(visit, "QL", "2026-12-15") == ("未入场", True, "缺纸")
