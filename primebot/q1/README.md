@@ -81,9 +81,10 @@ The card publishes `data/json` on `/primebot_q1/state/imu` at 10 Hz. Its fields 
 is a string to preserve precision.
 
 The card prefers `/aima/hal/imu/state` (`sensor_msgs/msg/Imu`), which the Q1 SDK
-documents for low-level control mode. When the full stream is unavailable,
-`/torso_imu_orientation` can supply the quaternion and RPY. In that case the
-gyroscope and accelerometer fields are `null`. The card only subscribes to telemetry.
+documents for low-level control mode. If its orientation is unavailable, a fresh
+`/torso_imu_orientation` supplies the quaternion and RPY. Valid IMU vectors are
+preserved. For mixed readings, `orientation_source` identifies the torso message
+and age is measured from the older sample. With only torso data, both vectors are `null`.
 
 The stream reports `waiting` before the first valid sample, `live` while the latest
 sample is at most 0.5 s old, and `stale` afterward. Unavailable and stale measurements

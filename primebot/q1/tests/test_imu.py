@@ -51,6 +51,38 @@ def test_full_queue_drops_frames_without_delaying_the_latest_reading():
     assert reading["source_stamp_ns"] == "123000000056"
 
 
+def test_torso_fills_only_missing_attitude_while_both_samples_are_fresh():
+    full = full_imu()
+    full.orientation_covariance[0] = -1.0
+    torso = SimpleNamespace(
+        header=SimpleNamespace(frame_id="torso", stamp=SimpleNamespace(sec=12, nanosec=0)),
+        pose=SimpleNamespace(pose=SimpleNamespace(
+            orientation=SimpleNamespace(x=0.0, y=0.0, z=0.0, w=1.0))))
+    samples = {FULL_IMU: (9.9, full), TORSO_ORIENTATION: (9.6, torso)}
+    output = Queue(maxsize=1)
+    with patch("imu_source.time.monotonic", return_value=10.0):
+        forward_imu(samples, output)
+    received, reading = output.get_nowait()
+    assert reading["quaternion"] == [1.0, 0.0, 0.0, 0.0]
+    assert reading["rpy"] == [0.0, 0.0, 0.0]
+    assert reading["gyroscope"] == [0.1, 0.2, 0.3]
+    assert reading["accelerometer"] == [0.0, 0.0, 9.81]
+    assert reading["source_topic"] == FULL_IMU
+    assert reading["orientation_source"] == {
+        "source_topic": TORSO_ORIENTATION, "frame_id": "torso", "source_stamp_ns": "12000000000"}
+    assert received == 9.6
+
+    with patch("imu_source.time.monotonic", return_value=10.2):
+        forward_imu(samples, output)
+    assert output.get_nowait() == (9.9, imu_reading(FULL_IMU, full))
+
+    full.orientation_covariance[0] = 0.0
+    samples[TORSO_ORIENTATION] = (10.1, torso)
+    with patch("imu_source.time.monotonic", return_value=10.2):
+        forward_imu(samples, output)
+    assert output.get_nowait() == (9.9, imu_reading(FULL_IMU, full))
+
+
 def test_only_fresh_samples_reach_the_card():
     output = Queue(maxsize=1)
     full = full_imu()

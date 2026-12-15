@@ -46,6 +46,22 @@ def test_a_zero_quaternion_cannot_be_normalized():
         rotation.normalize((0.0, 0.0, 0.0, 0.0))
 
 
+@pytest.mark.parametrize("q, expected", [
+    (IDENTITY, (0, 0, 0)),
+    ((0.5, 0, 0, math.sqrt(0.75)), (math.pi / 3, 0, 0)),
+    ((0, -0.5, 0, math.sqrt(0.75)), (0, -math.pi / 3, 0)),
+    (about_z(0.7), (0, 0, 0.7)),
+])
+def test_roll_pitch_yaw_uses_xyzw_and_radians(q, expected):
+    assert rotation.roll_pitch_yaw(q) == pytest.approx(expected)
+
+
+@pytest.mark.parametrize("sign", [-1, 1])
+def test_pitch_clamps_roundoff_at_gimbal_lock(sign):
+    s = math.sqrt(0.5)  # 2 * s * s rounds just above 1
+    assert rotation.roll_pitch_yaw((0, sign * s, 0, s))[1] == pytest.approx(sign * math.pi / 2)
+
+
 # ── angle_between ────────────────────────────────────────────────────────────
 
 @pytest.mark.parametrize("angle", [0.0, 0.3, 1.2, math.pi / 2, 3.0])

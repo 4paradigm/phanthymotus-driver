@@ -59,11 +59,24 @@ def imu_reading(topic, msg):
 
 def forward_imu(samples, output):
     """Send the best fresh sample without blocking the vendor executor."""
+    reading = None
     for topic, received, msg in fresh_imu_samples(samples, time.monotonic()):
-        reading = imu_reading(topic, msg)
-        if reading is not None:
-            try:
-                output.put_nowait((received, reading))
-            except Full:
-                pass
-            return
+        sample = imu_reading(topic, msg)
+        if sample is None:
+            continue
+        if reading is None:
+            reading, stamp = sample, received
+        else:
+            # Only attitude is missing. Keep the IMU vectors and their original header.
+            reading["quaternion"] = sample["quaternion"]
+            reading["rpy"] = sample["rpy"]
+            reading["orientation_source"] = {
+                key: sample[key] for key in ("source_topic", "frame_id", "source_stamp_ns")}
+            stamp = min(stamp, received)
+        if reading["quaternion"] is not None:
+            break
+    if reading is not None:
+        try:
+            output.put_nowait((stamp, reading))
+        except Full:
+            pass
