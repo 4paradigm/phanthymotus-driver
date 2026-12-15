@@ -10,6 +10,7 @@ from deep_robotics.lynx_m20.battery import BatteryMonitor
 _TOPIC_SLOT_FIELDS = (
     "state", "soc_percent", "voltage_v", "current_a",
     "remaining_capacity_ah", "nominal_capacity_ah",
+    "cycles",
 )
 
 
@@ -100,11 +101,19 @@ class M20BatteryPlugin:
             if key == self._last_published:
                 return
             snapshot = self._monitor.snapshot(now)
+            # Canvas renders every key. Keep its stream flat and focused on
+            # battery readings; query/info retain the diagnostic details.
+            telemetry = {field: snapshot[field] for field in
+                         ("state", "fresh", "age_s", "data_quality")}
             for slot in snapshot["slots"]:
-                prefix = f"battery_{slot['slot']}_"
-                snapshot.update({prefix + field: slot[field] for field in _TOPIC_SLOT_FIELDS})
+                prefix = f"bat{slot['slot'] + 1}_"
+                telemetry.update({prefix + field: slot[field] for field in _TOPIC_SLOT_FIELDS})
+                if slot["field_issues"]:
+                    telemetry[prefix + "field_issues"] = slot["field_issues"]
+            telemetry.update({field: snapshot["summary"][field] for field in
+                              ("soc_difference_percent_points", "voltage_difference_v", "min_soc_percent")})
             output = String()
-            output.data = json.dumps(snapshot, ensure_ascii=False, allow_nan=False)
+            output.data = json.dumps(telemetry, ensure_ascii=False, allow_nan=False)
             try:
                 self._publisher.publish(output)
             except Exception as exc:

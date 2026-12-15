@@ -68,3 +68,13 @@ respectively. After three seconds without a frame, the card reports stale
 and clears measurements until a new frame arrives. The stream follows
 the BMS cadence (about 1 Hz). Aggregate SOC and temperature unit are unknown.
 The monitor and topic contract are based on PR #799.
+
+Canvas telemetry uses flat `bat1_` and `bat2_` prefixes for vendor slots 0
+and 1. Each exposes state, SOC (%), voltage (V), current (A), remaining and
+nominal capacity (Ah), and cycle count. The stream also includes freshness,
+data quality, SOC/voltage differences and minimum SOC. Field issues appear
+only when present. Nested `slots`, DDS/source metadata, raw BMS codes and
+unknown temperature/aggregate SOC fields are omitted from the stream;
+`query` retains the complete diagnostic snapshot and `info` the stream status.
+Consumers of the former `battery_0_*`/`battery_1_*` stream keys must switch
+to `bat1_*`/`bat2_*` respectively. The output topic and units are unchanged.
