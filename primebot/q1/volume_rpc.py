@@ -1,7 +1,6 @@
 """Q1 volume control for vendor DDS and board-local Pulse output."""
 
 import json
-import time
 from subprocess import CalledProcessError, TimeoutExpired, run
 from threading import Lock
 
@@ -22,9 +21,11 @@ class RobotVolume:
         try:
             if self.pulse_sink:
                 return self._call_pulse(level)
-            reply = self.link.request("volume", level, self.timeout)
+            # Reuse the vendor worker's TTS clients independently of the TTS card's lifecycle.
+            request = ("get_volume", {}) if level is None else ("set_volume", {"volume": level})
+            reply = self.link.request("tts", request, self.timeout)
             volume = reply.get("volume")
-            if type(volume) is not int or not 0 <= volume <= 100:
+            if reply.get("ret") != 0 or type(volume) is not int or not 0 <= volume <= 100:
                 raise SpeakerError(reply.get("message") or "Q1 音量服务返回了无效音量")
             return volume
         finally:
@@ -49,58 +50,3 @@ class RobotVolume:
             return round(100 * peak / 65536)  # PulseAudio PA_VOLUME_NORM.
         except (KeyError, ValueError, StopIteration, TypeError) as exc:
             raise SpeakerError(f"Q1 无法读取扬声器音量：{self.pulse_sink}") from exc
-
-
-class VolumeTransport:
-    """Use the vendor worker's existing node and spin loop. Never block motion RPCs."""
-
-    def __init__(self, node, send):
-        from aimdk_msgs.srv import GetVolume, SetVolume
-
-        self.node, self.send = node, send
-        self.clients = {
-            write: (srv, node.create_client(srv, f"/aimdk_5Fmsgs/srv/{srv.__name__}"))
-            for write, srv in ((False, GetVolume), (True, SetVolume))
-        }
-        self.pending = None
-
-    def handle(self, rid, level, deadline):
-        srv, client = self.clients[level is not None]
-        try:
-            if self.pending is not None:
-                raise SpeakerError("上一次音量请求尚未完成")
-            if not client.service_is_ready():
-                raise SpeakerError(f"未发现 Q1 {srv.__name__} 服务")
-            request = srv.Request()
-            request.request.header.stamp = self.node.get_clock().now().to_msg()
-            if level is not None:
-                request.audio_volume = level
-            if time.monotonic() >= deadline:
-                raise SpeakerError("音量请求已过期，本次未发送")
-            self.pending = rid, client, client.call_async(request), deadline
-        except Exception as exc:
-            self.send(("reply", rid, {"message": str(exc)}))
-
-    def tick(self):
-        if self.pending is None:
-            return
-        rid, client, future, deadline = self.pending
-        try:
-            if time.monotonic() >= deadline:
-                if not future.done():
-                    future.cancel()
-                    client.remove_pending_request(future)
-                raise SpeakerError("音量服务响应超时，结果未知，请先读取当前音量")
-            if not future.done():
-                return
-            from aimdk_msgs.msg import CommonState
-
-            response = future.result()
-            common = response.response
-            if common.header.code or common.status.value != CommonState.SUCCESS:
-                raise SpeakerError(f"Q1 音量服务未确认请求：{common.message or common.header.code}")
-            reply = {"volume": response.audio_volume}
-        except Exception as exc:
-            reply = {"message": str(exc)}
-        self.pending = None
-        self.send(("reply", rid, reply))

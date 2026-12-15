@@ -220,8 +220,12 @@ class SpeakerTest(unittest.TestCase):
                 with patch("speaker.time") as clock:
                     clock.monotonic.return_value = 10.0
 
+                    def advance(seconds):
+                        resume.wait(2)  # Enqueue the entire burst before the first scheduling decision.
+                        clock.monotonic.return_value += seconds
+                        return False
+
                     def sendall(pcm):
-                        resume.wait(2)
                         writes.append(struct.unpack("<h", pcm[-2:])[0])
                         clock.monotonic.return_value += 0.032
                         if len(writes) == 8:
@@ -231,15 +235,31 @@ class SpeakerTest(unittest.TestCase):
                     output = Mock(sendall=sendall, target_buffer_ms=48)
                     stream = Stream(lambda: output, live=True, open_immediately=True)
                     try:
-                        for packet in packets:
-                            stream.offer(_make_chunk(packet))
-                        resume.set()
-                        self.assertTrue(complete.wait(2))
+                        with patch.object(stream.stopping, "wait", side_effect=advance) as wait:
+                            for packet in packets:
+                                stream.offer(_make_chunk(packet))
+                            resume.set()
+                            self.assertTrue(complete.wait(2))
+                            self.assertAlmostEqual(sum(c.args[0] for c in wait.call_args_list), LIVE_BLOCK_S)
                     finally:
                         resume.set()
                         stream.close()
                 self.assertEqual(writes, list(range(1, 9)))
                 self.assertEqual((stream.received, stream.dropped, stream.sent), (4096, 0, 12288))
+
+    def test_full_file_queue_keeps_eof_before_the_next_clip(self):
+        with patch("speaker.Thread"):
+            stream = Stream(Mock())
+        for _ in range(4):
+            stream.offer(_make_chunk(bytes(32000)))
+        stream.offer(_make_chunk(bytes(640)))  # Audio may overflow, the EOF must still fit.
+        stream.offer(_make_chunk(MOTUS_AUDIO_EOF))
+        self.assertEqual(stream.dropped, 320)
+        for _ in range(200):
+            self.assertIsNotNone(stream.blocks.get_nowait()[0])
+        stream.offer(_make_chunk(bytes(640)))
+        self.assertIsNone(stream.blocks.get_nowait()[0])
+        self.assertEqual(stream.blocks.get_nowait()[0], bytes(640))
 
     def test_live_stream_ignores_mismatched_clock_domain_stamps(self):
         played = threading.Event()
@@ -266,65 +286,55 @@ class SpeakerTest(unittest.TestCase):
         self.assertEqual(writes, [77])
         self.assertEqual((stream.received, stream.dropped, stream.sent), (2, 0, 6))
 
-    def test_volume_uses_shared_link_and_validates_reply(self):
+    def test_volume_uses_shared_tts_services_and_checks_mismatched_readback(self):
+        from tts import TtsSession
+
         link = Mock()
         with patch.dict(os.environ, {"Q1_PULSE_PLAYBACK_SINK": ""}):
             card = SpeakerCard(Mock(), link, {})
-        link.request.return_value = {"volume": 0}
+        link.request.return_value = {"ret": 0, "volume": 0}
         self.assertEqual(card.dispatch("set_volume", {"volume": 0}), {"ret": 0, "volume": 0})
-        link.request.assert_called_once_with("volume", 0, 2)
+        link.request.assert_called_once_with("tts", ("set_volume", {"volume": 0}), 2)
         self.assertEqual(card.dispatch("set_volume", {"volume": True})["state"], "error")
         self.assertEqual(link.request.call_count, 1)
-        for reply in ({"message": "busy"}, {"volume": True}, {"volume": 101}):
+        # Firmware may return an in-range volume that differs from the one requested.
+        response = Mock(audio_volume=35)
+        response.response.header.code = 0
+        response.response.status.value = 1
+        link.request.return_value = TtsSession.result("set_volume", {"volume": 30}, response)
+        self.assertEqual(card.dispatch("set_volume", {"volume": 30})["state"], "error")
+        link.request.return_value = TtsSession.result("get_volume", {}, response)
+        self.assertEqual(card.dispatch("get_volume", {}), {"ret": 0, "volume": 35})
+        link.request.assert_called_with("tts", ("get_volume", {}), 2)
+        for reply in ({"message": "busy"}, {"ret": 0, "volume": True}, {"ret": 0, "volume": 101}):
             link.request.return_value = reply
             self.assertEqual(card.dispatch("get_volume", {})["state"], "error")
-            link.request.assert_called_with("volume", None, 2)
 
-    def test_volume_future_does_not_block_motion_or_replay_after_timeout(self):
-        from vendor_link import LinkSession
-        from volume_rpc import VolumeTransport
-
-        modules = {"aimdk_msgs.srv": SimpleNamespace(GetVolume=type("GetVolume", (), {"Request": Mock()}),
-                                                   SetVolume=type("SetVolume", (), {"Request": Mock()})),
-                   "aimdk_msgs.msg": SimpleNamespace(CommonState=SimpleNamespace(SUCCESS=1))}
-        node, motion, sent = Mock(), Mock(), []
-        motion.handle.return_value = {"state": "stopping"}
-        client = node.create_client.return_value
-        future = client.call_async.return_value
-        future.done.return_value = False
-        with patch.dict(sys.modules, modules):
-            volume = VolumeTransport(node, sent.append)
-            session = LinkSession(Mock(), sent.append, motion=motion, volume=volume)
-            session.handle("volume", "volume", 0, time.monotonic() + 2)
-            self.assertEqual(client.call_async.call_args.args[0].audio_volume, 0)
-            session.tick()
-            self.assertFalse(sent)
-            session.handle("locomotion", "stop", ("stop_move", {}), time.monotonic() + 1)
-            self.assertEqual(sent.pop()[1], "stop")
-            with patch("volume_rpc.time.monotonic", return_value=float("inf")):
-                session.tick()
-            self.assertIn("超时", sent.pop()[2]["message"])
-            future.cancel.assert_called_once()
-            client.remove_pending_request.assert_called_once_with(future)
-            session.tick()
-            client.call_async.assert_called_once()
-            self.assertFalse(sent)
-            session.handle("volume", "read", None, time.monotonic() + 2)
-            future.done.return_value = True
-            reply = future.result.return_value
-            reply.response.header.code = 0
-            reply.response.status.value = 1
-            reply.audio_volume = 42
-            session.tick()
-            self.assertEqual(sent, [("reply", "read", {"volume": 42})])
+    def test_pulse_volume_bypasses_vendor_services(self):
+        link = Mock()
+        with patch.dict(os.environ, {"Q1_PULSE_PLAYBACK_SINK": "local"}):
+            card = SpeakerCard(Mock(), link, {})
+        with patch("volume_rpc.run") as run:
+            run.return_value.stdout = json.dumps([{"name": "local", "volume": {"mono": {"value": 32768}}}])
+            self.assertEqual(card.dispatch("set_volume", {"volume": 50}), {"ret": 0, "volume": 50})
+            self.assertEqual([call.args[0] for call in run.call_args_list],
+                             [["pactl", "set-sink-volume", "local", "50%"],
+                              ["pactl", "--format=json", "list", "sinks"]])
+        link.request.assert_not_called()
 
     def test_speaker_endpoint_follows_wired_q1_or_override(self):
-        with patch.dict(os.environ, {"Q1_ROBOT_IP": "10.1.1.100", "Q1_SPEAKER_HOST": ""}, clear=False):
+        with patch.dict(os.environ, {"Q1_ROBOT_IP": "10.1.1.100", "Q1_SPEAKER_HOST": "",
+                                     "Q1_PULSE_PLAYBACK_SINK": ""}):
             card = SpeakerCard(SimpleNamespace(), Mock(), {"host": "", "port": 6001, "timeout_s": 2})
             with patch("sdk_network.wired_endpoint", return_value=("eno1", "10.1.1.99")):
                 self.assertEqual(card._tcp_endpoint(), (("10.1.1.100", 6001), ("10.1.1.99", 0)))
             with patch("sdk_network.wired_endpoint", return_value=None):
                 self.assertEqual(card._tcp_endpoint(), (("127.0.0.1", 6001), None))
+            with patch("sdk_network.wired_endpoint", side_effect=RuntimeError("no wired route")), \
+                    patch("speaker.socket.create_connection") as connect:
+                with self.assertRaisesRegex(OSError, "no wired route"):
+                    card._open_output(live=True)
+                connect.assert_not_called()
 
         with patch.dict(os.environ, {"Q1_SPEAKER_HOST": "10.1.1.108"}, clear=False):
             card = SpeakerCard(SimpleNamespace(), Mock(), {"host": "", "port": 6001, "timeout_s": 2})

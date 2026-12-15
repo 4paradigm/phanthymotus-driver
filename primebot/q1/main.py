@@ -12,6 +12,7 @@ from preset_postures import PresetPosturesCard
 from loco import LocoCard
 from loco_state import LocoStateCard
 from vendor_link import VendorLink, run_link
+from tts import NativeTtsCard
 from vision_capture import VisionCaptureCard
 
 def build_plugins(config, namespace, ros):
@@ -27,6 +28,7 @@ def build_plugins(config, namespace, ros):
         LedCard(link, config.get("light", {})),
         PresetPosturesCard(link),
         SpeakerCard(ros, link, config.get("speaker", {})),
+        NativeTtsCard(link),
         mic,
         LocoCard(link),
         JointsCard(namespace, ros, config["ros"]["robot_domain_id"]),

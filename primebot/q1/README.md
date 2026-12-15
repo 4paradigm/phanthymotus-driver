@@ -209,10 +209,30 @@ Speak into the onboard microphone and confirm that `asr` transcribes the utteran
 Stop the card and check that `info` reports `idle`. Card registration alone does not
 start the microphone.
 
+## Native speech with `tts`
+
+Add **PrimeBot Q1 Explorer Bundle → tts**. The card uses the Q1 vendor DDS link.
+
+| Action | Arguments | Result |
+| --- | --- | --- |
+| `speak` | `text` (1–360 characters), `interrupt` (default `false`) | firmware acceptance and an ACP action ID |
+| `interrupt` | `trace_id` from `speak` | requests a stop for that sentence |
+| `interrupt_all` | — | requests a stop for every pending sentence from this card |
+| `get_volume` / `set_volume` | `volume` 0–100 for set | firmware volume |
+
+`interrupt: true` requests pre-emption of the current same-priority sentence.
+ACP waits for a trace-matched terminal event on `/interaction/tts_status`.
+END reports completion. STOP reports cancellation when the card requested a
+stop or pre-emption, and completion otherwise. A stop by the vendor assistant
+can therefore be labelled completed on firmware that reports only STOP.
+ERROR, NOT_INQUE and a missing terminal event after 120 seconds report an error.
+
 ## Speaker
 
-Connect the `audio/pcm-16k` output of `remote_mic`, `remote_audio` or `tts` to the
-`speaker` actuator. It receives ROS 2 `audio_msgs/msg/AudioChunk` messages and
+Connect `remote_mic`, `remote_audio` or a TTS provider that publishes
+`audio/pcm-16k` to `speaker`. Q1's native `tts` plays directly through the
+firmware and has no PCM output. The speaker receives ROS 2
+`audio_msgs/msg/AudioChunk` messages and
 converts 16 kHz mono S16LE PCM to the 48 kHz mono S16LE format used for playback.
 
 - `start` subscribes to the canvas-provided `input_topic`. `stop` unsubscribes,
@@ -227,9 +247,10 @@ hold up to twelve 32 ms blocks so two browser bursts can briefly overlap.
 Chunks arriving less than 16 ms apart share a schedule for up to one burst.
 A later packet starts its own schedule, even when earlier audio arrived late.
 Live Pulse playback opens before subscribing. It waits 32 ms for a full
-eight-block burst, or up to 112 ms for smaller packets. Timestamped input
-older than 80 ms is rejected. The writer skips blocks more than 128 ms
-behind schedule on Pulse or 80 ms on TCP.
+eight-block burst, or up to 112 ms for smaller packets. Frames older than
+80 ms are rejected when their timestamps are comparable to the host clock.
+Missing, future or more than 10 s old timestamps use local arrival time.
+The writer skips blocks more than 128 ms behind schedule on Pulse or 80 ms on TCP.
 
 The live writer can shorten a pause when speech is waiting. It keeps two
 blocks in reserve and estimates when the next browser packet is due to avoid
@@ -248,10 +269,11 @@ again. Severe stalls can still cause lost syllables.
 playback remain paced and bypass both policies.
 
 Onboard, the default backend sends PCM to the vendor TCP endpoint at `127.0.0.1:6001`
-and calls the SDK volume services through the shared vendor link. On an external Jetson Orin connected via the wired
-Ethernet link (`Q1_ROBOT_IP`), the driver automatically targets `<Q1_ROBOT_IP>:6001`
-over that wired interface; set `Q1_SPEAKER_HOST` in the Compose environment or
-`speaker.host` in `config.yaml` to override the playback address explicitly.
+and shares the native TTS volume services on the vendor link.
+On an external Jetson Orin, playback targets `<Q1_ROBOT_IP>:6001` over
+the wired interface. A missing direct route produces a playback error.
+Set `Q1_SPEAKER_HOST` in the Compose environment or `speaker.host` in
+`config.yaml` to override the playback address explicitly.
 [PrimeBot SDK audio interfaces](https://github.com/PrimebotTech/primebot-q1-sdk/blob/618d995d4362f981ab5945624f8be9343c2cb68b/docs/zh/接口说明.md)
 
 For board-local Pulse/PipeWire playback, run `pactl list short sinks` as the
@@ -281,15 +303,18 @@ default true) and are video-only otherwise.
 
 ## Tests
 
-The unit tests, including the microphone capture and lifecycle tests, need no ROS and run
-anywhere, from the repository root:
+Run the host tests from the repository root on Linux. Exclude the modules
+that require ROS and the Q1 SDK. The DDS cases in the other modules skip
+automatically when their dependencies are absent.
 
 ```bash
-PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest primebot/q1/tests --ignore=primebot/q1/tests/test_battery.py
+PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest primebot/q1/tests \
+  --ignore=primebot/q1/tests/test_battery.py --ignore=primebot/q1/tests/test_loco.py \
+  --ignore=primebot/q1/tests/test_loco_state.py --ignore=primebot/q1/tests/test_relative_braking.py
 ```
 
-The DDS integration tests run inside the driver image against local publishers on isolated
-domains and never the robot: `test_battery.py` (domains 87/88), `test_dds_link.py` (domain 93),
+Run these DDS integration tests inside the driver image against local
+publishers on isolated domains: `test_battery.py` (domains 87/88), `test_dds_link.py` (domain 93),
 and `test_speaker.py` (MCP, `AudioChunk` playback and volume services on domains 87/88):
 
 ```bash

@@ -18,6 +18,7 @@ EOF_MARKER = b"\x01\x00\xff\xff\x01\x00\xff\xff"
 OUTPUT_RATE = 48000
 INPUT_BYTES_PER_SECOND = 32000  # 16 kHz mono S16LE.
 BLOCK_BYTES = 640  # 20 ms of mono PCM16 at 16 kHz
+FILE_MAX_BLOCKS = 200
 LIVE_MIC_TOPIC = "/remote_control/mic"
 LIVE_BLOCK_BYTES = 1024  # One 32 ms remote_mic frame.
 LIVE_MAX_QUEUE_AGE_S = 0.08
@@ -120,7 +121,7 @@ class Stream:
         self.live = live
         self.preroll = live and open_immediately
         self.queue_limit = LIVE_PULSE_QUEUE_LIMIT_S if self.preroll else LIVE_MAX_QUEUE_AGE_S
-        self.blocks = LiveQueue() if live else queue.Queue(maxsize=200)
+        self.blocks = LiveQueue() if live else queue.Queue(maxsize=FILE_MAX_BLOCKS + 1)
         self.stopping = Event()
         self.received = self.sent = self.dropped = self.invalid = 0
         self.last_input_at = None
@@ -157,6 +158,9 @@ class Stream:
     def _enqueue(self, block, arrival):
         if self.live:
             self.dropped += self.blocks.make_room()
+        elif block is not None and self.blocks.qsize() >= FILE_MAX_BLOCKS:
+            # Reserve the final slot for EOF so adjacent clips cannot share resampler state.
+            return False
         try:
             self.blocks.put_nowait((block, arrival))
             return True
@@ -356,8 +360,8 @@ class SpeakerCard:
             from sdk_network import wired_endpoint
 
             wired = wired_endpoint(robot_ip)
-        except (OSError, RuntimeError, ValueError):
-            wired = None
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise OSError(f"Q1 扬声器有线连接不可用：{exc}") from exc
         if wired:
             return (robot_ip, self.port), (wired[1], 0)
         return ("127.0.0.1", self.port), None

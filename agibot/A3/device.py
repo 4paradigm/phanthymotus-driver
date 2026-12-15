@@ -8,7 +8,7 @@ control/query, plus rclpy topic mirroring for sensor streams, on top of the same
 `common/vendor_runtime.py` bundle/MCP skeleton as `agibot/AimDK_X2`.
 
 Compute-unit layout (fixed internal IPs, dev guide §3.2):
-  - HDU 10.42.10.10 — interaction: :59301 TTS/AgentControl/MicSource, :56666 HalAudio
+  - HDU 10.42.10.10 — interaction: :59301 TTS/AgentControl, :56666 HalAudio/MicSource
     volume/PlayFile/StopPlay, :51049 ResourceService
   - ADU 10.42.10.11 — :50807 Mapping/Localization/Topo, :53176 PncService navigation,
     :50583 SLAM relocalization
@@ -306,9 +306,7 @@ HAND_JOINT_ALIASES = {
     "right_pinky_bent_1": "R_pinky_pip_joint",
 }
 
-# Mic source (docs §7.3.5): 0=internal (v3.2 has a known hardware BUG — avoid),
-# 1=external (recommended).
-MIC_SOURCES = {"internal": 0, "external": 1}
+MIC_SOURCES = {"mic": 0, "ext_mic": 1}
 
 # TTS priority levels (docs §7.2.1 PlayTTS): INTERACTION_L6 is the documented example.
 TTS_PRIORITY_LEVELS = {"background": "BACKGROUND_L1", "service": "SERVICE_L2", "interaction": "INTERACTION_L6"}
@@ -693,6 +691,19 @@ class A3Nodes:
         self._AudioPlayback = AudioPlayback
         self._AudioChunk = AudioChunk
         self._UInt8MultiArray = UInt8MultiArray
+        # Serialize competing canvas starts without blocking HAL recording on RPC.
+        self._mic_control = threading.Lock()
+        self._mic_users = set()  # canvas instance IDs sharing the selected card
+        self._mic_key = None
+        self._mic_generation = 0
+        self._voice_configured = False
+        # Monotonic time of the last capture frame per channel layout. The HDU
+        # names no device on /audiohal/audio/capture, so the layout is the only
+        # proof that the selected microphone is really there (USB receiver
+        # plugged in) — mic_source reads back 1 with nothing connected.
+        self._source_seen = {"mic": 0.0, "ext_mic": 0.0}
+        self._source_seen_cond = threading.Condition()
+        self._source_detect_s = float(config.get("mic_detect_timeout_s", 1.5))
         self._audio_buffers = {"mic": bytearray(), "ext_mic": bytearray()}
         self._audio_lock = threading.Lock()
         self._audio_received = {"mic": 0, "ext_mic": 0}
@@ -1058,27 +1069,19 @@ class A3Nodes:
         self._audio_publishers = {}
         self.speaker_subscription = None
         if AudioCapture is not None and AudioPlayback is not None and AudioChunk is not None:
-            # This A3 firmware has no writer on /agent/process_audio_output;
-            # its live capture endpoint is /audiohal/audio/capture.  Keep the
-            # external card on its own route rather than duplicating internal
-            # microphone audio into it.
-            for key, topic in (("mic", "/audiohal/audio/capture"),
-                               ("ext_mic", "/agent/audio/data/external")):
+            # HAL switches the physical input on one capture topic.
+            topic = "/audiohal/audio/capture"
+            for key in ("mic", "ext_mic"):
                 core_topic = _core_topic(namespace, f"{key}/audio")
-                pub = self.core.create_publisher(AudioChunk, core_topic, 5)
-                self._audio_publishers[key] = pub
-                try:
-                    (self.media_robot or self.robot).create_subscription(
-                        AudioCapture, topic,
-                        lambda msg, pub=pub, key=key: self._publish_audio(pub, key, msg), audio_qos,
-                        callback_group=self._audio_callback_group)
-                except TypeError:
-                    (self.media_robot or self.robot).create_subscription(
-                        AudioCapture, topic,
-                        lambda msg, pub=pub, key=key: self._publish_audio(pub, key, msg), audio_qos)
-                self.audio_topics[key] = {"robot_topic": topic, "topic": core_topic,
-                                          "format": "audio/pcm-16k"}
-
+                self._audio_publishers[key] = self.core.create_publisher(AudioChunk, core_topic, 5)
+                output = {"topic": core_topic, "format": "audio/pcm-16k"}
+                self.audio_topics[key] = {"robot_topic": topic, **output, "topic_out": [output]}
+            node = self.media_robot or self.robot
+            try:
+                node.create_subscription(AudioCapture, topic, self._publish_audio, audio_qos,
+                                         callback_group=self._audio_callback_group)
+            except TypeError:
+                node.create_subscription(AudioCapture, topic, self._publish_audio, audio_qos)
 
         # -- command publishers (robot domain) --
         self.wrapper_available = self._probe_wrapper_type() is not None
@@ -1260,11 +1263,41 @@ class A3Nodes:
             payload = struct.pack("<%dh" % len(resampled), *resampled)
         return payload
 
-    def _publish_audio(self, publisher, key, msg):
-        """Queue PCM and publish ASR-sized 32 ms frames at real-time speed."""
+    def _publish_audio(self, msg):
+        # HDU hal_audio.yaml: inter_mic has 8 mics + 2 references,
+        # outer_mic has 1 mic + 1 reference. Route each frame independently
+        # so a microphone switch needs no driver restart.
+        mics = getattr(msg, "mic_channels", 0)
+        refs = getattr(msg, "ref_channels", 0)
+        if not mics and refs:
+            mics = getattr(getattr(msg, "info", None), "channels", 0) - refs
+        key = "ext_mic" if (mics, refs) == (1, 1) else "mic"
+        self._note_source_frame(key)
+        publisher = self._audio_publishers[key]
         chunk = self._audio_chunk(msg)
         payload = bytes(getattr(chunk, "data", ()))
         self._queue_audio_payload(publisher, key, payload, self._capture_stamp_ns(msg))
+
+    def _note_source_frame(self, key):
+        with self._source_seen_cond:
+            self._source_seen[key] = time.monotonic()
+            self._source_seen_cond.notify_all()
+
+    def wait_for_source(self, key, since, timeout):
+        """True once a capture frame with ``key``'s layout arrives after ``since``."""
+        deadline = time.monotonic() + timeout
+        with self._source_seen_cond:
+            while self._source_seen[key] <= since:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    return False
+                self._source_seen_cond.wait(left)
+            return True
+
+    def source_detected(self, key, window=2.0):
+        with self._source_seen_cond:
+            seen = self._source_seen[key]
+        return bool(seen) and time.monotonic() - seen <= window
 
     @staticmethod
     def _capture_stamp_ns(msg):
@@ -1307,14 +1340,14 @@ class A3Nodes:
         self._audio_received[key] = self._audio_received.get(key, 0) + 1
         if self._audio_received[key] == 1 or self._audio_received[key] % 500 == 0:
             print(f"[audio] received={self._audio_received[key]} key={key} bytes={len(payload)}", flush=True)
-        if key == "mic":
-            # Recording needs every sample, so tap the raw capture payload
-            # before the bounded buffer below drops old audio for live ASR.
-            # Prefer the HAL capture stamp so the tap shares the camera clock;
-            # only fall back to the wall clock when the message carries none.
-            self._fanout_audio_tap(stamp_ns if stamp_ns is not None else time.time_ns(), payload)
+        # Recording follows the selected HAL input. Tap before the bounded
+        # ASR queue drops samples and keep the camera-aligned capture stamp.
+        self._fanout_audio_tap(stamp_ns if stamp_ns is not None else time.time_ns(), payload)
         with self._audio_lock:
-            buffer = self._audio_buffers.setdefault(key, bytearray())
+            if self._mic_key != key:
+                return
+            generation = self._mic_generation
+            buffer = self._audio_buffers[key]
             buffer.extend(payload)
             # Bound latency to roughly 128 ms; old audio is less useful than
             # dropping it when the consumer is behind.
@@ -1331,14 +1364,14 @@ class A3Nodes:
         q = self._audio_queues[key]
         for frame in frames:
             try:
-                q.put_nowait((publisher, frame, None))
+                q.put_nowait((publisher, frame, generation))
             except queue.Full:
                 try:
                     q.get_nowait()
                 except queue.Empty:
                     continue
                 try:
-                    q.put_nowait((publisher, frame, None))
+                    q.put_nowait((publisher, frame, generation))
                 except queue.Full:
                     pass
         with self._audio_thread_lock:
@@ -1352,7 +1385,7 @@ class A3Nodes:
         q = self._audio_queues[key]
         next_deadline = time.monotonic()
         while True:
-            publisher, data, header = q.get()
+            publisher, data, generation = q.get()
             delay = next_deadline - time.monotonic()
             if delay > 0:
                 time.sleep(delay)
@@ -1362,14 +1395,13 @@ class A3Nodes:
                 # timestamp, so downstream buffering tracks this stream.
                 output.header.stamp = self.clock.now().to_msg()
             except (AttributeError, TypeError):
-                if header is not None:
-                    try:
-                        output.header = header
-                    except AttributeError:
-                        pass
+                pass
             output.format = "audio/pcm-16k"
             output.data = list(data)
-            publisher.publish(output)
+            with self._audio_lock:
+                if self._mic_key != key or self._mic_generation != generation:
+                    continue  # The card stopped while this frame was queued.
+                publisher.publish(output)
             # Never catch up by publishing several old frames back-to-back.
             # Once late, restart the real-time clock and discard queued stale
             # frames through the bounded queue instead.
@@ -1379,7 +1411,7 @@ class A3Nodes:
                 next_deadline = now
 
     def register_audio_tap(self):
-        """Return a bounded queue of the same paced 32 ms PCM frames.
+        """Return a bounded queue of raw captured PCM before card gating and pacing.
 
         The recorder consumes this in-process stream instead of subscribing to
         the bridge-published topic, which it cannot discover on the real robot.
@@ -2046,13 +2078,25 @@ class A3Nodes:
         self.speaker_pub = getattr(self, "speaker_pub", None) or self.robot.create_publisher(
             self._AudioPlayback, "/audiohal/audio/playback", 10)
 
+        received = published = rejected = 0
+
         def callback(msg):
-            # AudioPlayback carries `info` (AudioInfo) and `data` (AudioData, whose
-            # own `data` is the uint8[]), not a bare byte array: assigning the
-            # chunk's bytes to `out.data` raised "The 'data' field must be a sub
-            # message of type 'AudioData'" on every chunk and nothing played. The
-            # input is the Core audio contract, mono 16 kHz S16LE; the format
-            # strings are the vendor's own (AudioInfo.msg: "S16LE", "pcm").
+            nonlocal received, published, rejected
+            received += 1
+            try:
+                if msg.format != "audio/pcm-16k":
+                    preview = ascii(msg.format[:200])[:200]
+                    raise ValueError(f"unsupported audio format {preview}")
+                payload = bytes(msg.data)
+                if not payload:
+                    return
+                if len(payload) % 2:
+                    raise ValueError("PCM16 payload must contain complete 16-bit samples")
+            except (TypeError, ValueError) as exc:
+                rejected += 1
+                if rejected == 1 or rejected % 100 == 0:
+                    print(f"[speaker] rejected={rejected} topic={input_topic}: {exc}", flush=True)
+                return
             out = self._AudioPlayback()
             if hasattr(out, "stamps") and hasattr(msg, "header"):
                 out.stamps = msg.header.stamp
@@ -2060,13 +2104,25 @@ class A3Nodes:
             out.info.sample_rate = 16000
             out.info.sample_format = "S16LE"
             out.info.coding_format = "pcm"
-            out.data.data = array("B", bytes(msg.data))
+            out.data.data = array("B", payload)
             out.pkg_name = "phanthymotus"
             out.token_id = "phanthymotus"
-            self.speaker_pub.publish(out)
+            try:
+                self.speaker_pub.publish(out)
+            except Exception as exc:
+                print(f"[speaker] publish failed topic={input_topic}: {exc}", flush=True)
+                return
+            published += 1
+            if published == 1 or published % 1000 == 0:
+                print(f"[speaker] topic={input_topic} received={received} "
+                      f"published={published} rejected={rejected}", flush=True)
 
+        from rclpy.qos import QoSProfile, QoSReliabilityPolicy
+        # Perception TTS publishes BEST_EFFORT. A RELIABLE reader cannot
+        # match it; BEST_EFFORT also accepts RELIABLE audio writers.
+        qos = QoSProfile(depth=5, reliability=QoSReliabilityPolicy.BEST_EFFORT)
         self.speaker_subscription = self.core.create_subscription(
-            self._AudioChunk, input_topic, callback, 5)
+            self._AudioChunk, input_topic, callback, qos)
 
     def speaker_stop(self):
         sub = getattr(self, "speaker_subscription", None)
@@ -2231,29 +2287,18 @@ class A3Rpc:
     def set_voice_enable(self, enable: bool) -> dict:
         return self._unit(self.hdu_port, 59301).call("AgentControlService", "SetVoiceEnable", {"enable_voice": bool(enable)})
 
-    def get_voice_enable(self) -> dict:
-        return self._unit(self.hdu_port, 59301).call("AgentControlService", "GetVoiceEnable", {})
-
-    def set_agent_properties(self, mode: str) -> dict:
-        # docs §7.3.4: properties {"2": "normal"|"only_voice"}; needs a reboot to apply
-        value = "only_voice" if mode == "only_voice" else "normal"
-        payload = {"contents": {"properties": {"2": value}}}
-        return self._unit(self.hdu_port, 59301).call("AgentControlService", "SetAgentPropertiesRequest", payload)
-
-    def get_agent_properties(self) -> dict:
-        return self._unit(self.hdu_port, 59301).call("AgentControlService", "GetAgentPropertiesRequest", {"property_ids": [2]})
-
     def set_mic_source(self, source: int) -> dict:
-        # Measured 2026-12-02: HalAudioService answers on :56666 (the volume
-        # service port), not :59301 as the SDK table lists.  A :59301 call
-        # returns 404 with an empty body, which surfaced as the opaque
-        # "-32602 Expecting value: line 1 column 1" on every interaction
-        # mic_get / mic_internal / mic_external.
+        # HalAudioService listens on the volume service port, 56666.
         payload = {"header": create_header(), "mic_source": int(source)}
         return self._unit(self.hdu_port, 56666).call("HalAudioService", "SetMicSourceRequest", payload)
 
     def get_mic_source(self) -> dict:
-        return self._unit(self.hdu_port, 56666).call("HalAudioService", "GetMicSourceRequest", {})
+        result = self._unit(self.hdu_port, 56666).call("HalAudioService", "GetMicSourceRequest", {})
+        # HAL revisions wrap mic_source in data or result.
+        for item in (result, result.get("data"), result.get("result")):
+            if isinstance(item, dict) and "mic_source" in item:
+                return item
+        raise ValueError("HDU 未返回拾音源")
 
     # -- HDU :56666 HalAudioService volume / PlayFile --------------------------------
 
@@ -4998,34 +5043,107 @@ class MicPlugin:
             return tool(self.key, "sensor", "A3 音频输入不可用（容器缺少 audio_msgs.msg.AudioCapture）",
                         {"type": "object", "properties": {}},
                         topic_out=[{"topic": topic, "format": "audio/pcm-16k"}])
-        return tool(self.key, "sensor", "A3 音频输入流（AudioCapture，16 kHz PCM）",
+        source = "外置麦克风（自动检测 USB 接收器）" if self.key == "ext_mic" else "内置麦克风"
+        return tool(self.key, "sensor", f"A3 {source}（启动时自动切换拾音源，内外置麦不能同时启用，16 kHz PCM）",
                     {"type": "object", "properties": {}},
-                    topic_out=[{"topic": stream["topic"], "format": "audio/pcm-16k"}])
+                    topic_out=stream["topic_out"])
 
     def start(self):
-        pass
+        # DriverBundle initializes both plugins, even with an empty canvas.
+        # Preserve the former voice takeover once, without selecting a mic.
+        n = self.nodes
+        with n._mic_control:
+            if n._voice_configured:
+                return
+            n._voice_configured = True
+            legacy = n.config.get("plugins", {}).get("interaction", {})
+            takeover = legacy.get("enabled", True) and legacy.get("full_takeover", True)
+            if n.config.get("disable_builtin_voice", takeover):
+                try:
+                    n.rpc.set_voice_enable(False)
+                except Exception as exc:
+                    print(f"[warn] failed to disable built-in voice: {exc}", flush=True)
 
     def stop(self):
-        pass
+        self._release(None)
+
+    def _release(self, instance):
+        n = self.nodes
+        with n._mic_control:
+            if n._mic_key != self.key:
+                return
+            if instance is None:
+                n._mic_users.clear()
+            else:
+                n._mic_users.discard(instance)
+            if not n._mic_users:
+                with n._audio_lock:
+                    n._mic_key = None
+                    n._audio_buffers[self.key].clear()
+
+    def _acquire(self, instance):
+        n = self.nodes
+        with n._mic_control:
+            if n._mic_key is not None and n._mic_key != self.key:
+                return {"state": "error", "message": "不能同时启用内外置麦"}
+            if n._mic_key is None:
+                source = MIC_SOURCES[self.key]
+                previous = None
+                since = time.monotonic() - 0.5  # already selected: any recent frame counts
+                try:
+                    current = int(n.rpc.get_mic_source()["mic_source"])
+                    if current != source:
+                        previous, since = current, time.monotonic()
+                        n.rpc.set_mic_source(source)
+                        if int(n.rpc.get_mic_source()["mic_source"]) != source:
+                            raise RuntimeError("HDU 未切换到请求的拾音源")
+                except Exception as exc:
+                    return {"state": "error", "message": f"切换拾音源失败：{exc}"}
+                # Like G1's ext_mic: a card only runs on a microphone that is
+                # actually there. The HAL accepts mic_source=1 with no USB
+                # receiver attached, so wait for that layout on the stream.
+                if not n.wait_for_source(self.key, since, n._source_detect_s):
+                    if previous is not None:
+                        try:
+                            n.rpc.set_mic_source(previous)
+                        except Exception as exc:
+                            print(f"[warn] mic: failed to restore mic_source={previous}: {exc}", flush=True)
+                    what = "外置麦克风（USB 接收器未插或未上电）" if self.key == "ext_mic" else "内置麦克风采集流"
+                    return {"state": "error", "message": f"未检测到{what}",
+                            "detected": False, **n.audio_topics[self.key]}
+                with n._audio_lock:
+                    n._mic_generation += 1
+                    n._mic_key = self.key
+            n._mic_users.add(instance)
+            return {"state": "running", **n.audio_topics[self.key]}
 
     def dispatch(self, action, args):
         stream = self.nodes.audio_topics.get(self.key, {})
-        if not stream:
-            if action in ("info", "query", "start"):
-                return {"state": "unavailable", "reason": "audio_msgs.msg.AudioCapture is not installed",
-                        "topic_out": [{"topic": _core_topic(self.nodes.namespace, f"{self.key}/audio"),
-                                       "format": "audio/pcm-16k"}]}
-            if action == "stop":
-                return {"state": "idle"}
+        instance = str(args.get("instance_id") or "")
         if action == "stop":
+            self._release(instance)
             return {"state": "idle", **stream}
-        return {"state": "running", **stream}
+        if not stream:
+            reason = "audio_msgs.msg.AudioCapture is not installed"
+            if action == "start":
+                return {"state": "error", "message": reason}
+            return {"state": "unavailable", "reason": reason,
+                    "topic_out": [{"topic": _core_topic(self.nodes.namespace, f"{self.key}/audio"),
+                                   "format": "audio/pcm-16k"}]}
+        if action == "start":
+            return self._acquire(instance)
+        with self.nodes._mic_control:
+            running = self.nodes._mic_key == self.key and (
+                not instance or instance in self.nodes._mic_users)
+        return {"state": "running" if running else "idle",
+                "detected": self.nodes.source_detected(self.key), **stream}
 
 
 class SpeakerPlugin:
     def __init__(self, nodes):
         self.nodes = nodes
         self.topic = ""
+        self._lock = threading.RLock()
 
     def get_tool(self):
         return tool("speaker", "actuator", "A3 扬声器（订阅 audio/pcm-16k 并输出到 AudioPlayback）",
@@ -5037,92 +5155,26 @@ class SpeakerPlugin:
         pass
 
     def stop(self):
-        self.nodes.speaker_stop()
-
-    def dispatch(self, action, args):
-        if action in ("start", "play"):
-            self.topic = str(args.get("input_topic") or "")
-            if not self.topic:
-                return {"state": "ready", "message": "等待 input_topic"}
-            self.nodes.speaker_start(self.topic)
-            return {"state": "running", "topic": self.topic}
-        if action in ("stop", "interrupt"):
+        with self._lock:
             self.nodes.speaker_stop()
-            return {"state": "idle"}
-        if action == "info":
-            return {"state": "running" if self.topic else "idle", "topic": self.topic}
-        raise ValueError(f"speaker: unknown action {action!r}")
-
-
-class InteractionPlugin:
-    """interaction 卡片：语音交互开关、工作模式与拾音来源（原 mic_source 卡并入
-    —— 同属 HDU 交互平面 AgentControlService/HalAudioService）。
-
-      - voice_enable / voice_get：语音交互总开关（SetVoiceEnable/GetVoiceEnable）；
-      - mode_normal / mode_only_voice / mode_get：工作模式（property_id=2，
-        only_voice 纯语音 / normal 完整交互；修改需重启机器人后生效）；
-      - mic_get / mic_internal / mic_external：拾音来源（0 机内 / 1 外部；
-        v3.2 机内麦克风存在已知 BUG，推荐外部）。
-    """
-
-    ACTIONS = {
-        "voice_enable": (["enable"], "开/关语音交互总开关"),
-        "voice_get": ([], "查询语音交互总开关状态"),
-        "mode_normal": ([], "设置为完整交互模式（重启后生效）"),
-        "mode_only_voice": ([], "设置为纯语音交互模式（重启后生效）"),
-        "mode_get": ([], "查询当前交互模式"),
-        "mic_get": ([], "查询当前拾音来源（0 机内 / 1 外部）"),
-        "mic_internal": ([], "切换到机内麦克风（v3.2 已知存在 BUG，不推荐）"),
-        "mic_external": ([], "切换到外部麦克风（推荐）"),
-    }
-
-    def __init__(self, nodes):
-        self.nodes = nodes
-
-    def get_tool(self):
-        schema = action_schema(self.ACTIONS, {
-            "enable": {"type": "boolean", "description": "true 开启 / false 关闭语音交互"},
-        })
-        # 拾音/交互配置会改动语音链路状态，与 tts/audio 的扬声器通道同属语音平面。
-        schema["x-resource"] = "mouth"
-        return tool("interaction", "actuator", "语音交互开关/工作模式/拾音来源（AgentControlService + HalAudioService RPC；"
-                                              "模式修改需重启生效；机内麦克风 v3.2 有已知 BUG 推荐外部）",
-                    schema)
-
-    def start(self):
-        if self.nodes.config.get("plugins", {}).get("interaction", {}).get("full_takeover", True):
-            try:
-                self.nodes.rpc.set_voice_enable(False)
-            except Exception as exc:
-                print(f"[warn] failed to disable built-in interaction: {exc}", flush=True)
-
-    def stop(self):
-        pass
+            self.topic = ""
 
     def dispatch(self, action, args):
-        if action == "start":
-            return {"state": "ready"}
-        if action == "stop":
-            return {"state": "idle"}
-        if action == "info":
-            return {"state": "ready"}
-        if action == "voice_enable":
-            return jsonable(self.nodes.rpc.set_voice_enable(bool(args.get("enable", True))))
-        if action == "voice_get":
-            return jsonable(self.nodes.rpc.get_voice_enable())
-        if action == "mode_normal":
-            return jsonable(self.nodes.rpc.set_agent_properties("normal"))
-        if action == "mode_only_voice":
-            return jsonable(self.nodes.rpc.set_agent_properties("only_voice"))
-        if action == "mode_get":
-            return jsonable(self.nodes.rpc.get_agent_properties())
-        if action == "mic_get":
-            return jsonable(self.nodes.rpc.get_mic_source())
-        if action == "mic_internal":
-            return jsonable(self.nodes.rpc.set_mic_source(0))
-        if action == "mic_external":
-            return jsonable(self.nodes.rpc.set_mic_source(1))
-        raise ValueError(f"interaction: unknown action {action!r}")
+        with self._lock:
+            if action in ("start", "play"):
+                topic = str(args.get("input_topic") or self.topic or "").strip()
+                if not topic:
+                    return {"state": "ready", "message": "等待 input_topic"}
+                self.stop()
+                self.nodes.speaker_start(topic)
+                self.topic = topic
+                return {"state": "running", "topic": self.topic}
+            if action in ("stop", "interrupt"):
+                self.stop()
+                return {"state": "idle"}
+            if action == "info":
+                return {"state": "running" if self.topic else "idle", "topic": self.topic}
+            raise ValueError(f"speaker: unknown action {action!r}")
 
 
 class FacePlayPlugin:
@@ -6754,7 +6806,7 @@ def build_plugins(config, namespace, ros2):
     Card consolidation: joints merges the three joint-state streams; mc_mode
     absorbs mc_state and enforces the fixed FSM transition map; arm_control
     absorbs arm_compliance; tts absorbs media_play; audio absorbs audio_play +
-    volume + the audio resource list; interaction absorbs mic_source; motion_play /
+    volume + the audio resource list; motion_play /
     face_play expose their own resource-list queries; controlled_spatial merges
     mapping + navigation + relocalization + map_get (incl. the map resource
     list); spatial_map is the sensor/mapping visualization card. wakeup dropped
@@ -6834,8 +6886,6 @@ def build_plugins(config, namespace, ros2):
         plugins["ext_mic"] = MicPlugin(nodes, "ext_mic")
     if enabled("speaker"):
         plugins["speaker"] = SpeakerPlugin(nodes)
-    if enabled("interaction"):
-        plugins["interaction"] = InteractionPlugin(nodes)
     if enabled("resources"):
         plugins["model"] = ModelPlugin(nodes)
     if enabled("face_play") and wrapper_cmds:
