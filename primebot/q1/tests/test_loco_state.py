@@ -5,12 +5,13 @@ import time
 import unittest
 from pathlib import Path
 from queue import Queue
+from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from common.odom import parse_interface
 from common.vendor_runtime import DriverBundle, DualDomainROS2
-from loco_state import MAX_AGE_MS, LocoStateReader, motion_events
+from loco_state import MAX_AGE_MS, LocoStateCard, LocoStateReader, motion_events
 
 
 def native_odom():
@@ -51,8 +52,63 @@ class MotionEventsTest(unittest.TestCase):
         self.assertEqual(events[0]["previous"]["is_moving"], False)
         self.assertEqual(events[0]["current"]["is_moving"], True)
 
+    def test_reports_mode_transitions_to_and_from_unknown(self):
+        previous = {"stamp_ms": 1000, "mode": "BIPED_WALK_RUN", "is_moving": False,
+                    "is_fallen": False, "is_lifted": False, "task_id": 0}
+        unknown = {**previous, "stamp_ms": 2000, "mode": None}
+        recovered = {**unknown, "stamp_ms": 3000, "mode": "BIPED_RUN"}
+        self.assertEqual([event["type"] for event in motion_events(previous, unknown)], ["mode_change"])
+        self.assertEqual([event["type"] for event in motion_events(unknown, recovered)], ["mode_change"])
+
+    def test_motion_events_tool_can_pause_and_resume_independently(self):
+        from threading import Lock
+
+        card = LocoStateCard.__new__(LocoStateCard)
+        card.lock = Lock()
+        card.events_active = True
+        card.event_output = [{"topic": "/test/safety/motion_events", "format": "data/json"}]
+        card.source_states = lambda: ("live", "live")
+        stopped = card.dispatch("stop", {"_tool_name": "motion_events"})
+        self.assertEqual(stopped["state"], "idle")
+        self.assertEqual(card.dispatch("info", {"_tool_name": "motion_events"})["state"], "idle")
+        resumed = card.dispatch("start", {"_tool_name": "motion_events"})
+        self.assertEqual(resumed["state"], "running")
+
 
 class LocoStateTest(unittest.TestCase):
+    def test_reader_flush_preserves_every_motion_sample_in_order(self):
+        reader = LocoStateReader.__new__(LocoStateReader)
+        reader.output = Queue(maxsize=4)
+        reader.motion_readings = Queue()
+        reader.readings = []
+        samples = [
+            ("BIPED_WALK_RUN", False, False, 0),
+            ("BIPED_WALK_RUN", True, False, 11),
+            ("", False, True, 12),
+        ]
+
+        def native_motion(mode, moving, fallen, task_id):
+            return SimpleNamespace(
+                action_info=SimpleNamespace(action_desc=mode, switch_ready=True),
+                is_moving=moving,
+                is_fallen=fallen,
+                lift_state=SimpleNamespace(is_lifted=False),
+                task_info=SimpleNamespace(task_id=task_id),
+            )
+
+        with patch("loco_state.wall_time_ms", side_effect=(1000, 1100, 1200)):
+            for sample in samples:
+                reader.observe_motion(native_motion(*sample))
+            reader.flush()
+
+        odom, motions = reader.output.get_nowait()
+        self.assertIsNone(odom)
+        self.assertEqual([sample["mode"] for sample in motions],
+                         ["BIPED_WALK_RUN", "BIPED_WALK_RUN", None])
+        self.assertEqual([sample["is_moving"] for sample in motions], [False, True, False])
+        self.assertEqual([sample["task_id"] for sample in motions], [0, 11, 12])
+        self.assertEqual([sample["stamp_ms"] for sample in motions], [1000, 1100, 1200])
+
     def test_window_preserves_latest_pose_and_averages_available_velocities(self):
         from rclpy.context import Context
         from rclpy.node import Node

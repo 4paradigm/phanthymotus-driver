@@ -45,7 +45,7 @@ def motion_events(previous, current):
     ):
         if previous.get(field) != current.get(field):
             transitions.append(rising if current.get(field) else falling)
-    if previous.get("mode") and current.get("mode") and previous["mode"] != current["mode"]:
+    if previous.get("mode") != current.get("mode"):
         transitions.append("mode_change")
     if current.get("task_id") and previous.get("task_id") != current["task_id"]:
         transitions.append("task_start")
@@ -65,7 +65,7 @@ class LocoStateReader:
         self.observe_pose = observe_pose
         self.output = output
         self.readings = []
-        self.motion = None
+        self.motion_readings = Queue()
         odom_qos = (QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
                     if observe_pose is not None else qos_profile_sensor_data)
         node.create_subscription(Odometry, SOURCE_TOPIC, self.observe, odom_qos)
@@ -93,7 +93,7 @@ class LocoStateReader:
         self.readings.append((wall_time_ms(), source_stamp_ns, pose, twist))
 
     def observe_motion(self, msg):
-        self.motion = {
+        self.motion_readings.put({
             "stamp_ms": wall_time_ms(),
             "mode": msg.action_info.action_desc or None,
             "switch_ready": msg.action_info.switch_ready,
@@ -101,7 +101,7 @@ class LocoStateReader:
             "is_fallen": msg.is_fallen,
             "is_lifted": msg.lift_state.is_lifted,
             "task_id": msg.task_info.task_id,
-        }
+        })
 
     def odom_sample(self):
         if not self.readings:
@@ -116,12 +116,17 @@ class LocoStateReader:
         )
 
     def flush(self):
-        odom, motion = self.odom_sample(), self.motion
-        self.motion = None
-        if odom is None and motion is None:
+        odom = self.odom_sample()
+        motions = []
+        while True:
+            try:
+                motions.append(self.motion_readings.get_nowait())
+            except Empty:
+                break
+        if odom is None and not motions:
             return
         try:
-            self.output.put_nowait((odom, motion))
+            self.output.put_nowait((odom, motions or None))
         except Full:
             # Keep the shared vendor executor available to service locomotion.
             pass
@@ -200,10 +205,11 @@ class LocoStateCard:
                         self.latest_odom = odom
                         odom_updated = True
                     if motion is not None:
-                        events.extend(motion_events(self.previous_event_motion, motion))
-                        self.previous_event_motion = motion
-                        self.latest_motion = motion
-                        motion_updated = True
+                        for sample in motion if isinstance(motion, list) else (motion,):
+                            events.extend(motion_events(self.previous_event_motion, sample))
+                            self.previous_event_motion = sample
+                            self.latest_motion = sample
+                            motion_updated = True
             except Empty:
                 pass
             states = self.source_states()
