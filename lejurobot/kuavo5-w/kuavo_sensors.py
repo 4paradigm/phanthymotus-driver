@@ -166,11 +166,15 @@ class KuavoSensors:
         # decimate at rosbridge: it both aliases data and creates empty windows.
         ros1.subscribe('/odom', 'nav_msgs/Odometry', self._on_odom)
         ros1.subscribe('/move_base/amcl_pose', 'geometry_msgs/PoseWithCovarianceStamped', self._on_localization)
+        ros1.subscribe('/motus/kuavo5w/chassis/odom', 'nav_msgs/Odometry', self._on_odom)
+        ros1.subscribe('/motus/kuavo5w/chassis/amcl_pose', 'geometry_msgs/PoseWithCovarianceStamped', self._on_localization)
         # Read-only diagnostics do not depend on the full controller being up.
         for topic in ('/sensors_data_raw', '/sensors_data_raw_shm'):
             ros1.subscribe(topic, 'kuavo_msgs/sensorsData',
                            lambda msg, source=topic: self._on_joint_raw(msg, source), throttle_ms=100)
         ros1.subscribe(self._imu_topic, 'sensor_msgs/Imu', self._on_standard_imu)
+        ros1.subscribe('/motus/kuavo5w/chassis/imu', 'sensor_msgs/Imu',
+                       lambda m:self._on_standard_imu(m,source='/motus/kuavo5w/chassis/imu'))
         ros1.subscribe('/motus/kuavo5w/camera_imu', 'std_msgs/String', self._on_camera_imu)
         ros1.subscribe('/motus/kuavo5w/camera_imu/status', 'std_msgs/String', self._on_camera_imu_status)
         self._timer = node.create_timer(0.1, self.tick)
@@ -819,7 +823,7 @@ class KuavoSensors:
                     'valid': bool(result) or odom_valid,
                     'reason': None if result or odom_valid else 'missing_or_stale_pose_and_odometry'}
 
-    def _on_standard_imu(self, message):
+    def _on_standard_imu(self, message, source=None):
         if not self._session()[0]:
             return
         with self._lock:
@@ -840,7 +844,7 @@ class KuavoSensors:
                     'accelerometer': xyz(message['linear_acceleration']),
                     'free_acceleration': None, 'frame_id': message.get('header', {}).get('frame_id'),
                     'units': {'gyroscope': 'rad/s', 'accelerometer': 'm/s^2', 'rpy': 'rad'},
-                    'vendor': {'topic': self._imu_topic, **provenance}}
+                    'vendor': {'topic': source or self._imu_topic, **provenance}}
                 self._standard_imu_at = self._seen['imu'] = time.monotonic()
                 self._errors.pop('imu', None)
             except (KeyError, TypeError, ValueError, AttributeError) as exc:

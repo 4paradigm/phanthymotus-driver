@@ -10,6 +10,10 @@ host_runtime:
   enabled: true
   # Always wait for the boot owner to confirm initialization/BaseArm/pause.
   controller_boot_required: true
+  # One durable attempt per controller host boot, after initialization/pause.
+  # Requires verified fresh neutral G12, no operator action/map/task, and AUTO.
+  # Container restarts and software stops never replay this handoff.
+  remote_ready_on_first_boot: true
 provisioning:
   enabled: true
   master: http://192.168.26.1:11311
@@ -20,7 +24,9 @@ provisioning:
   # are in connection_defaults.py. Private environment/0600 secret overrides win.
   # Set use_default_credentials: false per role to require explicit keys/secrets.
   # Upper host is local to the host-network container.
-  chassis: {volume: 50}
+  # Native navigation and keyboard ROS services belong to the chassis master.
+  # This is separate from the upper/controller master used by the ROS bridge.
+  chassis: {volume: 50, master: "http://127.0.0.1:11311"}
 # Start rosbridge_server on the ROS Noetic host and point this URL at it.
 rosbridge_url: "ws://127.0.0.1:9090"
 sensors:
@@ -59,6 +65,53 @@ plugins:
   arm: {enabled: true}
   leg: {enabled: true}
   head: {enabled: true}
+  # 双臂对夹视觉抓取卡（固定板，无开合爪）。
+  # 每臂末端是一片固定平面板，抓取=两臂把板摆到箱子两侧，靠腕/臂内收压紧；
+  # 松开=两臂外移。grasp 结束保持 holding（不松手不回零），put 在当前位置放下。
+  # 完整 grasp/put 需标定手眼与左右臂抓取朝向，缺一拒绝运动；detect/read_* 不需要。
+  grasp:
+    enabled: true
+    source: depth              # depth | manual
+    frame: local               # arm set_pose frame：local=base_link（规划坐标所在系）
+    calibration_file: null     # 默认 $KUAVO_STATE_DIR/grasp_calibration.json（calibrate 写入/覆盖）
+    taught_file: null          # 默认 $KUAVO_STATE_DIR/grasp_taught.json（teach_grasp 写入）
+    # 站点示教（可选）：先用 station/teach 记录当前底盘位姿，再把 require 设 true；
+    # grasp 前若不在站点容差内直接拒绝，避免站歪了硬抓。
+    station:
+      require: false           # 示教完成后设为 true
+      file: null               # 默认 $KUAVO_STATE_DIR/grasp_station.json（持久化）
+      tolerance_xy_m: 0.08
+      tolerance_yaw_rad: 0.10
+    clamp_axis: y              # 仅 manual/回退用；depth 已自动用点云 OBB 短边（支持斜放）
+    clamp_short: false         # 默认夹长边；true=夹短边（平行爪），false=沿长边搬运
+    plate_thickness_m: 0.0     # 标定：末端固定板厚度/接触面到 TCP 的距离
+    squeeze_m: 0.005           # 内收过盈量：贴住后再往箱内压多少米
+    auto_save_squeeze: true    # 抓取成功后把实际生效的 squeeze_m 写回 calibration_file
+    pre_clearance_m: 0.10      # 预抓取位：在两臂再向外张开的额外间距
+    grasp_z_offset_m: 0.0      # 抓取高度相对箱心的偏移
+    lift_offset_z: 0.12        # 抬升高度（holding 高度）
+    grasp_orientation_left_xyzw: null   # 标定：左臂末端朝内的抓取姿态 [x,y,z,w]
+    grasp_orientation_right_xyzw: null  # 标定：右臂末端朝内的抓取姿态 [x,y,z,w]
+    arm_timeout_s: 8.0
+    # 到位判据：优先用 /sensors_data_raw/ee_fk 实测收敛；不可用时回退厂商估时
+    arrival_tolerance_m: 0.03
+    arrival_tolerance_rad: 0.20
+    arrival_stable_s: 0.3
+    arm_arrival_timeout_s: 6.0
+    # 抬升后保持验证：EE 需稳定在抬升目标容差内，否则视为滑落
+    lift_verify_s: 0.6
+    # 未夹住时增加内收过盈重试（attempts 次，每次加 delta 米）
+    retry_attempts: 1
+    retry_squeeze_delta_m: 0.005
+    # put：在当前位置下降 place_depth_m → 两臂各外移 release_open_m 松开 → 回撤 retract_z_m
+    place_depth_m: 0.03
+    release_open_m: 0.03
+    retract_z_m: 0.10
+    roi: null                  # [x0,y0,x1,y1] 像素；null=全图
+    near_min_m: 0.10
+    near_max_m: 1.50
+    table_z_m: null            # 相机系桌面深度(m)；给了才按“桌面上方”过滤
+    above_table_m: [0.01, 0.6]
   speaker: {enabled: true}
   ext_mic: {enabled: true}
   joints: {enabled: true}

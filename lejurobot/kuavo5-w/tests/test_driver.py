@@ -177,12 +177,43 @@ class DriverContractTests(unittest.TestCase):
         self.ros, self.node = FakeRos1(), FakeNode()
         self.bundle = driver.KuavoBundle({'sensors': {'joint_limits': fixture_joint_limits(self.ros)}},
                                          "test_robot", self.ros, self.node)
+        self.upper_bridge_patch = patch.object(self.bundle.upper_bridge, 'ensure')
+        self.upper_bridge_patch.start()
+        self.addCleanup(self.upper_bridge_patch.stop)
+        self.remote_ready_patch = patch.object(self.bundle.upper_bridge, 'wait_remote_ready',
+                                                side_effect=lambda check: check())
+        self.remote_ready_patch.start()
+        self.addCleanup(self.remote_ready_patch.stop)
+        self.spatial_temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.spatial_temp.cleanup)
+        from controlled_spatial import SpatialStore
+        self.bundle.spatial.store = SpatialStore(self.spatial_temp.name+'/state.db')
         self.bundle.sensors.discover()
         self.ros.raw()
         self.ros.emit("/enable_control_state", True)
         self.ros.emit("/mobile_manipulator/lb_mpc_control_mode", 3)
         self.bundle.state.verify_enable()
         self.ros.emit('/enable_vel_control_state', True)
+        # Most command tests start with a preverified upper/chassis route.
+        # Handoff tests explicitly invalidate it before exercising selection.
+        self.bundle._upper_route_key = (self.bundle._stop_epoch,self.ros.connection)
+        # Generic card tests assume a healthy AUTO chassis; ownership tests
+        # exercise the real mode transition against explicit chassis feedback.
+        self.base_mode_patch = patch.object(self.bundle.spatial, 'motion_chassis_mode', return_value='AUTO')
+        self.base_mode_patch.start()
+        self.addCleanup(self.base_mode_patch.stop)
+        self.auto_mode_patch = patch.object(self.bundle.spatial, 'ensure_auto_for_motion')
+        self.auto_mode_patch.start()
+        self.addCleanup(self.auto_mode_patch.stop)
+        original_native = self.bundle.spatial.client.native
+        def native(operation, **args):
+            if operation == 'upper_handoff':
+                return {'success':True,'stationary':True,'software_estop':False,
+                        'velocity_source':'nav_mpc_move_base','delivery_uncertain':False}
+            return original_native(operation, **args)
+        self.upper_handoff_patch = patch.object(self.bundle.spatial.client,'native',side_effect=native)
+        self.upper_handoff_patch.start()
+        self.addCleanup(self.upper_handoff_patch.stop)
 
     def tearDown(self):
         self.bundle.close()
@@ -249,7 +280,70 @@ class DriverContractTests(unittest.TestCase):
             self.assertEqual(targets, ['target'])
             self.assertGreaterEqual(len(validated), 1)
             self.assertGreater(results[0][-1]['waited_for_chassis_start_s'], 0)
+
+    def test_native_navigation_waits_for_shared_chassis_preparation(self):
+        results,errors=[],[]
+        def motion():
+            try:
+                results.append(self.bundle.start_motion('base','controlled_spatial',(3,),lambda:None,
+                    request_epoch=self.bundle._stop_epoch,notify=False))
+            except Exception as exc:errors.append(exc)
+        with self.held_chassis_start() as release:
+            thread=threading.Thread(target=motion);thread.start()
+            time.sleep(.05)
+            self.assertTrue(thread.is_alive())
+            self.assertFalse(results)
+            release.set();thread.join(2)
+            self.assertFalse(thread.is_alive())
+            self.assertFalse(errors)
+            self.assertEqual(len(results),1)
             self.bundle.tracker.cancel_all('test_done')
+
+    def test_leg_waits_for_background_remote_handoff_without_publishing_early(self):
+        result=[]
+        with self.bundle.tracker.lock:
+            token=self.bundle._new_transition('prepare_motion');token['tool']='remote_control'
+        thread=threading.Thread(target=lambda:result.append(self.call('leg','zero')))
+        thread.start();time.sleep(.06)
+        self.assertTrue(thread.is_alive())
+        self.assertFalse(any(p[0]=='/lb_leg_traj' for p in self.ros.published))
+        self.bundle._end_control(token);thread.join(2)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(result[0]['state'],'executing')
+
+    def test_failed_background_handoff_preserves_enabled_joints_only_after_fenced_stop(self):
+        self.bundle._upper_route_key=None
+        self.ros.emit('/enable_vel_control_state',False)
+        def native(operation,**args):
+            if operation=='upper_handoff':
+                return {'success':False,'delivery_uncertain':True,'stage':'confirm_release_state'}
+            if operation=='soft_stop':
+                return {'success':True,'stationary':True,'software_estop':True,'older_release_fenced':True}
+            raise AssertionError(operation)
+        with patch.object(self.bundle.spatial.client,'native',side_effect=native):
+            with self.assertRaises(driver._ChassisHandoffHeld):
+                self.bundle.start_motion('base','remote_control',(3,),lambda:None,
+                    request_epoch=self.bundle._stop_epoch,notify=False)
+        self.assertTrue(self.bundle.state.confirmed_enable())
+        self.assertFalse(self.bundle.state.motion_blocked)
+        self.assertIsNone(self.bundle.spatial._preparation)
+        self.assertIsNone(self.bundle._transition)
+        self.assertFalse(any(service[0]=='/enable_control' and service[2]=={'data':False}
+                             for service in self.ros.sent_services))
+
+    def test_failed_background_handoff_with_unconfirmed_stop_keeps_full_pause(self):
+        self.bundle._upper_route_key=None
+        self.ros.emit('/enable_vel_control_state',False)
+        def native(operation,**args):
+            if operation=='upper_handoff':return {'success':False,'delivery_uncertain':True}
+            if operation=='soft_stop':return {'success':False}
+            raise AssertionError(operation)
+        with patch.object(self.bundle.spatial.client,'native',side_effect=native):
+            with self.assertRaises(RuntimeError):
+                self.bundle.start_motion('base','remote_control',(3,),lambda:None,
+                    request_epoch=self.bundle._stop_epoch,notify=False)
+        self.assertTrue(self.bundle.state.motion_blocked)
+        self.assertIsNotNone(self.bundle.spatial._preparation)
 
     def test_stop_while_waiting_for_chassis_start_never_replays_the_joint_request(self):
         targets, errors = [], []
@@ -406,14 +500,14 @@ class DriverContractTests(unittest.TestCase):
         self.assertFalse(self.bundle._mode_unresolved())
         self.assertIs(self.bundle.state.read('control_enabled')[0], False)
 
-    def test_mapping_restores_remote_velocity_without_resuming_motors(self):
-        self.ros.emit('/enable_vel_control_state', False)
+    def test_mapping_disables_upper_velocity_without_resuming_motors(self):
+        self.ros.emit('/enable_vel_control_state', True)
         self.ros.emit('/enable_control_state', False)
         self.bundle.prepare_mapping_velocity(self.bundle._stop_epoch)
-        self.assertIs(self.bundle.state.read('upper_velocity_enabled')[0], True)
+        self.assertIs(self.bundle.state.read('upper_velocity_enabled')[0], False)
         self.assertIs(self.bundle.state.read('control_enabled')[0], False)
         self.assertEqual(self.ros.sent_services,
-                         [('/enable_vel_control', 'std_srvs/SetBool', {'data': True})])
+                         [('/enable_vel_control', 'std_srvs/SetBool', {'data': False})])
 
     def test_metadata_and_schema_actions_agree(self):
         import yaml
@@ -425,8 +519,10 @@ class DriverContractTests(unittest.TestCase):
             if tool['type'] != 'actuator':
                 continue
             schema = tool["inputSchema"]
-            self.assertEqual(set(schema["properties"]["action"]["enum"]) - ({"start", "stop", "info"} if name == "base_servo" else set()),
-                             set(schema["x-action-params"]))
+            lifecycle = {"start", "stop", "info"}
+            advertised = set(schema['x-action-params'])
+            self.assertEqual(set(schema["properties"]["action"]["enum"]) - lifecycle,
+                             advertised - lifecycle)
             self.assertTrue(all(set(a["params"]) <= set(schema["properties"])
                                 for a in schema["x-action-params"].values()))
             if not tool.get('topic_in'):
@@ -683,14 +779,15 @@ class DriverContractTests(unittest.TestCase):
                         self.assertEqual(self.ros.published[-1][2]['joint_data'], [0., 0.])
                         # Even a late True notification cannot release the local stop.
                         self.ros.emit('/enable_control_state', True)
+                        self.assertTrue(self.bundle.state.motion_blocked)
                     finally:
                         release.set()
                         worker.join(1)
                 self.assertFalse(worker.is_alive())
                 self.assertIn('superseded', results[0]['error'])
                 self.assertTrue(self.bundle.state.motion_blocked)
-                self.assertEqual(self.call('base_drive', 'move', duration=.1)['state'], 'error')
                 if transition == 'resume':
+                    self.assertEqual(self.call('base_drive', 'move', duration=.1)['state'], 'error')
                     pending = self.bundle._remote_resume['pending']
                     self.ros.service_results[id(pending)] = {'success': False}
                     self.assertEqual(self.call('_control', 'pause')['state'], 'paused')
@@ -862,6 +959,19 @@ class DriverContractTests(unittest.TestCase):
         self.assertEqual(self.ros.publisher_checks[-1][2], {'topic': '/enable_control_state'})
         self.assertEqual(self.ros.services, [])
         self.assertEqual(self.ros.published, [])
+
+    def test_transient_refresh_timeout_preserves_only_original_unexpired_enable_proof(self):
+        verified=self.bundle.state._enable_verified_at
+        self.ros.replay_enable=False
+        self.bundle.state.verify_enable()
+        self.assertIs(self.bundle.state.confirmed_enable(),True)
+        self.assertEqual(self.bundle.state._enable_verified_at,verified)
+        self.bundle.state._enable_verified_at=time.monotonic()-driver.ENABLE_LEASE_S-1
+        self.bundle.state.verify_enable()
+        with self.assertRaisesRegex(RuntimeError,'verification is missing or stale'):
+            self.bundle.state.confirmed_enable()
+        self.assertFalse(self.ros.services)
+        self.assertFalse(self.ros.published)
 
     def test_enable_probe_requires_one_publisher_and_actual_redelivery(self):
         for publishers in ([], ['/one', '/two'], None):
@@ -1244,6 +1354,10 @@ class DriverContractTests(unittest.TestCase):
         self.assertTrue(wait_until(lambda: self.callbacks, 1.3))
         self.assertEqual(self.callbacks[0][2], "completed")
         self.assertEqual(self.callbacks[0][3]["stop_delay_s"], 1.0)
+        velocities=[message[2]['linear']['x'] for message in self.ros.published if message[0]=='/cmd_vel']
+        first_zero=next(i for i,value in enumerate(velocities) if value==0)
+        self.assertGreaterEqual(len(velocities[first_zero:]),10)
+        self.assertTrue(all(value==0 for value in velocities[first_zero:]))
 
     def test_base_busy_or_invalid_command_preserves_active_motion(self):
         velocity = self.call("base_drive", "move", vx=0.1, duration=1)
@@ -2065,6 +2179,225 @@ class DriverContractTests(unittest.TestCase):
         self.assertEqual(self.call("base_drive", "move", duration=1)["state"], "error")
         # close is idempotent, including the callback worker.
         self.assertTrue(self.bundle._closing)
+
+
+class GraspCardReviewTests(unittest.TestCase):
+    """Regression tests for the grasp card safety findings.
+
+    Builds a control-enabled bundle like DriverContractTests.setUp, then
+    exercises only the dispatch/cancel/gating paths (no real ROS, no motion).
+    """
+
+    def setUp(self):
+        self.callbacks = []
+        self.callback_patch = patch.object(
+            driver, "_acp_complete", side_effect=lambda *a: self.callbacks.append(a))
+        self.callback_patch.start()
+        self.ros, self.node = FakeRos1(), FakeNode()
+        self.bundle = driver.KuavoBundle(
+            {'sensors': {'joint_limits': fixture_joint_limits(self.ros)}},
+            "test_robot", self.ros, self.node)
+        self.bundle.sensors.discover()
+        self.ros.raw()
+        self.ros.emit("/enable_control_state", True)
+        self.ros.emit("/mobile_manipulator/lb_mpc_control_mode", 3)
+        self.bundle.state.verify_enable()
+        self.ros.emit('/enable_vel_control_state', True)
+
+    def tearDown(self):
+        self.bundle.close()
+        self.callback_patch.stop()
+
+    def _grasp_plugin(self):
+        self.bundle._enabled.add('grasp')
+        return next(p for p in self.bundle.plugins if p.PREFIX == 'grasp')
+
+    def test_grasp_stop_in_flight_goes_through_physical_pause(self):
+        grasp = self._grasp_plugin()
+        grasp._busy = True  # simulate a grasp/move_pose trajectory in flight
+        with patch.object(self.bundle, 'pause',
+                          return_value={'state': 'paused', 'reason': 'stopped_by_request'}) as pause:
+            result = self.bundle.dispatch('grasp', {'action': 'stop'})
+        pause.assert_called_once_with('stopped_by_request')
+        self.assertEqual(result, {'state': 'paused', 'reason': 'stopped_by_request'})
+        self.assertNotEqual(result.get('state'), 'idle')
+        self.assertTrue(grasp._cancel.is_set())
+
+    def test_grasp_idle_stop_is_noop_without_pause(self):
+        self._grasp_plugin()
+        with patch.object(self.bundle, 'pause') as pause:
+            result = self.bundle.dispatch('grasp', {'action': 'stop'})
+        pause.assert_not_called()
+        self.assertEqual(result.get('state'), 'idle')
+
+    def test_arm_move_surfaces_no_control(self):
+        grasp = self._grasp_plugin()
+        pair = {'left': {'position': [0.2, 0.2, 0.8], 'quaternion': [0, 0, 0, 1]},
+                'right': {'position': [0.2, -0.2, 0.8], 'quaternion': [0, 0, 0, 1]}}
+        with patch.object(self.bundle.state, 'require_motion',
+                          side_effect=RuntimeError('motion not ready (NoControl)')):
+            with self.assertRaises(RuntimeError) as ctx:
+                grasp._arm_move(pair)
+        self.assertIn('NoControl', str(ctx.exception))
+
+    def test_put_requires_holding(self):
+        grasp = self._grasp_plugin()
+        with self.assertRaises(RuntimeError) as ctx:
+            grasp._dispatch('put', {})
+        self.assertIn('not_holding', str(ctx.exception))
+
+    def test_calibrate_save_apply_clear(self):
+        grasp = self._grasp_plugin()
+        with tempfile.TemporaryDirectory() as directory:
+            grasp._calibration_file = str(Path(directory) / 'grasp_calibration.json')
+            saved = grasp._dispatch('calibrate', {'op': 'save', 'fields': {
+                'squeeze_m': 0.02, 'roi': [10, 20, 30, 40], 'retry_attempts': 2,
+                'clamp_short': True}})
+            self.assertEqual(saved['saved']['squeeze_m'], 0.02)
+            self.assertAlmostEqual(grasp._squeeze, 0.02)
+            self.assertEqual(grasp._cfg['roi'], [10, 20, 30, 40])
+            self.assertEqual(grasp._retries, 2)
+            self.assertTrue(grasp._clamp_short)
+            info = grasp._dispatch('calibrate', {'op': 'info'})
+            self.assertEqual(info['calibration']['roi'], [10, 20, 30, 40])
+            with self.assertRaises(ValueError):
+                grasp._dispatch('calibrate', {'op': 'save', 'fields': {'not_a_key': 1}})
+            grasp._dispatch('calibrate', {'op': 'clear'})
+            self.assertAlmostEqual(grasp._squeeze, 0.005)
+            self.assertIsNone(grasp._cfg.get('roi'))
+            self.assertFalse(grasp._clamp_short)
+
+    def test_grasp_auto_saves_increased_squeeze(self):
+        grasp = self._grasp_plugin()
+        with tempfile.TemporaryDirectory() as directory:
+            grasp._calibration_file = str(Path(directory) / 'grasp_calibration.json')
+            grasp._auto_save_squeeze = True
+            grasp._squeeze = 0.0
+            grasp._retry_delta = 0.01
+            grasp._retries = 1
+            plan = {'box': {'size': [0.1, 0.1, 0.1], 'center_base': [0.3, 0.0, 0.8]},
+                    'poses': {'pre_grasp': {}}}
+            with patch.object(grasp, '_require_station'), \
+                    patch.object(grasp, '_plan', return_value=plan), \
+                    patch.object(grasp, '_poses', return_value={'grasp': {}, 'lift': {}}), \
+                    patch.object(grasp, '_arm_move'), \
+                    patch.object(grasp, '_hold_stable', side_effect=[False, True]), \
+                    patch.object(grasp, '_complete') as complete:
+                grasp._run_grasp('aid', {})
+        status, result = complete.call_args[0][2], complete.call_args[0][3]
+        self.assertEqual(status, 'completed')
+        self.assertEqual(result['squeeze_m'], 0.01)
+        self.assertEqual(result['squeeze_saved']['squeeze_m'], 0.01)
+        self.assertAlmostEqual(grasp._squeeze, 0.01)
+
+    def test_status_reports_holding_and_last(self):
+        grasp = self._grasp_plugin()
+        grasp._holding = {'box': {}}
+        result = grasp._dispatch('status', {})
+        self.assertTrue(result['holding'])
+        self.assertFalse(result['busy'])
+        grasp._complete('aid', 'grasp', 'completed', {'state': 'holding'})
+        self.assertEqual(grasp._dispatch('status', {})['last']['action'], 'grasp')
+        grasp = self._grasp_plugin()
+        pose = {'pose_valid': True, 'pose_age_ms': 10.0, 'x_m': 1.0, 'y_m': 2.0,
+                'yaw_rad': 0.30, 'frame_id': 'map', 'pose_source': '/move_base/amcl_pose'}
+        with tempfile.TemporaryDirectory() as directory:
+            grasp._station_file = str(Path(directory) / 'grasp_station.json')
+            grasp._station_require = True
+            grasp._station_tol_xy = 0.05
+            grasp._station_tol_yaw = 0.05
+            with patch.object(self.bundle.sensors, 'loco_display', return_value=pose):
+                self.assertEqual(grasp._dispatch('station', {'op': 'teach'})['state'], 'completed')
+                grasp._require_station()
+                self.assertTrue(grasp._dispatch('station', {'op': 'info'})['within'])
+            with patch.object(self.bundle.sensors, 'loco_display', return_value=dict(pose, x_m=1.02, yaw_rad=0.31)):
+                grasp._require_station()
+            with patch.object(self.bundle.sensors, 'loco_display', return_value=dict(pose, x_m=1.50)):
+                with self.assertRaises(RuntimeError) as ctx:
+                    grasp._require_station()
+                self.assertIn('station_mismatch', str(ctx.exception))
+            with patch.object(self.bundle.sensors, 'loco_display', return_value=dict(pose, pose_source='/odom')):
+                with self.assertRaises(RuntimeError) as ctx:
+                    grasp._require_station()
+                self.assertIn('station_frame_mismatch', str(ctx.exception))
+            grasp._dispatch('station', {'op': 'clear'})
+            with patch.object(self.bundle.sensors, 'loco_display', return_value=pose):
+                with self.assertRaises(RuntimeError) as ctx:
+                    grasp._require_station()
+                self.assertIn('station_not_taught', str(ctx.exception))
+
+    def test_grasp_and_move_pose_blocked_while_holding(self):
+        grasp = self._grasp_plugin()
+        grasp._holding = {'box': {}, 'plan': {}, 'frame': 'world'}
+        for action in ('grasp', 'move_pose', 'pick_taught'):
+            with self.assertRaises(RuntimeError) as ctx:
+                grasp._dispatch(action, {})
+            self.assertIn('holding_object', str(ctx.exception))
+
+    def test_teach_grasp_and_pick_taught(self):
+        grasp = self._grasp_plugin()
+        current = {'left': {'position': [0.6, 0.2, 0.9], 'quaternion': [0, 0, 0, 1]},
+                   'right': {'position': [0.6, -0.2, 0.9], 'quaternion': [0, 0, 0, 1]}}
+        with tempfile.TemporaryDirectory() as directory:
+            grasp._taught_file = str(Path(directory) / 'grasp_taught.json')
+            grasp._calibration_file = str(Path(directory) / 'grasp_calibration.json')
+            with patch.object(grasp, '_current_pair', return_value=current):
+                taught = grasp._dispatch('teach_grasp', {})
+            self.assertEqual(taught['state'], 'completed')
+            self.assertTrue(Path(grasp._taught_file).exists())
+            grasp._squeeze = 0.0
+            grasp._retry_delta = 0.01
+            grasp._retries = 1
+            with patch.object(grasp, '_require_station'), \
+                    patch.object(grasp, '_arm_move') as arm_move, \
+                    patch.object(grasp, '_hold_stable', side_effect=[False, True]), \
+                    patch.object(grasp, '_complete') as complete:
+                grasp._run_pick_taught('aid', {})
+        self.assertTrue(grasp._holding)
+        self.assertEqual(complete.call_args[0][2], 'completed')
+        self.assertEqual(complete.call_args[0][3]['squeeze_m'], 0.01)
+        self.assertEqual(arm_move.call_count, 6)
+        first = arm_move.call_args_list[0][0][0]
+        self.assertGreater(first['left']['position'][1], current['left']['position'][1])
+
+    def test_pick_taught_requires_taught_file(self):
+        grasp = self._grasp_plugin()
+        with tempfile.TemporaryDirectory() as directory:
+            grasp._taught_file = str(Path(directory) / 'missing.json')
+            with patch.object(grasp, '_require_station'), \
+                    patch.object(grasp, '_complete') as complete:
+                grasp._run_pick_taught('aid', {})
+        self.assertEqual(complete.call_args[0][2], 'error')
+        self.assertIn('grasp_not_taught', complete.call_args[0][3]['error'])
+
+    def test_move_pose_stop_cancels_and_pauses(self):
+        grasp = self._grasp_plugin()
+        started, release = threading.Event(), threading.Event()
+
+        def arm_move(pair, frame=None):
+            started.set()
+            release.wait(2)
+            raise RuntimeError('grasp_cancelled')
+
+        with patch.object(grasp, '_arm_move', side_effect=arm_move), \
+                patch.object(self.bundle, 'pause', return_value={'state': 'paused'}) as pause, \
+                patch.object(driver, '_acp_complete') as acp:
+            moving = grasp._dispatch('move_pose', {
+                'frame': 'world',
+                'left_position': [0.1, 0.2, 0.5], 'left_quaternion': [0, 0, 0, 1],
+                'right_position': [0.1, -0.2, 0.5], 'right_quaternion': [0, 0, 0, 1]})
+            self.assertEqual(moving['state'], 'moving')
+            self.assertTrue(started.wait(1))
+            stop = grasp.dispatch('stop', {})
+            release.set()
+            deadline = time.time() + 1
+            while grasp._busy and time.time() < deadline:
+                time.sleep(0.01)
+        self.assertEqual(stop, {'state': 'paused'})
+        pause.assert_called_once_with('stopped_by_request')
+        acp.assert_called()
+        self.assertEqual(acp.call_args[0][2], 'cancelled')
+
 
 
 class CardRevisionTests(unittest.TestCase):

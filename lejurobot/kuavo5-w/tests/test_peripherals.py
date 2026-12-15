@@ -19,6 +19,17 @@ Peripherals, battery_sample = peripherals_module.Peripherals, peripherals_module
 
 
 class PeripheryTests(unittest.TestCase):
+    def test_chassis_camera_enable_uses_chassis_callback_instead_of_upper_service(self):
+        called=[]
+        self.periphery._camera_ensure=called.append
+        self.periphery._running.add('camera_left')
+        self.periphery._enable_camera('camera_left',self.ros.connection[1])
+        self.assertEqual(called,['camera_left'])
+        self.assertEqual(self.ros.services,[])
+
+    def test_chassis_scan_has_explicit_telemetry_subscription(self):
+        self.assertIn('/motus/kuavo5w/chassis/scan',self.ros.subscriptions)
+
     def setUp(self):
         self.ros = FakeRos1()
         self.periphery = Peripherals(self.ros, FakeNode(), 'test')
@@ -241,10 +252,10 @@ class PeripheryTests(unittest.TestCase):
                       child_frame='camera_head_color_optical_frame',stamp_ns=123,
                       status='available', matrix=[[1,0,0,.1],[0,1,0,0],[0,0,1,1.4],[0,0,0,1]])
         self.periphery._on_mount({'data':json.dumps(packet)})
-        self.assertFalse(self.periphery._mount_pub.messages)
+        self.assertFalse(self.periphery._mount_pubs['camera_depth'].messages)
         self.periphery.dispatch('camera_depth','start')
         self.periphery._on_mount({'data':json.dumps(packet)})
-        self.assertEqual(json.loads(self.periphery._mount_pub.messages[-1].data), packet)
+        self.assertEqual(json.loads(self.periphery._mount_pubs['camera_depth'].messages[-1].data), packet)
         declaration = self.periphery.dispatch('camera_depth','info')['camera_info'][0]['vendor']['body_mount']
         self.assertEqual(declaration['status'],'available')
         self.assertFalse(declaration['accuracy_validated'])
@@ -252,7 +263,28 @@ class PeripheryTests(unittest.TestCase):
         self.periphery._on_mount({'data':json.dumps(packet)})
         declaration = self.periphery.dispatch('camera_depth','info')['camera_info'][0]['vendor']['body_mount']
         self.assertEqual(declaration['status'],'unavailable')
-        self.assertEqual(len(self.periphery._mount_pub.messages),1)
+        self.assertEqual(len(self.periphery._mount_pubs['camera_depth'].messages),1)
+
+    def test_rgb_and_depth_mount_topics_are_distinct_and_follow_each_card_lifecycle(self):
+        packet=dict(schema='motus.camera_mount/1',parent_frame='base_link',
+            child_frame='camera_head_color_optical_frame',stamp_ns=123,status='available',
+            matrix=[[1,0,0,.1],[0,1,0,0],[0,0,1,1.4],[0,0,0,1]])
+        tools={t['name']:t for t in self.periphery.tools()}
+        topics={card:tools[card]['topic_out'][1]['topic'] for card in ('camera_head','camera_depth')}
+        self.assertEqual(topics,{'camera_head':'/test/state/camera_head/body_mount',
+                                 'camera_depth':'/test/state/camera_depth/body_mount'})
+        for card in topics:
+            self.periphery.dispatch(card,'start')
+            declarations=self.periphery.dispatch(card,'info')['camera_info']
+            self.assertTrue(all(d['vendor']['body_mount']['topic']==topics[card] for d in declarations))
+        self.periphery._on_mount({'data':json.dumps(packet)})
+        for publisher in self.periphery._mount_pubs.values():
+            self.assertEqual(len(publisher.messages),1)
+            self.assertEqual(json.loads(publisher.messages[0].data),packet)
+        self.periphery.dispatch('camera_depth','stop')
+        self.periphery._on_mount({'data':json.dumps(packet)})
+        self.assertEqual(len(self.periphery._mount_pubs['camera_head'].messages),2)
+        self.assertEqual(len(self.periphery._mount_pubs['camera_depth'].messages),1)
 
     def test_depth_alias_preserves_bytes_capture_header_and_lifecycle(self):
         self.periphery.dispatch('camera_depth', 'start')
