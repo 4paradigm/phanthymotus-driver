@@ -35,10 +35,10 @@ def test_loopback_stream_start_repeat_timeout_clear_recovery_stop():
                 time.sleep(.25)
             self.send_response(200)
             self.send_header("Content-Type","multipart/mixed; boundary=b")
-            self.send_header("Content-Length",str(len(data)))
+            self.send_header("Content-Length",str(len(data)+100 if mode[0]=="truncated" else len(data)))
             self.end_headers()
             try:
-                self.wfile.write(data if mode[0]!="invalid" else data[:-10])
+                self.wfile.write(data[:50] if mode[0]=="truncated" else data)
             except (OSError,ConnectionError):
                 pass
     server=ThreadingHTTPServer(("127.0.0.1",0),Handler)
@@ -79,6 +79,14 @@ def test_loopback_stream_start_repeat_timeout_clear_recovery_stop():
             assert card.info()["available"] is False
             mode[0]="good"
             assert wait_for(lambda:seen[-1]["data_status"]=="fresh")
+            previous=len(seen)
+            mode[0]="truncated"
+            assert wait_for(lambda:len(seen)>previous and seen[-1]["data_status"]=="unavailable")
+            assert seen[-1]["data"] is None and seen[-1]["max_c"] is None
+            assert worker.is_alive()
+            previous=len(seen)
+            mode[0]="good"
+            assert wait_for(lambda:len(seen)>previous and seen[-1]["data_status"]=="fresh")
             assert card.stop()["state"]=="idle"
             count=len(seen)
             assert not worker.is_alive() and card.info()["available"] is False

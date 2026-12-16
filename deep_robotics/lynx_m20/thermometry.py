@@ -1,5 +1,6 @@
 """Read-only configured temperature rules and verified radiometric snapshots."""
 import base64
+import http.client
 import json
 import math
 import struct
@@ -178,7 +179,7 @@ class Thermometry(QueryCard):
     def _stream_matrix(self):
         try:
             return self._matrix_sample(self._matrix())
-        except (OSError,ValueError,TypeError,KeyError,RuntimeError,ImportError):
+        except (OSError,http.client.HTTPException,ValueError,TypeError,KeyError,RuntimeError,ImportError):
             return {"state":"error","available":False,"data_status":"unavailable","data":None,
                     "schema":"lynx.thermal_matrix/1","encoding":"float32-le-base64","unit":"C",
                     "width":None,"height":None,"min_c":None,"mean_c":None,"max_c":None,
@@ -227,7 +228,7 @@ class Thermometry(QueryCard):
                 stats=measure(m,x,y,width,height)
                 status="invalid" if not stats["valid_pixels"] else "partial" if stats["valid_pixels"]!=stats["total_pixels"] else "fresh"
                 return {**result,**stats,"data_status":status}
-            except (OSError,ValueError,TypeError,KeyError,RuntimeError,ImportError):
+            except (OSError,http.client.HTTPException,ValueError,TypeError,KeyError,RuntimeError,ImportError):
                 return {"state":"error","error":"temperature source unavailable, invalid or unverified"}
 
 
