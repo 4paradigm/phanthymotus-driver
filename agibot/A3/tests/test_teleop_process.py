@@ -1,4 +1,4 @@
-"""Control and Teaching share a coordinator but have separate replay arguments."""
+"""Control and Teaching share replay speed validation and keep session arguments separate."""
 from pathlib import Path
 import sys
 import unittest
@@ -31,24 +31,35 @@ class ProcessCardTests(unittest.TestCase):
 
     def test_control_play_without_explicit_true_never_calls_coordinator(self):
         card = self._mock_session()
-        for extra in ({}, {"execute": False}, {"execute": None}, {"execute": 1}, {"execute": "true"}):
+        for extra in ({}, {"speed_scale": 2.}, {"execute": False}, {"execute": None}, {"execute": 1}, {"execute": "true"}):
             with self.subTest(extra=extra):
                 result = card.dispatch("play", {"filename": "a", **extra})
                 self.assertEqual(result["error"], "user_confirmation_required")
         card._rpc.assert_not_called()
         self.assertIsNone(card.last_action)
 
-    def test_confirmed_control_play_never_forwards_teaching_arguments(self):
-        card = self._mock_session(reply={"state": "running"})
-        args = {"filename": "a", "execute": True}
-        for speed in (.5, 2.):
-            self.assertEqual(card.dispatch("play", dict(args, speed_scale=speed))["error"],
-                             "use_teaching_for_speed_scale")
+    def test_control_speed_validation_applies_only_to_play(self):
+        card = self._mock_session(reply={"ready": True})
+        for speed in (True, None, "1", .49, 2.01, float("nan"), float("inf")):
+            with self.subTest(speed=speed):
+                result = card.dispatch("play", {"filename": "a", "execute": True, "speed_scale": speed})
+                self.assertEqual(result["error"], "invalid_speed_scale")
         card._rpc.assert_not_called()
-        result = card.dispatch("play", dict(args, expected_mapping="hidden", expected_checksum="old"))
-        card._rpc.assert_called_once_with("play", args, 25.)
-        self.assertEqual(result["action_id"], card.last_action["action_id"])
-        card.response_sent(result["action_id"])
+        card.dispatch("start_difference", {"filename": "a", "speed_scale": "stale"})
+        card._rpc.assert_called_once_with("start_difference", {"filename": "a"}, 25.)
+
+    def test_confirmed_control_play_forwards_speed_without_teaching_arguments(self):
+        for options, applied in (({}, 1.), ({"speed_scale": .5}, .5), ({"speed_scale": 2.}, 1.25)):
+            with self.subTest(options=options):
+                args = {"filename": "a", "execute": True, **options}
+                speed = {"speed_scale": applied, "requested_speed_scale": options.get("speed_scale", 1.)}
+                card = self._mock_session(reply={"state": "running", "speed": speed})
+                result = card.dispatch("play", dict(args, expected_mapping="hidden", expected_checksum="old"))
+                card._rpc.assert_called_once_with("play", args, 25.)
+                self.assertEqual(result["speed_scale"], applied)
+                self.assertEqual(result["requested_speed_scale"], speed["requested_speed_scale"])
+                self.assertEqual(result["action_id"], card.last_action["action_id"])
+                card.response_sent(result["action_id"])
 
     def test_teaching_play_forwards_only_confirmed_valid_speed_and_reports_applied_limit(self):
         args = {"filename": "a", "speed_scale": 2.}

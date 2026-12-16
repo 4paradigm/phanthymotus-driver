@@ -65,11 +65,11 @@ class TeleopPreviewCard:
         self.output_released = False
 
     def get_tool(self):
-        from .teleop_replay import COMPLETION_TIMEOUT
+        from .teleop_replay import COMPLETION_TIMEOUT, MAX_SPEED_SCALE, MIN_SPEED_SCALE
         actions = {
             "info": [], "config": [], "start": ["input_topic"], "stop": [],
             "record_start": [], "record_stop": [], "recordings": [], "inspect": ["filename"],
-            "start_difference": ["filename"], "play": ["filename", "execute"],
+            "start_difference": ["filename"], "play": ["filename", "speed_scale", "execute"],
             "action_status": ["action_id"],
         }
         action_params = {action: {"params": params} for action, params in actions.items()}
@@ -85,16 +85,19 @@ class TeleopPreviewCard:
                 "用 a3_teaching 工作台示教，或用 record_start 和 record_stop 录制双臂。"
                 "松握或重新长按 X+A 可暂停并续录同一段，单段 10 分钟，暂停不计时。长按 Y+B 一秒结束本轮。"
                 "实机启动遥操时自动关闭 motion_player，停止项目并交还双臂控制权后自动开启。"
-                "play 会先低速移到起点再原速回放。填写文件名，确认两段路径均畅通后勾选「确认执行」。"
-                "如需预设倍速，请在 a3_teaching 中设置。回放后重新用 X+A 标定。"),
+                "play 会先低速移到起点，再按设定倍速回放。填写文件名，按需调整倍速，"
+                "确认两段路径均畅通后设置 execute=true。回放后重新用 X+A 标定。"),
             "configSchema": {"type": "object", "additionalProperties": False, "properties": {
                 "usage_guide": {"type": "string", "title": "使用说明（固定，无需配置）",
                                 "enum": ["无需配置"], "default": "无需配置", "scope": "instance"}}},
             "inputSchema": {"type": "object", "required": ["action"], "properties": {
                 "action": {"type": "string", "enum": list(actions)}, "input_topic": {"type": "string"},
-                "filename": {"type": "string"},
+                "filename": {"type": "string", "description": "填写完整的 .json 录制文件名，可从 Teaching 试运行或保存页复制。"},
+                "speed_scale": {"type": "number", "title": "回放倍速", "default": 1.,
+                                "minimum": MIN_SPEED_SCALE, "maximum": MAX_SPEED_SCALE,
+                                "description": "本次回放倍速，0.5 到 2 倍，默认 1 倍。实际倍速受轨迹限速约束。"},
                 "execute": {"type": "boolean", "title": "确认执行", "default": False,
-                            "description": "确认本次移至录制起点和双臂回放的完整路径无人、无障碍。"},
+                            "description": "每次确认移至起点和回放的全程无人、无障碍后填 true。执行后请清空。"},
                 "action_id": {"type": "string"}},
                 "x-completion": {"actions": ["play"], "timeout": COMPLETION_TIMEOUT},
                 "x-resource": ["arm_l", "arm_r"],

@@ -8,8 +8,8 @@ A3 的[两张卡片](README.md#画布操作)使用 T3D0 双臂跟踪，每臂控
 - `config.yaml` 默认 `live`，已连线的 Control 启动会交接服务。只读检查在配置中改为 `default_mode: "preview"` 并重启，此时保留输入、反馈和 FK/IK，不创建命令发布者。
 - 实机启动和运行期间检查 MDU 服务、`GetAction`（MOTION / RUNNING）、三路急停和外部臂命令。不检查或启停 `humanoid_policy`。启动脚本按宿主消息定义生成并校验 `joint_msgs`，缓存默认在容器 `/tmp`。订阅失败报 `pnc_raw_monitor_unavailable`，预览和其他卡片仍可用。
 - 同一驱动中的 `arm_control` 和 `teleop_control` 共用一个锁文件。按全局 `arm_output_lock`、卡片 `plugins.teleop_control.arm_output_lock`、环境变量 `A3_OUTPUT_LOCK_PATH` 的顺序取首个非空值，默认路径为 `/opt/phanthy-motus/data/a3-arm-output.lock`。此锁只约束使用该文件的写入方。
-- **单关节指令限速** 仅在 Teaching 实际采用的倍率超过 1 倍时提高到 2.0 rad/s。原速和慢速回放、实时跟随与录制仍限 0.5 rad/s。移至起点始终限 0.1 rad/s。指令调度仍为 100 Hz。旧录制和导入动作如果选择加速，执行速度可能高于旧版，请重新核对预览。
-- Control 的 `play` 需要文件名和显式布尔值 `execute=true`。先用 `inspect` 和 `start_difference` 检查，确认移至起点和回放的完整路径。Teaching [预设倍速](README.md#调整回放倍速)为 0.5～2 倍，回放中固定。移至起点、折返与停稳等待会影响总时长。
+- **单关节指令限速** 两张卡共用关节角度和速度限制。仅在实际回放倍率超过 1 倍时提高到 2.0 rad/s。原速和慢速回放、实时跟随与录制仍限 0.5 rad/s。移至起点始终限 0.1 rad/s。指令调度仍为 100 Hz。旧录制和导入动作如果选择加速，执行速度可能高于旧版，请重新核对预览。
+- Control 的 `play` 需要文件名和显式布尔值 `execute=true`。先用 `inspect` 和 `start_difference` 检查，确认移至起点和回放的完整路径。Control 和 Teaching 的[预设倍速](README.md#调整回放倍速)均为 0.5～2 倍，省略 `speed_scale` 时为 1 倍，回放中固定。移至起点、折返与停稳等待会影响总时长。
 
 ### 实时跟踪时限
 

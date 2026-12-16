@@ -29,6 +29,8 @@ footer {position:fixed;bottom:0;left:0;right:0;display:flex;align-items:center;j
 footer.managing {z-index:4}
 .record-summary.managed>div:first-of-type {flex:1 1 150px;min-width:0;overflow-wrap:anywhere}
 .load.managed select {flex:1 1 180px}
+#recording-file {margin-bottom:16px;display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 12px}
+#recording-filename {font-size:13px;overflow-wrap:anywhere;user-select:all;cursor:text}
 .speed {margin-top:8px;gap:6px 12px}
 .speed label {align-self:center}
 .speed .row {gap:6px}
@@ -36,7 +38,7 @@ footer.managing {z-index:4}
 .speed small {grid-column:1/-1;margin-top:0}
 #confirm {overflow:auto;grid-template-columns:minmax(0,1fr)}
 #confirm-speed {margin-top:10px;font-weight:600}
-@media(max-width:480px){.recording-dialog {padding:14px 14px 150px}.recording-dialog .confirm-box {padding:18px}.recording-dialog .row {gap:8px}.recording-dialog button {padding:9px 12px}}
+@media(max-width:480px){.recording-dialog {padding:14px 14px 150px}.recording-dialog .confirm-box {padding:18px}.recording-dialog .row {gap:8px}.recording-dialog button {padding:9px 12px}.footer-buttons {gap:6px}.footer-buttons button {padding:8px 10px}}
 </style></head><body>
 <main class="shell">
   <ol class="steps" aria-label="进度"><li class="current"><b>1</b>设备检查</li><li><b>2</b>录制</li><li><b>3</b>试运行</li><li><b>4</b>保存</li></ol>
@@ -54,6 +56,10 @@ footer.managing {z-index:4}
 
     </div><aside class="panel soft"><div class="aside-block"><h3>示范一次完整动作</h3><p>开始录制后，按住双手握键操作。动作完成后结束录制。</p></div><div class="aside-block"><h3>下一步：试运行</h3><p id="trial-hint"></p></div></aside>
   </section>
+  <div id="recording-file" hidden>
+    <small>录制文件名（用于 Control 回放）</small>
+    <code id="recording-filename"></code>
+  </div>
   <section id="review" class="layout" hidden>
     <div><div class="record-summary" id="recording-summary"><span class="record-symbol" aria-hidden="true">◉</span><div><h3 id="recording-title">当前录制</h3><small id="duration"></small></div>
       <div class="row" id="recording-actions" hidden>
@@ -83,7 +89,14 @@ footer.managing {z-index:4}
       <details id="pending-drafts" class="details-card"><summary>待验证动作</summary><div class="load"><select id="drafts" aria-label="选择待验证动作"><option value="">暂无待验证动作</option></select><button id="open-draft-btn" disabled>继续验证</button></div></details>
   <p id="chat-hint" class="note" hidden></p>
 </main>
-<footer><div class="row"><button id="stop-btn" class="stop" disabled>■ 停止动作</button><small id="footer-hint">检查不会启动机器人动作。</small></div><div class="footer-buttons"><button id="back-btn" hidden>上一步</button><button id="check-btn" class="primary">检查设备</button><button id="next-btn" disabled>进入录制 →</button><button id="to-save-btn" class="primary" hidden disabled>下一步：保存 →</button><button id="import-enable-btn" class="primary" hidden disabled>效果符合预期，启用技能</button><button id="save-btn" class="primary" hidden disabled>保存技能</button></div></footer>
+<footer><div class="row"><button id="stop-btn" class="stop" disabled>■ 停止动作</button><small id="footer-hint">检查不会启动机器人动作。</small></div><div class="footer-buttons">
+  <button id="back-btn" hidden>上一步</button>
+  <button id="check-btn" class="primary">检查设备</button><button id="next-btn" disabled>进入录制 →</button>
+  <button id="to-save-btn" class="primary" hidden disabled>下一步：保存 →</button>
+  <button id="import-enable-btn" class="primary" hidden disabled>效果符合预期，启用技能</button>
+  <button id="save-btn" class="primary" hidden disabled>保存技能</button>
+  <button id="new-skill-btn" class="primary" hidden disabled>录制下一个技能</button>
+</div></footer>
 <section id="confirm" class="confirm-overlay" hidden><div class="confirm-box" role="dialog" aria-modal="true" aria-labelledby="confirm-title"><h2 id="confirm-title">确认本次接管</h2><p id="confirm-description"></p><p id="confirm-speed"></p><details class="details-card"><summary>设备绑定</summary><p id="confirm-binding" class="note"></p></details><label><input type="checkbox" id="confirm-control"><span>已核对起点、物体和活动空间，其他控制程序已停止，确认接管双臂。</span></label><div class="row"><button id="confirm-cancel">取消</button><button id="confirm-go" class="primary" disabled>确认并执行</button></div></div></section>
 <section id="recording-name-dialog" class="confirm-overlay recording-dialog" hidden>
   <div class="confirm-box" role="dialog" aria-labelledby="recording-name-title">
@@ -119,7 +132,7 @@ footer.managing {z-index:4}
 <script>
 (() => {
   const $ = id => document.getElementById(id);
-  let port, serial=0, pending=new Map(), status={}, draft={}, stage=0, busy=false, online=false, initialized=false;
+  let port, serial=0, pending=new Map(), status={}, draft={}, stage=0, busy=false, online=false;
   let preview, plotData, plottedId, inspection, checks, checkedAt=0, installed=false, approvedTrial, refreshVersion=0;
   let inspectedImport;
   let trialVersion=0;
@@ -146,7 +159,8 @@ footer.managing {z-index:4}
   const readable = value => errors[value] || value;
   const presentation = () => status.presentation || {};
   const managesRecordings = () => presentation().manage_recordings===true;
-  const canEditRecording = () => managesRecordings() && draft.recording?.filename && !draft.imported && !status.saved && !installed;
+  const isSaved = () => installed || !!status.saved;
+  const canEditRecording = () => managesRecordings() && draft.recording?.filename && !draft.imported && !isSaved();
   const currentName = () => status.recordings?.find(r=>r.filename===draft.recording?.filename)?.name || draft.recording?.name || '';
   const groups = () => presentation().joint_groups || [];
   const canTrial = () => inspection && (inspection.start.can_trial ?? inspection.start.ready);
@@ -160,6 +174,7 @@ footer.managing {z-index:4}
   const call=(action,args={})=>request('call',{action,...args});
   async function act(fn) {
     if(busy) return;
+    ++refreshVersion; // 操作前发出的轮询不能覆盖刚切换的草稿。
     busy=true;$('error').hidden=true;render();
     try {await fn();} catch(error) {fail(error);} finally {busy=false;await refresh();}
   }
@@ -189,11 +204,15 @@ footer.managing {z-index:4}
         (fileDialog.naming && (!canEditRecording() || fileDialog.filename!==filename))))closeFileDialog();
     $('recording-summary').classList.toggle('managed',enabled);
     $('recordings-list').classList.toggle('managed',enabled);
-    $('recording-title').textContent=enabled && filename ? currentName() || filename : '当前录制';
+    const file=$('recording-filename');
+    $('recording-file').hidden=!filename || stage<2;
+    // 轮询时保留用户选中的文件名。
+    if(file.textContent!==(filename || ''))file.textContent=filename || '';
+    $('recording-title').textContent=enabled && currentName() || '当前录制';
     $('recording-actions').hidden=$('rename-recording-btn').hidden=$('delete-current-btn').hidden=!canEditRecording();
     $('delete-recording-btn').hidden=!enabled;
     $('delete-recording-btn').disabled=blocked || !$('recordings').value;
-    $('rename-recording-btn').disabled=$('delete-current-btn').disabled=blocked;
+    $('rename-recording-btn').disabled=$('delete-current-btn').disabled=blocked || !canEditRecording();
     $('recording-name').readOnly=$('recording-name-save').disabled=$('delete-recording-confirm').disabled=blocked;
     $('recording-name-overwrite').disabled=blocked || !fileDialog?.conflict?.preview_id;
     $('recording-name-change').disabled=!!fileDialog?.conflict && busy;
@@ -348,8 +367,8 @@ footer.managing {z-index:4}
     const limits=inspection?.recording || draft.recording;
     const target=Math.max(limits?.min_speed_scale ?? 0.5,Math.min(limits?.max_speed_scale ?? 2,n));
     const running=draft.trial?.status==='running';
-    $('trial-speed').hidden=running;
-    input.disabled=busy || !online || !!preview || !!status.saved || !!status.busy || running;
+    $('trial-speed').hidden=running || isSaved();
+    input.disabled=busy || !online || !!preview || isSaved() || !!status.busy || running;
     input.setAttribute('aria-invalid',String(!valid));
     $('speed-hint').classList.toggle('warning',!valid || n!==target);
     $('speed-hint').textContent=!valid ? errors.invalid_speed_scale : n!==target ?
@@ -369,19 +388,24 @@ footer.managing {z-index:4}
     $('compatibility-label').textContent=compatible?[compatible.variant || compatible.model,presentation().recording_label,compatible.end_effectors==='palm'?'手掌':compatible.end_effectors].filter(Boolean).join(' · '):'';
     ['prepare','record','review','save'].forEach((id,i)=>{$(id).hidden=i!==stage;});
     document.querySelectorAll('.steps li').forEach((el,i)=>{el.classList.toggle('current',i===stage);el.classList.toggle('done',i<stage);el.querySelector('b').textContent=i<stage?'✓':String(i+1);if(i===stage)el.setAttribute('aria-current','step');else el.removeAttribute('aria-current');});
-    const imported=!!draft.imported;
+    const imported=!!draft.imported,saved=isSaved();
     $('check-btn').hidden=$('next-btn').hidden=stage!==0;
-    $('to-save-btn').hidden=imported || stage!==2;
+    $('to-save-btn').hidden=(imported && !saved) || stage!==2;
+    $('to-save-btn').textContent=saved?'返回保存页 →':'下一步：保存 →';
+    $('new-skill-btn').hidden=stage!==3 || !saved;
+    $('new-skill-btn').disabled=!saved || !canPrepare || moving;
     $('save-btn').hidden=stage!==3 || installed;
+    $('save-btn').textContent=saved?'重试安装':'保存技能';
+    $('save-btn').classList.toggle('primary',!saved);
     document.querySelector('.steps').hidden=imported;
-    $('import-summary').hidden=!imported;
-    $('effect-label').hidden=$('again-btn').hidden=imported;
+    $('import-summary').hidden=!imported || saved;
+    $('effect-label').hidden=$('again-btn').hidden=imported || saved;
     if(imported){$('import-name').textContent=draft.imported.metadata.name;$('import-conditions').textContent=draft.imported.metadata.conditions;}
-    $('import-enable-btn').hidden=!imported || stage!==2 || installed;
+    $('import-enable-btn').hidden=!imported || stage!==2 || saved;
     $('check-btn').disabled=!canPrepare;$('check-btn').textContent=busy && stage===0?'检查中…':checks?'重新检查':'检查设备';
     $('next-btn').disabled=!canPrepare || !checks?.ready || Date.now()-checkedAt>=30000;
     $('next-btn').classList.toggle('primary',!!checks?.ready);$('check-btn').classList.toggle('primary',!checks?.ready);
-    $('back-btn').hidden=stage===0 || stage===2 || installed;$('back-btn').disabled=blocked;
+    $('back-btn').hidden=stage===0 || stage===2;$('back-btn').disabled=blocked;
     $('stop-btn').disabled=online && !moving && !busy;
     const paused=rec.recording && rec.paused;
     $('record-dot').classList.toggle('live',!!rec.recording && !paused);
@@ -399,40 +423,51 @@ footer.managing {z-index:4}
     $('clip-check').textContent=inspection?'✓ 录制完整':'待检查';$('clip-check').classList.toggle('success',!!inspection);
     $('start-hint').textContent=!inspection?'待检查':inspection.start.message || (inspection.start.ready?'✓ 起点匹配':readable(inspection.start.error) || '起点未匹配，请手动恢复。');
     $('start-hint').classList.toggle('success',!!inspection?.start.ready && inspection.start.mode!=='move_to_start');
-    $('inspect-btn').disabled=$('again-btn').disabled=blocked;
+    $('inspect-btn').disabled=blocked;
+    $('again-btn').disabled=blocked || saved;
     renderSpeed();
     $('trial-status').textContent=completed?'✓ 试运行已完成':trial?.status==='running'?'正在试运行':trial?.status==='cancelled'?'试运行已取消':trial?.status==='error'?'试运行失败':draft.imported?'导入完成 · 等待本机试运行':'等待试运行';
     $('trial-status').classList.toggle('success',completed);
-    $('trial-help').textContent=completed?'请观察实际动作效果，确认后保存技能。':trial?.status==='error'?readable(trial.result?.reason) || '请检查设备后重试。':moving?'请观察真机，必要时停止动作。':presentation().trial_hint || '恢复物体布置，检查起点后试运行。';
+    $('trial-help').textContent=saved?'已保存的录制仅供查看。返回保存页后可录制下一个技能。':completed?'请观察实际动作效果，确认后保存技能。':trial?.status==='error'?readable(trial.result?.reason) || '请检查设备后重试。':moving?'请观察真机，必要时停止动作。':presentation().trial_hint || '恢复物体布置，检查起点后试运行。';
     if(!completed || approvedTrial!==trial.action_id){approvedTrial=null;$('effect').checked=false;}
-    $('effect').disabled=$('import-enable-btn').disabled=blocked || !completed;
-    $('to-save-btn').disabled=blocked || !$('effect').checked;
-    $('save-btn').disabled=$('to-save-btn').disabled || installed;
+    $('effect').disabled=$('import-enable-btn').disabled=blocked || !completed || saved;
+    $('to-save-btn').disabled=blocked || (!saved && !$('effect').checked);
+    $('save-btn').disabled=blocked || !$('effect').checked || installed;
     $('skill-form').hidden=installed;$('confirmation-result').hidden=!installed;
-    for(const key of ['name','conditions'])$('skill-'+key).readOnly=!!status.saved;
-    $('footer-hint').textContent=installed?'已加入本机技能库':moving?'请留意机器人，必要时停止动作。':['检查不会启动机器人动作。','结束录制后进入试运行。','先低速移至起点，再按设定倍速回放。','保存后沿用现有技能调用流程。'][stage];
+    for(const key of ['name','conditions'])$('skill-'+key).readOnly=saved;
+    $('footer-hint').textContent=moving?'请留意机器人，必要时停止动作。':installed?'已加入本机技能库':saved?'技能已保存。若技能库中没有该技能，可重试安装。':['检查不会启动机器人动作。','结束录制后进入试运行。','先低速移至起点，再按设定倍速回放。','保存后沿用现有技能调用流程。'][stage];
   }
   function reset(next) {
     ++trialVersion;
+    closeFileDialog();
+    draft=next;installed=false;preview=null;plottedId=null;plotData=null;inspection=null;
+    inspectedImport=null;checks=null;checkedAt=0;approvedTrial=null;
+    for(const key of ['name','conditions'])$('skill-'+key).value=next.imported?.metadata[key] || '';
+    updatePhrase();
+    $('saved-hint').textContent=$('saved-phrase').textContent='';
+    $('recordings').value=$('drafts').value=$('recording-name').value='';
+    $('existing').open=$('pending-drafts').open=$('motion-details').open=false;
+    $('effect').checked=$('confirm-control').checked=false;
+    $('confirm').hidden=$('confirm-go').disabled=true;
     $('speed-scale').value='1';
-    closeFileDialog();draft=next;installed=false;preview=null;plottedId=null;plotData=null;inspection=null;inspectedImport=null;checks=null;checkedAt=0;approvedTrial=null;$('effect').checked=false;$('confirm').hidden=true;$('motion-details').open=false;$('start-values').replaceChildren();
+    $('scrub').value='0';$('cursor-time').textContent='0.00 s';$('duration').textContent='';
+    for(const id of ['plot','frame-values','start-values'])$(id).replaceChildren();
   }
   async function refresh() {
     const version=++refreshVersion;
     try {
       const value=await call('info');if(version!==refreshVersion)return;
+      const wasSaved=isSaved(),changed=draft.id!==value.draft?.id;
       status=value;online=true;
-      const changed=draft.id && status.draft?.id!==draft.id;
-      if(changed)reset(status.draft || {});
+      if(changed){
+        reset(status.draft || {});
+        stage=draft.recording?2:draft.teleop_id?1:0;
+      }
       const previousTrial=draft.trial;
       draft=status.draft || {};
       // A short trial can finish between polls. Only reset on a transition, never on an idle poll.
       if(draft.trial?.status!=='running' && (previousTrial?.action_id!==draft.trial?.action_id ||
           previousTrial?.status!==draft.trial?.status))$('speed-scale').value='1';
-      if(!initialized || changed){
-        stage=draft.recording?2:draft.teleop_id?1:0;initialized=true;
-        if(draft.imported){for(const key of ['name','conditions'])$('skill-'+key).value=draft.imported.metadata[key] || '';updatePhrase();}
-      }
       if(draft.recording && stage===1)stage=2;
       if(draft.recording && plottedId!==draft.id)plot(draft.recording);
       if(draft.imported && inspectedImport!==draft.id && !status.busy && !status.saved){
@@ -455,16 +490,22 @@ footer.managing {z-index:4}
         list.replaceChildren(new Option('选择完整录制…',''),...complete.map(r=>new Option(label(r),r.filename)));
         list.value=complete.some(r=>r.filename===old)?old:'';
       }
-      if(status.saved){for(const key of ['name','conditions'])$('skill-'+key).value=status.saved[key];approvedTrial=draft.trial?.action_id;$('effect').checked=true;stage=3;updatePhrase();}
+      // 只在首次恢复已保存草稿时定位到保存页，普通轮询保留用户选择的步骤。
+      if(status.saved && (changed || !wasSaved)){
+        preview=null;$('confirm').hidden=true;
+        for(const key of ['name','conditions'])$('skill-'+key).value=status.saved[key] || '';
+        approvedTrial=draft.trial?.action_id;$('effect').checked=true;stage=3;updatePhrase();
+      }
       render();
     } catch(error) {if(version!==refreshVersion)return;online=false;checks=null;checkedAt=0;$('connection').textContent='连接中断';$('connection-dot').classList.remove('online');fail(error);render();}
   }
   async function executePreview(p) {
-    if(!p || Date.now()-p.created>60000 || p.args.draft_id!==draft.id)throw new Error('teaching_preview_expired');
+    if(isSaved() || !p || Date.now()-p.created>60000 || p.args.draft_id!==draft.id)throw new Error('teaching_preview_expired');
     // 即使录制的限速更低，也须沿用生成预览时的原始请求。
     await call('trial',{...p.args,execute:true,preview_id:p.preview_id,workspace_clear:true,take_control:true});
   }
   async function previewTrial() {
+    if(isSaved())return;
     const version=trialVersion;
     await inspect();
     if(version!==trialVersion)return;
@@ -542,7 +583,13 @@ footer.managing {z-index:4}
     $('saved-hint').textContent=result.context?.conversation_ready?'现在可以在对话里说：':'连接执行卡后，即可对话调用：';
     $('saved-phrase').textContent=`“${draft.imported.metadata.name}”`;
   });
-  $('again-btn').onclick=()=>act(async()=>{reset(await call('new'));setStage(0);showChecks();});
+  $('again-btn').onclick=$('new-skill-btn').onclick=()=>act(async()=>{
+    const id=draft.id;
+    const next=await call('new',id?{draft_id:id}:{});
+    if(!next?.id || next.id===id || next.recording || next.trial || next.teleop_id || next.imported || next.saved)
+      throw new Error('teaching_draft_changed_reload');
+    reset(next);setStage(0);showChecks();
+  });
   $('back-btn').onclick=()=>{setStage(stage===3?2:0);if(stage===0)showChecks();};
   $('effect').onchange=()=>{approvedTrial=$('effect').checked?draft.trial?.action_id:null;render();};
   $('to-save-btn').onclick=()=>setStage(3);$('scrub').oninput=scrub;

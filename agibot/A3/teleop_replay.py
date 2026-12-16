@@ -12,7 +12,7 @@ from .teleop_trajectory import MAX_DURATION_NS, model_limits
 REPLAY_START_TOLERANCE = .05  # 起点差异的显示参考，回放从当前实测姿态低速接近。
 START_SPEED_RAD_S = .1
 REPLAY_SPEED_RAD_S = .5
-ACCELERATED_REPLAY_SPEED_RAD_S = 2.  # 仅 Teaching 最终生效倍率大于 1 时使用。
+ACCELERATED_REPLAY_SPEED_RAD_S = 2.  # 仅实际回放倍率大于 1 时使用。
 MIN_SPEED_SCALE = .5
 MAX_SPEED_SCALE = 2.
 # 一拍最多覆盖的原始 100 Hz 帧数。限制极密导入轨迹的单次查找开销。

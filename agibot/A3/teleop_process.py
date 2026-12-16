@@ -248,8 +248,7 @@ class TeleopProcessCard:
         clean = {k: v for k, v in args.items() if k in (
             "mode", "motion_player_stopped", "input_topic", "instance_id", "filename", "execute")}
         if action == "play" and "speed_scale" in args:
-            # Never silently run an old slow-speed request at full speed.
-            return {"state": "error", "error": "use_teaching_for_speed_scale"}
+            clean["speed_scale"] = args["speed_scale"]
         with self.lock:
             if cancel.is_set():
                 return {"state": "error", "error": "coordinator_request_cancelled"}
@@ -280,7 +279,7 @@ class TeleopProcessCard:
         elif self.process is None:
             return {"state": "error", "error": "preview_not_running"}
         if action == "play":
-            # Reject invalid Teaching parameters before serializing the RPC.
+            # Reject invalid speeds from both cards before serializing the RPC.
             try:
                 validate_speed_scale(args.get("speed_scale", 1.))
             except ValueError as exc:

@@ -453,6 +453,8 @@ class TeachingPlugin:
         if action == "new":
             if self.closed:
                 raise RuntimeError("teaching_service_closed")
+            if "draft_id" in args:
+                self._current(args)
             if args.get("filename"):
                 self._idle()
             else:

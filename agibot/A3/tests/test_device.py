@@ -413,12 +413,14 @@ class ToolInventoryTests(unittest.TestCase):
         self.assertEqual(schema["properties"]["action"]["enum"], [
             "info", "config", "start", "stop", "record_start", "record_stop", "recordings",
             "inspect", "start_difference", "play", "action_status"])
-        self.assertEqual(schema["x-action-params"]["play"]["params"], ["filename", "execute"])
+        self.assertEqual(schema["x-action-params"]["play"]["params"], ["filename", "speed_scale", "execute"])
         self.assertEqual(schema["x-action-params"]["play"]["required"], ["filename", "execute"])
         self.assertIs(schema["properties"]["execute"]["default"], False)
-        self.assertEqual(set(schema["properties"]), {"action", "input_topic", "filename", "execute", "action_id"})
+        self.assertEqual(set(schema["properties"]), {"action", "input_topic", "filename", "speed_scale", "execute", "action_id"})
         speed = schemas["a3_teaching"]["properties"]["speed_scale"]
         self.assertEqual((speed["minimum"], speed["default"], speed["maximum"]), (.5, 1., 2.))
+        for field in ("type", "minimum", "default", "maximum"):
+            self.assertEqual(schema["properties"]["speed_scale"][field], speed[field])
         workbench = schemas["a3_teaching"]["x-workbench"]
         self.assertEqual(workbench["entry"], "ui")
         self.assertFalse({"set_speed", "speed_info"} & set(workbench["actions"]))

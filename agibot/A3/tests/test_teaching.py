@@ -171,6 +171,26 @@ class TeachingTests(TeachingFixture):
         with self.assertRaisesRegex(ValueError, "invalid_teaching_argument_auto_execute_verified"):
             self.call("info", auto_execute_verified=True)
 
+    def test_next_skill_starts_empty_and_preserves_saved_recording(self):
+        first = self.record()
+        saved = self.trial_and_save("抬臂", "路径畅通")
+        self.assertEqual(self.call("info")["draft"]["recording"]["filename"], first)
+        previous = self.draft_id
+        self.draft_id = self.call("new", draft_id=previous)["id"]
+        self.assertNotEqual(self.draft_id, previous)
+        self.assert_rejected("new", "teaching_draft_changed_reload", draft_id=previous)
+        info = self.call("info")
+        self.assertIsNone(info["saved"])
+        self.assertEqual(info["draft"], {"id": self.draft_id, "recording": None, "trial": None})
+        self.assert_rejected("record", "live_mapped_teleop_required", draft_id=self.draft_id)
+        self.control.status["session"].update(mapped=True, mapping_epoch=8)
+        self.call("record", draft_id=self.draft_id)
+        second = self.finish_recording(self.control.capture.filename)
+        self.assertNotEqual(first, second)
+        self.assertNotEqual(saved["asset_id"], self.trial_and_save("放下", "路径畅通")["asset_id"])
+        self.assertCountEqual(self.store.names(), [first, second])
+        self.assertEqual(self.call("package_definition", asset_id=saved["asset_id"])["skill"], saved["skill"])
+
     def test_record_name_inspect_trial_save_reload_and_run(self):
         original = self.record()
         renamed = self.call("name_recording", draft_id=self.draft_id, name="抬右臂")
