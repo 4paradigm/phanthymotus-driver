@@ -8093,8 +8093,10 @@ class LaserScanPlugin:
         self._points_topic = f"/{namespace}/state/laser_scan/points"
         raw_hz = float(self._cfg.get("poll_hz", 8.0))
         self._poll_hz = max(0.5, min(20.0, raw_hz))
+        # Fail closed when config.yaml does not declare mount provenance:
+        # consumers still avoid obstacles but will not relax safety checks.
         self._mount = dict(self._cfg.get("mount_to_base") or {
-            "x": 0.0, "y": 0.0, "yaw": 0.0, "source": "chassis_sdk",
+            "x": 0.0, "y": 0.0, "yaw": 0.0, "source": "unverified",
         })
         self._scan_interface = {
             "schema": "motus.scan/1",

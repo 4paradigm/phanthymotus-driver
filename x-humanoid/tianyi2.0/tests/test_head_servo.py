@@ -124,7 +124,13 @@ def test_start_requires_input_topic_and_accepts_input_topics(monkeypatch):
     monkeypatch.setattr(plugin, "_open_ros", lambda topic: opened.append(topic))
     monkeypatch.setattr(plugin, "_start_watchdog", lambda: None)
 
-    for bad_args in ({}, {"input_topic": ""}, {"input_topic": "   "}, {"input_topics": []}):
+    for bad_args in (
+        {},
+        {"input_topic": ""},
+        {"input_topic": "   "},
+        {"input_topic": "relative/topic"},
+        {"input_topics": []},
+    ):
         res = plugin.dispatch("start", bad_args)
         assert res["state"] == "error"
         assert "input_topic" in res["error"]
@@ -509,12 +515,10 @@ def test_unthrottled_resume_and_watchdog_transition_announcements(monkeypatch, c
     now = [100.0]
     monkeypatch.setattr(HS.time, "monotonic", lambda: now[0])
 
-    activity = []
     plugin = HS.HeadServoPlugin(
         {"dry_run": False, "expected_hz": 10.0},
         "nvidia_desktop",
         ros2=types.SimpleNamespace(),
-        on_activity=activity.append,
     )
     monkeypatch.setattr(plugin, "_open_ros", lambda _topic: None)
     monkeypatch.setattr(plugin, "_start_watchdog", lambda: None)
@@ -528,7 +532,7 @@ def test_unthrottled_resume_and_watchdog_transition_announcements(monkeypatch, c
     plugin.dispatch("pause", {})  # idempotent, should not duplicate
     plugin.dispatch("resume", {})
     plugin.dispatch("resume", {})  # idempotent, should not duplicate
-    assert [e["event"] for e in activity] == ["paused", "resumed_from_pause"]
+    assert [e["event"] for e in plugin._info()["events"]] == ["paused", "resumed_from_pause"]
 
     out = capsys.readouterr().out
     assert "[head_servo] paused:" in out
@@ -538,7 +542,7 @@ def test_unthrottled_resume_and_watchdog_transition_announcements(monkeypatch, c
     #    apply announces resumed_from_watchdog ONCE (not per command).
     plugin._hold()
     plugin._hold()  # repeated watchdog tick should not duplicate
-    assert [e["event"] for e in activity] == [
+    assert [e["event"] for e in plugin._info()["events"]] == [
         "paused", "resumed_from_pause", "watchdog_hold",
     ]
     assert plugin._info()["holding_state"] == "watchdog_hold"
@@ -547,7 +551,7 @@ def test_unthrottled_resume_and_watchdog_transition_announcements(monkeypatch, c
     plugin._apply([0.0, 0.0, 0.0, 0.0, 0.2, 0.2])
     assert len(published) == 0
     assert plugin._info()["holding_state"] == "watchdog_hold"
-    assert [e["event"] for e in activity] == [
+    assert [e["event"] for e in plugin._info()["events"]] == [
         "paused", "resumed_from_pause", "watchdog_hold",
     ]
 
@@ -559,16 +563,14 @@ def test_unthrottled_resume_and_watchdog_transition_announcements(monkeypatch, c
         plugin._apply([0.0, 0.0, 0.0, 0.0, 0.2, -0.2])
 
     assert len(published) == 3
-    events = [e["event"] for e in activity]
-    assert events == [
+    info = plugin._info()
+    assert info["holding_state"] == ""
+    assert [e["event"] for e in info["events"]] == [
         "paused",
         "resumed_from_pause",
         "watchdog_hold",
         "resumed_from_watchdog",
     ]
-    info = plugin._info()
-    assert info["holding_state"] == ""
-    assert [e["event"] for e in info["events"]] == events
     assert "error" not in info
     plugin.stop()
 
@@ -723,8 +725,16 @@ def test_laser_scan_plugin_prefix_unknown_action_and_lifecycle():
     info = plugin.dispatch("info", {})
     assert info["state"] == "idle"
     assert [t["format"] for t in info["topic_out"]] == ["sensor/pointcloud"]
+    # Without explicit mount_to_base config, default must fail closed as unverified.
+    assert info["scan_interface"]["mount_to_base"]["source"] == "unverified"
     assert plugin.dispatch("start", {})["state"] == "running"
     assert plugin.dispatch("stop", {})["state"] == "idle"
+
+    configured = DEV.LaserScanPlugin(
+        {"mount_to_base": {"x": 0.0, "y": 0.0, "yaw": 0.0, "source": "chassis_sdk"}},
+        "nvidia_desktop", _Ros2(), slamtec,
+    )
+    assert configured.dispatch("info", {})["scan_interface"]["mount_to_base"]["source"] == "chassis_sdk"
 
 
 def test_head_servo_fails_closed_when_power_status_missing_or_stale(monkeypatch):
@@ -911,6 +921,8 @@ def test_command_ttl_expiry_triggers_feedback_anchored_hold_before_watchdog(monk
     plugin._sink = ControlSink(
         plugin._parsed_descriptor, plugin._apply,
         on_watchdog=plugin._hold, on_abort=plugin._hold,
+        hold_on_command_expiry=True,
+        require_observation=True,
         clock=lambda: int(now_s[0] * 1000),
         wall_clock=lambda: wall_ms[0],
     )
@@ -925,7 +937,6 @@ def test_command_ttl_expiry_triggers_feedback_anchored_hold_before_watchdog(monk
     msg["ttl_ms"] = 100
     plugin._on_message(types.SimpleNamespace(data=json.dumps(msg)))
     assert len(published) == 1
-    assert plugin._command_expires_ms == int(now_s[0] * 1000) + 100
 
     # Advance 150 ms (past ttl_ms=100, well before watchdog_ms=500): head moved to yaw=0.11.
     now_s[0] += 0.15
@@ -934,12 +945,12 @@ def test_command_ttl_expiry_triggers_feedback_anchored_hold_before_watchdog(monk
     plugin._on_power_status(_power_msg())
     plugin._tick()
 
-    # Feedback-anchored hold published at actual yaw=0.11 with reason "ttl_expiry hold".
+    # Feedback-anchored hold published at actual yaw=0.11 via ControlSink hold_on_command_expiry.
     assert len(published) == 2
     by_id = {c.name: c for c in published[-1].cmds}
     assert by_id[3].pos == pytest.approx(0.11, abs=1e-4)
     assert plugin._last["verdict"] == "HOLD"
-    assert "ttl_expiry" in plugin._last["reason"]
+    assert plugin._info()["holding_state"] == "watchdog_hold"
 
     # Another tick before watchdog must NOT spam duplicate holds.
     now_s[0] += 0.05

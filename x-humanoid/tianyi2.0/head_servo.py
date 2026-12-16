@@ -140,13 +140,11 @@ class HeadServoPlugin:
 
     PREFIX = "head_servo"
 
-    def __init__(self, config: dict, namespace: str, ros2, conflict=None,
-                 on_activity=None):
+    def __init__(self, config: dict, namespace: str, ros2, conflict=None):
         self._cfg = dict(config or {})
         self._ns = namespace
         self._ros2 = ros2
         self._conflict = conflict or (lambda: "")
-        self._on_activity = on_activity
         self._lock = threading.RLock()
 
         self._hz = _positive(self._cfg.get("expected_hz", DEFAULT_HZ),
@@ -198,7 +196,6 @@ class HeadServoPlugin:
 
         self._target_rad: dict[int, float] | None = None
         self._moving_cmd = False
-        self._command_expires_ms: float | None = None
         self._last_apply_at: float | None = None
         self._last_command: list[float] = [0.0] * 6
         self._last: dict | None = None
@@ -399,7 +396,6 @@ class HeadServoPlugin:
                 self._target_rad = None
                 self._last_apply_at = None
                 self._moving_cmd = False
-                self._command_expires_ms = None
                 if self._sink is not None:
                     self._sink.rebase([0.0] * 6)
         return self._info()
@@ -415,6 +411,11 @@ class HeadServoPlugin:
             return {
                 "state": "error",
                 "error": "input_topic is required; connect a control/head_velocity source",
+            }
+        if not topic.startswith("/"):
+            return {
+                "state": "error",
+                "error": "input_topic must be an absolute ROS topic",
             }
 
         with self._lock:
@@ -434,6 +435,7 @@ class HeadServoPlugin:
             self._sink = ControlSink(
                 self._parsed_descriptor, self._apply,
                 on_watchdog=self._hold, on_abort=self._hold,
+                hold_on_command_expiry=True,
                 require_observation=True)
             self._sink.rebase([0.0] * 6)
             self._input_topic = topic
@@ -442,7 +444,6 @@ class HeadServoPlugin:
             self._holding_state = ""
             self._target_rad = None
             self._moving_cmd = False
-            self._command_expires_ms = None
             self._last_apply_at = None
             self._last_command = [0.0] * 6
             self._last = None
@@ -486,12 +487,6 @@ class HeadServoPlugin:
             del self._events[:-32]
         msg = f"[head_servo] {event}" + (f": {reason}" if reason else "")
         print(msg, flush=True)
-        cb = self._on_activity
-        if cb is not None:
-            try:
-                cb(dict(entry))
-            except Exception:
-                pass
         return entry
 
     def _pause(self) -> dict:
@@ -518,7 +513,6 @@ class HeadServoPlugin:
             self._holding_state = ""
             self._target_rad = None
             self._moving_cmd = False
-            self._command_expires_ms = None
             self._last_apply_at = None
             if self._sink is not None:
                 self._sink.rebase([0.0] * 6)
@@ -710,7 +704,6 @@ class HeadServoPlugin:
             outcome = sink.submit(payload)
             if outcome.applied:
                 self._counts["accepted"] += 1
-                self._command_expires_ms = outcome.expires_at_ms if self._moving_cmd else None
             elif outcome.verdict.value == "dropped":
                 self._counts["dropped"] += 1
                 self._last = {"verdict": "DROPPED", "reason": outcome.reason or ""}
@@ -725,11 +718,6 @@ class HeadServoPlugin:
             sink = self._sink
             if sink is None or not self._running or self._paused:
                 return
-            if (self._command_expires_ms is not None
-                    and sink._clock() >= self._command_expires_ms):
-                self._command_expires_ms = None
-                self._hold(source="ttl_expiry")
-                sink.rebase([0.0] * 6)
             sink.tick()
 
     def _safety_check(self, now: float) -> str | None:
@@ -901,9 +889,10 @@ class HeadServoPlugin:
         """Watchdog / pause / stop hold: anchor target to current feedback and publish hold."""
         self._counts["holds"] += 1
         self._moving_cmd = False
-        self._command_expires_ms = None
         self._last_command = [0.0] * 6
         self._last_apply_at = None
+        if self._sink is not None:
+            self._sink.rebase([0.0] * 6)
         has_status = all(mid in self._head_status for mid in (MOTOR_ROLL, MOTOR_PITCH, MOTOR_YAW))
         if has_status:
             self._target_rad = {
