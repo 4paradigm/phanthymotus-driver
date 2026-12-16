@@ -1,6 +1,5 @@
 ARG ROS_BASE_IMAGE=bj-warehouse.tencentcloudcr.com/phanthy-motus/ros-base:latest
 FROM ${ROS_BASE_IMAGE}
-ARG PYPI_MIRROR=https://pypi.org/simple/
 ARG DEBIAN_FRONTEND=noninteractive
 RUN if ! command -v colcon >/dev/null || ! dpkg -s curl pulseaudio-utils python3-yaml ros-humble-rosidl-default-generators ros-humble-nav-msgs ros-humble-sensor-msgs ros-humble-rmw-fastrtps-cpp >/dev/null 2>&1; then \
       apt-get update && apt-get install -y --no-install-recommends curl pulseaudio-utils python3-colcon-common-extensions python3-yaml ros-humble-rosidl-default-generators ros-humble-nav-msgs ros-humble-sensor-msgs ros-humble-rmw-fastrtps-cpp && rm -rf /var/lib/apt/lists/*; \
@@ -23,7 +22,10 @@ WORKDIR /work
 RUN set -eu; \
     apt-get update && apt-get install -y --no-install-recommends python3-venv libportaudio2 && \
     rm -rf /var/lib/apt/lists/*; \
-    /usr/bin/python3 -m venv /opt/q1-av; \
+    /usr/bin/python3 -m venv /opt/q1-av
+# Scope mirror changes to pip so they cannot invalidate the ARM64 apt/SDK layers.
+ARG PYPI_MIRROR=https://pypi.org/simple/
+RUN set -eu; \
     pip_install() { \
       for attempt in 1 2 3; do \
         if /opt/q1-av/bin/pip install --only-binary=:all: --no-cache-dir \

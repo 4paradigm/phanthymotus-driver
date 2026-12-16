@@ -528,6 +528,13 @@ class MotionTest(unittest.TestCase):
         self.assertIn("释放控制权失败", res_err["error"])
         self.assertEqual(card_err.dispatch("info", {})["state"], "error")
 
+    def test_pypi_mirror_only_affects_python_package_layer(self):
+        dockerfile = (Q1 / "Dockerfile").read_text(encoding="utf-8")
+        mirror = dockerfile.index("ARG PYPI_MIRROR=")
+        self.assertGreater(mirror, dockerfile.rindex("apt-get install"))
+        self.assertGreater(mirror, dockerfile.index("python3 -m venv /opt/q1-av"))
+        self.assertLess(mirror, dockerfile.index("pip_install()"))
+
     def test_deploy_defaults_disable_live_and_clean_apt(self):
         dockerfile = (Q1 / "Dockerfile").read_text(encoding="utf-8")
         self.assertIn("ARG PYPI_MIRROR=https://pypi.org/simple/", dockerfile)
