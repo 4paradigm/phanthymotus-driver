@@ -47,8 +47,21 @@ import rclpy.executors
 
 def _load_config() -> dict:
     config_path = os.environ.get("CONFIG_PATH", str(Path(__file__).parent / "config.yaml"))
-    with open(config_path) as f:
-        return yaml.safe_load(f)
+    with open(config_path, encoding="utf-8") as f:
+        cfg = yaml.safe_load(f)
+
+    # Older mounted files predate the waist card. Supply only its read-only
+    # default in memory, preserving explicit opt-outs and other plugin settings.
+    plugins = cfg.setdefault("plugins", {})
+    waist = plugins.get("waist_control", {})
+    if isinstance(waist, dict):
+        waist = {"enabled": True, **waist}
+        # The retired bench config shipped with simulation preselected.
+        if waist.get("backend") == "simulation" and "supported_low_level_bench" in waist:
+            waist["backend"] = "read_only"
+            print("[bundle] Legacy waist bench configuration: using read_only", flush=True)
+        plugins["waist_control"] = waist
+    return cfg
 
 
 def _resolve_namespace(cfg: dict) -> str:
@@ -217,7 +230,11 @@ class BumiDeviceBundle:
             print("[bundle] LiveStreamPlugin loaded")
 
         waist_cfg = plugins_cfg.get("waist_control", {})
-        if waist_cfg.get("enabled") is True:
+        if not isinstance(waist_cfg, dict):
+            print("[bundle] Invalid waist_control configuration, skipping card", flush=True)
+        elif "enabled" in waist_cfg and not isinstance(waist_cfg["enabled"], bool):
+            print("[bundle] waist_control.enabled must be a boolean, skipping card", flush=True)
+        elif waist_cfg.get("enabled") is True:
             if waist_cfg.get("backend", "read_only") not in ("read_only", "simulation"):
                 print("[bundle] Unsupported waist_control backend, skipping card", flush=True)
             else:

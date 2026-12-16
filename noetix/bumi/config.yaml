@@ -2,9 +2,9 @@ mcp_port: 15704
 ros_namespace: ""   # 留空则自动使用 hostname
 
 plugins:
-  # Opt in only for read-only checks and simulated look requests.
+  # 画布默认显示转腰卡。只读检查按需执行，模拟需手动选择 simulation。
   waist_control:
-    enabled: false
+    enabled: true
     backend: read_only  # simulation adds target previews, never motor commands
   state:
     enabled: true

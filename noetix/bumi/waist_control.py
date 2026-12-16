@@ -50,6 +50,7 @@ class WaistControlPlugin:
                  *, chassis_busy=None):
         self._chassis_busy = chassis_busy
         self._backend = plugin_config.get("backend", "read_only")
+        self._preview_owner = None
         self._high = high_ctrl
         self._lock = threading.RLock()
         self._pending_replies = {}
@@ -58,28 +59,33 @@ class WaistControlPlugin:
         self._state = "idle"
         self._last = None
         self._check_cancel = None
+        self._preview_active = False
         self._last_check = None
 
     def get_tool(self):
-        description = "Bumi 腰部只读检查，不驱动真机。"
+        with self._lock:
+            preview = self._backend == "simulation"
+        title = "Bumi 转腰（只读检查）"
+        description = "Bumi 转腰卡只读检查腰部反馈。当前不支持双脚不动的真机转腰，不要用整机转向代替。"
         actions = {
             "check": ("真机只读检查", "仅读取关节与 IMU，约 4 秒，不驱动机器人"),
-            "info": ("状态", "查看只读腰部反馈、当前检查和上次结果"),
+            "info": ("状态", "查看腰部反馈和上次检查。用户要求双脚不动只转腰时，查询能力并如实说明，不能报告已经转动。"),
             "start": ("准备", "准备卡片，不执行动作"),
             "stop": ("停止", "取消当前检查或模拟"),
         }
         completion = ["check"]
         properties = {}
-        if self._backend == "simulation":
-            description = ("Bumi 比较腰角读数与看向目标，完成仅指比较结束。当前仅模拟，不驱动真机、不采集画面。"
-                           "仅响应明确的朝向请求，不用于否定、询问能力、走动或整机转向。"
+        if preview:
+            title = "Bumi 转腰（只读检查与模拟看向）"
+            description = ("Bumi 转腰卡比较腰角读数与看向目标，完成仅指比较结束。当前仅模拟，不驱动真机、不采集画面。"
+                           "只有明确要求模拟时才预览。真机转腰请求请查询能力，不用于走动或整机转向。"
                            "每次动作自动检查静止站姿。说明未执行的原因，不改用底盘或自动起身。")
             properties["angle_deg"] = {"type": "number", "minimum": -90, "maximum": 90,
                                        "description": "绝对腰角 −90° 至 90°，右转为正"}
             actions["run"] = ("模拟转腰", "仅模拟指定的绝对腰角，右正左负，不驱动真机")
             actions["reset"] = ("模拟回正", "仅模拟回正到 0°，不驱动真机")
-            for name, (title, hint, _) in LOOKS.items():
-                actions[name] = (f"模拟{title}", f"仅模拟，须静止站立。{hint}。不驱动真机，不报告已转头或看到画面。")
+            for name, (label, hint, _) in LOOKS.items():
+                actions[name] = (f"模拟{label}", f"仅模拟，须静止站立。{hint}。不驱动真机，不报告已转头或看到画面。")
             completion.extend(["run", "reset", *LOOKS])
         properties["action"] = {
             "type": "string", "enum": list(actions),
@@ -90,8 +96,19 @@ class WaistControlPlugin:
         if "run" in params:
             params["run"].update(params=["angle_deg"], required=["angle_deg"])
         return {
-            "name": self.PREFIX, "title": "Bumi 腰部检查与看向预览", "type": "actuator",
+            "name": self.PREFIX, "title": title, "type": "actuator",
             "multiInstance": False, "topic_in": [], "topic_out": [], "description": description,
+            "configSchema": {
+                "type": "object",
+                "properties": {
+                    "simulation": {
+                        # Shared fields would require a saved config before dropping the card.
+                        "type": "boolean", "scope": "instance", "default": False,
+                        "title": "开启转腰模拟（不驱动真机）",
+                        "description": "默认只读。开启后可比较腰角与模拟目标。保存后刷新工具列表。",
+                    },
+                },
+            },
             "inputSchema": {
                 "type": "object", "required": ["action"], "properties": properties,
                 "x-action-params": params, "x-completion": {"actions": completion, "timeout": 15},
@@ -109,9 +126,27 @@ class WaistControlPlugin:
 
     def _status(self):
         return {"state": self._state, "backend": self._backend,
-                "control_scope": self._backend,
+                "control_scope": self._backend, "standing_waist_supported": False,
                 "hardware_command": False, "last_result": self._last,
                 "active_action_id": self._action_id, "topic_in": [], "topic_out": []}
+
+    def _configure(self, args):
+        # Config is a separate Canvas call, never an argument of a split action.
+        simulation = args.get("simulation")
+        owner = args.get("instance_id")
+        if not isinstance(simulation, bool) or not isinstance(owner, str) or not owner.strip():
+            return {"state": "error", "hardware_command": False,
+                    "error": "请在画布卡片中选择模拟开关，需要实例编号和布尔值。"}
+        with self._lock:
+            if self._backend == "simulation" and (not simulation or self._preview_owner != owner):
+                if self._preview_active:
+                    self._check_cancel.set()
+                self._last = None
+                if self._state == "previewed":
+                    self._state = "ready"
+            self._backend = "simulation" if simulation else "read_only"
+            self._preview_owner = owner if simulation else None
+            return {"state": "configured", "backend": self._backend, "hardware_command": False}
 
     def _waist_feedback(self):
         """Read only the existing HighController buffer. Never infer freshness or balance."""
@@ -223,6 +258,7 @@ class WaistControlPlugin:
             if self._busy:
                 return {"state": "busy", "message": "卡片正在执行。", **flags}
             self._busy = True
+            self._preview_active = bool(angles)
             self._check_cancel = cancel = threading.Event()
             self._state = "running"
             if angles:
@@ -239,6 +275,7 @@ class WaistControlPlugin:
             except Exception:
                 del self._pending_replies[action_id]
                 self._check_cancel = self._action_id = None
+                self._preview_active = False
                 self._busy = False
                 self._state = "error"
                 return {"state": "error", "error": "无法启动只读检查。未下发动作。", **flags}
@@ -295,8 +332,11 @@ class WaistControlPlugin:
                            "error": "站姿检查或模拟异常，未驱动真机。"}
         with self._lock:
             self._check_cancel = self._action_id = None
+            self._preview_active = False
             self._busy = False
             if cancel.is_set():
+                if self._state == "running":
+                    self._state = "ready"
                 status = "cancelled"
                 result = {"state": "cancelled", "message": "已取消，未驱动真机。",
                           "action_id": action_id, **flags}
@@ -314,10 +354,20 @@ class WaistControlPlugin:
     def dispatch(self, action, args):
         if not isinstance(args, dict):
             raise ValueError("waist arguments must be an object")
+        if action == "config":
+            return self._configure(args)
         if action == "start":
-            return self.start()
+            with self._lock:
+                owner = args.get("instance_id")
+                if owner and self._preview_owner and self._preview_owner != owner:
+                    self._configure({"simulation": False, "instance_id": self._preview_owner})
+                return self.start()
         if action == "stop":
-            return self.stop()
+            with self._lock:
+                # Canvas also sends stop(instance_id) when removing a card.
+                if self._preview_owner and args.get("instance_id") == self._preview_owner:
+                    self._configure({"simulation": False, "instance_id": self._preview_owner})
+                return self.stop()
         if action == "check":
             return self._capture_for(action, ())
         if action == "info":
@@ -338,7 +388,11 @@ class WaistControlPlugin:
                     "waist_feedback": feedback, **status}
         if action not in ("run", "reset", *LOOKS):
             return None
-        if self._backend != "simulation":
-            return {"state": "error", "hardware_command": False, "position_verified": False,
-                    "backend": self._backend, "error": "未启用请求的预览。地面站立转腰未开放。"}
-        return self._capture_for(action, preview_angles(action, args))
+        with self._lock:
+            # DecisionCore includes a card id. The single-instance actuator's
+            # manual Execute button sends only the visible action arguments.
+            if self._backend != "simulation" or (
+                    self._preview_owner and args.get("instance_id", self._preview_owner) != self._preview_owner):
+                return {"state": "error", "hardware_command": False, "position_verified": False,
+                        "backend": self._backend, "error": "未启用请求的预览。地面站立转腰未开放。"}
+            return self._capture_for(action, preview_angles(action, args))
