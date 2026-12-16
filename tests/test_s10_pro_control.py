@@ -1370,6 +1370,8 @@ def test_navigation_request_timeout_reports_acp_error(monkeypatch):
     class FailingNative(FakeNative):
         def request(self, *args, **kwargs):
             self.calls.append((args, kwargs))
+            if args[1] == 0x00100004:
+                return {"state": "cancel_sent"}
             raise TimeoutError("navigation task timed out")
 
     plugin = device.S10NavigationPlugin(FailingNative({"navigation_task_timeout": 1}))
@@ -1382,6 +1384,26 @@ def test_navigation_request_timeout_reports_acp_error(monkeypatch):
     assert terminals == [(accepted["action_id"], "error", {
         "state": "error", "message": "navigation task timed out",
     })]
+    assert plugin.native.calls[-1][0][1] == 0x00100004
+
+
+def test_navigation_stale_worker_cannot_cancel_new_goal(monkeypatch):
+    device = _load_device(monkeypatch)
+    nav = device.S10NavigationPlugin(FakeNative({}))
+    nav._active_goal = "new"
+    nav._abort_goal("old", "late timeout")
+    assert nav._active_goal == "new" and not nav.native.calls
+
+
+def test_navigation_failed_cancel_is_not_success(monkeypatch):
+    device = _load_device(monkeypatch)
+    nav = device.S10NavigationPlugin(FakeNative({}))
+    nav._active_goal = "pending"
+    nav.native.request = lambda *args: {"PatrolDevice": {"Items": {"ErrorCode": 0xA402}}}
+    events = []
+    nav._acp_callback = lambda *args: events.append(args)
+    assert nav.stop()["reason"] == "navigation_cancel_failed"
+    assert len(events) == 1 and events[0][:2] == ("pending", "error")
 
 
 def test_navigation_cancel_timeout_releases_action_and_reports_error(monkeypatch):
@@ -1644,15 +1666,28 @@ def test_controlled_spatial_uses_fixed_drmap_commands_and_confirmation(monkeypat
 
     calls = []
 
+    inventory = {"maps": []}
+
     def run(argv, **kwargs):
         calls.append((argv, kwargs))
-        return SimpleNamespace(returncode=0, stdout='{"maps": []}', stderr='')
+        if "drmap map activate office" in argv[-1]:
+            inventory.update(active_map="office", maps=[{"name": "office", "is_active": True, "is_valid": True}])
+        if "drmap mapping stop" in argv[-1]:
+            activate = "--no-activate" not in calls[-2][0][-1]
+            name = f"office-{len(calls)}"
+            if activate:
+                inventory["active_map"] = name
+                for item in inventory["maps"]:
+                    item["is_active"] = False
+            inventory["maps"].append({"name": name, "is_valid": True, "is_active": activate})
+        return SimpleNamespace(returncode=0, stdout=json.dumps(inventory), stderr="")
 
     monkeypatch.setattr(subprocess, "run", run)
     plugin = S10ControlledSpatialPlugin({"basic_server": {"host": "10.21.33.103"},
                                          "controlled_spatial": {"mode": "ssh", "ssh_host": "10.21.33.106"}})
     assert plugin.get_tool()["inputSchema"]["x-resource"] == "map"
-    assert plugin.dispatch("start", {}) == {"state": "ready"}
+    assert plugin.dispatch("start", {}) == {"state": "ready", "active_map": None}
+    assert "drmap --format json map list" in calls.pop()[0][-1]
     assert plugin.dispatch("stop", {}) == {"state": "idle"}
     assert plugin.dispatch("unknown", {}) is None
     assert plugin.dispatch("mapping_start", {})["code"] == "INVALID_ARGUMENT"
@@ -1675,20 +1710,21 @@ def test_controlled_spatial_uses_fixed_drmap_commands_and_confirmation(monkeypat
     assert "cat /tmp/mapping_path.env" in calls[-1][0][-1]
     assert plugin.dispatch("map_activate", {"map_name": "office"})["code"] == "INVALID_ARGUMENT"
     assert plugin.dispatch("map_activate", {"confirm": True, "map_name": "office"})["ok"] is True
-    assert "drmap map activate office" in calls[-1][0][-1]
+    assert "drmap map activate office" in calls[-2][0][-1]
     assert plugin.dispatch("map_apply", {"confirm": True, "map_name": "office"})["ok"] is True
-    assert "drmap map apply office && systemctl restart localization.service" in calls[-1][0][-1]
+    assert "drmap map apply office && systemctl restart localization.service" in calls[-2][0][-1]
     assert plugin.dispatch("mapping_start", {"confirm": True})["ok"] is True
     assert "drmap mapping start" in calls[-1][0][-1]
+    assert plugin.dispatch("mapping_stop", {"confirm": True})["ok"] is True
     assert plugin.dispatch("mapping_start", {
         "confirm": True, "map_name": "office north", "no_activate": True, "no_rviz": True,
     })["ok"] is True
     assert "drmap mapping start 'office north' --no-activate --no-rviz" in calls[-1][0][-1]
+    assert plugin.dispatch("mapping_stop", {"confirm": True})["ok"] is True
+    assert "drmap mapping stop" in calls[-2][0][-1]
     assert plugin.dispatch("mapping_start", {
         "confirm": True, "map_name": "bad\nname",
     })["code"] == "INVALID_ARGUMENT"
-    assert plugin.dispatch("mapping_stop", {"confirm": True})["ok"] is True
-    assert "drmap mapping stop" in calls[-1][0][-1]
 
 
 def test_controlled_spatial_reports_invalid_json_and_remote_failures(monkeypatch):
@@ -1701,7 +1737,7 @@ def test_controlled_spatial_reports_invalid_json_and_remote_failures(monkeypatch
     plugin = S10ControlledSpatialPlugin({"basic_server": {"host": "10.21.33.103"},
                                          "controlled_spatial": {"mode": "ssh"}})
     assert plugin.dispatch("map_list", {})["code"] == "INVALID_JSON_OUTPUT"
-    assert plugin.dispatch("mapping_start", {"confirm": True})["code"] == "DRMAP_FAILED"
+    assert plugin.dispatch("mapping_start", {"confirm": True})["code"] == "MAP_UNAVAILABLE"
 
 
 def test_controlled_spatial_tags_match_g1_contract_and_persist_by_map(monkeypatch, tmp_path):
@@ -1709,9 +1745,12 @@ def test_controlled_spatial_tags_match_g1_contract_and_persist_by_map(monkeypatc
     from spatial import S10ControlledSpatialPlugin
 
     class Navigation:
+        def is_moving(self):
+            return False
+
         def dispatch(self, action, args):
             if action == "pose":
-                return {"PatrolDevice": {"Items": {"PosX": 1.25, "PosY": -0.5,
+                return {"PatrolDevice": {"Items": {"Location": 0, "Relocation": 1, "PosX": 1.25, "PosY": -0.5,
                                                      "PosZ": 0, "YawDegrees": 90}}}
             return {"state": "accepted", "action": action, "args": args}
 
@@ -1720,7 +1759,8 @@ def test_controlled_spatial_tags_match_g1_contract_and_persist_by_map(monkeypatc
     tags_file = tmp_path / "tags.json"
     plugin = S10ControlledSpatialPlugin({"basic_server": {"host": "10.21.33.103"},
         "controlled_spatial": {"mode": "ssh", "tags_file": str(tags_file)}}, Navigation())
-    plugin._tags["active_map"] = "office"
+    monkeypatch.setattr(plugin, "_map_inventory", lambda: {
+        "active_map": "office", "maps": [{"name": "office", "is_valid": True, "is_active": True}]})
     tagged = plugin.dispatch("tag_place", {"name": "dock", "description": "charging bay"})
     assert tagged["ok"] is True
     assert tagged["tag"]["x"] == 1.25
@@ -1734,6 +1774,190 @@ def test_controlled_spatial_tags_match_g1_contract_and_persist_by_map(monkeypatc
     assert tags_file.exists()
 
 
+@pytest.fixture
+def spatial_card(monkeypatch, tmp_path):
+    monkeypatch.syspath_prepend(str(DRIVER))
+    from spatial import S10ControlledSpatialPlugin
+
+    tags_file = tmp_path / "tags.json"
+    monkeypatch.setenv("S10_DRMAP_TAGS_FILE", str(tags_file))
+    monkeypatch.setenv("S10_DRMAP_MODE", "ssh")
+    monkeypatch.setattr(S10ControlledSpatialPlugin, "_is_local_address", staticmethod(lambda _: False))
+    monkeypatch.setattr("spatial.shutil.which", lambda _: "/usr/bin/ssh")
+    inventory = {"active_map": "office", "maps": [{"name": "office", "is_valid": True, "is_active": True}]}
+
+    def run(self, command, **kwargs):
+        if "drmap mapping stop" in command:
+            inventory["maps"].append({"name": "survey-1234", "is_valid": True})
+        if "drmap map activate survey-1234" in command:
+            inventory["active_map"] = "survey-1234"
+            for item in inventory["maps"]:
+                item["is_active"] = item["name"] == inventory["active_map"]
+        return {"ok": True, "data": inventory}
+
+    monkeypatch.setattr(S10ControlledSpatialPlugin, "_run_command", run)
+
+    class Navigation:
+        def __init__(self):
+            self.pose = {"Location": 0, "Relocation": 1, "PosX": 1, "PosY": 2, "YawDegrees": 90}
+            self.goals = []
+
+        def is_moving(self):
+            return False
+
+        def stop(self):
+            self.stopped = True
+
+        def dispatch(self, action, args):
+            if action == "pose":
+                return {"PatrolDevice": {"Items": self.pose}}
+            assert action == "goal"
+            self.goals.append(args)
+            return {"state": "accepted", "action_id": "fake-goal", "args": args}
+
+    return lambda: S10ControlledSpatialPlugin({}, Navigation())
+
+
+def test_controlled_spatial_no_activate_keeps_previous_tags(spatial_card):
+    card = spatial_card()
+    assert card.dispatch("map_apply", {"map_name": "office", "confirm": True})["ok"]
+    assert card.dispatch("tag_place", {"name": "dock"})["ok"]
+    before = card.dispatch("list_tags", {})
+    assert before["map"] == "office" and before["tags"][0]["name"] == "dock"
+    assert card.dispatch("mapping_start", {
+        "map_name": "survey", "no_activate": True, "confirm": True,
+    })["ok"]
+    assert card.dispatch("tag_place", {"name": "blocked"})["code"] == "MAPPING_ACTIVE"
+    stopped = card.dispatch("mapping_stop", {"confirm": True})
+    assert stopped["ok"] and stopped["new_maps"] == ["survey-1234"]
+    assert stopped["active_map"] == "office"
+    assert card.dispatch("list_tags", {}) == before
+    assert spatial_card().dispatch("list_tags", {}) == before
+    assert card.dispatch("map_activate", {"map_name": "survey-1234", "confirm": True})["ok"]
+    assert spatial_card().dispatch("list_tags", {}) == {"ok": True, "map": "survey-1234", "tags": []}
+
+
+def test_controlled_spatial_pose_schema_exposes_radians(spatial_card):
+    card = spatial_card()
+    schema = card.get_tool()["inputSchema"]
+    params = schema["x-action-params"]["navigate_to_pose"]["params"]
+    assert "yaw" in params and schema["properties"]["yaw"]["type"] == "number"
+    result = card.dispatch("navigate_to_pose", {"x": 1, "y": 2, "yaw": math.pi / 2, "confirm": True})
+    assert result["args"]["yaw_degrees"] == pytest.approx(90)
+
+
+def test_controlled_spatial_navigation_aliases_wait_for_completion(spatial_card):
+    card = spatial_card()
+    assert card.dispatch("tag_place", {"name": "dock"})["ok"]
+    actions = card.get_tool()["inputSchema"]["x-completion"]["actions"]
+    for action, args in (("navigate_to_tag", {"tag_name": "dock"}),
+                         ("navigate_to_pose", {"x": 1, "y": 2, "yaw": 0})):
+        result = card.dispatch(action, {**args, "confirm": True})
+        assert result["state"] == "accepted" and result["action_id"]
+        assert action in actions
+    assert {"goal", "route"} <= set(actions)
+    assert "status" not in actions and "cancel" not in actions
+
+
+def test_controlled_spatial_external_switch_and_restart(spatial_card):
+    card = spatial_card()
+    assert card.dispatch("tag_place", {"name": "dock"})["ok"]
+    inventory = card._map_inventory()
+    inventory.update(active_map="lobby", maps=[{"name": "lobby", "is_valid": True, "is_active": True}])
+    assert card.dispatch("navigate_to_tag", {"tag_name": "dock", "confirm": True})["code"] == "NOT_FOUND"
+    assert card.navigation.goals == []
+    card.navigation.pose["PosX"] = 3
+    assert card.dispatch("tag_place", {"name": "dock"})["ok"]
+    assert spatial_card().dispatch("list_tags", {})["tags"][0]["x"] == 3
+    inventory.update(active_map="office", maps=[{"name": "office", "is_valid": True, "is_active": True}])
+    assert spatial_card().dispatch("list_tags", {})["tags"][0]["x"] == 1
+    inventory["maps"][0]["is_valid"] = False
+    assert card.dispatch("list_tags", {})["code"] == "MAP_UNAVAILABLE"
+    assert card.dispatch("navigate_to_tag", {"tag_name": "dock", "confirm": True})["code"] == "MAP_UNAVAILABLE"
+    assert card.navigation.goals == []
+
+
+@pytest.mark.parametrize("fields", [
+    {"Location": 1, "Confidence": 0.99}, {"Location": None}, {"Location": False},
+    {"Relocation": 0}, {"Relocation": 3}, {"Relocation": 4},
+    {"PosX": math.nan}, {"PosY": math.inf}, {"YawDegrees": None},
+])
+def test_controlled_spatial_rejects_bad_localization(spatial_card, fields):
+    card = spatial_card()
+    assert card.dispatch("tag_place", {"name": "dock"})["ok"]
+    card.navigation.pose.update(fields)
+    for action in ("tag_place", "navigate_to_tag", "navigate_to_pose", "goal", "route"):
+        result = card.dispatch(action, {"name": "bad", "tag_name": "dock", "confirm": True})
+        assert result["code"] == "POSE_UNAVAILABLE"
+    assert card.navigation.goals == []
+    assert [t["name"] for t in card.dispatch("list_tags", {})["tags"]] == ["dock"]
+
+
+def test_controlled_spatial_tag_writes_are_transactional(spatial_card, monkeypatch):
+    card = spatial_card()
+    assert card.dispatch("tag_place", {"name": "dock"})["ok"]
+    card.navigation.pose.update(PosX=3, Relocation=2)
+    assert card.dispatch("tag_place", {"name": "dock"})["code"] == "TAG_EXISTS"
+    assert card.dispatch("tag_place", {"name": "dock", "overwrite": True})["tag"]["x"] == 3
+    before = card.dispatch("list_tags", {})
+
+    def fail(*args):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(Path, "replace", fail)
+    assert card.dispatch("tag_place", {"name": "new"})["code"] == "PERSISTENCE_FAILED"
+    assert card.dispatch("untag_place", {"name": "dock", "confirm": True})["code"] == "PERSISTENCE_FAILED"
+    assert card.dispatch("list_tags", {}) == before == spatial_card().dispatch("list_tags", {})
+    assert card.dispatch("navigate_to_tag", {"tag_name": "new", "confirm": True})["code"] == "NOT_FOUND"
+
+
+def test_controlled_spatial_corrupt_storage_is_preserved(spatial_card):
+    path = Path(spatial_card().tags_file)
+    path.write_text("{", encoding="utf-8")
+    card = spatial_card()
+    assert card.dispatch("tag_place", {"name": "dock"})["code"] == "PERSISTENCE_FAILED"
+    assert path.read_text(encoding="utf-8") == "{"
+
+
+def test_controlled_spatial_stale_map_not_reported_as_success(spatial_card, monkeypatch):
+    card = spatial_card()
+    inventory = card._map_inventory()
+    monkeypatch.setattr(card, "_map_inventory", lambda: inventory)
+    monkeypatch.setattr(card, "_run_drmap", lambda args: {"ok": True})
+    assert card.dispatch("map_apply", {"map_name": "other", "confirm": True})["code"] == "MAP_NOT_VERIFIED"
+    assert card.dispatch("mapping_start", {"confirm": True})["ok"]
+    assert card.dispatch("mapping_stop", {"confirm": True})["code"] == "MAP_NOT_VERIFIED"
+    assert card.dispatch("delete_map", {"map_name": "office", "confirm": True})["code"] == "MAP_UNAVAILABLE"
+
+
+def test_controlled_spatial_stop_during_map_lookup(spatial_card, monkeypatch):
+    card = spatial_card()
+    inventory = card._map_inventory()
+
+    def lookup():
+        assert card.dispatch("stop", {})["state"] == "idle"
+        return inventory
+
+    monkeypatch.setattr(card, "_map_inventory", lookup)
+    result = card.dispatch("navigate_to_pose", {"x": 1, "y": 2, "confirm": True})
+    assert result["code"] == "CANCELLED"
+    assert card.navigation.stopped and not card.navigation.goals
+
+
+def test_controlled_spatial_stop_cancels_owned_goal_once(monkeypatch, spatial_card):
+    device = _load_device(monkeypatch)
+    card = spatial_card()
+    nav = card.navigation = device.S10NavigationPlugin(FakeNative({}))
+    nav._active_goal = "pending"
+    events = []
+    monkeypatch.setattr(device, "_notify_acp_async", lambda *args: events.append(args))
+    assert card.dispatch("stop", {}) == {"state": "idle"}
+    card.stop()
+    assert not nav.is_moving()
+    assert len(events) == 1 and events[0][:2] == ("pending", "cancelled")
+    assert events[0][-1] == "controlled_spatial"
+
+
 def test_controlled_spatial_sanitizes_and_bounds_remote_output(monkeypatch):
     monkeypatch.syspath_prepend(str(DRIVER))
     from spatial import S10ControlledSpatialPlugin
@@ -1742,7 +1966,8 @@ def test_controlled_spatial_sanitizes_and_bounds_remote_output(monkeypatch):
     monkeypatch.setattr(subprocess, "run", lambda *args, **kwargs: result)
     plugin = S10ControlledSpatialPlugin({"basic_server": {"host": "10.21.33.103"},
                                          "controlled_spatial": {"mode": "ssh", "ssh_host": "10.21.33.106"}})
-    response = plugin.dispatch("mapping_start", {"confirm": True})
+    response = plugin.dispatch("map_disk", {})
+    assert response["code"] == "DRMAP_FAILED"
     assert "\x1b" not in response["stdout"]
     assert "\\x1b" in response["stdout"]
     assert "\\x00" in response["stderr"]

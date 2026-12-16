@@ -14,6 +14,7 @@ import socket
 import struct
 import subprocess
 import time
+import threading
 
 from common.vendor_runtime import action_schema, tool
 
@@ -52,12 +53,12 @@ class S10ControlledSpatialPlugin:
                           "Start body mapping; closes localization. Before confirming, verify the robot is stationary and standing in normal/agile/basic gait, sensors are online, the area is static and within 50x50 m, and the planned route forms a loop."),
         "mapping_stop": (["confirm"], "Stop the active mapping session."),
         # Compatibility names used by Tianyi/G1 controlled_spatial cards.
-        "start_mapping": (["map_name", "confirm"], "Start mapping."),
+        "start_mapping": (["map_name", "confirm", "no_activate", "no_rviz"], "Start mapping."),
         "stop_mapping": (["confirm"], "Stop mapping and save the map."),
         "list_maps": ([], "List saved maps."),
         "delete_map": (["map_name", "confirm"], "Delete a saved map."),
         "load_map": (["map_name", "confirm"], "Load an existing map."),
-        "tag_place": (["name", "description"], "Save the current localized pose as a named tag."),
+        "tag_place": (["name", "description", "overwrite"], "Save the localized pose on the active map. Set overwrite=true to replace an existing tag."),
         "untag_place": (["name", "confirm"], "Remove a named tag."),
         "list_tags": ([], "List named tags on the current map."),
         "navigate_to_tag": (["tag_name", "speed", "mode", "confirm"], "Navigate to a named tag."),
@@ -71,10 +72,10 @@ class S10ControlledSpatialPlugin:
         "goal": (["x", "y", "z", "yaw_degrees", "point_type", "gait", "speed", "reverse", "avoid_obstacles", "autonomous", "confirm"], "Navigate to one map-coordinate goal."),
         "route": (["waypoints", "gait", "speed", "reverse", "avoid_obstacles", "autonomous", "confirm"], "Navigate through a sequence of map-coordinate waypoints."),
     }
-    CONFIRM_ACTIONS = {"map_activate", "map_apply", "mapping_start", "mapping_stop", "cancel", "localize", "goal", "route",
-                       "start_mapping", "stop_mapping", "delete_map", "load_map", "untag_place", "navigate_to_tag"}
-    CONFIRM_ACTIONS.update({"navigate_to_pose", "stop_nav"})
-    NAVIGATION_ACTIONS = {"status", "cancel", "pose", "perception_status", "localize", "goal", "route"}
+    CONFIRM_ACTIONS = {"map_activate", "map_apply", "mapping_start", "mapping_stop", "map_delete",
+                       "localize", "goal", "route", "untag_place", "navigate_to_tag", "navigate_to_pose"}
+    TAG_ACTIONS = {"tag_place", "list_tags", "untag_place", "navigate_to_tag"}
+    GOAL_ACTIONS = {"goal", "route", "navigate_to_tag", "navigate_to_pose"}
 
     def __init__(self, config, navigation=None):
         self.navigation = navigation
@@ -89,7 +90,13 @@ class S10ControlledSpatialPlugin:
         self.timeout = float(spatial.get("timeout", 30))
         self.tags_file = str(os.environ.get("S10_DRMAP_TAGS_FILE") or
                             spatial.get("tags_file", "/opt/phanthy-motus/data/s10_pro/tags.json"))
-        self._tags = {}
+        self._spatial_lock = threading.Lock()
+        self._dispatch_lock = threading.Lock()
+        self._cancel_epoch = 0
+        self._mapping_before = None
+        self._tags = {"maps": {}}
+        self._tag_load_error = False
+        self._navigation_timeout = max(10, math.ceil(float(config.get("navigation_task_timeout", 180))) + 10)
         self._load_tags()
         if self.requested_mode not in {"auto", "local", "ssh"}:
             raise ValueError("controlled_spatial.mode must be auto, local, or ssh")
@@ -132,7 +139,7 @@ class S10ControlledSpatialPlugin:
 
     def get_tool(self):
         result = tool(self.PREFIX, "actuator",
-                      "山猫 S10 本体建图与地图管理。建图建议限于 50m×50m；开始前需确认机器人静止站立并处于常规模式-敏捷-基础步态、雷达无遮挡、IMU/雷达在线、环境静态且路线规划为闭环。激活/切换地图会重启定位；启动/停止建图也会切换 mapping/localization 服务，均需显式 confirm=true。",
+                      "山猫 S10 本体建图、地图管理、定位、打点和导航。请在定位正常后打点或导航。建图建议限于 50m×50m；开始前需确认机器人静止站立并处于常规模式-敏捷-基础步态、雷达无遮挡、IMU/雷达在线、环境静态且路线规划为闭环。激活/切换地图会重启定位；启动/停止建图也会切换 mapping/localization 服务，均需显式 confirm=true。",
                       action_schema(self.ACTIONS, {
                           "confirm": {"type": "boolean", "description": "Required true for map activation/application and mapping start/stop. For mapping start, confirms the documented robot posture/mode, sensor, environment, area-size, and loop-route preconditions."},
                           "map_name": {"type": "string", "description": "Optional map name; drmap appends a timestamp."},
@@ -140,6 +147,7 @@ class S10ControlledSpatialPlugin:
                           "no_rviz": {"type": "boolean", "description": "Disable RViz when running headless or remotely."},
                           "x": {"type": "number"}, "y": {"type": "number"},
                           "z": {"type": "number", "default": 0},
+                          "yaw": {"type": "number", "description": "Target yaw in radians for navigate_to_pose."},
                           "yaw_degrees": {"type": "number", "description": "Map-frame target yaw in degrees."},
                           "point_type": {"type": "integer", "enum": [0, 1, 2, 3, 4], "default": 1},
                           "gait": {"type": "string", "enum": ["navigation_flat", "navigation_stairs"], "default": "navigation_flat"},
@@ -149,6 +157,7 @@ class S10ControlledSpatialPlugin:
                           "autonomous": {"type": "boolean", "default": False},
                           "waypoints": {"type": "array", "minItems": 1, "maxItems": 64,
                                          "items": {"type": "object"}},
+                          "overwrite": {"type": "boolean", "default": False},
                           "name": {"type": "string"}, "description": {"type": "string"},
                           "tag_name": {"type": "string"}, "mode": {"type": "integer", "enum": [0, 1]},
                           "fail_retry_count": {"type": "integer", "default": 3},
@@ -162,7 +171,10 @@ class S10ControlledSpatialPlugin:
         result["inputSchema"]["x-resource"] = "map"
         if self.navigation is not None:
             result["inputSchema"]["x-resource"] = ["base", "map"]
-            result["inputSchema"]["x-completion"] = {"actions": ["goal", "route"], "timeout": 190}
+            result["inputSchema"]["x-completion"] = {
+                "actions": ["goal", "route", "navigate_to_tag", "navigate_to_pose"],
+                "timeout": self._navigation_timeout,
+            }
             result["inputSchema"]["x-hooks"] = {"on_interrupt_motion": {"action": "cancel"}}
         return result
 
@@ -170,44 +182,83 @@ class S10ControlledSpatialPlugin:
         pass
 
     def stop(self):
-        pass
+        with self._dispatch_lock:
+            self._cancel_epoch += 1
+            if self.navigation is not None:
+                return self.navigation.stop()
 
     def _load_tags(self):
         try:
             with open(self.tags_file, encoding="utf-8") as handle:
                 data = json.load(handle)
-            if isinstance(data, dict):
-                if isinstance(data.get("maps"), dict):
-                    self._tags = data
-                else:
-                    self._tags = {"active_map": "active", "maps": {"active": data}}
+            if not isinstance(data, dict):
+                raise ValueError("invalid tag file")
+            # Never assign legacy, unscoped points to an arbitrary live map.
+            maps = data.get("maps", {"active": data})
+            if not isinstance(maps, dict) or not all(
+                isinstance(group, dict) and all(isinstance(tag, dict) for tag in group.values())
+                for group in maps.values()
+            ):
+                raise ValueError("invalid tag groups")
+            self._tags = {"maps": maps}
+        except FileNotFoundError:
+            pass
         except (OSError, ValueError, TypeError):
-            self._tags = {"active_map": "active", "maps": {}}
+            self._tag_load_error = True
 
-    def _save_tags(self):
+    def _commit_tags(self, name, tags):
+        # Publish changes to readers only after the atomic file replacement succeeds.
+        data = {"active_map": name, "maps": {**self._tags["maps"], name: tags}}
         path = Path(self.tags_file)
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
             temp = path.with_suffix(path.suffix + ".tmp")
-            temp.write_text(json.dumps(self._tags, ensure_ascii=False, sort_keys=True), encoding="utf-8")
+            temp.write_text(json.dumps(data, ensure_ascii=False, sort_keys=True, allow_nan=False),
+                            encoding="utf-8")
             temp.replace(path)
-        except OSError:
-            # Tagging must not make the robot move if persistence is unavailable.
+        except (OSError, ValueError, TypeError):
             return False
+        self._tags = data
         return True
 
-    @staticmethod
-    def _pose_from_response(response):
-        items = response.get("PatrolDevice", {}).get("Items", {}) if isinstance(response, dict) else {}
+    def _localized_pose(self):
         try:
-            return {"x": float(items["PosX"]), "y": float(items["PosY"]),
-                    "z": float(items.get("PosZ", 0)),
-                    "yaw_degrees": float(items.get("YawDegrees", 0))}
-        except (KeyError, TypeError, ValueError):
-            return None
+            items = self.navigation.dispatch("pose", {})["PatrolDevice"]["Items"]
+            # S10 localization protocol: Location=1 means lost even when XYZ is populated.
+            if (type(items["Location"]) is not int or items["Location"] != 0
+                    or type(items.get("Relocation")) is not int or items["Relocation"] not in (1, 2)):
+                return None
+            pose = {"x": items["PosX"], "y": items["PosY"], "z": items.get("PosZ", 0),
+                    "yaw_degrees": items["YawDegrees"]}
+            if all(type(v) in (int, float) and math.isfinite(v) for v in pose.values()):
+                return pose
+        except (KeyError, TypeError, ValueError, OverflowError, OSError):
+            pass
+        return None
 
-    def _tag_map(self):
-        return str(self._tags.get("active_map") or "active")
+    def _map_inventory(self):
+        result = self._run_drmap(["--format", "json", "map", "list"])
+        data = result.get("data")
+        if not result.get("ok") or not isinstance(data, dict) or not isinstance(data.get("maps"), list):
+            return None
+        return data
+
+    @staticmethod
+    def _valid_maps(data):
+        return {m["name"] for m in data["maps"] if isinstance(m, dict)
+                and isinstance(m.get("name"), str) and m["name"] and m.get("is_valid") is True}
+
+    @classmethod
+    def _active_map(cls, data):
+        if data is None:
+            return None
+        active = data.get("active_map")
+        if not isinstance(active, str) or active not in cls._valid_maps(data):
+            return None
+        flags = [m.get("name") for m in data["maps"] if isinstance(m, dict) and m.get("is_active") is True]
+        if flags != [active]:
+            return None
+        return active
 
     def _run_command(self, command, *, parse_json=False):
         env = None
@@ -243,7 +294,7 @@ class S10ControlledSpatialPlugin:
             try:
                 payload["data"] = _safe_remote_value(json.loads(result.stdout))
             except json.JSONDecodeError:
-                payload["code"] = "INVALID_JSON_OUTPUT"
+                payload.update(ok=False, code="INVALID_JSON_OUTPUT")
         return payload
 
     def _run_drmap(self, args):
@@ -267,88 +318,31 @@ class S10ControlledSpatialPlugin:
         aliases = {"start_mapping": "mapping_start", "stop_mapping": "mapping_stop",
                    "list_maps": "map_list", "load_map": "map_apply", "delete_map": "map_delete",
                    "stop_nav": "cancel"}
-        if action == "navigate_to_pose":
-            args = dict(args)
-            try:
-                args["yaw_degrees"] = math.degrees(float(args.get("yaw", 0)))
-            except (TypeError, ValueError):
-                return {"ok": False, "code": "INVALID_ARGUMENT", "error": "yaw must be radians"}
-            speed = args.get("speed", 0.5)
-            if isinstance(speed, (int, float)) and not isinstance(speed, bool):
-                args["speed"] = 0 if speed < 0.4 else 1 if speed < 0.7 else 2
-            args["avoid_obstacles"] = int(args.get("mode", 0)) != 1
-            action = "goal"
-        if action in aliases:
-            action = aliases[action]
+        action = aliases.get(action, action)
         if action == "start":
-            return {"state": "ready"}
+            epoch = self._cancel_epoch
+            active = self._active_map(self._map_inventory())
+            if epoch != self._cancel_epoch:
+                return {"state": "idle"}
+            return {"state": "ready", "active_map": active}
+        # Never queue a stop behind a slow SSH operation.
         if action == "stop":
-            return {"state": "idle"}
+            result = self.stop()
+            return result if result and result.get("state") == "error" else {"state": "idle"}
+        if action in {"cancel", "pose", "status", "perception_status"}:
+            if self.navigation is None:
+                return {"ok": False, "code": "UNAVAILABLE", "error": "native navigation is unavailable"}
+            if action == "cancel":
+                with self._dispatch_lock:
+                    self._cancel_epoch += 1
+                    return self.navigation.dispatch(action, args)
+            return self.navigation.dispatch(action, args)
         if action == "info":
             return {"state": "ready", "mode": self.mode,
                     "deployment": "aos" if self.control_local else "external",
                     "management_host": self.host,
                     "ssh_host": self.host if self.mode == "ssh" else None,
                     "directory": self.directory}
-        if action == "map_delete":
-            if args.get("confirm") is not True:
-                return {"ok": False, "code": "INVALID_ARGUMENT", "error": "delete_map requires confirm=true"}
-            name = args.get("map_name")
-            if not isinstance(name, str) or not name.strip():
-                return {"ok": False, "code": "INVALID_ARGUMENT", "error": "map_name is required"}
-            return self._run_drmap(["map", "delete", name.strip()])
-        if action == "tag_place":
-            if self.navigation is None:
-                return {"ok": False, "code": "UNAVAILABLE", "error": "localization is unavailable"}
-            pose = self._pose_from_response(self.navigation.dispatch("pose", {}))
-            name = str(args.get("name") or "").strip()
-            if not name or len(name) > 64:
-                return {"ok": False, "code": "INVALID_ARGUMENT", "error": "name must be 1-64 characters"}
-            if pose is None:
-                return {"ok": False, "code": "POSE_UNAVAILABLE", "error": "current localized pose is unavailable"}
-            self._tags.setdefault("maps", {}).setdefault(self._tag_map(), {})[name] = {
-                **pose, "description": str(args.get("description") or ""), "updated_at": time.time()}
-            if not self._save_tags():
-                return {"ok": False, "code": "PERSISTENCE_FAILED", "error": "tag storage is not writable"}
-            return {"ok": True, "state": "tagged", "tag": {"name": name, **self._tags["maps"][self._tag_map()][name]}}
-        if action == "list_tags":
-            tags = self._tags.get("maps", {}).get(self._tag_map(), {})
-            return {"ok": True, "map": self._tag_map(), "tags": [
-                {"name": name, **tag} for name, tag in sorted(tags.items())]}
-        if action == "untag_place":
-            name = str(args.get("name") or "").strip()
-            tags = self._tags.get("maps", {}).get(self._tag_map(), {})
-            if not name or name not in tags:
-                return {"ok": False, "code": "NOT_FOUND", "error": "tag not found"}
-            if args.get("confirm") is not True:
-                return {"ok": False, "code": "INVALID_ARGUMENT", "error": "untag_place requires confirm=true"}
-            del tags[name]
-            if not self._save_tags():
-                return {"ok": False, "code": "PERSISTENCE_FAILED", "error": "tag storage is not writable"}
-            return {"ok": True, "state": "untagged", "name": name}
-        if action == "navigate_to_tag":
-            name = str(args.get("tag_name") or "").strip()
-            tag = self._tags.get("maps", {}).get(self._tag_map(), {}).get(name)
-            if tag is None:
-                return {"ok": False, "code": "NOT_FOUND", "error": "tag not found", "tags": list(self._tags.get("maps", {}).get(self._tag_map(), {}))}
-            if self.navigation is None:
-                return {"ok": False, "code": "UNAVAILABLE", "error": "native navigation is unavailable"}
-            nav_args = {"x": tag["x"], "y": tag["y"], "z": tag.get("z", 0),
-                        "yaw_degrees": tag.get("yaw_degrees", 0), "confirm": args.get("confirm") is True}
-            if "gait" in args: nav_args["gait"] = args["gait"]
-            if "speed" in args:
-                speed = args["speed"]
-                if isinstance(speed, (int, float)) and not isinstance(speed, bool):
-                    nav_args["speed"] = 0 if speed < 0.4 else 1 if speed < 0.7 else 2
-            if "reverse" in args: nav_args["reverse"] = args["reverse"]
-            nav_args["avoid_obstacles"] = int(args.get("mode", 0)) != 1
-            if "avoid_obstacles" in args: nav_args["avoid_obstacles"] = args["avoid_obstacles"]
-            if "autonomous" in args: nav_args["autonomous"] = args["autonomous"]
-            return self.navigation.dispatch("goal", nav_args)
-        if action in self.NAVIGATION_ACTIONS:
-            if self.navigation is None:
-                return {"ok": False, "code": "UNAVAILABLE", "error": "native navigation is unavailable"}
-            return self.navigation.dispatch(action, args)
         if action == "map_list":
             return self._run_drmap(["--format", "json", "map", "list"])
         if action == "map_disk":
@@ -357,30 +351,59 @@ class S10ControlledSpatialPlugin:
             return self._mapping_status()
         if action in self.CONFIRM_ACTIONS and args.get("confirm") is not True:
             return {"ok": False, "code": "INVALID_ARGUMENT", "error": f"{action} requires confirm=true"}
-        if action in {"map_activate", "map_apply"}:
-            map_name = args.get("map_name")
-            if not isinstance(map_name, str) or not map_name.strip() or len(map_name) > 64 or any(
-                    ord(char) < 32 for char in map_name):
-                return {"ok": False, "code": "INVALID_ARGUMENT",
-                        "error": "map_name must be 1-64 printable characters"}
+        if action not in self.CONFIRM_ACTIONS | self.TAG_ACTIONS:
+            return None
+        if not self._spatial_lock.acquire(blocking=False):
+            return {"ok": False, "code": "BUSY", "error": "another spatial operation is in progress"}
+        try:
+            return self._dispatch_spatial(action, args)
+        finally:
+            self._spatial_lock.release()
+
+    def _dispatch_spatial(self, action, args):
+        if action in self.GOAL_ACTIONS | {"tag_place", "localize"} and self.navigation is None:
+            return {"ok": False, "code": "UNAVAILABLE", "error": "native navigation is unavailable"}
+        if (action not in {"list_tags", "untag_place", "mapping_stop"}
+                and self.navigation and self.navigation.is_moving()):
+            return {"ok": False, "code": "ACTION_IN_PROGRESS", "error": "navigation is busy"}
+        if self._mapping_before is not None and action not in {"mapping_stop", "list_tags"}:
+            return {"ok": False, "code": "MAPPING_ACTIVE", "error": "stop mapping first"}
+        if action == "localize":
+            values = [args.get("x"), args.get("y"), args.get("z", 0), args.get("yaw_degrees")]
+            if not all(type(v) in (int, float) and math.isfinite(v) for v in values):
+                return {"ok": False, "code": "INVALID_ARGUMENT", "error": "expected finite coordinates and yaw_degrees"}
+            return self.navigation.dispatch(action, args)
+        if action in self.TAG_ACTIONS | self.GOAL_ACTIONS:
+            return self._tags_or_navigation(action, args)
+        if action in {"map_activate", "map_apply", "map_delete"}:
+            name = args.get("map_name")
+            if (not isinstance(name, str) or not name.strip() or name.strip().startswith("-")
+                    or len(name) > 64 or not name.isprintable()):
+                return {"ok": False, "code": "INVALID_ARGUMENT", "error": "invalid map_name"}
+            name = name.strip()
+            if action == "map_delete":
+                inventory = self._map_inventory()
+                if not self._active_map(inventory) or name == inventory["active_map"]:
+                    return {"ok": False, "code": "MAP_UNAVAILABLE", "error": "cannot verify inactive map"}
+                return self._run_drmap(["map", "delete", name])
             if action == "map_activate":
-                result = self._run_drmap(["map", "activate", map_name.strip()])
-                if result.get("ok"):
-                    self._tags["active_map"] = map_name.strip()
-                    self._save_tags()
-                return result
-            command = "cd -- {} && drmap map apply {} && systemctl restart localization.service".format(
-                shlex.quote(self.directory), shlex.quote(map_name.strip()))
-            result = self._run_command(command)
+                result = self._run_drmap(["map", "activate", name])
+            else:
+                command = "cd -- {} && drmap map apply {} && systemctl restart localization.service".format(
+                    shlex.quote(self.directory), shlex.quote(name))
+                result = self._run_command(command)
             if result.get("ok"):
-                self._tags["active_map"] = map_name.strip()
-                self._save_tags()
+                active = self._active_map(self._map_inventory())
+                result["active_map"] = active
+                if active != name:
+                    result.update(ok=False, code="MAP_NOT_VERIFIED",
+                                  error="map command ran but the requested map is not confirmed active")
             return result
         if action == "mapping_start":
             map_name = args.get("map_name")
             if map_name is not None and (not isinstance(map_name, str) or
-                                         not map_name.strip() or len(map_name) > 64 or
-                                         any(ord(char) < 32 for char in map_name)):
+                                         not map_name.strip() or map_name.strip().startswith("-") or
+                                         len(map_name) > 64 or not map_name.isprintable()):
                 return {"ok": False, "code": "INVALID_ARGUMENT",
                         "error": "map_name must be 1-64 printable characters"}
             command = ["mapping", "start"]
@@ -390,11 +413,93 @@ class S10ControlledSpatialPlugin:
                 command.append("--no-activate")
             if args.get("no_rviz") is True:
                 command.append("--no-rviz")
+            before = self._map_inventory()
+            if before is None:
+                return {"ok": False, "code": "MAP_UNAVAILABLE", "error": "cannot read maps before mapping"}
             result = self._run_drmap(command)
-            if result.get("ok") and map_name:
-                self._tags["active_map"] = map_name.strip()
-                self._save_tags()
+            if result.get("ok"):
+                self._mapping_before = (self._valid_maps(before), self._active_map(before),
+                                        args.get("no_activate") is True)
             return result
         if action == "mapping_stop":
-            return self._run_drmap(["mapping", "stop"])
+            result = self._run_drmap(["mapping", "stop"])
+            if result.get("ok"):
+                before, self._mapping_before = self._mapping_before, None
+                after = self._map_inventory()
+                result["active_map"] = self._active_map(after)
+                old_maps, previous, no_activate = before or (set(), None, False)
+                created = sorted(self._valid_maps(after) - old_maps) if after and before else []
+                result["new_maps"] = created
+                if len(created) != 1:
+                    result.update(ok=False, code="MAP_NOT_VERIFIED",
+                                  error="mapping stopped, check map_list for the saved map before continuing")
+                elif result["active_map"] != (previous if no_activate else created[0]):
+                    result.update(ok=False, code="MAP_NOT_VERIFIED",
+                                  error="map created but the active map differs from the expected map")
+            return result
         return None
+
+    def _tags_or_navigation(self, action, args):
+        epoch = self._cancel_epoch
+        active = self._active_map(self._map_inventory())
+        if active is None:
+            return {"ok": False, "code": "MAP_UNAVAILABLE", "error": "no verified active map"}
+        if action in self.TAG_ACTIONS and self._tag_load_error:
+            return {"ok": False, "code": "PERSISTENCE_FAILED", "error": "cannot read tag storage"}
+        tags = self._tags["maps"].get(active, {})
+        if action == "list_tags":
+            return {"ok": True, "map": active, "tags": [
+                {**tag, "name": name} for name, tag in sorted(tags.items())]}
+        name = None
+        if action in self.TAG_ACTIONS:
+            name = args.get("tag_name" if action == "navigate_to_tag" else "name")
+            if not isinstance(name, str) or not name.strip() or len(name.strip()) > 64:
+                return {"ok": False, "code": "INVALID_ARGUMENT", "error": "name must be 1-64 characters"}
+            name = name.strip()
+            if action != "tag_place" and name not in tags:
+                return {"ok": False, "code": "NOT_FOUND", "error": "tag not found", "map": active}
+            if action == "tag_place" and name in tags and args.get("overwrite") is not True:
+                return {"ok": False, "code": "TAG_EXISTS", "error": "set overwrite=true to replace this tag"}
+        if action != "untag_place":
+            pose = self._localized_pose()
+            if pose is None:
+                return {"ok": False, "code": "POSE_UNAVAILABLE",
+                        "error": "check pose: require Location=0 and idle or successful relocation"}
+        if action in {"tag_place", "untag_place"}:
+            updated = tags.copy()
+            if action == "tag_place":
+                updated[name] = {**pose, "description": str(args.get("description") or ""), "updated_at": time.time()}
+            else:
+                del updated[name]
+            if not self._commit_tags(active, updated):
+                return {"ok": False, "code": "PERSISTENCE_FAILED", "error": "tag storage is not writable"}
+            if action == "untag_place":
+                return {"ok": True, "state": "untagged", "name": name, "map": active}
+            return {"ok": True, "state": "tagged", "map": active, "tag": {"name": name, **updated[name]}}
+        return self._send_navigation(action, args, epoch, tags.get(name))
+
+    def _send_navigation(self, action, args, epoch, tag):
+        if action in {"navigate_to_tag", "navigate_to_pose"}:
+            args = {k: args[k] for k in self.ACTIONS[action][0] if k in args}
+            if action == "navigate_to_tag":
+                if not all(k in tag for k in ("x", "y", "yaw_degrees")):
+                    return {"ok": False, "code": "INVALID_TAG", "error": "tag is missing coordinates"}
+                args.update(x=tag["x"], y=tag["y"], z=tag.get("z", 0), yaw_degrees=tag["yaw_degrees"])
+            else:
+                yaw = args.get("yaw", 0)
+                if type(yaw) not in (int, float) or not math.isfinite(yaw):
+                    return {"ok": False, "code": "INVALID_ARGUMENT", "error": "yaw must be finite radians"}
+                args["yaw_degrees"] = math.degrees(yaw)
+            speed = args.get("speed", 0.5)
+            mode = args.get("mode", 0)
+            if (type(speed) not in (int, float) or not 0.2 <= speed <= 0.8
+                    or type(mode) is not int or mode not in (0, 1)):
+                return {"ok": False, "code": "INVALID_ARGUMENT", "error": "invalid speed or mode"}
+            args["speed"] = 0 if speed < 0.4 else 1 if speed < 0.7 else 2
+            args["avoid_obstacles"] = mode != 1
+            action = "goal"
+        # A stop during map lookup or pose polling must invalidate the pending goal.
+        with self._dispatch_lock:
+            if self._cancel_epoch != epoch:
+                return {"ok": False, "code": "CANCELLED", "error": "navigation cancelled before dispatch"}
+            return self.navigation.dispatch(action, args)

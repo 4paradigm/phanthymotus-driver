@@ -163,7 +163,7 @@ reports the stop error. `info` reports effective settings, the descriptor,
 accepted/dry-run/refused counters and the last command verdict/output. Settings
 persist across stop/start; canvas/deployment configuration supplies them again
 after container recreation. `loco_servo` in config.yaml contains the defaults.
-The `navigation.route` action sends a sequence of up to 64 vendor `Item` targets
+The `controlled_spatial.route` action sends a sequence of up to 64 vendor `Item` targets
 in one native task request; each point has map coordinates, yaw, and point type,
 while the route shares gait, speed, direction, obstacle, and navigation mode.
 ACP assigns `base` to `loco`, `loco_servo`, navigation, and charging, and `map`
@@ -564,6 +564,31 @@ documents `drmap mapping start/stop`, map listing and disk checks, service
 status, start options, and result files. `controlled_spatial` combines those
 documented operations with driver-managed tags because the vendor CLI does not
 expose a tag API.
+
+### Using controlled_spatial
+
+- Check `map_list` and `mapping_status` first. The active NOS entry must be valid
+  and agree with the active flag. The driver reads the current inventory on card
+  start, on tag operations and before navigation. It does not infer a map from a
+  requested prefix or an old tag file. Unscoped legacy tags remain under
+  `active` and are not silently moved to the current map.
+- `mapping_start` snapshots valid maps. `mapping_stop` returns `new_maps` and
+  `active_map`. With `no_activate=true` the previous map should remain active.
+  If activation or the newly saved map cannot be verified, check `map_list` and
+  `mapping_status` before retrying. A command may already have taken effect.
+- Check `pose` against the [S10 localization protocol](https://developer.deeprobotics.cn/docs/s10/interfaces/navigation/localization/).
+  Tag creation and navigation require finite pose data, `Location=0` and
+  `Relocation` idle (1) or successful (2). Confidence is informational.
+  When localization is lost, verify the map and use the operator-confirmed
+  `localize` action with a known map pose. Do not infer the pose from a lost fix.
+- Use `tag_place` at a known location. To replace an existing name on the same
+  map, explicitly set `overwrite=true`. Check `list_tags` after switching maps.
+  A failed save leaves the previously committed points unchanged.
+- `navigate_to_pose` takes yaw in radians. Native `goal`, `route` and `localize`
+  take yaw_degrees in degrees. Wait for the ACP terminal event after an accepted
+  goal, including `navigate_to_tag` and `navigate_to_pose`. Card stop cancels a
+  goal owned by this driver. Check the actual robot state after a cancellation
+  or a communication timeout.
 
 ## Validation
 

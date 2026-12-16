@@ -1435,7 +1435,7 @@ class S10NavigationPlugin:
         return result
 
     def _acp_callback(self, action_id, status, result):
-        _notify_acp_async(action_id, status, result, "navigation")
+        _notify_acp_async(action_id, status, result, "controlled_spatial")
 
     def _finish_goal(self, action_id, status, result):
         with self._goal_lock:
@@ -1460,6 +1460,9 @@ class S10NavigationPlugin:
         return None if value in {0, 0x2300, 0x2302} else value
 
     def _run_goal(self, action_id, items, timeout):
+        with self._goal_lock:
+            if self._active_goal != action_id:
+                return
         try:
             deadline = time.monotonic() + timeout
             response = self.native.request(0x00100003, 0x00100002, {"Item": items}, response_timeout=timeout)
@@ -1473,6 +1476,9 @@ class S10NavigationPlugin:
                 self._finish_goal(action_id, state, {"state": state, "response": response, **detail})
                 return
             while time.monotonic() < deadline:
+                with self._goal_lock:
+                    if self._active_goal != action_id:
+                        return
                 status = self.native.request(0x00100003, 0x00100001)
                 terminal = self._navigation_terminal(status)
                 if terminal is not None:
@@ -1481,10 +1487,13 @@ class S10NavigationPlugin:
                                                          "command_response": response, **detail})
                     return
                 time.sleep(0.2)
-            self._finish_goal(action_id, "error", {"state": "error", "message": "navigation status timed out",
-                                                    "command_response": response})
+            self._abort_goal(action_id, "navigation status timed out")
         except Exception as exc:
-            self._finish_goal(action_id, "error", {"state": "error", "message": str(exc)})
+            self._abort_goal(action_id, str(exc))
+
+    def _abort_goal(self, action_id, message):
+        # A missing reply does not mean the chassis rejected the command.
+        self._cancel_goal(expected_id=action_id, failure=message)
 
     @staticmethod
     def _navigation_terminal(response):
@@ -1523,24 +1532,33 @@ class S10NavigationPlugin:
             return "error", {"message": "navigation task failed", "status": raw}
         return None
 
-    def _cancel_goal(self):
+    def _cancel_goal(self, expected_id=None, failure=None):
+        # Retain ownership until the cancellation request returns. A late timeout
+        # from an earlier worker must never cancel the next goal.
         with self._goal_lock:
             action_id = self._active_goal
-        if action_id is None:
-            return None
-        try:
-            response = self.native.request(0x00100003, 0x00100004)
-        except Exception as exc:
-            result = {"state": "error", "reason": "navigation_cancel_failed", "message": str(exc)}
-            self._finish_goal(action_id, "error", result)
-            return result
-        self._finish_goal(action_id, "cancelled", {"state": "cancelled", "reason": "navigation_cancelled"})
+            if action_id is None or (expected_id is not None and expected_id != action_id):
+                return None
+            result = {"state": "cancelled", "reason": "navigation_cancelled"}
+            try:
+                response = self.native.request(0x00100003, 0x00100004)
+                error = self._response_error(response)
+                if error is not None:
+                    raise RuntimeError(f"cancel rejected: {error}")
+                if failure is not None:
+                    result = {"state": "error", "message": failure}
+            except Exception as exc:
+                result = {"state": "error", "reason": "navigation_cancel_failed", "message": str(exc)}
+                if failure is not None:
+                    result["cause"] = failure
+                response = result
+            self._active_goal = None
+        self._acp_callback(action_id, result["state"], result)
         return response
 
     def start(self): pass
     def stop(self):
-        if self._active_goal is not None:
-            self._cancel_goal()
+        return self._cancel_goal()
 
     def dispatch(self, action, args):
         # Keep servo resume/start outside the pause-to-ownership transition.
