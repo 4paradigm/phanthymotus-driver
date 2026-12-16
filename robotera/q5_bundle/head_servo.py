@@ -460,15 +460,6 @@ class Plugin:
             self._counts["malformed"] += 1
             self._last_verdict, self._reason = "rejected", "head_servo has no gripper input"
             return False
-        # Navi caches its negotiated maxima until restart. Limit only valid head
-        # velocities inside the original Q5 envelope, leaving validation to the sink.
-        values = payload.get("values") if isinstance(payload, dict) else None
-        if isinstance(values, list) and len(values) == 6:
-            for i, ceiling in enumerate(MAX_SPEED, start=4):
-                value = values[i]
-                if type(value) in (int, float) and -ceiling <= value <= ceiling:
-                    cap = self._descriptor["limits"]["upper"][i]
-                    values[i] = _clamp(value, -cap, cap)
         outcome = self._sink.submit(payload)
         self._last_verdict = outcome.verdict.value
         self._reason = outcome.reason or ""
