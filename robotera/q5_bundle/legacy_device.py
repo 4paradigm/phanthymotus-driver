@@ -32,6 +32,7 @@ from xbot_common_interfaces.srv import SetVolume
 # main.py resolves all card classes through this module. Keep the direct
 # control cards here as explicit exports while their implementation remains
 # consolidated in direct_control.py.
+import camera_specs
 from legacy_direct_control import (
     ArmControlPlugin,
 )
@@ -86,6 +87,7 @@ _Q5_DEVELOPER_SUDO_PASSWORD = "developer"
 _Q5_XOS_CHAT_LOCK = threading.RLock()
 _Q5_SPEAKER_PLUGIN = None
 _Q5_MIC_PLUGIN = None
+_Q5_RGB_COLOR_PROFILE = ""
 
 
 def _stop_active_speaker_plugin() -> None:
@@ -847,6 +849,10 @@ class _Q5MediaPlugin:
     to the existing Domain-42 bridge worker.
     """
 
+    # Subclasses that publish a camera image set this to their SPECS key in
+    # camera_specs.py; None means the card declares no camera geometry.
+    _camera_spec_tool = None
+
     def __init__(self, plugin_config, namespace, executor, client):
         self._ns = namespace
         self._client = client
@@ -866,6 +872,32 @@ class _Q5MediaPlugin:
     def stop(self):
         self._running = False
 
+    def _on_camera_info(self, msg):
+        parsed = camera_specs.intrinsics_from_ros_camera_info(msg)
+        if not parsed:
+            return
+        with self._lock:
+            if parsed == self._camera_intrinsics:
+                return
+            self._camera_intrinsics = parsed
+        self._send_media({"kind": "camera_info", "intrinsics": dict(parsed)})
+
+    def _effective_color_profile(self):
+        return getattr(self, "_color_profile", "")
+
+    def _camera_info_declarations(self):
+        if not self._camera_spec_tool:
+            return []
+        with self._lock:
+            intrinsics = dict(self._camera_intrinsics) if self._camera_intrinsics else None
+        return camera_specs.safe_declare(
+            self._camera_spec_tool,
+            self._topic,
+            self._format,
+            intrinsics=intrinsics,
+            color_profile=self._effective_color_profile(),
+        )
+
     def dispatch(self, action, args):
         del args
         if action == "stop":
@@ -884,6 +916,9 @@ class _Q5MediaPlugin:
                     "frames_received": self._frames_received,
                     "frames_sent": self._frames_sent,
                 }
+            declarations = self._camera_info_declarations()
+            if declarations:
+                result["camera_info"] = declarations
             return result
         return None
 
@@ -893,17 +928,26 @@ class CameraRgbPlugin(_Q5MediaPlugin):
 
     _node_name = "q5_camera_rgb"
     _format = "image/jpeg"
+    _camera_spec_tool = "camera_rgb"
 
     def __init__(self, plugin_config, namespace, executor, client):
+        global _Q5_RGB_COLOR_PROFILE
         self._source_topic = str(plugin_config.get("source_topic", "/camera/camera/color/image_raw"))
+        self._info_topic = str(plugin_config.get("camera_info_topic", "/camera/camera/color/camera_info"))
         self._topic = f"/{namespace}/camera/rgb"
         self._jpeg_quality = max(20, min(95, int(plugin_config.get("jpeg_quality", 70))))
         self._latest = None
+        self._camera_intrinsics = None
         self._frames_received = 0
         self._frames_sent = 0
         self._lock = threading.Lock()
         self._encoder = None
-        self._remote_start = dict(plugin_config.get("remote_start") or {})
+        self._info_subscription = None
+        remote_start = plugin_config.get("remote_start")
+        self._remote_start = dict(remote_start) if isinstance(remote_start, dict) else {}
+        self._color_profile = str(self._remote_start.get("color_profile") or "")
+        if self._color_profile:
+            _Q5_RGB_COLOR_PROFILE = self._color_profile
         super().__init__(plugin_config, namespace, executor, client)
 
     def get_tool(self):
@@ -922,7 +966,7 @@ class CameraRgbPlugin(_Q5MediaPlugin):
             return
         import numpy as np
         from PIL import Image as PilImage
-        from sensor_msgs.msg import Image
+        from sensor_msgs.msg import CameraInfo, Image
 
         try:
             self._start_remote_realsense_if_configured()
@@ -936,6 +980,9 @@ class CameraRgbPlugin(_Q5MediaPlugin):
         if self._subscription is None:
             self._subscription = self._node.create_subscription(
                 Image, self._source_topic, self._on_image, _LATEST_QOS)
+        if self._info_subscription is None:
+            self._info_subscription = self._node.create_subscription(
+                CameraInfo, self._info_topic, self._on_camera_info, _RELIABLE_QOS)
         self._encoder = threading.Thread(target=self._encode_loop, daemon=True, name="q5_rgb_encoder")
         self._encoder.start()
         print(f"[CameraRgbPlugin] subscribed {self._source_topic} -> {self._topic} <= {self._max_hz:g}Hz", flush=True)
@@ -1053,9 +1100,11 @@ class CameraDepthPlugin(_Q5MediaPlugin):
 
     _node_name = "q5_camera_depth"
     _format = "image/jpeg"
+    _camera_spec_tool = "camera_depth"
 
     def __init__(self, plugin_config, namespace, executor, client):
         self._source_topic = str(plugin_config.get("source_topic", "/camera/camera/aligned_depth_to_color/image_raw"))
+        self._info_topic = str(plugin_config.get("camera_info_topic", "/camera/camera/color/camera_info"))
         # Preserve the canonical raw depth topic's ROS message type. The card
         # exposes a separate JPEG preview topic so Agent Core never sees two
         # incompatible message types on one DDS path.
@@ -1066,13 +1115,19 @@ class CameraDepthPlugin(_Q5MediaPlugin):
         self._depth_gamma = max(0.25, min(2.0, float(plugin_config.get("gamma", 0.70))))
         self._jpeg_quality = max(60, min(95, int(plugin_config.get("jpeg_quality", 88))))
         self._auto_contrast = bool(plugin_config.get("auto_contrast", True))
+        self._color_profile = str(plugin_config.get("color_profile") or "")
         self._display_range_mm = None
         self._frames_received = 0
         self._frames_sent = 0
         self._latest = None
+        self._camera_intrinsics = None
         self._lock = threading.Lock()
         self._encoder = None
+        self._info_subscription = None
         super().__init__(plugin_config, namespace, executor, client)
+
+    def _effective_color_profile(self):
+        return self._color_profile or _Q5_RGB_COLOR_PROFILE
 
     def get_tool(self):
         return {
@@ -1090,12 +1145,15 @@ class CameraDepthPlugin(_Q5MediaPlugin):
             return
         import numpy as np
         from PIL import Image as PilImage
-        from sensor_msgs.msg import Image
+        from sensor_msgs.msg import CameraInfo, Image
         self._pil_image, self._np = PilImage, np
         self._running = True
         if self._subscription is None:
             self._subscription = self._node.create_subscription(
                 Image, self._source_topic, self._on_depth, _LATEST_QOS)
+        if self._info_subscription is None:
+            self._info_subscription = self._node.create_subscription(
+                CameraInfo, self._info_topic, self._on_camera_info, _RELIABLE_QOS)
         self._encoder = threading.Thread(target=self._encode_loop, daemon=True, name="q5_depth_encoder")
         self._encoder.start()
         print(f"[CameraDepthPlugin] subscribed {self._source_topic} -> {self._topic} <= {self._max_hz:g}Hz", flush=True)

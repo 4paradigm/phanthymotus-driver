@@ -174,8 +174,8 @@ class TeachingPlugin:
             return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
         result = {'device_binding': digest(self.adapter.execution_binding())}
         if asset_id:
-            asset_id = self._canonical_asset_id(asset_id)
             asset, recording = self._read_asset(asset_id)
+            asset_id = asset['id']
             if not asset.get('effect_confirmed') or asset.get('trial', {}).get('status') != 'completed':
                 raise ValueError('successful_trial_required')
             result.update(asset_id=asset_id, asset_binding=digest({
@@ -293,9 +293,9 @@ class TeachingPlugin:
     def _run(self, args):
         if not args.get("asset_id"):
             raise ValueError("missing_asset_id: 预览和正式执行均须传技能指令中的 asset_id；没有执行动作")
-        args = dict(args, asset_id=self._canonical_asset_id(args["asset_id"]))
         context = self.adapter.execution_context() if hasattr(self.adapter, 'execution_context') else None
-        _, recording = self._read_asset(args["asset_id"])
+        asset, recording = self._read_asset(args["asset_id"])
+        args = dict(args, asset_id=asset['id'])
         policy = self._execution_policy(args)
         automatic = policy.get('enabled') is True
         if args.get("execute") is True:

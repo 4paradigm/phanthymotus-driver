@@ -18,19 +18,32 @@ class KuavoTeleopPlugin:
         plugin_cfg = plugin_cfg or {}
         # Live motion requires an explicit mode in the persisted operator config.
         self.mode = plugin_cfg.get("mode", "preview")
+        live_cfg = plugin_cfg.get("live", {})
+        config_error = None
+        if not isinstance(live_cfg, dict):
+            live_cfg = {}
+            config_error = "teleop_live_config_must_be_object"
+        require_chord = live_cfg.get("require_chord", True)
+        if type(require_chord) is not bool:
+            require_chord = True
+            config_error = "teleop_require_chord_must_be_boolean"
         self.session = session or PreviewSession(
-            require_chord=bool((plugin_cfg.get("live") or {}).get("require_chord", False)))
+            require_chord=require_chord)
         self.ros2 = ros2
         self._bus_factory = bus_factory
         self._bundle = bundle
         self._executor_factory = executor_factory
         self._bus = None
+        self._retired_bus = None
+        self._stop_failed = False
         self._lock = threading.RLock()
         self._generation = 0
         self._executor = None
         self._player = None
-        self._live_error = None
-        if self.mode not in ("preview", "live"):
+        self._live_error = config_error
+        if config_error:
+            LOGGER.error("teleop live output disabled: %s", config_error)
+        elif self.mode not in ("preview", "live"):
             self._live_error = "teleop_mode_must_be_preview_or_live"
         elif self.mode == "live":
             # Never raise here: one bad config must not stop the whole driver
@@ -42,7 +55,7 @@ class KuavoTeleopPlugin:
                     factory = LiveExecutor
                 if bundle is None:
                     raise ValueError("live_output_requires_the_robot_bundle")
-                self._executor = factory(bundle, plugin_cfg.get("live") or {})
+                self._executor = factory(bundle, live_cfg)
                 self.session.baseline_provider = self._executor.baseline
             except (ValueError, RuntimeError, ImportError) as exc:
                 self._live_error = f"{type(exc).__name__}: {exc}"
@@ -51,7 +64,7 @@ class KuavoTeleopPlugin:
             from .teach import Recorder
             try:
                 bundle.teleop_recorder = Recorder(
-                    (plugin_cfg.get("live") or {}).get("recording_dir") or None)
+                    live_cfg.get("recording_dir") or None)
             except (OSError, ValueError) as exc:
                 LOGGER.error("teleop recorder unavailable: %s", exc)
 
@@ -60,7 +73,7 @@ class KuavoTeleopPlugin:
         from .teach import COMPLETION_TIMEOUT, speed_scale_field
         description = (
             "库瓦索 5-W 双臂遥操：在画布添加 teleop_device 并连接本卡；在设备卡齿轮页获取 App 下载和配对入口。"
-            "启动项目后保持当前实测手臂位置，双握接通即可跟随，松任一握把暂停；需要重建映射时松手握持 X+A 一秒。"
+            "默认仅预览；显式启用 live 后，松开握把并长按 X+A 一秒建立实测基准，松开按钮后双握接通，松任一握把暂停。"
             "支持轨迹录制与回放：play 传文件名，可选 speed_scale 设置 0.5～2 倍速（默认 1）；调用后限速移动到起点并回放，请先确认运动空间无人、无障碍。"
             "遥操故障后锁定下发，故障恢复后须先松开双手握把，再重新双握继续。"
             "本卡启动项目时自动恢复控制；松握只停止下发指令，不代表机器人已物理停止。")
@@ -105,16 +118,39 @@ class KuavoTeleopPlugin:
         with self._lock:
             self._generation += 1
             self.session.stop()
-            executor, bus = self._executor, self._bus
+            self._stop_failed = True
+            executor, bus = self._executor, self._bus or self._retired_bus
+        errors = []
+        def cleanup(operation):
+            try:
+                operation()
+            except Exception as exc:
+                errors.append(exc)
         if self._player is not None:
-            self._player.stop()
+            cleanup(self._player.stop)
         if executor is not None:
-            if executor.recorder.status()["recording"]:
-                executor.recorder.stop()
-            executor.close()
-            self.session.set_execution(executor.status())
+            cleanup(lambda: executor.recorder.stop() if executor.recorder.status()["recording"] else None)
+            cleanup(executor.close)
+            cleanup(lambda: self.session.set_execution(executor.status()))
         if bus is not None:
+            cleanup(lambda: self._close_bus(bus))
+        self._stop_failed = bool(errors)
+        if errors:
+            raise errors[0]
+
+    def _close_bus(self, bus):
+        try:
             bus.close()
+        except Exception:
+            with self._lock:
+                self._retired_bus = bus
+                self._stop_failed = True
+            raise
+        else:
+            with self._lock:
+                if self._retired_bus is bus:
+                    self._retired_bus = None
+        finally:
             with self._lock:
                 if self._bus is bus:
                     self._bus = None
@@ -127,14 +163,14 @@ class KuavoTeleopPlugin:
                 executor = self._executor
             else:
                 executor = None
-        if executor is not None:
-            executor.stop_publishing("start_cancelled")
         try:
-            bus.close()
+            if executor is not None:
+                executor.stop_publishing("start_cancelled")
+        except Exception:
+            self._stop_failed = True
+            raise
         finally:
-            with self._lock:
-                if self._bus is bus:
-                    self._bus = None
+            self._close_bus(bus)
 
 
     # -- teaching helpers (same files as the teaching card) --------------
@@ -148,6 +184,11 @@ class KuavoTeleopPlugin:
 
     def _recording_dir(self):
         return self._recorder().directory
+
+    def _require_replay_idle(self):
+        from .teach import playback_active
+        if playback_active(self._bundle) or (self._player and self._player.status().get('playing')):
+            raise ValueError('robot_busy_wait_for_completion')
 
     def _inspect(self, name):
         from .teach import read_recording, recording_path
@@ -181,6 +222,7 @@ class KuavoTeleopPlugin:
     def _play(self, name, speed=None):
         from .teach import Player, latest_recording, recording_path, validate_speed_scale
         speed = validate_speed_scale(1. if speed is None else speed)
+        self._require_replay_idle()
         if self._bundle is None or self.mode != "live" or self._executor is None:
             raise ValueError(self._live_error or "playback_requires_explicit_live_teleop")
         if self.session.engaged:
@@ -195,8 +237,7 @@ class KuavoTeleopPlugin:
         if self._executor is not None:
             self._executor.prepare()
         if self._player is None:
-            from .teach import Player as _Player
-            self._player = _Player(self._bundle, self._recording_dir(), await_response=True)
+            self._player = Player(self._bundle, self._recording_dir(), await_response=True)
         return self._player.play(name, speed=speed)
 
     def response_sent(self, action_id):
@@ -204,8 +245,9 @@ class KuavoTeleopPlugin:
             self._player.response_sent(action_id)
 
     def _status(self):
-        bus = self._bus
-        result = {"transport": bus.status() if bus is not None else {"state": "stopped"}}
+        bus = self._bus or self._retired_bus
+        result = {"transport": bus.status() if bus is not None else {"state": "stopped"},
+                  "cleanup_pending": self._stop_failed}
         if self._executor is not None:
             result["live"] = self._executor.status()
             result["recording"] = self._executor.recorder.status()
@@ -229,6 +271,7 @@ class KuavoTeleopPlugin:
                 self.stop()
                 return self.dispatch("info", {})
             if action == "record_start":
+                self._require_replay_idle()
                 if self._executor is None:
                     raise ValueError(self._live_error or 'recording_requires_live_teleop')
                 if not self.session.running:
@@ -263,6 +306,9 @@ class KuavoTeleopPlugin:
                     raise ValueError('action_id_not_current')
                 return status
             if action == "prepare":
+                if self._executor is None:
+                    raise ValueError(self._live_error or 'prepare_requires_explicit_live_teleop')
+                self._require_replay_idle()
                 result = self._executor.prepare()
                 self.session.reset_mapping()
                 return result
@@ -275,6 +321,10 @@ class KuavoTeleopPlugin:
                 return self.dispatch("info", {})
             if action != "start":
                 return None
+            if self._stop_failed:
+                # Retry pending cleanup before permitting another ROS owner.
+                self.stop()
+            self._require_replay_idle()
             if self._live_error and self._executor is None:
                 raise ValueError(self._live_error)
             topic = validate_topic(args.get("input_topic"))

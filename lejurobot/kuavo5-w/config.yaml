@@ -59,13 +59,13 @@ plugins:
   arm: {enabled: true}
   leg: {enabled: true}
   head: {enabled: true}
-  # New installations explicitly opt in; upgrades keep their existing config.
+  # New installations expose preview only; live motion requires operator opt-in.
   teleop_control:
     enabled: true
-    # Canvas start prepares BaseArm; dual grip anchors to fresh measured joints.
-    mode: live
+    # Set live only after checking feedback and the robot workspace.
+    mode: preview
     live:
-      require_chord: false
+      require_chord: true
       rate_hz: 30
       max_joint_speed_rad_s: 0.3
   kuavo5w_teaching: {enabled: true}

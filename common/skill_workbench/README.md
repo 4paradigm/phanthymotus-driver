@@ -1,4 +1,6 @@
-# G1 录制技能（`g1_teaching`）
+# 共用录制技能工作台
+
+共用实现位于 `common/skill_workbench`。G1 的 `g1_teaching` 和库瓦索的 `kuavo5w_teaching` 各自提供设备适配器；两款驱动都随已有的 `common/` 构建上下文加载该包，不引用另一款驱动。以下操作以 G1 为例，库瓦索步骤见[库瓦索说明](../../lejurobot/kuavo5-w/kuavo_teleop/README.md)。
 
 用 PICO 遥操示范一段双臂动作，试运行确认效果后保存成普通 Skill。Agent 通过既有的 `activate_skill` 调用它，回放由 G1 原有的 `teleop_control` 录制 / 回放 / 停止接口完成，不另建运动控制器。
 
@@ -16,6 +18,14 @@
 5. 确认效果后填名称和使用条件，点「保存技能」。之后在「我的 → 技能广场 → 已安装」能找到，对话里说出技能名即可调用。
 
 保存的是一段固定轨迹的回放，物体位置变了不会自己适应。
+
+### 运行前指定动作倍速
+
+在 `g1_teaching` 的 ACTION 中选择「运行技能」，SPEED_SCALE 与 ASSET_ID、EXECUTE 等参数并列。填写 0.5～2，不填默认 1；沿用原有预览、确认和执行流程，预览与执行使用相同倍速，动作从开始按该倍率播放。预览会显示实际允许倍速，修改倍速需要重新预览。MCP 示例：`{"action":"preview","asset_id":"<资产ID>","speed_scale":0.5}`，随后按返回的 execution_arguments 确认后执行。
+
+实时接口作为补充保留：动作运行中选择「实时调速」，填写 SPEED_SCALE 后执行；MCP 为 `{"action":"set_speed","speed_scale":2}`。`speed_info` 查询当前速度，实际值受轨迹限速约束。移向起点和交权阶段不调速。原有确认流程保持生效，实时设置不持久到下一遍。
+
+运行前指定倍速适用于普通画布及 Agent 的 preview/run 流程。当前 Core 的 Agent 同卡资源互斥限制仅影响运行中的 set_speed；Agent 实时改速仍使用独立 `motion_speed_control`。
 
 ![设备检查](https://agi-phanthy-dev-1252788780.cos.ap-beijing.myqcloud.com/resource-center/uploads/docs-g1-teaching-g1-01-check.png)
 
@@ -45,11 +55,12 @@
 | `service.py` | `TeachingPlugin`：工作台动作、草稿、试运行回执、资产保存、Skill 定义、从本机 Core 读逐技能执行策略 |
 | `package.py` | 动作包打包 / 解包：ZIP 只允许 `manifest.json`、`trajectory.jsonl` 两个条目，限制大小并校验 SHA |
 | `workbench.html` | 工作台页面，经 `ui` 动作返回 |
-| `../teaching.py` | G1 适配器：检查项、录制会话、回放、兼容性与可移植录制 |
+| `../../unitree/g1/teaching.py` | G1 设备适配器 |
+| `../../lejurobot/kuavo5-w/kuavo_teleop/teaching.py` | 库瓦索设备适配器 |
 
 数据位置：轨迹在 `teleop_control.data_dir/recordings/`，资产在 `skills/<uuid>.json`，导入草稿在 `skills/drafts/`，导出在 `skills/exports/`。资产和轨迹要一起备份。
 
-完成判定：`run` 返回 `running` 只表示已提交，终态以同一 `action_id` 的 ACP 为准。`completed` 要求轨迹发完 **且** 同一次交权已物理确认；交权未确认时报 `error`，`failure_stage: release`。
+完成判定由设备适配器负责：`run` 返回 `running` 只表示已提交，终态以同一 `action_id` 的 ACP 为准。G1 的 `completed` 要求轨迹发完且同一次交权已物理确认；交权未确认时报 `error`、`failure_stage: release`。库瓦索仅确认停止发送指令与释放软件租约，仍返回 `physical_stop_confirmed: false`。
 
 ## 测试
 
