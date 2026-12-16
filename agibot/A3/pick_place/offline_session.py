@@ -32,9 +32,12 @@ class OfflineSession:
             sample = (self.root / name).resolve()
             if not sample.is_relative_to(self.root):
                 raise ValueError("sample escapes configured root")
+            side = args.get("side", "right")
+            if side not in ("left", "right"):
+                raise ValueError("side must be left or right")
             self.runner, self.plan = None, None
             self.started, self.cancelled = False, False
-            prepared = prepare_sample(sample)
+            prepared = prepare_sample(sample, side=side)
             self.plan = prepared["trajectory"]
             self.clock = VirtualClock()
             transport = LoopbackTransport(self.clock, self.plan["start"])
@@ -70,4 +73,5 @@ class OfflineSession:
             "control_state": "released", "hardware_commands_sent": 0}
         return {"ok": True, "state": result["result"], **result,
                 "trajectory_id": self.plan["trajectory_id"] if self.plan else None,
+                "side": self.runner.model.side if self.runner else None,
                 "clock": "virtual", "motion_ready": False, "physical_stop_confirmed": None}

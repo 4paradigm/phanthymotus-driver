@@ -16,6 +16,7 @@ class OfflineEntryTests(unittest.TestCase):
         cls.temp = tempfile.TemporaryDirectory()
         cls.root = Path(cls.temp.name)
         record_sample(cls.root / "case1", checked_demo_files(), origin="synthetic")
+        record_sample(cls.root / "left_case", checked_demo_files("left"), origin="synthetic")
 
     @classmethod
     def tearDownClass(cls):
@@ -29,7 +30,9 @@ class OfflineEntryTests(unittest.TestCase):
         return self.card.dispatch("offline", {"operation": operation, **args})
 
     def test_prepare_step_status_complete_and_no_restart(self):
-        self.assertEqual(self.call("prepare", sample_id="case1")["state"], "prepared")
+        prepared = self.call("prepare", sample_id="case1")
+        self.assertEqual(prepared["state"], "prepared")
+        self.assertEqual(prepared["side"], "right")
         result = self.call("step", ticks=100)
         for _ in range(10):
             if result["state"] != "running":
@@ -40,6 +43,31 @@ class OfflineEntryTests(unittest.TestCase):
         count = result["sent_frames"]
         self.assertEqual(self.call("step")["sent_frames"], count)
         self.assertIsNone(self.call("status")["physical_stop_confirmed"])
+
+    def test_prepare_left_arm_through_completion(self):
+        prepared = self.call("prepare", sample_id="left_case", side="left")
+        self.assertEqual((prepared["state"], prepared["side"]), ("prepared", "left"))
+        plan = self.card.offline_session.plan
+        start = plan["start"]
+        frames = plan["frames"]
+        self.assertTrue(any(f["q"]["left_shoulder_pitch_joint"] != start["left_shoulder_pitch_joint"]
+                            for f in frames))
+        self.assertTrue(all(f["q"]["right_shoulder_pitch_joint"] == start["right_shoulder_pitch_joint"]
+                            for f in frames))
+        for _ in range((len(frames) + 99) // 100 + 1):
+            result = self.call("step", ticks=100)
+            if result["state"] != "running":
+                break
+        self.assertEqual((result["state"], result["side"]), ("simulation_completed", "left"))
+        self.assertEqual(result["hardware_commands_sent"], 0)
+        self.assertEqual(self.call("status")["side"], "left")
+        self.assertIsNone(self.call("reset")["side"])
+
+    def test_invalid_side_preserves_prepared_trajectory(self):
+        prepared = self.call("prepare", sample_id="case1")
+        result = self.call("prepare", sample_id="left_case", side="both")
+        self.assertEqual(result["code"], "INVALID_INPUT")
+        self.assertEqual(self.call("status")["trajectory_id"], prepared["trajectory_id"])
 
     def test_cancel_hold_and_exclusion_with_legacy(self):
         self.call("prepare", sample_id="case1")
@@ -83,7 +111,9 @@ class OfflineEntryTests(unittest.TestCase):
         self.call("step")
         self.assertEqual(self.call("reset")["code"], "INVALID_INPUT")
         schema = self.card.get_tool()["inputSchema"]
-        self.assertIn("offline", schema["x-action-params"])
+        offline_params = schema["x-action-params"]["offline"]
+        self.assertIn("side", offline_params["params"])
+        self.assertEqual(offline_params["required"], ["operation"])
         self.assertEqual(self.card.dispatch("inspect", {})["recommended_entry"], "offline")
 
 

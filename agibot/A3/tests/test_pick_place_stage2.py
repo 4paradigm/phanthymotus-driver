@@ -161,6 +161,15 @@ class CollisionTests(unittest.TestCase):
         self.assertFalse(result["mesh_checked"])
         self.assertFalse(result["continuous_collision_checked"])
 
+    def test_interpolation_keeps_constant_joint_at_exact_limit(self):
+        name = "left_shoulder_roll_joint"
+        self.q[name] = self.model.limits[name][0]
+        end = dict(self.q)
+        end[self.model.arm[0]] += .075
+        result = ProxyCollision(self.model, self.scene).path(self.q, end)
+        self.assertTrue(result["clear"])
+        self.assertEqual(result["samples"], 4)
+
     def test_table_obstacle_and_self_overlap(self):
         center = self.model.forward(self.q)[0][self.model.tip][:3, 3]
         self.scene["table_plane"] = [0, 0, 1, -float(center[2])]

@@ -63,10 +63,14 @@ class PickPlacePlugin:
         properties.update(vop={"type": "object"}, provenance={"type": "object"},
                           joint_snapshot={"type": "object"},
                           joint_state={"type": "object"}, scene={"type": "object"},
-                          side={"type": "string", "enum": ["left", "right"]},
+                          side={"type": "string", "enum": ["left", "right"],
+                                "description": "Arm for planning; offline prepare defaults to right"},
                           root_frame={"type": "string"}, tip_link={"type": "string"},
                           backend={"type": "string", "enum": ["numpy_reference", "common"], "default": "numpy_reference"})
         schema = action_schema(actions, properties)
+        schema["x-action-params"]["offline"].update(
+            params=["operation", "sample_id", "side", "ticks"], required=["operation"],
+        )
         schema["x-resource"] = ["arm_l", "arm_r", "hand_l", "hand_r"]
         schema["allOf"] = [{"if": {"properties": {"action": {"const": action}},
                                     "required": ["action"]}, "then": {"required": fields}}

@@ -5,7 +5,7 @@ import json
 import math
 import numpy as np
 
-from .model import rotation_error
+from .model import interpolate_joint_state, rotation_error
 
 
 def fingerprint(value):
@@ -52,7 +52,7 @@ def compile_trajectory(checks, start, model, checker, *, period_s=.01, speed_rad
             s = 10*u**3 - 15*u**4 + 6*u**5
             ds = 30*u*u*(1-u)*(1-u) / duration
             dds = (60*u-180*u*u+120*u**3) / duration**2
-            q = {n: previous[n] + (end[n]-previous[n])*s for n in previous}
+            q = interpolate_joint_state(previous, end, s)
             dq = {n: (end[n]-previous[n])*ds for n in previous}
             ddq = {n: (end[n]-previous[n])*dds for n in previous}
             model.validate(q)

@@ -19,6 +19,16 @@ def rotation(axis, angle):
     return np.eye(3) + math.sin(angle) * cross + (1 - math.cos(angle)) * (cross @ cross)
 
 
+def interpolate_joint_state(start, end, fraction):
+    """Interpolate validated endpoints without floating-point overshoot."""
+    state = {}
+    for name, first in start.items():
+        last = end[name]
+        value = first + (last - first) * fraction
+        state[name] = min(max(value, min(first, last)), max(first, last))
+    return state
+
+
 def rotation_error(target, current):
     r = target @ current.T
     angle = math.acos(float(np.clip((np.trace(r) - 1) / 2, -1, 1)))

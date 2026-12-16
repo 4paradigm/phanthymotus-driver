@@ -3,6 +3,8 @@ import math
 from copy import deepcopy
 import numpy as np
 
+from .model import interpolate_joint_state
+
 
 def vec(value, n):
     a = np.asarray(value, dtype=float)
@@ -103,7 +105,7 @@ class ProxyCollision:
             raise ValueError("path requires too many samples")
         for index in range(count + 1):
             t = index / count
-            q = {n: float(start[n] * (1 - t) + end[n] * t) for n in start}
+            q = interpolate_joint_state(start, end, t)
             hits = self.check(q, stay_in_front=stay_in_front)
             if hits:
                 return {"clear": False, "sample_index": index, "samples": count + 1, "hits": hits,

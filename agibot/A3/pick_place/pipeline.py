@@ -82,15 +82,15 @@ def simulate_prepared(prepared, *, cancel_phase=None, fault=None, include_trace=
     return result
 
 
-def checked_demo_files():
+def checked_demo_files(side="right"):
     """Small reachable mathematical motion, not a physically usable grasp profile."""
     files = synthetic_files()
     packet = decode(files["joints.json"])
-    model = A3Model()
-    start = normalize_joints(packet, now=100.)["joint_state"]
+    model = A3Model(side)
+    start = normalize_joints(packet, now=100., model=model)["joint_state"]
     goal = dict(start)
-    goal["right_shoulder_pitch_joint"] = .08
-    goal["right_shoulder_roll_joint"] = -.08
+    goal[f"{side}_shoulder_pitch_joint"] = .08
+    goal[f"{side}_shoulder_roll_joint"] = .08 if side == "left" else -.08
     pose = model.forward(goal)[0][model.tip]
     r = pose[:3, :3]
     k = np.array([[r[0,0]-r[1,1]-r[2,2], r[0,1]+r[1,0], r[0,2]+r[2,0], r[2,1]-r[1,2]],
@@ -118,17 +118,19 @@ def main():
     sub = parser.add_subparsers(dest="command", required=True)
     demo = sub.add_parser("make-demo")
     demo.add_argument("--output", type=Path, required=True)
+    demo.add_argument("--side", choices=["left", "right"], default="right")
     simulate = sub.add_parser("simulate")
     simulate.add_argument("sample", type=Path)
+    simulate.add_argument("--side", choices=["left", "right"], default="right")
     simulate.add_argument("--cancel-phase", choices=["approach", "grasp", "lift", "transfer", "place", "retreat"])
     simulate.add_argument("--fault", choices=["send_error", "stale_feedback", "tracking", "release_stuck"])
     simulate.add_argument("--trace", action="store_true")
     args = parser.parse_args()
     try:
         if args.command == "make-demo":
-            result = record_sample(args.output, checked_demo_files(), origin="synthetic")
+            result = record_sample(args.output, checked_demo_files(args.side), origin="synthetic")
         else:
-            prepared = prepare_sample(args.sample)
+            prepared = prepare_sample(args.sample, side=args.side)
             result = simulate_prepared(prepared, cancel_phase=args.cancel_phase, fault=args.fault, include_trace=args.trace)
         print(json.dumps(result, indent=2, allow_nan=False))
         if "status" not in result or result["status"]["result"] == "simulation_completed":
