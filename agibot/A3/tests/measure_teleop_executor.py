@@ -20,7 +20,7 @@ def measure(duration_sec=1.):
     context = ExecutionContext(token, (0.,)*14, now, 1, "MOTION", False, True, True)
     positions = (.1, 0., 0., 0., 0., 0., 0.)*2
     executor.arm(context)
-    executor.offer(OfflineTarget(token, positions, now+150_000_000, 1, MODEL_SHA256))
+    executor.offer(OfflineTarget(token, positions, now+executor.INPUT_AGE_NS, 1, MODEL_SHA256))
     executor.start_scheduler()
     end = time.monotonic()+duration_sec
     try:
@@ -31,7 +31,7 @@ def measure(duration_sec=1.):
             context = replace(context, token=token, feedback_ns=now)
             try:
                 executor.update_context(context)
-                executor.offer(OfflineTarget(token, positions, now+150_000_000, 1, MODEL_SHA256))
+                executor.offer(OfflineTarget(token, positions, now+executor.INPUT_AGE_NS, 1, MODEL_SHA256))
             except ValueError:
                 break
         before_close = executor.status()

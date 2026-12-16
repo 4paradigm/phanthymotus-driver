@@ -15,8 +15,9 @@ import threading
 import time
 import xml.etree.ElementTree as ET
 
+from common.teleop_contract import MAX_INPUT_AGE_NS
 from .teleop_kinematics import MODEL, MODEL_SHA256, JOINT_NAMES, POSITION_LIMITS, finite_vector
-from .teleop_session import IntentToken
+from .teleop_session import IK_BUDGET_NS, TRACKING_FEEDBACK_AGE_NS, IntentToken
 from .teleop_trace import TimingTrace
 
 
@@ -92,9 +93,9 @@ class OfflineBus:
 class OfflineExecutor:
     PERIOD_NS = 10_000_000
     MAX_GAP_NS = 30_000_000
-    FEEDBACK_AGE_NS = 200_000_000
-    INPUT_AGE_NS = 300_000_000
-    FIRST_TARGET_WAIT_NS = 150_000_000
+    FEEDBACK_AGE_NS = TRACKING_FEEDBACK_AGE_NS
+    INPUT_AGE_NS = MAX_INPUT_AGE_NS
+    FIRST_TARGET_WAIT_NS = IK_BUDGET_NS
 
     def __init__(self, bus, *, clock=time.monotonic_ns, velocity=.5, smoothing_sec=.12,
                  gap_policy="halt", trace=None):

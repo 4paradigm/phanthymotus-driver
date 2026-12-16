@@ -67,6 +67,8 @@ class JointSamples:
 class ArmSettle:
     """Observe distinct, same-epoch arm samples after the publisher has been cut."""
 
+    SAMPLE_AGE_NS = 200_000_000  # 停发后的低速观测窗口独立于实时跟踪时效。
+
     def __init__(self, samples):
         self.samples = samples
         self.changed = threading.Condition()
@@ -112,7 +114,7 @@ class ArmSettle:
                     # must be acquired after the 30 ms command gap, not just read later.
                     now = time.monotonic_ns()
                     if (len(self.low) == 2 and self.low[1] > self.cut_ns + ReferenceExecutor.MAX_GAP_NS
-                            and now - ReferenceExecutor.FEEDBACK_AGE_NS <= self.low[0] < self.low[1] <= now):
+                            and now - self.SAMPLE_AGE_NS <= self.low[0] < self.low[1] <= now):
                         return True, self.velocity
                     self.changed.wait(remaining)
                 return False, self.velocity

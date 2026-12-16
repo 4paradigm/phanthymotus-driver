@@ -164,7 +164,7 @@ class PipelineTests(unittest.TestCase):
         entered, release = self.block_solver()
         self.pipeline.submit_latest()
         self.assertTrue(entered.wait(2))
-        self.input.now += 151_000_000
+        self.input.now += 300_000_000
         self.feedback()
         self.send(grips=(1., 1.))
         release.set()
@@ -198,10 +198,24 @@ class PipelineTests(unittest.TestCase):
             self.pipeline.submit_latest()
         self.assertFalse(self.pipeline.session.engaged)
 
+    def test_older_feedback_limits_the_new_target_without_extending_its_deadline(self):
+        self.engage()
+        stamp = self.input.now
+        self.input.now += 250_000_000
+        self.send(grips=(1., 1.))
+        self.assertTrue(self.pipeline.submit_latest())
+        result = self.result()
+        self.assertTrue(result["accepted"])
+        self.assertEqual(result["deadline_ns"], stamp + 300_000_000)
+        self.assertEqual(result["validity_diagnostics"]["remaining_ms_at_poll"], 50.)
+
     def test_feedback_gap_requires_regrip(self):
         self.engage()
-        self.input.now += 201_000_000
+        self.input.now += 250_000_000
+        self.send(grips=(1., 1.))
+        self.input.now += 50_000_001
         self.feedback()
+        self.assertEqual(self.pipeline.session.reason, "feedback_gap")
         self.send(grips=(1., 1.))
         self.assertFalse(self.pipeline.submit_latest())
 
@@ -279,7 +293,9 @@ class PipelineTests(unittest.TestCase):
     def test_new_feedback_never_refreshes_old_sample_timestamps(self):
         self.engage()
         old = self.pipeline.feedback
-        self.input.now += 201_000_000
+        self.input.now += 250_000_000
+        self.send(grips=(1., 1.))
+        self.input.now += 50_000_001
         with self.assertRaisesRegex(ValueError, "feedback_stale"):
             self.pipeline.update_feedback(self.joints, self.waist, received_ns=old.received_ns,
                 sequence=old.sequence+1, epoch=old.epoch, clock_id="boot")

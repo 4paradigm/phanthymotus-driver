@@ -13,6 +13,9 @@ from .teleop_trajectory import Capture, DEFAULT_RECORDING_DIR, trajectory_store
 from common.teleop_contract import FEEDBACK_SCHEMA, MAX_INPUT_AGE_NS, MAX_WIRE_BYTES
 
 
+REPLAY_PREFLIGHT_AGE_NS = 200_000_000  # 回放前核对起点沿用原时限，与实时跟踪分开。
+
+
 class TeleopPreviewCard:
     def __init__(self, *, pipeline_factory=None, bridge_factory=None, bus_factory=None,
                  motion_player_probe=None, default_mode=None,
@@ -184,7 +187,7 @@ class TeleopPreviewCard:
                 if self.replay and self.replay.active:
                     raise ValueError("replay_active")
                 if frames:
-                    feedback = self.pipeline._fresh_feedback()
+                    feedback = self.pipeline._fresh_feedback(max_age_ns=REPLAY_PREFLIGHT_AGE_NS)
                     delta = [q - start for q, start in zip(feedback.joints, frames[0][1])]
                     if action == "start_difference":
                         return {"ready": max(map(abs, delta)) <= REPLAY_START_TOLERANCE,

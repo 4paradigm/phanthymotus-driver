@@ -15,6 +15,11 @@ import time
 from common.teleop_contract import MAX_INPUT_AGE_NS, validate_input
 
 
+# 实时跟踪按反馈接收时间和求解任务创建时间分别计时，不叠加两段时限。
+TRACKING_FEEDBACK_AGE_NS = 300_000_000
+IK_BUDGET_NS = 300_000_000
+
+
 @dataclass(frozen=True)
 class IntentToken:
     session_epoch: str

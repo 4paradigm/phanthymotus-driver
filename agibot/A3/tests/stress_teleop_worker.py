@@ -1,6 +1,6 @@
 """Local native-worker pressure probe, one short-lived competing Python thread.
 
-No ROS/robot, affinity, priorities or system tuning. Uses existing 150 ms solve
+No ROS/robot, affinity, priorities or system tuning. Uses the worker's default solve
 budget and reports failures instead of hiding them. Not an ADU load replica.
 """
 import json

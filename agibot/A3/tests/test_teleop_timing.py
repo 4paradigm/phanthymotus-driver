@@ -76,14 +76,19 @@ class TimingReplayTests(unittest.TestCase):
         self.assertEqual(b["numerical_call_wall"]["max_ms"], 5.)
         self.assertEqual(b["result_wait_for_poll"]["max_ms"], 130.)
 
+    def test_solve_and_poll_share_the_original_300_ms_budget(self):
+        result = replay(solve_ms=210, poll_ms=60)
+        self.assertTrue(result["installed"])
+        self.assertEqual(result["executor"]["last_target_install"]["remaining_ms"], 30.)
+
     def test_expired_result_is_not_installed_under_pressure(self):
-        result = replay(solve_ms=5, poll_ms=160)
+        result = replay(solve_ms=5, poll_ms=295)
         self.assertFalse(result["candidate_accepted"])
         self.assertFalse(result["installed"])
         self.assertEqual(result["candidate_reason"], "obsolete_or_expired_result")
 
     def test_short_margin_target_expires_with_fresh_current_feedback(self):
-        value = replay(bridge_ms=25, solve_ms=40, poll_ms=90, stall_after_install_ms=20)
+        value = replay(bridge_ms=25, solve_ms=40, poll_ms=215, stall_after_install_ms=10)
         self.assertTrue(value["installed"])
         self.assertEqual(value["executor"]["first_fault"]["reason"], "executor_target_expired")
         self.assertAlmostEqual(value["executor"]["last_target_install"]["remaining_ms"], 20.)

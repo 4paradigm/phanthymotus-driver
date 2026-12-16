@@ -23,6 +23,7 @@ if str(ROOT) not in sys.path:
 
 from common.motion.worker import receive, send
 from agibot.A3.teleop_kinematics import A3Kinematics, IKResult, MODEL_SHA256, finite_vector
+from agibot.A3.teleop_session import IK_BUDGET_NS
 
 
 def python_command():
@@ -185,9 +186,9 @@ class A3NumericalWorker:
                     raise ValueError("ik_worker_invalid_result")
         return IKResult(raw["accepted"], raw["reason"], joints, positions, rotations, tuple(counts), diagnostics)
 
-    def solve(self, targets, seed, *, waist, timeout_ns=150_000_000, identity=None,
+    def solve(self, targets, seed, *, waist, timeout_ns=IK_BUDGET_NS, identity=None,
               translation_step_limit_m=None, rotation_step_limit_rad=None):
-        if type(timeout_ns) is not int or not 0 < timeout_ns <= 300_000_000:
+        if type(timeout_ns) is not int or not 0 < timeout_ns <= IK_BUDGET_NS:
             raise ValueError("invalid_solve_budget")
         call_ns = time.monotonic_ns()
         self.last_timing = None

@@ -9,9 +9,10 @@ from dataclasses import dataclass, field
 import threading
 import time
 
+from common.teleop_contract import MAX_INPUT_AGE_NS
 from .teleop_kinematics import A3Kinematics, WAIST_NAMES, MODEL_SHA256
 from .teleop_mapping import RelativeMapping
-from .teleop_session import TeleopSession
+from .teleop_session import IK_BUDGET_NS, TRACKING_FEEDBACK_AGE_NS, TeleopSession
 from .teleop_worker import A3NumericalWorker
 from .teleop_trace import TimingTrace
 
@@ -36,8 +37,8 @@ class SolveJob:
 
 
 class OfflinePipeline:
-    FEEDBACK_AGE_NS = 200_000_000
-    SOLVE_BUDGET_NS = 150_000_000
+    FEEDBACK_AGE_NS = TRACKING_FEEDBACK_AGE_NS
+    SOLVE_BUDGET_NS = IK_BUDGET_NS
     WAIST_DRIFT_LIMIT_RAD = .15
 
     LIVE_TRANSLATION_STEP_M = .04
@@ -101,9 +102,10 @@ class OfflinePipeline:
             self.feedback = snapshot
             self.trace.event("feedback_cached", sequence=sequence, epoch=epoch, received_ns=received_ns)
 
-    def _fresh_feedback(self):
+    def _fresh_feedback(self, *, max_age_ns=None):
         value = self.feedback
-        if value is None or not 0 <= self.clock()-value.received_ns <= self.FEEDBACK_AGE_NS:
+        age_limit = self.FEEDBACK_AGE_NS if max_age_ns is None else max_age_ns
+        if value is None or not 0 <= self.clock()-value.received_ns <= age_limit:
             raise ValueError("feedback_stale")
         return value
 
@@ -165,7 +167,7 @@ class OfflinePipeline:
             if token == self.last_scheduled or self.pending and self.pending.token == token:
                 return False
             job = SolveJob(token, feedback, self.mapping.targets(frame), min(
-                token.received_ns + 300_000_000,
+                token.received_ns + MAX_INPUT_AGE_NS,
                 feedback.received_ns + self.FEEDBACK_AGE_NS,
                 self.clock() + self.SOLVE_BUDGET_NS))
             if self.future is not None:
@@ -299,7 +301,7 @@ class OfflinePipeline:
             result["stage_timing"] = dict(job.timing)
             result["validity_diagnostics"] = {
                 "remaining_ms_at_poll": (job.deadline_ns-now)/1e6,
-                "source_deadline_ms": (job.token.received_ns+300_000_000-now)/1e6,
+                "source_deadline_ms": (job.token.received_ns+MAX_INPUT_AGE_NS-now)/1e6,
                 "feedback_deadline_ms": (job.feedback.received_ns+self.FEEDBACK_AGE_NS-now)/1e6,
                 "session_generation": self.session.generation,
                 "job_generation": job.token.generation,

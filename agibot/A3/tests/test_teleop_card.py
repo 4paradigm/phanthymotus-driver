@@ -627,6 +627,38 @@ class LiveTeleopCardTests(unittest.TestCase):
         self.assertEqual(self.card.info()["recording"]["frames"], 2)
         return {"filename": recording["filename"]}
 
+    def test_recording_survives_input_gap_with_fresh_feedback_until_original_deadline(self):
+        args = self._capture_live_frames()
+        target = self.card.executor.target
+        # 模拟现场约 167 ms 没有新手柄输入，关节反馈和 100 Hz 调度继续。
+        for _ in range(14):
+            self._live_tick()
+        self.assertEqual(self.input.now - target.token.received_ns, 170_000_000)
+        self.assertTrue(self.card.info()["recording"]["active"])
+        self.assertIs(self.card.executor.target, target)
+        self.assertEqual(target.deadline_ns, target.token.received_ns + 300_000_000)
+        self._live_tick(grips=(1., 1.))
+        self.card.pipeline.future.result(timeout=2)
+        self._live_tick()
+        self.assertGreater(self.card.executor.target.token.sequence, target.token.sequence)
+        self.assertEqual(self.card.info()["recording"]["filename"], args["filename"])
+        self.assertEqual(self.card.info()["recording"]["frames"], len(self.published))
+
+    def test_tracking_does_not_emit_or_record_an_expired_target_at_300_ms(self):
+        self._capture_live_frames()
+        target = self.card.executor.target
+        for _ in range(26):
+            self._live_tick()
+        self.assertEqual(self.input.now - target.token.received_ns, 290_000_000)
+        self.assertTrue(self.card.info()["recording"]["active"])
+        count = len(self.published)
+        self._live_tick()
+        info = self.card.info()
+        self.assertEqual(info["recording"]["reason"], "executor_target_expired")
+        self.assertEqual(len(self.published), count)
+        self.assertEqual(info["recording"]["frames"], count)
+        self.assertFalse(info["output_active"])
+
     def test_record_stop_saves_only_sent_arm_frames_and_keeps_live_control(self):
         args = self._capture_live_frames()
         saved = self.card.dispatch("record_stop", {})
@@ -813,6 +845,16 @@ class LiveTeleopCardTests(unittest.TestCase):
         self.assertIsNone(self.card.info()["replay"])
         self.assertIsNone(self.card.executor.bus.owner)
         self.assertEqual(len(self.published), 2)
+
+    def test_tracking_feedback_window_does_not_extend_replay_preflight(self):
+        args = self._capture_live_frames()
+        self.card.dispatch("record_stop", {})
+        self._live_tick(grips=(0., 0.))
+        self.input.now += 250_000_000
+        self.assertTrue(self.card.info()["feedback_fresh"])
+        for action in ("start_difference", "play"):
+            self.assertEqual(self.card.dispatch(action, args)["error"], "feedback_stale")
+        self.assertIsNone(self.card.replay)
 
     def test_play_accepts_filename_only_and_respects_explicit_opt_out(self):
         args = self._capture_live_frames()

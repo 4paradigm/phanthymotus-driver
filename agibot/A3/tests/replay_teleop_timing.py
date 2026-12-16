@@ -110,9 +110,9 @@ def replay(*, bridge_ms=0., solve_ms=0., poll_ms=0., stall_after_install_ms=0.):
 if __name__ == "__main__":
     cases = {"baseline": {}, "slow_ik": {"solve_ms": 80},
         "poll_backlog": {"solve_ms": 5, "poll_ms": 130},
-        "expired_before_poll": {"solve_ms": 5, "poll_ms": 160},
+        "expired_before_poll": {"solve_ms": 5, "poll_ms": 295},
         "field_like_short_margin": {"bridge_ms": 25, "solve_ms": 40,
-            "poll_ms": 90, "stall_after_install_ms": 20}}
+            "poll_ms": 215, "stall_after_install_ms": 10}}
     results = {}
     for name, delays in cases.items():
         value = replay(**delays)

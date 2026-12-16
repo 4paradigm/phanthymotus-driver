@@ -304,9 +304,9 @@ class ExecutorTests(unittest.TestCase):
 
     def test_slow_first_ik_does_not_count_as_output_gap(self):
         self.arm()
-        self.assertIsNone(self.tick(90_000_000))
+        self.assertIsNone(self.tick(250_000_000))
         self.assertEqual(self.executor.state, "armed")
-        self.executor.offer(self.target(1.))
+        self.executor.offer(self.target(1., deadline_ns=self.token.received_ns+300_000_000))
         frame = self.tick()
         self.assertIsNotNone(frame)
         self.assertAlmostEqual(frame.positions[0], .005)
@@ -314,13 +314,13 @@ class ExecutorTests(unittest.TestCase):
 
     def test_first_target_wait_still_has_a_bounded_timeout(self):
         self.arm()
-        self.assertIsNone(self.tick(150_000_000))
+        self.assertIsNone(self.tick(300_000_000))
         self.assertEqual(self.executor.reason, "executor_first_target_timeout")
         self.assertEqual(len(self.bus.frames), 0)
 
     def test_first_result_after_wait_timeout_cannot_revive_executor(self):
         self.arm()
-        self.now += 150_000_000
+        self.now += 300_000_000
         self.refresh()
         with self.assertRaisesRegex(ValueError, "executor_first_target_timeout"):
             self.executor.offer(self.target())
@@ -348,7 +348,7 @@ class ExecutorTests(unittest.TestCase):
     def test_stale_feedback_invalidates_output(self):
         self.arm()
         self.executor.offer(self.target())
-        stale = replace(self.context, feedback_ns=self.now-200_000_001)
+        stale = replace(self.context, feedback_ns=self.now-300_000_001)
         with self.assertRaisesRegex(ValueError, "executor_feedback_stale"):
             self.executor.update_context(stale)
         self.assertIsNone(self.tick())
