@@ -12,8 +12,8 @@ and noetix/bumi: `lidar_cloud` (g1), `battery`/`estop` (tianyi2.0/q5_bundle),
 `loco` (noetix/bumi 腿式同款 — 轮式底盘卡才叫 base_drive/chassis_raw，A3 是
 双足人形), `arm_control`/`hand_control`/`head_control`/
 `waist_control` (tianyi2.0/q5_bundle style). The `resource_list` card is
-dissolved into `list` actions on the cards for each resource type; `arm_compliance` is absorbed
-by `arm_control`; `wakeup` is dropped (AimDK v3.2 exposes only wake-word
+dissolved into `list` actions on the cards for each resource type; `arm_compliance`
+is absorbed by `arm_control`; `wakeup` is dropped (AimDK v3.2 exposes only wake-word
 events, no raw mic stream — useless without audio access).
 
 Compute units (fixed IPs, subnet 10.42.10.x; third-party host joins the same
@@ -100,11 +100,10 @@ The `mc_mode` card exposes `stand`, `lie_down` and
 | TTSService@HDU:59301 | PlayMediaFile | `tts` (`play_media`) | |
 | TTSService@HDU:59301 | GetAudioStatus | `tts` (`status`) | by `trace_id` |
 | TTSService@HDU:59301 | StopTTSTraceId | `tts` (`stop_trace_id`) | |
-| AgentControlService@HDU:59301 | SetVoiceEnable / GetVoiceEnable | `interaction` | |
-| AgentControlService@HDU:59301 | SetAgentPropertiesRequest | `interaction` (`mode_*`) | properties `{"2": "normal"\|"only_voice"}` — needs reboot |
-| HalAudioService@HDU:56666 | SetMicSourceRequest / GetMicSourceRequest | `interaction` (`mic_*`) | 2026-12-02 实测：在 56666（与音量同一端口），59301 返回 404；0=internal, 1=external |
+| AgentControlService@HDU:59301 | SetVoiceEnable | driver startup | disable_builtin_voice |
+| HalAudioService@HDU:56666 | SetMicSourceRequest / GetMicSourceRequest | `mic` / `ext_mic` start | 0=internal, 1=external |
 | HalAudioService@HDU:56666 | GetAudioVolume / SetAudioVolume | `audio` (`get_volume`/`set_volume`/`mute`/`unmute`) | AimDK 3.2 enum `SPEAKRE_BUILT_IN`. Mute sends volume 0. Unmute restores at most the configured limit (hard maximum 70). |
-| ResourceService@HDU:51049 | GetResourceList | `list` actions on `motion_play` (motion) / `face_play` (emoticon) / `audio` (audio) / `skill_play` (skill, `list_offring_work` for offring_work) + `controlled_spatial` (`list_maps`, map class) | Each card queries its resource type. |
+| ResourceService@HDU:51049 | GetResourceList | `list` actions on `motion_play` (motion) / `face_play` (emoticon) / `audio` (audio) + `controlled_spatial` (`list_maps`, map class) | Each card queries its resource type. |
 | MappingService@ADU:50807 | StartMapping / StopMapping | `controlled_spatial` (`start_mapping`/`stop_mapping`) | StopMapping with `map_name` = SAVING_MAP |
 | MappingService@ADU:50807 | Get2DWholeMap | `spatial_map` | resolution/origin/occupancy grid; `spatial_map` republishes it as a `sensor/mapping` point cloud |
 | MappingService@ADU:50807 | GetRealtimeMapData | `spatial_map`, `controlled_spatial` (`tag_place` during mapping) | current mapping grid, robot pose and lidar hits |
@@ -113,8 +112,7 @@ The `mc_mode` card exposes `stand`, `lie_down` and
 | PncService@ADU:53176 | ActionNaviToPose / ActionNaviToPoint / … | `controlled_spatial` (`navigate_to_pose`/`navigate_to_tag`) | `task_id=0` auto-assigns; driver remembers the assigned id |
 | PncService@ADU:53176 | ActionGetState | `controlled_spatial` navigation completion polling | |
 | PncService@ADU:53176 | ActionCancelTask / ActionEmergencyStop / … | `controlled_spatial` (`stop_nav`) | |
-| SkillPilotService@ADU:50583 | AutoCharging | `auto_charging` | command START/STOP/RESET; trigger AGENT=1 |
-| SkillPilotService@ADU:50583 | SkillPackage | `skill_play` | Start/Pause/Continue/Stop by `session_id`; `state` reads the mirrored skill_status stream |
+| SkillPilotService@MDU:52893 | AutoCharging | `auto_charging` | START/STOP/RESET; trigger AGENT=1. START requires an idle or finished SkillPilot state. ACP holds `base` during docking and stopping. |
 
 ### ROS 2 topics (robot domain 232, BEST_EFFORT QoS)
 
@@ -134,7 +132,7 @@ The `mc_mode` card exposes `stand`, `lie_down` and
 | `/hal/neck_middle_livox_lidar/pointcloud` | sensor_msgs/PointCloud2 | `lidar_cloud` | neck Livox |
 | `/ros2/body_drive/pelvis_imu/data` | sensor_msgs/Imu | `imu` | pelvis IMU |
 | `/ros2/body_drive/torso_imu/data` | sensor_msgs/Imu | `imu` | torso IMU (merged into one card) |
-| 9× camera topics (see `device.py` `CAMERA_TOPICS`) | sensor_msgs/Image | `camera` | head×3 fisheye, chest D457 rgb+depth, waist D415 rgb+depth, wrist×2 D405; config picks the streams (default includes chest depth) — RGB re-encoded to `image/jpeg`, depth to `image/depth-zlib` (README_dev renderer formats; raw mirror would be 614KB/frame) |
+| 10× camera streams (see `cameras.py` `STREAMS`) | sensor_msgs/Image | `ext_camera` | head left/right/rear fisheye, head stereo left/right, right armpit fisheye, chest D457 rgb+depth, waist D415 rgb+depth. Wrist D405×2 advertised but emit no frames, not wired. `plugins.camera.streams` picks the mirrored streams; each `ext_camera` instance selects one and declares its `camera_info`. RGB re-encoded to `image/jpeg` (relay default: long side ≤ 384 px, q30, ~6 FPS, configurable), depth stretched to 640×480 and compressed to `image/depth-zlib` |
 
 ### Protobuf-carrier streams (need `a3_aimdk` wheel to decode)
 
@@ -142,7 +140,10 @@ The `mc_mode` card exposes `stand`, `lie_down` and
 |---|---|---|
 | `/aima/bms/data/pb_3Aaimdk_2Eprotocol_2EBmsStateChannel` | BmsStateChannel | `battery` |
 | `/hal_state/emergency/pb_3Aaimdk_2Eprotocol_2EEmergencyStateChannel` | EmergencyStateChannel | `estop` |
-| `/skill/pilot/skill_status` | SkillStatus | `skill_play` (`state`) |
+
+### MQTT skill state
+
+The MDU publishes `SkillPilotState` on AimRT channel `/skill/pilot/state` through its broker on port `1883`. The driver subscribes to `/channel/%2Fskill%2Fpilot%2Fstate/pb%3Aaimdk.protocol.SkillPilotState`. `auto_charging.state` returns the current `auto_charging` enum, or `{"state":"unknown"}` when feedback is missing or more than five seconds old. A fresh `Charging` sample completes docking, and a fresh `Idle` or `Finished` sample confirms stopping.
 
 ## Documented but not wired
 

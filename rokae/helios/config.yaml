@@ -9,12 +9,37 @@ odometry_publish_hz: 10
 odometry_stale_timeout_s: 1.0
 odometry_sdk_host: 192.168.0.100
 odometry_sdk_port: 9003
+# loco_relative_move cruise caps; the chassis applies its own physical limits too.
+relative_max_linear_m_s: 0.3
+relative_max_angular_deg_s: 30
 publish_hz: 10
 stale_timeout_s: 1.0
 connect_timeout_s: 3.0
 reconnect_delay_s: 1.0
 camera_publish_fps: 15
+depth_publish_fps: 13
+depth_cameras:
+  head: gmsl2-0
+  chest: gmsl2-2
 # Gemini 335Lg IMUs, selected by their GMSL2 link (stable across boots and units).
 imu_cameras:
   head: {uid: gmsl2-0, frame_id: helios_gemini_head_imu_frame}
   chest: {uid: gmsl2-2, frame_id: helios_gemini_chest_imu_frame}
+# Audio: iFlytek AIUI USB array (8 ch, 16 kHz) and onboard codec line-out.
+mic_device: plughw:CARD=AIUIUSBMC,DEV=0
+mic_channels: 8
+mic_channel: 2
+speaker_device: plughw:CARD=APE,DEV=0
+speaker_card: APE
+speaker_line_out_control: CVB-RT OUT  # line-out switch, on only while playing
+speaker_volume_control: CVB-RT DAC1  # set_volume/get_volume: DAC1 digital volume, on the LOUT path (100 = 0 dB)
+speaker_channels: 2  # speaker sits on one side of the line-out; mono input is duplicated to L/R
+speaker_buffer_ms: 64   # aplay hardware buffer (lower = less delay, more risk of underrun)
+speaker_queue_ms: 3000  # TTS and other paced inputs: holds a 500 ms prebuffer and 2 s catch-up bursts; oldest dropped beyond
+speaker_jitter_ms: 64  # live inputs only: standing backlog (lowest queue depth over 1 s) kept against late bursts; the rest is dropped, quietest frames first
+speaker_live_topics: [/remote_control/mic]  # live talk-through inputs (Core remote_mic): short queue, oldest dropped at once
+speaker_live_quiet_peak: 800  # live input: a frame quieter than this (peak of 32767) is skipped when newer audio waits behind it; 0 = off
+speaker_live_queue_ms: 288  # live queue cap: one 256 ms browser burst + one frame; lower only once Core sends smaller frames
+speaker_keep_alive: true  # feed silence while started: PCM and auto-switched amplifier stay on, no pre-roll delay
+speaker_preroll_ms: 300  # only with keep-alive off: silence before audio after a pause, so the amplifier is on in time
+# speaker_volume: 100    # optional 0-100 volume applied on start (100 = 0 dB, full level); set_volume changes it live
