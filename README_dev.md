@@ -2485,14 +2485,14 @@ Checklist before you call it done:
       (`tests/test_dockerfile_copies.py` checks this)
 - [ ] a unit test calls `parse()` on every declaration the driver can emit
 
-## `sensor/sound-direction` payload contract
+## Q1 sound direction JSON payload
 
-A `fresh` observation on `/<namespace>/sound_direction` includes `angle_deg`
-(front 0°, left positive), `angle_convention`, `audio_window_start_us`,
-`audio_window_end_us`, and `timestamp_ms`. `angle_convention` identifies Q1's
-coarse, uncalibrated two-channel mapping; current outputs are left +90°, center
-0°, and right −90°. `side`, inter-channel delay and confidence are diagnostic
+A `fresh` observation on `/<namespace>/sound_direction` uses the existing
+`data/json` renderer format and includes `angle_deg` (currently `null`, because
+a coarse left/right classification is not a calibrated bearing),
+`angle_convention`, `audio_window_start_us`, `audio_window_end_us`, and
+`timestamp_ms`. `angle_convention` identifies Q1's coarse, uncalibrated
+two-channel mapping. `side`, inter-channel delay and confidence are diagnostic
 fields. The timestamps bound the 64 ms PCM window used for the estimate, in
-Unix microseconds; `timestamp_ms` is its end time in Unix milliseconds. This
-contract lets ASR consumers use the direction field without treating publish
-time as capture time.
+Unix microseconds; `timestamp_ms` is its end time in Unix milliseconds. Consumers can use the side classification and capture timestamps without
+treating publish time as capture time.

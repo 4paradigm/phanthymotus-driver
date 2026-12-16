@@ -3,6 +3,7 @@ import random
 import struct
 import subprocess
 import sys
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -17,7 +18,6 @@ from common.vendor_runtime import DriverBundle
 from sound_direction import (
     CAPTURE_BYTES,
     CHANNELS,
-    DEFAULT_MAX_LAG_SAMPLES,
     SoundDirectionCard,
     WINDOW_SAMPLES,
     estimate_delay,
@@ -47,8 +47,8 @@ class SoundDirectionDspTests(unittest.TestCase):
         first, second = delayed_pair(4)
         result = estimate_window(first, second, min_rms=20)
         self.assertEqual(result["side"], "left")
-        self.assertEqual(result["angle_deg"], 90)
-        self.assertEqual(result["angle_convention"], "coarse_left_positive_front_zero_right_negative_v1; left/right only, uncalibrated")
+        self.assertIsNone(result["angle_deg"])
+        self.assertEqual(result["angle_convention"], "uncalibrated_bearing; side=left|center|right; front_back_ambiguous")
         self.assertEqual(result["audio_window_end_us"] - result["audio_window_start_us"], 64_000)
         self.assertEqual(result["timestamp_ms"], result["audio_window_end_us"] // 1000)
         stamped = estimate_window(first, second, min_rms=20, audio_window_end_us=8_123_456)
@@ -103,8 +103,8 @@ class SoundDirectionCardTests(unittest.TestCase):
         self.assertEqual((definition["name"], definition["type"]),
                          ("sound_direction", "sensor"))
         self.assertEqual(definition["topic_out"], [{
-            "topic": "/primebot_q1/sound_direction",
-            "format": "sensor/sound-direction",
+            "topic": self.card.topic,
+            "format": "data/json",
         }])
         self.assertEqual(set(definition["inputSchema"]["properties"]["action"]["enum"]),
                          {"start", "stop", "info"})
@@ -152,6 +152,28 @@ class SoundDirectionCardTests(unittest.TestCase):
             self.assertEqual(stopped["state"], "idle")
             self.assertEqual(self.card.current, {"state": "no_event"})
             self.assertIsNotNone(spawned[0].poll())
+
+    def test_stop_does_not_hold_card_lock_while_reaping_capture(self):
+        stopping = threading.Event()
+        release = threading.Event()
+
+        class SlowCapture:
+            error = ""
+            last_chunk_at = None
+            def stop(self):
+                stopping.set()
+                release.wait(2)
+
+        self.card.capture = SlowCapture()
+        stopper = threading.Thread(target=lambda: self.call("stop"))
+        stopper.start()
+        try:
+            self.assertTrue(stopping.wait(1))
+            self.assertEqual(self.call("info")["state"], "idle")
+        finally:
+            release.set()
+        stopper.join(2)
+        self.assertFalse(stopper.is_alive())
 
     def test_capture_failure_publishes_stale_state(self):
         class FailedCapture:

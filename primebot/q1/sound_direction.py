@@ -11,7 +11,7 @@ import json
 import math
 import struct
 import time
-from threading import Condition
+from threading import Condition, Lock
 
 from pulse_capture import (CHANNELS, SAMPLE_RATE, START_TIMEOUT_S,
                            STALL_TIMEOUT_S, PulseCapture, resolve_endpoint, start_parec)
@@ -130,12 +130,11 @@ def estimate_window(first, second, *, max_lag_samples=DEFAULT_MAX_LAG_SAMPLES,
     else:
         side = "right"
     end_us = round(time.time_ns() / 1_000) if audio_window_end_us is None else int(audio_window_end_us)
-    angle_deg = {"left": 90, "center": 0, "right": -90}[side]
     return {
         "state": "fresh",
         "side": side,
-        "angle_deg": angle_deg,
-        "angle_convention": "coarse_left_positive_front_zero_right_negative_v1; left/right only, uncalibrated",
+        "angle_deg": None,
+        "angle_convention": "uncalibrated_bearing; side=left|center|right; front_back_ambiguous",
         "audio_window_start_us": end_us - round(WINDOW_SAMPLES * 1_000_000 / SAMPLE_RATE),
         "audio_window_end_us": end_us,
         "timestamp_ms": end_us // 1000,
@@ -152,7 +151,7 @@ class SoundDirectionCard:
                  clock=time.monotonic):
         config = config or {}
         self.topic = f"/{namespace}/sound_direction"
-        self.topic_out = [{"topic": self.topic, "format": "sensor/sound-direction"}]
+        self.topic_out = [{"topic": self.topic, "format": "data/json"}]
         self.publish = publish
         self.pulse_server = pulse_server
         self.source = source
@@ -173,6 +172,7 @@ class SoundDirectionCard:
         if not _finite_number(self.stale_after_s) or self.stale_after_s <= 0:
             raise ValueError("stale_after_s must be a finite number greater than zero")
         self.condition = Condition()
+        self.start_lock = Lock()
         self.capture = None
         self.start_error = ""
         self.closed = False
@@ -188,10 +188,7 @@ class SoundDirectionCard:
 
         node = Node("primebot_q1_sound_direction", context=ros.ctx_core)
         ros.executor_core.add_node(node)
-        publisher = node.create_publisher(
-            String, f"/{namespace}/sound_direction",
-            QoSProfile(depth=10, reliability=ReliabilityPolicy.BEST_EFFORT),
-        )
+        publisher = None
 
         def publish(payload):
             message = String()
@@ -200,6 +197,10 @@ class SoundDirectionCard:
 
         card = cls(namespace, publish,
                    *resolve_endpoint(mic_config), config)
+        publisher = node.create_publisher(
+            String, card.topic,
+            QoSProfile(depth=10, reliability=ReliabilityPolicy.BEST_EFFORT),
+        )
         node.create_timer(0.5, card._tick)
         return card
 
@@ -219,27 +220,32 @@ class SoundDirectionCard:
     def stop(self):
         with self.condition:
             self.closed = True
-            self._stop_capture()
+        self._stop_capture()
+        with self.condition:
             self._set_current({"state": "no_event"})
 
     def dispatch(self, action, args):
-        with self.condition:
-            if action == "start":
+        if action == "start":
+            with self.start_lock:
                 return self._start_capture()
-            if action == "stop":
-                self._stop_capture()
+        if action == "stop":
+            self._stop_capture()
+            with self.condition:
                 self.start_error = ""
                 self._set_current({"state": "no_event"})
                 return self._info()
-            if action == "info":
+        if action == "info":
+            with self.condition:
                 return self._info()
         return None
 
     def _start_capture(self):
-        if self.closed:
-            return {"state": "error", "error": "Q1 sound_direction is shutting down"}
-        capture = self.capture
-        if capture is None or self._capture_error():
+        with self.condition:
+            if self.closed:
+                return {"state": "error", "error": "Q1 sound_direction is shutting down"}
+            capture = self.capture
+            needs_restart = capture is None or bool(self._capture_error())
+        if needs_restart:
             self._stop_capture()
             self.start_error = ""
             if not self.pulse_server:
@@ -252,27 +258,38 @@ class SoundDirectionCard:
             except (OSError, ValueError) as exc:
                 self.start_error = f"Cannot start Q1 PulseAudio capture: {exc}"
                 return self._info()
-            capture.blocks_processed = 0
-            capture.events_published = 0
-            self.capture = capture
-            self._first_samples = []
-            self._second_samples = []
+            with self.condition:
+                if self.closed:
+                    should_stop = True
+                else:
+                    should_stop = False
+                    self.capture = capture
+                    self._first_samples = []
+                    self._second_samples = []
+            if should_stop:
+                capture.stop()
+                return {"state": "error", "error": "Q1 sound_direction is shutting down"}
             capture.start()
 
-        received = self.condition.wait_for(
-            lambda: self.capture is not capture or capture.chunks or capture.error,
-            timeout=START_TIMEOUT_S,
-        )
-        if self.capture is not capture:
+        with self.condition:
+            received = self.condition.wait_for(
+                lambda: self.capture is not capture or capture.chunks or capture.error,
+                timeout=START_TIMEOUT_S,
+            )
+            active = self.capture is capture
+            if active and not received:
+                self.start_error = "No audio from Q1 PulseAudio; check the server and microphone source"
+        if not active:
             return {"state": "idle"}
         if not received:
             self._stop_capture()
-            self.start_error = "No audio from Q1 PulseAudio; check the server and microphone source"
-        return self._info()
+        with self.condition:
+            return self._info()
 
     def _stop_capture(self):
-        capture, self.capture = self.capture, None
-        self.condition.notify_all()
+        with self.condition:
+            capture, self.capture = self.capture, None
+            self.condition.notify_all()
         if capture is not None:
             capture.stop()
 
@@ -284,6 +301,9 @@ class SoundDirectionCard:
                 self._first_samples.append(frame[4])
                 self._second_samples.append(frame[5])
             if len(self._first_samples) >= WINDOW_SAMPLES:
+                # Keep the 512-sample hop: DSP runs synchronously under this lock.
+                # On Orin it takes ~4 ms of the 32 ms audio hop; reducing the hop
+                # without decoupling work risks back-pressuring parec and stale audio.
                 end_us = captured_at_us
                 observation = estimate_window(
                     self._first_samples[:WINDOW_SAMPLES], self._second_samples[:WINDOW_SAMPLES],
@@ -294,13 +314,11 @@ class SoundDirectionCard:
                     audio_window_end_us=end_us)
                 del self._first_samples[:WINDOW_HOP]
                 del self._second_samples[:WINDOW_HOP]
-                capture.blocks_processed += 1
                 self.counts["windows_processed"] += 1
                 if observation is None:
                     self.counts["no_event_windows"] += 1
                 else:
                     self._set_current(observation)
-                    capture.events_published += 1
                     self.counts["events_published"] += 1
             self.condition.notify_all()
 

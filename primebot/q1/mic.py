@@ -1,7 +1,7 @@
 """Capture the Q1's onboard microphone and publish a Motus audio stream."""
 import struct
 import time
-from threading import Condition
+from threading import Condition, Lock
 
 from pulse_capture import (CHANNELS, PULSE_SOURCE, SAMPLE_RATE, START_TIMEOUT_S,
                            STALL_TIMEOUT_S, PulseCapture, resolve_endpoint, start_parec)
@@ -33,6 +33,7 @@ class MicCard:
         self.pulse_server = pulse_server
         self.source = source
         self.condition = Condition()
+        self.start_lock = Lock()
         self.capture = None
         self.start_error = ""
         self.closed = False
@@ -76,25 +77,29 @@ class MicCard:
     def stop(self):
         with self.condition:
             self.closed = True
-            self._stop_capture()
+        self._stop_capture()
 
     def dispatch(self, action, args):
-        with self.condition:
-            if action == "start":
+        if action == "start":
+            with self.start_lock:
                 return self._start_capture()
-            if action == "stop":
-                self._stop_capture()
+        if action == "stop":
+            self._stop_capture()
+            with self.condition:
                 self.start_error = ""
                 return self._info()
-            if action == "info":
+        if action == "info":
+            with self.condition:
                 return self._info()
         return None
 
     def _start_capture(self):
-        if self.closed:
-            return {"state": "error", "error": "Q1 mic is shutting down"}
-        capture = self.capture
-        if capture is None or self._capture_error():
+        with self.condition:
+            if self.closed:
+                return {"state": "error", "error": "Q1 mic is shutting down"}
+            capture = self.capture
+            needs_restart = capture is None or bool(self._capture_error())
+        if needs_restart:
             self._stop_capture()
             self.start_error = ""
             if not self.pulse_server:
@@ -106,23 +111,36 @@ class MicCard:
             except (OSError, ValueError) as exc:
                 self.start_error = f"Cannot start Q1 PulseAudio capture: {exc}"
                 return self._info()
-            self.capture = capture
+            with self.condition:
+                if self.closed:
+                    should_stop = True
+                else:
+                    should_stop = False
+                    self.capture = capture
+            if should_stop:
+                capture.stop()
+                return {"state": "error", "error": "Q1 mic is shutting down"}
             capture.start()
 
-        received = self.condition.wait_for(
-            lambda: self.capture is not capture or capture.chunks or capture.error,
-            timeout=START_TIMEOUT_S,
-        )
-        if self.capture is not capture:
+        with self.condition:
+            received = self.condition.wait_for(
+                lambda: self.capture is not capture or capture.chunks or capture.error,
+                timeout=START_TIMEOUT_S,
+            )
+            active = self.capture is capture
+            if active and not received:
+                self.start_error = "No audio from Q1 PulseAudio; check the server and microphone source"
+        if not active:
             return {"state": "idle"}
         if not received:
             self._stop_capture()
-            self.start_error = "No audio from Q1 PulseAudio; check the server and microphone source"
-        return self._info()
+        with self.condition:
+            return self._info()
 
     def _stop_capture(self):
-        capture, self.capture = self.capture, None
-        self.condition.notify_all()
+        with self.condition:
+            capture, self.capture = self.capture, None
+            self.condition.notify_all()
         if capture is not None:
             capture.stop()
 
