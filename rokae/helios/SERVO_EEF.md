@@ -4,7 +4,7 @@
 
 画布中 `eef_test_source.stop_sending`（停止发送）取消当前测试和预览，仅停止后续发包。接收端使用 `servo_eef.pause`，画布关闭卡片时会请求退订。
 
-本分支在同一个 Helios 镜像中注册 `eef_test_source` 和 `servo_eef`。正式分支的旧镜像没有测试源。
+仅在独立的 `servo-validation` 构建目标中打包并注册两张卡。构建时使用仓库准备好的 Helios 上下文和 `--target servo-validation`，使用独立测试标签。默认目标 `production` 不含两张卡。普通 Bot 构建不会自动选择专用目标。专用目标仍默认禁用 ServoL，只有经授权的隔离验收部署可显式设置 `HELIOS_SERVO_EEF_ENABLED=1`。在数据源的 `receiver.timing` 或接收端 `info.timing` 查看本会话指标。
 
 1. 先单独使用 `eef_test_source`，选 `preview` 并执行 `run_test`。在 `info` 中查看 `sample` 和 `sent=0`；预览不发布消息。
 2. 在受控验收环境确认 `receiver.enabled=true`，连接 `eef_test_source` 的 `control/eef` 输出到 `servo_eef` 的输入。无需回接状态线，源卡从同一进程读取选定臂的实际 TCP。
@@ -24,7 +24,7 @@
 
 ## 运行条件
 
-`servo_eef` 订阅 Motus `control/eef`，连续跟踪选定手臂的 TCP 位姿。第一版使用 iNex SDK 1.0.3 的单臂 ServoL，支持左臂或右臂。标准部署和直接运行均默认关闭，只有显式设置 `HELIOS_SERVO_EEF_ENABLED=1` 才允许启动。真机验收完成并记录结果前，仅在受控验证环境中启用。
+**未发布，待真机验收。** 标准镜像不打包此卡，目录和 MCP 均不注册，设置 `HELIOS_SERVO_EEF_ENABLED=1` 也无法启用。以下描述候选单臂 ServoL 接口。250 ms 看门狗、250 ms 指令 TTL 上限和 500 ms 观测年龄上限仅是待测值，不是获准上线的安全限值。
 
 ## 画布和数据
 
@@ -48,11 +48,13 @@ ServoL 只向选定臂发送目标（左臂 `part=1`，右臂 `part=2`）。按 
 
 进入 ServoL 后，若 250 ms 内未收到首条有效目标，或已接收的指令或观测到期，驱动立即进入停止流程。`info.watchdog_reason` 记录超时原因，`stop_confirmed` 单独记录停止确认结果。
 
-如果 SDK 工作进程断开，驱动先通过 HMI 制动并确认停稳。仍需清除 ServoL 模式时，驱动在原租约内重建 SDK 连接，再核对停稳和模式退出。Compose 关闭时，ServoL 收尾与其他卡片并行，超时或停机未确认时会记录原因。Core 的容器停止操作会覆盖 Compose 的宽限期，使用它之前应在画布确认停稳和退订完成。
+## 时序记录与部署验收
 
-## 镜像依赖
+`info.timing` 按会话记录解析为对象的接收包（含拒绝包）：`received`、最大间隔 `max_interval_ms`、最近及最大指令和观测年龄（`command_age_ms`、`observation_age_ms` 及 `max_` 前缀）。年龄依赖发送端与驱动时钟同步。`halt_to_feedback_ms`、`last_send_to_feedback_ms` 分别从制动请求和最后一次 SDK 发送返回计至三帧停稳反馈，缺失不可当作 0。还须独立记录现场实际停稳时刻、设备时钟误差和停机距离。
 
-`servo_eef.py` 在加载时导入 `common.control`。Dockerfile 将 `__init__.py`、`descriptor.py`、`rotation.py` 和 `sink.py` 复制到 `/driver/common/control/`，提供控制描述、姿态计算及指令校验。即使卡片默认关闭，加载驱动也需要这些模块。镜像仅增加少量 Python 源码，不新增软件包、基础镜像或大型制品。
+标准部署沿用 30 秒 Compose 宽限期，未注册此卡，无 ServoL 退出路径。联调候选实现以首次关闭请求为起点共享 24 秒等待期限，包含锁等待、工作线程和清理，末尾预留 5 秒给会话关闭。该时间是软件等待预算；任务取消、SDK 阻塞和其他卡片退出仍需实测。`run-pr-image.sh` 调用 Compose，不代表 Core 停止、升级或回滚也采用相同外层超时。
+
+发布前必须记录实际部署器最短强杀时限、SIGTERM 至停稳、模式恢复、租约释放、DDS 和进程退出的最坏耗时，覆盖反馈丢失、SDK 阻塞和重连。证明全部退出路径在外层期限内留有余量，按实测延迟和允许停机距离确定控制限值，并增加阈值前、等于和超过阈值的离线测试后再恢复发布。
 
 ## 真机验收记录
 

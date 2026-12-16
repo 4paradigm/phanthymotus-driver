@@ -157,6 +157,7 @@ def test_position_profile_entry_clears_only_an_idle_servol_and_restores_profile(
         assert calls == entry_calls
         assert session.restore_profile == profile
         await session.stop_stream("ws://localhost:8888/ws")
+        assert session.halt_requested_at <= session.standstill_at <= time.monotonic()
         assert calls == entry_calls + [("halt",), ("profile", profile), ("servo_l_idle",)]
         assert system["profile"] == profile
         assert selected["plan_mode"] == 0
@@ -554,24 +555,84 @@ def test_driver_shutdown_waits_for_servo_cleanup_and_reports_timeout(capsys, com
         node.destroy_node.assert_called_once()
 
 
-def test_bundle_starts_servo_shutdown_without_waiting_for_arm_control(monkeypatch):
+def test_shutdown_reuses_original_deadline(monkeypatch):
+    card = HeliosServoEef({"state_url": "ws://localhost:8888/ws"}, "helios", Mock(), threading.Lock())
+    monkeypatch.setattr(time, "monotonic", lambda: 100.0)
+    deadline = card.begin_shutdown()
+    assert 100 < deadline < 130
+    monkeypatch.setattr(time, "monotonic", lambda: deadline - 2)
+    card.thread = Mock()
+    card.thread.is_alive.return_value = False
+    card.stop()
+    card.thread.join.assert_called_once_with(timeout=2)
+
+
+def test_shutdown_interrupts_an_already_pending_cleanup_wait():
+    async def run():
+        card = HeliosServoEef({"state_url": "ws://localhost:8888/ws"}, "helios", Mock(), threading.Lock())
+        started = asyncio.Event()
+        cancelled = asyncio.Event()
+
+        async def stalled():
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cancelled.set()
+
+        task = asyncio.create_task(card._cleanup_step(stalled(), time.monotonic() + 40))
+        await started.wait()
+        card.shutdown_deadline = time.monotonic()
+        done, _ = await asyncio.wait({task}, timeout=1)
+        assert task in done and cancelled.is_set()
+        with pytest.raises(asyncio.TimeoutError):
+            task.result()
+
+    asyncio.run(run())
+
+
+def test_receive_records_intervals_and_packet_ages(monkeypatch):
+    card = HeliosServoEef({"state_url": "ws://localhost:8888/ws"}, "helios", Mock(), threading.Lock())
+    packet = SimpleNamespace(data=json.dumps({"stamp_ms": 9900, "obs_stamp_ms": 9800}))
+    monkeypatch.setattr(time, "time", lambda: 10.0)
+    for now in (1.0, 1.125):
+        monkeypatch.setattr(time, "monotonic", lambda: now)
+        card._receive(packet)
+    timing = card.info()["timing"]
+    assert timing["received"] == 2 and timing["max_interval_ms"] == 125
+    assert timing["max_command_age_ms"] == 100 and timing["max_observation_age_ms"] == 200
+
+
+def test_standard_registry_excludes_unvalidated_servo(monkeypatch):
+    monkeypatch.setenv("HELIOS_SERVO_EEF_ENABLED", "1")
+    monkeypatch.setenv("HELIOS_JOINT_MOVE_ENABLED", "0")
     monkeypatch.setitem(sys.modules, "rokae.helios.depth", SimpleNamespace(create_depth_card=Mock()))
     monkeypatch.setattr(logsafe, "install", Mock())
     path = Path(__file__).resolve().parents[1] / "rokae/helios/main.py"
     spec = spec_from_file_location("rokae.helios._shutdown_test", path)
     entrypoint = module_from_spec(spec)
     spec.loader.exec_module(entrypoint)
-    both_stopping = threading.Barrier(2, timeout=2)
-    stopped = []
+    for module in ("rclpy", "rclpy.context", "rclpy.executors"):
+        monkeypatch.setitem(sys.modules, module, Mock())
+    monkeypatch.setattr(entrypoint, "chassis_feedback", lambda _: {"batteries": None, "speed_feedback": None})
+    for name in ("HeliosJoints", "HeliosBattery", "HeliosCamera", "create_depth_card", "HeliosImu",
+                 "HeliosOdometry", "HeliosRelativeMove", "HeliosJointMove", "ArmTeach", "TrajectoryTeach",
+                 "HeliosMic", "HeliosSpeaker"):
+        plugin = SimpleNamespace(get_tool=lambda name=name: {"name": name})
+        monkeypatch.setattr(entrypoint, name, Mock(return_value=plugin))
 
-    def stop(name):
-        both_stopping.wait()
-        stopped.append(name)
+    class RegistryCaptured(Exception):
+        pass
 
-    joint = SimpleNamespace(stop=lambda: stop("arm_control"))
-    servo = SimpleNamespace(stop=lambda: stop("servo_eef"))
-    entrypoint._stop_plugins([joint, servo], servo)
-    assert sorted(stopped) == ["arm_control", "servo_eef"]
+    def capture(plugins):
+        names = {item["name"] for item in DriverBundle(plugins).get_all_tools()}
+        assert "HeliosJointMove" in names
+        assert names.isdisjoint({"servo_eef", "eef_test_source"})
+        raise RegistryCaptured
+
+    monkeypatch.setattr(entrypoint, "DriverBundle", capture)
+    with pytest.raises(RegistryCaptured):
+        entrypoint.main()
 
 
 def test_canvas_can_replay_arm_config_without_reconnecting():

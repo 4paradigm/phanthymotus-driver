@@ -117,6 +117,25 @@ def test_canvas_stop_sending_cancels_preview_and_active_stream(pair, terminal_st
     assert receipt(source)["state"] == "cancelled"
 
 
+def test_validation_bundle_only_registers_both_cards_in_explicit_target(monkeypatch):
+    import sys
+    from common import logsafe
+    from common.vendor_runtime import DriverBundle
+
+    monkeypatch.setattr(logsafe, "install", Mock())
+    monkeypatch.setitem(sys.modules, "rokae.helios.depth", SimpleNamespace(create_depth_card=Mock()))
+    monkeypatch.delenv("HELIOS_SERVO_EEF_ENABLED", raising=False)
+    from rokae.helios.validation_main import validation_cards
+
+    servo, source = validation_cards({"state_url": "ws://localhost:8888/ws"}, "helios", None, threading.Lock())
+    try:
+        registry = DriverBundle([servo, source]).get_all_tools()
+        assert {tool["name"] for tool in registry} == {"servo_eef", "eef_test_source"}
+        assert source.servo is servo and not servo.enabled
+    finally:
+        source.stop()
+
+
 def test_preview_never_publishes(pair):
     source, servo = pair
     assert source.get_tool()["topic_out"][0]["format"] == servo.get_tool()["topic_in"][0]["format"]

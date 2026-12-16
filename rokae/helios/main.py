@@ -13,8 +13,6 @@ from types import SimpleNamespace
 from common.vendor_runtime import DriverBundle, load_config, make_handler, resolve_namespace, start_registration
 from .arm_teach import ArmTeach
 from .trajectory_teach import TrajectoryTeach
-from .servo_eef import HeliosServoEef
-from .eef_test_source import EefTestSource
 from .device import HeliosJoints
 from .battery import HeliosBattery
 from .camera import HeliosCamera
@@ -28,6 +26,9 @@ from .audio import HeliosMic, HeliosSpeaker
 
 
 def _stop_plugins(plugins, servo):
+    if servo is None:
+        DriverBundle(plugins).stop_all()
+        return
     # Keep the executor available to both stop paths, without stacking the arm wait budgets.
     servo_shutdown = threading.Thread(target=DriverBundle([servo]).stop_all, name="helios-servo-shutdown")
     servo_shutdown.start()
@@ -37,7 +38,7 @@ def _stop_plugins(plugins, servo):
         servo_shutdown.join()
 
 
-def main():
+def main(validation_factory=None):
     import rclpy
     from rclpy.context import Context
     from rclpy.executors import SingleThreadedExecutor
@@ -54,7 +55,7 @@ def main():
     arm_control = None
     if os.environ.get("HELIOS_JOINT_MOVE_ENABLED", "1") == "1":
         arm_control = InexJointController(os.environ.get("HELIOS_STATE_URL", config["state_url"]))
-    servo = HeliosServoEef(config, namespace, ros2, motion_gate)
+    servo = None
     plugins = [HeliosJoints(config, namespace, ros2),
                HeliosBattery(config, namespace, ros2, client=chassis["batteries"]),
                HeliosCamera(config, namespace, ros2),
@@ -64,18 +65,25 @@ def main():
                HeliosRelativeMove(config),
                HeliosJointMove(config, controller=arm_control),
                ArmTeach(config, motion_gate=motion_gate), TrajectoryTeach(config, motion_gate=motion_gate),
-               servo, EefTestSource(namespace, ros2, servo),
                HeliosMic(config, namespace, ros2),
                HeliosSpeaker(config, ros2)]
+    if validation_factory is not None:
+        servo, source = validation_factory(config, namespace, ros2, motion_gate)
+        plugins.extend((servo, source))
     bundle = DriverBundle(plugins)
     port = int(config["mcp_port"])
     server = ThreadingHTTPServer(("127.0.0.1", port), make_handler(lambda: bundle, "rokae-helios", "rokae-helios-driver"))
     stopping = threading.Event()
 
+    def request_shutdown():
+        if servo is not None:
+            servo.begin_shutdown()
+        server.shutdown()
+
     def shutdown(_signum, _frame):
         if not stopping.is_set():
             stopping.set()
-            threading.Thread(target=server.shutdown, daemon=True).start()
+            threading.Thread(target=request_shutdown, daemon=True).start()
 
     signal.signal(signal.SIGTERM, shutdown)
     signal.signal(signal.SIGINT, shutdown)

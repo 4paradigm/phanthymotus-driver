@@ -17,7 +17,7 @@ RUN set -eu; package=python3-colcon-common-extensions; \
 COPY audio_msgs/ /audio_ws/src/audio_msgs/
 RUN . /opt/ros/humble/setup.sh && cd /audio_ws && colcon build --packages-select audio_msgs && rm -rf build log src
 
-FROM ${ROS_BASE_IMAGE}
+FROM ${ROS_BASE_IMAGE} AS helios-runtime
 WORKDIR /driver
 ARG UBUNTU_MIRROR
 RUN find /etc/apt -type f \( -name '*.list' -o -name '*.sources' \) \
@@ -68,8 +68,7 @@ COPY __init__.py main.py device.py model.py feedback.py battery.py camera.py cam
 COPY odometry.py chassis_pose_pb2.py sdk_odometry.py sdk_odometry_worker.py relative_move.py relative_move_worker.py /driver/rokae/helios/
 COPY depth.py orbbec.py /driver/rokae/helios/
 COPY imu.py imu_orbbec.py imu_orientation.py joint_move.py joint_controller.py /driver/rokae/helios/
-COPY inex_sdk_rpc.py inex_sdk_worker.py servo_eef.py eef_test_source.py /driver/rokae/helios/
-COPY common/control/__init__.py common/control/descriptor.py common/control/rotation.py common/control/sink.py /driver/common/control/
+COPY inex_sdk_rpc.py inex_sdk_worker.py /driver/rokae/helios/
 COPY arm_teach.py teach_inex.py teach_store.py trajectory_teach.py trajectory_data.py teach_servo.py teach_tracking.py /driver/rokae/helios/
 COPY resource/ /driver/rokae/helios/resource/
 COPY deploy/ /deploy/
@@ -80,3 +79,15 @@ RUN gst-inspect-1.0 v4l2src >/dev/null && gst-inspect-1.0 jpegenc >/dev/null \
     && python3 -c "import ctypes; ctypes.CDLL('/opt/orbbec-sdk/libOrbbecSDK.so.2.9.3')" \
     && /bin/bash -c 'source /opt/ros/humble/setup.bash && source /audio_ws/install/setup.bash && python3 -c "import rokae.helios.main; import rclpy; from audio_msgs.msg import AudioChunk"'
 CMD ["/bin/bash", "-c", "source /opt/ros/humble/setup.bash && source /audio_ws/install/setup.bash && exec python3 -m rokae.helios.main"]
+
+# Explicit target only. The final stage inherits the standard runtime directly.
+FROM helios-runtime AS servo-validation
+COPY servo_eef.py eef_test_source.py validation_main.py /driver/rokae/helios/
+COPY common/control/__init__.py common/control/descriptor.py common/control/rotation.py common/control/sink.py /driver/common/control/
+RUN printf '\n  - {name: servo_eef, type: actuator}\n  - {name: eef_test_source, type: actuator}\n' >> /driver/rokae/helios/driver.yaml \
+    && sed -i '/^  environment:/a\    - HELIOS_SERVO_EEF_ENABLED=${HELIOS_SERVO_EEF_ENABLED:-0}' /deploy/service.yml \
+    && grep -q 'HELIOS_SERVO_EEF_ENABLED=' /deploy/service.yml \
+    && /bin/bash -c 'source /opt/ros/humble/setup.bash && source /audio_ws/install/setup.bash && python3 -c "import rokae.helios.validation_main"'
+CMD ["/bin/bash", "-c", "source /opt/ros/humble/setup.bash && source /audio_ws/install/setup.bash && exec python3 -m rokae.helios.validation_main"]
+
+FROM helios-runtime AS production

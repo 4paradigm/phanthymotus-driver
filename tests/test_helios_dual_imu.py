@@ -62,8 +62,6 @@ def test_main_driver_descriptor_advertises_imu_with_existing_cards():
         "loco_relative_move": "actuator", "model": "resource", "arm_control": "actuator",
         "mic": "sensor", "speaker": "actuator",
         "point2point_teach": "actuator", "trajectory_teach": "actuator",
-        "servo_eef": "actuator",
-        "eef_test_source": "actuator",
     }
 
 
