@@ -11,7 +11,6 @@
       - ROS_DOMAIN_ID=42
       - RMW_IMPLEMENTATION=rmw_fastrtps_cpp
       - FASTRTPS_DEFAULT_PROFILES_FILE=/opt/phanthy-motus/dds-local.xml
-      - ROS_LOCALHOST_ONLY=0
       - PYTHONUNBUFFERED=1
       - RCUTILS_COLORIZED_OUTPUT=0
       - AGENT_CORE_URL=${ELITE_AGENT_CORE_URL:-https://phanthy-motus:15678}

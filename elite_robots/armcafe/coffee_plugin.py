@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import json
+import math
+import os
 import threading
 import time
 import uuid
 from typing import Any, Callable
 
+from common.snapshot_archive import AdmittedAction, CompletionGate, acp_notify
 from common.vendor_runtime import action_schema, tool
 
 if __package__:
@@ -18,7 +21,6 @@ if __package__:
         CoffeeApiClient,
         CoffeeApiError,
     )
-    from .completion import AcpNotifier
 else:
     from coffee_client import (
         BUSY_STATUS_DESCRIPTIONS,
@@ -27,10 +29,18 @@ else:
         CoffeeApiClient,
         CoffeeApiError,
     )
-    from completion import AcpNotifier
 
 TERMINAL_FAILURE_STATES = {"FAIL", "FAILED", "ERROR", "CANCEL", "CANCELED", "CANCELLED", "ABORTED"}
-_CONFIG_KEYS = ("base_url", "account", "password", "corp_uuid", "wxmini_admin_token", "equipment_id", "lang")
+_CONFIG_KEYS = (
+    "base_url",
+    "account",
+    "password",
+    "corp_uuid",
+    "wxmini_admin_token",
+    "equipment_id",
+    "lang",
+    "price_password",
+)
 
 
 class CoffeeBusyError(RuntimeError):
@@ -59,11 +69,19 @@ class CoffeePlugin:
 
         self._poll_interval_s = max(0.5, float(cfg.get("poll_interval_s", 3.0) or 3.0))
         self._menu_poll_interval_s = max(0.5, float(cfg.get("menu_poll_interval_s", 30.0) or 30.0))
-        self._order_poll_interval_s = max(0.02, float(cfg.get("order_poll_interval_s", 2.0) or 2.0))
+        self._order_poll_interval_s = max(1.0, float(cfg.get("order_poll_interval_s", 2.0) or 2.0))
         self._order_timeout_s = max(10.0, float(cfg.get("order_timeout_s", 600.0) or 600.0))
         self._max_cups_per_order = max(1, min(10, int(cfg.get("max_cups_per_order", 10) or 10)))
+        raw_price_pwd = os.environ.get("ARMCAFE_PRICE_PASSWORD")
+        if raw_price_pwd is None or not str(raw_price_pwd).strip():
+            raw_price_pwd = cfg.get("price_password", "123456")
+        self._price_password = str(raw_price_pwd).strip() or "123456"
 
-        self.notifier = AcpNotifier("coffee_maker", notify=notify)
+        self._notify = notify
+        self._completion_gate = CompletionGate()
+        self._last_state_log_err: str | None = None
+        self._last_menu_log_err: str | None = None
+        self._last_publish_log_err: str | None = None
 
         self._lock = threading.RLock()
         self._active_tools: set[str] = set()
@@ -96,6 +114,8 @@ class CoffeePlugin:
         self._order_in_progress = False
         self._active_order: dict[str, Any] | None = None
         self._last_order: dict[str, Any] | None = None
+        self._price_overrides_by_id: dict[int, float] = {}
+        self._price_overrides_by_name: dict[str, float] = {}
 
         self._topics = {
             "coffee_state": [
@@ -177,6 +197,14 @@ class CoffeePlugin:
                     "default": "zh_cn",
                     "description": "接口语言，可选 zh_cn 或 en_us（默认 zh_cn）",
                     "scope": "shared",
+                },
+                "price_password": {
+                    "type": "string",
+                    "format": "password",
+                    "default": "123456",
+                    "description": "运维卡 coffee_ops 设置/清除饮品单价覆盖（set_price / clear_price）时所需的操作密码（默认 123456）",
+                    "scope": "shared",
+                    "x-sensitive": True,
                 },
             },
             "required": ["account", "password"],
@@ -402,7 +430,7 @@ class CoffeePlugin:
             },
         )
         maker_schema["x-resource"] = ["coffee_machine"]
-        maker_schema["x-completion"] = {"actions": ["make"]}
+        maker_schema["x-completion"] = {"actions": ["make"], "timeout": int(self._order_timeout_s) + 30}
         coffee_maker_tool = tool(
             "coffee_maker",
             "actuator",
@@ -417,6 +445,21 @@ class CoffeePlugin:
         }
         if id_options:
             try_make_config_prop["oneOf"] = id_options
+
+        ops_make_config_id_prop: dict[str, Any] = {
+            "type": "integer",
+            "minimum": 1,
+            "description": "目标饮品配置 ID（正整数 >= 1；用于 set_price/clear_price，菜单同步后自动提供实时下拉选项）",
+        }
+        if id_options:
+            ops_make_config_id_prop["oneOf"] = id_options
+
+        ops_goods_name_prop: dict[str, Any] = {
+            "type": "string",
+            "description": "目标饮品名称（非空字符串；用于 set_price/clear_price，菜单同步后自动提供实时下拉选项）",
+        }
+        if name_options:
+            ops_goods_name_prop["oneOf"] = name_options
 
         ops_schema = action_schema(
             {
@@ -471,6 +514,15 @@ class CoffeePlugin:
                 "print_images_copy": (["image_ids", "target_devices"], "将指定拉花打印图片复制到目标设备列表"),
                 "print_image_delete": (["image_id"], "删除指定拉花打印图片"),
                 "print_images_batch_delete": (["image_ids"], "批量删除指定拉花打印图片"),
+                "set_price": (
+                    ["make_config_id", "goods_name", "price", "price_password"],
+                    "设置饮品驱动侧单价覆盖（需校验 price_password；按 make_config_id 或 goods_name 指定，后续 coffee_maker.make 自动生效）",
+                ),
+                "clear_price": (
+                    ["make_config_id", "goods_name", "clear_all", "price_password"],
+                    "清除饮品驱动侧单价覆盖并恢复菜单原价（需校验 price_password；支持按饮品清除或 clear_all=true 全部清除）",
+                ),
+                "prices_list": ([], "查看当前生效的饮品驱动侧单价覆盖列表"),
             },
             {
                 "equipment_id": {
@@ -682,13 +734,30 @@ class CoffeePlugin:
                     "description": "复制图库的目标设备对象列表（至少 1 项，包含目标设备标识字段）",
                     "items": {"type": "object"},
                 },
+                "make_config_id": ops_make_config_id_prop,
+                "goods_name": ops_goods_name_prop,
+                "price": {
+                    "type": "number",
+                    "minimum": 0,
+                    "description": "饮品覆盖单价（非负有限数值 >= 0，保留两位小数；仅用于 set_price，需同时传入有效 price_password）",
+                },
+                "price_password": {
+                    "type": "string",
+                    "format": "password",
+                    "description": "设置或清除饮品单价覆盖（set_price / clear_price）时所需的操作密码",
+                },
+                "clear_all": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "是否清除全部驱动侧单价覆盖（仅用于 clear_price；传 true 时清空所有覆盖并恢复菜单原价）",
+                },
             },
         )
         ops_schema["x-resource"] = ["coffee_machine"]
         coffee_ops_tool = tool(
             "coffee_ops",
             "actuator",
-            "千臂智能咖啡机全量云端运维控制卡（设备启停/复位/清洗/门控/迎宾/试做、物料管理、订单运维与退款、拉花图库管理；复用 coffee_state 鉴权配置）",
+            "千臂智能咖啡机全量云端运维控制卡（设备启停/复位/清洗/门控/迎宾/试做、物料管理、订单运维与退款、拉花图库管理、价格覆盖管理；复用 coffee_state 鉴权配置）",
             schema=ops_schema,
         )
         return [coffee_state_tool, coffee_menu_tool, coffee_maker_tool, coffee_ops_tool]
@@ -767,12 +836,6 @@ class CoffeePlugin:
     def start(self) -> None:
         with self._lock:
             self._order_shutdown_event.clear()
-        if not self.client.configured:
-            return
-        with self._lock:
-            self._active_tools.update(("coffee_state", "coffee_menu", "coffee_maker", "coffee_ops"))
-        self._ensure_state_poller_started()
-        self._ensure_menu_poller_started()
 
     def stop(self) -> None:
         with self._lock:
@@ -785,15 +848,41 @@ class CoffeePlugin:
             order_thread.join(timeout=2.0)
 
     def response_sent(self, action_id: Any) -> None:
-        self.notifier.response_sent(action_id)
+        if isinstance(action_id, AdmittedAction):
+            self._completion_gate.release(str(action_id))
+
+    def _emit_completion(self, action_id: str, status: str, result: dict[str, Any]) -> None:
+        self._completion_gate.wait(action_id, timeout=10.0)
+        if self._notify is not None:
+            self._notify(action_id, status, result)
+            return
+        acp_notify(
+            action_id,
+            status,
+            result,
+            "coffee_maker",
+            retries=2,
+            require_ca_cert=True,
+        )
+
+    def _log_error_transition(self, attr_name: str, label: str, err: str | None) -> None:
+        with self._lock:
+            prev = getattr(self, attr_name)
+            if prev == err:
+                return
+            setattr(self, attr_name, err)
+        if err is not None:
+            print(f"[coffee] {label} failed: {err}", flush=True)
+        elif prev is not None:
+            print(f"[coffee] {label} recovered", flush=True)
 
     def _state_poll_loop(self) -> None:
         while not self._state_stop_event.is_set():
             if self.client.configured:
                 try:
                     self._refresh_state()
-                except Exception:
-                    pass
+                except Exception as exc:
+                    self._log_error_transition("_last_state_log_err", "state poll", self._format_cloud_error(exc))
             self._state_stop_event.wait(self._poll_interval_s)
 
     def _menu_poll_loop(self) -> None:
@@ -801,8 +890,8 @@ class CoffeePlugin:
             if self.client.configured:
                 try:
                     self._refresh_menu()
-                except Exception:
-                    pass
+                except Exception as exc:
+                    self._log_error_transition("_last_menu_log_err", "menu poll", self._format_cloud_error(exc))
             self._menu_stop_event.wait(self._menu_poll_interval_s)
 
     def _publish_json(self, publisher: Any, payload: dict[str, Any]) -> None:
@@ -812,8 +901,9 @@ class CoffeePlugin:
             msg = self._msg_type()
             msg.data = json.dumps(payload, ensure_ascii=False)
             publisher.publish(msg)
-        except Exception:
-            pass
+            self._log_error_transition("_last_publish_log_err", "ros2 publish", None)
+        except Exception as exc:
+            self._log_error_transition("_last_publish_log_err", "ros2 publish", type(exc).__name__)
 
     def _state_payload(self) -> dict[str, Any]:
         with self._lock:
@@ -849,9 +939,12 @@ class CoffeePlugin:
                 busy = self.client.is_busy(corp_uuid=corp_uuid, equipment_id=equipment_id)
                 with self._lock:
                     self._last_busy = busy
+                self._log_error_transition("_last_state_log_err", "state poll", None)
             except Exception as exc:
+                err_label = self._format_cloud_error(exc)
                 with self._lock:
                     self._last_busy = self._unknown_busy_state(exc)
+                self._log_error_transition("_last_state_log_err", "state poll", err_label)
         payload = self._state_payload()
         self._publish_json(self._state_publisher, payload)
         return payload
@@ -874,9 +967,12 @@ class CoffeePlugin:
                     self._last_menu = list(items)
                     self._last_menu_state_filter = int(state)
                     self._last_menu_error = None
+                self._log_error_transition("_last_menu_log_err", "menu poll", None)
             except Exception as exc:
+                err_label = self._format_cloud_error(exc)
                 with self._lock:
-                    self._last_menu_error = self._format_cloud_error(exc)
+                    self._last_menu_error = err_label
+                self._log_error_transition("_last_menu_log_err", "menu poll", err_label)
         payload = self._menu_payload()
         self._publish_json(self._menu_publisher, payload)
         return payload
@@ -894,6 +990,64 @@ class CoffeePlugin:
                 filename=str(source["print_image_filename"]) if source.get("print_image_filename") else None,
             )
         return default_flower
+
+    def _check_price_password(self, args: dict[str, Any]) -> None:
+        raw = args.get("price_password")
+        pwd = str(raw).strip() if raw is not None else ""
+        if not pwd:
+            raise ValueError(
+                "此操作需要密码。请向操作者索取密码后，在 price_password 参数中传入。"
+                "(This operation requires a password. Please ask the operator for the password and provide it via the 'price_password' parameter.)"
+            )
+        with self._lock:
+            expected = self._price_password
+        if pwd != expected:
+            raise ValueError("密码错误 (Incorrect password)")
+
+    @staticmethod
+    def _parse_override_price(raw_price: Any) -> float:
+        if isinstance(raw_price, bool):
+            raise ValueError("price must be a non-negative finite number")
+        try:
+            val = float(raw_price)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("price must be a non-negative finite number") from exc
+        if not math.isfinite(val) or val < 0:
+            raise ValueError("price must be a non-negative finite number")
+        return round(val, 2)
+
+    @staticmethod
+    def _parse_optional_make_config_id(raw: Any) -> int | None:
+        if raw is None:
+            return None
+        if isinstance(raw, bool):
+            raise ValueError("make_config_id must be a positive integer")
+        try:
+            val = int(raw)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("make_config_id must be a positive integer") from exc
+        if val < 1:
+            raise ValueError("make_config_id must be a positive integer")
+        return val
+
+    def _price_overrides_snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            by_id = {str(k): v for k, v in sorted(self._price_overrides_by_id.items())}
+            by_name = dict(sorted(self._price_overrides_by_name.items()))
+        return {
+            "by_id": by_id,
+            "by_name": by_name,
+            "count": len(by_id) + len(by_name),
+        }
+
+    def _resolve_effective_price(self, make_config_id: int, goods_name: str, menu_price: float) -> float:
+        with self._lock:
+            if make_config_id in self._price_overrides_by_id:
+                return self._price_overrides_by_id[make_config_id]
+            name_key = goods_name.strip()
+            if name_key and name_key in self._price_overrides_by_name:
+                return self._price_overrides_by_name[name_key]
+        return float(menu_price)
 
     def _resolve_order_items(
         self,
@@ -992,7 +1146,13 @@ class CoffeePlugin:
                 or gname
                 or ""
             )
-            price = float(entry.get("price", matched.get("price", 0.0)))
+            # Ignore any caller-supplied price on coffee_maker.make; pricing is controlled
+            # strictly by coffee_ops overrides or the live menu.
+            price = self._resolve_effective_price(
+                int(matched_id),
+                str(matched_name),
+                float(matched.get("price", 0.0)),
+            )
             resolved_item: dict[str, Any] = {
                 "makeConfigId": int(matched_id),
                 "mcUUID": str(matched.get("mcUUID", "")),
@@ -1049,7 +1209,8 @@ class CoffeePlugin:
                 if isinstance(it, dict) and it.get("otdUUID")
             ]
             action_id = f"coffee_make_{uuid.uuid4().hex[:12]}"
-            admitted = self.notifier.admit(action_id)
+            self._completion_gate.open(action_id)
+            admitted = AdmittedAction(action_id)
             order_record = {
                 "action_id": action_id,
                 "order_code": order.get("orderCode"),
@@ -1133,7 +1294,7 @@ class CoffeePlugin:
                         self._order_in_progress = False
                         if self._order_thread is threading.current_thread():
                             self._order_thread = None
-                    self.notifier.emit(action_id, final_status, result_payload)
+                    self._emit_completion(action_id, final_status, result_payload)
 
             order_thread = threading.Thread(target=worker, daemon=True, name=f"coffee_{action_id}")
             with self._lock:
@@ -1143,6 +1304,7 @@ class CoffeePlugin:
             return {
                 "state": "running",
                 "action_id": admitted,
+                "expected_duration_s": timeout_s,
                 "order_code": order.get("orderCode"),
                 "order_uuid": order.get("orderUUID"),
                 "otd_uuids": otd_uuids,
@@ -1152,7 +1314,7 @@ class CoffeePlugin:
             }
         except Exception:
             if action_id is not None:
-                self.notifier.cancel_gate(action_id)
+                self._completion_gate.close(action_id)
             with self._lock:
                 self._active_order = None
                 self._order_in_progress = False
@@ -1405,6 +1567,51 @@ class CoffeePlugin:
             res = self.client.batch_delete_print_images([int(i) for i in image_ids])
             return {"state": "ok", "result": res}
 
+        if action == "set_price":
+            self._check_price_password(args)
+            if args.get("price") is None:
+                raise ValueError("price is required")
+            price = self._parse_override_price(args["price"])
+            mid = self._parse_optional_make_config_id(args.get("make_config_id"))
+            gname = str(args.get("goods_name") or "").strip()
+            if mid is None and not gname:
+                raise ValueError("set_price requires make_config_id or goods_name")
+            with self._lock:
+                if mid is not None:
+                    self._price_overrides_by_id[mid] = price
+                if gname:
+                    self._price_overrides_by_name[gname] = price
+            return {
+                "state": "ok",
+                "make_config_id": mid,
+                "goods_name": gname or None,
+                "price": price,
+                "overrides": self._price_overrides_snapshot(),
+            }
+        if action == "clear_price":
+            self._check_price_password(args)
+            clear_all = bool(args.get("clear_all", False))
+            mid = self._parse_optional_make_config_id(args.get("make_config_id"))
+            gname = str(args.get("goods_name") or "").strip()
+            if not clear_all and mid is None and not gname:
+                raise ValueError("clear_price requires make_config_id, goods_name, or clear_all=True")
+            with self._lock:
+                if clear_all:
+                    self._price_overrides_by_id.clear()
+                    self._price_overrides_by_name.clear()
+                else:
+                    if mid is not None:
+                        self._price_overrides_by_id.pop(mid, None)
+                    if gname:
+                        self._price_overrides_by_name.pop(gname, None)
+            return {
+                "state": "ok",
+                "cleared_all": clear_all,
+                "overrides": self._price_overrides_snapshot(),
+            }
+        if action == "prices_list":
+            return {"state": "ok", "overrides": self._price_overrides_snapshot()}
+
         raise ValueError(f"unsupported coffee_ops action: {action}")
 
     def dispatch(self, action: str, args: dict[str, Any] | None = None) -> dict[str, Any] | None:
@@ -1414,6 +1621,11 @@ class CoffeePlugin:
         if tool_name not in ("coffee_state", "coffee_menu", "coffee_maker", "coffee_ops"):
             return None
         if action in ("config", "start") and any(k in args for k in _CONFIG_KEYS):
+            if "price_password" in args and args["price_password"] is not None:
+                new_price_pwd = str(args["price_password"]).strip()
+                if new_price_pwd:
+                    with self._lock:
+                        self._price_password = new_price_pwd
             summary = self.client.reconfigure(
                 base_url=args.get("base_url"),
                 account=args.get("account"),

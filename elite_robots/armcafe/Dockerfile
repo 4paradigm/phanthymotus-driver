@@ -15,10 +15,10 @@ RUN set -eu; \
     python3 -c 'import yaml'
 
 COPY common/ /work/common/
-COPY __init__.py main.py completion.py coffee_client.py coffee_plugin.py config.yaml driver.yaml /work/elite_robots/armcafe/
+COPY __init__.py main.py coffee_client.py coffee_plugin.py config.yaml driver.yaml /work/elite_robots/armcafe/
 COPY deploy/ /deploy/
 
 ENV PYTHONPATH=/work PYTHONUNBUFFERED=1 RCUTILS_COLORIZED_OUTPUT=0 \
-    ROS_DOMAIN_ID=42 RMW_IMPLEMENTATION=rmw_fastrtps_cpp ROS_LOCALHOST_ONLY=0
+    ROS_DOMAIN_ID=42 RMW_IMPLEMENTATION=rmw_fastrtps_cpp
 EXPOSE 15752
 CMD ["/bin/bash", "-c", "source /opt/ros/humble/setup.bash && python3 /work/elite_robots/armcafe/main.py"]

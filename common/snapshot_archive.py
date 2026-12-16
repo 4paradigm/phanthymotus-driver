@@ -259,21 +259,42 @@ def _publish(path, data):
 # -- ACP terminal event ---------------------------------------------------------
 
 def acp_notify(action_id, status, result, tool, *, retries=0, verify_ack=False,
-               hostname_whitelist=("localhost", "127.0.0.1")):
+               hostname_whitelist=("localhost", "127.0.0.1"),
+               ca_cert=None, require_ca_cert=False):
     """POST one terminal event to Agent Core's ``/api/acp/complete``.
 
     Never raises: a lost callback is logged and reported as False. TLS checks are
     skipped only for https URLs whose host is exactly in *hostname_whitelist*
-    (the local self-signed Core), never by substring.
+    (the local self-signed Core), never by substring. When *require_ca_cert* is
+    True (or *ca_cert* is supplied), HTTPS calls require a valid CA file (from
+    *ca_cert* or ``AGENT_CORE_CA_CERT``) with ``CERT_REQUIRED`` and
+    ``check_hostname = False`` (Agent Core's self-signed cert has no SAN).
     """
     url = os.environ.get("AGENT_CORE_URL", "https://localhost:15678").rstrip("/")
     payload = json.dumps({"action_id": action_id, "status": status, "result": result,
                           "tool": tool, "ts": time.time()}, default=str).encode()
-    context = ssl.create_default_context()
     parts = urlsplit(url)
-    if parts.scheme == "https" and parts.hostname in set(hostname_whitelist):
-        context.check_hostname = False
-        context.verify_mode = ssl.CERT_NONE
+    if parts.scheme == "https" and (require_ca_cert or ca_cert is not None):
+        cert_path = (ca_cert if ca_cert is not None else os.environ.get("AGENT_CORE_CA_CERT", "")).strip()
+        if not cert_path or not os.path.isfile(cert_path):
+            print(
+                f"[{tool}] ACP callback failed for action {action_id}: "
+                f"AGENT_CORE_CA_CERT missing or not found ({cert_path!r})",
+                flush=True,
+            )
+            return False
+        try:
+            context = ssl.create_default_context(cafile=cert_path)
+            context.check_hostname = False
+            context.verify_mode = ssl.CERT_REQUIRED
+        except Exception as exc:
+            print(f"[{tool}] ACP callback TLS context failed for action {action_id}: {exc}", flush=True)
+            return False
+    else:
+        context = ssl.create_default_context()
+        if parts.scheme == "https" and parts.hostname in set(hostname_whitelist):
+            context.check_hostname = False
+            context.verify_mode = ssl.CERT_NONE
     failure = None
     for attempt in range(retries + 1):
         if attempt:

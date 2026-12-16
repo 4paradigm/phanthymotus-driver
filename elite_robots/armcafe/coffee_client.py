@@ -556,8 +556,35 @@ class CoffeeApiClient:
             {"corpUUID": corp, "equipmentId": eq_id},
             sign=True,
         )
-        result = data.get("result") or {}
-        status_code = int(result.get("status", 200))
+        result = data.get("result")
+        if not isinstance(result, dict) or result.get("status") is None or isinstance(result.get("status"), bool):
+            return {
+                "status": 0,
+                "status_label": "unknown",
+                "busy": False,
+                "idle": False,
+                "online": False,
+                "unknown": True,
+                "message": (
+                    (result.get("message") if isinstance(result, dict) else None)
+                    or data.get("message")
+                    or "missing machine status"
+                ),
+                "raw": result if isinstance(result, dict) else {},
+            }
+        try:
+            status_code = int(result["status"])
+        except (TypeError, ValueError):
+            return {
+                "status": 0,
+                "status_label": "unknown",
+                "busy": False,
+                "idle": False,
+                "online": False,
+                "unknown": True,
+                "message": result.get("message") or data.get("message") or "invalid machine status",
+                "raw": result,
+            }
         return {
             "status": status_code,
             "status_label": BUSY_STATUS_DESCRIPTIONS.get(status_code, f"status_{status_code}"),

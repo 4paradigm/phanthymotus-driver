@@ -16,6 +16,7 @@ coffee:
   order_poll_interval_s: 2.0
   order_timeout_s: 600.0
   max_cups_per_order: 10
+  price_password: "123456"
 
 ros:
   robot_domain_id: 42
