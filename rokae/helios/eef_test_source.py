@@ -183,10 +183,18 @@ class EefTestSource:
 
     def _micro_target(self, packet, status, now):
         actual = packet["values"]
-        if (now - self.last_tick > 0.12 or status.get("command_rejection")
-                or math.dist(actual[:3], self.last_target[:3]) > 0.001
-                or rotation.angle_between(actual[3:], self.origin[3:]) > math.radians(1)):
-            raise ValueError("Micro test timing, admission or tracking fault")
+        tick_gap = now - self.last_tick
+        if tick_gap > 0.12:
+            raise ValueError(f"Micro test tick gap {tick_gap * 1000:.1f} ms exceeded 120 ms")
+        rejection = status.get("command_rejection")
+        if rejection:
+            raise ValueError(f"Micro test target rejected by servo_eef: {rejection}")
+        position_error = math.dist(actual[:3], self.last_target[:3])
+        if position_error > 0.001:
+            raise ValueError(f"Micro test TCP position error {position_error * 1000:.3f} mm exceeded 1 mm")
+        orientation_error = rotation.angle_between(actual[3:], self.origin[3:])
+        if orientation_error > math.radians(1):
+            raise ValueError(f"Micro test TCP orientation error {math.degrees(orientation_error):.3f} deg exceeded 1 deg")
         self.last_tick = now
         if status["state"] == "running" and self.motion_start is None:
             self.motion_start = now

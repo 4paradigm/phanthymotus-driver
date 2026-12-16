@@ -240,8 +240,15 @@ def test_micro_preview_and_one_round_trip(pair, monkeypatch):
     assert result["stop_confirmed"] is True
 
 
-@pytest.mark.parametrize("fault", ["restart", "drift", "timeout", "lag", "rejection"])
-def test_micro_fault_does_not_publish(pair, fault):
+@pytest.mark.parametrize("fault,reason", [
+    ("restart", None),
+    ("drift", None),
+    ("timeout", "exceeded 120 ms"),
+    ("lag", "position error 2.000 mm exceeded 1 mm"),
+    ("orientation", "orientation error 73.740 deg exceeded 1 deg"),
+    ("rejection", "target rejected by servo_eef: Stale observation"),
+])
+def test_micro_fault_does_not_publish(pair, fault, reason):
     source, servo = pair
     source.dispatch("start", {"mode": "micro_z"})
     source.dispatch("run_test", {})
@@ -258,12 +265,22 @@ def test_micro_fault_does_not_publish(pair, fault):
             source.last_tick -= 0.2
         elif fault == "lag":
             servo._report(actual_tcp=(0.252, *POSE[1:]))
-        else:
-            servo._report(command_rejection="rejected")
+        elif fault == "orientation":
+            servo._report(actual_tcp=(*POSE[:3], 0, 0, 0, 1))
+        elif fault == "rejection":
+            servo._report(command_rejection="Stale observation")
+        servo._report(state="paused", reason="TCP command stream expired", stop_confirmed=True)
+        # Keep the running snapshot available to the tick, then confirm stop in the receipt.
+        status = servo.info()
+        status["state"] = "running"
+        servo.info = Mock(side_effect=[status, servo.info()])
     source._tick()
     assert servo._take() is None
-    if fault not in ("restart", "drift"):
-        assert receipt(source)["state"] == "error"
+    if reason:
+        result = receipt(source)
+        assert result["state"] == "error"
+        assert result["stop_confirmed"] is True
+        assert reason in result["reason"]
 
 
 def test_receipt_waits_for_reply_and_halt_and_is_not_duplicated(pair):
