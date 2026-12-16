@@ -22,7 +22,7 @@ TYPE = "actuator"
 TOPIC = "/wr1_controller/commands"
 HEAD_JOINTS = ("neck_yaw_joint", "neck_pitch_joint")
 DESC = (
-    "Q5 头部语义动作：点头(nod)、摇头(shake)、双轴回正(reset)及取消(cancel)；"
+    "Q5 头部语义动作：点头(nod)、摇头(shake)、双轴回正(reset)及停止(stop)；"
     "基于颈部 2DOF 限位做平滑插补与关节反馈到位确认。"
 )
 
@@ -73,7 +73,12 @@ def _validate_pose(pose: dict[str, float], margin_rad: float = 0.0) -> list[str]
 
 def _build_frames(action: str, current: dict[str, float], cycles: int,
                   amplitude_deg: float) -> list[tuple[dict[str, float], bool]]:
-    """Return [(target_pose_rad, verify_feedback), ...] anchored at current pose."""
+    """Return [(target_pose_rad, verify_feedback), ...] anchored at current pose.
+
+    To keep multi-cycle gestures smooth while still proving physical motion,
+    only the first cycle's peak frame(s) and the final return-to-origin frame
+    request settle verification (nod: 2 verified points, shake: 3, reset: 1).
+    """
     yaw0 = float(current["neck_yaw_joint"])
     pitch0 = float(current["neck_pitch_joint"])
     amp_rad = math.radians(amplitude_deg)
@@ -138,14 +143,13 @@ class Plugin:
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["start", "nod", "shake", "reset", "cancel", "stop", "info"],
+                        "enum": ["start", "nod", "shake", "reset", "stop", "info"],
                         "oneOf": [
                             {"const": "start", "title": "检查连接状态"},
                             {"const": "nod", "title": "点头"},
                             {"const": "shake", "title": "摇头"},
                             {"const": "reset", "title": "双轴回正"},
-                            {"const": "cancel", "title": "取消并保持"},
-                            {"const": "stop", "title": "停止"},
+                            {"const": "stop", "title": "停止并保持"},
                             {"const": "info", "title": "查看状态"},
                         ],
                     },
@@ -188,13 +192,12 @@ class Plugin:
                     "shake": {"params": ["cycles", "amplitude_deg", "speed"],
                               "description": "围绕当前朝向平稳左右摇头并返回初始姿态。"},
                     "reset": {"params": ["speed"], "description": "将偏航与俯仰双轴平滑回正至 0 rad。"},
-                    "cancel": {"params": [], "description": "中断当前头势并保持当前位置。"},
                     "stop": {"params": [], "description": "停止当前头势并保持当前位置。"},
                     "info": {"params": [], "description": "查看当前状态、安全条件与限位。"},
                 },
                 "x-completion": {
                     "actions": ["nod", "shake", "reset"],
-                    "timeout": 30,
+                    "timeout": 65,
                 },
                 "x-resource": "head",
             },
@@ -233,18 +236,10 @@ class Plugin:
             return None, _failure("ROS_UNAVAILABLE", "Q5 body command publisher is unavailable", status=status)
         if status["lifecycle_state"] != "active":
             return None, _failure("LIFECYCLE_NOT_ACTIVE", "Q5 motion_manager must be active", status=status)
-        ready, q5_fsm = q5_is_control_ready(self._client)
-        if not ready:
-            return None, _failure("Q5_FSM_NOT_READY", "Q5 /xbot_state must be fresh and READY or ACTIVE",
-                                  status={**status, "q5_fsm": q5_fsm})
-        if not status["joint_state_fresh"]:
-            return None, _failure("JOINT_STATE_UNAVAILABLE", "Refusing gesture without fresh /joint_states",
-                                  status=status)
-        joints = self._client.snapshot().get("joints", {})
-        missing = [j for j in HEAD_JOINTS if j not in joints]
-        if missing:
-            return None, _failure("HEAD_MODEL_MISMATCH", "Neck joints absent from /joint_states", missing=missing)
-        return {j: float(joints[j]) for j in HEAD_JOINTS}, None
+        current, err = self._check_runtime_ready()
+        if err is not None:
+            return None, {**err, "details": {**err.get("details", {}), "status": status}}
+        return current, None
 
     def _hold_pose(self, pose: dict[str, float]) -> bool:
         ok = False
@@ -254,11 +249,11 @@ class Plugin:
                 time.sleep(1.0 / self._rate)
         return ok
 
-    def _hold_current_if_safe(self) -> bool:
+    def _hold_if_safe(self, pose: dict[str, float] | None) -> bool:
         current, err = self._check_runtime_ready()
         if err is not None or current is None:
             return False
-        return self._hold_pose(current)
+        return self._hold_pose(pose if pose is not None else current)
 
     def _wait_settled(self, target: dict[str, float], stop_event: threading.Event) -> dict | None:
         deadline = time.monotonic() + self._settle_timeout
@@ -289,6 +284,7 @@ class Plugin:
         error: dict | None = None
         verified_points = 0
         previous = dict(start_pose)
+        last_cmd: dict[str, float] | None = None
         try:
             for target, verify in frames:
                 if stop_event.is_set():
@@ -313,12 +309,14 @@ class Plugin:
                     if not self._router.publish(cmd):
                         error = _failure("PUBLISH_FAILED", "Failed to publish head gesture command")
                         break
+                    last_cmd = cmd
                     stop_event.wait(dt)
                 if error is not None or stop_event.is_set():
                     break
                 if not self._hold_pose(target):
                     error = _failure("PUBLISH_FAILED", "Failed to hold head gesture target")
                     break
+                last_cmd = dict(target)
                 if verify:
                     settle_err = self._wait_settled(target, stop_event)
                     if settle_err is not None:
@@ -331,8 +329,9 @@ class Plugin:
             error = _failure("UNEXPECTED_ERROR", f"{type(exc).__name__}: {exc}")
         finally:
             if stop_event.is_set():
-                # Only hold current pose on operator cancel if robot is still in a safe controllable state.
-                self._hold_current_if_safe()
+                # Hold the last commanded pose (not lagging feedback) to avoid a small
+                # reverse twitch on cancel, and only when the robot is still controllable.
+                self._hold_if_safe(last_cmd)
             self._router.release(CARD)
 
             if error is not None:
@@ -358,7 +357,8 @@ class Plugin:
 
             _acp_notify(action_id, acp_status, payload, CARD)
 
-    def _stop(self, reason: str) -> dict:
+    def _stop(self, reason: str) -> None:
+        del reason
         with self._lock:
             event = self._stop_event
             thread = self._motion_thread
@@ -366,13 +366,13 @@ class Plugin:
             event.set()
         if thread is not None and thread is not threading.current_thread():
             thread.join(timeout=1.5)
-        return {"ok": True, "state": "stopped", "reason": reason, "was_running": event is not None}
 
     def start(self) -> dict:
         return {"state": "ready" if self._router.status()["ros_publisher_available"] else "unavailable"}
 
     def stop(self) -> dict:
-        return self._stop("driver_shutdown")
+        self._stop("driver_shutdown")
+        return {"state": "idle"}
 
     def _parse_params(self, action: str, args: dict):
         speed_name = args.get("speed", "normal")
@@ -406,8 +406,8 @@ class Plugin:
             with self._lock:
                 status = dict(self._status)
             return {"ok": True, "state": status["state"], "status": status, "safety": self._safety()}
-        if action in ("cancel", "stop"):
-            return self._stop("command")
+        if action == "stop":
+            return self.stop()
         if action not in ("nod", "shake", "reset"):
             return None
 
@@ -438,7 +438,7 @@ class Plugin:
             if self._motion_thread is not None and self._motion_thread.is_alive():
                 return _failure(
                     "MOTION_IN_PROGRESS",
-                    "A head gesture is already active; call cancel before starting another",
+                    "A head gesture is already active; call stop before starting another",
                 )
             if not self._router.acquire(CARD):
                 return _failure(
