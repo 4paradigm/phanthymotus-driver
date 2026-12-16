@@ -26,6 +26,8 @@ ServoL 只向选定臂发送目标（左臂 `part=1`，右臂 `part=2`）。按 
 
 ## 时序记录与部署验收
 
+画布动作 `read_timing` 无需参数，不启动或恢复伺服。`timing` 是当前会话统计，`last_session` 保留最近一次有收包且已结束的会话（含错误）。空会话不覆盖历史；进程重启会清空记录。没有历史时返回 `null`。
+
 `info.timing` 按会话记录解析为对象的接收包（含拒绝包）：`received`、最大间隔 `max_interval_ms`、最近及最大指令和观测年龄（`command_age_ms`、`observation_age_ms` 及 `max_` 前缀）。年龄依赖发送端与驱动时钟同步。`halt_to_feedback_ms`、`last_send_to_feedback_ms` 分别从制动请求和最后一次 SDK 发送返回计至三帧停稳反馈，缺失不可当作 0。还须独立记录现场实际停稳时刻、设备时钟误差和停机距离。
 
 标准部署沿用 30 秒 Compose 宽限期，未注册此卡，无 ServoL 退出路径。联调候选实现以首次关闭请求为起点共享 24 秒等待期限，包含锁等待、工作线程和清理，末尾预留 5 秒给会话关闭。该时间是软件等待预算；任务取消、SDK 阻塞和其他卡片退出仍需实测。`run-pr-image.sh` 调用 Compose，不代表 Core 停止、升级或回滚也采用相同外层超时。
