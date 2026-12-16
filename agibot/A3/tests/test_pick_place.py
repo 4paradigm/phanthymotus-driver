@@ -187,7 +187,8 @@ class PickPlaceTests(unittest.TestCase):
         enabled, _ = build_bundle_plugins({"plugins": {"vision_pick_and_drop": {"enabled": True}}})
         card = enabled["vision_pick_and_drop"]
         self.addCleanup(card.stop)
-        self.assertEqual(card.get_tool()["name"], "vision_pick_and_drop")
+        self.assertEqual(card.PREFIX, "vision_pick_and_drop")
+        self.assertEqual(card.get_tool()["name"], card.PREFIX)
         self.assertFalse(card.dispatch("inspect", {})["hardware_execution_enabled"])
 
     def test_metadata_and_container_packaging(self):

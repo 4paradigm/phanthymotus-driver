@@ -23,6 +23,8 @@ class ReplayBackend:
 
 
 class PickPlacePlugin:
+    PREFIX = "vision_pick_and_drop"
+
     def __init__(self, config=None, *, nodes=None, clock=time.time, backend=None):
         self.nodes = nodes  # Reuse bundle context; offline actions never invoke publishers.
         self.config = dict(config or {})
@@ -75,7 +77,7 @@ class PickPlacePlugin:
         schema["allOf"] = [{"if": {"properties": {"action": {"const": action}},
                                     "required": ["action"]}, "then": {"required": fields}}
                            for action, (fields, _) in actions.items() if fields]
-        return tool("vision_pick_and_drop", "actuator",
+        return tool(self.PREFIX, "actuator",
                     "A3 OFFLINE PREDEVELOPMENT: replay preview/simulation only; hardware execute blocked",
                     schema)
 
