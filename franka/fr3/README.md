@@ -9,8 +9,32 @@ external RealSense cameras over USB. It registers with Agent Core as
 | `joint_states` | Sensor | Actual seven-axis positions for monitoring and 3D visualization |
 | `model` | Resource | FR3 URDF used by the skeleton renderer |
 | `joint_control` | Actuator | Absolute joint targets, single-axis jog, and controlled stop |
+| `servo` | Actuator | Continuous `motus.control/1` joint streaming (7-axis arm + Franka Hand) with matching `state/joint` feedback |
 | `gripper` | Actuator | Franka Hand opening, grasp, calibration, and stop |
 | `ext_camera` | Sensor | RGB, depth, or left near-infrared from a selected RealSense |
+
+## Continuous Servo (`motus.control/1`)
+
+The `servo` card consumes a `control/joint` DDS stream (`motus.control/1`,
+`mode=joint_position`, 8-DOF: 7 arm joints in radians + 1 normalized Franka Hand
+closure in `[0, 1]`) and publishes matching `state/joint` feedback on
+`/<namespace>/servo/state` from the same descriptor.
+
+- **Operator confirmation & motion gate**: `start` requires `confirm_motion: true`
+  in the card configuration and respects `FRANKA_MOTION_ENABLED` (blocking motion
+  when set to `0`/`false`).
+- **Safety chain & 200 ms watchdog**: Every incoming command passes through
+  `common.control.ControlSink` (freshness, arbitration, step clamping, and hard
+  joint limits) before handoff to the native 1 kHz jerk-limited `libfranka`
+  tracker (`SERVO_START`/`SERVO_TARGET`). Silence beyond `200 ms` smoothly
+  decelerates and holds the arm without overshoot; `pause`/`resume` and interrupt
+  hooks (`on_interrupt_motion`, `on_interrupt_all`) emit explicit transition logs.
+- **Busy Hand**: If a frame requests a different gripper width while the Hand
+  has a move in flight, the card rejects that frame before submitting an arm
+  target. A later fresh frame can submit the new width once the Hand is ready.
+- **Force/torque protection**: `force_torque` in the descriptor is intentionally
+  `null` (unavailable) until external wrench/torque thresholds are wired into
+  `ControlSink` and verified on hardware.
 
 ## PNP Teach
 
