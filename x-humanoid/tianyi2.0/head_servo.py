@@ -239,19 +239,15 @@ class HeadServoPlugin:
                     "on_interrupt_motion": {"action": "pause"},
                     "on_interrupt_all": {"action": "pause"},
                 },
+                # `start`/`stop`/`config` are absent on purpose: agent-core expands
+                # each entry into an LLM-callable function. `start` needs a canvas-
+                # wired `input_topic`, and `config` can flip `dry_run` to false —
+                # only the operator via the canvas gear form should arm physical
+                # head motion.
                 "x-action-params": {
-                    "start": {
-                        "params": ["input_topic", *CONFIG_KEYS],
-                        "description": "应用配置并订阅速度话题，准备接收头部角速度指令",
-                    },
-                    "stop": {"params": [], "description": "停止头部伺服并释放速度订阅"},
                     "pause": {"params": [], "description": "暂停头部伺服并保持当前姿态"},
                     "resume": {"params": [], "description": "恢复头部伺服"},
                     "info": {"params": [], "description": "查看头部伺服状态、限位与计数"},
-                    "config": {
-                        "params": list(CONFIG_KEYS),
-                        "description": "更新头部伺服参数（dry_run、角速度上限与软限位）",
-                    },
                 },
             },
             "topic_in": [{

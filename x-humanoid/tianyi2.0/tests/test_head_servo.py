@@ -101,6 +101,12 @@ def test_descriptor_and_tool_contract():
     assert tool["name"] == "head_servo"
     assert tool["inputSchema"]["x-resource"] == ["head"]
     assert "default" not in tool["inputSchema"]["properties"]["input_topic"]
+    # LLM-callable x-action-params must not expose start/stop/config (which could
+    # remotely flip dry_run=False or detach canvas-wired input_topic).
+    assert set(tool["inputSchema"]["x-action-params"]) == {"pause", "resume", "info"}
+    assert {"start", "stop", "pause", "resume", "info", "config"} == set(
+        tool["inputSchema"]["properties"]["action"]["enum"]
+    )
     assert tool["topic_in"][0]["format"] == "control/head_velocity"
     idle_info = plugin._info()
     assert idle_info["topic_in"] == [{"format": "control/head_velocity"}]
