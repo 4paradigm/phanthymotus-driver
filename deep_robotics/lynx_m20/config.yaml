@@ -5,7 +5,9 @@ model_variant: "standard"
 velocity_command_timeout: 0.5
 ros:
   robot_domain_id: 0
-  core_domain_id: 42
+  # null: the parent process opens no Core participant; domain_bridge.py
+  # publishes domain 42 from a spawned, loopback-profiled process.
+  core_domain_id: null
   robot_interface: "eth0"
 basic_server:
   enabled: true
@@ -34,4 +36,5 @@ topics:
 
 gas_sensor:
   enabled: true
+  # Single relay receiver: authorize only after on-site exclusive confirmation.
   allow_exclusive_registration: false

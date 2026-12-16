@@ -57,7 +57,6 @@ class GasSensorPlugin:
         self.sample = None
         self.received_mono = None
         self.error = None
-        self._fence = None
         self._stop_pending = self._stop_needs_publish = False
 
     def get_tool(self):
@@ -71,10 +70,7 @@ class GasSensorPlugin:
     def prepare_publisher(self):
         from std_msgs.msg import String
         if self.publisher is None:
-            bridged = getattr(self.nodes, "core_bridge", None) is not None
-            self.publisher = self.nodes.core.create_publisher(
-                String, self.topic, 10, **({"drainable": True} if bridged else {}))
-            self._fence = self.publisher.fence if bridged else None
+            self.publisher = self.nodes.core.create_publisher(String, self.topic, 10)
 
     def start(self):
         pass  # Explicit card start only: the relay has a single receiver.
@@ -148,7 +144,7 @@ class GasSensorPlugin:
     def _open(self):
         with self.lock:
             if self._stop_pending:
-                return {"state": "error", "error": "gas stream drain not confirmed; retry stop"}
+                return {"state": "error", "error": "gas stop not confirmed; retry stop"}
             if self.cfg.get("enabled", True) is not True:
                 return {"state": "error", "error": "disabled"}
             if self.worker is not None and self.worker.is_alive():
@@ -204,13 +200,6 @@ class GasSensorPlugin:
                         self.error = "gas stopped state publication failed"
                         return {**self._info(), "error": self.error}
                     self._stop_needs_publish = False
-            if self._stop_pending and self._fence is not None:
-                try:
-                    self._fence()
-                except (OSError, RuntimeError, TimeoutError):
-                    with self.lock:
-                        self.error = "gas stream drain not confirmed; retry stop"
-                        return {**self._info(), "error": self.error}
             with self.lock:
                 self._stop_pending = False
                 self.error = None

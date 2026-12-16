@@ -128,7 +128,7 @@ class DeploymentTests(unittest.TestCase):
 
     def test_registration_defaults_and_model_variant(self):
         import importlib.util, os
-        from unittest.mock import patch
+        from unittest.mock import Mock, patch
         from common.vendor_runtime import DriverBundle, load_config
         spec=importlib.util.spec_from_file_location("gas_test_device",DRIVER/"device.py")
         device=importlib.util.module_from_spec(spec)
@@ -140,13 +140,14 @@ class DeploymentTests(unittest.TestCase):
         def make_nodes(cfg, namespace, ros2):
             pro=cfg.get("model_variant")=="pro"
             streams={"odometry":{"robot_topic":"/ODOM","topic":"/test/odom","format":"data/odometry"}} if pro else {}
-            return types.SimpleNamespace(is_pro=pro,streams=streams,rtsp_streams={},motion_event_topic="/test/events", core_bridge=None)
+            return types.SimpleNamespace(is_pro=pro,streams=streams,rtsp_streams={},motion_event_topic="/test/events", core=Mock(), robot=Mock(), close=Mock(), state_output=[])
         for mode, expected_gas, extra in [("pro",True,None),("pro",True,config["gas_sensor"]),("standard",True,{}),("pro",False,{"enabled":False})]:
             cfg={**config}
             if extra is not None: cfg["gas_sensor"]=extra
             else: cfg.pop("gas_sensor",None)
-            with patch.dict(os.environ,{"M20_MODEL_VARIANT":mode}),patch.object(device,"M20Nodes",side_effect=make_nodes):
-                bundle=DriverBundle(device.build_plugins({**cfg,"battery":{"enabled":False}},"test",None))
+            with patch.dict(os.environ,{"M20_MODEL_VARIANT":mode}),patch.object(device,"M20Nodes",side_effect=make_nodes), patch(
+                        "gas_sensor.GasSensorPlugin.prepare_publisher"):
+                bundle=DriverBundle(device.build_plugins({**cfg,"battery":{"enabled":False}},"test",Mock()))
             names={t["name"] for t in bundle.get_all_tools()}
             self.assertEqual(expected_gas,"gas_sensor" in names)
             self.assertEqual(mode=="pro","navigation" in names)
@@ -170,9 +171,9 @@ class RecoveryTests(unittest.TestCase):
             self.assertEqual("error", card.dispatch("start", {})["state"])
             sock.assert_not_called()
         self.assertEqual("idle", card.dispatch("stop", {})["state"])
-        core.create_publisher.return_value.fence.assert_called_once()
 
-    def test_bridge_stop_confirms_drain_and_can_retry_without_reopening_relay(self):
+
+    def test_stop_status_publish_can_retry_without_reopening_relay(self):
         from unittest.mock import Mock, patch
         core, relay = Mock(), Mock()
         relay.recv.side_effect = [packet(), OSError("disconnected")]
@@ -184,16 +185,16 @@ class RecoveryTests(unittest.TestCase):
         with patch("gas_sensor.socket.socket", return_value=relay) as socket_factory:
             card.dispatch("start", {})
             card.worker.join(1)
-            core.create_publisher.return_value.fence.side_effect = [TimeoutError("pending"), None]
+            core.create_publisher.return_value.publish.side_effect = [RuntimeError("publish failed"), None]
             self.assertEqual("error", card.dispatch("stop", {})["state"])
             published = core.create_publisher.return_value.publish.call_count
             self.assertEqual("error", card.dispatch("start", {})["state"])
             self.assertFalse(card.dispatch("query", {})["fresh"])
             self.assertEqual("idle", card.dispatch("stop", {})["state"])
-            self.assertEqual(published, core.create_publisher.return_value.publish.call_count)
+            self.assertEqual(published + 1, core.create_publisher.return_value.publish.call_count)
             socket_factory.assert_called_once()
-        self.assertIs(core.create_publisher.call_args.kwargs["drainable"], True)
         core.destroy_node.assert_not_called()
+
 
     def test_loopback_relay_timeout_resume_stop_and_restart(self):
         from unittest.mock import Mock, patch
@@ -257,6 +258,7 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual("idle", card.dispatch("stop", {})["state"])
         nodes.core.create_publisher.assert_called_once()
         nodes.core.destroy_node.assert_not_called()
+
 
     def test_disabled_card_cannot_acquire_relay_and_actions_are_discoverable(self):
         from unittest.mock import patch

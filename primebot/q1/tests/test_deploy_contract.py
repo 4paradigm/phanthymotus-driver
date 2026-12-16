@@ -14,6 +14,19 @@ class DeployContract(unittest.TestCase):
                        ):
             self.assertIn(needle, text)
 
+    def test_camera_relay_is_packaged_and_uses_only_the_selected_device(self):
+        import yaml
+        dockerfile = (HERE / "Dockerfile").read_text()
+        self.assertIn("deploy/camera-relay.yml /deploy/", dockerfile)
+        for module in ("camera_isp.py", "camera_rgb.py", "camera_relay.py"):
+            self.assertIn(module, dockerfile)
+        for fragment in ("service.yml", "camera-relay.yml"):
+            doc = yaml.safe_load((HERE / "deploy" / fragment).read_text())
+            service, = doc.get("services", doc).values()
+            self.assertFalse(service["privileged"])
+            device, = service["devices"]
+            self.assertTrue(device.endswith(":/dev/q1-camera:rw"))
+
     def test_dashboard_fragment(self):
         self.check((HERE / 'deploy' / 'service.yml').read_text())
 
