@@ -109,6 +109,8 @@ are null. `pwm_raw` is the read-only 0–255 value from the single verified
 
 ## Thermometry stream
 
+The default static card catalogue omits this disabled optional sensor;
+approved configuration registers it through the live MCP tool list.
 Output 0, `/<namespace>/lynx_m20/thermometry/matrix`, retains the complete
 existing matrix schema, dimensions, encoding and Base64 data for existing
 Canvas connections. Output 1, `/<namespace>/lynx_m20/thermometry`, is a compact
