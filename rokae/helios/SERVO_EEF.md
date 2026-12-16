@@ -2,6 +2,8 @@
 
 ## 联调分支：画布测试
 
+选择数据源动作 `read_timing`，无需切模式或勾选确认。`pending_action_id` 非空时当前动作仍未结算；`last_action` 仅表示最近已结算的实动，须与 ACP 的 `action_id` 核对。`last_action.timing` 来自同一接收会话；会话变更或停止超时无法关联时不附带统计。切换预览不清除记录，进程重启后不保留。
+
 画布中 `eef_test_source.stop_sending`（停止发送）取消当前测试和预览，仅停止后续发包。接收端使用 `servo_eef.pause`，画布关闭卡片时会请求退订。
 
 仅在联调分支，Bot 不指定目标时默认构建最后一阶段 `servo-validation`，镜像包含两张卡，并在构建时核对目录、接口及默认状态。该分支仅供隔离验收，勿合并或发布。显式构建 `production` 和正式分支均不含两张卡。联调镜像默认禁用 ServoL，只有经授权的隔离验收部署可显式设置 `HELIOS_SERVO_EEF_ENABLED=1`。在数据源的 `receiver.timing` 或接收端 `info.timing` 查看本会话指标。
@@ -49,6 +51,8 @@ ServoL 只向选定臂发送目标（左臂 `part=1`，右臂 `part=2`）。按 
 进入 ServoL 后，若 250 ms 内未收到首条有效目标，或已接收的指令或观测到期，驱动立即进入停止流程。`info.watchdog_reason` 记录超时原因，`stop_confirmed` 单独记录停止确认结果。
 
 ## 时序记录与部署验收
+
+画布动作 `read_timing` 无需参数，不启动或恢复伺服。`timing` 是当前会话统计，`last_session` 保留最近一次有收包且已结束的会话（含错误）。空会话不覆盖历史；进程重启会清空记录。没有历史时返回 `null`。
 
 `info.timing` 按会话记录解析为对象的接收包（含拒绝包）：`received`、最大间隔 `max_interval_ms`、最近及最大指令和观测年龄（`command_age_ms`、`observation_age_ms` 及 `max_` 前缀）。年龄依赖发送端与驱动时钟同步。`halt_to_feedback_ms`、`last_send_to_feedback_ms` 分别从制动请求和最后一次 SDK 发送返回计至三帧停稳反馈，缺失不可当作 0。还须独立记录现场实际停稳时刻、设备时钟误差和停机距离。
 

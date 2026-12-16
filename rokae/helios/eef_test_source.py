@@ -1,6 +1,7 @@
 """Canvas-only integration fixture for the local Helios ServoL card."""
 
 import asyncio
+from copy import deepcopy
 import json
 import math
 import os
@@ -38,6 +39,7 @@ class EefTestSource:
         self.completion = completion
         self.receipts = ThreadPoolExecutor(max_workers=1, thread_name_prefix="eef-test-acp")
         self.admission = None
+        self.last_action = None
         self.closing = False
         self.result = {"state": "idle", "sent": 0}
 
@@ -49,6 +51,7 @@ class EefTestSource:
             "stop": ([], "Stop publishing immediately"),
             "stop_sending": ([], "停止发送：取消测试和预览，仅停止源卡发包，不确认机械臂停稳"),
             "info": ([], "Inspect the last packet and receiver status"),
+            "read_timing": ([], "查看验收数据：只读最近一次实动的编号、终态和时序，不发送指令"),
             "run_test": ([], "预览或发送时间戳拒绝测试；不执行保持和微动"),
             "execute_hold": (["confirm"], "进入 ServoL 并保持实测位姿 2 秒"),
             "execute_micro_z": (["confirm"], f"执行一次 world +Z {lift_mm:g} mm 往返"),
@@ -127,6 +130,7 @@ class EefTestSource:
                 self.servo.lifecycle.release()
             if session.is_alive() or not same_session:
                 raise RuntimeError("Servo session changed or stop timed out")
+            result["timing"] = dict(status["timing"])
             result["stop_confirmed"] = status.get("stop_confirmed")
             terminal_states = ("paused", "idle") if outcome == "idle" else ("paused",)
             if result["stop_confirmed"] is not True or status["state"] not in terminal_states:
@@ -151,6 +155,7 @@ class EefTestSource:
         finally:
             with self.lock:
                 self.result = result
+                self.last_action = {k: v for k, v in result.items() if k != "last_packet"}
                 self.admission = None
 
     def _packet(self, status, now_ms):
@@ -279,6 +284,9 @@ class EefTestSource:
 
     def dispatch(self, action, args):
         with self.lock:
+            if action == "read_timing":
+                return {"pending_action_id": str(self.admission) if self.admission is not None else None,
+                        "last_action": deepcopy(self.last_action)}
             if action in ("config", "start"):
                 mode = args.get("mode", self.mode)
                 if mode not in self.MODES:

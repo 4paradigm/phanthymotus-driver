@@ -416,6 +416,7 @@ class HeliosServoEef:
         self.shutdown_deadline = math.inf
         self.last_rx = None
         self.timing = {}
+        self.last_session = None
         self.disconnect_requested = False
         self.pending = None
         self.result = {"state": "idle"}
@@ -428,6 +429,7 @@ class HeliosServoEef:
             "start": ([], "Connect to the upstream TCP stream"),
             "stop": ([], "Stop following and disconnect the input"),
             "info": ([], "Read selected arm, actual TCP and stream status"),
+            "read_timing": ([], "查看验收数据：只读当前统计和最近有收包的已结束会话"),
             "pause": ([], "Request a stop while keeping the input connected. Read info to confirm standstill."),
             "resume": ([], "Accept new TCP commands after a pause"),
         }, {"side": {"type": "string", "enum": list(PARTS)},
@@ -581,6 +583,11 @@ class HeliosServoEef:
         return result
 
     def dispatch(self, action, args):
+        if action == "read_timing":
+            with self.lock:
+                return {"state": self.result["state"], "side": self.side,
+                        "stop_confirmed": self.result.get("stop_confirmed"),
+                        "timing": dict(self.timing), "last_session": deepcopy(self.last_session)}
         if action in ("info", self.PREFIX):
             return self.info()
         with self.lifecycle:
@@ -680,6 +687,10 @@ class HeliosServoEef:
                 if outcome["state"] == "paused":
                     outcome["state"] = "idle"
             self.result.update(outcome)
+            if self.timing.get("received"):
+                self.last_session = {**outcome, "side": self.side, "ended_ms": int(time.time() * 1000),
+                                     "stop_confirmed": self.result.get("stop_confirmed"),
+                                     "timing": dict(self.timing)}
 
     async def _cleanup_step(self, operation, deadline, reserve=0):
         # A driver shutdown may start partway through a canvas stop. Recheck

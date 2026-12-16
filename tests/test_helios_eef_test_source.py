@@ -202,6 +202,16 @@ def test_hold_waits_for_mode_transition_before_timing_the_hold(pair, monkeypatch
     source._tick()
     result = receipt(source)
     assert (result["action_id"], result["state"], result["stop_confirmed"]) == (action_id, "completed", True)
+    assert "read_timing" in source.get_tool()["inputSchema"]["x-action-params"]
+    source.dispatch("config", {"mode": "preview"})
+    source.dispatch("run_test", {})
+    servo.timing.clear()
+    history = source.dispatch("read_timing", {})
+    assert history["pending_action_id"] is None
+    assert history["last_action"]["action_id"] == action_id
+    assert history["last_action"]["timing"]["received"] == 3
+    assert history["last_action"]["stop_confirmed"] is True
+    assert servo._take() is None
 
 
 @pytest.mark.parametrize("event", ["expired", "restart", "cancel", "stale_feedback"])

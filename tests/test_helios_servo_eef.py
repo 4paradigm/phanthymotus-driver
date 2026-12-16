@@ -471,10 +471,28 @@ def test_published_feedback_matches_advertised_fields(monkeypatch, side):
     card.publisher.publish.assert_called_once()
 
 
-def test_only_pause_and_resume_are_model_actions():
+def test_canvas_timing_survives_empty_session_without_starting_motion():
+    card = HeliosServoEef({"state_url": "ws://localhost:8888/ws"}, "helios", Mock(), threading.Lock())
+    card._run = AsyncMock(return_value="paused")
+    card._receive(SimpleNamespace(data=json.dumps(_command(1))))
+    card._report(stop_confirmed=True)
+    card._work()
+    card._launch()
+    card.thread.join(timeout=1)
+    assert not card.thread.is_alive()
+    result = card.dispatch("read_timing", {})
+    assert result["timing"] == {} and result["stop_confirmed"] is None
+    assert result["last_session"]["timing"]["received"] == 1
+    assert result["last_session"]["stop_confirmed"] is True
+    result["last_session"]["timing"].clear()
+    assert card.dispatch("read_timing", {})["last_session"]["timing"]["received"] == 1
+    assert card._run.await_count == 2
+
+
+def test_canvas_actions_include_read_only_timing():
     card = HeliosServoEef({"state_url": "ws://localhost:8888/ws"}, "helios", Mock(), threading.Lock())
     schema = card.get_tool()["inputSchema"]
-    assert set(schema["x-action-params"]) == {"pause", "resume"}
+    assert set(schema["x-action-params"]) == {"pause", "resume", "read_timing"}
     assert {hook["action"] for hook in schema["x-hooks"].values()} == {"pause"}
 
 
