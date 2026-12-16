@@ -13,12 +13,12 @@ import numpy as np
 import pytest
 import yaml
 
-from agilex.piper.dual.world import WorldCard, geo
-from agilex.piper.dual.world.session import Session, observe
-from agilex.piper.dual.world.streams import stationary
+from agilex.piper_dual.world import WorldCard, geo
+from agilex.piper_dual.world.session import Session, observe
+from agilex.piper_dual.world.streams import stationary
 from common.vendor_runtime import DriverBundle
 
-ROOT = Path(__file__).resolve().parents[1] / "agilex/piper"
+ROOT = Path(__file__).resolve().parents[1] / "agilex/piper_dual"
 K = np.array([[530.0, 0, 320], [0, 530.0, 240], [0, 0, 1]])
 WIDTH = 112.0
 LEFT = geo.from_pose([-310, 0, 0, 0, 0, 45])
@@ -29,9 +29,30 @@ FRONT = geo.from_pose([0, 170, 610, 180, 0, 0])
 
 
 def config(tmp_path):
-    cfg = yaml.safe_load((ROOT / "dual/config.yaml").read_text())
+    cfg = yaml.safe_load((ROOT / "config.yaml").read_text())
     cfg["data_dir"] = str(tmp_path)
     return cfg
+
+
+@pytest.mark.parametrize("filename", ["dual_world.json", "dual_cameras.json"])
+@pytest.mark.parametrize("body", ['{"sources":', "{}", "null", "[]"])
+def test_invalid_calibration_keeps_monitor_available(tmp_path, filename, body):
+    path = tmp_path / filename
+    path.write_text(body)
+    card = WorldCard(config(tmp_path), "bench", None, {})
+    info = card.dispatch("info", {})
+    assert not info["calibrated"] and not info["saved_cameras"]
+    assert filename in card.frame()[1]["提示"]
+    assert path.read_text() == body
+
+
+def test_broken_camera_cache_keeps_applied_world(bench):
+    card, _, _, _ = bench
+    card.lens_path.write_text(json.dumps({"sources": card.streams.topics, "cameras": {"left": {}}}))
+    restored = WorldCard(config(card.path.parent), "bench", None, {})
+    assert restored.profile == card.profile
+    assert restored.lenses == card.profile
+    assert "dual_cameras.json" in restored.notice
 
 
 def project(matrix):
@@ -134,7 +155,7 @@ def test_automatic_lens_and_arm_sampling():
 
 
 def test_public_contract_and_phone_qr(tmp_path):
-    card = WorldCard(config(tmp_path), "bench", None)
+    card = WorldCard(config(tmp_path), "bench", None, {})
     bundle = DriverBundle([card])
     spec, resource, pattern, transform = bundle.get_all_tools()
     assert resource["name"] == "model"
@@ -167,7 +188,7 @@ def test_public_contract_and_phone_qr(tmp_path):
 
 
 def test_calibration_board_stream_and_return_to_skeleton(tmp_path):
-    card = WorldCard(config(tmp_path), "bench", None)
+    card = WorldCard(config(tmp_path), "bench", None, {})
     bundle = DriverBundle([card])
     with pytest.raises(ValueError, match="Start"):
         card.dispatch("calibration_board", {})
@@ -192,7 +213,7 @@ def test_calibration_board_stream_and_return_to_skeleton(tmp_path):
 
 
 def test_shared_urdf_and_numeric_monitor(tmp_path):
-    card = WorldCard(config(tmp_path), "bench", None)
+    card = WorldCard(config(tmp_path), "bench", None, {})
     bundle = DriverBundle([card])
     assert not bundle.dispatch("model", {})["calibrated"]
     session = draft()
@@ -217,7 +238,7 @@ def test_shared_urdf_and_numeric_monitor(tmp_path):
                 }
             ),
         )
-    with patch("agilex.piper.dual.world.time.time", return_value=12.1):
+    with patch("agilex.piper_dual.world.time.time", return_value=12.1):
         skeleton, values = card.frame()
         assert len(skeleton["joints"]) == 12
         assert {j["name"] for j in skeleton["joints"]} == {
@@ -225,7 +246,7 @@ def test_shared_urdf_and_numeric_monitor(tmp_path):
         }
         assert values["左 X (mm)"] != values["右 X (mm)"]
         assert values["左 J1 (°)"] == 5.73
-    with patch("agilex.piper.dual.world.time.time", return_value=12.6):
+    with patch("agilex.piper_dual.world.time.time", return_value=12.6):
         card.streams.receive(
             "right",
             json.dumps(
@@ -243,12 +264,12 @@ def test_shared_urdf_and_numeric_monitor(tmp_path):
 
 
 def test_capture_continues_without_a_browser(tmp_path):
-    card = WorldCard(config(tmp_path), "bench", None)
+    card = WorldCard(config(tmp_path), "bench", None, {})
     card.resources = ExitStack()
     card.dispatch("auto_calibrate", {})
     jpg = cv2.imencode(".jpg", board())[1].tobytes()
     for t in [12, 12.4]:
-        with patch("agilex.piper.dual.world.time.time", return_value=t):
+        with patch("agilex.piper_dual.world.time.time", return_value=t):
             card.streams.images["front"] = (t, jpg)
             card.capture()
     assert "全局1/8" in card.frame()[1]["进度"]
@@ -262,7 +283,7 @@ def test_capture_continues_without_a_browser(tmp_path):
 
 def test_commit_reload_transform_and_expiry(tmp_path):
     cfg = config(tmp_path)
-    card = WorldCard(cfg, "bench", None)
+    card = WorldCard(cfg, "bench", None, {})
     card.resources = ExitStack()
     with pytest.raises(ValueError):
         Session(-1)
@@ -271,7 +292,7 @@ def test_commit_reload_transform_and_expiry(tmp_path):
     card.session = draft()
     card.session.solve()
     card.path.write_text(json.dumps(dict(card.session.candidate, sources=card.streams.topics)))
-    restored = WorldCard(cfg, "bench", None)
+    restored = WorldCard(cfg, "bench", None, {})
     assert restored.dispatch("info", {})["calibrated"]
     converted = restored.dispatch(
         "piper_transform_pose", {"source": "world", "target": "left", "pose_mm_deg": [0] * 6}
@@ -286,7 +307,7 @@ def test_commit_reload_transform_and_expiry(tmp_path):
         "joints": [{"name": f"joint{i}", "q": 0.1 * i} for i in range(6, 0, -1)],
     }
     restored.streams.receive("left", json.dumps(msg))
-    with patch("agilex.piper.dual.world.time.time", return_value=12.1):
+    with patch("agilex.piper_dual.world.time.time", return_value=12.1):
         arm = restored.dispatch("info", {})["arms"]["left"]
         np.testing.assert_allclose(
             arm["link6_mm_deg"], geo.pose(LEFT @ geo.chain(np.arange(1, 7) * 0.1)[-1]), atol=1e-5
@@ -297,18 +318,18 @@ def test_commit_reload_transform_and_expiry(tmp_path):
             "piper_transform_pose", {"source": "left_camera", "target": "right", "pose_mm_deg": [0] * 6}
         )
     cfg["sources"]["left"] = "/other"
-    assert not WorldCard(cfg, "bench", None).dispatch("info", {})["calibrated"]
+    assert not WorldCard(cfg, "bench", None, {}).dispatch("info", {})["calibrated"]
 
 
 def test_combined_capture_auto_fits_each_camera_and_shares_the_front(tmp_path):
-    card = WorldCard(config(tmp_path), "bench", None)
+    card = WorldCard(config(tmp_path), "bench", None, {})
     card.resources = ExitStack()
     card.dispatch("auto_calibrate", {})
     rng = np.random.default_rng(91)
     observations = {}
 
     def sample():
-        with patch("agilex.piper.dual.world.observe", return_value=observations):
+        with patch("agilex.piper_dual.world.observe", return_value=observations):
             card.capture()
 
     t = 100
@@ -354,7 +375,7 @@ def test_reuse_mounts_and_independent_holdouts():
 
 def test_camera_progress_survives_restart_and_identifies_missing_tilt(tmp_path):
     cfg = config(tmp_path)
-    card = WorldCard(cfg, "bench", None)
+    card = WorldCard(cfg, "bench", None, {})
     card.resources = ExitStack()
     card.dispatch("auto_calibrate", {})
     pixels = project(np.linalg.inv(FRONT) @ BOARD)
@@ -364,7 +385,7 @@ def test_camera_progress_survives_restart_and_identifies_missing_tilt(tmp_path):
     cameras = draft().cameras
     observations = {v: (10, (640, 480), pixels) for v in geo.VIEWS}
     with (
-        patch("agilex.piper.dual.world.observe", return_value=observations),
+        patch("agilex.piper_dual.world.observe", return_value=observations),
         patch.object(
             geo, "intrinsics", side_effect=[cameras["front"], cameras["left"], ValueError("补角度")]
         ),
@@ -372,25 +393,25 @@ def test_camera_progress_survives_restart_and_identifies_missing_tilt(tmp_path):
         card.capture()
     assert "右8张，补倾角" in card.frame()[1]["进度"]
     assert not card.path.exists()
-    restored = WorldCard(cfg, "bench", None)
+    restored = WorldCard(cfg, "bench", None, {})
     restored.resources = ExitStack()
     restored.dispatch("auto_calibrate", {})
     state = restored.dispatch("info", {})
     assert set(state["saved_cameras"]) == {"front", "left"}
-    with patch("agilex.piper.dual.world.observe", return_value={}) as observed:
+    with patch("agilex.piper_dual.world.observe", return_value={}) as observed:
         restored.capture()
         observed.assert_called_once_with({}, ["right"])
     assert restored.notice == "Check camera streams: right"
     cfg["sources"]["left"] = "/replacement"
-    assert not WorldCard(cfg, "bench", None).dispatch("info", {})["saved_cameras"]
+    assert not WorldCard(cfg, "bench", None, {}).dispatch("info", {})["saved_cameras"]
 
 
 @pytest.fixture
 def bench(tmp_path, monkeypatch):
     """Station with projected camera corners and two independent Arm control tasks."""
-    from agilex.piper.dual.world import automatic as auto
+    from agilex.piper_dual.world import automatic as auto
 
-    card = WorldCard(config(tmp_path), "bench", None)
+    card = WorldCard(config(tmp_path), "bench", None, {})
     card.resources = ExitStack()
     initial = draft()
     initial.solve()
@@ -426,7 +447,7 @@ def bench(tmp_path, monkeypatch):
         "accepted": True,
         "reuse_mounts": True,
         "front_corners_px": front[[0, 8, 53, 45]].tolist(),
-        "arms": {s: {"port": i, "serial": s, "joints_deg": angles[:6]} for i, s in enumerate(geo.ARMS)},
+        "arms": {s: {"serial": s, "joints_deg": angles[:6]} for s in geo.ARMS},
     }
     card.route_path.write_text(json.dumps(station))
     current = {s: angles[0] for s in geo.ARMS}
@@ -449,37 +470,53 @@ def bench(tmp_path, monkeypatch):
             results[s] = (images[s][0], (640, 480), p)
         return results
 
-    def call(port, action, **kw):
-        s = geo.ARMS[port]
-        if action == "set_joints":
-            assert kw["joint_mode"] == "absolute" and kw["speed_percent"] == 1
-            current[s] = kw["joints_deg"]
-            calls.append((s, current[s]))
-            return {"state": "running", "action_id": str(len(calls))}
-        if action == "stop_motion":
-            calls.append((s, "stop"))
-            return {"controller_idle_confirmed": True}
-        assert action == "get_status"
-        return {
-            "task": {"task_id": str(len(calls)), "state": "completed"},
-            "snapshot": {
+    class TestArm:
+        opening = 0
+        moving = False
+
+        def __init__(self, side):
+            self.side = side
+
+        def snapshot(self):
+            return {
                 "connected": True,
                 "fresh": True,
                 "motion_enabled": True,
-                "gripper": {"error_code": 0, "width_mm": 0},
+                "gripper": {"error_code": 0, "width_mm": self.opening},
                 "enabled": [True] * 6,
                 "control_mode": "CAN_CTRL(0x1)",
-                "joints_deg": current[s],
-                "busy": False,
+                "joints_deg": current[self.side],
+                "busy": self.moving,
                 "joint_limits_deg": [[-150, 150]] * 6,
-                "faults": {"arm_status": "NORMAL", "error_code": 0, "motor_faults": []},
-                "capabilities": {"point_to_point": {"device_serial": s}},
-            },
-        }
+                "faults": {
+                    "arm_status": "NORMAL",
+                    "error_code": 0,
+                    "motor_faults": [],
+                    "teach_status": "DISABLED",
+                },
+                "serial": self.side,
+            }
 
+        def verify_idle(self):
+            assert not self.moving
+
+        def interrupt(self):
+            if self.moving:
+                calls.append((self.side, "stop"))
+
+        def move(self, q, watch):
+            self.moving = True
+            try:
+                current[self.side] = q
+                calls.append((self.side, q))
+                card.cancel.wait(0.1)
+                watch()
+            finally:
+                self.moving = False
+
+    card.controllers = {s: TestArm(s) for s in geo.ARMS}
     tick = iter(range(100000))
     monkeypatch.setattr(auto, "time", SimpleNamespace(time=time.time, monotonic=lambda: next(tick) / 20))
-    monkeypatch.setattr(auto, "arm_call", call)
     monkeypatch.setattr(auto, "observe", observe)
     monkeypatch.setattr(card.streams, "snapshot", snapshot)
     monkeypatch.setattr(card.cancel, "wait", lambda timeout: False)
@@ -501,7 +538,7 @@ def test_automatic_round_trip_and_reload(bench, reuse):
     assert card.phase == "Calibration successful", card.notice
     route = angles[:6] if reuse else angles
     assert calls == [(s, row) for s in geo.ARMS for row in route[1:] + route[-2::-1]]
-    restored = WorldCard(config(card.path.parent), "bench", None)
+    restored = WorldCard(config(card.path.parent), "bench", None, {})
     assert restored.profile["base_spacing_mm"] == pytest.approx(620, abs=0.01)
     assert all(len(rows) == 3 for rows in restored.profile["holdout"].values())
     assert card.frame()[1]["状态"] == "Calibration successful"
@@ -542,7 +579,7 @@ def test_cancel_during_waypoint_stops_once_and_preserves_profile(bench, monkeypa
 
 
 def test_holdout_limits_and_failed_result_preserve_profile(bench):
-    from agilex.piper.dual.world.automatic import validate
+    from agilex.piper_dual.world.automatic import validate
 
     card, station, _, _ = bench
     original = card.path.read_bytes()
@@ -576,14 +613,14 @@ def test_holdout_limits_and_failed_result_preserve_profile(bench):
     ],
 )
 def test_failed_preflight_never_submits_a_target(bench, monkeypatch, problem):
-    from agilex.piper.dual.world import automatic
+    from agilex.piper_dual.world import automatic
 
     card, station, calls, _ = bench
-    request = automatic.arm_call
+    arm = card.controllers["left"]
+    read = arm.snapshot
 
-    def status(port, action, **args):
-        answer = request(port, action, **args)
-        state = answer["snapshot"]
+    def status():
+        state = read()
         if problem == "disabled":
             state["motion_enabled"] = False
         if problem == "outside_limits":
@@ -592,9 +629,9 @@ def test_failed_preflight_never_submits_a_target(bench, monkeypatch, problem):
             state["joints_deg"] = [0] * 6
         if problem == "open_gripper":
             state["gripper"]["width_mm"] = 40
-        return answer
+        return state
 
-    monkeypatch.setattr(automatic, "arm_call", status)
+    monkeypatch.setattr(arm, "snapshot", status)
     if problem == "camera_stale":
         monkeypatch.setattr(card.streams, "snapshot", lambda now: ({}, {}))
     if problem == "missing_board":
@@ -607,24 +644,21 @@ def test_failed_preflight_never_submits_a_target(bench, monkeypatch, problem):
     assert not calls
 
 
-def test_failed_feedback_stops_active_waypoint_and_reports_unconfirmed_stop(bench, monkeypatch):
-    from agilex.piper.dual.world import automatic
+def test_unconfirmed_hold_stops_sequence_and_warns_operator(bench, monkeypatch):
+    from agilex.piper_dual.hardware import StopUnconfirmed
 
     card, station, calls, _ = bench
-    request = automatic.arm_call
+    saved = card.path.read_bytes()
 
-    def interrupted(port, action, **kwargs):
-        if action == "stop_motion":
-            calls.append((port, action))
-            return {"operation_stopping": True}
-        if calls and action == "get_status":
-            raise OSError("link lost")
-        return request(port, action, **kwargs)
+    def interrupted(target, watch):
+        calls.append("interrupted")
+        raise StopUnconfirmed("feedback lost")
 
-    monkeypatch.setattr(automatic, "arm_call", interrupted)
-    with pytest.raises(automatic.StopUnconfirmed):
+    monkeypatch.setattr(card.controllers["left"], "move", interrupted)
+    with pytest.raises(StopUnconfirmed):
         card.dispatch_sync("auto_calibrate", {"station": station, "width_mm": 200})
-    assert calls[-1] == (0, "stop_motion") and len(calls) == 2
+    assert calls == ["interrupted"]
+    assert card.path.read_bytes() == saved
     assert card.phase == "Stop unconfirmed"
 
 
@@ -660,12 +694,13 @@ def test_preview_works_without_motion_or_saving(bench, monkeypatch):
 
 @pytest.mark.parametrize("cause", ["stop", "occlusion", "movement", "frozen", "permission"])
 def test_countdown_interrupt_never_moves(bench, monkeypatch, cause):
-    from agilex.piper.dual.world import automatic
+    from agilex.piper_dual.world import automatic
 
     card, station, calls, _ = bench
     old = card.path.read_bytes()
     observe_original = automatic.observe
-    original = automatic.arm_call
+    arm = card.controllers["right"]
+    original = arm.snapshot
 
     def detect(images, views):
         detected = observe_original(images, views)
@@ -681,14 +716,14 @@ def test_countdown_interrupt_never_moves(bench, monkeypatch, cause):
                 card.dispatch("stop_calibration", {})
         return detected
 
-    def call(*args, **kwargs):
-        response = original(*args, **kwargs)
+    def read():
+        response = original()
         if cause == "permission" and card.phase == "Motion countdown":
-            response["snapshot"]["motion_enabled"] = False
+            response["motion_enabled"] = False
         return response
 
     monkeypatch.setattr(automatic, "observe", detect)
-    monkeypatch.setattr(automatic, "arm_call", call)
+    monkeypatch.setattr(arm, "snapshot", read)
     with (
         card.operation(card.name, "auto_calibrate"),
         pytest.raises(RuntimeError, match="cancelled|permission"),
@@ -698,7 +733,7 @@ def test_countdown_interrupt_never_moves(bench, monkeypatch, cause):
 
 
 def test_no_commands_until_board_visible_stable_and_five_seconds_elapsed(bench, monkeypatch):
-    from agilex.piper.dual.world import automatic
+    from agilex.piper_dual.world import automatic
 
     card, station, calls, _ = bench
     real = automatic.observe
@@ -729,14 +764,15 @@ def test_no_commands_until_board_visible_stable_and_five_seconds_elapsed(bench, 
 
 @pytest.fixture
 def search_station(bench, monkeypatch):
-    from agilex.piper.dual.world import automatic
+    from agilex.piper_dual.world import automatic
 
     card, station, calls, angles = bench
-    snap, detect, rpc = card.streams.snapshot, automatic.observe, automatic.arm_call
+    snap, detect = card.streams.snapshot, automatic.observe
     for side, device in station["arms"].items():
         device["find_board_deg"] = [angles[0], [*angles[0][:5], -1]]
         device["joints_deg"][0] = [*angles[0][:5], -2]
         device["empty_gripper_mm"] = 42
+        card.controllers[side].opening = 42
 
     def snapshot(now):
         joints, images = snap(now)
@@ -755,15 +791,8 @@ def search_station(bench, monkeypatch):
                 out[s] = (*out[s][:2], None)
         return out
 
-    def request(port, action, **kwargs):
-        result = rpc(port, action, **kwargs)
-        if action == "get_status":
-            result["snapshot"]["gripper"]["width_mm"] = 42
-        return result
-
     monkeypatch.setattr(card.streams, "snapshot", snapshot)
     monkeypatch.setattr(automatic, "observe", partial)
-    monkeypatch.setattr(automatic, "arm_call", request)
     return card, station, calls
 
 
@@ -783,7 +812,7 @@ def test_auto_finds_both_wrists_then_reuses_sampling_start(search_station):
 
 @pytest.mark.parametrize("problem", ["grip", "pose", "jump", "blank", "right_lost", "stop", "front_lost"])
 def test_search_interlocks_keep_original_profile(search_station, monkeypatch, problem):
-    from agilex.piper.dual.world import automatic
+    from agilex.piper_dual.world import automatic
 
     card, station, calls = search_station
     original = card.path.read_bytes()
@@ -820,3 +849,48 @@ def test_search_interlocks_keep_original_profile(search_station, monkeypatch, pr
     else:
         assert calls == []
     assert card.path.read_bytes() == original
+
+
+def test_paired_runtime_round_trip_uses_only_local_sdk_handles(bench, monkeypatch):
+    from agilex.piper_dual import hardware
+    from agilex.piper_dual.main import build_plugins
+    from test_piper_unified import fast_execute
+    from test_piper_intent import IntentDriver
+
+    card, station, calls, angles = bench
+    cfg = config(card.path.parent)
+    monkeypatch.setattr(hardware, "adapter_serial", {"can_a": "left", "can_b": "right"}.get)
+    monkeypatch.setattr(hardware, "execute_target", fast_execute)
+    monkeypatch.setenv("PIPER_MOTION_ENABLED", "1")
+    for side in geo.ARMS:
+        cfg["arms"][side]["data_dir"] = str(card.path.parent / side)
+    plugins = build_plugins(cfg, "bench", None)
+    world = plugins[-1]
+    world.resources = ExitStack()
+    world.streams = card.streams
+    monkeypatch.setattr(world.cancel, "wait", lambda duration: False)
+
+    def connect(side):
+        arm = world.controllers[side]
+        arm.factory = IntentDriver
+        sdk = arm.connected().arm
+        sdk.raw = tuple(1000 * q for q in angles[0])
+        sdk.width = 0
+        record = sdk.JointCtrl
+
+        def follow(*raw):
+            record(*raw)
+            card.controllers[side].move([q / 1000 for q in raw], lambda: None)
+
+        sdk.JointCtrl = follow
+        return sdk
+
+    try:
+        devices = [connect(side) for side in geo.ARMS]
+        with world.operation(world.name, "auto_calibrate"):
+            result = world.dispatch_sync("auto_calibrate", {"station": station, "width_mm": 200})
+        assert result["state"] == "completed"
+        assert [side for side, _ in calls] == ["left"] * 10 + ["right"] * 10
+        assert all(sdk.raw == tuple(1000 * q for q in angles[0]) for sdk in devices)
+    finally:
+        DriverBundle(plugins).stop_all()

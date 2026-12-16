@@ -42,15 +42,6 @@ limit. Reset is a trajectory, not firmware reset, zero calibration or error
 clearing; its target and source appear in Get status. Physical return paths and
 stopping latency require separate supervised acceptance.
 
-## Dual-arm system
-
-Run [PiPER Dual-Arm System](dual/world/README.md) alongside both PiPER instances
-and the fixed camera. It subscribes to two Joints streams and three color
-streams and shows both arms in one 3D view. Automatic calibration requires
-an accepted station route and motion permission on both Arm control services.
-Register paired-arm cards in [dual/__main__.py](dual/__main__.py).
-The two single-arm services keep their own card catalogues and device access.
-
 ## Three-view live video on ALOHA
 
 Set `enabled` to `true` under `three_view` in the PiPER driver configuration

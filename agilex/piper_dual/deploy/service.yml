@@ -1,0 +1,23 @@
+agilex-piper-dual:
+  container_name: embodied-agilex-piper-dual
+  image: __IMAGE__
+  network_mode: host
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  volumes:
+    - /opt/phanthy-motus/data/piper_dual:/opt/phanthy-motus/data/piper_dual
+    - /opt/phanthy-motus/data/piper_a:/opt/phanthy-motus/data/piper_a
+    - /opt/phanthy-motus/data/piper_b:/opt/phanthy-motus/data/piper_b
+    - /opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro
+  environment:
+    ROS_DOMAIN_ID: "42"
+    RMW_IMPLEMENTATION: rmw_fastrtps_cpp
+    FASTRTPS_DEFAULT_PROFILES_FILE: /opt/phanthy-motus/dds-local.xml
+    ROS_LOCALHOST_ONLY: "0"
+    AGENT_CORE_URL: https://localhost:15678
+    PIPER_MOTION_ENABLED: "${PIPER_MOTION_ENABLED:-0}"
+    PIPER_CAMERA_ENABLED: "0"
+  logging:
+    driver: local
+    options: {max-size: 10m, max-file: "3"}
+  restart: unless-stopped

@@ -1,0 +1,7 @@
+services:
+  agilex-piper-dual:
+    devices:
+      - "${PIPER_LEFT_CAMERA:?Select the left color device}:/dev/piper-camera-1:rw"
+      - "${PIPER_RIGHT_CAMERA:?Select the right color device}:/dev/piper-camera-2:rw"
+    environment:
+      PIPER_CAMERA_ENABLED: "1"

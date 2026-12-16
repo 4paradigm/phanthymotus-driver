@@ -6,32 +6,40 @@ select **Auto Calibrate** and click **执行** once. Open **查看数据流** fo
 the front camera and setup instructions. Follow the status in the monitor
 even if the image panel is closed.
 
-## Run alongside the two arms and fixed camera
+## Install PiPER Dual-Arm System
 
-Check [dual/config.yaml](../config.yaml) against the workstation. Bind the left wrist
-and left Joints by physical side as viewed by the operator, likewise the
-right pair. The fixed camera must see the board throughout calibration.
-The three streams must share the host clock with the joint publishers.
+The `agilex/piper_dual` driver registers on loopback port 15752. The process
+owns two CAN receivers, one per arm. Its four sensor cards share those
+runtimes with a single interruptible actuator. The two wrist cameras and
+joint publishers are local. A fixed front RGB camera provides the shared
+reference stream. All five streams use the same host clock and DDS domain.
 
-Use the PiPER image and the site's existing DDS profile. From the Driver
-repository root, with `PIPER_DUAL_IMAGE` set to the full PiPER image reference, run
+Use [config.yaml](config.yaml) to assign the physical sides as viewed by the
+operator. The defaults are `can_a` and `can_b`. If needed, mount a replacement
+and set `CONFIG_PATH` to its absolute in-container path. Each local topic
+must agree with the corresponding arm namespace. Select the fixed camera's
+color topic in `sources.front`.
 
-```sh
-docker compose -p piper-dual-system -f agilex/piper/deploy/dual-system.compose.yml up -d
-```
+Deploy [the service](deploy/service.yml) with the fleet loopback DDS profile.
+The default service starts with motion and wrist capture off. To use wrist
+video, set `PIPER_LEFT_CAMERA` and `PIPER_RIGHT_CAMERA` to two distinct host
+V4L2 color devices and apply [the camera overlay](deploy/wrists.compose.yml)
+to the generated Compose project. Set `PIPER_MOTION_ENABLED=1` only at a
+commissioned workstation under operator supervision.
 
-The module `python3 -m agilex.piper.dual` registers **PiPER Dual-Arm System** as
-`agilex-piper-dual-system-driver` on localhost port 15752. It needs no camera or CAN device mounts. For a different topic
-layout, mount the edited configuration at
-`/work/agilex/piper/dual/config.yaml` or set `CONFIG_PATH` to the absolute
-in-container path of a mounted replacement. The normal single-arm entry point
-stays unchanged. Remove just this service with the same Compose command
-ending in `down`. The saved calibration stays in the host data directory.
+For a handover, stop other motion clients and confirm standstill before stopping
+both standalone arm services. Preserve each arm's data directory and CAN
+ownership lock. Start the paired driver, verify both physical sides, joint
+models and all three color views. To roll back, confirm standstill, stop
+the paired driver, then restart the original services and restore the canvas.
+Keep the fixed camera running and retain the calibration directory.
 
 ## Canvas and monitor
 
-Add **Dual-Arm Joints** from **PiPER Dual-Arm System**. Keep the two Joints
-and three color camera publishers running. **查看数据流** opens the model.
+Use **Left Joints**, **Right Joints**, the two wrist cameras and **Dual-Arm
+Joints** from **PiPER Dual-Arm System**. Keep the fixed camera card running.
+**查看数据流** opens the corresponding model. Core supplies the selected joint
+topic to the shared model resource.
 Use **监控 → world/poses → 最新** for live progress and the final result.
 
 - **Auto Calibrate** uses a 200 mm checkerboard by default (A4 template
@@ -109,7 +117,7 @@ acceptance. It is a JSON object with these fields.
 | `accepted` | Boolean true after physical acceptance of this station and route |
 | `sources` | The three camera and two Joints topic bindings from the active config |
 | `front_corners_px` | Four [x, y] pairs from the reference front view, in canonical inner-corner order 0, 8, 53, 45 |
-| `arms.left`, `arms.right` | Objects containing the loopback MCP `port`, USB-CAN adapter `serial` and ordered `joints_deg` arrays of six angles each. The first row is the start pose. |
+| `arms.left`, `arms.right` | Objects containing the USB-CAN adapter `serial` and ordered `joints_deg` arrays of six angles each. The first row is the start pose. |
 | `arms.<side>.find_board_deg` | Optional approach in joint degrees. Include the search start and intermediate six-angle rows. The first sampling pose is appended automatically. Verify steps of at most 1.25 degrees per joint, including the last step. |
 | `arms.<side>.empty_gripper_mm` | Optional measured opening of the empty gripper during route acceptance. Feedback must remain within 0.5 mm of this value. Without it the closed range of 0–2 mm applies. |
 | `reuse_mounts` | Boolean true only for unchanged wrist mounts and an applied matching camera calibration |
@@ -132,14 +140,14 @@ For longer routes only the last three are held out. The board may shift
 between runs within 20 pixels of each reference corner. During a run the
 mean front-corner displacement must stay within 3 pixels.
 
-Both independent Arm control services must be in CAN control, enabled,
+Both arms must be in CAN control, enabled,
 idle at the accepted start within 1 degree and already permitted to move.
 Verify the empty gripper openings before starting. The sequence uses
-absolute Set joints at 1% SDK speed with no motion retries. It never
-changes deployment permissions, switches out of teaching, commands a
-gripper or opens a CAN device. Missing feedback, mode loss, controller
-faults or an unexpected active task abort the run. The service relies on
-the single-arm controller for stopping and does not plan around obstacles.
+the PiPER SDK joint executor at 1% speed on the existing local connections.
+No motion retries, permission changes, teaching takeover or gripper commands
+are performed. Missing feedback, mode loss, controller
+faults or an unexpected active task abort the run. The stop action and Core interrupt hooks cancel the active SDK operation.
+The controller attempts a measured hold. The card does not plan around obstacles.
 
 After changing optics, resolution, cropping or camera identity, archive
 the two calibration files and the route and repeat setup. After remounting
@@ -169,6 +177,6 @@ absolute physical accuracy. Recalibrate after changing mounts, camera modes,
 arm assignments or the installed kinematic model. If glare or the distance
 to the front camera prevents detection, use a flat 200 mm print or a display large enough to show the full pattern.
 
-Run `python -m pytest -q tests/test_piper_world.py` with the PiPER image's
+Run `python -m pytest -q tests/test_piper_dual.py tests/test_piper_world.py` with the PiPER image's
 NumPy and OpenCV versions to check frame directions, sampling, persistence,
 holdout errors and monitor output without hardware.

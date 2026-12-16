@@ -10,6 +10,7 @@
 
 | 驱动 | 硬件 | 端口 | 说明 |
 |------|------|------|------|
+| [`agilex/piper_dual`](agilex/piper_dual/README.md) | PiPER Dual-Arm System | 15752 | 双臂关节、两路腕相机、单臂反馈与共同世界坐标标定 |
 | [`dobot/cra`](dobot/cra/README.md) | 越疆 Dobot CRA V4 | 15746 | 官方 SDK；30 Hz 六轴骨架、关节角度与绝对关节运动 |
 | `unitree/g1` | Unitree G1 人形机器人 | 15701 | 运动控制、机械臂、麦克风、扬声器、LED、状态监控 |
 | [`primebot/q1`](primebot/q1/README.md) | 启元 Q1 探索版 | 15748 | 电池遥测、原厂姿态、机身麦克风、行走状态、原生基座里程计、移动控制和头部相机拍照录像 |

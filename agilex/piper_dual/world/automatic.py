@@ -1,7 +1,5 @@
-"""Sequential calibration over the existing two loopback Arm control services."""
+"""Sequential calibration on a pair of locally owned PiPER arms."""
 
-import http.client
-import json
 import math
 import time
 
@@ -23,34 +21,6 @@ START_TOLERANCE = 1.0
 FINDING = {s: f"Finding board: {s} wrist" for s in geo.ARMS}
 
 
-class StopUnconfirmed(RuntimeError):
-    pass
-
-
-def arm_call(port, action, **kwargs):
-    request = {
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "tools/call",
-        "params": {"name": "arm_control", "arguments": dict(action=action, **kwargs)},
-    }
-    client = http.client.HTTPConnection("127.0.0.1", port, timeout=1.5)
-    try:
-        client.request(
-            "POST", "/mcp", json.dumps(request, allow_nan=False), {"Content-Type": "application/json"}
-        )
-        reply = json.load(client.getresponse())
-    finally:
-        client.close()
-    if "error" in reply:
-        raise RuntimeError(reply["error"]["message"])
-    result = reply["result"]
-    text = result["content"][0]["text"]
-    if result.get("isError"):
-        raise RuntimeError(text)
-    return json.loads(text)
-
-
 def validate(candidate):
     for side in geo.ARMS:
         rows = candidate["holdout"][side]
@@ -68,21 +38,19 @@ def near(actual, expected):
 
 
 class Sequence:
-    def __init__(self, station, session, streams, cancel, report, profile):
+    def __init__(self, station, session, streams, cancel, report, profile, controllers):
         if station.get("accepted") is not True or station.get("sources") != streams.topics:
             raise ValueError("Station route needs on-site acceptance for these camera and joint topics.")
         self.session, self.streams = session, streams
         self.profile = profile
+        self.controllers = controllers
         self.cancel, self.report = cancel, report
         self.deadline = time.monotonic() + 1200
         self.arms = station["arms"]
         self.reference = np.array(station["front_corners_px"], dtype=float)
         if self.reference.shape != (4, 2) or not np.isfinite(self.reference).all():
             raise ValueError("Four reference board corners are required.")
-        if (
-            len({a["port"] for a in self.arms.values()}) != 2
-            or len({a["serial"] for a in self.arms.values()}) != 2
-        ):
+        if len({self.arms[s]["serial"] for s in geo.ARMS}) != 2:
             raise ValueError("Expected two different arm controllers.")
         self.paths = {}
         self.approach = {}
@@ -130,13 +98,9 @@ class Sequence:
     def status(self, side, moving=False):
         self.check()
         device = self.arms[side]
-        response = arm_call(device["port"], "get_status")
-        state = response["snapshot"]
-        faults = state["faults"]
-        if (
-            not device["serial"]
-            or state["capabilities"]["point_to_point"]["device_serial"] != device["serial"]
-        ):
+        controller = self.controllers[side]
+        state = controller.snapshot()
+        if not device["serial"] or state["serial"] != device["serial"]:
             raise RuntimeError(f"{side}: controller binding changed")
         if not state["connected"] or not state["fresh"]:
             raise RuntimeError(f"{side}: waiting for fresh joint feedback")
@@ -144,6 +108,9 @@ class Sequence:
             raise RuntimeError(f"{side}: station motion permission is off. Contact the station operator.")
         if not state["control_mode"].startswith("CAN_CTRL") or state["enabled"] != [True] * 6:
             raise RuntimeError(f"{side}: controller is not ready in CAN mode")
+        faults = state["faults"]
+        if not faults["teach_status"].startswith(("DISABLED", "STOP_RECORDING", "TERMINATE_EXECUTION")):
+            raise RuntimeError(f"{side}: teaching or playback is active")
         if not faults["arm_status"].startswith("NORMAL") or faults["error_code"] or faults["motor_faults"]:
             raise RuntimeError(f"{side}: controller fault")
         grip = state["gripper"]
@@ -164,7 +131,8 @@ class Sequence:
             raise RuntimeError(f"{side}: current pose or route exceeds joint limits")
         if not moving and (state["busy"] or not near(positions[-1], self.expected[side])):
             raise RuntimeError(f"{side}: expected an idle arm at the verified waypoint")
-        return response
+        if not moving:
+            controller.verify_idle()
 
     def feedback(self, moving=None):
         self.check()
@@ -315,42 +283,18 @@ class Sequence:
         self.status(side)
         _, images = self.feedback()
         self.check_view(images)
-        port = self.arms[side]["port"]
-        self.check()
-        try:
-            response = arm_call(
-                port, "set_joints", joints_deg=target.tolist(), joint_mode="absolute", speed_percent=1
-            )
-            if response["state"] == "running":
-                task_id = response["action_id"]
-                deadline = time.monotonic() + 65
-                while True:
-                    self.cancel.wait(0.1)
-                    self.check()
-                    if time.monotonic() >= deadline:
-                        raise RuntimeError(f"{side}: waypoint timed out")
-                    _, images = self.feedback(moving=side)
-                    self.check_view(images)
-                    self.status(other)
-                    status = self.status(side, moving=True)
-                    task = status["task"]
-                    if task.get("task_id") != task_id or task["state"] in ("failed", "cancelled"):
-                        raise RuntimeError(f"{side}: waypoint failed or interrupted")
-                    if task["state"] == "completed" and not status["snapshot"]["busy"]:
-                        break
-            elif response["state"] != "completed":
-                raise RuntimeError(f"{side}: waypoint not accepted")
-            self.expected[side] = target
-            self.status(side)
+
+        def watch():
+            self.check()
             self.status(other)
-        except Exception:
-            try:
-                stopped = arm_call(port, "stop_motion")
-            except Exception as exc:
-                raise StopUnconfirmed(f"{side}: STOP unconfirmed. Check the controller.") from exc
-            if not stopped.get("controller_idle_confirmed"):
-                raise StopUnconfirmed(f"{side}: STOP requested. Verify standstill on site.")
-            raise
+            self.status(side, moving=True)
+            _, frames = self.feedback(moving=side)
+            self.check_view(frames)
+
+        self.controllers[side].move(target.tolist(), watch)
+        self.expected[side] = target
+        self.status(side)
+        self.status(other)
 
     def run(self):
         searching = self.select_start()

@@ -10,12 +10,13 @@ import numpy as np
 
 from agilex.piper.cards import choice
 from agilex.piper.completion import ActionCompletions, run_async
-from agilex.piper.monitor import JOINT_NAMES, MAX_FEEDBACK_AGE
+from agilex.piper.monitor import JOINT_NAMES, MAX_FEEDBACK_AGE, load_model
 from agilex.piper.user_motion import vector
 from common.vendor_runtime import action_schema, tool
 
 from . import geometry as geo
-from .automatic import BOARD_MM, FINDING, Sequence, StopUnconfirmed
+from ..hardware import StopUnconfirmed
+from .automatic import BOARD_MM, FINDING, Sequence
 from .guide import guide_frame
 from .model import model
 from .session import Session, observe
@@ -45,7 +46,8 @@ class WorldCard:
     name = "dual_arm_joints"
     PREFIX = name
 
-    def __init__(self, config, namespace, ros):
+    def __init__(self, config, namespace, ros, controllers):
+        self.controllers = controllers
         self.ros, self.namespace = ros, namespace
         self.streams = Streams(config["sources"])
         prefix = f"/{namespace}/piper/world"
@@ -65,20 +67,37 @@ class WorldCard:
         self.phase, self.progress = "Idle", ""
         self.guiding = False
         self.width_mm = BOARD_MM
-        self.profile = None
         self.notice = ""
-        if self.path.exists():
-            saved = json.loads(self.path.read_text())
-            if saved["sources"] == self.streams.topics:
-                self.profile = saved
-            else:
-                self.notice = "话题已变更，请重新标定"
         self.lens_path = self.path.with_name("dual_cameras.json")
-        self.lenses = self.profile or {}
-        if self.lens_path.exists():
-            lenses = json.loads(self.lens_path.read_text())
-            if lenses["sources"] == self.streams.topics:
-                self.lenses = lenses
+        self.profile = self._load(self.path)
+        self.lenses = self._load(self.lens_path) or self.profile or {}
+
+    def _load(self, path):
+        if not path.exists():
+            return None
+        try:
+            saved = json.loads(path.read_text())
+            if saved["sources"] != self.streams.topics:
+                self.notice = f"{path.name}: camera or joint topics changed. Repeat setup."
+                return None
+            cameras = saved["cameras"]
+            if not isinstance(cameras, dict) or not cameras or not cameras.keys() <= set(geo.VIEWS):
+                raise ValueError
+            for camera in cameras.values():
+                if len(camera["size"]) != 2 or np.shape(camera["K"]) != (3, 3) or not camera["D"]:
+                    raise ValueError
+            if path == self.path:
+                matrices = [saved["world_from_front"]]
+                for side in geo.ARMS:
+                    matrices.extend((saved["world_from_base"][side], saved["link6_from_camera"][side]))
+                if len(cameras) != 3 or np.shape(matrices) != (5, 4, 4) or not np.isfinite(matrices).all():
+                    raise ValueError
+                if not saved["base_spacing_mm"] > 0 or not saved["holdout"]:
+                    raise ValueError
+            return saved
+        except (OSError, ValueError, KeyError, TypeError):
+            self.notice = f"Cannot load {path.name}. Check the file or repeat setup."
+            return None
 
     def get_tools(self):
         labels = {
@@ -155,7 +174,7 @@ class WorldCard:
         resource = tool(
             "model",
             "resource",
-            "Combined PiPER skeleton for the dual-arm monitor.",
+            "PiPER skeleton for the selected single-arm or dual-arm joint stream.",
             {"type": "object", "properties": {"topic": {"type": "string"}}},
         )
         # Register the QR topic at discovery without adding an idle image
@@ -199,6 +218,8 @@ class WorldCard:
             self.phase, self.notice = "Idle", ""
         if self.collecting == "auto" and self.phase != "Calibration successful":
             self.cancel.set()
+            for controller in self.controllers.values():
+                controller.interrupt()
             self.phase = "Stopping calibration"
         elif self.collecting == "lens":
             self.guiding = False
@@ -306,7 +327,9 @@ class WorldCard:
             if self.profile and self.profile["cameras"] == cameras and station.get("reuse_mounts") is True:
                 mounts = self.profile["link6_from_camera"]
             session = Session(args["width_mm"], cameras, mounts)
-            sequence = Sequence(station, session, self.streams, self.cancel, self._report, self.profile)
+            sequence = Sequence(
+                station, session, self.streams, self.cancel, self._report, self.profile, self.controllers
+            )
             candidate = sequence.run()
             with self.lock:
                 sequence.check()
@@ -421,6 +444,11 @@ class WorldCard:
             self.stop()
         with self.lock:
             if action == "model":
+                if args.get("topic") in (
+                    self.streams.topics["left_joints"],
+                    self.streams.topics["right_joints"],
+                ):
+                    return {"urdf": load_model()}
                 return model(self.profile)
             if action == "calibration_pattern":
                 return {"url": geo.BOARD_URL, "topic_out": [self.board_output]}
