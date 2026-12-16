@@ -6,10 +6,10 @@
 
 - **云端 REST 通道**：通过 HTTPS 访问 `https://coffee.qarmbot.cn/api`，支持登录缓存 Token、MD5 签名（`/order/place/create` 按文档不带 `sign`）、单台设备自动发现、菜单/设备查询、单杯与多杯合并下单以及异步轮询 `otdUUID` 至 `SUCCESS` 并通过 ACP 回调通知 Agent Core。
 - **统一鉴权与 fail-closed 启动**：仅在 `coffee_state` 上声明共享 `configSchema`（`account`/`password` 必填，`wxmini_admin_token` 与 `price_password` 可选），避免四张卡片在前端出现各自独立的配置表单；填写一次后，`coffee_state`、`coffee_menu`、`coffee_maker` 与 `coffee_ops` 共用同一个后端 `CoffeeApiClient` 实例。驱动重启后四张卡片默认保持 `idle`，需先启动/配置 `coffee_state` 再启动其余卡片，任一卡片 `start` 均会强制校验登录态。
-- **运维侧价格覆盖与密码保护**：`coffee_maker.make` 不接受调用方传入单价，默认自动采用实时菜单价格；如需临时覆盖饮品单价，需由运维人员通过 `coffee_ops` 的 `set_price` / `clear_price` 传入 `price_password`（默认 `123456`，可通过 `coffee_state` 配置或环境变量 `ARMCAFE_PRICE_PASSWORD` 修改）进行管理，并可通过 `prices_list` 查询当前生效的覆盖列表。
+- **运维侧价格覆盖与密码保护**：`coffee_maker.make` 不接受调用方传入单价，默认自动采用实时菜单价格；如需临时覆盖饮品单价，需先在 `coffee_state` 中配置 `price_password`（或通过环境变量 `ARMCAFE_PRICE_PASSWORD` 注入，无默认密码、未配置时 fail-closed 拒绝改价），再由运维人员通过 `coffee_ops` 的 `set_price` / `clear_price` 校验密码后管理，并可通过 `prices_list` 查询当前生效的覆盖列表。
 - **实时菜单下拉与艺术拉花**：`coffee_menu` 后台轮询或 `coffee_maker.menu` 刷新缓存后，`coffee_maker.make`（及 `coffee_ops.try_make`）的 Schema 自动根据内存缓存生成 `oneOf` 实时下拉菜单（`get_tools()` 零网络 I/O）。下单与试做支持直接传入 `flower` URL，或传入本地 `print_image_path` / `print_image_base64`（JPEG/PNG，`< 2MB`）自动上传至云端换取 URL。
 - **全量云端运维 (`coffee_ops`)**：覆盖 `coffee.qarmbot.cn` 管理后台常用运维能力——设备启停运营/上下电/机械臂复位/故障恢复/多类清洗消毒/归零/单元门控（强制关门需 `confirm_force_close=true`）/迎宾配置/后台试做、物料查询/余量更新/初始化/增删、订单分页查询/杯次控制/备注/退款，以及拉花打印图库上传/查询/批量入库/启停/复制/删除。
-- **单单互斥**：同一时刻仅允许一笔制作订单在途，避免并发 `make` 覆盖订单追踪状态；停用 `coffee_maker` 卡片不会中断云端已提交订单的进度跟踪。
+- **制作互斥与 ACP 异步完成**：`coffee_maker.make` 与 `coffee_ops.try_make` 共用同一在途互斥锁并均声明 `x-completion`（`timeout = order_timeout_s + 30`，单次调用 `order_timeout_s` 不超过驱动配置上限），避免并发制作/运维冲突；停用卡片不会中断云端已提交任务的进度跟踪。
 
 ## 卡片列表（共 4 张）
 

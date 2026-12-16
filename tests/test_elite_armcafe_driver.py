@@ -110,6 +110,8 @@ def test_driver_yaml_and_tool_schemas_contract():
     for sensitive_key in ("base_url", "account", "password", "corp_uuid", "wxmini_admin_token", "price_password"):
         assert state_props[sensitive_key].get("x-sensitive") is True
         assert state_props[sensitive_key].get("scope") == "shared"
+    assert "default" not in state_props["price_password"]
+    assert "123456" not in state_props["price_password"]["description"]
 
     # Persistent sensor topics.
     assert tools["coffee_state"]["topic_out"] == [
@@ -123,6 +125,7 @@ def test_driver_yaml_and_tool_schemas_contract():
     maker_schema = tools["coffee_maker"]["inputSchema"]
     assert maker_schema["x-completion"] == {"actions": ["make"], "timeout": 630}
     assert maker_schema["x-resource"] == ["coffee_machine"]
+    assert maker_schema["properties"]["order_timeout_s"]["maximum"] == 600.0
     assert "限位" in maker_schema["properties"]["order_timeout_s"]["description"]
     assert "goods_name" in maker_schema["x-action-params"]["make"]["params"]
     assert "flower" in maker_schema["x-action-params"]["make"]["params"]
@@ -136,6 +139,8 @@ def test_driver_yaml_and_tool_schemas_contract():
     # coffee_ops schema contract.
     ops_schema = tools["coffee_ops"]["inputSchema"]
     assert ops_schema["x-resource"] == ["coffee_machine"]
+    assert ops_schema["x-completion"] == {"actions": ["try_make"], "timeout": 630}
+    assert ops_schema["properties"]["order_timeout_s"]["maximum"] == 600.0
     assert "operation" in ops_schema["x-action-params"]["operate"]["params"]
     assert "confirm_force_close" in ops_schema["x-action-params"]["unit_door"]["params"]
     assert "material_id" in ops_schema["x-action-params"]["material_update_remain"]["params"]
@@ -821,6 +826,8 @@ def test_coffee_ops_lifecycle_guards_and_portal_dispatches():
             return {"code": 200, "result": [{"id": 55, "name": "牛奶", "remain": 500}]}
         if url.endswith("/order/tradeDetail/queryPage"):
             return {"code": 200, "result": {"list": [{"orderUUID": "o1"}], "total": 1}}
+        if url.endswith("/order/place/isBusy"):
+            return {"code": 200, "result": {"status": 200, "message": "ok"}}
         if url.endswith("/wxmini/wxmini/admin/print-image/page"):
             return {"code": 200, "result": {"list": [{"id": 7, "url": "https://cdn.example.com/ops_art.jpg"}], "total": 1}}
         return {"code": 200, "result": {"ok": True}}
@@ -828,9 +835,17 @@ def test_coffee_ops_lifecycle_guards_and_portal_dispatches():
     def multipart_requester(url: str, body: bytes, headers: dict, timeout: float) -> dict:
         return {"code": 200, "result": "https://cdn.example.com/ops_art.jpg"}
 
+    completions: list[tuple[str, str, dict]] = []
+    done = threading.Event()
+
+    def on_complete(aid: str, st: str, res: dict) -> None:
+        completions.append((aid, st, res))
+        done.set()
+
     cfg = {"coffee": {"account": "u", "password": "p", "equipment_id": 12}}
     client = CoffeeApiClient(cfg, requester=requester, multipart_requester=multipart_requester)
-    coffee = CoffeePlugin(cfg, client=client, notify=lambda *_: None)
+    coffee = CoffeePlugin(cfg, client=client, notify=on_complete)
+    coffee._order_poll_interval_s = 0.02
     bundle = DriverBundle([coffee])
     try:
         # Actuator lifecycle contract.
@@ -859,7 +874,16 @@ def test_coffee_ops_lifecycle_guards_and_portal_dispatches():
 
         assert bundle.dispatch("coffee_ops", {"action": "pump_clean", "pumps": [{"id": 1, "seconds": 5}]})["state"] == "ok"
         assert bundle.dispatch("coffee_ops", {"action": "set_welcome", "is_welcome": True, "make_delay": 3})["state"] == "ok"
-        assert bundle.dispatch("coffee_ops", {"action": "try_make", "incafe_make_config_id": 101, "flower": "https://cdn.example.com/ops_art.jpg"})["state"] == "ok"
+        try_res = bundle.dispatch(
+            "coffee_ops",
+            {"action": "try_make", "incafe_make_config_id": 101, "flower": "https://cdn.example.com/ops_art.jpg"},
+        )
+        assert try_res["state"] == "running"
+        assert "action_id" in try_res
+        assert try_res["expected_duration_s"] == 600.0
+        coffee.response_sent(try_res["action_id"])
+        assert done.wait(timeout=2.0)
+        assert completions[-1][1] == "completed"
 
         # Materials: count_way==20 omits stopThreshold; otherwise includes it.
         assert bundle.dispatch("coffee_ops", {"action": "materials_list"})["count"] == 1
@@ -999,7 +1023,17 @@ def test_make_price_override_requires_password_and_validates_value():
         assert created_orders[-1]["items"][0]["price"] == 12.0
         assert created_orders[-1]["items"][0]["sum"] == 24.0
 
-        # 3. coffee_ops.set_price requires valid price_password and valid target/value.
+        # 3. Fail-closed when price_password is not configured (no hardcoded default like "123456").
+        with pytest.raises(ValueError, match="not configured"):
+            bundle.dispatch(
+                "coffee_ops",
+                {"action": "set_price", "goods_name": "拿铁", "price": 0.01, "price_password": "123456"},
+            )
+        with pytest.raises(ValueError, match="not configured"):
+            bundle.dispatch("coffee_ops", {"action": "clear_price", "clear_all": True, "price_password": "123456"})
+
+        # Configure price_password via coffee_state.config; empty/wrong password is rejected.
+        bundle.dispatch("coffee_state", {"action": "config", "price_password": "op_secret_1"})
         with pytest.raises(ValueError, match="price_password"):
             bundle.dispatch("coffee_ops", {"action": "set_price", "goods_name": "拿铁", "price": 0.01})
         with pytest.raises(ValueError, match="Incorrect password"):
@@ -1011,15 +1045,15 @@ def test_make_price_override_requires_password_and_validates_value():
             with pytest.raises(ValueError, match="non-negative finite"):
                 bundle.dispatch(
                     "coffee_ops",
-                    {"action": "set_price", "goods_name": "拿铁", "price": bad_price, "price_password": "123456"},
+                    {"action": "set_price", "goods_name": "拿铁", "price": bad_price, "price_password": "op_secret_1"},
                 )
         with pytest.raises(ValueError, match="make_config_id or goods_name"):
-            bundle.dispatch("coffee_ops", {"action": "set_price", "price": 0.01, "price_password": "123456"})
+            bundle.dispatch("coffee_ops", {"action": "set_price", "price": 0.01, "price_password": "op_secret_1"})
 
         # 4. Valid password on coffee_ops.set_price sets override; prices_list reports it; make applies it.
         set_res = bundle.dispatch(
             "coffee_ops",
-            {"action": "set_price", "goods_name": "拿铁", "price": 0.01, "price_password": "123456"},
+            {"action": "set_price", "goods_name": "拿铁", "price": 0.01, "price_password": "op_secret_1"},
         )
         assert set_res["state"] == "ok"
         assert set_res["price"] == 0.01
@@ -1038,7 +1072,7 @@ def test_make_price_override_requires_password_and_validates_value():
         with pytest.raises(ValueError, match="Incorrect password"):
             bundle.dispatch(
                 "coffee_ops",
-                {"action": "set_price", "make_config_id": 102, "price": 5.5, "price_password": "123456"},
+                {"action": "set_price", "make_config_id": 102, "price": 5.5, "price_password": "op_secret_1"},
             )
         bundle.dispatch(
             "coffee_ops",
@@ -1071,6 +1105,13 @@ def test_make_price_override_requires_password_and_validates_value():
 
         # clear_all restores remaining overrides.
         bundle.dispatch("coffee_ops", {"action": "clear_price", "clear_all": True, "price_password": "654321"})
+        # Explicitly clearing price_password to "" re-locks set_price (fail-closed, never falls back to default).
+        bundle.dispatch("coffee_state", {"action": "config", "price_password": ""})
+        with pytest.raises(ValueError, match="not configured"):
+            bundle.dispatch(
+                "coffee_ops",
+                {"action": "set_price", "goods_name": "拿铁", "price": 0.01, "price_password": "123456"},
+            )
         assert bundle.dispatch("coffee_ops", {"action": "prices_list"})["overrides"]["count"] == 0
         done.clear()
         res5 = bundle.dispatch("coffee_maker", {"action": "make", "goods_name": "美式"})
@@ -1128,4 +1169,142 @@ def test_poll_error_transition_logs_once_without_raw_body(capsys):
         out2 = capsys.readouterr().out
         assert out2.count("[coffee] state poll recovered") == 1
     finally:
+        coffee.stop()
+
+
+def test_coffee_state_empty_config_and_unpolled_initial_state_fail_closed():
+    coffee = CoffeePlugin({}, notify=lambda *_: None)
+    bundle = DriverBundle([coffee])
+    try:
+        # Unconfigured / unpolled state must fail closed (unknown=True, idle=False, online=False).
+        snap = bundle.dispatch("coffee_state", {"action": "status"})
+        assert snap["state"] == "ok"
+        assert snap["configured"] is False
+        assert snap["machine"]["status"] == 0
+        assert snap["machine"]["status_label"] == "unknown"
+        assert snap["machine"]["unknown"] is True
+        assert snap["machine"]["idle"] is False
+        assert snap["machine"]["online"] is False
+
+        # action: "config" with empty payload must return summary instead of raising.
+        cfg_res = bundle.dispatch("coffee_state", {"action": "config"})
+        assert cfg_res["state"] == "configured"
+        assert "coffee" in cfg_res
+        assert cfg_res["coffee"]["configured"] is False
+    finally:
+        coffee.stop()
+
+
+def test_make_and_try_make_order_timeout_capped_to_completion_budget():
+    requester, _ = _make_fake_coffee_requester()
+    cfg = {"coffee": {"account": "u", "password": "p", "equipment_id": 12, "order_timeout_s": 600.0}}
+    client = CoffeeApiClient(cfg, requester=requester)
+    coffee = CoffeePlugin(cfg, client=client, notify=lambda *_: None)
+    bundle = DriverBundle([coffee])
+    try:
+        with pytest.raises(ValueError, match=r"order_timeout_s must be within \[10, 600\]"):
+            bundle.dispatch("coffee_maker", {"action": "make", "goods_name": "拿铁", "order_timeout_s": 1800})
+        with pytest.raises(ValueError, match=r"order_timeout_s must be within \[10, 600\]"):
+            bundle.dispatch(
+                "coffee_ops",
+                {"action": "try_make", "incafe_make_config_id": 101, "order_timeout_s": 1800},
+            )
+    finally:
+        coffee.stop()
+
+
+def test_try_make_holds_order_lock_until_idle_and_blocks_concurrent_make():
+    busy_calls = [0]
+    release_busy = threading.Event()
+    completions: list[tuple[str, str, dict]] = []
+    done = threading.Event()
+
+    def requester(url: str, payload: dict, headers: dict, timeout: float) -> dict:
+        if url.endswith("/user/auth/login"):
+            return {"code": 200, "result": {"token": "t", "corpUUID": "c", "mobile": "138", "expire": 86400}}
+        if url.endswith("/order/place/isBusy"):
+            busy_calls[0] += 1
+            # First call is pre-flight (idle); subsequent calls stay busy (411) until release_busy is set.
+            if busy_calls[0] == 1 or release_busy.is_set():
+                return {"code": 200, "result": {"status": 200, "message": "ok"}}
+            return {"code": 200, "result": {"status": 411, "message": "making"}}
+        if url.endswith("/armCafe/operate/tryMake"):
+            return {"code": 200, "result": {"ok": True}}
+        raise AssertionError(url)
+
+    def on_complete(aid: str, st: str, res: dict) -> None:
+        completions.append((aid, st, res))
+        done.set()
+
+    cfg = {"coffee": {"account": "u", "password": "p", "equipment_id": 12}}
+    client = CoffeeApiClient(cfg, requester=requester)
+    coffee = CoffeePlugin(cfg, client=client, notify=on_complete)
+    coffee._order_poll_interval_s = 0.02
+    bundle = DriverBundle([coffee])
+    try:
+        res = bundle.dispatch("coffee_ops", {"action": "try_make", "incafe_make_config_id": 101})
+        assert res["state"] == "running"
+        coffee.response_sent(res["action_id"])
+
+        # While try_make is running, both coffee_maker.make and another try_make must be rejected.
+        with pytest.raises(CoffeeBusyError):
+            bundle.dispatch("coffee_maker", {"action": "make", "goods_name": "拿铁"})
+        with pytest.raises(CoffeeBusyError):
+            bundle.dispatch("coffee_ops", {"action": "try_make", "incafe_make_config_id": 101})
+
+        # Once machine reports idle (200) after being busy (411), try_make completes via ACP and releases lock.
+        release_busy.set()
+        assert done.wait(timeout=2.0)
+        assert completions[-1][1] == "completed"
+        assert coffee._order_in_progress is False
+    finally:
+        coffee.stop()
+
+
+def test_poller_restart_uses_per_run_stop_event():
+    in_flight = threading.Event()
+    release_first = threading.Event()
+    call_count = [0]
+
+    def requester(url: str, payload: dict, headers: dict, timeout: float) -> dict:
+        if url.endswith("/user/auth/login"):
+            return {"code": 200, "result": {"token": "t", "corpUUID": "c", "mobile": "138", "expire": 86400}}
+        if url.endswith("/order/place/isBusy"):
+            call_count[0] += 1
+            if call_count[0] == 2:
+                # Simulate a slow poll inside the first poller thread.
+                in_flight.set()
+                release_first.wait(timeout=3.0)
+            return {"code": 200, "result": {"status": 200, "message": "ok"}}
+        raise AssertionError(url)
+
+    cfg = {"coffee": {"account": "u", "password": "p", "equipment_id": 12, "poll_interval_s": 0.05}}
+    client = CoffeeApiClient(cfg, requester=requester)
+    coffee = CoffeePlugin(cfg, client=client, notify=lambda *_: None)
+    coffee._poll_interval_s = 0.05
+    bundle = DriverBundle([coffee])
+    try:
+        bundle.dispatch("coffee_state", {"action": "start"})
+        old_thread = coffee._state_poll_thread
+        old_event = coffee._state_stop_event
+        assert in_flight.wait(timeout=2.0)
+
+        # Stop while the old poll is blocked; start a new poller immediately.
+        with coffee._lock:
+            coffee._state_poller_running = False
+            coffee._state_stop_event.set()
+            coffee._state_poll_thread = None
+        coffee._ensure_state_poller_started()
+        new_event = coffee._state_stop_event
+        assert new_event is not old_event
+        assert old_event.is_set() is True
+        assert new_event.is_set() is False
+
+        # Unblock the old poller; it must exit because its own stop_event stays set.
+        release_first.set()
+        assert old_thread is not None
+        old_thread.join(timeout=2.0)
+        assert not old_thread.is_alive()
+    finally:
+        release_first.set()
         coffee.stop()

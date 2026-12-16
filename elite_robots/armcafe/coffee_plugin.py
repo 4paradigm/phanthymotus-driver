@@ -74,8 +74,8 @@ class CoffeePlugin:
         self._max_cups_per_order = max(1, min(10, int(cfg.get("max_cups_per_order", 10) or 10)))
         raw_price_pwd = os.environ.get("ARMCAFE_PRICE_PASSWORD")
         if raw_price_pwd is None or not str(raw_price_pwd).strip():
-            raw_price_pwd = cfg.get("price_password", "123456")
-        self._price_password = str(raw_price_pwd).strip() or "123456"
+            raw_price_pwd = cfg.get("price_password", "")
+        self._price_password = str(raw_price_pwd or "").strip()
 
         self._notify = notify
         self._completion_gate = CompletionGate()
@@ -101,11 +101,12 @@ class CoffeePlugin:
         self._msg_type = None
 
         self._last_busy: dict[str, Any] = {
-            "status": 200,
-            "status_label": BUSY_STATUS_DESCRIPTIONS.get(200, "idle"),
+            "status": 0,
+            "status_label": "unknown",
             "busy": False,
-            "idle": True,
+            "idle": False,
             "online": False,
+            "unknown": True,
             "message": "not polled yet",
         }
         self._last_menu: list[dict[str, Any]] = []
@@ -201,8 +202,7 @@ class CoffeePlugin:
                 "price_password": {
                     "type": "string",
                     "format": "password",
-                    "default": "123456",
-                    "description": "运维卡 coffee_ops 设置/清除饮品单价覆盖（set_price / clear_price）时所需的操作密码（默认 123456）",
+                    "description": "运维卡 coffee_ops 设置/清除饮品单价覆盖（set_price / clear_price）时所需的操作密码（无默认值，未配置时拒绝改价）",
                     "scope": "shared",
                     "x-sensitive": True,
                 },
@@ -424,8 +424,8 @@ class CoffeePlugin:
                 "order_timeout_s": {
                     "type": "number",
                     "minimum": 10.0,
-                    "maximum": 1800.0,
-                    "description": "制作进度轮询超时时间（秒），限位范围 [10, 1800]（默认 600）",
+                    "maximum": float(self._order_timeout_s),
+                    "description": f"制作进度轮询超时时间（秒），限位范围 [10, {int(self._order_timeout_s)}]（默认 {int(self._order_timeout_s)}，不得超过驱动配置上限）",
                 },
             },
         )
@@ -484,9 +484,11 @@ class CoffeePlugin:
                         "print_image_path",
                         "print_image_base64",
                         "print_image_filename",
+                        "order_timeout_s",
                         "equipment_id",
+                        "corp_uuid",
                     ],
-                    "后台运维试做单杯饮品（支持附带拉花图片 URL 或本地/Base64 上传）",
+                    "后台运维试做单杯饮品（支持附带拉花图片 URL 或本地/Base64 上传；异步轮询至设备空闲后经 ACP 上报完成）",
                 ),
                 "materials_list": (["equipment_id", "corp_uuid"], "查询设备物料列表与当前余量、告警阈值、停机阈值"),
                 "material_update_remain": (
@@ -751,9 +753,16 @@ class CoffeePlugin:
                     "default": False,
                     "description": "是否清除全部驱动侧单价覆盖（仅用于 clear_price；传 true 时清空所有覆盖并恢复菜单原价）",
                 },
+                "order_timeout_s": {
+                    "type": "number",
+                    "minimum": 10.0,
+                    "maximum": float(self._order_timeout_s),
+                    "description": f"后台试做（try_make）轮询设备恢复空闲的超时时间（秒），限位范围 [10, {int(self._order_timeout_s)}]（默认 {int(self._order_timeout_s)}）",
+                },
             },
         )
         ops_schema["x-resource"] = ["coffee_machine"]
+        ops_schema["x-completion"] = {"actions": ["try_make"], "timeout": int(self._order_timeout_s) + 30}
         coffee_ops_tool = tool(
             "coffee_ops",
             "actuator",
@@ -792,10 +801,12 @@ class CoffeePlugin:
             if self._state_poller_running:
                 return
             self._state_poller_running = True
-            self._state_stop_event.clear()
+            stop_event = threading.Event()
+            self._state_stop_event = stop_event
             self._ensure_ros_publishers()
             self._state_poll_thread = threading.Thread(
                 target=self._state_poll_loop,
+                args=(stop_event,),
                 daemon=True,
                 name="elite_coffee_state",
             )
@@ -815,10 +826,12 @@ class CoffeePlugin:
             if self._menu_poller_running:
                 return
             self._menu_poller_running = True
-            self._menu_stop_event.clear()
+            stop_event = threading.Event()
+            self._menu_stop_event = stop_event
             self._ensure_ros_publishers()
             self._menu_poll_thread = threading.Thread(
                 target=self._menu_poll_loop,
+                args=(stop_event,),
                 daemon=True,
                 name="elite_coffee_menu",
             )
@@ -851,7 +864,14 @@ class CoffeePlugin:
         if isinstance(action_id, AdmittedAction):
             self._completion_gate.release(str(action_id))
 
-    def _emit_completion(self, action_id: str, status: str, result: dict[str, Any]) -> None:
+    def _emit_completion(
+        self,
+        action_id: str,
+        status: str,
+        result: dict[str, Any],
+        *,
+        source: str = "coffee_maker",
+    ) -> None:
         self._completion_gate.wait(action_id, timeout=10.0)
         if self._notify is not None:
             self._notify(action_id, status, result)
@@ -860,7 +880,7 @@ class CoffeePlugin:
             action_id,
             status,
             result,
-            "coffee_maker",
+            source,
             retries=2,
             require_ca_cert=True,
         )
@@ -876,23 +896,23 @@ class CoffeePlugin:
         elif prev is not None:
             print(f"[coffee] {label} recovered", flush=True)
 
-    def _state_poll_loop(self) -> None:
-        while not self._state_stop_event.is_set():
+    def _state_poll_loop(self, stop_event: threading.Event) -> None:
+        while not stop_event.is_set():
             if self.client.configured:
                 try:
                     self._refresh_state()
                 except Exception as exc:
                     self._log_error_transition("_last_state_log_err", "state poll", self._format_cloud_error(exc))
-            self._state_stop_event.wait(self._poll_interval_s)
+            stop_event.wait(self._poll_interval_s)
 
-    def _menu_poll_loop(self) -> None:
-        while not self._menu_stop_event.is_set():
+    def _menu_poll_loop(self, stop_event: threading.Event) -> None:
+        while not stop_event.is_set():
             if self.client.configured:
                 try:
                     self._refresh_menu()
                 except Exception as exc:
                     self._log_error_transition("_last_menu_log_err", "menu poll", self._format_cloud_error(exc))
-            self._menu_stop_event.wait(self._menu_poll_interval_s)
+            stop_event.wait(self._menu_poll_interval_s)
 
     def _publish_json(self, publisher: Any, payload: dict[str, Any]) -> None:
         if publisher is None or self._msg_type is None:
@@ -992,6 +1012,13 @@ class CoffeePlugin:
         return default_flower
 
     def _check_price_password(self, args: dict[str, Any]) -> None:
+        with self._lock:
+            expected = self._price_password
+        if not expected:
+            raise ValueError(
+                "未配置改价密码，已拒绝修改单价。请先在 coffee_state 配置 price_password 或通过环境变量 ARMCAFE_PRICE_PASSWORD 设置。"
+                "(Price override password is not configured; set price_password in coffee_state or ARMCAFE_PRICE_PASSWORD first.)"
+            )
         raw = args.get("price_password")
         pwd = str(raw).strip() if raw is not None else ""
         if not pwd:
@@ -999,8 +1026,6 @@ class CoffeePlugin:
                 "此操作需要密码。请向操作者索取密码后，在 price_password 参数中传入。"
                 "(This operation requires a password. Please ask the operator for the password and provide it via the 'price_password' parameter.)"
             )
-        with self._lock:
-            expected = self._price_password
         if pwd != expected:
             raise ValueError("密码错误 (Incorrect password)")
 
@@ -1172,8 +1197,8 @@ class CoffeePlugin:
         equipment_id = int(args["equipment_id"]) if args.get("equipment_id") is not None else None
         lang = args.get("lang")
         timeout_s = float(args.get("order_timeout_s", self._order_timeout_s) or self._order_timeout_s)
-        if timeout_s < 10.0 or timeout_s > 1800.0:
-            raise ValueError("order_timeout_s must be within [10, 1800]")
+        if timeout_s < 10.0 or timeout_s > self._order_timeout_s:
+            raise ValueError(f"order_timeout_s must be within [10, {int(self._order_timeout_s)}]")
 
         with self._lock:
             if self._order_in_progress or self._active_order is not None:
@@ -1320,6 +1345,144 @@ class CoffeePlugin:
                 self._order_in_progress = False
             raise
 
+    def _start_try_make(self, args: dict[str, Any]) -> dict[str, Any]:
+        if args.get("incafe_make_config_id") is None:
+            raise ValueError("incafe_make_config_id is required")
+        cfg_id = int(args["incafe_make_config_id"])
+        if cfg_id < 1:
+            raise ValueError("incafe_make_config_id must be a positive integer >= 1")
+        corp_uuid = args.get("corp_uuid")
+        eq_id = int(args["equipment_id"]) if args.get("equipment_id") is not None else None
+        timeout_s = float(args.get("order_timeout_s", self._order_timeout_s) or self._order_timeout_s)
+        if timeout_s < 10.0 or timeout_s > self._order_timeout_s:
+            raise ValueError(f"order_timeout_s must be within [10, {int(self._order_timeout_s)}]")
+
+        with self._lock:
+            if self._order_in_progress or self._active_order is not None:
+                raise CoffeeBusyError("coffee_machine already has an active brew/order")
+            self._order_in_progress = True
+
+        action_id: str | None = None
+        try:
+            busy_info = self.client.is_busy(corp_uuid=corp_uuid, equipment_id=eq_id)
+            with self._lock:
+                self._last_busy = busy_info
+            if busy_info["status"] != 200:
+                raise CoffeeApiError(
+                    f"coffee machine not ready: status={busy_info['status']} ({busy_info['status_label']})",
+                    code=busy_info["status"],
+                    payload=busy_info,
+                )
+
+            flower_url = self._resolve_flower_url(args)
+            res = self.client.try_make(
+                incafe_make_config_id=cfg_id,
+                name=str(args.get("name", "") or ""),
+                size=str(args.get("size", "") or ""),
+                bean_type=str(args.get("bean_type", "") or ""),
+                flower=flower_url,
+                equipment_id=eq_id,
+            )
+
+            action_id = f"coffee_try_make_{uuid.uuid4().hex[:12]}"
+            self._completion_gate.open(action_id)
+            admitted = AdmittedAction(action_id)
+            order_record = {
+                "action_id": action_id,
+                "kind": "try_make",
+                "incafe_make_config_id": cfg_id,
+                "equipment_id": res.get("equipment_id"),
+                "started_at": time.time(),
+                "status": "running",
+            }
+            with self._lock:
+                self._active_order = order_record
+
+            def worker() -> None:
+                deadline = time.time() + timeout_s
+                final_status = "completed"
+                error_msg = ""
+                last_status: dict[str, Any] = {}
+                try:
+                    # Wait briefly after dispatching tryMake so the machine has time
+                    # to enter busy state before we treat idle(200) as completion.
+                    saw_busy = False
+                    idle_checks = 0
+                    while not self._order_shutdown_event.is_set():
+                        self._order_shutdown_event.wait(self._order_poll_interval_s)
+                        if self._order_shutdown_event.is_set():
+                            final_status = "cancelled"
+                            error_msg = "driver shut down during try_make polling"
+                            break
+                        info = self.client.is_busy(corp_uuid=corp_uuid, equipment_id=eq_id)
+                        last_status = info
+                        with self._lock:
+                            self._last_busy = info
+                        code = info.get("status")
+                        if code in (411, 412, 413):
+                            saw_busy = True
+                            idle_checks = 0
+                        elif code == 200:
+                            idle_checks += 1
+                            if saw_busy or idle_checks >= 2:
+                                final_status = "completed"
+                                break
+                        elif code in (401, 414, 415, 500):
+                            final_status = "failed"
+                            error_msg = f"machine reported status={code} ({info.get('status_label', 'unknown')}) during try_make"
+                            break
+                        if time.time() >= deadline:
+                            final_status = "failed"
+                            error_msg = f"try_make polling timed out after {timeout_s:g}s"
+                            break
+                except Exception as exc:
+                    final_status = "failed"
+                    error_msg = self._format_cloud_error(exc)
+                finally:
+                    result_payload: dict[str, Any] = {
+                        "action_id": action_id,
+                        "kind": "try_make",
+                        "incafe_make_config_id": cfg_id,
+                        "equipment_id": res.get("equipment_id"),
+                        "machine": last_status,
+                    }
+                    if error_msg:
+                        result_payload["error"] = error_msg
+                    with self._lock:
+                        finished = dict(self._active_order or order_record)
+                        finished["status"] = final_status
+                        finished["finished_at"] = time.time()
+                        if error_msg:
+                            finished["error"] = error_msg
+                        self._last_order = finished
+                        self._active_order = None
+                        self._order_in_progress = False
+                        if self._order_thread is threading.current_thread():
+                            self._order_thread = None
+                    self._emit_completion(action_id, final_status, result_payload, source="coffee_ops")
+
+            order_thread = threading.Thread(target=worker, daemon=True, name=f"coffee_{action_id}")
+            with self._lock:
+                self._order_shutdown_event.clear()
+                self._order_thread = order_thread
+            order_thread.start()
+            out: dict[str, Any] = {
+                "state": "running",
+                "action_id": admitted,
+                "expected_duration_s": timeout_s,
+                "result": res,
+            }
+            if flower_url:
+                out["flower"] = flower_url
+            return out
+        except Exception:
+            if action_id is not None:
+                self._completion_gate.close(action_id)
+            with self._lock:
+                self._active_order = None
+                self._order_in_progress = False
+            raise
+
     def _require_authenticated_for_start(self, tool_name: str) -> None:
         if not self.client.configured:
             raise ValueError(
@@ -1404,21 +1567,7 @@ class CoffeePlugin:
             )
             return {"state": "ok", "result": res}
         if action == "try_make":
-            if args.get("incafe_make_config_id") is None:
-                raise ValueError("incafe_make_config_id is required")
-            flower_url = self._resolve_flower_url(args)
-            res = self.client.try_make(
-                incafe_make_config_id=int(args["incafe_make_config_id"]),
-                name=str(args.get("name", "") or ""),
-                size=str(args.get("size", "") or ""),
-                bean_type=str(args.get("bean_type", "") or ""),
-                flower=flower_url,
-                equipment_id=eq_id,
-            )
-            out: dict[str, Any] = {"state": "ok", "result": res}
-            if flower_url:
-                out["flower"] = flower_url
-            return out
+            return self._start_try_make(args)
 
         if action == "materials_list":
             items = self.client.query_materials(corp_uuid=corp_uuid, equipment_id=eq_id)
@@ -1620,21 +1769,24 @@ class CoffeePlugin:
         action = str(action or "status").strip().lower()
         if tool_name not in ("coffee_state", "coffee_menu", "coffee_maker", "coffee_ops"):
             return None
-        if action in ("config", "start") and any(k in args for k in _CONFIG_KEYS):
-            if "price_password" in args and args["price_password"] is not None:
-                new_price_pwd = str(args["price_password"]).strip()
-                if new_price_pwd:
+        if action in ("config", "start"):
+            has_cfg_keys = any(k in args for k in _CONFIG_KEYS)
+            if has_cfg_keys:
+                if "price_password" in args and args["price_password"] is not None:
+                    new_price_pwd = str(args["price_password"]).strip()
                     with self._lock:
                         self._price_password = new_price_pwd
-            summary = self.client.reconfigure(
-                base_url=args.get("base_url"),
-                account=args.get("account"),
-                password=args.get("password"),
-                corp_uuid=args.get("corp_uuid"),
-                wxmini_admin_token=args.get("wxmini_admin_token"),
-                equipment_id=args.get("equipment_id"),
-                lang=args.get("lang"),
-            )
+                summary = self.client.reconfigure(
+                    base_url=args.get("base_url"),
+                    account=args.get("account"),
+                    password=args.get("password"),
+                    corp_uuid=args.get("corp_uuid"),
+                    wxmini_admin_token=args.get("wxmini_admin_token"),
+                    equipment_id=args.get("equipment_id"),
+                    lang=args.get("lang"),
+                )
+            else:
+                summary = self.client.config_summary()
             if action == "config":
                 return {"state": "configured", "coffee": summary}
 
