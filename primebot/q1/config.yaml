@@ -13,8 +13,8 @@ mic:
   pulse_server: ""
   source: alsa_input.platform-aw89403_sound.pro-input-0
 sound_direction:
-  # Calibrate on the robot: positive inter-channel delay means this side.
-  positive_lag_side: left
+  # Set to left/right only after verifying the physical channel orientation.
+  # Unset means the card reports relative delay without a physical side label.
   max_lag_samples: 16
   # Raw s16le PCM RMS counts before mic.py's 10x playback mix gain.
   min_rms: 80

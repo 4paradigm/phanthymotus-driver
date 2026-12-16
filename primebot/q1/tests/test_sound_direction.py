@@ -46,9 +46,9 @@ class SoundDirectionDspTests(unittest.TestCase):
     def test_window_maps_delay_to_side_and_supports_reversed_mapping(self):
         first, second = delayed_pair(4)
         result = estimate_window(first, second, min_rms=20)
-        self.assertEqual(result["side"], "left")
+        self.assertIsNone(result["side"])
+        self.assertEqual(result["angle_convention"], "relative_delay_only; side_unavailable_until_calibrated")
         self.assertIsNone(result["angle_deg"])
-        self.assertEqual(result["angle_convention"], "uncalibrated_bearing; side=left|center|right; front_back_ambiguous")
         self.assertEqual(result["reader_window_end_us"] - result["reader_window_start_us"], 64_000)
         self.assertEqual(result["reader_timestamp_ms"], result["reader_window_end_us"] // 1000)
         stamped = estimate_window(first, second, min_rms=20, reader_window_end_us=8_123_456)
@@ -56,13 +56,19 @@ class SoundDirectionDspTests(unittest.TestCase):
         self.assertEqual(stamped["reader_window_start_us"], 8_059_456)
         self.assertEqual(stamped["reader_timestamp_ms"], 8_123)
         self.assertEqual(result["delay_samples"], 4)
-        reversed_result = estimate_window(
+        calibrated_left = estimate_window(
+            first, second, min_rms=20, positive_lag_side="left")
+        self.assertEqual(calibrated_left["side"], "left")
+        calibrated_right = estimate_window(
             first, second, min_rms=20, positive_lag_side="right")
-        self.assertEqual(reversed_result["side"], "right")
+        self.assertEqual(calibrated_right["side"], "right")
+        self.assertIn("calibrated_channel_side_mapping", calibrated_left["angle_convention"])
 
     def test_center_and_silence(self):
         first, second = delayed_pair(0)
-        self.assertEqual(estimate_window(first, second, min_rms=20)["side"], "center")
+        self.assertIsNone(estimate_window(first, second, min_rms=20)["side"])
+        self.assertEqual(estimate_window(
+            first, second, min_rms=20, positive_lag_side="left")["side"], "center")
         self.assertIsNone(estimate_window([0] * WINDOW_SAMPLES, [0] * WINDOW_SAMPLES))
         rng = random.Random(71)
         unrelated = [rng.randint(-2000, 2000) for _ in range(WINDOW_SAMPLES)]
@@ -72,6 +78,8 @@ class SoundDirectionDspTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             SoundDirectionCard("q1", Mock(), "tcp:q1.test:4713", "source",
                                {"positive_lag_side": "front"})
+        uncalibrated = SoundDirectionCard("q1", Mock(), "tcp:q1.test:4713", "source")
+        self.assertIsNone(uncalibrated.positive_lag_side)
         with self.assertRaises(ValueError):
             SoundDirectionCard("q1", Mock(), "tcp:q1.test:4713", "source",
                                {"max_lag_samples": 0})
@@ -145,7 +153,9 @@ class SoundDirectionCardTests(unittest.TestCase):
             self.assertTrue(self.publish.called)
             observation = self.publish.call_args.args[0]
             self.assertEqual(observation["state"], "fresh")
-            self.assertEqual(observation["side"], "left")
+            self.assertIsNone(observation["side"])
+            self.assertGreater(observation["delay_samples"], 0)
+            self.assertEqual(observation["angle_convention"], "relative_delay_only; side_unavailable_until_calibrated")
             self.assertEqual(self.call("start")["state"], "running")
             self.assertEqual(len(spawned), 1)
             stopped = self.call("stop")

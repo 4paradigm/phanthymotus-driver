@@ -94,7 +94,7 @@ def estimate_delay(first, second, max_lag_samples=DEFAULT_MAX_LAG_SAMPLES):
 
 def estimate_window(first, second, *, max_lag_samples=DEFAULT_MAX_LAG_SAMPLES,
                     min_rms=DEFAULT_MIN_RMS, min_confidence=DEFAULT_MIN_CONFIDENCE,
-                    positive_lag_side="left", center_lag_samples=DEFAULT_CENTER_LAG_SAMPLES,
+                    positive_lag_side=None, center_lag_samples=DEFAULT_CENTER_LAG_SAMPLES,
                     reader_window_end_us=None):
     """Estimate which side of the Q1 microphone pair a sound came from."""
     if len(first) != WINDOW_SAMPLES or len(second) != WINDOW_SAMPLES:
@@ -105,8 +105,8 @@ def estimate_window(first, second, *, max_lag_samples=DEFAULT_MAX_LAG_SAMPLES,
         raise ValueError("min_rms must be a finite non-negative number")
     if not _finite_number(min_confidence) or not 0 <= min_confidence <= 1:
         raise ValueError("min_confidence must be within [0, 1]")
-    if positive_lag_side not in SIDES:
-        raise ValueError(f"positive_lag_side must be one of {SIDES}")
+    if positive_lag_side is not None and positive_lag_side not in SIDES:
+        raise ValueError(f"positive_lag_side must be None or one of {SIDES}")
     if type(center_lag_samples) is not int or center_lag_samples < 0:
         raise ValueError("center_lag_samples must be a non-negative integer")
 
@@ -123,7 +123,11 @@ def estimate_window(first, second, *, max_lag_samples=DEFAULT_MAX_LAG_SAMPLES,
     lag, confidence = result
     if confidence < min_confidence:
         return None
-    if abs(lag) <= center_lag_samples:
+    if positive_lag_side is None:
+        # Until the physical channel orientation is verified, expose only the
+        # relative delay; never imply a physical left/right direction.
+        side = None
+    elif abs(lag) <= center_lag_samples:
         side = "center"
     elif (lag > 0) == (positive_lag_side == "left"):
         side = "left"
@@ -134,7 +138,11 @@ def estimate_window(first, second, *, max_lag_samples=DEFAULT_MAX_LAG_SAMPLES,
         "state": "fresh",
         "side": side,
         "angle_deg": None,
-        "angle_convention": "uncalibrated_bearing; side=left|center|right; front_back_ambiguous",
+        "angle_convention": (
+            "relative_delay_only; side_unavailable_until_calibrated"
+            if side is None else
+            "calibrated_channel_side_mapping; side=left|center|right; front_back_ambiguous"
+        ),
         "reader_window_start_us": end_us - round(WINDOW_SAMPLES * 1_000_000 / SAMPLE_RATE),
         "reader_window_end_us": end_us,
         "reader_timestamp_ms": end_us // 1000,
@@ -156,7 +164,7 @@ class SoundDirectionCard:
         self.pulse_server = pulse_server
         self.source = source
         self.clock = clock
-        self.positive_lag_side = config.get("positive_lag_side", "left")
+        self.positive_lag_side = config.get("positive_lag_side")
         self.max_lag_samples = config.get("max_lag_samples", DEFAULT_MAX_LAG_SAMPLES)
         self.min_rms = config.get("min_rms", DEFAULT_MIN_RMS)
         self.min_confidence = config.get("min_confidence", DEFAULT_MIN_CONFIDENCE)
