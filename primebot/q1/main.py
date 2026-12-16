@@ -9,6 +9,7 @@ from imu import ImuCard
 from joints import JointsCard
 from led import LedCard
 from mic import MicCard
+from sound_direction import SoundDirectionCard
 from preset_postures import PresetPosturesCard
 from loco import LocoCard
 from loco_state import LocoStateCard
@@ -25,6 +26,8 @@ def build_plugins(config, namespace, ros):
                       target=partial(run_link, loco_state_output=state.samples,
                                      imu_output=imu.samples, locomotion=True))
     mic = MicCard.from_ros(namespace, ros, config.get("mic", {}))
+    sound_direction = SoundDirectionCard.from_ros(
+        namespace, ros, config.get("mic", {}), config.get("sound_direction", {}))
     # Reverse shutdown closes BatteryCard's vendor link before the telemetry queues.
     return [
         state,
@@ -34,6 +37,7 @@ def build_plugins(config, namespace, ros):
         PresetPosturesCard(link),
         NativeTtsCard(link),
         mic,
+        sound_direction,
         LocoCard(link),
         JointsCard(namespace, ros, config["ros"]["robot_domain_id"]),
         ExpressionCard(config["ros"]["robot_domain_id"]),

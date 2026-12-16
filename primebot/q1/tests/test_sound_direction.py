@@ -1,0 +1,156 @@
+"""Q1 sound-direction DSP and card lifecycle tests; no ROS or robot required."""
+import random
+import struct
+import subprocess
+import sys
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+REPO = Path(__file__).resolve().parents[3]
+Q1 = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO))
+sys.path.insert(0, str(Q1))
+
+from common.vendor_runtime import DriverBundle
+from sound_direction import (
+    CAPTURE_BYTES,
+    CHANNELS,
+    DEFAULT_MAX_LAG_SAMPLES,
+    Popen,
+    SoundDirectionCard,
+    WINDOW_SAMPLES,
+    estimate_delay,
+    estimate_window,
+)
+
+
+def delayed_pair(delay, length=WINDOW_SAMPLES, seed=14):
+    rng = random.Random(seed)
+    source = [rng.randint(-2000, 2000) for _ in range(length)]
+    if delay > 0:
+        second = [0] * delay + source[:-delay]
+    elif delay < 0:
+        second = source[-delay:] + [0] * -delay
+    else:
+        second = source[:]
+    return source, second
+
+
+class SoundDirectionDspTests(unittest.TestCase):
+    def test_delay_sign_and_magnitude(self):
+        first, second = delayed_pair(5)
+        self.assertEqual(estimate_delay(first, second)[0], 5)
+        self.assertEqual(estimate_delay(second, first)[0], -5)
+
+    def test_window_maps_delay_to_side_and_supports_reversed_mapping(self):
+        first, second = delayed_pair(4)
+        result = estimate_window(first, second, min_rms=20)
+        self.assertEqual(result["side"], "left")
+        self.assertEqual(result["delay_samples"], 4)
+        reversed_result = estimate_window(
+            first, second, min_rms=20, positive_lag_side="right")
+        self.assertEqual(reversed_result["side"], "right")
+
+    def test_center_and_silence(self):
+        first, second = delayed_pair(0)
+        self.assertEqual(estimate_window(first, second, min_rms=20)["side"], "center")
+        self.assertIsNone(estimate_window([0] * WINDOW_SAMPLES, [0] * WINDOW_SAMPLES))
+
+    def test_invalid_configuration_is_rejected(self):
+        with self.assertRaises(ValueError):
+            SoundDirectionCard("q1", Mock(), "tcp:q1.test:4713", "source",
+                               {"positive_lag_side": "front"})
+        with self.assertRaises(ValueError):
+            SoundDirectionCard("q1", Mock(), "tcp:q1.test:4713", "source",
+                               {"max_lag_samples": 0})
+
+
+class SoundDirectionCardTests(unittest.TestCase):
+    def setUp(self):
+        self.publish = Mock()
+        self.card = SoundDirectionCard(
+            "primebot_q1", self.publish, "tcp:q1.test:4713", "q1-mic",
+            {"min_rms": 20, "min_confidence": 0.1},
+        )
+        self.bundle = DriverBundle([self.card])
+        self.addCleanup(self.bundle.stop_all)
+
+    def call(self, action):
+        return self.bundle.dispatch("sound_direction", {"action": action})
+
+    @staticmethod
+    def fake_recorder(script):
+        return subprocess.Popen([sys.executable, "-u", "-c", script],
+                                stdout=subprocess.PIPE, bufsize=0)
+
+    def test_canvas_contract_and_unconfigured_endpoint(self):
+        definition, = self.bundle.get_all_tools()
+        self.assertEqual((definition["name"], definition["type"]),
+                         ("sound_direction", "sensor"))
+        self.assertEqual(definition["topic_out"], [{
+            "topic": "/primebot_q1/sound_direction",
+            "format": "sensor/sound-direction",
+        }])
+        self.assertEqual(set(definition["inputSchema"]["properties"]["action"]["enum"]),
+                         {"start", "stop", "info"})
+        self.card.pulse_server = ""
+        with patch("sound_direction.Popen") as spawn:
+            self.bundle.start_all()
+            self.assertEqual(self.call("info")["state"], "idle")
+            started = self.call("start")
+            self.assertEqual(started["state"], "error")
+            self.assertIn("Q1_MIC_PULSE_SERVER", started["error"])
+            self.assertEqual(self.call("stop")["state"], "idle")
+            spawn.assert_not_called()
+
+    def test_start_publishes_direction_and_stop_releases_capture(self):
+        frame_count = CAPTURE_BYTES // (CHANNELS * 2) * 3
+        script = (
+            "import random,struct,sys,time; r=random.Random(14); "
+            f"src=[r.randint(-2000,2000) for _ in range({frame_count})]; "
+            "sys.stdout.buffer.write(b''.join(struct.pack('<8h',0,0,0,0,v, "
+            "src[i-4] if i>=4 else 0,0,0) for i,v in enumerate(src))); "
+            "sys.stdout.flush(); time.sleep(30)"
+        )
+        spawned = []
+
+        def spawn(args, **kwargs):
+            self.assertIn("--channels=8", args)
+            self.assertIn("--rate=16000", args)
+            self.assertIn("--device=q1-mic", args)
+            self.assertEqual(kwargs["env"]["PULSE_SERVER"], "tcp:q1.test:4713")
+            process = self.fake_recorder(script)
+            spawned.append(process)
+            return process
+
+        with patch("sound_direction.Popen", side_effect=spawn):
+            started = self.call("start")
+            self.assertEqual(started["state"], "running", started)
+            deadline = time.monotonic() + 2
+            while not self.publish.called and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertTrue(self.publish.called)
+            observation = self.publish.call_args.args[0]
+            self.assertEqual(observation["state"], "fresh")
+            self.assertEqual(observation["side"], "left")
+            self.assertEqual(self.call("start")["state"], "running")
+            self.assertEqual(len(spawned), 1)
+            stopped = self.call("stop")
+            self.assertEqual(stopped["state"], "idle")
+            self.assertEqual(self.card.current, {"state": "no_event"})
+            self.assertIsNotNone(spawned[0].poll())
+
+    def test_stale_event_is_cleared(self):
+        now = [10.0]
+        card = SoundDirectionCard("q1", self.publish, "tcp:q1.test:4713", "source",
+                                  {"stale_after_s": 0.5}, clock=lambda: now[0])
+        card._set_current({"state": "fresh", "side": "left"})
+        now[0] += 0.6
+        card._tick()
+        self.assertEqual(card.current, {"state": "no_event"})
+
+
+if __name__ == "__main__":
+    unittest.main()
