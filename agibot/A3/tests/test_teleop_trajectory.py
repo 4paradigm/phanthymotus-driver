@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 from agibot.A3.teleop_trajectory import Capture, MAX_DURATION_NS, trajectory_store
-from common.skill_workbench.package import pack, unpack
+from agibot.A3.skill_workbench.package import pack, unpack
 
 
 class TrajectoryFixture(unittest.TestCase):

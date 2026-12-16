@@ -15,7 +15,7 @@ from uuid import uuid4
 
 from common.vendor_runtime import action_schema, tool
 from agibot.A3.teleop_replay import MAX_SPEED_SCALE, MIN_SPEED_SCALE, validate_speed_scale
-from common.skill_workbench.package import pack, read_package, SCHEMA as PACKAGE_SCHEMA, SKILL_FIELDS
+from .package import pack, read_package, SCHEMA as PACKAGE_SCHEMA, SKILL_FIELDS
 
 PROTOCOL = "motus.workbench/1"
 ASSET_SCHEMA = "motus.teaching.asset/1"

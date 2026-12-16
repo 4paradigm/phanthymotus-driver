@@ -1,6 +1,6 @@
 # A3 Ultra 双臂遥操部署与验证
 
-A3 的[两张卡片](README.md#画布操作)使用 T3D0 双臂跟踪，每臂控制 7 个关节。页面和服务独立打包，动作包编解码使用[公共模块](../../common/skill_workbench/package.py)。
+A3 的[两张卡片](README.md#画布操作)使用 T3D0 双臂跟踪，每臂控制 7 个关节。工作台页面、服务和[动作包编解码](skill_workbench/package.py)随 A3 驱动一起打包。
 
 ## 发布与更新
 

@@ -326,7 +326,7 @@ class TrajectoryStore:
             os.unlink(filename, dir_fd=fd)
 
     def compatibility(self):
-        from common.skill_workbench.package import SCHEMA as PACKAGE_SCHEMA
+        from .skill_workbench.package import SCHEMA as PACKAGE_SCHEMA
 
         binding = self._header()
         return {"manufacturer": "agibot", "model": "A3", "variant": "A3_ULTRA_T3D0",

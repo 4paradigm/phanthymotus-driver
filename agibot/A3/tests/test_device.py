@@ -587,8 +587,7 @@ class ToolInventoryTests(unittest.TestCase):
     def test_image_packages_local_teaching_workbench(self):
         manifest = yaml.safe_load((DEVICE_DIR / "driver.yaml").read_text())
         self.assertEqual(manifest["build_context_extras"], ["../../common"])
-        self.assertTrue((REPO_ROOT / "common/skill_workbench/package.py").is_file())
-        for filename in ("__init__.py", "service.py", "workbench.html"):
+        for filename in ("__init__.py", "service.py", "package.py", "workbench.html"):
             self.assertTrue((DEVICE_DIR / "skill_workbench" / filename).is_file())
         dockerfile = (DEVICE_DIR / "Dockerfile").read_text()
         self.assertIn("COPY common/ /work/common/", dockerfile)
