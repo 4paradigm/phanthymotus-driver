@@ -153,10 +153,11 @@ plugins:
     home_pose_deg: {yaw_deg: 0.0, pitch_deg: 0.0}
   head_servo:
     enabled: true
-    # Keep dry_run enabled until continuous head tracking is verified on the physical robot.
+    # Dry-run only until controller/feedback latency and low-speed stop behavior
+    # are measured on physical Panther hardware and used to validate the limits below.
     dry_run: true
     expected_hz: 10.0
-    # Speed caps must remain at or below head.high_speed_deg_s (20 deg/s ~= 0.349 rad/s).
+    # Provisional dry-run caps (<= head.high_speed_deg_s); tune after hardware measurement.
     max_wy_rad_s: 0.34
     max_wz_rad_s: 0.34
     angular_acceleration_rad_s2: 1.0

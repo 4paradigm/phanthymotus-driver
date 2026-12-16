@@ -30,6 +30,9 @@ RESUME_LOG_INTERVAL_S = 2.0
 HOLD_CONFIRM_REPETITIONS = 3
 DEFAULT_MAX_LEAD_DEG = 5.0
 MAX_LEAD_DEG_CEILING = 15.0
+# Live head motion stays locked to dry_run=True until controller/feedback
+# latency and low-speed stop behavior are measured on physical Panther hardware.
+LIVE_MOTION_VALIDATED = False
 ZERO = (0.0,) * 6
 
 
@@ -139,6 +142,11 @@ class HeadServoPlugin:
         self._dry_run = config.get("dry_run", True)
         if type(self._dry_run) is not bool:
             raise ValueError("head_servo dry_run must be a boolean")
+        if not self._dry_run and not LIVE_MOTION_VALIDATED:
+            raise RuntimeError(
+                "head_servo live motion (dry_run=false) is unavailable until Panther "
+                "controller/feedback latency and low-speed stop behavior are measured on hardware"
+            )
         max_lead_deg = _positive(config, "max_lead_deg", DEFAULT_MAX_LEAD_DEG)
         if max_lead_deg > MAX_LEAD_DEG_CEILING:
             raise ValueError(f"head_servo.max_lead_deg must be <= {MAX_LEAD_DEG_CEILING:g}")
@@ -154,6 +162,7 @@ class HeadServoPlugin:
         self._input = ""
         self._values = ZERO
         self._target = None
+        self._last_safe_hold = None
         self._last_integrate = 0.0
         self._lease_until = 0.0
         self._arm_time = 0.0
@@ -247,6 +256,11 @@ class HeadServoPlugin:
                     if "dry_run" in args:
                         if type(args["dry_run"]) is not bool:
                             raise ValueError("dry_run must be a boolean")
+                        if not args["dry_run"] and not LIVE_MOTION_VALIDATED:
+                            raise RuntimeError(
+                                "head_servo live motion (dry_run=false) is unavailable until Panther "
+                                "controller/feedback latency and low-speed stop behavior are measured on hardware"
+                            )
                         self._dry_run = args["dry_run"]
                 elif action != "info":
                     return {"state": "error", "error": "unknown action"}
@@ -383,6 +397,12 @@ class HeadServoPlugin:
         (meas_yaw, meas_pitch), (yaw_lim, pitch_lim) = self.device.head_servo_state(
             dry_run=self._dry_run
         )
+        # Cache the most recent verified measured pose (clamped to limits) so a
+        # subsequent stop/watchdog still has a safe hold target if /joint_states stalls.
+        self._last_safe_hold = (
+            _clamp(meas_yaw, yaw_lim[0], yaw_lim[1]),
+            _clamp(meas_pitch, pitch_lim[0], pitch_lim[1]),
+        )
         if self._target is None:
             base_yaw, base_pitch = meas_yaw, meas_pitch
             dt = 1.0 / self._expected_hz
@@ -453,18 +473,38 @@ class HeadServoPlugin:
                     (meas_yaw, meas_pitch), (yaw_lim, pitch_lim) = self.device.head_servo_state(
                         dry_run=True
                     )
-                    self._target = (
+                    hold_pose = (
                         _clamp(meas_yaw, yaw_lim[0], yaw_lim[1]),
                         _clamp(meas_pitch, pitch_lim[0], pitch_lim[1]),
                     )
+                    self._last_safe_hold = hold_pose
+                    self._target = hold_pose
                 except Exception:
                     pass
             else:
-                (meas_yaw, meas_pitch), (yaw_lim, pitch_lim) = self.device.head_servo_state(
-                    dry_run=False
-                )
+                try:
+                    (meas_yaw, meas_pitch), (yaw_lim, pitch_lim) = self.device.head_servo_state(
+                        dry_run=False
+                    )
+                except Exception as state_exc:
+                    # Feedback is stale or unavailable: still pull the head controller
+                    # off any prior forward lead target by publishing the last verified
+                    # measured safe pose, while keeping stop_confirmed=False and surfacing
+                    # the feedback error visibly.
+                    self._hold_count = 0
+                    self._stop_confirmed = False
+                    self._error = str(state_exc)
+                    if self._last_safe_hold is not None:
+                        fallback_yaw, fallback_pitch = self._last_safe_hold
+                        self.device.head_servo_publish(
+                            fallback_yaw, fallback_pitch, moving=False
+                        )
+                        self._target = self._last_safe_hold
+                        self._last_publish = time.monotonic()
+                    return
                 hold_yaw = _clamp(meas_yaw, yaw_lim[0], yaw_lim[1])
                 hold_pitch = _clamp(meas_pitch, pitch_lim[0], pitch_lim[1])
+                self._last_safe_hold = (hold_yaw, hold_pitch)
                 matched = self.device.head_servo_publish(hold_yaw, hold_pitch, moving=False)
                 if matched:
                     self._target = (hold_yaw, hold_pitch)

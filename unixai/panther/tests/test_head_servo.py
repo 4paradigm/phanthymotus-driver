@@ -23,6 +23,7 @@ for path in (str(ROOT), str(DRIVER)):
         sys.path.insert(0, path)
 
 import device as device_module
+import head_servo as head_servo_module
 import plugins
 from common.vendor_runtime import DriverBundle
 from head_servo import HeadServoPlugin, INPUT_TOPIC, ZERO, descriptor
@@ -178,16 +179,30 @@ class HeadServoSchemaTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "max_lead_deg"):
             HeadServoPlugin(device, {"max_lead_deg": 25.0})
 
+    def test_live_motion_is_locked_to_dry_run_until_hardware_validation(self):
+        self.assertFalse(head_servo_module.LIVE_MOTION_VALIDATED)
+        device = FakeHeadDevice()
+        with self.assertRaisesRegex(RuntimeError, "unavailable until Panther"):
+            HeadServoPlugin(device, {"dry_run": False})
+        servo = HeadServoPlugin(device, {"dry_run": True})
+        res = servo.dispatch("config", {"dry_run": False})
+        self.assertEqual(res["state"], "error")
+        self.assertIn("unavailable until Panther", res["error"])
+        self.assertIs(servo._dry_run, True)
+
 
 class HeadServoStreamTest(unittest.TestCase):
     def setUp(self):
         self.clock = Clock()
         self.patch_mono = patch("head_servo.time.monotonic", self.clock.mono)
         self.patch_wall = patch("head_servo.time.time", self.clock.wall)
+        self.patch_live = patch.object(head_servo_module, "LIVE_MOTION_VALIDATED", True)
         self.patch_mono.start()
         self.patch_wall.start()
+        self.patch_live.start()
         self.addCleanup(self.patch_mono.stop)
         self.addCleanup(self.patch_wall.stop)
+        self.addCleanup(self.patch_live.stop)
         self.device = FakeHeadDevice()
         self.servo = HeadServoPlugin(
             self.device, self.device._cfg["plugins"]["head_servo"]
@@ -383,6 +398,42 @@ class HeadServoStreamTest(unittest.TestCase):
         toggled = self.servo.dispatch("config", {"dry_run": True})
         self.assertEqual(toggled["state"], "idle")
         self.assertIs(toggled["dry_run"], True)
+
+    def test_watchdog_and_pause_publish_fallback_hold_when_joint_states_fail(self):
+        # Issue a nonzero command so the controller receives a forward lead target,
+        # while last_safe_hold records the verified measured pose (0.04, -0.02).
+        self.device.measured = (0.04, -0.02)
+        self.send(make_cmd(self.clock, seq=1, values=[0, 0, 0, 0, 0.2, 0.2], ttl_ms=500))
+        fwd_yaw, fwd_pitch, fwd_moving = self.device.published[-1]
+        self.assertTrue(fwd_moving)
+        self.assertGreater(fwd_yaw, 0.04)
+        self.assertGreater(fwd_pitch, -0.02)
+
+        # Now /joint_states stalls -> watchdog must still publish the last verified
+        # safe pose (pulling the controller off the forward lead target) and surface the error.
+        self.device.fail_state = True
+        before = len(self.device.published)
+        self.clock.advance(0.35)
+        self.servo._step()
+        self.assertGreater(len(self.device.published), before)
+        hold_yaw, hold_pitch, hold_moving = self.device.published[-1]
+        self.assertFalse(hold_moving)
+        self.assertAlmostEqual(hold_yaw, 0.04)
+        self.assertAlmostEqual(hold_pitch, -0.02)
+        self.assertFalse(self.servo._stop_confirmed)
+        self.assertIn("/joint_states", self.servo.info()["error"])
+
+        # Explicit pause with failing feedback must also publish the fallback hold
+        # and report stop_unconfirmed rather than silently claiming a confirmed stop.
+        before_pause = len(self.device.published)
+        with patch.object(self.servo._stopped, "wait", return_value=False):
+            paused = self.servo.dispatch("pause", {})
+        self.assertGreater(len(self.device.published), before_pause)
+        self.assertEqual(paused["state"], "stop_unconfirmed")
+        self.assertFalse(paused["stop_confirmed"])
+        self.assertFalse(self.device.published[-1][2])
+        self.assertAlmostEqual(self.device.published[-1][0], 0.04)
+        self.assertAlmostEqual(self.device.published[-1][1], -0.02)
 
 
 class PantherDeviceHeadServoBridgeTest(unittest.TestCase):

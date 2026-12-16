@@ -16,7 +16,7 @@ required for discovery.
 
 - Sensors: `joints`/`model`, compact `robot_state`, `battery`, `imu`, `odom`,
   `laser_scan` point cloud, lazy `camera_color`, and lazy `camera_depth`.
-- Actuators: `base_drive`, `arm_control`, `gripper`, `lifting`, and `head`.
+- Actuators: `base_drive`, `base_servo`, `arm_control`, `gripper`, `lifting`, `head`, and `head_servo`.
 - Audio: `mic` publishes `audio/pcm-16k` from the host PulseAudio source;
   `speaker` plays a canvas-connected `audio/pcm-16k` stream through its sink.
 - Media: `vision_capture` takes JPEG photos, records silent MP4 clips, and lists or deletes saved files.
@@ -215,16 +215,21 @@ targets on `/head_forward_position_controller/commands`, clamped both to
 `max_lead_deg` (default `5.0°`) around live `/joint_states` feedback and to the
 intersection of configured head bounds and live `/robot_description` URDF limits.
 
-`head_servo` ships with `dry_run: true` by default until continuous head tracking
-is verified on the physical robot; toggle `dry_run` via `config` while paused or
-stopped. On explicit zero commands, command TTL/observation expiry, 300 ms
-watchdog silence, `pause`, `stop`, receiver exit, or explicit `head` handover,
-the driver emits feedback-anchored position hold commands to the head controller
-and requires confirmed matched publication before releasing head ownership.
+`head_servo` currently operates in **dry-run validation mode only**
+(`dry_run: true`, live-motion enablement locked in code) until controller and
+feedback latency plus low-speed stop behavior are measured on physical Panther
+hardware and used to validate the provisional TTL, observation-age, watchdog,
+speed, and lead-angle ceilings. On explicit zero commands, command
+TTL/observation expiry, 300 ms watchdog silence, `pause`, `stop`, receiver exit,
+or explicit `head` handover, the hold path emits feedback-anchored position hold
+commands (and if `/joint_states` is stale during a stop/watchdog, publishes the
+last verified safe measured pose to pull the controller off any forward lead
+target while surfacing `stop_unconfirmed` and the feedback error).
 `head` and `head_servo` share `_head_gate` so explicit head moves pause
 `head_servo` and refuse handover if hold confirmation fails. Offline unit tests
 cover descriptor validation, integration/lead clamping, watchdog/pause/stop hold
-publication, expiry, and arbitration; physical robot validation is pending.
+publication (including stale-feedback fallback), dry-run lock enforcement,
+expiry, and arbitration; physical hardware measurement is pending.
 
 ## Controlled mapping and navigation
 
