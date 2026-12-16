@@ -697,6 +697,22 @@ def _light_reply(reply: object) -> dict:
     return {**result, "state": "acknowledged"}
 
 
+LIGHT_SWITCHES = {"off": False, "on": True}
+
+
+def _light_switch_schema(description: str) -> dict:
+    return {
+        "type": "string",
+        "enum": list(LIGHT_SWITCHES),
+        "default": "off",
+        "oneOf": [
+            {"const": "off", "title": "关"},
+            {"const": "on", "title": "开"},
+        ],
+        "description": description,
+    }
+
+
 class M20LightsPlugin:
     def __init__(self, nodes): self.nodes = nodes
     def get_tool(self):
@@ -706,8 +722,8 @@ class M20LightsPlugin:
                 "lights_status": ([], "读取机器人最新上报的前后灯状态"),
             },
             {
-                "front": {"type": "boolean", "description": "前照明灯开关"},
-                "rear": {"type": "boolean", "description": "后照明灯开关"},
+                "front": _light_switch_schema("前照明灯开关（on=开，off=关）"),
+                "rear": _light_switch_schema("后照明灯开关（on=开，off=关）"),
             },
         ))
     def start(self): pass
@@ -722,9 +738,16 @@ class M20LightsPlugin:
         raise ValueError(f"Unsupported lights action: {action}")
 
     def _set_lights(self, front: object, rear: object) -> dict:
-        if not isinstance(front, bool) or not isinstance(rear, bool):
-            raise ValueError("front and rear must both be booleans")
-        items = {"Front": int(front), "Back": int(rear)}
+        if (
+            not isinstance(front, str)
+            or front not in LIGHT_SWITCHES
+            or not isinstance(rear, str)
+            or rear not in LIGHT_SWITCHES
+        ):
+            raise ValueError("front and rear must each be 'on' or 'off'")
+        front_on = LIGHT_SWITCHES[front]
+        rear_on = LIGHT_SWITCHES[rear]
+        items = {"Front": int(front_on), "Back": int(rear_on)}
         try:
             reply = self.nodes.native.request(1101, 2, items)
         except TimeoutError:
@@ -737,8 +760,8 @@ class M20LightsPlugin:
             result = _light_reply(reply)
         return {
             **result,
-            "requested_front": front,
-            "requested_rear": rear,
+            "requested_front": front_on,
+            "requested_rear": rear_on,
             "physical_state_confirmed": False,
         }
 

@@ -328,7 +328,7 @@ class LynxM20ContractTests(unittest.TestCase):
 
     def test_device_commands_use_documented_native_protocol(self):
         nodes = FakeNodes()
-        lights = m20.M20LightsPlugin(nodes).dispatch("lights", {"front": True, "rear": False})
+        lights = m20.M20LightsPlugin(nodes).dispatch("lights", {"front": "on", "rear": "off"})
         self.assertEqual((1101, 2, {"Front": 1, "Back": 0}), (lights["type"], lights["command"], lights["items"]))
         plugin = m20.M20DevicePlugin(nodes)
         mode = plugin.dispatch("mode", {"mode": "assist"})

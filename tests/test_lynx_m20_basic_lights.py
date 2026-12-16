@@ -22,7 +22,7 @@ class LightCommandTests(unittest.TestCase):
     def call(self, action, **arguments):
         return self.bundle.dispatch("lights", {"action": action, **arguments})
 
-    def test_boolean_inputs_are_sent_as_independent_vendor_fields(self):
+    def test_switch_dropdown_inputs_are_sent_as_independent_vendor_fields(self):
         self.native.request.return_value = {
             "PatrolDevice": {
                 "Type": 1101,
@@ -30,18 +30,21 @@ class LightCommandTests(unittest.TestCase):
                 "Items": {"ErrorCode": 0},
             }
         }
-        result = self.call("lights", front=False, rear=True)
+        result = self.call("lights", front="off", rear="on")
         self.native.request.assert_called_once_with(1101, 2, {"Front": 0, "Back": 1})
         self.assertEqual(0, result["PatrolDevice"]["Items"]["ErrorCode"])
         self.assertEqual("acknowledged", result["state"])
+        self.assertEqual((False, True), (result["requested_front"], result["requested_rear"]))
         self.assertFalse(result["physical_state_confirmed"])
 
-    def test_missing_or_coerced_values_do_not_send_a_command(self):
+    def test_missing_or_invalid_switch_values_do_not_send_a_command(self):
         for args in (
-            {"front": True},
-            {"front": "false", "rear": True},
-            {"front": False, "rear": 1},
-            {"front": None, "rear": False},
+            {"front": "on"},
+            {"front": "false", "rear": "on"},
+            {"front": "off", "rear": 1},
+            {"front": True, "rear": False},
+            {"front": None, "rear": "off"},
+            {"front": "ON", "rear": "off"},
         ):
             with self.subTest(args=args):
                 with self.assertRaises(ValueError):
@@ -56,10 +59,10 @@ class LightCommandTests(unittest.TestCase):
                 "Items": {"ErrorCode": 3},
             }
         }
-        rejected = self.call("lights", front=True, rear=False)
+        rejected = self.call("lights", front="on", rear="off")
         self.assertEqual(("rejected", 3), (rejected["state"], rejected["vendor_error_code"]))
         self.native.request.side_effect = TimeoutError
-        timeout = self.call("lights", front=True, rear=False)
+        timeout = self.call("lights", front="on", rear="off")
         self.assertEqual(("unconfirmed", "reply_timeout"), (timeout["state"], timeout["reason"]))
         self.assertFalse(timeout["physical_state_confirmed"])
 
@@ -74,7 +77,7 @@ class LightCommandTests(unittest.TestCase):
                 self.native.request.return_value = {
                     "PatrolDevice": {"Type": 1101, "Command": 2, "Items": items}
                 }
-                result = self.call("lights", front=True, rear=False)
+                result = self.call("lights", front="on", rear="off")
                 self.assertEqual(expected, result["state"])
                 self.assertEqual(
                     (True, False), (result["requested_front"], result["requested_rear"])
@@ -86,7 +89,7 @@ class LightCommandTests(unittest.TestCase):
             "PatrolDevice": {"Type": 1101, "Command": 2, "Items": {"ErrorCode": 0}},
             "ErrorCode": 9,
         }
-        result = self.call("lights", front=True, rear=False)
+        result = self.call("lights", front="on", rear="off")
         self.assertEqual("rejected", result["state"])
         self.assertEqual(9, result["vendor_error_code"])
 
@@ -99,6 +102,15 @@ class LightCommandTests(unittest.TestCase):
         self.assertEqual(["lights", "lights_status"], list(actions))
         self.assertEqual(["front", "rear"], actions["lights"]["params"])
         self.assertEqual([], actions["lights_status"]["params"])
+        for prop_name in ("front", "rear"):
+            prop = lights_schema["properties"][prop_name]
+            self.assertEqual("string", prop["type"])
+            self.assertEqual(["off", "on"], prop["enum"])
+            self.assertEqual("off", prop["default"])
+            self.assertEqual(
+                [{"const": "off", "title": "关"}, {"const": "on", "title": "开"}],
+                prop["oneOf"],
+            )
         self.assertEqual("ready", self.call("start")["state"])
         self.assertEqual("ready", self.call("info")["state"])
         self.assertEqual("idle", self.call("stop")["state"])
@@ -116,7 +128,7 @@ class LightCommandTests(unittest.TestCase):
         for action in ("lights", "lights_status"):
             with self.subTest(action=action):
                 with self.assertRaises(ValueError):
-                    self.bundle.dispatch("device", {"action": action, "front": True, "rear": False})
+                    self.bundle.dispatch("device", {"action": action, "front": "on", "rear": "off"})
         self.native.request.assert_not_called()
 
 
@@ -177,7 +189,7 @@ class LightStatusTests(unittest.TestCase):
         self.native.request(100, 100)
         self.assertEqual("reported", self.status()["state"])
         result = self.bundle.dispatch(
-            "lights", {"action": "lights", "front": False, "rear": False}
+            "lights", {"action": "lights", "front": "off", "rear": "off"}
         )
         self.assertEqual("transport_error", result["reason"])
         self.assertEqual("waiting", self.status()["state"])
@@ -197,7 +209,7 @@ class LightStatusTests(unittest.TestCase):
     def test_timeout_preserves_unsolicited_report_without_retrying(self):
         frame = encode_frame(42, 1002, 5, {"Led": {"Fill": {"Front": 0, "Back": 1}}})
         self.link.recv.side_effect = [frame, TimeoutError()]
-        result = self.bundle.dispatch("lights", {"action": "lights", "front": True, "rear": False})
+        result = self.bundle.dispatch("lights", {"action": "lights", "front": "on", "rear": "off"})
         self.assertEqual("unconfirmed", result["state"])
         self.link.sendall.assert_called_once()
         status = self.status()
