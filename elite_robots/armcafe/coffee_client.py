@@ -172,10 +172,13 @@ class CoffeeApiClient:
         self._multipart_requester = multipart_requester
         self._clock = clock
 
-        self.base_url = (
+        raw_base_url = (
             os.environ.get("ARMCAFE_API_BASE_URL")
-            or str(cfg.get("base_url", DEFAULT_BASE_URL))
+            or DEFAULT_BASE_URL
         ).strip().rstrip("/")
+        if not raw_base_url.lower().startswith("https://"):
+            raise ValueError("ARMCAFE_API_BASE_URL must use https://")
+        self.base_url = raw_base_url
         self.account = (os.environ.get("ARMCAFE_ACCOUNT") or str(cfg.get("account", ""))).strip()
         self.password = (os.environ.get("ARMCAFE_PASSWORD") or str(cfg.get("password", ""))).strip()
         self.corp_uuid = (os.environ.get("ARMCAFE_CORP_UUID") or str(cfg.get("corp_uuid", ""))).strip()
@@ -210,7 +213,6 @@ class CoffeeApiClient:
     def reconfigure(
         self,
         *,
-        base_url: str | None = None,
         account: str | None = None,
         password: str | None = None,
         corp_uuid: str | None = None,
@@ -220,9 +222,6 @@ class CoffeeApiClient:
     ) -> dict[str, Any]:
         with self._lock:
             creds_changed = False
-            if base_url is not None and str(base_url).strip():
-                self.base_url = str(base_url).strip().rstrip("/")
-                creds_changed = True
             if account is not None:
                 new_acc = str(account).strip()
                 if new_acc and new_acc != self.account:

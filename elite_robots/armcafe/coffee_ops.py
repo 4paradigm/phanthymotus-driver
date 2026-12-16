@@ -15,36 +15,26 @@ if TYPE_CHECKING:
 # Device operations that physically cut power, stop operations, or move/reset the arm.
 DANGEROUS_DEVICE_OPERATIONS: frozenset[str] = frozenset({"poweroff", "armreset", "turnOff"})
 
-# All hardware-moving / power / cleaning ops blocked while an active brew is running.
-BREW_MUTEX_OPS: frozenset[str] = frozenset({"operate", "zero_init", "unit_door", "pump_clean"})
-
-
-def _require_confirm(args: dict[str, Any], label: str) -> None:
-    if not bool(args.get("confirm", False)):
-        raise ValueError(f"{label} requires confirm=True to execute")
-
 
 def dispatch_ops(plugin: CoffeePlugin, action: str, args: dict[str, Any]) -> dict[str, Any]:
     """Handle all coffee_ops actions on behalf of CoffeePlugin."""
     if action == "info":
-        with plugin._lock:
-            is_active = "coffee_ops" in plugin._active_tools
+        is_active = plugin.is_tool_active("coffee_ops")
         return {
             "state": "ready" if is_active else "idle",
             "tool": "coffee_ops",
             "configured": plugin.client.configured,
             "config": plugin.client.config_summary(),
             "supported_device_operations": sorted(SIMPLE_DEVICE_OPERATIONS),
+            "ops_password_configured": plugin.ops_password_configured,
             "supported_order_operations": sorted(ORDER_OPERATIONS),
         }
     if action == "start":
-        plugin._require_authenticated_for_start("coffee_ops")
-        with plugin._lock:
-            plugin._active_tools.add("coffee_ops")
+        plugin.require_authenticated_for_start("coffee_ops")
+        plugin.set_tool_active("coffee_ops", True)
         return {"state": "ready", "configured": plugin.client.configured}
     if action == "stop":
-        with plugin._lock:
-            plugin._active_tools.discard("coffee_ops")
+        plugin.set_tool_active("coffee_ops", False)
         return {"state": "idle"}
 
     eq_id = int(args["equipment_id"]) if args.get("equipment_id") is not None else None
@@ -60,9 +50,6 @@ def dispatch_ops(plugin: CoffeePlugin, action: str, args: dict[str, Any]) -> dic
         door = plugin.client.get_unit_door_status(equipment_id=eq_id)
         return {"state": "ok", "door": door}
 
-    if action in BREW_MUTEX_OPS:
-        plugin._ensure_no_active_brew(f"coffee_ops.{action}")
-
     if action == "operate":
         operation = str(args.get("operation") or "").strip()
         if operation not in SIMPLE_DEVICE_OPERATIONS:
@@ -70,28 +57,30 @@ def dispatch_ops(plugin: CoffeePlugin, action: str, args: dict[str, Any]) -> dic
                 f"unsupported operation {operation!r}; expected one of {sorted(SIMPLE_DEVICE_OPERATIONS)}"
             )
         if operation in DANGEROUS_DEVICE_OPERATIONS:
-            _require_confirm(args, f"operate({operation})")
-        res = plugin.client.operate_device(operation, equipment_id=eq_id)
+            plugin.verify_ops_password(args.get("ops_password"), f"operate({operation})")
+        with plugin.acquire_hardware_op("coffee_ops.operate"):
+            res = plugin.client.operate_device(operation, equipment_id=eq_id)
         return {"state": "ok", "operation": operation, "result": res}
     if action == "zero_init":
-        _require_confirm(args, "zero_init")
-        res = plugin.client.zero_init(equipment_id=eq_id)
+        plugin.verify_ops_password(args.get("ops_password"), "zero_init")
+        with plugin.acquire_hardware_op("coffee_ops.zero_init"):
+            res = plugin.client.zero_init(equipment_id=eq_id)
         return {"state": "ok", "result": res}
     if action == "unit_door":
         door_action = str(args.get("door_action") or "").strip().lower()
         if door_action not in ("open", "close"):
             raise ValueError("door_action must be 'open' or 'close'")
-        if door_action == "close" and not bool(args.get("confirm_force_close", False)):
-            raise ValueError(
-                "unit_door close requires confirm_force_close=True to confirm force-closing the unit door"
-            )
-        res = plugin.client.control_unit_door(door_action, equipment_id=eq_id)
+        if door_action == "close":
+            plugin.verify_ops_password(args.get("ops_password"), "unit_door(close)")
+        with plugin.acquire_hardware_op("coffee_ops.unit_door"):
+            res = plugin.client.control_unit_door(door_action, equipment_id=eq_id)
         return {"state": "ok", "door_action": door_action, "result": res}
     if action == "pump_clean":
         pumps = args.get("pumps")
         if not isinstance(pumps, list) or not pumps:
             raise ValueError("pumps must be a non-empty list of objects")
-        res = plugin.client.pump_clean(pumps, equipment_id=eq_id)
+        with plugin.acquire_hardware_op("coffee_ops.pump_clean"):
+            res = plugin.client.pump_clean(pumps, equipment_id=eq_id)
         return {"state": "ok", "result": res}
     if action == "set_welcome":
         if "is_welcome" not in args or args["is_welcome"] is None:
@@ -109,7 +98,7 @@ def dispatch_ops(plugin: CoffeePlugin, action: str, args: dict[str, Any]) -> dic
         )
         return {"state": "ok", "result": res}
     if action == "try_make":
-        return plugin._start_try_make(args)
+        return plugin.start_try_make(args)
 
     if action == "materials_list":
         items = plugin.client.query_materials(corp_uuid=corp_uuid, equipment_id=eq_id)
@@ -132,20 +121,20 @@ def dispatch_ops(plugin: CoffeePlugin, action: str, args: dict[str, Any]) -> dic
         )
         return {"state": "ok", "result": res}
     if action == "material_init":
-        _require_confirm(args, "material_init")
+        plugin.verify_ops_password(args.get("ops_password"), "material_init")
         res = plugin.client.init_equipment_materials(equipment_id=eq_id)
         return {"state": "ok", "result": res}
     if action == "material_delete":
         if args.get("material_id") is None:
             raise ValueError("material_id is required")
-        _require_confirm(args, "material_delete")
+        plugin.verify_ops_password(args.get("ops_password"), "material_delete")
         res = plugin.client.delete_material(int(args["material_id"]))
         return {"state": "ok", "result": res}
     if action == "material_save":
         payload = args.get("material_payload")
         if not isinstance(payload, dict) or not payload:
             raise ValueError("material_payload must be a non-empty object")
-        _require_confirm(args, "material_save")
+        plugin.verify_ops_password(args.get("ops_password"), "material_save")
         res = plugin.client.save_material(payload)
         return {"state": "ok", "result": res}
 
@@ -186,7 +175,7 @@ def dispatch_ops(plugin: CoffeePlugin, action: str, args: dict[str, Any]) -> dic
         otd_uuid = str(args.get("otd_uuid") or "").strip()
         if not order_uuid or not otd_uuid:
             raise ValueError("order_uuid and otd_uuid are required")
-        _require_confirm(args, "order_refund")
+        plugin.verify_ops_password(args.get("ops_password"), "order_refund")
         refund_type = str(args.get("refund_type") or "ITEM").strip() or "ITEM"
         res = plugin.client.refund_order(order_uuid, otd_uuid, refund_type=refund_type, corp_uuid=corp_uuid)
         return {"state": "ok", "order_uuid": order_uuid, "otd_uuid": otd_uuid, "result": res}
@@ -253,18 +242,18 @@ def dispatch_ops(plugin: CoffeePlugin, action: str, args: dict[str, Any]) -> dic
     if action == "print_image_delete":
         if args.get("image_id") is None:
             raise ValueError("image_id is required")
-        _require_confirm(args, "print_image_delete")
+        plugin.verify_ops_password(args.get("ops_password"), "print_image_delete")
         res = plugin.client.delete_print_image(int(args["image_id"]))
         return {"state": "ok", "result": res}
     if action == "print_images_batch_delete":
         image_ids = args.get("image_ids")
         if not isinstance(image_ids, list) or not image_ids:
             raise ValueError("image_ids must be a non-empty list")
-        _require_confirm(args, "print_images_batch_delete")
+        plugin.verify_ops_password(args.get("ops_password"), "print_images_batch_delete")
         res = plugin.client.batch_delete_print_images([int(i) for i in image_ids])
         return {"state": "ok", "result": res}
 
     if action == "prices_list":
-        return {"state": "ok", "overrides": plugin._price_overrides_snapshot()}
+        return {"state": "ok", "overrides": plugin.price_overrides_snapshot()}
 
     raise ValueError(f"unsupported coffee_ops action: {action}")

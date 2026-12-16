@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import contextlib
+import hmac
 import json
 import math
 import os
 import threading
 import time
 import uuid
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 from common.snapshot_archive import AdmittedAction, CompletionGate, acp_notify
 
@@ -31,7 +33,6 @@ else:
 
 TERMINAL_FAILURE_STATES = {"FAIL", "FAILED", "ERROR", "CANCEL", "CANCELED", "CANCELLED", "ABORTED"}
 _CONFIG_KEYS = (
-    "base_url",
     "account",
     "password",
     "corp_uuid",
@@ -39,6 +40,7 @@ _CONFIG_KEYS = (
     "equipment_id",
     "lang",
     "price_overrides_json",
+    "ops_password",
 )
 
 
@@ -118,8 +120,10 @@ class CoffeePlugin:
             raw_overrides = cfg.get("price_overrides_json", "")
         if raw_overrides is not None and str(raw_overrides).strip():
             self._apply_price_overrides_json(raw_overrides)
-        elif isinstance(cfg.get("price_overrides"), dict):
-            self._apply_price_overrides_json(cfg["price_overrides"])
+
+        env_ops_pwd = os.environ.get("ARMCAFE_OPS_PASSWORD")
+        raw_ops_pwd = env_ops_pwd if (env_ops_pwd is not None and env_ops_pwd.strip()) else cfg.get("ops_password", "")
+        self._ops_password: str = str(raw_ops_pwd or "").strip()
 
         self._topics = {
             "coffee_state": [
@@ -503,10 +507,55 @@ class CoffeePlugin:
                 return self._price_overrides_by_name[name_key]
         return float(menu_price)
 
-    def _ensure_no_active_brew(self, caller: str) -> None:
+    def is_tool_active(self, tool_name: str) -> bool:
+        with self._lock:
+            return tool_name in self._active_tools
+
+    def set_tool_active(self, tool_name: str, active: bool) -> None:
+        with self._lock:
+            if active:
+                self._active_tools.add(tool_name)
+            else:
+                self._active_tools.discard(tool_name)
+
+    def require_authenticated_for_start(self, tool_name: str) -> None:
+        self._require_authenticated_for_start(tool_name)
+
+    def price_overrides_snapshot(self) -> dict[str, Any]:
+        return self._price_overrides_snapshot()
+
+    def start_try_make(self, args: dict[str, Any]) -> dict[str, Any]:
+        return self._start_try_make(args)
+
+    @property
+    def ops_password_configured(self) -> bool:
+        with self._lock:
+            return bool(self._ops_password)
+
+    def verify_ops_password(self, provided: Any, label: str) -> None:
+        with self._lock:
+            expected = self._ops_password
+        if not expected:
+            raise ValueError(
+                f"{label} is disabled until ARMCAFE_OPS_PASSWORD or coffee_state.ops_password is configured"
+            )
+        candidate = str(provided or "").strip()
+        if not candidate or not hmac.compare_digest(candidate, expected):
+            raise ValueError(f"{label} requires valid ops_password")
+
+    @contextlib.contextmanager
+    def acquire_hardware_op(self, caller: str) -> Iterator[None]:
+        """Atomically reserve _order_in_progress for synchronous hardware O&M operations."""
         with self._lock:
             if self._order_in_progress or self._active_order is not None:
-                raise CoffeeBusyError(f"{caller} blocked while a coffee brew/order is in progress")
+                raise CoffeeBusyError(f"{caller} blocked while a coffee brew/order or hardware op is in progress")
+            self._order_in_progress = True
+        try:
+            yield
+        finally:
+            with self._lock:
+                if self._active_order is None:
+                    self._order_in_progress = False
 
     def _resolve_order_items(
         self,
@@ -689,17 +738,24 @@ class CoffeePlugin:
                 otd_states = dict(order_record["otd_states"])
                 try:
                     if otd_uuids:
+                        last_poll_error = ""
                         while not self._order_shutdown_event.is_set():
                             all_done = True
                             failed_uid = None
+                            transient_error = ""
                             for uid in otd_uuids:
                                 if otd_states[uid] == "SUCCESS":
                                     continue
-                                res = self.client.query_otd_status(
-                                    uid,
-                                    corp_uuid=corp_uuid,
-                                    equipment_id=equipment_id,
-                                )
+                                try:
+                                    res = self.client.query_otd_status(
+                                        uid,
+                                        corp_uuid=corp_uuid,
+                                        equipment_id=equipment_id,
+                                    )
+                                except Exception as exc:
+                                    transient_error = self._format_cloud_error(exc)
+                                    all_done = False
+                                    break
                                 st = str(res.get("makeState") or res.get("state") or "WAIT_MAKE").upper()
                                 otd_states[uid] = st
                                 if st in TERMINAL_FAILURE_STATES:
@@ -707,6 +763,10 @@ class CoffeePlugin:
                                     break
                                 if st != "SUCCESS":
                                     all_done = False
+                            if transient_error:
+                                last_poll_error = transient_error
+                            else:
+                                last_poll_error = ""
                             with self._lock:
                                 if self._active_order is not None:
                                     self._active_order["otd_states"] = dict(otd_states)
@@ -719,7 +779,13 @@ class CoffeePlugin:
                                 break
                             if time.time() >= deadline:
                                 final_status = "error"
-                                error_msg = f"order polling timed out after {timeout_s:g}s"
+                                if last_poll_error:
+                                    error_msg = (
+                                        f"order polling timed out after {timeout_s:g}s "
+                                        f"(last error: {last_poll_error})"
+                                    )
+                                else:
+                                    error_msg = f"order polling timed out after {timeout_s:g}s"
                                 break
                             self._order_shutdown_event.wait(self._order_poll_interval_s)
                         else:
@@ -836,26 +902,37 @@ class CoffeePlugin:
                 error_msg = ""
                 last_status: dict[str, Any] = {}
                 try:
-                    # Poll isBusy using semantic busy/idle fields until the machine returns
-                    # to idle after busy, or settles idle across consecutive checks.
+                    # Poll isBusy using semantic busy/idle fields: require observing busy
+                    # before reporting completed on return to idle, and tolerate transient
+                    # network/cloud errors until the polling deadline.
                     saw_busy = False
-                    idle_checks = 0
+                    last_poll_error = ""
                     while not self._order_shutdown_event.is_set():
                         self._order_shutdown_event.wait(self._order_poll_interval_s)
                         if self._order_shutdown_event.is_set():
                             final_status = "cancelled"
                             error_msg = "driver shut down during try_make polling"
                             break
-                        info = self.client.is_busy(corp_uuid=corp_uuid, equipment_id=eq_id)
+                        try:
+                            info = self.client.is_busy(corp_uuid=corp_uuid, equipment_id=eq_id)
+                            last_poll_error = ""
+                        except Exception as exc:
+                            last_poll_error = self._format_cloud_error(exc)
+                            if time.time() >= deadline:
+                                final_status = "error"
+                                error_msg = (
+                                    f"try_make polling timed out after {timeout_s:g}s "
+                                    f"(last error: {last_poll_error})"
+                                )
+                                break
+                            continue
                         last_status = info
                         with self._lock:
                             self._last_busy = info
                         if info.get("busy"):
                             saw_busy = True
-                            idle_checks = 0
                         elif info.get("idle"):
-                            idle_checks += 1
-                            if saw_busy or idle_checks >= 3:
+                            if saw_busy:
                                 final_status = "completed"
                                 break
                         else:
@@ -867,7 +944,10 @@ class CoffeePlugin:
                             break
                         if time.time() >= deadline:
                             final_status = "error"
-                            error_msg = f"try_make polling timed out after {timeout_s:g}s"
+                            if not saw_busy:
+                                error_msg = f"try_make timed out after {timeout_s:g}s without machine entering busy state"
+                            else:
+                                error_msg = f"try_make polling timed out after {timeout_s:g}s"
                             break
                 except Exception as exc:
                     final_status = "error"
@@ -931,12 +1011,18 @@ class CoffeePlugin:
         if tool_name not in ("coffee_state", "coffee_menu", "coffee_maker", "coffee_ops"):
             return None
         if action in ("config", "start"):
+            if "base_url" in args and str(args.get("base_url") or "").strip():
+                raise ValueError("base_url can only be configured via ARMCAFE_API_BASE_URL environment variable")
             has_cfg_keys = any(k in args for k in _CONFIG_KEYS)
             if has_cfg_keys:
                 if "price_overrides_json" in args:
                     self._apply_price_overrides_json(args["price_overrides_json"])
+                if "ops_password" in args:
+                    new_ops_pwd = str(args.get("ops_password") or "").strip()
+                    if new_ops_pwd:
+                        with self._lock:
+                            self._ops_password = new_ops_pwd
                 summary = self.client.reconfigure(
-                    base_url=args.get("base_url"),
                     account=args.get("account"),
                     password=args.get("password"),
                     corp_uuid=args.get("corp_uuid"),

@@ -3,7 +3,6 @@ name: "Elite Robots ArmCafe 咖啡机驱动"
 ros_namespace: elite_armcafe
 
 coffee:
-  base_url: "https://coffee.qarmbot.cn/api"
   account: ""
   password: ""
   corp_uuid: ""
@@ -17,6 +16,7 @@ coffee:
   order_timeout_s: 600.0
   max_cups_per_order: 10
   price_overrides_json: ""
+  ops_password: ""
   upload_dir: ""
 
 ros:

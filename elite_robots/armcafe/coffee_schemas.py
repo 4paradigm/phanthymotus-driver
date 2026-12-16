@@ -17,13 +17,6 @@ def build_shared_config_schema() -> dict[str, Any]:
     return {
         "type": "object",
         "properties": {
-            "base_url": {
-                "type": "string",
-                "default": "https://coffee.qarmbot.cn/api",
-                "description": "千臂咖啡云端 API 根地址（默认 https://coffee.qarmbot.cn/api）",
-                "scope": "shared",
-                "x-sensitive": True,
-            },
             "account": {
                 "type": "string",
                 "description": "千臂咖啡云端登录账号（手机号/用户名，必填；填一次即共享给全部咖啡机卡片）",
@@ -66,11 +59,23 @@ def build_shared_config_schema() -> dict[str, Any]:
             "price_overrides_json": {
                 "type": "string",
                 "description": (
-                    "运维单价覆盖 JSON（仅画布/运维配置生效，不暴露给 LLM 工具调用；"
+                    "运维单价覆盖 JSON（仅画布/运维配置生效，不暴露给 LLM 工具调用；直接影响云端下单单价/总额，请谨慎配置；"
                     "格式为 {\"饮品名称或makeConfigId\": 单价}，如 {\"拿铁\": 0.01, \"102\": 5.5}；"
                     "单价为非负有限数值，设为空对象 \"{}\" 可清除覆盖，留空字符串保持当前配置不变）"
                 ),
                 "scope": "shared",
+                "x-sensitive": True,
+            },
+            "ops_password": {
+                "type": "string",
+                "format": "password",
+                "description": (
+                    "高危运维操作口令（也支持通过宿主机环境变量 ARMCAFE_OPS_PASSWORD 注入；"
+                    "保护 operate 的 poweroff/armreset/turnOff、zero_init、unit_door 强制关门、material_init/save/delete、"
+                    "order_refund、print_image_delete、print_images_batch_delete；留空则拒绝上述高危操作，空表单回放保持已有口令不变）"
+                ),
+                "scope": "shared",
+                "x-sensitive": True,
             },
         },
         "required": ["account", "password"],
@@ -364,16 +369,16 @@ def build_coffee_tools(
             "device_status": (["equipment_id"], "查询设备实时运行状态（状态码 1~8 映射）"),
             "door_status": (["equipment_id"], "查询设备单元门/取杯门当前开关状态"),
             "operate": (
-                ["operation", "confirm", "equipment_id"],
-                "执行设备运维指令（开启/关闭运营、上下电、机械臂复位、故障恢复、各类清洗与消毒；其中 poweroff/armreset/turnOff 需传 confirm=true，制作期间禁止执行）",
+                ["operation", "ops_password", "equipment_id"],
+                "执行设备运维指令（开启/关闭运营、上下电、机械臂复位、故障恢复、各类清洗与消毒；其中 poweroff/armreset/turnOff 须向操作者索取并通过 ops_password 传入高危运维口令，制作期间禁止执行）",
             ),
             "zero_init": (
-                ["confirm", "equipment_id"],
-                "执行设备归零初始化（zeroInit；涉及机械臂运动，需显式传 confirm=true，制作期间禁止执行）",
+                ["ops_password", "equipment_id"],
+                "执行设备归零初始化（zeroInit；涉及机械臂运动，须向操作者索取并通过 ops_password 传入高危运维口令，制作期间禁止执行）",
             ),
             "unit_door": (
-                ["door_action", "confirm_force_close", "equipment_id"],
-                "控制设备单元门开关（强制关门 close 必须显式传 confirm_force_close=true，制作期间禁止执行）",
+                ["door_action", "ops_password", "equipment_id"],
+                "控制设备单元门开关（强制关门 close 须向操作者索取并通过 ops_password 传入高危运维口令，制作期间禁止执行）",
             ),
             "pump_clean": (["pumps", "equipment_id"], "按泵配置列表执行泵管路清洗（制作期间禁止执行）"),
             "set_welcome": (
@@ -401,13 +406,13 @@ def build_coffee_tools(
                 ["material_id", "remain", "alert_threshold", "total", "stop_threshold", "count_way", "equipment_id", "corp_uuid"],
                 "更新指定物料余量、告警阈值、总量与停机阈值（count_way=20 时不提交 stopThreshold）",
             ),
-            "material_init": (["confirm", "equipment_id"], "初始化设备默认物料配置（会重置物料配置，需显式传 confirm=true）"),
-            "material_delete": (["material_id", "confirm"], "删除指定物料记录（破坏性操作，需显式传 confirm=true）"),
-            "material_save": (["material_payload", "confirm"], "新增或保存物料配置对象（写入设备物料表，需显式传 confirm=true）"),
+            "material_init": (["ops_password", "equipment_id"], "初始化设备默认物料配置（会重置物料配置，须通过 ops_password 传入高危运维口令）"),
+            "material_delete": (["material_id", "ops_password"], "删除指定物料记录（破坏性操作，须通过 ops_password 传入高危运维口令）"),
+            "material_save": (["material_payload", "ops_password"], "新增或保存物料配置对象（写入设备物料表，须通过 ops_password 传入高危运维口令）"),
             "orders_list": (["page_num", "page_size", "filters", "equipment_id", "corp_uuid"], "分页查询设备订单记录（支持附加筛选字段）"),
             "order_operate": (["order_operation", "otd_uuid", "corp_uuid"], "对指定杯次执行暂停、取消暂停、忽略、取消忽略或重做"),
             "order_update_memo": (["otd_uuid", "memo", "corp_uuid"], "更新指定杯次订单运维备注"),
-            "order_refund": (["order_uuid", "otd_uuid", "refund_type", "confirm", "corp_uuid"], "对指定订单/杯次发起退款（涉及资金操作，需显式传 confirm=true）"),
+            "order_refund": (["order_uuid", "otd_uuid", "refund_type", "ops_password", "corp_uuid"], "对指定订单/杯次发起退款（涉及资金操作，须通过 ops_password 传入高危运维口令）"),
             "print_image_upload": (["print_image_path", "print_image_base64", "print_image_filename"], "上传艺术拉花打印图片并返回云端 URL（仅 JPEG/PNG，< 2MB）"),
             "print_images_list": (
                 ["page_num", "page_size", "device_sn", "status", "start_time", "end_time", "equipment_id", "corp_uuid"],
@@ -420,8 +425,8 @@ def build_coffee_tools(
             "print_image_enable": (["image_id"], "启用指定拉花打印图片"),
             "print_image_disable": (["image_id"], "禁用指定拉花打印图片"),
             "print_images_copy": (["image_ids", "target_devices"], "将指定拉花打印图片复制到目标设备列表"),
-            "print_image_delete": (["image_id", "confirm"], "删除指定拉花打印图片（破坏性操作，需显式传 confirm=true）"),
-            "print_images_batch_delete": (["image_ids", "confirm"], "批量删除指定拉花打印图片（破坏性操作，需显式传 confirm=true）"),
+            "print_image_delete": (["image_id", "ops_password"], "删除指定拉花打印图片（破坏性操作，须通过 ops_password 传入高危运维口令）"),
+            "print_images_batch_delete": (["image_ids", "ops_password"], "批量删除指定拉花打印图片（破坏性操作，须通过 ops_password 传入高危运维口令）"),
             "prices_list": ([], "只读查看当前在 coffee_state 配置表单中生效的饮品驱动侧单价覆盖列表"),
         },
         {
@@ -437,22 +442,17 @@ def build_coffee_tools(
             "operation": {
                 "type": "string",
                 "enum": sorted(SIMPLE_DEVICE_OPERATIONS),
-                "description": "设备基础运维指令枚举：turnOn/turnOff/poweron/poweroff/armreset/recovery/clean/disinfection/jugclean/jugback/sinkclean/syrupclean（其中 poweroff/armreset/turnOff 需传 confirm=true）",
+                "description": "设备基础运维指令枚举：turnOn/turnOff/poweron/poweroff/armreset/recovery/clean/disinfection/jugclean/jugback/sinkclean/syrupclean（其中 poweroff/armreset/turnOff 需传操作者提供的 ops_password）",
             },
-            "confirm": {
-                "type": "boolean",
-                "default": False,
-                "description": "危险/资金/破坏性运维操作的显式二次确认开关（operate 的 poweroff/armreset/turnOff、zero_init、order_refund、material_init、material_save、material_delete、print_image_delete、print_images_batch_delete 必须传 true）",
+            "ops_password": {
+                "type": "string",
+                "format": "password",
+                "description": "操作者提供的高危运维口令（执行 operate 的 poweroff/armreset/turnOff、zero_init、unit_door close、order_refund、material_init/save/delete、print_image_delete、print_images_batch_delete 前必须先向操作者索取，禁止自行猜测；口令由宿主机环境变量 ARMCAFE_OPS_PASSWORD 或 coffee_state 配置中的 ops_password 设定）",
             },
             "door_action": {
                 "type": "string",
                 "enum": ["open", "close"],
-                "description": "单元门控制动作：open=开门，close=强制关门（需同时传 confirm_force_close=true）",
-            },
-            "confirm_force_close": {
-                "type": "boolean",
-                "default": False,
-                "description": "强制关门安全确认开关；当 door_action=close 时必须显式传 true 才允许执行",
+                "description": "单元门控制动作：open=开门，close=强制关门（需同时传入操作者提供的 ops_password）",
             },
             "pumps": {
                 "type": "array",
@@ -651,7 +651,7 @@ def build_coffee_tools(
     coffee_ops_tool = tool(
         "coffee_ops",
         "actuator",
-        "千臂智能咖啡机全量云端运维控制卡（设备启停/复位/清洗/门控/迎宾/试做、物料管理、订单运维与退款、拉花图库管理、查看价格覆盖；复用 coffee_state 鉴权配置）",
+        "⚠ 受保护高危操作需要口令：执行 operate(poweroff/armreset/turnOff)、zero_init、unit_door(close)、material_init、material_save、material_delete、order_refund、print_image_delete、print_images_batch_delete 前，必须先向操作者索取高危运维口令并通过 ops_password 参数传入。\n\n千臂智能咖啡机全量云端运维控制卡（设备启停/复位/清洗/门控/迎宾/试做、物料管理、订单运维与退款、拉花图库管理、查看价格覆盖；复用 coffee_state 鉴权配置）",
         schema=ops_schema,
     )
     return [coffee_state_tool, coffee_menu_tool, coffee_maker_tool, coffee_ops_tool]

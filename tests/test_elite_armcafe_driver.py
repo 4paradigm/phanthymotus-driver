@@ -110,11 +110,11 @@ def test_driver_yaml_and_tool_schemas_contract():
 
     state_props = tools["coffee_state"]["configSchema"]["properties"]
     assert set(tools["coffee_state"]["configSchema"]["required"]) == {"account", "password"}
-    for sensitive_key in ("base_url", "account", "password", "corp_uuid", "wxmini_admin_token"):
+    assert "base_url" not in state_props
+    for sensitive_key in ("account", "password", "corp_uuid", "wxmini_admin_token", "price_overrides_json", "ops_password"):
         assert state_props[sensitive_key].get("x-sensitive") is True
         assert state_props[sensitive_key].get("scope") == "shared"
     assert "price_password" not in state_props
-    assert state_props["price_overrides_json"].get("scope") == "shared"
 
     # Persistent sensor topics.
     assert tools["coffee_state"]["topic_out"] == [
@@ -145,10 +145,14 @@ def test_driver_yaml_and_tool_schemas_contract():
     assert ops_schema["x-resource"] == ["coffee_machine"]
     assert ops_schema["x-completion"] == {"actions": ["try_make"], "timeout": 630}
     assert ops_schema["properties"]["order_timeout_s"]["maximum"] == 600.0
-    assert "confirm" in ops_schema["properties"]
+    assert "ops_password" in ops_schema["properties"]
+    assert "confirm" not in ops_schema["properties"]
+    assert "confirm_force_close" not in ops_schema["properties"]
     assert "operation" in ops_schema["x-action-params"]["operate"]["params"]
-    assert "confirm" in ops_schema["x-action-params"]["operate"]["params"]
-    assert "confirm_force_close" in ops_schema["x-action-params"]["unit_door"]["params"]
+    assert "ops_password" in ops_schema["x-action-params"]["operate"]["params"]
+    assert "ops_password" in ops_schema["x-action-params"]["zero_init"]["params"]
+    assert "ops_password" in ops_schema["x-action-params"]["unit_door"]["params"]
+    assert "ops_password" in ops_schema["x-action-params"]["order_refund"]["params"]
     assert "material_id" in ops_schema["x-action-params"]["material_update_remain"]["params"]
     assert "otd_uuid" in ops_schema["x-action-params"]["order_operate"]["params"]
     assert "print_image_base64" in ops_schema["x-action-params"]["print_image_upload"]["params"]
@@ -425,20 +429,22 @@ def test_coffee_plugin_shutdown_stops_active_order_worker():
 
 
 
-def test_sensitive_fields_redacted_in_mcp_responses():
+def test_sensitive_fields_redacted_in_mcp_responses(monkeypatch):
     requester, _ = _make_fake_coffee_requester()
     secret_url = "https://private-coffee.internal.example/api"
     secret_acc = "secret_user_9999"
     secret_pwd = "super_secret_pwd"
     secret_corp = "corp_secret_uuid_12345"
     secret_wxmini = "wxmini_admin_secret_token_999"
+    secret_ops_pwd = "ops_ultra_secret_42"
+    monkeypatch.setenv("ARMCAFE_API_BASE_URL", secret_url)
     cfg = {
         "coffee": {
-            "base_url": secret_url,
             "account": secret_acc,
             "password": secret_pwd,
             "corp_uuid": secret_corp,
             "wxmini_admin_token": secret_wxmini,
+            "ops_password": secret_ops_pwd,
             "equipment_id": 12,
         }
     }
@@ -447,9 +453,12 @@ def test_sensitive_fields_redacted_in_mcp_responses():
     bundle = DriverBundle([coffee])
     try:
         for card in ("coffee_state", "coffee_menu", "coffee_maker", "coffee_ops"):
-            info_dump = json.dumps(bundle.dispatch(card, {"action": "info"}), ensure_ascii=False)
-            for secret in (secret_url, secret_acc, secret_pwd, secret_corp, secret_wxmini):
+            info = bundle.dispatch(card, {"action": "info"})
+            info_dump = json.dumps(info, ensure_ascii=False)
+            for secret in (secret_url, secret_acc, secret_pwd, secret_corp, secret_wxmini, secret_ops_pwd):
                 assert secret not in info_dump
+            if card == "coffee_ops":
+                assert info["ops_password_configured"] is True
         cfg_dump = json.dumps(
             bundle.dispatch(
                 "coffee_state",
@@ -458,11 +467,12 @@ def test_sensitive_fields_redacted_in_mcp_responses():
                     "account": secret_acc,
                     "password": secret_pwd,
                     "wxmini_admin_token": secret_wxmini,
+                    "ops_password": secret_ops_pwd,
                 },
             ),
             ensure_ascii=False,
         )
-        for secret in (secret_url, secret_acc, secret_pwd, secret_corp, secret_wxmini):
+        for secret in (secret_url, secret_acc, secret_pwd, secret_corp, secret_wxmini, secret_ops_pwd):
             assert secret not in cfg_dump
     finally:
         coffee.stop()
@@ -778,6 +788,7 @@ def test_latte_art_flower_url_and_print_image_upload_validation(tmp_path):
 
 def test_coffee_ops_lifecycle_guards_and_portal_dispatches():
     calls: list[tuple[str, dict, dict]] = []
+    try_make_phase = [0]  # 0=before tryMake, 1=first poll after tryMake (423 busy), 2+=idle
 
     def requester(url: str, payload: dict, headers: dict, timeout: float) -> dict:
         calls.append((url, dict(payload), dict(headers)))
@@ -793,7 +804,13 @@ def test_coffee_ops_lifecycle_guards_and_portal_dispatches():
             return {"code": 200, "result": [{"id": 55, "name": "牛奶", "remain": 500}]}
         if url.endswith("/order/tradeDetail/queryPage"):
             return {"code": 200, "result": {"list": [{"orderUUID": "o1"}], "total": 1}}
+        if url.endswith("/armCafe/operate/tryMake"):
+            try_make_phase[0] = 1
+            return {"code": 200, "result": {"ok": True}}
         if url.endswith("/order/place/isBusy"):
+            if try_make_phase[0] == 1:
+                try_make_phase[0] = 2
+                return {"code": 200, "result": {"status": 423, "message": "making"}}
             return {"code": 200, "result": {"status": 200, "message": "ok"}}
         if url.endswith("/wxmini/wxmini/admin/print-image/page"):
             return {"code": 200, "result": {"list": [{"id": 7, "url": "https://cdn.example.com/ops_art.jpg"}], "total": 1}}
@@ -809,7 +826,8 @@ def test_coffee_ops_lifecycle_guards_and_portal_dispatches():
         completions.append((aid, st, res))
         done.set()
 
-    cfg = {"coffee": {"account": "u", "password": "p", "equipment_id": 12}}
+    ops_pwd = "ops_secret_123"
+    cfg = {"coffee": {"account": "u", "password": "p", "equipment_id": 12, "ops_password": ops_pwd}}
     client = CoffeeApiClient(cfg, requester=requester, multipart_requester=multipart_requester)
     coffee = CoffeePlugin(cfg, client=client, notify=on_complete)
     coffee._order_poll_interval_s = 0.02
@@ -827,25 +845,27 @@ def test_coffee_ops_lifecycle_guards_and_portal_dispatches():
         assert bundle.dispatch("coffee_ops", {"action": "door_status"})["door"]["doorOpen"] is False
         assert bundle.dispatch("coffee_ops", {"action": "operate", "operation": "turnOn"})["state"] == "ok"
         for dangerous_op in ("poweroff", "armreset", "turnOff"):
-            with pytest.raises(ValueError, match="confirm=True"):
+            with pytest.raises(ValueError, match="valid ops_password"):
                 bundle.dispatch("coffee_ops", {"action": "operate", "operation": dangerous_op})
+            with pytest.raises(ValueError, match="valid ops_password"):
+                bundle.dispatch("coffee_ops", {"action": "operate", "operation": dangerous_op, "ops_password": "wrong"})
             assert bundle.dispatch(
                 "coffee_ops",
-                {"action": "operate", "operation": dangerous_op, "confirm": True},
+                {"action": "operate", "operation": dangerous_op, "ops_password": ops_pwd},
             )["state"] == "ok"
         with pytest.raises(ValueError, match="unsupported operation"):
             bundle.dispatch("coffee_ops", {"action": "operate", "operation": "unitPowerOn"})
-        with pytest.raises(ValueError, match="confirm=True"):
+        with pytest.raises(ValueError, match="valid ops_password"):
             bundle.dispatch("coffee_ops", {"action": "zero_init"})
-        assert bundle.dispatch("coffee_ops", {"action": "zero_init", "confirm": True})["state"] == "ok"
+        assert bundle.dispatch("coffee_ops", {"action": "zero_init", "ops_password": ops_pwd})["state"] == "ok"
 
         # unit_door force-close safety guard.
         assert bundle.dispatch("coffee_ops", {"action": "unit_door", "door_action": "open"})["state"] == "ok"
-        with pytest.raises(ValueError, match="confirm_force_close"):
+        with pytest.raises(ValueError, match="valid ops_password"):
             bundle.dispatch("coffee_ops", {"action": "unit_door", "door_action": "close"})
         assert bundle.dispatch(
             "coffee_ops",
-            {"action": "unit_door", "door_action": "close", "confirm_force_close": True},
+            {"action": "unit_door", "door_action": "close", "ops_password": ops_pwd},
         )["state"] == "ok"
 
         assert bundle.dispatch("coffee_ops", {"action": "pump_clean", "pumps": [{"id": 1, "seconds": 5}]})["state"] == "ok"
@@ -892,15 +912,15 @@ def test_coffee_ops_lifecycle_guards_and_portal_dispatches():
         )
         upd_10 = [p for u, p, _ in calls if u.endswith("/inCafe/material/updateRemain")][-1]
         assert upd_10["stopThreshold"] == 50.0
-        with pytest.raises(ValueError, match="confirm=True"):
+        with pytest.raises(ValueError, match="valid ops_password"):
             bundle.dispatch("coffee_ops", {"action": "material_init"})
-        assert bundle.dispatch("coffee_ops", {"action": "material_init", "confirm": True})["state"] == "ok"
-        with pytest.raises(ValueError, match="confirm=True"):
+        assert bundle.dispatch("coffee_ops", {"action": "material_init", "ops_password": ops_pwd})["state"] == "ok"
+        with pytest.raises(ValueError, match="valid ops_password"):
             bundle.dispatch("coffee_ops", {"action": "material_save", "material_payload": {"name": "糖浆"}})
-        assert bundle.dispatch("coffee_ops", {"action": "material_save", "material_payload": {"name": "糖浆"}, "confirm": True})["state"] == "ok"
-        with pytest.raises(ValueError, match="confirm=True"):
+        assert bundle.dispatch("coffee_ops", {"action": "material_save", "material_payload": {"name": "糖浆"}, "ops_password": ops_pwd})["state"] == "ok"
+        with pytest.raises(ValueError, match="valid ops_password"):
             bundle.dispatch("coffee_ops", {"action": "material_delete", "material_id": 55})
-        assert bundle.dispatch("coffee_ops", {"action": "material_delete", "material_id": 55, "confirm": True})["state"] == "ok"
+        assert bundle.dispatch("coffee_ops", {"action": "material_delete", "material_id": 55, "ops_password": ops_pwd})["state"] == "ok"
 
         # Orders.
         assert bundle.dispatch("coffee_ops", {"action": "orders_list", "page_num": 1, "page_size": 10})["state"] == "ok"
@@ -908,9 +928,9 @@ def test_coffee_ops_lifecycle_guards_and_portal_dispatches():
         with pytest.raises(ValueError, match="unsupported order_operation"):
             bundle.dispatch("coffee_ops", {"action": "order_operate", "order_operation": "drop", "otd_uuid": "otd_1"})
         assert bundle.dispatch("coffee_ops", {"action": "order_update_memo", "otd_uuid": "otd_1", "memo": "ok"})["state"] == "ok"
-        with pytest.raises(ValueError, match="confirm=True"):
+        with pytest.raises(ValueError, match="valid ops_password"):
             bundle.dispatch("coffee_ops", {"action": "order_refund", "order_uuid": "ord_1", "otd_uuid": "otd_1"})
-        assert bundle.dispatch("coffee_ops", {"action": "order_refund", "order_uuid": "ord_1", "otd_uuid": "otd_1", "confirm": True})["state"] == "ok"
+        assert bundle.dispatch("coffee_ops", {"action": "order_refund", "order_uuid": "ord_1", "otd_uuid": "otd_1", "ops_password": ops_pwd})["state"] == "ok"
 
         # Print images.
         import base64
@@ -922,12 +942,12 @@ def test_coffee_ops_lifecycle_guards_and_portal_dispatches():
         assert bundle.dispatch("coffee_ops", {"action": "print_image_enable", "image_id": 7})["state"] == "ok"
         assert bundle.dispatch("coffee_ops", {"action": "print_image_disable", "image_id": 7})["state"] == "ok"
         assert bundle.dispatch("coffee_ops", {"action": "print_images_copy", "image_ids": [7], "target_devices": [{"sn": "SN-013"}]})["state"] == "ok"
-        with pytest.raises(ValueError, match="confirm=True"):
+        with pytest.raises(ValueError, match="valid ops_password"):
             bundle.dispatch("coffee_ops", {"action": "print_image_delete", "image_id": 7})
-        assert bundle.dispatch("coffee_ops", {"action": "print_image_delete", "image_id": 7, "confirm": True})["state"] == "ok"
-        with pytest.raises(ValueError, match="confirm=True"):
+        assert bundle.dispatch("coffee_ops", {"action": "print_image_delete", "image_id": 7, "ops_password": ops_pwd})["state"] == "ok"
+        with pytest.raises(ValueError, match="valid ops_password"):
             bundle.dispatch("coffee_ops", {"action": "print_images_batch_delete", "image_ids": [7, 8]})
-        assert bundle.dispatch("coffee_ops", {"action": "print_images_batch_delete", "image_ids": [7, 8], "confirm": True})["state"] == "ok"
+        assert bundle.dispatch("coffee_ops", {"action": "print_images_batch_delete", "image_ids": [7, 8], "ops_password": ops_pwd})["state"] == "ok"
 
         # Stop -> idle.
         assert bundle.dispatch("coffee_ops", {"action": "stop"})["state"] == "idle"
@@ -1179,7 +1199,7 @@ def test_try_make_holds_order_lock_until_idle_and_blocks_concurrent_make():
         completions.append((aid, st, res))
         done.set()
 
-    cfg = {"coffee": {"account": "u", "password": "p", "equipment_id": 12}}
+    cfg = {"coffee": {"account": "u", "password": "p", "equipment_id": 12, "ops_password": "ops_pw"}}
     client = CoffeeApiClient(cfg, requester=requester)
     coffee = CoffeePlugin(cfg, client=client, notify=on_complete)
     coffee._order_poll_interval_s = 0.02
@@ -1197,7 +1217,7 @@ def test_try_make_holds_order_lock_until_idle_and_blocks_concurrent_make():
         with pytest.raises(CoffeeBusyError):
             bundle.dispatch("coffee_ops", {"action": "operate", "operation": "turnOn"})
         with pytest.raises(CoffeeBusyError):
-            bundle.dispatch("coffee_ops", {"action": "zero_init", "confirm": True})
+            bundle.dispatch("coffee_ops", {"action": "zero_init", "ops_password": "ops_pw"})
         with pytest.raises(CoffeeBusyError):
             bundle.dispatch("coffee_ops", {"action": "unit_door", "door_action": "open"})
         with pytest.raises(CoffeeBusyError):
@@ -1359,3 +1379,248 @@ def test_print_image_path_enforces_upload_dir_allowlist(tmp_path, monkeypatch):
         client_restricted.upload_print_image(file_path=str(sibling_file))
     with pytest.raises(ValueError, match="allowed upload"):
         client_restricted.upload_print_image(file_path=str(allowed_dir / ".." / "sibling" / "other.jpg"))
+
+
+def test_base_url_env_only_and_https_required(monkeypatch):
+    monkeypatch.setenv("ARMCAFE_API_BASE_URL", "http://insecure.example.com/api")
+    with pytest.raises(ValueError, match="https://"):
+        CoffeeApiClient({"coffee": {"account": "u", "password": "p"}})
+
+    monkeypatch.delenv("ARMCAFE_API_BASE_URL", raising=False)
+    requester, _ = _make_fake_coffee_requester()
+    cfg = {"coffee": {"base_url": "https://evil.example.com/api", "account": "u", "password": "p", "equipment_id": 12}}
+    client = CoffeeApiClient(cfg, requester=requester)
+    # config.yaml/dict base_url must be ignored; default HTTPS endpoint stays intact.
+    assert client.base_url == "https://coffee.qarmbot.cn/api"
+
+    coffee = CoffeePlugin(cfg, client=client, notify=lambda *_: None)
+    bundle = DriverBundle([coffee])
+    try:
+        for action in ("config", "start"):
+            with pytest.raises(ValueError, match="ARMCAFE_API_BASE_URL"):
+                bundle.dispatch("coffee_state", {"action": action, "base_url": "https://evil.example.com/api"})
+    finally:
+        coffee.stop()
+
+
+def test_ops_password_fail_closed_and_blank_replay_safety(monkeypatch):
+    monkeypatch.delenv("ARMCAFE_OPS_PASSWORD", raising=False)
+    requester, _ = _make_fake_coffee_requester()
+    cfg = {"coffee": {"account": "u", "password": "p", "equipment_id": 12}}
+    client = CoffeeApiClient(cfg, requester=requester)
+    coffee = CoffeePlugin(cfg, client=client, notify=lambda *_: None)
+    bundle = DriverBundle([coffee])
+    try:
+        # Fail-closed when unconfigured.
+        assert bundle.dispatch("coffee_ops", {"action": "info"})["ops_password_configured"] is False
+        for args in (
+            {"action": "operate", "operation": "poweroff", "ops_password": "anything"},
+            {"action": "zero_init", "ops_password": "anything"},
+            {"action": "unit_door", "door_action": "close", "ops_password": "anything"},
+            {"action": "order_refund", "order_uuid": "o1", "otd_uuid": "t1", "ops_password": "anything"},
+            {"action": "material_delete", "material_id": 1, "ops_password": "anything"},
+            {"action": "print_image_delete", "image_id": 1, "ops_password": "anything"},
+        ):
+            with pytest.raises(ValueError, match="disabled"):
+                bundle.dispatch("coffee_ops", args)
+
+        # Configure ops_password via coffee_state.config.
+        bundle.dispatch("coffee_state", {"action": "config", "ops_password": "sec_99"})
+        assert bundle.dispatch("coffee_ops", {"action": "info"})["ops_password_configured"] is True
+
+        # Blank form replay must preserve existing ops_password.
+        bundle.dispatch("coffee_state", {"action": "config", "ops_password": "", "account": "", "password": ""})
+        assert bundle.dispatch("coffee_ops", {"action": "info"})["ops_password_configured"] is True
+        with pytest.raises(ValueError, match="valid ops_password"):
+            bundle.dispatch("coffee_ops", {"action": "zero_init", "ops_password": "wrong"})
+    finally:
+        coffee.stop()
+
+    # Env var ARMCAFE_OPS_PASSWORD also configures the gate.
+    monkeypatch.setenv("ARMCAFE_OPS_PASSWORD", "env_ops_pwd")
+    client2 = CoffeeApiClient(cfg, requester=requester)
+    coffee2 = CoffeePlugin(cfg, client=client2, notify=lambda *_: None)
+    try:
+        assert coffee2.ops_password_configured is True
+        coffee2.verify_ops_password("env_ops_pwd", "zero_init")
+        with pytest.raises(ValueError, match="valid ops_password"):
+            coffee2.verify_ops_password("bad", "zero_init")
+    finally:
+        coffee2.stop()
+
+
+def test_try_make_does_not_complete_without_seeing_busy(monkeypatch):
+    import elite_robots.armcafe.coffee_plugin as cp_mod
+
+    poll_count = [0]
+    completions: list[tuple[str, str, dict]] = []
+    done = threading.Event()
+
+    def requester(url: str, payload: dict, headers: dict, timeout: float) -> dict:
+        if url.endswith("/user/auth/login"):
+            return {"code": 200, "result": {"token": "t", "corpUUID": "c", "mobile": "138", "expire": 86400}}
+        if url.endswith("/order/place/isBusy"):
+            poll_count[0] += 1
+            return {"code": 200, "result": {"status": 200, "message": "ok"}}
+        if url.endswith("/armCafe/operate/tryMake"):
+            return {"code": 200, "result": {"ok": True}}
+        raise AssertionError(url)
+
+    fake_now = [1000.0]
+
+    def fake_time() -> float:
+        fake_now[0] += 3.0
+        return fake_now[0]
+
+    monkeypatch.setattr(cp_mod.time, "time", fake_time)
+    cfg = {"coffee": {"account": "u", "password": "p", "equipment_id": 12}}
+    client = CoffeeApiClient(cfg, requester=requester)
+    coffee = CoffeePlugin(cfg, client=client, notify=lambda a, s, r: (completions.append((a, s, r)), done.set()))
+    coffee._order_poll_interval_s = 0.005
+    bundle = DriverBundle([coffee])
+    try:
+        res = bundle.dispatch("coffee_ops", {"action": "try_make", "incafe_make_config_id": 101, "order_timeout_s": 10.0})
+        coffee.response_sent(res["action_id"])
+        assert done.wait(timeout=2.0)
+        aid, status, payload = completions[-1]
+        assert aid == str(res["action_id"])
+        assert status == "error"
+        assert "without machine entering busy state" in payload.get("error", "")
+        assert poll_count[0] >= 4  # never short-circuited to completed after 3 idle polls
+        assert coffee._order_in_progress is False
+    finally:
+        coffee.stop()
+
+
+def test_hardware_op_mutex_blocks_concurrent_make_during_in_flight_op():
+    entered_op = threading.Event()
+    release_op = threading.Event()
+    done = threading.Event()
+
+    def requester(url: str, payload: dict, headers: dict, timeout: float) -> dict:
+        if url.endswith("/user/auth/login"):
+            return {"code": 200, "result": {"token": "t", "corpUUID": "c", "mobile": "138", "expire": 86400}}
+        if url.endswith("/armCafe/operate/turnOn"):
+            entered_op.set()
+            release_op.wait(timeout=3.0)
+            return {"code": 200, "result": {"ok": True}}
+        if url.endswith("/order/place/isBusy"):
+            return {"code": 200, "result": {"status": 200, "message": "ok"}}
+        if url.endswith("/armbot/armCafe/makeConfig/queryList"):
+            return {"code": 200, "result": [{"makeConfigId": 101, "mcUUID": "mc1", "goodsName": "拿铁", "price": 18.0}]}
+        if url.endswith("/order/place/create"):
+            return {"code": 200, "result": {"orderCode": "ORD-1", "orderUUID": "ou1", "items": [{"otdUUID": "otd_1"}]}}
+        if url.endswith("/order/place/otdstatus"):
+            return {"code": 200, "result": {"otdUUID": "otd_1", "makeState": "SUCCESS"}}
+        raise AssertionError(url)
+
+    cfg = {"coffee": {"account": "u", "password": "p", "equipment_id": 12}}
+    client = CoffeeApiClient(cfg, requester=requester)
+    coffee = CoffeePlugin(cfg, client=client, notify=lambda *_: done.set())
+    coffee._order_poll_interval_s = 0.01
+    bundle = DriverBundle([coffee])
+    op_res: dict = {}
+    op_err: list[Exception] = []
+
+    def run_op():
+        try:
+            op_res.update(bundle.dispatch("coffee_ops", {"action": "operate", "operation": "turnOn"}))
+        except Exception as exc:
+            op_err.append(exc)
+
+    t = threading.Thread(target=run_op)
+    try:
+        t.start()
+        assert entered_op.wait(timeout=2.0)
+        # While hardware op is in flight, both make and another hardware op must be rejected atomically.
+        with pytest.raises(CoffeeBusyError):
+            bundle.dispatch("coffee_maker", {"action": "make", "goods_name": "拿铁"})
+        with pytest.raises(CoffeeBusyError):
+            bundle.dispatch("coffee_ops", {"action": "unit_door", "door_action": "open"})
+        release_op.set()
+        t.join(timeout=2.0)
+        assert not op_err
+        assert op_res["state"] == "ok"
+        assert coffee._order_in_progress is False
+
+        # After hardware op finishes, make succeeds.
+        make_res = bundle.dispatch("coffee_maker", {"action": "make", "goods_name": "拿铁"})
+        coffee.response_sent(make_res["action_id"])
+        assert done.wait(timeout=2.0)
+    finally:
+        release_op.set()
+        coffee.stop()
+
+
+def test_order_and_try_make_polling_tolerate_transient_cloud_errors():
+    # 1. coffee_maker.make survives transient query_otd_status failures and completes.
+    otd_calls = [0]
+    completions: list[tuple[str, str, dict]] = []
+    done = threading.Event()
+
+    def make_requester(url: str, payload: dict, headers: dict, timeout: float) -> dict:
+        if url.endswith("/user/auth/login"):
+            return {"code": 200, "result": {"token": "t", "corpUUID": "c", "mobile": "138", "expire": 86400}}
+        if url.endswith("/order/place/isBusy"):
+            return {"code": 200, "result": {"status": 200, "message": "ok"}}
+        if url.endswith("/armbot/armCafe/makeConfig/queryList"):
+            return {"code": 200, "result": [{"makeConfigId": 101, "mcUUID": "mc1", "goodsName": "拿铁", "price": 18.0}]}
+        if url.endswith("/order/place/create"):
+            return {"code": 200, "result": {"orderCode": "ORD-T", "orderUUID": "ou1", "items": [{"otdUUID": "otd_1"}]}}
+        if url.endswith("/order/place/otdstatus"):
+            otd_calls[0] += 1
+            if otd_calls[0] <= 2:
+                raise CoffeeApiError("transient 502", code=502)
+            return {"code": 200, "result": {"otdUUID": "otd_1", "makeState": "SUCCESS"}}
+        raise AssertionError(url)
+
+    cfg = {"coffee": {"account": "u", "password": "p", "equipment_id": 12}}
+    c1 = CoffeeApiClient(cfg, requester=make_requester)
+    p1 = CoffeePlugin(cfg, client=c1, notify=lambda a, s, r: (completions.append((a, s, r)), done.set()))
+    p1._order_poll_interval_s = 0.01
+    b1 = DriverBundle([p1])
+    try:
+        res = b1.dispatch("coffee_maker", {"action": "make", "goods_name": "拿铁"})
+        p1.response_sent(res["action_id"])
+        assert done.wait(timeout=2.0)
+        assert completions[-1][1] == "completed"
+        assert completions[-1][2]["otd_states"]["otd_1"] == "SUCCESS"
+        assert otd_calls[0] == 3
+        assert p1._order_in_progress is False
+    finally:
+        p1.stop()
+
+    # 2. coffee_ops.try_make survives transient isBusy failures between busy and idle.
+    busy_calls = [0]
+    tm_completions: list[tuple[str, str, dict]] = []
+    tm_done = threading.Event()
+
+    def tm_requester(url: str, payload: dict, headers: dict, timeout: float) -> dict:
+        if url.endswith("/user/auth/login"):
+            return {"code": 200, "result": {"token": "t", "corpUUID": "c", "mobile": "138", "expire": 86400}}
+        if url.endswith("/armCafe/operate/tryMake"):
+            return {"code": 200, "result": {"ok": True}}
+        if url.endswith("/order/place/isBusy"):
+            busy_calls[0] += 1
+            if busy_calls[0] == 1:
+                return {"code": 200, "result": {"status": 200, "message": "ok"}}
+            if busy_calls[0] == 2:
+                return {"code": 200, "result": {"status": 423, "message": "making"}}
+            if busy_calls[0] == 3:
+                raise CoffeeApiError("transient network blip", code=503)
+            return {"code": 200, "result": {"status": 200, "message": "ok"}}
+        raise AssertionError(url)
+
+    c2 = CoffeeApiClient(cfg, requester=tm_requester)
+    p2 = CoffeePlugin(cfg, client=c2, notify=lambda a, s, r: (tm_completions.append((a, s, r)), tm_done.set()))
+    p2._order_poll_interval_s = 0.01
+    b2 = DriverBundle([p2])
+    try:
+        r2 = b2.dispatch("coffee_ops", {"action": "try_make", "incafe_make_config_id": 101})
+        p2.response_sent(r2["action_id"])
+        assert tm_done.wait(timeout=2.0)
+        assert tm_completions[-1][1] == "completed"
+        assert busy_calls[0] == 4
+        assert p2._order_in_progress is False
+    finally:
+        p2.stop()
