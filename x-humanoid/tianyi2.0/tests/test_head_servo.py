@@ -944,3 +944,20 @@ def test_head_servo_rejects_command_missing_obs_stamp_ms(monkeypatch):
     assert plugin._counts["accepted"] == 0
     assert plugin._counts["rejected"] == 1
     plugin.stop()
+
+
+def test_head_servo_rejects_non_finite_head_status_position(monkeypatch):
+    pub, published = _install_fake_bodyctrl(monkeypatch)
+    now = [700.0]
+    monkeypatch.setattr(HS.time, "monotonic", lambda: now[0])
+    plugin = _make_plugin(dry_run=False)
+    plugin._cmd_pub = pub
+
+    plugin._on_head_status(_status_msg(roll=0.0, pitch=0.0, yaw=0.0))
+    plugin._on_power_status(_power_msg())
+    plugin._on_head_status(_status_msg(roll=0.0, pitch=float("nan"), yaw=0.0))
+
+    plugin._apply([0.0, 0.0, 0.0, 0.0, 0.2, 0.2])
+    assert len(published) == 0
+    assert plugin._last["verdict"] == "BLOCKED"
+    assert "missing motor 2" in plugin._last["reason"]

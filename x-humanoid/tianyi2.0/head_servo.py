@@ -71,17 +71,6 @@ DEFAULT_ANGULAR_ACCEL = 3.0
 DEFAULT_MAX_LEAD_DEG = 8.0
 MIN_MOTOR_SPD = 0.25
 
-CONFIG_KEYS = (
-    "dry_run",
-    "max_wy",
-    "max_wz",
-    "pitch_min_deg",
-    "pitch_max_deg",
-    "yaw_min_deg",
-    "yaw_max_deg",
-    "max_lead_deg",
-)
-
 
 def _positive(value, name: str, ceiling: float | None = None) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
@@ -662,7 +651,7 @@ class HeadServoPlugin:
         stop_ev = self._watchdog_stop
 
         def _loop():
-            interval = WATCHDOG_MS / 2000.0
+            interval = min(0.05, 1.0 / self._hz)
             while not stop_ev.wait(interval):
                 self._tick()
 
@@ -675,16 +664,23 @@ class HeadServoPlugin:
     def _on_head_status(self, msg):
         now = time.monotonic()
         with self._lock:
+            valid = False
             for motor in msg.status:
                 mid = int(motor.name)
                 if mid in (MOTOR_ROLL, MOTOR_PITCH, MOTOR_YAW):
+                    pos = float(motor.pos)
+                    if not math.isfinite(pos):
+                        self._head_status.pop(mid, None)
+                        continue
                     self._head_status[mid] = {
-                        "pos": float(motor.pos),
+                        "pos": pos,
                         "speed": float(motor.speed),
                         "current": float(motor.current),
                         "error": int(motor.error),
                     }
-            self._head_status_at = now
+                    valid = True
+            if valid:
+                self._head_status_at = now
 
     def _on_power_status(self, msg):
         now = time.monotonic()

@@ -650,7 +650,7 @@ The Agent Core Web Dashboard automatically selects a renderer based on the `form
 | `control/joint` | Control bar panel | `motus.control/1` joint modes |
 | (no hint) | Activity stream | Fallback when no format specified |
 
-The last three carry a declared schema rather than free-form JSON, and the port
+The last four carry a declared schema rather than free-form JSON, and the port
 format is what a *consumer* matches on when wiring a canvas — the renderer is
 incidental. `control/*` is an **input** port on a driver command card;
 `state/odom` is an output.
