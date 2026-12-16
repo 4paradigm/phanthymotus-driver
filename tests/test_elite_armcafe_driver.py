@@ -1751,7 +1751,7 @@ def test_coffee_live_menu_schema_resolution_and_make():
                 },
             }
         if url.endswith("/order/place/otdstatus"):
-            return {"code": 200, "result": {"status": "SUCCESS"}}
+            return {"code": 200, "result": {"makeState": "SUCCESS"}}
         return {"code": 200, "result": {}}
 
     cfg = {
