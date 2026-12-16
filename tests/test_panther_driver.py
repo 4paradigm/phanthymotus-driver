@@ -161,6 +161,33 @@ class PantherDriverTest(unittest.TestCase):
         self.assertFalse(device.lifting({"action": "stop"})["lift_active"])
         self.assertEqual(device.arm(arm_request)["state"], "queued")
 
+    def test_lift_reservation_blocks_gripper_commands_without_reverse_interlock(self):
+        device = object.__new__(device_module.PantherDevice)
+        device._arm_lock = threading.RLock()
+        device._cfg = {"plugins": {}}
+        device._ensure_motion_ready = lambda: None
+        device.controller_states = lambda: {
+            f"{side}_unix_gripper3_controller": "active" for side in ("left", "right")}
+        published = []
+        device._left_gripper_pub = device._right_gripper_pub = SimpleNamespace(publish=published.append)
+        modules = {}
+        for package, message in (("sensor_msgs", "JointState"), ("unix_msgs", "GripperCommand")):
+            modules[package] = ModuleType(package)
+            modules[f"{package}.msg"] = msg = ModuleType(f"{package}.msg")
+            modules[package].msg = msg
+            setattr(msg, message, SimpleNamespace)
+        with patch.dict(sys.modules, modules):
+            for published_at in (None, time.monotonic()):
+                device._lift_active = {"published_at": published_at}
+                with self.assertRaisesRegex(RuntimeError, "lifting is active"):
+                    device.gripper({"action": "close"})
+                self.assertEqual(device.gripper({"action": "stop"})["state"], "idle")
+            self.assertEqual(published, [])
+            device._lift_active = None
+            self.assertEqual(device.gripper({"action": "close"})["state"], "commanded")
+            self.assertEqual(len(published), 2)
+            self.assertIsNone(device._lift_active)
+
     def test_collision_gate_uses_config_and_rejects_unavailable_model(self):
         device = object.__new__(device_module.PantherDevice)
         device._collision_enabled = True

@@ -1695,11 +1695,17 @@ class PantherDevice:
         if not 0.0 <= position <= 1.0:
             raise ValueError("position must be in [0, 1]")
         mode = "parallel"
-        for item in sides:
-            message = GripperCommand(); message.mode = mode
-            command = JointState(); command.name = [""]; command.position = [position]
-            message.command = command
-            (self._left_gripper_pub if item == "left" else self._right_gripper_pub).publish(message)
+        # Share the lift reservation lock so a lift cannot start between the
+        # busy check and the last gripper publish. Gripper commands do not
+        # reserve motion after publishing.
+        with self._arm_lock:
+            if self._lift_active is not None:
+                raise RuntimeError("lifting is active; wait for it to settle before moving the grippers")
+            for item in sides:
+                message = GripperCommand(); message.mode = mode
+                command = JointState(); command.name = [""]; command.position = [position]
+                message.command = command
+                (self._left_gripper_pub if item == "left" else self._right_gripper_pub).publish(message)
         return {"state": "commanded", "side": side, "mode": mode, "position": position}
 
     def lifting(self, args: dict) -> dict:
