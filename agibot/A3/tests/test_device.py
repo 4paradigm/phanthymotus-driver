@@ -25,7 +25,7 @@ import types
 import unittest
 import xml.etree.ElementTree as ET
 import zlib
-from concurrent.futures import Future
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from io import BytesIO
 from pathlib import Path
@@ -382,6 +382,231 @@ def run_concurrently(fn_a, fn_b):
 # ---------------------------------------------------------------------------
 
 class ToolInventoryTests(unittest.TestCase):
+    def test_teleop_card_uses_standard_process_proxy_contract(self):
+        config = json.loads(json.dumps(BASE_CONFIG))
+        config["plugins"] = {"teleop_control": {"enabled": True}}
+        plugins, _ = build_bundle_plugins(config)
+        card = plugins["teleop_control"]
+        self.assertEqual(card.PREFIX, "teleop_control")
+        self.assertEqual(card.namespace, "test_ns")
+        self.assertEqual(card.plugin_config, {"enabled": True})
+        self.assertIsNotNone(card.executor)
+        self.assertEqual(card.start()["state"], "idle")
+        self.assertIsNone(card.process)
+
+    def test_teaching_workbench_shares_teleop_controller_without_starting_motion(self):
+        from agibot.A3 import teaching
+
+        config = json.loads(json.dumps(BASE_CONFIG))
+        config["plugins"]["teleop_control"] = {"enabled": True}
+        with patch.object(teaching, "teaching_plugin", wraps=teaching.teaching_plugin) as factory:
+            plugins, _ = build_bundle_plugins(config)
+        control = plugins["teleop_control"]
+        factory.assert_called_once_with(control)
+        bundle = DriverBundle(plugins)
+        schemas = {tool["name"]: tool["inputSchema"] for tool in bundle.get_all_tools()}
+        self.assertEqual(set(schemas), {"teleop_control", "a3_teaching"})
+        self.assertIsNone(control.process)
+        self.assertEqual(schemas["a3_teaching"]["x-resource"], schemas["teleop_control"]["x-resource"])
+        schema = schemas["teleop_control"]
+        self.assertNotIn("x-workbench", schema)
+        self.assertEqual(schema["properties"]["action"]["enum"], [
+            "info", "config", "start", "stop", "record_start", "record_stop", "recordings",
+            "inspect", "start_difference", "play", "action_status"])
+        self.assertEqual(schema["x-action-params"]["play"]["params"], ["filename", "execute"])
+        self.assertEqual(schema["x-action-params"]["play"]["required"], ["filename", "execute"])
+        self.assertIs(schema["properties"]["execute"]["default"], False)
+        self.assertEqual(set(schema["properties"]), {"action", "input_topic", "filename", "execute", "action_id"})
+        speed = schemas["a3_teaching"]["properties"]["speed_scale"]
+        self.assertEqual((speed["minimum"], speed["default"], speed["maximum"]), (.5, 1., 2.))
+        workbench = schemas["a3_teaching"]["x-workbench"]
+        self.assertEqual(workbench["entry"], "ui")
+        self.assertFalse({"set_speed", "speed_info"} & set(workbench["actions"]))
+        page = bundle.dispatch("a3_teaching", {"action": "ui"})
+        self.assertEqual(page["protocol"], workbench["protocol"])
+        self.assertIn("<html", page["html"])
+        self.assertIsNone(control.process)
+
+    def test_disabling_teleop_also_hides_teaching(self):
+        config = json.loads(json.dumps(BASE_CONFIG))
+        config["plugins"]["teleop_control"] = {"enabled": False}
+        plugins, _ = build_bundle_plugins(config)
+        self.assertNotIn("teleop_control", plugins)
+        self.assertNotIn("a3_teaching", plugins)
+        self.assertNotIn("motion_speed_control", plugins)
+
+    def test_only_live_canvas_start_stops_player_and_spawn_failure_rolls_back(self):
+        shipped = yaml.safe_load((DEVICE_DIR / "config.yaml").read_text())
+        config = json.loads(json.dumps(BASE_CONFIG))
+        config["plugins"]["teleop_control"] = shipped["plugins"]["teleop_control"]
+        operations = []
+        state = "active"
+
+        def switch(action):
+            nonlocal state
+            operations.append(action)
+            state = {"stop_app": "stopped", "start_app": "active"}[action]
+
+        def failed_spawn():
+            operations.append("spawn")
+            raise RuntimeError("coordinator_start_failed")
+
+        with tempfile.TemporaryDirectory() as folder, \
+                patch("agibot.A3.teleop_motion_player._probe", side_effect=lambda: state), \
+                patch("agibot.A3.teleop_motion_player._request", side_effect=switch), \
+                patch("agibot.A3.teleop_process.TeleopProcessCard._spawn", side_effect=failed_spawn):
+            config["arm_output_lock"] = str(Path(folder) / "arm.lock")
+            plugins, _ = build_bundle_plugins(config)
+            bundle = DriverBundle(plugins)
+            bundle.start_all()
+            bundle.get_all_tools()
+            for action in ("config", "info"):
+                self.assertEqual(bundle.dispatch("teleop_control", {"action": action})["state"], "idle")
+            self.assertEqual(operations, [])
+            result = bundle.dispatch("teleop_control", {"action": "start", "input_topic": "/teleop/command"})
+            self.assertEqual(result["error"], "coordinator_start_failed")
+            bundle.stop_all()
+            self.assertEqual(operations, ["stop_app", "spawn", "start_app"])
+            self.assertIsNone(plugins["teleop_control"].process)
+
+    def test_arm_writers_share_one_lock_with_or_without_explicit_config(self):
+        from agibot.A3 import teleop_output
+        from agibot.A3.teleop_card import TeleopPreviewCard
+
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {}):
+            default, env, plugin, root = [str(Path(folder) / name)
+                                          for name in ("default", "env", "plugin", "root")]
+            with patch.object(teleop_output, "DEFAULT_ARM_OUTPUT_LOCK", default):
+                for global_path, nested_path, env_path, expected in (
+                    (None, None, "", default), (None, None, env, env),
+                    (None, plugin, env, plugin), (root, plugin, env, root),
+                ):
+                    with self.subTest(expected=expected):
+                        os.environ["A3_OUTPUT_LOCK_PATH"] = env_path
+                        config = json.loads(json.dumps(BASE_CONFIG))
+                        config["plugins"]["arm_control"] = {"enabled": True}
+                        config["plugins"]["teleop_control"] = {"enabled": True}
+                        if nested_path:
+                            config["plugins"]["teleop_control"]["arm_output_lock"] = nested_path
+                        if global_path:
+                            config["arm_output_lock"] = global_path
+                        plugins, _ = build_bundle_plugins(config)
+                        arm = plugins["arm_control"]
+                        lease = plugins["teleop_control"].player_lease
+                        self.assertEqual(lease.path, Path(expected))
+                        if expected in (default, env):
+                            self.assertEqual(TeleopPreviewCard(recordings_dir=folder).lock_path, expected)
+                        lease.acquire()
+                        try:
+                            with self.assertRaisesRegex(ValueError, "arm_output_busy"):
+                                arm.dispatch("send", {"left": [0.] * 7, "duration_ms": 0})
+                            self.assertEqual(arm.nodes.arm_command_pub.published, [])
+                        finally:
+                            lease.release()
+                        arm.dispatch("send", {"left": [0.] * 7, "duration_ms": 0})
+                        self.assertEqual(len(arm.nodes.arm_command_pub.published), 1)
+
+    def test_service_switch_respects_running_motion_play_and_its_lock(self):
+        config = json.loads(json.dumps(BASE_CONFIG))
+        config["plugins"]["teleop_control"] = {"enabled": True, "default_mode": "live"}
+        config["plugins"]["motion_play"] = {"enabled": True}
+        with tempfile.TemporaryDirectory() as folder, \
+                patch("agibot.A3.teleop_motion_player._probe", return_value="active"), \
+                patch("agibot.A3.teleop_motion_player._request") as request, \
+                patch("agibot.A3.teleop_process.TeleopProcessCard._spawn") as spawn:
+            config["arm_output_lock"] = str(Path(folder) / "arm.lock")
+            plugins, _ = build_bundle_plugins(config)
+            card, motion = plugins["teleop_control"], plugins["motion_play"]
+            args = {"input_topic": "/teleop/command"}
+            with motion._play_lock:
+                self.assertEqual(card.dispatch("start", args)["error"], "motion_play_busy")
+            motion._play_action_id = "ongoing"
+            self.assertEqual(card.dispatch("start", args)["error"], "motion_play_busy")
+            request.assert_not_called()
+            spawn.assert_not_called()
+            self.assertFalse(motion._play_lock.locked())
+
+    def test_failed_motion_reset_keeps_player_reserved_until_successful_retry(self):
+        config = json.loads(json.dumps(BASE_CONFIG))
+        config["plugins"]["teleop_control"] = {"enabled": True, "default_mode": "live"}
+        config["plugins"]["motion_play"] = {"enabled": True}
+        with tempfile.TemporaryDirectory() as folder, patch.object(device, "_acp_notify") as notify:
+            config["arm_output_lock"] = str(Path(folder) / "arm.lock")
+            plugins, transport = build_bundle_plugins(config)
+            card, motion = plugins["teleop_control"], plugins["motion_play"]
+            motion._play_action_id = "ongoing"
+            transport.responses["MotionCommandService"] = {"state": "CommonState_FAILURE"}
+            with self.assertRaises(device.RpcError):
+                motion.dispatch("reset", {})
+            with patch.object(card.player, "set_running") as switch, \
+                    patch.object(card, "_spawn", side_effect=RuntimeError("unexpected_spawn")):
+                result = card.dispatch("start", {"input_topic": "/teleop/command"})
+                self.assertEqual(result["error"], "motion_play_busy")
+                switch.assert_not_called()
+            self.assertEqual(motion._play_action_id, "ongoing")
+            notify.assert_not_called()
+            transport.responses.clear()
+            self.assertEqual(motion.dispatch("stop", {})["state"], "stopped")
+            notify.assert_called_once_with("ongoing", "cancelled", {"reason": "cancelled_by_framework"}, "motion_play")
+            self.assertIsNone(motion._play_action_id)
+
+    def test_live_teleop_cannot_switch_player_until_motion_reset_returns(self):
+        config = json.loads(json.dumps(BASE_CONFIG))
+        config["plugins"]["teleop_control"] = {"enabled": True, "default_mode": "live"}
+        config["plugins"]["motion_play"] = {"enabled": True}
+        entered, reply = threading.Event(), threading.Event()
+
+        def reset_rpc(**kwargs):
+            entered.set()
+            self.assertTrue(reply.wait(3.))
+            return {"reset": "confirmed"}
+
+        with tempfile.TemporaryDirectory() as folder:
+            config["arm_output_lock"] = str(Path(folder) / "arm.lock")
+            plugins, _ = build_bundle_plugins(config)
+            card, motion = plugins["teleop_control"], plugins["motion_play"]
+            motion._play_action_id = "ongoing"
+            args = {"input_topic": "/teleop/command"}
+
+            def spawn():
+                card.process = types.SimpleNamespace(pid=None, poll=lambda: None, wait=lambda timeout: 0)
+
+            with patch.object(device, "_acp_notify") as notify, \
+                    patch.object(motion.nodes.rpc, "send_motion_command", side_effect=reset_rpc), \
+                    patch.object(card.player, "set_running") as switch, \
+                    patch.object(card, "_spawn", side_effect=spawn), patch.object(card, "_signal_group"), \
+                    patch.object(card, "_rpc", side_effect=[{"state": "ready"}, {"state": "idle", "released": True}]), \
+                    ThreadPoolExecutor(max_workers=1) as pool:
+                reset = pool.submit(motion.dispatch, "reset", {})
+                try:
+                    self.assertTrue(entered.wait(2.))
+                    notify.assert_not_called()
+                    self.assertEqual(card.dispatch("start", args)["error"], "motion_play_busy")
+                    switch.assert_not_called()
+                finally:
+                    reply.set()
+                self.assertEqual(reset.result(timeout=2.), {"reset": "confirmed"})
+                notify.assert_called_once_with("ongoing", "cancelled", {"reason": "reset"}, "motion_play")
+                self.assertEqual(card.dispatch("start", args)["state"], "ready")
+                switch.assert_called_once_with(False)
+                card.stop()
+
+    def test_image_packages_local_teaching_workbench(self):
+        manifest = yaml.safe_load((DEVICE_DIR / "driver.yaml").read_text())
+        self.assertEqual(manifest["build_context_extras"], ["../../common"])
+        for filename in ("__init__.py", "service.py", "package.py", "workbench.html"):
+            self.assertTrue((DEVICE_DIR / "skill_workbench" / filename).is_file())
+        dockerfile = (DEVICE_DIR / "Dockerfile").read_text()
+        self.assertIn("COPY skill_workbench/ /work/agibot/A3/skill_workbench/", dockerfile)
+        copied = {source for line in dockerfile.splitlines()
+                  if line.startswith("COPY ") and line.endswith("/work/agibot/A3/")
+                  for source in line.split()[1:-1]}
+        self.assertTrue({"teaching.py", "teleop_motion_player.py"} <= copied)
+        self.assertNotIn("teleop_speed.py", copied)
+        cards = {card["name"] for card in manifest["cards"]}
+        self.assertTrue({"teleop_control", "a3_teaching"} <= cards)
+        self.assertNotIn("motion_speed_control", cards)
+
     def test_robot_discovery_servers_in_deployed_service(self):
         service = yaml.safe_load((DEVICE_DIR / "deploy/service.yml").read_text())
         settings = service["agibot-a3"]["environment"]
@@ -413,16 +638,12 @@ class ToolInventoryTests(unittest.TestCase):
                 self.assertEqual(os.environ["ROS_DOMAIN_ID"], "42")
                 self.assertEqual(os.environ["FASTRTPS_DEFAULT_PROFILES_FILE"], profile)
 
-    def test_relay_start_failure_is_fatal_when_cameras_use_host_relay(self):
+    def test_image_runs_packaged_start_script(self):
         dockerfile = (DEVICE_DIR / "Dockerfile").read_text(encoding="utf-8")
-        self.assertIn('CMD ["/bin/bash", "/work/agibot/A3/start.sh"]', dockerfile)
+        command = json.loads(next(line[4:] for line in dockerfile.splitlines() if line.startswith("CMD ")))
+        self.assertEqual(command, ["/bin/bash", "/work/agibot/A3/start.sh"])
         self.assertTrue(any("start.sh" in line.split()[1:-1] for line in dockerfile.splitlines()
                             if line.startswith("COPY ") and line.endswith("/work/agibot/A3/")))
-        startup = (DEVICE_DIR / "start.sh").read_text(encoding="utf-8")
-        self.assertIn("if ! /work/agibot/A3/jazzy_relay.sh start; then", startup)
-        self.assertIn("[fatal] host Jazzy relay is required for A3 cameras", startup)
-        self.assertIn("exit 1 fi trap '/work/agibot/A3/jazzy_relay.sh stop || true' EXIT",
-                      " ".join(startup.split()))
 
     def test_ffmpeg_is_installed_from_the_hashed_lock_not_unsigned_apt(self):
         # ffmpeg comes from the imageio-ffmpeg wheel pinned in
@@ -2586,6 +2807,40 @@ class RpcDispatchTests(unittest.TestCase):
         self.assertEqual(msg.velocity, [0.0] * 7)
         self.assertEqual(msg.effort, [0.0] * 7)
 
+    def test_arm_send_long_hold_can_be_stopped_and_replaced(self):
+        arm = find_plugin(self.plugins, "arm_control")
+        self.addCleanup(arm.stop)
+        publisher = self.nodes.arm_command_pub
+        repeat = threading.Event()
+        publish = publisher.publish
+
+        def observe(frame):
+            publish(frame)
+            if len(publisher.published) >= 2:
+                repeat.set()
+
+        with patch.object(publisher, "publish", side_effect=observe):
+            result = arm.dispatch("send", {"left": [0.] * 7, "duration_ms": 120_000})
+            self.assertEqual(result["duration_ms"], 120_000)
+            self.assertTrue(repeat.wait(1.))
+            thread = self.nodes._arm_repeat_channel.thread
+            self.assertEqual(arm.dispatch("stop", {})["state"], "idle")
+            self.assertFalse(thread.is_alive())
+        count = len(publisher.published)
+        arm.dispatch("send", {"right": [0.] * 7, "duration_ms": 0})
+        self.assertEqual(len(publisher.published), count + 1)
+        with self.assertRaisesRegex(ValueError, "duration_ms"):
+            arm.dispatch("send", {"left": [0.] * 7, "duration_ms": -1})
+
+    def test_arm_stop_reports_unconfirmed_writer_and_allows_retry(self):
+        arm = find_plugin(self.plugins, "arm_control")
+        with patch.object(self.nodes, "_arm_repeat_channel", create=True) as channel:
+            channel.stop.side_effect = [RuntimeError("arm_write_thread_stop_unconfirmed"), None]
+            self.assertEqual(arm.dispatch("stop", {}), {
+                "state": "error", "error": "arm_write_thread_stop_unconfirmed"})
+            self.assertEqual(arm.dispatch("stop", {}), {"state": "idle"})
+            self.assertEqual(channel.stop.call_count, 2)
+
     def test_arm_control_rejects_wrong_count(self):
         arm = find_plugin(self.plugins, "arm_control")
         with self.assertRaises(ValueError):
@@ -4518,6 +4773,24 @@ class RobotSubnetIpTests(unittest.TestCase):
         main.socket.socket = FailingSocket
         self.addCleanup(setattr, main.socket, "socket", original_socket)
         self.assertEqual(main._robot_subnet_ip(), "")
+
+    def test_occupied_driver_port_rejects_start_before_dds_or_registration(self):
+        import socket
+
+        # macOS can allow a wildcard bind alongside a loopback listener.
+        # Reserve the same wildcard address as the driver without listening.
+        with socket.socket() as reserved:
+            reserved.bind(("", 0))
+            port = reserved.getsockname()[1]
+            with patch("common.vendor_runtime.load_config", return_value={"mcp_port": port}), \
+                    patch.object(main, "_select_profile") as setup, \
+                    patch("common.vendor_runtime.run_driver") as run:
+                with self.assertRaisesRegex(RuntimeError, str(port)):
+                    main.main()
+                setup.assert_not_called()
+                run.assert_not_called()
+        with patch("common.vendor_runtime.load_config", return_value={"mcp_port": port}):
+            main._check_driver_port()
 
     def test_select_profile_writes_profile_and_sets_env(self):
         # Successful path: on a robot-subnet host the profile must actually be

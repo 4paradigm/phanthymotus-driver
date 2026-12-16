@@ -1,0 +1,104 @@
+"""Offline deadline and required PNC subscription checks for the A3 ROS bridge."""
+import io
+import json
+from pathlib import Path
+import sys
+import threading
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+from agibot.A3 import teleop_bridge as bridge
+from agibot.A3.teleop_kinematics import JOINT_NAMES
+
+
+def joint_message():
+    return SimpleNamespace(header=SimpleNamespace())
+
+
+class LiveBridgeTest(unittest.TestCase):
+    def test_parent_forwards_original_deadline_and_rejects_expired_or_missing(self):
+        b = object.__new__(bridge.PreviewBridge)
+        child = SimpleNamespace(stdin=io.StringIO(), poll=lambda: None)
+        b.live, b.children, b.closed, b.fault = True, [child, child], threading.Event(), None
+        b.arm_write_lock = threading.Lock()
+        with patch.object(bridge.time, "monotonic_ns", return_value=100):
+            b.send_arm_reference([], [], [], [], deadline_ns=101)
+            for deadline in (None, 99, 100, 101., True):
+                with self.assertRaisesRegex(ValueError, "arm_command_expired"):
+                    b.send_arm_reference([], [], [], [], deadline_ns=deadline)
+        self.assertEqual(json.loads(child.stdin.getvalue())["deadline_ns"], 101)
+
+    def mock_ros(self):
+        self.node, ros = Mock(), Mock()
+        ros.ok.return_value = False
+        modules = {"rclpy": ros, "rclpy.node": SimpleNamespace(Node=lambda name: self.node),
+                   "rclpy.qos": SimpleNamespace(QoSProfile=dict, ReliabilityPolicy=Mock()),
+                   "std_msgs.msg": SimpleNamespace(String=str),
+                   "sensor_msgs.msg": SimpleNamespace(JointState=joint_message),
+                   "ros2_plugin_proto.msg": SimpleNamespace(RosMsgWrapper=object)}
+        self.events = []
+        self.protocol = SimpleNamespace(sendall=lambda data: self.events.append(json.loads(data)))
+        return patch.dict(sys.modules, modules)
+
+    def test_missing_pnc_blocks_live_before_arm_reader_but_not_preview(self):
+        with self.mock_ros(), patch.dict("os.environ"), patch("common.logsafe.install"), \
+                patch.object(bridge, "subscribe_pnc_raw_monitor", return_value=None) as monitor, \
+                patch.object(bridge.threading, "Thread") as thread:
+            bridge.serve("robot_live", self.protocol)
+            bridge.serve("robot", self.protocol)
+        self.assertEqual([e["kind"] for e in self.events], ["startup_error", "ready"])
+        self.assertEqual(self.events[0]["reason"], "pnc_raw_monitor_unavailable")
+        monitor.assert_called_once()
+        self.node.create_publisher.assert_not_called()
+        thread.assert_not_called()
+
+    def test_live_writer_rechecks_expiry_before_publish_and_still_acknowledges_stop(self):
+        # Stub both ROS and child threads. Only run arm_reader, synchronously.
+        def thread(target, **kwargs):
+            return SimpleNamespace(start=target if target.__name__ == "arm_reader" else lambda: None)
+        calls = []
+        command = {"kind": "arm_command", "names": JOINT_NAMES, "positions": [0.] * 14,
+                   "velocities": [0.] * 14, "efforts": [0.] * 14, "deadline_ns": 300}
+        sequence = [command, dict(command, deadline_ns=200), command, {"kind": "arm_stop", "seq": 1}]
+        stream = io.StringIO("".join(json.dumps(cmd) + "\n" for cmd in sequence))
+        with self.mock_ros(), patch.dict("os.environ"), patch("common.logsafe.install"), \
+                patch.object(bridge, "subscribe_pnc_raw_monitor"), patch("sys.stdin", stream), \
+                patch.object(bridge.threading, "Thread", thread), \
+                patch.object(bridge.time, "monotonic", side_effect=range(100)), \
+                patch.object(bridge.time, "monotonic_ns", return_value=100) as clock:
+            self.node.create_publisher.return_value.publish = lambda msg: calls.append("arm")
+            # Between validation and publish, time advances to the second frame's deadline.
+            def build_stamp():
+                clock.return_value += 50
+                return Mock()
+            self.node.get_clock.return_value.now.side_effect = build_stamp
+            bridge.serve("robot_live", self.protocol)
+        self.assertEqual(calls, ["arm"])
+        self.assertIn("arm_command_expired", self.events[0]["reason"])
+        self.assertEqual(self.events[1]["kind"], "arm_stop_ack")
+
+    def test_live_cut_destroys_writer_before_ack_and_reopens_only_on_new_claim(self):
+        def thread(target, **kwargs):
+            return SimpleNamespace(start=target if target.__name__ == "arm_reader" else lambda: None)
+        order = []
+        command = {"kind": "arm_command", "names": JOINT_NAMES, "positions": [0.] * 14,
+                   "velocities": [0.] * 14, "efforts": [0.] * 14, "deadline_ns": 300}
+        sequence = [command, {"kind": "arm_stop", "seq": 1}, command]
+        stream = io.StringIO("".join(json.dumps(cmd) + "\n" for cmd in sequence))
+        with self.mock_ros(), patch.dict("os.environ"), patch("common.logsafe.install"), \
+                patch.object(bridge, "subscribe_pnc_raw_monitor"), patch("sys.stdin", stream), \
+                patch.object(bridge.threading, "Thread", thread), \
+                patch.object(bridge.time, "monotonic", side_effect=range(100)), \
+                patch.object(bridge.time, "monotonic_ns", return_value=100):
+            self.protocol.sendall = lambda data: order.append(json.loads(data)["kind"])
+            self.node.create_publisher.return_value.publish = lambda msg: order.append("arm")
+            self.node.destroy_publisher.side_effect = lambda pub: order.append("cut")
+            bridge.serve("robot_live", self.protocol)
+        self.assertEqual(order[:4], ["arm", "cut", "arm_stop_ack", "fault"])
+        self.assertEqual(order.count("arm"), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

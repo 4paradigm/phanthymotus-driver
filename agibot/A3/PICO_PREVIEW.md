@@ -110,6 +110,7 @@ info 增加 session 与 first_rejection，首个真实失败在本轮基准内�
 
 ```bash
 /usr/bin/arch -x86_64 .venv/bin/python -m agibot.A3.teleop_selfcheck
+/usr/bin/arch -x86_64 .venv/bin/python -m unittest discover -s agibot/A3/tests -p 'test_teleop_*.py' -v
 ```
 
 Mac 不加 `--image`。Linux ARM64 镜像离线检查可运行：
@@ -205,7 +206,13 @@ ROS桥接子进程的JSON事件现在使用独立继承的socket，不再复用s
 
 跨进程绝对时间只在同一主机、单调时钟可比较时相减。已发现 Mac Python 3.9 的 monotonic_ns 使用进程相关原点，因此本地只报告子进程内部时长和合并 IPC/调度时长，不伪造单向数值；ADU Linux Python 3.10 可使用跨进程时间。任何原始时间都不被刷新为“当前”来延长候选。
 
-离线时序验证使用现场几何样本和可控时钟，分开注入求解和消费延迟，验证两者共用原始 300 ms 时限，并复现旧目标在新反馈到达后仍按原期限到期的情形。输出仅写入离线总线。
+在已安装 A3 数值依赖的仓库根目录运行离线时序测试。
+
+```bash
+python3 -m unittest discover -s agibot/A3/tests -p 'test_teleop_timing.py' -v
+```
+
+测试使用现场几何样本和可控时钟，分开注入求解和消费延迟，验证两者共用原始 300 ms 时限，并复现旧目标在新反馈到达后仍按原期限到期的情形。输出仅写入离线总线。
 
 新镜像部署后，协助人员可在 ADU 握持期间取一次完整可读快照：
 
