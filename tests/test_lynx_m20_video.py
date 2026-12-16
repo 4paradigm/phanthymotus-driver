@@ -207,11 +207,9 @@ class VideoTests(unittest.TestCase):
             with self.subTest(enabled=enabled):
                 core = Mock()
                 nodes = SimpleNamespace(core=core, core_bridge=core, is_pro=True, robot=Mock(), close=Mock())
-                cfg = {**defaults, "host_health": {"enabled": False}}
+                cfg = {**defaults}
                 enabled = enabled & defaults.keys()
                 cfg["battery"] = {"enabled": False}
-                cfg["gas_sensor"] = {"enabled": False}
-                cfg["network_status"] = {"enabled": False}
                 for name in ("inspection_camera", "thermal_camera"):
                     if name not in defaults:
                         continue
