@@ -1,6 +1,6 @@
 # A3 Ultra 双臂遥操部署与验证
 
-[两张卡片的操作步骤](README.md#画布操作)沿用 G1 的交互方式，A3 的页面和服务独立打包，动作包编解码使用 [公共模块](../../common/skill_workbench/package.py)。跟踪基于 [#699](https://github.com/4paradigm/phanthymotus-driver/pull/699) 的 T3D0 实现。仅控制左右各 7 个关节。
+A3 的[两张卡片](README.md#画布操作)使用 T3D0 双臂跟踪，每臂控制 7 个关节。页面和服务独立打包，动作包编解码使用[公共模块](../../common/skill_workbench/package.py)。
 
 ## 发布与更新
 
@@ -17,7 +17,7 @@
 
 保持 100 Hz 调度。已经发令后，单次调度间隔超过 30 ms 会停发。桥接进程沿用原始指令截止时间。回放前的起点检查仍使用 200 ms 内的反馈，回放发令仍要求关节反馈小于 150 ms，停发确认仍使用 200 ms 内的低速观测。
 
-12 月 16 日两次旧版 `executor_target_expired` 的输入帧龄分别约 167.0 和 162.7 ms。按相同时间戳复现，统一时限后分别余约 125.4 和 137.3 ms。旧提交 `1ec50ae1` 中 6 个连续收包间隔为 92.534、102.890、96.876、101.438、92.945、98.033 ms。收包间隔与目标到期时的输入帧龄应分开统计。
+12 月 16 日两次旧版 `executor_target_expired` 的输入帧龄分别约 167.0 和 162.7 ms。按相同时间戳复现，统一时限后分别余约 125.4 和 137.3 ms。
 
 ### motion_player 自动启停
 
@@ -38,7 +38,7 @@
 
 ### 双臂断流和停稳回执
 
-沿用 [#699 的 CUT 实测记录](https://github.com/4paradigm/phanthymotus-driver/pull/699) 中的停止位置流方式。桥接进程收到 `arm_stop` 后先在写入线程销毁当前 ROS 发布者，再等待停发后源时间戳向前推进的双臂反馈。需要同一代的 14 个关节速度连续低于 0.05 rad/s，且末次观测跨过 30 ms 窗口。原有 400 ms 等待时间不变。未确认时报告 `arm_stop_unconfirmed`，下一轮只有在重新取得控制权后才能创建新发布者。
+桥接进程收到 `arm_stop` 后，先在写入线程销毁当前 ROS 发布者，停止位置指令流，再等待停发后源时间戳向前推进的双臂反馈。需要同一代的 14 个关节速度连续低于 0.05 rad/s，且末次观测跨过 30 ms 窗口。最多等待 400 ms。未确认时报告 `arm_stop_unconfirmed`，下一轮只有在重新取得控制权后才能创建新发布者。
 
 [AimDK 关节控制说明](https://open.agibot.com/docs/aimdk/a3-ultra/v3_3/dev_guide/07-01-motion_control)描述位置流和状态话题。断流回执的语义限于已停发和已观测到低速，不保证固件已清空目标或立即刹停。
 
@@ -48,8 +48,6 @@
 
 - **跟踪与原速试运行**　[`release.261216.210fea7`](https://github.com/4paradigm/phanthymotus-driver/pull/815#issuecomment-7757048864) 的 300 ms 实时跟踪测试通过。运行容器内两项时限均核实为 300,000,000 ns。项目重新启动后，Teaching 一次 1 倍速试运行完成全部 2099 帧，录制时长约 21.03 秒。Control 和 Teaching 均报告完成，输出已释放。该镜像尚未包含 Control 直接回放的确认选项。
 - **后续功能测试**　Teaching 2 倍速回放、启停智能控制时的 `motion_player` 自动交接以及 Control 直接回放的「确认执行」均通过实机测试，其他已测试卡片工作正常。现场反馈未逐项记录这些测试的镜像标签。
-
-[#699 早期测试](https://github.com/4paradigm/phanthymotus-driver/blob/5a252f4e07e20baf01769ecedc86ae793f02a9f3/agibot/A3/PICO_PREVIEW.md#L50-L57)中，`release.261211.262b000` 右臂抬升 22 cm，882 次 IK 求解 P95 为 3.73 ms，1360 帧最大发令间隔 24.67 ms。该记录对应早期跟踪版本。
 
 ## 离线模拟数据
 

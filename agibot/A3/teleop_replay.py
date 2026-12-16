@@ -4,7 +4,7 @@ import math
 import time
 
 from .teleop_executor import ReferenceExecutor, ReferenceFrame
-from .teleop_kinematics import JOINT_NAMES, finite_vector
+from .teleop_kinematics import JOINT_NAMES, checked_joints
 from .teleop_output import RobotReferenceBus
 from .teleop_trajectory import MAX_DURATION_NS, model_limits
 
@@ -25,13 +25,6 @@ COMPLETION_TIMEOUT = (TIMEOUT_NS + MAX_PLAYBACK_NS) // 1_000_000_000 + 60
 SETTLE_NS = 500_000_000
 SETTLE_TOLERANCE_RAD = .03
 ZERO = (0.,) * len(JOINT_NAMES)
-
-
-def _joints(values):
-    values = finite_vector(values, len(JOINT_NAMES), "arm_joints")
-    if any(not low <= q <= high for q, (low, high) in zip(values, model_limits())):
-        raise ValueError("arm_joint_limit")
-    return values
 
 
 def _distance(a, b):
@@ -105,7 +98,7 @@ class Replay:
             raise ValueError("live_reference_bus_required")
         self.filename, self.bus, self.clock = filename, bus, clock
         self._requested = validate_speed_scale(speed_scale)
-        self.frames = tuple((stamp, _joints(q)) for stamp, q in frames)
+        self.frames = tuple((stamp, checked_joints(q, model_limits())) for stamp, q in frames)
         self._max_scale, self._scale, self._playback_budget = _recording_timing(self.frames, self._requested)
         self._speed_limit = ACCELERATED_REPLAY_SPEED_RAD_S if self._scale > 1. else REPLAY_SPEED_RAD_S
         self._elapsed_ns = 0
@@ -168,7 +161,7 @@ class Replay:
     def tick(self, measured, feedback_ns):
         if self.active:
             try:
-                self._tick(_joints(measured), feedback_ns)
+                self._tick(checked_joints(measured, model_limits()), feedback_ns)
             except Exception as exc:
                 self.stop(str(exc) or "arm_command_failed")
 

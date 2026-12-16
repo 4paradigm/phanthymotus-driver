@@ -106,7 +106,7 @@ def model_limits():
 def trajectory_store(directory=DEFAULT_RECORDING_DIR):
     from .teleop_kinematics import JOINT_NAMES, MODEL
     limits = dict(zip(JOINT_NAMES, model_limits()))
-    # 与 #699 相同，0.5 rad/s，每步最多按 20 ms 积分。
+    # 0.5 rad/s，每步最多按 20 ms 积分。
     return TrajectoryStore(directory, MODEL, limits, max_gap_ns=30_000_000, max_step=.010000001)
 
 

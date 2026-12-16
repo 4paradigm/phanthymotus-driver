@@ -1,9 +1,4 @@
-"""A3 teaching orchestration. The adapter owns motion requests and completion.
-
-An asset is a reference to a complete, checksum-bound recording, not a learned
-policy. Trials and user effect confirmation authorize publication, never future
-motion. Each run goes through the adapter's fresh preview/confirmation gate.
-"""
+"""A3 teaching orchestration. Publishing a verified recording never authorizes future runs."""
 import copy
 from contextlib import contextmanager
 import hashlib
@@ -40,8 +35,7 @@ def _atomic_output(path, prefix, mode="w", encoding=None):
             os.fsync(stream.fileno())
         os.replace(temp, path)
     finally:
-        if os.path.exists(temp):
-            os.unlink(temp)
+        Path(temp).unlink(missing_ok=True)
 
 
 def _read_manifest(path, error, encoding=None):
@@ -65,6 +59,8 @@ class TeachingPlugin:
         self.record_started = None
         self.delete_preview = self.overwrite_preview = None
         self.boot_id = uuid4().hex
+        # Keep validation independent of the mutable schema handed to the canvas.
+        self._fields = self.get_tools()[0]["inputSchema"]["properties"]
 
     def start(self):
         self.closed = False
@@ -128,13 +124,12 @@ class TeachingPlugin:
         return [tool(self.name, "actuator", description, schema)]
 
     def _validate(self, action, args):
-        schema = self.get_tools()[0]["inputSchema"]
-        if action not in schema["properties"]["action"]["enum"]:
+        if action not in self._fields["action"]["enum"]:
             raise ValueError("unknown_teaching_action")
         for key, value in args.items():
             if key == "_tool_name":
                 continue
-            prop = schema["properties"].get(key)
+            prop = self._fields.get(key)
             if prop is None or (prop["type"] == "boolean" and type(value) is not bool) or (
                     prop["type"] == "string" and (not isinstance(value, str) or len(value) > 4000)):
                 raise ValueError("invalid_teaching_argument_" + key)
@@ -159,9 +154,9 @@ class TeachingPlugin:
         if self.draft.get('saved'):
             path.unlink(missing_ok=True)
             return
-        value = copy.deepcopy(self.draft)
-        value['recording'] = {k: value['recording'][k] for k in ('filename', 'sha256', 'binding')}
-        value['boot_id'] = self.boot_id
+        # Only persist the binding. Rebuild the trajectory preview when reopening the draft.
+        recording = {k: self.draft['recording'][k] for k in ('filename', 'sha256', 'binding')}
+        value = dict(self.draft, recording=recording, boot_id=self.boot_id)
         with _atomic_output(path, ".draft-") as stream:
             json.dump(value, stream, ensure_ascii=False, allow_nan=False)
 
@@ -177,8 +172,7 @@ class TeachingPlugin:
         return draft
 
     def _validated_package(self, manifest, data):
-        # Only this device's saved, effect-confirmed receipt can skip a trial.
-        # Imported claims never carry validation authority.
+        # Only a locally confirmed receipt can skip a new trial.
         for path in self.directory.glob('*.json'):
             try:
                 asset, recording = self._read_asset(path.stem)
@@ -484,9 +478,6 @@ class TeachingPlugin:
         manifest, data = read_package(args.get("package"))
         reused = self._validated_package(manifest, data)
         if reused:
-            # Re-enter the same save/import path in the host. The
-            # already-verified device asset is reused, never the
-            # untrusted validation claimed by an incoming package.
             asset, recording = self._read_asset(reused['asset_id'])
             self._persist_draft()
             self.draft = {'id': asset['id'], 'recording': recording, 'trial': asset['trial'],
@@ -535,13 +526,13 @@ class TeachingPlugin:
                     except (ValueError, KeyError, OSError):
                         continue
                 return {'drafts': drafts}
-            if action == "package_definition":
-                asset, _ = self._read_asset(args.get("asset_id"))
-                return {"skill": self._skill_definition(asset["id"], asset["metadata"])}
-            if action == "export":
+            if action in ("package_definition", "export"):
                 asset, recording = self._read_asset(args.get("asset_id"))
-                manifest, data = pack(asset["metadata"], self.adapter.compatibility(),
-                                      self.adapter.export_recording(recording), self.adapter.compatibility()["recording_schema"])
+                if action == "package_definition":
+                    return {"skill": self._skill_definition(asset["id"], asset["metadata"])}
+                compatibility = self.adapter.compatibility()
+                manifest, data = pack(asset["metadata"], compatibility,
+                                      self.adapter.export_recording(recording), compatibility["recording_schema"])
                 directory = self.directory / 'exports'
                 directory.mkdir(parents=True, exist_ok=True, mode=0o700)
                 path = directory / (asset['id'] + '.motus-skill')

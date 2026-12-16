@@ -183,7 +183,7 @@ footer.managing {z-index:4}
     fileDialog.dialog.hidden=false;
     $(focus).focus();
   }
-  function renderRecordings(locked, moving) {
+  function renderRecordings(blocked, moving) {
     const enabled=managesRecordings(),filename=draft.recording?.filename;
     if(fileDialog && (!enabled || moving || fileDialog.draftId!==draft.id ||
         (fileDialog.naming && (!canEditRecording() || fileDialog.filename!==filename))))closeFileDialog();
@@ -192,10 +192,10 @@ footer.managing {z-index:4}
     $('recording-title').textContent=enabled && filename ? currentName() || filename : '当前录制';
     $('recording-actions').hidden=$('rename-recording-btn').hidden=$('delete-current-btn').hidden=!canEditRecording();
     $('delete-recording-btn').hidden=!enabled;
-    $('delete-recording-btn').disabled=locked || moving || !$('recordings').value;
-    $('rename-recording-btn').disabled=$('delete-current-btn').disabled=locked || moving;
-    $('recording-name').readOnly=$('recording-name-save').disabled=$('delete-recording-confirm').disabled=locked || moving;
-    $('recording-name-overwrite').disabled=locked || moving || !fileDialog?.conflict?.preview_id;
+    $('delete-recording-btn').disabled=blocked || !$('recordings').value;
+    $('rename-recording-btn').disabled=$('delete-current-btn').disabled=blocked;
+    $('recording-name').readOnly=$('recording-name-save').disabled=$('delete-recording-confirm').disabled=blocked;
+    $('recording-name-overwrite').disabled=blocked || !fileDialog?.conflict?.preview_id;
     $('recording-name-change').disabled=!!fileDialog?.conflict && busy;
     $('recording-name-cancel').disabled=!!fileDialog?.naming && busy;
   }
@@ -258,7 +258,6 @@ footer.managing {z-index:4}
       $('recording-name').focus();
       return;
     }
-    if(fileDialog!==dialog)return;
     closeFileDialog();
     plottedId=null;inspection=null;
     await refresh();
@@ -344,11 +343,6 @@ footer.managing {z-index:4}
   }
   const speedLabel=n=>Number(n.toFixed(3))+'×';
   const validSpeed=n=>Number.isFinite(n) && n>=0.5 && n<=2;
-  function selectedSpeed() {
-    const n=$('speed-scale').valueAsNumber;
-    if(!validSpeed(n))throw new Error('invalid_speed_scale');
-    return n;
-  }
   function renderSpeed() {
     const input=$('speed-scale'),n=input.valueAsNumber,valid=validSpeed(n);
     const limits=inspection?.recording || draft.recording;
@@ -364,8 +358,9 @@ footer.managing {z-index:4}
   }
   function render() {
     const rec=status.recording || {},trial=draft.trial,moving=!!status.busy,locked=busy || !online;
-    renderRecordings(locked,moving);
-    const canPrepare=status.can_prepare ?? !moving;
+    const blocked=locked || moving,completed=trial?.status==='completed';
+    const canPrepare=!locked && (status.can_prepare ?? !moving);
+    renderRecordings(blocked,moving);
     $('next-hint').textContent=presentation().next_hint || '';
     $('trial-hint').textContent=presentation().trial_hint || '';
     $('skill-conditions').placeholder=presentation().conditions_placeholder || '';
@@ -374,18 +369,19 @@ footer.managing {z-index:4}
     $('compatibility-label').textContent=compatible?[compatible.variant || compatible.model,presentation().recording_label,compatible.end_effectors==='palm'?'手掌':compatible.end_effectors].filter(Boolean).join(' · '):'';
     ['prepare','record','review','save'].forEach((id,i)=>{$(id).hidden=i!==stage;});
     document.querySelectorAll('.steps li').forEach((el,i)=>{el.classList.toggle('current',i===stage);el.classList.toggle('done',i<stage);el.querySelector('b').textContent=i<stage?'✓':String(i+1);if(i===stage)el.setAttribute('aria-current','step');else el.removeAttribute('aria-current');});
-    $('check-btn').hidden=stage!==0;$('next-btn').hidden=stage!==0;$('to-save-btn').hidden=stage!==2;$('save-btn').hidden=stage!==3 || installed;
     const imported=!!draft.imported;
+    $('check-btn').hidden=$('next-btn').hidden=stage!==0;
+    $('to-save-btn').hidden=imported || stage!==2;
+    $('save-btn').hidden=stage!==3 || installed;
     document.querySelector('.steps').hidden=imported;
-    $('import-summary').hidden=!imported;$('effect-label').hidden=imported;
-    $('again-btn').hidden=imported;
-    if(imported){$('to-save-btn').hidden=true;$('import-name').textContent=draft.imported.metadata.name;$('import-conditions').textContent=draft.imported.metadata.conditions;}
+    $('import-summary').hidden=!imported;
+    $('effect-label').hidden=$('again-btn').hidden=imported;
+    if(imported){$('import-name').textContent=draft.imported.metadata.name;$('import-conditions').textContent=draft.imported.metadata.conditions;}
     $('import-enable-btn').hidden=!imported || stage!==2 || installed;
-    $('import-enable-btn').disabled=locked || moving || trial?.status!=='completed';
-    $('check-btn').disabled=locked || !canPrepare;$('check-btn').textContent=busy && stage===0?'检查中…':checks?'重新检查':'检查设备';
-    $('next-btn').disabled=locked || !canPrepare || !checks?.ready || Date.now()-checkedAt>=30000;
+    $('check-btn').disabled=!canPrepare;$('check-btn').textContent=busy && stage===0?'检查中…':checks?'重新检查':'检查设备';
+    $('next-btn').disabled=!canPrepare || !checks?.ready || Date.now()-checkedAt>=30000;
     $('next-btn').classList.toggle('primary',!!checks?.ready);$('check-btn').classList.toggle('primary',!checks?.ready);
-    $('back-btn').hidden=stage===0 || stage===2 || installed;$('back-btn').disabled=locked || moving;
+    $('back-btn').hidden=stage===0 || stage===2 || installed;$('back-btn').disabled=blocked;
     $('stop-btn').disabled=online && !moving && !busy;
     const paused=rec.recording && rec.paused;
     $('record-dot').classList.toggle('live',!!rec.recording && !paused);
@@ -397,21 +393,21 @@ footer.managing {z-index:4}
     $('teleop-hint').textContent=rec.error?readable(rec.error):rec.recording?presentation().record_hint:status.teleop_hint;
     $('record-btn').hidden=!!rec.recording;$('record-btn').disabled=locked || !status.can_record;
     $('finish-btn').hidden=!draft.teleop_id || (!rec.recording && !rec.complete && !rec.error);$('finish-btn').disabled=locked;
-    $('existing').hidden=moving || ![0,1].includes(stage);$('load-btn').disabled=locked || moving;
+    $('existing').hidden=moving || ![0,1].includes(stage);$('load-btn').disabled=blocked;
     $('pending-drafts').hidden=!status.compatibility || moving || installed;
-    $('open-draft-btn').disabled=locked || moving || !$('drafts').value;
+    $('open-draft-btn').disabled=blocked || !$('drafts').value;
     $('clip-check').textContent=inspection?'✓ 录制完整':'待检查';$('clip-check').classList.toggle('success',!!inspection);
     $('start-hint').textContent=!inspection?'待检查':inspection.start.message || (inspection.start.ready?'✓ 起点匹配':readable(inspection.start.error) || '起点未匹配，请手动恢复。');
     $('start-hint').classList.toggle('success',!!inspection?.start.ready && inspection.start.mode!=='move_to_start');
-    $('inspect-btn').disabled=locked || moving;renderSpeed();
-    $('again-btn').disabled=locked || moving;
-    $('trial-status').textContent=trial?.status==='completed'?'✓ 试运行已完成':trial?.status==='running'?'正在试运行':trial?.status==='cancelled'?'试运行已取消':trial?.status==='error'?'试运行失败':draft.imported?'导入完成 · 等待本机试运行':'等待试运行';
-    $('trial-status').classList.toggle('success',trial?.status==='completed');
-    $('trial-help').textContent=trial?.status==='completed'?'请观察实际动作效果，确认后保存技能。':trial?.status==='error'?readable(trial.result?.reason) || '请检查设备后重试。':moving?'请观察真机，必要时停止动作。':presentation().trial_hint || '恢复物体布置，检查起点后试运行。';
-    if(trial?.status!=='completed' || approvedTrial!==trial.action_id){approvedTrial=null;$('effect').checked=false;}
-    $('effect').disabled=locked || moving || trial?.status!=='completed';
-    $('to-save-btn').disabled=locked || moving || !$('effect').checked;
-    $('save-btn').disabled=locked || moving || !$('effect').checked || installed;
+    $('inspect-btn').disabled=$('again-btn').disabled=blocked;
+    renderSpeed();
+    $('trial-status').textContent=completed?'✓ 试运行已完成':trial?.status==='running'?'正在试运行':trial?.status==='cancelled'?'试运行已取消':trial?.status==='error'?'试运行失败':draft.imported?'导入完成 · 等待本机试运行':'等待试运行';
+    $('trial-status').classList.toggle('success',completed);
+    $('trial-help').textContent=completed?'请观察实际动作效果，确认后保存技能。':trial?.status==='error'?readable(trial.result?.reason) || '请检查设备后重试。':moving?'请观察真机，必要时停止动作。':presentation().trial_hint || '恢复物体布置，检查起点后试运行。';
+    if(!completed || approvedTrial!==trial.action_id){approvedTrial=null;$('effect').checked=false;}
+    $('effect').disabled=$('import-enable-btn').disabled=blocked || !completed;
+    $('to-save-btn').disabled=blocked || !$('effect').checked;
+    $('save-btn').disabled=$('to-save-btn').disabled || installed;
     $('skill-form').hidden=installed;$('confirmation-result').hidden=!installed;
     for(const key of ['name','conditions'])$('skill-'+key).readOnly=!!status.saved;
     $('footer-hint').textContent=installed?'已加入本机技能库':moving?'请留意机器人，必要时停止动作。':['检查不会启动机器人动作。','结束录制后进入试运行。','先低速移至起点，再按设定倍速回放。','保存后沿用现有技能调用流程。'][stage];
@@ -468,9 +464,14 @@ footer.managing {z-index:4}
     // 即使录制的限速更低，也须沿用生成预览时的原始请求。
     await call('trial',{...p.args,execute:true,preview_id:p.preview_id,workspace_clear:true,take_control:true});
   }
-  async function previewTrial(version) {
+  async function previewTrial() {
+    const version=trialVersion;
+    await inspect();
+    if(version!==trialVersion)return;
+    if(!canTrial())throw new Error(inspection?.start.error || '请重新检查起点。');
     approvedTrial=null;$('effect').checked=false;
-    const args={draft_id:draft.id,speed_scale:selectedSpeed()};
+    const args={draft_id:draft.id,speed_scale:$('speed-scale').valueAsNumber};
+    if(!validSpeed(args.speed_scale))throw new Error('invalid_speed_scale');
     const result=await call('trial',{...args,execute:false});
     if(!result.preview_id)throw new Error('未获得本次动作预览');
     if(result.requested_speed_scale!==args.speed_scale || !validSpeed(result.speed_scale))throw new Error('teaching_preview_expired');
@@ -534,13 +535,7 @@ footer.managing {z-index:4}
   $('load-btn').onclick=()=>act(async()=>{if(!$('recordings').value)throw new Error('请选择完整录制');reset(await call('new',{filename:$('recordings').value}));setStage(2);await inspect();});
   $('inspect-btn').onclick=()=>act(inspect);
   $('speed-scale').oninput=renderSpeed;
-  $('trial-btn').onclick=()=>act(async()=>{
-    const version=trialVersion;
-    await inspect();
-    if(version!==trialVersion)return;
-    if(!canTrial())throw new Error(inspection?.start.error || '请重新检查起点。');
-    await previewTrial(version);
-  });
+  $('trial-btn').onclick=()=>act(previewTrial);
   $('import-enable-btn').onclick=()=>act(async()=>{
     const result=await request('save',{draft_id:draft.id,effect_confirmed:true,...draft.imported.metadata});
     installed=true;stage=3;showContext(result.context);

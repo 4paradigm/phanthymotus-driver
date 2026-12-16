@@ -1,12 +1,10 @@
-"""Offline A3 Ultra palm FK/IK in pelvis_link coordinates, metres and xyzw.
+"""A3 Ultra palm FK/IK in pelvis_link coordinates, metres and xyzw.
 
-Reuse the repository's Pinocchio CLIK rather than copy G1's ten-joint NLP.
-No ROS, hardware publishers, collision checks or execution authorization.
 Palm frames are model references, not field-validated tool centre points.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import hashlib
 import math
 from pathlib import Path
@@ -61,6 +59,13 @@ def finite_vector(value, count, name):
     return tuple(float(v) for v in value)
 
 
+def checked_joints(values, limits, prefix="arm"):
+    values = finite_vector(values, len(JOINT_NAMES), prefix + "_joints")
+    if any(not lo <= q <= hi for q, (lo, hi) in zip(values, limits)):
+        raise ValueError(prefix + "_joint_limit")
+    return values
+
+
 @dataclass(frozen=True)
 class IKResult:
     accepted: bool
@@ -102,9 +107,8 @@ class A3Kinematics:
                 length += math.sqrt(sum(v*v for v in xyz))
                 link = joint.find("parent").get("link")
             self.reach.append(length)
-        self.chains = tuple(LocalArmChain(str(MODEL), tip_link=TIP_FRAMES[index],
-                                   joint_names=JOINT_NAMES[index*7:(index+1)*7])
-                            for index, side in enumerate(("left", "right")))
+        self.chains = tuple(LocalArmChain(str(MODEL), tip_link=tip, joint_names=JOINT_NAMES[i*7:(i+1)*7])
+                            for i, tip in enumerate(TIP_FRAMES))
 
     def descriptor(self):
         return {"model_sha256": MODEL_SHA256, "source_model_sha256": SOURCE_MODEL_SHA256,
@@ -113,12 +117,6 @@ class A3Kinematics:
                 "joint_names": list(JOINT_NAMES), "units": {"position": "m", "angle": "rad"},
                 "quaternion_order": "xyzw", "offline_only": True, "tcp_verified": False,
                 "collision_checked": False, "solver": "pinocchio_bounded_clik"}
-
-    def _joints(self, values):
-        values = finite_vector(values, 14, "arm_joints")
-        if any(not lo <= q <= hi for q, (lo, hi) in zip(values, self.limits)):
-            raise ValueError("arm_joint_limit")
-        return values
 
     def _waist(self, values):
         if not isinstance(values, dict) or set(values) != set(WAIST_NAMES):
@@ -130,23 +128,26 @@ class A3Kinematics:
         return result
 
     @staticmethod
-    def _pose(value):
-        value = finite_vector(value, 7, "target_pose")
-        if abs(sum(v*v for v in value[3:]) - 1.) > .002:
-            raise ValueError("invalid_target_quaternion")
-        return value
+    def _targets(targets):
+        if not isinstance(targets, (list, tuple)) or len(targets) != 2:
+            raise ValueError("dual_arm_targets_required")
+        poses = []
+        for target in targets:
+            pose = finite_vector(target, 7, "target_pose")
+            if abs(sum(v*v for v in pose[3:]) - 1.) > .002:
+                raise ValueError("invalid_target_quaternion")
+            poses.append(pose)
+        return tuple(poses)
 
     def forward(self, joints, *, waist):
-        q, waist = self._joints(joints), self._waist(waist)
+        q, waist = checked_joints(joints, self.limits), self._waist(waist)
         with self.lock:
             return tuple(chain.forward(q[index*7:(index+1)*7], extra=waist)
                          for index, chain in enumerate(self.chains))
 
     def solve(self, targets, seed, *, waist):
-        q, waist = self._joints(seed), self._waist(waist)
-        if not isinstance(targets, (list, tuple)) or len(targets) != 2:
-            raise ValueError("dual_arm_targets_required")
-        targets = tuple(self._pose(pose) for pose in targets)
+        q, waist = checked_joints(seed, self.limits), self._waist(waist)
+        targets = self._targets(targets)
         values, positions, rotations, iterations = [], [], [], []
         with self.lock:
             for index, chain in enumerate(self.chains):
@@ -182,22 +183,14 @@ class A3Kinematics:
 
     def solve_reference(self, targets, seed, *, waist,
                         translation_step_limit_m=.002, rotation_step_limit_rad=.02):
-        """Generate a bounded feasible reference, never claim the full goal reached.
-
-        Like G1's requested-vs-executable target distinction, the full operator
-        goal is retained in diagnostics. Unlike its five-DOF weighted NLP, A3
-        uses geometric continuation from the provided seed FK with unchanged
-        strict IK residual gates.
-        """
+        """Bound the step from the seed FK and report errors against the full requested pose."""
         if (type(translation_step_limit_m) not in (int, float)
                 or not 0 < translation_step_limit_m <= .1
                 or type(rotation_step_limit_rad) not in (int, float)
                 or not 0 < rotation_step_limit_rad <= .5):
             raise ValueError("invalid_reference_step_limit")
-        q, waist = self._joints(seed), self._waist(waist)
-        if not isinstance(targets, (list, tuple)) or len(targets) != 2:
-            raise ValueError("dual_arm_targets_required")
-        requested = tuple(self._pose(p) for p in targets)
+        q, waist = checked_joints(seed, self.limits), self._waist(waist)
+        requested = self._targets(targets)
         measured = self.forward(q, waist=waist)
         # Necessary geometric reach bound, independent of IK convergence. Do not
         # turn a wildly unreachable input into an accepted tiny movement.
@@ -241,8 +234,7 @@ class A3Kinematics:
                 diagnostic["reference"].update(requested_position_errors_m=position_errors,
                     requested_orientation_errors_rad=rotation_errors,
                     requested_goal_reached=(max(position_errors) < .001 and max(rotation_errors) < .001))
-            result = IKResult(result.accepted, result.reason, result.joints, result.position_errors_m,
-                              result.orientation_errors_rad, result.iterations, diagnostic)
+            result = replace(result, diagnostics=diagnostic)
             if result.accepted:
                 return result
         return result

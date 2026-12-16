@@ -157,10 +157,7 @@ class PreviewBridge:
         self.stop_acks = {}
         self.arm_write_lock = threading.Lock()
         self.events = deque(maxlen=128)
-        self.latest_feedback = None
-        self.latest_mode = None
-        self.latest_estop = None
-        self.latest_authority = None
+        self.latest = {}
         self.pending_state = queue.Queue(maxsize=1)
         self.fault = None
         self.closed = threading.Event()
@@ -222,22 +219,19 @@ class PreviewBridge:
                     raise ValueError("bridge_event_too_large")
                 value = json.loads(line)
                 value["bridge_parent_received_ns"] = time.monotonic_ns()
+                kind = value.get("kind")
                 with self.lock:
-                    if value.get("kind") == "ready":
+                    if kind == "ready":
                         self.ready.add(role)
-                    elif value.get("kind") == "startup_error":
+                    elif kind == "startup_error":
                         self.fault = value["reason"]
-                    elif value.get("kind") == "feedback" and role in ("robot", "robot_live"):
+                    elif kind == "feedback" and role in ("robot", "robot_live"):
                         self.sequence += 1
-                        value.update(sequence=self.sequence)
-                        self.latest_feedback = value
-                    elif value.get("kind") == "mode" and role == "robot_live":
-                        self.latest_mode = value
-                    elif value.get("kind") == "estop" and role == "robot_live":
-                        self.latest_estop = value
-                    elif value.get("kind") == "authority" and role == "robot_live":
-                        self.latest_authority = value
-                    elif value.get("kind") == "arm_stop_ack" and role == "robot_live":
+                        value["sequence"] = self.sequence
+                        self.latest[kind] = value
+                    elif role == "robot_live" and kind in ("mode", "estop", "authority"):
+                        self.latest[kind] = value
+                    elif kind == "arm_stop_ack" and role == "robot_live":
                         self.stop_acks[value.get("seq")] = value
                         self.stop_ack_cond.notify_all()
                     else:
@@ -257,20 +251,12 @@ class PreviewBridge:
     def drain(self):
         self.check()
         with self.lock:
-            events = list(self.events)
+            # Coalesce state only. Process it in priority order before every queued input edge.
+            order = ("mode", "authority", "estop", "feedback")
+            events = [self.latest[key] for key in order if key in self.latest]
+            self.latest.clear()
+            events.extend(self.events)
             self.events.clear()
-            if self.latest_feedback:
-                events.insert(0, self.latest_feedback)
-                self.latest_feedback = None
-            if self.latest_estop:
-                events.insert(0, self.latest_estop)
-                self.latest_estop = None
-            if self.latest_authority:
-                events.insert(0, self.latest_authority)
-                self.latest_authority = None
-            if self.latest_mode:
-                events.insert(0, self.latest_mode)
-                self.latest_mode = None
             return events
 
     def begin_arm_output(self):

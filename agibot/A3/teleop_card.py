@@ -26,8 +26,8 @@ class TeleopPreviewCard:
                  motion_player_probe=None, default_mode=None,
                  clock=time.monotonic_ns, background=True, lock_path=None, recordings_dir=None):
         self.clock = clock
-        self.clock_id = Path("/proc/sys/kernel/random/boot_id").read_text().strip() if Path(
-            "/proc/sys/kernel/random/boot_id").exists() else "mac-offline"
+        boot_id = Path("/proc/sys/kernel/random/boot_id")
+        self.clock_id = boot_id.read_text().strip() if boot_id.exists() else "mac-offline"
         self.pipeline_factory, self.bridge_factory = pipeline_factory, bridge_factory
         self.bus_factory = bus_factory
         self.motion_player_probe = motion_player_probe
@@ -52,11 +52,9 @@ class TeleopPreviewCard:
         self.input_topic = None
         self.instance_id = "teleop_control"
         self.epoch = secrets.token_hex(16)
-        self.sequence = self.feedback_sequence = 0
-        self.last_result = None
-        self.first_rejection = None
-        self.last_accepted_result = None
-        self.last_installed_result = None
+        self.feedback_sequence = 0
+        self.last_result = self.first_rejection = None
+        self.last_accepted_result = self.last_installed_result = None
         self.trace = TimingTrace(clock=clock)
         self._previous_step_ns = None
         self.preparing = False
@@ -225,9 +223,8 @@ class TeleopPreviewCard:
                 if action == "play":
                     if executor.capture is not None or executor.lease is not None or self.pipeline.session.engaged:
                         raise ValueError("stop_following_and_recording_before_replay")
-                    if executor.bus.fault is not None or executor.bus.owner is not None:
-                        raise ValueError("arm_output_unavailable")
-                    if replay is None or executor.bus is not replay.bus:
+                    if (executor.bus.fault is not None or executor.bus.owner is not None
+                            or replay is None or executor.bus is not replay.bus):
                         raise ValueError("arm_output_unavailable")
                     # 回放不继承手柄输入和未完成的 IK。结束后重新确认基准。
                     self.pipeline.session.stop()
@@ -332,7 +329,7 @@ class TeleopPreviewCard:
                     executor = OfflineExecutor(OfflineBus(), clock=self.clock, gap_policy="record", trace=self.trace)
                     bridge = (self.bridge_factory or PreviewBridge)()
                 else:
-                    bridge = self.bridge_factory(live=True) if self.bridge_factory else PreviewBridge(live=True)
+                    bridge = (self.bridge_factory or PreviewBridge)(live=True)
                     control_cache = ControlStateCache(
                         clock_id=self.clock_id, clock=self.clock,
                         mode_age_ns=5_000_000_000, estop_age_ns=500_000_000)
@@ -359,21 +356,16 @@ class TeleopPreviewCard:
                             return {"confirmed": False, "reason": "external_arm_command_active_during_stop"}
                         return {"confirmed": True, "strategy": "a3_t3d0_cut_velocity_verified",
                                 "max_joint_velocity_rad_s": ack.get("max_joint_velocity_rad_s")}
+                    bus_args = dict(observe=self._live_observation, stop_strategy=verified_a3_cut_stop,
+                                    clock_id=self.clock_id, lock_path=self.lock_path)
                     if self.bus_factory is not None:
-                        bus = self.bus_factory(bridge=bridge, observe=self._live_observation,
-                                               stop_strategy=verified_a3_cut_stop,
-                                               clock_id=self.clock_id, lock_path=self.lock_path)
+                        bus = self.bus_factory(bridge=bridge, **bus_args)
                     else:
                         bus = RobotReferenceBus(
-                            publish=bridge.send_arm_reference,
-                            observe=self._live_observation,
-                            stop_strategy=verified_a3_cut_stop,
-                            clock_id=self.clock_id,
-                            clock=self.clock,
+                            publish=bridge.send_arm_reference, clock=self.clock,
                             forward_deadline=isinstance(bridge, PreviewBridge),
                             begin_output=getattr(bridge, "begin_arm_output", None),
-                            lock_path=self.lock_path,
-                            max_observation_age_ns=5_000_000_000)
+                            max_observation_age_ns=5_000_000_000, **bus_args)
                     executor = ReferenceExecutor(bus, clock=self.clock, gap_policy="halt", trace=self.trace)
                 if self.cancel.is_set():
                     raise ValueError("preview_start_cancelled")
@@ -387,10 +379,8 @@ class TeleopPreviewCard:
                     self.running, self.error = True, None
                     self.output_released = False
                     self.replay = None
-                    self.last_result = None
-                    self.first_rejection = None
-                    self.last_accepted_result = None
-                    self.last_installed_result = None
+                    self.last_result = self.first_rejection = None
+                    self.last_accepted_result = self.last_installed_result = None
                     if self.background:
                         executor.start_scheduler()
                         self.thread = threading.Thread(target=self._run, name="a3-pico-"+mode, daemon=True)
@@ -403,11 +393,9 @@ class TeleopPreviewCard:
 
     @staticmethod
     def _unique(pairs):
-        result = {}
-        for key, value in pairs:
-            if key in result:
-                raise ValueError("duplicate_input_field")
-            result[key] = value
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ValueError("duplicate_input_field")
         return result
 
     def receive_json(self, raw):
@@ -418,27 +406,30 @@ class TeleopPreviewCard:
                 if not isinstance(raw, str) or len(raw.encode()) > MAX_WIRE_BYTES:
                     raise ValueError("invalid_input_size")
                 value = json.loads(raw, object_pairs_hook=self._unique)
-                previous_epoch = self.pipeline.session.mapping_epoch
-                previous_generation = self.pipeline.session.generation
+                session = self.pipeline.session
+                previous_epoch, previous_generation = session.mapping_epoch, session.generation
                 self.pipeline.receive(value)
                 if isinstance(value.get("received_monotonic_ns"), int):
                     self.trace.observe("source_to_session", self.clock()-value["received_monotonic_ns"])
-                if self.pipeline.session.generation != previous_generation:
-                    self.trace.event("session_transition", generation=self.pipeline.session.generation,
-                        reason=self.pipeline.session.reason, sequence=value.get("sequence"))
-                if self.pipeline.session.mapping_epoch != previous_epoch:
+                if session.generation != previous_generation:
+                    self.trace.event("session_transition", generation=session.generation,
+                                     reason=session.reason, sequence=value.get("sequence"))
+                if session.mapping_epoch != previous_epoch:
                     self.first_rejection = None
                     with self.executor.lock:
                         capture = self.executor.capture
                         if capture is not None and capture.reason is None:
-                            capture.last_mapping = self.pipeline.session.mapping_epoch
+                            capture.last_mapping = session.mapping_epoch
                 # Every edge is processed before simulated output can resume.
-                if not self.pipeline.session.engaged:
+                if not session.engaged:
                     self._pause_operator()
             except Exception:
-                self.pipeline.session.pause("invalid_input")
-                self.executor.pause("invalid_input")
+                self._pause_tracking("invalid_input")
                 raise
+
+    def _pause_tracking(self, reason):
+        self.pipeline.session.pause(reason)
+        self.executor.pause(reason)
 
     def _pause_operator(self):
         reason = self.pipeline.session.reason
@@ -494,20 +485,15 @@ class TeleopPreviewCard:
                     self.receive_json(event["data"])
                 elif kind == "feedback":
                     self._robot_feedback(event)
-                elif kind == "mode" and self.control_cache is not None:
+                elif kind in ("mode", "estop") and self.control_cache is not None:
                     stamp = event.get("received_ns")
                     if stamp is None:
                         stamp = self.clock()
-                    old = self.control_cache.samples.get("mode")
+                    cache = self.control_cache
+                    old = cache.samples.get(kind)
                     if old is None or stamp > old[1]:
-                        self.control_cache.update_mode(event.get("value"), received_ns=stamp)
-                elif kind == "estop" and self.control_cache is not None:
-                    stamp = event.get("received_ns")
-                    if stamp is None:
-                        stamp = self.clock()
-                    old = self.control_cache.samples.get("estop")
-                    if old is None or stamp > old[1]:
-                        self.control_cache.update_estop(event.get("value"), received_ns=stamp)
+                        update = cache.update_mode if kind == "mode" else cache.update_estop
+                        update(event.get("value"), received_ns=stamp)
                 elif kind == "authority" and self.mode == "live":
                     stamp = event.get("received_ns")
                     if stamp is None:
@@ -517,12 +503,10 @@ class TeleopPreviewCard:
                         continue
                     self.motion_player_probe_sample = (stopped, stamp)
                     if not stopped:
-                        self.pipeline.session.pause("motion_player_active_detected")
-                        self.executor.pause("motion_player_active_detected")
+                        self._pause_tracking("motion_player_active_detected")
                 elif kind == "external_command" and self.mode == "live":
                     self.last_external_command_ns = self.clock()
-                    self.pipeline.session.pause("external_arm_command_detected")
-                    self.executor.pause("external_arm_command_detected")
+                    self._pause_tracking("external_arm_command_detected")
                 elif kind == "fault":
                     raise ValueError(event.get("reason") or "preview_bridge_overflow_or_fault")
                 else:
@@ -560,32 +544,31 @@ class TeleopPreviewCard:
             session = self.pipeline.session
             if self.executor.state == "fault":
                 session.pause(self.executor.reason)
-            intent = session.intent()
-            if intent is None:
+            token = session.intent_token()
+            if token is None:
                 self._pause_operator()
             else:
                 try:
                     feedback = self.pipeline._feedback_for_mapping()
                 except ValueError as exc:
-                    session.pause(str(exc))
-                    self.executor.pause(str(exc))
+                    self._pause_tracking(str(exc))
                     feedback = None
                 if feedback is not None:
                     if self.mode == "live":
                         obs = self._live_observation()
                         mode_name = "MOTION" if obs.motion is True else "UNKNOWN"
                         controller_free = (obs.external_writer_absent is True and obs.motion_player_stopped is True)
-                        context = ExecutionContext(intent[0], feedback.joints, feedback.received_ns,
-                            feedback.epoch, mode_name, obs.estop, controller_free, True)
+                        estop = obs.estop
                     else:
-                        context = ExecutionContext(intent[0], feedback.joints, feedback.received_ns,
-                            feedback.epoch, "MOTION", False, True, True)
+                        mode_name, estop, controller_free = "MOTION", False, True
+                    context = ExecutionContext(token, feedback.joints, feedback.received_ns,
+                                               feedback.epoch, mode_name, estop, controller_free, True)
                     install_start = self.clock()
                     with self.executor.lock:
                         self.trace.observe("executor_lock_wait", self.clock()-install_start)
                         if self.executor.state == "fault":
                             session.pause(self.executor.reason)
-                        elif session.accepts_inflight(intent[0]):
+                        elif session.accepts_inflight(token):
                             if self.executor.lease is None:
                                 try:
                                     self.executor.arm(context)
@@ -603,8 +586,7 @@ class TeleopPreviewCard:
                     try:
                         self.pipeline.submit_latest()
                     except ValueError as exc:
-                        session.pause(str(exc))
-                        self.executor.pause(str(exc))
+                        self._pause_tracking(str(exc))
                     if session.engaged and not self.background:
                         self.executor.tick()
                     elif not session.engaged:
@@ -672,8 +654,7 @@ class TeleopPreviewCard:
                         self.replay.stop("replay_fault")
                     self.trace.event("card_fault", error=str(exc)[:160])
                     self.trace.freeze("card_fault", error=str(exc)[:160])
-                    self.pipeline.session.pause("preview_fault")
-                    self.executor.pause("preview_fault")
+                    self._pause_tracking("preview_fault")
                 self.cancel.set()
                 break
         if self.error:

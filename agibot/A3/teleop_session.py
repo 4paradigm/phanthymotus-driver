@@ -1,12 +1,7 @@
-"""Offline PICO session admission. No ROS, IK, SDK or hardware output.
-
-This module is deliberately not registered as a card yet. A confirmed baseline
-is an offline marker, not robot geometry or permission to move a physical A3.
-"""
+"""PICO input admission, calibration and grip state for A3 preview and live sessions."""
 from __future__ import annotations
 
 import copy
-from collections import deque
 from dataclasses import dataclass
 import secrets
 import threading
@@ -30,19 +25,6 @@ class IntentToken:
     received_ns: int
 
 
-class OfflineBackend:
-    """Observable no-output backend; never claims physical hold or handback."""
-
-    def __init__(self):
-        self.events = deque(maxlen=128)
-
-    def baseline(self, frame):
-        self.events.append(("baseline", frame["sequence"]))
-
-    def cancel(self, reason):
-        self.events.append(("cancel", reason))
-
-
 class TeleopSession:
     HOLD_NS = 1_000_000_000
 
@@ -51,7 +33,6 @@ class TeleopSession:
             raise ValueError("clock_id_required")
         self.clock_id, self.clock = clock_id, clock
         self.session_epoch = secrets.token_hex(16)
-        self.backend = OfflineBackend()
         self.baseline_callback = baseline_callback
         self.lock = threading.RLock()
         self.running = False
@@ -61,14 +42,12 @@ class TeleopSession:
         self._sources = {}
         self.mapped = self.engaged = False
         self._release_seen = self._release_buttons = False
-        self._button = self._button_since = None
-        self._button_fired = False
+        self._clear_buttons()
 
     def _cancel(self, reason, *, clear_mapping=False):
         self.generation += 1
         self.engaged = False
         self._release_seen = False
-        self.backend.cancel(reason)
         if clear_mapping:
             self.mapped = False
             self._release_buttons = False
@@ -198,7 +177,6 @@ class TeleopSession:
                             except Exception:
                                 self._cancel("baseline_unavailable", clear_mapping=True)
                                 raise
-                        self.backend.baseline(copy.deepcopy(frame))
                         self.mapping_epoch += 1
                         self.mapped = True
                         self._release_buttons = True
@@ -231,33 +209,33 @@ class TeleopSession:
                 self.state, self.reason = "ready", "regrip_required"
             return True
 
-    def intent(self):
+    def intent_token(self):
+        """Check freshness under the session lock without copying the input poses."""
         with self.lock:
             self._expire()
             if not self.running or not self.engaged:
                 return None
             frame = self.latest
-            token = IntentToken(self.session_epoch, self.generation, self.mapping_epoch, self.identity,
-                                frame["sequence"], frame["received_monotonic_ns"])
-            return token, copy.deepcopy(frame)
+            return IntentToken(self.session_epoch, self.generation, self.mapping_epoch, self.identity,
+                               frame["sequence"], frame["received_monotonic_ns"])
+
+    def intent(self):
+        with self.lock:
+            token = self.intent_token()
+            return (token, copy.deepcopy(self.latest)) if token is not None else None
 
     def accepts_result(self, token):
         """Check a simulated asynchronous result; never publish anything."""
         with self.lock:
-            current = self.intent()
-            return current is not None and current[0] == token
+            current = self.intent_token()
+            return current is not None and current == token
 
     def accepts_inflight(self, token):
-        """Admit a still-fresh in-flight frame despite newer same-session input.
-
-        Pause edges change generation, so a subsequent regrip cannot revive it.
-        This only authorizes offline computation, never physical execution.
-        """
+        """A newer frame is allowed, but a pause changes generation even after regrip."""
         with self.lock:
-            current = self.intent()
-            if current is None or not isinstance(token, IntentToken):
+            latest = self.intent_token()
+            if latest is None or not isinstance(token, IntentToken):
                 return False
-            latest = current[0]
             return (token.session_epoch == latest.session_epoch
                     and token.generation == latest.generation
                     and token.mapping_epoch == latest.mapping_epoch

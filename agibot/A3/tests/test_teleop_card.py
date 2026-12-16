@@ -1,9 +1,9 @@
 """A3 operator and recording scenarios using a simulated bridge."""
-from collections import deque
 import json
 from pathlib import Path
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
@@ -11,30 +11,6 @@ from agibot.A3.teleop_card import TeleopPreviewCard
 from agibot.A3.teleop_pipeline import OfflinePipeline
 from agibot.A3.teleop_kinematics import A3Kinematics, JOINT_NAMES, WAIST_NAMES
 import test_teleop_session as fixtures
-
-
-class FakeBridge:
-    def __init__(self):
-        self.events = deque()
-        self.published = []
-        self.closed = False
-        self.fault = None
-
-    def drain(self):
-        self.check()
-        result = list(self.events)
-        self.events.clear()
-        return result
-
-    def check(self):
-        if self.fault:
-            raise ValueError(self.fault)
-
-    def publish(self, value):
-        self.published.append(value)
-
-    def close(self):
-        self.closed = True
 
 
 class LiveTeleopCardTests(unittest.TestCase):
@@ -60,12 +36,16 @@ class LiveTeleopCardTests(unittest.TestCase):
         self.addCleanup(self.card.stop)
 
     def bridge(self, *, live=False):
-        bridge = FakeBridge()
-        bridge.live = live
-        bridge.send_arm_reference = lambda *args: self.published.append(tuple(map(tuple, args)))
-        bridge.stop_arm_output = lambda: {"confirmed": True, "max_joint_velocity_rad_s": .0073,
-                                          "reason": "measured_joints_settled"}
-        return bridge
+        events, feedback = [], []
+        def drain():
+            batch = events.copy()
+            events.clear()
+            return batch
+        return SimpleNamespace(live=live, events=events, drain=drain, check=lambda: None, close=lambda: None,
+            published=feedback, publish=feedback.append,
+            send_arm_reference=lambda *args: self.published.append(tuple(map(tuple, args))),
+            stop_arm_output=lambda: {"confirmed": True, "max_joint_velocity_rad_s": .0073,
+                                     "reason": "measured_joints_settled"})
 
     def _start_live(self, *, grip=False):
         res = self.card.dispatch("start", {"input_topic": "/teleop/command"})
@@ -147,12 +127,6 @@ class LiveTeleopCardTests(unittest.TestCase):
         self.assertEqual(info["recording"]["frames"], count)
         self.assertFalse(info["output_active"])
 
-    def _start_teaching_capture(self):
-        self._start_live(grip=True)
-        mapping = self.card.info()["session"]["mapping_epoch"]
-        result = self.card.dispatch("record_start", {"expected_mapping": mapping})
-        return {"filename": result["recording"]["filename"], "expected_mapping": mapping}
-
     def _send_teaching_frames(self):
         self.card.pipeline.future.result(timeout=2)
         self._live_tick(count=3)
@@ -162,14 +136,11 @@ class LiveTeleopCardTests(unittest.TestCase):
         self.assertIsNone(self.card.executor.bus.owner)
         return status
 
-    def _finish_teaching(self, args):
-        saved = self.card.dispatch("finish", args)
-        self.assertTrue(saved["complete"], saved)
-        self.assertEqual(saved["filename"], args["filename"])
-        return saved
-
     def test_teaching_can_regrip_and_recalibrate_without_splitting_a_recording(self):
-        args = self._start_teaching_capture()
+        self._start_live(grip=True)
+        mapping = self.card.info()["session"]["mapping_epoch"]
+        result = self.card.dispatch("record_start", {"expected_mapping": mapping})
+        args = {"filename": result["recording"]["filename"], "expected_mapping": mapping}
         first = self._send_teaching_frames()
         # Remain idle with fresh input. No held frames should fill the timeline.
         self._live_tick(grips=(0., 0.), count=40)
@@ -185,7 +156,10 @@ class LiveTeleopCardTests(unittest.TestCase):
         self.assertGreater(self.card.info()["session"]["mapping_epoch"], args["expected_mapping"])
         wrong = dict(args, expected_mapping=args["expected_mapping"] + 1)
         self.assertEqual(self.card.dispatch("finish", wrong)["error"], "teaching_session_changed")
-        self.assertEqual(self._finish_teaching(args)["frames"], third["frames"])
+        saved = self.card.dispatch("finish", args)
+        self.assertTrue(saved["complete"], saved)
+        self.assertEqual(saved["filename"], args["filename"])
+        self.assertEqual(saved["frames"], third["frames"])
         self.assertEqual(self.card.store.names(), [args["filename"]])
         self.assertFalse(self.card.info()["session"]["mapped"])
 

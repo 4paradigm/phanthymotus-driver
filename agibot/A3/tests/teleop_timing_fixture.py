@@ -1,5 +1,6 @@
 """Synthetic stage delays for A3 timing tests. Offline output only."""
 from dataclasses import replace
+from itertools import count
 import json
 from pathlib import Path
 
@@ -42,16 +43,12 @@ def replay(*, bridge_ms=0., solve_ms=0., poll_ms=0., stall_after_install_ms=0.):
         return kin.solve_reference(*args, **kwargs)
     pipeline = OfflinePipeline(clock_id="replay", clock=clock, solver=solver, trace=trace)
     executor = OfflineExecutor(OfflineBus(), clock=clock, gap_policy="record", trace=trace)
-    sequence = 0
+    sequence = count(1)
     def feedback():
-        nonlocal sequence
-        sequence += 1
         pipeline.update_feedback(sample["seed"], sample["waist"], received_ns=clock(),
-                                 sequence=sequence, epoch=1, clock_id="replay")
+                                 sequence=next(sequence), epoch=1, clock_id="replay")
     def send(**kwargs):
-        nonlocal sequence
-        sequence += 1
-        pipeline.receive(frame(clock(), sequence, **kwargs))
+        pipeline.receive(frame(clock(), next(sequence), **kwargs))
     try:
         pipeline.start()
         for _ in range(11):

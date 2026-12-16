@@ -37,26 +37,22 @@ class DeadlineSocket:
     def __init__(self, sock, deadline):
         self.socket, self.deadline = sock, deadline
 
-    def _budget(self):
+    def _transfer(self, operation, arg):
         remaining = self.deadline-time.monotonic()
         if remaining <= 0:
             raise TimeoutError("ik_worker_timeout")
         self.socket.settimeout(remaining)
-
-    def recv(self, count):
-        self._budget()
         try:
-            return self.socket.recv(count)
+            return operation(arg)
         except socket.timeout as exc:
             # Python 3.9 socket.timeout is not yet an alias of TimeoutError.
             raise TimeoutError("ik_worker_timeout") from exc
 
+    def recv(self, count):
+        return self._transfer(self.socket.recv, count)
+
     def sendall(self, data):
-        self._budget()
-        try:
-            self.socket.sendall(data)
-        except socket.timeout as exc:
-            raise TimeoutError("ik_worker_timeout") from exc
+        self._transfer(self.socket.sendall, data)
 
 
 class A3NumericalWorker:
@@ -281,12 +277,8 @@ def serve(sock):
             if not math.isfinite(request["deadline"]) or time.monotonic() >= request["deadline"]:
                 raise ValueError("command_expired")
             solve_start_ns, cpu_start_ns = time.monotonic_ns(), time.thread_time_ns()
-            solve_kwargs = {"waist": request["waist"]}
-            if "translation_step_limit_m" in request:
-                solve_kwargs["translation_step_limit_m"] = request["translation_step_limit_m"]
-            if "rotation_step_limit_rad" in request:
-                solve_kwargs["rotation_step_limit_rad"] = request["rotation_step_limit_rad"]
-            solved = solver.solve_reference(request["targets"], request["seed"], **solve_kwargs)
+            limits = {k: request[k] for k in ("translation_step_limit_m", "rotation_step_limit_rad") if k in request}
+            solved = solver.solve_reference(request["targets"], request["seed"], waist=request["waist"], **limits)
             solve_end_ns, cpu_end_ns = time.monotonic_ns(), time.thread_time_ns()
             if time.monotonic() >= request["deadline"]:
                 raise ValueError("command_expired")

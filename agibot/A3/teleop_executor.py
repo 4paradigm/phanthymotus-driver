@@ -10,7 +10,7 @@ import threading
 import time
 
 from common.teleop_contract import MAX_INPUT_AGE_NS
-from .teleop_kinematics import JOINT_NAMES, MODEL_SHA256, finite_vector, load_arm_model
+from .teleop_kinematics import JOINT_NAMES, MODEL_SHA256, checked_joints, load_arm_model
 from .teleop_session import IK_BUDGET_NS, TRACKING_FEEDBACK_AGE_NS, IntentToken
 from .teleop_trace import TimingTrace
 
@@ -96,9 +96,7 @@ class OfflineExecutor:
         from .teleop_output import RobotReferenceBus
         if not isinstance(bus, (OfflineBus, RobotReferenceBus)):
             raise ValueError("reference_bus_required")
-        # "halt": a >30 ms gap stops the stream (reserved for later live use,
-        # pending vendor stop semantics). "record": preview only; the gap is
-        # counted and the next frame still uses dt <= 20 ms, never a catch-up.
+        # A gap over 30 ms halts live output. Preview may count it and cap dt at 20 ms.
         if gap_policy not in ("halt", "record"):
             raise ValueError("invalid_gap_policy")
         self.gap_policy = gap_policy
@@ -139,12 +137,6 @@ class OfflineExecutor:
         return (token.session_epoch, token.generation, token.mapping_epoch,
                 token.identity, context.feedback_epoch)
 
-    def _joints(self, values):
-        values = finite_vector(values, 14, "reference_joints")
-        if any(not lo <= q <= hi for q, (lo, hi) in zip(values, self.limits)):
-            raise ValueError("reference_joint_limit")
-        return values
-
     @staticmethod
     def _integer(value):
         return type(value) is int and value >= 0
@@ -169,7 +161,7 @@ class OfflineExecutor:
             raise ValueError("executor_input_stale")
         if not 0 <= now-context.feedback_ns <= self.FEEDBACK_AGE_NS:
             raise ValueError("executor_feedback_stale")
-        return self._joints(context.joints)
+        return checked_joints(context.joints, self.limits, "reference")
 
     def arm(self, context):
         with self.lock:
@@ -277,7 +269,7 @@ class OfflineExecutor:
                         or target.token.sequence > context.token.sequence
                         or target.token.received_ns > context.token.received_ns):
                     raise ValueError("target_deadline_or_source_invalid")
-                values = self._joints(target.joints)
+                values = checked_joints(target.joints, self.limits, "reference")
                 if self.target and target.token.sequence <= self.target.token.sequence:
                     return False
                 if not self.has_emitted and self.target is None:
@@ -333,7 +325,7 @@ class OfflineExecutor:
                 bound = self.velocity*dt
                 values = tuple(p+max(-bound, min(bound, (q-p)*alpha))
                                for p, q in zip(self.reference, self.target.joints))
-                self._joints(values)
+                checked_joints(values, self.limits, "reference")
                 frame = ReferenceFrame(JOINT_NAMES, values, (0.,)*14, (0.,)*14,
                                        self.target.token.sequence, now, self.target.deadline_ns,
                                        offline=self.bus.offline)
@@ -383,13 +375,11 @@ class OfflineExecutor:
             if self.clock() >= self.target.deadline_ns:
                 self._halt("executor_target_expired", "fault")
                 raise ValueError("executor_target_expired")
-            previous = self.target
-            self.target = OfflineTarget(previous.token, tuple(self.reference), previous.deadline_ns,
-                                        previous.feedback_epoch, previous.model_sha256)
+            self.target = replace(self.target, joints=tuple(self.reference))
             self.holding_reference = True
             self.state, self.reason = "holding_reference", "bounded_hold"
-            self.trace.event("reference_pinned", sequence=previous.token.sequence,
-                             deadline_ns=previous.deadline_ns)
+            self.trace.event("reference_pinned", sequence=self.target.token.sequence,
+                             deadline_ns=self.target.deadline_ns)
 
     def pause(self, reason="operator_pause"):
         with self.lock:
