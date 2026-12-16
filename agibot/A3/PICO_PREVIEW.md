@@ -22,15 +22,13 @@
 - **[回放倍速](README.md#调整回放倍速)** 仅在 Teaching 试运行或运行技能前设置，范围 0.5～2 倍，默认 1 倍。回放过程中倍速固定。
 - **单关节指令限速** 仅在 Teaching 实际采用的倍率超过 1 倍时提高到 2.0 rad/s。原速和慢速回放、实时跟随与录制仍限 0.5 rad/s。移至起点始终限 0.1 rad/s。指令调度仍为 100 Hz。旧录制和导入动作如果选择加速，执行速度可能高于旧版，请重新核对预览。
 
-加速回放仅经过离线验证。移至起点、逐拍限速、折返和停稳等待都会影响总时长，无法保证精确耗时。下文的历史实测数据不能证明加速回放中断时实机能立即停稳，仍需在受控现场验证[停稳回执与实际停稳情况](#双臂断流和停稳回执)。
+Teaching 的 2 倍速回放已通过实机功能测试。移至起点、逐拍限速、折返和停稳等待都会影响总时长。实际耗时可能超过原轨迹时长的一半。加速回放中断后的[实际停稳情况](#双臂断流和停稳回执)仍需单独测量。
 
 实时跟踪的手柄输入、关节反馈和逆运动学求解时限均为 300 ms，首个目标最多等待 300 ms。每个目标取原始输入、原始反馈和求解任务各自截止时间中的最早值。求解完成、收到新反馈或开始录制都不会给旧目标重新计时。无新输入时，双臂可能在剩余有效期内继续向最后一个目标移动。
 
 旧提交 `1ec50ae1` 的 `tests/test_teleop_motion.py` 第 581–585 行保留了 6 个连续序号的现场输入间隔，位姿为模拟值。头显采样间隔在 96.245～98.695 ms 之间，ADU 收包间隔依次为 92.534、102.890、96.876、101.438、92.945 和 98.033 ms。这组短样本不能表示长时间运行的尾部延迟。
 
 12 月 16 日旧版两次 `executor_target_expired` 的输入帧龄分别约为 167.0 和 162.7 ms。按当时的时间戳离线复现，改用手柄输入已有的 300 ms 上限后，目标分别还剩约 125.4 和 137.3 ms。两次故障帧龄与前述收包间隔属于不同指标，不能据此确定 300 ms 是最优值。
-
-同日，现场操作员在 A3 上确认 [`release.261216.210fea7`](https://github.com/4paradigm/phanthymotus-driver/pull/815#issuecomment-7757048864) 的 300 ms 跟踪功能测试通过。运行容器内两项时限均核实为 300,000,000 ns。项目重新启动后，Teaching 一次 1 倍速试运行的 2099 帧全部完成，录制时长约 21.03 秒，Control 和 Teaching 均报告完成，输出已释放。该镜像未包含本次新增的 Control 确认项。仍需单独记录连续输入间隔、反馈帧龄和过期次数，并核对输入中断、松握时的最后发令时间和实际停稳情况。
 
 同一驱动中的 `arm_control` 和 `teleop_control` 共用一个锁文件。按全局 `arm_output_lock`、卡片 `plugins.teleop_control.arm_output_lock`、环境变量 `A3_OUTPUT_LOCK_PATH` 的顺序取首个非空值，默认路径为 `/opt/phanthy-motus/data/a3-arm-output.lock`。此锁只约束使用该文件的写入方。
 
@@ -39,6 +37,15 @@
 实机模式需监听常规臂命令和 PNC 原始臂命令。若镜像缺少 `joint_msgs`，启动脚本会在容器内从只读挂载的 `/opt/agibot/share/ros2_package/aima_protocol_ros2_package/share/joint_msgs/msg` 生成 Humble 接口并缓存。若订阅失败，实机启动返回 `pnc_raw_monitor_unavailable`，只读预览与其他卡片仍可使用。驱动不检查或启停 `humanoid_policy`。
 
 现场固件的消息定义在运行时由宿主提供。新建容器时，如果没有可导入的 `JointCommand`，首次生成会增加启动耗时。同一容器重启时，[启动脚本](start.sh) 调用[准备脚本](prepare_joint_msgs.sh)，比对消息文件和生成规则的摘要，验证缓存可导入后直接复用。默认缓存位于容器的 `/tmp`。可用 `A3_JOINT_MSG_CACHE_ROOT` 指定私有缓存目录。缓存含可执行库，跨镜像或 Python、ROS 环境复用可能引入不兼容的二进制文件。
+
+## 双卡实机测试记录
+
+2026 年 12 月 16 日，现场操作员确认了以下结果。
+
+- **跟踪与原速试运行**　[`release.261216.210fea7`](https://github.com/4paradigm/phanthymotus-driver/pull/815#issuecomment-7757048864) 的 300 ms 实时跟踪测试通过。运行容器内两项时限均核实为 300,000,000 ns。项目重新启动后，Teaching 一次 1 倍速试运行完成全部 2099 帧，录制时长约 21.03 秒。Control 和 Teaching 均报告完成，输出已释放。该镜像尚未包含 Control 直接回放的确认选项。
+- **后续功能测试**　Teaching 2 倍速回放、启停智能控制时的 `motion_player` 自动交接以及 Control 直接回放的「确认执行」均通过实机测试，其他已测试卡片工作正常。现场反馈未逐项记录这些测试的镜像标签。
+
+停止距离、实际关节峰值、跟踪误差和交接期间的数据流连续性等[专项记录](README.md#部署权限与现场验收)仍需补充。
 
 ## 真机实测验证记录（A3_ULTRA_T3D0, ADU aarch64）
 
@@ -60,7 +67,7 @@
 12 月 16 日在 ARM64 镜像 `release.261216.5b4c6bb` 中核对了运行时依赖。
 
 - 基础镜像使用 NumPy 1.21.5，安装后优先加载 2.2.6。锁定的 `cmeel-boost` 在 Python 3.10 下要求 NumPy ≥2.2 且 <2.4。基础镜像与 A3 镜像均没有 `cv_bridge` 或 `cv2`。部署时 `A3_JAZZY_RELAY=1`，相机转换由宿主 Jazzy 的 Python 环境执行。
-- 旧版 `release.261214.2301d54` 和本次镜像均通过 JointState、Image、CompressedImage、PointCloud2、CameraInfo、Imu、UInt8MultiArray 和 Odometry 的内存序列化往返及 XYZ 点云读写。构建自检覆盖关节消息、相机内参矩阵及图像、点云字节载荷。现场相机通流仍需单独验收。
+- 旧版 `release.261214.2301d54` 和本次镜像均通过 JointState、Image、CompressedImage、PointCloud2、CameraInfo、Imu、UInt8MultiArray 和 Odometry 的内存序列化往返及 XYZ 点云读写。构建自检覆盖关节消息、相机内参矩阵及图像、点云字节载荷。交接期间的相机与点云连续性仍需单独记录。
 - 14 个包的现存文件约占 294 MB 磁盘空间。直接读取 ELF 动态依赖表可见，Pinocchio 的 Python 扩展需要 Coal 和 OctoMap，Coal 还需要 Assimp。即使只导入 Pinocchio 也会加载这些库，当前求解器不能直接删除这些包。
 
 ### #699 原版镜像记录（ADU，精简前）
@@ -165,7 +172,7 @@ docker run --rm --network none --entrypoint /bin/bash <本项目镜像> -lc \
 
 沿用 [#699 的 CUT 实测记录](https://github.com/4paradigm/phanthymotus-driver/pull/699) 中的停止位置流方式。桥接进程收到 `arm_stop` 后先在写入线程销毁当前 ROS 发布者，再等待停发后源时间戳向前推进的双臂反馈。需要同一代的 14 个关节速度连续低于 0.05 rad/s，且末次观测跨过 30 ms 窗口。原有 400 ms 等待时间不变。未确认时报告 `arm_stop_unconfirmed`，下一轮只有在重新取得控制权后才能创建新发布者。
 
-[AimDK v3.3 §7.1.5](https://open.agibot.com/docs/aimdk/a3-ultra/v3_3/dev_guide/07-01-motion_control) 描述位置指令流和状态话题，未列出单独的主动停臂 RPC。上述回执只能说明命令流已切断且观测到低速。#699 的保持后断流数据无法证明运动中立即刹停，也不能证明固件已清空旧目标。本次只做离线验证，部署前仍需在受控现场独立核验运动中松握和回放中断的实际停稳情况。
+[AimDK v3.3 §7.1.5](https://open.agibot.com/docs/aimdk/a3-ultra/v3_3/dev_guide/07-01-motion_control) 描述位置指令流和状态话题，未列出单独的主动停臂 RPC。上述回执只能说明命令流已切断且观测到低速。#699 的保持后断流数据无法证明运动中立即刹停，也不能证明固件已清空旧目标。运动中松握、输入中断和回放中断后的实际停稳时间与停止距离仍需单独测量。
 
 ## 记录和恢复
 
