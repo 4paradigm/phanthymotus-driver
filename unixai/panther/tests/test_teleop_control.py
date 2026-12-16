@@ -640,6 +640,15 @@ class TestPantherTeleopTrajectory(unittest.TestCase):
         self.assertTrue(robot.arm_cmds)
         self.assertFalse(robot.teleop_active)
 
+    def test_teaching_accepts_core_instance_id_and_trace_id(self):
+        from panther_teaching import PantherTeaching
+        card, _, _ = self.teaching_clip()
+        teaching = PantherTeaching(card.control)
+        meta = {"instance_id": "panther_teaching", "_trace_id": "trace-1"}
+        self.assertEqual(teaching.dispatch("start", meta)["state"], "ready")
+        self.assertIn("busy", teaching.dispatch("info", meta))
+        self.assertTrue(teaching.dispatch("stop", meta)["authority_released"])
+
     def test_shared_workbench_rejects_schemaless_asset(self):
         from panther_teaching import PantherTeaching
         card, device, draft = self.teaching_clip()

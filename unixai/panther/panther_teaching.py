@@ -129,8 +129,12 @@ class PantherTeaching(TeachingPlugin):
             "run": (["asset_id", *confirm], "Run only after the operator confirms clearance and control transfer for this run"),
             "stop": ([], "Stop teleoperation or replay"),
         }
-        fields = {k: {"type": "string"} for k in (
-            "filename", "draft_id", "name", "conditions", "asset_id", "preview_id")}
+        fields = {
+            "instance_id": {"type": "string", "x-ui-hidden": True},
+            "_trace_id": {"type": "string", "x-ui-hidden": True},
+            **{k: {"type": "string"} for k in (
+                "filename", "draft_id", "name", "conditions", "asset_id", "preview_id")},
+        }
         for key in ("execute", "workspace_clear", "take_control", "effect_confirmed"):
             fields[key] = {"type": "boolean", "enum": [False, True], "default": False}
         schema = action_schema(actions, fields)
