@@ -10,7 +10,10 @@ import queue
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
-from agibot.A3.teleop_behavior import Experiment, Journal, recorder, subscribe_pnc_monitor, record_recorder_exit, subscribe_decoded, command_graph_clear
+from agibot.A3.engineering.teleop_behavior import (
+    Experiment, Journal, recorder, subscribe_pnc_monitor, record_recorder_exit,
+    subscribe_decoded, command_graph_clear,
+)
 from agibot.A3.teleop_executor import OfflineBus
 from agibot.A3.teleop_kinematics import JOINT_NAMES
 

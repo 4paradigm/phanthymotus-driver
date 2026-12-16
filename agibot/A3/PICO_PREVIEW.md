@@ -9,7 +9,7 @@
   - 实时监测 MDU `GetAction`（`MOTION` / `RUNNING`，4 秒低频查询）、急停开关（三路硬件/无线/软件急停显式解码）及 `/motion/control/arm_joint_command` 外部写入流；任一条件不满足或检测到外部命令立即暂停。
   - 通过共享 `RobotReferenceBus` + `RosJointReferenceWriter` 以 100 Hz 发布完整 14 关节 `JointState`（velocity/effort 置零，严格 `gap_policy=halt`）。实时跟随的单关节指令限速为 `0.5 rad/s`，平滑时间为 `120 ms`。
   - 数值跟随使用连续指令种子与 `4 cm / 0.25 rad` 单步上限，避免小步长被静摩擦/重力下垂抵消；腰部平衡微动容差为 `0.15 rad`，超限时优雅暂停提示重标定。
-  - 生产 Dockerfile 仅打包正式运行模块，不包含离线工程脚本（`teleop_behavior.py`、`teleop_probe.py`、`teleop_evidence.py`）。
+  - 生产 Dockerfile 仅打包正式运行模块。[工程工具目录](engineering/) 中的现场探针、实验程序和离线时序工具均不进入镜像。该目录中的 `teleop_behavior.py` 包含可发令的台架实验，不能用于日常健康检查。
 - **`preview` 模式（在驱动配置中设置 `default_mode: "preview"` 并重启驱动）**：
   - 只读接收 PICO 输入与关节反馈，离线计算 FK/IK；机器人域子进程不创建任何命令发布器，头显反馈为 `preview/hold`。
 
@@ -34,6 +34,8 @@
 保持 100 Hz 调度。已经发令后，单次调度间隔超过 30 ms 会停发。桥接进程沿用原始指令截止时间。回放前的起点检查仍使用 200 ms 内的反馈，回放发令仍要求关节反馈小于 150 ms，停发确认仍使用 200 ms 内的低速观测。
 
 实机模式需监听常规臂命令和 PNC 原始臂命令。若镜像缺少 `joint_msgs`，启动脚本会在容器内从只读挂载的 `/opt/agibot/share/ros2_package/aima_protocol_ros2_package/share/joint_msgs/msg` 生成 Humble 接口并缓存。若订阅失败，实机启动返回 `pnc_raw_monitor_unavailable`，只读预览与其他卡片仍可使用。驱动不检查或启停 `humanoid_policy`。
+
+现场固件的消息定义在运行时由宿主提供，镜像构建上下文中没有这份文件。新建容器时，如果没有可导入的 `JointCommand`，首次生成会增加启动耗时。同一容器重启时，[准备脚本](prepare_joint_msgs.sh) 会比对消息文件和生成规则的摘要，验证缓存可导入后直接复用。更换固件或重建容器后可能需要重新生成。
 
 ## 真机实测验证记录（A3_ULTRA_T3D0, ADU aarch64）
 
@@ -205,8 +207,8 @@ ROS桥接子进程的JSON事件现在使用独立继承的socket，不再复用s
 
 ```bash
 # Mac 仓库根目录；不连接机器人。
-/usr/bin/arch -x86_64 .venv/bin/python agibot/A3/tests/replay_teleop_timing.py
-/usr/bin/arch -x86_64 .venv/bin/python agibot/A3/tests/stress_teleop_worker.py
+/usr/bin/arch -x86_64 .venv/bin/python agibot/A3/engineering/replay_teleop_timing.py
+/usr/bin/arch -x86_64 .venv/bin/python agibot/A3/engineering/stress_teleop_worker.py
 ```
 
 第一项用真实 session/pipeline/IK/参考执行器和可控时钟注入各阶段延迟，区分“计算慢”和“算完等消费”，并复现旧目标只剩20 ms、当前输入/反馈仍新鲜却到期的情形。它是合成时序，不是全部现场数据重放。第二项使用真实数值子进程对现场几何样本各求解30次，比较无竞争和一个父进程 CPU 线程竞争的往返时延；不会改变核亲和性、调度优先级或厂商进程。其结果只代表运行该命令的主机。

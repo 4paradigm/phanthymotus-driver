@@ -20,11 +20,11 @@ import threading
 import time
 import urllib.request
 
-from .teleop_kinematics import JOINT_NAMES, MODEL_SHA256, SOURCE_MODEL_SHA256, A3Kinematics
-from .teleop_executor import ExecutionContext, OfflineTarget, ReferenceExecutor
-from .teleop_output import ControlStateCache, RobotReferenceBus, RosJointReferenceWriter, arm_output_lock_path
+from ..teleop_kinematics import JOINT_NAMES, MODEL_SHA256, SOURCE_MODEL_SHA256, A3Kinematics
+from ..teleop_executor import ExecutionContext, OfflineTarget, ReferenceExecutor
+from ..teleop_output import ControlStateCache, RobotReferenceBus, RosJointReferenceWriter, arm_output_lock_path
 from .teleop_probe import wrapper_bytes
-from .teleop_session import IntentToken
+from ..teleop_session import IntentToken
 
 
 class Journal:

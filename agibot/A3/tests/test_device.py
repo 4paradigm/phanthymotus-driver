@@ -664,15 +664,10 @@ class ToolInventoryTests(unittest.TestCase):
         # listed ships as an ImportError at container start. vision_capture.py
         # is imported lazily by build_plugins, so its absence would only show up
         # when the card is enabled — i.e. in production.
-        # Offline/engineering-only CLI tools intentionally excluded from the
-        # production container image (verified by test_teleop_image.py).
-        engineering_only = {"teleop_behavior.py", "teleop_evidence.py", "teleop_probe.py"}
         dockerfile = (DEVICE_DIR / "Dockerfile").read_text(encoding="utf-8")
         copies = " ".join(line for line in dockerfile.splitlines()
                           if line.strip().startswith("COPY "))
         for module in sorted(path.name for path in DEVICE_DIR.glob("*.py")):
-            if module in engineering_only:
-                continue
             self.assertIn(module, copies, f"{module} must be COPYed into the image")
 
     def test_service_fragment_declares_discovery_server(self):

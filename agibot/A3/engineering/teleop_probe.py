@@ -107,7 +107,7 @@ def capture(seconds=5., *, profile_path="/work/agibot/A3/dds-profile.xml", outpu
                 "subscriber_count": len(node.get_subscriptions_info_by_topic(topic))}
         result["model_candidates"] = []
         import hashlib
-        for model in Path(__file__).resolve().parent.glob("resource/a3*.urdf"):
+        for model in Path(__file__).resolve().parents[1].glob("resource/a3*.urdf"):
             result["model_candidates"].append({"name": model.name,
                 "sha256": hashlib.sha256(model.read_bytes()).hexdigest()})
     finally:

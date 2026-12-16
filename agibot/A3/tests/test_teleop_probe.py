@@ -10,7 +10,7 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
-from agibot.A3.teleop_probe import capture, wrapper_bytes
+from agibot.A3.engineering.teleop_probe import capture, wrapper_bytes
 
 
 class ProbeTests(unittest.TestCase):

@@ -42,7 +42,7 @@ def frame(now, sequence, *, grip=0., confirm=False):
 
 
 def replay(*, bridge_ms=0., solve_ms=0., poll_ms=0., stall_after_install_ms=0.):
-    sample = json.loads(Path(__file__).with_name("field_ik_sample.json").read_text())
+    sample = json.loads((Path(__file__).resolve().parents[1] / "tests" / "field_ik_sample.json").read_text())
     clock, kin = ReplayClock(), A3Kinematics()
     trace = TimingTrace(clock=clock)
     def solver(*args, **kwargs):

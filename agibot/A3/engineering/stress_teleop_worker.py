@@ -16,7 +16,7 @@ from agibot.A3.teleop_worker import A3NumericalWorker
 
 
 def probe(*, competing_thread, samples=30):
-    sample = json.loads(Path(__file__).with_name("field_ik_sample.json").read_text())
+    sample = json.loads((Path(__file__).resolve().parents[1] / "tests" / "field_ik_sample.json").read_text())
     worker = A3NumericalWorker()
     trace = TimingTrace()
     stop = threading.Event()

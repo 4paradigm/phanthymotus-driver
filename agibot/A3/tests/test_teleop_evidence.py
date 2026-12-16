@@ -5,7 +5,7 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
-from agibot.A3.teleop_evidence import config_hints
+from agibot.A3.engineering.teleop_evidence import config_hints
 
 
 class EvidenceTests(unittest.TestCase):
