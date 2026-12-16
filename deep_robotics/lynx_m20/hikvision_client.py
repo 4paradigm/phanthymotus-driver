@@ -7,7 +7,6 @@ import socket
 import ssl
 import urllib.request
 from pathlib import Path, PurePosixPath
-from xml.etree import ElementTree as ET
 
 
 def positive_id(v):
@@ -138,19 +137,3 @@ class Client:
 
     def request(self, path, method="GET", data=None, *, max_bytes=1024*1024, timeout=3):
         return self.request_response(path, method, data, max_bytes=max_bytes, timeout=timeout)[1]
-
-
-def parse_xml(raw, expected):
-    if b"<!DOCTYPE" in raw.upper() or b"<!ENTITY" in raw.upper():
-        raise ValueError("DTD not supported")
-    try:
-        root = ET.fromstring(raw)
-    except ET.ParseError as exc:
-        raise ValueError("invalid XML") from exc
-    if local_name(root.tag) != expected:
-        raise ValueError("unexpected XML response")
-    return root
-
-
-def local_name(tag):
-    return tag.rsplit("}", 1)[-1]

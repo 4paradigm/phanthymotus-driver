@@ -8,7 +8,7 @@ from unittest.mock import Mock, patch
 DRIVER = Path(__file__).resolve().parents[1] / "deep_robotics" / "lynx_m20"
 sys.path.insert(0, str(DRIVER))
 
-from hikvision_client import DeviceHTTPSConnection, Client, parse_xml, positive_id, credentials_from_config, tls_settings
+from hikvision_client import DeviceHTTPSConnection, Client, positive_id, credentials_from_config, tls_settings
 
 
 class HikvisionClientTests(unittest.TestCase):
@@ -73,14 +73,6 @@ class HikvisionClientTests(unittest.TestCase):
         for value in (True, False, 0, -1, 65536, "101"):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 positive_id(value)
-
-    def test_xml_parser_rejects_dtd_and_wrong_root(self):
-        with self.assertRaisesRegex(ValueError, "DTD not supported"):
-            parse_xml(b"<!DOCTYPE x [<!ENTITY e 'x'>]><DeviceInfo>&e;</DeviceInfo>", "DeviceInfo")
-        with self.assertRaisesRegex(ValueError, "unexpected XML response"):
-            parse_xml(b"<Wrong/>", "DeviceInfo")
-        self.assertEqual("DeviceInfo", parse_xml(b"<DeviceInfo/>", "DeviceInfo").tag)
-
 
 if __name__ == "__main__":
     unittest.main()
