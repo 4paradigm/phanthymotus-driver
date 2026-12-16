@@ -609,6 +609,28 @@ def test_shutdown_interrupts_an_already_pending_cleanup_wait():
     asyncio.run(run())
 
 
+def test_stream_intervals_exclude_preparation_and_first_packet_wait(monkeypatch):
+    card = HeliosServoEef({"state_url": "ws://localhost:8888/ws"}, "helios", None, threading.Lock())
+    packet = SimpleNamespace(data=json.dumps(_command(1)))
+    now = 10.0
+    monkeypatch.setattr(time, "monotonic", lambda: now)
+    card._receive(packet)
+    card._report(state="preparing")
+    now = 12.0
+    card._stream_ready(10.0, POSE, 123)
+    now = 12.1
+    card._receive(packet)
+    assert "max_stream_interval_ms" not in card.info()["timing"]
+    for now in (12.15, 12.23, 12.28):
+        card._receive(packet)
+    timing = card.dispatch("read_timing", {})["timing"]
+    assert timing["received"] == 5 and timing["stream_received"] == 4
+    assert timing["prepare_duration_ms"] == 2000
+    assert timing["first_stream_wait_ms"] == pytest.approx(100)
+    assert timing["max_interval_ms"] == pytest.approx(2100)
+    assert timing["max_stream_interval_ms"] == pytest.approx(80)
+
+
 def test_receive_records_intervals_and_packet_ages(monkeypatch):
     card = HeliosServoEef({"state_url": "ws://localhost:8888/ws"}, "helios", Mock(), threading.Lock())
     packet = SimpleNamespace(data=json.dumps({"stamp_ms": 9900, "obs_stamp_ms": 9800}))
@@ -832,6 +854,9 @@ def test_servo_flow_stops_before_releasing_control(monkeypatch, finish):
     assert not lock.locked()
     expected_stop = None if finish == "preflight_failed" else finish != "halt_failed"
     assert card.info().get("stop_confirmed") is expected_stop
+    timing = card.info()["timing"]
+    assert timing.get("sdk_sent", 0) == events.count("send")
+    assert ("prepare_duration_ms" in timing) == (finish not in ("mode_ack_lost", "preflight_failed"))
     errors = ("feedback_lost", "actual_outside_envelope", "halt_failed", "preflight_failed", "mode_ack_lost")
     assert card.info()["state"] == ("error" if finish in errors else "paused")
 
