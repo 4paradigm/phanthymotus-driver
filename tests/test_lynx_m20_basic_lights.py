@@ -8,6 +8,7 @@ from common.vendor_runtime import DriverBundle
 
 DRIVER = Path(__file__).resolve().parents[1] / "deep_robotics/lynx_m20"
 with patch.object(sys, "path", [str(DRIVER), *sys.path]):
+    import basic_server
     from basic_server import BasicServerClient, encode_frame
 
     from deep_robotics.lynx_m20 import device
@@ -165,8 +166,10 @@ class LightStatusTests(unittest.TestCase):
                 "Items": {"Led": {"Fill": {"Front": 0, "Back": 0}}},
             }
         }
-        with patch.object(device.time, "monotonic", side_effect=[10, 13]):
+        now = [10.0]
+        with patch.object(basic_server.time, "monotonic", side_effect=lambda: now[0]):
             self.native._remember(report)
+            now[0] = 13.0
             stale = self.status()
         self.assertEqual(("stale", None, None), (stale["state"], stale["front"], stale["rear"]))
         self.native._remember(
@@ -193,9 +196,22 @@ class LightStatusTests(unittest.TestCase):
         )
         self.assertEqual("transport_error", result["reason"])
         self.assertEqual("waiting", self.status()["state"])
+        self.assertEqual({}, self.native.snapshot()["reports"])
         self.assertEqual(2, self.link.sendall.call_count)
         self.link.close.assert_called_once()
         self.assertFalse(self.native._decoder.buffer)
+
+    def test_send_timeout_resets_tcp_session(self):
+        frame = encode_frame(42, 1002, 5, {"Led": {"Fill": {"Front": 1, "Back": 0}}})
+        self.link.recv.return_value = frame + encode_frame(1, 100, 100)
+        self.native.request(100, 100)
+        self.assertEqual("reported", self.status()["state"])
+        self.link.sendall.side_effect = TimeoutError()
+        result = self.bundle.dispatch("lights", {"action": "lights", "front": "off", "rear": "off"})
+        self.assertEqual(("unconfirmed", "reply_timeout"), (result["state"], result["reason"]))
+        self.assertEqual("waiting", self.status()["state"])
+        self.assertEqual({}, self.native.snapshot()["reports"])
+        self.link.close.assert_called_once()
 
     def test_failed_device_report_cannot_supply_lamp_values(self):
         items = {"ErrorCode": 5, "Led": {"Fill": {"Front": 1, "Back": 0}}}

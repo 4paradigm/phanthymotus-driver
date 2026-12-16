@@ -129,9 +129,14 @@ class BasicServerClient:
                 message_id = self._next_id()
                 self._tcp.settimeout(self.timeout)
                 self._tcp.sendall(encode_frame(message_id, message_type, command, items))
+            except (OSError, ValueError):
+                self._reset_tcp_locked()
+                raise
+            try:
                 return self._receive_reply(message_id, message_type, command)
             except TimeoutError:
-                # A missing command ACK does not invalidate unsolicited telemetry.
+                # Keep the session open on a single reply timeout; the heartbeat
+                # loop still resets the link if keepalive itself fails.
                 raise
             except (OSError, ValueError):
                 self._reset_tcp_locked()
@@ -195,6 +200,7 @@ class BasicServerClient:
 
     def _reset_tcp_locked(self) -> None:
         with self._state_lock:
+            self.latest.clear()
             self._received_at.clear()
         self._decoder = StreamDecoder()
         if self._tcp is not None:
