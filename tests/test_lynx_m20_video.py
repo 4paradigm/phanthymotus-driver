@@ -41,6 +41,19 @@ class Stream:
 
 
 class VideoTests(unittest.TestCase):
+    def test_each_camera_exposes_only_its_own_live_video_port(self):
+        from inspection_camera import build as visible
+
+        for build, name in ((visible, "inspection_camera"),):
+            card = build(None, "test", config(name))
+            definition = card.get_tool()
+            self.assertEqual([{"topic": f"/test/lynx_m20/{name}", "format": "image/jpeg"}],
+                             definition["topic_out"])
+            self.assertNotIn("snapshot", definition["inputSchema"]["properties"]["action"]["enum"])
+            card.client.request = Mock()
+            self.assertIsNone(card.dispatch("snapshot", {}))
+            card.client.request.assert_not_called()
+
     def card(self, name="inspection_camera"):
         client = Mock()
         client.credentials.return_value = ("synthetic-user", "synthetic-password")
@@ -57,7 +70,8 @@ class VideoTests(unittest.TestCase):
                     video_settings({**config(name), "rtsp_channel_id": wrong})
                 card = self.card(name)
                 card.cfg["snapshot_channel_id"] = wrong
-                self.assertEqual("error", card.snapshot()["state"])
+                with self.assertRaises(ValueError):
+                    card._read()
                 card.client.request.assert_not_called()
 
     def test_invalid_configuration_rejected(self):
@@ -139,13 +153,16 @@ class VideoTests(unittest.TestCase):
         self.assertEqual(["jpeg_fallback"], published)
         self.assertFalse(card.info()["ready"])
 
-    def test_native_snapshot_and_dimensions(self):
-        card = self.card("thermal_camera")
-        card._publish_snapshot = Mock()
+    def test_preview_dimensions_and_no_snapshot_configuration_required(self):
         self.assertEqual((3, 2), jpeg_dimensions(JPEG))
-        self.assertEqual("ready", card.snapshot()["state"])
-        card.client.request.assert_called_once_with("/ISAPI/Streaming/channels/201/picture", max_bytes=8*1024*1024)
-        self.assertIsNone(card.worker)
+        card = self.card("thermal_camera")
+        card.cfg.pop("snapshot_channel_id")
+        with patch("hikvision_camera.Video", Stream):
+            try:
+                self.assertEqual("running", card.dispatch("start", {})["state"])
+            finally:
+                card.stop()
+        card.client.request.assert_not_called()
 
     def test_core_config_call_applies_only_valid_preview_settings(self):
         card = self.card()
@@ -189,10 +206,12 @@ class VideoTests(unittest.TestCase):
                         {"inspection_camera", "thermal_camera"}):
             with self.subTest(enabled=enabled):
                 core = Mock()
-                nodes = SimpleNamespace(core=core, core_bridge=core, is_pro=True)
+                nodes = SimpleNamespace(core=core, core_bridge=core, is_pro=True, robot=Mock(), close=Mock())
                 cfg = {**defaults, "host_health": {"enabled": False}}
                 enabled = enabled & defaults.keys()
                 cfg["battery"] = {"enabled": False}
+                cfg["gas_sensor"] = {"enabled": False}
+                cfg["network_status"] = {"enabled": False}
                 for name in ("inspection_camera", "thermal_camera"):
                     if name not in defaults:
                         continue
@@ -203,7 +222,6 @@ class VideoTests(unittest.TestCase):
                      patch.dict(sys.modules, {"sensor_msgs.msg": image}):
                     plugins = build_plugins(cfg, "test", Mock())
                 ports = {call.args[1] for call in core.create_publisher.call_args_list}
-                self.assertEqual({f"/test/lynx_m20/{name}{suffix}" for name in enabled
-                                  for suffix in ("", "/snapshot")}, ports)
+                self.assertEqual({f"/test/lynx_m20/{name}" for name in enabled}, ports)
                 self.assertEqual(enabled, {p.name for p in plugins if isinstance(p, Camera)})
                 self.assertEqual("start", core.method_calls[-1][0])

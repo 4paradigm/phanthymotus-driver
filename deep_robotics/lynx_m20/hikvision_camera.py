@@ -1,4 +1,4 @@
-"""Independent physical camera lanes, continuous preview and native ISAPI snapshots."""
+"""Independent continuous previews for the visible-light and thermal cameras."""
 import threading
 import time
 from array import array
@@ -57,11 +57,10 @@ class Camera:
         self.cfg = {**cfg, "camera_name": name}
         self.client = client or Client(cfg)
         self.topic = f"/{namespace}/lynx_m20/{name}"
-        self.snapshot_topic = self.topic + "/snapshot"
         self.lock = threading.RLock()
         self.lifecycle_lock = threading.RLock()
         self.cancel = threading.Event()
-        self.worker = self.pub = self.snapshot_pub = None
+        self.worker = self.pub = None
         self.count = 0
         self.last = self.dimensions = self.error = None
         self.retries = 0
@@ -74,14 +73,12 @@ class Camera:
         self.metrics_start = self.metrics_last = None
 
     def get_tool(self):
-        definition = tool(self.name, "sensor", "Independent RTSP preview and native JPEG snapshot",
+        definition = tool(self.name, "sensor", "Continuous video from one physical camera",
                     action_schema({"start": ([], "Start continuous video preview"),
                                    "stop": ([], "Stop preview"),
                                    "info": ([], "Query frame status"),
-                                   "snapshot": ([], "Publish one native JPEG"),
                                    "config": (list(self.PREVIEW_SCHEMA), "Configure preview")}, self.PREVIEW_SCHEMA),
-                    topic_out=[{"topic": self.topic, "format": "image/jpeg"},
-                               {"topic": self.snapshot_topic, "format": "image/jpeg"}])
+                    topic_out=[{"topic": self.topic, "format": "image/jpeg"}])
         definition["configSchema"] = {"type": "object", "properties": self.PREVIEW_SCHEMA}
         return definition
 
@@ -89,8 +86,6 @@ class Camera:
         from sensor_msgs.msg import CompressedImage
         if self.pub is None:
             self.pub = self.nodes.core.create_publisher(CompressedImage, self.topic, 2)
-        if self.snapshot_pub is None:
-            self.snapshot_pub = self.nodes.core.create_publisher(CompressedImage, self.snapshot_topic, 2)
 
     def start(self):
         pass
@@ -114,11 +109,6 @@ class Camera:
         frame = self.client.request(f"/ISAPI/Streaming/channels/{channel}/picture", max_bytes=MAX_FRAME)
         return frame, jpeg_dimensions(frame)
 
-    def _publish_snapshot(self, frame):
-        if self.snapshot_pub is None:
-            self.prepare_core()
-        self.snapshot_pub.publish(self._message(frame))
-
     def info(self):
         with self.lock:
             running = self.worker is not None and self.worker.is_alive() and not self.cancel.is_set()
@@ -131,7 +121,6 @@ class Camera:
                     "retries": self.retries, "preview_dimensions": self.dimensions,
                     "source": self.source, "degraded": self.source == "jpeg_fallback",
                     "rtsp_channel_id": self._channel_for_info("rtsp_channel_id"),
-                    "snapshot_channel_id": self._channel_for_info("snapshot_channel_id"),
                     "first_frame_s": self.first_frame_s, "output_bytes": self.output_bytes,
                     "output_fps": (self.count - 1) / duration if duration > 0 else None,
                     "decoded_frames": self.decoded + (self.video.frames if self.video else 0),
@@ -144,18 +133,6 @@ class Camera:
     def _channel_for_info(self, key):
         value = self.cfg.get(key)
         return value if type(value) is int else None
-
-    def snapshot(self):
-        if self.cfg.get("enabled") is not True:
-            return {"state": "error", "error": "disabled"}
-        try:
-            frame, (w, h) = self._read()
-            self._publish_snapshot(frame)
-            return {"state": "ready", "dimensions": [w, h], "received_at_ms": int(time.time()*1000),
-                    "bytes": len(frame), "source": "native JPEG snapshot",
-                    "topic_out": [{"topic": self.snapshot_topic, "format": "image/jpeg"}]}
-        except (OSError, ValueError, KeyError, TypeError, ImportError, RuntimeError):
-            return {"state": "error", "error": "snapshot unavailable or invalid"}
 
     def _publish(self, frame, captured, source):
         dimensions = jpeg_dimensions(frame)
@@ -242,7 +219,8 @@ class Camera:
         if stopped["state"] == "error":
             return stopped
         try:
-            positive_id(self.cfg.get("snapshot_channel_id"))
+            if self.cfg.get("jpeg_fallback") is True:
+                positive_id(self.cfg.get("snapshot_channel_id"))
             video_settings(self.cfg)
             self.client.credentials()
             if self.pub is None:
@@ -317,6 +295,4 @@ class Camera:
                 return self._configure(args)
             if action == "stop":
                 return self.stop()
-            if action == "snapshot":
-                return self.snapshot()
         return None
