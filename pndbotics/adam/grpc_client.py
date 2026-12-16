@@ -224,17 +224,18 @@ class MpcGrpcClient:
     def close(self):
         self._channel.close()
 
-    def _request(self, method, fields=(), **kwargs):
+    def _request(self, method, fields=(), *, timeout=1.0, **kwargs):
         request = getattr(self._pb, method + "Request")(**kwargs)
         try:
-            reply = getattr(self._stub, method)(request, timeout=1.0)
+            reply = getattr(self._stub, method)(request, timeout=timeout)
         except grpc.RpcError as exc:
             return AdamGrpcClient._rpc_error(exc)
         return AdamGrpcClient._response(reply, fields)
 
     def get_robot_state(self):
         result = self._request("GetRobotState",
-                               ("fsm_name", "mode_enable_list", "current_control_mode"),
+                               ("fsm_name", "mode_enable_list", "current_control_mode",
+                                "x_vel", "y_vel", "yaw_vel"),
                                get_state_flag=True)
         if result.get("success"):
             result["fsm_state"] = result.pop("fsm_name")
@@ -269,7 +270,7 @@ class MpcGrpcClient:
     def enter_stand(self):
         return self._request("SetMode", mode="Stand")
 
-    def set_velocity(self, vx, vy, vyaw):
+    def set_velocity(self, vx, vy, vyaw, *, timeout=1.0):
         # Vendor spelling. False limits the server command to five seconds.
         return self._request("SetSpeed", x_speed=vx, y_speed=vy,
-                             yaw_speed=vyaw, continous=False)
+                             yaw_speed=vyaw, continous=False, timeout=timeout)

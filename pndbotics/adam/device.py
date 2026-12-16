@@ -1392,7 +1392,7 @@ class MpcLocoPlugin(RlLocoPlugin):
             {"const": "preview_move", "title": "模拟跳过控制域检查（只读）"})
         schema["x-action-params"]["preview_move"] = {
             "params": [], "description": "仅检查当前步态状态，不切换模式或发送速度。"}
-        props["duration_s"].update(maximum=5.0, description="必填，0.1–5 秒。控制域 0 到时归零速度并等待站立确认。")
+        props["duration_s"].update(maximum=5.0, description="0.1–5 秒，指速度指令时长。到时发零速度，控制域 0 另等速度和站立确认。")
         return tool
 
     @staticmethod
@@ -1403,9 +1403,14 @@ class MpcLocoPlugin(RlLocoPlugin):
             return "SetMode(Walk)"
         return "WALK_NOT_ALLOWED"
 
-    def _return_to_stand(self, action_id):
+    # Feedback tolerances, not a guarantee of physical standstill.
+    _LINEAR_EPS = 0.02  # m/s
+    _YAW_EPS = 0.03  # rad/s
+
+    def _return_to_stand(self, action_id, started, timing):
         deadline = time.monotonic() + 5
         requested = False
+        retried = False
         state = {}
         while time.monotonic() < deadline:
             # Keep the action pending during readback, but allow stop to preempt it.
@@ -1416,38 +1421,70 @@ class MpcLocoPlugin(RlLocoPlugin):
             if not state.get("success"):
                 return state
             mode = state["fsm_state"]
-            if mode == "Stand":
+            elapsed = round((time.monotonic() - started) * 1000)
+            velocity = (state["x_vel"], state["y_vel"], state["yaw_vel"])
+            if not all(math.isfinite(v) for v in velocity):
+                return {"success": False, "code": "INVALID_VELOCITY_FEEDBACK"}
+            timing.setdefault("first_feedback_ms", elapsed)
+            timing.setdefault("first_velocity", velocity)
+            slow = (math.hypot(*velocity[:2]) <= self._LINEAR_EPS
+                    and abs(velocity[2]) <= self._YAW_EPS)
+            if slow:
+                timing.setdefault("first_low_speed_ms", elapsed)
+            if mode == "Stand" and slow:
                 return state
-            if mode not in ("Walk", "W2S"):
+            if mode not in ("Walk", "W2S", "Stand"):
                 return {"success": False, "code": "UNEXPECTED_MODE", "state": state}
+            # Never write speed during a mode transition or after cancellation.
+            if mode == "Walk" and not slow and not requested and not retried:
+                with self._move_lock:
+                    if self._pending_action_id != action_id:
+                        return {"success": False, "code": "CANCELLED"}
+                    timing["zero_retry_ms"] = round((time.monotonic() - started) * 1000)
+                    retry = self._grpc.set_velocity(0.0, 0.0, 0.0)
+                retried = True
+                if not retry.get("success"):
+                    return dict(retry, code="ZERO_RETRY_FAILED")
+                continue  # Refresh domain and allowed modes after the extra RPC.
             if not requested and mode == "Walk" and "Stand" in state["mode_enable_list"]:
                 with self._move_lock:
                     if self._pending_action_id != action_id:
                         return {"success": False, "code": "CANCELLED"}
+                    timing["stand_request_ms"] = round((time.monotonic() - started) * 1000)
                     reply = self._grpc.enter_stand()
                 if not reply.get("success"):
                     return dict(reply, code="STAND_REJECTED")
                 requested = True
             time.sleep(0.1)
-        return {"success": False, "code": "STAND_TIMEOUT", "state": state}
+        code = "VELOCITY_TIMEOUT" if state.get("fsm_state") == "Stand" else "STAND_TIMEOUT"
+        return {"success": False, "code": code, "state": state}
 
-    def _finish(self, expected=None, *, timed=False, domain=None):
+    def _finish(self, expected=None, *, timed=False, domain=None, started=None, duration=None):
         with self._move_lock:
             current = self._pending_action_id
             if expected is not None and current != expected:
                 return
             self._move_generation += 1
+            zero_at = time.monotonic()
             result = self._grpc.set_velocity(0.0, 0.0, 0.0)
+            zero_ack = time.monotonic()
             stand = timed and domain == 0 and result.get("success")
             if not stand:
                 self._pending_action_id = None
+        if timed:
+            timing = {"duration_ms": round(duration * 1000),
+                      "zero_sent_ms": round((zero_at - started) * 1000),
+                      "zero_reply_ms": round((zero_ack - started) * 1000)}
         if stand:
-            result = self._return_to_stand(current)
+            result = self._return_to_stand(current, started, timing)
             with self._move_lock:
                 if self._pending_action_id != current:
                     return
                 self._pending_action_id = None
-            print(f"[loco_mpc] {current} stand confirmation: {result}", flush=True)
+        if timed:
+            timing["finish_ms"] = round((time.monotonic() - started) * 1000)
+            result = dict(result, timing=timing)
+            print(f"[loco_mpc] {current} timed stop: {result}", flush=True)
         if current:
             status = "completed" if timed else "cancelled"
             _notify_action_completion(current, status if result.get("success") else "failed",
@@ -1529,14 +1566,15 @@ class MpcLocoPlugin(RlLocoPlugin):
                 return cancelled
             action_id = f"adam_loco_mpc_move_{uuid.uuid4().hex[:8]}"
             started = time.monotonic()
-            result = self._grpc.set_velocity(*speeds)
+            result = self._grpc.set_velocity(*speeds, timeout=min(duration, 1.0))
             if not result.get("success"):
                 # A lost reply does not mean the controller missed the request.
                 return dict(result, stop_result=self._grpc.set_velocity(0.0, 0.0, 0.0))
             self._pending_action_id = action_id
             timer = threading.Timer(max(0, started + duration - time.monotonic()),
                                     self._finish, args=(action_id,),
-                                    kwargs={"timed": True, "domain": initial_domain})
+                                    kwargs={"timed": True, "domain": initial_domain,
+                                            "started": started, "duration": duration})
             timer.daemon = True
             timer.start()
             return dict(result, duration_s=duration, auto_stop=True, action_id=action_id)

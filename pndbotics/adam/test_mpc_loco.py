@@ -1,5 +1,6 @@
 """Offline tests of Adam's traditional control RPCs and Loco lifecycle."""
 import threading
+import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
@@ -19,6 +20,10 @@ class Controller(rpc.RobotControlServicer):
         self.allowed = ["Walk"]
         self.calls = []
         self.reject_stop = False
+        self.speed_times = []
+        self.velocity = (0.0, 0.0, 0.0)
+        self.ignore_first_zero = False
+        self.reply_delay = 0.0
 
     def GetControlState(self, request, context):
         self.calls.append("control")
@@ -28,6 +33,8 @@ class Controller(rpc.RobotControlServicer):
         self.calls.append("state")
         return pb.GetRobotStateResponse(success=request.get_state_flag,
                                         fsm_name=self.mode, mode_enable_list=self.allowed,
+                                        x_vel=self.velocity[0], y_vel=self.velocity[1],
+                                        yaw_vel=self.velocity[2],
                                         current_control_mode=(self.domain if self.reported_domain is None
                                                               else self.reported_domain))
 
@@ -38,8 +45,13 @@ class Controller(rpc.RobotControlServicer):
         return pb.SetModeResponse(success=True)
 
     def SetSpeed(self, request, context):
+        self.speed_times.append(time.monotonic())
+        if not (self.ignore_first_zero and len(self.speed_times) == 2):
+            self.velocity = (request.x_speed, request.y_speed, request.yaw_speed)
         self.calls.append((request.x_speed, request.y_speed, request.yaw_speed,
                            request.continous))
+        if request.x_speed and self.reply_delay:
+            time.sleep(self.reply_delay)
         return pb.SetSpeedResponse(success=not (self.reject_stop and not request.x_speed))
 
 
@@ -88,6 +100,64 @@ class MpcTests(MpcFixture):
         self.assertEqual("Stand", self.notify.call_args.args[2]["fsm_state"])
         self.assertEqual("loco_mpc", self.notify.call_args.args[3])
         self.assertEqual((result["action_id"], "completed"), self.notify.call_args.args[:2])
+
+    def test_two_second_deadline_independent_of_stand_confirmation(self):
+        self.controller.mode = "Walk"
+        self.controller.allowed = ["Stand"]
+        plugin = self.bundle._tool_map["loco_mpc"]
+        def slow_stand():
+            time.sleep(0.4)
+            self.controller.mode = "Stand"
+            return {"success": True}
+        with patch.object(plugin._grpc, "enter_stand", side_effect=slow_stand):
+            self.assertTrue(self.move(2)["success"])
+            self.assertTrue(self.done.wait(4))
+        start, zero = self.controller.speed_times
+        self.assertAlmostEqual(zero - start, 2, delta=0.15)
+        timing = self.notify.call_args.args[2]["timing"]
+        self.assertGreaterEqual(timing["finish_ms"] - timing["zero_sent_ms"], 390)
+        self.assertEqual("completed", self.notify.call_args.args[1])
+
+    def test_residual_speed_after_ack_reissues_only_zero(self):
+        self.controller.ignore_first_zero = True
+        self.assertTrue(self.move()["success"])
+        self.assertTrue(self.done.wait(2))
+        speeds = [c for c in self.controller.calls if isinstance(c, tuple)]
+        self.assertEqual([(0.1, 0, 0, False), (0, 0, 0, False), (0, 0, 0, False)], speeds)
+        timing = self.notify.call_args.args[2]["timing"]
+        self.assertEqual((0.1, 0, 0), timing["first_velocity"])
+        self.assertLessEqual(timing["zero_retry_ms"], timing["first_low_speed_ms"])
+        self.assertEqual("completed", self.notify.call_args.args[1])
+
+    def test_stand_with_residual_yaw_does_not_complete(self):
+        plugin = self.bundle._tool_map["loco_mpc"]
+        self.controller.mode = "Stand"
+        self.controller.velocity = (0, 0, 0.2)
+        plugin._pending_action_id = "test"
+        with patch("device.time.monotonic", side_effect=[0, 0, 1, 6]), patch("device.time.sleep"):
+            result = plugin._return_to_stand("test", 0, {})
+        plugin._pending_action_id = None
+        self.assertEqual("VELOCITY_TIMEOUT", result["code"])
+        self.assertEqual(["control", "state"], self.controller.calls)
+
+    def test_no_speed_retry_when_domain_changes(self):
+        self.controller.ignore_first_zero = True
+        self.assertTrue(self.move(0.3)["success"])
+        self.controller.domain = 1
+        self.assertTrue(self.done.wait(2))
+        self.assertEqual(2, len(self.controller.speed_times))
+        self.assertEqual("failed", self.notify.call_args.args[1])
+
+    def test_slow_speed_reply_does_not_extend_short_move(self):
+        self.controller.mode = "Walk"
+        # Delay only the server response, after the nonzero command arrived.
+        self.controller.reply_delay = 0.6
+        result = self.move(0.1)
+        self.assertFalse(result["success"])
+        self.assertTrue(result["stop_result"]["success"])
+        start, zero = self.controller.speed_times
+        self.assertLess(zero - start, 0.45)
+        self.notify.assert_not_called()
 
     def test_stand_rejected(self):
         plugin = self.bundle._tool_map["loco_mpc"]
