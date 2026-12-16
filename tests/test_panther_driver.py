@@ -77,6 +77,7 @@ class PantherDriverTest(unittest.TestCase):
         device._arm_lock = threading.RLock()
         device._arm_active = {"action_id": "test"}
         device._lift_active = None
+        device._gripper_pending = {}
         device._cfg = {"plugins": {"arm_control": {"max_duration_s": 20.0}}}
         names = [*contracts.LEFT_ARM_JOINTS, *contracts.RIGHT_ARM_JOINTS]
         device._joint_limits = device._model_joint_limits = dict.fromkeys(names, (-math.pi, math.pi))
@@ -161,9 +162,20 @@ class PantherDriverTest(unittest.TestCase):
         self.assertFalse(device.lifting({"action": "stop"})["lift_active"])
         self.assertEqual(device.arm(arm_request)["state"], "queued")
 
-    def test_lift_reservation_blocks_gripper_commands_without_reverse_interlock(self):
+    def test_lift_gripper_interlock_waits_for_both_sides_after_publish(self):
         device = object.__new__(device_module.PantherDevice)
         device._arm_lock = threading.RLock()
+        device._lock = threading.RLock()
+        device._cache = {}
+        device._gripper_pending = {}
+        device._arm_active = None
+        device._require_controller = lambda _: None
+        device._lifting_limits = lambda: (0.0, 0.84, "test", "height")
+        device._put("lifting", SimpleNamespace(position=[0.6], velocity=[0.0]))
+        def sample(q):
+            return SimpleNamespace(name=[""], position=[q], velocity=[], effort=[])
+        for side in ("left", "right"):
+            device._put(f"gripper_{side}", sample(0.0))
         device._cfg = {"plugins": {}}
         device._ensure_motion_ready = lambda: None
         device.controller_states = lambda: {
@@ -186,7 +198,26 @@ class PantherDriverTest(unittest.TestCase):
             device._lift_active = None
             self.assertEqual(device.gripper({"action": "close"})["state"], "commanded")
             self.assertEqual(len(published), 2)
-            self.assertIsNone(device._lift_active)
+            def blocked():
+                with self.assertRaisesRegex(RuntimeError, "gripper feedback not settled"):
+                    device.lifting({"position_m": 0.7})
+                self.assertIsNone(device._lift_active)
+
+            blocked()  # Fresh cached positions predate both commands.
+            self.assertEqual(device.gripper({"action": "stop"})["pending_sides"], ["left", "right"])
+            start = time.monotonic()
+            with patch.object(device_module, "fresh", return_value=True):
+                for dt in (0.1, 0.4, 0.7):
+                    device._update_gripper_interlock("left", sample(1.0), start + dt)
+                    device._update_gripper_interlock("right", sample(0.0), start + dt)
+                self.assertEqual(list(device._gripper_pending), ["right"])
+                blocked()
+                # Right fingers stopped on an object. A gap resets settling.
+                for dt in (0.8, 1.5, 1.8):
+                    device._update_gripper_interlock("right", sample(0.65), start + dt)
+                blocked()
+                device._update_gripper_interlock("right", sample(0.65), start + 2.1)
+            self.assertEqual(device.lifting({"action": "home"})["state"], "already_at_target")
 
     def test_collision_gate_uses_config_and_rejects_unavailable_model(self):
         device = object.__new__(device_module.PantherDevice)

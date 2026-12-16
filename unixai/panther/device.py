@@ -58,6 +58,9 @@ LIFT_SETTLE_POSITION_M = 0.001
 LIFT_SETTLE_VELOCITY_M_S = 0.001
 LIFT_SETTLE_TIME_S = 0.5
 LIFT_START_GRACE_S = 3.0
+GRIPPER_SETTLE_TIME_S = 0.5
+GRIPPER_POSITION_EPS = 0.002  # Normalized controller travel, not metres.
+GRIPPER_VELOCITY_EPS = 0.005
 
 
 def _notify_completion(action_id, status: str, result: dict, tool: str) -> None:
@@ -228,6 +231,7 @@ class PantherDevice:
         self._arm_lock = threading.RLock()
         self._arm_active = None
         self._lift_active = None  # Protected by _arm_lock, like _arm_active.
+        self._gripper_pending = {}  # One post-command feedback window per side, under _arm_lock.
         self._head_lock = threading.RLock()
         self._head_active = None
         self._closed = False
@@ -512,9 +516,49 @@ class PantherDevice:
         )
 
     def _on_gripper(self, side: str, msg) -> None:
-        self._put(f"gripper_{side}", msg)
+        received = self._put(f"gripper_{side}", msg)
+        self._update_gripper_interlock(side, msg, received)
         self._publish_cached_joints()
         self._publish_robot_state()
+
+    @staticmethod
+    def _gripper_sample(side, msg, received):
+        if msg is None or not fresh(received):
+            return None
+        name = "joint_lf" if side == "left" else "joint_rf"
+        return dedicated_row(msg, name, gripper=True)
+
+    def _update_gripper_interlock(self, side, msg, received):
+        with self._arm_lock:
+            pending = self._gripper_pending.get(side)
+            if pending is None or received <= pending["last_at"]:
+                return
+            gap = received - pending["last_at"]
+            pending["last_at"] = received
+            row = self._gripper_sample(side, msg, received)
+            if row is None or row.get("dq", 0.0) is None:
+                pending["stable"] = None
+                return
+            position = row["q"]
+            if pending["initial"] is None:
+                pending["initial"] = position
+            if abs(row.get("dq", 0.0)) > GRIPPER_VELOCITY_EPS:
+                pending["stable"] = None
+                pending["moved"] = True
+                return
+            if abs(position - pending["initial"]) > GRIPPER_POSITION_EPS:
+                pending["moved"] = True
+            # A grasp may stop short on contact. Until motion is observed,
+            # stationary samples away from the target cannot acknowledge it.
+            if not pending["moved"] and abs(position - pending["target"]) > GRIPPER_POSITION_EPS:
+                pending["stable"] = None
+                return
+            stable = pending["stable"]
+            if (stable is None or gap > GRIPPER_SETTLE_TIME_S
+                    or abs(position - stable[1]) > GRIPPER_POSITION_EPS):
+                pending["stable"] = (received, position)
+            elif received - stable[0] >= GRIPPER_SETTLE_TIME_S:
+                del self._gripper_pending[side]
 
     def _on_lifting(self, msg) -> None:
         received = self._put("lifting", msg)
@@ -1659,10 +1703,9 @@ class PantherDevice:
     def gripper(self, args: dict) -> dict:
         action = args.get("action", "set")
         if action == "stop":
-            return {
-                "state": "idle",
-                "note": "single position command: nothing is in flight in this driver, and no further command will be sent",
-            }
+            with self._arm_lock:
+                return {"state": "idle", "pending_sides": sorted(self._gripper_pending),
+                        "note": "stop does not cancel a published gripper position command"}
         if action in ("start", "info"):
             states = self.controller_states()
             self._require_states(states, {
@@ -1673,7 +1716,10 @@ class PantherDevice:
             stale = [side for side in ("left", "right") if not feedback[side]["fresh"]]
             if stale:
                 raise RuntimeError("fresh gripper feedback is required for: " + ", ".join(stale))
-            return {"state": "ready", "feedback": feedback, "controllers": states}
+            with self._arm_lock:
+                pending = sorted(self._gripper_pending)
+            return {"state": "moving" if pending else "ready", "pending_sides": pending,
+                    "feedback": feedback, "controllers": states}
         if action not in ("set", "open", "close"):
             raise ValueError(f"unsupported gripper action: {action}")
         self._ensure_motion_ready()
@@ -1695,9 +1741,8 @@ class PantherDevice:
         if not 0.0 <= position <= 1.0:
             raise ValueError("position must be in [0, 1]")
         mode = "parallel"
-        # Share the lift reservation lock so a lift cannot start between the
-        # busy check and the last gripper publish. Gripper commands do not
-        # reserve motion after publishing.
+        # Serialize both publishes with lift reservation. A new command can
+        # supersede a pending grasp, but must start its own feedback window.
         with self._arm_lock:
             if self._lift_active is not None:
                 raise RuntimeError("lifting is active; wait for it to settle before moving the grippers")
@@ -1705,7 +1750,17 @@ class PantherDevice:
                 message = GripperCommand(); message.mode = mode
                 command = JointState(); command.name = [""]; command.position = [position]
                 message.command = command
-                (self._left_gripper_pub if item == "left" else self._right_gripper_pub).publish(message)
+                row = self._gripper_sample(item, *self._get(f"gripper_{item}"))
+                publisher = self._left_gripper_pub if item == "left" else self._right_gripper_pub
+                try:
+                    publisher.publish(message)
+                finally:
+                    # Delivery is uncertain on error. Keep even a partial
+                    # two-sided publish protected until feedback confirms it.
+                    self._gripper_pending[item] = {
+                        "initial": row["q"] if row else None, "target": position,
+                        "last_at": time.monotonic(), "moved": False, "stable": None,
+                    }
         return {"state": "commanded", "side": side, "mode": mode, "position": position}
 
     def lifting(self, args: dict) -> dict:
@@ -1747,6 +1802,9 @@ class PantherDevice:
         with self._arm_lock:
             if self._arm_active is not None:
                 raise RuntimeError("arm motion is active; wait for it to finish before lifting")
+            if self._gripper_pending:
+                sides = ", ".join(sorted(self._gripper_pending))
+                raise RuntimeError(f"gripper feedback not settled ({sides}); wait before lifting")
             if self._lift_active is not None:
                 raise RuntimeError("lifting is already active; wait for it to settle")
             active = {"initial_position": None, "motion_seen": False, "published_at": None,

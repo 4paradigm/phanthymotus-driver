@@ -451,8 +451,12 @@ card, based on calculations and tests of the evaluated lift cases. Individual
 box convexity alone does not guarantee full-path clearance for the assembled
 model. An initial envelope overlap does not by itself prevent recovery.
 Arm moves and lift commands issued through this driver are mutually exclusive.
-New gripper motion commands are also rejected while the lift owns the
-interlock. A gripper command does not reserve the interlock after publishing.
+The lift also excludes gripper commands in both directions. Each commanded
+gripper blocks lift reservation until fresh post-command feedback is stable
+for 0.5 s at the target or after observed motion (including contact with an
+object). Missing feedback and `stop` do not clear this reservation. A new
+gripper command restarts the affected side's window. Arms and grippers can
+still work together when no lift is active.
 The lift reserves the interlock before checking clearance and releases it only
 after fresh feedback shows a stable stop for 0.5 s, even away from the target.
 A stationary request already within 1 mm of the target is a no-op. When no
