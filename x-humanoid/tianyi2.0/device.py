@@ -8225,8 +8225,9 @@ class LaserScanPlugin:
             self.stop()
         elif action != "info":
             return None
+        import copy
         return {"state": "running" if self._running else "idle",
-                "scan_interface": dict(self._scan_interface),
+                "scan_interface": copy.deepcopy(self._scan_interface),
                 "topic_out": self._topic_out()}
 
 

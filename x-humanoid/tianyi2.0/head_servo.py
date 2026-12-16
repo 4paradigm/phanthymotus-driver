@@ -317,10 +317,6 @@ class HeadServoPlugin:
                 },
             },
         }
-        action_settings = copy.deepcopy(tool["configSchema"]["properties"])
-        for field in action_settings.values():
-            field.pop("default", None)
-        tool["inputSchema"]["properties"].update(action_settings)
         return tool
 
     # ── lifecycle ────────────────────────────────────────────────────────────
@@ -348,10 +344,10 @@ class HeadServoPlugin:
             return self._config(args)
         return None
 
-    def _apply_config(self, args: dict) -> str | None:
+    def _validate_config(self, args: dict):
         dry_run = args.get("dry_run", self._dry_run)
         if not isinstance(dry_run, bool):
-            return "head_servo.dry_run must be boolean"
+            return None, "head_servo.dry_run must be boolean"
         try:
             max_wy = _positive(args.get("max_wy", self._max_wy), "max_wy", MAX_WY_CEILING)
             max_wz = _positive(args.get("max_wz", self._max_wz), "max_wz", MAX_WZ_CEILING)
@@ -368,8 +364,13 @@ class HeadServoPlugin:
             descriptor = build_descriptor(self._hz, max_wy, max_wz, self._angular_accel)
             parsed = parse_descriptor(descriptor)
         except ValueError as exc:
-            return str(exc)
+            return None, str(exc)
+        return (dry_run, max_wy, max_wz, pitch_min, pitch_max,
+                yaw_min, yaw_max, max_lead, descriptor, parsed), None
 
+    def _commit_config(self, validated):
+        (dry_run, max_wy, max_wz, pitch_min, pitch_max,
+         yaw_min, yaw_max, max_lead, descriptor, parsed) = validated
         self._dry_run = dry_run
         self._max_wy = max_wy
         self._max_wz = max_wz
@@ -378,19 +379,32 @@ class HeadServoPlugin:
         self._max_lead_deg = max_lead
         self._descriptor = descriptor
         self._parsed_descriptor = parsed
+
+    def _apply_config(self, args: dict) -> str | None:
+        validated, err = self._validate_config(args)
+        if err:
+            return err
+        self._commit_config(validated)
         return None
 
     def _config(self, args: dict) -> dict:
         with self._lock:
             was_dry_run = self._dry_run
-            err = self._apply_config(args)
+            validated, err = self._validate_config(args)
             if err:
                 return {"state": "error", "error": err}
+            new_dry_run = validated[0]
+            parsed = validated[-1]
             if self._sink is not None:
                 try:
-                    self._sink.reconfigure(self._parsed_descriptor)
+                    self._sink.reconfigure(parsed)
                 except ValueError as exc:
                     return {"state": "error", "error": str(exc)}
+            # Switching live -> dry_run while running must brake the head before
+            # silencing /head/cmd_pos so firmware does not coast to max_lead_deg.
+            if self._running and not was_dry_run and new_dry_run:
+                self._hold(source="config")
+            self._commit_config(validated)
             if was_dry_run and not self._dry_run:
                 self._target_rad = None
                 self._last_apply_at = None
@@ -612,13 +626,21 @@ class HeadServoPlugin:
         # executor_tianyi is never disturbed and /head/status stays warm.
         if self._pub_node is None:
             pub_node = Node("tianyi2_head_servo_pub", context=self._ros2.ctx_tianyi)
-            cmd_pub = pub_node.create_publisher(
-                CmdSetMotorPosition, HEAD_CMD_TOPIC, reliable_qos)
-            pub_node.create_subscription(
-                MotorStatusMsg, HEAD_STATUS_TOPIC, self._on_head_status, reliable_qos)
-            pub_node.create_subscription(
-                PowerBoardKeyStatus, POWER_STATUS_TOPIC, self._on_power_status, reliable_qos)
-            self._ros2.executor_tianyi.add_node(pub_node)
+            try:
+                cmd_pub = pub_node.create_publisher(
+                    CmdSetMotorPosition, HEAD_CMD_TOPIC, reliable_qos)
+                pub_node.create_subscription(
+                    MotorStatusMsg, HEAD_STATUS_TOPIC, self._on_head_status, reliable_qos)
+                pub_node.create_subscription(
+                    PowerBoardKeyStatus, POWER_STATUS_TOPIC, self._on_power_status, reliable_qos)
+                self._ros2.executor_tianyi.add_node(pub_node)
+            except Exception:
+                if hasattr(pub_node, "destroy_node"):
+                    try:
+                        pub_node.destroy_node()
+                    except Exception:
+                        pass
+                raise
             self._pub_node = pub_node
             self._cmd_pub = cmd_pub
 
@@ -760,29 +782,19 @@ class HeadServoPlugin:
                 self._counts["publish_errors"] += 1
             return
 
-        if self._dry_run:
-            if self._holding_state == "watchdog_hold":
-                self._holding_state = ""
-                self._announce(
-                    "resumed_from_watchdog",
-                    "fresh command received after watchdog hold",
-                )
-            self._integrate_target(wy, wz, now)
-            self._counts["dry_run_commands"] += 1
-            self._last_error = ""
-            self._last = {"verdict": "DRY_RUN", "reason": ""}
-            return
-
         target = self._integrate_target(wy, wz, now)
-        if target is None:
-            return
-
         if self._holding_state == "watchdog_hold":
             self._holding_state = ""
             self._announce(
                 "resumed_from_watchdog",
                 "fresh command received after watchdog hold",
             )
+
+        if self._dry_run:
+            self._counts["dry_run_commands"] += 1
+            self._last_error = ""
+            self._last = {"verdict": "DRY_RUN", "reason": ""}
+            return
 
         # Zero velocity anchors target to actual angle; publish one feedback-anchored
         # brake hold right after active motion so firmware does not finish the 8-deg

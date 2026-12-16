@@ -987,3 +987,37 @@ def test_idempotent_start_updates_config_on_same_topic_and_rejects_topic_change(
     assert "stop before changing input_topic" in changed["error"]
     assert plugin._dry_run is False
     plugin.stop()
+
+
+def test_switching_live_to_dry_run_publishes_feedback_anchored_hold_first(monkeypatch):
+    pub, published = _install_fake_bodyctrl(monkeypatch)
+    now = [800.0]
+    monkeypatch.setattr(HS.time, "monotonic", lambda: now[0])
+
+    plugin = _make_plugin(dry_run=False, expected_hz=10.0)
+    monkeypatch.setattr(plugin, "_open_ros", lambda _topic: None)
+    monkeypatch.setattr(plugin, "_start_watchdog", lambda: None)
+    plugin._cmd_pub = pub
+
+    assert plugin.dispatch("start", {"input_topic": TEST_INPUT_TOPIC})["state"] == "running"
+    plugin._on_head_status(_status_msg(roll=0.0, pitch=0.0, yaw=0.10))
+    plugin._on_power_status(_power_msg())
+    plugin._apply([0.0, 0.0, 0.0, 0.0, 0.0, 0.5])
+    assert len(published) == 1
+
+    # Head has moved to yaw=0.12; operator flips dry_run=True -> must publish a hold at 0.12
+    # before silencing /head/cmd_pos.
+    now[0] += 0.1
+    plugin._on_head_status(_status_msg(roll=0.0, pitch=0.0, yaw=0.12))
+    plugin._on_power_status(_power_msg())
+    info = plugin.dispatch("config", {"dry_run": True})
+    assert info["dry_run"] is True
+    assert len(published) == 2
+    by_id = {c.name: c for c in published[-1].cmds}
+    assert by_id[3].pos == pytest.approx(0.12, abs=1e-4)
+
+    # Subsequent commands in dry_run must not publish.
+    now[0] += 0.1
+    plugin._apply([0.0, 0.0, 0.0, 0.0, 0.0, 0.5])
+    assert len(published) == 2
+    plugin.stop()
