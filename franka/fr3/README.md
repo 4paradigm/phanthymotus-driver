@@ -193,54 +193,38 @@ by a tool call. Do not test auto-close with a hand in reach of the jaws.
 
 Use `arm` with the controller configuration or `robot_ip` without it. Specify
 `frame` (base or tool, frozen at admission to native control), `axis`
-(+x, -x, +y, -y, +z, -z) and `timeout_s` (1–60 for the native force phase).
-For contact the axis points into the surface. For transfer it is the direction
-in which the person applies force to the arm. Allow time for connection,
-settling and the separate Hand command (10 s timeout). ACP timeout is 110 s.
+(+x, -x, +y, -y, +z, -z, the direction in which the person applies force to the
+arm) and `timeout_s` (1–60 for the native detection phase). Allow time for
+connection, settling and the separate Hand command (10 s timeout). ACP timeout
+is 110 s.
 
 | Action | Additional inputs | Completion condition |
 | --- | --- | --- |
-| `press` | `force_n` 3–15, `travel_mm` 1–30, `speed_mm_s` 1–10, `hold_s` 0.1–15 | Continuous in-band hold, unload and return to the initial normal plane. |
-| `wipe` | Same force, travel and speed, perpendicular `wipe_axis`, `stroke_mm` 1–50 in place of hold time | One measured straight stroke, unload and retreat at the stroke endpoint. |
 | `handover_give` | None | A homed Hand holding an object opens by up to 12 mm at 10 mm/s. |
 | `handover_receive` | `width_mm` 5–75, expected object width | A homed empty Hand grasps at 30 N, 10 mm/s with ±3 mm tolerance. |
 
-Example action arguments for a fixture whose normal and clearance are already
-verified in the selected frame. The installed arm base need not be upright.
+Example action arguments for a supervised handover pose whose clearance is
+already verified in the selected frame. The installed arm base need not be
+upright.
 
 ```json
-{"action":"press","arm":"right","frame":"base","axis":"-z","force_n":10,"travel_mm":15,"speed_mm_s":4,"hold_s":1,"timeout_s":20}
+{"action":"handover_give","arm":"right","frame":"tool","axis":"+x","timeout_s":15}
 ```
 
-Contact actions (`press` and `wipe`) require PREEMPT_RT and FIFO even when
-ordinary joint moves permit a standard kernel. Read-only `handover_give` and
-`handover_receive` detection runs in the idle read loop and accepts a standard
-kernel as long as FIFO and `control_ready` are available. All four actions reserve
-both the arm and the Hand at the selected address. During contact, the driver
-rejects other Hand moves, grasps and homing even if the Hand connects late.
-Contact does not require a live Hand sample. Transfers require fresh Hand
+Read-only `handover_give` and `handover_receive` detection runs in the idle
+FCI read loop and accepts a standard kernel (no `PREEMPT_RT` or external scale
+required) as long as FIFO and `control_ready` are available. Both actions
+reserve the arm and the Hand at the selected address and require fresh Hand
 feedback. Explicit stop requests remain available and may release a held
 object. Readers keep their existing connections. Physical actions are never
 automatically retried.
 
-- The native controller uses the base-frame `O_F_ext_hat_K` at K. The
+- The native detector uses the base-frame `O_F_ext_hat_K` at K. The
   [SDK definition](https://github.com/frankarobotics/libfranka/blob/0.18.1/include/franka/robot_state.h#L276-L284)
   takes robot-on-environment force as positive. External wrench estimates
   can vanish near a singularity. A Jacobian conditioning check rejects
-  ill-conditioned poses. The 200 ms baseline requires a stationary contact
-  point and residual force below 2 N for `press`/`wipe`, or up to 12 N steady
-  payload bias for `handover_give`/`handover_receive` (always within 1 N jitter).
-- Press and wipe use a nominal 1 kHz torque callback with a moving spring,
-  bounded position integrals to overcome static/Coulomb friction, force ramp,
-  bounded PI correction, tangential and orientation impedance, damped nullspace
-  posture holding, damping, Coriolis compensation and SDK rate limiting. Tracking
-  tolerance is the larger of 1 N and 15%. For `wipe`, lateral friction allowance
-  scales with target normal force (`max(8 N, 0.8 * target + 2 N)`) while total
-  vector force stays hard-limited at 25 N. Requested speed bounds reference motion.
-  Measured Cartesian speed above 30 mm/s, raw or corrected force magnitude
-  at least 25 N, excessive moment, loss of contact, joint/travel violations
-  or timeout terminate the action with bounded damped torques. Automatic retreat
-  is for normal completion.
+  ill-conditioned poses. The 200 ms baseline requires a stationary arm and
+  steady payload bias up to 12 N (always within 1 N jitter).
 - Transfers use the idle FCI read loop (tolerating jitter up to 50 ms without
   aborting; gaps over 10 ms reset the 120 ms stability window). A directional
   change of at least 3 N, total change at most 8 N, transverse change at most 2 N
@@ -250,9 +234,8 @@ automatically retried.
   The trigger thresholds do not limit gripping force. Hand feedback confirms
   jaw state only. Provide support to catch anything released or dropped.
 - `info` reports the current phase, external wrench and progress, then the
-  last ACP result. `force.normal_n` is baseline-corrected, `peak_n` includes
-  the raw magnitude, and `work_mae_n` measures mean absolute tracking error
-  during work only. `stopmotion` and interrupt hooks target the active
+  last ACP result. `force.normal_n` is baseline-corrected and `peak_n` includes
+  the raw magnitude. `stopmotion` and interrupt hooks target the active
   command without commanding an extra release. A stopping receipt is pending
   until termination. Software STOP and estimate thresholds provide no
   safety-rated stop or guaranteed peak force. Keep independent safeguards.
@@ -265,10 +248,9 @@ c++ -std=c++17 -Wall -Wextra -Wpedantic franka/fr3/native/test_force_control.cpp
 ./fr3-force-test
 ```
 
-The point-mass test exercises state transitions and contact tracking against a
-linear spring. A real fixture requires independent force measurements, timing
-and stopping evidence under the actual payload. Check the single stroke and
-release with supported test objects before considering supervised handover.
+The synthetic test checks baseline, debounce, jitter, payload bias and fault
+transitions. A real station requires supervised handover checks with supported
+test objects, timing evidence and stopping verification before operation.
 
 ## Action feedback
 

@@ -1,4 +1,4 @@
-"""One finite FR3 force action. The servo and contact detector live in C++."""
+"""One finite FR3 force handover action. Contact detection runs in C++."""
 
 from contextlib import ExitStack
 from dataclasses import dataclass, field
@@ -29,12 +29,10 @@ def _env_flag(name, default):
     raise ValueError(f"{name} must be true/false or 1/0")
 
 
-MODES = ("press", "wipe", "handover_give", "handover_receive")
+MODES = ("handover_give", "handover_receive")
 AXES = {s + axis: sign * (i + 1) for s, sign in (("+", 1), ("-", -1))
         for i, axis in enumerate("xyz")}
-BOUNDS = {"timeout_s": (1, 60), "force_n": (3, 15), "travel_mm": (1, 30),
-          "speed_mm_s": (1, 10), "hold_s": (.1, 15), "stroke_mm": (1, 50),
-          "width_mm": (5, 75)}
+BOUNDS = {"timeout_s": (1, 60), "width_mm": (5, 75)}
 
 
 class Cancelled(Exception):
@@ -76,23 +74,8 @@ def parameters(mode, args):
     if frame not in ("base", "tool"):
         raise ValueError("Select base or tool frame")
     normal = axis("axis")
-    tangent = 0
-    force = hold = travel = stroke = speed = width = 0.
-    if mode in ("press", "wipe"):
-        force = number("force_n")
-        travel = number("travel_mm") / 1000
-        speed = number("speed_mm_s") / 1000
-        if mode == "press":
-            hold = number("hold_s")
-        else:
-            tangent = axis("wipe_axis")
-            if abs(tangent) == abs(normal):
-                raise ValueError("wipe_axis must be perpendicular to axis")
-            stroke = number("stroke_mm") / 1000
-    elif mode == "handover_receive":
-        width = number("width_mm") / 1000
-    return (MODES.index(mode), int(frame == "tool"), normal, tangent, force,
-            hold, travel, stroke, speed, number("timeout_s")), width
+    width = number("width_mm") / 1000 if mode == "handover_receive" else 0.
+    return (MODES.index(mode), int(frame == "tool"), normal, number("timeout_s")), width
 
 
 def fresh(session, timestamp="captured_ns", limit_ms=120):
@@ -167,20 +150,16 @@ class ForceInteractPlugin:
     def get_tools(self):
         address = "arm" if self.configuration is not None else "robot_ip"
         common = [address, "frame", "axis", "timeout_s"]
-        surface = common + ["force_n", "travel_mm", "speed_mm_s"]
         axes = {"type": "string", "enum": list(AXES)}
         props = {
             address: ({"type": "string", "enum": ["left", "right"]} if address == "arm"
                       else {"type": "string", "x-sensitive": True}),
             "frame": {"type": "string", "enum": ["base", "tool"]},
-            "axis": {**axes, "description": "Push direction for contact or expected human force for transfer."},
-            "wipe_axis": axes,
+            "axis": {**axes, "description": "Expected human force direction for transfer."},
             **{name: {"type": "number", "minimum": low, "maximum": high}
                for name, (low, high) in BOUNDS.items()},
         }
         schema = action_schema({
-            "press": (surface + ["hold_s"], "Press an aligned surface, hold then retreat."),
-            "wipe": (surface + ["wipe_axis", "stroke_mm"], "One straight tangential stroke under force."),
             "handover_give": (common, "Open a loaded Hand after sustained directional pull."),
             "handover_receive": (common + ["width_mm"], "Guarded fixture only. Auto-grasp at 30 N."),
             "info": ([], "Read phase, external force, last outcome and ACP status."),
@@ -190,7 +169,7 @@ class ForceInteractPlugin:
                        "x-resource": "arm", "x-is-dangerous": True,
                        "x-hooks": {k: {"action": "stopmotion"}
                                    for k in ("on_interrupt_motion", "on_interrupt_all")}})
-        return [tool(self.PREFIX, "actuator", "FR3 force interaction at a pre-positioned pose. "
+        return [tool(self.PREFIX, "actuator", "FR3 force-sensed handover at a pre-positioned pose. "
                      "Requires supervised clearance. Never put fingers between jaws.", schema)]
 
     def start(self):
@@ -290,13 +269,13 @@ class ForceInteractPlugin:
         if job.cancelled.is_set():
             raise Cancelled("Force action cancelled")
 
-    def _acquire(self, job, manager, stack, *, wait_connected=True):
+    def _acquire(self, job, manager, stack):
         self._check(job)
         session = manager.acquire(job.address, job.id)
         stack.callback(manager.release, job.address, job.id)
         session.reserve_motion(job.id)
         deadline = time.monotonic()+5
-        while wait_connected and not session.snapshot().get("connected"):
+        while not session.snapshot().get("connected"):
             self._check(job)
             if time.monotonic() >= deadline:
                 raise TimeoutError("Session not ready")
@@ -370,21 +349,14 @@ class ForceInteractPlugin:
         status = "error"
         try:
             with ExitStack() as stack:
-                transfer = job.mode.startswith("handover_")
-                # Release the moving device first on exceptional exits. During
-                # contact the Hand needs a reservation, even if it connects later.
-                if not transfer:
-                    self._acquire(job, self.hands, stack, wait_connected=False)
                 arm = self._acquire(job, self.arms, stack)
                 job.arm = arm
-                if transfer:
-                    hand = self._acquire(job, self.hands, stack)
-                    check_hand(job, hand)
+                hand = self._acquire(job, self.hands, stack)
+                check_hand(job, hand)
                 fresh(arm)
                 self._execute(job, arm, "arm", lambda: arm.force_interact(job.id, job.fields),
                               job.fields[-1]+5)
-                if transfer:
-                    self._transfer(job, hand)
+                self._transfer(job, hand)
             status = "completed"
         except Cancelled as exc:
             status = "cancelled"

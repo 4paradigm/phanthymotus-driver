@@ -49,18 +49,15 @@ def _vector(values, size, name):
 
 def _force_feedback(value):
     if not isinstance(value, dict) or value.get("phase") not in (
-            "baseline", "waiting", "triggered", "approach", "regulate", "work", "unload", "retreat"):
+            "baseline", "waiting", "triggered"):
         raise ValueError("Invalid force phase")
     result = {"phase": value["phase"]}
     if value["phase"] == "triggered":
         if type(value.get("trigger_ns")) is not int:
             raise ValueError("Missing handover trigger timestamp")
         result["trigger_ns"] = value["trigger_ns"]
-    for key in ("normal_n", "peak_n", "depth_mm", "stroke_mm", "elapsed_s"):
+    for key in ("normal_n", "peak_n", "elapsed_s"):
         result[key] = _vector([value.get(key)], 1, key)[0]
-    if "work_s" in value:
-        for key in ("work_s", "work_mae_n"):
-            result[key] = _vector([value.get(key)], 1, key)[0]
     for key in ("baseline_n", "axis_base"):
         result[key] = _vector(value.get(key), 3, key)
     return result
@@ -253,16 +250,13 @@ class RobotSession:
         return self._submit_motion(owner, segments[-1][1][-1], "TIMED", fields, timeout_s)
 
     def force_interact(self, owner, fields):
-        is_handover = fields[0] in (2, 3)
-
         def validate(sample):
             if self._motion_owner != owner:
-                raise RuntimeError("Force interaction needs a motion reservation")
-            if (not sample.get("force_capable") or not sample.get("sched_fifo")
-                    or (not is_handover and not sample.get("rt_kernel"))):
-                raise RuntimeError("FORCE needs a compatible backend, FIFO and PREEMPT_RT for contact actions")
+                raise RuntimeError("Force handover needs a motion reservation")
+            if not sample.get("force_capable") or not sample.get("sched_fifo"):
+                raise RuntimeError("FORCE handover needs a compatible backend and FIFO scheduling")
             if sample.get("robot_mode") != 1 or "O_F_ext_hat_K" not in sample:
-                raise RuntimeError("FORCE requires idle robot with external wrench")
+                raise RuntimeError("FORCE handover requires idle robot with external wrench")
         return self._submit_motion(owner, {"mode": fields[0]}, "FORCE", fields, fields[-1],
                                    validate=validate)
 

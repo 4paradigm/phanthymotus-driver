@@ -20,8 +20,6 @@ from franka.fr3.gripper_hardware import GripperSession
 from hardware import RobotSession, SessionManager
 
 ADDRESS = "192.0.2.1"
-PRESS = dict(robot_ip=ADDRESS, frame="base", axis="-z", timeout_s=20, force_n=10,
-             travel_mm=15, speed_mm_s=4, hold_s=1)
 TRANSFER = dict(robot_ip=ADDRESS, frame="tool", axis="+x", timeout_s=10)
 Q = [0, -.5, 0, -1.5, 0, 1.5, 0]
 
@@ -71,9 +69,11 @@ class Hand(Wire, GripperSession):
 
 
 def feedback(phase="triggered"):
-    return dict(phase=phase, normal_n=5, peak_n=6, elapsed_s=.45, depth_mm=0,
-                stroke_mm=0, axis_base=[1, 0, 0], baseline_n=[0, 0, 0],
-                trigger_ns=time.monotonic_ns())
+    data = dict(phase=phase, normal_n=5, peak_n=6, elapsed_s=.45,
+                axis_base=[1, 0, 0], baseline_n=[0, 0, 0])
+    if phase == "triggered":
+        data["trigger_ns"] = time.monotonic_ns()
+    return data
 
 
 @pytest.fixture
@@ -109,117 +109,59 @@ def test_registration_and_opt_in(rig):
     assert spec["type"] == "actuator" and schema["x-is-dangerous"]
     assert schema["properties"]["robot_ip"]["x-sensitive"]
     assert schema["x-hooks"]["on_interrupt_all"]["action"] == "stopmotion"
-    assert len(schema["x-completion"]["actions"]) == 4
+    assert schema["x-completion"]["actions"] == ["handover_give", "handover_receive"]
     default = ForceInteractPlugin({}, None, None)
     with pytest.raises(RuntimeError, match="disabled"):
-        default.dispatch("press", PRESS)
+        default.dispatch("handover_give", TRANSFER)
     plugin.receive = False
     with pytest.raises(RuntimeError, match="disabled"):
         call("handover_receive", **TRANSFER, width_mm=25)
     assert call("stop")["state"] == "idle"
     with pytest.raises(RuntimeError):
-        call("press", **PRESS)
+        call("handover_give", **TRANSFER)
     assert call("start")["state"] == "ready"
     assert arm.sent.empty()
 
 
 @pytest.mark.parametrize("key,value", [
-    ("force_n", True), ("force_n", 16), ("force_n", float("nan")), ("axis", "Z"),
-    ("frame", "world"), ("travel_mm", 31), ("timeout_s", 61), ("hold_s", 0),
-    ("speed_mm_s", 12)])
+    ("timeout_s", True), ("timeout_s", 0), ("timeout_s", 61),
+    ("timeout_s", float("nan")), ("axis", "Z"), ("frame", "world"),
+    ("width_mm", 4), ("width_mm", 76), ("width_mm", True)])
 def test_bounds(key, value):
     with pytest.raises(ValueError):
-        parameters("press", {**PRESS, key: value})
+        parameters("handover_receive", {**TRANSFER, "width_mm": 25, key: value})
 
 
-def test_wipe_axis_and_units():
-    with pytest.raises(ValueError):
-        parameters("wipe", dict(PRESS, wipe_axis="+z", stroke_mm=10))
-    fields, _ = parameters("wipe", dict(PRESS, wipe_axis="-x", stroke_mm=10))
-    assert fields == (1, 0, -3, -1, 10, 0, .015, .01, .004, 20)
+def test_parameter_encoding():
+    give_fields, give_width = parameters("handover_give", TRANSFER)
+    assert give_fields == (0, 1, 1, 10) and give_width == 0.
+    recv_fields, recv_width = parameters(
+        "handover_receive", dict(robot_ip=ADDRESS, frame="base", axis="-z", timeout_s=15, width_mm=25))
+    assert recv_fields == (1, 0, -3, 15) and recv_width == pytest.approx(.025)
 
 
-@pytest.mark.parametrize("mode", ["press", "wipe"])
-def test_surface_contact_blocks_gripper_but_allows_stop(rig, mode):
-    call, arm, hand, acp, plugin = rig
-    call(mode, **dict(PRESS, wipe_axis="+x", stroke_mm=12))
-    cmd = arm.sent.get(timeout=1)
-    arm._accept_event(dict(event="motion", command_id=cmd[1], status="running"))
-    arm.update(force=feedback("work"))
-    try:
-        assert call("info")["force"]["phase"] == "work"
-        assert hand.is_reserved()
-        late = plugin.hands.acquire(ADDRESS, "late_reader")
-        assert late is hand
-        for action in ("set_position", "grasp", "homing"):
-            with pytest.raises(RuntimeError, match="reserved"):
-                late.command("late_reader", action, width_m=.04)
-        assert hand.sent.empty()
-        hand.stop_gripper("gripper")
-        stop = hand.sent.get(timeout=1)
-        assert stop[0] == "STOP"
-        hand._accept_event(dict(event="stop", command_id=stop[1], status="stopped"))
-        assert hand.is_reserved()
-        call("stopmotion")
-        assert arm.sent.get(timeout=1) == ["STOP", cmd[1]]
-        assert hand.is_reserved()
-    finally:
-        arm.finish(cmd, "cancelled")
-    assert acp.get(timeout=1)[1] == "cancelled"
-    assert not hand.is_reserved()
-    hand.command("gripper", "set_position", width_m=.04)
-    move = hand.sent.get(timeout=1)
-    assert move[0] == "MOVE"
-    hand.finish(move)
-
-
-def test_busy_hand_rejects_press_before_arm_submission(rig):
-    call, arm, hand, acp, _ = rig
-    hand.command("gripper", "homing")
-    home = hand.sent.get(timeout=1)
-    try:
-        call("press", **PRESS)
-        assert acp.get(timeout=1)[1] == "error"
-        assert arm.sent.empty() and hand.sent.empty()
-        assert not arm.is_reserved() and not hand.is_reserved()
-    finally:
-        hand.finish(home)
-
-
-def test_contact_reserves_disconnected_hand_and_releases_on_fault(rig):
-    call, arm, _, acp, plugin = rig
-    plugin.hands.release(ADDRESS, "gripper")
-    call("press", **PRESS)
-    cmd = arm.sent.get(timeout=1)
-    hand = plugin.hands.acquire(ADDRESS, "gripper")
-    assert not hand.snapshot()["connected"]
-    hand.update(False, .05)
-    try:
-        with pytest.raises(RuntimeError, match="reserved"):
-            hand.command("gripper", "homing")
-        assert hand.sent.empty()
-    finally:
-        arm.finish(cmd, "failed", error="contact lost")
-    assert acp.get(timeout=1)[1] == "error"
-    assert not hand.is_reserved()
-
-
-def test_press_progress_reservation_and_completion(rig):
+def test_handover_progress_reservation_and_completion(rig):
     call, arm, hand, acp, plugin = rig
     plugin.configuration = Mock()
     plugin.configuration.snapshot.return_value = (None, {"left": ADDRESS, "right": "192.0.2.2"}, None, None)
     assert "arm" in plugin.get_tools()[0]["inputSchema"]["properties"]
-    reply = call("press", **dict(PRESS, arm="left"))
+    reply = call("handover_give", frame="tool", axis="+x", timeout_s=10, arm="left")
     cmd = arm.sent.get(timeout=1)
     assert cmd[0] == "FORCE"
-    assert list(map(float, cmd[2:])) == [0, 0, -3, 0, 10, 1, .015, 0, .004, 20]
+    assert list(map(float, cmd[2:])) == [0, 1, 1, 10]
     with pytest.raises(RuntimeError, match="reserved"):
         arm.move("joints", Q)
+    with pytest.raises(RuntimeError, match="reserved"):
+        hand.command("gripper", "set_position", width_m=.04)
     with pytest.raises(RuntimeError):
-        call("press", **PRESS)
-    arm.update(force=feedback("work"))
-    assert call("info")["force"]["phase"] == "work"
-    arm.finish(cmd, force=feedback("retreat"))
+        call("handover_give", **TRANSFER)
+    arm.update(force=feedback("waiting"))
+    assert call("info")["force"]["phase"] == "waiting"
+    arm.update(-5)
+    arm.finish(cmd, force=feedback())
+    move = hand.sent.get(timeout=1)
+    hand.update(False, .037)
+    hand.finish(move)
     action_id, status, result = acp.get(timeout=1)
     assert action_id == reply["action_id"] and status == "completed"
     assert result["force"]["peak_n"] == 6
@@ -234,7 +176,8 @@ def test_handover_both_directions(rig, give):
     mode = "handover_give" if give else "handover_receive"
     reply = call(mode, **TRANSFER, width_mm=25)
     command = arm.sent.get(timeout=1)
-    assert command[2] == ("2" if give else "3")
+    assert command[2] == ("0" if give else "1")
+    assert len(command) == 6
     assert hand.sent.empty()
     with pytest.raises(RuntimeError, match="reserved"):
         hand.command("gripper", "set_position", width_m=.04)
@@ -296,7 +239,7 @@ def test_cancel_during_gripper(rig):
 
 
 def test_mcp_to_acp_loopback(rig, monkeypatch):
-    _, arm, _, _, plugin = rig
+    _, arm, hand, _, plugin = rig
     completed = queue.Queue()
 
     class Core(BaseHTTPRequestHandler):
@@ -315,7 +258,7 @@ def test_mcp_to_acp_loopback(rig, monkeypatch):
         for server in (core, mcp):
             threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
-            args = dict(PRESS, action="wipe", wipe_axis="+x", stroke_mm=12)
+            args = dict(TRANSFER, action="handover_give")
             message = dict(jsonrpc="2.0", id=1, method="tools/call",
                            params=dict(name="force_interact", arguments=args))
             request = urllib.request.Request(f"http://127.0.0.1:{mcp.server_port}/mcp",
@@ -325,12 +268,16 @@ def test_mcp_to_acp_loopback(rig, monkeypatch):
             with opener.open(request, timeout=3) as response:
                 reply = json.loads(json.load(response)["result"]["content"][0]["text"])
             cmd = arm.sent.get(timeout=1)
-            assert cmd[2] == "1"
-            arm.finish(cmd, force=dict(feedback("retreat"), work_s=3, work_mae_n=.4))
+            assert cmd[2] == "0"
+            arm.update(-5)
+            arm.finish(cmd, force=feedback())
+            move = hand.sent.get(timeout=1)
+            hand.update(False, .037)
+            hand.finish(move)
             path, body = completed.get(timeout=2)
             assert path == "/api/acp/complete"
             assert body["tool"] == "force_interact" and body["action_id"] == reply["action_id"]
-            assert body["status"] == "completed" and body["result"]["force"]["work_mae_n"] == .4
+            assert body["status"] == "completed" and body["result"]["is_grasped"] is False
         finally:
             mcp.shutdown()
             core.shutdown()
@@ -340,7 +287,6 @@ def test_early_failure_waits_for_http_response(rig):
     _, _, hand, acp, plugin = rig
     hand.update(False, .06)
     admission = plugin.dispatch("handover_give", TRANSFER)["action_id"]
-    # Force the worker to reach its terminal result before the response hook.
     deadline = time.monotonic() + 1
     while not plugin.active.result and time.monotonic() < deadline:
         time.sleep(.005)
@@ -371,26 +317,25 @@ def test_feedback_fault_during_hand_stops_existing_command(rig):
 
 
 def test_backend_readiness_and_sample_validation(rig):
-    call, arm, hand, acp, _ = rig
-    for data in ({"rt_kernel": False}, {"capabilities": []}, {"robot_mode": 2}):
+    call, arm, _, acp, _ = rig
+    for data in ({"capabilities": []}, {"robot_mode": 2}, {"rt_kernel": False, "sched_fifo": False}):
         arm.update(**data)
-        call("press", **PRESS)
+        call("handover_give", **TRANSFER)
         assert acp.get(timeout=1)[1] == "error" and arm.sent.empty()
     # Read-only handover is allowed on a standard kernel when FIFO is available.
     arm.update(rt_kernel=False, sched_fifo=True)
     call("handover_give", **TRANSFER)
     cmd = arm.sent.get(timeout=1)
-    assert cmd[0] == "FORCE" and cmd[2] == "2"
+    assert cmd[0] == "FORCE" and cmd[2] == "0"
     arm.finish(cmd, "cancelled")
     assert acp.get(timeout=1)[1] == "cancelled"
-    # Handover still requires FIFO scheduling.
-    arm.update(rt_kernel=False, sched_fifo=False)
-    call("handover_give", **TRANSFER)
-    assert acp.get(timeout=1)[1] == "error" and arm.sent.empty()
     with pytest.raises(ValueError):
         arm.update(float("nan"))
     with pytest.raises(ValueError):
         arm.update(force={"phase": "triggered"})
+    with pytest.raises(ValueError):
+        arm.update(force={"phase": "work", "normal_n": 1, "peak_n": 1, "elapsed_s": 1,
+                          "baseline_n": [0, 0, 0], "axis_base": [1, 0, 0]})
 
 
 def test_build_plugins_registers_force_interact():
@@ -431,7 +376,7 @@ def test_controller_configuration_not_ready_returns_standard_error(rig):
     call, arm, _, _, plugin = rig
     plugin.configuration = Mock()
     plugin.configuration.snapshot.side_effect = RuntimeError("Discovering controller")
-    reply = call("press", **dict(PRESS, arm="left"))
+    reply = call("handover_give", frame="tool", axis="+x", timeout_s=10, arm="left")
     assert reply["state"] == "error"
     assert reply["code"] == "CONTROLLER_CONFIGURATION_NOT_READY"
     assert arm.sent.empty()
@@ -465,7 +410,7 @@ def test_env_flag_overrides_and_invalid_value(monkeypatch):
 
 def test_plugin_stop_swallows_broken_pipe_error(rig):
     call, arm, _, acp, plugin = rig
-    call("press", **PRESS)
+    call("handover_give", **TRANSFER)
     cmd = arm.sent.get(timeout=1)
     orig = arm.stop_motion
     arm.stop_motion = Mock(side_effect=RuntimeError("Broken pipe"))
@@ -478,7 +423,7 @@ def test_plugin_stop_swallows_broken_pipe_error(rig):
 
 
 def test_cancel_during_submit_still_sends_stop(rig):
-    call, arm, _, acp, plugin = rig
+    call, arm, _, acp, _ = rig
     entered = threading.Event()
     proceed = threading.Event()
     orig_force = arm.force_interact
@@ -490,7 +435,7 @@ def test_cancel_during_submit_still_sends_stop(rig):
 
     arm.force_interact = delayed_submit
     try:
-        call("press", **PRESS)
+        call("handover_give", **TRANSFER)
         assert entered.wait(timeout=1)
         assert call("stopmotion")["state"] == "stopping"
         proceed.set()
@@ -517,7 +462,7 @@ def test_cancel_during_submit_preserves_backend_failure(rig):
 
     arm.force_interact = delayed_submit
     try:
-        call("press", **PRESS)
+        call("handover_give", **TRANSFER)
         assert entered.wait(timeout=1)
         assert call("stopmotion")["state"] == "stopping"
         proceed.set()

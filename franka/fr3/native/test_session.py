@@ -42,12 +42,6 @@ struct Model {
   }
   std::array<double,7> coriolis(const RobotState&) { return {}; }
 };
-struct Torques {
-  std::array<double,7> tau_J;
-  bool motion_finished=false;
-  explicit Torques(std::array<double,7> t):tau_J(t){}
-};
-inline Torques MotionFinished(Torques t) { t.motion_finished=true; return t; }
 struct JointPositions {
   std::array<double,7> q;
   bool motion_finished=false;
@@ -85,18 +79,6 @@ class Robot {
     }
   }
   Model loadModel() { return {}; }
-  template<typename Callback> void control(Callback cb, bool) {
-    state_.robot_mode=RobotMode::kMove;
-    stopped_=false;
-    unsigned tick=0;
-    while (!stopped_) {
-      if (std::getenv("FR3_FAKE_OVERLOAD") && tick>20) state_.O_F_ext_hat_K[2]=26;
-      auto command=cb(state_,Duration{tick++ == 0 ? 0. : .001});
-      if (command.motion_finished) break;
-      std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
-    state_.robot_mode=RobotMode::kIdle;
-  }
   double read_start_ = 0;
   template<typename Callback> void read(Callback cb) {
     read_start_ = state_.time.seconds;
@@ -104,6 +86,8 @@ class Robot {
   }
   RobotState readOnce() {
     state_.time.seconds+=.001;
+    if (std::getenv("FR3_FAKE_OVERLOAD") && (state_.time.seconds - read_start_)>.02)
+      state_.O_F_ext_hat_K[2]=26;
     if (std::getenv("FR3_FAKE_PULL"))
       state_.O_F_ext_hat_K[0]=(state_.time.seconds - read_start_)>.25 ? -5 : 0;
     std::this_thread::sleep_for(std::chrono::milliseconds(1)); return state_;
@@ -161,30 +145,27 @@ class NativeSessionTest(NativeProcessCase):
 
     def test_force_overload_fails_without_success(self):
         item = self.start(FR3_FAKE_OVERLOAD="1")
-        self.send(item, "FORCE press 0 0 3 0 10 1 .02 0 .004 10")
+        self.send(item, "FORCE give 0 0 1 10")
         outcome = self.terminal(item)
         self.assertEqual("failed", outcome["status"])
         self.assertEqual(26, outcome["force"]["peak_n"])
 
     def test_force_stop_and_idle_handover(self):
-        item = self.start(FR3_FAKE_PULL="1")
-        self.send(item, "FORCE press 0 0 3 0 10 1 .02 0 .004 10")
+        item = self.start()
+        self.send(item, "FORCE give 0 0 1 10")
         self.wait_for(item, lambda r: r.get("status") == "running")
-        self.send(item, "STOP press")
+        self.send(item, "STOP give")
         self.assertEqual("cancelled", self.terminal(item)["status"])
-        self.send(item, "FORCE give 2 0 1 0 0 0 0 0 0 3")
-        outcome = self.terminal(item)
+        item2 = self.start(FR3_FAKE_PULL="1")
+        self.send(item2, "FORCE give2 0 0 1 3")
+        outcome = self.terminal(item2)
         self.assertEqual("succeeded", outcome["status"])
         self.assertEqual("triggered", outcome["force"]["phase"])
 
-    def test_standard_kernel_allows_handover_only(self):
+    def test_standard_kernel_allows_handover(self):
         item = self.start(realtime=False, FRANKA_REALTIME_POLICY="standard",
                           FR3_FAKE_EXPECT_CONFIG="ignore", FR3_FAKE_PULL="1")
-        self.send(item, "FORCE press 0 0 3 0 10 1 .02 0 .004 10")
-        rejected = self.terminal(item)
-        self.assertEqual("rejected", rejected["status"])
-        self.assertIn("PREEMPT_RT", rejected["error"])
-        self.send(item, "FORCE give 2 0 1 0 0 0 0 0 0 3")
+        self.send(item, "FORCE give 0 0 1 3")
         outcome = self.terminal(item)
         self.assertEqual("succeeded", outcome["status"])
         self.assertEqual("triggered", outcome["force"]["phase"])

@@ -1,7 +1,7 @@
 #include <franka/rate_limiting.h>
 // One connection per robot: idle state reads and joint control never overlap.
 // stdin: MOVE/PATH/TIMED ... | STOP id | QUIT
-// FORCE id mode tool axis tangent target_N hold_s travel_m stroke_m speed_m_s timeout_s
+// FORCE id mode tool axis timeout_s
 // stdout: newline-delimited state JSON and asynchronous motion/stop events.
 #include "joint_motion.h"
 #include "force_control.h"
@@ -217,13 +217,8 @@ class Session {
     };
     out << ",\"force\":{\"phase\":" << quoted(f.phase)
         << ",\"normal_n\":" << finite(f.normal) << ",\"peak_n\":" << finite(f.peak)
-        << ",\"depth_mm\":" << finite(1000*f.depth) << ",\"stroke_mm\":" << finite(1000*f.stroke)
         << ",\"elapsed_s\":" << finite(f.elapsed) << ',';
     if (f.trigger_ns) out << "\"trigger_ns\":" << f.trigger_ns << ',';
-    if (f.work_seconds > 0) {
-      out << "\"work_s\":" << finite(f.work_seconds) << ",\"work_mae_n\":"
-          << finite(f.work_error_integral/f.work_seconds) << ',';
-    }
     write_array(out, "baseline_n", f.baseline);
     out << ',';
     write_array(out, "axis_base", f.direction);
@@ -320,10 +315,6 @@ class Session {
             (busy_ ? "Robot already has an active motion" : "Session is stopping"));
       return;
     }
-    if (incoming.action == "FORCE" && !incoming.force.handover() && !rt_.kernel) {
-      event("motion", incoming.id, "rejected", "FORCE contact actions require PREEMPT_RT");
-      return;
-    }
     command_ = incoming;
     busy_ = true;
     cancelled_ = false;
@@ -414,72 +405,29 @@ class Session {
     has_feedback = true;
     event("motion", command.id, "running");
     auto stopped = [&] { return cancelled_ || quitting_ || interrupted || abort_control_; };
-    auto step = [&](const franka::RobotState& state, double dt) {
+    if (stopped()) return;
+    // An idle arm needs no torque command or StopMove. Sample every FCI tick.
+    double previous = -1;
+    robot_.read([&](const franka::RobotState& state) {
+      if (stopped()) return false;
+      const double now = state.time.toSec();
+      const double dt = previous < 0 ? 0 : now - previous;
+      previous = now;
       if (static_cast<bool>(state.current_errors) ||
-          (state.robot_mode != franka::RobotMode::kIdle &&
-           (command.force.handover() || state.robot_mode != franka::RobotMode::kMove))) {
+          state.robot_mode != franka::RobotMode::kIdle) {
         control.fault = "Robot not ready for force interaction";
-        return fr3::Joints{};
+      } else {
+        control.step(dt, model.pose(frame, state), state.O_F_ext_hat_K,
+                     model.zeroJacobian(frame, state), state.q, state.dq);
       }
-      const auto tau = control.step(dt, model.pose(frame, state), state.O_F_ext_hat_K,
-                                    model.zeroJacobian(frame, state), state.q, state.dq,
-                                    command.force.handover() ? fr3::Joints{} : model.coriolis(state));
       result = control.feedback;
-      if (control.done && command.force.handover()) {
+      if (control.done) {
         result.trigger_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
             Clock::now().time_since_epoch()).count();
       }
       sample(state, result);
-      return tau;
-    };
-    if (stopped()) return;
-    if (command.force.handover()) {
-      // An idle arm needs no torque command or StopMove. Sample every FCI tick.
-      double previous = -1;
-      robot_.read([&](const franka::RobotState& state) {
-        if (stopped()) return false;
-        const double now = state.time.toSec();
-        step(state, previous < 0 ? 0 : now-previous);
-        previous = now;
-        return !control.done && !control.fault;
-      });
-    } else {
-      bool first = true;
-      double cancel_elapsed = 0.0;
-      robot_.control([&](const franka::RobotState& state, franka::Duration period) {
-        if (abort_control_) {
-          return franka::MotionFinished(
-              franka::Torques(control.damping_stop(state.dq, model.coriolis(state))));
-        }
-        if (first) {
-          first = false;
-          if (!stationary(state) && state.robot_mode != franka::RobotMode::kMove)
-            throw std::runtime_error("Robot changed mode before force control startup");
-          if (fr3::max_error(state.q, initial.q) > 0.005)
-            throw std::runtime_error("Robot position changed before force control startup");
-          if (stopped()) {
-            return franka::MotionFinished(
-                franka::Torques(control.damping_stop(state.dq, model.coriolis(state))));
-          }
-          in_control_ = true;
-        }
-        if (cancelled_ || quitting_ || interrupted) {
-          // Keep damped torques while input_loop's robot_.stop() halts cleanly.
-          cancel_elapsed += period.toSec();
-          franka::Torques tau(control.damping_stop(state.dq, model.coriolis(state)));
-          if (cancel_elapsed >= 1.0) return franka::MotionFinished(tau);
-          return tau;
-        }
-        const auto tau_vec = step(state, period.toSec());
-        if (control.fault) {
-          return franka::MotionFinished(
-              franka::Torques(control.damping_stop(state.dq, model.coriolis(state))));
-        }
-        franka::Torques tau(tau_vec);
-        if (control.done) return franka::MotionFinished(tau);
-        return tau;
-      }, true);
-    }
+      return !control.done && !control.fault;
+    });
     if (control.fault) throw std::runtime_error(control.fault);
     if (!control.done && !cancelled_) throw std::runtime_error("Force interaction interrupted");
   }
