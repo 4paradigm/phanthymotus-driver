@@ -602,3 +602,67 @@ def test_absolute_motion_shows_current_angles(waist):
     limits = [(-80, 10), (-95, 145), (-95, 95), (-185, 95)]
     for field, (low, high) in zip(("j1", "j2", "j3", "j4"), limits):
         assert f"{low:g}..{high:g} deg" in schema["properties"][field]["description"]
+
+
+@pytest.mark.parametrize("height,expected", [
+    (0, [-70.0, 140.0, -70.0, 4.0]),
+    (50, [-35.0, 70.0, -35.0, 4.0]),
+    (100, [0.0, 0.0, 0.0, 4.0]),
+])
+def test_move_leg_interpolates_three_motors(waist, height, expected):
+    plugin, backend = waist
+    result = plugin.dispatch("move_leg", {
+        "height": height, "speed": 5, "confirm_move": True,
+    })
+    target, speed, cancel = backend.move.call_args.args
+    assert target == pytest.approx(expected)
+    assert speed == 5 and not cancel.is_set()
+    assert result["state"] == "completed"
+    assert result["target_deg"] == target
+
+
+@pytest.mark.parametrize("height", [-1, 101, float("nan"), float("inf"), "50", True, None])
+def test_move_leg_rejects_invalid_height(waist, height):
+    plugin, backend = waist
+    with pytest.raises(ValueError, match="height"):
+        plugin.dispatch("move_leg", {
+            "height": height, "speed": 5, "confirm_move": True,
+        })
+    backend.move.assert_not_called()
+    backend.acquire.assert_not_called()
+
+
+def test_move_leg_requires_confirmation(waist):
+    plugin, backend = waist
+    with pytest.raises(ValueError, match="confirm_move=true"):
+        plugin.dispatch("move_leg", {"height": 50})
+    backend.acquire.assert_not_called()
+
+
+def test_set_zero_waist_holds_other_axes(waist):
+    plugin, backend = waist
+    result = plugin.dispatch("set_zero_waist", {"confirm_move": True})
+    target, speed, cancel = backend.move.call_args.args
+    assert target == pytest.approx([1.0, 2.0, 3.0, 0.0])
+    assert speed == 5 and not cancel.is_set()
+    assert result["state"] == "completed"
+
+
+def test_set_zero_leg_holds_yaw(waist):
+    plugin, backend = waist
+    result = plugin.dispatch("set_zero_leg", {"confirm_move": True})
+    target, speed, cancel = backend.move.call_args.args
+    assert target == pytest.approx([-70.0, 140.0, -70.0, 4.0])
+    assert speed == 5 and not cancel.is_set()
+    assert result["state"] == "completed"
+
+
+def test_leg_schema_exposes_new_actions_and_height(waist):
+    plugin, _ = waist
+    schema = plugin.get_tool()["inputSchema"]
+    assert {"move_leg", "set_zero_waist", "set_zero_leg"} <= set(schema["x-action-params"])
+    assert schema["properties"]["height"]["minimum"] == 0
+    assert schema["properties"]["height"]["maximum"] == 100
+    assert set(schema["x-completion"]["actions"]) >= {
+        "move_leg", "set_zero_waist", "set_zero_leg",
+    }

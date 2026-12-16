@@ -14,6 +14,9 @@ read-only `rokae/helios` driver.
 | `power_on` / `power_off` | `confirm_move=true` | body power group only |
 | `move_waist` | `j1..j4`, `speed`, `confirm_move=true` | absolute degrees; omitted axes hold |
 | `rel_waist` | `j1..j4`, `speed`, `confirm_move=true` | relative degrees; omitted axes are zero |
+| `move_leg` | `height`, `speed`, `confirm_move=true` | three-motor lift: height 0-100 maps j1=-70..0, j2=140..0, j3=-70..0; j4 holds |
+| `set_zero_waist` | `confirm_move=true` | move the waist yaw axis to 0 degrees |
+| `set_zero_leg` | `confirm_move=true` | move the lift to height 0 |
 | `stop_motion` | none | halt the body path and clear the body queue |
 | `start` / `stop` | none | card lifecycle only |
 
@@ -31,7 +34,12 @@ than as invalid parameters. Invalid arguments to a supported action (missing
 (`-32602`). This follows the driver plugin dispatch contract.
 
 The controller is the soft-limit authority: motion validates every target
-against `robot/get_soft_limits(part=BODY)` at call time. The example robot
+against `robot/get_soft_limits(part=BODY)` at call time. The leg-lift
+interpolation endpoints are configurable through `leg_height_zero_deg` and
+`leg_height_max_deg`; `waist_yaw_index` selects the axis zeroed by
+`set_zero_waist`. These preset leg/zero actions still validate soft limits and
+`confirm_move`, but do not apply the single-request `max_delta_deg` cap used by
+absolute/relative waist moves. The example robot
 reported four axes around `J1 -70..5`, `J2 -90..140`, `J3 -90..90`,
 `J4 -180..90` degrees; those are observations, not constants. This build caps
 speed at `5..10` percent and each request at `20` degrees, and allows one waist

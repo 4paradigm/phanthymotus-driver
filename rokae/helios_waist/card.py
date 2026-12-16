@@ -24,6 +24,9 @@ ACTIONS = (
     "status",
     "move_waist",
     "rel_waist",
+    "move_leg",
+    "set_zero_waist",
+    "set_zero_leg",
     "stop_motion",
     "power_on",
     "power_off",
@@ -31,8 +34,9 @@ ACTIONS = (
     "stop",
 )
 MOVES = ("move_waist", "rel_waist")
+LEG_ACTIONS = ("move_leg", "set_zero_waist", "set_zero_leg")
 POWER_ACTIONS = ("power_on", "power_off")
-LONG_ACTIONS = (*MOVES, *POWER_ACTIONS)
+LONG_ACTIONS = (*MOVES, *LEG_ACTIONS, *POWER_ACTIONS)
 
 
 class _MarkedActionId(str):
@@ -72,6 +76,15 @@ class WaistCard:
                                 config.get("joint_limits_deg", self.DEFAULT_LIMITS)]
         self._display_angles = None
         self._display_tried = False
+        self.leg_zero_deg = tuple(float(v) for v in config.get(
+            "leg_height_zero_deg", (-70.0, 140.0, -70.0)))
+        self.leg_max_deg = tuple(float(v) for v in config.get(
+            "leg_height_max_deg", (0.0, 0.0, 0.0)))
+        if len(self.leg_zero_deg) != 3 or len(self.leg_max_deg) != 3:
+            raise ValueError("leg_height_zero_deg and leg_height_max_deg must have 3 values")
+        self.waist_yaw_index = int(config.get("waist_yaw_index", 3))
+        if self.waist_yaw_index not in range(len(ANGLES)):
+            raise ValueError("waist_yaw_index must be 0..3")
 
     def _refresh_display(self):
         """Fill schema annotations from a read-only status probe, once.
@@ -134,6 +147,15 @@ class WaistCard:
                         f"(default {self.default_speed}%)"
                     ),
                 },
+                "height": {
+                    "type": "number",
+                    "minimum": 0,
+                    "maximum": 100,
+                    "description": (
+                        "Leg lift height 0-100; 0 maps to j1=-70, j2=140, j3=-70; "
+                        "100 maps to j1=0, j2=0, j3=0; j4 holds current angle"
+                    ),
+                },
                 "confirm_move": {
                     "type": "boolean",
                     "description": (
@@ -158,6 +180,13 @@ class WaistCard:
                     "omitted axes are treated as zero; final target must be "
                     "within the soft limits",
                 ),
+                "move_leg": (
+                    ["height", "speed", "confirm_move"],
+                    "Three-motor leg lift: height 0-100 linearly maps to "
+                    "j1=-70..0, j2=140..0, j3=-70..0; j4 holds current angle",
+                ),
+                "set_zero_waist": (["confirm_move"], "Move the waist yaw axis to 0 degrees"),
+                "set_zero_leg": (["confirm_move"], "Move the leg lift to height 0"),
                 "stop_motion": ([], "Stop the current waist motion and wait until it settles"),
                 "power_on": (["confirm_move"], "Power on the body group without changing robot mode"),
                 "power_off": (["confirm_move"], "Power off the body group"),
@@ -187,6 +216,18 @@ class WaistCard:
             "rel_waist": {
                 "params": [*ANGLES, "speed", "confirm_move"],
                 "description": "Relative angle motion within soft limits",
+            },
+            "move_leg": {
+                "params": ["height", "speed", "confirm_move"],
+                "description": "Three-motor leg lift, height 0-100",
+            },
+            "set_zero_waist": {
+                "params": ["confirm_move"],
+                "description": "Move waist yaw axis to zero",
+            },
+            "set_zero_leg": {
+                "params": ["confirm_move"],
+                "description": "Move leg lift to height zero",
             },
             "stop_motion": {"params": [], "description": "Stop waist motion"},
             "power_on": {"params": ["confirm_move"], "description": "Power on the body group"},
@@ -240,8 +281,13 @@ class WaistCard:
             return self.stop()
         if action == "stop_motion":
             return self._stop_motion()
-        if action in MOVES:
+        if action in (*MOVES, "move_leg"):
             self._validate_move_args(action, args)
+            if self.async_actions:
+                return self._start_job(action, args)
+            return self._move(action, args)
+        if action in ("set_zero_waist", "set_zero_leg"):
+            self._validate_zero_args(args)
             if self.async_actions:
                 return self._start_job(action, args)
             return self._move(action, args)
@@ -283,12 +329,21 @@ class WaistCard:
         if type(speed) is not int or not self.min_speed <= speed <= self.max_speed:
             raise ValueError(
                 f"speed must be an integer between {self.min_speed} and {self.max_speed}")
+        if action == "move_leg":
+            height = args.get("height")
+            if not _finite(height) or not 0.0 <= float(height) <= 100.0:
+                raise ValueError("height must be a finite number between 0 and 100")
+            return
         requested = [field for field in ANGLES if args.get(field) is not None]
         if not requested:
             raise ValueError("at least one of j1..j4 is required")
         for field in requested:
             if not _finite(args[field]):
                 raise ValueError(f"{field} must be a finite number of degrees")
+
+    def _validate_zero_args(self, args):
+        if args.get("confirm_move") is not True:
+            raise ValueError("confirm_move=true is required for zeroing requests")
 
     def _validate_power_args(self, args):
         if args.get("confirm_move") is not True:
@@ -326,7 +381,7 @@ class WaistCard:
         action, args, cancel = job["action"], job["args"], job["cancel"]
         status, result = "error", {}
         try:
-            if action in MOVES:
+            if action in MOVES or action in LEG_ACTIONS:
                 result = self._execute_move(action, args, cancel)
             else:
                 result = self._execute_power(action == "power_on")
@@ -407,20 +462,33 @@ class WaistCard:
                     raise RuntimeError("body is not powered; run power_on first")
                 sample = self.control.power(True)
             limits = self.control.soft_limits()
-            target = []
+            if action == "move_leg":
+                t = float(args["height"]) / 100.0
+                target = [self.leg_zero_deg[i] + t * (self.leg_max_deg[i] - self.leg_zero_deg[i])
+                          for i in range(3)]
+                target.append(sample.angles_deg[3])
+            elif action == "set_zero_leg":
+                target = [*self.leg_zero_deg, sample.angles_deg[3]]
+            elif action == "set_zero_waist":
+                target = list(sample.angles_deg)
+                target[self.waist_yaw_index] = 0.0
+            else:
+                target = []
+                for index, field in enumerate(ANGLES):
+                    value = args.get(field)
+                    goal = sample.angles_deg[index] if value is None else float(value)
+                    if action == "rel_waist" and value is not None:
+                        goal = sample.angles_deg[index] + float(value)
+                    target.append(goal)
             for index, field in enumerate(ANGLES):
-                value = args.get(field)
-                goal = sample.angles_deg[index] if value is None else float(value)
-                if action == "rel_waist" and value is not None:
-                    goal = sample.angles_deg[index] + float(value)
+                goal = target[index]
                 low, high = limits[index]
                 if not low <= goal <= high:
                     raise ValueError(
                         f"{field} target {goal:.3f} deg is outside soft limits "
                         f"[{low:.3f}, {high:.3f}]")
-                target.append(goal)
             delta = max(abs(goal - current) for goal, current in zip(target, sample.angles_deg))
-            if delta > self.max_delta + 1e-6:
+            if action in MOVES and delta > self.max_delta + 1e-6:
                 raise ValueError(
                     f"requested move {delta:.2f} deg exceeds the {self.max_delta:.0f} deg "
                     "single-request limit")
