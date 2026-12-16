@@ -7,6 +7,7 @@ coffee:
   account: ""
   password: ""
   corp_uuid: ""
+  wxmini_admin_token: ""
   equipment_id: 0
   lang: "zh_cn"
   poll_interval_s: 3.0

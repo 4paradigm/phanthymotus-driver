@@ -90,22 +90,24 @@ def test_driver_yaml_and_tool_schemas_contract():
         ("coffee_state", "sensor"),
         ("coffee_menu", "sensor"),
         ("coffee_maker", "actuator"),
+        ("coffee_ops", "actuator"),
     ]
 
     coffee = CoffeePlugin({}, notify=lambda *_: None)
     assert CoffeePlugin.PREFIX == "coffee"
     bundle = DriverBundle([coffee])
     tools = {t["name"]: t for t in bundle.get_all_tools()}
-    assert set(tools.keys()) == {"coffee_state", "coffee_menu", "coffee_maker"}
+    assert set(tools.keys()) == {"coffee_state", "coffee_menu", "coffee_maker", "coffee_ops"}
 
     # Single configSchema on coffee_state only (avoids unsynced per-card forms in UI).
     assert "configSchema" in tools["coffee_state"]
     assert "configSchema" not in tools["coffee_menu"]
     assert "configSchema" not in tools["coffee_maker"]
+    assert "configSchema" not in tools["coffee_ops"]
 
     state_props = tools["coffee_state"]["configSchema"]["properties"]
     assert set(tools["coffee_state"]["configSchema"]["required"]) == {"account", "password"}
-    for sensitive_key in ("base_url", "account", "password", "corp_uuid"):
+    for sensitive_key in ("base_url", "account", "password", "corp_uuid", "wxmini_admin_token"):
         assert state_props[sensitive_key].get("x-sensitive") is True
         assert state_props[sensitive_key].get("scope") == "shared"
 
@@ -122,6 +124,21 @@ def test_driver_yaml_and_tool_schemas_contract():
     assert maker_schema["x-completion"] == {"actions": ["make"]}
     assert maker_schema["x-resource"] == ["coffee_machine"]
     assert "限位" in maker_schema["properties"]["order_timeout_s"]["description"]
+    assert "goods_name" in maker_schema["x-action-params"]["make"]["params"]
+    assert "flower" in maker_schema["x-action-params"]["make"]["params"]
+    assert "print_image_base64" in maker_schema["x-action-params"]["make"]["params"]
+
+    # coffee_ops schema contract.
+    ops_schema = tools["coffee_ops"]["inputSchema"]
+    assert ops_schema["x-resource"] == ["coffee_machine"]
+    assert "operation" in ops_schema["x-action-params"]["operate"]["params"]
+    assert "confirm_force_close" in ops_schema["x-action-params"]["unit_door"]["params"]
+    assert "material_id" in ops_schema["x-action-params"]["material_update_remain"]["params"]
+    assert "otd_uuid" in ops_schema["x-action-params"]["order_operate"]["params"]
+    assert "print_image_base64" in ops_schema["x-action-params"]["print_image_upload"]["params"]
+    for prop_name, prop_def in ops_schema["properties"].items():
+        if prop_name != "action":
+            assert prop_def.get("description"), f"coffee_ops.{prop_name} missing description"
 
 
 def test_coffee_md5_signing_and_order_create_unsigned():
@@ -413,12 +430,14 @@ def test_sensitive_fields_redacted_in_mcp_responses():
     secret_acc = "secret_user_9999"
     secret_pwd = "super_secret_pwd"
     secret_corp = "corp_secret_uuid_12345"
+    secret_wxmini = "wxmini_admin_secret_token_999"
     cfg = {
         "coffee": {
             "base_url": secret_url,
             "account": secret_acc,
             "password": secret_pwd,
             "corp_uuid": secret_corp,
+            "wxmini_admin_token": secret_wxmini,
             "equipment_id": 12,
         }
     }
@@ -426,15 +445,23 @@ def test_sensitive_fields_redacted_in_mcp_responses():
     coffee = CoffeePlugin(cfg, client=client, notify=lambda *_: None)
     bundle = DriverBundle([coffee])
     try:
-        for card in ("coffee_state", "coffee_menu", "coffee_maker"):
+        for card in ("coffee_state", "coffee_menu", "coffee_maker", "coffee_ops"):
             info_dump = json.dumps(bundle.dispatch(card, {"action": "info"}), ensure_ascii=False)
-            for secret in (secret_url, secret_acc, secret_pwd, secret_corp):
+            for secret in (secret_url, secret_acc, secret_pwd, secret_corp, secret_wxmini):
                 assert secret not in info_dump
         cfg_dump = json.dumps(
-            bundle.dispatch("coffee_state", {"action": "config", "account": secret_acc, "password": secret_pwd}),
+            bundle.dispatch(
+                "coffee_state",
+                {
+                    "action": "config",
+                    "account": secret_acc,
+                    "password": secret_pwd,
+                    "wxmini_admin_token": secret_wxmini,
+                },
+            ),
             ensure_ascii=False,
         )
-        for secret in (secret_url, secret_acc, secret_pwd, secret_corp):
+        for secret in (secret_url, secret_acc, secret_pwd, secret_corp, secret_wxmini):
             assert secret not in cfg_dump
     finally:
         coffee.stop()
@@ -470,8 +497,8 @@ def test_single_config_in_coffee_state_shares_auth_across_all_three_cards():
     coffee = CoffeePlugin({"coffee": {}}, client=client, notify=lambda *_: None)
     bundle = DriverBundle([coffee])
     try:
-        # Unconfigured: all 3 cards refuse start and point to coffee_state.
-        for card in ("coffee_state", "coffee_menu", "coffee_maker"):
+        # Unconfigured: all 4 cards refuse start and point to coffee_state.
+        for card in ("coffee_state", "coffee_menu", "coffee_maker", "coffee_ops"):
             with pytest.raises(ValueError, match="coffee_state"):
                 bundle.dispatch(card, {"action": "start"})
 
@@ -481,10 +508,11 @@ def test_single_config_in_coffee_state_shares_auth_across_all_three_cards():
             {"action": "config", "account": "u", "password": "p", "equipment_id": 12},
         )
 
-        # Now all 3 cards start seamlessly without re-entering credentials.
+        # Now all 4 cards start seamlessly without re-entering credentials.
         assert bundle.dispatch("coffee_state", {"action": "start"})["state"] == "running"
         assert bundle.dispatch("coffee_menu", {"action": "start"})["state"] == "running"
         assert bundle.dispatch("coffee_maker", {"action": "start"})["state"] == "ready"
+        assert bundle.dispatch("coffee_ops", {"action": "start"})["state"] == "ready"
         # Only one login call needed because token is cached in shared CoffeeApiClient.
         assert sum(1 for u, _, _ in calls if u.endswith("/user/auth/login")) == 1
     finally:
@@ -597,5 +625,259 @@ def test_coffee_equipment_id_auto_discovery_and_config_error():
         st_none = bundle.dispatch("coffee_state", {"action": "status"})
         assert st_none["machine"]["status"] == 409
         assert st_none["machine"]["status_label"] == "config_error"
+    finally:
+        coffee.stop()
+
+
+def test_dynamic_menu_oneof_dropdown_zero_network_io():
+    requester, calls = _make_fake_coffee_requester(
+        menu_items=[
+            {"id": 3124, "mcUUID": "mc_tulip", "nameCn": "郁金香拿铁", "price": 18.5},
+            {"id": 3125, "mcUUID": "mc_amer", "nameCn": "冰美式", "price": 12.0},
+        ]
+    )
+    cfg = {"coffee": {"account": "u", "password": "p", "equipment_id": 12, "menu_poll_interval_s": 60.0}}
+    client = CoffeeApiClient(cfg, requester=requester)
+    coffee = CoffeePlugin(cfg, client=client, notify=lambda *_: None)
+    bundle = DriverBundle([coffee])
+    try:
+        # Before menu sync: no oneOf yet, and get_tools() performs zero network I/O.
+        tools_before = {t["name"]: t for t in bundle.get_all_tools()}
+        assert "oneOf" not in tools_before["coffee_maker"]["inputSchema"]["properties"]["goods_name"]
+        assert "oneOf" not in tools_before["coffee_maker"]["inputSchema"]["properties"]["make_config_id"]
+        assert len(calls) == 0
+
+        # Refresh menu via coffee_menu.status.
+        st = bundle.dispatch("coffee_menu", {"action": "status"})
+        assert st["count"] == 2
+        calls_after_refresh = len(calls)
+
+        # get_tools() now exposes live oneOf dropdowns with zero additional network I/O.
+        tools_after = {t["name"]: t for t in bundle.get_all_tools()}
+        assert len(calls) == calls_after_refresh
+        name_oneof = tools_after["coffee_maker"]["inputSchema"]["properties"]["goods_name"]["oneOf"]
+        id_oneof = tools_after["coffee_maker"]["inputSchema"]["properties"]["make_config_id"]["oneOf"]
+        try_make_oneof = tools_after["coffee_ops"]["inputSchema"]["properties"]["incafe_make_config_id"]["oneOf"]
+        assert [o["const"] for o in name_oneof] == ["郁金香拿铁", "冰美式"]
+        assert [o["const"] for o in id_oneof] == [3124, 3125]
+        assert [o["const"] for o in try_make_oneof] == [3124, 3125]
+        assert "18.5" in name_oneof[0]["title"]
+    finally:
+        coffee.stop()
+
+
+def test_latte_art_flower_url_and_print_image_upload_validation(tmp_path):
+    import base64
+
+    created_orders: list[dict] = []
+    upload_calls: list[tuple[str, dict]] = []
+    fail_primary_upload = [False]
+
+    def requester(url: str, payload: dict, headers: dict, timeout: float) -> dict:
+        if url.endswith("/user/auth/login"):
+            return {"code": 200, "result": {"token": "tok", "corpUUID": "corp", "mobile": "138", "expire": 86400}}
+        if url.endswith("/order/place/isBusy"):
+            return {"code": 200, "result": {"status": 200}}
+        if url.endswith("/armbot/armCafe/makeConfig/queryList"):
+            return {"code": 200, "result": [{"id": 101, "mcUUID": "mc1", "nameCn": "拿铁", "price": 18.0}]}
+        if url.endswith("/order/place/create"):
+            created_orders.append(payload)
+            return {"code": 200, "result": {"orderCode": "ORD-ART", "orderUUID": "ou", "items": [{"otdUUID": "otd_1"}]}}
+        if url.endswith("/order/place/otdstatus"):
+            return {"code": 200, "result": {"otdUUID": "otd_1", "makeState": "SUCCESS"}}
+        raise AssertionError(url)
+
+
+    def multipart_requester(url: str, body: bytes, headers: dict, timeout: float) -> dict:
+        upload_calls.append((url, dict(headers)))
+        if fail_primary_upload[0] and "/wxmini/file/upload" in url:
+            raise CoffeeApiError("wxmini upload rejected", code=401)
+        return {"code": 200, "result": "https://cdn.example.com/latte_art.png"}
+
+    png_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+    png_file = tmp_path / "art.png"
+    png_file.write_bytes(png_bytes)
+    png_b64 = base64.b64encode(png_bytes).decode("ascii")
+
+    cfg = {
+        "coffee": {
+            "account": "u",
+            "password": "p",
+            "wxmini_admin_token": "adm_tok",
+            "equipment_id": 12,
+            "order_poll_interval_s": 0.02,
+        }
+    }
+    done = threading.Event()
+    client = CoffeeApiClient(cfg, requester=requester, multipart_requester=multipart_requester)
+    coffee = CoffeePlugin(cfg, client=client, notify=lambda *_: done.set())
+    bundle = DriverBundle([coffee])
+    try:
+        # 1. Invalid magic bytes rejected.
+        bad_b64 = base64.b64encode(b"not_an_image_at_all").decode("ascii")
+        with pytest.raises(ValueError, match="JPEG.*PNG"):
+            client.upload_print_image(image_base64=bad_b64)
+
+        # 2. Oversized image (>= 2MB) rejected.
+        big_png = b"\x89PNG\r\n\x1a\n" + b"\x00" * (2 * 1024 * 1024)
+        big_file = tmp_path / "big.png"
+        big_file.write_bytes(big_png)
+        with pytest.raises(ValueError, match="2MB"):
+            client.upload_print_image(file_path=str(big_file))
+
+        # 3. Direct upload via /wxmini/file/upload with wxminiAdminToken.
+        res = bundle.dispatch(
+            "coffee_maker",
+            {"action": "make", "goods_name": "拿铁", "print_image_path": str(png_file)},
+        )
+        coffee.response_sent(res["action_id"])
+        assert done.wait(timeout=2.0)
+        assert created_orders[0]["items"][0]["flower"] == "https://cdn.example.com/latte_art.png"
+        assert "/wxmini/file/upload?fileType=printImage" in upload_calls[0][0]
+        assert upload_calls[0][1].get("Access-Token") == "adm_tok"
+
+        # 4. Fallback to /armCafe/file/upload when /wxmini/file/upload fails.
+        fail_primary_upload[0] = True
+        done.clear()
+        res2 = bundle.dispatch(
+            "coffee_maker",
+            {"action": "make", "goods_name": "拿铁", "print_image_base64": f"data:image/png;base64,{png_b64}"},
+        )
+        coffee.response_sent(res2["action_id"])
+        assert done.wait(timeout=2.0)
+        assert created_orders[1]["items"][0]["flower"] == "https://cdn.example.com/latte_art.png"
+        assert any(u.endswith("/armCafe/file/upload") for u, _ in upload_calls)
+
+        # 5. Direct flower URL passthrough (no upload call).
+        before_uploads = len(upload_calls)
+        done.clear()
+        res3 = bundle.dispatch(
+            "coffee_maker",
+            {"action": "make", "goods_name": "拿铁", "flower": "https://cdn.example.com/custom.png"},
+        )
+        coffee.response_sent(res3["action_id"])
+        assert done.wait(timeout=2.0)
+        assert len(upload_calls) == before_uploads
+        assert created_orders[2]["items"][0]["flower"] == "https://cdn.example.com/custom.png"
+    finally:
+        coffee.stop()
+
+
+def test_coffee_ops_lifecycle_guards_and_portal_dispatches():
+    calls: list[tuple[str, dict, dict]] = []
+
+    def requester(url: str, payload: dict, headers: dict, timeout: float) -> dict:
+        calls.append((url, dict(payload), dict(headers)))
+        if url.endswith("/user/auth/login"):
+            return {"code": 200, "result": {"token": "tok", "corpUUID": "corp_1", "mobile": "138", "expire": 86400}}
+        if url.endswith("/armCafe/equipment/queryDetail"):
+            return {"code": 200, "result": {"id": 12, "sn": "SN-012", "orgId": "org_9"}}
+        if url.endswith("/armCafe/equipment/getCurrentStatus"):
+            return {"code": 200, "result": {"status": 1}}
+        if url.endswith("/armCafe/operate/unitDoorStatus"):
+            return {"code": 200, "result": {"doorOpen": False}}
+        if url.endswith("/armbot/equipment/material/queryList"):
+            return {"code": 200, "result": [{"id": 55, "name": "牛奶", "remain": 500}]}
+        if url.endswith("/order/tradeDetail/queryPage"):
+            return {"code": 200, "result": {"list": [{"orderUUID": "o1"}], "total": 1}}
+        if url.endswith("/wxmini/wxmini/admin/print-image/page"):
+            return {"code": 200, "result": {"list": [{"id": 7, "url": "https://cdn.example.com/ops_art.jpg"}], "total": 1}}
+        return {"code": 200, "result": {"ok": True}}
+
+    def multipart_requester(url: str, body: bytes, headers: dict, timeout: float) -> dict:
+        return {"code": 200, "result": "https://cdn.example.com/ops_art.jpg"}
+
+    cfg = {"coffee": {"account": "u", "password": "p", "equipment_id": 12}}
+    client = CoffeeApiClient(cfg, requester=requester, multipart_requester=multipart_requester)
+    coffee = CoffeePlugin(cfg, client=client, notify=lambda *_: None)
+    bundle = DriverBundle([coffee])
+    try:
+        # Actuator lifecycle contract.
+        assert bundle.dispatch("coffee_ops", {"action": "info"})["state"] == "idle"
+        assert bundle.dispatch("coffee_ops", {"action": "start"})["state"] == "ready"
+        assert bundle.dispatch("coffee_ops", {"action": "info"})["state"] == "ready"
+
+        # Device operations & status.
+        assert bundle.dispatch("coffee_ops", {"action": "device_detail"})["detail"]["sn"] == "SN-012"
+        ds = bundle.dispatch("coffee_ops", {"action": "device_status"})["status"]
+        assert ds["status"] == 1 and ds["status_label"] == "normal"
+        assert bundle.dispatch("coffee_ops", {"action": "door_status"})["door"]["doorOpen"] is False
+        assert bundle.dispatch("coffee_ops", {"action": "operate", "operation": "turnOn"})["state"] == "ok"
+        with pytest.raises(ValueError, match="unsupported operation"):
+            bundle.dispatch("coffee_ops", {"action": "operate", "operation": "unitPowerOn"})
+        assert bundle.dispatch("coffee_ops", {"action": "zero_init"})["state"] == "ok"
+
+        # unit_door force-close safety guard.
+        assert bundle.dispatch("coffee_ops", {"action": "unit_door", "door_action": "open"})["state"] == "ok"
+        with pytest.raises(ValueError, match="confirm_force_close"):
+            bundle.dispatch("coffee_ops", {"action": "unit_door", "door_action": "close"})
+        assert bundle.dispatch(
+            "coffee_ops",
+            {"action": "unit_door", "door_action": "close", "confirm_force_close": True},
+        )["state"] == "ok"
+
+        assert bundle.dispatch("coffee_ops", {"action": "pump_clean", "pumps": [{"id": 1, "seconds": 5}]})["state"] == "ok"
+        assert bundle.dispatch("coffee_ops", {"action": "set_welcome", "is_welcome": True, "make_delay": 3})["state"] == "ok"
+        assert bundle.dispatch("coffee_ops", {"action": "try_make", "incafe_make_config_id": 101, "flower": "https://cdn.example.com/ops_art.jpg"})["state"] == "ok"
+
+        # Materials: count_way==20 omits stopThreshold; otherwise includes it.
+        assert bundle.dispatch("coffee_ops", {"action": "materials_list"})["count"] == 1
+        bundle.dispatch(
+            "coffee_ops",
+            {
+                "action": "material_update_remain",
+                "material_id": 55,
+                "remain": 400,
+                "alert_threshold": 100,
+                "total": 1000,
+                "stop_threshold": 50,
+                "count_way": 20,
+            },
+        )
+        upd_20 = [p for u, p, _ in calls if u.endswith("/inCafe/material/updateRemain")][-1]
+        assert "stopThreshold" not in upd_20
+
+        bundle.dispatch(
+            "coffee_ops",
+            {
+                "action": "material_update_remain",
+                "material_id": 55,
+                "remain": 400,
+                "alert_threshold": 100,
+                "total": 1000,
+                "stop_threshold": 50,
+                "count_way": 10,
+            },
+        )
+        upd_10 = [p for u, p, _ in calls if u.endswith("/inCafe/material/updateRemain")][-1]
+        assert upd_10["stopThreshold"] == 50.0
+        assert bundle.dispatch("coffee_ops", {"action": "material_init"})["state"] == "ok"
+        assert bundle.dispatch("coffee_ops", {"action": "material_save", "material_payload": {"name": "糖浆"}})["state"] == "ok"
+        assert bundle.dispatch("coffee_ops", {"action": "material_delete", "material_id": 55})["state"] == "ok"
+
+        # Orders.
+        assert bundle.dispatch("coffee_ops", {"action": "orders_list", "page_num": 1, "page_size": 10})["state"] == "ok"
+        assert bundle.dispatch("coffee_ops", {"action": "order_operate", "order_operation": "pause", "otd_uuid": "otd_1"})["state"] == "ok"
+        with pytest.raises(ValueError, match="unsupported order_operation"):
+            bundle.dispatch("coffee_ops", {"action": "order_operate", "order_operation": "drop", "otd_uuid": "otd_1"})
+        assert bundle.dispatch("coffee_ops", {"action": "order_update_memo", "otd_uuid": "otd_1", "memo": "ok"})["state"] == "ok"
+        assert bundle.dispatch("coffee_ops", {"action": "order_refund", "order_uuid": "ord_1", "otd_uuid": "otd_1"})["state"] == "ok"
+
+        # Print images.
+        import base64
+        jpg_b64 = base64.b64encode(b"\xff\xd8\xff\xe0" + b"\x00" * 20).decode("ascii")
+        up = bundle.dispatch("coffee_ops", {"action": "print_image_upload", "print_image_base64": jpg_b64})
+        assert up["url"] == "https://cdn.example.com/ops_art.jpg"
+        assert bundle.dispatch("coffee_ops", {"action": "print_images_list"})["state"] == "ok"
+        assert bundle.dispatch("coffee_ops", {"action": "print_images_batch_add", "images": [up["url"]]})["state"] == "ok"
+        assert bundle.dispatch("coffee_ops", {"action": "print_image_enable", "image_id": 7})["state"] == "ok"
+        assert bundle.dispatch("coffee_ops", {"action": "print_image_disable", "image_id": 7})["state"] == "ok"
+        assert bundle.dispatch("coffee_ops", {"action": "print_images_copy", "image_ids": [7], "target_devices": [{"sn": "SN-013"}]})["state"] == "ok"
+        assert bundle.dispatch("coffee_ops", {"action": "print_image_delete", "image_id": 7})["state"] == "ok"
+        assert bundle.dispatch("coffee_ops", {"action": "print_images_batch_delete", "image_ids": [7, 8]})["state"] == "ok"
+
+        # Stop -> idle.
+        assert bundle.dispatch("coffee_ops", {"action": "stop"})["state"] == "idle"
+        assert bundle.dispatch("coffee_ops", {"action": "info"})["state"] == "idle"
     finally:
         coffee.stop()
