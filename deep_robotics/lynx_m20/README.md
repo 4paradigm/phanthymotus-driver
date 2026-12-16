@@ -104,6 +104,8 @@ previews visible-light RTSP 102 (704×576); `thermal_camera` previews thermal
 RTSP 202 (640×512). RTSP 101 and 201 are the corresponding main streams. Leave
 the device PIP mode set to its existing `normal` mode for independent views.
 
+The default static card catalogue omits these disabled optional cameras;
+approved Pro configuration registers them through the live MCP tool list.
 Enable each card explicitly in the approved Pro configuration and mount its
 existing HIKMICRO credential JSON and TLS certificate read-only. The
 two previews publish `image/jpeg` on distinct Card topics. Use `start`,
