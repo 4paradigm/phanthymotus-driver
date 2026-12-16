@@ -115,11 +115,9 @@ def display_sample(sample):
     routes = raw.get("default_ipv4_routes") or []
     route = routes[0] if routes else {}
     primary = route.get("interface")
-    selection = "default route" if primary else None
     if not primary:
         primary = next((name for name, iface in sorted(interfaces.items())
                         if iface.get("operstate") == "up" and iface.get("carrier") != 0), None)
-        selection = "active fallback" if primary else None
     iface = interfaces.get(primary, {})
     state, carrier = iface.get("operstate"), iface.get("carrier")
     if carrier == 0 or state in ("down", "lowerlayerdown", "notpresent"):
@@ -142,27 +140,21 @@ def display_sample(sample):
                 return f"{value:.2f} {unit}"
             value /= 1000
 
-    return {
+    result = {
         "state": sample.get("state"),
         "received_at": sample.get("received_at"),
-        "error": sample.get("error"),
         "interface": primary,
-        "selection": selection,
         "ipv4_address": iface.get("ipv4_address"),
-        "ipv6_addresses": ", ".join(iface.get("ipv6_addresses") or []) or None,
         "link": link,
         "rx_mbps": scale(iface.get("rx_rate_bps"), 1000000, 6),
         "tx_mbps": scale(iface.get("tx_rate_bps"), 1000000, 6),
         "rx_total": traffic(iface.get("rx_bytes")),
         "tx_total": traffic(iface.get("tx_bytes")),
         "gateway": route.get("gateway"),
-        "route_metric": route.get("metric"),
-        "gateway_rtt_ms": raw.get("gateway_rtt_ms"),
-        "gateway_reachable": raw.get("gateway_reachable"),
-        "sample_interval_s": scale(raw.get("sample_interval_s"), 1, 3),
-        "scope": "Driver network namespace",
-        "available": ready,
     }
+    if sample.get("error"):
+        result["error"] = sample["error"]
+    return result
 
 
 class NetworkStatusCard(QueryCard):

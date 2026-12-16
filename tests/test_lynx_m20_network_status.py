@@ -168,7 +168,7 @@ class CardTest(unittest.TestCase):
             pro = config.get("model_variant") == "pro"
             streams = {"odometry": {"robot_topic": "/ODOM", "topic": "/test/odometry",
                                     "format": "data/odometry"}} if pro else {}
-            return N(is_pro=pro, streams=streams, rtsp_streams={}, motion_event_topic="/test/motion_events", core_bridge=None)
+            return N(is_pro=pro, streams=streams, rtsp_streams={}, motion_event_topic="/test/motion_events", core=Mock(), robot=Mock(), close=Mock(), state_output=[])
 
         with patch.dict(os.environ, {"CONFIG_PATH": str(DRIVER / "config.yaml")}):
             shipped = load_config(str(DRIVER / "main.py"))
@@ -187,7 +187,7 @@ class CardTest(unittest.TestCase):
                             config.pop("network_status", None)
                         elif mode == "disabled":
                             config["network_status"] = {"enabled": False}
-                        bundle = DriverBundle(device.build_plugins({**config, "battery": {"enabled": False}}, "test", None))
+                        bundle = DriverBundle(device.build_plugins({**config, "battery": {"enabled": False}, "gas_sensor": {"enabled": False}}, "test", Mock()))
                         names = {tool["name"] for tool in bundle.get_all_tools()}
                         self.assertEqual(yaml_variant, config["model_variant"])
                         self.assertEqual(expected == "pro", "odometry" in names)
@@ -229,15 +229,15 @@ class DisplayContractTest(unittest.TestCase):
         self.assertEqual("47.10 GB", out["rx_total"])
         self.assertEqual("383.49 MB", out["tx_total"])
         self.assertEqual("10.21.31.106", out["gateway"])
-        self.assertEqual(.909, out["sample_interval_s"])
-        self.assertIsNone(out["gateway_reachable"])
+        self.assertNotIn("sample_interval_s", out)
+        self.assertNotIn("gateway_reachable", out)
         self.assertTrue(all(not isinstance(v, (list, dict)) for v in out.values()))
         self.assertEqual(original, sample)
         failed = display_sample({"state": "error", "available": False, "error": "unavailable"})
-        self.assertEqual(set(out), set(failed))
+        self.assertEqual(set(out) | {"error"}, set(failed))
         self.assertIsNone(failed["rx_mbps"])
         self.assertIsNone(failed["gateway"])
-        self.assertFalse(failed["available"])
+        self.assertEqual("error", failed["state"])
 
     def test_no_route_and_unknown_are_not_zero(self):
         sample = {"state": "ready", "available": True, "interfaces": {
@@ -245,7 +245,6 @@ class DisplayContractTest(unittest.TestCase):
                      "rx_bytes": 0, "tx_rate_bps": None}}}
         out = display_sample(sample)
         self.assertEqual("eth0", out["interface"])
-        self.assertEqual("active fallback", out["selection"])
         self.assertEqual("up (carrier unknown)", out["link"])
         self.assertEqual(0, out["rx_mbps"])
         self.assertEqual("0.00 B", out["rx_total"])
@@ -289,7 +288,7 @@ class AddressTests(unittest.TestCase):
                     "ipv4_address": "10.21.31.104", "ipv6_addresses": ["fe80::1/64"]}},
                 "default_ipv4_routes": [{"interface": "eth0"}]})
             self.assertEqual("10.21.31.104", sample["ipv4_address"])
-            self.assertEqual("fe80::1/64", sample["ipv6_addresses"])
+            self.assertNotIn("ipv6_addresses", sample)
             failed = display_sample({"state": "error", "available": False})
             self.assertIsNone(failed["ipv4_address"])
-            self.assertIsNone(failed["ipv6_addresses"])
+            self.assertNotIn("ipv6_addresses", failed)

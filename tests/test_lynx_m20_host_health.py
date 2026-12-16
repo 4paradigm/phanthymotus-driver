@@ -16,16 +16,6 @@ from optional_query import QueryCard, json_publisher
 
 
 class JsonPublisherTest(unittest.TestCase):
-    def test_bridge_publisher_registers_a_drainable_lane(self):
-        string = type("String", (), {})
-        core = Mock()
-        with patch.dict(sys.modules, {"std_msgs.msg": SimpleNamespace(String=string)}):
-            publish = json_publisher(SimpleNamespace(core=core, core_bridge=core), "/test/host")
-        core.create_publisher.assert_called_once_with(string, "/test/host", 10, drainable=True)
-        publish.fence()
-        core.create_publisher.return_value.fence.assert_called_once()
-        core.start.assert_not_called()
-
     def test_publishes_json_string_on_core_topic(self):
         class FakeString:
             def __init__(self):
@@ -52,23 +42,6 @@ class JsonPublisherTest(unittest.TestCase):
 
 
 class QueryCardContractTest(unittest.TestCase):
-    def test_stop_waits_for_bridge_lane_and_failed_drain_can_be_retried(self):
-        published = threading.Event()
-        output = lambda _: published.set()
-        output.fence = Mock(side_effect=[TimeoutError("pending"), None])
-        card = QueryCard("host_health", "Host health", {"enabled": True},
-                         lambda: {"available": True}, namespace="test", publish=output)
-        self.addCleanup(card.stop)
-        card.dispatch("start", {})
-        self.assertTrue(published.wait(2))
-        self.assertEqual("error", card.dispatch("stop", {})["state"])
-        self.assertEqual("stop_unconfirmed", card.dispatch("info", {})["stream_state"])
-        self.assertEqual("error", card.dispatch("start", {})["state"])
-        self.assertEqual("idle", card.dispatch("stop", {})["state"])
-        self.assertEqual(2, output.fence.call_count)
-        self.assertEqual("idle", card.dispatch("stop", {})["state"])
-        self.assertEqual(2, output.fence.call_count)
-
     def test_worker_start_failure_can_stop_and_retry(self):
         published = threading.Event()
         card = QueryCard("host_health", "Host health", {"enabled": True},
@@ -204,10 +177,10 @@ class RegistrationTest(unittest.TestCase):
             self.config = load_config(str(DRIVER / "main.py"))
 
     def bundle(self, config):
-        nodes = SimpleNamespace(is_pro=False, streams={}, rtsp_streams={}, motion_event_topic="/test/motion_events", core_bridge=None)
+        nodes = SimpleNamespace(is_pro=False, streams={}, rtsp_streams={}, motion_event_topic="/test/motion_events", core=Mock(), robot=Mock(), close=Mock(), state_output=[])
         with patch.object(self.device, "M20Nodes", return_value=nodes), \
                 patch("optional_query.json_publisher", return_value=lambda _: None):
-            return DriverBundle(self.device.build_plugins({**config, "battery": {"enabled": False}}, "test", None))
+            return DriverBundle(self.device.build_plugins({**config, "battery": {"enabled": False}, "gas_sensor": {"enabled": False}}, "test", Mock()))
 
     def test_deployed_model_variant_controls_pro_tools(self):
         def make_nodes(config, namespace, ros2):
@@ -215,7 +188,7 @@ class RegistrationTest(unittest.TestCase):
             streams = {"odometry": {"robot_topic": "/ODOM", "topic": "/test/odometry",
                                     "format": "data/odometry"}} if pro else {}
             return SimpleNamespace(is_pro=pro, streams=streams, rtsp_streams={},
-                                   motion_event_topic="/test/motion_events", core_bridge=None)
+                                   motion_event_topic="/test/motion_events", core=Mock(), robot=Mock(), close=Mock(), state_output=[])
 
         for env, yaml_variant, expected in (
             ("pro", "standard", "pro"),
@@ -230,7 +203,7 @@ class RegistrationTest(unittest.TestCase):
                         os.environ["M20_MODEL_VARIANT"] = env
                     with patch.object(self.device, "M20Nodes", side_effect=make_nodes) as factory, \
                             patch("optional_query.json_publisher", return_value=lambda _: None):
-                        bundle = DriverBundle(self.device.build_plugins({**config, "battery": {"enabled": False}}, "test", None))
+                        bundle = DriverBundle(self.device.build_plugins({**config, "battery": {"enabled": False}, "gas_sensor": {"enabled": False}}, "test", Mock()))
                     self.assertEqual(expected, factory.call_args.args[0]["model_variant"])
                     tools = {t["name"] for t in bundle.get_all_tools()}
                     self.assertIn("host_health", tools)
@@ -370,18 +343,17 @@ class DisplayContractTest(unittest.TestCase):
         self.assertEqual(1.8, out["mem_used_gib"])
         self.assertEqual(27.56, out["disk_used_pct"])
         self.assertEqual(49, out["max_temp_c"])
-        self.assertEqual(47.15, out["gpu_temp_c"])
         self.assertEqual(255, out["pwm_raw"])
-        self.assertEqual("AOS/NOS unknown", out["remote_status"])
+        self.assertNotIn("remote_status", out)
         self.assertTrue(all(not isinstance(v, (dict, list)) for v in out.values()))
         self.assertEqual(original, sample)
         self.assertEqual(0, display_sample({**sample, "pwm_raw": 0})["pwm_raw"])
         failed = display_sample({"state": "error", "available": False, "error": "unavailable"})
-        self.assertEqual(set(out), set(failed))
+        self.assertEqual(set(out) | {"error"}, set(failed))
         self.assertIsNone(failed["pwm_raw"])
         self.assertIsNone(failed["max_temp_c"])
         self.assertEqual("unavailable", failed["error"])
-        self.assertFalse(failed["available"])
+        self.assertEqual("error", failed["state"])
 
     def test_real_card_stream_is_compact_but_mcp_raw(self):
         sample = {"available": True, "cpu_usage_pct": 25, "pwm_raw": 0,

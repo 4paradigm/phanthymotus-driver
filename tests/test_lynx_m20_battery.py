@@ -60,9 +60,7 @@ def test_live_shape_and_current_fields():
     assert sample["slots"][0]["nominal_capacity_ah"] == 4.50
     assert sample["slots"][1]["state"] == "placeholder"
     assert sample["slots"][1]["soc_percent"] is None
-    assert sample["summary"]["aggregate_soc_percent"] is None
     assert "private-test-id" not in repr(sample)
-    assert sample["temperature_unit"] is None
 
 
 def test_actual_zero_soc_is_distinct_from_placeholder_and_stale():
@@ -108,11 +106,62 @@ def stream(monkeypatch):
     plugin.stop()
 
 
+def test_canvas_stream_has_readable_battery_fields_without_nested_diagnostics(stream):
+    import json
+
+    plugin, core, robot, _ = stream
+    plugin.dispatch("start", {})
+    robot.create_subscription.call_args.args[2](SimpleNamespace(
+        data=[pack(level=48, voltage=7545, current=0, remaining=214),
+              pack(level=70, voltage=7720, current=-176, remaining=323)]))
+    robot.create_timer.call_args.args[1]()
+    sample = json.loads(core.create_publisher.return_value.publish.call_args.args[0].data)
+    assert sample == {
+        "state": "fresh", "fresh": True, "age_s": 0.0, "data_quality": "valid",
+        "bat1_state": "present", "bat1_soc_percent": 48,
+        "bat1_voltage_v": 75.45, "bat1_current_a": 0,
+        "bat1_remaining_capacity_ah": 2.14, "bat1_nominal_capacity_ah": 4.5,
+        "bat1_cycles": 11,
+        "bat2_state": "present", "bat2_soc_percent": 70,
+        "bat2_voltage_v": 77.2, "bat2_current_a": -1.76,
+        "bat2_remaining_capacity_ah": 3.23, "bat2_nominal_capacity_ah": 4.5,
+        "bat2_cycles": 11,
+        "soc_difference_percent_points": 22, "voltage_difference_v": 1.75,
+        "min_soc_percent": 48,
+    }
+    assert plugin.dispatch("query", {})["topic"] == "/BATTERY_DATA"
+
+
+@pytest.mark.parametrize("kind", ["zero_soc", "placeholder", "invalid"])
+def test_readable_stream_preserves_zero_missing_and_invalid_measurements(stream, kind):
+    import json
+
+    plugin, core, robot, _ = stream
+    first = {"zero_soc": pack(level=0), "placeholder": empty_slot(),
+             "invalid": pack(level=True, voltage=0, current=99999)}[kind]
+    plugin.dispatch("start", {})
+    robot.create_subscription.call_args.args[2](SimpleNamespace(data=[first, empty_slot()]))
+    robot.create_timer.call_args.args[1]()
+    sample = json.loads(core.create_publisher.return_value.publish.call_args.args[0].data)
+    assert sample["bat2_state"] == "placeholder"
+    assert sample["bat2_soc_percent"] is None
+    assert "bat2_field_issues" not in sample
+    if kind == "zero_soc":
+        assert sample["bat1_soc_percent"] == 0
+        assert sample["bat1_state"] == "present"
+    elif kind == "placeholder":
+        assert sample["bat1_state"] == "placeholder"
+        assert sample["bat1_soc_percent"] is None
+    else:
+        assert sample["bat1_soc_percent"] is sample["bat1_voltage_v"] is sample["bat1_current_a"] is None
+        assert sample["bat1_field_issues"]["soc_percent"] == "invalid_value"
+        assert sample["data_quality"] == "partial"
+
+
 def test_mcp_lifecycle_waits_for_new_data_and_recovers_after_timeout(stream):
     import json
     plugin, core, robot, now = stream
     published = core.create_publisher.return_value.publish
-    fence = core.create_publisher.return_value.fence
     receive = robot.create_subscription.call_args.args[2]
     tick = robot.create_timer.call_args.args[1]
     receive(SimpleNamespace(data=[pack(), empty_slot()]))
@@ -126,76 +175,31 @@ def test_mcp_lifecycle_waits_for_new_data_and_recovers_after_timeout(stream):
     now[0] = 2
     receive(SimpleNamespace(data=[pack(level=55), empty_slot()]))
     tick()
-    assert json.loads(published.call_args.args[0].data)["battery_0_soc_percent"] == 55
+    assert json.loads(published.call_args.args[0].data)["bat1_soc_percent"] == 55
     now[0] = 5.1
     tick()
     stale = json.loads(published.call_args.args[0].data)
-    assert stale["state"] == "stale" and stale["battery_0_soc_percent"] is None
+    assert stale["state"] == "stale" and stale["bat1_soc_percent"] is None
+    assert stale["bat1_voltage_v"] is stale["bat1_current_a"] is None
+    assert stale["min_soc_percent"] is None
     tick()
     assert published.call_count == 2
 
     now[0] = 6
     receive(SimpleNamespace(data=[pack(level=54), empty_slot()]))
     tick()
-    assert json.loads(published.call_args.args[0].data)["battery_0_soc_percent"] == 54
+    assert json.loads(published.call_args.args[0].data)["bat1_soc_percent"] == 54
     assert plugin.dispatch("stop", {})["state"] == "idle"
     assert plugin.dispatch("stop", {})["state"] == "idle"
     tick()
     assert published.call_count == 3
-    fence.assert_called_once()
     assert plugin.dispatch("start", {})["state"] == "running"
     tick()
     assert published.call_count == 3
     receive(SimpleNamespace(data=[pack(level=53), empty_slot()]))
     tick()
-    assert json.loads(published.call_args.args[0].data)["battery_0_soc_percent"] == 53
+    assert json.loads(published.call_args.args[0].data)["bat1_soc_percent"] == 53
     core.create_publisher.assert_called_once()
     robot.create_subscription.assert_called_once()
     robot.create_timer.assert_called_once()
     core.destroy_node.assert_not_called()
-
-
-def test_stop_waiting_for_core_can_be_retried(stream):
-    plugin, core, _, _ = stream
-    publisher = core.create_publisher.return_value
-    publisher.fence.side_effect = [TimeoutError("slow Core"), None]
-    plugin.dispatch("start", {})
-    assert plugin.dispatch("stop", {})["state"] == "stop_unconfirmed"
-    assert plugin.dispatch("start", {})["state"] == "stop_unconfirmed"
-    assert plugin.dispatch("stop", {})["state"] == "idle"
-    assert plugin.dispatch("start", {})["state"] == "running"
-    core.destroy_node.assert_not_called()
-
-
-def test_bridge_drain_is_per_lane_and_acknowledges_worker_progress(monkeypatch, tmp_path):
-    import queue
-    import sys
-    import threading
-    from unittest.mock import Mock
-    from deep_robotics.lynx_m20 import domain_bridge
-
-    profile = tmp_path / "dds.xml"
-    profile.touch()
-    context = SimpleNamespace(Queue=lambda maxsize: queue.Queue(maxsize), Event=threading.Event)
-    monkeypatch.setattr(domain_bridge.multiprocessing, "get_context", lambda _: context)
-    monkeypatch.setitem(sys.modules, "rclpy.serialization",
-                        SimpleNamespace(serialize_message=lambda msg: msg))
-    bridge = domain_bridge.CoreBridge(profile, 42, None)
-    battery = bridge.create_publisher(type("String", (), {}), "/test/state/battery", 10, drainable=True)
-    other = bridge.create_publisher(type("String", (), {}), "/test/other", 10)
-    bridge._worker = Mock()
-    battery.publish(b"last")
-    other.publish(b"independent")
-    pending, _, _, _, ack = bridge._lanes[0]
-    observed = []
-
-    def consume():
-        observed.extend([pending.get(timeout=1), pending.get(timeout=1)])
-        ack.set()
-
-    consumer = threading.Thread(target=consume)
-    consumer.start()
-    battery.fence()
-    consumer.join(1)
-    assert observed == [b"last", None]
-    assert bridge._lanes[1][0].get_nowait() == b"independent"
