@@ -256,8 +256,11 @@ class RecordingCardTests(unittest.TestCase):
             self.assertTrue(self.notified.wait(1))
         self.assertEqual(self.card._notify.call_args.args[:2], (token, "error"))
         self.assertTrue(self.call("info")["result_unknown"])
+        self.assertTrue(self.call("info")["body_control_reserved"])
+        self.assertEqual(self.call("stop")["state"], "rejected")
         self.link.release_teaching.assert_not_called()
         self.assertEqual(self.call("confirm_session_ended")["state"], "idle")
+        self.assertFalse(self.call("info")["body_control_reserved"])
         self.link.release_teaching.assert_called_once_with(token)
         self.card._notify.assert_called_once()
 
@@ -500,15 +503,109 @@ class RecordingCardTests(unittest.TestCase):
         self.assertEqual(self.call("rename_recording", **args)["state"], "renamed")
         self.vendor.rename_recording.assert_called_once_with("demo-1", "新名字", expected=self.vendor.records[0])
 
+    def test_interrupt_hooks_stop_only_the_current_playback_without_an_instance(self):
+        hooks = self.card.get_tool()["inputSchema"]["x-hooks"]
+        for index, event in enumerate(("on_interrupt_motion", "on_interrupt_all")):
+            with self.subTest(event=event):
+                self.assertEqual(hooks[event], {"action": "stop_playback"})
+                receipt = self.call("play_recording", confirm=True, resource_key="demo-1")
+                response = self.bundle.dispatch("action_recording", hooks[event])
+                self.assertTrue(response["accepted"])
+                self.assertFalse(response["execution_confirmed"])
+                self.assertNotIn("action_id", response)
+                self.assertTrue(self.call("info")["body_control_reserved"])
+                self.assertTrue(self.call("info")["stop_requested"])
+                self.assertEqual(self.call("stop")["state"], "stopping")
+                self.assertEqual(self.link.release_teaching.call_count, index)
+                status, result = self._observe(receipt, dict(END, finish_reason=2,
+                                              start_time_ms=1200 + index * 3000, finish_time_ms=3200 + index * 3000))
+                self.assertEqual((status, result["state"]), ("cancelled", "stopped"))
+                self.assertFalse(self.call("info")["body_control_reserved"])
+                self.assertEqual(self.call("stop")["state"], "idle")
+        self.assertEqual(self.vendor.writes, [("play", "demo-1"), ("stop", "demo-1")] * 2)
+
+    def test_project_stop_tracks_anonymous_canvas_playback_until_confirmed(self):
+        rules = self.card.get_tool()["inputSchema"]["x-stop"]
+        self.assertEqual(set(rules["failed_states"]), {"rejected", "unknown"})
+        self.assertEqual(rules["pending_flags"], {"body_control_reserved": True})
+        receipt = self.bundle.dispatch("action_recording", {"action": "play_recording",
+                                                             "resource_key": "demo-1", "confirm": True})
+        self.assertEqual(self.call("stop", instance="canvas-card")["state"], "stopping")
+        self.assertEqual(self.call("info", instance="canvas-card")["state"], "stopping")
+        self.assertFalse(self.call("confirm_session_ended", instance="canvas-card")["accepted"])
+        self.link.release_teaching.assert_not_called()
+        status, _ = self._observe(receipt, dict(END, finish_reason=2))
+        self.assertEqual(status, "cancelled")
+        info = self.call("info", instance="canvas-card")
+        self.assertEqual(info["state"], "ready")
+        self.assertFalse(info["body_control_reserved"])
+        self.assertFalse(info["stop_requested"])
+
+    def test_interrupt_during_play_request_waits_for_the_same_action(self):
+        entered, release = Event(), Event()
+        play = self.vendor.play_recording
+
+        def delayed_play(key):
+            entered.set()
+            release.wait(2)
+            return play(key)
+
+        self.vendor.play_recording = delayed_play
+        results = {}
+        caller = Thread(target=lambda: results.update(
+            play=self.call("play_recording", resource_key="demo-1", confirm=True)))
+        caller.start()
+        try:
+            self.assertTrue(entered.wait(1))
+            self.assertTrue(self.call("info")["body_control_reserved"])
+            interrupt = Thread(target=lambda: results.update(
+                stop=self.bundle.dispatch("action_recording", {"action": "stop_playback"})))
+            interrupt.start()
+        finally:
+            release.set()
+            caller.join(2)
+        interrupt.join(2)
+        self.assertTrue(results["stop"]["accepted"])
+        self.assertEqual(self.vendor.writes, [("play", "demo-1"), ("stop", "demo-1")])
+        self.assertEqual(self._observe(results["play"], dict(END, finish_reason=2))[0], "cancelled")
+
+    def test_stop_and_interrupt_never_save_or_clear_teaching(self):
+        self.assertFalse(self.bundle.dispatch("action_recording", {"action": "stop_playback"})["accepted"])
+        self.call("start_recording", confirm=True)
+        self.assertEqual(self.call("stop")["state"], "rejected")
+        self.assertFalse(self.bundle.dispatch("action_recording", {"action": "stop_playback"})["accepted"])
+        self.assertEqual(self.vendor.writes, ["record"])
+        self.assertTrue(self.call("info")["body_control_reserved"])
+        self.link.release_teaching.assert_not_called()
+        self.assertTrue(self.call("finish_and_save_recording")["save_confirmed"])
+
+    def test_lost_interrupt_reply_does_not_repeat_or_unlock(self):
+        receipt = self.call("play_recording", confirm=True, resource_key="demo-1")
+        self.vendor.stop_playback = Mock(side_effect=TimeoutError("lost stop reply"))
+        response = self.bundle.dispatch("action_recording", {"action": "stop_playback", "resource_key": "other"})
+        self.assertEqual(response["state"], "unknown")
+        self.assertFalse(self.call("stop")["accepted"])
+        self.vendor.stop_playback.assert_called_once_with("demo-1")
+        self.assertTrue(self.call("info")["body_control_reserved"])
+        self.link.release_teaching.assert_not_called()
+        status, _ = self._observe(receipt, timeout=0)
+        self.assertEqual(status, "error")
+        self.assertFalse(self.bundle.dispatch("action_recording", {"action": "confirm_session_ended"})["accepted"])
+        self.link.release_teaching.assert_not_called()
+        self.assertEqual(self.call("confirm_session_ended")["state"], "idle")
+
     def test_selection_and_stop_belong_to_originating_instance(self):
         self.assertTrue(self.call("config", resource_key="demo-1")["adapter_ok"])
         self.assertFalse(self.call("play_recording", confirm=True, instance="other")["accepted"])
         self.assertTrue(self.call("play_recording", confirm=True)["accepted"])
         self.assertFalse(self.call("start_recording", confirm=True)["accepted"])
         self.assertFalse(self.call("stop_playback", instance="other")["accepted"])
+        self.assertFalse(self.call("stop", instance="other")["accepted"])
         self.call("config", resource_key="")
-        self.call("stop")
-        self.assertTrue(self.call("stop_playback")["accepted"])
+        response = self.call("stop")
+        self.assertEqual(response["state"], "stopping")
+        self.assertFalse(response["execution_confirmed"])
+        self.assertTrue(self.call("info")["body_control_reserved"])
         self.assertEqual(self.vendor.writes, [("play", "demo-1"), ("stop", "demo-1")])
         self.assertFalse(self.call("stop_playback")["accepted"])
 

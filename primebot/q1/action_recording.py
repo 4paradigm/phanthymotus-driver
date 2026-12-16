@@ -79,7 +79,7 @@ class ActionRecordingCard:
     def get_tool(self):
         actions = {
             "start": ([], "Enable this card."),
-            "stop": ([], "Disable this card."),
+            "stop": ([], "Request a playback stop. Finish and save an active recording separately."),
             "config": (["resource_key"], "Save a default recording name for playback."),
             "info": ([], "Check the recording or playback status for this card."),
             "list_recordings": ([], "List recordings on the Q1. Use resource_key as the recording name."),
@@ -88,7 +88,7 @@ class ActionRecordingCard:
             "finish_and_save_recording": ([], "End this recording and ask the Q1 to save it."),
             "play_recording": (["resource_key", "confirm"],
                                "Play a recording by name. Body control stays reserved until the Q1 confirms the end."),
-            "stop_playback": ([], "Ask the Q1 to stop playback started by this card."),
+            "stop_playback": ([], "Ask the Q1 to stop this driver's current playback. Wait for the end result."),
             "rename_recording": (["target_recording", "recording_name"], "Enter the current and new recording names."),
             "delete_recording": (["target_recording", "confirm_delete"],
                                  "Permanently delete one recording by name from the Q1."),
@@ -115,6 +115,12 @@ class ActionRecordingCard:
         schema["x-completion"] = {"actions": list(SESSION_START_ACTIONS),
                                   "timeout": max(RECORDING_TIMEOUT, PLAYBACK_TIMEOUT) + 15}
         schema["x-resource"] = BODY
+        schema["x-hooks"] = {"on_interrupt_motion": {"action": "stop_playback"},
+                             "on_interrupt_all": {"action": "stop_playback"}}
+        # Core sends stop once and polls info. A refusal or a lost reply
+        # must not count as a successful project stop.
+        schema["x-stop"] = {"failed_states": ["rejected", "unknown"],
+                            "pending_flags": {"body_control_reserved": True}}
         for action in SESSION_START_ACTIONS:
             schema["x-action-params"][action]["required"] = ["confirm"]
         for action in ("delete_recording", "rename_recording"):
@@ -300,6 +306,37 @@ class ActionRecordingCard:
             self._last_playback = {**result, "action_id": session.action_id}
         self._notify(session.action_id, status, result, self.PREFIX, retries=2, verify_ack=True)
 
+    def _request_stop(self, action, owner):
+        with self._lock:
+            session = self._session
+        if not session:
+            if self._operation.locked():
+                return self._reject("A recording card operation is still in progress.")
+            if action == "stop":
+                return {"state": "idle"}
+            return self._reject("No playback is active on this driver.")
+        if session.kind == "recording":
+            if session.uncertain:
+                return self._reject("Recording status is unknown. Verify on site before clearing the session.")
+            return self._reject("Recording is active. Use finish_and_save_recording on the original card.")
+        # Core interrupt hooks have no instance ID. They may only stop this
+        # driver's own playback, never select a target or clear a reservation.
+        # A manual canvas play can omit the ID while project stop supplies it.
+        if owner and owner != session.owner and not (action == "stop" and not session.owner):
+            return self._reject("This card has no matching playback session.")
+        # An interrupt may race the play reply or a catalog read. Bind it to
+        # the original action ID so it can never stop a subsequent playback.
+        with self._operation:
+            with self._lock:
+                if not self._session or self._session.action_id != session.action_id:
+                    return self._reject("The original playback session has ended.")
+                if action == "stop" and self._session.stop_requested and not self._session.uncertain:
+                    return {"state": "stopping", "accepted": True, "execution_confirmed": False}
+            result = self._command("stop_playback", session.owner, "", "")
+            if action == "stop" and result.get("accepted") is True:
+                result["state"] = "stopping"
+            return result
+
     def _command(self, action, owner, key, name):
         with self._lock:
             session = self._session
@@ -349,6 +386,8 @@ class ActionRecordingCard:
             if not self._motion_link.reserve_teaching(str(action_id)):
                 return self._reject("Body control is busy or its status is unknown. No command was sent.")
             session = replace(session, action_id=action_id)
+            with self._lock:
+                self._session = session
         try:
             if action == "start_recording":
                 result = self.robot.start_recording(name) if name else self.robot.start_recording()
@@ -364,7 +403,8 @@ class ActionRecordingCard:
             result = {"accepted": None, "message": f"The outcome of the Q1 request is unknown. {exc}"}
         accepted = result.get("accepted")
         if starting and accepted is False:
-            self._motion_link.release_teaching(str(session.action_id))
+            with self._lock:
+                self._clear_session_locked(session)
         elif action == "start_recording":
             # A lost reply after dispatch may also mean teaching started.
             result["action_id"] = session.action_id
@@ -436,8 +476,10 @@ class ActionRecordingCard:
         owner = args.get("instance_id", "")
         if not isinstance(owner, str):
             return self._reject("Invalid card instance ID.")
-        if action in ("start", "stop"):
-            return {"state": "ready" if action == "start" else "idle"}
+        if action == "start":
+            return {"state": "ready"}
+        if action in ("stop", "stop_playback"):
+            return self._request_stop(action, owner)
         if action == "config":
             key = args.get("resource_key", "")
             if key != "" and not _valid_key(key):
@@ -454,15 +496,20 @@ class ActionRecordingCard:
                 running = self._watching
                 if session and session.kind == "recording" and not session.action_id.finished.is_set():
                     running = str(session.action_id)
-                return {"state": "ready", "selected_resource_key": self._selected.get(owner, self._selected.get("")),
+                state = "stopping" if session and session.stop_requested else "ready"
+                if session and session.uncertain:
+                    state = "unknown"
+                return {"state": state, "selected_resource_key": self._selected.get(owner, self._selected.get("")),
                         "session": session.kind if session else None,
                         "recording_name": session.recording_name if session else None,
                         "session_resource_key": session.key if session and session.key else None,
+                        "body_control_reserved": session is not None,
+                        "stop_requested": bool(session and session.stop_requested),
                         "running_action_id": running,
                         "last_playback": self._last_playback,
                         "result_unknown": bool(session and session.uncertain)}
         if action not in ("list_recordings", "start_recording", "finish_and_save_recording", "play_recording",
-                          "stop_playback", "confirm_session_ended", "rename_recording", "delete_recording"):
+                          "confirm_session_ended", "rename_recording", "delete_recording"):
             return None
         if not self._operation.acquire(blocking=False):
             return self._reject("The previous operation is still in progress.")

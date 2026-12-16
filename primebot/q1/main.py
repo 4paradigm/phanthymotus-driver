@@ -18,6 +18,7 @@ from tts import NativeTtsCard
 from vision_capture import VisionCaptureCard
 
 def build_plugins(config, namespace, ros):
+    # The vendor DDS cards share a single connection to the Q1.
     # Recording runs in its own worker and reserves body control through the shared link.
     # The microphone publishes straight to the core domain.
     state = LocoStateCard(namespace, ros)

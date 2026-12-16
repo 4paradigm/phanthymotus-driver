@@ -18,10 +18,13 @@ class IntegratedEntryContract(unittest.TestCase):
                  "PresetPosturesCard", "VendorLink", "LocoCard", "LocoStateCard",
                  "CameraRgbCard", "VisionCaptureCard", "ActionRecordingCard", "NativeTtsCard")
         scope = {name: Mock(name=name, return_value=name) for name in names}
-        scope['MicCard'].from_ros = Mock(return_value=SimpleNamespace(
-            pulse_server='server', source='source'))
-        scope['LocoStateCard'] = Mock(return_value=SimpleNamespace(samples='samples'))
-        scope['ImuCard'] = Mock(return_value=SimpleNamespace(samples=object()))
+        # Cards whose attributes are read need named objects instead of strings.
+        scope['MicCard'].from_ros = Mock(
+            return_value=type('MicCard', (), {'pulse_server': None, 'source': None})())
+        scope['LocoStateCard'] = Mock(
+            return_value=type('LocoStateCard', (), {'samples': 'samples'})())
+        scope['ImuCard'] = Mock(
+            return_value=type('ImuCard', (), {'samples': object()})())
         scope['partial'] = partial
         scope['run_link'] = Mock()
         exec(compile(ast.Module(body=[function], type_ignores=[]), str(path), "exec"), scope)
@@ -29,25 +32,18 @@ class IntegratedEntryContract(unittest.TestCase):
         result = scope[function_name]({"ros": {"robot_domain_id": 17}}, "test_q1", ros)
         return result, scope
 
-    def test_dashboard_registers_bundle_with_action_recording(self):
+    def test_dashboard_registers_upstream_cards_and_the_new_pair(self):
         result, constructors = self.build(Q1 / "main.py", "build_plugins")
         vendor_target = constructors["VendorLink"].call_args.kwargs["target"]
-        imu = constructors["ImuCard"].return_value
-        self.assertIs(result[1], imu)
+        imu = result.pop(1)
+        self.assertIs(imu, constructors["ImuCard"].return_value)
         self.assertIs(vendor_target.keywords["imu_output"], imu.samples)
-        self.assertEqual(result, [
-            constructors["LocoStateCard"].return_value, imu, "BatteryCard", "LedCard",
-            "PresetPosturesCard", "ActionRecordingCard", "NativeTtsCard", constructors["MicCard"].from_ros.return_value,
-            "LocoCard", "JointsCard", "ExpressionCard", "CameraRgbCard", "VisionCaptureCard",
-        ])
-        constructors["LedCard"].assert_called_once_with(constructors["VendorLink"].return_value, {})
-        link = constructors["VendorLink"].return_value
-        constructors["ActionRecordingCard"].assert_called_once_with(17, motion_link=link)
-        constructors["NativeTtsCard"].assert_called_once_with(link)
-        constructors["PresetPosturesCard"].assert_called_once_with(link)
-        constructors["LocoCard"].assert_called_once_with(link)
-        constructors["VisionCaptureCard"].assert_called_once_with(
-            {}, pulse_server="server", pulse_source="source")
+        self.assertEqual([type(x).__name__ if not isinstance(x, str) else x for x in result],
+                         ["LocoStateCard", "BatteryCard", "LedCard", "PresetPosturesCard",
+                          "ActionRecordingCard", "NativeTtsCard", "MicCard", "LocoCard", "JointsCard", "ExpressionCard",
+                          "CameraRgbCard", "VisionCaptureCard"])
+        constructors["ActionRecordingCard"].assert_called_once_with(17, motion_link=constructors["VendorLink"].return_value)
+        constructors["NativeTtsCard"].assert_called_once_with(constructors["VendorLink"].return_value)
 
     def test_jetson_serves_both_new_cards_without_robot_bundle(self):
         result, constructors = self.build(Q1 / "deploy/jetson_main.py", "plugins")

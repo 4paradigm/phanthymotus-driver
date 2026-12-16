@@ -183,6 +183,13 @@ bundle before sending a start request. An accepted start also returns an
 competing posture and walking commands, including direct canvas calls. Other
 drivers and the manufacturer's app do not share this reservation.
 
+Check **info** for `body_control_reserved`, `session`, `stop_requested` and
+`result_unknown`. A timeout can end the ACP wait while body control remains
+reserved. Keep the original card instance until the session is closed. If it
+was deleted and the outcome is unknown, verify on site that the Q1 is no longer
+recording or playing back before restarting the driver to clear its local state.
+A restart cannot confirm or stop motion on the Q1.
+
 After the save request, the driver checks the device library for exactly one new
 `unnamed` recording with the previous entries intact. Only then does it report
 `save_confirmed=true` and complete the original ACP action. If a name was supplied,
@@ -221,7 +228,17 @@ default, type it in **Default recording name** in the card settings and save.
 Shared solutions include this name. The recording itself must exist on the
 target Q1. An explicit name takes precedence. The driver checks the Q1 library
 before playback.
-Use **stop_playback** to request a stop.
+
+On the original card, **stop_playback** and **stop** both request a playback
+stop. Core also routes `on_interrupt_motion` and `on_interrupt_all` to
+**stop_playback**. An interrupt without an instance ID targets only this
+driver's current playback. It cannot select another recording or clear the
+reservation. During recording, **stop** and interrupts leave the recording
+open for **finish_and_save_recording**.
+
+When the Q1 accepts a project **stop**, the card reports `stopping` while Core
+polls **info**. A rejected or unknown result does not confirm a stop. If the
+project stop times out, check **info** before attempting another operation.
 
 The initial reply acknowledges the request. The driver polls the Q1's `GetTaskInfo`
 service for teaching playback (task type 4). It checks the resource key and the
@@ -303,6 +320,10 @@ Build argument `Q1_SDK_URL` points to a mirror of the same ZIP. The image also c
 the [firmware motion-state message definitions](motion_msgs/README.md) used by the action
 worker and the app message and service definitions in [recording_interfaces/](recording_interfaces/).
 These definitions ship in the repository and require no host directory mount.
+
+The pinned v1.1.8.0 ZIP has 36 messages and 20 services under `aimdk_msgs`.
+None shares a filename with the two messages and six services in
+`recording_interfaces/`. Check for name collisions again when changing the SDK.
 
 The recording definitions mirror the Q1 firmware's app-facing `interface` package,
 including the `TokenCommon` fields. The original firmware and mobile app versions
