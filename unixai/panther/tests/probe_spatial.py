@@ -8,6 +8,20 @@ import time
 from pathlib import Path
 
 
+def wait_for_map_action(plugin, accepted, timeout=120.0):
+    if accepted.get('state') != 'executing':
+        return accepted
+    action_id = accepted.get('action_id')
+    plugin.response_sent(action_id)
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        last = plugin.last_map_operation
+        if last is not None and last.get('action_id') == action_id:
+            return {'status': last['status'], **last['result']}
+        time.sleep(0.1)
+    raise TimeoutError(f'map operation timed out: {action_id}')
+
+
 def main():
     import rclpy
     from rclpy.executors import MultiThreadedExecutor
@@ -31,7 +45,8 @@ def main():
             if maps.get('vendor_maps') and '--allow-reset-with-saved-maps' not in sys.argv:
                 raise RuntimeError('Refusing to reset: saved maps exist; explicitly pass --allow-reset-with-saved-maps after checking the active session')
             name = 'validation_' + time.strftime('%Y%m%d_%H%M%S')
-            report['start_mapping'] = plugin.dispatch('start_mapping', {'map_name': name})
+            report['start_mapping'] = wait_for_map_action(
+                plugin, plugin.dispatch('start_mapping', {'map_name': name}))
             for _ in range(15):
                 time.sleep(1)
                 if plugin.info()['pose'] is not None and plugin.grid is not None:
@@ -41,9 +56,11 @@ def main():
                 report['grid'] = {'width': plugin.grid.info.width, 'height': plugin.grid.info.height,
                                   'resolution': plugin.grid.info.resolution}
             report['tag'] = plugin.dispatch('tag_place', {'name': 'stationary_start', 'description': 'Stationary interface verification; no driving performed'})
-            report['save'] = plugin.dispatch('stop_mapping', {})
+            report['save'] = wait_for_map_action(
+                plugin, plugin.dispatch('stop_mapping', {}))
             if report['save'].get('state') == 'saved':
-                report['load'] = plugin.dispatch('load_map', {'map_name': name})
+                report['load'] = wait_for_map_action(
+                    plugin, plugin.dispatch('load_map', {'map_name': name}))
                 time.sleep(5)
                 report['loaded_info'] = plugin.info()
             report['final_maps'] = plugin.dispatch('list_maps', {})

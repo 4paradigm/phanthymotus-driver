@@ -143,11 +143,12 @@ Probe: `tests/probe_spatial.py`. It never sends a velocity or navigation goal.
 
 ## Navigation lifecycle, isolated ROS integration
 
-`tests/probe_navigation.py` ran against a private fake Nav2 action server on
-ROS domain 91, action `/panther_validation/navigate_to_pose`.
-All five cases passed: succeeded, aborted, rejected, cancelled, timed out.
-Each emitted exactly one completion callback with its matching action ID.
-No goal was sent to the physical robot's Nav2 server.
+`tests/probe_navigation.py` now targets private fake `ComputePathToPose` and
+`FollowPath` action servers on ROS domain 91. It covers succeeded, aborted,
+rejected, cancelled, and timed-out cases without sending a goal to the
+physical robot. The earlier `NavigateToPose` probe result is not acceptance
+evidence for this new action path; rerun the probe under ROS domain 91 before
+deployment.
 
 Actual driving, obstacle avoidance, arrival accuracy and interruption during
 physical movement remain to be verified on a complete map with an operator.
@@ -159,8 +160,8 @@ runtime packages to Panther. Each supports a runtime path exercised by the drive
 
 | Added package | Runtime use |
 |---|---|
-| `ros-humble-nav2-msgs` | Send and track `NavigateToPose` goals against the robot's Nav2 server |
-| `ros-humble-lifecycle-msgs` | Check that the Nav2 navigator is active before sending a goal |
+| `ros-humble-nav2-msgs` | Compute, validate, and follow explicit position paths through Nav2 |
+| `ros-humble-lifecycle-msgs` | Vendor Nav2 lifecycle support in the deployed host stack |
 | `ros-humble-rcl-interfaces` | Read the controller's `cmd_vel_timeout` before arming continuous base control |
 | `ros-humble-std-srvs` | Call the vendor SLAM reset and localization mode services |
 | `ros-humble-tf2-ros` | Resolve map-frame localization and camera/IMU transforms |
@@ -212,3 +213,29 @@ This follow-up adds no Docker packages, mounts or card declarations.
 - Python sources parse, YAML parses, `git diff --check` passes.
 - Production image has not been rebuilt or deployed; Dockerfile includes the
   added message services and Nav2/TF runtime dependencies for the next build.
+
+## Mapping workflow and ordered routes (2026-12-09)
+
+The Panther branch carries implementation that has been partially exercised on
+the robot for:
+
+- static-map plus AMCL localization and the host mode-manager socket
+- `p0`-tag or saved mapping-start seeds after `load_map`
+- conservative `localizing` state until a fresh TF remains within the seed
+- ordered bidirectional routes with corner and pass-through semantics
+- bounded straight-line obstacle probing and automatic resume after a clear hold
+- static-mode `delete_map` without requiring the vendor SLAM service
+
+Local verification:
+
+- `181` Panther driver tests passed
+- `51` repository-level Panther driver tests passed
+- Python compilation, YAML parsing, shell syntax and `git diff --check` passed
+- `scripts/check_service_yml.py unixai/panther` passed
+
+The host EKF/AMCL/systemd assets were syntax- and statically checked, but the
+installer itself was not run as a clean installation on a live host during this
+branch validation. The PR image still needs one final-image acceptance run that
+covers the documented workflow end to end: `unload_map -> start_mapping ->
+stop_mapping -> load_map`, route execution in both directions, obstacle
+stop/recovery, and deletion of a non-active map.

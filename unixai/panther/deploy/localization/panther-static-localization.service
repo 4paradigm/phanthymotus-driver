@@ -1,0 +1,20 @@
+[Unit]
+Description=Panther static map and AMCL localization
+Requires=controller.service panther-ekf.service
+After=network.target controller.service panther-ekf.service
+Before=slam.service
+
+[Service]
+Type=simple
+User=unix_ai
+Group=unix_ai
+SuccessExitStatus=143
+EnvironmentFile=/home/unix_ai/config/ros_domain_id.env
+ExecStart=/home/unix_ai/config/start_static_localization.sh
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=15
+KillMode=control-group
+
+[Install]
+WantedBy=multi-user.target
