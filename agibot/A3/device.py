@@ -465,7 +465,9 @@ class RpcClient:
         self.timeout = timeout
         self._transport = transport  # callable(url, payload, timeout) -> response dict
 
-    def call(self, service: str, method: str, payload: dict | None = None) -> dict:
+    def call(self, service: str, method: str, payload: dict | None = None, *,
+             check_http: bool = False) -> dict:
+        """Allow audio calls to distinguish HTTP failures from vendor rejections."""
         url = f"http://{self.host}/rpc/aimdk.protocol.{service}/{method}"
         body = payload if payload is not None else {"header": create_header()}
         if self._transport is not None:
@@ -475,19 +477,27 @@ class RpcClient:
             try:
                 reply = requests.post(url, json=body, timeout=self.timeout)
             except requests.RequestException as exc:
+                if not check_http:
+                    raise
                 raise RpcError(f"{url}: {exc}") from exc
-            context = f"{url}: HTTP {reply.status_code}"
-            if not 200 <= reply.status_code < 300:
-                raise RpcError(f"{context}, response={reply.text[:160]!r}")
-            if not reply.content.strip():
-                raise EmptyRpcResponse(f"{context}, empty response")
-            try:
+            if check_http:
+                context = f"{url}: HTTP {reply.status_code}"
+                if not 200 <= reply.status_code < 300:
+                    raise RpcError(f"{context}, response={reply.text[:160]!r}")
+                if not reply.content.strip():
+                    raise EmptyRpcResponse(f"{context}, empty response")
+                try:
+                    response = reply.json()
+                except ValueError as exc:
+                    raise RpcError(f"{context}, expected JSON, response={reply.text[:160]!r}") from exc
+            else:
                 response = reply.json()
-            except ValueError as exc:
-                raise RpcError(f"{context}, expected JSON, response={reply.text[:160]!r}") from exc
-        if not isinstance(response, dict) or (
-                response.get("header") is not None and not isinstance(response["header"], dict)):
-            raise RpcError(f"{url}: expected a JSON object with a valid RPC header if present")
+        if not isinstance(response, dict):
+            if check_http:
+                raise RpcError(f"{url}: expected a JSON object")
+            raise ValueError(f"{service}/{method}: non-dict response {response!r}")
+        if check_http and response.get("header") is not None and not isinstance(response["header"], dict):
+            raise RpcError(f"{url}: expected a valid RPC header")
         # Vendor protocol signals failures via header.code — an HTTP 200 with a
         # nonzero code means the robot REJECTED the command. Raising here keeps
         # callers from treating the rejection as success (e.g. motion_play must
@@ -2346,12 +2356,14 @@ class A3Rpc:
         raise ValueError("HDU 未返回拾音源")
 
     def get_audio_volume(self) -> dict:
-        return self._unit(self.hdu_port, 56666).call("HalAudioService", "GetAudioVolume", {})
+        return self._unit(self.hdu_port, 56666).call(
+            "HalAudioService", "GetAudioVolume", {}, check_http=True)
 
     def set_audio_volume(self, volume: int, is_mute: bool = False) -> dict:
         payload = {"audio_volume": volume, "is_mute": is_mute, "type": BUILT_IN_SPEAKER}
         try:
-            response = self._unit(self.hdu_port, 56666).call("HalAudioService", "SetAudioVolume", payload)
+            response = self._unit(self.hdu_port, 56666).call(
+                "HalAudioService", "SetAudioVolume", payload, check_http=True)
         except EmptyRpcResponse as exc:
             reason = str(exc)
         else:
@@ -2381,7 +2393,8 @@ class A3Rpc:
     def list_resources(self, resource_type: str) -> list:
         response = self._unit(self.hdu_port, 51049).call(
             "ResourceService", "GetResourceList",
-            {"header": create_header(), "resource_type": RESOURCE_TYPE_NAMES[resource_type]})
+            {"header": create_header(), "resource_type": RESOURCE_TYPE_NAMES[resource_type]},
+            check_http=resource_type == "audio")
         listing = response if "resources" in response else response.get("data")
         if listing is None:
             return []
@@ -3526,11 +3539,11 @@ class McModePlugin:
         kind = "GetUp" if action == "stand" else "LieDown"
         try:
             self.nodes.rpc.postural_transition(kind)
+        except RpcError as exc:
+            return _rejected("SKILLPILOT_REJECTED", str(exc),
+                             "skillpilot 拒绝了姿态切换（如正在行走、被其他功能占用）；稍后重试，"
+                             "或用遥控器/App 确认同样的操作是否可行", current=info["action"])
         except Exception as exc:
-            if isinstance(exc, RpcError) and exc.code is not None:
-                return _rejected("SKILLPILOT_REJECTED", str(exc),
-                                 "skillpilot 拒绝了姿态切换（如正在行走、被其他功能占用）；稍后重试，"
-                                 "或用遥控器/App 确认同样的操作是否可行", current=info["action"])
             return _rejected("SKILLPILOT_ERROR", f"调用 skillpilot PosturalTransition 失败: {exc}",
                              "检查 MDU skillpilot（:52893）是否在运行", current=info["action"])
         return None

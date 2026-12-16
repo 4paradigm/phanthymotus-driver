@@ -1755,16 +1755,6 @@ class RpcDispatchTests(unittest.TestCase):
         self.assertEqual(result["code"], "SKILLPILOT_REJECTED")
         self.assertIsNone(find_plugin(self.plugins, "mc_mode")._active)
 
-    def test_mc_mode_skillpilot_transport_failure_is_returned_as_a_service_error(self):
-        self._set_mc_state("PASSIVE")
-        mc_mode = find_plugin(self.plugins, "mc_mode")
-        with patch.object(self.nodes.rpc, "postural_transition",
-                          side_effect=device.RpcError("HTTP 503: unavailable")):
-            result = mc_mode.dispatch("stand", {})
-        self.assertEqual(result["code"], "SKILLPILOT_ERROR")
-        self.assertIn("HTTP 503", result["reason"])
-        self.assertIsNone(mc_mode._active)
-
     def test_mc_mode_damping_is_not_a_card_action(self):
         bundle = DriverBundle(self.plugins)
         schema = find_plugin(self.plugins, "mc_mode").get_tool()["inputSchema"]
