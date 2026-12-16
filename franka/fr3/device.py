@@ -542,7 +542,8 @@ class JointControlPlugin(FrankaPlugin):
                     with plugin._manager._lock:
                         sessions = [entry[0] for entry in plugin._manager._sessions.values()]
                     for session in sessions:
-                        if session.motion().get("status") in ("submitted", "accepted", "queued", "running", "stopping"):
+                        if (session.motion().get("status") in ("submitted", "accepted", "queued", "running", "stopping")
+                                or getattr(session, "is_reserved", lambda: False)()):
                             raise RuntimeError("An arm or gripper action is active; arm IP update rejected")
                         if session.snapshot().get("is_grasped"):
                             raise RuntimeError("The gripper is holding an object; arm IP update rejected")
@@ -976,6 +977,7 @@ def build_plugins(config, namespace, ros2, access_configured=None):
     from franka.fr3.arm_ip_sync import ControllerConfiguration
     from franka.fr3.camera import ExtCameraPlugin
     from franka.fr3.gripper import GripperPlugin
+    from franka.fr3.force_interact import ForceInteractPlugin
     from franka.fr3.pnp_remote_teleop import PnpRemoteTeleopPlugin
     if access_configured is None:
         from franka.fr3.arm_ip_sync import access_configured
@@ -996,7 +998,8 @@ def build_plugins(config, namespace, ros2, access_configured=None):
         gripper = GripperPlugin(standalone, namespace, ros2, discovery=sensor._discovery)
         return [sensor, controller, gripper,
                 ExtCameraPlugin(config.get("ext_camera", {}), namespace, ros2),
-                PnpRemoteTeleopPlugin()]
+                PnpRemoteTeleopPlugin(),
+                ForceInteractPlugin(standalone, sensor._manager, gripper._manager)]
     from franka.fr3.pick_place import PickPlacePlugin
     controller_configuration = ControllerConfiguration(config.get("motion_arm_ips", {}))
     controller_configuration.start()
@@ -1011,6 +1014,7 @@ def build_plugins(config, namespace, ros2, access_configured=None):
     pick = PickPlacePlugin(config, sensor._manager, camera, ros2, gripper_manager=gripper._manager,
                            controller_configuration=controller_configuration, acquire_gripper=gripper.acquire_for_vision)
 
-    return [controller_configuration, sensor, controller, gripper, camera, pick,
+    force = ForceInteractPlugin(config, sensor._manager, gripper._manager, controller_configuration)
+    return [controller_configuration, sensor, controller, gripper, camera, pick, force,
             PnpRemoteTeleopPlugin(controller_configuration=controller_configuration,
                                  joint_streams=sensor.joint_streams)]

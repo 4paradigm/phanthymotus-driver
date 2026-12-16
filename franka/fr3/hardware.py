@@ -40,6 +40,32 @@ def canonical_ip(value):
     return str(getattr(address, "ipv4_mapped", None) or address)
 
 
+def _vector(values, size, name):
+    if (not isinstance(values, list) or len(values) != size
+            or any(type(x) not in (int, float) or not math.isfinite(x) for x in values)):
+        raise ValueError(f"Invalid {name}")
+    return list(values)
+
+
+def _force_feedback(value):
+    if not isinstance(value, dict) or value.get("phase") not in (
+            "baseline", "waiting", "triggered", "approach", "regulate", "work", "unload", "retreat"):
+        raise ValueError("Invalid force phase")
+    result = {"phase": value["phase"]}
+    if value["phase"] == "triggered":
+        if type(value.get("trigger_ns")) is not int:
+            raise ValueError("Missing handover trigger timestamp")
+        result["trigger_ns"] = value["trigger_ns"]
+    for key in ("normal_n", "peak_n", "depth_mm", "stroke_mm", "elapsed_s"):
+        result[key] = _vector([value.get(key)], 1, key)[0]
+    if "work_s" in value:
+        for key in ("work_s", "work_mae_n"):
+            result[key] = _vector([value.get(key)], 1, key)[0]
+    for key in ("baseline_n", "axis_base"):
+        result[key] = _vector(value.get(key), 3, key)
+    return result
+
+
 class RobotSession:
     """Supervise a single SDK owner and arbitrate one finite motion at a time."""
 
@@ -70,6 +96,7 @@ class RobotSession:
         self._had_motion = False
         self._connection_broken = False
         self._owners = set()
+        self._motion_owner = None
         self._motions = {}
         self._active = None
         self._latest_motion = None
@@ -145,10 +172,25 @@ class RobotSession:
                 raise RuntimeError("Franka session is stopping")
             self._owners.add(owner)
 
+    def reserve_motion(self, owner):
+        """Keep existing telemetry readers while serializing a multi-step action."""
+        with self._lock:
+            if owner not in self._owners or self._closing or self._stop.is_set():
+                raise RuntimeError("Session unavailable for reservation")
+            if self._motion_owner is not None or self._active is not None:
+                raise RuntimeError("Robot already has an active motion or reservation")
+            self._motion_owner = owner
+
+    def is_reserved(self):
+        with self._lock:
+            return self._motion_owner is not None
+
     def release_owner(self, owner):
         """Release a card, stopping only motion that card owns, even with readers left."""
         with self._changed:
             self._owners.discard(owner)
+            if self._motion_owner == owner:
+                self._motion_owner = None
             command_id = self._active
             if command_id is None or self._motions[command_id]["owner"] != owner:
                 return
@@ -210,6 +252,20 @@ class RobotSession:
                     (end, *(q for point in controls for q in point))))
         return self._submit_motion(owner, segments[-1][1][-1], "TIMED", fields, timeout_s)
 
+    def force_interact(self, owner, fields):
+        is_handover = fields[0] in (2, 3)
+
+        def validate(sample):
+            if self._motion_owner != owner:
+                raise RuntimeError("Force interaction needs a motion reservation")
+            if (not sample.get("force_capable") or not sample.get("sched_fifo")
+                    or (not is_handover and not sample.get("rt_kernel"))):
+                raise RuntimeError("FORCE needs a compatible backend, FIFO and PREEMPT_RT for contact actions")
+            if sample.get("robot_mode") != 1 or "O_F_ext_hat_K" not in sample:
+                raise RuntimeError("FORCE requires idle robot with external wrench")
+        return self._submit_motion(owner, {"mode": fields[0]}, "FORCE", fields, fields[-1],
+                                   validate=validate)
+
     def _submit_motion(self, owner, target, verb, fields, timeout_s, *, validate=None, stop=False):
         """Atomically validate ownership/state and submit one non-replayed command."""
         with self._changed:
@@ -217,6 +273,8 @@ class RobotSession:
                 raise RuntimeError("Control card does not own this session")
             if self._closing or self._stop.is_set():
                 raise RuntimeError("Franka session is stopping")
+            if self._motion_owner is not None and self._motion_owner != owner and not stop:
+                raise RuntimeError("Robot reserved for force interaction")
             if stop and self._active is not None:
                 command_id = self._active
                 self._motions[command_id]["_stop_ack_required"] = True
@@ -389,6 +447,13 @@ class RobotSession:
         if isinstance(mode, bool) or not isinstance(mode, int) or not 0 <= mode <= 6:
             raise ValueError("Reader robot_mode must be a libfranka RobotMode value")
         sample.update(robot_mode=mode, timestamp_ms=int(time.time() * 1000))
+        for name, size in (("O_F_ext_hat_K", 6), ("tau_ext_hat_filtered", 7)):
+            if name in record:
+                sample[name] = _vector(record[name], size, name)
+        if "force" in record:
+            sample["force"] = _force_feedback(record["force"])
+        if "force_interact" in (record.get("capabilities") or []):
+            sample["force_capable"] = True
         for name in ("O_T_EE", "F_T_EE"):
             if name in record:
                 pose = record[name]
@@ -431,6 +496,8 @@ class RobotSession:
             if command_id != self._active:
                 return  # Delayed/duplicate events can never complete a new move.
             record = self._motions[command_id]
+            if "force" in event:
+                record["force"] = _force_feedback(event["force"])
             if maximum is not None:
                 record["max_error"] = maximum
             if kind == "stop":

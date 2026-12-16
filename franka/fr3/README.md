@@ -178,6 +178,95 @@ feedback before submitting motion. Offline or unsafe states still reject motion.
 The width limit is the smaller of 80 mm and the measured maximum opening.
 Speed must be supplied for each opening/grasp action (range 0.1–100 mm/s). Grasp requires force (30–70 N). The `info` action reports the current and maximum opening.
 
+## Force interaction (experimental, disabled by default)
+
+`force_interact` is a single-instance actuator. It acts at an already aligned,
+stationary pose. It neither plans a collision-free path nor identifies a person,
+a secure grip, a button click or a clear jaw gap. Keep `force_interact.enabled`
+off until the station, tool, payload, gravity, stiffness frame, work envelope
+and independent stop have been checked. Auto-close additionally requires
+`force_interact.allow_receive` and a fixture that physically excludes fingers.
+Both switches are deployment settings in `config.yaml` (overridable via
+`FRANKA_FORCE_INTERACT_ENABLED` and `FRANKA_FORCE_INTERACT_ALLOW_RECEIVE`
+environment variables, accepting `true`/`false` or `1`/`0`). They cannot be enabled
+by a tool call. Do not test auto-close with a hand in reach of the jaws.
+
+Use `arm` with the controller configuration or `robot_ip` without it. Specify
+`frame` (base or tool, frozen at admission to native control), `axis`
+(+x, -x, +y, -y, +z, -z) and `timeout_s` (1–60 for the native force phase).
+For contact the axis points into the surface. For transfer it is the direction
+in which the person applies force to the arm. Allow time for connection,
+settling and the separate Hand command (10 s timeout). ACP timeout is 110 s.
+
+| Action | Additional inputs | Completion condition |
+| --- | --- | --- |
+| `press` | `force_n` 3–15, `travel_mm` 1–30, `speed_mm_s` 1–10, `hold_s` 0.1–15 | Continuous in-band hold, unload and return to the initial normal plane. |
+| `wipe` | Same force, travel and speed, perpendicular `wipe_axis`, `stroke_mm` 1–50 in place of hold time | One measured straight stroke, unload and retreat at the stroke endpoint. |
+| `handover_give` | None | A homed Hand holding an object opens by up to 12 mm at 10 mm/s. |
+| `handover_receive` | `width_mm` 5–75, expected object width | A homed empty Hand grasps at 30 N, 10 mm/s with ±3 mm tolerance. |
+
+Example action arguments for a fixture whose normal and clearance are already
+verified in the selected frame. The installed arm base need not be upright.
+
+```json
+{"action":"press","arm":"right","frame":"base","axis":"-z","force_n":10,"travel_mm":15,"speed_mm_s":4,"hold_s":1,"timeout_s":20}
+```
+
+Contact actions (`press` and `wipe`) require PREEMPT_RT and FIFO even when
+ordinary joint moves permit a standard kernel. Read-only `handover_give` and
+`handover_receive` detection runs in the idle read loop and accepts a standard
+kernel as long as FIFO and `control_ready` are available. It reserves motion on
+the arm and, for transfer, the Hand (while never blocking an emergency `stop`).
+Readers keep their existing connections. Avoid gripper changes during surface
+contact. No recovery or automatic retry of physical actions is performed.
+
+- The native controller uses the base-frame `O_F_ext_hat_K` at K. The
+  [SDK definition](https://github.com/frankarobotics/libfranka/blob/0.18.1/include/franka/robot_state.h#L276-L284)
+  takes robot-on-environment force as positive. External wrench estimates
+  can vanish near a singularity. A Jacobian conditioning check rejects
+  ill-conditioned poses. The 200 ms baseline requires a stationary contact
+  point and residual force below 2 N for `press`/`wipe`, or up to 12 N steady
+  payload bias for `handover_give`/`handover_receive` (always within 1 N jitter).
+- Press and wipe use a nominal 1 kHz torque callback with a moving spring,
+  bounded position integrals to overcome static/Coulomb friction, force ramp,
+  bounded PI correction, tangential and orientation impedance, damped nullspace
+  posture holding, damping, Coriolis compensation and SDK rate limiting. Tracking
+  tolerance is the larger of 1 N and 15%. For `wipe`, lateral friction allowance
+  scales with target normal force (`max(8 N, 0.8 * target + 2 N)`) while total
+  vector force stays hard-limited at 25 N. Requested speed bounds reference motion.
+  Measured Cartesian speed above 30 mm/s, raw or corrected force magnitude
+  at least 25 N, excessive moment, loss of contact, joint/travel violations
+  or timeout terminate the action with bounded damped torques. Automatic retreat
+  is for normal completion.
+- Transfers use the idle FCI read loop (tolerating jitter up to 50 ms without
+  aborting; gaps over 10 ms reset the 120 ms stability window). A directional
+  change of at least 3 N, total change at most 8 N, transverse change at most 2 N
+  and axial variation within 1 N must persist for 120 ms. A new idle sample must
+  confirm the pull within 200 ms before the Hand moves. During the separate Hand
+  command the driver monitors arm telemetry at its published rate (about 30 Hz).
+  The trigger thresholds do not limit gripping force. Hand feedback confirms
+  jaw state only. Provide support to catch anything released or dropped.
+- `info` reports the current phase, external wrench and progress, then the
+  last ACP result. `force.normal_n` is baseline-corrected, `peak_n` includes
+  the raw magnitude, and `work_mae_n` measures mean absolute tracking error
+  during work only. `stopmotion` and interrupt hooks target the active
+  command without commanding an extra release. A stopping receipt is pending
+  until termination. Software STOP and estimate thresholds provide no
+  safety-rated stop or guaranteed peak force. Keep independent safeguards.
+
+Hardware-free tests from the repository root:
+
+```bash
+python3 -m pytest -q tests/test_franka_force_interact.py
+c++ -std=c++17 -Wall -Wextra -Wpedantic franka/fr3/native/test_force_control.cpp -o fr3-force-test
+./fr3-force-test
+```
+
+The point-mass test exercises state transitions and contact tracking against a
+linear spring. A real fixture requires independent force measurements, timing
+and stopping evidence under the actual payload. Check the single stroke and
+release with supported test objects before considering supervised handover.
+
 ## Action feedback
 
 Motion calls return `state=running` and a unique `action_id`. On termination,

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "force_parameters.h"
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -34,6 +36,7 @@ struct Command {
   Joints target{};
   std::vector<Joints> path;
   std::vector<TimedSegment> timed;
+  ForceParameters force;
 };
 
 inline bool valid_id(const std::string& id) {
@@ -107,6 +110,9 @@ inline Command parse_command(const std::string& line) {
     if (!std::isfinite(command.timeout) || command.timeout < 1 || command.timeout > 600)
       throw std::invalid_argument("Timeout must be 1 to 600 seconds");
     validate_joints(command.target);
+  } else if (command.action == "FORCE") {
+    command.force.parse(input);
+    command.timeout = command.force.timeout;
   } else if (command.action != "STOP" && command.action != "QUIT") {
     throw std::invalid_argument("Unknown command");
   }
