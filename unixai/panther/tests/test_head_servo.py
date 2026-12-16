@@ -1,0 +1,409 @@
+"""Offline unit tests for Panther's head_servo continuous head velocity card."""
+
+from __future__ import annotations
+
+import json
+import math
+import queue
+import re
+import sys
+import threading
+import time
+import unittest
+from pathlib import Path
+from types import ModuleType, SimpleNamespace as NS
+from unittest.mock import Mock, patch
+
+import yaml
+
+DRIVER = Path(__file__).resolve().parents[1]
+ROOT = DRIVER.parents[1]
+for path in (str(ROOT), str(DRIVER)):
+    if path not in sys.path:
+        sys.path.insert(0, path)
+
+import device as device_module
+import plugins
+from common.vendor_runtime import DriverBundle
+from head_servo import HeadServoPlugin, INPUT_TOPIC, ZERO, descriptor
+
+
+def _real_config() -> dict:
+    return yaml.safe_load((DRIVER / "config.yaml").read_text(encoding="utf-8"))
+
+
+class FakeHeadDevice:
+    head_check_available = device_module.PantherDevice.head_check_available
+    head = device_module.PantherDevice.head
+
+    def __init__(self):
+        self._head_gate = threading.RLock()
+        self._head_lock = threading.RLock()
+        self._head_active = None
+        self._head_servo = None
+        self._closed = False
+        self._cfg = {
+            "plugins": {
+                "head": {
+                    "yaw_min_deg": -90.0,
+                    "yaw_max_deg": 90.0,
+                    "pitch_min_deg": -86.0,
+                    "pitch_max_deg": 20.0,
+                    "high_speed_deg_s": 20.0,
+                    "low_speed_deg_s": 10.0,
+                    "publish_rate_hz": 20.0,
+                    "home_pose_deg": {"yaw_deg": 0.0, "pitch_deg": 0.0},
+                },
+                "head_servo": {
+                    "enabled": True,
+                    "dry_run": False,
+                    "expected_hz": 10.0,
+                    "max_wy_rad_s": 0.34,
+                    "max_wz_rad_s": 0.34,
+                    "angular_acceleration_rad_s2": 1.0,
+                    "max_lead_deg": 5.0,
+                },
+            }
+        }
+        self.measured = (0.0, 0.0)
+        self.limits = (
+            (math.radians(-90.0), math.radians(90.0)),
+            (math.radians(-86.0), math.radians(20.0)),
+        )
+        self.matched = True
+        self.fail_state = False
+        self.published = []  # list of (yaw_rad, pitch_rad, moving)
+        self.head_servo_prepare = Mock()
+        self._ensure_motion_ready = Mock()
+        self._head_impl = Mock(return_value={"state": "queued"})
+
+    def head_servo_state(self, *, dry_run: bool = False):
+        if self.fail_state and not dry_run:
+            raise RuntimeError("fresh /joint_states with head joints is required for head_servo")
+        return self.measured, self.limits
+
+    def head_servo_publish(self, yaw_rad: float, pitch_rad: float, *, moving: bool = True) -> bool:
+        if moving and not self.matched:
+            raise RuntimeError("head command subscriber disappeared")
+        self.published.append((float(yaw_rad), float(pitch_rad), bool(moving)))
+        return self.matched
+
+
+class Clock:
+    def __init__(self):
+        self.now = 10.0
+
+    def mono(self):
+        return self.now
+
+    def wall(self):
+        return self.now + 1000.0
+
+    def advance(self, seconds: float):
+        self.now += seconds
+
+
+def make_cmd(clock: Clock, seq: int = 1, values=None, ttl_ms: int = 300, **overrides) -> dict:
+    wall = int(clock.wall() * 1000)
+    return dict(
+        schema="motus.control/1",
+        mode="twist",
+        dof=6,
+        source="actucore_navi",
+        seq=seq,
+        values=values if values is not None else [0.0, 0.0, 0.0, 0.0, 0.2, 0.3],
+        stamp_ms=wall,
+        obs_stamp_ms=wall,
+        ttl_ms=ttl_ms,
+        **overrides,
+    )
+
+
+class HeadServoSchemaTest(unittest.TestCase):
+    def test_config_defaults_to_dry_run_and_manifest_declares_head_servo(self):
+        cfg = _real_config()
+        self.assertTrue(cfg["plugins"]["head_servo"]["enabled"])
+        self.assertIs(cfg["plugins"]["head_servo"]["dry_run"], True)
+        driver_yaml = yaml.safe_load((DRIVER / "driver.yaml").read_text(encoding="utf-8"))
+        self.assertIn({"name": "head_servo", "type": "actuator"}, driver_yaml["cards"])
+        dockerfile = (DRIVER / "Dockerfile").read_text(encoding="utf-8")
+        self.assertIn("head_servo.py", dockerfile)
+
+        device = FakeHeadDevice()
+        minimal_cfg = {
+            "plugins": {
+                "head": cfg["plugins"]["head"],
+                "head_servo": cfg["plugins"]["head_servo"],
+            }
+        }
+        built = plugins.build_plugins(minimal_cfg, "test", device)
+        bundle = DriverBundle(built)
+        tools = {tool["name"]: tool for tool in bundle.get_all_tools()}
+        self.assertIn("head_servo", tools)
+        tool = tools["head_servo"]
+
+        encoded = json.dumps(tool, allow_nan=False)
+        self.assertIsNone(re.search(r"[\u4e00-\u9fff]", encoded))
+        self.assertNotIn("confirm_motion", encoded)
+        self.assertEqual(tool["type"], "actuator")
+        self.assertFalse(tool["multiInstance"])
+        self.assertEqual(
+            tool["topic_in"],
+            [{"format": "control/velocity", "default_topic": INPUT_TOPIC}],
+        )
+        self.assertEqual(tool["inputSchema"]["x-resource"], "head")
+        self.assertEqual(
+            tool["inputSchema"]["x-hooks"],
+            {
+                "on_interrupt_motion": {"action": "pause"},
+                "on_interrupt_all": {"action": "pause"},
+            },
+        )
+        iface = tool["control_interface"]
+        self.assertEqual(iface["control_interface"], "motus.control/1")
+        self.assertEqual(iface["mode"], "twist")
+        self.assertEqual(iface["limits"]["lower"][:4], [0.0, 0.0, 0.0, 0.0])
+        self.assertEqual(iface["limits"]["upper"][:4], [0.0, 0.0, 0.0, 0.0])
+        self.assertGreater(iface["limits"]["upper"][4], 0.0)
+        self.assertGreater(iface["limits"]["upper"][5], 0.0)
+
+    def test_descriptor_rejects_speeds_above_head_limit_and_invalid_lead(self):
+        head_cfg = _real_config()["plugins"]["head"]
+        with self.assertRaisesRegex(ValueError, "exceeds Panther head limits"):
+            descriptor({"max_wz_rad_s": 1.0}, head_cfg)
+        with self.assertRaisesRegex(ValueError, "exceeds Panther head limits"):
+            descriptor({"expected_hz": 30.0}, head_cfg)
+        device = FakeHeadDevice()
+        with self.assertRaisesRegex(ValueError, "max_lead_deg"):
+            HeadServoPlugin(device, {"max_lead_deg": 25.0})
+
+
+class HeadServoStreamTest(unittest.TestCase):
+    def setUp(self):
+        self.clock = Clock()
+        self.patch_mono = patch("head_servo.time.monotonic", self.clock.mono)
+        self.patch_wall = patch("head_servo.time.time", self.clock.wall)
+        self.patch_mono.start()
+        self.patch_wall.start()
+        self.addCleanup(self.patch_mono.stop)
+        self.addCleanup(self.patch_wall.stop)
+        self.device = FakeHeadDevice()
+        self.servo = HeadServoPlugin(
+            self.device, self.device._cfg["plugins"]["head_servo"]
+        )
+        self.device._head_servo = self.servo
+        self.servo._running = True
+        self.servo._arm()
+        self.servo._inbox = queue.Queue()
+
+    def send(self, message):
+        self.servo._inbox.put((message, self.clock.mono()))
+        self.servo._step()
+
+    def test_integrates_wy_wz_with_lead_and_joint_limit_clamping(self):
+        # Ramp limited: max_delta_per_step = 1.0 / 10.0 = 0.1 rad/s per step.
+        self.send(make_cmd(self.clock, seq=1, values=[0, 0, 0, 0, 0.3, 0.3]))
+        self.assertEqual(len(self.device.published), 1)
+        yaw1, pitch1, moving1 = self.device.published[-1]
+        self.assertTrue(moving1)
+        # First step applies ramp-limited wy=0.1, wz=0.1 over dt=0.1s -> 0.01 rad each.
+        self.assertAlmostEqual(yaw1, 0.01, places=5)
+        self.assertAlmostEqual(pitch1, 0.01, places=5)
+
+        # Repeatedly drive yaw while measured feedback stays at 0 -> lead clamp caps at 5 deg.
+        max_lead = math.radians(5.0)
+        for seq in range(2, 25):
+            self.clock.advance(0.06)
+            self.send(make_cmd(self.clock, seq=seq, values=[0, 0, 0, 0, 0.0, 0.34]))
+        last_yaw, _, _ = self.device.published[-1]
+        self.assertLessEqual(last_yaw, max_lead + 1e-6)
+        self.assertGreater(last_yaw, max_lead - 0.01)
+
+        # Near upper pitch limit (20 deg), target must not exceed configured/live limit.
+        self.device.measured = (0.0, math.radians(19.0))
+        self.servo._target = None
+        self.clock.advance(0.06)
+        self.send(make_cmd(self.clock, seq=30, values=[0, 0, 0, 0, 0.34, 0.0]))
+        for seq in range(31, 40):
+            self.clock.advance(0.06)
+            self.send(make_cmd(self.clock, seq=seq, values=[0, 0, 0, 0, 0.34, 0.0]))
+        _, last_pitch, _ = self.device.published[-1]
+        self.assertLessEqual(last_pitch, math.radians(20.0) + 1e-9)
+
+    def test_rejects_unsupported_axes_and_invalid_commands(self):
+        bad = [
+            {"values": [0.1, 0, 0, 0, 0, 0]},
+            {"values": [0, 0.1, 0, 0, 0, 0]},
+            {"values": [0, 0, 0.1, 0, 0, 0]},
+            {"values": [0, 0, 0, 0.1, 0, 0]},
+            {"values": [float("nan")] * 6},
+            {"stamp_ms": 0},
+            {"obs_stamp_ms": 0},
+            {"obs_stamp_ms": None},
+            {"stamp_ms": int(self.clock.wall() * 1000) + 120},
+            {"ttl_ms": 10000},
+            {"schema": "other"},
+        ]
+        for idx, patch_fields in enumerate(bad, start=1):
+            msg = make_cmd(self.clock, seq=idx)
+            msg.update(patch_fields)
+            self.send(msg)
+        self.assertEqual(self.servo._applied, 0)
+        self.assertTrue(all(not moving for _y, _p, moving in self.device.published))
+
+    def test_explicit_zero_emits_feedback_anchored_hold(self):
+        self.device.measured = (0.0, 0.0)
+        self.send(make_cmd(self.clock, seq=1, values=[0, 0, 0, 0, 0.2, 0.2]))
+        self.assertTrue(self.device.published[-1][2])
+
+        self.device.measured = (0.008, 0.006)
+        self.send(make_cmd(self.clock, seq=2, values=list(ZERO)))
+        yaw, pitch, moving = self.device.published[-1]
+        self.assertFalse(moving)
+        self.assertAlmostEqual(yaw, 0.008)
+        self.assertAlmostEqual(pitch, 0.006)
+
+    def test_watchdog_after_nonzero_command_publishes_feedback_anchored_hold(self):
+        self.device.measured = (0.0, 0.0)
+        self.send(make_cmd(self.clock, seq=1, values=[0, 0, 0, 0, 0.2, 0.2], ttl_ms=500))
+        self.assertTrue(self.device.published[-1][2])
+        self.assertEqual(self.servo.info()["state"], "running")
+
+        # Robot moved slightly while pursuing the prior target; stream now goes silent > 300ms.
+        self.device.measured = (0.012, 0.009)
+        self.clock.advance(0.35)
+        self.servo._step()
+
+        yaw, pitch, moving = self.device.published[-1]
+        self.assertFalse(moving)
+        self.assertAlmostEqual(yaw, 0.012)
+        self.assertAlmostEqual(pitch, 0.009)
+        self.assertEqual(self.servo.info()["state"], "ready")
+        self.assertGreaterEqual(self.servo._holds, 1)
+
+    def test_pause_and_stop_publish_hold_and_detect_unconfirmed_stop(self):
+        self.device.measured = (0.05, -0.02)
+        self.send(make_cmd(self.clock, seq=1, values=[0, 0, 0, 0, 0.1, 0.1]))
+        self.assertTrue(self.device.published[-1][2])
+
+        # Explicit pause must emit a feedback-anchored hold command.
+        self.device.measured = (0.06, -0.01)
+        self.servo._process = NS(is_alive=lambda: True)
+        # Pump _step so confirmed hold count reaches 3 during _halt wait.
+        with patch.object(self.servo._stopped, "wait", side_effect=lambda _t=None: (
+            self.clock.advance(0.06), self.servo._step(),
+            self.clock.advance(0.06), self.servo._step(),
+        )):
+            paused = self.servo.dispatch("pause", {})
+        self.assertEqual(paused["state"], "paused")
+        self.assertTrue(paused["stop_confirmed"])
+        self.assertFalse(self.device.published[-1][2])
+        self.assertAlmostEqual(self.device.published[-1][0], 0.06)
+        self.assertAlmostEqual(self.device.published[-1][1], -0.01)
+
+        # Resume, send motion, then lose subscriber -> pause must surface stop_unconfirmed.
+        resumed = self.servo.dispatch("resume", {})
+        self.assertEqual(resumed["state"], "ready")
+        self.send(make_cmd(self.clock, seq=2, values=[0, 0, 0, 0, 0.1, 0.1]))
+        self.device.matched = False
+        with patch.object(self.servo._stopped, "wait", return_value=False):
+            unconfirmed = self.servo.dispatch("pause", {})
+        self.assertEqual(unconfirmed["state"], "stop_unconfirmed")
+        self.assertFalse(unconfirmed["stop_confirmed"])
+        # Config must be refused while stop is unconfirmed.
+        err = self.servo.dispatch("config", {"dry_run": True})
+        self.assertEqual(err["state"], "error")
+
+    def test_explicit_head_command_arbitrates_and_refuses_unconfirmed_handover(self):
+        self.device.measured = (0.1, 0.0)
+        self.send(make_cmd(self.clock, seq=1, values=[0, 0, 0, 0, 0.0, 0.2]))
+        result = self.device.head({"action": "look", "yaw_deg": 0.0, "pitch_deg": 0.0})
+        self.assertEqual(result["state"], "queued")
+        self.assertFalse(self.servo._reserved)
+        self.assertTrue(self.servo._stop_confirmed)
+        self.assertFalse(self.device.published[-1][2])
+
+        # Re-arm and break subscriber -> explicit head must be refused.
+        self.servo._arm()
+        self.device.matched = False
+        with self.assertRaisesRegex(RuntimeError, "hold is unconfirmed"):
+            self.device.head({"action": "look", "yaw_deg": 0.0, "pitch_deg": 0.0})
+
+    def test_ttl_expiry_publishes_hold_and_config_toggle_after_stop(self):
+        self.device.measured = (0.02, 0.01)
+        self.send(make_cmd(self.clock, seq=1, values=[0, 0, 0, 0, 0.1, 0.1], ttl_ms=80))
+        self.clock.advance(0.1)
+        self.servo._step()
+        self.assertFalse(self.device.published[-1][2])
+        self.assertAlmostEqual(self.device.published[-1][0], 0.02)
+
+        with patch.object(self.servo._stopped, "wait", side_effect=lambda _t=None: (
+            self.clock.advance(0.06), self.servo._step(),
+            self.clock.advance(0.06), self.servo._step(),
+        )):
+            stopped = self.servo.dispatch("stop", {})
+        self.assertEqual(stopped["state"], "idle")
+        self.assertTrue(stopped["stop_confirmed"])
+
+        toggled = self.servo.dispatch("config", {"dry_run": True})
+        self.assertEqual(toggled["state"], "idle")
+        self.assertIs(toggled["dry_run"], True)
+
+
+class PantherDeviceHeadServoBridgeTest(unittest.TestCase):
+    def test_head_servo_state_intersects_limits_and_publish_checks_match(self):
+        std_msgs = ModuleType("std_msgs")
+        std_msgs_msg = ModuleType("std_msgs.msg")
+
+        class Float64MultiArray:
+            def __init__(self):
+                self.data = []
+
+        std_msgs_msg.Float64MultiArray = Float64MultiArray
+        std_msgs.msg = std_msgs_msg
+
+        dev = object.__new__(device_module.PantherDevice)
+        dev._lock = threading.RLock()
+        dev._head_lock = threading.RLock()
+        dev._head_gate = threading.RLock()
+        dev._head_active = None
+        dev._head_servo = None
+        dev._closed = False
+        dev._cfg = _real_config()
+        dev._joint_limits = {
+            "joint_head0": (math.radians(-60.0), math.radians(60.0)),
+            "joint_head1": (math.radians(-40.0), math.radians(15.0)),
+        }
+        now = time.monotonic()
+        dev._cache = {
+            "joints": (NS(name=["joint_head0", "joint_head1"], position=[0.1, -0.05]), now),
+            "controllers": ({"head_forward_position_controller": "active"}, now),
+        }
+        dev.robot_state = lambda: {"ready_for_motion": True}
+        sent = []
+        pub = NS(
+            get_subscription_count=lambda: 1,
+            publish=lambda msg: sent.append(list(msg.data)),
+        )
+        dev._head_pub = pub
+
+        measured, (yaw_lim, pitch_lim) = dev.head_servo_state(dry_run=False)
+        self.assertEqual(measured, (0.1, -0.05))
+        self.assertAlmostEqual(yaw_lim[0], math.radians(-60.0))
+        self.assertAlmostEqual(yaw_lim[1], math.radians(60.0))
+        self.assertAlmostEqual(pitch_lim[0], math.radians(-40.0))
+        self.assertAlmostEqual(pitch_lim[1], math.radians(15.0))
+
+        with patch.dict(sys.modules, {"std_msgs": std_msgs, "std_msgs.msg": std_msgs_msg}):
+            self.assertTrue(dev.head_servo_publish(0.12, -0.04, moving=True))
+            self.assertEqual(sent[-1], [0.12, -0.04])
+
+            dev._head_pub = NS(get_subscription_count=lambda: 0, publish=lambda msg: sent.append(list(msg.data)))
+            with self.assertRaisesRegex(RuntimeError, "subscriber disappeared"):
+                dev.head_servo_publish(0.15, -0.04, moving=True)
+            # Hold publish does not raise on unmatched subscriber; it returns False so stop stays unconfirmed.
+            self.assertFalse(dev.head_servo_publish(0.1, -0.05, moving=False))
+
+
+if __name__ == "__main__":
+    unittest.main()

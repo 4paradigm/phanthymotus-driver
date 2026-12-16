@@ -174,7 +174,9 @@ class PantherDevice:
         self.namespace = namespace
         self._lock = threading.RLock()
         self._base_gate = threading.RLock()
+        self._head_gate = threading.RLock()
         self._base_servo = None
+        self._head_servo = None
         self._controlled_spatial = None
         self._cache: dict[str, tuple[object, float]] = {}
         self._last_card_publish: dict[str, float] = {}
@@ -368,6 +370,8 @@ class PantherDevice:
             return
         if self._base_servo is not None:
             self._base_servo.stop()
+        if self._head_servo is not None:
+            self._head_servo.stop()
         base_cfg = self._cfg.get("plugins", {}).get("base_drive", {})
         stop_wait = (float(base_cfg.get("stop_match_timeout_s", 3.0))
                      + float(base_cfg.get("stop_publish_duration_s", 1.0)))
@@ -1657,7 +1661,108 @@ class PantherDevice:
                 "limits_m": [minimum, maximum], "limit_source": limit_source,
                 "joint_name": joint_name}
 
+    @staticmethod
+    def _head_publisher_matched(publisher) -> bool:
+        try:
+            return publisher is not None and publisher.get_subscription_count() > 0
+        except Exception:
+            return False
+
+    def head_check_available(self, owner: str) -> None:
+        """Called under _head_gate: prevent head and head_servo from fighting."""
+        if getattr(self, "_closed", False):
+            raise RuntimeError("Panther device is closing")
+        if owner != "head_servo" and self._head_servo is not None and self._head_servo._reserved:
+            raise RuntimeError("head_servo owns the head; confirm its hold stop first")
+        with self._head_lock:
+            head_active = self._head_active is not None
+        if owner != "head" and head_active:
+            raise RuntimeError("explicit head motion is still active; call stop first")
+
+    def head_servo_prepare(self, dry_run: bool = False) -> None:
+        if not dry_run:
+            self._ensure_motion_ready()
+            self._require_controller("head_forward_position_controller")
+            self.head_servo_state(dry_run=False)
+            if not self._head_publisher_matched(self._head_pub):
+                raise RuntimeError("head command publisher has no matched subscriber")
+
+    def head_servo_state(self, *, dry_run: bool = False):
+        cfg = self._cfg["plugins"].get("head", {})
+        cfg_limits = {
+            HEAD_JOINTS[0]: (
+                math.radians(float(cfg.get("yaw_min_deg", -90.0))),
+                math.radians(float(cfg.get("yaw_max_deg", 90.0))),
+            ),
+            HEAD_JOINTS[1]: (
+                math.radians(float(cfg.get("pitch_min_deg", -86.0))),
+                math.radians(float(cfg.get("pitch_max_deg", 20.0))),
+            ),
+        }
+        joint_msg, received = self._get("joints")
+        measured = None
+        if joint_msg is not None and fresh(received):
+            current = {name: value for name, value in zip(joint_msg.name, joint_msg.position)}
+            if all(name in current for name in HEAD_JOINTS):
+                measured = (
+                    finite_number(current[HEAD_JOINTS[0]], f"current.{HEAD_JOINTS[0]}"),
+                    finite_number(current[HEAD_JOINTS[1]], f"current.{HEAD_JOINTS[1]}"),
+                )
+        if measured is None:
+            if not dry_run:
+                raise RuntimeError("fresh /joint_states with head joints is required for head_servo")
+            measured = (0.0, 0.0)
+
+        live_limits = getattr(self, "_joint_limits", {}) or {}
+        effective = {}
+        for name in HEAD_JOINTS:
+            c_lo, c_hi = cfg_limits[name]
+            if name in live_limits:
+                l_lo, l_hi = live_limits[name]
+                lo, hi = max(c_lo, l_lo), min(c_hi, l_hi)
+            elif not dry_run:
+                raise RuntimeError(f"live URDF limits are required for {name}")
+            else:
+                lo, hi = c_lo, c_hi
+            if lo > hi:
+                raise RuntimeError(f"configured and live URDF limits do not overlap for {name}")
+            effective[name] = (lo, hi)
+        return measured, (effective[HEAD_JOINTS[0]], effective[HEAD_JOINTS[1]])
+
+    def head_servo_publish(self, yaw_rad: float, pitch_rad: float, *, moving: bool = True) -> bool:
+        """Publish a bounded head position target on domain 0."""
+        if moving:
+            self._ensure_motion_ready()
+            states, received = self._get("controllers")
+            if (not fresh(received, 3.0) or not states
+                    or states.get("head_forward_position_controller") != "active"):
+                raise RuntimeError("head controller state is stale or inactive")
+        matched = self._head_publisher_matched(self._head_pub)
+        if moving and (not matched or getattr(self, "_closed", False)):
+            raise RuntimeError("head command subscriber disappeared or device is closing")
+        if self._head_pub is not None:
+            from std_msgs.msg import Float64MultiArray
+            message = Float64MultiArray()
+            message.data = [float(yaw_rad), float(pitch_rad)]
+            self._head_pub.publish(message)
+        return matched
+
     def head(self, args: dict) -> dict:
+        action = args.get("action", "look")
+        if action in ("look", "home"):
+            self._ensure_motion_ready()
+        gate = getattr(self, "_head_gate", None)
+        if gate is not None:
+            with gate:
+                if action in ("look", "home", "stop", "cancel"):
+                    if getattr(self, "_head_servo", None) is not None:
+                        self._head_servo.pause_for_explicit_command()
+                    if action in ("look", "home"):
+                        self.head_check_available("head")
+                return self._head_impl(args)
+        return self._head_impl(args)
+
+    def _head_impl(self, args: dict) -> dict:
         action = args.get("action", "look")
         if action in ("start", "info"):
             with self._head_lock:

@@ -151,6 +151,16 @@ plugins:
     publish_rate_hz: 20.0
     # Runtime-verified channel order: yaw -> joint_head0, pitch -> joint_head1.
     home_pose_deg: {yaw_deg: 0.0, pitch_deg: 0.0}
+  head_servo:
+    enabled: true
+    # Keep dry_run enabled until continuous head tracking is verified on the physical robot.
+    dry_run: true
+    expected_hz: 10.0
+    # Speed caps must remain at or below head.high_speed_deg_s (20 deg/s ~= 0.349 rad/s).
+    max_wy_rad_s: 0.34
+    max_wz_rad_s: 0.34
+    angular_acceleration_rad_s2: 1.0
+    max_lead_deg: 5.0
 
   # Continuous 50 Hz arm servo remains disabled until watchdog/hold behavior
   # has been measured on Panther hardware.

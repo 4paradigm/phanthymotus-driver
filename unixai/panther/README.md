@@ -203,6 +203,29 @@ old queued commands cannot resume the stream. A Nav2 cancellation retains
 ownership until its terminal result. This arbitration covers this driver's
 cards; external vendor/remote-control publishers remain separate authorities.
 
+## Continuous head velocity control: head_servo
+
+`head_servo` accepts a `control/velocity` (`motus.control/1`, 6-DOF `twist`)
+stream over an isolated FastDDS domain-42 receiver (default input
+`/actucore/navi/head_cmd`; `start(input_topic)` selects another canvas wire).
+Only `wy` (pitch angular velocity, `+down/-up`) and `wz` (yaw angular velocity,
+`+left/-right`) are actuated; nonzero `vx`/`vy`/`vz`/`wx` are rejected. Accepted
+velocities are integrated into bounded `[joint_head0, joint_head1]` position
+targets on `/head_forward_position_controller/commands`, clamped both to
+`max_lead_deg` (default `5.0°`) around live `/joint_states` feedback and to the
+intersection of configured head bounds and live `/robot_description` URDF limits.
+
+`head_servo` ships with `dry_run: true` by default until continuous head tracking
+is verified on the physical robot; toggle `dry_run` via `config` while paused or
+stopped. On explicit zero commands, command TTL/observation expiry, 300 ms
+watchdog silence, `pause`, `stop`, receiver exit, or explicit `head` handover,
+the driver emits feedback-anchored position hold commands to the head controller
+and requires confirmed matched publication before releasing head ownership.
+`head` and `head_servo` share `_head_gate` so explicit head moves pause
+`head_servo` and refuse handover if hold confirmation fails. Offline unit tests
+cover descriptor validation, integration/lead clamping, watchdog/pause/stop hold
+publication, expiry, and arbitration; physical robot validation is pending.
+
 ## Controlled mapping and navigation
 
 `controlled_spatial` is a new independent card; existing body, camera and lidar
