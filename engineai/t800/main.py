@@ -21,16 +21,13 @@ import socket
 import threading
 import time
 import uuid
+from contextlib import nullcontext
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 import yaml
-# The spawned teleop worker selects FastDDS before importing ROS.
-if __name__ != "__mp_main__":
-    import rclpy
-    import rclpy.executors
-    from rclpy.context import Context
+
 try:
     from common import lifecycle as _lifecycle
 except ImportError:  # a checkout rather than the container image, where
@@ -101,6 +98,10 @@ def _configure_cyclonedds(config: dict) -> str:
 
 class DualDomainROS2:
     def __init__(self, robot_domain_id: int, core_domain_id: int):
+        # Import ROS only in the process that owns these contexts.
+        import rclpy.executors
+        from rclpy.context import Context
+
         self.ctx_robot = Context()
         rclpy.init(context=self.ctx_robot, domain_id=robot_domain_id)
         self.executor_robot = rclpy.executors.MultiThreadedExecutor(context=self.ctx_robot)
@@ -113,7 +114,7 @@ class DualDomainROS2:
     def start_spin(self) -> None:
         def spin(executor, context, label):
             try:
-                while rclpy.ok(context=context):
+                while context.ok():
                     executor.spin_once(timeout_sec=0.1)
             except Exception as exc:
                 print(f"[ros2] {label} executor stopped: {exc}", flush=True)
@@ -127,6 +128,8 @@ class DualDomainROS2:
             self._threads.append(thread)
 
     def shutdown(self) -> None:
+        import rclpy
+
         self.executor_robot.shutdown()
         self.executor_core.shutdown()
         if rclpy.ok(context=self.ctx_robot):
@@ -233,6 +236,8 @@ class T800DeviceBundle:
         for key, cls, args in plugin_types:
             if plugins.get(key, {}).get("enabled", False):
                 instance = cls(*args)
+                if key in ("joint_override", "joint_bridge"):
+                    motion_interrupt_group.register(key, instance.halt, instance.motion_active)
                 instances[key] = instance
                 self._plugins.append(instance)
 
@@ -309,16 +314,11 @@ class T800DeviceBundle:
         virtual_gamepad_config = plugins.get("virtual_gamepad", {})
         if virtual_gamepad_config.get("enabled", False):
             instance = VirtualGamepadPlugin(virtual_gamepad_config, namespace, ros2)
+            motion_interrupt_group.register("virtual_gamepad", instance.halt, instance.motion_active)
             instances["virtual_gamepad"] = instance
             self._plugins.append(instance)
 
         if plugins.get("teleop_control", {}).get("enabled", True):
-            for name in ("joint_override", "joint_bridge", "virtual_gamepad"):
-                stream = instances.get(name)
-                if stream is not None:
-                    motion_interrupt_group.register(
-                        name, stream.halt, lambda p=stream: p._stream.snapshot().active
-                    )
             instance = TeleopControlPlugin(config, namespace, ros2, state)
             instance.set_interrupt_group(motion_interrupt_group)
             motion_interrupt_group.register(
@@ -449,27 +449,7 @@ class T800DeviceBundle:
             "registration": registration_status,
         }
 
-    @staticmethod
-    def _starts_output(tool_name, action):
-        # Other actuator start hooks only report readiness. Speaker starts playback.
-        return action == "start" and tool_name in {"teleop_control", "speaker"}
-
     def dispatch(self, tool_name: str, arguments: dict) -> dict | None:
-        # Serialize admission through dispatch, without delaying stop or status.
-        action = arguments.get("action", tool_name)
-        gate = getattr(self, "_motion_gate", None)
-        guarded = (action not in self._SAFE_WHILE_MOTION_SETTLING or self._starts_output(tool_name, action)
-                   or (tool_name == "gesture" and action == "stop" and arguments.get("reset_after")))
-        if gate is not None and tool_name in self._MOTION_OUTPUT_TOOLS and guarded:
-            if not gate.acquire(blocking=False):
-                return {"error": "motion dispatch in progress", "tool": tool_name, "action": action}
-            try:
-                return self._dispatch_tool(tool_name, arguments)
-            finally:
-                gate.release()
-        return self._dispatch_tool(tool_name, arguments)
-
-    def _dispatch_tool(self, tool_name: str, arguments: dict) -> dict | None:
         for plugin in self._active_plugins:
             tools = plugin.get_tools() if hasattr(plugin, "get_tools") else [plugin.get_tool()]
             for definition in tools:
@@ -484,6 +464,8 @@ class T800DeviceBundle:
                 action = args.pop("action", tool_name)
                 args["_tool_name"] = tool_name
                 interrupt_group = getattr(self, "_motion_interrupt_group", None)
+                policy = None
+                exclusive = False
                 if (
                     interrupt_group is not None
                     and definition["type"] == "actuator"
@@ -505,21 +487,25 @@ class T800DeviceBundle:
                         and bool(args.get("reset_after", False))
                     ):
                         safe_action = False
-                    if not safe_action or self._starts_output(tool_name, action):
-                        blocking_outputs = interrupt_group.blocking_outputs()
-                        if tool_name == "teleop_control" and action in ("start", "config"):
-                            blocking_outputs = [n for n in blocking_outputs if n != tool_name]
-                            if action == "config" and args.get("mode") == "shadow":
-                                blocking_outputs = []
-                        if blocking_outputs:
-                            return {
-                                "error": "motion output is active or still settling",
-                                "tool": tool_name,
-                                "action": action,
-                                "blocking_outputs": blocking_outputs,
-                            }
+                    policy = getattr(plugin, "needs_exclusive_output", None)
+                    exclusive = policy(action, args) if policy else not safe_action
+                # Serialize checks and dispatch together. Stops and status bypass the queue.
+                gate = getattr(self, "_motion_gate", None) if exclusive else None
                 try:
-                    result = plugin.dispatch(action, args)
+                    with (gate or nullcontext()):
+                        # Plugins with an admission policy check their own blockers under the gate.
+                        if exclusive and not policy:
+                            # RepeatingCommand.start replaces its own stream atomically.
+                            exclude = (tool_name,) if getattr(plugin, "replaces_own_stream", False) else ()
+                            blocking_outputs = interrupt_group.blocking_outputs(exclude=exclude)
+                            if blocking_outputs:
+                                return {
+                                    "error": "motion output is active or still settling",
+                                    "tool": tool_name,
+                                    "action": action,
+                                    "blocking_outputs": blocking_outputs,
+                                }
+                        result = plugin.dispatch(action, args)
                 except Exception as exc:
                     if self._motion_events is not None:
                         self._motion_events.record_exception(tool_name, action, args, exc)

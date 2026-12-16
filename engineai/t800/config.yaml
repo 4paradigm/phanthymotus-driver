@@ -172,6 +172,3 @@ plugins:
     release_ramp_sec: 0.3
     rate_hz: 100.0
     feedback_hz: 30.0
-    # Official T800 dual-arm gains: left arm J13..J17, right arm J18..J22
-    arm_stiffness: [30.0, 30.0, 15.0, 30.0, 15.0, 40.0, 40.0, 20.0, 40.0, 20.0]
-    arm_damping: [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]

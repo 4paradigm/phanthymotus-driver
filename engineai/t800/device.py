@@ -601,22 +601,18 @@ class StatePlugin:
             PowerInfo,
         )
 
-        # Independent ordered readers on the existing multithreaded executor.
-        # A burst of IMU or command callbacks must not queue old joint samples.
-        from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
-        latest = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT,
-                            history=HistoryPolicy.KEEP_LAST, durability=DurabilityPolicy.VOLATILE)
         self._running = True
-        self._joint_group = MutuallyExclusiveCallbackGroup()
         self._sub_node.create_subscription(
-            JointState, self._topics["joint_state"], self._on_joints, latest,
-            callback_group=self._joint_group,
+            JointState, self._topics["joint_state"], self._on_joints, _BEST_EFFORT
         )
         self._sub_node.create_subscription(
             ImuInfo, self._topics["imu"], self._on_imu, _BEST_EFFORT
         )
         self._sub_node.create_subscription(
             GamepadKeys, self._topics["gamepad"], self._on_gamepad, _BEST_EFFORT
+        )
+        self._sub_node.create_subscription(
+            MotorDebug, self._topics["motor_debug"], self._on_motor_debug, _BEST_EFFORT
         )
         self._sub_node.create_subscription(
             JointState, self._topics["motor_state"], self._on_motor_state, _BEST_EFFORT
@@ -630,15 +626,8 @@ class StatePlugin:
         self._sub_node.create_subscription(
             PowerInfo, self._topics["power"], self._on_power, _BEST_EFFORT
         )
-        self._motion_group = MutuallyExclusiveCallbackGroup()
-        self._motor_group = MutuallyExclusiveCallbackGroup()
         self._sub_node.create_subscription(
-            MotionState, self._topics["motion_state"], self._on_motion, latest,
-            callback_group=self._motion_group,
-        )
-        self._sub_node.create_subscription(
-            MotorDebug, self._topics["motor_debug"], self._on_motor_debug, latest,
-            callback_group=self._motor_group,
+            MotionState, self._topics["motion_state"], self._on_motion, _BEST_EFFORT
         )
         self._timer = self._pub_node.create_timer(0.05, self._publish_tick)
 
@@ -4030,11 +4019,11 @@ class MotionInterruptGroup:
                 active.append(name)
         return active
 
-    def blocking_outputs(self) -> list[str]:
+    def blocking_outputs(self, *, exclude=()) -> list[str]:
         with self._lock:
             if self._interrupting:
                 return list(self._callbacks)
-            callbacks = list(self._callbacks.items())
+            callbacks = [(k, v) for k, v in self._callbacks.items() if k not in exclude]
         return self._active_outputs(callbacks)
 
 
@@ -5129,6 +5118,11 @@ class GesturePlugin:
 
 
 class _JointStreamBase:
+    replaces_own_stream = True
+
+    def motion_active(self) -> bool:
+        return self._stream.snapshot().active
+
     def stop(self) -> None:
         self._stream.stop()
 

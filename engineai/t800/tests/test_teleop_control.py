@@ -58,7 +58,7 @@ class _FakeState:
     def joint_positions(self):
         return list(self.joints)
 
-    def _snapshot(self, name: str):
+    def dispatch(self, name: str, args: dict):
         if name == "joints":
             return {"state": "running", "stale": self.joints_stale, "age_sec": self.joint_age,
                     "joints": [{"idx": i, "q": q} for i, q in enumerate(self.joints)]}
@@ -79,8 +79,8 @@ class _FakeInterruptGroup:
     def __init__(self):
         self.active = []
 
-    def blocking_outputs(self):
-        return list(self.active)
+    def blocking_outputs(self, *, exclude=()):
+        return [name for name in self.active if name not in exclude]
 
 
 def _make_pico_frame(
@@ -301,8 +301,8 @@ class TestT800TeleopControlPlugin(unittest.TestCase):
             p.receive(_make_pico_frame(c.now_ns,seq=seq+1))
             p.step()
             if reason == "motor_health_stale":
-                read = state._snapshot
-                state._snapshot = lambda name: {"stale": True} if name == "motor_health" else read(name)
+                read = state.dispatch
+                state.dispatch = lambda name, args: {"stale": True} if name == "motor_health" else read(name, args)
             elif reason.startswith("J22"):
                 state.motor_error[22] = 8216
             else:
@@ -678,6 +678,59 @@ class TestT800TeleopControlPlugin(unittest.TestCase):
         self.assertEqual(ok["mode"], "shadow")
         plugin.dispatch("stop", {})
         self.assertEqual(plugin.info()["state"], "idle")
+
+    def test_bridge_never_falls_back_to_core_dds(self):
+        import tempfile
+        from unittest.mock import patch
+        import teleop_control as teleop
+        plugin, _, _, _, outputs, _ = self._make_plugin()
+        plugin._ros2 = object()
+        with tempfile.TemporaryDirectory() as tmp:
+            profile = Path(tmp) / "dds.xml"
+            with patch.object(teleop, "DEFAULT_FASTDDS_PROFILE", str(profile)):
+                for xml in (None, "<bad", "<dds/>"):
+                    if xml is not None:
+                        profile.write_text(xml)
+                    with self.assertRaisesRegex(RuntimeError, "teleop_bridge_unavailable"):
+                        plugin.start()
+                    self.assertIsNone(plugin._robot_node)
+                    for action, args in (("config", {"mode": "live"}), ("start", {"input_topic": COMMAND_TOPIC})):
+                        self.assertEqual(plugin.dispatch(action, args)["code"], "teleop_bridge_unavailable")
+            self.assertEqual(outputs, [])
+            reference = REPO_ROOT / "pico/4ultra/dds-local.xml"
+            if reference.is_file():
+                self.assertTrue(teleop._local_dds_profile(reference))
+                xml = reference.read_text(encoding="utf8")
+                for changed in (xml.replace("127.0.0.1", "10.0.0.1"), xml.replace(">false<", ">true<")):
+                    profile.write_text(changed, encoding="utf8")
+                    self.assertFalse(teleop._local_dds_profile(profile))
+
+    def test_rejected_wire_packet_counted_once(self):
+        import json
+        p, c, _, _, _, seq = self._engage()
+        for count, fields in enumerate(({"device_id": "other"}, {"conn_epoch": 0}), 1):
+            p._on_raw_command_str(json.dumps(_make_pico_frame(c.now_ns, seq=seq+count, **fields)))
+            self.assertEqual(p.info()["rejected_count"], count)
+
+    def test_config_matches_declared_lower_bounds(self):
+        plugin, _, _, _, _, _ = self._make_plugin()
+        for name in ("position_scale", "max_joint_speed_rad_s"):
+            minimum = plugin.get_tool()["inputSchema"]["properties"][name]["minimum"]
+            with self.assertRaises(ValueError):
+                plugin._apply_initial_config({name: minimum / 2})
+            self.assertEqual(plugin.dispatch("config", {name: minimum / 2})["state"], "error")
+            self.assertEqual(plugin.dispatch("config", {name: minimum})[name], minimum)
+
+    def test_speaker_does_not_interrupt_live_arms(self):
+        p, c, _, group, _, _ = self._engage()
+        group.active = ["speaker"]
+        c.advance_ms(10)
+        p.step()
+        self.assertTrue(p.info()["engaged"])
+        group.active.append("joint_override")
+        p.step()
+        self.assertFalse(p.motion_active())
+        self.assertIn("joint_override", p.info()["last_error"])
 
     def test_invalid_config_rejected(self):
         plugin, _, _, _, _, _ = self._make_plugin()

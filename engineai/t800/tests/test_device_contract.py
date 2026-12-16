@@ -133,8 +133,8 @@ class FakeNode:
         self.publishers.append(publisher)
         return publisher
 
-    def create_subscription(self, message_type, topic, callback, qos, *, callback_group=None):
-        subscription = types.SimpleNamespace(topic=topic, callback=callback, qos=qos, callback_group=callback_group)
+    def create_subscription(self, message_type, topic, callback, qos):
+        subscription = types.SimpleNamespace(topic=topic, callback=callback)
         self.subscriptions.append(subscription)
         return subscription
 
@@ -188,9 +188,6 @@ class FakeRos:
 
 
 def install_ros_stubs():
-    groups = types.ModuleType("rclpy.callback_groups")
-    groups.MutuallyExclusiveCallbackGroup = object
-    sys.modules["rclpy.callback_groups"] = groups
     rclpy_node = types.ModuleType("rclpy.node")
     rclpy_node.Node = FakeNode
     rclpy_qos = types.ModuleType("rclpy.qos")
@@ -330,19 +327,29 @@ class DevicePluginContractTests(unittest.TestCase):
     def tearDown(self):
         self.device._notify_acp_completion = self._original_notify_acp
 
-    def test_independent_motion_and_motor_readers(self):
-        self.state.start()
-        subscriptions = {s.callback: s for s in self.state._sub_node.subscriptions}
-        motion = subscriptions[self.state._on_motion]
-        motor = subscriptions[self.state._on_motor_debug]
-        joints = subscriptions[self.state._on_joints]
-        readers = (motion, motor, joints)
-        self.assertEqual(len({r.callback_group for r in readers}), 3)
-        for reader in readers:
-            self.assertIsNotNone(reader.callback_group)
-            self.assertIsNot(reader.callback_group, subscriptions[self.state._on_imu].callback_group)
-            self.assertEqual(reader.qos.depth, 1)
-            self.assertEqual(reader.qos.reliability, self.device.ReliabilityPolicy.BEST_EFFORT)
+    def test_stream_interrupt_registration_independent_of_teleop(self):
+        from main import T800DeviceBundle
+        from virtual_gamepad import VirtualGamepadPlugin
+        names = {"joint_override", "joint_bridge", "virtual_gamepad"}
+        for enabled in (False, True):
+            plugins = {key: {"enabled": True} for key in names}
+            plugins["teleop_control"] = {"enabled": enabled}
+            with mock.patch.dict(sys.modules, {"device": self.device}):
+                bundle = T800DeviceBundle(dict(CONFIG, plugins=plugins), "robot", FakeRos())
+            group = bundle._motion_interrupt_group
+            self.assertEqual(group.blocking_outputs(), [])
+            pad = next(plugin for plugin in bundle._plugins if isinstance(plugin, VirtualGamepadPlugin))
+            pad._lcm = mock.Mock()
+            bundle._active_plugins = [pad]
+            self.addCleanup(pad.stop)
+            for y in (.1, .2):
+                result = bundle.dispatch("virtual_gamepad", {"action": "sticks", "left_y": y, "duration": -1})
+                self.assertNotIn("error", result)
+                self.assertEqual(group.blocking_outputs(), ["virtual_gamepad"])
+            outputs = group.interrupt()["outputs"]
+            self.assertFalse(pad.motion_active())
+            self.assertTrue(names.issubset(outputs))
+            self.assertEqual("teleop_control" in outputs, enabled)
 
     def test_complete_tool_surface_is_declared(self):
         from teleop_control import TeleopControlPlugin

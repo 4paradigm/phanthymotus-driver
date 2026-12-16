@@ -35,6 +35,7 @@ import os
 import secrets
 import threading
 import time
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Callable, Sequence
 
@@ -164,6 +165,27 @@ def _operator_controls(frame):
 DEFAULT_FASTDDS_PROFILE = "/opt/phanthy-motus/dds-local.xml"
 
 
+def _local_dds_profile(path):
+    """Match the PICO loopback transport contract before creating any DDS entities."""
+    try:
+        root = ET.parse(path).getroot()
+    except (OSError, ET.ParseError, ValueError):
+        return False
+    for element in root.iter():
+        element.tag = element.tag.split("}")[-1]
+    defaults = root.findall(".//participant[@is_default_profile='true']")
+    if len(defaults) != 1 or defaults[0].findtext("rtps/useBuiltinTransports") != "false":
+        return False
+    transports = root.findall(".//transport_descriptor")
+    ids = defaults[0].findall("rtps/userTransports/transport_id")
+    if len(transports) != 1 or len(ids) != 1:
+        return False
+    transport = transports[0]
+    return bool(ids[0].text and ids[0].text == transport.findtext("transport_id")
+                and transport.findtext("type") == "UDPv4"
+                and [a.text for a in transport.findall("interfaceWhiteList/*")] == ["127.0.0.1"])
+
+
 def _fastdds_bridge_worker(profile_path: str, domain_id: int, conn, feedback) -> None:
     """Isolated Domain-42 FastDDS bridge child process for PICO teleop interop.
 
@@ -172,15 +194,15 @@ def _fastdds_bridge_worker(profile_path: str, domain_id: int, conn, feedback) ->
     Running the domain-42 pub/sub in a spawned child lets both RMWs coexist
     cleanly without cross-contamination.
     """
-    try:
-        from common import logsafe
-        logsafe.install(check_fd=False)
-    except Exception:  # noqa: BLE001
-        pass
+    from common import logsafe
+    logsafe.install(check_fd=False)
+    if domain_id != 42 or not _local_dds_profile(profile_path):
+        raise RuntimeError("teleop_bridge_unavailable")
 
     os.environ["RMW_IMPLEMENTATION"] = "rmw_fastrtps_cpp"
     os.environ["ROS_DOMAIN_ID"] = str(int(domain_id))
     os.environ["FASTRTPS_DEFAULT_PROFILES_FILE"] = profile_path
+    os.environ["FASTDDS_DEFAULT_PROFILES_FILE"] = profile_path
     os.environ.pop("CYCLONEDDS_URI", None)
 
     import rclpy
@@ -343,6 +365,8 @@ def _solve_pair(model, job):
 
 
 def _ik_worker(conn, model):
+    from common import logsafe
+    logsafe.install(check_fd=False)
     # No ROS handles or execution authority in the numerical child.
     try:
         while True:
@@ -514,14 +538,10 @@ class TeleopControlPlugin:
         self._override_sent_count: int = 0
 
         # ROS handles (None in ROS-free unit tests)
-        self._core_node = None
         self._robot_node = None
-        self._cmd_sub = None
-        self._state_pub = None
         self._fastdds_bridge: _FastDdsTeleopBridge | None = None
         self._override_pub = None
         self._override_msg_type = None
-        self._string_msg_type = None
         self._ros_initialized = False
 
         # Optional test hooks for ROS-free verification
@@ -533,9 +553,11 @@ class TeleopControlPlugin:
         if mode not in ("shadow", "live"):
             raise ValueError(f"invalid_mode: {mode!r}")
         self._mode = mode
-        self._position_scale = _positive_finite(cfg.get("position_scale", 1.0), "position_scale", lower=0.0, upper=1.0)
+        self._position_scale = _positive_finite(
+            cfg.get("position_scale", 1.0), "position_scale", lower=0.1, upper=1.0, inclusive_lower=True
+        )
         self._max_joint_speed_rad_s = _positive_finite(
-            cfg.get("max_joint_speed_rad_s", 1.5), "max_joint_speed_rad_s", lower=0.05, upper=5.0
+            cfg.get("max_joint_speed_rad_s", 1.5), "max_joint_speed_rad_s", lower=0.1, upper=5.0, inclusive_lower=True
         )
         self._orientation_weight = _positive_finite(
             cfg.get("orientation_weight", 0.12), "orientation_weight", lower=0.0, upper=1.0, inclusive_lower=True
@@ -559,6 +581,14 @@ class TeleopControlPlugin:
 
     def set_interrupt_group(self, group) -> None:
         self._interrupt_group = group
+
+    def _bridge_available(self) -> bool:
+        return self._ros2 is None or (self._fastdds_bridge is not None and self._fastdds_bridge.running)
+
+    @staticmethod
+    def needs_exclusive_output(action: str, args: dict) -> bool:
+        # Only start/config can reserve motion. Admission is checked inside the session lock.
+        return action == "start" or (action == "config" and str(args.get("mode")).strip().lower() == "live")
 
     def output_reserved(self) -> bool:
         # Reserve before the first grip, including pauses between commands.
@@ -597,7 +627,7 @@ class TeleopControlPlugin:
                     "minimum": 0.1,
                     "maximum": 1.0,
                     "default": self._position_scale,
-                    "description": "人手相对位移缩放比例 (0, 1.0]",
+                    "description": "人手相对位移缩放比例 [0.1, 1.0]",
                 },
                 "max_joint_speed_rad_s": {
                     "type": "number",
@@ -679,24 +709,20 @@ class TeleopControlPlugin:
         """Bundle startup: initialize ROS handles lazily; stays idle until canvas start."""
         if self._ros2 is None or self._ros_initialized:
             return
+        profile = DEFAULT_FASTDDS_PROFILE
+        domain = int((self._config.get("ros") or {}).get("core_domain_id", 42))
+        if domain != 42 or not _local_dds_profile(profile):
+            raise RuntimeError("teleop_bridge_unavailable")
         from interface_protocol.msg import JointOverrideCommand
         from rclpy.node import Node
         from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
-        from std_msgs.msg import String
 
-        teleop_qos = QoSProfile(
-            depth=16,
-            reliability=ReliabilityPolicy.RELIABLE,
-            history=HistoryPolicy.KEEP_LAST,
-            durability=DurabilityPolicy.VOLATILE,
-        )
         override_qos = QoSProfile(
             depth=10,
             reliability=ReliabilityPolicy.RELIABLE,
             history=HistoryPolicy.KEEP_LAST,
             durability=DurabilityPolicy.VOLATILE,
         )
-        self._string_msg_type = String
         self._override_msg_type = JointOverrideCommand
         self._robot_node = Node("t800_teleop_robot", context=self._ros2.ctx_robot)
         override_topic = self._config["topics"]["joint_override"]
@@ -705,20 +731,8 @@ class TeleopControlPlugin:
         )
         self._ros2.executor_robot.add_node(self._robot_node)
 
-        fastdds_profile = os.environ.get("FASTRTPS_DEFAULT_PROFILES_FILE", DEFAULT_FASTDDS_PROFILE)
-        core_domain = int((self._config.get("ros") or {}).get("core_domain_id", 42))
-        if Path(fastdds_profile).is_file():
-            self._fastdds_bridge = _FastDdsTeleopBridge(
-                fastdds_profile, core_domain, self._on_raw_command_str
-            )
-            self._fastdds_bridge.start()
-        else:
-            self._core_node = Node("t800_teleop_core", context=self._ros2.ctx_core)
-            self._state_pub = self._core_node.create_publisher(String, STATE_TOPIC, teleop_qos)
-            self._cmd_sub = self._core_node.create_subscription(
-                String, COMMAND_TOPIC, self._on_ros_command, teleop_qos
-            )
-            self._ros2.executor_core.add_node(self._core_node)
+        self._fastdds_bridge = _FastDdsTeleopBridge(profile, domain, self._on_raw_command_str)
+        self._fastdds_bridge.start()
         self._ros_initialized = True
 
     def halt(self) -> dict:
@@ -802,7 +816,7 @@ class TeleopControlPlugin:
         with self._lock:
             if self._release_failed:
                 return {**self.info(), "state": "error", "code": "override_release_failed"}
-            if self._fastdds_bridge is not None and not self._fastdds_bridge.running:
+            if not self._bridge_available():
                 return {**self.info(), "state": "error", "code": "teleop_bridge_unavailable"}
             if self._started:
                 return self.info()
@@ -902,14 +916,18 @@ class TeleopControlPlugin:
                         raise ValueError("invalid_mode")
                     new_mode = candidate_mode
                 if "position_scale" in args and args["position_scale"] is not None:
-                    new_scale = _positive_finite(args["position_scale"], "position_scale", lower=0.0, upper=1.0)
+                    new_scale = _positive_finite(
+                        args["position_scale"], "position_scale", lower=0.1, upper=1.0, inclusive_lower=True
+                    )
                 if "max_joint_speed_rad_s" in args and args["max_joint_speed_rad_s"] is not None:
                     new_speed = _positive_finite(
-                        args["max_joint_speed_rad_s"], "max_joint_speed_rad_s", lower=0.05, upper=5.0
+                        args["max_joint_speed_rad_s"], "max_joint_speed_rad_s", lower=0.1, upper=5.0, inclusive_lower=True
                     )
             except ValueError as exc:
                 return {"state": "error", "code": str(exc), "error": f"无效配置参数：{exc}"}
 
+            if new_mode == "live" and not self._bridge_available():
+                return {**self.info(), "state": "error", "code": "teleop_bridge_unavailable"}
             # Dynamic shadow -> live switch must re-check live admission before arming motors.
             if new_mode == "live" and self._mode != "live" and self._started:
                 problem = self._check_live_admission()
@@ -956,7 +974,7 @@ class TeleopControlPlugin:
         """Only complete, finite samples can report a recoverable age."""
         if self._state is None:
             return None, "robot state plugin unavailable", None
-        snap = self._state._snapshot("joints")
+        snap = self._state.dispatch("joints", {})
         age = snap.get("age_sec")
         if snap.get("stale", True) or type(age) not in (int, float) or not math.isfinite(age) or age < 0:
             return None, "joint_state_stale", None
@@ -979,19 +997,19 @@ class TeleopControlPlugin:
         return self._check_live_health()
 
     def _check_live_health(self) -> str | None:
-        motion = self._state._snapshot("motion_state")
+        motion = self._state.dispatch("motion_state", {})
         if motion.get("stale", True):
             return "motion_state_stale"
         if motion.get("current_motion_task") != "lower_body_balance":
             return "lower_body_balance_required"
-        if self._fastdds_bridge is not None and not self._fastdds_bridge.running:
+        if not self._bridge_available():
             return "teleop_bridge_unavailable"
         if self._interrupt_group is None:
             return "motion_interrupt_group_required"
-        blockers = [n for n in self._interrupt_group.blocking_outputs() if n != self.PREFIX]
+        blockers = self._interrupt_group.blocking_outputs(exclude=(self.PREFIX, "speaker"))
         if blockers:
             return "motion_busy:" + ",".join(blockers)
-        motor = self._state._snapshot("motor_health")
+        motor = self._state.dispatch("motor_health", {})
         if motor.get("stale", True):
             return "motor_health_stale"
         for field, expected in (("offline", 0), ("enabled", 1), ("error_code", 0)):
@@ -1043,11 +1061,6 @@ class TeleopControlPlugin:
 
     # ── PICO input admission ──────────────────────────────────────────────────
 
-    def _on_ros_command(self, msg) -> None:
-        raw = getattr(msg, "data", "")
-        if isinstance(raw, str):
-            self._on_raw_command_str(raw)
-
     def _on_raw_command_str(self, raw: str) -> None:
         try:
             if len(raw.encode("utf-8")) > MAX_WIRE_BYTES:
@@ -1086,11 +1099,9 @@ class TeleopControlPlugin:
             if self._bound_instance_id and canonical_instance(frame["instance_id"]) != self._bound_instance_id:
                 raise ValueError("input_binding_mismatch")
             if self._bound_device_id is not None and frame["device_id"] != self._bound_device_id:
-                self._rejected_count += 1
                 raise ValueError("device_binding_mismatch")
             old = self._input_identity
             if old is not None and (identity[1] < old[1] or identity[2] < old[2]):
-                self._rejected_count += 1
                 raise ValueError("old_input_generation")
             if old == identity:
                 if frame["sequence"] <= self._input_sequence:
@@ -1642,8 +1653,4 @@ class TeleopControlPlugin:
             self._fastdds_bridge.publish_state(
                 json.dumps(feedback, allow_nan=False, separators=(",", ":"))
             )
-        elif self._state_pub is not None and self._string_msg_type is not None:
-            msg = self._string_msg_type()
-            msg.data = json.dumps(feedback, allow_nan=False, separators=(",", ":"))
-            self._state_pub.publish(msg)
         return feedback

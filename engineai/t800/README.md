@@ -237,6 +237,11 @@ tsched 延迟上限（见 `deploy/service.yml`）。
 
 ## PICO 双臂遥操
 
+T800 主进程通过 CycloneDDS 连接本体。PICO 输入与反馈由单独的 FastDDS 子进程在
+Domain 42 处理，仅读取挂载的 `/opt/phanthy-motus/dds-local.xml` 回环配置。
+配置缺失或不符合回环要求时，该卡启动失败并报告 `teleop_bridge_unavailable`。
+固定的 ARM64 基础镜像已提供 `ros-humble-rmw-fastrtps-cpp`，构建时检查两种 RMW 均可用。
+
 `teleop_control` 在双臂求解和下发前共用输入帧的 300 ms 有效期。过期目标会丢弃。
 关节反馈超过 100 ms 时立即释放覆盖控制。若反馈在距原采样不足 300 ms 时恢复、
 电机和运动状态正常，保留校准。等待反馈恢复后，松开双侧 Grip 再重新握住。

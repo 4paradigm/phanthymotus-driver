@@ -26,7 +26,6 @@ RUN test -s /usr/share/keyrings/ros2-archive-keyring.gpg || \
     apt-get install -y --no-install-recommends \
         python3-colcon-common-extensions \
         python3-pip \
-        ros-humble-rmw-fastrtps-cpp \
         ros-humble-rmw-cyclonedds-cpp \
         ros-humble-nav-msgs \
         ros-humble-sensor-msgs \
@@ -83,12 +82,14 @@ RUN echo "e634d402feeead175e7a669a77fa8d6aa5770e162fbd3c867503d4897dc2f166  /wor
 # 且避免 ALSA dmix 默认 ~341ms 大缓冲带来的流式播放延迟）
 COPY resource/asound.conf /etc/asound.conf
 COPY deploy/ /deploy/
+# Pinned ros-base provides FastDDS for the PICO child and we install CycloneDDS for the body.
 RUN . /opt/ros/humble/setup.sh && \
     . /ros_ws/install/setup.sh && \
     . /t800_ws/install/setup.sh && \
     command -v pactl >/dev/null && \
     command -v parec >/dev/null && \
     ros2 pkg prefix rmw_cyclonedds_cpp >/dev/null && \
+    ros2 pkg prefix rmw_fastrtps_cpp >/dev/null && \
     python3 -c "import main; from audio_msgs.msg import AudioChunk; import lcm, numpy, yaml; print('T800 runtime imports ok')"
 
 ENV T800_PREFERRED_RMW=rmw_cyclonedds_cpp
