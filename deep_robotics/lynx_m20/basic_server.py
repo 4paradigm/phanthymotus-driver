@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import socket
 import struct
 import threading
@@ -12,6 +13,31 @@ from datetime import datetime
 
 SYNC = b"\xeb\x91\xeb\x90"
 HEADER = struct.Struct("<4sHHB7x")
+STREAM_STALE_AFTER_S = 3.0
+REPORT_GROUPS = {
+    "1002:4": ("MotionStatus", "MotorStatus"),
+    "1002:5": ("BatteryStatus", "DeviceTemperature", "DevEnable", "GPS", "CPU"),
+    "1002:6": ("BasicStatus",),
+    "1002:7": ("LocationStatus",),
+}
+
+
+def _report_error(key, items):
+    """Reject failed replies and reports with no data for this command."""
+    if not isinstance(items, dict):
+        return "invalid"
+    code = items.get("ErrorCode", 0)
+    if type(code) not in (int, str) or code not in (0, "0"):
+        return f"ErrorCode={code}"
+    if key == "1002:7":
+        location = items.get("LocationStatus")
+        value = location.get("Location") if isinstance(location, dict) else None
+        valid = type(value) is int or (type(value) is float and math.isfinite(value))
+        return None if valid else "invalid"
+    groups = [items.get(field) for field in REPORT_GROUPS[key]]
+    if key == "1002:5" and isinstance(items.get("BatteryList"), list):
+        groups.extend(items["BatteryList"])
+    return None if any(isinstance(group, dict) and group for group in groups) else "invalid"
 
 
 def encode_frame(message_id: int, message_type: int, command: int, items: dict | None = None) -> bytes:
@@ -92,6 +118,7 @@ class BasicServerClient:
         self._stop = threading.Event()
         self._thread = None
         self._reports: dict[str, tuple[float, dict]] = {}
+        self._report_errors = {}
         self.last_error = None
 
     def _next_id(self) -> int:
@@ -104,25 +131,39 @@ class BasicServerClient:
             self._tcp = socket.create_connection((self.host, self.tcp_port), timeout=self.timeout)
             self._tcp.settimeout(self.timeout)
 
-    def _remember(self, payload: dict) -> None:
-        body = payload.get("PatrolDevice", {})
+    def _remember(self, payload: dict) -> dict:
+        body = payload.get("PatrolDevice") if isinstance(payload, dict) else None
+        if not isinstance(body, dict):
+            return {}
         key = f"{body.get('Type')}:{body.get('Command')}"
+        error = _report_error(key, body.get("Items")) if key in REPORT_GROUPS else None
         with self._state_lock:
-            self._reports[key] = time.monotonic(), payload
+            if error:
+                self._report_errors[key] = error
+            else:
+                self._report_errors.pop(key, None)
+                self._reports[key] = time.monotonic(), payload
+        return body
 
-    def report(self, command: int) -> dict:
-        """Read a recent 1002 status report pushed after a heartbeat."""
+    def latest_report(self, command: int, now=None) -> tuple[float | None, dict]:
+        """Return the receipt time and the last valid heartbeat report or its status."""
         if not self.enabled:
-            return {"state": "disabled"}
+            return None, {"state": "disabled"}
         key = f"1002:{command}"
         with self._state_lock:
             report = self._reports.get(key)
+            error = self._report_errors.get(key)
         if report is None:
-            return {"state": "waiting", "report": key}
+            if error:
+                return None, {"state": "invalid" if error == "invalid" else "error", "report": key, "error": error}
+            return None, {"state": "waiting", "report": key}
         received_at, payload = report
-        if time.monotonic() - received_at > 3:
-            return {"state": "stale", "report": key}
-        return payload
+        if (time.monotonic() if now is None else now) - received_at >= STREAM_STALE_AFTER_S:
+            return received_at, {"state": "stale", "report": key}
+        return received_at, payload
+
+    def report(self, command: int) -> dict:
+        return self.latest_report(command)[1]
 
     def request(self, message_type: int, command: int, items: dict | None = None) -> dict:
         if not self.enabled:
@@ -138,8 +179,7 @@ class BasicServerClient:
                     raise ConnectionError("basic_server TCP 连接已关闭")
                 response = None
                 for received_id, payload in self._decoder.feed(data):
-                    self._remember(payload)
-                    body = payload.get("PatrolDevice", {})
+                    body = self._remember(payload)
                     if received_id == message_id and body.get("Type") == int(message_type) and body.get("Command") == int(command):
                         response = payload
                 if response is not None:
@@ -173,7 +213,9 @@ class BasicServerClient:
     def snapshot(self) -> dict:
         with self._state_lock:
             latest = {key: payload for key, (_, payload) in self._reports.items()}
-        return {"enabled": self.enabled, "host": self.host, "connected": self._tcp is not None, "last_error": self.last_error, "reports": latest}
+            errors = dict(self._report_errors)
+        return {"enabled": self.enabled, "host": self.host, "connected": self._tcp is not None,
+                "last_error": self.last_error, "reports": latest, "report_errors": errors}
 
     def _close_tcp(self):
         with self._tcp_lock:

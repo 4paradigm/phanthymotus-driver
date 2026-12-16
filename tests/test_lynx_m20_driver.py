@@ -31,7 +31,6 @@ def load(name, path):
 
 protocol = load("lynx_m20_basic_server", DRIVER / "basic_server.py")
 m20 = load("lynx_m20_contract", DRIVER / "device.py")
-bridge = load("lynx_m20_core_bridge", DRIVER / "domain_bridge.py")
 
 
 def load_entry():
@@ -190,57 +189,12 @@ class LynxM20ContractTests(unittest.TestCase):
             self.assertEqual("ready", info["state"])
             self.assertEqual(static_topics[name], info["topic_out"])
 
-    def test_core_bridge_deserializes_each_lane_before_publishing(self):
-        class FakeImage:
-            pass
-
-        class FakeString:
-            pass
-
-        image_queue, state_queue = Queue(), Queue()
-        image_queue.put_nowait(b"image-cdr")
-        state_queue.put_nowait(b"state-cdr")
-        lanes = [
-            (image_queue, "/host/lynx_m20/camera_front", "sensor_msgs/msg/CompressedImage", 2, SimpleNamespace(value=False)),
-            (state_queue, "/host/lynx_m20/state/odom", "std_msgs/msg/String", 10, SimpleNamespace(value=False)),
-        ]
-        message_types = {
-            "sensor_msgs/msg/CompressedImage": FakeImage,
-            "std_msgs/msg/String": FakeString,
-        }
-        image, state = FakeImage(), FakeString()
-        deserialize = Mock(side_effect=[image, state])
-        image_pub, state_pub = Mock(), Mock()
-        node = Mock()
-        node.create_publisher.side_effect = [image_pub, state_pub]
-        rclpy = SimpleNamespace(init=Mock(), ok=lambda: True, shutdown=Mock())
-        modules = {
-            "rclpy": rclpy,
-            "rclpy.node": SimpleNamespace(Node=Mock(return_value=node)),
-            "rclpy.serialization": SimpleNamespace(deserialize_message=deserialize),
-            "rosidl_runtime_py.utilities": SimpleNamespace(get_message=message_types.__getitem__),
-        }
-        stop = Mock()
-        stop.is_set.side_effect = [False, True]
-        ready = Mock()
-        with patch.dict(sys.modules, modules), patch.dict(os.environ), patch("common.logsafe.install"):
-            bridge._publish_core("/test/dds.xml", 42, lanes, stop, ready)
-
-        self.assertEqual([(FakeImage, lanes[0][1], 2), (FakeString, lanes[1][1], 10)],
-                         [call.args for call in node.create_publisher.call_args_list])
-        self.assertEqual([(b"image-cdr", FakeImage), (b"state-cdr", FakeString)],
-                         [call.args for call in deserialize.call_args_list])
-        image_pub.publish.assert_called_once_with(image)
-        state_pub.publish.assert_called_once_with(state)
-        ready.set.assert_called_once_with()
-        node.destroy_node.assert_called_once_with()
-        rclpy.shutdown.assert_called_once_with()
-
     def test_front_and_rear_camera_lifecycle_and_jpeg_output(self):
         frame = b"\xff\xd8jpeg\xff\xd9"
         for name, path in (("camera_front", "video1"), ("camera_rear", "video2")):
             with self.subTest(camera=name):
                 nodes = SimpleNamespace(core=Mock(), robot=Mock(), native=protocol.BasicServerClient({}))
+                nodes.core.errors.return_value = {}
                 message = lambda: SimpleNamespace(header=SimpleNamespace())
                 with (
                     patch.dict(sys.modules, {"sensor_msgs.msg": SimpleNamespace(CompressedImage=message)}),
@@ -262,6 +216,8 @@ class LynxM20ContractTests(unittest.TestCase):
                     clock.return_value = 1 + camera.STARTUP_SECONDS
                     timeout = camera.dispatch("info", {})
                     self.assertEqual(("error", output), (timeout["state"], timeout["topic_out"]))
+                    self.assertEqual(timeout, camera.dispatch("start", {}))
+                    worker.assert_called_once()
                     camera._process = Mock()
                     camera._process.poll.return_value = None
                     status = camera.dispatch(name, {})
@@ -276,10 +232,18 @@ class LynxM20ContractTests(unittest.TestCase):
                     self.assertEqual("running", camera.dispatch(name, {})["state"])
                     recovered = camera.dispatch("info", {})
                     self.assertEqual(("running", output), (recovered["state"], recovered["topic_out"]))
-                    self.assertEqual({"state": "idle", "topic_out": output}, camera.dispatch("stop", {}))
+                    nodes.core.errors.return_value = {output[0]["topic"]: "publish_failed"}
+                    failed = camera.dispatch("info", {})
+                    self.assertEqual(("error", "publish_error", "publish_failed"),
+                                     (failed["state"], failed["stream_state"], failed["error"]))
+                    nodes.core.errors.return_value = {}
+                    self.assertEqual("running", camera.dispatch("info", {})["state"])
+                    self.assertEqual("stopping", camera.dispatch("stop", {})["stream_state"])
+                    self.assertEqual("stopping", camera.dispatch("info", {})["stream_state"])
                     stopping = camera.dispatch("start", {})
                     self.assertEqual(("error", output), (stopping["state"], stopping["topic_out"]))
                     worker.return_value.is_alive.return_value = False
+                    self.assertEqual({"state": "idle", "topic_out": output}, camera.dispatch("stop", {}))
                     self.assertEqual("loading", camera.dispatch("start", {})["state"])
                     self.assertEqual(2, worker.call_count)
 
@@ -434,9 +398,8 @@ class LynxM20ContractTests(unittest.TestCase):
         nodes = Mock()
         nodes.state_output = [{"topic": "/host/lynx_m20/state", "format": "data/json"}]
         nodes.streams = {"imu": {"topic": "/host/lynx_m20/imu", "format": "data/json"},
-                         "odometry": {"topic": "/host/lynx_m20/odometry", "format": "data/odometry"}}
-        nodes.odom_output = {"topic": "/host/lynx_m20/state/odom", "format": "state/odom"}
-        nodes.last_odom_sample_at = None
+                         "odometry": {"topic": "/host/lynx_m20/state/odom", "format": "state/odom"}}
+        nodes.stream_status.return_value = {"state": "waiting"}
         nodes.motion_event_topic = "/host/lynx_m20/motion_events"
         plugins = [m20.M20StatePlugin(nodes), m20.M20MotionPlugin(nodes),
                    m20.M20MotionEventsPlugin(nodes), m20.M20ChargePlugin(nodes),
@@ -582,6 +545,73 @@ class LynxM20LidarDeploymentTests(unittest.TestCase):
             self.assertIsNone(cached["vel_x"])
             self.assertEqual(load or None, cached.get("payload"))
 
+    def test_bad_localization_never_interrupts_motion_odometry(self):
+        nodes = self.nodes
+        nodes.odom_publisher = Mock()
+        nodes.streams["odometry"] = {"robot_topic": "/MOTION_INFO", "topic": "/core/state/odom", "format": "state/odom"}
+        nodes.streams["odometry_raw"] = {"robot_topic": "/ODOM", "topic": "/core/odometry", "format": "data/odometry"}
+        nodes.odom_interface = m20.build_interface(provides=["vx", "vy", "wz"])
+        receive = nodes._callback("motion_info", Mock(), as_json=True, string_type=SimpleNamespace)
+        for items in (None, [], {}, {"LocationStatus": None}, {"LocationStatus": {"Location": float("nan")}},
+                      {"ErrorCode": 57347}, {"ErrorCode": "9", "LocationStatus": {"Location": 1}}):
+            with self.subTest(items=items):
+                nodes.native._remember({"PatrolDevice": {"Type": 1002, "Command": 7, "Items": items}})
+                nodes.odom_publisher.reset_mock()
+                receive({"data": {"vel_x": 0.25}})
+                nodes.odom_publisher.publish.assert_called_once()
+                sample = json.loads(nodes.odom_publisher.publish.call_args.args[0].data)
+                self.assertEqual([0.25, None, None, None, None, None], sample["twist"])
+                self.assertIn(sample["vendor"]["localization"]["report_state"], ("invalid", "error"))
+        status = nodes.snapshot()["stream_status"]
+        self.assertEqual(("fresh", "waiting"), (status["odometry"]["state"], status["odometry_raw"]["state"]))
+        plugin = m20.M20StatePlugin(nodes)
+        args = {"_tool_name": "odometry"}
+        nodes.core.errors = lambda: {"/core/state/odom": "worker_exited"}
+        for action in ("info", "start", "odometry"):
+            result = plugin.dispatch(action, args)
+            self.assertEqual(("publish_error", "worker_exited"), (result["stream_state"], result["error"]))
+        nodes.core.errors = dict
+        self.assertEqual("running", plugin.dispatch("odometry", args)["state"])
+
+    def test_native_errors_do_not_publish_or_refresh_last_good_sample(self):
+        nodes = self.nodes
+        name = "native_motion_status"
+        nodes.streams[name] = {"topic": "/core/motion", "robot_topic": None, "format": "data/json"}
+        nodes._native_publishers = {name: Mock()}
+        plugin = m20.M20StatePlugin(nodes)
+        args = {"_tool_name": name}
+
+        def receive(items):
+            nodes.native._remember({"PatrolDevice": {"Type": 1002, "Command": 4, "Items": items}})
+
+        with (patch.dict(sys.modules, {"std_msgs.msg": SimpleNamespace(String=SimpleNamespace)}),
+              patch.object(time, "monotonic", return_value=100) as clock):
+            for invalid in ({"ErrorCode": 57347}, {"BasicStatus": {"Gait": 0}}, {"MotionStatus": {}}, []):
+                receive(invalid)
+                nodes._publish_native_reports()
+                self.assertIn(plugin.dispatch("info", args)["stream_state"], ("error", "invalid"))
+                self.assertEqual("error", plugin.dispatch("start", args)["state"])
+            nodes._native_publishers[name].publish.assert_not_called()
+            good = {"ErrorCode": "0", "MotionStatus": {"Roll": 0}}
+            receive(good)
+            clock.return_value = 100.19
+            nodes._publish_native_reports()
+            receive({"ErrorCode": 57347, "MotionStatus": {"Roll": 9}})
+            nodes._publish_native_reports()
+            nodes._native_publishers[name].publish.assert_called_once()
+            self.assertEqual(good, plugin.dispatch(name, args))
+            self.assertEqual(0.19, nodes.snapshot()["stream_status"][name]["age_s"])
+            nodes.core.errors = lambda: {"/core/motion": "publish_failed"}
+            self.assertEqual("publish_error", plugin.dispatch("info", args)["stream_state"])
+            nodes.core.errors = dict
+            clock.return_value = 103
+            self.assertEqual("stale", plugin.dispatch("info", args)["stream_state"])
+            self.assertEqual("stale", nodes.snapshot()["stream_status"][name]["state"])
+            receive(good)
+            nodes._publish_native_reports()
+            self.assertEqual(2, nodes._native_publishers[name].publish.call_count)
+            self.assertEqual({}, nodes.native.snapshot()["report_errors"])
+
     def test_compose_model_selection(self):
         import yaml
         config = yaml.safe_load((DRIVER / "config.yaml").read_text(encoding="utf-8"))
@@ -712,19 +742,37 @@ class LynxM20LidarDeploymentTests(unittest.TestCase):
 
     def test_dds_failure_is_local_and_clears_after_success(self):
         bridge = load("m20_bridge", DRIVER / "domain_bridge.py")
-        front, rear, stop, node = Mock(), Mock(), Mock(), Mock()
-        front.publish.side_effect = [RuntimeError(), None]
-        node.create_publisher.side_effect = [front, rear]
-        lanes = [(Mock(), name, "std_msgs/msg/UInt8MultiArray", 1, SimpleNamespace(value=False))
-                 for name in ("front", "rear")]
-        stop.is_set.side_effect = [False, False, True]
+        image, state = type("CompressedImage", (), {}), type("String", (), {})
+        types = {"sensor_msgs/msg/CompressedImage": image, "std_msgs/msg/String": state}
+        lanes = [(Queue(), topic, kind, depth, SimpleNamespace(value=False))
+                 for topic, kind, depth in (("camera_front", "sensor_msgs/msg/CompressedImage", 2),
+                                            ("state/odom", "std_msgs/msg/String", 10))]
+        for queue, topic, *_ in lanes:
+            queue.put_nowait(topic.encode())
+            queue.put_nowait(topic.encode())
+        first, second, stop, ready, node, ros = (Mock() for _ in range(6))
+        first.publish.side_effect = [RuntimeError(), None]
         errors = []
-        rear.publish.side_effect = lambda _: errors.append(bool(lanes[0][-1].value))
-        modules = {"rclpy": Mock(), "rclpy.node": Mock(Node=Mock(return_value=node)),
-                   "rclpy.serialization": Mock(), "rosidl_runtime_py.utilities": Mock()}
+        second.publish.side_effect = lambda _: errors.append(lanes[0][-1].value)
+        node.create_publisher.side_effect = [first, second]
+        stop.is_set.side_effect = [False, False, True]
+        frame, sample = image(), state()
+        deserialize = Mock(side_effect=[frame, sample] * 2)
+        modules = {"rclpy": ros, "rclpy.node": Mock(Node=Mock(return_value=node)),
+                   "rclpy.serialization": Mock(deserialize_message=deserialize),
+                   "rosidl_runtime_py.utilities": Mock(get_message=types.__getitem__)}
         with patch.dict(sys.modules, modules), patch("common.logsafe.install"), patch.dict(os.environ):
-            bridge._publish_core("core.xml", 42, lanes, stop, Mock())
+            bridge._publish_core("core.xml", 42, lanes, stop, ready)
+        self.assertEqual([(image, "camera_front", 2), (state, "state/odom", 10)],
+                         [call.args for call in node.create_publisher.call_args_list])
+        self.assertEqual([(b"camera_front", image), (b"state/odom", state)] * 2,
+                         [call.args for call in deserialize.call_args_list])
+        self.assertEqual([(frame,)] * 2, [call.args for call in first.publish.call_args_list])
+        self.assertEqual([(sample,)] * 2, [call.args for call in second.publish.call_args_list])
         self.assertEqual([True, False], errors)
+        ready.set.assert_called_once_with()
+        node.destroy_node.assert_called_once_with()
+        ros.shutdown.assert_called_once_with()
 
     def test_dead_dds_worker_marks_stream_and_requests_restart_once(self):
         bridge = load("m20_bridge", DRIVER / "domain_bridge.py")

@@ -138,7 +138,8 @@ class RuntimeIntegrationTests(unittest.TestCase):
         for variant in ("standard", "pro"):
             with self.subTest(variant=variant):
                 robot, core, native = Mock(), Mock(), Mock(host="10.21.31.103")
-                native.report.return_value = {"state": "waiting"}
+                native.latest_report.return_value = (None, {"state": "waiting"})
+                core.errors.return_value = {}
                 modules = dict(imports, **{"rclpy.node": SimpleNamespace(Node=Mock(return_value=robot)),
                                           "domain_bridge": SimpleNamespace(CoreBridge=Mock(return_value=core))})
                 ros2 = SimpleNamespace(ctx_robot=object(), ctx_core=None, executor_robot=Mock(), executor_core=None)
@@ -174,6 +175,10 @@ class RuntimeIntegrationTests(unittest.TestCase):
                                     if name == "odometry":
                                         self.assertEqual([{"topic": "/lynx_m20/lynx_m20/state/odom",
                                                            "format": "state/odom"}], card["topic_out"])
+                                        query = bundle.dispatch(name, {})
+                                        self.assertEqual(card["topic_out"], query["topic_out"])
+                                        self.assertEqual("/MOTION_INFO", query["robot_topic"])
+                                        self.assertEqual("/ODOM", nodes.streams["odometry_raw"]["robot_topic"])
                                     self.assertEqual(start, bundle.dispatch(name, {"action": "start"})["state"])
                                     self.assertEqual("idle", bundle.dispatch(name, {"action": "stop"})["state"])
                             safe_stop.assert_called_once_with(reason="command")

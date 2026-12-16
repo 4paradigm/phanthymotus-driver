@@ -35,6 +35,7 @@ class M20CameraPlugin:
         from sensor_msgs.msg import CompressedImage
 
         self.clock = nodes.robot.get_clock()
+        self.core = nodes.core
         self.native = nodes.native
         self.name = name
         self.url = url
@@ -50,6 +51,7 @@ class M20CameraPlugin:
         self._startup_deadline = 0.0
         self._last_frame_at = None
         self._last_error = None
+        self._publish_failure = None
 
     def get_tool(self) -> dict:
         return tool(self.name, "sensor", f"山猫 M20 {self.name} JPEG 图像流",
@@ -67,12 +69,12 @@ class M20CameraPlugin:
                 self._thread.join(timeout=3)
 
     def dispatch(self, action, args):
-        if action == "start" and not self._start_stream():
-            return {"state": "error", "error": "相机上一轮拉流仍在停止", "topic_out": self.topic_out}
-        if action == "stop":
+        if action == "start":
+            self._start_stream()
+        elif action == "stop":
             self.stop()
         result = self._status(action)
-        if result["state"] in ("error", "unavailable"):
+        if result["state"] in ("error", "unavailable") and result.get("stream_state") not in ("publish_error", "stopping"):
             side = "Front" if self.name == "camera_front" else "Back"
             if self._power_is_off(side):
                 position = "前" if side == "Front" else "后"
@@ -92,21 +94,16 @@ class M20CameraPlugin:
     def _start_stream(self):
         with self._lifecycle:
             with self._lock:
-                now = time.monotonic()
                 if self._thread is not None and self._thread.is_alive():
-                    if self._stop.is_set():
-                        return False
-                    if now >= self._startup_deadline:
-                        self._startup_deadline = now + self.STARTUP_SECONDS
-                    return True
-                self._startup_deadline = now + self.STARTUP_SECONDS
+                    return
+                self._startup_deadline = time.monotonic() + self.STARTUP_SECONDS
                 self._stop.clear()
                 self._last_frame_at = None
                 self._last_error = None
+                self._publish_failure = None
             self._thread = threading.Thread(target=self._run,
                                             name=f"m20-camera-{self.name}", daemon=True)
             self._thread.start()
-            return True
 
     def _run(self):
         while not self._stop.is_set():
@@ -139,15 +136,16 @@ class M20CameraPlugin:
 
     @staticmethod
     def _close_process(process):
-        if process.poll() is None:
-            process.terminate()
         try:
+            if process.poll() is None:
+                process.terminate()
             process.wait(timeout=1)
         except subprocess.TimeoutExpired:
             process.kill()
-            process.wait(timeout=1)
-        process.stdout.close()
-        process.stderr.close()
+            process.wait()
+        finally:
+            process.stdout.close()
+            process.stderr.close()
 
     def _read_pipe(self, process, stderr_tail):
         startup_deadline = time.monotonic() + self.STARTUP_SECONDS
@@ -183,26 +181,17 @@ class M20CameraPlugin:
             if not chunk or self._stop.is_set():
                 return
             buffer.extend(chunk)
-            latest_frame = None
-            while True:
-                start = buffer.find(b"\xff\xd8")
-                if start < 0:
-                    del buffer[:-1]
-                    break
-                del buffer[:start]
-                end = buffer.find(b"\xff\xd9", 2)
-                next_start = buffer.find(b"\xff\xd8", 2)
-                if next_start >= 0 and (end < 0 or next_start < end):
-                    del buffer[:next_start]
-                    continue
-                if end < 0:
-                    if len(buffer) > 8 * 1024 * 1024:
-                        buffer.clear()
-                    break
-                latest_frame = bytes(buffer[:end + 2])
+            end = buffer.rfind(b"\xff\xd9")
+            if end >= 0:
+                start = buffer.rfind(b"\xff\xd8", 0, end)
+                if start >= 0:
+                    finish = buffer.find(b"\xff\xd9", start) + 2
+                    self._publish(bytes(buffer[start:finish]))
                 del buffer[:end + 2]
-            if latest_frame is not None:
-                self._publish(latest_frame)
+            # Without a start marker, keep one byte for a marker split across reads.
+            del buffer[:buffer.rfind(b"\xff\xd8")]
+            if len(buffer) > 8 * 1024 * 1024:
+                buffer.clear()
 
     def _publish(self, frame):
         from sensor_msgs.msg import CompressedImage
@@ -213,16 +202,27 @@ class M20CameraPlugin:
         message.data = array("B", frame)
         with self._lock:
             if not self._stop.is_set():
-                self.publisher.publish(message)
                 self._last_frame_at = time.monotonic()
                 self._last_error = None
+                try:
+                    self.publisher.publish(message)
+                except Exception as exc:
+                    self._publish_failure = str(exc) or type(exc).__name__
+                else:
+                    self._publish_failure = None
 
     def _status(self, action):
         with self._lock:
             result = {"state": "idle", "topic_out": self.topic_out}
             if self._stop.is_set():
-                if action == "info":
+                if self._thread is not None and self._thread.is_alive():
+                    result.update(state="error", stream_state="stopping", error="相机仍在停止")
+                elif action == "info":
                     result.update(state="ready", stream_state="idle")
+                return result
+            error = self.core.errors().get(self.topic_out[0]["topic"]) or self._publish_failure
+            if error:
+                result.update(state="error", stream_state="publish_error", error=error)
                 return result
             now = time.monotonic()
             result["state"] = "waiting"
