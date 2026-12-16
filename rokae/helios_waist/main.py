@@ -12,19 +12,13 @@ from http.server import ThreadingHTTPServer
 from common.vendor_runtime import DriverBundle, load_config, make_handler
 
 from .card import WaistCard
-from .controller import InexWaistController
-from .rotation import WaistRotationCard
 from .registration import start_registration
 
 
 def main():
     config = load_config(__file__)
     port = int(config["mcp_port"])
-    control = InexWaistController(config)
-    bundle = DriverBundle([
-        WaistCard(config, control=control),
-        WaistRotationCard(config, control=control),
-    ])
+    bundle = DriverBundle([WaistCard(config)])
     server = ThreadingHTTPServer(("127.0.0.1", port), make_handler(lambda: bundle, "rokae-waist", "rokae-helios-waist-driver"))
     stopping = threading.Event()
 

@@ -25,6 +25,9 @@ ACTIONS = (
     "move_waist",
     "rel_waist",
     "move_leg",
+    "rotate",
+    "rotate_relative",
+    "set_zero",
     "set_zero_waist",
     "set_zero_leg",
     "stop_motion",
@@ -88,6 +91,7 @@ class WaistCard:
         self.waist_yaw_index = int(config.get("waist_yaw_index", 3))
         if self.waist_yaw_index not in range(len(ANGLES)):
             raise ValueError("waist_yaw_index must be 0..3")
+        self.rotation_max_delta = float(config.get("rotation_max_delta_deg", 180.0))
 
     def _refresh_display(self):
         """Fill schema annotations from a read-only status probe, once.
@@ -159,6 +163,10 @@ class WaistCard:
                         f"for move_leg/zero/rotation actions (default {self.default_speed}%)"
                     ),
                 },
+                "angle": {
+                    "type": "number",
+                    "description": "Waist yaw target angle in degrees; rotate absolute, rotate_relative offset",
+                },
                 "height": {
                     "type": "number",
                     "minimum": 0,
@@ -192,6 +200,18 @@ class WaistCard:
                 "move_leg": (
                     ["height", "speed", "confirm_move"],
                     f"Three-motor leg lift: {self._leg_note()}",
+                ),
+                "rotate": (
+                    ["angle", "speed", "confirm_move"],
+                    "Absolute waist yaw angle in degrees; speed up to 100%",
+                ),
+                "rotate_relative": (
+                    ["angle", "speed", "confirm_move"],
+                    "Relative waist yaw offset in degrees; speed up to 100%",
+                ),
+                "set_zero": (
+                    ["speed", "confirm_move"],
+                    "Move the waist yaw axis to zero degrees",
                 ),
                 "set_zero_waist": (["speed", "confirm_move"], "Move the waist yaw axis to 0 degrees"),
                 "set_zero_leg": (["speed", "confirm_move"], "Move the leg lift to height 0"),
@@ -229,6 +249,18 @@ class WaistCard:
                 "params": ["height", "speed", "confirm_move"],
                 "description": "Three-motor leg lift, height 0-100",
             },
+            "rotate": {
+                "params": ["angle", "speed", "confirm_move"],
+                "description": "Absolute yaw rotation, speed up to 100%",
+            },
+            "rotate_relative": {
+                "params": ["angle", "speed", "confirm_move"],
+                "description": "Relative yaw rotation, speed up to 100%",
+            },
+            "set_zero": {
+                "params": ["speed", "confirm_move"],
+                "description": "Move waist yaw axis to zero",
+            },
             "set_zero_waist": {
                 "params": ["speed", "confirm_move"],
                 "description": "Move waist yaw axis to zero",
@@ -247,7 +279,7 @@ class WaistCard:
             self.PREFIX,
             "actuator",
             "ROKAE Helios four-axis waist: absolute/relative joint motion, leg "
-            "lift presets, zeroing, stop, power control and read-only status; "
+            "lift presets, yaw rotation, zeroing, stop, power control and read-only status; "
             "targets are constrained by iNex soft limits, waist moves at most "
             f"{self.max_delta:.0f} deg per request, leg/zero presets at most "
             f"{self.preset_max_delta:.0f} deg; waist moves are capped at "
@@ -302,6 +334,11 @@ class WaistCard:
             return self._move(action, args)
         if action in ("set_zero_waist", "set_zero_leg"):
             self._validate_zero_args(args)
+            if self.async_actions:
+                return self._start_job(action, args)
+            return self._move(action, args)
+        if action in ROTATION_ACTIONS:
+            self._validate_rotation_args(action, args)
             if self.async_actions:
                 return self._start_job(action, args)
             return self._move(action, args)
@@ -363,6 +400,18 @@ class WaistCard:
         if type(speed) is not int or not self.min_speed <= speed <= self.preset_max_speed:
             raise ValueError(
                 f"speed must be an integer between {self.min_speed} and {self.preset_max_speed}")
+
+    def _validate_rotation_args(self, action, args):
+        if args.get("confirm_move") is not True:
+            raise ValueError("confirm_move=true is required for each rotation request")
+        speed = args.get("speed", self.default_speed)
+        if type(speed) is not int or not self.min_speed <= speed <= self.preset_max_speed:
+            raise ValueError(
+                f"speed must be an integer between {self.min_speed} and {self.preset_max_speed}")
+        if action != "set_zero":
+            angle = args.get("angle")
+            if not _finite(angle):
+                raise ValueError("angle must be a finite number of degrees")
 
     def _validate_power_args(self, args):
         if args.get("confirm_move") is not True:
@@ -488,6 +537,17 @@ class WaistCard:
                 target.append(sample.angles_deg[3])
             elif action == "set_zero_leg":
                 target = [*self.leg_zero_deg, sample.angles_deg[3]]
+            elif action in ROTATION_ACTIONS:
+                index = self.waist_yaw_index
+                current = float(sample.angles_deg[index])
+                if action == "rotate":
+                    target_yaw = float(args["angle"])
+                elif action == "rotate_relative":
+                    target_yaw = current + float(args["angle"])
+                else:
+                    target_yaw = 0.0
+                target = list(sample.angles_deg)
+                target[index] = target_yaw
             elif action == "set_zero_waist":
                 target = list(sample.angles_deg)
                 target[self.waist_yaw_index] = 0.0
@@ -507,7 +567,10 @@ class WaistCard:
                         f"{field} target {goal:.3f} deg is outside soft limits "
                         f"[{low:.3f}, {high:.3f}]")
             delta = max(abs(goal - current) for goal, current in zip(target, sample.angles_deg))
-            move_limit = self.max_delta if action in MOVES else self.preset_max_delta
+            if action in ROTATION_ACTIONS:
+                move_limit = self.rotation_max_delta
+            else:
+                move_limit = self.max_delta if action in MOVES else self.preset_max_delta
             if delta > move_limit + 1e-6:
                 raise ValueError(
                     f"requested move {delta:.2f} deg exceeds the {move_limit:.0f} deg "

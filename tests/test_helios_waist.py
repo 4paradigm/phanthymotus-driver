@@ -705,3 +705,64 @@ def test_get_tool_does_not_probe_robot(waist):
     backend.status.reset_mock()
     plugin.get_tool()
     backend.status.assert_not_called()
+
+
+def test_rotate_absolute_holds_other_axes(waist):
+    plugin, backend = waist
+    result = plugin.dispatch("rotate", {
+        "angle": 10, "speed": 100, "confirm_move": True,
+    })
+    target, speed, cancel = backend.move.call_args.args
+    assert target == pytest.approx([1.0, 2.0, 3.0, 10.0])
+    assert speed == 100 and not cancel.is_set()
+    assert result["state"] == "completed"
+
+
+def test_rotate_relative_uses_current_yaw(waist):
+    plugin, backend = waist
+    result = plugin.dispatch("rotate_relative", {
+        "angle": 5, "speed": 100, "confirm_move": True,
+    })
+    target, speed, _ = backend.move.call_args.args
+    assert target == pytest.approx([1.0, 2.0, 3.0, 9.0])
+    assert speed == 100
+    assert result["state"] == "completed"
+
+
+def test_set_zero_rotation_moves_yaw_to_zero(waist):
+    plugin, backend = waist
+    result = plugin.dispatch("set_zero", {"speed": 100, "confirm_move": True})
+    target, speed, _ = backend.move.call_args.args
+    assert target == pytest.approx([1.0, 2.0, 3.0, 0.0])
+    assert speed == 100
+    assert result["state"] == "completed"
+
+
+@pytest.mark.parametrize("speed", [4, 101, True, 5.0])
+def test_rotation_rejects_invalid_speed(waist, speed):
+    plugin, backend = waist
+    with pytest.raises(ValueError, match="speed"):
+        plugin.dispatch("rotate", {"angle": 10, "speed": speed, "confirm_move": True})
+    backend.move.assert_not_called()
+
+
+@pytest.mark.parametrize("angle", [float("nan"), float("inf"), "10", True])
+def test_rotation_rejects_invalid_angle(waist, angle):
+    plugin, backend = waist
+    with pytest.raises(ValueError, match="angle"):
+        plugin.dispatch("rotate", {"angle": angle, "confirm_move": True})
+    backend.move.assert_not_called()
+
+
+def test_rotation_rejects_out_of_soft_limits(waist):
+    plugin, backend = waist
+    with pytest.raises(ValueError, match="outside soft limits"):
+        plugin.dispatch("rotate", {"angle": 100, "confirm_move": True})
+    backend.move.assert_not_called()
+
+
+def test_rotation_requires_confirmation(waist):
+    plugin, backend = waist
+    with pytest.raises(ValueError, match="confirm_move=true"):
+        plugin.dispatch("rotate_relative", {"angle": 1})
+    backend.acquire.assert_not_called()
