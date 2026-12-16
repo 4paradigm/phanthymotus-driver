@@ -17,13 +17,9 @@ GPS_FIELDS = ("Latitude", "Longitude", "Speed", "Course", "FixQuality", "NumSate
               "Altitude", "HDOP", "VDOP", "PDOP", "VisibleSatellites")
 
 
-def finite_json(value):
-    """Keep real zeros, replacing non-finite numbers in nested samples with JSON null."""
-    if isinstance(value, dict):
-        return {k: finite_json(v) for k, v in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [finite_json(v) for v in value]
-    return None if isinstance(value, float) and not math.isfinite(value) else value
+def _finite_float(token):
+    value = float(token)
+    return value if math.isfinite(value) else None
 
 
 def encode_frame(message_id: int, message_type: int, command: int, items: dict | None = None) -> bytes:
@@ -52,7 +48,7 @@ def decode_frame(frame: bytes) -> tuple[int, dict]:
         raise ValueError("当前 Driver 仅支持官方推荐的 JSON ASDU")
     if len(frame) != HEADER.size + length:
         raise ValueError("basic_server ASDU 长度不匹配")
-    return message_id, finite_json(json.loads(frame[HEADER.size:].decode("utf-8")))
+    return message_id, json.loads(frame[HEADER.size:].decode("utf-8"), parse_float=_finite_float, parse_constant=_finite_float)
 
 
 class StreamDecoder:
@@ -134,7 +130,7 @@ class BasicServerClient:
                 if type(basic.get("Charge")) is int:
                     self._status_reports["charge_status"] = now, source, {"state": basic["Charge"], "error_code": None}
             if key == "1002:5" and isinstance(gps, dict) and type(gps.get("FixQuality")) is int:
-                data = {k.lower(): finite_json(gps[k]) for k in GPS_FIELDS if k in gps}
+                data = {k.lower(): gps[k] for k in GPS_FIELDS if k in gps}
                 self._status_reports["gps"] = now, source, {"data": data}
 
     def status_report(self, key: str, now: float, max_age: float):

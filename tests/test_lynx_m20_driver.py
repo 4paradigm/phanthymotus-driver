@@ -79,7 +79,6 @@ class M20MonitorTests(unittest.TestCase):
         stack = ExitStack()
         self.addCleanup(stack.close)
         self.clock = stack.enter_context(patch("time.monotonic", return_value=100.0))
-        stack.enter_context(patch.dict(os.environ, M20_CORE_FASTDDS_PROFILE="/opt/phanthy-motus/dds-local.xml"))
         stack.enter_context(patch.dict(sys.modules, {
             "drdds.msg": Mock(), "nav_msgs.msg": Mock(Odometry=type("Odometry", (), {})), "sensor_msgs.msg": Mock(PointCloud2=object),
             "std_msgs.msg": Mock(String=SimpleNamespace, UInt8MultiArray=object), "rclpy.node": Mock(), "rclpy.qos": Mock(),
@@ -92,8 +91,27 @@ class M20MonitorTests(unittest.TestCase):
         self.writers = self.nodes.robot.count_publishers
         self.writers.return_value = 1
         self.receive = {c.args[1]: c.args[2] for c in self.nodes.robot.create_subscription.call_args_list}
-        self.queues = {topic.split("/")[-1]: q for q, topic, *_ in self.nodes.core._lanes}
+        self.queues = {topic.removeprefix("/test/lynx_m20/"): q for q, topic, *_ in self.nodes.core._lanes}
         self.observe = self.nodes.stream_observation
+
+    def test_query_does_not_invalidate_or_republish(self):
+        def no_writers(topic):
+            self.assertFalse(self.nodes.lock.locked())
+            return 0
+
+        card = m20.M20StatePlugin(self.nodes)
+        self.receive["/HES_STATUS"]({"value": 0})
+        self.assertEqual({"value": 0}, self.queues["hard_estop"].get_nowait())
+        self.writers.side_effect = no_writers
+        before = self.nodes.snapshot()
+        for action in ("info", "read"):
+            result = card.dispatch(action, {"_tool_name": "hard_estop"})
+            self.assertEqual("no_publisher", result["data_status"])
+            self.assertEqual(["/test/lynx_m20/hard_estop", "/test/lynx_m20/monitor/hard_estop"],
+                             [port["topic"] for port in result["topic_out"]])
+        self.assertEqual(before, self.nodes.snapshot())
+        self.receive["/HES_STATUS"]({"value": 0})
+        self.assertEqual(1, self.queues["monitor/hard_estop"].qsize())
 
     def test_estop_reconnect_and_partial_reports(self):
         def report(**fields):
@@ -101,16 +119,15 @@ class M20MonitorTests(unittest.TestCase):
 
         self.receive["/HES_STATUS"]({"value": 0})
         self.nodes._publish_monitor_frames()
-        frames = self.queues["hard_estop"]
+        frames = self.queues["monitor/hard_estop"]
         self.assertEqual(frames.get_nowait(), frames.get_nowait())
         self.clock.return_value += 50
-        self.assertEqual({"value": 0}, self.observe("hard_estop")["sample"])
-        self.writers.return_value = 0
+        self.assertEqual("last_known", self.observe("hard_estop")["data_status"])
         report(HES=1, Charge=0)
         self.assertEqual({"value": 1}, self.observe("hard_estop")["sample"])
-        snapshot = self.nodes.snapshot()
-        self.assertEqual({"value": 0}, snapshot["hard_estop"])
-        self.assertEqual("last_known", snapshot["stream_status"]["hard_estop"]["state"])
+        self.writers.return_value = 0
+        self.nodes._publish_monitor_frames()
+        self.assertEqual({"value": 0}, self.nodes.snapshot()["hard_estop"])
         self.clock.return_value += 1
         self.writers.return_value = 1
         report(Charge=1)
@@ -125,9 +142,10 @@ class M20MonitorTests(unittest.TestCase):
     def test_charge_fault_and_recovery_before_timer(self):
         for code in (35, 35, 0):
             self.receive["/CHARGE_STATUS"]({"state": 2, "error_code": code})
-        frames = self.queues["charge_status"]
-        self.assertEqual([35, 0], [frames.get_nowait()["error_code"] for _ in range(2)])
+        frames = self.queues["monitor/charge_status"]
+        self.assertEqual([35, 0], [frames.get_nowait()["sample"]["error_code"] for _ in range(2)])
         self.assertTrue(frames.empty())
+        self.assertEqual({"state": 2, "error_code": 0}, self.queues["charge_status"].get_nowait())
 
     def test_partial_gps_after_heartbeat_reply_and_dds_recovery(self):
         gps = {"FixQuality": 0, "Latitude": 0.0, "Longitude": 0.0, "Altitude": float("inf")}
@@ -137,31 +155,35 @@ class M20MonitorTests(unittest.TestCase):
         self.nodes.native._tcp = Mock(recv=Mock(side_effect=[frames]))
         self.nodes.native.request(100, 100)
         self.nodes._publish_monitor_frames()
-        frame = self.queues["gps"].get_nowait()
+        self.assertTrue(self.queues["gps"].empty())
+        frame = self.queues["monitor/gps"].get_nowait()
         self.assertEqual(("no_fix", "basic_server:1002:5"), (frame["fix_status"], frame["source"]))
-        self.assertIsNone(frame["data"]["latitude"])
+        self.assertIsNone(frame["sample"]["data"]["latitude"])
         self.assertEqual(0.0, self.observe("gps")["sample"]["data"]["latitude"])
         self.receive["/GPS"]({"data": {"fixquality": 2, "speed": 0.0, "altitude": float("-inf")}})
         sample = m20.M20StatePlugin(self.nodes).dispatch("gps", {"_tool_name": "gps"})["sample"]
         self.assertEqual({"data": {"fixquality": 2, "speed": 0.0, "altitude": None}}, sample)
+        self.assertEqual(sample, self.queues["gps"].get_nowait())
         self.clock.return_value += 6
         self.assertEqual("stale", self.observe("gps")["data_status"])
 
     def test_motion_feedback_and_simultaneous_events_use_fifo(self):
         events = self.queues["motion_events"]
         motion = self.receive["/MOTION_INFO"]
-        motion({"data": {"motion_state": {"state": 1}, "gait_state": {"gait": 2}, "vel_x": float("nan")}})
+        motion({"data": {"motion_state": {"state": 1}, "gait_state": {"gait": 2}, "source": "vendor", "vel_x": float("nan")}})
         self.nodes._publish_monitor_frames()
-        feedback = events.get_nowait()
-        self.assertEqual(("motion_feedback", 0, None), (feedback["event"], feedback["seq"], feedback["vel_x"]))
-        self.assertIn("timestamp", feedback)
+        feedback = m20.M20MotionEventsPlugin(self.nodes).dispatch("read", {})["feedback"]
+        self.assertEqual("/MOTION_INFO", feedback["source"])
+        self.assertEqual("vendor", feedback["sample"]["data"]["source"])
+        self.assertIsNone(feedback["sample"]["data"]["vel_x"])
         motion({"data": {"motion_state": {"state": 0}, "gait_state": {"gait": 0}}})
+        self.clock.return_value += 2
         self.nodes._publish_monitor_frames()
         for seq, name in enumerate(("motion_state_changed", "gait_changed"), 1):
             event = events.get_nowait()
             self.assertEqual((seq, name, 0), (event["seq"], event["event"], event["current"]))
+            self.assertEqual({"event", "seq", "timestamp", "previous", "current", "confirmed"}, set(event))
         self.assertTrue(events.empty())
-        self.assertEqual("motion_stop", self.nodes.publish_motion_event("motion_stopped")["type"])
 
 
 class LynxM20ContractTests(unittest.TestCase):
