@@ -141,8 +141,6 @@ struct Sample {
   Clock::time_point captured{};
   std::array<double, 16> O_T_EE{};
   std::array<double, 16> F_T_EE{};
-  std::array<double, 6> O_F_ext{};
-  fr3::Joints tau_ext{};
 };
 
 // Single SDK producer, single stdout consumer. A full queue drops telemetry;
@@ -203,7 +201,7 @@ class Session {
     const auto now = Clock::now();
     if (now < next_sample_) return;
     samples_.push({state.q, state.q_d, state.dq, state.tau_J, static_cast<int>(state.robot_mode),
-                   now, state.O_T_EE, state.F_T_EE, state.O_F_ext_hat_K, state.tau_ext_hat_filtered});
+                   now, state.O_T_EE, state.F_T_EE});
     next_sample_ = now + std::chrono::microseconds(33333);
   }
 
@@ -238,10 +236,6 @@ class Session {
           write_array(std::cout, "O_T_EE", current.O_T_EE);
           std::cout << ',';
           write_array(std::cout, "F_T_EE", current.F_T_EE);
-          std::cout << ',';
-          write_array(std::cout, "O_F_ext_hat_K", current.O_F_ext);
-          std::cout << ',';
-          write_array(std::cout, "tau_ext_hat_filtered", current.tau_ext);
           const auto ns = [](Clock::time_point t) {
             return std::chrono::duration_cast<std::chrono::nanoseconds>(t.time_since_epoch()).count();
           };

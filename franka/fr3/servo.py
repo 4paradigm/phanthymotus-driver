@@ -106,8 +106,7 @@ def build_descriptor(
             "max_obs_age_ms": MAX_OBS_AGE_MS,
             "max_command_ttl_ms": MAX_COMMAND_TTL_MS,
         },
-        # Explicitly null until native O_F_ext_hat_K / tau_ext_hat_filtered
-        # protection is wired into ControlSink.
+        # This card has no measured force or torque limits in ControlSink.
         "force_torque": None,
     }
     # fr3.urdf is an arm-only 7-joint visualization chain without a Franka Hand
@@ -809,8 +808,8 @@ class FrankaServoPlugin:
             except Exception as exc:
                 if stop_event.is_set():
                     break
-                log.warning("[fr3-servo] ROS spin error: %s", exc)
-                time.sleep(0.05)
+                self._record_callback_error("ros_spin_error", exc)
+                stop_event.wait(0.05)
 
     def _tick(self):
         with self._command_lock:

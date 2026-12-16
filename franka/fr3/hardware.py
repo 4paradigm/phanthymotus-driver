@@ -430,15 +430,6 @@ class RobotSession:
                         any(type(v) not in (int, float) or not math.isfinite(v) for v in pose)):
                     raise ValueError(f"Reader {name} must contain sixteen finite numbers")
                 sample[name] = list(pose)
-        if "O_F_ext_hat_K" in record:
-            wrench = record["O_F_ext_hat_K"]
-            if (not isinstance(wrench, list) or len(wrench) != 6 or
-                    any(type(v) not in (int, float) or not math.isfinite(v) for v in wrench)):
-                raise ValueError("Reader O_F_ext_hat_K must contain six finite numbers")
-            sample["O_F_ext_hat_K"] = list(wrench)
-        if "tau_ext_hat_filtered" in record:
-            sample["tau_ext_hat_filtered"] = _joints(
-                record["tau_ext_hat_filtered"], "Reader tau_ext_hat_filtered")
         with self._lock:
             if self._stop.is_set() or self._connection_broken:
                 return False

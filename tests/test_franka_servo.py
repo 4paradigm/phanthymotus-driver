@@ -123,6 +123,26 @@ class FrankaServoTests(unittest.TestCase):
         self.assertEqual(len(captured.output), 2)
         self.assertNotIn("PRIVATE", "\n".join(captured.output))
 
+    def test_persistent_ros_executor_failures_are_counted_and_sampled(self):
+        stop = mock.Mock()
+        calls = iter(range(106))
+
+        def spin_once(timeout_sec):
+            if next(calls) == 105:
+                stop.is_set.return_value = True
+                return
+            raise RuntimeError("PRIVATE\nexception detail")
+
+        stop.is_set.return_value = False
+        executor = mock.Mock(spin_once=spin_once)
+        with self.assertLogs("franka.fr3.servo", level="WARNING") as captured:
+            self.plugin._spin_loop(executor, stop)
+        self.assertEqual(stop.wait.call_count, 105)
+        self.assertEqual(self.plugin._callback_error_count, 105)
+        self.assertEqual(len(captured.output), 2)
+        self.assertTrue(all("ros_spin_error" in entry for entry in captured.output))
+        self.assertNotIn("PRIVATE", "\n".join(captured.output))
+
     def test_descriptor_conforms_to_motus_control_1(self):
         raw = build_descriptor(30.0, include_gripper=True)
         parsed = parse_descriptor(raw)
