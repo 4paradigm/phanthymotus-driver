@@ -210,7 +210,7 @@ def test_micro_preview_and_one_round_trip(pair, monkeypatch):
     with pytest.raises(ValueError):
         execute(source, "execute_micro_z")
     preview = source.dispatch("run_test", {})
-    assert preview["peak"][2] == pytest.approx(POSE[2] + 0.010)
+    assert preview["peak"][2] == pytest.approx(POSE[2] + 0.025)
     source._tick()
     assert servo._take() is None
     action_id = execute(source, "execute_micro_z")
@@ -219,7 +219,7 @@ def test_micro_preview_and_one_round_trip(pair, monkeypatch):
     actual = POSE
     heights = []
     tick_period = 0.05
-    for i in range(410):
+    for i in range(1010):
         now = 10.1 + i * tick_period
         servo._report(state="running", actual_tcp=actual, actual_tcp_stamp_ms=int(time.time() * 1000))
         source._tick()
@@ -227,9 +227,9 @@ def test_micro_preview_and_one_round_trip(pair, monkeypatch):
         assert actual[:2] + actual[3:] == list(POSE[:2] + POSE[3:])
         heights.append(actual[2] - POSE[2])
     assert min(heights) >= 0
-    assert max(heights) == pytest.approx(0.010)
-    assert heights[200] == pytest.approx(0.010)
-    assert heights[400:] == [0.0] * 10
+    assert max(heights) == pytest.approx(0.025)
+    assert heights[500] == pytest.approx(0.025)
+    assert heights[1000:] == [0.0] * 10
     assert max(abs(b - a) / tick_period for a, b in zip(heights, heights[1:])) < 0.0016
     now += 0.06
     servo._report(state="paused", reason="TCP command stream expired", stop_confirmed=True)

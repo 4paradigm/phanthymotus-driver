@@ -17,8 +17,8 @@ from .arm_teach import AcceptedTeachAction, core_tls_context, notify_core
 class EefTestSource:
     PREFIX = "eef_test_source"
     MODES = ("preview", "missing_obs", "stale_obs", "hold", "micro_z")
-    LIFT_M = 0.010
-    PERIOD_S = 20.0
+    LIFT_M = 0.025
+    PERIOD_S = 50.0
     START_TIMEOUT_S = 8.0
     HOLD_S = 2.0
     MOTION = {"execute_hold": "hold", "execute_micro_z": "micro_z"}
@@ -55,7 +55,8 @@ class EefTestSource:
                                     "description": "确认本次实机动作，已核对选臂、净空和急停"}})
         for action in self.MOTION:
             schema["x-action-params"][action]["required"] = ["confirm"]
-        schema["x-completion"] = {"actions": list(self.MOTION), "timeout": 50}
+        # Include setup, the full round trip, and stop confirmation.
+        schema["x-completion"] = {"actions": list(self.MOTION), "timeout": 80}
         for action in ("start", "stop", "info"):
             schema["x-action-params"].pop(action)
         schema.update({"x-is-dangerous": True,
