@@ -27,6 +27,11 @@ WATCHDOG_MS = 500
 MAX_OBS_AGE_MS = 600
 MAX_SPEED = (0.20, 0.25)
 MAX_LEAD_RAD = 0.05
+SOFT_MARGIN_RAD = 0.03
+SOFT_LIMITS = {
+    name: (JOINT_LIMITS[name][0] + SOFT_MARGIN_RAD, JOINT_LIMITS[name][1] - SOFT_MARGIN_RAD)
+    for name in JOINTS
+}
 CONFIG_LIMITS = {"max_wy": MAX_SPEED[0], "max_wz": MAX_SPEED[1], "max_lead_deg": math.degrees(MAX_LEAD_RAD)}
 CONFIG_DESCRIPTIONS = {
     "max_wy": "俯仰角速度上限（rad/s）",
@@ -270,7 +275,7 @@ class Plugin:
                 "control_interface": copy.deepcopy(self._descriptor),
                 "subscription": self._subscription, "hold_status": self._hold_status,
                 "joint_limits_rad": limits_for(JOINTS),
-                "soft_limits_rad": {name: JOINT_LIMITS[name] for name in JOINTS},
+                "soft_limits_rad": dict(SOFT_LIMITS),
                 "actual_rad": self._feedback(),
                 "target_rad": dict(self._target) if self._target is not None else None,
                 "last_verdict": self._last_verdict, "reason": self._reason,
@@ -396,9 +401,11 @@ class Plugin:
         target = {}
         for name, speed, sign, was_moving in zip(JOINTS, values[4:], self._signs, self._moving_axes):
             position = actual[name]
-            lo, hi = JOINT_LIMITS[name]
-            lo = max(lo, position - lead)
-            hi = min(hi, position + lead)
+            lo, hi = SOFT_LIMITS[name]
+            # Inside the margin, allow holding or moving inward at the commanded
+            # rate without forcing a jump to the soft boundary.
+            lo = max(min(lo, position), position - lead)
+            hi = min(max(hi, position), position + lead)
             if speed:
                 target[name] = _clamp(previous[name] + sign * speed * dt, lo, hi)
             else:
