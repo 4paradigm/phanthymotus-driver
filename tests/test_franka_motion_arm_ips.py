@@ -1,8 +1,9 @@
 """Joint/Hand routing from the shared controller configuration."""
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / 'franka/fr3')]
@@ -77,6 +78,28 @@ class MotionArmIPTests(unittest.TestCase):
 
 class StandaloneHostTests(unittest.TestCase):
     """A host without the controller's pinned key keeps working the old way."""
+
+    def test_capture_wiring_uses_the_registered_camera_and_core_executor(self):
+        executor = object()
+        camera, capture = Mock(), Mock()
+        for enabled, core in ((True, executor), (False, executor), (True, None)):
+            with self.subTest(enabled=enabled, core=core is not None):
+                settings = {"enabled": enabled, "fps": 10}
+                ros2 = SimpleNamespace(executor_core=core)
+                with patch("franka.fr3.camera.ExtCameraPlugin", return_value=camera) as camera_factory, \
+                     patch("franka.fr3.vision_capture.VisionCapturePlugin", return_value=capture) as capture_factory:
+                    cards = joints.device.build_plugins(
+                        {"motion_arm_ips": OLD, "vision_capture": settings}, "franka",
+                        ros2, access_configured=lambda: False)
+                camera_factory.assert_called_once_with({}, "franka", ros2)
+                self.assertIn(camera, cards)
+                if enabled and core is not None:
+                    capture_factory.assert_called_once_with(settings, executor, camera)
+                    self.assertIn(capture, cards)
+                    self.assertLess(cards.index(camera), cards.index(capture))
+                else:
+                    capture_factory.assert_not_called()
+                    self.assertNotIn(capture, cards)
 
     def test_without_controller_access_cards_take_a_robot_ip(self):
         cards = joints.device.build_plugins(

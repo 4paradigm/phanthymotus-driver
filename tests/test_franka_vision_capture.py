@@ -136,12 +136,12 @@ def test_cancel_wins_before_publish_and_releases_gate(capture, monkeypatch, tmp_
     started = threading.Event()
     allow_encode_finish = threading.Event()
 
-    def fake_encode(take, temporary):
+    def fake_encode(session, source, temporary):
         temporary.parent.mkdir()
         temporary.write_bytes(b"encoded")
         started.set()
         assert allow_encode_finish.wait(2)
-        return {"ok": True, "file_path": str(take.destination)}
+        return {"captured_at": "test", "duration_s": session.duration_s, "frames": 1}
 
     monkeypatch.setattr(card, "_encode", fake_encode)
     monkeypatch.setattr(card, "_encoder_available", lambda: True)
@@ -151,11 +151,11 @@ def test_cancel_wins_before_publish_and_releases_gate(capture, monkeypatch, tmp_
     assert card.dispatch("record_video", {})["code"] == "RECORD_IN_PROGRESS"
     assert card.dispatch("config", {"external_instance_id": "other"})["code"] == "RECORD_IN_PROGRESS"
     with card._lock:
-        take = card._recording
+        session = card._recorder.active
     cancelled = []
     worker = threading.Thread(target=lambda: cancelled.append(card.dispatch("cancel", {})))
     worker.start()
-    assert take.cancel.wait(1)
+    assert session.cancel_event.wait(1)
     allow_encode_finish.set()
     assert wait_terminal(card, notify, result)[0] == "cancelled"
     worker.join(timeout=2)
@@ -240,3 +240,13 @@ def test_tls_keeps_ca_verification_and_checks_ack(monkeypatch):
     assert json.loads(request.data)["status"] == "cancelled"
     with pytest.raises(RuntimeError, match="acknowledge"):
         media.VisionCapturePlugin._notify_core("another-id", "completed", {})
+
+
+def test_media_path_resolves_to_the_core_data_mount(monkeypatch):
+    monkeypatch.setenv("PHANTHY_CHANNEL_OUTPUT_DIR", "/unrelated")
+    source = media.Source("wrist", "RGB", "/rgb", "wrist_optical", object(), 15)
+    for folder, name, kind in (("photos", "test.jpg", "photo"), ("videos", "test.mp4", "video")):
+        path = media.DEFAULT_OUTPUT / folder / name
+        result = media.VisionCapturePlugin._media(path, source, kind, "test")
+        assert result["file_path"] == str(path)
+        assert result["channel_reply_path"] == f"/work/resource/vision_capture/franka/fr3/{folder}/{name}"
