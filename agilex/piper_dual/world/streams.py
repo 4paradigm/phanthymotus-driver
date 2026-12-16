@@ -117,10 +117,10 @@ class Streams:
 def stationary(history, stamp):
     window = [(t, q) for t, q in history if stamp - 0.55 <= t <= stamp + 0.15]
     if len(window) < 4 or stamp - window[0][0] < 0.35 or abs(window[-1][0] - stamp) > 0.15:
-        raise ValueError("等待与画面时间匹配的连续关节反馈")
+        raise ValueError("Insufficient joint feedback near the wrist image timestamp.")
     times, angles = zip(*window)
     if max(np.diff(times)) > 0.22 or np.max(np.ptp(angles, axis=0)) > np.deg2rad(0.25):
-        raise ValueError("等待手臂停稳")
+        raise ValueError("Joint feedback has gaps or the arm has not settled.")
     return np.mean(angles, axis=0)
 
 

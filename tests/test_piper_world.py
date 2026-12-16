@@ -124,6 +124,34 @@ def board():
     return np.pad(np.kron(pattern, np.ones((30, 30))) * 255, 30, constant_values=255).astype(np.uint8)
 
 
+def test_wrist_fallback_preserves_corner_order_and_rejects_partial_board():
+    gray = board()
+    with patch.object(cv2, "findChessboardCorners", wraps=cv2.findChessboardCorners) as classic:
+        reference = geo.detect(gray)
+        classic.assert_not_called()
+    with patch.object(cv2, "findChessboardCornersSB", return_value=(False, None)):
+        with patch.object(cv2, "cornerSubPix", wraps=cv2.cornerSubPix) as refine:
+            np.testing.assert_allclose(geo.detect(gray), reference, atol=0.5)
+            refine.assert_called_once()
+        flipped = cv2.flip(gray, -1)
+        np.testing.assert_allclose(geo.detect(flipped), np.array(gray.shape[::-1]) - 1 - reference, atol=0.5)
+        assert geo.detect(gray[:, :200]) is None
+
+
+def test_wrist_sampling_distinguishes_missed_board_timing_and_drift():
+    session = Session(WIDTH)
+    pixels = np.zeros((54, 2))
+    for stamp, points, reason in (
+        (1, None, "Right wrist could not detect"),
+        (2, pixels, "two consecutive"),
+        (2, pixels, "frames repeated"),
+        (2.2, pixels + 2, "corner drift 2.83 px"),
+    ):
+        with pytest.raises(ValueError, match=reason):
+            session._stable("right", (stamp, (640, 480), points))
+    assert session._stable("right", (2.4, (640, 480), pixels + 2))[0] == 2.4
+
+
 def test_automatic_lens_and_arm_sampling():
     session = Session(WIDTH)
     jpg = cv2.imencode(".jpg", board())[1].tobytes()
@@ -141,16 +169,16 @@ def test_automatic_lens_and_arm_sampling():
     history = [(t / 10, np.zeros(6)) for t in range(96, 102)]
     p = project(np.linalg.inv(FRONT) @ BOARD)
     session._arm("left", history, 10, 10, p, p)
-    with pytest.raises(ValueError, match="重复"):
+    with pytest.raises(ValueError, match="Duplicate pose"):
         session._arm("left", history, 10, 10, p, p)
-    with pytest.raises(ValueError, match="变化"):
+    with pytest.raises(ValueError, match="Board moved"):
         session._arm("right", history, 10, 10, p, p + 20)
-    with pytest.raises(ValueError, match="同步"):
+    with pytest.raises(ValueError, match="timestamps differ"):
         session._arm("right", history, 10, 9, p, p)
     history[-1][1][3] = 0.07
-    with pytest.raises(ValueError, match="停稳"):
+    with pytest.raises(ValueError, match="not settled"):
         stationary(history, 10)
-    with pytest.raises(ValueError, match="反馈"):
+    with pytest.raises(ValueError, match="joint feedback"):
         stationary(history[:1], 10)
 
 
@@ -369,7 +397,7 @@ def test_reuse_mounts_and_independent_holdouts():
     assert session.candidate["base_spacing_mm"] == pytest.approx(660)
     assert session.candidate["holdout"]["right"][-1]["mm"] == pytest.approx(12)
     assert session.candidate["link6_from_camera"] == session.mounts
-    with pytest.raises(ValueError, match="分辨率"):
+    with pytest.raises(ValueError, match="Right wrist resolution changed"):
         session._stable("right", (1, (1280, 720), board()))
 
 
@@ -642,6 +670,31 @@ def test_failed_preflight_never_submits_a_target(bench, monkeypatch, problem):
     with pytest.raises(RuntimeError):
         card.dispatch_sync("auto_calibrate", {"station": station, "width_mm": 200})
     assert not calls
+
+
+def test_last_wrist_pose_timeout_reports_intermittent_detections_and_keeps_profile(bench, monkeypatch):
+    from agilex.piper_dual.world import automatic
+
+    card, station, calls, _ = bench
+    saved = card.path.read_bytes()
+    observe = automatic.observe
+    count = 0
+
+    def intermittent(images, views):
+        nonlocal count
+        detections = observe(images, views)
+        if len(calls) == 15 and "right" in views:
+            count += 1
+            if count % 2:
+                detections["right"] = (*detections["right"][:2], None)
+        return detections
+
+    monkeypatch.setattr(automatic, "observe", intermittent)
+    with pytest.raises(RuntimeError, match="Right arm, pose 6/6 timed out. Right wrist"):
+        card.dispatch_sync("auto_calibrate", {"station": station, "width_mm": 200})
+    assert count > 2 and len(calls) == 15
+    assert f"Right wrist detected the board in {count // 2}/{count} checks" in card.frame()[1]["提示"]
+    assert card.path.read_bytes() == saved
 
 
 def test_unconfirmed_hold_stops_sequence_and_warns_operator(bench, monkeypatch):

@@ -13,6 +13,7 @@ owns two CAN receivers, one per arm. Its four sensor cards share those
 runtimes with a single interruptible actuator. The two wrist cameras and
 joint publishers are local. A fixed front RGB camera provides the shared
 reference stream. All five streams use the same host clock and DDS domain.
+The ARM64 image uses the PiPER runtime from `release.261210.19daebd`.
 
 Use [config.yaml](config.yaml) to assign the physical sides as viewed by the
 operator. The defaults are `can_a` and `can_b`. If needed, mount a replacement
@@ -82,6 +83,13 @@ all six held-out poses passed and the new profile was written. Each of the
 last three poses per arm must be within 30 mm and 3 degrees of forward
 kinematics. Reopen the 3D viewer to reload the fixed mounts. A failed run
 leaves `dual_world.json` in place.
+
+If the sector-based detector misses an oblique view, the driver tries the
+classic OpenCV checkerboard detector with subpixel refinement. Both paths
+require all 54 corners in the same order. Sampling needs two consecutive
+detections with mean corner drift at most 1.5 pixels. A timeout names the
+arm, pose and failed check. Intermittent wrist detections include the number
+of successful checks. Verify the arm positions before starting a new run.
 
 | Topic suffix | Display |
 | --- | --- |

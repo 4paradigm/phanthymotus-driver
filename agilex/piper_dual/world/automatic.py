@@ -138,8 +138,9 @@ class Sequence:
         self.check()
         now = time.time()
         joints, images = self.streams.snapshot(now)
-        if any(v not in images for v in geo.VIEWS):
-            raise RuntimeError("A camera stream is stale")
+        for view in geo.VIEWS:
+            if view not in images:
+                raise RuntimeError(f"{view.title()} camera stream is stale.")
         for s, history in joints.items():
             if not history or now - history[-1][0] > MAX_FEEDBACK_AGE:
                 raise RuntimeError(f"{s}: stale joint feedback")
@@ -208,13 +209,15 @@ class Sequence:
             self.cancel.wait(0.25)
 
     def front(self, detection):
-        if detection is None or detection[2] is None:
-            raise RuntimeError("Show the entire checkerboard in the front camera")
+        if detection is None:
+            raise RuntimeError("Front camera image unavailable.")
+        if detection[2] is None:
+            raise RuntimeError("Front camera could not detect the full board.")
         _, size, pixels = detection
         if size != self.session.sizes["front"]:
             raise RuntimeError("Front camera resolution changed")
         if separation(self.session.anchor, pixels) > 3:
-            raise RuntimeError("Board moved during calibration")
+            raise RuntimeError("Board moved in the front camera during calibration.")
 
     def check_view(self, images):
         names = ["front"]
@@ -260,22 +263,34 @@ class Sequence:
 
     def sample(self, side):
         views = ["front", side]
+        index = len(self.session.samples[side]) + 1
+        point = f"{side.title()} arm, pose {index}/{len(self.paths[side])}"
         self.session.previous.clear()
         deadline = time.monotonic() + 6
-        message = "Waiting for a stable image"
+        message = "No image pair available."
+        hits = attempts = 0
         while time.monotonic() < deadline:
-            joints, images = self.feedback()
-            detections = observe(images, views)
-            self.front(detections["front"])
+            try:
+                joints, images = self.feedback()
+                detections = observe(images, views)
+                self.front(detections["front"])
+            except RuntimeError as exc:
+                raise RuntimeError(f"{point}. {exc}") from exc
+            attempts += 1
+            wrist_view = detections[side]
+            if wrist_view is not None and wrist_view[2] is not None:
+                hits += 1
             try:
                 front_stamp, pixels = self.session._stable("front", detections["front"])
-                stamp, wrist = self.session._stable(side, detections[side])
+                stamp, wrist = self.session._stable(side, wrist_view)
                 self.session._arm(side, joints[side], stamp, front_stamp, wrist, pixels, self.expected[side])
                 return
             except ValueError as exc:
                 message = str(exc)
             self.cancel.wait(0.15)
-        raise RuntimeError(f"{side}: {message}")
+        if 0 < hits < attempts:
+            message = f"{side.title()} wrist detected the board in {hits}/{attempts} checks. {message}"
+        raise RuntimeError(f"{point} timed out. {message}")
 
     def move(self, side, target):
         other = "right" if side == "left" else "left"

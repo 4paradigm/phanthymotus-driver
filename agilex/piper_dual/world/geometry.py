@@ -64,7 +64,17 @@ def points(width_mm):
 def detect(gray):
     found, corners = cv2.findChessboardCornersSB(gray, PATTERN)
     if not found:
-        return None
+        # An oblique wrist view can lose the SB grid even with all squares visible.
+        found, corners = cv2.findChessboardCorners(gray, PATTERN)
+        if not found:
+            return None
+        corners = cv2.cornerSubPix(
+            gray,
+            corners,
+            (4, 4),
+            (-1, -1),
+            (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_MAX_ITER, 30, 0.001),
+        )
     # The 10 x 7 board has a black and a white short-edge start. Canonicalize
     # the origin via two interior squares, even with a wrist turned upside down.
     grid = corners.reshape(6, 9, 2)

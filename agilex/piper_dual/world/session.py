@@ -58,16 +58,24 @@ class Session:
         }
 
     def _stable(self, view, detection):
+        camera = "Front camera" if view == "front" else f"{view.title()} wrist"
         if detection is None or detection[2] is None:
             self.previous.pop(view, None)
-            raise ValueError("画面不可用" if detection is None else "请露出完整棋盘")
+            if detection is None:
+                raise ValueError(f"{camera} image unavailable.")
+            raise ValueError(f"{camera} could not detect the full board. Check visibility and glare.")
         stamp, size, pixels = detection
         if size != self.sizes.setdefault(view, size):
-            raise ValueError("分辨率已变，请重新初始化相机")
+            raise ValueError(f"{camera} resolution changed. Repeat camera setup.")
         previous = self.previous.get(view)
         self.previous[view] = stamp, pixels
-        if not previous or not 0 < stamp - previous[0] < 1.5 or separation(previous[1], pixels) > 1.5:
-            raise ValueError("等待棋盘稳定")
+        if previous is None:
+            raise ValueError(f"{camera} needs two consecutive full board detections.")
+        if not 0 < stamp - previous[0] < 1.5:
+            raise ValueError(f"{camera} frames repeated or arrived too far apart.")
+        drift = separation(previous[1], pixels)
+        if drift > 1.5:
+            raise ValueError(f"{camera} corner drift {drift:.2f} px exceeds 1.5 px.")
         return stamp, pixels
 
     def capture_lenses(self, detections):
@@ -93,16 +101,16 @@ class Session:
 
     def _arm(self, view, history, stamp, front_stamp, pixels, front, target=None):
         if abs(stamp - front_stamp) > 0.25:
-            raise ValueError("等待全局相机与腕部画面同步")
+            raise ValueError("Front and wrist timestamps differ by more than 250 ms.")
         if self.anchor is not None and separation(self.anchor, front) > 3:
-            raise ValueError("全局棋盘位置已变化，请恢复原位或重采双臂")
+            raise ValueError("Board moved in the front camera during calibration.")
         q = stationary(history, stamp)
         if target is not None and np.max(np.abs(np.degrees(q) - target)) > 1.0:
-            raise ValueError("等待手臂在目标位置停稳")
+            raise ValueError("Arm is outside the target pose tolerance.")
         fk = geo.chain(q)[-1]
         for old, _ in self.samples[view]:
             if np.linalg.norm(fk[:3, 3] - old[:3, 3]) < 15 and geo.angle_deg(fk[:3, :3].T @ old[:3, :3]) < 5:
-                raise ValueError("姿态重复，请改变手腕朝向")
+                raise ValueError("Duplicate pose. Check the sampling route.")
         camera = geo.board_pose(pixels, self.cameras[view], self.width)
         if self.anchor is None:
             self.anchor = front
