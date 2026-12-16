@@ -188,8 +188,10 @@ can be used as a precision target. This follows the upstream
 ## Locomotion servo card
 
 `loco_servo` is a separate actuator for an incoming `control/velocity` stream.
-It defaults to `/actucore/navi/cmd` on agent-core's domain 42 and accepts JSON
-`std_msgs/String` messages using the shared `motus.control/1` twist contract:
+Its `start` action requires an explicit `input_topic` (or `input_topics`) wired
+from a `control/velocity` producer on agent-core's domain 42 (for example
+`/actucore/navi/cmd`), and accepts JSON `std_msgs/String` messages using the
+shared `motus.control/1` twist contract:
 
 ```json
 {

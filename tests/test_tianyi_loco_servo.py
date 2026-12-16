@@ -208,7 +208,7 @@ def setup(monkeypatch):
 
 def start(setup, **config):
     plugin = setup.create(**config)
-    assert plugin.dispatch("start", {})["state"] == "running"
+    assert plugin.dispatch("start", {"input_topic": "/actucore/navi/cmd"})["state"] == "running"
     setup.clock.advance()
     return plugin
 
@@ -239,7 +239,7 @@ def test_startup_is_inert_and_domain_routing_is_correct(setup):
     assert not setup.ros.executor_core.nodes
     assert not setup.ros.executor_tianyi.nodes
     assert plugin.dispatch("info", {})["state"] == "idle"
-    assert plugin.dispatch("start", {})["state"] == "running"
+    assert plugin.dispatch("start", {"input_topic": "/actucore/navi/cmd"})["state"] == "running"
     core = setup.ros.executor_core.nodes[0]
     assert core.context is setup.ros.ctx_core
     assert core.subscriptions[0][1] == "/actucore/navi/cmd"
@@ -249,6 +249,18 @@ def test_startup_is_inert_and_domain_routing_is_correct(setup):
     assert plugin._info()["output_topic"] is None
     assert not plugin._backend.messages
     assert "LocoServoPlugin" not in (DRIVER / "main.py").read_text().split("_ALWAYS_START =", 1)[1].split("}", 1)[0]
+
+
+def test_start_requires_explicit_input_topic(setup):
+    assert not hasattr(setup.module, "INPUT_TOPIC")
+    plugin = setup.create()
+    for bad in ({}, {"input_topic": ""}, {"input_topic": "   "},
+                {"input_topic": "relative/cmd"}, {"input_topics": []}):
+        res = plugin.dispatch("start", bad)
+        assert res["state"] == "error"
+        assert "input_topic" in res["error"]
+    assert not setup.ros.executor_core.nodes
+    assert plugin._backend is None
 
 
 def test_declared_footprint_is_reported_and_survives_live_reconfiguration(setup):
@@ -499,7 +511,7 @@ def test_stop_joins_outside_state_lock_and_blocks_restart_until_old_worker_exits
         stopper.start()
         assert stopping.wait(1)
         assert plugin.dispatch("info", {})["state"] == "stopping"
-        assert plugin.dispatch("start", {})["state"] == "error"
+        assert plugin.dispatch("start", {"input_topic": "/actucore/navi/cmd"})["state"] == "error"
         release.set()
         stopper.join(2)
         assert not stopper.is_alive()
@@ -535,7 +547,7 @@ def test_paused_worker_resumes_only_on_fresh_input_and_restarts_without_thread_l
     assert plugin.dispatch("stop", {})["state"] == "idle"
     assert not old_worker.is_alive()
     for _ in range(3):
-        assert plugin.dispatch("start", {})["state"] == "running"
+        assert plugin.dispatch("start", {"input_topic": "/actucore/navi/cmd"})["state"] == "running"
         setup.launch_controller(plugin)
         current = plugin._controller_thread
         old_callback(types.SimpleNamespace(data=json.dumps(command(setup, seq=3))))
@@ -559,7 +571,7 @@ def test_join_timeout_preserves_resources_and_blocks_new_worker(setup, monkeypat
         assert entered.wait(1)
         assert plugin.dispatch("stop", {})["state"] == "error"
         assert plugin.dispatch("info", {})["state"] == "stopping"
-        assert plugin.dispatch("start", {})["state"] == "error"
+        assert plugin.dispatch("start", {"input_topic": "/actucore/navi/cmd"})["state"] == "error"
         assert plugin._backend is backend and backend.connected
         assert plugin._controller_thread is worker and worker.is_alive()
         release.set()
@@ -621,7 +633,7 @@ def test_worker_start_failure_cleans_ros_and_sdk_resources(setup, monkeypatch):
     def cannot_start(generation):
         raise RuntimeError("thread creation denied")
     monkeypatch.setattr(plugin, "_start_controller", cannot_start)
-    result = plugin.dispatch("start", {})
+    result = plugin.dispatch("start", {"input_topic": "/actucore/navi/cmd"})
     assert result["state"] == "error"
     assert "thread creation denied" in result["error"]
     assert not plugin._running and not plugin._nodes
@@ -761,7 +773,7 @@ def test_pause_config_and_restart_discard_pending_input_and_old_generation(setup
     assert plugin._info()["input_queue"]["pending"] == 0
     assert plugin._info()["input_queue"]["active"]
     plugin.stop()
-    plugin.dispatch("start", {})
+    plugin.dispatch("start", {"input_topic": "/actucore/navi/cmd"})
     setup.clock.advance()
     old_callback(types.SimpleNamespace(data=json.dumps(command(setup, seq=4))))
     assert plugin._info()["input_queue"]["pending"] == 0
@@ -895,7 +907,7 @@ def test_pause_resume_and_restart_drop_queued_callbacks_and_preserve_replay_prot
     assert old_node.destroyed
     assert not setup.ros.executor_core.nodes
     assert not setup.ros.executor_tianyi.nodes
-    plugin.dispatch("start", {})
+    plugin.dispatch("start", {"input_topic": "/actucore/navi/cmd"})
     setup.clock.advance()
     old_callback(types.SimpleNamespace(data=json.dumps(command(setup, seq=5))))
     assert not plugin._backend.messages
@@ -1247,7 +1259,7 @@ def test_partial_open_failure_cleans_nodes(setup, monkeypatch):
     def fail(*args):
         raise RuntimeError("publisher unavailable")
     monkeypatch.setattr(FakeBackend, "connect", fail)
-    assert plugin.dispatch("start", {})["state"] == "error"
+    assert plugin.dispatch("start", {"input_topic": "/actucore/navi/cmd"})["state"] == "error"
     assert not plugin._nodes
     assert not setup.ros.executor_core.nodes
     assert not setup.ros.executor_tianyi.nodes
@@ -1305,7 +1317,7 @@ def test_bundle_requires_manual_pause_before_explicit_motion_and_cancel_before_r
     bundle.start_all()
     servo = bundle._loco_servo
     try:
-        assert bundle.dispatch("loco_servo", {"action": "start"})["state"] == "running"
+        assert bundle.dispatch("loco_servo", {"action": "start", "input_topic": "/actucore/navi/cmd"})["state"] == "running"
         setup.clock.advance()
         send(servo, command(setup))
         assert bundle.dispatch("nav", {"action": "move_to"})["state"] == "error"
@@ -1339,7 +1351,7 @@ def test_yielded_stream_writes_nothing_including_zeros_during_other_motion(setup
 def test_refuses_start_when_explicit_base_owner_exists(setup):
     plugin = setup.create()
     plugin._conflict = lambda: "nav owns the chassis"
-    assert plugin.dispatch("start", {})["state"] == "error"
+    assert plugin.dispatch("start", {"input_topic": "/actucore/navi/cmd"})["state"] == "error"
     assert not setup.ros.executor_core.nodes
 
 
@@ -1369,7 +1381,7 @@ def test_unknown_tool_cannot_steal_base_ownership(setup, monkeypatch):
     try:
         assert bundle.dispatch("nav", {"action": "move_to"}) is None
         assert bundle._base_owner == ""
-        assert bundle.dispatch("loco_servo", {"action": "start"})["state"] == "running"
+        assert bundle.dispatch("loco_servo", {"action": "start", "input_topic": "/actucore/navi/cmd"})["state"] == "running"
     finally:
         bundle.stop_all()
 
@@ -1545,7 +1557,7 @@ def test_min_vx_change_keeps_previous_configuration_when_readonly_connect_fails(
 def test_new_card_defaults_to_dry_run_without_connecting_to_sdk(setup):
     plugin = setup.module.LocoServoPlugin({}, "ubuntu", setup.ros)
     try:
-        assert plugin.dispatch("start", {})["dry_run"] is True
+        assert plugin.dispatch("start", {"input_topic": "/actucore/navi/cmd"})["dry_run"] is True
         assert not plugin._backend.connected
         setup.clock.advance()
         send(plugin, command(setup))
@@ -1620,7 +1632,7 @@ def test_bundle_does_not_start_other_motion_when_sdk_stop_fails(setup, monkeypat
             return {"state": "going_home"}
     bundle._plugins.append(Home())
     bundle.start_all()
-    bundle.dispatch("loco_servo", {"action": "start"})
+    bundle.dispatch("loco_servo", {"action": "start", "input_topic": "/actucore/navi/cmd"})
     servo = bundle._loco_servo
     setup.clock.advance()
     send(servo, command(setup))
