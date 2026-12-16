@@ -176,6 +176,13 @@ class PantherDriverTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "motion rejected by collision check"):
             device._check_lifting_motion(0.5)
 
+        device._collision_enabled = False
+        for target in (0.0, 0.5, 0.84):
+            with self.subTest(target=target), self.assertRaisesRegex(
+                RuntimeError, "self-collision detection must be enabled for lifting"
+            ):
+                device._check_lifting_motion(target)
+
     def test_agent_core_can_discover_all_cards_over_mcp(self):
         card_names = ("joints", "robot_state", "battery", "imu", "odom", "laser_scan",
                       "camera_color", "camera_depth")

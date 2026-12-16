@@ -442,11 +442,12 @@ put the degree range first so narrow cards show the safety limit. The old
 ## Kinematic collision gate
 
 Before publishing a command, the `lifting` card checks clearance at the
-target lift height using the measured arm pose. For the `lifting` card's
-vertical motion with the arms held fixed, calculations and tests found no
-intermediate collisions in the evaluated cases where both endpoints were
-clear. The runtime checks only the target so an initial collision envelope
-overlap does not by itself prevent recovery. It does not sample the path.
+target lift height using the measured arm pose. The collision primitives are
+convex boxes, and the `lifting` card translates the moving assembly vertically
+with the arms held fixed. Target-only checking is the approved policy for this
+card, based on calculations and tests of the evaluated lift cases. Individual
+box convexity alone does not guarantee full-path clearance for the assembled
+model. An initial envelope overlap does not by itself prevent recovery.
 Arm moves and lift commands issued through this driver are mutually exclusive.
 The lift reserves the interlock before checking clearance and releases it only
 after fresh feedback shows a stable stop for 0.5 s, even away from the target.
@@ -471,8 +472,8 @@ Override this value with a calibrated floor height when available.
 The gate checks arm-vs-arm, wrist/hand-vs-body, cross-arm gripper pairs, and
 arms and grippers against the fixed base and rear column. The reported box
 clearance is a conservative lower bound from the separating axes. The
-designed shoulder/chest and same-arm gripper interfaces are excluded. It can
-be disabled with `plugins.collision.enabled: false`.
+designed shoulder/chest and same-arm gripper interfaces are excluded. Setting
+`plugins.collision.enabled: false` prevents new lift motion.
 
 Verification on the real robot (joint angles in radians, lift in metres):
 
@@ -483,9 +484,10 @@ checker.check_state(joints, lifting_m)          # None or list of violations
 checker.check_lifting_target(joints, target_m)  # raises on a clearance violation
 ```
 
-The approved operator range is `0.0–0.84 m`, matching the bundled URDF
-kinematic limits. The `lifting` card uses the configured `min_position_m`
-and `max_position_m` as its command limits.
+The former `0.40–0.65 m` range was the operating restriction before
+self-collision detection. With the gate enabled, the approved operator range
+is `0.0–0.84 m`, matching the bundled URDF kinematic limits. The `lifting` card
+uses the configured `min_position_m` and `max_position_m` as its command limits.
 
 ## Deliberately deferred
 

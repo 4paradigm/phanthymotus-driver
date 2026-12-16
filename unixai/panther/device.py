@@ -969,13 +969,10 @@ class PantherDevice:
             out["source_topics"][side] = f"/{side}_gripper/joint_states"
         return out
 
-    def _collision_checker(self) -> PantherCollision | None:
-        """Lazily build the checker from the bundled articulated model.
-
-        Returns None when the collision gate is disabled in config.yaml.
-        """
+    def _collision_checker(self) -> PantherCollision:
+        """Lazily build the required gate from the bundled articulated model."""
         if not self._collision_enabled:
-            return None
+            raise ValueError("self-collision detection must be enabled for lifting")
         if self._collision_model is None:
             cfg = self._cfg.get("plugins", {}).get("collision", {})
             self._collision_model = PantherCollision(
@@ -988,8 +985,6 @@ class PantherDevice:
     def _check_lifting_motion(self, target_m: float) -> None:
         try:
             checker = self._collision_checker()
-            if checker is None:
-                return
             with self._lock:
                 joints, joints_at = self._get("joints")
                 lift, lift_at = self._get("lifting")
