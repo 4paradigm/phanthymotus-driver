@@ -1,0 +1,4 @@
+CommonRequest header
+string trace_id
+---
+CommonResponse header

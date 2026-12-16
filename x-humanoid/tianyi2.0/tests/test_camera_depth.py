@@ -108,6 +108,9 @@ def depth_plugin(monkeypatch):
     # scheduling has its own real-clock fixture below.
     plugin._start_worker = lambda: None
     plugin._CALIBRATION_WAIT_S = 0.
+    # Synchronous tests supply CameraInfo themselves; the production wait for a
+    # colour pairing has its own cases below.
+    plugin._REGISTRATION_WAIT_S = 0.01
     plugin.start()
     yield plugin, clock, messages
     plugin.stop()
@@ -712,3 +715,78 @@ def test_restart_clears_cached_intrinsics_and_waits_for_fresh_camera_info(depth_
 
 
 
+
+
+def test_colour_camera_info_arriving_one_frame_late_still_registers(depth_plugin, monkeypatch):
+    """Depth and colour CameraInfo race; the first frame must not decide alone.
+
+    Deciding on whichever arrived first locked the declaration to the
+    unregistered geometry, and the colour pairing a frame later then changed
+    it, which the mid-stream guard reads as a calibration change -- every
+    remaining frame rejected while the card still reported `running`.
+    """
+    plugin, _, _ = depth_plugin
+    monkeypatch.delitem(sys.modules, "cv2")
+    plugin._cv2 = pytest.importorskip("cv2")
+    plugin._REGISTRATION_WAIT_S = 3.
+    plugin._on_camera_info("depth", native_camera_info())
+    plugin._on_image(frame()[0])
+    worker = threading.Thread(target=plugin._publish_latest)
+    worker.start()
+    try:
+        real_time.sleep(0.2)
+        assert not plugin._pub.messages  # Parked, waiting for the pairing.
+        plugin._on_camera_info("color", native_camera_info(fx=460.))
+    finally:
+        worker.join(5.)
+    info = plugin.dispatch("info", {})
+    assert info["registration_to_color"] == "registered"
+    assert info["camera_info"][0]["K"][0] == 460.
+    assert len(plugin._pub.messages) == 1
+    assert info["last_error"] == ""
+
+
+def test_colour_pairing_after_the_latch_keeps_the_native_stream_alive(depth_plugin):
+    plugin, _, _ = depth_plugin
+    plugin._on_camera_info("depth", native_camera_info(fx=370.))
+    plugin._on_image(frame()[0])
+    plugin._publish_latest()
+    assert plugin.dispatch("info", {})["registration_pending_restart"] is False
+
+    # The colour stream appears only now. Adopting it would change the declared
+    # geometry Core snapshotted at start, so the stream keeps its latched mode
+    # and says a restart would pick registration up.
+    plugin._on_camera_info("color", native_camera_info(fx=460.))
+    plugin._on_image(frame()[0])
+    plugin._publish_latest()
+    plugin._on_image(frame()[0])
+    plugin._publish_latest()
+
+    info = plugin.dispatch("info", {})
+    assert len(plugin._pub.messages) == 3
+    assert info["invalid_frames"] == 0 and info["last_error"] == ""
+    assert info["registration_to_color"] == "unknown"
+    assert info["registration_pending_restart"] is True
+    assert info["camera_info"][0]["K"][0] == 370.
+
+
+def test_registered_stream_survives_a_momentarily_missing_camera_info(depth_plugin, monkeypatch):
+    plugin, _, _ = depth_plugin
+    monkeypatch.delitem(sys.modules, "cv2")
+    plugin._cv2 = pytest.importorskip("cv2")
+    plugin._on_camera_info("depth", native_camera_info())
+    plugin._on_camera_info("color", native_camera_info(fx=460.))
+    plugin._on_image(frame()[0])
+    plugin._publish_latest()
+
+    # CameraInfo is volatile: a dropped sample must not restate the geometry.
+    with plugin._frame_ready:
+        plugin._native_intrinsics.pop("color")
+    plugin._on_image(frame()[0])
+    plugin._publish_latest()
+
+    info = plugin.dispatch("info", {})
+    assert len(plugin._pub.messages) == 2
+    assert info["invalid_frames"] == 0 and info["last_error"] == ""
+    assert info["registration_to_color"] == "registered"
+    assert info["camera_info"][0]["K"][0] == 460.

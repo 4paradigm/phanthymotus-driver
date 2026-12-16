@@ -1955,6 +1955,10 @@ class DepthCameraPlugin:
     one dedicated worker, never on either ROS executor.
     """
     _CALIBRATION_WAIT_S = 2.0
+    # Depth and colour CameraInfo arrive independently from the same vendor
+    # node, so whichever lands first used to decide registration for the whole
+    # stream. Wait this long for the colour pairing before deciding.
+    _REGISTRATION_WAIT_S = 1.0
 
     def __init__(self, plugin_config, namespace, ros2):
         import os as _os
@@ -1979,6 +1983,9 @@ class DepthCameraPlugin:
         self._camera_declaration = None
         self._registration_map = None
         self._registered_to_color = False
+        self._registration_latch = None
+        self._latched_cameras = None
+        self._registration_pending = False
         self._camera_info_subscriptions = []
         self._latest_image = None
         self._latest_image_lock = threading.Lock()
@@ -2073,6 +2080,9 @@ class DepthCameraPlugin:
             self._registration_map = None
             self._camera_declaration = None
             self._registered_to_color = False
+            self._registration_latch = None
+            self._latched_cameras = None
+            self._registration_pending = False
             self._next_publish_due = 0.0
             self._last_transform_ms = self._max_transform_ms = 0.0
             self._last_compress_ms = self._max_compress_ms = 0.0
@@ -2116,6 +2126,7 @@ class DepthCameraPlugin:
         calibration = Intrinsics.from_camera_info(msg)
         with self._frame_ready:
             self._native_intrinsics[stream] = calibration
+            self._frame_ready.notify_all()
 
     def _on_image(self, msg):
         with self._frame_ready:
@@ -2183,7 +2194,7 @@ class DepthCameraPlugin:
                     if generation == self._generation:
                         self._invalid_frames += 1
                 return
-            dashboard, geometry, declaration, registered = converted
+            dashboard, geometry, declaration, registered, cameras, paired = converted
             with self._frame_ready:
                 if not self._running or generation != self._generation:
                     return
@@ -2239,6 +2250,10 @@ class DepthCameraPlugin:
                 self._source_geometry = geometry
                 self._camera_declaration = declaration
                 self._registered_to_color = registered
+                if declaration is not None and self._registration_latch is None:
+                    self._registration_latch = "registered" if registered else "native"
+                    self._latched_cameras = cameras
+                self._registration_pending = (paired and not registered)
                 if registered:
                     self._frame_ready.notify_all()
                 self._last_published_at = finished
@@ -2298,12 +2313,37 @@ class DepthCameraPlugin:
         if not crop_width or not crop_height:
             return None
         with self._frame_ready:
+            if self._registration_latch is None and "color" not in self._native_intrinsics:
+                # Deciding registration on whichever CameraInfo happened to
+                # arrive first locked the declaration to the unregistered
+                # geometry; the colour pairing one frame later then changed the
+                # declaration, and the mid-stream guard below rejected every
+                # remaining frame -- a card reporting `running` with a dead
+                # stream, and Navi refusing to start because the unregistered
+                # declaration claims a different camera id than camera_head.
+                # Wait for the pairing instead; the lock is released while
+                # waiting, so depth frames keep arriving and coalescing.
+                self._frame_ready.wait_for(
+                    lambda: (not self._running or self._registration_latch is not None
+                             or "color" in self._native_intrinsics),
+                    timeout=self._REGISTRATION_WAIT_S)
             native = self._native_intrinsics.get("depth")
             color = self._native_intrinsics.get("color")
+            latch, latched_cameras = self._registration_latch, self._latched_cameras
         if native is not None and (frame_id, width, height) != (native.frame_id, native.width, native.height):
             native = None
-        registered = native is not None and color is not None and frame_id == color.frame_id
+        paired = native is not None and color is not None and frame_id == color.frame_id
+        # The registration mode is decided once per stream. A colour pairing
+        # that shows up later cannot flip it (that is the stall above); it is
+        # reported as `registration_pending_restart` so a restart can adopt it.
+        registered = paired if latch is None else latch == "registered"
+        if registered and not paired and latched_cameras is not None:
+            # Keep declaring the latched geometry while a volatile CameraInfo
+            # is momentarily absent; a changed one still trips the guard.
+            native, color = latched_cameras
         if registered:
+            if native is None or color is None:
+                return None
             output_camera = color.cropped((0, 0, color.width, color.height), 640, 480)
             key = (native, output_camera)
             if self._registration_map is None or self._registration_map[0] != key:
@@ -2323,6 +2363,7 @@ class DepthCameraPlugin:
             "crop_xywh": None if registered else list(crop), "output_size": [640, 480],
         }
         declaration = None
+        cameras = (native, color) if registered else None
         if output_camera is not None:
             target = "color" if registered else "depth"
             mount = self._body_mount.declaration(frame_id) if self._body_mount is not None else None
@@ -2349,7 +2390,7 @@ class DepthCameraPlugin:
                 pipeline=["x-humanoid/tianyi2.0/camera_depth"],
                 vendor=vendor,
             )
-        return depth, geometry, declaration, registered
+        return depth, geometry, declaration, registered, cameras, paired
 
     def dispatch(self, action, args):
         # main.py only invokes start() for the first lazy start in a process.
@@ -2375,6 +2416,7 @@ class DepthCameraPlugin:
             geometry = self._source_geometry
             declaration = self._camera_declaration
             registered = self._registered_to_color
+            pending = self._registration_pending
         return {"state": "running" if self._running else "idle",
                 "topic_out": [{"topic": self._topic, "format": "image/depth-zlib"}],
                 "input_topic": "/ob_camera_head/depth/image_raw", "target_hz": self._max_hz,
@@ -2382,6 +2424,7 @@ class DepthCameraPlugin:
                 **({"camera_info": [declaration]} if declaration is not None else {}),
                 **({"body_mount_status": self._body_mount.status()} if self._body_mount is not None else {}),
                 "registration_to_color": "registered" if registered else "unknown",
+                "registration_pending_restart": pending,
                 "registration_note": ("按同一光学坐标系的厂商深度和 RGB 内参重采样。"
                                       if registered else "原生深度经居中裁剪及缩放，尚无同坐标系 RGB 配对内参。"),
                 "compression_backend": self._compression_backend,
@@ -4254,6 +4297,7 @@ class ArmGesturePlugin:
         "raise": [0, 130, 0, -15, 0, 0, 0],
         "shake_hands": [-55, 15, 5, -35, 0, 0, 0],
         "high_five": [-40, 40, -20, -80, 0, 0, 50],
+        "clarify": [-40, 15, 0, -50, 0, 0, 0],
     }
     _PREPARE_POSES = {
         # Flex the elbow while establishing the lifting plane instead of first
@@ -4263,12 +4307,15 @@ class ArmGesturePlugin:
         "raise": [0, 75, 0, -30, 0, 0, 0],
         "shake_hands": [-30, 10, 0, -20, 0, 0, 0],
         "high_five": [-25, 25, -10, -45, 0, 0, 10],
+        "clarify": [-20, 10, 0, -30, 0, 0, 0],
     }
+    _CLARIFY_MAX_SPEED = 0.35
 
     def __init__(self, plugin_config: dict, namespace: str, ros2):
         self._pub_node = Node("tianyi2_arm_gesture_pub", context=ros2.ctx_tianyi)
         ros2.executor_tianyi.add_node(self._pub_node)
         self._publisher = None
+        self._hand_publishers = {}
         self._sequence = _ActionSequence("ArmGesturePlugin")
         self._feedback_condition = threading.Condition()
         self._arm_status = {}
@@ -4281,7 +4328,7 @@ class ArmGesturePlugin:
         return {
             "name": "arm_gesture",
             "type": "actuator",
-            "description": "天轶2.0 手臂语义动作 — 敬礼、欢迎、举手、握手、击掌和回正",
+            "description": "天轶2.0 手臂语义动作 — 敬礼、欢迎、举手、握手、击掌、讲解和回正；动作开始时张开所选侧手掌",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -4289,10 +4336,10 @@ class ArmGesturePlugin:
                         "type": "string",
                         "enum": [
                             "salute", "welcome", "raise", "shake_hands",
-                            "high_five", "reset", "cancel",
+                            "high_five", "reset", "cancel", "clarify",
                         ],
                         "default": "welcome",
-                        "description": "手臂动作，可选[salute, welcome, raise, shake_hands, high_five, reset, cancel]",
+                        "description": "手臂动作，可选[salute, welcome, clarify, raise, shake_hands, high_five, reset, cancel]",
                     },
                     "side": {
                         "type": "string", "enum": ["left", "right", "both"],
@@ -4307,7 +4354,7 @@ class ArmGesturePlugin:
                     "cycles": {
                         "type": "integer", "minimum": 1, "maximum": 5,
                         "default": 2,
-                        "description": "欢迎/握手摆动循环次数，范围[1, 5]，默认2",
+                        "description": "欢迎/握手/讲解摆动循环次数，范围[1, 5]，默认2",
                     },
                     "speed": {
                         "type": "number", "minimum": 0.2, "maximum": 1.5,
@@ -4317,20 +4364,22 @@ class ArmGesturePlugin:
                 },
                 "required": ["action"],
                 "x-completion": {
-                    "actions": ["salute", "welcome", "shake_hands"],
+                    "actions": list(self._GESTURES),
                     "timeout": 30,
                 },
                 # Both arms: the gestures are static per schema and some are
                 # two-handed, so claiming one side could let them overlap on shared
-                # joints. See README_dev.md § Physical Resources.
-                "x-resource": ["arm_l", "arm_r"],
+                # joints. Both hands too: every gesture opens the selected palm.
+                # See README_dev.md § Physical Resources.
+                "x-resource": ["arm_l", "arm_r", "hand_l", "hand_r"],
                 "x-action-params": {
                     "salute": {"params": ["salute_side", "speed"], "description": "抬起小臂、将手靠近额侧、停留后回正"},
                     "welcome": {"params": ["side", "cycles", "speed"], "description": "在身体侧上方抬起手掌并左右摆动后回正"},
                     "raise": {"params": ["side", "speed"], "description": "将手臂高举到头部上方后回正"},
                     "shake_hands": {"params": ["side", "cycles", "speed"], "description": "向前伸手并轻柔上下摆动，做出握手动作"},
                     "high_five": {"params": ["side", "speed"], "description": "将手掌伸到身体前方并保持在肩部附近，做出击掌等待姿势"},
-                    "reset": {"params": ["side", "speed"], "description": "取消序列并回到中性姿态"},
+                    "clarify": {"params": ["side", "cycles", "speed"], "description": "单臂向前伸出、小幅展开后收回，做出讲解动作；仅支持left或right，速度上限0.35rad/s"},
+                    "reset": {"params": ["side", "speed"], "description": "取消序列、张开所选侧手掌并回到中性姿态"},
                     "cancel": {"params": [], "description": "取消尚未发送的后续动作帧"},
                 },
             },
@@ -4352,6 +4401,37 @@ class ArmGesturePlugin:
         except ImportError as e:
             print(f"[ArmGesturePlugin] WARNING: msg import failed ({e})")
 
+        # Own hand publishers: the hand card may not have been started.
+        try:
+            from sensor_msgs.msg import JointState
+            if not self._hand_publishers:
+                self._hand_publishers = {
+                    side: self._pub_node.create_publisher(
+                        JointState, f"/inspire_hand/ctrl/{side}_hand", _RELIABLE_QOS)
+                    for side in ("left", "right")
+                }
+        except ImportError as e:
+            print(f"[ArmGesturePlugin] WARNING: hand msg import failed ({e})")
+
+    def _open_palms(self, side: str) -> dict:
+        """Open the selected hands. Best effort: the arm never waits on the hands."""
+        opened, missing = [], []
+        for selected in ("left", "right") if side == "both" else (side,):
+            pub = self._hand_publishers.get(selected)
+            if pub is None or pub.get_subscription_count() == 0:
+                missing.append(selected)
+                continue
+            try:
+                pub.publish(_inspire_hand_command(HandPlugin._GESTURE_PRESETS["open_palm"]))
+                opened.append(selected)
+            except Exception as e:
+                print(f"[ArmGesturePlugin] open palm {selected} failed: {e}")
+                missing.append(selected)
+        result = {"palm_opened": opened}
+        if missing:
+            result["palm_not_opened"] = missing
+        return result
+
     def stop(self):
         self._sequence.cancel()
 
@@ -4362,8 +4442,9 @@ class ArmGesturePlugin:
                 "feedback_supported": True,
                 "feedback_topic": "/arm/status",
             }
-        if action == "cancel":
-            return {"state": "cancelled", "cancelled": self._sequence.cancel()}
+        if action in ("cancel", "stop"):
+            return {"state": "idle" if action == "stop" else "cancelled",
+                    "cancelled": self._sequence.cancel()}
         if action == "salute":
             # The salute card exposes a dedicated left/right-only selector.
             # Keep accepting the old `side` argument for direct MCP callers.
@@ -4378,6 +4459,10 @@ class ArmGesturePlugin:
                 "error": "salute only supports one arm at a time to avoid head/arm interference",
                 "code": "unsafe_bilateral_salute",
             }
+        if action == "clarify" and side == "both":
+            return self._error_result(
+                "clarify_single_arm_only", "clarify supports one arm (left or right)",
+                gesture=action)
         speed = _clamp(args.get("speed", 0.5), 0.2, 1.5)
         if action == "reset":
             self._sequence.cancel()
@@ -4385,11 +4470,12 @@ class ArmGesturePlugin:
             if check is not None:
                 return check
             baseline_seq, baseline = self._feedback_snapshot(side)
+            palms = self._open_palms(side)
             result = self._publish_pose(side, self._NEUTRAL, speed)
             if "error" in result:
                 return result
-            return self._wait_for_arm_feedback(
-                side, self._NEUTRAL, baseline_seq, baseline)
+            return {**self._wait_for_arm_feedback(
+                side, self._NEUTRAL, baseline_seq, baseline), **palms}
         if action not in self._GESTURES:
             return {"error": f"unknown action: {action}"}
         if not self._publisher:
@@ -4414,27 +4500,35 @@ class ArmGesturePlugin:
                 (pose, 0.8, 0.90),
             ]
         if action == "shake_hands":
-            for i in range(cycles * 2):
-                handshake_pose = list(pose)
-                # A small elbow sweep produces the handshake motion while the
-                # wrist stays neutral and the arm remains extended forward.
-                if i % 2 == 0:
-                    handshake_pose[3] = -28
-                else:
-                    handshake_pose[3] = -42
-                frames.append((handshake_pose, 0.30, 0.85))
+            # A small elbow sweep produces the handshake motion while the
+            # wrist stays neutral and the arm remains extended forward.
+            frames += self._swing_frames(pose, 3, -28, -42, cycles, 0.30, 0.85)
         elif action == "welcome":
             # Keep shoulder yaw and the wrist fixed. In this URDF pose, changing
             # shoulder yaw moves the hand mostly forward/backward. A small elbow
             # pitch sweep instead produces about 10 cm of lateral hand travel
             # with little forward/backward or vertical displacement.
-            for i in range(cycles * 2):
-                welcome_pose = list(pose)
-                if i % 2 == 0:
-                    welcome_pose[3] = -110
-                else:
-                    welcome_pose[3] = -90
-                frames.append((welcome_pose, 0.35, 0.85))
+            frames += self._swing_frames(pose, 3, -110, -90, cycles, 0.35, 0.85)
+        elif action == "clarify":
+            # Reach forward, then open the forearm outward and back, slowly;
+            # finish by folding back to the prepare pose before the common
+            # return-to-neutral frame below lowers the arm the rest of the way.
+            # clarify holds each stage to completion (ratio 1.0), unlike the
+            # blended default start above, so it rebuilds its own frames.
+            speed = min(speed, self._CLARIFY_MAX_SPEED)
+            open_pose = list(pose)
+            open_pose[1] = 30
+            open_pose[3] = -40
+            frames = [
+                (self._PREPARE_POSES[action], 0.25, 1.0),
+                (pose, 0.50, 1.0),
+            ]
+            for _ in range(cycles):
+                frames += [(open_pose, 0.60, 1.0), (pose, 0.30, 1.0)]
+            frames.append((self._PREPARE_POSES[action], 0.20, 1.0))
+        # Every gesture ends the sequence here: the arm always lowers back to
+        # the neutral/reset pose, it never stays raised at the final gesture
+        # frame above.
         frames.append((self._NEUTRAL, 1.0, 1.0))
         for frame, _, _ in frames:
             violations = self._pose_violations(side, frame)
@@ -4446,12 +4540,17 @@ class ArmGesturePlugin:
                     violations=violations,
                 )
 
+        failure = {}
+
         def _worker(cancel_event: threading.Event):
             previous = self._NEUTRAL
             for frame, hold, transition_ratio in frames:
                 if cancel_event.is_set():
                     return
                 result = self._publish_pose(side, frame, speed)
+                if "error" in result:
+                    failure.update(result)
+                    return
                 max_delta_rad = max(
                     abs(_deg2rad(float(current) - float(old)))
                     for current, old in zip(frame, previous)
@@ -4459,38 +4558,34 @@ class ArmGesturePlugin:
                 transition = max_delta_rad / speed if speed > 0 else 0
                 previous = frame
                 delay = max(0.12, transition * transition_ratio) + hold
-                if "error" in result or cancel_event.wait(delay):
+                if cancel_event.wait(delay):
                     return
 
         baseline_seq, baseline = self._feedback_snapshot(side)
-        # ACP: for long gestures, return action_id and callback on done
-        action_id = None
-        on_done = None
-        if action in ("salute", "welcome", "shake_hands"):
-            from uuid import uuid4
-            action_id = f"arm_gesture_{action}_{uuid4().hex[:8]}"
+        action_id = f"arm_gesture_{action}_{uuid4().hex[:8]}"
 
-            def on_done(cancelled):
-                if cancelled:
-                    _acp_notify(action_id, "cancelled", {"gesture": action, "side": side}, "arm_gesture")
-                else:
-                    _acp_notify(action_id, "completed", {"gesture": action, "side": side}, "arm_gesture")
+        def on_done(cancelled):
+            info = {"gesture": action, "side": side}
+            if failure:
+                _acp_notify(action_id, "error", {**failure, **info}, "arm_gesture")
+            else:
+                _acp_notify(action_id, "cancelled" if cancelled else "completed", info, "arm_gesture")
 
+        palms = self._open_palms(side)
         self._sequence.start(_worker, on_done=on_done)
         feedback = self._wait_for_arm_feedback(
             side, frames[0][0], baseline_seq, baseline)
         if feedback.get("state") == "error":
             self._sequence.cancel()
             return feedback
-        result = {
+        return {
             "state": "running", "gesture": action, "side": side,
             "cycles": cycles, "speed": speed,
             "feedback_verified": True,
             "feedback": feedback,
+            **palms,
+            "action_id": action_id,
         }
-        if action_id:
-            result["action_id"] = action_id
-        return result
 
     def _on_arm_status(self, msg):
         now = time.monotonic()
@@ -4535,6 +4630,23 @@ class ArmGesturePlugin:
             left_pose[0], -left_pose[1], -left_pose[2],
             left_pose[3], -left_pose[4], left_pose[5], -left_pose[6],
         ]
+
+    @staticmethod
+    def _swing_frames(
+            pose: list[float], joint_index: int, even_value: float,
+            odd_value: float, cycles: int, hold: float,
+            transition_ratio: float) -> list[tuple]:
+        """Build `cycles * 2` frames alternating one joint between two values.
+
+        Used by gestures (`shake_hands`, `welcome`) that sweep a single joint
+        back and forth around the gesture's held pose.
+        """
+        frames = []
+        for i in range(cycles * 2):
+            swung = list(pose)
+            swung[joint_index] = even_value if i % 2 == 0 else odd_value
+            frames.append((swung, hold, transition_ratio))
+        return frames
 
     @classmethod
     def _pose_violations(
@@ -4945,6 +5057,18 @@ class WaistPlugin:
 # HandPlugin (actuator)
 # ══════════════════════════════════════════════════════════════════════════════
 
+def _inspire_hand_command(angles: list):
+    """Inspire hand target from percentages (0=open, 100=closed) in HandPlugin._FINGER_NAMES order.
+
+    The hardware maps position 1.0 to open and 0.0 to closed, so invert.
+    """
+    from sensor_msgs.msg import JointState
+    msg = JointState()
+    msg.name = [str(i + 1) for i in range(6)]
+    msg.position = [(100 - a) / 100.0 for a in angles]
+    return msg
+
+
 class HandPlugin:
     """Inspire 灵巧手控制.
 
@@ -5126,11 +5250,6 @@ class HandPlugin:
         if not self._left_pub or not self._right_pub:
             return {"error": "publishers not initialized"}
         try:
-            from sensor_msgs.msg import JointState
-            # Angles are in percentage (0=open, 100=closed).
-            # Hardware maps position 1.0 → open, 0.0 → closed, so invert.
-            positions = [(100 - a) / 100.0 for a in angles]
-
             pubs = []
             if side in ("left", "both"):
                 pubs.append(self._left_pub)
@@ -5138,10 +5257,7 @@ class HandPlugin:
                 pubs.append(self._right_pub)
 
             for pub in pubs:
-                msg = JointState()
-                msg.name = [str(i + 1) for i in range(6)]
-                msg.position = positions
-                pub.publish(msg)
+                pub.publish(_inspire_hand_command(angles))
 
             return {"state": "moving", "side": side, "angles": angles}
         except Exception as e:
