@@ -30,6 +30,28 @@ represented by joint angles alone.
 The remaining camera preview streams are rate-limited before JPEG encoding.
 This bounds queue growth and keeps the latest frame available to the dashboard.
 
+## Leg odometry: `odom`
+
+`odom` republishes the robot's `/legged_odometry_node/legged_odometry`
+(nav_msgs/Odometry) as `motus.odom/1` on `state/odom`, for ActuCore's `navi`
+card (stuck detection and self-motion compensation). `rate_hz` (default 10) is
+the publish interval; each sample carries the window's mean twist and the
+newest pose, so every reading is averaged rather than sampled.
+
+- Only `vx`/`vy`/`wz` are declared. The node also fills `vz`/`wx`/`wy`; they are
+  published as `null` until they have been measured against a known trajectory
+  on the robot.
+- `pose` is dead reckoning from wherever the node started (`pose_drift`:
+  `unbounded`), in the node's own frame (`vendor.frame_id`). It is not a map
+  pose; `controlled_spatial` is the card for that.
+- `stamp_ms` is the host receive time (`timing.stamp_source: received`). navi
+  trusts a declared stamp against its own clock, and the robot's clock is not
+  known to be synchronised with the host. The robot's stamp and its offset are
+  reported in `vendor.source_stamp_ms` and `vendor.stamp_skew_ms`.
+
+The subscription is shared with `loco`, which reads the same topic to confirm
+relative turns; it exists when either card is enabled.
+
 ## Cameras: `ext_camera`
 
 `ext_camera` is one multi-instance sensor card for all ten streams in

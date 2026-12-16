@@ -1,0 +1,257 @@
+"""A3 `odom` card: the leg-odometry stream (motus.odom/1) and its wiring in device.py.
+
+The stream tests need no ROS: `leg_odometry.LegOdometryStream` takes plain objects
+with the fields of nav_msgs/Odometry. The reader checks mirror ActuCore's `navi`
+card (actucore/plugins/navi/odom.py), which consumes this card — the spec is a
+document, so each side tests against it.
+"""
+
+import importlib
+import json
+import math
+import time
+import types
+
+import pytest
+
+from common import odom as odom_format
+
+AXES = ("vx", "vy", "vz", "wx", "wy", "wz")
+# Any plausible wall-clock time, well after a boot-relative counter.
+WALL_CLOCK_MS = 1_800_000_000_000
+
+
+def _vector(x, y, z):
+    return types.SimpleNamespace(x=x, y=y, z=z)
+
+
+def make_msg(vx=0.0, vy=0.0, vz=0.0, wx=0.0, wy=0.0, wz=0.0,
+             x=0.0, y=0.0, z=0.0, yaw_deg=0.0, stamp_ms=0,
+             frame_id="odom", child_frame_id="base_link"):
+    """One nav_msgs/Odometry-shaped message; `yaw_deg` is the orientation about z."""
+    half = math.radians(yaw_deg) / 2
+    stamp = types.SimpleNamespace(sec=int(stamp_ms // 1000),
+                                  nanosec=int((stamp_ms % 1000) * 1e6))
+    return types.SimpleNamespace(
+        header=types.SimpleNamespace(frame_id=frame_id, stamp=stamp),
+        child_frame_id=child_frame_id,
+        twist=types.SimpleNamespace(twist=types.SimpleNamespace(
+            linear=_vector(vx, vy, vz), angular=_vector(wx, wy, wz))),
+        pose=types.SimpleNamespace(pose=types.SimpleNamespace(
+            position=_vector(x, y, z),
+            orientation=types.SimpleNamespace(w=math.cos(half), x=0.0, y=0.0,
+                                              z=math.sin(half)))))
+
+
+def _stream(**config):
+    module = importlib.import_module("agibot.A3.leg_odometry")
+    return module.LegOdometryStream(config)
+
+
+@pytest.fixture
+def stream():
+    return _stream(enabled=True, rate_hz=10)
+
+
+class TestDeclaration:
+    def test_interface_passes_the_shared_validator(self, stream):
+        interface = odom_format.parse_interface(stream.interface)
+        assert interface.provides == ("vx", "vy", "wz")
+        assert interface.frame == odom_format.BODY_FRAME
+        assert interface.rate_hz == 10
+        assert interface.pose_drift == "unbounded"
+
+    def test_stamp_source_is_declared_for_navi(self, stream):
+        assert stream.interface["timing"] == {"stamp_source": "received"}
+
+    @pytest.mark.parametrize("config, expected", [
+        ({}, 10.0), ({"rate_hz": 0}, 10.0), ({"rate_hz": -5}, 10.0),
+        ({"rate_hz": 20}, 20.0)])
+    def test_rate_hz_falls_back_to_10(self, config, expected):
+        assert _stream(**config).rate_hz == expected
+
+    def test_stream_is_off_unless_enabled(self):
+        assert _stream().enabled is False
+
+
+class TestSample:
+    def test_twist_is_the_window_mean(self, stream):
+        stream.collect(make_msg(vx=0.3, wz=0.1))
+        stream.collect(make_msg(vx=0.5, wz=0.3))
+        sample = stream.sample()
+        assert odom_format.axis(sample, "vx") == pytest.approx(0.4)
+        assert odom_format.axis(sample, "wz") == pytest.approx(0.2)
+        assert sample["vendor"]["samples"] == 2
+
+    def test_unverified_axes_are_null_not_zero(self, stream):
+        # The robot's node fills vz/wx/wy too; they are not declared until
+        # measured on the robot, so they must not be passed on as numbers.
+        stream.collect(make_msg(vx=0.2, vz=0.9, wx=0.5, wy=-0.4))
+        sample = stream.sample()
+        assert sample["twist"] == [0.2, 0.0, None, None, None, 0.0]
+        for axis in ("vz", "wx", "wy"):
+            assert odom_format.axis(sample, axis) is None
+
+    @pytest.mark.parametrize("yaw_deg", [0, 90, 180, -90])
+    def test_pose_comes_from_the_newest_reading(self, stream, yaw_deg):
+        stream.collect(make_msg(x=0.0, yaw_deg=0))
+        stream.collect(make_msg(x=1.25, y=-0.5, z=0.02, yaw_deg=yaw_deg))
+        pose = stream.sample()["pose"]
+        assert (pose["x"], pose["y"], pose["z"]) == (1.25, -0.5, 0.02)
+        assert pose["yaw"] == pytest.approx(math.radians(yaw_deg))
+
+    def test_no_reading_means_no_sample(self, stream):
+        assert stream.sample() is None
+        stream.collect(make_msg())
+        assert stream.sample() is not None
+        assert stream.sample() is None
+
+    def test_last_sample_is_kept_for_a_direct_call(self, stream):
+        assert stream.last_sample() is None
+        stream.collect(make_msg(vx=0.3))
+        sample = stream.sample()
+        assert stream.last_sample() is sample
+
+    def test_vendor_names_the_robot_frames(self, stream):
+        stream.collect(make_msg(frame_id="odom", child_frame_id="pelvis"))
+        vendor = stream.sample()["vendor"]
+        assert vendor["source"] == "/legged_odometry_node/legged_odometry"
+        assert vendor["frame_id"] == "odom"
+        assert vendor["child_frame_id"] == "pelvis"
+
+    def test_disabled_stream_records_nothing(self):
+        stream = _stream(enabled=False)
+        assert stream.collect(make_msg(vx=0.3)) is False
+        assert stream.sample() is None
+
+
+class TestRejects:
+    def test_zero_orientation(self, stream):
+        msg = make_msg()
+        msg.pose.pose.orientation = _vector(0.0, 0.0, 0.0)
+        msg.pose.pose.orientation.w = 0.0
+        assert stream.collect(msg) is False
+        assert stream.sample() is None
+
+    def test_non_finite_value(self, stream):
+        msg = make_msg()
+        msg.twist.twist.linear.x = float("nan")
+        assert stream.collect(msg) is False
+        assert stream.sample() is None
+
+    def test_message_without_the_expected_fields(self, stream):
+        assert stream.collect(object()) is False
+        assert stream.collect(types.SimpleNamespace(twist=types.SimpleNamespace())) is False
+
+
+class TestStamps:
+    def test_stamp_is_the_host_receive_time(self, stream):
+        # A robot clock an hour ahead must not leak into stamp_ms.
+        before = int(time.time() * 1000)
+        stream.collect(make_msg(stamp_ms=WALL_CLOCK_MS + 3_600_000))
+        after = int(time.time() * 1000)
+        sample = stream.sample()
+        assert before <= sample["stamp_ms"] <= after
+        assert sample["vendor"]["stamp_source"] == "received"
+
+    def test_robot_clock_is_reported_for_diagnostics(self, stream):
+        stream.collect(make_msg(stamp_ms=WALL_CLOCK_MS))
+        vendor = stream.sample()["vendor"]
+        assert vendor["source_stamp_ms"] == WALL_CLOCK_MS
+        assert isinstance(vendor["stamp_skew_ms"], float)
+
+    def test_boot_relative_robot_clock_is_not_quoted(self, stream):
+        stream.collect(make_msg(stamp_ms=5000))
+        vendor = stream.sample()["vendor"]
+        assert vendor["source_stamp_ms"] is None
+        assert vendor["stamp_skew_ms"] is None
+
+
+class TestNaviContract:
+    """What ActuCore's navi card checks before it uses a sample."""
+
+    @staticmethod
+    def navi_axis(sample, name):
+        if sample.get("schema") != "motus.odom/1" or sample.get("frame") != "body":
+            return None
+        return (sample.get("twist") or [])[AXES.index(name)]
+
+    def test_sample_travels_as_json_and_carries_the_three_axes(self, stream):
+        stream.collect(make_msg(vx=0.3, vy=-0.1, wz=0.2))
+        sample = json.loads(json.dumps(stream.sample(), allow_nan=False))
+        for axis, value in (("vx", 0.3), ("vy", -0.1), ("wz", 0.2)):
+            assert self.navi_axis(sample, axis) == pytest.approx(value)
+        assert self.navi_axis(sample, "vz") is None
+
+    def test_stamp_is_never_in_the_future(self, stream):
+        # navi drops a declared sample whose stamp_ms is later than its own clock.
+        stream.collect(make_msg(stamp_ms=int(time.time() * 1000) + 1500))
+        assert 0 < stream.sample()["stamp_ms"] <= int(time.time() * 1000)
+
+    def test_interface_is_accepted_by_navi(self, stream):
+        interface = stream.interface
+        assert interface["schema"] == "motus.odom/1"
+        assert isinstance(interface["rate_hz"], (int, float)) and interface["rate_hz"] > 0
+        assert interface["timing"]["stamp_source"] in ("robot", "received")
+
+
+class TestWiring:
+    """The card as device.py builds it: declaration, registration and the publish path."""
+
+    @pytest.fixture
+    def harness(self):
+        return importlib.import_module("test_device")
+
+    def build(self, harness, enabled=True):
+        config = json.loads(json.dumps(harness.BASE_CONFIG))
+        config["plugins"] = dict(harness.FULL_PLUGINS)
+        if not enabled:
+            config["plugins"].pop("odom")
+        plugins, _ = harness.build_bundle_plugins(config)
+        return plugins
+
+    def test_card_declares_the_state_odom_stream(self, harness):
+        tool = self.build(harness)["odom"].get_tool()
+        assert tool["name"] == "odom"
+        assert tool["type"] == "sensor"
+        assert tool["topic_out"][0]["topic"].endswith("/state/odom")
+        assert tool["topic_out"][0]["format"] == "state/odom"
+
+    def test_info_returns_the_declaration_and_start_stop_only_report_state(self, harness):
+        card = self.build(harness)["odom"]
+        assert card.dispatch("start", {}) == {"state": "running"}
+        assert card.dispatch("stop", {}) == {"state": "idle"}
+        info = card.dispatch("info", {})
+        assert info["state"] == "running"
+        assert odom_format.parse_interface(info["odom_interface"]).provides == ("vx", "vy", "wz")
+        assert info["topic_out"][0]["format"] == "state/odom"
+
+    def test_readings_reach_the_topic_once_per_timer_tick(self, harness):
+        card = self.build(harness)["odom"]
+        nodes = card.nodes
+        now = lambda: types.SimpleNamespace(nanoseconds=int(time.time() * 1e9))
+        nodes.robot.get_clock = lambda: types.SimpleNamespace(now=now)
+        publisher = nodes._odom_pub
+        assert publisher is not None and publisher.topic.endswith("/state/odom")
+
+        nodes._on_loco_odometry(make_msg(vx=0.3, wz=0.1))
+        nodes._on_loco_odometry(make_msg(vx=0.5, wz=0.1))
+        assert publisher.published == []
+        timer = next(t for t in nodes.robot.timers if t.callback == nodes._publish_odom)
+        assert timer.period == pytest.approx(0.1)
+
+        timer.callback()
+        assert len(publisher.published) == 1
+        sample = json.loads(publisher.published[0].data)
+        assert odom_format.axis(sample, "vx") == pytest.approx(0.4)
+        assert card.dispatch("odom", {})["odom"]["vendor"]["samples"] == 2
+
+        timer.callback()
+        assert len(publisher.published) == 1
+
+    def test_disabled_card_has_no_publisher(self, harness):
+        plugins = self.build(harness, enabled=False)
+        assert "odom" not in plugins
+        nodes = plugins["imu"].nodes
+        assert nodes._odom_pub is None
+        assert nodes.leg_odom.collect(make_msg()) is False

@@ -722,7 +722,12 @@ class A3Nodes:
         # robot's BEST_EFFORT writers under CycloneDDS.
         sensor_qos = qos_profile_sensor_data
         self.loco_odometry = None
-        if config.get("plugins", {}).get("loco", {}).get("enabled"):
+        # One leg-odometry subscription feeds both the loco card's turn
+        # confirmation and the odom card's stream; create it when either is on.
+        from leg_odometry import LegOdometryStream
+        self.leg_odom = LegOdometryStream(config.get("plugins", {}).get("odom"))
+        if (config.get("plugins", {}).get("loco", {}).get("enabled")
+                or self.leg_odom.enabled):
             try:
                 from nav_msgs.msg import Odometry
                 self.robot.create_subscription(Odometry, "/legged_odometry_node/legged_odometry",
@@ -755,6 +760,12 @@ class A3Nodes:
             self._joint_timer = self.robot.create_timer(0.1, self._publish_joint_streams)
         self._imu_pub = self.core.create_publisher(
             String, _core_topic(namespace, "state/imu"), 5)
+        self._odom_pub = None
+        if self.leg_odom.enabled:
+            self._odom_pub = self.core.create_publisher(
+                String, _core_topic(namespace, "state/odom"), 5)
+            if hasattr(self.robot, "create_timer"):
+                self.robot.create_timer(1.0 / self.leg_odom.rate_hz, self._publish_odom)
         self._media_executor = ThreadPoolExecutor(max_workers=8, thread_name_prefix="a3_media")
         # rclpy's default callback group is mutually exclusive.  A high-rate
         # JointState callback can otherwise occupy the only group while image
@@ -1689,6 +1700,15 @@ class A3Nodes:
 
     def _on_loco_odometry(self, msg):
         self.loco_odometry = LocoOdometry.from_odometry(msg, self.robot.get_clock().now().nanoseconds)
+        self.leg_odom.collect(msg)
+
+    def _publish_odom(self):
+        sample = self.leg_odom.sample()
+        if sample is None:
+            return
+        output = self._String()
+        output.data = json.dumps(sample, allow_nan=False)
+        self._odom_pub.publish(output)
 
     def _make_wrapper(self, topic: str, proto_dict: dict):
         """Serialize a protobuf payload dict into a RosMsgWrapper message.
@@ -3186,6 +3206,38 @@ class EstopPlugin:
         return {"state": "unavailable",
                 "reason": "estop 数据流需要包含 a3_aimdk wheel 和 ros2_plugin_proto 的新 A3 镜像；"
                           "请重新构建并部署镜像后重启驱动"}
+
+
+class OdomPlugin:
+    """Leg-odometry sensor card; A3Nodes publishes the stream, the card declares it."""
+
+    def __init__(self, nodes):
+        self.nodes = nodes
+        self.topic = _core_topic(nodes.namespace, "state/odom")
+        self.stream = [{"topic": self.topic, "format": "state/odom"}]
+
+    def get_tool(self):
+        return tool("odom", "sensor", "腿部里程计（位姿 x/y/yaw + 机体系速度 vx/vy/wz，10Hz）",
+                    {"type": "object", "properties": {}}, topic_out=self.stream)
+
+    def start(self):
+        pass
+
+    def stop(self):
+        pass
+
+    def dispatch(self, action, args):
+        if action == "start":
+            return {"state": "running"}
+        if action == "stop":
+            return {"state": "idle"}
+        if action == "info":
+            # odom_interface tells a consumer which axes this card measures (motus.odom/1).
+            return {"state": "running", "topic_out": self.stream,
+                    "odom_interface": self.nodes.leg_odom.interface}
+        # A direct call answers with the latest sample, like the imu card does.
+        return {"state": "running", "topic_out": self.stream,
+                "odom": self.nodes.leg_odom.last_sample()}
 
 
 class ModelPlugin:
@@ -6842,6 +6894,8 @@ def build_plugins(config, namespace, ros2):
         plugins["battery"] = BatteryPlugin(nodes)
     if enabled("estop"):
         plugins["estop"] = EstopPlugin(nodes)
+    if enabled("odom"):
+        plugins["odom"] = OdomPlugin(nodes)
     if enabled("vision_capture"):
         from vision_capture import FRAME_KEY, VisionCapturePlugin
         stream = FRAME_KEY.replace("camera_", "", 1)
