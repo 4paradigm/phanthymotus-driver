@@ -740,6 +740,110 @@ class FrankaServoTests(unittest.TestCase):
         max_delta = started["control_interface"]["limits"]["max_delta_per_step"][0]
         self.assertAlmostEqual(self.applied[0][0][0], 0.3 + max_delta, places=6)
 
+    def test_in_flight_gripper_target_is_coalesced_and_flushed_and_bad_dds_logs_sampled(self):
+        class FakeArmSession:
+            def __init__(self):
+                self.targets = []
+
+            def start_servo(self, owner, *, max_speed_rad_s, watchdog_s):
+                return "arm-1"
+
+            def send_servo_target(self, owner, command_id, target_rad):
+                self.targets.append(list(target_rad))
+
+            def stop_motion(self, owner=None, command_id=None):
+                return {"status": "stopping"}
+
+            def snapshot(self):
+                return {
+                    "connected": True,
+                    "q": [0.0, -0.2, 0.0, -1.5, 0.0, 1.5, 0.0],
+                    "data_age_ms": 5,
+                    "timestamp_ms": 1000,
+                }
+
+        class FakeGripperSession:
+            def __init__(self):
+                self.status = "idle"
+                self.commands = []
+
+            def snapshot(self):
+                return {
+                    "connected": True,
+                    "control_ready": True,
+                    "width": 0.08,
+                    "max_width": 0.08,
+                    "data_age_ms": 5,
+                    "timestamp_ms": 1000,
+                    "motion": {"status": self.status},
+                }
+
+            def command(self, owner, action, **kwargs):
+                self.commands.append(kwargs["width_m"])
+
+        class Mgr:
+            def __init__(self, sess):
+                self.sess = sess
+
+            def acquire(self, ip, owner):
+                return self.sess
+
+            def release(self, ip, owner):
+                pass
+
+        arm = FakeArmSession()
+        grip = FakeGripperSession()
+        clock = FakeClock()
+        plugin = FrankaServoPlugin(
+            {},
+            namespace="franka",
+            ros2=object(),
+            manager=Mgr(arm),
+            gripper_manager=Mgr(grip),
+            clock=clock,
+            wall_clock=clock,
+        )
+        plugin._subscribe = lambda _topic: None
+        self.addCleanup(plugin.stop)
+        started = plugin.dispatch(
+            "start",
+            {
+                "_tool_name": "servo",
+                "input_topic": "/vla/control/joint",
+                "robot_ip": "172.16.0.3",
+                "confirm_motion": True,
+            },
+        )
+        self.assertEqual(started["state"], "running")
+
+        # 1) First command closes gripper (width 0.0) while Hand transitions to running.
+        q_close = [0.0, -0.2, 0.0, -1.5, 0.0, 1.5, 0.0, 1.0]
+        self.assertEqual(plugin.ingest(make_command(clock, q_close, seq=1)).verdict, Verdict.APPLIED)
+        self.assertEqual(grip.commands, [0.0])
+        grip.status = "running"
+
+        # 2) While Hand is in flight, an open command (0.0 -> width 0.08) is coalesced,
+        #    NOT silently dropped; as soon as Hand goes idle on _tick(), it dispatches.
+        clock.advance(33)
+        q_open = [0.002, -0.2, 0.0, -1.5, 0.0, 1.5, 0.0, 0.0]
+        self.assertEqual(plugin.ingest(make_command(clock, q_open, seq=2)).verdict, Verdict.APPLIED)
+        self.assertEqual(grip.commands, [0.0])
+        grip.status = "idle"
+        plugin._tick()
+        self.assertEqual(grip.commands, [0.0, 0.08])
+
+        # 3) Malformed DDS payloads only log sampled warnings (1st and 100th) without
+        #    reflecting untrusted payload text into logs.
+        class BadMsg:
+            def __init__(self, data):
+                self.data = data
+
+        with self.assertLogs("franka.fr3.servo", level="WARNING") as captured:
+            for i in range(105):
+                plugin._on_ros_message(BadMsg(f"UNTRUSTED_SECRET_{i}"))
+        self.assertEqual(len(captured.output), 2)
+        self.assertFalse(any("UNTRUSTED_SECRET" in line for line in captured.output))
+
 
 if __name__ == "__main__":
     unittest.main()

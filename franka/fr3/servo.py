@@ -177,11 +177,13 @@ class FrankaServoPlugin:
         self._session = None
         self._gripper_session = None
         self._last_gripper_width_m: float | None = None
+        self._pending_gripper_width_m: float | None = None
         self._servo_command_id: str | None = None
         self._last_native_end: dict | None = None
         self._last_rearm_at = float("-inf")
         self._rearm_blocked_until = 0.0
         self._quick_native_failures = 0
+        self._callback_error_count = 0
         self._owner = f"servo-{id(self)}"
         self._running = False
         self._paused = False
@@ -425,7 +427,8 @@ class FrankaServoPlugin:
         Raises RuntimeError if the advertised gripper axis is unavailable or not
         control-ready so a rejected 8-DOF command never moves the arm first.
         Returns (grip_session, target_width_m) when a new command should be
-        dispatched, or None when debounced or a prior gripper move is in flight.
+        dispatched, or None when debounced or coalesced while a Hand move is
+        in flight (flushed on the next tick once the Hand becomes idle).
         """
         with self._lock:
             grip = self._gripper_session
@@ -446,9 +449,15 @@ class FrankaServoPlugin:
         clamped = max(0.0, min(1.0, float(closure)))
         target_width = round((1.0 - clamped) * max_width, 4)
         if last_width is not None and abs(target_width - last_width) < GRIPPER_MIN_DELTA_M:
+            with self._lock:
+                self._pending_gripper_width_m = None
             return None
         motion = snap.get("motion") or {}
         if motion.get("status") in ("submitted", "accepted", "running", "stopping"):
+            # Coalesce the latest target instead of silently dropping it while
+            # the Hand finishes its ~1 s move.
+            with self._lock:
+                self._pending_gripper_width_m = target_width
             return None
         return grip, target_width
 
@@ -463,6 +472,28 @@ class FrankaServoPlugin:
         )
         with self._lock:
             self._last_gripper_width_m = target_width
+            self._pending_gripper_width_m = None
+
+    def _flush_pending_gripper(self):
+        with self._lock:
+            if not self._running or self._paused:
+                return
+            grip = self._gripper_session
+            pending = self._pending_gripper_width_m
+            last_width = self._last_gripper_width_m
+        if grip is None or pending is None:
+            return
+        if last_width is not None and abs(pending - last_width) < GRIPPER_MIN_DELTA_M:
+            with self._lock:
+                self._pending_gripper_width_m = None
+            return
+        snap = grip.snapshot()
+        if not snap.get("connected") or not snap.get("control_ready"):
+            return
+        motion = snap.get("motion") or {}
+        if motion.get("status") in ("submitted", "accepted", "running", "stopping"):
+            return
+        self._dispatch_gripper(grip, pending)
 
     def _state_vector_from(self, session, grip) -> tuple[list[float], int] | None:
         include_gripper = self._include_gripper
@@ -708,6 +739,7 @@ class FrankaServoPlugin:
             self._session = session
             self._gripper_session = gripper_session
             self._last_gripper_width_m = None
+            self._pending_gripper_width_m = None
             self._robot_ip = robot_ip
             self._sink = sink
             self._input_topic = topic
@@ -722,6 +754,7 @@ class FrankaServoPlugin:
             self._last_rearm_at = float("-inf")
             self._rearm_blocked_until = 0.0
             self._quick_native_failures = 0
+            self._callback_error_count = 0
             try:
                 if self._ros2 is not None:
                     self._subscribe(topic)
@@ -793,22 +826,35 @@ class FrankaServoPlugin:
             try:
                 sink.tick()
             except Exception as exc:
-                log.warning("[fr3-servo] watchdog tick error: %s", exc)
+                log.warning("[fr3-servo] watchdog tick error: %s", type(exc).__name__)
+            try:
+                self._flush_pending_gripper()
+            except Exception as exc:
+                log.warning("[fr3-servo] pending gripper flush error: %s", type(exc).__name__)
+
+    def _record_callback_error(self, kind: str, exc: Exception):
+        with self._lock:
+            self._callback_error_count += 1
+            count = self._callback_error_count
+            self._record_reject(f"{kind}: {type(exc).__name__}")
+        # Sampled, payload-free warning so malformed DDS traffic cannot flood logs
+        # or inject untrusted payload text/control characters.
+        if count == 1 or count % 100 == 0:
+            log.warning(
+                "[fr3-servo] %s (%s, total=%d)", kind, type(exc).__name__, count
+            )
 
     def _on_ros_message(self, msg):
         try:
             payload = json.loads(msg.data)
         except Exception as exc:
-            with self._lock:
-                self._record_reject(f"invalid_json: {exc}")
+            self._record_callback_error("invalid_json", exc)
             return
         # Never allow an unhandled exception to escape into ros2.executor_core.
         try:
             self.ingest(payload)
         except Exception as exc:
-            log.warning("[fr3-servo] message handling error: %s", exc)
-            with self._lock:
-                self._record_reject(f"ingest_error: {exc}")
+            self._record_callback_error("ingest_error", exc)
 
     def ingest(self, payload: dict):
         """Process one decoded motus.control/1 command dict (also callable in tests)."""
@@ -909,6 +955,7 @@ class FrankaServoPlugin:
             session, self._session = self._session, None
             gripper_session, self._gripper_session = self._gripper_session, None
             self._last_gripper_width_m = None
+            self._pending_gripper_width_m = None
             servo_cmd, self._servo_command_id = self._servo_command_id, None
             robot_ip = self._robot_ip
             self._sink = None
