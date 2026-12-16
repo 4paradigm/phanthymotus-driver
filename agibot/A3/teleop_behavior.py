@@ -22,7 +22,7 @@ import urllib.request
 
 from .teleop_kinematics import JOINT_NAMES, MODEL_SHA256, SOURCE_MODEL_SHA256, A3Kinematics
 from .teleop_executor import ExecutionContext, OfflineTarget, ReferenceExecutor
-from .teleop_output import ControlStateCache, RobotReferenceBus, RosJointReferenceWriter
+from .teleop_output import ControlStateCache, RobotReferenceBus, RosJointReferenceWriter, arm_output_lock_path
 from .teleop_probe import wrapper_bytes
 from .teleop_session import IntentToken
 
@@ -463,8 +463,7 @@ def main():
                 events.write("writes_cut_physical_result_unknown")
                 return {"confirmed": False, "reason": "experimental_cut_not_verified_stop"}
             bus = RobotReferenceBus(publish=writer, observe=observation, stop_strategy=unverified_stop,
-                clock_id=boot, lock_path=os.environ.get(
-                    "A3_OUTPUT_LOCK_PATH", "/opt/phanthy-motus/data/a3-arm-output.lock"),
+                clock_id=boot, lock_path=arm_output_lock_path(),
                 max_observation_age_ns=5_000_000_000)
             experiment = Experiment(bus=bus, observation=observation, clock_id=boot)
             print("EXPERIMENT: no verified stop. Commands: START, MOVE <joint> <offset_rad>, HOLD, CUT, STATUS, QUIT.", flush=True)

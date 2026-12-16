@@ -7,6 +7,7 @@ from pathlib import Path
 import secrets
 import threading
 import time
+from .teleop_output import arm_output_lock_path
 from .teleop_trace import TimingTrace
 from .teleop_trajectory import Capture, DEFAULT_RECORDING_DIR, trajectory_store
 
@@ -30,8 +31,7 @@ class TeleopPreviewCard:
         if resolved_default not in ("preview", "live"):
             raise ValueError("unsupported_teleop_mode")
         self.default_mode = resolved_default
-        self.lock_path = lock_path or os.environ.get(
-            "A3_OUTPUT_LOCK_PATH", "/opt/phanthy-motus/data/a3-arm-output.lock")
+        self.lock_path = arm_output_lock_path(lock_path)
         self.background = background
         self.lock = threading.RLock()
         self.management = threading.Lock()

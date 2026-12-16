@@ -18,6 +18,13 @@ import time
 from .teleop_kinematics import JOINT_NAMES, POSITION_LIMITS, finite_vector
 
 
+DEFAULT_ARM_OUTPUT_LOCK = "/opt/phanthy-motus/data/a3-arm-output.lock"
+
+
+def arm_output_lock_path(configured=None):
+    return configured or os.environ.get("A3_OUTPUT_LOCK_PATH") or DEFAULT_ARM_OUTPUT_LOCK
+
+
 def wrapper_bytes(data):
     """Normalize ROS byte[] representations, matching A3Nodes._wrapper_bytes."""
     if isinstance(data, (list, tuple)):

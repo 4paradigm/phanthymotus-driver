@@ -467,6 +467,43 @@ class ToolInventoryTests(unittest.TestCase):
             self.assertEqual(operations, ["stop_app", "spawn", "start_app"])
             self.assertIsNone(plugins["teleop_control"].process)
 
+    def test_arm_writers_share_one_lock_with_or_without_explicit_config(self):
+        from agibot.A3 import teleop_output
+        from agibot.A3.teleop_card import TeleopPreviewCard
+
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {}):
+            default, env, plugin, root = [str(Path(folder) / name)
+                                          for name in ("default", "env", "plugin", "root")]
+            with patch.object(teleop_output, "DEFAULT_ARM_OUTPUT_LOCK", default):
+                for global_path, nested_path, env_path, expected in (
+                    (None, None, "", default), (None, None, env, env),
+                    (None, plugin, env, plugin), (root, plugin, env, root),
+                ):
+                    with self.subTest(expected=expected):
+                        os.environ["A3_OUTPUT_LOCK_PATH"] = env_path
+                        config = json.loads(json.dumps(BASE_CONFIG))
+                        config["plugins"]["arm_control"] = {"enabled": True}
+                        config["plugins"]["teleop_control"] = {"enabled": True}
+                        if nested_path:
+                            config["plugins"]["teleop_control"]["arm_output_lock"] = nested_path
+                        if global_path:
+                            config["arm_output_lock"] = global_path
+                        plugins, _ = build_bundle_plugins(config)
+                        arm = plugins["arm_control"]
+                        lease = plugins["teleop_control"].player_lease
+                        self.assertEqual(lease.path, Path(expected))
+                        if expected in (default, env):
+                            self.assertEqual(TeleopPreviewCard(recordings_dir=folder).lock_path, expected)
+                        lease.acquire()
+                        try:
+                            with self.assertRaisesRegex(ValueError, "arm_output_busy"):
+                                arm.dispatch("send", {"left": [0.] * 7, "duration_ms": 0})
+                            self.assertEqual(arm.nodes.arm_command_pub.published, [])
+                        finally:
+                            lease.release()
+                        arm.dispatch("send", {"left": [0.] * 7, "duration_ms": 0})
+                        self.assertEqual(len(arm.nodes.arm_command_pub.published), 1)
+
     def test_service_switch_respects_running_motion_play_and_its_lock(self):
         config = json.loads(json.dumps(BASE_CONFIG))
         config["plugins"]["teleop_control"] = {"enabled": True, "default_mode": "live"}
@@ -1665,7 +1702,10 @@ class CommandEncodingTests(unittest.TestCase):
 
 class RpcDispatchTests(unittest.TestCase):
     def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
         self.config = json.loads(json.dumps(BASE_CONFIG))
+        self.config["arm_output_lock"] = str(Path(folder.name) / "arm.lock")
         self.config["plugins"] = FULL_PLUGINS
         self.plugins, self.transport = build_bundle_plugins(self.config)
         self.nodes = next(iter(self.plugins.values())).nodes
@@ -1680,8 +1720,6 @@ class RpcDispatchTests(unittest.TestCase):
         self.addCleanup(find_plugin(self.plugins, "motion_play").stop)
         self.addCleanup(find_plugin(self.plugins, "tts").stop)
 
-        folder = tempfile.TemporaryDirectory()
-        self.addCleanup(folder.cleanup)
         find_plugin(self.plugins, "controlled_spatial").waypoint_db = Path(folder.name) / "waypoints.sqlite3"
 
     # -- mc_mode (MDU :56322, absorbs former mc_state queries + fixed FSM) --

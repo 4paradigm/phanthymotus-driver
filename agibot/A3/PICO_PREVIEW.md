@@ -27,6 +27,10 @@
 
 实时跟踪的手柄输入、关节反馈和逆运动学求解时限均为 300 ms，首个目标最多等待 300 ms。每个目标取原始输入、原始反馈和求解任务各自截止时间中的最早值。求解完成、收到新反馈或开始录制都不会给旧目标重新计时。无新输入时，双臂可能在剩余有效期内继续向最后一个目标移动。
 
+12 月 16 日旧版两次 `executor_target_expired` 的输入帧龄分别约为 167.0 和 162.7 ms。按当时的时间戳离线复现，改用手柄输入已有的 300 ms 上限后，目标分别还剩约 125.4 和 137.3 ms。两次样本只能说明旧时限会触发，无法推断延迟分布，也无法确定 300 ms 是最优值。合并前需在受控现场记录连续输入间隔、反馈帧龄和目标过期次数，并核对输入中断、松握时的最后发令时间和双臂实际停稳情况。
+
+同一驱动中的 `arm_control` 和 `teleop_control` 共用一个锁文件。按全局 `arm_output_lock`、卡片 `plugins.teleop_control.arm_output_lock`、环境变量 `A3_OUTPUT_LOCK_PATH` 的顺序取首个非空值，默认路径为 `/opt/phanthy-motus/data/a3-arm-output.lock`。此锁只约束使用该文件的写入方。
+
 保持 100 Hz 调度。已经发令后，单次调度间隔超过 30 ms 会停发。桥接进程沿用原始指令截止时间。回放前的起点检查仍使用 200 ms 内的反馈，回放发令仍要求关节反馈小于 150 ms，停发确认仍使用 200 ms 内的低速观测。
 
 实机模式需监听常规臂命令和 PNC 原始臂命令。若镜像缺少 `joint_msgs`，启动脚本会在容器内从只读挂载的 `/opt/agibot/share/ros2_package/aima_protocol_ros2_package/share/joint_msgs/msg` 生成 Humble 接口并缓存。若订阅失败，实机启动返回 `pnc_raw_monitor_unavailable`，只读预览与其他卡片仍可使用。驱动不检查或启停 `humanoid_policy`。
@@ -47,6 +51,12 @@
 对照 `release.261214.a7b5375`，基础镜像 `ros-base`（`sha256:82d45949e7c3fd85e6baf4a2b24b384a3ec020a5e237c5f801bc2f2269ca649f`）的 15 个文件系统层均匹配。基础镜像包含 NumPy，缺少 Pinocchio、Coal、CMeel 和 EigenPy。按 Linux ARM64 / CPython 3.10 上 `pin==3.4.0` 的安装元数据逐级解析默认依赖，含自身共 14 个包，恰好对应 `requirements-teleop.txt`。工作台复用 G1 的 Python 和 HTML 文件，无新增第三方依赖。
 
 这些 wheel 自带 C++ 开发文件。双卡初版的 `cmeel.prefix/include` 有 16,819 个文件，约 162 MB。新构建在安装层内移除该目录，保留 Python 模块、动态库和包元数据，再执行 `pip check` 和镜像自检。
+
+12 月 16 日在 ARM64 镜像 `release.261216.5b4c6bb` 中核对了运行时依赖。
+
+- 基础镜像使用 NumPy 1.21.5，安装后优先加载 2.2.6。锁定的 `cmeel-boost` 在 Python 3.10 下要求 NumPy ≥2.2 且 <2.4。基础镜像与 A3 镜像均没有 `cv_bridge` 或 `cv2`。部署时 `A3_JAZZY_RELAY=1`，相机转换由宿主 Jazzy 的 Python 环境执行。
+- 旧版 `release.261214.2301d54` 和本次镜像均通过 JointState、Image、CompressedImage、PointCloud2、CameraInfo、Imu、UInt8MultiArray 和 Odometry 的内存序列化往返及 XYZ 点云读写。构建自检覆盖关节消息、相机内参矩阵及图像、点云字节载荷。现场相机通流仍需单独验收。
+- 14 个包的现存文件约占 294 MB 磁盘空间。直接读取 ELF 动态依赖表可见，Pinocchio 的 Python 扩展需要 Coal 和 OctoMap，Coal 还需要 Assimp。即使只导入 Pinocchio 也会加载这些库，当前求解器不能直接删除这些包。
 
 ### #699 原版镜像记录（ADU，精简前）
 

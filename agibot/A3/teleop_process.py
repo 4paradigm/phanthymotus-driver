@@ -20,7 +20,7 @@ from common.motion.worker import send, receive
 from common.snapshot_archive import CompletionGate, acp_notify
 from .teleop_card import TeleopPreviewCard
 from .teleop_motion_player import MotionPlayer
-from .teleop_output import ArmLease
+from .teleop_output import ArmLease, arm_output_lock_path
 from .teleop_replay import validate_speed_scale
 from .teleop_trajectory import DEFAULT_RECORDING_DIR, RECORDING_NAME, trajectory_store
 from .teleop_worker import DeadlineSocket, python_command
@@ -34,7 +34,8 @@ class _AdmittedReplay(str):
 class TeleopProcessCard:
     PREFIX = "teleop_control"
 
-    def __init__(self, plugin_config=None, namespace="agibot_a3", executor=None, *, command=None):
+    def __init__(self, plugin_config=None, namespace="agibot_a3", executor=None, *, command=None,
+                 lock_path=None):
         self.plugin_config = dict(plugin_config or {})
         self.namespace, self.executor = namespace, executor
         self.command = command  # Internal fault fixture injection, never an MCP argument.
@@ -44,8 +45,7 @@ class TeleopProcessCard:
         self.stop_lock = threading.Lock()
         self.player_guard = nullcontext
         self.output_released = True
-        self.player_lease = ArmLease(self.plugin_config.get("arm_output_lock") or os.environ.get(
-            "A3_OUTPUT_LOCK_PATH", "/opt/phanthy-motus/data/a3-arm-output.lock"))
+        self.player_lease = ArmLease(arm_output_lock_path(lock_path or self.plugin_config.get("arm_output_lock")))
         self.state_lock = threading.Lock()
         self.cancel = threading.Event()
         self.process = self.channel = None
@@ -121,8 +121,7 @@ class TeleopProcessCard:
                 self.epoch = secrets.token_hex(16)
                 env = dict(os.environ)
                 env["A3_RECORDING_DIR"] = str(self.store.directory)
-                if self.plugin_config.get("arm_output_lock"):
-                    env["A3_OUTPUT_LOCK_PATH"] = str(self.plugin_config["arm_output_lock"])
+                env["A3_OUTPUT_LOCK_PATH"] = str(self.player_lease.path)
                 env["A3_TELEOP_DEFAULT_MODE"] = str(self.plugin_config.get("default_mode", "preview"))
                 self.process = subprocess.Popen([*command, str(child.fileno())],
                     pass_fds=(child.fileno(),), start_new_session=True, env=env,
