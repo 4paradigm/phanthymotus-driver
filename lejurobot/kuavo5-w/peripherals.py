@@ -22,6 +22,22 @@ CAMERAS = {'camera_left': ('/camera_1/color/image_raw/compressed', '/camera_left
            'camera_depth': ('/camera_head/depth/image_rect/compressed_zlib', None)}
 DEPTH_FORMAT = 'image/depth-zlib'
 DEPTH_BYTES = 640 * 480 * 2
+VERIFIED_SCAN_MOUNT_SOURCES = ('measured', 'chassis_sdk', 'vendor-spec', 'urdf')
+
+
+def validate_scan_mount(mount):
+    if not isinstance(mount, dict):
+        raise ValueError('laser_mount must be a mapping')
+    source = mount.get('source')
+    if source not in VERIFIED_SCAN_MOUNT_SOURCES:
+        raise ValueError(f'laser_mount.source must be one of {VERIFIED_SCAN_MOUNT_SOURCES}')
+    values = {}
+    for key in ('x', 'y', 'yaw'):
+        val = mount.get(key)
+        if not number(val):
+            raise ValueError(f'laser_mount.{key} must be a finite number')
+        values[key] = float(val)
+    return {**values, 'source': source}
 
 
 def validate_depth(payload):
@@ -89,11 +105,13 @@ def battery_sample(message, now_ms):
 
 
 class Peripherals:
-    def __init__(self, ros1, node, namespace, media_factory=None, camera_ensure=None):
+    def __init__(self, ros1, node, namespace, media_factory=None, camera_ensure=None, laser_mount=None):
         self.ros1, self.node = ros1, node
         self._lock = threading.RLock()
         self._closed = False
         self._camera_ensure = camera_ensure
+        self._configured_laser_mount = validate_scan_mount(laser_mount) if laser_mount is not None else None
+        self._laser_mount_status, self._laser_mount_at = {}, 0.
         self._generation = None
         self._running, self._data, self._seen = set(), {}, {}
         self._images, self._last_image_publish = {}, {}
@@ -127,6 +145,7 @@ class Peripherals:
         ros1.subscribe('/motus/kuavo5w/battery', 'std_msgs/String', self._on_battery)
         ros1.subscribe('/scan', 'sensor_msgs/LaserScan', self._on_scan, throttle_ms=200)
         ros1.subscribe('/motus/kuavo5w/body_mount', 'std_msgs/String', self._on_mount)
+        ros1.subscribe('/motus/kuavo5w/laser_mount', 'std_msgs/String', self._on_laser_mount)
         for card, topic in INFO_TOPICS.items():
             ros1.subscribe(topic, 'sensor_msgs/CameraInfo',
                            lambda msg, c=card: self._on_camera_info(c, msg), throttle_ms=1000)
@@ -180,6 +199,25 @@ class Peripherals:
         except (KeyError, ValueError, TypeError):
             with self._lock:
                 self._mount_status, self._mount_at = {}, 0.
+
+    def _on_laser_mount(self, message):
+        try:
+            packet = json.loads(message['data'])
+            if (not isinstance(packet, dict)
+                    or packet.get('schema') != 'motus.scan_mount/1'
+                    or packet.get('parent_frame') != 'base_link'
+                    or not isinstance(packet.get('child_frame'), str)
+                    or not packet['child_frame']):
+                raise ValueError('invalid laser mount provenance')
+            if packet.get('status') == 'available':
+                packet = {**packet, 'mount_to_base': validate_scan_mount(packet.get('mount_to_base'))}
+            with self._lock:
+                if self._closed:
+                    return
+                self._laser_mount_status, self._laser_mount_at = packet, time.monotonic()
+        except (KeyError, ValueError, TypeError):
+            with self._lock:
+                self._laser_mount_status, self._laser_mount_at = {}, 0.
 
     def _on_camera_info(self, card, message):
         with self._lock:
@@ -251,6 +289,36 @@ class Peripherals:
                 entry['vendor']['body_mount_status'] = 'available_model_estimate' if available else 'unavailable'
         return entries
 
+    def _scan_declaration(self):
+        scan_data = self._data.get('laser_scan') if isinstance(self._data.get('laser_scan'), dict) else {}
+        frame_id = scan_data.get('frame_id') or 'laser'
+        if frame_id in ('base_link', 'base_footprint'):
+            mount_to_base = {'x': 0.0, 'y': 0.0, 'yaw': 0.0, 'source': 'chassis_sdk'}
+        elif self._configured_laser_mount is not None:
+            mount_to_base = dict(self._configured_laser_mount)
+        elif (time.monotonic() - self._laser_mount_at <= 10.0
+              and self._laser_mount_status.get('status') == 'available'
+              and self._laser_mount_status.get('child_frame') == frame_id):
+            mount_to_base = dict(self._laser_mount_status['mount_to_base'])
+        else:
+            mount_to_base = {'x': 0.0, 'y': 0.0, 'yaw': 0.0, 'source': 'unverified'}
+        declaration = {
+            'schema': 'motus.scan/1',
+            'points_topic': self._points_topic,
+            'frame_id': frame_id,
+            'mount_to_base': mount_to_base,
+            'rate_hz': 5.0,
+        }
+        if isinstance(self._footprint, dict) and all(
+                number(self._footprint.get(k)) and float(self._footprint[k]) > 0.0
+                for k in ('front', 'rear', 'half_width')):
+            declaration['self_filter_box'] = {
+                'front': float(self._footprint['front']),
+                'rear': float(self._footprint['rear']),
+                'half_width': float(self._footprint['half_width']),
+            }
+        return declaration
+
     def _image_loop(self, card):
         while not self._stop.is_set():
             self._wake[card].wait(.5)
@@ -267,6 +335,7 @@ class Peripherals:
             self._data.clear()
             self._seen.clear()
             self._mount_status, self._mount_at = {}, 0.
+            self._laser_mount_status, self._laser_mount_at = {}, 0.
             self._images.clear()
             self._last_image_publish.clear()
             self._calibrations.clear()
@@ -401,8 +470,8 @@ class Peripherals:
             'laser_scan': '二维雷达点云图 + 原始测距（laser 坐标系，z=0；不是额外3D雷达）',
             'camera_left': '底盘左路 RGB JPEG，独立接收/发布线程，自动开启',
             'camera_right': '底盘右路 RGB JPEG，独立接收/发布线程，自动开启',
-            'camera_head': '640×480 RGB；Orbbec Gemini 335L头部相机，运行时CameraInfo内参。接VOP后可配camera_depth用于navi；导航前头部须朝正前，导航时不要转头。',
-            'camera_depth': '640×480 uint16 毫米，0无效；Orbbec头部深度经厂商SDK对齐camera_head RGB，zlib无损压缩。用于navi时，VOP也必须来自camera_head，头部保持朝正前；不可与底盘左右相机混用。'}
+            'camera_head': '640×480 RGB；Orbbec Gemini 335L头部相机，运行时CameraInfo内参及动态body_mount外参。接VOP后可配camera_depth和head_servo用于navi。',
+            'camera_depth': '640×480 uint16 毫米，0无效；Orbbec头部深度经厂商SDK对齐camera_head RGB，zlib无损压缩，带动态body_mount外参。用于navi时，VOP也必须来自camera_head；不可与底盘左右相机混用。'}
         tools = []
         for card in CARDS:
             outputs = [{'topic': self.topics[card], 'format': DEPTH_FORMAT if card == 'camera_depth'
@@ -440,6 +509,8 @@ class Peripherals:
                 result['topic_out'] = next(t['topic_out'] for t in self.tools() if t['name'] == card)
             if card in CAMERAS:
                 result['camera_info'] = self._camera_declaration(card)
+            if card == 'laser_scan':
+                result['scan_interface'] = self._scan_declaration()
             if card in self._running and card in ('camera_head', 'camera_depth'):
                 ready = bool(self._calibrations.get(card)) and result['feedback']['valid']
                 if card == 'camera_depth':

@@ -59,6 +59,7 @@ plugins:
   arm: {enabled: true}
   leg: {enabled: true}
   head: {enabled: true}
+  head_servo: {enabled: true}
   speaker: {enabled: true}
   ext_mic: {enabled: true}
   joints: {enabled: true}

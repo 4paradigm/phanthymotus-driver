@@ -261,6 +261,51 @@ class PeripheryTests(unittest.TestCase):
         self.assertEqual(declaration['status'],'unavailable')
         self.assertEqual(len(self.periphery._mount_pub.messages),2)
 
+    def test_scan_interface_fails_closed_without_tf_and_verifies_from_tf_or_config(self):
+        info = self.periphery.dispatch('laser_scan', 'info')
+        iface = info['scan_interface']
+        self.assertEqual(iface['schema'], 'motus.scan/1')
+        self.assertEqual(iface['points_topic'], '/test/state/laser_scan/points')
+        self.assertEqual(iface['frame_id'], 'laser')
+        self.assertEqual(iface['mount_to_base']['source'], 'unverified')
+        self.assertEqual(iface['rate_hz'], 5.0)
+        # Port 0 remains sensor/pointcloud for saved-canvas compatibility.
+        tool = next(t for t in self.periphery.tools() if t['name'] == 'laser_scan')
+        self.assertEqual(tool['topic_out'][0]['format'], 'sensor/pointcloud')
+        self.assertEqual(tool['topic_out'][1]['format'], 'data/json')
+        # Live TF packet verifies mount_to_base and footprint feeds self_filter_box.
+        self.periphery._footprint = {'front': 0.35, 'rear': 0.35, 'half_width': 0.32}
+        tf_packet = {
+            'schema': 'motus.scan_mount/1',
+            'parent_frame': 'base_link',
+            'child_frame': 'laser',
+            'status': 'available',
+            'mount_to_base': {'x': 0.24, 'y': 0.0, 'yaw': 0.0, 'source': 'chassis_sdk'},
+        }
+        self.periphery._on_laser_mount({'data': json.dumps(tf_packet)})
+        iface = self.periphery.dispatch('laser_scan', 'start')['scan_interface']
+        self.assertEqual(iface['mount_to_base'], {'x': 0.24, 'y': 0.0, 'yaw': 0.0, 'source': 'chassis_sdk'})
+        self.assertEqual(iface['self_filter_box'], {'front': 0.35, 'rear': 0.35, 'half_width': 0.32})
+        # Vendor-specific source name is rejected and falls back to unverified.
+        bad_tf = {**tf_packet, 'mount_to_base': {'x': 0.24, 'y': 0.0, 'yaw': 0.0, 'source': 'leju_vendor'}}
+        self.periphery._on_laser_mount({'data': json.dumps(bad_tf)})
+        iface = self.periphery.dispatch('laser_scan', 'info')['scan_interface']
+        self.assertEqual(iface['mount_to_base']['source'], 'unverified')
+        # Explicit verified config mount works without live TF.
+        configured = peripherals_module.Peripherals(
+            self.ros, FakeNode(), 'test',
+            laser_mount={'x': 0.2, 'y': -0.01, 'yaw': 0.05, 'source': 'measured'},
+        )
+        self.assertEqual(
+            configured.dispatch('laser_scan', 'info')['scan_interface']['mount_to_base'],
+            {'x': 0.2, 'y': -0.01, 'yaw': 0.05, 'source': 'measured'},
+        )
+        with self.assertRaises(ValueError):
+            peripherals_module.Peripherals(
+                self.ros, FakeNode(), 'test',
+                laser_mount={'x': 0.2, 'y': 0.0, 'yaw': 0.0, 'source': 'custom_vendor'},
+            )
+
     def test_depth_alias_preserves_bytes_capture_header_and_lifecycle(self):
         self.periphery.dispatch('camera_depth', 'start')
         self.calibrate_head()

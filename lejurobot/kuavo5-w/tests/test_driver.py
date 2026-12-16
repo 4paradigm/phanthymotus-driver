@@ -425,7 +425,7 @@ class DriverContractTests(unittest.TestCase):
             if tool['type'] != 'actuator':
                 continue
             schema = tool["inputSchema"]
-            self.assertEqual(set(schema["properties"]["action"]["enum"]) - ({"start", "stop", "info"} if name == "base_servo" else set()),
+            self.assertEqual(set(schema["properties"]["action"]["enum"]) - ({"start", "stop", "info"} if name in ("base_servo", "head_servo") else set()),
                              set(schema["x-action-params"]))
             self.assertTrue(all(set(a["params"]) <= set(schema["properties"])
                                 for a in schema["x-action-params"].values()))
