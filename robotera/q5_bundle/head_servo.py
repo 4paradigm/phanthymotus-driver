@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import json
 import math
+import queue
 import re
 import threading
 import time
@@ -259,7 +260,9 @@ class Plugin:
                 return {"ok": False, "state": "error", "servo_state": self._state,
                         "error": str(exc), "message": str(exc)}
             return {
-                "ok": action not in ("pause", "stop") or self._hold_status != "blocked",
+                "ok": action not in ("pause", "stop") or (
+                    self._hold_status != "blocked" and self._subscription != "unsubscribe_failed"
+                ),
                 "state": self._state, "dry_run": self._dry_run,
                 "config": self._settings.copy(),
                 "input_topic": self._topic,
@@ -274,6 +277,12 @@ class Plugin:
                 "counts": dict(self._counts),
                 "sink": self._sink.stats() if self._sink is not None else None,
             }
+
+    def _configure_bridge(self, topic, session):
+        try:
+            return self._bridge.configure_head_servo(topic, session)
+        except queue.Full as exc:
+            raise RuntimeError("Q5 head_servo bridge command queue is full") from exc
 
     def _activate(self, topic, args):
         settings, descriptor = self._candidate(args)
@@ -292,7 +301,7 @@ class Plugin:
             if not self._router.acquire(CARD):
                 raise RuntimeError("another Q5 body card owns the command publisher")
         try:
-            if not self._bridge.configure_head_servo(topic, session):
+            if not self._configure_bridge(topic, session):
                 raise RuntimeError("Q5 Domain-42 bridge is unavailable")
         except Exception:
             if not self._dry_run:
@@ -318,9 +327,10 @@ class Plugin:
                 if not self._dry_run:
                     self._router.release(CARD)
                 try:
-                    self._bridge.configure_head_servo(None, None)
+                    self._configure_bridge(None, None)
                 except (ValueError, RuntimeError, OSError) as exc:
-                    self._reason = f"bridge unsubscribe failed: {exc}"
+                    self._subscription = "unsubscribe_failed"
+                    self._reason = "; ".join(filter(None, (self._reason, f"bridge unsubscribe failed: {exc}")))
         self._state, self._session, self._sink = state, None, None
         if state == "idle":
             self._topic = INPUT_TOPIC
