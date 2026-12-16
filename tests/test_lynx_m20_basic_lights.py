@@ -16,10 +16,11 @@ with patch.object(sys, "path", [str(DRIVER), *sys.path]):
 class LightCommandTests(unittest.TestCase):
     def setUp(self):
         self.native = Mock()
-        self.bundle = DriverBundle([device.M20DevicePlugin(SimpleNamespace(native=self.native))])
+        nodes = SimpleNamespace(native=self.native)
+        self.bundle = DriverBundle([device.M20LightsPlugin(nodes), device.M20DevicePlugin(nodes)])
 
     def call(self, action, **arguments):
-        return self.bundle.dispatch("device", {"action": action, **arguments})
+        return self.bundle.dispatch("lights", {"action": action, **arguments})
 
     def test_boolean_inputs_are_sent_as_independent_vendor_fields(self):
         self.native.request.return_value = {
@@ -90,13 +91,32 @@ class LightCommandTests(unittest.TestCase):
         self.assertEqual(9, result["vendor_error_code"])
 
     def test_lifecycle_never_writes_lights(self):
-        schema = self.bundle.get_all_tools()[0]["inputSchema"]
-        actions = schema["x-action-params"]
+        tools = {item["name"]: item for item in self.bundle.get_all_tools()}
+        self.assertIn("lights", tools)
+        self.assertEqual("actuator", tools["lights"]["type"])
+        lights_schema = tools["lights"]["inputSchema"]
+        actions = lights_schema["x-action-params"]
+        self.assertEqual(["lights", "lights_status"], list(actions))
         self.assertEqual(["front", "rear"], actions["lights"]["params"])
         self.assertEqual([], actions["lights_status"]["params"])
-        for action in ("start", "info", "stop"):
-            self.assertIn(action, actions)
-            self.call(action)
+        self.assertEqual("ready", self.call("start")["state"])
+        self.assertEqual("ready", self.call("info")["state"])
+        self.assertEqual("idle", self.call("stop")["state"])
+        with self.assertRaises(ValueError):
+            self.call("unknown")
+        self.native.request.assert_not_called()
+
+    def test_device_card_no_longer_exposes_lights_actions(self):
+        tools = {item["name"]: item for item in self.bundle.get_all_tools()}
+        device_schema = tools["device"]["inputSchema"]
+        self.assertNotIn("lights", device_schema["x-action-params"])
+        self.assertNotIn("lights_status", device_schema["x-action-params"])
+        self.assertNotIn("front", device_schema["properties"])
+        self.assertNotIn("rear", device_schema["properties"])
+        for action in ("lights", "lights_status"):
+            with self.subTest(action=action):
+                with self.assertRaises(ValueError):
+                    self.bundle.dispatch("device", {"action": action, "front": True, "rear": False})
         self.native.request.assert_not_called()
 
 
@@ -105,10 +125,10 @@ class LightStatusTests(unittest.TestCase):
         self.native = BasicServerClient({})
         self.link = Mock()
         self.native._tcp = self.link
-        self.bundle = DriverBundle([device.M20DevicePlugin(SimpleNamespace(native=self.native))])
+        self.bundle = DriverBundle([device.M20LightsPlugin(SimpleNamespace(native=self.native))])
 
     def status(self):
-        return self.bundle.dispatch("device", {"action": "lights_status"})
+        return self.bundle.dispatch("lights", {"action": "lights_status"})
 
     def test_report_following_heartbeat_ack_is_read_without_writes(self):
         self.link.recv.return_value = encode_frame(1, 100, 100) + encode_frame(
@@ -157,7 +177,7 @@ class LightStatusTests(unittest.TestCase):
         self.native.request(100, 100)
         self.assertEqual("reported", self.status()["state"])
         result = self.bundle.dispatch(
-            "device", {"action": "lights", "front": False, "rear": False}
+            "lights", {"action": "lights", "front": False, "rear": False}
         )
         self.assertEqual("transport_error", result["reason"])
         self.assertEqual("waiting", self.status()["state"])
@@ -177,7 +197,7 @@ class LightStatusTests(unittest.TestCase):
     def test_timeout_preserves_unsolicited_report_without_retrying(self):
         frame = encode_frame(42, 1002, 5, {"Led": {"Fill": {"Front": 0, "Back": 1}}})
         self.link.recv.side_effect = [frame, TimeoutError()]
-        result = self.bundle.dispatch("device", {"action": "lights", "front": True, "rear": False})
+        result = self.bundle.dispatch("lights", {"action": "lights", "front": True, "rear": False})
         self.assertEqual("unconfirmed", result["state"])
         self.link.sendall.assert_called_once()
         status = self.status()

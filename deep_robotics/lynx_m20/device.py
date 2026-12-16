@@ -697,27 +697,17 @@ def _light_reply(reply: object) -> dict:
     return {**result, "state": "acknowledged"}
 
 
-class M20DevicePlugin:
+class M20LightsPlugin:
     def __init__(self, nodes): self.nodes = nodes
     def get_tool(self):
-        return tool("device", "actuator", "山猫 M20 灯光、使用模式和休眠管理", action_schema(
+        return tool("lights", "actuator", "山猫 M20 前后照明灯控制与状态查询", action_schema(
             {
-                "start": ([], "准备设备卡，不改变灯光"),
-                "info": ([], "查看设备卡状态"),
-                "stop": ([], "停用设备卡，保留当前灯光"),
                 "lights": (["front", "rear"], "设置前后照明灯，返回原生命令回执"),
                 "lights_status": ([], "读取机器人最新上报的前后灯状态"),
-                "mode": (["mode"], "切换常规、导航或辅助模式"),
-                "sleep": ([], "进入休眠；仅趴下且处于常规/辅助模式时允许"),
-                "wake": ([], "退出休眠"),
-                "auto_sleep": (["enabled"], "配置 5 到 30 分钟自动休眠"),
-                "sleep_status": ([], "查询休眠状态"),
             },
             {
                 "front": {"type": "boolean", "description": "前照明灯开关"},
                 "rear": {"type": "boolean", "description": "后照明灯开关"},
-                "mode": {"type": "string", "enum": ["normal", "navigation", "assist"]},
-                "enabled": {"type": "boolean"}, "minutes": {"type": "integer", "minimum": 5, "maximum": 30},
             },
         ))
     def start(self): pass
@@ -729,15 +719,7 @@ class M20DevicePlugin:
             return self._set_lights(args.get("front"), args.get("rear"))
         if action == "lights_status":
             return self._lights_status()
-        if action == "mode": return self.nodes.native.request(1101, 5, {"Mode": {"normal": 0, "navigation": 1, "assist": 2}[args["mode"]]})
-        if action == "sleep": return self.nodes.native.request(1101, 6, {"Sleep": True})
-        if action == "wake": return self.nodes.native.request(1101, 6, {"Sleep": False})
-        if action == "sleep_status": return self.nodes.native.request(1101, 7)
-        if action != "auto_sleep":
-            raise ValueError(f"Unsupported device action: {action}")
-        items = {"Auto": bool(args["enabled"])}
-        if items["Auto"]: items.update({"Sleep": False, "Time": int(args.get("minutes", 5))})
-        return self.nodes.native.request(1101, 6, items)
+        raise ValueError(f"Unsupported lights action: {action}")
 
     def _set_lights(self, front: object, rear: object) -> dict:
         if not isinstance(front, bool) or not isinstance(rear, bool):
@@ -775,7 +757,9 @@ class M20DevicePlugin:
         result["sample_age_s"] = round(age, 3)
         if age >= STREAM_STALE_AFTER_S:
             return {**result, "state": "stale"}
-        body = report["PatrolDevice"]
+        body = report.get("PatrolDevice") if isinstance(report, dict) else None
+        if not isinstance(body, dict):
+            return {**result, "state": "invalid"}
         items = body.get("Items")
         if not isinstance(items, dict):
             return {**result, "state": "invalid"}
@@ -790,6 +774,38 @@ class M20DevicePlugin:
         if any(type(value) is not int or value not in (0, 1) for value in (front, rear)):
             return {**result, "state": "invalid"}
         return {**result, "state": "reported", "front": bool(front), "rear": bool(rear)}
+
+
+class M20DevicePlugin:
+    def __init__(self, nodes): self.nodes = nodes
+    def get_tool(self):
+        return tool("device", "actuator", "山猫 M20 使用模式和休眠管理", action_schema(
+            {
+                "mode": (["mode"], "切换常规、导航或辅助模式"),
+                "sleep": ([], "进入休眠；仅趴下且处于常规/辅助模式时允许"),
+                "wake": ([], "退出休眠"),
+                "auto_sleep": (["enabled"], "配置 5 到 30 分钟自动休眠"),
+                "sleep_status": ([], "查询休眠状态"),
+            },
+            {
+                "mode": {"type": "string", "enum": ["normal", "navigation", "assist"]},
+                "enabled": {"type": "boolean"}, "minutes": {"type": "integer", "minimum": 5, "maximum": 30},
+            },
+        ))
+    def start(self): pass
+    def stop(self): pass
+    def dispatch(self, action, args):
+        if action in ("start", "info"): return {"state": "ready"}
+        if action == "stop": return {"state": "idle"}
+        if action == "mode": return self.nodes.native.request(1101, 5, {"Mode": {"normal": 0, "navigation": 1, "assist": 2}[args["mode"]]})
+        if action == "sleep": return self.nodes.native.request(1101, 6, {"Sleep": True})
+        if action == "wake": return self.nodes.native.request(1101, 6, {"Sleep": False})
+        if action == "sleep_status": return self.nodes.native.request(1101, 7)
+        if action != "auto_sleep":
+            raise ValueError(f"Unsupported device action: {action}")
+        items = {"Auto": bool(args["enabled"])}
+        if items["Auto"]: items.update({"Sleep": False, "Time": int(args.get("minutes", 5))})
+        return self.nodes.native.request(1101, 6, items)
 
 
 class M20ProNavigationPlugin:
@@ -817,7 +833,7 @@ def build_plugins(config, namespace, ros2):
     config = dict(config)
     config["model_variant"] = resolve_model_variant(config)
     nodes = M20Nodes(config, namespace, ros2)
-    plugins = [M20StatePlugin(nodes), M20MotionPlugin(nodes), M20MotionEventsPlugin(nodes), M20ChargePlugin(nodes), M20DevicePlugin(nodes)]
+    plugins = [M20StatePlugin(nodes), M20MotionPlugin(nodes), M20MotionEventsPlugin(nodes), M20ChargePlugin(nodes), M20DevicePlugin(nodes), M20LightsPlugin(nodes)]
     if nodes.is_pro: plugins.append(M20ProNavigationPlugin(nodes))
     try:
         if config.get("battery", {}).get("enabled", True) is True:
