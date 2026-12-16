@@ -31,7 +31,7 @@ from pathlib import Path
 import numpy as np
 
 from estop import EStopPlugin
-from leg_odometry import AdamLegOdometry, odom_interface as leg_odom_interface
+from leg_odometry import AdamLegOdometry, OdomRecorder, odom_interface as leg_odom_interface
 from battery_status import BatteryStatusReceiver
 try:
     from common import lifecycle as _lifecycle
@@ -703,6 +703,7 @@ class _StatePublisherNode(Node):
         self._latest_state_at_ms = None
         self._active = False
         self._leg_odom_active = self._leg_odom_enabled
+        self._recorder = None
         self._lock = threading.Lock()
 
         interval = 1.0 / publish_rate_hz
@@ -715,23 +716,25 @@ class _StatePublisherNode(Node):
         )
 
     def update_state(self, state):
-        now_s = time.monotonic()
-        now_ms = int(time.time() * 1000)
+        # Shared DDS state remains independent of the Domain 0 leg reader.
         with self._lock:
             self._latest_state = state
-            self._latest_state_at_ms = now_ms
-            leg_odom_active = self._active and self._leg_odom_active
-        if leg_odom_active and self._leg_odom is not None and state is not None:
-            motors = getattr(state, "motor_state", None)
-            imu = getattr(state, "imu_state", None)
-            if motors is not None and len(motors) >= 12 and imu is not None:
-                try:
-                    motor_q = [float(motors[i].q) for i in range(12)]
-                    quat = tuple(float(v) for v in list(imu.quaternion)[:4])
-                    gyro = tuple(float(v) for v in list(imu.gyroscope)[:3])
-                    self._leg_odom.update(motor_q, quat, gyro, now_s, now_ms)
-                except Exception:
-                    pass
+            self._latest_state_at_ms = int(time.time() * 1000)
+
+    def update_leg_state(self, state):
+        motors = getattr(state, "motor_state", None)
+        imu = getattr(state, "imu_state", None)
+        if motors is None or len(motors) < 12 or imu is None:
+            return
+        with self._lock:
+            if not self._active or not self._leg_odom_active or self._leg_odom is None:
+                return
+            return self._leg_odom.update(
+                [float(motors[i].q) for i in range(12)],
+                tuple(float(v) for v in imu.quaternion[:4]),
+                tuple(float(v) for v in imu.gyroscope[:3]),
+                time.monotonic(), int(time.time() * 1000),
+            )
 
     def set_leg_odom_active(self, active: bool):
         """Enable or pause leg odometry acquisition/publishing while preserving pose."""
@@ -749,6 +752,8 @@ class _StatePublisherNode(Node):
         if samples is None:
             return
         flat_sample, odom_sample = samples
+        if self._recorder is not None:
+            self._recorder.submit(flat_sample)
         if self._pub_leg_odom_json is not None:
             msg_json = String()
             msg_json.data = json.dumps(flat_sample)
@@ -867,6 +872,8 @@ class StatePlugin:
         self._poll_stop_event = None
 
         rate = plugin_config.get("publish_rate_hz", 50)
+        self._leg_reader = kwargs.get("leg_reader")
+        self._leg_thread = None
         leg_odom_cfg = kwargs.get("leg_odometry_config") or {}
         self._leg_odom_enabled = bool(
             leg_odom_cfg.get("enabled", True) and str(variant).lower() == "pro"
@@ -884,6 +891,8 @@ class StatePlugin:
             leg_odom_rate_hz=self._leg_odom_rate_hz,
         )
         executor.add_node(self._node)
+        if self._leg_odom_enabled and self._leg_reader is not None and leg_odom_cfg.get("record", True):
+            self._node._recorder = OdomRecorder("/opt/phanthy-motus/data/adam/leg_odometry.jsonl")
         battery_cfg = plugin_config.get("battery_pac", {})
         self._battery_receiver = BatteryStatusReceiver(
             battery_cfg.get("url") or kwargs.get("pac_url", "http://localhost:8626"),
@@ -894,6 +903,22 @@ class StatePlugin:
 
         # DDS subscribers (pre-created in main.py before rclpy.init to avoid conflict)
         self._lowstate_sub = dds_lowstate_sub
+
+    def _poll_legs(self, stop_event):
+        warn_after = time.monotonic() + 5
+        while not stop_event.is_set():
+            try:
+                msg = self._leg_reader.read()
+                if not self._node._leg_odom_active or (
+                        msg is not None and self._node.update_leg_state(msg)):
+                    warn_after = time.monotonic() + 5
+                    continue
+            except Exception:
+                if stop_event.wait(0.1):
+                    break
+            if time.monotonic() >= warn_after:
+                logging.getLogger(__name__).warning("No usable leg rt/lowstate on DDS domain 0")
+                warn_after = time.monotonic() + 30
 
     def _poll_dds(self, stop_event: threading.Event):
         """Poll DDS subscribers in a background thread."""
@@ -960,7 +985,7 @@ class StatePlugin:
                 "name": "leg_odometry",
                 "type": "sensor",
                 "description": (
-                    "Adam Pro read-only kinematic leg odometry from 12 leg joints "
+                    "Adam Pro read-only DDS domain 0 leg odometry from 12 leg joints "
                     "and IMU — flat data/json dashboard stream plus standard "
                     "motus.odom/1 on state/odom"
                 ),
@@ -976,18 +1001,20 @@ class StatePlugin:
         self._battery_receiver.start()
         self._running = True
         self._node.set_active(True)
-        if self._lowstate_sub:
-            with self._poll_lifecycle_lock:
-                if self._poll_thread is None or not self._poll_thread.is_alive():
-                    stop_event = threading.Event()
-                    self._poll_stop_event = stop_event
-                    self._poll_thread = threading.Thread(
-                        target=self._poll_dds,
-                        args=(stop_event,),
-                        daemon=True,
-                        name="adam_lowstate_poll",
-                    )
-                    self._poll_thread.start()
+        with self._poll_lifecycle_lock:
+            if self._poll_stop_event is not None:
+                return
+            self._poll_stop_event = threading.Event()
+            if self._lowstate_sub is not None:
+                self._poll_thread = threading.Thread(
+                    target=self._poll_dds, args=(self._poll_stop_event,),
+                    name="adam_lowstate_poll", daemon=True)
+                self._poll_thread.start()
+            if self._leg_odom_enabled and self._leg_reader is not None:
+                self._leg_thread = threading.Thread(
+                    target=self._poll_legs, args=(self._poll_stop_event,),
+                    name="adam_leg_domain0", daemon=True)
+                self._leg_thread.start()
 
     @staticmethod
     def _cleanup(resources):
@@ -1011,19 +1038,21 @@ class StatePlugin:
 
     def _stop_dds_polling(self):
         with self._poll_lifecycle_lock:
-            thread = self._poll_thread
-            stop_event = self._poll_stop_event
-            if stop_event is not None:
-                stop_event.set()
-            if thread is not None and thread is not threading.current_thread():
-                thread.join(1.5)
-            if thread is not None and thread.is_alive():
+            if self._poll_stop_event is not None:
+                self._poll_stop_event.set()
+            threads = (self._poll_thread, getattr(self, "_leg_thread", None))
+            for thread in threads:
+                if thread is not None and thread is not threading.current_thread():
+                    thread.join(1.5)
+            if any(t is not None and t.is_alive() for t in threads):
                 raise RuntimeError("DDS polling thread did not stop")
-            self._poll_thread = None
+            self._poll_thread = self._leg_thread = None
             self._poll_stop_event = None
 
     def close(self):
         resources = [("stop", self.stop)]
+        if self._node is not None and self._node._recorder is not None:
+            resources.append(("leg recorder", self._node._recorder.close))
         if self._node is not None:
             if self._executor is not None:
                 resources.append(("ROS executor detach", lambda: self._executor.remove_node(self._node)))
@@ -1036,6 +1065,9 @@ class StatePlugin:
                 {"topic": self._node._topic_leg_odom_json, "format": "data/json"},
                 {"topic": self._node._topic_leg_odom, "format": "state/odom"},
             ]
+            if action in ("start", "info", "leg_odometry") and self._leg_reader is None:
+                return {"success": False, "state": "unavailable", "code": "LEG_DDS_UNAVAILABLE",
+                        "dds_domain_id": 0, "topic_out": leg_topics}
             if action == "start":
                 if not self._running:
                     self.start()
@@ -1053,8 +1085,14 @@ class StatePlugin:
                 }
             if action in ("info", "leg_odometry"):
                 leg_running = self._running and self._node._leg_odom_active
+                recorder = self._node._recorder
                 return {
                     "state": "running" if leg_running else "idle",
+                    "dds_domain_id": 0,
+                    "recording": None if recorder is None else {
+                        "path": str(recorder.path), "session_id": recorder.session,
+                        "last_stamp_ms": recorder.last_stamp_ms, "dropped": recorder.dropped,
+                    },
                     "odom_interface": self._leg_odom_interface,
                     "topic_out": leg_topics,
                 }
@@ -5329,7 +5367,7 @@ class AdamDeviceBundle:
     def __init__(self, config: dict, namespace: str, executor, grpc_client,
                  dds_lowstate_sub=None, dds_handstate_sub=None,
                  dds_hand_pub=None, dds_lowcmd_pub=None,
-                 dds_arm_lowstate_sub=None, ros2_enabled: bool | None = None):
+                 dds_arm_lowstate_sub=None, ros2_enabled: bool | None = None, leg_reader=None):
         self._plugins = []
         self._tool_map = {}  # tool_name → plugin
 
@@ -5353,6 +5391,7 @@ class AdamDeviceBundle:
                 plugins_cfg.get("state", {}), namespace, executor,
                 variant=variant,
                 dds_lowstate_sub=dds_lowstate_sub,
+                leg_reader=leg_reader,
                 leg_odometry_config=plugins_cfg.get("leg_odometry", {}),
                 pac_url=plugins_cfg.get("estop", {}).get("pac_url") or
                     "http://{}:8626".format(os.environ.get("GRPC_HOST", config.get("grpc_host", "localhost"))),

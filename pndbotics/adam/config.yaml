@@ -34,8 +34,10 @@ plugins:
       stale_after_sec: 10
       reconnect_sec: 2
   leg_odometry:
+    # Dedicated read-only rt/lowstate on DDS domain 0. Arm/hand keep the shared domain.
     enabled: true
     publish_rate_hz: 10
+    record: true
   estop:
     enabled: true
     poll_rate_hz: 2

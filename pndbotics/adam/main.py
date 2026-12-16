@@ -331,6 +331,18 @@ def main():
     except Exception as exc:
         print(f"[adam] WARNING: DDS channel setup failed: {exc}")
 
+    # Independent read-only leg feedback, before ROS initialization. Failure
+    # must not disable or retarget the SDK channels above.
+    leg_reader = None
+    leg_cfg = plugins_cfg.get("leg_odometry", {})
+    if need_lowstate and variant.lower() == "pro" and leg_cfg.get("enabled", True):
+        try:
+            from leg_odometry import LegStateReader
+            leg_reader = LegStateReader(network_iface, dds_domain_id)
+            print("[adam] leg odometry: rt/lowstate reader on DDS domain 0")
+        except Exception as exc:
+            print(f"[adam] WARNING: leg odometry DDS 0 unavailable: {exc}")
+
     # gRPC client
     grpc_host = os.environ.get("GRPC_HOST", cfg.get("grpc_host", "localhost"))
     plugins = cfg.get("plugins", {})
@@ -377,6 +389,7 @@ def main():
     from device import AdamDeviceBundle
     _bundle = AdamDeviceBundle(cfg, namespace, executor, grpc_client,
                                dds_lowstate_sub=dds_lowstate_sub,
+                               leg_reader=leg_reader,
                                dds_arm_lowstate_sub=dds_arm_lowstate_sub,
                                dds_handstate_sub=dds_handstate_sub,
                                dds_hand_pub=dds_hand_pub,
@@ -416,6 +429,11 @@ def main():
         server.serve_forever()
     finally:
         _bundle.close_all()
+        if leg_reader is not None:
+            try:
+                leg_reader.close()
+            except Exception as exc:
+                print(f"[adam] WARNING: leg reader close failed: {exc}")
         for label, channel in (
             ("rt/lowstate reader", dds_lowstate_sub),
             ("rt/lowstate arm reader", dds_arm_lowstate_sub),

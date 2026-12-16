@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import math
 import sys
+import tempfile
+import threading
 import types
 import unittest
 from pathlib import Path
@@ -220,12 +222,16 @@ class LegKinematicsTests(unittest.TestCase):
             mock.patch.object(device, "_reliable_qos", return_value=None),
             mock.patch.object(device, "String", _DummyString),
         ):
+            leg_reader = mock.Mock()
+            wait = threading.Event()
+            leg_reader.read.side_effect = lambda: (wait.wait(0.05) or None)
             plugin = device.StatePlugin(
                 {"publish_rate_hz": 50},
                 "adam",
                 _DummyExecutor(),
                 variant="pro",
-                leg_odometry_config={"enabled": True, "publish_rate_hz": 10},
+                leg_reader=leg_reader,
+                leg_odometry_config={"enabled": True, "publish_rate_hz": 10, "record": False},
             )
             tools = {t["name"]: t for t in plugin.get_tools()}
             self.assertIn("leg_odometry", tools)
@@ -237,17 +243,47 @@ class LegKinematicsTests(unittest.TestCase):
             # Pure read-only data stream card like imu: no reset or custom action schema
             self.assertEqual({"type": "object", "properties": {}}, tools["leg_odometry"]["inputSchema"])
 
+            self.addCleanup(plugin.stop)
             plugin.start()
             self.assertTrue(plugin._running)
             self.assertTrue(plugin._node._active)
 
+            # Domain 1 must never seed the Domain 0 estimator.
+            shared = _make_state(0.7, wz=3)
+            plugin._node.update_state(shared)
+            plugin._node._publish_leg_odom()
+            self.assertEqual([], plugin._node._pub_leg_odom_json.messages)
             # Establish initial baseline while running
-            plugin._node.update_state(_make_state(0.0, wz=0.2))
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "odom.jsonl"
+                recorder = leg_odometry.OdomRecorder(path)
+                plugin._node._recorder = recorder
+                try:
+                    sample_ready = threading.Event()
+                    original = plugin._node.update_leg_state
+                    def on_sample(msg):
+                        accepted = original(msg)
+                        sample_ready.set()
+                        return accepted
+                    with mock.patch.object(plugin._node, "update_leg_state", side_effect=on_sample):
+                        def one_sample():
+                            leg_reader.read.side_effect = lambda: (wait.wait(0.05) or None)
+                            return _make_state(0.0, wz=0.2)
+                        leg_reader.read.side_effect = one_sample
+                        self.assertTrue(sample_ready.wait(2))
+                    plugin._node._publish_leg_odom()
+                finally:
+                    recorder.close()
+                    plugin._node._recorder = None
+                row = json.loads(path.read_text())
+                self.assertEqual(row["stamp_ms"], recorder.last_stamp_ms)
+                self.assertEqual(0.2, row["angular_vel_rad_s_z"])
             plugin._node._publish_leg_odom()
             pub_json = plugin._node._pub_leg_odom_json
             pub_odom = plugin._node._pub_leg_odom
             self.assertEqual(1, len(pub_json.messages))
             self.assertEqual(1, len(pub_odom.messages))
+            self.assertIs(shared, plugin._node._latest_state)
             first_json = json.loads(pub_json.messages[0].data)
             first_odom = json.loads(pub_odom.messages[0].data)
             self.assertAlmostEqual(0.2, first_json["angular_vel_rad_s_z"], places=4)
@@ -267,8 +303,8 @@ class LegKinematicsTests(unittest.TestCase):
             self.assertFalse(plugin._node._leg_odom_active)
 
             # Feed significant movement while stopped (well within MAX_DT_S)
-            plugin._node.update_state(_make_state(0.15, wz=1.5))
-            plugin._node.update_state(_make_state(0.30, wz=1.5))
+            plugin._node.update_leg_state(_make_state(0.15, wz=1.5))
+            plugin._node.update_leg_state(_make_state(0.30, wz=1.5))
             plugin._node._publish_leg_odom()
             self.assertEqual(1, len(pub_json.messages))
             self.assertEqual(1, len(pub_odom.messages))
@@ -280,7 +316,7 @@ class LegKinematicsTests(unittest.TestCase):
             parsed_start_iface = odom.parse_interface(start_res["odom_interface"])
             self.assertTrue(parsed_start_iface.usable_for_control)
 
-            plugin._node.update_state(_make_state(0.30, wz=0.0))
+            plugin._node.update_leg_state(_make_state(0.30, wz=0.0))
             plugin._node._publish_leg_odom()
             self.assertEqual(2, len(pub_json.messages))
             self.assertEqual(2, len(pub_odom.messages))
@@ -297,7 +333,76 @@ class LegKinematicsTests(unittest.TestCase):
             self.assertEqual("running", info_res["state"])
             self.assertEqual(expected_topics, info_res["topic_out"])
             odom.parse_interface(info_res["odom_interface"])
+            self.assertEqual(0, info_res["dds_domain_id"])
+            self.assertIsNone(info_res["recording"])
             plugin.stop()
+            self.assertIsNone(plugin._leg_thread)
+            plugin._leg_reader = None
+            unavailable = plugin.dispatch("start", {"_tool_name": "leg_odometry"})
+            self.assertEqual("LEG_DDS_UNAVAILABLE", unavailable["code"])
+
+
+class LegRecordingTests(unittest.TestCase):
+    def test_separate_domain_reader_never_uses_shared_factory(self):
+        domain = mock.Mock()
+        channel = mock.Mock()
+        cfg = types.SimpleNamespace(ChannelConfigHasInterface="if=$__IF_NAME__$",
+                                    ChannelConfigAutoDetermine="auto")
+        types_ = types.SimpleNamespace(LowState_=object())
+        with mock.patch.dict(sys.modules, {
+            "cyclonedds.domain": domain,
+            "pndbotics_sdk_py.core.channel": channel,
+            "pndbotics_sdk_py.core.channel_config": cfg,
+            "pndbotics_sdk_py.idl.pnd_adam.msg.dds_": types_,
+        }):
+            reader = leg_odometry.LegStateReader("eno1", 1)
+            domain.Domain.assert_called_once_with(0, "if=eno1")
+            domain.DomainParticipant.assert_called_once_with(0)
+            channel.Channel.assert_called_once_with(domain.DomainParticipant.return_value,
+                                                    "rt/lowstate", types_.LowState_)
+            stream = channel.Channel.return_value
+            stream.SetReader.assert_called_once_with()
+            self.assertIs(reader.read(), stream.Read.return_value)
+            reader.close()
+            stream.CloseReader.assert_called_once()
+            stream.SetWriter.assert_not_called()
+            channel.ChannelFactoryInitialize.assert_not_called()
+            leg_odometry.LegStateReader("eno1", 0).close()
+            self.assertEqual(1, domain.Domain.call_count)
+
+    def test_jsonl_rotation_and_restart(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "adam" / "leg_odometry.jsonl"
+            recorder = leg_odometry.OdomRecorder(path, max_bytes=360, backups=2)
+            for i in range(40):
+                recorder.submit({"stamp_ms": i, "yaw_deg": -30.5, "distance_m": i / 10})
+            recorder.close()
+            self.assertEqual(0, recorder.dropped)
+            self.assertEqual(39, recorder.last_stamp_ms)
+            files = sorted(path.parent.glob("leg_odometry.jsonl*"), reverse=True)
+            self.assertEqual(3, len(files))
+            rows = [json.loads(row) for f in files for row in f.read_text().splitlines()]
+            self.assertEqual(39, rows[-1]["stamp_ms"])
+            self.assertEqual(3.9, rows[-1]["distance_m"])
+            self.assertEqual(-30.5, rows[-1]["yaw_deg"])
+            self.assertTrue(all(row["dds_domain_id"] == 0 for row in rows))
+            self.assertEqual([r["stamp_ms"] for r in rows], list(range(40-len(rows), 40)))
+            again = leg_odometry.OdomRecorder(path)
+            again.submit({"stamp_ms": 40})
+            again.close()
+            self.assertNotEqual(recorder.session, again.session)
+            self.assertEqual(again.session, json.loads(path.read_text().splitlines()[-1])["session_id"])
+
+    def test_unwritable_path_does_not_raise_in_producer(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            blocked = Path(tmp) / "file"
+            blocked.touch()
+            with self.assertLogs("leg_odometry", level="WARNING"):
+                recorder = leg_odometry.OdomRecorder(blocked / "odom.jsonl")
+                recorder.submit({"stamp_ms": 123})
+                recorder.close()
+            self.assertEqual(1, recorder.dropped)
+            self.assertIsNone(recorder.last_stamp_ms)
 
 
 if __name__ == "__main__":
