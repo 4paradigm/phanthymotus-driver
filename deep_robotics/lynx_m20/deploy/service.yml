@@ -4,7 +4,7 @@ deep-robotics-lynx-m20:
   network_mode: host
   volumes:
     - /opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro
-    # /dev/null keeps the standard disabled configuration deployable without Secrets.
+    # Optional HIKMICRO inputs are mounted read-only when configured on this host.
     - type: bind
       source: ${M20_HIKVISION_CREDENTIAL_FILE:-/dev/null}
       target: /run/secrets/m20_hikvision.json
@@ -23,10 +23,12 @@ deep-robotics-lynx-m20:
       read_only: true
       bind:
         create_host_path: false
+  env_file:
+    - /opt/phanthy-motus/.env
   environment:
     - ROS_DOMAIN_ID=42
     - ROS_NAMESPACE=lynx_m20
-    - M20_MODEL_VARIANT=${M20_MODEL_VARIANT:-standard}
+    - M20_MODEL_VARIANT
     # Entry point preserves the fleet profile for the Core child only.
     # The main process selects the separate robot-interface profile before ROS init.
     - FASTRTPS_DEFAULT_PROFILES_FILE=/opt/phanthy-motus/dds-local.xml
@@ -35,7 +37,7 @@ deep-robotics-lynx-m20:
     - ROS_LOCALHOST_ONLY=0
     - RCUTILS_COLORIZED_OUTPUT=0
     - PYTHONUNBUFFERED=1
-    - CONFIG_PATH=${M20_HIKVISION_CONFIG_PATH:-/work/deep_robotics/lynx_m20/config.yaml}
+    - CONFIG_PATH=${M20_HIKVISION_CONFIG_PATH:-}
   logging:
     driver: local
     options:

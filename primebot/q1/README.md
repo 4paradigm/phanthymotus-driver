@@ -23,6 +23,77 @@ Readings come from `/aima/hal/bms/state` (`aimdk_msgs/msg/Bms`). The `battery` o
 resume publishing. `battery.state` is `waiting` before the first sample, `live` while the
 sample is at most 5 s old and `stale` after that; `age_s` gives the sample age.
 
+## Chest light
+
+In Core, add **Actuator → light** to control the Q1's chest strip. The card
+uses the same wired SDK link as the other Q1 controls to call
+`/aimdk_5Fmsgs/srv/LedStripCommand`.
+
+| Action | Parameters | Effect |
+| --- | --- | --- |
+| `steady` | `r`, `g`, `b` (integers 0–255) | Hold a single colour. |
+| `breathe` | RGB and `period_ms` (1–65535) | Fade from brightest to off over the chosen interval. |
+| `blink` | RGB and `period_ms` (1–65535) | Hold each of the on and off phases for the chosen interval. |
+| `effect` | `effect` | Choose one of nine built-in effects, including `rainbow` and `twinkle`. |
+| `off` | None | Turn off the strip. Refused while a warning is active, like any other write. |
+
+`start` and `stop` manage the card without writing to the strip. `info` shows
+service availability, the warning interlock below and the last request. A
+successful SDK reply gives `accepted=true`. The physical colour and effect remain
+unknown because the service provides no readback. A write whose reply is lost has
+an unknown outcome and the Driver does not repeat it.
+
+### The warning interlock, and what it does not cover
+
+The firmware uses this same strip to show its own state: a fault, the two
+low-battery levels and the power-off fade are all strip modes
+([Q1 SDK interface reference, §2.3.4.1](https://github.com/PrimebotTech/primebot-q1-sdk/blob/618d995d4362f981ab5945624f8be9343c2cb68b/docs/zh/接口说明.md)).
+An application write paints over whatever one of those is being displayed, which
+is how a warning stops reaching the person standing next to the robot.
+
+So every write, **including `off`**, is refused with `code: WARNING_ACTIVE` while
+the BMS reports a fault bit, a power-off trigger, or a charge at or below
+`light.low_battery_percent` in `config.yaml` (default 25, the level at which the
+firmware starts its own indication; set 15 to respect only the second stage).
+The bits come from the same `/aima/hal/bms/state` feed the `battery` card reads,
+off the shared vendor link. Charging, discharging, "full", the battery key and
+the firmware-version bits are state rather than warnings and do not block a
+write. `info.interlock` lists the active reasons and the threshold in force.
+
+Two limits to know. A sample older than 5 s, or none yet, reports
+`interlock.battery_sample_known: false` and does **not** block — the card says it
+cannot tell rather than silently treating silence as safe. And **an emergency
+stop is not interlocked**: the vendor's `McCommonState` carries `is_fallen` and
+`is_lifted` but no e-stop field, and it is not surfaced on the driver side, so
+nothing here can see one. Avoid light commands during an emergency stop.
+
+A light write is also refused with a `busy` state while a motion RPC is in
+flight, because the link process answers one request at a time; the reverse does
+not hold, so a light awaiting its receipt never delays a stop.
+
+## Body IMU
+
+Add **PrimeBot Q1 Explorer Bundle → imu** to the canvas and open its data stream.
+The card publishes `data/json` on `/primebot_q1/state/imu` at 10 Hz. Its fields are
+`quaternion` in WXYZ order, `rpy` as roll, pitch, and yaw in radians, `gyroscope` in rad/s, and
+`accelerometer` in m/s² including gravity. `source_topic`, `frame_id` and
+`source_stamp_ns` identify the original ROS message. The nanosecond timestamp
+is a string to preserve precision.
+
+The card prefers `/aima/hal/imu/state` (`sensor_msgs/msg/Imu`), which the Q1 SDK
+documents for low-level control mode. If its orientation is unavailable, a fresh
+`/torso_imu_orientation` supplies the quaternion and RPY. Valid IMU vectors are
+preserved. For mixed readings, `orientation_source` identifies the torso message
+and age is measured from the older sample. With only torso data, both vectors are `null`.
+
+The stream reports `waiting` before the first valid sample, `live` while the latest
+sample is at most 0.5 s old, and `stale` afterward. Unavailable and stale measurements
+are `null`. `info` returns the latest reading, and `start` and `stop` resume and pause
+publication independently of the other cards.
+
+The local DDS test in `test_dds_link.py` forwards simulated IMU samples
+from domain 93 to Core on domain 94.
+
 ## Walking state and odometry
 
 Add **PrimeBot Q1 Explorer Bundle → loco_state** to see base pose, body-frame twist,
@@ -100,8 +171,8 @@ After a successful stop, the originating card reports `cancelled` to Core using 
 
 Deploy from the web console, which merges [the service fragment](deploy/service.yml) into the
 host's Compose file. One process, `vendor_link.py`, joins the Q1's domain 0 with the SDK
-profile for battery, walking state, and commands from the preset and locomotion cards. The
-driver process itself only talks to Core on domain 42 with Core's loopback DDS profile; Fast
+profile for battery, body IMU, walking state, and commands from the light, preset and locomotion
+cards. The driver process itself only talks to Core on domain 42 with Core's loopback DDS profile. Fast
 DDS profiles are process-wide, which is why the two never share a process. If the link
 process dies it is restarted after 5 s, and no request is ever replayed.
 
@@ -142,6 +213,41 @@ timeout 5 ros2 topic echo /aima/hal/bms/state --once
 See the [SDK quick start](https://github.com/PrimebotTech/primebot-q1-sdk/blob/main/docs/zh/SDK快速入门与集成指南.md)
 and [interface reference](https://github.com/PrimebotTech/primebot-q1-sdk/blob/main/docs/zh/接口说明.md).
 
+## Head RGB camera
+
+`camera_rgb` publishes JPEG frames on `/primebot_q1/camera_rgb` as `image/jpeg`
+(`sensor_msgs/msg/CompressedImage`). Open the card's data stream to preview, or connect the output
+to another card. The optical frame is `primebot_q1_head_camera_optical`, and timestamps record
+when the driver receives each frame. This is a single-instance card. `start` schedules capture,
+`stop` releases the capture device, and `info.available` indicates when frames are flowing.
+`info` also reports the dimensions, target frame rate and total published frames.
+Set `camera_rgb.autostart: false` to start manually.
+
+For a single-board deployment, set `Q1_CAMERA_ISP_DEVICE` in the Compose project `.env` to the robot's V4L2 node
+for `rkisp_selfpath`. Check `/sys/class/video4linux/videoN/name` and `dev` for the selected
+node's name and device number before deployment. The [Compose service](deploy/service.yml)
+grants read/write access to exactly that character device as `/dev/q1-camera`. Privileged mode
+is disabled. The driver verifies the mapped device's kernel name before opening it. Set
+`Q1_CAMERA_ISP_TCP=` and leave `Q1_CAMERA_ISP_DEVICE` empty to disable the camera without affecting the other cards.
+
+For a separate Orin running Core, run [the camera relay](deploy/camera-relay.yml) on the Q1.
+Set `Q1_CAMERA_RELAY_IMAGE`, `Q1_CAMERA_ISP_DEVICE`, `Q1_CAMERA_ISP_TCP` (Q1 wired IPv4
+address and port), and `Q1_CAMERA_RELAY_PEER` (Orin wired IPv4 address) in the relay Compose
+environment. The standard Orin image automatically connects to the Q1 on the direct wired link
+used by the SDK, on TCP port 15848. It uses `Q1_ROBOT_IP` as the robot address. Leave
+`Q1_CAMERA_ISP_DEVICE` empty on Orin. Set `Q1_CAMERA_ISP_TCP` to override the relay address or port.
+An explicit local device takes precedence over automatic relay selection. The relay captures
+while the driver is connected.
+The Orin driver publishes JPEG to its local DDS bus. To override the frame rate, set the same
+`Q1_CAMERA_ISP_FPS` on both boards. Set `Q1_CAMERA_ISP_JPEG_QUALITY` on the Q1 relay.
+
+Onboard capture defaults to 15 fps and JPEG quality 80. The GStreamer pipeline drops old raw
+frames before multithreaded scaling and conversion, then encodes the 960×696 source as 640×464 JPEG.
+The capture worker reads complete JPEGs and publishes them directly to DDS. Capture retries
+after one second if the stream fails. Set `camera_rgb.max_width` to limit output width.
+Onboard deployments can override `camera_rgb.isp_fps` and `camera_rgb.isp_jpeg_quality` via
+`Q1_CAMERA_ISP_FPS` and `Q1_CAMERA_ISP_JPEG_QUALITY`. DDS uses `BEST_EFFORT` with publisher depth one.
+
 ## Onboard microphone
 
 Set `Q1_MIC_PULSE_SERVER=tcp:<Q1 address>:4713` in the driver deployment environment,
@@ -160,6 +266,24 @@ Start the card and check that `info` reports `running` and `chunks_published` in
 Speak into the onboard microphone and confirm that `asr` transcribes the utterance.
 Stop the card and check that `info` reports `idle`. Card registration alone does not
 start the microphone.
+
+## Native speech with `tts`
+
+Add **PrimeBot Q1 Explorer Bundle → tts**. The card uses the Q1 vendor DDS link.
+
+| Action | Arguments | Result |
+| --- | --- | --- |
+| `speak` | `text` (1–360 characters), `interrupt` (default `false`) | firmware acceptance and an ACP action ID |
+| `interrupt` | `trace_id` from `speak` | requests a stop for that sentence |
+| `interrupt_all` | — | requests a stop for every pending sentence from this card |
+| `get_volume` / `set_volume` | `volume` 0–100 for set | firmware volume |
+
+`interrupt: true` requests pre-emption of the current same-priority sentence.
+ACP waits for a trace-matched terminal event on `/interaction/tts_status`.
+END reports completion. STOP reports cancellation when the card requested a
+stop or pre-emption, and completion otherwise. A stop by the vendor assistant
+can therefore be labelled completed on firmware that reports only STOP.
+ERROR, NOT_INQUE and a missing terminal event after 120 seconds report an error.
 
 ## Photos and video with `vision_capture`
 
