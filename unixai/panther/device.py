@@ -1707,7 +1707,8 @@ class PantherDevice:
             with self._arm_lock:
                 moving = self._lift_active is not None
             return {
-                "state": "moving" if moving else "idle",
+                "state": "idle",
+                "lift_active": moving,
                 "note": "the position controller does not support cancellation; no stop command was sent",
             }
         if action in ("start", "info"):

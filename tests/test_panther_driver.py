@@ -117,7 +117,11 @@ class PantherDriverTest(unittest.TestCase):
             device.lifting(lift_request)
             self.assertEqual(len(published), 1)
             reject_arm()
-            self.assertEqual(device.lifting({"action": "stop"})["state"], "moving")
+            stopped = device.lifting({"action": "stop"})
+            self.assertEqual(stopped["state"], "idle")
+            self.assertTrue(stopped["lift_active"])
+            self.assertEqual(len(published), 1)
+            reject_arm()
 
         active = device._lift_active
         start = active["published_at"]
@@ -136,6 +140,7 @@ class PantherDriverTest(unittest.TestCase):
             feedback(2.2, 0.55)
             feedback(2.35, 0.55)  # Stopped 5 cm short of the target.
         device._run_arm = lambda *_: None
+        self.assertFalse(device.lifting({"action": "stop"})["lift_active"])
         self.assertEqual(device.arm(arm_request)["state"], "queued")
 
     def test_collision_gate_uses_config_and_rejects_unavailable_model(self):
