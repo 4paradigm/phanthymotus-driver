@@ -51,11 +51,16 @@ def _fsm(rpc):
     return value or {'available': False, 'fresh': False}
 
 
-def run(down_q, up_q, conf, namespace):
+def run(down_q, up_q, push_q, conf, namespace):
     """Child entry point; runs until the host sends ``shutdown``."""
     from teleop_rpc import RpcEndpoint
 
     sys.path.insert(0, str(Path(__file__).resolve().parent))
+    try:
+        from common import logsafe
+        logsafe.install(check_fd=False)
+    except ImportError:
+        pass
     os.environ['ROS_DOMAIN_ID'] = '42'
     os.environ['RMW_IMPLEMENTATION'] = 'rmw_fastrtps_cpp'
     os.environ['ROS_LOCALHOST_ONLY'] = '0'
@@ -70,7 +75,7 @@ def run(down_q, up_q, conf, namespace):
     from teleop_bus import TeleopBus
     from teleop_control import TeleopControl
 
-    rpc = RpcEndpoint(down_q, up_q, 'child')
+    rpc = RpcEndpoint(down_q, up_q, 'child', push_inbox=push_q)
     rclpy.init()
     ros_executor = rclpy.executors.MultiThreadedExecutor()
 

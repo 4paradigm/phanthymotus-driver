@@ -19,7 +19,7 @@ REPLY = 'reply_to'
 
 
 class RpcEndpoint:
-    def __init__(self, inbox, outbox, name):
+    def __init__(self, inbox, outbox, name, push_inbox=None):
         self.inbox, self.outbox, self.name = inbox, outbox, name
         self._lock = threading.Lock()
         self._pending = {}
@@ -31,6 +31,14 @@ class RpcEndpoint:
         self.thread = threading.Thread(target=self._run, name=f'q5-teleop-rpc-{name}',
                                        daemon=True)
         self.thread.start()
+        # Samples travel on their own bounded queue: a slow child must be able
+        # to drop stale feedback without ever delaying a card command.
+        self.push_thread = None
+        if push_inbox is not None:
+            self.push_thread = threading.Thread(
+                target=self._run_pushes, args=(push_inbox,),
+                name=f'q5-teleop-push-{name}', daemon=True)
+            self.push_thread.start()
 
     def serve(self, handler):
         self._handler = handler
@@ -105,6 +113,23 @@ class RpcEndpoint:
             except (OSError, ValueError):
                 break
 
+    def _run_pushes(self, push_inbox):
+        while not self.closed.is_set():
+            try:
+                message = push_inbox.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            except (EOFError, OSError):
+                break
+            if not isinstance(message, dict):
+                continue
+            name = message.get(PUSH)
+            if name is not None:
+                with self._pushed_lock:
+                    self._pushed[name] = message.get('value')
+
     def close(self):
         self.closed.set()
         self.thread.join(0.5)
+        if self.push_thread is not None:
+            self.push_thread.join(0.5)

@@ -33,10 +33,12 @@ class Plugin:
         self._context = mp.get_context('spawn')
         self._down = self._context.Queue(maxsize=256)
         self._up = self._context.Queue(maxsize=256)
+        self._push_q = self._context.Queue(maxsize=2)
         self._rpc = RpcEndpoint(self._up, self._down, 'host')
         self._rpc.serve(self._serve)
         self._process = self._context.Process(
-            target=child_run, args=(self._down, self._up, dict(plugin_config), namespace),
+            target=child_run,
+            args=(self._down, self._up, self._push_q, dict(plugin_config), namespace),
             name='q5-teleop-child', daemon=True)
         self._process.start()
         self._pusher = threading.Thread(target=self._push, name='q5-teleop-samples',
@@ -119,6 +121,21 @@ class Plugin:
             return self._client.sensor_snapshot('robot_status')
         raise ValueError(f'unknown_host_action:{op}')
 
+    @staticmethod
+    def _put_latest(target, value):
+        """Keep only the newest sample; never let feedback delay a command."""
+        try:
+            target.put_nowait(value)
+        except queue.Full:
+            try:
+                target.get_nowait()
+            except queue.Empty:
+                pass
+            try:
+                target.put_nowait(value)
+            except queue.Full:
+                pass
+
     def _push(self):
         while not self._closed.is_set():
             started = time.monotonic()
@@ -130,8 +147,9 @@ class Plugin:
             for name, value in (('sample', sample), ('fsm', fsm)):
                 if value is None:
                     continue
-                try:
-                    self._down.put_nowait({'push': name, 'value': value})
-                except queue.Full:
-                    pass
+                self._put_latest(self._push_q, {'push': name, 'value': value})
             self._closed.wait(max(0.0, SAMPLE_PERIOD_S - (time.monotonic() - started)))
+
+
+def make_plugin(plugin_config, namespace, executor, client):
+    return Plugin(plugin_config, namespace, executor, client)
