@@ -1,6 +1,6 @@
 # LimX TRON2 传感器、双臂、头部与夹爪控制驱动
 
-为 Phanthy Motus 提供构型识别、电池状态、原生关节骨架、下肢运动及双臂/头部流式伺服，支持左腕视觉抓放，保留原有RGB相机、双臂动作、夹爪和VOP人物跟随。运行于通过以太网连接TRON2的Jetson / ARM64主机。驱动版本：`0.26.0`；MCP仅监听`127.0.0.1:15791`。
+为 Phanthy Motus 提供构型识别、电池状态、原生关节骨架、下肢运动及双臂/头部流式伺服，支持用标定的左臂或右臂进行视觉抓放和按键，保留原有RGB相机、双臂动作、夹爪和VOP人物跟随。运行于通过以太网连接TRON2的Jetson / ARM64主机。驱动版本：`0.26.0`；MCP仅监听`127.0.0.1:15791`。
 
 | 卡片 | 类型 | 内容 | 数据流 |
 | --- | --- | --- | --- |
@@ -15,8 +15,8 @@
 | `camera_right` | sensor | 右腕RGB校正图像，独立启停，限10fps | `/limx_tron2/camera_right`（image/jpeg） |
 | `vision_capture` | actuator（只读） | 头部或双腕新鲜抓拍；单视角支持 `bbox` 原生像素裁剪 | MCP 直接返回 JSON 说明与 JPEG 图像，不发布话题 |
 | `camera_left_depth` / `camera_right_depth` | sensor | 通过外部 RUA1 桥按需读取腕部深度 | `/limx_tron2/camera_left_depth` / `/limx_tron2/camera_right_depth` |
-| [`vision_pick_and_drop`](pick_place/README.md) | actuator | DACH 左臂桌面抓放；`observe` 也会运动，须先完成实机标定 | 左腕 RGB、左腕深度和同一 RGB 的 VOP 检测结果 |
-| [press_button](#press_button) | actuator | 闭合空载左爪，按同一次观察的像素点下压并返回 | 左腕深度和左腕 RGB，不使用 VOP |
+| [`vision_pick_and_drop`](pick_place/README.md) | actuator | DACH 桌面抓放；`observe` 也会运动，须先完成所选臂的标定 | 主动臂腕部 RGB、深度和同一 RGB 的 VOP 检测结果 |
+| [press_button](#press_button) | actuator | 闭合主动臂的空载夹爪，按同一次观察的像素点下压并返回 | 同侧腕部深度和 RGB，不使用 VOP |
 | `arm_control` | actuator | move自定义目标、reset复位并自动校验；ACP完成通知 | 无 |
 | `move_head` | actuator | 俯仰-60～45°（上正）、偏航-88～88°（自身左正）绝对目标；ACP确认到位 | 无 |
 | `head_visual_follow` | actuator | 平滑人物跟随；不跟随模式含暂停与头部复位；ACP会话跟踪 | 左侧输入 `/limx_tron2/camera/objects`（data/json） |
@@ -221,13 +221,13 @@ Dockerfile按dpkg实际安装状态检查python3-pip和ca-certificates，仅缺�
 
 ## press_button
 
-仅用于已标定的 DACH 左腕与静止桌面。沿用[抓放标定文件](pick_place/README.md#设备配置)，仅再接受两项可选值：`press_offset_m` 是按键表面到接触时左臂 TCP 的有符号 Z 偏移（−0.08 至 0.20 m，默认 `grasp_offset_m`）；`press_close_mm` 是空载闭合开口（0–85 mm，至多 `open_mm - 3`，默认 0）。请用实际闭爪姿态标定接触点；默认值不保证安全。
+仅用于 DACH 上肢构型和静止桌面。与抓放卡共用[同一份标定文件](pick_place/README.md#设备配置)，由 `arm` 指定主动臂（`left` 或 `right`）。另有两项可选值：`press_offset_m` 是按键表面到接触时主动臂 TCP 的有符号 Z 偏移（−0.08 至 0.20 m，默认 `grasp_offset_m`）；`press_close_mm` 是空载闭合开口（0–85 mm，至多 `open_mm - 3`，默认 0）。请用实际闭爪姿态标定接触点；默认值不保证安全。
 
-1. 将 `camera_left_depth` 和 `camera_left` 接到卡片，`start` 只订阅这两路。先确认现场可安全停止、双爪空载且路径无人无障碍，再确认运动。
-2. `observe` 会移动双臂并按需闭合左爪。等待 ACP 成功，用同次左腕 RGB 选点；回执提供 `observation_id` 和图像尺寸，不附照片或检测结果。观察仅可使用一次，30 秒失效。另一张视觉运动卡获准执行后须重新观察。
+1. 左臂接 `camera_left_depth` 和 `camera_left`，右臂接 `camera_right_depth` 和 `camera_right`。只接所选侧的两路，再用 `start` 订阅。先确认现场可安全停止、双爪空载且路径无人无障碍，再确认运动。
+2. `observe` 会移动双臂并按需闭合主动臂夹爪。等待 ACP 成功，用本次观察的同侧腕部 RGB 选点；回执提供 `observation_id` 和图像尺寸，不附照片或检测结果。观察仅可使用一次，30 秒失效。另一张视觉运动卡获准执行后须重新观察。
 3. `press` 使用 `point_x`、`point_y`（图像中心为 0，范围 −1 至 1，向右、向下为正）；建议传回 `observation_id`。下压 `press_depth_mm` 为 1–10 mm（默认 4），停留 `hold_s` 为 0.1–3 s（默认 0.5），接近高度 `approach_m` 为 0.03–0.12 m（默认 0.05）。`observe` 与 `press` 每次均需 `confirm_motion=true`。
 
-只接受高出桌面 3–200 mm 的按键，接触高度减去下压深度不得低于 `table_z_min_m`。这是位姿控制，不是力控。`press_verified=false` 表示未验证物理按键是否生效。取消或停用不自动张爪、也不保证脱离接触；若锁定，人工确认已停稳、脱离接触、双爪空载且安全后，再用本卡 `recover` 和 `confirm_recovery=true` 申请只读回检。
+只接受高出桌面 3–200 mm 的按键，计划下压后指尖须高出标定桌面至少 1 mm，主动臂 TCP 不得低于 `table_z_min_m`。这是位姿控制，不是力控。`press_verified=false` 表示未验证物理按键是否生效。取消或停用不自动张爪、也不保证脱离接触；若锁定，人工确认已停稳、脱离接触、双爪空载且安全后，再用本卡 `recover` 和 `confirm_recovery=true` 申请只读回检。
 
 ## 只读抓拍 `vision_capture`
 

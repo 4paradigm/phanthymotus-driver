@@ -101,8 +101,11 @@ class Motion:
         self.close = raw_from_mm(cfg['close_mm'])
         self.press_close = raw_from_mm(cfg.get('press_close_mm', 0.0))
         self.target, _ = validate_movej(cfg['observation_q'], .1)
-        if cfg['arm'] != 'left' or _low(self.target, self.floor):
+        self.arm = cfg['arm']
+        if self.arm not in ('left', 'right') or _low(self.target, self.floor):
             raise ValueError('Unsafe observation posture or unsupported arm')
+        self.peer_arm = 'right' if self.arm == 'left' else 'left'
+        self._peer_slice = slice(7, 14) if self.arm == 'left' else slice(0, 7)
         if reader.move_pending or reader.movep_pending or reader.gripper_pending:
             raise ValueError('Motion transport busy')
         self._check()
@@ -166,21 +169,27 @@ class Motion:
 
     def _check_step(self, q):
         if self.token:
-            if _degrees(q[7:], self.peer_q) > TOLERANCE_DEG:
-                raise ValueError('Right arm joint drift')
+            if _degrees(q[self._peer_slice], self.peer_q) > TOLERANCE_DEG:
+                raise ValueError('Peer arm joint drift')
             if _degrees(q, self.q) > 25:
                 raise ValueError('MoveP joint jump')
 
-    async def _poses(self, right):
-        tcp, peer = await self.reader.read_move_pose()
+    def _peer_target(self, observation):
+        peer = observation.get('peer_tcp', observation.get('right_tcp'))
+        validate_movep(self.peer_arm, peer)
+        return peer
+
+    async def _poses(self, peer_tcp):
+        left, right = await self.reader.read_move_pose()
+        tcp, peer = (left, right) if self.arm == 'left' else (right, left)
         self._check()
         if min(tcp[2], peer[2]) < self.floor:
             raise ValueError('TCP below safety floor')
-        if right and not _near(peer, right, .015, .08):
-            raise ValueError('Right TCP drift')
+        if peer_tcp and not _near(peer, peer_tcp, .015, .08):
+            raise ValueError('Peer TCP drift')
         return tcp, peer
 
-    async def _settle(self, *, target=None, duration=0., poses=False, left=None, right=None,
+    async def _settle(self, *, target=None, duration=0., poses=False, goal=None, peer_tcp=None,
                       grip=None, verify=False, refine=False, read_only=False, pressing=False):
         """Require distinct joint samples and correlated, stationary jaw and TCP replies."""
         not_before = monotonic() + duration
@@ -196,8 +205,8 @@ class Motion:
                     self._check_step(self._joints()[1])
                 continue
             if poses:
-                tcp, peer = await self._poses(right)
-            jaw = state_data(await self.reader.read_gripper(), 'left')
+                tcp, peer = await self._poses(peer_tcp)
+            jaw = state_data(await self.reader.read_gripper(), self.arm)
             self._check()
             stamp, q, speed = self._joints()
             at = self.reader.joints_at
@@ -207,7 +216,7 @@ class Motion:
                 first = None
                 continue
             self.grip_stamp, last_stamp, last_at = gs, stamp, at
-            opening = jaw['left']['opening']
+            opening = jaw[self.arm]['opening']
             # A stationary, measurably reduced opening may indicate contact, never a verified grasp.
             if grip == 'close':
                 grip_ok = self.close - TOLERANCE <= opening <= self.opening - 2*TOLERANCE
@@ -217,9 +226,9 @@ class Motion:
                 grip_ok = abs(opening - self.press_close) <= TOLERANCE
             else:
                 grip_ok = read_only or self.opening is None or abs(opening - self.opening) <= TOLERANCE
-            if (speed > VELOCITY_RAW_TOLERANCE or jaw['left']['speed'] != 0 or not grip_ok
+            if (speed > VELOCITY_RAW_TOLERANCE or jaw[self.arm]['speed'] != 0 or not grip_ok
                     or (target and _degrees(q, target) > TOLERANCE_DEG)
-                    or (left and not _near(tcp, left, .015 if refine else .003))):
+                    or (goal and not _near(tcp, goal, .015 if refine else .003))):
                 if verify:
                     raise ValueError('Observation drifted')
                 first = None
@@ -238,14 +247,14 @@ class Motion:
                     return
                 self.q, self.opening = q, opening
                 if poses:
-                    self.tcp, self.right = tcp, peer
+                    self.tcp, self.peer = tcp, peer
                 if grip == 'open':
                     self.holding_object_possible = False
-                reached = not refine or _near(tcp, left)
+                reached = not refine or _near(tcp, goal)
                 if pressing:
                     # Contact may stop the press short in Z only, never relax XY or rotation.
-                    reached = (math.dist(tcp[:2], left[:2]) <= .003 and abs(tcp[2] - left[2]) <= .005
-                               and _angle(tcp, left) <= .025)
+                    reached = (math.dist(tcp[:2], goal[:2]) <= .003 and abs(tcp[2] - goal[2]) <= .005
+                               and _angle(tcp, goal) <= .025)
                 if reached:
                     self.motion_blocked = self.holding_object_possible
                 return reached
@@ -261,13 +270,14 @@ class Motion:
         self.ack_until = monotonic() + duration
         await self._settle(target=target, duration=duration)
 
-    async def _grip(self, action, right=None):
+    async def _grip(self, action, peer_tcp=None):
         opening = {'open': self.open, 'close': self.close, 'closed_empty': self.press_close}[action]
-        data = dict(left_opening=opening,
-                    left_speed=self.cfg['speed'], left_force=self.cfg['force'])
+        data = {self.arm + '_opening': opening, self.arm + '_speed': self.cfg['speed'],
+                self.arm + '_force': self.cfg['force']}
         await self.reader.send_gripper(data, guard=lambda: self._guard(action == 'close'))
         self.ack_until = monotonic()
-        await self._settle(grip=action, target=self.q, poses=True, left=self.tcp, right=right or self.right)
+        await self._settle(grip=action, target=self.q, poses=True, goal=self.tcp,
+                           peer_tcp=peer_tcp or self.peer)
 
     async def observe_closed(self):
         return await self.observe(closed=True)
@@ -293,8 +303,8 @@ class Motion:
                 await self._grip('closed_empty')
             else:
                 await self._settle(target=self.target, grip='closed_empty', poses=True, verify=True,
-                                   left=self.tcp, right=self.right)
-            return dict(tcp=self.tcp, right_tcp=self.right, q=self.q)
+                                   goal=self.tcp, peer_tcp=self.peer)
+            return {'tcp': self.tcp, 'peer_tcp': self.peer, self.peer_arm + '_tcp': self.peer, 'q': self.q}
 
     async def verify_observation_closed(self, observation):
         await self.verify_observation(observation, grip='closed_empty')
@@ -304,12 +314,12 @@ class Motion:
             raise ValueError('Operator recovery required')
         with self.reader.pose_feedback():
             await self._settle(target=observation['q'], grip=grip, poses=True, verify=True,
-                               left=observation['tcp'], right=observation['right_tcp'])
+                               goal=observation['tcp'], peer_tcp=self._peer_target(observation))
 
-    async def _move(self, goal, right, *, pressing=False, grip=None, bias=None, no_downward_bias=False):
+    async def _move(self, goal, peer_tcp, *, pressing=False, grip=None, bias=None, no_downward_bias=False):
         if _near(self.tcp, goal):
             return (0., 0., 0.)
-        validate_movep('left', goal)
+        validate_movep(self.arm, goal)
         if goal[2] < self.floor:
             raise ValueError('MoveP target below safety floor')
 
@@ -324,12 +334,12 @@ class Motion:
                 delta[2] = max(0., delta[2])
             scale = norm / max(norm, math.hypot(*delta))
             command = list(goal)
-            for i, (lo, hi) in enumerate(MOVE_P_BOUNDS['left']):
+            for i, (lo, hi) in enumerate(MOVE_P_BOUNDS[self.arm]):
                 command[i] = max(lo, min(hi, goal[i] + scale*delta[i]))
             command[2] = max(self.floor, command[2])
-            validate_movep('left', command)
-            if math.dist(command[:3], right[:3]) < .18:
-                raise ValueError('MoveP target violates right TCP clearance')
+            validate_movep(self.arm, command)
+            if math.dist(command[:3], peer_tcp[:3]) < .18:
+                raise ValueError('MoveP target violates peer TCP clearance')
             # Carry only what survived clipping, never the requested correction.
             return command, tuple(command[i] - goal[i] for i in range(3))
 
@@ -358,21 +368,22 @@ class Motion:
             else:
                 waypoint = _segment(start, command_goal)
                 endpoint = _near(waypoint, command_goal, 1e-9, 1e-6)
-            # Safe endpoints alone cannot rule out crossing the right TCP exclusion zone.
+            # Safe endpoints alone cannot rule out crossing the peer TCP exclusion zone.
             step = [waypoint[i] - start[i] for i in range(3)]
             length2 = sum(d*d for d in step)
-            dot = sum((right[i] - start[i])*step[i] for i in range(3))
+            dot = sum((peer_tcp[i] - start[i])*step[i] for i in range(3))
             fraction = max(0., min(1., dot/length2)) if length2 else 0.
             closest = [start[i] + fraction*step[i] for i in range(3)]
-            validate_movep('left', waypoint)
+            validate_movep(self.arm, waypoint)
             if (waypoint[2] < self.floor or (no_downward_bias and waypoint[2] < goal[2])
-                    or math.dist(closest, right[:3]) < .18):
+                    or math.dist(closest, peer_tcp[:3]) < .18):
                 raise ValueError('Unsafe MoveP segment')
-            await self.reader.send_move_p(waypoint, right, duration, self.token, guard=guard)
+            left, right = (waypoint, peer_tcp) if self.arm == 'left' else (peer_tcp, waypoint)
+            await self.reader.send_move_p(left, right, duration, self.token, guard=guard)
             self.ack_until = monotonic() + duration
             if endpoint:
-                if await self._settle(duration=duration, poses=True, left=goal, right=right, refine=True,
-                                      pressing=pressing, grip=grip):
+                if await self._settle(duration=duration, poses=True, goal=goal, peer_tcp=peer_tcp,
+                                      refine=True, pressing=pressing, grip=grip):
                     return offset
                 if not pressing and refinements < 2:
                     correction = [offset[i] + (goal[i] - self.tcp[i]) for i in range(3)]
@@ -393,7 +404,7 @@ class Motion:
                 await sleep(.05)
                 self._check()
                 self._check_step(self._joints()[1])
-            tcp, peer = await self._poses(right)
+            tcp, peer = await self._poses(peer_tcp)
             new_stamp, q, _ = self._joints()
             self._check_step(q)
             if new_stamp <= stamp or self.reader.joints_at <= at:
@@ -403,13 +414,12 @@ class Motion:
             stalled = stalled + 1 if remaining(start) - remaining(tcp) < .1 else 0
             if stalled >= 2:
                 raise ValueError('MoveP stalled')
-            self.tcp, self.right, self.q = tcp, peer, q
+            self.tcp, self.peer, self.q = tcp, peer, q
             continuous = True
         raise ValueError('MoveP segment limit reached')
 
     async def press(self, observation, steps):
-        right = observation['right_tcp']
-        validate_movep('right', right)
+        peer_tcp = self._peer_target(observation)
         stages = [stage for stage, _ in steps]
         if any(stages.count(key) != 1 for key in ('press', 'hold', 'retract')):
             raise ValueError('Expected a single press, hold and retract')
@@ -421,14 +431,14 @@ class Motion:
                 if type(goal) not in (int, float) or not .1 <= goal <= 3:
                     raise ValueError('Invalid hold duration')
             else:
-                validate_movep('left', goal)
+                validate_movep(self.arm, goal)
                 if goal[2] < self.floor:
                     raise ValueError('Press target below safety floor')
-        if right[2] < self.floor or not _near(steps[-1][1], observation['tcp']):
-            raise ValueError('Unsafe right TCP or missing return to observation pose')
+        if peer_tcp[2] < self.floor or not _near(steps[-1][1], observation['tcp']):
+            raise ValueError('Unsafe peer TCP or missing return to observation pose')
 
         await self.verify_observation_closed(observation)
-        self.peer_q = observation['q'][7:]
+        self.peer_q = observation['q'][self._peer_slice]
         with self.reader.pose_feedback():
             with self.reader.pose_servo({'motion_tool': 'press_button'}) as token:
                 self.token = token
@@ -443,7 +453,7 @@ class Motion:
                                 self._check_step(self._joints()[1])
                             continue
                         applied = await self._move(
-                            goal, right, pressing=stage == 'press', grip='closed_empty',
+                            goal, peer_tcp, pressing=stage == 'press', grip='closed_empty',
                             no_downward_bias=stage == 'pre_contact',
                             bias=pre_contact_bias if stage == 'press' else None)
                         pre_contact_bias = (applied[0], applied[1], 0.) if stage == 'pre_contact' else None
@@ -459,8 +469,7 @@ class Motion:
             await self._settle(target=self.target, grip='closed_empty', poses=True)
 
     async def transfer(self, observation, steps):
-        right = observation['right_tcp']
-        validate_movep('right', right)
+        peer_tcp = self._peer_target(observation)
         if [v for _, v in steps if isinstance(v, str)] != ['close', 'open']:
             raise ValueError('Expected one ordered close/release pair')
         commands = [i for i, (_, v) in enumerate(steps) if isinstance(v, str)]
@@ -469,22 +478,22 @@ class Motion:
             raise ValueError('Missing pickup, placement or retreat')
         for _, goal in steps:
             if not isinstance(goal, str):
-                validate_movep('left', goal)
+                validate_movep(self.arm, goal)
                 if goal[2] < self.cfg['table_z_min_m']:
                     raise ValueError('Target below safety floor')
         if not _near(steps[-1][1], observation['tcp']):
             raise ValueError('Missing return to observation pose')
         await self.verify_observation(observation)
-        self.peer_q = observation['q'][7:]
+        self.peer_q = observation['q'][self._peer_slice]
         with self.reader.pose_feedback():
             with self.reader.pose_servo({'motion_tool': 'vision_pick_and_drop'}) as token:
                 self.token = token
                 try:
                     for _, goal in steps:
                         if isinstance(goal, str):
-                            await self._grip(goal, right)
+                            await self._grip(goal, peer_tcp)
                         else:
-                            await self._move(goal, right, no_downward_bias=goal[2] < self.tcp[2])
+                            await self._move(goal, peer_tcp, no_downward_bias=goal[2] < self.tcp[2])
                 finally:
                     self.token = None
             await self._joint(self.target)

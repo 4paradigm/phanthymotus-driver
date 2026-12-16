@@ -14,14 +14,14 @@ class PressButtonPlugin(PickPlacePlugin):
               'press': ['point_x', 'point_y', *optional, 'confirm_motion']}
     topics = TOPIC_IN_RGBD
     require_objects = False
-    input_error = 'Wire left wrist RGB and depth'
+    input_error = 'Wire RGB and depth from the same calibrated left or right wrist'
     argument_error = 'Invalid button point, depth, dwell or approach'
     verification = {'press_verified': False}
 
     def tool(self):
         descriptions = {
-            'observe': 'Move to observation, close the empty left jaw and capture settled RGB-D. Returns metadata, not an image.',
-            'press': 'Press once at the specified image point with the closed left jaw, dwell, retract and return.'}
+            'observe': 'Move to observation, close the empty active jaw and capture settled RGB-D. Returns metadata, not an image.',
+            'press': 'Press once at the specified image point with the closed active jaw, dwell, retract and return.'}
         properties = {
             'point_x': {'type': 'number', 'minimum': -1, 'maximum': 1, 'description': 'Image X, positive right.'},
             'point_y': {'type': 'number', 'minimum': -1, 'maximum': 1, 'description': 'Image Y, positive down.'},
@@ -29,7 +29,7 @@ class PressButtonPlugin(PickPlacePlugin):
             'hold_s': {'type': 'number', 'minimum': .1, 'maximum': 3, 'default': .5},
             'approach_m': {'type': 'number', 'minimum': .03, 'maximum': .12, 'default': .05}}
         return self._tool(descriptions, properties, (
-            'TRON2 DACH left wrist. Confirm empty jaws, safe travel and safe actuation of the selected button. '
+            'TRON2 DACH calibrated left or right wrist. Confirm empty jaws, safe travel and safe actuation of the selected button. '
             'Observe first. Use a known button point from the matching RGB view, centred coordinates in [-1,1]. '
             'Do not guess. One press within 30 s. Both actions require confirm_motion=true and ACP completion. '
             'Motion completion does not verify button activation. Do not retry automatically.'))

@@ -10,14 +10,28 @@ from camera import CAMERA_SOURCES, MAX_FRAME, jpeg_size
 from depth_camera import DEPTH_FORMAT, DEPTH_SIZE, DEPTH_SOURCES, MAX_DEPTH, MAX_JSON, validate_depth
 from ros2 import DEPTH_FRAMES, IMAGE_FRAMES
 
-RGB = CAMERA_SOURCES['camera_left'][0]
-DEPTH = DEPTH_SOURCES['camera_left_depth'][0]
-OBJECTS = RGB + '/objects'
-TOPICS = (RGB, DEPTH, OBJECTS)
-TOPIC_IN = [{'topic': DEPTH, 'format': 'image/depth-zlib', 'desc': '深度图像'},
-            {'topic': RGB, 'format': 'image/jpeg', 'desc': 'RGB 图像'},
-            {'topic': OBJECTS, 'format': 'data/json', 'desc': 'VOP 物品列表'}]
-TOPIC_IN_RGBD = [TOPIC_IN[0], TOPIC_IN[1]]
+
+def _wrist_topics(side):
+    if side not in ('left', 'right'):
+        raise ValueError('Expected left or right wrist')
+    rgb = CAMERA_SOURCES[f'camera_{side}'][0]
+    depth = DEPTH_SOURCES[f'camera_{side}_depth'][0]
+    return rgb, depth, rgb + '/objects'
+
+
+def topic_in(side, require_objects=True):
+    rgb, depth, objects = _wrist_topics(side)
+    ports = [{'topic': depth, 'format': 'image/depth-zlib', 'desc': '深度图像'},
+             {'topic': rgb, 'format': 'image/jpeg', 'desc': 'RGB 图像'}]
+    if require_objects:
+        ports.append({'topic': objects, 'format': 'data/json', 'desc': 'VOP 物品列表'})
+    return ports
+
+
+TOPICS = _wrist_topics('left')
+RGB, DEPTH, OBJECTS = TOPICS
+TOPIC_IN = topic_in('left')
+TOPIC_IN_RGBD = TOPIC_IN[:2]
 MAX_AGE = 1.
 MAX_SKEW = .15
 SYNC_TIMEOUT = 5.
@@ -27,11 +41,12 @@ def number(value):
     return type(value) in (int, float) and math.isfinite(value)
 
 
-def detection(raw):
+def detection(raw, expected_rgb=RGB):
     if not isinstance(raw, str) or len(raw) > MAX_JSON or len(raw.encode()) > MAX_JSON:
         raise ValueError('Invalid VOP message size')
     item = json.loads(raw)
-    if not isinstance(item, dict) or item.get('error') or item.get('input_topic', RGB) != RGB:
+    if (not isinstance(item, dict) or item.get('error')
+            or item.get('input_topic', expected_rgb) != expected_rgb):
         raise ValueError('Invalid VOP source')
     stamp, latency = item.get('timestamp'), item.get('latency_ms', 0)
     objects, count = item.get('objects'), item.get('count')
@@ -55,13 +70,15 @@ def detection(raw):
 
 
 def image(topic, msg):
-    rgb = topic == RGB
-    frame = IMAGE_FRAMES[RGB] if rgb else DEPTH_FRAMES[DEPTH]
+    rgb = topic in IMAGE_FRAMES
+    frame = IMAGE_FRAMES.get(topic) if rgb else DEPTH_FRAMES.get(topic)
+    if frame is None:
+        raise ValueError('Unknown image topic')
     stamp = msg.header.stamp
     if (msg.format != ('jpeg' if rgb else DEPTH_FORMAT) or msg.header.frame_id != frame
             or type(stamp.sec) is not int or type(stamp.nanosec) is not int
             or not 0 <= stamp.nanosec < 10**9 or len(msg.data) > (MAX_FRAME if rgb else MAX_DEPTH)):
-        raise ValueError('Unexpected left wrist image')
+        raise ValueError('Unexpected wrist image')
     raw = bytes(msg.data)
     if rgb:
         size = jpeg_size(raw)
@@ -75,27 +92,40 @@ class ObservationInputs:
     def __init__(self, publisher, require_objects=True):
         self.publisher = publisher
         self.require_objects = require_objects
-        self.topics = TOPICS if require_objects else (RGB, DEPTH)
+        self._bind('left')
         self.lock = threading.RLock()
         self.handles = []
-        self.streams = {topic: deque(maxlen=8) for topic in self.topics}
         self.epoch = self.generation = 0
         self.sources = None
         self.errors = {}
 
+    def _bind(self, side):
+        self.side = side
+        self.rgb_topic, self.depth_topic, self.objects_topic = _wrist_topics(side)
+        self.topics = (self.rgb_topic, self.depth_topic)
+        if self.require_objects:
+            self.topics += (self.objects_topic,)
+        self.streams = {topic: deque(maxlen=8) for topic in self.topics}
+
     def start(self, args):
         self.stop()
         topics = args.get('input_topics')
-        if (not isinstance(topics, list) or len(topics) != len(self.topics)
-                or not all(t in topics for t in self.topics)
-                or args.get('input_topic', RGB) not in self.topics or self.publisher is None):
-            raise ValueError('Connect left wrist RGB, depth and matching VOP objects' if self.require_objects
-                             else 'Connect left wrist RGB and depth')
+        if (self.publisher is None or not isinstance(topics, list) or len(topics) != len(self.topics)
+                or not all(isinstance(t, str) for t in topics) or args.get('input_topic', topics[0]) not in topics):
+            raise ValueError('Expected a complete set of wrist inputs')
+        for side in ('left', 'right'):
+            expected = _wrist_topics(side)[:len(self.topics)]
+            if set(topics) == set(expected):
+                break
+        else:
+            raise ValueError('Connect all inputs from the same wrist')
         with self.lock:
+            self._bind(side)
             epoch = self.epoch
             try:
                 for topic in self.topics:
-                    subscribe = self.publisher.subscribe_json if topic == OBJECTS else self.publisher.subscribe_image
+                    subscribe = (self.publisher.subscribe_json if topic == self.objects_topic
+                                 else self.publisher.subscribe_image)
                     self.handles.append(subscribe(topic, lambda msg, t=topic: self._receive(epoch, t, msg)))
                 self._refresh()
             except Exception as exc:
@@ -134,7 +164,8 @@ class ObservationInputs:
     def _receive(self, epoch, topic, msg):
         received = time.monotonic()
         try:
-            stamp, meta, data = detection(msg) if topic == OBJECTS else image(topic, msg)
+            stamp, meta, data = (detection(msg, self.rgb_topic) if topic == self.objects_topic
+                                 else image(topic, msg))
         except (TypeError, ValueError, OverflowError, RecursionError, AttributeError):
             stamp = None
         with self.lock:
@@ -145,11 +176,11 @@ class ObservationInputs:
                 return
             rows = self.streams[topic]
             if (stamp is None or not -.01 <= time.time() - stamp < MAX_AGE or (rows and stamp <= rows[-1][0])
-                    or (topic == RGB and rows and meta != rows[-1][1])):
+                    or (topic == self.rgb_topic and rows and meta != rows[-1][1])):
                 self._reset()
                 self.errors[topic] = 'Invalid, stale or reordered frame'
                 return
-            if stamp <= self.since or (topic == OBJECTS and meta <= self.since):
+            if stamp <= self.since or (topic == self.objects_topic and meta <= self.since):
                 return
             rows.append((stamp, meta, data, received))
             self.errors.pop(topic, None)
@@ -166,29 +197,30 @@ class ObservationInputs:
             fresh = bool(self.sources and not self.errors and all(self.streams.values()))
             state = 'running' if fresh else 'error' if self.errors else 'starting' if active else 'idle'
             return dict(state=state, active=active, fresh=fresh, errors=dict(self.errors),
-                        topic_in=TOPIC_IN if self.require_objects else TOPIC_IN_RGBD)
+                        side=self.side, topic_in=topic_in(self.side, self.require_objects))
 
     def require_ready(self, cfg):
         with self.lock:
+            if cfg.get('arm') != self.side:
+                raise ValueError('Wrist inputs do not match the configured arm')
             if not self.info()['fresh'] or self._pair(self.since, warmup=True) is None:
-                raise ValueError('Require fresh synchronized left wrist RGB, depth and VOP objects'
-                                 if self.require_objects else 'Require fresh synchronized left wrist RGB and depth')
-            for topic, key in ((RGB, 'rgb_intrinsics'), (DEPTH, 'depth_intrinsics')):
+                raise ValueError('Require fresh synchronized wrist inputs')
+            for topic, key in ((self.rgb_topic, 'rgb_intrinsics'), (self.depth_topic, 'depth_intrinsics')):
                 calib = cfg[key]
                 if self.streams[topic][-1][1] != (calib['width'], calib['height']):
                     raise ValueError('Wrist image dimensions differ from calibration')
 
     def _pair(self, after, warmup=False):
         cutoff = max(after, time.time() - MAX_AGE)
-        rgb = [row for row in self.streams[RGB] if row[0] > cutoff]
+        rgb = [row for row in self.streams[self.rgb_topic] if row[0] > cutoff]
         if self.require_objects:
             # Drop the first inference after stopping: VOP has a one-frame pending queue.
-            detections = [row for row in self.streams[OBJECTS] if row[1] > cutoff]
+            detections = [row for row in self.streams[self.objects_topic] if row[1] > cutoff]
             if len(detections) < (1 if warmup else 2):
                 return None
             published, started, objects, _ = detections[-1]
             rgb = [row for row in rgb if row[0] <= started + .001]
-        depth = [row for row in self.streams[DEPTH] if row[0] > cutoff]
+        depth = [row for row in self.streams[self.depth_topic] if row[0] > cutoff]
         if not rgb or not depth:
             return None
         rs, size, _, _ = rgb[-1]

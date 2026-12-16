@@ -165,6 +165,44 @@ class PressInputs(unittest.IsolatedAsyncioTestCase):
         bus.node.get_subscriptions_info_by_topic.assert_not_called()
 
 
+class RightPressMotion(unittest.IsolatedAsyncioTestCase):
+    async def test_right_press_corrects_pre_contact_but_caps_press_xy(self):
+        cfg = dict(profile(), arm='right', table_z_m=-.47, table_z_min_m=-.46,
+                   press_offset_m=.02, press_close_mm=10)
+        with fake_robot() as r:
+            r.ws.jaw_side, r.ws.opening = 'right', 60
+            r.ws.pos[2] = r.ws.pos[9] = -.12
+            job = motion.Motion(r, cfg, asyncio.Event())
+            obs = await job.observe_closed()
+            depth = observation()['aligned_depth']
+            depth.fill(.345)
+            obs.update(aligned_depth=depth, rgb_size=(640, 480))
+            steps = plan_press(POINT, obs, cfg)
+            contact = []
+
+            def sag(title, reply):
+                if title != MOVE:
+                    return
+                if (not contact and abs(r.ws.pos[9] + .437) < 1e-8) or 0 < len(contact) < 3:
+                    contact.append(r.ws.pos[7:10])
+                    r.ws.pos = r.ws.pos.copy()
+                    r.ws.pos[8] -= .007
+                    r.ws.pos[9] -= .0035
+
+            r.ws.fault = sag
+            await job.press(obs, steps)
+            jaws = [m['data'] for m in r.commands if m['title'] == CLAW]
+            self.assertEqual(jaws, [dict(right_opening=round(10*94/85, 6), right_speed=10, right_force=15)])
+            moves = [m['data']['pos'] for m in r.commands if m['title'] == MOVE]
+            self.assertTrue(all(p[:7] == [.42, .26, -.12, 0, 1, 0, 0] for p in moves))
+            self.assertEqual(sum(p[9] < -.448 for p in moves), 1)
+            self.assertEqual(len(contact), 3)
+            for xyz, expected in zip(contact, ([.42, -.26, -.437], [.42, -.253, -.4335], [.42, -.255, -.449])):
+                self.assertAlmostEqual(math.dist(xyz, expected), 0.)
+            self.assertAlmostEqual(math.dist(moves[-1][7:10], obs['tcp'][:3]), 0.)
+            self.assertFalse(job.motion_blocked)
+
+
 class PressDriver(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         robot = fake_robot()

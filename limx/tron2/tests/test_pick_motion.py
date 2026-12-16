@@ -28,6 +28,8 @@ PICK = [.45, .26, .30, *START[3:]]
 STEPS = [('down', PICK), ('close', 'close'), ('up', [.45, .26, .32, *START[3:]]),
          ('turn', [.45, .26, .32, math.cos(.11), math.sin(.11), 0., 0.]),
          ('place', [.47, .26, .30, *START[3:]]), ('open', 'open'), ('back', START)]
+RIGHT_STEPS = [('down', [.42, -.26, .31, *RIGHT[3:]]), ('close', 'close'),
+               ('place', [.43, -.26, .31, *RIGHT[3:]]), ('open', 'open'), ('back', RIGHT)]
 
 
 class FakeSocket:
@@ -35,6 +37,7 @@ class FakeSocket:
     now = 0.
     stamp = 0
     opening = 0
+    jaw_side = 'left'
     velocity = 0
     freeze = None
     fault = None
@@ -68,8 +71,10 @@ class FakeSocket:
             result.update(left_position=self.pos[:3], left_quat=self.pos[3:7],
                           right_position=self.pos[7:10], right_quat=self.pos[10:])
         elif title == 'request_get_limx_2fclaw_state':
-            result.update(timestamp=1 if self.freeze == 'jaw' else self.stamp,
-                          left_speed=0, left_force=0, left_opening=self.opening)
+            # Report only the selected jaw: reading the opposite one must fail.
+            result.update(timestamp=1 if self.freeze == 'jaw' else self.stamp)
+            result.update({self.jaw_side + '_speed': 0, self.jaw_side + '_force': 0,
+                           self.jaw_side + '_opening': self.opening})
         else:
             self.reader.commands.append(msg)
             if title == 'request_movej':
@@ -78,7 +83,7 @@ class FakeSocket:
                 self.pos = data['pos']
             elif title == CLAW:
                 if self.freeze != 'opening':
-                    self.opening = max(8, data['left_opening'])  # Contact short of closed.
+                    self.opening = max(8, data[self.jaw_side + '_opening'])  # Contact short of closed.
             else:
                 raise AssertionError(title)
         self.reply = dict(msg, title=title.replace('request_', 'response_'), data=result)
@@ -112,7 +117,7 @@ class MotionTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_side_lift_observe_transfer_hold_peer_and_segment_limits(self):
         obs = await self.job.observe()
-        self.assertEqual(obs, dict(tcp=START, right_tcp=RIGHT, q=Q))
+        self.assertEqual(obs, dict(tcp=START, peer_tcp=RIGHT, right_tcp=RIGHT, q=Q))
         self.assertEqual([m['data']['joint'] for m in self.commands[:2]], [motion.SIDE_Q, Q])
         self.assertGreater(self.ws.now, sum(m['data']['time'] for m in self.commands[:2]))
         await self.job.transfer(obs, STEPS)
@@ -133,6 +138,53 @@ class MotionTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.job.motion_blocked or self.job.holding_object_possible)
         self.assertIsNone(self.reader._pose_servo)
         self.assertFalse(self.reader._pose_feedback_leases)
+
+    async def test_right_transfer_keeps_left_stationary_on_wire(self):
+        self.ws.jaw_side = 'right'
+        job = motion.Motion(self.reader, dict(CFG, arm='right'), self.cancel)
+        obs = await job.observe()
+        self.assertEqual(obs, dict(tcp=RIGHT, peer_tcp=START, left_tcp=START, q=Q))
+        self.assertEqual([m['data']['joint'] for m in self.commands[:2]], [motion.SIDE_Q, Q])
+        with self.assertRaises(ValueError):  # A late left-only destination fails before pickup.
+            await job.transfer(obs, [*RIGHT_STEPS[:2], ('place', PICK), *RIGHT_STEPS[3:]])
+        self.assertEqual(len(self.commands), 3)
+
+        await job.transfer(obs, RIGHT_STEPS)
+        jaws = [m['data'] for m in self.commands if m['title'] == CLAW]
+        self.assertEqual(jaws, [dict(right_opening=v, right_speed=15, right_force=30) for v in (94, 0, 94)])
+        moves = [m['data']['pos'] for m in self.commands if m['title'] == MOVE]
+        self.assertEqual(len(moves), 3)
+        for pos, step in zip(moves, (0, 2, 4)):
+            self.assertEqual(pos[:7], [.42, .26, .32, 0, 1, 0, 0])
+            self.assertEqual(pos[7:], [*RIGHT_STEPS[step][1][:3], 0, 1, 0, 0])
+        self.assertFalse(job.motion_blocked or job.holding_object_possible)
+
+    async def test_right_transfer_stops_on_peer_drift_or_descent_obstruction(self):
+        for fault in ('left_joint', 'left_tcp', 'blocked'):
+            with self.subTest(fault=fault), fake_robot() as r:
+                r.ws.jaw_side = 'right'
+                job = motion.Motion(r, dict(CFG, arm='right'), asyncio.Event())
+                obs = await job.observe()
+                r.commands.clear()
+
+                def disturb(title, reply):
+                    if title != MOVE:
+                        return
+                    if fault == 'left_joint':
+                        r.ws.q = [Q[0]+math.radians(1.1), *Q[1:]]
+                    else:
+                        r.ws.pos = r.ws.pos.copy()
+                        if fault == 'left_tcp':
+                            r.ws.pos[0] += .016
+                        else:
+                            r.ws.pos[9] += .005
+
+                r.ws.fault = disturb
+                with self.assertRaises(ValueError):
+                    await job.transfer(obs, RIGHT_STEPS)
+                self.assertEqual([m['title'] for m in r.commands], [MOVE])
+                self.assertAlmostEqual(r.commands[0]['data']['pos'][9], .31)
+                self.assertTrue(job.motion_blocked)
 
     async def test_no_side_lift_when_already_at_observation(self):
         self.ws.q = Q
@@ -405,11 +457,13 @@ class MotionTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(self.commands[0]['data']['pos'][2], goal[2])
 
     async def test_press_guard_refusal_vs_lost_ack(self):
-        steps = [('pre_contact', [.42, .26, .31, *START[3:]]),
-                 ('press', [.42, .26, .30, *START[3:]]), ('hold', .1), ('retract', START)]
-        for sent in (False, True):
-            with self.subTest(sent=sent), fake_robot() as r:
-                job = motion.Motion(r, CFG, asyncio.Event())
+        for arm, start, sent in [('left', START, False), ('left', START, True),
+                                 ('right', RIGHT, False), ('right', RIGHT, True)]:
+            with self.subTest(arm=arm, sent=sent), fake_robot() as r:
+                steps = [('pre_contact', [*start[:2], .31, *start[3:]]),
+                         ('press', [*start[:2], .30, *start[3:]]), ('hold', .1), ('retract', start)]
+                r.ws.jaw_side = arm
+                job = motion.Motion(r, dict(CFG, arm=arm), asyncio.Event())
                 obs = await job.observe_closed()
                 r.commands.clear()
 
@@ -426,7 +480,8 @@ class MotionTests(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaises(MoveError if sent else ValueError):
                     await job.press(obs, steps)
                 self.assertEqual([m['title'] for m in r.commands], [MOVE]*(2 if sent else 1))
-                self.assertAlmostEqual(r.commands[-1]['data']['pos'][2], .30 if sent else .31)
+                z = 2 if arm == 'left' else 9
+                self.assertAlmostEqual(r.commands[-1]['data']['pos'][z], .30 if sent else .31)
                 self.assertIs(job.motion_blocked, sent)
 
     async def _endpoint(self, goal, right=RIGHT, **kwargs):

@@ -18,7 +18,7 @@ from pick_place import inputs as ip
 from ros2 import JsonPublisher
 
 
-CFG = dict(rgb_intrinsics=dict(width=848, height=480), depth_intrinsics=dict(width=640, height=480))
+CFG = dict(arm='left', rgb_intrinsics=dict(width=848, height=480), depth_intrinsics=dict(width=640, height=480))
 Z = zlib.compress(b'\x2c\x01' * (640 * 480))
 CUP = dict(name='cup', position=[0, .2], confidence=.8)
 
@@ -28,8 +28,8 @@ def jpeg(size=(848, 480)):
             b'\x01\x01\x11\x00\xff\xda\x00\x08\x01\x01\x00\x00\x3f\x00\x01\x02\xff\xd9')
 
 
-def image(stamp, data, depth=False):
-    frame = 'left_depth_optical_frame' if depth else 'tron2_left_wrist_camera'
+def image(stamp, data, depth=False, side='left'):
+    frame = f'{side}_depth_optical_frame' if depth else f'tron2_{side}_wrist_camera'
     ts = NS(sec=int(stamp), nanosec=int((stamp % 1) * 10**9))
     return NS(header=NS(frame_id=frame, stamp=ts), data=data, format=dc.DEPTH_FORMAT if depth else 'jpeg')
 
@@ -147,6 +147,64 @@ class InputsTests(unittest.IsolatedAsyncioTestCase):
             await task
         self.inputs.stop()
         self.assertEqual(self.inputs.info()['state'], 'idle')
+
+    async def test_right_wrist_rebind_and_snapshot(self):
+        rgb = '/limx_tron2/camera_right'
+        depth, objects = rgb + '_depth', rgb + '/objects'
+        old = self.bus.callbacks[ip.RGB]
+        for require_objects in (True, False):
+            inputs = self.inputs if require_objects else ip.ObservationInputs(self.bus, False)
+            ports = ip.topic_in('right', require_objects)
+            topics = [depth, rgb, objects] if require_objects else [depth, rgb]
+            self.assertEqual([p['topic'] for p in ports], topics)
+            inputs.start(dict(input_topics=topics, input_topic=depth))
+            self.assertEqual(inputs.side, 'right')
+            self.assertEqual(set(self.bus.callbacks), set(topics))
+            self.assertEqual(inputs.info()['topic_in'], ports)
+            after = time.time()
+            for _ in range(2 if require_objects else 1):
+                await asyncio.sleep(0)
+                stamp = time.time()
+                self.bus.callbacks[rgb](image(stamp, jpeg(), side='right'))
+                self.bus.callbacks[depth](image(stamp, Z, True, 'right'))
+                if require_objects:
+                    self.bus.callbacks[objects](json.dumps(dict(timestamp=stamp, count=1, objects=[CUP])))
+            old(None)
+            inputs.require_ready(dict(CFG, arm='right'))
+            for arm in ('left', 'unknown', None):
+                with self.assertRaises(ValueError):
+                    inputs.require_ready(dict(CFG, arm=arm))
+            frame = await inputs.snapshot(after, self.cancel)
+            self.assertEqual(frame['depth'], Z)
+            self.assertEqual(frame.get('objects'), [CUP] if require_objects else None)
+            inputs.stop()
+            self.assertFalse(self.bus.callbacks)
+        self.inputs.start(self.args)
+        self.assertEqual(self.inputs.side, 'left')
+        self.assertFalse(self.inputs.info()['fresh'])
+
+    async def test_reject_mixed_topics_and_wrong_frame_sources(self):
+        rgb = '/limx_tron2/camera_right'
+        depth, objects = rgb + '_depth', rgb + '/objects'
+        self.bus.feed()
+        with self.assertRaises(ValueError):
+            self.inputs.require_ready(dict(CFG, arm='right'))
+        for topics in ([rgb, ip.DEPTH, objects], [rgb, depth, ip.OBJECTS], [rgb, depth, rgb]):
+            with self.assertRaises(ValueError):
+                self.inputs.start(dict(input_topics=topics))
+        with self.assertRaises(ValueError):
+            self.inputs.start(dict(input_topics=[rgb, depth, objects], input_topic=ip.RGB))
+        with self.assertRaises(ValueError):
+            ip.ObservationInputs(self.bus, False).start(dict(input_topics=[ip.RGB, depth]))
+        self.assertFalse(self.bus.callbacks)
+        self.inputs.start(dict(input_topics=[rgb, depth, objects]))
+        stamp = time.time()
+        for topic, msg in ((rgb, image(stamp, jpeg())), (depth, image(stamp, Z, True)),
+                           (objects, json.dumps(dict(timestamp=stamp, count=0, objects=[], input_topic=ip.RGB)))):
+            self.bus.callbacks[topic](msg)
+            self.assertIn(topic, self.inputs.info()['errors'])
+        raw = json.dumps(dict(timestamp=stamp, count=0, objects=[], input_topic=rgb))
+        self.assertEqual(ip.detection(raw, rgb)[2], [])
 
     async def test_vop_limits_and_malformed_frames(self):
         sample = dict(timestamp=time.time(), objects=[CUP], count=1)

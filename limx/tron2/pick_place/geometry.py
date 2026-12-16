@@ -1,4 +1,4 @@
-"""Left-wrist RGB-D and preflight of straight Cartesian TCP segments."""
+"""Active-wrist RGB-D and preflight of straight Cartesian TCP segments."""
 import json
 import math
 import os
@@ -98,19 +98,21 @@ def _calibration(cfg, meta):
     cfg['calibration_source'] = 'local'
     if meta is None:
         return
-    if (type(meta['cam_id']) is not int or meta['cam_id'] != 1 or meta['rs_name'] != 'left'
+    arm = cfg['arm']
+    cam_id = 1 if arm == 'left' else 2
+    if (type(meta['cam_id']) is not int or meta['cam_id'] != cam_id or meta['rs_name'] != arm
             or meta['serial_number'] != cfg['camera_serial']
-            or meta['rgb_frame_id'] != 'tron2_left_wrist_camera'
-            or meta['depth_frame_id'] != 'left_depth_optical_frame'
+            or meta['rgb_frame_id'] != f'tron2_{arm}_wrist_camera'
+            or meta['depth_frame_id'] != f'{arm}_depth_optical_frame'
             or meta['depth_unit'] != 'mm' or meta['depth_scale_m'] != .001
             or meta['depth_aligned_to_rgb'] is not False
             or list(_array(meta['invalid_depth_values'], (2,))) != [0, 65535]):
-        raise ValueError('Left wrist identity, frame or depth encoding mismatch')
+        raise ValueError(f'{arm.capitalize()} wrist identity, frame or depth encoding mismatch')
     live_rgb, live_depth, live_extr = (meta[key] for key in _OPTICS)
     if live_rgb is None and live_depth is None and live_extr is None:
         return
-    for live, saved, frame in ((live_rgb, rgb, 'left_color_optical_frame'),
-                               (live_depth, depth, 'left_depth_optical_frame')):
+    for live, saved, frame in ((live_rgb, rgb, f'{arm}_color_optical_frame'),
+                               (live_depth, depth, f'{arm}_depth_optical_frame')):
         k = _intrinsics(live)
         if (live['frame_id'] != frame or _size(live) != _size(saved)
                 or not np.allclose(k, saved['K'], atol=1e-6, rtol=0)
@@ -145,16 +147,32 @@ def _unique(pairs):
     return obj
 
 
-def load_config(reader, camera_meta=None) -> dict:
-    """Only a complete, operator-approved profile may bind the observed MoveP TCP."""
+def _read_profile() -> dict:
     try:
         with Path(os.getenv(_CONFIG, '/config/tron2/vision_pick_and_drop.json')).open('rb') as f:
             raw = f.read(32769)
         if len(raw) > 32768:
             raise ValueError('Oversized profile')
         cfg = json.loads(raw, object_pairs_hook=_unique)
+        if not isinstance(cfg, dict):
+            raise ValueError('Expected profile object')
+        return cfg
     except (OSError, ValueError, RecursionError):
         raise ValueError('Missing or invalid vision pick-and-drop profile') from None
+
+
+def configured_arm() -> str:
+    """Topic discovery only. Motion always requires full load_config validation."""
+    try:
+        arm = _read_profile().get('arm')
+    except ValueError:
+        return 'left'
+    return 'right' if arm == 'right' else 'left'
+
+
+def load_config(reader, camera_meta=None) -> dict:
+    """Only a complete, operator-approved profile may bind the observed MoveP TCP."""
+    cfg = _read_profile()
     try:
         status = reader.sample('robot_status')
     except Exception:
@@ -168,7 +186,8 @@ def load_config(reader, camera_meta=None) -> dict:
                        'table_z_min_m', 'grasp_offset_m', 'approach_m', 'lift_m', 'open_mm',
                        'close_mm', 'speed', 'force'} or set(cfg['depth_to_color']) != {'rotation', 'translation'}:
             raise ValueError('Unexpected or missing profile fields')
-        if (cfg['arm'] != 'left' or cfg['accepted_for_robot_motion'] is not True
+        arm = cfg['arm']
+        if (arm not in ('left', 'right') or cfg['accepted_for_robot_motion'] is not True
                 or any(not isinstance(cfg[k], str) or not cfg[k].strip()
                        for k in ('accid', 'firmware', 'camera_serial'))
                 or not cfg['accid'].startswith('DACH_') or cfg['accid'] != reader.serial
@@ -176,7 +195,7 @@ def load_config(reader, camera_meta=None) -> dict:
                 or cfg['firmware'] != status['data']['sw_version']):
             raise ValueError('Unapproved profile or robot identity/firmware mismatch')
         validate_movej(cfg['observation_q'], 8)
-        lo, hi = MOVE_P_BOUNDS['left'][2]
+        lo, hi = MOVE_P_BOUNDS[arm][2]
         table = _number(cfg['table_z_m'], lo, hi, 'table_z_m')
         _number(cfg['table_z_min_m'], table + .005, hi, 'table_z_min_m')
         _number(cfg['grasp_offset_m'], -.08, .20, 'grasp_offset_m')
@@ -189,7 +208,7 @@ def load_config(reader, camera_meta=None) -> dict:
             raise ValueError('Insufficient gripper opening range')
         _number(cfg['press_offset_m'], -.08, .20, 'press_offset_m')
         _number(cfg['press_close_mm'], 0, cfg['open_mm'] - 3, 'press_close_mm')
-        _calibration(cfg, camera_meta)
+        _calibration(cfg, camera_meta(arm) if callable(camera_meta) else camera_meta)
         return cfg
     except (KeyError, TypeError, AttributeError, IndexError, OverflowError, RecursionError):
         raise ValueError('Incomplete vision profile, robot status or wrist calibration') from None
@@ -363,29 +382,32 @@ def _targets(action, args, obs, cfg, tcp, quat):
 def _path(observation, cfg):
     """Accumulate checked straight segments, starting at the observed TCP."""
     validate_movej(observation['q'], 8)
-    left, right = observation['tcp'], observation['right_tcp']
-    validate_movep('left', left)
-    validate_movep('right', right)
+    arm = cfg['arm']
+    peer_arm = 'right' if arm == 'left' else 'left'
+    active = observation['tcp']
+    peer = observation.get('peer_tcp', observation.get('right_tcp'))
+    validate_movep(arm, active)
+    validate_movep(peer_arm, peer)
     floor = cfg['table_z_min_m']
-    if min(left[2], right[2]) < floor:
+    if min(active[2], peer[2]) < floor:
         raise ValueError('Observation violates table clearance')
-    tcp = np.asarray(left[:3], dtype=float)
-    quat = np.asarray(left[3:]) / math.hypot(*left[3:])
+    tcp = np.asarray(active[:3], dtype=float)
+    quat = np.asarray(active[3:]) / math.hypot(*active[3:])
     steps = []
     previous = tcp
 
     def move(stage, xyz, degrees=0):
         nonlocal previous
         pose = xyz.tolist() + _clockwise(quat, degrees)
-        validate_movep('left', pose)
+        validate_movep(arm, pose)
         if xyz[2] < floor:
             raise ValueError('Target violates table clearance')
         # The workspace and table half-space are convex. The peer exclusion ball is not.
         line = xyz - previous
-        to_peer = right[:3] - previous
+        to_peer = peer[:3] - previous
         fraction = np.clip((to_peer @ line) / (line @ line), 0, 1) if line.any() else 0
         if np.linalg.norm(to_peer - line * fraction) < .18:
-            raise ValueError('Path passes too close to the right TCP')
+            raise ValueError(f'Path passes too close to the {peer_arm} TCP')
         steps.append((stage, pose))
         previous = xyz
 

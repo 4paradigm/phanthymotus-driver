@@ -35,7 +35,7 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.inputs.identity.return_value = 'private'
         self.inputs.info.return_value = {'fresh': True}
         self.inputs.snapshot = AsyncMock(side_effect=self.capture)
-        self.config = Mock(return_value={'secret': 'private'})
+        self.config = Mock(return_value={'arm': 'left', 'secret': 'private'})
         self.commands = []
         self.motion = SimpleNamespace(motion_sent=False, motion_blocked=False, settle_cancel=AsyncMock(),
                                       holding_object_possible=False, verify_observation=AsyncMock(),
@@ -183,7 +183,7 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.depth.generation += 1
         await self.reject(BY)
         await self.finish(OBSERVE)
-        self.config.return_value = {'changed': True}
+        self.config.return_value = {'arm': 'left', 'changed': True}
         await self.reject(BY)
         await self.finish(OBSERVE)
         self.motion.verify_observation.side_effect = ValueError('private')
@@ -262,7 +262,9 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotEqual(result['state'], 'error')
             self.assertNotIn('untrusted', json.dumps(result))
         self.assertNotIn('camera_info', self.inputs.start.call_args.args[0])
-        self.config.assert_called_with(self.reader, self.depth.camera_meta.return_value)
+        reader, resolve = self.config.call_args.args
+        self.assertIs(reader, self.reader)
+        self.assertIs(resolve('left'), self.depth.camera_meta.return_value)
         for args in (OBSERVE, TO, BY, RECOVER, dict(action='cancel')):
             for k, v in fields.items():
                 self.assertEqual((await self.reject(dict(args, **{k: v})))['code'], 'INVALID_ARGUMENTS')

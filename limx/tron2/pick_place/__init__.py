@@ -6,8 +6,8 @@ import re
 import time
 from uuid import uuid4
 
-from .geometry import align_depth, load_config, plan_transfer, validate_args
-from .inputs import ObservationInputs, TOPIC_IN
+from .geometry import align_depth, configured_arm, load_config, plan_transfer, validate_args
+from .inputs import ObservationInputs, TOPIC_IN, topic_in
 from .motion import Motion
 
 NAME = 'vision_pick_and_drop'
@@ -34,7 +34,7 @@ class PickPlacePlugin:
     optional = OPTIONAL
     topics = TOPIC_IN
     require_objects = True
-    input_error = 'Wire left wrist RGB, its depth and matching VOP objects'
+    input_error = 'Wire RGB, depth and VOP from the same calibrated left or right wrist'
     argument_error = 'Invalid coordinates, displacement or rotation'
     verification = {'grasp_checked': False, 'grasp_verified': False}
 
@@ -46,7 +46,7 @@ class PickPlacePlugin:
 
     def tool(self):
         descriptions = {
-            'observe': 'Confirm both hands are empty and the path is clear. Move to observation, open the unloaded left jaw and capture settled RGB-D/VOP.',
+            'observe': 'Confirm both hands are empty and the path is clear. Move to observation, open the unloaded active jaw and capture settled RGB-D/VOP.',
             'grab_to': 'Use start and target coordinates from the same observation. Pick, lift, optionally rotate, place, release and return.',
             'grab_by': 'As grab_to, but move by signed table millimetres along the image axes (+X right, +Y down).'}
         properties = {
@@ -56,7 +56,7 @@ class PickPlacePlugin:
             **{k: {'type': 'number', 'minimum': -1500, 'maximum': 1500,
                    'description': 'Table displacement (mm)'} for k in DELTA}}
         return self._tool(descriptions, properties, (
-            'TRON2 DACH left wrist. Call observe first. Use result.objects position X right/Y down '
+            'TRON2 DACH calibrated left or right wrist. Call observe first. Use result.objects position X right/Y down '
             'in [-1,1] around image centre. Do not guess missing targets. One transfer per observation '
             'within 30 s. Each motion needs confirm_motion=true. Wait for ACP; do not retry automatically. '
             'Completion does not prove grasp success. Operator recovery required if blocked.'))
@@ -85,7 +85,15 @@ class PickPlacePlugin:
             'x-hooks': {k: {'action': 'cancel'} for k in ('on_interrupt_motion', 'on_interrupt_all')},
             'x-is-dangerous': True, 'x-resource': ['arm_l', 'arm_r', 'head', 'gripper_l', 'gripper_r']}
         return dict(name=self.name, type='actuator', multiInstance=False, inputSchema=schema,
-                    topic_in=copy.deepcopy(self.topics), topic_out=[], description=description)
+                    topic_in=self._ports(), topic_out=[], description=description)
+
+    def _ports(self, cfg=None):
+        side = getattr(self.inputs, 'side', None)
+        if side not in ('left', 'right'):
+            side = cfg.get('arm') if cfg else None
+        if side not in ('left', 'right'):
+            side = configured_arm()  # Discovery only; motion always requires full validation.
+        return topic_in(side, self.require_objects)
 
     def _busy_reason(self):
         return self.adapter.pick_busy_reason()
@@ -103,18 +111,19 @@ class PickPlacePlugin:
         return dict(transfer_completed=True, return_completed=True)
 
     def _config(self):
-        depth = self.adapter.depth_cameras['camera_left_depth']
-        return load_config(self.adapter.reader, depth.camera_meta())
+        return load_config(self.adapter.reader,
+                           lambda arm: self.adapter.depth_cameras[f'camera_{arm}_depth'].camera_meta())
 
     def _binding(self, cfg):
         a = self.adapter
         reader = a.reader
-        rgb, depth = a.cameras['camera_left'], a.depth_cameras['camera_left_depth']
+        side = cfg['arm']
+        rgb, depth = a.cameras[f'camera_{side}'], a.depth_cameras[f'camera_{side}_depth']
         if (not reader.connected or reader.ws is None or reader.ws.closed
                 or reader.configuration.get('mode') != 'upper_limb'
                 or not rgb.info()['available'] or not depth.info()['available']
                 or depth.camera_meta() is None):
-            raise ValueError('Live DACH and left wrist RGB-D required')
+            raise ValueError('Live DACH and calibrated wrist RGB-D required')
         self.inputs.require_ready(cfg)
         return (cfg, self.inputs.identity(), rgb.epoch, rgb.generation, depth.epoch, depth.generation)
 
@@ -131,6 +140,7 @@ class PickPlacePlugin:
                     motion_blocked=recovery, recovery_required=recovery)
 
     def _info(self):
+        cfg = None
         error = None
         try:
             cfg = self._config()
@@ -145,7 +155,7 @@ class PickPlacePlugin:
             except Exception:
                 self.observation = None
         state = 'error' if self.blocked else 'running' if self.active else 'ready' if self.inputs else 'idle'
-        return dict(state=state, motion_sent=False, topic_in=copy.deepcopy(self.topics), topic_out=[],
+        return dict(state=state, motion_sent=False, topic_in=self._ports(cfg), topic_out=[],
                     inputs=self.inputs.info() if self.inputs else None, configured=error is None,
                     config_error=error, **self._safety(),
                     stage=self.active and self.active['state'], action_id=self.active and self.active['action_id'],
@@ -243,7 +253,7 @@ class PickPlacePlugin:
             motion = Motion(self.adapter.reader, cfg, cancel)
         except Exception:
             self.observation = None
-            return reject('NOT_READY', 'Check calibration, robot readiness and fresh left wrist inputs via info')
+            return reject('NOT_READY', 'Check calibration, robot readiness and fresh matching wrist inputs via info')
         obs = self.observation
         if action != 'observe':
             if not obs or not self._valid(obs, binding):

@@ -11,7 +11,7 @@ from unittest.mock import mock_open, patch
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from pick_place.geometry import _surface, align_depth, load_config, plan_transfer, validate_args
+from pick_place.geometry import _surface, align_depth, configured_arm, load_config, plan_press, plan_transfer, validate_args
 
 
 OBS_Q = [.026899, .2612, -.02709991, -1.5477003, .265, .0180999, -.0614999,
@@ -35,12 +35,13 @@ def bridge_meta(cfg):
     depth = cfg['depth_intrinsics']
     extr = cfg['depth_to_color']
     flat = np.asarray(extr['rotation']).T.flatten().tolist()
-    return dict(cam_id=1, rs_name='left', serial_number=cfg['camera_serial'],
-                depth_frame_id='left_depth_optical_frame', rgb_frame_id='tron2_left_wrist_camera',
+    arm = cfg['arm']
+    return dict(cam_id=1 if arm == 'left' else 2, rs_name=arm, serial_number=cfg['camera_serial'],
+                depth_frame_id=f'{arm}_depth_optical_frame', rgb_frame_id=f'tron2_{arm}_wrist_camera',
                 depth_scale_m=.001, depth_unit='mm', depth_aligned_to_rgb=False,
                 invalid_depth_values=[0, 65535],
-                rgb_intrinsics=dict(cfg['rgb_intrinsics'], frame_id='left_color_optical_frame'),
-                depth_intrinsics=dict(depth, frame_id='left_depth_optical_frame', native_width=640,
+                rgb_intrinsics=dict(cfg['rgb_intrinsics'], frame_id=f'{arm}_color_optical_frame'),
+                depth_intrinsics=dict(depth, frame_id=f'{arm}_depth_optical_frame', native_width=640,
                                       native_height=480, native_K=depth['K'], resize_interpolation='none'),
                 depth_to_color=dict(rotation_flat=flat, rotation=np.reshape(flat, (3, 3)).tolist(),
                                     translation=extr['translation']))
@@ -70,7 +71,7 @@ class GeometryTests(unittest.TestCase):
 
     def test_profile_must_be_verified_and_bound(self):
         self.assertEqual(self.load()['calibration_source'], 'local')
-        for key, value in [('arm', 'right'), ('accepted_for_robot_motion', 1), ('accid', 'other'),
+        for key, value in [('arm', 'both'), ('accepted_for_robot_motion', 1), ('accid', 'other'),
                            ('firmware', ''), ('speed', True), ('force', 101), ('observation_q', [4] * 14),
                            ('table_z_min_m', -.05), ('grasp_offset_m', -.07),
                            ('close_mm', 63), ('approach_m', math.nan),
@@ -83,6 +84,34 @@ class GeometryTests(unittest.TestCase):
         self.reader.sample = lambda _: {'available': False}
         with self.assertRaises(ValueError):
             self.load()
+
+    def test_discovery_requires_unambiguous_arm_but_never_caches(self):
+        for raw, side in [(b'{"arm":"right"}', 'right'), (b'{"arm":"both"}', 'left'),
+                          (b'{"arm":"left","arm":"right"}', 'left'), (b'[]', 'left'),
+                          (b'{"arm":"right"}' + b' ' * 32768, 'left')]:
+            with patch.object(Path, 'open', mock_open(read_data=raw)):
+                self.assertEqual(configured_arm(), side)
+        with patch.object(Path, 'open', side_effect=OSError):
+            self.assertEqual(configured_arm(), 'left')
+
+    def test_bind_only_the_configured_wrist(self):
+        calls = []
+        self.cfg['arm'] = 'both'
+        with self.assertRaises(ValueError):
+            self.load(calls.append)
+        self.assertEqual(calls, [])
+        for arm, other in [('right', 'left'), ('left', 'right')]:
+            self.cfg['arm'] = arm
+            meta = bridge_meta(self.cfg)
+            opposite = bridge_meta(dict(self.cfg, arm=other))
+            self.assertEqual(self.load(calls.append)['calibration_source'], 'local')
+            self.assertEqual(calls.pop(), arm)
+            self.assertEqual(self.load({arm: meta}.__getitem__)['calibration_source'], 'bridge')
+            with self.assertRaises(ValueError):
+                self.load(opposite)
+            for key in ('cam_id', 'rs_name', 'rgb_frame_id', 'depth_frame_id', 'rgb_intrinsics', 'depth_intrinsics'):
+                with self.subTest(arm=arm, field=key), self.assertRaises(ValueError):
+                    self.load({**meta, key: opposite[key]})
 
     def test_bridge_all_or_nothing(self):
         meta = bridge_meta(self.cfg)
@@ -281,6 +310,21 @@ class GeometryTests(unittest.TestCase):
             obs['aligned_depth'][pixel] = value
             with self.assertRaises(ValueError):
                 plan_transfer('grab_by', BY, obs, self.cfg)
+
+    def test_right_arm_motion_uses_left_peer_and_right_workspace(self):
+        self.cfg['arm'] = 'right'
+        cfg = self.load(bridge_meta(self.cfg))
+        obs = self.obs
+        obs['peer_tcp'], obs['tcp'] = obs['tcp'], obs.pop('right_tcp')
+        for steps in (plan_transfer('grab_by', BY, obs, cfg),
+                      plan_press(dict(point_x=0, point_y=0), obs, cfg)):
+            self.assertEqual(steps[-1], ('return', obs['tcp']))
+        obs['peer_tcp'][:3] = [.52, -.10, .095]
+        with self.assertRaisesRegex(ValueError, 'left TCP'):
+            plan_transfer('grab_by', dict(BY, delta_x=200), obs, cfg)
+        obs['peer_tcp'][1] = -.30
+        with self.assertRaisesRegex(ValueError, 'left MoveP'):
+            plan_transfer('grab_by', BY, obs, cfg)
 
     def test_preflight_entire_path_not_just_pick(self):
         self.obs['right_tcp'] = [.52, .10, .095, 1., 0., 0., 0.]
