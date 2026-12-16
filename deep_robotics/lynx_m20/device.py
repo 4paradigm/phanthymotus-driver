@@ -741,6 +741,10 @@ def build_plugins(config, namespace, ros2):
             battery = M20BatteryPlugin(nodes, config, namespace)
             battery.prepare_publisher()
             plugins.append(battery)
+        if config.get("ptz", {}).get("enabled", True) is True:
+            from deep_robotics.lynx_m20.ptz_plugin import M20PtzPlugin
+
+            plugins.append(M20PtzPlugin(nodes, config))
         nodes.core.start()
         ros2.executor_robot.add_node(nodes.robot)
     except BaseException:

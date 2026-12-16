@@ -18,6 +18,14 @@ basic_server:
 battery:
   enabled: true
   stale_after_s: 3.0
+ptz:
+  enabled: true
+  host: "10.21.31.64"
+  scheme: "https"
+  port: 443
+  channel: 1
+  timeout_s: 2.0
+  allow_insecure_tls: false
 topics:
   battery: "/BATTERY_DATA"
   motion_info: "/MOTION_INFO"
