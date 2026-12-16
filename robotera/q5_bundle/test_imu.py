@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import threading
 import unittest
+from unittest import mock
 
 import imu
 import q5_bus_bridge
@@ -83,6 +85,8 @@ class Q5CameraImuTests(unittest.TestCase):
         self.assertTrue(data["available"])
         self.assertFalse(data["fresh"])
         self.assertTrue(data["stale"])
+        # Single live gyro stream must not populate top-level frame_id for the whole IMU payload.
+        self.assertIsNone(data["frame_id"])
         self.assertFalse(data["streams"]["linear_acceleration"]["fresh"])
         self.assertTrue(data["streams"]["linear_acceleration"]["stale"])
         self.assertIsNone(data["linear_acceleration_m_s2"])
@@ -257,6 +261,60 @@ class Q5CameraImuTests(unittest.TestCase):
         self.assertNotIn("StrictHostKeyChecking=no", cmd)
         self.assertIn("GlobalKnownHostsFile=/dev/null", cmd)
         self.assertTrue(any(arg.startswith("UserKnownHostsFile=") and arg.endswith("ssh_known_hosts") for arg in cmd))
+
+    def test_iio_reader_process_lifecycle_start_read_and_stop(self):
+        target = imu._resolve_iio_target({
+            "iio_fallback": {
+                "enabled": True, "host": "192.168.8.100", "user": "developer",
+                "password": "pw", "port": 2222,
+            },
+        })
+        self.assertIsNotNone(target)
+        sample_delivered = threading.Event()
+        release_stream = threading.Event()
+        terminated = threading.Event()
+
+        def _fake_stdout():
+            yield json.dumps({
+                "ts_ms": 1797408000000,
+                "accel": [0.0, -9.8, 0.0],
+                "accel_frame_id": "iio:device0:accel_3d",
+                "gyro": [0.001, 0.0, 0.0],
+                "gyro_frame_id": "iio:device1:gyro_3d",
+            }) + "\n"
+            sample_delivered.set()
+            release_stream.wait(timeout=2.0)
+
+        class _FakeProc:
+            def __init__(self):
+                self.stdout = _fake_stdout()
+                self._code = None
+
+            def terminate(self):
+                self._code = 0
+                terminated.set()
+                release_stream.set()
+
+            def wait(self, timeout=None):
+                del timeout
+                return 0
+
+            def poll(self):
+                return self._code
+
+            def kill(self):
+                self.terminate()
+
+        reader = imu._RemoteIioReader(target)
+        with mock.patch("imu.subprocess.Popen", return_value=_FakeProc()):
+            reader.start()
+            self.assertTrue(sample_delivered.wait(timeout=2.0))
+            snap = reader.snapshot()
+            self.assertTrue(snap["available"])
+            self.assertTrue(snap["fresh"])
+            self.assertEqual(snap["streams"]["linear_acceleration"]["frame_id"], "iio:device0:accel_3d")
+            reader.stop()
+        self.assertTrue(terminated.is_set())
 
     def test_plugin_lifecycle_and_bus_bridge_registration(self):
         client = q5_sdk_client.Q5SdkClient()

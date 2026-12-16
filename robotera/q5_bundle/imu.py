@@ -194,11 +194,11 @@ def build(snap: dict | None) -> dict:
     ages = [meta["age_ms"] for meta in present if meta["age_ms"] is not None]
     received_times = [meta["received_at_ms"] for meta in present if meta["received_at_ms"] is not None]
 
-    # Only report a single top-level frame_id when every live stream shares the exact same frame.
+    # Only report a single top-level frame_id when both vectors are live and share the exact same frame.
     live_frames = [meta["frame_id"] for meta in live]
     common_frame = (
         live_frames[0]
-        if live_frames and live_frames[0] and all(frame == live_frames[0] for frame in live_frames)
+        if len(live_frames) == 2 and live_frames[0] and live_frames[0] == live_frames[1]
         else None
     )
 
