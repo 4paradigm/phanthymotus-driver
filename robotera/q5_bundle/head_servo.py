@@ -16,6 +16,9 @@ from q5_media_bridge import HEAD_ZERO_QUEUE_DEPTH
 
 
 CARD = "head_servo"
+# Navi port 2 is separate from the chassis velocity stream on port 0.
+INPUT_FORMAT = "control/head_velocity"
+INPUT_TOPIC = "/actucore/navi/head_cmd"
 JOINTS = ("neck_pitch_joint", "neck_yaw_joint")
 TICK_S = 0.05
 MAX_INTEGRATION_S = 0.15
@@ -23,6 +26,12 @@ WATCHDOG_MS = 500
 MAX_OBS_AGE_MS = 600
 MAX_SPEED = (0.20, 0.25)
 MAX_LEAD_RAD = 0.05
+CONFIG_LIMITS = {"max_wy": MAX_SPEED[0], "max_wz": MAX_SPEED[1], "max_lead_deg": math.degrees(MAX_LEAD_RAD)}
+CONFIG_DESCRIPTIONS = {
+    "max_wy": "俯仰角速度上限（rad/s）",
+    "max_wz": "偏航角速度上限（rad/s）",
+    "max_lead_deg": "目标位置相对实际位置的最大领先角度（度）",
+}
 FEEDBACK_AGE_MS = 500
 FSM_AGE_MS = 2500
 LIFECYCLE_MAX_AGE_S = 2.5
@@ -102,8 +111,6 @@ class Plugin:
         if type(self._dry_run) is not bool or any(type(v) is not int or v not in (-1, 1) for v in self._signs):
             raise ValueError("dry_run must be boolean and pitch_sign/yaw_sign must be +1 or -1")
         self._interlocks = _RobotInterlocks(executor) if not self._dry_run and executor is not None else None
-        topic_namespace = f"_{namespace}" if namespace[:1].isdigit() else namespace
-        self._default_topic = f"/{topic_namespace}/q5/head_servo/cmd"
         self._descriptor = {
             "control_interface": "motus.control/1",
             "mode": "twist",
@@ -114,6 +121,7 @@ class Plugin:
             "limits": {
                 "lower": [0.0] * 4 + [-v for v in MAX_SPEED],
                 "upper": [0.0] * 4 + list(MAX_SPEED),
+                "min_magnitude": [0.0] * 6,
                 "max_delta_per_step": [TICK_S] * 6,
                 "zero_immediate": True,
             },
@@ -123,11 +131,14 @@ class Plugin:
             "force_torque": None,
             "dry_run": self._dry_run,
         }
+        self._settings = dict(CONFIG_LIMITS)
+        self._settings, self._descriptor = self._candidate(config)
+        self._last_twist = (0.0,) * 6
         self._lock = threading.Lock()
         self._shutdown = threading.Event()
         self._worker = None
         self._state = "idle"
-        self._topic = self._default_topic
+        self._topic = INPUT_TOPIC
         self._session = None
         self._session_number = 0
         self._subscription = "inactive"
@@ -142,24 +153,60 @@ class Plugin:
         self._reason = ""
         self._last_verdict = None
 
+    def _candidate(self, args):
+        settings = self._settings.copy()
+        for key, ceiling in CONFIG_LIMITS.items():
+            value = args.get(key, settings[key])
+            if type(value) not in (int, float) or not 0 < value <= ceiling:
+                raise ValueError(f"{key} must be a number in (0, {ceiling}]")
+            settings[key] = float(value)
+        descriptor = copy.deepcopy(self._descriptor)
+        speeds = [settings["max_wy"], settings["max_wz"]]
+        descriptor["limits"]["lower"][4:] = [-v for v in speeds]
+        descriptor["limits"]["upper"][4:] = speeds
+        return settings, descriptor
+
+    def _configure(self, args):
+        unknown = args.keys() - CONFIG_LIMITS.keys() - {"instance_id"}
+        if unknown:
+            raise ValueError(f"unsupported head_servo settings: {sorted(unknown)}")
+        settings, descriptor = self._candidate(args)
+        if self._sink is not None:
+            self._sink.reconfigure(descriptor)
+            # Keep the slew baseline inside tighter bounds without resetting sequence or TTL.
+            upper = descriptor["limits"]["upper"]
+            self._last_twist = tuple(_clamp(v, -cap, cap) for v, cap in zip(self._last_twist, upper))
+            self._sink.rebase(self._last_twist)
+        self._settings, self._descriptor = settings, descriptor
+
     def get_tool(self):
+        fields = {
+            key: {"type": "number", "exclusiveMinimum": 0, "maximum": ceiling,
+                  "description": CONFIG_DESCRIPTIONS[key]}
+            for key, ceiling in CONFIG_LIMITS.items()
+        }
         return {
             "name": CARD, "type": "actuator", "multiInstance": False,
             "description": "Q5 连续头部角速度控制，接收 wy（俯仰，下为正）和 wz（偏航，左为正）。",
-            "topic_in": [{"format": "control/velocity",
+            "topic_in": [{"format": INPUT_FORMAT,
                           "desc": "motus.control/1 六轴 twist，须携带 Unix 毫秒观测时间戳 obs_stamp_ms"}],
+            "configSchema": {"type": "object", "properties": {
+                key: {**field, "default": self._settings[key]} for key, field in fields.items()
+            }},
             "inputSchema": {
                 "type": "object", "required": ["action"],
                 "properties": {
-                    "action": {"type": "string", "enum": ["start", "pause", "resume", "stop", "info"]},
-                    "input_topic": {"type": "string", "default": self._default_topic},
+                    "action": {"type": "string", "enum": ["start", "pause", "resume", "stop", "info", "config"]},
+                    **fields,
+                    "input_topic": {"type": "string", "default": INPUT_TOPIC},
                 },
                 "x-resource": ["head"],
                 "x-is-dangerous": True,
                 "x-hooks": {"on_interrupt_motion": {"action": "pause"},
                             "on_interrupt_all": {"action": "pause"}},
                 "x-action-params": {
-                    "start": {"params": ["input_topic"], "description": "订阅头部速度话题"},
+                    "config": {"params": list(CONFIG_LIMITS), "description": "调整头部角速度和领先角度上限"},
+                    "start": {"params": ["input_topic", *CONFIG_LIMITS], "description": "订阅头部速度话题"},
                     "pause": {"params": [], "description": "暂停并保持当前位置"},
                     "resume": {"params": [], "description": "重新获取控制权并恢复订阅"},
                     "stop": {"params": [], "description": "停止速度订阅并释放控制权"},
@@ -186,16 +233,20 @@ class Plugin:
                 if action == "start":
                     if self._state != "idle":
                         raise ValueError("head_servo already started")
+                    if "dry_run" in args:
+                        raise ValueError("dry_run is fixed by the Q5 bundle configuration")
                     supplied_topics = args.get("input_topics") or []
                     if not isinstance(supplied_topics, list):
                         raise ValueError("input_topics must be an array")
-                    topic = args.get("input_topic") or (supplied_topics[0] if supplied_topics else self._default_topic)
+                    topic = args.get("input_topic") or (supplied_topics[0] if supplied_topics else INPUT_TOPIC)
                     if not isinstance(topic, str) or TOPIC_PATTERN.fullmatch(topic) is None:
                         raise ValueError("input_topic must be an absolute ROS topic")
-                    self._activate(topic)
+                    self._activate(topic, args)
+                elif action == "config":
+                    self._configure(args)
                 elif action == "resume":
                     if self._state == "paused":
-                        self._activate(self._topic)
+                        self._activate(self._topic, {})
                 elif action == "pause":
                     if self._state == "running":
                         self._deactivate("paused")
@@ -204,11 +255,16 @@ class Plugin:
                 elif action != "info":
                     return None
             except (ValueError, RuntimeError, OSError) as exc:
-                return {"ok": False, "state": self._state, "message": str(exc)}
+                # Agent Core uses state, not ok, to detect a failed project start.
+                return {"ok": False, "state": "error", "servo_state": self._state,
+                        "error": str(exc), "message": str(exc)}
             return {
                 "ok": action not in ("pause", "stop") or self._hold_status != "blocked",
                 "state": self._state, "dry_run": self._dry_run,
-                "input_topic": self._topic, "control_interface": copy.deepcopy(self._descriptor),
+                "config": self._settings.copy(),
+                "input_topic": self._topic,
+                "topic_in": [{"topic": self._topic, "format": INPUT_FORMAT}],
+                "control_interface": copy.deepcopy(self._descriptor),
                 "subscription": self._subscription, "hold_status": self._hold_status,
                 "joint_limits_rad": limits_for(JOINTS),
                 "soft_limits_rad": {name: JOINT_LIMITS[name] for name in JOINTS},
@@ -219,13 +275,14 @@ class Plugin:
                 "sink": self._sink.stats() if self._sink is not None else None,
             }
 
-    def _activate(self, topic):
+    def _activate(self, topic, args):
+        settings, descriptor = self._candidate(args)
         if self._shutdown.is_set() or self._bridge is None:
             raise RuntimeError("Q5 Domain-42 bridge is unavailable")
         self._session_number += 1
         session = self._session_number
         sink = ControlSink(
-            self._descriptor, self._apply, on_watchdog=self._watchdog, on_abort=self._watchdog,
+            descriptor, self._apply, on_watchdog=self._watchdog, on_abort=self._watchdog,
             max_ttl_ms=WATCHDOG_MS, future_tolerance_ms=100, min_stamp_ms=int(time.time() * 1000),
             require_observation=True, require_live_lease=True, hold_on_command_expiry=True,
         )
@@ -241,6 +298,8 @@ class Plugin:
             if not self._dry_run:
                 self._router.release(CARD)
             raise
+        self._settings, self._descriptor = settings, descriptor
+        self._last_twist = (0.0,) * 6
         self._topic, self._session, self._sink = topic, session, sink
         self._subscription = "pending"
         self._subscription_deadline = time.monotonic() + SUBSCRIPTION_TIMEOUT_S
@@ -263,6 +322,8 @@ class Plugin:
                 except (ValueError, RuntimeError, OSError) as exc:
                     self._reason = f"bridge unsubscribe failed: {exc}"
         self._state, self._session, self._sink = state, None, None
+        if state == "idle":
+            self._topic = INPUT_TOPIC
         if self._subscription in ("pending", "ready"):
             self._subscription = "inactive"
         self._target = self._last_apply = None
@@ -313,6 +374,7 @@ class Plugin:
         now = time.monotonic()
         actual = self._feedback() if self._dry_run else self._check_hardware(now)
         actual = actual or self._target or dict.fromkeys(JOINTS, 0.0)
+        self._last_twist = tuple(values)
         if values[4] == values[5] == 0.0:
             self._hold(actual)
             if self._dry_run:
@@ -320,12 +382,13 @@ class Plugin:
             return
         dt = TICK_S if self._last_apply is None else _clamp(now - self._last_apply, 0.0, MAX_INTEGRATION_S)
         previous = actual if self._last_apply is None else self._target
+        lead = math.radians(self._settings["max_lead_deg"])
         target = {}
         for name, speed, sign, was_moving in zip(JOINTS, values[4:], self._signs, self._moving_axes):
             position = actual[name]
             lo, hi = JOINT_LIMITS[name]
-            lo = max(lo, position - MAX_LEAD_RAD)
-            hi = min(hi, position + MAX_LEAD_RAD)
+            lo = max(lo, position - lead)
+            hi = min(hi, position + lead)
             if speed:
                 target[name] = _clamp(previous[name] + sign * speed * dt, lo, hi)
             else:
@@ -352,7 +415,8 @@ class Plugin:
 
     def _watchdog(self):
         self._hold()
-        self._sink.rebase([0.0] * 6)
+        self._last_twist = (0.0,) * 6
+        self._sink.rebase(self._last_twist)
         self._last_verdict, self._reason = "hold", "command stream timed out"
 
     def _poll(self):
@@ -396,6 +460,15 @@ class Plugin:
             self._counts["malformed"] += 1
             self._last_verdict, self._reason = "rejected", "head_servo has no gripper input"
             return False
+        # Navi caches its negotiated maxima until restart. Limit only valid head
+        # velocities inside the original Q5 envelope, leaving validation to the sink.
+        values = payload.get("values") if isinstance(payload, dict) else None
+        if isinstance(values, list) and len(values) == 6:
+            for i, ceiling in enumerate(MAX_SPEED, start=4):
+                value = values[i]
+                if type(value) in (int, float) and -ceiling <= value <= ceiling:
+                    cap = self._descriptor["limits"]["upper"][i]
+                    values[i] = _clamp(value, -cap, cap)
         outcome = self._sink.submit(payload)
         self._last_verdict = outcome.verdict.value
         self._reason = outcome.reason or ""
