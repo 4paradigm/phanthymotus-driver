@@ -18,7 +18,9 @@ class DeployContract(unittest.TestCase):
         import yaml
         dockerfile = (HERE / "Dockerfile").read_text()
         self.assertIn("deploy/camera-relay.yml /deploy/", dockerfile)
-        for module in ("camera_isp.py", "camera_rgb.py", "camera_relay.py"):
+        self.assertIn("COPY camera_isp.c", dockerfile)
+        self.assertIn("COPY --from=isp-build /q1-isp /usr/local/bin/q1-isp", dockerfile)
+        for module in ("camera_isp.py", "camera_rgb.py", "camera_calibration.py", "camera_relay.py"):
             self.assertIn(module, dockerfile)
         for fragment in ("service.yml", "camera-relay.yml"):
             doc = yaml.safe_load((HERE / "deploy" / fragment).read_text())
