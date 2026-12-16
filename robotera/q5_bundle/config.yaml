@@ -129,6 +129,14 @@ plugins:
     max_step_rad: 0.025
     publish_rate_hz: 20.0
     hold_repetitions: 3
+  head_gesture:
+    enabled: true
+    max_step_rad: 0.045
+    publish_rate_hz: 20.0
+    hold_repetitions: 3
+    limit_margin_rad: 0.01
+    settle_tolerance_rad: 0.04
+    settle_timeout_s: 1.0
   leg_control:
     enabled: true
     # 腿部控制：set 同时设置髋/膝/踝三关节角度(°) + zero 三关节归零。限位从 URDF 读取，超限直接报错。
