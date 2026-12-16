@@ -1071,9 +1071,13 @@ def test_printer_problem_only_reports_explicit_errors(monkeypatch):
     monkeypatch.setattr(visitor_site, "_powershell", lambda *a, **k: _ps(stdout="False|4|0"))
     assert visitor_site.printer_problem("QL") == "缺纸"
     monkeypatch.setattr(visitor_site, "_powershell", lambda *a, **k: _ps(stdout="False|0|2"))
-    assert visitor_site.printer_problem("QL") == ""           # PrinterState 2 = Unknown
+    assert visitor_site.printer_problem("QL") == ""           # PrinterStatus 2 = Unknown
+    monkeypatch.setattr(visitor_site, "_powershell", lambda *a, **k: _ps(stdout="False|0|4"))
+    assert visitor_site.printer_problem("QL") == ""           # PrinterStatus 4 = Printing
     monkeypatch.setattr(visitor_site, "_powershell", lambda *a, **k: _ps(stdout="False|0|7"))
-    assert visitor_site.printer_problem("QL") == "离线"       # PrinterState 7 = Offline
+    assert visitor_site.printer_problem("QL") == "离线"       # PrinterStatus 7 = Offline
+    monkeypatch.setattr(visitor_site, "_powershell", lambda *a, **k: _ps(stdout="False|0|11"))
+    assert visitor_site.printer_problem("QL") == "不可用"     # PrinterStatus 11 = Not Available
     monkeypatch.setattr(visitor_site, "_powershell", lambda *a, **k: _ps(stdout="missing"))
     assert visitor_site.printer_problem("QL") == "“QL”没有安装"
 
@@ -1085,6 +1089,21 @@ def test_queued_job_problem_reports_stuck_spool_jobs(monkeypatch):
     assert visitor_site.queued_job_problem("QL") == "缺纸"
     monkeypatch.setattr(visitor_site, "_powershell", lambda *a, **k: _ps(stdout="7|16\n"))   # Printing, not an error
     assert visitor_site.queued_job_problem("QL") == ""
+
+
+def test_printer_checks_read_the_numeric_wmi_properties(monkeypatch):
+    # PrinterState is deprecated with a different numbering (11 = Printing) and
+    # JobStatus is free text; reading either silently disables the checks.
+    scripts = []
+    monkeypatch.setattr(visitor_site, "_powershell",
+                        lambda script, **k: scripts.append(script) or _ps(stdout="False|0|3"))
+    visitor_site.printer_problem("Q[L]")
+    visitor_site.queued_job_problem("Q[L]")
+    visitor_site.queued_job_ids("Q[L]")
+    joined = "\n".join(scripts)
+    assert "PrinterStatus" in joined and "PrinterState" not in joined
+    assert "StatusMask" in joined and "JobStatus" not in joined
+    assert "-like" not in joined and joined.count("StartsWith('Q[L], '") == 2
 
 
 def test_queued_job_problem_ignores_jobs_that_were_already_there(monkeypatch):

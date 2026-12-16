@@ -190,8 +190,9 @@ def auth_headers(headers: dict[str, str]) -> dict[str, str]:
 #
 # The visitor site hands out a JWT (cookie `token`, header `x-access-token`)
 # that it treats as a browser session. A persistent Edge profile still throws a
-# session-scoped cookie away when its last process exits — and this worker exits
-# after every job and tears its Edge down with the scheduled task. The operator
+# session-scoped cookie away when its last process exits — and the automation
+# Edge this worker launches (when no login window is open) goes down with the
+# worker's scheduled task after every job. The operator
 # then finds the login gone and has to sign in again, while a normal Edge that
 # is never closed stays signed in for hours.
 #
@@ -391,10 +392,13 @@ def use_printer(name: str) -> None:
 _PRINTER_ERROR_STATE = {
     4: "缺纸", 6: "没碳粉", 7: "门没关", 8: "卡纸", 9: "离线", 10: "需要维护", 11: "出纸口满",
 }
-# Win32_Printer.PrinterState is an enumerated state, not a bit field. 2 is
-# Unknown (routine on healthy drivers), so only clear problem states fail.
+# Win32_Printer.PrinterStatus (not the deprecated PrinterState, whose numbering
+# differs: there 9 is "I/O Active" and 11 is "Printing", so the check right after
+# the click would call a busy printer broken). 2 is Unknown, routine on healthy
+# drivers; 3-6 are idle/printing/warming up/stopped, so only clear problems fail.
 _PRINTER_STATE = {7: "离线", 8: "已暂停", 9: "报错", 11: "不可用"}
-# Win32_PrintJob.JobStatus bits that mean a queued job is stuck.
+# Win32_PrintJob.StatusMask bits that mean a queued job is stuck. JobStatus is
+# the free-form text form of the same thing ("Error | Printing"), not a number.
 _JOB_STATUS_BITS = {2: "出错", 32: "离线", 64: "缺纸", 512: "被阻塞", 1024: "需要人工"}
 
 
@@ -412,7 +416,7 @@ def printer_problem(name: str = "") -> str:
     check = _powershell(
         f"$p = {select}; "
         "if (-not $p) { 'missing' } else { "
-        "\"$($p.WorkOffline)|$($p.DetectedErrorState)|$($p.PrinterState)\" }")
+        "\"$($p.WorkOffline)|$($p.DetectedErrorState)|$($p.PrinterStatus)\" }")
     if check.returncode:
         raise SiteError("printer_check_failed",
                         "无法读取 Windows 打印机：" + (check.stderr or check.stdout).strip()[:200])
@@ -445,13 +449,17 @@ def _queue_name(name: str) -> str:
 
 
 def queued_job_ids(name: str = "") -> set[int]:
-    """Job ids already queued for `name`, captured before a print is clicked."""
+    """Job ids already queued for `name`, captured before a print is clicked.
+
+    Win32_PrintJob.Name is "<printer>, <job id>", so the printer is matched as a
+    literal prefix rather than with -like, where [ ] and * are wildcards.
+    """
     quoted = _queue_name(name)
     if not quoted:
         return set()
     jobs = _powershell(
         "Get-CimInstance Win32_PrintJob -ErrorAction SilentlyContinue | "
-        f"Where-Object {{ $_.Name -like '*{quoted}*' }} | ForEach-Object {{ $_.JobId }}")
+        f"Where-Object {{ $_.Name.StartsWith('{quoted}, ', [StringComparison]::OrdinalIgnoreCase) }} | ForEach-Object {{ $_.JobId }}")
     if jobs.returncode:
         return set()
     ids = set()
@@ -474,8 +482,8 @@ def queued_job_problem(name: str = "", ignore: set[int] | frozenset = frozenset(
         return ""
     jobs = _powershell(
         "Get-CimInstance Win32_PrintJob -ErrorAction SilentlyContinue | "
-        f"Where-Object {{ $_.Name -like '*{quoted}*' }} | "
-        "ForEach-Object { \"$($_.JobId)|$($_.JobStatus)\" }")
+        f"Where-Object {{ $_.Name.StartsWith('{quoted}, ', [StringComparison]::OrdinalIgnoreCase) }} | "
+        "ForEach-Object { \"$($_.JobId)|$($_.StatusMask)\" }")
     if jobs.returncode:
         return ""   # the spooler check is advisory; a failed query is not a failure
     for line in jobs.stdout.splitlines():

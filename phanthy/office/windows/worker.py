@@ -43,7 +43,7 @@ LOGIN_WAIT_S = 15 * 60
 # in at any moment.
 LOGIN_CAPTURE_S = 15
 # install.ps1 stops the worker task after 20 minutes. Leave between jobs while
-# there is still room for the longest one (a print: 150 s by default).
+# there is still room for the longest one (a print: at most 90 s, PRINT_JOB_S).
 MAX_LIFE_S = 17 * 60
 
 
@@ -158,8 +158,9 @@ def main() -> int:
                 if not login_window_open(PROFILE):
                     break
                 # Keep a snapshot while we wait for the operator. The login
-                # window dies with this task, and a sign-in made just before
-                # that used to be lost because nothing captured it first.
+                # window outlives this task, but it can still be closed or
+                # killed (an upgrade stops it), and the snapshot is what a
+                # freshly launched automation Edge restores the login from.
                 if now >= next_capture:
                     capture_login_state(PROFILE)
                     next_capture = now + LOGIN_CAPTURE_S
@@ -194,8 +195,8 @@ def main() -> int:
             idle_since = time.monotonic()
     finally:
         worker.close()
-        # Best effort: the task is about to take Edge down with it, so save a
-        # login that is still open even when the idle loop never got to it.
+        # Best effort: save a login made since the last snapshot, so the next
+        # automation Edge can restore it even if the login window is closed.
         try:
             if login_window_open(PROFILE):
                 capture_login_state(PROFILE)
