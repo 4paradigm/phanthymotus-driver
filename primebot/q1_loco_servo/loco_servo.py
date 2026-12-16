@@ -107,13 +107,13 @@ class VelocityStream:
             for value, lower, upper in zip(values, limits["lower"], limits["upper"])
         )
         if type(message.get("dof")) is not int or not valid_values:
-            self.last = {"verdict": "rejected", "reason": "速度超限、维度错误或存在不支持的轴"}
+            self.last = {"verdict": "rejected", "reason": 'Velocity exceeds limits, has the wrong dimensions, or uses an unsupported axis.'}
             return self.last
         now = self.clock()
         # A brake frame bypasses the rate limiter. No other frame can renew a lease
         # above the rate advertised to producers.
         if any(values) and now - self.last_apply < 1 / DESCRIPTOR["rate"]["max_hz"]:
-            self.last = {"verdict": "dropped", "reason": "速度流超过接收频率"}
+            self.last = {"verdict": "dropped", "reason": 'Velocity stream exceeded the accepted input rate.'}
             return self.last
         self._pending_frame = message
         try:
@@ -155,19 +155,19 @@ class LocoServoCard:
 
     def get_tools(self):
         properties = {
-            "input_topic": {"type": "string", "description": "上游 control/velocity 话题"},
-            "dry_run": {"type": "boolean", "default": True, "description": "true 仅空跑；false 请求启用 Q1 底盘"},
-            "confirm_hardware": {"type": "boolean", "default": False, "description": "实机启动确认；仅 dry_run=false 时必填 true"},
+            "input_topic": {"type": "string", "description": 'Upstream control/velocity topic.'},
+            "dry_run": {"type": "boolean", "default": True, "description": 'true runs in dry-run mode; false requests control of the Q1 base.'},
+            "confirm_hardware": {"type": "boolean", "default": False, "description": 'Explicit confirmation for live hardware control; must be true when dry_run=false.'},
         }
         schema = action_schema({
-            "start": (list(properties), "订阅速度流并按确认模式执行"),
-            "stop": ([], "停止速度流并发送零速度"),
-            "info": ([], "查看速度接口与输出状态"),
+            "start": (list(properties), 'Subscribe to the velocity stream and run in the explicitly selected mode.'),
+            "stop": ([], 'Stop the velocity stream and publish zero velocity.'),
+            "info": ([], 'Get velocity-interface and output status.'),
         }, properties)
         schema["x-hooks"] = {"on_interrupt_motion": {"action": "stop"},
                              "on_interrupt_all": {"action": "stop"}}
-        definition = tool(self.PREFIX, "actuator", "Q1 连续速度控制；默认空跑，实机模式须在画布和机器人端分别启用。", schema,
-                          topic_in=[{"format": "control/velocity", "desc": "motus.control/1 机身速度"}])
+        definition = tool(self.PREFIX, "actuator", 'Q1 continuous velocity control. Dry-run is the default; live mode must be enabled on both the canvas and the robot.', schema,
+                          topic_in=[{"format": "control/velocity", "desc": 'motus.control/1 body velocity'}])
         definition["inputSchema"]["x-resource"] = ["base"]
         return [definition]
 
@@ -266,24 +266,24 @@ class LocoServoCard:
                 return None
             dry_run = args.get("dry_run", True)
             if type(dry_run) is not bool:
-                return {"state": "error", "message": "dry_run 必须是布尔值"}
+                return {"state": "error", "message": 'dry_run must be a boolean.'}
             if not dry_run and args.get("confirm_hardware") is not True:
-                return {"state": "error", "message": "实机控制必须同时设置 dry_run=false、confirm_hardware=true"}
+                return {"state": "error", "message": 'Live hardware control requires both dry_run=false and confirm_hardware=true.'}
             if not dry_run and not self.hardware_enabled:
-                return {"state": "error", "message": "容器未设置 Q1_ENABLE_LIVE_SERVO=1，实机控制入口保持关闭"}
+                return {"state": "error", "message": 'Q1_ENABLE_LIVE_SERVO=1 is not set in the container; live hardware control remains disabled.'}
             if not dry_run and len(self.bridge_token) < 32:
-                return {"state": "error", "message": "实机控制还需要配置共享密钥 Q1_SERVO_BRIDGE_TOKEN（至少32字符）"}
+                return {"state": "error", "message": 'Live hardware control also requires a shared Q1_SERVO_BRIDGE_TOKEN of at least 32 characters.'}
             topic = args.get("input_topic")
             if not isinstance(topic, str) or not topic.startswith("/"):
-                return {"state": "error", "message": "请连接 control/velocity 或填写绝对 ROS 话题名"}
+                return {"state": "error", "message": 'Connect a control/velocity input or provide an absolute ROS topic name.'}
             if self.executor is None or self.context is None:
-                return {"state": "error", "message": "ROS 2 DDS 未启用"}
+                return {"state": "error", "message": 'ROS 2 DDS is not enabled.'}
             self._stop()
             stream = VelocityStream(output=lambda _velocity: None, dry_run=dry_run)
             try:
                 self.node = self._subscription_node(topic, stream)
             except Exception as exc:
-                return {"state": "error", "message": f"无法订阅速度流：{exc}"}
+                return {"state": "error", "message": f'Unable to subscribe to velocity stream: {exc}'}
             self.stream, self.topic = stream, topic
             return {"state": "running", "input_topic": topic, "dry_run": dry_run,
                     "control_interface": self._descriptor(dry_run)}
