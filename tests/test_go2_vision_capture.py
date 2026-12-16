@@ -58,7 +58,10 @@ def external_plugin(instances):
     """Run the real ext_camera info contract with hardware nodes replaced."""
     tree = ast.parse((ROOT / "unitree/go2/ext_devices.py").read_text())
     cls = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "ExtCameraPlugin")
-    ns = {}
+    spec = importlib.util.spec_from_file_location("camera_specs", ROOT / "unitree/go2/camera_specs.py")
+    camera_specs = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(camera_specs)
+    ns = {"camera_specs": camera_specs}
     exec(compile(ast.Module(body=[cls], type_ignores=[]), "ext_devices.py", "exec",
                  flags=__future__.annotations.compiler_flag), ns)
     plugin = ns["ExtCameraPlugin"].__new__(ns["ExtCameraPlugin"])

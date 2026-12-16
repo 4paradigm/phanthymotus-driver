@@ -111,6 +111,29 @@ obstacle avoidance are downstream capabilities, not implemented by this sensor.
   The worker allows 10 seconds after `sensor.start` for both first frames;
   after both streams have arrived, its stream-stall deadline is 3 seconds.
 
+## Camera parameters (`camera_info`)
+
+`info` returns one `motus.camera/1` declaration for the instance's current
+output (`common/camera_info.py`, built by `camera_specs.py`), whether or not
+it is streaming. Consumers such as `measure` and `navi` join it by `topic`.
+
+- RealSense factory intrinsics are read once per camera on `config`/`start`,
+  in a short-lived process that only queries stream profiles
+  (`get_intrinsics()`); no stream is opened. `K`, `D` and the SDK distortion
+  model are declared with `source: derived-from-K`.
+- Depth and left infrared are the same 640x480 pixel grid and share the id
+  `unitree/go2/realsense_stereo`. RealSense color uses
+  `unitree/go2/realsense_color` with the intrinsics of the configured RGB
+  resolution. Because the ids differ, `measure` refuses color detections paired
+  with this unregistered depth; detect on infrared instead.
+- Depth/infrared declare `vendor.registration_to_color: unknown` (the value
+  `navi` treats as unregistered) and the message `frame_id`. Depth's pipeline
+  is `["unitree/go2/ext_camera", "native_depth"]`.
+- A plain USB camera, an RGB size without SDK intrinsics, or a failed probe is
+  declared with `K: null`, `source: unknown`; a probe failure is also reported
+  as `camera_info_error` and retried on the next `config`/`start`. Streaming is
+  never blocked by it.
+
 ## Build and verification
 
 The Dockerfile copies `realsense.py` and installs the official pinned

@@ -27,6 +27,8 @@ from std_msgs.msg import Header
 from sensor_msgs.msg import CompressedImage
 from audio_msgs.msg import AudioChunk
 
+import camera_specs
+
 log = logging.getLogger(__name__)
 
 _LOW_LAT_QOS = QoSProfile(
@@ -714,6 +716,7 @@ class ExtCameraPlugin:
         self._nodes = {}
         self._instance_configs = {}
         self._sessions = {}
+        self._intrinsics = {}  # usb_path -> factory intrinsics, or an error string
         self._available_devices = _enumerate_ext_cameras()
 
     def get_tools(self) -> list:
@@ -755,14 +758,57 @@ class ExtCameraPlugin:
         topic = f"/{self._namespace}/ext_camera/{instance_id.replace('-', '_')}/{channel}" if instance_id else ''
         return [{'topic': topic, 'format': 'image/depth-zlib' if channel == 'depth' else 'image/jpeg'}]
 
+    def _camera_info(self, cfg, topic_out):
+        """Declaration of the current output, answered whether or not it streams."""
+        topic = topic_out[0]['topic']
+        if not topic:
+            return [], None
+        channel = cfg.get('channel', 'rgb')
+        device = next((d for d in self._available_devices
+                       if d['path'] == cfg.get('device_path')), {})
+        realsense = bool(device.get('realsense'))
+        if channel == 'rgb':
+            size = cfg.get('resolution')
+            width, height = map(int, size.split('x')) if size else (None, None)
+        else:
+            from realsense import WIDTH as width, HEIGHT as height
+        factory = self._intrinsics.get(device.get('usb_path')) if realsense else None
+        error = factory if isinstance(factory, str) else None
+        if isinstance(factory, dict):
+            factory = factory['rgb'].get(f'{width}x{height}') if channel == 'rgb' else factory.get(channel)
+        else:
+            factory = None
+        try:
+            return [camera_specs.declaration(topic=topic, channel=channel, namespace=self._namespace,
+                                             width=width, height=height, realsense=realsense,
+                                             factory=factory)], error
+        except ValueError as exc:
+            return [], str(exc)
+
+    def _read_intrinsics(self, device):
+        usb_path = device.get('usb_path')
+        if not device.get('realsense') or not usb_path or isinstance(self._intrinsics.get(usb_path), dict):
+            return
+        from realsense import read_intrinsics
+        try:
+            self._intrinsics[usb_path] = read_intrinsics(usb_path)
+        except Exception as exc:  # Declared as unknown; never blocks streaming.
+            self._intrinsics[usb_path] = f'RealSense intrinsics unavailable: {exc}'
+            log.warning(f'[ext_camera] {self._intrinsics[usb_path]}')
+
     def _info(self, instance_id):
         cfg = self._instance_configs.get(instance_id, {})
         channel = cfg.get('channel', 'rgb')
         info = (self._nodes[instance_id]._status_dict() if instance_id in self._nodes else {'state': 'idle'})
-        return {**info, 'channel': channel, 'device_path': cfg.get('device_path', ''),
-                'topic_in': [], 'topic_out': self._topic(instance_id, channel),
-                'available_devices': self._available_devices,
-                'active_instances': list(self._nodes)}
+        topic_out = self._topic(instance_id, channel)
+        camera_info, error = self._camera_info(cfg, topic_out)
+        result = {**info, 'channel': channel, 'device_path': cfg.get('device_path', ''),
+                  'topic_in': [], 'topic_out': topic_out, 'camera_info': camera_info,
+                  'available_devices': self._available_devices,
+                  'active_instances': list(self._nodes)}
+        if error:
+            result['camera_info_error'] = error
+        return result
 
     def _validate(self, cfg):
         cfg = dict(cfg)
@@ -836,6 +882,7 @@ class ExtCameraPlugin:
                         ('channel', 'device_path', 'device_name', 'fps', 'resolution', 'pixel_format')}
             previous = self._instance_configs.get(instance_id, {})
             cfg, device = self._validate({**previous, **supplied})
+            self._read_intrinsics(device)
             changed = cfg != previous
             node = self._nodes.get(instance_id)
             if node is not None and changed:

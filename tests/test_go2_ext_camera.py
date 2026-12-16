@@ -8,6 +8,18 @@ from pathlib import Path
 from unittest import mock
 
 
+ROOT = Path(__file__).resolve().parents[1]
+for _path in (ROOT, ROOT / 'unitree/go2'):
+    if str(_path) not in sys.path:
+        sys.path.insert(0, str(_path))
+from common.camera_info import parse  # noqa: E402
+
+FACTORY = {'width': 640, 'height': 480, 'K': [383.2, 0, 320.4, 0, 383.2, 238.9, 0, 0, 1],
+           'D': [0.] * 5, 'distortion_model': 'pinhole', 'realsense_distortion_model': 'brown_conrady'}
+COLOR = {**FACTORY, 'width': 1280, 'height': 720, 'K': [912.1, 0, 641.0, 0, 911.8, 365.2, 0, 0, 1]}
+INTRINSICS = {'depth': FACTORY, 'infrared': FACTORY, 'rgb': {'1280x720': COLOR}}
+
+
 def load_ext_devices():
     stubs = {name: types.ModuleType(name) for name in (
         'cv2', 'rclpy', 'rclpy.node', 'rclpy.qos', 'std_msgs.msg',
@@ -182,7 +194,9 @@ class CameraChannelTests(unittest.TestCase):
         self.rgb = mock.patch.object(ext, '_ExtCameraNode', FakeRGB)
         self.rgb.start()
         self.addCleanup(self.rgb.stop)
-        self.sdk = mock.patch.dict(sys.modules, {'realsense': types.SimpleNamespace(RealSenseSession=FakeStereo)})
+        self.probe = mock.Mock(return_value=INTRINSICS)
+        self.sdk = mock.patch.dict(sys.modules, {'realsense': types.SimpleNamespace(
+            RealSenseSession=FakeStereo, WIDTH=640, HEIGHT=480, read_intrinsics=self.probe)})
         self.sdk.start()
         self.addCleanup(self.sdk.stop)
         self.plugin = ext.ExtCameraPlugin({}, 'robot_a', None)
@@ -273,6 +287,77 @@ class CameraChannelTests(unittest.TestCase):
         self.assertEqual(node.starts, 1)
         with self.assertRaisesRegex(ValueError, 'collides'):
             self.plugin.dispatch('start', {'instance_id':'card_a'})
+
+
+
+class CameraInfoTests(unittest.TestCase):
+    """ext_camera declares the optics of whatever it currently publishes."""
+    setUp = CameraChannelTests.setUp
+
+    def declaration(self, instance_id='card-a'):
+        result = self.plugin.dispatch('info', {'instance_id': instance_id})
+        self.assertEqual(len(result['camera_info']), 1)
+        decl = result['camera_info'][0]
+        parse(decl)
+        self.assertEqual(decl['topic'], result['topic_out'][0]['topic'])
+        self.assertEqual(decl['format'], result['topic_out'][0]['format'])
+        return decl, result
+
+    def test_each_channel_declares_factory_k_and_follows_switches(self):
+        self.plugin.dispatch('start', {'instance_id': 'card-a', 'resolution': '1280x720'})
+        expected = {'rgb': ('unitree/go2/realsense_color', COLOR, 1280),
+                    'depth': ('unitree/go2/realsense_stereo', FACTORY, 640),
+                    'infrared': ('unitree/go2/realsense_stereo', FACTORY, 640)}
+        for channel, (ident, factory, width) in expected.items():
+            with self.subTest(channel=channel):
+                self.plugin.dispatch('config', {'instance_id': 'card-a', 'channel': channel})
+                decl, _ = self.declaration()
+                self.assertEqual((decl['id'], decl['K'], decl['width']), (ident, factory['K'], width))
+                self.assertEqual(decl['source'], 'derived-from-K')
+        self.probe.assert_called_once_with('test-a')
+
+    def test_depth_and_infrared_share_a_grid_unregistered_to_color(self):
+        self.plugin.dispatch('config', {'instance_id': 'card-a', 'channel': 'depth'})
+        depth, _ = self.declaration()
+        self.assertEqual(depth['vendor']['registration_to_color'], 'unknown')
+        self.assertEqual(depth['vendor']['frame_id'], 'robot_a_depth_optical')
+        self.assertEqual(depth['pipeline'], ['unitree/go2/ext_camera', 'native_depth'])
+        self.plugin.dispatch('config', {'instance_id': 'card-b', 'channel': 'infrared'})
+        infrared, _ = self.declaration('card-b')
+        self.assertEqual(infrared['pipeline'], ['unitree/go2/ext_camera'])
+
+    def test_declared_before_start(self):
+        self.plugin.dispatch('config', {'instance_id': 'card-a', 'channel': 'infrared'})
+        decl, result = self.declaration()
+        self.assertEqual(result['state'], 'idle')
+        self.assertEqual(decl['source'], 'derived-from-K')
+
+    def test_regular_usb_camera_is_unknown_and_not_probed(self):
+        self.plugin.dispatch('start', {'instance_id': 'card-a', 'device_path': '/dev/video8'})
+        decl, _ = self.declaration()
+        self.assertEqual((decl['id'], decl['K'], decl['half_fov_rad'], decl['source']),
+                         ('unitree/go2/usb_camera', None, None, 'unknown'))
+        self.assertEqual((decl['width'], decl['height']), (1280, 720))
+        self.probe.assert_not_called()
+
+    def test_color_size_without_factory_entry_is_unknown(self):
+        self.plugin.dispatch('start', {'instance_id': 'card-a', 'resolution': '640x480'})
+        decl, _ = self.declaration()
+        self.assertEqual((decl['K'], decl['source']), (None, 'unknown'))
+
+    def test_probe_failure_is_reported_retried_and_does_not_stop_streaming(self):
+        self.probe.side_effect = [RuntimeError('probe timed out'), INTRINSICS]
+        result = self.plugin.dispatch('start', {'instance_id': 'card-a', 'channel': 'depth'})
+        self.assertEqual(result['state'], 'running')
+        self.assertIn('probe timed out', result['camera_info_error'])
+        self.assertEqual(result['camera_info'][0]['source'], 'unknown')
+        self.plugin.dispatch('start', {'instance_id': 'card-a'})
+        decl, result = self.declaration()
+        self.assertEqual(decl['source'], 'derived-from-K')
+        self.assertNotIn('camera_info_error', result)
+
+    def test_no_instance_has_no_declaration(self):
+        self.assertEqual(self.plugin.dispatch('info', {})['camera_info'], [])
 
 
 if __name__ == '__main__':

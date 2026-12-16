@@ -22,6 +22,7 @@ STREAMS = ("depth", "infrared")
 FORMATS = {"depth": "image/depth-zlib", "infrared": "image/jpeg"}
 STALE_SECONDS = 3.0
 STARTUP_SECONDS = 10.0
+PROBE_SECONDS = 5.0
 
 
 def matches_usb_device(physical_port: str, usb_path: str) -> bool:
@@ -75,6 +76,53 @@ def _report(status_queue, status):
             pass
 
 
+def _select_device(rs, usb_path):
+    devices = [d for d in rs.context().query_devices()
+               if d.supports(rs.camera_info.physical_port)
+               and matches_usb_device(d.get_info(rs.camera_info.physical_port), usb_path)]
+    if len(devices) != 1:
+        raise RuntimeError("Selected RealSense camera is unavailable")
+    return devices[0]
+
+
+def _probe(usb_path, out):
+    """Read factory intrinsics without opening a stream; runs in its own process."""
+    from common import logsafe
+    logsafe.install(check_fd=False)
+    try:
+        import pyrealsense2 as rs
+        import camera_specs
+        out.put({'intrinsics': camera_specs.read(rs, _select_device(rs, usb_path), WIDTH, HEIGHT)})
+    except Exception as exc:
+        out.put({'error': str(exc)})
+
+
+def read_intrinsics(usb_path, timeout=PROBE_SECONDS):
+    """Factory intrinsics of the RealSense at `usb_path` (see camera_specs.read).
+
+    A separate process for the same reason as capture: a wedged SDK call must
+    not hang the driver. Raises RuntimeError when the camera cannot be read.
+    """
+    ctx = mp.get_context('spawn')
+    out = ctx.Queue(maxsize=1)
+    proc = ctx.Process(target=_probe, args=(usb_path, out), name='go2_realsense_probe', daemon=True)
+    proc.start()
+    try:
+        result = out.get(timeout=timeout)
+    except queue.Empty:
+        result = {'error': 'RealSense intrinsics probe timed out'}
+    finally:
+        proc.join(timeout=1.0)
+        if proc.is_alive():
+            proc.kill()
+            proc.join(timeout=0.5)
+        out.cancel_join_thread()
+        out.close()
+    if 'error' in result:
+        raise RuntimeError(result['error'])
+    return result['intrinsics']
+
+
 def _capture(namespace, usb_path, routes, commands, quit_event, status_queue):
     """Process boundary bounds SDK failures and isolates capture from robot RPC."""
     from common import logsafe
@@ -90,13 +138,7 @@ def _capture(namespace, usb_path, routes, commands, quit_event, status_queue):
         from rclpy.qos import qos_profile_sensor_data
         from sensor_msgs.msg import CompressedImage
 
-        context = rs.context()
-        devices = [d for d in context.query_devices()
-                   if d.supports(rs.camera_info.physical_port)
-                   and matches_usb_device(d.get_info(rs.camera_info.physical_port), usb_path)]
-        if len(devices) != 1:
-            raise RuntimeError("Selected RealSense camera is unavailable")
-        device = devices[0]
+        device = _select_device(rs, usb_path)
         usb_type = (device.get_info(rs.camera_info.usb_type_descriptor)
                     if device.supports(rs.camera_info.usb_type_descriptor) else 'unknown')
         # Leave room for the existing 720p/15 RGB stream on a USB 2 connection.
