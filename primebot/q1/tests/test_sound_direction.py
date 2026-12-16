@@ -18,7 +18,6 @@ from sound_direction import (
     CAPTURE_BYTES,
     CHANNELS,
     DEFAULT_MAX_LAG_SAMPLES,
-    Popen,
     SoundDirectionCard,
     WINDOW_SAMPLES,
     estimate_delay,
@@ -48,6 +47,14 @@ class SoundDirectionDspTests(unittest.TestCase):
         first, second = delayed_pair(4)
         result = estimate_window(first, second, min_rms=20)
         self.assertEqual(result["side"], "left")
+        self.assertEqual(result["angle_deg"], 90)
+        self.assertEqual(result["angle_convention"], "coarse_left_positive_front_zero_right_negative_v1; left/right only, uncalibrated")
+        self.assertEqual(result["audio_window_end_us"] - result["audio_window_start_us"], 64_000)
+        self.assertEqual(result["timestamp_ms"], result["audio_window_end_us"] // 1000)
+        stamped = estimate_window(first, second, min_rms=20, audio_window_end_us=8_123_456)
+        self.assertEqual(stamped["audio_window_end_us"], 8_123_456)
+        self.assertEqual(stamped["audio_window_start_us"], 8_059_456)
+        self.assertEqual(stamped["timestamp_ms"], 8_123)
         self.assertEqual(result["delay_samples"], 4)
         reversed_result = estimate_window(
             first, second, min_rms=20, positive_lag_side="right")
@@ -57,6 +64,9 @@ class SoundDirectionDspTests(unittest.TestCase):
         first, second = delayed_pair(0)
         self.assertEqual(estimate_window(first, second, min_rms=20)["side"], "center")
         self.assertIsNone(estimate_window([0] * WINDOW_SAMPLES, [0] * WINDOW_SAMPLES))
+        rng = random.Random(71)
+        unrelated = [rng.randint(-2000, 2000) for _ in range(WINDOW_SAMPLES)]
+        self.assertIsNone(estimate_window(first, unrelated, min_rms=20, min_confidence=0.9))
 
     def test_invalid_configuration_is_rejected(self):
         with self.assertRaises(ValueError):
@@ -72,7 +82,7 @@ class SoundDirectionCardTests(unittest.TestCase):
         self.publish = Mock()
         self.card = SoundDirectionCard(
             "primebot_q1", self.publish, "tcp:q1.test:4713", "q1-mic",
-            {"min_rms": 20, "min_confidence": 0.1},
+            {"min_rms": 20, "min_confidence": 0.1, "center_lag_samples": 2, "stale_after_s": 0.7},
         )
         self.bundle = DriverBundle([self.card])
         self.addCleanup(self.bundle.stop_all)
@@ -86,6 +96,9 @@ class SoundDirectionCardTests(unittest.TestCase):
                                 stdout=subprocess.PIPE, bufsize=0)
 
     def test_canvas_contract_and_unconfigured_endpoint(self):
+        info = self.call("info")
+        self.assertEqual(info["parameters"]["center_lag_samples"], 2)
+        self.assertEqual(info["parameters"]["stale_after_s"], 0.7)
         definition, = self.bundle.get_all_tools()
         self.assertEqual((definition["name"], definition["type"]),
                          ("sound_direction", "sensor"))
@@ -96,7 +109,7 @@ class SoundDirectionCardTests(unittest.TestCase):
         self.assertEqual(set(definition["inputSchema"]["properties"]["action"]["enum"]),
                          {"start", "stop", "info"})
         self.card.pulse_server = ""
-        with patch("sound_direction.Popen") as spawn:
+        with patch("sound_direction.start_parec") as spawn:
             self.bundle.start_all()
             self.assertEqual(self.call("info")["state"], "idle")
             started = self.call("start")
@@ -116,16 +129,14 @@ class SoundDirectionCardTests(unittest.TestCase):
         )
         spawned = []
 
-        def spawn(args, **kwargs):
-            self.assertIn("--channels=8", args)
-            self.assertIn("--rate=16000", args)
-            self.assertIn("--device=q1-mic", args)
-            self.assertEqual(kwargs["env"]["PULSE_SERVER"], "tcp:q1.test:4713")
+        def spawn(pulse_server, source):
+            self.assertEqual(pulse_server, "tcp:q1.test:4713")
+            self.assertEqual(source, "q1-mic")
             process = self.fake_recorder(script)
             spawned.append(process)
             return process
 
-        with patch("sound_direction.Popen", side_effect=spawn):
+        with patch("sound_direction.start_parec", side_effect=spawn):
             started = self.call("start")
             self.assertEqual(started["state"], "running", started)
             deadline = time.monotonic() + 2
@@ -141,6 +152,18 @@ class SoundDirectionCardTests(unittest.TestCase):
             self.assertEqual(stopped["state"], "idle")
             self.assertEqual(self.card.current, {"state": "no_event"})
             self.assertIsNotNone(spawned[0].poll())
+
+    def test_capture_failure_publishes_stale_state(self):
+        class FailedCapture:
+            error = "Q1 PulseAudio stopped sending microphone audio"
+            last_chunk_at = None
+            def stop(self):
+                pass
+        self.card.capture = FailedCapture()
+        self.card.current = {"state": "fresh", "angle_deg": 90}
+        self.card._tick()
+        self.assertEqual(self.publish.call_args.args[0]["state"], "stale")
+        self.assertIn("error", self.publish.call_args.args[0])
 
     def test_stale_event_is_cleared(self):
         now = [10.0]

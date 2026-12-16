@@ -9,27 +9,25 @@ from __future__ import annotations
 
 import json
 import math
-import os
 import struct
 import time
-from subprocess import PIPE, Popen, TimeoutExpired
-from threading import Condition, Thread
+from threading import Condition
+
+from pulse_capture import (CHANNELS, SAMPLE_RATE, START_TIMEOUT_S,
+                           STALL_TIMEOUT_S, PulseCapture, resolve_endpoint, start_parec)
 
 from common.vendor_runtime import action_schema, tool
 
-SAMPLE_RATE = 16_000
-CHANNELS = 8
 CAPTURE_FRAMES = 512
 CAPTURE_BYTES = CAPTURE_FRAMES * CHANNELS * 2
 WINDOW_SAMPLES = 1_024
 WINDOW_HOP = 512
 FRAME = struct.Struct("<8h")
-START_TIMEOUT_S = 4.0
-STALL_TIMEOUT_S = 3.0
 DEFAULT_MAX_LAG_SAMPLES = 16
 DEFAULT_MIN_RMS = 80.0
 DEFAULT_MIN_CONFIDENCE = 0.12
 DEFAULT_STALE_AFTER_S = 1.0
+DEFAULT_CENTER_LAG_SAMPLES = 1
 SIDES = ("left", "right")
 
 
@@ -58,6 +56,16 @@ def estimate_delay(first, second, max_lag_samples=DEFAULT_MAX_LAG_SAMPLES):
     if energy_a <= 0 or energy_b <= 0:
         return None
 
+    prefix_a = [0.0]
+    prefix_b = [0.0]
+    for x in a:
+        prefix_a.append(prefix_a[-1] + x * x)
+    for x in b:
+        prefix_b.append(prefix_b[-1] + x * x)
+
+    def energy(prefix, start, end):
+        return prefix[end] - prefix[start]
+
     scores = {}
     limit = min(max_lag_samples, len(a) // 4)
     for lag in range(-limit, limit + 1):
@@ -69,9 +77,9 @@ def estimate_delay(first, second, max_lag_samples=DEFAULT_MAX_LAG_SAMPLES):
             pairs = zip(a, b)
         dot = sum(x * y for x, y in pairs)
         if lag > 0:
-            norm = math.sqrt(sum(x * x for x in a[:-lag]) * sum(y * y for y in b[lag:]))
+            norm = math.sqrt(energy(prefix_a, 0, len(a) - lag) * energy(prefix_b, lag, len(b)))
         elif lag < 0:
-            norm = math.sqrt(sum(x * x for x in a[-lag:]) * sum(y * y for y in b[:lag]))
+            norm = math.sqrt(energy(prefix_a, -lag, len(a)) * energy(prefix_b, 0, len(b) + lag))
         else:
             norm = math.sqrt(energy_a * energy_b)
         scores[lag] = dot / norm if norm else 0.0
@@ -86,7 +94,8 @@ def estimate_delay(first, second, max_lag_samples=DEFAULT_MAX_LAG_SAMPLES):
 
 def estimate_window(first, second, *, max_lag_samples=DEFAULT_MAX_LAG_SAMPLES,
                     min_rms=DEFAULT_MIN_RMS, min_confidence=DEFAULT_MIN_CONFIDENCE,
-                    positive_lag_side="left", center_lag_samples=1):
+                    positive_lag_side="left", center_lag_samples=DEFAULT_CENTER_LAG_SAMPLES,
+                    audio_window_end_us=None):
     """Estimate which side of the Q1 microphone pair a sound came from."""
     if len(first) != WINDOW_SAMPLES or len(second) != WINDOW_SAMPLES:
         raise ValueError(f"sound_direction windows must contain {WINDOW_SAMPLES} samples")
@@ -120,23 +129,20 @@ def estimate_window(first, second, *, max_lag_samples=DEFAULT_MAX_LAG_SAMPLES,
         side = "left"
     else:
         side = "right"
+    end_us = round(time.time_ns() / 1_000) if audio_window_end_us is None else int(audio_window_end_us)
+    angle_deg = {"left": 90, "center": 0, "right": -90}[side]
     return {
         "state": "fresh",
         "side": side,
+        "angle_deg": angle_deg,
+        "angle_convention": "coarse_left_positive_front_zero_right_negative_v1; left/right only, uncalibrated",
+        "audio_window_start_us": end_us - round(WINDOW_SAMPLES * 1_000_000 / SAMPLE_RATE),
+        "audio_window_end_us": end_us,
+        "timestamp_ms": end_us // 1000,
         "delay_samples": lag,
         "delay_us": round(lag * 1_000_000 / SAMPLE_RATE, 1),
         "confidence": round(confidence, 3),
     }
-
-
-class Capture:
-    def __init__(self, process):
-        self.process = process
-        self.chunks = 0
-        self.last_chunk_at = None
-        self.error = ""
-        self.blocks_processed = 0
-        self.events_published = 0
 
 
 class SoundDirectionCard:
@@ -156,7 +162,7 @@ class SoundDirectionCard:
         self.min_rms = config.get("min_rms", DEFAULT_MIN_RMS)
         self.min_confidence = config.get("min_confidence", DEFAULT_MIN_CONFIDENCE)
         self.stale_after_s = config.get("stale_after_s", DEFAULT_STALE_AFTER_S)
-        self.center_lag_samples = config.get("center_lag_samples", 1)
+        self.center_lag_samples = config.get("center_lag_samples", DEFAULT_CENTER_LAG_SAMPLES)
         # Validate configuration at registration time, before opening a microphone.
         estimate_window([0] * WINDOW_SAMPLES, [0] * WINDOW_SAMPLES,
                         max_lag_samples=self.max_lag_samples,
@@ -193,10 +199,7 @@ class SoundDirectionCard:
             publisher.publish(message)
 
         card = cls(namespace, publish,
-                   os.environ.get("Q1_MIC_PULSE_SERVER") or mic_config.get("pulse_server") or "",
-                   os.environ.get("Q1_MIC_SOURCE") or mic_config.get("source")
-                   or "alsa_input.platform-aw89403_sound.pro-input-0",
-                   config)
+                   *resolve_endpoint(mic_config), config)
         node.create_timer(0.5, card._tick)
         return card
 
@@ -243,18 +246,18 @@ class SoundDirectionCard:
                 self.start_error = "Configure Q1_MIC_PULSE_SERVER to point to the Q1 PulseAudio server"
                 return self._info()
             try:
-                process = Popen([
-                    "parec", "--raw", "--format=s16le", f"--rate={SAMPLE_RATE}",
-                    f"--channels={CHANNELS}", f"--device={self.source}",
-                    "--channel-map=" + ",".join(f"aux{i}" for i in range(CHANNELS)),
-                    "--latency-msec=32",
-                ], stdout=PIPE, bufsize=0, env={**os.environ, "PULSE_SERVER": self.pulse_server})
+                capture = PulseCapture(start_parec(self.pulse_server, self.source), CAPTURE_BYTES,
+                                       self._on_chunk, self._on_capture_end,
+                                       name="q1-sound-direction", clock=self.clock)
             except (OSError, ValueError) as exc:
                 self.start_error = f"Cannot start Q1 PulseAudio capture: {exc}"
                 return self._info()
-            capture = self.capture = Capture(process)
-            Thread(target=self._read, args=(capture,), daemon=True,
-                   name="q1-sound-direction").start()
+            capture.blocks_processed = 0
+            capture.events_published = 0
+            self.capture = capture
+            self._first_samples = []
+            self._second_samples = []
+            capture.start()
 
         received = self.condition.wait_for(
             lambda: self.capture is not capture or capture.chunks or capture.error,
@@ -270,69 +273,42 @@ class SoundDirectionCard:
     def _stop_capture(self):
         capture, self.capture = self.capture, None
         self.condition.notify_all()
-        if capture is None:
-            return
-        process = capture.process
-        if process.poll() is None:
-            process.terminate()
-            try:
-                process.wait(timeout=1)
-            except TimeoutExpired:
-                process.kill()
-                process.wait(timeout=1)
+        if capture is not None:
+            capture.stop()
 
-    def _read(self, capture):
-        pending = bytearray()
-        first = []
-        second = []
-        error = "Q1 PulseAudio capture ended; check the server and microphone source"
-        try:
-            with capture.process.stdout as stream:
-                while data := stream.read(CAPTURE_BYTES - len(pending)):
-                    pending.extend(data)
-                    if len(pending) < CAPTURE_BYTES:
-                        continue
-                    chunk = bytes(pending)
-                    pending.clear()
-                    for frame in FRAME.iter_unpack(chunk):
-                        first.append(frame[4])
-                        second.append(frame[5])
-                    if len(first) >= WINDOW_SAMPLES:
-                        observation = estimate_window(
-                            first[:WINDOW_SAMPLES], second[:WINDOW_SAMPLES],
-                            max_lag_samples=self.max_lag_samples,
-                            min_rms=self.min_rms,
-                            min_confidence=self.min_confidence,
-                            positive_lag_side=self.positive_lag_side,
-                            center_lag_samples=self.center_lag_samples,
-                        )
-                        del first[:WINDOW_HOP]
-                        del second[:WINDOW_HOP]
-                        with self.condition:
-                            if self.capture is not capture:
-                                return
-                            capture.blocks_processed += 1
-                            self.counts["windows_processed"] += 1
-                            if observation is None:
-                                self.counts["no_event_windows"] += 1
-                            else:
-                                self._set_current(observation)
-                                capture.events_published += 1
-                                self.counts["events_published"] += 1
-                    with self.condition:
-                        if self.capture is not capture:
-                            return
-                        capture.chunks += 1
-                        capture.last_chunk_at = self.clock()
-                        if capture.chunks == 1:
-                            self.condition.notify_all()
-        except Exception as exc:
-            error = f"Q1 microphone direction stream failed: {exc}"
-        finally:
-            with self.condition:
-                if self.capture is capture:
-                    capture.error = error
-                    self.condition.notify_all()
+    def _on_chunk(self, chunk, captured_at_us, capture):
+        with self.condition:
+            if self.capture is not capture:
+                return
+            for frame in FRAME.iter_unpack(chunk):
+                self._first_samples.append(frame[4])
+                self._second_samples.append(frame[5])
+            if len(self._first_samples) >= WINDOW_SAMPLES:
+                end_us = captured_at_us
+                observation = estimate_window(
+                    self._first_samples[:WINDOW_SAMPLES], self._second_samples[:WINDOW_SAMPLES],
+                    max_lag_samples=self.max_lag_samples, min_rms=self.min_rms,
+                    min_confidence=self.min_confidence,
+                    positive_lag_side=self.positive_lag_side,
+                    center_lag_samples=self.center_lag_samples,
+                    audio_window_end_us=end_us)
+                del self._first_samples[:WINDOW_HOP]
+                del self._second_samples[:WINDOW_HOP]
+                capture.blocks_processed += 1
+                self.counts["windows_processed"] += 1
+                if observation is None:
+                    self.counts["no_event_windows"] += 1
+                else:
+                    self._set_current(observation)
+                    capture.events_published += 1
+                    self.counts["events_published"] += 1
+            self.condition.notify_all()
+
+    def _on_capture_end(self, error, capture):
+        with self.condition:
+            if self.capture is capture:
+                self.capture.error = error
+                self.condition.notify_all()
 
     def _set_current(self, observation):
         self.current = dict(observation)
@@ -344,7 +320,10 @@ class SoundDirectionCard:
 
     def _tick(self):
         with self.condition:
-            if (self.current["state"] == "fresh" and self.last_event_at is not None
+            capture_error = self._capture_error()
+            if capture_error and self.capture is not None:
+                self._set_current({"state": "stale", "error": capture_error})
+            elif (self.current["state"] == "fresh" and self.last_event_at is not None
                     and self.clock() - self.last_event_at >= self.stale_after_s):
                 self._set_current({"state": "no_event"})
             elif self.current["state"] != "fresh":
@@ -377,6 +356,8 @@ class SoundDirectionCard:
                 "max_lag_samples": self.max_lag_samples,
                 "min_rms": self.min_rms,
                 "min_confidence": self.min_confidence,
+                "center_lag_samples": self.center_lag_samples,
+                "stale_after_s": self.stale_after_s,
             },
             "limitations": "left/right only; this two-channel pair cannot distinguish front from back or provide calibrated degrees",
         }

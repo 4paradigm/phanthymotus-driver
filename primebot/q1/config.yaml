@@ -16,8 +16,10 @@ sound_direction:
   # Calibrate on the robot: positive inter-channel delay means this side.
   positive_lag_side: left
   max_lag_samples: 16
+  # Raw s16le PCM RMS counts before mic.py's 10x playback mix gain.
   min_rms: 80
   min_confidence: 0.12
+  center_lag_samples: 1
   stale_after_s: 1.0
 vision_capture:
   rtsp_url: "rtsp://127.0.0.1:2554/live_head_monocular_centra"
