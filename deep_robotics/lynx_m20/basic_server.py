@@ -15,6 +15,14 @@ SYNC = b"\xeb\x91\xeb\x90"
 HEADER = struct.Struct("<4sHHB7x")
 
 
+def _protocol_int(value):
+    """Accept decimal and space-separated hexadecimal fields from basic_server."""
+    if type(value) is int:
+        return value
+    text = "".join(str(value).split())
+    return int(text, 10 if text.isdecimal() else 16)
+
+
 def encode_frame(message_id: int, message_type: int, command: int, items: dict | None = None) -> bytes:
     payload = json.dumps(
         {
@@ -97,7 +105,6 @@ class BasicServerClient:
         self._message_id = 0
         self._stop = threading.Event()
         self._thread = None
-        self._fault_thread = None
         self._fault_report_at = None
         self._fault_query_error = None
         self.latest = {}
@@ -110,12 +117,16 @@ class BasicServerClient:
 
     def latest_fault_report(self):
         with self._state_lock:
-            return self.latest.get("1002:3"), self._fault_report_at, self._fault_query_error
+            error = self._fault_query_error or self.last_error
+            return self.latest.get("1002:3"), self._fault_report_at, error
 
     def _remember(self, payload: dict) -> None:
         if not isinstance(payload, dict) or not isinstance(payload.get("PatrolDevice"), dict):
             raise ValueError("invalid basic_server response")
-        body = payload.get("PatrolDevice", {})
+        body = payload["PatrolDevice"]
+        # The reply matcher reads these same fields after the batch is cached.
+        body["Type"] = _protocol_int(body.get("Type"))
+        body["Command"] = _protocol_int(body.get("Command"))
         key = f"{body.get('Type')}:{body.get('Command')}"
         with self._state_lock:
             if key == "1002:3":
@@ -124,28 +135,36 @@ class BasicServerClient:
             self.latest[key] = payload
 
     @contextmanager
-    def _tcp_session(self, message_type, command):
+    def _tcp_session(self, message_type, command, items):
         with self._tcp_lock:
             if self._stop.is_set():
                 raise ConnectionError("basic_server closed")
-            deadline = time.monotonic() + self.timeout
+            fault = (message_type, command) == (1002, 3)
+            timeout = min(self.timeout, self.FAULT_TIMEOUT_SEC) if fault else self.timeout
+            deadline = time.monotonic() + timeout
+            sent = False
             try:
                 if self._tcp is None:
-                    self._tcp = socket.create_connection((self.host, self.tcp_port), timeout=self.timeout)
+                    self._tcp = socket.create_connection((self.host, self.tcp_port), timeout=timeout)
+                message_id = self._next_id()
                 self._tcp.settimeout(max(0, deadline - time.monotonic()))
-                yield deadline
+                self._tcp.sendall(encode_frame(message_id, message_type, command, items))
+                sent = True
+                yield message_id, deadline
             except (OSError, ValueError) as exc:
-                self._close_tcp()
-                if (message_type, command) == (1002, 3):
-                    self._fault_failed(exc)
+                # An unanswered fault read leaves framing intact. A partial frame does not.
+                read_timeout = sent and isinstance(exc, TimeoutError) and not self._decoder.buffer
+                if not fault or not read_timeout:
+                    self._close_tcp()
+                if fault:
+                    with self._state_lock:
+                        self._fault_query_error = str(exc) or type(exc).__name__
                 raise
 
     def request(self, message_type: int, command: int, items: dict | None = None) -> dict:
         if not self.enabled:
             return {"state": "disabled"}
-        with self._tcp_session(message_type, command) as deadline:
-            message_id = self._next_id()
-            self._tcp.sendall(encode_frame(message_id, message_type, command, items))
+        with self._tcp_session(message_type, command, items) as (message_id, deadline):
             self._tcp.settimeout(max(0, deadline - time.monotonic()))
             while time.monotonic() < deadline:
                 frames = self._decoder.feed(self._tcp.recv(65536))
@@ -168,46 +187,35 @@ class BasicServerClient:
             self._udp.sendto(encode_frame(message_id, 2, command, items), (self.host, self.udp_port))
         return {"state": "sent", "transport": "udp", "type": 2, "command": command, "message_id": message_id}
 
-    def _ticks(self, interval):
-        deadline = time.monotonic() + 1.0
-        while not self._stop.wait(max(0, deadline - time.monotonic())):
-            yield
-            # Skip missed ticks after a slow request instead of sending a burst.
-            deadline += max(1, int((time.monotonic() - deadline) // interval) + 1) * interval
-
-    def _fault_failed(self, exc):
-        with self._state_lock:
-            self._fault_query_error = str(exc) or type(exc).__name__
-
-    def _poll_faults(self):
-        # A request-only client owns its socket, decoder and lock. Do not start a second heartbeat.
-        reader = BasicServerClient({"basic_server": {"host": self.host, "tcp_port": self.tcp_port,
-                                                     "timeout": min(self.timeout, self.FAULT_TIMEOUT_SEC)}})
-        try:
-            for _ in self._ticks(self.FAULT_POLL_INTERVAL_SEC):
+    def _heartbeat(self):
+        next_beat = next_fault = time.monotonic() + 1.0
+        while not self._stop.wait(max(0, next_beat - time.monotonic())):
+            try:
+                self.request(100, 100)
+                self.last_error = None
+            except (OSError, ValueError) as exc:
+                self.last_error = str(exc) or type(exc).__name__
+            # Skip missed beats and only poll when there is room before the next one.
+            now = time.monotonic()
+            tick = next_beat + int(now - next_beat)
+            next_beat = tick + 1.0
+            if self.last_error or tick < next_fault or now + self.FAULT_TIMEOUT_SEC > next_beat:
+                continue
+            if not self._stop.is_set() and self._tcp_lock.acquire(blocking=False):
                 try:
-                    self._remember(reader.request(1002, 3))
-                except (OSError, ValueError) as exc:
-                    self._fault_failed(exc)
-        finally:
-            reader.close()
+                    next_fault = tick + self.FAULT_POLL_INTERVAL_SEC
+                    self.request(1002, 3)
+                except (OSError, ValueError):
+                    pass  # The session already recorded the fault query failure.
+                finally:
+                    self._tcp_lock.release()
 
     def start(self) -> None:
         if not self.enabled or self._thread:
             return
 
-        def heartbeat():
-            for _ in self._ticks(1.0):
-                try:
-                    self.request(100, 100)
-                    self.last_error = None
-                except Exception as exc:
-                    self.last_error = str(exc) or type(exc).__name__
-
-        self._thread = threading.Thread(target=heartbeat, daemon=True, name="m20-basic-server")
-        self._fault_thread = threading.Thread(target=self._poll_faults, daemon=True, name="m20-faults")
+        self._thread = threading.Thread(target=self._heartbeat, daemon=True, name="m20-basic-server")
         self._thread.start()
-        self._fault_thread.start()
 
     def snapshot(self) -> dict:
         with self._state_lock:
@@ -236,5 +244,3 @@ class BasicServerClient:
     def close(self) -> None:
         self._stop.set()
         self._close_sockets()
-        if self._fault_thread:
-            self._fault_thread.join(timeout=self.FAULT_TIMEOUT_SEC + 0.1)

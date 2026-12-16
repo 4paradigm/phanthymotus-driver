@@ -58,8 +58,8 @@ Compose 读取宿主机的 `/opt/phanthy-motus/.env`（安装脚本创建，与�
 - 本体 ROS Domain 0 只启用 GOS 本机雷达使用的回环地址和经校验的机器人网卡地址（`10.21.31.0/24` 或 `10.21.33.0/24`）。父进程在创建 DDS 参与者前加载机器人配置，`ros.core_domain_id` 为 `null`。独立发布进程使用只读挂载的 `dds-local.xml` 接入 Core Domain 42。缺少该文件或机器人路由时启动失败。
 - 现场 M20 Pro 可通过持久环境变量 `M20_MODEL_VARIANT=pro` 或上文的宿主机配置选择型号。切换镜像后核对生效的型号，不要直接修改运行容器。
 - 各 Card 在组装阶段通过共享 `nodes.core.create_publisher` 注册 Topic，Bridge 启动前完成注册。连续数据采用有界最新值队列，运动事件保留已入队顺序，队满拒绝新事件并记录丢弃；不是可靠持久化事件总线。后续音频输入/控制订阅需独立验证其队列和生命周期，不能直接假定与输出等价。
-- `joints` 端口 0 继续输出原始关节 JSON（`/<ns>/lynx_m20/joints`，`data/json`）。在监控页选择端口 1 的 `/<ns>/lynx_m20/state/joints`（`sensor/skeleton`）查看骨架。实机按关节编号或名称映射。只有官方仿真提供的 16 个名称全为四个空格时才按数组顺序映射。
-- `errors` 每 2 秒通过独立 TCP 连接查询故障（超时上限 250 ms），画布每秒读取缓存。最近查询失败时显示 `unavailable` 和原因，已有数据超过 3 秒显示 `stale`。此时 `age_s` 表示上次收到故障响应距今的秒数，尚无响应时为 `null`。只有收到有效的空列表才表示未报告故障。
+- `joints` 端口 0 保留原始 JSON（`/<ns>/lynx_m20/joints`），端口 1 显示骨架（`/<ns>/lynx_m20/state/joints`）。优先按关节编号、模型名称或短名称匹配，缺失时尝试 `data_id`。仅当 16 个名称全为 SDK 的四空格占位符时按数组顺序映射。无法确定的角度显示为 `null`，其余关节和原始数据继续更新。
+- `errors` 复用心跳的 TCP 连接，正常每 2 秒查询一次故障，查询最多占用连接 250 ms。连接繁忙或距下一次心跳不足 250 ms 时推迟轮询。画布每秒读取缓存，查询失败显示 `unavailable` 和原因，上次响应超过 3 秒显示 `stale`。`age_s` 表示上次故障响应距今的秒数，尚无响应时为 `null`。只有收到有效的空列表才表示未报告故障。
 - 保留原厂协议与控制路径。选配气体/云台授权及 Secret 由对应适配层声明，不纳入通用 Runtime。
 - Card 生命周期与业务动作分离：`info` 返回 `ready`，`start` 对传感器返回 `running`、对执行器返回 `ready`，`stop` 返回 `idle`；不得把通用启停映射为充电、导航或休眠命令。实际充电使用 `start_charging`/`stop_charging`（原 `start`/`stop` 名称保留给生命周期），实际运动停止使用 `stopmotion`，运动 Card 的生命周期停止仍执行安全停止。共享状态/运动事件发布器由 bundle 管理，Canvas 停止不会关闭其他 Card 的共享资源；该响应不证明硬件已停止发布。独立采样、录音或控制资源必须按各自 Card 契约验证停止及释放。
 - 新增或迁移 Card 必须通过生命周期/业务命令分离、共享资源所有权、显式业务动作与错误参数回归测试。注册和生命周期通过不代表真实硬件功能验收通过。
@@ -71,7 +71,7 @@ Compose 读取宿主机的 `/opt/phanthy-motus/.env`（安装脚本创建，与�
 
 已在静止的 M20 Pro 实机上只读订阅 `/JOINTS_DATA` 和 `/IMU`，并确认现有驱动会持续转发原始关节数据。采集到的关节数据已在开发机回放，验证每帧能转换为完整的 16 关节骨架数据。另用官方 [SDK 编码公式](https://github.com/DeepRoboticsLab/sdk_deploy/blob/aebe93a7db39ecfec01af40ba269b8456b733d94/src/M20_sdk_deploy/interface/robot/simulation/mujoco_simulation_ros2.py) 和 [URDF](https://github.com/DeepRoboticsLab/deep_robotics_model/blob/d87167d022441480821c5b952781b51ff7521b4c/M20/urdf/M20.urdf) 离线核对了关节顺序、轴方向和零点偏移。
 
-当前版本仍需现场验证 Fast DDS 发现、原有画布连线接收 JSON、骨架与实机的动态同步，以及 `basic_server` 同时维持心跳和独立故障查询连接时的表现。运动状态转换、速度方向、选配件、充电及 Pro 导航也有待实机验收。联调前请确认系统版本为 V1.1.8、外接主机接入 `10.21.31.x` 或 `10.21.33.x` 网段，并确保没有与 `planner` 或 `charge_manager` 并发发布 `/NAV_CMD`。
+当前版本仍需现场验证 Fast DDS 发现、原有画布连线接收 JSON、骨架与实机的动态同步，以及心跳与故障查询共用 `basic_server` 连接时的响应时间。运动状态转换、速度方向、选配件、充电及 Pro 导航也有待实机验收。联调前请确认系统版本为 V1.1.8、外接主机接入 `10.21.31.x` 或 `10.21.33.x` 网段，并确保没有与 `planner` 或 `charge_manager` 并发发布 `/NAV_CMD`。
 
 ## Battery
 

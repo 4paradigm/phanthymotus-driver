@@ -14,7 +14,7 @@ from functools import cached_property
 
 from basic_server import BasicServerClient
 from common.vendor_runtime import action_schema, jsonable, tool
-from m20_model import JOINT_DIRECTIONS, JOINT_NAMES, JOINT_OFFSETS, kinematic_urdf
+from m20_model import JOINT_DIRECTIONS, JOINT_NAMES, JOINT_OFFSETS, kinematic_urdf, ordered_joints
 
 
 GAITS = {"basic": 0x1001, "standard_stairs": 0x1003, "agile_flat": 0x3002, "agile_stairs": 0x3003}
@@ -48,38 +48,21 @@ def _joint_frame(value):
     entries = data.get("joints_data") if isinstance(data, dict) else None
     if not isinstance(entries, list) or not entries:
         raise ValueError("missing joints_data")
-    # Only the complete vendor simulation frame uses four spaces for every name.
-    by_slot = len(entries) == len(JOINT_NAMES) and all(
-        isinstance(raw, dict) and raw.get("name") == [32] * 4 for raw in entries
-    )
-    joints = {}
-    for slot, raw in enumerate(entries):
-        name = raw.get("name") if isinstance(raw, dict) else None
-        if isinstance(name, list) and not by_slot:
-            name = bytes(name).split(b"\0", 1)[0].decode("ascii")
-        if by_slot:
-            index = slot
-        elif name in JOINT_NAMES:
-            index = JOINT_NAMES.index(name)
-        elif isinstance(name, str) and name.isascii() and name.isdecimal() and int(name) < len(JOINT_NAMES):
-            index = int(name)
-        else:
-            raise ValueError("invalid joint name")
-        position = raw.get("position")
-        if index in joints or type(position) not in (int, float) or not math.isfinite(position):
-            raise ValueError("duplicate joint or invalid position")
+    joints = []
+    for index, raw in enumerate(ordered_joints(entries)):
         direction = JOINT_DIRECTIONS[index]
         name = JOINT_NAMES[index]
-        angle = direction * position + JOINT_OFFSETS[index]
-        if not name.endswith("_wheel_joint"):
-            angle = math.remainder(angle, math.tau)
-        joint = {"idx": index, "name": name, "q": angle}
+        joint = {"idx": index, "name": name, "q": None}
+        position = raw.get("position")
+        if type(position) in (int, float) and math.isfinite(position):
+            angle = direction * position + JOINT_OFFSETS[index]
+            joint["q"] = angle if name.endswith("_wheel_joint") else math.remainder(angle, math.tau)
         for field, source in (("dq", "velocity"), ("tau", "torque"), ("temperature", "motion_temp")):
             reading = raw.get(source)
             if type(reading) in (int, float) and math.isfinite(reading):
                 joint[field] = reading if field == "temperature" else direction * reading
-        joints[index] = joint
-    return {"format": "sensor/skeleton", "joint_count": len(joints), "joints": [joints[i] for i in sorted(joints)]}
+        joints.append(joint)
+    return {"format": "sensor/skeleton", "joint_count": len(joints), "joints": joints}
 
 
 def pack_lidar_cloud(msg, *, reject_combined=True):
@@ -156,6 +139,7 @@ class M20Nodes:
         self.values = {}
         self._received_at = {}
         self.streams = {}
+        self.string_type = String
         self.diagnostic_topics = {
             name: [{"topic": f"/{namespace}/lynx_m20/{name}", "format": "data/json"}]
             for name in DIAGNOSTICS
@@ -276,11 +260,10 @@ class M20Nodes:
         def callback(msg):
             received_at = time.monotonic()
             try:
-                value = _state_json_value(jsonable(msg))
+                value = self._record_stream("joints", jsonable(msg), received_at)
                 publisher.publish(string_type(data=json.dumps(value, ensure_ascii=False, allow_nan=False)))
                 frame = _joint_frame(value)
                 self.skeleton_pub.publish(string_type(data=json.dumps(frame, allow_nan=False)))
-                self._record_stream("joints", value, received_at)
             except Exception as exc:
                 _log_drop(drops, "joints", exc)
 
@@ -616,8 +599,6 @@ class M20StatePlugin:
         self.nodes.close()
 
     def _publish_diagnostics(self):
-        from std_msgs.msg import String
-
         for name, publisher in self.nodes.diagnostic_pubs.items():
             try:
                 if name == "capabilities":
@@ -626,7 +607,7 @@ class M20StatePlugin:
                     result = (self._ros_graph() if name == "ros_graph"
                               else self._fault_status(*self.nodes.native.latest_fault_report()))
                     data = json.dumps(result, ensure_ascii=False, allow_nan=False)
-                publisher.publish(String(data=data))
+                publisher.publish(self.nodes.string_type(data=data))
             except Exception as exc:
                 _log_drop(self._diagnostic_drops, name, exc)
 
