@@ -72,7 +72,7 @@ class S10ControlledSpatialPlugin:
         "goal": (["x", "y", "z", "yaw_degrees", "point_type", "gait", "speed", "reverse", "avoid_obstacles", "autonomous", "confirm"], "Navigate to one map-coordinate goal."),
         "route": (["waypoints", "gait", "speed", "reverse", "avoid_obstacles", "autonomous", "confirm"], "Navigate through a sequence of map-coordinate waypoints."),
     }
-    CONFIRM_ACTIONS = {"map_activate", "map_apply", "mapping_start", "mapping_stop", "map_delete",
+    CONFIRM_ACTIONS = {"cancel", "map_activate", "map_apply", "mapping_start", "mapping_stop", "map_delete",
                        "localize", "goal", "route", "untag_place", "navigate_to_tag", "navigate_to_pose"}
     TAG_ACTIONS = {"tag_place", "list_tags", "untag_place", "navigate_to_tag"}
     GOAL_ACTIONS = {"goal", "route", "navigate_to_tag", "navigate_to_pose"}
@@ -141,7 +141,7 @@ class S10ControlledSpatialPlugin:
         result = tool(self.PREFIX, "actuator",
                       "山猫 S10 本体建图、地图管理、定位、打点和导航。请在定位正常后打点或导航。建图建议限于 50m×50m；开始前需确认机器人静止站立并处于常规模式-敏捷-基础步态、雷达无遮挡、IMU/雷达在线、环境静态且路线规划为闭环。激活/切换地图会重启定位；启动/停止建图也会切换 mapping/localization 服务，均需显式 confirm=true。",
                       action_schema(self.ACTIONS, {
-                          "confirm": {"type": "boolean", "description": "Required true for map activation/application and mapping start/stop. For mapping start, confirms the documented robot posture/mode, sensor, environment, area-size, and loop-route preconditions."},
+                          "confirm": {"type": "boolean", "description": "Required true for map activation/application, mapping start/stop and navigation including cancel/stop_nav. For mapping start, confirms the documented robot posture/mode, sensor, environment, area-size, and loop-route preconditions."},
                           "map_name": {"type": "string", "description": "Optional map name; drmap appends a timestamp."},
                           "no_activate": {"type": "boolean", "description": "Create the map without activating it for localization/navigation."},
                           "no_rviz": {"type": "boolean", "description": "Disable RViz when running headless or remotely."},
@@ -175,11 +175,19 @@ class S10ControlledSpatialPlugin:
                 "actions": ["goal", "route", "navigate_to_tag", "navigate_to_pose"],
                 "timeout": self._navigation_timeout,
             }
-            result["inputSchema"]["x-hooks"] = {"on_interrupt_motion": {"action": "cancel"}}
+            result["inputSchema"]["x-hooks"] = {
+                "on_interrupt_motion": {"action": "cancel", "params": {"confirm": True}},
+            }
         return result
 
     def start(self):
+        # Bundle startup must not wait for NOS SSH. The card's MCP start reads the inventory.
         pass
+
+    def response_sent(self, action_id):
+        # Only the spatial card is registered in DriverBundle, not its navigation backend.
+        if self.navigation is not None:
+            self.navigation.response_sent(action_id)
 
     def stop(self):
         with self._dispatch_lock:
@@ -319,6 +327,8 @@ class S10ControlledSpatialPlugin:
                    "list_maps": "map_list", "load_map": "map_apply", "delete_map": "map_delete",
                    "stop_nav": "cancel"}
         action = aliases.get(action, action)
+        if action in self.CONFIRM_ACTIONS and args.get("confirm") is not True:
+            return {"ok": False, "code": "INVALID_ARGUMENT", "error": f"{action} requires confirm=true"}
         if action == "start":
             epoch = self._cancel_epoch
             active = self._active_map(self._map_inventory())
@@ -349,8 +359,6 @@ class S10ControlledSpatialPlugin:
             return self._run_drmap(["map", "disk"])
         if action == "mapping_status":
             return self._mapping_status()
-        if action in self.CONFIRM_ACTIONS and args.get("confirm") is not True:
-            return {"ok": False, "code": "INVALID_ARGUMENT", "error": f"{action} requires confirm=true"}
         if action not in self.CONFIRM_ACTIONS | self.TAG_ACTIONS:
             return None
         if not self._spatial_lock.acquire(blocking=False):

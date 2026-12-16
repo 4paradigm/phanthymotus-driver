@@ -1389,6 +1389,19 @@ class S10MotionPlugin:
         return None
 
 
+class _NavigationActionId(str):
+    """MCP returns this exact object after writing the acceptance reply."""
+
+    response_mark = "s10_navigation_accepted"
+
+    def __new__(cls, owner):
+        value = super().__new__(cls, f"s10_navigation_{uuid4().hex}")
+        value.owner = owner
+        value.sent = False
+        value.terminal = None
+        return value
+
+
 class S10NavigationPlugin:
     CONFIRM_ACTIONS = {"goal", "route", "localize"}
     ACTIONS = {
@@ -1437,12 +1450,30 @@ class S10NavigationPlugin:
     def _acp_callback(self, action_id, status, result):
         _notify_acp_async(action_id, status, result, "controlled_spatial")
 
+    def response_sent(self, action_id):
+        if not isinstance(action_id, _NavigationActionId) or action_id.owner is not self:
+            return
+        with self._goal_lock:
+            action_id.sent = True
+            terminal, action_id.terminal = action_id.terminal, None
+        if terminal is not None:
+            self._acp_callback(str(action_id), *terminal)
+
+    def _notify_after_reply(self, action_id, status, result):
+        # Only the winner of the goal/cancel race calls this. Store the terminal
+        # on the receipt so a later goal cannot release it or overwrite it.
+        with self._goal_lock:
+            if not action_id.sent:
+                action_id.terminal = (status, result)
+                return
+        self._acp_callback(str(action_id), status, result)
+
     def _finish_goal(self, action_id, status, result):
         with self._goal_lock:
             if self._active_goal != action_id:
                 return False
             self._active_goal = None
-        self._acp_callback(action_id, status, result)
+        self._notify_after_reply(action_id, status, result)
         return True
 
     @staticmethod
@@ -1553,7 +1584,7 @@ class S10NavigationPlugin:
                     result["cause"] = failure
                 response = result
             self._active_goal = None
-        self._acp_callback(action_id, result["state"], result)
+        self._notify_after_reply(action_id, result["state"], result)
         return response
 
     def start(self): pass
@@ -1631,14 +1662,14 @@ class S10NavigationPlugin:
                     "Manner": int(bool(args.get("reverse", False))), "ObsMode": 0 if args.get("avoid_obstacles", True) else 1,
                     "NavMode": int(bool(args.get("autonomous", False))), "Terrain": 0, "Posture": 0, "Waypoints": {}})
             timeout = float(self.native.config.get("navigation_task_timeout", 180))
-            action_id = f"s10_navigation_{uuid4().hex}"
+            action_id = _NavigationActionId(self)
             if self._servo is not None:
                 error = self._servo.pause_for_explicit_command(action)
                 if error:
                     return error
             with self._goal_lock:
                 if self._active_goal is not None:
-                    return {"ok": False, "code": "ACTION_IN_PROGRESS", "action_id": self._active_goal,
+                    return {"ok": False, "code": "ACTION_IN_PROGRESS", "active_action_id": str(self._active_goal),
                             "error": "navigation goal already active; cancel it before sending another goal"}
                 self._active_goal = action_id
             worker = threading.Thread(target=self._run_goal, args=(action_id, items, timeout),

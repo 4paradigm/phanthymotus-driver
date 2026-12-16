@@ -1247,6 +1247,7 @@ def test_navigation_actions_use_s10_pro_native_commands(monkeypatch):
     result = plugin.dispatch("goal", {"x": 1.2, "y": -0.4, "yaw_degrees": math.degrees(0.5), "confirm": True})
     assert result["state"] == "accepted"
     assert result["action_id"].startswith("s10_navigation_")
+    plugin.response_sent(result["action_id"])
     deadline = time.monotonic() + 1
     while time.monotonic() < deadline and not terminals:
         time.sleep(0.01)
@@ -1354,7 +1355,12 @@ def test_navigation_cancel_reports_one_terminal_callback(monkeypatch):
     assert started.wait(1)
     conflict = plugin.dispatch("goal", {"x": 3, "y": 4, "yaw_degrees": 0, "confirm": True})
     assert conflict["code"] == "ACTION_IN_PROGRESS"
+    from common.vendor_runtime import marked_strings
+    assert not marked_strings(conflict)
     assert plugin.dispatch("cancel", {}) == {"state": "cancel_sent"}
+    assert terminals == []
+    plugin.response_sent(accepted["action_id"])
+    plugin.response_sent(accepted["action_id"])
     release.set()
     deadline = time.monotonic() + 1
     while time.monotonic() < deadline and not terminals:
@@ -1378,6 +1384,7 @@ def test_navigation_request_timeout_reports_acp_error(monkeypatch):
     terminals = []
     plugin._acp_callback = lambda action_id, status, result: terminals.append((action_id, status, result))
     accepted = plugin.dispatch("goal", {"x": 1, "y": 2, "yaw_degrees": 0, "confirm": True})
+    plugin.response_sent(accepted["action_id"])
     deadline = time.monotonic() + 1
     while time.monotonic() < deadline and not terminals:
         time.sleep(0.01)
@@ -1398,12 +1405,13 @@ def test_navigation_stale_worker_cannot_cancel_new_goal(monkeypatch):
 def test_navigation_failed_cancel_is_not_success(monkeypatch):
     device = _load_device(monkeypatch)
     nav = device.S10NavigationPlugin(FakeNative({}))
-    nav._active_goal = "pending"
+    nav._active_goal = pending = device._NavigationActionId(nav)
+    nav.response_sent(pending)
     nav.native.request = lambda *args: {"PatrolDevice": {"Items": {"ErrorCode": 0xA402}}}
     events = []
     nav._acp_callback = lambda *args: events.append(args)
     assert nav.stop()["reason"] == "navigation_cancel_failed"
-    assert len(events) == 1 and events[0][:2] == ("pending", "error")
+    assert len(events) == 1 and events[0][:2] == (pending, "error")
 
 
 def test_navigation_cancel_timeout_releases_action_and_reports_error(monkeypatch):
@@ -1426,6 +1434,7 @@ def test_navigation_cancel_timeout_releases_action_and_reports_error(monkeypatch
     plugin._acp_callback = lambda *event: terminals.append(event)
     accepted = plugin.dispatch("goal", {"x": 1, "y": 2, "yaw_degrees": 0, "confirm": True})
     assert started.wait(1)
+    plugin.response_sent(accepted["action_id"])
     result = plugin.dispatch("cancel", {})
     assert result["state"] == "error"
     assert terminals == [(accepted["action_id"], "error", {
@@ -1930,6 +1939,72 @@ def test_controlled_spatial_stale_map_not_reported_as_success(spatial_card, monk
     assert card.dispatch("delete_map", {"map_name": "office", "confirm": True})["code"] == "MAP_UNAVAILABLE"
 
 
+@pytest.mark.parametrize("action", ["cancel", "stop_nav"])
+def test_controlled_spatial_cancel_requires_literal_confirmation(spatial_card, action):
+    card = spatial_card()
+    calls = []
+    card.navigation.dispatch = lambda name, args: calls.append(name) or {"state": "cancel_sent"}
+    epoch = card._cancel_epoch
+    for args in ({}, {"confirm": False}, {"confirm": 1}, {"confirm": "true"}, {"confirm": None}):
+        assert card.dispatch(action, args)["code"] == "INVALID_ARGUMENT"
+    assert calls == [] and card._cancel_epoch == epoch
+    with card._spatial_lock:
+        assert card.dispatch(action, {"confirm": True}) == {"state": "cancel_sent"}
+    assert calls == ["cancel"] and card._cancel_epoch == epoch + 1
+
+
+def test_controlled_spatial_interrupt_hook_can_cancel(spatial_card):
+    card = spatial_card()
+    hook = card.get_tool()["inputSchema"]["x-hooks"]["on_interrupt_motion"]
+    card.navigation.dispatch = lambda action, args: {"action": action}
+    assert card.dispatch(hook["action"], hook.get("params", {})) == {"action": "cancel"}
+
+
+@pytest.mark.parametrize("code, expected", [(0x2300, "completed"), (0xA313, "error"), (0x2302, "cancelled")])
+def test_controlled_spatial_fast_completion_waits_for_mcp_reply(monkeypatch, spatial_card, code, expected):
+    import io
+    from common.vendor_runtime import DriverBundle, make_handler
+
+    device = _load_device(monkeypatch)
+    card = spatial_card()
+    native = FakeNative({})
+    nav = card.navigation = device.S10NavigationPlugin(native)
+    bundle = DriverBundle([card])
+    events = []
+
+    def request(message_type, command, *args, **kwargs):
+        if command == 0x00200001:
+            return {"PatrolDevice": {"Items": {"Location": 0, "Relocation": 1,
+                                                "PosX": 1, "PosY": 2, "Yaw": 0}}}
+        assert command == 0x00100002
+        return {"PatrolDevice": {"Items": {"ErrorCode": code}}}
+
+    native.request = request
+    nav._acp_callback = lambda aid, status, result: events.append((status, str(aid)))
+    # Force the terminal result before dispatch returns, without a timing-dependent sleep.
+    monkeypatch.setattr(threading.Thread, "start", lambda thread: thread.run())
+    handler_cls = make_handler(lambda: bundle, "s10", "s10")
+    handler = handler_cls.__new__(handler_cls)
+    rpc = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+           "params": {"name": "controlled_spatial", "arguments": {
+               "action": "navigate_to_pose", "x": 1, "y": 2, "yaw": 0, "confirm": True}}}
+    body = json.dumps(rpc).encode()
+    handler.path = "/mcp"
+    handler.rfile = io.BytesIO(body)
+    handler.headers = {"Content-Length": str(len(body))}
+
+    def sent(status, payload):
+        assert status == 200
+        reply = json.loads(payload["result"]["content"][0]["text"])
+        assert reply["state"] == "accepted"
+        events.append(("sent", reply["action_id"]))
+
+    handler.send_json = sent
+    handler.do_POST()
+    assert [event[0] for event in events] == ["sent", expected]
+    assert events[0][1] == events[1][1]
+
+
 def test_controlled_spatial_stop_during_map_lookup(spatial_card, monkeypatch):
     card = spatial_card()
     inventory = card._map_inventory()
@@ -1948,13 +2023,14 @@ def test_controlled_spatial_stop_cancels_owned_goal_once(monkeypatch, spatial_ca
     device = _load_device(monkeypatch)
     card = spatial_card()
     nav = card.navigation = device.S10NavigationPlugin(FakeNative({}))
-    nav._active_goal = "pending"
+    nav._active_goal = pending = device._NavigationActionId(nav)
+    nav.response_sent(pending)
     events = []
     monkeypatch.setattr(device, "_notify_acp_async", lambda *args: events.append(args))
     assert card.dispatch("stop", {}) == {"state": "idle"}
     card.stop()
     assert not nav.is_moving()
-    assert len(events) == 1 and events[0][:2] == ("pending", "cancelled")
+    assert len(events) == 1 and events[0][:2] == (pending, "cancelled")
     assert events[0][-1] == "controlled_spatial"
 
 
