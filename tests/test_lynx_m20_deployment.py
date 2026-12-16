@@ -169,6 +169,10 @@ class RuntimeIntegrationTests(unittest.TestCase):
                             for card in bundle.get_all_tools():
                                 name = card["name"]
                                 with self.subTest(card=name):
+                                    if name in (*device.STATUS_SENSORS, "motion_events"):
+                                        expected_out = [dict(topic=f"/lynx_m20/lynx_m20/monitor/{name}", format="data/json")]
+                                        self.assertEqual(expected_out, card["topic_out"])
+                                        self.assertEqual(expected_out, bundle.dispatch(name, {"action": "info"})["topic_out"])
                                     self.assertEqual("ready", bundle.dispatch(name, {"action": "info"})["state"])
                                     start = "running" if card.get("topic_out") else "ready"
                                     self.assertEqual(start, bundle.dispatch(name, {"action": "start"})["state"])

@@ -48,17 +48,18 @@ Agent Core 收到注册后会立即探测 MCP，所以共享运行时先绑定 H
 
 ## 状态和运动事件的 JSON 契约
 
-以下话题以 `/<ns>/lynx_m20/` 为前缀。`key` 取 `hard_estop`、`charge_status` 或 `gps`。旧连线保留第一个输出，Agent Core 画布可选第二个 `data/json` 输出查看来源、样本年龄和原生回退数据。
+以下话题以 `/<ns>/lynx_m20/` 为前缀。`key` 取 `hard_estop`、`charge_status` 或 `gps`。四张卡各向画布声明一个 `monitor/<卡名>` 输出，监控页和“查看数据流”订阅同一份 JSON。直接订阅原始样本或逐条事件的程序仍可使用原话题。升级后请核对原有画布连线的输入格式。
 
 | 话题 | 发送条件 | JSON 对象示例 |
 | --- | --- | --- |
 | `<key>` | 每次 DDS 回调，保留原始结构 | `{"value":0}`、`{"state":2,"error_code":35}`、`{"data":{"fixquality":0}}` |
 | `monitor/<key>` | 1 Hz，急停值、充电状态或故障码变化立即发送，变化按深度 10 的 FIFO 排队 | `{"data_status":"received","source":"/HES_STATUS","publisher_count":1,"sample_age_sec":0.2,"sample":{"value":0}}` |
 | `motion_events` | 仅运动事件，首次状态和步态样本建立基线 | `{"event":"gait_changed","seq":1,"timestamp":1760000000.5,"previous":2,"current":0,"confirmed":true}` |
+| `monitor/motion_events` | 1 Hz，当前运动反馈和本次驱动启动以来的最近事件 | `{"data_status":"received","source":"/MOTION_INFO","publisher_count":1,"sample_age_sec":0.02,"sample":{"data":{"vel_x":0.0,"motion_state":{"state":0}}},"last_event":null}` |
 
 监控帧始终包含上例五个字段。`publisher_count` 只计 DDS 发布端。无发布端为 `no_publisher`，等待首帧或重连后的新帧为 `waiting_for_sample`，两者的来源、年龄和样本均为 `null`。仅定时器记录断线。超过 5 秒时急停保留值标为 `last_known`，其他数据标为 `stale` 并在监控帧中清空样本。仅 `received` 表示近期收到数据。
 缺少近期 DDS 样本时可回退到 5 秒内的 `basic_server:1002:6`（急停和充电独立计时，充电故障码为 `null`）或 `basic_server:1002:5`（GPS）。GPS 帧另含 `fix_status`，取 `reported`、`no_fix` 或 `unknown`。后两种的监控经纬度为 `null`。主动查询的 `sample` 保留可用的历史值和原始零值，非有限数字统一转为 `null`。
-事件按 `event` 分类，`seq` 在一次驱动运行中从 1 递增，`timestamp` 为 Unix 秒。事件流无心跳和 `type` 别名。连续运动数据订阅 `motion_info`，查询 `motion_events` 时厂商数据位于 `feedback.sample.data`。
+事件按 `event` 分类，`seq` 在一次驱动运行中从 1 递增，`timestamp` 为 Unix 秒。监控帧的 `last_event` 在首个事件前为 `null`，之后保留最近事件的名称、序号、时间及可用的原因或动作。事件时间与反馈采样时间独立，连续运动数据订阅 `motion_info`。查询 `motion_events` 时反馈位于 `feedback.sample.data`，最近事件位于 `feedback.last_event`。
 
 ## 型号边界
 
@@ -79,7 +80,7 @@ Compose 读取宿主机的 `/opt/phanthy-motus/.env`（安装脚本创建，与�
 
 ## 验证状态
 
-Pro 旧版 `2ac106e8` 只读验证了 `/HES_STATUS` 的 `RELIABLE + TRANSIENT_LOCAL` 和晚加入订阅。7 秒内收到 1 条保留样本，画布另观测到样本年龄达 451 秒，无法据此认定仅在变化时发布。旧版四卡画布均收到数据，GPS 未定位。Standard 仅验证订阅配置，本版双输出和断线恢复尚待实机验收。
+Pro 旧版 `2ac106e8` 已验证 `/HES_STATUS` 的 `RELIABLE + TRANSIENT_LOCAL` 和晚加入订阅，尚未确认急停发布周期。`d9d02eb0` 只读采样 14 秒，三条状态监控流各收到 15 帧（含连接时首帧），充电和 GPS 均无 DDS 发布端，原生 GPS 未定位。事件话题回放了一条早于容器启动的记录。Standard 仅验证订阅配置，本版单面板仍待实机验收。
 
 在 M20 Pro 上使用提交 `78cb6635` 的驱动，通过 Agent Core 监控 WebSocket 只读采样 10 秒，前后雷达各收到 101 帧，每帧 10,000 个有效点，状态收到 11 帧。统计可能包含连接时的缓存帧。该结果仅覆盖当时的传感器数据流，后续退出和故障恢复修改需单独验证。
 

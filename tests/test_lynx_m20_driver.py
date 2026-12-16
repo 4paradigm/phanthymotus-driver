@@ -55,6 +55,7 @@ class FakeNodes:
         self.native = FakeNative()
         self.last_velocity = None
         self.motion_event_topic = "/host/lynx_m20/motion_events"
+        self.motion_monitor_topic = "/host/lynx_m20/monitor/motion_events"
         self.events = []
     def publish_motion_event(self, event, **data):
         payload = {"event": event, **data}
@@ -99,16 +100,13 @@ class M20MonitorTests(unittest.TestCase):
             self.assertFalse(self.nodes.lock.locked())
             return 0
 
-        card = m20.M20StatePlugin(self.nodes)
         self.receive["/HES_STATUS"]({"value": 0})
         self.assertEqual({"value": 0}, self.queues["hard_estop"].get_nowait())
         self.writers.side_effect = no_writers
         before = self.nodes.snapshot()
         for action in ("info", "read"):
-            result = card.dispatch(action, {"_tool_name": "hard_estop"})
+            result = m20.M20StatePlugin(self.nodes).dispatch(action, {"_tool_name": "hard_estop"})
             self.assertEqual("no_publisher", result["data_status"])
-            self.assertEqual(["/test/lynx_m20/hard_estop", "/test/lynx_m20/monitor/hard_estop"],
-                             [port["topic"] for port in result["topic_out"]])
         self.assertEqual(before, self.nodes.snapshot())
         self.receive["/HES_STATUS"]({"value": 0})
         self.assertEqual(1, self.queues["monitor/hard_estop"].qsize())
@@ -172,6 +170,8 @@ class M20MonitorTests(unittest.TestCase):
         motion = self.receive["/MOTION_INFO"]
         motion({"data": {"motion_state": {"state": 1}, "gait_state": {"gait": 2}, "source": "vendor", "vel_x": float("nan")}})
         self.nodes._publish_monitor_frames()
+        monitor = self.queues["monitor/motion_events"]
+        self.assertIsNone(monitor.get_nowait()["last_event"])
         feedback = m20.M20MotionEventsPlugin(self.nodes).dispatch("read", {})["feedback"]
         self.assertEqual("/MOTION_INFO", feedback["source"])
         self.assertEqual("vendor", feedback["sample"]["data"]["source"])
@@ -179,6 +179,7 @@ class M20MonitorTests(unittest.TestCase):
         motion({"data": {"motion_state": {"state": 0}, "gait_state": {"gait": 0}}})
         self.clock.return_value += 2
         self.nodes._publish_monitor_frames()
+        self.assertEqual(2, monitor.get_nowait()["last_event"]["seq"])
         for seq, name in enumerate(("motion_state_changed", "gait_changed"), 1):
             event = events.get_nowait()
             self.assertEqual((seq, name, 0), (event["seq"], event["event"], event["current"]))
@@ -272,7 +273,7 @@ class LynxM20ContractTests(unittest.TestCase):
         tool_def = m20.M20MotionEventsPlugin(FakeNodes()).get_tool()
         self.assertEqual(("motion_events", "sensor", False), (tool_def["name"], tool_def["type"], tool_def["multiInstance"]))
         self.assertEqual(
-            [{"topic": "/host/lynx_m20/motion_events", "format": "data/json"}],
+            [{"topic": "/host/lynx_m20/monitor/motion_events", "format": "data/json"}],
             tool_def["topic_out"],
         )
 

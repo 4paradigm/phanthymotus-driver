@@ -20,11 +20,7 @@ MOTION_STATES = {"idle": 0, "stand": 1, "soft_estop": 2, "damping": 3, "lie": 4,
 STREAM_STALE_AFTER_S = 3.0
 MAX_LIDAR_POINTS = 10000
 LIDAR_CARDS = ("lidar", "lidar_rear")
-STATUS_SENSORS = {
-    "hard_estop": "山猫 M20 硬件急停状态流",
-    "charge_status": "山猫 M20 自动充电状态及故障码（需配备充电组件）",
-    "gps": "山猫 M20 GNSS 状态流（经纬度、定位质量、卫星数，需配备 GNSS 模块）",
-}
+STATUS_SENSORS = ("hard_estop", "charge_status", "gps")
 STATUS_MAX_AGE_SEC = 5.0
 CHANGE_FIELDS = {"hard_estop": ("value",), "charge_status": ("state", "error_code")}
 
@@ -111,7 +107,6 @@ class M20Nodes:
         self.values = {}
         self._received_at = {}
         self._disconnected = set()
-        self._status_publishers = {}
         self.streams = {}
         self.frame_id = 0
         self.native_velocity_command = 25
@@ -120,6 +115,9 @@ class M20Nodes:
         self._motion_shutdown = False
         self.motion_event_topic = f"/{namespace}/lynx_m20/motion_events"
         self.motion_event_pub = self.core.create_publisher(String, self.motion_event_topic, 50)
+        self.motion_monitor_topic = f"/{namespace}/lynx_m20/monitor/motion_events"
+        self._monitor_publishers = {"motion_info": self.core.create_publisher(String, self.motion_monitor_topic, 1, latest_only=True)}
+        self._last_motion_event = None
         self._motion_event_seq = 0
         self._active_motion = None
         self._last_motion_state = None
@@ -161,8 +159,8 @@ class M20Nodes:
             qos = depth
             if key in STATUS_SENSORS:
                 monitor = f"/{namespace}/lynx_m20/monitor/{key}"
-                self.streams[key]["monitor_topic"] = monitor
-                self._status_publishers[key] = self.core.create_publisher(String, monitor, depth, latest_only=key not in CHANGE_FIELDS)
+                self.streams[key].update(topic=monitor, raw_topic=core_topic)
+                self._monitor_publishers[key] = self.core.create_publisher(String, monitor, depth, latest_only=key not in CHANGE_FIELDS)
                 retained = key == "hard_estop"
                 qos = QoSProfile(depth=depth,
                                  reliability=ReliabilityPolicy.RELIABLE if retained else ReliabilityPolicy.BEST_EFFORT,
@@ -195,7 +193,7 @@ class M20Nodes:
             if received_at is not None:
                 self._received_at[key] = received_at
         if any(value.get(k) != previous.get(k) for k in CHANGE_FIELDS.get(key, ())):
-            self._publish_status_frame(key)
+            self._publish_monitor_frame(key)
         return value
 
     def _lidar_callback(self, key, publisher, array_type, *, reject_combined=True):
@@ -267,8 +265,7 @@ class M20Nodes:
 
     def _dds_sample(self, key, now, count):
         topic = self.streams[key]["robot_topic"]
-        if count is None:
-            count = self.robot.count_publishers(topic)
+        count = self.robot.count_publishers(topic) if count is None else count
         with self.lock:
             received = self._received_at.get(key)
             if not count or received is None or key in self._disconnected:
@@ -291,34 +288,35 @@ class M20Nodes:
             result["fix_status"] = "unknown"
             if type(quality) is int and quality >= 0:
                 result["fix_status"] = "reported" if quality else "no_fix"
+        if key == "motion_info":
+            result["last_event"] = _state_json_value(self._last_motion_event)
         return result
 
-    def _publish_status_frame(self, key, count=None):
+    def _publish_monitor_frame(self, key, count=None):
         from std_msgs.msg import String
         frame = self.stream_observation(key, count)
         if frame["data_status"] == "stale":
             frame["sample"] = None
         elif key == "gps" and frame["sample"] and frame["fix_status"] != "reported":
-            sample = frame["sample"]
-            frame["sample"] = dict(sample, data=dict(sample.get("data", {}), latitude=None, longitude=None))
-        self._status_publishers[key].publish(String(data=json.dumps(frame, allow_nan=False)))
+            frame["sample"].setdefault("data", {}).update(latitude=None, longitude=None)
+        self._monitor_publishers[key].publish(String(data=json.dumps(frame, allow_nan=False)))
 
     def _publish_monitor_frames(self):
         if self._closed:
             return
-        for key in (*self._status_publishers, "motion_info"):
+        for key in self._monitor_publishers:
             count = self.robot.count_publishers(self.streams[key]["robot_topic"])
             if not count:
                 with self.lock:
                     self._disconnected.add(key)
-            if key in self._status_publishers:
-                self._publish_status_frame(key, count)
+            self._publish_monitor_frame(key, count)
 
     def publish_motion_event(self, event: str, **data) -> dict:
         from std_msgs.msg import String
         with self._event_lock:
             self._motion_event_seq += 1
             payload = {**_state_json_value(jsonable(data)), "event": event, "seq": self._motion_event_seq, "timestamp": time.time()}
+            self._last_motion_event = {k: payload[k] for k in ("event", "seq", "timestamp", "reason", "action") if k in payload}
             self.motion_event_pub.publish(String(data=json.dumps(payload, ensure_ascii=False, allow_nan=False)))
         return payload
 
@@ -573,16 +571,12 @@ class M20StatePlugin:
         if name == "state":
             return self.nodes.state_output
         item = self.nodes.streams.get(name) or self.nodes.rtsp_streams.get(name)
-        if item and "monitor_topic" in item:
-            return [{"topic": item[key], "format": "data/json"} for key in ("topic", "monitor_topic")]
         if item:
             return [{"topic": item.get("topic") or item["url"], "format": item["format"]}]
 
     def get_tools(self):
         result = [tool("state", "sensor", "山猫 M20 ROS 2 与 basic_server 聚合状态", topic_out=self._topic_out("state"))]
-        for key in self.nodes.streams:
-            description = STATUS_SENSORS.get(key, f"山猫 M20 {key} 数据流")
-            result.append(tool(key, "sensor", description, topic_out=self._topic_out(key)))
+        result.extend(tool(key, "sensor", f"山猫 M20 {key} 数据流", topic_out=self._topic_out(key)) for key in self.nodes.streams)
         result.extend(tool(key, "sensor", f"山猫 M20 {key} RTSP 视频流", topic_out=self._topic_out(key)) for key in self.nodes.rtsp_streams)
         result.extend([
             tool("native_motion_status", "sensor", "查询运控与 16 关节状态（Type=1002 Cmd=4）"),
@@ -716,14 +710,12 @@ class M20MotionPlugin:
 
 class M20MotionEventsPlugin:
     def __init__(self, nodes): self.nodes = nodes
-
     def _topic_out(self):
-        return [{"topic": self.nodes.motion_event_topic, "format": "data/json"}]
-
+        return [{"topic": self.nodes.motion_monitor_topic, "format": "data/json"}]
     def get_tool(self):
         return tool(
             "motion_events", "sensor",
-            "山猫 M20 运动生命周期事件：动作请求/接受、真实状态和步态变化、运动开始/更新/停止、定时结束及命令失败",
+            "山猫 M20 当前运动反馈和本次驱动启动后的最近一次运动事件",
             topic_out=self._topic_out(),
         )
     def start(self): pass
@@ -735,7 +727,7 @@ class M20MotionEventsPlugin:
         topic_out = self._topic_out()
         result = {"state": "ready" if action == "info" else "running", **topic_out[0], "topic_out": topic_out}
         if action not in ("info", "start"):
-            result["feedback"] = self.nodes.stream_observation("motion_info")
+            result.update(raw_topic=self.nodes.motion_event_topic, feedback=self.nodes.stream_observation("motion_info"))
         return result
 
 
