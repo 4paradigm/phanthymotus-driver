@@ -1,4 +1,8 @@
-"""Opt-in A3 PICO teleop card supporting read-only preview (default) and live 14-DOF output."""
+"""A3 PICO dual-arm teleop. The shipped config selects live mode.
+
+An unconfigured card falls back to read-only preview. Registering the card
+does not start a session or issue commands.
+"""
 from __future__ import annotations
 
 import json

@@ -4196,7 +4196,10 @@ class ArmControlPlugin:
         if action == "start":
             return {"state": "ready"}
         if action == "stop":
-            self.stop()
+            try:
+                self.stop()
+            except RuntimeError as exc:
+                return {"state": "error", "error": str(exc)}
             return {"state": "idle"}
         if action == "info":
             return {"state": "ready"}

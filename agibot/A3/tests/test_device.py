@@ -2831,6 +2831,15 @@ class RpcDispatchTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "duration_ms"):
             arm.dispatch("send", {"left": [0.] * 7, "duration_ms": -1})
 
+    def test_arm_stop_reports_unconfirmed_writer_and_allows_retry(self):
+        arm = find_plugin(self.plugins, "arm_control")
+        with patch.object(self.nodes, "_arm_repeat_channel", create=True) as channel:
+            channel.stop.side_effect = [RuntimeError("arm_write_thread_stop_unconfirmed"), None]
+            self.assertEqual(arm.dispatch("stop", {}), {
+                "state": "error", "error": "arm_write_thread_stop_unconfirmed"})
+            self.assertEqual(arm.dispatch("stop", {}), {"state": "idle"})
+            self.assertEqual(channel.stop.call_count, 2)
+
     def test_arm_control_rejects_wrong_count(self):
         arm = find_plugin(self.plugins, "arm_control")
         with self.assertRaises(ValueError):

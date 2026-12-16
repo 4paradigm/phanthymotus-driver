@@ -3,6 +3,8 @@ agibot-a3:
   container_name: embodied-agibot-a3
   network_mode: host
   ipc: host
+  # motion_player handoff uses host PID 1's root via nsenter, then runs SSH
+  # as the ADU's agi user. The MDU must restrict that key to the two app actions.
   pid: host
   privileged: true
   volumes:
