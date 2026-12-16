@@ -159,7 +159,7 @@ class M20Nodes:
             qos = depth
             if key in STATUS_SENSORS:
                 monitor = f"/{namespace}/lynx_m20/monitor/{key}"
-                self.streams[key].update(topic=monitor, raw_topic=core_topic)
+                self.streams[key].update(raw_topic=core_topic, monitor_topic=monitor)
                 self._monitor_publishers[key] = self.core.create_publisher(String, monitor, depth, latest_only=key not in CHANGE_FIELDS)
                 retained = key == "hard_estop"
                 qos = QoSProfile(depth=depth,
@@ -571,6 +571,8 @@ class M20StatePlugin:
         if name == "state":
             return self.nodes.state_output
         item = self.nodes.streams.get(name) or self.nodes.rtsp_streams.get(name)
+        if item and "monitor_topic" in item:
+            return [{"topic": item[field], "format": item["format"]} for field in ("topic", "monitor_topic")]
         if item:
             return [{"topic": item.get("topic") or item["url"], "format": item["format"]}]
 
@@ -591,10 +593,8 @@ class M20StatePlugin:
     def dispatch(self, action, args):
         name = args.get("_tool_name")
         if name in STATUS_SENSORS and action not in ("start", "stop"):
-            result = {"topic_out": self._topic_out(name), **self.nodes.stream_observation(name)}
-            if action == "info":
-                return {"state": "ready", **result}
-            return {"state": "running", **self.nodes.streams[name], **result}
+            return {"state": "ready" if action == "info" else "running", **self.nodes.streams[name],
+                    "topic_out": self._topic_out(name), **self.nodes.stream_observation(name)}
         if action in ("info", "start"):
             if output := self._topic_out(name):
                 return {"state": "running" if action == "start" else "ready", "topic_out": output}
@@ -711,11 +711,11 @@ class M20MotionPlugin:
 class M20MotionEventsPlugin:
     def __init__(self, nodes): self.nodes = nodes
     def _topic_out(self):
-        return [{"topic": self.nodes.motion_monitor_topic, "format": "data/json"}]
+        return [{"topic": topic, "format": "data/json"} for topic in (self.nodes.motion_event_topic, self.nodes.motion_monitor_topic)]
     def get_tool(self):
         return tool(
             "motion_events", "sensor",
-            "山猫 M20 当前运动反馈和本次驱动启动后的最近一次运动事件",
+            "山猫 M20 运动生命周期事件：动作请求/接受、真实状态和步态变化、运动开始/更新/停止、定时结束及命令失败",
             topic_out=self._topic_out(),
         )
     def start(self): pass
@@ -727,7 +727,8 @@ class M20MotionEventsPlugin:
         topic_out = self._topic_out()
         result = {"state": "ready" if action == "info" else "running", **topic_out[0], "topic_out": topic_out}
         if action not in ("info", "start"):
-            result.update(raw_topic=self.nodes.motion_event_topic, feedback=self.nodes.stream_observation("motion_info"))
+            result.update(raw_topic=topic_out[0]["topic"], monitor_topic=topic_out[1]["topic"],
+                          feedback=self.nodes.stream_observation("motion_info"))
         return result
 
 
