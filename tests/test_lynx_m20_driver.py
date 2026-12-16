@@ -174,8 +174,8 @@ class LynxM20ContractTests(unittest.TestCase):
             streams = {
                 "motion_info": {"robot_topic": "/MOTION_INFO", "topic": "/host/lynx_m20/motion_info", "format": "data/json"},
                 "imu": {"robot_topic": "/IMU", "topic": "/host/lynx_m20/imu", "format": "data/json"},
-                "joints": {"robot_topic": "/JOINTS_DATA", "topic": "/host/lynx_m20/state/joints",
-                           "format": "sensor/skeleton", "raw_topic": "/host/lynx_m20/joints"},
+                "joints": {"robot_topic": "/JOINTS_DATA", "topic": "/host/lynx_m20/joints",
+                           "format": "data/json", "skeleton_topic": "/host/lynx_m20/state/joints"},
                 "lidar": {"robot_topic": "/LIDAR/POINTS", "topic": "/host/lynx_m20/lidar", "format": "sensor/pointcloud"},
             }
             rtsp_streams = {
@@ -246,53 +246,17 @@ class LynxM20ContractTests(unittest.TestCase):
             self.assertEqual((i, name), (joint["idx"], joint["name"]))
             self.assertAlmostEqual(angles[i], math.degrees(joint["q"]))
 
-    def test_joints_callback_publishes_each_calibrated_frame_and_raw_feedback(self):
-        nodes = object.__new__(m20.M20Nodes)
-        nodes.lock = threading.Lock()
-        nodes.values = {}
-        nodes._received_at = {}
-        nodes.skeleton_pub = Mock()
-        raw_pub = Mock()
-        callback = nodes._callback("joints", raw_pub, as_json=True, string_type=SimpleNamespace)
-
-        for knee_position in (0.3061, 0.4061):
-            raw = {"data": {"joints_data": [
-                {"name": [50, 0, 0, 0], "position": knee_position, "velocity": 0.5,
-                 "torque": -0.25, "motion_temp": 34.0},
-                {"name": [49, 0, 0, 0], "position": 1.335},
-            ]}}
-            callback(raw)
-            hip, knee = json.loads(nodes.skeleton_pub.publish.call_args.args[0].data)["joints"]
-            self.assertAlmostEqual(hip["q"], 1.335 - math.radians(131))
-            self.assertAlmostEqual(knee["q"], math.radians(160) - knee_position)
-            self.assertEqual((knee["name"], knee["dq"], knee["tau"], knee["temperature"]),
-                             ("fl_knee_joint", -0.5, 0.25, 34.0))
-            self.assertEqual(json.loads(raw_pub.publish.call_args.args[0].data), raw)
-            self.assertEqual(nodes.values["joints"], raw)
-            self.assertIn("joints", nodes._received_at)
-        self.assertEqual(nodes.skeleton_pub.publish.call_count, 2)
-
-    def test_malformed_joints_are_counted_without_refreshing_the_skeleton(self):
-        nodes = object.__new__(m20.M20Nodes)
-        nodes.lock, nodes.values, nodes._received_at = threading.Lock(), {}, {}
-        nodes.skeleton_pub, raw = Mock(), Mock()
-        receive = nodes._callback("joints", raw, as_json=True, string_type=SimpleNamespace)
-        good = {"name": "0", "position": 0.0}
-        with patch("builtins.print") as log:
-            for bad in ({}, {"name": [256]}, {"name": "1", "position": "bad"},
-                        {"name": "1", "position": math.nan}, good):
-                receive({"data": {"joints_data": [good, bad]}})
-            for _ in range(95):
-                receive({})
-            self.assertEqual(2, log.call_count)
-            self.assertIn("count=100", log.call_args.args[0])
-        nodes.skeleton_pub.publish.assert_not_called()
-        self.assertNotIn("joints", nodes._received_at)
-        self.assertNotIn("joints", nodes.values)
-        self.assertEqual(100, raw.publish.call_count)
-        receive({"data": {"joints_data": [good]}})
-        nodes.skeleton_pub.publish.assert_called_once()
-        self.assertIn("joints", nodes._received_at)
+    def test_joints_decode_official_sdk_placeholder_names_by_position(self):
+        raw = [{"name": [32, 32, 32, 32], "position": float(index)} for index in range(16)]
+        frame = m20._joint_frame({"data": {"joints_data": raw}})
+        self.assertEqual(list(range(16)), [joint["idx"] for joint in frame["joints"]])
+        self.assertEqual(-15.0, frame["joints"][-1]["q"])
+        with self.assertRaises(ValueError):
+            m20._joint_frame({"data": {"joints_data": raw[:-1]}})
+        mixed = list(raw)
+        mixed[0] = {"name": [48, 0, 0, 0], "position": 0.0}
+        with self.assertRaises(ValueError):
+            m20._joint_frame({"data": {"joints_data": mixed}})
 
     def test_diagnostic_streams_publish_own_snapshots_without_polling_tcp(self):
         native = protocol.BasicServerClient({})
@@ -307,8 +271,12 @@ class LynxM20ContractTests(unittest.TestCase):
         plugin = m20.M20StatePlugin(nodes)
         native._remember({"PatrolDevice": {"Type": 1002, "Command": 3, "Items": {"ErrorList": []}}})
         with patch.dict(sys.modules, {"std_msgs.msg": SimpleNamespace(String=SimpleNamespace)}), \
+             patch.object(plugin, "dispatch", side_effect=AssertionError("timer must not dispatch")), \
+             patch.object(plugin, "_capabilities", wraps=plugin._capabilities) as capabilities, \
              patch.object(native, "request") as request:
             plugin._publish_diagnostics()
+            plugin._publish_diagnostics()
+            capabilities.assert_called_once()
             request.assert_not_called()
         frames = {name: json.loads(pub.publish.call_args.args[0].data) for name, pub in pubs.items()}
         self.assertEqual("received", frames["errors"]["state"])
@@ -340,42 +308,84 @@ class LynxM20ContractTests(unittest.TestCase):
     def test_background_fault_query_reports_timeout_recovers_and_expires(self):
         native = protocol.BasicServerClient({})
         plugin = m20.M20StatePlugin(SimpleNamespace(native=native))
-        tcp = native._tcp = Mock()
-        requests = []
-        states = []
+        main = native._tcp = Mock()
+        first, second = Mock(), Mock()
+        first.recv.side_effect = [protocol.encode_frame(1, 1002, 3, {"ErrorList": []}), TimeoutError("timeout")]
+        second.recv.return_value = protocol.encode_frame(3, 1002, 3, {"ErrorList": [7]})
+        states, requests = [], []
         now = 0.0
 
-        def wait(_delay):
+        def wait(delay):
             nonlocal now
             states.append(plugin._fault_status(*native.latest_fault_report()))
-            now += 1
+            now += delay
             return now > 5
 
         def respond(frame):
-            message_id, payload = protocol.decode_frame(frame)
-            body = payload["PatrolDevice"]
-            command = (body["Type"], body["Command"])
-            requests.append((now, command))
-            is_fault_query = command == (1002, 3)
-            tcp.recv.side_effect = TimeoutError("fault query timed out") if is_fault_query and now != 3 else None
-            items = {"ErrorList": []} if is_fault_query else {}
-            tcp.recv.return_value = protocol.encode_frame(message_id, *command, items)
+            nonlocal now
+            requests.append(now)
+            now += 0.03 if now == 1 else 0.01
 
-        tcp.sendall.side_effect = respond
+        first.sendall.side_effect = second.sendall.side_effect = respond
         with patch.object(native._stop, "wait", side_effect=wait), \
-             patch.object(protocol.threading, "Thread") as thread, \
+             patch.object(protocol.socket, "create_connection", side_effect=[first, second]) as connect, \
              patch.object(protocol.time, "monotonic", side_effect=lambda: now):
-            native.start()
-            thread.call_args.kwargs["target"]()
-            now += 1
+            native._poll_faults()
+            now = 8.1
             stale = plugin._fault_status(*native.latest_fault_report())
+        self.assertEqual([1, 3, 5], requests)
+        self.assertEqual(["waiting", "received", "unavailable", "received"], [s["state"] for s in states])
+        self.assertEqual({"state": "unavailable", "age_s": 1.98, "error": "timeout"}, states[2])
+        self.assertEqual([7], states[3]["PatrolDevice"]["Items"]["ErrorList"])
+        self.assertEqual({"state": "stale", "age_s": 3.09}, stale)
+        self.assertLess(connect.call_args.kwargs["timeout"], native.timeout)
+        first.close.assert_called_once()
+        second.close.assert_called_once()
+        main.sendall.assert_not_called()
+        main.close.assert_not_called()
 
-        self.assertEqual([1, 3, 5], [tick for tick, command in requests if command == (1002, 3)])
-        self.assertEqual([1, 2, 3, 4, 5], [tick for tick, command in requests if command == (100, 100)])
-        self.assertEqual(["waiting", "unavailable", "unavailable", "received", "received", "received"],
-                         [state["state"] for state in states])
-        self.assertEqual([], states[3]["PatrolDevice"]["Items"]["ErrorList"])
-        self.assertEqual({"state": "stale", "error": "fault query timed out"}, stale)
+    def test_failed_tcp_discards_partial_frames_and_reconnects(self):
+        for failure in (ConnectionResetError("reset"), b"", TimeoutError()):
+            native = protocol.BasicServerClient({})
+            broken = native._tcp = Mock()
+            broken.recv.side_effect = [protocol.encode_frame(1, 1002, 3)[:9], failure]
+            with self.assertRaises(OSError):
+                native.request(1002, 3)
+            broken.close.assert_called_once()
+            self.assertFalse(native.snapshot()["connected"])
+            self.assertFalse(native._decoder.buffer)
+            self.assertTrue(native.latest_fault_report()[2])
+            with patch.object(protocol.socket, "create_connection") as connect:
+                connect.return_value.recv.return_value = protocol.encode_frame(2, 100, 100)
+                native.request(100, 100)
+                self.assertTrue(native.snapshot()["connected"])
+
+    def test_fault_wait_does_not_hold_the_business_socket_or_lock(self):
+        native = protocol.BasicServerClient({})
+        main = native._tcp = Mock()
+        main.recv.side_effect = [protocol.encode_frame(1, 100, 100), protocol.encode_frame(2, 1002, 6)]
+        waiting, release = threading.Event(), threading.Event()
+
+        def stall(size):
+            waiting.set()
+            release.wait(2)
+            raise TimeoutError()
+
+        with patch.object(protocol.socket, "create_connection") as connect, \
+             patch.object(native, "_ticks", return_value=iter([None])):
+            connect.return_value.recv.side_effect = stall
+            worker = threading.Thread(target=native._poll_faults)
+            worker.start()
+            try:
+                self.assertTrue(waiting.wait(1))
+                native.request(100, 100)
+                native.request(1002, 6)
+                self.assertTrue(worker.is_alive())
+            finally:
+                release.set()
+                worker.join(1)
+            self.assertFalse(worker.is_alive())
+            self.assertEqual(2, main.sendall.call_count)
 
     def test_json_state_streams_use_agent_core_compatible_format(self):
         source = (DRIVER / "device.py").read_text()
@@ -590,7 +600,7 @@ class LynxM20ContractTests(unittest.TestCase):
 
     def test_container_preserves_repository_depth_for_entrypoint(self):
         dockerfile = (DRIVER / "Dockerfile").read_text()
-        self.assertRegex(dockerfile, r"(?m)^ENV .*\bRCUTILS_COLORIZED_OUTPUT=0\b")
+        self.assertIn("COPY resource/ /work/deep_robotics/lynx_m20/resource/", dockerfile)
         self.assertIn("/work/deep_robotics/lynx_m20/", dockerfile)
         self.assertIn("python3 /work/deep_robotics/lynx_m20/main.py", dockerfile)
         self.assertNotIn("python3 /work/main.py", dockerfile)
@@ -643,6 +653,59 @@ class LynxM20LidarDeploymentTests(unittest.TestCase):
             receive(cloud)
             status = self.nodes.lidar_status("lidar")
             self.assertEqual(("invalid", 1.0), (status["state"], status["age_s"]))
+
+    def test_joints_callback_publishes_each_calibrated_frame_and_raw_feedback(self):
+        nodes = self.nodes
+        nodes.skeleton_pub = Mock()
+        raw_pub = Mock()
+        callback = nodes._callback("joints", raw_pub, as_json=True, string_type=SimpleNamespace)
+
+        for knee_position in (0.3061, 0.4061):
+            raw = {"data": {"joints_data": [
+                {"name": [50, 0, 0, 0], "position": knee_position, "velocity": 0.5,
+                 "torque": -0.25, "motion_temp": 34.0},
+                {"name": [49, 0, 0, 0], "position": 1.335},
+            ]}}
+            callback(raw)
+            hip, knee = json.loads(nodes.skeleton_pub.publish.call_args.args[0].data)["joints"]
+            self.assertAlmostEqual(hip["q"], 1.335 - math.radians(131))
+            self.assertAlmostEqual(knee["q"], math.radians(160) - knee_position)
+            self.assertEqual((knee["name"], knee["dq"], knee["tau"], knee["temperature"]),
+                             ("fl_knee_joint", -0.5, 0.25, 34.0))
+            self.assertEqual(json.loads(raw_pub.publish.call_args.args[0].data), raw)
+            self.assertEqual(nodes.values["joints"], raw)
+            self.assertIn("joints", nodes._received_at)
+        self.assertEqual(nodes.skeleton_pub.publish.call_count, 2)
+
+    def test_malformed_joints_are_counted_without_refreshing_the_skeleton(self):
+        nodes = self.nodes
+        nodes.skeleton_pub, raw = Mock(), Mock()
+        receive = nodes._callback("joints", raw, as_json=True, string_type=SimpleNamespace)
+        good = {"name": "0", "position": 0.0}
+        with patch("builtins.print") as log:
+            for bad in ({}, {"name": [256]}, {"name": "1", "position": "bad"},
+                        {"name": "1", "position": math.nan}, good):
+                receive({"data": {"joints_data": [good, bad]}})
+            for _ in range(95):
+                receive({})
+            self.assertEqual(2, log.call_count)
+            self.assertIn("count=100", log.call_args.args[0])
+        nodes.skeleton_pub.publish.assert_not_called()
+        self.assertNotIn("joints", nodes._received_at)
+        self.assertNotIn("joints", nodes.values)
+        self.assertEqual(100, raw.publish.call_count)
+        receive({"data": {"joints_data": [good]}})
+        nodes.skeleton_pub.publish.assert_called_once()
+        self.assertIn("joints", nodes._received_at)
+
+    def test_either_joints_output_failure_marks_the_stream(self):
+        nodes = self.nodes
+        nodes.streams = {"joints": dict(robot_topic="/JOINTS_DATA", topic="/raw", skeleton_topic="/skeleton")}
+        nodes._received_at = {"joints": 1.0}
+        for topic in ("/raw", "/skeleton"):
+            status = nodes._stream_status("joints", 1.1, {topic: "failed"})
+            self.assertEqual("publish_error", status["state"])
+        self.assertEqual("fresh", nodes._stream_status("joints", 1.1, {})["state"])
 
     def test_motion_json_keeps_payload_and_normalizes_nonfinite_values(self):
         pub = Mock()

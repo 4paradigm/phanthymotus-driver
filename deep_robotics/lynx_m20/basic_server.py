@@ -7,12 +7,12 @@ import socket
 import struct
 import threading
 import time
+from contextlib import contextmanager
 from datetime import datetime
 
 
 SYNC = b"\xeb\x91\xeb\x90"
 HEADER = struct.Struct("<4sHHB7x")
-FAULT_POLL_INTERVAL_SEC = 2.0
 
 
 def encode_frame(message_id: int, message_type: int, command: int, items: dict | None = None) -> bytes:
@@ -49,6 +49,8 @@ class StreamDecoder:
         self.buffer = bytearray()
 
     def feed(self, data: bytes) -> list[tuple[int, dict]]:
+        if not data:
+            raise ConnectionError("basic_server TCP connection closed")
         self.buffer.extend(data)
         frames = []
         while True:
@@ -72,6 +74,9 @@ class StreamDecoder:
 class BasicServerClient:
     """可靠指令走 TCP，高频速度指令走 UDP，并用 1Hz 心跳接收状态上报。"""
 
+    FAULT_POLL_INTERVAL_SEC = 2.0
+    FAULT_TIMEOUT_SEC = 0.25
+
     def __init__(self, config: dict):
         native = config.get("basic_server", {})
         self.host = str(native.get("host", "10.21.31.103"))
@@ -85,16 +90,17 @@ class BasicServerClient:
         # Reliable TCP requests may block for up to ``timeout`` while waiting
         # for a reply.  Keep them independent from the 20 Hz UDP velocity
         # stream so a slow heartbeat can never delay motion or its zero frame.
-        self._tcp_lock = threading.Lock()
+        self._tcp_lock = threading.RLock()
         self._udp_lock = threading.Lock()
         self._message_id_lock = threading.Lock()
         self._state_lock = threading.Lock()
         self._message_id = 0
         self._stop = threading.Event()
         self._thread = None
-        self.latest = {}
+        self._fault_thread = None
         self._fault_report_at = None
         self._fault_query_error = None
+        self.latest = {}
         self.last_error = None
 
     def _next_id(self) -> int:
@@ -102,38 +108,54 @@ class BasicServerClient:
             self._message_id = (self._message_id + 1) & 0xFFFF
             return self._message_id
 
-    def _connect_tcp(self):
-        if self._tcp is None:
-            self._tcp = socket.create_connection((self.host, self.tcp_port), timeout=self.timeout)
-            self._tcp.settimeout(self.timeout)
+    def latest_fault_report(self):
+        with self._state_lock:
+            return self.latest.get("1002:3"), self._fault_report_at, self._fault_query_error
 
     def _remember(self, payload: dict) -> None:
+        if not isinstance(payload, dict) or not isinstance(payload.get("PatrolDevice"), dict):
+            raise ValueError("invalid basic_server response")
         body = payload.get("PatrolDevice", {})
         key = f"{body.get('Type')}:{body.get('Command')}"
         with self._state_lock:
-            self.latest[key] = payload
             if key == "1002:3":
                 self._fault_report_at = time.monotonic()
                 self._fault_query_error = None
+            self.latest[key] = payload
 
-    def latest_fault_report(self):
-        with self._state_lock:
-            return self.latest.get("1002:3"), self._fault_report_at, self._fault_query_error or self.last_error
+    @contextmanager
+    def _tcp_session(self, message_type, command):
+        with self._tcp_lock:
+            if self._stop.is_set():
+                raise ConnectionError("basic_server closed")
+            deadline = time.monotonic() + self.timeout
+            try:
+                if self._tcp is None:
+                    self._tcp = socket.create_connection((self.host, self.tcp_port), timeout=self.timeout)
+                self._tcp.settimeout(max(0, deadline - time.monotonic()))
+                yield deadline
+            except (OSError, ValueError) as exc:
+                self._close_tcp()
+                if (message_type, command) == (1002, 3):
+                    self._fault_failed(exc)
+                raise
 
     def request(self, message_type: int, command: int, items: dict | None = None) -> dict:
         if not self.enabled:
             return {"state": "disabled"}
-        with self._tcp_lock:
-            self._connect_tcp()
+        with self._tcp_session(message_type, command) as deadline:
             message_id = self._next_id()
             self._tcp.sendall(encode_frame(message_id, message_type, command, items))
-            deadline = time.monotonic() + self.timeout
+            self._tcp.settimeout(max(0, deadline - time.monotonic()))
             while time.monotonic() < deadline:
-                for received_id, payload in self._decoder.feed(self._tcp.recv(65536)):
+                frames = self._decoder.feed(self._tcp.recv(65536))
+                for _, payload in frames:
                     self._remember(payload)
+                for received_id, payload in frames:
                     body = payload.get("PatrolDevice", {})
                     if received_id == message_id and body.get("Type") == int(message_type) and body.get("Command") == int(command):
                         return payload
+                self._tcp.settimeout(max(0, deadline - time.monotonic()))
             raise TimeoutError("basic_server TCP 响应超时")
 
     def send_velocity(self, command: int, items: dict) -> dict:
@@ -146,33 +168,46 @@ class BasicServerClient:
             self._udp.sendto(encode_frame(message_id, 2, command, items), (self.host, self.udp_port))
         return {"state": "sent", "transport": "udp", "type": 2, "command": command, "message_id": message_id}
 
+    def _ticks(self, interval):
+        deadline = time.monotonic() + 1.0
+        while not self._stop.wait(max(0, deadline - time.monotonic())):
+            yield
+            # Skip missed ticks after a slow request instead of sending a burst.
+            deadline += max(1, int((time.monotonic() - deadline) // interval) + 1) * interval
+
+    def _fault_failed(self, exc):
+        with self._state_lock:
+            self._fault_query_error = str(exc) or type(exc).__name__
+
+    def _poll_faults(self):
+        # A request-only client owns its socket, decoder and lock. Do not start a second heartbeat.
+        reader = BasicServerClient({"basic_server": {"host": self.host, "tcp_port": self.tcp_port,
+                                                     "timeout": min(self.timeout, self.FAULT_TIMEOUT_SEC)}})
+        try:
+            for _ in self._ticks(self.FAULT_POLL_INTERVAL_SEC):
+                try:
+                    self._remember(reader.request(1002, 3))
+                except (OSError, ValueError) as exc:
+                    self._fault_failed(exc)
+        finally:
+            reader.close()
+
     def start(self) -> None:
         if not self.enabled or self._thread:
             return
 
         def heartbeat():
-            next_fault_query = time.monotonic()
-            delay = 1.0
-            while not self._stop.wait(delay):
-                started = time.monotonic()
+            for _ in self._ticks(1.0):
                 try:
                     self.request(100, 100)
                     self.last_error = None
                 except Exception as exc:
-                    self.last_error = str(exc)
-                    self._close_tcp()
-                now = time.monotonic()
-                if now >= next_fault_query and not self._stop.is_set():
-                    next_fault_query = now + FAULT_POLL_INTERVAL_SEC
-                    try:
-                        self.request(1002, 3)
-                    except Exception as exc:
-                        with self._state_lock:
-                            self._fault_query_error = str(exc)
-                # Count TCP work toward the next heartbeat interval.
-                delay = max(0.0, 1.0 - (time.monotonic() - started))
+                    self.last_error = str(exc) or type(exc).__name__
+
         self._thread = threading.Thread(target=heartbeat, daemon=True, name="m20-basic-server")
+        self._fault_thread = threading.Thread(target=self._poll_faults, daemon=True, name="m20-faults")
         self._thread.start()
+        self._fault_thread.start()
 
     def snapshot(self) -> dict:
         with self._state_lock:
@@ -201,3 +236,5 @@ class BasicServerClient:
     def close(self) -> None:
         self._stop.set()
         self._close_sockets()
+        if self._fault_thread:
+            self._fault_thread.join(timeout=self.FAULT_TIMEOUT_SEC + 0.1)

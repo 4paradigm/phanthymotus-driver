@@ -10,6 +10,7 @@ import struct
 import threading
 import time
 from array import array
+from functools import cached_property
 
 from basic_server import BasicServerClient
 from common.vendor_runtime import action_schema, jsonable, tool
@@ -19,13 +20,21 @@ from m20_model import JOINT_DIRECTIONS, JOINT_NAMES, JOINT_OFFSETS, kinematic_ur
 GAITS = {"basic": 0x1001, "standard_stairs": 0x1003, "agile_flat": 0x3002, "agile_stairs": 0x3003}
 MOTION_STATES = {"idle": 0, "stand": 1, "soft_estop": 2, "damping": 3, "lie": 4, "rl_control": 17}
 STREAM_STALE_AFTER_S = 3.0
-MAX_LIDAR_POINTS = 10000
-LIDAR_CARDS = ("lidar", "lidar_rear")
 DIAGNOSTICS = {
     "errors": "查询设备异常列表（Type=1002 Cmd=3）",
     "capabilities": "查询按 M20/M20 Pro 区分的能力",
     "ros_graph": "查看 M20 实时 ROS 2 图",
 }
+MAX_LIDAR_POINTS = 10000
+LIDAR_CARDS = ("lidar", "lidar_rear")
+
+
+def _state_json_value(value):
+    if isinstance(value, dict):
+        return {key: _state_json_value(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_state_json_value(item) for item in value]
+    return None if isinstance(value, float) and not math.isfinite(value) else value
 
 
 def _log_drop(counts, name, exc):
@@ -39,12 +48,18 @@ def _joint_frame(value):
     entries = data.get("joints_data") if isinstance(data, dict) else None
     if not isinstance(entries, list) or not entries:
         raise ValueError("missing joints_data")
+    # Only the complete vendor simulation frame uses four spaces for every name.
+    by_slot = len(entries) == len(JOINT_NAMES) and all(
+        isinstance(raw, dict) and raw.get("name") == [32] * 4 for raw in entries
+    )
     joints = {}
-    for raw in entries:
+    for slot, raw in enumerate(entries):
         name = raw.get("name") if isinstance(raw, dict) else None
-        if isinstance(name, list):
+        if isinstance(name, list) and not by_slot:
             name = bytes(name).split(b"\0", 1)[0].decode("ascii")
-        if name in JOINT_NAMES:
+        if by_slot:
+            index = slot
+        elif name in JOINT_NAMES:
             index = JOINT_NAMES.index(name)
         elif isinstance(name, str) and name.isascii() and name.isdecimal() and int(name) < len(JOINT_NAMES):
             index = int(name)
@@ -65,14 +80,6 @@ def _joint_frame(value):
                 joint[field] = reading if field == "temperature" else direction * reading
         joints[index] = joint
     return {"format": "sensor/skeleton", "joint_count": len(joints), "joints": [joints[i] for i in sorted(joints)]}
-
-
-def _state_json_value(value):
-    if isinstance(value, dict):
-        return {key: _state_json_value(item) for key, item in value.items()}
-    if isinstance(value, list):
-        return [_state_json_value(item) for item in value]
-    return None if isinstance(value, float) and not math.isfinite(value) else value
 
 
 def pack_lidar_cloud(msg, *, reject_combined=True):
@@ -195,6 +202,8 @@ class M20Nodes:
             robot_topic = topics.get(key, default)
             core_topic = f"/{namespace}/lynx_m20/{key}"
             self.streams[key] = {"robot_topic": robot_topic, "topic": core_topic, "format": fmt}
+            if key == "joints":
+                self.streams[key]["skeleton_topic"] = skeleton_topic
             if msg_type is PointCloud2:
                 pub = self.core.create_publisher(UInt8MultiArray, core_topic, 1)
                 callback = self._lidar_callback(key, pub, UInt8MultiArray, reject_combined=self.is_pro)
@@ -211,8 +220,6 @@ class M20Nodes:
                 depth,
             )
 
-        self.streams["joints"].update(topic=skeleton_topic, format="sensor/skeleton",
-                                      raw_topic=self.streams["joints"]["topic"])
         self._start_state_stream(String, f"/{namespace}/lynx_m20/state")
         self._motion_thread.start()
 
@@ -225,10 +232,12 @@ class M20Nodes:
         self.robot.create_timer(1.0, publish)
 
     def _record_stream(self, key, value, received_at):
+        value = _state_json_value(value)
         with self.lock:
             self.values[key] = value
             if received_at is not None:
                 self._received_at[key] = received_at
+        return value
 
     def _lidar_callback(self, key, publisher, array_type, *, reject_combined=True):
         last_stamp, last_at, reset_stamp = 0, float("-inf"), None
@@ -257,14 +266,33 @@ class M20Nodes:
             else:
                 publisher.publish(array_type(data=array("B", packet)))
                 last_stamp, last_at, reset_stamp = stamp, received_at, None
-            self._record_stream(key, _state_json_value(value), received_at)
+            self._record_stream(key, value, received_at)
 
         return publish
 
-    def _callback(self, key, publisher, *, as_json=False, string_type=None):
-        def publish(msg):
+    def _joint_callback(self, publisher, string_type):
+        drops = {}
+
+        def callback(msg):
             received_at = time.monotonic()
-            value = _state_json_value(jsonable(msg))
+            try:
+                value = _state_json_value(jsonable(msg))
+                publisher.publish(string_type(data=json.dumps(value, ensure_ascii=False, allow_nan=False)))
+                frame = _joint_frame(value)
+                self.skeleton_pub.publish(string_type(data=json.dumps(frame, allow_nan=False)))
+                self._record_stream("joints", value, received_at)
+            except Exception as exc:
+                _log_drop(drops, "joints", exc)
+
+        return callback
+
+    def _callback(self, key, publisher, *, as_json=False, string_type=None):
+        if key == "joints":
+            return self._joint_callback(publisher, string_type)
+
+        def callback(msg):
+            received_at = time.monotonic()
+            value = jsonable(msg)
             if key == "motion_info":
                 header = value.get("header", {})
                 if not any(header.get("stamp", {}).values()):
@@ -272,6 +300,7 @@ class M20Nodes:
                     if not header.get("frame_id"):
                         value.pop("header", None)
                     value.update(timestamp=time.time(), stamp_source="received")
+            value = self._record_stream(key, value, received_at)
             if as_json:
                 if string_type is None:
                     raise RuntimeError("JSON state streams require std_msgs/msg/String")
@@ -280,12 +309,6 @@ class M20Nodes:
                 publisher.publish(output)
             else:
                 publisher.publish(msg)
-            if key == "joints":
-                # Keep raw feedback available, but only a valid skeleton refreshes the cache.
-                output = string_type()
-                output.data = json.dumps(_joint_frame(value), allow_nan=False)
-                self.skeleton_pub.publish(output)
-            self._record_stream(key, value, received_at)
             if key == "motion_info":
                 data = value.get("data", {}) if isinstance(value, dict) else {}
                 motion_state = data.get("motion_state", {}).get("state")
@@ -298,19 +321,7 @@ class M20Nodes:
                     previous = self._last_gait
                     self._last_gait = gait
                     self.publish_motion_event("gait_changed", previous=previous, current=gait, confirmed=True)
-
-        if key != "joints":
-            return publish
-
-        drops = {}
-
-        def publish_joints(msg):
-            try:
-                publish(msg)
-            except Exception as exc:
-                _log_drop(drops, key, exc)
-
-        return publish_joints
+        return callback
 
     def publish_motion_event(self, event: str, **data) -> dict:
         from std_msgs.msg import String
@@ -523,7 +534,8 @@ class M20Nodes:
     def _stream_status(self, key, now, errors):
         age = now - self._received_at[key] if key in self._received_at else None
         state = "fresh"
-        if self.streams[key]["topic"] in errors:
+        item = self.streams[key]
+        if item["topic"] in errors or item.get("skeleton_topic") in errors:
             state = "publish_error"
         elif key in LIDAR_CARDS and self.values.get(key, {}).get("error"):
             state = "invalid"
@@ -573,11 +585,13 @@ class M20StatePlugin:
     def _topic_out(self, name):
         if name == "state":
             return self.nodes.state_output
+        if name in DIAGNOSTICS:
+            return self.nodes.diagnostic_topics[name]
         item = self.nodes.streams.get(name) or self.nodes.rtsp_streams.get(name)
         if item:
             outputs = [{"topic": item.get("topic") or item["url"], "format": item["format"]}]
-            if raw := item.get("raw_topic"):
-                outputs.append({"topic": raw, "format": "data/json"})
+            if skeleton := item.get("skeleton_topic"):
+                outputs.append({"topic": skeleton, "format": "sensor/skeleton"})
             return outputs
 
     def get_tools(self):
@@ -606,23 +620,28 @@ class M20StatePlugin:
 
         for name, publisher in self.nodes.diagnostic_pubs.items():
             try:
-                if name == "errors":
-                    result = self._fault_status(*self.nodes.native.latest_fault_report())
+                if name == "capabilities":
+                    data = self._capabilities_json
                 else:
-                    result = self.dispatch(name, {"_tool_name": name})
-                message = String()
-                message.data = json.dumps(result, ensure_ascii=False, allow_nan=False)
-                publisher.publish(message)
+                    result = (self._ros_graph() if name == "ros_graph"
+                              else self._fault_status(*self.nodes.native.latest_fault_report()))
+                    data = json.dumps(result, ensure_ascii=False, allow_nan=False)
+                publisher.publish(String(data=data))
             except Exception as exc:
                 _log_drop(self._diagnostic_drops, name, exc)
 
     def _fault_status(self, reply, stamp=None, error=None):
         if not self.nodes.native.enabled:
             return {"state": "disabled"}
-        if stamp is not None and time.monotonic() - stamp > STREAM_STALE_AFTER_S:
-            return {"state": "stale", "error": error} if error else {"state": "stale"}
+        age = max(0.0, time.monotonic() - stamp) if stamp is not None else None
+        stale = age is not None and age > STREAM_STALE_AFTER_S
+        if error or stale:
+            result = {"state": "stale" if stale else "unavailable", "age_s": round(age, 3) if age is not None else None}
+            if error:
+                result["error"] = error
+            return result
         if reply is None:
-            return {"state": "unavailable", "error": error} if error else {"state": "waiting"}
+            return {"state": "waiting"}
         items = reply.get("PatrolDevice", {}).get("Items", {})
         if isinstance(items, dict) and items.get("ErrorCode"):
             return {**reply, "state": "error"}
@@ -631,17 +650,14 @@ class M20StatePlugin:
         return {**reply, "state": "received"}
 
     def dispatch(self, action, args):
-        name = args.get("_tool_name")
-        if name == "model":
+        if args.get("_tool_name") == "model":
             return {"urdf": kinematic_urdf()}
-        if action in ("info", "start", "stop"):
-            states = {"info": "ready", "start": "running", "stop": "idle"}
-            result = {"state": states[action]}
-            if name in DIAGNOSTICS:
-                result["topic_out"] = self.nodes.diagnostic_topics[name]
-            elif action != "stop" and (output := self._topic_out(name)):
-                result["topic_out"] = output
-            return result
+        name = args.get("_tool_name")
+        if action in ("info", "start"):
+            if output := self._topic_out(name):
+                return {"state": "running" if action == "start" else "ready", "topic_out": output}
+            return {"state": "running" if action == "start" else "ready"}
+        if action == "stop": return {"state": "idle"}
         if name == "state": return self.nodes.snapshot()
         if name in LIDAR_CARDS: return {**self.nodes.streams[name], **self.nodes.lidar_status(name)}
         if name in self.nodes.streams: return {"state": "running", **self.nodes.streams[name]}
@@ -650,15 +666,27 @@ class M20StatePlugin:
             try:
                 return self._fault_status(self.nodes.native.request(1002, 3))
             except (OSError, ValueError) as exc:
-                return {"state": "unavailable", "error": str(exc)}
+                _, stamp, _ = self.nodes.native.latest_fault_report()
+                return self._fault_status(None, stamp, str(exc) or type(exc).__name__)
         native_queries = {"native_motion_status": (1002, 4), "native_device_status": (1002, 5), "native_basic_status": (1002, 6)}
         if name in native_queries: return self.nodes.native.request(*native_queries[name])
         if name == "ros_graph":
-            sources = (self.nodes.streams[key]["robot_topic"] for key in ("motion_info", "imu", "joints"))
-            return {"topics": self.nodes.robot.get_topic_names_and_types(),
-                    "nodes": self.nodes.robot.get_node_names_and_namespaces(),
-                    "publishers": {topic: self.nodes.robot.count_publishers(topic) for topic in sources}}
-        if name == "capabilities": return {
+            return self._ros_graph()
+        if name == "capabilities":
+            return self._capabilities()
+
+    def _ros_graph(self):
+        sources = (self.nodes.streams[key]["robot_topic"] for key in ("motion_info", "imu", "joints"))
+        return {"topics": self.nodes.robot.get_topic_names_and_types(),
+                "nodes": self.nodes.robot.get_node_names_and_namespaces(),
+                "publishers": {topic: self.nodes.robot.count_publishers(topic) for topic in sources}}
+
+    @cached_property
+    def _capabilities_json(self):
+        return json.dumps(self._capabilities(), ensure_ascii=False, allow_nan=False)
+
+    def _capabilities(self):
+        return {
             "model": "DEEPRobotics Lynx M20 Pro" if self.nodes.is_pro else "DEEPRobotics Lynx M20",
             "model_source": "configuration",
             "firmware_documented": "V1.1.8", "ros_middleware": "Fast DDS", "native_protocol": "basic_server TCP/UDP",

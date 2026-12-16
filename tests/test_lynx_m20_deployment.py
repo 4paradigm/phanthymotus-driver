@@ -162,18 +162,20 @@ class RuntimeIntegrationTests(unittest.TestCase):
                         with patch.object(nodes, "stop_velocity") as safe_stop:
                             for card in bundle.get_all_tools():
                                 name = card["name"]
+                                if card["type"] == "resource":
+                                    self.assertIn("urdf", bundle.dispatch(name, {}))
+                                    continue
+                                if name == "joints":
+                                    outputs = [
+                                        {"topic": "/lynx_m20/lynx_m20/joints", "format": "data/json"},
+                                        {"topic": "/lynx_m20/lynx_m20/state/joints", "format": "sensor/skeleton"},
+                                    ]
+                                    self.assertEqual(outputs, card["topic_out"])
+                                    for action in ("info", "start"):
+                                        self.assertEqual(outputs, bundle.dispatch(name, {"action": action})["topic_out"])
+                                    reply = bundle.dispatch(name, {"action": "read"})
+                                    self.assertEqual(outputs[0], {k: reply[k] for k in ("topic", "format")})
                                 with self.subTest(card=name):
-                                    if name == "joints":
-                                        outputs = [
-                                            {"topic": "/lynx_m20/lynx_m20/state/joints", "format": "sensor/skeleton"},
-                                            {"topic": "/lynx_m20/lynx_m20/joints", "format": "data/json"},
-                                        ]
-                                        self.assertEqual(outputs, card["topic_out"])
-                                        for action in ("info", "start"):
-                                            self.assertEqual(outputs, bundle.dispatch(name, {"action": action})["topic_out"])
-                                    if card["type"] == "resource":
-                                        self.assertIn("urdf", bundle.dispatch(name, {}))
-                                        continue
                                     self.assertEqual("ready", bundle.dispatch(name, {"action": "info"})["state"])
                                     start = "running" if card["type"] == "sensor" else "ready"
                                     self.assertEqual(start, bundle.dispatch(name, {"action": "start"})["state"])
