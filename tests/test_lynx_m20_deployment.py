@@ -15,6 +15,17 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 DRIVER = ROOT / "deep_robotics/lynx_m20"
+
+
+def test_gas_authorization_is_inherited_from_persistent_host_env_file():
+    service = yaml.safe_load((DRIVER / "deploy/service.yml").read_text(encoding="utf-8"))["deep-robotics-lynx-m20"]
+    assert "/opt/phanthy-motus/.env" in service["env_file"]
+    # Explicit service environment overrides env_file after Compose interpolation.
+    # Omit this key so an approved persistent value can reach the plugin unchanged.
+    environment = service.get("environment", {})
+    keys = environment if isinstance(environment, dict) else [entry.split("=", 1)[0] for entry in environment]
+    assert "M20_GAS_RELAY_EXCLUSIVE" not in keys
+
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(DRIVER))
 

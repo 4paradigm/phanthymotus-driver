@@ -115,5 +115,8 @@ Samples older than three seconds or invalid/disconnected data expose null
 concentrations and `fresh=false`. Start after stop/disconnect establishes a new
 receiver and waits for a new sample.
 
-The gas publisher shares the bundle's DDS Bridge. The deployment manifest
-adds only the default-false relay authorization setting.
+The gas publisher shares the bundle's DDS Bridge. After on-site authorization,
+set `M20_GAS_RELAY_EXCLUSIVE=true` in `/opt/phanthy-motus/.env`, which the service
+loads through `env_file`. The service must not override this variable with a
+Compose interpolation default. An absent value retains the disabled YAML default;
+an explicit false or invalid value always denies access.
