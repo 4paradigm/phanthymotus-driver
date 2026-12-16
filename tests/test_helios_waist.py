@@ -215,7 +215,8 @@ def test_power_on_can_acquire_from_unpowered_idle(monkeypatch):
 
 
 @pytest.mark.parametrize("unsafe", [
-    {"estop": 1}, {"system_state": 3}, {"robot_mode": 2},
+    {"estop": 1}, {"system_state": 0}, {"system_state": 2},
+    {"system_state": 3}, {"robot_mode": 2},
     {"planner_state": 1}, {"global_active": 1}, {"speeds_deg_s": (0, 0, 1, 0)},
 ])
 def test_power_changes_reject_busy_or_faulted_feedback(unsafe):
@@ -863,5 +864,26 @@ def test_safe_stop_rejects_no_standstill(monkeypatch):
         with pytest.raises(RuntimeError, match="standstill"):
             await session.safe_stop()
         assert calls == ["halt", "cancel", "query"]
+
+    asyncio.run(run())
+
+
+def test_power_can_start_from_unpowered_ready_body():
+    async def run():
+        session = controller.InexWaistSession()
+        samples = [
+            SimpleNamespace(estop=0, system_state=1, robot_mode=3,
+                            planner_state=0, global_active=0,
+                            speeds_deg_s=(0, 0, 0, 0), powered=False),
+            SimpleNamespace(estop=0, system_state=1, robot_mode=3,
+                            planner_state=0, global_active=0,
+                            speeds_deg_s=(0, 0, 0, 0), powered=True),
+        ]
+        session.sample = AsyncMock(side_effect=samples)
+        session._native_command = AsyncMock(return_value={})
+        session.renew_lease = AsyncMock()
+        result = await session.power(True, timeout=1)
+        assert result.powered is True
+        session._native_command.assert_awaited_once()
 
     asyncio.run(run())

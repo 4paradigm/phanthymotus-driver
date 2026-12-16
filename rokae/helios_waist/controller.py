@@ -426,11 +426,13 @@ class InexWaistSession:
 
     async def power(self, on, *, timeout=12):
         sample = await self.sample()
-        if (sample.estop or sample.system_state == 3
+        if (sample.estop
+                or sample.system_state != 1
                 or sample.robot_mode not in ALLOWED_ROBOT_MODES
                 or sample.planner_state not in (0, 3) or sample.global_active
                 or max(map(abs, sample.speeds_deg_s)) > STATIONARY_DEG_S):
-            raise WaistNotReady("body power changes require idle, stationary, fault-free feedback")
+            raise WaistNotReady(
+                "body power changes require iNex READY, idle, stationary, fault-free feedback")
         await self._native_command("power", (1 if on else 0, POWER_GROUP))
         deadline = time.monotonic() + timeout
         while True:
