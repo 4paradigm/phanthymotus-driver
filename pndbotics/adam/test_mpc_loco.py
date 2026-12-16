@@ -1,4 +1,5 @@
 """Offline tests of Adam's traditional control RPCs and Loco lifecycle."""
+import math
 import threading
 import time
 import unittest
@@ -100,6 +101,33 @@ class MpcTests(MpcFixture):
         self.assertEqual("Stand", self.notify.call_args.args[2]["fsm_state"])
         self.assertEqual("loco_mpc", self.notify.call_args.args[3])
         self.assertEqual((result["action_id"], "completed"), self.notify.call_args.args[:2])
+
+    def test_degrees_per_second_and_legacy_radians(self):
+        schema = self.bundle.get_all_tools()[0]["inputSchema"]
+        self.assertNotIn("vyaw", schema["properties"])
+        self.assertEqual(57.29, schema["properties"]["vyaw_deg_s"]["maximum"])
+        self.assertEqual(["vx", "vy", "vyaw_deg_s", "duration_s"],
+                         schema["x-action-params"]["move"]["params"])
+        for key, value, expected in [("vyaw_deg_s", 30, math.pi / 6),
+                                     ("vyaw_deg_s", -57.29, math.radians(-57.29)),
+                                     ("vyaw", -0.5, -0.5)]:
+            with self.subTest(key=key, value=value):
+                self.done.clear()
+                result = self.bundle.dispatch("loco_mpc", {"action": "move", "duration_s": 0.1,
+                                                           "vx": 0.2, "vy": -0.1, key: value})
+                self.assertTrue(result["success"], result)
+                self.assertTrue(self.done.wait(2))
+                speeds = [c for c in self.controller.calls if isinstance(c, tuple)]
+                self.assertEqual((0.2, -0.1), speeds[-2][:2])
+                self.assertAlmostEqual(expected, speeds[-2][2])
+                self.assertEqual((0, 0, 0, False), speeds[-1])
+
+    def test_ambiguous_or_invalid_yaw_rejected_before_rpc(self):
+        for args in [{"vyaw_deg_s": 1, "vyaw": 0.1}, {"vyaw": 1.1}] + [
+                {"vyaw_deg_s": v} for v in (True, None, "5", float("nan"), 57.30, -58)]:
+            result = self.bundle.dispatch("loco_mpc", {"action": "move", "duration_s": 1, **args})
+            self.assertEqual("INVALID_ARGUMENT", result["code"])
+        self.assertEqual([], self.controller.calls)
 
     def test_two_second_deadline_independent_of_stand_confirmation(self):
         self.controller.mode = "Walk"

@@ -1373,6 +1373,8 @@ class MpcLocoPlugin(RlLocoPlugin):
     """Independent traditional card sharing only the schema and initialization."""
 
     PREFIX = "loco_mpc"
+    # Preserve the existing 1 rad/s command bound at the UI's 0.01°/s resolution.
+    MAX_YAW_DEG_S = 57.29
 
     def __init__(self, plugin_config, namespace, executor, grpc_client, **kwargs):
         super().__init__(plugin_config, namespace, executor, grpc_client, **kwargs)
@@ -1385,6 +1387,14 @@ class MpcLocoPlugin(RlLocoPlugin):
         schema = tool["inputSchema"]
         props = schema["properties"]
         del props["height"], schema["x-action-params"]["set_height"]
+        props = schema["properties"] = {
+            ("vyaw_deg_s" if key == "vyaw" else key): value for key, value in props.items()
+        }
+        props["vyaw_deg_s"].update(
+            title="转向角速度（度/秒）", minimum=-self.MAX_YAW_DEG_S,
+            maximum=self.MAX_YAW_DEG_S,
+            description="每秒转动的度数，范围 -57.29 至 57.29 °/s。正负方向由机器人坐标系定义。")
+        schema["x-action-params"]["move"]["params"] = ["vx", "vy", "vyaw_deg_s", "duration_s"]
         props["action"]["enum"] = ["move", "stop", "preview_move"]
         props["action"]["oneOf"] = [v for v in props["action"]["oneOf"]
                                     if v["const"] != "set_height"]
@@ -1515,11 +1525,20 @@ class MpcLocoPlugin(RlLocoPlugin):
         if action != "move":
             return {"success": False, "code": "UNSUPPORTED_IN_MPC", "message": str(action)}
         duration = args.get("duration_s")
-        speeds = tuple(args.get(k, 0.0) for k in ("vx", "vy", "vyaw"))
+        # Old saved calls used vyaw in rad/s. Never silently reinterpret them.
+        yaw = args.get("vyaw", 0.0)
+        if "vyaw_deg_s" in args:
+            degrees = args["vyaw_deg_s"]
+            if ("vyaw" in args or type(degrees) not in (int, float)
+                    or not -self.MAX_YAW_DEG_S <= degrees <= self.MAX_YAW_DEG_S):
+                return {"success": False, "code": "INVALID_ARGUMENT",
+                        "message": "Use only vyaw_deg_s in [-57.29, 57.29] degrees/s"}
+            yaw = math.radians(degrees)
+        speeds = (args.get("vx", 0.0), args.get("vy", 0.0), yaw)
         if (type(duration) not in (int, float) or not 0.1 <= duration <= 5
                 or any(type(v) not in (int, float) or not -1 <= v <= 1 for v in speeds)):
             return {"success": False, "code": "INVALID_ARGUMENT",
-                    "message": "duration_s must be in [0.1, 5], velocities in [-1, 1]"}
+                    "message": "duration_s must be in [0.1, 5], vx/vy in [-1, 1] m/s, legacy vyaw in [-1, 1] rad/s"}
         if not any(speeds):
             return self._finish()
 

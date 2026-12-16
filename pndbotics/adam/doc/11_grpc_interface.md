@@ -13,7 +13,7 @@ SetSpeed，不自动进入 Walk。此选项不会切换控制域，也不判断 
 
 ## 默认配置
 
-当前驱动使用[厂商 MPC 协议](https://github.com/pndbotics/pnd_grpc/blob/766e60691bfecd83c6e6d9ab29486a1dd21ade0b/mpc_client/proto/adam_control.proto)，接口说明见[厂商文档](https://wiki.pndbotics.com/robot/grpc_interface_mpc/)。下方旧版示例仅作历史参考。
+当前驱动使用[厂商 MPC 协议](https://github.com/pndbotics/pnd_grpc/blob/766e60691bfecd83c6e6d9ab29486a1dd21ade0b/mpc_client/proto/adam_control.proto)，接口说明见[厂商文档](https://wiki.pndbotics.com/robot/grpc_interface_mpc/)。
 
 默认部署为 `GRPC_API=mpc`、`GRPC_PORT=6666`。更新镜像时需同步更新服务环境，旧容器的 `GRPC_API=rl` 会覆盖配置文件。MPC 不注册 RL motion 卡，也不会调用 SetControlMode。原有 RL 部署需显式配置 rl 和 50051，启用 loco 并按需启用 motion。
 
@@ -30,120 +30,19 @@ SetSpeed，不自动进入 Walk。此选项不会切换控制域，也不判断 
 
 用动作编号查找 `[loco_mpc]` 的 `timed stop` 日志。各时间均相对于首次速度请求，以毫秒计。`zero_sent_ms` 和 `zero_reply_ms` 分别为调用零速接口和收到结果的时间，`first_velocity` 为首次回读的三轴速度，`zero_retry_ms` 仅在补发时出现，`first_low_speed_ms` 为首次观测到低速的时间，`stand_request_ms` 为请求站立时间，`finish_ms` 为结束确认时间。
 
-## 旧版客户端资料
+## 转向与腿部里程计
 
-> Source: https://wiki.pndbotics.com/robot/grpc_interface/
+画布的 `vyaw_deg_s` 表示转向角速度（°/s），范围为 −57.29 至 57.29。驱动按原有接口约定将度/秒转换为弧度/秒后传给 `yaw_speed`。它不指定目标角度。旧调用的 `vyaw` 仍按弧度/秒解析，禁止同时传两个字段。更新画布后请检查已保存的转向参数。
 
-上层运动控制开发基于PNDbotics机器人控制系统开发，通过调用底层运动控制接口可实现上层运动控制功能，也可基于开放接口及内置运动规划控制算法进行个性化开发。上层运动控制实现方式为grpc，用户可根据例程自定义客户端调用相关进行机器人控制及开发，服务端暂不支持二次开发。
+在画布添加传感器 `leg_odometry`，启动采集后进入「监控」，在 `/<namespace>/state/leg_odometry` 选择「最新」。不需要连接运动卡片。默认每秒发布 10 次。先确认 `stamp_ms` 正在更新，再记录动作前后的读数。
 
-## 接口定义文件 proto
+- `pose_m_x`、`pose_m_y` 是相对初始朝向的平面位置，净位移为 `hypot(Δx, Δy)` 米。
+- `distance_m` 是累计路程，两次读数相减得到区间路程。暂停再启动不会清零，不要跨驱动重启相减。
+- `yaw_deg` 为相对初始朝向的角度。小于半圈的转向可用 `(结束角 - 起始角 + 180) % 360 - 180`，多圈需要累加连续采样的角度差。
+- `linear_vel_m_s_x`、`linear_vel_m_s_y` 是机身坐标系速度估计。原始 `angular_vel_rad_s_z` 仍为弧度/秒。
 
-```protobuf
-syntax = "proto3";
+里程计依赖关节运动、IMU 和支撑脚估计。吊起、脚底打滑或支架带动时，估算可能偏离地面实测。它不会自动控制运动卡片停止。
 
-package adam_control;
+## 接口定义
 
-// Define services
-service RobotControl {
-  rpc SetMode (SetModeRequest) returns (SetModeResponse);
-  rpc SetStandMotion (SetStandMotionRequest) returns (SetStandMotionResponse);
-  rpc SetStandCarryBox (SetCarryBoxRequest) returns (SetCarryBoxResponse);
-  rpc SetStandAction (SetActionRequest) returns (SetActionResponse);
-  rpc SetStandDynamic (SetDynamicStandRequest) returns (SetDynamicStandResponse);
-  rpc SetSpeed (SetSpeedRequest) returns (SetSpeedResponse);
-  rpc AutoUnigaitCOM (SetUnigaitCOMRequest) returns (SetUnigaitCOMResponse);
-  rpc SetErrorClear (SetErrorClearRequest) returns (SetErrorClearResponse);
-  rpc GetStandList (GetStandListRequest) returns (GetStandListResponse);
-  rpc GetRobotState (GetRobotStateRequest) returns (GetRobotStateResponse);
-}
-```
-
-## 客户端示例
-
-### 依赖安装及编译
-
-下载 [client示例工程](https://wiki.pndbotics.com/assets/sdk/pndbotics_grpc_client_v1.0.0.zip)
-
-#### 克隆 gRPC 仓库
-
-```bash
-git clone -b v1.46.3 https://github.com/grpc/grpc
-cd grpc
-git submodule update --init
-
-# python install
-pip install grpcio-tools
-```
-
-#### 构建和安装 gRPC
-
-```bash
-mkdir -p cmake/build
-cd cmake/build
-cmake ../..
-make -j$(nproc)
-sudo make install
-```
-
-#### 安装 Protocol Buffers
-
-```bash
-sudo apt-get install -y protobuf-compiler
-sudo apt-get install -y libprotobuf-dev
-```
-
-#### 安装 nlohmann json
-
-```bash
-sudo apt-get install nlohmann-json3-dev
-```
-
-### Client说明
-
-Client包为客户端示例工程，其中：
-- `proto` 文件夹中包含定义完毕的运控端控制相关功能的协议文件
-- `include` 文件夹中包含使用protobuf根据.proto文件生成的grpc相关的源文件以及头文件，后续可直接根据生成的api接口进行复写以及调用
-- `src` 文件夹中为 C++ 客户端示例代码
-- `python` 文件夹中为 python 客户端示例代码
-
-### 客户端IP
-
-在连接机器人服务端之前，请先修改 `Client/ip_config.json` 中的服务端ip，即对应的机器人主机ip。(C++ 版本客户端请在修改ip之后请重新编译)
-
-> **注意**: 由于服务端端口号固定为 `6666`，所以请勿修改客户端中端口号。
-
-```json
-{
-  "server": {
-    "ip": "xx.xx.xx.xx"
-  }
-}
-```
-
-### 客户端编译运行
-
-客户端下有三个脚本文件：
-- `build.sh`: grpc代码生成与 C++ 客户端编译
-- `run.sh`: 客户端运行，可选择 C++ 或 Python 版本
-- `clean.sh`: 清理编译文件
-
-```bash
-###### Compile & Build ######
-cd Client
-chmod +x build.sh
-./build.sh
-
-###### Run ######
-chmod +x run.sh
-./run.sh
-# When using the run.sh script to start a client, add parameters to select the type:
-# Example: ./run.sh bin && ./run.sh python
-
-###### Clean ######
-chmod +x clean.sh
-./clean.sh
-```
-
-### 客户端代码&接口调用说明
-
-`Client` 包中给出了 python 以及 C++ 两种客户端实现方式，使用proto文件中定义的接口实现对应的控制功能，用户可参考客户端示例代码进行客户端或者调用api的复写。
+完整定义见 [adam_control.proto](../proto/adam_control.proto)，包括 `GetControlState` 和 `GetRobotState`。客户端用法见[厂商 MPC 例程](https://wiki.pndbotics.com/robot/grpc_example_mpc/)。
