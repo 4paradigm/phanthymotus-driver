@@ -237,15 +237,23 @@ reservation. During recording, **stop** and interrupts leave the recording
 open for **finish_and_save_recording**.
 
 When the Q1 accepts a project **stop**, the card reports `stopping` while Core
-polls **info**. A rejected or unknown result does not confirm a stop. If the
-project stop times out, check **info** before attempting another operation.
+polls **info**. [Agent Core #334](https://github.com/4paradigm/phanthymotus/pull/334)
+added this stop protocol. In `agent-core/src/api/config.py`,
+[`stop_rules`](https://github.com/4paradigm/phanthymotus/blob/70933d54668e137e361e3b91f8d2b348ef11db45/agent-core/src/api/config.py#L318-L352)
+reads `x-stop.failed_states` and `pending_flags`.
+[`_stop_cards`](https://github.com/4paradigm/phanthymotus/blob/70933d54668e137e361e3b91f8d2b348ef11db45/agent-core/src/api/config.py#L1151-L1179)
+treats `rejected` and `unknown` as stop failures for this card. Otherwise
+`body_control_reserved=true` keeps the stop pending. If Core times out, check
+**info** before attempting another operation.
 
 The initial reply acknowledges the request. The driver polls the Q1's `GetTaskInfo`
 service for teaching playback (task type 4). It checks the resource key and the
 robot's start and finish timestamps, then releases the session automatically and
 reports the outcome to Core through ACP. A normal end has `finish_reason=4`.
-After that, you can confirm and start another playback. **info** shows the last
-outcome in `last_playback`.
+A matching `finish_reason=2` releases body control even when the manufacturer's
+app or the robot initiated the stop. Core receives `cancelled` with
+`state=stopped` and `execution_confirmed=false`. You can start another playback
+with a fresh confirmation. **info** shows the last outcome in `last_playback`.
 
 Q1 returns a saved end result only once. Avoid querying the same playback task
 from another client while this card is tracking it. An idle reply, an elapsed
@@ -253,6 +261,34 @@ file duration or a stop acknowledgement alone cannot release a playback. A
 lost start reply, an unknown end reason or a 330-second tracking timeout keeps
 body control reserved. Check on site that motion has stopped, then run
 **confirm_session_ended** on the same card instance that started playback.
+
+### Recording interface source and compatibility
+
+The recording definitions follow the Q1 firmware's app-facing `interface` package.
+On 2026-12-16 we compared them with the installed files under
+`/robot/software/interface/aimdk_msgs/share/aimdk_msgs/` on Q1 firmware
+`v1.0.0.4` (`/robot/software/firmware_version`). The interface release was
+`release-v1.2.1.17` (`/robot/software/interface/.version`) and `package.xml`
+reported `aimdk_msgs` version `1.0.0`. These versions identify the comparison
+target. The public SDK v1.1.8.0 supplies the build dependencies.
+
+| Firmware files relative to that directory | Corresponding driver files |
+| --- | --- |
+| `msg/CustomMotionInfo.msg`, `msg/TaskState.msg` | [Recording messages](recording_interfaces/msg/) |
+| `srv/RecordMotion.srv`, `srv/PlayCustomMotion.srv`, `srv/GetTaskInfo.srv` | [Recording and playback services](recording_interfaces/srv/) |
+| `srv/GetCustomMotionList.srv`, `srv/RenameResource.srv`, `srv/DeleteResource.srv` | [Library services](recording_interfaces/srv/) |
+
+All eight definitions matched the firmware's field names, types, order and
+service request/response boundaries. In particular, `PlayCustomMotion.operation_type`
+is `uint8` and `RecordMotion.record_area` is `int32`. The local `TaskState.msg`
+keeps `TASK_PLAY_CUS_MOTION=4` and omits 21 unused constants. All serialized
+fields are present. The SDK's `CommonRequest`, `CommonResponse`, `RequestHeader`,
+`ResponseHeader`, `CommonState` and `TokenCommon` also matched the firmware layouts.
+
+Repeat the field comparison when changing firmware or SDK versions. Hardware
+acceptance should cover all six services using a disposable recording. Check
+listing, recording and saving, renaming, playback and its `GetTaskInfo` outcome,
+then explicitly confirm deletion of only the test recording.
 
 ## Locomotion
 
@@ -324,13 +360,6 @@ These definitions ship in the repository and require no host directory mount.
 The pinned v1.1.8.0 ZIP has 36 messages and 20 services under `aimdk_msgs`.
 None shares a filename with the two messages and six services in
 `recording_interfaces/`. Check for name collisions again when changing the SDK.
-
-The recording definitions mirror the Q1 firmware's app-facing `interface` package,
-including the `TokenCommon` fields. The original firmware and mobile app versions
-were not recorded. SDK v1.1.8.0 identifies the build dependency only. When
-upgrading firmware, compare the field order, types and constants in
-`recording_interfaces/` with the target Q1's `aimdk_msgs` definitions before
-using recording or playback.
 
 To check the raw BMS message on a host connected to the Q1 with the vendor workspace sourced:
 

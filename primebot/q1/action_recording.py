@@ -286,7 +286,7 @@ class ActionRecordingCard:
             self._watching = None
             result = {"resource_key": session.key, "source": "GetTaskInfo", "execution_confirmed": False}
             reason = terminal["finish_reason"] if terminal else None
-            if reason not in (FAILED_END, NATURAL_END) and not (current.stop_requested and reason == STOPPED_END):
+            if reason not in (STOPPED_END, FAILED_END, NATURAL_END):
                 status = "error"
                 self._session = replace(current, uncertain=True)
                 result.update(state="unknown", message="The Q1 did not confirm the end of playback. "
@@ -297,7 +297,8 @@ class ActionRecordingCard:
                 if reason == FAILED_END:
                     status = "error"
                     result.update(state="failed", message="The Q1 reported a playback failure.")
-                elif current.stop_requested:
+                elif reason == STOPPED_END or current.stop_requested:
+                    # GetTaskInfo also reports stops initiated outside this driver.
                     status = "cancelled"
                     result.update(state="stopped")
                 else:

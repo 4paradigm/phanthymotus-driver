@@ -310,6 +310,34 @@ class RecordingCardTests(unittest.TestCase):
             self.assertTrue(link.reserve_teaching("next"))
         link.release_teaching("next")
 
+    def test_external_stop_releases_only_the_matching_playback_without_claiming_completion(self):
+        receipt = self.call("play_recording", confirm=True, resource_key="demo-1")
+        running = dict(END, is_playing=True, finish_time_ms=0, finish_reason=0)
+        stopped = dict(END, finish_reason=2)
+        status, result = self._observe(receipt, running, dict(stopped, resource_name="other"),
+                                       dict(stopped, start_time_ms=1100), dict(stopped, task_type=3), stopped)
+        self.assertEqual((status, result["state"]), ("cancelled", "stopped"))
+        self.assertFalse(result["execution_confirmed"])
+        self.assertEqual(result["finish_reason"], 2)
+        self.link.release_teaching.assert_called_once_with(receipt["action_id"])
+        info = self.call("info")
+        self.assertFalse(info["body_control_reserved"])
+        self.assertFalse(info["result_unknown"])
+        self.assertIsNone(info["session"])
+        self.assertTrue(self.call("play_recording", confirm=True, resource_key="demo-1")["accepted"])
+        self.assertEqual(self.vendor.writes, [("play", "demo-1")] * 2)
+
+    def test_firmware_stop_after_lost_stop_reply_resolves_the_original_action(self):
+        receipt = self.call("play_recording", confirm=True, resource_key="demo-1")
+        self.vendor.stop_playback = Mock(side_effect=TimeoutError("lost stop reply"))
+        self.assertEqual(self.call("stop")["state"], "unknown")
+        self.link.release_teaching.assert_not_called()
+        status, result = self._observe(receipt, dict(END, finish_reason=2))
+        self.assertEqual((status, result["state"]), ("cancelled", "stopped"))
+        self.assertFalse(result["execution_confirmed"])
+        self.vendor.stop_playback.assert_called_once_with("demo-1")
+        self.link.release_teaching.assert_called_once_with(receipt["action_id"])
+
     def test_stop_acknowledgement_cannot_make_an_unknown_end_reason_safe(self):
         receipt = self.call("play_recording", confirm=True, resource_key="demo-1")
         self.assertTrue(self.call("stop_playback")["accepted"])
