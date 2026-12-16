@@ -1,7 +1,7 @@
 """Archive JPEG and silent H.264 MP4 from an existing FR3 RGB route."""
 
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime
 import json
 import logging
@@ -20,7 +20,7 @@ import urllib.request
 from uuid import uuid4
 
 from common.snapshot_archive import (
-    AdmittedAction, CompletionGate, publish_file, remove_partial, terminate_process,
+    RecordingSlot, build_channel_path, publish_file, terminate_process, write_file_atomic,
 )
 
 LOG = logging.getLogger(__name__)
@@ -51,18 +51,6 @@ class Source:
         # The optical frame encodes the physical camera serial.
         return {"camera": "external", "external_instance_id": self.instance,
                 "name": self.name, "topic": self.topic}
-
-
-@dataclass
-class Recording:
-    action_id: str
-    source: Source
-    duration_s: int
-    destination: Path
-    queued_at: str
-    cancel: threading.Event = field(default_factory=threading.Event)
-    thread: threading.Thread | None = None
-    status: str = "recording"
 
 
 class JpegFrames:
@@ -125,13 +113,13 @@ class VisionCapturePlugin:
         self._max_duration = max(1, min(30, int(config.get("max_duration_s", 30))))
         self._default_duration = min(5, self._max_duration)
         self._instance = config.get("external_instance_id", "")
-        self._notify = notify or self._notify_core
-        self._gate = CompletionGate()
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
+        self._recorder = RecordingSlot(self.PREFIX, lock=self._lock,
+                                       notify=notify or self._deliver_terminal,
+                                       response_timeout_s=5, join_timeout_s=5)
         self._enabled = False
         self._photo = None
-        self._recording = None
-        self._last = None
+        self._recording_source = None
 
     def get_tools(self):
         actions = {
@@ -169,7 +157,7 @@ class VisionCapturePlugin:
 
     def start(self):
         with self._lock:
-            if not self._enabled and (self._photo is not None or self._recording is not None):
+            if not self._enabled and (self._photo is not None or self._recorder.active is not None):
                 return {"ok": False, "state": "stopping"}
             self._enabled = True
         return {"ok": True, "state": "ready"}
@@ -230,7 +218,7 @@ class VisionCapturePlugin:
         result = {"ok": True, "file_path": str(path), "media_type": kind,
                   "source": source.public(), "captured_at": captured_at}
         if path.is_relative_to(DATA_ROOT):
-            result["channel_reply_path"] = str(Path("/work/resource") / path.relative_to(DATA_ROOT))
+            result["channel_reply_path"] = build_channel_path(path, DATA_ROOT, channel_root="/work/resource")
         return result
 
     def _capture_photo(self, args):
@@ -243,11 +231,10 @@ class VisionCapturePlugin:
                 source = self._select(args)
             except ValueError as exc:
                 return failure("CAPTURE_FAILED", exc)
-            if self._recording is not None and source.binding is not self._recording.source.binding:
+            if self._recorder.active is not None and source.binding is not self._recording_source.binding:
                 return failure("RECORD_IN_PROGRESS", "Select the active recording's RGB source")
             cancel = self._photo = threading.Event()
 
-        temporary = None
         try:
             import cv2
             import numpy as np
@@ -261,22 +248,18 @@ class VisionCapturePlugin:
             if cv2.imdecode(np.frombuffer(data, dtype=np.uint8), cv2.IMREAD_COLOR) is None:
                 raise RuntimeError("Invalid JPEG from selected RGB camera")
             path = self._destination("photos", "IMG", ".jpg")
-            path.parent.mkdir(parents=True, exist_ok=True)
-            temporary = self._temporary(path)
-            with temporary.open("xb") as stream:
-                stream.write(data)
-                stream.flush()
-                os.fsync(stream.fileno())
-            with self._lock:
-                frames.check()
-                publish_file(temporary, path)
+            @contextmanager
+            def publish_guard():
+                with self._lock:
+                    frames.check()
+                    yield
+
+            write_file_atomic(path, data, publish_guard=publish_guard)
             return {**self._media(path, source, "photo", captured_at),
                     "frame_age_s": round(time.monotonic() - received, 3)}
         except Exception as exc:
             return failure("CAPTURE_FAILED", exc)
         finally:
-            if temporary is not None:
-                remove_partial(temporary)
             with self._lock:
                 self._photo = None
 
@@ -289,7 +272,7 @@ class VisionCapturePlugin:
         with self._lock:
             if not self._enabled:
                 return failure("RECORD_FAILED", "vision_capture is stopped")
-            if self._recording is not None:
+            if self._recorder.active is not None:
                 return failure("RECORD_IN_PROGRESS", "A video recording is already in progress")
             try:
                 source = self._select(args)
@@ -297,78 +280,60 @@ class VisionCapturePlugin:
                 return failure("RECORD_FAILED", exc)
             if self._photo is not None:
                 return failure("RECORD_FAILED", "Wait for the current photo request to complete")
-            take = Recording(f"vision_capture_record_video_{uuid4().hex}", source, duration,
-                             self._destination("videos", "video", ".mp4"), timestamp())
-            take.thread = threading.Thread(target=self._record, args=(take,), daemon=True,
-                                           name="fr3_vision_capture_record_video")
-            self._gate.open(take.action_id)
-            self._recording = take
-            try:
-                take.thread.start()
-            except RuntimeError as exc:
-                self._recording = None
-                self._gate.close(take.action_id)
-                return failure("RECORD_FAILED", exc)
-        return {"ok": True, "state": "recording", "action_id": AdmittedAction(take.action_id),
-                "media_type": "video", "requested_duration_s": duration, "source": source.public(),
-                "queued_at": take.queued_at, "file_path": str(take.destination),
+            destination = self._destination("videos", "video", ".mp4")
+            admitted = self._recorder.start(
+                lambda session: self._record(session, source, destination), duration_s=duration)
+            if not admitted["ok"]:
+                return admitted
+            self._recording_source = source
+            queued_at = self._recorder.active.started_at
+        return {**admitted, "state": "recording", "media_type": "video",
+                "requested_duration_s": duration, "source": source.public(),
+                "queued_at": queued_at, "file_path": str(destination),
                 "message": "Recording accepted. The requested file is available after completion."}
 
     def response_sent(self, action_id):
-        if isinstance(action_id, AdmittedAction):
-            self._gate.release(str(action_id))
+        self._recorder.response_sent(action_id)
 
-    def _record(self, take):
-        temporary = self._temporary(take.destination)
+    def _record(self, session, source, destination):
+        temporary = self._temporary(destination)
+        session.set_temp_output(temporary)
         try:
-            result = self._encode(take, temporary)
+            result = self._encode(session, source, temporary)
+            with self._lock:
+                if session.cancelled:
+                    raise RuntimeError("Video recording was cancelled")
+                self._check_source(source)
+                publish_file(temporary, destination)
+                session.set_final_output(destination)
+            temporary.unlink()
+            return {**self._media(destination, source, "video", result["captured_at"]),
+                    "recorded_duration_s": result["duration_s"], "frames": result["frames"]}
         except Exception as exc:
             result = failure("RECORD_FAILED", exc)
-        with self._lock:
-            if take.cancel.is_set():
-                result = failure("RECORD_CANCELLED", "Video recording was cancelled")
-                take.status = "cancelled"
-            elif result["ok"]:
-                try:
-                    self._check_source(take.source)
-                    publish_file(temporary, take.destination)
-                    take.status = "completed"
-                except (OSError, RuntimeError) as exc:
-                    result = failure("RECORD_FAILED", exc)
-                    take.status = "error"
-            else:
-                take.status = "error"
-            cleanup_error = remove_partial(temporary)
+            cleanup_error = session.discard_output()
             if cleanup_error:
                 result["cleanup_error"] = cleanup_error
-            self._last = {"action_id": take.action_id, "status": take.status, "result": result}
-        try:
-            if not self._gate.wait(take.action_id, 5):
-                LOG.warning("MCP admission response was not confirmed for %s", take.action_id)
-            self._notify(take.action_id, take.status, result)
-        except Exception:
-            LOG.exception("ACP terminal delivery failed for %s", take.action_id)
-        finally:
-            with self._lock:
-                self._recording = None
+            return result
 
-    def _encode(self, take, temporary):
+    def _encode(self, session, source, temporary):
         temporary.parent.mkdir(parents=True, exist_ok=True)
-        with self._subscribe(take.source, take.cancel) as frames, tempfile.TemporaryFile() as errors:
+        with self._subscribe(source, session.cancel_event) as frames, tempfile.TemporaryFile() as errors:
             frame = frames.next(0, time.monotonic() + FIRST_FRAME_S)
             if frame is None:
                 raise RuntimeError("No fresh RGB JPEG available for recording")
             captured_at = timestamp()
-            process = subprocess.Popen(self._ffmpeg_command(temporary, take.duration_s),
+            process = subprocess.Popen(self._ffmpeg_command(temporary, session.duration_s),
                                        stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
                                        stderr=errors, bufsize=0)
+            session.set_process(process)
             try:
                 os.set_blocking(process.stdin.fileno(), False)
-                written = self._feed_encoder(process, frames, frame, take)
+                written = self._feed_encoder(process, frames, frame, session, source)
                 process.stdin.close()
                 end = time.monotonic() + 10
                 while process.poll() is None:
-                    if take.cancel.wait(0.1):
+                    if session.cancel_event.wait(0.1):
                         raise RuntimeError("Video recording was cancelled")
                     if time.monotonic() >= end:
                         raise RuntimeError("ffmpeg finalization timed out")
@@ -378,11 +343,11 @@ class VisionCapturePlugin:
                     raise RuntimeError(detail or "ffmpeg failed to create MP4")
             finally:
                 terminate_process(process)
-        duration = self._probe(temporary, take.duration_s)
+                session.set_process(None)
+        duration = self._probe(temporary, session.duration_s)
         with temporary.open("rb+") as stream:
             os.fsync(stream.fileno())
-        return {**self._media(take.destination, take.source, "video", captured_at),
-                "recorded_duration_s": duration, "frames": written}
+        return {"captured_at": captured_at, "duration_s": duration, "frames": written}
 
     def _ffmpeg_command(self, path, duration):
         filters = ("scale=out_range=tv,pad=ceil(iw/2)*2:ceil(ih/2)*2,"
@@ -394,12 +359,12 @@ class VisionCapturePlugin:
                 "-vf", filters, "-frames:v", str(self._fps * duration),
                 "-pix_fmt", "yuv420p", "-color_range", "tv", "-movflags", "+faststart", str(path)]
 
-    def _feed_encoder(self, process, frames, frame, take):
+    def _feed_encoder(self, process, frames, frame, session, source):
         started = time.monotonic()
-        deadline = started + take.duration_s
-        max_gap = min(MAX_FRAME_AGE_S, max(0.5, 3 / (take.source.fps or self._fps)))
+        deadline = started + session.duration_s
+        max_gap = min(MAX_FRAME_AGE_S, max(0.5, 3 / (source.fps or self._fps)))
         last_written = frame
-        self._write_frame(process, frame[2], take.cancel)
+        self._write_frame(process, frame[2], session.cancel_event)
         count = 1
         next_write = started + 1 / self._fps
         # Monitor the input at the camera's rate, even for a low output fps.
@@ -414,17 +379,17 @@ class VisionCapturePlugin:
             frame = next_frame
             now = time.monotonic()
             if next_write <= now < deadline:
-                self._write_frame(process, frame[2], take.cancel)
+                self._write_frame(process, frame[2], session.cancel_event)
                 count += 1
                 last_written = frame
                 next_write = started + (int((now - started) * self._fps) + 1) / self._fps
         frames.check()
         if deadline - frame[1] >= max_gap:
             raise RuntimeError("RGB stream stalled before recording ended")
-        if count < min(2, self._fps * take.duration_s):
+        if count < min(2, self._fps * session.duration_s):
             raise RuntimeError("Not enough fresh RGB frames to record video")
         # The MJPEG demuxer needs the next image boundary to flush its final packet.
-        self._write_frame(process, last_written[2], take.cancel)
+        self._write_frame(process, last_written[2], session.cancel_event)
         return count
 
     @staticmethod
@@ -487,22 +452,27 @@ class VisionCapturePlugin:
         if not isinstance(reply, dict) or reply.get("ok") is not True or reply.get("action_id") != action_id:
             raise RuntimeError("Core did not acknowledge the recording action_id")
 
+    def _deliver_terminal(self, action_id, status, result):
+        try:
+            self._notify_core(action_id, status, result)
+        except Exception:
+            LOG.exception("ACP terminal delivery failed for %s", action_id)
+
     def _interrupt(self, stop):
         with self._lock:
             if stop:
                 self._enabled = False
                 if self._photo is not None:
                     self._photo.set()
-            take = self._recording
-            if take is None:
+            session = self._recorder.active
+            if session is None:
                 state = "stopping" if stop and self._photo is not None else "idle"
                 return {"ok": True, "state": state}
-            if take.status in ("recording", "stopping"):
-                take.cancel.set()
-                take.status = "stopping"
-        take.thread.join(timeout=5)
-        return {"ok": True, "state": "stopping" if take.thread.is_alive() else "idle",
-                "action_id": take.action_id}
+        result = self._recorder.stop(action_id=session.action_id)
+        with self._lock:
+            if stop and self._photo is not None:
+                result["state"] = "stopping"
+        return result
 
     def stop(self):
         return self._interrupt(stop=True)
@@ -515,10 +485,10 @@ class VisionCapturePlugin:
                 problem = "" if camera_status else "Selected RGB route went stale"
             except ValueError as exc:
                 source, camera_status, problem = None, None, str(exc)
-            take = self._recording
-            active = ({"action_id": take.action_id, "state": take.status,
-                       "source": take.source.public(), "duration_s": take.duration_s,
-                       "started_at": take.queued_at} if take else None)
+            session = self._recorder.active
+            active = ({"action_id": session.action_id, "state": session.state,
+                       "source": self._recording_source.public(), "duration_s": session.duration_s,
+                       "started_at": session.started_at} if session else None)
             state = "idle" if not self._enabled else ("ready" if camera_status else "waiting_for_camera")
             return {"ok": state == "ready", "state": state, "message": problem,
                     "camera": "external", "external_instance_id": self._instance,
@@ -527,7 +497,7 @@ class VisionCapturePlugin:
                     "output_dir": str(self._output), "photos_dir": str(self._output / "photos"),
                     "videos_dir": str(self._output / "videos"), "fps": self._fps,
                     "max_duration_s": self._max_duration, "encoder_available": self._encoder_available(),
-                    "active_recording": active, "last_recording": self._last}
+                    "active_recording": active, "last_recording": self._recorder.last}
 
     def dispatch(self, action, args):
         if action == "start":
@@ -550,7 +520,7 @@ class VisionCapturePlugin:
                 instance = args.get("external_instance_id", self._instance)
                 if args.get("camera", "external") != "external" or not isinstance(instance, str):
                     return failure("INVALID_CAMERA", "Invalid camera configuration")
-                if self._recording is not None and instance != self._instance:
+                if self._recorder.active is not None and instance != self._instance:
                     return failure("RECORD_IN_PROGRESS", "Finish recording before changing the source")
                 self._instance = instance
                 return {"ok": True, "camera": "external", "external_instance_id": instance}

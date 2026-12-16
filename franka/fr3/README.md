@@ -32,6 +32,11 @@ The service puts completed files in the persistent
 `/opt/phanthy-motus/data/vision_capture/franka/fr3` directory. The channel
 path in completed results points to the corresponding Core data mount.
 
+The FR3 image installs Ubuntu's FFmpeg runtime for libx264 encoding and
+ffprobe validation. The shared ROS base omits these tools. OpenCV's bundled
+libraries do not supply the ffprobe CLI, and the encoder-only wheel used by
+A3 also lacks ffprobe.
+
 ## PNP Teach
 
 The FR3 driver exposes `teach` with `start_trajectory`, `stop_trajectory`,
