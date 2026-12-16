@@ -262,11 +262,11 @@ class TeleopProcessCard:
                 raise ValueError("unsupported_teaching_action")
             if not session_id or session_id != self.epoch or cancel.is_set():
                 return {"state": "error", "error": "teaching_session_changed"}
-            if action == "play" and args.get("execute") is not True:
-                return {"state": "error", "error": "user_confirmation_required"}
             return self._request(action, args)
 
     def _request(self, action, args):
+        if action == "play" and args.get("execute") is not True:
+            return {"state": "error", "error": "user_confirmation_required"}
         if self.last_action and self.last_action["status"] == "running":
             return {"state": "error", "error": "replay_active"}
         initial = action == "start" and self.process is None
@@ -279,8 +279,6 @@ class TeleopProcessCard:
                 return {"state": "error", "error": "preview_command_connection_required"}
         elif self.process is None:
             return {"state": "error", "error": "preview_not_running"}
-        if action == "play" and args.get("execute", True) is not True:
-            return {"state": "error", "error": "use_inspect_before_replay"}
         if action == "play":
             # Reject invalid Teaching parameters before serializing the RPC.
             try:

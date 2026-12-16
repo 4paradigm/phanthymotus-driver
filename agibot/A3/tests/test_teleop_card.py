@@ -178,16 +178,20 @@ class CardTests(unittest.TestCase):
         actions = {
             "info": [], "config": [], "start": ["input_topic"], "stop": [],
             "record_start": [], "record_stop": [], "recordings": [], "inspect": ["filename"],
-            "start_difference": ["filename"], "play": ["filename"],
+            "start_difference": ["filename"], "play": ["filename", "execute"],
             "action_status": ["action_id"],
         }
         self.assertEqual(schema["properties"]["action"]["enum"], list(actions))
         self.assertEqual({key: value["params"] for key, value in schema["x-action-params"].items()}, actions)
-        self.assertEqual(schema["x-action-params"]["play"], {"params": ["filename"]})
+        self.assertEqual(schema["x-action-params"]["play"]["required"], ["filename", "execute"])
+        confirm = schema["properties"]["execute"]
+        self.assertEqual(confirm["type"], "boolean")
+        self.assertEqual(confirm["title"], "确认执行")
+        self.assertIs(confirm["default"], False)
         self.assertEqual(schema["required"], ["action"])
         self.assertEqual(schema["x-completion"]["actions"], ["play"])
         self.assertEqual(schema["x-resource"], ["arm_l", "arm_r"])
-        self.assertEqual(list(schema["properties"]), ["action", "input_topic", "filename", "action_id"])
+        self.assertEqual(list(schema["properties"]), ["action", "input_topic", "filename", "execute", "action_id"])
         self.assertEqual(self.card.dispatch("prepare", {})["state"], "error")
 
     def test_advertised_start_rebuilds_only_a_retired_worker_without_rearming(self):
@@ -852,24 +856,24 @@ class LiveTeleopCardTests(unittest.TestCase):
         self._live_tick(grips=(0., 0.))
         self.input.now += 250_000_000
         self.assertTrue(self.card.info()["feedback_fresh"])
-        for action in ("start_difference", "play"):
-            self.assertEqual(self.card.dispatch(action, args)["error"], "feedback_stale")
+        self.assertEqual(self.card.dispatch("start_difference", args)["error"], "feedback_stale")
+        self.assertEqual(self.card.dispatch("play", dict(args, execute=True))["error"], "feedback_stale")
         self.assertIsNone(self.card.replay)
 
-    def test_play_accepts_filename_only_and_respects_explicit_opt_out(self):
+    def test_play_requires_explicit_confirmation_before_read_or_arm_output(self):
         args = self._capture_live_frames()
         self.card.dispatch("record_stop", {})
         self._live_tick(grips=(0., 0.))
         with patch.object(self.card.store, "read", wraps=self.card.store.read) as read:
-            for extra in ({"execute": False}, {"execute": None}, {"execute": 1}, {"execute": "true"}):
+            for extra in ({}, {"execute": False}, {"execute": None}, {"execute": 1}, {"execute": "true"}):
                 with self.subTest(extra=extra):
                     result = self.card.dispatch("play", {**args, **extra})
-                    self.assertEqual(result["error"], "use_inspect_before_replay")
+                    self.assertEqual(result["error"], "user_confirmation_required")
             read.assert_not_called()
         self.assertIsNone(self.card.info()["replay"])
         self.assertIsNone(self.card.executor.bus.owner)
         self.assertEqual(len(self.published), 2)
-        self.assertEqual(self.card.dispatch("play", args)["speed"]["speed_scale"], 1.)
+        self.assertEqual(self.card.dispatch("play", dict(args, execute=True))["speed"]["speed_scale"], 1.)
 
     def test_play_speed_is_checked_before_read_and_retimes_only_the_current_clip(self):
         args = dict(self._capture_live_frames(), execute=True)

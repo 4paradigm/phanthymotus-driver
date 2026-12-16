@@ -128,15 +128,25 @@ class ProcessCardTests(unittest.TestCase):
             rpc.assert_not_called()
             self.assertEqual(card.last_action, {"action_id": "clip", "status": "running"})
 
-    def test_control_play_takes_filename_only_and_never_forwards_teaching_arguments(self):
+    def test_control_play_without_explicit_true_never_calls_coordinator(self):
         card = TeleopProcessCard()
         card.process = Mock()
-        args = {"filename": "a"}
+        with patch.object(card, "_rpc") as rpc:
+            for extra in ({}, {"execute": False}, {"execute": None}, {"execute": 1}, {"execute": "true"}):
+                with self.subTest(extra=extra):
+                    result = card.dispatch("play", {"filename": "a", **extra})
+                    self.assertEqual(result["error"], "user_confirmation_required")
+            rpc.assert_not_called()
+        self.assertIsNone(card.last_action)
+
+    def test_confirmed_control_play_never_forwards_teaching_arguments(self):
+        card = TeleopProcessCard()
+        card.process = Mock()
+        args = {"filename": "a", "execute": True}
         with patch.object(card, "_rpc", return_value={"state": "running"}) as rpc, patch.object(card, "_monitor_replay"):
             for speed in (.5, 2.):
                 self.assertEqual(card.dispatch("play", dict(args, speed_scale=speed))["error"],
                                  "use_teaching_for_speed_scale")
-            self.assertEqual(card.dispatch("play", dict(args, execute=False))["error"], "use_inspect_before_replay")
             rpc.assert_not_called()
             result = card.dispatch("play", dict(args, expected_mapping="hidden", expected_checksum="old"))
             rpc.assert_called_once_with("play", args, 25.)

@@ -196,8 +196,9 @@ class PlayerHandoffTests(unittest.TestCase):
             entered, resume = threading.Event(), threading.Event()
             with ThreadPoolExecutor(max_workers=1) as pool:
                 with patch.object(self.card, "lock", DelayedLock()):
-                    queued = pool.submit(self.card.dispatch, action,
-                                         {"input_topic": "/teleop/command", "filename": "previous"})
+                    args = ({"filename": "previous", "execute": True} if action == "play"
+                            else {"input_topic": "/teleop/command"})
+                    queued = pool.submit(self.card.dispatch, action, args)
                     self.assertTrue(entered.wait(1.))
                 self.card.stop()
                 resume.set()
