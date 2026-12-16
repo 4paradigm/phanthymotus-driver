@@ -1327,7 +1327,7 @@ def test_print_image_path_enforces_upload_dir_allowlist(tmp_path, monkeypatch):
             return {"code": 200, "result": {"token": "t", "corpUUID": "c", "mobile": "138", "expire": 86400}}
         raise AssertionError(url)
 
-    def multipart_requester(url: str, file_bytes: bytes, filename: str, content_type: str, headers: dict, timeout: float) -> dict:
+    def multipart_requester(url: str, body: bytes, headers: dict, timeout: float) -> dict:
         return {"code": 200, "result": {"url": "https://cdn.example.com/ok.jpg"}}
 
     allowed_dir = tmp_path / "allowed"
