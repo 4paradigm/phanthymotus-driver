@@ -34,7 +34,7 @@ class MicTest(unittest.TestCase):
         self.assertNotIn("topic_in", definition)
         self.assertEqual(set(definition["inputSchema"]["properties"]["action"]["enum"]), {"start", "stop", "info"})
         self.card.pulse_server = ""
-        with patch("mic.Popen") as spawn:
+        with patch("mic.start_parec") as spawn:
             self.bundle.start_all()
             self.assertEqual(self.call("info")["state"], "idle")
             start = self.call("start")
@@ -57,27 +57,25 @@ class MicTest(unittest.TestCase):
                   "sys.stdout.buffer.write(pcm[:19]); time.sleep(0.03); "
                   "sys.stdout.buffer.write(pcm[19:]); time.sleep(30)")
 
-        def spawn(args, **kwargs):
-            self.assertIn("--channels=8", args)
-            self.assertIn("--rate=16000", args)
-            self.assertIn(f"--device={PULSE_SOURCE}", args)
-            self.assertEqual(kwargs["env"]["PULSE_SERVER"], "tcp:q1.test:4713")
+        def spawn(pulse_server, source):
+            self.assertEqual(pulse_server, "tcp:q1.test:4713")
+            self.assertEqual(source, PULSE_SOURCE)
             spawned.append(self.fake_recorder(script))
             return spawned[-1]
 
-        with patch("mic.Popen", side_effect=spawn):
+        with patch("mic.start_parec", side_effect=spawn):
             for attempt in (1, 2):
-                self.assertEqual(self.call("start")["state"], "running")
+                self.assertEqual(self.call("start")["state"], "running", self.call("info"))
                 self.assertEqual(self.call("info")["chunks_published"], 1)
                 self.publish.assert_called_with(struct.pack("<h", 200) * CHUNK_SAMPLES)
-                self.assertEqual(self.call("start")["state"], "running")
+                self.assertEqual(self.call("start")["state"], "running", self.call("info"))
                 self.assertEqual(len(spawned), attempt)
                 self.assertEqual(self.call("stop")["state"], "idle")
                 self.assertIsNotNone(spawned[-1].poll())
             self.assertEqual(self.publish.call_count, 2)
 
     def test_timeout_cleans_up_capture(self):
-        with patch("mic.START_TIMEOUT_S", 0.1), patch("mic.Popen") as spawn:
+        with patch("mic.START_TIMEOUT_S", 0.1), patch("mic.start_parec") as spawn:
             process = spawn.return_value = self.fake_recorder("import time; time.sleep(30)")
             result = self.call("start")
         self.assertEqual(result["state"], "error")
@@ -94,7 +92,7 @@ class MicTest(unittest.TestCase):
             launched.set()
             return process
 
-        with patch("mic.Popen", side_effect=spawn):
+        with patch("mic.start_parec", side_effect=spawn):
             starter = threading.Thread(target=lambda: responses.append(self.call("start")))
             starter.start()
             self.assertTrue(launched.wait(2))
@@ -105,7 +103,7 @@ class MicTest(unittest.TestCase):
         self.publish.assert_not_called()
 
     def test_recorder_exit_reports_failure(self):
-        with patch("mic.Popen") as spawn:
+        with patch("mic.start_parec") as spawn:
             spawn.return_value = self.fake_recorder("raise SystemExit(1)")
             result = self.call("start")
         self.assertEqual(result["state"], "error")

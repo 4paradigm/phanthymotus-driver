@@ -1,20 +1,16 @@
 """Capture the Q1's onboard microphone and publish a Motus audio stream."""
-import os
 import struct
 import time
-from subprocess import PIPE, Popen, TimeoutExpired
-from threading import Condition, Thread
+from threading import Condition, Lock
+
+from pulse_capture import (CHANNELS, PULSE_SOURCE, SAMPLE_RATE, START_TIMEOUT_S,
+                           STALL_TIMEOUT_S, PulseCapture, resolve_endpoint, start_parec)
 
 from common.vendor_runtime import action_schema, tool
 
 PCM_FORMAT = "audio/pcm-16k"
-PULSE_SOURCE = "alsa_input.platform-aw89403_sound.pro-input-0"
-SAMPLE_RATE = 16_000
-CHANNELS = 8
 CHUNK_SAMPLES = 512
 CAPTURE_BYTES = CHUNK_SAMPLES * CHANNELS * 2
-START_TIMEOUT_S = 4.0
-STALL_TIMEOUT_S = 3.0
 _CAPTURE_FRAME = struct.Struct("<8h")
 _MONO_CHUNK = struct.Struct(f"<{CHUNK_SAMPLES}h")
 
@@ -28,14 +24,6 @@ def mix_onboard_pcm(pcm):
     ))
 
 
-class Capture:
-    def __init__(self, process):
-        self.process = process
-        self.chunks = 0
-        self.last_chunk_at = None
-        self.error = ""
-
-
 class MicCard:
     PREFIX = "mic"
 
@@ -45,6 +33,7 @@ class MicCard:
         self.pulse_server = pulse_server
         self.source = source
         self.condition = Condition()
+        self.start_lock = Lock()
         self.capture = None
         self.start_error = ""
         self.closed = False
@@ -69,11 +58,8 @@ class MicCard:
             message.data = list(pcm)
             publisher.publish(message)
 
-        return cls(
-            namespace, publish,
-            os.environ.get("Q1_MIC_PULSE_SERVER") or config.get("pulse_server") or "",
-            os.environ.get("Q1_MIC_SOURCE") or config.get("source") or PULSE_SOURCE,
-        )
+        pulse_server, source = resolve_endpoint(config)
+        return cls(namespace, publish, pulse_server, source)
 
     def get_tool(self):
         schema = action_schema({
@@ -91,96 +77,86 @@ class MicCard:
     def stop(self):
         with self.condition:
             self.closed = True
-            self._stop_capture()
+        self._stop_capture()
 
     def dispatch(self, action, args):
-        with self.condition:
-            if action == "start":
+        if action == "start":
+            with self.start_lock:
                 return self._start_capture()
-            if action == "stop":
-                self._stop_capture()
+        if action == "stop":
+            self._stop_capture()
+            with self.condition:
                 self.start_error = ""
                 return self._info()
-            if action == "info":
+        if action == "info":
+            with self.condition:
                 return self._info()
         return None
 
     def _start_capture(self):
-        if self.closed:
-            return {"state": "error", "error": "Q1 mic is shutting down"}
-        capture = self.capture
-        if capture is None or self._capture_error():
+        with self.condition:
+            if self.closed:
+                return {"state": "error", "error": "Q1 mic is shutting down"}
+            capture = self.capture
+            needs_restart = capture is None or bool(self._capture_error())
+        if needs_restart:
             self._stop_capture()
             self.start_error = ""
             if not self.pulse_server:
                 self.start_error = "Configure Q1_MIC_PULSE_SERVER to point to the Q1 PulseAudio server"
                 return self._info()
             try:
-                # PulseAudio resamples the 48 kHz source. Keep all eight channels
-                # at capture so the array channels can be selected explicitly.
-                process = Popen([
-                    "parec", "--raw", "--format=s16le", f"--rate={SAMPLE_RATE}",
-                    f"--channels={CHANNELS}", f"--device={self.source}",
-                    "--channel-map=" + ",".join(f"aux{i}" for i in range(CHANNELS)),
-                    "--latency-msec=32",
-                ], stdout=PIPE, bufsize=0, env={**os.environ, "PULSE_SERVER": self.pulse_server})
+                capture = PulseCapture(start_parec(self.pulse_server, self.source), CAPTURE_BYTES,
+                                       self._on_chunk, self._on_capture_end, name="q1-mic")
             except (OSError, ValueError) as exc:
                 self.start_error = f"Cannot start Q1 PulseAudio capture: {exc}"
                 return self._info()
-            capture = self.capture = Capture(process)
-            Thread(target=self._read, args=(capture,), daemon=True, name="q1-mic").start()
+            with self.condition:
+                if self.closed:
+                    should_stop = True
+                else:
+                    should_stop = False
+                    self.capture = capture
+            if should_stop:
+                capture.stop()
+                return {"state": "error", "error": "Q1 mic is shutting down"}
+            capture.start()
 
-        received = self.condition.wait_for(
-            lambda: self.capture is not capture or capture.chunks or capture.error,
-            timeout=START_TIMEOUT_S,
-        )
-        if self.capture is not capture:
+        with self.condition:
+            received = self.condition.wait_for(
+                lambda: self.capture is not capture or capture.chunks or capture.error,
+                timeout=START_TIMEOUT_S,
+            )
+            active = self.capture is capture
+            if active and not received:
+                self.start_error = "No audio from Q1 PulseAudio; check the server and microphone source"
+        if not active:
             return {"state": "idle"}
         if not received:
             self._stop_capture()
-            self.start_error = "No audio from Q1 PulseAudio; check the server and microphone source"
-        return self._info()
+        with self.condition:
+            return self._info()
 
     def _stop_capture(self):
-        capture, self.capture = self.capture, None
-        self.condition.notify_all()
-        if capture is None:
-            return
-        process = capture.process
-        if process.poll() is None:
-            process.terminate()
-            try:
-                process.wait(timeout=1)
-            except TimeoutExpired:
-                process.kill()
-                process.wait(timeout=1)
+        with self.condition:
+            capture, self.capture = self.capture, None
+            self.condition.notify_all()
+        if capture is not None:
+            capture.stop()
 
-    def _read(self, capture):
-        pending = bytearray()
-        error = "Q1 PulseAudio capture ended; check the server and microphone source"
-        try:
-            with capture.process.stdout as stream:
-                while data := stream.read(CAPTURE_BYTES - len(pending)):
-                    pending.extend(data)
-                    if len(pending) < CAPTURE_BYTES:
-                        continue
-                    pcm = mix_onboard_pcm(pending)
-                    pending.clear()
-                    with self.condition:
-                        if self.capture is not capture:
-                            return
-                        self.publish(pcm)
-                        capture.chunks += 1
-                        capture.last_chunk_at = time.monotonic()
-                        if capture.chunks == 1:
-                            self.condition.notify_all()
-        except Exception as exc:
-            error = f"Q1 microphone stream failed: {exc}"
-        finally:
-            with self.condition:
-                if self.capture is capture:
-                    capture.error = error
-                    self.condition.notify_all()
+    def _on_chunk(self, raw_pcm, captured_at_us, capture):
+        pcm = mix_onboard_pcm(raw_pcm)
+        with self.condition:
+            if self.capture is not capture:
+                return
+            self.publish(pcm)
+            self.condition.notify_all()
+
+    def _on_capture_end(self, error, capture):
+        with self.condition:
+            if self.capture is capture:
+                self.capture.error = error
+                self.condition.notify_all()
 
     def _capture_error(self):
         capture = self.capture
