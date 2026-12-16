@@ -15,9 +15,9 @@ import pytest
 from franka.fr3 import vision_capture as media
 
 
-def route(instance, generation=1):
+def route(instance):
     return {"name": instance, "topic": f"/franka/ext_camera/{instance}/rgb",
-            "frame_id": f"{instance}_optical", "generation": generation,
+            "frame_id": f"{instance}_optical", "binding": object(),
             "fps": 15, "last_frame_age_s": 0}
 
 
@@ -102,7 +102,7 @@ def test_bad_jpeg_and_rebinding_leave_no_photo(capture, jpeg, monkeypatch, tmp_p
     install_frames(card, b"\xff\xd8bad\xff\xd9", monkeypatch)
     assert card.dispatch("capture_photo", {})["code"] == "CAPTURE_FAILED"
     install_frames(card, jpeg, monkeypatch)
-    camera.rgb_sources.side_effect = [{"wrist": route("wrist")}, {"wrist": route("wrist", 2)}]
+    camera.rgb_sources.side_effect = [{"wrist": route("wrist")}, {"wrist": route("wrist")}]
     assert card.dispatch("capture_photo", {})["code"] == "CAPTURE_FAILED"
     assert not list(tmp_path.rglob("*.jpg"))
 
