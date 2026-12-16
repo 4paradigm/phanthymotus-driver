@@ -101,7 +101,6 @@ COPY deploy/ /deploy/
 
 ENV PYTHONPATH=/work
 ENV RCUTILS_COLORIZED_OUTPUT=0
-ENV CYCLONEDDS_URI='<CycloneDDS><Domain><Tracing><Verbosity>severe</Verbosity><OutputFile>/dev/null</OutputFile></Tracing></Domain></CycloneDDS>'
 
 RUN chmod +x /work/q5_bundle_entrypoint.sh
 
