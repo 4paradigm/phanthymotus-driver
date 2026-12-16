@@ -53,6 +53,10 @@ IIO_SOURCE_TOPICS = {
     "angular_velocity": "sysfs:/sys/bus/iio/devices/gyro_3d",
 }
 DESC = "Q5 相机 IMU：RealSense 线加速度与角速度实时数据（只读，无姿态输出）"
+# Generous physical sanity bounds well above D455 full-scale (±16 g, ±2000 deg/s).
+_MAX_ACCEL_M_S2 = 500.0
+_MAX_GYRO_RAD_S = 100.0
+_DEFAULT_KNOWN_HOSTS = Path(__file__).with_name("resource") / "ssh_known_hosts"
 
 # Executed on Q5 NUC developer container (read-only sysfs polling, ~14 ms/sample).
 _REMOTE_IIO_READER = r"""
@@ -90,13 +94,13 @@ while True:
     if accel_dev is not None:
         try:
             payload["accel"] = read_vec(accel_dev, "in_accel")
-            payload["accel_frame_id"] = f"iio:{accel_dev.name}:accel_3d"
+            payload["accel_frame_id"] = f"{accel_dev.name}:accel_3d"
         except (OSError, ValueError):
             pass
     if gyro_dev is not None:
         try:
             payload["gyro"] = read_vec(gyro_dev, "in_anglvel")
-            payload["gyro_frame_id"] = f"iio:{gyro_dev.name}:gyro_3d"
+            payload["gyro_frame_id"] = f"{gyro_dev.name}:gyro_3d"
         except (OSError, ValueError):
             pass
     if "accel" in payload or "gyro" in payload:
@@ -249,12 +253,12 @@ def parse_iio_sample(line: str, *, received_at_ms: int | None = None,
         source_ts_ms = None
 
     streams = {}
-    for field, key, frame_key in (
-        ("linear_acceleration", "accel", "accel_frame_id"),
-        ("angular_velocity", "gyro", "gyro_frame_id"),
+    for field, key, frame_key, limit in (
+        ("linear_acceleration", "accel", "accel_frame_id", _MAX_ACCEL_M_S2),
+        ("angular_velocity", "gyro", "gyro_frame_id", _MAX_GYRO_RAD_S),
     ):
         vec = _vec3(raw.get(key))
-        if vec is not None:
+        if vec is not None and all(abs(axis) <= limit for axis in vec):
             streams[field] = {
                 "value": {"x": vec[0], "y": vec[1], "z": vec[2]},
                 "frame_id": _clean_frame_id(raw.get(frame_key)) or f"iio:{key}_3d",
@@ -341,11 +345,73 @@ def _resolve_iio_target(plugin_config: dict | None) -> dict | None:
         return None
     rate_hz = iio_cfg.get("rate_hz", HZ)
     rate_hz = float(rate_hz) if isinstance(rate_hz, (int, float)) and not isinstance(rate_hz, bool) and rate_hz > 0 else HZ
+    known_hosts = str(
+        iio_cfg.get("known_hosts")
+        or os.environ.get("Q5_NUC_SSH_KNOWN_HOSTS")
+        or _DEFAULT_KNOWN_HOSTS
+    )
     if (not password or not (1 <= port <= 65535) or
+            not Path(known_hosts).is_file() or
             not re.fullmatch(r"[A-Za-z0-9.-]+", host) or
             not re.fullmatch(r"[A-Za-z0-9_-]+", user)):
         return None
-    return {"host": host, "user": user, "port": port, "password": password, "rate_hz": min(rate_hz, 50.0)}
+    return {
+        "host": host, "user": user, "port": port, "password": password,
+        "rate_hz": min(rate_hz, 50.0), "known_hosts": known_hosts,
+    }
+
+
+def _extract_stream(snap: dict | None, field: str) -> dict | None:
+    if not isinstance(snap, dict):
+        return None
+    streams = snap.get("streams")
+    if isinstance(streams, dict) and isinstance(streams.get(field), dict):
+        return streams[field]
+    return None
+
+
+def merge_snapshots(ros_snap: dict | None, iio_snap: dict | None) -> dict:
+    """Select the freshest source independently for accel and gyro."""
+    if iio_snap is None:
+        return ros_snap if isinstance(ros_snap, dict) else {}
+    merged_streams = {}
+    for field, default_topic in ROS_SOURCE_TOPICS.items():
+        ros_stream = _extract_stream(ros_snap, field)
+        iio_stream = _extract_stream(iio_snap, field)
+        if ros_stream and ros_stream.get("fresh"):
+            chosen = ros_stream
+        elif iio_stream and iio_stream.get("fresh"):
+            chosen = iio_stream
+        elif ros_stream and ros_stream.get("available"):
+            chosen = ros_stream
+        elif iio_stream and iio_stream.get("available"):
+            chosen = iio_stream
+        else:
+            chosen = ros_stream or {
+                "available": False, "fresh": False, "stale": False,
+                "age_ms": None, "received_at_ms": None, "message_timestamp_ms": None,
+                "frame_id": None, "source_topic": default_topic, "value": None,
+            }
+        merged_streams[field] = dict(chosen)
+
+    present = [item for item in merged_streams.values() if item.get("available")]
+    if not present:
+        return {
+            "available": False, "fresh": False, "stale": False,
+            "age_ms": None, "received_at_ms": None, "streams": merged_streams,
+        }
+    ages = [item["age_ms"] for item in present if item.get("age_ms") is not None]
+    received_times = [item["received_at_ms"] for item in present if item.get("received_at_ms") is not None]
+    return {
+        "available": True,
+        "fresh": all(item.get("fresh") for item in present),
+        "stale": any(item.get("stale") for item in present),
+        "age_ms": max(ages) if ages else None,
+        "received_at_ms": max(received_times) if received_times else None,
+        "linear_acceleration": merged_streams["linear_acceleration"].get("value"),
+        "angular_velocity": merged_streams["angular_velocity"].get("value"),
+        "streams": merged_streams,
+    }
 
 
 class _RemoteIioReader:
@@ -390,10 +456,10 @@ class _RemoteIioReader:
             raw_streams = {k: dict(v) for k, v in self._streams.items()}
         return snapshot_from_streams(raw_streams, now_monotonic=now_monotonic)
 
-    def _run(self):
+    def _build_ssh_command(self) -> list[str]:
         t = self._target
         remote_cmd = f"python3 -u -c {shlex.quote(_REMOTE_IIO_READER)} {t['rate_hz']:.2f}"
-        cmd = [
+        return [
             "sshpass", "-e", "ssh", "-T",
             "-p", str(t["port"]),
             "-o", "PreferredAuthentications=password",
@@ -401,11 +467,16 @@ class _RemoteIioReader:
             "-o", "ConnectTimeout=5",
             "-o", "ServerAliveInterval=5",
             "-o", "ServerAliveCountMax=2",
-            "-o", "StrictHostKeyChecking=no",
-            "-o", "UserKnownHostsFile=/dev/null",
+            "-o", "StrictHostKeyChecking=yes",
+            "-o", f"UserKnownHostsFile={t['known_hosts']}",
+            "-o", "GlobalKnownHostsFile=/dev/null",
             f"{t['user']}@{t['host']}",
             remote_cmd,
         ]
+
+    def _run(self):
+        t = self._target
+        cmd = self._build_ssh_command()
         env = dict(os.environ, SSHPASS=t["password"])
         logged_error = False
         while not self._stop_event.is_set():
@@ -470,17 +541,9 @@ class Plugin:
 
     def _select_snapshot(self) -> dict:
         ros_snap = self._client.sensor_snapshot("imu")
-        ros_streams = ros_snap.get("streams") if isinstance(ros_snap, dict) else None
-        ros_has_live = (
-            isinstance(ros_streams, dict)
-            and any(isinstance(s, dict) and s.get("fresh") for s in ros_streams.values())
-        ) or (isinstance(ros_snap, dict) and bool(ros_snap.get("fresh")))
-        if ros_has_live or self._iio_reader is None:
+        if self._iio_reader is None:
             return ros_snap
-        iio_snap = self._iio_reader.snapshot()
-        if iio_snap.get("available"):
-            return iio_snap
-        return ros_snap
+        return merge_snapshots(ros_snap, self._iio_reader.snapshot())
 
     def _data(self):
         return build(self._select_snapshot())

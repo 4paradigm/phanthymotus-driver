@@ -25,6 +25,8 @@ FROM ${ROS_BASE_IMAGE}
 ENV ROS_DOMAIN_ID=211
 ENV RMW_IMPLEMENTATION=rmw_cyclonedds_cpp
 ENV PYTHONUNBUFFERED=1
+ENV RCUTILS_COLORIZED_OUTPUT=0
+ENV CYCLONEDDS_URI='<CycloneDDS><Domain><Tracing><Verbosity>severe</Verbosity><OutputFile>/dev/null</OutputFile></Tracing></Domain></CycloneDDS>'
 
 # Runtime-only dependencies. Interface build dependencies stay in the stage
 # above and are absent from the final image.
@@ -96,6 +98,7 @@ COPY config.yaml /work/config.yaml
 COPY resource/q5_model.urdf /work/resource/q5_model.urdf
 COPY resource/fastdds_udp_only.xml /work/resource/fastdds_udp_only.xml
 COPY resource/startup_beep.pcm /work/resource/startup_beep.pcm
+COPY resource/ssh_known_hosts /work/resource/ssh_known_hosts
 COPY deploy/ /deploy/
 
 ENV PYTHONPATH=/work

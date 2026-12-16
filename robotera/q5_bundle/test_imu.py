@@ -163,6 +163,101 @@ class Q5CameraImuTests(unittest.TestCase):
         ros_data = plugin.dispatch("info", {})["data"]
         self.assertEqual(ros_data["accel_frame_id"], "camera_accel_optical_frame")
 
+    def test_partial_ros_merges_per_vector_with_live_iio_in_both_directions(self):
+        iio_parsed = imu.parse_iio_sample(json.dumps({
+            "ts_ms": 1797405000000,
+            "accel": [-0.1, -9.3, 2.2],
+            "accel_frame_id": "iio:device0:accel_3d",
+            "gyro": [0.01, -0.02, 0.03],
+            "gyro_frame_id": "iio:device1:gyro_3d",
+        }), received_at_ms=1797405000010, received_monotonic=50.0)
+        iio_snap = imu.snapshot_from_streams(iio_parsed, now_monotonic=50.05)
+
+        # Case 1: Fresh ROS accel + absent/stale ROS gyro -> keeps ROS accel and uses live IIO gyro.
+        client_a = q5_sdk_client.Q5SdkClient()
+        client_a._on_imu_accel(_make_imu_msg(
+            frame_id="camera_accel_optical_frame", sec=200, nanosec=0, accel=(0.0, -9.81, 0.0),
+        ))
+        plugin_a = imu.make_plugin({}, "q5_host", None, client_a)
+        plugin_a._iio_reader = type("FakeIio", (), {"snapshot": lambda self: iio_snap})()
+        data_a = plugin_a.dispatch("info", {})["data"]
+        self.assertTrue(data_a["fresh"])
+        self.assertFalse(data_a["stale"])
+        self.assertIsNone(data_a["frame_id"])
+        self.assertEqual(data_a["linear_acceleration_m_s2"], [0.0, -9.81, 0.0])
+        self.assertEqual(data_a["accel_frame_id"], "camera_accel_optical_frame")
+        self.assertEqual(data_a["streams"]["linear_acceleration"]["source_topic"], "/camera/camera/accel/sample")
+        self.assertEqual(data_a["angular_velocity_rad_s"], [0.01, -0.02, 0.03])
+        self.assertEqual(data_a["gyro_frame_id"], "iio:device1:gyro_3d")
+        self.assertEqual(data_a["streams"]["angular_velocity"]["source_topic"], "sysfs:/sys/bus/iio/devices/gyro_3d")
+
+        # Case 2 (converse): Fresh ROS gyro + stale ROS accel -> uses live IIO accel and keeps ROS gyro.
+        client_b = q5_sdk_client.Q5SdkClient()
+        client_b._on_imu_accel(_make_imu_msg(
+            frame_id="camera_accel_optical_frame", sec=100, nanosec=0, accel=(9.9, 9.9, 9.9),
+        ))
+        client_b._imu_streams["linear_acceleration"]["received_monotonic"] -= (
+            q5_sdk_client.STALE_THRESHOLD_MS / 1000.0 + 2.0
+        )
+        client_b._on_imu_gyro(_make_imu_msg(
+            frame_id="camera_gyro_optical_frame", sec=200, nanosec=0, gyro=(0.5, -0.5, 0.1),
+        ))
+        plugin_b = imu.make_plugin({}, "q5_host", None, client_b)
+        plugin_b._iio_reader = type("FakeIio", (), {"snapshot": lambda self: iio_snap})()
+        data_b = plugin_b.dispatch("info", {})["data"]
+        self.assertTrue(data_b["fresh"])
+        self.assertFalse(data_b["stale"])
+        self.assertEqual(data_b["linear_acceleration_m_s2"], [-0.1, -9.3, 2.2])
+        self.assertEqual(data_b["accel_frame_id"], "iio:device0:accel_3d")
+        self.assertEqual(data_b["streams"]["linear_acceleration"]["source_topic"], "sysfs:/sys/bus/iio/devices/accel_3d")
+        self.assertEqual(data_b["angular_velocity_rad_s"], [0.5, -0.5, 0.1])
+        self.assertEqual(data_b["gyro_frame_id"], "camera_gyro_optical_frame")
+        self.assertEqual(data_b["streams"]["angular_velocity"]["source_topic"], "/camera/camera/gyro/sample")
+
+    def test_iio_parser_rejects_malformed_non_object_non_finite_and_out_of_range_inputs(self):
+        for bad_line in (
+            "",
+            "{not-json",
+            "[]",
+            '"just a string"',
+            "123",
+            "null",
+            '{"accel": [1, 2], "gyro": [true, 0, 0]}',
+            '{"accel": [NaN, 0, 0], "gyro": [Infinity, 0, 0]}',
+            '{"accel": [999.0, 0.0, 0.0], "gyro": [0.0, 250.0, 0.0]}',
+        ):
+            self.assertIsNone(imu.parse_iio_sample(bad_line), bad_line)
+
+        # One valid vector + one out-of-range vector keeps only the valid vector.
+        partial = imu.parse_iio_sample(
+            '{"accel": [0.0, -9.8, 0.0], "gyro": [0.0, 0.0, 500.0]}',
+            received_at_ms=1000, received_monotonic=10.0,
+        )
+        self.assertIn("linear_acceleration", partial)
+        self.assertNotIn("angular_velocity", partial)
+
+    def test_iio_ssh_requires_pinned_known_hosts_and_strict_checking(self):
+        missing = imu._resolve_iio_target({
+            "iio_fallback": {
+                "enabled": True, "host": "192.168.8.100", "user": "developer",
+                "password": "pw", "port": 2222, "known_hosts": "/nonexistent/ssh_known_hosts",
+            },
+        })
+        self.assertIsNone(missing)
+
+        valid = imu._resolve_iio_target({
+            "iio_fallback": {
+                "enabled": True, "host": "192.168.8.100", "user": "developer",
+                "password": "pw", "port": 2222,
+            },
+        })
+        self.assertIsNotNone(valid)
+        cmd = imu._RemoteIioReader(valid)._build_ssh_command()
+        self.assertIn("StrictHostKeyChecking=yes", cmd)
+        self.assertNotIn("StrictHostKeyChecking=no", cmd)
+        self.assertIn("GlobalKnownHostsFile=/dev/null", cmd)
+        self.assertTrue(any(arg.startswith("UserKnownHostsFile=") and arg.endswith("ssh_known_hosts") for arg in cmd))
+
     def test_plugin_lifecycle_and_bus_bridge_registration(self):
         client = q5_sdk_client.Q5SdkClient()
         plugin = imu.make_plugin({}, "q5_host", None, client)
