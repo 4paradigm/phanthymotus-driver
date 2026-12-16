@@ -1,7 +1,6 @@
 """Canvas-only integration fixture for the local Helios ServoL card."""
 
 import asyncio
-from copy import deepcopy
 import json
 import math
 import os
@@ -39,7 +38,6 @@ class EefTestSource:
         self.completion = completion
         self.receipts = ThreadPoolExecutor(max_workers=1, thread_name_prefix="eef-test-acp")
         self.admission = None
-        self.last_action = None
         self.closing = False
         self.result = {"state": "idle", "sent": 0}
 
@@ -51,7 +49,6 @@ class EefTestSource:
             "stop": ([], "Stop publishing immediately"),
             "stop_sending": ([], "停止发送：取消测试和预览，仅停止源卡发包，不确认机械臂停稳"),
             "info": ([], "Inspect the last packet and receiver status"),
-            "read_timing": ([], "查看验收数据：只读最近一次实动的编号、终态和时序，不发送指令"),
             "run_test": ([], "预览或发送时间戳拒绝测试；不执行保持和微动"),
             "execute_hold": (["confirm"], "进入 ServoL 并保持实测位姿 2 秒"),
             "execute_micro_z": (["confirm"], f"执行一次 world +Z {lift_mm:g} mm 往返"),
@@ -116,21 +113,13 @@ class EefTestSource:
 
     def _complete(self, admission, session, outcome, result, callback):
         # End of publication is not proof of a halt. Wait off the ROS executor.
-        def remaining(limit):
-            return max(0, min(limit, self.servo.shutdown_deadline - time.monotonic()))
-
         try:
-            session.join(timeout=remaining(DRIVER_STOP_TIMEOUT_S))
-            if not self.servo.lifecycle.acquire(timeout=remaining(2)):
-                raise TimeoutError("Servo lifecycle busy at completion")
-            try:
+            session.join(timeout=DRIVER_STOP_TIMEOUT_S)
+            with self.servo.lifecycle:
                 status = self.servo.info()
                 same_session = self.servo.thread is session
-            finally:
-                self.servo.lifecycle.release()
             if session.is_alive() or not same_session:
                 raise RuntimeError("Servo session changed or stop timed out")
-            result["timing"] = dict(status["timing"])
             result["stop_confirmed"] = status.get("stop_confirmed")
             terminal_states = ("paused", "idle") if outcome == "idle" else ("paused",)
             if result["stop_confirmed"] is not True or status["state"] not in terminal_states:
@@ -141,21 +130,17 @@ class EefTestSource:
         except Exception as exc:
             result.update(state="error", reason=f"{result['reason']}: {exc}")
         try:
-            admission.written.result(timeout=remaining(5))
+            admission.written.result(timeout=5)
             # Keep the full packet in info; the canvas truncates long ACP results.
             receipt = {key: result[key] for key in ("state", "reason", "stop_confirmed", "action_id",
                                                     "action", "side", "sent", "peak_actual_mm") if key in result}
-            async def deliver():
-                await asyncio.wait_for(callback(receipt), remaining(12))
-
-            asyncio.run(deliver())
+            asyncio.run(callback(receipt))
         except Exception as exc:
             result["acp_error"] = str(exc) or type(exc).__name__
             print(f"[{self.PREFIX}] ACP {admission}: {result['acp_error']}", flush=True)
         finally:
             with self.lock:
                 self.result = result
-                self.last_action = {k: v for k, v in result.items() if k != "last_packet"}
                 self.admission = None
 
     def _packet(self, status, now_ms):
@@ -284,9 +269,6 @@ class EefTestSource:
 
     def dispatch(self, action, args):
         with self.lock:
-            if action == "read_timing":
-                return {"pending_action_id": str(self.admission) if self.admission is not None else None,
-                        "last_action": deepcopy(self.last_action)}
             if action in ("config", "start"):
                 mode = args.get("mode", self.mode)
                 if mode not in self.MODES:
@@ -346,6 +328,6 @@ class EefTestSource:
             return {**self.result, "mode": self.mode, "topic_out": self.outputs,
                     "receiver": {key: status.get(key) for key in (
                         "enabled", "side", "state", "reason", "command_rejection",
-                        "watchdog_reason", "stop_confirmed", "timing", "actual_tcp", "actual_tcp_stamp_ms",
+                        "watchdog_reason", "stop_confirmed", "actual_tcp", "actual_tcp_stamp_ms",
                         "planner_states", "planner_stamp_ms", "global_active", "robot_mode", "powered_mask",
                         "head_check", "head_reason")}}

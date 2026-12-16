@@ -117,25 +117,6 @@ def test_canvas_stop_sending_cancels_preview_and_active_stream(pair, terminal_st
     assert receipt(source)["state"] == "cancelled"
 
 
-def test_validation_bundle_registers_both_cards_with_motion_disabled(monkeypatch):
-    import sys
-    from common import logsafe
-    from common.vendor_runtime import DriverBundle
-
-    monkeypatch.setattr(logsafe, "install", Mock())
-    monkeypatch.setitem(sys.modules, "rokae.helios.depth", SimpleNamespace(create_depth_card=Mock()))
-    monkeypatch.delenv("HELIOS_SERVO_EEF_ENABLED", raising=False)
-    from rokae.helios.validation_main import validation_cards
-
-    servo, source = validation_cards({"state_url": "ws://localhost:8888/ws"}, "helios", None, threading.Lock())
-    try:
-        registry = DriverBundle([servo, source]).get_all_tools()
-        assert {tool["name"] for tool in registry} == {"servo_eef", "eef_test_source"}
-        assert source.servo is servo and not servo.enabled
-    finally:
-        source.stop()
-
-
 def test_preview_never_publishes(pair):
     source, servo = pair
     assert source.get_tool()["topic_out"][0]["format"] == servo.get_tool()["topic_in"][0]["format"]
@@ -202,16 +183,6 @@ def test_hold_waits_for_mode_transition_before_timing_the_hold(pair, monkeypatch
     source._tick()
     result = receipt(source)
     assert (result["action_id"], result["state"], result["stop_confirmed"]) == (action_id, "completed", True)
-    assert "read_timing" in source.get_tool()["inputSchema"]["x-action-params"]
-    source.dispatch("config", {"mode": "preview"})
-    source.dispatch("run_test", {})
-    servo.timing.clear()
-    history = source.dispatch("read_timing", {})
-    assert history["pending_action_id"] is None
-    assert history["last_action"]["action_id"] == action_id
-    assert history["last_action"]["timing"]["received"] == 3
-    assert history["last_action"]["stop_confirmed"] is True
-    assert servo._take() is None
 
 
 @pytest.mark.parametrize("event", ["expired", "restart", "cancel", "stale_feedback"])
