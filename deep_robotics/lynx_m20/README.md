@@ -99,6 +99,8 @@ to `bat1_*`/`bat2_*` respectively. The output topic and units are unchanged.
 ## HIKMICRO visible video
 
 Optional `inspection_camera` previews visible-light RTSP 102 with one `image/jpeg` output.
+The default static card catalogue omits this disabled optional camera;
+approved Pro configuration registers it through the live MCP tool list.
 Enable it in the approved Pro YAML and mount the credential JSON and device TLS certificate read-only.
 Use `start`, `info` and `stop`; no snapshot action or output is exposed.
 `thermal_camera` is a separate contribution in PR #764 and is not registered by this image.

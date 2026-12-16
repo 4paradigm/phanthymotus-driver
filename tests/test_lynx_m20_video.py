@@ -223,3 +223,22 @@ class VideoTests(unittest.TestCase):
                 self.assertEqual({f"/test/lynx_m20/{name}" for name in enabled}, ports)
                 self.assertEqual(enabled, {p.name for p in plugins if isinstance(p, Camera)})
                 self.assertEqual("start", core.method_calls[-1][0])
+
+    def test_pro_cameras_do_not_register_on_standard_model(self):
+        import yaml
+        from device import build_plugins
+
+        cfg = yaml.safe_load((DRIVER / "config.yaml").read_text(encoding="utf-8"))
+        cfg["battery"] = {"enabled": False}
+        for name in ("inspection_camera", "thermal_camera"):
+            if name in cfg:
+                cfg[name]["enabled"] = True
+        core = Mock()
+        nodes = SimpleNamespace(core=core, core_bridge=core, is_pro=False,
+                                robot=Mock(), close=Mock())
+        with patch("device.M20Nodes", return_value=nodes), \
+             patch.dict(os.environ, {"M20_MODEL_VARIANT": "standard"}, clear=True):
+            plugins = build_plugins(cfg, "test", Mock())
+        self.assertFalse(any(isinstance(plugin, Camera) for plugin in plugins))
+        core.create_publisher.assert_not_called()
+        core.start.assert_called_once()
