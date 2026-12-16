@@ -149,6 +149,11 @@ class TestQ5HeadGesture(unittest.TestCase):
         self.assertEqual(actions, {x["const"] for x in schema["properties"]["action"]["oneOf"]})
         self.assertEqual(actions, set(schema["x-action-params"]))
         self.assertIn("3–25°", schema["x-action-params"]["nod"]["description"])
+        self.assertEqual(schema["x-action-params"]["nod"]["params"], ["cycles", "nod_amplitude_deg", "speed"])
+        self.assertEqual(schema["x-action-params"]["shake"]["params"], ["cycles", "shake_amplitude_deg", "speed"])
+        self.assertEqual(schema["properties"]["nod_amplitude_deg"]["maximum"], 25.0)
+        self.assertEqual(schema["properties"]["shake_amplitude_deg"]["maximum"], 35.0)
+        self.assertNotIn("amplitude_deg", schema["properties"])
         self.assertIn("head_gesture", (DRIVER / "config.yaml").read_text(encoding="utf-8"))
         self.assertIn("name: head_gesture", (DRIVER / "driver.yaml").read_text(encoding="utf-8"))
         self.assertIn("COPY head_gesture.py /work/head_gesture.py", (DRIVER / "Dockerfile").read_text(encoding="utf-8"))
@@ -185,7 +190,7 @@ class TestQ5HeadGesture(unittest.TestCase):
         ids = []
         with patch.object(hg, "_acp_notify") as notify:
             for _ in range(2):
-                res = plugin.dispatch("nod", {"cycles": 1, "amplitude_deg": 5.0, "speed": "fast",
+                res = plugin.dispatch("nod", {"cycles": 1, "nod_amplitude_deg": 5.0, "speed": "fast",
                                               "action_id": "caller-supplied-id"})
                 self.assertTrue(res["ok"])
                 self.assertNotEqual(res["action_id"], "caller-supplied-id")
@@ -198,7 +203,7 @@ class TestQ5HeadGesture(unittest.TestCase):
     def test_nod_executes_within_step_limit_and_verifies_feedback(self):
         plugin, client, router = self._make()
         with patch.object(hg, "_acp_notify") as notify:
-            res = plugin.dispatch("nod", {"cycles": 1, "amplitude_deg": 8.0, "speed": "fast"})
+            res = plugin.dispatch("nod", {"cycles": 1, "nod_amplitude_deg": 8.0, "speed": "fast"})
             self.assertTrue(res["ok"])
             self._wait_idle(plugin)
 
@@ -220,7 +225,7 @@ class TestQ5HeadGesture(unittest.TestCase):
     def test_shake_three_cycles_preserves_initial_pose(self):
         plugin, _, router = self._make(yaw=0.1, pitch=0.15)
         with patch.object(hg, "_acp_notify") as notify:
-            res = plugin.dispatch("shake", {"cycles": 3, "amplitude_deg": 12.0, "speed": "fast", "action_id": "shake-3"})
+            res = plugin.dispatch("shake", {"cycles": 3, "shake_amplitude_deg": 12.0, "speed": "fast", "action_id": "shake-3"})
             self.assertTrue(res["ok"])
             self._wait_idle(plugin)
 
@@ -237,7 +242,7 @@ class TestQ5HeadGesture(unittest.TestCase):
     def test_nod_from_nonzero_initial_pose_returns_to_origin(self):
         plugin, _, router = self._make(yaw=-0.2, pitch=0.2)
         with patch.object(hg, "_acp_notify") as notify:
-            res = plugin.dispatch("nod", {"cycles": 1, "amplitude_deg": 6.0, "speed": "fast", "action_id": "nod-nz"})
+            res = plugin.dispatch("nod", {"cycles": 1, "nod_amplitude_deg": 6.0, "speed": "fast", "action_id": "nod-nz"})
             self.assertTrue(res["ok"])
             self._wait_idle(plugin)
 
@@ -249,7 +254,7 @@ class TestQ5HeadGesture(unittest.TestCase):
     def test_rejects_trajectory_exceeding_urdf_limit_from_current_pitch(self):
         # Current pitch = +34 deg; nodding +8 deg down hits +42 deg > +40.1 deg URDF limit.
         plugin, _, router = self._make(pitch=math.radians(34.0))
-        res = plugin.dispatch("nod", {"cycles": 1, "amplitude_deg": 8.0})
+        res = plugin.dispatch("nod", {"cycles": 1, "nod_amplitude_deg": 8.0})
         self.assertFalse(res["ok"])
         self.assertEqual(res["code"], "LIMIT_EXCEEDED")
         self.assertEqual(router.published, [])
@@ -263,7 +268,7 @@ class TestQ5HeadGesture(unittest.TestCase):
                 with patch.object(hg, "_acp_notify") as notify:
                     res = plugin.dispatch(
                         "shake",
-                        {"cycles": 5, "amplitude_deg": 20.0, "speed": "slow", "action_id": f"{stop_action}-1"},
+                        {"cycles": 5, "shake_amplitude_deg": 20.0, "speed": "slow", "action_id": f"{stop_action}-1"},
                     )
                     self.assertTrue(res["ok"])
                     time.sleep(0.08)
@@ -285,7 +290,7 @@ class TestQ5HeadGesture(unittest.TestCase):
             unblock_acp.wait(timeout=2.0)
 
         with patch.object(hg, "_acp_notify", side_effect=_slow_acp):
-            res = plugin.dispatch("shake", {"cycles": 5, "amplitude_deg": 20.0, "speed": "slow"})
+            res = plugin.dispatch("shake", {"cycles": 5, "shake_amplitude_deg": 20.0, "speed": "slow"})
             self.assertTrue(res["ok"])
             time.sleep(0.05)
             started = time.monotonic()
@@ -302,10 +307,10 @@ class TestQ5HeadGesture(unittest.TestCase):
     def test_duplicate_call_rejected_without_releasing_active_router_lease(self):
         plugin, _, router = self._make(publish_rate_hz=20.0)
         with patch.object(hg, "_acp_notify") as notify:
-            first = plugin.dispatch("shake", {"cycles": 3, "amplitude_deg": 15.0, "speed": "slow"})
+            first = plugin.dispatch("shake", {"cycles": 3, "shake_amplitude_deg": 15.0, "speed": "slow"})
             self.assertTrue(first["ok"])
             time.sleep(0.03)
-            second = plugin.dispatch("nod", {"cycles": 1, "amplitude_deg": 5.0})
+            second = plugin.dispatch("nod", {"cycles": 1, "nod_amplitude_deg": 5.0})
             self.assertFalse(second["ok"])
             self.assertEqual(second["code"], "MOTION_IN_PROGRESS")
             # Active lease must remain held by head_gesture until the first motion finishes.
@@ -321,7 +326,7 @@ class TestQ5HeadGesture(unittest.TestCase):
     def test_router_busy_by_other_card_returns_command_in_progress(self):
         plugin, _, router = self._make()
         self.assertTrue(router.acquire("arm_gesture"))
-        res = plugin.dispatch("nod", {"cycles": 1, "amplitude_deg": 6.0})
+        res = plugin.dispatch("nod", {"cycles": 1, "nod_amplitude_deg": 6.0})
         self.assertFalse(res["ok"])
         self.assertEqual(res["code"], "COMMAND_IN_PROGRESS")
         self.assertEqual(router.owner, "arm_gesture")
@@ -340,7 +345,7 @@ class TestQ5HeadGesture(unittest.TestCase):
 
         router._on_publish = _trip_estop
         with patch.object(hg, "_acp_notify") as notify:
-            res = plugin.dispatch("shake", {"cycles": 3, "amplitude_deg": 20.0, "speed": "slow", "action_id": "estop-1"})
+            res = plugin.dispatch("shake", {"cycles": 3, "shake_amplitude_deg": 20.0, "speed": "slow", "action_id": "estop-1"})
             self.assertTrue(res["ok"])
             self._wait_idle(plugin)
 
@@ -363,7 +368,7 @@ class TestQ5HeadGesture(unittest.TestCase):
 
         router._on_publish = _make_stale
         with patch.object(hg, "_acp_notify") as notify:
-            res = plugin.dispatch("nod", {"cycles": 2, "amplitude_deg": 8.0, "speed": "slow", "action_id": "stale-1"})
+            res = plugin.dispatch("nod", {"cycles": 2, "nod_amplitude_deg": 8.0, "speed": "slow", "action_id": "stale-1"})
             self.assertTrue(res["ok"])
             self._wait_idle(plugin)
 
@@ -377,7 +382,7 @@ class TestQ5HeadGesture(unittest.TestCase):
         plugin, client, router = self._make(settle_timeout_s=0.05)
         client.follow_commands = False  # Robot ignores commands; joint angles stay frozen at 0.
         with patch.object(hg, "_acp_notify") as notify:
-            res = plugin.dispatch("nod", {"cycles": 1, "amplitude_deg": 8.0, "speed": "fast", "action_id": "stuck-1"})
+            res = plugin.dispatch("nod", {"cycles": 1, "nod_amplitude_deg": 8.0, "speed": "fast", "action_id": "stuck-1"})
             self.assertTrue(res["ok"])
             self._wait_idle(plugin)
 
@@ -402,8 +407,8 @@ class TestQ5HeadGesture(unittest.TestCase):
         plugin, _, _ = self._make()
         self.assertEqual(plugin.dispatch("nod", {"cycles": 0})["code"], "INVALID_ARGUMENT")
         self.assertEqual(plugin.dispatch("nod", {"cycles": True})["code"], "INVALID_ARGUMENT")
-        self.assertEqual(plugin.dispatch("nod", {"amplitude_deg": 30.0})["code"], "INVALID_ARGUMENT")
-        self.assertEqual(plugin.dispatch("shake", {"amplitude_deg": 40.0})["code"], "INVALID_ARGUMENT")
+        self.assertEqual(plugin.dispatch("nod", {"nod_amplitude_deg": 30.0})["code"], "INVALID_ARGUMENT")
+        self.assertEqual(plugin.dispatch("shake", {"shake_amplitude_deg": 40.0})["code"], "INVALID_ARGUMENT")
         self.assertEqual(plugin.dispatch("nod", {"speed": "turbo"})["code"], "INVALID_ARGUMENT")
         self.assertIsNone(plugin.dispatch("tilt", {}))
 

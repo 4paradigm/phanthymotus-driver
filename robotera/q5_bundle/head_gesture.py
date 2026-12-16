@@ -162,14 +162,23 @@ class Plugin:
                         "default": 2,
                         "description": "点头或摇头次数，范围 [1, 5]，默认 2。",
                     },
-                    "amplitude_deg": {
+                    "nod_amplitude_deg": {
                         "type": "number",
-                        "title": "动作幅度 (度)",
+                        "title": "点头幅度 (度)",
+                        "minimum": _MIN_AMP_DEG,
+                        "maximum": _NOD_MAX_DEG,
+                        "multipleOf": 0.5,
+                        "default": 10.0,
+                        "description": "低头方向点头幅度，范围 [3, 25] 度，默认 10 度。",
+                    },
+                    "shake_amplitude_deg": {
+                        "type": "number",
+                        "title": "摇头幅度 (度)",
                         "minimum": _MIN_AMP_DEG,
                         "maximum": _SHAKE_MAX_DEG,
                         "multipleOf": 0.5,
                         "default": 10.0,
-                        "description": "nod 范围 [3, 25] 度（低头方向），shake 范围 [3, 35] 度（左右对称），默认 10 度。",
+                        "description": "左右对称摇头幅度，范围 [3, 35] 度，默认 10 度。",
                     },
                     "speed": {
                         "type": "string",
@@ -188,9 +197,9 @@ class Plugin:
                 "additionalProperties": False,
                 "x-action-params": {
                     "start": {"params": [], "description": "检查 ROS 连接与安全条件。"},
-                    "nod": {"params": ["cycles", "amplitude_deg", "speed"],
+                    "nod": {"params": ["cycles", "nod_amplitude_deg", "speed"],
                             "description": "从当前姿态向低头方向平稳点头并返回初始姿态（幅度 3–25°）。"},
-                    "shake": {"params": ["cycles", "amplitude_deg", "speed"],
+                    "shake": {"params": ["cycles", "shake_amplitude_deg", "speed"],
                               "description": "围绕当前朝向平稳左右摇头并返回初始姿态（幅度 3–35°）。"},
                     "reset": {"params": ["speed"], "description": "将偏航与俯仰双轴平滑回正至 0 rad。"},
                     "cancel": {"params": [], "description": "取消当前头势并保持当前位置。"},
@@ -393,15 +402,16 @@ class Plugin:
         if isinstance(raw_cycles, bool) or not isinstance(raw_cycles, int) or not 1 <= raw_cycles <= 5:
             return _failure("INVALID_ARGUMENT", "cycles must be an integer in [1, 5]")
 
+        amp_field = "nod_amplitude_deg" if action == "nod" else "shake_amplitude_deg"
         try:
-            amp = _finite_number(args.get("amplitude_deg", 10.0), "amplitude_deg")
+            amp = _finite_number(args.get(amp_field, 10.0), amp_field)
         except ValueError as exc:
             return _failure("INVALID_ARGUMENT", str(exc))
         max_amp = _NOD_MAX_DEG if action == "nod" else _SHAKE_MAX_DEG
         if not _MIN_AMP_DEG <= amp <= max_amp:
             return _failure(
                 "INVALID_ARGUMENT",
-                f"amplitude_deg for {action} must be in [{_MIN_AMP_DEG}, {max_amp}]",
+                f"{amp_field} must be in [{_MIN_AMP_DEG}, {max_amp}]",
                 min_deg=_MIN_AMP_DEG,
                 max_deg=max_amp,
             )
