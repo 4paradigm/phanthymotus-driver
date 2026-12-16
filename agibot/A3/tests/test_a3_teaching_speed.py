@@ -1,23 +1,17 @@
 """A3 Teaching previews and fixed playback speeds with a simulated Control card."""
 from pathlib import Path
 import sys
-import tempfile
 import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
-from agibot.A3.teaching import teaching_plugin
-from agibot.A3.tests.test_teaching import FakeControl
+from agibot.A3.tests.test_teaching import TeachingFixture
 from common.vendor_runtime import marked_strings
 
 
-class TeachingSpeedTests(unittest.TestCase):
+class TeachingSpeedTests(TeachingFixture):
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        self.control = FakeControl(Path(tmp.name) / "recordings")
-        self.service = teaching_plugin(self.control)
-        self.addCleanup(self.service.stop)
+        super().setUp()
         self.call = self.service.dispatch
         self.draft = {"draft_id": self.call("new", {})["id"]}
         self.call("record", self.draft)

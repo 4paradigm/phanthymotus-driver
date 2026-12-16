@@ -22,14 +22,15 @@ RUN python3 -c "import urllib.request; urllib.request.urlretrieve('${A3_AIMDK_UR
     echo "${A3_AIMDK_SHA256}  /tmp/a3_aimdk-3.2.0-py3-none-any.whl" | sha256sum -c - && \
     pip3 install --no-cache-dir -i ${PYPI_MIRROR} -r /tmp/agibot-a3-requirements.txt /tmp/a3_aimdk-3.2.0-py3-none-any.whl && \
     rm -f /tmp/agibot-a3-requirements.txt /tmp/a3_aimdk-3.2.0-py3-none-any.whl
-# ros-base lacks Pinocchio, Coal and EigenPy. These 14 locked packages are the
-# runtime dependencies of pin on CPython 3.10/arm64. Discard bundled C++ headers
-# in the install layer. Wheels also package identical versioned and unversioned
-# libraries. Preserve every loader path and only link exact metadata/content matches.
-RUN python3 -m pip install --no-cache-dir --require-hashes --only-binary=:all: -i ${PYPI_MIRROR} \
+# Keep the 14 locked numerical packages. Trim development files and non-runtime
+# ELF symbols before this layer is committed. Wheel aliases may have different
+# installation timestamps. Keep every library path and the dynamic symbol tables.
+RUN python3 -m pip install --no-cache-dir --no-compile --require-hashes --only-binary=:all: -i ${PYPI_MIRROR} \
       -r /tmp/agibot-a3-teleop-requirements.txt && \
-    rm -rf /usr/local/lib/python3.10/dist-packages/cmeel.prefix/include && \
-    hardlink --respect-xattrs --include '[.]so([.][0-9]+)*$' /usr/local/lib/python3.10/dist-packages/cmeel.prefix/lib && \
+    cd /usr/local/lib/python3.10/dist-packages && \
+    rm -rf cmeel.prefix/include cmeel.prefix/lib/cmake cmeel.prefix/lib/pkgconfig cmeel.prefix/lib/*.a && \
+    find cmeel.prefix/lib -type f -name '*.so*' -exec strip --strip-unneeded --preserve-dates {} + && \
+    hardlink --ignore-time --respect-xattrs --include '[.]so([.][0-9]+)*$' cmeel.prefix/lib && \
     python3 -m pip check && rm -f /tmp/agibot-a3-teleop-requirements.txt
 COPY audio_msgs/ /tmp/a3_ws/src/audio_msgs/
 COPY ros2_plugin_proto/ /tmp/a3_ws/src/ros2_plugin_proto/
@@ -70,6 +71,6 @@ COPY deploy/ /deploy/
 # logsafe scrubs them anyway, but the fleet contract (README_dev, 11 drivers)
 # is to keep raw rclpy output plain so every consumer sees identical records.
 ENV RMW_IMPLEMENTATION=rmw_fastrtps_cpp ROS_LOCALHOST_ONLY=0 PYTHONUNBUFFERED=1 RCUTILS_COLORIZED_OUTPUT=0 PYTHONPATH=/work
-RUN /bin/bash -c 'set -e; source /opt/ros/humble/setup.bash; source /tmp/a3_ws/install/setup.bash; python3 -m agibot.A3.teleop_selfcheck --image'
+RUN PYTHONDONTWRITEBYTECODE=1 /bin/bash -c 'set -e; source /opt/ros/humble/setup.bash; source /tmp/a3_ws/install/setup.bash; python3 -m agibot.A3.teleop_selfcheck --image'
 EXPOSE 15719
 CMD ["/bin/bash", "/work/agibot/A3/start.sh"]

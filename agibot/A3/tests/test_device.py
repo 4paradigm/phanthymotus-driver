@@ -506,17 +506,21 @@ class ToolInventoryTests(unittest.TestCase):
                         arm.dispatch("send", {"left": [0.] * 7, "duration_ms": 0})
                         self.assertEqual(len(arm.nodes.arm_command_pub.published), 1)
 
-    def test_service_switch_respects_running_motion_play_and_its_lock(self):
+    def _motion_pair(self):
         config = json.loads(json.dumps(BASE_CONFIG))
         config["plugins"]["teleop_control"] = {"enabled": True, "default_mode": "live"}
         config["plugins"]["motion_play"] = {"enabled": True}
-        with tempfile.TemporaryDirectory() as folder, \
-                patch("agibot.A3.teleop_motion_player._probe", return_value="active"), \
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        config["arm_output_lock"] = str(Path(folder.name) / "arm.lock")
+        plugins, transport = build_bundle_plugins(config)
+        return plugins["teleop_control"], plugins["motion_play"], transport
+
+    def test_service_switch_respects_running_motion_play_and_its_lock(self):
+        with patch("agibot.A3.teleop_motion_player._probe", return_value="active"), \
                 patch("agibot.A3.teleop_motion_player._request") as request, \
                 patch("agibot.A3.teleop_process.TeleopProcessCard._spawn") as spawn:
-            config["arm_output_lock"] = str(Path(folder) / "arm.lock")
-            plugins, _ = build_bundle_plugins(config)
-            card, motion = plugins["teleop_control"], plugins["motion_play"]
+            card, motion, _ = self._motion_pair()
             args = {"input_topic": "/teleop/command"}
             with motion._play_lock:
                 self.assertEqual(card.dispatch("start", args)["error"], "motion_play_busy")
@@ -527,13 +531,8 @@ class ToolInventoryTests(unittest.TestCase):
             self.assertFalse(motion._play_lock.locked())
 
     def test_failed_motion_reset_keeps_player_reserved_until_successful_retry(self):
-        config = json.loads(json.dumps(BASE_CONFIG))
-        config["plugins"]["teleop_control"] = {"enabled": True, "default_mode": "live"}
-        config["plugins"]["motion_play"] = {"enabled": True}
-        with tempfile.TemporaryDirectory() as folder, patch.object(device, "_acp_notify") as notify:
-            config["arm_output_lock"] = str(Path(folder) / "arm.lock")
-            plugins, transport = build_bundle_plugins(config)
-            card, motion = plugins["teleop_control"], plugins["motion_play"]
+        with patch.object(device, "_acp_notify") as notify:
+            card, motion, transport = self._motion_pair()
             motion._play_action_id = "ongoing"
             transport.responses["MotionCommandService"] = {"state": "CommonState_FAILURE"}
             with self.assertRaises(device.RpcError):
@@ -551,9 +550,6 @@ class ToolInventoryTests(unittest.TestCase):
             self.assertIsNone(motion._play_action_id)
 
     def test_live_teleop_cannot_switch_player_until_motion_reset_returns(self):
-        config = json.loads(json.dumps(BASE_CONFIG))
-        config["plugins"]["teleop_control"] = {"enabled": True, "default_mode": "live"}
-        config["plugins"]["motion_play"] = {"enabled": True}
         entered, reply = threading.Event(), threading.Event()
 
         def reset_rpc(**kwargs):
@@ -561,35 +557,32 @@ class ToolInventoryTests(unittest.TestCase):
             self.assertTrue(reply.wait(3.))
             return {"reset": "confirmed"}
 
-        with tempfile.TemporaryDirectory() as folder:
-            config["arm_output_lock"] = str(Path(folder) / "arm.lock")
-            plugins, _ = build_bundle_plugins(config)
-            card, motion = plugins["teleop_control"], plugins["motion_play"]
-            motion._play_action_id = "ongoing"
-            args = {"input_topic": "/teleop/command"}
+        card, motion, _ = self._motion_pair()
+        motion._play_action_id = "ongoing"
+        args = {"input_topic": "/teleop/command"}
 
-            def spawn():
-                card.process = types.SimpleNamespace(pid=None, poll=lambda: None, wait=lambda timeout: 0)
+        def spawn():
+            card.process = types.SimpleNamespace(pid=None, poll=lambda: None, wait=lambda timeout: 0)
 
-            with patch.object(device, "_acp_notify") as notify, \
-                    patch.object(motion.nodes.rpc, "send_motion_command", side_effect=reset_rpc), \
-                    patch.object(card.player, "set_running") as switch, \
-                    patch.object(card, "_spawn", side_effect=spawn), patch.object(card, "_signal_group"), \
-                    patch.object(card, "_rpc", side_effect=[{"state": "ready"}, {"state": "idle", "released": True}]), \
-                    ThreadPoolExecutor(max_workers=1) as pool:
-                reset = pool.submit(motion.dispatch, "reset", {})
-                try:
-                    self.assertTrue(entered.wait(2.))
-                    notify.assert_not_called()
-                    self.assertEqual(card.dispatch("start", args)["error"], "motion_play_busy")
-                    switch.assert_not_called()
-                finally:
-                    reply.set()
-                self.assertEqual(reset.result(timeout=2.), {"reset": "confirmed"})
-                notify.assert_called_once_with("ongoing", "cancelled", {"reason": "reset"}, "motion_play")
-                self.assertEqual(card.dispatch("start", args)["state"], "ready")
-                switch.assert_called_once_with(False)
-                card.stop()
+        with patch.object(device, "_acp_notify") as notify, \
+                patch.object(motion.nodes.rpc, "send_motion_command", side_effect=reset_rpc), \
+                patch.object(card.player, "set_running") as switch, \
+                patch.object(card, "_spawn", side_effect=spawn), patch.object(card, "_signal_group"), \
+                patch.object(card, "_rpc", side_effect=[{"state": "ready"}, {"state": "idle", "released": True}]), \
+                ThreadPoolExecutor(max_workers=1) as pool:
+            reset = pool.submit(motion.dispatch, "reset", {})
+            try:
+                self.assertTrue(entered.wait(2.))
+                notify.assert_not_called()
+                self.assertEqual(card.dispatch("start", args)["error"], "motion_play_busy")
+                switch.assert_not_called()
+            finally:
+                reply.set()
+            self.assertEqual(reset.result(timeout=2.), {"reset": "confirmed"})
+            notify.assert_called_once_with("ongoing", "cancelled", {"reason": "reset"}, "motion_play")
+            self.assertEqual(card.dispatch("start", args)["state"], "ready")
+            switch.assert_called_once_with(False)
+            card.stop()
 
     def test_image_packages_local_teaching_workbench(self):
         manifest = yaml.safe_load((DEVICE_DIR / "driver.yaml").read_text())

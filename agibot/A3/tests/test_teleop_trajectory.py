@@ -16,7 +16,7 @@ from agibot.A3.teleop_trajectory import Capture, MAX_BYTES, MAX_DURATION_NS, MAX
 from agibot.A3.skill_workbench.package import pack, unpack
 
 
-class TrajectoryFiles(unittest.TestCase):
+class TrajectoryFixture(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -26,8 +26,13 @@ class TrajectoryFiles(unittest.TestCase):
         self.capture.append(10, (0.,)*14)
         self.capture.append(10_000_010, (.005,) + (0.,)*13)
 
-    def test_workbench_package_round_trip_uses_fresh_local_names(self):
+
+class TrajectoryFiles(TrajectoryFixture):
+    def setUp(self):
+        super().setUp()
         self.store.save(self.capture)
+
+    def test_workbench_package_round_trip_uses_fresh_local_names(self):
         original = self.store.inspect(self.path.name)
         data = self.store.export_recording(original)
         self.assertEqual(data, self.path.read_bytes())
@@ -49,7 +54,6 @@ class TrajectoryFiles(unittest.TestCase):
         self.assertEqual(self.path.read_bytes(), data)
 
     def test_export_refuses_valid_recording_changed_since_inspection(self):
-        self.store.save(self.capture)
         inspected = self.store.inspect(self.path.name)
         self.capture.append(20_000_010, (0.,)*14)
         self.store.save(self.capture)
@@ -57,7 +61,6 @@ class TrajectoryFiles(unittest.TestCase):
             self.store.export_recording(inspected)
 
     def test_export_checksum_covers_written_field_order(self):
-        self.store.save(self.capture)
         original = json.loads(self.path.read_bytes())
         original.pop("sha256")
         value = {"frames": original.pop("frames"), **original}
@@ -68,7 +71,6 @@ class TrajectoryFiles(unittest.TestCase):
         self.assertEqual(self.store.load(self.store.import_recording(manifest, data)), self.capture.frames)
 
     def test_package_rejects_wrong_robot_or_schema_before_saving(self):
-        self.store.save(self.capture)
         data = self.path.read_bytes()
         current = self.store.compatibility()
         manifest = {"compatibility": current, "recording": {"schema": SCHEMA}}
@@ -83,7 +85,6 @@ class TrajectoryFiles(unittest.TestCase):
         self.assertEqual(self.store.names(), [self.path.name])
 
     def test_import_applies_local_integrity_and_motion_limits_before_saving(self):
-        self.store.save(self.capture)
         manifest = {"compatibility": self.store.compatibility(), "recording": {"schema": SCHEMA}}
         payload = json.loads(self.path.read_bytes())
         payload["frames"][1][1][0] = .02
@@ -96,7 +97,6 @@ class TrajectoryFiles(unittest.TestCase):
         self.assertEqual(self.store.names(), [self.path.name])
 
     def test_rejects_wrong_model_even_with_recomputed_checksum(self):
-        self.store.save(self.capture)
         payload = json.loads(self.path.read_text())
         payload.pop("sha256")
         payload["model_sha256"] = "0" * 64
@@ -108,8 +108,33 @@ class TrajectoryFiles(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "trajectory_model_mismatch"):
             self.store.load(self.path.name)
 
+    def test_file_limit_includes_checksum_and_applies_before_read_or_replace(self):
+        self.assertEqual(MAX_BYTES, 64 * 1024 * 1024)
+        raw = self.path.read_bytes()
+        manifest = {"compatibility": self.store.compatibility(), "recording": {"schema": SCHEMA}}
+        # 用小文件覆盖恰好等于上限、超出一个字节以及临时文件清理。
+        with patch.object(trajectory, "MAX_BYTES", len(raw)):
+            self.store.save(self.capture)
+            self.assertEqual(self.store.load(self.path.name), self.capture.frames)
+        with patch.object(trajectory, "MAX_BYTES", len(raw) - 1):
+            for method, args in ((self.store.load, (self.path.name,)), (self.store.save, (self.capture,)),
+                                 (self.store.import_recording, (manifest, raw))):
+                with self.subTest(method=method.__name__), self.assertRaisesRegex(ValueError, "trajectory_file_too_large"):
+                    method(*args)
+        self.assertEqual(list(self.store.directory.iterdir()), [self.path])
+        self.assertEqual(self.path.read_bytes(), raw)
+
+    def test_invalid_gaps_and_steps_do_not_replace_saved_recording(self):
+        original = self.path.read_bytes()
+        for gap, value, reason in ((0, 0., "time_gap"), (30_000_001, .001, "time_gap"),
+                                   (300_000_001, 0., "time_gap"), (10_000_000, .011, "joint_step")):
+            with self.subTest(gap=gap):
+                self.capture.frames[1] = (gap, (value,) + (0.,)*13)
+                with self.assertRaisesRegex(ValueError, "trajectory_" + reason):
+                    self.store.save(self.capture)
+                self.assertEqual(self.path.read_bytes(), original)
+
     def test_rejects_traversal_symlink_and_directory(self):
-        self.store.save(self.capture)
         link = self.path.parent / Capture().filename
         link.symlink_to(self.path)
         folder = self.path.parent / Capture().filename
@@ -123,7 +148,6 @@ class TrajectoryFiles(unittest.TestCase):
             self.store.load(folder.name)
 
     def test_rename_preserves_real_file_identity_contents_and_id_then_delete_only_it(self):
-        self.store.save(self.capture)
         old = self.path.name
         original = self.store.identity(old)
         raw = self.path.read_bytes()
@@ -149,7 +173,6 @@ class TrajectoryFiles(unittest.TestCase):
         return path
 
     def test_conflicts_use_trimmed_case_sensitive_titles_and_exclude_self_and_links(self):
-        self.store.save(self.capture)
         first, second = self._named_copy(" 测试A "), self._named_copy("测试A")
         lower = self._named_copy("测试a")
         link = self.path.with_name("a3-测试A-" + Capture().filename[3:])
@@ -170,7 +193,6 @@ class TrajectoryFiles(unittest.TestCase):
         self.assertEqual(self.store.conflicts(new, "新名"), [])
 
     def test_two_stores_cannot_create_the_same_title_concurrently(self):
-        self.store.save(self.capture)
         other = self._named_copy("旧名")
         ready = threading.Barrier(2)
 
@@ -191,7 +213,6 @@ class TrajectoryFiles(unittest.TestCase):
         self.assertCountEqual(results, [winner, "recording_name_exists"])
 
     def test_overwrite_keeps_target_name_and_moves_source_only_on_success(self):
-        self.store.save(self.capture)
         target = self._named_copy("抬臂")
         self.capture.append(20_000_010, (.008,) + (0.,) * 13)
         self.store.save(self.capture)
@@ -207,7 +228,6 @@ class TrajectoryFiles(unittest.TestCase):
         self.assertEqual(self.store.load(target.name), self.capture.frames)
 
     def test_overwrite_rechecks_source_and_target_after_conflict_scan(self):
-        self.store.save(self.capture)
         target = self._named_copy("示范")
         scan = self.store._names
         for path in (self.path, target):
@@ -222,7 +242,6 @@ class TrajectoryFiles(unittest.TestCase):
             self.assertTrue(self.path.exists() and target.exists())
 
     def test_overwrite_rejects_bad_paths_unnamed_targets_and_link_swaps(self):
-        self.store.save(self.capture)
         target = self._named_copy("示范")
         src, dst = self.path.name, target.name
         ids = self.store.identity(src), self.store.identity(dst)
@@ -245,7 +264,6 @@ class TrajectoryFiles(unittest.TestCase):
                 backup.rename(path)
 
     def test_mutations_reject_invalid_names_stale_confirmation_and_occupied_target(self):
-        self.store.save(self.capture)
         name = self.path.name
         original = self.store.identity(name)
         for title in (None, "", "  ", "../别的", "a/b", "x\\y", "a\nb", "a" * 49, "⭐"):
@@ -269,7 +287,6 @@ class TrajectoryFiles(unittest.TestCase):
         self.assertEqual(self.store.load(name), self.capture.frames)
 
     def test_mutations_reject_links_and_roll_back_failed_unlink(self):
-        self.store.save(self.capture)
         name = self.path.name
         identity = self.store.identity(name)
         link = self.path.with_name("a3-demo-" + name[3:])
@@ -296,6 +313,8 @@ class TrajectoryFiles(unittest.TestCase):
         self.assertTrue(hard.exists())
         self.assertTrue(self.path.exists())
 
+
+class CaptureTests(TrajectoryFixture):
     def test_ten_minutes_at_100hz_with_long_grip_pause_round_trip(self):
         self.assertEqual(MAX_DURATION_NS, 600_000_000_000)
         offset = 10
@@ -332,25 +351,6 @@ class TrajectoryFiles(unittest.TestCase):
             self.store._validate_frames(capture.frames + [(MAX_DURATION_NS, pose)])
         with self.assertRaisesRegex(ValueError, "trajectory_time$"):
             self.store._validate_frames([(0, pose), (MAX_DURATION_NS + 1, pose)])
-
-    def test_file_limit_includes_checksum_and_applies_before_read_or_replace(self):
-        self.assertEqual(MAX_BYTES, 64 * 1024 * 1024)
-        self.store.save(self.capture)
-        raw = self.path.read_bytes()
-        manifest = {"compatibility": self.store.compatibility(), "recording": {"schema": SCHEMA}}
-        # 用小文件覆盖恰好等于上限、超出一个字节以及临时文件清理。
-        with patch.object(trajectory, "MAX_BYTES", len(raw)):
-            self.store.save(self.capture)
-            self.assertEqual(self.store.load(self.path.name), self.capture.frames)
-        with patch.object(trajectory, "MAX_BYTES", len(raw) - 1):
-            with self.assertRaisesRegex(ValueError, "trajectory_file_too_large"):
-                self.store.load(self.path.name)
-            with self.assertRaisesRegex(ValueError, "trajectory_file_too_large"):
-                self.store.save(self.capture)
-            with self.assertRaisesRegex(ValueError, "trajectory_file_too_large"):
-                self.store.import_recording(manifest, raw)
-        self.assertEqual(list(self.store.directory.iterdir()), [self.path])
-        self.assertEqual(self.path.read_bytes(), raw)
 
     def test_batched_encoding_preserves_existing_checksum_and_bounded_preview(self):
         for i in range(2, 514):
@@ -448,14 +448,3 @@ class TrajectoryFiles(unittest.TestCase):
         self.capture.append(5, (0.,) * 14)
         self.assertEqual(self.capture.reason, "recording_resume_time_invalid")
         self.assertEqual(self.capture.frames, before)
-
-    def test_invalid_gaps_and_steps_do_not_replace_saved_recording(self):
-        self.store.save(self.capture)
-        original = self.path.read_bytes()
-        for gap, value, reason in ((0, 0., "time_gap"), (30_000_001, .001, "time_gap"),
-                                   (300_000_001, 0., "time_gap"), (10_000_000, .011, "joint_step")):
-            with self.subTest(gap=gap):
-                self.capture.frames[1] = (gap, (value,) + (0.,)*13)
-                with self.assertRaisesRegex(ValueError, "trajectory_" + reason):
-                    self.store.save(self.capture)
-                self.assertEqual(self.path.read_bytes(), original)

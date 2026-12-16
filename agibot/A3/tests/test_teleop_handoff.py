@@ -33,8 +33,7 @@ class PlayerHandoffTests(unittest.TestCase):
         self.addCleanup(self.card.stop)
 
     def spawn(self):
-        self.card.process = Mock(pid=11)
-        self.card.process.poll.return_value = None
+        self.card.process = Mock(pid=11, poll=Mock(return_value=None))
         self.card.epoch = "test_epoch"
 
     def request(self, action):
@@ -56,7 +55,9 @@ class PlayerHandoffTests(unittest.TestCase):
             self.assertEqual(self.player, "stopped")
         return {"state": "ready", "mode": "live"}
 
-    def start(self):
+    def start(self, player=None):
+        if player is not None:
+            self.player = player
         return self.card.dispatch("start", {"input_topic": "/teleop/command"})
 
     def play(self):
@@ -107,8 +108,7 @@ class PlayerHandoffTests(unittest.TestCase):
         self.assertEqual(self.operations, ["stop_app", "start_app"])
 
     def test_completed_project_always_enables_player_even_if_initially_off(self):
-        self.player = "stopped"
-        self.assertEqual(self.start()["state"], "ready")
+        self.assertEqual(self.start(player="stopped")["state"], "ready")
         self.assertFalse(self.operations)
         self.assertEqual(self.card.dispatch("stop", {})["state"], "idle")
         self.assertEqual(self.operations, ["start_app"])
@@ -127,25 +127,25 @@ class PlayerHandoffTests(unittest.TestCase):
         self.card.stop()
         self.assertEqual(self.operations, ["stop_app", "start_app"])
 
+    def _fail_start(self, *, output_active):
+        self.card._rpc.side_effect = [{"state": "error", "error": "bridge_failed", "output_active": output_active}]
+        self.assertEqual(self.start()["error"], "bridge_failed")
+        self.card.stop()
+
     def test_failed_start_only_rolls_back_a_player_this_attempt_stopped(self):
         for state, operations in (("active", ["stop_app", "start_app"]), ("stopped", [])):
             self.operations.clear()
             self.player = state
-            self.card._rpc.side_effect = [{"state": "error", "error": "bridge_failed", "output_active": False}]
-            self.assertEqual(self.start()["error"], "bridge_failed")
-            self.card.stop()
+            self._fail_start(output_active=False)
             self.assertEqual(self.operations, operations)
             self.assertIsNone(self.card.process)
 
     def test_conflicting_or_unknown_output_cannot_be_treated_as_released(self):
-        self.card._rpc.side_effect = [{"state": "error", "error": "bridge_failed", "output_active": True}]
-        self.assertEqual(self.start()["error"], "bridge_failed")
-        self.card.stop()
+        self._fail_start(output_active=True)
         self.assertEqual(self.operations, ["stop_app"])
 
     def test_unknown_player_state_does_not_start_project_or_issue_commands(self):
-        self.player = "unknown"
-        self.assertEqual(self.start()["error"], "motion_player_status_unverifiable")
+        self.assertEqual(self.start(player="unknown")["error"], "motion_player_status_unverifiable")
         self.card.stop()
         self.assertFalse(self.operations)
         self.card._rpc.assert_not_called()
@@ -276,38 +276,17 @@ class PlayerHandoffTests(unittest.TestCase):
         self.assertEqual([c.args[0] for c in self.card._rpc.call_args_list], ["start", "finish", "stop"])
         self.assertEqual(self.operations, ["stop_app", "start_app"])
 
-    def test_cancel_during_initial_start_uses_stop_receipt_before_enabling_player(self):
-        self.player = "stopped"
-        entered = threading.Event()
-
-        def rpc(action, args, timeout):
-            if action == "start":
-                entered.set()
-                self.assertTrue(self.card.cancel.wait(2.))
-            return self.rpc(action, args, timeout)
-
-        self.card._rpc.side_effect = rpc
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            starting = pool.submit(self.start)
-            self.assertTrue(entered.wait(2.))
-            self.card.stop()
-            self.assertEqual(starting.result(2.)["error"], "coordinator_request_cancelled")
-        self.assertEqual([c.args[0] for c in self.card._rpc.call_args_list], ["start", "stop"])
-        self.assertIsNone(self.card.process)
-        self.assertEqual(self.operations, ["start_app"])
-
-    def test_stop_while_live_bridge_is_loading_still_obtains_the_release_receipt(self):
-        entered = threading.Event()
-        interrupted = threading.Event()
-        self.card._signal_group.side_effect = lambda *args: interrupted.set()
+    def _cancel_initial_start(self, stop, *, loading_bridge=False):
+        entered, interrupted = threading.Event(), threading.Event()
+        if loading_bridge:
+            self.card._signal_group.side_effect = lambda *args: interrupted.set()
 
         def slow_start(action, args, timeout):
             if action == "start":
                 entered.set()
                 self.assertTrue(self.card.cancel.wait(2.))
-                # Model a coordinator still loading its live bridge when the
-                # normal 150 ms interrupt would close the RPC socket.
-                if interrupted.wait(.3):
+                # The normal 150 ms interrupt would close the RPC socket mid-load.
+                if loading_bridge and interrupted.wait(.3):
                     raise EOFError("startup_channel_closed")
             return self.rpc(action, args, timeout)
 
@@ -315,17 +294,26 @@ class PlayerHandoffTests(unittest.TestCase):
         with ThreadPoolExecutor(max_workers=1) as pool:
             starting = pool.submit(self.start)
             self.assertTrue(entered.wait(2.))
-            stopped = self.card.dispatch("stop", {})
+            stopped = stop()
             self.assertEqual(starting.result(2.)["error"], "coordinator_request_cancelled")
-        self.assertEqual(stopped["state"], "idle")
         self.assertEqual([c.args[0] for c in self.card._rpc.call_args_list], ["start", "stop"])
+        return stopped
+
+    def test_cancel_during_initial_start_uses_stop_receipt_before_enabling_player(self):
+        self.player = "stopped"
+        self._cancel_initial_start(self.card.stop)
+        self.assertIsNone(self.card.process)
+        self.assertEqual(self.operations, ["start_app"])
+
+    def test_stop_while_live_bridge_is_loading_still_obtains_the_release_receipt(self):
+        stopped = self._cancel_initial_start(lambda: self.card.dispatch("stop", {}), loading_bridge=True)
+        self.assertEqual(stopped["state"], "idle")
         self.assertEqual(self.operations, ["stop_app", "start_app"])
         self.card._rpc.side_effect = self.rpc
         self.assertEqual(self.start()["state"], "ready")
 
     def test_missing_replay_release_receipt_cannot_report_completion(self):
-        self.player = "stopped"
-        self.start()
+        self.start(player="stopped")
         self.card._rpc.side_effect = [{"state": "running"}, {"active": False, "reason": "replay_completed"}]
         action = self.play()
         self.card._rpc.side_effect = self.rpc
@@ -334,8 +322,7 @@ class PlayerHandoffTests(unittest.TestCase):
         self.assertFalse(self.operations)
 
     def test_unconfirmed_stop_blocks_service_restart_even_after_repeated_stop(self):
-        self.player = "stopped"
-        self.start()
+        self.start(player="stopped")
         self.released = False
         action = self.play()
         self.assertEqual(action["status"], "error")
@@ -346,8 +333,7 @@ class PlayerHandoffTests(unittest.TestCase):
         self.assertFalse(self.operations)
 
     def test_interrupted_coordinator_cannot_authorize_service_start(self):
-        self.player = "stopped"
-        self.start()
+        self.start(player="stopped")
         self.card.process.poll.return_value = 7
         self.assertEqual(self.card.info()["state"], "error")
         self.card.stop()
@@ -355,8 +341,7 @@ class PlayerHandoffTests(unittest.TestCase):
         self.assertFalse(self.operations)
 
     def test_idle_without_live_release_does_not_enable_service_switch(self):
-        self.player = "stopped"
-        self.start()
+        self.start(player="stopped")
         self.card._rpc.side_effect = None
         self.card._rpc.return_value = {"state": "idle"}
         self.assertEqual(self.card.dispatch("stop", {})["error"], "arm_stop_unconfirmed")

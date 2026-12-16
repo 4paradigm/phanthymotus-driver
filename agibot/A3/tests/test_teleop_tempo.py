@@ -2,46 +2,26 @@
 
 from pathlib import Path
 import sys
-import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
-from agibot.A3.teleop_output import ControlObservation, RobotReferenceBus
 from agibot.A3.teleop_replay import (COMPLETION_TIMEOUT, Replay, recording_speed_bounds,
                                      validate_speed_scale)
-
-
-def pose(left=0., right=0.):
-    return (left,) + (0.,) * 12 + (right,)
+from agibot.A3.tests.test_teleop_replay import ReplayFixture, pose
 
 
 def line(count=100, step=.001):
     return [(i * 10_000_000, pose(i * step)) for i in range(count + 1)]
 
 
-class ReplayTempoTest(unittest.TestCase):
-    def setUp(self):
-        directory = tempfile.TemporaryDirectory()
-        self.addCleanup(directory.cleanup)
-        self.now = 1_000_000_000
-        self.writes = []
-        self.bus = RobotReferenceBus(
-            publish=lambda _, q, *_rest: self.writes.append(q),
-            observe=lambda: ControlObservation("test", self.now, True, False, True, True, "clock"),
-            stop_strategy=lambda: {"confirmed": True}, clock_id="test", clock=lambda: self.now,
-            lock_path=Path(directory.name) / "arm.lock")
-        self.addCleanup(lambda: self.bus.release(self.bus.owner))
+class ReplayTempoTest(ReplayFixture):
+    def publish(self, names, positions, velocities, efforts):
+        self.last_position = positions
+        self.writes.append(positions)
 
     def start(self, frames, speed=1.):
         self.writes.clear()
         self.replay = Replay("demo", frames, self.bus, clock=lambda: self.now, speed_scale=speed)
-
-    def tick(self, ms=10, measured=None):
-        self.now += ms * 1_000_000
-        if measured is None:
-            measured = self.writes[-1] if self.writes else pose()
-        self.replay.tick(measured, self.now)
-        return self.replay.reason
 
     def test_invalid_initial_speed_never_claims_the_arms(self):
         for bad in (False, True, None, "1", 0, .499, 2.001, float("nan"), float("inf")):
@@ -116,21 +96,20 @@ class ReplayTempoTest(unittest.TestCase):
                 self.assertIsNone(self.bus.owner)
                 self.assertFalse(self.replay.speed_info()["active"])
 
-    def test_reversals_and_right_angle_turns_are_not_skipped_at_double_speed(self):
-        points = [pose(), pose(.002), pose(0.), pose(0., -.002), pose(.002, -.002)]
+    def assert_preserved_at_double_speed(self, points):
         self.start([(i * 10_000_000, p) for i, p in enumerate(points)], 2.)
         for _ in points:
             self.tick()
         self.assertEqual(self.writes, points)
         self.assertEqual(self.tick(), "replay_completed")
 
+    def test_reversals_and_right_angle_turns_are_not_skipped_at_double_speed(self):
+        points = [pose(), pose(.002), pose(0.), pose(0., -.002), pose(.002, -.002)]
+        self.assert_preserved_at_double_speed(points)
+
     def test_small_motion_on_another_axis_does_not_hide_a_corner(self):
         points = [pose(), (.002, 0., .0001) + (0.,) * 11, (.002, .002, .0002) + (0.,) * 11]
-        self.start([(i * 10_000_000, p) for i, p in enumerate(points)], 2.)
-        for _ in points:
-            self.tick()
-        self.assertEqual(self.writes, points)
-        self.assertEqual(self.tick(), "replay_completed")
+        self.assert_preserved_at_double_speed(points)
 
     def test_approach_is_unscaled_and_late_ticks_obey_actual_step_limit(self):
         self.start(line(step=.01), 2.)
@@ -175,11 +154,7 @@ class ReplayTempoTest(unittest.TestCase):
         self.start(frames, 2.)
         self.tick(30)
         expiry = self.replay._expires
-        for _ in range(7000):
-            if not self.replay.active:
-                break
-            self.tick(30)
-        self.assertEqual(self.replay.reason, "replay_completed")
+        self.finish_replay(ms=30, max_ticks=7000)
         self.assertEqual(self.replay._expires, expiry)
         self.assertEqual(self.writes.count(pose(.001)), 220 * 6)
 
@@ -189,11 +164,7 @@ class ReplayTempoTest(unittest.TestCase):
         started = self.now
         expiry = self.replay._expires
         self.assertEqual(expiry - started, 1_260_500_000_000)
-        for _ in range(40_010):
-            if not self.replay.active:
-                break
-            self.tick(30)
-        self.assertEqual(self.replay.reason, "replay_completed")
+        self.finish_replay(ms=30, max_ticks=40_010)
         self.assertGreater(self.now - started, 1_199_000_000_000)
         self.assertEqual(self.replay._expires, expiry)
         self.assertLess(expiry - started, COMPLETION_TIMEOUT * 1_000_000_000)

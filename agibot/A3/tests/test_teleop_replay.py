@@ -15,11 +15,13 @@ from agibot.A3.teleop_output import ControlObservation, RobotReferenceBus
 from agibot.A3.teleop_replay import COMPLETION_TIMEOUT, Replay
 
 
-def pose(angle=0.):
-    return (angle,) + (0.,) * 13
+def pose(left=0., right=0.):
+    return (left,) + (0.,) * 12 + (right,)
 
 
-class ReplayTest(unittest.TestCase):
+class ReplayFixture(unittest.TestCase):
+    """Drive Replay with a simulated clock, in-memory output and a temporary arm lock."""
+
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
@@ -28,7 +30,7 @@ class ReplayTest(unittest.TestCase):
         self.writes = []
         self.stop_ack = Mock(return_value={"confirmed": True})
         self.bus = RobotReferenceBus(
-            publish=lambda *args: self.writes.append(args),
+            publish=self.publish,
             observe=lambda: replace(self.state, observed_ns=self.now), stop_strategy=self.stop_ack,
             clock_id="test", clock=lambda: self.now, lock_path=Path(directory.name) / "arm.lock")
         self.addCleanup(self.cleanup)
@@ -37,16 +39,29 @@ class ReplayTest(unittest.TestCase):
         self.bus.stop_strategy = lambda: {"confirmed": True}
         self.bus.release(self.bus.owner)
 
-    def start(self, frames=((0, 0.), (10, .004))):
-        self.replay = Replay("demo", [(t * 1_000_000, pose(q)) for t, q in frames],
-                             self.bus, clock=lambda: self.now)
+    def publish(self, *command):
+        self.last_position = command[1]
+        self.writes.append(command)
 
     def tick(self, ms=10, measured=None, age=0):
         self.now += ms * 1_000_000
         if measured is None:
-            measured = self.writes[-1][1] if self.writes else pose()
+            measured = self.last_position if self.writes else pose()
         self.replay.tick(measured, self.now - age)
         return self.replay.status()["reason"]
+
+    def finish_replay(self, ms, max_ticks):
+        for _ in range(max_ticks):
+            if not self.replay.active:
+                break
+            self.tick(ms)
+        self.assertEqual(self.replay.reason, "replay_completed")
+
+
+class ReplayTest(ReplayFixture):
+    def start(self, frames=((0, 0.), (10, .004))):
+        self.replay = Replay("demo", [(t * 1_000_000, pose(q)) for t, q in frames],
+                             self.bus, clock=lambda: self.now)
 
     def test_first_pose_ramp_holds_and_completion_requires_new_feedback_and_confirmed_release(self):
         self.start(((0, 0.), (20, 0.), (30, .004)))
@@ -152,11 +167,7 @@ class ReplayTest(unittest.TestCase):
         began = self.now
         self.start([(i * 10, .2) for i in range(60_001)])
         self.tick(ms=15, measured=pose(-.2))
-        for _ in range(61_000):
-            if not self.replay.active:
-                break
-            self.tick(ms=15)
-        self.assertEqual(self.replay.reason, "replay_completed")
+        self.finish_replay(ms=15, max_ticks=61_000)
         self.assertEqual(self.replay.status()["frame"], 60_001)
         self.assertGreater(self.now - began, 900_000_000_000)
         self.assertLess(self.replay._expires - began, COMPLETION_TIMEOUT * 1_000_000_000)

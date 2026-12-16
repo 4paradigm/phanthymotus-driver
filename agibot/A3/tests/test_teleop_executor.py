@@ -5,6 +5,7 @@ import sys
 import threading
 import time
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 from agibot.A3.teleop_executor import ExecutionContext, OfflineBus, OfflineExecutor, OfflineTarget
@@ -17,11 +18,15 @@ class ExecutorTests(unittest.TestCase):
     def setUp(self):
         self.now = 10_000_000_000
         self.bus = OfflineBus()
-        self.executor = OfflineExecutor(self.bus, clock=lambda: self.now)
-        self.addCleanup(self.executor.close)
+        self.executor = self.make_executor(self.bus)
         self.token = IntentToken("session", 1, 1, ("pico", "headset", 1, 1), 1, self.now)
         self.context = ExecutionContext(self.token, (0.,)*14, self.now, 1,
                                         "MOTION", False, True, True)
+
+    def make_executor(self, bus, **options):
+        executor = OfflineExecutor(bus, clock=lambda: self.now, **options)
+        self.addCleanup(executor.close)
+        return executor
 
     def target(self, value=.2, **kwargs):
         positions = [0.]*14
@@ -31,6 +36,12 @@ class ExecutorTests(unittest.TestCase):
 
     def arm(self, **kwargs):
         self.executor.arm(replace(self.context, **kwargs))
+
+    def arm_with_target(self, **fields):
+        self.arm()
+        target = self.target(**fields)
+        self.executor.offer(target)
+        return target
 
     def tick(self, delta_ns=10_000_000):
         self.now += delta_ns
@@ -58,22 +69,18 @@ class ExecutorTests(unittest.TestCase):
                        {"estop": True}, {"controller_free": None}, {"engaged": False}):
             with self.assertRaises(ValueError):
                 self.arm(**fields)
-        other = OfflineExecutor(self.bus, clock=lambda: self.now)
-        self.addCleanup(other.close)
-        other.arm(self.context)
+        self.make_executor(self.bus).arm(self.context)
 
     def test_two_executors_cannot_own_same_bus(self):
         self.arm()
-        other = OfflineExecutor(self.bus, clock=lambda: self.now)
-        self.addCleanup(other.close)
+        other = self.make_executor(self.bus)
         with self.assertRaisesRegex(ValueError, "offline_resource_busy"):
             other.arm(self.context)
         self.executor.stop()
         other.arm(self.context)
 
     def test_full_joint_order_and_zero_velocity_effort(self):
-        self.arm()
-        self.executor.offer(self.target())
+        self.arm_with_target()
         frame = self.tick()
         self.assertEqual(frame.names, JOINT_NAMES)
         self.assertEqual(len(frame.positions), 14)
@@ -82,14 +89,12 @@ class ExecutorTests(unittest.TestCase):
         self.assertTrue(frame.offline)
 
     def test_no_frame_before_due_time(self):
-        self.arm()
-        self.executor.offer(self.target())
+        self.arm_with_target()
         self.assertIsNone(self.tick(9_999_999))
         self.assertIsNotNone(self.tick(1))
 
     def test_smooth_reference_and_rate_bound(self):
-        self.arm()
-        self.executor.offer(self.target(1.))
+        self.arm_with_target(value=1.)
         first = self.tick()
         self.assertAlmostEqual(first.positions[0], .005)
         second = self.tick()
@@ -97,17 +102,14 @@ class ExecutorTests(unittest.TestCase):
         self.assertLess(second.positions[0], 1.)
 
     def test_same_target_advances_without_new_input_or_deadline_refresh(self):
-        self.arm()
-        target = self.target()
-        self.executor.offer(target)
+        self.arm_with_target()
         a, b = self.tick(), self.tick()
         self.assertGreater(b.positions[0], a.positions[0])
         self.assertEqual(a.source_sequence, b.source_sequence)
         self.assertEqual(a.deadline_ns, b.deadline_ns)
 
     def test_only_latest_target_is_used(self):
-        self.arm()
-        self.executor.offer(self.target(.2))
+        self.arm_with_target(value=.2)
         first = self.tick()
         self.refresh()
         self.executor.offer(self.target(-.05))
@@ -116,24 +118,20 @@ class ExecutorTests(unittest.TestCase):
         self.assertEqual(second.source_sequence, self.context.token.sequence)
 
     def test_duplicate_target_does_not_extend_deadline(self):
-        self.arm()
-        original = self.target()
-        self.executor.offer(original)
+        original = self.arm_with_target()
         self.now += 1_000_000
         self.assertFalse(self.executor.offer(replace(original, deadline_ns=self.now+150_000_000)))
         self.assertEqual(self.executor.target.deadline_ns, original.deadline_ns)
 
     def test_expiry_never_emits_old_target(self):
-        self.arm()
-        self.executor.offer(self.target(deadline_ns=self.now+20_000_000))
+        self.arm_with_target(deadline_ns=self.now+20_000_000)
         self.assertIsNotNone(self.tick())
         self.assertIsNone(self.tick())
         self.assertEqual(self.executor.reason, "executor_target_expired")
         self.assertEqual(len(self.bus.frames), 1)
 
     def test_expiry_fault_retains_target_evidence_after_operator_pause(self):
-        self.arm()
-        self.executor.offer(self.target(deadline_ns=self.now+20_000_000))
+        self.arm_with_target(deadline_ns=self.now+20_000_000)
         self.tick()
         self.tick()
         fault = self.executor.status()["first_fault"]
@@ -145,8 +143,7 @@ class ExecutorTests(unittest.TestCase):
 
     def start_capture(self):
         capture = self.executor.capture = Capture()
-        self.arm()
-        self.executor.offer(self.target())
+        self.arm_with_target()
         self.tick()
         return capture
 
@@ -185,15 +182,13 @@ class ExecutorTests(unittest.TestCase):
         capture = self.start_capture()
         self.executor.pause("operator_not_engaged")
         self.context = replace(self.context, token=replace(self.token, generation=3))
-        self.arm()
-        self.executor.offer(self.target(deadline_ns=self.now + 10_000_000))
+        self.arm_with_target(deadline_ns=self.now + 10_000_000)
         self.assertIsNone(self.tick())
         self.executor.pause("operator_not_engaged")
         self.assertFalse(capture.paused)
         self.assertEqual(capture.reason, "executor_target_expired")
         self.context = replace(self.context, token=replace(self.token, generation=5))
-        self.arm()
-        self.executor.offer(self.target())
+        self.arm_with_target()
         self.assertIsNotNone(self.tick())
         self.assertEqual(len(capture.frames), 1)
 
@@ -206,31 +201,25 @@ class ExecutorTests(unittest.TestCase):
 
     def test_unconfirmed_release_ends_capture_and_retry_cannot_reopen_it(self):
         capture = self.start_capture()
-        release = self.bus.release
-        def failed_release(owner):
-            raise RuntimeError("simulated_stop_failure")
-        self.bus.release = failed_release
-        self.executor.pause("operator_not_engaged")
-        self.assertEqual(self.executor.state, "fault")
-        self.assertFalse(capture.paused)
-        self.assertEqual(capture.reason, "arm_stop_unconfirmed")
-        self.bus.release = release
+        with patch.object(self.bus, "release", autospec=True, side_effect=RuntimeError("simulated_stop_failure")):
+            self.executor.pause("operator_not_engaged")
+            self.assertEqual(self.executor.state, "fault")
+            self.assertFalse(capture.paused)
+            self.assertEqual(capture.reason, "arm_stop_unconfirmed")
         self.executor.pause("operator_not_engaged")
         self.assertIsNone(self.executor.lease)
         self.assertFalse(capture.status()["active"])
         self.assertFalse(capture.paused)
 
     def test_fresh_context_does_not_extend_installed_target(self):
-        self.arm()
-        self.executor.offer(self.target(deadline_ns=self.now+20_000_000))
+        self.arm_with_target(deadline_ns=self.now+20_000_000)
         self.tick()
         self.refresh()
         self.assertIsNone(self.tick())
         self.assertEqual(self.executor.reason, "executor_target_expired")
 
     def test_schedule_gap_stops_without_catchup(self):
-        self.arm()
-        self.executor.offer(self.target())
+        self.arm_with_target()
         self.assertIsNotNone(self.tick())
         self.assertIsNone(self.tick(30_000_001))
         self.assertEqual(self.executor.reason, "executor_schedule_gap")
@@ -238,42 +227,31 @@ class ExecutorTests(unittest.TestCase):
         self.assertEqual(self.executor.status()["max_gap_ns"], 30_000_001)
 
     def test_record_policy_counts_late_frames_without_pausing_or_catchup(self):
-        bus = OfflineBus()
-        executor = OfflineExecutor(bus, clock=lambda: self.now, gap_policy="record")
-        self.addCleanup(executor.close)
-        executor.arm(self.context)
-        executor.offer(self.target(1.))
-        self.now += 10_000_000
-        first = executor.tick()
-        self.now += 38_000_000
-        late = executor.tick()
+        self.executor = self.make_executor(self.bus, gap_policy="record")
+        self.arm_with_target(value=1.)
+        first = self.tick()
+        late = self.tick(38_000_000)
         self.assertIsNotNone(late)
-        self.assertEqual(executor.state, "simulating")
+        self.assertEqual(self.executor.state, "simulating")
         # dt capped at 20 ms: a 0.5 rad/s bound allows at most 0.01 rad.
         self.assertLessEqual(late.positions[0]-first.positions[0], .01+1e-12)
-        self.assertEqual(executor.status()["gap_counts"],
+        self.assertEqual(self.executor.status()["gap_counts"],
                          {"over_30ms": 1, "over_50ms": 0, "over_100ms": 0})
-        self.assertEqual(len(bus.frames), 2)
+        self.assertEqual(len(self.bus.frames), 2)
 
     def test_record_policy_still_halts_on_target_expiry(self):
-        bus = OfflineBus()
-        executor = OfflineExecutor(bus, clock=lambda: self.now, gap_policy="record")
-        self.addCleanup(executor.close)
-        executor.arm(self.context)
-        executor.offer(self.target(deadline_ns=self.now+50_000_000))
-        self.now += 10_000_000
-        self.assertIsNotNone(executor.tick())
-        self.now += 45_000_000
-        self.assertIsNone(executor.tick())
-        self.assertEqual(executor.reason, "executor_target_expired")
+        self.executor = self.make_executor(self.bus, gap_policy="record")
+        self.arm_with_target(deadline_ns=self.now+50_000_000)
+        self.assertIsNotNone(self.tick())
+        self.assertIsNone(self.tick(45_000_000))
+        self.assertEqual(self.executor.reason, "executor_target_expired")
 
     def test_invalid_gap_policy_rejected(self):
         with self.assertRaisesRegex(ValueError, "invalid_gap_policy"):
             OfflineExecutor(OfflineBus(), gap_policy="ignore")
 
     def test_delayed_tick_sends_one_frame_with_capped_step(self):
-        self.arm()
-        self.executor.offer(self.target(1.))
+        self.arm_with_target(value=1.)
         frame = self.tick(30_000_000)
         self.assertAlmostEqual(frame.positions[0], .01)
         self.assertEqual(len(self.bus.frames), 1)
@@ -281,8 +259,7 @@ class ExecutorTests(unittest.TestCase):
         self.assertIsNone(self.executor.tick())
 
     def test_scheduler_keeps_absolute_phase_after_late_wakeup(self):
-        self.arm()
-        self.executor.offer(self.target())
+        self.arm_with_target()
         self.assertIsNotNone(self.tick(15_000_000))
         self.assertEqual(self.executor.next_due_ns, 10_020_000_000)
         self.assertIsNotNone(self.tick(5_000_000))
@@ -322,8 +299,7 @@ class ExecutorTests(unittest.TestCase):
         self.assertIsNone(self.executor.lease)
 
     def test_invalid_target_clears_existing_target(self):
-        self.arm()
-        self.executor.offer(self.target())
+        self.arm_with_target()
         with self.assertRaisesRegex(ValueError, "invalid_reference_joints"):
             self.executor.offer(self.target(joints=(float("nan"),)*14))
         self.assertIsNone(self.tick())
@@ -332,25 +308,21 @@ class ExecutorTests(unittest.TestCase):
     def test_wrong_model_or_generation_cannot_send(self):
         for change in ({"model_sha256": "wrong"},
                        {"token": replace(self.token, generation=2)}):
-            bus = OfflineBus()
-            executor = OfflineExecutor(bus, clock=lambda: self.now)
-            self.addCleanup(executor.close)
+            executor = self.make_executor(OfflineBus())
             executor.arm(self.context)
             with self.assertRaises(ValueError):
                 executor.offer(self.target(**change))
-            self.assertEqual(len(bus.frames), 0)
+            self.assertEqual(len(executor.bus.frames), 0)
 
     def test_stale_feedback_invalidates_output(self):
-        self.arm()
-        self.executor.offer(self.target())
+        self.arm_with_target()
         stale = replace(self.context, feedback_ns=self.now-300_000_001)
         with self.assertRaisesRegex(ValueError, "executor_feedback_stale"):
             self.executor.update_context(stale)
         self.assertIsNone(self.tick())
 
     def test_context_generation_change_requires_explicit_rearm(self):
-        self.arm()
-        self.executor.offer(self.target())
+        self.arm_with_target()
         new = replace(self.context, token=replace(self.token, generation=2))
         with self.assertRaisesRegex(ValueError, "execution_generation_changed"):
             self.executor.update_context(new)
@@ -372,55 +344,46 @@ class ExecutorTests(unittest.TestCase):
         self.assertIsNotNone(self.tick())
 
     def test_clock_regression_fails_closed(self):
-        self.arm()
-        self.executor.offer(self.target())
+        self.arm_with_target()
         self.now -= 1
         self.assertIsNone(self.executor.tick())
         self.assertEqual(self.executor.state, "fault")
 
     def test_record_failure_does_not_advance_successful_reference(self):
-        class FailedBus(OfflineBus):
-            def record(self, owner, frame):
-                raise RuntimeError("simulated_record_failure")
-        executor = OfflineExecutor(FailedBus(), clock=lambda: self.now)
-        self.addCleanup(executor.close)
-        executor.arm(self.context)
-        executor.offer(self.target())
-        previous = executor.reference
-        self.now += 10_000_000
-        self.assertIsNone(executor.tick())
-        self.assertEqual(executor.reference, previous)
-        self.assertEqual(executor.sent_count, 0)
-        self.assertEqual(executor.reason, "simulated_record_failure")
+        with patch.object(self.bus, "record", autospec=True, side_effect=RuntimeError("simulated_record_failure")):
+            self.arm_with_target()
+            previous = self.executor.reference
+            self.assertIsNone(self.tick())
+        self.assertEqual(self.executor.reference, previous)
+        self.assertEqual(self.executor.sent_count, 0)
+        self.assertEqual(self.executor.reason, "simulated_record_failure")
 
     def test_stop_serializes_with_inflight_record(self):
         entered, release, stopped = threading.Event(), threading.Event(), threading.Event()
-        class BlockedBus(OfflineBus):
-            def record(self, owner, frame):
-                entered.set()
-                if not release.wait(2):
-                    raise RuntimeError("test_gate_timeout")
-                super().record(owner, frame)
-        bus = BlockedBus()
-        executor = OfflineExecutor(bus, clock=lambda: self.now)
-        self.addCleanup(executor.close)
-        executor.arm(self.context)
-        executor.offer(self.target())
+        record = self.bus.record
+
+        def blocked_record(owner, frame):
+            entered.set()
+            if not release.wait(2):
+                raise RuntimeError("test_gate_timeout")
+            record(owner, frame)
+
+        self.bus.record = blocked_record
+        self.arm_with_target()
         self.now += 10_000_000
-        tick = threading.Thread(target=executor.tick)
+        tick = threading.Thread(target=self.executor.tick)
         tick.start()
         self.assertTrue(entered.wait(1))
-        stop = threading.Thread(target=lambda: (executor.stop(), stopped.set()))
+        stop = threading.Thread(target=lambda: (self.executor.stop(), stopped.set()))
         stop.start()
         self.assertFalse(stopped.wait(.02))
         release.set()
         tick.join(2)
         stop.join(2)
         self.assertTrue(stopped.is_set())
-        count = len(bus.frames)
-        self.now += 10_000_000
-        self.assertIsNone(executor.tick())
-        self.assertEqual(len(bus.frames), count)
+        count = len(self.bus.frames)
+        self.assertIsNone(self.tick())
+        self.assertEqual(len(self.bus.frames), count)
 
     def test_closed_executor_cannot_restart(self):
         self.executor.close()

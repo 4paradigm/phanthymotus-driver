@@ -6,55 +6,21 @@ motion. Each run goes through the adapter's fresh preview/confirmation gate.
 """
 import copy
 import hashlib
-import http.client
 import json
 import os
 from pathlib import Path
 import re
-import ssl
 import stat
 import tempfile
 import threading
 import time
 from uuid import uuid4
-from urllib.parse import urlsplit
 
 from common.vendor_runtime import action_schema, tool
 from .package import pack, read_package, SCHEMA as PACKAGE_SCHEMA
 
 PROTOCOL = "motus.workbench/1"
 ASSET_SCHEMA = "motus.teaching.asset/1"
-
-
-def read_execution_policy(tool, instance_id, device_binding, asset_id, asset_binding):
-    """Read this asset's saved policy from the same-host Core; never grant it."""
-    url = urlsplit(os.environ.get('AGENT_CORE_URL', 'https://localhost:15678'))
-    if (url.hostname not in ('localhost', '127.0.0.1', '::1') or url.username or url.password
-            or url.path not in ('', '/') or url.query or url.fragment or url.scheme not in ('http', 'https')):
-        raise ValueError('execution_policy_requires_local_core')
-    kwargs = {'timeout': 3}
-    if url.scheme == 'https':
-        kwargs['context'] = ssl._create_unverified_context()  # host loopback, self-signed Core
-    cls = http.client.HTTPSConnection if url.scheme == 'https' else http.client.HTTPConnection
-    connection = cls(url.hostname, url.port, **kwargs)
-    try:
-        body = dict(tool=tool, instance_id=instance_id, device_binding=device_binding,
-                    asset_id=asset_id, asset_binding=asset_binding)
-        connection.request('POST', '/api/skills/package/execution/read', json.dumps(body),
-                           {'Content-Type': 'application/json'})
-        response = connection.getresponse()
-        raw = response.read(4097)
-        if response.status != 200 or len(raw) > 4096:
-            raise ValueError('execution_policy_unavailable')
-        payload = json.loads(raw)
-        policy = payload.get('data') if isinstance(payload, dict) else None
-        if (not isinstance(policy, dict) or type(policy.get('enabled')) is not bool
-                or policy.get('source') not in ('manual', 'skill')
-                or type(policy.get('binding_changed')) is not bool):
-            raise ValueError('invalid_execution_policy')
-        return policy
-    finally:
-        connection.close()
 
 
 class TeachingPlugin:
@@ -107,50 +73,38 @@ class TeachingPlugin:
             "inspect": (["draft_id"], "预览录制并比较当前姿态与回放起点"),
             "trial": (["draft_id", *confirmation], "预览或确认试运行当前录制"),
             "save": (["draft_id", "name", "description", "conditions", "phrase", "effect_confirmed"], "试运行成功且用户确认效果后保存技能"),
-            "run": (["asset_id", *confirmation], "执行已保存技能；先 preview。confirmation_required=false 时直接执行，否则检查本次用户确认。running 不是完成"),
-            "preview": (["asset_id"], "只读预览并检查此技能的自动执行设置；confirmation_required=false 时直接按返回参数执行，不再询问"),
+            "run": (["asset_id", *confirmation], "执行已保存技能。先预览并确认本次路径与双臂接管。running 表示已提交。"),
+            "preview": (["asset_id"], "只读预览技能，返回本次执行所需的预览编号和确认参数"),
             "stop": ([], "请求原控制器停止，读取 info 确认完成结果"),
+            "package_definition": (["asset_id"], "读取当前版本的技能调用说明，不执行动作"),
+            "export": (["asset_id"], "在设备保存完整动作包并返回文件路径，不执行动作"),
+            "import": (["package"], "检查上传的动作包并创建待验证草稿；随后打开录制技能继续试运行"),
+            "draft_list": ([], "列出本机待验证导入"),
+            "draft_open": (["draft_id"], "继续验证导入草稿，不执行动作"),
+            "name_recording": (["draft_id", "name", "execute", "preview_id"], "命名当前录制，重名时可确认覆盖"),
+            "delete_recording": (["filename", "execute", "preview_id"], "预览或确认删除未被技能引用的录制"),
         }
-        if hasattr(self.adapter, "compatibility"):
-            actions.update({"package_definition": (["asset_id"], "读取当前版本的技能调用说明，不执行动作"),
-                            "export": (["asset_id"], "在设备保存完整动作包并返回文件路径，不执行动作"),
-                            "import": (["package"], "检查上传的动作包并创建待验证草稿；随后打开录制技能继续试运行")})
-            actions.update({"draft_list": ([], "列出本机待验证导入"),
-                            "draft_open": (["draft_id"], "继续验证导入草稿，不执行动作")})
-        if getattr(self.adapter, "presentation", {}).get("manage_recordings"):
-            actions.update({
-                "name_recording": (["draft_id", "name", "execute", "preview_id"], "命名当前录制，重名时可确认覆盖"),
-                "delete_recording": (["filename", "execute", "preview_id"], "预览或确认删除未被技能引用的录制"),
-            })
-        persistent = hasattr(self.adapter, 'execution_binding')
-        if persistent:
-            actions['execution_binding'] = (['asset_id'], '读取设备及已验证动作的绑定，不执行动作')
         schema = action_schema(actions, fields)
         schema["additionalProperties"] = False
-        schema["x-resource"] = getattr(self.adapter, "resources", "arm")
+        schema["x-resource"] = self.adapter.resources
         schema["x-hooks"] = {"on_interrupt_motion": {"action": "stop"}}
         schema["x-stop"] = {"pending_flags": {"busy": True, "authority_released": False}}
-        schema["x-completion"] = {"actions": ["run"], "timeout": getattr(self.adapter, "completion_timeout", 610)}
+        schema["x-completion"] = {"actions": ["run"], "timeout": self.adapter.completion_timeout}
         schema["x-workbench"] = {"protocol": PROTOCOL, "kind": "skill-authoring",
                                  "title": "录制技能 · " + self.adapter.title, "entry": "ui", "actions": list(actions)}
-        if hasattr(self.adapter, "compatibility"):
-            schema["x-skill-package"] = {"schema": PACKAGE_SCHEMA, "persistent_execution": persistent}
+        schema["x-skill-package"] = {"schema": PACKAGE_SCHEMA, "persistent_execution": False}
         schema["properties"]["action"]["oneOf"] = [
             {"const": a, "title": {"ui": "录制技能", "run": "运行技能", "import": "导入动作包",
                                     "export": "导出动作包"}.get(a, a)} for a in actions]
         # Recording authoring stays in the workbench; file import/export also
         # use the ordinary canvas/LLM argument form.
-        public = ["start", "info", "preview", "run", "stop"]
-        if hasattr(self.adapter, "compatibility"):
-            public += ["import", "export"]
+        public = ["start", "info", "preview", "run", "stop", "import", "export"]
         schema["x-action-params"] = {a: schema["x-action-params"][a] for a in public}
         schema["x-action-params"]["preview"]["required"] = ["asset_id"]
         schema["x-action-params"]["run"]["required"] = ["asset_id", "execute", "preview_id"]
-        if "import" in public:
-            schema["x-action-params"]["import"]["required"] = ["package"]
-            schema["x-action-params"]["export"]["required"] = ["asset_id"]
-        definition = tool(self.name, "actuator", self.adapter.title + "：基于已验证示教录制的技能；保留原有速度、标定和设备绑定。", schema)
-        return [definition]
+        schema["x-action-params"]["import"]["required"] = ["package"]
+        schema["x-action-params"]["export"]["required"] = ["asset_id"]
+        return [tool(self.name, "actuator", self.adapter.title, schema)]
 
     def _validate(self, action, args):
         schema = self.get_tools()[0]["inputSchema"]
@@ -173,25 +127,6 @@ class TeachingPlugin:
     def _idle(self):
         if self.pending or self.adapter.info()["busy"]:
             raise RuntimeError("robot_busy_wait_for_completion")
-
-    def _execution_binding(self, asset_id=''):
-        def digest(value):
-            return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
-        result = {'device_binding': digest(self.adapter.execution_binding())}
-        if asset_id:
-            asset, recording = self._read_asset(asset_id)
-            if not asset.get('effect_confirmed') or asset.get('trial', {}).get('status') != 'completed':
-                raise ValueError('successful_trial_required')
-            result.update(asset_id=asset_id, asset_binding=digest({
-                'sha256': recording['sha256'], 'binding': recording['binding'], 'metadata': asset['metadata']}))
-        return result
-
-    def _execution_policy(self, args):
-        if not hasattr(self.adapter, 'execution_binding'):
-            return {'enabled': False, 'source': 'manual', 'binding_changed': False, 'supported': False}
-        binding = self._execution_binding(args.get('asset_id', ''))
-        policy = read_execution_policy(self.name, args.get('instance_id', ''), **binding)
-        return {**policy, 'supported': True}
 
     def _persist_draft(self):
         if not self.draft or not self.draft.get('imported'):
@@ -300,26 +235,21 @@ class TeachingPlugin:
     def _run(self, args):
         if not args.get("asset_id"):
             raise ValueError("missing_asset_id: 预览和正式执行均须传技能指令中的 asset_id；没有执行动作")
-        context = self.adapter.execution_context() if hasattr(self.adapter, 'execution_context') else None
         _, recording = self._read_asset(args["asset_id"])
-        policy = self._execution_policy(args)
-        automatic = policy.get('enabled') is True
         if args.get("execute") is True:
             if not args.get("preview_id"):
                 raise ValueError("missing_preview_id: 请保留 asset_id 并补齐本次预览的 preview_id；没有执行动作")
-            if automatic:
-                args = dict(args, workspace_clear=True, take_control=True,
-                            _execution_context=context)
-            elif args.get("workspace_clear") is not True or args.get("take_control") is not True:
+            if args.get("workspace_clear") is not True or args.get("take_control") is not True:
                 raise ValueError("user_confirmation_required: 请先询问用户本次路径、环境和双臂接管；不得自行将确认字段设为 true")
         result = self._play(recording, args, "run")
         if result.get("executed") is False:
-            result.update(asset_id=args["asset_id"], confirmation_required=not automatic,
-                          execution_policy=policy,
-                          next_step=("已允许自动执行，按 execution_arguments 执行，无需重复询问；预览不是动作完成" if automatic else
-                                     "询问用户本次活动空间、使用条件及双臂接管，得到确认后再执行；也可在技能详情设置自动执行"),
-                          execution_arguments={"asset_id": args["asset_id"], "execute": True,
-                              "preview_id": result["preview_id"], **({} if automatic else {"workspace_clear": False, "take_control": False})})
+            result.update(
+                asset_id=args["asset_id"], confirmation_required=True,
+                execution_policy={"enabled": False, "source": "manual", "binding_changed": False, "supported": False},
+                next_step="询问用户本次活动空间、使用条件及双臂接管，得到确认后再执行",
+                execution_arguments={"asset_id": args["asset_id"], "execute": True,
+                                     "preview_id": result["preview_id"], "workspace_clear": False, "take_control": False},
+            )
         return result
 
     def _asset_metadata(self, asset_id):
@@ -384,7 +314,7 @@ class TeachingPlugin:
         return {"skill": skill, "asset_id": asset_id}
 
     def _skill_definition(self, asset_id, metadata):
-        skill = {
+        return {
             "slug": "taught-" + asset_id, "name": metadata["name"],
             "oneLiner": metadata["phrase"], "description": metadata["description"],
             "category": "robotics", "version": "1.0.0", "requiredTools": [self.name],
@@ -392,12 +322,10 @@ class TeachingPlugin:
                 f"这是 {self.adapter.title} 的已示教录制技能，资产 ID：{asset_id}。\n"
                 f"用户描述：{metadata['description']}\n使用条件：{metadata['conditions']}\n"
                 f"1. 调用当前设备的 {self.name}.preview，参数：" + json.dumps({"asset_id": asset_id}) + "。\n"
-                "2. 预览成功没有执行动作。若 confirmation_required=false，驱动已核验此技能在当前卡片、设备和录制上的自动执行设置，"
-                "用户要求执行时直接使用返回的 execution_arguments，不再追问。若为 true，表示没有自动执行权限，不表示用户尚未在对话中确认。"
-                "先检查当前尚未执行的同一次请求：用户若已明确确认本次使用条件、移动路径、活动空间和双臂接管，不再重复询问；缺少确认时只询问缺少的条件并等待答复。"
-                "用户可在示教保存、导入启用或技能详情设置此技能的自动执行，停止项目和重启后仍保留。不得替用户修改自动执行设置。"
-                "仅在 confirmation_required=true 时，用户只说技能名称或‘抬手’不等于已确认环境与接管。未取得确认不得填写 true；已经明确确认时应据实填写 true，不得原样照抄预览中的 false。未执行不得播报动作已完成。\n"
-                f"3. confirmation_required=false 时直接调用 {self.name}.run 并原样传入 execution_arguments。仅当需要逐次确认时，取得确认后必须一次传齐：" + json.dumps({"asset_id": asset_id,
+                "2. 预览成功没有执行动作。每次执行都需要用户明确确认本次使用条件、移动路径、活动空间和双臂接管。"
+                "同一次尚未执行的请求中，用户已明确确认的条件无需重复询问。缺少确认时只询问缺少的条件并等待答复。"
+                "用户只说技能名称或‘抬手’不等于已确认环境与接管。未取得确认不得填写 true，已明确确认时应据实填写 true，不得原样照抄预览中的 false。未执行不得播报动作已完成。\n"
+                f"3. 取得确认后调用 {self.name}.run，必须一次传齐以下参数 " + json.dumps({"asset_id": asset_id,
                     "execute": True, "preview_id": "替换为本次预览返回的完整 preview_id", "workspace_clear": True,
                     "take_control": True}, ensure_ascii=False) + "。每次都带 asset_id，不能只传 preview_id。\n"
                 "4. 缺少参数只补齐该参数，不得换动作或猜测起点；等待用户答复导致预览过期时重新预览。重新预览不会抹掉用户对同一次尚未执行请求的明确确认。"
@@ -411,11 +339,9 @@ class TeachingPlugin:
                 "停止使用 stop 并等待完成结果。动作完成不等于任务效果成功，按需让用户确认。"
                 "本技能保持录制时环境和物体布置，不具有视觉泛化或物体定位能力。"
             ),
+            "compatibility": self.adapter.compatibility(),
+            "attachment": {"schema": PACKAGE_SCHEMA, "tool": self.name, "asset_id": asset_id},
         }
-        if hasattr(self.adapter, "compatibility"):
-            skill["compatibility"] = self.adapter.compatibility()
-            skill["attachment"] = {"schema": PACKAGE_SCHEMA, "tool": self.name, "asset_id": asset_id}
-        return skill
 
     def dispatch(self, action, args):
         self._validate(action, args)
@@ -425,8 +351,6 @@ class TeachingPlugin:
         if action == "ui":
             return {"protocol": PROTOCOL, "html": Path(__file__).with_name("workbench.html").read_text(encoding="utf-8")}
         with self.lock:
-            if action == 'execution_binding':
-                return self._execution_binding(args.get('asset_id', ''))
             if action == 'draft_list':
                 drafts = []
                 for path in (self.directory / 'drafts').glob('*.json'):
@@ -492,19 +416,15 @@ class TeachingPlugin:
                         "executed": False, "next_step": "选择「录制技能」打开工作台，检查并试运行；导入尚未执行动作。"}
             if action == "info":
                 status = self.adapter.info()
-                execution_policy = {'supported': hasattr(self.adapter, 'execution_binding')}
-                compatibility = None
-                if hasattr(self.adapter, "compatibility"):
-                    try:
-                        compatibility = self.adapter.compatibility()
-                    except (ValueError, KeyError):
-                        # Missing calibration must leave the check page usable.
-                        # Export/save still require the full compatibility data.
-                        pass
+                try:
+                    compatibility = self.adapter.compatibility()
+                except (ValueError, KeyError):
+                    # Keep the check page usable until the model is available.
+                    compatibility = None
                 if (status.get("recording") or {}).get("recording") and self.record_started is not None:
                     status["recording"]["elapsed_seconds"] = max(0, time.monotonic() - self.record_started)
                 return {**status, "title": self.adapter.title,
-                        "execution_policy": execution_policy,
+                        "execution_policy": {"supported": False},
                         "presentation": copy.deepcopy(self.adapter.presentation),
                         "compatibility": compatibility,
                         "busy": bool(self.pending) or status["busy"],
@@ -541,22 +461,7 @@ class TeachingPlugin:
             if action == "begin":
                 if draft.get("recording"):
                     raise ValueError("create_new_draft_to_record_again")
-                result = self.adapter.begin(args)
-                if result.get("state") == "running":
-                    draft["teleop_id"] = result["action_id"]
-                return result
-            if action == "record":
-                status = self.adapter.info()
-                if self.adapter.presentation.get("session_start") == "controller" and not draft.get("teleop_id"):
-                    if not status.get("can_record") or not status.get("session_id"):
-                        raise ValueError("live_mapped_teleop_required")
-                    draft["teleop_id"] = status["session_id"]
-                if not draft.get("teleop_id") or status.get("session_id") != draft["teleop_id"]:
-                    raise ValueError("start_teaching_teleop_first")
-                result = self.adapter.record()
-                self.record_started = time.monotonic()
-                draft["trial"] = None
-                return result
+                return self.adapter.begin(args)
             if action == "finish":
                 result = self.adapter.finish()
                 if result.get("complete"):

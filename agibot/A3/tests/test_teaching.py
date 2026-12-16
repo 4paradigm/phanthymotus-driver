@@ -34,6 +34,9 @@ class FakeControl:
     def info(self):
         return dict(self.status)
 
+    def reconnect(self):
+        self.status.update(state="ready", session_id="next", session={"mapped": True, "mapping_epoch": 8})
+
     @property
     def last_action(self):
         return self.status["last_action"]
@@ -95,7 +98,7 @@ class FakeControl:
         return self.info()
 
 
-class TeachingTests(unittest.TestCase):
+class TeachingFixture(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -104,8 +107,14 @@ class TeachingTests(unittest.TestCase):
 
     def load_service(self):
         self.service = teaching_plugin(self.control)
-        self.service.start()
         self.addCleanup(self.service.stop)
+
+
+class TeachingTests(TeachingFixture):
+    def load_service(self):
+        super().load_service()
+        self.store = self.control.store
+        self.service.start()
         self.bundle = DriverBundle([self.service])
 
     def call(self, action, **args):
@@ -174,12 +183,23 @@ class TeachingTests(unittest.TestCase):
             self.begin_recording()
         self.assertFalse(self.control.calls)
 
+    def test_package_import_and_manual_execution_contract(self):
+        tool, = self.bundle.get_all_tools()
+        schema = tool["inputSchema"]
+        package = schema["properties"]["package"]
+        self.assertEqual((package["format"], package["uploadTo"]), ("file", "mcp"))
+        self.assertEqual(schema["x-action-params"]["import"]["required"], ["package"])
+        self.assertEqual(schema["x-skill-package"], {"schema": "motus.teaching.package/1", "persistent_execution": False})
+        self.assertNotIn("execution_binding", schema["x-workbench"]["actions"])
+        with self.assertRaisesRegex(ValueError, "invalid_teaching_argument_auto_execute_verified"):
+            self.call("info", auto_execute_verified=True)
+
     def test_record_name_inspect_trial_save_reload_and_run(self):
         original = self.record()
         renamed = self.call("name_recording", draft_id=self.draft_id, name="抬右臂")
         filename = "a3-抬右臂-" + original.removeprefix("a3-")
         self.assertEqual((renamed["filename"], renamed["name"]), (filename, "抬右臂"))
-        self.assertEqual(self.control.store.names(), [filename])
+        self.assertEqual(self.store.names(), [filename])
         self.assertEqual(self.control.last_recording["filename"], filename)
         info = self.call("info")
         self.assertFalse(info["busy"])
@@ -222,6 +242,11 @@ class TeachingTests(unittest.TestCase):
             self.call("delete_recording", **self.delete_args(filename))
         preview = self.call("preview", asset_id=saved["asset_id"])
         self.assertFalse(preview["executed"])
+        self.assertTrue(preview["confirmation_required"])
+        self.assertFalse(preview["execution_policy"]["supported"])
+        for consent in ("workspace_clear", "take_control"):
+            with self.assertRaisesRegex(ValueError, "user_confirmation_required"):
+                self.call("run", **{**preview["execution_arguments"], consent: True})
         self.assertEqual(len(self.control.plays), 1)
         run = self.call("run", asset_id=saved["asset_id"], preview_id=preview["preview_id"],
                         execute=True, workspace_clear=True, take_control=True)
@@ -236,14 +261,14 @@ class TeachingTests(unittest.TestCase):
         saved = self.call("save", draft_id=self.draft_id, name="双臂演示",
                           conditions="活动空间畅通", effect_confirmed=True)
         package = self.call("export", asset_id=saved["asset_id"])
-        original = self.control.store.load(filename)
-        self.control = FakeControl(self.control.store.directory.parent / "other" / "recordings")
+        original = self.store.load(filename)
+        self.control = FakeControl(self.store.directory.parent / "other" / "recordings")
         self.load_service()
         imported = self.call("import", package=package["path"])
         draft = imported["draft"]
         self.assertTrue(imported["requires_local_trial"])
         self.assertIsNone(draft["trial"])
-        self.assertEqual(self.control.store.load(draft["recording"]["filename"]), original)
+        self.assertEqual(self.store.load(draft["recording"]["filename"]), original)
         with self.assertRaises((ValueError, RuntimeError)):
             self.call("name_recording", draft_id=draft["id"], name="改名")
         with self.assertRaisesRegex(ValueError, "successful_trial_required"):
@@ -252,50 +277,47 @@ class TeachingTests(unittest.TestCase):
         self.load_service()
         with self.assertRaises(DELETE_ERRORS):
             self.call("delete_recording", **self.delete_args(draft["recording"]["filename"]))
-        self.assertEqual(self.control.store.load(draft["recording"]["filename"]), original)
+        self.assertEqual(self.store.load(draft["recording"]["filename"]), original)
 
     def duplicate_title(self):
         source = self.record()
-        store = self.control.store
         original = Capture()
         original.frames = [(0, (0.,)*14), (10_000_000, (0.,)*14)]
-        store.save(original)
-        target = store.rename(original.filename, "抬手", store.identity(original.filename))
+        self.store.save(original)
+        target = self.store.rename(original.filename, "抬手", self.store.identity(original.filename))
         self.name_args = dict(name="抬手", draft_id=self.draft_id)
         return source, target
 
     def test_duplicate_title_can_be_changed_without_losing_either_recording(self):
         source, target = self.duplicate_title()
-        store = self.control.store
-        before = [store.identity(f) for f in (source, target)]
+        before = [self.store.identity(f) for f in (source, target)]
         warning = self.call("name_recording", **self.name_args)
         self.assertTrue(warning["conflict"])
         self.assertFalse(warning["executed"])
         self.assertEqual((warning["filename"], warning["frames"], warning["duration_seconds"]), (target, 2, .01))
-        self.assertEqual([store.identity(f) for f in (source, target)], before)
+        self.assertEqual([self.store.identity(f) for f in (source, target)], before)
         renamed = self.call("name_recording", draft_id=self.draft_id, name="另一次抬手")
         self.assertFalse(renamed["overwritten"])
-        self.assertCountEqual(store.names(), [target, renamed["filename"]])
+        self.assertCountEqual(self.store.names(), [target, renamed["filename"]])
         with self.assertRaisesRegex(ValueError, "覆盖确认"):
             self.call("name_recording", **self.name_args, execute=True, preview_id=warning["preview_id"])
-        self.assertEqual(store.identity(target), before[1])
+        self.assertEqual(self.store.identity(target), before[1])
 
     def test_overwrite_requires_fresh_confirmation_and_updates_draft_and_playback(self):
         source, target = self.duplicate_title()
-        store = self.control.store
-        frames = store.load(source)
+        frames = self.store.load(source)
         with self.assertRaisesRegex(ValueError, "覆盖确认"):
             self.call("name_recording", **self.name_args, execute=True)
         preview = self.call("name_recording", **self.name_args)
         confirm = dict(self.name_args, execute=True, preview_id=preview["preview_id"])
         with self.assertRaisesRegex(ValueError, "覆盖确认"):
             self.call("name_recording", **dict(confirm, preview_id="stale"))
-        self.assertCountEqual(store.names(), [source, target])
+        self.assertCountEqual(self.store.names(), [source, target])
         result = self.call("name_recording", **confirm)
         self.assertTrue(result["overwritten"])
         self.assertEqual(result["filename"], target)
-        self.assertEqual(store.names(), [target])
-        self.assertEqual(store.load(target), frames)
+        self.assertEqual(self.store.names(), [target])
+        self.assertEqual(self.store.load(target), frames)
         self.assertEqual(self.control.last_recording["filename"], target)
         self.assertEqual(self.call("inspect", draft_id=self.draft_id)["recording"]["filename"], target)
         with self.assertRaisesRegex(ValueError, "覆盖确认"):
@@ -304,22 +326,21 @@ class TeachingTests(unittest.TestCase):
 
     def test_overwrite_rechecks_both_files_and_cannot_turn_into_a_rename(self):
         source, target = self.duplicate_title()
-        store = self.control.store
         for change in (source, target, "expired", "removed"):
             preview = self.call("name_recording", **self.name_args)
             if change == "removed":
-                store.delete(target, store.identity(target))
+                self.store.delete(target, self.store.identity(target))
             elif change != "expired":
                 same = Capture()
-                same.filename, same.frames = change, store.load(change)
-                store.save(same)
+                same.filename, same.frames = change, self.store.load(change)
+                self.store.save(same)
             offset = 61 if change == "expired" else 0
             with self.subTest(change=change), patch("agibot.A3.teaching.time.monotonic",
                     return_value=time.monotonic()+offset), self.assertRaisesRegex(ValueError, "覆盖确认"):
                 self.call("name_recording", **self.name_args, execute=True, preview_id=preview["preview_id"])
-            self.assertIn(source, store.names())
+            self.assertIn(source, self.store.names())
             if change != "removed":
-                self.assertNotEqual(store.load(source), store.load(target))
+                self.assertNotEqual(self.store.load(source), self.store.load(target))
 
     def test_older_clip_replaces_latest_recording_metadata_until_deleted_or_superseded(self):
         def latest_recording():
@@ -348,7 +369,6 @@ class TeachingTests(unittest.TestCase):
 
     def test_skill_reference_and_ambiguous_old_names_offer_no_overwrite(self):
         source, target = self.duplicate_title()
-        store = self.control.store
         old = self.call("new", filename=target)
         self.draft_id = old["id"]
         self.call("trial", **self.preview())
@@ -361,35 +381,34 @@ class TeachingTests(unittest.TestCase):
         self.assertNotIn("preview_id", blocked)
         second = Capture()
         second.filename = "a3-抬手-" + second.filename[3:]
-        second.frames = store.load(target)
-        store.save(second)
+        second.frames = self.store.load(target)
+        self.store.save(second)
         ambiguous = self.call("name_recording", **args)
         self.assertIn("多段同名", ambiguous["reason"])
         self.assertNotIn("preview_id", ambiguous)
-        self.assertCountEqual(store.names(), [source, target, second.filename])
+        self.assertCountEqual(self.store.names(), [source, target, second.filename])
 
     def test_delete_requires_single_use_confirmation_and_clears_only_matching_draft(self):
         filename = self.record()
-        store = self.control.store
         other = Capture()
-        other.frames = store.load(filename)
-        store.save(other)
+        other.frames = self.store.load(filename)
+        self.store.save(other)
         self.control.calls.clear()
         wrong_file = self.delete_args(other.filename)
         with self.assertRaises(DELETE_ERRORS):
             self.call("delete_recording", **{**wrong_file, "filename": filename})
         args = self.delete_args(other.filename)
-        self.assertCountEqual(store.names(), [other.filename, filename])
+        self.assertCountEqual(self.store.names(), [other.filename, filename])
         result = self.call("delete_recording", **args)
         self.assertTrue(result["deleted"])
         self.assertEqual(result["filename"], other.filename)
-        self.assertEqual(store.names(), [filename])
+        self.assertEqual(self.store.names(), [filename])
         self.assertEqual(self.call("info")["draft"]["id"], self.draft_id)
-        store.save(other)  # Same name and digest must not make a consumed token valid.
+        self.store.save(other)  # Same name and digest must not make a consumed token valid.
         with self.assertRaises(DELETE_ERRORS):
             self.call("delete_recording", **args)
         self.call("delete_recording", **self.delete_args(filename))
-        self.assertEqual(store.names(), [other.filename])
+        self.assertEqual(self.store.names(), [other.filename])
         self.assertFalse(self.call("info")["draft"])
         self.assertIsNone(self.control.last_recording)
         self.assertFalse(self.control.calls)
@@ -408,15 +427,15 @@ class TeachingTests(unittest.TestCase):
                     self.call("delete_recording", **args)
         args = self.delete_args(filename)
         self.control.capture.frames[-1] = (10_000_000, (0.,)*14)
-        self.control.store.save(self.control.capture)
+        self.store.save(self.control.capture)
         with self.assertRaises(DELETE_ERRORS):
             self.call("delete_recording", **args)
-        self.assertEqual(self.control.store.load(filename), self.control.capture.frames)
+        self.assertEqual(self.store.load(filename), self.control.capture.frames)
         self.assertEqual(self.call("info")["draft"]["id"], self.draft_id)
 
     def test_delete_rejects_traversal_and_symlinks(self):
         filename = self.record()
-        path = self.control.store.directory / filename
+        path = self.store.directory / filename
         link = path.with_name(Capture().filename)
         link.symlink_to(path)
         for invalid in (f"../recordings/{filename}", str(path), link.name):
@@ -439,8 +458,7 @@ class TeachingTests(unittest.TestCase):
         original = self.begin_recording()
         self.control.capture.frames.clear()
         self.call("stop")
-        self.control.status.update(state="ready", session_id="next",
-                                   session={"mapped": True, "mapping_epoch": 8})
+        self.control.reconnect()
         info = self.call("info")
         self.assertEqual(info["draft"]["teleop_id"], "epoch")
         self.assertTrue(info["can_record"])
@@ -469,8 +487,7 @@ class TeachingTests(unittest.TestCase):
     def test_saved_capture_has_priority_over_new_session_and_completed_draft_is_immutable(self):
         filename = self.begin_recording()
         self.call("stop")
-        self.control.status.update(state="ready", session_id="next",
-                                   session={"mapped": True, "mapping_epoch": 8})
+        self.control.reconnect()
         self.control.calls.clear()
         self.assertFalse(self.call("info")["can_record"])
         with self.assertRaises(ValueError):
@@ -486,8 +503,7 @@ class TeachingTests(unittest.TestCase):
     def test_new_draft_cannot_finish_an_older_capture(self):
         filename = self.begin_recording()
         self.call("stop")
-        self.control.status.update(state="ready", session_id="next",
-                                   session={"mapped": True, "mapping_epoch": 8})
+        self.control.reconnect()
         new = self.call("new")
         self.assertTrue(self.call("info")["can_record"])
         with self.assertRaisesRegex(ValueError, "draft_changed"):
@@ -495,12 +511,12 @@ class TeachingTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "no_teaching_recording"):
             self.call("finish", draft_id=new["id"])
         self.call("record", draft_id=new["id"])
-        self.assertIn(filename, self.control.store.names())
+        self.assertIn(filename, self.store.names())
 
     def test_finish_retry_preserves_original_session_and_filename(self):
         filename = self.begin_recording()
         self.assertEqual(self.control.calls[-1], ("record_start", "epoch", {"expected_mapping": 7}))
-        with patch.object(self.control.store, "save", side_effect=OSError("disk_full")):
+        with patch.object(self.store, "save", side_effect=OSError("disk_full")):
             with self.assertRaisesRegex(ValueError, "disk_full"):
                 self.call("finish", draft_id=self.draft_id)
         self.assertIsNone(self.call("info")["draft"].get("recording"))
@@ -516,7 +532,7 @@ class TeachingTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "recording_changed"):
             self.call("finish", draft_id=self.draft_id)
         self.assertIsNone(self.control.capture.reason)
-        self.assertFalse(self.control.store.names())
+        self.assertFalse(self.store.names())
 
     def test_finish_recovers_already_saved_clip_without_touching_new_session(self):
         filename = self.begin_recording()
@@ -563,7 +579,7 @@ class TeachingTests(unittest.TestCase):
         replacement.filename = filename
         replacement.append(0, (0.,)*14)
         replacement.append(10_000_000, (0.,)*14)
-        self.control.store.save(replacement)
+        self.store.save(replacement)
         with self.assertRaisesRegex(ValueError, "recording_changed"):
             self.call("trial", **args)
         self.assertFalse(self.control.plays)
@@ -592,8 +608,7 @@ class TeachingTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "preview"):
             self.call("trial", **args)
         self.assertFalse(self.control.plays)
-        self.control.status.update(state="ready", session_id="next",
-                                   session={"mapped": True, "mapping_epoch": 8})
+        self.control.reconnect()
         result = self.call("trial", **self.preview())
         self.call("stop")
         self.service.observer.join(2)

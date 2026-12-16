@@ -60,20 +60,15 @@ class ProcessCardTests(unittest.TestCase):
         card = self.card()
         saved = {"filename": "previous.json", "complete": True}
         current = {"filename": "current.json", "complete": True}
-        with patch.object(card, "_interrupt"), patch.object(card, "_reap"), patch.object(
-                card, "_rpc", side_effect=[{"state": "idle", "last_recording": saved},
-                                           {"last_recording": None}, {"last_recording": current}]):
-            card.process = Mock()
-            card.process.poll.return_value = None
-            try:
-                card.stop()
-                card.process = Mock()
-                card.process.poll.return_value = None
-                card.epoch = "replacement"
-                self.assertEqual(card.info()["last_recording"], saved)
-                self.assertEqual(card.info()["last_recording"], current)
-            finally:
-                card.process = None
+        with patch.object(card, "_interrupt"), patch.object(card, "_reap"), \
+                patch.object(card, "process", Mock(poll=Mock(return_value=None))), \
+                patch.object(card, "_rpc", side_effect=[{"state": "idle", "last_recording": saved},
+                                                       {"last_recording": None}, {"last_recording": current}]):
+            card.stop()
+            card.process = Mock(poll=Mock(return_value=None))
+            card.epoch = "replacement"
+            self.assertEqual(card.info()["last_recording"], saved)
+            self.assertEqual(card.info()["last_recording"], current)
 
     def test_worker_cannot_resurrect_a_renamed_or_deleted_recording(self):
         card = self.card()
@@ -88,93 +83,90 @@ class ProcessCardTests(unittest.TestCase):
     def test_replay_notifies_once_after_response_and_reports_completed_status(self):
         card = self.card()
         card._signal_group = Mock()
-        card.process, card.epoch = Mock(), "mock"
+        card.epoch = "mock"
         done = threading.Event()
-        with patch.object(card, "_rpc", side_effect=[
+        with patch.object(card, "process", Mock()), patch.object(card, "_rpc", side_effect=[
                 {"state": "running"}, {"active": True},
                 {"active": False, "reason": "replay_completed", "frame": 5}]), \
                 patch("agibot.A3.teleop_process.acp_notify", side_effect=lambda *a, **kw: done.set()) as notify:
-            try:
-                reply = card.dispatch("play", {"filename": "example", "execute": True})
-                key = {"action_id": str(reply["action_id"])}
-                self.assertEqual(card.dispatch("play", {"filename": "other", "execute": True})["error"], "replay_active")
-                deadline = time.monotonic() + 1.
-                while time.monotonic() < deadline:
-                    final = card.dispatch("action_status", key)
-                    if final["status"] != "running":
-                        break
-                    time.sleep(.01)
-                self.assertEqual(final["status"], "completed")
-                self.assertEqual(final["result"]["frames"], 5)
-                card.response_sent(key["action_id"])
-                notify.assert_not_called()
-                card.response_sent(reply["action_id"])
-                self.assertTrue(done.wait(1.))
-                notify.assert_called_once_with(key["action_id"], "completed", final["result"],
-                                               "teleop_control", retries=2)
-            finally:
-                card.process = None
+            reply = card.dispatch("play", {"filename": "example", "execute": True})
+            key = {"action_id": str(reply["action_id"])}
+            self.assertEqual(card.dispatch("play", {"filename": "other", "execute": True})["error"], "replay_active")
+            deadline = time.monotonic() + 1.
+            while time.monotonic() < deadline:
+                final = card.dispatch("action_status", key)
+                if final["status"] != "running":
+                    break
+                time.sleep(.01)
+            self.assertEqual(final["status"], "completed")
+            self.assertEqual(final["result"]["frames"], 5)
+            card.response_sent(key["action_id"])
+            notify.assert_not_called()
+            card.response_sent(reply["action_id"])
+            self.assertTrue(done.wait(1.))
+            notify.assert_called_once_with(key["action_id"], "completed", final["result"],
+                                           "teleop_control", retries=2)
+
+    def _mock_session(self, epoch=None, reply=None):
+        card = TeleopProcessCard()
+        card.process, card.epoch = Mock(), epoch
+        card._rpc = Mock(return_value=reply)
+        if reply:
+            card._monitor_replay = Mock()
+        return card
 
     def test_removed_actions_cannot_reach_a_live_session(self):
-        card = TeleopProcessCard()
-        card.process, card.epoch = Mock(), "current"
+        card = self._mock_session("current")
         card.last_action = {"action_id": "clip", "status": "running"}
-        with patch.object(card, "_rpc") as rpc:
-            for action in ("set_speed", "speed_info", "player_status", "motion_player", "player_start", "player_stop"):
-                result = card.dispatch(action, {"execute": True, "speed_scale": .5})
-                self.assertEqual(result["error"], "unsupported_preview_action")
-                with self.assertRaisesRegex(ValueError, "unsupported_teaching_action"):
-                    card.teaching(action, "current", action_id="clip")
-            rpc.assert_not_called()
-            self.assertEqual(card.last_action, {"action_id": "clip", "status": "running"})
+        for action in ("set_speed", "speed_info", "player_status", "motion_player", "player_start", "player_stop"):
+            result = card.dispatch(action, {"execute": True, "speed_scale": .5})
+            self.assertEqual(result["error"], "unsupported_preview_action")
+            with self.assertRaisesRegex(ValueError, "unsupported_teaching_action"):
+                card.teaching(action, "current", action_id="clip")
+        card._rpc.assert_not_called()
+        self.assertEqual(card.last_action, {"action_id": "clip", "status": "running"})
 
     def test_control_play_without_explicit_true_never_calls_coordinator(self):
-        card = TeleopProcessCard()
-        card.process = Mock()
-        with patch.object(card, "_rpc") as rpc:
-            for extra in ({}, {"execute": False}, {"execute": None}, {"execute": 1}, {"execute": "true"}):
-                with self.subTest(extra=extra):
-                    result = card.dispatch("play", {"filename": "a", **extra})
-                    self.assertEqual(result["error"], "user_confirmation_required")
-            rpc.assert_not_called()
+        card = self._mock_session()
+        for extra in ({}, {"execute": False}, {"execute": None}, {"execute": 1}, {"execute": "true"}):
+            with self.subTest(extra=extra):
+                result = card.dispatch("play", {"filename": "a", **extra})
+                self.assertEqual(result["error"], "user_confirmation_required")
+        card._rpc.assert_not_called()
         self.assertIsNone(card.last_action)
 
     def test_confirmed_control_play_never_forwards_teaching_arguments(self):
-        card = TeleopProcessCard()
-        card.process = Mock()
+        card = self._mock_session(reply={"state": "running"})
         args = {"filename": "a", "execute": True}
-        with patch.object(card, "_rpc", return_value={"state": "running"}) as rpc, patch.object(card, "_monitor_replay"):
-            for speed in (.5, 2.):
-                self.assertEqual(card.dispatch("play", dict(args, speed_scale=speed))["error"],
-                                 "use_teaching_for_speed_scale")
-            rpc.assert_not_called()
-            result = card.dispatch("play", dict(args, expected_mapping="hidden", expected_checksum="old"))
-            rpc.assert_called_once_with("play", args, 25.)
-            self.assertEqual(result["action_id"], card.last_action["action_id"])
-            card.response_sent(result["action_id"])
+        for speed in (.5, 2.):
+            self.assertEqual(card.dispatch("play", dict(args, speed_scale=speed))["error"],
+                             "use_teaching_for_speed_scale")
+        card._rpc.assert_not_called()
+        result = card.dispatch("play", dict(args, expected_mapping="hidden", expected_checksum="old"))
+        card._rpc.assert_called_once_with("play", args, 25.)
+        self.assertEqual(result["action_id"], card.last_action["action_id"])
+        card.response_sent(result["action_id"])
 
     def test_teaching_play_forwards_only_confirmed_valid_speed_and_reports_applied_limit(self):
-        card = TeleopProcessCard()
-        card.process, card.epoch = Mock(), "current"
         args = {"filename": "a", "speed_scale": 2.}
         speed = {"speed_scale": 1.25, "requested_speed_scale": 2.}
-        with patch.object(card, "_rpc", return_value={"state": "running", "speed": speed}) as rpc, patch.object(
-                card, "_monitor_replay"):
-            self.assertEqual(card.teaching("play", "current", **args)["error"], "user_confirmation_required")
-            self.assertEqual(card.teaching("play", "current", filename="a", execute=True, speed_scale=float("nan"))["error"],
-                             "invalid_speed_scale")
-            rpc.assert_not_called()
-            result = card.teaching("play", "current", execute=True, **args)
-            rpc.assert_called_once_with("play", dict(args, execute=True), 25.)
-            self.assertEqual(result["speed_scale"], 1.25)
-            self.assertEqual(result["requested_speed_scale"], 2.)
-            self.assertEqual(result["action_id"], card.last_action["action_id"])
-            card.response_sent(result["action_id"])
+        card = self._mock_session("current", reply={"state": "running", "speed": speed})
+        self.assertEqual(card.teaching("play", "current", **args)["error"], "user_confirmation_required")
+        self.assertEqual(card.teaching("play", "current", filename="a", execute=True, speed_scale=float("nan"))["error"],
+                         "invalid_speed_scale")
+        card._rpc.assert_not_called()
+        result = card.teaching("play", "current", execute=True, **args)
+        card._rpc.assert_called_once_with("play", dict(args, execute=True), 25.)
+        self.assertEqual(result["speed_scale"], 1.25)
+        self.assertEqual(result["requested_speed_scale"], 2.)
+        self.assertEqual(result["action_id"], card.last_action["action_id"])
+        card.response_sent(result["action_id"])
 
     def test_stop_cancels_pending_replay_and_does_not_poll_a_new_process(self):
         card = self.card()
         done = threading.Event()
-        with patch.object(card, "_rpc", return_value={"state": "running"}) as rpc, \
+        with patch.object(card, "process", None), \
+                patch.object(card, "_rpc", return_value={"state": "running"}) as rpc, \
                 patch("agibot.A3.teleop_process.acp_notify", side_effect=lambda *a, **kw: done.set()) as notify:
             with card.lock:
                 card.epoch = "old"
@@ -183,12 +175,9 @@ class ProcessCardTests(unittest.TestCase):
                 card.epoch = "new"
                 card._signal_group = Mock()
                 card.process = Mock()
-            try:
-                self.assertTrue(done.wait(1.))
-                rpc.assert_not_called()
-                self.assertEqual(notify.call_args.args[1], "cancelled")
-            finally:
-                card.process = None
+            self.assertTrue(done.wait(1.))
+            rpc.assert_not_called()
+            self.assertEqual(notify.call_args.args[1], "cancelled")
 
     def _stop_during_rpc(self, action, *, blocked=False):
         card = self.card()
@@ -312,10 +301,9 @@ class ProcessCardTests(unittest.TestCase):
         args = {"input_topic": "/teleop/command"}
         started = card.dispatch("start", args)
         self.assertEqual(started["state"], "ready")
-        self.assertEqual(started["topic_in"], [
-            {"port_id": "command", "format": "data/teleop-cmd", "topic": "/teleop/command"}])
-        self.assertEqual(card.info()["topic_in"], [
-            {"port_id": "command", "format": "data/teleop-cmd", "topic": "/teleop/command"}])
+        topic = [{"port_id": "command", "format": "data/teleop-cmd", "topic": "/teleop/command"}]
+        self.assertEqual(started["topic_in"], topic)
+        self.assertEqual(card.info()["topic_in"], topic)
         pid = card.process.pid
         self.assertEqual(card.dispatch("start", args)["state"], "ready")
         self.assertEqual(card.process.pid, pid)
