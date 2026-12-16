@@ -552,6 +552,31 @@ class TestPantherTeleopTrajectory(unittest.TestCase):
         self.assertFalse(bundle.dispatch("panther_teaching", {"action": "check"})["ready"])
         self.assertEqual(device.prepared_live, [])
 
+    def test_workbench_english_catalog_covers_all_template_messages(self):
+        from common.skill_workbench import service
+
+        root = Path(service.__file__).parent
+        source = (root / "workbench.html").read_text(encoding="utf-8")
+        translations = json.loads((root / "en.json").read_text(encoding="utf-8"))
+        messages = set(service.WORKBENCH_MESSAGE.findall(source))
+        self.assertTrue(messages)
+        self.assertEqual(messages - translations.keys(), set())
+        self.assertEqual(service.workbench_html("zh"), source)
+        self.assertNotRegex(service.workbench_html("en"), r"[\u3400-\u9fff]")
+
+    def test_workbench_missing_translation_keeps_only_untranslated_message(self):
+        from common.skill_workbench import service
+
+        root = Path(service.__file__).parent
+        translations = json.loads((root / "en.json").read_text(encoding="utf-8"))
+        translations.pop("设备检查")
+        with mock.patch.object(service.json, "loads", return_value=translations):
+            html = service.workbench_html("en")
+        self.assertIn('lang="en"', html)
+        self.assertIn("设备检查", html)
+        self.assertIn("Device checks", html)
+        self.assertNotIn("设备与前置条件", html)
+
     def test_teaching_schema_covers_every_action_and_both_replay_completions(self):
         from panther_teaching import PantherTeaching
         control, _ = self.make_plugin()

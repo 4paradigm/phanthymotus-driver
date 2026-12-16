@@ -42,10 +42,10 @@
 
 | 文件 | 内容 |
 | --- | --- |
-| `service.py` | `TeachingPlugin`：工作台动作、草稿、试运行回执、资产保存、Skill 定义、从本机 Core 读逐技能执行策略 |
-| `package.py` | 动作包打包 / 解包：ZIP 只允许 `manifest.json`、`trajectory.jsonl` 两个条目，限制大小并校验 SHA |
-| `workbench.html` | 工作台页面，经 `ui` 动作返回 |
-| `../teaching.py` | G1 适配器：检查项、录制会话、回放、兼容性与可移植录制 |
+| [`service.py`](../../common/skill_workbench/service.py) | `TeachingPlugin`：工作台动作、草稿、试运行回执、资产保存、Skill 定义、从本机 Core 读逐技能执行策略 |
+| [`package.py`](../../common/skill_workbench/package.py) | 动作包打包 / 解包：ZIP 只允许 `manifest.json`、`trajectory.jsonl` 两个条目，限制大小并校验 SHA |
+| [`workbench.html`](../../common/skill_workbench/workbench.html) | 工作台页面，经 `ui` 动作返回 |
+| [`teaching.py`](teaching.py) | G1 适配器：检查项、录制会话、回放、兼容性与可移植录制 |
 
 数据位置：轨迹在 `teleop_control.data_dir/recordings/`，资产在 `skills/<uuid>.json`，导入草稿在 `skills/drafts/`，导出在 `skills/exports/`。资产和轨迹要一起备份。
 

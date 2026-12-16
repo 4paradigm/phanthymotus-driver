@@ -57,12 +57,17 @@ def read_execution_policy(tool, instance_id, device_binding, asset_id, asset_bin
         connection.close()
 
 
+WORKBENCH_MESSAGE = re.compile(r"""[^<>"'`{}\n]*[一-鿿][^<>"'`{}\n]*""")
+
+
 def workbench_html(language):
     html = Path(__file__).with_name("workbench.html").read_text(encoding="utf-8")
     if language != "en":
         return html
     translations = json.loads(Path(__file__).with_name("en.json").read_text(encoding="utf-8"))
-    return re.sub(r"""[^<>"'`{}\n]*[一-鿿][^<>"'`{}\n]*""", lambda m: translations[m.group()], html).replace('lang="zh"', 'lang="en"').replace('lang="zh-CN"', 'lang="en"')
+    # Keep the page usable if a new message precedes its translation.
+    html = WORKBENCH_MESSAGE.sub(lambda m: translations.get(m[0], m[0]), html)
+    return html.replace('lang="zh"', 'lang="en"').replace('lang="zh-CN"', 'lang="en"')
 
 
 class TeachingPlugin:
