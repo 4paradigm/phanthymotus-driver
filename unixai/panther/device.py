@@ -480,7 +480,7 @@ class PantherDevice:
 
     def _on_joints(self, msg) -> None:
         received = self._put("joints", msg)
-        self._publish_limited("joints", self._joints_payload(msg, received), 10.0)
+        self._publish_limited("joints", self._joints_payload(msg, received), 30.0)
 
     def _on_diagnostics(self, msg) -> None:
         self._put("diagnostics", msg)

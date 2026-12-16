@@ -35,6 +35,12 @@ STRUCTURED_POSITION_FIELDS = [
 ]
 SPEED_RATIOS = {f"{ratio:.1f}x": ratio for ratio in (1.0, 1.5, 2.0, 2.5, 3.0)}
 
+# Measured gear reduction of the three thumb joints on this hardware: they
+# travel slower than the four fingers at the same speed register value, so
+# their speed is scaled to make the whole hand arrive together. Every card
+# driving this hand must use the same table — see joint_speeds() below.
+THUMB_SPEED_SCALE = {0: 29.11 / 63.11, 1: 29.11 / 63.21, 9: 29.11 / 50.90}
+
 # These are reference values for this installation, not universal defaults.
 # Each side must have its own explicit calibration in the deployment config.
 # Values are 0..255 position units, not degrees.
@@ -44,6 +50,20 @@ RIGHT_FIST_POSE = [93, 255, 0, 0, 0, 0, 128, 128, 128, 255]
 
 def _named(values: list[int]) -> dict[str, int]:
     return dict(zip(JOINT_NAMES, values))
+
+
+def confirm_motion_ok(args: dict) -> bool:
+    """Only boolean True confirms motion; strings/numbers fail closed."""
+    return args.get("confirm_motion") is True
+
+
+def joint_speeds(base: int, *, thumb_scaling: bool = True) -> list[int]:
+    """Per-joint speed vector with the thumb joints gear-compensated."""
+    speeds = [base] * JOINT_COUNT
+    if thumb_scaling:
+        for joint, scale in THUMB_SPEED_SCALE.items():
+            speeds[joint] = max(1, round(base * scale))
+    return speeds
 
 
 @dataclass
@@ -477,7 +497,7 @@ class HandPlugin:
         return {"state": "running", "action_id": active["action_id"]}
 
     def dispatch(self, action: str, args: dict) -> dict | None:
-        if action in MOTION_ACTIONS and args.get("confirm_motion") is not True:
+        if action in MOTION_ACTIONS and not confirm_motion_ok(args):
             raise ValueError("confirm_motion must be true for every movement request")
         if action == "start":
             # Canvas lifecycle marker; opening a card must not move the hand.
@@ -558,7 +578,13 @@ def build_plugins(config: dict, namespace: str, ros2) -> list:
     gesture_config = config.get("plugins", {}).get("hand_gesture", {})
     if gesture_config.get("enabled", False):
         from gesture_device import GesturePlugin
+
         plugins.append(GesturePlugin(hand, gesture_config))
+    imitate_config = config.get("plugins", {}).get("hand_imitate", {})
+    if imitate_config.get("enabled", False):
+        from hand_imitate import HandImitatePlugin
+
+        plugins.append(HandImitatePlugin(hand, imitate_config, ros2))
     tactile_config = config.get("plugins", {}).get("hand_tactile", {})
     if tactile_config.get("enabled", False):
         from lite_tactile import LiteTactilePlugin
@@ -582,6 +608,12 @@ class MultiHandPlugin:
         self._bus_lock = threading.RLock()
         self._serial_ports: dict[str, _SerialPort] = {}
         self._serial_port_lock = threading.RLock()
+        # One command lock for every card on this RS-485 bus, owned here.
+        # Cards register through register_motion_peer / register_stream_peer
+        # rather than assigning attributes on this object.
+        self._command_lock = threading.RLock()
+        self._motion_peers: list = []
+        self._stream_peers: list = []
         self._tactile_ports: dict[str, str] = {}
         self._tactile_retry_at: dict[str, float] = {}
         self._bindings: dict[str, str] = {}
@@ -594,6 +626,12 @@ class MultiHandPlugin:
     def _connection(self, **overrides) -> L20LiteConnection:
         return L20LiteConnection({**self.config, **overrides}, ports=self._serial_ports,
                                  port_lock=self._serial_port_lock)
+
+    def open_connection(self, side: str, port: str) -> L20LiteConnection:
+        """Connection for another card on this bus. It must come from here:
+        one serial descriptor per physical port, refcounted and retired in
+        one registry, is what keeps two cards off the same RS-485 line."""
+        return self._connection(side=side, serial_port=port)
 
     def get_tool(self) -> dict:
         definition = self._legacy.get_tool()
@@ -650,10 +688,8 @@ class MultiHandPlugin:
             for port in self._ports():
                 if deadline is not None:
                     _remaining_time(deadline)
-                existing = next((controller.connection for controller in
-                                 [self._legacy, *self._controllers.values()]
-                                 if controller.connection._client is not None
-                                 and os.path.realpath(controller.connection.port) == port), None)
+                existing = next((connection for connection in self._all_open_connections()
+                                 if os.path.realpath(connection.port) == port), None)
                 connection = existing or self._connection(serial_port=port)
                 try:
                     sides = connection.detect_sides(deadline=deadline)
@@ -753,6 +789,55 @@ class MultiHandPlugin:
         return port, results
 
     def dispatch(self, action: str, args: dict) -> dict | None:
+        with self._command_lock:
+            if action in MOTION_ACTIONS:
+                if not confirm_motion_ok(args):
+                    raise ValueError("confirm_motion must be true for every movement request")
+                if self.is_moving():
+                    raise RuntimeError("another hand/gesture motion is active")
+                self.preempt_streams(f"hand.{action}")
+            return self._dispatch(action, args)
+
+    @property
+    def command_lock(self) -> threading.RLock:
+        """Serializes explicit motion against streaming cards on this bus."""
+        return self._command_lock
+
+    def register_motion_peer(self, peer) -> None:
+        """A card running discrete motions on this hand; blocks other motion."""
+        with self._lock:
+            if peer not in self._motion_peers:
+                self._motion_peers.append(peer)
+
+    def register_stream_peer(self, peer) -> None:
+        """A card streaming positions; pre-empted by explicit motion instead."""
+        with self._lock:
+            if peer not in self._stream_peers:
+                self._stream_peers.append(peer)
+
+    def preempt_streams(self, reason: str) -> None:
+        """Explicit motion outranks a stream: pause every streaming card."""
+        with self._lock:
+            peers = list(self._stream_peers)
+        for peer in peers:
+            peer.pause_all_streams(reason)
+
+    def is_moving(self) -> bool:
+        """True while a discrete motion holds the hand. Streams do not count:
+        they are pre-empted by preempt_streams(), not waited for."""
+        return (self._legacy._active is not None
+                or any(c._active is not None for c in self._controllers.values())
+                or any(peer.is_moving() for peer in self._motion_peers))
+
+    def _all_open_connections(self) -> list:
+        """Every connection this plugin holds whose serial client is open.
+        Cards sharing the bus share _serial_ports, so discovery reaching an
+        open port through a fresh connection is refcounted, not reopened."""
+        owned = [c.connection for c in [self._legacy, *self._controllers.values()]
+                 if c.connection is not None]
+        return [c for c in owned if c._client is not None]
+
+    def _dispatch(self, action: str, args: dict) -> dict | None:
         instance_id = args.get("instance_id") or ""
         if action == "config":
             side = args.get("bound_side")
@@ -846,7 +931,7 @@ class MultiHandPlugin:
             with self._lock:
                 self._stopped_instances.add(instance_id)
             return result
-        if action in MOTION_ACTIONS and args.get("confirm_motion") is not True:
+        if action in MOTION_ACTIONS and not confirm_motion_ok(args):
             raise ValueError("confirm_motion must be true for every movement request")
         found = self._discover()
         port = found.get(side)
