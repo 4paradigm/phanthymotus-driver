@@ -1,17 +1,19 @@
 """App-compatible upper-body teaching and playback on the Q1 vendor DDS domain."""
 import json
-import math
 import multiprocessing
 import os
 import time
 from collections import Counter
+from functools import partial
 from pathlib import PurePosixPath
 from threading import Event, Lock
 
+from imu_source import FULL_IMU, TORSO_ORIENTATION
+from preset_postures import PresetController
+from preset_robot import MC_STATE, SERVICE_PREFIX, action_info, common_state, reconcile_action, select_posture
 
-SERVICE_PREFIX = "/aimdk_5Fmsgs/srv/"
+
 SOURCE = "motus_q1_action_recording"
-FRESH_SECONDS = 0.5
 PLAYBACK_QUERY_S = 0.3
 CATALOG_SERVICE = "GetCustomMotionList"
 CATALOG_MATCH_S = 0.2
@@ -25,9 +27,10 @@ DEFAULT_KEY = "unnamed"
 VENDOR_STATES = {0: "unknown", 1: "success", 2: "failure", 3: "aborted", 4: "timeout",
                  5: "invalid", 6: "in_manual", 100: "not_ready", 200: "pending",
                  300: "created", 400: "running"}
-# Position stand, locomotion WBC, ordinary Q1 walk/stand and whole-body control.
-# The App task engine additionally checks its own mode, ownership and power rules.
-STANDING_MODES = {201, 300, 1002, 1005}
+# Modes the App teaching engine accepts: position stand, locomotion WBC, ordinary
+# walk/stand and whole-body control. Deliberately not preset_postures.STANDING_MODES,
+# which lists the modes a factory preset may start from.
+RECORDING_MODES = {201, 300, 1002, 1005}
 
 
 def _result(header):
@@ -90,34 +93,18 @@ def _check_name_available(rows, name):
         raise ValueError(f"A recording named '{name}' already exists. Choose a different name.")
 
 
-def _upright(q):
-    values = (q.w, q.x, q.y, q.z)
-    norm = math.hypot(*values)
-    if not math.isfinite(norm) or norm < 1e-8:
-        return None
-    return 1 - 2 * ((q.x / norm) ** 2 + (q.y / norm) ** 2) > 0.85
-
-
-def _guard(info, native, orientations, now):
-    if native is None or not 0 <= now - native[0] <= FRESH_SECONDS:
-        raise ValueError("Motion data is missing or stale. Cannot confirm that the robot is standing steadily.")
-    state = native[1]
-    mode, status = info.current_action.value, info.status.value
-    if ((mode, status) != (state.action_info.current_action.value, state.action_info.status.value)
-            or status != 100 or mode not in STANDING_MODES or not state.action_info.switch_ready
-            or state.is_moving or state.is_fallen or state.lift_state.is_lifted
-            or state.motion_status.player_state.value != 0):
-        raise ValueError("The robot is unsteady, motion control is not ready, or the status reports disagree.")
-    samples = [upright for stamp, upright in orientations.values()
-               if 0 <= now - stamp <= FRESH_SECONDS and upright is not None]
-    if not samples or not all(samples):
-        raise ValueError("Current sensor readings do not confirm that the robot is upright.")
+def _guard(info, common, posture):
+    """The preset card's standing guard, plus an idle motion player."""
+    PresetController._standing_guard(info, posture, modes=RECORDING_MODES)
+    # The legs can be stationary while an upper-body preset still plays.
+    if common[1]["player"] != 0:
+        raise ValueError("A factory motion is still playing. No command was sent.")
 
 
 class _Vendor:
     def __init__(self, node):
         import rclpy
-        from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy
+        from rclpy.qos import qos_profile_sensor_data
         from aimdk_msgs.msg import McCommonState
         from aimdk_msgs.srv import (DeleteResource, GetCustomMotionList, GetMcAction, GetTaskInfo,
                                     PlayCustomMotion, RecordMotion, RenameResource)
@@ -130,23 +117,18 @@ class _Vendor:
                         for srv in (GetCustomMotionList, GetMcAction, PlayCustomMotion, RecordMotion,
                                     RenameResource, DeleteResource, GetTaskInfo)}
         self._catalog_matched = False
-        self.native = None
-        self.orientations = {}
-        qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT,
-                         durability=DurabilityPolicy.VOLATILE)
-        self.node.create_subscription(McCommonState, "/aima/mc/common/state", self._state, qos)
-        self.node.create_subscription(Imu, "/aima/hal/imu/state", self._imu, qos)
-        self.node.create_subscription(Odometry, "/torso_imu_orientation", self._torso, qos)
+        self.common = None
+        self.imu = {}
+        self.node.create_subscription(McCommonState, MC_STATE, self._common, qos_profile_sensor_data)
+        self.node.create_subscription(Imu, FULL_IMU, partial(self._imu, FULL_IMU), qos_profile_sensor_data)
+        self.node.create_subscription(Odometry, TORSO_ORIENTATION, partial(self._imu, TORSO_ORIENTATION),
+                                      qos_profile_sensor_data)
 
-    def _state(self, msg):
-        self.native = (time.monotonic(), msg)
+    def _common(self, msg):
+        self.common = (time.monotonic(), common_state(msg))
 
-    def _imu(self, msg):
-        upright = None if msg.orientation_covariance[0] == -1 else _upright(msg.orientation)
-        self.orientations["imu"] = (time.monotonic(), upright)
-
-    def _torso(self, msg):
-        self.orientations["torso"] = (time.monotonic(), _upright(msg.pose.pose.orientation))
+    def _imu(self, topic, msg):
+        self.imu[topic] = (time.monotonic(), msg)
 
     def _spin(self, deadline):
         remaining = deadline - time.monotonic()
@@ -234,7 +216,9 @@ class _Vendor:
         response = self._rpc(name, self._request(name, deadline), deadline)
         if response.header.code != 0:
             raise RuntimeError("Could not read the current motion control mode.")
-        _guard(response.info, self.native, self.orientations, time.monotonic())
+        now = time.monotonic()
+        info = reconcile_action(action_info(response.info), self.common, now)
+        _guard(info, self.common, select_posture(self.imu, now))
 
     def execute(self, action, target, deadline, channel):
         if action == "list":

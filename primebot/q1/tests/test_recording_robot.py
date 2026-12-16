@@ -8,7 +8,9 @@ from types import SimpleNamespace as NS
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from recording_robot import RecordingRobot, _Vendor, _catalog, _guard, _result, _upright
+from imu_source import FULL_IMU, TORSO_ORIENTATION
+from preset_robot import action_info, common_state, reconcile_action, select_posture
+from recording_robot import RecordingRobot, _Vendor, _catalog, _guard, _result
 
 
 def resource(key, path, kind=2):
@@ -116,28 +118,39 @@ class RecordingTransportTests(unittest.TestCase):
         self.assertIsNone(_result(header(state=0))["accepted"])
 
     def test_guard_rejects_missing_stale_disagreeing_or_nonstanding_telemetry(self):
-        info = NS(current_action=NS(value=201), status=NS(value=100), switch_ready=True)
-        common = NS(action_info=info, is_moving=False, is_fallen=False, lift_state=NS(is_lifted=False),
-                    motion_status=NS(player_state=NS(value=0)))
-        native, orientation = (2, common), {"torso": (2, True)}
-        _guard(info, native, orientation, 2.2)
-        for state, pose in ((None, orientation), ((1, common), orientation), (native, {}),
-                            (native, {"imu": (2, False), "torso": (2, True)})):
-            with self.subTest(state=state, pose=pose), self.assertRaises(ValueError):
-                _guard(info, state, pose, 2.2)
-        other = NS(current_action=NS(value=1005), status=NS(value=100))
+        def info_msg(mode=201):
+            return NS(current_action=NS(value=mode), action_desc="", status=NS(value=100),
+                      switch_ready=True, source="")
+
+        def state_msg(mode=201, player=0, moving=False):
+            return NS(action_info=info_msg(mode), is_moving=moving, is_fallen=False,
+                      lift_state=NS(is_lifted=False), task_info=NS(task_id=0),
+                      motion_status=NS(player_state=NS(value=player), motion="", current_steps=0))
+
+        def torso(upright=True):
+            q = NS(w=1, x=0, y=0, z=0) if upright else NS(w=0.707, x=0.707, y=0, z=0)
+            return NS(pose=NS(pose=NS(orientation=q)))
+
+        def check(mode=201, common=(2, state_msg()), imu=None, now=2.2):
+            imu = {TORSO_ORIENTATION: (2, torso())} if imu is None else imu
+            common = None if common is None else (common[0], common_state(common[1]))
+            info = reconcile_action(action_info(info_msg(mode)), common, now)
+            _guard(info, common, select_posture(imu, now))
+
+        check()
+        for kwargs in ({"common": None}, {"common": (1, state_msg())}, {"imu": {}},
+                       {"imu": {TORSO_ORIENTATION: (2, torso(False))}},
+                       {"mode": 1012, "common": (2, state_msg(1012))},
+                       {"common": (2, state_msg(1005))},
+                       # The legs can be stationary while an upper-body preset still plays.
+                       {"common": (2, state_msg(player=2))},
+                       {"common": (2, state_msg(moving=True))}):
+            with self.subTest(**{k: str(v) for k, v in kwargs.items()}), self.assertRaises(ValueError):
+                check(**kwargs)
+        # A full IMU that reads tilted wins over an upright torso estimate.
+        bad_imu = NS(orientation_covariance=[0], orientation=NS(w=0.707, x=0.707, y=0, z=0))
         with self.assertRaises(ValueError):
-            _guard(other, native, orientation, 2.2)
-        # The legs can be stationary while an upper-body preset still plays.
-        common.motion_status.player_state.value = 2
-        with self.assertRaises(ValueError):
-            _guard(info, native, orientation, 2.2)
-        common.motion_status.player_state.value = 0
-        common.is_moving = True
-        with self.assertRaises(ValueError):
-            _guard(info, native, orientation, 2.2)
-        self.assertIsNone(_upright(NS(w=0, x=0, y=0, z=0)))
-        self.assertIs(_upright(NS(w=0.707, x=0.707, y=0, z=0)), False)
+            check(imu={FULL_IMU: (2, bad_imu), TORSO_ORIENTATION: (2, torso())})
 
     def test_stale_key_and_unconfirmed_dispatch_never_call_play(self):
         vendor = object.__new__(_Vendor)

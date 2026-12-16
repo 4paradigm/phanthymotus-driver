@@ -378,13 +378,9 @@ These definitions ship in the repository and require no host directory mount.
 
 The pinned v1.1.8.0 ZIP has 36 messages and 20 services under `aimdk_msgs`.
 None shares a filename with the two messages and six services in
-`recording_interfaces/`. Before copying these definitions, the image build
-checks the entire SDK package for matching filenames, including nested
-directories. A conflict stops the build and lists the affected paths.
-The repository's [build script](../../build.sh) runs `docker buildx build`
-for `linux/arm64`. This Dockerfile requires BuildKit. Its `RUN --mount`
-reads `recording_interfaces/` from the build context only for this check.
-The running driver needs no mount for these files.
+`recording_interfaces/`, so copying them into the package only adds definitions.
+The SDK ZIP is pinned by SHA-256, so this holds until the pin changes; recheck the names
+when upgrading the SDK.
 
 To check the raw BMS message on a host connected to the Q1 with the vendor workspace sourced:
 
