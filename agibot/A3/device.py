@@ -449,7 +449,17 @@ class RpcError(RuntimeError):
         self.code = str(code) if code is not None else None
 
 
-class EmptyRpcResponse(RpcError):
+class RpcTransportError(RpcError):
+    """The HTTP exchange itself failed, so the robot's answer is unknown.
+
+    Separate from a plain `RpcError`, which means the robot answered and
+    REJECTED the request. A caller deciding whether a command may already have
+    taken effect needs that distinction: a rejection is final, a transport
+    failure is not.
+    """
+
+
+class EmptyRpcResponse(RpcTransportError):
     """The HTTP request received a 2xx status with no response body."""
 
 
@@ -465,9 +475,17 @@ class RpcClient:
         self.timeout = timeout
         self._transport = transport  # callable(url, payload, timeout) -> response dict
 
-    def call(self, service: str, method: str, payload: dict | None = None, *,
-             check_http: bool = False) -> dict:
-        """Allow audio calls to distinguish HTTP failures from vendor rejections."""
+    def call(self, service: str, method: str, payload: dict | None = None) -> dict:
+        """POST one RPC and return its JSON object, raising `RpcError` otherwise.
+
+        Every unusable-answer shape is classified here, for every service on
+        every compute unit -- not per call site. The field report that started
+        this (`Expecting value: line 1 column 1`) was `requests`' own JSON
+        decoder reacting to an empty 2xx body, and it named neither the URL,
+        the status nor the body. The volume write is only where it was noticed
+        first: the other thirty RPCs in this driver post to the same vendor
+        HTTP layer and fail the same way.
+        """
         url = f"http://{self.host}/rpc/aimdk.protocol.{service}/{method}"
         body = payload if payload is not None else {"header": create_header()}
         if self._transport is not None:
@@ -477,27 +495,22 @@ class RpcClient:
             try:
                 reply = requests.post(url, json=body, timeout=self.timeout)
             except requests.RequestException as exc:
-                if not check_http:
-                    raise
-                raise RpcError(f"{url}: {exc}") from exc
-            if check_http:
-                context = f"{url}: HTTP {reply.status_code}"
-                if not 200 <= reply.status_code < 300:
-                    raise RpcError(f"{context}, response={reply.text[:160]!r}")
-                if not reply.content.strip():
-                    raise EmptyRpcResponse(f"{context}, empty response")
-                try:
-                    response = reply.json()
-                except ValueError as exc:
-                    raise RpcError(f"{context}, expected JSON, response={reply.text[:160]!r}") from exc
-            else:
+                raise RpcTransportError(f"{url}: {exc}") from exc
+            context = f"{url}: HTTP {reply.status_code}"
+            if not 200 <= reply.status_code < 300:
+                raise RpcTransportError(f"{context}, response={reply.text[:160]!r}")
+            if not reply.content.strip():
+                raise EmptyRpcResponse(f"{context}, empty response")
+            try:
                 response = reply.json()
+            except ValueError as exc:
+                raise RpcTransportError(
+                    f"{context}, expected JSON, response={reply.text[:160]!r}") from exc
         if not isinstance(response, dict):
-            if check_http:
-                raise RpcError(f"{url}: expected a JSON object")
-            raise ValueError(f"{service}/{method}: non-dict response {response!r}")
-        if check_http and response.get("header") is not None and not isinstance(response["header"], dict):
-            raise RpcError(f"{url}: expected a valid RPC header")
+            raise RpcTransportError(
+                f"{url}: expected a JSON object, got {type(response).__name__}")
+        if response.get("header") is not None and not isinstance(response["header"], dict):
+            raise RpcTransportError(f"{url}: expected a valid RPC header")
         # Vendor protocol signals failures via header.code — an HTTP 200 with a
         # nonzero code means the robot REJECTED the command. Raising here keeps
         # callers from treating the rejection as success (e.g. motion_play must
@@ -2357,13 +2370,13 @@ class A3Rpc:
 
     def get_audio_volume(self) -> dict:
         return self._unit(self.hdu_port, 56666).call(
-            "HalAudioService", "GetAudioVolume", {}, check_http=True)
+            "HalAudioService", "GetAudioVolume", {})
 
     def set_audio_volume(self, volume: int, is_mute: bool = False) -> dict:
         payload = {"audio_volume": volume, "is_mute": is_mute, "type": BUILT_IN_SPEAKER}
         try:
             response = self._unit(self.hdu_port, 56666).call(
-                "HalAudioService", "SetAudioVolume", payload, check_http=True)
+                "HalAudioService", "SetAudioVolume", payload)
         except EmptyRpcResponse as exc:
             reason = str(exc)
         else:
@@ -2372,10 +2385,10 @@ class A3Rpc:
             # §7.2.7: header.code acknowledges a volume write. is_success is unused.
             if isinstance(response.get("header"), dict):
                 return {**response, "audio_volume": volume, "is_mute": is_mute}
-            # A headerless AudioCommonResponse may contain only these protobuf fields.
-            if response.keys() - {"header", "pkg_name", "pkgName", "is_success", "isSuccess"}:
-                raise RpcError(f"HalAudioService/SetAudioVolume: unexpected response {str(response)[:160]}")
-            reason = "HalAudioService/SetAudioVolume: response has no acknowledgment header"
+            # Anything else is unacknowledged, whatever fields it carries: the
+            # readback below decides, rather than an allowlist of response
+            # shapes guessed from one firmware build.
+            reason = f"HalAudioService/SetAudioVolume: no acknowledgment header in {str(response)[:160]}"
 
         # A write may already have taken effect. Verify it, never replay it.
         try:
@@ -2393,8 +2406,7 @@ class A3Rpc:
     def list_resources(self, resource_type: str) -> list:
         response = self._unit(self.hdu_port, 51049).call(
             "ResourceService", "GetResourceList",
-            {"header": create_header(), "resource_type": RESOURCE_TYPE_NAMES[resource_type]},
-            check_http=resource_type == "audio")
+            {"header": create_header(), "resource_type": RESOURCE_TYPE_NAMES[resource_type]})
         listing = response if "resources" in response else response.get("data")
         if listing is None:
             return []
@@ -4697,6 +4709,8 @@ class TtsPlugin:
 
       - speak：PlayTTS 文本转语音（text ≤ 1024 字节，priority_level 分
         BACKGROUND_L1 / SERVICE_L2 / INTERACTION_L6，is_interrupted 可打断）；
+      - list：GetResourceList 列出 audio 资源（play_media 的文件名来源，
+        和 motion_play / face_play 一样「谁播谁列」）；
       - play_media：PlayMediaFile 播放音频/视频文件；
       - status：GetAudioStatus 按 trace_id 查询播报状态
         （AimDK 返回 TTSStatusType）；
@@ -4708,6 +4722,7 @@ class TtsPlugin:
 
     ACTIONS = {
         "speak": (["text"], "播报一段中文/英文文本（异步：播完由 ACP 通知，无需重复查询 status）"),
+        "list": ([], "列出可播放的 audio 媒体资源（GetResourceList audio 类）"),
         "play_media": (["file_name"], "播放媒体文件（audio 资源文件名，含扩展名；"
                                        "异步：返回 action_id，完成后回报 ACP）"),
         "status": (["trace_id"], "按 trace_id 查询 AimDK 播报状态"),
@@ -4972,6 +4987,8 @@ class TtsPlugin:
             return {"state": "idle", "response": response}
         if action == "info":
             return {"state": "ready"}
+        if action == "list":
+            return {"resources": self.nodes.rpc.list_resources("audio")}
         if action == "speak":
             text = args.get("text", "")
             _require(len(text.encode("utf-8")) <= TTS_MAX_TEXT_BYTES,
@@ -5150,11 +5167,10 @@ class SpeakerPlugin:
     """Play PCM streams and control the built-in speaker via HDU RPCs."""
 
     ACTIONS = {
-        "list": ([], "列出可用 audio 音频资源（GetResourceList audio 类）"),
         "get_volume": ([], "查询扬声器音量和静音状态"),
         "set_volume": (["volume"], "设置扬声器音量并解除静音"),
         "mute": ([], "记住当前音量，将音量设为 0 并静音"),
-        "unmute": ([], "解除静音并恢复静音前的音量；无记录时沿用设备当前音量"),
+        "unmute": ([], "解除静音并恢复静音前的音量；无记录（如驱动重启）时恢复到配置上限"),
     }
 
     def __init__(self, nodes, max_volume=VOLUME_HARD_MAX):
@@ -5173,7 +5189,8 @@ class SpeakerPlugin:
         })
         schema["x-resource"] = "mouth"
         return tool("speaker", "actuator",
-                    f"A3 内置扬声器：接收 PCM 音频流，查询音频资源，调节音量和静音（音量 0~{self.max_volume}）",
+                    f"A3 内置扬声器：接收 PCM 音频流，调节音量和静音（音量 0~{self.max_volume}；"
+                    f"媒体文件清单与播放在 tts 卡片）",
                     schema, topic_in=[{"format": "audio/pcm-16k"}])
 
     def start(self):
@@ -5201,16 +5218,22 @@ class SpeakerPlugin:
             current = rpc.get_audio_volume()
             level, was_muted = _builtin_volume_state(current)
             if was_muted:
-                restore = self._restore_volume if self._restore_volume is not None else level
+                # No snapshot means the driver restarted while muted, or something
+                # outside it muted the speaker. A nonzero reported level is such an
+                # outside mute keeping its volume, so honour it; zero is either this
+                # card's own mute (which writes 0) or genuine silence, and restoring
+                # that would "unmute" into silence and report success. Fall back to
+                # the configured ceiling there -- audible, never above the limit.
+                restore = self._restore_volume
+                if restore is None:
+                    restore = level or self.max_volume
                 current = rpc.set_audio_volume(min(restore, self.max_volume), False)
             self._restore_volume = None
             return current
 
     def dispatch(self, action, args):
-        if action == "list":
-            return {"resources": self.nodes.rpc.list_resources("audio")}
         if action == "get_volume":
-            return self.nodes.rpc.get_audio_volume()
+            return jsonable(self.nodes.rpc.get_audio_volume())
         if action == "set_volume":
             volume = args.get("volume")
             if isinstance(volume, str) and volume.strip().isdecimal():
@@ -5220,9 +5243,9 @@ class SpeakerPlugin:
             with self._volume_lock:
                 response = self.nodes.rpc.set_audio_volume(volume)
                 self._restore_volume = None
-                return response
+                return jsonable(response)
         if action in ("mute", "unmute"):
-            return self._change_mute(action == "mute")
+            return jsonable(self._change_mute(action == "mute"))
         with self._lock:
             if action in ("start", "play"):
                 topic = str(args.get("input_topic") or self.topic or "").strip()
@@ -6115,8 +6138,11 @@ class AutoChargingPlugin:
             after = time.monotonic()
             try:
                 response = self._submit_command("charge_start")
-            except (OSError, ValueError) as exc:
+            except (OSError, ValueError, RpcTransportError) as exc:
                 # A lost HTTP response does not show whether the MDU started moving.
+                # `RpcTransportError` is that same case now that `RpcClient.call`
+                # classifies it instead of letting `requests` raise a bare
+                # ValueError; a vendor REJECTION stays an RpcError and propagates.
                 response = {"state": "start_unconfirmed", "reason": str(exc)}
             with self._lock:
                 if self._pending is not None:
@@ -6868,9 +6894,9 @@ def build_plugins(config, namespace, ros2):
     hand_control / head_control / waist_control (tianyi2.0/q5_bundle style).
     Card consolidation: joints merges the three joint-state streams; mc_mode
     absorbs mc_state and enforces the fixed FSM transition map; arm_control
-    absorbs arm_compliance; tts absorbs media_play; speaker handles PCM
-    playback, volume and audio resources; motion_play and face_play expose their own
-    resource-list queries; controlled_spatial merges
+    absorbs arm_compliance; tts absorbs media_play and the audio
+    resource list; speaker handles PCM playback and volume/mute; motion_play and
+    face_play expose their own resource-list queries; controlled_spatial merges
     mapping + navigation + relocalization + map_get (incl. the map resource
     list); spatial_map is the sensor/mapping visualization card. wakeup dropped
     (AimDK v3.2 exposes no raw mic stream — only wake-word events, useless
@@ -6944,11 +6970,12 @@ def build_plugins(config, namespace, ros2):
         plugins["mic"] = MicPlugin(nodes, "mic")
     if enabled("ext_mic"):
         plugins["ext_mic"] = MicPlugin(nodes, "ext_mic")
-    speaker_cfg = plugins_cfg.get("speaker") or {}
-    legacy_audio_cfg = plugins_cfg.get("audio") or {}
-    if speaker_cfg.get("enabled", legacy_audio_cfg.get("enabled", False)):
-        max_volume = speaker_cfg.get("max_volume", legacy_audio_cfg.get("max_volume", VOLUME_HARD_MAX))
-        plugins["speaker"] = SpeakerPlugin(nodes, max_volume=max_volume)
+    if enabled("speaker"):
+        # `plugins.audio.max_volume` is where the limit used to live; a persisted
+        # config written before the cards merged still carries it there.
+        legacy_max = (plugins_cfg.get("audio") or {}).get("max_volume", VOLUME_HARD_MAX)
+        plugins["speaker"] = SpeakerPlugin(
+            nodes, max_volume=(plugins_cfg.get("speaker") or {}).get("max_volume", legacy_max))
     if enabled("resources"):
         plugins["model"] = ModelPlugin(nodes)
     if enabled("face_play") and wrapper_cmds:

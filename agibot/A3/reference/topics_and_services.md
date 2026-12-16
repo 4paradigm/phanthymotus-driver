@@ -29,11 +29,13 @@ copied from HDU `/agibot/software/v0/entry/cfg/`):
 ## Wired into this driver
 
 In existing A3 canvases and skills, replace the `audio` card with `speaker`
-for `list`, `get_volume`, `set_volume`, `mute`, and `unmute`. Connecting an
-`audio/pcm-16k` stream to `speaker` starts playback through
-`/audiohal/audio/playback`. Use `tts.play_media` for media files. Configure
-the volume limit under `plugins.speaker.max_volume`. Custom configurations
-can still supply the legacy `plugins.audio.max_volume` as a fallback.
+for `get_volume`, `set_volume`, `mute`, and `unmute`, and with `tts` for
+`list` and playback (`tts.play_media`) -- the audio resource list sits on the
+card that plays those files, as it does for `motion_play` and `face_play`.
+Connecting an `audio/pcm-16k` stream to `speaker` starts playback through
+`/audiohal/audio/playback`. Configure the volume limit under
+`plugins.speaker.max_volume`; a persisted config may still carry the legacy
+`plugins.audio.max_volume`, which is read as a fallback.
 
 In existing A3 canvases and skills, change the `loco` action from `walk`
 to `move`. The canvas uses body-frame velocities `vx` (positive forward,
@@ -109,8 +111,8 @@ The `mc_mode` card exposes `stand`, `lie_down` and
 | TTSService@HDU:59301 | StopTTSTraceId | `tts` (`stop_trace_id`) | |
 | AgentControlService@HDU:59301 | SetVoiceEnable | driver startup | disable_builtin_voice |
 | HalAudioService@HDU:56666 | SetMicSourceRequest / GetMicSourceRequest | `mic` / `ext_mic` start | 0=internal, 1=external |
-| HalAudioService@HDU:56666 | GetAudioVolume / SetAudioVolume | `speaker` (`get_volume`/`set_volume`/`mute`/`unmute`) | AimDK 3.2 enum `SPEAKRE_BUILT_IN`. Mute sends volume 0. Unmute restores at most the configured limit (hard maximum 70). |
-| ResourceService@HDU:51049 | GetResourceList | `list` actions on `motion_play` (motion) / `face_play` (emoticon) / `speaker` (audio) + `controlled_spatial` (`list_maps`, map class) | Each card queries its resource type. |
+| HalAudioService@HDU:56666 | GetAudioVolume / SetAudioVolume | `speaker` (`get_volume`/`set_volume`/`mute`/`unmute`) | AimDK 3.2 enum `SPEAKRE_BUILT_IN`. Mute sends volume 0. Unmute restores the level it saved, or the configured limit when it has none (hard maximum 70). |
+| ResourceService@HDU:51049 | GetResourceList | `list` actions on `motion_play` (motion) / `face_play` (emoticon) / `tts` (audio) + `controlled_spatial` (`list_maps`, map class) | Each card lists the resources it plays. |
 | MappingService@ADU:50807 | StartMapping / StopMapping | `controlled_spatial` (`start_mapping`/`stop_mapping`) | StopMapping with `map_name` = SAVING_MAP |
 | MappingService@ADU:50807 | Get2DWholeMap | `spatial_map` | resolution/origin/occupancy grid; `spatial_map` republishes it as a `sensor/mapping` point cloud |
 | MappingService@ADU:50807 | GetRealtimeMapData | `spatial_map`, `controlled_spatial` (`tag_place` during mapping) | current mapping grid, robot pose and lidar hits |

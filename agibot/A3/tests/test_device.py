@@ -542,8 +542,10 @@ class ToolInventoryTests(unittest.TestCase):
             self.assertEqual(by_name[name], "actuator", f"'{name}' must be an actuator tool")
 
     def test_legacy_audio_config_sets_the_speaker_volume_limit(self):
+        # The legacy block carries the volume limit over, but not the card's own
+        # gate: an absent `plugins.speaker` means off, like every other card.
         for speaker_config, expected_limit in (
-            ({}, 35),
+            ({}, None),
             ({"speaker": {"enabled": True}}, 35),
             ({"speaker": {"enabled": True, "max_volume": 45}}, 45),
             ({"speaker": {"enabled": False}}, None),
@@ -1469,15 +1471,24 @@ class SpeakerVolumeTests(unittest.TestCase):
                 with self.assertRaises(device.RpcError):
                     self.call("set_volume", volume=0)
 
-    def test_unmute_respects_cap_and_zero_without_a_snapshot(self):
-        for reported, expected in ((0, 0), (15, 15), (95, 40)):
+    def test_unmute_without_a_snapshot_restores_the_configured_ceiling(self):
+        # `_restore_volume` is in memory only, so a driver restart while muted
+        # loses it. A level the device still reports is honoured (an outside mute
+        # kept it); a reported 0 is this card's own mute, and honouring that would
+        # unmute into silence and report success -- so the ceiling wins there.
+        for reported, expected in ((0, 40), (15, 15), (95, 40)):
             with self.subTest(reported=reported):
                 self.volume_state(audio_volume=reported, is_mute=True)
                 self.assertEqual(self.call("unmute")["audio_volume"], expected)
+        # With a snapshot, the saved level wins and the cap still applies.
         self.volume_state(audio_volume=86, is_mute=False)
         self.call("mute")
         self.volume_state(audio_volume=0, is_mute=True)
         self.assertEqual(self.call("unmute")["audio_volume"], 40)
+        self.volume_state(audio_volume=31, is_mute=False)
+        self.call("mute")
+        self.volume_state(audio_volume=0, is_mute=True)
+        self.assertEqual(self.call("unmute")["audio_volume"], 31)
 
     def test_set_volume_forgets_old_restore_level_only_on_success(self):
         self.volume_state(audio_volume=18)
@@ -1492,7 +1503,11 @@ class SpeakerVolumeTests(unittest.TestCase):
         self.call("mute")
         self.call("set_volume", volume="27")
         self.volume_state(is_mute=True)  # a new mute outside this driver
-        self.assertEqual(self.call("unmute")["audio_volume"], 0)
+        # It reported no level, so the configured ceiling is the only audible
+        # answer; a mute that kept its level is honoured instead.
+        self.assertEqual(self.call("unmute")["audio_volume"], 40)
+        self.volume_state(audio_volume=22, is_mute=True)
+        self.assertEqual(self.call("unmute")["audio_volume"], 22)
 
     def test_unavailable_snapshot_still_allows_mute(self):
         self.volume_state(header={"code": 5, "msg": "query unavailable"})
@@ -1507,29 +1522,20 @@ class SpeakerVolumeTests(unittest.TestCase):
                 self.call("set_volume", **args)
         self.assertFalse(self.transport.calls)
 
-    def test_lists_top_level_and_legacy_resources(self):
-        resources = [{"resource_name": "chime", "resource_path": "/music/chime.wav"}]
-        for reply, expected in (({"resources": resources}, resources),
-                                ({"data": {"resources": resources}}, resources),
-                                ({"data": None}, []),
-                                ({"resources": [], "data": {"resources": resources}}, [])):
-            with self.subTest(reply=reply):
-                self.transport.responses["ResourceService/GetResourceList"] = reply
-                self.assertEqual(self.call("list"), {"resources": expected})
-
-    def test_malformed_resource_list_reports_vendor_error(self):
-        for reply in ({"data": ["invalid"]}, {"resources": "invalid"}):
-            with self.subTest(reply=reply):
-                self.transport.responses["ResourceService/GetResourceList"] = reply
-                with self.assertRaisesRegex(device.RpcError, "GetResourceList"):
-                    self.call("list")
+    def test_speaker_does_not_list_files_it_cannot_play(self):
+        # `list` belongs to `tts`, which is what plays those files (see
+        # test_resource_list_actions_per_play_card) -- the speaker card only
+        # takes a PCM stream.
+        with self.assertRaisesRegex(ValueError, "speaker: unknown action"):
+            self.call("list")
+        self.assertEqual(self.transport.calls, [])
 
     def test_canvas_exposes_stream_input_and_volume_actions(self):
         tool, = self.bundle.get_all_tools()
         self.assertEqual(tool["name"], "speaker")
         self.assertEqual(tool["topic_in"], [{"format": "audio/pcm-16k"}])
         schema = tool["inputSchema"]
-        actions = {"list", "get_volume", "set_volume", "mute", "unmute"}
+        actions = {"get_volume", "set_volume", "mute", "unmute"}
         self.assertEqual(set(schema["properties"]["action"]["enum"]), actions)
         self.assertEqual(set(schema["x-action-params"]), actions)
         self.assertEqual(set(schema["properties"]), {"action", "input_topic", "volume"})
@@ -1586,6 +1592,57 @@ class SpeakerVolumeTests(unittest.TestCase):
                 with self.assertRaisesRegex(device.RpcError, "SetAudioVolume.*unknown method"):
                     self.call("set_volume", volume=28)
                 post.assert_called_once()
+
+
+class RpcHttpClassificationTests(unittest.TestCase):
+    """Every RPC gets the same diagnosis, not just the audio ones.
+
+    The field report behind this ("Expecting value: line 1 column 1") was
+    `requests`' JSON decoder reacting to an empty 2xx body. The volume write is
+    where it was noticed; the other RPCs post to the same vendor HTTP layer, so
+    the classification belongs in `RpcClient.call`, not at the call site.
+    """
+
+    def setUp(self):
+        self.rpc = device.A3Rpc(BASE_CONFIG, None)
+
+    @staticmethod
+    def reply(status, body):
+        from requests import Response
+        reply = Response()
+        reply.status_code = status
+        reply._content = body
+        return reply
+
+    def test_non_audio_rpcs_report_the_endpoint_and_status(self):
+        calls = {
+            "GetResourceList": lambda: self.rpc.list_resources("motion"),
+            "GetAction": lambda: self.rpc.get_action(),
+            "PlayTTS": lambda: self.rpc.play_tts("hello"),
+        }
+        cases = ((502, b"<html>bad gateway</html>", "HTTP 502.*bad gateway"),
+                 (200, b"", "HTTP 200.*empty response"),
+                 (200, b"not json", "HTTP 200.*expected JSON"),
+                 (200, b"[1, 2]", "expected a JSON object"))
+        for method, call in calls.items():
+            for status, body, message in cases:
+                with self.subTest(method=method, status=status):
+                    with patch("requests.post", return_value=self.reply(status, body)):
+                        with self.assertRaisesRegex(device.RpcError, f"{method}.*{message}"):
+                            call()
+
+    def test_a_transport_failure_is_not_a_vendor_rejection(self):
+        import requests
+        with patch("requests.post", side_effect=requests.ConnectionError("MDU unreachable")):
+            with self.assertRaisesRegex(device.RpcTransportError, "GetAction.*MDU unreachable"):
+                self.rpc.get_action()
+        # A rejection is final and stays a plain RpcError, so callers that retry
+        # or report "may already have taken effect" can tell the two apart.
+        with patch("requests.post", return_value=self.reply(200, b'{"header":{"code":"7"}}')):
+            with self.assertRaises(device.RpcError) as caught:
+                self.rpc.get_action()
+        self.assertNotIsInstance(caught.exception, device.RpcTransportError)
+        self.assertEqual(caught.exception.code, "7")
 
 
 class CommandEncodingTests(unittest.TestCase):
@@ -3226,7 +3283,7 @@ class RpcDispatchTests(unittest.TestCase):
         # query as a `list` action (ResourceService @ HDU :51049).
         cases = [
             (find_plugin(self.plugins, "face_play"), "list", "RESOURCE_TYPE_EMOTICON"),
-            (find_plugin(self.plugins, "speaker"), "list", "RESOURCE_TYPE_AUDIO"),
+            (find_plugin(self.plugins, "tts"), "list", "RESOURCE_TYPE_AUDIO"),
         ]
         for reply in ({"resources": ["握手"]}, {"data": {"resources": ["握手"]}}):
             self.transport.responses["ResourceService"] = reply
@@ -4397,6 +4454,31 @@ class RpcDispatchTests(unittest.TestCase):
         self.assertEqual(body["command"], "AutoChargingCommand_START")
         self.assertEqual(body["trigger"], "AutoChargingTrigger_AGENT")
         self.assertIn("timestamp", body["header"])
+
+    def test_auto_charging_start_reports_a_lost_response_as_unconfirmed(self):
+        # The MDU may have started moving, so this is not a rejection. It used to
+        # arrive as `requests`' bare ValueError; `RpcClient.call` now classifies
+        # it as RpcTransportError, and this path has to keep treating it the same.
+        charging = find_plugin(self.plugins, "auto_charging")
+        charging._POLL_INTERVAL_S = 0.005
+        self._charging_status("Idle")
+        fallback = RecordingTransport(dict(self.transport.responses))
+
+        def handler(url, service):
+            if service.startswith("SkillPilotService/AutoCharging"):
+                raise device.EmptyRpcResponse(f"{url}: HTTP 200, empty response")
+            return fallback(url, {}, None)
+        self.transport.handler = handler
+        done = threading.Event()
+        with patch.object(device, "_acp_notify", side_effect=lambda *_: done.set()):
+            result = charging.dispatch("charge_start", {})
+            self.assertEqual(result["state"], "start_unconfirmed")
+            self.assertIn("empty response", result["reason"])
+            self.assertTrue(result["action_id"].startswith("auto_charging_"))
+            # Let the tracked action finish so its watcher thread does not outlive
+            # the test and keep polling the shared transport.
+            self._charging_status("Charging")
+            self.assertTrue(done.wait(1))
 
     def test_auto_charging_stop_waits_for_skillpilot_then_cancels_once(self):
         charging = find_plugin(self.plugins, "auto_charging")
