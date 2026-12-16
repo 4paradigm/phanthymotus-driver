@@ -314,7 +314,7 @@ class ServoSession(InexSession):
         # Use the HMI connection so a stalled SDK worker cannot block the stop.
         async with self.lock:
             await self.renew_lease()
-            await self.rpc("robot/halt", {"part": self.part, "brake_level": 0})
+            await self.rpc("robot/halt", {"part": self.part, "brake_level": 0}, allow_halt_state=True)
             deadline = time.monotonic() + 4
             stable = 0
             while stable < 3:

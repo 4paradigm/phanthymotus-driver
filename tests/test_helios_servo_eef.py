@@ -105,16 +105,29 @@ def test_position_profile_entry_clears_only_an_idle_servol_and_restores_profile(
         session.lease_renewed_at = time.monotonic()
         calls = []
         pending_modes = []
+        brake_speeds = []
+        reply = None
 
-        async def rpc(method, params):
+        async def send_json(request):
+            nonlocal reply
+            params = request["params"]
             assert params["part"] == 2
-            if method == "robot/set_motion_profile":
+            if request["method"] == "robot/set_motion_profile":
                 calls.append(("profile", params["profile"]))
                 system["profile"] = params["profile"]
+                assert not brake_speeds
                 # Simulate a controller that leaves this mode set after a profile request.
+                result = {"status": 0}
             else:
-                assert method == "robot/halt"
+                assert request["method"] == "robot/halt"
+                assert params["brake_level"] == 0
                 calls.append(("halt",))
+                result = {"motion_mode": 0, "motion_active": 1}
+                brake_speeds[:] = [0, 0.3, 0, 0, 0]
+            reply = {"id": request["id"], "result": result}
+
+        async def receive_json(timeout):
+            return reply
 
         async def native(action, args):
             assert not pending_modes
@@ -126,9 +139,10 @@ def test_position_profile_entry_clears_only_an_idle_servol_and_restores_profile(
         async def sample(**kwargs):
             if pending_modes:
                 selected["plan_mode"] = pending_modes.pop(0)
-            return SimpleNamespace(state="idle", velocities_deg_s=[0] * 7)
+            speed = brake_speeds.pop(0) if brake_speeds else 0
+            return SimpleNamespace(state="idle", velocities_deg_s=[speed] + [0] * 6)
 
-        session.rpc = rpc
+        session.socket = SimpleNamespace(send_json=send_json, receive_json=receive_json)
         session.exchange_native = native
         session.ready_feedback = AsyncMock()
         session.renew_lease = AsyncMock()
@@ -141,6 +155,35 @@ def test_position_profile_entry_clears_only_an_idle_servol_and_restores_profile(
         assert calls == entry_calls + [("halt",), ("profile", profile), ("servo_l_idle",)]
         assert system["profile"] == profile
         assert selected["plan_mode"] == 0
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("result,error,reason,expected_samples", [
+    ({"motion_mode": 0, "motion_active": 0}, None, "standstill feedback missing", 1),
+    ({"motion_mode": 0}, None, "did not acknowledge success", 0),
+    ({"motion_mode": 0, "motion_active": True}, None, "did not acknowledge success", 0),
+    ({"motion_mode": 0, "motion_active": 0, "reject_reason": 2}, None, "reject_reason=2", 0),
+    (None, {"code": -32000, "message": "halt rejected"}, "halt rejected", 0),
+])
+def test_servo_halt_reply_alone_cannot_confirm_stop(result, error, reason, expected_samples):
+    async def run():
+        session = ServoSession("right")
+        session.owned = True
+        session.lease_renewed_at = time.monotonic()
+        session.restore_profile = 3
+        session.renew_lease = AsyncMock()
+        session.socket = SimpleNamespace(send_json=AsyncMock(), receive_json=AsyncMock(
+            return_value={"id": session.serial + 1, "result": result, "error": error},
+        ))
+        session.sample = AsyncMock(side_effect=TimeoutError("standstill feedback missing"))
+        session.exchange_native = AsyncMock()
+        exception = TimeoutError if expected_samples else RuntimeError
+        with pytest.raises(exception, match=reason):
+            await session.stop_stream()
+        session.socket.send_json.assert_awaited_once()
+        assert session.sample.await_count == expected_samples
+        session.exchange_native.assert_not_awaited()
 
     asyncio.run(run())
 
