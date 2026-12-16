@@ -3,7 +3,7 @@ import json
 import math
 import multiprocessing
 import time
-from queue import Empty, Full
+from queue import Empty, Full, Queue
 from threading import Lock
 
 from common.odom import AXES, build_interface, build_sample, is_fresh, mean_twist
