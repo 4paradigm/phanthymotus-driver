@@ -248,7 +248,7 @@ class InexSession:
         if not self.owned:
             raise RuntimeError(self.lease_error or "iNex control lease is not held")
 
-    async def rpc(self, method, params, *, lease=True):
+    async def rpc(self, method, params, *, lease=True, allow_halt_state=False):
         if lease:
             self.require_lease()
         self.serial += 1
@@ -266,9 +266,15 @@ class InexSession:
             for field in ("status", "reject_reason", "error_code"):
                 if field in reply and _integer(reply[field], field) != 0:
                     raise RuntimeError(f"iNex rejected {method}: {field}={reply[field]}")
-            # The HMI lease messages use mine; motion messages must provide
-            # an explicit success code, not just a JSON-RPC result object.
-            if not method.startswith("session/") and not ({"status", "error_code"} & reply.keys()):
+            acknowledged = bool({"status", "error_code"} & reply.keys())
+            if allow_halt_state and method == "robot/halt" and not acknowledged:
+                # The HMI can return only the motion state. ServoL verifies
+                # standstill and mode exit independently before confirming stop.
+                mode = reply.get("motion_mode")
+                active = reply.get("motion_active")
+                acknowledged = (type(mode) is int and mode in (0, 1, 2)
+                                and type(active) is int and active in (0, 1))
+            if not method.startswith("session/") and not acknowledged:
                 fields = ", ".join(sorted(reply)[:12]) or "none"
                 raise RuntimeError(f"iNex {method} did not acknowledge success (result fields: {fields})")
             return reply
