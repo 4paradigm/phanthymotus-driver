@@ -441,24 +441,28 @@ put the degree range first so narrow cards show the safety limit. The old
 
 ## Kinematic collision gate
 
-Before publishing a command, the `lifting` card checks clearance at the
+Before publishing `set_position`, the `lifting` card checks clearance at the
 target lift height using measured arm and gripper feedback. Gripper linkage
 poses use the bundled URDF's mimic joints; missing or stale gripper feedback
-rejects the command. The collision primitives are
+rejects the command. Out-of-range samples such as the observed `-32.767`
+are discarded without refreshing the last valid sample or contributing to
+gripper settling. The collision primitives are
 convex boxes, and the `lifting` card translates the moving assembly vertically
 with the arms held fixed. Target-only checking is the approved policy for this
 card, based on calculations and tests of the evaluated lift cases. Individual
 box convexity alone does not guarantee full-path clearance for the assembled
 model. An initial envelope overlap does not by itself prevent recovery.
-Arm moves and lift commands issued through this driver are mutually exclusive.
-The lift also excludes gripper commands in both directions. Each commanded
+Arm moves and `lifting.set_position` are mutually exclusive.
+`set_position` also excludes gripper commands in both directions. Each commanded
 gripper blocks lift reservation until fresh post-command feedback is stable
 for 0.5 s at the target or after observed motion (including contact with an
 object). Missing feedback and `stop` do not clear this reservation. A new
 gripper command restarts the affected side's window. Arms and grippers can
 still work together when no lift is active.
 The lift reserves the interlock before checking clearance and releases it only
-after fresh feedback shows a stable stop for 0.5 s, even away from the target.
+after 0.5 s of fresh low-velocity feedback, even away from the target. The
+position span over the entire settling window must be at most 1.5 mm to
+allow the 1 mm quantization observed on the robot without accepting drift.
 A stationary request already within 1 mm of the target is a no-op. When no
 start is observed, the driver allows a 3 s startup window before looking for
 a stable stop. A feedback gap does not count toward settling; the interlock
@@ -478,14 +482,19 @@ horizontal slices). MH3 front and rear radar meshes replace the two PMM lidar
 references. The combined-eye mesh uses the midpoint of the two PMM eye joint
 origins as an estimated mount. With `clearance_m: 0.005`, a
 lift command is refused when a checked pair falls below the margin or an arm,
-wrist, or gripper box extends below `floor_z_m` (default `-0.047 m` in
-`base_link`, estimated from the bundled wheel geometry on level ground).
+wrist, or gripper box extends below `floor_z_m` (the prior conservative
+default of `0.0 m` in `base_link`).
 Override this value with a calibrated floor height when available.
 The gate checks arm-vs-arm, wrist/hand-vs-body, cross-arm gripper pairs, and
 arms and grippers against the fixed base and rear column. The reported box
 clearance is a conservative lower bound from the separating axes. The
 designed shoulder/chest and same-arm gripper interfaces are excluded. Setting
-`plugins.collision.enabled: false` prevents new lift motion.
+`plugins.collision.enabled: false` prevents new `set_position` motion. The
+legacy `home` action publishes the configured home height once after the
+original readiness, controller and limit checks. It does not use the new
+collision, settling or interlock logic. Gripper card startup requires active
+controllers, and reports unavailable feedback per side without treating either
+side as settled.
 
 Verification on the real robot (joint angles in radians, lift in metres):
 

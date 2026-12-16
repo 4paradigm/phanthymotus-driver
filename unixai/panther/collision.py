@@ -28,9 +28,8 @@ from typing import Any, Dict, List, Optional, Tuple
 JointMap = Dict[str, float]
 
 CLEARANCE_DEFAULT = 0.005
-# Level-floor estimate in base_link from the bundled Panther Pro wheel model:
-# rolling wheel axis z ≈ 0.028 m, tire radius ≈ 0.075 m.
-FLOOR_Z_DEFAULT = -0.047
+# Use the prior conservative floor reference in base_link.
+FLOOR_Z_DEFAULT = 0.0
 MESH_COLLISION_MODEL_PATH = Path(__file__).with_name("panther-mesh-box-model.urdf")
 
 

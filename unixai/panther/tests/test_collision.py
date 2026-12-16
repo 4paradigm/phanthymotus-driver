@@ -151,16 +151,6 @@ def test_gripper_feedback_moves_mimic_collision_box(master, finger):
     assert (finger, "arm") in checker.ground_links
 
 
-def test_default_floor_matches_bundled_wheel_contact_plane():
-    checker = _checker()
-    pose = checker.pose({}, 0.0)
-    for name in ("link_fl_con", "link_fr_con", "link_bl_con", "link_br_con"):
-        [(box, center, rotation)] = checker._world_mesh_boxes(pose, name)
-        bottom = center[2] - sum(abs(axis) * half_size for axis, half_size in
-                                zip(rotation[2], (box.hx, box.hy, box.hz)))
-        assert checker.floor_z == pytest.approx(bottom, abs=0.0001)
-
-
 def test_folded_arm_detected():
     """Folded arm configuration should detect collision."""
     checker = _checker()

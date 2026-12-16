@@ -55,6 +55,8 @@ from spatial_inputs import odom_pose, stamp_ns
 
 MODEL_PATH = Path(__file__).with_name("resource") / "panther.urdf"
 LIFT_SETTLE_POSITION_M = 0.001
+# At rest the real controller alternates between adjacent 1 mm readings.
+LIFT_SETTLE_SPAN_M = 0.0015
 LIFT_SETTLE_VELOCITY_M_S = 0.001
 LIFT_SETTLE_TIME_S = 0.5
 LIFT_START_GRACE_S = 3.0
@@ -516,17 +518,22 @@ class PantherDevice:
         )
 
     def _on_gripper(self, side: str, msg) -> None:
+        # The controller can interleave -32.767 with valid normalized travel.
+        # Invalid frames must neither replace nor refresh the last good sample.
+        if self._gripper_row(side, msg) is None:
+            return
         received = self._put(f"gripper_{side}", msg)
         self._update_gripper_interlock(side, msg, received)
         self._publish_cached_joints()
         self._publish_robot_state()
 
     @staticmethod
-    def _gripper_sample(side, msg, received):
-        if msg is None or not fresh(received):
-            return None
+    def _gripper_row(side, msg):
         name = "joint_lf" if side == "left" else "joint_rf"
         return dedicated_row(msg, name, gripper=True)
+
+    def _gripper_sample(self, side, msg, received):
+        return self._gripper_row(side, msg) if msg is not None and fresh(received) else None
 
     def _update_gripper_interlock(self, side, msg, received):
         with self._arm_lock:
@@ -584,18 +591,24 @@ class PantherDevice:
                 active["motion_seen"] = True
                 active["settled"] = None
                 return
-            if abs(position - active["initial_position"]) > LIFT_SETTLE_POSITION_M:
+            if abs(position - active["initial_position"]) > LIFT_SETTLE_SPAN_M:
                 active["motion_seen"] = True
             # After the startup grace, fresh stationary feedback can also
             # clear a command that the controller did not execute.
             if not active["motion_seen"] and received - active["published_at"] < LIFT_START_GRACE_S:
                 return
             settled = active["settled"]
-            if (settled is None or (previous is not None and received - previous > LIFT_SETTLE_TIME_S)
-                    or abs(position - settled[1]) > LIFT_SETTLE_POSITION_M / 2):
-                active["settled"] = (received, position)
-            elif received - settled[0] >= LIFT_SETTLE_TIME_S:
+            if settled is None or (previous is not None and received - previous > LIFT_SETTLE_TIME_S):
+                active["settled"] = (received, position, position)
+                return
+            since, low, high = settled
+            low, high = min(low, position), max(high, position)
+            if high - low > LIFT_SETTLE_SPAN_M:
+                active["settled"] = (received, position, position)
+            elif received - since >= LIFT_SETTLE_TIME_S:
                 self._lift_active = None
+            else:
+                active["settled"] = (since, low, high)
 
     def _publish_cached_joints(self):
         msg, received = self._get("joints")
@@ -1714,11 +1727,10 @@ class PantherDevice:
             })
             feedback = self.gripper_state()
             stale = [side for side in ("left", "right") if not feedback[side]["fresh"]]
-            if stale:
-                raise RuntimeError("fresh gripper feedback is required for: " + ", ".join(stale))
             with self._arm_lock:
                 pending = sorted(self._gripper_pending)
             return {"state": "moving" if pending else "ready", "pending_sides": pending,
+                    "feedback_unavailable_sides": stale,
                     "feedback": feedback, "controllers": states}
         if action not in ("set", "open", "close"):
             raise ValueError(f"unsupported gripper action: {action}")
@@ -1799,6 +1811,16 @@ class PantherDevice:
             raise RuntimeError("lifting limits are invalid; refusing motion")
         if not minimum <= position <= maximum:
             raise ValueError(f"position_m must be in [{minimum}, {maximum}]")
+        if action == "home":
+            # Preserve the original card's one-shot home command.
+            message = JointState()
+            message.header.stamp = self._node.get_clock().now().to_msg()
+            message.name = [""]; message.position = [position]
+            message.velocity = []; message.effort = []
+            self._lifting_pub.publish(message)
+            return {"state": "commanded", "action": action, "position_m": position,
+                    "limits_m": [minimum, maximum], "limit_source": limit_source,
+                    "joint_name": joint_name}
         with self._arm_lock:
             if self._arm_active is not None:
                 raise RuntimeError("arm motion is active; wait for it to finish before lifting")
