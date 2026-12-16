@@ -27,7 +27,6 @@ ACTIONS = (
     "move_leg",
     "rotate",
     "rotate_relative",
-    "set_zero",
     "set_zero_waist",
     "set_zero_leg",
     "stop_motion",
@@ -38,9 +37,9 @@ ACTIONS = (
 )
 MOVES = ("move_waist", "rel_waist")
 LEG_ACTIONS = ("move_leg", "set_zero_waist", "set_zero_leg")
-ROTATION_ACTIONS = ("rotate", "rotate_relative", "set_zero")
+ROTATION_ACTIONS = ("rotate", "rotate_relative")
 POWER_ACTIONS = ("power_on", "power_off")
-LONG_ACTIONS = (*MOVES, *LEG_ACTIONS, *POWER_ACTIONS)
+LONG_ACTIONS = (*MOVES, *LEG_ACTIONS, *ROTATION_ACTIONS, *POWER_ACTIONS)
 
 
 class _MarkedActionId(str):
@@ -209,10 +208,6 @@ class WaistCard:
                     ["angle", "speed", "confirm_move"],
                     "Relative waist yaw offset in degrees; speed up to 100%",
                 ),
-                "set_zero": (
-                    ["speed", "confirm_move"],
-                    "Move the waist yaw axis to zero degrees",
-                ),
                 "set_zero_waist": (["speed", "confirm_move"], "Move the waist yaw axis to 0 degrees"),
                 "set_zero_leg": (["speed", "confirm_move"], "Move the leg lift to height 0"),
                 "stop_motion": ([], "Stop the current waist motion and wait until it settles"),
@@ -256,10 +251,6 @@ class WaistCard:
             "rotate_relative": {
                 "params": ["angle", "speed", "confirm_move"],
                 "description": "Relative yaw rotation, speed up to 100%",
-            },
-            "set_zero": {
-                "params": ["speed", "confirm_move"],
-                "description": "Move waist yaw axis to zero",
             },
             "set_zero_waist": {
                 "params": ["speed", "confirm_move"],
@@ -408,10 +399,9 @@ class WaistCard:
         if type(speed) is not int or not self.min_speed <= speed <= self.preset_max_speed:
             raise ValueError(
                 f"speed must be an integer between {self.min_speed} and {self.preset_max_speed}")
-        if action != "set_zero":
-            angle = args.get("angle")
-            if not _finite(angle):
-                raise ValueError("angle must be a finite number of degrees")
+        angle = args.get("angle")
+        if not _finite(angle):
+            raise ValueError("angle must be a finite number of degrees")
 
     def _validate_power_args(self, args):
         if args.get("confirm_move") is not True:
@@ -542,10 +532,8 @@ class WaistCard:
                 current = float(sample.angles_deg[index])
                 if action == "rotate":
                     target_yaw = float(args["angle"])
-                elif action == "rotate_relative":
-                    target_yaw = current + float(args["angle"])
                 else:
-                    target_yaw = 0.0
+                    target_yaw = current + float(args["angle"])
                 target = list(sample.angles_deg)
                 target[index] = target_yaw
             elif action == "set_zero_waist":

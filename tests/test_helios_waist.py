@@ -661,11 +661,11 @@ def test_set_zero_leg_holds_yaw(waist):
 def test_leg_schema_exposes_new_actions_and_height(waist):
     plugin, _ = waist
     schema = plugin.get_tool()["inputSchema"]
-    assert {"move_leg", "set_zero_waist", "set_zero_leg"} <= set(schema["x-action-params"])
+    assert {"move_leg", "rotate", "rotate_relative", "set_zero_waist", "set_zero_leg"} <= set(schema["x-action-params"])
     assert schema["properties"]["height"]["minimum"] == 0
     assert schema["properties"]["height"]["maximum"] == 100
     assert set(schema["x-completion"]["actions"]) >= {
-        "move_leg", "set_zero_waist", "set_zero_leg",
+        "move_leg", "rotate", "rotate_relative", "set_zero_waist", "set_zero_leg",
     }
 
 
@@ -729,15 +729,6 @@ def test_rotate_relative_uses_current_yaw(waist):
     assert result["state"] == "completed"
 
 
-def test_set_zero_rotation_moves_yaw_to_zero(waist):
-    plugin, backend = waist
-    result = plugin.dispatch("set_zero", {"speed": 100, "confirm_move": True})
-    target, speed, _ = backend.move.call_args.args
-    assert target == pytest.approx([1.0, 2.0, 3.0, 0.0])
-    assert speed == 100
-    assert result["state"] == "completed"
-
-
 @pytest.mark.parametrize("speed", [4, 101, True, 5.0])
 def test_rotation_rejects_invalid_speed(waist, speed):
     plugin, backend = waist
@@ -766,3 +757,11 @@ def test_rotation_requires_confirmation(waist):
     with pytest.raises(ValueError, match="confirm_move=true"):
         plugin.dispatch("rotate_relative", {"angle": 1})
     backend.acquire.assert_not_called()
+
+
+def test_all_async_actions_are_declared_for_completion(waist):
+    plugin, _ = waist
+    schema = plugin.get_tool()["inputSchema"]
+    async_actions = set(card.MOVES) | set(card.LEG_ACTIONS) | set(card.ROTATION_ACTIONS) | set(card.POWER_ACTIONS)
+    assert async_actions == set(schema["x-completion"]["actions"])
+    assert async_actions <= set(card.ACTIONS)

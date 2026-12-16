@@ -9,8 +9,8 @@ read-only `rokae/helios` driver.
 `waist` (actuator):
 
 The `waist` card also exposes yaw rotation actions `rotate` /
-`rotate_relative` / `set_zero`; rotation speed can reach `100%`, while
-`move_waist` / `rel_waist` remain capped at `10%`.
+`rotate_relative`; use the existing `set_zero_waist` for yaw zeroing. Rotation
+speed can reach `100%`, while `move_waist` / `rel_waist` remain capped at `10%`.
 
 | Action | Parameters | Notes |
 |---|---|---|
@@ -21,7 +21,6 @@ The `waist` card also exposes yaw rotation actions `rotate` /
 | `move_leg` | `height`, `speed`, `confirm_move=true` | three-motor lift: height 0-100 maps j1=-65..0, j2=130..0, j3=-65..0; j4 holds; speed up to 100% |
 | `rotate` | `angle`, `speed`, `confirm_move=true` | absolute waist yaw angle; speed up to 100% |
 | `rotate_relative` | `angle`, `speed`, `confirm_move=true` | relative waist yaw offset; speed up to 100% |
-| `set_zero` | `speed`, `confirm_move=true` | move the waist yaw axis to zero |
 | `set_zero_waist` | `speed`, `confirm_move=true` | move the waist yaw axis to 0 degrees |
 | `set_zero_leg` | `confirm_move=true` | move the lift to height 0 |
 | `stop_motion` | none | halt the body path and clear the body queue |
@@ -49,8 +48,8 @@ interpolation endpoints are configurable through `leg_height_zero_deg` and
 smaller `max_delta_deg` (default 20) used by absolute/relative waist moves. The example robot
 reported four axes around `J1 -70..5`, `J2 -90..140`, `J3 -90..90`,
 `J4 -180..90` degrees; those are observations, not constants. `move_waist` / `rel_waist` use `5..10%` speed and `max_delta_deg=20`;
-`move_leg`, `rotate`, `rotate_relative`, `set_zero`, `set_zero_waist`,
-and `set_zero_leg` allow `5..100%` speed. Preset/rotation actions use
+`move_leg`, `rotate`, `rotate_relative`, `set_zero_waist`, and
+`set_zero_leg` allow `5..100%` speed. Preset/rotation actions use
 `preset_max_delta_deg` / `rotation_max_delta_deg` (default `180`). Only one
 waist action runs at a time.
 
