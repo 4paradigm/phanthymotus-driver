@@ -267,7 +267,7 @@ class _Vendor:
         else:
             if action == "play":
                 if not any(m["resource_key"] == target for m in self.catalog(deadline)):
-                    raise ValueError("The selected recording is missing from this Q1. Refresh the recording list.")
+                    raise ValueError("No recording matches this name. Check resource_key with list_recordings.")
                 # GetTaskInfo consumes the last finish result. Drain it before
                 # dispatch so a repeat of the same name cannot finish early.
                 prior = self.playback_info(min(deadline, time.monotonic() + PLAYBACK_QUERY_S))
@@ -344,9 +344,15 @@ class _Vendor:
             rows, selected = self._saved_recording(target["baseline"], deadline, reserved=reserved)
         else:
             rows = self.catalog(deadline, strict=True, reserved=reserved)
-            selected = target["recording"]
-            if selected not in rows:
-                raise ValueError("The selected recording has changed or no longer exists. Refresh the recording list.")
+            # Resolve the typed name in the live catalog, even on the first call.
+            # If the user has seen a version, a replacement requires a fresh list.
+            matches = [row for row in rows if row["resource_key"] == target["resource_key"]]
+            if len(matches) != 1:
+                raise ValueError("Enter an exact, unique recording name from list_recordings.")
+            selected = matches[0]
+            expected = target.get("expected")
+            if expected is not None and selected != expected:
+                raise ValueError("The recording has changed. Check list_recordings before editing it.")
         key = selected["resource_key"]
         if (key in (".", "..") or "/" in key or "\\" in key
                 or not selected["name"].startswith(f"{key}_{selected['timestamp']}_")
@@ -489,6 +495,8 @@ class RecordingRobot:
                         raise TimeoutError("The command expired before dispatch. Nothing was sent to the Q1.")
                     if action in ("play", "stop") and value != target:
                         raise ValueError("The recording key does not match. Nothing was sent to the Q1.")
+                    if action in ("rename", "delete") and value != target["resource_key"]:
+                        raise ValueError("The edit target does not match. Nothing was sent to the Q1.")
                     sent = True
                     if action == "play":
                         self._play_key = target
@@ -533,11 +541,11 @@ class RecordingRobot:
     def rename_saved(self, name, baseline):
         return self._call("rename_saved", {"new_name": name, "baseline": baseline})
 
-    def rename_recording(self, recording, name):
-        return self._call("rename", {"recording": recording, "new_name": name})
+    def rename_recording(self, key, name, *, expected=None):
+        return self._call("rename", {"resource_key": key, "new_name": name, "expected": expected})
 
-    def delete_recording(self, recording):
-        return self._call("delete", {"recording": recording})
+    def delete_recording(self, key, *, expected=None):
+        return self._call("delete", {"resource_key": key, "expected": expected})
 
     def play_recording(self, key):
         return self._call("play", key)

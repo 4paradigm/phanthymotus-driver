@@ -19,10 +19,11 @@ NATURAL_END = 4  # Q1 task engine's MC playback-ended result
 SESSION_START_ACTIONS = ("start_recording", "play_recording")
 
 
-def _target_choices(recordings):
-    # Keep the versioned value so a stale selection cannot edit a new recording
-    # that happens to have the same user-given name.
-    return [{"const": row["name"], "title": row["resource_key"]} for row in recordings]
+def _valid_key(key):
+    # Never turn a filename, path or mistyped name into a different recording.
+    return (isinstance(key, str) and bool(key) and key == key.strip() and key.isprintable()
+            and key not in (".", "..") and "/" not in key and "\\" not in key
+            and not key.lower().endswith(".csv"))
 
 
 class PlaybackAction(str):
@@ -61,10 +62,9 @@ class ActionRecordingCard:
     PREFIX = "action_recording"
     _notify = staticmethod(acp_notify)
 
-    def __init__(self, domain, *, motion_link, robot=None, tools_changed=None):
+    def __init__(self, domain, *, motion_link, robot=None):
         self.robot = RecordingRobot(domain) if robot is None else robot
         self._motion_link = motion_link
-        self._tools_changed = tools_changed
         self._lock = Lock()
         self._operation = Lock()
         self._shutdown = Event()
@@ -72,54 +72,42 @@ class ActionRecordingCard:
         self._last_playback = None
         self._session = None
         self._selected = {}
-        # Distinguish an unknown library from a verified empty one.
-        self._options = None
-        self._targets = None
+        self._recordings = {}  # Last observed versions for edit checks, never UI options.
 
     def get_tool(self):
-        with self._lock:
-            options = list(self._options) if self._options is not None else None
-            targets = _target_choices(self._targets.values()) if self._targets is not None else None
         actions = {
             "start": ([], "Enable this card."),
             "stop": ([], "Disable this card."),
-            "config": (["resource_key"], "Save the playback selection."),
+            "config": (["resource_key"], "Save a default recording name for playback."),
             "info": ([], "Check the recording or playback status for this card."),
-            "list_recordings": ([], "Refresh the list of recordings stored on the Q1."),
+            "list_recordings": ([], "List recordings on the Q1. Use resource_key as the recording name."),
             "start_recording": (["recording_name", "confirm"],
                                 "Record an upper-body motion. This reserves body control. Finish and save on this card."),
             "finish_and_save_recording": ([], "End this recording and ask the Q1 to save it."),
             "play_recording": (["resource_key", "confirm"],
-                               "Play the selected recording. The session closes when the Q1 reports completion."),
+                               "Play a recording by name. The session closes when the Q1 reports completion."),
             "stop_playback": ([], "Ask the Q1 to stop playback started by this card."),
-            "rename_recording": (["target_recording", "recording_name"], "Rename the selected recording on the Q1."),
+            "rename_recording": (["target_recording", "recording_name"], "Enter the current and new recording names."),
             "delete_recording": (["target_recording", "confirm_delete"],
-                                 "Permanently delete the selected recording from the Q1."),
+                                 "Permanently delete one recording by name from the Q1."),
             "confirm_session_ended": ([], "For recovery only. If the outcome is unknown, verify on site that the "
                                           "operation has stopped before clearing the session."),
         }
-        key_schema = {"type": "string", "title": "Recording to play",
-                      "description": "Refresh the recording list in the card settings."}
-        if options is not None:
-            # Core selects the first entry, so leave the first value empty.
-            choices = [{"const": "", "title": "Use card settings" if options else "No recordings yet"}, *options]
-            key_schema.update(enum=[item["const"] for item in choices], oneOf=choices)
-        target_schema = {"type": "string", "title": "Recording to edit",
-                         "description": "Refresh the list, then select a recording by name to rename or delete it."}
-        if targets is not None:
-            choices = [{"const": "", "title": "Select a recording" if targets else "No recordings yet"}, *targets]
-            target_schema.update(enum=[item["const"] for item in choices], oneOf=choices)
         schema = action_schema(actions, {
-            "resource_key": key_schema,
+            "resource_key": {"type": "string", "title": "Recording to play",
+                             "description": "Enter the exact name from list_recordings, e.g. Wave. "
+                                            "Leave blank to use the default in card settings."},
             "recording_name": {"type": "string", "title": "Recording name", "maxLength": 32,
                                "description": "Use 1 to 32 letters, Chinese characters, digits or hyphens. "
                                               "You can leave this blank when starting a recording."},
             "confirm": {"type": "boolean", "title": "Confirm recording or playback",
                         "description": "Confirm that the Q1 is standing steadily, its arms can move freely "
                                        "and you can reach the emergency stop."},
-            "target_recording": target_schema,
+            "target_recording": {"type": "string", "title": "Current recording name",
+                                 "description": "Enter the exact resource_key from list_recordings, e.g. Wave. "
+                                                "Omit the timestamp and .csv suffix."},
             "confirm_delete": {"type": "boolean", "title": "Confirm permanent deletion",
-                               "description": "Delete the selected recording from the Q1. This cannot be undone."},
+                               "description": "Delete the named recording from the Q1. This cannot be undone."},
         })
         schema["x-is-dangerous"] = True
         schema["x-completion"] = {"actions": list(SESSION_START_ACTIONS),
@@ -142,87 +130,58 @@ class ActionRecordingCard:
         definition = tool(self.PREFIX, "actuator",
                           "Record and play back upper-body motions on the Q1. List, rename or delete recordings.", schema)
         definition["configSchema"] = {"type": "object", "properties": {"resource_key": {
-            "type": "string", "title": "Recording to play", "scope": "shared", "x-sensitive": True,
-            "description": "Load recordings from this Q1, select one and save your choice.",
-            "oneOf": options or [], "x-options-action": "list_recordings",
+            "type": "string", "title": "Default recording name", "scope": "shared", "x-sensitive": True,
+            "description": "Enter a recording name for playback, e.g. Wave. Leave blank to clear the default.",
         }}}
         return definition
 
     def start(self):
-        # Warm the playback dropdown without holding up registration of the bundle.
-        Thread(target=self._load_choices, name="q1-teaching-catalog", daemon=True).start()
-
-    def _load_choices(self):
-        if not self._operation.acquire(blocking=False):
-            return
-        try:
-            # A user query may have populated both selectors before this
-            # background thread got the operation lock.
-            if not self._shutdown.is_set() and not self._session and self._options is None:
-                self._list(playback_only=True)
-        finally:
-            self._operation.release()
+        # The recording worker starts on demand. Registration needs no device query.
+        pass
 
     def stop(self):
         self._shutdown.set()
         self.robot.close()
 
-    def _list(self, *, playback_only=False):
+    def _list(self):
         try:
             recordings = self.robot.list_recordings()
         except Exception as exc:
-            self._update_catalog(None)
-            error = f"Could not load recordings from the Q1. {exc}"
-            return {"state": "unavailable", "error": error, "help": {"resource_key": error}}
-        options = self._update_catalog(recordings, playback_only=playback_only)
-        if options:
-            help_text = "1 recording available." if len(options) == 1 else f"{len(options)} recordings available."
-        else:
-            help_text = "No recordings yet. Save a recording, then refresh the list."
-        return {"state": "ready", "recordings": recordings, "count": len(options),
-                "options": {"resource_key": options, "target_recording": _target_choices(recordings)},
-                "help": {"resource_key": help_text}}
+            return {"state": "unavailable", "error": f"Could not load recordings from the Q1. {exc}"}
+        self._update_catalog(recordings)
+        return {"state": "ready", "recordings": recordings, "count": len(recordings)}
 
     @staticmethod
     def _reject(message):
         return {"state": "rejected", "accepted": False, "message": message}
 
-    def _update_catalog(self, recordings, *, playback_only=False, forget=None):
-        # Publish both selectors from the same read. Only the versioned file
-        # name can identify an edit target, never the playback selection.
-        options = targets = None
-        if recordings is not None:
-            options = [{"const": r["resource_key"], "title": r["resource_key"]} for r in recordings]
-            if not playback_only:
-                targets = {r["name"]: dict(r) for r in recordings}
-        keys = {item["const"] for item in options} if options is not None else None
+    def _update_catalog(self, recordings, *, forget=None):
         with self._lock:
-            changed = self._options != options or self._targets != targets
-            self._options, self._targets = options, targets
-            self._selected = {owner: key for owner, key in self._selected.items()
-                              if key != forget and (keys is None or key in keys)}
-        if changed and self._tools_changed is not None:
-            self._tools_changed.set()
-        return options
+            if recordings is not None:
+                self._recordings = {row["resource_key"]: dict(row) for row in recordings}
+            for owner, key in self._selected.items():
+                if key == forget or (recordings is not None and key not in self._recordings):
+                    # A lost instance default must not silently play the shared default.
+                    self._selected[owner] = None
 
     def _edit(self, action, args, name):
         target = args.get("target_recording")
         if action == "delete_recording" and args.get("confirm_delete") is not True:
             return self._reject("Set confirm_delete=true to permanently delete this recording.")
+        if not _valid_key(target):
+            return self._reject("Enter the exact recording name from list_recordings in target_recording.")
         with self._lock:
             if self._session:
                 return self._reject("End the current recording or playback session before editing the library.")
-            recording = (self._targets or {}).get(target) if isinstance(target, str) else None
-        if not recording:
-            return self._reject("Refresh the list and select a recording to rename or delete.")
+            expected = self._recordings.get(target)
         try:
-            result = (self.robot.delete_recording(recording) if action == "delete_recording"
-                      else self.robot.rename_recording(recording, name))
+            result = (self.robot.delete_recording(target, expected=expected) if action == "delete_recording"
+                      else self.robot.rename_recording(target, name, expected=expected))
         except Exception as exc:
             result = {"accepted": None, "message": str(exc)}
         rows = result.pop("_catalog", None)
         self._update_catalog(rows if result.get("catalog_confirmed") else None,
-                             forget=recording["resource_key"] if result.get("accepted") is not False else None)
+                             forget=target if result.get("accepted") is not False else None)
         if result.get("catalog_confirmed"):
             state = "deleted" if action == "delete_recording" else "renamed"
         else:
@@ -359,7 +318,7 @@ class ActionRecordingCard:
                                         "Use stop_playback to interrupt it.")
                 return self._reject("Recording is in progress. Finish and save it first.")
             if kind == "playback" and not key:
-                return self._reject("Select a recording in the card settings or provide its resource_key.")
+                return self._reject("Enter a recording name in resource_key or set a default in the card settings.")
             session = Session(kind, owner, key if kind == "playback" else "", recording_name=name)
         elif not session or session.kind != kind or session.owner != owner:
             return self._reject("This card has no matching recording or playback session.")
@@ -427,8 +386,7 @@ class ActionRecordingCard:
                     naming = self.robot.rename_saved(session.recording_name, session.baseline)
                 except Exception as exc:
                     naming = {"accepted": None, "message": str(exc)}
-                # The temporary unnamed row may already be gone. Publish only
-                # the verified final snapshot, never the intermediate selection.
+                # Only the final verified snapshot can identify the newly named recording.
                 rows = naming.pop("_catalog", None)
                 result["naming"] = naming
                 if naming.get("catalog_confirmed"):
@@ -467,11 +425,10 @@ class ActionRecordingCard:
             return {"state": "ready" if action == "start" else "idle"}
         if action == "config":
             key = args.get("resource_key", "")
-            if not isinstance(key, str):
-                return {"state": "error", "adapter_ok": False, "error": "resource_key must be a string."}
+            if key != "" and not _valid_key(key):
+                return {"state": "error", "adapter_ok": False, "error": "Enter a recording name or leave it blank."}
             with self._lock:
-                # Core can replay a saved setting after deletion or rename.
-                if key and (self._options is None or any(item["const"] == key for item in self._options)):
+                if key:
                     self._selected[owner] = key
                 else:
                     self._selected.pop(owner, None)
@@ -510,11 +467,14 @@ class ActionRecordingCard:
                                         "The name 'unnamed' is reserved.")
             if action in ("rename_recording", "delete_recording"):
                 return self._edit(action, args, name)
-            key = args.get("resource_key", "")
-            if not isinstance(key, str):
-                return self._reject("resource_key must be a string.")
-            with self._lock:
-                key = key or self._selected.get(owner, self._selected.get("", ""))
+            key = ""
+            if action == "play_recording":
+                key = args.get("resource_key", "")
+                if key == "":
+                    with self._lock:
+                        key = self._selected.get(owner, self._selected.get(""))
+                elif not _valid_key(key):
+                    return self._reject("Enter the exact recording name from list_recordings in resource_key.")
             return self._command(action, owner, key, name)
         finally:
             self._operation.release()

@@ -20,7 +20,7 @@ END = {"resource_name": "demo-1", "task_type": 4, "is_playing": False,
 
 class Vendor:
     def __init__(self):
-        self.records = [{"resource_key": "demo-1", "name": "友好问候", "timestamp": 1, "duration": 2}]
+        self.records = [{"resource_key": "demo-1", "name": "demo-1_1_2.csv", "timestamp": 1, "duration": 2}]
         self.writes = []
 
     def list_recordings(self):
@@ -54,9 +54,7 @@ class RecordingCardTests(unittest.TestCase):
         self.vendor = Vendor()
         self.link = Mock()
         self.link.reserve_teaching.return_value = True
-        self.tools_changed = Mock(spec=Event)
-        self.card = ActionRecordingCard(0, motion_link=self.link, robot=self.vendor,
-                                        tools_changed=self.tools_changed)
+        self.card = ActionRecordingCard(0, motion_link=self.link, robot=self.vendor)
         self.notified = Event()
         self.card._notify = Mock(side_effect=lambda *args, **kwargs: self.notified.set())
         self.bundle = DriverBundle([self.card])
@@ -65,19 +63,24 @@ class RecordingCardTests(unittest.TestCase):
     def call(self, action, instance="test", **args):
         return self.bundle.dispatch("action_recording", {"action": action, "instance_id": instance, **args})
 
-    def test_english_labels_and_hints_with_empty_and_populated_libraries(self):
-        # User-supplied recording names are independent of the UI language.
-        self.vendor.records[0]["name"] = "demo-1_1_2.csv"
-        for records, playback, edit in ((self.vendor.records, "Use card settings", "Select a recording"),
-                                        ([], "No recordings yet", "No recordings yet")):
+    def test_action_menu_and_manual_name_fields_do_not_change_with_library(self):
+        tool = self.card.get_tool()
+        schema = tool["inputSchema"]
+        props = schema["properties"]
+        self.assertEqual(set(props["action"]["enum"]), set(schema["x-action-params"]))
+        for field in (props["resource_key"], props["target_recording"], props["recording_name"],
+                      tool["configSchema"]["properties"]["resource_key"]):
+            self.assertEqual(field["type"], "string")
+            self.assertTrue({"oneOf", "enum", "x-options-action"}.isdisjoint(field))
+        self.assertNotRegex(str(tool), r"[\u3400-\u9fff]")
+        for records in (self.vendor.records, []):
             with self.subTest(records=records):
                 self.vendor.records = records
                 result = self.call("list_recordings")
-                tool = self.card.get_tool()
-                props = tool["inputSchema"]["properties"]
-                self.assertEqual(props["resource_key"]["oneOf"][0]["title"], playback)
-                self.assertEqual(props["target_recording"]["oneOf"][0]["title"], edit)
-                self.assertNotRegex(str((tool, result["help"])), r"[\u3400-\u9fff]")
+                self.assertEqual(result, {"state": "ready", "recordings": records, "count": len(records)})
+                self.assertEqual(self.card.get_tool(), tool)
+                self.assertFalse(self.call("play_recording", confirm=True)["accepted"])
+        self.assertEqual(self.vendor.writes, [])
 
     def test_only_session_starts_require_motion_confirmation(self):
         tool = self.card.get_tool()
@@ -120,63 +123,43 @@ class RecordingCardTests(unittest.TestCase):
         self.assertTrue(self.call("stop_playback")["accepted"])
         self.assertEqual(self.vendor.writes, ["record", "save", ("play", "demo-1"), ("stop", "demo-1")])
 
-    def test_gear_detection_returns_current_options_without_selecting_first(self):
+    def test_start_does_not_read_the_library(self):
+        self.vendor.list_recordings = Mock()
+        with patch("action_recording.Thread") as launch:
+            self.bundle.start_all()
+            launch.assert_not_called()
         self.assertEqual(self.call("start")["state"], "ready")
-        field = self.card.get_tool()["configSchema"]["properties"]["resource_key"]
-        self.assertEqual(field["x-options-action"], "list_recordings")
-        fresh = self.call(field["x-options-action"])
-        options = fresh["options"]["resource_key"]
-        self.assertEqual([item["const"] for item in options], ["demo-1"])
-        self.assertEqual(options[0]["title"], "demo-1")
-        self.assertEqual(self.card.get_tool()["configSchema"]["properties"]["resource_key"]["oneOf"], options)
-        self.assertFalse(self.call("play_recording", confirm=True)["accepted"])
-        self.call("list_recordings")
-        self.tools_changed.set.assert_called_once_with()
-        self.vendor.records.clear()
-        self.assertEqual(self.call("list_recordings")["count"], 0)
-        self.assertEqual(self.tools_changed.set.call_count, 2)
         self.assertEqual(self.call("stop")["state"], "idle")
-        self.assertEqual(self.vendor.writes, [])
+        self.vendor.list_recordings.assert_not_called()
 
-    def test_start_warms_playback_only_without_selecting_or_authorizing_edits(self):
-        with patch("action_recording.Thread") as launch:
-            self.bundle.start_all()
-            launch.return_value.start.assert_called_once()
-            launch.call_args.kwargs["target"]()
-        props = self.card.get_tool()["inputSchema"]["properties"]
-        self.assertEqual(props["resource_key"]["enum"], ["", "demo-1"])
-        self.assertNotIn("enum", props["target_recording"])
-        self.tools_changed.set.assert_called_once_with()
+    def test_typed_name_overrides_default_and_invalid_inputs_never_play_it(self):
+        self.call("config", resource_key="demo-1")
+        self.vendor.records.append(dict(self.vendor.records[0], resource_key="问好", name="问好_1_2.csv"))
+        self.vendor.play_recording = Mock(wraps=self.vendor.play_recording)
+        for key in (" ", " demo-1", "demo-1 ", "../demo-1", "dir\\demo-1", "demo-1_1_2.csv", ["demo-1"]):
+            with self.subTest(key=key):
+                self.assertFalse(self.call("play_recording", resource_key=key, confirm=True)["accepted"])
+        self.vendor.play_recording.assert_not_called()
+        self.assertFalse(self.call("play_recording", resource_key="DEMO-1", confirm=True)["accepted"])
+        self.assertTrue(self.call("play_recording", resource_key="问好", confirm=True)["accepted"])
+        self.assertEqual(self.vendor.writes, [("play", "问好")])
+
+    def test_manual_default_can_reference_a_recording_added_since_last_query(self):
+        self.call("list_recordings")
+        self.vendor.records.append(dict(self.vendor.records[0], resource_key="Wave", name="Wave_1_2.csv"))
+        for key in (" ", " Wave", "Wave ", "Wave_1_2.csv", "../Wave"):
+            with self.subTest(key=key):
+                self.assertFalse(self.call("config", resource_key=key)["adapter_ok"])
+        self.assertTrue(self.call("config", resource_key="Wave")["adapter_ok"])
+        self.assertTrue(self.call("play_recording", resource_key="", confirm=True)["accepted"])
+        self.assertEqual(self.vendor.writes, [("play", "Wave")])
+
+    def test_missing_instance_default_never_plays_a_different_shared_recording(self):
+        self.call("config", instance="", resource_key="demo-1")
+        self.call("config", resource_key="removed")
+        self.call("list_recordings")
         self.assertFalse(self.call("play_recording", confirm=True)["accepted"])
         self.assertEqual(self.vendor.writes, [])
-
-    def test_late_startup_read_cannot_replace_detected_edit_choices(self):
-        self.vendor.list_recordings = Mock(wraps=self.vendor.list_recordings)
-        with patch("action_recording.Thread") as launch:
-            self.bundle.start_all()
-            self.call("list_recordings")
-            launch.call_args.kwargs["target"]()
-        self.vendor.list_recordings.assert_called_once_with()
-        self.tools_changed.set.assert_called_once_with()
-        props = self.card.get_tool()["inputSchema"]["properties"]
-        self.assertEqual(props["target_recording"]["enum"], ["", "友好问候"])
-
-    def test_playback_and_edit_choices_show_user_names_and_keep_edit_identity(self):
-        self.vendor.records = [{"resource_key": "问好", "name": "问好_1234_15.csv", "timestamp": 1234, "duration": 15}]
-        response = self.call("list_recordings")
-        choice = {"const": "问好", "title": "问好"}
-        self.assertEqual(response["options"]["resource_key"], [choice])
-        tool = self.card.get_tool()
-        self.assertEqual(tool["configSchema"]["properties"]["resource_key"]["oneOf"], [choice])
-        schema = tool["inputSchema"]
-        field = schema["properties"]["resource_key"]
-        self.assertEqual(field["enum"], ["", "问好"])
-        self.assertEqual(field["oneOf"][1], choice)
-        target = schema["properties"]["target_recording"]
-        edit_choice = {"const": "问好_1234_15.csv", "title": "问好"}
-        self.assertEqual(response["options"]["target_recording"], [edit_choice])
-        self.assertEqual(target["enum"], ["", edit_choice["const"]])
-        self.assertEqual(target["oneOf"][1:], [edit_choice])
 
     def test_teaching_holds_body_until_owner_confirms_save(self):
         schema = self.card.get_tool()["inputSchema"]
@@ -199,10 +182,7 @@ class RecordingCardTests(unittest.TestCase):
         self.assertEqual(result["state"], "saved")
         self.assertNotIn("action_id", result)
         self.assertNotIn("_catalog", result)
-        props = self.bundle.get_all_tools()[0]["inputSchema"]["properties"]
-        self.assertEqual(props["resource_key"]["enum"], ["", "demo-1", "unnamed"])
-        self.assertEqual(props["target_recording"]["enum"][-1], "unnamed_1234_15.csv")
-        self.tools_changed.set.assert_called_once_with()
+        self.assertEqual(self.card.get_tool()["inputSchema"], schema)
         self.assertTrue(self.notified.wait(1))
         self.card._notify.assert_called_once_with(token, "completed", result, "action_recording",
                                                 retries=2, verify_ack=True)
@@ -266,18 +246,18 @@ class RecordingCardTests(unittest.TestCase):
         self.link.release_teaching.assert_called_once_with(token)
         self.card._notify.assert_called_once()
 
-    def test_delete_by_display_name_rejects_stale_selection_after_name_reuse(self):
-        self.vendor.delete_recording = Mock(return_value={"accepted": True, "catalog_confirmed": True})
+    def test_delete_checks_last_observed_version_and_rejects_old_filenames(self):
+        self.vendor.delete_recording = Mock(return_value={"accepted": False})
         self.vendor.records = [{"resource_key": "test3", "name": "test3_1234_15.csv", "timestamp": 1234, "duration": 15}]
-        self.call("list_recordings")
-        old = self.card.get_tool()["inputSchema"]["properties"]["target_recording"]["oneOf"][1]
-        self.vendor.records[0] = dict(self.vendor.records[0], name="test3_5678_15.csv", timestamp=5678)
-        new = self.call("list_recordings")["options"]["target_recording"][0]
-        self.assertEqual((old["title"], new["title"]), ("test3", "test3"))
-        self.assertFalse(self.call("delete_recording", target_recording=old["const"], confirm_delete=True)["accepted"])
+        old = self.call("list_recordings")["recordings"][0]
+        self.vendor.records[0] = dict(old, name="test3_5678_15.csv", timestamp=5678)
+        self.assertFalse(self.call("delete_recording", target_recording=old["name"], confirm_delete=True)["accepted"])
         self.vendor.delete_recording.assert_not_called()
-        self.assertTrue(self.call("delete_recording", target_recording=new["const"], confirm_delete=True)["accepted"])
-        self.vendor.delete_recording.assert_called_once_with(self.vendor.records[0])
+        self.call("delete_recording", target_recording="test3", confirm_delete=True)
+        self.vendor.delete_recording.assert_called_once_with("test3", expected=old)
+        self.call("list_recordings")
+        self.call("delete_recording", target_recording="test3", confirm_delete=True)
+        self.vendor.delete_recording.assert_called_with("test3", expected=self.vendor.records[0])
 
     def _observe(self, receipt, *samples, timeout=5):
         done = Event()
@@ -343,10 +323,10 @@ class RecordingCardTests(unittest.TestCase):
         self.assertEqual(result["recording_name"], "挥手问好")
         self.assertNotIn("_catalog", result)
         self.assertNotIn("_catalog", result["naming"])
-        self.tools_changed.set.assert_called_once_with()
-        props = self.bundle.get_all_tools()[0]["inputSchema"]["properties"]
-        self.assertEqual(props["resource_key"]["enum"], ["", "demo-1", "挥手问好"])
-        self.assertEqual(props["target_recording"]["enum"], ["", "友好问候", named["name"]])
+        self.assertEqual(self.card.get_tool()["inputSchema"], schema)
+        self.vendor.rename_recording = Mock(return_value={"accepted": False})
+        self.call("rename_recording", target_recording="挥手问好", recording_name="Wave")
+        self.vendor.rename_recording.assert_called_once_with("挥手问好", "Wave", expected=named)
         self.assertEqual(self.vendor.writes, ["record", "save"])
 
     def test_invalid_names_and_failed_rename_do_not_cause_extra_writes(self):
@@ -364,59 +344,54 @@ class RecordingCardTests(unittest.TestCase):
         self.assertFalse(self.call("finish_and_save_recording")["accepted"])
         self.assertEqual(self.vendor.writes, ["record", "save"])
 
-    def test_delete_requires_its_own_selection_and_explicit_true_and_clears_stale_choices(self):
+    def test_direct_delete_requires_its_own_name_and_explicit_true(self):
         self.vendor.delete_recording = Mock(return_value={"accepted": True, "catalog_confirmed": True,
                                                            "_catalog": []})
         self.call("config", resource_key="demo-1")
-        self.call("list_recordings")
-        prop = self.card.get_tool()["inputSchema"]["properties"]["target_recording"]
-        self.assertEqual(prop["enum"], ["", "友好问候"])
+        self.assertFalse(self.call("delete_recording", confirm_delete=True)["accepted"])
         for confirm in (False, 1, "true", None):
-            self.assertFalse(self.call("delete_recording", target_recording="友好问候",
+            self.assertFalse(self.call("delete_recording", target_recording="demo-1",
                                        confirm_delete=confirm)["accepted"])
-        for target in ("", "demo-1", ["友好问候"], "../x"):
+        for target in ("", " ", " demo-1", "demo-1 ", ["demo-1"], "../x", "demo-1_1_2.csv"):
             self.assertFalse(self.call("delete_recording", target_recording=target, confirm_delete=True)["accepted"])
         self.vendor.delete_recording.assert_not_called()
-        args = {"target_recording": "友好问候", "confirm_delete": True}
-        deleted = self.call("delete_recording", **args)
+        deleted = self.call("delete_recording", target_recording="demo-1", confirm_delete=True)
         self.assertEqual(deleted["state"], "deleted")
         self.assertNotIn("_catalog", deleted)
-        self.call("config", resource_key="demo-1")
         self.assertIsNone(self.call("info")["selected_resource_key"])
-        tool = self.bundle.get_all_tools()[0]
-        for field in ("resource_key", "target_recording"):
-            self.assertEqual(tool["inputSchema"]["properties"][field]["enum"], [""])
-        self.assertEqual(tool["configSchema"]["properties"]["resource_key"]["oneOf"], [])
-        self.assertFalse(self.call("delete_recording", **args)["accepted"])
-        self.vendor.delete_recording.assert_called_once_with(self.vendor.records[0])
+        self.vendor.delete_recording.assert_called_once_with("demo-1", expected=None)
 
-    def test_delete_then_rename_publish_remaining_choices_without_another_read(self):
+    def test_direct_rename_never_inherits_the_playback_name(self):
+        self.call("config", resource_key="demo-1")
+        self.vendor.rename_recording = Mock(return_value={"accepted": True, "catalog_confirmed": True})
+        self.assertFalse(self.call("rename_recording", recording_name="Wave")["accepted"])
+        self.vendor.rename_recording.assert_not_called()
+        result = self.call("rename_recording", target_recording="unnamed", recording_name="Wave")
+        self.assertEqual(result["state"], "renamed")
+        self.vendor.rename_recording.assert_called_once_with("unnamed", "Wave", expected=None)
+
+    def test_delete_then_rename_preserves_unrelated_default_and_does_not_change_schema(self):
         keep = dict(self.vendor.records[0], resource_key="test2", name="test2_1_2.csv")
         self.vendor.records.append(keep)
         self.call("list_recordings")
         self.call("config", resource_key="test2")
-        self.tools_changed.reset_mock()
+        tool = self.card.get_tool()
         self.vendor.list_recordings = Mock(side_effect=AssertionError("unexpected extra read"))
         self.vendor.delete_recording = Mock(return_value={"accepted": True, "catalog_confirmed": True,
                                                            "_catalog": [keep]})
-        self.call("delete_recording", target_recording="友好问候", confirm_delete=True)
-        self.tools_changed.set.assert_called_once_with()
-        tool = self.bundle.get_all_tools()[0]
-        self.assertEqual(tool["inputSchema"]["properties"]["resource_key"]["enum"], ["", "test2"])
-        self.assertEqual(tool["configSchema"]["properties"]["resource_key"]["oneOf"],
-                         [{"const": "test2", "title": "test2"}])
+        self.call("delete_recording", target_recording="demo-1", confirm_delete=True)
+        self.vendor.delete_recording.assert_called_once_with("demo-1", expected=self.vendor.records[0])
+        self.assertEqual(self.card.get_tool(), tool)
         self.assertEqual(self.call("info")["selected_resource_key"], "test2")
         renamed = dict(keep, resource_key="问好", name="问好_1_2.csv")
         self.vendor.rename_recording = Mock(return_value={"accepted": True, "catalog_confirmed": True,
                                                            "_catalog": [renamed]})
-        result = self.call("rename_recording", target_recording=keep["name"], recording_name="问好")
+        result = self.call("rename_recording", target_recording="test2", recording_name="问好")
         self.assertEqual(result["state"], "renamed")
         self.assertNotIn("_catalog", result)
-        props = self.bundle.get_all_tools()[0]["inputSchema"]["properties"]
-        self.assertEqual(props["resource_key"]["enum"], ["", "问好"])
-        self.assertEqual(props["target_recording"]["oneOf"][1:], [{"const": renamed["name"], "title": "问好"}])
+        self.assertEqual(self.card.get_tool(), tool)
+        self.vendor.rename_recording.assert_called_once_with("test2", "问好", expected=keep)
         self.assertIsNone(self.call("info")["selected_resource_key"])
-        self.assertEqual(self.tools_changed.set.call_count, 2)
         self.vendor.list_recordings.assert_not_called()
 
     def test_edits_blocked_during_session_and_rename_uses_detected_item(self):
@@ -424,9 +399,9 @@ class RecordingCardTests(unittest.TestCase):
         self.vendor.delete_recording = Mock()
         self.call("list_recordings")
         receipt = self.call("play_recording", confirm=True, resource_key="demo-1")
-        args = {"target_recording": "友好问候", "recording_name": "新名字"}
+        args = {"target_recording": "demo-1", "recording_name": "新名字"}
         self.assertFalse(self.call("rename_recording", **args)["accepted"])
-        self.assertFalse(self.call("delete_recording", target_recording="友好问候", confirm_delete=True)["accepted"])
+        self.assertFalse(self.call("delete_recording", target_recording="demo-1", confirm_delete=True)["accepted"])
         self.vendor.delete_recording.assert_not_called()
         self.call("stop_playback")
         self.assertFalse(self.call("rename_recording", **args)["accepted"])
@@ -434,7 +409,7 @@ class RecordingCardTests(unittest.TestCase):
         self.assertEqual(status, "cancelled")
         self.assertFalse(result["execution_confirmed"])
         self.assertEqual(self.call("rename_recording", **args)["state"], "renamed")
-        self.vendor.rename_recording.assert_called_once_with(self.vendor.records[0], "新名字")
+        self.vendor.rename_recording.assert_called_once_with("demo-1", "新名字", expected=self.vendor.records[0])
 
     def test_selection_and_stop_belong_to_originating_instance(self):
         self.assertTrue(self.call("config", resource_key="demo-1")["adapter_ok"])

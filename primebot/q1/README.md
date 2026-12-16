@@ -123,19 +123,24 @@ sends nothing.
 
 ## Upper-body recording and playback with `action_recording`
 
-Add **Actuator → action_recording** to the canvas. Refresh the list in the card
-settings or run **list_recordings** to load recordings from the Q1. If an older recording
-is still called `unnamed`, give it a name using **rename_recording** before starting.
-Q1 uses this temporary name for new recordings.
+Add **Actuator → action_recording** to the canvas. Choose an operation in the
+**ACTION** menu and type the recording name. Run **list_recordings** to check the
+names stored on this Q1. Use the exact `resource_key` (for example, `Wave`).
+The `name` field in the response is the robot's timestamped file name.
+
+| Operation | What to enter |
+| --- | --- |
+| `start_recording` | Optionally set `recording_name` to `Wave`. |
+| `play_recording` | Set `resource_key` to `Wave` or leave it empty to use the saved default. |
+| `rename_recording` | Set `target_recording` to `Wave` and `recording_name` to the new name. |
+| `delete_recording` | Enter the current name in `target_recording` and confirm permanent deletion. |
+
+The Q1 saves new recordings under the temporary name `unnamed`. If a recording
+still has this name, rename it before starting another recording.
 
 The driver allows 2.5 seconds for a standalone library query, including DDS
 discovery. If a reply times out, it retries the read once within that budget.
 Recording, playback and library changes are never automatically resent.
-
-After a verified save, rename or deletion, the driver reuses the verified library
-to update the playback and edit choices together. It wakes the registration
-thread so Core can fetch the updated tool definition immediately. An open canvas
-may still display cached choices. Run **list_recordings** to check the live library.
 
 Each **start_recording** and **play_recording** call requires explicit boolean
 `confirm=true`. Check the robot's stance, arm clearance and emergency stop access
@@ -167,26 +172,25 @@ card. Manual recovery never reports a successful recording.
 
 ### Rename or delete one saved recording
 
-Refresh the list first. In `target_recording`, select the recording by its
-display name, such as `test1`. The selection stays bound to that specific
-recording even if the name is later reused. API clients should send the
-`const` value from `options.target_recording` returned by **list_recordings**.
-The playback setting is never used as the edit target.
+Enter the exact, case-sensitive name in `target_recording`. If an older canvas
+or API client stored a file name such as `Wave_1234_12.csv`, replace it with
+`Wave`. The playback setting is never used as the edit target.
 
 - **rename_recording** takes a new `recording_name`.
 - **delete_recording** permanently deletes one recording from the Q1 and requires
   an explicit boolean `confirm_delete=true`. This also removes it from the app's library.
 
-Both edits require an idle card and a matching live library entry. Only a verified
+Both edits require an idle card and a unique live library entry. If the Q1 reports
+a different version of a previously listed recording, the driver refuses the edit.
+Run **list_recordings** and check the new entry before trying again. Only a verified
 catalog change produces `renamed` or `deleted`. If the result is `unknown`, refresh
 the library before taking any further action.
 
 ### Playback
 
-Choose **play_recording** and select the recording by its user-given name, such as
-`test1`. If the canvas still shows older choices, refresh the list in the card
-settings. Choose a recording under **Recording to play**, save your choice and
-select **Use card settings** on the canvas.
+Choose **play_recording** and type the exact name in `resource_key`. To set a
+default, type it in **Default recording name** in the card settings and save.
+An explicit name takes precedence. The Q1 library is checked before playback.
 Use **stop_playback** to request a stop.
 
 The initial reply acknowledges the request. The driver polls the Q1's `GetTaskInfo`

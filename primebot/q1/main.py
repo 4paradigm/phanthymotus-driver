@@ -1,6 +1,5 @@
 """Motus MCP entry point for the PrimeBot Q1 Explorer."""
 from functools import partial
-from threading import Event
 
 from common.vendor_runtime import run_driver
 from action_recording import ActionRecordingCard
@@ -16,7 +15,7 @@ from vendor_link import VendorLink, run_link
 from tts import NativeTtsCard
 from vision_capture import VisionCaptureCard
 
-def build_plugins(config, namespace, ros, *, tools_changed=None):
+def build_plugins(config, namespace, ros):
     # Battery, light, presets, TTS and locomotion share the link. Recording has its own worker.
     # The microphone publishes straight to the core domain.
     state = LocoStateCard(namespace, ros)
@@ -28,7 +27,7 @@ def build_plugins(config, namespace, ros, *, tools_changed=None):
         BatteryCard(namespace, ros, link),
         LedCard(link, config.get("light", {})),
         PresetPosturesCard(link),
-        ActionRecordingCard(config["ros"]["robot_domain_id"], motion_link=link, tools_changed=tools_changed),
+        ActionRecordingCard(config["ros"]["robot_domain_id"], motion_link=link),
         NativeTtsCard(link),
         mic,
         LocoCard(link),
@@ -39,6 +38,4 @@ def build_plugins(config, namespace, ros, *, tools_changed=None):
     ]
 
 if __name__ == "__main__":
-    tools_changed = Event()
-    run_driver(__file__, "primebot-q1-driver", "primebot-q1-device-bundle",
-               partial(build_plugins, tools_changed=tools_changed), tools_changed=tools_changed)
+    run_driver(__file__, "primebot-q1-driver", "primebot-q1-device-bundle", build_plugins)

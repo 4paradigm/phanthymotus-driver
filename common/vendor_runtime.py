@@ -348,8 +348,6 @@ def start_registration(
     config: dict,
     driver_id: str,
     advertise_host: str = "localhost",
-    *,
-    tools_changed: threading.Event | None = None,
 ) -> None:
     import ssl
     import time
@@ -371,10 +369,6 @@ def start_registration(
         announced = False
         failures = 0
         while True:
-            # Core pulls tools/list after registration. Coalesce earlier changes
-            # into this POST and retain any change arriving while it is in flight.
-            if tools_changed is not None:
-                tools_changed.clear()
             try:
                 request = urllib.request.Request(f"{url}/api/mcp", data=payload, headers={"Content-Type": "application/json"}, method="POST")
                 with urllib.request.urlopen(request, timeout=3, context=context):
@@ -387,10 +381,7 @@ def start_registration(
                     )
                     announced = True
                 failures = 0
-                if tools_changed is None:
-                    time.sleep(30)
-                else:
-                    tools_changed.wait(30)
+                time.sleep(30)
             except Exception as exc:
                 failures += 1
                 if failures == 1 or failures % 12 == 0:
@@ -415,7 +406,6 @@ def run_driver(
     build_plugins: Callable[[dict, str, DualDomainROS2], Iterable[Any]],
     *,
     listen_host: str = "",
-    tools_changed: threading.Event | None = None,
 ) -> None:
     # Every driver routed through this helper gets the atomic line writer, so a
     # noisy plugin cannot tear a Docker log record. Idempotent if main.py already
@@ -439,8 +429,8 @@ def run_driver(
     ros2.start_spin()
     bundle = DriverBundle(build_plugins(config, namespace, ros2))
     bundle.start_all()
+    start_registration(port, config, driver_id)
     server = ThreadingHTTPServer((listen_host, port), make_handler(lambda: bundle, server_name, driver_id))
-    start_registration(port, config, driver_id, tools_changed=tools_changed)
     stopping = threading.Event()
 
     def shutdown(signum, _frame):

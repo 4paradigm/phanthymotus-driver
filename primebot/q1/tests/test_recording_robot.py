@@ -85,7 +85,7 @@ class CatalogQueryTests(unittest.TestCase):
         self.vendor.clients["DeleteResource"] = Mock()
         self.vendor._write = Mock(return_value=NS(header=header(), deleted_files=["Wave"], failed_files=[]))
         self.client.call_async.side_effect = [self.reply(), Future(), Future()]
-        target = {"recording": _catalog(self.reply().result().motion_list)[0]}
+        target = {"resource_key": "Wave"}
         with self.assertRaises(TimeoutError):
             self.vendor.execute("delete", target, 2.0, Mock())
         self.vendor._write.assert_called_once()
@@ -318,6 +318,19 @@ class RecordingTransportTests(unittest.TestCase):
         self.assertEqual(channel.send.call_count, 2)
         self.assertEqual(channel.send.call_args.args, ("dispatch",))
 
+    def test_worker_cannot_dispatch_a_different_edit_target(self):
+        for action in ("delete", "rename"):
+            with self.subTest(action=action):
+                robot = RecordingRobot(0)
+                robot._connect = Mock()
+                channel = robot._channel = Mock()
+                channel.recv.return_value = ("ready", "Other")
+                result = (robot.delete_recording("Wave") if action == "delete"
+                          else robot.rename_recording("Wave", "Hello"))
+                self.assertIs(result["accepted"], False)
+                self.assertEqual(channel.send.call_count, 1)
+                self.assertEqual(channel.send.call_args.args[0][1]["resource_key"], "Wave")
+
 
 class RecordingLibraryTests(unittest.TestCase):
     def setUp(self):
@@ -412,10 +425,25 @@ class RecordingLibraryTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             _catalog([existing], strict=True, reserved=("wave",))
 
-    def test_delete_rejects_a_replaced_recording_even_with_the_same_key(self):
-        with self.assertRaises(ValueError):
-            self.execute("delete", {"recording": self.old}, [dict(self.old, timestamp=9999)])
+    def test_manual_edits_reject_unknown_ambiguous_or_replaced_names(self):
+        replacement = dict(self.old, name="Wave_9999_12.csv", timestamp=9999)
+        for action in ("rename", "delete"):
+            for key, rows, expected in (("wave", [self.old], None), ("missing", [], None),
+                                        ("Wave", [self.old, replacement], None),
+                                        ("Wave", [replacement], self.old)):
+                with self.subTest(action=action, key=key, rows=rows), self.assertRaises(ValueError):
+                    self.execute(action, {"resource_key": key, "new_name": "Hi", "expected": expected}, rows)
         self.vendor._write.assert_not_called()
+
+    def test_manual_rename_uses_the_exact_key_without_prior_list(self):
+        renamed = dict(self.old, resource_key="问好", name="问好_1234_12.csv")
+        result = self.execute("rename", {"resource_key": "Wave", "new_name": "问好"},
+                              [self.new, self.old], [self.new, renamed])
+        self.assertTrue(result["catalog_confirmed"])
+        self.vendor._write.assert_called_once()
+        service, req, key = self.vendor._write.call_args.args[:3]
+        self.assertEqual((service, req.old_resource_name, req.new_resource_name, key),
+                         ("RenameResource", "Wave", "问好", "Wave"))
 
     def test_delete_sends_one_key_and_checks_failures_and_fresh_catalog(self):
         rows = [self.old, self.new]
@@ -426,7 +454,7 @@ class RecordingLibraryTests(unittest.TestCase):
             with self.subTest(accepted=accepted):
                 self.vendor._write.reset_mock()
                 self.vendor._write.return_value = NS(header=header(), failed_files=failed, deleted_files=deleted)
-                result = self.execute("delete", {"recording": self.old}, rows, after)
+                result = self.execute("delete", {"resource_key": "Wave"}, rows, after)
                 self.vendor._write.assert_called_once()
                 service, req = self.vendor._write.call_args.args[:2]
                 self.assertEqual((service, req.custome_motion_files), ("DeleteResource", ["Wave"]))
