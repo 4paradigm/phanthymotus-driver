@@ -7,7 +7,7 @@ import time
 
 from common.control import ControlSink, parse_descriptor
 from common.vendor_runtime import action_schema, tool
-from agilex.piper.intent_motion import checked_state
+from agilex.piper.intent_motion import checked_state, fresh
 from agilex.piper.monitor import JOINT_NAMES
 from agilex.piper.runtime import confirm
 from agilex.piper.user_motion import require_controller_idle, send_target
@@ -20,7 +20,7 @@ OBS_AGE_MS = 300
 STEP_DEG = .1
 MAX_TRACKING_ERROR_DEG = .5
 SPEED_PERCENT = 1
-FIRST_FRAME_SECONDS = 1.
+FIRST_FRAME_SECONDS = 10.  # Allow the VLA provider to produce its first chunk.
 
 
 def descriptor(driver):
@@ -48,6 +48,9 @@ class PiperServo:
         self._lifecycle = threading.RLock()
         self._lock = threading.Lock()
         self._node = self._binding = self._thread = None
+        self._feedback_node = None
+        namespace = runtime.topic.rsplit('/', 2)[0]
+        self._state_topic = f'{namespace}/{NAME}/state'
         self._topic = ''
         self._latest = None
         self._cancel = threading.Event()
@@ -74,10 +77,60 @@ class PiperServo:
                         for event in ('on_interrupt_motion', 'on_interrupt_all')},
         })
         return tool(NAME, 'actuator', 'Stream six absolute PiPER joint positions in radians.',
-                    schema, topic_in=[{'format': 'control/joint'}])
+                    schema, topic_in=[{'format': 'control/joint'}],
+                    topic_out=[{'format': 'state/joint', 'topic': self._state_topic,
+                                'desc': 'Measured PiPER joint positions in radians'}])
 
     def start(self):
-        pass  # The bundle starts before a canvas source is connected.
+        """Advertise passive feedback as soon as the driver bundle starts."""
+        with self._lifecycle:
+            ros = self.runtime.ros2
+            if self._feedback_node is not None or ros is None or ros.executor_core is None:
+                return
+            from rclpy.node import Node
+            from rclpy.qos import QoSProfile, ReliabilityPolicy
+            from std_msgs.msg import String
+
+            node = Node(NAME + '_feedback', context=ros.ctx_core)
+            try:
+                qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
+                pub = node.create_publisher(String, self._state_topic, qos)
+                node.create_timer(1 / RATE_HZ, lambda: self._publish_state(node, pub, String))
+                if not ros.executor_core.add_node(node):
+                    raise RuntimeError('Could not register PiPER feedback node.')
+            except BaseException:
+                node.destroy_node()
+                raise
+            with self._lock:
+                self._feedback_node = node
+
+    def _publish_state(self, node, publisher, message_type):
+        # The normal PiPER monitor owns connection startup. Reading feedback
+        # here neither opens CAN nor asks the controller to change state.
+        if not self.runtime.connection_lock.acquire(blocking=False):
+            return
+        try:
+            driver = self.runtime.driver
+            if driver is None:
+                return
+            state = driver.get_state()
+            if (not fresh(state.feedback_time) or len(state.joints_deg) != len(JOINT_NAMES)
+                    or not all(math.isfinite(q) for q in state.joints_deg)):
+                return
+        except (RuntimeError, OSError):
+            return
+        finally:
+            self.runtime.connection_lock.release()
+
+        message = message_type()
+        message.data = json.dumps({
+            'schema': 'motus.control/1', 'kind': 'joint_state', 'dof': len(JOINT_NAMES),
+            'joint_names': list(JOINT_NAMES), 'values': list(map(math.radians, state.joints_deg)),
+            'stamp_ms': int(state.feedback_time * 1000),
+        })
+        with self._lock:
+            if self._feedback_node is node:
+                publisher.publish(message)
 
     def dispatch(self, action, args):
         if action in ('info', NAME):
@@ -91,12 +144,13 @@ class PiperServo:
         if action == 'disarm':
             return self.disarm()
         if action == 'stop':
-            return self.stop()
+            return self._unbind()
         raise ValueError(f'Unsupported {NAME} action: {action}')
 
     def info(self):
         with self._lock:
-            result = {**self._status, 'input': self._topic}
+            result = {**self._status, 'input': self._topic, 'topic_out': [
+                {'topic': self._state_topic, 'format': 'state/joint'}]}
         try:
             with self.runtime.connection_lock:
                 driver = self.runtime.driver
@@ -115,7 +169,7 @@ class PiperServo:
         with self._lifecycle:
             if self._topic == topic:
                 return self.info()
-            result = self.stop()
+            result = self._unbind()
             if result['state'] == 'stopping':
                 raise RuntimeError('Previous PiPER servo session is still stopping.')
             ros = self.runtime.ros2
@@ -171,7 +225,7 @@ class PiperServo:
                     return {**self.info(), 'state': 'stopping'}
             return self.info()
 
-    def stop(self):
+    def _unbind(self):
         with self._lifecycle:
             result = self.disarm()
             if result['state'] == 'stopping':
@@ -186,6 +240,16 @@ class PiperServo:
                 self.runtime.ros2.executor_core.remove_node(node)
                 node.destroy_node()
             return self.info()
+
+    def stop(self):
+        with self._lifecycle:
+            result = self._unbind()
+            with self._lock:
+                node, self._feedback_node = self._feedback_node, None
+            if node is not None:
+                self.runtime.ros2.executor_core.remove_node(node)
+                node.destroy_node()
+            return result
 
     def _active(self):
         if self._cancel.is_set() or self.runtime.cancel.is_set():

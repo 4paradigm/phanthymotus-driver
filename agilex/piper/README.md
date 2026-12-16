@@ -48,6 +48,10 @@ Set `servo.enabled: true` in the driver configuration to expose `piper_servo`.
 The card takes six absolute joint positions in radians, ordered `joint1` through
 `joint6`, on a `control/joint` ROS 2 topic in the Core domain. The wire format
 is [motus.control/1](../../README_dev.md#continuous-control-motuscontrol1).
+Connect the card's `state/joint` output to the VLA state input. The
+`/<namespace>/piper_servo/state` topic publishes the same six measured joints
+in radians with their original feedback timestamp. Fresh feedback is available
+before arming and remains available after a canvas stop.
 Use `info` for the connected arm's SDK/deployment limit intersection and session
 status. Gripper commands are rejected.
 
@@ -60,7 +64,7 @@ armed the servo holds the same operation reservation used by Arm control.
 The worker uses the SDK joint position path at 1% speed, up to 20 targets per
 second. It starts its step limit from measured angles, limits each target change
 to 0.1° per axis and aborts if a target is more than 0.5° from measured feedback.
-The first valid frame must arrive within one second. An expired command lease,
+The first valid frame must arrive within ten seconds. An expired command lease,
 stream loss, interruption or device fault ends the session. `disarm` ends the
 session and keeps the topic bound. `stop` also removes the subscription.
 

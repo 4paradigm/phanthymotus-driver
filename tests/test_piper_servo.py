@@ -16,11 +16,20 @@ from test_piper_intent import IntentDriver
 
 class Node:
     def __init__(self, name, **kwargs):
+        self.name = name
         self.callback = None
+        self.timer = None
+        self.messages = []
 
     def create_subscription(self, message_type, topic, callback, qos):
         self.callback = callback
         return object()
+
+    def create_publisher(self, message_type, topic, qos):
+        return SimpleNamespace(publish=self.messages.append)
+
+    def create_timer(self, interval, callback):
+        self.timer = callback
 
     def destroy_node(self):
         pass
@@ -35,7 +44,7 @@ def servo(tmp_path, monkeypatch):
         'rclpy.node': SimpleNamespace(Node=Node),
         'rclpy.qos': SimpleNamespace(QoSProfile=lambda **kw: kw,
                                     ReliabilityPolicy=SimpleNamespace(BEST_EFFORT=1)),
-        'std_msgs.msg': SimpleNamespace(String=object),
+        'std_msgs.msg': SimpleNamespace(String=SimpleNamespace),
     }
     monkeypatch.setenv('PIPER_MOTION_ENABLED', '1')
     plugins = build_plugins({'data_dir': str(tmp_path), 'servo': {'enabled': True}}, 'test', ros)
@@ -57,11 +66,12 @@ def servo(tmp_path, monkeypatch):
         nodes[-1].callback(SimpleNamespace(data=json.dumps(message)))
 
     with patch.dict(sys.modules, modules):
+        runtime.servo.start()
         call('start', input_topic='/test/control')
         try:
             yield call, feed, sdk, runtime, bundle
         finally:
-            call('stop')
+            runtime.servo.stop()
             runtime.stop()
 
 
@@ -94,6 +104,37 @@ def test_bind_is_passive_and_explicit_arm_requires_permission(servo):
     runtime.motion_enabled = False
     with pytest.raises(RuntimeError):
         call('arm', workspace_clear=True, take_control=True)
+    assert sdk.calls == []
+
+
+def test_feedback_is_available_without_an_armed_session_and_uses_packet_timestamp(servo):
+    call, _, sdk, runtime, bundle = servo
+    feedback_node = runtime.servo._feedback_node
+    servo_tool = next(tool for tool in bundle.get_all_tools() if tool['name'] == 'piper_servo')
+    assert servo_tool['topic_out'][0]['format'] == 'state/joint'
+    assert servo_tool['topic_out'][0]['topic'] == '/test/piper_servo/state'
+
+    # The canvas can stop its command subscription while state continues.
+    call('stop')
+    sdk.enabled = (False,) * 6
+    state = runtime.driver.get_state()
+    with patch.object(runtime.driver, 'get_state', return_value=state):
+        feedback_node.timer()
+    assert json.loads(feedback_node.messages[0].data) == {
+        'schema': 'motus.control/1',
+        'kind': 'joint_state',
+        'dof': 6,
+        'joint_names': [f'joint{i}' for i in range(1, 7)],
+        'values': [math.radians(value) for value in state.joints_deg],
+        'stamp_ms': int(state.feedback_time * 1000),
+    }
+    sdk.frozen = True
+    feedback_node.timer()
+    assert len(feedback_node.messages) == 1
+    sdk.frozen = False
+    runtime.servo.stop()
+    feedback_node.timer()
+    assert len(feedback_node.messages) == 1
     assert sdk.calls == []
 
 
