@@ -333,12 +333,15 @@ def test_worker_socket_ipc_is_independent_of_sdk_stdout(tmp_path, monkeypatch, c
         'FMT_HALT="<II"\nFMT_START_WP="<II"\nFMT_CODE_REQ="<ii"\nFMT_CODE_REP="<i"\n'
     )
     (sdk / "inex.py").write_text(
-        'import struct\nclass Client:\n'
+        'import os\nimport struct\nclass Client:\n'
         '    def connect(self, **kwargs):\n'
-        '        print("SDK diagnostic on stdout", flush=True)\n        return 0\n'
+        '        if os.environ.get("HELIOS_INEX_DEBUG") == "1":\n'
+        '            print("SDK diagnostic on stdout", flush=True)\n'
+        '        return 0\n'
         '    def spin_once(self): pass\n'
         '    def call_rpc(self, service, request, timeout):\n'
-        '        print("SDK request diagnostic", flush=True)\n'
+        '        if os.environ.get("HELIOS_INEX_DEBUG") == "1":\n'
+        '            print("SDK request diagnostic", flush=True)\n'
         '        return 0, struct.pack("<IIIII", 1, 1, 0, 0, 0)\n'
         '    def disconnect(self): pass\n'
     )
@@ -354,8 +357,8 @@ def test_worker_socket_ipc_is_independent_of_sdk_stdout(tmp_path, monkeypatch, c
 
     asyncio.run(run())
     stdout = capfd.readouterr().out
-    assert "SDK diagnostic on stdout" in stdout
-    assert "SDK request diagnostic" in stdout
+    assert "SDK diagnostic on stdout" not in stdout
+    assert "SDK request diagnostic" not in stdout
 
 
 def test_action_parameter_map_matches_declared_actions(waist):

@@ -41,8 +41,8 @@ than as invalid parameters. Invalid arguments to a supported action (missing
 
 The completion timeout is sized for the bounded acquisition, motion, cleanup
 and response-sent budget; `stop_motion` is an asynchronous stop request, not a
-stationary confirmation.
-against `robot/get_soft_limits(part=BODY)` at call time. The leg-lift
+stationary confirmation. Motion validates every target against
+`robot/get_soft_limits(part=BODY)` at call time. The leg-lift
 interpolation endpoints are configurable through `leg_height_zero_deg` and
 `leg_height_max_deg`; `waist_yaw_index` selects the axis zeroed by
 `set_zero_waist`. These preset leg/zero actions still validate soft limits and

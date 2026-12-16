@@ -16,6 +16,21 @@ BODY_PART = 0
 BODY_AXES = 4
 
 
+def _configure_sdk_logging():
+    """Silence vendor diagnostics unless an explicit debug flag is set."""
+    if os.environ.get("HELIOS_INEX_DEBUG", "").lower() in ("1", "true", "yes", "on"):
+        return
+    os.environ["RUST_LOG"] = "off"
+    try:
+        import ctypes
+        set_log_level = ctypes.CDLL("libinex_client.so").iox_set_loglevel
+        set_log_level.argtypes = [ctypes.c_int]
+        set_log_level.restype = None
+        set_log_level(0)
+    except Exception:
+        pass
+
+
 def _load_for_body(wire, target, scale):
     body = list(target) + [0.0] * (6 - len(target))
     entry = struct.pack(
@@ -91,6 +106,7 @@ def main():
             os.environ["INEX_CONNECT"] = f"tcp/{host}:7447"
             machine_id = os.environ.get("HELIOS_MACHINE_ID_FILE", "/opt/helios-machine-id")
             os.environ["INEX_MACHINE_ID"] = Path(machine_id).read_text().strip()
+            _configure_sdk_logging()
             from inex import Client
             import robot_wire
 
