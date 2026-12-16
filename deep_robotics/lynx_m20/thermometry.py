@@ -118,8 +118,8 @@ class Thermometry(QueryCard):
                               "point":(["x","y"],"Read pixel temperature"),"region":(["x","y","width","height"],"Read region temperature statistics")},
                              {k:{"type":"integer","minimum":0 if k in ("x","y") else 1} for k in ("x","y","width","height")})
         return tool("thermometry","sensor","Read-only thermal measurements in verified Celsius units",schema,
-                    topic_out=[{"topic":self.summary_topic,"format":"data/json"},
-                               {"topic":self.topic,"format":"data/json"}])
+                    topic_out=[{"topic":self.topic,"format":"data/json"},
+                               {"topic":self.summary_topic,"format":"data/json"}])
 
     def info(self):
         with self.lock:

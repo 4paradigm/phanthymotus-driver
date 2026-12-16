@@ -109,11 +109,12 @@ are null. `pwm_raw` is the read-only 0–255 value from the single verified
 
 ## Thermometry stream
 
-The first output, `/<namespace>/lynx_m20/thermometry`, is a compact display
-summary: state, receive time in milliseconds, minimum/maximum/mean Celsius
-temperature, and valid pixel count. Select this output for the Canvas JSON
-view. The second output, `/matrix`, retains the complete existing matrix
-schema, dimensions, encoding and Base64 data for consumers that need pixels.
+Output 0, `/<namespace>/lynx_m20/thermometry/matrix`, retains the complete
+existing matrix schema, dimensions, encoding and Base64 data for existing
+Canvas connections. Output 1, `/<namespace>/lynx_m20/thermometry`, is a compact
+display summary: state, receive time in milliseconds, minimum/maximum/mean
+Celsius temperature, and valid pixel count. Select output 1 for the Canvas
+JSON view.
 Both outputs come from the same acquisition; no second device poll is added.
 Errors clear the measurements and appear only when present in the summary.
 

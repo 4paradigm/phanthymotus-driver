@@ -13,6 +13,15 @@ def fixture(**changes):
     return (part(b"application/json",json.dumps({"JpegPictureWithAppendData":m}).encode())+
             part(b"image/jpeg",b"\xff\xd8\xff\xd9")+part(b"application/octet-stream",struct.pack("<4f",10,20,30,40))+b"--b--\r\n")
 class MatrixTests(unittest.TestCase):
+    def test_existing_matrix_output_remains_at_port_zero(self):
+        card=Thermometry(None,"test",{"enabled":True},Mock())
+        outputs=card.get_tool()["topic_out"]
+        self.assertEqual(["/test/lynx_m20/thermometry/matrix",
+                          "/test/lynx_m20/thermometry"],
+                         [output["topic"] for output in outputs])
+        self.assertEqual(["data/json","data/json"],
+                         [output["format"] for output in outputs])
+
     def test_full_sensor_matrix_point_region_and_published_payload(self):
         from array import array
         import base64
