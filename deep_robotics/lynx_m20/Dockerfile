@@ -8,16 +8,17 @@ RUN apt-get update && apt-get install -y --no-install-recommends python3-pip pyt
 COPY requirements.txt /tmp/lynx-m20-requirements.txt
 RUN pip3 install --no-cache-dir -i ${PYPI_MIRROR} -r /tmp/lynx-m20-requirements.txt && rm /tmp/lynx-m20-requirements.txt
 COPY deep-robotics-msg-${DEEP_ROBOTICS_MSG_REV}.zip /tmp/deep-robotics-msg.zip
+COPY audio_msgs/ /lynx_m20_ws/src/audio_msgs/
 RUN echo "${DEEP_ROBOTICS_MSG_SHA256}  /tmp/deep-robotics-msg.zip" | sha256sum -c - && \
     mkdir -p /lynx_m20_ws/src && \
     python3 -m zipfile -e /tmp/deep-robotics-msg.zip /tmp/deep-robotics-msg-unpacked && \
     mv /tmp/deep-robotics-msg-unpacked/deep-robotics-msg-${DEEP_ROBOTICS_MSG_REV} /lynx_m20_ws/src/deep-robotics-msg && \
-    . /opt/ros/humble/setup.sh && cd /lynx_m20_ws && colcon build --packages-select drdds && \
-    rm -rf /tmp/deep-robotics-msg.zip /tmp/deep-robotics-msg-unpacked
+    . /opt/ros/humble/setup.sh && cd /lynx_m20_ws && colcon build --packages-select drdds audio_msgs && \
+    rm -rf /tmp/deep-robotics-msg.zip /tmp/deep-robotics-msg-unpacked /lynx_m20_ws/build /lynx_m20_ws/log /lynx_m20_ws/src
 WORKDIR /work
 COPY common/ /work/common/
 COPY main.py device.py basic_server.py domain_bridge.py battery.py battery_plugin.py config.yaml driver.yaml fastdds-robot.xml.in audio_common.py hikvision_audio.py hikvision_client.py speaker.py /work/deep_robotics/lynx_m20/
 COPY deploy/ /deploy/
 ENV RMW_IMPLEMENTATION=rmw_fastrtps_cpp ROS_LOCALHOST_ONLY=0 RCUTILS_COLORIZED_OUTPUT=0 PYTHONUNBUFFERED=1 PYTHONPATH=/work
 EXPOSE 15716
-CMD ["/bin/bash", "-c", "source /opt/ros/humble/setup.bash && source /ros_ws/install/setup.bash && source /lynx_m20_ws/install/setup.bash && python3 /work/deep_robotics/lynx_m20/main.py"]
+CMD ["/bin/bash", "-c", "source /opt/ros/humble/setup.bash && source /lynx_m20_ws/install/setup.bash && python3 /work/deep_robotics/lynx_m20/main.py"]

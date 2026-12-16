@@ -130,4 +130,5 @@ HIKMICRO TX sends raw G.711 bytes in the device's supported HTTP stream and retr
 a transient stream loss within the bounded retry policy. Stop releases the input
 subscription and playback lease. No microphone or other optional payload card
 is registered by this image. ALSA utilities and Requests are scoped to this image;
-the Docker entry point uses the existing audio_msgs workspace.
+the image builds the existing noetix/bumi/audio_msgs source alongside drdds,
+removes temporary build/source/log artifacts, and sources that workspace at startup.

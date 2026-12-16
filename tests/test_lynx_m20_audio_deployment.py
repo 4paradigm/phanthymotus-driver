@@ -65,6 +65,17 @@ class DeploymentTests(unittest.TestCase):
                  patch.object(entry,"configure_body_dds"), patch.object(entry,"run_driver") as run:
                 entry.main()
             self.assertIsNone(run.call_args.kwargs["config"]["ros"]["core_domain_id"])
+    def test_image_builds_existing_audio_message_package(self):
+        manifest = yaml.safe_load((DRIVER / "driver.yaml").read_text(encoding="utf-8"))
+        self.assertIn("../../noetix/bumi/audio_msgs", manifest["build_context_extras"])
+        package = DRIVER / "../../noetix/bumi/audio_msgs"
+        self.assertTrue((package / "msg/AudioChunk.msg").is_file())
+        docker = (DRIVER / "Dockerfile").read_text(encoding="utf-8")
+        self.assertIn("COPY audio_msgs/ /lynx_m20_ws/src/audio_msgs/", docker)
+        self.assertIn("colcon build --packages-select drdds audio_msgs", docker)
+        self.assertIn("source /lynx_m20_ws/install/setup.bash", docker)
+        self.assertNotIn("source /ros_ws/", docker)
+
     def test_service_contract(self):
         svc = yaml.safe_load((DRIVER/"deploy/service.yml").read_text())["deep-robotics-lynx-m20"]
         env = dict(line.split("=",1) for line in svc["environment"] if "=" in line)
