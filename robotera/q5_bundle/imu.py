@@ -523,7 +523,6 @@ class Plugin:
         self._topic = TOPIC.format(ns=namespace)
         rate = (plugin_config or {}).get("publish_rate_hz", HZ)
         self._hz = float(rate) if isinstance(rate, (int, float)) and not isinstance(rate, bool) and rate > 0 else HZ
-        self._active = True
         self._node = None
         self._pub = None
         target = _resolve_iio_target(plugin_config) if _HAS_ROS2 and executor is not None else None
@@ -549,7 +548,7 @@ class Plugin:
         return build(self._select_snapshot())
 
     def _tick(self):
-        if self._pub is None or not self._active:
+        if self._pub is None:
             return
         msg = String()
         msg.data = json.dumps(self._data(), ensure_ascii=False, allow_nan=False)
@@ -573,13 +572,13 @@ class Plugin:
         }
 
     def start(self):
-        self._active = True
+        """Process-lifetime startup hook (called by Q5Bundle.start_all)."""
         if self._iio_reader is not None:
             self._iio_reader.start()
         return {"state": "running"}
 
     def stop(self):
-        self._active = False
+        """Process-lifetime shutdown hook (called by Q5Bundle.stop_all)."""
         if self._iio_reader is not None:
             self._iio_reader.stop()
         return {"state": "idle"}
@@ -589,10 +588,11 @@ class Plugin:
         if action == "start":
             return self.start()
         if action == "stop":
-            return self.stop()
+            # Always-on sensor: MCP stop is a no-op so acquisition stays live for q5_bus_bridge.
+            return {"state": "idle"}
         if action in ("info", "read", "get", CARD):
             return {
-                "state": "running" if self._active else "idle",
+                "state": "running",
                 "data": self._data(),
                 "topic_out": topic_out(self._topic, FMT),
             }

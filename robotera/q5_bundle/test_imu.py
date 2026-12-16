@@ -328,13 +328,39 @@ class Q5CameraImuTests(unittest.TestCase):
         self.assertEqual(q5_bus_bridge.select_sensor_tools([tool]), {"imu": ["/q5_host/q5/imu"]})
         self.assertEqual(imu.HZ, q5_bus_bridge.DEFAULT_POLL_HZ)
 
-        # Always-on sensor returns running for start even without a local ROS publisher.
+        # Always-on sensor: start/stop are lifecycle no-ops and never stop fallback acquisition.
+        fake_iio = type("FakeIio", (), {
+            "started": 0,
+            "stopped": 0,
+            "start": lambda self: setattr(self, "started", self.started + 1),
+            "stop": lambda self: setattr(self, "stopped", self.stopped + 1),
+            "snapshot": lambda self: imu.snapshot_from_streams(
+                imu.parse_iio_sample(
+                    '{"ts_ms": 1797408000000, "accel": [0.0, -9.8, 0.0], "gyro": [0.0, 0.0, 0.0]}',
+                    received_at_ms=1797408000000, received_monotonic=100.0,
+                ),
+                now_monotonic=100.05,
+            ),
+        })()
+        plugin._iio_reader = fake_iio
+
         self.assertEqual(plugin.dispatch("start", {}), {"state": "running"})
+        self.assertEqual(fake_iio.started, 1)
         info = plugin.dispatch("info", {})
         self.assertEqual(info["state"], "running")
-        self.assertFalse(info["data"]["available"])
+        self.assertTrue(info["data"]["fresh"])
+
+        # MCP stop must return idle while leaving fallback acquisition and info live.
         self.assertEqual(plugin.dispatch("stop", {}), {"state": "idle"})
-        self.assertEqual(plugin.dispatch("info", {})["state"], "idle")
+        self.assertEqual(fake_iio.stopped, 0)
+        after_stop = plugin.dispatch("info", {})
+        self.assertEqual(after_stop["state"], "running")
+        self.assertTrue(after_stop["data"]["fresh"])
+        self.assertEqual(after_stop["data"]["linear_acceleration_m_s2"], [0.0, -9.8, 0.0])
+
+        # Process-lifetime stop() (called by Q5Bundle.stop_all on container exit) does stop the reader.
+        self.assertEqual(plugin.stop(), {"state": "idle"})
+        self.assertEqual(fake_iio.stopped, 1)
         self.assertIsNone(plugin.dispatch("unknown", {}))
 
 
