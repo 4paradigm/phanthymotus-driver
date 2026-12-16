@@ -29,10 +29,8 @@ MODE_CONFIRM_TIMEOUT_S = 1.5
 COMMAND_TIMEOUT_MS = 250
 MAX_OBS_AGE_MS = 500
 STANDSTILL_TIMEOUT_S = 4.0
-# One absolute deadline, including lease release and native process teardown.
-DRIVER_STOP_TIMEOUT_S = 24.0
-CLOSE_RESERVE_S = 5.0
-STOP_CLEANUP_TIMEOUT_S = 40.0  # Ordinary canvas stop, outside driver shutdown.
+STOP_CLEANUP_TIMEOUT_S = 40.0
+DRIVER_STOP_TIMEOUT_S = 55.0
 POSE_NAMES = ("x", "y", "z", "qx", "qy", "qz", "qw")
 # Bound the first deployment to a small neighbourhood of its measured start.
 MAX_TRAVEL_M = 0.05
@@ -367,7 +365,6 @@ class ServoSession(InexSession):
         # Use the HMI connection so a stalled SDK worker cannot block the stop.
         async with self.lock:
             await self.renew_lease()
-            self.halt_requested_at = time.monotonic()
             await self.rpc("robot/halt", {"part": self.part, "brake_level": 0}, allow_halt_state=True)
             deadline = time.monotonic() + STANDSTILL_TIMEOUT_S
             stable = 0
@@ -379,7 +376,6 @@ class ServoSession(InexSession):
                     raise TimeoutError("ServoL halt did not reach standstill")
                 if stable < 3 and now - self.lease_renewed_at >= LEASE_HEARTBEAT_S:
                     await asyncio.wait_for(self.renew_lease(), deadline - now)
-            self.standstill_at = time.monotonic()
             await self.renew_lease()
             await self.rpc("robot/set_motion_profile", {"part": self.part, "profile": self.restore_profile})
             await self.sample()
@@ -413,11 +409,6 @@ class HeliosServoEef:
         self.lock = threading.Lock()
         self.cancelled = threading.Event()
         self.shutting_down = False
-        self.shutdown_deadline = math.inf
-        self.last_rx = None
-        self.stream_ready_at = None
-        self.timing = {}
-        self.last_session = None
         self.disconnect_requested = False
         self.pending = None
         self.result = {"state": "idle"}
@@ -430,7 +421,6 @@ class HeliosServoEef:
             "start": ([], "Connect to the upstream TCP stream"),
             "stop": ([], "Stop following and disconnect the input"),
             "info": ([], "Read selected arm, actual TCP and stream status"),
-            "read_timing": ([], "查看验收数据：只读当前统计和最近有收包的已结束会话"),
             "pause": ([], "Request a stop while keeping the input connected. Read info to confirm standstill."),
             "resume": ([], "Accept new TCP commands after a pause"),
         }, {"side": {"type": "string", "enum": list(PARTS)},
@@ -452,7 +442,7 @@ class HeliosServoEef:
     def info(self):
         with self.lock:
             control, state = self._interfaces[self.side]
-            return {**self.result, "enabled": self.enabled, "side": self.side, "timing": dict(self.timing),
+            return {**self.result, "enabled": self.enabled, "side": self.side,
                     "input_topic": self.input_topic, "topic_out": deepcopy(self.outputs),
                     "control_interface": deepcopy(control), "state_interface": deepcopy(state),
                     "safety_envelope": {
@@ -477,8 +467,6 @@ class HeliosServoEef:
         return packet
 
     def _receive(self, message):
-        received = time.monotonic()
-        wall_ms = int(time.time() * 1000)
         if len(message.data) > 8192:
             return
         try:
@@ -489,42 +477,12 @@ class HeliosServoEef:
             with self.lock:
                 if not self.cancelled.is_set():
                     self.pending = packet
-                    for field, key in (("stamp_ms", "command_age_ms"), ("obs_stamp_ms", "observation_age_ms")):
-                        stamp = packet.get(field)
-                        if type(stamp) in (int, float) and 0 < stamp < 2**53:
-                            age = wall_ms - stamp
-                            self.timing[key] = age
-                            self.timing["max_" + key] = max(age, self.timing.get("max_" + key, age))
-                    if self.last_rx is not None:
-                        gap = (received - self.last_rx) * 1000
-                        self.timing["max_interval_ms"] = max(gap, self.timing.get("max_interval_ms", 0))
-                    if self.stream_ready_at is not None and received >= self.stream_ready_at:
-                        count = self.timing.get("stream_received", 0)
-                        if count == 0:
-                            self.timing["first_stream_wait_ms"] = (received - self.stream_ready_at) * 1000
-                        elif self.last_rx is not None:
-                            self.timing["max_stream_interval_ms"] = max(
-                                gap, self.timing.get("max_stream_interval_ms", 0))
-                        self.timing["stream_received"] = count + 1
-                    self.last_rx = received
-                    self.timing["received"] = self.timing.get("received", 0) + 1
-
-    def _stream_ready(self, started, pose, stamp):
-        with self.lock:
-            if self.cancelled.is_set() or self.result["state"] == "stopping":
-                return
-            self.stream_ready_at = time.monotonic()
-            self.timing["prepare_duration_ms"] = (self.stream_ready_at - started) * 1000
-            self.result.update(state="waiting", actual_tcp=pose, actual_tcp_stamp_ms=stamp)
 
     def _launch(self):
         with self.lock:
             if self.shutting_down:
                 raise RuntimeError("servo_eef driver is shutting down")
             self.pending = None
-            self.last_rx = None
-            self.stream_ready_at = None
-            self.timing = {}
             self.cancelled.clear()
             self.result = {"state": "waiting", "stop_confirmed": None}
         thread = threading.Thread(target=self._work, daemon=True, name=self.PREFIX)
@@ -572,17 +530,12 @@ class HeliosServoEef:
             self.node.destroy_node()
         self.node = self.publisher = self.input_topic = None
 
-    def begin_shutdown(self):
+    def stop(self):
+        deadline = time.monotonic() + DRIVER_STOP_TIMEOUT_S
         with self.lock:
             self.shutting_down = True
-            self.shutdown_deadline = min(self.shutdown_deadline, time.monotonic() + DRIVER_STOP_TIMEOUT_S)
             self.cancelled.set()
-            return self.shutdown_deadline
-
-    def stop(self):
-        deadline = self.begin_shutdown()
-        if not self.lifecycle.acquire(timeout=max(0, deadline - time.monotonic())):
-            self._report(stop_confirmed=False, reason="ServoL lifecycle shutdown timed out")
+        if not self.lifecycle.acquire(timeout=DRIVER_STOP_TIMEOUT_S):
             raise RuntimeError("ServoL shutdown timed out waiting for a lifecycle action")
         try:
             self._request_stop(disconnect=True)
@@ -601,11 +554,6 @@ class HeliosServoEef:
         return result
 
     def dispatch(self, action, args):
-        if action == "read_timing":
-            with self.lock:
-                return {"state": self.result["state"], "side": self.side,
-                        "stop_confirmed": self.result.get("stop_confirmed"),
-                        "timing": dict(self.timing), "last_session": deepcopy(self.last_session)}
         if action in ("info", self.PREFIX):
             return self.info()
         with self.lifecycle:
@@ -705,26 +653,6 @@ class HeliosServoEef:
                 if outcome["state"] == "paused":
                     outcome["state"] = "idle"
             self.result.update(outcome)
-            if self.timing.get("received"):
-                self.last_session = {**outcome, "side": self.side, "ended_ms": int(time.time() * 1000),
-                                     "stop_confirmed": self.result.get("stop_confirmed"),
-                                     "timing": dict(self.timing)}
-
-    async def _cleanup_step(self, operation, deadline, reserve=0):
-        # A driver shutdown may start partway through a canvas stop. Recheck
-        # its absolute deadline rather than starting another full wait.
-        task = asyncio.create_task(operation)
-        try:
-            while not task.done():
-                remaining = min(deadline, self.shutdown_deadline - reserve) - time.monotonic()
-                if remaining <= 0:
-                    raise asyncio.TimeoutError
-                await asyncio.wait({task}, timeout=min(remaining, 0.1))
-            return task.result()
-        finally:
-            if not task.done():
-                task.cancel()
-                await asyncio.gather(task, return_exceptions=True)
 
     async def _run(self):
         session = self.session_factory(self.side)
@@ -733,7 +661,6 @@ class HeliosServoEef:
         next_send = next_feedback = 0.0
         deadline = math.inf
         last_pose = None
-        last_sent = None
         reason = "paused"
         sink = None
 
@@ -802,7 +729,6 @@ class HeliosServoEef:
                     if not self.motion_gate.acquire(blocking=False):
                         raise RuntimeError("a Helios teaching or ServoL session already owns the arm")
                     acquired = True
-                    prepare_started = time.monotonic()
                     self._report(state="preparing")
                     await session.acquire_lease()
                     if self.cancelled.is_set():
@@ -821,52 +747,32 @@ class HeliosServoEef:
                     sink = new_sink(pose)
                     self._take()
                     stamp = self._publish(session, pose)
-                    self._stream_ready(prepare_started, pose, stamp)
+                    self._report(state="waiting", actual_tcp=pose, actual_tcp_stamp_ms=stamp)
                     next_feedback = time.monotonic() + 0.1
                     deadline = time.monotonic() + COMMAND_TIMEOUT_MS / 1000
                     continue
                 deadline = outcome.expires_at_ms / 1000
                 if await session.send(outcome.values, deadline, self.cancelled):
-                    sent = time.monotonic()
-                    with self.lock:
-                        if last_sent is not None:
-                            self.timing["max_send_interval_ms"] = max(
-                                (sent - last_sent) * 1000, self.timing.get("max_send_interval_ms", 0))
-                        self.timing["sdk_sent"] = self.timing.get("sdk_sent", 0) + 1
-                    last_sent = sent
                     last_pose = outcome.values
                     self._report(state="running", command_rejection=None)
                     next_send = time.monotonic() + SERVO_PERIOD_S
         finally:
             self.cancelled.set()
             self._report(state="stopping")
-            cleanup_end = time.monotonic() + STOP_CLEANUP_TIMEOUT_S
             try:
                 if session.restore_profile is not None:
                     try:
-                        await self._cleanup_step(session.stop_stream(self.url), cleanup_end, CLOSE_RESERVE_S)
+                        await asyncio.wait_for(session.stop_stream(self.url), STOP_CLEANUP_TIMEOUT_S)
                     except Exception as exc:
                         self._report(stop_confirmed=False)
                         detail = str(exc) or type(exc).__name__
                         if not str(exc) and isinstance(exc, (asyncio.TimeoutError, TimeoutError)):
                             detail = "timed out waiting for stop cleanup"
                         raise RuntimeError(f"ServoL stop unconfirmed, check iNex HMI: {detail}") from exc
-                    if time.monotonic() >= min(cleanup_end, self.shutdown_deadline):
-                        self._report(stop_confirmed=False)
-                        raise TimeoutError("ServoL stop exceeded shutdown deadline")
                     self._report(stop_confirmed=True)
             finally:
-                standstill = getattr(session, "standstill_at", None)
-                if standstill is not None:
-                    with self.lock:
-                        self.timing["halt_to_feedback_ms"] = (standstill - session.halt_requested_at) * 1000
-                        if last_sent is not None:
-                            self.timing["last_send_to_feedback_ms"] = (standstill - last_sent) * 1000
                 try:
-                    await self._cleanup_step(session.close(), cleanup_end + CLOSE_RESERVE_S)
-                except asyncio.TimeoutError as exc:
-                    self._report(stop_confirmed=False)
-                    raise TimeoutError("ServoL session close timed out") from exc
+                    await session.close()
                 finally:
                     if acquired:
                         self.motion_gate.release()
