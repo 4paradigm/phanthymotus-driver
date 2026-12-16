@@ -11,15 +11,17 @@ from threading import Event, Lock, Thread
 
 from common.camera_info import build as camera_info
 from common.vendor_runtime import action_schema, tool
+from primebot.q1.camera_calibration import DEFAULT_FILE, FRAME_ID, load_calibration, optics
 from primebot.q1.camera_isp import check_isp_device, isp_command, isp_settings, isp_tcp_address, stop_capture
 
 
-FRAME_ID = "primebot_q1_head_camera_optical"
 JPEG = "image/jpeg"
 FRAME_LIMIT = 4 * 1024 * 1024
 FIRST_FRAME_TIMEOUT = 10
 FRAME_TIMEOUT = 4
 STOP_TIMEOUT = 4
+STAMP_TAG = re.compile(rb"\xff\xef\x00\x23Q1TS1:([0-9a-f]{16}):([0-9a-f]{8}):([SE])")
+ISP_CLOCK = "primebot/q1/isp/CLOCK_MONOTONIC"
 DEVICE_REQUIRED = "Set Q1_CAMERA_ISP_DEVICE for local capture or Q1_CAMERA_ISP_TCP for the onboard relay."
 
 
@@ -57,6 +59,19 @@ def jpeg_size(frame):
             break
         offset += 2 + size
     raise ValueError("JPEG 帧缺少有效的分辨率")
+
+
+def capture_metadata(frame, previous_ns):
+    """Unwrap the Q1 APP15 marker. A legacy JPEG has no capture time."""
+    tag = STAMP_TAG.match(frame, 2)
+    if not tag:
+        return frame, 0, None, None
+    jpeg = frame[:2] + frame[tag.end():]
+    ns = int(tag[1], 16)
+    if not previous_ns < ns < (1 << 31) * 1_000_000_000 or ns % 1000:
+        return jpeg, 0, None, None
+    event = "start_of_exposure" if tag[3] == b"S" else "end_of_frame"
+    return jpeg, ns, int(tag[2], 16), event
 
 
 class JpegPipe:
@@ -145,6 +160,8 @@ class CameraRgbCard:
             config, connected=self.has_source, captures=bool(self.isp_device)
         )
         self.autostart = config.get("autostart", True)
+        self.calibration_path = config.get("calibration_file", DEFAULT_FILE)
+        self.calibration = (None, "awaiting_frame")
         if self.isp_device and not re.fullmatch(r"/dev/(?:q1-camera|video[0-9]+)", self.isp_device):
             raise ValueError("Q1_CAMERA_ISP_DEVICE 必须指定 /dev/q1-camera 或 /dev/videoN")
         if type(self.autostart) is not bool:
@@ -164,6 +181,8 @@ class CameraRgbCard:
         self.thread = None
         self.closed = False
         self.frame_count = 0
+        self.last_capture_ns = 0
+        self.capture_ns = self.capture_sequence = self.capture_event = None
         self.last_frame = None
         self.dimensions = (None, None)
         self.error = None
@@ -200,6 +219,8 @@ class CameraRgbCard:
                     raise RuntimeError("相机线程仍在停止")
                 return
             self._clear_frame()
+            self.last_capture_ns = 0
+            self.calibration = load_calibration(self.calibration_path)
             self.stopping.clear()
             self.thread = Thread(target=self._stream, name="q1-camera-rgb", daemon=True)
             self.thread.start()
@@ -215,14 +236,16 @@ class CameraRgbCard:
 
     def _clear_frame(self, error=None):
         with self.data_lock:
+            self.capture_ns = self.capture_sequence = self.capture_event = None
             self.last_frame = None
             self.dimensions = (None, None)
             self.error = error
 
     def _publish_frame(self, frame):
         received = time.monotonic()
+        frame, stamp, sequence, event = capture_metadata(frame, self.last_capture_ns)
         msg = self.message_type()
-        msg.header.stamp = self.node.get_clock().now().to_msg()
+        msg.header.stamp.sec, msg.header.stamp.nanosec = divmod(stamp, 1_000_000_000)
         msg.header.frame_id = FRAME_ID
         dimensions = jpeg_size(frame)
         msg.format = "jpeg"
@@ -232,6 +255,9 @@ class CameraRgbCard:
             return
         self.publisher.publish(msg)
         with self.data_lock:
+            if stamp:
+                self.last_capture_ns = stamp
+            self.capture_ns, self.capture_sequence, self.capture_event = stamp or None, sequence, event
             self.frame_count += 1
             self.last_frame = received
             self.dimensions = dimensions
@@ -275,17 +301,28 @@ class CameraRgbCard:
             if self.thread is not None:
                 state = "running" if available else "reconnecting" if self.error or age is not None else "starting"
             width, height = self.dimensions if available else (None, None)
+            fields, calibration_status = optics(self.calibration, (width, height))
+            stamp = self.capture_ns if available else None
+            timing = {"stamp_source": "v4l2" if stamp else "unknown",
+                      "clock_id": ISP_CLOCK if stamp else None,
+                      "timestamp_semantics": self.capture_event if stamp else None}
+            fields["vendor"].update(timing)
             return {
                 "state": state, "available": available, "autostart": self.autostart,
                 "frame_count": self.frame_count, "width": width, "height": height,
                 "capture": "isp", "publish_fps": self.fps,
                 "frame_age_ms": round(age * 1000) if age is not None else None,
-                "frame_id": FRAME_ID, "stamp_source": "received",
+                "frame_id": FRAME_ID, **timing,
+                "capture_stamp_ns": stamp,
+                "capture_sequence": self.capture_sequence if stamp else None,
+                "timestamp_error": None if stamp else "rgb_depth_frame_unverified",
+                "calibration_status": calibration_status,
+                "intrinsics_error": None if calibration_status == "valid" else "camera_intrinsics_missing",
                 "error": self.error if self.has_source else DEVICE_REQUIRED,
                 "topic_out": self.outputs,
                 "camera_info": [camera_info(topic=self.topic, id="primebot/q1/camera_rgb-isp", format=JPEG,
-                                            width=width, height=height, source="unknown",
-                                            pipeline=["v4l2", "videorate", "scale", "jpeg"])],
+                                            width=width, height=height, **fields,
+                                            pipeline=["v4l2", "scale", "jpeg"])],
             }
 
     def dispatch(self, action, _args):

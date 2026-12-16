@@ -217,8 +217,8 @@ and [interface reference](https://github.com/PrimebotTech/primebot-q1-sdk/blob/m
 
 `camera_rgb` publishes JPEG frames on `/primebot_q1/camera_rgb` as `image/jpeg`
 (`sensor_msgs/msg/CompressedImage`). Open the card's data stream to preview, or connect the output
-to another card. The optical frame is `primebot_q1_head_camera_optical`, and timestamps record
-when the driver receives each frame. This is a single-instance card. `start` schedules capture,
+to another card. The optical frame is `primebot_q1_head_camera_optical`.
+This is a single-instance card. `start` schedules capture,
 `stop` releases the capture device, and `info.available` indicates when frames are flowing.
 `info` also reports the dimensions, target frame rate and total published frames.
 Set `camera_rgb.autostart: false` to start manually.
@@ -241,12 +241,81 @@ while the driver is connected.
 The Orin driver publishes JPEG to its local DDS bus. To override the frame rate, set the same
 `Q1_CAMERA_ISP_FPS` on both boards. Set `Q1_CAMERA_ISP_JPEG_QUALITY` on the Q1 relay.
 
-Onboard capture defaults to 15 fps and JPEG quality 80. The GStreamer pipeline drops old raw
-frames before multithreaded scaling and conversion, then encodes the 960×696 source as 640×464 JPEG.
+Onboard capture defaults to 15 fps and JPEG quality 80. The capture helper rate-limits
+before GStreamer scales and converts the 960×696 NV12 source to a 640×464 JPEG.
 The capture worker reads complete JPEGs and publishes them directly to DDS. Capture retries
 after one second if the stream fails. Set `camera_rgb.max_width` to limit output width.
 Onboard deployments can override `camera_rgb.isp_fps` and `camera_rgb.isp_jpeg_quality` via
 `Q1_CAMERA_ISP_FPS` and `Q1_CAMERA_ISP_JPEG_QUALITY`. DDS uses `BEST_EFFORT` with publisher depth one.
+
+### Capture timestamps
+
+Upgrade **both** the onboard relay and the Orin driver for timestamped TCP capture.
+Local capture uses the same `q1-isp` executable. It takes the timestamp, event and sequence
+from the same V4L2 dequeued buffer as the pixels. Each tagged JPEG starts with SOI followed
+by APP15 (length 35). The ASCII payload is `Q1TS1:<16 hex ns>:<8 hex sequence>:<S or E>`.
+The driver strips this marker before publishing the JPEG. No RGB topic or Core change is needed.
+
+- The ROS `header.stamp` preserves the capture board's **boot-relative CLOCK_MONOTONIC**
+  value at microsecond precision. This clock is not UTC, ROS system time or Orin uptime.
+  Only compare it within the same camera and board boot. Stop and start the RGB card after
+  a capture board reboot. A TCP reconnect alone preserves the previous timestamp guard.
+- `info()` reports `capture_stamp_ns`, `capture_sequence`, `stamp_source`, `clock_id` and
+  `timestamp_semantics` for the latest available image. The event is either
+  `start_of_exposure` (S) or `end_of_frame` (E), as reported by V4L2. The sequence may skip
+  or wrap. `frame_age_ms` measures local receive age only.
+- Legacy JPEGs and invalid, missing, repeated or regressing timestamps give a zero ROS
+  stamp, `stamp_source=unknown` and `timestamp_error=rgb_depth_frame_unverified`.
+  The capture helper also rejects unknown clock flags, future stamps and stamps at least
+  one second old at dequeue. Image preview and optical calibration remain independent.
+- A valid RGB stamp alone cannot verify a depth result. Monocular depth must copy the
+  corresponding input header through inference. Match that frame's nonzero stamp and
+  optical frame, and check freshness separately. Never use inference completion time.
+
+### Calibrate the head RGB output
+
+Use [calibrate_rgb.py](calibrate_rgb.py) and [camera_calibration.py](camera_calibration.py)
+together on the host with Python 3, OpenCV 4.10, NumPy and PyYAML. The driver only reads YAML.
+Keep the camera, focus, ISP settings, crop, orientation and resolution fixed. Use the exact
+`camera_rgb` output from this robot. Canvas screenshots and the separate RTSP stream may have
+different geometry. Keep each robot's calibration local and repeat after any optical or pipeline change.
+
+1. Print a flat 10 × 7 checkerboard with a white margin. Measure a square in mm. The default
+   pattern has 9 × 6 **inner corners** and 25 mm squares.
+2. Start `camera_rgb` and check `info.available`. On the Orin host, from the directory containing
+   both scripts, use the same ROS domain and DDS profile as the driver:
+
+   ```bash
+   source /opt/ros/humble/setup.bash
+   export ROS_DOMAIN_ID=42 RMW_IMPLEMENTATION=rmw_fastrtps_cpp
+   export FASTRTPS_DEFAULT_PROFILES_FILE=/opt/phanthy-motus/dds-local.xml
+   python3 calibrate_rgb.py q1-views --capture --board 9 6 --square-mm 25
+   ```
+
+   The tool subscribes to `/primebot_q1/camera_rgb` and saves 25 distinct poses to a new
+   directory. Hold each pose steady until accepted. Show the whole board near all four edges,
+   at different distances and tilted both vertically and horizontally. To fit existing original
+   JPEGs or PNGs offline, omit `--capture`. Use `--output` to choose a new YAML file.
+3. The tool requires at least 15 training views and reserves five others for testing. Training
+   RMS and every held-out view's reprojection RMS must each be at most 1 px. These are local
+   quality checks for this workflow. Verify the recorded camera and image size before installing.
+   On the Orin, preserve any previous file and place the result in the existing read-only model mount:
+
+   ```bash
+   sudo install -D -m 0644 -b camera_rgb.yaml /opt/phanthy-motus/models/q1/camera_rgb.yaml
+   ```
+
+4. Stop and start the RGB card, then check `info.calibration_status == "valid"` with a live frame.
+   Restart downstream consumers that cache camera declarations. A custom driver config may specify
+   `camera_rgb.calibration_file` as a path inside the container.
+
+The fitted K and five distortion coefficients describe the final JPEG pixels, including the ISP
+resize. The card declares `source=measured`, `distortion_model=pinhole` and
+`vendor.ros_distortion_model=plumb_bob` with the optical `vendor.frame_id`. Missing or invalid
+files, absent frames and resolution mismatches leave K/D null and report
+`intrinsics_error=camera_intrinsics_missing`. The driver cannot detect a different lens or a
+same-size crop. Remove the file and restart the card to revert. Calibration does not change the
+receive-time timestamp or establish RGB/depth frame correspondence.
 
 ## Onboard microphone
 
