@@ -38,6 +38,7 @@ class Q5SdkClient:
         self._last_joint_stamp = 0.0
         self._sensor_snapshots = {}
         self._last_sensor_received = {}
+        self._imu_streams = {}
         self._lifecycle_state = "unknown"
         self._lifecycle_source = "unavailable"
         self._lifecycle_client = None
@@ -234,17 +235,18 @@ class Q5SdkClient:
 
     def _update_imu(self, field, value, msg):
         received_at_ms = int(time.time() * 1000)
+        now_monotonic = time.monotonic()
+        frame_id = getattr(getattr(msg, "header", None), "frame_id", None)
+        topic_key = "imu_accel" if field == "linear_acceleration" else "imu_gyro"
         with self._lock:
-            snapshot = dict(self._sensor_snapshots.get("imu", {}))
-            snapshot.update({
-                "available": True,
+            self._imu_streams[field] = {
+                "value": value,
+                "frame_id": frame_id if isinstance(frame_id, str) and frame_id else None,
                 "received_at_ms": received_at_ms,
                 "message_timestamp_ms": self._message_timestamp_ms(msg),
-            })
-            if value is not None:
-                snapshot[field] = value
-            self._sensor_snapshots["imu"] = snapshot
-            self._last_sensor_received["imu"] = time.time()
+                "received_monotonic": now_monotonic,
+                "source_topic": _SENSOR_TOPICS[topic_key],
+            }
 
     def start(self, executor=None):
         if not self._running:
@@ -285,8 +287,73 @@ class Q5SdkClient:
 
         return snap
 
-    def sensor_snapshot(self, name: str) -> dict:
+    def _imu_snapshot(self, now_monotonic=None) -> dict:
+        """Return per-vector IMU snapshots with independent frames and freshness."""
+        now = time.monotonic() if now_monotonic is None else float(now_monotonic)
+        with self._lock:
+            raw_streams = {k: dict(v) for k, v in self._imu_streams.items()}
+
+        streams = {}
+        for field, topic_key in (("linear_acceleration", "imu_accel"),
+                                 ("angular_velocity", "imu_gyro")):
+            entry = raw_streams.get(field)
+            if not entry or entry.get("value") is None:
+                streams[field] = {
+                    "available": False,
+                    "fresh": False,
+                    "stale": False,
+                    "age_ms": None,
+                    "received_at_ms": None,
+                    "message_timestamp_ms": None,
+                    "frame_id": None,
+                    "source_topic": _SENSOR_TOPICS[topic_key],
+                    "value": None,
+                }
+                continue
+            age_ms = max(0, int((now - entry["received_monotonic"]) * 1000))
+            fresh = age_ms <= STALE_THRESHOLD_MS
+            streams[field] = {
+                "available": True,
+                "fresh": fresh,
+                "stale": not fresh,
+                "age_ms": age_ms,
+                "received_at_ms": entry["received_at_ms"],
+                "message_timestamp_ms": entry["message_timestamp_ms"],
+                "frame_id": entry["frame_id"],
+                "source_topic": entry["source_topic"],
+                "value": dict(entry["value"]) if fresh else None,
+            }
+
+        present = [item for item in streams.values() if item["available"]]
+        if not present:
+            return {
+                "available": False,
+                "fresh": False,
+                "stale": False,
+                "age_ms": None,
+                "received_at_ms": None,
+                "streams": streams,
+            }
+
+        stale = any(item["stale"] for item in present)
+        fresh = all(item["fresh"] for item in present)
+        age_ms = max(item["age_ms"] for item in present)
+        received_times = [item["received_at_ms"] for item in present if item["received_at_ms"] is not None]
+        return {
+            "available": True,
+            "fresh": fresh,
+            "stale": stale,
+            "age_ms": age_ms,
+            "received_at_ms": max(received_times) if received_times else None,
+            "linear_acceleration": streams["linear_acceleration"]["value"],
+            "angular_velocity": streams["angular_velocity"]["value"],
+            "streams": streams,
+        }
+
+    def sensor_snapshot(self, name: str, *, now_monotonic=None) -> dict:
         """Return a sensor snapshot with a local receive-age/freshness verdict."""
+        if name == "imu":
+            return self._imu_snapshot(now_monotonic=now_monotonic)
         with self._lock:
             snap = dict(self._sensor_snapshots.get(name, {}))
             received = self._last_sensor_received.get(name)
