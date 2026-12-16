@@ -50,6 +50,7 @@ from contracts import (
     validate_joint_target,
 )
 from common.odom import build_sample, mean_twist, resolve_stamp_ms
+from common.snapshot_archive import CompletionGate
 from core_bridge import BridgeWorker, XYZ_POINT_STEP, output_topics
 from joint_display import dedicated_row, display_gripper_row, joint_row, render_model
 from panther_media import VisionCapture
@@ -57,6 +58,13 @@ from spatial_inputs import odom_pose, stamp_ns
 
 
 MODEL_PATH = Path(__file__).with_name("resource") / "panther.urdf"
+
+
+class AdmittedHeadGestureAction(str):
+    """Marked head_gesture action_id released by vendor_runtime after the HTTP reply write."""
+
+    __slots__ = ()
+    response_mark = "head_gesture_admitted"
 
 
 def _notify_completion(action_id, status: str, result: dict, tool: str) -> None:
@@ -225,6 +233,7 @@ class PantherDevice:
         self._arm_active = None
         self._head_lock = threading.RLock()
         self._head_arb_lock = threading.RLock()
+        self._head_gesture_gate = CompletionGate()
         self._head_active = None
         self._closed = False
         self._node = Node("panther_motus_driver")
@@ -1782,6 +1791,18 @@ class PantherDevice:
                 self._head_arb_lock = lock
             return lock
 
+    def _get_head_gesture_gate(self) -> CompletionGate:
+        with self._head_lock:
+            gate = getattr(self, "_head_gesture_gate", None)
+            if gate is None:
+                gate = CompletionGate()
+                self._head_gesture_gate = gate
+            return gate
+
+    def head_gesture_response_sent(self, action_id) -> None:
+        if isinstance(action_id, AdmittedHeadGestureAction):
+            self._get_head_gesture_gate().release(str(action_id))
+
     def _start_head_worker(self, active: dict, target, args: tuple, name: str) -> None:
         """Atomically stop any active head worker, wait for exit, and start its replacement."""
         with self._get_head_arb_lock():
@@ -1902,16 +1923,22 @@ class PantherDevice:
             "stop": threading.Event(),
             "thread": None,
         }
-        self._start_head_worker(
-            active,
-            self._run_head_gesture,
-            (active, start_pos, waypoints, meta),
-            f"panther_head_gesture_{action}",
-        )
+        gate = self._get_head_gesture_gate()
+        gate.open(action_id)
+        try:
+            self._start_head_worker(
+                active,
+                self._run_head_gesture,
+                (active, start_pos, waypoints, meta),
+                f"panther_head_gesture_{action}",
+            )
+        except Exception:
+            gate.close(action_id)
+            raise
         duration_rounded = round(estimated_s, 2)
         response = {
             "state": "queued",
-            "action_id": action_id,
+            "action_id": AdmittedHeadGestureAction(action_id),
             "action": action,
             "speed": speed_name,
             "speed_deg_s": speed_deg_s,
@@ -1995,6 +2022,10 @@ class PantherDevice:
             with self._head_lock:
                 if self._head_active is active:
                     self._head_active = None
+            self._get_head_gesture_gate().wait(
+                active["action_id"],
+                getattr(self, "_head_gesture_gate_timeout_s", 5.0),
+            )
             _notify_completion(active["action_id"], status, result, "head_gesture")
 
     def camera_info(self, kind):

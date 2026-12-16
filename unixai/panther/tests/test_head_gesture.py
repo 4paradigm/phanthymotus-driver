@@ -9,6 +9,8 @@ import sys
 import threading
 import time
 import unittest
+import urllib.request
+from http.server import ThreadingHTTPServer
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
@@ -24,7 +26,7 @@ for path in (str(ROOT), str(DRIVER)):
 import contracts
 import device as device_module
 import plugins
-from common.vendor_runtime import DriverBundle
+from common.vendor_runtime import DriverBundle, make_handler
 
 
 def _real_config() -> dict:
@@ -308,6 +310,7 @@ class PantherHeadGestureRuntimeTest(unittest.TestCase):
             started = device.head_gesture(
                 {"action": "nod", "cycles": 1, "nod_amplitude_deg": 10.0, "speed": "high"}
             )
+            device.head_gesture_response_sent(started["action_id"])
             self.assertEqual(started["state"], "queued")
             self.assertEqual(started["waypoints"], 2)
             self.assertGreater(started["expected_duration_s"], 0.0)
@@ -345,6 +348,7 @@ class PantherHeadGestureRuntimeTest(unittest.TestCase):
                 "scan",
                 {"cycles": 2, "scan_amplitude_deg": 15.0, "scan_hold_s": 1.5, "speed": "high"},
             )
+            plugin.response_sent(started["action_id"])
             self.assertEqual(started["state"], "queued")
             time.sleep(0.15)
             info = plugin.dispatch("info", {})
@@ -376,6 +380,7 @@ class PantherHeadGestureRuntimeTest(unittest.TestCase):
             g1 = device.head_gesture(
                 {"action": "shake", "cycles": 3, "shake_amplitude_deg": 30.0, "speed": "low"}
             )
+            device.head_gesture_response_sent(g1["action_id"])
             time.sleep(0.05)
             h1 = device.head({"action": "look", "yaw_deg": 10.0, "pitch_deg": 0.0, "speed": "high"})
             time.sleep(0.05)
@@ -399,9 +404,10 @@ class PantherHeadGestureRuntimeTest(unittest.TestCase):
         with patch.dict(sys.modules, _fake_ros_modules()), patch.object(
             device_module, "_notify_completion", side_effect=on_complete
         ):
-            device.head_gesture(
+            started = device.head_gesture(
                 {"action": "shake", "cycles": 2, "shake_amplitude_deg": 25.0, "speed": "low"}
             )
+            device.head_gesture_response_sent(started["action_id"])
             time.sleep(0.04)
             joint_msg, _ = device._cache["joints"]
             device._cache["joints"] = (joint_msg, time.monotonic() - 10.0)
@@ -424,9 +430,10 @@ class PantherHeadGestureRuntimeTest(unittest.TestCase):
         with patch.dict(sys.modules, _fake_ros_modules()), patch.object(
             device_module, "_notify_completion", side_effect=on_complete
         ):
-            device.head_gesture(
+            started = device.head_gesture(
                 {"action": "shake", "cycles": 2, "shake_amplitude_deg": 25.0, "speed": "low"}
             )
+            device.head_gesture_response_sent(started["action_id"])
             time.sleep(0.04)
             device._cache["controllers"] = (
                 {"head_forward_position_controller": "inactive"},
@@ -456,9 +463,10 @@ class PantherHeadGestureRuntimeTest(unittest.TestCase):
                 with patch.dict(sys.modules, _fake_ros_modules()), patch.object(
                     device_module, "_notify_completion", side_effect=on_complete
                 ):
-                    device.head_gesture(
+                    started = device.head_gesture(
                         {"action": "shake", "cycles": 2, "shake_amplitude_deg": 25.0, "speed": "low"}
                     )
+                    device.head_gesture_response_sent(started["action_id"])
                     time.sleep(0.04)
                     if stale_entry is None:
                         device._cache.pop("controllers", None)
@@ -528,7 +536,9 @@ class PantherHeadGestureRuntimeTest(unittest.TestCase):
                 def call_gesture():
                     try:
                         barrier.wait(timeout=2.0)
-                        results.append(device.head_gesture({"action": "nod", "cycles": 1, "nod_amplitude_deg": 10.0}))
+                        res = device.head_gesture({"action": "nod", "cycles": 1, "nod_amplitude_deg": 10.0})
+                        device.head_gesture_response_sent(res["action_id"])
+                        results.append(res)
                     except Exception as exc:
                         errors.append(exc)
 
@@ -559,6 +569,98 @@ class PantherHeadGestureRuntimeTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "still stopping"):
                 device.head({"action": "look", "yaw_deg": 10.0, "pitch_deg": 0.0})
         self.assertEqual(device._head_active["action_id"], "stuck")
+
+    def test_acp_completion_waits_for_mcp_response_write_via_make_handler(self):
+        # Fast one-step reset finishes before the HTTP response write completes;
+        # the completion gate must hold _notify_completion until make_handler
+        # finishes writing the MCP reply and calls action_response_sent().
+        device, published = _make_device(
+            head_cfg={"low_speed_deg_s": 500.0, "high_speed_deg_s": 500.0, "publish_rate_hz": 500.0},
+            current_deg=(0.0, 0.0),
+        )
+        plugin = plugins.build_plugins(
+            {"plugins": {"head": device._cfg["plugins"]["head"], "head_gesture": {"enabled": True}}},
+            "test",
+            device,
+        )
+        bundle = DriverBundle([p for p in plugin if p.name == "head_gesture"])
+
+        write_entered = threading.Event()
+        allow_write = threading.Event()
+        notified = threading.Event()
+        completions = []
+
+        def on_complete(action_id, status, result, tool):
+            completions.append((action_id, status, result, tool))
+            notified.set()
+
+        base_handler = make_handler(lambda: bundle, "panther-test", "unixai-panther-driver")
+
+        class GatedHandler(base_handler):
+            def send_json(self, code, data):
+                write_entered.set()
+                allow_write.wait(timeout=3.0)
+                super().send_json(code, data)
+
+            def log_message(self, format, *args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), GatedHandler)
+        port = server.server_address[1]
+        server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+        server_thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(lambda: (server.shutdown(), server_thread.join(timeout=2.0)))
+
+        rpc_body = json.dumps({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "head_gesture", "arguments": {"action": "reset"}},
+        }).encode("utf-8")
+
+        http_reply = {}
+
+        def send_request():
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/mcp",
+                data=rpc_body,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=5.0) as resp:
+                http_reply["body"] = json.loads(resp.read().decode("utf-8"))
+
+        with patch.dict(sys.modules, _fake_ros_modules()), patch.object(
+            device_module, "_notify_completion", side_effect=on_complete
+        ):
+            client_thread = threading.Thread(target=send_request, daemon=True)
+            client_thread.start()
+
+            self.assertTrue(write_entered.wait(timeout=2.0))
+            # Wait for the fast 1-step reset worker to finish publishing and clear _head_active.
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline and (not published or device._head_active is not None):
+                time.sleep(0.01)
+            self.assertGreaterEqual(len(published), 1)
+            self.assertIsNone(device._head_active)
+
+            # Worker has completed, but HTTP reply has NOT been written yet -> ACP must be held!
+            self.assertFalse(notified.wait(timeout=0.15))
+            self.assertEqual(completions, [])
+
+            # Release HTTP response write -> make_handler fires action_response_sent -> ACP fires!
+            allow_write.set()
+            client_thread.join(timeout=3.0)
+            self.assertTrue(notified.wait(timeout=2.0))
+
+        payload = json.loads(http_reply["body"]["result"]["content"][0]["text"])
+        self.assertEqual(payload["state"], "queued")
+        self.assertIsInstance(payload["action_id"], str)
+        self.assertEqual(len(completions), 1)
+        self.assertEqual(completions[0][0], payload["action_id"])
+        self.assertEqual(completions[0][1], "completed")
+        self.assertEqual(completions[0][3], "head_gesture")
 
 
 if __name__ == "__main__":

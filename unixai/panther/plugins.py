@@ -168,6 +168,12 @@ class ActuatorPlugin:
         payload = dict(args); payload["action"] = action
         return self.method(payload)
 
+    def response_sent(self, action_id):
+        if self.name == "head_gesture":
+            handler = getattr(self.device, "head_gesture_response_sent", None)
+            if callable(handler):
+                handler(action_id)
+
 
 class CameraPlugin:
     """Canvas-lazy camera card backed by the shared Panther camera runtime."""
