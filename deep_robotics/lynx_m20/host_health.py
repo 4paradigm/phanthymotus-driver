@@ -108,16 +108,11 @@ def display_sample(sample):
     def gib(value):
         return rounded(value / (1024 ** 3)) if value is not None else None
 
-    def zone(name):
-        return next((item["temperature_c"] for item in temps
-                     if item["type"] == name), None)
-
     total, available = mem.get("total_bytes"), mem.get("available_bytes")
     used = total - available if total is not None and available is not None else None
-    return {
+    result = {
         "state": sample.get("state"),
         "received_at": sample.get("received_at"),
-        "error": sample.get("error"),
         "cpu_usage_pct": rounded(raw.get("cpu_usage_pct")),
         "mem_used_pct": rounded(mem.get("used_pct")),
         "mem_used_gib": gib(used),
@@ -126,14 +121,11 @@ def display_sample(sample):
         "disk_used_gib": gib(disk.get("used_bytes")),
         "disk_total_gib": gib(disk.get("total_bytes")),
         "max_temp_c": rounded(max((item["temperature_c"] for item in temps), default=None)),
-        "soc_temp_c": rounded(zone("soc-thermal")),
-        "gpu_temp_c": rounded(zone("gpu-thermal")),
-        "npu_temp_c": rounded(zone("npu-thermal")),
         "pwm_raw": raw.get("pwm_raw"),
-        "scope": "Driver-visible Linux",
-        "remote_status": "AOS/NOS unknown",
-        "available": ready,
     }
+    if sample.get("error"):
+        result["error"] = sample["error"]
+    return result
 
 
 class HostHealthCard(QueryCard):

@@ -11,16 +11,13 @@ def json_publisher(nodes, topic):
     # Register the Core lane before the DDS bridge starts, without sampling.
     from std_msgs.msg import String
 
-    bridged = getattr(nodes, "core_bridge", None) is not None
-    publisher = nodes.core.create_publisher(String, topic, 10, **({"drainable": True} if bridged else {}))
+    publisher = nodes.core.create_publisher(String, topic, 10)
 
     def publish(sample):
         msg = String()
         msg.data = json.dumps(sample, ensure_ascii=False, allow_nan=False)
         publisher.publish(msg)
 
-    if bridged:
-        publish.fence = publisher.fence
     return publish
 
 
@@ -30,8 +27,6 @@ class QueryCard:
         self.name, self.desc, self.cfg, self.query = name, desc, cfg, query
         self.topic = f"/{namespace}/lynx_m20/{name}"
         self._publish = publish if publish is not None else json_publisher(nodes, self.topic)
-        self._fence = getattr(self._publish, "fence", None)
-        self._needs_drain = False
         self._stream_query = stream_query if stream_query is not None else query
         self._reset_stream = reset_stream
         self._stream_format = stream_format
@@ -73,7 +68,6 @@ class QueryCard:
                 if halt.is_set():
                     break
                 try:
-                    self._needs_drain = self._fence is not None
                     self._publish(self._stream_format(sample) if self._stream_format else sample)
                     self._latest = sample
                 except Exception:
@@ -92,8 +86,6 @@ class QueryCard:
         if self.cfg.get("enabled") is not True:
             return {"state": "error", "error": "disabled"}
         with self._lifecycle_lock, self.lock:
-            if self._needs_drain and not self._running():
-                return {"state": "error", "error": "previous stream drain not confirmed; retry stop"}
             if self._running():
                 return {"state": "running"}
             if self._worker is not None and self._worker.is_alive():
@@ -128,22 +120,15 @@ class QueryCard:
                 worker.join(timeout=3)
                 if worker.is_alive():
                     return {"state": "error", "error": "stream still stopping"}
-            if self._needs_drain:
-                try:
-                    self._fence()
-                except (OSError, RuntimeError, TimeoutError):
-                    return {"state": "error", "error": "stream drain not confirmed; retry stop"}
-                self._needs_drain = False
             with self.lock:
                 self._worker = None
             return {"state": "idle"}
 
     def info(self):
         with self.lock:
-            if self._needs_drain and not self._running():
+            if self._worker is not None and self._worker.is_alive() and self._halt.is_set():
                 return {"state": "error", "available": False, "running": False,
-                        "stream_state": "stop_unconfirmed",
-                        "error": "stream drain not confirmed; retry stop",
+                        "stream_state": "stop_unconfirmed", "error": "stream still stopping",
                         "topic_out": self.get_tool()["topic_out"]}
             if self._running():
                 sample = self._latest or {"state": "running", "available": False}
