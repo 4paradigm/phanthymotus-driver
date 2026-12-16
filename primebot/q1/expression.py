@@ -16,6 +16,15 @@ EMOTIONS = {
     "camera_recording": 3036, "qq_music": 3045, "ximalaya": 3046,
 }
 SERVICE = os.environ.get("Q1_EXPRESSION_SERVICE", "/aimdk_5Fmsgs/srv/PlayEmotion")
+# Standard Core lifecycle hooks (screen-only, zero body actuation).
+LIFECYCLE_HOOKS = {
+    "on_kws_wakeup": {"action": "play", "params": {"emotion": "listening"}},
+    "on_hearing": {"action": "play", "params": {"emotion": "listening"}},
+    "on_thinking": {"action": "play", "params": {"emotion": "thinking"}},
+    "on_speaking": {"action": "play", "params": {"emotion": "speaking"}},
+    "on_idle": {"action": "reset", "params": {}},
+    "on_error": {"action": "play", "params": {"emotion": "confused"}},
+}
 CALL_TIMEOUT = 6.0
 REPLY_TIMEOUT = 15.0
 WARMING = "表情服务仍在后台连接，请稍等几秒再试"
@@ -124,13 +133,16 @@ class ExpressionCard:
         from common.vendor_runtime import action_schema, tool
         # No x-completion: PlayEmotion exposes no animation-finished event, so
         # the call stays synchronous and reports request admission only.
+        schema = action_schema({"info": ([], "查询表情服务及支持列表，不改变屏幕"),
+                                "play": (["emotion"], "播放所选内置表情一次"),
+                                "reset": ([], "播放平静表情一次，不是硬件复位")},
+                               {"emotion": {"type": "string", "enum": list(EMOTIONS),
+                                            "description": "内置表情名称；状态类表情仅改变显示，不启动对应功能"}})
+        schema["x-hooks"] = {k: {"action": v["action"], "params": dict(v["params"])}
+                             for k, v in LIFECYCLE_HOOKS.items()}
         return tool(self.PREFIX, "actuator",
-                    "Q1 内置屏幕表情。播放一次或恢复平静，不驱动身体，不自动播放。",
-                    action_schema({"info": ([], "查询表情服务及支持列表，不改变屏幕"),
-                                   "play": (["emotion"], "播放所选内置表情一次"),
-                                   "reset": ([], "播放平静表情一次，不是硬件复位")},
-                                  {"emotion": {"type": "string", "enum": list(EMOTIONS),
-                                               "description": "内置表情名称；状态类表情仅改变显示，不启动对应功能"}}))
+                    "Q1 内置屏幕表情。播放一次或恢复平静，不驱动身体；支持系统对话生命周期 hook 联动。",
+                    schema)
 
     def start(self):
         self.worker.start()

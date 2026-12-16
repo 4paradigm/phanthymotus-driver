@@ -364,6 +364,11 @@ This branch integrates the joints work from #687 and expression work from #688 f
 
 `expression` uses a spawned, long-lived `aimdk_msgs/srv/PlayEmotion` client. Emotion names in the tool schema are English (`calm`, `happy`, `cute`, ...); only these names are accepted. `reset` requests calm. A synchronous `accepted` response only confirms service admission. No animation-finished event or `x-completion` is advertised. Override `Q1_EXPRESSION_SERVICE` only when a compatible vendor gateway is available.
 
+### Speech-accompanying expression and gesture hooks
+
+- `expression` registers standard screen-only lifecycle hooks (`on_kws_wakeup`/`on_hearing` → `listening`, `on_thinking` → `thinking`, `on_speaking` → `speaking`, `on_idle` → `reset`/`calm`, `on_error` → `confused`). These affect only the face screen and never actuate body joints.
+- `preset_postures` keeps automatic speech gestures **disabled by default** (`preset_postures.speak_gesture_enabled: false` in `config.yaml`). When an operator explicitly sets `speak_gesture_enabled: true` in a clear standing area, the card registers `on_speak_gesture` (whitelisted to `speak_a`, `speak_b`, `speak_c` only) and `on_interrupt_speak` (`stop_motion`). Core invokes `on_speak_gesture` with `barrier_aware=True` only when `BODY` resources (including `base`) are idle, and Q1's standing/non-moving guard still gates every execution.
+
 The Dockerfile reuses the same generated vendor message workspace for all cards and keeps the upstream motion message additions. SDK workers select a direct-wired DDS profile from `Q1_ROBOT_IP`; the Core process keeps the fixed loopback DDS profile. The model bind mount is read-only.
 
 Building this branch does not update any running robot container.

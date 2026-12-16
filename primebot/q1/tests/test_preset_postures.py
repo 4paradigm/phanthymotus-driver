@@ -602,6 +602,29 @@ class PresetTests(unittest.TestCase):
         for sample in (imu(w=0), imu(covariance=-1), imu(w=float("nan"))):
             self.assertIsNone(select_posture({FULL_IMU: (10, sample)}, 10)["upright"])
 
+    def test_speak_gesture_hook_is_opt_in_and_whitelisted(self):
+        # 默认配置关闭：绝不注册 on_speak_gesture 或 on_interrupt_speak。
+        default_hooks = PresetPosturesCard(FakeLink()).get_tool()["inputSchema"]["x-hooks"]
+        self.assertNotIn("on_speak_gesture", default_hooks)
+        self.assertNotIn("on_interrupt_speak", default_hooks)
+
+        # 非白名单动作（如全身舞蹈/躺下）即使开启也绝不注册。
+        for unsafe in ("boxing", "lie_face_up", "store_default", "wave", "", None, 123):
+            unsafe_hooks = PresetPosturesCard(
+                FakeLink(), {"speak_gesture_enabled": True, "speak_gesture": unsafe}
+            ).get_tool()["inputSchema"]["x-hooks"]
+            self.assertNotIn("on_speak_gesture", unsafe_hooks)
+            self.assertNotIn("on_interrupt_speak", unsafe_hooks)
+
+        # 显式开启且在白名单 speak_a/b/c 内时注册伴随手势与语音打断停动作。
+        for gesture in ("speak_a", "speak_b", "speak_c"):
+            enabled_hooks = PresetPosturesCard(
+                FakeLink(), {"speak_gesture_enabled": True, "speak_gesture": gesture}
+            ).get_tool()["inputSchema"]["x-hooks"]
+            self.assertEqual(enabled_hooks["on_speak_gesture"],
+                             {"action": gesture, "params": {"confirm": True}})
+            self.assertEqual(enabled_hooks["on_interrupt_speak"], {"action": "stop_motion"})
+
 
 if __name__ == "__main__":
     unittest.main()

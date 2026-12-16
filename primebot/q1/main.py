@@ -31,7 +31,7 @@ def build_plugins(config, namespace, ros):
         imu,
         BatteryCard(namespace, ros, link),
         LedCard(link, config.get("light", {})),
-        PresetPosturesCard(link),
+        PresetPosturesCard(link, config.get("preset_postures", {})),
         NativeTtsCard(link),
         mic,
         LocoCard(link),

@@ -9,6 +9,11 @@ light:
   # and 15%. Writes are refused at or below this percentage so the card cannot
   # paint over that warning; lower it to 15 to only respect the second stage.
   low_battery_percent: 25
+preset_postures:
+  # Opt-in: set true only after confirming clear standing space around the Q1.
+  # Whitelisted to upper-body speak gestures: speak_a, speak_b, speak_c.
+  speak_gesture_enabled: false
+  speak_gesture: speak_a
 mic:
   publish_playback_level: false
   pulse_server: ""

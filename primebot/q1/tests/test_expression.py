@@ -105,6 +105,21 @@ class ExpressionContracts(unittest.TestCase):
             self.assertFalse(result["accepted"])
             self.assertIsNone(result["playback_completed"])
 
+    def test_lifecycle_hooks_map_to_valid_screen_emotions_only(self):
+        card = self.card()
+        hooks = card.get_tool()["inputSchema"]["x-hooks"]
+        self.assertEqual(hooks, {
+            "on_kws_wakeup": {"action": "play", "params": {"emotion": "listening"}},
+            "on_hearing": {"action": "play", "params": {"emotion": "listening"}},
+            "on_thinking": {"action": "play", "params": {"emotion": "thinking"}},
+            "on_speaking": {"action": "play", "params": {"emotion": "speaking"}},
+            "on_idle": {"action": "reset", "params": {}},
+            "on_error": {"action": "play", "params": {"emotion": "confused"}},
+        })
+        for binding in hooks.values():
+            spec = playback_spec(binding["action"], binding["params"])
+            self.assertIn(spec["emotion"], EMOTIONS)
+
 
 if __name__ == "__main__":
     unittest.main()
