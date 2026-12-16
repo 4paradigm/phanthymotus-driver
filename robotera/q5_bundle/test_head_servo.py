@@ -100,7 +100,7 @@ def test_config_schema_start_and_resume(rig):
         assert "default" not in schema["properties"][key]
     assert tool["configSchema"]["properties"]["max_wy"]["default"] == 0.12
     result = plugin.dispatch("start", {**WIRE, "max_wz": 0.15, "max_lead_deg": 1.0})
-    assert result["config"] == {"max_wy": 0.12, "max_wz": 0.15, "max_lead_deg": 1.0}
+    assert result["config"] == {"max_wy": 0.12, "max_wz": 0.15, "max_lead_deg": 1.0, "dry_run": True}
     assert result["control_interface"]["limits"]["lower"][4:] == [-0.12, -0.15]
     plugin.dispatch("pause", {})
     assert plugin.dispatch("config", {"max_wy": 0.08, "instance_id": "q5"})["ok"]
@@ -628,3 +628,46 @@ def test_rejected_packet_cannot_announce_watchdog_recovery(rig):
     assert plugin.dispatch("info", {})["activity"]["event"] == "watchdog_hold"
     rig.tick(plugin, move, seq=2)
     assert plugin.dispatch("info", {})["activity"]["event"] == "watchdog_recovered"
+
+
+def test_canvas_dry_run_switch_is_idle_only_and_checks_real_hardware(rig, monkeypatch):
+    plugin = rig.make()
+    tool = plugin.get_tool()
+    field = tool["configSchema"]["properties"]["dry_run"]
+    assert field["type"] == "boolean" and field["default"] is True
+    actions = tool["inputSchema"]["x-action-params"]
+    assert "dry_run" in actions["config"]["params"] and "dry_run" not in actions["start"]["params"]
+    for invalid in (0, "false", None):
+        assert not plugin.dispatch("config", {"dry_run": invalid})["ok"]
+    assert not plugin.dispatch("config", {"dry_run": False})["ok"]
+    assert plugin.dispatch("info", {})["dry_run"] is True
+    gates = rig.make(False)._interlocks
+    plugin._executor = object()
+    monkeypatch.setattr(head_servo, "_RobotInterlocks", lambda executor: gates)
+    assert not plugin.dispatch("config", {"dry_run": False, "max_wz": 1})["ok"]
+    assert plugin._interlocks is None
+    result = plugin.dispatch("config", {"instance_id": "q5", "dry_run": False})
+    assert result["ok"] and result["config"]["dry_run"] is False
+    assert result["control_interface"]["dry_run"] is False
+    assert not rig.router.messages and rig.router.owner is None
+    gates.idle = lambda now: False
+    assert not plugin.dispatch("start", WIRE)["ok"]
+    gates.idle = lambda now: True
+    assert plugin.dispatch("start", WIRE)["state"] == "loading"
+    assert not plugin.dispatch("config", {"dry_run": True})["ok"]
+    move = [0, 0, 0, 0, 0.1, 0]
+    rig.tick(plugin, move)
+    assert rig.router.messages and rig.router.owner == "head_servo"
+    assert not plugin.dispatch("config", {"dry_run": True, "max_wz": 0.1})["ok"]
+    assert plugin.dispatch("info", {})["config"]["max_wz"] == 0.25
+    assert plugin.dispatch("config", {"dry_run": False, "max_wz": 0.1})["ok"]
+    plugin.dispatch("pause", {})
+    assert not plugin.dispatch("config", {"dry_run": True})["ok"]
+    plugin.dispatch("stop", {})
+    before = len(rig.router.messages)
+    assert plugin.dispatch("config", {"dry_run": True})["control_interface"]["dry_run"]
+    gates.poll = lambda now: pytest.fail("MPC polled in dry run")
+    assert plugin.dispatch("start", WIRE)["ok"]
+    rig.tick(plugin, move)
+    assert plugin.dispatch("info", {})["counts"]["dry_run"] == 1
+    assert len(rig.router.messages) == before and rig.router.owner is None

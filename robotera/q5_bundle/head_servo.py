@@ -136,6 +136,7 @@ class _RobotInterlocks:
 class Plugin:
     def __init__(self, config, namespace, executor, client):
         self._client = client
+        self._executor = executor
         self._router = get_router(client, executor)
         self._bridge = getattr(client, "head_servo_bridge", None)
         self._dry_run = config.get("dry_run", True)
@@ -222,10 +223,22 @@ class Plugin:
         return settings, descriptor, parse_descriptor(descriptor)
 
     def _configure(self, args):
-        unknown = args.keys() - CONFIG_LIMITS.keys() - {"instance_id"}
+        unknown = args.keys() - CONFIG_LIMITS.keys() - {"instance_id", "dry_run"}
         if unknown:
             raise ValueError(f"unsupported head_servo settings: {sorted(unknown)}")
+        dry_run = args.get("dry_run", self._dry_run)
+        if type(dry_run) is not bool:
+            raise ValueError("dry_run must be boolean")
+        switching = dry_run != self._dry_run
+        if switching and (self._state != "idle" or self._shutdown.is_set()):
+            raise ValueError("stop head_servo before changing dry_run")
         settings, descriptor, parsed = self._candidate(args)
+        if switching:
+            if not dry_run and self._interlocks is None:
+                if self._executor is None:
+                    raise RuntimeError("Q5 interlocks unavailable")
+                self._interlocks = _RobotInterlocks(self._executor)
+            self._dry_run = descriptor["dry_run"] = dry_run
         if self._sink is not None:
             self._sink.reconfigure(parsed)
             # Keep the slew baseline inside tighter bounds without resetting sequence or TTL.
@@ -233,6 +246,8 @@ class Plugin:
             self._last_twist = tuple(_clamp(v, -cap, cap) for v, cap in zip(self._last_twist, upper))
             self._sink.rebase(self._last_twist)
         self._settings, self._descriptor = settings, descriptor
+        if switching:
+            self._announce("dry_run_changed", f"dry_run={dry_run}")
 
     def get_tool(self):
         fields = {
@@ -240,13 +255,18 @@ class Plugin:
                   "description": CONFIG_DESCRIPTIONS[key]}
             for key, ceiling in CONFIG_LIMITS.items()
         }
+        fields["dry_run"] = {
+            "type": "boolean",
+            "description": "空跑模式（仅停止后可切换）。开启时不下发关节指令，关闭后启动可驱动实机。",
+        }
+        defaults = {**self._settings, "dry_run": self._dry_run}
         return {
             "name": CARD, "type": "actuator", "multiInstance": False,
             "description": "Q5 连续头部角速度控制，接收 wy（俯仰，下为正）和 wz（偏航，左为正）。",
             "topic_in": [{"format": INPUT_FORMAT,
                           "desc": "motus.control/1 六轴 twist，须携带 Unix 毫秒观测时间戳 obs_stamp_ms"}],
             "configSchema": {"type": "object", "properties": {
-                key: {**field, "default": self._settings[key]} for key, field in fields.items()
+                key: {**field, "default": defaults[key]} for key, field in fields.items()
             }},
             "inputSchema": {
                 "type": "object", "required": ["action"],
@@ -263,7 +283,7 @@ class Plugin:
                 "x-hooks": {"on_interrupt_motion": {"action": "pause"},
                             "on_interrupt_all": {"action": "pause"}},
                 "x-action-params": {
-                    "config": {"params": list(CONFIG_LIMITS), "description": "调整头部角速度和领先角度上限"},
+                    "config": {"params": list(fields), "description": "调整速度和领先角度上限，停止后可切换空跑模式"},
                     "start": {"params": ["input_topic", "input_topics", *CONFIG_LIMITS], "description": "订阅头部速度话题"},
                     "pause": {"params": [], "description": "暂停并保持当前位置"},
                     "resume": {"params": [], "description": "重新获取控制权并恢复订阅"},
@@ -336,7 +356,7 @@ class Plugin:
                 "fault_reason": self._fault, "events": copy.deepcopy(self._events),
                 "holding_state": "watchdog" if self._watchdog_hold else self._state,
                 "state": self._state, "dry_run": self._dry_run,
-                "config": self._settings.copy(),
+                "config": {**self._settings, "dry_run": self._dry_run},
                 "input_topic": self._topic,
                 "topic_in": [port],
                 "message": "等待头部控制话题订阅就绪" if self._state == "loading" else self._reason,
@@ -528,7 +548,7 @@ class Plugin:
         if self._state not in ("loading", "running"):
             return
         now = time.monotonic()
-        if self._interlocks is not None:
+        if not self._dry_run:
             self._interlocks.poll(now)
         self._subscription = self._bridge.head_servo_subscription(self._session)
         if self._subscription == "pending" and now >= self._subscription_deadline:
