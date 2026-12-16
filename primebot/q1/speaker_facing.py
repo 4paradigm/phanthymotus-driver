@@ -129,7 +129,7 @@ class SpeakerFacingCard:
             else:
                 return None
         if active:
-            thread.join(timeout=2)
+            thread.join(timeout=4.5)
         with self.lock:
             return dict(self.status)
 
@@ -138,6 +138,27 @@ class SpeakerFacingCard:
         timeout = 1.0 if action == "speaker_end" else .2
         return self.link.request("locomotion", (action, payload), timeout,
                                  cancelled=None if action == "speaker_end" else cancel)
+
+    def _release_motion(self, session, timeout=3.5):
+        # 持续确认直到运控报告 stopped（零速且释放输入源完成），保留底层失败状态。
+        deadline = time.monotonic() + timeout
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return "停止请求未确认，请核对运控状态"
+            reply = self.link.request(
+                "locomotion",
+                ("speaker_end", {"_tool_name": self.PREFIX, "session": session}),
+                min(1.0, max(.2, remaining)),
+                cancelled=None,
+            )
+            state = reply.get("state") if isinstance(reply, dict) else None
+            if state == "stopped":
+                return None
+            if state == "stopping":
+                time.sleep(.02)
+                continue
+            return ((reply.get("error") or reply.get("message")) if isinstance(reply, dict) else None) or "停止请求未确认，请核对运控状态"
 
     def _open(self):
         kwargs = {"start_new_session": True} if os.name == "posix" else {}
@@ -221,12 +242,14 @@ class SpeakerFacingCard:
         finally:
             if engaged:
                 try:
-                    reply = self._request("speaker_end", session, cancel)
-                    if reply.get("state") not in ("stopping", "stopped") and not error:
-                        error = "停止请求未确认，请核对运控状态"
+                    release_error = self._release_motion(session)
                 except Exception:
+                    release_error = "停止请求未确认，请核对运控状态"
+                if release_error:
                     if not error:
-                        error = "停止请求未确认，请核对运控状态"
+                        error = release_error
+                    elif release_error not in error:
+                        error = f"{error}；{release_error}"
             finished.set()
             if worker:
                 try:

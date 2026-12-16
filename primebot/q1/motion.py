@@ -89,8 +89,12 @@ class MotionController:
                             return {"error": self.state.get("message", "跟随已中断，请重新确认")}
                         if self.state["busy"]:
                             self.cancel.set()
+                            self.state = {**self.state, "state": "stopping"}
                             return {"state": "stopping"}
-                        return {"state": "stopped"}
+                        if self.state.get("state") == "stopped":
+                            return {"state": "stopped"}
+                        message = self.state.get("message") or "底盘控制权释放失败，请核对运控状态"
+                        return {"state": self.state.get("state", "failed"), "error": message, "message": message}
                     if (self.active_tool != tool_name or not self.state["busy"]
                             or session != self.speaker_session or self.cancel.is_set()
                             or self.speaker_command is None):

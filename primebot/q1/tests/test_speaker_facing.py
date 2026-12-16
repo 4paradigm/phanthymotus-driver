@@ -154,7 +154,8 @@ class CardTest(unittest.TestCase):
 
     def simulate(self, dry):
         worker = Mock()
-        self.link.request.side_effect = [{"accepted": True}, {"accepted": True}, {"state": "stopping"}]
+        self.link.request.side_effect = [{"accepted": True}, {"accepted": True},
+                                         {"state": "stopping"}, {"state": "stopped"}]
         decisions = iter([b"ready\n", json.dumps({"audio": "speech", "yaw": .2,
                                                   "reason": "turn", "target": 1}).encode(),
                           json.dumps({"audio": "quiet", "yaw": 0.}).encode()])
@@ -207,19 +208,19 @@ class CardTest(unittest.TestCase):
         worker.stdout.readline.side_effect = [
             b"ready\n", b'{"audio":"speech","reason":"turn","target":1,"yaw":0.25}']
         self.card.camera.snapshot.side_effect = lambda: (time.monotonic(), b"identical")
-        self.link.request.side_effect = [{"accepted": True}, {"state": "stopping"}]
+        self.link.request.side_effect = [{"accepted": True}, {"state": "stopping"}, {"state": "stopped"}]
         self.card.enabled = True
         with patch.object(self.card, "_open", return_value=worker):
             self.card.dispatch("follow", {"dry_run": False, "confirm_hardware": True})
             self.card.thread.join(2)
         self.assertIn("画面未更新", self.card.dispatch("info", {})["error"])
         self.assertEqual([call.args[1][0] for call in self.link.request.call_args_list],
-                         ["speaker_begin", "speaker_end"])
+                         ["speaker_begin", "speaker_end", "speaker_end"])
 
     def test_live_session_emits_zero_and_releases(self):
         self.simulate(False)
         requests = [c.args[1] for c in self.link.request.call_args_list]
-        self.assertEqual([a for a, _ in requests], ["speaker_begin", "speaker_update", "speaker_end"])
+        self.assertEqual([a for a, _ in requests], ["speaker_begin", "speaker_update", "speaker_end", "speaker_end"])
         self.assertEqual(requests[1][1]["yaw"], 0)
         self.assertEqual(len({v["session"] for _, v in requests}), 1)
 
@@ -295,6 +296,43 @@ class CardTest(unittest.TestCase):
         worker.terminate.assert_called()
         worker.kill.assert_not_called()
         self.assertEqual(self.link.request.call_args_list[-1].args[2], 1.0)
+
+    def test_stop_surfaces_release_failure_and_timeout(self):
+        # 底层在 stopping 后释放控制权失败返回 failed，上层必须报错而非返回 idle。
+        worker = Mock()
+        blocked, terminated = threading.Event(), threading.Event()
+        seq = iter([b"ready\n", b'{"audio":"speech","reason":"turn","target":1,"yaw":0.25}'])
+
+        def read():
+            val = next(seq, None)
+            if val is not None:
+                return val
+            blocked.set()
+            terminated.wait(2)
+            return b""
+
+        worker.stdout.readline.side_effect = read
+        worker.terminate.side_effect = terminated.set
+        self.link.request.side_effect = [
+            {"accepted": True},
+            {"state": "stopping"},
+            {"state": "failed", "error": "释放控制权失败", "message": "释放控制权失败"},
+        ]
+        self.card.enabled = True
+        with patch.object(self.card, "_open", return_value=worker):
+            self.card.dispatch("follow", {"dry_run": False, "confirm_hardware": True})
+            self.assertTrue(blocked.wait(1))
+            stopped = self.card.dispatch("stop", {})
+        self.assertEqual(stopped["state"], "error")
+        self.assertIn("释放控制权失败", stopped["error"])
+        self.assertEqual(self.card.dispatch("info", {})["state"], "error")
+
+        # 若一直停留在 stopping 超时未确认释放，也必须报错而非返回 idle。
+        self.link.request.reset_mock()
+        self.link.request.side_effect = None
+        self.link.request.return_value = {"state": "stopping"}
+        err = self.card._release_motion("S1", timeout=.08)
+        self.assertIn("停止请求未确认", err)
 
 
 class MotionTest(unittest.TestCase):
@@ -390,8 +428,114 @@ class MotionTest(unittest.TestCase):
         self.assertEqual(self.request("speaker_end", "S1"), {"state": "stopped"})
         self.assertIn("error", self.request("speaker_end", "other"))
 
+    def test_release_failure_preserves_failed_state_on_speaker_end(self):
+        delete_action = self.m.McInputAction.INPUTACTION_DELETE
+        calls = []
+
+        def fake_input_source(action, missing_ok=False):
+            calls.append((action, missing_ok))
+            if action == delete_action and not missing_ok:
+                raise RuntimeError("SetMcInputSource(DELETE) 释放失败")
+
+        self.c.input_source = Mock(side_effect=fake_input_source)
+        self.assertTrue(self.request("speaker_begin", "S2")["accepted"])
+        deadline = time.monotonic() + .5
+        while self.c.state["state"] != "publishing":
+            self.assertLess(time.monotonic(), deadline)
+            self.c.observe(self.state)
+            time.sleep(.01)
+        self.assertEqual(self.request("speaker_end", "S2"), {"state": "stopping"})
+        self.c.worker.join(1)
+        self.assertFalse(self.c.worker.is_alive())
+        self.assertEqual(self.c.publish.call_args.args[0], self.m.ZERO)
+        self.assertEqual(self.c.state["state"], "failed")
+        # 释放控制权失败后再次查询停止结果，必须保留 failed 与错误信息，绝不可返回 stopped。
+        reply = self.request("speaker_end", "S2")
+        self.assertEqual(reply["state"], "failed")
+        self.assertIn("释放失败", reply["error"])
+        self.assertIn("释放失败", reply["message"])
+
+    def test_card_stop_waits_for_motion_release_and_reports_failure(self):
+        delete_action = self.m.McInputAction.INPUTACTION_DELETE
+        camera = Mock()
+        camera.snapshot.side_effect = lambda: (time.monotonic(), str(time.monotonic_ns()).encode())
+        link = Mock()
+        link.request.side_effect = lambda _kind, payload, _timeout, cancelled=None: self.c.handle(
+            payload[0], dict(payload[1]))
+
+        def run_with_release(release_fn):
+            self.c.input_source = Mock(side_effect=release_fn)
+            self.c.publish.reset_mock()
+            card = SpeakerFacingCard(camera, link, "test", "source")
+            card.enabled = True
+            worker = Mock()
+            blocked, terminated = threading.Event(), threading.Event()
+            seq = iter([b"ready\n", b'{"audio":"speech","reason":"turn","target":1,"yaw":0.25}'])
+
+            def read():
+                val = next(seq, None)
+                if val is not None:
+                    return val
+                blocked.set()
+                terminated.wait(2)
+                return b""
+
+            worker.stdout.readline.side_effect = read
+            worker.terminate.side_effect = terminated.set
+            obs_stop = threading.Event()
+
+            def keep_fresh():
+                while not obs_stop.is_set():
+                    self.c.observe(self.state)
+                    time.sleep(.01)
+
+            obs = threading.Thread(target=keep_fresh, daemon=True)
+            obs.start()
+            try:
+                with patch.object(card, "_open", return_value=worker):
+                    card.dispatch("follow", {"dry_run": False, "confirm_hardware": True})
+                    self.assertTrue(blocked.wait(1))
+                    deadline = time.monotonic() + .5
+                    while self.c.state["state"] != "publishing":
+                        self.assertLess(time.monotonic(), deadline)
+                        time.sleep(.01)
+                    return card, card.dispatch("stop", {})
+            finally:
+                obs_stop.set()
+                obs.join(1)
+
+        # 场景 1：释放延迟后成功，stop 等待确认后才返回 idle。
+        released = threading.Event()
+
+        def delayed_ok(action, missing_ok=False):
+            if action == delete_action and not missing_ok:
+                time.sleep(.08)
+                released.set()
+
+        card_ok, res_ok = run_with_release(delayed_ok)
+        self.assertTrue(released.is_set())
+        self.assertEqual(res_ok["state"], "idle")
+        self.assertEqual(card_ok.dispatch("info", {})["state"], "idle")
+
+        # 场景 2：底层发零速但释放控制权失败，stop 必须报告 error 而非 idle。
+        def fail_delete(action, missing_ok=False):
+            if action == delete_action and not missing_ok:
+                raise RuntimeError("SetMcInputSource(DELETE) 释放控制权失败")
+
+        card_err, res_err = run_with_release(fail_delete)
+        self.assertEqual(self.c.publish.call_args.args[0], self.m.ZERO)
+        self.assertEqual(res_err["state"], "error")
+        self.assertIn("释放控制权失败", res_err["error"])
+        self.assertEqual(card_err.dispatch("info", {})["state"], "error")
+
     def test_deploy_defaults_disable_live_and_clean_apt(self):
         dockerfile = (Q1 / "Dockerfile").read_text(encoding="utf-8")
+        self.assertIn("ARG PYPI_MIRROR=https://pypi.org/simple/", dockerfile)
+        self.assertLess(dockerfile.index("FROM ${ROS_BASE_IMAGE}"),
+                        dockerfile.index("ARG PYPI_MIRROR=https://pypi.org/simple/"))
         self.assertIn("python3-venv libportaudio2 && \\\n    rm -rf /var/lib/apt/lists/*", dockerfile)
+        self.assertIn('--index-url "${PYPI_MIRROR:-https://pypi.org/simple/}"', dockerfile)
+        self.assertIn("--timeout 60 --retries 5", dockerfile)
+        self.assertIn("--disable-pip-version-check", dockerfile)
         service = (Q1 / "deploy/service.yml").read_text(encoding="utf-8")
         self.assertIn('Q1_SPEAKER_FACING_LIVE: "${Q1_SPEAKER_FACING_LIVE:-0}"', service)
