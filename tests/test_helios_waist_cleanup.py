@@ -244,7 +244,7 @@ def test_cancel_event_does_not_hide_stop_failure(monkeypatch, failure, expected)
     plugin = card.WaistCard({"state_url": "ws://localhost/ws"}, notify=notify)
     try:
         plugin.start()
-        plugin.dispatch("rel_waist", {"j4": 3, "confirm_move": True})
+        plugin.dispatch("move_waist_relative", {"j4": 3, "confirm_move": True})
         assert done.wait(2)
         assert completions == [expected]
     finally:

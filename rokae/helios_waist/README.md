@@ -8,26 +8,26 @@ read-only `rokae/helios` driver.
 
 `waist` (actuator) handles motion, power, zeroing, rotation and read-only status.
 
-The `waist` card also exposes yaw rotation actions `rotate` /
-`rotate_relative`; use the existing `set_zero_waist` for yaw zeroing. Rotation
-speed can reach `100%`, while `move_waist` / `rel_waist` remain capped at `10%`.
+The `waist` card also exposes yaw rotation actions `rotate_waist_absolute` /
+`rotate_waist_relative`; use the existing `home_waist_yaw` for yaw zeroing. Rotation
+speed can reach `100%`, while `move_waist_absolute` / `move_waist_relative` remain capped at `10%`.
 
 | Action | Parameters | Notes |
 |---|---|---|
 | `status` | none | read-only angles, velocity, power, mode, e-stop and control owner |
 | `power_on` / `power_off` | `confirm_move=true` | body power group only |
-| `move_waist` | `j1..j4`, `speed`, `confirm_move=true` | absolute degrees; omitted axes hold |
-| `rel_waist` | `j1..j4`, `speed`, `confirm_move=true` | relative degrees; omitted axes hold current angle |
-| `move_leg` | `height`, `speed`, `confirm_move=true` | three-motor lift: height 0-100 maps j1=-65..0, j2=130..0, j3=-65..0; j4 holds; speed up to 100% |
-| `rotate` | `angle`, `speed`, `confirm_move=true` | absolute waist yaw angle; speed up to 100% |
-| `rotate_relative` | `angle`, `speed`, `confirm_move=true` | relative waist yaw offset; speed up to 100% |
-| `set_zero_waist` | `speed`, `confirm_move=true` | move the waist yaw axis to 0 degrees |
-| `set_zero_leg` | `confirm_move=true` | move the lift to height 0 |
-| `stop_motion` | none | request stop; final result comes from the original action completion |
+| `move_waist_absolute` | `j1..j4`, `speed`, `confirm_move=true` | absolute degrees; omitted axes hold |
+| `move_waist_relative` | `j1..j4`, `speed`, `confirm_move=true` | relative degrees; omitted axes hold current angle |
+| `set_leg_height` | `height`, `speed`, `confirm_move=true` | three-motor lift: height 0-100 maps j1=-65..0, j2=130..0, j3=-65..0; j4 holds; speed up to 100% |
+| `rotate_waist_absolute` | `angle`, `speed`, `confirm_move=true` | absolute waist yaw angle; speed up to 100% |
+| `rotate_waist_relative` | `angle`, `speed`, `confirm_move=true` | relative waist yaw offset; speed up to 100% |
+| `home_waist_yaw` | `speed`, `confirm_move=true` | move the waist yaw axis to 0 degrees |
+| `home_leg_lift` | `speed`, `confirm_move=true` | move the lift to height 0 |
+| `request_stop` | none | request stop; final result comes from the original action completion |
 | `start` / `stop` | none | card lifecycle only |
 
 All card descriptions and parameter notes are in English. Each `j1..j4`
-parameter is labelled with its soft-limit range, and the `move_waist` action
+parameter is labelled with its soft-limit range, and the `move_waist_absolute` action
 also shows the current joint angles; both are read from the robot on a read-only
 probe (or fall back to the configured reference limits if the robot is offline).
 These labels are informational only — motion still validates targets against
@@ -40,18 +40,18 @@ than as invalid parameters. Invalid arguments to a supported action (missing
 (`-32602`). This follows the driver plugin dispatch contract.
 
 The completion timeout is sized for the bounded acquisition, motion, cleanup
-and response-sent budget; `stop_motion` is an asynchronous stop request, not a
+and response-sent budget; `request_stop` is an asynchronous stop request, not a
 stationary confirmation. Motion validates every target against
 `robot/get_soft_limits(part=BODY)` at call time. The leg-lift
 interpolation endpoints are configurable through `leg_height_zero_deg` and
 `leg_height_max_deg`; `waist_yaw_index` selects the axis zeroed by
-`set_zero_waist`. These preset leg/zero actions still validate soft limits and
+`home_waist_yaw`. These preset leg/zero actions still validate soft limits and
 `confirm_move`; they use `preset_max_delta_deg` (default 180) instead of the
 smaller `max_delta_deg` (default 20) used by absolute/relative waist moves. The example robot
 reported four axes around `J1 -70..5`, `J2 -90..140`, `J3 -90..90`,
-`J4 -180..90` degrees; those are observations, not constants. `move_waist` / `rel_waist` use `5..10%` speed and `max_delta_deg=20`;
-`move_leg`, `rotate`, `rotate_relative`, `set_zero_waist`, and
-`set_zero_leg` allow `5..100%` speed. Preset/rotation actions use
+`J4 -180..90` degrees; those are observations, not constants. `move_waist_absolute` / `move_waist_relative` use `5..10%` speed and `max_delta_deg=20`;
+`set_leg_height`, `rotate_waist_absolute`, `rotate_waist_relative`, `home_waist_yaw`, and
+`home_leg_lift` allow `5..100%` speed. Preset/rotation actions use
 `preset_max_delta_deg` / `rotation_max_delta_deg` (default `180`). Only one
 waist action runs at a time.
 

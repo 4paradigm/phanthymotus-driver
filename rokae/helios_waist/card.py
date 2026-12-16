@@ -22,22 +22,22 @@ ANGLES = ("j1", "j2", "j3", "j4")
 ACTIONS = (
     "info",
     "status",
-    "move_waist",
-    "rel_waist",
-    "move_leg",
-    "rotate",
-    "rotate_relative",
-    "set_zero_waist",
-    "set_zero_leg",
-    "stop_motion",
+    "move_waist_absolute",
+    "move_waist_relative",
+    "set_leg_height",
+    "rotate_waist_absolute",
+    "rotate_waist_relative",
+    "home_waist_yaw",
+    "home_leg_lift",
+    "request_stop",
     "power_on",
     "power_off",
     "start",
     "stop",
 )
-MOVES = ("move_waist", "rel_waist")
-LEG_ACTIONS = ("move_leg", "set_zero_waist", "set_zero_leg")
-ROTATION_ACTIONS = ("rotate", "rotate_relative")
+MOVES = ("move_waist_absolute", "move_waist_relative")
+LEG_ACTIONS = ("set_leg_height", "home_waist_yaw", "home_leg_lift")
+ROTATION_ACTIONS = ("rotate_waist_absolute", "rotate_waist_relative")
 POWER_ACTIONS = ("power_on", "power_off")
 LONG_ACTIONS = (*MOVES, *LEG_ACTIONS, *ROTATION_ACTIONS, *POWER_ACTIONS)
 
@@ -150,7 +150,7 @@ class WaistCard:
                 "description": (
                     f"body_joint_{index} target angle in degrees. "
                     f"{self._limit_note(index - 1)}. "
-                    "move_waist uses absolute angles; rel_waist uses relative offsets"
+                    "move_waist_absolute uses absolute angles; move_waist_relative uses relative offsets"
                 ),
             }
             for index, field in enumerate(ANGLES, 1)
@@ -164,13 +164,13 @@ class WaistCard:
                     "default": self.default_speed,
                     "description": (
                         f"Speed percent {self.min_speed}-{self.max_speed} for "
-                        f"move_waist/rel_waist; {self.min_speed}-{self.preset_max_speed} "
-                        f"for move_leg/zero/rotation actions (default {self.default_speed}%)"
+                        f"move_waist_absolute/move_waist_relative; {self.min_speed}-{self.preset_max_speed} "
+                        f"for set_leg_height/zero/rotation actions (default {self.default_speed}%)"
                     ),
                 },
                 "angle": {
                     "type": "number",
-                    "description": "Waist yaw target angle in degrees; rotate absolute, rotate_relative offset",
+                    "description": "Waist yaw target angle in degrees; rotate_waist_absolute absolute, rotate_waist_relative offset",
                 },
                 "height": {
                     "type": "number",
@@ -191,32 +191,32 @@ class WaistCard:
             {
                 "info": ([], "Show waist card capabilities, parameters, limits and safety notes"),
                 "status": ([], "Read-only waist angles, velocity, power, mode, e-stop and control owner"),
-                "move_waist": (
+                "move_waist_absolute": (
                     [*ANGLES, "speed", "confirm_move"],
                     "Absolute target angles in degrees; fill at least one axis, "
                     f"omitted axes hold their current angle. {self._current_note()}",
                 ),
-                "rel_waist": (
+                "move_waist_relative": (
                     [*ANGLES, "speed", "confirm_move"],
                     "Relative target angles in degrees; fill at least one axis, "
-                    "omitted axes are treated as zero; final target must be "
+                    "omitted axes hold their current angle; final target must be "
                     "within the soft limits",
                 ),
-                "move_leg": (
+                "set_leg_height": (
                     ["height", "speed", "confirm_move"],
                     f"Three-motor leg lift: {self._leg_note()}",
                 ),
-                "rotate": (
+                "rotate_waist_absolute": (
                     ["angle", "speed", "confirm_move"],
                     "Absolute waist yaw angle in degrees; speed up to 100%",
                 ),
-                "rotate_relative": (
+                "rotate_waist_relative": (
                     ["angle", "speed", "confirm_move"],
                     "Relative waist yaw offset in degrees; speed up to 100%",
                 ),
-                "set_zero_waist": (["speed", "confirm_move"], "Move the waist yaw axis to 0 degrees"),
-                "set_zero_leg": (["speed", "confirm_move"], "Move the leg lift to height 0"),
-                "stop_motion": (
+                "home_waist_yaw": (["speed", "confirm_move"], "Move the waist yaw axis to 0 degrees"),
+                "home_leg_lift": (["speed", "confirm_move"], "Move the leg lift to height 0"),
+                "request_stop": (
                     [],
                     "Request cancellation of the current waist motion; the original "
                     "action's completion reports the final result",
@@ -235,42 +235,42 @@ class WaistCard:
             "timeout": self.completion_timeout,
         }
         schema["x-hooks"] = {
-            "on_interrupt_motion": {"action": "stop_motion", "params": {}}
+            "on_interrupt_motion": {"action": "request_stop", "params": {}}
         }
         schema["x-action-params"] = {
             "info": {"params": [], "description": "Show capabilities, parameters, limits and safety notes"},
             "status": {"params": [], "description": "Read-only status"},
-            "move_waist": {
+            "move_waist_absolute": {
                 "params": [*ANGLES, "speed", "confirm_move"],
                 "description": (
                     f"Absolute angle motion. {self._current_note()}"
                 ),
             },
-            "rel_waist": {
+            "move_waist_relative": {
                 "params": [*ANGLES, "speed", "confirm_move"],
                 "description": "Relative angle motion within soft limits",
             },
-            "move_leg": {
+            "set_leg_height": {
                 "params": ["height", "speed", "confirm_move"],
                 "description": "Three-motor leg lift, height 0-100",
             },
-            "rotate": {
+            "rotate_waist_absolute": {
                 "params": ["angle", "speed", "confirm_move"],
                 "description": "Absolute yaw rotation, speed up to 100%",
             },
-            "rotate_relative": {
+            "rotate_waist_relative": {
                 "params": ["angle", "speed", "confirm_move"],
                 "description": "Relative yaw rotation, speed up to 100%",
             },
-            "set_zero_waist": {
+            "home_waist_yaw": {
                 "params": ["speed", "confirm_move"],
                 "description": "Move waist yaw axis to zero",
             },
-            "set_zero_leg": {
+            "home_leg_lift": {
                 "params": ["speed", "confirm_move"],
                 "description": "Move leg lift to height zero",
             },
-            "stop_motion": {
+            "request_stop": {
                 "params": [],
                 "description": "Request stop; final result comes from the original action completion",
             },
@@ -329,14 +329,14 @@ class WaistCard:
             return self.start()
         if action == "stop":
             return self.stop()
-        if action == "stop_motion":
-            return self._stop_motion()
-        if action in (*MOVES, "move_leg"):
+        if action == "request_stop":
+            return self._request_stop()
+        if action in (*MOVES, "set_leg_height"):
             self._validate_move_args(action, args)
             if self.async_actions:
                 return self._start_job(action, args)
             return self._move(action, args)
-        if action in ("set_zero_waist", "set_zero_leg"):
+        if action in ("home_waist_yaw", "home_leg_lift"):
             self._validate_zero_args(args)
             if self.async_actions:
                 return self._start_job(action, args)
@@ -381,11 +381,11 @@ class WaistCard:
         if args.get("confirm_move") is not True:
             raise ValueError("confirm_move=true is required for each motion request")
         speed = args.get("speed", self.default_speed)
-        max_speed = self.preset_max_speed if action == "move_leg" else self.max_speed
+        max_speed = self.preset_max_speed if action == "set_leg_height" else self.max_speed
         if type(speed) is not int or not self.min_speed <= speed <= max_speed:
             raise ValueError(
                 f"speed must be an integer between {self.min_speed} and {max_speed}")
-        if action == "move_leg":
+        if action == "set_leg_height":
             height = args.get("height")
             if not _finite(height) or not 0.0 <= float(height) <= 100.0:
                 raise ValueError("height must be a finite number between 0 and 100")
@@ -470,7 +470,7 @@ class WaistCard:
             self._active = False
         self._deliver(job["action_id"], status, result)
 
-    def _stop_motion(self):
+    def _request_stop(self):
         with self._lock:
             job = self._job
             if job is None and not self._active:
@@ -533,23 +533,23 @@ class WaistCard:
                     raise RuntimeError("body is not powered; run power_on first")
                 sample = self.control.power(True)
             limits = self.control.soft_limits()
-            if action == "move_leg":
+            if action == "set_leg_height":
                 t = float(args["height"]) / 100.0
                 target = [self.leg_zero_deg[i] + t * (self.leg_max_deg[i] - self.leg_zero_deg[i])
                           for i in range(3)]
                 target.append(sample.angles_deg[3])
-            elif action == "set_zero_leg":
+            elif action == "home_leg_lift":
                 target = [*self.leg_zero_deg, sample.angles_deg[3]]
             elif action in ROTATION_ACTIONS:
                 index = self.waist_yaw_index
                 current = float(sample.angles_deg[index])
-                if action == "rotate":
+                if action == "rotate_waist_absolute":
                     target_yaw = float(args["angle"])
                 else:
                     target_yaw = current + float(args["angle"])
                 target = list(sample.angles_deg)
                 target[index] = target_yaw
-            elif action == "set_zero_waist":
+            elif action == "home_waist_yaw":
                 target = list(sample.angles_deg)
                 target[self.waist_yaw_index] = 0.0
             else:
@@ -557,7 +557,7 @@ class WaistCard:
                 for index, field in enumerate(ANGLES):
                     value = args.get(field)
                     goal = sample.angles_deg[index] if value is None else float(value)
-                    if action == "rel_waist" and value is not None:
+                    if action == "move_waist_relative" and value is not None:
                         goal = sample.angles_deg[index] + float(value)
                     target.append(goal)
             for index, field in enumerate(ANGLES):

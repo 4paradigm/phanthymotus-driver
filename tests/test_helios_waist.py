@@ -36,7 +36,7 @@ def test_unknown_action_returns_none_for_runtime_unsupported_path(waist):
     backend.acquire.assert_not_called()
 
 
-@pytest.mark.parametrize("action", ["move_waist", "rel_waist", "power_on", "power_off"])
+@pytest.mark.parametrize("action", ["move_waist_absolute", "move_waist_relative", "power_on", "power_off"])
 @pytest.mark.parametrize("confirm", [None, False, 1, "true"])
 def test_confirmation_rejects_without_opening_controller(waist, action, confirm):
     plugin, backend = waist
@@ -49,7 +49,7 @@ def test_confirmation_rejects_without_opening_controller(waist, action, confirm)
 def test_invalid_axis_never_acquires_control(waist, value):
     plugin, backend = waist
     with pytest.raises(ValueError, match="finite"):
-        plugin.dispatch("move_waist", {"j4": value, "confirm_move": True})
+        plugin.dispatch("move_waist_absolute", {"j4": value, "confirm_move": True})
     backend.acquire.assert_not_called()
 
 
@@ -57,15 +57,15 @@ def test_invalid_axis_never_acquires_control(waist, value):
 def test_invalid_speed_never_acquires_control(waist, speed):
     plugin, backend = waist
     with pytest.raises(ValueError, match="speed"):
-        plugin.dispatch("rel_waist", {"j4": 3, "speed": speed, "confirm_move": True})
+        plugin.dispatch("move_waist_relative", {"j4": 3, "speed": speed, "confirm_move": True})
     backend.acquire.assert_not_called()
 
 
 @pytest.mark.parametrize("action,args,message", [
-    ("move_waist", {}, "at least one"),
-    ("move_waist", {"j1": 6}, "outside soft limits"),
-    ("rel_waist", {"j1": 5}, "outside soft limits"),
-    ("rel_waist", {"j4": 21}, "single-request limit"),
+    ("move_waist_absolute", {}, "at least one"),
+    ("move_waist_absolute", {"j1": 6}, "outside soft limits"),
+    ("move_waist_relative", {"j1": 5}, "outside soft limits"),
+    ("move_waist_relative", {"j4": 21}, "single-request limit"),
 ])
 def test_invalid_target_does_not_reach_motor_backend(waist, action, args, message):
     plugin, backend = waist
@@ -79,14 +79,14 @@ def test_single_request_limit_allows_float_rounding(waist):
     plugin, backend = waist
     backend.feedback.return_value = SimpleNamespace(
         powered=True, angles_deg=(1.0, 2.0, 3.0, 1.0))
-    result = plugin.dispatch("rel_waist", {
+    result = plugin.dispatch("move_waist_relative", {
         "j4": 20.0000000001, "speed": 5, "confirm_move": True,
     })
     assert result["state"] == "completed"
     backend.move.assert_called_once()
 
 
-@pytest.mark.parametrize("action,j4,expected", [("move_waist", 7, 7), ("rel_waist", 3, 7)])
+@pytest.mark.parametrize("action,j4,expected", [("move_waist_absolute", 7, 7), ("move_waist_relative", 3, 7)])
 def test_success_keeps_omitted_axes_and_returns_plain_dict(waist, action, j4, expected):
     plugin, backend = waist
     result = plugin.dispatch(action, {"j4": j4, "confirm_move": True})
@@ -99,7 +99,7 @@ def test_success_keeps_omitted_axes_and_returns_plain_dict(waist, action, j4, ex
     backend.release.assert_called_once()
 
 
-@pytest.mark.parametrize("action", ["move_waist", "rel_waist", "power_on", "power_off"])
+@pytest.mark.parametrize("action", ["move_waist_absolute", "move_waist_relative", "power_on", "power_off"])
 def test_active_action_is_rejected(waist, action):
     plugin, backend = waist
     plugin._active = True
@@ -115,7 +115,7 @@ def test_stop_lifecycle_cancels_and_returns_idle(waist):
     assert plugin._cancel.is_set()
     plugin._active = False
     with pytest.raises(RuntimeError, match="stopped"):
-        plugin.dispatch("move_waist", {"j4": 3, "confirm_move": True})
+        plugin.dispatch("move_waist_absolute", {"j4": 3, "confirm_move": True})
     assert plugin.dispatch("start", {}) == {"state": "ready"}
     backend.acquire.assert_not_called()
 
@@ -139,13 +139,13 @@ def test_interrupt_sets_running_motion_cancel_event(waist):
     plugin, backend = waist
 
     def move(target, speed, cancel):
-        assert plugin.dispatch("stop_motion", {}) == {"state": "stopping"}
+        assert plugin.dispatch("request_stop", {}) == {"state": "stopping"}
         assert cancel.is_set()
         raise RuntimeError("motion cancelled")
 
     backend.move.side_effect = move
     with pytest.raises(RuntimeError, match="cancelled"):
-        plugin.dispatch("rel_waist", {"j4": 3, "confirm_move": True})
+        plugin.dispatch("move_waist_relative", {"j4": 3, "confirm_move": True})
     backend.release.assert_called_once()
     assert not plugin._active
 
@@ -366,7 +366,7 @@ def test_action_parameter_map_matches_declared_actions(waist):
     schema = plugin.get_tool()["inputSchema"]
     action_params = schema["x-action-params"]
     assert set(action_params) == set(card.ACTIONS)
-    for action in ("move_waist", "rel_waist", "power_on", "power_off"):
+    for action in ("move_waist_absolute", "move_waist_relative", "power_on", "power_off"):
         assert "confirm_move" in action_params[action]["params"]
     for action in card.ACTIONS:
         assert set(action_params[action]["params"]) <= set(schema["properties"])
@@ -466,7 +466,7 @@ def test_async_long_action_returns_id_and_reports_completion(monkeypatch):
                             notify=lambda aid, status, result: (received.append((aid, status, result)), done.set()))
     try:
         plugin.start()
-        reply = plugin.dispatch("rel_waist", {"j4": 3, "confirm_move": True})
+        reply = plugin.dispatch("move_waist_relative", {"j4": 3, "confirm_move": True})
         assert reply["state"] == "running" and reply["action_id"].startswith("rokae_waist_")
         assert done.wait(3)
         assert received[0][0] == reply["action_id"]
@@ -487,7 +487,7 @@ def test_async_completion_waits_for_response_hook(monkeypatch):
     plugin._deliver = lambda aid, status, result: (delivered.append((aid, status, result)), finished.set())
     try:
         plugin.start()
-        reply = plugin.dispatch("rel_waist", {"j4": 3, "confirm_move": True})
+        reply = plugin.dispatch("move_waist_relative", {"j4": 3, "confirm_move": True})
         assert reply["state"] == "running"
         assert not finished.is_set()
         plugin.response_sent(str(reply["action_id"]))
@@ -503,7 +503,7 @@ def test_power_job_is_not_cancellable():
     plugin._active = True
     plugin._job = {"action": "power_on", "cancel": cancellation,
                    "action_id": "rokae_waist_power_on_x", "response_sent": threading.Event()}
-    reply = plugin.dispatch("stop_motion", {})
+    reply = plugin.dispatch("request_stop", {})
     assert reply["state"] == "running"
     assert reply["reason"] == "power action is not cancellable"
     assert not cancellation.is_set()
@@ -601,7 +601,7 @@ def test_absolute_motion_shows_current_angles(waist):
     plugin.dispatch("status", {})
     tool = plugin.get_tool()
     schema = tool["inputSchema"]
-    move_desc = schema["x-action-params"]["move_waist"]["description"]
+    move_desc = schema["x-action-params"]["move_waist_absolute"]["description"]
     assert "j1=11.0" in move_desc and "j4=-44.0" in move_desc
     assert "Current angles" in move_desc
     limits = [(-80, 10), (-95, 145), (-95, 95), (-185, 95)]
@@ -614,9 +614,9 @@ def test_absolute_motion_shows_current_angles(waist):
     (50, [-32.5, 65.0, -32.5, 4.0]),
     (100, [0.0, 0.0, 0.0, 4.0]),
 ])
-def test_move_leg_interpolates_three_motors(waist, height, expected):
+def test_set_leg_height_interpolates_three_motors(waist, height, expected):
     plugin, backend = waist
-    result = plugin.dispatch("move_leg", {
+    result = plugin.dispatch("set_leg_height", {
         "height": height, "speed": 5, "confirm_move": True,
     })
     target, speed, cancel = backend.move.call_args.args
@@ -627,35 +627,35 @@ def test_move_leg_interpolates_three_motors(waist, height, expected):
 
 
 @pytest.mark.parametrize("height", [-1, 101, float("nan"), float("inf"), "50", True, None])
-def test_move_leg_rejects_invalid_height(waist, height):
+def test_set_leg_height_rejects_invalid_height(waist, height):
     plugin, backend = waist
     with pytest.raises(ValueError, match="height"):
-        plugin.dispatch("move_leg", {
+        plugin.dispatch("set_leg_height", {
             "height": height, "speed": 5, "confirm_move": True,
         })
     backend.move.assert_not_called()
     backend.acquire.assert_not_called()
 
 
-def test_move_leg_requires_confirmation(waist):
+def test_set_leg_height_requires_confirmation(waist):
     plugin, backend = waist
     with pytest.raises(ValueError, match="confirm_move=true"):
-        plugin.dispatch("move_leg", {"height": 50})
+        plugin.dispatch("set_leg_height", {"height": 50})
     backend.acquire.assert_not_called()
 
 
-def test_set_zero_waist_holds_other_axes(waist):
+def test_home_waist_yaw_holds_other_axes(waist):
     plugin, backend = waist
-    result = plugin.dispatch("set_zero_waist", {"confirm_move": True})
+    result = plugin.dispatch("home_waist_yaw", {"confirm_move": True})
     target, speed, cancel = backend.move.call_args.args
     assert target == pytest.approx([1.0, 2.0, 3.0, 0.0])
     assert speed == 5 and not cancel.is_set()
     assert result["state"] == "completed"
 
 
-def test_set_zero_leg_holds_yaw(waist):
+def test_home_leg_lift_holds_yaw(waist):
     plugin, backend = waist
-    result = plugin.dispatch("set_zero_leg", {"confirm_move": True})
+    result = plugin.dispatch("home_leg_lift", {"confirm_move": True})
     target, speed, cancel = backend.move.call_args.args
     assert target == pytest.approx([-65.0, 130.0, -65.0, 4.0])
     assert speed == 5 and not cancel.is_set()
@@ -665,11 +665,11 @@ def test_set_zero_leg_holds_yaw(waist):
 def test_leg_schema_exposes_new_actions_and_height(waist):
     plugin, _ = waist
     schema = plugin.get_tool()["inputSchema"]
-    assert {"move_leg", "rotate", "rotate_relative", "set_zero_waist", "set_zero_leg"} <= set(schema["x-action-params"])
+    assert {"set_leg_height", "rotate_waist_absolute", "rotate_waist_relative", "home_waist_yaw", "home_leg_lift"} <= set(schema["x-action-params"])
     assert schema["properties"]["height"]["minimum"] == 0
     assert schema["properties"]["height"]["maximum"] == 100
     assert set(schema["x-completion"]["actions"]) >= {
-        "move_leg", "rotate", "rotate_relative", "set_zero_waist", "set_zero_leg",
+        "set_leg_height", "rotate_waist_absolute", "rotate_waist_relative", "home_waist_yaw", "home_leg_lift",
     }
 
 
@@ -678,7 +678,7 @@ def test_leg_preset_uses_explicit_larger_delta_cap(waist):
     backend.feedback.return_value = SimpleNamespace(
         powered=True, angles_deg=(-70.0, 140.0, -70.0, 0.0))
     assert plugin.preset_max_delta == 180.0
-    result = plugin.dispatch("move_leg", {
+    result = plugin.dispatch("set_leg_height", {
         "height": 100, "speed": 5, "confirm_move": True,
     })
     assert result["state"] == "completed"
@@ -698,7 +698,7 @@ def test_leg_preset_cap_can_be_configured(monkeypatch):
         "preset_max_delta_deg": 10,
     })
     with pytest.raises(ValueError, match="single-request limit"):
-        plugin.dispatch("move_leg", {
+        plugin.dispatch("set_leg_height", {
             "height": 100, "speed": 5, "confirm_move": True,
         })
     backend.move.assert_not_called()
@@ -711,9 +711,9 @@ def test_get_tool_does_not_probe_robot(waist):
     backend.status.assert_not_called()
 
 
-def test_rotate_absolute_holds_other_axes(waist):
+def test_rotate_waist_absolute_absolute_holds_other_axes(waist):
     plugin, backend = waist
-    result = plugin.dispatch("rotate", {
+    result = plugin.dispatch("rotate_waist_absolute", {
         "angle": 10, "speed": 100, "confirm_move": True,
     })
     target, speed, cancel = backend.move.call_args.args
@@ -722,9 +722,9 @@ def test_rotate_absolute_holds_other_axes(waist):
     assert result["state"] == "completed"
 
 
-def test_rotate_relative_uses_current_yaw(waist):
+def test_rotate_waist_relative_uses_current_yaw(waist):
     plugin, backend = waist
-    result = plugin.dispatch("rotate_relative", {
+    result = plugin.dispatch("rotate_waist_relative", {
         "angle": 5, "speed": 100, "confirm_move": True,
     })
     target, speed, _ = backend.move.call_args.args
@@ -737,7 +737,7 @@ def test_rotate_relative_uses_current_yaw(waist):
 def test_rotation_rejects_invalid_speed(waist, speed):
     plugin, backend = waist
     with pytest.raises(ValueError, match="speed"):
-        plugin.dispatch("rotate", {"angle": 10, "speed": speed, "confirm_move": True})
+        plugin.dispatch("rotate_waist_absolute", {"angle": 10, "speed": speed, "confirm_move": True})
     backend.move.assert_not_called()
 
 
@@ -745,21 +745,21 @@ def test_rotation_rejects_invalid_speed(waist, speed):
 def test_rotation_rejects_invalid_angle(waist, angle):
     plugin, backend = waist
     with pytest.raises(ValueError, match="angle"):
-        plugin.dispatch("rotate", {"angle": angle, "confirm_move": True})
+        plugin.dispatch("rotate_waist_absolute", {"angle": angle, "confirm_move": True})
     backend.move.assert_not_called()
 
 
 def test_rotation_rejects_out_of_soft_limits(waist):
     plugin, backend = waist
     with pytest.raises(ValueError, match="outside soft limits"):
-        plugin.dispatch("rotate", {"angle": 100, "confirm_move": True})
+        plugin.dispatch("rotate_waist_absolute", {"angle": 100, "confirm_move": True})
     backend.move.assert_not_called()
 
 
 def test_rotation_requires_confirmation(waist):
     plugin, backend = waist
     with pytest.raises(ValueError, match="confirm_move=true"):
-        plugin.dispatch("rotate_relative", {"angle": 1})
+        plugin.dispatch("rotate_waist_relative", {"angle": 1})
     backend.acquire.assert_not_called()
 
 
@@ -771,18 +771,18 @@ def test_completion_timeout_covers_bounded_waist_budget(waist):
     assert schema["x-completion"]["timeout"] >= 150
 
 
-def test_stop_motion_is_documented_as_async_request(waist):
+def test_request_stop_is_documented_as_async_request(waist):
     plugin, backend = waist
     plugin._active = True
     plugin._job = {
-        "action": "move_waist",
+        "action": "move_waist_absolute",
         "cancel": threading.Event(),
-        "action_id": "rokae_waist_move_waist_x",
+        "action_id": "rokae_waist_move_waist_absolute_x",
         "response_sent": threading.Event(),
     }
-    result = plugin.dispatch("stop_motion", {})
+    result = plugin.dispatch("request_stop", {})
     assert result == {"state": "stopping"}
-    description = plugin.get_tool()["inputSchema"]["x-action-params"]["stop_motion"]["description"]
+    description = plugin.get_tool()["inputSchema"]["x-action-params"]["request_stop"]["description"]
     assert "Request stop" in description
     assert "original action completion" in description
 
