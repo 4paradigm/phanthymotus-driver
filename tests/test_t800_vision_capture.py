@@ -153,6 +153,17 @@ class ContractTest(Harness):
         self.assertEqual(path.read_bytes(), JPEG_LEFT)
         self.assertEqual(result["camera"], "left")
         self.assertEqual(result["bytes"], len(JPEG_LEFT))
+        self.assertRegex(result["captured_at"], r"\.\d{3}[+-]\d{2}:\d{2}$")
+
+    def test_photo_publish_failure_removes_only_temporary_file(self):
+        self.publish()
+        with mock.patch.object(capture.os, "replace", side_effect=OSError("rename failed")) as rename:
+            result = self.plugin.dispatch("capture_photo", {})
+        self.assertEqual(result["code"], "CAPTURE_FAILED")
+        tmp, dest = rename.call_args.args
+        self.assertEqual(tmp.parent, dest.parent)
+        self.assertNotEqual(tmp.suffix, ".jpg")
+        self.assertEqual(list(dest.parent.iterdir()), [])
 
     def test_per_call_camera_override_does_not_change_default(self):
         self.publish("left")
@@ -405,6 +416,50 @@ class VideoContractTest(Harness):
         self.assertIsNone(active["process"])
         self.assertFalse(path.exists())
 
+    def test_slow_acp_cannot_hold_or_clear_the_next_recording(self):
+        entered, resume = threading.Event(), threading.Event()
+
+        def notify(*args):
+            self.notifications.append(args)
+            entered.set()
+            resume.wait(3)
+
+        with mock.patch.object(self.plugin, "_encoder_available", return_value=True), \
+                mock.patch.object(self.plugin, "_acp_notify", side_effect=notify):
+            first = self.plugin.dispatch("record_video", {})
+            worker = self.plugin._active_recording["thread"]
+            try:
+                self.assertEqual(self.plugin.stop(), {"state": "idle"})
+                self.assertTrue(entered.wait(1))
+                self.assertTrue(worker.is_alive())
+                second = self.plugin.dispatch("record_video", {})
+                self.assertTrue(second["ok"], second)
+            finally:
+                resume.set()
+                worker.join(1)
+            self.assertFalse(worker.is_alive())
+            self.assertEqual(self.notifications[0][:2], (first["action_id"], "cancelled"))
+            self.assertEqual(self.plugin._info()["active_recording"]["action_id"], second["action_id"])
+
+    def test_ffmpeg_write_failure_keeps_bounded_stderr(self):
+        process = mock.Mock()
+        process.poll.return_value = 1
+
+        def spawn(*args, stderr, **kwargs):
+            os.write(stderr.fileno(), b"x" * 4096 + b"No space left on device")
+            return process
+
+        self.publish()
+        with mock.patch.object(self.plugin, "_encoder_available", return_value=True), \
+                mock.patch.object(capture.subprocess, "Popen", side_effect=spawn), \
+                mock.patch.object(capture.os, "set_blocking"):
+            self.plugin.dispatch("record_video", {})
+            result = self.wait_last_recording(timeout=2)["result"]
+        self.assertEqual(result["code"], "RECORD_FAILED")
+        self.assertIn("ffmpeg exited", result["message"])
+        self.assertIn("No space left on device", result["message"])
+        self.assertLess(len(result["message"]), 2200)
+
     def test_admission_returns_destination_and_rejects_overlap(self):
         # No frames ever arrive, so the worker waits; the admission response is
         # still immediate and carries the MP4 destination.
@@ -434,7 +489,7 @@ class VideoContractTest(Harness):
     def test_stop_recording_during_cancellation_is_not_accepted(self):
         cancel = threading.Event()
         cancel.set()
-        active = {"finished": False, "cancel": cancel}
+        active = {"cancel": cancel}
         with mock.patch.object(self.plugin, "_active_recording", active):
             end = self.plugin.dispatch("stop_recording", {})
         self.assertFalse(end["ok"])
@@ -475,6 +530,7 @@ class VideoContractTest(Harness):
                 self.assertNotIn("recorded_duration_s", end)
                 self.assertNotIn("stopped_early", end)
             self.plugin.stop()
+            self.wait_last_recording(timeout=2)
         self.assertEqual(len(self.notifications), 1)
         self.assertEqual(self.notifications[0][:2], (start["action_id"], "cancelled"))
 
@@ -492,7 +548,7 @@ class VideoContractTest(Harness):
         self.assertEqual(list(Path(self.directory.name).rglob("*.mp4")), [])
 
     def test_lifecycle_stop_returns_idle_even_when_worker_is_settling(self):
-        active = {"thread": mock.Mock(), "cancel": threading.Event(),
+        active = {"thread": mock.Mock(), "released": mock.Mock(), "cancel": threading.Event(),
                   "finish": threading.Event(), "process": None}
         with mock.patch.object(self.plugin, "_active_recording", active):
             self.assertEqual(self.plugin.dispatch("stop", {}), {"state": "idle"})
@@ -592,6 +648,33 @@ class VideoEncoderTest(Harness):
         self.assertEqual(len(self.notifications), 1)
         self.assertEqual(self.notifications[0][:2], (started["action_id"], "completed"))
         self.assertEqual(self.notifications[0][2], result)
+
+    def test_early_stop_at_non_divisor_rates(self):
+        self.publish(fps=30, data=self.jpeg)
+        original = self.plugin._write_frame
+        for fps in (3, 7, 11, 13):
+            with self.subTest(fps=fps):
+                self.plugin._fps = fps
+                self.notifications.clear()
+                written = 0
+
+                def stop_after_two(*args):
+                    nonlocal written
+                    original(*args)
+                    written += 1
+                    if written == 2:
+                        self.plugin.dispatch("stop_recording", {})
+
+                with mock.patch.object(self.plugin, "_write_frame", side_effect=stop_after_two):
+                    start = self.plugin.dispatch("record_video", {"duration_s": 3})
+                    self.assertTrue(start["ok"], start)
+                    self.plugin._active_recording["thread"].join(8)
+                self.assertEqual(self.notifications[0][:2], (start["action_id"], "completed"))
+                result = self.notifications[0][2]
+                self.assertTrue(result["stopped_early"])
+                self.assertEqual(result["frames"], 2)
+                self.assertAlmostEqual(result["recorded_duration_s"], 2 / fps, delta=0.001)
+                self.assertRegex(result["captured_at"], r"\.\d{3}[+-]\d{2}:\d{2}$")
 
     def test_stop_recording_preserves_short_clip_without_padding(self):
         self.publish("right", fps=15, data=self.jpeg)

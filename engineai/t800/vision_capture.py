@@ -252,7 +252,7 @@ class VisionCapturePlugin:
         return None
 
     def _capture_photo(self, args: dict) -> dict:
-        path = None
+        tmp = None
         side = args.get("camera", "left")
         try:
             if side not in _SIDES:
@@ -265,14 +265,16 @@ class VisionCapturePlugin:
                 sequence = self._streams[topic]["sequence"]
             data, received, _ = self._frame(topic, sequence, timeout_s=_FIRST_FRAME_TIMEOUT_S)
             path = self._new_path()
-            path.write_bytes(data)
+            tmp = path.with_suffix(".tmp")
+            tmp.write_bytes(data)
+            os.replace(tmp, path)
             return {"ok": True, "media_type": "photo", "camera": side,
                     "file_path": str(path), "bytes": len(data),
-                    "captured_at": datetime.now().isoformat(timespec="seconds"),
+                    "captured_at": _timestamp(),
                     "frame_age_s": round(time.monotonic() - received, 3)}
         except Exception as exc:
-            if path is not None:
-                self._remove_partial(path)
+            if tmp is not None:
+                self._remove_partial(tmp)
             return {"ok": False, "code": "CAPTURE_FAILED", "message": str(exc)}
 
     # ── video ────────────────────────────────────────────────────────────────
@@ -302,6 +304,17 @@ class VisionCapturePlugin:
                 except BlockingIOError:
                     pass
 
+    @staticmethod
+    def _encoder_error(errors, cause: str) -> RuntimeError:
+        # pread leaves the child's file position alone if it is still exiting.
+        try:
+            fd = errors.fileno()
+            detail = os.pread(fd, 2048, max(0, os.fstat(fd).st_size - 2048))
+        except OSError:
+            return RuntimeError(cause)
+        text = detail.decode("utf-8", "replace").strip()
+        return RuntimeError(f"{cause}: {text}" if text else cause)
+
     def _record_video(self, active: dict) -> dict:
         cancel = active["cancel"]
         topic = active["topic"]
@@ -330,6 +343,14 @@ class VisionCapturePlugin:
                     active["process"] = process
                 start = time.monotonic()
                 write_deadline = start + active["duration_s"] + _FRAME_WRITE_TIMEOUT_S
+                def write_frame(data):
+                    try:
+                        self._write_frame(process, data, cancel, write_deadline)
+                    except (OSError, RuntimeError) as exc:
+                        if cancel.is_set():
+                            raise
+                        raise self._encoder_error(errors, str(exc)) from exc
+
                 frames = 0
                 first_sequence = frame[2]
                 while frames < target and not finish.is_set():
@@ -340,7 +361,7 @@ class VisionCapturePlugin:
                             frame = self._streams[topic]["latest"]
                     if frame is None or time.monotonic() - frame[1] >= _MAX_FRAME_AGE_S:
                         raise RuntimeError("Camera stream stalled during video recording")
-                    self._write_frame(process, frame[0], cancel, write_deadline)
+                    write_frame(frame[0])
                     frames += 1
                     finish.wait(max(0.0, start + frames / self._fps - time.monotonic()))
                 if cancel.is_set():
@@ -350,7 +371,7 @@ class VisionCapturePlugin:
                 # Some MJPEG demuxers need the next SOI. Only send a duplicate
                 # when the output cap will discard it, never pad an early stop.
                 if frames == target:
-                    self._write_frame(process, frame[0], cancel, write_deadline)
+                    write_frame(frame[0])
                 process.stdin.close()
                 encode_deadline = time.monotonic() + _FFMPEG_FINALIZE_TIMEOUT_S
                 while process.poll() is None:
@@ -359,9 +380,7 @@ class VisionCapturePlugin:
                     if time.monotonic() >= encode_deadline:
                         raise RuntimeError("ffmpeg finalization timed out")
                 if process.returncode != 0 or not path.exists() or path.stat().st_size == 0:
-                    errors.seek(0)
-                    raise RuntimeError(errors.read(4096).decode("utf-8", "replace")
-                                       or "ffmpeg failed to create MP4")
+                    raise self._encoder_error(errors, "ffmpeg failed to create MP4")
             media = self._probe_video(path, frames, self._fps)
             if cancel.is_set():
                 raise RuntimeError("Video recording was cancelled")
@@ -430,15 +449,15 @@ class VisionCapturePlugin:
             self._last_recording = {"action_id": active["action_id"], "status": status,
                                     "result": result}
             active["state"] = status
-            active["finished"] = True
+            # Release only after encoder/file cleanup, before any slow ACP I/O.
+            if self._active_recording is active:
+                self._active_recording = None
+            active["released"].set()
         try:
             # Only the original recording reports a terminal result.
             self._acp_notify(active["action_id"], status, result, CARD)
         except Exception as exc:
             log.warning("[vision_capture] ACP completion failed: %s", exc)
-        finally:
-            with self._recording_lock:
-                self._active_recording = None
 
     def _start_video_recording(self, args: dict) -> dict:
         requested = args.get("duration_s", min(5, self._max_duration_s))
@@ -466,7 +485,7 @@ class VisionCapturePlugin:
                       "camera": side, "topic": topic, "started_at": queued_at,
                       "cancel": threading.Event(), "process": None, "path": path,
                       "finish": threading.Event(),
-                      "finished": False}
+                      "released": threading.Event()}
             thread = threading.Thread(target=self._record_video_async, args=(active,),
                                       daemon=True, name="t800_vision_capture_record_video")
             active["thread"] = thread
@@ -485,7 +504,7 @@ class VisionCapturePlugin:
         """Request EOF, leaving finalization and the sole ACP callback to the worker."""
         with self._recording_lock:
             active = self._active_recording
-            if active is None or active["finished"]:
+            if active is None:
                 return {"ok": True, "action": "stop_recording", "state": "idle",
                         "stop_requested": False, "message": "当前没有正在进行的录像。"}
             if active["cancel"].is_set():
@@ -508,7 +527,7 @@ class VisionCapturePlugin:
         """Cancel an in-progress recording and wait for its cleanup; photos need nothing."""
         active = self._cancel_recording()
         if active is not None and active["thread"] is not threading.current_thread():
-            active["thread"].join(timeout=6)
+            active["released"].wait(timeout=6)
         return {"state": "idle"}
 
     def halt(self) -> dict:
@@ -516,7 +535,7 @@ class VisionCapturePlugin:
 
         The bundle's ``stop_all`` calls ``halt`` on every plugin first, then
         ``stop``; signalling here lets every card's output stop promptly, and
-        the join happens once, in ``stop``.
+        only ``stop`` waits for media cleanup.
         """
         active = self._cancel_recording()
         if active is None:
@@ -528,10 +547,9 @@ class VisionCapturePlugin:
             active = self._active_recording
             if active is None:
                 return None
-            if not active.get("finished"):
-                active["cancel"].set()
-                active["finish"].set()
-                active["state"] = "stopping"
+            active["cancel"].set()
+            active["finish"].set()
+            active["state"] = "stopping"
             process = active["process"]
         with self._condition:
             self._condition.notify_all()
