@@ -25,8 +25,9 @@ class Q1Navi(NaviPlugin):
         definition, = super().get_tools()
         definition["name"] = CARD_NAME
         definition["description"] = (
-            "Q1 视觉导航规划：结合目标检测、深度图和里程计生成标准机身速度流。"
-            "将 control/velocity 输出连接到独立 loco_servo 执行卡；本卡不直接写底盘。"
+            "PrimeBot Q1 visual navigation planner. Uses object detections, depth maps, and "
+            "odometry to produce a standard body velocity stream. Connect the control/velocity "
+            "output to a separate loco_servo card. This card does not control the base directly."
         )
         actions = definition["inputSchema"]["x-action-params"]
         actions["start"]["description"] = "启动导航规划并接收画布传入的传感器和下游控制接口信息。"
