@@ -5,7 +5,7 @@ plugins:
   # Opt in only for read-only checks and simulated look requests.
   waist_control:
     enabled: false
-    backend: simulation
+    backend: read_only  # simulation adds target previews, never motor commands
   state:
     enabled: true
   loco:

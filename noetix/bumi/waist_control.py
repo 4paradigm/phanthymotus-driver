@@ -1,8 +1,6 @@
-"""Bumi waist actuator. Simulation is the default backend."""
+"""Bumi waist actuator. Read-only by default, with optional target previews."""
 from __future__ import annotations
 
-import argparse
-import json
 import math
 import sys
 import threading
@@ -40,18 +38,18 @@ def target_angle(mode, value):
     return angle
 
 
+class _AdmissionID(str):
+    """Ask the bundle to acknowledge only the original queued reply."""
+    response_mark = True
+
+
 class WaistControlPlugin:
     PREFIX = CARD
 
     def __init__(self, plugin_config, namespace, executor, high_ctrl=None,
                  *, chassis_busy=None):
         self._chassis_busy = chassis_busy
-        self._backend = plugin_config.get("backend", "simulation")
-        if self._backend not in ("simulation", "sdk"):
-            raise ValueError("waist backend must be simulation or sdk")
-        # Never reinterpret a legacy hardware configuration as a simulation.
-        if self._backend == "sdk":
-            self._backend = "read_only"
+        self._backend = plugin_config.get("backend", "read_only")
         self._high = high_ctrl
         self._lock = threading.RLock()
         self._pending_replies = {}
@@ -63,59 +61,45 @@ class WaistControlPlugin:
         self._last_check = None
 
     def get_tool(self):
-        tool = {
-            "name": self.PREFIX, "title": "Bumi 转腰（只读检查与模拟）", "type": "actuator",
-            "multiInstance": False, "topic_in": [], "topic_out": [],
-            "description": ("Bumi 转腰看向指定方向，当前仅模拟，不驱动真机、不采集画面。"
-                            "仅响应明确的朝向请求，不用于否定、询问能力、走动或整机转向。"
-                            "每次动作自动检查静止站姿，失败时说明原因，不改用底盘或自动起身。"),
+        description = "Bumi 腰部只读检查，不驱动真机。"
+        actions = {
+            "check": ("真机只读检查", "仅读取关节与 IMU，约 4 秒，不驱动机器人"),
+            "info": ("状态", "查看只读腰部反馈、当前检查和上次结果"),
+            "start": ("准备", "准备卡片，不执行动作"),
+            "stop": ("停止", "取消当前检查或模拟"),
+        }
+        completion = ["check"]
+        properties = {}
+        if self._backend == "simulation":
+            description = ("Bumi 转腰看向指定方向，当前仅模拟，不驱动真机、不采集画面。"
+                           "仅响应明确的朝向请求，不用于否定、询问能力、走动或整机转向。"
+                           "每次动作自动检查静止站姿。说明未执行的原因，不改用底盘或自动起身。")
+            properties["angle_deg"] = {"type": "number", "minimum": -90, "maximum": 90,
+                                       "description": "绝对腰角 −90° 至 90°，右转为正"}
+            actions["run"] = ("模拟转腰", "仅模拟指定的绝对腰角，右正左负，不驱动真机")
+            actions["reset"] = ("模拟回正", "仅模拟回正到 0°，不驱动真机")
+            for name, (title, hint, _) in LOOKS.items():
+                actions[name] = (f"模拟{title}", f"仅模拟，须静止站立。{hint}。不驱动真机，不报告已转头或看到画面。")
+            completion.extend(["run", "reset", *LOOKS])
+        properties["action"] = {
+            "type": "string", "enum": list(actions),
+            "oneOf": [{"const": name, "title": f"{name} · {label}"}
+                      for name, (label, _) in actions.items()],
+        }
+        params = {k: {"params": [], "description": hint} for k, (_, hint) in actions.items()}
+        if "run" in params:
+            params["run"].update(params=["angle_deg"], required=["angle_deg"])
+        return {
+            "name": self.PREFIX, "title": "Bumi 腰部检查与看向预览", "type": "actuator",
+            "multiInstance": False, "topic_in": [], "topic_out": [], "description": description,
             "inputSchema": {
-                "type": "object", "required": ["action"],
-                "properties": {
-                    "action": {"type": "string", "enum": ["run", "reset", "check", "info", "start", "stop"],
-                               "oneOf": [{"const": key, "title": key + " · " + label}
-                                         for key, label in (
-                                             ("run", "模拟转腰，不驱动真机"),
-                                             ("reset", "模拟回正，不驱动真机"),
-                                             ("check", "真机只读检查，不动作"),
-                                             ("info", "状态"), ("start", "准备"), ("stop", "停止"))]},
-                    "angle_deg": {"type": "number", "minimum": -90, "maximum": 90,
-                                  "description": "绝对腰角 −90° 至 90°，右转为正"},
-                },
-                "x-action-params": {
-                    "check": {"params": [], "description": "仅读取关节与 IMU，约 4 秒，不驱动机器人"},
-                    "info": {"params": [], "description": "查看后端、只读腰部反馈、当前动作和上次结果"},
-                    "start": {"params": [], "description": "准备卡片，不执行动作"},
-                    "stop": {"params": [], "description": "取消当前检查或模拟"},
-                    "run": {"params": ["angle_deg"], "required": ["angle_deg"],
-                            "description": "仅模拟指定的绝对腰角，右正左负，不驱动真机"},
-                    "reset": {"params": [], "description": "仅模拟回正到 0°，不驱动真机"},
-                },
-                "x-completion": {"actions": ["check"], "timeout": 15},
-                "x-is-dangerous": True, "x-resource": ["base", "joints", "waist"],
+                "type": "object", "required": ["action"], "properties": properties,
+                "x-action-params": params, "x-completion": {"actions": completion, "timeout": 15},
+                "x-resource": ["waist_control"],
                 "x-hooks": {"on_interrupt_all": {"action": "stop"},
                             "on_interrupt_motion": {"action": "stop"}},
             },
         }
-        if self._backend == "simulation":
-            schema = tool["inputSchema"]
-            actions = schema["properties"]["action"]
-            params = schema["x-action-params"]
-            for name, (title, description, _) in LOOKS.items():
-                actions["enum"].append(name)
-                actions["oneOf"].append({"const": name, "title": f"{name} · 模拟{title}"})
-                params[name] = {"params": [], "description": f"仅模拟，须静止站立。{description}。不驱动真机，不报告已转头或看到画面。"}
-            schema["x-completion"]["actions"].extend(["run", "reset", *LOOKS])
-        if self._backend == "read_only":
-            tool["description"] = "旧 SDK 写入配置已停用。请选择 check，只读检查真机反馈。"
-            schema = tool["inputSchema"]
-            schema["properties"].pop("angle_deg")
-            actions = schema["properties"]["action"]
-            actions["enum"] = ["check", "info", "start", "stop"]
-            actions["oneOf"] = [a for a in actions["oneOf"] if a["const"] in actions["enum"]]
-            for key in ("run", "reset"):
-                del schema["x-action-params"][key]
-        return tool
 
     def start(self):
         with self._lock:
@@ -160,7 +144,7 @@ class WaistControlPlugin:
         parts = [self.get_tool()["description"]]
         if check:
             parts.insert(0, f"上次检查（{check['state']}）" + check["message"])
-        if last and last.get("state") == "simulated":
+        if last and last.get("reason") == "PREVIEW_ONLY":
             path = " → ".join(f"{v:.2f}°" for v in last["sequence_deg"])
             parts.append(f"上次模拟目标 {path}（{last['action']}），未驱动真机。")
         elif last and last.get("error"):
@@ -256,7 +240,7 @@ class WaistControlPlugin:
             message = ("正在检查站姿，通过后仅模拟。不会驱动机器人或获取画面。"
                        if angles else "正在只读检查，不发动作。")
             return {"message": message + "约 4 秒后点卡片右上角详情查看结果。",
-                    "state": "queued", "action_id": action_id, **flags}
+                    "state": "queued", "action_id": _AdmissionID(action_id), **flags}
 
     def _preview(self, report, angles, cancel):
         screen = report.get("standing_screen") or {}
@@ -281,9 +265,11 @@ class WaistControlPlugin:
             # CLOCK_MONOTONIC. Do not interpret the vendor's motor timestamp.
             if type(received) is not int or not 0 <= time.monotonic_ns() - received <= 500_000_000:
                 return refuse("STALE_STATUS", "站姿读数过期或时钟异常")
-        return {"state": "simulated", "message": "仅模拟，未向机器人发送指令，未验证实际腰角。",
-                "verification_source": "simulation", "angle_deg": angles[-1],
-                "requested_angle_deg": angles[-1], "sequence_deg": list(angles)}
+        # Core strips most result fields on completed actions. Report the
+        # unavailable physical action as an error even for a valid preview.
+        return {"state": "error", "reason": "PREVIEW_ONLY",
+                "error": "站姿筛查通过，仅模拟目标。未向机器人发送指令，未转头、未采集画面。",
+                "sequence_deg": list(angles)}
 
     def _read_status(self, action_id, cancel, flags, angles):
         try:
@@ -314,7 +300,7 @@ class WaistControlPlugin:
                 self._last_check = result = {**report, **flags, "action_id": action_id}
                 if angles:
                     self._last = result = {**preview, **flags, "action_id": action_id}
-                    status = "completed" if result["state"] == "simulated" else "error"
+                    status = "error"
                     self._state = result["state"]
                 else:
                     status = "completed" if report["state"] in ("sampled", "attention") else "error"
@@ -345,25 +331,9 @@ class WaistControlPlugin:
             return {"description": self._detail(feedback, status["last_result"], check),
                     "last_check": check,
                     "waist_feedback": feedback, **status}
-        if action in ("config", "execute"):
-            return {"state": "error", "error": "卡片已更新，请刷新并在画布的 action 中选择 run 或 reset。",
-                    "position_verified": False, "hardware_command": False}
         if action not in ("run", "reset", *LOOKS):
             return None
-        if self._backend == "read_only":
+        if self._backend != "simulation" or args.get("backend", self._backend) != self._backend:
             return {"state": "error", "hardware_command": False, "position_verified": False,
-                    "backend": "read_only", "error": "旧 SDK 写入配置已停用，仅支持 check 只读检查。"}
-        if args.get("backend", self._backend) != self._backend:
-            return {"state": "error", "hardware_command": False, "position_verified": False,
-                    "backend": self._backend, "error": "请求的后端不可用。地面站立转腰未启用。"}
+                    "backend": self._backend, "error": "未启用请求的预览。地面站立转腰未开放。"}
         return self._capture_for(action, preview_angles(action, args))
-
-
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Local simulated Bumi waist card")
-    parser.add_argument("--action", "--mode", choices=["run", "reset", *LOOKS], default="run")
-    parser.add_argument("--angle-deg", type=float, default=0)
-    options = parser.parse_args()
-    # Local plan inspection only. Never dispatch to a plugin or open a controller.
-    print(json.dumps({"state": "plan_only", "hardware_command": False,
-                      "sequence_deg": preview_angles(options.action, vars(options))}))

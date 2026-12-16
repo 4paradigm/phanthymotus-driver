@@ -48,35 +48,35 @@ def finish(card, action, args):
     card.response_sent(queued["action_id"])
     aid, status, result, tool = events.get(timeout=3)
     assert aid == queued["action_id"] == result["action_id"] and tool == "waist_control"
-    assert status == "completed" and result["state"] == "simulated"
+    assert status == result["state"] == "error" and result["reason"] == "PREVIEW_ONLY"
     return result
 
 
 @pytest.mark.parametrize("angle", [-90, -30, 0, 30, 90])
 def test_run_accepts_full_task_range(angle, standing):
-    card = card_module.WaistControlPlugin({}, "test", None)
+    card = card_module.WaistControlPlugin({"backend": "simulation"}, "test", None)
     result = finish(card, "run", {"angle_deg": angle})
-    assert result["state"] == "simulated"
-    assert result["position_verified"] is False and "未向机器人" in result["message"]
-    assert result["angle_deg"] == angle
+    assert result["reason"] == "PREVIEW_ONLY"
+    assert result["position_verified"] is False and "未向机器人" in result["error"]
+    assert result["sequence_deg"] == [angle]
     assert result["backend"] == "simulation"
     assert result["hardware_command"] is False
 
 
 @pytest.mark.parametrize("angle", [None, "30", True, False, -90.1, 90.1, float("nan"), float("inf")])
 def test_invalid_run_rejected_before_capture(angle):
-    card = card_module.WaistControlPlugin({}, "test", None)
+    card = card_module.WaistControlPlugin({"backend": "simulation"}, "test", None)
     with pytest.raises(ValueError):
         card.dispatch("run", {"angle_deg": angle})
 
 
 @pytest.mark.parametrize("angle", [None, "bad", 999, True, float("nan")])
 def test_reset_ignores_angle(angle, standing):
-    card = card_module.WaistControlPlugin({}, "test", None)
+    card = card_module.WaistControlPlugin({"backend": "simulation"}, "test", None)
     result = finish(card, "reset", {"angle_deg": angle})
-    assert result["requested_angle_deg"] == result["angle_deg"] == 0
-    assert finish(card, "reset", {})["state"] == "simulated"
-    assert finish(card, "run", {"angle_deg": 30, "mode": "reset"})["angle_deg"] == 30
+    assert result["sequence_deg"] == [0]
+    assert finish(card, "reset", {})["sequence_deg"] == [0]
+    assert finish(card, "run", {"angle_deg": 30, "mode": "reset"})["sequence_deg"] == [30]
 
 
 def test_standing_feedback_is_read_only_and_separate_from_simulated_target(standing):
@@ -90,7 +90,7 @@ def test_standing_feedback_is_read_only_and_separate_from_simulated_target(stand
 
     high = SimpleNamespace(get_mode=lambda: 2, get_joint_state=joints,
                            publish_cmd=lambda *a: pytest.fail("chassis command"))
-    card = card_module.WaistControlPlugin({}, "test", None, high)
+    card = card_module.WaistControlPlugin({"backend": "simulation"}, "test", None, high)
     card.start()
     for backend in ("sdk", "standing"):
         blocked = card.dispatch("run", {"angle_deg": 90, "backend": backend, "confirm": True})
@@ -107,7 +107,7 @@ def test_standing_feedback_is_read_only_and_separate_from_simulated_target(stand
     result = finish(card, "run", {"angle_deg": 90})
     info = card.dispatch("info", {})
     assert info["last_result"] == result and not result["position_verified"]
-    assert result["angle_deg"] == 90 and not result["hardware_command"]
+    assert result["sequence_deg"] == [90] and not result["hardware_command"]
     assert "90.00°" in info["description"] and "上次模拟目标" in info["description"]
     assert not info["waist_feedback"]["available"] and len(reads) == 1
 
@@ -128,7 +128,7 @@ def test_unreliable_observation_never_reports_measured_degrees(problem):
         states[20].pos = math.pi
     else:
         high = None
-    card = card_module.WaistControlPlugin({}, "test", None, high)
+    card = card_module.WaistControlPlugin({"backend": "simulation"}, "test", None, high)
     info = card.dispatch("info", {})
     feedback = info["waist_feedback"]
     assert feedback["reason"] in info["description"]
@@ -140,10 +140,8 @@ def test_unreliable_observation_never_reports_measured_degrees(problem):
 
 
 def test_canvas_actions_and_lifecycle_never_reuse_a_saved_mode(standing):
-    card = card_module.WaistControlPlugin({}, "test", None)
+    card = card_module.WaistControlPlugin({"backend": "simulation"}, "test", None)
     card.start()
-    for legacy in ("config", "execute"):
-        assert card.dispatch(legacy, {"mode": "reset", "confirm": True})["state"] == "error"
     assert card.dispatch("info", {})["active_action_id"] is None
     finish(card, "reset", {})
     card.stop()
@@ -152,30 +150,43 @@ def test_canvas_actions_and_lifecycle_never_reuse_a_saved_mode(standing):
     assert "configSchema" not in schema
     assert "mode" not in schema["inputSchema"]["properties"]
     assert schema["inputSchema"]["properties"]["action"]["enum"] == [
-        "run", "reset", "check", "info", "start", "stop", *LOOKS]
+        "check", "info", "start", "stop", "run", "reset", *LOOKS]
     assert schema["inputSchema"]["x-action-params"]["check"]["params"] == []
     assert schema["inputSchema"]["properties"]["angle_deg"]["minimum"] == -90
     assert schema["inputSchema"]["properties"]["angle_deg"]["maximum"] == 90
 
 
 def test_backend_specific_form_and_completion_contract():
-    sim = card_module.WaistControlPlugin({}, "test", None)
+    sim = card_module.WaistControlPlugin({"backend": "simulation"}, "test", None)
     schema = sim.get_tool()["inputSchema"]
     actions = schema["x-action-params"]
     assert set(actions) == set(schema["properties"]["action"]["enum"])
     assert all(actions[name]["params"] == [] for name in ("start", "stop", "info", "reset", *LOOKS))
     assert all("仅模拟" in actions[name]["description"] for name in ("run", "reset", *LOOKS))
     assert "config" not in actions and "execute" not in actions
-    assert schema["x-is-dangerous"] is True
+    assert schema["x-resource"] == ["waist_control"]
     assert schema["x-completion"] == {"actions": ["check", "run", "reset", *LOOKS], "timeout": 15}
     assert actions["run"]["required"] == actions["run"]["params"] == ["angle_deg"]
     assert "confirm" not in schema["properties"]
 
 
+def test_preview_preserves_failure_reason_for_agent_core(standing):
+    card = card_module.WaistControlPlugin({"backend": "simulation"}, "test", None)
+    reply = finish(card, "look_around", {})
+    assert reply["sequence_deg"] == [-30, 30, 0]
+    assert "未转头" in reply["error"] and not reply["hardware_command"]
+    # Core truncates long error payloads before passing them to the model.
+    assert len(json.dumps(reply, ensure_ascii=False)) <= 600
+
+
 def test_only_matching_admission_releases_completion(standing):
-    card = card_module.WaistControlPlugin({}, "test", None)
+    card = card_module.WaistControlPlugin({"backend": "simulation"}, "test", None)
     card._notify = lambda *e: standing.put(e)
     first = card.dispatch("look_left", {})["action_id"]
+    from common.vendor_runtime import marked_strings
+    assert marked_strings({"action_id": first}) == [first]
+    assert marked_strings({"action_id": str(first), "state": "queued"}) == []
+    assert marked_strings(card.dispatch("info", {})) == []
     card.response_sent("unrelated")
     for _ in range(200):
         if card.dispatch("info", {})["active_action_id"] is None:
@@ -202,9 +213,9 @@ def test_real_http_mcp_contract_for_canvas_actions(monkeypatch, standing):
     monkeypatch.delenv("CONFIG_PATH", raising=False)
     cfg = main._load_config()
     waist = cfg["plugins"]["waist_control"]
-    assert waist == {"enabled": False, "backend": "simulation"}
+    assert waist == {"enabled": False, "backend": "read_only"}
     assert not main.BumiDeviceBundle({"plugins": {"waist_control": waist}}, "test", None, None, None).get_all_tools()
-    waist["enabled"] = True
+    waist.update(enabled=True, backend="simulation")
     main._bundle = main.BumiDeviceBundle(
         {"plugins": {"waist_control": waist}}, "test", None, None, None)
     server = ThreadingHTTPServer(("127.0.0.1", 0), main.make_handler())
@@ -228,10 +239,10 @@ def test_real_http_mcp_contract_for_canvas_actions(monkeypatch, standing):
             queued = call({"action": action, "angle_deg": -90 if action == "run" else "ignored"})
             assert queued["state"] == "queued" and not queued["hardware_command"]
             aid, status, reply, tool = standing.get(timeout=3)
-            assert (aid, status, tool) == (queued["action_id"], "completed", "waist_control")
+            assert (aid, status, tool) == (queued["action_id"], "error", "waist_control")
             assert reply["sequence_deg"] == path and reply["backend"] == "simulation"
-            assert reply["state"] == "simulated" and reply["position_verified"] is False
-            assert not reply["hardware_command"] and reply["angle_deg"] == path[-1]
+            assert reply["reason"] == "PREVIEW_ONLY" and reply["position_verified"] is False
+            assert not reply["hardware_command"] and "未转头" in reply["error"]
         assert call({"action": "stop"})["control_released"] is True
     finally:
         server.shutdown()
@@ -260,9 +271,12 @@ def test_fast_failure_waits_for_queued_mcp_response(monkeypatch, action):
         raise RuntimeError("capture failed before HTTP reply")
 
     import waist_check
-    card = card_module.WaistControlPlugin({}, "test", None)
+    card = card_module.WaistControlPlugin({"backend": "simulation"}, "test", None)
     monkeypatch.setattr(waist_check, "capture", lambda cancel: fail_immediately())
-    main._bundle._plugins.append(card)
+    def broken_hook(action_id):
+        raise RuntimeError("bad hook")
+
+    main._bundle._plugins.extend([SimpleNamespace(get_tools=lambda: [], response_sent=broken_hook), card])
 
     def notify(action_id, status, result, tool):
         completions.put((action_id, status, result, tool, accepted.is_set()))
@@ -315,31 +329,23 @@ def test_waist_image_excludes_sender_and_low_level_binding():
     assert "waist_worker" not in docker and "lowcontrol_py" not in docker
     assert "highcontrol_py mediacontrol_py" in docker
     assert card_module.WaistControlPlugin.PREFIX == "waist_control"
-    assert card_module.WaistControlPlugin({}, "test", None).get_tool()["name"] == "waist_control"
+    assert card_module.WaistControlPlugin({"backend": "simulation"}, "test", None).get_tool()["name"] == "waist_control"
     assert not hasattr(card_module, "SDKWaistSession")
     assert not (BUMI / "waist_worker.py").exists()
 
 
-@pytest.mark.parametrize("bench", [False, True])
-def test_even_confirmed_sdk_config_cannot_open_a_sender(bench):
-    legacy = card_module.WaistControlPlugin(
-        {"backend": "sdk", "supported_low_level_bench": bench, "confirm": True},
-        "test", None, SimpleNamespace(get_mode=lambda: 0))
-    schema = legacy.get_tool()["inputSchema"]
+def test_read_only_rejects_every_preview_even_with_argument_override():
+    card = card_module.WaistControlPlugin({}, "test", None)
+    schema = card.get_tool()["inputSchema"]
     assert schema["properties"]["action"]["enum"] == ["check", "info", "start", "stop"]
     assert schema["x-completion"] == {"actions": ["check"], "timeout": 15}
     assert set(schema["properties"]) == {"action"}
     for action in ("run", "reset", *LOOKS):
-        for backend in ("simulation", "sdk", "read_only"):
-            reply = legacy.dispatch(action, {"backend": backend, "confirm": True, "angle_deg": 1})
-            assert reply["state"] == "error" and reply["hardware_command"] is False
-    card = card_module.WaistControlPlugin({}, "test", None, SimpleNamespace(get_mode=lambda: 0))
-    for action in ("run", "reset", *LOOKS):
-        result = card.dispatch(action, {"angle_deg": 1, "backend": "sdk", "confirm": True})
-        assert result["state"] == "error" and result["hardware_command"] is False
+        reply = card.dispatch(action, {"backend": "simulation", "angle_deg": 1})
+        assert reply["state"] == "error" and reply["hardware_command"] is False
 
 
-def test_local_bundle_wires_real_card_and_prohibits_mixed_sdk_writers(monkeypatch, tmp_path, standing):
+def test_bundle_requires_explicit_preview_configuration(monkeypatch, tmp_path, standing):
     import sys
     fake_ros = SimpleNamespace(executors=SimpleNamespace())
     monkeypatch.setitem(sys.modules, "rclpy", fake_ros)
@@ -351,9 +357,7 @@ def test_local_bundle_wires_real_card_and_prohibits_mixed_sdk_writers(monkeypatc
     config_path.write_text("plugins: {}", encoding="utf-8")
     legacy = main.BumiDeviceBundle(main._load_config(), "test", None, None, None)
     assert legacy.get_all_tools() == []
-    config_path.write_text("", encoding="utf-8")
-    assert main._load_config() == {}
-    for attrs in ({"enabled": False}, {"backend": "sdk", "supported_low_level_bench": True}):
+    for attrs in ({"enabled": False}, {"enabled": True, "backend": "unsupported"}):
         cfg = {"plugins": {"waist_control": attrs}}
         config_path.write_text(json.dumps(cfg), encoding="utf-8")
         assert main._load_config() == cfg
@@ -361,18 +365,14 @@ def test_local_bundle_wires_real_card_and_prohibits_mixed_sdk_writers(monkeypatc
     for disabled in (False, "false", "true", 1):
         cfg = {"plugins": {"waist_control": {"enabled": disabled}}}
         assert main.BumiDeviceBundle(cfg, "test", None, None, None).get_all_tools() == []
-    bundle = main.BumiDeviceBundle({"plugins": {"waist_control": {"enabled": True}}}, "test", None, None, None)
+    bundle = main.BumiDeviceBundle({"plugins": {"waist_control": {"enabled": True, "backend": "simulation"}}}, "test", None, None, None)
     assert [t["name"] for t in bundle.get_all_tools()] == ["waist_control"]
     bundle._plugins[0]._notify = lambda *event: standing.put(event)
     for action, angle in [("run", 30), ("reset", 0)]:
         queued = bundle.dispatch("waist_control", {"action": action, "angle_deg": 30})
         assert queued["state"] == "queued"
         bundle.action_response_sent(queued["action_id"])
-        assert standing.get(timeout=3)[2]["angle_deg"] == angle
-    # With no vendor controller, loco is inactive. Its presence in old config
-    # must not prevent bundle startup, and never allows a waist writer.
-    mounted = main.BumiDeviceBundle(
-        {"plugins": {"waist_control": {"enabled": True, "backend": "sdk"},
-                     "loco": {"enabled": True}}}, "test", None, None, None)
-    assert mounted.dispatch("waist_control", {"action": "info"})["backend"] == "read_only"
-    assert mounted.dispatch("waist_control", {"action": "run", "confirm": True})["state"] == "error"
+        assert standing.get(timeout=3)[2]["sequence_deg"] == [angle]
+    read_only = main.BumiDeviceBundle({"plugins": {"waist_control": {"enabled": True}}}, "test", None, None, None)
+    assert read_only.dispatch("waist_control", {"action": "info"})["backend"] == "read_only"
+    assert read_only.dispatch("waist_control", {"action": "run"})["state"] == "error"

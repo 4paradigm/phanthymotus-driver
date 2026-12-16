@@ -90,7 +90,7 @@ def preview(card, action="look_around", **kwargs):
     assert queued["state"] == "queued" and not queued["hardware_command"]
     aid, status, result, tool = events.get(timeout=3)
     assert queued["action_id"] == aid == result["action_id"]
-    assert status == ("completed" if result["state"] == "simulated" else "error")
+    assert status == result["state"] == "error"
     assert tool == "waist_control" and events.empty()
     assert not result["hardware_command"] and not result["position_verified"]
     assert not result["standing_waist_supported"]
@@ -100,9 +100,9 @@ def preview(card, action="look_around", **kwargs):
 def test_read_only_isolated_from_angle_backend_and_previous_motion(modules, monkeypatch):
     check, card = modules
     fake_reader(monkeypatch, check, encode(standing_frames()))
-    c = card.WaistControlPlugin({}, "test", None)
+    c = card.WaistControlPlugin({"backend": "simulation"}, "test", None)
     expected = preview(c, "run", angle_deg=-50)
-    assert expected["state"] == "simulated"
+    assert expected["reason"] == "PREVIEW_ONLY"
     fake_reader(monkeypatch, check, encode([frame(i) for i in range(3)]))
     result = await_check(c, {"backend":"sdk", "confirm":True, "angle_deg":999,
                                   "path":"/etc/passwd", "action_id":"untrusted"})
@@ -155,7 +155,7 @@ def test_untrusted_samples_do_not_confirm_position(modules,problem):
 def test_bad_telemetry_discarded(modules,monkeypatch,change):
     check,card=modules
     fake_reader(monkeypatch,check,encode([frame(0),{**frame(1),**change},frame(2)]))
-    c=card.WaistControlPlugin({}, "test",None)
+    c=card.WaistControlPlugin({"backend": "simulation"}, "test",None)
     result=await_check(c)
     assert result["state"]=="unavailable" and "local_trace" not in result
     assert result["hardware_command"] is False and not result["position_verified"]
@@ -166,7 +166,7 @@ def test_bad_telemetry_discarded(modules,monkeypatch,change):
 def test_native_failure_ignores_even_valid_output(modules,monkeypatch,code,reason):
     check,card=modules
     fake_reader(monkeypatch, check, encode([frame(i) for i in range(3)]),code)
-    c=card.WaistControlPlugin({}, "test", None)
+    c=card.WaistControlPlugin({"backend": "simulation"}, "test", None)
     r=await_check(c)
     monkeypatch.setattr(c, "_waist_feedback", lambda: pytest.fail("cache fallback after rejected source"))
     assert not c.dispatch("info", {})["waist_feedback"]["available"]
@@ -177,7 +177,7 @@ def test_native_failure_ignores_even_valid_output(modules,monkeypatch,code,reaso
 
 def test_unavailable_and_concurrent_cancel(modules,monkeypatch):
     check,card=modules
-    c=card.WaistControlPlugin({}, "test",None)
+    c=card.WaistControlPlugin({"backend": "simulation"}, "test",None)
     assert await_check(c)["reason"]=="READER_UNAVAILABLE"
     started=threading.Event()
     def blocking(cancel):
@@ -204,7 +204,7 @@ def test_unavailable_and_concurrent_cancel(modules,monkeypatch):
     assert c.dispatch("info",{})["last_check"] is None
 
 
-@pytest.mark.parametrize("config", [{}, {"backend": "sdk", "supported_low_level_bench": True}])
+@pytest.mark.parametrize("config", [{}, {"backend": "simulation"}])
 def test_check_repeated_warning_handles_lost_callback(modules, monkeypatch, config):
     check, card = modules
     c = card.WaistControlPlugin(config, "test", None)
@@ -229,7 +229,7 @@ def test_check_repeated_warning_handles_lost_callback(modules, monkeypatch, conf
 
 def test_check_thread_failure_releases_admission(modules, monkeypatch):
     _, card = modules
-    c = card.WaistControlPlugin({}, "test", None)
+    c = card.WaistControlPlugin({"backend": "simulation"}, "test", None)
     with monkeypatch.context() as patch:
         def fail(self):
             raise RuntimeError("worker unavailable")
@@ -242,7 +242,7 @@ def test_check_thread_failure_releases_admission(modules, monkeypatch):
 
 def test_stop_clears_summary_while_callback_is_blocked(modules, monkeypatch):
     check, card = modules
-    c = card.WaistControlPlugin({}, "test", None)
+    c = card.WaistControlPlugin({"backend": "simulation"}, "test", None)
     fake_reader(monkeypatch, check, encode([frame(i) for i in range(3)]))
     entered, release, done = threading.Event(), threading.Event(), threading.Event()
 
@@ -332,7 +332,7 @@ def test_bad_window_blocks_whole_sequence(modules, monkeypatch, problem):
         for row in rows:
             row["t_ns"] += (-1 if problem == "stale" else 1)*1_000_000_000
     fake_reader(monkeypatch, check, encode(rows))
-    c = card.WaistControlPlugin({}, "test", None)
+    c = card.WaistControlPlugin({"backend": "simulation"}, "test", None)
     result = preview(c, standing=True, confirm=True, standing_screen={"passed": True})
     assert result["state"] == "error" and "sequence_deg" not in result
     assert result["reason"] == ("STALE_STATUS" if problem in ("stale", "future") else "STANDING_REQUIRED")
@@ -344,7 +344,7 @@ def test_bad_window_blocks_whole_sequence(modules, monkeypatch, problem):
 def test_each_action_rechecks_and_cannot_use_previous_success(modules, monkeypatch, action):
     check, card = modules
     fake_reader(monkeypatch, check, encode(standing_frames()))
-    c = card.WaistControlPlugin({}, "test", None)
+    c = card.WaistControlPlugin({"backend": "simulation"}, "test", None)
     assert await_check(c)["standing_screen"]["passed"]
     fake_reader(monkeypatch, check, code=2)
     result = preview(c, action, angle_deg=1, mode=2, standing=True, force=True)
@@ -368,7 +368,7 @@ def test_recheck_chassis_before_every_step(modules, monkeypatch, busy):
             raise RuntimeError
         return busy
 
-    c = card.WaistControlPlugin({}, "test", None, chassis_busy=chassis_busy)
+    c = card.WaistControlPlugin({"backend": "simulation"}, "test", None, chassis_busy=chassis_busy)
     result = preview(c, angle_deg=90)
     if busy is False:
         assert result["sequence_deg"] == [-30, 30, 0] and checks == 4
@@ -390,7 +390,7 @@ def test_stop_while_screening_never_restarts_or_callbacks_twice(modules, monkeyp
         return check.summarize(encode(standing_frames()))
 
     monkeypatch.setattr(check, "capture", wait_for_stop)
-    c = card.WaistControlPlugin({}, "test", None)
+    c = card.WaistControlPlugin({"backend": "simulation"}, "test", None)
     c._notify = lambda *event: events.put(event)
     queued = c.dispatch("look_around", {})
     c.response_sent(queued["action_id"])
@@ -413,7 +413,7 @@ def test_controller_mode_can_veto_but_never_grant_preview(modules, monkeypatch, 
             return next(modes)
 
     fake_reader(monkeypatch, check, encode(standing_frames()))
-    c = card.WaistControlPlugin({}, "test", None, High())
+    c = card.WaistControlPlugin({"backend": "simulation"}, "test", None, High())
     result = preview(c, "look_left")
     assert result["state"] == "error" and result["reason"] == "MOTION_CONFLICT"
     assert c.dispatch("info", {})["last_check"]["standing_screen"]["passed"]

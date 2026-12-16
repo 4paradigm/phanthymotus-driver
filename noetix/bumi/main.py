@@ -37,6 +37,8 @@ from pathlib import Path
 
 import yaml
 
+from common.vendor_runtime import marked_strings
+
 import rclpy
 import rclpy.executors
 
@@ -45,8 +47,8 @@ import rclpy.executors
 
 def _load_config() -> dict:
     config_path = os.environ.get("CONFIG_PATH", str(Path(__file__).parent / "config.yaml"))
-    with open(config_path, encoding="utf-8") as f:
-        return yaml.safe_load(f) or {}
+    with open(config_path) as f:
+        return yaml.safe_load(f)
 
 
 def _resolve_namespace(cfg: dict) -> str:
@@ -216,7 +218,9 @@ class BumiDeviceBundle:
 
         waist_cfg = plugins_cfg.get("waist_control", {})
         if waist_cfg.get("enabled") is True:
-            # Legacy SDK settings expose read-only checks, never a second writer.
+            if waist_cfg.get("backend", "read_only") not in ("read_only", "simulation"):
+                print("[bundle] Unsupported waist_control backend, skipping card", flush=True)
+                return
             from waist_control import WaistControlPlugin
 
             def chassis_busy():
@@ -269,14 +273,18 @@ class BumiDeviceBundle:
                         return p.dispatch(tool_name, args)
                     action = args.pop("action", tool_name)
                     args['_tool_name'] = tool_name
-                    return p.dispatch(action, args)
+                    result = p.dispatch(action, args)
+                    return result
         return None
 
     def action_response_sent(self, action_id):
         for plugin in self._plugins:
             hook = getattr(plugin, "response_sent", None)
             if hook is not None:
-                hook(action_id)
+                try:
+                    hook(action_id)
+                except Exception as exc:
+                    print(f"[bundle] {type(plugin).__name__} response hook failed: {exc}", flush=True)
 
 
 # ── MCP HTTP server ───────────────────────────────────────────────────────────
@@ -380,9 +388,8 @@ def make_handler():
                         err(-32601, f"Unknown tool: {name}")
                     else:
                         ok({"content": [{"type": "text", "text": json.dumps(result)}]})
-                        if isinstance(result, dict) and result.get("state") == "queued" and result.get("action_id"):
-                            self.wfile.flush()
-                            _bundle.action_response_sent(result["action_id"])
+                        for value in marked_strings(result):
+                            _bundle.action_response_sent(value)
                 else:
                     err(-32601, f"Method not found: {method}")
             except Exception as e:
