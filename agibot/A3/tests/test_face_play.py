@@ -467,6 +467,46 @@ class ErrorSpeechTests(unittest.TestCase):
         self.assertEqual(self.timers, [])
 
 
+class ErrorSpeechHearingTests(unittest.TestCase):
+    """A3 真机（12-16）：报错的话说到一半，VAD 听到机器人自己的声音触发 on_hearing，
+    1.6 s 就把报错脸换成了聆听脸；而 perception tts 说完只发不带参数的 on_idle，
+    报错脸上的「说完」又收不到，到期后会换成说话脸一直不收。"""
+
+    def setUp(self):
+        self.screen, self.clock, self.timers = MemoryScreen(idle_hold=True), Clock(), []
+        self.arbiter = FaceArbiter(self.screen, EFFECTS, clock=self.clock,
+                                   schedule=lambda d, cb: self.timers.append((d, cb)))
+
+    def test_hearing_does_not_replace_the_error_face(self):
+        self.arbiter.on_hook("on_speaking", error=True)
+        self.clock.now += 1.6
+        self.assertEqual(self.arbiter.on_hook("on_hearing")["state"], "skipped")
+        self.assertEqual(self.arbiter.showing, "on_error")
+
+    def test_hearing_is_ignored_while_the_robot_speaks(self):
+        self.arbiter.on_hook("on_speaking", error=True)
+        self.clock.now += FaceArbiter.ERROR_HOLD_SEC
+        self.timers[0][1]()                              # 报错到期，还在说 → 说话脸
+        self.clock.now += 1.0
+        self.assertEqual(self.arbiter.on_hook("on_hearing")["state"], "skipped")
+
+    def test_speech_end_during_the_error_face_hands_back_at_expiry(self):
+        self.arbiter.on_hook("on_speaking", error=True)
+        self.assertTrue(self.arbiter.speaking)
+        self.arbiter.release_after_speech(self.arbiter.speech_seq)   # 说完了，报错脸还在
+        self.assertFalse(self.arbiter.speaking)
+        self.assertEqual(self.arbiter.showing, "on_error")
+        self.clock.now += FaceArbiter.ERROR_HOLD_SEC
+        self.assertEqual(self.timers[0][1]()["state"], "stopped")   # 到期交回，不换说话脸
+        self.assertIsNone(self.arbiter.showing)
+
+    def test_hearing_works_again_after_speech(self):
+        self.arbiter.on_hook("on_speaking")
+        self.arbiter.release_after_speech(self.arbiter.speech_seq)
+        self.clock.now += 1.0
+        self.assertEqual(self.arbiter.on_hook("on_hearing")["state"], "playing")
+
+
 class TimedReleaseTests(unittest.TestCase):
     """有限遍数的表情按表情库时长收尾，不留给固件回原厂。"""
 

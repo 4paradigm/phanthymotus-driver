@@ -226,7 +226,8 @@ class FaceArbiter:
     """
 
     HOOKS = ("on_kws_wakeup", "on_hearing", "on_thinking", "on_speaking", "on_error", "on_idle")
-    BUSY = ("on_thinking", "on_speaking")
+    # 这些表情在屏上时 on_hearing 不生效；机器人自己在说话时也不生效（VAD 会听到自己）。
+    BUSY = ("on_thinking", "on_speaking", "on_error")
     THROTTLE_SEC = 0.5
     MANUAL_HOLD_SEC = 10.0
     ERROR_HOLD_SEC = 3.0
@@ -294,7 +295,9 @@ class FaceArbiter:
         with self._lock:
             if hook == "on_speaking":
                 self.speech_seq += 1
-                self._speaking = True
+                # 没配说话 / 报错表情时不记「在说话」：默认配置下 on_idle 照旧直接跳过。
+                self._speaking = bool(self._effects.get("on_speaking")
+                                      or (error and self._effects.get("on_error")))
                 if error and "on_error" in self._effects:
                     hook = "on_error"
             if hook == "on_idle":
@@ -303,7 +306,7 @@ class FaceArbiter:
             now = self._clock()
             last = self._last.get(hook)
             if (effect is None
-                    or (hook == "on_hearing" and self.showing in self.BUSY)
+                    or (hook == "on_hearing" and (self.showing in self.BUSY or self._speaking))
                     or (hook == "on_speaking" and self.showing == hook)
                     or (hook != "on_error" and now < self._manual_until)
                     or (last is not None and now - last < self.THROTTLE_SEC)
@@ -326,6 +329,11 @@ class FaceArbiter:
             elif hook != "on_speaking":   # 说话表情由「说完」收尾，不按时长
                 self._expire_after(e_path, repeat, result.get("lead_s") or 0.0)
             return {"state": "playing", "hook": hook, **result}
+
+    @property
+    def speaking(self) -> bool:
+        """on_speaking 之后、这句话说完之前（不论屏上是说话脸还是报错脸）。"""
+        return self._speaking
 
     def release_after_speech(self, seq: int) -> dict:
         """TTS 说完：屏幕还是这次说话的表情就交回。``seq`` 之后又开口了就作废。"""

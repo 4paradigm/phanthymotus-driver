@@ -5472,9 +5472,10 @@ class FacePlayPlugin:
         if action == "effect":
             hook = args.get("hook_id")
             # 说完话：本驱动 tts 卡带 after_speech；perception 的 TTS（agent 常用的
-            # perception tts 卡）播完只发不带参数的 on_idle（plugins/tts.py）。说话表情
-            # 在屏上时收到的 on_idle 一律按「说完」处理：宽限期内没有新的一句开口才收回。
-            if hook == "on_idle" and (args.get("after_speech") or self.arbiter.showing == "on_speaking"):
+            # perception tts 卡）播完只发不带参数的 on_idle（plugins/tts.py）。说话期间
+            # （屏上是说话脸或报错脸）收到的 on_idle 一律按「说完」处理：宽限期内没有新的
+            # 一句开口才收回；报错脸照样撑满自己的保持窗口。
+            if hook == "on_idle" and (args.get("after_speech") or self.arbiter.speaking):
                 timer = threading.Timer(self.SPEECH_END_GRACE_SEC, self._after_speech,
                                         (self.arbiter.speech_seq,))
                 timer.daemon = True
