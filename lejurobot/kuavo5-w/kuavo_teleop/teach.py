@@ -363,22 +363,34 @@ class Player:
                                'published': self._published},
                     'tracking_error_rad': round(self._tracking, 3)}
 
-    def play(self, name, *, speed=1., recording_data=None):
+    def play(self, name, *, speed=1., recording_data=None, prepare=None):
         with self._lock:
             speed = validate_speed_scale(speed)
             if self._state == 'playing':
                 raise RuntimeError('playback_already_running')
+            # Do not clear a stop received during validation or BaseArm preparation.
+            self._stop.clear()
+            self._response_sent.clear()
             path = recording_path(self.directory, name)
-            _, frames = parse_recording(read_recording_bytes(path) if recording_data is None else recording_data)
+            header, frames = parse_recording(read_recording_bytes(path) if recording_data is None else recording_data)
+            binding = header.get('binding')
+            if binding is not None and (not isinstance(binding, dict) or
+                    binding.get('model_sha256') != self.bundle.sensors.teleop_snapshot()['model_sha256']):
+                raise ValueError('recording_model_changed')
             frames, rounding_adjustments = checked_playback_frames(self.bundle.sensors, frames)
             check_playback_duration(frames, speed)
             if self.bundle.state.motion_send_uncertain or self.bundle.state.motion_blocked:
                 raise RuntimeError('robot_control_reconciliation_required')
+            if self._stop.is_set():
+                raise RuntimeError('playback_cancelled_before_start')
+            # BaseArm preparation can publish a hold. Validate the entire clip first.
+            if prepare is not None:
+                prepare()
+            if self._stop.is_set():
+                raise RuntimeError('playback_cancelled_before_start')
             self.bundle.state.require_motion(MODES)
             with self.bundle.tracker.lock:
                 self._acquire(frames[0])
-            self._response_sent.clear()
-            self._stop.clear()
             self._published, self._error, self._file = 0, None, name
             self._speed = speed
             self._state = 'playing'

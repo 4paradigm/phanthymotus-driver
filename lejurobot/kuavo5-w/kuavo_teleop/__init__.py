@@ -76,7 +76,7 @@ class KuavoTeleopPlugin:
             "默认仅预览；显式启用 live 后，松开握把并长按 X+A 一秒建立实测基准，松开按钮后双握接通，松任一握把暂停。"
             "支持轨迹录制与回放：play 传文件名，可选 speed_scale 设置 0.5～2 倍速（默认 1）；调用后限速移动到起点并回放，请先确认运动空间无人、无障碍。"
             "遥操故障后锁定下发，故障恢复后须先松开双手握把，再重新双握继续。"
-            "本卡启动项目时自动恢复控制；松握只停止下发指令，不代表机器人已物理停止。")
+            "松握只停止遥操下发指令，不代表机器人已物理停止。")
         return {"name": self.PREFIX, "type": "actuator", "multiInstance": False,
                 "description": description,
                 "configSchema": {"type": "object", "additionalProperties": False,
@@ -234,11 +234,9 @@ class KuavoTeleopPlugin:
             if not name:
                 raise ValueError("no_recordings: record_start then record_stop first")
         name = recording_path(self._recording_dir(), name, allow_stem=True).name
-        if self._executor is not None:
-            self._executor.prepare()
         if self._player is None:
             self._player = Player(self._bundle, self._recording_dir(), await_response=True)
-        return self._player.play(name, speed=speed)
+        return self._player.play(name, speed=speed, prepare=self._executor.prepare)
 
     def response_sent(self, action_id):
         if self._player is not None:
@@ -282,7 +280,7 @@ class KuavoTeleopPlugin:
                 result = self._recorder().start(meta)
                 result.update(streaming=self._executor.status()['streaming'],
                               published=self._executor.status()['published'],
-                              note='双握 PICO 手柄才会开始双臂遥操；record_start 只开始录制')
+                              note='record_start 只开始录制。建立实测基准后双握 PICO 手柄开始双臂遥操。')
                 return result
             if action == "record_stop":
                 return self._recorder().stop()
@@ -313,6 +311,8 @@ class KuavoTeleopPlugin:
                 self.session.reset_mapping()
                 return result
             if action == "calibrate":
+                if self.session.require_chord:
+                    raise ValueError("use_pico_x_a_to_calibrate")
                 if "joint" in args or "delta_rad" in args:
                     raise ValueError("calibrate_is_read_only_baseline_capture")
                 if self._live_error:

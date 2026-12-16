@@ -7,7 +7,7 @@ WORKDIR /src
 COPY common/ /src/common/
 COPY lejurobot/kuavo5-w/kuavo_teleop/ /src/lejurobot/kuavo5-w/kuavo_teleop/
 COPY lejurobot/kuavo5-w/resource/kuavo5w_model.urdf /src/lejurobot/kuavo5-w/resource/kuavo5w_model.urdf
-COPY lejurobot/kuavo5-w/device.py /src/lejurobot/kuavo5-w/device.py
+COPY lejurobot/kuavo5-w/device.py lejurobot/kuavo5-w/main.py /src/lejurobot/kuavo5-w/
 COPY pico/4ultra/ext_vr/feedback.py /src/pico/4ultra/ext_vr/feedback.py
 COPY tests/test_kuavo_teleop.py /src/tests/test_kuavo_teleop.py
 COPY tools/validate_kuavo_teleop_ros.py /src/tools/validate_kuavo_teleop_ros.py

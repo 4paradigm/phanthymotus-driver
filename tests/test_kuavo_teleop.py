@@ -819,6 +819,67 @@ class RecordingTest(unittest.TestCase):
 
 
 class TeachingCardTest(unittest.TestCase):
+    def test_stop_during_preparation_cancels_before_playback(self):
+        import tempfile
+        from kuavo_teleop.teach import Player
+        with tempfile.TemporaryDirectory() as folder:
+            plugin, bundle = self.make(folder)
+            player = Player(bundle, folder)
+            with self.assertRaisesRegex(RuntimeError, 'playback_cancelled_before_start'):
+                player.play(self.record(plugin), prepare=player.stop)
+            self.assertFalse(bundle.tracker.active)
+            self.assertFalse(bundle.ros1.published)
+            self.assertFalse(player.status()['playing'])
+
+    def test_teaching_hint_and_calibration_follow_live_configuration(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as folder:
+            plugin, bundle = self.make(folder)
+            control = plugin.adapter.control
+            self.assertIn("X+A", plugin.adapter.info()["teleop_hint"])
+            with patch.object(control.session, "calibrate") as calibrate:
+                self.assertEqual(control.dispatch("calibrate", {})["error"], "use_pico_x_a_to_calibrate")
+                calibrate.assert_not_called()
+            control.session.require_chord = False
+            self.assertNotIn("X+A", plugin.adapter.info()["teleop_hint"])
+            bundle.plugins = [plugin]
+            self.assertFalse(plugin.adapter.info()["can_prepare"])
+
+    def test_trial_preview_cannot_run_a_saved_asset_for_the_same_clip(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as folder:
+            plugin, bundle = self.make(folder)
+            name = self.record(plugin)
+            draft = self.trial(plugin, name)
+            saved = plugin.dispatch("save", {"draft_id": draft["id"], "name": "示教",
+                "conditions": "路径畅通", "effect_confirmed": True})
+            next_draft = plugin.dispatch("new", {"filename": name})
+            preview = plugin.dispatch("trial", {"draft_id": next_draft["id"]})
+            count = len(bundle.ros1.published)
+            result = plugin.dispatch("run", {"asset_id": saved["asset_id"], "execute": True,
+                "preview_id": preview["preview_id"], "workspace_clear": True, "take_control": True})
+            self.assertIn("teaching_preview_mismatch_or_expired", result["error"])
+            self.assertEqual(len(bundle.ros1.published), count)
+
+    def test_replay_rejects_bad_clip_before_preparing_basearm(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as folder:
+            plugin, bundle = self.make(folder)
+            control = plugin.adapter.control
+            with patch.object(control._executor, "prepare") as prepare:
+                for binding, end, reason in (({"model_sha256": "different"}, 0., "recording_model_changed"),
+                                              ({"model_sha256": "test-sha"}, 9., "recording_arm_outside_runtime_limits")):
+                    plugin.recorder.start({"binding": binding})
+                    plugin.recorder.append([0.] * 14, [0., 0.])
+                    plugin.recorder.append([end] * 14, [0., 0.])
+                    name = plugin.recorder.stop()["file"]
+                    self.assertIn(reason, control.dispatch("play", {"filename": name})["error"])
+                    with self.assertRaisesRegex(ValueError, reason):
+                        plugin.adapter.play(name, {})
+                prepare.assert_not_called()
+                self.assertFalse(bundle.tracker.active)
+                self.assertFalse(bundle.ros1.published)
+
     def test_both_cards_report_active_playback_and_reject_preparation(self):
         import tempfile
         with tempfile.TemporaryDirectory() as folder:
@@ -1702,10 +1763,6 @@ runpy.run_module('kuavo_teleop.preview', run_name='__main__')
                 self.assertNotIn("ModuleNotFoundError", result.stderr)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class FakeTracker:
     def __init__(self):
         self.lock = threading.RLock()
@@ -1864,9 +1921,9 @@ class LiveExecutorTest(unittest.TestCase):
             plugin._player.play.assert_not_called()
             for scale in (.5, 1., 2.):
                 plugin.dispatch('play', {'filename': name, 'speed_scale': scale})
-                plugin._player.play.assert_called_with(name, speed=scale)
+                plugin._player.play.assert_called_with(name, speed=scale, prepare=executor.prepare)
             plugin.dispatch('play', {'filename': name})
-            plugin._player.play.assert_called_with(name, speed=1.)
+            plugin._player.play.assert_called_with(name, speed=1., prepare=executor.prepare)
 
     def make(self, q=None, **live):
         from kuavo_teleop.live import LiveExecutor
@@ -2236,3 +2293,7 @@ class LiveExecutorTest(unittest.TestCase):
         from kuavo_teleop.live import LiveExecutor
         with self.assertRaisesRegex(ValueError, "raw_runtime_urdf_mapping_required"):
             LiveExecutor(FakeBundle([0.] * 20), {"joint_signs": [-1.] * 14})
+
+
+if __name__ == "__main__":
+    unittest.main()

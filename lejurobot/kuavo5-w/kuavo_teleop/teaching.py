@@ -25,7 +25,7 @@ class KuavoTeachingAdapter:
         "joint_groups": [{"label": "左臂", "count": 7}, {"label": "右臂", "count": 7}],
         "grippers": False, "recording_label": "双臂 · 14 关节",
         "prepare_hint": "检查本体反馈、运行时模型、控制状态和 PICO 通道。",
-        "next_hint": "在画布启动遥操，双握建立实测基准；松握后开始录制，再双握示范。",
+        "next_hint": "启动画布遥操，按设备提示建立实测基准。松握后开始录制，再双握示范。",
         "trial_hint": "恢复物体布置。先低速移动到录制起点，再按原时间回放。",
         "conditions_placeholder": "例如：物体位置与示教时一致，移向起点及录制动作的路径畅通。",
     }
@@ -75,14 +75,14 @@ class KuavoTeachingAdapter:
         motion_available = bool(control and control.mode == 'live' and control._executor is not None)
         return {"state": value.get("state", "idle"), "reason": value.get("reason"),
                 "busy": active or recording["recording"] or playing,
-                "can_prepare": not recording["recording"] and not playing,
+                "can_prepare": motion_available and not recording["recording"] and not playing,
                 "motion_available": motion_available,
                 "dependency_error": None if motion_available else 'teaching_playback_requires_explicit_live_teleop',
                 "session_id": f"{control.session.server_epoch}:{control.session.run_id}" if control else None,
                 "input_fresh": value.get("input_fresh", False), "mapped": value.get("mapped", False),
                 "can_record": can_record, "recording": recording,
-                "teleop_hint": live.get("error") or ("可以录制；松握暂停，双握继续示范。" if can_record else
-                    "请启动画布遥操，双握建立实测基准，再松握开始录制。"),
+                "teleop_hint": live.get("error") or ("可以录制，松握暂停，双握继续示范。" if can_record else
+                    self._setup_hint()),
                 "checks": [{"id": k, "label": v, "ok": None} for k, v in self.checks],
                 "recordings": [dict(r, filename=r["file"]) for r in list_recordings(self.recorder.directory)]}
 
@@ -104,8 +104,16 @@ class KuavoTeachingAdapter:
                 results.append({"id": key, "label": label, "ok": False, "reason": str(exc)})
         return {"ready": all(r["ok"] for r in results), "checks": results}
 
+    def _setup_hint(self):
+        control = self.control
+        if not control or control.mode != "live" or control._executor is None:
+            return "录制需要已启用且处于 live 模式的 teleop_control 卡片。"
+        if control.session.require_chord:
+            return "启动画布遥操，松开双手握把并长按 X+A 一秒建立基准。松开按钮后开始录制，再双握示范。"
+        return "启动画布遥操，双握建立实测基准，再松握开始录制。"
+
     def begin(self, args):
-        raise ValueError("请从画布启动遥操，在头显双握建立基准，再松握开始录制")
+        raise ValueError(self._setup_hint())
 
     def record(self):
         if not self.info()["can_record"]:
@@ -220,8 +228,9 @@ class KuavoTeachingAdapter:
             if expected is not None and recording['sha256'] != expected:
                 raise ValueError('skill_recording_or_binding_changed')
             check_playback_duration(frames, speed)
+            checked_playback_frames(self.bundle.sensors, frames)
             context = self.execution_context()
-            signature = (filename, recording["sha256"], context, speed)
+            signature = (args.get('_preview_scope'), filename, recording["sha256"], context, speed)
             if not args.get("execute"):
                 ident = uuid4().hex
                 self.preview = (ident, time.monotonic()+60, signature)
@@ -237,8 +246,7 @@ class KuavoTeachingAdapter:
             executor = control._executor
             self.preview = None
             self._call("stop")
-            executor.prepare()
-            result = self.player.play(filename, speed=speed, recording_data=data)
+            result = self.player.play(filename, speed=speed, recording_data=data, prepare=executor.prepare)
             return dict(result, state="running")
 
     def wait(self, action_id):
@@ -277,7 +285,9 @@ class KuavoTeachingWorkbench(TeachingPlugin):
         return result
 
     def _play(self, recording, args, purpose, draft_id=None):
-        return super()._play(recording, dict(args, _recording_sha256=recording['sha256']), purpose, draft_id)
+        scope = (purpose, draft_id if purpose == "trial" else args["asset_id"])
+        return super()._play(recording, dict(args, _recording_sha256=recording['sha256'],
+                                             _preview_scope=scope), purpose, draft_id)
 
     def dispatch(self, action, args):
         # Canvas retains hidden values after switching action. A stale speed
