@@ -10,6 +10,8 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
+from common.vendor_runtime import DriverBundle
+from rokae.helios import joint_controller
 from rokae.helios.inex_sdk_worker import serve
 from rokae.helios.servo_eef import (
     CARTESIAN, ESTOP, JOINT, PLAN, SERVO_L_MODE, SYSTEM, HeadFeedback, HeliosServoEef,
@@ -148,10 +150,10 @@ def test_position_profile_entry_clears_only_an_idle_servol_and_restores_profile(
         session.renew_lease = AsyncMock()
         session.sample = sample
 
-        await session.enter()
+        await session.enter(threading.Event())
         assert calls == entry_calls
         assert session.restore_profile == profile
-        await session.stop_stream()
+        await session.stop_stream("ws://localhost:8888/ws")
         assert calls == entry_calls + [("halt",), ("profile", profile), ("servo_l_idle",)]
         assert system["profile"] == profile
         assert selected["plan_mode"] == 0
@@ -180,10 +182,77 @@ def test_servo_halt_reply_alone_cannot_confirm_stop(result, error, reason, expec
         session.exchange_native = AsyncMock()
         exception = TimeoutError if expected_samples else RuntimeError
         with pytest.raises(exception, match=reason):
-            await session.stop_stream()
+            await session.stop_stream("ws://localhost:8888/ws")
         session.socket.send_json.assert_awaited_once()
         assert session.sample.await_count == expected_samples
         session.exchange_native.assert_not_awaited()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("after_reconnect", ["idle", "moving", "lease_lost"])
+def test_servo_stop_replaces_worker_after_target_timeout(after_reconnect):
+    async def run():
+        session = ServoSession("right")
+        session.owned = True
+        session.lease_renewed_at = time.monotonic()
+        session.restore_profile = 3
+        plan = {"plan_mode": SERVO_L_MODE}
+        session.messages = {PLAN: (0, {"right_arm": plan}), SYSTEM: (0, {"profile": 3})}
+        session.rpc = AsyncMock()
+        calls = []
+
+        async def renew_lease():
+            if "reconnect" in calls and after_reconnect == "lease_lost":
+                session.owned = False
+                raise RuntimeError("iNex control lease was lost")
+
+        session.renew_lease = renew_lease
+
+        async def stall():
+            await asyncio.Future()
+
+        old_worker = session.native = Mock(returncode=None, wait=AsyncMock())
+        old_writer = session.native_writer = Mock(drain=AsyncMock())
+        session.native_reader = SimpleNamespace(readline=stall)
+
+        async def sample(**kwargs):
+            moving = "reconnect" in calls and after_reconnect == "moving"
+            return SimpleNamespace(state="running" if moving else "idle", velocities_deg_s=[0] * 7)
+
+        async def read_idle_reply():
+            plan["plan_mode"] = 0
+            return b'{"result": {}}\n'
+
+        async def reconnect(url, side):
+            assert (url, side) == ("ws://localhost:8888/ws", "right")
+            assert session.native is None
+            old_worker.wait.assert_awaited_once()
+            old_writer.close.assert_called_once()
+            session.rpc.assert_any_await("robot/halt", {"part": 2, "brake_level": 0}, allow_halt_state=True)
+            assert session.sample.await_count == 4
+            calls.append("reconnect")
+            session.native = Mock()
+            session.native_writer = Mock(drain=AsyncMock())
+            session.native_reader = SimpleNamespace(readline=read_idle_reply)
+
+        session.sample = AsyncMock(side_effect=sample)
+        session.open_native = reconnect
+        with pytest.raises(asyncio.TimeoutError):
+            await session.send(POSE, time.monotonic() + 1, threading.Event())
+        old_worker.kill.assert_called_once()
+
+        if after_reconnect != "idle":
+            reason = "control lease was lost" if after_reconnect == "lease_lost" else "not at standstill"
+            with pytest.raises(RuntimeError, match=reason):
+                await session.stop_stream("ws://localhost:8888/ws")
+            session.native_writer.write.assert_not_called()
+            assert plan["plan_mode"] == SERVO_L_MODE
+        else:
+            await session.stop_stream("ws://localhost:8888/ws")
+            assert plan["plan_mode"] == 0
+            assert json.loads(session.native_writer.write.call_args.args[0]) == ["servo_l_idle", []]
+        assert [json.loads(call.args[0])[0] for call in old_writer.write.call_args_list] == ["servo_l_target"]
 
     asyncio.run(run())
 
@@ -208,7 +277,7 @@ def test_mode_confirmation_timeout_reports_planner_without_rearming(monkeypatch,
 
         session.sample = sample
         with pytest.raises(TimeoutError, match="last plan_mode=5, profile=3"):
-            await session.enter()
+            await session.enter(threading.Event())
         session.exchange_native.assert_awaited_once_with("servo_l_idle", ())
         assert session.restore_profile is None
 
@@ -240,7 +309,7 @@ def test_existing_servol_must_have_no_activity_fault_or_queued_waypoints(
         session.rpc = AsyncMock()
         session.exchange_native = AsyncMock()
         with pytest.raises(RuntimeError, match=reason):
-            await session.enter()
+            await session.enter(threading.Event())
         session.rpc.assert_not_awaited()
         session.exchange_native.assert_not_awaited()
         assert session.restore_profile is None
@@ -411,6 +480,33 @@ def test_canvas_stop_disconnects_input_and_preserves_stop_result():
     node.destroy_node.assert_called_once()
 
 
+@pytest.mark.parametrize("completes", [True, False])
+def test_driver_shutdown_waits_for_servo_cleanup_and_reports_timeout(capsys, completes):
+    card = HeliosServoEef({"state_url": "ws://localhost:8888/ws"}, "helios", Mock(), threading.Lock())
+    node = card.node = Mock()
+    thread = card.thread = Mock()
+    thread.is_alive.return_value = True
+
+    def join(*, timeout):
+        assert card.cancelled.is_set()
+        assert timeout > 13.28
+        node.destroy_node.assert_not_called()
+        if completes:
+            card._report(state="paused", stop_confirmed=True)
+            thread.is_alive.return_value = False
+
+    thread.join.side_effect = join
+    DriverBundle([card]).stop_all()
+    assert card.dispatch("resume", {})["state"] == "unavailable"
+    if not completes:
+        assert "ServoL stop is still unconfirmed" in capsys.readouterr().out
+        assert card.info()["stop_confirmed"] is False
+        node.destroy_node.assert_not_called()
+    else:
+        assert card.info()["stop_confirmed"] is True
+        node.destroy_node.assert_called_once()
+
+
 def test_canvas_can_replay_arm_config_without_reconnecting():
     card = HeliosServoEef({"state_url": "ws://localhost:8888/ws"}, "helios", Mock(), threading.Lock())
     card.dispatch("config", {"side": "right"})
@@ -479,8 +575,30 @@ def test_invalid_observation_rejected_before_acquiring_control(monkeypatch, obse
     session.acquire_lease.assert_not_called()
 
 
+@pytest.mark.parametrize("target", [
+    (POSE[0] + 0.051, *POSE[1:]),
+    (*POSE[:3], 0, 0, 0, 1),
+])
+def test_servo_rejects_out_of_envelope_targets_before_acquiring_control(monkeypatch, target):
+    session = SimpleNamespace(restore_profile=None, connect_feedback=AsyncMock(),
+                              read=AsyncMock(return_value=POSE), acquire_lease=AsyncMock(),
+                              close=AsyncMock())
+    card = HeliosServoEef({"state_url": "ws://localhost:8888/ws"}, "helios", None, threading.Lock(),
+                          session_factory=lambda side: session)
+    monkeypatch.setattr(card, "_publish", Mock())
+
+    def take():
+        return dict(_command(1), values=target)
+
+    monkeypatch.setattr(card, "_take", take)
+    with pytest.raises(RuntimeError, match="requested TCP exceeds the ServoL session envelope"):
+        asyncio.run(card._run())
+    session.acquire_lease.assert_not_awaited()
+    session.close.assert_awaited_once()
+
+
 @pytest.mark.parametrize("finish", ["watchdog", "no_first_target", "pause", "feedback_lost",
-                                    "halt_failed", "preflight_failed", "mode_ack_lost"])
+                                    "actual_outside_envelope", "halt_failed", "preflight_failed", "mode_ack_lost"])
 def test_servo_flow_stops_before_releasing_control(monkeypatch, finish):
     events = []
     lock = threading.Lock()
@@ -503,6 +621,8 @@ def test_servo_flow_stops_before_releasing_control(monkeypatch, finish):
             if sent:
                 if finish == "feedback_lost":
                     raise RuntimeError("feedback lost")
+                if finish == "actual_outside_envelope":
+                    return (POSE[0] + 0.051, *POSE[1:])
                 return POSE
             seq += 1
             with card.lock:
@@ -519,7 +639,7 @@ def test_servo_flow_stops_before_releasing_control(monkeypatch, finish):
         async def open_native(self, url, side):
             events.append("native")
 
-        async def enter(self):
+        async def enter(self, cancelled):
             events.append("enter")
             if finish == "preflight_failed":
                 raise RuntimeError("preflight failed before mode change")
@@ -537,7 +657,7 @@ def test_servo_flow_stops_before_releasing_control(monkeypatch, finish):
                 card.cancelled.set()
             return True
 
-        async def stop_stream(self):
+        async def stop_stream(self, url):
             assert lock.locked()
             events.append("halt")
             if finish == "halt_failed":
@@ -566,7 +686,7 @@ def test_servo_flow_stops_before_releasing_control(monkeypatch, finish):
     assert not lock.locked()
     expected_stop = None if finish == "preflight_failed" else finish != "halt_failed"
     assert card.info().get("stop_confirmed") is expected_stop
-    errors = ("feedback_lost", "halt_failed", "preflight_failed", "mode_ack_lost")
+    errors = ("feedback_lost", "actual_outside_envelope", "halt_failed", "preflight_failed", "mode_ack_lost")
     assert card.info()["state"] == ("error" if finish in errors else "paused")
 
 
@@ -580,10 +700,27 @@ def test_start_requires_explicit_opt_in_before_artifact_checks(monkeypatch, enab
         monkeypatch.delenv("HELIOS_SERVO_EEF_ENABLED", raising=False)
     else:
         monkeypatch.setenv("HELIOS_SERVO_EEF_ENABLED", enabled)
-    monkeypatch.setattr("rokae.helios.servo_eef.missing_motion_artifacts", lambda: ["iNex SDK is missing"])
+    monkeypatch.setattr("rokae.helios.servo_eef.missing_native_artifacts", lambda: ["iNex SDK is missing"])
     card = HeliosServoEef({"state_url": "ws://localhost:8888/ws"}, "helios", None, threading.Lock())
     assert card.dispatch("start", {"input_topic": "/policy/eef"}) == {"state": "unavailable", "reason": reason}
     assert card.dispatch("stop", {})["state"] == "idle"
     assert card.get_tool()["topic_in"][0]["format"] == "control/eef"
     interface = card.dispatch("info", {})["control_interface"]
     assert (interface["mode"], interface["dof"], interface["frame"]) == ("eef_pose", 7, "world")
+
+
+def test_servo_start_requires_sdk_files_without_callback_certificate(monkeypatch, tmp_path):
+    monkeypatch.setenv("HELIOS_SERVO_EEF_ENABLED", "1")
+    monkeypatch.delenv("AGENT_CORE_CA_CERT", raising=False)
+    (tmp_path / "env.sh").touch()
+    machine_id = tmp_path / "machine_id"
+    machine_id.write_text("test-machine")
+    monkeypatch.setattr(joint_controller, "INEX_SDK_DIR", tmp_path)
+    monkeypatch.setattr(joint_controller, "INEX_MACHINE_ID_FILE", machine_id)
+
+    card = HeliosServoEef({"state_url": "ws://localhost:8888/ws"}, "helios", None, threading.Lock())
+    card._connect = Mock()
+    card._launch = Mock()
+    assert card.dispatch("start", {"input_topic": "/policy/eef"})["state"] == "ready"
+    card._launch.assert_called_once()
+    assert joint_controller.missing_motion_artifacts() == ["Agent Core certificate (AGENT_CORE_CA_CERT unset)"]
