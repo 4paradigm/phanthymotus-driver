@@ -280,7 +280,7 @@ def test_deployment_guards_ca_and_power_cleanup_deadline():
     assert machine["type"] == "bind"
     assert machine["read_only"] is True
     assert machine["bind"]["create_host_path"] is False
-    assert service["stop_grace_period"] == "60s"
+    assert service["stop_grace_period"] == "150s"
 
 
 def test_power_wait_renews_lease():

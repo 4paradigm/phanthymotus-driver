@@ -41,5 +41,5 @@ rokae-helios-waist:
       max-file: "3"
   # Power confirmation can block for 16s, followed by bounded cancellation and
   # session cleanup. Keep enough time to release the iNex lease before SIGKILL.
-  stop_grace_period: 60s
+  stop_grace_period: 150s
   restart: always
