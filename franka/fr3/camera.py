@@ -145,7 +145,9 @@ class ExtCameraPlugin:
                     "name": status.get("device_name") or instance_id,
                     "topic": self._topic(instance_id, "rgb")[0]["topic"],
                     "frame_id": stream_semantics(self._namespace, serial, "rgb")["frame_id"],
-                    "generation": self._generations[instance_id],
+                    # The discovery token also moves on no-op config calls.
+                    # An actual route change replaces this node.
+                    "binding": node,
                     "fps": status.get("fps"),
                     "last_frame_age_s": status.get("last_frame_age_s"),
                 }

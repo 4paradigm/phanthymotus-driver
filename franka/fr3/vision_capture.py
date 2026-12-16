@@ -44,7 +44,7 @@ class Source:
     name: str
     topic: str
     frame_id: str
-    generation: int
+    binding: object
     fps: int | None
 
     def public(self):
@@ -192,12 +192,11 @@ class VisionCapturePlugin:
     @staticmethod
     def _source(instance, route):
         return Source(instance, route["name"], route["topic"], route["frame_id"],
-                      route["generation"], route["fps"])
+                      route["binding"], route["fps"])
 
     def _check_source(self, source):
         route = self._camera.rgb_sources().get(source.instance)
-        if (route is None or route["generation"] != source.generation
-                or route["frame_id"] != source.frame_id or route["topic"] != source.topic):
+        if route is None or route["binding"] is not source.binding:
             raise RuntimeError("Selected RGB route stopped, went stale or changed")
 
     @contextmanager
@@ -244,7 +243,7 @@ class VisionCapturePlugin:
                 source = self._select(args)
             except ValueError as exc:
                 return failure("CAPTURE_FAILED", exc)
-            if self._recording is not None and source != self._recording.source:
+            if self._recording is not None and source.binding is not self._recording.source.binding:
                 return failure("RECORD_IN_PROGRESS", "Select the active recording's RGB source")
             cancel = self._photo = threading.Event()
 
