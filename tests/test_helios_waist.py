@@ -606,8 +606,8 @@ def test_absolute_motion_shows_current_angles(waist):
 
 
 @pytest.mark.parametrize("height,expected", [
-    (0, [-70.0, 140.0, -70.0, 4.0]),
-    (50, [-35.0, 70.0, -35.0, 4.0]),
+    (0, [-65.0, 130.0, -65.0, 4.0]),
+    (50, [-32.5, 65.0, -32.5, 4.0]),
     (100, [0.0, 0.0, 0.0, 4.0]),
 ])
 def test_move_leg_interpolates_three_motors(waist, height, expected):
@@ -653,7 +653,7 @@ def test_set_zero_leg_holds_yaw(waist):
     plugin, backend = waist
     result = plugin.dispatch("set_zero_leg", {"confirm_move": True})
     target, speed, cancel = backend.move.call_args.args
-    assert target == pytest.approx([-70.0, 140.0, -70.0, 4.0])
+    assert target == pytest.approx([-65.0, 130.0, -65.0, 4.0])
     assert speed == 5 and not cancel.is_set()
     assert result["state"] == "completed"
 

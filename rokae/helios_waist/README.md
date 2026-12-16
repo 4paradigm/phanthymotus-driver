@@ -18,7 +18,7 @@ The `waist` card also exposes yaw rotation actions `rotate` /
 | `power_on` / `power_off` | `confirm_move=true` | body power group only |
 | `move_waist` | `j1..j4`, `speed`, `confirm_move=true` | absolute degrees; omitted axes hold |
 | `rel_waist` | `j1..j4`, `speed`, `confirm_move=true` | relative degrees; omitted axes hold current angle |
-| `move_leg` | `height`, `speed`, `confirm_move=true` | three-motor lift: height 0-100 maps j1=-70..0, j2=140..0, j3=-70..0; j4 holds; speed up to 100% |
+| `move_leg` | `height`, `speed`, `confirm_move=true` | three-motor lift: height 0-100 maps j1=-65..0, j2=130..0, j3=-65..0; j4 holds; speed up to 100% |
 | `rotate` | `angle`, `speed`, `confirm_move=true` | absolute waist yaw angle; speed up to 100% |
 | `rotate_relative` | `angle`, `speed`, `confirm_move=true` | relative waist yaw offset; speed up to 100% |
 | `set_zero` | `speed`, `confirm_move=true` | move the waist yaw axis to zero |

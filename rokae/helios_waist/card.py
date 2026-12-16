@@ -83,7 +83,7 @@ class WaistCard:
         self._display_angles = None
         self._display_tried = False
         self.leg_zero_deg = tuple(float(v) for v in config.get(
-            "leg_height_zero_deg", (-70.0, 140.0, -70.0)))
+            "leg_height_zero_deg", (-65.0, 130.0, -65.0)))
         self.leg_max_deg = tuple(float(v) for v in config.get(
             "leg_height_max_deg", (0.0, 0.0, 0.0)))
         if len(self.leg_zero_deg) != 3 or len(self.leg_max_deg) != 3:
