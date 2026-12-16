@@ -572,6 +572,19 @@ def test_automatic_round_trip_and_reload(bench, reuse):
     assert card.frame()[1]["状态"] == "Calibration successful"
 
 
+@pytest.mark.parametrize("mode", ["setup", "preview"])
+def test_camera_setup_and_preview_return_without_pending_action(bench, mode):
+    card, _, calls, _ = bench
+    if mode == "setup":
+        card.lenses = {}
+    else:
+        card.route_path.unlink()
+    result = DriverBundle([card]).dispatch(card.name, {"action": "auto_calibrate"})
+    assert result["state"] == mode and "action_id" not in result
+    assert not card.completions.snapshot() and not calls
+    assert card.collecting == ("lens" if mode == "setup" else None)
+
+
 def test_auto_refuses_uncommissioned_or_unready_station(bench):
     card, station, calls, _ = bench
     card.route_path.unlink()

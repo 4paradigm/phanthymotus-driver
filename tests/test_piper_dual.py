@@ -61,6 +61,14 @@ def test_official_service_fragment():
     assert len(wrist["devices"]) == 2
 
 
+def test_paired_image_uses_checkout_runtime_and_urdf():
+    descriptor = yaml.safe_load((ROOT / "driver.yaml").read_text())
+    assert "../piper" in descriptor["build_context_extras"]
+    dockerfile = (ROOT / "Dockerfile").read_text()
+    for source in ("requirements.txt", "*.py", "resource/"):
+        assert f"COPY piper/{source} /work/agilex/piper/" in dockerfile
+
+
 def test_real_catalogue_and_topic_specific_models(pair):
     descriptor = yaml.safe_load((ROOT / "driver.yaml").read_text())
     assert descriptor["port"] == 15752
@@ -150,3 +158,33 @@ def test_mid_motion_abort_preserves_ownership_until_worker_exits(pair, monkeypat
     assert not left.runtime.gate.locked()
     assert driver.cancelled.is_set() and not right.runtime.driver.cancelled.is_set()
     assert not right.runtime.driver.arm.calls
+
+
+def test_stalled_sdk_reports_stop_without_releasing_arm(pair, monkeypatch):
+    left, right, world = pair.plugins
+    arm = left.runtime
+    driver = arm.driver
+    entered, release = threading.Event(), threading.Event()
+
+    def stalled(*args, **kwargs):
+        with driver._send_lock:
+            entered.set()
+            release.wait(3)
+
+    def monitor():
+        if entered.is_set():
+            world.dispatch("stop_calibration", {})
+            raise RuntimeError("Calibration cancelled")
+
+    monkeypatch.setattr(hardware, "execute_target", stalled)
+    monkeypatch.setattr(hardware, "STOP_TIMEOUT", 0.05)
+    world.resources = ExitStack()
+    try:
+        with world.operation(world.name, "auto_calibrate"), pytest.raises(hardware.StopUnconfirmed):
+            arm.move([2, 11, -11, 1, 21, 1], monitor)
+        assert arm.gate.locked() and driver.cancelled.is_set()
+        assert not right.runtime.driver.arm.calls
+    finally:
+        release.set()
+    assert arm.gate.acquire(timeout=1)
+    arm.gate.release()

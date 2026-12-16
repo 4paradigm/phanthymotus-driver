@@ -13,7 +13,8 @@ owns two CAN receivers, one per arm. Its four sensor cards share those
 runtimes with a single interruptible actuator. The two wrist cameras and
 joint publishers are local. A fixed front RGB camera provides the shared
 reference stream. All five streams use the same host clock and DDS domain.
-The ARM64 image uses the PiPER runtime from `release.261210.19daebd`.
+The ARM64 image uses the same ROS base as PiPER. The repository build
+includes the PiPER requirements, Python sources and URDF from the same checkout.
 
 Use [config.yaml](config.yaml) to assign the physical sides as viewed by the
 operator. The defaults are `can_a` and `can_b`. If needed, mount a replacement
