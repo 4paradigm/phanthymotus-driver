@@ -79,6 +79,12 @@ class HomeCard:
             "angle_ref": float(config.get("vslot_angle_ref", 92.8)),
             "max_yaw_rate": float(config.get("vslot_max_yaw_rate_rps", 0.20)),
             "align_from_m": float(config.get("vslot_align_from_m", 0.35)),
+            # Retry-on-misalignment: back off and re-dock up to N times.
+            "max_attempts": int(config.get("vslot_max_attempts", 3)),
+            "backoff_m": float(config.get("vslot_backoff_m", 0.25)),
+            "lat_tol_m": float(config.get("vslot_lat_tol_m", 0.03)),
+            "ang_tol_deg": float(config.get("vslot_ang_tol_deg", 3.0)),
+            "bad_duration_s": float(config.get("vslot_bad_duration_s", 0.6)),
         }
         self._lock = threading.RLock()
         self._pool = None

@@ -41,6 +41,12 @@ vslot_angle_ref: 92.8         # 对准基准：角平分线角 bis（度，实�
 vslot_k_lat: 0.8              # 横向纠偏增益（保守，真机验证后可调）
 vslot_k_ang: 0.02             # 角度纠偏增益（度→rad/s，保守）
 vslot_max_yaw_rate_rps: 0.20  # 纠偏角速度上限（rad/s，安全限幅）
+# 多次重新对桩：偏差持续超标或没到位就直退后重来，最多 N 次
+vslot_max_attempts: 3         # 最多对桩次数（含第一次）
+vslot_backoff_m: 0.25         # 每次失败直退距离（米）
+vslot_lat_tol_m: 0.03         # 横向偏差容差（米，超此值算对桩不符）
+vslot_ang_tol_deg: 3.0        # 角度偏差容差（度）
+vslot_bad_duration_s: 0.6     # 偏差持续多久才判定失败（秒，防抖）
 undock_distance_m: 0.4
 undock_angle_deg: 180
 ros_namespace: rokae_helios
