@@ -197,7 +197,9 @@ class PickPlaceTests(unittest.TestCase):
         self.assertFalse(config["plugins"]["vision_pick_and_drop"]["enabled"])
         metadata = yaml.safe_load((a3 / "driver.yaml").read_text(encoding="utf-8"))
         self.assertIn("vision_pick_and_drop", [v["name"] for v in metadata["cards"]])
-        self.assertIn("COPY pick_place/ /work/agibot/A3/pick_place/", (a3 / "Dockerfile").read_text(encoding="utf-8"))
+        dockerfile = (a3 / "Dockerfile").read_text(encoding="utf-8")
+        package_copies = [line for line in dockerfile.splitlines() if line.startswith("COPY pick_place")]
+        self.assertEqual(package_copies, ["COPY pick_place/*.py /work/agibot/A3/pick_place/"])
 
 
 if __name__ == "__main__":

@@ -23,7 +23,7 @@
 
 ## 环境和范围
 
-使用 A3_WS 已有 UV 环境；新增 Pillow 仅为旧地图测试的开发依赖，与 NumPy/PyYAML 一起锁定在准备工程 uv.lock，未改机器人 requirements 或其他环境。测试使用假 ROS/传输，缺少真实 AimDK protobuf 的警告不等于机器人接口不可用。
+本地测试使用 A3_WS 的 UV 环境，Pillow、NumPy 和 PyYAML 通过准备工程的 uv.lock 管理。A3 驱动镜像的 requirements.txt 声明了 NumPy 1.x 依赖，供离线 IK、碰撞和轨迹计算使用。基础镜像缺少满足约束的版本时，构建会安装 NumPy。离线测试使用 ROS 和传输替身。
 
 尚未实现在线观察绑定、实际 A3 IK/碰撞/手型、轨迹执行器和物理抓取证据。当前不是完整真机抓取交付，不具备真机准入条件；后续需按 README 逐级验收，与 master 及老师确认。
 

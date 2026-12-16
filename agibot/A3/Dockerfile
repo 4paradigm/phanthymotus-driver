@@ -45,7 +45,7 @@ COPY main.py device.py cameras.py spatial_cloud.py vision_capture.py av_recordin
 COPY zenoh_bridge.sh jazzy_relay.py jazzy_relay.sh /work/agibot/A3/
 RUN chmod 0755 /work/agibot/A3/zenoh_bridge.sh /work/agibot/A3/jazzy_relay.sh
 COPY resource/ /work/agibot/A3/resource/
-COPY pick_place/ /work/agibot/A3/pick_place/
+COPY pick_place/*.py /work/agibot/A3/pick_place/
 COPY joint_model.py /work/agibot/A3/
 # service.yml must be INSIDE the image (12th PR review): Agent Core extracts the
 # deployment fragment from the driver image and merges it into the host's unified
