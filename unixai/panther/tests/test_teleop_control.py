@@ -640,7 +640,7 @@ class TestPantherTeleopTrajectory(unittest.TestCase):
         self.assertTrue(robot.arm_cmds)
         self.assertFalse(robot.teleop_active)
 
-    def test_shared_workbench_reads_legacy_panther_asset(self):
+    def test_shared_workbench_rejects_schemaless_asset(self):
         from panther_teaching import PantherTeaching
         card, device, draft = self.teaching_clip()
         inspected = card.dispatch("inspect", draft)["recording"]
@@ -653,10 +653,8 @@ class TestPantherTeleopTrajectory(unittest.TestCase):
         }
         card.directory.mkdir()
         (card.directory / (ident + ".json")).write_text(json.dumps(asset))
-        writes = len(device.arm_cmds)
-        preview = PantherTeaching(card.control).dispatch("preview", {"asset_id": ident})
-        self.assertFalse(preview["executed"])
-        self.assertEqual(len(device.arm_cmds), writes)
+        with self.assertRaisesRegex(ValueError, "incompatible_teaching_asset"):
+            PantherTeaching(card.control).dispatch("preview", {"asset_id": ident})
 
     def test_teaching_preview_rejects_stop_expiry_and_clip_substitution(self):
         card, device, draft = self.teaching_clip()

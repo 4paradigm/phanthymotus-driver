@@ -336,8 +336,6 @@ class TeachingPlugin:
             if not stat.S_ISREG(info.st_mode) or info.st_size > 32768:
                 raise ValueError("invalid_teaching_asset")
             asset = json.load(stream)
-        if "schema" not in asset and hasattr(self.adapter, "legacy_recording"):
-            return asset, self.adapter.legacy_recording(asset, asset_id)
         if asset.get("schema") != ASSET_SCHEMA or asset.get("id") != asset_id or asset.get("adapter") != self.name:
             raise ValueError("incompatible_teaching_asset")
         recording = self.adapter.inspect(asset["recording"]["filename"])

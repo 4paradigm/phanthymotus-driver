@@ -100,13 +100,6 @@ class PantherTeachingAdapter:
                 "target_joints_deg": list(map(math.degrees, value["target_q"])),
                 "joint_delta_deg": list(map(math.degrees, value["joint_delta_rad"]))}
 
-    def legacy_recording(self, asset, ident):
-        # Read locally saved clips from the original Panther workbench.
-        if (asset["tool"] != PantherTeaching.PREFIX or asset["id"] != ident or asset["trial"]["status"] != "completed"
-                or asset["trial"]["result"]["sha256"] != asset["sha256"] or not asset["sha256"]):
-            raise ValueError("invalid_teaching_asset")
-        return self.inspect(asset["filename"], asset["sha256"])
-
 class PantherTeaching(TeachingPlugin):
     PREFIX = "panther_teaching"
     PROTOCOL = "motus.workbench/1"

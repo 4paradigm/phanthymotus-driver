@@ -154,6 +154,9 @@ class PantherDevice:
     _laser_mount_errors: dict = {}
     _laser_mount_joints: dict = {}
 
+    _teleop_active = False
+    _teleop_grippers_owned = False
+
     def __init__(self, config: dict, namespace: str, executor):
         import rclpy
         from diagnostic_msgs.msg import DiagnosticArray, DiagnosticStatus
@@ -1354,8 +1357,6 @@ class PantherDevice:
         if action not in ("move", "move_separate", "home"):
             raise ValueError(f"unsupported arm_control action: {action}")
         self._ensure_motion_ready()
-        if getattr(self, "_teleop_active", False):
-            raise RuntimeError("arm_control cannot run while teleop_control is active")
         cfg = self._cfg["plugins"]["arm_control"]
         max_duration = float(cfg["max_duration_s"])
         side = "both" if action == "move_separate" else args.get(
@@ -1468,7 +1469,7 @@ class PantherDevice:
         with self._arm_lock:
             if self._arm_active:
                 raise RuntimeError("an arm move is already active; call stop first")
-            if getattr(self, "_teleop_active", False):
+            if self._teleop_active:
                 raise RuntimeError("arm_control cannot run while teleop_control is active")
             action_id = str(args.get("action_id") or f"panther_arm_{uuid4().hex[:12]}")
             active = {"action_id": action_id, "action": action, "side": side,
@@ -1712,7 +1713,7 @@ class PantherDevice:
         if not 0.0 <= position <= 1.0:
             raise ValueError("position must be in [0, 1]")
         with self._arm_lock:
-            if getattr(self, "_teleop_grippers_owned", False):
+            if self._teleop_grippers_owned:
                 raise RuntimeError("Panther grippers are reserved by teleop_control")
             for item in sides:
                 self._publish_gripper_position(item, position)
