@@ -77,8 +77,7 @@ class Plugin:
                        for action, detail in HEAD_ACTIONS.items()},
                     "cancel": {"params": [], "description": "取消当前微调，并保持当前位置。"},
                     "info": {"params": [], "description": "查看运动状态与安全条件。"},
-                },
-                "x-resource": "head"}}
+                }}}
 
     def _safety(self):
         status = self._router.status()

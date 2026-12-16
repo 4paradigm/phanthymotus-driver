@@ -105,7 +105,6 @@ with patch.dict(sys.modules, {
     "q5_acp": _load_module("q5_head_gesture_acp", "q5_acp.py"),
 }):
     hg = _load_module("q5_head_gesture_test", "head_gesture.py")
-    hc = _load_module("q5_head_control_test", "head_control.py")
 
 
 class TestQ5HeadGesture(unittest.TestCase):
@@ -135,14 +134,12 @@ class TestQ5HeadGesture(unittest.TestCase):
         self.fail("head_gesture worker thread did not finish within timeout")
 
     def test_schema_and_bundle_registration(self):
-        plugin, client, _ = self._make()
+        plugin, _, _ = self._make()
         tool = plugin.get_tool()
         schema = tool["inputSchema"]
         self.assertEqual(tool["name"], "head_gesture")
         self.assertEqual(tool["type"], "actuator")
         self.assertEqual(schema["x-resource"], "head")
-        head_ctrl = hc.Plugin({}, "q5", None, client)
-        self.assertEqual(head_ctrl.get_tool()["inputSchema"]["x-resource"], "head")
         self.assertEqual(schema["x-completion"]["actions"], ["nod", "shake", "reset"])
         actions = set(schema["properties"]["action"]["enum"])
         self.assertEqual(actions, {"start", "nod", "shake", "reset", "cancel", "info"})
