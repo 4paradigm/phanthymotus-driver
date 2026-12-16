@@ -11,6 +11,26 @@ external RealSense cameras over USB. It registers with Agent Core as
 | `joint_control` | Actuator | Absolute joint targets, single-axis jog, and controlled stop |
 | `gripper` | Actuator | Franka Hand opening, grasp, calibration, and stop |
 | `ext_camera` | Sensor | RGB, depth, or left near-infrared from a selected RealSense |
+| `vision_capture` | Actuator | Save a fresh RGB JPEG or record a silent H.264 MP4 |
+
+## Photo and video capture
+
+Start an RGB `ext_camera` instance and use `vision_capture.list_cameras` to
+find its `external_instance_id`. Omit the ID when exactly one RGB instance is
+available. Capture reuses the selected instance's RGB stream and leaves the
+camera running when stopped.
+
+`capture_photo` returns the saved JPEG path after a new frame arrives.
+`record_video` accepts an integer `duration_s` from 1 to the configured limit
+(30 seconds by default), with a default recording of 5 seconds. It returns an
+`action_id` and the planned MP4 path on admission. Wait for its ACP terminal
+status or check `info.last_recording` before using the file. Only one video
+can record at a time. `cancel` aborts that recording and `stop` also disables
+the capture card. A photo can be taken from the same source during recording.
+
+The service puts completed files in the persistent
+`/opt/phanthy-motus/data/vision_capture/franka/fr3` directory. The channel
+path in completed results points to the corresponding Core data mount.
 
 ## PNP Teach
 

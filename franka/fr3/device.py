@@ -977,6 +977,13 @@ def build_plugins(config, namespace, ros2, access_configured=None):
     from franka.fr3.camera import ExtCameraPlugin
     from franka.fr3.gripper import GripperPlugin
     from franka.fr3.pnp_remote_teleop import PnpRemoteTeleopPlugin
+    from franka.fr3.vision_capture import VisionCapturePlugin
+    camera = ExtCameraPlugin(config.get("ext_camera", {}), namespace, ros2)
+    capture_config = config.get("vision_capture", {})
+    capture = []
+    core_executor = getattr(ros2, "executor_core", None)
+    if core_executor is not None and capture_config.get("enabled", True):
+        capture.append(VisionCapturePlugin(capture_config, core_executor, camera))
     if access_configured is None:
         from franka.fr3.arm_ip_sync import access_configured
     if not access_configured():
@@ -994,9 +1001,7 @@ def build_plugins(config, namespace, ros2, access_configured=None):
         controller = JointControlPlugin(standalone, namespace, ros2,
             manager=sensor._manager, discovery=sensor._discovery)
         gripper = GripperPlugin(standalone, namespace, ros2, discovery=sensor._discovery)
-        return [sensor, controller, gripper,
-                ExtCameraPlugin(config.get("ext_camera", {}), namespace, ros2),
-                PnpRemoteTeleopPlugin()]
+        return [sensor, controller, gripper, camera, *capture, PnpRemoteTeleopPlugin()]
     from franka.fr3.pick_place import PickPlacePlugin
     controller_configuration = ControllerConfiguration(config.get("motion_arm_ips", {}))
     controller_configuration.start()
@@ -1007,10 +1012,9 @@ def build_plugins(config, namespace, ros2, access_configured=None):
                            controller_configuration=controller_configuration)
     controller._arm_ip_peer = gripper
     gripper._arm_ip_peer = controller
-    camera = ExtCameraPlugin(config.get("ext_camera", {}), namespace, ros2)
     pick = PickPlacePlugin(config, sensor._manager, camera, ros2, gripper_manager=gripper._manager,
                            controller_configuration=controller_configuration, acquire_gripper=gripper.acquire_for_vision)
 
-    return [controller_configuration, sensor, controller, gripper, camera, pick,
+    return [controller_configuration, sensor, controller, gripper, camera, *capture, pick,
             PnpRemoteTeleopPlugin(controller_configuration=controller_configuration,
                                  joint_streams=sensor.joint_streams)]

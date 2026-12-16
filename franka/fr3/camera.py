@@ -129,6 +129,28 @@ class ExtCameraPlugin:
         )]
         return result
 
+    def rgb_sources(self):
+        """Read the existing RGB routes without starting or reconfiguring a camera."""
+        with self._lock:
+            sources = {}
+            for instance_id, node in self._nodes.items():
+                cfg = self._instance_configs[instance_id]
+                if cfg["channel"] != "rgb":
+                    continue
+                status = node._status_dict()
+                if status["state"] != "running" or not status["fresh"]:
+                    continue
+                serial = cfg["device_path"].removeprefix("realsense://")
+                sources[instance_id] = {
+                    "name": status.get("device_name") or instance_id,
+                    "topic": self._topic(instance_id, "rgb")[0]["topic"],
+                    "frame_id": stream_semantics(self._namespace, serial, "rgb")["frame_id"],
+                    "generation": self._generations[instance_id],
+                    "fps": status.get("fps"),
+                    "last_frame_age_s": status.get("last_frame_age_s"),
+                }
+            return sources
+
     def dispatch(self, action, args):
         if args.get("_tool_name", self.PREFIX) != self.PREFIX:
             return None
