@@ -26,6 +26,7 @@ from startup import StartupChecks
 from controlled_spatial import ControlledSpatialPlugin
 from spatial_map import SpatialMap
 from base_servo import BaseServo
+from head_servo import HeadServo
 from base_limits import LINEAR_LIMIT, ANGULAR_LIMIT, SPEED_FRACTIONS
 
 
@@ -1192,7 +1193,8 @@ class KuavoBundle:
         self.startup_checks = StartupChecks(config.get('host_runtime', {}).get('enabled', True),
                                            config.get('provisioning', {}))
         self.peripherals = Peripherals(ros1, ros2_node, namespace, media_factory=media_factory,
-            camera_ensure=self.startup_checks.ensure_camera if self.startup_checks.enabled else None)
+            camera_ensure=self.startup_checks.ensure_camera if self.startup_checks.enabled else None,
+            laser_mount=config.get('sensors', {}).get('laser_mount'))
         self.speaker = Speaker(ros2_node, media_factory,
             ensure=self.startup_checks.ensure_speaker if self.startup_checks.enabled else None)
         self.microphones = Microphones(ros2_node, namespace, self.startup_checks.provisioner,
@@ -1215,6 +1217,7 @@ class KuavoBundle:
         self.spatial_map = SpatialMap(ros2_node, namespace, self.spatial.archive,
                                       self.spatial.store, self.spatial.preview_pose_updates)
         self.base_servo = BaseServo(self, ros2_node)
+        self.head_servo = HeadServo(self, ros2_node, (config.get('plugins') or {}).get('head_servo'))
         if "plugins" in config:
             plugin_config = dict(config['plugins'])
             # Preserve old deployments, but an explicit new setting wins.
@@ -1226,7 +1229,7 @@ class KuavoBundle:
                 plugin_config.setdefault('spatial_map', {'enabled': True})
             self._enabled = {name for name, cfg in plugin_config.items() if cfg.get('enabled', True)}
         else:
-            self._enabled = {"base_drive", "base_servo", "controlled_spatial", "spatial_map", "arm", "leg", "head", "speaker", "ext_mic",
+            self._enabled = {"base_drive", "base_servo", "head_servo", "controlled_spatial", "spatial_map", "arm", "leg", "head", "speaker", "ext_mic",
                              *SENSOR_CARDS, *PERIPHERAL_CARDS}
         aliases = {'loco': 'base_drive', 'camera_rgb': 'camera_left', 'camera_rgb_right': 'camera_right'}
         self._enabled = {aliases.get(name, name) for name in self._enabled if name not in ('state', 'switch_mode', 'waist', 'mic')}
@@ -1508,6 +1511,7 @@ class KuavoBundle:
                     'observed_source_age_s': time.monotonic()-source_at if source is not None else None,
                     'active_resources': owners,
                     'base_exclusive': ['base_drive', 'base_servo', 'controlled_spatial', 'remote_control'],
+                    'head_exclusive': ['head', 'head_servo'],
                     'transition': transition['action'] if transition is not None else None,
                     'transition_owner': transition.get('tool', 'shared_control') if transition else None,
                     'transition_age_s': max(0., time.monotonic() - transition['started_at'])
@@ -1619,6 +1623,7 @@ class KuavoBundle:
             if expected is not None and not self.tracker.current(*expected):
                 return {'state': 'idle'}  # An old worker cannot cancel a newer action.
             self.base_servo.mark_paused()
+            self.head_servo.mark_paused()
             self._stop_epoch += 1
             interrupted = self._transition is not None
             unresolved = self._resume_unresolved()
@@ -1713,7 +1718,8 @@ class KuavoBundle:
                 + ([self.spatial_map.tool()] if 'spatial_map' in self._enabled else [])
                 + ([self.speaker.tool()] if 'speaker' in self._enabled else [])
                 + [t for t in self.microphones.tools() if t['name'] in self._enabled]
-                + ([self.base_servo.tool()] if 'base_servo' in self._enabled else []))
+                + ([self.base_servo.tool()] if 'base_servo' in self._enabled else [])
+                + ([self.head_servo.tool()] if 'head_servo' in self._enabled else []))
 
     def start_background(self):
         self.startup_checks.start()
@@ -1739,8 +1745,15 @@ class KuavoBundle:
                 self.base_servo.preempt()
             except Exception as exc:
                 return {'state': 'error', 'error': _safe_log(str(exc))}
+        if name == 'head' and action in ('move_pos', 'zero'):
+            try:
+                self.head_servo.preempt()
+            except Exception as exc:
+                return {'state': 'error', 'error': _safe_log(str(exc))}
         if name == 'base_servo':
             return self.base_servo.dispatch(action, args)
+        if name == 'head_servo':
+            return self.head_servo.dispatch(action, args)
         if name in ('mic', 'ext_mic'):
             return self.microphones.dispatch(name, action, args)
         if name == 'speaker':
@@ -1774,6 +1787,7 @@ class KuavoBundle:
             if result.get("error"):
                 print(f"[shutdown] {_safe_log(result.get('error'))}", flush=True)
         self.base_servo.close()
+        self.head_servo.close()
         self.state.close()
         self.spatial_map.close()
         self.spatial.close()

@@ -55,3 +55,19 @@ class MountTests(unittest.TestCase):
         with self.assertRaises(ValueError):mod.Kinematics(ET.tostring(root,encoding='unicode'))
         for q in ([0.]*19,[float('nan')]*20):
             with self.assertRaises(ValueError):self.model.forward(q)
+
+    def test_planar_laser_mount_extracts_yaw_and_rejects_tilted_or_invalid_tf(self):
+        yaw = math.radians(30.0)
+        mount = mod.planar_mount_from_transform(
+            0.25, -0.02, 0.18, 0.0, 0.0, math.sin(yaw / 2.0), math.cos(yaw / 2.0))
+        self.assertAlmostEqual(mount['x'], 0.25)
+        self.assertAlmostEqual(mount['y'], -0.02)
+        self.assertAlmostEqual(mount['yaw'], yaw, places=6)
+        # Pitch tilt of 15 deg must be rejected as non-planar.
+        pitch = math.radians(15.0)
+        with self.assertRaises(ValueError):
+            mod.planar_mount_from_transform(
+                0.25, 0.0, 0.18, 0.0, math.sin(pitch / 2.0), 0.0, math.cos(pitch / 2.0))
+        # Non-unit quaternion must be rejected.
+        with self.assertRaises(ValueError):
+            mod.planar_mount_from_transform(0.25, 0.0, 0.18, 0.0, 0.0, 0.0, 2.0)
