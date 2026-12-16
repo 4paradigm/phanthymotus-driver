@@ -111,6 +111,13 @@ class TrackerTest(unittest.TestCase):
             self.assertIsNone(t.feed(raw))
         self.assertEqual(t.counts["malformed"], 3)
 
+    def test_play_state_is_not_an_asr_result(self):
+        t, _ = tracker()
+        self.assertIsNone(t.feed('{"play_state":1}'))
+        self.assertIsNone(t.feed('{"play_state":0}'))
+        self.assertEqual((t.counts["play_state"], t.counts["invalid_angle"]), (2, 0))
+        self.assertIn("wake-up mode", t.info()["message"])
+
     def test_info_hints_wake_mode_until_a_message_arrives(self):
         t, clock = tracker()
         self.assertIn("wake-up mode", t.info()["message"])
@@ -185,7 +192,10 @@ class PluginTest(unittest.TestCase):
         self.assertIsNone(self.plugin.dispatch("turn", {}))
 
     def test_dds_message_publishes_fresh_direction(self):
-        FakeSubscriber.last.cb(types.SimpleNamespace(data_=asr(angle=0)))
+        # The bundled SDK's String_ dataclass names its field `data`.
+        idl = (ROOT / "unitree_sdk2py/idl/std_msgs/msg/dds_/_String_.py").read_text()
+        self.assertIn("    data: str", idl)
+        FakeSubscriber.last.cb(types.SimpleNamespace(data=asr(angle=0)))
         self.assertEqual(self.node.published[-1]["angle_deg"], 90.0)
         self.assertEqual(self.node.published[-1]["side"], "left")
 

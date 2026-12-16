@@ -34,7 +34,7 @@ DEFAULT_STALE_AFTER_S = 3.0
 DEFAULT_MIN_CONFIDENCE = 0.0
 # Beyond this many degrees off the array normal the speaker is called a side.
 CENTER_TOLERANCE_DEG = 15.0
-NO_MESSAGE_HINT = ("no rt/audio_msg received: switch the G1 microphone to wake-up "
+NO_MESSAGE_HINT = ("no ASR result on rt/audio_msg yet: switch the G1 microphone to wake-up "
                    "mode with the app or remote, and check vui_service >= 2.0.3.8")
 
 
@@ -76,7 +76,7 @@ class SoundDirectionTracker:
         self._last = None          # last fresh observation
         self._last_at = 0.0
         self._observation = {"state": "no_event"}
-        self.counts = {"received": 0, "published": 0, "duplicate": 0,
+        self.counts = {"received": 0, "asr": 0, "play_state": 0, "published": 0, "duplicate": 0,
                        "malformed": 0, "invalid_angle": 0, "low_confidence": 0}
 
     def feed(self, raw_json) -> dict | None:
@@ -90,6 +90,12 @@ class SoundDirectionTracker:
             if not isinstance(data, dict):
                 self.counts["malformed"] += 1
                 return None
+            # The same topic carries {"play_state": 0|1} for the robot's own
+            # playback; it is not an ASR result and must not count as one.
+            if "play_state" in data and "angle" not in data:
+                self.counts["play_state"] += 1
+                return None
+            self.counts["asr"] += 1
             index = data.get("index")
             if index is not None and index == self._last_index:
                 self.counts["duplicate"] += 1
@@ -148,7 +154,7 @@ class SoundDirectionTracker:
                       "parameters": {"mapping": self.mapping,
                                      "stale_after_s": self.stale_after_s,
                                      "min_confidence": self.min_confidence}}
-            if self.counts["received"] == 0:
+            if self.counts["asr"] == 0:
                 result["message"] = NO_MESSAGE_HINT
             return result
 
@@ -188,7 +194,8 @@ class SoundDirectionPlugin:
         self._pub.publish(msg)
 
     def _on_msg(self, msg) -> None:
-        observation = self._tracker.feed(getattr(msg, "data_", None))
+        # The SDK's String_ dataclass field is `data` (not the C++ `data_`).
+        observation = self._tracker.feed(getattr(msg, "data", None))
         if observation is not None:
             self._publish(observation)
 
