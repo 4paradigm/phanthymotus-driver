@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import suppress
 from dataclasses import replace
 import json
 import math
@@ -47,22 +48,27 @@ def _vector(values):
     return values
 
 
-def missing_motion_artifacts():
-    """Name the host artefacts motion needs and does not have, for `info()`.
-
-    A deployment reports this instead of refusing to start: the vendor SDK and
-    the machine ID belong to the robot, not to the image, so a Helios host or
-    test rig without them must still run joints, cameras, depth and odometry.
-    """
+def missing_native_artifacts():
+    """Report which host files are missing for the native SDK transport."""
     missing = []
     if not (INEX_SDK_DIR / "env.sh").is_file():
         missing.append(f"iNex SDK ({INEX_SDK_DIR}/env.sh)")
     if not INEX_MACHINE_ID_FILE.is_file():
         missing.append(f"machine ID ({INEX_MACHINE_ID_FILE})")
+    return missing
+
+
+def missing_motion_artifacts():
+    """Check SDK transport and the arm_control completion callback certificate."""
+    missing = missing_native_artifacts()
     certificate = os.environ.get("AGENT_CORE_CA_CERT")
     if not certificate or not Path(certificate).is_file():
         missing.append(f"Agent Core certificate ({certificate or 'AGENT_CORE_CA_CERT unset'})")
     return missing
+
+
+class NativeWorkerUnavailable(RuntimeError):
+    """The native worker closed its reply channel."""
 
 
 class InexSession:
@@ -90,7 +96,7 @@ class InexSession:
     async def open_native(self, url, side):
         self.require_lease()
         root = INEX_SDK_DIR
-        missing = missing_motion_artifacts()
+        missing = missing_native_artifacts()
         if missing:
             raise RuntimeError("native motion needs host artefacts that are not mounted: "
                                + ", ".join(missing))
@@ -117,10 +123,11 @@ class InexSession:
             line = await asyncio.wait_for(self.native_reader.readline(), 4)
         except (asyncio.TimeoutError, asyncio.CancelledError):
             if self.native.returncode is None:
-                self.native.kill()
+                with suppress(ProcessLookupError):
+                    self.native.kill()
             raise
         if not line:
-            raise RuntimeError("native iNex SDK worker exited before replying")
+            raise NativeWorkerUnavailable("native iNex SDK worker exited before replying")
         message = json.loads(line)
         if "error" in message:
             raise RuntimeError(message["error"])
@@ -180,15 +187,26 @@ class InexSession:
         await self.ready_feedback()
         self.keepalive = asyncio.create_task(self.heartbeat())
 
-    async def close(self):
+    async def close_native(self):
         if self.native_writer is not None:
             self.native_writer.close()
         if self.native is not None:
             try:
                 await asyncio.wait_for(self.native.wait(), 1)
             except asyncio.TimeoutError:
-                self.native.kill()
-                await self.native.wait()
+                if self.native.returncode is None:
+                    with suppress(ProcessLookupError):
+                        self.native.kill()
+                await asyncio.wait_for(self.native.wait(), 1)
+        self.native = self.native_reader = self.native_writer = None
+
+    async def close(self):
+        try:
+            await self.close_native()
+        finally:
+            await self._close_feedback()
+
+    async def _close_feedback(self):
         if self.keepalive is not None:
             self.keepalive.cancel()
             await asyncio.gather(self.keepalive, return_exceptions=True)
@@ -486,6 +504,10 @@ class InexJointController:
     def acquire(self, side):
         if self._session is not None:
             raise RuntimeError("iNex session already in use")
+        missing = self.motion_artifacts()
+        if missing:
+            raise RuntimeError("native motion needs host artefacts that are not mounted: "
+                               + ", ".join(missing))
         self._loop = asyncio.new_event_loop()
         self._thread = threading.Thread(target=self._loop.run_forever, name="helios-inex", daemon=True)
         self._thread.start()

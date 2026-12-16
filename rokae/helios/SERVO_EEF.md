@@ -24,6 +24,8 @@ ServoL 只向选定臂发送目标（左臂 `part=1`，右臂 `part=2`）。按 
 
 进入 ServoL 后，若 250 ms 内未收到首条有效目标，或已接收的指令或观测到期，驱动立即进入停止流程。`info.watchdog_reason` 记录超时原因，`stop_confirmed` 单独记录停止确认结果。
 
+如果 SDK 工作进程断开，驱动先通过 HMI 制动并确认停稳。仍需清除 ServoL 模式时，驱动在原租约内重建 SDK 连接，再核对停稳和模式退出。驱动关闭会等待该流程结束，超时或停机未确认时会记录原因。
+
 ## 镜像依赖
 
 `servo_eef.py` 在加载时导入 `common.control`。Dockerfile 将 `__init__.py`、`descriptor.py`、`rotation.py` 和 `sink.py` 复制到 `/driver/common/control/`，提供控制描述、姿态计算及指令校验。即使卡片默认关闭，加载驱动也需要这些模块。镜像仅增加少量 Python 源码，不新增软件包、基础镜像或大型制品。

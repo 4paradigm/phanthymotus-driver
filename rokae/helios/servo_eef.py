@@ -1,6 +1,7 @@
 """Single-arm Motus TCP stream backed by the installed iNex ServoL SDK."""
 
 import asyncio
+from copy import deepcopy
 import json
 import math
 import os
@@ -14,7 +15,7 @@ from .feedback import validate_url
 from .inex_sdk_rpc import SERVO_PERIOD_S
 from .joint_controller import (
     ESTOP, JOINT, LEASE_HEARTBEAT_S, PARTS, PLAN, SYSTEM, InexSession,
-    missing_motion_artifacts,
+    NativeWorkerUnavailable, missing_native_artifacts,
 )
 from .joint_move import STATIONARY_SPEED_DEG_S, finite
 
@@ -26,6 +27,10 @@ CARTESIAN_POSITION = 3
 FEEDBACK_TIMEOUT_S = 0.25
 MODE_CONFIRM_TIMEOUT_S = 1.5
 COMMAND_TIMEOUT_MS = 250
+STANDSTILL_TIMEOUT_S = 4.0
+STOP_CLEANUP_TIMEOUT_S = 40.0
+CARD_STOP_TIMEOUT_S = 12.0
+DRIVER_STOP_TIMEOUT_S = 55.0
 POSE_NAMES = ("x", "y", "z", "qx", "qy", "qz", "qw")
 # Bound the first deployment to a small neighbourhood of its measured start.
 MAX_TRAVEL_M = 0.05
@@ -181,6 +186,15 @@ class ServoSession(InexSession):
         super().__init__(side)
         self.side = side
         self.restore_profile = None
+        self.native_transport_lost = False
+
+    async def exchange_native(self, action, args):
+        try:
+            return await super().exchange_native(action, args)
+        except (NativeWorkerUnavailable, OSError, asyncio.TimeoutError, asyncio.CancelledError):
+            # A late reply on this channel cannot be matched to another request.
+            self.native_transport_lost = True
+            raise
 
     async def read(self):
         async with self.lock:
@@ -277,11 +291,13 @@ class ServoSession(InexSession):
         raise TimeoutError(f"iNex {self.group} did not confirm plan_mode={mode}, profile={profile} "
                            f"(last plan_mode={observed_mode!r}, profile={observed_profile!r})")
 
-    async def enter(self):
+    async def enter(self, cancelled):
         async with self.lock:
             await self.ready_feedback()
             await self.renew_lease()
             self.check(streaming=False)
+            if cancelled.is_set():
+                return
             profile = self.messages[SYSTEM][1]["profile"]
             if self.messages[PLAN][1][self.group]["plan_mode"] == SERVO_L_MODE:
                 # A previous owner can leave an idle ServoL planner behind.
@@ -289,11 +305,15 @@ class ServoSession(InexSession):
                 await self.exchange_native("servo_l_idle", ())
                 await self.confirm_plan_mode(0, profile)
                 self.check(streaming=False)
+                if cancelled.is_set():
+                    return
             # A write whose reply is lost can still switch the profile or arm ServoL.
             # Publish the cleanup marker only after the last read-only preflight.
             self.restore_profile = profile
             if profile == JOINT_POSITION:
                 await self.rpc("robot/set_motion_profile", {"part": self.part, "profile": CARTESIAN_POSITION})
+                if cancelled.is_set():
+                    return
             await self.exchange_native("servo_l_mode", ())
             await self.confirm_plan_mode(SERVO_L_MODE, CARTESIAN_POSITION)
             self.check(streaming=True)
@@ -310,28 +330,57 @@ class ServoSession(InexSession):
         await asyncio.wait_for(self.exchange_native("servo_l_target", (pose, deadline)), remaining)
         return True
 
-    async def stop_stream(self):
+    @staticmethod
+    def _at_standstill(sample):
+        return (sample.state in ("idle", "fault")
+                and max(map(abs, sample.velocities_deg_s)) <= STATIONARY_SPEED_DEG_S)
+
+    async def _exit_servo_mode(self, url):
+        if not self.native_transport_lost:
+            await self.renew_lease()
+            try:
+                await self.exchange_native("servo_l_idle", ())
+                return
+            except (NativeWorkerUnavailable, OSError, asyncio.TimeoutError):
+                pass
+        # Reap the old worker before opening a clean reply channel for the idle write.
+        await self.close_native()
+        await self.renew_lease()
+        await self.open_native(url, self.side)
+        self.native_transport_lost = False
+        await self.renew_lease()
+        if not self._at_standstill(await self.sample()):
+            raise RuntimeError("iNex was not at standstill after reconnecting the SDK worker")
+        if time.monotonic() - self.lease_renewed_at >= LEASE_HEARTBEAT_S:
+            await self.renew_lease()
+        mode = self.messages[PLAN][1][self.group].get("plan_mode")
+        if mode == SERVO_L_MODE:
+            await self.exchange_native("servo_l_idle", ())
+        elif mode != 0:
+            raise RuntimeError(f"iNex planner changed to plan_mode={mode!r} during stop")
+
+    async def stop_stream(self, url):
         # Use the HMI connection so a stalled SDK worker cannot block the stop.
         async with self.lock:
             await self.renew_lease()
             await self.rpc("robot/halt", {"part": self.part, "brake_level": 0}, allow_halt_state=True)
-            deadline = time.monotonic() + 4
+            deadline = time.monotonic() + STANDSTILL_TIMEOUT_S
             stable = 0
             while stable < 3:
                 sample = await self.sample(deadline=deadline)
-                stable = (stable + 1 if sample.state in ("idle", "fault")
-                          and max(map(abs, sample.velocities_deg_s)) <= STATIONARY_SPEED_DEG_S else 0)
-                if time.monotonic() >= deadline:
+                stable = stable + 1 if self._at_standstill(sample) else 0
+                now = time.monotonic()
+                if now >= deadline:
                     raise TimeoutError("ServoL halt did not reach standstill")
-                if time.monotonic() - self.lease_renewed_at >= LEASE_HEARTBEAT_S:
-                    await self.renew_lease()
+                if stable < 3 and now - self.lease_renewed_at >= LEASE_HEARTBEAT_S:
+                    await asyncio.wait_for(self.renew_lease(), deadline - now)
             await self.renew_lease()
             await self.rpc("robot/set_motion_profile", {"part": self.part, "profile": self.restore_profile})
             await self.sample()
             if self.messages[PLAN][1].get(self.group, {}).get("plan_mode") == SERVO_L_MODE:
                 # Reapplying the same Cartesian profile can leave the plan mode unchanged.
                 # Standstill is already confirmed before explicitly selecting idle.
-                await self.exchange_native("servo_l_idle", ())
+                await self._exit_servo_mode(url)
             await self.confirm_plan_mode(0, self.restore_profile)
 
 
@@ -343,6 +392,12 @@ class HeliosServoEef:
         self.enabled = os.environ.get("HELIOS_SERVO_EEF_ENABLED") == "1"
         self.ros2 = ros2
         self.topic = f"/{namespace}/servo_eef/state"
+        self.outputs = [{"topic": self.topic, "format": "state/joint",
+                         "desc": "values: joint angles (rad); eef: measured TCP in command order (m, xyzw)"}]
+        self._interfaces = {}
+        for side in PARTS:
+            control = descriptor(side)
+            self._interfaces[side] = control, state_interface(control, side, self.topic)
         self.motion_gate = motion_gate
         self.session_factory = session_factory
         self.side = "left"
@@ -351,6 +406,7 @@ class HeliosServoEef:
         self.lifecycle = threading.Lock()
         self.lock = threading.Lock()
         self.cancelled = threading.Event()
+        self.shutting_down = False
         self.pending = None
         self.result = {"state": "idle"}
 
@@ -376,19 +432,17 @@ class HeliosServoEef:
         })
         definition = tool(self.PREFIX, "actuator", "Track absolute TCP targets for one Helios arm.",
                           schema, topic_in=[{"format": "control/eef", "desc": "Motus TCP targets"}],
-                          topic_out=[{"topic": self.topic, "format": "state/joint",
-                                      "desc": "values: joint angles (rad); eef: measured TCP in command order (m, xyzw)"}])
+                          topic_out=deepcopy(self.outputs))
         definition["configSchema"] = {"type": "object", "properties": {
             "side": {"type": "string", "enum": list(PARTS), "default": "left", "title": "Arm"}}}
         return definition
 
     def info(self):
         with self.lock:
-            control = descriptor(self.side)
+            control, state = self._interfaces[self.side]
             return {**self.result, "enabled": self.enabled, "side": self.side,
-                    "input_topic": self.input_topic, "topic_out": self.get_tool()["topic_out"],
-                    "control_interface": control,
-                    "state_interface": state_interface(control, self.side, self.topic)}
+                    "input_topic": self.input_topic, "topic_out": deepcopy(self.outputs),
+                    "control_interface": deepcopy(control), "state_interface": deepcopy(state)}
 
     def _report(self, **fields):
         with self.lock:
@@ -441,18 +495,20 @@ class HeliosServoEef:
         self.node = node
         self.input_topic = topic
 
-    def _pause(self):
+    def _pause(self, timeout=CARD_STOP_TIMEOUT_S):
         self.cancelled.set()
         if self.thread is not None:
-            self.thread.join(timeout=12)
+            self.thread.join(timeout=timeout)
             if self.thread.is_alive():
-                return {"state": "error", "reason": "ServoL stop is still unconfirmed", "stop_confirmed": False}
+                result = {"state": "error", "reason": "ServoL stop is still unconfirmed", "stop_confirmed": False}
+                self._report(**result)
+                return result
             self.thread = None
         result = self.info()
         return result if result["state"] in ("error", "idle", "paused") else {**result, "state": "paused"}
 
-    def _stop(self):
-        result = self._pause()
+    def _stop(self, timeout=CARD_STOP_TIMEOUT_S):
+        result = self._pause(timeout)
         if self.thread is None and self.node is not None:
             self.ros2.executor_core.remove_node(self.node)
             self.node.destroy_node()
@@ -464,13 +520,25 @@ class HeliosServoEef:
                 "reason": result.get("reason")}
 
     def stop(self):
-        with self.lifecycle:
-            return self._stop()
+        deadline = time.monotonic() + DRIVER_STOP_TIMEOUT_S
+        self.shutting_down = True
+        self.cancelled.set()
+        if not self.lifecycle.acquire(timeout=DRIVER_STOP_TIMEOUT_S):
+            raise RuntimeError("ServoL shutdown timed out waiting for a lifecycle action")
+        try:
+            result = self._stop(max(0, deadline - time.monotonic()))
+            if result["stop_confirmed"] is False:
+                raise RuntimeError(result["reason"] or "ServoL shutdown could not confirm stop")
+            return result
+        finally:
+            self.lifecycle.release()
 
     def dispatch(self, action, args):
         if action in ("info", self.PREFIX):
             return self.info()
         with self.lifecycle:
+            if self.shutting_down and action in ("start", "resume"):
+                return {"state": "unavailable", "reason": "servo_eef driver is shutting down"}
             if action in ("stop", "stop_and_disconnect"):
                 return self._stop()
             if action == "pause":
@@ -494,7 +562,7 @@ class HeliosServoEef:
                 return None
             if not self.enabled:
                 return {"state": "unavailable", "reason": "HELIOS_SERVO_EEF_ENABLED is off"}
-            missing = missing_motion_artifacts()
+            missing = missing_native_artifacts()
             if missing:
                 return {"state": "unavailable", "reason": ", ".join(missing)}
             topic = args.get("input_topic")
@@ -521,7 +589,7 @@ class HeliosServoEef:
     def _publish(self, session, pose):
         from std_msgs.msg import String
 
-        state = state_interface(descriptor(self.side), self.side, self.topic)
+        _, state = self._interfaces[self.side]
         joints = state["fields"]["values"]
         tcp = state["fields"]["eef"]
         joint = session.messages[JOINT][1].get("pos", {}).get(session.group)
@@ -566,7 +634,8 @@ class HeliosServoEef:
         sink = None
 
         def new_sink(pose):
-            candidate = ControlSink(descriptor(self.side), lambda *_: None,
+            control, _ = self._interfaces[self.side]
+            candidate = ControlSink(control, lambda *_: None,
                                     require_observation=True,
                                     hold_on_command_expiry=True,
                                     min_stamp_ms=int(time.time() * 1000),
@@ -631,10 +700,14 @@ class HeliosServoEef:
                     acquired = True
                     self._report(state="preparing")
                     await session.acquire_lease()
+                    if self.cancelled.is_set():
+                        break
                     await session.open_native(self.url, self.side)
                     if self.cancelled.is_set():
                         break
-                    await session.enter()
+                    await session.enter(self.cancelled)
+                    if self.cancelled.is_set():
+                        break
                     entered = True
                     pose = await session.read()
                     if pose is None:
@@ -656,10 +729,13 @@ class HeliosServoEef:
             try:
                 if session.restore_profile is not None:
                     try:
-                        await session.stop_stream()
+                        await asyncio.wait_for(session.stop_stream(self.url), STOP_CLEANUP_TIMEOUT_S)
                     except Exception as exc:
                         self._report(stop_confirmed=False)
-                        raise RuntimeError(f"ServoL stop unconfirmed, check iNex HMI: {exc}") from exc
+                        detail = str(exc) or type(exc).__name__
+                        if not str(exc) and isinstance(exc, (asyncio.TimeoutError, TimeoutError)):
+                            detail = "timed out waiting for stop cleanup"
+                        raise RuntimeError(f"ServoL stop unconfirmed, check iNex HMI: {detail}") from exc
                     self._report(stop_confirmed=True)
             finally:
                 try:
