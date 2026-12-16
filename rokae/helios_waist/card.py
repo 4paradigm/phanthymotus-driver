@@ -71,6 +71,12 @@ class WaistCard:
         self.auto_power_on = bool(config.get("auto_power_on", False))
         self.async_actions = bool(config.get("async_actions", True))
         self.motion_timeout = float(config.get("motion_timeout_s", 60))
+        # Acquire (20s) + bounded motion (timeout + 20s) + release/cleanup
+        # (15s) + response-sent wait (10s), with the configured 150s floor.
+        self.completion_timeout = max(
+            float(config.get("completion_timeout_s", 150)),
+            20 + (self.motion_timeout + 20) + 15 + 10,
+        )
         self._lock = threading.Lock()
         self._accepting = True
         self._active = False
@@ -210,7 +216,11 @@ class WaistCard:
                 ),
                 "set_zero_waist": (["speed", "confirm_move"], "Move the waist yaw axis to 0 degrees"),
                 "set_zero_leg": (["speed", "confirm_move"], "Move the leg lift to height 0"),
-                "stop_motion": ([], "Stop the current waist motion and wait until it settles"),
+                "stop_motion": (
+                    [],
+                    "Request cancellation of the current waist motion; the original "
+                    "action's completion reports the final result",
+                ),
                 "power_on": (["confirm_move"], "Power on the body group without changing robot mode"),
                 "power_off": (["confirm_move"], "Power off the body group"),
                 "start": ([], "Start the waist card without sending any motion"),
@@ -222,7 +232,7 @@ class WaistCard:
         schema["x-is-dangerous"] = True
         schema["x-completion"] = {
             "actions": list(LONG_ACTIONS),
-            "timeout": self.motion_timeout + 45,
+            "timeout": self.completion_timeout,
         }
         schema["x-hooks"] = {
             "on_interrupt_motion": {"action": "stop_motion", "params": {}}
@@ -260,7 +270,10 @@ class WaistCard:
                 "params": ["speed", "confirm_move"],
                 "description": "Move leg lift to height zero",
             },
-            "stop_motion": {"params": [], "description": "Stop waist motion"},
+            "stop_motion": {
+                "params": [],
+                "description": "Request stop; final result comes from the original action completion",
+            },
             "power_on": {"params": ["confirm_move"], "description": "Power on the body group"},
             "power_off": {"params": ["confirm_move"], "description": "Power off the body group"},
             "start": {"params": [], "description": "Start the waist card without sending motion"},

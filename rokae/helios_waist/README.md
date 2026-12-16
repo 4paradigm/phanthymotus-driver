@@ -23,7 +23,7 @@ speed can reach `100%`, while `move_waist` / `rel_waist` remain capped at `10%`.
 | `rotate_relative` | `angle`, `speed`, `confirm_move=true` | relative waist yaw offset; speed up to 100% |
 | `set_zero_waist` | `speed`, `confirm_move=true` | move the waist yaw axis to 0 degrees |
 | `set_zero_leg` | `confirm_move=true` | move the lift to height 0 |
-| `stop_motion` | none | halt the body path and clear the body queue |
+| `stop_motion` | none | request stop; final result comes from the original action completion |
 | `start` / `stop` | none | card lifecycle only |
 
 All card descriptions and parameter notes are in English. Each `j1..j4`
@@ -39,7 +39,9 @@ than as invalid parameters. Invalid arguments to a supported action (missing
 `confirm_move`, non-finite axis, out-of-range speed) still raise a parameter error
 (`-32602`). This follows the driver plugin dispatch contract.
 
-The controller is the soft-limit authority: motion validates every target
+The completion timeout is sized for the bounded acquisition, motion, cleanup
+and response-sent budget; `stop_motion` is an asynchronous stop request, not a
+stationary confirmation.
 against `robot/get_soft_limits(part=BODY)` at call time. The leg-lift
 interpolation endpoints are configurable through `leg_height_zero_deg` and
 `leg_height_max_deg`; `waist_yaw_index` selects the axis zeroed by

@@ -759,6 +759,30 @@ def test_rotation_requires_confirmation(waist):
     backend.acquire.assert_not_called()
 
 
+def test_completion_timeout_covers_bounded_waist_budget(waist):
+    plugin, _ = waist
+    schema = plugin.get_tool()["inputSchema"]
+    required = 20 + (plugin.motion_timeout + 20) + 15 + 10
+    assert schema["x-completion"]["timeout"] >= required
+    assert schema["x-completion"]["timeout"] >= 150
+
+
+def test_stop_motion_is_documented_as_async_request(waist):
+    plugin, backend = waist
+    plugin._active = True
+    plugin._job = {
+        "action": "move_waist",
+        "cancel": threading.Event(),
+        "action_id": "rokae_waist_move_waist_x",
+        "response_sent": threading.Event(),
+    }
+    result = plugin.dispatch("stop_motion", {})
+    assert result == {"state": "stopping"}
+    description = plugin.get_tool()["inputSchema"]["x-action-params"]["stop_motion"]["description"]
+    assert "Request stop" in description
+    assert "original action completion" in description
+
+
 def test_all_async_actions_are_declared_for_completion(waist):
     plugin, _ = waist
     schema = plugin.get_tool()["inputSchema"]
