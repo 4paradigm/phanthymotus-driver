@@ -80,14 +80,16 @@ RUN gst-inspect-1.0 v4l2src >/dev/null && gst-inspect-1.0 jpegenc >/dev/null \
     && /bin/bash -c 'source /opt/ros/humble/setup.bash && source /audio_ws/install/setup.bash && python3 -c "import rokae.helios.main; import rclpy; from audio_msgs.msg import AudioChunk"'
 CMD ["/bin/bash", "-c", "source /opt/ros/humble/setup.bash && source /audio_ws/install/setup.bash && exec python3 -m rokae.helios.main"]
 
-# Explicit target only. The final stage inherits the standard runtime directly.
+# Keep the standard runtime available as an explicit, card-free target.
+FROM helios-runtime AS production
+
+# TEST BRANCH ONLY: Bot builds the last stage unless a target is specified.
 FROM helios-runtime AS servo-validation
+LABEL org.opencontainers.image.description="Helios ServoL validation only - not for production"
 COPY servo_eef.py eef_test_source.py validation_main.py /driver/rokae/helios/
 COPY common/control/__init__.py common/control/descriptor.py common/control/rotation.py common/control/sink.py /driver/common/control/
 RUN printf '\n  - {name: servo_eef, type: actuator}\n  - {name: eef_test_source, type: actuator}\n' >> /driver/rokae/helios/driver.yaml \
     && sed -i '/^  environment:/a\    - HELIOS_SERVO_EEF_ENABLED=${HELIOS_SERVO_EEF_ENABLED:-0}' /deploy/service.yml \
     && grep -q 'HELIOS_SERVO_EEF_ENABLED=' /deploy/service.yml \
-    && /bin/bash -c 'source /opt/ros/humble/setup.bash && source /audio_ws/install/setup.bash && python3 -c "import rokae.helios.validation_main"'
+    && /bin/bash -c 'source /opt/ros/humble/setup.bash && source /audio_ws/install/setup.bash && python3 -m rokae.helios.validation_main --check'
 CMD ["/bin/bash", "-c", "source /opt/ros/humble/setup.bash && source /audio_ws/install/setup.bash && exec python3 -m rokae.helios.validation_main"]
-
-FROM helios-runtime AS production

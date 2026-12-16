@@ -4,7 +4,7 @@
 
 画布中 `eef_test_source.stop_sending`（停止发送）取消当前测试和预览，仅停止后续发包。接收端使用 `servo_eef.pause`，画布关闭卡片时会请求退订。
 
-仅在独立的 `servo-validation` 构建目标中打包并注册两张卡。构建时使用仓库准备好的 Helios 上下文和 `--target servo-validation`，使用独立测试标签。默认目标 `production` 不含两张卡。普通 Bot 构建不会自动选择专用目标。专用目标仍默认禁用 ServoL，只有经授权的隔离验收部署可显式设置 `HELIOS_SERVO_EEF_ENABLED=1`。在数据源的 `receiver.timing` 或接收端 `info.timing` 查看本会话指标。
+仅在联调分支，Bot 不指定目标时默认构建最后一阶段 `servo-validation`，镜像包含两张卡，并在构建时核对目录、接口及默认状态。该分支仅供隔离验收，勿合并或发布。显式构建 `production` 和正式分支均不含两张卡。联调镜像默认禁用 ServoL，只有经授权的隔离验收部署可显式设置 `HELIOS_SERVO_EEF_ENABLED=1`。在数据源的 `receiver.timing` 或接收端 `info.timing` 查看本会话指标。
 
 1. 先单独使用 `eef_test_source`，选 `preview` 并执行 `run_test`。在 `info` 中查看 `sample` 和 `sent=0`；预览不发布消息。
 2. 在受控验收环境确认 `receiver.enabled=true`，连接 `eef_test_source` 的 `control/eef` 输出到 `servo_eef` 的输入。无需回接状态线，源卡从同一进程读取选定臂的实际 TCP。

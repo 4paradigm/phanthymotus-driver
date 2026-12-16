@@ -117,7 +117,7 @@ def test_canvas_stop_sending_cancels_preview_and_active_stream(pair, terminal_st
     assert receipt(source)["state"] == "cancelled"
 
 
-def test_validation_bundle_only_registers_both_cards_in_explicit_target(monkeypatch):
+def test_validation_bundle_registers_both_cards_with_motion_disabled(monkeypatch):
     import sys
     from common import logsafe
     from common.vendor_runtime import DriverBundle
