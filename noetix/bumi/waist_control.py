@@ -6,10 +6,25 @@ import json
 import math
 import sys
 import threading
+import time
 from uuid import uuid4
 
 
 CARD = "waist_control"
+
+# Right-positive absolute targets. Only the simulation consumes these plans.
+LOOKS = {
+    "look_left": ("向左看", "“往左边看看”“转头看向左边”时用，向机器人自身左侧看", (-30.,)),
+    "look_right": ("向右看", "“往右边看看”“转头看向右边”时用，向机器人自身右侧看", (30.,)),
+    "look_around": ("环视周围", "“环视周围”“左右看看”时调用一次，依次左看、右看、回正", (-30., 30., 0.)),
+    "look_forward": ("看向前方", "“看向正前方”“把头转回来”时用，朝前看", (0.,)),
+}
+
+
+def preview_angles(action, args):
+    if action in LOOKS:
+        return LOOKS[action][2]
+    return (target_angle(action, args.get("angle_deg")),)
 
 
 def target_angle(mode, value):
@@ -46,7 +61,8 @@ class WaistControlPlugin:
     PREFIX = CARD
 
     def __init__(self, plugin_config, namespace, executor, high_ctrl=None,
-                 *, session_factory=None):
+                 *, session_factory=None, chassis_busy=None):
+        self._chassis_busy = chassis_busy
         self._backend = plugin_config.get("backend", "simulation")
         if self._backend not in ("simulation", "sdk"):
             raise ValueError("waist backend must be simulation or sdk")
@@ -77,9 +93,11 @@ class WaistControlPlugin:
             "name": self.PREFIX, "title": "Bumi 转腰控制", "type": "actuator",
             "multiInstance": False, "topic_in": [], "topic_out": [],
             "description": ("Bumi 转腰控制。输入腰部绝对角度 [-90,90] 度，右转为正。"
-                            "拖入画布后选择 action。check 只读检查真机反馈，run 执行输入角度，reset 回正。"
-                            + ("当前为 SDK 台架模式，涉及全部 21 个关节，每次执行前须人工确认。"
-                               if sdk else "转腰与回正当前仅模拟，不向机器人发送指令。")),
+                            "当前为 SDK 台架模式，涉及全部 21 个关节，每次执行前须人工确认。"
+                            if sdk else
+                            "Bumi 转腰看向指定方向，当前仅模拟，不驱动真机、不采集画面。"
+                            "仅响应明确的朝向请求，不用于否定、询问能力、走动或整机转向。"
+                            "每次动作自动检查静止站姿，失败时说明原因，不改用底盘或自动起身。"),
             "inputSchema": {
                 "type": "object", "required": ["action"],
                 "properties": {
@@ -102,11 +120,23 @@ class WaistControlPlugin:
                     "reset": {"params": [], "description": "忽略输入角度并回正到 0°"},
                 },
                 "x-completion": {"actions": ["check"], "timeout": 15},
-                "x-is-dangerous": True, "x-resource": ["base", "joints"],
+                "x-is-dangerous": True, "x-resource": ["base", "joints", "waist"],
                 "x-hooks": {"on_interrupt_all": {"action": "stop"},
                             "on_interrupt_motion": {"action": "stop"}},
             },
         }
+        if self._backend == "simulation":
+            schema = tool["inputSchema"]
+            actions = schema["properties"]["action"]
+            params = schema["x-action-params"]
+            params["run"].update(required=["angle_deg"],
+                                 description="仅用于明确指定绝对腰角的模拟请求，右正左负")
+            params["reset"]["description"] = "仅用于明确要求重置腰角，模拟回零"
+            for name, (title, description, _) in LOOKS.items():
+                actions["enum"].append(name)
+                actions["oneOf"].append({"const": name, "title": f"{name} · 模拟{title}"})
+                params[name] = {"params": [], "description": description}
+            schema["x-completion"]["actions"].extend(["run", "reset", *LOOKS])
         if self._backend == "read_only":
             tool["description"] = "旧 SDK 写入配置已停用。请选择 check，只读检查真机反馈。"
             schema = tool["inputSchema"]
@@ -173,7 +203,10 @@ class WaistControlPlugin:
         if check:
             parts.insert(0, f"上次检查（{check['state']}）" + check["message"])
         if last and last.get("state") == "simulated":
-            parts.append(f"上次模拟目标 {last['requested_angle_deg']:.2f}°。")
+            path = " → ".join(f"{v:.2f}°" for v in last["sequence_deg"])
+            parts.append(f"上次模拟目标 {path}（{last['action']}），未驱动真机。")
+        elif last and last.get("error"):
+            parts.append(f"上次请求未执行：{last['error']}")
         if check:
             return " ".join(parts)
         if "workmode" in feedback:
@@ -231,10 +264,23 @@ class WaistControlPlugin:
         except Exception as exc:
             print(f"[{CARD}] ACP callback failed for {action_id}: {exc}", file=sys.stderr, flush=True)
 
-    def _check(self, response_sent):
-        # A check never acquires a controller. Share admission with both motion
-        # actions, including a sender whose close failed and needs another stop.
-        flags = {"action": "check", "hardware_command": False,
+    def _conflict(self):
+        # External state can veto, never authorise, a preview. No mode changes.
+        try:
+            if self._chassis_busy is not None and self._chassis_busy() is not False:
+                return "底盘或身体动作占用中"
+            if self._high is not None:
+                mode = self._high.get_mode()
+                if type(mode) is not int or mode != 2:
+                    return "高层控制器未处于模式 2"
+        except Exception:
+            return "无法核对底盘状态"
+        return None
+
+    def _capture_for(self, action, angles, response_sent):
+        # The diagnostic and every Canvas/DecisionCore preview share one slot.
+        # No previous check, controller cache or caller-supplied posture is trusted.
+        flags = {"action": action, "hardware_command": False,
                  "position_verified": False, "standing_waist_supported": False}
         with self._lock:
             if self._busy or (self._backend == "sdk" and self._session is not None):
@@ -244,43 +290,90 @@ class WaistControlPlugin:
             self._last_check = None
             self._trace = None
             self._state = "running"
-            self._action_id = action_id = f"waist_check_{uuid4().hex}"
+            if angles:
+                self._last = None
+                flags["backend"] = "simulation"
+            prefix = "waist_preview" if angles else "waist"
+            self._action_id = action_id = f"{prefix}_{action}_{uuid4().hex}"
             try:
                 threading.Thread(target=self._read_status,
-                                 args=(action_id, cancel, flags, response_sent),
+                                 args=(action_id, cancel, flags, response_sent, angles, self._generation),
                                  name=action_id, daemon=False).start()
             except Exception:
                 self._check_cancel = self._action_id = None
                 self._busy = False
                 self._state = "error"
                 return {"state": "error", "error": "无法启动只读检查。未下发动作。", **flags}
-            return {"message": "正在只读检查，不发动作。约 4 秒后点卡片右上角详情查看结果。",
+            message = ("正在检查站姿，通过后仅模拟。不会驱动机器人或获取画面。"
+                       if angles else "正在只读检查，不发动作。")
+            return {"message": message + "约 4 秒后点卡片右上角详情查看结果。",
                     "state": "queued", "action_id": action_id, **flags}
 
-    def _read_status(self, action_id, cancel, flags, response_sent):
+    def _preview(self, report, angles, cancel, generation):
+        screen = report.get("standing_screen") or {}
+
+        def refuse(reason, detail):
+            return {"state": "error", "reason": reason,
+                    "error": f"{detail.rstrip('。')}。未完成模拟，未驱动真机。"}
+
+        if report.get("state") != "sampled":
+            return {"state": "error", "reason": report.get("reason", "STANDING_REQUIRED"),
+                    "error": report.get("message") or "反馈质量不合格，未驱动真机。"}
+        if screen.get("passed") is not True:
+            return refuse("STANDING_REQUIRED", screen.get("reason") or "无法确认站姿")
+        received = screen.get("last_arrival_ns")
+        for angle in angles:
+            if cancel.is_set():
+                return {"state": "cancelled"}
+            conflict = self._conflict()
+            if conflict:
+                return refuse("MOTION_CONFLICT", conflict)
+            # steady_clock in the Linux reader and time.monotonic_ns use
+            # CLOCK_MONOTONIC. Do not interpret the vendor's motor timestamp.
+            if type(received) is not int or not 0 <= time.monotonic_ns() - received <= 500_000_000:
+                return refuse("STALE_STATUS", "站姿读数过期或时钟异常")
+            result = self._move(angle, generation)
+            if result.get("state") != "simulated" or result.get("hardware_command") is not False:
+                return refuse("SIMULATION_FAILED", "模拟失败")
+        return {**result, "requested_angle_deg": angles[-1], "sequence_deg": list(angles)}
+
+    def _read_status(self, action_id, cancel, flags, response_sent, angles, generation):
         trace = None
         try:
             from waist_check import capture
-            report, trace = capture(cancel)
+            conflict = self._conflict() if angles else None
+            if conflict:
+                report = {"state": "unavailable", "reason": "MOTION_CONFLICT",
+                          "message": f"{conflict}，未采集。"}
+            else:
+                report, trace = capture(cancel)
         except Exception:
             report = {"state": "unavailable", "reason": "CHECK_FAILED",
                       "message": "只读检查失败。未下发动作，请核对采集组件。"}
+        if angles:
+            try:
+                preview = self._preview(report, angles, cancel, generation)
+            except Exception:
+                preview = {"state": "error", "reason": "SIMULATION_FAILED",
+                           "error": "站姿检查或模拟异常，未驱动真机。"}
         with self._lock:
             self._check_cancel = self._action_id = None
             self._busy = False
             if cancel.is_set():
                 status = "cancelled"
-                result = {"state": "cancelled", "message": "已取消只读检查。",
+                result = {"state": "cancelled", "message": "已取消，未驱动真机。",
                           "action_id": action_id, **flags}
             else:
-                # A flagged sample is still a completed diagnostic, never a
-                # successful motion. Report collection failures to ACP as errors.
-                status = "completed" if report["state"] in ("sampled", "attention") else "error"
-                self._state = "ready"
                 self._last_check = result = {**report, **flags, "action_id": action_id}
                 self._trace = trace
-            # Transfer ownership before waiting on HTTP. stop() or the next
-            # check must be able to remove the trace even if ACP is blocked.
+                if angles:
+                    self._last = result = {**preview, **flags, "action_id": action_id}
+                    status = "completed" if result["state"] == "simulated" else "error"
+                    self._state = result["state"]
+                else:
+                    status = "completed" if report["state"] in ("sampled", "attention") else "error"
+                    self._state = "ready"
+            # Release private data before waiting for HTTP or the ACP callback.
             trace = None
         self._complete(response_sent, action_id, status, result)
 
@@ -292,7 +385,7 @@ class WaistControlPlugin:
         if action == "stop":
             return self.stop()
         if action == "check":
-            return self._check(response_sent)
+            return self._capture_for(action, (), response_sent)
         if action == "info":
             with self._lock:
                 status = self._status()
@@ -311,7 +404,7 @@ class WaistControlPlugin:
         if action in ("config", "execute"):
             return {"state": "error", "error": "卡片已更新，请刷新并在画布的 action 中选择 run 或 reset。",
                     "position_verified": False, "hardware_command": False}
-        if action not in ("run", "reset"):
+        if action not in ("run", "reset", *LOOKS):
             return None
         if self._backend == "read_only":
             return {"state": "error", "hardware_command": False, "position_verified": False,
@@ -319,84 +412,88 @@ class WaistControlPlugin:
         if args.get("backend", self._backend) != self._backend:
             return {"state": "error", "hardware_command": False, "position_verified": False,
                     "backend": self._backend, "error": "请求的后端不可用。地面站立转腰未启用。"}
-        if self._backend == "sdk":
-            if args.get("confirm") is not True:
-                return {"state": "error", "hardware_command": False,
-                        "error": "SDK motion requires explicit human confirmation (confirm=true) for each action"}
-            if not self._bench_enabled:
-                return {"state": "error", "hardware_command": False,
-                        "error": "SDK mode requires supported_low_level_bench=true and exclusive low-level control"}
-            if self._high is None:
-                return {"state": "error", "hardware_command": False, "error": "controller state unavailable"}
+        if self._backend == "simulation":
+            angles = preview_angles(action, args)
+            return self._capture_for(action, angles, response_sent)
+        if action in LOOKS:
+            return {"state": "error", "hardware_command": False, "error": "该动作仅支持模拟。"}
+        return self._dispatch_bench(action, args, response_sent)
+
+    def _dispatch_bench(self, action, args, response_sent):
+        # Only available to the injected offline protocol tests.
+        if self._backend != "sdk":
+            raise RuntimeError("unsupported waist backend")
+        if args.get("confirm") is not True:
+            return {"state": "error", "hardware_command": False,
+                    "error": "SDK motion requires explicit human confirmation (confirm=true) for each action"}
+        if not self._bench_enabled:
+            return {"state": "error", "hardware_command": False,
+                    "error": "SDK mode requires supported_low_level_bench=true and exclusive low-level control"}
+        if self._high is None:
+            return {"state": "error", "hardware_command": False, "error": "controller state unavailable"}
         with self._lock:
             if self._busy:
                 return {"state": "busy", "hardware_command": False}
-            if self._backend == "sdk" and self._session is not None:
+            if self._session is not None:
                 return {"state": "error", "control_released": False, "hardware_command": False,
                         "error": "Previous SDK session has not closed. Retry stop before executing."}
             angle = target_angle(action, args.get("angle_deg"))
             generation = self._generation
             self._busy = True
             self._state = "running"
-        if self._backend == "sdk":
-            # Refuse unsafe modes before assigning an ID: a fast refusal
-            # must not POST a terminal event before Core registers the action.
+        # Refuse unsafe modes before assigning an ID: a fast refusal
+        # must not POST a terminal event before Core registers the action.
+        try:
+            workmode = self._high.get_mode()
+        except Exception:
+            workmode = None
+        with self._lock:
+            if generation != self._generation:
+                self._busy = False
+                return {"state": "cancelled", "hardware_command": False}
+            if type(workmode) is not int or workmode != 0:
+                self._busy = False
+                self._state = "error"
+                return {"state": "error", "hardware_command": False,
+                        "error": "supported bench must be in factory enable mode (0)", "workmode": workmode}
+            action_id = f"waist_control_{uuid4().hex}"
+            self._action_id = action_id
             try:
-                workmode = self._high.get_mode()
-            except Exception:
-                workmode = None
-            with self._lock:
-                if generation != self._generation:
-                    self._busy = False
-                    return {"state": "cancelled", "hardware_command": False}
-                if type(workmode) is not int or workmode != 0:
-                    self._busy = False
-                    self._state = "error"
-                    return {"state": "error", "hardware_command": False,
-                            "error": "supported bench must be in factory enable mode (0)", "workmode": workmode}
-                action_id = f"waist_control_{uuid4().hex}"
-                self._action_id = action_id
-                try:
-                    threading.Thread(target=self._run,
-                                     args=(action, angle, generation, action_id, response_sent),
-                                     name=action_id, daemon=False).start()
-                except Exception as exc:
-                    self._busy = False
-                    self._action_id = None
-                    self._state = "error"
-                    return {"state": "error", "hardware_command": False, "error": str(exc)}
-                return {"state": "queued", "action_id": action_id, "backend": "sdk",
-                        "action": action, "requested_angle_deg": angle, "position_verified": False}
-        return self._run(action, angle, generation, None)
+                threading.Thread(target=self._run,
+                                 args=(action, angle, generation, action_id, response_sent),
+                                 name=action_id, daemon=False).start()
+            except Exception as exc:
+                self._busy = False
+                self._action_id = None
+                self._state = "error"
+                return {"state": "error", "hardware_command": False, "error": str(exc)}
+            return {"state": "queued", "action_id": action_id, "backend": "sdk",
+                    "action": action, "requested_angle_deg": angle, "position_verified": False}
 
     def _run(self, action, angle, generation, action_id, response_sent=None):
         # This worker alone owns the terminal event. Keep the slot through
         # sender shutdown so a racing stop cannot leave two live senders.
         try:
             result = self._move(angle, generation)
-            success = "completed" if action_id else "simulated"
-            if result.get("state") not in (success, "cancelled", "error"):
+            if result.get("state") not in ("completed", "cancelled", "error"):
                 raise RuntimeError("invalid waist worker terminal state")
         except Exception as exc:
             result = {"state": "error", "error": str(exc),
                       "hardware_command": None, "position_verified": False}
         with self._lock:
-            release_failed = self._backend == "sdk" and self._session is not None
+            release_failed = self._session is not None
             if release_failed:
                 result.update(state="error", control_released=False, position_verified=False)
             elif generation != self._generation:
                 result = {"state": "cancelled", "hardware_command": None, "position_verified": False}
             result = {**result, "action": action, "requested_angle_deg": angle, "backend": self._backend}
-            if action_id:
-                result["action_id"] = action_id
+            result["action_id"] = action_id
             if generation == self._generation or release_failed:
                 self._state = result["state"]
                 self._last = result
             self._busy = False
             self._action_id = None
-        if action_id:
-            self._complete(response_sent, action_id, result["state"], result)
-        return result
+        self._complete(response_sent, action_id, result["state"], result)
 
     def _move(self, angle, generation):
         with self._lock:
@@ -421,11 +518,9 @@ class WaistControlPlugin:
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Local simulated Bumi waist card")
-    parser.add_argument("--action", "--mode", choices=["run", "reset"], default="run")
+    parser.add_argument("--action", "--mode", choices=["run", "reset", *LOOKS], default="run")
     parser.add_argument("--angle-deg", type=float, default=0)
     options = parser.parse_args()
-    card = WaistControlPlugin({}, "local", None)
-    try:
-        print(json.dumps(card.dispatch(options.action, {"angle_deg": options.angle_deg}), ensure_ascii=False))
-    finally:
-        card.stop()
+    # Local plan inspection only. Never dispatch to a plugin or open a controller.
+    print(json.dumps({"state": "plan_only", "hardware_command": False,
+                      "sequence_deg": preview_angles(options.action, vars(options))}))

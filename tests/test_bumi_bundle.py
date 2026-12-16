@@ -170,3 +170,24 @@ def test_existing_bumi_plugin_loading_is_unchanged(bundle_module):
     assert [tool["name"] for tool in bundle.get_all_tools()] == [
         "loco", "loco_servo", "speaker"]
 
+
+
+def test_waist_observes_chassis_and_servo_without_preempting(bundle_module, monkeypatch):
+    cfg = _config()
+    cfg["plugins"]["waist_control"] = {"enabled": True}
+    high = FakeHighCtrl()
+    high.get_mode = lambda: 2
+    bundle = bundle_module.BumiDeviceBundle(cfg, "test", None, high, None)
+    loco, servo, waist = bundle._plugins
+    assert waist._conflict() is None
+    monkeypatch.setattr(loco, "is_moving", lambda: True)
+    assert waist._conflict()
+    monkeypatch.setattr(loco, "is_moving", lambda: False)
+    calls = []
+
+    def report(action, args):
+        calls.append(action)
+        return {"state": "running"}
+
+    monkeypatch.setattr(servo, "dispatch", report)
+    assert waist._conflict() and calls == ["info"]

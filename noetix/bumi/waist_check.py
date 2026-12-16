@@ -8,6 +8,7 @@ import statistics
 import subprocess
 import tempfile
 import time
+from types import SimpleNamespace
 
 _READER = Path(__file__).resolve().with_name("waist_status")
 _FAILURES = {
@@ -50,6 +51,72 @@ def _validate(frame):
     return waist
 
 
+class _StandingWindow:
+    """Conservative preview filter, never an assertion of contact or balance."""
+
+    # walk.default_joint_pos, in motor ID order (see SDK config/bumi_ac.yaml).
+    # Both sides use the same hip, knee and ankle references. These are not
+    # commands. Reject a seated/crouched body even if its IMU is upright.
+    _LEG = (-.149, 0., 0., .322, -.172, 0.)
+
+    def __init__(self):
+        self.reason = None
+        self.first_q = None
+        self.first_imu = None
+        self.imu_changed = False
+        self.joints_changed = False
+
+    def observe(self, frame):
+        if self.reason:
+            return
+        self.reason = self._problem(frame)
+
+    def _problem(self, frame):
+        if frame["mode"] != 2:
+            return "仅接受模式 2 下的静止站姿"
+        if not frame["stamp"]:
+            return "电机时间戳为零"
+        # Match motion_state's activity threshold and the existing IMU
+        # calibration convention (xyzw, gravity included, SI units).
+        if max(map(abs, frame["dq"])) >= .15:
+            return "关节仍在运动"
+        by_id = dict(zip(frame["ids"], frame["q"]))
+        q = tuple(by_id[i] for i in range(21))
+        if any(abs(q[start + i] - ref) > .25 for start in (4, 14)
+               for i, ref in enumerate(self._LEG)):
+            return "腿部姿态偏离站姿参考"
+        from imu_distance_control import decode_imu
+        try:
+            world, gyro, _, imu = decode_imu(SimpleNamespace(
+                ori=frame["ori"], angular_vel=frame["gyro"], linear_acc=frame["acc"]))
+        except ValueError:
+            return "IMU 姿态或加速度异常"
+        x, y, z, w = frame["ori"]
+        # decode_imu already rejected invalid quaternion norms.
+        tilt_cos = 1 - 2 * (x*x + y*y) / math.hypot(x, y, z, w)**2
+        if tilt_cos < math.cos(math.radians(12)):
+            return "机身倾斜过大"
+        if math.hypot(*gyro) > .08 or not 8 <= world[2] <= 11 or math.hypot(*world[:2]) > .6:
+            return "机身仍在运动或重力方向异常"
+        if self.first_q is None:
+            self.first_q, self.first_imu = q, imu
+        if max(abs(a-b) for a, b in zip(q, self.first_q)) > .04:
+            return "关节位置发生变化"
+        self.imu_changed |= imu != self.first_imu
+        self.joints_changed |= q != self.first_q
+
+    def result(self, report, arrivals):
+        reason = self.reason
+        if report["state"] != "sampled":
+            reason = "反馈质量不合格"
+        elif any(not 0 < b-a <= 100_000_000 for a, b in zip(arrivals, arrivals[1:])):
+            reason = "接收时间不连续"
+        elif not reason and not (self.imu_changed and self.joints_changed):
+            reason = "关节或 IMU 数据疑似冻结"
+        return {"passed": reason is None, "reason": reason or "符合静止站姿特征，仅供模拟",
+                "last_arrival_ns": arrivals[-1]}
+
+
 def summarize(data):
     """Never assign a time unit to a motor timestamp or infer IMU synchronization."""
     lines = data.splitlines()
@@ -58,6 +125,7 @@ def summarize(data):
     stamps, arrivals, modes, errors = [], [], set(), {}
     imu_invalid = False
     last_received = None
+    posture = _StandingWindow()
     for line in lines:
         frame = json.loads(line)
         waist = _validate(frame)
@@ -73,6 +141,7 @@ def summarize(data):
             imu_invalid = True
         if stamps and stamp == stamps[-1]:
             continue
+        posture.observe(frame)
         stamps.append(stamp)
         arrivals.append(received)
         angle = -math.degrees(waist)
@@ -111,8 +180,9 @@ def summarize(data):
         result["last_waist_deg_right_positive"] = round(angle, 2)
         issue = f"腰角读数 {angle:.2f}°（右正，方向待核）"
     mode = str(next(iter(modes))) if len(modes) == 1 else "变化"
+    result["standing_screen"] = screen = posture.result(result, arrivals)
     message = (f"只读采集，未下发动作。模式 {mode}，21 关节，{count} 个不同时间戳。"
-               f"{issue}。未验证站立平衡或实际到位。")
+               f"{issue}。{screen['reason']}。未验证站立平衡或实际到位。")
     return {"message": message, **result}
 
 

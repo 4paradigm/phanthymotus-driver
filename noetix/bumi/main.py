@@ -128,6 +128,7 @@ class BumiDeviceBundle:
         plugins_cfg = cfg.get("plugins", {})
         camera_plugin = None
         loco_plugin = None
+        servo_plugin = None
         # The camera subprocess reads this env var; set it before any plugin can
         # start that subprocess, so the raw RGB-D branch is published only when
         # the visual odometry card is enabled.
@@ -156,12 +157,13 @@ class BumiDeviceBundle:
         if (plugins_cfg.get("loco_servo", {}).get("enabled", False)
                 and high_ctrl is not None):
             from loco_servo import LocoServoPlugin
-            self._plugins.append(LocoServoPlugin(
+            servo_plugin = LocoServoPlugin(
                 plugins_cfg["loco_servo"], namespace, executor, high_ctrl,
                 # When the call-shaped card is enabled, both paths share its
                 # lock/rate limiter and explicit actions preempt the stream.
                 loco_plugin=loco_plugin,
-            ))
+            )
+            self._plugins.append(servo_plugin)
             print("[bundle] LocoServoPlugin loaded")
 
         if plugins_cfg.get("mic", {}).get("enabled", False) and media_ctrl is not None:
@@ -221,8 +223,17 @@ class BumiDeviceBundle:
         if waist_cfg.get("enabled") is True:
             # Legacy SDK settings expose read-only checks, never a second writer.
             from waist_control import WaistControlPlugin
+
+            def chassis_busy():
+                if loco_plugin is not None and loco_plugin.is_moving():
+                    return True
+                if servo_plugin is not None:
+                    state = servo_plugin.dispatch("info", {})
+                    return state.get("state") not in ("idle", "paused")
+                return False
+
             self._plugins.append(WaistControlPlugin(
-                waist_cfg, namespace, executor, high_ctrl))
+                waist_cfg, namespace, executor, high_ctrl, chassis_busy=chassis_busy))
             print("[bundle] WaistControlPlugin loaded")
 
     def start_all(self) -> None:
@@ -371,8 +382,7 @@ def make_handler():
                     args   = params.get("arguments") or {}
                     # Per-request, never taken from MCP arguments. An info or
                     # stop response cannot open another call's admission gate.
-                    gate = (threading.Event() if name == "waist_control"
-                            and args.get("action") in ("run", "reset", "check") else None)
+                    gate = threading.Event() if name == "waist_control" else None
                     try:
                         if gate is None:
                             result = _bundle.dispatch(name, args)

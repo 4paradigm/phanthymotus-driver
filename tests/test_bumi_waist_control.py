@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import queue
 import threading
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -26,10 +27,36 @@ card_module = load("waist_card_test", BUMI / "waist_control.py")
 worker = load("waist_worker_test", BUMI / "waist_worker.py")
 
 
+LOOKS = ["look_left", "look_right", "look_around", "look_forward"]
+
+
+@pytest.fixture
+def standing(monkeypatch):
+    """Inject only the local reader result. Never accept posture via MCP."""
+    monkeypatch.syspath_prepend(str(BUMI))
+    import waist_check
+    def sample(cancel):
+        return {"state": "sampled", "message": "站姿样本",
+                "standing_screen": {"passed": True, "last_arrival_ns": time.monotonic_ns()}}, None
+    monkeypatch.setattr(waist_check, "capture", sample)
+    return queue.Queue()
+
+
+def finish(card, action, args):
+    events = queue.Queue()
+    card._notify = lambda *event: events.put(event)
+    queued = card.dispatch(action, args)
+    assert queued["state"] == "queued" and not queued["hardware_command"]
+    aid, status, result, tool = events.get(timeout=3)
+    assert aid == queued["action_id"] == result["action_id"] and tool == "waist_control"
+    assert status == "completed" and result["state"] == "simulated"
+    return result
+
+
 @pytest.mark.parametrize("angle", [-90, -30, 0, 30, 90])
-def test_run_accepts_full_task_range(angle):
+def test_run_accepts_full_task_range(angle, standing):
     card = card_module.WaistControlPlugin({}, "test", None)
-    result = card.dispatch("run", {"angle_deg": angle})
+    result = finish(card, "run", {"angle_deg": angle})
     assert result["state"] == "simulated"
     assert result["position_verified"] is False and "未向机器人" in result["message"]
     assert result["angle_deg"] == angle
@@ -47,15 +74,15 @@ def test_invalid_run_never_opens_session(angle):
 
 
 @pytest.mark.parametrize("angle", [None, "bad", 999, True, float("nan")])
-def test_reset_ignores_angle(angle):
+def test_reset_ignores_angle(angle, standing):
     card = card_module.WaistControlPlugin({}, "test", None)
-    result = card.dispatch("reset", {"angle_deg": angle})
+    result = finish(card, "reset", {"angle_deg": angle})
     assert result["requested_angle_deg"] == result["angle_deg"] == 0
-    assert card.dispatch("reset", {})["state"] == "simulated"
-    assert card.dispatch("run", {"angle_deg": 30, "mode": "reset"})["angle_deg"] == 30
+    assert finish(card, "reset", {})["state"] == "simulated"
+    assert finish(card, "run", {"angle_deg": 30, "mode": "reset"})["angle_deg"] == 30
 
 
-def test_standing_feedback_is_read_only_and_separate_from_simulated_target():
+def test_standing_feedback_is_read_only_and_separate_from_simulated_target(standing):
     reads = []
     states = [SimpleNamespace(motor_id=i, error=0, pos=0.0) for i in range(21)]
     states[20].pos = -math.radians(3)
@@ -71,19 +98,21 @@ def test_standing_feedback_is_read_only_and_separate_from_simulated_target():
     for backend in ("sdk", "standing"):
         blocked = card.dispatch("run", {"angle_deg": 90, "backend": backend, "confirm": True})
         assert blocked["state"] == "error" and blocked["hardware_command"] is False
-    result = card.dispatch("run", {"angle_deg": 90})
-    assert result["state"] == "simulated" and not result["position_verified"]
     assert not reads
     info = card.dispatch("info", {})
-    assert info["last_result"]["angle_deg"] == 90 and info["hardware_command"] is False
     actual = info["waist_feedback"]
     assert "当前仅模拟" in info["description"]
     assert "3.00°" in info["description"] and "模式 2" in info["description"]
-    assert "90.00°" in info["description"] and "上次模拟目标" in info["description"]
     assert len(reads) == 1 and actual["workmode"] == 2 and actual["available"]
     assert actual["right_positive_deg"] == pytest.approx(3)
     assert not actual["position_verified"] and not actual["standing_waist_supported"]
     assert not actual["timestamp_available"]
+    result = finish(card, "run", {"angle_deg": 90})
+    info = card.dispatch("info", {})
+    assert info["last_result"] == result and not result["position_verified"]
+    assert result["angle_deg"] == 90 and not result["hardware_command"]
+    assert "90.00°" in info["description"] and "上次模拟目标" in info["description"]
+    assert not info["waist_feedback"]["available"] and len(reads) == 1
 
 
 @pytest.mark.parametrize("problem", ["raw_error", "duplicate", "missing", "nan", "range", "offline"])
@@ -113,7 +142,7 @@ def test_unreliable_observation_never_reports_measured_degrees(problem):
         assert "状态码 1" in info["description"]
 
 
-def test_canvas_actions_and_lifecycle_never_reuse_a_saved_mode():
+def test_canvas_actions_and_lifecycle_never_reuse_a_saved_mode(standing):
     sessions = []
     def factory():
         session = card_module.SimulatedWaistSession()
@@ -124,7 +153,7 @@ def test_canvas_actions_and_lifecycle_never_reuse_a_saved_mode():
     for legacy in ("config", "execute"):
         assert card.dispatch(legacy, {"mode": "reset", "confirm": True})["state"] == "error"
     assert sessions == []
-    card.dispatch("reset", {})
+    finish(card, "reset", {})
     assert len(sessions) == 1
     card.stop()
     assert sessions[0].closed
@@ -132,7 +161,8 @@ def test_canvas_actions_and_lifecycle_never_reuse_a_saved_mode():
     schema = card.get_tool()
     assert "configSchema" not in schema
     assert "mode" not in schema["inputSchema"]["properties"]
-    assert schema["inputSchema"]["properties"]["action"]["enum"] == ["run", "reset", "check", "info", "start", "stop"]
+    assert schema["inputSchema"]["properties"]["action"]["enum"] == [
+        "run", "reset", "check", "info", "start", "stop", *LOOKS]
     assert schema["inputSchema"]["x-action-params"]["check"]["params"] == []
     assert schema["inputSchema"]["properties"]["angle_deg"]["minimum"] == -90
     assert schema["inputSchema"]["properties"]["angle_deg"]["maximum"] == 90
@@ -157,7 +187,7 @@ def test_sdk_preflight_blocks_before_any_worker(config, high, action):
     assert result["hardware_command"] is False
 
 
-def test_stop_cancels_inflight_move_and_busy_requests_do_not_queue():
+def test_stop_cancels_inflight_move_and_busy_requests_do_not_queue(standing):
     entered, release = threading.Event(), threading.Event()
     class Session(card_module.SimulatedWaistSession):
         def move(self, angle):
@@ -169,15 +199,13 @@ def test_stop_cancels_inflight_move_and_busy_requests_do_not_queue():
             release.set()
     session = Session()
     card = card_module.WaistControlPlugin({}, "test", None, session_factory=lambda: session)
-    results = []
-    thread = threading.Thread(target=lambda: results.append(card.dispatch("run", {"angle_deg": 20})))
-    thread.start()
+    card._notify = lambda *event: standing.put(event)
+    queued = card.dispatch("run", {"angle_deg": 20})
     assert entered.wait(2)
     assert card.dispatch("run", {"angle_deg": 30})["state"] == "busy"
     card.stop()
-    thread.join(2)
-    assert not thread.is_alive()
-    assert results[0]["state"] == "cancelled"
+    aid, status, result, _ = standing.get(timeout=3)
+    assert aid == queued["action_id"] and status == result["state"] == "cancelled"
     assert card.dispatch("info", {})["state"] == "idle"
 
 
@@ -231,7 +259,9 @@ def test_backend_specific_form_and_completion_contract():
         assert "config" not in actions and "execute" not in actions
         assert schema["x-is-dangerous"] is True
         if card is sim:
-            assert schema["x-completion"] == {"actions": ["check"], "timeout": 15}
+            assert schema["x-completion"] == {"actions": ["check", "run", "reset", *LOOKS], "timeout": 15}
+            assert all(not actions[name]["params"] for name in LOOKS)
+            assert actions["run"]["required"] == ["angle_deg"]
             assert "confirm" not in schema["properties"]
             assert actions["run"]["params"] == ["angle_deg"]
             assert not actions["reset"]["params"]
@@ -480,7 +510,7 @@ def test_sdk_sender_is_one_shot_and_checks_parent_mode(tmp_path, monkeypatch, mo
     assert not session._reader.is_alive()
 
 
-def test_real_http_mcp_contract_for_canvas_actions(monkeypatch):
+def test_real_http_mcp_contract_for_canvas_actions(monkeypatch, standing):
     import sys
     from http.server import ThreadingHTTPServer
     from urllib.request import Request, urlopen
@@ -512,11 +542,16 @@ def test_real_http_mcp_contract_for_canvas_actions(monkeypatch):
         def call(arguments):
             response = rpc("tools/call", {"name": "waist_control", "arguments": arguments})
             return json.loads(response["result"]["content"][0]["text"])
-        reply = call({"action": "run", "angle_deg": -90})
-        assert reply["angle_deg"] == -90 and reply["backend"] == "simulation"
-        assert reply["hardware_command"] is False and "action_id" not in reply
-        assert reply["state"] == "simulated" and reply["position_verified"] is False
-        assert call({"action": "reset", "angle_deg": "ignored"})["angle_deg"] == 0
+        main._bundle._plugins[0]._notify = lambda *event: standing.put(event)
+        for action, path in [("run", [-90]), ("reset", [0]), ("look_left", [-30]),
+                             ("look_right", [30]), ("look_forward", [0]), ("look_around", [-30, 30, 0])]:
+            queued = call({"action": action, "angle_deg": -90 if action == "run" else "ignored"})
+            assert queued["state"] == "queued" and not queued["hardware_command"]
+            aid, status, reply, tool = standing.get(timeout=3)
+            assert (aid, status, tool) == (queued["action_id"], "completed", "waist_control")
+            assert reply["sequence_deg"] == path and reply["backend"] == "simulation"
+            assert reply["state"] == "simulated" and reply["position_verified"] is False
+            assert not reply["hardware_command"] and reply["angle_deg"] == path[-1]
         assert call({"action": "stop"})["control_released"] is True
     finally:
         server.shutdown()
@@ -525,7 +560,7 @@ def test_real_http_mcp_contract_for_canvas_actions(monkeypatch):
         main._bundle.stop_all()
 
 
-@pytest.mark.parametrize("action", ["run", "reset", "check"])
+@pytest.mark.parametrize("action", ["run", "reset", "check", *LOOKS])
 def test_fast_failure_waits_for_queued_mcp_response(monkeypatch, action):
     import sys
     from http.server import ThreadingHTTPServer
@@ -544,7 +579,7 @@ def test_fast_failure_waits_for_queued_mcp_response(monkeypatch, action):
         failed.set()
         raise RuntimeError("SDK failed before HTTP reply")
 
-    if action == "check":
+    if action == "check" or action in LOOKS:
         import waist_check
         card = card_module.WaistControlPlugin({}, "test", None)
         monkeypatch.setattr(waist_check, "capture", lambda cancel: fail_immediately())
@@ -580,7 +615,7 @@ def test_fast_failure_waits_for_queued_mcp_response(monkeypatch, action):
                 queued = json.loads(json.load(response)["result"]["content"][0]["text"])
                 assert queued["state"] == "queued" and queued["action_id"]
                 assert queued["action"] == action
-                if action == "check":
+                if action == "check" or action in LOOKS:
                     assert "requested_angle_deg" not in queued and not queued["hardware_command"]
                 else:
                     assert queued["requested_angle_deg"] == (1 if action == "run" else 0)
@@ -588,8 +623,9 @@ def test_fast_failure_waits_for_queued_mcp_response(monkeypatch, action):
             assert not replies.get(timeout=2), "ACP overtook the admission reply"
             action_id, status, result, tool, after_reply = completions.get(timeout=2)
             assert after_reply and (action_id, status, tool) == (queued["action_id"], "error", "waist_control")
-            if action == "check":
-                assert result["state"] == "unavailable" and result["reason"] == "CHECK_FAILED"
+            if action == "check" or action in LOOKS:
+                assert result["state"] == ("unavailable" if action == "check" else "error")
+                assert result["reason"] == "CHECK_FAILED"
             else:
                 assert result["error"] == "SDK failed before HTTP reply"
             assert completions.empty()
@@ -634,7 +670,7 @@ def test_even_confirmed_sdk_config_cannot_open_a_sender(bench):
         assert card._session is None
 
 
-def test_local_bundle_wires_real_card_and_prohibits_mixed_sdk_writers(monkeypatch, tmp_path):
+def test_local_bundle_wires_real_card_and_prohibits_mixed_sdk_writers(monkeypatch, tmp_path, standing):
     import sys
     fake_ros = SimpleNamespace(executors=SimpleNamespace())
     monkeypatch.setitem(sys.modules, "rclpy", fake_ros)
@@ -656,8 +692,10 @@ def test_local_bundle_wires_real_card_and_prohibits_mixed_sdk_writers(monkeypatc
         assert main.BumiDeviceBundle(cfg, "test", None, None, None).get_all_tools() == []
     bundle = main.BumiDeviceBundle({"plugins": {"waist_control": {"enabled": True}}}, "test", None, None, None)
     assert [t["name"] for t in bundle.get_all_tools()] == ["waist_control"]
-    assert bundle.dispatch("waist_control", {"action": "run", "angle_deg": 30})["angle_deg"] == 30
-    assert bundle.dispatch("waist_control", {"action": "reset"})["angle_deg"] == 0
+    bundle._plugins[0]._notify = lambda *event: standing.put(event)
+    for action, angle in [("run", 30), ("reset", 0)]:
+        assert bundle.dispatch("waist_control", {"action": action, "angle_deg": 30})["state"] == "queued"
+        assert standing.get(timeout=3)[2]["angle_deg"] == angle
     # With no vendor controller, loco is inactive. Its presence in old config
     # must not prevent bundle startup, and never allows a waist writer.
     mounted = main.BumiDeviceBundle(
