@@ -14,7 +14,9 @@ from device import AdamDeviceBundle
 class Controller(rpc.RobotControlServicer):
     def __init__(self):
         self.domain = 0
+        self.reported_domain = None
         self.mode = "Stand"
+        self.allowed = ["Walk"]
         self.calls = []
         self.reject_stop = False
 
@@ -25,7 +27,9 @@ class Controller(rpc.RobotControlServicer):
     def GetRobotState(self, request, context):
         self.calls.append("state")
         return pb.GetRobotStateResponse(success=request.get_state_flag,
-                                        fsm_name=self.mode, mode_enable_list=["Walk"])
+                                        fsm_name=self.mode, mode_enable_list=self.allowed,
+                                        current_control_mode=(self.domain if self.reported_domain is None
+                                                              else self.reported_domain))
 
     def SetMode(self, request, context):
         self.calls.append(request.mode)
@@ -38,7 +42,9 @@ class Controller(rpc.RobotControlServicer):
         return pb.SetSpeedResponse(success=not (self.reject_stop and not request.x_speed))
 
 
-class MpcTests(unittest.TestCase):
+class MpcFixture(unittest.TestCase):
+    opt_in = False
+
     def setUp(self):
         self.controller = Controller()
         pool = ThreadPoolExecutor(max_workers=2)
@@ -53,6 +59,7 @@ class MpcTests(unittest.TestCase):
         self.addCleanup(client.close)
         cfg = {k: {"enabled": False} for k in ("estop", "arm", "hand", "hand_state", "model")}
         cfg["motion"] = {"enabled": True}
+        cfg["loco_mpc"] = {"enabled": True, "allow_domain_1_walk": self.opt_in}
         self.bundle = AdamDeviceBundle({"plugins": cfg}, "adam", None, client)
         self.done = threading.Event()
         cb = patch("device._notify_action_completion", side_effect=lambda *a: self.done.set())
@@ -63,12 +70,14 @@ class MpcTests(unittest.TestCase):
     def move(self, duration=0.1):
         return self.bundle.dispatch("loco_mpc", dict(action="move", vx=0.1, duration_s=duration))
 
+
+class MpcTests(MpcFixture):
     def test_mpc_only(self):
         tools = self.bundle.get_all_tools()
         self.assertNotIn("loco", self.bundle._tool_map)
         self.assertEqual(["loco_mpc"], [t["name"] for t in tools])
         schema = tools[0]["inputSchema"]
-        self.assertEqual(["move", "stop"], schema["properties"]["action"]["enum"])
+        self.assertEqual(["move", "stop", "preview_move"], schema["properties"]["action"]["enum"])
         result = self.move()
         self.assertTrue(result["success"], result)
         self.assertTrue(self.done.wait(2))
@@ -76,6 +85,27 @@ class MpcTests(unittest.TestCase):
                           (0.1, 0, 0, False), (0, 0, 0, False)], self.controller.calls)
         self.assertEqual("loco_mpc", self.notify.call_args.args[3])
         self.assertEqual((result["action_id"], "completed"), self.notify.call_args.args[:2])
+
+    def test_preview_only_reads_state(self):
+        self.controller.domain = 1
+        for mode, allowed, step in [
+            ("Stop", ["Zero"], "WALK_NOT_ALLOWED"),
+            ("Zero", ["Stand", "Stop"], "WALK_NOT_ALLOWED"),
+            ("Stand", [], "WALK_NOT_ALLOWED"),
+            ("Stand", ["Walk"], "SetMode(Walk)"),
+            ("Walk", [], "SetSpeed"),
+        ]:
+            with self.subTest(mode=mode, allowed=allowed):
+                self.controller.calls.clear()
+                self.controller.mode = mode
+                self.controller.allowed = allowed
+                result = self.bundle.dispatch("loco_mpc", {"action": "preview_move"})
+                self.assertEqual(["state"], self.controller.calls)
+                self.assertFalse(result["motion_sent"])
+                self.assertEqual(step, result["next_step_without_domain_check"])
+                self.assertEqual("MPC_REQUIRED", self.move()["code"])
+                self.assertEqual(["state", "control"], self.controller.calls)
+                self.notify.assert_not_called()
 
     def test_invalid_before_rpc(self):
         for value in (None, True, float("nan"), 0, 5.1):
@@ -132,3 +162,37 @@ class MpcTests(unittest.TestCase):
         self.bundle._tool_map["loco_mpc"]._finish(result["action_id"])
         self.assertEqual(count, len(self.controller.calls))
         self.notify.assert_called_once()
+
+
+class DomainWalkTests(MpcFixture):
+    opt_in = True
+
+    def test_domain_one_walk_only(self):
+        self.controller.domain = 1
+        self.controller.mode = "Walk"
+        self.assertTrue(self.move()["success"])
+        self.assertTrue(self.done.wait(2))
+        self.assertEqual(["control", "state", (0.1, 0, 0, False),
+                          (0, 0, 0, False)], self.controller.calls)
+
+    def test_no_mode_switch_in_domain_one(self):
+        self.controller.domain = 1
+        for mode in ("Stop", "Zero", "Stand", "Run"):
+            self.controller.calls.clear()
+            self.controller.mode = mode
+            self.assertEqual("WALK_NOT_ALLOWED", self.move()["code"])
+            self.assertEqual(["control", "state"], self.controller.calls)
+
+    def test_unknown_or_inconsistent_domain(self):
+        self.controller.mode = "Walk"
+        for domain, reported, expected in [(-1, 1, "MPC_REQUIRED"), (2, 2, "MPC_REQUIRED"),
+                                           (1, 0, "DOMAIN_MISMATCH"), (0, 1, "DOMAIN_MISMATCH")]:
+            self.controller.calls.clear()
+            self.controller.domain, self.controller.reported_domain = domain, reported
+            self.assertEqual(expected, self.move()["code"])
+            self.assertTrue(set(self.controller.calls) <= {"control", "state"})
+
+    def test_changed_domain_aborts_transition(self):
+        with patch("device.time.sleep", side_effect=lambda _: setattr(self.controller, "domain", 1)):
+            self.assertEqual("DOMAIN_CHANGED", self.move()["code"])
+        self.assertEqual(["control", "state", "Walk", "control", "state"], self.controller.calls)

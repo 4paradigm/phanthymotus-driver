@@ -1374,6 +1374,10 @@ class MpcLocoPlugin(RlLocoPlugin):
 
     PREFIX = "loco_mpc"
 
+    def __init__(self, plugin_config, namespace, executor, grpc_client, **kwargs):
+        super().__init__(plugin_config, namespace, executor, grpc_client, **kwargs)
+        self._allow_domain_1_walk = plugin_config.get("allow_domain_1_walk") is True
+
     def get_tool(self):
         tool = super().get_tool()
         tool["name"] = self.PREFIX
@@ -1381,11 +1385,23 @@ class MpcLocoPlugin(RlLocoPlugin):
         schema = tool["inputSchema"]
         props = schema["properties"]
         del props["height"], schema["x-action-params"]["set_height"]
-        props["action"]["enum"] = ["move", "stop"]
+        props["action"]["enum"] = ["move", "stop", "preview_move"]
         props["action"]["oneOf"] = [v for v in props["action"]["oneOf"]
                                     if v["const"] != "set_height"]
+        props["action"]["oneOf"].append(
+            {"const": "preview_move", "title": "模拟跳过控制域检查（只读）"})
+        schema["x-action-params"]["preview_move"] = {
+            "params": [], "description": "仅检查当前步态状态，不切换模式或发送速度。"}
         props["duration_s"].update(maximum=5.0, description="必填，0.1–5 秒。再次移动前请先停止。")
         return tool
+
+    @staticmethod
+    def _walk_step(state):
+        if state.get("fsm_state") == "Walk":
+            return "SetSpeed"
+        if state.get("fsm_state") == "Stand" and "Walk" in (state.get("mode_enable_list") or []):
+            return "SetMode(Walk)"
+        return "WALK_NOT_ALLOWED"
 
     def _finish(self, expected=None, *, timed=False):
         with self._move_lock:
@@ -1410,7 +1426,15 @@ class MpcLocoPlugin(RlLocoPlugin):
 
     def dispatch(self, action, args):
         if action in ("start", "info"):
-            return {"state": "ready", "grpc_api": "mpc"}
+            return {"state": "ready", "grpc_api": "mpc",
+                    "allow_domain_1_walk": self._allow_domain_1_walk}
+        if action == "preview_move":
+            state = self._grpc.get_robot_state()
+            if not state.get("success"):
+                return state
+            return {"success": True, "preview_only": True, "motion_sent": False,
+                    "robot_state": state, "next_step_without_domain_check": self._walk_step(state),
+                    "message": "仅模拟卡片判断，未验证控制器是否接受指令。"}
         if action == "stop":
             result = self._finish()
             return dict(result, state="idle") if result.get("success") else result
@@ -1433,18 +1457,25 @@ class MpcLocoPlugin(RlLocoPlugin):
             generation = self._move_generation
         deadline = time.monotonic() + 5
         requested = False
+        initial_domain = None
         cancelled = {"success": False, "code": "CANCELLED", "message": "Move superseded"}
         while time.monotonic() < deadline:
-            state = self._grpc.check_walk()
+            state = self._grpc.check_walk(allow_domain_1_walk=self._allow_domain_1_walk)
             if not state.get("success"):
                 return state
+            if initial_domain is None:
+                initial_domain = state["current_control_mode"]
+            elif initial_domain != state["current_control_mode"]:
+                return {"success": False, "code": "DOMAIN_CHANGED",
+                        "message": "Control domain changed during transition"}
             mode = state.get("fsm_state")
             with self._move_lock:
                 if generation != self._move_generation:
                     return cancelled
-                if mode == "Walk":
+                step = self._walk_step(state)
+                if step == "SetSpeed":
                     break
-                if not requested and mode == "Stand" and "Walk" in state["mode_enable_list"]:
+                if not requested and step == "SetMode(Walk)":
                     transition = self._grpc.enter_walk()
                     if not transition.get("success"):
                         return transition

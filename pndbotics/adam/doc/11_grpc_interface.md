@@ -1,5 +1,18 @@
 # Adam Pro 传统 MPC 运动控制
 
+## 控制域检查
+
+默认仅接受控制域 0。实验配置 `plugins.loco_mpc.allow_domain_1_walk` 默认为
+`false`，仅在模拟服务上验证。打开时，控制域 1 只允许在已处于 Walk 时尝试
+SetSpeed，不自动进入 Walk。此选项不会切换控制域，也不判断 RL Demo 是否运行。
+两次状态查询返回的控制域必须一致，状态转换期间控制域发生变化时取消本次移动。
+控制域 1 下固件是否支持传统速度接口尚未确认。
+
+`preview_move` 只读模拟忽略控制域时的步态判断。返回的下一步不代表实际授权，
+也不会发出模式或速度指令。
+
+## 默认配置
+
 当前驱动使用[厂商 MPC 协议](https://github.com/pndbotics/pnd_grpc/blob/766e60691bfecd83c6e6d9ab29486a1dd21ade0b/mpc_client/proto/adam_control.proto)，接口说明见[厂商文档](https://wiki.pndbotics.com/robot/grpc_interface_mpc/)。下方旧版示例仅作历史参考。
 
 默认部署为 `GRPC_API=mpc`、`GRPC_PORT=6666`。更新镜像时需同步更新服务环境，旧容器的 `GRPC_API=rl` 会覆盖配置文件。MPC 不注册 RL motion 卡，也不会调用 SetControlMode。原有 RL 部署需显式配置 rl 和 50051，启用 loco 并按需启用 motion。

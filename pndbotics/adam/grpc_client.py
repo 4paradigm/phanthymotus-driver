@@ -241,17 +241,26 @@ class MpcGrpcClient:
             result["mode_enable_list"] = list(result["mode_enable_list"])
         return result
 
-    def check_walk(self):
+    def check_walk(self, *, allow_domain_1_walk=False):
         control = self._request("GetControlState", ("domain_id",))
         if not control.get("success"):
             return control
-        if control["domain_id"] != 0:
+        domain = control.get("domain_id")
+        allowed = (0, 1) if allow_domain_1_walk is True else (0,)
+        if type(domain) is not int or domain not in allowed:
             return {"success": False, "code": "MPC_REQUIRED",
-                    "message": "Traditional control not confirmed", "domain_id": control["domain_id"]}
+                    "message": "Control domain not enabled for MPC", "domain_id": domain}
         state = self.get_robot_state()
-        if state.get("success") and state["current_control_mode"] != 0:
-            return {"success": False, "code": "MPC_REQUIRED",
-                    "message": "Robot state does not confirm traditional control"}
+        if not state.get("success"):
+            return state
+        reported = state.get("current_control_mode")
+        if type(reported) is not int or reported != domain:
+            return {"success": False, "code": "DOMAIN_MISMATCH",
+                    "message": "Control and robot state disagree",
+                    "domain_id": domain, "current_control_mode": reported}
+        if domain == 1 and state.get("fsm_state") != "Walk":
+            return {"success": False, "code": "WALK_NOT_ALLOWED",
+                    "message": "Domain 1 requires an existing Walk state", "state": state}
         return state
 
     def enter_walk(self):

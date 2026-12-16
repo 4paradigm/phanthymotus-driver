@@ -44,6 +44,8 @@ plugins:
     http_timeout_sec: 2
   loco_mpc:
     enabled: true
+    # Experimental. Domain 1 must already be in Walk. No automatic mode change.
+    allow_domain_1_walk: false
   # Only active when the deployment selects the RL profile.
   loco:
     enabled: false
