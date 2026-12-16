@@ -56,7 +56,7 @@ class Arm(Wire, RobotSession):
         stamp = time.monotonic_ns()
         state = dict(q=Q, dq=[0]*7, q_d=Q, tau_J=[0]*7, robot_mode=1, control_ready=True,
                      rt_kernel=True, sched_fifo=True, captured_ns=stamp, published_ns=stamp,
-                     O_F_ext_hat_K=[x, 0, 0, 0, 0, 0], tau_ext_hat_filtered=[0]*7,
+                     O_F_ext_hat_K=[x, 0, 0, 0, 0, 0],
                      capabilities=["force_interact"])
         self._accept(json.dumps({**state, **kwargs}))
 
@@ -139,8 +139,73 @@ def test_wipe_axis_and_units():
     assert fields == (1, 0, -3, -1, 10, 0, .015, .01, .004, 20)
 
 
-def test_press_progress_reservation_and_completion(rig):
+@pytest.mark.parametrize("mode", ["press", "wipe"])
+def test_surface_contact_blocks_gripper_but_allows_stop(rig, mode):
+    call, arm, hand, acp, plugin = rig
+    call(mode, **dict(PRESS, wipe_axis="+x", stroke_mm=12))
+    cmd = arm.sent.get(timeout=1)
+    arm._accept_event(dict(event="motion", command_id=cmd[1], status="running"))
+    arm.update(force=feedback("work"))
+    try:
+        assert call("info")["force"]["phase"] == "work"
+        assert hand.is_reserved()
+        late = plugin.hands.acquire(ADDRESS, "late_reader")
+        assert late is hand
+        for action in ("set_position", "grasp", "homing"):
+            with pytest.raises(RuntimeError, match="reserved"):
+                late.command("late_reader", action, width_m=.04)
+        assert hand.sent.empty()
+        hand.stop_gripper("gripper")
+        stop = hand.sent.get(timeout=1)
+        assert stop[0] == "STOP"
+        hand._accept_event(dict(event="stop", command_id=stop[1], status="stopped"))
+        assert hand.is_reserved()
+        call("stopmotion")
+        assert arm.sent.get(timeout=1) == ["STOP", cmd[1]]
+        assert hand.is_reserved()
+    finally:
+        arm.finish(cmd, "cancelled")
+    assert acp.get(timeout=1)[1] == "cancelled"
+    assert not hand.is_reserved()
+    hand.command("gripper", "set_position", width_m=.04)
+    move = hand.sent.get(timeout=1)
+    assert move[0] == "MOVE"
+    hand.finish(move)
+
+
+def test_busy_hand_rejects_press_before_arm_submission(rig):
+    call, arm, hand, acp, _ = rig
+    hand.command("gripper", "homing")
+    home = hand.sent.get(timeout=1)
+    try:
+        call("press", **PRESS)
+        assert acp.get(timeout=1)[1] == "error"
+        assert arm.sent.empty() and hand.sent.empty()
+        assert not arm.is_reserved() and not hand.is_reserved()
+    finally:
+        hand.finish(home)
+
+
+def test_contact_reserves_disconnected_hand_and_releases_on_fault(rig):
     call, arm, _, acp, plugin = rig
+    plugin.hands.release(ADDRESS, "gripper")
+    call("press", **PRESS)
+    cmd = arm.sent.get(timeout=1)
+    hand = plugin.hands.acquire(ADDRESS, "gripper")
+    assert not hand.snapshot()["connected"]
+    hand.update(False, .05)
+    try:
+        with pytest.raises(RuntimeError, match="reserved"):
+            hand.command("gripper", "homing")
+        assert hand.sent.empty()
+    finally:
+        arm.finish(cmd, "failed", error="contact lost")
+    assert acp.get(timeout=1)[1] == "error"
+    assert not hand.is_reserved()
+
+
+def test_press_progress_reservation_and_completion(rig):
+    call, arm, hand, acp, plugin = rig
     plugin.configuration = Mock()
     plugin.configuration.snapshot.return_value = (None, {"left": ADDRESS, "right": "192.0.2.2"}, None, None)
     assert "arm" in plugin.get_tools()[0]["inputSchema"]["properties"]
@@ -158,7 +223,7 @@ def test_press_progress_reservation_and_completion(rig):
     action_id, status, result = acp.get(timeout=1)
     assert action_id == reply["action_id"] and status == "completed"
     assert result["force"]["peak_n"] == 6
-    assert arm._motion_owner is None
+    assert not arm.is_reserved() and not hand.is_reserved()
     assert call("info")["last"]["action_id"] == action_id
 
 

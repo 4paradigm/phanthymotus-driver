@@ -543,7 +543,7 @@ class JointControlPlugin(FrankaPlugin):
                         sessions = [entry[0] for entry in plugin._manager._sessions.values()]
                     for session in sessions:
                         if (session.motion().get("status") in ("submitted", "accepted", "queued", "running", "stopping")
-                                or getattr(session, "is_reserved", lambda: False)()):
+                                or session.is_reserved()):
                             raise RuntimeError("An arm or gripper action is active; arm IP update rejected")
                         if session.snapshot().get("is_grasped"):
                             raise RuntimeError("The gripper is holding an object; arm IP update rejected")

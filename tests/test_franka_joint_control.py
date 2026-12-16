@@ -72,6 +72,9 @@ class FakeSession:
             "robot_mode": 1, "timestamp_ms": 1234567890,
         }
 
+    def is_reserved(self):
+        return False
+
     def snapshot(self):
         with self._lock:
             return copy.deepcopy(self.value)

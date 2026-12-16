@@ -144,7 +144,6 @@ struct Sample {
   std::array<double, 16> O_T_EE{};
   std::array<double, 16> F_T_EE{};
   fr3::Wrench O_F_ext_hat_K{};
-  fr3::Joints tau_ext_hat_filtered{};
   std::optional<fr3::ForceFeedback> force;
 };
 
@@ -207,8 +206,7 @@ class Session {
     const auto now = Clock::now();
     if (now < next_sample_) return;
     samples_.push({state.q, state.q_d, state.dq, state.tau_J, static_cast<int>(state.robot_mode),
-                   now, state.O_T_EE, state.F_T_EE, state.O_F_ext_hat_K,
-                   state.tau_ext_hat_filtered, force});
+                   now, state.O_T_EE, state.F_T_EE, state.O_F_ext_hat_K, force});
     next_sample_ = now + std::chrono::microseconds(33333);
   }
 
@@ -267,8 +265,6 @@ class Session {
           write_array(std::cout, "F_T_EE", current.F_T_EE);
           std::cout << ',';
           write_array(std::cout, "O_F_ext_hat_K", current.O_F_ext_hat_K);
-          std::cout << ',';
-          write_array(std::cout, "tau_ext_hat_filtered", current.tau_ext_hat_filtered);
           if (current.force) write_force(std::cout, *current.force);
           const auto ns = [](Clock::time_point t) {
             return std::chrono::duration_cast<std::chrono::nanoseconds>(t.time_since_epoch()).count();
@@ -276,7 +272,7 @@ class Session {
           std::cout << ",\"captured_ns\":" << ns(current.captured)
                     << ",\"published_ns\":" << ns(Clock::now())
                     << ",\"robot_mode\":" << current.mode
-                    << ",\"capabilities\":[\"joint_position\",\"external_wrench\",\"force_interact\"],";
+                    << ",\"capabilities\":[\"joint_position\",\"force_interact\"],";
           write_realtime(std::cout, rt_);
           std::cout << "}\n";
         }

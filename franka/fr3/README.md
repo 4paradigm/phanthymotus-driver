@@ -215,10 +215,13 @@ verified in the selected frame. The installed arm base need not be upright.
 Contact actions (`press` and `wipe`) require PREEMPT_RT and FIFO even when
 ordinary joint moves permit a standard kernel. Read-only `handover_give` and
 `handover_receive` detection runs in the idle read loop and accepts a standard
-kernel as long as FIFO and `control_ready` are available. It reserves motion on
-the arm and, for transfer, the Hand (while never blocking an emergency `stop`).
-Readers keep their existing connections. Avoid gripper changes during surface
-contact. No recovery or automatic retry of physical actions is performed.
+kernel as long as FIFO and `control_ready` are available. All four actions reserve
+both the arm and the Hand at the selected address. During contact, the driver
+rejects other Hand moves, grasps and homing even if the Hand connects late.
+Contact does not require a live Hand sample. Transfers require fresh Hand
+feedback. Explicit stop requests remain available and may release a held
+object. Readers keep their existing connections. Physical actions are never
+automatically retried.
 
 - The native controller uses the base-frame `O_F_ext_hat_K` at K. The
   [SDK definition](https://github.com/frankarobotics/libfranka/blob/0.18.1/include/franka/robot_state.h#L276-L284)

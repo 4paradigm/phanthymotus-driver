@@ -290,13 +290,13 @@ class ForceInteractPlugin:
         if job.cancelled.is_set():
             raise Cancelled("Force action cancelled")
 
-    def _acquire(self, job, manager, stack):
+    def _acquire(self, job, manager, stack, *, wait_connected=True):
         self._check(job)
         session = manager.acquire(job.address, job.id)
         stack.callback(manager.release, job.address, job.id)
         session.reserve_motion(job.id)
         deadline = time.monotonic()+5
-        while not session.snapshot().get("connected"):
+        while wait_connected and not session.snapshot().get("connected"):
             self._check(job)
             if time.monotonic() >= deadline:
                 raise TimeoutError("Session not ready")
@@ -370,16 +370,20 @@ class ForceInteractPlugin:
         status = "error"
         try:
             with ExitStack() as stack:
+                transfer = job.mode.startswith("handover_")
+                # Release the moving device first on exceptional exits. During
+                # contact the Hand needs a reservation, even if it connects later.
+                if not transfer:
+                    self._acquire(job, self.hands, stack, wait_connected=False)
                 arm = self._acquire(job, self.arms, stack)
                 job.arm = arm
-                hand = None
-                if job.mode.startswith("handover_"):
+                if transfer:
                     hand = self._acquire(job, self.hands, stack)
                     check_hand(job, hand)
                 fresh(arm)
                 self._execute(job, arm, "arm", lambda: arm.force_interact(job.id, job.fields),
                               job.fields[-1]+5)
-                if hand:
+                if transfer:
                     self._transfer(job, hand)
             status = "completed"
         except Cancelled as exc:

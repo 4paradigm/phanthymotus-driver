@@ -28,7 +28,6 @@ struct RobotState {
   std::array<double,7> q{0,-0.5,0,-1.5,0,1.5,0}, q_d=q, dq{}, tau_J{};
   Duration time{0};
   std::array<double,6> O_F_ext_hat_K{};
-  std::array<double,7> tau_ext_hat_filtered{};
   RobotMode robot_mode=RobotMode::kIdle;
   std::array<double,16> O_T_EE{1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1}, F_T_EE=O_T_EE;
   bool current_errors=false;

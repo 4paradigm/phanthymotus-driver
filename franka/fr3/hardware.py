@@ -447,9 +447,8 @@ class RobotSession:
         if isinstance(mode, bool) or not isinstance(mode, int) or not 0 <= mode <= 6:
             raise ValueError("Reader robot_mode must be a libfranka RobotMode value")
         sample.update(robot_mode=mode, timestamp_ms=int(time.time() * 1000))
-        for name, size in (("O_F_ext_hat_K", 6), ("tau_ext_hat_filtered", 7)):
-            if name in record:
-                sample[name] = _vector(record[name], size, name)
+        if "O_F_ext_hat_K" in record:
+            sample["O_F_ext_hat_K"] = _vector(record["O_F_ext_hat_K"], 6, "O_F_ext_hat_K")
         if "force" in record:
             sample["force"] = _force_feedback(record["force"])
         if "force_interact" in (record.get("capabilities") or []):
