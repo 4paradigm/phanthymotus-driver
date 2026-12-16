@@ -380,6 +380,7 @@ def test_camera_progress_survives_restart_and_identifies_missing_tilt(tmp_path):
     with patch("agilex.piper.dual.world.observe", return_value={}) as observed:
         restored.capture()
         observed.assert_called_once_with({}, ["right"])
+    assert restored.notice == "Check camera streams: right"
     cfg["sources"]["left"] = "/replacement"
     assert not WorldCard(cfg, "bench", None).dispatch("info", {})["saved_cameras"]
 
@@ -724,3 +725,98 @@ def test_no_commands_until_board_visible_stable_and_five_seconds_elapsed(bench, 
     assert all(not c for _, _, c in steps)
     assert min(t for name, n, t, c in phases if c) - steps[0][1] >= 5
     assert steps[0][1] > 1
+
+
+@pytest.fixture
+def search_station(bench, monkeypatch):
+    from agilex.piper.dual.world import automatic
+
+    card, station, calls, angles = bench
+    snap, detect, rpc = card.streams.snapshot, automatic.observe, automatic.arm_call
+    for side, device in station["arms"].items():
+        device["find_board_deg"] = [angles[0], [*angles[0][:5], -1]]
+        device["joints_deg"][0] = [*angles[0][:5], -2]
+        device["empty_gripper_mm"] = 42
+
+    def snapshot(now):
+        joints, images = snap(now)
+        for s in geo.ARMS:
+            gray = np.zeros((480, 640), np.uint8)
+            pixels = detect(images, [s])[s][2]
+            for x, y in np.rint(pixels).astype(int):
+                cv2.rectangle(gray, (x - 3, y - 3), (x + 3, y + 3), 255, -1)
+            images[s] = (now, cv2.imencode(".jpg", gray)[1].tobytes())
+        return joints, images
+
+    def partial(images, names):
+        out = detect(images, names)
+        for s in geo.ARMS:
+            if s in out and sum(arm == s for arm, _ in calls) < 2:
+                out[s] = (*out[s][:2], None)
+        return out
+
+    def request(port, action, **kwargs):
+        result = rpc(port, action, **kwargs)
+        if action == "get_status":
+            result["snapshot"]["gripper"]["width_mm"] = 42
+        return result
+
+    monkeypatch.setattr(card.streams, "snapshot", snapshot)
+    monkeypatch.setattr(automatic, "observe", partial)
+    monkeypatch.setattr(automatic, "arm_call", request)
+    return card, station, calls
+
+
+def test_auto_finds_both_wrists_then_reuses_sampling_start(search_station):
+    card, station, calls = search_station
+    args = {"station": station, "width_mm": 200}
+    with card.operation(card.name, "auto_calibrate"):
+        result = card.dispatch_sync("auto_calibrate", args)
+    assert result["state"] == "completed"
+    assert [s for s, _ in calls] == ["right"] * 2 + ["left"] * 12 + ["right"] * 10
+    assert calls[-1][1] == station["arms"]["right"]["joints_deg"][0]
+    assert result["base_spacing_mm"] == pytest.approx(620, abs=0.01)
+    with card.operation(card.name, "auto_calibrate"):
+        card.dispatch_sync("auto_calibrate", args)
+    assert [s for s, _ in calls[24:]] == ["left"] * 10 + ["right"] * 10
+
+
+@pytest.mark.parametrize("problem", ["grip", "pose", "jump", "blank", "right_lost", "stop", "front_lost"])
+def test_search_interlocks_keep_original_profile(search_station, monkeypatch, problem):
+    from agilex.piper.dual.world import automatic
+
+    card, station, calls = search_station
+    original = card.path.read_bytes()
+    if problem == "grip":
+        station["arms"]["left"]["empty_gripper_mm"] = 40
+    if problem == "pose":
+        station["arms"]["left"]["find_board_deg"] = [[0, 70, -70, 0, 38, -1.8]]
+    if problem == "jump":
+        station["arms"]["right"]["find_board_deg"].pop()
+    if problem == "blank":
+        monkeypatch.setattr(automatic, "decode", lambda data: np.zeros((480, 640), np.uint8))
+    observe_initial = automatic.observe
+
+    def observe_changed(images, names):
+        views = observe_initial(images, names)
+        if problem == "right_lost" and card.phase == "Finding board: left wrist" and "right" in views:
+            views["right"] = (*views["right"][:2], None)
+        if problem == "front_lost" and card.phase == "Motion countdown":
+            views["front"] = None
+        return views
+
+    def cancel(timeout):
+        if problem == "stop" and calls:
+            card.dispatch("stop_calibration", {})
+
+    monkeypatch.setattr(automatic, "observe", observe_changed)
+    monkeypatch.setattr(card.cancel, "wait", cancel)
+    with card.operation(card.name, "auto_calibrate"), pytest.raises((ValueError, RuntimeError)):
+        card.dispatch_sync("auto_calibrate", {"station": station, "width_mm": 200})
+    if problem == "stop":
+        assert len(calls) == 2 and calls[-1] == ("right", "stop")
+    elif problem == "right_lost":
+        assert [s for s, _ in calls] == ["right", "right"]
+    else:
+        assert calls == []
+    assert card.path.read_bytes() == original

@@ -15,7 +15,7 @@ from agilex.piper.user_motion import vector
 from common.vendor_runtime import action_schema, tool
 
 from . import geometry as geo
-from .automatic import BOARD_MM, Sequence, StopUnconfirmed
+from .automatic import BOARD_MM, FINDING, Sequence, StopUnconfirmed
 from .guide import guide_frame
 from .model import model
 from .session import Session, observe
@@ -126,8 +126,8 @@ class WorldCard:
         card = tool(
             self.name,
             "actuator",
-            "Monitor both PiPER arms in 3D. Select Auto Calibrate and open the stream for guidance. "
-            "Keep clear. Motion starts after a five-second countdown on commissioned stations.",
+            "Monitor both PiPER arms in 3D. Auto Calibrate finds the board from a verified start, "
+            "then samples both arms. Keep clear during the five-second countdown and motion.",
             schema,
             topic_out=self.outputs,
         )
@@ -230,7 +230,8 @@ class WorldCard:
                 if not self.guiding or self.phase != phase:
                     return None
                 self.progress = progress
-        return guide_frame(images.get("front"), phase, progress, notice, width)
+        view = next((s for s, label in FINDING.items() if label == phase), "front")
+        return guide_frame(images.get(view), phase, progress, notice, width)
 
     def capture(self):
         with self.lock:
@@ -245,6 +246,7 @@ class WorldCard:
                 return
             count = len(session.cameras)
             session.capture_lenses(detections)
+            missing = [v for v in views if detections.get(v) is None]
             if len(session.cameras) != count:
                 result = {
                     "sources": self.streams.topics,
@@ -267,7 +269,11 @@ class WorldCard:
                 f"{v}: " + ("OK" if v in session.cameras else f"{len(session.images[v])}/{geo.MIN_INTRINSIC}")
                 for v in geo.VIEWS
             )
-            self.notice = "Tilt the board in different directions. Keep all white margins visible."
+            self.notice = (
+                "Check camera streams: " + ", ".join(missing)
+                if missing
+                else "Tilt the board in different directions. Keep all white margins visible."
+            )
 
     @contextmanager
     def operation(self, name, action):
@@ -300,7 +306,7 @@ class WorldCard:
             if self.profile and self.profile["cameras"] == cameras and station.get("reuse_mounts") is True:
                 mounts = self.profile["link6_from_camera"]
             session = Session(args["width_mm"], cameras, mounts)
-            sequence = Sequence(station, session, self.streams, self.cancel, self._report)
+            sequence = Sequence(station, session, self.streams, self.cancel, self._report, self.profile)
             candidate = sequence.run()
             with self.lock:
                 sequence.check()

@@ -38,9 +38,12 @@ Use **监控 → world/poses → 最新** for live progress and the final result
   at 100% scale). For another size enter the measured width of all ten
   squares in `width_mm`, excluding margins. This value sets the geometry
   for the current run. It leaves the saved profile unchanged until success.
-  The card checks the station, then guides board placement. When all three
-  views are clear and stable at the verified start, a five-second countdown
-  appears in the image and numeric streams. Stay outside the workspace.
+  The card checks the station and guides board placement. Keep clear before
+  the five-second countdown in the image and numeric streams. At the sampling
+  start all three cameras must see the board. At an accepted search start
+  the front camera must see it and both wrist streams must be live.
+  **Finding board** shows the moving wrist, first right, then left.
+  The card checks the board at both sampling starts before collecting more poses.
   The system visits the left arm's sampling points and returns
   by the same waypoints before moving the right arm. It solves and checks
   both arms and updates the saved world frame without a second save action.
@@ -66,7 +69,7 @@ Board visibility cannot confirm that the workspace is clear. Changing the
 physical board requires checking its coverage on the commissioned route.
 The four reference corners are always checked, regardless of the width input.
 
-**Calibration successful** means both arms returned to their starts,
+**Calibration successful** means both arms returned to their sampling starts,
 all six held-out poses passed and the new profile was written. Each of the
 last three poses per arm must be within 30 mm and 3 degrees of forward
 kinematics. Reopen the 3D viewer to reload the fixed mounts. A failed run
@@ -92,7 +95,7 @@ moving either arm. Place the board flat and start a separate run after
 commissioning.
 
 No motion route ships in the image. The station operator must validate
-the complete outbound and return paths with empty, closed grippers,
+the complete search, sampling and return paths with empty grippers,
 camera mounts, table, other arm, supports and cables in their actual
 positions. Verify physical side assignments, stop response and exclusive
 control on site. The operator must remain outside the workspace with an
@@ -107,7 +110,20 @@ acceptance. It is a JSON object with these fields.
 | `sources` | The three camera and two Joints topic bindings from the active config |
 | `front_corners_px` | Four [x, y] pairs from the reference front view, in canonical inner-corner order 0, 8, 53, 45 |
 | `arms.left`, `arms.right` | Objects containing the loopback MCP `port`, USB-CAN adapter `serial` and ordered `joints_deg` arrays of six angles each. The first row is the start pose. |
+| `arms.<side>.find_board_deg` | Optional approach in joint degrees. Include the search start and intermediate six-angle rows. The first sampling pose is appended automatically. Verify steps of at most 1.25 degrees per joint, including the last step. |
+| `arms.<side>.empty_gripper_mm` | Optional measured opening of the empty gripper during route acceptance. Feedback must remain within 0.5 mm of this value. Without it the closed range of 0–2 mm applies. |
 | `reuse_mounts` | Boolean true only for unchanged wrist mounts and an applied matching camera calibration |
+
+Search needs an applied calibration, matching cameras and unchanged mounts.
+Start both arms at the verified pair of search poses or both at the sampling poses.
+The second option skips the approach. Keep the board flat, with the same
+orientation as the reference. At each search step the card projects corners
+from the fixed camera into the moving wrist using joint feedback. Once enough
+corners should be visible it checks for nearby image features. A missing match
+halts the approach. All 54 inner corners must be detected at the sampling
+pose. The right wrist must retain the board while the left arm approaches.
+The approach ends at the sampling start. It never searches outside the
+commissioned waypoints or retraces the approach after calibration.
 
 A new wrist fit requires at least nine poses per arm, including rotations
 about two nonparallel axes before the validation poses. With saved mounts,
@@ -118,7 +134,7 @@ mean front-corner displacement must stay within 3 pixels.
 
 Both independent Arm control services must be in CAN control, enabled,
 idle at the accepted start within 1 degree and already permitted to move.
-The empty gripper feedback must be between 0 and 2 mm. The sequence uses
+Verify the empty gripper openings before starting. The sequence uses
 absolute Set joints at 1% SDK speed with no motion retries. It never
 changes deployment permissions, switches out of teaching, commands a
 gripper or opens a CAN device. Missing feedback, mode loss, controller

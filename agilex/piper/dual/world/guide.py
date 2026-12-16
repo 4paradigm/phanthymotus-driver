@@ -21,7 +21,7 @@ def guide_frame(front, phase, progress, message, width_mm):
     size = f"{width_mm:g} mm"
     label(size, 620 - cv2.getTextSize(size, cv2.FONT_HERSHEY_SIMPLEX, 0.58, 1)[0][0], 33, 0.58)
     if camera is None:
-        label("Waiting for the front camera", 95, 300, 0.88)
+        label("Waiting for the camera", 120, 300, 0.88)
     else:
         image[54:534] = cv2.resize(camera, (640, 480))
     if not message.isascii():

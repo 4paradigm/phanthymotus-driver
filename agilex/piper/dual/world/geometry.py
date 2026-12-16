@@ -100,6 +100,27 @@ def board_pose(pixels, camera, width_mm):
     return rigid(cv2.Rodrigues(rv)[0], tv)
 
 
+def wrist_projection(profile, side, joints, front_pixels, width_mm):
+    """Expected inner corners in the moving camera from the fixed camera's observation."""
+    front = board_pose(front_pixels, profile["cameras"]["front"], width_mm)
+    wrist = (
+        np.asarray(profile["world_from_base"][side])
+        @ chain(joints)[-1]
+        @ np.asarray(profile["link6_from_camera"][side])
+    )
+    board = np.linalg.inv(wrist) @ np.asarray(profile["world_from_front"]) @ front
+    camera = profile["cameras"][side]
+    k, d = np.asarray(camera["K"]), np.asarray(camera["D"])
+    xyz = (board[:3, :3] @ points(width_mm).T + board[:3, 3:]).T
+    # Reject rays outside the camera before evaluating the distortion polynomial.
+    xyz = xyz[xyz[:, 2] > 0]
+    uv = (xyz @ k.T)[:, :2] / xyz[:, 2:]
+    visible = xyz[np.all((uv >= 12) & (uv < np.array(camera["size"]) - 12), axis=1)]
+    if not len(visible):
+        return uv[:0]
+    return cv2.projectPoints(visible, np.zeros(3), np.zeros(3), k, d)[0].reshape(-1, 2)
+
+
 def angle_deg(r):
     return float(np.degrees(np.arccos(np.clip((np.trace(r) - 1) / 2, -1, 1))))
 
