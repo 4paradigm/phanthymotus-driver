@@ -52,15 +52,23 @@
 PYTHONPYCACHEPREFIX=/tmp/kuavo-pycache python3 -m unittest discover -s tests -p test_kuavo_teleop.py -q
 ```
 
-完整 ROS2 DDS 自检需要可用的 Docker/ROS Humble 环境：
-
-以下镜像仅供本地和 CI 隔离验证。`kuavo_teleop.offline` 和 `kuavo_teleop.preview` 可在源码目录或此测试镜像中运行。驱动市场发布和现场部署使用 `lejurobot/kuavo5-w/Dockerfile`，其中只复制运行卡片所需的模块。
+完整 ROS2 DDS 自检用 [`tests/validate_teleop_ros.py`](../tests/validate_teleop_ros.py)，照 G1 的
+[ROS 生命周期验证](../../../unitree/g1/motion/README.md#ros-生命周期验证)同一套做法：**不另建镜像**，把本仓库只读挂进
+已有的 Kuavo Driver 镜像，隔离网络、只读根文件系统、不映射设备。在 Linux 测试机的仓库根目录执行，
+`KUAVO_TEST_IMAGE` 指向已构建的驱动镜像：
 
 ```sh
-docker build -f tools/kuavo-teleop-preview.Dockerfile -t kuavo-teleop-preview:test .
 docker run --rm --network none --read-only --tmpfs /tmp \
+  -v "$PWD:/src:ro" -w /src \
   --mount type=bind,src=/opt/phanthy-motus/dds-local.xml,dst=/opt/phanthy-motus/dds-local.xml,readonly \
-  kuavo-teleop-preview:test
+  -e KUAVO_TELEOP_ISOLATED_TEST=1 -e PYTHONDONTWRITEBYTECODE=1 \
+  -e PYTHONPATH=/src:/src/lejurobot/kuavo5-w -e ROS_LOG_DIR=/tmp/ros-log \
+  --entrypoint /bin/bash "$KUAVO_TEST_IMAGE" -lc \
+  'source /opt/ros/humble/setup.bash && python3 lejurobot/kuavo5-w/tests/validate_teleop_ros.py'
 ```
+
+脚本读的是挂进来的源码，所以 `kuavo_teleop.offline`、`kuavo_teleop.preview` 和 PICO 的反馈契约都在；
+镜像只提供 ROS Humble。环境变量只表示操作者已选择隔离环境，脚本自己还会检查除 `lo` 外没有 UP 的网卡。
+驱动市场发布和现场部署使用 `lejurobot/kuavo5-w/Dockerfile`，其中只复制运行卡片所需的模块。
 
 这些替身测试无法代替 PICO、ROS1 控制器与真机的现场验收。

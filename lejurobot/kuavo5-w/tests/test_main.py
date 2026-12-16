@@ -339,6 +339,27 @@ class DeploymentTests(unittest.TestCase):
     def test_namespace_valid_first_character(self):
         self.assertEqual(main._namespace({"ros_namespace": "123robot-a"}), "robot_123robot_a")
 
+    def test_copied_teleop_modules_are_import_closed(self):
+        # The Dockerfile lists kuavo_teleop modules one by one so the offline
+        # demo and the standalone preview CLI stay out of the driver image.
+        # A new runtime module must therefore be added there too, or it goes
+        # missing only on the robot; this closes that gap at test time.
+        import ast
+        copied = set()
+        for line in (ROOT / "Dockerfile").read_text().splitlines():
+            if line.startswith("COPY "):
+                for source in shlex.split(line)[1:-1]:
+                    if source.startswith("kuavo_teleop/"):
+                        copied.add(Path(source).stem)
+        self.assertIn("__init__", copied, "the Dockerfile no longer copies kuavo_teleop")
+        for name in sorted(copied):
+            tree = ast.parse((ROOT / "kuavo_teleop" / f"{name}.py").read_text())
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ImportFrom) and node.level and node.module:
+                    self.assertIn(node.module.split(".")[0], copied,
+                                  f"kuavo_teleop/{name}.py imports .{node.module}, "
+                                  "which the Dockerfile does not copy")
+
 
 if __name__ == "__main__":
     unittest.main()

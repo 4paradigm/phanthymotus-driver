@@ -182,8 +182,11 @@ def _handler():
                 return
             # Core forwards a format:file argument here before calling import.
             # The returned absolute path belongs to this driver container.
-            from common.file_intake import serve_upload
-            if serve_upload(self):
+            try:
+                from common import file_intake as _file_intake
+            except ImportError:  # a checkout without common/ on the path
+                _file_intake = None
+            if _file_intake is not None and _file_intake.serve_upload(self):
                 return
             if self.path.split("?", 1)[0] != "/mcp":
                 self._error(-32601, "Not found", status=404)

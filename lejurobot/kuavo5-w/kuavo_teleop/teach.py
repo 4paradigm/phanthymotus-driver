@@ -24,7 +24,12 @@ CHANNELS = ('arms', 'lower_body', 'base')
 MODES = (3,)
 MAX_FRAMES = 20000
 MAX_STEP_RAD = .005      # per frame at speed 1, i.e. 0.3 rad/s at 60 Hz
-MAX_TRACKING_RAD = 1.0   # measured vs commanded before playback aborts
+# Measured-vs-commanded arm error that aborts playback, matching the live
+# executor's `max_tracking_error_rad` default. 0.35 rad was observed inside a
+# normal controller ramp and faulted a healthy session, so this sits above that
+# ramp; it is not a measured safety ceiling. What bounds the motion itself is
+# MAX_STEP_RAD, re-checked against fresh feedback before every frame.
+MAX_TRACKING_RAD = 1.0
 MAX_BYTES = 64 * 1024 * 1024
 RECORDING_ROUNDING_TOLERANCE_RAD = 1e-6
 COMPLETION_TIMEOUT = 1500  # Includes slower replay, approach and completion delivery.

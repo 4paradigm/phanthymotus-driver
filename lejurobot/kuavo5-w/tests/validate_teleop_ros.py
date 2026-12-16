@@ -1,7 +1,10 @@
 """Synthetic PICO -> actual ROS2 -> Kuavo preview -> actual ROS2 feedback.
 
-Run only in the documented Docker --network none container. No robot SDK or
-domain-0 controller is created. This is not a headset or robot acceptance test.
+Run only in the documented Docker --network none container, with this checkout
+mounted read-only into the existing Kuavo driver image -- the same shape as
+`unitree/g1/tests/validate_ros_lifecycle.py`; no separate image is built. No
+robot SDK or domain-0 controller is created, and this is not a headset or robot
+acceptance test. Not collected by pytest.
 """
 from __future__ import annotations
 
@@ -15,9 +18,11 @@ import sys
 import time
 import types
 
-ROOT = Path(__file__).resolve().parents[1]
-DRIVER = ROOT / "lejurobot/kuavo5-w"
+DRIVER = Path(__file__).resolve().parents[1]
+ROOT = DRIVER.parents[1]
 sys.path[:0] = [str(ROOT), str(DRIVER)]
+if os.environ.get("KUAVO_TELEOP_ISOLATED_TEST") != "1":
+    raise SystemExit("Use --network none --read-only, then set KUAVO_TELEOP_ISOLATED_TEST=1")
 
 
 def main():

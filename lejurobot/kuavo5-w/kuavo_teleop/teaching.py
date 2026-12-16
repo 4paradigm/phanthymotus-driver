@@ -36,17 +36,16 @@ class KuavoTeachingAdapter:
     checks = (("feedback", "本体反馈"), ("model", "运行时模型"),
               ("control", "控制状态"), ("transport", "PICO 通道"))
 
-    def __init__(self, bundle, recorder):
-        self.bundle, self.recorder = bundle, recorder
+    def __init__(self, bundle, recorder, control=None):
+        # `control` is the teleop card this adapter drives, injected by the
+        # bundle. None means it was not loaded: every motion path then refuses
+        # and `info` reports the dependency instead of guessing.
+        self.bundle, self.recorder, self.control = bundle, recorder, control
         self.player = Player(bundle, recorder.directory, tool_name="kuavo5w_teaching",
                              await_response=True)
         self.preview = None
         self.epoch = 0
         self._lock = threading.RLock()
-
-    @property
-    def control(self):
-        return next((p for p in getattr(self.bundle, 'plugins', []) if p.PREFIX == "teleop_control"), None)
 
     def _call(self, action, **args):
         if self.control is None:
@@ -58,7 +57,7 @@ class KuavoTeachingAdapter:
 
     def _require_live_control(self):
         control = self.control
-        if control is None or control.mode != 'live' or control._executor is None:
+        if control is None or not control.motion_ready:
             raise ValueError('teaching_playback_requires_explicit_live_teleop')
         return control
 
@@ -72,7 +71,7 @@ class KuavoTeachingAdapter:
         can_record = bool(control and control.mode == "live" and value.get("input_fresh")
                           and value.get("mapped") and live.get("calibrated")
                           and not live.get("faulted") and not playing)
-        motion_available = bool(control and control.mode == 'live' and control._executor is not None)
+        motion_available = bool(control and control.motion_ready)
         return {"state": value.get("state", "idle"), "reason": value.get("reason"),
                 "busy": active or recording["recording"] or playing,
                 "can_prepare": motion_available and not recording["recording"] and not playing,
@@ -106,7 +105,7 @@ class KuavoTeachingAdapter:
 
     def _setup_hint(self):
         control = self.control
-        if not control or control.mode != "live" or control._executor is None:
+        if not control or not control.motion_ready:
             return "录制需要已启用且处于 live 模式的 teleop_control 卡片。"
         if control.session.require_chord:
             return "启动画布遥操，松开双手握把并长按 X+A 一秒建立基准。松开按钮后开始录制，再双握示范。"
@@ -300,13 +299,13 @@ class KuavoTeachingWorkbench(TeachingPlugin):
 class KuavoTeachingPlugin:
     PREFIX = "kuavo5w_teaching"
 
-    def __init__(self, plugin_cfg, namespace, ros2, *, bundle=None, factory=None):
+    def __init__(self, plugin_cfg, namespace, ros2, *, bundle=None, factory=None, control=None):
         if bundle is None:
             raise ValueError("teaching_requires_the_robot_bundle")
         self.recorder = getattr(bundle, "teleop_recorder", None)
         if self.recorder is None:
             self.recorder = bundle.teleop_recorder = Recorder((plugin_cfg or {}).get("recording_dir"))
-        self.adapter = KuavoTeachingAdapter(bundle, self.recorder)
+        self.adapter = KuavoTeachingAdapter(bundle, self.recorder, control)
         self.workbench = KuavoTeachingWorkbench(self.adapter, self.recorder.directory.parent / "skills", self.PREFIX)
 
     def get_tool(self):

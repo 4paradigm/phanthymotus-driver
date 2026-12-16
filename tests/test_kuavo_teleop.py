@@ -809,8 +809,12 @@ class TeachingCardTest(unittest.TestCase):
             self.assertIn("X+A", plugin.adapter.info()["teleop_hint"])
             control.session.require_chord = False
             self.assertNotIn("X+A", plugin.adapter.info()["teleop_hint"])
+            # Without the teleop card the teaching card offers nothing to run.
+            plugin.adapter.control = None
             bundle.plugins = [plugin]
             self.assertFalse(plugin.adapter.info()["can_prepare"])
+            self.assertEqual(plugin.adapter.info()["dependency_error"],
+                             'teaching_playback_requires_explicit_live_teleop')
 
     def test_trial_preview_cannot_run_a_saved_asset_for_the_same_clip(self):
         import tempfile
@@ -915,7 +919,7 @@ class TeachingCardTest(unittest.TestCase):
         control = KuavoTeleopPlugin({'mode': 'live', 'live': {'recording_dir': folder}},
                                    'test', None, bundle=bundle)
         bundle.plugins = [control]
-        plugin = KuavoTeachingPlugin({}, "test", None, bundle=bundle)
+        plugin = KuavoTeachingPlugin({}, "test", None, bundle=bundle, control=control)
         bundle.plugins.append(plugin)
         return plugin, bundle
 
@@ -956,7 +960,7 @@ class TeachingCardTest(unittest.TestCase):
             self.assertEqual(schema['x-workbench']['entry'], 'ui')
             self.assertIn({'const': 'ui', 'title': '录制技能'}, schema['properties']['action']['oneOf'])
             ui = plugin.dispatch('ui', {})
-            self.assertEqual(ui['html'], TeachingPlugin(KuavoTeachingAdapter(bundle, plugin.recorder),
+            self.assertEqual(ui['html'], TeachingPlugin(KuavoTeachingAdapter(bundle, plugin.recorder, plugin.adapter.control),
                                                        folder, 'reference').dispatch('ui', {})['html'])
             info = plugin.dispatch('info', {})
             self.assertEqual([g['count'] for g in info['presentation']['joint_groups']], [7, 7])
@@ -1043,10 +1047,11 @@ class TeachingCardTest(unittest.TestCase):
             plugin, bundle = self.make(folder)
             name = self.record(plugin)
             control = types.SimpleNamespace(PREFIX='teleop_control', mode='preview',
-                _executor=None, _generation=0,
+                motion_ready=False, _generation=0,
                 session=types.SimpleNamespace(server_epoch=0, run_id=0),
                 dispatch=lambda action, args: {'state': 'idle'})
             bundle.plugins = [control]
+            plugin.adapter.control = control
             for execute in (False, True):
                 with self.assertRaisesRegex(ValueError, 'teaching_playback_requires_explicit_live_teleop'):
                     plugin.adapter.play(name, {'execute': execute, 'preview_id': 'unavailable',
@@ -1067,12 +1072,14 @@ class TeachingCardTest(unittest.TestCase):
             for mode in (None, 'preview', 'live_without_executor'):
                 with self.subTest(mode=mode):
                     bundle.plugins = [plugin]
+                    plugin.adapter.control = None
                     if mode is not None:
-                        bundle.plugins.append(types.SimpleNamespace(PREFIX='teleop_control',
+                        plugin.adapter.control = types.SimpleNamespace(PREFIX='teleop_control',
                             mode='live' if mode == 'live_without_executor' else mode,
-                            _executor=None, _generation=0,
+                            motion_ready=False, _generation=0,
                             session=types.SimpleNamespace(server_epoch=0, run_id=0),
-                            dispatch=lambda action, args: {'state': 'idle'}))
+                            dispatch=lambda action, args: {'state': 'idle'})
+                        bundle.plugins.append(plugin.adapter.control)
                     for preview_action, action, args in (
                             ('preview', 'run', {'asset_id': saved['asset_id']}),
                             ('trial', 'trial', {'draft_id': draft['id']})):

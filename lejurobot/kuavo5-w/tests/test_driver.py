@@ -177,7 +177,8 @@ class DriverContractTests(unittest.TestCase):
         from kuavo_teleop.teaching import KuavoTeachingPlugin
         control = KuavoTeleopPlugin({'mode': 'preview'}, 'test_robot', self.node, bundle=self.bundle)
         self.bundle.plugins.append(control)
-        self.bundle.plugins.append(KuavoTeachingPlugin({}, 'test_robot', self.node, bundle=self.bundle))
+        self.bundle.plugins.append(KuavoTeachingPlugin({}, 'test_robot', self.node, bundle=self.bundle,
+                                                       control=control))
         self.bundle._enabled.update(('teleop_control', 'kuavo5w_teaching'))
         return control
 

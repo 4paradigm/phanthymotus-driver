@@ -179,6 +179,15 @@ class KuavoTeleopPlugin:
 
 
     # -- teaching helpers (same files as the teaching card) --------------
+    @property
+    def motion_ready(self):
+        """Live output is explicitly configured and its executor is loaded.
+
+        The teaching card asks this instead of reading the executor; nothing
+        outside this module may reach into how the output is wired.
+        """
+        return self.mode == "live" and self._executor is not None
+
     def _recorder(self):
         shared = getattr(self._bundle, "teleop_recorder", None) if self._bundle is not None else None
         if shared is not None:

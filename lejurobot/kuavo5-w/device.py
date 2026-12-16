@@ -1220,10 +1220,11 @@ class KuavoBundle:
         if not isinstance(teleop_config, dict) or type(teleop_config.get('enabled', False)) is not bool:
             raise ValueError('plugins.teleop_control.enabled must be a YAML boolean')
         self._teleop_loaded = teleop_config.get('enabled', False)
+        teleop = None
         if self._teleop_loaded:
             from kuavo_teleop import KuavoTeleopPlugin
-            self.plugins.append(KuavoTeleopPlugin(teleop_config, namespace, ros2_node,
-                                                 bundle=self))
+            teleop = KuavoTeleopPlugin(teleop_config, namespace, ros2_node, bundle=self)
+            self.plugins.append(teleop)
         teaching_config = plugins_cfg.get('kuavo5w_teaching', plugins_cfg.get('teaching'))
         if teaching_config is None:
             # Teaching only makes sense next to the teleop card that feeds it.
@@ -1234,7 +1235,7 @@ class KuavoBundle:
         if self._teaching_loaded:
             from kuavo_teleop.teaching import KuavoTeachingPlugin
             self.plugins.append(KuavoTeachingPlugin(teaching_config, namespace, ros2_node,
-                                                   bundle=self))
+                                                   bundle=self, control=teleop))
         self.spatial = ControlledSpatialPlugin(self, config.get('controlled_spatial', {}))
         self.spatial_map = SpatialMap(ros2_node, namespace, self.spatial.archive,
                                       self.spatial.store, self.spatial.preview_pose_updates)
@@ -1259,9 +1260,9 @@ class KuavoBundle:
                              *SENSOR_CARDS, *PERIPHERAL_CARDS}
         aliases = {'loco': 'base_drive', 'camera_rgb': 'camera_left', 'camera_rgb_right': 'camera_right'}
         if self._teleop_loaded:
-            # Also covers configurations that use the legacy teaching key.
             self._enabled.add('teleop_control')
-        if getattr(self, '_teaching_loaded', False):
+        if self._teaching_loaded:
+            # Also covers configurations that use the legacy teaching key.
             self._enabled.add('kuavo5w_teaching')
         self._enabled = {aliases.get(name, name) for name in self._enabled if name not in ('state', 'switch_mode', 'waist', 'mic')}
         self._auto_start = [aliases.get(name, name) for name in self._auto_start if name not in ('state', 'switch_mode', 'waist', 'mic')]
@@ -1796,6 +1797,10 @@ class KuavoBundle:
         return None
 
     def action_response_sent(self, action_id):
+        """`common.vendor_runtime.DriverBundle.action_response_sent`, with this
+        bundle's sanitised logging; this driver serves MCP from its own main.py."""
+        if not action_id:
+            return
         for plugin in self.plugins:
             hook = getattr(plugin, 'response_sent', None)
             if hook is None:
@@ -1819,12 +1824,13 @@ class KuavoBundle:
             if result.get("error"):
                 print(f"[shutdown] {_safe_log(result.get('error'))}", flush=True)
         self.base_servo.close()
+        # Every card's `stop` is its lifecycle marker: a no-op for the plain
+        # actuators, real teardown for the ones that own a stream or a thread.
         for plugin in self.plugins:
-            if plugin.PREFIX in ('teleop_control', 'kuavo5w_teaching'):
-                try:
-                    plugin.stop()
-                except Exception as exc:
-                    print(f'[shutdown] {plugin.PREFIX} stop failed: {_safe_log(str(exc))}', flush=True)
+            try:
+                plugin.stop()
+            except Exception as exc:
+                print(f'[shutdown] {plugin.PREFIX} stop failed: {_safe_log(str(exc))}', flush=True)
         self.state.close()
         self.spatial_map.close()
         self.spatial.close()
