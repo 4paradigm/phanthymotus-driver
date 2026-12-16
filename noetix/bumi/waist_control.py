@@ -40,62 +40,33 @@ def target_angle(mode, value):
     return angle
 
 
-class SimulatedWaistSession:
-    def __init__(self):
-        self.angle = 0.0
-        self.closed = False
-
-    def move(self, angle):
-        if self.closed:
-            raise RuntimeError("session is closed")
-        self.angle = angle
-        return {"state": "simulated", "message": "仅模拟，未向机器人发送指令，未验证实际腰角。",
-                "angle_deg": angle, "position_verified": False, "verification_source": "simulation",
-                "hardware_command": False}
-
-    def close(self):
-        self.closed = True
-
-
 class WaistControlPlugin:
     PREFIX = CARD
 
     def __init__(self, plugin_config, namespace, executor, high_ctrl=None,
-                 *, session_factory=None, chassis_busy=None):
+                 *, chassis_busy=None):
         self._chassis_busy = chassis_busy
         self._backend = plugin_config.get("backend", "simulation")
         if self._backend not in ("simulation", "sdk"):
             raise ValueError("waist backend must be simulation or sdk")
-        # The bundle never injects a session. Keep the asynchronous protocol
-        # testable with doubles, but never turn YAML or MCP arguments into a writer.
-        if self._backend == "sdk" and session_factory is None:
-            # A legacy mount must not take down the other cards or silently
-            # turn an intended hardware action into a simulated success.
+        # Never reinterpret a legacy hardware configuration as a simulation.
+        if self._backend == "sdk":
             self._backend = "read_only"
-        self._bench_enabled = plugin_config.get("supported_low_level_bench") is True
         self._high = high_ctrl
-        self._session_factory = session_factory if session_factory is not None else SimulatedWaistSession
         self._lock = threading.RLock()
-        self._release_lock = threading.Lock()
+        self._pending_replies = {}
         self._busy = False
         self._action_id = None
-        self._session = None
-        self._generation = 0
         self._state = "idle"
         self._last = None
         self._check_cancel = None
         self._last_check = None
-        self._trace = None
 
     def get_tool(self):
-        sdk = self._backend == "sdk"
         tool = {
-            "name": self.PREFIX, "title": "Bumi 转腰控制", "type": "actuator",
+            "name": self.PREFIX, "title": "Bumi 转腰（只读检查与模拟）", "type": "actuator",
             "multiInstance": False, "topic_in": [], "topic_out": [],
-            "description": ("Bumi 转腰控制。输入腰部绝对角度 [-90,90] 度，右转为正。"
-                            "当前为 SDK 台架模式，涉及全部 21 个关节，每次执行前须人工确认。"
-                            if sdk else
-                            "Bumi 转腰看向指定方向，当前仅模拟，不驱动真机、不采集画面。"
+            "description": ("Bumi 转腰看向指定方向，当前仅模拟，不驱动真机、不采集画面。"
                             "仅响应明确的朝向请求，不用于否定、询问能力、走动或整机转向。"
                             "每次动作自动检查静止站姿，失败时说明原因，不改用底盘或自动起身。"),
             "inputSchema": {
@@ -104,8 +75,8 @@ class WaistControlPlugin:
                     "action": {"type": "string", "enum": ["run", "reset", "check", "info", "start", "stop"],
                                "oneOf": [{"const": key, "title": key + " · " + label}
                                          for key, label in (
-                                             ("run", "台架转腰" if sdk else "模拟转腰，不驱动真机"),
-                                             ("reset", "台架回正" if sdk else "模拟回正，不驱动真机"),
+                                             ("run", "模拟转腰，不驱动真机"),
+                                             ("reset", "模拟回正，不驱动真机"),
                                              ("check", "真机只读检查，不动作"),
                                              ("info", "状态"), ("start", "准备"), ("stop", "停止"))]},
                     "angle_deg": {"type": "number", "minimum": -90, "maximum": 90,
@@ -115,9 +86,10 @@ class WaistControlPlugin:
                     "check": {"params": [], "description": "仅读取关节与 IMU，约 4 秒，不驱动机器人"},
                     "info": {"params": [], "description": "查看后端、只读腰部反馈、当前动作和上次结果"},
                     "start": {"params": [], "description": "准备卡片，不执行动作"},
-                    "stop": {"params": [], "description": "取消当前动作并释放控制"},
-                    "run": {"params": ["angle_deg"], "description": "按输入的绝对腰角执行"},
-                    "reset": {"params": [], "description": "忽略输入角度并回正到 0°"},
+                    "stop": {"params": [], "description": "取消当前检查或模拟"},
+                    "run": {"params": ["angle_deg"], "required": ["angle_deg"],
+                            "description": "仅模拟指定的绝对腰角，右正左负，不驱动真机"},
+                    "reset": {"params": [], "description": "仅模拟回正到 0°，不驱动真机"},
                 },
                 "x-completion": {"actions": ["check"], "timeout": 15},
                 "x-is-dangerous": True, "x-resource": ["base", "joints", "waist"],
@@ -129,13 +101,10 @@ class WaistControlPlugin:
             schema = tool["inputSchema"]
             actions = schema["properties"]["action"]
             params = schema["x-action-params"]
-            params["run"].update(required=["angle_deg"],
-                                 description="仅用于明确指定绝对腰角的模拟请求，右正左负")
-            params["reset"]["description"] = "仅用于明确要求重置腰角，模拟回零"
             for name, (title, description, _) in LOOKS.items():
                 actions["enum"].append(name)
                 actions["oneOf"].append({"const": name, "title": f"{name} · 模拟{title}"})
-                params[name] = {"params": [], "description": description}
+                params[name] = {"params": [], "description": f"仅模拟，须静止站立。{description}。不驱动真机，不报告已转头或看到画面。"}
             schema["x-completion"]["actions"].extend(["run", "reset", *LOOKS])
         if self._backend == "read_only":
             tool["description"] = "旧 SDK 写入配置已停用。请选择 check，只读检查真机反馈。"
@@ -146,17 +115,6 @@ class WaistControlPlugin:
             actions["oneOf"] = [a for a in actions["oneOf"] if a["const"] in actions["enum"]]
             for key in ("run", "reset"):
                 del schema["x-action-params"][key]
-        if sdk:
-            schema = tool["inputSchema"]
-            schema["properties"]["confirm"] = {
-                "type": "boolean", "default": False, "enum": [False, True],
-                "oneOf": [{"const": False, "title": "未确认，不执行"},
-                          {"const": True, "title": "已人工确认本次台架动作"}],
-                "description": "每次执行前均需现场人员确认，回正也需确认。执行后请恢复为未确认。",
-            }
-            for action in ("run", "reset"):
-                schema["x-action-params"][action]["params"].append("confirm")
-            schema["x-completion"] = {"actions": ["run", "reset", "check"], "timeout": 60}
         return tool
 
     def start(self):
@@ -167,7 +125,7 @@ class WaistControlPlugin:
 
     def _status(self):
         return {"state": self._state, "backend": self._backend,
-                "control_scope": "all_21_joints" if self._backend == "sdk" else self._backend,
+                "control_scope": self._backend,
                 "hardware_command": False, "last_result": self._last,
                 "active_action_id": self._action_id, "topic_in": [], "topic_out": []}
 
@@ -218,34 +176,12 @@ class WaistControlPlugin:
             parts.append(feedback["reason"])
         return " ".join(parts)
 
-    def _release(self, session):
-        # stop and the worker may both request shutdown. Keep ownership on
-        # failure: until a retry succeeds no replacement sender may start.
-        with self._release_lock:
-            with self._lock:
-                if self._session is not session:
-                    return
-            session.close()
-            with self._lock:
-                self._session = None
-
     def stop(self):
         with self._lock:
-            self._generation += 1
             if self._check_cancel is not None:
                 self._check_cancel.set()
-            self._trace = None
             self._last_check = None
-            session = self._session
             self._state = "idle"
-        if session is not None:
-            try:
-                self._release(session)
-            except Exception as exc:
-                with self._lock:
-                    self._state = "error"
-                return {"state": "error", "control_released": False, "error": str(exc),
-                        "position_verified": False, "hardware_command": None}
         return {"state": "idle", "hardware_command": False,
                 "control_released": True, "position_verified": False}
 
@@ -255,10 +191,22 @@ class WaistControlPlugin:
         from common.snapshot_archive import acp_notify
         return acp_notify(*args, **kwargs)
 
-    def _complete(self, response_sent, action_id, status, result):
-        # Never hold the plugin lock across the HTTP reply or ACP call.
-        if response_sent is not None:
-            response_sent.wait()
+    def response_sent(self, action_id):
+        with self._lock:
+            event = self._pending_replies.get(action_id)
+            if event is not None:
+                event.set()
+
+    def _complete(self, action_id, status, result):
+        # Keep distinct replies even when a second capture finishes quickly.
+        with self._lock:
+            event = self._pending_replies[action_id]
+        sent = event.wait(timeout=8)
+        with self._lock:
+            del self._pending_replies[action_id]
+        if not sent:
+            print(f"[{CARD}] MCP reply timeout for {action_id}", file=sys.stderr, flush=True)
+            return
         try:
             self._notify(action_id, status, result, CARD)
         except Exception as exc:
@@ -277,29 +225,30 @@ class WaistControlPlugin:
             return "无法核对底盘状态"
         return None
 
-    def _capture_for(self, action, angles, response_sent):
+    def _capture_for(self, action, angles):
         # The diagnostic and every Canvas/DecisionCore preview share one slot.
         # No previous check, controller cache or caller-supplied posture is trusted.
         flags = {"action": action, "hardware_command": False,
                  "position_verified": False, "standing_waist_supported": False}
         with self._lock:
-            if self._busy or (self._backend == "sdk" and self._session is not None):
-                return {"state": "busy", "message": "卡片正在执行或尚未释放控制。", **flags}
+            if self._busy:
+                return {"state": "busy", "message": "卡片正在执行。", **flags}
             self._busy = True
             self._check_cancel = cancel = threading.Event()
             self._last_check = None
-            self._trace = None
             self._state = "running"
             if angles:
                 self._last = None
                 flags["backend"] = "simulation"
             prefix = "waist_preview" if angles else "waist"
             self._action_id = action_id = f"{prefix}_{action}_{uuid4().hex}"
+            self._pending_replies[action_id] = threading.Event()
             try:
                 threading.Thread(target=self._read_status,
-                                 args=(action_id, cancel, flags, response_sent, angles, self._generation),
+                                 args=(action_id, cancel, flags, angles),
                                  name=action_id, daemon=False).start()
             except Exception:
+                del self._pending_replies[action_id]
                 self._check_cancel = self._action_id = None
                 self._busy = False
                 self._state = "error"
@@ -309,7 +258,7 @@ class WaistControlPlugin:
             return {"message": message + "约 4 秒后点卡片右上角详情查看结果。",
                     "state": "queued", "action_id": action_id, **flags}
 
-    def _preview(self, report, angles, cancel, generation):
+    def _preview(self, report, angles, cancel):
         screen = report.get("standing_screen") or {}
 
         def refuse(reason, detail):
@@ -322,7 +271,7 @@ class WaistControlPlugin:
         if screen.get("passed") is not True:
             return refuse("STANDING_REQUIRED", screen.get("reason") or "无法确认站姿")
         received = screen.get("last_arrival_ns")
-        for angle in angles:
+        for _ in angles:
             if cancel.is_set():
                 return {"state": "cancelled"}
             conflict = self._conflict()
@@ -332,13 +281,11 @@ class WaistControlPlugin:
             # CLOCK_MONOTONIC. Do not interpret the vendor's motor timestamp.
             if type(received) is not int or not 0 <= time.monotonic_ns() - received <= 500_000_000:
                 return refuse("STALE_STATUS", "站姿读数过期或时钟异常")
-            result = self._move(angle, generation)
-            if result.get("state") != "simulated" or result.get("hardware_command") is not False:
-                return refuse("SIMULATION_FAILED", "模拟失败")
-        return {**result, "requested_angle_deg": angles[-1], "sequence_deg": list(angles)}
+        return {"state": "simulated", "message": "仅模拟，未向机器人发送指令，未验证实际腰角。",
+                "verification_source": "simulation", "angle_deg": angles[-1],
+                "requested_angle_deg": angles[-1], "sequence_deg": list(angles)}
 
-    def _read_status(self, action_id, cancel, flags, response_sent, angles, generation):
-        trace = None
+    def _read_status(self, action_id, cancel, flags, angles):
         try:
             from waist_check import capture
             conflict = self._conflict() if angles else None
@@ -346,13 +293,13 @@ class WaistControlPlugin:
                 report = {"state": "unavailable", "reason": "MOTION_CONFLICT",
                           "message": f"{conflict}，未采集。"}
             else:
-                report, trace = capture(cancel)
+                report = capture(cancel)
         except Exception:
             report = {"state": "unavailable", "reason": "CHECK_FAILED",
                       "message": "只读检查失败。未下发动作，请核对采集组件。"}
         if angles:
             try:
-                preview = self._preview(report, angles, cancel, generation)
+                preview = self._preview(report, angles, cancel)
             except Exception:
                 preview = {"state": "error", "reason": "SIMULATION_FAILED",
                            "error": "站姿检查或模拟异常，未驱动真机。"}
@@ -365,7 +312,6 @@ class WaistControlPlugin:
                           "action_id": action_id, **flags}
             else:
                 self._last_check = result = {**report, **flags, "action_id": action_id}
-                self._trace = trace
                 if angles:
                     self._last = result = {**preview, **flags, "action_id": action_id}
                     status = "completed" if result["state"] == "simulated" else "error"
@@ -373,11 +319,9 @@ class WaistControlPlugin:
                 else:
                     status = "completed" if report["state"] in ("sampled", "attention") else "error"
                     self._state = "ready"
-            # Release private data before waiting for HTTP or the ACP callback.
-            trace = None
-        self._complete(response_sent, action_id, status, result)
+        self._complete(action_id, status, result)
 
-    def dispatch(self, action, args, *, response_sent=None):
+    def dispatch(self, action, args):
         if not isinstance(args, dict):
             raise ValueError("waist arguments must be an object")
         if action == "start":
@@ -385,7 +329,7 @@ class WaistControlPlugin:
         if action == "stop":
             return self.stop()
         if action == "check":
-            return self._capture_for(action, (), response_sent)
+            return self._capture_for(action, ())
         if action == "info":
             with self._lock:
                 status = self._status()
@@ -412,108 +356,7 @@ class WaistControlPlugin:
         if args.get("backend", self._backend) != self._backend:
             return {"state": "error", "hardware_command": False, "position_verified": False,
                     "backend": self._backend, "error": "请求的后端不可用。地面站立转腰未启用。"}
-        if self._backend == "simulation":
-            angles = preview_angles(action, args)
-            return self._capture_for(action, angles, response_sent)
-        if action in LOOKS:
-            return {"state": "error", "hardware_command": False, "error": "该动作仅支持模拟。"}
-        return self._dispatch_bench(action, args, response_sent)
-
-    def _dispatch_bench(self, action, args, response_sent):
-        # Only available to the injected offline protocol tests.
-        if self._backend != "sdk":
-            raise RuntimeError("unsupported waist backend")
-        if args.get("confirm") is not True:
-            return {"state": "error", "hardware_command": False,
-                    "error": "SDK motion requires explicit human confirmation (confirm=true) for each action"}
-        if not self._bench_enabled:
-            return {"state": "error", "hardware_command": False,
-                    "error": "SDK mode requires supported_low_level_bench=true and exclusive low-level control"}
-        if self._high is None:
-            return {"state": "error", "hardware_command": False, "error": "controller state unavailable"}
-        with self._lock:
-            if self._busy:
-                return {"state": "busy", "hardware_command": False}
-            if self._session is not None:
-                return {"state": "error", "control_released": False, "hardware_command": False,
-                        "error": "Previous SDK session has not closed. Retry stop before executing."}
-            angle = target_angle(action, args.get("angle_deg"))
-            generation = self._generation
-            self._busy = True
-            self._state = "running"
-        # Refuse unsafe modes before assigning an ID: a fast refusal
-        # must not POST a terminal event before Core registers the action.
-        try:
-            workmode = self._high.get_mode()
-        except Exception:
-            workmode = None
-        with self._lock:
-            if generation != self._generation:
-                self._busy = False
-                return {"state": "cancelled", "hardware_command": False}
-            if type(workmode) is not int or workmode != 0:
-                self._busy = False
-                self._state = "error"
-                return {"state": "error", "hardware_command": False,
-                        "error": "supported bench must be in factory enable mode (0)", "workmode": workmode}
-            action_id = f"waist_control_{uuid4().hex}"
-            self._action_id = action_id
-            try:
-                threading.Thread(target=self._run,
-                                 args=(action, angle, generation, action_id, response_sent),
-                                 name=action_id, daemon=False).start()
-            except Exception as exc:
-                self._busy = False
-                self._action_id = None
-                self._state = "error"
-                return {"state": "error", "hardware_command": False, "error": str(exc)}
-            return {"state": "queued", "action_id": action_id, "backend": "sdk",
-                    "action": action, "requested_angle_deg": angle, "position_verified": False}
-
-    def _run(self, action, angle, generation, action_id, response_sent=None):
-        # This worker alone owns the terminal event. Keep the slot through
-        # sender shutdown so a racing stop cannot leave two live senders.
-        try:
-            result = self._move(angle, generation)
-            if result.get("state") not in ("completed", "cancelled", "error"):
-                raise RuntimeError("invalid waist worker terminal state")
-        except Exception as exc:
-            result = {"state": "error", "error": str(exc),
-                      "hardware_command": None, "position_verified": False}
-        with self._lock:
-            release_failed = self._session is not None
-            if release_failed:
-                result.update(state="error", control_released=False, position_verified=False)
-            elif generation != self._generation:
-                result = {"state": "cancelled", "hardware_command": None, "position_verified": False}
-            result = {**result, "action": action, "requested_angle_deg": angle, "backend": self._backend}
-            result["action_id"] = action_id
-            if generation == self._generation or release_failed:
-                self._state = result["state"]
-                self._last = result
-            self._busy = False
-            self._action_id = None
-        self._complete(response_sent, action_id, result["state"], result)
-
-    def _move(self, angle, generation):
-        with self._lock:
-            if generation != self._generation:
-                return {"state": "cancelled", "hardware_command": False}
-            if self._session is None:
-                try:
-                    self._session = self._session_factory()
-                except Exception as exc:
-                    self._state = "error"
-                    return {"state": "error", "hardware_command": False, "error": str(exc)}
-            session = self._session
-        keep_open = False
-        try:
-            result = session.move(angle)
-            keep_open = self._backend == "simulation" and result.get("state") == "simulated"
-            return result
-        finally:
-            if not keep_open:
-                self._release(session)
+        return self._capture_for(action, preview_angles(action, args))
 
 
 if __name__ == "__main__":

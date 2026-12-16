@@ -2,7 +2,10 @@
 
 The bundle exposes Bumi sensor, locomotion, audio, camera, motion-state, and independent sound-direction cards. The direction card is implemented in `direction_card.py`; the other cards remain in `device.py`.
 
-Add `waist_control` (Bumi 转腰控制) to Canvas and choose `check` for a
+The waist card is disabled by default. For a test Canvas, set
+`plugins.waist_control.enabled` to `true` with `backend: simulation`,
+reload the driver and refresh the tool list.
+Add `waist_control` to Canvas and choose `check` for a
 read-only capture of joint and IMU feedback. Connect DecisionCore to this
 card to expose `look_left`, `look_right`, `look_around` and `look_forward`.
 These actions and `run`/`reset` require a new stationary standing check for

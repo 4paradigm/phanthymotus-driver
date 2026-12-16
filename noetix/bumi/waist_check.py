@@ -6,7 +6,6 @@ import math
 from pathlib import Path
 import statistics
 import subprocess
-import tempfile
 import time
 from types import SimpleNamespace
 
@@ -187,9 +186,9 @@ def summarize(data):
 
 
 def capture(cancel):
-    """Return a summary and a private local trace. Never accept paths or commands from MCP."""
+    """Return a summary without persisting raw frames. Never accept paths or commands from MCP."""
     if cancel.is_set():
-        return failure("CANCELLED", "已取消"), None
+        return failure("CANCELLED", "已取消")
     try:
         with subprocess.Popen([str(_READER)], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                               stderr=subprocess.DEVNULL) as child:
@@ -197,9 +196,9 @@ def capture(cancel):
             try:
                 while True:
                     if cancel.is_set():
-                        return failure("CANCELLED", "已取消"), None
+                        return failure("CANCELLED", "已取消")
                     if time.monotonic() >= deadline:
-                        return failure("TIMEOUT", "等待读数超时"), None
+                        return failure("TIMEOUT", "等待读数超时")
                     try:
                         data, _ = child.communicate(timeout=.1)
                         break
@@ -210,27 +209,13 @@ def capture(cancel):
                     child.kill()
                     child.wait()
     except OSError:
-        return failure("READER_UNAVAILABLE", "无法启动只读采集器，请核对镜像版本"), None
+        return failure("READER_UNAVAILABLE", "无法启动只读采集器，请核对镜像版本")
     if child.returncode:
         if child.returncode not in _FAILURES:
-            return failure("READER_EXIT", "采集器异常退出，请核对镜像和运行库"), None
-        return failure(*_FAILURES[child.returncode]), None
+            return failure("READER_EXIT", "采集器异常退出，请核对镜像和运行库")
+        return failure(*_FAILURES[child.returncode])
     try:
         result = summarize(data)
     except (KeyError, ValueError, TypeError, OverflowError, RecursionError):
-        return failure(*_FAILURES[6]), None
-    if result["state"] == "unavailable" or cancel.is_set():
-        return result, None
-
-    # A single, process-owned capture for local investigation. No upload or raw
-    # frame dump to logs, MCP, a shared mount, or a caller-provided destination.
-    directory = None
-    try:
-        directory = tempfile.TemporaryDirectory(prefix="bumi-waist-", dir="/tmp")
-        trace = Path(directory.name)/"status.jsonl"
-        trace.write_bytes(data)
-        result["trace_saved"] = True
-    except OSError:
-        result["trace_saved"] = False
-        result["message"] += "未保存临时记录。"
-    return result, directory
+        return failure(*_FAILURES[6])
+    return result

@@ -46,12 +46,7 @@ import rclpy.executors
 def _load_config() -> dict:
     config_path = os.environ.get("CONFIG_PATH", str(Path(__file__).parent / "config.yaml"))
     with open(config_path, encoding="utf-8") as f:
-        cfg = yaml.safe_load(f)
-    # A mounted config from before this card may omit the entire section.
-    # Never fill in an enable flag for an existing (possibly SDK) profile.
-    cfg.setdefault("plugins", {}).setdefault(
-        "waist_control", {"enabled": True, "backend": "simulation"})
-    return cfg
+        return yaml.safe_load(f) or {}
 
 
 def _resolve_namespace(cfg: dict) -> str:
@@ -227,10 +222,7 @@ class BumiDeviceBundle:
             def chassis_busy():
                 if loco_plugin is not None and loco_plugin.is_moving():
                     return True
-                if servo_plugin is not None:
-                    state = servo_plugin.dispatch("info", {})
-                    return state.get("state") not in ("idle", "paused")
-                return False
+                return servo_plugin is not None and servo_plugin.is_active()
 
             self._plugins.append(WaistControlPlugin(
                 waist_cfg, namespace, executor, high_ctrl, chassis_busy=chassis_busy))
@@ -268,7 +260,7 @@ class BumiDeviceBundle:
                 tools.append(p.get_tool())
         return tools
 
-    def dispatch(self, tool_name: str, args: dict, *, response_sent=None) -> dict | None:
+    def dispatch(self, tool_name: str, args: dict) -> dict | None:
         for p in self._plugins:
             plugin_tools = p.get_tools() if hasattr(p, 'get_tools') else [p.get_tool()]
             for tool_def in plugin_tools:
@@ -277,11 +269,14 @@ class BumiDeviceBundle:
                         return p.dispatch(tool_name, args)
                     action = args.pop("action", tool_name)
                     args['_tool_name'] = tool_name
-                    if tool_name == "waist_control" and response_sent is not None:
-                        return p.dispatch(action, args, response_sent=response_sent)
-                    result = p.dispatch(action, args)
-                    return result
+                    return p.dispatch(action, args)
         return None
+
+    def action_response_sent(self, action_id):
+        for plugin in self._plugins:
+            hook = getattr(plugin, "response_sent", None)
+            if hook is not None:
+                hook(action_id)
 
 
 # ── MCP HTTP server ───────────────────────────────────────────────────────────
@@ -380,27 +375,14 @@ def make_handler():
                 elif method == "tools/call":
                     name   = params.get("name", "")
                     args   = params.get("arguments") or {}
-                    # Per-request, never taken from MCP arguments. An info or
-                    # stop response cannot open another call's admission gate.
-                    gate = threading.Event() if name == "waist_control" else None
-                    try:
-                        if gate is None:
-                            result = _bundle.dispatch(name, args)
-                        else:
-                            # Bound the reply write if a client stops reading.
-                            self.connection.settimeout(5.0)
-                            result = _bundle.dispatch(name, args, response_sent=gate)
-                        if result is None:
-                            err(-32601, f"Unknown tool: {name}")
-                        else:
-                            ok({"content": [{"type": "text", "text": json.dumps(result)}]})
-                            if gate is not None:
-                                self.wfile.flush()
-                    finally:
-                        # As in common.vendor_runtime, a disconnected client
-                        # must not strand a worker after a failed write.
-                        if gate is not None:
-                            gate.set()
+                    result = _bundle.dispatch(name, args)
+                    if result is None:
+                        err(-32601, f"Unknown tool: {name}")
+                    else:
+                        ok({"content": [{"type": "text", "text": json.dumps(result)}]})
+                        if isinstance(result, dict) and result.get("state") == "queued" and result.get("action_id"):
+                            self.wfile.flush()
+                            _bundle.action_response_sent(result["action_id"])
                 else:
                     err(-32601, f"Method not found: {method}")
             except Exception as e:

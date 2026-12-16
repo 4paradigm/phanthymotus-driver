@@ -2,11 +2,10 @@ mcp_port: 15704
 ros_namespace: ""   # 留空则自动使用 hostname
 
 plugins:
-  # Visible on Canvas by default. Simulation never starts an SDK sender.
+  # Opt in only for read-only checks and simulated look requests.
   waist_control:
-    enabled: true
+    enabled: false
     backend: simulation
-    supported_low_level_bench: false
   state:
     enabled: true
   loco:

@@ -183,11 +183,7 @@ def test_waist_observes_chassis_and_servo_without_preempting(bundle_module, monk
     monkeypatch.setattr(loco, "is_moving", lambda: True)
     assert waist._conflict()
     monkeypatch.setattr(loco, "is_moving", lambda: False)
-    calls = []
-
-    def report(action, args):
-        calls.append(action)
-        return {"state": "running"}
-
-    monkeypatch.setattr(servo, "dispatch", report)
-    assert waist._conflict() and calls == ["info"]
+    servo._running = True
+    assert servo.is_active() and waist._conflict()
+    servo._paused = True
+    assert not servo.is_active() and waist._conflict() is None
