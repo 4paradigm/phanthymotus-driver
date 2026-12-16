@@ -7,7 +7,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 from agibot.A3.teleop_trace import TimingTrace
-from agibot.A3.engineering.replay_teleop_timing import ReplayClock, replay
+from agibot.A3.tests.teleop_timing_fixture import ReplayClock, replay
 
 
 class TraceTests(unittest.TestCase):

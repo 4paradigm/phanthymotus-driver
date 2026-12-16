@@ -638,11 +638,12 @@ class ToolInventoryTests(unittest.TestCase):
                 self.assertEqual(os.environ["ROS_DOMAIN_ID"], "42")
                 self.assertEqual(os.environ["FASTRTPS_DEFAULT_PROFILES_FILE"], profile)
 
-    def test_relay_start_failure_is_fatal_when_cameras_use_host_relay(self):
+    def test_image_runs_packaged_start_script(self):
         dockerfile = (DEVICE_DIR / "Dockerfile").read_text(encoding="utf-8")
-        self.assertIn("if ! /work/agibot/A3/jazzy_relay.sh start; then", dockerfile)
-        self.assertIn("[fatal] host Jazzy relay is required for A3 cameras", dockerfile)
-        self.assertIn("exit 1; fi; trap '/work/agibot/A3/jazzy_relay.sh stop || true' EXIT", dockerfile)
+        command = json.loads(next(line[4:] for line in dockerfile.splitlines() if line.startswith("CMD ")))
+        self.assertEqual(command, ["/bin/bash", "/work/agibot/A3/start.sh"])
+        self.assertTrue(any("start.sh" in line.split()[1:-1] for line in dockerfile.splitlines()
+                            if line.startswith("COPY ") and line.endswith("/work/agibot/A3/")))
 
     def test_ffmpeg_is_installed_from_the_hashed_lock_not_unsigned_apt(self):
         # ffmpeg comes from the imageio-ffmpeg wheel pinned in

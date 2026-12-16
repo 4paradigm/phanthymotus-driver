@@ -9,7 +9,6 @@
   - 实时监测 MDU `GetAction`（`MOTION` / `RUNNING`，4 秒低频查询）、急停开关（三路硬件/无线/软件急停显式解码）及 `/motion/control/arm_joint_command` 外部写入流；任一条件不满足或检测到外部命令立即暂停。
   - 通过共享 `RobotReferenceBus` + `RosJointReferenceWriter` 以 100 Hz 发布完整 14 关节 `JointState`（velocity/effort 置零，严格 `gap_policy=halt`）。实时跟随的单关节指令限速为 `0.5 rad/s`，平滑时间为 `120 ms`。
   - 数值跟随使用连续指令种子与 `4 cm / 0.25 rad` 单步上限，避免小步长被静摩擦/重力下垂抵消；腰部平衡微动容差为 `0.15 rad`，超限时优雅暂停提示重标定。
-  - 生产 Dockerfile 仅打包正式运行模块。[工程工具目录](engineering/) 中的现场探针、实验程序和离线时序工具均不进入镜像。该目录中的 `teleop_behavior.py` 包含可发令的台架实验，不能用于日常健康检查。
 - **`preview` 模式（在驱动配置中设置 `default_mode: "preview"` 并重启驱动）**：
   - 只读接收 PICO 输入与关节反馈，离线计算 FK/IK；机器人域子进程不创建任何命令发布器，头显反馈为 `preview/hold`。
 
@@ -17,7 +16,7 @@
 
 ## 发布与更新
 
-- **ADU** 只更新 A3 驱动镜像。双臂正逆运动学所需的数值依赖在精简后占约 295 MB，实测 `release.261215.6a7bcba` 镜像总大小为 1,732,836,859 字节。PICO 和 G1 镜像保持原样。
+- **ADU** 只更新 A3 驱动镜像。两张卡片及工作台都由 A3 独立打包，G1 和 PICO 镜像保持原样。
 - **HDU** 由现场运维人员独立安装和更新[转发自启服务](../../scripts/a3-pico-forward/README.md#hdu-开机自启)。更新 A3 容器不会同步 HDU 文件。转发脚本或服务文件变更时，在头显断开后按安装说明更新这两个文件、重新加载 systemd 并重启对应实例，再验证配对页。
 - **Control 直接回放**　`play` 填写 `filename` 后，核对移动至起点和回放两段路径，再勾选默认关闭的「确认执行」。每次请求都必须显式传入布尔值 `execute=true`。只读检查用 `inspect` 和 `start_difference`，无需勾选。
 - **[回放倍速](README.md#调整回放倍速)** 仅在 Teaching 试运行或运行技能前设置，范围 0.5～2 倍，默认 1 倍。回放过程中倍速固定。
@@ -39,7 +38,7 @@
 
 实机模式需监听常规臂命令和 PNC 原始臂命令。若镜像缺少 `joint_msgs`，启动脚本会在容器内从只读挂载的 `/opt/agibot/share/ros2_package/aima_protocol_ros2_package/share/joint_msgs/msg` 生成 Humble 接口并缓存。若订阅失败，实机启动返回 `pnc_raw_monitor_unavailable`，只读预览与其他卡片仍可使用。驱动不检查或启停 `humanoid_policy`。
 
-现场固件的消息定义在运行时由宿主提供，镜像构建上下文中没有这份文件。新建容器时，如果没有可导入的 `JointCommand`，首次生成会增加启动耗时。同一容器重启时，[准备脚本](prepare_joint_msgs.sh) 会比对消息文件和生成规则的摘要，验证缓存可导入后直接复用。更换固件或重建容器后可能需要重新生成。
+现场固件的消息定义在运行时由宿主提供。新建容器时，如果没有可导入的 `JointCommand`，首次生成会增加启动耗时。同一容器重启时，[启动脚本](start.sh) 调用[准备脚本](prepare_joint_msgs.sh)，比对消息文件和生成规则的摘要，验证缓存可导入后直接复用。默认缓存位于容器的 `/tmp`。可用 `A3_JOINT_MSG_CACHE_ROOT` 指定私有缓存目录。缓存含可执行库，跨镜像或 Python、ROS 环境复用可能引入不兼容的二进制文件。
 
 ## 真机实测验证记录（A3_ULTRA_T3D0, ADU aarch64）
 
@@ -54,9 +53,9 @@
 
 ### 双卡镜像的依赖核对
 
-对照 `release.261214.a7b5375`，基础镜像 `ros-base`（`sha256:82d45949e7c3fd85e6baf4a2b24b384a3ec020a5e237c5f801bc2f2269ca649f`）的 15 个文件系统层均匹配。基础镜像包含 NumPy，缺少 Pinocchio、Coal、CMeel 和 EigenPy。按 Linux ARM64 / CPython 3.10 上 `pin==3.4.0` 的安装元数据逐级解析默认依赖，含自身共 14 个包，恰好对应 `requirements-teleop.txt`。工作台复用 G1 的 Python 和 HTML 文件，无新增第三方依赖。
+对照 `release.261214.a7b5375`，基础镜像 `ros-base`（`sha256:82d45949e7c3fd85e6baf4a2b24b384a3ec020a5e237c5f801bc2f2269ca649f`）的 15 个文件系统层均匹配。基础镜像包含 NumPy，缺少 Pinocchio、Coal、CMeel 和 EigenPy。按 Linux ARM64 / CPython 3.10 上 `pin==3.4.0` 的安装元数据逐级解析默认依赖，含自身共 14 个包，恰好对应 `requirements-teleop.txt`。A3 工作台沿用 G1 的界面和操作步骤，自带 Python 和 HTML 文件，运行时无需加载 G1。
 
-这些 wheel 自带 C++ 开发文件。双卡初版的 `cmeel.prefix/include` 有 16,819 个文件，约 162 MB。新构建在安装层内移除该目录，保留 Python 模块、动态库和包元数据，再执行 `pip check` 和镜像自检。
+在安装层内移除 `cmeel.prefix/include` 的 C++ 开发头文件，再用 `hardlink` 合并内容、权限、属主、修改时间和扩展属性均相同的动态库副本。保留每个加载路径及包元数据。对同一文件的不同名称进行原地写入会影响所有别名，升级依赖时需重新构建镜像。
 
 12 月 16 日在 ARM64 镜像 `release.261216.5b4c6bb` 中核对了运行时依赖。
 
@@ -101,7 +100,7 @@ info 增加 session 与 first_rejection，首个真实失败在本轮基准内�
 
 `requirements-teleop.txt` 固定数值依赖。基线为 Linux ARM64、CPython 3.10、NumPy 2.2.6、Pinocchio 3.4.0，使用标准 CLIK，不需要 CasADi。已核实依赖的 CPython 3.10 Linux ARM64 wheel 元数据；实际安装、动态库和 ROS 兼容性以构建结果为准。cmeel-boost 在 Python 3.10 上要求 NumPy >=2.2，因此不照搬 Mac Python 3.9 的 NumPy 2.0.2 环境。
 
-Dockerfile 只接受二进制 wheel，运行 `pip check` 和 `teleop_selfcheck --image`。自检执行 ROS 消息导入/序列化、模型摘要、FK、真实数值子进程 IK 和进程回收；不会初始化 ROS 节点或连接机器人。基础镜像 Python 版本不匹配、NumPy ABI 或数值依赖错误时应中止构建。
+数值依赖只接受二进制 wheel。构建运行 `pip check` 和 `teleop_selfcheck --image`，验证 ROS 消息序列化、XYZ 点云读写与无效点过滤、深度图缩放、模型摘要、FK、真实数值子进程 IK 和进程回收。自检不初始化 ROS 节点或连接机器人。
 
 若基镜像已有依赖与 NumPy 2 冲突，不跳过 pip check，也不忽略 ABI 错误。应在构建环境复核后调整兼容方案。当前使用的 `ros-base:latest` 仍是浮动引用，验收时记录实际镜像 ID/digest。
 
@@ -207,15 +206,13 @@ ROS桥接子进程的JSON事件现在使用独立继承的socket，不再复用s
 
 跨进程绝对时间只在同一主机、单调时钟可比较时相减。已发现 Mac Python 3.9 的 monotonic_ns 使用进程相关原点，因此本地只报告子进程内部时长和合并 IPC/调度时长，不伪造单向数值；ADU Linux Python 3.10 可使用跨进程时间。任何原始时间都不被刷新为“当前”来延长候选。
 
-本地回放与压力探针：
+在已安装 A3 数值依赖的仓库根目录运行离线时序测试。
 
 ```bash
-# Mac 仓库根目录；不连接机器人。
-/usr/bin/arch -x86_64 .venv/bin/python agibot/A3/engineering/replay_teleop_timing.py
-/usr/bin/arch -x86_64 .venv/bin/python agibot/A3/engineering/stress_teleop_worker.py
+python3 -m unittest discover -s agibot/A3/tests -p 'test_teleop_timing.py' -v
 ```
 
-第一项用真实 session/pipeline/IK/参考执行器和可控时钟注入各阶段延迟，区分“计算慢”和“算完等消费”，并复现旧目标只剩20 ms、当前输入/反馈仍新鲜却到期的情形。它是合成时序，不是全部现场数据重放。第二项使用真实数值子进程对现场几何样本各求解30次，比较无竞争和一个父进程 CPU 线程竞争的往返时延；不会改变核亲和性、调度优先级或厂商进程。其结果只代表运行该命令的主机。
+测试使用现场几何样本和可控时钟，分开注入求解和消费延迟，验证两者共用原始 300 ms 时限，并复现旧目标在新反馈到达后仍按原期限到期的情形。输出仅写入离线总线。
 
 新镜像部署后，协助人员可在 ADU 握持期间取一次完整可读快照：
 

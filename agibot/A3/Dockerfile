@@ -24,10 +24,12 @@ RUN python3 -c "import urllib.request; urllib.request.urlretrieve('${A3_AIMDK_UR
     rm -f /tmp/agibot-a3-requirements.txt /tmp/a3_aimdk-3.2.0-py3-none-any.whl
 # ros-base lacks Pinocchio, Coal and EigenPy. These 14 locked packages are the
 # runtime dependencies of pin on CPython 3.10/arm64. Discard bundled C++ headers
-# in the install layer; FK/IK uses the prebuilt Python extensions and libraries.
+# in the install layer. Wheels also package identical versioned and unversioned
+# libraries. Preserve every loader path and only link exact metadata/content matches.
 RUN python3 -m pip install --no-cache-dir --require-hashes --only-binary=:all: -i ${PYPI_MIRROR} \
       -r /tmp/agibot-a3-teleop-requirements.txt && \
     rm -rf /usr/local/lib/python3.10/dist-packages/cmeel.prefix/include && \
+    hardlink --respect-xattrs --include '[.]so([.][0-9]+)*$' /usr/local/lib/python3.10/dist-packages/cmeel.prefix/lib && \
     python3 -m pip check && rm -f /tmp/agibot-a3-teleop-requirements.txt
 COPY audio_msgs/ /tmp/a3_ws/src/audio_msgs/
 COPY ros2_plugin_proto/ /tmp/a3_ws/src/ros2_plugin_proto/
@@ -51,7 +53,7 @@ RUN pip3 install --no-cache-dir --no-deps --require-hashes --only-binary=:all: \
 COPY common/ /work/common/
 COPY main.py device.py cameras.py spatial_cloud.py vision_capture.py av_recording.py media_collect.py latest_frames.py domain_bridge.py skill_state.py config.yaml driver.yaml /work/agibot/A3/
 COPY teleop_bridge.py teleop_card.py teleop_executor.py teleop_kinematics.py teleop_local_ik.py teleop_mapping.py teleop_output.py teleop_pipeline.py teleop_process.py teleop_selfcheck.py teleop_session.py teleop_trace.py teleop_worker.py /work/agibot/A3/
-COPY teleop_motion_player.py teleop_replay.py teleop_trajectory.py teaching.py prepare_joint_msgs.sh /work/agibot/A3/
+COPY teleop_motion_player.py teleop_replay.py teleop_trajectory.py teaching.py prepare_joint_msgs.sh start.sh /work/agibot/A3/
 COPY skill_workbench/ /work/agibot/A3/skill_workbench/
 COPY zenoh_bridge.sh jazzy_relay.py jazzy_relay.sh /work/agibot/A3/
 RUN chmod 0755 /work/agibot/A3/zenoh_bridge.sh /work/agibot/A3/jazzy_relay.sh
@@ -70,6 +72,4 @@ COPY deploy/ /deploy/
 ENV RMW_IMPLEMENTATION=rmw_fastrtps_cpp ROS_LOCALHOST_ONLY=0 PYTHONUNBUFFERED=1 RCUTILS_COLORIZED_OUTPUT=0 PYTHONPATH=/work
 RUN /bin/bash -c 'set -e; source /opt/ros/humble/setup.bash; source /tmp/a3_ws/install/setup.bash; python3 -m agibot.A3.teleop_selfcheck --image'
 EXPOSE 15719
-# Forward stop to the driver and wait for stop_all before the relay EXIT trap.
-# A trapped signal interrupts Bash's initial wait, so the handler waits again.
-CMD ["/bin/bash", "-c", "set -e; source /opt/ros/humble/setup.bash; source /tmp/a3_ws/install/setup.bash; joint_setup=\"${A3_JOINT_MSG_CACHE_ROOT:-/tmp}/a3_joint_msgs_ws/install/local_setup.bash\"; if bash /work/agibot/A3/prepare_joint_msgs.sh && [ -f \"$joint_setup\" ]; then source \"$joint_setup\"; fi; if [ \"${A3_JAZZY_RELAY:-0}\" = 1 ]; then python3 -c 'import sys; sys.path.insert(0, \"/work/agibot/A3\"); import main; main._check_driver_port(); main._select_profile()'; if ! /work/agibot/A3/jazzy_relay.sh start; then echo '[fatal] host Jazzy relay is required for A3 cameras; provision host Jazzy Python with numpy and cv2 before deployment' >&2; exit 1; fi; trap '/work/agibot/A3/jazzy_relay.sh stop || true' EXIT; fi; python3 -c 'from audio_msgs.msg import AudioCapture, AudioPlayback; print(\"[audio] audio_msgs AudioCapture/AudioPlayback available\", flush=True)' || { echo '[warn] A3 audio_msgs unavailable — mic/speaker degraded'; }; python3 -c 'from ros2_plugin_proto.msg import RosMsgWrapper; print(\"[ros2_plugin_proto] RosMsgWrapper available\", flush=True)' || { echo '[warn] ros2_plugin_proto unavailable — wrapper command cards degraded'; }; python3 -c 'from aimdk.protocol.hal.bms.hal_bms_channel_pb2 import BmsStateChannel; from aimdk.protocol.hal.state.hal_state_channel_pb2 import EmergencyStateChannel; print(\"[a3_aimdk] 3.2.0 protobuf available\", flush=True)' || { echo '[warn] a3_aimdk protobuf import failed — battery/estop degraded'; }; python3 /work/agibot/A3/main.py & driver=$!; trap 'trap \"\" TERM INT; kill -TERM \"$driver\" 2>/dev/null || true; wait \"$driver\"; exit $?' TERM INT; wait \"$driver\""]
+CMD ["/bin/bash", "/work/agibot/A3/start.sh"]

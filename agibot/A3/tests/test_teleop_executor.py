@@ -143,11 +143,15 @@ class ExecutorTests(unittest.TestCase):
         self.executor.pause("operator_not_engaged")
         self.assertEqual(self.executor.status()["first_fault"], fault)
 
-    def test_grip_release_keeps_capture_and_resumes_only_on_new_successful_write(self):
+    def start_capture(self):
         capture = self.executor.capture = Capture()
         self.arm()
         self.executor.offer(self.target())
         self.tick()
+        return capture
+
+    def test_grip_release_keeps_capture_and_resumes_only_on_new_successful_write(self):
+        capture = self.start_capture()
         self.tick()
         self.executor.pause("operator_not_engaged")
         self.executor.pause("operator_not_engaged")
@@ -178,10 +182,7 @@ class ExecutorTests(unittest.TestCase):
         self.assertFalse(capture.paused)
 
     def test_capture_ends_on_fault_even_when_regrip_does_not_emit_a_frame(self):
-        capture = self.executor.capture = Capture()
-        self.arm()
-        self.executor.offer(self.target())
-        self.tick()
+        capture = self.start_capture()
         self.executor.pause("operator_not_engaged")
         self.context = replace(self.context, token=replace(self.token, generation=3))
         self.arm()
@@ -197,20 +198,14 @@ class ExecutorTests(unittest.TestCase):
         self.assertEqual(len(capture.frames), 1)
 
     def test_inferred_operator_loss_is_not_a_confirmed_grip_release(self):
-        capture = self.executor.capture = Capture()
-        self.arm()
-        self.executor.offer(self.target())
-        self.tick()
+        capture = self.start_capture()
         with self.assertRaisesRegex(ValueError, "operator_not_engaged"):
             self.executor.update_context(replace(self.context, engaged=False))
         self.assertFalse(capture.paused)
         self.assertEqual(capture.reason, "operator_not_engaged")
 
     def test_unconfirmed_release_ends_capture_and_retry_cannot_reopen_it(self):
-        capture = self.executor.capture = Capture()
-        self.arm()
-        self.executor.offer(self.target())
-        self.tick()
+        capture = self.start_capture()
         release = self.bus.release
         def failed_release(owner):
             raise RuntimeError("simulated_stop_failure")

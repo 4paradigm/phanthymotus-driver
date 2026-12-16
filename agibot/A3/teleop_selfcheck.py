@@ -8,6 +8,29 @@ from .teleop_kinematics import A3Kinematics, WAIST_NAMES
 from .teleop_worker import A3NumericalWorker
 
 
+def _check_media():
+    """Exercise the driver's NumPy paths against ROS messages without a node."""
+    import numpy as np
+    from rclpy.serialization import deserialize_message, serialize_message
+    from sensor_msgs.msg import PointCloud2
+    from sensor_msgs_py import point_cloud2
+    from std_msgs.msg import Header
+    from .cameras import DEPTH_CONTRACT, depth_to_contract
+    from .spatial_cloud import MapCloudProjector
+
+    cloud = point_cloud2.create_cloud_xyz32(Header(frame_id="lidar"),
+                                           [[1., 2., 3.], [float("nan"), 0., 0.]])
+    restored = deserialize_message(serialize_message(cloud), PointCloud2)
+    if next(iter(point_cloud2.read_points(restored)))["x"] != 1.:
+        raise RuntimeError("a3_ros_xyz_read_failed")
+    np.testing.assert_array_equal(MapCloudProjector._lidar(restored), [[1., 2., 3.]])
+    depth = np.array([[1000, 1500], [2000, 0]], dtype=np.uint16)
+    resized = depth_to_contract(depth)
+    if resized.shape != DEPTH_CONTRACT[::-1]:
+        raise RuntimeError("a3_depth_resize_failed")
+    np.testing.assert_array_equal(resized[[0, -1]][:, [0, -1]], depth)
+
+
 def check(*, image=False):
     import numpy
     import pinocchio
@@ -21,8 +44,8 @@ def check(*, image=False):
         # Exercise the installed ROS type support without nodes, discovery or publishers.
         import rclpy
         from rclpy.serialization import serialize_message, deserialize_message
-        from sensor_msgs.msg import CameraInfo, CompressedImage, JointState, PointCloud2
-        from std_msgs.msg import String
+        from sensor_msgs.msg import CameraInfo, CompressedImage, JointState
+        from std_msgs.msg import String, UInt8MultiArray
         message = JointState()
         message.name, message.position = ["check"], [0.]
         if deserialize_message(serialize_message(message), JointState).name != ["check"]:
@@ -32,12 +55,13 @@ def check(*, image=False):
         restored = deserialize_message(serialize_message(camera), CameraInfo)
         if not numpy.array_equal(restored.k, camera.k):
             raise RuntimeError("a3_camera_matrix_serialization_failed")
-        for cls in (CompressedImage, PointCloud2):
+        for cls in (CompressedImage, UInt8MultiArray):
             payload = cls()
             payload.data = [0, 127, 255]
             if bytes(deserialize_message(serialize_message(payload), cls).data) != bytes(payload.data):
                 raise RuntimeError("a3_ros_payload_serialization_failed:" + cls.__name__)
         assert String is not None and rclpy is not None
+        _check_media()
     seed = [-.25, .3, .15, .5, .1, -.2, .1, -.25, -.3, -.15, .5, -.1, -.2, -.1]
     waist = dict.fromkeys(WAIST_NAMES, 0.)
     kinematics = A3Kinematics()

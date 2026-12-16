@@ -61,7 +61,8 @@ class PipelineTests(unittest.TestCase):
             time.sleep(.001)
         self.fail("offline solve did not finish")
 
-    def block_solver(self, fail=False):
+    def start_blocked_solve(self, fail=False):
+        self.engage()
         entered, release = threading.Event(), threading.Event()
 
         def solve(*args, **kwargs):
@@ -74,7 +75,9 @@ class PipelineTests(unittest.TestCase):
 
         self.pipeline.solve = solve
         self.addCleanup(release.set)
-        return entered, release
+        self.pipeline.submit_latest()
+        self.assertTrue(entered.wait(2))
+        return release
 
     def test_baseline_requires_fresh_robot_geometry(self):
         buttons = {"left": ["x"], "right": ["a"]}
@@ -110,10 +113,7 @@ class PipelineTests(unittest.TestCase):
         self.assertTrue(self.result()["accepted"])
 
     def test_newer_input_does_not_starve_inflight_solve(self):
-        self.engage()
-        entered, release = self.block_solver()
-        self.pipeline.submit_latest()
-        self.assertTrue(entered.wait(2))
+        release = self.start_blocked_solve()
         for _ in range(8):
             self.send(grips=(1., 1.))
             self.pipeline.submit_latest()
@@ -129,10 +129,7 @@ class PipelineTests(unittest.TestCase):
         self.assertIsNone(self.pipeline.pending)
 
     def test_pending_snapshot_is_rebuilt_from_fresh_feedback_after_delivery(self):
-        self.engage()
-        entered, release = self.block_solver()
-        self.pipeline.submit_latest()
-        self.assertTrue(entered.wait(2))
+        release = self.start_blocked_solve()
         self.send(grips=(1., 1.))
         self.pipeline.submit_latest()
         old_sequence = self.pipeline.pending.token.sequence
@@ -148,10 +145,7 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(self.pipeline.inflight.feedback.received_ns, self.input.now)
 
     def test_pause_then_regrip_rejects_inflight_result(self):
-        self.engage()
-        entered, release = self.block_solver()
-        self.pipeline.submit_latest()
-        self.assertTrue(entered.wait(2))
+        release = self.start_blocked_solve()
         self.send()
         self.send(grips=(1., 1.))
         release.set()
@@ -160,10 +154,7 @@ class PipelineTests(unittest.TestCase):
         self.assertIsNone(result["joints"])
 
     def test_deadline_is_not_refreshed_by_new_feedback(self):
-        self.engage()
-        entered, release = self.block_solver()
-        self.pipeline.submit_latest()
-        self.assertTrue(entered.wait(2))
+        release = self.start_blocked_solve()
         self.input.now += 300_000_000
         self.feedback()
         self.send(grips=(1., 1.))
@@ -171,10 +162,7 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(self.result()["reason"], "obsolete_or_expired_result")
 
     def test_close_rejects_result_without_waiting_for_solver(self):
-        self.engage()
-        entered, release = self.block_solver()
-        self.pipeline.submit_latest()
-        self.assertTrue(entered.wait(2))
+        release = self.start_blocked_solve()
         self.pipeline.close()
         self.assertFalse(self.pipeline.submit_latest())
         release.set()
@@ -228,10 +216,7 @@ class PipelineTests(unittest.TestCase):
         self.assertIs(self.pipeline.feedback, old)
 
     def test_ik_failure_pauses_and_clears_pending(self):
-        self.engage()
-        entered, release = self.block_solver(fail=True)
-        self.pipeline.submit_latest()
-        self.assertTrue(entered.wait(2))
+        release = self.start_blocked_solve(fail=True)
         self.send(grips=(1., 1.))
         self.pipeline.submit_latest()
         release.set()
@@ -240,10 +225,7 @@ class PipelineTests(unittest.TestCase):
         self.assertFalse(self.pipeline.session.engaged)
 
     def test_robot_motion_invalidates_inflight_seed(self):
-        self.engage()
-        entered, release = self.block_solver()
-        self.pipeline.submit_latest()
-        self.assertTrue(entered.wait(2))
+        release = self.start_blocked_solve()
         self.joints[0] += .06
         self.feedback()
         release.set()
@@ -252,10 +234,7 @@ class PipelineTests(unittest.TestCase):
         self.assertIsNone(result["joints"])
 
     def test_space_reset_invalidates_geometric_baseline_and_result(self):
-        self.engage()
-        entered, release = self.block_solver()
-        self.pipeline.submit_latest()
-        self.assertTrue(entered.wait(2))
+        release = self.start_blocked_solve()
         self.send(grips=(1., 1.), epoch=(1, 2))
         release.set()
         self.assertFalse(self.result()["accepted"])
@@ -263,10 +242,7 @@ class PipelineTests(unittest.TestCase):
         self.assertFalse(self.pipeline.submit_latest())
 
     def test_reset_chord_drops_inflight_and_pending(self):
-        self.engage()
-        entered, release = self.block_solver()
-        self.pipeline.submit_latest()
-        self.assertTrue(entered.wait(2))
+        release = self.start_blocked_solve()
         self.send(grips=(1., 1.))
         self.pipeline.submit_latest()
         buttons = {"left": ["y"], "right": ["b"]}

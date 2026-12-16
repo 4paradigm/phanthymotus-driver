@@ -45,6 +45,12 @@ class FakeBridge:
         self.closed = True
 
 
+def _wait_for_solve(card):
+    deadline = time.monotonic() + 2
+    while not card.pipeline.future.done() and time.monotonic() < deadline:
+        time.sleep(.001)
+
+
 class CardTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -99,9 +105,7 @@ class CardTests(unittest.TestCase):
         self.assertTrue(self.card.pipeline.session.engaged)
 
     def finish_solve(self):
-        deadline = time.monotonic()+2
-        while not self.card.pipeline.future.done() and time.monotonic() < deadline:
-            time.sleep(.001)
+        _wait_for_solve(self.card)
         self.assertTrue(self.card.pipeline.future.done())
         self.input.now += 10_000_000
         self.card.step()
@@ -136,9 +140,7 @@ class CardTests(unittest.TestCase):
         self.feedback()
         self.frame(grips=(1., 1.))
         self.card.step()
-        deadline = time.monotonic()+2
-        while not self.card.pipeline.future.done() and time.monotonic() < deadline:
-            time.sleep(.001)
+        _wait_for_solve(self.card)
         real_poll = self.card.pipeline.poll
         installed_sequence = self.card.executor.target.token.sequence
         def raced_poll():
@@ -157,9 +159,7 @@ class CardTests(unittest.TestCase):
 
     def test_first_rejection_survives_later_obsolete_result(self):
         self.engage()
-        deadline = time.monotonic()+2
-        while not self.card.pipeline.future.done() and time.monotonic() < deadline:
-            time.sleep(.001)
+        _wait_for_solve(self.card)
         self.card.pipeline.poll()
         failed = {"offline": True, "output_active": False, "accepted": False,
                   "joints": None, "reason": "target_unreachable_or_not_converged"}
@@ -1009,21 +1009,16 @@ class LiveTeleopCardTests(unittest.TestCase):
         self.assertEqual(self.card.pipeline.session.reason, "motion_player_active_detected")
         self.assertIsNone(self.card.executor.lease)
 
-    def test_live_stop_fails_closed_when_bridge_unhealthy(self):
+    def _start_publishing(self):
         self._start_live()
-        self._calibrate_and_grip(with_conditions=True)
-        deadline = time.monotonic() + 2
-        while not self.card.pipeline.future.done() and time.monotonic() < deadline:
-            time.sleep(.001)
-        self.input.now += 10_000_000
-        self.bridges[0].events.append(self._estop_event(False))
-        self.bridges[0].events.append(self._feedback_event())
-        self.card.step()
-        self.input.now += 10_000_000
-        self.bridges[0].events.append(self._estop_event(False))
-        self.bridges[0].events.append(self._feedback_event())
-        self.card.step()
+        self._calibrate_and_grip()
+        _wait_for_solve(self.card)
+        self._live_tick()
+        self._live_tick()
         self.assertGreaterEqual(len(self.published), 1)
+
+    def test_live_stop_fails_closed_when_bridge_unhealthy(self):
+        self._start_publishing()
         # Simulate bridge fault before release: stop_strategy must NOT return confirmed=True.
         self.bridges[0].fault = "robot_live_pipe_broken"
         self.card.executor.pause("operator_not_engaged")
@@ -1033,20 +1028,7 @@ class LiveTeleopCardTests(unittest.TestCase):
         self.bridges[0].fault = None
 
     def test_live_stop_fails_closed_when_joints_still_moving_or_ack_unconfirmed(self):
-        self._start_live()
-        self._calibrate_and_grip(with_conditions=True)
-        deadline = time.monotonic() + 2
-        while not self.card.pipeline.future.done() and time.monotonic() < deadline:
-            time.sleep(.001)
-        self.input.now += 10_000_000
-        self.bridges[0].events.append(self._estop_event(False))
-        self.bridges[0].events.append(self._feedback_event())
-        self.card.step()
-        self.input.now += 10_000_000
-        self.bridges[0].events.append(self._estop_event(False))
-        self.bridges[0].events.append(self._feedback_event())
-        self.card.step()
-        self.assertGreaterEqual(len(self.published), 1)
+        self._start_publishing()
         # Child reports joints still moving (>0.05 rad/s): lease must NOT be released.
         self.stop_ack = {"confirmed": False, "max_joint_velocity_rad_s": 0.25,
                          "reason": "joints_not_confirmed_settled"}
@@ -1113,20 +1095,7 @@ class LiveTeleopCardTests(unittest.TestCase):
         self.assertTrue(obs_ready.motion_player_stopped)
 
     def test_live_mode_publishes_14_dof_frames_and_supports_release_and_regrip(self):
-        self._start_live()
-        self._calibrate_and_grip(with_conditions=True)
-        deadline = time.monotonic() + 2
-        while not self.card.pipeline.future.done() and time.monotonic() < deadline:
-            time.sleep(.001)
-        self.input.now += 10_000_000
-        self.bridges[0].events.append(self._estop_event(False))
-        self.bridges[0].events.append(self._feedback_event())
-        self.card.step()
-        self.input.now += 10_000_000
-        self.bridges[0].events.append(self._estop_event(False))
-        self.bridges[0].events.append(self._feedback_event())
-        self.card.step()
-        self.assertGreaterEqual(len(self.published), 1)
+        self._start_publishing()
         self.assertEqual(self.published[-1][0], JOINT_NAMES)
         self.assertEqual(self.published[-1][2], (0.,)*14)
         self.assertEqual(self.published[-1][3], (0.,)*14)
@@ -1137,55 +1106,33 @@ class LiveTeleopCardTests(unittest.TestCase):
 
         # Release grip -> cleanly releases lease via verified CUT stop
         count_before = len(self.published)
-        self.input.now += 10_000_000
-        self.bridges[0].events.append(self._estop_event(False))
-        self.bridges[0].events.append(self._feedback_event())
-        self.bridges[0].events.append({"kind": "input", "data": json.dumps(self.input.frame(grips=(0., 0.)))})
-        self.card.step()
+        self._live_tick(grips=(0., 0.))
         self.assertIsNone(self.card.executor.lease)
         self.assertEqual(self.card.executor.state, "hold")
         self.assertEqual(len(self.published), count_before)
 
         # Re-grip -> smoothly re-arms and publishes again
-        self.input.now += 10_000_000
-        self.bridges[0].events.append(self._estop_event(False))
-        self.bridges[0].events.append(self._feedback_event())
-        self.bridges[0].events.append({"kind": "input", "data": json.dumps(self.input.frame(grips=(1., 1.)))})
-        self.card.step()
-        deadline = time.monotonic() + 2
-        while not self.card.pipeline.future.done() and time.monotonic() < deadline:
-            time.sleep(.001)
-        self.input.now += 10_000_000
-        self.bridges[0].events.append(self._estop_event(False))
-        self.bridges[0].events.append(self._feedback_event())
-        self.card.step()
-        self.input.now += 10_000_000
-        self.bridges[0].events.append(self._estop_event(False))
-        self.bridges[0].events.append(self._feedback_event())
-        self.card.step()
+        self._live_tick(grips=(1., 1.))
+        _wait_for_solve(self.card)
+        self._live_tick()
+        self._live_tick()
         self.assertGreater(len(self.published), count_before)
 
-    def test_live_mode_halts_immediately_on_external_arm_command(self):
+    def _assert_external_command_halts(self, topic, **fields):
         self._start_live()
-        self._calibrate_and_grip(with_conditions=True)
+        self._calibrate_and_grip()
         self.input.now += 10_000_000
-        self.bridges[0].events.append({"kind": "external_command", "topic": "/motion/control/arm_joint_command", "frame_id": "other"})
+        self.bridges[0].events.append({"kind": "external_command", "topic": topic, **fields})
         self.card.step()
         self.assertFalse(self.card.pipeline.session.engaged)
         self.assertEqual(self.card.pipeline.session.reason, "external_arm_command_detected")
         self.assertIsNone(self.card.executor.lease)
 
+    def test_live_mode_halts_immediately_on_external_arm_command(self):
+        self._assert_external_command_halts("/motion/control/arm_joint_command", frame_id="other")
+
     def test_live_mode_halts_immediately_on_external_pnc_command(self):
-        self._start_live()
-        self._calibrate_and_grip(with_conditions=True)
-        self.input.now += 10_000_000
-        self.bridges[0].events.append({
-            "kind": "external_command", "topic": "/motion/control/pnc/arm_joint_command",
-            "serialized_bytes": 48})
-        self.card.step()
-        self.assertFalse(self.card.pipeline.session.engaged)
-        self.assertEqual(self.card.pipeline.session.reason, "external_arm_command_detected")
-        self.assertIsNone(self.card.executor.lease)
+        self._assert_external_command_halts("/motion/control/pnc/arm_joint_command", serialized_bytes=48)
 
     def test_pnc_raw_monitor_subscribes_raw_and_emits_external_command(self):
         emitted = []
@@ -1232,30 +1179,16 @@ class LiveTeleopCardTests(unittest.TestCase):
         self.assertTrue(res.accepted)
         self.assertGreater(res.diagnostics["reference"]["fraction"], 0.8)
         # Verify continuous seed does not chase small gravity droop in feedback
-        self._calibrate_and_grip(with_conditions=True)
-        deadline = time.monotonic() + 2
-        while not self.card.pipeline.future.done() and time.monotonic() < deadline:
-            time.sleep(.001)
-        self.input.now += 10_000_000
-        self.bridges[0].events.append(self._estop_event(False))
-        self.bridges[0].events.append(self._feedback_event())
-        self.card.step()
+        self._calibrate_and_grip()
+        _wait_for_solve(self.card)
+        self._live_tick()
         self.assertIsNotNone(self.card.pipeline.commanded_seed)
         saved_seed = self.card.pipeline.commanded_seed
         # Simulate slight gravity droop (-0.015 rad on shoulder_pitch) in feedback
         self.positions[0] -= 0.015
-        self.input.now += 10_000_000
-        self.bridges[0].events.append(self._estop_event(False))
-        self.bridges[0].events.append(self._feedback_event())
-        self.bridges[0].events.append({"kind": "input", "data": json.dumps(self.input.frame(grips=(1., 1.)))})
-        self.card.step()
-        deadline = time.monotonic() + 2
-        while not self.card.pipeline.future.done() and time.monotonic() < deadline:
-            time.sleep(.001)
-        self.input.now += 10_000_000
-        self.bridges[0].events.append(self._estop_event(False))
-        self.bridges[0].events.append(self._feedback_event())
-        self.card.step()
+        self._live_tick(grips=(1., 1.))
+        _wait_for_solve(self.card)
+        self._live_tick()
         # Commanded seed remains locked near upright baseline rather than chasing droop
         self.assertAlmostEqual(self.card.pipeline.commanded_seed[0], saved_seed[0], places=3)
 
