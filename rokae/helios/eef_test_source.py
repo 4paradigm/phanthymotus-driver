@@ -17,8 +17,8 @@ from .arm_teach import AcceptedTeachAction, core_tls_context, notify_core
 class EefTestSource:
     PREFIX = "eef_test_source"
     MODES = ("preview", "missing_obs", "stale_obs", "hold", "micro_z")
-    LIFT_M = 0.003
-    PERIOD_S = 4.0
+    LIFT_M = 0.010
+    PERIOD_S = 20.0
     START_TIMEOUT_S = 8.0
     HOLD_S = 2.0
     MOTION = {"execute_hold": "hold", "execute_micro_z": "micro_z"}
@@ -41,6 +41,7 @@ class EefTestSource:
         self.result = {"state": "idle", "sent": 0}
 
     def get_tool(self):
+        lift_mm = self.LIFT_M * 1000
         mode = {"type": "string", "enum": list(self.MODES), "default": "preview", "title": "测试模式"}
         schema = action_schema({
             "start": ([], "Prepare the source without sending commands"),
@@ -49,18 +50,18 @@ class EefTestSource:
             "info": ([], "Inspect the last packet and receiver status"),
             "run_test": ([], "预览或发送时间戳拒绝测试；不执行保持和微动"),
             "execute_hold": (["confirm"], "进入 ServoL 并保持实测位姿 2 秒"),
-            "execute_micro_z": (["confirm"], "执行一次 world +Z 3 mm 往返"),
+            "execute_micro_z": (["confirm"], f"执行一次 world +Z {lift_mm:g} mm 往返"),
         }, {"mode": mode, "confirm": {"type": "boolean", "default": False,
                                     "description": "确认本次实机动作，已核对选臂、净空和急停"}})
         for action in self.MOTION:
             schema["x-action-params"][action]["required"] = ["confirm"]
-        schema["x-completion"] = {"actions": list(self.MOTION), "timeout": 40}
+        schema["x-completion"] = {"actions": list(self.MOTION), "timeout": 50}
         for action in ("start", "stop", "info"):
             schema["x-action-params"].pop(action)
         schema.update({"x-is-dangerous": True,
                        "x-hooks": {key: {"action": "stop"} for key in
                                    ("on_interrupt_motion", "on_interrupt_all")}})
-        definition = tool(self.PREFIX, "actuator", "末端联调：预览、时间戳拒绝、保持或单次 3 mm 微动。",
+        definition = tool(self.PREFIX, "actuator", f"末端联调：预览、时间戳拒绝、保持或单次 {lift_mm:g} mm 微动。",
                           schema, topic_out=self.outputs)
         definition["configSchema"] = {"type": "object", "properties": {"mode": mode}}
         return definition
