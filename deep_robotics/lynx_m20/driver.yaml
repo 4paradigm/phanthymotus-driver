@@ -9,8 +9,8 @@ mcp_url: "http://localhost:15716/mcp"
 description: "Lynx M20 official ROS 2/Fast DDS motion and perception interfaces, native basic_server TCP/UDP control, and Standard/Pro capability isolation"
 build_context_extras:
   - ../../common
-# Implemented cards supported by this image. Optional hardware cards are
-# registered only when explicitly enabled in the approved configuration.
+# Cards available with the default configuration. Optional microphone capture
+# appears through live MCP registration after approved configuration.
 # Pro odometry/navigation remain gated by model_variant.
 cards:
   - { name: state,                 type: sensor }
@@ -35,4 +35,3 @@ cards:
   - { name: charging,              type: actuator }
   - { name: device,                type: actuator }
   - { name: battery,               type: sensor }
-  - { name: microphone, type: sensor }

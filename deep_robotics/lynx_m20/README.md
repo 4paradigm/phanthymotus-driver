@@ -109,6 +109,8 @@ Use the same generated service key `deep-robotics-lynx-m20`; the override is not
 
 ## Microphone audio
 
+The default static card catalogue omits this disabled optional microphone;
+approved configuration registers it through the live MCP tool list.
 Capture is opt-in and starts only on explicit `start`. Choose `audio.backend: hikvision` on Pro,
 mount the approved complete YAML, credential JSON and device certificate, and set the separately
 authorized `audio.hikvision.exclusive: true`. The alternative ALSA backend needs approved `/dev/snd`

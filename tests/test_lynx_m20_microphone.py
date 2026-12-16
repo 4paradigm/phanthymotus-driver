@@ -36,7 +36,7 @@ class Tests(unittest.TestCase):
 
 class IntegrationTests(unittest.TestCase):
     def test_registration_and_image(self):
-        self.assertIn("name: microphone,", (DRIVER/"driver.yaml").read_text(encoding="utf-8"))
+        self.assertNotIn("name: microphone,", (DRIVER/"driver.yaml").read_text(encoding="utf-8"))
         self.assertIn("microphone.py", (DRIVER/"Dockerfile").read_text(encoding="utf-8"))
         self.assertIn("microphone:", (DRIVER/"config.yaml").read_text(encoding="utf-8"))
 
