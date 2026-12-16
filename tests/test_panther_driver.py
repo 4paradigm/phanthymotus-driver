@@ -183,6 +183,26 @@ class PantherDriverTest(unittest.TestCase):
             ):
                 device._check_lifting_motion(target)
 
+    def test_lift_collision_gate_uses_fresh_gripper_linkage_positions(self):
+        device = object.__new__(device_module.PantherDevice)
+        device._lock = threading.RLock()
+        device._cache = {}
+        names = contracts.LEFT_ARM_JOINTS + contracts.RIGHT_ARM_JOINTS
+        device._put("joints", SimpleNamespace(name=names, position=[0.0] * len(names)))
+        device._put("lifting", SimpleNamespace(position=[0.6]))
+        for side, position in (("left", 0.25), ("right", 1.0)):
+            device._put(f"gripper_{side}", SimpleNamespace(name=[""], position=[position], velocity=[], effort=[]))
+        checked = []
+        device._collision_checker = lambda: SimpleNamespace(
+            check_lifting_target=lambda joints, target: checked.append((joints, target)))
+        device._check_lifting_motion(0.7)
+        self.assertEqual(checked, [({**dict.fromkeys(names, 0.0), "joint_lf": 0.75, "joint_rf": 0.0}, 0.7)])
+        msg, received = device._get("gripper_right")
+        device._cache["gripper_right"] = (msg, received - 60)
+        with self.assertRaisesRegex(RuntimeError, "fresh valid right gripper feedback is required"):
+            device._check_lifting_motion(0.7)
+        self.assertEqual(len(checked), 1)
+
     def test_agent_core_can_discover_all_cards_over_mcp(self):
         card_names = ("joints", "robot_state", "battery", "imu", "odom", "laser_scan",
                       "camera_color", "camera_depth")

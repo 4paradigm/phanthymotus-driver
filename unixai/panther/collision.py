@@ -341,6 +341,7 @@ class PantherCollision:
     )
     BODY_JOINT_NAME = "body_joint"
     HEAD_JOINT_NAMES = ("joint_head0", "joint_head1")
+    GRIPPER_JOINT_NAMES = ("joint_lf", "joint_rf")
 
     def __init__(self, urdf_text: str, clearance_m: float = CLEARANCE_DEFAULT,
                  floor_z_m: float = FLOOR_Z_DEFAULT, floor_tolerance_m: float = 0.02,
@@ -353,6 +354,11 @@ class PantherCollision:
         if self.clearance < 0 or self.floor_tolerance < 0:
             raise ValueError("collision clearance and floor tolerance must be non-negative")
         self.root = ET.fromstring(urdf_text)
+        self._mimics = {
+            joint.get("name"): (mimic.get("joint"), float(mimic.get("multiplier", "1")),
+                                float(mimic.get("offset", "0")))
+            for joint in self.root.findall("joint") for mimic in joint.findall("mimic")
+        }
         self.mesh_boxes: Dict[str, List[Tuple[Primitive, Tuple[float, float, float],
                                                 Tuple[Tuple[float, float, float], ...]]]] = {}
         if collision_urdf_text is not None:
@@ -564,9 +570,17 @@ class PantherCollision:
             if name in joints:
                 q[name] = float(joints[name])
         q[self.BODY_JOINT_NAME] = float(lifting_m)
-        for name in self.HEAD_JOINT_NAMES:
+        for name in self.HEAD_JOINT_NAMES + self.GRIPPER_JOINT_NAMES:
             if name in joints:
                 q[name] = float(joints[name])
+
+        def joint_value(name, seen=frozenset()):
+            if name in seen:
+                raise ValueError(f"cyclic mimic joint: {name}")
+            if name in self._mimics:
+                master, multiplier, offset = self._mimics[name]
+                return joint_value(master, seen | {name}) * multiplier + offset
+            return q.get(name, 0.0)
 
         out: Dict[str, Tuple[Tuple[float, float, float], Tuple[float, float, float]]] = {}
         for name in self.nodes:
@@ -578,7 +592,7 @@ class PantherCollision:
                 continue
             po, pr = out[node.parent]
             joint_name = self.joint_for_child.get(name)
-            qval = q.get(joint_name, 0.0) if joint_name is not None else 0.0
+            qval = joint_value(joint_name)
             parent_offset = _matvec(pr, node.origin_xyz)
             if node.joint_type in ("revolute", "continuous"):
                 rot = _matmul(_matmul(pr, node.origin_rot), _rot_about(node.axis, qval))

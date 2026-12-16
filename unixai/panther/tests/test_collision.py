@@ -140,6 +140,17 @@ def test_floor_covers_lifted_grippers():
     assert checker.check_state(joints, 0.8) is None
 
 
+@pytest.mark.parametrize("master,finger", [("joint_lf", "link_lf11"), ("joint_rf", "link_rf11")])
+def test_gripper_feedback_moves_mimic_collision_box(master, finger):
+    checker = _checker()
+    open_box, = checker._world_mesh_boxes(checker.pose({master: 1.0}, 0.8), finger)
+    closed_box, = checker._world_mesh_boxes(checker.pose({master: 0.0}, 0.8), finger)
+    # This finger attaches to the fixed palm, so its motion depends on mimic resolution.
+    assert open_box[2] != closed_box[2]
+    assert (finger, "base_link") in checker.moveable_pairs
+    assert (finger, "arm") in checker.ground_links
+
+
 def test_default_floor_matches_bundled_wheel_contact_plane():
     checker = _checker()
     pose = checker.pose({}, 0.0)

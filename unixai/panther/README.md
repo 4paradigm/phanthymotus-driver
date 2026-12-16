@@ -442,7 +442,9 @@ put the degree range first so narrow cards show the safety limit. The old
 ## Kinematic collision gate
 
 Before publishing a command, the `lifting` card checks clearance at the
-target lift height using the measured arm pose. The collision primitives are
+target lift height using measured arm and gripper feedback. Gripper linkage
+poses use the bundled URDF's mimic joints; missing or stale gripper feedback
+rejects the command. The collision primitives are
 convex boxes, and the `lifting` card translates the moving assembly vertically
 with the arms held fixed. Target-only checking is the approved policy for this
 card, based on calculations and tests of the evaluated lift cases. Individual

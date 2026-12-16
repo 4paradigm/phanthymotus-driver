@@ -988,6 +988,8 @@ class PantherDevice:
             with self._lock:
                 joints, joints_at = self._get("joints")
                 lift, lift_at = self._get("lifting")
+                grippers = [(side, name, *self._get(f"gripper_{side}"))
+                            for side, name in zip(("left", "right"), PantherCollision.GRIPPER_JOINT_NAMES)]
             if joints is None or not fresh(joints_at):
                 raise ValueError("fresh arm joint feedback is required")
             if lift is None or not fresh(lift_at) or not lift.position:
@@ -995,6 +997,11 @@ class PantherDevice:
             measured = dict(zip(joints.name, joints.position))
             required = (*LEFT_ARM_JOINTS, *RIGHT_ARM_JOINTS)
             current = {name: finite_number(measured[name], name) for name in required}
+            for side, name, msg, received in grippers:
+                row = dedicated_row(msg, name, gripper=True) if msg is not None and fresh(received) else None
+                if row is None:
+                    raise ValueError(f"fresh valid {side} gripper feedback is required")
+                current[name] = display_gripper_row(row)["q"]
             finite_number(lift.position[0], "lifting feedback")
             checker.check_lifting_target(current, target_m)
         except Exception as exc:
