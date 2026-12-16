@@ -247,6 +247,5 @@ def build_plugins(config, namespace, ros2):
     if servo_config.get('enabled', False):
         from agilex.piper.servo import PiperServo
 
-        runtime.servo = PiperServo(runtime)
-        plugins.append(runtime.servo)
+        plugins.append(PiperServo(runtime, namespace))
     return plugins

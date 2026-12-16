@@ -28,6 +28,14 @@ from agilex.piper.monitor import fresh_gripper
 from agilex.piper.control import Previews, healthy, mode_name, mode_plan, ready_to_move, signature, summary, teaching_stopped
 
 
+SERVO_CARD = "piper_servo"
+FEEDBACK_GUARDED_CARDS = frozenset({
+    "arm_control", "piper_arm", "piper_joint", "piper_gripper",
+    "piper_enable", "piper_disable", SERVO_CARD,
+})
+MOTION_CARDS = FEEDBACK_GUARDED_CARDS | {"piper_mode", "piper_standby", "piper_can"}
+
+
 def number(args, key, default, low, high, integer=False):
     value = args.get(key, default)
     if (isinstance(value, bool) or not isinstance(value, (int, float))
@@ -197,12 +205,12 @@ class PiperRuntime:
                 self.revoke_manual_permission()
             if name not in {"piper_photo", "piper_status"}:
                 self.previews.invalidate()
-            affected = self.gate.locked() and (name is None or name == self.active_card)
+            affected = self.gate.locked() and (
+                name is None or name == self.active_card
+                or (name == "arm_control" and self.active_card == SERVO_CARD))
             if affected:
-                self.cancel.set()
                 self.previews.invalidate()
-                if self.driver is not None and self.active_card != "piper_photo":
-                    self.driver.cancel_motion()
+                self._cancel_active_locked()
         return {"state": "idle", "operation_stopping": affected,
                 "motor_torque_released": False,
                 "note": "Best-effort hold only; not an emergency stop. CAN loss can prevent holding."}
@@ -219,6 +227,13 @@ class PiperRuntime:
                     self.node = self.publisher = self.last_image = None
             finally:
                 self.gate.release()
+
+    def _cancel_active_locked(self):
+        if self.cancel.is_set():
+            return
+        self.cancel.set()
+        if self.driver is not None and self.active_card != "piper_photo":
+            self.driver.cancel_motion()
 
     @contextmanager
     def operation(self, name="piper_arm", action=None):
@@ -293,13 +308,13 @@ class PiperRuntime:
                 state = self.connected().get_state()
             except Exception:
                 self.previews.invalidate()
-                if self.driver is not None and self.active_card in {"arm_control", "piper_arm", "piper_joint", "piper_gripper", "piper_enable", "piper_disable"}:
+                if self.driver is not None and self.active_card in FEEDBACK_GUARDED_CARDS:
                     self.driver.cancel_motion()
                 raise
             observed = signature(state)
             if self.last_signature is not None and self.last_signature != observed:
                 self.previews.invalidate()
-                if (monitor and self.active_card in {"arm_control", "piper_arm", "piper_joint", "piper_gripper", "piper_enable", "piper_disable"}
+                if (monitor and self.active_card in FEEDBACK_GUARDED_CARDS
                         and self.active_action not in {"prepare", "enable", "disable", "switch_mode"}):
                     self.driver.cancel_motion()
             self.last_signature = observed
@@ -398,11 +413,9 @@ class PiperRuntime:
             with self.lifecycle:
                 self.motion_enabled = self.manual_motion_permission = False
                 self.previews.invalidate()
-                affected = self.gate.locked() and self.active_card in {"arm_control", "piper_arm", "piper_joint", "piper_gripper", "piper_mode", "piper_enable", "piper_disable", "piper_standby", "piper_can"}
+                affected = self.gate.locked() and self.active_card in MOTION_CARDS
                 if affected:
-                    self.cancel.set()
-                    if self.driver is not None:
-                        self.driver.cancel_motion()
+                    self._cancel_active_locked()
             return {"motion_enabled": False, "operation_stopping": affected,
                     "motor_torque_released": False, "executed": False,
                     "reminder": "运动许可已关闭；不会失能。失能仍需现场支撑确认。"}

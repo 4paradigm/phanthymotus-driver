@@ -52,6 +52,7 @@ def servo(tmp_path, monkeypatch):
     runtime.factory = IntentDriver
     sdk = runtime.connected().arm
     bundle = DriverBundle(plugins)
+    servo_plugin = plugins[-1]
 
     def call(action, **args):
         return bundle.dispatch('piper_servo', {'action': action, **args})
@@ -66,12 +67,12 @@ def servo(tmp_path, monkeypatch):
         nodes[-1].callback(SimpleNamespace(data=json.dumps(message)))
 
     with patch.dict(sys.modules, modules):
-        runtime.servo.start()
+        servo_plugin.start()
         call('start', input_topic='/test/control')
         try:
             yield call, feed, sdk, runtime, bundle
         finally:
-            runtime.servo.stop()
+            servo_plugin.stop()
             runtime.stop()
 
 
@@ -109,7 +110,8 @@ def test_bind_is_passive_and_explicit_arm_requires_permission(servo):
 
 def test_feedback_is_available_without_an_armed_session_and_uses_packet_timestamp(servo):
     call, _, sdk, runtime, bundle = servo
-    feedback_node = runtime.servo._feedback_node
+    servo_plugin = bundle.plugins[-1]
+    feedback_node = servo_plugin._feedback_node
     servo_tool = next(tool for tool in bundle.get_all_tools() if tool['name'] == 'piper_servo')
     assert servo_tool['topic_out'][0]['format'] == 'state/joint'
     assert servo_tool['topic_out'][0]['topic'] == '/test/piper_servo/state'
@@ -132,7 +134,7 @@ def test_feedback_is_available_without_an_armed_session_and_uses_packet_timestam
     feedback_node.timer()
     assert len(feedback_node.messages) == 1
     sdk.frozen = False
-    runtime.servo.stop()
+    servo_plugin.stop()
     feedback_node.timer()
     assert len(feedback_node.messages) == 1
     assert sdk.calls == []
@@ -176,8 +178,33 @@ def test_arm_control_stop_disarms_stream(servo):
     feed()
     await_status(call, lambda result: result.get('applied_frames') == 1)
     result = bundle.dispatch('arm_control', {'action': 'stop_motion'})
+    assert result['operation_stopping'] is True
+    result = await_status(call, lambda status: status['state'] == 'disarmed')
     assert result['state'] == 'disarmed' and result['hold_submitted']
     assert len(joint_writes(sdk)) == 2
+
+
+@pytest.mark.parametrize('stop_path', ['block_motion', 'arm_control_stop'])
+def test_permission_revocation_cancels_servo_and_still_holds(servo, stop_path):
+    call, feed, sdk, runtime, bundle = servo
+    runtime.manual_motion_permission = True
+    arm(call)
+    feed(increment_deg=1.)
+    await_status(call, lambda result: result.get('applied_frames') == 1)
+    with patch.object(runtime.driver, 'cancel_motion', wraps=runtime.driver.cancel_motion) as cancel:
+        if stop_path == 'block_motion':
+            result = runtime.motion_permission('block_motion')
+        else:
+            result = bundle.dispatch('arm_control', {'action': 'stop'})
+        assert result['operation_stopping'] is True
+        cancel.assert_called_once()
+    assert not runtime.motion_enabled
+    status = await_status(call, lambda result: result['state'] == 'disarmed')
+    assert status['hold_submitted'] is True
+    assert joint_writes(sdk) == [sdk.raw, sdk.raw]
+    stopped = call('stop')
+    assert stopped['state'] == 'idle'
+    assert stopped['hold_submitted'] is True
 
 
 def test_lost_feedback_reports_hold_unconfirmed(servo):

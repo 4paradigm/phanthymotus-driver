@@ -68,8 +68,10 @@ The first valid frame must arrive within ten seconds. An expired command lease,
 stream loss, interruption or device fault ends the session. `disarm` ends the
 session and keeps the topic bound. `stop` also removes the subscription.
 
-After any command write is attempted, the driver tries to send a fresh measured
-joint hold on exit. A submitted hold is not a measured standstill. If it cannot
+After a command write is attempted, the active session may replace its last target
+with a fresh measured hold when stopping, including after motion permission is
+revoked. The hold still requires session ownership and healthy, ready CAN feedback.
+A submitted hold does not confirm standstill. If it cannot
 be submitted, `info` reports `stop_unconfirmed`. The card requires explicit
 arming for each session. These rates and stopping behavior still need supervised
 validation on the installed firmware and CAN setup.

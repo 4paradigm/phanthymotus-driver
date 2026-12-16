@@ -9,11 +9,11 @@ from common.control import ControlSink, parse_descriptor
 from common.vendor_runtime import action_schema, tool
 from agilex.piper.intent_motion import checked_state, fresh
 from agilex.piper.monitor import JOINT_NAMES
-from agilex.piper.runtime import confirm
+from agilex.piper.runtime import SERVO_CARD, confirm
 from agilex.piper.user_motion import require_controller_idle, send_target
 
 
-NAME = 'piper_servo'
+NAME = SERVO_CARD
 RATE_HZ = 20
 WATCHDOG_MS = 250
 OBS_AGE_MS = 300
@@ -43,14 +43,13 @@ def descriptor(driver):
 
 
 class PiperServo:
-    def __init__(self, runtime):
+    def __init__(self, runtime, namespace):
         self.runtime = runtime
         self._lifecycle = threading.RLock()
         self._lock = threading.Lock()
         self._node = self._binding = self._thread = None
         self._feedback_node = None
-        namespace = runtime.topic.rsplit('/', 2)[0]
-        self._state_topic = f'{namespace}/{NAME}/state'
+        self._state_topic = f'/{namespace}/{NAME}/state'
         self._topic = ''
         self._latest = None
         self._cancel = threading.Event()
@@ -234,8 +233,8 @@ class PiperServo:
                 node, self._node = self._node, None
                 self._binding = self._latest = None
                 self._topic = ''
-                if self._status['state'] == 'ready':
-                    self._status = {'state': 'idle'}
+                if self._status['state'] != 'stop_unconfirmed':
+                    self._status['state'] = 'idle'
             if node is not None:
                 self.runtime.ros2.executor_core.remove_node(node)
                 node.destroy_node()
@@ -255,6 +254,8 @@ class PiperServo:
         if self._cancel.is_set() or self.runtime.cancel.is_set():
             raise RuntimeError('Servo session cancelled.')
         self.runtime.require_motion_permission()
+        if self.runtime.driver is not None:
+            self.runtime.driver._check_cancelled()
 
     def _run(self):
         try:
@@ -281,18 +282,17 @@ class PiperServo:
 
         def apply(values, _gripper):
             target = tuple(round(math.degrees(value), 3) for value in values)
-            actual = checked_state(driver, ready=True).joints_deg
-            if any(abs(a - b) > MAX_TRACKING_ERROR_DEG for a, b in zip(actual, target)):
-                raise RuntimeError('Target exceeds the measured joint tracking envelope.')
             send_target(driver, target, SPEED_PERCENT, 'joints', self._active,
-                        on_submission=mark_attempted, on_target_submission=self._active)
+                        on_submission=mark_attempted, on_target_submission=self._active,
+                        max_joint_error_deg=MAX_TRACKING_ERROR_DEG)
 
         started = time.monotonic()
-        deadline = started + FIRST_FRAME_SECONDS
+        first_frame_deadline = started + FIRST_FRAME_SECONDS
         next_frame = started
         sink = ControlSink(contract, apply, require_observation=True, require_live_lease=True,
                            min_stamp_ms=int(time.time() * 1000), future_tolerance_ms=10,
-                           max_ttl_ms=WATCHDOG_MS)
+                           max_ttl_ms=WATCHDOG_MS, hold_on_command_expiry=True,
+                           reject_out_of_range_targets=True)
         sink.rebase(tuple(map(math.radians, initial.joints_deg)))
         self._set_status(state='armed')
         reason = 'disarmed'
@@ -300,43 +300,48 @@ class PiperServo:
             while True:
                 self._active()
                 now = time.monotonic()
-                if now >= deadline or sink.tick() is not None:
-                    reason = 'command_stream_expired' if applied else 'first_command_timeout'
+                if not applied and now >= first_frame_deadline:
+                    reason = 'first_command_timeout'
+                    break
+                if sink.tick() is not None:
+                    reason = 'command_stream_expired'
                     break
                 with self._lock:
                     payload = self._latest if now >= next_frame else None
                     if payload is not None:
                         self._latest = None
                 if payload is not None:
-                    outcome = self._submit(sink, contract, payload)
+                    outcome = self._submit(sink, payload)
                     if outcome is not None and outcome.applied:
                         applied += 1
                         next_frame = now + 1 / RATE_HZ
-                        deadline = outcome.expires_at_ms / 1000
                         self._set_status(state='streaming', applied_frames=applied)
                 self._cancel.wait(.01)
         except Exception as exc:
             reason = str(exc)
         self._set_status(state='disarming', reason=reason)
         if attempted:
+            def require_hold_owner():
+                # This worker holds the operation gate until _stream returns.
+                # A stop revokes new targets, while an owned measured hold can
+                # still replace the last target if send_target sees healthy CAN.
+                if self.runtime.active_card != NAME or self.runtime.driver is not driver:
+                    raise RuntimeError('Servo no longer owns the arm.')
+
             try:
                 actual = checked_state(driver, ready=True).joints_deg
                 send_target(driver, actual, SPEED_PERCENT, 'joints',
-                            self.runtime.require_motion_permission, hold=True)
+                            require_hold_owner, hold=True,
+                            max_joint_error_deg=MAX_TRACKING_ERROR_DEG)
             except Exception as exc:
                 return {'state': 'stop_unconfirmed', 'hold_error': str(exc)}
         return {'state': 'disarmed', 'hold_submitted': attempted}
 
-    def _submit(self, sink, contract, payload):
+    def _submit(self, sink, payload):
         try:
             message = json.loads(payload)
-            if not isinstance(message, dict) or message.get('gripper') is not None:
-                raise ValueError('Expected a joint command without a gripper target.')
-            values = message.get('values')
-            if (not isinstance(values, list) or len(values) != 6
-                    or any(type(v) not in (int, float) or not lo <= v <= hi
-                           for v, lo, hi in zip(values, contract.lower, contract.upper))):
-                raise ValueError('Expected six finite joint angles inside the effective limits.')
+            if isinstance(message, dict) and message.get('gripper') is not None:
+                raise ValueError('PiPER servo does not accept a gripper target.')
         except (ValueError, RecursionError) as exc:
             self._set_status(last_rejection=str(exc))
             return None

@@ -406,9 +406,6 @@ class UnifiedControlPlugin(IntentControlPlugin):
                 raise RuntimeError(public_error(exc)) from exc
 
     def stop_motion(self):
-        servo = getattr(self, 'servo', None)
-        if servo is not None and self.active_card == 'piper_servo':
-            return servo.disarm()
         result = super().stop_motion()
         if result['operation_stopping']:
             return result
