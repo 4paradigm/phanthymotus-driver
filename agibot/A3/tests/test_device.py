@@ -227,6 +227,7 @@ BASE_CONFIG = {
 # lidar_cloud/battery/estop sensors, loco/arm_control/hand_control/head_control/
 # waist_control actuators; wakeup/arm_compliance/resource_list cards dissolved.
 FULL_PLUGINS = {
+    "vision_pick_and_drop": {"enabled": True},
     "joints": {"enabled": True}, "imu": {"enabled": True},
     "joint_state": {"enabled": True},
     "camera": {"enabled": True,

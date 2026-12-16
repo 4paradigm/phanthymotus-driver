@@ -32,6 +32,11 @@ disable_builtin_voice: true
 mic_detect_timeout_s: 1.5
 
 plugins:
+  # Offline replay/simulation only. Hardware execution is not implemented.
+  vision_pick_and_drop:
+    enabled: false
+    # Explicit operator-provided local sample directory, not an MCP argument.
+    sample_root: null
   # --- sensors ---
   joints:
     enabled: true

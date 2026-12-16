@@ -93,3 +93,7 @@ Notes on health, counters, and preview settings:
 
 Open items to check on the robot: native resolutions (see `source_sizes.json`)
 and FOV measurement with `phanthymotus/actucore/tools/measure_fov.py`.
+
+## Offline pick/place development
+
+The opt-in `vision_pick_and_drop` card currently supports replay geometry and explicit lifecycle simulation only. Hardware execution is unimplemented and always rejected. See [pick_place/README.md](pick_place/README.md) for offline commands, limitations and supervised acceptance steps.

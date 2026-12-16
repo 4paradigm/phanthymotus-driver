@@ -1,0 +1,260 @@
+"""A3 offline pick/place card. No ROS, SDK or motor publisher is imported here."""
+from copy import deepcopy
+import hashlib
+import json
+import threading
+import time
+import zlib
+from uuid import uuid4
+
+from common.vendor_runtime import action_schema, tool
+from .planning import build_preview
+
+PHASES = ("approaching", "closing", "lifting", "verifying_grasp", "transferring",
+          "placing", "releasing", "verifying_place", "retreating")
+
+
+class ReplayBackend:
+    """Cancellable timing surrogate, NOT a controller or physical verifier."""
+    def step(self, phase, plan, cancel):
+        if cancel.wait(.05):
+            return False
+        return True
+
+
+class PickPlacePlugin:
+    PREFIX = "vision_pick_and_drop"
+
+    def __init__(self, config=None, *, nodes=None, clock=time.time, backend=None):
+        self.nodes = nodes  # Reuse bundle context; offline actions never invoke publishers.
+        self.config = dict(config or {})
+        self.clock = clock
+        self.backend = backend or ReplayBackend()
+        self.lock = threading.RLock()
+        self.startup_id = uuid4().hex
+        self.plan = None
+        self.task = None
+        self.requests = {}
+        self.cancel_event = threading.Event()
+        self.worker = None
+        self.closed = False
+        self.offline_session = None
+
+    def get_tool(self):
+        actions = {
+            "offline": (["operation"], "Recommended checked offline flow: prepare/step/status/cancel/reset; virtual time only"),
+            "inspect": ([], "Offline capability and startup identifier; no motion"),
+            "preview": (["observation", "profile", "target_id", "place_id"],
+                        "Replay registered RGB-D geometry; no IK or collision guarantee"),
+            "preview_cached": (["vop", "provenance", "profile", "target_id", "place_id"],
+                               "Read existing A3 camera cache using recorded capture provenance; no camera start"),
+            "check_motion": (["plan_id", "joint_state", "scene", "side", "root_frame", "tip_link"],
+                             "Offline A3 IK and sampled proxy checks; hardware remains unavailable"),
+            "normalize_joints": (["joint_snapshot"], "Normalize recorded raw A3 JointState groups to merged O10 URDF radians"),
+            "simulate": (["plan_id", "request_id", "startup_id"],
+                         "Explicit offline lifecycle simulation; poll status; no ACP physical completion"),
+            "execute": (["plan_id"], "Unavailable: A3 hardware execution is not implemented"),
+            "status": ([], "Latest simulation result and evidence level"),
+            "cancel": ([], "Cancel current simulation; no motor command"),
+            "reset_simulation": ([], "Clear a finished simulated holding state; no physical release"),
+        }
+        properties = {k: {"type": "string", "minLength": 1}
+                      for k in ("target_id", "place_id", "plan_id", "request_id", "startup_id")}
+        properties.update(operation={"type": "string", "enum": ["prepare", "step", "status", "cancel", "reset"]}, sample_id={"type": "string"}, ticks={"type": "integer", "minimum": 1, "maximum": 100, "default": 1})
+        properties.update(observation={"type": "object"}, profile={"type": "object"})
+        properties.update(vop={"type": "object"}, provenance={"type": "object"},
+                          joint_snapshot={"type": "object"},
+                          joint_state={"type": "object"}, scene={"type": "object"},
+                          side={"type": "string", "enum": ["left", "right"],
+                                "description": "Arm for planning; offline prepare defaults to right"},
+                          root_frame={"type": "string"}, tip_link={"type": "string"},
+                          backend={"type": "string", "enum": ["numpy_reference", "common"], "default": "numpy_reference"})
+        schema = action_schema(actions, properties)
+        schema["x-action-params"]["offline"].update(
+            params=["operation", "sample_id", "side", "ticks"], required=["operation"],
+        )
+        schema["x-resource"] = ["arm_l", "arm_r", "hand_l", "hand_r"]
+        schema["allOf"] = [{"if": {"properties": {"action": {"const": action}},
+                                    "required": ["action"]}, "then": {"required": fields}}
+                           for action, (fields, _) in actions.items() if fields]
+        return tool(self.PREFIX, "actuator",
+                    "A3 OFFLINE PREDEVELOPMENT: replay preview/simulation only; hardware execute blocked",
+                    schema)
+
+    def start(self):
+        with self.lock:
+            if not self.closed:
+                return
+            self.closed = False
+            self.startup_id = uuid4().hex
+            self.plan = self.task = self.worker = self.offline_session = None
+            self.requests.clear()
+            self.cancel_event = threading.Event()
+
+    def stop(self):
+        with self.lock:
+            self.closed = True
+            self.cancel_event.set()
+            if self.task and self.task["state"] == "simulating":
+                self.task["control_state"] = "stopping"
+            if self.offline_session:
+                self.offline_session.operate({"operation": "cancel"})
+
+    def _status(self):
+        return deepcopy(self.task or {"state": "idle", "verification_level": "offline_only"})
+
+    def dispatch(self, action, args):
+        try:
+            return self._dispatch(action, args)
+        except (ValueError, KeyError, TypeError, OverflowError, zlib.error) as error:
+            return {"ok": False, "code": "INVALID_INPUT", "error": str(error)}
+
+    def _dispatch(self, action, args):
+        if action == "execute":
+            return {"ok": False, "code": "HARDWARE_EXECUTION_UNAVAILABLE",
+                    "reason": "No A3 motion adapter, validated IK/collision or physical stop strategy",
+                    "hardware_execution_enabled": False}
+        with self.lock:
+            if action == "start":
+                self.start()
+                return {"state": "ready"}
+            if action == "stop":
+                self.stop()
+                return {"state": "idle"}
+            if action == "offline":
+                operation = args.get("operation")
+                if operation in ("prepare", "step"):
+                    if self.closed:
+                        return {"ok": False, "code": "PLUGIN_STOPPED"}
+                    if self.task and (self.task["state"] == "simulating" or self.task["control_state"] == "simulated_holding"):
+                        return {"ok": False, "code": "BUSY"}
+                try:
+                    if self.offline_session is None:
+                        from .offline_session import OfflineSession
+                        self.offline_session = OfflineSession(self.config.get("sample_root"))
+                    return self.offline_session.operate(args)
+                except ImportError as error:
+                    return {"ok": False, "code": "CHECK_BACKEND_UNAVAILABLE", "error": str(error)}
+                except (OSError, RuntimeError) as error:
+                    return {"ok": False, "code": "OFFLINE_INPUT_UNAVAILABLE", "error": str(error)}
+            if action in ("inspect", "info"):
+                return {"ok": True, "state": "stopped" if self.closed else "ready", "startup_id": self.startup_id,
+                        "hardware_execution_enabled": False, "camera_subscription": False,
+                        "mode": "offline_replay_only", "recommended_entry": "offline", "plan_ready": self.plan is not None,
+                        "closed": self.closed}
+            if action == "status":
+                return self._status()
+            if action == "cancel":
+                self.cancel_event.set()
+                if self.task and self.task["state"] == "simulating":
+                    self.task["control_state"] = "stopping"
+                return self._status()
+            if self.closed:
+                return {"ok": False, "code": "PLUGIN_STOPPED"}
+            busy = self.task and (self.task["state"] == "simulating" or
+                                  self.task["control_state"] == "simulated_holding")
+            busy = busy or bool(self.offline_session and self.offline_session.active)
+            if action == "normalize_joints":
+                try:
+                    from .joints import normalize_joints
+                    return {"ok": True, **normalize_joints(args["joint_snapshot"], now=self.clock())}
+                except ImportError as error:
+                    return {"ok": False, "code": "CHECK_BACKEND_UNAVAILABLE", "error": str(error)}
+            if action in ("preview_cached", "check_motion"):
+                if busy:
+                    return {"ok": False, "code": "BUSY"}
+                if action == "preview_cached":
+                    self.plan = None
+                    if self.nodes is None:
+                        return {"ok": False, "code": "CAMERA_CACHE_UNAVAILABLE"}
+                    from .inputs import CachedInputs
+                    adapter = CachedInputs(self.nodes, clock=self.clock)
+                    data = adapter.read(args["vop"], args["provenance"], args["profile"])
+                    args = {**args, "observation": data["observation"], "profile": data["profile"],
+                            "_camera_info": data["camera_info"]}
+                    action = "preview"
+                else:
+                    if not self.plan or args["plan_id"] != self.plan["plan_id"] or self.clock() > self.plan["expires_at_s"]:
+                        return {"ok": False, "code": "PLAN_EXPIRED_OR_UNKNOWN"}
+                    try:
+                        from .collision import check_plan
+                        checked = check_plan(self.plan, args["joint_state"], args["scene"], side=args["side"],
+                                             backend=args.get("backend", "numpy_reference"),
+                                             root_frame=args["root_frame"], tip_link=args["tip_link"])
+                    except (ImportError, RuntimeError) as error:
+                        return {"ok": False, "code": "CHECK_BACKEND_UNAVAILABLE", "error": str(error), "motion_ready": False}
+                    return {"ok": True, **checked}
+            if action == "simulate":
+                if args["startup_id"] != self.startup_id:
+                    return {"ok": False, "code": "STALE_STARTUP"}
+                rid = args["request_id"]
+                if not isinstance(rid, str) or not 1 <= len(rid) <= 128:
+                    raise ValueError("request_id length must be 1..128")
+                fingerprint = json.dumps({"plan_id": args["plan_id"], "startup_id": args["startup_id"]}, sort_keys=True)
+                if rid in self.requests:
+                    old = self.requests[rid]
+                    return deepcopy(old[1]) if old[0] == fingerprint else {"ok": False, "code": "REQUEST_CONFLICT"}
+                if busy:
+                    return {"ok": False, "code": "BUSY"}
+                if len(self.requests) >= 100:
+                    return {"ok": False, "code": "SIMULATION_HISTORY_FULL"}
+                if not self.plan or args["plan_id"] != self.plan["plan_id"] or self.clock() > self.plan["expires_at_s"]:
+                    return {"ok": False, "code": "PLAN_EXPIRED_OR_UNKNOWN"}
+                self.cancel_event = threading.Event()
+                self.task = {"task_id": uuid4().hex, "state": "simulating", "phase": "accepted",
+                             "control_state": "simulated_moving", "holding": False,
+                             "verification_level": "offline_simulation_only", "evidence": [],
+                             "hardware_commands_sent": 0}
+                accepted = self._status()
+                self.requests[rid] = (fingerprint, self.task)
+                self.worker = threading.Thread(
+                    target=self._run, args=(deepcopy(self.plan), self.task, self.cancel_event), daemon=True,
+                )
+                self.worker.start()
+                return accepted
+            if action == "reset_simulation":
+                if self.task and self.task["state"] == "simulating":
+                    return {"ok": False, "code": "BUSY"}
+                self.task = None
+                return self._status()
+            if busy:
+                return {"ok": False, "code": "BUSY"}
+            if action == "preview":
+                self.plan = None
+                observation, profile = deepcopy(args["observation"]), deepcopy(args["profile"])
+                now = self.clock()
+                candidate = build_preview(observation, profile, args["target_id"], args["place_id"], now)
+                if "_camera_info" in args:
+                    candidate["camera_info"] = deepcopy(args["_camera_info"])
+                    candidate["source_capture_metadata_native"] = False
+                digest = hashlib.sha256(json.dumps([observation, profile, args["target_id"], args["place_id"]],
+                                                   sort_keys=True, allow_nan=False).encode()).hexdigest()
+                self.plan = {**candidate, "plan_id": uuid4().hex, "input_sha256": digest,
+                             "expires_at_s": observation["captured_at_s"] + 5}
+                return {"ok": True, **deepcopy(self.plan)}
+            raise ValueError("unknown action")
+
+    def _run(self, plan, task, cancel_event):
+        try:
+            for phase in PHASES:
+                with self.lock:
+                    if cancel_event.is_set():
+                        break
+                    task["phase"] = phase
+                if not self.backend.step(phase, deepcopy(plan), cancel_event):
+                    if not cancel_event.is_set():
+                        raise RuntimeError("simulation backend declined stage")
+                    break
+                with self.lock:
+                    if phase == "closing":
+                        task["holding"] = True
+                    if phase == "releasing":
+                        task["holding"] = False
+                    task["evidence"].append({"phase": phase, "source": "simulation_surrogate"})
+            with self.lock:
+                task["state"] = "simulation_cancelled" if cancel_event.is_set() else "simulation_completed"
+                task["control_state"] = "simulated_holding" if task["holding"] else "released"
+        except Exception as error:
+            with self.lock:
+                task.update(state="simulation_failed", error=str(error),
+                                 control_state="simulated_holding" if task["holding"] else "released")

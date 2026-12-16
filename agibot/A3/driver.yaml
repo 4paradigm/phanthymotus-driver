@@ -43,3 +43,6 @@ cards:
   # --- config-gated advanced modules (mirrors X2's slam gating) ---
   - { name: controlled_spatial, type: actuator }
   - { name: auto_charging,      type: actuator }
+
+# Opt-in offline development card; withheld unless enabled in config.yaml.
+  - { name: vision_pick_and_drop, type: actuator }
