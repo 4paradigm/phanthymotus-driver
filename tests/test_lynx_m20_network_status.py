@@ -187,7 +187,7 @@ class CardTest(unittest.TestCase):
                             config.pop("network_status", None)
                         elif mode == "disabled":
                             config["network_status"] = {"enabled": False}
-                        bundle = DriverBundle(device.build_plugins({**config, "battery": {"enabled": False}, "gas_sensor": {"enabled": False}}, "test", Mock()))
+                        bundle = DriverBundle(device.build_plugins({**config, "battery": {"enabled": False}}, "test", Mock()))
                         names = {tool["name"] for tool in bundle.get_all_tools()}
                         self.assertEqual(yaml_variant, config["model_variant"])
                         self.assertEqual(expected == "pro", "odometry" in names)
