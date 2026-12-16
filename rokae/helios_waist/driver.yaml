@@ -6,8 +6,9 @@ hardware_model: helios-2.1-waist
 image_name: rokae-helios-waist
 port: 15752
 mcp_url: http://localhost:15752/mcp
-description: Four-axis body/waist actuator over the iNex SDK body group, with absolute/relative joint motion, leg-lift/zero presets, waist yaw rotation, halt, power control and read-only status
+description: Four-axis body/waist actuator over the iNex SDK body group, with absolute/relative joint motion, leg-lift/zero presets, waist yaw rotation, halt, power control and a separate read-only state sensor
 build_context_extras:
   - ../../common
 cards:
   - {name: waist, type: actuator}
+  - {name: waist_state, type: sensor}

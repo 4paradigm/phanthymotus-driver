@@ -6,7 +6,7 @@ read-only `rokae/helios` driver.
 
 ## Card
 
-`waist` (actuator):
+`waist` (actuator) handles motion, power, zeroing and rotation. `waist_state` (sensor) provides read-only status outside the actuator resource barrier.
 
 The `waist` card also exposes yaw rotation actions `rotate` /
 `rotate_relative`; use the existing `set_zero_waist` for yaw zeroing. Rotation
