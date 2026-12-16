@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Elite Robots ArmCafe dual-channel MCP driver entry point."""
+"""Elite Robots ArmCafe cloud coffee machine MCP driver entry point."""
 
 from __future__ import annotations
 
@@ -15,22 +15,11 @@ from common import logsafe
 logsafe.install()
 
 from common.vendor_runtime import run_driver
-from elite_robots.armcafe.arm_plugin import ArmPlugin
 from elite_robots.armcafe.coffee_plugin import CoffeePlugin
-from elite_robots.armcafe.ownership import ArmOwnership
 
 
 def build_plugins(config: dict, namespace: str, ros2):
-    ownership = ArmOwnership()
-    coffee = CoffeePlugin(config, namespace=namespace, ros2=ros2, ownership=ownership)
-    arm = ArmPlugin(
-        config,
-        namespace=namespace,
-        ros2=ros2,
-        ownership=ownership,
-        coffee_busy_check=coffee.is_machine_busy,
-    )
-    return [coffee, arm]
+    return [CoffeePlugin(config, namespace=namespace, ros2=ros2)]
 
 
 def main() -> None:

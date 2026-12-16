@@ -2,16 +2,21 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
 import threading
 import time
+import uuid
+from pathlib import Path
 from typing import Any, Callable
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 DEFAULT_BASE_URL = "https://coffee.qarmbot.cn/api"
+PORTAL_APP_CODE = "inCafe"
+MAX_PRINT_IMAGE_BYTES = 2 * 1024 * 1024
 
 BUSY_STATUS_DESCRIPTIONS: dict[int, str] = {
     200: "idle",
@@ -24,6 +29,44 @@ BUSY_STATUS_DESCRIPTIONS: dict[int, str] = {
     423: "busy",
     500: "server_error",
 }
+
+DEVICE_STATUS_DESCRIPTIONS: dict[int, str] = {
+    1: "normal",
+    2: "upgrading",
+    3: "abnormal",
+    4: "cleaning",
+    5: "disinfecting",
+    6: "making",
+    7: "waiting_pickup",
+    8: "abnormal",
+}
+
+SIMPLE_DEVICE_OPERATIONS: frozenset[str] = frozenset(
+    {
+        "turnOn",
+        "turnOff",
+        "poweron",
+        "poweroff",
+        "armreset",
+        "recovery",
+        "clean",
+        "disinfection",
+        "jugclean",
+        "jugback",
+        "sinkclean",
+        "syrupclean",
+    }
+)
+
+ORDER_OPERATIONS: frozenset[str] = frozenset(
+    {
+        "pause",
+        "cancelPause",
+        "ignore",
+        "cancelIgnore",
+        "redo",
+    }
+)
 
 
 class CoffeeApiError(RuntimeError):
@@ -59,14 +102,48 @@ def compute_md5_sign(params: dict[str, Any], secret: str) -> str:
     return hashlib.md5(raw.encode("utf-8")).hexdigest()
 
 
+def _detect_image_type(data: bytes, filename: str | None = None) -> tuple[str, str]:
+    """Validate PNG/JPEG magic bytes and return (content_type, safe_filename)."""
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        ext = ".png"
+        ctype = "image/png"
+    elif data.startswith(b"\xff\xd8\xff"):
+        ext = ".jpg"
+        ctype = "image/jpeg"
+    else:
+        raise ValueError("print image must be a valid JPEG (.jpg/.jpeg) or PNG (.png) image")
+
+    safe_name = Path(filename).name if filename else f"print_image{ext}"
+    lower = safe_name.lower()
+    if ctype == "image/png" and not lower.endswith(".png"):
+        safe_name = f"{Path(safe_name).stem or 'print_image'}.png"
+    elif ctype == "image/jpeg" and not lower.endswith((".jpg", ".jpeg")):
+        safe_name = f"{Path(safe_name).stem or 'print_image'}.jpg"
+    return ctype, safe_name
+
+
+def _extract_uploaded_url(data: dict[str, Any]) -> str:
+    for key in ("result", "data"):
+        val = data.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+        if isinstance(val, dict):
+            for subkey in ("url", "fileUrl", "imageUrl", "path"):
+                subval = val.get(subkey)
+                if isinstance(subval, str) and subval.strip():
+                    return subval.strip()
+    return ""
+
+
 class CoffeeApiClient:
-    """Thread-safe ArmCafe REST client with token caching and MD5 signing."""
+    """Thread-safe ArmCafe REST client with token caching, MD5 signing, and portal O&M APIs."""
 
     def __init__(
         self,
         config: dict[str, Any] | None = None,
         *,
         requester: Callable[[str, dict[str, Any], dict[str, str], float], dict[str, Any]] | None = None,
+        multipart_requester: Callable[[str, bytes, dict[str, str], float], dict[str, Any]] | None = None,
         clock: Callable[[], float] = time.time,
     ):
         cfg = (config or {}).get("coffee", config or {})
@@ -74,6 +151,7 @@ class CoffeeApiClient:
         self._auth_lock = threading.Lock()
         self._cred_epoch = 0
         self._requester = requester
+        self._multipart_requester = multipart_requester
         self._clock = clock
 
         self.base_url = (
@@ -83,6 +161,10 @@ class CoffeeApiClient:
         self.account = (os.environ.get("ARMCAFE_ACCOUNT") or str(cfg.get("account", ""))).strip()
         self.password = (os.environ.get("ARMCAFE_PASSWORD") or str(cfg.get("password", ""))).strip()
         self.corp_uuid = (os.environ.get("ARMCAFE_CORP_UUID") or str(cfg.get("corp_uuid", ""))).strip()
+        self.wxmini_admin_token = (
+            os.environ.get("ARMCAFE_WXMINI_ADMIN_TOKEN")
+            or str(cfg.get("wxmini_admin_token", ""))
+        ).strip()
         env_eq = os.environ.get("ARMCAFE_EQUIPMENT_ID", "").strip()
         raw_eq = env_eq if env_eq else cfg.get("equipment_id", 0)
         try:
@@ -109,6 +191,7 @@ class CoffeeApiClient:
         account: str | None = None,
         password: str | None = None,
         corp_uuid: str | None = None,
+        wxmini_admin_token: str | None = None,
         equipment_id: int | None = None,
         lang: str | None = None,
     ) -> dict[str, Any]:
@@ -129,6 +212,8 @@ class CoffeeApiClient:
                     creds_changed = True
             if corp_uuid is not None:
                 self.corp_uuid = str(corp_uuid).strip()
+            if wxmini_admin_token is not None:
+                self.wxmini_admin_token = str(wxmini_admin_token).strip()
             if equipment_id is not None:
                 self.equipment_id = int(equipment_id)
                 self._equipment_auto_discovered = False
@@ -150,6 +235,7 @@ class CoffeeApiClient:
                 "base_url_configured": bool(self.base_url),
                 "account_configured": bool(self.account),
                 "corp_uuid_configured": bool(self.corp_uuid),
+                "wxmini_admin_token_configured": bool(self.wxmini_admin_token),
                 "configured": bool(self.account and self.password),
                 "equipment_id": self.equipment_id,
                 "lang": self.lang,
@@ -185,6 +271,55 @@ class CoffeeApiClient:
             raise CoffeeApiError(f"unexpected response type from {path}: {type(data).__name__}")
         return data
 
+    def _http_post_multipart(
+        self,
+        path: str,
+        *,
+        field_name: str,
+        filename: str,
+        content: bytes,
+        content_type: str,
+        headers: dict[str, str],
+    ) -> dict[str, Any]:
+        with self._lock:
+            base_url = self.base_url
+            timeout_s = self.timeout_s
+        url = f"{base_url}{path}"
+        boundary = f"----ArmCafeBoundary{uuid.uuid4().hex}"
+        safe_filename = filename.replace('"', "_").replace("\r", "").replace("\n", "")
+        parts = [
+            f"--{boundary}\r\n".encode("utf-8"),
+            (
+                f'Content-Disposition: form-data; name="{field_name}"; '
+                f'filename="{safe_filename}"\r\n'
+            ).encode("utf-8"),
+            f"Content-Type: {content_type}\r\n\r\n".encode("utf-8"),
+            content,
+            f"\r\n--{boundary}--\r\n".encode("utf-8"),
+        ]
+        body = b"".join(parts)
+        req_headers = {
+            "Content-Type": f"multipart/form-data; boundary={boundary}",
+            **headers,
+        }
+        if self._multipart_requester is not None:
+            return self._multipart_requester(url, body, req_headers, timeout_s)
+        req = Request(url, data=body, headers=req_headers, method="POST")
+        try:
+            with urlopen(req, timeout=timeout_s) as resp:
+                raw = resp.read().decode("utf-8")
+        except HTTPError as exc:
+            raise CoffeeApiError(f"HTTP {exc.code} uploading to {path}", code=exc.code) from exc
+        except URLError as exc:
+            raise CoffeeApiError(f"network error uploading to {path}") from exc
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise CoffeeApiError(f"invalid JSON response from {path}") from exc
+        if not isinstance(data, dict):
+            raise CoffeeApiError(f"unexpected response type from {path}: {type(data).__name__}")
+        return data
+
     def login(self, *, force: bool = False) -> dict[str, Any]:
         with self._lock:
             if not force and self._token and self._clock() < self._token_expires_at - 60.0:
@@ -202,7 +337,7 @@ class CoffeeApiClient:
                         "mobile": self._mobile,
                     }
                 if not self.account or not self.password:
-                    raise CoffeeApiError("coffee.account and coffee.password are required to authenticate")
+                    raise CoffeeApiError("coffee account and password are not configured")
                 account = self.account
                 password = self.password
                 epoch = self._cred_epoch
@@ -231,15 +366,17 @@ class CoffeeApiClient:
                     self._token_expires_at = self._clock() + max(60.0, expire_s)
             return result
 
+    def _ensure_user_token(self, *, force: bool = False) -> tuple[str, str]:
+        with self._lock:
+            need_login = force or not self._token or self._clock() >= self._token_expires_at - 60.0
+        if need_login:
+            self.login(force=force)
+        with self._lock:
+            return self._token, self._mobile
+
     def _call(self, path: str, payload: dict[str, Any], *, sign: bool = True) -> dict[str, Any]:
         for attempt in range(2):
-            with self._lock:
-                need_login = not self._token or self._clock() >= self._token_expires_at - 60.0
-            if need_login:
-                self.login(force=False)
-            with self._lock:
-                token = self._token
-                secret = self._mobile
+            token, secret = self._ensure_user_token(force=False)
             body = dict(payload)
             if sign:
                 body["sign"] = compute_md5_sign(body, secret)
@@ -259,6 +396,55 @@ class CoffeeApiClient:
                 payload=data,
             )
         raise CoffeeApiError(f"{path} failed after token refresh")
+
+    def _call_portal(
+        self,
+        path: str,
+        payload: dict[str, Any],
+        *,
+        use_wxmini_admin_token: bool = False,
+        include_app_code: bool = True,
+    ) -> dict[str, Any]:
+        """Invoke ArmCafe web-portal JSON endpoints (no MD5 sign; optional wxmini admin token)."""
+        body = dict(payload)
+        if include_app_code and "appCode" not in body:
+            body["appCode"] = PORTAL_APP_CODE
+
+        with self._lock:
+            admin_token = self.wxmini_admin_token if use_wxmini_admin_token else ""
+
+        if admin_token:
+            data = self._http_post(path, body, {"Access-Token": admin_token})
+            code = data.get("code")
+            if code == 200:
+                return data
+            raise CoffeeApiError(f"{path} failed (code={code})", code=code, payload=data)
+
+        for attempt in range(2):
+            token, _ = self._ensure_user_token(force=False)
+            data = self._http_post(path, body, {"Access-Token": token})
+            code = data.get("code")
+            if code == 200:
+                return data
+            if attempt == 0 and code in (401, 403):
+                self.login(force=True)
+                continue
+            raise CoffeeApiError(f"{path} failed (code={code})", code=code, payload=data)
+        raise CoffeeApiError(f"{path} failed after token refresh")
+
+    def _require_corp(self, corp_uuid: str | None = None) -> str:
+        with self._lock:
+            corp = (corp_uuid if corp_uuid is not None else self.corp_uuid).strip()
+        if not corp and self.configured:
+            self.login(force=False)
+            with self._lock:
+                corp = self.corp_uuid.strip()
+        if not corp:
+            raise CoffeeApiError(
+                "corp_uuid is required (configure coffee.corp_uuid or log in first)",
+                code=409,
+            )
+        return corp
 
     def _require_target(self, corp_uuid: str | None = None, equipment_id: int | None = None) -> tuple[str, int]:
         with self._lock:
@@ -318,6 +504,10 @@ class CoffeeApiClient:
                     return result[key]
         return []
 
+    # ------------------------------------------------------------------ #
+    # Core ordering / state / menu APIs
+    # ------------------------------------------------------------------ #
+
     def query_equipments(
         self,
         *,
@@ -326,14 +516,7 @@ class CoffeeApiClient:
         page_num: int = 1,
         page_size: int = 20,
     ) -> list[dict[str, Any]]:
-        with self._lock:
-            corp = (corp_uuid if corp_uuid is not None else self.corp_uuid).strip()
-        if not corp and self.configured:
-            self.login(force=False)
-            with self._lock:
-                corp = self.corp_uuid.strip()
-        if not corp:
-            raise CoffeeApiError("corp_uuid is required to query equipments")
+        corp = self._require_corp(corp_uuid)
         data = self._call(
             "/armCafe/equipment/queryPage",
             {
@@ -424,3 +607,536 @@ class CoffeeApiClient:
             sign=True,
         )
         return data.get("result") or {}
+
+    # ------------------------------------------------------------------ #
+    # Portal O&M: Device detail, status & operations
+    # ------------------------------------------------------------------ #
+
+    def query_equipment_detail(self, *, equipment_id: int | None = None) -> dict[str, Any]:
+        _, eq_id = self._require_target(equipment_id=equipment_id)
+        data = self._call_portal("/armCafe/equipment/queryDetail", {"id": eq_id})
+        return data.get("result") or {}
+
+    def get_current_status(self, *, equipment_id: int | None = None) -> dict[str, Any]:
+        _, eq_id = self._require_target(equipment_id=equipment_id)
+        data = self._call_portal("/armCafe/equipment/getCurrentStatus", {"id": eq_id})
+        result = data.get("result")
+        if isinstance(result, dict):
+            raw_status = result.get("status")
+            try:
+                status_int = int(raw_status) if raw_status is not None else None
+            except (TypeError, ValueError):
+                status_int = None
+            out = dict(result)
+            if status_int is not None:
+                out["status_label"] = DEVICE_STATUS_DESCRIPTIONS.get(status_int, f"status_{status_int}")
+            return out
+        try:
+            status_int = int(result) if result is not None else None
+        except (TypeError, ValueError):
+            status_int = None
+        return {
+            "status": status_int if status_int is not None else result,
+            "status_label": (
+                DEVICE_STATUS_DESCRIPTIONS.get(status_int, f"status_{status_int}")
+                if status_int is not None
+                else "unknown"
+            ),
+        }
+
+    def get_unit_door_status(self, *, equipment_id: int | None = None) -> dict[str, Any]:
+        _, eq_id = self._require_target(equipment_id=equipment_id)
+        data = self._call_portal("/armCafe/operate/unitDoorStatus", {"id": eq_id})
+        result = data.get("result")
+        return result if isinstance(result, dict) else {"result": result}
+
+    def operate_device(self, operation: str, *, equipment_id: int | None = None) -> dict[str, Any]:
+        if operation not in SIMPLE_DEVICE_OPERATIONS:
+            raise ValueError(f"unsupported device operation: {operation}")
+        _, eq_id = self._require_target(equipment_id=equipment_id)
+        data = self._call_portal(f"/armCafe/operate/{operation}", {"id": eq_id})
+        return {"operation": operation, "equipment_id": eq_id, "result": data.get("result")}
+
+    def zero_init(self, *, equipment_id: int | None = None) -> dict[str, Any]:
+        _, eq_id = self._require_target(equipment_id=equipment_id)
+        data = self._call_portal("/armCafe/operate/zeroInit", {"id": eq_id}, include_app_code=False)
+        return {"operation": "zeroInit", "equipment_id": eq_id, "result": data.get("result")}
+
+    def control_unit_door(self, action: str, *, equipment_id: int | None = None) -> dict[str, Any]:
+        door_action = str(action or "").strip().lower()
+        if door_action not in ("open", "close"):
+            raise ValueError("door action must be 'open' or 'close'")
+        _, eq_id = self._require_target(equipment_id=equipment_id)
+        data = self._call_portal("/armCafe/operate/unitDoor", {"id": eq_id, "action": door_action})
+        return {
+            "operation": "unitDoor",
+            "action": door_action,
+            "equipment_id": eq_id,
+            "result": data.get("result"),
+        }
+
+    def pump_clean(self, pumps: list[dict[str, Any]], *, equipment_id: int | None = None) -> dict[str, Any]:
+        if not isinstance(pumps, list) or not pumps:
+            raise ValueError("pumps must be a non-empty list of {id, seconds}")
+        normalized: list[dict[str, int]] = []
+        for entry in pumps:
+            if not isinstance(entry, dict):
+                raise ValueError("each pump entry must be an object with id and seconds")
+            pid = int(entry.get("id", 0))
+            secs = int(entry.get("seconds", 0))
+            if pid < 1:
+                raise ValueError("pump id must be a positive integer >= 1")
+            if secs < 1 or secs > 300:
+                raise ValueError("pump clean seconds must be within [1, 300]")
+            normalized.append({"id": pid, "seconds": secs})
+        _, eq_id = self._require_target(equipment_id=equipment_id)
+        data = self._call_portal("/armCafe/operate/pumpclean", {"id": eq_id, "pumps": normalized})
+        return {
+            "operation": "pumpclean",
+            "equipment_id": eq_id,
+            "pumps": normalized,
+            "result": data.get("result"),
+        }
+
+    def set_welcome(
+        self,
+        *,
+        is_welcome: bool,
+        project: str = "",
+        make_delay: int = 0,
+        welcome_delay: int = 0,
+        equipment_id: int | None = None,
+    ) -> dict[str, Any]:
+        _, eq_id = self._require_target(equipment_id=equipment_id)
+        if make_delay < 0 or make_delay > 3600:
+            raise ValueError("make_delay must be within [0, 3600]")
+        if welcome_delay < 0 or welcome_delay > 3600:
+            raise ValueError("welcome_delay must be within [0, 3600]")
+        payload = {
+            "equipmentId": eq_id,
+            "isWelcome": bool(is_welcome),
+            "project": str(project or ""),
+            "makeDelay": int(make_delay),
+            "welcomeDelay": int(welcome_delay),
+        }
+        data = self._call_portal("/armCafe/operate/setWelcome", payload)
+        return {"operation": "setWelcome", "equipment_id": eq_id, "result": data.get("result")}
+
+    def try_make(
+        self,
+        *,
+        incafe_make_config_id: int,
+        name: str = "",
+        size: str = "",
+        bean_type: str = "",
+        flower: str = "",
+        equipment_id: int | None = None,
+    ) -> dict[str, Any]:
+        _, eq_id = self._require_target(equipment_id=equipment_id)
+        cfg_id = int(incafe_make_config_id)
+        if cfg_id < 1:
+            raise ValueError("incafe_make_config_id must be a positive integer >= 1")
+        payload = {
+            "id": eq_id,
+            "incafeMakeConfigId": cfg_id,
+            "name": str(name or ""),
+            "size": str(size or ""),
+            "beanType": str(bean_type or ""),
+            "flower": str(flower or ""),
+        }
+        data = self._call_portal("/armCafe/operate/tryMake", payload)
+        return {"operation": "tryMake", "equipment_id": eq_id, "result": data.get("result")}
+
+    # ------------------------------------------------------------------ #
+    # Portal O&M: Materials & inventory
+    # ------------------------------------------------------------------ #
+
+    def query_materials(
+        self,
+        *,
+        corp_uuid: str | None = None,
+        equipment_id: int | None = None,
+    ) -> list[dict[str, Any]]:
+        corp, eq_id = self._require_target(corp_uuid, equipment_id)
+        data = self._call_portal(
+            "/armbot/equipment/material/queryList",
+            {"equipmentId": eq_id, "corpUUID": corp},
+        )
+        return self._extract_list(data.get("result"))
+
+    def update_material_remain(
+        self,
+        *,
+        material_id: int,
+        remain: float,
+        alert_threshold: float,
+        total: float,
+        stop_threshold: float | None = None,
+        count_way: int | None = None,
+        corp_uuid: str | None = None,
+        equipment_id: int | None = None,
+    ) -> dict[str, Any]:
+        corp, eq_id = self._require_target(corp_uuid, equipment_id)
+        mid = int(material_id)
+        if mid < 1:
+            raise ValueError("material_id must be a positive integer >= 1")
+        if remain < 0 or alert_threshold < 0 or total < 0:
+            raise ValueError("remain, alert_threshold, and total must be >= 0")
+        payload: dict[str, Any] = {
+            "id": mid,
+            "equipmentId": eq_id,
+            "corpUUID": corp,
+            "remain": remain,
+            "alertThreshold": alert_threshold,
+            "total": total,
+        }
+        # Portal omits stopThreshold when countWay == 20.
+        if stop_threshold is not None and count_way != 20:
+            if stop_threshold < 0:
+                raise ValueError("stop_threshold must be >= 0")
+            payload["stopThreshold"] = stop_threshold
+        data = self._call_portal("/inCafe/material/updateRemain", payload)
+        return {"material_id": mid, "equipment_id": eq_id, "result": data.get("result")}
+
+    def init_equipment_materials(self, *, equipment_id: int | None = None) -> dict[str, Any]:
+        _, eq_id = self._require_target(equipment_id=equipment_id)
+        data = self._call_portal("/inCafe/material/initEquipment", {"id": eq_id})
+        return {"equipment_id": eq_id, "result": data.get("result")}
+
+    def delete_material(self, material_id: int) -> dict[str, Any]:
+        mid = int(material_id)
+        if mid < 1:
+            raise ValueError("material_id must be a positive integer >= 1")
+        data = self._call_portal("/inCafe/material/deleteMaterial", {"id": mid})
+        return {"material_id": mid, "result": data.get("result")}
+
+    def save_material(self, material_payload: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(material_payload, dict) or not material_payload:
+            raise ValueError("material_payload must be a non-empty object")
+        data = self._call_portal("/inCafe/material/save", dict(material_payload))
+        return {"result": data.get("result")}
+
+    # ------------------------------------------------------------------ #
+    # Portal O&M: Order management
+    # ------------------------------------------------------------------ #
+
+    def query_orders(
+        self,
+        *,
+        page_num: int = 1,
+        page_size: int = 20,
+        filters: dict[str, Any] | None = None,
+        corp_uuid: str | None = None,
+        equipment_id: int | None = None,
+    ) -> dict[str, Any]:
+        corp, eq_id = self._require_target(corp_uuid, equipment_id)
+        payload: dict[str, Any] = {
+            "equipmentId": eq_id,
+            "corpUUID": corp,
+            "pageNum": int(page_num),
+            "pageSize": int(page_size),
+        }
+        if isinstance(filters, dict):
+            for k, v in filters.items():
+                if k not in ("appCode", "equipmentId", "corpUUID", "pageNum", "pageSize") and v is not None:
+                    payload[k] = v
+        data = self._call_portal("/order/tradeDetail/queryPage", payload)
+        result = data.get("result")
+        items = self._extract_list(result)
+        total = result.get("total", len(items)) if isinstance(result, dict) else len(items)
+        return {"total": total, "count": len(items), "orders": items}
+
+    def operate_order(
+        self,
+        operation: str,
+        otd_uuid: str,
+        *,
+        corp_uuid: str | None = None,
+    ) -> dict[str, Any]:
+        if operation not in ORDER_OPERATIONS:
+            raise ValueError(f"unsupported order operation: {operation}")
+        uid = str(otd_uuid or "").strip()
+        if not uid:
+            raise ValueError("otd_uuid is required")
+        corp = self._require_corp(corp_uuid)
+        data = self._call_portal(
+            f"/order/tradeDetail/{operation}",
+            {"otdUUID": uid, "corpUUID": corp},
+        )
+        return {"operation": operation, "otd_uuid": uid, "result": data.get("result")}
+
+    def update_order_memo(
+        self,
+        otd_uuid: str,
+        memo: str,
+        *,
+        corp_uuid: str | None = None,
+    ) -> dict[str, Any]:
+        uid = str(otd_uuid or "").strip()
+        if not uid:
+            raise ValueError("otd_uuid is required")
+        corp = self._require_corp(corp_uuid)
+        data = self._call_portal(
+            "/order/tradeDetail/updateMemo",
+            {"otdUUID": uid, "memo": str(memo or ""), "corpUUID": corp},
+        )
+        return {"otd_uuid": uid, "result": data.get("result")}
+
+    def refund_order(
+        self,
+        order_uuid: str,
+        otd_uuid: str,
+        *,
+        refund_type: str = "ITEM",
+        corp_uuid: str | None = None,
+    ) -> dict[str, Any]:
+        ouid = str(order_uuid or "").strip()
+        tuid = str(otd_uuid or "").strip()
+        if not ouid or not tuid:
+            raise ValueError("order_uuid and otd_uuid are required")
+        corp = self._require_corp(corp_uuid)
+        data = self._call_portal(
+            "/order/tradeDetail/refund",
+            {
+                "corpUUID": corp,
+                "orderUUID": ouid,
+                "otdUUID": tuid,
+                "refundType": str(refund_type or "ITEM").strip() or "ITEM",
+            },
+        )
+        return {"order_uuid": ouid, "otd_uuid": tuid, "result": data.get("result")}
+
+    # ------------------------------------------------------------------ #
+    # Portal O&M: Print images / Latte art upload & gallery
+    # ------------------------------------------------------------------ #
+
+    def upload_print_image(
+        self,
+        *,
+        file_path: str | None = None,
+        image_base64: str | None = None,
+        filename: str | None = None,
+    ) -> str:
+        if not file_path and not image_base64:
+            raise ValueError("either file_path or image_base64 is required")
+        if file_path:
+            p = Path(str(file_path))
+            if not p.is_file():
+                raise ValueError(f"print image file not found: {file_path}")
+            raw_bytes = p.read_bytes()
+            inferred_name = filename or p.name
+        else:
+            b64_str = str(image_base64 or "").strip()
+            if "," in b64_str and b64_str.lower().startswith("data:"):
+                b64_str = b64_str.split(",", 1)[1]
+            try:
+                raw_bytes = base64.b64decode(b64_str, validate=True)
+            except Exception as exc:
+                raise ValueError("invalid image_base64 payload") from exc
+            inferred_name = filename
+
+        if not raw_bytes:
+            raise ValueError("print image is empty")
+        if len(raw_bytes) >= MAX_PRINT_IMAGE_BYTES:
+            raise ValueError("print image size must be strictly less than 2MB")
+
+        content_type, safe_name = _detect_image_type(raw_bytes, inferred_name)
+
+        with self._lock:
+            admin_token = self.wxmini_admin_token
+        primary_token = admin_token or self._ensure_user_token(force=False)[0]
+
+        primary_error: Exception | None = None
+        try:
+            data = self._http_post_multipart(
+                "/wxmini/file/upload?fileType=printImage",
+                field_name="file",
+                filename=safe_name,
+                content=raw_bytes,
+                content_type=content_type,
+                headers={"Access-Token": primary_token},
+            )
+            if data.get("code") == 200:
+                url = _extract_uploaded_url(data)
+                if url:
+                    return url
+            primary_error = CoffeeApiError(
+                f"/wxmini/file/upload failed (code={data.get('code')})",
+                code=data.get("code"),
+                payload=data,
+            )
+        except CoffeeApiError as exc:
+            primary_error = exc
+
+        # Fallback to /armCafe/file/upload with standard user Access-Token.
+        user_token, _ = self._ensure_user_token(force=False)
+        fallback_data = self._http_post_multipart(
+            "/armCafe/file/upload",
+            field_name="file",
+            filename=safe_name,
+            content=raw_bytes,
+            content_type=content_type,
+            headers={"Access-Token": user_token},
+        )
+        if fallback_data.get("code") == 200:
+            url = _extract_uploaded_url(fallback_data)
+            if url:
+                return url
+        if primary_error is not None:
+            raise CoffeeApiError(
+                f"print image upload failed (code={fallback_data.get('code')})",
+                code=fallback_data.get("code"),
+                payload=fallback_data,
+            ) from primary_error
+        raise CoffeeApiError("print image upload response missing image URL", payload=fallback_data)
+
+    def query_print_images(
+        self,
+        *,
+        page_num: int = 1,
+        page_size: int = 20,
+        device_sn: str = "",
+        status: int | None = None,
+        start_time: str | None = None,
+        end_time: str | None = None,
+        corp_uuid: str | None = None,
+        equipment_id: int | None = None,
+    ) -> dict[str, Any]:
+        corp, eq_id = self._require_target(corp_uuid, equipment_id)
+        payload: dict[str, Any] = {
+            "pageNum": int(page_num),
+            "pageSize": int(page_size),
+            "equipmentId": eq_id,
+            "corpUUID": corp,
+        }
+        if device_sn:
+            payload["deviceSn"] = str(device_sn).strip()
+        if status is not None:
+            payload["status"] = int(status)
+        if start_time:
+            payload["startTime"] = str(start_time).strip()
+        if end_time:
+            payload["endTime"] = str(end_time).strip()
+        data = self._call_portal(
+            "/wxmini/wxmini/admin/print-image/page",
+            payload,
+            use_wxmini_admin_token=True,
+            include_app_code=False,
+        )
+        result = data.get("result")
+        items = self._extract_list(result)
+        total = result.get("total", len(items)) if isinstance(result, dict) else len(items)
+        return {"total": total, "count": len(items), "images": items}
+
+    def batch_add_print_images(
+        self,
+        *,
+        images: list[str],
+        device_sn: str = "",
+        org_id: int | str | None = None,
+        sort: int = 1,
+        status: int = 1,
+        corp_uuid: str | None = None,
+        equipment_id: int | None = None,
+    ) -> dict[str, Any]:
+        if not isinstance(images, list) or not images:
+            raise ValueError("images must be a non-empty list of image URLs")
+        if len(images) > 20:
+            raise ValueError("images batch size must be within [1, 20]")
+        cleaned_images = [str(u).strip() for u in images if str(u).strip()]
+        if not cleaned_images:
+            raise ValueError("images must contain at least one non-empty URL")
+        sort_val = int(sort)
+        if sort_val < 1:
+            raise ValueError("sort must be >= 1")
+        status_val = int(status)
+        if status_val not in (0, 1):
+            raise ValueError("status must be 0 or 1")
+        corp, eq_id = self._require_target(corp_uuid, equipment_id)
+        payload: dict[str, Any] = {
+            "equipmentId": eq_id,
+            "deviceSn": str(device_sn or "").strip(),
+            "corpUUID": corp,
+            "images": cleaned_images,
+            "sort": sort_val,
+            "status": status_val,
+        }
+        if org_id is not None:
+            payload["orgId"] = org_id
+        data = self._call_portal(
+            "/wxmini/wxmini/admin/print-image/batch",
+            payload,
+            use_wxmini_admin_token=True,
+            include_app_code=False,
+        )
+        return {"count": len(cleaned_images), "result": data.get("result")}
+
+    def enable_print_image(self, image_id: int) -> dict[str, Any]:
+        iid = int(image_id)
+        if iid < 1:
+            raise ValueError("image_id must be a positive integer >= 1")
+        data = self._call_portal(
+            "/wxmini/wxmini/admin/print-image/enable",
+            {"id": iid},
+            use_wxmini_admin_token=True,
+            include_app_code=False,
+        )
+        return {"image_id": iid, "result": data.get("result")}
+
+    def disable_print_image(self, image_id: int) -> dict[str, Any]:
+        iid = int(image_id)
+        if iid < 1:
+            raise ValueError("image_id must be a positive integer >= 1")
+        data = self._call_portal(
+            "/wxmini/wxmini/admin/print-image/disable",
+            {"id": iid},
+            use_wxmini_admin_token=True,
+            include_app_code=False,
+        )
+        return {"image_id": iid, "result": data.get("result")}
+
+    def copy_print_images(
+        self,
+        image_ids: list[int],
+        target_devices: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        if not isinstance(image_ids, list) or not image_ids:
+            raise ValueError("image_ids must be a non-empty list")
+        if not isinstance(target_devices, list) or not target_devices:
+            raise ValueError("target_devices must be a non-empty list")
+        ids = [int(i) for i in image_ids]
+        if any(i < 1 for i in ids):
+            raise ValueError("each image_id must be a positive integer >= 1")
+        data = self._call_portal(
+            "/wxmini/wxmini/admin/print-image/copy",
+            {"imageIds": ids, "targetDevices": target_devices},
+            use_wxmini_admin_token=True,
+            include_app_code=False,
+        )
+        return {"image_ids": ids, "target_count": len(target_devices), "result": data.get("result")}
+
+    def delete_print_image(self, image_id: int) -> dict[str, Any]:
+        iid = int(image_id)
+        if iid < 1:
+            raise ValueError("image_id must be a positive integer >= 1")
+        data = self._call_portal(
+            "/wxmini/wxmini/admin/print-image/delete",
+            {"id": iid},
+            use_wxmini_admin_token=True,
+            include_app_code=False,
+        )
+        return {"image_id": iid, "result": data.get("result")}
+
+    def batch_delete_print_images(self, image_ids: list[int]) -> dict[str, Any]:
+        if not isinstance(image_ids, list) or not image_ids:
+            raise ValueError("image_ids must be a non-empty list")
+        ids = [int(i) for i in image_ids]
+        if any(i < 1 for i in ids):
+            raise ValueError("each image_id must be a positive integer >= 1")
+        data = self._call_portal(
+            "/wxmini/wxmini/admin/print-image/delete-batch",
+            {"ids": ids},
+            use_wxmini_admin_token=True,
+            include_app_code=False,
+        )
+        return {"image_ids": ids, "result": data.get("result")}

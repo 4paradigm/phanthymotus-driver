@@ -1,4 +1,4 @@
-"""ArmCafe cloud coffee machine sensor (coffee_state) and actuator (coffee_maker) plugin."""
+"""ArmCafe cloud coffee machine plugin (coffee_state, coffee_menu, coffee_maker)."""
 
 from __future__ import annotations
 
@@ -13,17 +13,19 @@ from common.vendor_runtime import action_schema, tool
 if __package__:
     from .coffee_client import BUSY_STATUS_DESCRIPTIONS, CoffeeApiClient, CoffeeApiError
     from .completion import AcpNotifier
-    from .ownership import ArmBusyError, ArmOwnership
 else:
     from coffee_client import BUSY_STATUS_DESCRIPTIONS, CoffeeApiClient, CoffeeApiError
     from completion import AcpNotifier
-    from ownership import ArmBusyError, ArmOwnership
 
 TERMINAL_FAILURE_STATES = {"FAIL", "FAILED", "ERROR", "CANCEL", "CANCELED", "CANCELLED", "ABORTED"}
 
 
+class CoffeeBusyError(RuntimeError):
+    """Raised when coffee_maker already has an order in progress."""
+
+
 class CoffeePlugin:
-    """Provides coffee_state (sensor) and coffee_maker (actuator, with merged menu)."""
+    """Provides coffee_state (sensor), coffee_menu (sensor), and coffee_maker (actuator)."""
 
     PREFIX = "coffee"
 
@@ -34,17 +36,16 @@ class CoffeePlugin:
         ros2: Any = None,
         *,
         client: CoffeeApiClient | None = None,
-        ownership: ArmOwnership | None = None,
         notify: Callable[[str, str, dict[str, Any]], None] | None = None,
     ):
         self.config = config or {}
         cfg = self.config.get("coffee", {})
         self.client = client if client is not None else CoffeeApiClient(self.config)
-        self.ownership = ownership if ownership is not None else ArmOwnership()
         self._ros2 = ros2
         self._namespace = namespace.strip("/") or "elite_armcafe"
 
         self._poll_interval_s = max(0.5, float(cfg.get("poll_interval_s", 3.0) or 3.0))
+        self._menu_poll_interval_s = max(0.5, float(cfg.get("menu_poll_interval_s", 30.0) or 30.0))
         self._order_poll_interval_s = max(0.02, float(cfg.get("order_poll_interval_s", 2.0) or 2.0))
         self._order_timeout_s = max(10.0, float(cfg.get("order_timeout_s", 600.0) or 600.0))
         self._max_cups_per_order = max(1, min(10, int(cfg.get("max_cups_per_order", 10) or 10)))
@@ -52,16 +53,20 @@ class CoffeePlugin:
         self.notifier = AcpNotifier("coffee_maker", notify=notify)
 
         self._lock = threading.RLock()
-        self._started = False
         self._active_tools: set[str] = set()
-        self._stop_event = threading.Event()
-        # Separate event for active cloud-order workers so card-level stop() (which only
-        # pauses background state polling) never drops _active_order or the arm interlock.
+        self._state_poller_running = False
+        self._menu_poller_running = False
+        self._state_stop_event = threading.Event()
+        self._menu_stop_event = threading.Event()
+        # Separate event for active cloud-order workers so card-level stop() never drops
+        # an already submitted cloud order or its in-progress lock.
         self._order_shutdown_event = threading.Event()
-        self._poll_thread: threading.Thread | None = None
+        self._state_poll_thread: threading.Thread | None = None
+        self._menu_poll_thread: threading.Thread | None = None
         self._order_thread: threading.Thread | None = None
         self._node = None
-        self._publisher = None
+        self._state_publisher = None
+        self._menu_publisher = None
         self._msg_type = None
 
         self._last_busy: dict[str, Any] = {
@@ -72,12 +77,19 @@ class CoffeePlugin:
             "online": False,
             "message": "not polled yet",
         }
+        self._last_menu: list[dict[str, Any]] = []
+        self._last_menu_state_filter: int = 1
+        self._last_menu_error: str | None = None
+        self._order_in_progress = False
         self._active_order: dict[str, Any] | None = None
         self._last_order: dict[str, Any] | None = None
 
         self._topics = {
             "coffee_state": [
                 {"topic": f"/{self._namespace}/state/coffee_state", "format": "data/json"},
+            ],
+            "coffee_menu": [
+                {"topic": f"/{self._namespace}/state/coffee_menu", "format": "data/json"},
             ],
         }
 
@@ -102,40 +114,6 @@ class CoffeePlugin:
             "message": cls._format_cloud_error(exc),
         }
 
-    def is_machine_busy(self) -> tuple[bool, str]:
-        """Return (busy, reason) for cross-channel arm safety gating.
-
-        When coffee credentials are configured, performs a fresh cloud isBusy
-        check and fails closed unless the machine explicitly reports idle (200).
-        """
-        with self._lock:
-            if self._active_order is not None:
-                code = self._active_order.get("order_code") or self._active_order.get("action_id") or "active"
-                return True, f"active coffee order {code} in progress"
-            last_busy = dict(self._last_busy)
-        if self.client.configured:
-            try:
-                busy = self.client.is_busy()
-            except Exception as exc:
-                with self._lock:
-                    self._last_busy = self._unknown_busy_state(exc)
-                return True, f"coffee machine status unknown (isBusy check failed: {self._format_cloud_error(exc)})"
-            with self._lock:
-                self._last_busy = busy
-            if busy.get("busy") or busy.get("status") == 423:
-                return True, f"coffee machine reports isBusy={busy.get('status', 423)}"
-            if not busy.get("idle") or busy.get("status") != 200:
-                return True, (
-                    f"coffee machine not confirmed idle: "
-                    f"status={busy.get('status')} ({busy.get('status_label', 'unknown')})"
-                )
-            return False, ""
-        if last_busy.get("busy") or last_busy.get("status") == 423:
-            return True, f"coffee machine reports isBusy={last_busy.get('status', 423)}"
-        if last_busy.get("unknown") or last_busy.get("status") == 500:
-            return True, f"coffee machine status unknown (status={last_busy.get('status')})"
-        return False, ""
-
     @staticmethod
     def _shared_config_schema() -> dict[str, Any]:
         return {
@@ -144,20 +122,20 @@ class CoffeePlugin:
                 "base_url": {
                     "type": "string",
                     "default": "https://coffee.qarmbot.cn/api",
-                    "description": "千臂智能咖啡机云端 API 基地址",
+                    "description": "千臂智能咖啡机云端 API 基地址（配置后由 coffee_state / coffee_menu / coffee_maker 共用）",
                     "scope": "shared",
                     "x-sensitive": True,
                 },
                 "account": {
                     "type": "string",
-                    "description": "ArmCafe 平台登录账号（启动咖啡机卡片前必填）",
+                    "description": "ArmCafe 平台登录账号（在 coffee_state 填写一次即可，三张咖啡机卡片共用）",
                     "scope": "shared",
                     "x-sensitive": True,
                 },
                 "password": {
                     "type": "string",
                     "format": "password",
-                    "description": "ArmCafe 平台登录密码（启动咖啡机卡片前必填）",
+                    "description": "ArmCafe 平台登录密码（在 coffee_state 填写一次即可，三张咖啡机卡片共用）",
                     "scope": "shared",
                     "x-sensitive": True,
                 },
@@ -185,22 +163,32 @@ class CoffeePlugin:
         }
 
     def get_tools(self) -> list[dict[str, Any]]:
+        # Only coffee_state exposes configSchema so users maintain a single credential
+        # form in the UI instead of three unsynced per-card forms; coffee_menu and
+        # coffee_maker reuse the same backend CoffeeApiClient.
         coffee_state_tool = tool(
             "coffee_state",
             "sensor",
-            "千臂智能咖啡机在线状态、忙碌状态码（isBusy）与当前制作订单摘要",
+            "千臂智能咖啡机在线状态、忙碌状态码（isBusy）与当前制作订单摘要（全局账密配置入口）",
             topic_out=self._topics["coffee_state"],
         )
         coffee_state_tool["configSchema"] = self._shared_config_schema()
 
+        coffee_menu_tool = tool(
+            "coffee_menu",
+            "sensor",
+            "千臂智能咖啡机常驻饮品菜单传感器（定期同步在售饮品 makeConfigId、mcUUID、名称与价格；复用 coffee_state 鉴权配置）",
+            topic_out=self._topics["coffee_menu"],
+        )
+
         maker_schema = action_schema(
             {
                 "info": ([], "查看千臂智能咖啡机控制卡说明与当前配置摘要"),
-                "start": ([], "启动咖啡机状态轮询并检查配置状态"),
-                "stop": ([], "停止后台状态轮询（不中断云端已提交的制作订单）"),
-                "status": ([], "查询当前/最近订单进度，或传入 otd_uuid 查询单杯制作状态"),
+                "start": ([], "校验咖啡机鉴权并激活下单控制卡（复用 coffee_state 鉴权配置）"),
+                "stop": ([], "停用下单控制卡（不中断云端已提交的制作订单）"),
+                "status": ([], "查询当前/最近订单缓存状态，或传入 otd_uuid 查询云端单杯制作进度"),
                 "equipments": ([], "查询企业名下咖啡机设备列表"),
-                "menu": ([], "查询咖啡机在售饮品菜单（含 makeConfigId、mcUUID、名称与价格）"),
+                "menu": ([], "实时查询咖啡机在售饮品菜单（含 makeConfigId、mcUUID、名称与价格）"),
                 "make": ([], "下单制作单杯或多杯咖啡（支持 items 合并下单或 goods_name/make_config_id 单杯下单，ACP 异步回调完成）"),
             },
             {
@@ -215,16 +203,22 @@ class CoffeePlugin:
                     "items": {
                         "type": "object",
                         "properties": {
-                            "goodsName": {"type": "string", "description": "饮品名称，需与 menu 返回的 goodsName 匹配"},
+                            "goodsName": {"type": "string", "description": "饮品名称，需与菜单返回的 goodsName/nameCn/name 匹配"},
                             "makeConfigId": {"type": "integer", "minimum": 1, "description": "饮品配置 ID（正整数 >= 1）"},
                             "mcUUID": {"type": "string", "description": "饮品配置 UUID"},
-                            "count": {"type": "integer", "minimum": 1, "maximum": self._max_cups_per_order, "default": 1, "description": f"该饮品杯数，范围 [1, {self._max_cups_per_order}]（默认 1）"},
+                            "count": {
+                                "type": "integer",
+                                "minimum": 1,
+                                "maximum": self._max_cups_per_order,
+                                "default": 1,
+                                "description": f"该饮品杯数，范围 [1, {self._max_cups_per_order}]（默认 1）",
+                            },
                         },
                     },
                 },
                 "goods_name": {
                     "type": "string",
-                    "description": "单杯快捷下单饮品名称（非空字符串，需与 menu 返回的 goodsName 匹配）",
+                    "description": "单杯快捷下单饮品名称（非空字符串，需与菜单返回的饮品名称匹配）",
                 },
                 "make_config_id": {
                     "type": "integer",
@@ -290,53 +284,84 @@ class CoffeePlugin:
                 },
             },
         )
-        maker_schema["x-resource"] = ["arm", "coffee_machine"]
+        maker_schema["x-resource"] = ["coffee_machine"]
         maker_schema["x-completion"] = {"actions": ["make"]}
         coffee_maker_tool = tool(
             "coffee_maker",
             "actuator",
-            "千臂智能咖啡机设备查询、饮品菜单查询与单/多杯合并下单制作控制",
+            "千臂智能咖啡机设备查询、饮品菜单查询与单/多杯合并下单制作控制（复用 coffee_state 鉴权配置）",
             schema=maker_schema,
         )
-        coffee_maker_tool["configSchema"] = self._shared_config_schema()
-        return [coffee_state_tool, coffee_maker_tool]
+        return [coffee_state_tool, coffee_menu_tool, coffee_maker_tool]
 
-    def _ensure_poller_started(self) -> None:
+    def _ensure_ros_publishers(self) -> None:
+        if self._ros2 is None or self._node is not None:
+            return
+        try:
+            from rclpy.node import Node
+            from std_msgs.msg import String
+
+            ctx = getattr(self._ros2, "ctx_core", None) or self._ros2.ctx_robot
+            executor = getattr(self._ros2, "executor_core", None) or self._ros2.executor_robot
+            self._node = Node("elite_armcafe_coffee", context=ctx)
+            self._msg_type = String
+            self._state_publisher = self._node.create_publisher(
+                String,
+                self._topics["coffee_state"][0]["topic"],
+                10,
+            )
+            self._menu_publisher = self._node.create_publisher(
+                String,
+                self._topics["coffee_menu"][0]["topic"],
+                10,
+            )
+            executor.add_node(self._node)
+        except Exception as exc:
+            print(f"[coffee_plugin] ROS2 publisher init skipped: {exc}", flush=True)
+
+    def _ensure_state_poller_started(self) -> None:
         with self._lock:
-            if self._started:
+            if self._state_poller_running:
                 return
-            self._started = True
-            self._stop_event.clear()
-            if self._ros2 is not None and self._node is None:
-                try:
-                    from rclpy.node import Node
-                    from std_msgs.msg import String
-
-                    ctx = getattr(self._ros2, "ctx_core", None) or self._ros2.ctx_robot
-                    executor = getattr(self._ros2, "executor_core", None) or self._ros2.executor_robot
-                    self._node = Node("elite_armcafe_coffee", context=ctx)
-                    self._msg_type = String
-                    self._publisher = self._node.create_publisher(
-                        String,
-                        self._topics["coffee_state"][0]["topic"],
-                        10,
-                    )
-                    executor.add_node(self._node)
-                except Exception as exc:
-                    print(f"[coffee_plugin] ROS2 publisher init skipped: {exc}", flush=True)
-            self._poll_thread = threading.Thread(
-                target=self._poll_loop,
+            self._state_poller_running = True
+            self._state_stop_event.clear()
+            self._ensure_ros_publishers()
+            self._state_poll_thread = threading.Thread(
+                target=self._state_poll_loop,
                 daemon=True,
                 name="elite_coffee_state",
             )
-            self._poll_thread.start()
+            self._state_poll_thread.start()
 
-    def _stop_poller(self) -> None:
+    def _stop_state_poller(self) -> None:
         with self._lock:
-            self._started = False
-            self._stop_event.set()
-            thread = self._poll_thread
-            self._poll_thread = None
+            self._state_poller_running = False
+            self._state_stop_event.set()
+            thread = self._state_poll_thread
+            self._state_poll_thread = None
+        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+            thread.join(timeout=2.0)
+
+    def _ensure_menu_poller_started(self) -> None:
+        with self._lock:
+            if self._menu_poller_running:
+                return
+            self._menu_poller_running = True
+            self._menu_stop_event.clear()
+            self._ensure_ros_publishers()
+            self._menu_poll_thread = threading.Thread(
+                target=self._menu_poll_loop,
+                daemon=True,
+                name="elite_coffee_menu",
+            )
+            self._menu_poll_thread.start()
+
+    def _stop_menu_poller(self) -> None:
+        with self._lock:
+            self._menu_poller_running = False
+            self._menu_stop_event.set()
+            thread = self._menu_poll_thread
+            self._menu_poll_thread = None
         if thread is not None and thread.is_alive() and thread is not threading.current_thread():
             thread.join(timeout=2.0)
 
@@ -346,29 +371,50 @@ class CoffeePlugin:
         if not self.client.configured:
             return
         with self._lock:
-            self._active_tools.update(("coffee_state", "coffee_maker"))
-        self._ensure_poller_started()
+            self._active_tools.update(("coffee_state", "coffee_menu", "coffee_maker"))
+        self._ensure_state_poller_started()
+        self._ensure_menu_poller_started()
 
     def stop(self) -> None:
         with self._lock:
             self._active_tools.clear()
             self._order_shutdown_event.set()
             order_thread = self._order_thread
-        self._stop_poller()
+        self._stop_state_poller()
+        self._stop_menu_poller()
         if order_thread is not None and order_thread.is_alive() and order_thread is not threading.current_thread():
             order_thread.join(timeout=2.0)
 
     def response_sent(self, action_id: Any) -> None:
         self.notifier.response_sent(action_id)
 
-    def _poll_loop(self) -> None:
-        while not self._stop_event.is_set():
+    def _state_poll_loop(self) -> None:
+        while not self._state_stop_event.is_set():
             if self.client.configured:
                 try:
                     self._refresh_state()
                 except Exception:
                     pass
-            self._stop_event.wait(self._poll_interval_s)
+            self._state_stop_event.wait(self._poll_interval_s)
+
+    def _menu_poll_loop(self) -> None:
+        while not self._menu_stop_event.is_set():
+            if self.client.configured:
+                try:
+                    self._refresh_menu()
+                except Exception:
+                    pass
+            self._menu_stop_event.wait(self._menu_poll_interval_s)
+
+    def _publish_json(self, publisher: Any, payload: dict[str, Any]) -> None:
+        if publisher is None or self._msg_type is None:
+            return
+        try:
+            msg = self._msg_type()
+            msg.data = json.dumps(payload, ensure_ascii=False)
+            publisher.publish(msg)
+        except Exception:
+            pass
 
     def _state_payload(self) -> dict[str, Any]:
         with self._lock:
@@ -378,18 +424,20 @@ class CoffeePlugin:
                 "machine": dict(self._last_busy),
                 "active_order": dict(self._active_order) if self._active_order else None,
                 "last_order": dict(self._last_order) if self._last_order else None,
-                "ownership": self.ownership.snapshot(),
             }
 
-    def _publish_state(self, payload: dict[str, Any]) -> None:
-        if self._publisher is None or self._msg_type is None:
-            return
-        try:
-            msg = self._msg_type()
-            msg.data = json.dumps(payload, ensure_ascii=False)
-            self._publisher.publish(msg)
-        except Exception:
-            pass
+    def _menu_payload(self) -> dict[str, Any]:
+        with self._lock:
+            payload: dict[str, Any] = {
+                "timestamp": time.time(),
+                "configured": self.client.configured,
+                "state_filter": self._last_menu_state_filter,
+                "count": len(self._last_menu),
+                "menu": list(self._last_menu),
+            }
+            if self._last_menu_error:
+                payload["error"] = self._last_menu_error
+            return payload
 
     def _refresh_state(
         self,
@@ -406,7 +454,32 @@ class CoffeePlugin:
                 with self._lock:
                     self._last_busy = self._unknown_busy_state(exc)
         payload = self._state_payload()
-        self._publish_state(payload)
+        self._publish_json(self._state_publisher, payload)
+        return payload
+
+    def _refresh_menu(
+        self,
+        *,
+        corp_uuid: str | None = None,
+        equipment_id: int | None = None,
+        state: int = 1,
+    ) -> dict[str, Any]:
+        if self.client.configured:
+            try:
+                items = self.client.query_menu(
+                    corp_uuid=corp_uuid,
+                    equipment_id=equipment_id,
+                    state=int(state),
+                )
+                with self._lock:
+                    self._last_menu = list(items)
+                    self._last_menu_state_filter = int(state)
+                    self._last_menu_error = None
+            except Exception as exc:
+                with self._lock:
+                    self._last_menu_error = self._format_cloud_error(exc)
+        payload = self._menu_payload()
+        self._publish_json(self._menu_publisher, payload)
         return payload
 
     def _resolve_order_items(
@@ -520,12 +593,13 @@ class CoffeePlugin:
         if timeout_s < 10.0 or timeout_s > 1800.0:
             raise ValueError("order_timeout_s must be within [10, 1800]")
 
-        lease = self.ownership.acquire("coffee_maker", reason="making coffee")
+        with self._lock:
+            if self._order_in_progress or self._active_order is not None:
+                raise CoffeeBusyError("coffee_maker already has an active order")
+            self._order_in_progress = True
+
         action_id: str | None = None
         try:
-            with self._lock:
-                if self._active_order is not None:
-                    raise ArmBusyError("coffee_maker already has an active order")
             busy_info = self.client.is_busy(corp_uuid=corp_uuid, equipment_id=equipment_id)
             with self._lock:
                 self._last_busy = busy_info
@@ -569,10 +643,10 @@ class CoffeePlugin:
                 self._active_order = order_record
 
             def worker() -> None:
+                deadline = time.time() + timeout_s
                 final_status = "completed"
                 error_msg = ""
-                otd_states = {u: "WAIT_MAKE" for u in otd_uuids}
-                deadline = time.time() + timeout_s
+                otd_states = dict(order_record["otd_states"])
                 try:
                     if otd_uuids:
                         while not self._order_shutdown_event.is_set():
@@ -634,9 +708,9 @@ class CoffeePlugin:
                             finished["error"] = error_msg
                         self._last_order = finished
                         self._active_order = None
+                        self._order_in_progress = False
                         if self._order_thread is threading.current_thread():
                             self._order_thread = None
-                    self.ownership.release(lease)
                     self.notifier.emit(action_id, final_status, result_payload)
 
             order_thread = threading.Thread(target=worker, daemon=True, name=f"coffee_{action_id}")
@@ -657,13 +731,15 @@ class CoffeePlugin:
         except Exception:
             if action_id is not None:
                 self.notifier.cancel_gate(action_id)
-            self.ownership.release(lease)
+            with self._lock:
+                self._active_order = None
+                self._order_in_progress = False
             raise
 
     def _require_authenticated_for_start(self, tool_name: str) -> None:
         if not self.client.configured:
             raise ValueError(
-                f"{tool_name} requires coffee account and password in shared config before starting"
+                f"{tool_name} requires coffee account and password configured in coffee_state before starting"
             )
         self.client.login(force=False)
 
@@ -671,7 +747,7 @@ class CoffeePlugin:
         args = dict(args or {})
         tool_name = str(args.get("_tool_name", action)).strip()
         action = str(action or "status").strip().lower()
-        if tool_name not in ("coffee_state", "coffee_maker"):
+        if tool_name not in ("coffee_state", "coffee_menu", "coffee_maker"):
             return None
         if action in ("config", "start") and any(
             k in args for k in ("base_url", "account", "password", "corp_uuid", "equipment_id", "lang")
@@ -702,30 +778,65 @@ class CoffeePlugin:
                 self._require_authenticated_for_start("coffee_state")
                 with self._lock:
                     self._active_tools.add("coffee_state")
-                self._ensure_poller_started()
+                self._ensure_state_poller_started()
                 snap = self._refresh_state()
                 return {"state": "running", **snap}
             if action == "stop":
                 with self._lock:
                     self._active_tools.discard("coffee_state")
-                self._stop_poller()
+                self._stop_state_poller()
                 return {"state": "idle"}
             if action == "status":
                 snap = self._refresh_state()
                 return {"state": "ok", **snap}
             raise ValueError(f"unsupported coffee_state action: {action}")
 
+        if tool_name == "coffee_menu":
+            if action == "info":
+                with self._lock:
+                    is_active = "coffee_menu" in self._active_tools
+                return {
+                    "state": "running" if is_active else "idle",
+                    "tool": "coffee_menu",
+                    "configured": self.client.configured,
+                    "config": self.client.config_summary(),
+                    "topics": self._topics["coffee_menu"],
+                }
+            if action == "start":
+                self._require_authenticated_for_start("coffee_menu")
+                with self._lock:
+                    self._active_tools.add("coffee_menu")
+                self._ensure_menu_poller_started()
+                snap = self._refresh_menu()
+                return {"state": "running", **snap}
+            if action == "stop":
+                with self._lock:
+                    self._active_tools.discard("coffee_menu")
+                self._stop_menu_poller()
+                return {"state": "idle"}
+            if action == "status":
+                eq_id = int(args["equipment_id"]) if args.get("equipment_id") is not None else None
+                state_filter = int(args.get("state", 1) if args.get("state") is not None else 1)
+                snap = self._refresh_menu(
+                    corp_uuid=args.get("corp_uuid"),
+                    equipment_id=eq_id,
+                    state=state_filter,
+                )
+                return {"state": "ok", **snap}
+            raise ValueError(f"unsupported coffee_menu action: {action}")
+
         if tool_name == "coffee_maker":
             if action == "info":
                 with self._lock:
                     is_active = "coffee_maker" in self._active_tools
+                    order_active = self._order_in_progress or self._active_order is not None
                 return {
                     "state": "ready" if is_active else "idle",
                     "tool": "coffee_maker",
                     "configured": self.client.configured,
                     "config": self.client.config_summary(),
                     "max_cups_per_order": self._max_cups_per_order,
-                    "ownership": self.ownership.snapshot(),
+                    "order_in_progress": order_active,
                 }
             if action == "start":
                 self._require_authenticated_for_start("coffee_maker")
@@ -746,11 +857,16 @@ class CoffeePlugin:
                 return {"state": "ok", "count": len(items), "equipments": items}
             if action == "menu":
                 eq_id = int(args["equipment_id"]) if args.get("equipment_id") is not None else None
+                state_filter = int(args.get("state", 1) if args.get("state") is not None else 1)
                 menu = self.client.query_menu(
                     corp_uuid=args.get("corp_uuid"),
                     equipment_id=eq_id,
-                    state=int(args.get("state", 1) if args.get("state") is not None else 1),
+                    state=state_filter,
                 )
+                with self._lock:
+                    self._last_menu = list(menu)
+                    self._last_menu_state_filter = state_filter
+                    self._last_menu_error = None
                 return {"state": "ok", "count": len(menu), "menu": menu}
             if action == "status":
                 otd_uuid = args.get("otd_uuid")
