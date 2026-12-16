@@ -29,6 +29,9 @@ closure in `[0, 1]`) and publishes matching `state/joint` feedback on
   tracker (`SERVO_START`/`SERVO_TARGET`). Silence beyond `200 ms` smoothly
   decelerates and holds the arm without overshoot; `pause`/`resume` and interrupt
   hooks (`on_interrupt_motion`, `on_interrupt_all`) emit explicit transition logs.
+- **Busy Hand**: If a frame requests a different gripper width while the Hand
+  has a move in flight, the card rejects that frame before submitting an arm
+  target. A later fresh frame can submit the new width once the Hand is ready.
 - **Force/torque protection**: `force_torque` in the descriptor is intentionally
   `null` (unavailable) until external wrench/torque thresholds are wired into
   `ControlSink` and verified on hardware.

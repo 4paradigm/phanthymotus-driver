@@ -69,6 +69,60 @@ class FrankaServoTests(unittest.TestCase):
     def _on_stop(self):
         self.stops += 1
 
+    def test_pause_does_not_wait_for_blocked_command_and_resume_waits_for_drain(self):
+        entered = threading.Event()
+        release = threading.Event()
+        paused = threading.Event()
+        results = []
+
+        def blocked_apply(values, gripper):
+            entered.set()
+            release.wait(5)
+
+        self.plugin._apply_fn = blocked_apply
+        self.assertEqual(self.plugin.dispatch("start", {
+            "input_topic": "/vla/control/joint", "confirm_motion": True,
+            "robot_ip": "172.16.0.3",
+        })["state"], "running")
+        worker = threading.Thread(target=lambda: results.append(
+            self.plugin.ingest(make_command(self.clock, self.measured_state))))
+
+        def pause():
+            self.plugin.dispatch("pause", {})
+            paused.set()
+
+        worker.start()
+        interrupt = threading.Thread(target=pause)
+        try:
+            self.assertTrue(entered.wait(1))
+            interrupt.start()
+            self.assertTrue(paused.wait(1))
+            self.assertEqual(self.stops, 1)
+            self.assertEqual(self.plugin.dispatch("resume", {})["state"], "error")
+        finally:
+            release.set()
+            worker.join(2)
+            if interrupt.ident is not None:
+                interrupt.join(2)
+        self.assertEqual(results, [None])
+        self.assertEqual(self.plugin.dispatch("resume", {})["state"], "running")
+
+    def test_persistent_apply_failures_are_counted_and_sampled(self):
+        def fail(values, gripper):
+            raise RuntimeError("PRIVATE\nexception detail")
+
+        self.plugin._apply_fn = fail
+        self.assertEqual(self.plugin.dispatch("start", {
+            "input_topic": "/vla/control/joint", "confirm_motion": True,
+            "robot_ip": "172.16.0.3",
+        })["state"], "running")
+        with self.assertLogs("franka.fr3.servo", level="WARNING") as captured:
+            for seq in range(1, 106):
+                verdict = self.plugin.ingest(make_command(self.clock, self.measured_state, seq=seq))
+                self.assertEqual(verdict.verdict, Verdict.REJECTED)
+        self.assertEqual(len(captured.output), 2)
+        self.assertNotIn("PRIVATE", "\n".join(captured.output))
+
     def test_descriptor_conforms_to_motus_control_1(self):
         raw = build_descriptor(30.0, include_gripper=True)
         parsed = parse_descriptor(raw)
@@ -740,7 +794,7 @@ class FrankaServoTests(unittest.TestCase):
         max_delta = started["control_interface"]["limits"]["max_delta_per_step"][0]
         self.assertAlmostEqual(self.applied[0][0][0], 0.3 + max_delta, places=6)
 
-    def test_in_flight_gripper_target_is_coalesced_and_flushed_and_bad_dds_logs_sampled(self):
+    def test_changed_gripper_target_while_busy_rejects_whole_frame(self):
         class FakeArmSession:
             def __init__(self):
                 self.targets = []
@@ -822,18 +876,18 @@ class FrankaServoTests(unittest.TestCase):
         self.assertEqual(grip.commands, [0.0])
         grip.status = "running"
 
-        # 2) While Hand is in flight, an open command (0.0 -> width 0.08) is coalesced,
-        #    NOT silently dropped; as soon as Hand goes idle on _tick(), it dispatches.
         clock.advance(33)
         q_open = [0.002, -0.2, 0.0, -1.5, 0.0, 1.5, 0.0, 0.0]
-        self.assertEqual(plugin.ingest(make_command(clock, q_open, seq=2)).verdict, Verdict.APPLIED)
+        self.assertEqual(plugin.ingest(make_command(clock, q_open, seq=2)).verdict, Verdict.REJECTED)
+        self.assertEqual(len(arm.targets), 1)
         self.assertEqual(grip.commands, [0.0])
         grip.status = "idle"
         plugin._tick()
+        self.assertEqual(grip.commands, [0.0])
+        clock.advance(33)
+        self.assertEqual(plugin.ingest(make_command(clock, q_open, seq=3)).verdict, Verdict.APPLIED)
         self.assertEqual(grip.commands, [0.0, 0.08])
 
-        # 3) Malformed DDS payloads only log sampled warnings (1st and 100th) without
-        #    reflecting untrusted payload text into logs.
         class BadMsg:
             def __init__(self, data):
                 self.data = data
@@ -841,8 +895,30 @@ class FrankaServoTests(unittest.TestCase):
         with self.assertLogs("franka.fr3.servo", level="WARNING") as captured:
             for i in range(105):
                 plugin._on_ros_message(BadMsg(f"UNTRUSTED_SECRET_{i}"))
-        self.assertEqual(len(captured.output), 2)
+        self.assertEqual(len(captured.output), 1)  # First warning was the busy frame.
         self.assertFalse(any("UNTRUSTED_SECRET" in line for line in captured.output))
+
+        # Pause can issue the native arm stop while a Hand write is in flight.
+        # Completing that old write must not then send a paired arm target.
+        entered, release = threading.Event(), threading.Event()
+        native_stop = threading.Event()
+        arm.stop_motion = lambda **kwargs: native_stop.set()
+        grip.command = lambda *args, **kwargs: (entered.set(), release.wait(5))
+        clock.advance(33)
+        before = len(arm.targets)
+        sender = threading.Thread(target=lambda: plugin.ingest(make_command(clock, q_close, seq=4)))
+        pauser = threading.Thread(target=lambda: plugin.dispatch("pause", {}))
+        sender.start()
+        try:
+            self.assertTrue(entered.wait(1))
+            pauser.start()
+            self.assertTrue(native_stop.wait(1))
+        finally:
+            release.set()
+            sender.join(2)
+            if pauser.ident is not None:
+                pauser.join(2)
+        self.assertEqual(len(arm.targets), before)
 
 
 if __name__ == "__main__":

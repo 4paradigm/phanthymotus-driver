@@ -163,6 +163,8 @@ class FrankaServoPlugin:
         self._state_topic = f"/{self._namespace}/{self.PREFIX}/state"
 
         self._lock = threading.RLock()
+        self._command_lock = threading.Lock()
+        self._lifecycle_lock = threading.Lock()
         self._card_config: dict = {}
         self._sink: ControlSink | None = None
         self._node = None
@@ -177,7 +179,6 @@ class FrankaServoPlugin:
         self._session = None
         self._gripper_session = None
         self._last_gripper_width_m: float | None = None
-        self._pending_gripper_width_m: float | None = None
         self._servo_command_id: str | None = None
         self._last_native_end: dict | None = None
         self._last_rearm_at = float("-inf")
@@ -287,23 +288,23 @@ class FrankaServoPlugin:
         """Bundle lifecycle: never auto-stream on container restart."""
 
     def stop(self):
-        self._stop()
+        with self._lifecycle_lock:
+            self._stop()
 
     def dispatch(self, action, args):
         if args.get("_tool_name", self.PREFIX) != self.PREFIX:
             return None
         if action == "config":
             return self._configure(args)
-        if action == "start":
-            return self._start(args)
-        if action == "stop":
-            return self._stop()
-        if action == "pause":
-            return self._halt(True)
-        if action == "resume":
-            return self._halt(False)
         if action == "info":
             return self._info()
+        if action in ("start", "stop", "pause", "resume"):
+            with self._lifecycle_lock:
+                if action == "start":
+                    return self._start(args)
+                if action == "stop":
+                    return self._stop()
+                return self._halt(action == "pause")
         return None
 
     def _configure(self, args):
@@ -330,19 +331,29 @@ class FrankaServoPlugin:
                 return canonical_ip(cfg_ips[arm])
         raise ValueError("robot_ip or configured arm is required to start FR3 servo")
 
-    def _ensure_native_servo_locked(self):
-        session = self._session
+    def _require_active_sink(self, sink):
+        with self._lock:
+            if not self._running or self._paused or self._sink is not sink:
+                raise RuntimeError("Servo command was cancelled.")
+
+    def _ensure_native_servo(self, sink):
+        with self._lock:
+            self._require_active_sink(sink)
+            session, command_id = self._session, self._servo_command_id
         if session is None:
             raise RuntimeError("FR3 servo session is not active")
-        if self._servo_command_id is not None and hasattr(session, "motion"):
-            ended_id = self._servo_command_id
+        if command_id is not None and hasattr(session, "motion"):
+            ended_id = command_id
             try:
                 current = session.motion(ended_id)
             except Exception as exc:
                 current = {"status": "failed", "error": str(exc)}
             status = current.get("status")
             if status in ("succeeded", "cancelled", "failed", "rejected", "idle"):
-                self._servo_command_id = None
+                with self._lock:
+                    self._require_active_sink(sink)
+                    self._servo_command_id = None
+                command_id = None
                 # Collect the terminal record so RobotSession's bounded motion
                 # table never fills up across native re-arms.
                 if hasattr(session, "wait"):
@@ -355,10 +366,7 @@ class FrankaServoPlugin:
                     "error": current.get("error"),
                     "at_ms": int(time.time() * 1000),
                 }
-                log.warning(
-                    "[fr3-servo] native servo session ended: status=%s error=%s",
-                    status, current.get("error"),
-                )
+                log.warning("[fr3-servo] native servo session ended: status=%s", status)
                 if status in ("failed", "rejected"):
                     now = time.monotonic()
                     quick = now - self._last_rearm_at < NATIVE_REARM_INTERVAL_S
@@ -370,7 +378,7 @@ class FrankaServoPlugin:
                             f"native servo {status}: {current.get('error') or 'unknown error'}"
                         )
                     self._quick_native_failures = self._quick_native_failures + 1 if quick else 0
-        if self._servo_command_id is None:
+        if command_id is None:
             now = time.monotonic()
             if now < self._rearm_blocked_until:
                 last_end = self._last_native_end or {}
@@ -378,13 +386,23 @@ class FrankaServoPlugin:
                     f"native servo {last_end.get('status') or 'failed'}: "
                     f"{last_end.get('error') or 'unknown error'}"
                 )
+            self._require_active_sink(sink)
             self._last_rearm_at = now
-            self._servo_command_id = session.start_servo(
+            command_id = session.start_servo(
                 self._owner,
                 max_speed_rad_s=MAX_JOINT_VELOCITY_RAD_S,
                 watchdog_s=max(0.05, WATCHDOG_MS / 1000.0),
             )
-        return session, self._servo_command_id
+            try:
+                with self._lock:
+                    self._require_active_sink(sink)
+                    self._servo_command_id = command_id
+            except RuntimeError:
+                # A native start already in flight can finish after pause/stop.
+                # Cancel its ID before the command worker releases the session.
+                session.stop_motion(owner=self._owner, command_id=command_id)
+                raise
+        return session, command_id
 
     def _announce_transition(self, event: str, reason: str):
         entry = {
@@ -427,8 +445,7 @@ class FrankaServoPlugin:
         Raises RuntimeError if the advertised gripper axis is unavailable or not
         control-ready so a rejected 8-DOF command never moves the arm first.
         Returns (grip_session, target_width_m) when a new command should be
-        dispatched, or None when debounced or coalesced while a Hand move is
-        in flight (flushed on the next tick once the Hand becomes idle).
+        dispatched, or None when it matches the last dispatched width.
         """
         with self._lock:
             grip = self._gripper_session
@@ -449,16 +466,10 @@ class FrankaServoPlugin:
         clamped = max(0.0, min(1.0, float(closure)))
         target_width = round((1.0 - clamped) * max_width, 4)
         if last_width is not None and abs(target_width - last_width) < GRIPPER_MIN_DELTA_M:
-            with self._lock:
-                self._pending_gripper_width_m = None
             return None
         motion = snap.get("motion") or {}
         if motion.get("status") in ("submitted", "accepted", "running", "stopping"):
-            # Coalesce the latest target instead of silently dropping it while
-            # the Hand finishes its ~1 s move.
-            with self._lock:
-                self._pending_gripper_width_m = target_width
-            return None
+            raise RuntimeError("Franka Hand is busy; changed gripper target rejected.")
         return grip, target_width
 
     def _dispatch_gripper(self, grip, target_width: float):
@@ -472,28 +483,6 @@ class FrankaServoPlugin:
         )
         with self._lock:
             self._last_gripper_width_m = target_width
-            self._pending_gripper_width_m = None
-
-    def _flush_pending_gripper(self):
-        with self._lock:
-            if not self._running or self._paused:
-                return
-            grip = self._gripper_session
-            pending = self._pending_gripper_width_m
-            last_width = self._last_gripper_width_m
-        if grip is None or pending is None:
-            return
-        if last_width is not None and abs(pending - last_width) < GRIPPER_MIN_DELTA_M:
-            with self._lock:
-                self._pending_gripper_width_m = None
-            return
-        snap = grip.snapshot()
-        if not snap.get("connected") or not snap.get("control_ready"):
-            return
-        motion = snap.get("motion") or {}
-        if motion.get("status") in ("submitted", "accepted", "running", "stopping"):
-            return
-        self._dispatch_gripper(grip, pending)
 
     def _state_vector_from(self, session, grip) -> tuple[list[float], int] | None:
         include_gripper = self._include_gripper
@@ -600,7 +589,8 @@ class FrankaServoPlugin:
         )
         pub.publish(msg)
 
-    def _apply(self, values, gripper=None):
+    def _apply(self, sink, values, gripper=None):
+        self._require_active_sink(sink)
         if self._apply_fn is not None:
             resumed_from = None
             with self._lock:
@@ -616,10 +606,11 @@ class FrankaServoPlugin:
         # dispatch failure never sends an arm-only target on a rejected frame.
         pending_gripper = self._prepare_gripper(values[ARM_DOF]) if len(values) > ARM_DOF else None
         arm_targets = list(values[:ARM_DOF])
-        with self._lock:
-            session, command_id = self._ensure_native_servo_locked()
+        session, command_id = self._ensure_native_servo(sink)
         if pending_gripper is not None:
+            self._require_active_sink(sink)
             self._dispatch_gripper(*pending_gripper)
+        self._require_active_sink(sink)
         try:
             session.send_servo_target(self._owner, command_id, arm_targets)
         except RuntimeError as exc:
@@ -629,13 +620,16 @@ class FrankaServoPlugin:
             # not falsely record the command as applied.
             if "No active servo session" in str(exc) or "no longer active" in str(exc):
                 with self._lock:
+                    self._require_active_sink(sink)
                     self._servo_command_id = None
-                    session, command_id = self._ensure_native_servo_locked()
+                session, command_id = self._ensure_native_servo(sink)
+                self._require_active_sink(sink)
                 session.send_servo_target(self._owner, command_id, arm_targets)
             else:
                 raise
         resumed_from = None
         with self._lock:
+            self._require_active_sink(sink)
             if self._hold_reason is not None:
                 resumed_from = self._hold_reason
                 self._hold_reason = None
@@ -739,7 +733,6 @@ class FrankaServoPlugin:
             self._session = session
             self._gripper_session = gripper_session
             self._last_gripper_width_m = None
-            self._pending_gripper_width_m = None
             self._robot_ip = robot_ip
             self._sink = sink
             self._input_topic = topic
@@ -820,17 +813,14 @@ class FrankaServoPlugin:
                 time.sleep(0.05)
 
     def _tick(self):
-        with self._lock:
-            sink = self._sink if (self._running and not self._paused) else None
-        if sink is not None:
-            try:
-                sink.tick()
-            except Exception as exc:
-                log.warning("[fr3-servo] watchdog tick error: %s", type(exc).__name__)
-            try:
-                self._flush_pending_gripper()
-            except Exception as exc:
-                log.warning("[fr3-servo] pending gripper flush error: %s", type(exc).__name__)
+        with self._command_lock:
+            with self._lock:
+                sink = self._sink if (self._running and not self._paused) else None
+            if sink is not None:
+                try:
+                    sink.tick()
+                except Exception as exc:
+                    self._record_callback_error("watchdog_error", exc)
 
     def _record_callback_error(self, kind: str, exc: Exception):
         with self._lock:
@@ -858,28 +848,32 @@ class FrankaServoPlugin:
 
     def ingest(self, payload: dict):
         """Process one decoded motus.control/1 command dict (also callable in tests)."""
-        with self._lock:
-            if not self._running or self._paused or self._sink is None:
-                return None
+        with self._command_lock:
+            with self._lock:
+                if not self._running or self._paused or self._sink is None:
+                    return None
+                sink = self._sink
             try:
-                outcome = self._sink.submit(payload)
+                outcome = sink.submit(payload)
             except Exception as exc:
-                log.warning("[fr3-servo] arm apply failed: %s", exc)
-                self._sink.counters[Verdict.REJECTED.value] = (
-                    self._sink.counters.get(Verdict.REJECTED.value, 0) + 1
+                self._record_callback_error("apply_error", exc)
+                sink.counters[Verdict.REJECTED.value] = (
+                    sink.counters.get(Verdict.REJECTED.value, 0) + 1
                 )
-                outcome = Outcome(Verdict.REJECTED, f"apply_error: {exc}")
-        with self._lock:
-            self._last_outcome = {
-                "verdict": outcome.verdict.value,
-                "reason": outcome.reason,
-                "at_ms": int(time.time() * 1000),
-            }
-            if outcome.warnings:
-                self._last_outcome["warnings"] = list(outcome.warnings)
-            if outcome.verdict in (Verdict.REJECTED, Verdict.ABORTED):
-                self._record_reject(f"{outcome.verdict.value}: {outcome.reason}")
-        return outcome
+                outcome = Outcome(Verdict.REJECTED, f"apply_error: {str(exc)[:200]}")
+            with self._lock:
+                if self._sink is not sink or self._paused or not self._running:
+                    return None
+                self._last_outcome = {
+                    "verdict": outcome.verdict.value,
+                    "reason": outcome.reason[:256],
+                    "at_ms": int(time.time() * 1000),
+                }
+                if outcome.warnings:
+                    self._last_outcome["warnings"] = list(outcome.warnings)
+                if outcome.verdict in (Verdict.REJECTED, Verdict.ABORTED):
+                    self._record_reject(f"{outcome.verdict.value}: {outcome.reason}"[:256])
+            return outcome
 
     def _record_reject(self, entry: str):
         self._rejects.append(entry)
@@ -904,40 +898,49 @@ class FrankaServoPlugin:
             sink_kwargs["clock"] = self._clock
         if self._wall_clock is not None:
             sink_kwargs["wall_clock"] = self._wall_clock
-        return ControlSink(
+        sink = ControlSink(
             self._descriptor,
-            self._apply,
+            lambda values, gripper: self._apply(sink, values, gripper),
             on_watchdog=self._on_watchdog,
             on_abort=self._on_abort,
             **sink_kwargs,
         )
+        return sink
 
     def _halt(self, pause: bool):
+        if not pause:
+            return self._resume()
         with self._lock:
             if not self._running:
                 return {"state": "idle", "message": "servo is not running"}
-            if not pause and self._sink is not None:
-                try:
-                    baseline = self._read_fresh_baseline(
-                        self._session, self._gripper_session, timeout_s=0.0
-                    )
-                    # Fresh admission boundary at resume time, seeded from the
-                    # measured pose so the first resumed step stays bounded.
-                    sink = self._new_sink()
-                    sink.rebase(baseline)
-                    self._sink = sink
-                    self._rearm_blocked_until = 0.0
-                    self._quick_native_failures = 0
-                except Exception as exc:
-                    return {"state": "error", "message": str(exc)}
-            self._paused = pause
-            if pause:
-                self._hold_reason = "pause"
-        if pause:
-            self._announce_transition("held", "pause")
-            self._slow_stop()
-        else:
-            self._announce_transition("resume_armed", "awaiting_first_command")
+            self._paused = True
+            self._hold_reason = "pause"
+        self._announce_transition("held", "pause")
+        self._slow_stop()
+        return self._info()
+
+    def _resume(self):
+        if not self._command_lock.acquire(blocking=False):
+            return {"state": "error", "message": "Previous servo command is still finishing."}
+        try:
+            with self._lock:
+                if not self._running:
+                    return {"state": "idle", "message": "servo is not running"}
+                session, grip = self._session, self._gripper_session
+            try:
+                baseline = self._read_fresh_baseline(session, grip, timeout_s=0.0)
+                sink = self._new_sink()
+                sink.rebase(baseline)
+            except Exception as exc:
+                return {"state": "error", "message": str(exc)}
+            with self._lock:
+                self._sink = sink
+                self._rearm_blocked_until = 0.0
+                self._quick_native_failures = 0
+                self._paused = False
+        finally:
+            self._command_lock.release()
+        self._announce_transition("resume_armed", "awaiting_first_command")
         return self._info()
 
     def _stop(self):
@@ -955,11 +958,18 @@ class FrankaServoPlugin:
             session, self._session = self._session, None
             gripper_session, self._gripper_session = self._gripper_session, None
             self._last_gripper_width_m = None
-            self._pending_gripper_width_m = None
             servo_cmd, self._servo_command_id = self._servo_command_id, None
             robot_ip = self._robot_ip
             self._sink = None
             self._input_topic = ""
+        if was_running:
+            if self._stop_fn is not None:
+                self._stop_fn()
+            elif session is not None and servo_cmd is not None:
+                try:
+                    session.stop_motion(owner=self._owner, command_id=servo_cmd)
+                except Exception as exc:
+                    log.warning("[fr3-servo] stop_motion failed: %s", type(exc).__name__)
         if spin_thread is not None and spin_thread.is_alive():
             spin_thread.join(timeout=1.5)
         if executor is not None:
@@ -977,18 +987,11 @@ class FrankaServoPlugin:
                 node.destroy_node()
             except Exception:
                 pass
-        if was_running:
-            if self._stop_fn is not None:
-                self._stop_fn()
-            elif session is not None and servo_cmd is not None:
-                try:
-                    session.stop_motion(owner=self._owner, command_id=servo_cmd)
-                except Exception as exc:
-                    log.warning("[fr3-servo] stop_motion failed: %s", exc)
-        if self._manager is not None and session is not None and robot_ip:
-            self._manager.release(robot_ip, self._owner)
-        if self._gripper_manager is not None and gripper_session is not None and robot_ip:
-            self._gripper_manager.release(robot_ip, self._owner)
+        with self._command_lock:
+            if self._manager is not None and session is not None and robot_ip:
+                self._manager.release(robot_ip, self._owner)
+            if self._gripper_manager is not None and gripper_session is not None and robot_ip:
+                self._gripper_manager.release(robot_ip, self._owner)
         return self._info()
 
     def _info(self):
