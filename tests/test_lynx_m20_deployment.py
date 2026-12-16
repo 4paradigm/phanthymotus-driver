@@ -50,7 +50,7 @@ class DeploymentTests(unittest.TestCase):
         self.assertIn("fastdds-robot.xml.in", dockerfile)
         self.assertIn("battery_plugin.py", dockerfile)
         self.assertIn("camera.py", dockerfile)
-        self.assertIn("ffmpeg", dockerfile)
+        self.assertRegex(dockerfile, r"ffmpeg -hide_banner -decoders \| grep .*hevc")
         self.assertIn("COPY deploy/ /deploy/", dockerfile)
         # Logging must remain safe even when started outside Compose.
         image_env = " ".join(line[4:] for line in dockerfile.splitlines() if line.startswith("ENV "))
@@ -147,7 +147,10 @@ class RuntimeIntegrationTests(unittest.TestCase):
                     plugins = device.build_plugins(config, "lynx_m20", ros2)
                     nodes = plugins[0].nodes
                     try:
-                        names = {card["name"] for card in DriverBundle(plugins).get_all_tools()}
+                        bundle = DriverBundle(plugins)
+                        cards = bundle.get_all_tools()
+                        names = {card["name"] for card in cards}
+                        self.assertEqual(len(names), len(cards))
                         self.assertEqual(expected | ({"odometry", "navigation"} if variant == "pro" else set()), names)
                         core.start.assert_called_once()
                         self.assertEqual("start", core.method_calls[-1][0])
@@ -163,24 +166,31 @@ class RuntimeIntegrationTests(unittest.TestCase):
                         self.assertEqual("/lynx_m20/lynx_m20/motion_info", nodes.streams["motion_info"]["topic"])
                         # Exercise every actually registered Card for each model,
                         # not just representative fake state-stream names.
-                        bundle = DriverBundle(plugins)
                         with patch.object(nodes, "stop_velocity") as safe_stop, patch.object(device.M20CameraPlugin, "_run"):
-                            for card in bundle.get_all_tools():
+                            for card in cards:
                                 name = card["name"]
                                 with self.subTest(card=name):
-                                    self.assertEqual("ready", bundle.dispatch(name, {"action": "info"})["state"])
                                     start = "running" if card.get("topic_out") else "ready"
                                     if name in cameras:
                                         start = "loading"  # No first frame from the mocked camera worker.
                                     if name == "odometry":
-                                        self.assertEqual([{"topic": "/lynx_m20/lynx_m20/state/odom",
-                                                           "format": "state/odom"}], card["topic_out"])
+                                        ports = [
+                                            {"topic": "/lynx_m20/lynx_m20/odometry", "format": "data/odometry"},
+                                            {"topic": "/lynx_m20/lynx_m20/state/odom", "format": "state/odom"},
+                                        ]
+                                        self.assertEqual(ports, card["topic_out"])
+                                        core.create_publisher.assert_any_call(imports["nav_msgs.msg"].Odometry, ports[0]["topic"], 10)
+                                        core.create_publisher.assert_any_call(imports["std_msgs.msg"].String, ports[1]["topic"], 10)
                                         query = bundle.dispatch(name, {})
-                                        self.assertEqual(card["topic_out"], query["topic_out"])
-                                        self.assertEqual("/MOTION_INFO", query["robot_topic"])
-                                        self.assertEqual("/ODOM", nodes.streams["odometry_raw"]["robot_topic"])
-                                    self.assertEqual(start, bundle.dispatch(name, {"action": "start"})["state"])
-                                    self.assertEqual("idle", bundle.dispatch(name, {"action": "stop"})["state"])
+                                        self.assertEqual(ports, query["topic_out"])
+                                        self.assertEqual("/ODOM", query["robot_topic"])
+                                        self.assertEqual(ports[0], {k: query[k] for k in ("topic", "format")})
+                                        self.assertEqual("/MOTION_INFO", query["stream_status"]["odom"]["robot_topic"])
+                                    for action, state in (("info", "ready"), ("start", start), ("stop", "idle")):
+                                        reply = bundle.dispatch(name, {"action": action})
+                                        self.assertEqual(state, reply["state"])
+                                        if name == "odometry":
+                                            self.assertEqual(card["topic_out"], reply["topic_out"])
                             safe_stop.assert_called_once_with(reason="command")
                         native.request.assert_not_called()
                         native.close.assert_not_called()

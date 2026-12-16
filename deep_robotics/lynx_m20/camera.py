@@ -80,7 +80,7 @@ class M20CameraPlugin:
                 position = "前" if side == "Front" else "后"
                 result["error"] = f"机器人上报{position}相机电源关闭。{result['error']}"
         if action == self.name:
-            result.update(url=self.url, format="video/h265")
+            result.update(source_url=self.url, source_format="video/h265")
         return result
 
     def _power_is_off(self, side):

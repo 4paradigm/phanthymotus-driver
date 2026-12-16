@@ -222,7 +222,10 @@ class LynxM20ContractTests(unittest.TestCase):
                     camera._process.poll.return_value = None
                     status = camera.dispatch(name, {})
                     self.assertEqual(("waiting", camera.url, "video/h265"),
-                                     (status["state"], status["url"], status["format"]))
+                                     (status["state"], status["source_url"], status["source_format"]))
+                    self.assertEqual(output, status["topic_out"])
+                    self.assertNotIn("format", status)
+                    self.assertNotIn("url", status)
                     camera._read_frames([b"\xff\xd8partial", frame[:1], frame[1:-1], frame[-1:]])
                     nodes.core.create_publisher.return_value.publish.assert_called_once()
                     published = nodes.core.create_publisher.return_value.publish.call_args.args[0]
@@ -398,7 +401,8 @@ class LynxM20ContractTests(unittest.TestCase):
         nodes = Mock()
         nodes.state_output = [{"topic": "/host/lynx_m20/state", "format": "data/json"}]
         nodes.streams = {"imu": {"topic": "/host/lynx_m20/imu", "format": "data/json"},
-                         "odometry": {"topic": "/host/lynx_m20/state/odom", "format": "state/odom"}}
+                         "odometry": {"topic": "/host/lynx_m20/odometry", "format": "data/odometry"}}
+        nodes.odom_stream = {"topic": "/host/lynx_m20/state/odom", "format": "state/odom"}
         nodes.stream_status.return_value = {"state": "waiting"}
         nodes.motion_event_topic = "/host/lynx_m20/motion_events"
         plugins = [m20.M20StatePlugin(nodes), m20.M20MotionPlugin(nodes),
@@ -548,8 +552,8 @@ class LynxM20LidarDeploymentTests(unittest.TestCase):
     def test_bad_localization_never_interrupts_motion_odometry(self):
         nodes = self.nodes
         nodes.odom_publisher = Mock()
-        nodes.streams["odometry"] = {"robot_topic": "/MOTION_INFO", "topic": "/core/state/odom", "format": "state/odom"}
-        nodes.streams["odometry_raw"] = {"robot_topic": "/ODOM", "topic": "/core/odometry", "format": "data/odometry"}
+        nodes.streams["odometry"] = {"robot_topic": "/ODOM", "topic": "/core/odometry", "format": "data/odometry"}
+        nodes.odom_stream = {"robot_topic": "/MOTION_INFO", "topic": "/core/state/odom", "format": "state/odom"}
         nodes.odom_interface = m20.build_interface(provides=["vx", "vy", "wz"])
         receive = nodes._callback("motion_info", Mock(), as_json=True, string_type=SimpleNamespace)
         for items in (None, [], {}, {"LocationStatus": None}, {"LocationStatus": {"Location": float("nan")}},
@@ -563,13 +567,15 @@ class LynxM20LidarDeploymentTests(unittest.TestCase):
                 self.assertEqual([0.25, None, None, None, None, None], sample["twist"])
                 self.assertIn(sample["vendor"]["localization"]["report_state"], ("invalid", "error"))
         status = nodes.snapshot()["stream_status"]
-        self.assertEqual(("fresh", "waiting"), (status["odometry"]["state"], status["odometry_raw"]["state"]))
+        self.assertEqual(("fresh", "waiting"), (status["odom"]["state"], status["odometry"]["state"]))
         plugin = m20.M20StatePlugin(nodes)
         args = {"_tool_name": "odometry"}
-        nodes.core.errors = lambda: {"/core/state/odom": "worker_exited"}
-        for action in ("info", "start", "odometry"):
-            result = plugin.dispatch(action, args)
-            self.assertEqual(("publish_error", "worker_exited"), (result["stream_state"], result["error"]))
+        for key, topic in (("odom", "/core/state/odom"), ("odometry", "/core/odometry")):
+            nodes.core.errors = Mock(return_value={topic: "worker_exited"})
+            for action in ("info", "start", "odometry"):
+                result = plugin.dispatch(action, args)
+                self.assertEqual(("publish_error", "worker_exited"), (result["stream_state"], result["error"]))
+                self.assertEqual("publish_error", result["stream_status"][key]["state"])
         nodes.core.errors = dict
         self.assertEqual("running", plugin.dispatch("odometry", args)["state"])
 

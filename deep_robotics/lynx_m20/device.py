@@ -146,9 +146,6 @@ class M20Nodes:
         for key, msg_type, default, fmt, depth in streams:
             robot_topic = topics.get(key, default)
             core_topic = f"/{namespace}/lynx_m20/{key}"
-            if msg_type is Odometry:
-                # Keep the vendor ROS topic intact, separate from the canvas card.
-                key = "odometry_raw"
             self.streams[key] = {"robot_topic": robot_topic, "topic": core_topic, "format": fmt}
             if msg_type is PointCloud2:
                 pub = self.core.create_publisher(UInt8MultiArray, core_topic, 1)
@@ -169,8 +166,8 @@ class M20Nodes:
         self.odom_publisher = None
         if self.is_pro:
             topic = f"/{namespace}/lynx_m20/state/odom"
-            self.streams["odometry"] = {"robot_topic": self.streams["motion_info"]["robot_topic"],
-                                        "topic": topic, "format": "state/odom"}
+            self.odom_stream = {"robot_topic": self.streams["motion_info"]["robot_topic"],
+                                "topic": topic, "format": "state/odom"}
             self.odom_interface = build_interface(
                 provides=["vx", "vy", "wz"], rate_hz=20, timing={"stamp_source": "received"},
             )
@@ -307,9 +304,7 @@ class M20Nodes:
         message.data = json.dumps({"twist": sample["twist"], **sample}, ensure_ascii=False,
                                   allow_nan=False, separators=(",", ":"))
         self.odom_publisher.publish(message)
-        with self.lock:
-            self.values["odometry"] = sample
-            self._received_at["odometry"] = received_at
+        self._record_stream("odom", sample, received_at)
 
     def publish_motion_event(self, event: str, **data) -> dict:
         from std_msgs.msg import String
@@ -509,7 +504,8 @@ class M20Nodes:
         errors = self.core.errors()
         with self.lock:
             now = time.monotonic()
-            values = dict(self.values, stream_status={key: self._stream_status(key, now, errors) for key in self.streams})
+            keys = [*self.streams, "odom"] if "odometry" in self.streams else self.streams
+            values = dict(self.values, stream_status={key: self._stream_status(key, now, errors) for key in keys})
         if errors:
             values["publish_errors"] = errors
         motion = values.get("motion_info", {})
@@ -520,7 +516,7 @@ class M20Nodes:
         return values
 
     def _stream_status(self, key, now, errors):
-        stream = self.streams[key]
+        stream = self.odom_stream if key == "odom" else self.streams[key]
         error = None
         if key in NATIVE_REPORTS:
             received_at, report = self.native.latest_report(NATIVE_REPORTS[key][0], now)
@@ -583,18 +579,26 @@ class M20StatePlugin:
     def _topic_out(self, name):
         if name == "state":
             return self.nodes.state_output
-        stream = self.nodes.streams[name]
-        return [{"topic": stream["topic"], "format": stream["format"]}]
+        streams = [self.nodes.streams[name]]
+        if name == "odometry":
+            # Existing canvases bind the vendor Odometry port at index 0.
+            streams.append(self.nodes.odom_stream)
+        return [{"topic": stream["topic"], "format": stream["format"]} for stream in streams]
 
     def _stream_response(self, name, state=None):
         result = {"state": state, "topic_out": self._topic_out(name)}
         if name != "odometry" and name not in NATIVE_REPORTS:
             return result
         status = self.nodes.stream_status(name)
-        result["stream_state"] = "running" if status["state"] == "fresh" else status["state"]
         if name == "odometry":
+            odom = self.nodes.stream_status("odom")
+            result["stream_status"] = {"odometry": status, "odom": odom}
             result["odom_interface"] = self.nodes.odom_interface
             result.update(self.nodes.streams[name])
+            # Surface either publisher's failure even when the other port is fresh.
+            if "error" in odom or (status["state"] in ("waiting", "stale") and odom["state"] != "waiting"):
+                status = odom
+        result["stream_state"] = "running" if status["state"] == "fresh" else status["state"]
         if "error" in status and state != "idle":
             result.update(state="error", error=status["error"])
         elif state is None:
@@ -609,7 +613,7 @@ class M20StatePlugin:
         result.extend(
             tool(key, "sensor", item.get("description", f"山猫 M20 {key} 数据流"),
                  topic_out=self._topic_out(key))
-            for key, item in self.nodes.streams.items() if key != "odometry_raw"
+            for key, item in self.nodes.streams.items()
         )
         result.extend([
             tool("errors", "sensor", "查询设备异常列表（Type=1002 Cmd=3）"),
