@@ -101,6 +101,8 @@ class InexSdkRpc:
             raise InexRpcError("invalid ServoL TCP pose")
         wire = self._wire
         x, y, z, qx, qy, qz, qw = pose
+        # iNex SDK 1.0.3, examples/motion/07_servol_lowfrequency/python/lowfrequency.py:
+        # pose_target adds OSC_AMP_M to Z; pack_servo_l sends XYZ in metres and quaternion in wxyz order.
         request = struct.pack(wire.FMT_SERVO_CMD, sequence, self._arm_part(side),
                               wire.PLAN_SERVO_CMD_L, 0, *([0.0] * 19),
                               x, y, z, qw, qx, qy, qz, SERVO_PERIOD_S, 0.0, 0.0)

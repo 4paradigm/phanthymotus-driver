@@ -26,6 +26,16 @@ from .relative_move import HeliosRelativeMove
 from .audio import HeliosMic, HeliosSpeaker
 
 
+def _stop_plugins(plugins, servo):
+    # Keep the executor available to both stop paths, without stacking the arm wait budgets.
+    servo_shutdown = threading.Thread(target=DriverBundle([servo]).stop_all, name="helios-servo-shutdown")
+    servo_shutdown.start()
+    try:
+        DriverBundle(plugin for plugin in plugins if plugin is not servo).stop_all()
+    finally:
+        servo_shutdown.join()
+
+
 def main():
     import rclpy
     from rclpy.context import Context
@@ -43,6 +53,7 @@ def main():
     arm_control = None
     if os.environ.get("HELIOS_JOINT_MOVE_ENABLED", "1") == "1":
         arm_control = InexJointController(os.environ.get("HELIOS_STATE_URL", config["state_url"]))
+    servo = HeliosServoEef(config, namespace, ros2, motion_gate)
     plugins = [HeliosJoints(config, namespace, ros2),
                HeliosBattery(config, namespace, ros2, client=chassis["batteries"]),
                HeliosCamera(config, namespace, ros2),
@@ -52,7 +63,7 @@ def main():
                HeliosRelativeMove(config),
                HeliosJointMove(config, controller=arm_control),
                ArmTeach(config, motion_gate=motion_gate), TrajectoryTeach(config, motion_gate=motion_gate),
-               HeliosServoEef(config, namespace, ros2, motion_gate),
+               servo,
                HeliosMic(config, namespace, ros2),
                HeliosSpeaker(config, ros2)]
     bundle = DriverBundle(plugins)
@@ -85,7 +96,7 @@ def main():
               f"motion_transport={motion}", flush=True)
         server.serve_forever()
     finally:
-        bundle.stop_all()
+        _stop_plugins(plugins, servo)
         depth_card.join()
         executor.shutdown()
         server.server_close()
