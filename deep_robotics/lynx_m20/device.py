@@ -672,8 +672,11 @@ class M20ChargePlugin:
         return {"state": "published", "topic": self.nodes.config["topics"]["charge"], "value": value}
 
 
+LIGHT_TARGETS = ("front", "rear", "both")
+
+
 def _light_reply(reply: object) -> dict:
-    """Preserve the native envelope. Only explicit success acknowledges a command."""
+    """Preserve the native envelope. Only explicit zero ErrorCode acknowledges."""
     if not isinstance(reply, dict):
         return {"state": "invalid_reply"}
     result = _state_json_value(reply)
@@ -697,106 +700,67 @@ def _light_reply(reply: object) -> dict:
     return {**result, "state": "acknowledged"}
 
 
-LIGHT_SWITCHES = {"off": False, "on": True}
-
-
-def _light_switch_schema(description: str) -> dict:
+def _send_lights(native, front: bool, rear: bool) -> dict:
+    try:
+        reply = native.request(1101, 2, {"Front": int(front), "Back": int(rear)})
+    except TimeoutError:
+        result = {"state": "unconfirmed", "reason": "reply_timeout"}
+    except OSError:
+        result = {"state": "unconfirmed", "reason": "transport_error"}
+    except ValueError:
+        result = {"state": "invalid_reply"}
+    else:
+        result = _light_reply(reply)
     return {
-        "type": "string",
-        "enum": list(LIGHT_SWITCHES),
-        "default": "off",
-        "oneOf": [
-            {"const": "off", "title": "关"},
-            {"const": "on", "title": "开"},
-        ],
-        "description": description,
+        **result,
+        "requested_front": front,
+        "requested_rear": rear,
+        "physical_state_confirmed": False,
     }
 
 
 class M20LightsPlugin:
-    def __init__(self, nodes): self.nodes = nodes
+    def __init__(self, nodes):
+        self.nodes = nodes
+        self._lock = threading.Lock()
+        self._lamps = {"front": False, "rear": False}
+
     def get_tool(self):
-        return tool("lights", "actuator", "山猫 M20 前后照明灯控制与状态查询", action_schema(
+        return tool("lights", "actuator", "Lynx M20 front and rear lights control", action_schema(
             {
-                "lights": (["front", "rear"], "设置前后照明灯，返回原生命令回执"),
-                "lights_status": ([], "读取机器人最新上报的前后灯状态"),
+                "on": (["target"], "Turn on the selected lamp(s)"),
+                "off": (["target"], "Turn off the selected lamp(s)"),
             },
             {
-                "front": _light_switch_schema("前照明灯开关（on=开，off=关）"),
-                "rear": _light_switch_schema("后照明灯开关（on=开，off=关）"),
+                "target": {
+                    "type": "string",
+                    "enum": list(LIGHT_TARGETS),
+                    "default": "front",
+                    "description": "Lamp selection: front, rear, or both",
+                },
             },
         ))
+
     def start(self): pass
     def stop(self): pass
+
     def dispatch(self, action, args):
         if action in ("start", "info"): return {"state": "ready"}
         if action == "stop": return {"state": "idle"}
-        if action == "lights":
-            return self._set_lights(args.get("front"), args.get("rear"))
-        if action == "lights_status":
-            return self._lights_status()
-        raise ValueError(f"Unsupported lights action: {action}")
-
-    def _set_lights(self, front: object, rear: object) -> dict:
-        if (
-            not isinstance(front, str)
-            or front not in LIGHT_SWITCHES
-            or not isinstance(rear, str)
-            or rear not in LIGHT_SWITCHES
-        ):
-            raise ValueError("front and rear must each be 'on' or 'off'")
-        front_on = LIGHT_SWITCHES[front]
-        rear_on = LIGHT_SWITCHES[rear]
-        items = {"Front": int(front_on), "Back": int(rear_on)}
-        try:
-            reply = self.nodes.native.request(1101, 2, items)
-        except TimeoutError:
-            result = {"state": "unconfirmed", "reason": "reply_timeout"}
-        except OSError:
-            result = {"state": "unconfirmed", "reason": "transport_error"}
-        except ValueError:
-            result = {"state": "invalid_reply"}
-        else:
-            result = _light_reply(reply)
-        return {
-            **result,
-            "requested_front": front_on,
-            "requested_rear": rear_on,
-            "physical_state_confirmed": False,
-        }
-
-    def _lights_status(self) -> dict:
-        result = {
-            "source": "basic_server:1002:5",
-            "front": None,
-            "rear": None,
-            "sample_age_s": None,
-        }
-        if not self.nodes.native.enabled:
-            return {**result, "state": "disabled"}
-        report, age = self.nodes.native.cached_report(1002, 5)
-        if age is None:
-            return {**result, "state": "waiting"}
-        result["sample_age_s"] = round(age, 3)
-        if age >= STREAM_STALE_AFTER_S:
-            return {**result, "state": "stale"}
-        body = report.get("PatrolDevice") if isinstance(report, dict) else None
-        if not isinstance(body, dict):
-            return {**result, "state": "invalid"}
-        items = body.get("Items")
-        if not isinstance(items, dict):
-            return {**result, "state": "invalid"}
-        for section in (items, body, report):
-            code = section.get("ErrorCode", 0)
-            if type(code) not in (int, str) or code not in (0, "0"):
-                return {**result, "state": "invalid"}
-        led = items.get("Led")
-        fill = led.get("Fill") if isinstance(led, dict) else None
-        front = fill.get("Front") if isinstance(fill, dict) else None
-        rear = fill.get("Back") if isinstance(fill, dict) else None
-        if any(type(value) is not int or value not in (0, 1) for value in (front, rear)):
-            return {**result, "state": "invalid"}
-        return {**result, "state": "reported", "front": bool(front), "rear": bool(rear)}
+        if action not in ("on", "off"):
+            raise ValueError(f"Unsupported lights action: {action}")
+        target = args.get("target")
+        if not isinstance(target, str) or target not in LIGHT_TARGETS:
+            raise ValueError("target must be 'front', 'rear', or 'both'")
+        turn_on = action == "on"
+        with self._lock:
+            front = turn_on if target in ("front", "both") else self._lamps["front"]
+            rear = turn_on if target in ("rear", "both") else self._lamps["rear"]
+            result = _send_lights(self.nodes.native, front, rear)
+            if result.get("state") == "acknowledged":
+                self._lamps["front"] = front
+                self._lamps["rear"] = rear
+        return {**result, "target": target}
 
 
 class M20DevicePlugin:
@@ -820,6 +784,12 @@ class M20DevicePlugin:
     def dispatch(self, action, args):
         if action in ("start", "info"): return {"state": "ready"}
         if action == "stop": return {"state": "idle"}
+        if action == "lights":
+            # Keep legacy saved `device` cards working without exposing lights in device's UI.
+            front, rear = args.get("front"), args.get("rear")
+            if not isinstance(front, bool) or not isinstance(rear, bool):
+                raise ValueError("front and rear must both be booleans")
+            return {**_send_lights(self.nodes.native, front, rear), "deprecated": True, "replacement_card": "lights"}
         if action == "mode": return self.nodes.native.request(1101, 5, {"Mode": {"normal": 0, "navigation": 1, "assist": 2}[args["mode"]]})
         if action == "sleep": return self.nodes.native.request(1101, 6, {"Sleep": True})
         if action == "wake": return self.nodes.native.request(1101, 6, {"Sleep": False})
