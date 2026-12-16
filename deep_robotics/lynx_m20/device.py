@@ -140,16 +140,11 @@ class M20Nodes:
         self._received_at = {}
         self.streams = {}
         self.string_type = String
-        self.diagnostic_topics = {
-            name: [{"topic": f"/{namespace}/lynx_m20/{name}", "format": "data/json"}]
-            for name in DIAGNOSTICS
-        }
-        self.diagnostic_pubs = {
-            name: self.core.create_publisher(String, outputs[0]["topic"], 10)
-            for name, outputs in self.diagnostic_topics.items()
-        }
-        skeleton_topic = f"/{namespace}/lynx_m20/state/joints"
-        self.skeleton_pub = self.core.create_publisher(String, skeleton_topic, 10)
+        self.diagnostic_topics, self.diagnostic_pubs = {}, {}
+        for name in DIAGNOSTICS:
+            topic = f"/{namespace}/lynx_m20/{name}"
+            self.diagnostic_topics[name] = [{"topic": topic, "format": "data/json"}]
+            self.diagnostic_pubs[name] = self.core.create_publisher(String, topic, 10)
         self.frame_id = 0
         self.native_velocity_command = 25
         self._motion_condition = threading.Condition(threading.Lock())
@@ -187,7 +182,9 @@ class M20Nodes:
             core_topic = f"/{namespace}/lynx_m20/{key}"
             self.streams[key] = {"robot_topic": robot_topic, "topic": core_topic, "format": fmt}
             if key == "joints":
+                skeleton_topic = f"/{namespace}/lynx_m20/state/joints"
                 self.streams[key]["skeleton_topic"] = skeleton_topic
+                self.skeleton_pub = self.core.create_publisher(String, skeleton_topic, 10)
             if msg_type is PointCloud2:
                 pub = self.core.create_publisher(UInt8MultiArray, core_topic, 1)
                 callback = self._lidar_callback(key, pub, UInt8MultiArray, reject_combined=self.is_pro)
@@ -587,7 +584,7 @@ class M20StatePlugin:
             tool("native_device_status", "sensor", "查询双电池、温度、灯光和相机状态（Type=1002 Cmd=5）"),
             tool("native_basic_status", "sensor", "查询运动、步态、模式、充电和休眠状态（Type=1002 Cmd=6）"),
         ])
-        result.extend(tool(name, "sensor", desc, topic_out=self.nodes.diagnostic_topics[name])
+        result.extend(tool(name, "sensor", desc, topic_out=self._topic_out(name))
                       for name, desc in DIAGNOSTICS.items())
         return result
 
@@ -645,7 +642,7 @@ class M20StatePlugin:
         if name in self.nodes.rtsp_streams: return {"state": "ready", **self.nodes.rtsp_streams[name]}
         if name == "errors":
             try:
-                return self._fault_status(self.nodes.native.request(1002, 3))
+                return self._fault_status(self.nodes.native.request(*BasicServerClient.FAULT_QUERY))
             except (OSError, ValueError) as exc:
                 _, stamp, _ = self.nodes.native.latest_fault_report()
                 return self._fault_status(None, stamp, str(exc) or type(exc).__name__)

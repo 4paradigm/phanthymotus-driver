@@ -7,7 +7,6 @@ import socket
 import struct
 import threading
 import time
-from contextlib import contextmanager
 from datetime import datetime
 
 
@@ -82,6 +81,7 @@ class StreamDecoder:
 class BasicServerClient:
     """可靠指令走 TCP，高频速度指令走 UDP，并用 1Hz 心跳接收状态上报。"""
 
+    FAULT_QUERY = (1002, 3)
     FAULT_POLL_INTERVAL_SEC = 2.0
     FAULT_TIMEOUT_SEC = 0.25
 
@@ -105,8 +105,7 @@ class BasicServerClient:
         self._message_id = 0
         self._stop = threading.Event()
         self._thread = None
-        self._fault_report_at = None
-        self._fault_query_error = None
+        self._fault_report_at = self._fault_query_error = None
         self.latest = {}
         self.last_error = None
 
@@ -117,54 +116,44 @@ class BasicServerClient:
 
     def latest_fault_report(self):
         with self._state_lock:
-            error = self._fault_query_error or self.last_error
-            return self.latest.get("1002:3"), self._fault_report_at, error
+            report = self.latest.get("1002:3")
+            error = self._fault_query_error or (self.last_error if report is None else None)
+            return report, self._fault_report_at, error
 
     def _remember(self, payload: dict) -> None:
         if not isinstance(payload, dict) or not isinstance(payload.get("PatrolDevice"), dict):
             raise ValueError("invalid basic_server response")
         body = payload["PatrolDevice"]
-        # The reply matcher reads these same fields after the batch is cached.
         body["Type"] = _protocol_int(body.get("Type"))
         body["Command"] = _protocol_int(body.get("Command"))
+        # Fault replies are solicited. Only the matching request can commit one.
+        if (body["Type"], body["Command"]) == self.FAULT_QUERY:
+            return
         key = f"{body.get('Type')}:{body.get('Command')}"
         with self._state_lock:
-            if key == "1002:3":
-                self._fault_report_at = time.monotonic()
-                self._fault_query_error = None
             self.latest[key] = payload
-
-    @contextmanager
-    def _tcp_session(self, message_type, command, items):
-        with self._tcp_lock:
-            if self._stop.is_set():
-                raise ConnectionError("basic_server closed")
-            fault = (message_type, command) == (1002, 3)
-            timeout = min(self.timeout, self.FAULT_TIMEOUT_SEC) if fault else self.timeout
-            deadline = time.monotonic() + timeout
-            sent = False
-            try:
-                if self._tcp is None:
-                    self._tcp = socket.create_connection((self.host, self.tcp_port), timeout=timeout)
-                message_id = self._next_id()
-                self._tcp.settimeout(max(0, deadline - time.monotonic()))
-                self._tcp.sendall(encode_frame(message_id, message_type, command, items))
-                sent = True
-                yield message_id, deadline
-            except (OSError, ValueError) as exc:
-                # An unanswered fault read leaves framing intact. A partial frame does not.
-                read_timeout = sent and isinstance(exc, TimeoutError) and not self._decoder.buffer
-                if not fault or not read_timeout:
-                    self._close_tcp()
-                if fault:
-                    with self._state_lock:
-                        self._fault_query_error = str(exc) or type(exc).__name__
-                raise
 
     def request(self, message_type: int, command: int, items: dict | None = None) -> dict:
         if not self.enabled:
             return {"state": "disabled"}
-        with self._tcp_session(message_type, command, items) as (message_id, deadline):
+        with self._tcp_lock:
+            return self._exchange((int(message_type), int(command)), items)
+
+    def _exchange(self, query, items=None):
+        """Perform one request under the caller's TCP lock, including all interleaved reports."""
+        fault = query == self.FAULT_QUERY
+        timeout = min(self.timeout, self.FAULT_TIMEOUT_SEC) if fault else self.timeout
+        deadline = time.monotonic() + timeout
+        sent = False
+        try:
+            if self._stop.is_set():
+                raise ConnectionError("basic_server closed")
+            if self._tcp is None:
+                self._tcp = socket.create_connection((self.host, self.tcp_port), timeout=timeout)
+            message_id = self._next_id()
+            self._tcp.settimeout(max(0, deadline - time.monotonic()))
+            self._tcp.sendall(encode_frame(message_id, *query, items))
+            sent = True
             self._tcp.settimeout(max(0, deadline - time.monotonic()))
             while time.monotonic() < deadline:
                 frames = self._decoder.feed(self._tcp.recv(65536))
@@ -172,10 +161,24 @@ class BasicServerClient:
                     self._remember(payload)
                 for received_id, payload in frames:
                     body = payload.get("PatrolDevice", {})
-                    if received_id == message_id and body.get("Type") == int(message_type) and body.get("Command") == int(command):
-                        return payload
+                    if received_id != message_id or (body["Type"], body["Command"]) != query:
+                        continue
+                    if fault:
+                        with self._state_lock:
+                            self.latest["1002:3"] = payload
+                            self._fault_report_at, self._fault_query_error = time.monotonic(), None
+                    return payload
                 self._tcp.settimeout(max(0, deadline - time.monotonic()))
             raise TimeoutError("basic_server TCP 响应超时")
+        except (OSError, ValueError) as exc:
+            # Keep a healthy connection after a fault read timeout with no partial frame.
+            read_timeout = sent and isinstance(exc, TimeoutError) and not self._decoder.buffer
+            if not fault or not read_timeout:
+                self._close_tcp()
+            if fault:
+                with self._state_lock:
+                    self._fault_query_error = str(exc) or type(exc).__name__
+            raise
 
     def send_velocity(self, command: int, items: dict) -> dict:
         if not self.enabled:
@@ -201,14 +204,15 @@ class BasicServerClient:
             next_beat = tick + 1.0
             if self.last_error or tick < next_fault or now + self.FAULT_TIMEOUT_SEC > next_beat:
                 continue
-            if not self._stop.is_set() and self._tcp_lock.acquire(blocking=False):
-                try:
-                    next_fault = tick + self.FAULT_POLL_INTERVAL_SEC
-                    self.request(1002, 3)
-                except (OSError, ValueError):
-                    pass  # The session already recorded the fault query failure.
-                finally:
-                    self._tcp_lock.release()
+            if self._stop.is_set() or not self._tcp_lock.acquire(blocking=False):
+                continue
+            try:
+                next_fault = tick + self.FAULT_POLL_INTERVAL_SEC
+                self._exchange(self.FAULT_QUERY)
+            except (OSError, ValueError):
+                pass  # _exchange recorded the error for the next diagnostics tick.
+            finally:
+                self._tcp_lock.release()
 
     def start(self) -> None:
         if not self.enabled or self._thread:
