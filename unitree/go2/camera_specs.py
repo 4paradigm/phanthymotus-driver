@@ -4,7 +4,8 @@ RealSense factory intrinsics come from the SDK (`get_intrinsics()` on a stream
 profile; no stream is opened). Depth is published on the left-infrared pixel
 grid and is not registered to color, so depth and infrared share one camera id
 and color has another: measure refuses to combine detections and depth whose
-ids differ, which is exactly the color+depth pairing that would measure wrong.
+ids differ, which is exactly the color+depth pairing that would measure wrong;
+navi refuses the same pairing at start.
 A plain USB camera has no calibration and is declared `unknown`.
 """
 from __future__ import annotations
@@ -69,7 +70,9 @@ def declaration(*, topic: str, channel: str, namespace: str, width=None, height=
     """One `camera_info` entry for an ext_camera instance's current output."""
     if channel in ('depth', 'infrared'):
         ident = STEREO_ID
-        vendor = {'frame_id': f'{namespace}_{channel}_optical', 'registration_to_color': 'unknown'}
+        # No `registration_to_color`: navi treats `unknown` as BLIND, yet depth is
+        # already on the infrared grid. The distinct color id is the guard.
+        vendor = {'frame_id': f'{namespace}_{channel}_optical'}
     else:
         ident = COLOR_ID if realsense else USB_ID
         vendor = {}

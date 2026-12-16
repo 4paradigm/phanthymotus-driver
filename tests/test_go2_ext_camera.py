@@ -316,15 +316,17 @@ class CameraInfoTests(unittest.TestCase):
                 self.assertEqual(decl['source'], 'derived-from-K')
         self.probe.assert_called_once_with('test-a')
 
-    def test_depth_and_infrared_share_a_grid_unregistered_to_color(self):
+    def test_depth_and_infrared_share_a_grid_and_id(self):
         self.plugin.dispatch('config', {'instance_id': 'card-a', 'channel': 'depth'})
         depth, _ = self.declaration()
-        self.assertEqual(depth['vendor']['registration_to_color'], 'unknown')
+        # navi goes BLIND on registration_to_color 'unknown'; the ids guard instead.
+        self.assertNotIn('registration_to_color', depth['vendor'])
         self.assertEqual(depth['vendor']['frame_id'], 'robot_a_depth_optical')
         self.assertEqual(depth['pipeline'], ['unitree/go2/ext_camera', 'native_depth'])
         self.plugin.dispatch('config', {'instance_id': 'card-b', 'channel': 'infrared'})
         infrared, _ = self.declaration('card-b')
         self.assertEqual(infrared['pipeline'], ['unitree/go2/ext_camera'])
+        self.assertEqual(infrared['id'], depth['id'])
 
     def test_declared_before_start(self):
         self.plugin.dispatch('config', {'instance_id': 'card-a', 'channel': 'infrared'})

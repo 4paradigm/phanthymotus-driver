@@ -124,11 +124,12 @@ it is streaming. Consumers such as `measure` and `navi` join it by `topic`.
 - Depth and left infrared are the same 640x480 pixel grid and share the id
   `unitree/go2/realsense_stereo`. RealSense color uses
   `unitree/go2/realsense_color` with the intrinsics of the configured RGB
-  resolution. Because the ids differ, `measure` refuses color detections paired
-  with this unregistered depth; detect on infrared instead.
-- Depth/infrared declare `vendor.registration_to_color: unknown` (the value
-  `navi` treats as unregistered) and the message `frame_id`. Depth's pipeline
-  is `["unitree/go2/ext_camera", "native_depth"]`.
+  resolution. Because the ids differ, `navi` and `measure` refuse color
+  detections paired with this unregistered depth; detect on infrared instead.
+- Depth/infrared declare the message `frame_id` but no
+  `vendor.registration_to_color`: `navi` stops as BLIND on `unknown`, while
+  depth is already on the infrared grid, so the id comparison is the guard.
+  Depth's pipeline is `["unitree/go2/ext_camera", "native_depth"]`.
 - A plain USB camera, an RGB size without SDK intrinsics, or a failed probe is
   declared with `K: null`, `source: unknown`; a probe failure is also reported
   as `camera_info_error` and retried on the next `config`/`start`. Streaming is
