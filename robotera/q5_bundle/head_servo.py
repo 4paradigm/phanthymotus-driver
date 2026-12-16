@@ -5,13 +5,12 @@ from __future__ import annotations
 import copy
 import json
 import math
-import queue
 import re
 import threading
 import time
 
 from body_command import get_router
-from common.control import ControlSink
+from common.control import ControlSink, Verdict, parse_descriptor
 from joint_limits import JOINT_LIMITS, limits_for
 from q5_media_bridge import HEAD_ZERO_QUEUE_DEPTH
 
@@ -19,7 +18,7 @@ from q5_media_bridge import HEAD_ZERO_QUEUE_DEPTH
 CARD = "head_servo"
 # Navi port 2 is separate from the chassis velocity stream on port 0.
 INPUT_FORMAT = "control/head_velocity"
-INPUT_TOPIC = "/actucore/navi/head_cmd"
+MAX_SPEED_STEP = 0.05  # rad/s per command
 JOINTS = ("neck_pitch_joint", "neck_yaw_joint")
 TICK_S = 0.05
 MAX_INTEGRATION_S = 0.15
@@ -28,10 +27,6 @@ MAX_OBS_AGE_MS = 600
 MAX_SPEED = (0.20, 0.25)
 MAX_LEAD_RAD = 0.05
 SOFT_MARGIN_RAD = 0.03
-SOFT_LIMITS = {
-    name: (JOINT_LIMITS[name][0] + SOFT_MARGIN_RAD, JOINT_LIMITS[name][1] - SOFT_MARGIN_RAD)
-    for name in JOINTS
-}
 CONFIG_LIMITS = {"max_wy": MAX_SPEED[0], "max_wz": MAX_SPEED[1], "max_lead_deg": math.degrees(MAX_LEAD_RAD)}
 CONFIG_DESCRIPTIONS = {
     "max_wy": "俯仰角速度上限（rad/s）",
@@ -62,16 +57,47 @@ class _RobotInterlocks:
         from xbot_common_interfaces.msg import FaultArray
         from xbot_common_interfaces.srv import StringMessage
 
+        self.executor = executor
         self.node = Node("q5_head_servo")
         self.blocking_fault = None
-        self.node.create_subscription(FaultArray, "/fault_array_agg", self._on_faults, 10)
-        self.client = self.node.create_client(StringMessage, "/teleoperation/service")
-        self.request = StringMessage.Request()
-        self.request.data = json.dumps({"type": "mpc", "message": '{"command":"query"}'})
-        executor.add_node(self.node)
+        try:
+            self.node.create_subscription(FaultArray, "/fault_array_agg", self._on_faults, 10)
+            self.client = self.node.create_client(StringMessage, "/teleoperation/service")
+            self.request = StringMessage.Request()
+            self.request.data = json.dumps({"type": "mpc", "message": '{"command":"query"}'})
+            executor.add_node(self.node)
+        except Exception:
+            self.node.destroy_node()
+            raise
         self.pending = None
-        self.sent_at = float("-inf")
-        self.idle_at = float("-inf")
+        self.sent_at = self.idle_at = float("-inf")
+
+    def reset(self):
+        if self.pending is not None:
+            self.client.remove_pending_request(self.pending)
+            self.pending = None
+        self.sent_at = self.idle_at = float("-inf")
+
+    def prime(self):
+        # ROS spins on a separate thread. Require fresh evidence on each start.
+        self.reset()
+        self.poll(time.monotonic())
+        if self.pending is not None:
+            ready = threading.Event()
+            self.pending.add_done_callback(lambda _: ready.set())
+            if not ready.wait(MPC_MAX_AGE_S):
+                self.reset()
+                raise RuntimeError("Q5 MPC query timed out")
+            self.poll(time.monotonic())
+
+    def close(self):
+        try:
+            self.reset()
+        finally:
+            try:
+                self.executor.remove_node(self.node)
+            finally:
+                self.node.destroy_node()
 
     def poll(self, now):
         if self.pending is not None and self.pending.done():
@@ -116,7 +142,12 @@ class Plugin:
         self._signs = (config.get("pitch_sign", 1), config.get("yaw_sign", 1))
         if type(self._dry_run) is not bool or any(type(v) is not int or v not in (-1, 1) for v in self._signs):
             raise ValueError("dry_run must be boolean and pitch_sign/yaw_sign must be +1 or -1")
-        self._interlocks = _RobotInterlocks(executor) if not self._dry_run and executor is not None else None
+        self._soft_limits = {}
+        for name in JOINTS:
+            bounds = JOINT_LIMITS.get(name)
+            if not bounds or not all(map(math.isfinite, bounds)) or bounds[1] - bounds[0] <= 2 * SOFT_MARGIN_RAD:
+                raise ValueError(f"missing or invalid Q5 URDF limits for {name}")
+            self._soft_limits[name] = (bounds[0] + SOFT_MARGIN_RAD, bounds[1] - SOFT_MARGIN_RAD)
         self._descriptor = {
             "control_interface": "motus.control/1",
             "mode": "twist",
@@ -128,7 +159,7 @@ class Plugin:
                 "lower": [0.0] * 4 + [-v for v in MAX_SPEED],
                 "upper": [0.0] * 4 + list(MAX_SPEED),
                 "min_magnitude": [0.0] * 6,
-                "max_delta_per_step": [TICK_S] * 6,
+                "max_delta_per_step": [MAX_SPEED_STEP] * 6,
                 "zero_immediate": True,
             },
             "rate": {"expected_hz": 1 / TICK_S, "max_hz": 1 / TICK_S,
@@ -137,14 +168,17 @@ class Plugin:
             "force_torque": None,
             "dry_run": self._dry_run,
         }
-        self._settings = dict(CONFIG_LIMITS)
-        self._settings, self._descriptor = self._candidate(config)
+        self._settings, self._descriptor, _ = self._candidate(config, CONFIG_LIMITS)
+        self._interlocks = _RobotInterlocks(executor) if not self._dry_run and executor is not None else None
+        self._events = []
+        self._watchdog_hold = False
+        self._fault = ""
         self._last_twist = (0.0,) * 6
         self._lock = threading.Lock()
         self._shutdown = threading.Event()
         self._worker = None
         self._state = "idle"
-        self._topic = INPUT_TOPIC
+        self._topic = None
         self._session = None
         self._session_number = 0
         self._subscription = "inactive"
@@ -159,8 +193,23 @@ class Plugin:
         self._reason = ""
         self._last_verdict = None
 
-    def _candidate(self, args):
-        settings = self._settings.copy()
+    def _announce(self, event, reason=""):
+        entry = {"event": event, "state": self._state, "reason": reason, "ts_ms": int(time.time() * 1000)}
+        self._events.append(entry)
+        del self._events[:-32]
+        try:
+            print(f"[head_servo] {event} {reason}", flush=True)
+        except OSError:
+            pass  # A closed log pipe must not interrupt a hold or lease release.
+        notify = getattr(self._client, "on_activity", None)
+        if callable(notify):
+            try:
+                notify(dict(entry))
+            except Exception as exc:
+                entry["notification_error"] = str(exc)
+
+    def _candidate(self, args, defaults=None):
+        settings = (self._settings if defaults is None else defaults).copy()
         for key, ceiling in CONFIG_LIMITS.items():
             value = args.get(key, settings[key])
             if type(value) not in (int, float) or not 0 < value <= ceiling:
@@ -170,15 +219,15 @@ class Plugin:
         speeds = [settings["max_wy"], settings["max_wz"]]
         descriptor["limits"]["lower"][4:] = [-v for v in speeds]
         descriptor["limits"]["upper"][4:] = speeds
-        return settings, descriptor
+        return settings, descriptor, parse_descriptor(descriptor)
 
     def _configure(self, args):
         unknown = args.keys() - CONFIG_LIMITS.keys() - {"instance_id"}
         if unknown:
             raise ValueError(f"unsupported head_servo settings: {sorted(unknown)}")
-        settings, descriptor = self._candidate(args)
+        settings, descriptor, parsed = self._candidate(args)
         if self._sink is not None:
-            self._sink.reconfigure(descriptor)
+            self._sink.reconfigure(parsed)
             # Keep the slew baseline inside tighter bounds without resetting sequence or TTL.
             upper = descriptor["limits"]["upper"]
             self._last_twist = tuple(_clamp(v, -cap, cap) for v, cap in zip(self._last_twist, upper))
@@ -204,15 +253,18 @@ class Plugin:
                 "properties": {
                     "action": {"type": "string", "enum": ["start", "pause", "resume", "stop", "info", "config"]},
                     **fields,
-                    "input_topic": {"type": "string", "default": INPUT_TOPIC},
+                    "input_topic": {"type": "string", "description": "画布连接的头部角速度话题"},
+                    "input_topics": {"type": "array", "items": {"type": "string"},
+                                     "minItems": 1, "maxItems": 1},
                 },
-                "x-resource": ["head"],
+                # All direct body cards share one Q5 publisher lease.
+                "x-resource": ["head", "arm_l", "arm_r", "waist", "leg"],
                 "x-is-dangerous": True,
                 "x-hooks": {"on_interrupt_motion": {"action": "pause"},
                             "on_interrupt_all": {"action": "pause"}},
                 "x-action-params": {
                     "config": {"params": list(CONFIG_LIMITS), "description": "调整头部角速度和领先角度上限"},
-                    "start": {"params": ["input_topic", *CONFIG_LIMITS], "description": "订阅头部速度话题"},
+                    "start": {"params": ["input_topic", "input_topics", *CONFIG_LIMITS], "description": "订阅头部速度话题"},
                     "pause": {"params": [], "description": "暂停并保持当前位置"},
                     "resume": {"params": [], "description": "重新获取控制权并恢复订阅"},
                     "stop": {"params": [], "description": "停止速度订阅并释放控制权"},
@@ -232,6 +284,10 @@ class Plugin:
             self._deactivate("idle")
         if self._worker is not None:
             self._worker.join()
+        with self._lock:
+            if self._interlocks is not None:
+                self._interlocks.close()
+                self._interlocks = None
 
     def dispatch(self, action, args):
         with self._lock:
@@ -239,22 +295,26 @@ class Plugin:
                 if action == "start":
                     if self._state != "idle":
                         raise ValueError("head_servo already started")
-                    if "dry_run" in args:
-                        raise ValueError("dry_run is fixed by the Q5 bundle configuration")
-                    supplied_topics = args.get("input_topics") or []
-                    if not isinstance(supplied_topics, list):
-                        raise ValueError("input_topics must be an array")
-                    topic = args.get("input_topic") or (supplied_topics[0] if supplied_topics else INPUT_TOPIC)
+                    unknown = args.keys() - CONFIG_LIMITS.keys() - {"instance_id", "input_topic", "input_topics"}
+                    if unknown:
+                        raise ValueError(f"unsupported start settings: {sorted(unknown)}")
+                    topics = args.get("input_topics", [])
+                    if not isinstance(topics, list) or len(topics) > 1:
+                        raise ValueError("head_servo accepts exactly one input topic")
+                    topic = args.get("input_topic") or (topics[0] if topics else None)
                     if not isinstance(topic, str) or TOPIC_PATTERN.fullmatch(topic) is None:
-                        raise ValueError("input_topic must be an absolute ROS topic")
+                        raise ValueError("connect head_servo to an absolute input_topic before starting")
+                    if topics and topic != topics[0]:
+                        raise ValueError("input_topic and input_topics disagree")
                     self._activate(topic, args)
                 elif action == "config":
                     self._configure(args)
                 elif action == "resume":
-                    if self._state == "paused":
-                        self._activate(self._topic, {})
+                    if self._state != "paused":
+                        raise ValueError("resume requires a paused head_servo")
+                    self._activate(self._topic, {})
                 elif action == "pause":
-                    if self._state == "running":
+                    if self._state in ("loading", "running"):
                         self._deactivate("paused")
                 elif action == "stop":
                     self._deactivate("idle")
@@ -264,18 +324,27 @@ class Plugin:
                 # Agent Core uses state, not ok, to detect a failed project start.
                 return {"ok": False, "state": "error", "servo_state": self._state,
                         "error": str(exc), "message": str(exc)}
+            stop_failed = action in ("pause", "stop") and (
+                self._hold_status == "blocked" or self._subscription == "unsubscribe_failed"
+            )
+            port = {"format": INPUT_FORMAT}
+            if self._topic:
+                port["topic"] = self._topic
             return {
-                "ok": action not in ("pause", "stop") or (
-                    self._hold_status != "blocked" and self._subscription != "unsubscribe_failed"
-                ),
+                "ok": self._state != "error" and not stop_failed,
+                "error": self._fault if self._state == "error" else "",
+                "fault_reason": self._fault, "events": copy.deepcopy(self._events),
+                "holding_state": "watchdog" if self._watchdog_hold else self._state,
                 "state": self._state, "dry_run": self._dry_run,
                 "config": self._settings.copy(),
                 "input_topic": self._topic,
-                "topic_in": [{"topic": self._topic, "format": INPUT_FORMAT}],
+                "topic_in": [port],
+                "message": "等待头部控制话题订阅就绪" if self._state == "loading" else self._reason,
+                "activity": dict(self._events[-1]) if self._events else None,
                 "control_interface": copy.deepcopy(self._descriptor),
                 "subscription": self._subscription, "hold_status": self._hold_status,
                 "joint_limits_rad": limits_for(JOINTS),
-                "soft_limits_rad": dict(SOFT_LIMITS),
+                "soft_limits_rad": dict(self._soft_limits),
                 "actual_rad": self._feedback(),
                 "target_rad": dict(self._target) if self._target is not None else None,
                 "last_verdict": self._last_verdict, "reason": self._reason,
@@ -283,35 +352,32 @@ class Plugin:
                 "sink": self._sink.stats() if self._sink is not None else None,
             }
 
-    def _configure_bridge(self, topic, session):
-        try:
-            return self._bridge.configure_head_servo(topic, session)
-        except queue.Full as exc:
-            raise RuntimeError("Q5 head_servo bridge command queue is full") from exc
-
     def _activate(self, topic, args):
-        settings, descriptor = self._candidate(args)
+        settings, descriptor, parsed = self._candidate(args)
         if self._shutdown.is_set() or self._bridge is None:
             raise RuntimeError("Q5 Domain-42 bridge is unavailable")
         self._session_number += 1
         session = self._session_number
         sink = ControlSink(
-            descriptor, self._apply, on_watchdog=self._watchdog, on_abort=self._watchdog,
+            parsed, self._apply, on_watchdog=self._watchdog, on_abort=self._watchdog,
             max_ttl_ms=WATCHDOG_MS, future_tolerance_ms=100, min_stamp_ms=int(time.time() * 1000),
             require_observation=True, require_live_lease=True, hold_on_command_expiry=True,
         )
         sink.rebase([0.0] * 6)
         if not self._dry_run:
+            if self._interlocks is None:
+                raise RuntimeError("Q5 interlocks unavailable")
+            self._interlocks.prime()
             self._check_hardware(time.monotonic())
             if not self._router.acquire(CARD):
                 raise RuntimeError("another Q5 body card owns the command publisher")
         try:
-            if not self._configure_bridge(topic, session):
+            if not self._bridge.configure_head_servo(topic, session):
                 raise RuntimeError("Q5 Domain-42 bridge is unavailable")
-        except Exception:
+        except Exception as exc:
             if not self._dry_run:
                 self._router.release(CARD)
-            raise
+            raise RuntimeError(f"head_servo subscription failed: {exc}") from exc
         self._settings, self._descriptor = settings, descriptor
         self._last_twist = (0.0,) * 6
         self._topic, self._session, self._sink = topic, session, sink
@@ -319,40 +385,60 @@ class Plugin:
         self._subscription_deadline = time.monotonic() + SUBSCRIPTION_TIMEOUT_S
         self._target = self._last_apply = self._last_verdict = None
         self._hold_status = "not_needed"
-        self._reason, self._state = "", "running"
+        self._ready_event = "resumed" if self._state == "paused" else "started"
+        self._fault = self._reason = ""
+        self._state = "loading"
+        self._announce("loading", topic)
 
     def _deactivate(self, state):
-        if self._state == "running":
+        previous = self._state
+        if previous in ("running", "loading"):
             try:
                 self._hold()
             except Exception as exc:
                 self._hold_status = "blocked"
-                self._reason = f"hold blocked: {exc}"
+                self._reason = "; ".join(filter(None, (self._fault, f"hold blocked: {exc}")))
             finally:
                 if not self._dry_run:
                     self._router.release(CARD)
                 try:
-                    self._configure_bridge(None, None)
-                except (ValueError, RuntimeError, OSError) as exc:
+                    if not self._bridge.configure_head_servo(None, None):
+                        raise RuntimeError("bridge unavailable")
+                except Exception as exc:
                     self._subscription = "unsubscribe_failed"
                     self._reason = "; ".join(filter(None, (self._reason, f"bridge unsubscribe failed: {exc}")))
         self._state, self._session, self._sink = state, None, None
+        self._watchdog_hold = False
+        if previous != state and state != "error":
+            self._announce("stopped" if state == "idle" else state, self._reason)
         if state == "idle":
-            self._topic = INPUT_TOPIC
+            self._topic = None
         if self._subscription in ("pending", "ready"):
             self._subscription = "inactive"
         self._target = self._last_apply = None
         self._moving_axes = (False, False)
         self._needs_hold = False
 
-    def _feedback(self):
+    def _feedback(self, *, required=False):
         snap = self._client.snapshot()
         age = snap.get("age_ms")
-        positions = snap.get("joints", {})
-        if not snap.get("fresh") or age is None or not 0 <= age <= FEEDBACK_AGE_MS:
-            return None
-        if any(name not in positions or not math.isfinite(positions[name])
-               or not JOINT_LIMITS[name][0] <= positions[name] <= JOINT_LIMITS[name][1] for name in JOINTS):
+        positions = snap.get("joints") or {}
+        problem = None
+        if not snap.get("fresh") or type(age) not in (int, float) or not 0 <= age <= FEEDBACK_AGE_MS:
+            problem = f"stale Q5 neck feedback (age_ms={age})"
+        else:
+            for name in JOINTS:
+                value = positions.get(name)
+                lo, hi = JOINT_LIMITS[name]
+                if type(value) not in (int, float) or not math.isfinite(value):
+                    problem = f"missing or invalid feedback for {name}"
+                    break
+                if not lo <= value <= hi:
+                    problem = f"{name} feedback {value} rad outside [{lo}, {hi}]"
+                    break
+        if problem:
+            if required:
+                raise RuntimeError(problem)
             return None
         return {name: positions[name] for name in JOINTS}
 
@@ -373,12 +459,9 @@ class Plugin:
             raise RuntimeError("Q5 body publisher could not be verified")
         if any(p["node_name"] != "mpc_policy_node" for p in graph["other_publishers"]):
             raise RuntimeError("another publisher is present on the Q5 body command topic")
-        if self._state == "running" and graph["active_owner"] != CARD:
+        if self._state in ("loading", "running") and graph["active_owner"] != CARD:
             raise RuntimeError("Q5 body command ownership was lost")
-        feedback = self._feedback()
-        if feedback is None:
-            raise RuntimeError("fresh feedback for both Q5 neck joints is required")
-        return feedback
+        return self._feedback(required=True)
 
     def _publish(self, positions):
         if not self._router.publish(positions):
@@ -387,8 +470,10 @@ class Plugin:
 
     def _apply(self, values, _gripper):
         now = time.monotonic()
-        actual = self._feedback() if self._dry_run else self._check_hardware(now)
-        actual = actual or self._target or dict.fromkeys(JOINTS, 0.0)
+        if self._dry_run:
+            actual = self._feedback() or self._target or dict.fromkeys(JOINTS, 0.0)
+        else:
+            actual = self._check_hardware(now)
         self._last_twist = tuple(values)
         if values[4] == values[5] == 0.0:
             self._hold(actual)
@@ -401,7 +486,7 @@ class Plugin:
         target = {}
         for name, speed, sign, was_moving in zip(JOINTS, values[4:], self._signs, self._moving_axes):
             position = actual[name]
-            lo, hi = SOFT_LIMITS[name]
+            lo, hi = self._soft_limits[name]
             # Inside the margin, allow holding or moving inward at the commanded
             # rate without forcing a jump to the soft boundary.
             lo = max(min(lo, position), position - lead)
@@ -435,13 +520,16 @@ class Plugin:
         self._last_twist = (0.0,) * 6
         self._sink.rebase(self._last_twist)
         self._last_verdict, self._reason = "hold", "command stream timed out"
+        if not self._watchdog_hold:
+            self._watchdog_hold = True
+            self._announce("watchdog_hold", self._reason)
 
     def _poll(self):
+        if self._state not in ("loading", "running"):
+            return
         now = time.monotonic()
         if self._interlocks is not None:
             self._interlocks.poll(now)
-        if self._state != "running":
-            return
         self._subscription = self._bridge.head_servo_subscription(self._session)
         if self._subscription == "pending" and now >= self._subscription_deadline:
             self._subscription = "timeout"
@@ -449,21 +537,31 @@ class Plugin:
             return
         if self._subscription != "ready":
             raise RuntimeError(f"head_servo input subscription {self._subscription}")
-        if not self._dry_run:
-            self._check_hardware(now)
-        self._sink.tick()
+        outcome = self._sink.tick()
+        if outcome is not None and outcome.verdict == Verdict.ABORTED:
+            self._announce("watchdog_stood_down", outcome.reason)
+        # _apply checks hardware before publishing. Also check quiet ticks
+        # and rejected packets without querying the graph twice per command.
+        if not self._drain() and not self._dry_run:
+            self._check_hardware(time.monotonic())
+        if self._state == "loading":
+            self._state = "running"
+            self._announce(self._ready_event, self._topic)
+
+    def _drain(self):
         for _ in range(HEAD_ZERO_QUEUE_DEPTH + 1):
             command = self._bridge.pop_head_command(self._session)
             if command is None:
-                return
+                return False
             data, stop_order = command
             applied = self._submit_command(data)
             if stop_order is None:
-                return
+                return applied
             if applied:
                 if not self._bridge.confirm_head_stop(self._session, stop_order):
                     raise RuntimeError("could not discard motion queued before the head_servo stop")
-                return
+                return True
+        return False
 
     def _submit_command(self, data):
         self._counts["received"] += 1
@@ -478,6 +576,9 @@ class Plugin:
             self._last_verdict, self._reason = "rejected", "head_servo has no gripper input"
             return False
         outcome = self._sink.submit(payload)
+        if outcome.applied and self._watchdog_hold and any(outcome.values):
+            self._watchdog_hold = False
+            self._announce("watchdog_recovered")
         self._last_verdict = outcome.verdict.value
         self._reason = outcome.reason or ""
         return outcome.applied
@@ -488,9 +589,9 @@ class Plugin:
                 try:
                     self._poll()
                 except Exception as exc:
-                    self._reason = str(exc)
-                    if self._state == "running":
-                        self._deactivate("paused")
+                    self._fault = self._reason = str(exc)
+                    self._announce("fault", self._fault)
+                    self._deactivate("error" if self._state == "loading" else "paused")
 
 
 def make_plugin(config, namespace, executor, client):

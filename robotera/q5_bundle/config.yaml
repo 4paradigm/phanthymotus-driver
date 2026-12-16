@@ -132,7 +132,7 @@ plugins:
   head_servo:
     enabled: true
     dry_run: false
-    pitch_sign: 1  # Verify the physical axes during the first motion test.
+    pitch_sign: 1  # Positive pitch points down.
     yaw_sign: 1
   leg_control:
     enabled: true

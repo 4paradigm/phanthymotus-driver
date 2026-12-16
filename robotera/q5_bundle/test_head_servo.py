@@ -1,0 +1,630 @@
+import json
+import math
+import multiprocessing as mp
+from types import SimpleNamespace
+
+import pytest
+
+import head_servo
+from common.control import parse_descriptor
+from q5_media_bridge import HEAD_ZERO_QUEUE_DEPTH, _HeadServoInbox
+from q5_sdk_client import Q5SdkClient
+
+
+WIRE = {"input_topic": "/producer/head"}
+
+
+@pytest.fixture
+def rig(monkeypatch):
+    clock = SimpleNamespace(wall=1000.0, mono=10.0)
+    monkeypatch.setattr(head_servo.time, "time", lambda: clock.wall)
+    monkeypatch.setattr(head_servo.time, "monotonic", lambda: clock.mono)
+    bridge = SimpleNamespace(inbox=[], configured=[], subscription="ready")
+
+    def configure(topic, session):
+        bridge.configured.append((topic, session))
+        return True
+
+    bridge.configure_head_servo = configure
+    bridge.head_servo_subscription = lambda session: bridge.subscription
+    bridge.pop_head_command = lambda session: (bridge.inbox.pop(0), None) if bridge.inbox else None
+
+    class Router:
+        owner = None
+
+        def __init__(self):
+            self.messages = []
+
+        def status(self):
+            return dict(ros_publisher_available=True, endpoint_query_available=True,
+                        same_name_publisher_count=1, other_publishers=[], active_owner=self.owner)
+
+        def acquire(self, owner):
+            if self.owner is not None:
+                return False
+            self.owner = owner
+            return True
+
+        def release(self, owner):
+            if self.owner == owner:
+                self.owner = None
+
+        def publish(self, positions):
+            self.messages.append(dict(positions))
+            return True
+
+    router = Router()
+    joints = dict(zip(head_servo.JOINTS, (0.12, -0.18)))
+    robot = {"state": 4, "age_ms": 50, "fresh": True, "lifecycle": "active"}
+    client = SimpleNamespace(
+        _q5_body_command_router=router, head_servo_bridge=bridge,
+        snapshot=lambda: dict(joints=joints, fresh=True, age_ms=10),
+        sensor_snapshot=lambda name: robot, get_lifecycle_state=lambda *, max_age_s: robot["lifecycle"],
+    )
+
+    def make(dry_run=True, **config):
+        plugin = head_servo.Plugin({"dry_run": dry_run, **config}, "test", None, client)
+        if not dry_run:
+            plugin._interlocks = SimpleNamespace(
+                idle=lambda now: True, poll=lambda now: None, blocking_fault=None,
+                prime=lambda: None, close=lambda: None)
+        return plugin
+
+    def tick(plugin, values=None, *, seq=1, age_ms=0, obs_age_ms=0, dt=0.06, ttl_ms=100):
+        clock.mono += dt
+        clock.wall += dt
+        if values is not None:
+            now = int(clock.wall * 1000)
+            message = {
+                "schema": "motus.control/1", "mode": "twist", "dof": 6, "values": values,
+                "seq": seq, "ttl_ms": ttl_ms, "source": "test",
+                "stamp_ms": now - age_ms,
+            }
+            if obs_age_ms is not None:
+                message["obs_stamp_ms"] = now - obs_age_ms
+            bridge.inbox.append(json.dumps(message))
+        plugin._poll()
+
+    return SimpleNamespace(make=make, tick=tick, router=router, joints=joints, robot=robot,
+                           bridge=bridge, clock=clock)
+
+
+def test_config_schema_start_and_resume(rig):
+    plugin = rig.make(max_wy=0.12)
+    tool = plugin.get_tool()
+    schema = tool["inputSchema"]
+    assert "config" in schema["properties"]["action"]["enum"]
+    for key in ("max_wy", "max_wz", "max_lead_deg"):
+        assert key in schema["x-action-params"]["start"]["params"]
+        assert key in schema["x-action-params"]["config"]["params"]
+        assert "default" not in schema["properties"][key]
+    assert tool["configSchema"]["properties"]["max_wy"]["default"] == 0.12
+    result = plugin.dispatch("start", {**WIRE, "max_wz": 0.15, "max_lead_deg": 1.0})
+    assert result["config"] == {"max_wy": 0.12, "max_wz": 0.15, "max_lead_deg": 1.0}
+    assert result["control_interface"]["limits"]["lower"][4:] == [-0.12, -0.15]
+    plugin.dispatch("pause", {})
+    assert plugin.dispatch("config", {"max_wy": 0.08, "instance_id": "q5"})["ok"]
+    result = plugin.dispatch("resume", {})
+    assert result["control_interface"]["limits"]["upper"][4:] == [0.08, 0.15]
+
+
+@pytest.mark.parametrize("bad", [
+    {"max_wy": True}, {"max_wy": 0.201}, {"max_wz": 0.251}, {"max_wz": 0},
+    {"max_lead_deg": 2.87}, {"max_lead_deg": -1}, {"max_wz": float("nan")},
+    {"max_wz": float("inf")}, {"max_wz": "0.1"},
+])
+def test_invalid_config_is_atomic(rig, bad):
+    plugin = rig.make()
+    before = plugin.dispatch("info", {})
+    args = {"max_wy": 0.1, **bad}
+    assert not plugin.dispatch("start", {**WIRE, **args})["ok"]
+    assert not rig.bridge.configured
+    assert plugin.dispatch("start", WIRE)["ok"]
+    assert not plugin.dispatch("config", args)["ok"]
+    assert not plugin.dispatch("config", {"dry_run": False})["ok"]
+    after = plugin.dispatch("info", {})
+    assert after["config"] == before["config"]
+    assert after["control_interface"] == before["control_interface"]
+
+
+def test_start_cannot_silently_ignore_dry_run_request(rig):
+    plugin = rig.make(dry_run=False)
+    assert not plugin.dispatch("start", {**WIRE, "dry_run": True})["ok"]
+    assert not rig.bridge.configured and rig.router.owner is None
+
+
+def test_failed_subscription_does_not_commit_start_settings(rig):
+    plugin = rig.make()
+    rig.bridge.configure_head_servo = lambda topic, session: False
+    failed = plugin.dispatch("start", {**WIRE, "max_wy": 0.1, "instance_id": "q5"})
+    assert not failed["ok"] and failed["state"] == "error" and failed["error"]
+    assert failed["servo_state"] == "idle"
+    assert plugin.dispatch("info", {})["config"]["max_wy"] == 0.20
+
+
+def test_live_config_rejects_stale_navi_limits_without_resetting_session(rig):
+    plugin = rig.make(dry_run=False)
+    plugin.dispatch("start", WIRE)
+    move = [0, 0, 0, 0, 0.20, -0.25]
+    for seq in range(1, 4):
+        rig.tick(plugin, move, seq=seq)
+    previous = rig.router.messages[-1]
+    result = plugin.dispatch("config", {"max_wy": 0.02, "max_wz": 0.03})
+    assert result["ok"] and len(rig.bridge.configured) == 1
+    assert rig.router.owner == "head_servo" and len(rig.router.messages) == 3
+    rig.tick(plugin, move, seq=3, dt=0.01)
+    assert plugin.dispatch("info", {})["last_verdict"] == "dropped"
+    rig.tick(plugin, move, seq=4, dt=0.01)
+    info = plugin.dispatch("info", {})
+    assert info["last_verdict"] == "rejected" and info["reason"]
+    assert len(rig.router.messages) == 3 and info["target_rad"] == previous
+    move = [0, 0, 0, 0, 0.02, -0.03]
+    rig.tick(plugin, move, seq=5, dt=0.04)
+    pitch, yaw = head_servo.JOINTS
+    assert rig.router.messages[-1] == pytest.approx({
+        pitch: previous[pitch] + 0.02 * 0.06, yaw: previous[yaw] - 0.03 * 0.06,
+    })
+    assert plugin.dispatch("config", {"max_lead_deg": 0.1})["ok"]
+    rig.tick(plugin, move, seq=6)
+    lead = math.radians(0.1)
+    assert rig.router.messages[-1] == pytest.approx({
+        pitch: rig.joints[pitch] + lead, yaw: rig.joints[yaw] - lead,
+    })
+    rig.tick(plugin, [0] * 6, seq=7)
+    assert rig.router.messages[-1] == rig.joints
+
+
+def test_navi_head_port_and_topic_lifecycle(rig):
+    plugin = rig.make()
+    tool = plugin.get_tool()
+    assert [port["format"] for port in tool["topic_in"]] == ["control/head_velocity"]
+    assert "default" not in tool["inputSchema"]["properties"]["input_topic"]
+    assert "input_topics" in tool["inputSchema"]["properties"]
+    assert set(tool["inputSchema"]["x-resource"]) == {"head", "arm_l", "arm_r", "leg", "waist"}
+    for args in ({}, {"input_topic": "relative"}, {"input_topics": ["/a", "/b"]},
+                 {**WIRE, "input_topics": ["/other"]}, {**WIRE, "typo": 1}):
+        assert plugin.dispatch("start", args)["state"] == "error"
+    assert not plugin.dispatch("resume", {})["ok"]
+    assert not rig.bridge.configured
+    info = plugin.dispatch("info", {})
+    assert info["topic_in"] == [{"format": "control/head_velocity"}]
+    assert info["control_interface"]["limits"]["min_magnitude"] == [0.0] * 6
+    for args in ({"input_topics": ["/custom/head"]},
+                 {"input_topic": "/custom/head", "input_topics": ["/custom/head"]}):
+        result = plugin.dispatch("start", args)
+        assert result["topic_in"] == [{"topic": "/custom/head", "format": "control/head_velocity"}]
+        plugin.dispatch("pause", {})
+        plugin.dispatch("resume", {})
+        assert rig.bridge.configured[-1][0] == "/custom/head"
+        assert plugin.dispatch("stop", {})["topic_in"] == info["topic_in"]
+
+
+def test_dry_run_negotiates_and_rejects_disabled_and_expired_axes(rig):
+    plugin = rig.make()
+    descriptor = parse_descriptor(plugin.dispatch("info", {})["control_interface"])
+    assert descriptor.upper[:4] == descriptor.lower[:4] == (0.0,) * 4
+    assert plugin.dispatch("start", {"input_topics": ["/producer/head"]})["state"] == "loading"
+    assert rig.bridge.configured[-1][0] == "/producer/head"
+    rig.tick(plugin, [0.1, 0, 0, 0, 0, 0])
+    assert plugin.dispatch("info", {})["last_verdict"] == "rejected"
+    rig.tick(plugin, [0, 0, 0, 0, 0.1, 0], seq=2, age_ms=110, dt=0.2)
+    assert plugin.dispatch("info", {})["last_verdict"] == "dropped"
+    rig.tick(plugin, [0, 0, 0, 0, 0.1, 0.2], seq=3)
+    info = plugin.dispatch("info", {})
+    assert info["counts"]["dry_run"] == 1
+    assert info["target_rad"] == pytest.approx({"neck_pitch_joint": 0.1225, "neck_yaw_joint": -0.1775})
+    assert rig.router.owner is None and rig.router.messages == []
+
+
+def test_hardware_uses_both_neck_joints_and_holds_on_zero_and_watchdog(rig):
+    plugin = rig.make(False, pitch_sign=-1)
+    assert plugin.dispatch("start", WIRE)["ok"]
+    assert rig.router.owner == "head_servo"
+    for seq in range(1, 13):
+        rig.tick(plugin, [0, 0, 0, 0, 0.2, 0.25], seq=seq)
+    assert rig.router.messages[0] == pytest.approx({"neck_pitch_joint": 0.1175, "neck_yaw_joint": -0.1775})
+    assert rig.router.messages[-1] == pytest.approx({"neck_pitch_joint": 0.07, "neck_yaw_joint": -0.13})
+    rig.tick(plugin, [0] * 6, seq=13)
+    assert rig.router.messages[-1] == rig.joints
+    rig.tick(plugin, [0, 0, 0, 0, 0.15, 0], seq=14)
+    rig.joints["neck_pitch_joint"] -= 0.006
+    rig.tick(plugin, dt=0.6)
+    assert rig.router.messages[-1] == rig.joints
+    assert plugin.dispatch("info", {})["last_verdict"] == "hold"
+    assert plugin.dispatch("info", {})["events"][-1]["event"] == "watchdog_hold"
+    rig.tick(plugin, [0, 0, 0, 0, -0.2, 0], seq=15)
+    assert rig.router.messages[-1]["neck_pitch_joint"] == pytest.approx(rig.joints["neck_pitch_joint"] + 0.0025)
+    assert plugin.dispatch("info", {})["events"][-1]["event"] == "watchdog_recovered"
+    assert plugin.dispatch("pause", {})["state"] == "paused"
+    assert rig.router.owner is None and rig.bridge.configured[-1] == (None, None)
+
+
+@pytest.mark.parametrize(("observation_age", "verdict", "reason"), [
+    (None, "rejected", "obs_stamp_ms"),
+    (head_servo.MAX_OBS_AGE_MS + 1, "dropped", "observation"),
+])
+def test_fresh_command_with_invalid_observation_cannot_move_the_head(rig, observation_age, verdict, reason):
+    plugin = rig.make(False)
+    assert plugin.dispatch("start", WIRE)["ok"]
+    move = [0, 0, 0, 0, 0, 0.1]
+
+    rig.tick(plugin, move, obs_age_ms=observation_age)
+
+    info = plugin.dispatch("info", {})
+    assert info["last_verdict"] == verdict
+    assert reason in info["reason"]
+    assert rig.router.messages == []
+    rig.tick(plugin, move, seq=2)
+    assert len(rig.router.messages) == 1
+    rig.tick(plugin, [0] * 6, seq=3)
+    assert rig.router.messages[-1] == rig.joints
+    assert plugin.dispatch("info", {})["hold_status"] == "sent"
+
+
+def test_start_and_resume_enforce_mpc_and_ownership(rig):
+    plugin = rig.make(False)
+    plugin._interlocks.idle = lambda now: False
+    assert not plugin.dispatch("start", WIRE)["ok"]
+    plugin._interlocks.idle = lambda now: True
+    first = plugin.dispatch("start", WIRE)
+    assert first["state"] == "loading"
+    rig.tick(plugin)
+    assert plugin.dispatch("info", {})["state"] == "running"
+    first_session = rig.bridge.configured[-1][1]
+    assert not plugin.dispatch("start", WIRE)["ok"] and rig.router.owner == "head_servo"
+    assert plugin.dispatch("pause", {})["ok"]
+    assert rig.router.acquire("head_control")
+    assert not plugin.dispatch("resume", {})["ok"]
+    rig.router.release("head_control")
+    assert plugin.dispatch("resume", {})["ok"]
+    assert rig.bridge.configured[-1][1] != first_session
+    rig.tick(plugin, [0, 0, 0, 0, 0.2, 0.2])
+    rig.robot["state"] = 7
+    waits = iter((False, True))
+    plugin._shutdown.wait = lambda timeout: next(waits)
+    plugin._run()
+    info = plugin.dispatch("info", {})
+    assert info["state"] == "paused" and "fresh ACTIVE" in info["reason"]
+    assert "fresh ACTIVE" in info["fault_reason"] and "hold blocked" in info["reason"]
+    assert info["hold_status"] == "blocked"
+    assert len(rig.router.messages) == 1
+    assert rig.router.owner is None
+
+
+def test_ten_hertz_integrates_elapsed_time_and_zero_axis_stays_anchored(rig):
+    plugin = rig.make(False)
+    assert plugin.dispatch("start", WIRE)["ok"]
+    for seq in range(1, 4):
+        rig.tick(plugin, [0, 0, 0, 0, 0.1, 0.1], seq=seq, dt=0.1, ttl_ms=200)
+    assert rig.router.messages[-1]["neck_pitch_joint"] == pytest.approx(0.1425)
+    rig.tick(plugin, [0, 0, 0, 0, 0, 0.1], seq=4, dt=0.1, ttl_ms=200)
+    rig.joints["neck_pitch_joint"] += 0.02
+    rig.tick(plugin, [0, 0, 0, 0, 0, 0.1], seq=5, dt=0.1, ttl_ms=200)
+    assert rig.router.messages[-1]["neck_pitch_joint"] == pytest.approx(0.12)
+
+
+@pytest.mark.parametrize(("joint", "axis", "direction", "limit"), [
+    ("neck_pitch_joint", 4, -1, -0.26),
+    ("neck_pitch_joint", 4, 1, 0.70),
+    ("neck_yaw_joint", 5, -1, -0.79),
+    ("neck_yaw_joint", 5, 1, 0.79),
+])
+def test_servo_target_stops_before_hard_limit(rig, joint, axis, direction, limit):
+    limit -= direction * 0.03
+    rig.joints[joint] = limit - direction * 0.001
+    plugin = rig.make(False)
+    assert plugin.dispatch("start", WIRE)["ok"]
+    values = [0.0] * 6
+    values[axis] = direction * 0.1
+
+    for seq in range(1, 4):
+        rig.tick(plugin, values, seq=seq)
+
+    assert [message[joint] for message in rig.router.messages] == [limit] * 3
+    assert plugin.dispatch("info", {})["soft_limits_rad"][joint][(direction + 1) // 2] == limit
+
+
+@pytest.mark.parametrize(("joint", "axis", "direction", "position"), [
+    ("neck_pitch_joint", 4, -1, -0.2599925994873047),
+    ("neck_pitch_joint", 4, 1, 0.69999),
+    ("neck_yaw_joint", 5, -1, -0.78999),
+    ("neck_yaw_joint", 5, 1, 0.78999),
+])
+def test_inside_margin_hold_or_return_gradually(rig, joint, axis, direction, position):
+    rig.joints[joint] = position
+    plugin = rig.make(False, max_lead_deg=0.1)
+    assert plugin.dispatch("start", WIRE)["ok"]
+    values = [0.0] * 6
+    values[axis] = direction * 0.05
+    rig.tick(plugin, values)
+    assert rig.router.messages[-1][joint] == position
+    rig.tick(plugin, [0.0] * 6, seq=2)
+    assert rig.router.messages[-1][joint] == position
+    values[axis] = -direction * 0.02
+    rig.tick(plugin, values, seq=3)
+    assert rig.router.messages[-1][joint] == pytest.approx(position - direction * 0.001)
+    rig.tick(plugin, values, seq=4)
+    assert rig.router.messages[-1][joint] == pytest.approx(position - direction * math.radians(0.1))
+
+
+def test_soft_margin_does_not_relax_hard_feedback_limits(rig):
+    rig.joints["neck_pitch_joint"] = -0.26001
+    plugin = rig.make(False)
+    assert not plugin.dispatch("start", WIRE)["ok"]
+    assert not rig.router.messages
+
+
+@pytest.mark.parametrize("subscription", ["failed", "bridge_exited", "pending"])
+def test_subscription_failure_or_timeout_releases_body_lease(rig, subscription):
+    plugin = rig.make(False)
+    rig.bridge.subscription = "pending"
+    assert plugin.dispatch("start", WIRE)["subscription"] == "pending"
+    rig.tick(plugin, [0, 0, 0, 0, 0.1, 0.1])
+    assert rig.router.messages == []
+    rig.bridge.subscription = subscription
+    if subscription == "pending":
+        rig.clock.mono += head_servo.SUBSCRIPTION_TIMEOUT_S
+    waits = iter((False, True))
+    plugin._shutdown.wait = lambda timeout: next(waits)
+    plugin._run()
+    info = plugin.dispatch("info", {})
+    assert info["state"] == "error" and not info["ok"] and info["error"]
+    assert info["subscription"] == ("timeout" if subscription == "pending" else subscription)
+    assert rig.router.owner is None and rig.router.messages == []
+
+
+def test_invalid_gripper_payload_does_not_pause_the_controller(rig):
+    plugin = rig.make(False)
+    assert plugin.dispatch("start", WIRE)["ok"]
+    rig.bridge.inbox.append(json.dumps({"gripper": "unexpected"}))
+    rig.tick(plugin)
+    info = plugin.dispatch("info", {})
+    assert info["state"] == "running" and info["last_verdict"] == "rejected"
+    rig.tick(plugin, [0, 0, 0, 0, 0, 0.1])
+    assert len(rig.router.messages) == 1
+
+
+def test_hardware_lifecycle_evidence_expires(rig):
+    client = Q5SdkClient()
+    response = SimpleNamespace(current_state=SimpleNamespace(label="active"))
+    client._on_lifecycle_state(SimpleNamespace(result=lambda: response))
+    assert client.get_lifecycle_state(max_age_s=2.5) == "active"
+    rig.clock.mono += 3.0
+    assert client.get_lifecycle_state(max_age_s=2.5) == "unknown"
+
+
+@pytest.mark.parametrize(("joint_name", "level", "blocked"), [
+    ("neck_yaw_joint", 2, True),
+    ("neck_yaw_joint", 3, False),
+    ("left_elbow_pitch_joint", 1, True),
+    ("left_elbow_pitch_joint", 2, False),
+])
+def test_q5_faults_use_numeric_severity_and_clear_on_update(rig, joint_name, level, blocked):
+    plugin = rig.make(False)
+    interlocks = plugin._interlocks
+    fault = SimpleNamespace(joint_name=joint_name, fault_code=31,
+                            level=level, is_active=True, CRITICAL=b"\x01", ERROR=b"\x02")
+    head_servo._RobotInterlocks._on_faults(interlocks, SimpleNamespace(faults=[fault]))
+    result = plugin.dispatch("start", WIRE)
+    assert result["ok"] is not blocked
+    if blocked:
+        assert f"{joint_name} fault 31" in result["message"]
+    else:
+        assert plugin.dispatch("stop", {})["ok"]
+    fault.is_active = False
+    head_servo._RobotInterlocks._on_faults(interlocks, SimpleNamespace(faults=[fault]))
+    assert plugin.dispatch("start", WIRE)["ok"]
+
+
+def test_live_bridge_exit_sends_hold_and_releases_control(rig):
+    plugin = rig.make(False)
+    assert plugin.dispatch("start", WIRE)["ok"]
+    rig.tick(plugin, [0, 0, 0, 0, 0.1, 0])
+    rig.bridge.subscription = "bridge_exited"
+    waits = iter((False, True))
+    plugin._shutdown.wait = lambda timeout: next(waits)
+    plugin._run()
+    info = plugin.dispatch("info", {})
+    assert info["state"] == "paused" and info["hold_status"] == "sent"
+    assert rig.router.messages[-1] == rig.joints
+    assert rig.router.owner is None
+
+
+def test_failed_stop_hold_is_reported_without_retaining_ownership(rig):
+    plugin = rig.make(False)
+    assert plugin.dispatch("start", WIRE)["ok"]
+    rig.tick(plugin, [0, 0, 0, 0, 0.1, 0])
+    rig.router.publish = lambda positions: False
+    result = plugin.dispatch("stop", {})
+    assert not result["ok"] and result["state"] == "idle" and result["hold_status"] == "blocked"
+    assert rig.router.owner is None
+
+
+def test_inbox_keeps_zero_separate_from_motion_and_clears_on_session_change():
+    inbox = _HeadServoInbox(mp.get_context("spawn"))
+    zero = '{"values":[0,0,0,0,0,0]}'
+    inbox.activate(1)
+    inbox.put(1, "pre-stop motion")
+    inbox.put(1, zero)
+    for i in range(16):
+        inbox.put(1, str(i))
+    assert inbox.pop(1) == (zero.encode(), 2)
+    assert inbox.confirm_stop(1, 2)
+    assert inbox.pop(1) == (b"15", None)
+    inbox.put(1, "pre-stop")
+    inbox.put(1, zero)
+    packet, order = inbox.pop(1)
+    assert packet == zero.encode()
+    assert inbox.confirm_stop(1, order)
+    assert inbox.pop(1) is None
+    inbox.put(1, zero)
+    inbox.activate(2)
+    inbox.put(1, zero)
+    inbox.put(2, "new session")
+    assert inbox.pop(1) is None
+    assert inbox.pop(2) == (b"new session", None)
+
+
+@pytest.mark.parametrize("zeros", ["valid", "stale_only", "valid_then_stale", "stale_then_valid"])
+def test_zero_has_priority_but_must_pass_the_sink(rig, zeros):
+    inbox = _HeadServoInbox(mp.get_context("spawn"))
+    configure = rig.bridge.configure_head_servo
+
+    def activate(topic, session):
+        inbox.activate(session or 0)
+        return configure(topic, session)
+
+    rig.bridge.configure_head_servo = activate
+    rig.bridge.pop_head_command = inbox.pop
+    rig.bridge.confirm_head_stop = inbox.confirm_stop
+    plugin = rig.make(False)
+    assert plugin.dispatch("start", WIRE)["ok"]
+    session = rig.bridge.configured[-1][1]
+
+    def put(seq, values, age_ms=0):
+        inbox.put(session, json.dumps({
+            "schema": "motus.control/1", "mode": "twist", "dof": 6,
+            "source": "test", "seq": seq, "ttl_ms": 200,
+            "stamp_ms": int(rig.clock.wall * 1000) - age_ms,
+            "obs_stamp_ms": int(rig.clock.wall * 1000), "values": values,
+        }))
+
+    move = [0, 0, 0, 0, 0, 0.1]
+    put(1, move)
+    rig.tick(plugin)
+    if zeros in ("stale_only", "stale_then_valid"):
+        put(0, [0] * 6, age_ms=500)
+    if zeros != "stale_only":
+        put(2, [0] * 6)
+    if zeros == "valid_then_stale":
+        for _ in range(HEAD_ZERO_QUEUE_DEPTH - 1):
+            put(0, [0] * 6, age_ms=500)
+    put(3, move)
+    rig.tick(plugin)
+    if zeros == "stale_only":
+        assert len(rig.router.messages) == 2
+        assert plugin.dispatch("info", {})["counts"]["holds"] == 0
+    else:
+        assert rig.router.messages[-1] == rig.joints
+        rig.tick(plugin)
+    assert rig.router.messages[-1]["neck_yaw_joint"] > rig.joints["neck_yaw_joint"]
+
+
+def test_stop_overflow_pauses_without_releasing_queued_motion(rig):
+    inbox = _HeadServoInbox(mp.get_context("spawn"))
+    plugin = rig.make(False)
+    plugin.dispatch("start", WIRE)
+    rig.tick(plugin, [0, 0, 0, 0, 0, 0.1])
+    session = plugin._session
+    inbox.activate(session)
+    rig.bridge.pop_head_command = inbox.pop
+    rig.bridge.confirm_head_stop = inbox.confirm_stop
+
+    def put(seq, speed, age=0):
+        stamp = int(rig.clock.wall * 1000) - age
+        inbox.put(session, json.dumps(dict(schema="motus.control/1", mode="twist", dof=6,
+                                         seq=seq, source="test", ttl_ms=200, stamp_ms=stamp,
+                                         obs_stamp_ms=stamp, values=[0] * 5 + [speed])))
+
+    for _ in range(HEAD_ZERO_QUEUE_DEPTH):
+        put(0, 0, 500)
+    put(2, 0.1)
+    put(3, 0)
+    waits = iter((False, True))
+    plugin._shutdown.wait = lambda timeout: next(waits)
+    plugin._run()
+    info = plugin.dispatch("info", {})
+    assert info["state"] == "paused" and "overflow" in info["fault_reason"]
+    assert rig.router.messages[-1] == rig.joints and rig.router.owner is None
+    assert [e["event"] for e in info["events"]][-2:] == ["fault", "paused"]
+    inbox.activate(session + 1)
+    assert inbox.pop(session + 1) is None
+
+
+def test_idle_and_paused_skip_mpc_and_shutdown_closes_once(rig):
+    plugin = rig.make(False)
+    calls = []
+    plugin._interlocks.prime = lambda: calls.append("prime")
+    plugin._interlocks.poll = lambda now: calls.append("poll")
+    plugin._interlocks.close = lambda: calls.append("close")
+    rig.tick(plugin)
+    plugin.dispatch("start", WIRE)
+    rig.tick(plugin)
+    plugin.dispatch("pause", {})
+    rig.tick(plugin)
+    plugin.dispatch("resume", {})
+    rig.tick(plugin)
+    plugin.stop()
+    plugin.stop()
+    assert calls == ["prime", "poll", "prime", "poll", "close"]
+
+
+def test_mpc_requires_new_response_and_closes_ros_node():
+    from concurrent.futures import Future
+
+    calls = []
+    interlocks = head_servo._RobotInterlocks.__new__(head_servo._RobotInterlocks)
+    interlocks.node = SimpleNamespace(destroy_node=lambda: calls.append("destroy"))
+    interlocks.executor = SimpleNamespace(remove_node=lambda node: calls.append("remove"))
+    interlocks.pending = None
+    interlocks.request = object()
+    responses = iter((0, 1))
+
+    def query(request):
+        result = Future()
+        result.set_result(SimpleNamespace(result=True, message=json.dumps({"status": next(responses)})))
+        return result
+
+    interlocks.client = SimpleNamespace(service_is_ready=lambda: True, call_async=query)
+    interlocks.prime()
+    assert interlocks.idle(head_servo.time.monotonic())
+    interlocks.prime()
+    assert not interlocks.idle(head_servo.time.monotonic())
+    interlocks.close()
+    assert calls == ["remove", "destroy"]
+
+
+def test_one_graph_query_per_steady_tick_and_no_motion_before_ready(rig):
+    plugin = rig.make(False)
+    rig.bridge.subscription = "pending"
+    assert plugin.dispatch("start", WIRE)["state"] == "loading"
+    rig.tick(plugin)
+    assert not rig.router.messages
+    rig.bridge.subscription = "ready"
+    rig.tick(plugin)
+    status = rig.router.status
+    calls = []
+    rig.router.status = lambda: calls.append(1) or status()
+    rig.tick(plugin, [0, 0, 0, 0, 0.1, 0])
+    assert len(calls) == 1
+    rig.tick(plugin, dt=0.01)
+    assert len(calls) == 2
+
+
+@pytest.mark.parametrize("value,reason", [(None, "invalid"), (float("nan"), "invalid"),
+                                           (-0.26001, "outside")])
+def test_feedback_failure_is_identifiable_without_publishing(rig, value, reason):
+    plugin = rig.make(False)
+    rig.joints["neck_pitch_joint"] = value
+    result = plugin.dispatch("start", WIRE)
+    assert not result["ok"] and reason in result["error"] and "neck_pitch_joint" in result["error"]
+    assert not rig.router.messages and rig.router.owner is None
+
+
+def test_missing_joint_limits_prevent_startup(rig, monkeypatch):
+    monkeypatch.delitem(head_servo.JOINT_LIMITS, "neck_pitch_joint")
+    with pytest.raises(ValueError, match="URDF limits for neck_pitch_joint"):
+        rig.make(False)
+    assert not rig.bridge.configured and not rig.router.messages
+
+
+def test_rejected_packet_cannot_announce_watchdog_recovery(rig):
+    plugin = rig.make(False)
+    plugin.dispatch("start", WIRE)
+    move = [0, 0, 0, 0, 0.1, 0]
+    rig.tick(plugin, move)
+    rig.tick(plugin, dt=0.6)
+    rig.tick(plugin, move, seq=1)
+    assert plugin.dispatch("info", {})["activity"]["event"] == "watchdog_hold"
+    rig.tick(plugin, move, seq=2)
+    assert plugin.dispatch("info", {})["activity"]["event"] == "watchdog_recovered"

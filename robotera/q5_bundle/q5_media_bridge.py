@@ -48,6 +48,7 @@ class _HeadServoInbox:
         self._zeros = tuple(ctx.Array("c", self._MAX_BYTES + 1, lock=False)
                             for _ in range(HEAD_ZERO_QUEUE_DEPTH))
         self._zero_orders = ctx.Array("q", HEAD_ZERO_QUEUE_DEPTH, lock=False)
+        self._overflow = ctx.Value("b", False, lock=False)
         self._zero_head = ctx.Value("i", 0, lock=False)
         self._zero_count = ctx.Value("i", 0, lock=False)
         self._motion = ctx.Array("c", self._MAX_BYTES + 1, lock=False)
@@ -57,6 +58,7 @@ class _HeadServoInbox:
     def activate(self, session):
         with self._lock:
             self._session.value = session
+            self._overflow.value = False
             self._zero_head.value = self._zero_count.value = self._order.value = 0
             self._motion.value = b""
 
@@ -74,13 +76,17 @@ class _HeadServoInbox:
         zero = (isinstance(values, list) and len(values) == 6
                 and all(type(value) in (int, float) and value == 0 for value in values))
         with self._lock:
-            if self._session.value != session:
+            if self._session.value != session or self._overflow.value:
                 return
             self._order.value += 1
             if zero:
                 # A later candidate has not been validated and must not evict
                 # an earlier stop when this bounded inbox is full.
                 if self._zero_count.value == HEAD_ZERO_QUEUE_DEPTH:
+                    # We cannot tell which stop is valid here. Fail closed until
+                    # a new session instead of releasing queued motion.
+                    self._overflow.value = True
+                    self._motion.value = b""
                     return
                 tail = (self._zero_head.value + self._zero_count.value) % HEAD_ZERO_QUEUE_DEPTH
                 self._zeros[tail].value = encoded
@@ -98,6 +104,8 @@ class _HeadServoInbox:
         try:
             if self._session.value != session:
                 return None
+            if self._overflow.value:
+                raise RuntimeError("head_servo stop queue overflow")
             if self._zero_count.value:
                 head = self._zero_head.value
                 self._zero_head.value = (head + 1) % HEAD_ZERO_QUEUE_DEPTH
