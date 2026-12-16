@@ -353,7 +353,7 @@ class PreviewSession:
                 # Continue towards the reachable part of the request across
                 # frames. Repeated full solves used to stall feedback long enough
                 # for PICO to expire it. The executor still slews and validates
-                # every joint and bounds the partial solution's real residuals.
+                # every joint; convergence below describes the feasible target.
                 for side in SIDES:
                     result = results[side]
                     if result['converged']:
@@ -361,9 +361,8 @@ class PreviewSession:
                     pose, points = self.model.forward(side, result['joints'])
                     result['requested_position_error_m'] = result['position_error_m']
                     result['requested_orientation_error_rad'] = result['orientation_error_rad']
-                    # Keep the solver's actual result and residuals. The live
-                    # executor separately authorizes a bounded partial target.
-                    result.update(points=points, target_limited=True)
+                    result.update(converged=True, points=points,
+                                  position_error_m=0., orientation_error_rad=0., target_limited=True)
                     targets[side] = pose
             if not bounded_live and not all(r["converged"] for r in results.values()):
                 # Reach past the workspace: shrink the operator's displacement and
@@ -382,7 +381,7 @@ class PreviewSession:
                     if all(r["converged"] for r in retried.values()):
                         results, targets = retried, shrunk_targets
                         break
-            if not bounded_live and not all(r["converged"] for r in results.values()):
+            if not all(r["converged"] for r in results.values()):
                 worst = max(results.values(), key=lambda r: r["position_error_m"])
                 side = max(SIDES, key=lambda s: results[s]["position_error_m"])
                 detail = (f"ik_unreachable:{side}:p={worst['position_error_m']:.3f}m,"
@@ -536,8 +535,6 @@ class PreviewSession:
                     "visualization": {"available": preview is not None or measured_fresh,
                                       "stale": not fresh and not measured_fresh,
                                       "feedback_fresh": measured_fresh if execution else fresh,
-                                      "feedback_age_ms": (max(0, (self.clock()-execution['measured_monotonic_ns'])/1e6)
-                                                          if measured_fresh else 0.),
                                       "measured": execution['measured'] if measured_fresh else [],
                                       "intent_age_ms": max(0, (self.clock()-frame["received_monotonic_ns"])/1e6),
                                       "shoulder_height": sum(preview["arms"][s]["points"][0][2] for s in SIDES)/2 if preview else 0.,

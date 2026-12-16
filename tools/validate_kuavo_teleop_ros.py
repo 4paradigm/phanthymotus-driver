@@ -30,7 +30,7 @@ def main():
               if int((Path("/sys/class/net") / name / "flags").read_text().strip(), 16) & 1}
     if active != {"lo"}:
         raise RuntimeError("Run this check in docker run --network none, not on a robot host")
-    profile = Path(os.environ.get('FASTRTPS_DEFAULT_PROFILES_FILE', '/opt/phanthy-motus/dds-local.xml'))
+    profile = DRIVER / "dds-local.xml"
     if not profile.is_file():
         raise RuntimeError("missing_local_dds_profile")
     os.environ["FASTRTPS_DEFAULT_PROFILES_FILE"] = str(profile)

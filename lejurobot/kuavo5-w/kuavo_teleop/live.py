@@ -19,8 +19,6 @@ CHANNELS = ('arms', 'lower_body', 'base')
 MODES = (3,)
 TARGET_GRACE_NS = 750_000_000
 FEEDBACK_GRACE_MAX_S = 3.0
-MAX_PARTIAL_POSITION_ERROR_M = .08
-MAX_PARTIAL_ORIENTATION_ERROR_RAD = .5
 
 
 def _numbers(value, size, name):
@@ -134,8 +132,7 @@ class LiveExecutor:
         forward = {s: model.forward(s, q[4+i*7:11+i*7]) for i, s in enumerate(SIDES)}
         self._measured = [forward[s][1] for s in SIDES]
         self._measured_poses = {s: forward[s][0] for s in SIDES}
-        # capture_ns is vendor sensor_time (wall/cycle clock), not monotonic.
-        self._measurement_ns = int(snapshot['captured_at'] * 1e9)
+        self._measurement_ns = snapshot['capture_ns']
         self._measurement_error = None
         self._last_measured_arm = list(q[4:18])
         return snapshot, q
@@ -303,16 +300,8 @@ class LiveExecutor:
                 if max(abs(a-b) for a, b in zip(q[:4], self._baseline['body'])) > .025:
                     raise RuntimeError('lower_body_moved_recalibrate')
                 target = self.command(preview)
-                for side in SIDES:
-                    result = preview['arms'][side]
-                    if result.get('target_limited') is True:
-                        for key, limit in (('requested_position_error_m', MAX_PARTIAL_POSITION_ERROR_M),
-                                           ('requested_orientation_error_rad', MAX_PARTIAL_ORIENTATION_ERROR_RAD)):
-                            error = result.get(key)
-                            if type(error) not in (int, float) or not math.isfinite(error) or not 0 <= error <= limit:
-                                raise RuntimeError('ik_partial_target_error_too_large:' + side + ':' + key)
-                    elif result.get('converged') is not True:
-                        raise RuntimeError('ik_not_converged')
+                if not all(preview['arms'][s].get('converged') is True for s in SIDES):
+                    raise RuntimeError('ik_not_converged')
                 # The runtime controller may impose narrower limits than its
                 # URDF. Project IK output into those verified limits instead of
                 # losing the whole frame when the hand reaches an edge.

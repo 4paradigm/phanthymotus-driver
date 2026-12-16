@@ -7,8 +7,8 @@ import secrets
 import tempfile
 import time
 
-from common.skill_workbench import TeachingPlugin
-from common.skill_workbench.package import SCHEMA as PACKAGE_SCHEMA
+from skill_workbench import TeachingPlugin
+from skill_workbench.package import SCHEMA as PACKAGE_SCHEMA
 from trajectory import SCHEMA as RECORDING_SCHEMA, UNITS, encode, read_recording
 
 

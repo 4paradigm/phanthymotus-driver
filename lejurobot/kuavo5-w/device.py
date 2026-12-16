@@ -1821,10 +1821,7 @@ class KuavoBundle:
         self.base_servo.close()
         for plugin in self.plugins:
             if plugin.PREFIX in ('teleop_control', 'kuavo5w_teaching'):
-                try:
-                    plugin.stop()
-                except Exception as exc:
-                    print(f'[shutdown] {plugin.PREFIX} stop failed: {_safe_log(str(exc))}', flush=True)
+                plugin.stop()
         self.state.close()
         self.spatial_map.close()
         self.spatial.close()

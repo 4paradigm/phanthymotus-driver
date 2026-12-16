@@ -8,7 +8,6 @@ frame at a bounded rate, and validates arm targets on every frame.
 from __future__ import annotations
 
 import errno
-import io
 import json
 import math
 import os
@@ -40,16 +39,6 @@ def validate_speed_scale(value):
 def speed_scale_field():
     return {'type': 'number', 'title': '回放倍速', 'minimum': .5, 'maximum': 2., 'default': 1.,
             'description': '回放倍速，0.5～2，默认 1；实际速度受双臂限速约束，预览与执行须一致'}
-
-
-def playback_active(bundle):
-    for plugin in getattr(bundle, 'plugins', []):
-        for player in (getattr(plugin, '_player', None),
-                       getattr(getattr(plugin, 'adapter', None), 'player', None)):
-            status = getattr(player, 'status', None)
-            if callable(status) and status().get('playing'):
-                return True
-    return False
 
 
 def check_playback_duration(frames, speed):
@@ -239,7 +228,7 @@ def list_recordings(directory=None):
                         last = json.loads(line)
         except (OSError, ValueError):
             continue
-        if not isinstance(header, dict) or header.get('schema') != SCHEMA or not isinstance(last, dict):
+        if not isinstance(header, dict) or header.get('schema') != SCHEMA:
             continue
         items.append({'file': path.name, 'created_unix': header.get('created_unix'),
                       'frames': (last or {}).get('frames'),
@@ -258,15 +247,9 @@ def latest_recording(directory=None):
 
 
 def read_recording(path):
-    return parse_recording(read_recording_bytes(path))
-
-
-def parse_recording(data):
-    if not isinstance(data, bytes) or len(data) > MAX_BYTES:
-        raise ValueError('invalid_recording_data')
     frames, header = [], None
     summary = None
-    with io.StringIO(data.decode('utf-8')) as stream:
+    with _open_recording(path) as stream:
         first = True
         for line in stream:
             if not line.strip():
@@ -279,8 +262,6 @@ def parse_recording(data):
                 continue
             if summary is not None:
                 raise ValueError('recording_data_after_complete')
-            if not isinstance(value, dict):
-                raise ValueError('invalid_recording_frame')
             if value.get('type') == 'complete':
                 summary = value
                 continue
@@ -363,17 +344,17 @@ class Player:
                                'published': self._published},
                     'tracking_error_rad': round(self._tracking, 3)}
 
-    def play(self, name, *, speed=1., start='measured', recording_data=None):
+    def play(self, name, *, speed=1., start='measured'):
         with self._lock:
-            speed = validate_speed_scale(speed)
             if self._state == 'playing':
                 raise RuntimeError('playback_already_running')
             path = recording_path(self.directory, name)
-            _, frames = parse_recording(read_recording_bytes(path) if recording_data is None else recording_data)
+            _, frames = read_recording(path)
             frames, rounding_adjustments = checked_playback_frames(self.bundle.sensors, frames)
+            if type(speed) not in (int, float) or not math.isfinite(speed) or not .1 <= speed <= 2.:
+                raise ValueError('playback_speed_must_be_between_0.1_and_2')
+            speed = float(speed)
             check_playback_duration(frames, speed)
-            if self.bundle.state.motion_send_uncertain or self.bundle.state.motion_blocked:
-                raise RuntimeError('robot_control_reconciliation_required')
             self.bundle.state.require_motion(MODES)
             with self.bundle.tracker.lock:
                 self._acquire(frames[0])
@@ -424,15 +405,10 @@ class Player:
 
     def _publish(self, frame):
         self.bundle.sensors.validate_joint_target('arm', frame['arms'])
-        try:
-            self.bundle.ros1.publish(ARM_TOPIC, 'sensor_msgs/JointState', {
-                'header': {'seq': 0, 'stamp': {'secs': 0, 'nsecs': 0}, 'frame_id': ''},
-                'name': [f'joint{i}' for i in range(1, 15)],
-                'position': [math.degrees(v) for v in frame['arms']], 'velocity': [], 'effort': []})
-        except Exception:
-            self.bundle.state.motion_blocked = True
-            self.bundle.state.motion_send_uncertain = True
-            raise
+        self.bundle.ros1.publish(ARM_TOPIC, 'sensor_msgs/JointState', {
+            'header': {'seq': 0, 'stamp': {'secs': 0, 'nsecs': 0}, 'frame_id': ''},
+            'name': [f'joint{i}' for i in range(1, 15)],
+            'position': [math.degrees(v) for v in frame['arms']], 'velocity': [], 'effort': []})
 
     def _send_checked(self, arms):
         with self.bundle.tracker.lock:
@@ -440,8 +416,6 @@ class Player:
                                               for c, aid in self._leases.items()):
                 raise RuntimeError('playback_lease_cancelled')
             self.bundle.state.require_motion(MODES)
-            if self.bundle.state.motion_send_uncertain or self.bundle.state.motion_blocked:
-                raise RuntimeError('robot_control_reconciliation_required')
             q = self.bundle.sensors.joint_positions()[0]
             self._tracking = max(abs(a-b) for a,b in zip(q[4:18], arms))
             if self._tracking > MAX_TRACKING_RAD:
