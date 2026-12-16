@@ -11,6 +11,7 @@ from __future__ import annotations
 import math
 import threading
 import time
+import uuid
 
 from body_command import get_router as _get_body_router
 from control_contract import q5_active_status, q5_is_control_ready
@@ -367,24 +368,19 @@ class Plugin:
 
             _acp_notify(action_id, acp_status, payload, CARD)
 
-    def _stop(self, join_timeout_s: float = 1.5) -> bool:
-        """Signal active motion to stop and wait briefly; return True if worker is still alive."""
+    def _signal_stop(self) -> None:
+        """Signal any active motion worker to stop without blocking the caller."""
         with self._lock:
             event = self._stop_event
-            thread = self._motion_thread
         if event is not None:
             event.set()
-        if thread is not None and thread is not threading.current_thread():
-            thread.join(timeout=join_timeout_s)
-            return thread.is_alive()
-        return False
 
     def start(self) -> dict:
         return {"state": "ready" if self._router.status()["ros_publisher_available"] else "unavailable"}
 
     def stop(self) -> dict:
-        still_running = self._stop()
-        return {"state": "stopping" if still_running else "idle"}
+        self._signal_stop()
+        return {"state": "idle"}
 
     def _parse_params(self, action: str, args: dict):
         speed_name = args.get("speed", "normal")
@@ -443,7 +439,7 @@ class Plugin:
                     violations=violations,
                 )
 
-        action_id = str(args.get("action_id") or f"{CARD}_{action}_{int(time.time() * 1000)}")
+        action_id = f"{CARD}_{action}_{uuid.uuid4().hex[:12]}"
         with self._lock:
             # Check active motion BEFORE acquiring the router so a rejected duplicate
             # call can never release the lease held by the running gesture.

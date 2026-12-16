@@ -105,6 +105,7 @@ with patch.dict(sys.modules, {
     "q5_acp": _load_module("q5_head_gesture_acp", "q5_acp.py"),
 }):
     hg = _load_module("q5_head_gesture_test", "head_gesture.py")
+    hc = _load_module("q5_head_control_test", "head_control.py")
 
 
 class TestQ5HeadGesture(unittest.TestCase):
@@ -134,12 +135,14 @@ class TestQ5HeadGesture(unittest.TestCase):
         self.fail("head_gesture worker thread did not finish within timeout")
 
     def test_schema_and_bundle_registration(self):
-        plugin, _, _ = self._make()
+        plugin, client, _ = self._make()
         tool = plugin.get_tool()
         schema = tool["inputSchema"]
         self.assertEqual(tool["name"], "head_gesture")
         self.assertEqual(tool["type"], "actuator")
         self.assertEqual(schema["x-resource"], "head")
+        head_ctrl = hc.Plugin({}, "q5", None, client)
+        self.assertEqual(head_ctrl.get_tool()["inputSchema"]["x-resource"], "head")
         self.assertEqual(schema["x-completion"]["actions"], ["nod", "shake", "reset"])
         actions = set(schema["properties"]["action"]["enum"])
         self.assertEqual(actions, {"start", "nod", "shake", "reset", "cancel", "info"})
@@ -177,16 +180,31 @@ class TestQ5HeadGesture(unittest.TestCase):
 
         self.assertLess(worst_s, timeout)
 
+    def test_action_id_is_unique_and_ignores_caller_override(self):
+        plugin, _, _ = self._make()
+        ids = []
+        with patch.object(hg, "_acp_notify") as notify:
+            for _ in range(2):
+                res = plugin.dispatch("nod", {"cycles": 1, "amplitude_deg": 5.0, "speed": "fast",
+                                              "action_id": "caller-supplied-id"})
+                self.assertTrue(res["ok"])
+                self.assertNotEqual(res["action_id"], "caller-supplied-id")
+                ids.append(res["action_id"])
+                self._wait_idle(plugin)
+
+        self.assertEqual(len(set(ids)), 2)
+        self.assertEqual([call.args[0] for call in notify.call_args_list], ids)
+
     def test_nod_executes_within_step_limit_and_verifies_feedback(self):
         plugin, client, router = self._make()
         with patch.object(hg, "_acp_notify") as notify:
-            res = plugin.dispatch("nod", {"cycles": 1, "amplitude_deg": 8.0, "speed": "fast", "action_id": "nod-1"})
+            res = plugin.dispatch("nod", {"cycles": 1, "amplitude_deg": 8.0, "speed": "fast"})
             self.assertTrue(res["ok"])
             self._wait_idle(plugin)
 
         notify.assert_called_once()
         aid, status, payload, tool_name = notify.call_args.args
-        self.assertEqual((aid, status, tool_name), ("nod-1", "completed", "head_gesture"))
+        self.assertEqual((aid, status, tool_name), (res["action_id"], "completed", "head_gesture"))
         self.assertTrue(payload["feedback_verified"])
         self.assertEqual(payload["verified_points"], 2)
         self.assertIsNone(router.owner)
@@ -259,7 +277,7 @@ class TestQ5HeadGesture(unittest.TestCase):
                 self.assertGreater(abs(router.published[-1]["neck_yaw_joint"]), 0.0)
                 self.assertEqual(plugin.stop(), {"state": "idle"})
 
-    def test_stop_reports_stopping_when_worker_join_times_out(self):
+    def test_stop_is_immediate_and_returns_idle_even_when_acp_blocks(self):
         plugin, _, router = self._make(publish_rate_hz=20.0)
         unblock_acp = threading.Event()
 
@@ -267,13 +285,14 @@ class TestQ5HeadGesture(unittest.TestCase):
             unblock_acp.wait(timeout=2.0)
 
         with patch.object(hg, "_acp_notify", side_effect=_slow_acp):
-            res = plugin.dispatch("shake", {"cycles": 5, "amplitude_deg": 20.0, "speed": "slow", "action_id": "slow-1"})
+            res = plugin.dispatch("shake", {"cycles": 5, "amplitude_deg": 20.0, "speed": "slow"})
             self.assertTrue(res["ok"])
             time.sleep(0.05)
-            # Patch short join timeout so the test finishes quickly while worker blocks in ACP POST.
-            with patch.object(plugin, "_stop", side_effect=lambda: hg.Plugin._stop(plugin, join_timeout_s=0.05)):
-                stop_res = plugin.stop()
-            self.assertEqual(stop_res, {"state": "stopping"})
+            started = time.monotonic()
+            stop_res = plugin.stop()
+            elapsed = time.monotonic() - started
+            self.assertEqual(stop_res, {"state": "idle"})
+            self.assertLess(elapsed, 0.2)
             unblock_acp.set()
             self._wait_idle(plugin)
 
@@ -283,10 +302,10 @@ class TestQ5HeadGesture(unittest.TestCase):
     def test_duplicate_call_rejected_without_releasing_active_router_lease(self):
         plugin, _, router = self._make(publish_rate_hz=20.0)
         with patch.object(hg, "_acp_notify") as notify:
-            first = plugin.dispatch("shake", {"cycles": 3, "amplitude_deg": 15.0, "speed": "slow", "action_id": "dup-1"})
+            first = plugin.dispatch("shake", {"cycles": 3, "amplitude_deg": 15.0, "speed": "slow"})
             self.assertTrue(first["ok"])
             time.sleep(0.03)
-            second = plugin.dispatch("nod", {"cycles": 1, "amplitude_deg": 5.0, "action_id": "dup-2"})
+            second = plugin.dispatch("nod", {"cycles": 1, "amplitude_deg": 5.0})
             self.assertFalse(second["ok"])
             self.assertEqual(second["code"], "MOTION_IN_PROGRESS")
             # Active lease must remain held by head_gesture until the first motion finishes.
@@ -296,7 +315,7 @@ class TestQ5HeadGesture(unittest.TestCase):
             self._wait_idle(plugin)
 
         notify.assert_called_once()
-        self.assertEqual(notify.call_args.args[0], "dup-1")
+        self.assertEqual(notify.call_args.args[0], first["action_id"])
         self.assertIsNone(router.owner)
 
     def test_router_busy_by_other_card_returns_command_in_progress(self):
