@@ -28,10 +28,9 @@ from typing import Any, Dict, List, Optional, Tuple
 JointMap = Dict[str, float]
 
 CLEARANCE_DEFAULT = 0.005
-# Physical floor in base_link frame, estimated from wheel geometry:
-# wheel axis z=0.142, wheel center offset -0.025 within the wheel link,
-# wheel radius ~0.063 => wheel bottom ~0.054 m above the floor.
-FLOOR_Z_DEFAULT = 0.0
+# Level-floor estimate in base_link from the bundled Panther Pro wheel model:
+# rolling wheel axis z ≈ 0.028 m, tire radius ≈ 0.075 m.
+FLOOR_Z_DEFAULT = -0.047
 MESH_COLLISION_MODEL_PATH = Path(__file__).with_name("panther-mesh-box-model.urdf")
 
 
@@ -725,13 +724,3 @@ class PantherCollision:
         return ValueError(
             "collision clearance violated; first violation(s):\n  " + "\n  ".join(parts)
         )
-
-
-if __name__ == "__main__":
-    # Self-test with a neutral pose and a folded-arm pose.
-    from pathlib import Path
-    urdf = Path(__file__).with_name("resource").joinpath("panther.urdf").read_text(encoding="utf-8")
-    checker = PantherCollision(urdf, collision_urdf_text=MESH_COLLISION_MODEL_PATH.read_text())
-    joints = {name: 0.0 for name in PantherCollision.ARM_JOINT_NAMES}
-    v = checker.check_state(joints, 0.5)
-    print("neutral pose at lift 0.5:", "CLEAR" if v is None else v)

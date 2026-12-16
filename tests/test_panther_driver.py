@@ -81,7 +81,9 @@ class PantherDriverTest(unittest.TestCase):
         names = [*contracts.LEFT_ARM_JOINTS, *contracts.RIGHT_ARM_JOINTS]
         device._joint_limits = device._model_joint_limits = dict.fromkeys(names, (-math.pi, math.pi))
         device._cache = {"joints": (SimpleNamespace(name=names, position=[0.0] * len(names)),
-                                    time.monotonic())}
+                                    time.monotonic()),
+                         "lifting": (SimpleNamespace(position=[0.5], velocity=[0.0]),
+                                     time.monotonic())}
         device._ensure_motion_ready = lambda: None
         device._require_controller = lambda _: None
         device._lifting_limits = lambda: (0.0, 0.84, "test", "height")
@@ -113,6 +115,11 @@ class PantherDriverTest(unittest.TestCase):
             self.assertIsNone(device._lift_active)
             self.assertEqual(published, [])
 
+            result = device.lifting({"position_m": 0.5})
+            self.assertEqual(result["state"], "already_at_target")
+            self.assertIsNone(device._lift_active)
+            self.assertEqual(published, [])
+
             device._check_lifting_motion = lambda _: reject_arm()
             device.lifting(lift_request)
             self.assertEqual(len(published), 1)
@@ -139,6 +146,17 @@ class PantherDriverTest(unittest.TestCase):
             reject_arm()
             feedback(2.2, 0.55)
             feedback(2.35, 0.55)  # Stopped 5 cm short of the target.
+        with patch.dict(sys.modules, {"sensor_msgs": sensor_msgs, "sensor_msgs.msg": sensor_msgs.msg}):
+            device.lifting(lift_request)
+        start = device._lift_active["published_at"]
+        grace = device_module.LIFT_START_GRACE_S
+        with patch.object(device_module, "fresh", return_value=True):
+            feedback(grace - 0.1, 0.5)
+            feedback(grace + 0.0, 0.5)
+            feedback(grace + 5.0, 0.5)  # Feedback resumed; the gap does not count.
+            reject_arm()
+            feedback(grace + 5.3, 0.5)
+            feedback(grace + 5.6, 0.5)
         device._run_arm = lambda *_: None
         self.assertFalse(device.lifting({"action": "stop"})["lift_active"])
         self.assertEqual(device.arm(arm_request)["state"], "queued")

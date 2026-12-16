@@ -48,16 +48,16 @@ from contracts import (
 from common.odom import build_sample, mean_twist, resolve_stamp_ms
 from core_bridge import BridgeWorker, XYZ_POINT_STEP, output_topics
 from joint_display import dedicated_row, display_gripper_row, joint_row, render_model
-from collision import CLEARANCE_DEFAULT, FLOOR_Z_DEFAULT, PantherCollision
+from collision import CLEARANCE_DEFAULT, FLOOR_Z_DEFAULT, MESH_COLLISION_MODEL_PATH, PantherCollision
 from panther_media import VisionCapture
 from spatial_inputs import odom_pose, stamp_ns
 
 
 MODEL_PATH = Path(__file__).with_name("resource") / "panther.urdf"
-COLLISION_MODEL_PATH = Path(__file__).with_name("panther-mesh-box-model.urdf")
 LIFT_SETTLE_POSITION_M = 0.001
 LIFT_SETTLE_VELOCITY_M_S = 0.001
 LIFT_SETTLE_TIME_S = 0.5
+LIFT_START_GRACE_S = 3.0
 
 
 def _notify_completion(action_id, status: str, result: dict, tool: str) -> None:
@@ -536,16 +536,15 @@ class PantherDevice:
             if not fresh(received) or not (math.isfinite(position) and math.isfinite(velocity)):
                 active["settled"] = None
                 return
-            initial = active["initial_position"]
-            if initial is None:
-                active["initial_position"] = initial = position
             if abs(velocity) > LIFT_SETTLE_VELOCITY_M_S:
                 active["motion_seen"] = True
                 active["settled"] = None
                 return
-            if abs(position - initial) > LIFT_SETTLE_POSITION_M:
+            if abs(position - active["initial_position"]) > LIFT_SETTLE_POSITION_M:
                 active["motion_seen"] = True
-            if not active["motion_seen"]:
+            # After the startup grace, fresh stationary feedback can also
+            # clear a command that the controller did not execute.
+            if not active["motion_seen"] and received - active["published_at"] < LIFT_START_GRACE_S:
                 return
             settled = active["settled"]
             if (settled is None or (previous is not None and received - previous > LIFT_SETTLE_TIME_S)
@@ -982,7 +981,7 @@ class PantherDevice:
             self._collision_model = PantherCollision(
                 self._model_urdf, clearance_m=cfg.get("clearance_m", CLEARANCE_DEFAULT),
                 floor_z_m=cfg.get("floor_z_m", FLOOR_Z_DEFAULT),
-                collision_urdf_text=COLLISION_MODEL_PATH.read_text(encoding="utf-8"),
+                collision_urdf_text=MESH_COLLISION_MODEL_PATH.read_text(encoding="utf-8"),
             )
         return self._collision_model
 
@@ -1746,15 +1745,22 @@ class PantherDevice:
                       "last_feedback_at": None, "settled": None}
             self._lift_active = active
         try:
+            feedback, received = self._get("lifting")
+            if (feedback is None or not fresh(received) or not feedback.position
+                    or not math.isfinite(feedback.position[0])):
+                raise RuntimeError("fresh lifting position is required for the arm/lift interlock")
+            active["initial_position"] = feedback.position[0]
+            if (abs(position - active["initial_position"]) <= LIFT_SETTLE_POSITION_M
+                    and feedback.velocity and abs(feedback.velocity[0]) <= LIFT_SETTLE_VELOCITY_M_S):
+                with self._arm_lock:
+                    self._lift_active = None
+                return {"state": "already_at_target", "action": action, "position_m": feedback.position[0],
+                        "limits_m": [minimum, maximum], "limit_source": limit_source, "joint_name": joint_name}
             self._check_lifting_motion(position)
             message = JointState()
             message.header.stamp = self._node.get_clock().now().to_msg()
             message.name = [""]; message.position = [position]
             message.velocity = []; message.effort = []
-            feedback, received = self._get("lifting")
-            if (feedback is not None and fresh(received) and feedback.position
-                    and math.isfinite(feedback.position[0])):
-                active["initial_position"] = feedback.position[0]
         except Exception:
             with self._arm_lock:
                 self._lift_active = None

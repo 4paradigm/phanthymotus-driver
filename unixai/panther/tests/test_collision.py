@@ -140,6 +140,16 @@ def test_floor_covers_lifted_grippers():
     assert checker.check_state(joints, 0.8) is None
 
 
+def test_default_floor_matches_bundled_wheel_contact_plane():
+    checker = _checker()
+    pose = checker.pose({}, 0.0)
+    for name in ("link_fl_con", "link_fr_con", "link_bl_con", "link_br_con"):
+        [(box, center, rotation)] = checker._world_mesh_boxes(pose, name)
+        bottom = center[2] - sum(abs(axis) * half_size for axis, half_size in
+                                zip(rotation[2], (box.hx, box.hy, box.hz)))
+        assert checker.floor_z == pytest.approx(bottom, abs=0.0001)
+
+
 def test_folded_arm_detected():
     """Folded arm configuration should detect collision."""
     checker = _checker()
@@ -175,7 +185,7 @@ def test_ground_checks_arm_penetration_without_pair_clearance(monkeypatch, botto
     checker.moveable_pairs = []
 
     def world_boxes(_pose, name):
-        z = bottom + box.hz if name == "link_la7" else -1.0
+        z = checker.floor_z + bottom + box.hz if name == "link_la7" else -1.0
         return [(box, (0, 0, z), identity)] if name in checker.mesh_boxes else []
 
     monkeypatch.setattr(checker, "_world_mesh_boxes", world_boxes)
