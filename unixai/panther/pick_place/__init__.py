@@ -48,13 +48,19 @@ CONFIG_PROPERTIES = {
         "type": "string", "default": "",
         "description": "观察姿态 8 个关节角（°）。为空时 observe 不移动机械臂，须保证手臂不挡住桌面。",
     },
+    "grasp_mode": {
+        "type": "string", "enum": ["side", "top"], "default": "side",
+        "description": "抓法。side：手指水平朝前，从物体靠机器人一侧下到物体半高、平推进去左右夹住，"
+                       "放下后先水平退出再抬起；Panther 肩膀离桌面近，桌面大部分位置只能这样够到。"
+                       "top：从正上方竖直下降夹取，手腕要朝下，Panther 只够得到很少位置。",
+    },
     "approach_height_mm": {
         "type": "number", "minimum": 30, "maximum": 200, "default": 100,
         "description": "抓取点和放置点上方的接近/抬起高度（mm）。",
     },
     "grasp_depth_mm": {
         "type": "number", "minimum": 5, "maximum": 60, "default": 25,
-        "description": "指尖位于物体顶面以下的深度（mm）；指尖最低离桌面 10 mm。",
+        "description": "仅 top：指尖位于物体顶面以下的深度（mm）；指尖最低离桌面 10 mm。",
     },
     "squeeze_mm": {
         "type": "number", "minimum": 0, "maximum": 15, "default": 5,
@@ -101,14 +107,15 @@ class PickPlacePlugin:
         self._curve = GripperCurve(driver_config.get("gripper_curve"))
         self._fingers_m = (float(driver_config.get("finger_thickness_mm", 15)) / 1000,
                            float(driver_config.get("finger_width_mm", 30)) / 1000)
-        if not all(0 < value <= 0.1 for value in self._fingers_m):
+        self._finger_length_m = float(driver_config.get("finger_length_mm", 40)) / 1000
+        if not all(0 < value <= 0.1 for value in (*self._fingers_m, self._finger_length_m)):
             raise ValueError("vision_pick_and_drop finger size must be between 0 and 100 mm")
         topics = device.topics
         self._inputs = inputs if inputs is not None else ObservationInputs(
             lambda: device.camera_info("rgb"),
             own_topics=(topics["camera_color"]["topic"], topics["camera_depth"]["topic"]))
         self._config_properties = copy.deepcopy(CONFIG_PROPERTIES)
-        for name in ("ready_joints_deg", "observation_joints_deg"):
+        for name in ("ready_joints_deg", "observation_joints_deg", "grasp_mode"):
             if driver_config.get(name):
                 self._config_properties[name]["default"] = str(driver_config[name])
         self._config = {name: prop["default"] for name, prop in self._config_properties.items()}
@@ -126,6 +133,10 @@ class PickPlacePlugin:
         limits = self.device.schema_joint_limits_deg() or {}
         for name, value in config.items():
             prop = self._config_properties[name]
+            if "enum" in prop:
+                if value not in prop["enum"]:
+                    raise ValueError(f"{name} must be one of {', '.join(prop['enum'])}")
+                continue
             if prop["type"] == "string":
                 if not isinstance(value, str):
                     raise ValueError(f"{name} must be a string of eight joint angles")
@@ -154,9 +165,11 @@ class PickPlacePlugin:
             "若上次搬运返回 observation.ok=true，也可使用 result.observation.objects。"
             "position[0]/position[1] 分别为 X/Y；目标缺失或位置不明时不猜测。每张照片仅供一次搬运，首次下发设备命令即消费。"
             "每次调用须显式传 confirm_motion=true；返回 state=running 和 action_id 后等待框架 ACP 终态，无需轮询或重复下发。"
-            f"卡片用{hand}臂从正上方抓取：先抬到预备姿态再张爪，按深度测得的物体宽度张开、下降，"
-            "夹到比物体窄 squeeze_mm 的位置（夹爪没有力控），抬起后搬运、放下、抬起，回预备姿态合爪。"
-            "物体须高出桌面至少 15 mm、宽度小于夹爪全开宽度减 10 mm，且与周围物体分开；放置区域须是照片里可见的空桌面。"
+            f"卡片用{hand}臂抓取：先抬到预备姿态再张爪，按深度测得的物体宽度张开，"
+            "夹到比物体窄 squeeze_mm 的位置（夹爪没有力控），抬起后搬运、放下、张爪，回预备姿态合爪。"
+            "默认 grasp_mode=side：手指水平朝前，从物体靠机器人一侧在半高处平推进去夹取，物体须高出桌面约 25 mm 以上；"
+            "grasp_mode=top：从正上方竖直下降夹取，物体须高出桌面至少 15 mm。"
+            "物体夹持宽度须小于夹爪全开宽度减 10 mm，且与周围物体分开；放置区域须是照片里可见的空桌面。"
             "抓放全部关节路径在动作前算好，够不到或放置处被占时直接拒绝、不运动。"
             "rotation_deg 是可选的放置时夹爪绕竖直轴旋转角（°），正值俯视顺时针；常规搬运省略。"
             "ACP status=completed 且 result.ok=true 表示动作链完成；grasp 给出手指停住位置及是否判断夹到。"
@@ -385,7 +398,8 @@ class PickPlacePlugin:
             ready = joints_from_text(config["ready_joints_deg"], self._joints)
             planned = plan(observation, config, chain, limits, self._arm_vector(), ready, self._curve,
                            selected=active["positions"], displacement_mm=active.get("displacement_mm"),
-                           rotation_deg=active["rotation_deg"], side=self._side, fingers_m=self._fingers_m)
+                           rotation_deg=active["rotation_deg"], side=self._side, fingers_m=self._fingers_m,
+                           finger_length_m=self._finger_length_m)
             claim = self.device.claim_arm(self._side, self.PREFIX)
             # Planning and the controller switch take time: the plan is in the photograph's body
             # frame, so check again that the base and lift have not moved since.

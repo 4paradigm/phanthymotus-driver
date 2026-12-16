@@ -22,11 +22,12 @@ from contracts import RIGHT_ARM_JOINTS, parse_joint_limits  # noqa: E402
 from pick_place import PickPlacePlugin  # noqa: E402
 from pick_place.gripper import CLOSED_POSITION, GripperCurve, feedback_position  # noqa: E402
 from pick_place.inputs import ObservationInputs, ObservationTimeout, _forward, resolve_topics  # noqa: E402
-from pick_place.kinematics import Chain, IKError, straight_path, timed, top_down_rotation  # noqa: E402
+from pick_place.kinematics import (Chain, IKError, side_rotation, straight_path, timed,  # noqa: E402
+                                   top_down_rotation)
 from pick_place.scene import (SceneError, check_place_area, estimate_object, finger_obstacles,  # noqa: E402
-                              image_directions, table_point)
-from pick_place.transfer import (BodyStateUnavailable, TransferRejected, check_unchanged, plan,  # noqa: E402
-                                 require_body_state)
+                              image_directions, swept_obstacles, table_point)
+from pick_place.transfer import (SIDE_GRASP_SEEDS_DEG, BodyStateUnavailable, TransferRejected,  # noqa: E402
+                                 check_clear_joint_move, check_unchanged, plan, require_body_state)
 
 URDF = (ROOT / "resource" / "panther.urdf").read_text()
 LIMITS = parse_joint_limits(URDF)
@@ -97,9 +98,9 @@ def normalized(camera, point):
     return [x * 2 / WIDTH - 1, y * 2 / HEIGHT - 1]
 
 
-def observation(camera=None, boxes=(BOX,)):
+def observation(camera=None, boxes=(BOX,), table_z=TABLE_Z):
     camera = camera_pose() if camera is None else camera
-    depth = render(camera, boxes)
+    depth = render(camera, boxes, table_z)
     return {"result": {"observation_id": "obs-1", "input_identity": {"topics": [], "session_id": "s"}},
             "metadata": {"width": WIDTH, "height": HEIGHT, "intrinsics": {"K": K.ravel().tolist()},
                          "camera_pose": camera.tolist(), "lift_position_m": 0.6,
@@ -107,7 +108,7 @@ def observation(camera=None, boxes=(BOX,)):
             "depth_zlib": zlib.compress(depth.tobytes()), "jpeg": b"\xff\xd8"}
 
 
-CONFIG = {"joint_speed_deg_s": 15.0, "linear_speed_mm_s": 40.0, "approach_height_mm": 100.0,
+CONFIG = {"grasp_mode": "top", "joint_speed_deg_s": 15.0, "linear_speed_mm_s": 40.0, "approach_height_mm": 100.0,
           "grasp_depth_mm": 25.0, "squeeze_mm": 5.0, "open_margin_mm": 15.0,
           "place_release_height_mm": 10.0, "abort_on_missed_grasp": True, "observe_after_transfer": False,
           "ready_joints_deg": "", "observation_joints_deg": ""}
@@ -130,6 +131,29 @@ def ready():
     if READY is None:
         READY = ready_pose()
     return READY
+
+
+# Side grasp scene: the measured desk height on the robot (0.37 m below body_link at lift 0.62)
+# and a 65 mm square, 150 mm tall bottle-like box ahead of the right arm.
+SIDE_TABLE_Z = -0.37
+BOTTLE = {"centre": (0.58, -0.22), "size": (0.065, 0.065, 0.150), "yaw": 0.0}
+SIDE_PLACE = (0.58, -0.06)
+SIDE_READY = None
+
+
+def side_ready():
+    """Fingers level, 20 cm over the desk, back from the bottle."""
+    global SIDE_READY
+    if SIDE_READY is None:
+        target = np.eye(4)
+        target[:3, :3] = side_rotation([1, 0, 0], [0, 1, 0])
+        target[:3, 3] = [0.45, -0.25, SIDE_TABLE_Z + 0.20]
+        SIDE_READY = chain().solve(target, np.radians(SIDE_GRASP_SEEDS_DEG[0]), LIMITS)
+    return SIDE_READY
+
+
+def side_observation(boxes=(BOTTLE,)):
+    return observation(boxes=boxes, table_z=SIDE_TABLE_Z)
 
 
 class KinematicsTests(unittest.TestCase):
@@ -189,6 +213,26 @@ class KinematicsTests(unittest.TestCase):
             self.assertLessEqual(np.max(np.abs(point - previous)) / (moment - previous_t), math.radians(15) * 1.001)
             previous_t, previous = moment, point
         self.assertGreaterEqual(timed([start], start, max_joint_speed=1.0)[0], 1.0)
+
+
+class SideKinematicsTests(unittest.TestCase):
+    def test_side_rotation_points_the_fingers_along_the_approach(self):
+        approach = np.array([math.cos(0.3), math.sin(0.3), 0.0])
+        closing = np.cross([0, 0, 1], approach)
+        rotation = side_rotation(approach, closing)
+        np.testing.assert_allclose(rotation[:, 2], -approach, atol=1e-9)  # fingertips along tool -Z
+        np.testing.assert_allclose(rotation[:, 1], closing, atol=1e-9)
+        self.assertAlmostEqual(np.linalg.det(rotation), 1.0)
+        with self.assertRaises(ValueError):
+            side_rotation([0, 0, 1], [0, 1, 0])
+
+    def test_level_grasp_over_the_desk_is_reachable_with_the_bundled_limits(self):
+        arm = chain()
+        target = np.eye(4)
+        target[:3, :3] = side_rotation([1, 0, 0], [0, 1, 0])
+        target[:3, 3] = [0.60, -0.20, SIDE_TABLE_Z + 0.05]
+        q = arm.solve(target, np.radians(SIDE_GRASP_SEEDS_DEG[0]), LIMITS)
+        np.testing.assert_allclose(arm.fk(q)[:3, 3], target[:3, 3], atol=0.001)
 
 
 class GripperTests(unittest.TestCase):
@@ -284,6 +328,122 @@ class SceneTests(unittest.TestCase):
         # Fingertips stopping above it, or a narrower opening that misses it, clear it.
         self.assertIsNone(check(scene, tip=0.056)[1])
         self.assertIsNone(check(scene, opening=0.044, finger=(0.006, 0.030))[1])
+
+
+class SweptObstacleTests(unittest.TestCase):
+    def scene(self, boxes):
+        camera = camera_pose()
+        depth = render(camera, boxes, SIDE_TABLE_Z)
+        x, y = normalized(camera, [*BOTTLE["centre"], SIDE_TABLE_Z + 0.15])
+        return estimate_object(depth, K, camera, [round((x + 1) * WIDTH / 2), round((y + 1) * HEIGHT / 2)])
+
+    def check(self, scene):
+        tip = scene["centre"] + np.array([0.0025, 0, 0.075])
+        return swept_obstacles(scene, tip, [1, 0, 0], (-0.14, 0.004), 0.057, 0.06)
+
+    def test_finds_what_stands_in_the_hands_way_only(self):
+        seen, obstacle = self.check(self.scene((BOTTLE,)))
+        self.assertGreater(seen, 30)
+        self.assertIsNone(obstacle)  # the bottle itself is not an obstacle
+        cup = {"centre": (0.48, -0.22), "size": (0.04, 0.04, 0.09), "yaw": 0.0}
+        self.assertAlmostEqual(self.check(self.scene((BOTTLE, cup)))[1], 0.09, delta=0.006)
+        # Lower than the fingers' lower edge, off to the side, or behind the bottle: clear.
+        low = dict(cup, size=(0.04, 0.04, 0.04))
+        aside = dict(cup, centre=(0.48, -0.32))
+        behind = dict(cup, centre=(0.68, -0.22))
+        for other in (low, aside, behind):
+            self.assertIsNone(self.check(self.scene((BOTTLE, other)))[1], other)
+
+
+class SidePlanTests(unittest.TestCase):
+    def setUp(self):
+        self.camera = camera_pose()
+        self.observation = side_observation()
+        self.pick = normalized(self.camera, [*BOTTLE["centre"], SIDE_TABLE_Z + 0.15])
+        self.place = normalized(self.camera, [*SIDE_PLACE, SIDE_TABLE_Z])
+
+    def make(self, **kwargs):
+        args = dict(selected=[self.pick, self.place])
+        args.update(kwargs)
+        return plan(self.observation, dict(CONFIG, grasp_mode="side"), chain(), LIMITS, np.zeros(8),
+                    side_ready(), GripperCurve(), **args)
+
+    def test_level_fingers_at_half_height_pushed_in_from_the_robot_side(self):
+        planned = self.make()
+        self.assertEqual(planned["grasp_mode"], "side")
+        self.assertAlmostEqual(planned["object_width_mm"], 65, delta=5)
+        self.assertAlmostEqual(planned["grasp_height_mm"], 75, delta=4)
+        approach = np.array(planned["approach_axis"])
+        self.assertGreater(approach[0], math.cos(math.radians(45)))  # away from the robot
+        arm = chain()
+        segments = planned["segments"]
+        self.assertEqual(list(segments), ["to_ready", "to_pick", "pick_descend", "pick_lift", "move_to_place",
+                                          "place_descend", "place_lift", "return_ready"])
+        for segment in segments.values():
+            for point in segment["waypoints"]:
+                for name, value in zip(RIGHT_ARM_JOINTS, point):
+                    low, high = LIMITS[name]
+                    self.assertTrue(low <= value <= high, name)
+        grasp = arm.fk(segments["pick_descend"]["waypoints"][-1])
+        np.testing.assert_allclose(grasp[:3, 3] * 1000, planned["pick_mm"], atol=1.0)
+        np.testing.assert_allclose(grasp[:3, 2], -approach, atol=0.01)  # fingers level, pointing forward
+        # Tips at (within depth noise) or just past the bottle's centre, never past its far face.
+        reach = (grasp[:3, 3] - np.array([*BOTTLE["centre"], SIDE_TABLE_Z])) @ approach
+        self.assertTrue(-0.004 <= reach < 0.0325 - 0.004, reach)
+        # The push in is level at grasp height; the hand starts it outside the bottle.
+        start = arm.fk(segments["pick_descend"]["waypoints"][0])[:3, 3]
+        front = (start - np.array([*BOTTLE["centre"], SIDE_TABLE_Z])) @ approach
+        self.assertLess(front, -0.0325)
+        # After releasing, the hand backs out before rising.
+        place_lift = [arm.fk(q)[:3, 3] for q in segments["place_lift"]["waypoints"]]
+        released = arm.fk(segments["place_descend"]["waypoints"][-1])[:3, 3]
+        self.assertAlmostEqual(place_lift[0][2], released[2], delta=0.003)
+        self.assertLess((place_lift[-1] - released) @ approach, -0.05)
+        np.testing.assert_allclose(planned["place_mm"][:2] - (np.array(SIDE_PLACE) * 1000),
+                                   (approach[:2] * (reach * 1000)), atol=6)
+
+    def test_too_short_object_needs_a_top_grasp(self):
+        self.observation = side_observation((dict(BOTTLE, size=(0.065, 0.065, 0.024)),))
+        self.pick = normalized(self.camera, [*BOTTLE["centre"], SIDE_TABLE_Z + 0.024])
+        with self.assertRaisesRegex(TransferRejected, "side grasp needs at least 28 mm"):
+            self.make()
+
+    def test_object_in_front_blocks_the_push_and_one_behind_does_not(self):
+        cup = {"centre": (0.48, -0.20), "size": (0.04, 0.04, 0.09), "yaw": 0.0}
+        self.observation = side_observation((BOTTLE, cup))
+        with self.assertRaisesRegex(TransferRejected, "would hit something 9\\d mm high in front of the object"):
+            self.make()
+        behind = dict(cup, centre=(0.70, -0.22))
+        self.observation = side_observation((BOTTLE, behind))
+        self.assertEqual(self.make()["grasp_mode"], "side")
+
+    def test_long_box_is_gripped_across_its_narrow_side(self):
+        # 70 x 40 mm box turned -5 deg, 50 mm fingers: several approaches fit; straight from the shoulder
+        # would close across about 50 mm, so the hand turns to approach along its length instead.
+        box = {"centre": BOTTLE["centre"], "size": (0.070, 0.040, 0.120), "yaw": math.radians(-5)}
+        self.observation = side_observation((box,))
+        self.pick = normalized(self.camera, [*BOTTLE["centre"], SIDE_TABLE_Z + 0.12])
+        self.place = normalized(self.camera, [0.62, -0.36, SIDE_TABLE_Z])
+        planned = self.make(finger_length_m=0.05)
+        self.assertAlmostEqual(planned["object_width_mm"], 40, delta=5)
+        long_axis = np.array([math.cos(box["yaw"]), math.sin(box["yaw"]), 0])
+        self.assertGreater(abs(np.array(planned["approach_axis"]) @ long_axis), math.cos(math.radians(5)))
+
+    def test_joint_move_that_dips_to_the_table_is_rejected(self):
+        scene = estimate_object(decode_side_depth(self.observation), K, self.camera,
+                                [round((self.pick[0] + 1) * WIDTH / 2), round((self.pick[1] + 1) * HEIGHT / 2)])
+        arm = chain()
+        low = np.eye(4)
+        low[:3, :3] = side_rotation([1, 0, 0], [0, 1, 0])
+        low[:3, 3] = [0.55, -0.20, SIDE_TABLE_Z + 0.01]
+        dipped = arm.solve(low, side_ready(), LIMITS)
+        check_clear_joint_move(arm, side_ready(), side_ready(), scene)
+        with self.assertRaisesRegex(IKError, "fingertips"):
+            check_clear_joint_move(arm, side_ready(), dipped, scene)
+
+
+def decode_side_depth(observation_):
+    return np.frombuffer(zlib.decompress(observation_["depth_zlib"]), "<u2").reshape(HEIGHT, WIDTH)
 
 
 class PlanTests(unittest.TestCase):
@@ -392,7 +552,7 @@ class PlanTests(unittest.TestCase):
 class FakeDevice:
     """The PantherDevice surface used by the card."""
 
-    def __init__(self, stop_width_mm=40.0):
+    def __init__(self, stop_width_mm=40.0, holding=(BOX["centre"], TABLE_Z + 0.06)):
         self.topics = {"camera_color": {"topic": RGB_TOPIC}, "camera_depth": {"topic": DEPTH_TOPIC}}
         self.joints = dict(zip(RIGHT_ARM_JOINTS, [-1.12, 0.0, 0.05, 0.0, 0.0, 0.0, 0.0, 0.0]))
         self.joints.update(joint_head0=0.3, joint_head1=0.0)
@@ -406,6 +566,7 @@ class FakeDevice:
         self.lift_fresh = True
         self.lift_position = 0.6
         self.odom = {"frame_id": "odom", "x": 0.0, "y": 0.0, "yaw": 0.0}
+        self.holding = holding  # object centre on the table and the height under which the fingers reach it
 
     def schema_joint_limits_deg(self):
         return {name: (math.degrees(lo), math.degrees(hi)) for name, (lo, hi) in LIMITS.items()}
@@ -468,7 +629,8 @@ class FakeDevice:
 
     def holding_zone(self):
         tip = chain().fk([self.joints[name] for name in RIGHT_ARM_JOINTS])[:3, 3]
-        return np.linalg.norm(tip[:2] - BOX["centre"]) < 0.02 and tip[2] < TABLE_Z + 0.06
+        centre, top = self.holding
+        return np.linalg.norm(tip[:2] - centre) < 0.02 and tip[2] < top
 
     def gripper_state(self):
         sent = sum(1 for call in self.calls if call[0] == "gripper")
@@ -528,7 +690,9 @@ class PluginTests(unittest.TestCase):
 
         self.plugin = PickPlacePlugin(self.device, {"side": "right"}, notify, inputs=FakeInputs(photo))
         ready_text = ",".join(f"{math.degrees(v):.3f}" for v in ready())
-        self.assertTrue(self.plugin.dispatch("config", {"ready_joints_deg": ready_text})["ok"])
+        # This scene is a low box in reach from above; SidePluginTests covers the default side grasp.
+        self.assertTrue(self.plugin.dispatch("config", {"ready_joints_deg": ready_text,
+                                                        "grasp_mode": "top"})["ok"])
 
     def wait(self):
         self.assertTrue(self.done.wait(60), "no ACP completion")
@@ -574,6 +738,15 @@ class PluginTests(unittest.TestCase):
         self.assertEqual(bad["code"], "INVALID_CONFIG")
         self.assertEqual(self.plugin.dispatch("config", {"squeeze_mm": 40})["code"], "INVALID_CONFIG")
         self.assertEqual(self.plugin.dispatch("config", {"unknown": 1})["code"], "INVALID_CONFIG")
+        self.assertEqual(self.plugin.dispatch("config", {"grasp_mode": "front"})["code"], "INVALID_CONFIG")
+        fresh = PickPlacePlugin(self.device, {}, lambda *a: None, inputs=FakeInputs(None))
+        self.assertEqual(fresh._config["grasp_mode"], "side")
+        prop = fresh.get_tools()[0]["configSchema"]["properties"]["grasp_mode"]
+        self.assertEqual((prop["enum"], prop["default"]), (["side", "top"], "side"))
+        top = PickPlacePlugin(self.device, {"grasp_mode": "top"}, lambda *a: None, inputs=FakeInputs(None))
+        self.assertEqual(top._config["grasp_mode"], "top")
+        with self.assertRaises(ValueError):
+            PickPlacePlugin(self.device, {"finger_length_mm": 0}, lambda *a: None, inputs=FakeInputs(None))
         with self.assertRaises(ValueError):
             PickPlacePlugin(self.device, {"finger_width_mm": 0}, lambda *a: None, inputs=FakeInputs(None))
 
@@ -899,6 +1072,44 @@ class PluginTests(unittest.TestCase):
 
 
 ROBOT_CLOCK_OFFSET_NS = 3600 * 1_000_000_000
+
+
+class SidePluginTests(unittest.TestCase):
+    def test_default_side_grab_runs_level_and_backs_out_after_release(self):
+        # Depth edges make the 65 mm bottle measure a few millimetres wider; the fingers stop on it.
+        device = FakeDevice(stop_width_mm=66.0, holding=(BOTTLE["centre"], SIDE_TABLE_Z + 0.15))
+        camera = camera_pose()
+        pick = normalized(camera, [*BOTTLE["centre"], SIDE_TABLE_Z + 0.15])
+        place = normalized(camera, [*SIDE_PLACE, SIDE_TABLE_Z])
+        depth = render(camera, (BOTTLE,), SIDE_TABLE_Z)
+        photo = {"jpeg": b"\xff\xd8jpeg", "depth_zlib": zlib.compress(depth.tobytes()),
+                 "captured_at": time.time(), "depth_captured_at": time.time(), "rgb_stamp_ns": 1,
+                 "rgb_header_stamp_ns": 1, "depth_stamp_ns": 1, "frame_id": "camera_color_optical_frame",
+                 "width": WIDTH, "height": HEIGHT, "intrinsics": {"K": K.ravel().tolist(), "model": "pinhole",
+                                                                  "D": [0.0] * 5},
+                 "depth_scale_m": 0.001, "objects": [{"name": "bottle", "position": pick, "confidence": 0.9}],
+                 "objects_timestamp": time.time(), "synchronization": {"mode": "stationary_window"},
+                 "input_identity": FakeInputs(None).identity()}
+        done, completions = threading.Event(), []
+
+        def notify(action_id, status, result, tool):
+            completions.append((status, result))
+            done.set()
+
+        plugin = PickPlacePlugin(device, {"side": "right"}, notify, inputs=FakeInputs(photo))
+        ready_text = ",".join(f"{math.degrees(v):.3f}" for v in side_ready())
+        self.assertTrue(plugin.dispatch("config", {"ready_joints_deg": ready_text})["ok"])
+        for action, args in (("observe", {}), ("grab_to", {"start_point_x": pick[0], "start_point_y": pick[1],
+                                                           "target_point_x": place[0],
+                                                           "target_point_y": place[1]})):
+            self.assertEqual(plugin.dispatch(action, dict(args, confirm_motion=True))["state"], "running")
+            self.assertTrue(done.wait(60), "no ACP completion")
+            done.clear()
+            self.assertEqual(completions[-1][0], "completed", completions[-1][1])
+        result = completions[-1][1]
+        self.assertEqual(result["grasp_mode"], "side")
+        self.assertTrue(result["grasp"]["detected"] and result["release_completed"])
+        self.assertAlmostEqual(result["object_height_mm"], 150, delta=5)
 
 
 class InputTests(unittest.TestCase):

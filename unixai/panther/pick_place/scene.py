@@ -178,6 +178,33 @@ def finger_obstacles(scene, centre, closing_axis, opening_m, tip_height_m, finge
     return int(path.sum()), float(np.quantile(scene["heights"][tall], 0.9))
 
 
+def swept_obstacles(scene, tip, forward, along_m, half_width_m, floor_m, *, clearance_m=0.004, min_points=10):
+    """Visible points, other than the object, inside the box a level hand sweeps.
+
+    Measured from the fingertip point ``tip`` on the table plane: along the
+    horizontal ``forward`` from ``along_m[0]`` to ``along_m[1]`` (the stand-off
+    plus finger and palm length behind the tip), within ``half_width_m`` of the
+    centre line across it, grown by ``clearance_m``. Anything there standing
+    higher than ``floor_m`` above the table (the fingers' lower edge) is in the
+    way. Returns (visible points in the box, obstacle height in metres or
+    ``None`` when clear).
+    """
+    normal = scene["table_normal"]
+    forward = np.asarray(forward, dtype=float)
+    forward = forward - normal * (forward @ normal)
+    forward /= np.linalg.norm(forward)
+    offsets = scene["points"] - np.asarray(tip, dtype=float)
+    along = offsets @ forward
+    across = np.abs(offsets @ np.cross(normal, forward))
+    inside = ((along > along_m[0] - clearance_m) & (along < along_m[1] + clearance_m)
+              & (across < half_width_m + clearance_m))
+    inside[scene["object_mask"]] = False
+    tall = inside & (scene["heights"] > floor_m - clearance_m)
+    if tall.sum() < min_points:
+        return int(inside.sum()), None
+    return int(inside.sum()), float(np.quantile(scene["heights"][tall], 0.9))
+
+
 def table_point(k, camera, pixel_xy, table, normal):
     """Where the ray through a pixel meets the table plane."""
     direction = camera[:3, :3] @ ray(k, *pixel_xy)

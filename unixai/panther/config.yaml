@@ -183,6 +183,13 @@ plugins:
     # across it. Conservative guesses; measure on the robot.
     finger_thickness_mm: 15
     finger_width_mm: 30
+    # Fingertip to where the finger meets the gripper body: a side grasp
+    # pushes in at most this deep. Guess; measure on the robot.
+    finger_length_mm: 40
+    # side: fingers level, pushed in at half the object height (most of the
+    # desk is reachable this way); top: vertical grasp from above (Panther's
+    # shoulders are too close to the desk for most positions).
+    grasp_mode: side
 
   # Continuous 50 Hz arm servo remains disabled until watchdog/hold behavior
   # has been measured on Panther hardware.

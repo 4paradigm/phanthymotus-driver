@@ -3,8 +3,13 @@
 Panther Driver 的 ACTUATOR 卡片，接口与 RealMan RM75 的同名卡片一致
 （`realman/rm75_6f_v/pick_place/README.md`）：`observe` 拍一张可用于抓放的 RGB-D 照片，
 `grab_to` 按照片中的目标点搬运，`grab_by` 按照片方向移动指定毫米，`cancel` 中止。
-相机是头部 Orbbec Gemini 2，执行臂默认是右臂和右夹爪（`config.yaml` 的 `side`），
-从正上方竖直抓取。启动、配置和页面刷新不会触发运动。
+相机是头部 Orbbec Gemini 2，执行臂默认是右臂和右夹爪（`config.yaml` 的 `side`）。
+默认 `grasp_mode=side`：手指水平朝前，从物体靠机器人一侧在半高处平推进去夹取；
+`grasp_mode=top` 从正上方竖直抓取。启动、配置和页面刷新不会触发运动。
+
+为什么默认侧抓：Panther 肩膀只比 74 cm 的桌面高约 37 cm（升降 0.62 m 时），手要竖直朝下，
+手腕得弯到限位附近，按随包 URDF 的限位只有离桌面约 5 cm 的一小片能到；手指水平朝前时，
+桌面前方 x 0.5～0.7 m、y −0.1～−0.3 m 的大部分位置都能到（离线 IK 扫描）。
 
 ## 画布数据流
 
@@ -46,7 +51,8 @@ VOP 须订阅同一 RGB，物品列表主题为 `<RGB 主题>/objects`。卡片�
 | 相机 | 腕上 RealSense，SDK 读标定并 `align(color)` | 头部 Orbbec，Driver 已配准，读 Driver 自己的内参 |
 | 坐标 | 固定安装映射 + X/Y 补偿 | 拍摄时刻 TF：`body_link ← 相机光学系`，无需补偿 |
 | 运动 | 控制器笛卡尔 `rm_movel` | 实机 URDF 上的数值 IK + `FollowJointTrajectory` 多点轨迹 |
-| 下降深度 | 配置的固定距离 | 由深度测出物体高度：指尖到顶面下 `grasp_depth_mm`，离桌面至少 10 mm |
+| 抓法 | 从正上方 | 默认侧抓（手指水平、物体半高处）；可选从正上方 |
+| 下降深度 | 配置的固定距离 | 由深度测出物体高度：侧抓在半高，top 指尖到顶面下 `grasp_depth_mm`，离桌面至少 10 mm |
 | 夹爪 | 力度寄存器 | 无力控：按测得宽度张开，合到“宽度 − `squeeze_mm`” |
 | 夹到判断 | 不判断（`grasp_checked=false`） | 按手指停住的位置判断 |
 | 观察位 | 每次移到配置关节角 | 可选；为空时不动手臂 |
@@ -98,20 +104,31 @@ X 向右、Y 向下为正，可以直接填 VOP 的 `position`。
 1. 拍照后底盘移动超过 10 mm 或 1°、升降移动超过 3 mm（目标是相对机身测得的）；
    现在读不到升降或里程计，或照片里没有这两项基准，也一律拒绝。
 2. 在保存的深度中拟合桌面（RANSAC，法向与竖直夹角不超过 10°）。
-3. 从抓取点向外找连通的、高出桌面的区域作为物体，求俯视轮廓最窄方向作为夹爪闭合方向，
-   得到宽度、长度和高度。物体须高出桌面至少 15 mm、宽度在 3 mm 到“全开宽度 − 10 mm”之间、
-   且与周围物体分开（区域不能伸到 75 mm 选择半径的边界）。
+3. 从抓取点向外找连通的、高出桌面的区域作为物体，求俯视轮廓最窄方向，得到宽度、长度和高度。
+   物体须与周围物体分开（区域不能伸到 75 mm 选择半径的边界），夹持宽度在 3 mm 到“全开宽度 − 10 mm”之间。
+   - top：最窄方向作为闭合方向，物体须高出桌面至少 15 mm。
+   - side：接近方向从肩膀指向物体，再左右各转 20°、40°，以及顺着物体长边（偏离肩膀方向不超过 40° 时）。
+     闭合方向水平、垂直于接近方向，夹持宽度和沿手指方向的深度都按该方向量轮廓；夹持最窄的方向先试。
+     手指竖起来的那一边（`finger_width_mm`）下缘离桌面至少 8 mm、上缘低于物体顶面 5 mm，
+     所以物体至少要约 28 mm 高。指尖伸过物体中心最多 15 mm、不超过远侧面前 5 mm，
+     且物体近侧面离手指根部（`finger_length_mm`）至少 5 mm；放不进手指的方向跳过。
 4. 放置点：`grab_to` 取目标像素射线与桌面的交点，`grab_by` 由抓取中心加位移。放置区域必须在照片内、
    可见，且除被搬运物体本身外没有高出桌面 15 mm 的东西。
-5. 手指路径：每个夹爪方向都检查两根手指经过的竖直区域（沿闭合方向从开口到开口外加手指厚度，
-   横向为手指宽度，各放宽 4 mm）。抓取时是张开下降的路径，放置时是从夹紧张开到全开的范围。
-   区域里除被搬运物体外有至少 10 个可见深度点高过指尖，就换下一个方向；所有方向都被挡时返回
-   “The open fingers would hit something … mm high beside the object / at the placement”。
-   被高物体挡住、相机看不到的地方无法检查。
-6. 在实机 `/robot_description` 上，从 `body_link` 到夹爪连接件逐段求逆解：预备姿态 → 抓取点上方
-   （关节空间）→ 竖直下降 → 抬起 → 在接近高度直线水平移动 → 竖直下降 → 抬起 → 回预备姿态。
-   直线段每 1～2 cm 一个路点，相邻路点关节跳变超过 0.2 rad 视为需要翻转构型，拒绝。
-   夹爪闭合方向有两个对称解；接近圆形的物体再多试几个方向。
+5. 手指路径（区域里除被搬运物体外有至少 10 个可见深度点挡路，就换下一个方向；所有方向都被挡时返回
+   “The open fingers would hit something … mm high …”）。被高物体挡住、相机看不到的地方无法检查。
+   - top：检查两根手指经过的竖直区域（沿闭合方向从开口到开口外加手指厚度，横向为手指宽度，各放宽 4 mm）。
+     抓取时是张开下降的路径，放置时是从夹紧张开到全开的范围；高过指尖即挡路（beside the object / at the placement）。
+   - side：检查手掌扫过的水平通道：沿接近方向从指尖往回到“退让距离 + 手指长 + 30 mm 手掌”，
+     宽度为张开宽度加两侧手指厚度，各放宽 4 mm；高过手指下缘即挡路（in front of the object / at the placement）。
+     指尖不越过物体远侧面，所以物体背后看不见的地方不会进入。
+6. 在实机 `/robot_description` 上，从 `body_link` 到夹爪连接件逐段求逆解，直线段每 1～2 cm 一个路点，
+   相邻路点关节跳变超过 0.2 rad 视为需要翻转构型，拒绝。
+   - top：预备姿态 → 抓取点上方（关节空间）→ 竖直下降 → 抬起 → 在接近高度直线水平移动 → 竖直下降 → 抬起
+     → 回预备姿态。闭合方向有两个对称解；接近圆形的物体再多试几个方向。
+   - side：预备姿态 → 物体前方退让点上方（关节空间）→ 竖直下降到抓取高度 → 水平推进 → 抬起 → 水平移动
+     → 竖直下降 → 水平退出 → 抬起 → 回预备姿态。退让距离是“指尖伸入量 + 物体半深 + 30 mm”；
+     手腕有两个对称的滚转解，都试。
+   两段关节空间运动（预备姿态 ↔ 抓放点上方）按 20 份采样，指尖离桌面不足 30 mm 就拒绝。
 7. 每个路点都按 Driver 的限位（随包 URDF 与实机 URDF 的交集）检查，速度不超过
    `arm_control.max_speed_deg_s` 和本卡片的 `joint_speed_deg_s`。
 
@@ -120,10 +137,11 @@ X 向右、Y 向下为正，可以直接填 VOP 的 `position`。
 1. 移到预备姿态 `ready_joints_deg`。**厂商休息姿态下手太低，张开夹爪会顶到底座**，
    所以必须先抬臂再开合。
 2. 张开到“物体宽度 + `open_margin_mm`”（不超过全开）。
-3. 移到抓取点上方 `approach_height_mm`，竖直下降。
+3. top：移到抓取点上方 `approach_height_mm`，竖直下降。
+   side：移到物体前方退让点上方 `approach_height_mm`，竖直下降到物体半高，再水平推进到指尖刚过物体中心。
 4. 夹到“物体宽度 − `squeeze_mm`”对应的位置，等手指停稳；按停住位置判断是否夹到。
 5. 竖直抬起，水平移到放置点上方（可按 `rotation_deg` 转动夹爪），竖直下降到物体底面离桌面
-   `place_release_height_mm`，张开，竖直抬起。
+   `place_release_height_mm`，张开；top 竖直抬起，side 先沿原方向水平退出再抬起。
 6. 回预备姿态，合上空夹爪。卡片不负责回到厂商休息姿态（它在 URDF 限位之外）。
 
 整个动作只切换一次控制器（`dual_arm_forward` → 该侧 `joint_trajectory`），结束后恢复。
@@ -182,8 +200,9 @@ width_mm = 44.5 + 53.8 × cos(0.22 + 2.51 × position)
 | `linear_speed_mm_s` | 40 | 直线升降和水平搬运速度，5～100 mm/s |
 | `ready_joints_deg` | 空 | 预备姿态 8 个关节角（°）。为空时拒绝搬运（`CONFIG_REQUIRED`） |
 | `observation_joints_deg` | 空 | 观察姿态；为空时 `observe` 不动手臂 |
+| `grasp_mode` | side | 抓法：`side` 手指水平侧抓，`top` 从正上方竖直抓 |
 | `approach_height_mm` | 100 | 抓取/放置点上方的接近和抬起高度 |
-| `grasp_depth_mm` | 25 | 指尖在物体顶面以下的深度 |
+| `grasp_depth_mm` | 25 | 仅 top：指尖在物体顶面以下的深度 |
 | `squeeze_mm` | 5 | 夹紧命令比物体窄的毫米数 |
 | `open_margin_mm` | 15 | 下降前张开比物体宽的毫米数 |
 | `place_release_height_mm` | 10 | 放置时物体底面离桌面的高度 |
@@ -193,7 +212,8 @@ width_mm = 44.5 + 53.8 × cos(0.22 + 2.51 × position)
 
 `config.yaml` 的 `vision_pick_and_drop` 段保存硬件相关的值：`side`、`base_link`、`tip_link`、
 `tool_offset_m`（夹爪连接件到两指尖中点）、`gripper_curve`、`finger_thickness_mm` / `finger_width_mm`
-（手指沿闭合方向的厚度和横向宽度，默认 15 / 30 mm，是偏保守的估计），以及两个姿态的默认值。
+（手指沿闭合方向的厚度和横向宽度，默认 15 / 30 mm，是偏保守的估计）、`finger_length_mm`
+（指尖到手指根部，默认 40 mm，决定侧抓能伸多深、多深的物体放得进手指），以及 `grasp_mode` 和两个姿态的默认值。
 
 ## 上机前
 
@@ -214,7 +234,8 @@ docker restart embodied-unixai-panther
 2. **工具点**：确认 `tool_offset_m` 对应两指尖中点：让夹爪悬在已知高度的桌面上方，比较 FK 与实测。
 3. **相机安装偏移**：Driver 目前把 `link_rgbd` 与 Orbbec `camera_link` 当作重合（CAD 估计）。
    用一个已知位置的标记物测出偏移，填入 `camera.estimated_body_mount`，所有使用相机位姿的卡片同时受益。
-4. **手指尺寸**：量出指尖附近手指沿闭合方向的厚度和横向宽度，更新 `finger_thickness_mm`、`finger_width_mm`。
+4. **手指尺寸**：量出指尖附近手指沿闭合方向的厚度和横向宽度、指尖到手指根部（夹爪外壳）的长度，
+   更新 `finger_thickness_mm`、`finger_width_mm`、`finger_length_mm`。
 5. 首次搬运用低速（如 `joint_speed_deg_s: 5`、`linear_speed_mm_s: 15`）和硬质、宽 3～6 cm 的物体。
 6. 以上都通过后，提交测得的值，把 `enabled` 改为 `true`，并在 `driver.yaml` 的 `cards` 中列出本卡片。
 

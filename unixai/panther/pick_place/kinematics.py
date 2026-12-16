@@ -85,6 +85,28 @@ def top_down_rotation(closing_axis):
     return np.column_stack((x_axis, y_axis, z_axis))
 
 
+def side_rotation(approach, closing_axis):
+    """Tool orientation for a level side grasp.
+
+    Fingertips (tool -Z) point along the horizontal ``approach`` and the
+    fingers close (tool Y) along the horizontal ``closing_axis``.
+    """
+    z_axis = -np.asarray(approach, dtype=float)
+    z_axis = z_axis - np.array([0.0, 0.0, z_axis[2]])
+    length = np.linalg.norm(z_axis)
+    if length < 1e-9:
+        raise ValueError("approach must have a horizontal component")
+    z_axis /= length
+    y_axis = np.asarray(closing_axis, dtype=float)
+    y_axis = y_axis - np.array([0.0, 0.0, y_axis[2]])
+    y_axis = y_axis - z_axis * (y_axis @ z_axis)
+    length = np.linalg.norm(y_axis)
+    if length < 1e-9:
+        raise ValueError("closing axis must be horizontal and across the approach")
+    y_axis /= length
+    return np.column_stack((np.cross(y_axis, z_axis), y_axis, z_axis))
+
+
 class Chain:
     """Movable joints between ``base`` and ``tip`` in the order given by ``joints``."""
 
