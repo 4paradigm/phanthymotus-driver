@@ -415,6 +415,7 @@ class HeliosServoEef:
         self.shutting_down = False
         self.shutdown_deadline = math.inf
         self.last_rx = None
+        self.stream_ready_at = None
         self.timing = {}
         self.last_session = None
         self.disconnect_requested = False
@@ -497,8 +498,24 @@ class HeliosServoEef:
                     if self.last_rx is not None:
                         gap = (received - self.last_rx) * 1000
                         self.timing["max_interval_ms"] = max(gap, self.timing.get("max_interval_ms", 0))
+                    if self.stream_ready_at is not None and received >= self.stream_ready_at:
+                        count = self.timing.get("stream_received", 0)
+                        if count == 0:
+                            self.timing["first_stream_wait_ms"] = (received - self.stream_ready_at) * 1000
+                        elif self.last_rx is not None:
+                            self.timing["max_stream_interval_ms"] = max(
+                                gap, self.timing.get("max_stream_interval_ms", 0))
+                        self.timing["stream_received"] = count + 1
                     self.last_rx = received
                     self.timing["received"] = self.timing.get("received", 0) + 1
+
+    def _stream_ready(self, started, pose, stamp):
+        with self.lock:
+            if self.cancelled.is_set() or self.result["state"] == "stopping":
+                return
+            self.stream_ready_at = time.monotonic()
+            self.timing["prepare_duration_ms"] = (self.stream_ready_at - started) * 1000
+            self.result.update(state="waiting", actual_tcp=pose, actual_tcp_stamp_ms=stamp)
 
     def _launch(self):
         with self.lock:
@@ -506,6 +523,7 @@ class HeliosServoEef:
                 raise RuntimeError("servo_eef driver is shutting down")
             self.pending = None
             self.last_rx = None
+            self.stream_ready_at = None
             self.timing = {}
             self.cancelled.clear()
             self.result = {"state": "waiting", "stop_confirmed": None}
@@ -784,6 +802,7 @@ class HeliosServoEef:
                     if not self.motion_gate.acquire(blocking=False):
                         raise RuntimeError("a Helios teaching or ServoL session already owns the arm")
                     acquired = True
+                    prepare_started = time.monotonic()
                     self._report(state="preparing")
                     await session.acquire_lease()
                     if self.cancelled.is_set():
@@ -802,13 +821,19 @@ class HeliosServoEef:
                     sink = new_sink(pose)
                     self._take()
                     stamp = self._publish(session, pose)
-                    self._report(state="waiting", actual_tcp=pose, actual_tcp_stamp_ms=stamp)
+                    self._stream_ready(prepare_started, pose, stamp)
                     next_feedback = time.monotonic() + 0.1
                     deadline = time.monotonic() + COMMAND_TIMEOUT_MS / 1000
                     continue
                 deadline = outcome.expires_at_ms / 1000
                 if await session.send(outcome.values, deadline, self.cancelled):
-                    last_sent = time.monotonic()
+                    sent = time.monotonic()
+                    with self.lock:
+                        if last_sent is not None:
+                            self.timing["max_send_interval_ms"] = max(
+                                (sent - last_sent) * 1000, self.timing.get("max_send_interval_ms", 0))
+                        self.timing["sdk_sent"] = self.timing.get("sdk_sent", 0) + 1
+                    last_sent = sent
                     last_pose = outcome.values
                     self._report(state="running", command_rejection=None)
                     next_send = time.monotonic() + SERVO_PERIOD_S
