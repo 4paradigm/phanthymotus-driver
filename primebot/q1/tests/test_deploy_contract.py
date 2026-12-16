@@ -11,7 +11,10 @@ HERE = Path(__file__).resolve().parent.parent
 class DeployContract(unittest.TestCase):
     def test_recording_interfaces_check_sdk_before_copy(self):
         dockerfile = (HERE / "Dockerfile").read_text(encoding="utf-8")
+        self.assertEqual(dockerfile.splitlines()[0], "# syntax=docker/dockerfile:1")
+        mount = dockerfile.index("RUN --mount=type=bind,source=recording_interfaces,target=/tmp/q1-recording")
         check = dockerfile.index("python3 -B /tmp/q1-recording/check_sdk.py src/aimdk_msgs")
+        self.assertLess(mount, check)
         self.assertLess(check, dockerfile.index("COPY recording_interfaces/"))
         with tempfile.TemporaryDirectory() as directory:
             sdk = Path(directory)

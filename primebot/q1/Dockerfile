@@ -1,3 +1,4 @@
+# syntax=docker/dockerfile:1
 ARG ROS_BASE_IMAGE=bj-warehouse.tencentcloudcr.com/phanthy-motus/ros-base:latest
 FROM ${ROS_BASE_IMAGE}
 ARG DEBIAN_FRONTEND=noninteractive

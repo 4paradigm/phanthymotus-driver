@@ -162,7 +162,9 @@ The Q1 saves new recordings under the temporary name `unnamed`. If a recording
 still has this name, rename it before starting another recording.
 
 The driver allows 2.5 seconds for a standalone library query, including DDS
-discovery. If a reply times out, it retries the read once within that budget.
+discovery. During playback, a list request can spend up to 0.7 seconds of
+that budget waiting for an in-progress `GetTaskInfo` poll to finish. If the
+catalog reply times out, the driver retries the read once within the same budget.
 Recording, playback and library changes are never automatically resent.
 
 Each **start_recording** and **play_recording** call requires explicit boolean
@@ -180,12 +182,18 @@ app and other controllers idle throughout recording and library changes.
 Both **start_recording** and **play_recording** reserve body control in the Q1
 bundle before sending a start request. An accepted start also returns an
 `action_id` for ACP. While the reservation is active, the bundle rejects
-competing posture and walking commands, including direct canvas calls. Other
-drivers and the manufacturer's app do not share this reservation.
+competing posture and walking commands, including direct canvas calls.
+`preset_postures.stop_motion` can reposition the arms, so it also returns
+`busy` during recording or playback, even on a platform interrupt. The
+`action_recording` interrupt hook handles playback stops separately.
+Other drivers and the manufacturer's app do not share this reservation.
 
-Check **info** for `body_control_reserved`, `session`, `stop_requested` and
-`result_unknown`. A timeout can end the ACP wait while body control remains
-reserved. Keep the original card instance until the session is closed. If it
+If **info** reports `result_unknown=true` and `body_control_reserved=true`,
+check `state` and `message`. While `stopping`, wait for the Q1's end result.
+If the state is `unknown`, verify on site that the operation has stopped
+before using **confirm_session_ended** on the original card. A timeout can
+end the ACP wait while body control remains reserved.
+Keep the original card instance until the session is closed. If it
 was deleted and the outcome is unknown, verify on site that the Q1 is no longer
 recording or playing back before restarting the driver to clear its local state.
 A restart cannot confirm or stop motion on the Q1.
@@ -276,7 +284,7 @@ body control reserved. Check on site that motion has stopped, then run
 ### Recording interface source and compatibility
 
 The recording definitions follow the Q1 firmware's app-facing `interface` package.
-On 2026-12-16 we compared them with the installed files under
+During review on 2026-12-16, we compared the definitions against the files under
 `/robot/software/interface/aimdk_msgs/share/aimdk_msgs/` on Q1 firmware
 `v1.0.0.4` (`/robot/software/firmware_version`). The interface release was
 `release-v1.2.1.17` (`/robot/software/interface/.version`) and `package.xml`
@@ -373,7 +381,10 @@ None shares a filename with the two messages and six services in
 `recording_interfaces/`. Before copying these definitions, the image build
 checks the entire SDK package for matching filenames, including nested
 directories. A conflict stops the build and lists the affected paths.
-The check uses the build context only and requires no runtime mount.
+The repository's [build script](../../build.sh) runs `docker buildx build`
+for `linux/arm64`. This Dockerfile requires BuildKit. Its `RUN --mount`
+reads `recording_interfaces/` from the build context only for this check.
+The running driver needs no mount for these files.
 
 To check the raw BMS message on a host connected to the Q1 with the vendor workspace sourced:
 

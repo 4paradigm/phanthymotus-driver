@@ -507,15 +507,21 @@ class ActionRecordingCard:
                 state = "unknown" if session and session.uncertain else "ready"
                 if session and session.stop_pending(self._watching):
                     state = "stopping"
-                return {"state": state, "selected_resource_key": self._selected.get(owner, self._selected.get("")),
+                info = {"state": state, "result_unknown": bool(session and session.uncertain),
+                        "body_control_reserved": session is not None}
+                if state == "unknown":
+                    info["message"] = ("Body control is still reserved. Verify on site that the operation has "
+                                       "stopped, then use confirm_session_ended on the original card.")
+                elif state == "stopping" and session.uncertain:
+                    info["message"] = ("Stop reply missing. Waiting for the Q1 to confirm playback has ended. "
+                                       "Body control is still reserved.")
+                return {**info, "selected_resource_key": self._selected.get(owner, self._selected.get("")),
                         "session": session.kind if session else None,
                         "recording_name": session.recording_name if session else None,
                         "session_resource_key": session.key if session and session.key else None,
-                        "body_control_reserved": session is not None,
                         "stop_requested": bool(session and session.stop_requested),
                         "running_action_id": running,
-                        "last_playback": self._last_playback,
-                        "result_unknown": bool(session and session.uncertain)}
+                        "last_playback": self._last_playback}
         if action not in ("list_recordings", "start_recording", "finish_and_save_recording", "play_recording",
                           "confirm_session_ended", "rename_recording", "delete_recording"):
             return None

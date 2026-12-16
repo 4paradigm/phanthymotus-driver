@@ -20,6 +20,8 @@ CATALOG_QUERY_S = 2.5
 SAVE_VERIFY_S = 2.0
 CUSTOM_MOTION = 3  # ResourceUpdate.RESOURCE_TYPE_CUSTOM_MOTION (not the playback enum)
 DEFAULT_KEY = "unnamed"
+# Status values come from Q1 SDK v1.1.8.0, aimdk_msgs/common/CommonState.msg.
+# _result maps them to request acceptance independently of motion completion.
 VENDOR_STATES = {0: "unknown", 1: "success", 2: "failure", 3: "aborted", 4: "timeout",
                  5: "invalid", 6: "in_manual", 100: "not_ready", 200: "pending",
                  300: "created", 400: "running"}
@@ -460,8 +462,15 @@ class RecordingRobot:
             peer.close()
 
     def _call(self, action, target=None):
-        # A stop can wait through a short status read plus the IPC grace period.
-        if not self._lock.acquire(timeout=PLAYBACK_QUERY_S + 0.4 if action == "stop" else 0):
+        # A stop or catalog read may wait through one GetTaskInfo poll and IPC
+        # grace period. Count that wait against the original catalog deadline.
+        wait = PLAYBACK_QUERY_S + 0.4 if action in ("stop", "list") else 0
+        deadline = None
+        if action == "list":
+            budget = min(self.timeout, CATALOG_QUERY_S)
+            wait = min(wait, budget)
+            deadline = time.monotonic() + budget
+        if not self._lock.acquire(timeout=wait):
             if action == "playback_info":
                 return None
             if action == "list":
@@ -475,14 +484,13 @@ class RecordingRobot:
             if action == "stop" and (self._play_key is None or self._play_key != target):
                 return {"accepted": False, "message": "This card has no matching playback session."}
             self._connect()
-            budget = self.timeout
-            if action == "list":
-                budget = min(budget, CATALOG_QUERY_S)
-            elif action == "playback_info":
-                budget = min(budget, PLAYBACK_QUERY_S)
-            elif action in ("rename_saved", "rename", "delete"):
-                budget = min(budget, 2.0)
-            deadline = time.monotonic() + budget
+            if deadline is None:
+                budget = self.timeout
+                if action == "playback_info":
+                    budget = min(budget, PLAYBACK_QUERY_S)
+                elif action in ("rename_saved", "rename", "delete"):
+                    budget = min(budget, 2.0)
+                deadline = time.monotonic() + budget
             self._channel.send((action, target, deadline))
             while not self._closed.is_set() and time.monotonic() < deadline + 0.3:
                 if not self._channel.poll(0.05):

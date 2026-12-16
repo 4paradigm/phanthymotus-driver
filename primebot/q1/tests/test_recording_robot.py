@@ -235,6 +235,41 @@ class RecordingTransportTests(unittest.TestCase):
         channel.close.assert_not_called()
         self.assertTrue(robot.stop_playback("test1")["accepted"])
 
+    def test_list_waits_for_a_playback_poll_within_its_original_deadline(self):
+        robot = RecordingRobot(0)
+        robot._connect = Mock()
+        robot._lock = Mock()
+        channel = robot._channel = Mock()
+        rows = [{"resource_key": "Wave"}]
+        channel.recv.return_value = ("result", rows)
+        with patch("recording_robot.time.monotonic", return_value=10.0) as clock:
+            def finish_poll(timeout):
+                self.assertGreaterEqual(timeout, 0.3)
+                self.assertLessEqual(timeout, 0.7)
+                clock.return_value += 0.3
+                return True
+
+            robot._lock.acquire.side_effect = finish_poll
+            self.assertEqual(robot.list_recordings(), rows)
+        channel.send.assert_called_once_with(("list", None, 12.5))
+        robot._lock.release.assert_called_once_with()
+
+    def test_list_lock_timeout_keeps_worker_and_writes_do_not_queue(self):
+        robot = RecordingRobot(0, timeout=0.15)
+        robot._lock = Mock()
+        robot._lock.acquire.return_value = False
+        robot._connect = Mock()
+        channel = robot._channel = Mock()
+        with self.assertRaisesRegex(RuntimeError, "still in progress"):
+            robot.list_recordings()
+        robot._lock.acquire.assert_called_once_with(timeout=0.15)
+        self.assertFalse(robot.play_recording("Wave")["accepted"])
+        robot._lock.acquire.assert_called_with(timeout=0)
+        robot._connect.assert_not_called()
+        channel.send.assert_not_called()
+        channel.close.assert_not_called()
+        robot._lock.release.assert_not_called()
+
     def test_list_reuses_worker_after_read_timeout_but_disconnects_on_lost_ipc(self):
         robot = RecordingRobot(0)
         robot._connect = Mock()
