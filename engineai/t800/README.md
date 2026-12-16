@@ -235,6 +235,20 @@ PulseAudio——这是官方「aplay 播放 + pactl 音量」模型成立的前�
 压低读前缓冲；部署侧设置 `PULSE_LATENCY_MSEC=40` 控制 PulseAudio
 tsched 延迟上限（见 `deploy/service.yml`）。
 
+## PICO 双臂遥操
+
+`teleop_control` 在双臂求解和下发前共用输入帧的 300 ms 有效期。过期目标会丢弃。
+关节反馈超过 100 ms 时立即释放覆盖控制。若反馈在距原采样不足 300 ms 时恢复、
+电机和运动状态正常，保留校准。等待反馈恢复后，松开双侧 Grip 再重新握住。
+持续断流、关节数据损坏或电机故障会清除基准，排除异常后需要重新校准。
+
+`status` 中的 `session_state` 和 `reason` 表示当前状态。以下统计在新会话开始时重置。
+
+- `last_ik_timing` 分别记录提交时输入帧年龄、排队、求解和结果读取等待时间，单位为毫秒。
+- `ik_timeout_count` 按过期请求计数。`ik_timeout_ms` 是最近一次检测到过期时的输入帧年龄。
+  `last_ik_timeout` 记录该帧序号、检测阶段和可用的计时数据。
+- `joint_gap_count` 统计进入短暂关节反馈中断处理的次数。
+
 ## 运行
 
 机器人必须通过主机内置以太网口访问；官方默认 ROS Domain 为 69。

@@ -47,6 +47,7 @@ class _FakeState:
         self.joints[16] = -0.3  # J16_ELBOW_PITCH_L
         self.joints[21] = -0.3  # J21_ELBOW_PITCH_R
         self.joints_stale = False
+        self.joint_age = .02
         self.motor_error = [0] * len(T800_JOINT_NAMES)
         self.motor_offline = [False] * len(T800_JOINT_NAMES)
         self.motor_enabled = [True] * len(T800_JOINT_NAMES)
@@ -59,7 +60,10 @@ class _FakeState:
 
     def _snapshot(self, name: str):
         if name == "joints":
-            return {"state": "running", "stale": self.joints_stale, "age_sec": 0.02}
+            return {"state": "running", "stale": self.joints_stale, "age_sec": self.joint_age,
+                    "joints": [{"idx": i, "q": q} for i, q in enumerate(self.joints)]}
+        if name == "motion_state":
+            return {"current_motion_task": self.motion, "stale": False}
         if name == "motor_health":
             return {
                 "state": "running",
@@ -236,6 +240,335 @@ class TestT800TeleopControlPlugin(unittest.TestCase):
         plugin.receive(frame)
         plugin.step()
         return seq + 1
+
+    def _engage(self):
+        p, c, state, group, out, _ = self._make_plugin("live")
+        self.addCleanup(p.halt)
+        p.dispatch("start", {"input_topic": COMMAND_TOPIC})
+        seq = self._calibrate(p, c)
+        c.advance_ms(10)
+        p.receive(_make_pico_frame(c.now_ns, seq=seq, grip_l=1., grip_r=1.))
+        p.step()
+        self.assertTrue(p.info()["engaged"], p.info())
+        return p, c, state, group, out, seq
+
+    def test_t800_j22_endpoint_clips_before_rate_limit(self):
+        p, c, state, _, out, _ = self._engage()
+        q = p._commanded_arms.copy()
+        high = T800_JOINT_POSITION_LIMITS[22][1]
+        q[-1] = high + .2
+        for i in range(60):
+            c.advance_ms(50)
+            p._emit_live_target(q, state.joints, c.now_ns, freshly_engaged=False)
+        self.assertAlmostEqual(out[-1]["position"][-1], high)
+        self.assertEqual(out[-1]["velocity"][-1], 0.)
+        for a,b in zip(out,out[1:]):
+            self.assertLessEqual(abs(a["position"][-1]-b["position"][-1]), .07500001)
+            self.assertLessEqual(b["position"][-1], high)
+
+    def test_j19_feedback_zero_does_not_reset_published_reference(self):
+        p, c, state, _, out, _ = self._engage()
+        q = p._commanded_arms.copy()
+        q[6] = -.008968
+        c.advance_ms(500)
+        p._emit_live_target(q, state.joints, c.now_ns, freshly_engaged=False)
+        q[6] = -.027771
+        c.advance_ms(10)
+        p._emit_live_target(q, state.joints, c.now_ns, freshly_engaged=False)
+        self.assertAlmostEqual(out[-1]["position"][6], -.008968 - .015)
+        self.assertTrue(p.info()["engaged"])
+
+    def test_failed_write_does_not_move_reference_and_releases(self):
+        p, c, _, _, out, seq = self._engage()
+        before = p._commanded_arms.copy()
+        def fail_move(cmd):
+            if cmd["weight"]:
+                raise OSError("transport failed")
+            out.append(cmd)
+        p._override_sink = fail_move
+        c.advance_ms(40)
+        p.receive(_make_pico_frame(c.now_ns, seq=seq+1, grip_l=1., grip_r=1., left_pos=(.31,.25,1.)))
+        p.step()
+        np.testing.assert_array_equal(p._commanded_arms, before)
+        self.assertEqual(p.info()["reason"], "control_error")
+        self.assertEqual(out[-1]["weight"], 0.)
+        self.assertFalse(p.info()["calibrated"])
+
+    def test_missing_motor_feedback_or_j22_error_releases_even_when_paused(self):
+        for reason in ("motor_health_stale", "J22:error_code=8216", "joint_state_incomplete"):
+            p,c,state,_,out,seq = self._engage()
+            c.advance_ms(10)
+            p.receive(_make_pico_frame(c.now_ns,seq=seq+1))
+            p.step()
+            if reason == "motor_health_stale":
+                read = state._snapshot
+                state._snapshot = lambda name: {"stale": True} if name == "motor_health" else read(name)
+            elif reason.startswith("J22"):
+                state.motor_error[22] = 8216
+            else:
+                state.joints.pop()
+            p.step()
+            self.assertIn(reason,p.info()["last_error"])
+            self.assertFalse(p.motion_active())
+            self.assertEqual(out[-1]["weight"], 0.)
+            self.assertFalse(p.info()["calibrated"])
+            p.halt()
+
+    def test_short_joint_gap_releases_then_requires_fresh_regrip(self):
+        p, c, state, _, out, seq = self._engage()
+        epoch = p.info()["mapping_epoch"]
+
+        def tick(age, grip=1.):
+            nonlocal seq
+            state.joint_age = age
+            c.advance_ms(10)
+            seq += 1
+            p.receive(_make_pico_frame(c.now_ns, seq=seq, grip_l=grip, grip_r=grip))
+            p.step()
+
+        tick(.100)
+        self.assertTrue(p.info()["engaged"])
+        tick(.101)
+        self.assertEqual(out[-1]["weight"], 0.)
+        count = len(out)
+        self.assertFalse(p.motion_active())
+        self.assertTrue(p.output_reserved())
+        self.assertEqual(p.info()["reason"], "joint_state_stale")
+        tick(.111, 0.)  # pre-recovery release does not count
+        tick(.012)
+        tick(.012)
+        self.assertEqual(len(out), count)
+        self.assertTrue(p.info()["calibrated"])
+        self.assertEqual(p.info()["joint_gap_count"], 1)
+        tick(.012, 0.)
+        state.joints[16] -= .08
+        tick(.012)
+        self.assertTrue(p.info()["engaged"])
+        self.assertEqual(p.info()["mapping_epoch"], epoch)
+        self.assertEqual(out[-1]["position"][3], state.joints[16])
+
+    def test_long_gap_or_motor_fault_clears_baseline_even_after_release(self):
+        for fault in ("J22", "expired", "late_recovery", "invalid"):
+            with self.subTest(fault=fault):
+                p, c, state, _, out, _ = self._engage()
+                state.joint_age = .101
+                p.step()
+                count = len(out)
+                if fault == "J22":
+                    state.motor_error[22] = 8216
+                elif fault == "expired":
+                    state.joint_age = .300
+                elif fault == "late_recovery":
+                    c.advance_ms(199)
+                    state.joint_age = .015
+                else:
+                    state.joints.pop()
+                p.step()
+                self.assertEqual(p.info()["reason"], "live_admission_lost")
+                self.assertFalse(p.info()["calibrated"])
+                self.assertFalse(p.motion_active())
+                self.assertEqual(len(out), count)
+                if fault == "J22":
+                    self.assertIn("J22:error_code=8216", p.info()["last_error"])
+
+    def test_gap_does_not_hide_failed_release(self):
+        p, _, state, _, _, _ = self._engage()
+        def fail(cmd):
+            raise OSError("release unavailable")
+        p._override_sink = fail
+        state.joint_age = .101
+        p.step()
+        state.joint_age = .012
+        p.step()
+        self.assertTrue(p.info()["release_failed"])
+        self.assertEqual(p.info()["reason"], "override_release_failed")
+        self.assertTrue(p.output_reserved())
+
+    def test_switch_to_live_requires_new_anchor(self):
+        p,c,_,_,out,_ = self._make_plugin()
+        self.addCleanup(p.halt)
+        p.dispatch("start", {"input_topic":COMMAND_TOPIC})
+        seq = self._calibrate(p,c)
+        self.assertTrue(p.info()["calibrated"])
+        p.dispatch("config", {"mode":"live"})
+        c.advance_ms(10)
+        p.receive(_make_pico_frame(c.now_ns,seq=seq,grip_l=1.,grip_r=1.))
+        p.step()
+        self.assertFalse(p.info()["calibrated"])
+        self.assertEqual(out, [])
+
+    def _async_ik(self, p):
+        from unittest.mock import Mock
+        from teleop_control import _LatestIK, _solve_pair
+        worker = p._solver = _LatestIK(p._kinematics, False)
+        pipe = worker.conn = Mock()
+        self.addCleanup(setattr, worker, "conn", None)
+        pipe.recv.side_effect = lambda: _solve_pair(p._kinematics,pipe.send.call_args.args[0])
+        return pipe
+
+    def test_deadline_interrupts_ik_iterations_and_is_shared_between_arms(self):
+        import time
+        from unittest.mock import Mock, patch
+        from teleop_control import _solve_pair
+        model = T800ArmKinematics()
+        with patch.object(model, "_fk_internal", wraps=model._fk_internal) as fk:
+            with self.assertRaisesRegex(TimeoutError, "ik_timeout"):
+                model.solve_arm_ik("left", [0.]*3, [0.,0.,0.,1.], [0.]*5, deadline_ns=time.monotonic_ns()-1)
+            fk.assert_not_called()
+        fake = Mock()
+        request = ({"left": (), "right": ()}, [0.]*10, 0., .12)
+        limit = time.monotonic_ns() + 300_000_000
+        _solve_pair(fake, (request, limit))
+        self.assertEqual([call.kwargs["deadline_ns"] for call in fake.solve_arm_ik.call_args_list],
+                         [limit, limit])
+
+    def test_delayed_pickup_records_source_age_separately_from_solve(self):
+        from unittest.mock import patch
+        p, c, _, _, out, seq = self._engage()
+        pipe = self._async_ik(p)
+        def send():
+            nonlocal seq
+            seq += 1
+            p.receive(_make_pico_frame(c.now_ns, seq=seq, grip_l=1., grip_r=1.))
+        send()
+        c.advance_ms(20)
+        with patch("teleop_control.time.monotonic_ns", side_effect=c):
+            p.step()
+            self.assertEqual(pipe.send.call_args.args[0][1], c.now_ns + 280_000_000)
+            pair, _, _ = pipe.recv.side_effect()
+            pipe.recv.side_effect = None
+            pipe.recv.return_value = (pair, c.now_ns + 2_000_000, c.now_ns + 7_000_000)
+            c.advance_ms(150)
+            send()  # PICO keeps streaming while the control thread is delayed.
+            c.advance_ms(137)
+            send()
+            pipe.poll.return_value = True
+            p.step()
+        self.assertEqual(p.info()["reason"], "ik_stale")
+        event = p.info()["last_ik_timeout"]
+        self.assertEqual((event["age_ms"], event["stage"]), (307, "result"))
+        self.assertEqual(event["timing"]["solve_ms"], 5)
+        self.assertEqual(event["timing"]["pickup_ms"], 280)
+        self.assertEqual(out[-1]["velocity"], [0.]*10)
+
+    def test_cached_solution_expiry_holds_but_does_not_expire_newer_job(self):
+        p, c, state, _, out, seq = self._engage()
+        pipe = self._async_ik(p)
+
+        def tick(ms, solved):
+            nonlocal seq
+            c.advance_ms(ms)
+            seq += 1
+            pipe.poll.return_value = solved
+            p.receive(_make_pico_frame(c.now_ns, seq=seq, grip_l=1., grip_r=1.))
+            p.step()
+
+        tick(10, False)
+        tick(160, True)
+        tick(150, False)
+        self.assertEqual(p.info()["reason"], "ik_pending")
+        self.assertEqual(out[-1]["velocity"], [0.] * 10)
+        tick(10, True)
+        self.assertTrue(p.info()["engaged"])
+        tick(150, False)
+        tick(150, False)
+        self.assertEqual(p.info()["reason"], "ik_stale")
+        self.assertEqual(p.info()["ik_timeout_ms"], 300)
+        self.assertEqual(p.info()["last_ik_timeout"]["stage"], "pending")
+        tick(5, False)
+        self.assertEqual(p.info()["ik_timeout_count"], 1)
+        tick(10, True)
+        self.assertFalse(p.info()["engaged"])
+        self.assertEqual(p.info()["ik_timeout_count"], 1)
+        self.assertEqual(p.info()["last_ik_timeout"]["age_ms"], 300)
+        self.assertIsNotNone(p.info()["last_ik_timeout"]["timing"])
+
+    def test_async_dual_arm_reach_and_reverse_at_40ms_per_solve(self):
+        p, c, state, _, out, seq = self._engage()
+        pipe = self._async_ik(p)
+        sent = 0
+        for i in range(168):
+            c.advance_ms(10)
+            pipe.poll.return_value = i-sent >= 4
+            if i % 2 == 0:
+                x = .04*(1-math.cos(i*math.pi/64))
+                p.receive(_make_pico_frame(c.now_ns,seq=seq+i+1, grip_l=1.,grip_r=1.,
+                          left_pos=(.25+x,.25,1.), right_pos=(.25+x,-.25,1.)))
+            n = pipe.send.call_count
+            p.step()
+            if pipe.send.call_count != n:
+                sent = i
+            self.assertIn(p.info()["reason"], (None,"ik_pending"))
+            delayed = out[max(0, len(out) - 4)]["position"]
+            for j, value in zip(DUAL_ARM_INDICES, delayed):
+                state.joints[j] = value
+        data=np.array([cmd["position"] for cmd in out])
+        for arm in (data[:,:5],data[:,5:]):
+            d=np.diff(arm,axis=0)
+            self.assertLessEqual(np.max(np.abs(d)),.01500001)
+            self.assertGreater(np.max(np.ptp(arm,axis=0)),.05)
+            self.assertTrue(np.any((d.min(axis=0)<-.001)&(d.max(axis=0)>.001)))
+            self.assertGreater(np.count_nonzero(np.max(np.abs(d),axis=1)>.0001),len(d)//3)
+
+    # G1 #330 test_teleop_alignment: poses may coalesce, operator events may not.
+    def test_batched_input_preserves_pause_until_regrip(self):
+        for event, reason in (("release", "operator_pause"), ("button", "operator_pause"),
+                              ("tracking", "tracking_lost"), ("gap", "input_stale")):
+            with self.subTest(event=event):
+                p, c, _, _, out, seq = self._engage()
+                before = out[-1]["position"]
+                c.advance_ms(301 if event == "gap" else 10)
+                p.receive(_make_pico_frame(c.now_ns, seq=seq+1, grip_l=float(event != "release"),
+                          grip_r=1., tracked=event != "tracking", x_pressed=event == "button",
+                          a_pressed=event == "button"))
+                for i, grip in enumerate((1., 1., 1., 0., 1.), 2):
+                    c.advance_ms(10)
+                    p.receive(_make_pico_frame(c.now_ns, seq=seq+i, grip_l=grip, grip_r=grip,
+                              left_pos=(.30, .25, 1.)))
+                    p.step()
+                    if i <= 4:
+                        self.assertEqual(p.info()["reason"], reason)
+                        self.assertFalse(p.info()["engaged"])
+                        self.assertEqual(out[-1]["position"], before)
+                        self.assertEqual(out[-1]["velocity"], [0.]*10)
+                self.assertTrue(p.info()["engaged"])
+                self.assertIsNone(p.info()["reason"])
+
+    def test_normal_source_coalescing_does_not_pause_following(self):
+        p, c, _, _, _, seq = self._engage()
+        for offset in (2, 5, 6, 8):
+            c.advance_ms(10)
+            p.receive(_make_pico_frame(c.now_ns, seq=seq+offset, grip_l=1., grip_r=1.))
+            if offset in (5, 8):
+                p.step()
+                self.assertTrue(p.info()["engaged"])
+
+    # G1 #330 test_teleop_reset: only one continuous, unambiguous press counts.
+    def test_conflicting_or_batched_button_release_restarts_long_press(self):
+        for action in ("confirm", "reset"):
+            for conflict in (True, False):
+                with self.subTest(action=action, conflict=conflict):
+                    p, c, _, _, out, seq = self._engage()
+                    old_epoch = p.info()["mapping_epoch"]
+                    for i in range(1, 22):
+                        c.advance_ms(100)
+                        xa = conflict if i == 9 else action == "confirm"
+                        yb = conflict if i == 9 else action == "reset"
+                        p.receive(_make_pico_frame(c.now_ns, seq=seq+i, x_pressed=xa,
+                                  a_pressed=xa, y_pressed=yb, b_pressed=yb))
+                        if i != 9:
+                            p.step()
+                        if i == 19:
+                            self.assertEqual(p.info()["mapping_epoch"], old_epoch)
+                            self.assertTrue(p.info()["calibrated"])
+                            self.assertTrue(p.motion_active())
+                    if action == "confirm":
+                        self.assertEqual(p.info()["mapping_epoch"], old_epoch+1)
+                        self.assertFalse(p.motion_active())
+                        self.assertEqual(out[-1]["weight"], 0.)
+                    else:
+                        self.assertEqual(p.info()["reason"], "releasing")
+                        self.assertFalse(p.info()["calibrated"])
 
     def test_stale_stream_does_not_reengage_on_fresh_held_grip(self):
         plugin, clock, _, _, outputs, _ = self._make_plugin(mode="live")
@@ -514,6 +847,10 @@ class TestT800TeleopControlPlugin(unittest.TestCase):
             plugin.step()
             seq += 1
 
+        self.assertEqual(plugin.info()["reason"], "releasing")
+        self.assertAlmostEqual(overrides[-1]["weight"], 1 / 3)
+        clock.advance_ms(50)
+        plugin.step()
         self.assertFalse(plugin.motion_active())
         self.assertEqual(overrides[-1]["weight"], 0.0)
         self.assertEqual(plugin.info()["reason"], "authority_released")
@@ -546,6 +883,7 @@ class TestT800TeleopControlPlugin(unittest.TestCase):
         self.assertEqual(outputs[-1]["position"], before)
         tick(1.)
         self.assertFalse(plugin.info()["engaged"])
+        self.assertEqual(plugin.info()["reason"], "ik_target_unreachable")
         state.motion = "pd_stand"
         tick(1.)
         self.assertEqual(outputs[-1]["weight"], 0.)

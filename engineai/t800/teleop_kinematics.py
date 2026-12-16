@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import copy
 import math
+import time
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from pathlib import Path
@@ -400,6 +401,7 @@ class T800ArmKinematics:
         position_tolerance_m: float = 0.005,
         reachable_tolerance_m: float = 0.08,
         max_iter_step_rad: float = 0.25,
+        deadline_ns: int | None = None,
     ) -> IKResult:
         """Solve 5-DOF damped least-squares IK for one T800 arm."""
         target_p = np.asarray(target_position, dtype=np.float64)
@@ -417,6 +419,8 @@ class T800ArmKinematics:
 
         I3 = np.eye(3, dtype=np.float64)
         for _ in range(max(1, int(max_iterations))):
+            if deadline_ns is not None and time.monotonic_ns() >= deadline_ns:
+                raise TimeoutError("ik_timeout")
             pos, rot, origins, axes, points = self._fk_internal(side, q, torso_yaw)
             dp = target_p - pos
             dr = rot_log(target_r @ rot.T)
@@ -426,11 +430,9 @@ class T800ArmKinematics:
                 break
 
             n = len(origins)
-            jac_p = np.zeros((3, n), dtype=np.float64)
-            jac_r = np.zeros((3, n), dtype=np.float64)
-            for idx in range(n):
-                jac_p[:, idx] = np.cross(axes[idx], pos - origins[idx])
-                jac_r[:, idx] = axes[idx]
+            # Evaluate all five Jacobian columns in one NumPy call.
+            jac_r = np.asarray(axes).T
+            jac_p = np.cross(jac_r.T, pos - np.asarray(origins)).T
 
             # Null-space priority CLIK: 3-DOF wrist position has full priority;
             # remaining 2 DOFs of the 5-DOF arm track forearm orientation cleanly.

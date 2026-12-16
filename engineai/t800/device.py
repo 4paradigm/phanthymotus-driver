@@ -601,18 +601,22 @@ class StatePlugin:
             PowerInfo,
         )
 
+        # Independent ordered readers on the existing multithreaded executor.
+        # A burst of IMU or command callbacks must not queue old joint samples.
+        from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
+        latest = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT,
+                            history=HistoryPolicy.KEEP_LAST, durability=DurabilityPolicy.VOLATILE)
         self._running = True
+        self._joint_group = MutuallyExclusiveCallbackGroup()
         self._sub_node.create_subscription(
-            JointState, self._topics["joint_state"], self._on_joints, _BEST_EFFORT
+            JointState, self._topics["joint_state"], self._on_joints, latest,
+            callback_group=self._joint_group,
         )
         self._sub_node.create_subscription(
             ImuInfo, self._topics["imu"], self._on_imu, _BEST_EFFORT
         )
         self._sub_node.create_subscription(
             GamepadKeys, self._topics["gamepad"], self._on_gamepad, _BEST_EFFORT
-        )
-        self._sub_node.create_subscription(
-            MotorDebug, self._topics["motor_debug"], self._on_motor_debug, _BEST_EFFORT
         )
         self._sub_node.create_subscription(
             JointState, self._topics["motor_state"], self._on_motor_state, _BEST_EFFORT
@@ -626,8 +630,15 @@ class StatePlugin:
         self._sub_node.create_subscription(
             PowerInfo, self._topics["power"], self._on_power, _BEST_EFFORT
         )
+        self._motion_group = MutuallyExclusiveCallbackGroup()
+        self._motor_group = MutuallyExclusiveCallbackGroup()
         self._sub_node.create_subscription(
-            MotionState, self._topics["motion_state"], self._on_motion, _BEST_EFFORT
+            MotionState, self._topics["motion_state"], self._on_motion, latest,
+            callback_group=self._motion_group,
+        )
+        self._sub_node.create_subscription(
+            MotorDebug, self._topics["motor_debug"], self._on_motor_debug, latest,
+            callback_group=self._motor_group,
         )
         self._timer = self._pub_node.create_timer(0.05, self._publish_tick)
 

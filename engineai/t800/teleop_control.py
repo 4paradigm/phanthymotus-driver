@@ -70,9 +70,8 @@ except ImportError:  # local checkout without /work on sys.path
         validate_input,
     )
 
-from control import T800_JOINT_POSITION_LIMITS, action_schema
+from control import T800_JOINT_NAMES, T800_JOINT_POSITION_LIMITS, action_schema, validate_joint_positions
 from teleop_kinematics import (
-    ARM_INDICES,
     DUAL_ARM_INDICES,
     TORSO_JOINT_INDEX,
     IKResult,
@@ -86,7 +85,10 @@ DEFAULT_ARM_STIFFNESS = (30.0, 30.0, 15.0, 30.0, 15.0, 40.0, 40.0, 20.0, 40.0, 2
 DEFAULT_ARM_DAMPING = (1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0)
 
 HOLD_CONFIRM_NS = 1_000_000_000  # 1.0 s hold for X+A calibration and Y+B release
-MAX_JOINT_FEEDBACK_AGE_S = 1.0
+MAX_JOINT_FEEDBACK_AGE_S = 0.1
+# Retain only the baseline during a brief gap. Never extend output validity.
+JOINT_GAP_FAULT_NS = 300_000_000
+ARM_BOUNDS = np.array([T800_JOINT_POSITION_LIMITS[i] for i in DUAL_ARM_INDICES])
 ALIGN_POS_TOL_M = 0.04
 ALIGN_ROT_TOL_RAD = 0.25
 
@@ -146,8 +148,17 @@ def _button_pressed(frame: dict, side: str, button: str) -> bool:
     return state.get("available") is True and state.get("pressed") is True
 
 
-def _combo_pressed(frame: dict, left_btn: str, right_btn: str) -> bool:
-    return _button_pressed(frame, "left", left_btn) and _button_pressed(frame, "right", right_btn)
+def _operator_controls(frame):
+    left, right = frame["left"]["grip"] >= .5, frame["right"]["grip"] >= .5
+    confirm = _button_pressed(frame, "left", "x") and _button_pressed(frame, "right", "a")
+    reset = _button_pressed(frame, "left", "y") and _button_pressed(frame, "right", "b")
+    released = not (left or right)
+    combo = None
+    if confirm or reset:
+        combo = "confirm" if confirm else "reset"
+        if not released or (confirm and reset):
+            combo = "conflict"
+    return left and right, released, combo
 
 
 DEFAULT_FASTDDS_PROFILE = "/opt/phanthy-motus/dds-local.xml"
@@ -238,6 +249,10 @@ class _FastDdsTeleopBridge:
         self._proc = None
         self._reader: threading.Thread | None = None
 
+    @property
+    def running(self):
+        return bool(self._proc and self._proc.is_alive() and self._reader and self._reader.is_alive())
+
     def start(self) -> None:
         with self._lock:
             if self._proc is not None and self._proc.is_alive():
@@ -312,13 +327,19 @@ class _FastDdsTeleopBridge:
             reader.join(timeout=0.5)
 
 
-def _solve_pair(model, request):
-    targets, seed, yaw, weight = request
-    return tuple(
-        model.solve_arm_ik(side, *targets[side], seed[start:start+5],
-                           torso_yaw=yaw, orientation_weight=weight)
-        for side, start in (("left", 0), ("right", 5))
-    )
+def _solve_pair(model, job):
+    (targets, seed, yaw, weight), deadline_ns = job
+    started = time.monotonic_ns()
+    try:
+        pair = tuple(
+            model.solve_arm_ik(side, *targets[side], seed[start:start+5],
+                               torso_yaw=yaw, orientation_weight=weight, deadline_ns=deadline_ns)
+            for side, start in (("left", 0), ("right", 5))
+        )
+    except Exception as exc:
+        pair = str(exc)
+    finished = time.monotonic_ns()
+    return ("ik_timeout" if finished >= deadline_ns else pair), started, finished
 
 
 def _ik_worker(conn, model):
@@ -328,11 +349,7 @@ def _ik_worker(conn, model):
             request = conn.recv()
             if request is None:
                 return
-            try:
-                result = _solve_pair(model, request)
-            except Exception as exc:
-                result = str(exc)
-            conn.send(result)
+            conn.send(_solve_pair(model, request))
     except (EOFError, OSError):
         pass
     finally:
@@ -345,6 +362,7 @@ class _LatestIK:
         self.model = model
         self.conn = self.proc = None
         self.busy = self.last_key = self.result = None
+        self.timing = None
         if asynchronous:
             ctx = multiprocessing.get_context("spawn")
             self.conn, child = ctx.Pipe()
@@ -353,19 +371,36 @@ class _LatestIK:
             self.proc.start()
             child.close()
 
-    def update(self, key, stamp, request):
+    def _complete(self, job, reply):
+        key, stamp, targets, submitted, input_age = job
+        pair, started, finished = reply
+        self.timing = {
+            "sequence": key[-1],
+            "input_age_at_submit_ms": round(input_age / 1e6, 2),
+            "queue_ms": round((started - submitted) / 1e6, 2),
+            "solve_ms": round((finished - started) / 1e6, 2),
+            "pickup_ms": round((time.monotonic_ns() - finished) / 1e6, 2),
+        }
+        self.result = (key, stamp, targets, pair)
+
+    def update(self, key, stamp, request, clock):
         if self.conn is not None and self.busy and self.conn.poll():
             done = self.busy
             self.busy = None
-            pair = self.conn.recv()
+            reply = self.conn.recv()
             if done[0][:-1] == key[:-1]:
-                self.result = (*done, pair)
+                self._complete(done, reply)
         if not self.busy and key != self.last_key:
-            job = (key, stamp, request[0])
+            # Translate the remaining source-frame budget to the worker clock.
+            # Neither a late dispatch nor the second arm gets another 300 ms.
+            submitted = time.monotonic_ns()
+            input_age = clock() - stamp
+            job = (key, stamp, request[0], submitted, input_age)
+            packet = (request, submitted + MAX_INPUT_AGE_NS - input_age)
             if self.conn is None:
-                self.result = (*job, _solve_pair(self.model, request))
+                self._complete(job, _solve_pair(self.model, packet))
             else:
-                self.conn.send(request)
+                self.conn.send(packet)
                 self.busy = job
             self.last_key = key
         if self.result and self.result[0][:-1] == key[:-1]:
@@ -446,28 +481,30 @@ class TeleopControlPlugin:
         self._bound_device_id: str | None = None
         self._input_identity: tuple | None = None
         self._input_sequence: int = -1
-        self._mapping_identity: tuple | None = None
         self._operator_session_id: str | None = None
         self._latest_frame: dict | None = None
-        self._latest_frame_ns: int = 0
-        self._button_since: dict[str, int] = {}
+        self._button_since: dict[str, int | None] = {}
 
         # Control state
         self._session_state = "idle"
         self._session_reason: str | None = None
         self._ready_after_release = False
-        self._reset_latched = False
         self._engaged = False
         self._live_authority = False
         self._release_failed = False
         self._last_error: str | None = None
         self._commanded_arms: np.ndarray | None = None
-        self._blend_start_arms: np.ndarray | None = None
+        self._release_start_ns: int | None = None
+        self._ik_timeout_ms = None
+        self._ik_timeout_count = 0
+        self._last_timeout = self._ik_timing = None
+        self._joint_gap_deadline = None
+        self._joint_gap_count = 0
+        self._regrip_after_ns = 0
         self._blend_start_ns: int = 0
         self._override_weight: float = 0.0
         self._preview_targets = []
         self._last_ik: dict[str, IKResult] | None = None
-        self._last_measured_fk: dict | None = None
         self._last_feedback: dict | None = None
         self._feedback_sequence: int = 0
         self._last_feedback_pub_ns: int = 0
@@ -730,6 +767,11 @@ class TeleopControlPlugin:
                 "override_sent_count": self._override_sent_count,
                 "release_failed": self._release_failed,
                 "last_error": self._last_error,
+                "ik_timeout_ms": self._ik_timeout_ms,
+                "ik_timeout_count": self._ik_timeout_count,
+                "last_ik_timeout": self._last_timeout,
+                "last_ik_timing": self._ik_timing,
+                "joint_gap_count": self._joint_gap_count,
                 "topic_in": [{"port_id": "command", "format": COMMAND_FORMAT, "topic": COMMAND_TOPIC}],
                 "topic_out": [{"port_id": "state", "format": FEEDBACK_FORMAT, "topic": STATE_TOPIC}],
             }
@@ -758,6 +800,10 @@ class TeleopControlPlugin:
             }
 
         with self._lock:
+            if self._release_failed:
+                return {**self.info(), "state": "error", "code": "override_release_failed"}
+            if self._fastdds_bridge is not None and not self._fastdds_bridge.running:
+                return {**self.info(), "state": "error", "code": "teleop_bridge_unavailable"}
             if self._started:
                 return self.info()
             if self._mode == "live":
@@ -776,19 +822,20 @@ class TeleopControlPlugin:
             self._bound_device_id = None
             self._input_identity = None
             self._input_sequence = -1
-            self._mapping_identity = None
             self._operator_session_id = None
             self._latest_frame = None
-            self._latest_frame_ns = 0
             self._button_since.clear()
             self._mapping.clear()
             self._engaged = False
             self._ready_after_release = False
-            self._reset_latched = False
             self._live_authority = False
             self._override_weight = 0.0
             self._commanded_arms = None
-            self._blend_start_arms = None
+            self._release_start_ns = None
+            self._ik_timeout_ms = None
+            self._ik_timeout_count = self._joint_gap_count = 0
+            self._regrip_after_ns = 0
+            self._last_timeout = self._ik_timing = self._joint_gap_deadline = None
             self._last_ik = None
             self._last_feedback = None
             self._last_feedback_pub_ns = 0
@@ -799,12 +846,12 @@ class TeleopControlPlugin:
             self._generation += 1
             self._input_pause = None
             self._solution_stamp = None
-            self._confirm_latched = False
+            self._session_start_ns = self._clock()
             self._started = True
-            self._closed.clear()
-            if self._auto_loop and (self._thread is None or not self._thread.is_alive()):
+            self._closed = threading.Event()
+            if self._auto_loop:
                 self._thread = threading.Thread(
-                    target=self._loop, name="t800-teleop-control", daemon=True
+                    target=self._loop, args=(self._closed,), name="t800-teleop-control", daemon=True
                 )
                 self._thread.start()
         return self.info()
@@ -830,15 +877,13 @@ class TeleopControlPlugin:
             self._input_identity = None
             self._input_sequence = -1
             self._operator_session_id = None
-            self._closed.set()
             thread = self._thread
             solver, self._solver = self._solver, None
 
-        if thread is not None and thread is not threading.current_thread() and thread.is_alive():
-            thread.join(timeout=1.5)
-
         if was_live or self._release_failed:
             self._publish_override_release()
+        if thread is not None and thread is not threading.current_thread() and thread.is_alive():
+            thread.join(timeout=1.5)
         if solver is not None:
             solver.close()
 
@@ -883,6 +928,14 @@ class TeleopControlPlugin:
                 self._generation += 1
                 self._last_ik = None
                 self._ready_after_release = True
+            if new_mode != self._mode:
+                self._joint_gap_deadline = None
+                self._mapping.clear()
+                self._commanded_arms = None
+                self._engaged = False
+                self._button_since.clear()
+                self._operator_session_id = None
+                self._session_reason = "waiting_baseline_confirmation"
             self._mode = new_mode
             self._position_scale = new_scale
             self._mapping.set_scale(new_scale)
@@ -899,55 +952,94 @@ class TeleopControlPlugin:
 
     # ── Robot state & live admission helpers ──────────────────────────────────
 
-    def _read_robot_joints(self) -> tuple[list[float] | None, str | None]:
+    def _read_robot_joints(self) -> tuple[list[float] | None, str | None, float | None]:
+        """Only complete, finite samples can report a recoverable age."""
         if self._state is None:
-            return None, "robot state plugin unavailable"
-        snap = self._state._snapshot("joints") if hasattr(self._state, "_snapshot") else None
-        if isinstance(snap, dict):
-            if snap.get("stale", False) or snap.get("state") == "no_data":
-                return None, "joint_state_stale"
-            age = snap.get("age_sec")
-            if age is not None and float(age) > MAX_JOINT_FEEDBACK_AGE_S:
-                return None, "joint_state_stale"
-        positions = self._state.joint_positions() if hasattr(self._state, "joint_positions") else None
-        if not positions or len(positions) < 23:
-            return None, "joint_state_incomplete"
-        if any(not math.isfinite(float(v)) for v in positions[:23]):
-            return None, "joint_state_non_finite"
-        return [float(v) for v in positions], None
+            return None, "robot state plugin unavailable", None
+        snap = self._state._snapshot("joints")
+        age = snap.get("age_sec")
+        if snap.get("stale", True) or type(age) not in (int, float) or not math.isfinite(age) or age < 0:
+            return None, "joint_state_stale", None
+        # Use the same sample for age and positions. The driver's convenience
+        # array retains old values when a packet has fewer than 25 joints.
+        rows = snap.get("joints") or []
+        if len(rows) != len(T800_JOINT_NAMES) or any(row.get("idx") != i for i, row in enumerate(rows)):
+            return None, "joint_state_incomplete", None
+        positions = [float(row["q"]) for row in rows]
+        if not all(map(math.isfinite, positions)):
+            return None, "joint_state_non_finite", None
+        if age > MAX_JOINT_FEEDBACK_AGE_S:
+            return None, "joint_state_stale", age
+        return positions, None, age
 
     def _check_live_admission(self) -> str | None:
-        _, joint_err = self._read_robot_joints()
+        _, joint_err, _ = self._read_robot_joints()
         if joint_err is not None:
             return f"无法进入 live 遥操：{joint_err}"
-        motion = ""
-        if hasattr(self._state, "current_motion"):
-            motion, _ = self._state.current_motion()
-        if motion != "lower_body_balance":
-            return (
-                f"T800 双臂 live 遥操要求处于 lower_body_balance 状态"
-                f"（当前：{motion or 'unknown'}）"
-            )
-        if self._interrupt_group is not None:
-            blockers = [
-                name for name in self._interrupt_group.blocking_outputs() if name != self.PREFIX
-            ]
-            if blockers:
-                return f"其他运动卡片正在占用机器人：{', '.join(blockers)}"
-        if hasattr(self._state, "_snapshot"):
-            motor = self._state._snapshot("motor_health")
-            if isinstance(motor, dict) and not motor.get("stale", True):
-                offline = motor.get("offline") or []
-                enabled = motor.get("enabled") or []
-                errors = motor.get("error_code") or []
-                for idx in DUAL_ARM_INDICES:
-                    if idx < len(offline) and offline[idx]:
-                        return f"手臂电机 J{idx:02d} 掉线，拒绝进入 live 遥操"
-                    if idx < len(enabled) and not enabled[idx]:
-                        return f"手臂电机 J{idx:02d} 未使能，拒绝进入 live 遥操"
-                    if idx < len(errors) and int(errors[idx]) != 0:
-                        return f"手臂电机 J{idx:02d} 存在错误码 {int(errors[idx])}，拒绝进入 live 遥操"
+        return self._check_live_health()
+
+    def _check_live_health(self) -> str | None:
+        motion = self._state._snapshot("motion_state")
+        if motion.get("stale", True):
+            return "motion_state_stale"
+        if motion.get("current_motion_task") != "lower_body_balance":
+            return "lower_body_balance_required"
+        if self._fastdds_bridge is not None and not self._fastdds_bridge.running:
+            return "teleop_bridge_unavailable"
+        if self._interrupt_group is None:
+            return "motion_interrupt_group_required"
+        blockers = [n for n in self._interrupt_group.blocking_outputs() if n != self.PREFIX]
+        if blockers:
+            return "motion_busy:" + ",".join(blockers)
+        motor = self._state._snapshot("motor_health")
+        if motor.get("stale", True):
+            return "motor_health_stale"
+        for field, expected in (("offline", 0), ("enabled", 1), ("error_code", 0)):
+            values = motor.get(field) or []
+            if len(values) != len(T800_JOINT_NAMES):
+                return "motor_health_incomplete:" + field
+            for idx in DUAL_ARM_INDICES:
+                if values[idx] != expected:
+                    return f"J{idx:02d}:{field}={values[idx]}"
         return None
+
+    def _live_joints(self) -> list[float] | None:
+        """Only a short gap in otherwise valid feedback may preserve calibration."""
+        now = self._clock()
+        joints, error, age = self._read_robot_joints()
+        problem = self._check_live_health()
+        with self._lock:
+            if self._mode != "live" or self._closed.is_set():
+                return None
+            deadline = self._joint_gap_deadline
+            if problem or (deadline is not None and now >= deadline):
+                self._fault("live_admission_lost", problem or "joint_state_stale")
+                return None
+            if error:
+                if (age is None or age * 1e9 >= JOINT_GAP_FAULT_NS
+                        or self._release_start_ns is not None):
+                    self._fault("live_admission_lost", error)
+                    return None
+                if deadline is None:
+                    # Count from the last sample, never from the detection tick.
+                    self._joint_gap_deadline = now - int(age * 1e9) + JOINT_GAP_FAULT_NS
+                    self._joint_gap_count += 1
+                    self._generation += 1
+                    self._engaged = False
+                    self._ready_after_release = True
+                    self._last_ik = self._commanded_arms = None
+                    self._button_since.clear()
+                    self._session_state, self._session_reason = "hold", error
+                    if self._live_authority:
+                        self._publish_override_release()
+                return None
+            if deadline is not None:
+                self._joint_gap_deadline = None
+                # Require a new, released input after feedback has recovered.
+                self._regrip_after_ns = self._clock()
+                self._session_state, self._session_reason = "hold", "release_buttons_then_regrip"
+                return None
+            return joints
 
     # ── PICO input admission ──────────────────────────────────────────────────
 
@@ -975,7 +1067,7 @@ class TeleopControlPlugin:
             if not self._started or self._closed.is_set():
                 return False
             bound_instance = self._bound_instance_id
-            bound_device = self._bound_device_id
+            session = self._solver
 
         frame = validate_input(
             payload,
@@ -989,22 +1081,28 @@ class TeleopControlPlugin:
         with self._lock:
             if not self._started or self._closed.is_set():
                 return False
-            if bound_device is not None and frame["device_id"] != bound_device:
+            if session is not self._solver or frame["received_monotonic_ns"] < self._session_start_ns:
+                return False
+            if self._bound_instance_id and canonical_instance(frame["instance_id"]) != self._bound_instance_id:
+                raise ValueError("input_binding_mismatch")
+            if self._bound_device_id is not None and frame["device_id"] != self._bound_device_id:
                 self._rejected_count += 1
                 raise ValueError("device_binding_mismatch")
             old = self._input_identity
             if old is not None and (identity[1] < old[1] or identity[2] < old[2]):
                 self._rejected_count += 1
                 raise ValueError("old_input_generation")
-            if old == identity and frame["sequence"] <= self._input_sequence:
-                return False
+            if old == identity:
+                if frame["sequence"] <= self._input_sequence:
+                    return False
+                if frame["received_monotonic_ns"] < self._latest_frame["received_monotonic_ns"]:
+                    return False
 
             if self._bound_instance_id is None:
                 self._bound_instance_id = canonical_instance(frame["instance_id"])
                 self._bound_device_id = frame["device_id"]
 
             if old is not None and old != identity:
-                self._confirm_latched = False
                 self._input_pause = "input_generation_changed"
                 # Reconnect or tracking-space reset: require fresh X+A baseline confirmation.
                 self._mapping.clear()
@@ -1017,50 +1115,64 @@ class TeleopControlPlugin:
 
             self._input_identity = identity
             self._input_sequence = frame["sequence"]
+            # G1 #330: coalesce poses, but retain every interruption between ticks.
             previous = self._latest_frame
-            if previous is not None:
-                def gripped(f):
-                    return all(f[side]["grip"] >= .5 for side in ("left", "right"))
-                if frame["received_monotonic_ns"] - previous["received_monotonic_ns"] > MAX_INPUT_AGE_NS:
-                    self._input_pause = "input_stale"
-                elif gripped(previous) and not gripped(frame):
-                    self._input_pause = self._input_pause or "operator_pause"
-            if not all(frame[k]["tracked"] for k in ("head_reference", "left", "right")):
-                self._input_pause = "tracking_lost"
+            held, _, combo = _operator_controls(frame)
+            stamp = frame["received_monotonic_ns"]
+            gap = previous and stamp - previous["received_monotonic_ns"] > MAX_INPUT_AGE_NS
+            tracked = all(frame[k]["tracked"] for k in ("head_reference", "left", "right"))
+            if gap or not tracked:
+                self._input_pause = "input_stale" if gap else "tracking_lost"
+            elif previous and _operator_controls(previous)[0] and (not held or combo):
+                self._input_pause = self._input_pause or "operator_pause"
+            if combo not in self._button_since or gap or not tracked:
+                self._button_since.clear()
+            if tracked and combo in ("confirm", "reset"):
+                self._button_since.setdefault(combo, stamp)
             if self._input_pause:
                 self._generation += 1
             self._latest_frame = frame
-            self._latest_frame_ns = self._clock()
             self._received_count += 1
             return True
 
     # ── Control & feedback loop ───────────────────────────────────────────────
 
-    def _loop(self) -> None:
+    def _loop(self, closed) -> None:
         period_s = 1.0 / self._rate_hz
         deadline = time.perf_counter()
-        while not self._closed.is_set():
-            try:
-                self.step()
-            except Exception as exc:
-                with self._lock:
-                    self._last_error = f"teleop step error: {exc}"
-                    self._engaged = False
-                    self._ready_after_release = True
-                    self._generation += 1
-                    self._session_state = "hold"
-                    self._session_reason = "control_error"
+        while not closed.is_set():
+            self.step(closed)
             # Schedule against the monotonic clock, skipping missed slots.
             # Windows Event.wait can round a 10 ms tick up to ~16 ms.
             deadline += period_s
             now = time.perf_counter()
             if deadline < now:
                 deadline += (1 + int((now - deadline) / period_s)) * period_s
-            time.sleep(max(0., deadline - now))
+            closed.wait(max(0., deadline - now))
 
-    def step(self) -> dict | None:
+    def step(self, closed=None) -> dict | None:
         with self._tick_lock:
-            return self._tick()
+            if closed is not None and closed.is_set():
+                return None
+            try:
+                return self._tick()
+            except Exception as exc:
+                self._fault("control_error", str(exc))
+                return None
+
+    def _fault(self, reason, detail):
+        with self._lock:
+            self._joint_gap_deadline = None
+            self._last_error = detail
+            self._engaged = False
+            self._ready_after_release = True
+            self._generation += 1
+            self._mapping.clear()
+            self._last_ik = None
+            self._button_since.clear()
+            self._session_state, self._session_reason = "hold", reason
+            if self._live_authority or (reason == "control_error" and self._mode == "live"):
+                self._publish_override_release()
 
     def _tick(self):
         now_ns = self._clock()
@@ -1073,12 +1185,20 @@ class TeleopControlPlugin:
             generation = self._generation
             was_engaged = self._engaged
             was_live = self._live_authority
+            monitor_live = was_live or self._joint_gap_deadline is not None or self._mapping.anchor is not None
 
-        # Always refresh measured FK when joint state is fresh.
-        q_25, joint_err = self._read_robot_joints()
+        if self._release_failed or self._closed.is_set():
+            return None
+        if mode == "live" and monitor_live:
+            q_25 = self._live_joints()
+            if q_25 is None:
+                return self._maybe_publish_feedback(frame, None, now_ns, stale=True) if frame else None
+        else:
+            q_25, joint_err, _ = self._read_robot_joints()
         measured_fk = self._kinematics.fk_dual_arm(q_25) if q_25 is not None else None
-        with self._lock:
-            self._last_measured_fk = measured_fk
+        if mode == "live" and self._release_start_ns is not None:
+            self._advance_release(now_ns)
+            return self._maybe_publish_feedback(frame, measured_fk, now_ns, stale=False)
 
         if frame is None:
             with self._lock:
@@ -1091,80 +1211,48 @@ class TeleopControlPlugin:
         stale = age_ns < 0 or age_ns > MAX_INPUT_AGE_NS
         tracked = all(bool(frame[k]["tracked"]) for k in ("head_reference", "left", "right"))
 
-        if pause == "operator_pause" and was_engaged:
-            self._enter_hold(pause, q_25=q_25, now_ns=now_ns)
-            return self._maybe_publish_feedback(frame, measured_fk, now_ns, stale=True)
-        if stale or not tracked or pause not in (None, "operator_pause"):
-            self._generation += 1
-            self._ready_after_release = True
-            self._button_since.clear()
-            self._last_ik = None
-            hold_reason = "input_stale" if stale else (pause or "tracking_lost")
-            self._enter_hold(hold_reason, q_25=q_25, now_ns=now_ns)
-            return self._maybe_publish_feedback(frame, measured_fk, now_ns, stale=True)
+        both_gripped, both_released, combo = _operator_controls(frame)
+        if stale or not tracked:
+            pause = "input_stale" if stale else "tracking_lost"
+        if pause == "operator_pause" and not both_gripped:
+            # An observed release is already the first half of a new grip.
+            # A release hidden between ticks must instead wait for a new edge.
+            if not was_engaged or combo:
+                pause = None
+        if pause or combo == "conflict":
+            with self._lock:
+                self._generation += 1
+                self._ready_after_release = both_gripped or pause != "operator_pause"
+                self._last_ik = None
+                self._button_since.clear()
+            self._enter_hold(pause or "release_buttons_then_regrip", q_25=q_25, now_ns=now_ns)
+            return self._maybe_publish_feedback(frame, measured_fk, now_ns, stale=stale or not tracked)
 
-        left_grip = float(frame["left"]["grip"])
-        right_grip = float(frame["right"]["grip"])
-        both_gripped = left_grip >= 0.5 and right_grip >= 0.5
-        both_released = left_grip < 0.5 and right_grip < 0.5
-        confirm_combo = _combo_pressed(frame, "x", "a")
-        reset_combo = _combo_pressed(frame, "y", "b")
-
-        # 1. Handle Y+B (1.0 s hold with grips released): relinquish authority & clear baseline.
-        if both_released and reset_combo and not confirm_combo:
-            self._button_since.pop("confirm", None)
-            if self._reset_latched:
-                return self._maybe_publish_feedback(frame, measured_fk, now_ns, stale=False)
-            since = self._button_since.setdefault("reset", now_ns)
-            if now_ns - since >= HOLD_CONFIRM_NS:
-                self._button_since.pop("reset", None)
-                self._reset_latched = True
-                self._relinquish_authority(now_ns)
-            else:
-                self._enter_hold("holding_reset_combo", q_25=q_25, now_ns=now_ns)
+        if combo:
+            with self._lock:
+                if generation != self._generation or self._closed.is_set():
+                    return None
+                since = self._button_since.get(combo)
+                if since is not None and frame["received_monotonic_ns"] - since >= HOLD_CONFIRM_NS:
+                    # One event per continuous press, even if multiple ticks see the same frame.
+                    self._button_since[combo] = None
+                    if combo == "reset":
+                        self._relinquish_authority(now_ns)
+                    elif measured_fk is None:
+                        self._session_state, self._session_reason = "hold", joint_err
+                    else:
+                        self._confirm_baseline(frame, measured_fk, q_25)
+                elif since is not None and (combo == "reset" or was_live or was_engaged):
+                    self._enter_hold(f"holding_{combo}_combo", q_25=q_25, now_ns=now_ns)
             return self._maybe_publish_feedback(frame, measured_fk, now_ns, stale=False)
-        else:
-            self._button_since.pop("reset", None)
-            self._reset_latched = False
 
-        # 2. Handle X+A (1.0 s hold with grips released): baseline calibration.
-        if both_released and confirm_combo and not reset_combo:
-            if self._confirm_latched:
-                return self._maybe_publish_feedback(frame, measured_fk, now_ns, stale=False)
-            since = self._button_since.setdefault("confirm", now_ns)
-            if now_ns - since >= HOLD_CONFIRM_NS:
-                self._button_since.pop("confirm", None)
-                if measured_fk is None:
-                    with self._lock:
-                        self._session_state = "hold"
-                        self._session_reason = joint_err or "joint_state_unavailable"
-                else:
-                    with self._lock:
-                        self._confirm_latched = True
-                        self._mapping.calibrate(frame, measured_fk["poses"])
-                        self._last_ik = None
-                        self._mapping_identity = (frame["device_id"], frame["space_epoch"])
-                        self._operator_session_id = self._operator_session_id or secrets.token_hex(12)
-                        self._ready_after_release = True
-                        self._engaged = False
-                        self._session_state = "ready"
-                        self._session_reason = "release_buttons_then_regrip"
-                        if q_25 is not None:
-                            self._commanded_arms = np.array(
-                                [q_25[i] for i in DUAL_ARM_INDICES], dtype=np.float64
-                            )
-            return self._maybe_publish_feedback(frame, measured_fk, now_ns, stale=False)
-        else:
-            self._button_since.pop("confirm", None)
-            if not confirm_combo:
-                self._confirm_latched = False
-            if self._ready_after_release and not confirm_combo and both_released:
-                with self._lock:
-                    self._ready_after_release = False
-                    if self._session_reason == "release_buttons_then_regrip":
-                        self._session_reason = "regrip_required"
+        if both_released and frame["received_monotonic_ns"] > self._regrip_after_ns:
+            with self._lock:
+                self._ready_after_release = False
+                if self._session_reason == "release_buttons_then_regrip":
+                    self._session_reason = "regrip_required"
 
-        # 3. Not calibrated yet -> wait for X+A.
+        # Wait for X+A before mapping either hand.
         with self._lock:
             calibrated = self._mapping.anchor is not None
         if not calibrated:
@@ -1173,7 +1261,7 @@ class TeleopControlPlugin:
                 self._session_reason = "waiting_baseline_confirmation"
             return self._maybe_publish_feedback(frame, measured_fk, now_ns, stale=False)
 
-        # 4. Solve preview/target dual-arm IK continuously once calibrated.
+        # Solve preview/target dual-arm IK continuously once calibrated.
         if q_25 is None:
             self._enter_hold(joint_err or "joint_state_unavailable", q_25=None, now_ns=now_ns)
             return self._maybe_publish_feedback(frame, measured_fk, now_ns, stale=False)
@@ -1192,39 +1280,55 @@ class TeleopControlPlugin:
         # across a grip edge, calibration, mode switch or tracking gap.
         key = (generation, self._input_identity, self._mapping.epoch, mode,
                self._position_scale, both_gripped, frame["sequence"])
+        prior = self._solver.result
         result = self._solver.update(key, frame["received_monotonic_ns"],
-                                     (targets, seed_all, torso_yaw, ori_w))
+                                     (targets, seed_all, torso_yaw, ori_w), self._clock)
+        self._ik_timing = self._solver.timing
         now_ns = self._clock()
-        if (result is None or not 0 <= now_ns - result[1] < MAX_INPUT_AGE_NS
-                or isinstance(result[3], str)):
+        # Servo ticks may outnumber solves. Reuse only an unexpired result
+        # from this grip and calibration. Never refresh its original timestamp.
+        pending = self._solver.busy
+        if pending and pending[0][:-1] != key[:-1]:
+            pending = None
+        if result is prior and pending and result and now_ns - result[1] >= MAX_INPUT_AGE_NS:
+            result = None
+        waiting = result is None
+        job = result or pending
+        stamp = job[1] if job else None
+        if stamp is not None and (not 0 <= now_ns - stamp < MAX_INPUT_AGE_NS
+                                  or (result and result[3] == "ik_timeout")):
+            self._expire_ik(job, now_ns, q_25, pending=waiting)
+            return self._maybe_publish_feedback(frame, measured_fk, now_ns, stale=False)
+        if waiting or isinstance(result[3], str):
             self._last_ik = None
-            if result is None:
-                reason = "ik_pending"
-            else:
-                reason = "ik_failed" if isinstance(result[3], str) else "ik_stale"
+            reason = "ik_pending"
+            if not waiting:
+                reason = "ik_failed"
                 self._ready_after_release = True
+            elif self._ready_after_release and self._session_reason:
+                reason = self._session_reason
             self._enter_hold(reason, q_25=q_25, now_ns=now_ns)
             return self._maybe_publish_feedback(frame, measured_fk, now_ns, stale=False)
         _, self._solution_stamp, solved_targets, (ik_left, ik_right) = result
         with self._lock:
+            if self._closed.is_set() or generation != self._generation:
+                return None
             self._preview_targets = [solved_targets[side][0] for side in ("left", "right")]
             self._last_ik = {"left": ik_left, "right": ik_right}
 
-        # 5. Grip deadman switch: hold if either grip released or waiting for X+A button release.
+        # As in G1, preview updates must not erase the reason for a hold.
         if not both_gripped or self._ready_after_release:
-            if was_engaged:
-                self._enter_hold("operator_pause", q_25=q_25, now_ns=now_ns)
+            if self._session_state == "hold" and self._ready_after_release:
+                reason = self._session_reason
             else:
+                reason = "release_buttons_then_regrip" if self._ready_after_release else "regrip_required"
+            if was_live or was_engaged:
+                self._enter_hold(reason, q_25=q_25, now_ns=now_ns)
+            elif self._session_state != "hold" or not self._ready_after_release:
                 with self._lock:
-                    self._session_state = "ready"
-                    self._session_reason = (
-                        "release_buttons_then_regrip" if self._ready_after_release else "regrip_required"
-                    )
-                if was_live and mode == "live":
-                    self._enter_hold("regrip_required", q_25=q_25, now_ns=now_ns)
+                    self._session_state, self._session_reason = "ready", reason
             return self._maybe_publish_feedback(frame, measured_fk, now_ns, stale=False)
 
-        # 6. Both grips held -> engage shadow or live execution!
         if mode == "shadow":
             with self._lock:
                 self._engaged = True
@@ -1234,16 +1338,9 @@ class TeleopControlPlugin:
             return self._maybe_publish_feedback(frame, measured_fk, now_ns, stale=False)
 
         # Live mode: check admission every tick (fail closed if motion state left lower_body_balance).
-        admission_err = self._check_live_admission()
-        if admission_err is not None:
-            with self._lock:
-                self._last_error = admission_err
-                self._engaged = False
-                self._session_state = "hold"
-                self._session_reason = "live_admission_lost"
-            if was_live:
-                self._publish_override_release()
-            return self._maybe_publish_feedback(frame, measured_fk, now_ns, stale=False)
+        q_25 = self._live_joints()
+        if q_25 is None:
+            return self._maybe_publish_feedback(frame, measured_fk, now_ns, stale=True)
 
         # Never follow an unreachable solution hidden by the headset.
         # Require both grips to be released before another engagement.
@@ -1257,44 +1354,71 @@ class TeleopControlPlugin:
         with self._lock:
             if self._closed.is_set() or generation != self._generation:
                 return None
-            if self._clock() - self._solution_stamp >= MAX_INPUT_AGE_NS:
-                self._ready_after_release = True
-                self._enter_hold("ik_stale", q_25=q_25, now_ns=now_ns)
+            now_ns = self._clock()
+            if not 0 <= now_ns - self._solution_stamp < MAX_INPUT_AGE_NS:
+                self._expire_ik(result, now_ns, q_25, pending=False)
             else:
                 self._emit_live_target(target_arms, q_25, now_ns, freshly_engaged=not was_engaged)
         return self._maybe_publish_feedback(frame, measured_fk, now_ns, stale=False)
+
+    def _confirm_baseline(self, frame, measured_fk, q_25):
+        # Recalibration ends the previous operator session, as in G1 _begin_locked.
+        # T800 hands back through the same zero-weight release as canvas stop.
+        self._generation += 1
+        self._engaged = False
+        self._ready_after_release = True
+        self._last_ik = None
+        if self._live_authority and not self._publish_override_release():
+            self._mapping.clear()
+            return
+        self._mapping.calibrate(frame, measured_fk["poses"])
+        self._operator_session_id = secrets.token_hex(12)
+        self._commanded_arms = np.array([q_25[i] for i in DUAL_ARM_INDICES], dtype=np.float64)
+        self._session_state, self._session_reason = "ready", "release_buttons_then_regrip"
+
+    def _expire_ik(self, job, now_ns, q_25, *, pending):
+        key, stamp = job[:2]
+        with self._lock:
+            # Count one expired request, even if several servo ticks see it.
+            event = self._last_timeout
+            if not event or (event["source_ns"], event["sequence"]) != (stamp, key[-1]):
+                self._ik_timeout_count += 1
+                self._ik_timeout_ms = (now_ns - stamp) // 1_000_000
+                self._last_timeout = {
+                    "sequence": key[-1], "source_ns": stamp, "age_ms": self._ik_timeout_ms,
+                    "stage": "pending" if pending else "solver" if job[3] == "ik_timeout" else "result",
+                    "timing": None if pending else self._ik_timing,
+                }
+            elif not pending and event["timing"] is None:
+                # Late replies are diagnostic only. Keep the original detection age.
+                self._last_timeout = {**event, "timing": self._ik_timing}
+            self._last_ik = None
+            self._ready_after_release = True
+        self._enter_hold("ik_stale", q_25=q_25, now_ns=now_ns)
 
     def _emit_live_target(
         self, target_arms: np.ndarray, q_25: list[float], now_ns: int, *, freshly_engaged: bool
     ) -> None:
         measured_arms = np.array([q_25[i] for i in DUAL_ARM_INDICES], dtype=np.float64)
         with self._lock:
-            if freshly_engaged or self._commanded_arms is None:
-                self._blend_start_arms = (
-                    self._commanded_arms.copy() if self._live_authority and self._commanded_arms is not None
-                    else measured_arms.copy()
-                )
+            if target_arms.shape != measured_arms.shape or not np.isfinite(target_arms).all():
+                raise ValueError("invalid_ik_target")
+            # T800 uses a 10-joint position/velocity override. Anchor once at
+            # takeover, then integrate from the last successful command (G1 #330).
+            previous = self._commanded_arms if self._live_authority else measured_arms
+            if not self._live_authority:
+                validate_joint_positions(list(DUAL_ARM_INDICES), previous.tolist())
+            if freshly_engaged or not self._live_authority:
                 self._blend_start_ns = now_ns
-                self._commanded_arms = self._blend_start_arms.copy()
-                self._last_override_pub_ns = now_ns
-
-            dt = max(1e-3, min(0.1, (now_ns - self._last_override_pub_ns) / 1e9)) if self._last_override_pub_ns else (1.0 / self._rate_hz)
-            elapsed_blend = (now_ns - self._blend_start_ns) / 1e9
-            alpha = min(1.0, max(0.0, elapsed_blend / self._entry_blend_sec))
-            # Smooth quintic entry ramp (0 -> 1 with zero velocity/accel at endpoints)
-            smooth = alpha * alpha * alpha * (10.0 + alpha * (-15.0 + 6.0 * alpha))
-            blended = self._blend_start_arms + smooth * (target_arms - self._blend_start_arms)
-
+            dt = max(0., min(.05, (now_ns - self._last_override_pub_ns) / 1e9))
+            alpha = min(1., max(0., (now_ns - self._blend_start_ns) / (self._entry_blend_sec * 1e9)))
+            smooth = alpha**3 * (10. + alpha * (-15. + 6. * alpha))
+            target = np.clip(target_arms, ARM_BOUNDS[:, 0], ARM_BOUNDS[:, 1])
             max_step = self._max_joint_speed_rad_s * dt
-            delta = np.clip(blended - self._commanded_arms, -max_step, max_step)
-            next_arms = self._commanded_arms + delta
-
-            # Hard clamp to T800 URDF joint limits
-            for local_i, joint_idx in enumerate(DUAL_ARM_INDICES):
-                low, high = T800_JOINT_POSITION_LIMITS[joint_idx]
-                next_arms[local_i] = float(max(low, min(high, next_arms[local_i])))
-
-            vel = (next_arms - self._commanded_arms) / dt
+            delta = np.clip(smooth * (target - previous), -max_step, max_step)
+            next_arms = previous + delta
+            vel = delta / dt if dt else np.zeros_like(delta)
+            self._publish_override(next_arms.tolist(), vel.tolist(), weight=1.0)
             self._commanded_arms = next_arms
             self._override_weight = 1.0
             self._live_authority = True
@@ -1302,8 +1426,6 @@ class TeleopControlPlugin:
             self._session_state = "active"
             self._session_reason = None
             self._last_override_pub_ns = now_ns
-
-        self._publish_override(next_arms.tolist(), vel.tolist(), weight=1.0)
 
     def _enter_hold(self, reason: str, *, q_25: list[float] | None, now_ns: int) -> None:
         with self._lock:
@@ -1313,9 +1435,7 @@ class TeleopControlPlugin:
             live_active = self._live_authority
             mode = self._mode
         if live_active and mode == "live":
-            if self._check_live_admission() is not None:
-                self._publish_override_release()
-            elif q_25 is not None:
+            if self._live_joints() is not None and q_25 is not None:
                 self._hold_live_position(q_25, now_ns)
 
     def _hold_live_position(self, q_25: list[float], now_ns: int) -> None:
@@ -1330,39 +1450,36 @@ class TeleopControlPlugin:
 
     def _relinquish_authority(self, now_ns: int) -> None:
         with self._lock:
-            had_live = self._live_authority or self._override_weight > 0.0
-            hold_pos = (
-                self._commanded_arms.tolist()
-                if self._commanded_arms is not None
-                else [0.0] * len(DUAL_ARM_INDICES)
-            )
-            ramp_steps = max(1, int(round(self._release_ramp_sec * 20.0)))
             self._engaged = False
             self._ready_after_release = False
             self._mapping.clear()
-            self._mapping_identity = None
             self._operator_session_id = None
             self._last_ik = None
+            self._generation += 1
+            if self._live_authority:
+                self._release_start_ns = now_ns
+                self._session_state, self._session_reason = "hold", "releasing"
+            else:
+                self._session_state, self._session_reason = "ready", "authority_released"
 
-        if had_live:
-            zeros = [0.0] * len(DUAL_ARM_INDICES)
-            for step_i in range(ramp_steps - 1, 0, -1):
-                w = float(step_i) / float(ramp_steps)
-                self._publish_override(hold_pos, zeros, weight=w)
-            ok = self._publish_override_release()
-            with self._lock:
-                if ok:
-                    self._session_state = "ready"
-                    self._session_reason = "authority_released"
-                else:
-                    self._session_state = "error"
-                    self._session_reason = "override_release_failed"
-        else:
-            with self._lock:
-                self._session_state = "ready"
-                self._session_reason = "authority_released"
+    def _advance_release(self, now_ns):
+        with self._lock:
+            elapsed = (now_ns - self._release_start_ns) / 1e9
+            if 0 <= elapsed < self._release_ramp_sec:
+                self._publish_override(self._commanded_arms.tolist(), [0.] * len(DUAL_ARM_INDICES),
+                                       weight=1. - elapsed / self._release_ramp_sec)
+            elif self._publish_override_release():
+                self._session_state, self._session_reason = "ready", "authority_released"
 
     def _publish_override(self, position: Sequence[float], velocity: Sequence[float], *, weight: float) -> None:
+        if weight > 0:
+            if self._closed.is_set():
+                raise RuntimeError("teleop_session_closing")
+            validate_joint_positions(list(DUAL_ARM_INDICES), list(position))
+            if len(velocity) != len(DUAL_ARM_INDICES) or not all(
+                math.isfinite(v) and abs(v) <= self._max_joint_speed_rad_s + 1e-12 for v in velocity
+            ):
+                raise ValueError("invalid_override_velocity")
         payload = {
             "joint_indices": list(DUAL_ARM_INDICES),
             "position": [float(v) for v in position],
@@ -1379,7 +1496,7 @@ class TeleopControlPlugin:
                 self._override_sent_count += 1
             return
         if self._override_pub is None or self._override_msg_type is None:
-            return
+            raise RuntimeError("override_publisher_unavailable")
         msg = self._override_msg_type()
         msg.header.stamp = self._robot_node.get_clock().now().to_msg()
         msg.header.frame_id = ""
@@ -1403,8 +1520,10 @@ class TeleopControlPlugin:
             with self._lock:
                 self._last_error = f"override release failed: {exc}"
                 self._release_failed = True
+                self._session_state, self._session_reason = "error", "override_release_failed"
             return False
         with self._lock:
+            self._release_start_ns = None
             self._override_weight = 0.0
             self._live_authority = False
             self._release_failed = False
