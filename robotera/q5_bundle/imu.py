@@ -42,7 +42,7 @@ CARD = "imu"
 TYPE = "sensor"
 TOPIC = "/{ns}/q5/imu"
 FMT = "data/json"
-HZ = 20.0
+HZ = 10.0
 NODE = "q5_imu"
 ROS_SOURCE_TOPICS = {
     "linear_acceleration": "/camera/camera/accel/sample",
@@ -52,7 +52,7 @@ IIO_SOURCE_TOPICS = {
     "linear_acceleration": "sysfs:/sys/bus/iio/devices/accel_3d",
     "angular_velocity": "sysfs:/sys/bus/iio/devices/gyro_3d",
 }
-DESC = "Q5 相机 IMU：RealSense 线加速度与角速度实时数据（只读，无姿态输出）"
+DESC = "Q5 相机 IMU：RealSense 线加速度与角速度实时数据（10 Hz，只读，无姿态输出）"
 # Generous physical sanity bounds well above D455 full-scale (±16 g, ±2000 deg/s).
 _MAX_ACCEL_M_S2 = 500.0
 _MAX_GYRO_RAD_S = 100.0

@@ -326,6 +326,7 @@ class Q5CameraImuTests(unittest.TestCase):
         self.assertEqual(tool["inputSchema"]["properties"]["action"]["enum"], ["info", "start", "stop"])
         self.assertEqual(tool["topic_out"], [{"topic": "/q5_host/q5/imu", "format": "data/json"}])
         self.assertEqual(q5_bus_bridge.select_sensor_tools([tool]), {"imu": ["/q5_host/q5/imu"]})
+        self.assertEqual(imu.HZ, q5_bus_bridge.DEFAULT_POLL_HZ)
 
         # Always-on sensor returns running for start even without a local ROS publisher.
         self.assertEqual(plugin.dispatch("start", {}), {"state": "running"})
