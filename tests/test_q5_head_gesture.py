@@ -145,7 +145,7 @@ class TestQ5HeadGesture(unittest.TestCase):
         self.assertEqual(actions, {"start", "nod", "shake", "reset", "cancel", "info"})
         self.assertEqual(actions, {x["const"] for x in schema["properties"]["action"]["oneOf"]})
         self.assertEqual(actions, set(schema["x-action-params"]))
-        self.assertIn("3–14°", schema["x-action-params"]["nod"]["description"])
+        self.assertIn("3–25°", schema["x-action-params"]["nod"]["description"])
         self.assertIn("head_gesture", (DRIVER / "config.yaml").read_text(encoding="utf-8"))
         self.assertIn("name: head_gesture", (DRIVER / "driver.yaml").read_text(encoding="utf-8"))
         self.assertIn("COPY head_gesture.py /work/head_gesture.py", (DRIVER / "Dockerfile").read_text(encoding="utf-8"))
@@ -190,9 +190,9 @@ class TestQ5HeadGesture(unittest.TestCase):
         self.assertTrue(payload["feedback_verified"])
         self.assertEqual(payload["verified_points"], 2)
         self.assertIsNone(router.owner)
-        # Reached negative pitch (nod down) and returned to 0.
-        min_pitch = min(cmd["neck_pitch_joint"] for cmd in router.published)
-        self.assertAlmostEqual(min_pitch, -math.radians(8.0), places=3)
+        # Reached positive pitch (Q5 hardware nod down) and returned to 0.
+        max_pitch = max(cmd["neck_pitch_joint"] for cmd in router.published)
+        self.assertAlmostEqual(max_pitch, math.radians(8.0), places=3)
         self.assertAlmostEqual(router.published[-1]["neck_pitch_joint"], 0.0, places=4)
         # Every consecutive step obeys max_step_rad.
         for prev, curr in zip(router.published, router.published[1:]):
@@ -229,8 +229,8 @@ class TestQ5HeadGesture(unittest.TestCase):
         self.assertAlmostEqual(router.published[-1]["neck_pitch_joint"], 0.2, places=4)
 
     def test_rejects_trajectory_exceeding_urdf_limit_from_current_pitch(self):
-        # Current pitch = -10 deg; nodding 8 deg down hits -18 deg < -14.9 deg URDF limit.
-        plugin, _, router = self._make(pitch=math.radians(-10.0))
+        # Current pitch = +34 deg; nodding +8 deg down hits +42 deg > +40.1 deg URDF limit.
+        plugin, _, router = self._make(pitch=math.radians(34.0))
         res = plugin.dispatch("nod", {"cycles": 1, "amplitude_deg": 8.0})
         self.assertFalse(res["ok"])
         self.assertEqual(res["code"], "LIMIT_EXCEEDED")
@@ -383,7 +383,7 @@ class TestQ5HeadGesture(unittest.TestCase):
         plugin, _, _ = self._make()
         self.assertEqual(plugin.dispatch("nod", {"cycles": 0})["code"], "INVALID_ARGUMENT")
         self.assertEqual(plugin.dispatch("nod", {"cycles": True})["code"], "INVALID_ARGUMENT")
-        self.assertEqual(plugin.dispatch("nod", {"amplitude_deg": 20.0})["code"], "INVALID_ARGUMENT")
+        self.assertEqual(plugin.dispatch("nod", {"amplitude_deg": 30.0})["code"], "INVALID_ARGUMENT")
         self.assertEqual(plugin.dispatch("shake", {"amplitude_deg": 40.0})["code"], "INVALID_ARGUMENT")
         self.assertEqual(plugin.dispatch("nod", {"speed": "turbo"})["code"], "INVALID_ARGUMENT")
         self.assertIsNone(plugin.dispatch("tilt", {}))

@@ -30,7 +30,7 @@ SPEED_RADPS = {
     "normal": 0.45,
     "fast": 0.75,
 }
-_NOD_MAX_DEG = 14.0
+_NOD_MAX_DEG = 25.0
 _SHAKE_MAX_DEG = 35.0
 _MIN_AMP_DEG = 3.0
 _QUINTIC_PEAK_SLOPE = 1.875
@@ -87,8 +87,9 @@ def _build_frames(action: str, current: dict[str, float], cycles: int,
 
     frames: list[tuple[dict[str, float], bool]] = []
     if action == "nod":
-        # Q5 neck_pitch_joint: positive looks up, negative looks down (~ -14.9 deg).
-        down = {"neck_yaw_joint": yaw0, "neck_pitch_joint": pitch0 - amp_rad}
+        # Verified on Q5 hardware: neck_pitch_joint positive pitches DOWN (+40.1 deg),
+        # negative pitches UP (-14.9 deg).
+        down = {"neck_yaw_joint": yaw0, "neck_pitch_joint": pitch0 + amp_rad}
         origin = {"neck_yaw_joint": yaw0, "neck_pitch_joint": pitch0}
         for i in range(cycles):
             frames.append((down, i == 0))
@@ -167,7 +168,7 @@ class Plugin:
                         "maximum": _SHAKE_MAX_DEG,
                         "multipleOf": 0.5,
                         "default": 10.0,
-                        "description": "nod 范围 [3, 14] 度（低头方向），shake 范围 [3, 35] 度（左右对称），默认 10 度。",
+                        "description": "nod 范围 [3, 25] 度（低头方向），shake 范围 [3, 35] 度（左右对称），默认 10 度。",
                     },
                     "speed": {
                         "type": "string",
@@ -187,7 +188,7 @@ class Plugin:
                 "x-action-params": {
                     "start": {"params": [], "description": "检查 ROS 连接与安全条件。"},
                     "nod": {"params": ["cycles", "amplitude_deg", "speed"],
-                            "description": "从当前姿态向低头方向平稳点头并返回初始姿态（幅度 3–14°）。"},
+                            "description": "从当前姿态向低头方向平稳点头并返回初始姿态（幅度 3–25°）。"},
                     "shake": {"params": ["cycles", "amplitude_deg", "speed"],
                               "description": "围绕当前朝向平稳左右摇头并返回初始姿态（幅度 3–35°）。"},
                     "reset": {"params": ["speed"], "description": "将偏航与俯仰双轴平滑回正至 0 rad。"},
@@ -216,6 +217,10 @@ class Plugin:
         return status
 
     def _check_runtime_ready(self) -> tuple[dict[str, float] | None, dict | None]:
+        lifecycle_state = self._client.get_lifecycle_state()
+        if lifecycle_state != "active":
+            return None, _failure("LIFECYCLE_NOT_ACTIVE", "Q5 motion_manager left active during head gesture",
+                                  lifecycle_state=lifecycle_state)
         snap = self._client.snapshot()
         if not snap.get("fresh"):
             return None, _failure("JOINT_STATE_STALE", "Q5 /joint_states became stale during head gesture")
@@ -233,19 +238,23 @@ class Plugin:
         status = self._safety()
         if not status["ros_publisher_available"]:
             return None, _failure("ROS_UNAVAILABLE", "Q5 body command publisher is unavailable", status=status)
-        if status["lifecycle_state"] != "active":
-            return None, _failure("LIFECYCLE_NOT_ACTIVE", "Q5 motion_manager must be active", status=status)
         current, err = self._check_runtime_ready()
         if err is not None:
             return None, {**err, "details": {**err.get("details", {}), "status": status}}
         return current, None
 
-    def _hold_pose(self, pose: dict[str, float]) -> bool:
+    def _hold_pose(self, pose: dict[str, float], stop_event: threading.Event | None = None) -> bool:
         ok = False
         for idx in range(self._hold_repetitions):
+            if stop_event is not None and stop_event.is_set():
+                break
             ok = bool(self._router.publish(pose)) or ok
             if idx + 1 < self._hold_repetitions:
-                time.sleep(1.0 / self._rate)
+                if stop_event is not None:
+                    if stop_event.wait(1.0 / self._rate):
+                        break
+                else:
+                    time.sleep(1.0 / self._rate)
         return ok
 
     def _hold_if_safe(self, pose: dict[str, float] | None) -> bool:
@@ -312,7 +321,9 @@ class Plugin:
                     stop_event.wait(dt)
                 if error is not None or stop_event.is_set():
                     break
-                if not self._hold_pose(target):
+                if not self._hold_pose(target, stop_event):
+                    if stop_event.is_set():
+                        break
                     error = _failure("PUBLISH_FAILED", "Failed to hold head gesture target")
                     break
                 last_cmd = dict(target)
