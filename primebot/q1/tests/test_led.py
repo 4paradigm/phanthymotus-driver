@@ -148,6 +148,7 @@ class CardTest(unittest.TestCase):
     def test_standard_bundle_registers_manifest_cards_and_uses_the_shared_link(self):
         # Only replace ROS system resources. Let build_plugins construct the actual cards.
         modules = {"rclpy.node": NS(Node=Mock()), "rclpy.qos": NS(QoSProfile=Mock(), ReliabilityPolicy=Mock()),
+                   "sensor_msgs.msg": NS(CompressedImage=Mock()),
                    "std_msgs.msg": NS(String=Mock()), "audio_msgs.msg": NS(AudioChunk=Mock())}
         spec = importlib.util.spec_from_file_location("q1_light_entry", DRIVER / "main.py")
         entry = importlib.util.module_from_spec(spec)
