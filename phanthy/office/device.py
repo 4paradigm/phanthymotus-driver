@@ -34,10 +34,29 @@ _ACTION_TITLES = {"list": "列出访客", "print": "打印访客贴"}
 _NOT_DETECTED = "还没检测：填好前台电脑 IP、用户名和密码后，点右边的「检测」"
 # Said instead of the error where the next step differs for detect.
 _DETECT_MESSAGES = {"preparing": "正在安装或升级前台电脑上的程序（约 2–3 分钟），装好后再执行一次检测"}
+# An async print (and its ACP barrier) is bounded to this. A first-time
+# install may not finish in time and returns `preparing`; 检测 installs it.
+PRINT_DEADLINE_S = 120
+# The job itself stops short of the barrier so result transport and the ACP
+# POST fit inside the advertised window instead of arriving after it.
+PRINT_JOB_S = 90
 
 
 def build_plugins(config: dict) -> list:
     return [VisitorBadgePlugin(config.get("plugins", {}).get("visitor_badge", {}))]
+
+
+def _remaining(deadline: float, job_timeout: float) -> float:
+    """Time left for one job; never start a job after its deadline.
+
+    Clamping an expired deadline up to a few seconds let a print run after
+    the ACP barrier had already timed out, so the receipt could say failed
+    while the badge still printed. Refuse instead.
+    """
+    left = min(job_timeout, deadline - time.monotonic())
+    if left <= 0:
+        raise FrontDeskError("timeout", "打印超过等待时间，请前台核对后再决定是否重打")
+    return left
 
 
 class VisitorBadgePlugin:
@@ -48,7 +67,7 @@ class VisitorBadgePlugin:
         self._cfg = {"host": "", "user": "", "password": "", "port": 22, "page_url": "", "printer": ""}
         self._cfg.update({k: cfg[k] for k in _CONFIG_KEYS if k in cfg})
         self._list_timeout_s = float(cfg.get("list_timeout_s", 45))
-        self._print_timeout_s = float(cfg.get("print_timeout_s", 150))
+        self._print_timeout_s = float(cfg.get("print_timeout_s", 90))
         self._known_hosts = str(cfg.get("known_hosts", "/opt/phanthy-motus/data/visitor_badge/known_hosts"))
         self._printing = False
         self._installer: threading.Thread | None = None
@@ -82,8 +101,9 @@ class VisitorBadgePlugin:
             },
         })
         schema["properties"]["action"]["oneOf"] = [{"const": a, "title": t} for a, t in _ACTION_TITLES.items()]
-        # A first print may also install the front desk (a few minutes).
-        schema["x-completion"] = {"actions": ["print"], "timeout": int(self._print_timeout_s) + 300}
+        # Tied to the same bounded print deadline below, so Agent Core holds
+        # the barrier exactly as long as the job can run.
+        schema["x-completion"] = {"actions": ["print"], "timeout": PRINT_DEADLINE_S}
         # The physical resource is the front-desk PC (its Edge and its printer),
         # not the robot's mouth: undeclared, every call waited for the robot to
         # finish speaking. Jobs on that PC are serialised by the Windows worker
@@ -180,7 +200,7 @@ class VisitorBadgePlugin:
         """Run a job, installing or upgrading the front desk first when needed."""
         desk = self._desk(cfg)
         job = {"page_url": cfg["page_url"], "printer": cfg["printer"], **job}
-        remaining = lambda: max(10.0, min(job_timeout, deadline - time.monotonic()))
+        remaining = lambda: _remaining(deadline, job_timeout)
         try:
             result = desk.job(job, PACKAGE_VERSION, remaining())
         except FrontDeskError as exc:
@@ -258,9 +278,12 @@ class VisitorBadgePlugin:
 
         def run():
             try:
-                # Asynchronous, so it may wait out a first-time install.
-                deadline = time.monotonic() + self._print_timeout_s + 300
-                result = {"status": "printed", **self._job(cfg, deadline, self._print_timeout_s,
+                # Bounded with the advertised completion timeout. A first-time
+                # install may not finish here and returns `preparing`; the
+                # settings 检测 installs it before the next print.
+                timeout = min(self._print_timeout_s, PRINT_JOB_S)
+                deadline = time.monotonic() + timeout
+                result = {"status": "printed", **self._job(cfg, deadline, timeout,
                                                            action="print", name=name, host=host)}
                 result.pop("ok", None)
                 status = "completed"
