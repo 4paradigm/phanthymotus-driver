@@ -260,22 +260,22 @@ def _publish(path, data):
 
 def acp_notify(action_id, status, result, tool, *, retries=0, verify_ack=False,
                hostname_whitelist=("localhost", "127.0.0.1"),
-               ca_cert=None, require_ca_cert=False):
+               require_ca_cert=False):
     """POST one terminal event to Agent Core's ``/api/acp/complete``.
 
     Never raises: a lost callback is logged and reported as False. TLS checks are
     skipped only for https URLs whose host is exactly in *hostname_whitelist*
     (the local self-signed Core), never by substring. When *require_ca_cert* is
-    True (or *ca_cert* is supplied), HTTPS calls require a valid CA file (from
-    *ca_cert* or ``AGENT_CORE_CA_CERT``) with ``CERT_REQUIRED`` and
-    ``check_hostname = False`` (Agent Core's self-signed cert has no SAN).
+    True, HTTPS calls require a valid CA file from ``AGENT_CORE_CA_CERT`` with
+    ``CERT_REQUIRED`` and ``check_hostname = False`` (Agent Core's self-signed
+    cert has no SAN).
     """
     url = os.environ.get("AGENT_CORE_URL", "https://localhost:15678").rstrip("/")
     payload = json.dumps({"action_id": action_id, "status": status, "result": result,
                           "tool": tool, "ts": time.time()}, default=str).encode()
     parts = urlsplit(url)
-    if parts.scheme == "https" and (require_ca_cert or ca_cert is not None):
-        cert_path = (ca_cert if ca_cert is not None else os.environ.get("AGENT_CORE_CA_CERT", "")).strip()
+    if parts.scheme == "https" and require_ca_cert:
+        cert_path = os.environ.get("AGENT_CORE_CA_CERT", "").strip()
         if not cert_path or not os.path.isfile(cert_path):
             print(
                 f"[{tool}] ACP callback failed for action {action_id}: "

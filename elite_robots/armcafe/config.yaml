@@ -16,7 +16,8 @@ coffee:
   order_poll_interval_s: 2.0
   order_timeout_s: 600.0
   max_cups_per_order: 10
-  price_password: ""
+  price_overrides_json: ""
+  upload_dir: ""
 
 ros:
   # Cloud-only driver: publishes exclusively to Agent Core on domain 42

@@ -6,6 +6,7 @@ import base64
 import hashlib
 import json
 import os
+import tempfile
 import threading
 import time
 import uuid
@@ -135,6 +136,23 @@ def _extract_uploaded_url(data: dict[str, Any]) -> str:
     return ""
 
 
+def _resolve_upload_path(file_path: str, allowed_dirs: tuple[Path, ...]) -> Path:
+    """Resolve *file_path* and verify it stays within one of *allowed_dirs*."""
+    raw = Path(str(file_path))
+    resolved = raw.resolve(strict=False)
+    for root in allowed_dirs:
+        root_resolved = root.resolve(strict=False)
+        try:
+            resolved.relative_to(root_resolved)
+            return resolved
+        except ValueError:
+            continue
+    roots_str = ", ".join(str(r.resolve(strict=False)) for r in allowed_dirs)
+    raise ValueError(
+        f"print_image_path must reside under an allowed upload directory ({roots_str})"
+    )
+
+
 class CoffeeApiClient:
     """Thread-safe ArmCafe REST client with token caching, MD5 signing, and portal O&M APIs."""
 
@@ -173,6 +191,11 @@ class CoffeeApiClient:
             self.equipment_id = 0
         self.lang = str(cfg.get("lang", "zh_cn") or "zh_cn").strip()
         self.timeout_s = float(cfg.get("request_timeout_s", 10.0) or 10.0)
+        raw_upload_dir = (
+            os.environ.get("ARMCAFE_UPLOAD_DIR")
+            or str(cfg.get("upload_dir", ""))
+        ).strip()
+        self._configured_upload_dir: Path | None = Path(raw_upload_dir) if raw_upload_dir else None
 
         self._equipment_auto_discovered: bool = False
         self._token: str = ""
@@ -202,21 +225,27 @@ class CoffeeApiClient:
                 creds_changed = True
             if account is not None:
                 new_acc = str(account).strip()
-                if new_acc != self.account:
+                if new_acc and new_acc != self.account:
                     self.account = new_acc
                     creds_changed = True
             if password is not None:
                 new_pwd = str(password).strip()
-                if new_pwd != self.password:
+                if new_pwd and new_pwd != self.password:
                     self.password = new_pwd
                     creds_changed = True
             if corp_uuid is not None:
-                self.corp_uuid = str(corp_uuid).strip()
+                new_corp = str(corp_uuid).strip()
+                if new_corp:
+                    self.corp_uuid = new_corp
             if wxmini_admin_token is not None:
-                self.wxmini_admin_token = str(wxmini_admin_token).strip()
-            if equipment_id is not None:
-                self.equipment_id = int(equipment_id)
-                self._equipment_auto_discovered = False
+                new_tok = str(wxmini_admin_token).strip()
+                if new_tok:
+                    self.wxmini_admin_token = new_tok
+            if equipment_id is not None and str(equipment_id).strip() != "":
+                eq_val = int(equipment_id)
+                if eq_val > 0:
+                    self.equipment_id = eq_val
+                    self._equipment_auto_discovered = False
             if lang is not None and str(lang).strip():
                 self.lang = str(lang).strip()
             if creds_changed:
@@ -947,7 +976,14 @@ class CoffeeApiClient:
         if not file_path and not image_base64:
             raise ValueError("either file_path or image_base64 is required")
         if file_path:
-            p = Path(str(file_path))
+            env_dir = os.environ.get("ARMCAFE_UPLOAD_DIR", "").strip()
+            if env_dir:
+                allowed_dirs: tuple[Path, ...] = (Path(env_dir),)
+            elif self._configured_upload_dir is not None:
+                allowed_dirs = (self._configured_upload_dir,)
+            else:
+                allowed_dirs = (Path("/tmp"), Path(tempfile.gettempdir()))
+            p = _resolve_upload_path(str(file_path), allowed_dirs)
             if not p.is_file():
                 raise ValueError(f"print image file not found: {file_path}")
             raw_bytes = p.read_bytes()
