@@ -52,9 +52,10 @@ def descriptor(config: dict, head_config: dict) -> dict:
     max_wz = _positive(config, "max_wz_rad_s", head_speed_rad_s)
     if hz > MAX_HZ or max_wy > head_speed_rad_s + 1e-9 or max_wz > head_speed_rad_s + 1e-9:
         raise ValueError("head_servo rate/speed exceeds Panther head limits")
-    # Bound per-message delta by MAX_HZ (20 Hz admission ceiling) so configured
-    # angular_acceleration_rad_s2 is a hard ceiling even at maximum message rate.
-    angular_step = _positive(config, "angular_acceleration_rad_s2", 1.0) / MAX_HZ
+    # Per README_dev.md motus.control/1 twist contract, per-step ramp is
+    # acceleration / expected_hz; _step() also caps nonzero admission at expected_hz
+    # so higher-rate bursts cannot exceed the configured acceleration ceiling.
+    angular_step = _positive(config, "angular_acceleration_rad_s2", 1.0) / hz
     result = {
         "control_interface": "motus.control/1",
         "mode": "twist",
@@ -71,7 +72,7 @@ def descriptor(config: dict, head_config: dict) -> dict:
         },
         "groups": [{"name": "head", "offset": 0, "count": 6, "unit": "rad/s", "resource": "head"}],
         "rate": {
-            "max_hz": MAX_HZ,
+            "max_hz": hz,
             "expected_hz": hz,
             "watchdog_ms": WATCHDOG_MS,
             "max_obs_age_ms": MAX_OBS_AGE_MS,
@@ -518,7 +519,7 @@ class HeadServoPlugin:
                     if self._pending is not None:
                         cmd, received = self._pending
                         explicit_zero = isinstance(cmd, dict) and cmd.get("values") == list(ZERO)
-                        if explicit_zero or now - self._last_apply >= 1.0 / MAX_HZ:
+                        if explicit_zero or now - self._last_apply + 1e-9 >= 1.0 / self._expected_hz:
                             self._pending = None
                             self._accept(cmd, received)
                     self._sink.tick()

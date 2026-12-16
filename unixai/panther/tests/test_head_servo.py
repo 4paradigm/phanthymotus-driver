@@ -202,19 +202,19 @@ class HeadServoStreamTest(unittest.TestCase):
         self.servo._step()
 
     def test_integrates_wy_wz_with_lead_and_joint_limit_clamping(self):
-        # Ramp limited by MAX_HZ (20 Hz): max_delta_per_step = 1.0 / 20.0 = 0.05 rad/s per step.
+        # Per motus.control/1 contract: max_delta_per_step = 1.0 / expected_hz (10 Hz) = 0.1 rad/s.
         self.send(make_cmd(self.clock, seq=1, values=[0, 0, 0, 0, 0.3, 0.3]))
         self.assertEqual(len(self.device.published), 1)
         yaw1, pitch1, moving1 = self.device.published[-1]
         self.assertTrue(moving1)
-        # First step applies ramp-limited wy=0.05, wz=0.05 over dt=0.1s -> 0.005 rad each.
-        self.assertAlmostEqual(yaw1, 0.005, places=5)
-        self.assertAlmostEqual(pitch1, 0.005, places=5)
+        # First step applies ramp-limited wy=0.1, wz=0.1 over dt=0.1s -> 0.01 rad each.
+        self.assertAlmostEqual(yaw1, 0.01, places=5)
+        self.assertAlmostEqual(pitch1, 0.01, places=5)
 
         # Repeatedly drive yaw while measured feedback stays at 0 -> lead clamp caps at 5 deg.
         max_lead = math.radians(5.0)
-        for seq in range(2, 35):
-            self.clock.advance(0.06)
+        for seq in range(2, 25):
+            self.clock.advance(0.1)
             self.send(make_cmd(self.clock, seq=seq, values=[0, 0, 0, 0, 0.0, 0.34]))
         last_yaw, _, _ = self.device.published[-1]
         self.assertLessEqual(last_yaw, max_lead + 1e-6)
@@ -223,30 +223,47 @@ class HeadServoStreamTest(unittest.TestCase):
         # Near upper pitch limit (20 deg), target must not exceed configured/live limit.
         self.device.measured = (0.0, math.radians(19.0))
         self.servo._target = None
-        self.clock.advance(0.06)
-        self.send(make_cmd(self.clock, seq=40, values=[0, 0, 0, 0, 0.34, 0.0]))
-        for seq in range(41, 55):
-            self.clock.advance(0.06)
+        self.clock.advance(0.1)
+        self.send(make_cmd(self.clock, seq=30, values=[0, 0, 0, 0, 0.34, 0.0]))
+        for seq in range(31, 45):
+            self.clock.advance(0.1)
             self.send(make_cmd(self.clock, seq=seq, values=[0, 0, 0, 0, 0.34, 0.0]))
         _, last_pitch, _ = self.device.published[-1]
         self.assertLessEqual(last_pitch, math.radians(20.0) + 1e-9)
 
-    def test_20hz_admission_velocity_ramp_respects_acceleration_ceiling(self):
-        # Submit constant max-speed twist at the 20 Hz admission limit (every 50 ms)
-        # and verify accepted velocity increases by at most 1.0 rad/s^2 (0.05 rad/s per step).
+    def test_expected_hz_ramp_and_high_rate_admission_cap(self):
+        # At expected_hz (10 Hz, every 100 ms), velocity ramps at exact 1.0 rad/s^2 (0.1 rad/s/step).
         prev_wy = 0.0
         prev_wz = 0.0
-        for seq in range(1, 7):
+        for seq in range(1, 4):
             if seq > 1:
-                self.clock.advance(0.05)
+                self.clock.advance(0.1)
             self.send(make_cmd(self.clock, seq=seq, values=[0, 0, 0, 0, 0.34, 0.34]))
             wy, wz = self.servo._values[4], self.servo._values[5]
-            self.assertAlmostEqual(wy - prev_wy, 0.05, places=6)
-            self.assertAlmostEqual(wz - prev_wz, 0.05, places=6)
+            self.assertAlmostEqual(wy - prev_wy, 0.1, places=6)
+            self.assertAlmostEqual(wz - prev_wz, 0.1, places=6)
             prev_wy, prev_wz = wy, wz
-        # After 6 steps (0.30 s at 20 Hz), velocity reaches 0.30 rad/s (<= 1.0 rad/s^2).
-        self.assertAlmostEqual(self.servo._values[4], 0.30, places=6)
-        self.assertAlmostEqual(self.servo._values[5], 0.30, places=6)
+        self.assertAlmostEqual(self.servo._values[4], 0.3, places=6)
+        self.assertAlmostEqual(self.servo._values[5], 0.3, places=6)
+
+        # Reset via explicit zero (which must bypass the expected_hz admission cap immediately).
+        self.clock.advance(0.02)
+        self.send(make_cmd(self.clock, seq=4, values=list(ZERO)))
+        self.assertEqual(self.servo._values, ZERO)
+        self.assertFalse(self.device.published[-1][2])
+
+        # Flooding at 20 Hz (every 50 ms) is throttled to expected_hz (10 Hz) so acceleration
+        # still never exceeds the configured 1.0 rad/s^2 ceiling.
+        self.clock.advance(0.1)
+        start_t = self.clock.mono()
+        for seq in range(5, 11):
+            if seq > 5:
+                self.clock.advance(0.05)
+            self.send(make_cmd(self.clock, seq=seq, values=[0, 0, 0, 0, 0.34, 0.34]))
+        elapsed_s = self.clock.mono() - start_t  # 0.25 s -> 3 admitted steps (0.0, 0.1, 0.2 s)
+        self.assertAlmostEqual(elapsed_s, 0.25, places=6)
+        self.assertAlmostEqual(self.servo._values[4], 0.3, places=6)
+        self.assertAlmostEqual(self.servo._values[5], 0.3, places=6)
 
     def test_rejects_unsupported_axes_and_invalid_commands(self):
         bad = [
