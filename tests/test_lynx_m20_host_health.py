@@ -180,7 +180,7 @@ class RegistrationTest(unittest.TestCase):
         nodes = SimpleNamespace(is_pro=False, streams={}, rtsp_streams={}, motion_event_topic="/test/motion_events", core=Mock(), robot=Mock(), close=Mock(), state_output=[])
         with patch.object(self.device, "M20Nodes", return_value=nodes), \
                 patch("optional_query.json_publisher", return_value=lambda _: None):
-            return DriverBundle(self.device.build_plugins({**config, "battery": {"enabled": False}, "gas_sensor": {"enabled": False}}, "test", Mock()))
+            return DriverBundle(self.device.build_plugins({**config, "battery": {"enabled": False}}, "test", Mock()))
 
     def test_deployed_model_variant_controls_pro_tools(self):
         def make_nodes(config, namespace, ros2):
@@ -203,7 +203,7 @@ class RegistrationTest(unittest.TestCase):
                         os.environ["M20_MODEL_VARIANT"] = env
                     with patch.object(self.device, "M20Nodes", side_effect=make_nodes) as factory, \
                             patch("optional_query.json_publisher", return_value=lambda _: None):
-                        bundle = DriverBundle(self.device.build_plugins({**config, "battery": {"enabled": False}, "gas_sensor": {"enabled": False}}, "test", Mock()))
+                        bundle = DriverBundle(self.device.build_plugins({**config, "battery": {"enabled": False}}, "test", Mock()))
                     self.assertEqual(expected, factory.call_args.args[0]["model_variant"])
                     tools = {t["name"] for t in bundle.get_all_tools()}
                     self.assertIn("host_health", tools)
