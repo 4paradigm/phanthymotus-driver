@@ -165,6 +165,7 @@ class CameraRgbCard:
         self.closed = False
         self.frame_count = 0
         self.last_frame = None
+        self.last_jpeg = None
         self.dimensions = (None, None)
         self.error = None
 
@@ -216,8 +217,14 @@ class CameraRgbCard:
     def _clear_frame(self, error=None):
         with self.data_lock:
             self.last_frame = None
+            self.last_jpeg = None
             self.dimensions = (None, None)
             self.error = error
+
+    def snapshot(self):
+        """Latest immutable frame and driver receive time, never a queued backlog."""
+        with self.data_lock:
+            return self.last_frame, self.last_jpeg
 
     def _publish_frame(self, frame):
         received = time.monotonic()
@@ -234,6 +241,7 @@ class CameraRgbCard:
         with self.data_lock:
             self.frame_count += 1
             self.last_frame = received
+            self.last_jpeg = bytes(frame)
             self.dimensions = dimensions
             self.error = None
 

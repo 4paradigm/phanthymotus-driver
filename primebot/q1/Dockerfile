@@ -18,6 +18,16 @@ RUN if ! command -v ffmpeg >/dev/null || ! dpkg -s gstreamer1.0-tools gstreamer1
       apt-get update && apt-get install -y --no-install-recommends ffmpeg gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good && rm -rf /var/lib/apt/lists/*; \
     fi
 WORKDIR /work
+# Keep the inference stack (including its own numpy/protobuf) out of ROS Python.
+RUN apt-get update && apt-get install -y --no-install-recommends python3-venv libportaudio2 && \
+    rm -rf /var/lib/apt/lists/* && \
+    /usr/bin/python3 -m venv /opt/q1-av && \
+    /opt/q1-av/bin/pip install --only-binary=:all: --no-cache-dir \
+        numpy==1.26.4 opencv-python-headless==4.10.0.84 protobuf==4.25.8 \
+        webrtcvad-wheels==2.0.14.post1 matplotlib==3.9.4 absl-py attrs flatbuffers sounddevice sentencepiece && \
+    /opt/q1-av/bin/pip install --only-binary=:all: --no-cache-dir --no-deps mediapipe==0.10.18 && \
+    /opt/q1-av/bin/python -c 'import webrtcvad,mediapipe as mp; mp.solutions.face_mesh.FaceMesh(max_num_faces=5).close()'
+COPY speaker_facing.py speaker_sensors.py speaker_fusion.py primebot/q1/
 COPY deploy/service.yml deploy/camera-relay.yml /deploy/
 COPY common/ common/
 COPY camera_rgb.py camera_isp.py camera_relay.py primebot/q1/

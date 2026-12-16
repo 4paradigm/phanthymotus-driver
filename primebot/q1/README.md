@@ -267,6 +267,46 @@ Speak into the onboard microphone and confirm that `asr` transcribes the utteran
 Stop the card and check that `info` reports `idle`. Card registration alone does not
 start the microphone.
 
+## Face the current speaker with `speaker_facing`
+
+The Q1 driver combines local microphone voice activity and visible lip movement.
+It reads the latest JPEG from the bundle's head camera capture and opens its
+own PulseAudio recording stream only during `follow`. No canvas wiring to mic,
+ASR, Pose, VOP, Navi or loco_servo is required. The model runs locally in an
+isolated Python environment. It keeps no recordings or persistent face IDs.
+
+1. Configure the onboard microphone as above. Verify the head camera is
+   streaming. The camera normally starts with the bundle.
+2. Call `{"action":"follow","dry_run":true,"seconds":30}`. Registration and
+   `start` alone do not record or move. A session lasts 1–60 seconds.
+3. Poll `{"action":"info"}` for `audio`, `faces`, `reason`, temporary `target`,
+   and proposed `yaw` (rad/s, positive left). The output describes a decision,
+   not measured motion. Call `{"action":"stop"}` to cancel at any time.
+
+Verify in dry run that a silent bystander nearer the center does not win, that
+left and right speakers taking turns produce opposite signs, and that two
+moving mouths, silence, playback, a still photo or loss of sight suppress turns.
+WebRTC VAD uses channels 5 and 6. Activity on loopback channels 1 and 2 vetoes
+turns. Face Mesh estimates the lip gap relative to eye spacing over a short
+window. A unique candidate must persist before acquisition or handoff.
+Ambiguous associations reset the evidence. No search turns or translation
+are commanded. Identical or delayed video and missing audio cannot sustain
+a turn. The DDS worker expires commands 300 ms after JPEG receipt.
+
+This is a heuristic for visible speakers, not sound localization or identity
+recognition. Audio and video are aligned by local receipt time. Camera delay,
+echo, masks, small faces and a silent person moving their mouth during
+off-camera speech can cause missed or incorrect decisions. Validate the
+channel mapping, latency, frame orientation and thresholds on the target Q1.
+
+Hardware output is disabled by default. It requires deployment setting
+`Q1_SPEAKER_FACING_LIVE=1`, explicit `dry_run=false` and `confirm_hardware=true`
+on the same call, and an idle, upright Q1 already in walking mode. The session
+shares the motion controller's base lock and never switches walking modes.
+Once engaged, it retains that lock at zero yaw between speakers until stop,
+timeout or a fault. Verify interruption and release with a supervised robot
+in a clear area. Turning in place can still require physical steps.
+
 ## Native speech with `tts`
 
 Add **PrimeBot Q1 Explorer Bundle → tts**. The card uses the Q1 vendor DDS link.

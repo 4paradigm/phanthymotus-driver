@@ -38,6 +38,8 @@ class MotionController:
         self.worker = None
         self.disabled_tools = set()
         self.active_tool = None
+        self.speaker_session = None
+        self.speaker_command = None
         self.cleanup_source = True
         self.state = {"state": "idle", "busy": False}
 
@@ -70,6 +72,35 @@ class MotionController:
     def handle(self, action, args, completion=None):
         tool_name = args.pop("_tool_name")
         with self.lock:
+            if tool_name == "speaker_facing":
+                session = args.get("session")
+                if not isinstance(session, str) or not session:
+                    return {"error": "无效的跟随会话"}
+                if action in ("speaker_begin", "speaker_update"):
+                    stamp, yaw = args.get("stamp"), args.get("yaw")
+                    if (type(stamp) not in (int, float) or type(yaw) not in (int, float)
+                            or not math.isfinite(stamp) or not math.isfinite(yaw)
+                            or not 0 <= time.monotonic() - stamp < .3
+                            or not (yaw == 0 or .2 <= abs(yaw) <= .32)):
+                        return {"error": "过期或无效的跟随指令"}
+                if action != "speaker_begin":
+                    if action == "speaker_end":
+                        if self.active_tool != tool_name or session != self.speaker_session:
+                            return {"error": self.state.get("message", "跟随已中断，请重新确认")}
+                        if self.state["busy"]:
+                            self.cancel.set()
+                            return {"state": "stopping"}
+                        return {"state": "stopped"}
+                    if (self.active_tool != tool_name or not self.state["busy"]
+                            or session != self.speaker_session or self.cancel.is_set()
+                            or self.speaker_command is None):
+                        return {"error": self.state.get("message", "跟随已中断，请重新确认")}
+                    if (action != "speaker_update" or stamp <= self.speaker_command[0]
+                            or time.monotonic() - self.speaker_command[0] >= .3):
+                        self.cancel.set()
+                        return {"error": "无效跟随帧"}
+                    self.speaker_command = (stamp, yaw)
+                    return {"state": self.state["state"], "accepted": True}
             if action == "info":
                 mode = self.sample[1].action_info.action_desc if self.sample else None
                 return {**self.state, "last_mode": mode, "tool": self.active_tool}
@@ -93,7 +124,12 @@ class MotionController:
                 return {"error": "上一条指令仍在执行", **self.state}
             self.active_tool = tool_name
             try:
-                self.standing_mode()
+                mode = self.standing_mode()
+                if action == "speaker_begin":
+                    if mode.action_desc != WALK:
+                        raise ValueError("跟随仅允许在已站稳的行走模式下启动")
+                    self.speaker_session = args["session"]
+                    self.speaker_command = (args["stamp"], args["yaw"])
             except ValueError as exc:
                 self.state = {"state": "failed", "busy": False, "message": str(exc)}
                 return {"error": str(exc), **self.state}
@@ -123,6 +159,9 @@ class MotionController:
                 outcome["state"] = "stopped"
             self.state = {**self.state, **outcome, "action": action}
             final = {**self.state, "tool": self.active_tool}
+        if action == "speaker_begin":
+            # The streaming client polls the same session on every update.
+            return
         with completion:
             try:
                 completion.send(final)
@@ -196,10 +235,45 @@ class MotionController:
         msg.forward_velocity, msg.lateral_velocity, msg.angular_velocity = velocity
         self.publisher.publish(msg)
 
+    def _speaker_loop(self):
+        # Independent watchdog in the DDS process: a blocked IPC call, inference
+        # stall or parent exit cannot keep a stale turn alive.
+        started = time.monotonic()
+        owned = False
+        while not self.cancel.is_set():
+            with self.lock:
+                if self.cancel.is_set():
+                    return
+                now = time.monotonic()
+                stamp, yaw = self.speaker_command
+                if not 0 <= now - stamp < .3 or now - started > 61:
+                    raise RuntimeError("跟随帧超时")
+                if not (yaw == 0 or .2 <= abs(yaw) <= .32):
+                    raise RuntimeError("跟随角速度越界")
+                sample = self.sample
+                if not sample or not 0 <= now - sample[0] <= .5:
+                    raise RuntimeError("跟随运控状态过期")
+                msg = sample[1]
+                if (msg.is_fallen or msg.lift_state.is_lifted
+                        or msg.form_state.current_form != McFormState.BIPEDAL
+                        or msg.action_info.action_desc != WALK
+                        or msg.action_info.status.value != McActionStatus.RUNNING
+                        or msg.motion_status.player_state.value != 0
+                        or not math.cos(msg.posture.roll) * math.cos(msg.posture.pitch) > .85):
+                    raise RuntimeError("跟随期间运控状态改变")
+                if msg.input_source.name == SOURCE and sample[0] >= started:
+                    owned = True
+                elif owned or now - started >= .5:
+                    raise RuntimeError("跟随未持有运控输入源")
+                self.publish((0., 0., yaw if owned else 0.))
+                self.state["state"] = "publishing" if owned else "preparing"
+            self.cancel.wait(.02)
+
     def move(self, action, args):
-        if action != "move":
+        if action not in ("move", "speaker_begin"):
             self.feedback.current()
-        self.prepare_walking()
+        if action != "speaker_begin":
+            self.prepare_walking()
         if self.cancel.is_set():
             return
         if not self.publisher.get_subscription_count():
@@ -219,6 +293,8 @@ class MotionController:
                 return
             if self.standing_mode().action_desc != WALK:
                 raise RuntimeError("机器人已退出行走模式，本次移动已终止")
+            if action == "speaker_begin":
+                return self._speaker_loop()
             if action != "move":
                 return self.feedback.run(self, action, args)
             velocity = (args["vx"], args["vy"], math.radians(args["vyaw"]))

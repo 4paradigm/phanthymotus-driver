@@ -62,6 +62,7 @@ class CameraLifecycleTest(unittest.TestCase):
             self.assertEqual(message.header.frame_id, "primebot_q1_head_camera_optical")
             self.assertIs(message.header.stamp, stamp)
             self.assertEqual(bytes(message.data), JPEG_640X464)
+            self.assertEqual(card.snapshot(), (card.last_frame, JPEG_640X464))
 
             info = card.dispatch("info", {})
             self.assertEqual(info["state"], "running")
@@ -71,6 +72,7 @@ class CameraLifecycleTest(unittest.TestCase):
             stopped = bundle.dispatch("camera_rgb", {"action": "stop"})
             self.assertIsInstance(stopped, dict)
             self.assertEqual(stopped["state"], "idle")
+            self.assertEqual(card.snapshot(), (None, None))
 
     def test_external_config_without_camera_section_uses_default_settings(self):
         with patch.dict(os.environ, {}, clear=True):
