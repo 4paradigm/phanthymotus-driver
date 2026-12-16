@@ -309,7 +309,7 @@ class VendorLink:
     # -- requests --------------------------------------------------------------
 
     def reserve_teaching(self, action_id):
-        """Claim the body for the separate recording worker only while idle."""
+        """Claim the idle body for recording or playback in the separate worker."""
         if not action_id or not self._lock.acquire(blocking=False):
             return False
         try:
@@ -352,7 +352,7 @@ class VendorLink:
             none_sent = {"mode_request_sent": False, "motion_request_sent": False, "execution_confirmed": False}
             if changes_pose:
                 teaching_busy = {"state": "busy", "accepted": False, **none_sent,
-                                 "message": "Recording has reserved body control. End the recording first. "
+                                 "message": "Recording or playback is using body control. "
                                             "No motion command was sent."}
                 with self._lock:
                     if self._teaching_id is not None:

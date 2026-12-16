@@ -177,10 +177,11 @@ digits or hyphens). Once teaching is active, guide its upper body by hand and ch
 command for the body can wait behind the recording itself. Keep the manufacturer's
 app and other controllers idle throughout recording and library changes.
 
-**start_recording** returns an `action_id` that holds the body channels in ACP.
-The Q1 bundle also checks for ongoing preset or walking movements before teaching
-and rejects new ones during teaching, including direct canvas calls. This local
-check covers the bundle's own cards. Independent controllers do not share it.
+Both **start_recording** and **play_recording** reserve body control in the Q1
+bundle before sending a start request. An accepted start also returns an
+`action_id` for ACP. While the reservation is active, the bundle rejects
+competing posture and walking commands, including direct canvas calls. Other
+drivers and the manufacturer's app do not share this reservation.
 
 After the save request, the driver checks the device library for exactly one new
 `unnamed` recording with the previous entries intact. Only then does it report
@@ -189,9 +190,9 @@ check `naming.catalog_confirmed` separately. If naming failed, refresh the libra
 and rename the saved entry manually. Do not repeat the save.
 
 If the save was rejected, the recording remains open. An unknown result or a
-315-second recording timeout keeps the local motion guard engaged. Check on site
-that teaching has ended before using **confirm_session_ended** on the original
-card. Manual recovery never reports a successful recording.
+315-second recording timeout keeps body control reserved. Check on site that
+teaching has ended, then run **confirm_session_ended** on the same card instance
+that started recording. Manual recovery never reports a successful recording.
 
 ### Rename or delete one saved recording
 
@@ -209,11 +210,17 @@ Run **list_recordings** and check the new entry before trying again. Only a veri
 catalog change produces `renamed` or `deleted`. If the result is `unknown`, refresh
 the library before taking any further action.
 
+After a verified rename, the driver updates matching playback defaults in memory.
+Save the new name in the card settings to keep it across restarts. Deleting a
+recording or losing the result of an edit clears its in-memory default.
+
 ### Playback
 
 Choose **play_recording** and type the exact name in `resource_key`. To set a
 default, type it in **Default recording name** in the card settings and save.
-An explicit name takes precedence. The Q1 library is checked before playback.
+Shared solutions include this name. The recording itself must exist on the
+target Q1. An explicit name takes precedence. The driver checks the Q1 library
+before playback.
 Use **stop_playback** to request a stop.
 
 The initial reply acknowledges the request. The driver polls the Q1's `GetTaskInfo`
@@ -225,9 +232,10 @@ outcome in `last_playback`.
 
 Q1 returns a saved end result only once. Avoid querying the same playback task
 from another client while this card is tracking it. An idle reply, an elapsed
-file duration or a stop acknowledgement alone cannot release a playback. If the
-result stays unknown after the tracking timeout, check on site that motion has
-stopped before using **confirm_session_ended** for recovery.
+file duration or a stop acknowledgement alone cannot release a playback. A
+lost start reply, an unknown end reason or a 330-second tracking timeout keeps
+body control reserved. Check on site that motion has stopped, then run
+**confirm_session_ended** on the same card instance that started playback.
 
 ## Locomotion
 
@@ -263,7 +271,7 @@ process dies it is restarted after 5 s, and no request is ever replayed.
 
 `action_recording` starts a separate worker on demand using the same vendor DDS
 network settings. On an external Orin, the Q1 firmware must expose `RecordMotion`,
-`GetCustomMotionList` and `PlayCustomMotion` over the wired link. Naming uses
+`GetCustomMotionList`, `PlayCustomMotion` and `GetTaskInfo` over the wired link. Naming uses
 `RenameResource` and single-record deletion uses `DeleteResource`. The driver reads
 and updates the Q1 library through these services and needs no host recordings directory.
 
@@ -295,6 +303,13 @@ Build argument `Q1_SDK_URL` points to a mirror of the same ZIP. The image also c
 the [firmware motion-state message definitions](motion_msgs/README.md) used by the action
 worker and the app message and service definitions in [recording_interfaces/](recording_interfaces/).
 These definitions ship in the repository and require no host directory mount.
+
+The recording definitions mirror the Q1 firmware's app-facing `interface` package,
+including the `TokenCommon` fields. The original firmware and mobile app versions
+were not recorded. SDK v1.1.8.0 identifies the build dependency only. When
+upgrading firmware, compare the field order, types and constants in
+`recording_interfaces/` with the target Q1's `aimdk_msgs` definitions before
+using recording or playback.
 
 To check the raw BMS message on a host connected to the Q1 with the vendor workspace sourced:
 

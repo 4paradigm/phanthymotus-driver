@@ -15,6 +15,8 @@ from recording_robot import DEFAULT_KEY, RecordingRobot
 RECORDING_TIMEOUT = 315  # Firmware limit of 300 s plus time for saving.
 PLAYBACK_TIMEOUT = 330
 PLAYBACK_POLL = 0.3
+STOPPED_END = 2
+FAILED_END = 3
 NATURAL_END = 4  # Q1 task engine's MC playback-ended result
 SESSION_START_ACTIONS = ("start_recording", "play_recording")
 
@@ -85,7 +87,7 @@ class ActionRecordingCard:
                                 "Record an upper-body motion. This reserves body control. Finish and save on this card."),
             "finish_and_save_recording": ([], "End this recording and ask the Q1 to save it."),
             "play_recording": (["resource_key", "confirm"],
-                               "Play a recording by name. The session closes when the Q1 reports completion."),
+                               "Play a recording by name. Body control stays reserved until the Q1 confirms the end."),
             "stop_playback": ([], "Ask the Q1 to stop playback started by this card."),
             "rename_recording": (["target_recording", "recording_name"], "Enter the current and new recording names."),
             "delete_recording": (["target_recording", "confirm_delete"],
@@ -130,7 +132,7 @@ class ActionRecordingCard:
         definition = tool(self.PREFIX, "actuator",
                           "Record and play back upper-body motions on the Q1. List, rename or delete recordings.", schema)
         definition["configSchema"] = {"type": "object", "properties": {"resource_key": {
-            "type": "string", "title": "Default recording name", "scope": "shared", "x-sensitive": True,
+            "type": "string", "title": "Default recording name", "scope": "shared",
             "description": "Enter a recording name for playback, e.g. Wave. Leave blank to clear the default.",
         }}}
         return definition
@@ -155,12 +157,14 @@ class ActionRecordingCard:
     def _reject(message):
         return {"state": "rejected", "accepted": False, "message": message}
 
-    def _update_catalog(self, recordings, *, forget=None):
+    def _update_catalog(self, recordings, *, forget=None, renamed_to=None):
         with self._lock:
             if recordings is not None:
                 self._recordings = {row["resource_key"]: dict(row) for row in recordings}
             for owner, key in self._selected.items():
-                if key == forget or (recordings is not None and key not in self._recordings):
+                if key and key == forget:
+                    self._selected[owner] = renamed_to
+                elif recordings is not None and key not in self._recordings:
                     # A lost instance default must not silently play the shared default.
                     self._selected[owner] = None
 
@@ -180,12 +184,13 @@ class ActionRecordingCard:
         except Exception as exc:
             result = {"accepted": None, "message": str(exc)}
         rows = result.pop("_catalog", None)
-        self._update_catalog(rows if result.get("catalog_confirmed") else None,
-                             forget=target if result.get("accepted") is not False else None)
         if result.get("catalog_confirmed"):
             state = "deleted" if action == "delete_recording" else "renamed"
+            self._update_catalog(rows, forget=target, renamed_to=name if state == "renamed" else None)
         else:
             state = "rejected" if result.get("accepted") is False else "unknown"
+            if state == "unknown":
+                self._update_catalog(None, forget=target)
         return {**result, "state": state}
 
     def response_sent(self, action_id):
@@ -229,12 +234,17 @@ class ActionRecordingCard:
             status, result = action_id.outcome
             self._notify(str(action_id), status, result, self.PREFIX, retries=2, verify_ack=True)
 
+    def _clear_session_locked(self, session):
+        # Serialize the release with the session transition. Only its own token
+        # can release the reservation on the shared motion link.
+        self._motion_link.release_teaching(str(session.action_id))
+        self._session = None
+
     def _end_teaching(self, session, status, result):
         # Only the owner can get here, under the command lock. An operator
         # recovery after a timeout releases the local guard without a second ACP.
         with self._lock:
-            self._session = None
-        self._motion_link.release_teaching(str(session.action_id))
+            self._clear_session_locked(session)
         session.action_id.finish(status, result)
 
     def _watch_playback(self, session):
@@ -269,23 +279,24 @@ class ActionRecordingCard:
                 return
             self._watching = None
             result = {"resource_key": session.key, "source": "GetTaskInfo", "execution_confirmed": False}
-            if terminal is None or (not current.stop_requested and terminal["finish_reason"] not in (3, NATURAL_END)):
+            reason = terminal["finish_reason"] if terminal else None
+            if reason not in (FAILED_END, NATURAL_END) and not (current.stop_requested and reason == STOPPED_END):
                 status = "error"
                 self._session = replace(current, uncertain=True)
                 result.update(state="unknown", message="The Q1 did not confirm the end of playback. "
                                                        "Verify on site that it has stopped before clearing the session.")
             else:
-                self._session = None
+                self._clear_session_locked(current)
                 result.update({k: terminal[k] for k in ("start_time_ms", "finish_time_ms", "finish_reason")})
-                if current.stop_requested:
-                    status = "cancelled"
-                    result.update(state="stopped")
-                elif terminal["finish_reason"] == NATURAL_END:
-                    status = "completed"
-                    result.update(state="finished", execution_confirmed=True)
-                else:
+                if reason == FAILED_END:
                     status = "error"
                     result.update(state="failed", message="The Q1 reported a playback failure.")
+                elif current.stop_requested:
+                    status = "cancelled"
+                    result.update(state="stopped")
+                else:
+                    status = "completed"
+                    result.update(state="finished", execution_confirmed=True)
             self._last_playback = {**result, "action_id": session.action_id}
         self._notify(session.action_id, status, result, self.PREFIX, retries=2, verify_ack=True)
 
@@ -301,9 +312,9 @@ class ActionRecordingCard:
                 return self._reject("Playback is still active. Wait for it to finish or use stop_playback.")
             if session and session.kind == "recording":
                 self._end_teaching(session, "cancelled", {"state": "manually_cleared", "execution_confirmed": False})
-            else:
+            elif session:
                 with self._lock:
-                    self._session = None
+                    self._clear_session_locked(session)
             return {"state": "idle", "message": "Cleared the session on this card."}
 
         starting = action in SESSION_START_ACTIONS
@@ -330,10 +341,13 @@ class ActionRecordingCard:
         elif session.stop_requested:
             return self._reject("Stop requested. Waiting for the Q1 to report the end of playback.")
 
-        if action == "start_recording":
-            action_id = TeachingAction(f"q1_record_{uuid4().hex}")
+        if starting:
+            # Reserve before either worker call. Even if the start reply is
+            # lost we need the owner token for explicit recovery.
+            action_id = (TeachingAction(f"q1_record_{uuid4().hex}") if kind == "recording"
+                         else f"q1_play_{uuid4().hex}")
             if not self._motion_link.reserve_teaching(str(action_id)):
-                return self._reject("Recording did not start. Body control is busy or its status is unknown.")
+                return self._reject("Body control is busy or its status is unknown. No command was sent.")
             session = replace(session, action_id=action_id)
         try:
             if action == "start_recording":
@@ -349,12 +363,11 @@ class ActionRecordingCard:
         except Exception as exc:
             result = {"accepted": None, "message": f"The outcome of the Q1 request is unknown. {exc}"}
         accepted = result.get("accepted")
-        if action == "start_recording":
-            if accepted is False:
-                self._motion_link.release_teaching(str(session.action_id))
-            else:
-                # A lost reply after dispatch may also mean teaching started.
-                result["action_id"] = session.action_id
+        if starting and accepted is False:
+            self._motion_link.release_teaching(str(session.action_id))
+        elif action == "start_recording":
+            # A lost reply after dispatch may also mean teaching started.
+            result["action_id"] = session.action_id
         if action == "play_recording":
             after_ms = result.pop("_playback_after_ms", 0)
             if accepted is True:
@@ -362,7 +375,7 @@ class ActionRecordingCard:
                 # the previous result. Retain that robot-side clock boundary.
                 if self._last_playback:
                     after_ms = max(after_ms, self._last_playback.get("finish_time_ms", 0))
-                session = replace(session, action_id=f"q1_play_{uuid4().hex}", after_ms=after_ms)
+                session = replace(session, after_ms=after_ms)
                 result["action_id"] = PlaybackAction(session.action_id)
         if action == "stop_playback" and accepted is True:
             session = replace(session, stop_requested=True)
@@ -418,6 +431,8 @@ class ActionRecordingCard:
             return {**self._reject("Check that the area is safe, then pass confirm=true as a boolean "
                                    "to start recording or playback."),
                     "code": "CONFIRM_REQUIRED", "action": action, "execution_confirmed": False}
+        if not isinstance(args, dict):
+            return self._reject("Card arguments must be a JSON object.")
         owner = args.get("instance_id", "")
         if not isinstance(owner, str):
             return self._reject("Invalid card instance ID.")
