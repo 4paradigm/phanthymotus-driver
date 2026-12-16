@@ -47,6 +47,7 @@ inspection_camera:
   snapshot_channel_id: 101
   rtsp_channel_id: 102
   rtsp_port: 554
+  allow_insecure_rtsp: false
   target_fps: 25
   preview_width: 704
   preview_height: 576

@@ -1,4 +1,4 @@
-"""Independent continuous previews for the visible-light and thermal cameras."""
+"""Continuous preview for the visible-light camera."""
 import threading
 import time
 from array import array
@@ -103,8 +103,7 @@ class Camera:
 
     def _read(self):
         channel = positive_id(self.cfg.get("snapshot_channel_id"))
-        expected = {"inspection_camera": 1, "thermal_camera": 2}.get(self.name)
-        if expected and channel // 100 != expected:
+        if self.name != "inspection_camera" or channel // 100 != 1:
             raise ValueError("snapshot channel does not belong to this physical camera")
         frame = self.client.request(f"/ISAPI/Streaming/channels/{channel}/picture", max_bytes=MAX_FRAME)
         return frame, jpeg_dimensions(frame)

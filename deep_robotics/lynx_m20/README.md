@@ -102,6 +102,10 @@ Optional `inspection_camera` previews visible-light RTSP 102 with one `image/jpe
 The default static card catalogue omits this disabled optional camera;
 approved Pro configuration registers it through the live MCP tool list.
 Enable it in the approved Pro YAML and mount the credential JSON and device TLS certificate read-only.
+The verified RTSP 102 feed uses plaintext TCP and sends Digest credentials and video without
+transport encryption. It stays disabled unless the approved Pro YAML sets
+`inspection_camera.allow_insecure_rtsp: true`; this approval is separate from
+`allow_plain_http`, which applies only to ISAPI. No default or Canvas action enables it.
 Use `start`, `info` and `stop`; no snapshot action or output is exposed.
 `thermal_camera` is a separate contribution in PR #764 and is not registered by this image.
 `preview_width`/`preview_height` bound output without cropping or upscaling, and `target_fps` caps rate.

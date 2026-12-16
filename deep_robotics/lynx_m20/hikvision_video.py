@@ -14,6 +14,8 @@ MAX_FRAME = 8 * 1024 * 1024
 
 
 def video_settings(cfg):
+    if cfg.get("allow_insecure_rtsp") is not True:
+        raise ValueError("plaintext RTSP requires explicit allow_insecure_rtsp approval")
     settings = {}
     for key, default, maximum in (("preview_width", 704, 2688), ("preview_height", 576, 1520),
                                   ("target_fps", 25, 30), ("jpeg_quality", 5, 31)):
@@ -29,8 +31,7 @@ def video_settings(cfg):
     if type(port) is not int or not 1 <= port <= 65535:
         raise ValueError("invalid RTSP port")
     channel = positive_id(cfg.get("rtsp_channel_id"))
-    expected_input = {"inspection_camera": 1, "thermal_camera": 2}.get(cfg.get("camera_name"))
-    if expected_input and channel // 100 != expected_input:
+    if cfg.get("camera_name") != "inspection_camera" or channel // 100 != 1:
         raise ValueError("RTSP channel does not belong to this physical camera")
     return settings, host, port, channel
 
