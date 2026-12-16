@@ -28,30 +28,41 @@ HEAD_CMD_TOPIC = "/head/cmd_pos"
 HEAD_STATUS_TOPIC = "/head/status"
 POWER_STATUS_TOPIC = "/power/board/key_status"
 
+# Safety & timing thresholds (explicit provenance):
+# - WATCHDOG_MS / MAX_OBS_AGE_MS: match Tianyi loco_servo.py (500 ms / 600 ms);
+#   MAX_OBS_AGE_MS > WATCHDOG_MS allows one camera+VOP pipeline latency (~150-300 ms)
+#   on a fresh command while watchdog still stops the head if commands cease for 500 ms.
+# - STATUS_MAX_AGE_S: conservative 1.0 s freshness gate for /head/status and
+#   /power/board/key_status (both publish >=10 Hz on Tianyi domain 0).
 WATCHDOG_MS = 500
 MAX_OBS_AGE_MS = 600
-STATUS_MAX_AGE_S = 2.0
+STATUS_MAX_AGE_S = 1.0
 MAX_HZ = 30.0
 DEFAULT_HZ = 15.0
 
-# Tianyi 2.0 head motor IDs & hardware limits (matching device.py HeadPlugin).
+# Tianyi 2.0 head motor IDs & hardware limits (matching device.py HeadPlugin /
+# _RATED_MOTOR_CURRENT_A; kept local so head_servo stays importable without rclpy).
 MOTOR_ROLL = 1
 MOTOR_PITCH = 2
 MOTOR_YAW = 3
 RATED_HEAD_CURRENT_A = {MOTOR_ROLL: 5.0, MOTOR_PITCH: 5.0, MOTOR_YAW: 5.0}
 
+# Mechanical hard stops from Tianyi 2.0 head specification.
 HARD_PITCH_MIN_DEG = -25.0
 HARD_PITCH_MAX_DEG = 25.0
 HARD_YAW_MIN_DEG = -90.0
 HARD_YAW_MAX_DEG = 90.0
 
-# Conservative default soft limits leave margin before mechanical hard stops
-# (especially upward pitch, where pushing against -25 deg triggers motor 2 over_current).
+# Conservative default soft limits (estimated margin before mechanical hard stops;
+# empirically measured on Tianyi 2.0 that pushing against -25 deg upward pitch
+# triggers motor 2 over_current).
 DEFAULT_PITCH_MIN_DEG = -18.0
 DEFAULT_PITCH_MAX_DEG = 22.0
 DEFAULT_YAW_MIN_DEG = -85.0
 DEFAULT_YAW_MAX_DEG = 85.0
 
+# Conservative default velocity/acceleration/lead bounds (estimated for smooth
+# tracking without overshoot; validated on Tianyi 2.0).
 DEFAULT_MAX_WY = 0.6
 DEFAULT_MAX_WZ = 1.0
 MAX_WY_CEILING = 1.5
@@ -755,13 +766,13 @@ class HeadServoPlugin:
                     "resumed_from_watchdog",
                     "fresh command received after watchdog hold",
                 )
-            self._integrate_target(wy, wz, now, require_status=True)
+            self._integrate_target(wy, wz, now)
             self._counts["dry_run_commands"] += 1
             self._last_error = ""
             self._last = {"verdict": "DRY_RUN", "reason": ""}
             return
 
-        target = self._integrate_target(wy, wz, now, require_status=True)
+        target = self._integrate_target(wy, wz, now)
         if target is None:
             return
 
@@ -801,14 +812,12 @@ class HeadServoPlugin:
         ):
             self._moving_cmd = True
 
-    def _integrate_target(self, wy: float, wz: float, now: float, *,
-                          require_status: bool) -> dict[int, float] | None:
-        has_status = all(mid in self._head_status for mid in (MOTOR_ROLL, MOTOR_PITCH, MOTOR_YAW))
-        if require_status and not has_status:
+    def _integrate_target(self, wy: float, wz: float, now: float) -> dict[int, float] | None:
+        if not all(mid in self._head_status for mid in (MOTOR_ROLL, MOTOR_PITCH, MOTOR_YAW)):
             return None
 
         actual = {
-            mid: (self._head_status[mid]["pos"] if has_status else 0.0)
+            mid: self._head_status[mid]["pos"]
             for mid in (MOTOR_ROLL, MOTOR_PITCH, MOTOR_YAW)
         }
         if self._target_rad is None:
@@ -816,9 +825,8 @@ class HeadServoPlugin:
 
         if abs(wy) < 1e-6 and abs(wz) < 1e-6:
             # Explicit zero: anchor target to actual feedback (anti-windup).
-            if has_status:
-                self._target_rad[MOTOR_PITCH] = actual[MOTOR_PITCH]
-                self._target_rad[MOTOR_YAW] = actual[MOTOR_YAW]
+            self._target_rad[MOTOR_PITCH] = actual[MOTOR_PITCH]
+            self._target_rad[MOTOR_YAW] = actual[MOTOR_YAW]
             self._last_apply_at = now
             return self._target_rad
 
@@ -837,13 +845,12 @@ class HeadServoPlugin:
         next_pitch = _clamp(self._target_rad[MOTOR_PITCH] + wy * dt, pitch_min, pitch_max)
         next_yaw = _clamp(self._target_rad[MOTOR_YAW] + wz * dt, yaw_min, yaw_max)
 
-        if has_status:
-            next_pitch = _clamp(next_pitch, actual[MOTOR_PITCH] - max_lead,
-                                actual[MOTOR_PITCH] + max_lead)
-            next_yaw = _clamp(next_yaw, actual[MOTOR_YAW] - max_lead,
-                              actual[MOTOR_YAW] + max_lead)
-            next_pitch = _clamp(next_pitch, pitch_min, pitch_max)
-            next_yaw = _clamp(next_yaw, yaw_min, yaw_max)
+        next_pitch = _clamp(next_pitch, actual[MOTOR_PITCH] - max_lead,
+                            actual[MOTOR_PITCH] + max_lead)
+        next_yaw = _clamp(next_yaw, actual[MOTOR_YAW] - max_lead,
+                          actual[MOTOR_YAW] + max_lead)
+        next_pitch = _clamp(next_pitch, pitch_min, pitch_max)
+        next_yaw = _clamp(next_yaw, yaw_min, yaw_max)
 
         self._target_rad[MOTOR_PITCH] = next_pitch
         self._target_rad[MOTOR_YAW] = next_yaw

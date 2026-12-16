@@ -8095,6 +8095,10 @@ class LaserScanPlugin:
         self._poll_hz = max(0.5, min(20.0, raw_hz))
         # Fail closed when config.yaml does not declare mount provenance:
         # consumers still avoid obstacles but will not relax safety checks.
+        # `_pack_pointcloud()` applies `self._mount` into `base_link`, so the
+        # published `scan_interface` reports `frame_id: "base_link"` with an
+        # identity residual `mount_to_base` (preserving `source`) to prevent
+        # consumers from applying a non-zero mount twice.
         self._mount = dict(self._cfg.get("mount_to_base") or {
             "x": 0.0, "y": 0.0, "yaw": 0.0, "source": "unverified",
         })
@@ -8102,12 +8106,16 @@ class LaserScanPlugin:
             "schema": "motus.scan/1",
             "points_topic": self._points_topic,
             "frame_id": "base_link",
-            "mount_to_base": dict(self._mount),
+            "mount_to_base": {
+                "x": 0.0,
+                "y": 0.0,
+                "yaw": 0.0,
+                "source": self._mount.get("source", "unverified"),
+            },
             "self_filter_box": dict(self._cfg.get("self_filter_box") or {
                 "front": 0.30, "rear": 0.30, "half_width": 0.28,
             }),
             "rate_hz": self._poll_hz,
-            "stamp_source": "received",
         }
         self._running = False
         self._thread = None

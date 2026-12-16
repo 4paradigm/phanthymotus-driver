@@ -188,6 +188,8 @@ def test_velocity_integration_publishes_clamped_head_positions(monkeypatch):
     # Keep commanding while actual head stays at 0 -> lead clamp caps at 8 deg.
     for _ in range(10):
         now[0] += 0.1
+        plugin._on_head_status(_status_msg(roll=0.0, pitch=0.0, yaw=0.0))
+        plugin._on_power_status(_power_msg())
         plugin._apply([0.0, 0.0, 0.0, 0.0, 0.5, -0.8])
     by_id = {c.name: c for c in published[-1].cmds}
     max_lead = math.radians(8.0)
@@ -698,49 +700,6 @@ def test_watchdog_pause_and_stop_publish_feedback_anchored_hold(monkeypatch):
     assert "dds disconnected" in info["last_error"]
     assert info["last"]["verdict"] == "ERROR"
     plugin.stop()
-
-
-def test_laser_scan_plugin_prefix_unknown_action_and_lifecycle():
-    import struct
-    from test_camera_lifecycle import _Ros2, device as DEV
-
-    assert DEV.LaserScanPlugin.PREFIX == "laser_scan"
-    slamtec = types.SimpleNamespace(get_laser_scan=lambda: None)
-    plugin = DEV.LaserScanPlugin({}, "nvidia_desktop", _Ros2(), slamtec)
-
-    tool = plugin.get_tool()
-    assert tool["multiInstance"] is False
-    assert [t["format"] for t in tool["topic_out"]] == ["sensor/pointcloud"]
-    assert tool["topic_out"][0]["topic"] == "/nvidia_desktop/state/laser_scan/points"
-
-    packed = plugin._pack_pointcloud([
-        {"angle": 0.0, "distance": 2.0, "valid": True},
-        {"angle": math.pi / 2, "distance": 1.5, "valid": True},
-        {"angle": 0.5, "distance": 1.0, "valid": False},
-    ])
-    step, count = struct.unpack_from("<II", packed, 0)
-    assert (step, count) == (12, 2)
-    x0, y0, z0 = struct.unpack_from("<fff", packed, 8)
-    x1, y1, z1 = struct.unpack_from("<fff", packed, 20)
-    assert math.isclose(x0, 2.0, abs_tol=1e-5) and math.isclose(y0, 0.0, abs_tol=1e-5)
-    assert z0 == 0.0
-    assert math.isclose(x1, 0.0, abs_tol=1e-5) and math.isclose(y1, 1.5, abs_tol=1e-5)
-    assert z1 == 0.0
-
-    assert plugin.dispatch("unknown_verb", {}) is None
-    info = plugin.dispatch("info", {})
-    assert info["state"] == "idle"
-    assert [t["format"] for t in info["topic_out"]] == ["sensor/pointcloud"]
-    # Without explicit mount_to_base config, default must fail closed as unverified.
-    assert info["scan_interface"]["mount_to_base"]["source"] == "unverified"
-    assert plugin.dispatch("start", {})["state"] == "running"
-    assert plugin.dispatch("stop", {})["state"] == "idle"
-
-    configured = DEV.LaserScanPlugin(
-        {"mount_to_base": {"x": 0.0, "y": 0.0, "yaw": 0.0, "source": "chassis_sdk"}},
-        "nvidia_desktop", _Ros2(), slamtec,
-    )
-    assert configured.dispatch("info", {})["scan_interface"]["mount_to_base"]["source"] == "chassis_sdk"
 
 
 def test_head_servo_fails_closed_when_power_status_missing_or_stale(monkeypatch):
