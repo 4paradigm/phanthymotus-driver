@@ -1178,6 +1178,7 @@ def test_make_and_try_make_order_timeout_capped_to_completion_budget():
 
 def test_try_make_holds_order_lock_until_idle_and_blocks_concurrent_make():
     busy_calls = [0]
+    saw_busy_poll = threading.Event()
     release_busy = threading.Event()
     completions: list[tuple[str, str, dict]] = []
     done = threading.Event()
@@ -1190,6 +1191,7 @@ def test_try_make_holds_order_lock_until_idle_and_blocks_concurrent_make():
             # First call is pre-flight (idle); subsequent calls stay busy (423) until release_busy is set.
             if busy_calls[0] == 1 or release_busy.is_set():
                 return {"code": 200, "result": {"status": 200, "message": "ok"}}
+            saw_busy_poll.set()
             return {"code": 200, "result": {"status": 423, "message": "making"}}
         if url.endswith("/armCafe/operate/tryMake"):
             return {"code": 200, "result": {"ok": True}}
@@ -1223,7 +1225,8 @@ def test_try_make_holds_order_lock_until_idle_and_blocks_concurrent_make():
         with pytest.raises(CoffeeBusyError):
             bundle.dispatch("coffee_ops", {"action": "pump_clean", "pumps": [{"id": 1, "seconds": 5}]})
 
-        # Once machine reports idle (200) after being busy (423), try_make completes via ACP and releases lock.
+        # Wait until the worker observes busy (423) at least once, then transition back to idle (200).
+        assert saw_busy_poll.wait(timeout=2.0)
         release_busy.set()
         assert done.wait(timeout=2.0)
         assert completions[-1][1] == "completed"
