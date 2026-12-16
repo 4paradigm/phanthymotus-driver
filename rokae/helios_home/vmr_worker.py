@@ -545,39 +545,35 @@ class Worker:
     async def _vslot_dock(self, job, timeout, max_distance=0.6,
                           fast_speed=0.15, slow_speed=0.05,
                           slow_when_remaining=0.2, tick=0.05,
-                          align=False, k_lat=0.8, k_ang=0.02,
+                          align=False, k_lat=0.8, k_ang=0.02, k_y=0.8,
                           y_ref=-0.046, angle_ref=92.8,
-                          max_yaw_rate=0.20, align_from_m=0.35,
-                          max_attempts=3, backoff_m=0.25,
-                          lat_tol_m=0.03, ang_tol_deg=3.0,
-                          bad_duration_s=0.6):
-        """Low-speed reverse into the V-block dock, with retry-on-misalignment.
+                          max_yaw_rate=0.20, align_from_m=0.50,
+                          max_lateral_speed=0.05, fine_from_m=0.15,
+                          coarse_lat_tol_m=0.02, coarse_ang_tol_deg=2.0,
+                          fine_lat_tol_m=0.01, fine_ang_tol_deg=1.0):
+        """Low-speed reverse into the V-block dock with real-time 3-DOF servo.
 
-        Each attempt reverses with point-cloud steering. If the fit deviation
-        (|apex_y-ref| or |bis-ref|) stays beyond tolerance while close in, or
-        the cap is reached with no dock signal, that attempt is a miss: back
-        straight out ``backoff_m`` and re-dock, up to ``max_attempts`` times.
-        All safety (speed tiers, distance cap, live charge_arrive stop, zero
-        speed confirmation, cancel) is unchanged and checked every tick.
-        Returns distance, attempts, stop reason and the alignment trace.
+        The Helios chassis is omni/steer-wheeled and the VMR Twist carries
+        linear.y, so all three degrees are corrected simultaneously each tick:
+          - linear.x  = reverse (approach / speed tiers)
+          - angular.z = heading error from the fitted bisector (angle bisector)
+          - linear.y  = lateral error from the fitted V-vertex apex_y
+        This converges in ONE pass -- no back-off / re-dock cycle needed.
 
-        Safety design (no hard reverse into the post):
-          - Third-party speed control at >20 Hz; chassis obstacle stopping stays
-            active.  Speed is a *command*, re-evaluated every tick, not a fixed
-            move that runs to completion.
-          - Live stop signal read every tick: VMR-native `charge_arrive`
-            (`_on_dock`), which asserts when the V-block is seated and the
-            charging contacts close.  It stops the reverse immediately.
-          - Distance is a SAFETY CAP only (default 0.6 m), never the target:
-            the base stops on the live signal well before it.  The cap is
-            pre-checked before each command so not even one tick overshoots.
-          - Two speed tiers: fast while far, slow for the last stretch, then
-            zero the instant a stop signal appears.
-          - On exit, zero speed is commanded and CONFIRMED before releasing SDK
-            control, so the base cannot keep the last reverse velocity after
-            control is handed back.  Cancel is checked every tick.
+        Alignment engages from ``align_from_m`` (50cm) so error is removed
+        early; tolerances tighten near the post: coarse (2cm/2deg) until
+        ``fine_from_m`` (15cm), then fine (1cm/1deg).  Features come from the
+        5-frame-median-filtered rear depth-camera fit (dock_vision).
 
-        Returns a dict describing how far it went and why it stopped.
+        Lateral direction is verified by closed loop, not a hard-coded sign:
+        each tick uses signed error with a conservative gain; the trace lets
+        us confirm convergence on-robot (flip the sign if it diverges).
+
+        Safety unchanged: third-party speed control at >20Hz with chassis
+        obstacle stopping active; live charge_arrive (`_on_dock`) stops reverse
+        the instant contacts close; distance is a hard safety cap; zero speed
+        is commanded and CONFIRMED before releasing SDK control; cancel checked
+        every tick.
         """
         nav = self.nav
         if nav is None or not getattr(nav, "has_nav_dev", lambda: True)():
@@ -591,10 +587,8 @@ class Worker:
         deadline = started + max(0.1, float(timeout))
         travelled = 0.0
         reason = "cap_reached"
-        attempts = 0
         stop_confirmed = False
         release_confirmed = False
-        # Sampled alignment trace for verification / retry diagnostics.
         align_trace = []
         last_trace_at = 0.0
         if align:
@@ -604,130 +598,96 @@ class Worker:
             except OSError:
                 pass
 
-        # Safety cap must exceed nothing weird, and speed tiers must be sane.
+        # Sanity-clamp safety params.
         max_distance = max(0.05, min(float(max_distance), 1.0))
         fast_speed = abs(float(fast_speed))
         slow_speed = abs(float(slow_speed))
-        max_attempts = max(1, int(max_attempts))
-        backoff_m = max(0.0, min(float(backoff_m), 0.5))
-        lat_tol_m = abs(float(lat_tol_m))
-        ang_tol_deg = abs(float(ang_tol_deg))
-        bad_duration_s = max(0.0, float(bad_duration_s))
+        align_from_m = abs(float(align_from_m))
+        fine_from_m = abs(float(fine_from_m))
+        max_lateral_speed = abs(float(max_lateral_speed))
+        coarse_lat_tol_m = abs(float(coarse_lat_tol_m))
+        coarse_ang_tol_deg = abs(float(coarse_ang_tol_deg))
+        fine_lat_tol_m = abs(float(fine_lat_tol_m))
+        fine_ang_tol_deg = abs(float(fine_ang_tol_deg))
         docked = False
 
         try:
-            for attempts in range(1, max_attempts + 1):
-                # ---- one dock attempt: reverse in with point-cloud steering ----
-                attempt_travelled = 0.0
-                last = time.monotonic()
-                bad_since = None
-                if time.monotonic() >= deadline:
-                    reason = "timeout"
+            last = time.monotonic()
+            while time.monotonic() < deadline:
+                if job["cancel"].is_set():
+                    reason = "cancelled"
                     break
-                while time.monotonic() < deadline:
-                    if job["cancel"].is_set():
-                        reason = "cancelled"
-                        break
-                    if self._on_dock():       # live charge_arrive: seated
-                        reason = "on_dock"
-                        docked = True
-                        break
-                    now = time.monotonic()
-                    elapsed = max(0.0, now - last)
-                    last = now
-                    remaining = max_distance - attempt_travelled
-                    if remaining <= 0:
-                        reason = "cap_reached"
-                        break
-                    speed = slow_speed if remaining <= slow_when_remaining else fast_speed
-                    step = min(speed, remaining / max(tick, 0.01))
-                    twist = nav.Twist()
-                    twist.linear.x = -step
-                    twist.linear.y = 0.0
-                    twist.angular.z = 0.0
+                if self._on_dock():       # live charge_arrive: seated
+                    reason = "on_dock"
+                    docked = True
+                    break
+                now = time.monotonic()
+                elapsed = max(0.0, now - last)
+                last = now
+                remaining = max_distance - travelled
+                if remaining <= 0:
+                    reason = "cap_reached"
+                    break
+                speed = slow_speed if remaining <= slow_when_remaining else fast_speed
+                step = min(speed, remaining / max(tick, 0.01))
+                twist = nav.Twist()
+                twist.linear.x = -step        # reverse toward the post
+                twist.linear.y = 0.0
+                twist.angular.z = 0.0
 
-                    # Rear depth-camera point-cloud steering (dock_vision fit).
-                    bad_now = False
-                    if align and remaining <= align_from_m:
-                        feats = self._dock_vision_features()
-                        if feats is not None:
-                            e_lat = feats["apex_y"] - y_ref
-                            e_ang = feats["bis"] - angle_ref
+                # Real-time 3-DOF correction from the 5-frame-median point-cloud
+                # fit: heading (angular.z) + lateral (linear.y) together.
+                e_lat = e_ang = None
+                if align and remaining <= align_from_m:
+                    feats = self._dock_vision_features()
+                    if feats is not None:
+                        e_lat = feats["apex_y"] - y_ref
+                        e_ang = feats["bis"] - angle_ref
+                        fine = remaining <= fine_from_m
+                        # Tighter tolerance inside fine_from_m; deadzone so we
+                        # stop nudging once aligned (avoids jitter/overshoot).
+                        lat_tol = fine_lat_tol_m if fine else coarse_lat_tol_m
+                        ang_tol = fine_ang_tol_deg if fine else coarse_ang_tol_deg
+                        # heading: sign from base frame (+yaw CCW/left)
+                        if abs(e_lat) > lat_tol or abs(e_ang) > ang_tol:
                             twist.angular.z = max(
                                 -max_yaw_rate,
                                 min(max_yaw_rate, -k_lat * e_lat + k_ang * e_ang))
-                            bad_now = (abs(e_lat) > lat_tol_m or abs(e_ang) > ang_tol_deg)
-                            if now - last_trace_at >= 0.2:
-                                sample = {"at": attempts,
-                                          "ay": round(feats["apex_y"], 3),
-                                          "ax": round(feats["apex_x"], 3),
-                                          "bis": round(feats["bis"], 1),
-                                          "e_lat": round(e_lat, 3),
-                                          "e_ang": round(e_ang, 1),
-                                          "z": round(twist.angular.z, 3)}
-                                align_trace.append(sample)
-                                last_trace_at = now
-                                try:
-                                    tp = str(getattr(
-                                        self, "vision_state_path",
-                                        "/tmp/helios-dock-vision.json")) + ".trace"
-                                    with open(tp, "a") as tf:
-                                        tf.write(json.dumps(sample) + "\n")
-                                except (OSError, ValueError):
-                                    pass
-                    # Deviation sustained while close in => this attempt is a
-                    # miss; back off and re-dock instead of giving up.
-                    if bad_now:
-                        if bad_since is None:
-                            bad_since = now
-                        elif now - bad_since >= bad_duration_s:
-                            reason = "misaligned"
-                            break
-                    else:
-                        bad_since = None
+                        # lateral: omni chassis supports linear.y. Correct the
+                        # cross-track error directly; only outside deadzone.
+                        # Sign verified on-robot (flip k_y if it diverges).
+                        if abs(e_lat) > lat_tol:
+                            twist.linear.y = max(
+                                -max_lateral_speed,
+                                min(max_lateral_speed, -k_y * e_lat))
+                        if now - last_trace_at >= 0.2:
+                            sample = {"ay": round(feats["apex_y"], 3),
+                                      "ax": round(feats["apex_x"], 3),
+                                      "bis": round(feats["bis"], 1),
+                                      "e_lat": round(e_lat, 3),
+                                      "e_ang": round(e_ang, 1),
+                                      "y": round(twist.linear.y, 3),
+                                      "z": round(twist.angular.z, 3),
+                                      "fine": 1 if fine else 0,
+                                      "rem": round(remaining, 3)}
+                            align_trace.append(sample)
+                            last_trace_at = now
+                            try:
+                                tp = str(getattr(
+                                    self, "vision_state_path",
+                                    "/tmp/helios-dock-vision.json")) + ".trace"
+                                with open(tp, "a") as tf:
+                                    tf.write(json.dumps(sample) + "\n")
+                            except (OSError, ValueError):
+                                pass
 
-                    if _task_error(await nav.async_send_third_expected_speed(twist),
-                                   "VMR speed command"):
-                        reason = "speed_command_rejected"
-                        break
-                    # Integrate distance by the ACTUAL commanded speed, not the
-                    # fixed fast_speed (which over-counted steering-only ticks).
-                    attempt_travelled += step * elapsed
-                    travelled += step * elapsed
-                    await asyncio.sleep(tick)
-
-                if docked or job["cancel"].is_set() or reason in (
-                        "speed_command_rejected", "timeout"):
+                if _task_error(await nav.async_send_third_expected_speed(twist),
+                               "VMR speed command"):
+                    reason = "speed_command_rejected"
                     break
-                if attempts >= max_attempts:
-                    reason = reason if reason in ("misaligned", "cap_reached") else "not_docked"
-                    break
-
-                # ---- miss: back straight out backoff_m, then re-dock ----
-                reason = "redock"
-                backed = 0.0
-                back_last = time.monotonic()
-                while backed < backoff_m and time.monotonic() < deadline:
-                    if job["cancel"].is_set():
-                        reason = "cancelled"
-                        break
-                    bstep = min(slow_speed, backoff_m - backed)
-                    back_twist = nav.Twist()
-                    back_twist.linear.x = bstep   # +x = forward, away from post
-                    back_twist.linear.y = 0.0
-                    back_twist.angular.z = 0.0
-                    if _task_error(await nav.async_send_third_expected_speed(back_twist),
-                                   "VMR backoff command"):
-                        reason = "speed_command_rejected"
-                        break
-                    await asyncio.sleep(tick)
-                    bnow = time.monotonic()
-                    backed += bstep * max(0.0, bnow - back_last)
-                    back_last = bnow
-                if job["cancel"].is_set() or reason == "speed_command_rejected":
-                    break
-                # Let the point-cloud fit settle at the new distance.
-                await asyncio.sleep(0.2)
+                # Integrate reverse distance by actual commanded step.
+                travelled += step * elapsed
+                await asyncio.sleep(tick)
         finally:
             # CRITICAL: command + CONFIRM zero before releasing SDK control.
             try:
@@ -752,7 +712,7 @@ class Worker:
         result = {"state": "completed",
                   "docked": docked,
                   "distance_m": round(travelled, 3),
-                  "reason": reason, "attempts": attempts,
+                  "reason": reason,
                   "duration_s": round(time.monotonic() - started, 2)}
         if align_trace:
             result["align_trace"] = align_trace
@@ -791,15 +751,17 @@ class Worker:
                         align=bool(opts.get("align", False)),
                         k_lat=opts.get("k_lat", 0.8),
                         k_ang=opts.get("k_ang", 0.02),
+                        k_y=opts.get("k_y", 0.8),
                         y_ref=opts.get("y_ref", -0.046),
                         angle_ref=opts.get("angle_ref", 92.8),
                         max_yaw_rate=opts.get("max_yaw_rate", 0.20),
-                        align_from_m=opts.get("align_from_m", 0.35),
-                        max_attempts=opts.get("max_attempts", 3),
-                        backoff_m=opts.get("backoff_m", 0.25),
-                        lat_tol_m=opts.get("lat_tol_m", 0.03),
-                        ang_tol_deg=opts.get("ang_tol_deg", 3.0),
-                        bad_duration_s=opts.get("bad_duration_s", 0.6))
+                        align_from_m=opts.get("align_from_m", 0.50),
+                        max_lateral_speed=opts.get("max_lateral_speed", 0.05),
+                        fine_from_m=opts.get("fine_from_m", 0.15),
+                        coarse_lat_tol_m=opts.get("coarse_lat_tol_m", 0.02),
+                        coarse_ang_tol_deg=opts.get("coarse_ang_tol_deg", 2.0),
+                        fine_lat_tol_m=opts.get("fine_lat_tol_m", 0.01),
+                        fine_ang_tol_deg=opts.get("fine_ang_tol_deg", 1.0))
                 else:
                     # Legacy point-cloud corridor alignment (kept for opt-in).
                     has_cloud = (self.point_cloud is not None

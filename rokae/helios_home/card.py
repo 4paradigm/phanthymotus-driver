@@ -71,20 +71,22 @@ class HomeCard:
             "fast_speed": float(config.get("vslot_fast_speed_mps", 0.15)),
             "slow_speed": float(config.get("vslot_slow_speed_mps", 0.05)),
             "slow_when_remaining": float(config.get("vslot_slow_when_remaining_m", 0.2)),
-            # Rear-camera closed-loop alignment (standalone dock_vision process).
+            # Rear-camera 3-DOF closed-loop alignment (dock_vision fit).
             "align": bool(config.get("vslot_align", False)),
             "k_lat": float(config.get("vslot_k_lat", 0.8)),
             "k_ang": float(config.get("vslot_k_ang", 0.02)),
+            "k_y": float(config.get("vslot_k_y", 0.8)),
             "y_ref": float(config.get("vslot_y_ref", -0.046)),
             "angle_ref": float(config.get("vslot_angle_ref", 92.8)),
             "max_yaw_rate": float(config.get("vslot_max_yaw_rate_rps", 0.20)),
-            "align_from_m": float(config.get("vslot_align_from_m", 0.35)),
-            # Retry-on-misalignment: back off and re-dock up to N times.
-            "max_attempts": int(config.get("vslot_max_attempts", 3)),
-            "backoff_m": float(config.get("vslot_backoff_m", 0.25)),
-            "lat_tol_m": float(config.get("vslot_lat_tol_m", 0.03)),
-            "ang_tol_deg": float(config.get("vslot_ang_tol_deg", 3.0)),
-            "bad_duration_s": float(config.get("vslot_bad_duration_s", 0.6)),
+            "align_from_m": float(config.get("vslot_align_from_m", 0.50)),
+            # Omni lateral correction + two-tier (coarse/fine) deadzone.
+            "max_lateral_speed": float(config.get("vslot_max_lateral_speed_mps", 0.05)),
+            "fine_from_m": float(config.get("vslot_fine_from_m", 0.15)),
+            "coarse_lat_tol_m": float(config.get("vslot_coarse_lat_tol_m", 0.02)),
+            "coarse_ang_tol_deg": float(config.get("vslot_coarse_ang_tol_deg", 2.0)),
+            "fine_lat_tol_m": float(config.get("vslot_fine_lat_tol_m", 0.01)),
+            "fine_ang_tol_deg": float(config.get("vslot_fine_ang_tol_deg", 1.0)),
         }
         self._lock = threading.RLock()
         self._pool = None

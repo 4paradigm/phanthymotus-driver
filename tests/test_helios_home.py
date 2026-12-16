@@ -1314,10 +1314,10 @@ def test_dock_vision_features_reads_and_rejects_stale(tmp_path):
 
 
 def test_vslot_dock_alignment_signs():
-    """Alignment steers with the V-guide fit sign convention.
+    """3-DOF alignment: heading from bisector, lateral from apex_y.
 
-    +y = left, +yaw = CCW/left. apex_y above ref (post/car left offset,
-    e_lat>0) -> negative yaw. bis above ref (e_ang>0) -> positive yaw.
+    +y = left, +yaw = CCW/left. apex_y above ref (e_lat>0) -> negative yaw
+    and negative lateral.y; bis above ref (e_ang>0) -> positive yaw.
     """
     from rokae.helios_home.vmr_worker import Worker
 
@@ -1332,7 +1332,7 @@ def test_vslot_dock_alignment_signs():
         async def async_close_third_speed_ctrl(self): return True
         def Twist(self): return Twist()
         async def async_send_third_expected_speed(self, twist):
-            self.states.append((twist.linear.x, twist.angular.z))
+            self.states.append((twist.linear.x, twist.angular.z, twist.linear.y))
             return True
 
     def run(features):
@@ -1342,22 +1342,26 @@ def test_vslot_dock_alignment_signs():
         w._dock_vision_features = lambda: features
         job = {"cancel": threading.Event()}
         asyncio.run(w._vslot_dock(
-            job, 0.5, max_distance=0.5, fast_speed=0.15, slow_speed=0.05,
-            tick=0.01, align=True, k_lat=0.8, k_ang=0.02,
+            job, 1.0, max_distance=0.5, fast_speed=0.15, slow_speed=0.05,
+            tick=0.01, align=True, k_lat=0.8, k_ang=0.02, k_y=0.8,
             y_ref=-0.046, angle_ref=92.8, max_yaw_rate=0.20, align_from_m=0.6))
-        return [z for _, z in w.nav.states if z != 0.0]
+        return w.nav.states
 
-    # Post 4 cm left (apex_y above ref, e_lat>0) -> yaw negative.
-    yaw_left = run({"apex_x": -0.745, "apex_y": -0.006, "bis": 92.8})
-    assert yaw_left and all(z < 0 for z in yaw_left)
+    # Post 4 cm left (apex_y above ref, e_lat>0) -> negative yaw + negative lateral.
+    left = run({"apex_x": -0.745, "apex_y": -0.006, "bis": 92.8})
+    yaws = [z for _, z, _ in left if z != 0.0]
+    lats = [y for _, _, y in left if y != 0.0]
+    assert yaws and all(z < 0 for z in yaws)
+    assert lats and all(y < 0 for y in lats)
     # bis +10 deg above ref (e_ang>0) with lateral neutral -> yaw positive.
-    yaw_angle = run({"apex_x": -0.745, "apex_y": -0.046, "bis": 102.8})
-    assert yaw_angle and all(z > 0 for z in yaw_angle)
+    ang = run({"apex_x": -0.745, "apex_y": -0.046, "bis": 102.8})
+    yaws2 = [z for _, z, _ in ang if z != 0.0]
+    assert yaws2 and all(z > 0 for z in yaws2)
 
 
-def test_vslot_retries_on_persistent_misalignment():
-    """Sustained deviation while close in triggers backoff + re-dock, bounded
-    by max_attempts.  Backoff commands (+x) must appear between attempts."""
+def test_vslot_corrects_all_three_dof_simultaneously():
+    """Omni dock drives x (reverse), angular.z (heading) and y (lateral)
+    in the SAME tick when the fit shows both lateral and angular error."""
     from rokae.helios_home.vmr_worker import Worker
 
     class L:
@@ -1365,36 +1369,72 @@ def test_vslot_retries_on_persistent_misalignment():
     class Twist:
         def __init__(self): self.linear = L(); self.angular = type("A", (), {"z": 0.0})()
     class Nav:
-        def __init__(self): self.steps = []
+        def __init__(self): self.states = []
         def has_nav_dev(self): return True
         async def async_set_third_speed_ctrl(self): return True
         async def async_close_third_speed_ctrl(self): return True
         def Twist(self): return Twist()
         async def async_send_third_expected_speed(self, twist):
-            self.steps.append(round(twist.linear.x, 4))
+            self.states.append((twist.linear.x, twist.angular.z, twist.linear.y))
             return True
 
     w = object.__new__(Worker)
     w.nav = Nav()
-    w._on_dock = lambda: False  # never seats -> always a miss
-    # persistent large lateral deviation -> misaligned every tick in close zone
+    w._on_dock = lambda: False
+    # large lateral + angular error, engage from far
     w._dock_vision_features = lambda: {
-        "apex_x": -0.75, "apex_y": 0.10, "bis": 100.0}  # e_lat=+0.146, e_ang=+7.2
+        "apex_x": -0.75, "apex_y": 0.10, "bis": 100.0}
     job = {"cancel": threading.Event()}
-    result = asyncio.run(w._vslot_dock(
+    asyncio.run(w._vslot_dock(
         job, 1.0, max_distance=0.6, fast_speed=0.15, slow_speed=0.05,
-        tick=0.01, align=True, align_from_m=2.0,   # engage immediately
-        lat_tol_m=0.03, ang_tol_deg=3.0, bad_duration_s=0.0,  # instant trigger
-        max_attempts=3, backoff_m=0.25))
-    # Bounded number of attempts, and at least one forward backoff command.
-    assert result["attempts"] <= 3
-    assert any(s > 0 for s in w.nav.steps), "expected a +x backoff command"
-    assert result["reason"] in ("misaligned", "cap_reached", "not_docked",
-                                "redock", "timeout")
+        tick=0.01, align=True, k_lat=0.8, k_ang=0.02, k_y=0.8,
+        align_from_m=2.0))
+    states = w.nav.states
+    assert states, "no commands sent"
+    # Every alignment tick must drive reverse + heading + lateral at once.
+    align_states = [s for s in states if s[1] != 0.0 or s[2] != 0.0]
+    assert align_states
+    assert all(s[0] < 0 for s in align_states), "reverse (x<0) alongside correction"
+    assert all(s[1] != 0 for s in align_states), "heading correction present"
+    assert all(s[2] != 0 for s in align_states), "lateral correction present"
+
+
+def test_vslot_deadzone_stops_nudging_when_aligned():
+    """Inside tolerance the controller outputs no heading/lateral correction
+    (only reverse), so an aligned approach is not destabilised by jitter."""
+    from rokae.helios_home.vmr_worker import Worker
+
+    class L:
+        def __init__(self): self.x = 0.0; self.y = 0.0
+    class Twist:
+        def __init__(self): self.linear = L(); self.angular = type("A", (), {"z": 0.0})()
+    class Nav:
+        def __init__(self): self.states = []
+        def has_nav_dev(self): return True
+        async def async_set_third_speed_ctrl(self): return True
+        async def async_close_third_speed_ctrl(self): return True
+        def Twist(self): return Twist()
+        async def async_send_third_expected_speed(self, twist):
+            self.states.append((twist.linear.x, twist.angular.z, twist.linear.y))
+            return True
+
+    w = object.__new__(Worker)
+    w.nav = Nav()
+    w._on_dock = lambda: False
+    # error within fine tolerance (<=1cm, <=1deg)
+    w._dock_vision_features = lambda: {
+        "apex_x": -0.745, "apex_y": -0.048, "bis": 92.9}
+    job = {"cancel": threading.Event()}
+    asyncio.run(w._vslot_dock(
+        job, 1.0, max_distance=0.6, fast_speed=0.15, slow_speed=0.05,
+        tick=0.01, align=True, k_lat=0.8, k_ang=0.02, k_y=0.8,
+        align_from_m=2.0))
+    # All ticks should be pure reverse (no heading/lateral nudge in deadzone).
+    assert all(z == 0 and y == 0 for _, z, y in w.nav.states)
 
 
 def test_vslot_stops_immediately_when_seated():
-    """charge_arrive asserts -> docked, no backoff, single attempt."""
+    """charge_arrive asserts -> docked, pure stop, no reverse issued."""
     from rokae.helios_home.vmr_worker import Worker
 
     class L:
@@ -1418,5 +1458,4 @@ def test_vslot_stops_immediately_when_seated():
     result = asyncio.run(w._vslot_dock(job, 5.0, max_distance=0.6))
     assert result["reason"] == "on_dock"
     assert result["docked"] is True
-    assert result["attempts"] == 1
-    assert not any(s > 0 for s in w.nav.steps), "no backoff when seated"
+    assert not any(s < 0 for s in w.nav.steps), "no reverse once seated"

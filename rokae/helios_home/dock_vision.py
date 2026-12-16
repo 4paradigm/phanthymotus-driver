@@ -236,6 +236,19 @@ def main():
               "count": 0, "ts": 0.0, "frame_ts_ns": None}
     stale_after = 0.6
     prev_write = 0.0
+    # 5-frame sliding median: single-frame apex_y jitter is ~5.6mm std / 17mm
+    # peak-to-peak, too noisy for the 1cm tolerance. Median cuts it to ~3mm
+    # std / 8.5mm p2p and bis to ~0.33deg std, enough for tight tolerances.
+    win = []
+    win_len = 5
+
+    def _median_or_none(vals):
+        good = [v for v in vals if v is not None]
+        if not good:
+            return None
+        s = sorted(good)
+        n = len(s)
+        return s[n // 2] if n % 2 else (s[n // 2 - 1] + s[n // 2]) / 2.0
 
     def on_cloud(cloud):
         nonlocal latest
@@ -245,9 +258,20 @@ def main():
             feats = compute_features(getattr(cloud, "points", ()) or ())
         except Exception:
             return
-        feats["ts"] = time.monotonic()
-        feats["frame_ts_ns"] = _jsonable_ns(getattr(cloud, "timestamp_ns", None))
-        latest = feats
+        frame_ts_ns = _jsonable_ns(getattr(cloud, "timestamp_ns", None))
+        win.append((feats.get("apex_x"), feats.get("apex_y"), feats.get("bis")))
+        if len(win) > win_len:
+            win.pop(0)
+        if feats.get("apex_y") is not None:
+            latest = {
+                "apex_x": _median_or_none([w[0] for w in win]),
+                "apex_y": _median_or_none([w[1] for w in win]),
+                "bis": _median_or_none([w[2] for w in win]),
+                "inc": feats.get("inc"),
+                "count": feats.get("count", 0),
+                "ts": time.monotonic(),
+                "frame_ts_ns": frame_ts_ns,
+            }
 
     point_cloud.point_cloud_pub(on_cloud)
 
