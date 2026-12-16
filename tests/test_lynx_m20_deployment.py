@@ -26,25 +26,29 @@ def load(name, path):
     return module
 
 
-entry = load("lynx_m20_foundation_entry", DRIVER / "main.py")
 device = load("lynx_m20_foundation_device", DRIVER / "device.py")
+with patch.dict(sys.modules, {"device": device}):
+    entry = load("lynx_m20_foundation_entry", DRIVER / "main.py")
 bridge = load("lynx_m20_foundation_bridge", DRIVER / "domain_bridge.py")
 
 class DeploymentTests(unittest.TestCase):
     def test_fragment_matches_company_runtime_and_image(self):
         svc, = yaml.safe_load((DRIVER / "deploy/service.yml").read_text()).values()
-        env = dict(item.split("=", 1) for item in svc["environment"])
+        env = dict(item.partition("=")[::2] for item in svc["environment"])
         self.assertEqual("embodied-deep-robotics-lynx-m20", svc["container_name"])
         self.assertEqual("host", svc["network_mode"])
         self.assertEqual("42", env["ROS_DOMAIN_ID"])
         self.assertEqual("lynx_m20", env["ROS_NAMESPACE"])
-        self.assertEqual("${M20_MODEL_VARIANT:-standard}", env["M20_MODEL_VARIANT"])
+        self.assertIn("M20_MODEL_VARIANT", svc["environment"])
+        self.assertEqual("standard", yaml.safe_load((DRIVER / "config.yaml").read_text(encoding="utf-8"))["model_variant"])
         self.assertIn("/opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro", svc["volumes"])
         self.assertEqual(env["FASTRTPS_DEFAULT_PROFILES_FILE"], env["M20_CORE_FASTDDS_PROFILE"])
         self.assertEqual("always", svc["restart"])
         self.assertEqual("local", svc["logging"]["driver"])
         dockerfile = (DRIVER / "Dockerfile").read_text()
         self.assertIn("domain_bridge.py", dockerfile)
+        self.assertIn("fastdds-robot.xml.in", dockerfile)
+        self.assertIn("battery_plugin.py", dockerfile)
         self.assertIn("COPY deploy/ /deploy/", dockerfile)
         # Logging must remain safe even when started outside Compose.
         image_env = " ".join(line[4:] for line in dockerfile.splitlines() if line.startswith("ENV "))
@@ -71,8 +75,9 @@ class DeploymentTests(unittest.TestCase):
             path = Path(td) / "body.xml"
             sock.getsockname.return_value = ("10.21.31.104", 12345)
             entry.configure_body_dds(path, config)
-            self.assertIn("<address>10.21.31.104</address>", path.read_text())
-            self.assertNotIn("<address>127.0.0.1</address>", path.read_text())
+            from xml.etree import ElementTree as ET
+            whitelist = ET.parse(path).findall(".//{*}interfaceWhiteList/{*}address")
+            self.assertEqual(["127.0.0.1", "10.21.31.104"], [a.text for a in whitelist])
             self.assertEqual(str(path), os.environ["FASTRTPS_DEFAULT_PROFILES_FILE"])
             sock.getsockname.return_value = ("192.168.137.104", 12345)
             with self.assertRaises(RuntimeError):
@@ -124,7 +129,8 @@ class RuntimeIntegrationTests(unittest.TestCase):
                 ("Gait", "JointsData", "MotionInfo", "MotionState", "NavCmd", "NavSat", "StdMsgInt32", "StdStatus")}),
             "nav_msgs.msg": SimpleNamespace(Odometry=type("Odometry", (), {})),
             "sensor_msgs.msg": SimpleNamespace(Imu=type("Imu", (), {}), PointCloud2=type("PointCloud2", (), {})),
-            "std_msgs.msg": SimpleNamespace(String=type("String", (), {})),
+            "std_msgs.msg": SimpleNamespace(String=type("String", (), {}), UInt8MultiArray=type("UInt8MultiArray", (), {})),
+            "rclpy.qos": Mock(),
         }
         for variant in ("standard", "pro"):
             with self.subTest(variant=variant):
@@ -138,7 +144,13 @@ class RuntimeIntegrationTests(unittest.TestCase):
                     try:
                         names = {card["name"] for card in DriverBundle(plugins).get_all_tools()}
                         self.assertEqual(expected | ({"odometry", "navigation"} if variant == "pro" else set()), names)
+                        core.start.assert_called_once()
                         self.assertEqual("start", core.method_calls[-1][0])
+                        for name in ("lidar", "lidar_rear", "state", "joints", "state/joints",
+                                     "errors", "capabilities", "ros_graph"):
+                            self.assertEqual(1, sum(call[0] == "create_publisher" and
+                                                    call.args[1] == f"/lynx_m20/lynx_m20/{name}"
+                                                    for call in core.method_calls[:-1]))
                         self.assertEqual(1, sum(call[0] == "create_publisher" and
                                                 call.args[1] == "/lynx_m20/state/battery"
                                                 for call in core.method_calls[:-1]))

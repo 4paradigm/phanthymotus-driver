@@ -54,7 +54,8 @@ class CoreBridge:
             latest_only = not str(topic).endswith("/motion_events")
         pending = self._context.Queue(maxsize=1 if latest_only else depth)
         package = msg_type.__module__.split(".", 1)[0]
-        self._lanes.append((pending, str(topic), f"{package}/msg/{msg_type.__name__}", depth))
+        failed = self._context.RawValue("b", False)
+        self._lanes.append((pending, str(topic), f"{package}/msg/{msg_type.__name__}", depth, failed))
         dropped = 0
         lock = threading.Lock()
 
@@ -102,6 +103,11 @@ class CoreBridge:
             raise
         threading.Thread(target=self._monitor_worker, daemon=True,
                          name="lynx-m20-core-watchdog").start()
+
+    def errors(self):
+        dead = self._worker is not None and not self._worker.is_alive()
+        return {topic: "worker_exited" if dead else "publish_failed"
+                for _, topic, _, _, failed in self._lanes if dead or failed.value}
 
     def _monitor_worker(self):
         # Reuse the existing Driver shutdown/restart lifecycle, rather than
@@ -151,18 +157,24 @@ def _publish_core(profile, domain, lanes, stop, ready):
     node = Node("lynx_m20_driver_core")
     try:
         publishers = []
-        for pending, topic, type_name, depth in lanes:
+        for pending, topic, type_name, depth, failed in lanes:
             msg_type = get_message(type_name)
             # Preserve the existing integer-depth (reliable) publisher QoS.
-            publishers.append((pending, msg_type, node.create_publisher(msg_type, topic, depth)))
+            publishers.append((pending, msg_type, node.create_publisher(msg_type, topic, depth), topic, failed))
         ready.set()
         while not stop.is_set():
-            for pending, msg_type, publisher in publishers:
+            for pending, msg_type, publisher, topic, failed in publishers:
                 try:
                     data = pending.get_nowait()
                 except Empty:
                     continue
-                publisher.publish(deserialize_message(data, msg_type))
+                try:
+                    publisher.publish(deserialize_message(data, msg_type))
+                    failed.value = False
+                except Exception as exc:
+                    if not failed.value:
+                        print(f"[dds-bridge] {topic} publish failed ({type(exc).__name__})", flush=True)
+                    failed.value = True
             stop.wait(0.005)
     finally:
         try:
