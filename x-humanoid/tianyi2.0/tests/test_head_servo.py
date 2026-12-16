@@ -961,3 +961,27 @@ def test_head_servo_rejects_non_finite_head_status_position(monkeypatch):
     assert len(published) == 0
     assert plugin._last["verdict"] == "BLOCKED"
     assert "missing motor 2" in plugin._last["reason"]
+
+
+def test_idempotent_start_updates_config_on_same_topic_and_rejects_topic_change(monkeypatch):
+    plugin = _make_plugin(dry_run=True)
+    opened = []
+    monkeypatch.setattr(plugin, "_open_ros", lambda topic: opened.append(topic))
+    monkeypatch.setattr(plugin, "_start_watchdog", lambda: None)
+
+    started = plugin.dispatch("start", {"input_topic": TEST_INPUT_TOPIC})
+    assert started["state"] == "running" and started["dry_run"] is True
+    sink_before = plugin._sink
+
+    # Same input_topic with dry_run=False arms in place without reopening ROS or replacing sink.
+    armed = plugin.dispatch("start", {"input_topic": TEST_INPUT_TOPIC, "dry_run": False})
+    assert armed["state"] == "running" and armed["dry_run"] is False
+    assert plugin._sink is sink_before
+    assert opened == [TEST_INPUT_TOPIC]
+
+    # Different input_topic while running is rejected.
+    changed = plugin.dispatch("start", {"input_topic": "/other/head_cmd", "dry_run": True})
+    assert changed["state"] == "error"
+    assert "stop before changing input_topic" in changed["error"]
+    assert plugin._dry_run is False
+    plugin.stop()

@@ -416,7 +416,9 @@ class HeadServoPlugin:
 
         with self._lock:
             if self._running:
-                return {"state": "error", "error": "head_servo is already running"}
+                if self._input_topic != topic:
+                    return {"state": "error", "error": "stop before changing input_topic"}
+                return self._config(args)
             conflict = self._conflict()
             if conflict:
                 return {"state": "error", "error": conflict}
