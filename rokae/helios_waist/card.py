@@ -63,6 +63,7 @@ class WaistCard:
         self.max_speed = int(config.get("max_speed_percent", 10))
         self.min_speed = 5
         self.max_delta = float(config.get("max_delta_deg", 20))
+        self.preset_max_delta = float(config.get("preset_max_delta_deg", 180))
         self.auto_power_on = bool(config.get("auto_power_on", False))
         self.async_actions = bool(config.get("async_actions", True))
         self.motion_timeout = float(config.get("motion_timeout_s", 60))
@@ -122,6 +123,15 @@ class WaistCard:
         )
         return f"Current angles: {pairs} deg"
 
+    def _leg_note(self):
+        return (
+            "height 0-100 maps "
+            f"j1={self.leg_zero_deg[0]:g}..{self.leg_max_deg[0]:g}, "
+            f"j2={self.leg_zero_deg[1]:g}..{self.leg_max_deg[1]:g}, "
+            f"j3={self.leg_zero_deg[2]:g}..{self.leg_max_deg[2]:g}; "
+            f"j{self.waist_yaw_index + 1} holds current angle"
+        )
+
     def get_tool(self):
         self._refresh_display()
         properties = {
@@ -151,10 +161,7 @@ class WaistCard:
                     "type": "number",
                     "minimum": 0,
                     "maximum": 100,
-                    "description": (
-                        "Leg lift height 0-100; 0 maps to j1=-70, j2=140, j3=-70; "
-                        "100 maps to j1=0, j2=0, j3=0; j4 holds current angle"
-                    ),
+                    "description": f"Leg lift height 0-100; {self._leg_note()}",
                 },
                 "confirm_move": {
                     "type": "boolean",
@@ -182,8 +189,7 @@ class WaistCard:
                 ),
                 "move_leg": (
                     ["height", "speed", "confirm_move"],
-                    "Three-motor leg lift: height 0-100 linearly maps to "
-                    "j1=-70..0, j2=140..0, j3=-70..0; j4 holds current angle",
+                    f"Three-motor leg lift: {self._leg_note()}",
                 ),
                 "set_zero_waist": (["confirm_move"], "Move the waist yaw axis to 0 degrees"),
                 "set_zero_leg": (["confirm_move"], "Move the leg lift to height 0"),
@@ -238,10 +244,11 @@ class WaistCard:
         return tool(
             self.PREFIX,
             "actuator",
-            "ROKAE Helios four-axis waist: absolute/relative joint motion, stop, "
-            "power control and read-only status; targets are constrained by iNex "
-            f"soft limits, at most {self.max_delta:.0f} deg per request, speed "
-            f"capped at {self.max_speed}%.",
+            "ROKAE Helios four-axis waist: absolute/relative joint motion, leg "
+            "lift presets, zeroing, stop, power control and read-only status; "
+            "targets are constrained by iNex soft limits, waist moves at most "
+            f"{self.max_delta:.0f} deg per request, leg/zero presets at most "
+            f"{self.preset_max_delta:.0f} deg, speed capped at {self.max_speed}%.",
             schema,
         )
 
@@ -271,7 +278,7 @@ class WaistCard:
         return {"state": "idle"}
 
     def dispatch(self, action, args):
-        if action in ("info", "waist"):
+        if action == "info":
             return self.get_tool()
         if action == "status":
             return self._status()
@@ -488,9 +495,10 @@ class WaistCard:
                         f"{field} target {goal:.3f} deg is outside soft limits "
                         f"[{low:.3f}, {high:.3f}]")
             delta = max(abs(goal - current) for goal, current in zip(target, sample.angles_deg))
-            if action in MOVES and delta > self.max_delta + 1e-6:
+            move_limit = self.max_delta if action in MOVES else self.preset_max_delta
+            if delta > move_limit + 1e-6:
                 raise ValueError(
-                    f"requested move {delta:.2f} deg exceeds the {self.max_delta:.0f} deg "
+                    f"requested move {delta:.2f} deg exceeds the {move_limit:.0f} deg "
                     "single-request limit")
             if delta <= float(self.config.get("target_tolerance_deg", 1.0)):
                 return {

@@ -666,3 +666,34 @@ def test_leg_schema_exposes_new_actions_and_height(waist):
     assert set(schema["x-completion"]["actions"]) >= {
         "move_leg", "set_zero_waist", "set_zero_leg",
     }
+
+
+def test_leg_preset_uses_explicit_larger_delta_cap(waist):
+    plugin, backend = waist
+    backend.feedback.return_value = SimpleNamespace(
+        powered=True, angles_deg=(-70.0, 140.0, -70.0, 0.0))
+    assert plugin.preset_max_delta == 180.0
+    result = plugin.dispatch("move_leg", {
+        "height": 100, "speed": 5, "confirm_move": True,
+    })
+    assert result["state"] == "completed"
+    target, _, _ = backend.move.call_args.args
+    assert target == pytest.approx([0.0, 0.0, 0.0, 0.0])
+
+
+def test_leg_preset_cap_can_be_configured(monkeypatch):
+    backend = MagicMock()
+    backend.feedback.return_value = SimpleNamespace(
+        powered=True, angles_deg=(100.0, 100.0, 100.0, 0.0))
+    backend.soft_limits.return_value = ((-180, 180), (-180, 180), (-180, 180), (-180, 180))
+    backend.move.return_value = {"state": "completed", "max_error_deg": 0.1}
+    monkeypatch.setattr(card, "InexWaistController", lambda config: backend)
+    plugin = card.WaistCard({
+        "state_url": "ws://localhost/ws", "async_actions": False,
+        "preset_max_delta_deg": 10,
+    })
+    with pytest.raises(ValueError, match="single-request limit"):
+        plugin.dispatch("move_leg", {
+            "height": 100, "speed": 5, "confirm_move": True,
+        })
+    backend.move.assert_not_called()

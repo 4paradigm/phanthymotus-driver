@@ -38,8 +38,8 @@ against `robot/get_soft_limits(part=BODY)` at call time. The leg-lift
 interpolation endpoints are configurable through `leg_height_zero_deg` and
 `leg_height_max_deg`; `waist_yaw_index` selects the axis zeroed by
 `set_zero_waist`. These preset leg/zero actions still validate soft limits and
-`confirm_move`, but do not apply the single-request `max_delta_deg` cap used by
-absolute/relative waist moves. The example robot
+`confirm_move`; they use `preset_max_delta_deg` (default 180) instead of the
+smaller `max_delta_deg` (default 20) used by absolute/relative waist moves. The example robot
 reported four axes around `J1 -70..5`, `J2 -90..140`, `J3 -90..90`,
 `J4 -180..90` degrees; those are observations, not constants. This build caps
 speed at `5..10` percent and each request at `20` degrees, and allows one waist

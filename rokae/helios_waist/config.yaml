@@ -7,6 +7,7 @@ target_tolerance_deg: 1.0
 max_speed_percent: 10
 default_speed_percent: 5
 max_delta_deg: 20
+preset_max_delta_deg: 180
 auto_power_on: false
 async_actions: true
 leg_height_zero_deg: [-70.0, 140.0, -70.0]
