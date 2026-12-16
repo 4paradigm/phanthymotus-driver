@@ -1,4 +1,5 @@
 """Safety and telemetry contract of the Bumi read-only action. No real DDS or robot."""
+from functools import lru_cache
 import importlib
 import json
 import math
@@ -9,6 +10,7 @@ import threading
 import time
 
 import pytest
+import yaml
 
 
 BUMI = Path(__file__).resolve().parents[1] / "noetix/bumi"
@@ -70,16 +72,49 @@ def await_check(card, args=None):
     return result
 
 
+@lru_cache(maxsize=1)
+def sdk_stance():
+    # Policy indices are interleaved. Construct motor-order samples from the
+    # shipped walk table independently of the preview filter's reference.
+    walk = yaml.safe_load((BUMI/"noetix_sdk_bumi/config/bumi_ac.yaml").read_text(encoding="utf-8"))["walk"]
+    names, angles = walk["joint_names"], walk["default_joint_pos"]
+    assert len(set(names)) == len(names) == len(angles) == 21
+    return dict(zip(names, angles))
+
+
 def standing_frames():
+    pose = sdk_stance()
     end = time.monotonic_ns()
     frames = [frame(i) for i in range(13)]
     for i, row in enumerate(frames):
         row["t_ns"] = end - (12-i)*50_000_000
-        for start in (4, 14):
-            for j, pos in enumerate((-.149, 0, 0, .322, -.172, 0)):
-                row["q"][row["ids"].index(start+j)] = pos + i*1e-5
+        for side, start in (("l", 0), ("r", 10)):
+            names = [f"arm_{side}{j}_joint" for j in range(1, 5)]
+            names += [f"leg_{side}{j}_joint" for j in range(1, 7)]
+            for motor, name in enumerate(names, start):
+                row["q"][row["ids"].index(motor)] = pose[name] + i*1e-5
         row["gyro"][0] = i*1e-5
     return frames
+
+
+def test_walk_policy_names_map_to_motor_ids(modules):
+    check, _ = modules
+    from leg_odometry import LEG_CHAINS, JOINT_INDEX
+    pose = sdk_stance()
+    expected = {}
+    for side, chain in LEG_CHAINS.items():
+        for j, (joint, _, _) in enumerate(chain, 1):
+            name = f"leg_{side[0]}{j}_joint"
+            expected[name] = (JOINT_INDEX[joint], pose[name])
+    assert len(expected) == 12 and check._LEG_REFERENCE == expected
+    rows = standing_frames()
+    assert check.summarize(encode(rows))["standing_screen"]["passed"]
+    # Feeding policy indices as if they were motor IDs must fail.
+    policy = list(pose.values())
+    for i, row in enumerate(rows):
+        row["q"] = [policy[motor] + i*1e-5 for motor in row["ids"]]
+    screen = check.summarize(encode(rows))["standing_screen"]
+    assert not screen["passed"] and "腿部" in screen["reason"]
 
 
 def preview(card, action="look_around", **kwargs):
@@ -279,8 +314,14 @@ def test_reader_killed_on_deadline(modules,monkeypatch):
 
 def test_build_and_no_link_to_command_api():
     docker=(BUMI/"Dockerfile").read_text()
-    assert "COPY waist_check.py waist_status.cpp waist_status_build.py /work/" in docker
-    assert "waist_status_build.py /work/noetix_sdk_bumi /work/waist_status" in docker
+    base, stages = docker.split("FROM bumi_sdk AS waist_reader_builder")
+    builder, runtime = stages.split("FROM bumi_sdk\n")
+    assert "COPY waist_status.cpp waist_status_build.py /work/" in builder
+    assert "waist_status_build.py /work/noetix_sdk_bumi /work/waist_status" in builder
+    assert "COPY waist_check.py /work/" in runtime
+    assert "COPY --from=waist_reader_builder /work/waist_status /work/waist_status" in runtime
+    for name in ("waist_status.cpp", "waist_status_build.py"):
+        assert name not in base and name not in runtime
     native=(BUMI/"waist_status.cpp").read_text()
     for token in ("dds_create_writer", "dds_write(", "LowController", "HighController", "publish_cmd"):
         assert token not in native

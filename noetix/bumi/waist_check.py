@@ -50,13 +50,22 @@ def _validate(frame):
     return waist
 
 
+# SDK walk.joint_names -> (DDS motor ID, walk.default_joint_pos in radians).
+# example_policy_walk.cpp::updateStateEstimation also translates by name,
+# since the policy interleaves left/right limbs. The bundled leg_odometry
+# chains and SDK YAML independently check this table in test_bumi_waist_check.
+_LEG_REFERENCE = {
+    "leg_l1_joint": (4, -.149),  "leg_r1_joint": (14, -.149),
+    "leg_l2_joint": (5, 0.),     "leg_r2_joint": (15, 0.),
+    "leg_l3_joint": (6, 0.),     "leg_r3_joint": (16, 0.),
+    "leg_l4_joint": (7, .322),   "leg_r4_joint": (17, .322),
+    "leg_l5_joint": (8, -.172),  "leg_r5_joint": (18, -.172),
+    "leg_l6_joint": (9, 0.),     "leg_r6_joint": (19, 0.),
+}
+
+
 class _StandingWindow:
     """Conservative preview filter, never an assertion of contact or balance."""
-
-    # walk.default_joint_pos, in motor ID order (see SDK config/bumi_ac.yaml).
-    # Both sides use the same hip, knee and ankle references. These are not
-    # commands. Reject a seated/crouched body even if its IMU is upright.
-    _LEG = (-.149, 0., 0., .322, -.172, 0.)
 
     def __init__(self):
         self.reason = None
@@ -81,8 +90,7 @@ class _StandingWindow:
             return "关节仍在运动"
         by_id = dict(zip(frame["ids"], frame["q"]))
         q = tuple(by_id[i] for i in range(21))
-        if any(abs(q[start + i] - ref) > .25 for start in (4, 14)
-               for i, ref in enumerate(self._LEG)):
+        if any(abs(by_id[motor] - ref) > .25 for motor, ref in _LEG_REFERENCE.values()):
             return "腿部姿态偏离站姿参考"
         from imu_distance_control import decode_imu
         try:

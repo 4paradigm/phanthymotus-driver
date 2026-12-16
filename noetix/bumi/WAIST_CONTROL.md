@@ -62,6 +62,7 @@ plugins:
 
 - `check` 的 `sampled` 只表示采集质量合格。另看 `standing_screen.passed` 及 `reason` 判断采样窗口是否符合站姿特征。模式 2 也可行走，单靠模式不能放行。模式 3 和其他未经本卡验证的模式暂不接受。
 - 窗口至少 0.5 秒，帧间本地接收间隔不超过 100 ms。要求电机时间戳非零且递增，关节与 IMU 数据不能整段冻结。任一帧关节速度达到 0.15 rad/s、角度相对首帧变化超过 0.04 rad，或任一腿部关节偏离 SDK `walk.default_joint_pos` 超过 0.25 rad，均拒绝。
+- 站姿参考按[厂商策略表](noetix_sdk_bumi/config/bumi_ac.yaml#L507-L573)的关节名称匹配电机编号。[厂商示例](noetix_sdk_bumi/examples_cpp/example_policy_walk.cpp#L144-L166)也需要按名称查硬件下标。例如策略第 0、1 项分别为左右腿第一个关节，对应驱动电机 4、14，策略第 2 项对应腰部电机 20。收到的 DDS 帧按 `motor_id` 取数，允许数组乱序。回归测试以随包配置和驱动腿部关节表核对 12 处映射。现场固件编号及站姿容差仍需真机验证。
 - 机身倾斜上限 12°，角速度上限 0.08 rad/s。IMU 加速度转到世界坐标后，竖直分量须在 8–11 m/s² 内，水平模长不超过 0.6 m/s²。以上为待实测的模拟筛选条件，无法证明脚底接触或动态平衡。
 - 采集前和整组目标计算前复查底盘占用和已连接的高层模式。活动的 `loco` 或未暂停的 `loco_servo` 会阻止模拟，本卡不抢占、不切换模式。计算前检查末帧本地接收时间，超过 500 ms 或时间异常则拒绝。环视在同一次采样后连续计算三个模拟目标，没有真实运动或停留。
 - `queued` 仅表示受理。约 4 秒后查看 ⓘ 或 `info.last_result`，按 `action_id` 对应请求。**预览只完成读数比较。** 受理时标记 `preview_only=true`，编号以 `waist_preview_only_no_motion_` 开头。站姿筛查通过时，回调为 `completed`，结果为 `state=previewed`、`reason=PREVIEW_ONLY`。用 `sequence_deg` 中的各个目标减去同一帧右正腰角 `sample_deg`，得到 `delta_from_sample_deg`。差值不是实际转动量。站姿不符合、数据不可用或底盘占用时返回其他错误原因，不提供目标序列。占用中返回 `busy`，不排队。采集中 `stop` 取消，原动作回调 `cancelled`。请保留动作名、检查提示和模拟结果或错误，便于核对误拒绝。
