@@ -13,7 +13,7 @@ read-only `rokae/helios` driver.
 | `status` | none | read-only angles, velocity, power, mode, e-stop and control owner |
 | `power_on` / `power_off` | `confirm_move=true` | body power group only |
 | `move_waist` | `j1..j4`, `speed`, `confirm_move=true` | absolute degrees; omitted axes hold |
-| `rel_waist` | `j1..j4`, `speed`, `confirm_move=true` | relative degrees; omitted axes are zero |
+| `rel_waist` | `j1..j4`, `speed`, `confirm_move=true` | relative degrees; omitted axes hold current angle |
 | `move_leg` | `height`, `speed`, `confirm_move=true` | three-motor lift: height 0-100 maps j1=-70..0, j2=140..0, j3=-70..0; j4 holds |
 | `set_zero_waist` | `confirm_move=true` | move the waist yaw axis to 0 degrees |
 | `set_zero_leg` | `confirm_move=true` | move the lift to height 0 |
@@ -41,9 +41,10 @@ interpolation endpoints are configurable through `leg_height_zero_deg` and
 `confirm_move`; they use `preset_max_delta_deg` (default 180) instead of the
 smaller `max_delta_deg` (default 20) used by absolute/relative waist moves. The example robot
 reported four axes around `J1 -70..5`, `J2 -90..140`, `J3 -90..90`,
-`J4 -180..90` degrees; those are observations, not constants. This build caps
-speed at `5..10` percent and each request at `20` degrees, and allows one waist
-action at a time.
+`J4 -180..90` degrees; those are observations, not constants. This build caps speed at `5..10` percent; `move_waist` / `rel_waist` are
+capped at `20` degrees per request, while `move_leg` / `set_zero_waist` /
+`set_zero_leg` use `preset_max_delta_deg` (default `180`). Only one waist action
+runs at a time.
 
 ## Deployment
 
@@ -53,8 +54,9 @@ The image installs `aiohttp` and `PyYAML` explicitly because the base runtime
 does not guarantee those Python packages for this standalone module.
 MCP listens on loopback port `15752`. The deployment includes the standard
 domain-42 loopback DDS profile wiring for the repository deployment contract.
-The driver uses `ws://192.168.0.161:8888/ws` by default and can be overridden with
-`HELIOS_STATE_URL`.
+The driver uses the `state_url` in `config.yaml` as its fallback and can be
+overridden with the `HELIOS_STATE_URL` environment variable. The deployment
+fragment no longer hardcodes the robot IP.
 
 The card acquires the iNex HMI control lease for each motion and releases it
 afterwards. It refuses to move while another HMI client owns control. Long

@@ -270,4 +270,31 @@ def test_deployment_guards_ca_and_power_cleanup_deadline():
     assert ca["source"] == (
         "${HELIOS_CORE_CA_HOST_PATH:-/opt/phanthy-motus/data/certs/cert.pem}"
     )
+    machine_mounts = [
+        volume for volume in volumes
+        if isinstance(volume, dict)
+        and volume.get("target") == "/opt/helios-machine-id"
+    ]
+    assert len(machine_mounts) == 1
+    machine = machine_mounts[0]
+    assert machine["type"] == "bind"
+    assert machine["read_only"] is True
+    assert machine["bind"]["create_host_path"] is False
     assert service["stop_grace_period"] == "60s"
+
+
+def test_power_wait_renews_lease():
+    async def run():
+        session = controller.InexWaistSession()
+        sample = SimpleNamespace(
+            estop=0, system_state=1, robot_mode=3, planner_state=0,
+            global_active=0, speeds_deg_s=(0, 0, 0, 0), powered=False,
+        )
+        session.sample = AsyncMock(return_value=sample)
+        session._native_command = AsyncMock(return_value={})
+        session.renew_lease = AsyncMock()
+        with pytest.raises(TimeoutError):
+            await session.power(True, timeout=0.05)
+        session.renew_lease.assert_awaited()
+
+    asyncio.run(run())

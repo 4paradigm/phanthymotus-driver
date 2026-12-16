@@ -594,6 +594,7 @@ def test_absolute_motion_shows_current_angles(waist):
         "angles_deg": [11.0, -22.0, 33.0, -44.0],
         "limits_deg": [(-80, 10), (-95, 145), (-95, 95), (-185, 95)],
     }
+    plugin.dispatch("status", {})
     tool = plugin.get_tool()
     schema = tool["inputSchema"]
     move_desc = schema["x-action-params"]["move_waist"]["description"]
@@ -697,3 +698,10 @@ def test_leg_preset_cap_can_be_configured(monkeypatch):
             "height": 100, "speed": 5, "confirm_move": True,
         })
     backend.move.assert_not_called()
+
+
+def test_get_tool_does_not_probe_robot(waist):
+    plugin, backend = waist
+    backend.status.reset_mock()
+    plugin.get_tool()
+    backend.status.assert_not_called()

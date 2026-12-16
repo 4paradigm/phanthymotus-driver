@@ -433,6 +433,7 @@ class InexWaistSession:
         await self._native_command("power", (1 if on else 0, POWER_GROUP))
         deadline = time.monotonic() + timeout
         while True:
+            await self.renew_lease()
             sample = await self.sample()
             if sample.powered is bool(on):
                 return sample

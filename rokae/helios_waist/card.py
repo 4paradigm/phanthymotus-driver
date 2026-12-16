@@ -133,7 +133,6 @@ class WaistCard:
         )
 
     def get_tool(self):
-        self._refresh_display()
         properties = {
             field: {
                 "type": "number",
@@ -258,6 +257,10 @@ class WaistCard:
             if self.async_actions and self._pool is None:
                 self._pool = concurrent.futures.ThreadPoolExecutor(
                     max_workers=1, thread_name_prefix="helios-waist")
+        if not self._display_tried:
+            threading.Thread(
+                target=self._refresh_display, name="helios-waist-display", daemon=True
+            ).start()
         return {"state": "ready"}
 
     def stop(self):
