@@ -1,4 +1,7 @@
 """Deployment fragments must satisfy the ROS 2/model runtime contract."""
+import subprocess
+import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -6,6 +9,23 @@ HERE = Path(__file__).resolve().parent.parent
 
 
 class DeployContract(unittest.TestCase):
+    def test_recording_interfaces_check_sdk_before_copy(self):
+        dockerfile = (HERE / "Dockerfile").read_text(encoding="utf-8")
+        check = dockerfile.index("python3 -B /tmp/q1-recording/check_sdk.py src/aimdk_msgs")
+        self.assertLess(check, dockerfile.index("COPY recording_interfaces/"))
+        with tempfile.TemporaryDirectory() as directory:
+            sdk = Path(directory)
+            command = [sys.executable, "-B", str(HERE / "recording_interfaces/check_sdk.py"), directory]
+            (sdk / "Other.msg").touch()
+            subprocess.run(command, check=True)
+            for path in (sdk / "msg/TaskState.msg", sdk / "nested/srv/GetTaskInfo.srv"):
+                path.parent.mkdir(parents=True)
+                path.write_text("original", encoding="utf-8")
+            result = subprocess.run(command, capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("TaskState.msg", result.stderr)
+            self.assertIn("GetTaskInfo.srv", result.stderr)
+
     def check(self, text):
         for needle in ('network_mode: host', 'Q1_ROBOT_IP:',
                        'HOME: /tmp', 'ROS_LOG_DIR: /tmp/q1-ros-log',

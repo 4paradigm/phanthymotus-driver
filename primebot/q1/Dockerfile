@@ -11,6 +11,8 @@ RUN curl -fsSL --retry 2 --connect-timeout 10 --max-time 300 "$Q1_SDK_URL" -o /t
     python3 -m zipfile -e /tmp/q1-sdk.zip /tmp/q1-sdk && mkdir -p src && \
     mv /tmp/q1-sdk/q1-sdk-v1.1.8.0/aimdk_msgs src/ && rm -rf /tmp/q1-sdk /tmp/q1-sdk.zip
 COPY motion_msgs/*.msg src/aimdk_msgs/msg/
+RUN --mount=type=bind,source=recording_interfaces,target=/tmp/q1-recording \
+    python3 -B /tmp/q1-recording/check_sdk.py src/aimdk_msgs
 COPY recording_interfaces/msg/*.msg src/aimdk_msgs/msg/
 COPY recording_interfaces/srv/*.srv src/aimdk_msgs/srv/
 COPY tts_interfaces/msg/*.msg src/aimdk_msgs/msg/

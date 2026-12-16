@@ -59,6 +59,10 @@ class Session:
     after_ms: int = 0
     stop_requested: bool = False
 
+    def stop_pending(self, watching):
+        # A lost stop reply is pending only while this exact playback is tracked.
+        return self.stop_requested and (not self.uncertain or watching == self.action_id)
+
 
 class ActionRecordingCard:
     PREFIX = "action_recording"
@@ -297,7 +301,7 @@ class ActionRecordingCard:
                 if reason == FAILED_END:
                     status = "error"
                     result.update(state="failed", message="The Q1 reported a playback failure.")
-                elif reason == STOPPED_END or current.stop_requested:
+                elif reason == STOPPED_END or (current.stop_requested and not current.uncertain):
                     # GetTaskInfo also reports stops initiated outside this driver.
                     status = "cancelled"
                     result.update(state="stopped")
@@ -331,11 +335,14 @@ class ActionRecordingCard:
             with self._lock:
                 if not self._session or self._session.action_id != session.action_id:
                     return self._reject("The original playback session has ended.")
-                if action == "stop" and self._session.stop_requested and not self._session.uncertain:
-                    return {"state": "stopping", "accepted": True, "execution_confirmed": False}
+                if action == "stop" and self._session.stop_pending(self._watching):
+                    return {"state": "stopping", "accepted": None if self._session.uncertain else True,
+                            "execution_confirmed": False}
             result = self._command("stop_playback", session.owner, "", "")
-            if action == "stop" and result.get("accepted") is True:
-                result["state"] = "stopping"
+            if action == "stop":
+                with self._lock:
+                    if self._session.stop_pending(self._watching):
+                        result["state"] = "stopping"
             return result
 
     def _command(self, action, owner, key, name):
@@ -391,7 +398,7 @@ class ActionRecordingCard:
                 self._session = session
         try:
             if action == "start_recording":
-                result = self.robot.start_recording(name) if name else self.robot.start_recording()
+                result = self.robot.start_recording(name)
                 session = replace(session, baseline=result.pop("_baseline", None))
             elif action == "finish_and_save_recording":
                 result = self.robot.finish_recording(session.baseline)
@@ -418,7 +425,7 @@ class ActionRecordingCard:
                     after_ms = max(after_ms, self._last_playback.get("finish_time_ms", 0))
                 session = replace(session, after_ms=after_ms)
                 result["action_id"] = PlaybackAction(session.action_id)
-        if action == "stop_playback" and accepted is True:
+        if action == "stop_playback" and accepted is not False:
             session = replace(session, stop_requested=True)
         if action == "finish_and_save_recording" and accepted is None:
             self._update_catalog(None, forget=DEFAULT_KEY)
@@ -497,9 +504,9 @@ class ActionRecordingCard:
                 running = self._watching
                 if session and session.kind == "recording" and not session.action_id.finished.is_set():
                     running = str(session.action_id)
-                state = "stopping" if session and session.stop_requested else "ready"
-                if session and session.uncertain:
-                    state = "unknown"
+                state = "unknown" if session and session.uncertain else "ready"
+                if session and session.stop_pending(self._watching):
+                    state = "stopping"
                 return {"state": state, "selected_resource_key": self._selected.get(owner, self._selected.get("")),
                         "session": session.kind if session else None,
                         "recording_name": session.recording_name if session else None,

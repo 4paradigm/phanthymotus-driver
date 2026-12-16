@@ -233,11 +233,22 @@ On the original card, **stop_playback** and **stop** both request a playback
 stop. Core also routes `on_interrupt_motion` and `on_interrupt_all` to
 **stop_playback**. An interrupt without an instance ID targets only this
 driver's current playback. It cannot select another recording or clear the
-reservation. During recording, **stop** and interrupts leave the recording
-open for **finish_and_save_recording**.
+reservation.
 
-When the Q1 accepts a project **stop**, the card reports `stopping` while Core
-polls **info**. [Agent Core #334](https://github.com/4paradigm/phanthymotus/pull/334)
+**During recording**, project **stop** returns `rejected` and Core reports a
+failed stop for this card. This is intentional. Neither project stop nor either
+interrupt automatically saves or discards a recording. Use
+**finish_and_save_recording** on the card that started recording, then stop
+the project.
+
+**During playback**, project **stop** and **info** report `stopping` after a
+stop acknowledgement. If the reply is lost while the driver is still polling
+the same playback, both continue to report `stopping`. The acknowledgement
+remains unknown (`accepted=null`) and another project stop sends no new command.
+If tracking ends without a confirmed result, **info** returns `unknown` and
+body control stays reserved.
+
+[Agent Core #334](https://github.com/4paradigm/phanthymotus/pull/334)
 added this stop protocol. In `agent-core/src/api/config.py`,
 [`stop_rules`](https://github.com/4paradigm/phanthymotus/blob/70933d54668e137e361e3b91f8d2b348ef11db45/agent-core/src/api/config.py#L318-L352)
 reads `x-stop.failed_states` and `pending_flags`.
@@ -359,7 +370,10 @@ These definitions ship in the repository and require no host directory mount.
 
 The pinned v1.1.8.0 ZIP has 36 messages and 20 services under `aimdk_msgs`.
 None shares a filename with the two messages and six services in
-`recording_interfaces/`. Check for name collisions again when changing the SDK.
+`recording_interfaces/`. Before copying these definitions, the image build
+checks the entire SDK package for matching filenames, including nested
+directories. A conflict stops the build and lists the affected paths.
+The check uses the build context only and requires no runtime mount.
 
 To check the raw BMS message on a host connected to the Q1 with the vendor workspace sourced:
 

@@ -607,6 +607,41 @@ class RecordingCardTests(unittest.TestCase):
         self.link.release_teaching.assert_not_called()
         self.assertTrue(self.call("finish_and_save_recording")["save_confirmed"])
 
+    def test_project_stop_and_info_stay_pending_while_tracking_a_lost_stop_reply(self):
+        polling, finish = Event(), Event()
+
+        def playback_info():
+            polling.set()
+            finish.wait(3)
+            return dict(END, finish_reason=2)
+
+        self.vendor.playback_info = playback_info
+        self.vendor.stop_playback = Mock(side_effect=TimeoutError("lost stop reply"))
+        receipt = self.call("play_recording", confirm=True, resource_key="demo-1")
+        self.bundle.action_response_sent(receipt["action_id"])
+        try:
+            self.assertTrue(polling.wait(1))
+            for _ in range(2):
+                response = self.call("stop")
+                self.assertEqual(response["state"], "stopping")
+                self.assertIsNone(response["accepted"])
+                self.assertFalse(response["execution_confirmed"])
+                info = self.call("info")
+                self.assertEqual(info["state"], "stopping")
+                self.assertTrue(info["stop_requested"])
+                self.assertTrue(info["result_unknown"])
+                self.assertTrue(info["body_control_reserved"])
+            self.assertFalse(self.call("stop", instance="other")["accepted"])
+            self.assertFalse(self.call("confirm_session_ended")["accepted"])
+            self.vendor.stop_playback.assert_called_once_with("demo-1")
+            self.link.release_teaching.assert_not_called()
+        finally:
+            finish.set()
+        self.assertTrue(self.notified.wait(1))
+        self.assertEqual(self.card._notify.call_args.args[:2], (receipt["action_id"], "cancelled"))
+        self.link.release_teaching.assert_called_once_with(receipt["action_id"])
+        self.assertEqual(self.call("stop")["state"], "idle")
+
     def test_lost_interrupt_reply_does_not_repeat_or_unlock(self):
         receipt = self.call("play_recording", confirm=True, resource_key="demo-1")
         self.vendor.stop_playback = Mock(side_effect=TimeoutError("lost stop reply"))
@@ -618,6 +653,9 @@ class RecordingCardTests(unittest.TestCase):
         self.link.release_teaching.assert_not_called()
         status, _ = self._observe(receipt, timeout=0)
         self.assertEqual(status, "error")
+        self.assertEqual(self.call("info")["state"], "unknown")
+        self.assertEqual(self.call("stop")["state"], "rejected")
+        self.vendor.stop_playback.assert_called_once_with("demo-1")
         self.assertFalse(self.bundle.dispatch("action_recording", {"action": "confirm_session_ended"})["accepted"])
         self.link.release_teaching.assert_not_called()
         self.assertEqual(self.call("confirm_session_ended")["state"], "idle")
@@ -652,7 +690,7 @@ class RecordingCardTests(unittest.TestCase):
         self.assertEqual(self.vendor.writes, ["record", "save"])
 
     def test_lost_reply_does_not_retry_or_stop_someone_elses_recording(self):
-        def lost_reply():
+        def lost_reply(name):
             self.vendor.writes.append("record")
             raise TimeoutError("lost response")
 
@@ -674,7 +712,7 @@ class RecordingCardTests(unittest.TestCase):
 
     def test_concurrent_writes_are_rejected_instead_of_queued(self):
         entered, release = Event(), Event()
-        def start():
+        def start(name):
             self.vendor.writes.append("record")
             entered.set()
             release.wait(2)
