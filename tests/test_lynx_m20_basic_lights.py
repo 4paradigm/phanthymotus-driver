@@ -21,35 +21,36 @@ class LightCardTests(unittest.TestCase):
         nodes = SimpleNamespace(native=self.native)
         self.bundle = DriverBundle([device.M20LightsPlugin(nodes), device.M20DevicePlugin(nodes)])
 
-    def call(self, action, **arguments):
-        return self.bundle.dispatch("lights", {"action": action, **arguments})
+    def call(self, **arguments):
+        return self.bundle.dispatch("lights", arguments)
 
-    def test_explicit_set_and_all_shortcuts_send_both_vendor_fields(self):
+    def test_explicit_front_and_rear_switches_send_both_vendor_fields(self):
         self.native.request.return_value = _ack(0)
-        front_only = self.call("set", front="on", rear="off")
-        self.native.request.assert_called_with(1101, 2, {"Front": 1, "Back": 0})
-        self.assertEqual(("acknowledged", True, False), (front_only["state"], front_only["requested_front"], front_only["requested_rear"]))
-        self.assertFalse(front_only["physical_state_confirmed"])
-
-        rear_only = self.call("set", front="off", rear="on")
-        self.native.request.assert_called_with(1101, 2, {"Front": 0, "Back": 1})
-        self.assertEqual((False, True), (rear_only["requested_front"], rear_only["requested_rear"]))
-
-        all_on = self.call("all_on")
-        self.native.request.assert_called_with(1101, 2, {"Front": 1, "Back": 1})
-        self.assertEqual(("acknowledged", True, True), (all_on["state"], all_on["requested_front"], all_on["requested_rear"]))
-
-        all_off = self.call("all_off")
-        self.native.request.assert_called_with(1101, 2, {"Front": 0, "Back": 0})
-        self.assertEqual(("acknowledged", False, False), (all_off["state"], all_off["requested_front"], all_off["requested_rear"]))
+        for front, rear, expected in (
+            ("on", "off", (1, 0, True, False)),
+            ("off", "on", (0, 1, False, True)),
+            ("on", "on", (1, 1, True, True)),
+            ("off", "off", (0, 0, False, False)),
+        ):
+            with self.subTest(front=front, rear=rear):
+                result = self.call(front=front, rear=rear, instance_id="card-1")
+                self.native.request.assert_called_with(1101, 2, {"Front": expected[0], "Back": expected[1]})
+                self.assertEqual(
+                    ("acknowledged", expected[2], expected[3]),
+                    (result["state"], result["requested_front"], result["requested_rear"]),
+                )
+                self.assertFalse(result["physical_state_confirmed"])
 
     def test_invalid_action_or_switch_value_sends_no_command(self):
         for args in (
-            {"action": "set", "front": "on"},
-            {"action": "set", "front": "true", "rear": "off"},
-            {"action": "set", "front": True, "rear": False},
-            {"action": "set", "front": "off", "rear": 1},
-            {"action": "set", "front": None, "rear": "off"},
+            {},
+            {"front": "on"},
+            {"front": "true", "rear": "off"},
+            {"front": True, "rear": False},
+            {"front": "off", "rear": 1},
+            {"front": None, "rear": "off"},
+            {"action": "set", "front": "on", "rear": "off"},
+            {"action": "all_on"},
             {"action": "on", "target": "front"},
             {"action": "lights_status"},
         ):
@@ -67,7 +68,7 @@ class LightCardTests(unittest.TestCase):
         ):
             with self.subTest(items=items):
                 self.native.request.return_value = {"PatrolDevice": {"Type": 1101, "Command": 2, "Items": items}}
-                result = self.call("set", front="on", rear="off")
+                result = self.call(front="on", rear="off")
                 self.assertEqual(expected, result["state"])
                 self.assertFalse(result["physical_state_confirmed"])
 
@@ -75,15 +76,15 @@ class LightCardTests(unittest.TestCase):
             "PatrolDevice": {"Type": 1101, "Command": 2, "Items": {"ErrorCode": 0}},
             "ErrorCode": 9,
         }
-        outer = self.call("all_on")
+        outer = self.call(front="on", rear="on")
         self.assertEqual(("rejected", 9), (outer["state"], outer["vendor_error_code"]))
 
         self.native.request.side_effect = TimeoutError
-        timeout = self.call("set", front="on", rear="off")
+        timeout = self.call(front="on", rear="off")
         self.assertEqual(("unconfirmed", "reply_timeout"), (timeout["state"], timeout["reason"]))
 
         self.native.request.side_effect = OSError("link down")
-        transport = self.call("all_off")
+        transport = self.call(front="off", rear="off")
         self.assertEqual(("unconfirmed", "transport_error"), (transport["state"], transport["reason"]))
 
     def test_schema_and_lifecycle_never_write_lights(self):
@@ -91,19 +92,19 @@ class LightCardTests(unittest.TestCase):
         lights = tools["lights"]
         self.assertEqual("actuator", lights["type"])
         schema = lights["inputSchema"]
-        self.assertEqual(["set", "all_on", "all_off"], list(schema["x-action-params"]))
-        self.assertEqual(["front", "rear"], schema["x-action-params"]["set"]["params"])
-        self.assertEqual([], schema["x-action-params"]["all_on"]["params"])
-        self.assertEqual([], schema["x-action-params"]["all_off"]["params"])
+        self.assertNotIn("action", schema["properties"])
+        self.assertNotIn("x-action-params", schema)
+        self.assertEqual(["front", "rear"], list(schema["properties"]))
+        self.assertEqual(["front", "rear"], schema["required"])
         for prop_name in ("front", "rear"):
             prop = schema["properties"][prop_name]
             self.assertEqual("string", prop["type"])
             self.assertEqual(["off", "on"], prop["enum"])
             self.assertEqual("off", prop["default"])
 
-        self.assertEqual("ready", self.call("start")["state"])
-        self.assertEqual("ready", self.call("info")["state"])
-        self.assertEqual("idle", self.call("stop")["state"])
+        self.assertEqual("ready", self.call(action="start")["state"])
+        self.assertEqual("ready", self.call(action="info")["state"])
+        self.assertEqual("idle", self.call(action="stop")["state"])
         self.native.request.assert_not_called()
 
     def test_device_hides_lights_in_schema_but_keeps_legacy_dispatch_compat(self):

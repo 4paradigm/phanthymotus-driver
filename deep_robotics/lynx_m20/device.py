@@ -732,17 +732,14 @@ class M20LightsPlugin:
     def __init__(self, nodes): self.nodes = nodes
 
     def get_tool(self):
-        return tool("lights", "actuator", "Lynx M20 front and rear lights control", action_schema(
-            {
-                "set": (["front", "rear"], "Set front and rear lamps explicitly"),
-                "all_on": ([], "Turn on both front and rear lamps"),
-                "all_off": ([], "Turn off both front and rear lamps"),
-            },
-            {
+        return tool("lights", "actuator", "Lynx M20 front and rear lights control", {
+            "type": "object",
+            "properties": {
                 "front": _light_switch_prop("Front lamp: on or off"),
                 "rear": _light_switch_prop("Rear lamp: on or off"),
             },
-        ))
+            "required": ["front", "rear"],
+        })
 
     def start(self): pass
     def stop(self): pass
@@ -750,11 +747,7 @@ class M20LightsPlugin:
     def dispatch(self, action, args):
         if action in ("start", "info"): return {"state": "ready"}
         if action == "stop": return {"state": "idle"}
-        if action == "all_on":
-            return _send_lights(self.nodes.native, True, True)
-        if action == "all_off":
-            return _send_lights(self.nodes.native, False, False)
-        if action != "set":
+        if action != "lights":
             raise ValueError(f"Unsupported lights action: {action}")
         front, rear = args.get("front"), args.get("rear")
         if (
