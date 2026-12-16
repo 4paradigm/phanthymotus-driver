@@ -84,6 +84,8 @@ class AcceptedTeachAction(str):
 class TeachingCard:
     """Own one motion session and share the robot lease with the other teaching card."""
 
+    ASYNC_ACTIONS = ("play", "resume")
+
     def __init__(self, config, *, connect=connection, store_path=None, completion=None, motion_gate=None):
         self.url = validate_url(os.getenv("HELIOS_STATE_URL", config["state_url"]))
         self.connect = connect
@@ -139,8 +141,9 @@ class TeachingCard:
                 action_id.written.set_result(None)
 
     def launch(self, operation, side, perform, *, resume_id=None):
+        asynchronous = operation in self.ASYNC_ACTIONS
         callback = self.completion
-        if operation in ("play", "resume") and callback is None:
+        if asynchronous and callback is None:
             endpoint = os.environ.get("AGENT_CORE_URL", "https://127.0.0.1:15678").rstrip("/")
             context = core_tls_context(endpoint)
             async def callback(result):
@@ -151,14 +154,14 @@ class TeachingCard:
                 if self.thread is not None or self.result["state"] != "paused" or self.result["action_id"] != resume_id:
                     raise RuntimeError("当前没有可继续的暂停回放")
             elif self.thread is not None or not self.motion_gate.acquire(blocking=False):
-                raise RuntimeError("已有示教会话，请先结束录制、拖动或回放")
+                raise RuntimeError("已有手臂动作或示教会话，请先结束当前操作")
             self.save_recording = False
             self.cancelled = threading.Event()
             self.result = {"side": side, "state": "starting", "operation": operation}
             operation_result = self.result
             accepted = dict(operation_result)
             admission = None
-            if operation in ("play", "resume"):
+            if asynchronous:
                 admission = AcceptedTeachAction(self.PREFIX)
                 operation_result["action_id"] = str(admission)
                 accepted["action_id"] = admission
@@ -171,7 +174,7 @@ class TeachingCard:
                 self.result["state"] = "error"
                 self.motion_gate.release()
                 raise
-        if operation in ("play", "resume"):
+        if asynchronous:
             return accepted
         if not ready.wait(12):
             self.end(expected=operation)

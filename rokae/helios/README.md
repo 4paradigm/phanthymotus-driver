@@ -15,6 +15,7 @@
 | `mic` | sensor | AIUI 麦克风阵列选定声道，`audio/pcm-16k`，接 Perception ASR |
 | `speaker` | actuator | 播放 `audio/pcm-16k`（如 Perception TTS），见 [AUDIO_INTERFACE.md](AUDIO_INTERFACE.md) |
 | `arm_control` | actuator | 单臂七轴关节运动与双臂复位，默认启用 iNex 后端 |
+| `arm_gesture` | actuator | 回放已示教的单臂挥手、举手和回正动作 |
 | `point2point_teach` | actuator | 单臂拖动示教、点位管理和有序回放 |
 | `trajectory_teach` | actuator | 手把手录制单臂连续轨迹，自动回起点并回放 |
 
@@ -212,6 +213,20 @@ python scripts/check_service_yml.py rokae/helios
 正式流程为个人 Fork 功能分支 → PR → `/request_bot_review` → bot 镜像和部署指令 → 真机画布验证 → Master / 老师验收 → 合并。已有手工调试部署不能替代 bot 镜像验证。各阶段的检查范围见 [VALIDATION.md](VALIDATION.md)。
 
 模型来源见 [resource/SOURCE.md](resource/SOURCE.md)。本次不包含 STL、机器人访问令牌或机器专用的开机服务。
+
+## 单臂语义动作 `arm_gesture`
+
+使用 `point2point_teach` 为实际安装的手臂记录点位，并按下表在同一侧保存点位或序列。左臂和右臂分别示教。每段路径都应按真机布局检查，包括从当前姿态到首点的过渡。可以先用示教卡的 `preview` 查看目标和软限位余量。
+
+| 动作 | 示教名称 | 点位顺序 |
+|---|---|---|
+| `welcome` 挥手 | 序列 `arm_gesture_welcome` | 准备点、两个或更多摆动点、退回点、回正点。只重复中间的摆动点。 |
+| `raise` 举手 | 序列 `arm_gesture_raise` | 准备点、举手点、回正点。可在回正前加入退回点。 |
+| `reset` 回正 | 点位 `arm_gesture_reset` | 单独记录该臂的中性姿态。 |
+
+调用示例 `{"action":"welcome","side":"right","cycles":2,"speed_pct":5,"confirm":true}`。默认右臂、两次摆动、5% 速度，三种动作都需要 `confirm=true`。开始后返回 `action_id`，ACP 回传完成、取消或错误。可用 `status` 查询进度。点 `cancel` 或中断项目时，驱动请求 iNex 停止本卡动作并检查规划器状态。要回正，可在取消完成后单独调用 `reset`。
+
+卡片使用现有示教数据库、iNex 路点通道和 ACP 证书。缺少对应点位、序列或关节角无效时，调用返回错误。示教与动作卡共享会话锁，并由 iNex 非抢占控制权保护手臂。
 
 ## 单臂点位示教 `point2point_teach`
 
