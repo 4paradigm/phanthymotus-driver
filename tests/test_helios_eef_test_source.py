@@ -97,7 +97,8 @@ def test_hold_reports_why_receiver_is_unavailable(pair, blocker, expected):
     source.completion.assert_not_awaited()
 
 
-def test_canvas_stop_sending_cancels_preview_and_active_stream(pair):
+@pytest.mark.parametrize("terminal_state", ["paused", "idle"])
+def test_canvas_stop_sending_cancels_preview_and_active_stream(pair, terminal_state):
     source, servo = pair
     assert "stop_sending" in source.get_tool()["inputSchema"]["x-action-params"]
     source.dispatch("start", {"mode": "micro_z"})
@@ -109,7 +110,7 @@ def test_canvas_stop_sending_cancels_preview_and_active_stream(pair):
     execute(source, "execute_hold")
     source._tick()
     assert servo._take() is not None
-    servo._report(state="paused", stop_confirmed=True)
+    servo._report(state=terminal_state, stop_confirmed=True)
     assert source.dispatch("stop_sending", {})["sent"] == 1
     source._tick()
     assert servo._take() is None

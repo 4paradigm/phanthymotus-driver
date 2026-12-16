@@ -12,6 +12,7 @@ from functools import partial
 from common.control import rotation
 from common.vendor_runtime import action_schema, tool
 from .arm_teach import AcceptedTeachAction, core_tls_context, notify_core
+from .servo_eef import DRIVER_STOP_TIMEOUT_S
 
 
 class EefTestSource:
@@ -56,7 +57,7 @@ class EefTestSource:
         for action in self.MOTION:
             schema["x-action-params"][action]["required"] = ["confirm"]
         # Include setup, the full round trip, and stop confirmation.
-        schema["x-completion"] = {"actions": list(self.MOTION), "timeout": 80}
+        schema["x-completion"] = {"actions": list(self.MOTION), "timeout": 130}
         for action in ("start", "stop", "info"):
             schema["x-action-params"].pop(action)
         schema.update({"x-is-dangerous": True,
@@ -113,14 +114,15 @@ class EefTestSource:
     def _complete(self, admission, session, outcome, result, callback):
         # End of publication is not proof of a halt. Wait off the ROS executor.
         try:
-            session.join(timeout=12)
+            session.join(timeout=DRIVER_STOP_TIMEOUT_S)
             with self.servo.lifecycle:
                 status = self.servo.info()
                 same_session = self.servo.thread is session
             if session.is_alive() or not same_session:
                 raise RuntimeError("Servo session changed or stop timed out")
             result["stop_confirmed"] = status.get("stop_confirmed")
-            if result["stop_confirmed"] is not True or status["state"] != "paused":
+            terminal_states = ("paused", "idle") if outcome == "idle" else ("paused",)
+            if result["stop_confirmed"] is not True or status["state"] not in terminal_states:
                 raise RuntimeError(status.get("reason") or "ServoL stop unconfirmed")
             if outcome == "completed" and status.get("reason") != "TCP command stream expired":
                 raise RuntimeError("Servo stopped before expected stream expiry")

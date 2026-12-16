@@ -27,14 +27,16 @@ CARTESIAN_POSITION = 3
 FEEDBACK_TIMEOUT_S = 0.25
 MODE_CONFIRM_TIMEOUT_S = 1.5
 COMMAND_TIMEOUT_MS = 250
+MAX_OBS_AGE_MS = 500
 STANDSTILL_TIMEOUT_S = 4.0
 STOP_CLEANUP_TIMEOUT_S = 40.0
-CARD_STOP_TIMEOUT_S = 12.0
 DRIVER_STOP_TIMEOUT_S = 55.0
 POSE_NAMES = ("x", "y", "z", "qx", "qy", "qz", "qw")
 # Bound the first deployment to a small neighbourhood of its measured start.
 MAX_TRAVEL_M = 0.05
 MAX_ROTATION_RAD = math.radians(15)
+MAX_TRACKING_ERROR_M = 0.02
+MAX_TRACKING_ERROR_RAD = math.radians(10)
 MAX_TIP_SPEED_M_S = 0.02
 MAX_TIP_SPEED_RAD_S = 0.15
 
@@ -56,7 +58,7 @@ def descriptor(side):
         "groups": [{"name": f"arm_{side}", "offset": 0, "count": 7,
                     "resource": "arm", "mode": "eef_pose", "unit": "m+quat"}],
         "rate": {"max_hz": hz, "expected_hz": hz, "watchdog_ms": COMMAND_TIMEOUT_MS,
-                 "max_obs_age_ms": 500, "max_command_ttl_ms": COMMAND_TIMEOUT_MS},
+                 "max_obs_age_ms": MAX_OBS_AGE_MS, "max_command_ttl_ms": COMMAND_TIMEOUT_MS},
         "force_torque": None,
     }
 
@@ -66,7 +68,7 @@ def state_interface(control, side, topic):
     joints = [f"{side}_joint_{i}" for i in range(1, 8)]
     return {
         "topic": topic, "format": "state/joint", "schema": control["control_interface"],
-        "kind": "joint_state", "stamp_ms": "unix_ms",
+        "kind": "joint_state", "stamp_ms": "unix_ms", "stamp_source": "driver_receive",
         "fields": {
             "values": {"mode": "joint_position", "dof": len(joints), "joint_names": joints,
                        "units": {"angle": "rad"}},
@@ -82,6 +84,7 @@ def read_pose(data, group):
     pose = tuple(arm.get(axis) for axis in POSE_NAMES)
     if not all(map(finite, pose)) or not rotation.is_unit(pose[3:]):
         raise RuntimeError("invalid iNex TCP feedback")
+    # The HMI WebSocket sends TCP translation in millimetres.
     return tuple(v / 1000 for v in pose[:3]) + rotation.normalize(pose[3:])
 
 
@@ -187,6 +190,7 @@ class ServoSession(InexSession):
         self.side = side
         self.restore_profile = None
         self.native_transport_lost = False
+        self.head_feedback = HeadFeedback()
 
     async def exchange_native(self, action, args):
         try:
@@ -209,8 +213,6 @@ class ServoSession(InexSession):
             return None
         if any(time.monotonic() - self.messages[topic][0] > FEEDBACK_TIMEOUT_S for topic in self.topics):
             raise RuntimeError("iNex ServoL feedback is stale")
-        if not hasattr(self, "head_feedback"):
-            self.head_feedback = HeadFeedback()
         self.head_feedback.observe(self.messages)
         system = self.messages[SYSTEM][1]
         if system.get(f"cart_ref_frame_{self.side}") != 0:
@@ -407,6 +409,7 @@ class HeliosServoEef:
         self.lock = threading.Lock()
         self.cancelled = threading.Event()
         self.shutting_down = False
+        self.disconnect_requested = False
         self.pending = None
         self.result = {"state": "idle"}
 
@@ -417,9 +420,8 @@ class HeliosServoEef:
         schema = action_schema({
             "start": ([], "Connect to the upstream TCP stream"),
             "stop": ([], "Stop following and disconnect the input"),
-            "stop_and_disconnect": ([], "停止并断开：停止末端跟随并断开输入订阅"),
             "info": ([], "Read selected arm, actual TCP and stream status"),
-            "pause": ([], "Stop following and confirm the arm has stopped"),
+            "pause": ([], "Request a stop while keeping the input connected. Read info to confirm standstill."),
             "resume": ([], "Accept new TCP commands after a pause"),
         }, {"side": {"type": "string", "enum": list(PARTS)},
             "input_topic": {"type": "string"}})
@@ -442,10 +444,21 @@ class HeliosServoEef:
             control, state = self._interfaces[self.side]
             return {**self.result, "enabled": self.enabled, "side": self.side,
                     "input_topic": self.input_topic, "topic_out": deepcopy(self.outputs),
-                    "control_interface": deepcopy(control), "state_interface": deepcopy(state)}
+                    "control_interface": deepcopy(control), "state_interface": deepcopy(state),
+                    "safety_envelope": {
+                        "relative_to_session_start": {
+                            "max_translation_m": MAX_TRAVEL_M, "max_rotation_rad": MAX_ROTATION_RAD,
+                        },
+                        "tracking_error_relative_to_latest_target": {
+                            "max_translation_m": MAX_TRACKING_ERROR_M,
+                            "max_rotation_rad": MAX_TRACKING_ERROR_RAD,
+                        },
+                    }}
 
     def _report(self, **fields):
         with self.lock:
+            if self.result["state"] == "stopping" and fields.get("state") in ("waiting", "preparing", "running"):
+                fields.pop("state")
             self.result.update(fields)
 
     def _take(self):
@@ -466,9 +479,11 @@ class HeliosServoEef:
                     self.pending = packet
 
     def _launch(self):
-        self._take()
-        self.cancelled.clear()
         with self.lock:
+            if self.shutting_down:
+                raise RuntimeError("servo_eef driver is shutting down")
+            self.pending = None
+            self.cancelled.clear()
             self.result = {"state": "waiting", "stop_confirmed": None}
         thread = threading.Thread(target=self._work, daemon=True, name=self.PREFIX)
         try:
@@ -495,43 +510,48 @@ class HeliosServoEef:
         self.node = node
         self.input_topic = topic
 
-    def _pause(self, timeout=CARD_STOP_TIMEOUT_S):
+    def _request_stop(self, *, disconnect):
         self.cancelled.set()
-        if self.thread is not None:
-            self.thread.join(timeout=timeout)
-            if self.thread.is_alive():
-                result = {"state": "error", "reason": "ServoL stop is still unconfirmed", "stop_confirmed": False}
-                self._report(**result)
-                return result
-            self.thread = None
-        result = self.info()
-        return result if result["state"] in ("error", "idle", "paused") else {**result, "state": "paused"}
+        with self.lock:
+            if (self.thread is not None and self.thread.is_alive()
+                    and self.result["state"] in ("waiting", "preparing", "running", "stopping")):
+                self.disconnect_requested |= disconnect
+                self.result["state"] = "stopping"
+                return {"state": "stopping", "stop_confirmed": self.result.get("stop_confirmed")}
+            if disconnect:
+                self._disconnect_input()
+                if self.result["state"] != "error":
+                    self.result["state"] = "idle"
+            return {key: self.result.get(key) for key in ("state", "stop_confirmed", "reason")}
 
-    def _stop(self, timeout=CARD_STOP_TIMEOUT_S):
-        result = self._pause(timeout)
-        if self.thread is None and self.node is not None:
+    def _disconnect_input(self):
+        if self.node is not None:
             self.ros2.executor_core.remove_node(self.node)
             self.node.destroy_node()
-            self.node = self.publisher = self.input_topic = None
-        if self.thread is not None:
-            return result
-        self._report(state="idle")
-        return {"state": "idle", "stop_confirmed": result.get("stop_confirmed"),
-                "reason": result.get("reason")}
+        self.node = self.publisher = self.input_topic = None
 
     def stop(self):
         deadline = time.monotonic() + DRIVER_STOP_TIMEOUT_S
-        self.shutting_down = True
-        self.cancelled.set()
+        with self.lock:
+            self.shutting_down = True
+            self.cancelled.set()
         if not self.lifecycle.acquire(timeout=DRIVER_STOP_TIMEOUT_S):
             raise RuntimeError("ServoL shutdown timed out waiting for a lifecycle action")
         try:
-            result = self._stop(max(0, deadline - time.monotonic()))
-            if result["stop_confirmed"] is False:
-                raise RuntimeError(result["reason"] or "ServoL shutdown could not confirm stop")
-            return result
+            self._request_stop(disconnect=True)
+            worker = self.thread
         finally:
             self.lifecycle.release()
+        if worker is not None:
+            worker.join(timeout=max(0, deadline - time.monotonic()))
+            if worker.is_alive():
+                reason = "ServoL stop is still unconfirmed"
+                self._report(stop_confirmed=False, reason=reason)
+                raise RuntimeError(reason)
+        result = self._request_stop(disconnect=True)
+        if result["state"] in ("stopping", "error") or result["stop_confirmed"] is False:
+            raise RuntimeError(result["reason"] or "ServoL shutdown could not confirm stop")
+        return result
 
     def dispatch(self, action, args):
         if action in ("info", self.PREFIX):
@@ -539,10 +559,8 @@ class HeliosServoEef:
         with self.lifecycle:
             if self.shutting_down and action in ("start", "resume"):
                 return {"state": "unavailable", "reason": "servo_eef driver is shutting down"}
-            if action in ("stop", "stop_and_disconnect"):
-                return self._stop()
-            if action == "pause":
-                return self._pause()
+            if action in ("stop", "pause"):
+                return self._request_stop(disconnect=action == "stop")
             if action == "config":
                 side = args.get("side", self.side)
                 if not isinstance(side, str) or side not in PARTS:
@@ -581,9 +599,11 @@ class HeliosServoEef:
                     self._launch()
                 except BaseException:
                     self.thread = None
-                    self._stop()
+                    self._request_stop(disconnect=True)
                     raise
             info = self.info()
+            if info["state"] == "stopping":
+                return {"state": "unavailable", "reason": "servo_eef stop is still in progress"}
             return {**info, "state": "ready", "stream_state": info["state"]}
 
     def _publish(self, session, pose):
@@ -602,12 +622,11 @@ class HeliosServoEef:
         received = min(session.messages[t][0] for t in (JOINT, CARTESIAN))
         if PLAN in session.messages:
             plan_time, plan = session.messages[PLAN]
-            head = getattr(session, "head_feedback", None)
+            head = session.head_feedback
             system = session.messages.get(SYSTEM, (None, {}))[1]
             self._report(planner_states=planner_snapshot(plan), global_active=plan.get("global_active"),
                          robot_mode=system.get("robot_mode"), powered_mask=system.get("powered_mask"),
-                         head_check=head.source if head else "unavailable",
-                         head_reason=head.reason if head else "unavailable",
+                         head_check=head.source, head_reason=head.reason,
                          planner_stamp_ms=int((time.time() - (time.monotonic() - plan_time)) * 1000))
         stamp_ms = int((time.time() - (time.monotonic() - received)) * 1000)
         self.publisher.publish(String(data=json.dumps({
@@ -619,9 +638,21 @@ class HeliosServoEef:
 
     def _work(self):
         try:
-            asyncio.run(self._run())
+            reason = asyncio.run(self._run())
+            outcome = {"state": "paused", "reason": reason}
         except Exception as exc:
-            self._report(state="error", reason=str(exc) or type(exc).__name__)
+            outcome = {"state": "error", "reason": str(exc) or type(exc).__name__}
+        with self.lock:
+            if self.disconnect_requested:
+                try:
+                    self._disconnect_input()
+                except Exception as exc:
+                    outcome = {"state": "error", "reason": f"ServoL input could not disconnect: {exc}"}
+                finally:
+                    self.disconnect_requested = False
+                if outcome["state"] == "paused":
+                    outcome["state"] = "idle"
+            self.result.update(outcome)
 
     async def _run(self):
         session = self.session_factory(self.side)
@@ -664,8 +695,8 @@ class HeliosServoEef:
                             or rotation.angle_between(anchor[3:], pose[3:]) > MAX_ROTATION_RAD):
                         raise RuntimeError("actual TCP exceeded the ServoL session envelope")
                     if (last_pose is not None and
-                            (math.dist(last_pose[:3], pose[:3]) > 0.02
-                             or rotation.angle_between(last_pose[3:], pose[3:]) > math.radians(10))):
+                            (math.dist(last_pose[:3], pose[:3]) > MAX_TRACKING_ERROR_M
+                             or rotation.angle_between(last_pose[3:], pose[3:]) > MAX_TRACKING_ERROR_RAD)):
                         raise RuntimeError("actual TCP is no longer tracking the ServoL target")
                     # The new sink has no watchdog until its first accepted command.
                     watchdog = sink.tick()
@@ -726,6 +757,8 @@ class HeliosServoEef:
                     self._report(state="running", command_rejection=None)
                     next_send = time.monotonic() + SERVO_PERIOD_S
         finally:
+            self.cancelled.set()
+            self._report(state="stopping")
             try:
                 if session.restore_profile is not None:
                     try:
@@ -743,4 +776,4 @@ class HeliosServoEef:
                 finally:
                     if acquired:
                         self.motion_gate.release()
-        self._report(state="paused", reason=reason)
+        return reason

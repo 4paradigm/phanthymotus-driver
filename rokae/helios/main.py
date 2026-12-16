@@ -27,6 +27,16 @@ from .relative_move import HeliosRelativeMove
 from .audio import HeliosMic, HeliosSpeaker
 
 
+def _stop_plugins(plugins, servo):
+    # Keep the executor available to both stop paths, without stacking the arm wait budgets.
+    servo_shutdown = threading.Thread(target=DriverBundle([servo]).stop_all, name="helios-servo-shutdown")
+    servo_shutdown.start()
+    try:
+        DriverBundle(plugin for plugin in plugins if plugin is not servo).stop_all()
+    finally:
+        servo_shutdown.join()
+
+
 def main():
     import rclpy
     from rclpy.context import Context
@@ -87,7 +97,7 @@ def main():
               f"motion_transport={motion}", flush=True)
         server.serve_forever()
     finally:
-        bundle.stop_all()
+        _stop_plugins(plugins, servo)
         depth_card.join()
         executor.shutdown()
         server.server_close()

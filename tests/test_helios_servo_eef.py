@@ -1,6 +1,8 @@
 import asyncio
+from importlib.util import module_from_spec, spec_from_file_location
 import json
 import math
+from pathlib import Path
 import struct
 import sys
 import threading
@@ -10,6 +12,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
+from common import logsafe
 from common.vendor_runtime import DriverBundle
 from rokae.helios import joint_controller
 from rokae.helios.inex_sdk_worker import serve
@@ -437,7 +440,7 @@ def test_published_feedback_matches_advertised_fields(monkeypatch, side):
     group = f"{side}_arm"
     angles = [0.1, -0.2, 0.3, -0.4, 0.5, -0.6, 0.7]
     now = time.monotonic()
-    session = SimpleNamespace(group=group, messages={
+    session = SimpleNamespace(group=group, head_feedback=HeadFeedback(), messages={
         JOINT: (now, {"pos": {group: angles}}), CARTESIAN: (now, {})})
     session.messages[PLAN] = (now, {group: {"planner_state": 3}})
     stamp = card._publish(session, POSE)
@@ -446,6 +449,7 @@ def test_published_feedback_matches_advertised_fields(monkeypatch, side):
     sample = json.loads(card.publisher.publish.call_args.args[0].data)
     assert state["topic"] == info["topic_out"][0]["topic"]
     assert state["format"] == info["topic_out"][0]["format"] == "state/joint"
+    assert state["stamp_source"] == "driver_receive"
     assert sample["stamp_ms"] == stamp
     assert sample["schema"] == state["schema"] == control["control_interface"]
     assert sample["kind"] == state["kind"] == "joint_state"
@@ -466,16 +470,58 @@ def test_published_feedback_matches_advertised_fields(monkeypatch, side):
     card.publisher.publish.assert_called_once()
 
 
-def test_canvas_stop_disconnects_input_and_preserves_stop_result():
+def test_only_pause_and_resume_are_model_actions():
     card = HeliosServoEef({"state_url": "ws://localhost:8888/ws"}, "helios", Mock(), threading.Lock())
-    assert "stop_and_disconnect" in card.get_tool()["inputSchema"]["x-action-params"]
+    schema = card.get_tool()["inputSchema"]
+    assert set(schema["x-action-params"]) == {"pause", "resume"}
+    assert {hook["action"] for hook in schema["x-hooks"].values()} == {"pause"}
+
+
+@pytest.mark.parametrize("action,final_state", [("pause", "paused"), ("stop", "idle")])
+def test_canvas_stop_finishes_in_the_worker_without_blocking_hook(action, final_state):
+    card = HeliosServoEef({"state_url": "ws://localhost:8888/ws"}, "helios", Mock(), threading.Lock())
+    node = card.node = Mock()
+    card.input_topic = "/policy/eef"
+    completed = threading.Event()
+
+    async def run():
+        assert await asyncio.to_thread(completed.wait, 2)
+        card._report(stop_confirmed=True)
+        return "paused"
+
+    card._run = run
+    card._launch()
+    worker = card.thread
+    try:
+        assert card.dispatch(action, {}) == {"state": "stopping", "stop_confirmed": None}
+        assert card.cancelled.is_set()
+        card._report(state="running")
+        assert card.dispatch("resume", {})["state"] == "stopping"
+        node.destroy_node.assert_not_called()
+    finally:
+        completed.set()
+        worker.join(timeout=2)
+    assert not worker.is_alive()
+    assert card.info()["state"] == final_state
+    assert card.info()["stop_confirmed"] is True
+    if action == "stop":
+        assert card.info()["input_topic"] is None
+        node.destroy_node.assert_called_once()
+    else:
+        assert card.info()["input_topic"] == "/policy/eef"
+        node.destroy_node.assert_not_called()
+
+
+def test_canvas_disconnect_preserves_failed_stop():
+    card = HeliosServoEef({"state_url": "ws://localhost:8888/ws"}, "helios", Mock(), threading.Lock())
     node = card.node = Mock()
     card.input_topic = "/policy/eef"
     card._report(state="error", stop_confirmed=False, reason="halt failed")
-    result = card.dispatch("stop_and_disconnect", {})
+    result = card.dispatch("stop", {})
+    assert result["state"] == "error"
     assert result["stop_confirmed"] is False and result["reason"] == "halt failed"
     assert card.info()["input_topic"] is None and card.cancelled.is_set()
-    assert card.dispatch("stop_and_disconnect", {})["state"] == "idle"
+    assert card.dispatch("stop", {})["state"] == "error"
     card.ros2.executor_core.remove_node.assert_called_once_with(node)
     node.destroy_node.assert_called_once()
 
@@ -486,6 +532,7 @@ def test_driver_shutdown_waits_for_servo_cleanup_and_reports_timeout(capsys, com
     node = card.node = Mock()
     thread = card.thread = Mock()
     thread.is_alive.return_value = True
+    card._report(state="running")
 
     def join(*, timeout):
         assert card.cancelled.is_set()
@@ -505,6 +552,26 @@ def test_driver_shutdown_waits_for_servo_cleanup_and_reports_timeout(capsys, com
     else:
         assert card.info()["stop_confirmed"] is True
         node.destroy_node.assert_called_once()
+
+
+def test_bundle_starts_servo_shutdown_without_waiting_for_arm_control(monkeypatch):
+    monkeypatch.setitem(sys.modules, "rokae.helios.depth", SimpleNamespace(create_depth_card=Mock()))
+    monkeypatch.setattr(logsafe, "install", Mock())
+    path = Path(__file__).resolve().parents[1] / "rokae/helios/main.py"
+    spec = spec_from_file_location("rokae.helios._shutdown_test", path)
+    entrypoint = module_from_spec(spec)
+    spec.loader.exec_module(entrypoint)
+    both_stopping = threading.Barrier(2, timeout=2)
+    stopped = []
+
+    def stop(name):
+        both_stopping.wait()
+        stopped.append(name)
+
+    joint = SimpleNamespace(stop=lambda: stop("arm_control"))
+    servo = SimpleNamespace(stop=lambda: stop("servo_eef"))
+    entrypoint._stop_plugins([joint, servo], servo)
+    assert sorted(stopped) == ["arm_control", "servo_eef"]
 
 
 def test_canvas_can_replay_arm_config_without_reconnecting():
@@ -705,8 +772,15 @@ def test_start_requires_explicit_opt_in_before_artifact_checks(monkeypatch, enab
     assert card.dispatch("start", {"input_topic": "/policy/eef"}) == {"state": "unavailable", "reason": reason}
     assert card.dispatch("stop", {})["state"] == "idle"
     assert card.get_tool()["topic_in"][0]["format"] == "control/eef"
-    interface = card.dispatch("info", {})["control_interface"]
+    info = card.dispatch("info", {})
+    interface = info["control_interface"]
     assert (interface["mode"], interface["dof"], interface["frame"]) == ("eef_pose", 7, "world")
+    assert info["safety_envelope"] == {
+        "relative_to_session_start": {"max_translation_m": 0.05, "max_rotation_rad": math.radians(15)},
+        "tracking_error_relative_to_latest_target": {
+            "max_translation_m": 0.02, "max_rotation_rad": math.radians(10),
+        },
+    }
 
 
 def test_servo_start_requires_sdk_files_without_callback_certificate(monkeypatch, tmp_path):
