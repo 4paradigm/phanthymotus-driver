@@ -1,11 +1,11 @@
 mcp_port: 15741
 name: "PiPER 单臂与 D435"
 ros_namespace: ""
-# Standalone callers use can0 by default. The bundled planner also requires an
-# explicit CAN interface or USB serial to bind the selected physical arm.
+# The bundled planner enumerates the USB-CAN devices mapped at deployment.
+# Other control and monitoring cards keep their own fixed receiver.
 data_dir: /opt/phanthy-motus/data/piper
 async_actions: true
-# The release image starts a local planner for one explicitly bound arm.
+# One local planner serves one selected USB port at a time.
 # Set backend: external and supply the group/link/joint mappings for a
 # separately calibrated single- or dual-arm MoveIt installation.
 motion_planner:

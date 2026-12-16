@@ -9,20 +9,31 @@ import time
 _configured = False
 
 
-def linux_address(serial, sysfs=Path('/sys/bus/usb/devices')):
-    matches = []
-    for path in sysfs.iterdir():
+def linux_adapters(sysfs=Path('/sys/bus/usb/devices')):
+    # Exclude ambiguous serials even if only one node is mapped into Docker.
+    adapters = {}
+    if not sysfs.is_dir():
+        return {}
+    for path in sorted(sysfs.iterdir()):
         try:
             vid = (path / 'idVendor').read_text().strip()
             pid = (path / 'idProduct').read_text().strip()
-            if (vid, pid) != ('1d50', '606f') or (path / 'serial').read_text().strip() != serial:
+            if (vid, pid) != ('1d50', '606f'):
                 continue
-            matches.append((int((path / 'busnum').read_text()), int((path / 'devnum').read_text())))
-        except FileNotFoundError:
+            serial = (path / 'serial').read_text().strip()
+            bus = int((path / 'busnum').read_text())
+            address = int((path / 'devnum').read_text())
+        except (OSError, ValueError):
             continue
-    if len(matches) != 1:
+        adapters[serial] = None if serial in adapters else (path.name, bus, address)
+    return {key: value for key, value in adapters.items() if key and value}
+
+
+def linux_address(serial, sysfs=Path('/sys/bus/usb/devices')):
+    adapter = linux_adapters(sysfs).get(serial)
+    if adapter is None:
         raise RuntimeError('找不到唯一匹配序列号的 PiPER candleLight USB-CAN 适配器')
-    return matches[0]
+    return adapter[1:]
 
 
 def port(callback, index=0, *, serial=None):

@@ -177,11 +177,16 @@ class BundledMoveItBackend(MoveItBackend):
             self.publisher.publish(sample)
 
     @contextmanager
-    def _prepare(self):
+    def _prepare(self, target):
         self.runtime.require_motion_permission()
         if self._stopping():
             raise RuntimeError('MoveIt 动作已取消')
-        driver = self.runtime.connected(cancel_event=self._runtime_cancel)
+        from agilex.piper.mac_can import linux_adapters
+
+        serial, port, bus, address = target
+        driver = self.runtime.connected(cancel_event=self._runtime_cancel, planner_serial=serial)
+        if driver.usb_serial != serial or linux_adapters().get(serial) != (port, bus, address):
+            raise RuntimeError('PiPER USB 设备已变化，请重新部署并选择端口')
         require_controller_idle(driver)
         if not driver.stationary():
             raise RuntimeError('机械臂必须静止才能开始规划')
@@ -201,13 +206,13 @@ class BundledMoveItBackend(MoveItBackend):
             with self.runtime.connection_lock:
                 self.driver = self.start_state = None
 
-    def run(self, side, pose, speed_percent):
-        with self._prepare():
-            return super().run(side, pose, speed_percent)
+    def run(self, target, pose, speed_percent):
+        with self._prepare(target):
+            return super().run('arm', pose, speed_percent)
 
-    def reset(self, side, speed_percent):
-        with self._prepare():
-            return super().reset(side, speed_percent)
+    def reset(self, target, speed_percent):
+        with self._prepare(target):
+            return super().reset('arm', speed_percent)
 
     def _goal(self, side, speed_percent):
         goal = super()._goal(side, speed_percent)

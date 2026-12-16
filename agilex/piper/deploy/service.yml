@@ -19,7 +19,7 @@ agilex-piper:
     - PYTHONUNBUFFERED=1
     - AGENT_CORE_URL=https://localhost:15678
     - PIPER_MOTION_ENABLED=${PIPER_MOTION_ENABLED:-0}
-    - PIPER_PLANNER_ARM_SIDE=${PIPER_PLANNER_ARM_SIDE:-}
+    - PIPER_PLANNER_USB_SERIALS=${PIPER_PLANNER_USB_SERIALS:-}
     - PIPER_CAN_INTERFACE=${PIPER_CAN_INTERFACE:-}
     - PIPER_USB_CAN_SERIAL=${PIPER_USB_CAN_SERIAL:-}
     # Add camera.compose.yml only when an explicit color V4L2 device is selected.

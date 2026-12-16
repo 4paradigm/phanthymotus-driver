@@ -679,25 +679,81 @@ def test_motion_uses_execute_without_an_extra_confirmation(action):
     assert planner.dispatch(action, args)['state'] == 'completed'
 
 
-def test_default_image_requires_an_explicit_arm_device_binding(monkeypatch):
+def test_bundled_planner_filters_and_routes_by_usb_port(monkeypatch):
     import yaml
 
     config = yaml.safe_load((ROOT / 'agilex/piper/config.yaml').read_text(encoding='utf-8'))
-    monkeypatch.delenv('PIPER_PLANNER_ARM_SIDE', raising=False)
+    monkeypatch.delenv('PIPER_PLANNER_USB_SERIALS', raising=False)
     planner = plugin(config)
-    assert planner.info()['moveit_backend'] == 'bundled'
     assert planner.info()['state'] == 'disabled'
-    with pytest.raises(RuntimeError, match='PIPER_PLANNER_ARM_SIDE.*PIPER_CAN_INTERFACE'):
+    with pytest.raises(RuntimeError, match='PiPER'):
         planner.dispatch('reset', {'speed_percent': 2})
-    assert planner.backend is None
 
-    monkeypatch.setenv('PIPER_PLANNER_ARM_SIDE', 'right')
-    planner = plugin({**config, 'can_transport': 'gs_usb', 'usb_serial': 'right-adapter'})
-    assert planner.info()['state'] == 'ready'
-    assert planner.get_tools()[0]['inputSchema']['properties']['arm_side']['enum'] == ['right']
-    with pytest.raises(ValueError, match='未绑定'):
-        planner.dispatch('reset', {'arm_side': 'left', 'speed_percent': 2})
-    assert planner.backend is None
+    adapters = {s: (f'1-2.2.{i}', 1, i) for i, s in enumerate('ABCDE', 1)}
+    monkeypatch.setattr('agilex.piper.motion_planner.linux_adapters', lambda: adapters)
+    monkeypatch.setenv('PIPER_PLANNER_USB_SERIALS', 'A,B,C,D,MISSING')
+    def connected(self, planner_serial):
+        if planner_serial == 'B':
+            raise RuntimeError('no frames')
+        return SimpleNamespace(get_state=lambda: object(), usb_serial=planner_serial)
+    monkeypatch.setattr(FakeRuntime, 'connected', connected, raising=False)
+    planner = plugin(config)
+    schema = planner.get_tools()[0]['inputSchema']
+    assert 'arm_side' not in schema['properties']
+    port = schema['properties']['usb_port']
+    assert [item['title'] for item in port['oneOf']] == ['1-2.2.1', '1-2.2.3', '1-2.2.4']
+    assert planner.info()['usb_ports'] == ['1-2.2.1', '1-2.2.3', '1-2.2.4']
+    for action in ('reset', 'run'):
+        assert schema['x-action-params'][action]['params'][0] == 'usb_port'
+    planner.backend = FakeBackend(None, planner.settings)
+    for bad in ({}, {'arm_side': 'left'}, {'usb_port': '1-2.2.3'}, {'usb_port': '1-2.2.3@A'}):
+        with pytest.raises(ValueError, match='USB'):
+            planner.dispatch('reset', dict(bad, speed_percent=2))
+    args = dict(usb_port=port['enum'][1], speed_percent=2)
+    assert planner.dispatch('reset', args)['usb_port'] == '1-2.2.3'
+    assert planner.backend.calls[-1] == ('reset', ('C', '1-2.2.3', 1, 3), 2)
+    planner.dispatch('run', dict(args, usb_port=port['enum'][0], x=.2, y=0, z=.1, roll=0, pitch=0, yaw=0))
+    assert planner.backend.calls[-1][1] == ('A', '1-2.2.1', 1, 1)
+    adapters['C'] = ('1-2.2.3', 1, 22)
+    assert 'C' in planner.info()['usb_errors']
+    with pytest.raises(ValueError, match='USB'):
+        planner.dispatch('reset', args)
+    assert len(planner.backend.calls) == 2
+
+
+def test_planner_reuses_receivers_and_leaves_monitor_bound(tmp_path):
+    from agilex.piper.runtime import PiperRuntime
+    from unittest.mock import Mock
+
+    factory = Mock(side_effect=lambda name: Mock())
+    runtime = PiperRuntime({'usb_serial': 'A', 'can_interface': 'usb:A', 'can_transport': 'gs_usb',
+                            'data_dir': str(tmp_path)}, driver_factory=factory)
+    first = runtime.connected()
+    other = runtime.connected(planner_serial='B')
+    assert runtime.connected(planner_serial='A') is first
+    assert runtime.connected(planner_serial='B') is other
+    assert first is not other and runtime.driver is first
+    assert other.can_transport == 'gs_usb' and other.usb_serial == 'B'
+    assert factory.call_count == 2
+    runtime.disconnect()
+    first.close.assert_called_once()
+    other.close.assert_called_once()
+    assert not runtime.planner_drivers and not runtime.owner_file
+
+
+def test_failed_usb_probe_is_not_retried_by_the_monitor(tmp_path):
+    from agilex.piper.runtime import PiperRuntime
+    from unittest.mock import Mock
+
+    factory = Mock()
+    factory.return_value.connect.side_effect = RuntimeError('No feedback')
+    runtime = PiperRuntime({'usb_serial': 'A', 'can_interface': 'usb:A', 'can_transport': 'gs_usb',
+                            'data_dir': str(tmp_path)}, driver_factory=factory)
+    with pytest.raises(RuntimeError, match='No feedback'):
+        runtime.connected(planner_serial='A')
+    with pytest.raises(RuntimeError, match='No feedback'):
+        runtime.connected()
+    assert factory.call_count == 1 and runtime.owner_file is None
 
 
 def test_bundled_moveit_checks_the_entire_path_before_commanding():

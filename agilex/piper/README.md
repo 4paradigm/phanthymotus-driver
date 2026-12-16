@@ -36,26 +36,29 @@ The controller must report idle before planning and before execution. Only
 the final target requires fresh, idle feedback within 0.5° for 0.5 seconds.
 `info` reports the motion permission and physical arm binding.
 
-For a supervised first test, leave the other arm and surrounding objects
-outside the selected arm's working area. The bundled collision model covers
-one stock PiPER and its gripper. It has no model of the second arm, the table,
-or site attachments. Verify which cable goes to the arm you select, then
-set `PIPER_PLANNER_ARM_SIDE=left` or `right` in the service configuration.
-Choose the transport in the same configuration.
+In the workbench, map the candleLight USB-CAN adapters connected to PiPER.
+The bundled planner checks each mapped serial for fresh PiPER status, joint
+and motor frames on startup. The USB port dropdown on Run and Reset only
+lists responding arms. Port labels such as `1-2.2.1.2` are Linux USB topology
+paths, independent of left/right placement. The saved option also binds the
+adapter serial. Recreate pre-upgrade cards with saved `arm_side` inputs.
+After a USB reconnection or topology change, detect devices again, redeploy
+and refresh the tool list. Recheck the wiring if the CAN side has changed.
 
-- Existing SocketCAN: set `PIPER_CAN_INTERFACE` to the interface bound to
-  that arm.
-- Direct candleLight USB: set `PIPER_USB_CAN_SERIAL` to that adapter's serial
-  and `PIPER_USB_CAN_DEVICE` to its current `/dev/bus/usb/BBB/DDD` path.
-  Merge [the USB Compose override](deploy/usb-can.compose.yml) or apply that
-  single device mapping in the deployment tool. This requires the adapter to
-  be available to libusb. It works without installing a Jetson kernel
-  module. If USB re-enumerates, update the device path and recreate the service.
+For manual Compose deployments, map each adapter's current
+`/dev/bus/usb/BBB/DDD` path to the same container path with `rw` access and
+set `PIPER_PLANNER_USB_SERIALS` to the comma-separated serials. For one
+adapter, [the existing override](deploy/usb-can.compose.yml) with
+`PIPER_USB_CAN_DEVICE` and `PIPER_USB_CAN_SERIAL` also works.
+`PIPER_USB_CAN_SERIAL` selects the fixed receiver for Arm control and Joints.
+Changing the planner target never retargets other cards. SocketCAN with
+`PIPER_CAN_INTERFACE` remains separate from USB discovery.
 
-Set `PIPER_MOTION_ENABLED=1` in the service environment and recreate the driver
-container for the supervised test. Use the existing controls to establish CAN
-control and enable the six motors. The planner does not switch modes or enable
-motors. A blank arm or adapter binding blocks planning.
+Keep motion disabled for discovery. Supervised operation requires an explicit
+deployment grant (`PIPER_MOTION_ENABLED=1`), CAN control and enabled motors.
+The planner does not switch modes or enable motors. It handles one operation
+at a time. Its collision model covers a single stock PiPER and gripper only.
+Other arms, the table, and site attachments are outside that model.
 
 Enter the absolute XYZ target in metres in `base_link`, the RPY angles in
 degrees for `link6`, and speed, then click Execute. `reset` plans to the

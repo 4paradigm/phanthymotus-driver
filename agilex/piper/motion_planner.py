@@ -1,4 +1,4 @@
-"""MoveIt 2 pose planner card for one or two configured PiPER arms."""
+"""MoveIt 2 pose planner card for USB-connected PiPER arms."""
 
 import math
 import os
@@ -7,6 +7,7 @@ import time
 
 from common.vendor_runtime import action_schema, tool
 from agilex.piper.completion import run_async
+from agilex.piper.mac_can import linux_adapters
 
 JOINT_NAMES = tuple(f'joint{i}' for i in range(1, 7))
 
@@ -43,25 +44,9 @@ def _side_names(raw, field, default):
     return {side: _name(value, f'{field}.{side}') for side, value in mapping.items()}
 
 
-def planner_settings(config):
-    raw = config.get('motion_planner', {})
-    if not isinstance(raw, dict):
-        raise ValueError('motion_planner 配置必须是对象')
-    enabled = raw.get('enabled', False)
-    if type(enabled) is not bool:
-        raise ValueError('motion_planner.enabled 必须是布尔值')
-    backend = raw.get('backend', 'external')
-    if backend not in ('bundled', 'external'):
-        raise ValueError('motion_planner.backend 必须为 bundled 或 external')
-    if backend == 'bundled':
-        side = os.environ.get('PIPER_PLANNER_ARM_SIDE') or raw.get('arm_side')
-        if side not in ('left', 'right', None):
-            raise ValueError('PIPER_PLANNER_ARM_SIDE 必须为 left 或 right')
-        raw = {**raw, 'base_frame': 'base_link', 'groups': {side: 'arm'} if side else {},
-               'end_effector_links': {side: 'link6'} if side else {},
-               'joint_names': {side: list(JOINT_NAMES)} if side else {}}
+def _external_groups(raw, enabled):
     groups = _side_names(raw, 'groups', {'left': 'arm'})
-    if enabled and not groups and backend == 'external':
+    if enabled and not groups:
         raise ValueError('启用 motion_planner 时至少配置一侧的 MoveIt planning group')
     joint_names = raw.get('joint_names', {})
     if not isinstance(joint_names, dict):
@@ -80,6 +65,25 @@ def planner_settings(config):
         missing_joints = set(groups) - set(clean_joints)
         if missing_links or missing_joints:
             raise ValueError('每个已启用机械臂都必须配置末端 link 和六个回正关节名')
+    return groups, links, clean_joints
+
+
+def planner_settings(config):
+    raw = config.get('motion_planner', {})
+    if not isinstance(raw, dict):
+        raise ValueError('motion_planner 配置必须是对象')
+    enabled = raw.get('enabled', False)
+    if type(enabled) is not bool:
+        raise ValueError('motion_planner.enabled 必须是布尔值')
+    backend = raw.get('backend', 'external')
+    if backend not in ('bundled', 'external'):
+        raise ValueError('motion_planner.backend 必须为 bundled 或 external')
+    if backend == 'bundled':
+        # Each USB target uses the same stock model in its own base_link.
+        groups, links, clean_joints = {'arm': 'arm'}, {'arm': 'link6'}, {'arm': list(JOINT_NAMES)}
+        raw = {**raw, 'base_frame': 'base_link'}
+    else:
+        groups, links, clean_joints = _external_groups(raw, enabled)
     values = dict(enabled=enabled, backend=backend, groups=groups, joint_names=clean_joints,
                   base_frame=_name(raw.get('base_frame', 'base_link'), 'base_frame'),
                   end_effector_links=links,
@@ -323,20 +327,70 @@ class PiperMotionPlanner:
         self._idle = threading.Condition(self._lock)
         self._stop_requested = threading.Event()
         self._last_result = None
+        self.usb = self.settings['backend'] == 'bundled'
+        self.target_key = 'usb_port' if self.usb else 'arm_side'
+        self.adapters = {}
+        self.discovery_errors = {}
+        if self.usb and self.settings['enabled']:
+            self._discover()
+
+    def _discover(self):
+        # Only open individually mapped adapters approved at deployment.
+        # connect() waits for fresh PiPER status, six joints and six motors.
+        allowed = os.environ.get('PIPER_PLANNER_USB_SERIALS') or self.runtime.config.get('usb_serial') or ''
+        available = linux_adapters()
+        for serial in dict.fromkeys(filter(None, allowed.split(','))):
+            if serial not in available:
+                self.discovery_errors[serial] = 'USB-CAN 不可用或序列号重复'
+                continue
+            try:
+                driver = self.runtime.connected(planner_serial=serial)
+                driver.get_state()
+            except Exception as exc:
+                self.discovery_errors[serial] = str(exc)
+                continue
+            port, bus, address = available[serial]
+            # Canvas shows the port but persists the adapter identity.
+            self.adapters[f'{port}@{serial}'] = ((serial, port, bus, address), driver)
+
+    def _ports(self, errors=None):
+        # Listing tools must never reconnect a receiver (including on Stop).
+        current = linux_adapters() if self.adapters else {}
+        ports = {}
+        for key, ((serial, port, bus, address), driver) in self.adapters.items():
+            if current.get(serial) != (port, bus, address):
+                if errors is not None:
+                    errors[serial] = 'USB 设备已变化，请重新检测并部署'
+                continue
+            try:
+                driver.get_state()
+            except Exception as exc:
+                if errors is not None:
+                    errors[serial] = str(exc)
+                continue
+            ports[key] = port
+        return ports
 
     def get_tools(self):
         english = getattr(self.runtime, 'interface_language', None) == 'en'
-        actions = {'run': (['arm_side', 'x', 'y', 'z', 'roll', 'pitch', 'yaw', 'speed_percent'],
+        actions = {'run': ([self.target_key, 'x', 'y', 'z', 'roll', 'pitch', 'yaw', 'speed_percent'],
                            'Plan and execute to the target pose' if english else '规划并执行到目标位姿'),
-                   'reset': (['arm_side', 'speed_percent'],
+                   'reset': ([self.target_key, 'speed_percent'],
                              'Plan and execute a return-to-zero trajectory' if english else '规划并执行回正轨迹'),
                    'stop': ([], 'Stop the card and request cancellation' if english else '停止卡片并请求取消轨迹'),
                    'start': ([], 'Start the card without motion' if english else '启动卡片；不移动'),
                    'info': ([], 'Read planner status' if english else '查看状态')}
-        sides = list(self.settings['groups']) or ['left', 'right']
-        side = {'type': 'string', 'enum': sides, 'default': sides[0],
-                'title': 'Arm side' if english else '机械臂'}
-        props = {'arm_side': side,
+        if self.usb:
+            ports = self._ports()
+            target = {'type': 'string', 'enum': list(ports),
+                      'title': 'USB port' if english else '机械臂 USB 端口'}
+            if ports:
+                target['oneOf'] = [{'const': key, 'title': port} for key, port in ports.items()]
+        else:
+            sides = list(self.settings['groups']) or ['left', 'right']
+            target = {'type': 'string', 'enum': sides, 'default': sides[0],
+                      'title': 'Arm side' if english else '机械臂'}
+        props = {self.target_key: target,
                  'x': {'type': 'number', 'title': 'X (m, base frame)' if english else 'X（m，相对基座）'},
                  'y': {'type': 'number', 'title': 'Y (m, base frame)' if english else 'Y（m，相对基座）'},
                  'z': {'type': 'number', 'title': 'Z (m, base frame)' if english else 'Z（m，相对基座）'},
@@ -363,6 +417,9 @@ class PiperMotionPlanner:
             props[key]['description'] = f"{key.capitalize() if english else name} (°) −180 … 180"
         props['speed_percent']['description'] = ('Speed 0–100% (0 maps to 1%)' if english
                                                  else '速度 0–100%（0 按 1% 执行）')
+        if self.usb and not ports:
+            for action in ('run', 'reset'):
+                labels[action] += ' · No PiPER USB' if english else ' · 未检测到 PiPER'
         schema = action_schema(actions, props)
         schema['properties']['action']['oneOf'] = [
             {'const': key, 'title': labels.get(key, key)} for key in actions
@@ -418,7 +475,7 @@ class PiperMotionPlanner:
                     return result
         return {'state': 'stopping' if pending else 'idle', 'operation_stopping': pending}
 
-    def _blockers(self):
+    def _blockers(self, ports):
         reasons = []
         if getattr(self.runtime, 'motion_interlock', None):
             reasons.append(self.runtime.motion_interlock)
@@ -432,22 +489,19 @@ class PiperMotionPlanner:
                 reasons.append(str(error))
         if not self.settings['enabled']:
             reasons.append('motion_planner 未启用，请核对 MoveIt 配置及 motion_planner.enabled=true')
-        if self.settings['backend'] == 'bundled':
-            if not self.settings['groups']:
-                reasons.append('请先用 PIPER_PLANNER_ARM_SIDE 绑定要控制的机械臂（left 或 right）')
-            transport = self.runtime.config.get('can_transport', 'socketcan')
-            if transport == 'socketcan' and not self.runtime.config.get('can_interface'):
-                reasons.append('请配置该机械臂的 CAN 接口 PIPER_CAN_INTERFACE 或 USB 适配器序列号')
-            elif transport == 'gs_usb' and not self.runtime.config.get('usb_serial'):
-                reasons.append('请配置该机械臂的 USB-CAN 适配器序列号')
+        if self.usb and not ports:
+            reasons.append('未检测到有效 PiPER 反馈，请核对 USB-CAN 接线并重新部署')
         return reasons
 
     def info(self):
-        reasons = self._blockers()
+        errors = dict(self.discovery_errors)
+        ports = self._ports(errors) if self.usb else None
+        reasons = self._blockers(ports)
         return {'state': 'disabled' if reasons else 'ready',
                 'blockers': reasons, 'planner_enabled': self.settings['enabled'],
                 'motion_enabled': getattr(self.runtime, 'motion_enabled', None),
-                'configured_sides': sorted(self.settings['groups']),
+                **({'usb_ports': list(ports.values()), 'usb_errors': errors}
+                   if self.usb else {'configured_sides': sorted(self.settings['groups'])}),
                 'moveit_backend': self.settings['backend'],
                 'moveit_action': (self.settings['action_name'] if self.settings['backend'] == 'external'
                                   else None),
@@ -457,6 +511,8 @@ class PiperMotionPlanner:
     def dispatch(self, action, args):
         # Existing dashboard cards can still send their saved confirmation field.
         allowed = {'motion_confirmation', '_tool_name', 'instance_id', 'arm_side', 'x', 'y', 'z', 'roll', 'pitch', 'yaw', 'speed_percent'}
+        if self.usb:
+            allowed.add('usb_port')
         if set(args) - allowed:
             raise ValueError('运动轨迹规划器收到未知参数')
         if action == 'start':
@@ -471,10 +527,11 @@ class PiperMotionPlanner:
             return self.info()
         if action not in {'run', 'reset'}:
             raise ValueError('运动轨迹规划器仅支持 run/reset/stop_motion/stop/start/info')
-        reasons = self._blockers()
+        ports = self._ports() if self.usb else None
+        reasons = self._blockers(ports)
         if reasons:
             raise RuntimeError(' / '.join(reasons))
-        args = self._motion_args(action, args)
+        args = self._motion_args(action, args, ports)
         with self._lock:
             if self._closing:
                 raise RuntimeError('MoveIt 正在关闭')
@@ -490,11 +547,14 @@ class PiperMotionPlanner:
             self._finish(cancel_event)
             raise
 
-    def _motion_args(self, action, args):
-        side = args.get('arm_side')
-        if side is None and len(self.settings['groups']) == 1:
+    def _motion_args(self, action, args, ports):
+        side = args.get(self.target_key)
+        if self.usb:
+            if 'arm_side' in args or not isinstance(side, str) or side not in ports:
+                raise ValueError('请在新版卡片选择当前可用的 PiPER USB 端口')
+        elif side is None and len(self.settings['groups']) == 1:
             side = next(iter(self.settings['groups']))
-        if side not in self.settings['groups']:
+        if not self.usb and side not in self.settings['groups']:
             raise ValueError(f'{side or "所选机械臂"} 未绑定 MoveIt planning group')
         speed = args.get('speed_percent')
         if type(speed) is not int or not 0 <= speed <= 100:
@@ -516,8 +576,12 @@ class PiperMotionPlanner:
                     client.arm(self.runtime.cancel)
             if self._stop_requested.is_set() or self.runtime.cancel.is_set():
                 raise RuntimeError('MoveIt 动作已在目标提交前取消')
-            result = client.reset(side, speed) if action == 'reset' else client.run(side, args['pose'], speed)
-            self._last_result = {**result, 'action': action, 'arm_side': side, 'speed_percent': speed}
+            if self.usb and side not in self._ports():
+                raise RuntimeError('USB 设备已变化，请重新部署并选择端口')
+            target = self.adapters[side][0] if self.usb else side
+            result = client.reset(target, speed) if action == 'reset' else client.run(target, args['pose'], speed)
+            self._last_result = {**result, 'action': action, self.target_key: target[1] if self.usb else side,
+                                 'speed_percent': speed}
             return self._last_result
         except UnconfirmedMotion as error:
             self.runtime.motion_interlock = str(error)

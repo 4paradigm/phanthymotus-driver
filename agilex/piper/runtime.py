@@ -71,6 +71,8 @@ class PiperRuntime:
         self.lifecycle = threading.Lock()
         self.connection_lock = threading.RLock()
         self.owner_file = None
+        self.planner_drivers = {}
+        self.planner_usb_errors = {}
         self.cancel = threading.Event()
         self.motion_interlock = None
         self.closed = False
@@ -253,31 +255,54 @@ class PiperRuntime:
                 self.worker_context.owned = None
                 self.gate.release()
 
-    def connected(self, *, cancel_event=None):
+    def connected(self, *, cancel_event=None, planner_serial=None):
+        # The monitor and arm_control keep their original receiver. A planner
+        # using that same adapter must never open a competing SDK reader.
+        if (planner_serial is None and os.environ.get("PIPER_PLANNER_USB_SERIALS")
+                and not self.config.get("can_interface")):
+            raise RuntimeError("未指定普通控制卡和关节监控的 USB-CAN 设备")
+        extra = planner_serial is not None and planner_serial != self.config.get("usb_serial")
         with self.connection_lock:
-            if self.driver is None:
+            driver = self.planner_drivers.get(planner_serial) if extra else self.driver
+            if driver is None:
+                serial = planner_serial or self.config.get("usb_serial")
+                # A gs_usb open resets the adapter. Do not let the background
+                # monitor repeat a failed planner probe every two seconds.
+                if serial in self.planner_usb_errors:
+                    raise RuntimeError(self.planner_usb_errors[serial])
                 if cancel_event is not None and cancel_event.is_set():
                     raise RuntimeError("Connection cancelled")
                 self.data_dir.mkdir(parents=True, exist_ok=True)
-                owner = (self.data_dir / "can-owner.lock").open("a+")
+                owner = self.owner_file or (self.data_dir / "can-owner.lock").open("a+")
                 try:
                     fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    candidate = self.factory(self.config.get("can_interface", "can0"))
-                    candidate.can_transport = self.config.get("can_transport", "socketcan")
+                    candidate = self.factory(f"usb:{planner_serial}" if extra else self.config.get("can_interface", "can0"))
+                    candidate.can_transport = "gs_usb" if extra else self.config.get("can_transport", "socketcan")
                     candidate.usb_index = self.config.get("usb_index", 0)
-                    candidate.usb_serial = self.config.get("usb_serial")
+                    candidate.usb_serial = serial
                     candidate.joint_limits_deg = self.config.get("joint_limits_deg")
                     candidate.gripper_limits_mm = tuple(self.config.get("gripper_limits_mm", (0.,70.)))
-                    candidate.connect()
+                    try:
+                        candidate.connect()
+                    except Exception as exc:
+                        if planner_serial:
+                            self.planner_usb_errors[planner_serial] = str(exc)
+                        raise
                     if (self.closed or self.cancel.is_set()
                             or cancel_event is not None and cancel_event.is_set()):
                         candidate.close()
                         raise RuntimeError("Connection cancelled")
-                    self.driver, self.owner_file = candidate, owner
+                    self.owner_file = owner
+                    if extra:
+                        self.planner_drivers[planner_serial] = candidate
+                    else:
+                        self.driver = candidate
+                    driver = candidate
                 except BaseException:
-                    owner.close()
+                    if self.owner_file is None:
+                        owner.close()
                     raise
-            return self.driver
+            return driver
 
     def disconnect(self):
         with self.connection_lock:
@@ -287,6 +312,9 @@ class PiperRuntime:
             if self.driver is not None:
                 self.driver.close()
                 self.driver = None
+            for serial in list(self.planner_drivers):
+                self.planner_drivers[serial].close()
+                del self.planner_drivers[serial]
             if self.owner_file is not None:
                 self.owner_file.close()
                 self.owner_file = None
