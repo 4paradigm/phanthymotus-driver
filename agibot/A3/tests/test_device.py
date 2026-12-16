@@ -247,9 +247,8 @@ FULL_PLUGINS = {
     "hand_control": {"enabled": True}, "head_control": {"enabled": True},
     "waist_control": {"enabled": True},
     "motion_play": {"enabled": True}, "tts": {"enabled": True},
-    "audio": {"enabled": True, "max_volume": 70},
     "mic": {"enabled": True}, "ext_mic": {"enabled": True},
-    "speaker": {"enabled": True},
+    "speaker": {"enabled": True, "max_volume": 70},
     "resources": {"enabled": True}, "face_play": {"enabled": True},
     "controlled_spatial": {"enabled": True}, "spatial_map": {"enabled": True},
     "auto_charging": {"enabled": True},
@@ -535,12 +534,30 @@ class ToolInventoryTests(unittest.TestCase):
         by_name = {d["name"]: d["type"] for d in tool_definitions(plugins)}
         expected_actuators = {
             "mc_mode", "loco", "arm_control", "hand_control", "head_control",
-            "waist_control", "motion_play", "tts", "audio",
+            "waist_control", "motion_play", "tts", "speaker",
             "face_play", "controlled_spatial", "spatial_map", "auto_charging",
             "vision_capture",
         }
         for name in expected_actuators:
             self.assertEqual(by_name[name], "actuator", f"'{name}' must be an actuator tool")
+
+    def test_legacy_audio_config_sets_the_speaker_volume_limit(self):
+        for speaker_config, expected_limit in (
+            ({}, 35),
+            ({"speaker": {"enabled": True}}, 35),
+            ({"speaker": {"enabled": True, "max_volume": 45}}, 45),
+            ({"speaker": {"enabled": False}}, None),
+        ):
+            with self.subTest(speaker_config=speaker_config):
+                config = dict(BASE_CONFIG, plugins={
+                    "audio": {"enabled": True, "max_volume": 35}, **speaker_config,
+                })
+                plugins, _ = build_bundle_plugins(config)
+                self.assertNotIn("audio", plugins)
+                if expected_limit is None:
+                    self.assertNotIn("speaker", plugins)
+                else:
+                    self.assertEqual(plugins["speaker"].max_volume, expected_limit)
 
     def test_sensor_and_resource_tools_carry_expected_types(self):
         config = json.loads(json.dumps(BASE_CONFIG))
@@ -1401,15 +1418,15 @@ class AudioTapTests(unittest.TestCase):
 # RPC payload / publisher dispatch tests
 # ---------------------------------------------------------------------------
 
-class AudioCardTests(unittest.TestCase):
+class SpeakerVolumeTests(unittest.TestCase):
     def setUp(self):
         self.transport = RecordingTransport()
         self.rpc = device.A3Rpc(BASE_CONFIG, self.transport)
-        plugin = device.AudioPlugin(types.SimpleNamespace(rpc=self.rpc), max_volume=40)
+        plugin = device.SpeakerPlugin(types.SimpleNamespace(rpc=self.rpc), max_volume=40)
         self.bundle = DriverBundle([plugin])
 
     def call(self, action, **args):
-        return self.bundle.dispatch("audio", {"action": action, **args})
+        return self.bundle.dispatch("speaker", {"action": action, **args})
 
     def volume_state(self, **fields):
         self.transport.responses["HalAudioService/GetAudioVolume"] = fields
@@ -1507,20 +1524,22 @@ class AudioCardTests(unittest.TestCase):
                 with self.assertRaisesRegex(device.RpcError, "GetResourceList"):
                     self.call("list")
 
-    def test_canvas_exposes_resource_listing_and_volume_controls(self):
+    def test_canvas_exposes_stream_input_and_volume_actions(self):
         tool, = self.bundle.get_all_tools()
+        self.assertEqual(tool["name"], "speaker")
+        self.assertEqual(tool["topic_in"], [{"format": "audio/pcm-16k"}])
         schema = tool["inputSchema"]
         actions = {"list", "get_volume", "set_volume", "mute", "unmute"}
         self.assertEqual(set(schema["properties"]["action"]["enum"]), actions)
         self.assertEqual(set(schema["x-action-params"]), actions)
-        self.assertEqual(set(schema["properties"]), {"action", "volume"})
+        self.assertEqual(set(schema["properties"]), {"action", "input_topic", "volume"})
         self.assertEqual(schema["x-action-params"]["set_volume"]["params"], ["volume"])
 
-    def test_old_playback_actions_are_rejected_without_contacting_the_robot(self):
-        for action, args in (("play", {"file_name": "Ding.wav"}), ("stop_play", {})):
-            with self.subTest(action=action), self.assertRaisesRegex(ValueError, "audio: unknown action"):
-                self.call(action, **args)
-        self.assertEqual(self.call("stop"), {"state": "idle"})
+    def test_old_audio_tool_and_stop_play_are_unavailable(self):
+        for action in ("play", "stop_play", "set_volume"):
+            self.assertIsNone(self.bundle.dispatch("audio", {"action": action}))
+        with self.assertRaisesRegex(ValueError, "speaker: unknown action"):
+            self.call("stop_play")
         self.assertEqual(self.transport.calls, [])
 
     @staticmethod
@@ -3192,11 +3211,11 @@ class RpcDispatchTests(unittest.TestCase):
         self.assertIn("10.42.10.10:59301", url)
         self.assertEqual(body["file_name"], "welcome.mp3")
 
-    def test_audio_volume_clamped_to_hard_max(self):
-        audio = find_plugin(self.plugins, "audio")
+    def test_speaker_volume_respects_the_hard_max(self):
+        speaker = find_plugin(self.plugins, "speaker")
         with self.assertRaises(ValueError):
-            audio.dispatch("set_volume", {"volume": 85})
-        audio.dispatch("set_volume", {"volume": 70})
+            speaker.dispatch("set_volume", {"volume": 85})
+        speaker.dispatch("set_volume", {"volume": 70})
         (url, body), = self.transport.calls_to("HalAudioService", "SetAudioVolume")
         self.assertIn("10.42.10.10:56666", url)
         self.assertEqual(body["audio_volume"], 70)
@@ -3207,7 +3226,7 @@ class RpcDispatchTests(unittest.TestCase):
         # query as a `list` action (ResourceService @ HDU :51049).
         cases = [
             (find_plugin(self.plugins, "face_play"), "list", "RESOURCE_TYPE_EMOTICON"),
-            (find_plugin(self.plugins, "audio"), "list", "RESOURCE_TYPE_AUDIO"),
+            (find_plugin(self.plugins, "speaker"), "list", "RESOURCE_TYPE_AUDIO"),
         ]
         for reply in ({"resources": ["握手"]}, {"data": {"resources": ["握手"]}}):
             self.transport.responses["ResourceService"] = reply
@@ -3355,7 +3374,7 @@ class RpcDispatchTests(unittest.TestCase):
             "waist_control": "waist",
             "motion_play": ["base", "arm_l", "arm_r", "hand_l", "hand_r", "waist", "head"],
             "tts": "mouth",
-            "audio": "mouth",
+            "speaker": "mouth",
             "face_play": "head",
             "controlled_spatial": "base",
             "auto_charging": "base",
@@ -6334,12 +6353,31 @@ class SpeakerRegressionTests(unittest.TestCase):
             self.plugin.dispatch(action, {})
             self.assertIn(subscription, self.destroyed)
             self.assertIsNone(self.nodes.speaker_subscription)
-            self.assertEqual(self.plugin.dispatch("info", {}), {"state": "idle", "topic": ""})
+            self.assertEqual(self.plugin.dispatch("info", {}),
+                             {"state": "idle", "topic": "", "max_volume": 70})
         self.plugin.dispatch("start", {"input_topic": "/tts/audio"})
         self.plugin.dispatch("start", {})
         self.assertEqual(self.plugin.dispatch("info", {})["state"], "running")
         self.plugin.stop()
         self.assertEqual(self.plugin.dispatch("info", {})["state"], "idle")
+
+    def test_volume_actions_leave_the_pcm_subscription_running(self):
+        transport = RecordingTransport()
+        self.nodes.rpc = device.A3Rpc(BASE_CONFIG, transport)
+        transport.responses["HalAudioService/GetAudioVolume"] = {"audio_volume": 40}
+        bundle = DriverBundle([self.plugin])
+        bundle.dispatch("speaker", {"action": "start", "input_topic": "/tts/audio"})
+        subscription = self.nodes.speaker_subscription
+
+        result = bundle.dispatch("speaker", {"action": "set_volume", "volume": 40})
+        self.assertEqual(result["audio_volume"], 40)
+        self.assertTrue(bundle.dispatch("speaker", {"action": "mute"})["is_mute"])
+        transport.responses["HalAudioService/GetAudioVolume"] = {"is_mute": True}
+        self.assertEqual(bundle.dispatch("speaker", {"action": "unmute"})["audio_volume"], 40)
+        self.assertIs(self.nodes.speaker_subscription, subscription)
+        self.assertFalse(self.destroyed)
+        self.send()
+        self.assertEqual(len(self.nodes.speaker_pub.published), 1)
 
     def test_concurrent_starts_keep_topic_and_subscription_consistent(self):
         first_entered = threading.Event()
@@ -6396,7 +6434,7 @@ class SpeakerRegressionTests(unittest.TestCase):
         self.assertFalse(second.is_alive())
         self.assertEqual(errors, [])
         self.assertEqual(self.plugin.dispatch("info", {}),
-                         {"state": "running", "topic": "/second/audio"})
+                         {"state": "running", "topic": "/second/audio", "max_volume": 70})
         self.assertEqual([topic for topic, _ in self.nodes.core.subscriptions],
                          ["/second/audio"])
         self.plugin.dispatch("play", {})

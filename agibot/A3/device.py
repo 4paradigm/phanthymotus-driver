@@ -5033,88 +5033,6 @@ class TtsPlugin:
         raise ValueError(f"tts: unknown action {action!r}")
 
 
-class AudioPlugin:
-    """HDU audio resource listing and built-in speaker volume control."""
-
-    ACTIONS = {
-        "list": ([], "列出可用 audio 音频资源（GetResourceList audio 类）"),
-        "get_volume": ([], "查询扬声器音量和静音状态"),
-        "set_volume": (["volume"], "设置扬声器音量并解除静音"),
-        "mute": ([], "记住当前音量，将音量设为 0 并静音"),
-        "unmute": ([], "解除静音并恢复静音前的音量；无记录时沿用设备当前音量"),
-    }
-
-    def __init__(self, nodes, max_volume=VOLUME_HARD_MAX):
-        self.nodes = nodes
-        self.max_volume = max(0, min(int(max_volume), VOLUME_HARD_MAX))
-        self._volume_lock = threading.Lock()
-        self._restore_volume = None
-
-    def get_tool(self):
-        schema = action_schema(self.ACTIONS, {
-            "volume": {"type": "integer", "minimum": 0, "maximum": self.max_volume,
-                       "description": f"目标音量 0~{self.max_volume}"},
-        })
-        # 与 tts 卡共用同一扬声器 —— 同一物理通道，两个工具需互相排队。
-        schema["x-resource"] = "mouth"
-        return tool("audio", "actuator",
-                    f"查询音频资源，控制内置扬声器的音量和静音状态（音量 0~{self.max_volume}，"
-                    f"硬件上限 {VOLUME_HARD_MAX}，超限有损坏风险）", schema)
-
-    def start(self):
-        pass
-
-    def stop(self):
-        pass
-
-    def _change_mute(self, mute: bool) -> dict:
-        rpc = self.nodes.rpc
-        with self._volume_lock:
-            if mute:
-                try:
-                    level, was_muted = _builtin_volume_state(rpc.get_audio_volume())
-                except RpcError:
-                    pass  # Missing readback must not prevent a mute write.
-                else:
-                    if not was_muted or self._restore_volume is None:
-                        # Keep the snapshot even if the write loses its reply.
-                        self._restore_volume = level
-                return rpc.set_audio_volume(0, True)
-
-            current = rpc.get_audio_volume()
-            level, was_muted = _builtin_volume_state(current)
-            if was_muted:
-                restore = self._restore_volume if self._restore_volume is not None else level
-                current = rpc.set_audio_volume(min(restore, self.max_volume), False)
-            self._restore_volume = None
-            return current
-
-    def dispatch(self, action, args):
-        if action == "start":
-            return {"state": "ready"}
-        if action == "stop":
-            return {"state": "idle"}
-        if action == "info":
-            return {"state": "ready", "max_volume": self.max_volume}
-        if action == "list":
-            return {"resources": self.nodes.rpc.list_resources("audio")}
-        if action == "get_volume":
-            return self.nodes.rpc.get_audio_volume()
-        if action == "set_volume":
-            volume = args.get("volume")
-            if isinstance(volume, str) and volume.strip().isdecimal():
-                volume = int(volume)
-            _require(type(volume) is int and 0 <= volume <= self.max_volume,
-                     f"volume 必须是 0~{self.max_volume} 之间的整数")
-            with self._volume_lock:
-                response = self.nodes.rpc.set_audio_volume(volume)
-                self._restore_volume = None
-                return response
-        if action in ("mute", "unmute"):
-            return self._change_mute(action == "mute")
-        raise ValueError(f"audio: unknown action {action!r}")
-
-
 class MicPlugin:
     def __init__(self, nodes, key):
         self.nodes = nodes
@@ -5229,16 +5147,34 @@ class MicPlugin:
 
 
 class SpeakerPlugin:
-    def __init__(self, nodes):
+    """Play PCM streams and control the built-in speaker via HDU RPCs."""
+
+    ACTIONS = {
+        "list": ([], "列出可用 audio 音频资源（GetResourceList audio 类）"),
+        "get_volume": ([], "查询扬声器音量和静音状态"),
+        "set_volume": (["volume"], "设置扬声器音量并解除静音"),
+        "mute": ([], "记住当前音量，将音量设为 0 并静音"),
+        "unmute": ([], "解除静音并恢复静音前的音量；无记录时沿用设备当前音量"),
+    }
+
+    def __init__(self, nodes, max_volume=VOLUME_HARD_MAX):
         self.nodes = nodes
         self.topic = ""
         self._lock = threading.RLock()
+        self.max_volume = max(0, min(int(max_volume), VOLUME_HARD_MAX))
+        self._volume_lock = threading.Lock()
+        self._restore_volume = None
 
     def get_tool(self):
-        return tool("speaker", "actuator", "A3 扬声器（订阅 audio/pcm-16k 并输出到 AudioPlayback）",
-                    {"type": "object", "properties": {
-                        "input_topic": {"type": "string", "description": "输入音频 topic"},
-                    }}, topic_in=[{"format": "audio/pcm-16k"}])
+        schema = action_schema(self.ACTIONS, {
+            "input_topic": {"type": "string", "description": "输入音频 topic"},
+            "volume": {"type": "integer", "minimum": 0, "maximum": self.max_volume,
+                       "description": f"目标音量 0~{self.max_volume}"},
+        })
+        schema["x-resource"] = "mouth"
+        return tool("speaker", "actuator",
+                    f"A3 内置扬声器：接收 PCM 音频流，查询音频资源，调节音量和静音（音量 0~{self.max_volume}）",
+                    schema, topic_in=[{"format": "audio/pcm-16k"}])
 
     def start(self):
         pass
@@ -5248,7 +5184,45 @@ class SpeakerPlugin:
             self.nodes.speaker_stop()
             self.topic = ""
 
+    def _change_mute(self, mute: bool) -> dict:
+        rpc = self.nodes.rpc
+        with self._volume_lock:
+            if mute:
+                try:
+                    level, was_muted = _builtin_volume_state(rpc.get_audio_volume())
+                except RpcError:
+                    pass  # Missing readback must not prevent a mute write.
+                else:
+                    if not was_muted or self._restore_volume is None:
+                        # Keep the snapshot even if the write loses its reply.
+                        self._restore_volume = level
+                return rpc.set_audio_volume(0, True)
+
+            current = rpc.get_audio_volume()
+            level, was_muted = _builtin_volume_state(current)
+            if was_muted:
+                restore = self._restore_volume if self._restore_volume is not None else level
+                current = rpc.set_audio_volume(min(restore, self.max_volume), False)
+            self._restore_volume = None
+            return current
+
     def dispatch(self, action, args):
+        if action == "list":
+            return {"resources": self.nodes.rpc.list_resources("audio")}
+        if action == "get_volume":
+            return self.nodes.rpc.get_audio_volume()
+        if action == "set_volume":
+            volume = args.get("volume")
+            if isinstance(volume, str) and volume.strip().isdecimal():
+                volume = int(volume)
+            _require(type(volume) is int and 0 <= volume <= self.max_volume,
+                     f"volume 必须是 0~{self.max_volume} 之间的整数")
+            with self._volume_lock:
+                response = self.nodes.rpc.set_audio_volume(volume)
+                self._restore_volume = None
+                return response
+        if action in ("mute", "unmute"):
+            return self._change_mute(action == "mute")
         with self._lock:
             if action in ("start", "play"):
                 topic = str(args.get("input_topic") or self.topic or "").strip()
@@ -5262,7 +5236,8 @@ class SpeakerPlugin:
                 self.stop()
                 return {"state": "idle"}
             if action == "info":
-                return {"state": "running" if self.topic else "idle", "topic": self.topic}
+                return {"state": "running" if self.topic else "idle", "topic": self.topic,
+                        "max_volume": self.max_volume}
             raise ValueError(f"speaker: unknown action {action!r}")
 
 
@@ -6893,8 +6868,8 @@ def build_plugins(config, namespace, ros2):
     hand_control / head_control / waist_control (tianyi2.0/q5_bundle style).
     Card consolidation: joints merges the three joint-state streams; mc_mode
     absorbs mc_state and enforces the fixed FSM transition map; arm_control
-    absorbs arm_compliance; tts absorbs media_play; audio handles volume and
-    the audio resource list; motion_play and face_play expose their own
+    absorbs arm_compliance; tts absorbs media_play; speaker handles PCM
+    playback, volume and audio resources; motion_play and face_play expose their own
     resource-list queries; controlled_spatial merges
     mapping + navigation + relocalization + map_get (incl. the map resource
     list); spatial_map is the sensor/mapping visualization card. wakeup dropped
@@ -6965,15 +6940,15 @@ def build_plugins(config, namespace, ros2):
         plugins["motion_play"] = MotionPlayPlugin(nodes)
     if enabled("tts"):
         plugins["tts"] = TtsPlugin(nodes)
-    if enabled("audio"):
-        plugins["audio"] = AudioPlugin(nodes,
-                                        max_volume=plugins_cfg.get("audio", {}).get("max_volume", VOLUME_HARD_MAX))
     if enabled("mic"):
         plugins["mic"] = MicPlugin(nodes, "mic")
     if enabled("ext_mic"):
         plugins["ext_mic"] = MicPlugin(nodes, "ext_mic")
-    if enabled("speaker"):
-        plugins["speaker"] = SpeakerPlugin(nodes)
+    speaker_cfg = plugins_cfg.get("speaker") or {}
+    legacy_audio_cfg = plugins_cfg.get("audio") or {}
+    if speaker_cfg.get("enabled", legacy_audio_cfg.get("enabled", False)):
+        max_volume = speaker_cfg.get("max_volume", legacy_audio_cfg.get("max_volume", VOLUME_HARD_MAX))
+        plugins["speaker"] = SpeakerPlugin(nodes, max_volume=max_volume)
     if enabled("resources"):
         plugins["model"] = ModelPlugin(nodes)
     if enabled("face_play") and wrapper_cmds:
