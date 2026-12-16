@@ -39,7 +39,7 @@ Agent Core（同一主机，https://localhost:15678）
 
 ROS1 没有 DDS domain。本驱动负责 ROS1 → ROS2 消息转换，Agent Core 侧固定为 domain **42**。
 `deploy/service.yml` 使用 host 网络，并挂载、选择 `/opt/phanthy-motus/dds-local.xml`，与本机 Agent Core 的隔离传输保持一致。
-驱动镜像另带一份 2660 字节的 `/work/dds-local.xml`，仅供 `python -m kuavo_teleop.preview` 的独立预览入口按相对路径加载；正常驱动启动仍强制使用上述宿主机挂载的 profile。
+独立预览入口同样读取舰队配置 `/opt/phanthy-motus/dds-local.xml`，也可用 `FASTRTPS_DEFAULT_PROFILES_FILE` 或 `--dds-profile` 指定外部文件；缺失时在导入 ROS 前拒绝启动。镜像不再携带第二份 DDS profile。
 驱动数据面通过 WebSocket/DDS 访问机器人；安装面通过SSH分发镜像自带程序。容器不申请 `privileged`，
 不挂载Docker socket或宿主机根目录；仅挂只读DDS profile和独立可写配置目录，用于配置、SSH信任及私有凭据。
 启动前检查该 profile 是文件；缺失、误挂成目录或 RMW 配置冲突时拒绝创建 ROS2 participant。
@@ -760,7 +760,7 @@ Dockerfile 已按此布局配置，并将部署片段放入镜像 `/deploy/servi
 并条件补充openssh-client/sshpass，分别用于DDS participant、遥测/图像及跨机自动部署。不安装本地 ROS2 `geometry_msgs`：
 厂商 ROS1 `Twist` 是 rosbridge JSON 消息，由机器人侧解析。
 Python 依赖仅为配置解析用 PyYAML 和连接 rosbridge 用 websocket-client，不安装完整厂商 SDK。
-新增三个 `COPY` 来源的文件内容合计 229113 字节（遥操包 141359、共用示教工作台 85094、独立预览用 DDS profile 2660）。这是源文件体积，不含镜像层元数据和压缩；前两项供新卡运行，profile 仅供独立预览 CLI，生产入口读取宿主机挂载。
+遥操包和共用示教工作台属于新增运行源码；共用包位于 `common/skill_workbench`，随两款驱动已有的 `COPY common/` 入镜像。库瓦索不引用 G1 目录，也不重复复制工作台或 DDS profile。源码文件体积与压缩镜像层大小不同，最终镜像增量须构建后测量。
 这些是运行所需的依赖；实际基础镜像是否已提供及最终镜像增量仍需容器构建核实，不能用离线测试替代。
 本地仅构建、不推送的示例（从仓库根目录运行）：
 

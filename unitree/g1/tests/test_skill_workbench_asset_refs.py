@@ -9,7 +9,7 @@ from unittest.mock import Mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
-from skill_workbench.service import ASSET_SCHEMA, TeachingPlugin
+from common.skill_workbench.service import ASSET_SCHEMA, TeachingPlugin
 
 
 class AssetReferenceTest(unittest.TestCase):

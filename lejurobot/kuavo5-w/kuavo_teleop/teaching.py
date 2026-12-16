@@ -2,29 +2,14 @@
 from __future__ import annotations
 
 import hashlib
-import importlib.util
 import math
 import os
 from pathlib import Path
-import sys
 import threading
 import time
 from uuid import uuid4
 
-# Images copy the canonical workbench through build_context_extras. Source-tree
-# execution loads that same package without importing any G1 motion controllers.
-try:
-    from skill_workbench import TeachingPlugin
-except ModuleNotFoundError as exc:
-    if exc.name != "skill_workbench":
-        raise
-    path = Path(__file__).resolve().parents[3] / "unitree/g1/skill_workbench/__init__.py"
-    spec = importlib.util.spec_from_file_location("skill_workbench", path,
-                                                submodule_search_locations=[str(path.parent)])
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
-    TeachingPlugin = module.TeachingPlugin
+from common.skill_workbench import TeachingPlugin
 
 from .model import ARM_NAMES, SIDES
 from .teach import (COMPLETION_TIMEOUT, MAX_BYTES, Player, Recorder, SCHEMA, checked_playback_frames, check_playback_duration,

@@ -587,6 +587,19 @@ class DriverContractTests(unittest.TestCase):
         self.bundle.close()
         self.assertFalse(plugin.session.running)
         self.assertTrue(buses[0].closed)
+
+    def test_teleop_stop_failures_do_not_skip_remaining_bundle_cleanup(self):
+        control = self.enable_preview_teaching_cards()
+        teaching = next(p for p in self.bundle.plugins if p.PREFIX == 'kuavo5w_teaching')
+        with patch.object(control, 'stop', side_effect=RuntimeError('teleop_transport_stop_timeout')), \
+                patch.object(teaching, 'stop', side_effect=RuntimeError('teaching_stop_failed')), \
+                patch.object(self.bundle.state, 'close', wraps=self.bundle.state.close) as state, \
+                patch.object(self.bundle.spatial_map, 'close', wraps=self.bundle.spatial_map.close) as mapping, \
+                patch.object(self.bundle.spatial, 'close', wraps=self.bundle.spatial.close) as spatial, \
+                patch.object(self.bundle.tracker, 'close', wraps=self.bundle.tracker.close) as tracker:
+            self.bundle.close()
+            for close in (state, mapping, spatial, tracker):
+                close.assert_called_once()
         self.assertEqual(self.ros.published, [])
         self.assertEqual(self.ros.sent_services, [])
 

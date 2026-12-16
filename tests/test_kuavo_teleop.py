@@ -916,7 +916,7 @@ class TeachingCardTest(unittest.TestCase):
         from kuavo_teleop.teaching import KuavoTeachingAdapter
         with tempfile.TemporaryDirectory() as folder:
             plugin, bundle = self.make(folder)
-            from skill_workbench import TeachingPlugin
+            from common.skill_workbench import TeachingPlugin
             schema = plugin.get_tool()['inputSchema']
             public = schema['x-action-params']
             self.assertEqual(set(public), {'start', 'info', 'preview', 'run', 'stop', 'import', 'export'})
@@ -1248,6 +1248,37 @@ class ModelTest(unittest.TestCase):
 
 
 class PluginTest(unittest.TestCase):
+    def test_failed_bus_close_is_detached_and_retried_before_restart(self):
+        buses = []
+        class Bus:
+            def __init__(self, *args):
+                self.stuck = True
+                self.calls = 0
+                buses.append(self)
+            def start(self): pass
+            def status(self): return {'state': 'running'}
+            def close(self):
+                self.calls += 1
+                if self.stuck:
+                    raise RuntimeError('teleop_transport_stop_timeout')
+        plugin = self.make(Bus)
+        plugin.dispatch('start', {'input_topic': '/teleop/command'})
+        first = buses[0]
+        self.assertEqual(plugin.dispatch('stop', {})['error'], 'teleop_transport_stop_timeout')
+        self.assertIsNone(plugin._bus)
+        self.assertIs(plugin._retired_bus, first)
+        self.assertTrue(plugin.dispatch('info', {})['cleanup_pending'])
+        self.assertEqual(plugin.dispatch('start', {'input_topic': '/teleop/command'})['error'],
+                         'teleop_transport_stop_timeout')
+        self.assertEqual(len(buses), 1)
+        first.stuck = False
+        self.assertNotIn('error', plugin.dispatch('start', {'input_topic': '/new'}))
+        self.assertEqual(len(buses), 2)
+        self.assertIsNone(plugin._retired_bus)
+        self.assertFalse(plugin.dispatch('info', {})['cleanup_pending'])
+        buses[1].stuck = False
+        plugin.stop()
+
     def test_prepare_without_live_executor_returns_a_clear_error_without_traceback(self):
         plugin = KuavoTeleopPlugin({'mode': 'preview'}, 'test', None)
         with patch('kuavo_teleop.LOGGER.exception') as log:
@@ -1478,6 +1509,15 @@ class PluginTest(unittest.TestCase):
 
 
 class WireAndOfflineTest(unittest.TestCase):
+    def test_preview_requires_external_dds_profile_before_importing_ros(self):
+        import os
+        env = dict(os.environ, PYTHONPATH=f'{ROOT}:{DRIVER}')
+        result = subprocess.run([sys.executable, '-m', 'kuavo_teleop.preview',
+            '--dds-profile', '/missing/fleet-profile.xml'], env=env, cwd=ROOT,
+            text=True, capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('missing_fleet_dds_profile', result.stderr)
+        self.assertNotIn('No module named', result.stderr)
     def test_repeated_tick_failures_are_sampled_and_status_retains_latest_error(self):
         context = types.SimpleNamespace(get_domain_id=lambda: 42)
         session = types.SimpleNamespace(input_topic='/teleop/command', set_execution=Mock(),

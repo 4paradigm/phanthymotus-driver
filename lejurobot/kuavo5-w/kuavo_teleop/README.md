@@ -36,6 +36,8 @@
 
 本卡占用 `arms`、`lower_body`、`base`。不要同时启动其他运动卡或官方 VR 控制链路。首轮真机使用时，应先小幅移动逐项确认左右臂方向、实际跟随与松握行为。
 
+关闭 transport 超时时，当前绑定会被清除，`info.cleanup_pending` 标为 true。后续 `stop` 或 `start` 会重试回收；旧线程确认退出前不会创建第二个 ROS transport。单张遥操或示教卡关闭失败不会中断整个驱动其余组件的清理。
+
 ## 验证
 
 仓库根目录：
@@ -50,7 +52,9 @@ PYTHONPYCACHEPREFIX=/tmp/kuavo-pycache python3 -m unittest discover -s tests -p 
 
 ```sh
 docker build -f tools/kuavo-teleop-preview.Dockerfile -t kuavo-teleop-preview:test .
-docker run --rm --network none --read-only --tmpfs /tmp kuavo-teleop-preview:test
+docker run --rm --network none --read-only --tmpfs /tmp \
+  --mount type=bind,src=/opt/phanthy-motus/dds-local.xml,dst=/opt/phanthy-motus/dds-local.xml,readonly \
+  kuavo-teleop-preview:test
 ```
 
 这些替身测试无法代替 PICO、ROS1 控制器与真机的现场验收。

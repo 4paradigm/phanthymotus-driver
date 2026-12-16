@@ -29,6 +29,9 @@ def main(argv=None):
     parser.add_argument("--input-topic", default="/teleop/command")
     parser.add_argument("--status-period", type=float, default=1., help="JSON status interval, seconds")
     parser.add_argument("--duration", type=float, help="Optional integration-check duration, seconds")
+    parser.add_argument("--dds-profile", type=Path,
+                        default=os.environ.get('FASTRTPS_DEFAULT_PROFILES_FILE', '/opt/phanthy-motus/dds-local.xml'),
+                        help="Fleet loopback-only FastDDS profile (or FASTRTPS_DEFAULT_PROFILES_FILE)")
     args = parser.parse_args(argv)
     try:
         validate_topic(args.input_topic)
@@ -41,9 +44,9 @@ def main(argv=None):
 
     # Match the existing device Driver's loopback-only FastDDS profile. There is
     # no domain-0 context or body controller in this process.
-    profile = Path(__file__).resolve().parents[1] / "dds-local.xml"
+    profile = args.dds_profile
     if not profile.is_file():
-        raise RuntimeError("missing_local_dds_profile")
+        raise RuntimeError("missing_fleet_dds_profile:" + str(profile))
     os.environ["FASTRTPS_DEFAULT_PROFILES_FILE"] = str(profile)
     os.environ["RMW_IMPLEMENTATION"] = "rmw_fastrtps_cpp"
 
