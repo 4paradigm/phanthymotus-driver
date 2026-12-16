@@ -1,15 +1,17 @@
-"""Teaching orchestration. Adapters retain ownership of robot safety and motion.
+"""A3 teaching orchestration. The adapter owns motion requests and completion.
 
 An asset is a reference to a complete, checksum-bound recording, not a learned
 policy. Trials and user effect confirmation authorize publication, never future
 motion. Each run goes through the adapter's fresh preview/confirmation gate.
 """
 import copy
+from contextlib import contextmanager
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import secrets
 import stat
 import tempfile
 import threading
@@ -17,10 +19,38 @@ import time
 from uuid import uuid4
 
 from common.vendor_runtime import action_schema, tool
-from .package import pack, read_package, SCHEMA as PACKAGE_SCHEMA
+from agibot.A3.teleop_replay import MAX_SPEED_SCALE, MIN_SPEED_SCALE, validate_speed_scale
+from common.skill_workbench.package import pack, read_package, SCHEMA as PACKAGE_SCHEMA, SKILL_FIELDS
 
 PROTOCOL = "motus.workbench/1"
 ASSET_SCHEMA = "motus.teaching.asset/1"
+
+
+class _RecordingInUse(ValueError):
+    pass
+
+
+@contextmanager
+def _atomic_output(path, prefix, mode="w", encoding=None):
+    fd, temp = tempfile.mkstemp(prefix=prefix, dir=path.parent)
+    try:
+        with os.fdopen(fd, mode, encoding=encoding) as stream:
+            yield stream
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temp, path)
+    finally:
+        if os.path.exists(temp):
+            os.unlink(temp)
+
+
+def _read_manifest(path, error, encoding=None):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "r", encoding=encoding) as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_size > 32768:
+            raise ValueError(error)
+        return json.load(stream)
 
 
 class TeachingPlugin:
@@ -33,6 +63,7 @@ class TeachingPlugin:
         self.closed = False
         self.observer = None
         self.record_started = None
+        self.delete_preview = self.overwrite_preview = None
         self.boot_id = uuid4().hex
 
     def start(self):
@@ -58,33 +89,25 @@ class TeachingPlugin:
             "effect_confirmed": {"type": "boolean", "description": "用户已观察并确认本次试运行的效果"},
             "package": {"type": "string", "format": "file", "accept": ".motus-skill,.zip",
                         "uploadTo": "mcp", "description": "选择动作包，上传至当前设备后导入；不会执行动作"},
-            **{key: {"type": "string"} for key in ("name", "description", "conditions", "phrase")},
+            **{key: {"type": "string"} for key in SKILL_FIELDS},
+            "speed_scale": {"type": "number", "minimum": MIN_SPEED_SCALE, "maximum": MAX_SPEED_SCALE, "default": 1.,
+                            "description": "本次回放倍速，0.5 到 2 倍。更改初始倍速后请重新预览。"},
         }
-        confirmation = ["execute", "preview_id", "workspace_clear", "take_control"]
-        actions = {
+        # 工作台使用完整动作列表，画布参数表只公开以下七项。
+        actions = ["start", "info", "ui", "new", "check", "begin", "record", "finish", "inspect", "trial",
+                   "save", "run", "preview", "stop", "package_definition", "export", "import", "draft_list",
+                   "draft_open", "name_recording", "delete_recording"]
+        schema = action_schema({
             "start": ([], "准备示教扩展，不连接或移动机器人"),
             "info": ([], "读取示教进度和运行完成结果"),
-            "ui": ([], "打开网页示教工作台"),
-            "new": (["filename"], "创建示教草稿，或重新验证一条已有录制"),
-            "check": ([], "用户请求检查反馈和设备准备条件，不移动机器人"),
-            "begin": (["draft_id", *confirmation], "预览或确认开始遥操"),
-            "record": (["draft_id"], "录制机器人实际执行的遥操目标"),
-            "finish": (["draft_id"], "结束录制及遥操，等待完整落盘"),
-            "inspect": (["draft_id"], "预览录制并比较当前姿态与回放起点"),
-            "trial": (["draft_id", *confirmation], "预览或确认试运行当前录制"),
-            "save": (["draft_id", "name", "description", "conditions", "phrase", "effect_confirmed"], "试运行成功且用户确认效果后保存技能"),
-            "run": (["asset_id", *confirmation], "执行已保存技能。先预览并确认本次路径与双臂接管。running 表示已提交。"),
-            "preview": (["asset_id"], "只读预览技能，返回本次执行所需的预览编号和确认参数"),
+            "preview": (["asset_id", "speed_scale"], "只读预览技能，返回本次执行所需的预览编号和确认参数"),
+            "run": (["asset_id", "execute", "preview_id", "workspace_clear", "take_control", "speed_scale"],
+                    "执行已保存技能。先预览并确认本次路径与双臂接管。running 表示已提交。"),
             "stop": ([], "请求原控制器停止，读取 info 确认完成结果"),
-            "package_definition": (["asset_id"], "读取当前版本的技能调用说明，不执行动作"),
-            "export": (["asset_id"], "在设备保存完整动作包并返回文件路径，不执行动作"),
             "import": (["package"], "检查上传的动作包并创建待验证草稿；随后打开录制技能继续试运行"),
-            "draft_list": ([], "列出本机待验证导入"),
-            "draft_open": (["draft_id"], "继续验证导入草稿，不执行动作"),
-            "name_recording": (["draft_id", "name", "execute", "preview_id"], "命名当前录制，重名时可确认覆盖"),
-            "delete_recording": (["filename", "execute", "preview_id"], "预览或确认删除未被技能引用的录制"),
-        }
-        schema = action_schema(actions, fields)
+            "export": (["asset_id"], "在设备保存完整动作包并返回文件路径，不执行动作"),
+        }, fields)
+        schema["properties"]["action"]["enum"] = actions
         schema["additionalProperties"] = False
         schema["x-resource"] = self.adapter.resources
         schema["x-hooks"] = {"on_interrupt_motion": {"action": "stop"}}
@@ -96,15 +119,13 @@ class TeachingPlugin:
         schema["properties"]["action"]["oneOf"] = [
             {"const": a, "title": {"ui": "录制技能", "run": "运行技能", "import": "导入动作包",
                                     "export": "导出动作包"}.get(a, a)} for a in actions]
-        # Recording authoring stays in the workbench; file import/export also
-        # use the ordinary canvas/LLM argument form.
-        public = ["start", "info", "preview", "run", "stop", "import", "export"]
-        schema["x-action-params"] = {a: schema["x-action-params"][a] for a in public}
         schema["x-action-params"]["preview"]["required"] = ["asset_id"]
         schema["x-action-params"]["run"]["required"] = ["asset_id", "execute", "preview_id"]
         schema["x-action-params"]["import"]["required"] = ["package"]
         schema["x-action-params"]["export"]["required"] = ["asset_id"]
-        return [tool(self.name, "actuator", self.adapter.title, schema)]
+        description = ("A3 双臂示教技能。回放前在 preview 和 run 中指定相同的 speed_scale，默认 1 倍。"
+                       "实际倍速受轨迹限速约束，回放开始后保持不变。")
+        return [tool(self.name, "actuator", description, schema)]
 
     def _validate(self, action, args):
         schema = self.get_tools()[0]["inputSchema"]
@@ -115,9 +136,10 @@ class TeachingPlugin:
                 continue
             prop = schema["properties"].get(key)
             if prop is None or (prop["type"] == "boolean" and type(value) is not bool) or (
-                    prop["type"] == "integer" and type(value) is not int) or (
                     prop["type"] == "string" and (not isinstance(value, str) or len(value) > 4000)):
                 raise ValueError("invalid_teaching_argument_" + key)
+        if "speed_scale" in args:
+            validate_speed_scale(args["speed_scale"])
 
     def _current(self, args):
         if not self.draft or args.get("draft_id") != self.draft["id"]:
@@ -140,25 +162,14 @@ class TeachingPlugin:
         value = copy.deepcopy(self.draft)
         value['recording'] = {k: value['recording'][k] for k in ('filename', 'sha256', 'binding')}
         value['boot_id'] = self.boot_id
-        fd, temp = tempfile.mkstemp(prefix='.draft-', dir=directory)
-        try:
-            with os.fdopen(fd, 'w') as stream:
-                json.dump(value, stream, ensure_ascii=False, allow_nan=False)
-                stream.flush(); os.fsync(stream.fileno())
-            os.replace(temp, path)
-        finally:
-            if os.path.exists(temp): os.unlink(temp)
+        with _atomic_output(path, ".draft-") as stream:
+            json.dump(value, stream, ensure_ascii=False, allow_nan=False)
 
     def _load_draft(self, ident):
         if not isinstance(ident, str) or not re.fullmatch('[a-f0-9]{32}', ident):
             raise ValueError('invalid_draft_id')
         path = self.directory / 'drafts' / (ident+'.json')
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        with os.fdopen(fd) as stream:
-            info = os.fstat(stream.fileno())
-            if not stat.S_ISREG(info.st_mode) or info.st_size > 32768:
-                raise ValueError('invalid_import_draft')
-            draft = json.load(stream)
+        draft = _read_manifest(path, "invalid_import_draft")
         if draft.get('id') != ident or not draft.get('imported'):
             raise ValueError('invalid_import_draft')
         if draft.get('boot_id') != self.boot_id or (draft.get('trial') or {}).get('status') == 'running':
@@ -219,7 +230,8 @@ class TeachingPlugin:
     def _play(self, recording, args, purpose, draft_id=None):
         if self.pending:
             raise RuntimeError("robot_busy_wait_for_completion")
-        result = self.adapter.play(recording["filename"], args)
+        # 交给控制器的校验和必须来自刚验证过的同一份录制。
+        result = self.adapter.play(recording["filename"], dict(args, _validated_recording=recording))
         if result.get("state") == "running":
             # Only the play reply may carry the completion gate's response mark.
             # Concurrent info calls include the draft and must never release it.
@@ -250,17 +262,14 @@ class TeachingPlugin:
                 execution_arguments={"asset_id": args["asset_id"], "execute": True,
                                      "preview_id": result["preview_id"], "workspace_clear": False, "take_control": False},
             )
+            if "speed_scale" in args:
+                result["execution_arguments"]["speed_scale"] = args["speed_scale"]
         return result
 
     def _asset_metadata(self, asset_id):
         if not isinstance(asset_id, str) or not re.fullmatch(r"[a-f0-9]{32}", asset_id):
             raise ValueError("invalid_teaching_asset_id")
-        fd = os.open(self.directory / (asset_id + ".json"), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        with os.fdopen(fd, "r", encoding="utf-8") as stream:
-            info = os.fstat(stream.fileno())
-            if not stat.S_ISREG(info.st_mode) or info.st_size > 32768:
-                raise ValueError("invalid_teaching_asset")
-            asset = json.load(stream)
+        asset = _read_manifest(self.directory / (asset_id + ".json"), "invalid_teaching_asset", encoding="utf-8")
         if asset.get("schema") != ASSET_SCHEMA or asset.get("id") != asset_id or asset.get("adapter") != self.name:
             raise ValueError("incompatible_teaching_asset")
         return asset
@@ -281,7 +290,7 @@ class TeachingPlugin:
         if args.get("effect_confirmed") is not True:
             raise ValueError("user_effect_confirmation_required")
         metadata = {}
-        for key, limit in (("name", 100), ("description", 1000), ("conditions", 1000), ("phrase", 200)):
+        for key, limit in SKILL_FIELDS.items():
             value = args.get(key, "").strip()
             if key in ("description", "phrase") and not value:
                 value = metadata["name"]
@@ -299,16 +308,8 @@ class TeachingPlugin:
                  "metadata": metadata, "trial": draft["trial"], "effect_confirmed": True,
                  "created_at": time.time(), "skill": skill}
         self.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-        fd, path = tempfile.mkstemp(prefix=".asset-", dir=self.directory)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as stream:
-                json.dump(asset, stream, ensure_ascii=False, allow_nan=False)
-                stream.flush()
-                os.fsync(stream.fileno())
-            os.replace(path, self.directory / (asset_id + ".json"))
-        finally:
-            if os.path.exists(path):
-                os.unlink(path)
+        with _atomic_output(self.directory / (asset_id + ".json"), ".asset-", encoding="utf-8") as stream:
+            json.dump(asset, stream, ensure_ascii=False, allow_nan=False)
         draft["saved"] = asset
         self._persist_draft()
         return {"skill": skill, "asset_id": asset_id}
@@ -343,14 +344,187 @@ class TeachingPlugin:
             "attachment": {"schema": PACKAGE_SCHEMA, "tool": self.name, "asset_id": asset_id},
         }
 
+    def _check_references(self, filename):
+        if self.adapter.capture and self.adapter.capture[2] == filename:
+            raise _RecordingInUse("请先点击「结束录制」取回这段轨迹。")
+        # Read only the small manifests, never deserialize every referenced trajectory.
+        for directory, read in ((self.directory, self._asset_metadata),
+                                (self.directory / "drafts", self._load_draft)):
+            for path in directory.glob("*.json"):
+                if read(path.stem)["recording"]["filename"] == filename:
+                    raise _RecordingInUse("录制已被保存的技能或待验证动作引用，不能改名、覆盖或删除。")
+
+    def _name_conflict(self, args, clip, identity):
+        """Bind explicit overwrite consent to the exact source, destination and draft."""
+        store = self.adapter.store
+        name = args.get("name")
+        matches = store.conflicts(clip["filename"], name)
+        if store.title(clip["filename"]) == name.strip():
+            matches = []
+        confirming = args.get("execute") is True
+        expired = "覆盖确认已失效，请重新输入录制名称。"
+        if confirming:
+            preview = self.overwrite_preview
+            if not preview or args.get("preview_id") != preview[0]:
+                raise ValueError(expired)
+        self.overwrite_preview = None
+        if confirming and len(matches) != 1:
+            raise ValueError(expired)
+        if not matches:
+            return None
+        conflict = {"conflict": True, "name": name.strip(), "executed": False}
+        if len(matches) != 1:
+            return {**conflict, "reason": "已有多段同名录制，无法确定要覆盖的文件，请更改名字。"}
+        target, = matches
+        try:
+            self._check_references(target)
+        except _RecordingInUse as exc:
+            if confirming:
+                raise
+            return {**conflict, "reason": str(exc)}
+        target_identity = store.identity(target)
+        original = store.inspect(target)
+        signature = (args["draft_id"], name, clip["filename"], identity, clip["sha256"],
+                     target, target_identity, original["sha256"])
+        if not confirming:
+            token = secrets.token_hex(16)
+            self.overwrite_preview = token, time.monotonic() + 60, signature
+            return {**conflict, "filename": target, "preview_id": token,
+                    "duration_seconds": original["duration_seconds"], "frames": original["frames"]}
+        if time.monotonic() >= preview[1] or signature != preview[2]:
+            raise ValueError(expired)
+        return {"target": target, "identity": target_identity}
+
+    def _manage_recording(self, action, args):
+        self._idle()
+        store, control = self.adapter.store, self.adapter.control
+        renaming = action == "name_recording"
+        draft = self._current(args) if renaming else self.draft or {}
+        current = draft.get("recording") or {}
+        filename = current.get("filename") if renaming else args.get("filename")
+        if not filename:
+            raise ValueError("complete_recording_required")
+        selected = current.get("filename") == filename
+        if selected and (draft.get("saved") or draft.get("imported")):
+            raise ValueError("录制已被技能或导入动作引用。")
+        identity = store.identity(filename)
+        self._check_references(filename)
+        clip = store.inspect(filename)
+        if selected and current["sha256"] != clip["sha256"]:
+            raise ValueError("recording_changed_record_again")
+        if renaming:
+            replace = self._name_conflict(args, clip, identity)
+            if replace and replace.get("conflict"):
+                return replace
+        else:
+            signature = (filename, identity, clip["sha256"], draft.get("id"))
+            if args.get("execute") is not True:
+                token = secrets.token_hex(16)
+                self.delete_preview = token, time.monotonic() + 60, signature
+                return {"filename": filename, "name": store.title(filename), "preview_id": token,
+                        "duration_seconds": clip["duration_seconds"], "frames": clip["frames"], "executed": False}
+            preview, self.delete_preview = self.delete_preview, None
+            if (not preview or args.get("preview_id") != preview[0] or time.monotonic() >= preview[1]
+                    or signature != preview[2]):
+                raise ValueError("删除确认已失效，请重新选择录制。")
+        # Serialize the final file operation with direct Control play requests.
+        # Keep the large checksum read outside the controller's lock.
+        with control.lock:
+            if (control.last_action or {}).get("status") == "running":
+                raise ValueError("robot_busy_wait_for_completion")
+            if renaming:
+                if replace:
+                    new = store.overwrite(filename, replace["target"], identity, replace["identity"])
+                else:
+                    new = store.rename(filename, args.get("name"), identity)
+                current.update(filename=new, name=store.title(new))
+            else:
+                store.delete(filename, identity)
+                if selected:
+                    self.draft = self.record_started = None
+            latest = (control.last_recording or {}).get("filename")
+            if latest == filename:
+                control.last_recording = dict(control.last_recording, filename=new) if renaming else None
+            elif renaming and replace and latest == new:
+                # 保存的轨迹只包含合并后的帧，无法还原原始发送和过渡帧各自的数量。
+                control.last_recording = {"filename": new, "complete": True, "active": False, "paused": False,
+                                          "reason": "recording_overwritten", "frames": clip["frames"],
+                                          "duration_s": clip["duration_s"]}
+        self.adapter.preview = self.delete_preview = self.overwrite_preview = None
+        if renaming:
+            return {"filename": new, "name": current["name"], "overwritten": bool(replace)}
+        return {"filename": filename, "deleted": True}
+
+    def _switch_draft(self, action, args):
+        if action == "new":
+            if self.closed:
+                raise RuntimeError("teaching_service_closed")
+            if args.get("filename"):
+                self._idle()
+            else:
+                status = self.adapter.info()
+                if self.pending or not status.get("can_prepare", not status["busy"]):
+                    raise RuntimeError("robot_busy_wait_for_completion")
+            recording = self.adapter.inspect(args["filename"]) if args.get("filename") else None
+            self._persist_draft()
+            self.draft = {"id": uuid4().hex, "recording": recording, "trial": None}
+            self.record_started = None
+            return copy.deepcopy(self.draft)
+
+        self._idle()
+        if self.draft and self.draft.get("recording") and not self.draft.get("saved") and not self.draft.get("imported"):
+            raise ValueError("finish_or_discard_current_draft_before_import")
+        if action == "draft_open":
+            self._persist_draft()
+            draft = self._load_draft(args.get('draft_id'))
+            draft['recording'] = self._recording(draft)
+            self.draft = draft
+            return {'draft': copy.deepcopy(draft)}
+
+        manifest, data = read_package(args.get("package"))
+        reused = self._validated_package(manifest, data)
+        if reused:
+            # Re-enter the same save/import path in the host. The
+            # already-verified device asset is reused, never the
+            # untrusted validation claimed by an incoming package.
+            asset, recording = self._read_asset(reused['asset_id'])
+            self._persist_draft()
+            self.draft = {'id': asset['id'], 'recording': recording, 'trial': asset['trial'],
+                          'saved': asset}
+            return {**reused, 'executed': False,
+                    'next_step': '已复用本机验证记录。选择「录制技能」打开工作台，保存到当前技能库。'}
+        self._persist_draft()
+        recording = self.adapter.import_recording(manifest, data)
+        self.draft = {"id": uuid4().hex, "recording": recording, "trial": None,
+                      "imported": {"metadata": manifest["skill"], "compatibility": manifest["compatibility"]}}
+        self.record_started = None
+        self._persist_draft()
+        return {"draft": copy.deepcopy(self.draft), "requires_local_trial": True, "installed": False,
+                "executed": False, "next_step": "选择「录制技能」打开工作台，检查并试运行；导入尚未执行动作。"}
+
     def dispatch(self, action, args):
-        self._validate(action, args)
+        # 画布切换动作后可能仍带有隐藏的倍速字段。
+        if "speed_scale" in args and action not in ("preview", "run", "trial"):
+            args = {key: value for key, value in args.items() if key != "speed_scale"}
+        switch_draft = action in ("new", "draft_open", "import")
+        edit_recording = action in ("name_recording", "delete_recording")
+        validate_locked = switch_draft or edit_recording or action == "record"
+        if not validate_locked:
+            self._validate(action, args)
         # Stop must remain reachable while file validation or a slow read is in progress.
         if action == "stop":
             return self.adapter.stop()
         if action == "ui":
             return {"protocol": PROTOCOL, "html": Path(__file__).with_name("workbench.html").read_text(encoding="utf-8")}
         with self.lock:
+            if validate_locked:
+                self._validate(action, args)
+            if switch_draft:
+                result = self._switch_draft(action, args)
+                # 只有切换成功才清除原草稿的自动落盘记录和待确认操作。
+                self.adapter.capture = None
+                self.delete_preview = self.overwrite_preview = None
+                return result
             if action == 'draft_list':
                 drafts = []
                 for path in (self.directory / 'drafts').glob('*.json'):
@@ -361,15 +535,6 @@ class TeachingPlugin:
                     except (ValueError, KeyError, OSError):
                         continue
                 return {'drafts': drafts}
-            if action == 'draft_open':
-                self._idle()
-                if self.draft and self.draft.get('recording') and not self.draft.get('saved') and not self.draft.get('imported'):
-                    raise ValueError('finish_or_discard_current_draft_before_import')
-                self._persist_draft()
-                draft = self._load_draft(args.get('draft_id'))
-                draft['recording'] = self._recording(draft)
-                self.draft = draft
-                return {'draft': copy.deepcopy(draft)}
             if action == "package_definition":
                 asset, _ = self._read_asset(args.get("asset_id"))
                 return {"skill": self._skill_definition(asset["id"], asset["metadata"])}
@@ -380,40 +545,11 @@ class TeachingPlugin:
                 directory = self.directory / 'exports'
                 directory.mkdir(parents=True, exist_ok=True, mode=0o700)
                 path = directory / (asset['id'] + '.motus-skill')
-                fd, temp = tempfile.mkstemp(prefix='.package-', dir=directory)
-                try:
-                    with os.fdopen(fd, 'wb') as stream:
-                        stream.write(data); stream.flush(); os.fsync(stream.fileno())
-                    os.replace(temp, path)
-                finally:
-                    if os.path.exists(temp): os.unlink(temp)
+                with _atomic_output(path, ".package-", "wb") as stream:
+                    stream.write(data)
                 return {'path': str(path.resolve()), 'bytes': len(data), 'sha256': hashlib.sha256(data).hexdigest(),
                         'manifest': manifest, 'executed': False,
                         'message': '动作包已保存在设备。此路径属于设备容器，网页不会自动下载或上传技能广场。'}
-            if action == "import":
-                self._idle()
-                if self.draft and self.draft.get("recording") and not self.draft.get("saved") and not self.draft.get('imported'):
-                    raise ValueError("finish_or_discard_current_draft_before_import")
-                manifest, data = read_package(args.get("package"))
-                reused = self._validated_package(manifest, data)
-                if reused:
-                    # Re-enter the same save/import path in the host. The
-                    # already-verified device asset is reused, never the
-                    # untrusted validation claimed by an incoming package.
-                    asset, recording = self._read_asset(reused['asset_id'])
-                    self._persist_draft()
-                    self.draft = {'id': asset['id'], 'recording': recording, 'trial': asset['trial'],
-                                  'saved': asset}
-                    return {**reused, 'executed': False,
-                            'next_step': '已复用本机验证记录。选择「录制技能」打开工作台，保存到当前技能库。'}
-                self._persist_draft()
-                recording = self.adapter.import_recording(manifest, data)
-                self.draft = {"id": uuid4().hex, "recording": recording, "trial": None,
-                              "imported": {"metadata": manifest["skill"], "compatibility": manifest["compatibility"]}}
-                self.record_started = None
-                self._persist_draft()
-                return {"draft": copy.deepcopy(self.draft), "requires_local_trial": True, "installed": False,
-                        "executed": False, "next_step": "选择「录制技能」打开工作台，检查并试运行；导入尚未执行动作。"}
             if action == "info":
                 status = self.adapter.info()
                 try:
@@ -437,21 +573,19 @@ class TeachingPlugin:
                 return {"state": "ready", "executed": False}
             if action == "check":
                 return self.adapter.check()
-            if action == "new":
-                if args.get("filename"):
-                    self._idle()
-                else:
-                    status = self.adapter.info()
-                    if self.pending or not status.get("can_prepare", not status["busy"]):
-                        raise RuntimeError("robot_busy_wait_for_completion")
-                recording = self.adapter.inspect(args["filename"]) if args.get("filename") else None
-                self._persist_draft()
-                self.draft = {"id": uuid4().hex, "recording": recording, "trial": None}
-                self.record_started = None
-                return copy.deepcopy(self.draft)
             if action in ("preview", "run"):
                 return self._run(dict(args, execute=False) if action == "preview" else args)
+            if edit_recording:
+                return self._manage_recording(action, args)
             draft = self._current(args)
+            if action == "record":
+                if draft.get("recording") or draft.get("saved"):
+                    raise ValueError("已有录制，请点「重新录制」创建新草稿。")
+                # 空草稿绑定实际接受录制请求的会话，允许遥操重启后继续录制。
+                result = self.adapter.record()
+                draft["teleop_id"] = self.adapter.capture[0]
+                self.record_started = time.monotonic()
+                return result
             if action == "save":
                 return self._save(draft, args)
             if action == "inspect":

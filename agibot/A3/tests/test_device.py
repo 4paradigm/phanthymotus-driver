@@ -587,9 +587,11 @@ class ToolInventoryTests(unittest.TestCase):
     def test_image_packages_local_teaching_workbench(self):
         manifest = yaml.safe_load((DEVICE_DIR / "driver.yaml").read_text())
         self.assertEqual(manifest["build_context_extras"], ["../../common"])
-        for filename in ("__init__.py", "service.py", "package.py", "workbench.html"):
+        self.assertTrue((REPO_ROOT / "common/skill_workbench/package.py").is_file())
+        for filename in ("__init__.py", "service.py", "workbench.html"):
             self.assertTrue((DEVICE_DIR / "skill_workbench" / filename).is_file())
         dockerfile = (DEVICE_DIR / "Dockerfile").read_text()
+        self.assertIn("COPY common/ /work/common/", dockerfile)
         self.assertIn("COPY skill_workbench/ /work/agibot/A3/skill_workbench/", dockerfile)
         copied = {source for line in dockerfile.splitlines()
                   if line.startswith("COPY ") and line.endswith("/work/agibot/A3/")

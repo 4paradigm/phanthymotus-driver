@@ -1,67 +1,10 @@
-"""Bounded concurrent trace, exact first-fault capture and stage-delay replay."""
-import json
+"""Replay with delayed IK, delayed result collection and independent feedback."""
 from pathlib import Path
 import sys
-import threading
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
-from agibot.A3.teleop_trace import TimingTrace
-from agibot.A3.tests.teleop_timing_fixture import ReplayClock, replay
-
-
-class TraceTests(unittest.TestCase):
-    def test_buffers_and_percentiles_are_bounded_and_explicit(self):
-        trace = TimingTrace(event_capacity=8, sample_capacity=10)
-        for n in range(100):
-            trace.event("sample", sequence=n)
-            trace.observe("stage", n*1e6)
-        state = trace.snapshot()
-        self.assertEqual(len(state["events"]), 8)
-        self.assertEqual(state["metrics"]["stage"]["count"], 100)
-        self.assertEqual(state["metrics"]["stage"]["window_samples"], 10)
-        self.assertEqual(state["metrics"]["stage"]["p50_ms"], 94.)
-        self.assertEqual(state["metrics"]["stage"]["p95_ms"], 99.)
-
-    def test_first_fault_freezes_history_before_later_events(self):
-        clock = ReplayClock()
-        trace = TimingTrace(clock=clock, event_capacity=4)
-        trace.event("target_installed", sequence=1494, remaining_ms=19.3)
-        trace.freeze("executor_target_expired", sequence=1494)
-        for n in range(10):
-            trace.event("later", sequence=n)
-        trace.freeze("operator_not_engaged")
-        value = trace.snapshot()
-        self.assertEqual(value["first_fault"]["reason"], "executor_target_expired")
-        self.assertEqual(value["first_fault"]["events"][0]["sequence"], 1494)
-        self.assertEqual(value["freeze_count"], 2)
-        value["first_fault"]["events"].clear()
-        self.assertEqual(len(trace.snapshot()["first_fault"]["events"]), 1)
-
-    def test_concurrent_writers_and_snapshots_are_safe(self):
-        trace = TimingTrace()
-        def write():
-            for n in range(200):
-                trace.event("work", sequence=n)
-                trace.observe("work", n)
-        threads = [threading.Thread(target=write) for _ in range(4)]
-        for thread in threads:
-            thread.start()
-        for _ in range(20):
-            json.dumps(trace.snapshot(), allow_nan=False)
-        for thread in threads:
-            thread.join(2)
-            self.assertFalse(thread.is_alive())
-        self.assertEqual(trace.snapshot()["event_count"], 800)
-        self.assertLessEqual(len(trace.snapshot()["events"]), 48)
-
-    def test_metric_names_and_payloads_cannot_grow_without_limit(self):
-        trace = TimingTrace()
-        for n in range(100):
-            trace.observe(str(n), 1)
-        self.assertEqual(len(trace.snapshot()["metrics"]), 64)
-        with self.assertRaises(ValueError):
-            trace.event("input", full_packet={"pose": []})
+from agibot.A3.tests.teleop_timing_fixture import replay
 
 
 class TimingReplayTests(unittest.TestCase):

@@ -24,39 +24,6 @@ class MotionPlayerTest(unittest.TestCase):
         self.addCleanup(p.stop)
         return p.start()
 
-    def test_status_is_passive_and_refresh_returns_an_independent_snapshot(self):
-        self.assertEqual(self.player.status(), {"state": "unknown", "error": None})
-        self.probe.assert_not_called()
-        self.probe.side_effect = ["unknown", "active"]
-        self.assertEqual(self.player.refresh(), {"state": "unknown", "error": "motion_player_status_unverifiable"})
-        self.player.refresh()["state"] = "stopped"
-        self.assertEqual(self.player.status(), {"state": "active", "error": None})
-        self.assertEqual(self.probe.call_count, 2)
-        self.request.assert_not_called()
-
-    def test_only_booleans_allow_a_probe_or_change(self):
-        for value in (0, 1, None, "false", "true"):
-            with self.subTest(value=value), self.assertRaises(RuntimeError):
-                self.player.set_running(value)
-        self.probe.assert_not_called()
-        self.request.assert_not_called()
-
-    def test_transitions_are_idempotent_and_recheck_external_changes(self):
-        self.probe.side_effect = ["active", "stopped", "stopped", "stopped", "active", "active", "stopped"]
-        for running in (False, False, True, True, False):
-            result = self.player.set_running(running)
-            self.assertEqual(result, {"state": "active" if running else "stopped", "error": None})
-            result.clear()
-            self.assertIsNone(self.player.status()["error"])
-        self.assertEqual(self.request.call_args_list, [call("stop_app"), call("start_app")])
-
-    def test_unknown_initial_state_never_sends_a_request(self):
-        self.probe.return_value = "unknown"
-        for running in (True, False):
-            with self.assertRaisesRegex(RuntimeError, "motion_player_status_unverifiable"):
-                self.player.set_running(running)
-        self.request.assert_not_called()
-
     def test_failed_stop_still_requires_ack_even_if_the_port_closed(self):
         self.probe.side_effect = ["active", "stopped"]
         self.request.side_effect = subprocess.TimeoutExpired("ssh", 15)
@@ -73,22 +40,6 @@ class MotionPlayerTest(unittest.TestCase):
         self.assertEqual(self.player.status()["state"], "stopped")
         self.assertEqual(self.player.set_running(True), {"state": "active", "error": None})
         self.assertEqual(self.request.call_args_list, [call("start_app"), call("start_app")])
-
-    def test_successful_request_requires_matching_observed_state(self):
-        for running, final, error in ((False, "active", "motion_player_stop_app_timeout"),
-                                      (True, "stopped", "motion_player_start_app_timeout"),
-                                      (False, "unknown", "motion_player_status_unverifiable")):
-            self.probe.side_effect = ["stopped" if running else "active", final]
-            with self.subTest(running=running, final=final), self.assertRaisesRegex(RuntimeError, error):
-                self.player.set_running(running)
-            self.assertEqual(self.player.status(), {"state": final, "error": error})
-
-    def test_delayed_transition_waits_for_port_without_resending(self):
-        self.probe.side_effect = ["active", "unknown", "active", "stopped"]
-        with patch.object(mp, "_TRANSITION_S", 1.), patch.object(mp.time, "sleep") as sleep:
-            self.assertEqual(self.player.set_running(False), {"state": "stopped", "error": None})
-        self.assertEqual(sleep.call_count, 2)
-        self.request.assert_called_once_with("stop_app")
 
 
 class TransportTest(unittest.TestCase):

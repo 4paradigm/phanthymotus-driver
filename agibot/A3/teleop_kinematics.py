@@ -33,6 +33,26 @@ POSITION_LIMITS = ((-2.87979, 2.87979), (-.08727, 2.61799), (-2.79253, 2.79253),
                    (-1.62316, 1.62316), (-1.62316, 1.62316))
 
 
+def load_arm_model():
+    """Verify the T3D0 model and intersect URDF limits with the A3 interface."""
+    raw = MODEL.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != MODEL_SHA256:
+        raise ValueError("a3_model_hash_mismatch")
+    root = ET.fromstring(raw)
+    joints = {joint.attrib["name"]: joint for joint in root.findall("joint")}
+    if root.attrib.get("name") != "A3_ULTRA_T3D0":
+        raise ValueError("a3_model_variant_mismatch")
+    limits = []
+    for name, (lower, upper) in zip(JOINT_NAMES, POSITION_LIMITS):
+        joint = joints[name]
+        if joint.attrib["type"] != "revolute":
+            raise ValueError("a3_joint_type_mismatch")
+        limit = joint.find("limit")
+        limits.append((max(lower, float(limit.attrib["lower"])),
+                       min(upper, float(limit.attrib["upper"]))))
+    return joints, tuple(limits)
+
+
 def finite_vector(value, count, name):
     if not isinstance(value, (list, tuple)) or len(value) != count:
         raise ValueError("invalid_" + name)
@@ -56,7 +76,7 @@ class A3Kinematics:
     """Strict 14-joint adapter. Callers supply all three waist angles explicitly.
 
     IK uses a local seed and rejects large branch changes. The seed-distance
-    bound is not a velocity limit; a future executor must enforce time limits.
+    bound applies to IK. The executor limits reference changes over time.
     """
 
     def __init__(self, *, max_seed_delta=.35):
@@ -64,21 +84,8 @@ class A3Kinematics:
             raise ValueError("invalid_max_seed_delta")
         self.max_seed_delta = float(max_seed_delta)
         self.lock = threading.RLock()
-        raw = MODEL.read_bytes()
-        if hashlib.sha256(raw).hexdigest() != MODEL_SHA256:
-            raise ValueError("a3_model_hash_mismatch")
-        root = ET.fromstring(raw)
-        joints = {joint.attrib["name"]: joint for joint in root.findall("joint")}
-        if root.attrib.get("name") != "A3_ULTRA_T3D0":
-            raise ValueError("a3_model_variant_mismatch")
-        self.limits = []
-        for name, (lower, upper) in zip(JOINT_NAMES, POSITION_LIMITS):
-            joint = joints[name]
-            if joint.attrib["type"] != "revolute":
-                raise ValueError("a3_joint_type_mismatch")
-            limit = joint.find("limit")
-            self.limits.append((max(lower, float(limit.attrib["lower"])),
-                                min(upper, float(limit.attrib["upper"]))))
+        joints, limits = load_arm_model()
+        self.limits = list(limits)
         self.waist_limits = {
             name: (float(joints[name].find("limit").attrib["lower"]),
                    float(joints[name].find("limit").attrib["upper"])) for name in WAIST_NAMES}

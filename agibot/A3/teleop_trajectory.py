@@ -98,15 +98,9 @@ def _recording_checksum(value, output=None):
 
 @lru_cache(maxsize=1)
 def model_limits():
-    from .teleop_kinematics import JOINT_NAMES, MODEL, MODEL_SHA256, POSITION_LIMITS
-    import xml.etree.ElementTree as ET
-
-    raw = MODEL.read_bytes()
-    if hashlib.sha256(raw).hexdigest() != MODEL_SHA256:
-        raise ValueError("a3_model_hash_mismatch")
-    model = {joint.get("name"): joint.find("limit") for joint in ET.fromstring(raw).findall("joint")}
-    return tuple((max(lo, float(model[name].get("lower"))), min(hi, float(model[name].get("upper"))))
-                 for name, (lo, hi) in zip(JOINT_NAMES, POSITION_LIMITS))
+    from .teleop_kinematics import load_arm_model
+    _, limits = load_arm_model()
+    return limits
 
 
 def trajectory_store(directory=DEFAULT_RECORDING_DIR):
@@ -332,7 +326,7 @@ class TrajectoryStore:
             os.unlink(filename, dir_fd=fd)
 
     def compatibility(self):
-        from .skill_workbench.package import SCHEMA as PACKAGE_SCHEMA
+        from common.skill_workbench.package import SCHEMA as PACKAGE_SCHEMA
 
         binding = self._header()
         return {"manufacturer": "agibot", "model": "A3", "variant": "A3_ULTRA_T3D0",

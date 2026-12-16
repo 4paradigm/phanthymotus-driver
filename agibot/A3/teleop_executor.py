@@ -1,22 +1,16 @@
-"""Single-owner OFFLINE reference executor. No ROS, SDK or hardware backend.
+"""Single-owner reference executor for the offline and live arm buses."""
 
-The bus stores simulated JointState-shaped frames only. All gates are synthetic
-inputs in this stage; neither local ownership nor a recorded frame proves robot
-authority, physical hold or physical stop.
-"""
 from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass, replace
-import hashlib
 import math
 import secrets
 import threading
 import time
-import xml.etree.ElementTree as ET
 
 from common.teleop_contract import MAX_INPUT_AGE_NS
-from .teleop_kinematics import MODEL, MODEL_SHA256, JOINT_NAMES, POSITION_LIMITS, finite_vector
+from .teleop_kinematics import JOINT_NAMES, MODEL_SHA256, finite_vector, load_arm_model
 from .teleop_session import IK_BUDGET_NS, TRACKING_FEEDBACK_AGE_NS, IntentToken
 from .teleop_trace import TimingTrace
 
@@ -115,13 +109,7 @@ class OfflineExecutor:
         if (type(smoothing_sec) not in (int, float) or not math.isfinite(smoothing_sec)
                 or not 0 < smoothing_sec <= 1.):
             raise ValueError("invalid_smoothing_time")
-        raw = MODEL.read_bytes()
-        if hashlib.sha256(raw).hexdigest() != MODEL_SHA256:
-            raise ValueError("a3_model_hash_mismatch")
-        joints = {j.get("name"): j for j in ET.fromstring(raw).findall("joint")}
-        self.limits = tuple((max(lo, float(joints[name].find("limit").get("lower"))),
-                             min(hi, float(joints[name].find("limit").get("upper"))))
-                            for name, (lo, hi) in zip(JOINT_NAMES, POSITION_LIMITS))
+        _, self.limits = load_arm_model()
         self.bus, self.clock = bus, clock
         self.capture = None
         self.trace = trace or TimingTrace(clock=clock)
