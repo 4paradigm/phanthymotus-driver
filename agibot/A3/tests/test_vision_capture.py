@@ -463,9 +463,8 @@ def test_early_failure_waits_for_the_dispatch_response(snapshot, latest_frames, 
     assert event["result"]["code"] == "AV_RECORD_FAILED"
 
 
-@pytest.mark.parametrize("hal_topic", [None, "/agibot_a3/ext_mic/audio"])
 def test_the_recorder_receives_what_the_card_wires(snapshot, latest_frames, tmp_path,
-                                                  monkeypatch, acp, hal_topic):
+                                                  monkeypatch, acp):
     # 卡片把话题、输出目录和音频 tap 交给录像模块；接错要在这里炸，而不是
     # 等真机录像。断言的是卡片实际交出去的内容（经录像替身），不是私有属性名。
     av = FakeAV()
@@ -477,15 +476,13 @@ def test_the_recorder_receives_what_the_card_wires(snapshot, latest_frames, tmp_
     cache = latest_frames.LatestFrameCache(clock=Clock())
     nodes = SimpleNamespace(latest_frames=cache, register_audio_tap=register,
                             unregister_audio_tap=lambda tap: None)
-    if hal_topic is not None:
-        nodes.hal_capture_audio_topic = hal_topic
     out = tmp_path / "cap"
     card = snapshot.VisionCapturePlugin(nodes, {"output_dir": str(out)})
     admit(card)
     assert av.entered.wait(3)
     host = av.host.kwargs  # FakeAV's RecordingHost keeps what the card passed
     assert host["camera_topic"] == "/agibot_a3/camera_chest_front_d457_rgb"
-    assert host["audio_topic"] == (hal_topic or "/agibot_a3/mic/audio")
+    assert host["audio_topic"] == "/agibot_a3/mic/audio"
     assert host["output_dir"] == out
     assert host["audio_tap_register"] is register
     # Cleanup and encoder termination belong to the session and the slot now;
@@ -606,6 +603,17 @@ def test_probe_keeps_a_live_source(snapshot, latest_frames, tmp_path):
     card = snapshot.VisionCapturePlugin(nodes, {"output_dir": str(tmp_path), **FAST_MIC})
     probe = card._probe_mic()
     assert probe["audio_state"] == "ok"
+    assert probe["audio_source"] == "external"
+    assert probe["audio_switched"] is False
+    assert nodes.rpc.set_calls == []
+
+
+def test_probe_never_switches_away_from_an_active_card(snapshot, latest_frames, tmp_path):
+    nodes = mic_nodes(latest_frames, 1, [[SILENCE], [SIGNAL]])
+    nodes._mic_key = "ext_mic"
+    card = snapshot.VisionCapturePlugin(nodes, {"output_dir": str(tmp_path), **FAST_MIC})
+    probe = card._probe_mic()
+    assert probe["audio_state"] == "no_signal"
     assert probe["audio_source"] == "external"
     assert probe["audio_switched"] is False
     assert nodes.rpc.set_calls == []

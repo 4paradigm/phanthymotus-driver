@@ -194,12 +194,16 @@ class VisionCapturePlugin:
         # 接线错误要炸在构建时：没有帧缓存就不可能拍照。
         self._frames = nodes.latest_frames
         self._frames.register(FRAME_KEY, jpeg=True)
-        # 录像直接读取 HAL 采集的 PCM 和采集时间戳，避免经过实时语音的缓冲队列。
+        # 录像音频走 device 的进程内 tap：A3 的 mic 音频经过独立 bridge 进程，
+        # 录像节点在真机上发现不到那个发布端（相机同桥接可见）。tap 的是同一批
+        # 已解码、已 pacing 的 32 ms 帧。
         self._audio_tap_register = getattr(nodes, "register_audio_tap", None)
         self._audio_tap_unregister = getattr(nodes, "unregister_audio_tap", None)
         # 拾音源 RPC：内置/外置麦走同一个 HAL capture，只有切 mic_source 才能
         # 分辨哪只可用（外接麦的独立 topic 在真机上是空的，见 2026-12-03 实测）。
         self._rpc = getattr(nodes, "rpc", None)
+        self._mic_control = getattr(nodes, "_mic_control", threading.Lock())
+        self._nodes = nodes
         self._output_dir = Path(plugin_config.get(
             "output_dir", "/opt/phanthy-motus/data/vision_capture"))
         self._max_frame_age_s = float(plugin_config.get(
@@ -237,8 +241,7 @@ class VisionCapturePlugin:
         self._executor = executor
         namespace = getattr(nodes, "namespace", "agibot_a3")
         self._camera_topic = _core_topic(namespace, FRAME_KEY)
-        self._audio_topic = (getattr(nodes, "hal_capture_audio_topic", None)
-                             or _core_topic(namespace, "mic/audio"))
+        self._audio_topic = _core_topic(namespace, "mic/audio")
 
     # -- tool card --
 
@@ -362,7 +365,7 @@ class VisionCapturePlugin:
             probe = self._probe_mic()
             self._last_mic_probe = probe
             # "unknown" keeps the old behaviour (let the stream decide); only a
-            # confirmed dead pair drops the audio track.
+            # confirmed silence on all permitted sources drops the audio track.
             if probe["audio_state"] == "no_signal":
                 collect_audio = False
         audio_meta = {}
@@ -430,15 +433,11 @@ class VisionCapturePlugin:
             time.sleep(0.02)
 
     def _probe_mic(self):
-        """Pick whichever HAL microphone source actually delivers PCM.
+        # Keep probe, temporary switch and restore atomic with canvas starts.
+        with self._mic_control:
+            return self._probe_mic_locked(allow_switch=getattr(self._nodes, "_mic_key", None) is None)
 
-        A3 publishes both physical microphones through one capture endpoint;
-        ``mic_source`` (0 internal, 1 external) decides which one feeds it.
-        The built-in microphone is broken on this robot (all-zero PCM), so the
-        probe keeps a live source and only switches when the current one is
-        dead. A missing tap or RPC means "unknown": keep the previous recording
-        behaviour instead of silently dropping audio.
-        """
+    def _probe_mic_locked(self, allow_switch):
         base = {"audio_source": "unknown", "audio_state": "unknown",
                 "audio_switched": False, "audio_rms_db": None, "audio_peak_db": None}
         if not self._mic_probe_enabled or self._audio_tap_register is None:
@@ -456,8 +455,8 @@ class VisionCapturePlugin:
             # is dead. Keep the old behaviour and let the take decide.
             return {**base, "audio_state": "unknown",
                     "audio_probe_error": "no PCM arrived during the probe"}
-        if current is None:
-            return {**base, "audio_state": "no_signal",
+        if current is None or not allow_switch:
+            return {**base, "audio_source": _source_name(current), "audio_state": "no_signal",
                     "audio_rms_db": stats["rms_db"], "audio_peak_db": stats["peak_db"]}
         other = 1 - current
         stats_other = {"rms_db": None, "peak_db": None}

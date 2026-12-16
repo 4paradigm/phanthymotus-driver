@@ -68,6 +68,8 @@ def test_card_contract():
     assert definition["name"] == "visitor_badge" and definition["type"] == "actuator"
     schema = definition["inputSchema"]
     assert schema["x-completion"]["actions"] == ["print"]
+    # The front-desk PC is the channel, so list/print do not wait on speech.
+    assert schema["x-resource"] == "frontdesk_pc"
     assert set(schema["x-action-params"]) >= {"list", "print"}
     assert schema["x-action-params"]["list"]["params"] == ["status"]
     assert schema["properties"]["status"]["enum"] == ["未入场", "已入场", "已离场", "all"]
