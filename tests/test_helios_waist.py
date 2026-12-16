@@ -841,3 +841,27 @@ def test_safe_stop_cancels_even_when_halt_fails():
         assert calls == ["halt", "cancel", "query"]
 
     asyncio.run(run())
+
+
+def test_safe_stop_rejects_no_standstill(monkeypatch):
+    monkeypatch.setattr(controller, "SAFE_STOP_TIMEOUT_S", 0.01)
+
+    async def run():
+        session = controller.InexWaistSession()
+        session.native = object()
+        calls = []
+        session.sample = AsyncMock(return_value=SimpleNamespace(
+            planner_state=1, global_active=1, speeds_deg_s=(1, 1, 1, 1)))
+
+        async def native(action, args=()):
+            calls.append(action)
+            if action == "query":
+                return {"global_active": 0, "waypoint_total": 0}
+            return {}
+
+        session._native_command = native
+        with pytest.raises(RuntimeError, match="standstill"):
+            await session.safe_stop()
+        assert calls == ["halt", "cancel", "query"]
+
+    asyncio.run(run())

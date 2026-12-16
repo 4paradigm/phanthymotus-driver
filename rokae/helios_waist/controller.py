@@ -36,6 +36,7 @@ STATIONARY_DEG_S = 0.1
 LEASE_RELEASE_TIMEOUT_S = 3
 RESOURCE_CLOSE_TIMEOUT_S = 1
 CANCEL_SETTLE_TIMEOUT_S = 15
+SAFE_STOP_TIMEOUT_S = 4.0
 
 
 class WaistNotReady(RuntimeError):
@@ -527,7 +528,8 @@ class InexWaistSession:
             await self._native_command("halt")
         except Exception as exc:
             errors.append(f"halt failed ({type(exc).__name__}: {exc})")
-        deadline = time.monotonic() + 4
+        deadline = time.monotonic() + SAFE_STOP_TIMEOUT_S
+        standstill = False
         while time.monotonic() < deadline:
             try:
                 sample = await self.sample()
@@ -536,8 +538,11 @@ class InexWaistSession:
                 break
             if sample.planner_state in (0, 3) and not sample.global_active:
                 if max(map(abs, sample.speeds_deg_s)) <= STATIONARY_DEG_S:
+                    standstill = True
                     break
             await asyncio.sleep(0.05)
+        if not standstill:
+            errors.append("waist did not reach standstill within the stop timeout")
         try:
             await self._native_command("cancel")
         except Exception as exc:
