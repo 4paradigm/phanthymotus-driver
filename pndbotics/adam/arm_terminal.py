@@ -19,7 +19,7 @@ MISSED = {
 }
 PHASES = {
     "AT_TARGET": "实测在容差内，满足到位条件", "INTERPOLATING": "指令插值中", "OBSERVING": "等待连续反馈",
-    "OFFSET_WARNING": "实测已稳定，仍有偏差。本段未到位，终端继续保持。",
+    "OFFSET_WARNING": "本段结束，实测已稳定。偏差已记录，未确认精确到位。驱动继续保持。",
     "PATH_PAUSED": "轨迹暂停，未完成剩余行。驱动保持最后指令，未释放。",
     "IDLE": "空闲", "STALE": "反馈过期", "RELEASING": "正在交接", "FAULT": "故障",
     **MISSED,
@@ -86,9 +86,11 @@ def fmt(n):
 
 def show(s, plan=None):
     print(f"Adam Pro   {s['state']}   owner={s['owner']}   tick={s['lowstate_tick']}   "
-          f"反馈年龄 {s['feedback_age_ms']} ms   到位={s['settled']}")
+          f"反馈年龄 {s['feedback_age_ms']} ms   角度满足到位判据={s['settled']}")
     print(f"DDS 匹配={s['dds_matched']}   PAC 电源检查={s['power_ok']}   "
           f"线程运行={s['worker_running']}   段号={s['segment_id']}")
+    if "path_lag_limit_deg" in s and "tracking_limit_deg" in s:
+        print(f"批量路径暂停 ≥{s['path_lag_limit_deg']:g}°   全身终端跟踪故障 >{s['tracking_limit_deg']:g}°")
     phase = s.get("motion_phase")
     if phase:
         print(phase, PHASES.get(phase, "未知阶段"))
@@ -99,7 +101,7 @@ def show(s, plan=None):
         print("批次起始行", path["first"], "已发送", path["written"], "/", path["count"],
               "暂停原因", path["reason"])
     if phase == "OFFSET_WARNING":
-        print("超差关节", "  ".join(f"{k} {s['joints'][k]['error_deg']:.5f}°"
+        print("稳定偏差", "  ".join(f"{k} {s['joints'][k]['error_deg']:.5f}°"
                                     for k in s["offset_joints"]))
         print("请核对新目标和实测位置。若疑似受阻或反馈异常，请停止测试。")
     if s.get("arrival_mode"):
@@ -133,7 +135,8 @@ def show(s, plan=None):
             line += " " + fmt(r["error_deg"])
         print(line)
         if r.get("tolerance_deg") is not None and r.get("speed_deg_s") is not None:
-            print(f"  到位容差 ±{r['tolerance_deg']:.5f}°   实测速度 {r['speed_deg_s']:.4f}°/s")
+            label = "偏差提示参考值" if s.get("arrival_mode") == "fixed" else "到位容差"
+            print(f"  {label} ±{r['tolerance_deg']:.5f}°   实测速度 {r['speed_deg_s']:.4f}°/s")
     for key in ("motor_flags", "last_error", "feedback_error"):
         if s.get(key):
             print(key, s[key])
@@ -146,6 +149,19 @@ def confirm(word):
         print("已取消本次请求。")
         return False
     return True
+
+
+def is_stable_offset(s):
+    """Accept only a driver-confirmed, fault-free end of a normal terminal step."""
+    return (s.get("motion_phase") == "OFFSET_WARNING"
+            and s.get("segment_complete", True) is True  # compatible with original batch v3
+            and s.get("arrival_mode") == "fixed" and s.get("owner") == "terminal"
+            and s.get("state") == "active" and s.get("feedback_fresh") is True
+            and s.get("moving") is False and s.get("settled") is False
+            and s.get("within_tolerance") is False and bool(s.get("offset_joints"))
+            and not s.get("motor_flags") and not s.get("tracking_fault")
+            and not s.get("last_error") and not s.get("feedback_error")
+            and not (s.get("path") or {}).get("reason"))
 
 
 def wait_for_arrival(result):
@@ -164,6 +180,7 @@ def wait_for_arrival(result):
             print("本段已满足实测到位判据。驱动继续保持。下一段提交时将重新检查。")
             return s
         if s.get("motion_phase") == "OFFSET_WARNING":
+            require(is_stable_offset(s), "稳定偏差状态不一致，停止本次等待并核对反馈")
             show(s)
             print("未自动重发或释放。下一段仍须手动预览和确认。")
             return s
@@ -194,10 +211,10 @@ def send(plan, seconds=None, *, precise=False):
     if preview["snapshot"].get("motion_phase") == "OFFSET_WARNING":
         require(type(offset) is int and offset == preview["snapshot"]["segment_id"]
                 and not preview["initial_takeover"] and not precise, "上一段偏差信息不一致，未提交")
-        print(f"第 {offset} 段未到位。SEND 表示已复核上方偏差并确认当前新目标。")
+        print(f"第 {offset} 段已结束。SEND 表示已复核上方偏差并确认当前新目标。")
         ack["confirm_offset"] = offset
     print("新段采用原精细判据" if precise else
-          f"新段每轴容差 ±{preview['tolerance_deg']:.2f}°。运动响应和全身状态单独检查。")
+          f"新段偏差提示参考值 ±{preview['tolerance_deg']:.2f}°。运动响应和全身状态单独检查。")
     print("本次绝对角度", json.dumps(plan, ensure_ascii=False, allow_nan=False))
     if preview["initial_takeover"]:
         print("首次接管全部 31 轴。腿、腰、颈和未指定手臂关节会收到保持角及增益。")
@@ -207,7 +224,7 @@ def send(plan, seconds=None, *, precise=False):
         return
     result = rpc("commit_step", step_id=preview["step_id"], **ack)
     require(result.get("write_confirmed") is True, "首帧写入未确认")
-    print(f"第 {result['segment_id']} 段首帧已写入。等待实测到位，预计插值 {result['span_s']:.2f} 秒。")
+    print(f"第 {result['segment_id']} 段首帧已写入。等待运动反馈，预计插值 {result['span_s']:.2f} 秒。")
     return wait_for_arrival(result)
 
 
@@ -253,7 +270,7 @@ def session(seconds, *, precise=False):
     s = state()
     require("ready_for_next" in s, "当前驱动尚未部署新版终端判据")
     show(s)
-    print("普通动作采用精细判据。" if precise else "普通动作每轴固定容差 ±1.5°。")
+    print("普通动作采用精细判据。" if precise else "普通动作按驱动反馈区分实测到位和稳定偏差。偏差本身不判错。")
     print("直接输入关节名=绝对度数，多个用空格分开。每段需手动确认。")
     print("state 查看，hold 预览调整保持目标，release 空载交接后退出，quit 只退出客户端。")
     if not s["worker_running"] and s["state"] == "idle":
@@ -297,7 +314,7 @@ def main():
     p.add_argument("targets", nargs="*", help="关节名=绝对度数，用空格分隔，或 @文件.json")
     p.add_argument("--seconds", type=float, help="期望过渡时间，驱动可按限速延长")
     for cmd in (q, p):
-        cmd.add_argument("--precise", action="store_true", help="本次使用旧版精细判据，默认每轴 ±1.5°")
+        cmd.add_argument("--precise", action="store_true", help="启用精细到位判据。默认普通模式记录稳定偏差")
     args = parser.parse_args()
     if args.cmd == "state":
         show(state())
@@ -327,8 +344,12 @@ def main():
         items = args.targets or input("关节名=绝对度数，空格分开，或 @文件.json > ").split()
         result = send(parse(items), args.seconds, precise=args.precise)
         if result and not result["settled"]:
-            # A one-shot caller must not infer success and chain another point.
-            raise SystemExit(2)
+            if not args.precise and is_stable_offset(result):
+                # Exit status covers completion of this one request only.
+                # The driver still requires a separate review before the next step.
+                print("本段结束，偏差已记录。下一段须重新预览和手动确认。")
+            else:
+                raise SystemExit(2)
 
 
 if __name__ == "__main__":

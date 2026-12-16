@@ -489,7 +489,7 @@ class TerminalTests(unittest.TestCase):
 
     def test_offset_does_not_suppress_hard_tracking_fault(self):
         self.warning_fixture()
-        self.reader.q[20] = math.radians(1.001)
+        self.reader.q[20] = math.radians(5.001)  # target -2, error 7.001
         until(lambda: self.phase() == "FAULT")
         self.assertEqual(self.plan()["code"], "ARM_FAULT")
         self.assertFalse(self.status()["ready_for_next"])
@@ -644,14 +644,29 @@ class TerminalTests(unittest.TestCase):
 
         lines = ("left_elbow=-1\nTAKEOVER\nleft_elbow=-2\nSEND\n"
                  "left_elbow=-3\n\nquit\n")
-        with self.local_cli(), patch.object(sys, "stdin", Console(lines)), \
-                contextlib.redirect_stdout(Console()) as out:
+        # This case checks prompts, cancellation and ownership via the actual
+        # MCP handler. Scheduler jitter between settled and the next preview
+        # must not introduce a fictitious missing LowState frame into it.
+        from test_arm_path import Rig, NAMES
+        self.finish()  # stop the real-time test fixture before replacing its clock
+        sim = Rig(initial=dict.fromkeys(NAMES, 0.0))
+        clock = SimpleNamespace(monotonic=lambda: sim.now, sleep=sim.sleep)
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(patch.object(device, "time", clock))
+            stack.enter_context(patch.object(cli, "time", clock))
+            stack.enter_context(patch.object(self, "arm", sim.controller))
+            sim.advance()
+            stack.enter_context(self.local_cli())
+            stack.enter_context(patch.object(sys, "stdin", Console(lines)))
+            out = stack.enter_context(contextlib.redirect_stdout(Console()))
             cli.session(.25)
             s = cli.state()
         log = out.getvalue()
-        self.assertIn("最大偏差 left_elbow", log)
-        self.assertEqual(log.count("输入 TAKEOVER 确认"), 1)
-        self.assertEqual(log.count("输入 SEND 确认"), 2)
+        self.assertIn("最大偏差 left_elbow", log, log)
+        self.assertEqual(log.count("输入 TAKEOVER 确认"), 1, log)
+        self.assertEqual(log.count("输入 SEND 确认"), 2, log)
+        self.assertIn("已取消本次请求", log, log)
+        self.assertNotIn("未自动重试", log, log)
         self.assertEqual(s["segment_id"], 2)
         self.assertEqual(s["owner"], "terminal")
         self.assertTrue(s["ready_for_next"])

@@ -5,6 +5,8 @@ python3 adam_player_v3.py --state                     读取驱动状态
 python3 adam_player_v3.py --from 1 --to 10            首批预览
 python3 adam_player_v3.py --from 11 --to 313          分批续播，每批一次确认
 
+批末七轴稳定偏差只记录。下一批需复核，未确认跟随时不续播。
+NO_FOLLOW、PATH_LAG、断连和故障仍然停止。没有改变腕部目标、增益或限位。
 仅限开发者模式，空载、可靠支撑、路径净空、急停可用、全程监护。
 首次接管为 31 轴。该程序不控制手指，不检查碰撞、平衡、腕部联合限位。
 回车请求在下一路点暂停，断连后驱动冻结后续插值并继续保持。均非急停。
@@ -120,7 +122,7 @@ def live(s):
     need(s.get('state') in ('idle', 'active') and s.get('feedback_fresh') is True
          and s.get('worker_running') is True and s.get('power_ok') is True
          and s.get('dds_matched') is True and not s.get('motor_flags')
-         and not s.get('last_error') and not s.get('feedback_error')
+         and not s.get('last_error') and not s.get('feedback_error') and not s.get('tracking_fault')
          and type(s.get('lowstate_tick')) is int,
          f"状态异常 {s.get('state')} {s.get('last_error') or s.get('feedback_error') or s.get('motor_flags') or '请检查电源、反馈线程和 DDS'}")
     need((s['state'], s['owner']) in (('idle', None), ('active', 'terminal')),
@@ -139,12 +141,34 @@ def difference(a, b):
 def show(s):
     print('驱动段', s['segment_id'], s['state'], s['motion_phase'], 'owner', s['owner'],
           'tick', s['lowstate_tick'], '反馈年龄(ms)', s['feedback_age_ms'])
-    print('关节                     实测°       指令°       目标°      误差°')
+    print('累计写入帧数', s.get('writes'), '  反馈线程', s.get('worker_running'))
+    if 'path_lag_limit_deg' in s and 'tracking_limit_deg' in s:
+        print(f"驱动返回阈值   路径暂停 ≥{s['path_lag_limit_deg']:g}°   全身终端故障 >{s['tracking_limit_deg']:g}°")
+    else:
+        print('驱动未报告阈值，不能确认当前使用的限制。')
+    batch = s.get('path')
+    partial = bool(batch and batch.get('written',0) < batch.get('count',0))
+    if partial:
+        written = batch['written']
+        if written:
+            print(f"最后写入路点 {batch['first']+written-1:03}，"
+                  f"批末 {batch['first']+batch['count']-1:03} 尚未写入。")
+        else:
+            print('尚未写入第一个完整路点。')
+        print('关节                     实测°       当前指令°   当前偏差°    批末目标°')
+    else:
+        print('关节                     实测°       指令°       目标°      误差°')
     for k in AXES:
         row = s['joints'][k]
-        print(f'{k:21}', *(f'{str(row.get(field)):>10}' for field in
-                             ('measured_deg', 'commanded_deg', 'target_deg', 'error_deg')))
-    batch = s.get('path')
+        if partial:
+            measured_now,cmd = row.get('measured_deg'),row.get('commanded_deg')
+            gap = (round(abs(measured_now-cmd),5) if s.get('feedback_fresh')
+                   and measured_now is not None and cmd is not None else None)
+            data = (measured_now,cmd,gap,row.get('target_deg'))
+        else:
+            data = tuple(row.get(field) for field in
+                         ('measured_deg','commanded_deg','target_deg','error_deg'))
+        print(f'{k:21}', *(f'{str(value):>11}' for value in data))
     if batch:
         print('轨迹起始行', batch['first'], '已写入', batch['written'], '/', batch['count'],
               '暂停原因', batch['reason'])
@@ -152,12 +176,25 @@ def show(s):
         if reason:
             print({'LINK_LOST': '客户端心跳超时，已冻结后续插值。',
                    'NO_FOLLOW': '同一关节连续两点超差扩大且响应不足。',
-                   'PATH_LAG': '下一条指令与实测值相差至少 2.8°，未继续插值。'
+                   'PATH_LAG': '下一条指令与实测值的偏差达到驱动暂停阈值，未继续插值。'
                    }.get(reason.get('code'), '轨迹暂停。'))
+            if reason.get('code') == 'NO_FOLLOW' and len(batch.get('events', [])) >= 2:
+                a,b = batch['events'][-2:]
+                for k in reason.get('joints', []):
+                    j = batch['names'].index(k)
+                    dc = b['commanded_deg'][j] - a['commanded_deg'][j]
+                    dx = b['measured_deg'][j] - a['measured_deg'][j]
+                    print(f"{k} 路点 {a['row']:03} → {b['row']:03}，偏差 "
+                          f"{a['error_deg'][j]:.3f}° → {b['error_deg'][j]:.3f}°，"
+                          f"指令变化 {dc:+.5f}°，实测变化 {dx:+.5f}°。")
     for k in ('last_error', 'tracking_fault', 'feedback_error', 'motor_flags'):
         if s.get(k):
             print(k, s[k])
-    if s['state'] == 'active' and s.get('next_block'):
+    if stable_offsets(s):
+        print('本段已结束，稳定偏差已记录，未确认精确到位。')
+    if s.get('owner') == 'card':
+        print('当前由网页卡片控制，播放器未接管。')
+    elif s['state'] == 'active' and s.get('next_block'):
         print(s['next_block'])
 
 
@@ -187,14 +224,79 @@ def batches(start, end, size, stops):
         start = last+1
 
 
+def stable_offsets(s):
+    """Read a stable end report. Never infer it from a small position error."""
+    if s.get('motion_phase') != 'OFFSET_WARNING':
+        return ()
+    path = s.get('path') or {}
+    events = path.get('events') or ()
+    written = path.get('written')
+    count = path.get('count')
+    if (s.get('state') != 'active' or s.get('owner') != 'terminal'
+            or s.get('feedback_fresh') is not True or s.get('arrival_mode') != 'fixed'
+            or s.get('segment_complete', True) is not True
+            or s.get('settled') is not False or s.get('moving') is not False
+            or s.get('within_tolerance') is not False or s.get('motion_observed') is not True
+            or s.get('tracking_fault') or s.get('motor_flags') or s.get('last_error')
+            or s.get('feedback_error') or s.get('tracking_joint_count') != len(AXES)
+            or tuple(path.get('names', ())) != AXES or path.get('reason')
+            or type(written) is not int or type(count) is not int
+            or not 0 < written <= count or written != len(events)
+            or (written != count and path.get('pause_at') != written)
+            or type(path.get('first')) is not int):
+        return ()
+    for n, event in enumerate(events, path['first']):
+        if event.get('row') != n:
+            return ()
+        for field in ('measured_deg', 'commanded_deg'):
+            vector = event.get(field) or ()
+            if len(vector) != len(AXES) or not all(
+                    type(v) in (int, float) and math.isfinite(v) for v in vector):
+                return ()
+    affected = set(s.get('offset_joints') or ())
+    if not affected or not affected.issubset(AXES):
+        return ()
+    for j,k in enumerate(AXES):
+        joint = s['joints'][k]
+        actual, cmd, goal, gap = (joint.get(f) for f in
+                                  ('measured_deg','commanded_deg','target_deg','error_deg'))
+        # Validate data and identity of the command, not the amount of residual.
+        if (not all(type(x) in (float,int) and math.isfinite(x) for x in (actual,cmd,goal,gap))
+                or gap < 0 or abs(cmd-goal) > .00001
+                or abs(events[-1]['commanded_deg'][j]-goal) > .00001):
+            return ()
+    return tuple(k for k in AXES if k in affected)
+
+
+def follow_issues(s, affected):
+    """A batch can end without evidence to continue. Retain the response checks."""
+    issues = []
+    for k in affected:
+        joint = s['joints'][k]
+        if joint.get('response') != 'moved':
+            issues.append(k)
+            continue
+        events = s['path']['events']
+        if len(events) > 1:
+            j = AXES.index(k)
+            cmd, actual = joint['commanded_deg'], joint['measured_deg']
+            step = cmd - events[-2]['commanded_deg'][j]
+            travel = actual - events[-2]['measured_deg'][j]
+            if abs(step) >= .05 and (cmd-actual)*step > 0 and travel*math.copysign(1,step) < .05:
+                issues.append(k)
+    return tuple(issues)
+
+
 def anchor(s, prev):
     live(s)
     if s['state'] == 'idle':
         delta, k = difference(measured(s), prev)
         need(delta <= TOL, f'起点不匹配，{k} 相差 {delta:.3f}°。不会自动移到起点')
     else:
-        need(s['motion_phase'] == 'AT_TARGET' and s['settled'] and s['within_tolerance'],
-             f"上一批 {s['motion_phase']}，未实测到位，不追加")
+        need((s['motion_phase'] == 'AT_TARGET' and s['settled'] and s['within_tolerance'])
+             or stable_offsets(s), f"上一批 {s['motion_phase']}，未达到续播条件，不追加")
+        issues = follow_issues(s, stable_offsets(s))
+        need(not issues, f'关节响应未确认，暂不续播 {issues}')
         need(s['tracking_joint_count'] == 7 and all(
             s['joints'][k]['target_deg'] is not None and
             abs(s['joints'][k]['target_deg']-v) <= .00001
@@ -211,16 +313,24 @@ def key_pressed():
     return True
 
 
-def submit(call, s, prev, first, goals, seconds):
+class Repreview(Stop):
+    """The initial acquisition was rejected before a write. No consent transfers."""
+
+
+def submit(call, s, prev, first, goals, seconds, out=None, *, reviewed=()):
     # Only retry a confirmed pre-write rejection while the same state remains.
     # No timeout, unknown result, written step or new owner is ever retried.
     deadline = time.monotonic() + 2
     blocked = None
+    need(reviewed == stable_offsets(s), '上批偏差未经确认，未提交')
+    offset_id = s['segment_id'] if reviewed else None
     def same(now):
         anchor(now, prev)
-        need(all(now[k] == s[k] for k in ('state', 'segment_id', 'owner'))
-             and difference(measured(now), measured(s))[0] <= .2,
-             '确认后状态已改变，请重新预览')
+        need(stable_offsets(now) == reviewed, '复核期间到位状态已改变，未提交')
+        for k in ('state', 'segment_id', 'owner'):
+            need(now[k] == s[k], f'确认后 {k} 变化 {s[k]} → {now[k]}，停止本批')
+        delta, axis = difference(measured(now), measured(s))
+        need(delta <= .2, f'确认后 {axis} 实测变化 {delta:.5f}°，停止本批')
     while True:
         if blocked:
             time.sleep(.1)
@@ -244,13 +354,40 @@ def submit(call, s, prev, first, goals, seconds):
              and plan['first'] == first and plan['points'] == goals
              and plan['previous'] == prev and plan['seconds'] == seconds
              and plan['initial_takeover'] == (s['state'] == 'idle')
-             and plan['offset_segment'] is None and plan['hold_segment'] is None,
+             and plan['offset_segment'] == offset_id and plan['hold_segment'] is None,
              '预览不匹配，未提交')
         same(plan['snapshot'])
         need(not key_pressed() and time.monotonic() < deadline, '取消或超时，未提交本批')
         token = plan['step_id']
-        result = call('commit_step', step_id=token)
+        ack = {'confirm_offset': offset_id} if reviewed else {}
+        result = call('commit_step', step_id=token, **ack)
         if result.get('code') == 'NOT_STILL':
+            # A rejected acquisition can consume a segment ID before the first
+            # DDS write. Never treat that ID as a successful write or silently
+            # transfer the user's confirmation to another segment.
+            if out is not None:
+                log_record(out,kind='commit_rejected',first=first,segment=s['segment_id'],
+                           writes=s.get('writes'),error=result)
+            if s['state'] == 'idle':
+                now = call('get_state')
+                if now['segment_id'] != s['segment_id']:
+                    print('接管被拒', result)
+                    print('驱动段',s['segment_id'],'→',now['segment_id'],
+                          '累计写入',s.get('writes'),'→',now.get('writes'),
+                          '当前',now['state'],'owner',now['owner'])
+                    if out is not None:
+                        log_record(out,kind='after_rejection',first=first,state=now)
+                    anchor(now,prev)
+                    need(result.get('success') is False and not result.get('write_confirmed')
+                         and plan.get('initial_takeover') is True
+                         and now['state']=='idle' and now['owner'] is None
+                         and now['segment_id']==s['segment_id']+1
+                         and type(s.get('writes')) is int and s['writes']==now.get('writes')
+                         and s['lowstate_tick'] < result['tick'] <= now['lowstate_tick']
+                         and not now.get('path') and now.get('tracking_joint_count')==0
+                         and difference(measured(now),measured(s))[0] <= .2,
+                         '未能确认本次未写入，停止本批')
+                    raise Repreview('本次未写入首帧，原确认已失效')
             blocked = result
             continue
         need(result.get('write_confirmed') is True and result['segment_id'] == s['segment_id']+1
@@ -291,14 +428,24 @@ def monitor(call, receipt, token, start, goals, out):
                    reason=path['reason'] or s.get('tracking_fault') or s['last_error'])
         if phase not in ('INTERPOLATING', 'OBSERVING') or not s.get('feedback_fresh'):
             show(s)
-            log_record(out, kind='result', state=s)
+            offset = stable_offsets(s)
+            issues = follow_issues(s, offset)
+            log_record(out, kind='result', state=s, stable_offsets=list(offset),
+                       unconfirmed_follow=list(issues))
             live(s)
-            need(phase == 'AT_TARGET' and s['settled'] and not path['reason'] and last > 0,
+            need(((phase == 'AT_TARGET' and s['settled'] and s['within_tolerance']) or offset)
+                 and not path['reason'] and last > 0,
                  f'批末未通过或轨迹已暂停，{phase}。不追加，不自动释放')
             need(last == len(goals) or (pause and path['pause_at'] == last), '未写完整批次')
             need(all(abs(s['joints'][k]['target_deg']-goals[last-1][k]) < .00001 for k in AXES),
                  '终点指令不符')
-            print(f'已写至 {start+last-1:03}，批末实测到位。')
+            if offset:
+                print(f'已写至 {start+last-1:03}，本段结束。偏差只记录，驱动继续保持。')
+                if issues:
+                    print('未确认以下关节的跟随响应，本次回放到此结束。', ', '.join(issues))
+                    return last, 'unconfirmed'
+            else:
+                print(f'已写至 {start+last-1:03}，批末实测到位。')
             return last, pause
         live(s)
         if phase == 'OBSERVING':
@@ -341,19 +488,47 @@ def session(call, table, groups, seconds, out):
             for k,x in q.items():
                 lim = s['joints'][k]['limits_deg']
                 need(lim['minimum'] <= x <= lim['maximum'], f'{k} 超出范围')
-        preview(table, first,end,seconds)
-        word = ('TAKEOVER' if s['state'] == 'idle' else 'SEND') + f' {first:03}-{end:03}'
-        print('首次接管全部 31 轴，其余关节保持。' if s['state']=='idle' else '延续原来的全身保持。')
-        if input(f'确认本批请输入 {word}，回车退出 > ').strip()!=word:
-            print('该批已取消。')
-            return
-        log_record(out,kind='plan',first=first,previous=prev,points=goals,seconds=seconds,
-                   axes=AXES,initial=measured(s))
-        receipt, token = submit(call, s, prev, first, goals, seconds)
+        for attempt in range(2):
+            preview(table, first,end,seconds)
+            reviewed = stable_offsets(s)
+            if reviewed:
+                print('上批已结束。确认已核对各轴偏差、无接触或受阻、后续路径净空后才可继续。')
+                for k in reviewed:
+                    j = s['joints'][k]
+                    print(f"{k} 目标 {j['target_deg']:.5f}° 实测 {j['measured_deg']:.5f}° "
+                          f"偏差 {j['error_deg']:.5f}°")
+                word = f"REVIEW {s['segment_id']} SEND {first:03}-{end:03}"
+            else:
+                word = ('TAKEOVER' if s['state']=='idle' else 'SEND') + f' {first:03}-{end:03}'
+            print('首次接管全部 31 轴，其余关节保持。' if s['state']=='idle' else '延续原来的全身保持。')
+            if input(f'确认本批请输入 {word}，回车退出 > ').strip()!=word:
+                print('该批已取消。')
+                return
+            log_record(out,kind='plan',first=first,previous=prev,points=goals,seconds=seconds,
+                       axes=AXES,initial=measured(s),segment=s['segment_id'],writes=s.get('writes'),
+                   reviewed_offsets={k:s['joints'][k]['error_deg'] for k in reviewed})
+            try:
+                receipt, token = submit(call, s, prev, first, goals, seconds, out, reviewed=reviewed)
+                break
+            except Repreview as exc:
+                print(exc)
+                if attempt:
+                    print('再次接管被拒，已停止。请先解决原始提示的问题。')
+                    return
+                if input('已停止，未重发。排除异常后输入 preview 重新预览，回车退出 > ').strip()!='preview':
+                    return
+                fresh = call('get_state')
+                anchor(fresh,prev)
+                need(fresh['state']=='idle' and fresh['owner'] is None and not fresh.get('path')
+                     and fresh['segment_id']==s['segment_id']+1 and fresh.get('writes')==s['writes']
+                     and fresh['lowstate_tick']>s['lowstate_tick'],
+                     '等待期间驱动状态已改变，停止本批')
+                s = fresh
+                show(s)
         print('已写入批次首帧，驱动段', receipt['segment_id'], flush=True)
         n,paused = monitor(call,receipt,token,first,goals,out)
         if paused:
-            if first+n < len(table):
+            if first+n < len(table) and paused is True:
                 print('继续时使用 --from', first+n)
             return
 
@@ -722,4 +897,4 @@ if __name__ == '__main__':
     except KeyboardInterrupt:
         sys.exit('\n已中断本地排段。请核实当前动作和控制权。')
     except Exception as exc:
-        sys.exit(f'\n停止排段，{exc}。如有写入请求未确认，请先查看 state，不要重发。')
+        sys.exit(f'\n停止排段，{exc}。如有写入请求未确认，请先执行 python3 adam_player_v3.py --state，不要重发。')

@@ -7,6 +7,7 @@ class ArmPath:
 
     MAX_POINTS = 10
     LEASE_S = .6
+    _ANGLE_EPS = 1.e-12  # Radian subtraction at the inclusive boundary.
 
     def __init__(self, token, first, names, indices, start, actual, goals, seconds,
                  speed, tol, response, margin):
@@ -77,8 +78,9 @@ class ArmPath:
                            for a,b,m,n in zip(self.nodes[k], self.nodes[k+1],
                                               self.tangents[k], self.tangents[k+1]))
         for name, i, value in zip(self.names, self.ids, values):
-            if abs(value-measured[i]) >= self.margin:
+            if abs(value-measured[i]) + self._ANGLE_EPS >= self.margin:
                 self.reason = dict(code='PATH_LAG', joint=name,
+                                   limit_deg=round(math.degrees(self.margin), 5),
                                    measured_deg=round(math.degrees(measured[i]), 5),
                                    proposed_deg=round(math.degrees(value), 5),
                                    error_deg=round(math.degrees(abs(value-measured[i])), 5))

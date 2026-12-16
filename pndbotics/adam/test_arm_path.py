@@ -222,7 +222,7 @@ class PathTests(unittest.TestCase):
     def test_hard_fault_keeps_failed_joint_and_original_command(self):
         with rig() as r:
             r.begin()
-            r.feedback=lambda r,q:q.__setitem__(22,q[22]+math.radians(3.04))
+            r.feedback=lambda r,q:q.__setitem__(22,q[22]+math.radians(7.04))
             r.advance()
             frames=len(r.writes)
             r.sleep(.8)
@@ -284,15 +284,35 @@ class PathTests(unittest.TestCase):
             self.assertEqual(state['motion_phase'], 'NO_PROGRESS')
             self.assertFalse(state['settled'])
 
-    def test_preempt_before_three_degree_fault(self):
+    def test_proposed_setpoint_pauses_at_seven(self):
+        with rig() as r:
+            # Drift behind the initial pose after takeover. No waypoint has
+            # been crossed yet, so this isolates PATH_LAG from NO_FOLLOW.
+            token = r.begin()
+            start = r.last[17]
+            lagged = start - math.radians(6.95)
+            r.feedback = lambda r,q: q.__setitem__(17, lagged)
+            s = r.observe(token)
+            self.assertEqual(s['motion_phase'], 'PATH_PAUSED')
+            reason = s['path']['reason']
+            self.assertEqual(reason['code'], 'PATH_LAG')
+            self.assertEqual(reason['limit_deg'],7.)
+            self.assertGreaterEqual(reason['error_deg'],7.)
+            self.assertLess(math.degrees(abs(r.last[17]-lagged)),7.)
+            frozen = r.last.copy()
+            r.sleep(.5)
+            self.assertEqual(r.last,frozen)
+            self.assertFalse(s['last_error'])
+
+    def test_stalled_axis_still_triggers_no_follow(self):
         with rig() as r:
             start = r.pos[17]
             r.feedback = lambda r,q: q.__setitem__(17, start)
-            s = r.observe(r.begin())
-            self.assertEqual(s['motion_phase'], 'PATH_PAUSED')
-            self.assertEqual(s['path']['reason']['code'], 'PATH_LAG')
-            self.assertLess(math.degrees(abs(r.last[17]-start)), 2.8)
-            self.assertFalse(s['last_error'])
+            paused = r.observe(r.begin())
+            self.assertEqual(paused['motion_phase'],'PATH_PAUSED')
+            self.assertEqual(paused['path']['reason']['code'],'NO_FOLLOW')
+            self.assertLess(abs(math.degrees(r.last[17]-start)),7.)
+            self.assertFalse(paused['last_error'])
 
     def test_stillness_rejection_does_not_repeat_any_successful_write(self):
         with rig() as r, contextlib.redirect_stdout(io.StringIO()):
@@ -364,3 +384,60 @@ class PathTests(unittest.TestCase):
             self.assertEqual(r.call('prepare_step',first=1,previous=Q[20],
                              points=[Q[21]],duration_s=1)['code'],'INVALID_ARGUMENT')
             self.assertFalse(r.writes)
+
+
+class SevenDegreeTests(unittest.TestCase):
+    """Boundaries in both directions, using memory-only feedback."""
+
+    def test_preview_comparison_inclusive(self):
+        for sign in (1., -1.):
+            for gap in (2.8,3.,3.89,6.999,7.,7.001):
+                with self.subTest(sign=sign,gap=gap), rig() as r:
+                    token=r.begin()
+                    r.call('path_pulse', **token)
+                    path=r.controller._path
+                    self.assertAlmostEqual(math.degrees(path.margin),7.)
+                    measured=r.last.copy()
+                    measured[22]+=sign*math.radians(gap)
+                    sample=path.sample(0.,r.now,measured)
+                    self.assertEqual(sample is None, gap>=7.)
+                    if gap>=7.:
+                        self.assertEqual(path.reason['code'],'PATH_LAG')
+                        self.assertEqual(path.reason['limit_deg'],7.)
+                    else:
+                        self.assertIsNone(path.reason)
+
+    def test_live_comparison_exclusive_including_other_axes(self):
+        for i in (3,20,22,28):
+            for sign in (1.,-1.):
+                for gap in (3.89,6.999,7.,7.001):
+                    with self.subTest(axis=i,sign=sign,gap=gap), rig() as r:
+                        r.begin()
+                        r.feedback=lambda sim,q:q.__setitem__(i,q[i]+sign*math.radians(gap))
+                        r.advance()
+                        status=r.call('get_state')
+                        self.assertEqual(status['path_lag_limit_deg'],7.)
+                        self.assertEqual(status['tracking_limit_deg'],7.)
+                        self.assertEqual(status['motion_phase']=='FAULT',gap>7.)
+                        if gap>7.:
+                            self.assertEqual(status['tracking_fault']['axis'],i)
+                            self.assertEqual(status['tracking_fault']['limit_deg'],7.)
+                            n=len(r.writes)
+                            r.sleep(.3)
+                            self.assertEqual(len(r.writes),n)
+                        else:
+                            self.assertIsNone(status['tracking_fault'])
+
+    def test_limits_are_independent(self):
+        with rig() as r:
+            r.controller._TERMINAL_INCREMENT=math.radians(.1)
+            r.controller._TRACKING_LIMIT=math.radians(7.5)
+            r.begin()
+            self.assertAlmostEqual(math.degrees(r.controller._path.margin),7.)
+            self.assertEqual(r.call('get_state')['tracking_limit_deg'],7.5)
+
+    def test_terminal_still_bounds_single_increment(self):
+        with rig() as r:
+            self.assertAlmostEqual(math.degrees(r.controller._TERMINAL_INCREMENT),.2)
+            self.assertAlmostEqual(math.degrees(r.controller._MANUAL_TOL),1.5)
+            self.assertAlmostEqual(math.degrees(r.controller._ARRIVAL_SPEED),2.)

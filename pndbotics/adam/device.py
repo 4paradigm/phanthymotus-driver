@@ -1755,7 +1755,11 @@ class ArmControlPlugin:
     _ANGLE_EPS = 1.e-12  # round-off from subtracting angles in radians
     _TERMINAL_INCREMENT = math.radians(0.2)
     _REVIEW_DRIFT = math.radians(0.2)
-    _TRACKING_LIMIT = math.radians(3.0)
+    # Independent checks: proposed batch setpoint vs. latest measurement,
+    # then the last written command vs. measured pose over all 31 axes.
+    # Equal limits leave no early-warning gap. These values are experimental.
+    _PATH_LAG_LIMIT = math.radians(7.0)
+    _TRACKING_LIMIT = math.radians(7.0)
     _REVIEW_SECONDS = 30.0
 
     @staticmethod
@@ -1822,10 +1826,11 @@ class ArmControlPlugin:
                 self._fault(f"nonzero motor state: {flags}")
             if self._terminal and self._active and self._release_started_at is None:
                 worst = max(range(self._DOF), key=lambda i: abs(q[i]-self._seg_current[i]))
-                if abs(q[worst]-self._seg_current[worst]) > self._TRACKING_LIMIT:
+                if abs(q[worst]-self._seg_current[worst]) > self._TRACKING_LIMIT + self._ANGLE_EPS:
                     if self._tracking_fault is None:
                         self._tracking_fault = dict(
                             tick=tick, axis=worst, joint=ADAM_PRO_JOINTS[worst],
+                            limit_deg=round(math.degrees(self._TRACKING_LIMIT), 5),
                             measured_deg=round(math.degrees(q[worst]), 5),
                             commanded_deg=round(math.degrees(self._seg_current[worst]), 5),
                             error_deg=round(math.degrees(abs(q[worst]-self._seg_current[worst])), 5))
@@ -2563,7 +2568,7 @@ class ArmControlPlugin:
                     [self._current_q[i] for i in ids], goals, preferred_span,
                     min(self._MAX_VELOCITY_RAD_S, self._TERMINAL_INCREMENT*self._rate_hz),
                     self._MANUAL_TOL, self._MIN_RESPONSE,
-                    self._TRACKING_LIMIT-self._TERMINAL_INCREMENT)
+                    self._PATH_LAG_LIMIT)
                 self._path.until = now + ArmPath.LEASE_S
             self._terminal = review is not None
             self._pending_takeover = review if not self._active else None
@@ -2700,10 +2705,16 @@ class ArmControlPlugin:
                 "terminal_api": 1, "path_api": 1,
                 "path": self._path.report() if self._path else None,
                 "tracking_fault": self._tracking_fault,
+                "path_lag_limit_deg": round(math.degrees(self._PATH_LAG_LIMIT), 5),
+                "tracking_limit_deg": round(math.degrees(self._TRACKING_LIMIT), 5),
                 "state": ("error" if self._last_error else "releasing" if self._release_started_at
                           else "active" if self._active else "idle"),
                 "owner": "terminal" if self._terminal else "card" if self._active else None,
                 "tracking_joint_count": len(self._target_q), "settled": self._settled(now),
+                # Completion is not an assertion of accuracy or permission to move.
+                # In fixed mode, a stable residual already has its own review handshake.
+                "segment_complete": bool(tracking and (
+                    phase == "AT_TARGET" or (self._fixed_arrival and phase == "OFFSET_WARNING"))),
                 "motion_phase": phase,
                 "offset_joints": [k for k, (_, name, _, _) in ARM_JOINT_CONTROLS.items()
                                   if self._joint_index(name) in offsets] if offsets else [],
