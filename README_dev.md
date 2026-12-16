@@ -2523,5 +2523,7 @@ read only this layout, never a vendor JSON.
 **Fail closed.** Without a declaration whose mount is verified, a consumer may
 still use the returns as obstacles but must not let them relax any safety check
 (`navi` will not widen head gaze or allow a short reverse on an unverified scan).
-Keep existing `topic_out` ports where they are and append the point cloud after
-them — saved canvases wire by port index.
+Saved canvases wire `topic_out` by port index: keep active ports in place when
+adding a point cloud, and if legacy JSON or visualization ports are removed
+(e.g. Tianyi `laser_scan` exposing only `sensor/pointcloud` on port 0), update
+any saved canvas wired to the old ports.

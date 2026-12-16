@@ -675,13 +675,8 @@ def test_laser_scan_plugin_prefix_unknown_action_and_lifecycle():
 
     tool = plugin.get_tool()
     assert tool["multiInstance"] is False
-    # Existing canvases wire laser_scan by port index: JSON and viz keep
-    # ports 0 and 1, the point cloud is appended as port 2.
-    assert [t["format"] for t in tool["topic_out"]] == [
-        "data/json", "image/jpeg", "sensor/pointcloud"]
-    assert tool["topic_out"][0]["topic"] == "/nvidia_desktop/state/laser_scan"
-    assert tool["topic_out"][1]["topic"] == "/nvidia_desktop/state/laser_scan_viz"
-    assert tool["topic_out"][2]["topic"] == "/nvidia_desktop/state/laser_scan/points"
+    assert [t["format"] for t in tool["topic_out"]] == ["sensor/pointcloud"]
+    assert tool["topic_out"][0]["topic"] == "/nvidia_desktop/state/laser_scan/points"
 
     packed = plugin._pack_pointcloud([
         {"angle": 0.0, "distance": 2.0, "valid": True},
@@ -700,8 +695,7 @@ def test_laser_scan_plugin_prefix_unknown_action_and_lifecycle():
     assert plugin.dispatch("unknown_verb", {}) is None
     info = plugin.dispatch("info", {})
     assert info["state"] == "idle"
-    assert [t["format"] for t in info["topic_out"]] == [
-        "data/json", "image/jpeg", "sensor/pointcloud"]
+    assert [t["format"] for t in info["topic_out"]] == ["sensor/pointcloud"]
     assert plugin.dispatch("start", {})["state"] == "running"
     assert plugin.dispatch("stop", {})["state"] == "idle"
 

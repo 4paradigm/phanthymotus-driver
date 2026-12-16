@@ -7964,11 +7964,7 @@ class HealthCheckPlugin:
 # ══════════════════════════════════════════════════════════════════════════════
 
 class LaserScanPlugin:
-    """激光雷达原始数据 — 轮询 Slamtec 底盘 laserscan 端点 (默认 8Hz)。
-
-    端口顺序是对外契约：port 0 原始 JSON、port 1 俯视图沿用至今，已保存的画布按下标接线；
-    sensor/pointcloud 只能追加在后面（port 2），不能插到前面。
-    """
+    """激光雷达点云 — 轮询 Slamtec 底盘 laserscan 端点 (默认 8Hz)，输出 Motus `sensor/pointcloud`。"""
 
     PREFIX = "laser_scan"
 
@@ -7978,8 +7974,6 @@ class LaserScanPlugin:
         self._ros2 = ros2
         self._slamtec = slamtec_client
         self._lock = threading.Lock()
-        self._topic = f"/{namespace}/state/laser_scan"
-        self._topic_viz = f"/{namespace}/state/laser_scan_viz"
         self._points_topic = f"/{namespace}/state/laser_scan/points"
         raw_hz = float(self._cfg.get("poll_hz", 8.0))
         self._poll_hz = max(0.5, min(20.0, raw_hz))
@@ -7988,7 +7982,6 @@ class LaserScanPlugin:
         })
         self._scan_interface = {
             "schema": "motus.scan/1",
-            "topic": self._topic,
             "points_topic": self._points_topic,
             "frame_id": "base_link",
             "mount_to_base": dict(self._mount),
@@ -8000,18 +7993,9 @@ class LaserScanPlugin:
         }
         self._running = False
         self._thread = None
-        self._latest_raw = None
-        self._viz_due = 0.0
 
         self._pub_node = Node("tianyi2_laserscan_pub", context=ros2.ctx_core)
         ros2.executor_core.add_node(self._pub_node)
-        self._pub = self._pub_node.create_publisher(String, self._topic, _LOW_LAT_QOS)
-        try:
-            from sensor_msgs.msg import CompressedImage
-            self._pub_viz = self._pub_node.create_publisher(
-                CompressedImage, self._topic_viz, _LOW_LAT_QOS)
-        except ImportError:
-            self._pub_viz = None
         try:
             from std_msgs.msg import UInt8MultiArray
             self._points_pub = self._pub_node.create_publisher(
@@ -8021,8 +8005,6 @@ class LaserScanPlugin:
 
     def _topic_out(self) -> list[dict]:
         return [
-            {"topic": self._topic, "format": "data/json"},
-            {"topic": self._topic_viz, "format": "image/jpeg"},
             {"topic": self._points_topic, "format": "sensor/pointcloud",
              "desc": "原始 laser 平面点云，z=0m"},
         ]
@@ -8032,7 +8014,7 @@ class LaserScanPlugin:
             "name": "laser_scan",
             "type": "sensor",
             "multiInstance": False,
-            "description": f"天轶2.0 二维激光雷达 — {self._poll_hz:g}Hz 原始测距 JSON（含 motus.scan/1 元数据）+ 1Hz 俯视点云图 + 平面点云（sensor/pointcloud，base_link z=0）",
+            "description": f"天轶2.0 二维激光雷达 — {self._poll_hz:g}Hz 平面点云（sensor/pointcloud，base_link z=0）",
             "inputSchema": {
                 "type": "object",
                 "properties": {},
@@ -8055,13 +8037,6 @@ class LaserScanPlugin:
             poll_thread, self._thread = self._thread, None
         if poll_thread is not None and poll_thread.is_alive() and poll_thread is not threading.current_thread():
             poll_thread.join(timeout=1.0)
-
-    def _enrich_scan(self, data: dict) -> dict:
-        payload = dict(data)
-        payload["stamp_ms"] = int(time.time() * 1000)
-        payload.setdefault("frame_id", "base_link")
-        payload["scan_interface"] = self._scan_interface
-        return payload
 
     def _pack_pointcloud(self, laser_points: list) -> bytes:
         """Pack planar scan into Motus `sensor/pointcloud` layout: <u32 step=12><u32 N><f32 x,y,z × N>."""
@@ -8097,74 +8072,16 @@ class LaserScanPlugin:
             try:
                 data = self._slamtec.get_laser_scan()
                 if data and "error" not in data:
-                    msg = String()
-                    msg.data = json.dumps(self._enrich_scan(data))
-                    self._pub.publish(msg)
-
                     laser_points = data.get("laser_points", data.get("data", []))
-                    self._latest_raw = laser_points
                     if self._points_pub is not None and UInt8MultiArray is not None:
                         cloud = UInt8MultiArray()
                         cloud.data = array("B", self._pack_pointcloud(laser_points))
                         self._points_pub.publish(cloud)
             except Exception:
                 pass
-            # 俯视图按墙钟 1Hz 出图，与轮询频率解耦。
-            if self._pub_viz and self._latest_raw and t0 >= self._viz_due:
-                self._viz_due = t0 + 1.0
-                self._publish_viz()
             remaining = period - (time.monotonic() - t0)
             if remaining > 0.005:
                 time.sleep(remaining)
-
-    def _publish_viz(self):
-        """生成俯视图 JPEG 发到 viz topic."""
-        try:
-            import cv2, numpy as np
-            from sensor_msgs.msg import CompressedImage
-        except ImportError:
-            return
-        pts = self._latest_raw
-        if not pts:
-            return
-        size = 400
-        scale = (size // 2) / 6.0
-        img = np.full((size, size, 3), (20, 20, 20), dtype=np.uint8)
-        for p in pts:
-            if not p.get("valid"):
-                continue
-            dist = p["distance"]
-            if dist > 6.0:
-                continue
-            angle = p["angle"]
-            px = int(size // 2 + dist * np.sin(angle) * scale)
-            py = int(size // 2 - dist * np.cos(angle) * scale)
-            if 0 <= px < size and 0 <= py < size:
-                ratio = min(dist / 3.0, 1.0)
-                r = int(255 * (1.0 - ratio))
-                b = int(255 * ratio)
-                cv2.circle(img, (px, py), 1, (b, 0, r), -1)
-        cv2.circle(img, (size // 2, size // 2), 6, (0, 255, 0), -1)
-        cv2.line(img, (size // 2, size // 2), (size // 2, 10), (0, 255, 0), 1)
-        for label, a_range, color in [
-            ("F", (-0.52, 0.52), (255, 255, 0)),
-            ("L", (1.04, 2.09), (0, 255, 255)),
-            ("R", (-2.09, -1.04), (255, 0, 255)),
-        ]:
-            mid = (a_range[0] + a_range[1]) / 2
-            lx = int(size // 2 + 3.5 * scale * np.sin(mid))
-            ly = int(size // 2 - 3.5 * scale * np.cos(mid))
-            cv2.putText(img, label, (lx - 8, ly + 5),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 1)
-        for r in [2, 4, 6]:
-            cv2.circle(img, (size // 2, size // 2), int(r * scale), (50, 50, 50), 1)
-            cv2.putText(img, f"{r}m", (size // 2 + 5, size // 2 - int(r * scale) + 12),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.35, (80, 80, 80), 1)
-        _, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 80])
-        viz_msg = CompressedImage()
-        viz_msg.format = "jpeg"
-        viz_msg.data = buf.tobytes()
-        self._pub_viz.publish(viz_msg)
 
     def dispatch(self, action: str, args: dict) -> dict | None:
         if action == "start":
