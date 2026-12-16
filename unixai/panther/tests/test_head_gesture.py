@@ -74,6 +74,7 @@ def _make_device(
     }
     device._lock = threading.RLock()
     device._head_lock = threading.RLock()
+    device._head_arb_lock = threading.RLock()
     device._head_active = None
     limits = live_limits_deg or {
         "joint_head0": (-90.0, 90.0),
@@ -291,6 +292,7 @@ class PantherHeadGestureRuntimeTest(unittest.TestCase):
             )
             self.assertEqual(started["state"], "queued")
             self.assertEqual(started["waypoints"], 2)
+            self.assertGreater(started["expected_duration_s"], 0.0)
             self.assertTrue(done.wait(3.0))
 
         self.assertEqual(len(completions), 1)
@@ -416,6 +418,129 @@ class PantherHeadGestureRuntimeTest(unittest.TestCase):
 
         self.assertEqual(completions[0][1], "error")
         self.assertIn("head_forward_position_controller", completions[0][2]["error"])
+
+    def test_runtime_aborts_when_controller_cache_is_stale_or_missing(self):
+        for case, stale_entry in (
+            ("stale", ({"head_forward_position_controller": "active"}, time.monotonic() - 10.0)),
+            ("missing", None),
+        ):
+            with self.subTest(case=case):
+                device, _ = _make_device(
+                    head_cfg={"high_speed_deg_s": 20.0, "publish_rate_hz": 100.0}
+                )
+                done = threading.Event()
+                completions = []
+
+                def on_complete(action_id, status, result, tool):
+                    completions.append((action_id, status, result, tool))
+                    done.set()
+
+                with patch.dict(sys.modules, _fake_ros_modules()), patch.object(
+                    device_module, "_notify_completion", side_effect=on_complete
+                ):
+                    device.head_gesture(
+                        {"action": "shake", "cycles": 2, "shake_amplitude_deg": 25.0, "speed": "low"}
+                    )
+                    time.sleep(0.04)
+                    if stale_entry is None:
+                        device._cache.pop("controllers", None)
+                    else:
+                        device._cache["controllers"] = stale_entry
+                    self.assertTrue(done.wait(2.0))
+
+                self.assertEqual(completions[0][1], "error")
+                self.assertIn("controller_manager", completions[0][2]["error"])
+
+    def test_concurrent_head_and_head_gesture_starts_never_overlap(self):
+        device, _ = _make_device(
+            head_cfg={"high_speed_deg_s": 30.0, "low_speed_deg_s": 20.0, "publish_rate_hz": 100.0}
+        )
+        running_threads = set()
+        overlap_detected = False
+        track_lock = threading.Lock()
+        events = []
+
+        orig_run_head = device._run_head_motion
+        orig_run_gesture = device._run_head_gesture
+
+        def tracked_head(*args):
+            nonlocal overlap_detected
+            tid = threading.get_ident()
+            with track_lock:
+                if running_threads:
+                    overlap_detected = True
+                running_threads.add(tid)
+            try:
+                orig_run_head(*args)
+            finally:
+                with track_lock:
+                    running_threads.discard(tid)
+
+        def tracked_gesture(*args):
+            nonlocal overlap_detected
+            tid = threading.get_ident()
+            with track_lock:
+                if running_threads:
+                    overlap_detected = True
+                running_threads.add(tid)
+            try:
+                orig_run_gesture(*args)
+            finally:
+                with track_lock:
+                    running_threads.discard(tid)
+
+        device._run_head_motion = tracked_head
+        device._run_head_gesture = tracked_gesture
+
+        with patch.dict(sys.modules, _fake_ros_modules()), patch.object(
+            device_module, "_notify_completion", side_effect=lambda *a: events.append(a)
+        ):
+            for _ in range(5):
+                barrier = threading.Barrier(2)
+                results = []
+                errors = []
+
+                def call_head():
+                    try:
+                        barrier.wait(timeout=2.0)
+                        results.append(device.head({"action": "look", "yaw_deg": 20.0, "pitch_deg": 0.0}))
+                    except Exception as exc:
+                        errors.append(exc)
+
+                def call_gesture():
+                    try:
+                        barrier.wait(timeout=2.0)
+                        results.append(device.head_gesture({"action": "nod", "cycles": 1, "nod_amplitude_deg": 10.0}))
+                    except Exception as exc:
+                        errors.append(exc)
+
+                t1 = threading.Thread(target=call_head)
+                t2 = threading.Thread(target=call_gesture)
+                t1.start()
+                t2.start()
+                t1.join(timeout=5.0)
+                t2.join(timeout=5.0)
+                self.assertEqual(errors, [])
+                self.assertEqual(len(results), 2)
+                device.head({"action": "stop"})
+
+        self.assertFalse(overlap_detected)
+        self.assertIsNone(device._head_active)
+
+    def test_replacement_refused_when_previous_worker_still_stopping(self):
+        device, _ = _make_device()
+        sentinel_stop = threading.Event()
+        device._head_active = {"action_id": "stuck", "stop": sentinel_stop}
+        with patch.object(
+            device,
+            "_stop_head",
+            return_value={"state": "stopping", "stopped": True, "action_id": "stuck"},
+        ):
+            with self.assertRaisesRegex(RuntimeError, "still stopping"):
+                device.head_gesture({"action": "nod"})
+            with self.assertRaisesRegex(RuntimeError, "still stopping"):
+                device.head({"action": "look", "yaw_deg": 10.0, "pitch_deg": 0.0})
+        self.assertEqual(device._head_active["action_id"], "stuck")
 
 
 if __name__ == "__main__":

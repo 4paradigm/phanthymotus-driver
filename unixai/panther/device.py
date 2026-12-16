@@ -224,6 +224,7 @@ class PantherDevice:
         self._arm_lock = threading.RLock()
         self._arm_active = None
         self._head_lock = threading.RLock()
+        self._head_arb_lock = threading.RLock()
         self._head_active = None
         self._closed = False
         self._node = Node("panther_motus_driver")
@@ -1732,19 +1733,16 @@ class PantherDevice:
         if publish_rate_hz <= 0:
             raise ValueError("publish_rate_hz must be positive")
 
-        self._stop_head("replaced_by_new_command", wait_s=5.0)
-
         action_id = str(args.get("action_id") or f"panther_head_{uuid4().hex[:12]}")
         active = {"action_id": action_id, "action": action, "speed": speed_name,
                   "speed_deg_s": speed_deg_s, "publish_rate_hz": publish_rate_hz,
                   "stop": threading.Event(), "thread": None}
-        with self._head_lock:
-            self._head_active = active
-            thread = threading.Thread(target=self._run_head_motion,
-                                      args=(active, [float(current[name]) for name in HEAD_JOINTS], target),
-                                      daemon=True, name=f"panther_head_{action}")
-            active["thread"] = thread
-            thread.start()
+        self._start_head_worker(
+            active,
+            self._run_head_motion,
+            (active, [float(current[name]) for name in HEAD_JOINTS], target),
+            f"panther_head_{action}",
+        )
         return {"state": "queued", "action_id": action_id,
                 "action": action, "speed": speed_name, "speed_deg_s": speed_deg_s,
                 "yaw_deg": math.degrees(target[0]), "pitch_deg": math.degrees(target[1])}
@@ -1775,6 +1773,28 @@ class PantherDevice:
                 if self._head_active is active:
                     self._head_active = None
             _notify_completion(active["action_id"], status, result, "head")
+
+    def _get_head_arb_lock(self) -> threading.RLock:
+        with self._head_lock:
+            lock = getattr(self, "_head_arb_lock", None)
+            if lock is None:
+                lock = threading.RLock()
+                self._head_arb_lock = lock
+            return lock
+
+    def _start_head_worker(self, active: dict, target, args: tuple, name: str) -> None:
+        """Atomically stop any active head worker, wait for exit, and start its replacement."""
+        with self._get_head_arb_lock():
+            stopped = self._stop_head("replaced_by_new_command", wait_s=5.0)
+            if stopped.get("state") == "stopping":
+                raise RuntimeError("previous head motion is still stopping; call stop and retry")
+            with self._head_lock:
+                if self._head_active is not None:
+                    raise RuntimeError("a head motion is already active; call stop first")
+                self._head_active = active
+                thread = threading.Thread(target=target, args=args, daemon=True, name=name)
+                active["thread"] = thread
+                thread.start()
 
     def _stop_head(self, reason: str, wait_s: float) -> dict:
         with self._head_lock:
@@ -1862,8 +1882,6 @@ class PantherDevice:
         estimated_s = head_gesture_duration_s(
             start_pos, waypoints, math.radians(speed_deg_s), publish_rate_hz
         )
-        self._stop_head("replaced_by_new_command", wait_s=5.0)
-
         action_id = str(args.get("action_id") or f"panther_head_gesture_{uuid4().hex[:12]}")
         active = {
             "action_id": action_id,
@@ -1875,18 +1893,13 @@ class PantherDevice:
             "stop": threading.Event(),
             "thread": None,
         }
-        with self._head_lock:
-            if self._head_active is not None:
-                raise RuntimeError("a head motion is already active; call stop first")
-            self._head_active = active
-            thread = threading.Thread(
-                target=self._run_head_gesture,
-                args=(active, start_pos, waypoints, meta),
-                daemon=True,
-                name=f"panther_head_gesture_{action}",
-            )
-            active["thread"] = thread
-            thread.start()
+        self._start_head_worker(
+            active,
+            self._run_head_gesture,
+            (active, start_pos, waypoints, meta),
+            f"panther_head_gesture_{action}",
+        )
+        duration_rounded = round(estimated_s, 2)
         response = {
             "state": "queued",
             "action_id": action_id,
@@ -1894,7 +1907,8 @@ class PantherDevice:
             "speed": speed_name,
             "speed_deg_s": speed_deg_s,
             "waypoints": len(waypoints),
-            "estimated_duration_s": round(estimated_s, 2),
+            "expected_duration_s": duration_rounded,
+            "estimated_duration_s": duration_rounded,
         }
         for key in ("cycles", "amplitude_deg", "hold_s"):
             if key in meta:
@@ -1906,8 +1920,9 @@ class PantherDevice:
         if joint_msg is None or not fresh(received):
             raise RuntimeError("fresh /joint_states lost during head_gesture")
         controllers, controllers_at = self._get("controllers")
-        if (controllers is not None and fresh(controllers_at, 3.0)
-                and controllers.get("head_forward_position_controller") != "active"):
+        if not fresh(controllers_at, 3.0) or not controllers:
+            raise RuntimeError("fresh controller_manager state lost during head_gesture")
+        if controllers.get("head_forward_position_controller") != "active":
             raise RuntimeError("head_forward_position_controller is no longer active")
 
     def _run_head_gesture(
