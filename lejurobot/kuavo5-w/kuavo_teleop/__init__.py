@@ -149,6 +149,11 @@ class KuavoTeleopPlugin:
     def _recording_dir(self):
         return self._recorder().directory
 
+    def _require_replay_idle(self):
+        from .teach import playback_active
+        if playback_active(self._bundle) or (self._player and self._player.status().get('playing')):
+            raise ValueError('robot_busy_wait_for_completion')
+
     def _inspect(self, name):
         from .teach import read_recording, recording_path
         if not name:
@@ -181,6 +186,7 @@ class KuavoTeleopPlugin:
     def _play(self, name, speed=None):
         from .teach import Player, latest_recording, recording_path, validate_speed_scale
         speed = validate_speed_scale(1. if speed is None else speed)
+        self._require_replay_idle()
         if self._bundle is None or self.mode != "live" or self._executor is None:
             raise ValueError(self._live_error or "playback_requires_explicit_live_teleop")
         if self.session.engaged:
@@ -229,6 +235,7 @@ class KuavoTeleopPlugin:
                 self.stop()
                 return self.dispatch("info", {})
             if action == "record_start":
+                self._require_replay_idle()
                 if self._executor is None:
                     raise ValueError(self._live_error or 'recording_requires_live_teleop')
                 if not self.session.running:
@@ -263,6 +270,9 @@ class KuavoTeleopPlugin:
                     raise ValueError('action_id_not_current')
                 return status
             if action == "prepare":
+                if self._executor is None:
+                    raise ValueError(self._live_error or 'prepare_requires_explicit_live_teleop')
+                self._require_replay_idle()
                 result = self._executor.prepare()
                 self.session.reset_mapping()
                 return result
@@ -275,6 +285,7 @@ class KuavoTeleopPlugin:
                 return self.dispatch("info", {})
             if action != "start":
                 return None
+            self._require_replay_idle()
             if self._live_error and self._executor is None:
                 raise ValueError(self._live_error)
             topic = validate_topic(args.get("input_topic"))

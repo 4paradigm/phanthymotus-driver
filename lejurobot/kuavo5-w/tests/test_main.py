@@ -14,11 +14,12 @@ from email.message import Message
 from unittest.mock import patch
 
 import yaml
+from common import logsafe
 
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location("kuavo_main", ROOT / "main.py")
 main = importlib.util.module_from_spec(spec)
-with patch.dict(sys.modules, {"common": types.SimpleNamespace(logsafe=types.SimpleNamespace(install=lambda: None))}):
+with patch.object(logsafe, 'install'):
     spec.loader.exec_module(main)
 
 
@@ -258,10 +259,12 @@ class DeploymentTests(unittest.TestCase):
         self.assertTrue(config['host_runtime']['controller_boot_required'])
         self.assertIn("ROS_DOMAIN_ID=42", compose["environment"])
         # build.sh flattens driver contents and copies extras under basename.
+        extras = {(ROOT / value).resolve().name: (ROOT / value).resolve()
+                  for value in meta.get('build_context_extras', [])}
         for line in (ROOT / "Dockerfile").read_text().splitlines():
             if line.startswith("COPY "):
                 for source in shlex.split(line)[1:-1]:
-                    candidate = ROOT.parents[1] / "common" if source == "common/" else ROOT / source
+                    candidate = extras.get(source.rstrip('/'), ROOT / source)
                     self.assertTrue(candidate.exists(), f"COPY source missing: {source}")
         self.assertIn("COPY deploy/ /deploy/", (ROOT / "Dockerfile").read_text())
         self.assertIn("COPY resource/ /work/resource/", (ROOT / "Dockerfile").read_text())

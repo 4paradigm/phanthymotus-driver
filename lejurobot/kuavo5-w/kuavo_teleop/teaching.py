@@ -28,7 +28,7 @@ except ModuleNotFoundError as exc:
 
 from .model import ARM_NAMES, SIDES
 from .teach import (COMPLETION_TIMEOUT, MAX_BYTES, Player, Recorder, SCHEMA, checked_playback_frames, check_playback_duration,
-                    list_recordings, read_recording, read_recording_bytes, recording_path,
+                    list_recordings, read_recording, read_recording_bytes, recording_path, parse_recording, playback_active,
                     speed_scale_field, validate_speed_scale)
 
 
@@ -72,19 +72,28 @@ class KuavoTeachingAdapter:
             raise ValueError(result.get("error") or "teleop_control_error")
         return result
 
+    def _require_live_control(self):
+        control = self.control
+        if control is None or control.mode != 'live' or control._executor is None:
+            raise ValueError('teaching_playback_requires_explicit_live_teleop')
+        return control
+
     def info(self):
         control = self.control
         value = control.dispatch("info", {}) if control else {}
         live = value.get("live") or {}
         recording = self.recorder.status()
-        playing = self.player.status()["playing"]
+        playing = self.player.status()["playing"] or playback_active(self.bundle)
         active = bool(value.get("preview_engaged"))
         can_record = bool(control and control.mode == "live" and value.get("input_fresh")
                           and value.get("mapped") and live.get("calibrated")
                           and not live.get("faulted") and not playing)
+        motion_available = bool(control and control.mode == 'live' and control._executor is not None)
         return {"state": value.get("state", "idle"), "reason": value.get("reason"),
                 "busy": active or recording["recording"] or playing,
                 "can_prepare": not recording["recording"] and not playing,
+                "motion_available": motion_available,
+                "dependency_error": None if motion_available else 'teaching_playback_requires_explicit_live_teleop',
                 "session_id": f"{control.session.server_epoch}:{control.session.run_id}" if control else None,
                 "input_fresh": value.get("input_fresh", False), "mapped": value.get("mapped", False),
                 "can_record": can_record, "recording": recording,
@@ -100,10 +109,9 @@ class KuavoTeachingAdapter:
                 if key in ("feedback", "model"):
                     self.bundle.sensors.teleop_snapshot()
                 elif key == "control":
-                    if not self.control or self.control.mode != "live":
-                        raise ValueError("请将 teleop_control 的 mode 设置为 live")
+                    self._require_live_control()
                     self.bundle.state.require_motion((3,))
-                    if self.player.status()["playing"]:
+                    if self.player.status()["playing"] or playback_active(self.bundle):
                         raise ValueError("请先结束回放")
                 elif not self.control or not self.control.session.running or not self.control.session.info()["input_fresh"]:
                     raise ValueError("请启动 PICO → 遥操卡连线并连接头显")
@@ -155,10 +163,10 @@ class KuavoTeachingAdapter:
                 "requires_local_trial": True}
 
     def export_recording(self, recording):
-        current = self.inspect(recording['filename'])
+        current, _, data = self._recording_snapshot(recording['filename'])
         if current['sha256'] != recording['sha256']:
             raise ValueError('recording_changed_record_again')
-        return read_recording_bytes(self._path(recording['filename']))
+        return data
 
     def import_recording(self, manifest, data):
         if self.info()['busy']:
@@ -184,18 +192,23 @@ class KuavoTeachingAdapter:
             raise
 
     def inspect(self, filename):
+        return self._recording_snapshot(filename)[0]
+
+    def _recording_snapshot(self, filename):
         path = self._path(filename)
-        header, frames = read_recording(path)
+        data = read_recording_bytes(path)
+        header, frames = parse_recording(data)
         binding = header.get("binding") or {"model_sha256": self.bundle.sensors.teleop_snapshot()["model_sha256"]}
         # Imported/recorded model identity must still match this robot.
         if binding["model_sha256"] != self.bundle.sensors.teleop_snapshot()["model_sha256"]:
             raise ValueError("recording_model_changed")
         stride = max(1, len(frames)//200)
-        return {"filename": filename, "sha256": hashlib.sha256(read_recording_bytes(path)).hexdigest(),
+        recording = {"filename": filename, "sha256": hashlib.sha256(data).hexdigest(),
                 "binding": binding, "frames": len(frames), "duration_seconds": frames[-1]["t_ns"]/1e9,
                 "preview": [{"t": f["t_ns"]/1e9, "kind": "target",
                              "joints": [math.degrees(v) for v in f["arms"]]}
                             for f in frames[::stride]]}
+        return recording, frames, data
 
     def start_difference(self, filename):
         try:
@@ -215,10 +228,13 @@ class KuavoTeachingAdapter:
     def play(self, filename, args):
         speed = validate_speed_scale(args.get('speed_scale', 1.))
         with self._lock:
+            control = self._require_live_control()
             if self.info()["busy"]:
                 raise ValueError("stop_teleop_grips_before_playback")
-            recording = self.inspect(filename)
-            _, frames = read_recording(self._path(filename))
+            recording, frames, data = self._recording_snapshot(filename)
+            expected = args.get('_recording_sha256')
+            if expected is not None and recording['sha256'] != expected:
+                raise ValueError('skill_recording_or_binding_changed')
             check_playback_duration(frames, speed)
             context = self.execution_context()
             signature = (filename, recording["sha256"], context, speed)
@@ -234,14 +250,11 @@ class KuavoTeachingAdapter:
             preview = self.preview
             if not preview or preview[0] != args["preview_id"] or preview[1] <= time.monotonic() or preview[2] != signature:
                 raise ValueError("teaching_preview_mismatch_or_expired")
-            control = self.control
-            if control is None or control.mode != "live" or control._executor is None:
-                raise ValueError("teaching_playback_requires_explicit_live_teleop")
             executor = control._executor
             self.preview = None
             self._call("stop")
             executor.prepare()
-            result = self.player.play(filename, speed=speed)
+            result = self.player.play(filename, speed=speed, recording_data=data)
             return dict(result, state="running")
 
     def wait(self, action_id):
@@ -278,6 +291,9 @@ class KuavoTeachingWorkbench(TeachingPlugin):
         if result.get('executed') is False:
             result['execution_arguments']['speed_scale'] = args.get('speed_scale', 1.)
         return result
+
+    def _play(self, recording, args, purpose, draft_id=None):
+        return super()._play(recording, dict(args, _recording_sha256=recording['sha256']), purpose, draft_id)
 
     def dispatch(self, action, args):
         # Canvas retains hidden values after switching action. A stale speed

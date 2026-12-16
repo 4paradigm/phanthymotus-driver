@@ -760,7 +760,7 @@ Dockerfile 已按此布局配置，并将部署片段放入镜像 `/deploy/servi
 并条件补充openssh-client/sshpass，分别用于DDS participant、遥测/图像及跨机自动部署。不安装本地 ROS2 `geometry_msgs`：
 厂商 ROS1 `Twist` 是 rosbridge JSON 消息，由机器人侧解析。
 Python 依赖仅为配置解析用 PyYAML 和连接 rosbridge 用 websocket-client，不安装完整厂商 SDK。
-新增三个 `COPY` 来源的文件内容合计 224357 字节（遥操包 136603、共用示教工作台 85094、独立预览用 DDS profile 2660）。这是源文件体积，不含镜像层元数据和压缩；前两项供新卡运行，profile 仅供独立预览 CLI，生产入口读取宿主机挂载。
+新增三个 `COPY` 来源的文件内容合计 229113 字节（遥操包 141359、共用示教工作台 85094、独立预览用 DDS profile 2660）。这是源文件体积，不含镜像层元数据和压缩；前两项供新卡运行，profile 仅供独立预览 CLI，生产入口读取宿主机挂载。
 这些是运行所需的依赖；实际基础镜像是否已提供及最终镜像增量仍需容器构建核实，不能用离线测试替代。
 本地仅构建、不推送的示例（从仓库根目录运行）：
 
