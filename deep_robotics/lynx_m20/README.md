@@ -49,6 +49,26 @@ Agent Core 收到注册后会立即探测 MCP，所以共享运行时先绑定 H
 - RGB 录像通过 `vision_capture` 的 `record_video` 动作录制前置相机。`duration_s` 接受 1–30 的整数，省略时录制 5 秒。完成事件返回无声 H.264 MP4 的路径，默认保存在 `/opt/phanthy-motus/data/vision_capture/videos/`。`stop` 可取消本次录像。
 - M20 Pro：将 `model_variant` 改为 `pro` 后，额外开放里程计、定位初始化、单点导航、取消和状态查询。
 
+## 录像管理和验证
+
+前置相机录像按 UTC 时间命名，例如 `m20_front_20261217_093000Z_0123abcd.mp4`。录制前要求目标分区至少有 128 MiB 可用空间。单段达到 64 MiB 或发布前剩余空间低于 64 MiB 时，驱动会放弃本次录像并清理临时文件。已保存的录像不会自动删除。
+
+在 `vision_capture` 中调用 `{"action":"list"}` 可按修改时间从新到旧查看录像，包括旧版以动作 ID 命名的 MP4。需要释放空间时，用 `{"action":"delete","name":"m20_front_20261217_093000Z_0123abcd.mp4"}` 指定列表中的完整文件名。该操作会永久删除所选文件。
+
+在仓库根目录运行以下测试。默认用 `libx265` 生成合成输入，实际调用 FFmpeg 转码，并用 ffprobe 逐帧解码 1 秒和 30 秒两段成片。缺少 FFmpeg、ffprobe 或合成编码器时会跳过合成测试。
+
+```bash
+python3 -m pytest -q -s -rs tests/test_lynx_m20_video_media.py
+```
+
+在已获准录制的 M20 Pro 机载测试环境中，给同一命令设置前置 RTSP 地址即可使用实际相机。测试写入 pytest 临时目录，输出请求时长、实际耗时、文件大小、成片时长和解码帧数。现场画面按当地数据管理要求处理。
+
+```bash
+M20_TEST_FRONT_RTSP=rtsp://10.21.31.103:8554/video1 python3 -m pytest -q -s tests/test_lynx_m20_video_media.py
+```
+
+FFmpeg 超时上限为请求时长加 15 秒。成片时长允许偏差为请求时长的 10%，最多 0.5 秒。合成输入可以验证编码和文件完整性，机载超时余量和相机时间戳抖动仍需通过真机测量确认。
+
 ## 型号边界
 
 Compose 读取宿主机的 `/opt/phanthy-motus/.env`（安装脚本创建，与其它 Driver 共用，任何 Compose 版本均可）。在 Pro 主机的该文件中追加 `M20_MODEL_VARIANT_DEFAULT=pro`，以后即可原样使用 Bot 的部署命令。显式设置的 `M20_MODEL_VARIANT` 优先于主机默认值，两者均未设置时使用驱动配置中的 `standard`。供应商文档明确建图、定位和内置导航仅 M20 Pro 支持，因此标准版不会注册导航工具。建图由 Pro 机载 `drmap` 命令管理，不通过本 Driver 远程执行高权限 shell。

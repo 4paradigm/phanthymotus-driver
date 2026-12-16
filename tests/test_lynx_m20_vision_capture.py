@@ -1,5 +1,7 @@
 """Exercise M20 recording through the driver bundle without a robot or Agent Core."""
 
+import re
+import shutil
 import subprocess
 from pathlib import Path
 from queue import Queue
@@ -19,16 +21,18 @@ def camera(monkeypatch, tmp_path):
     monkeypatch.setattr(snapshot_archive, "acp_notify", lambda *args, **kw: events.put(args))
     streams = {"camera_front": {"url": "rtsp://robot/front"}}
     bundle = DriverBundle([M20VisionCapturePlugin(streams, {"output_dir": tmp_path})])
-    process = Mock(stdin=None)
+    process = Mock(stdin=None, diagnostics=b"")
     process.wait.return_value = 0
 
-    def launch(command):
+    def launch(command, *, stderr):
         process.command = command
+        stderr.write(process.diagnostics)
         Path(command[-1]).write_bytes(b"video")
         return process
 
     monkeypatch.setattr(subprocess, "Popen", launch)
     monkeypatch.setattr(subprocess, "check_output", Mock(return_value="5.000000"))
+    monkeypatch.setattr(shutil, "disk_usage", lambda path: Mock(free=128 * 1024**2))
     yield bundle, process, events
     bundle.stop_all()
 
@@ -51,10 +55,14 @@ def test_record_video(camera, tmp_path, args, expected, recorded):
     command = process.command
     assert command[command.index("-i") + 1] == "rtsp://robot/front"
     assert command[command.index("-t") + 1] == str(expected)
+    assert command[command.index("-fs") + 1] == str(64 * 1024**2)
+    process.wait.assert_called_once_with(timeout=expected + 15)
     assert result["recorded_duration_s"] == recorded
     path = Path(result["file_path"])
+    assert re.fullmatch(r"m20_front_[0-9]{8}_[0-9]{6}Z_[0-9a-f]{8}\.mp4", path.name)
     assert path.suffix == ".mp4" and path.read_bytes() == b"video"
     assert list((tmp_path / "videos").iterdir()) == [path]
+    assert bundle.dispatch("vision_capture", {"action": "list"})["files"][0]["filename"] == path.name
 
 
 def test_invalid_duration_never_starts_recording(camera, tmp_path):
@@ -101,8 +109,8 @@ def test_stop_before_process_registration(camera, tmp_path, monkeypatch):
     remove = Mock(wraps=snapshot_archive.remove_partial)
     monkeypatch.setattr(snapshot_archive, "remove_partial", remove)
 
-    def stop_during_launch(command):
-        child = launch(command)
+    def stop_during_launch(command, **kwargs):
+        child = launch(command, **kwargs)
         bundle.dispatch("vision_capture", {"action": "stop"})
         return child
 
@@ -156,3 +164,61 @@ def test_stop_cancels_only_recording_and_rejects_overlap(camera, tmp_path):
     assert bundle.dispatch("vision_capture", {"action": "stop"})["state"] == "idle"
     assert events.get(timeout=2)[1] == "cancelled"
     assert not list((tmp_path / "videos").iterdir())
+
+
+@pytest.mark.parametrize("remaining", [[128 * 1024**2 - 1], [128 * 1024**2, 64 * 1024**2 - 1]])
+def test_low_space_before_encoding_or_publication(camera, tmp_path, monkeypatch, remaining):
+    bundle, process, events = camera
+    usage = Mock(side_effect=[Mock(free=value) for value in remaining])
+    monkeypatch.setattr(shutil, "disk_usage", usage)
+    reply = bundle.dispatch("vision_capture", {"action": "record_video"})
+    bundle.action_response_sent(reply["action_id"])
+    _, status, result, _ = events.get(timeout=2)
+    assert status == "error" and result["code"] == "INSUFFICIENT_STORAGE"
+    assert process.wait.call_count == len(remaining) - 1
+    assert all(call.args[0] == tmp_path / "videos" for call in usage.call_args_list)
+    assert not list((tmp_path / "videos").iterdir())
+
+
+def test_output_hitting_size_limit_is_discarded(camera, tmp_path, monkeypatch):
+    bundle, _, events = camera
+    monkeypatch.setattr("deep_robotics.lynx_m20.vision_capture.MAX_VIDEO_BYTES", len(b"video"))
+    reply = bundle.dispatch("vision_capture", {"action": "record_video"})
+    bundle.action_response_sent(reply["action_id"])
+    _, status, result, _ = events.get(timeout=2)
+    assert status == "error" and result["code"] == "VIDEO_TOO_LARGE"
+    subprocess.check_output.assert_not_called()
+    assert not list((tmp_path / "videos").iterdir())
+
+
+def test_encoder_error_reports_bounded_diagnostic_without_rtsp_url(camera):
+    bundle, process, events = camera
+    process.wait.return_value = 1
+    process.diagnostics = b"x" * 4096 + b"\nrtsp://camera/video1: Connection refused\n"
+    reply = bundle.dispatch("vision_capture", {"action": "record_video"})
+    bundle.action_response_sent(reply["action_id"])
+    _, status, result, _ = events.get(timeout=2)
+    assert status == "error" and result["code"] == "RECORD_FAILED"
+    assert "Connection refused" in result["message"] and "rtsp://" not in result["message"]
+    assert len(result["message"]) < 1100
+
+
+def test_manage_only_published_m20_clips_including_legacy_names(camera, tmp_path):
+    bundle, _, _ = camera
+    videos = tmp_path / "videos"
+    videos.mkdir()
+    legacy = "vision_capture_record_video_" + "a" * 32 + ".mp4"
+    current = "m20_front_20261217_093000Z_0123abcd.mp4"
+    others = ["another_robot.mp4", "photo.jpg", ".active.tmp"]
+    for name in [legacy, current, *others]:
+        (videos / name).write_bytes(b"sample")
+    schema = bundle.get_all_tools()[0]["inputSchema"]["x-action-params"]
+    assert schema["list"]["params"] == [] and schema["delete"]["params"] == ["name"]
+    listed = bundle.dispatch("vision_capture", {"action": "list"})
+    assert {item["filename"] for item in listed["files"]} == {current, legacy}
+    for name in [*others, "../" + current, None]:
+        assert bundle.dispatch("vision_capture", {"action": "delete", "name": name})["code"] == "INVALID_ARGUMENT"
+    for name in [legacy, current]:
+        assert bundle.dispatch("vision_capture", {"action": "delete", "name": name})["state"] == "deleted"
+    assert bundle.dispatch("vision_capture", {"action": "delete", "name": legacy})["code"] == "NOT_FOUND"
+    assert {path.name for path in videos.iterdir()} == set(others)

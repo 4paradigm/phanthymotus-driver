@@ -1,6 +1,10 @@
 """Record the M20 front RGB camera on demand."""
 
+import re
+import shutil
 import subprocess
+import tempfile
+from datetime import datetime, timezone
 from pathlib import Path
 
 from common import snapshot_archive as archive
@@ -11,8 +15,16 @@ DEFAULT_DURATION_S = 5
 MAX_DURATION_S = 30
 ENCODE_GRACE_S = 15
 PROBE_TIMEOUT_S = 5
+MIB = 1024**2
+MAX_VIDEO_BYTES = 64 * MIB
+MIN_FREE_BYTES = 64 * MIB
+ERROR_TAIL_BYTES = 1024
 # Reserve 15 seconds for process cleanup and ACP notification retries.
 COMPLETION_TIMEOUT_S = MAX_DURATION_S + ENCODE_GRACE_S + PROBE_TIMEOUT_S + 15
+# The volume can contain other drivers' clips. Recognize both generations of M20 names.
+RECORDING_NAME = re.compile(
+    r"(?:m20_front_[0-9]{8}_[0-9]{6}Z_[a-f0-9]{8}|vision_capture_record_video_[a-f0-9]{32})\.mp4"
+)
 
 
 class M20VisionCapturePlugin:
@@ -23,11 +35,14 @@ class M20VisionCapturePlugin:
 
     def get_tool(self):
         schema = action_schema({
-            "info": ([], "查看录像目录及最近一次录像结果"),
+            "info": ([], "查看存储根路径及最近一次录像结果"),
+            "list": ([], "按时间倒序列出 M20 前置相机录像"),
+            "delete": (["name"], "按完整文件名删除一条 M20 录像"),
             "start": ([], "启用录像卡"),
             "stop": ([], "取消当前录像"),
             "record_video": (["duration_s"], f"录制前置 RGB 视频，支持 1–{MAX_DURATION_S} 秒，默认 {DEFAULT_DURATION_S} 秒"),
         }, {
+            "name": {"type": "string", "description": "list 返回的完整录像文件名，含 .mp4"},
             "duration_s": {"type": "integer", "minimum": 1, "maximum": MAX_DURATION_S,
                            "default": DEFAULT_DURATION_S},
         })
@@ -46,6 +61,15 @@ class M20VisionCapturePlugin:
     def dispatch(self, action, args):
         if action == "info":
             return archive.ok("ready", output_dir=str(self._output_dir), last_recording=self._recording.last)
+        if action == "list":
+            result = archive.list_files(self._output_dir, "videos", ".mp4", "video/mp4")
+            result["files"] = [item for item in result["files"] if RECORDING_NAME.fullmatch(item["filename"])]
+            return result
+        if action == "delete":
+            name = args.get("name")
+            if not isinstance(name, str) or not RECORDING_NAME.fullmatch(name):
+                return archive.error("INVALID_ARGUMENT", "Use a complete M20 recording filename from list")
+            return archive.delete_file(self._output_dir, name, directory="videos", suffix=".mp4")
         if action == "start":
             return self.start()
         if action == "stop":
@@ -58,15 +82,24 @@ class M20VisionCapturePlugin:
         return self._recording.start(self._record, duration_s=duration)
 
     def _record(self, session):
-        path = self._output_dir / "videos" / f"{session.action_id}.mp4"
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%SZ")
+        path = self._output_dir / "videos" / f"m20_front_{stamp}_{session.action_id[-8:]}.mp4"
         path.parent.mkdir(parents=True, exist_ok=True)
+        required = MAX_VIDEO_BYTES + MIN_FREE_BYTES
+        if shutil.disk_usage(path.parent).free < required:
+            return archive.error("INSUFFICIENT_STORAGE", f"Recording requires {required // MIB} MiB free")
         temporary = path.with_name(f".{path.stem}.tmp")
         try:
             self._encode(session, temporary)
             if session.cancelled:
                 return {}  # RecordingSlot supplies the cancellation result.
-            duration = self._probe_duration(temporary, session.duration_s)
             size = temporary.stat().st_size
+            # FFmpeg can finalize an MP4 at or just over -fs and still exit successfully.
+            if size >= MAX_VIDEO_BYTES:
+                return archive.error("VIDEO_TOO_LARGE", f"Recording reached the {MAX_VIDEO_BYTES // MIB} MiB limit")
+            duration = self._probe_duration(temporary, session.duration_s)
+            if shutil.disk_usage(path.parent).free < MIN_FREE_BYTES:
+                return archive.error("INSUFFICIENT_STORAGE", f"Recording would leave less than {MIN_FREE_BYTES // MIB} MiB free")
             archive.publish_file(temporary, path)
             session.set_final_output(path)
             return archive.ok("recorded", media_type="video", file_path=str(path), filename=path.name,
@@ -80,25 +113,34 @@ class M20VisionCapturePlugin:
 
     def _encode(self, session, path):
         # Transcode the camera's H.265 stream to H.264 for browser playback.
-        command = ["ffmpeg", "-nostdin", "-loglevel", "fatal", "-rtsp_transport", "tcp",
+        command = ["ffmpeg", "-nostdin", "-loglevel", "error", "-rtsp_transport", "tcp",
                    "-i", self._streams["camera_front"]["url"], "-map", "0:v:0", "-an",
                    "-vf", "setpts=PTS-STARTPTS", "-t", str(session.duration_s),
                    "-c:v", "libx264", "-preset", "ultrafast", "-threads", "2", "-pix_fmt", "yuv420p",
-                   "-movflags", "+faststart", "-f", "mp4", str(path)]
-        process = subprocess.Popen(command)
-        session.set_process(process)
-        try:
-            # stop() may have run before the process was registered.
-            if session.cancelled:
-                return
-            code = process.wait(timeout=session.duration_s + ENCODE_GRACE_S)
-            if code:
-                raise RuntimeError(f"FFmpeg recording failed (exit code {code})")
-        except subprocess.TimeoutExpired:
-            raise RuntimeError("FFmpeg recording timed out") from None
-        finally:
-            archive.terminate_process(process)
-            session.set_process(None)
+                   "-fs", str(MAX_VIDEO_BYTES), "-movflags", "+faststart", "-f", "mp4", str(path)]
+        # Waiting on a process with an undrained stderr pipe can deadlock.
+        with tempfile.TemporaryFile() as errors:
+            process = subprocess.Popen(command, stderr=errors)
+            session.set_process(process)
+            try:
+                # stop() may have run before the process was registered.
+                if session.cancelled:
+                    return
+                code = process.wait(timeout=session.duration_s + ENCODE_GRACE_S)
+                if code:
+                    # Drop a cut-off first line to avoid returning a partial camera URL.
+                    offset = max(0, errors.tell() - ERROR_TAIL_BYTES)
+                    errors.seek(offset)
+                    tail = errors.read(ERROR_TAIL_BYTES).decode("utf-8", "replace")
+                    if offset:
+                        tail = tail.partition("\n")[2]
+                    tail = re.sub(r"(?i)rtsps?://\S+", "<camera>", tail).strip()
+                    raise RuntimeError(f"FFmpeg recording failed (exit code {code}) {tail}".rstrip())
+            except subprocess.TimeoutExpired:
+                raise RuntimeError("FFmpeg recording timed out") from None
+            finally:
+                archive.terminate_process(process)
+                session.set_process(None)
 
     @staticmethod
     def _probe_duration(path, requested):
