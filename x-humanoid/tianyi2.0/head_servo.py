@@ -451,7 +451,9 @@ class HeadServoPlugin:
                 self._parsed_descriptor, self._apply,
                 on_watchdog=self._hold, on_abort=self._hold,
                 hold_on_command_expiry=True,
-                require_observation=True)
+                require_observation=True,
+                max_ttl_ms=WATCHDOG_MS,
+                future_tolerance_ms=50)
             self._sink.rebase([0.0] * 6)
             self._input_topic = topic
             self._running = True
@@ -835,6 +837,8 @@ class HeadServoPlugin:
         }
         if self._target_rad is None:
             self._target_rad = dict(actual)
+        else:
+            self._target_rad[MOTOR_ROLL] = actual[MOTOR_ROLL]
 
         if abs(wy) < 1e-6 and abs(wz) < 1e-6:
             # Explicit zero: anchor target to actual feedback (anti-windup).

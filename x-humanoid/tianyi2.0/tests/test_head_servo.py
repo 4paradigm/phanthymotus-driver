@@ -1021,3 +1021,36 @@ def test_switching_live_to_dry_run_publishes_feedback_anchored_hold_first(monkey
     plugin._apply([0.0, 0.0, 0.0, 0.0, 0.0, 0.5])
     assert len(published) == 2
     plugin.stop()
+
+
+def test_head_servo_tracks_live_roll_feedback_and_caps_ttl(monkeypatch):
+    pub, published = _install_fake_bodyctrl(monkeypatch)
+    now = [900.0]
+    monkeypatch.setattr(HS.time, "monotonic", lambda: now[0])
+
+    plugin = _make_plugin(dry_run=False, expected_hz=10.0)
+    monkeypatch.setattr(plugin, "_open_ros", lambda _topic: None)
+    monkeypatch.setattr(plugin, "_start_watchdog", lambda: None)
+    plugin._cmd_pub = pub
+
+    assert plugin.dispatch("start", {"input_topic": TEST_INPUT_TOPIC})["state"] == "running"
+    plugin._on_head_status(_status_msg(roll=0.01, pitch=0.0, yaw=0.0))
+    plugin._on_power_status(_power_msg())
+
+    # Oversized TTL (30 s) on a 10 s-old stamp must be rejected by max_ttl_ms=500.
+    stale_long_ttl = _twist_msg(0.0, 0.2, seq=1)
+    stale_long_ttl["stamp_ms"] = int(HS.time.time() * 1000) - 10_000
+    stale_long_ttl["ttl_ms"] = 30_000
+    plugin._on_message(types.SimpleNamespace(data=json.dumps(stale_long_ttl)))
+    assert len(published) == 0
+    assert plugin._counts["rejected"] == 1
+
+    # Valid command with updated roll=0.05 must track live roll feedback, not stale 0.01.
+    plugin._apply([0.0, 0.0, 0.0, 0.0, 0.0, 0.2])
+    now[0] += 0.1
+    plugin._on_head_status(_status_msg(roll=0.05, pitch=0.0, yaw=0.02))
+    plugin._on_power_status(_power_msg())
+    plugin._apply([0.0, 0.0, 0.0, 0.0, 0.0, 0.2])
+    by_id = {c.name: c for c in published[-1].cmds}
+    assert by_id[1].pos == pytest.approx(0.05, abs=1e-5)
+    plugin.stop()
