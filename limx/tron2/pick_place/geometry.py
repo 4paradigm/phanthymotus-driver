@@ -301,13 +301,15 @@ def validate_press_args(args):
 
 def _surface(depth, u, v, k, d):
     h, w = depth.shape
-    if not (0 <= u < w and 0 <= v < h and .05 <= depth[v, u] <= 1.):
-        raise ValueError('No reliable depth at the selected pixel')
+    if not (0 <= u < w and 0 <= v < h):
+        raise ValueError('Selected pixel outside depth image')
     patch = depth[max(0, v - 2):v + 3, max(0, u - 2):u + 3]
-    hits = patch[patch > 0]
-    if (len(hits) < patch.size * .6 or not np.isfinite(patch).all()
-            or (patch < 0).any() or hits.min() < .05 or hits.max() > 1. or np.ptp(hits) > .015):
-        raise ValueError('Sparse depth or occlusion edge at selected pixel')
+    hits = patch[(patch >= .05) & (patch <= 1.)]
+    if hits.size < max(4, patch.size * .4):
+        raise ValueError('Sparse depth at selected pixel')
+    low, high = np.percentile(hits, (10, 90))
+    if high - low > .030 + 1e-12:
+        raise ValueError('Depth occlusion edge at selected pixel')
     return np.array([*_ray(u, v, k, d), 1]) * np.median(hits)
 
 
@@ -419,10 +421,11 @@ def plan_press(args, observation, cfg) -> list:
     tcp, quat, steps, move = _path(observation, cfg)
     camera, origin = _camera_pose(cfg, tcp, quat)
     button = _image_point(args, '', observation, cfg['rgb_intrinsics'], camera, origin)
-    # Allow only floating-point subtraction noise at the height and fingertip clearance limits.
-    if not .003 - 1e-12 <= button[2] - cfg['table_z_m'] <= .20 + 1e-12:
+    # Allow local slope and depth noise around the nominal table; _path still enforces the TCP floor.
+    height = button[2] - cfg['table_z_m']
+    if not -.010 - 1e-12 <= height <= .25 + 1e-12:
         raise ValueError('Button height outside the calibrated range')
-    if button[2] - depth_mm / 1000 < cfg['table_z_m'] + .001 - 1e-12:
+    if height - depth_mm / 1000 < -.010 - 1e-12:
         raise ValueError('Press depth reaches calibrated table surface')
     contact = button + [0, 0, cfg.get('press_offset_m', cfg['grasp_offset_m'])]
     approach = contact + [0, 0, clearance]

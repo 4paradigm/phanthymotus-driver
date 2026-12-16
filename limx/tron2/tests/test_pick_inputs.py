@@ -106,8 +106,7 @@ class InputsTests(unittest.IsolatedAsyncioTestCase):
         stamp = time.time()
         with patch.object(ip.time, 'time', return_value=stamp + .3):
             self.bus.callbacks[ip.OBJECTS](json.dumps(dict(timestamp=stamp+.3, latency_ms=0, count=0, objects=[])))
-            with self.assertRaises(ValueError):
-                self.inputs.require_ready(CFG)
+            self.inputs.require_ready(CFG)  # Pairing belongs to snapshot, not admission.
         self.bus.feed(stamp-5)
         self.assertFalse(self.inputs.info()['fresh'])
         await asyncio.sleep(0)
@@ -117,7 +116,11 @@ class InputsTests(unittest.IsolatedAsyncioTestCase):
         self.bus.callbacks[ip.RGB](image(stamp, jpeg()))
         self.assertNotEqual(identity, self.inputs.identity())
         self.bus.feed()
+        current = self.inputs.identity()
         with patch.object(ip.time, 'time', return_value=stamp + 2):
+            self.inputs.require_ready(CFG)
+            self.assertEqual(current, self.inputs.identity())
+        with patch.object(ip.time, 'time', return_value=stamp + 3.1):
             self.assertFalse(self.inputs.info()['fresh'])
         self.bus.feed()
         self.assertNotEqual(identity, self.inputs.identity())

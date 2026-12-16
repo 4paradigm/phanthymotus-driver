@@ -166,7 +166,8 @@ class GeometryTests(unittest.TestCase):
         self.obs.update(rgb_size=(848, 480), aligned_depth=aligned)
         with self.assertRaisesRegex(ValueError, 'occlusion'):
             plan_transfer('grab_by', BY, self.obs, cfg)
-        with self.assertRaisesRegex(ValueError, 'No reliable depth'):
+        # The narrow hole is recoverable, but the surrounding table isn't a pick target.
+        with self.assertRaisesRegex(ValueError, 'Pick surface'):
             plan_transfer('grab_by', dict(BY, start_point_x=427/424 - 1), self.obs, cfg)
         meta['depth_intrinsics']['D'][1] += .001
         with self.assertRaises(ValueError):
@@ -198,8 +199,8 @@ class GeometryTests(unittest.TestCase):
         goals = dict(plan_transfer('grab_by', args, self.obs, cfg))
         np.testing.assert_allclose(goals['descend'][:3], [.57, .26, .005])
         np.testing.assert_allclose(goals['place'][:3], [.63, .26, .005])
-        depth[240, 557] = 0  # the undistorted pixel u=560 would still pass
-        with self.assertRaisesRegex(ValueError, 'No reliable depth'):
+        depth[238:243, 555:560] = 0  # The undistorted pixel u=560 would still pass.
+        with self.assertRaisesRegex(ValueError, 'Sparse depth'):
             plan_transfer('grab_by', args, self.obs, cfg)
         for k1 in (math.inf, -2):
             rgb['D'][0] = k1
@@ -305,11 +306,27 @@ class GeometryTests(unittest.TestCase):
                     dict(delta_y=math.inf), dict(rotation_deg='1'), dict(rotation_deg=181)):
             with self.assertRaises(ValueError):
                 validate_args('grab_by', dict(BY, **bad))
-        for pixel, value in [((240, 320), 0), ((241, 321), .5), ((240, 377), .28), ((239, 319), math.nan)]:
-            obs = observation()
-            obs['aligned_depth'][pixel] = value
-            with self.assertRaises(ValueError):
-                plan_transfer('grab_by', BY, obs, self.cfg)
+        depth = self.obs['aligned_depth']
+        for value in (0., 1.5, math.nan, .37):
+            depth[238:241, 318:323] = value
+            depth[241, 318] = value  # 9 valid samples, or a 70 mm step for .37.
+            with self.assertRaisesRegex(ValueError, 'Sparse depth|occlusion'):
+                plan_transfer('grab_by', BY, self.obs, self.cfg)
+
+    def test_surface_median_ignores_glare_and_isolated_outliers(self):
+        depth = self.obs['aligned_depth']
+        depth[240, 320], depth[241, 321], depth[239, 319] = 0, .5, .12
+        depth[240, 377] = .28  # Isolated noise at the landing point.
+        steps = dict(plan_transfer('grab_by', BY, self.obs, self.cfg))
+        self.assertAlmostEqual(steps['descend'][2], .005)
+        rgb = self.cfg['rgb_intrinsics']
+        patch = np.zeros((5, 5))
+        patch[:2] = .30  # Exactly 40%, no central return.
+        self.assertAlmostEqual(_surface(patch, 2, 2, rgb['K'], rgb['D'])[2], .30)
+        patch[:2] = 0
+        patch[0] = .30
+        with self.assertRaises(ValueError):
+            _surface(patch, 0, 0, rgb['K'], rgb['D'])
 
     def test_right_arm_motion_uses_left_peer_and_right_workspace(self):
         self.cfg['arm'] = 'right'

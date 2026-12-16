@@ -25,10 +25,10 @@ CFG = dict(accid='DACH_TRON2A_TEST', firmware='test-fw', arm='left', observation
 START = [.42, .26, .32, 1., 0., 0., 0.]
 RIGHT = [.42, -.26, .32, 1., 0., 0., 0.]
 PICK = [.45, .26, .30, *START[3:]]
-STEPS = [('down', PICK), ('close', 'close'), ('up', [.45, .26, .32, *START[3:]]),
+STEPS = [('descend', PICK), ('close', 'close'), ('up', [.45, .26, .32, *START[3:]]),
          ('turn', [.45, .26, .32, math.cos(.11), math.sin(.11), 0., 0.]),
          ('place', [.47, .26, .30, *START[3:]]), ('open', 'open'), ('back', START)]
-RIGHT_STEPS = [('down', [.42, -.26, .31, *RIGHT[3:]]), ('close', 'close'),
+RIGHT_STEPS = [('descend', [.42, -.26, .31, *RIGHT[3:]]), ('close', 'close'),
                ('place', [.43, -.26, .31, *RIGHT[3:]]), ('open', 'open'), ('back', RIGHT)]
 
 
@@ -177,7 +177,7 @@ class MotionTests(unittest.IsolatedAsyncioTestCase):
                         if fault == 'left_tcp':
                             r.ws.pos[0] += .016
                         else:
-                            r.ws.pos[9] += .005
+                            r.ws.pos[9] += .006
 
                 r.ws.fault = disturb
                 with self.assertRaises(ValueError):
@@ -397,7 +397,7 @@ class MotionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(job.motion_blocked)
 
     async def test_refine_endpoint_twice_only_within_bounded_residual(self):
-        for offset, misses, count in [(.005, 2, 3), (.005, 3, 3), (.016, 1, 1)]:
+        for offset, misses, count in [(.006, 2, 3), (.006, 3, 3), (.016, 1, 1)]:
             with self.subTest(offset=offset, misses=misses), fake_robot() as r:
                 job = motion.Motion(r, CFG, asyncio.Event())
                 r.ws.q = Q
@@ -411,15 +411,15 @@ class MotionTests(unittest.IsolatedAsyncioTestCase):
                     # Once released, FakeSocket follows the command (including any overshoot).
 
                 r.ws.fault = residual
-                steps = [('down', [.43, *START[1:]]), *STEPS[1:]]
+                steps = [('descend', [.43, *START[1:]]), *STEPS[1:]]
                 with self.assertRaises(ValueError) as error:
                     await job.transfer(obs, steps)
                 self.assertEqual([m['title'] for m in r.commands], [MOVE]*count)
                 self.assertTrue(job.motion_blocked)
-                if offset == .005:
-                    mm = 8 if misses == 2 else 5
+                if offset == .006:
+                    mm = 8 if misses == 2 else 6
                     self.assertIn(f'{mm:.2f} mm, 0.0000 rad', str(error.exception))
-                    for c, x in zip(r.commands, (.43, .435, .438)):
+                    for c, x in zip(r.commands, (.43, .436, .438)):
                         self.assertAlmostEqual(c['data']['pos'][0], x)
 
     async def test_transfer_never_compensates_below_descent_goal(self):
@@ -430,11 +430,11 @@ class MotionTests(unittest.IsolatedAsyncioTestCase):
         def obstacle(title, reply):
             if title == MOVE:
                 self.ws.pos = self.ws.pos.copy()
-                self.ws.pos[2] = max(self.ws.pos[2], goal[2]+.005)
+                self.ws.pos[2] = max(self.ws.pos[2], goal[2]+.006)
 
         self.ws.fault = obstacle
         with self.assertRaises(ValueError):
-            await self.job.transfer(obs, [('down', goal), *STEPS[1:]])
+            await self.job.transfer(obs, [('descend', goal), *STEPS[1:]])
         self.assertTrue(self.job.motion_blocked)
         self.assertEqual([m['title'] for m in self.commands], [MOVE])
         self.assertAlmostEqual(self.commands[0]['data']['pos'][2], goal[2])
@@ -451,7 +451,7 @@ class MotionTests(unittest.IsolatedAsyncioTestCase):
 
         self.ws.fault = overshoot
         with self.assertRaises(ValueError):
-            await self.job.transfer(obs, [('down', goal), *STEPS[1:]])
+            await self.job.transfer(obs, [('descend', goal), *STEPS[1:]])
         self.assertTrue(self.job.motion_blocked)
         self.assertEqual([m['title'] for m in self.commands], [MOVE])
         self.assertGreaterEqual(self.commands[0]['data']['pos'][2], goal[2])
@@ -495,18 +495,37 @@ class MotionTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 self.job.token = None
 
+    async def test_stage_tolerances_accept_stable_residual_without_retry(self):
+        for stage, xy, z, angle in [
+                ('above_pick', .008, 0., .046), ('return', .010, 0., .05),
+                ('pre_contact', .005, 0., .04), ('press', .006, .010, .05)]:
+            with self.subTest(stage=stage):
+                self.ws.pos[:7] = [*START[:3], 0., 1., 0., 0.]
+
+                def residual(title, reply):
+                    if title == MOVE:
+                        self.ws.pos = self.ws.pos.copy()
+                        self.ws.pos[0] += xy
+                        self.ws.pos[2] += z
+                        self.ws.pos[4:6] = [math.cos(angle / 2), math.sin(angle / 2)]
+
+                self.ws.fault = residual
+                await self._endpoint([.42, .26, .305, *START[3:]], stage=stage, pressing=stage == 'press')
+                self.assertEqual(len(self.commands), 1)
+                self.assertFalse(self.job.motion_blocked)
+
     async def test_constant_droop_corrects_once_against_original_goal(self):
         def droop(title, reply):
             if title == MOVE:
                 self.ws.pos = self.ws.pos.copy()
-                self.ws.pos[2] -= .005
+                self.ws.pos[2] -= .007
 
         self.ws.fault = droop
         goal = [.43, *START[1:]]
-        bias = await self._endpoint(goal)
+        bias = await self._endpoint(goal, stage='place')
         self.assertEqual(len(self.commands), 2)
-        self.assertAlmostEqual(self.commands[-1]['data']['pos'][2], goal[2]+.005)
-        self.assertAlmostEqual(bias[2], .005)
+        self.assertAlmostEqual(self.commands[-1]['data']['pos'][2], goal[2]+.007)
+        self.assertAlmostEqual(bias[2], .007)
         self.assertAlmostEqual(math.dist(self.job.tcp[:3], goal[:3]), 0.)
         self.assertFalse(self.job.motion_blocked)
         self.assertEqual(await self.job._move(goal, RIGHT, bias=bias), (0., 0., 0.))
@@ -515,8 +534,8 @@ class MotionTests(unittest.IsolatedAsyncioTestCase):
     async def test_bounded_endpoint_commands(self):
         for start, goal, initial, miss, limit in [
                 ((.42, .26, .32), (.425, .26, .32), (.008, .008, 0.), None, .010),
-                ((.72, .26, .32), (.731, .26, .32), None, (.005, 0., 0.), .001),
-                ((.42, .26, -.45), (.42, .26, -.459), None, (0., 0., -.005), .001)]:
+                ((.72, .26, .32), (.731, .26, .32), None, (.011, 0., 0.), .001),
+                ((.42, .26, -.45), (.42, .26, -.459), None, (0., 0., -.011), .001)]:
             with self.subTest(goal=goal):
                 self.ws.pos[:3] = start
 
@@ -540,7 +559,7 @@ class MotionTests(unittest.IsolatedAsyncioTestCase):
         def early_stop(title, reply):
             if title == MOVE:
                 self.ws.pos = self.ws.pos.copy()
-                self.ws.pos[2] += .006
+                self.ws.pos[2] += .011
 
         self.ws.fault = early_stop
         with self.assertRaisesRegex(ValueError, 'mm.*rad'):

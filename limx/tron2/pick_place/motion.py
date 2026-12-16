@@ -190,8 +190,12 @@ class Motion:
         return tcp, peer
 
     async def _settle(self, *, target=None, duration=0., poses=False, goal=None, peer_tcp=None,
-                      grip=None, verify=False, refine=False, read_only=False, pressing=False):
+                      grip=None, verify=False, tolerance=None, read_only=False, pressing=False):
         """Require distinct joint samples and correlated, stationary jaw and TCP replies."""
+        if tolerance:  # Include the MoveP limits despite floating-point subtraction and acos roundoff.
+            metres, radians = (limit + 1e-12 for limit in tolerance)
+        else:
+            metres, radians = .003, .025  # Observation and gripper checks stay strict.
         not_before = monotonic() + duration
         deadline = not_before + ARRIVAL_GRACE
         last_stamp, _, _ = self._joints()
@@ -228,7 +232,7 @@ class Motion:
                 grip_ok = read_only or self.opening is None or abs(opening - self.opening) <= TOLERANCE
             if (speed > VELOCITY_RAW_TOLERANCE or jaw[self.arm]['speed'] != 0 or not grip_ok
                     or (target and _degrees(q, target) > TOLERANCE_DEG)
-                    or (goal and not _near(tcp, goal, .015 if refine else .003))):
+                    or (goal and not _near(tcp, goal, .015 if tolerance else metres, radians))):
                 if verify:
                     raise ValueError('Observation drifted')
                 first = None
@@ -250,11 +254,11 @@ class Motion:
                     self.tcp, self.peer = tcp, peer
                 if grip == 'open':
                     self.holding_object_possible = False
-                reached = not refine or _near(tcp, goal)
                 if pressing:
-                    # Contact may stop the press short in Z only, never relax XY or rotation.
-                    reached = (math.dist(tcp[:2], goal[:2]) <= .003 and abs(tcp[2] - goal[2]) <= .005
-                               and _angle(tcp, goal) <= .025)
+                    # Angle already checked above; compare XY and Z separately to the nominal point.
+                    reached = math.dist(tcp[:2], goal[:2]) <= .006 + 1e-12 and abs(tcp[2] - goal[2]) <= metres
+                else:
+                    reached = not tolerance or _near(tcp, goal, metres, radians)
                 if reached:
                     self.motion_blocked = self.holding_object_possible
                 return reached
@@ -316,8 +320,9 @@ class Motion:
             await self._settle(target=observation['q'], grip=grip, poses=True, verify=True,
                                goal=observation['tcp'], peer_tcp=self._peer_target(observation))
 
-    async def _move(self, goal, peer_tcp, *, pressing=False, grip=None, bias=None, no_downward_bias=False):
-        if _near(self.tcp, goal):
+    async def _move(self, goal, peer_tcp, *, stage=None, pressing=False, grip=None, bias=None,
+                    no_downward_bias=False):
+        if not pressing and _near(self.tcp, goal):
             return (0., 0., 0.)
         validate_movep(self.arm, goal)
         if goal[2] < self.floor:
@@ -343,6 +348,7 @@ class Motion:
             # Carry only what survived clipping, never the requested correction.
             return command, tuple(command[i] - goal[i] for i in range(3))
 
+        tolerance = (.005, .04) if stage in ('pre_contact', 'descend', 'place') else (.010, .05)
         command_goal, offset = compensate((bias[0], bias[1], 0.) if bias is not None else (0., 0., 0.))
 
         # Distances normalized by the per-segment translation and rotation limits.
@@ -383,7 +389,7 @@ class Motion:
             self.ack_until = monotonic() + duration
             if endpoint:
                 if await self._settle(duration=duration, poses=True, goal=goal, peer_tcp=peer_tcp,
-                                      refine=True, pressing=pressing, grip=grip):
+                                      tolerance=tolerance, pressing=pressing, grip=grip):
                     return offset
                 if not pressing and refinements < 2:
                     correction = [offset[i] + (goal[i] - self.tcp[i]) for i in range(3)]
@@ -453,7 +459,7 @@ class Motion:
                                 self._check_step(self._joints()[1])
                             continue
                         applied = await self._move(
-                            goal, peer_tcp, pressing=stage == 'press', grip='closed_empty',
+                            goal, peer_tcp, stage=stage, pressing=stage == 'press', grip='closed_empty',
                             no_downward_bias=stage == 'pre_contact',
                             bias=pre_contact_bias if stage == 'press' else None)
                         pre_contact_bias = (applied[0], applied[1], 0.) if stage == 'pre_contact' else None
@@ -489,11 +495,11 @@ class Motion:
             with self.reader.pose_servo({'motion_tool': 'vision_pick_and_drop'}) as token:
                 self.token = token
                 try:
-                    for _, goal in steps:
+                    for stage, goal in steps:
                         if isinstance(goal, str):
                             await self._grip(goal, peer_tcp)
                         else:
-                            await self._move(goal, peer_tcp, no_downward_bias=goal[2] < self.tcp[2])
+                            await self._move(goal, peer_tcp, stage=stage, no_downward_bias=goal[2] < self.tcp[2])
                 finally:
                     self.token = None
             await self._joint(self.target)

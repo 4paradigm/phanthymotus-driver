@@ -31,7 +31,7 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.adapter = SimpleNamespace(reader=self.reader, publisher=object(), cameras={'camera_left': self.rgb},
                                        depth_cameras={'camera_left_depth': self.depth},
                                        _report_completion=self.report, pick_busy_reason=Mock(return_value=None))
-        self.inputs = Mock()
+        self.inputs = Mock(side='left', epoch=1, handles=['active'])
         self.inputs.identity.return_value = 'private'
         self.inputs.info.return_value = {'fresh': True}
         self.inputs.snapshot = AsyncMock(side_effect=self.capture)
@@ -198,9 +198,33 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.report.await_args.args[1:3], (ack['action_id'], 'error'))
         self.assertFalse(self.commands)
         await self.finish(OBSERVE)
-        self.motion.verify_observation.side_effect = lambda _: setattr(self.depth, 'generation', 5)
+        self.motion.verify_observation.side_effect = lambda _: setattr(self.inputs, 'side', 'right')
         self.assertFalse((await self.finish(BY, 'error'))['motion_sent'])
         self.assertEqual(self.commands, ['observe'])
+
+    async def test_consumed_photo_ignores_stream_jitter_but_not_lost_admission(self):
+        def jitter(_):
+            self.inputs.identity.return_value = object()
+            self.depth.generation += 1
+
+        for action in (TO, BY):
+            await self.finish(OBSERVE)
+            self.motion.verify_observation.side_effect = jitter
+            await self.finish(action)
+            self.motion.verify_observation.side_effect = None
+
+        for obj, attr, value in ((self.inputs, 'handles', []), (self.inputs, 'epoch', 2),
+                                 (self.reader.ws, 'closed', True), (self.reader, 'connected', False),
+                                 (self.config, 'return_value', {'arm': 'left', 'changed': True})):
+            with self.subTest(attr=attr):
+                await self.finish(OBSERVE)
+                count = len(self.commands)
+                old = getattr(obj, attr)
+                self.motion.verify_observation.side_effect = lambda _: setattr(obj, attr, value)
+                self.assertFalse((await self.finish(BY, 'error'))['motion_sent'])
+                self.assertEqual(len(self.commands), count)
+                setattr(obj, attr, old)
+                self.motion.verify_observation.side_effect = None
 
     async def test_cancel_before_worker_and_close(self):
         ack = await self.call(OBSERVE)

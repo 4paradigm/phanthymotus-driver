@@ -62,14 +62,19 @@ class PressGeometry(unittest.TestCase):
             with self.assertRaises(ValueError):
                 validate_press_args(args)
 
-    def test_press_depth_cannot_reach_table_despite_safe_tcp(self):
-        cfg, obs = dict(profile(), press_offset_m=.02), observation()
-        obs['aligned_depth'].fill(.345)
-        target_z = dict(plan_press(POINT, obs, cfg))['press'][2]
-        self.assertAlmostEqual(target_z - cfg['press_offset_m'], cfg['table_z_m'] + .001)
-        self.assertGreater(target_z - .002, cfg['table_z_min_m'])  # Even the 6 mm TCP is clear.
+    def test_nominal_table_tolerance_does_not_lower_tcp_floor(self):
+        cfg, obs = dict(profile(), press_offset_m=.025), observation()
+        args = dict(POINT, press_depth_mm=6)
+        for height in (.0079, .005, 0., -.004, .25):
+            obs['aligned_depth'].fill(.35 - height)
+            target_z = dict(plan_press(args, obs, cfg))['press'][2]
+            self.assertAlmostEqual(target_z, cfg['table_z_m'] + height + .025 - .006)
+        with self.assertRaisesRegex(ValueError, 'table clearance'):
+            obs['aligned_depth'].fill(.354)
+            plan_press(args, obs, dict(cfg, press_offset_m=.019))
+        obs['aligned_depth'].fill(.3541)  # TCP is safe, but the tip would exceed the 10 mm allowance.
         with self.assertRaisesRegex(ValueError, '^Press depth reaches calibrated table surface$'):
-            plan_press(dict(POINT, press_depth_mm=6), obs, cfg)
+            plan_press(args, obs, cfg)
 
     def test_five_mm_remote_and_overhang(self):
         cfg, obs = dict(profile(), press_offset_m=.02), observation()
@@ -92,7 +97,7 @@ class PressGeometry(unittest.TestCase):
         shallow = dict(POINT, press_depth_mm=1)
         obs['aligned_depth'].fill(.347)
         plan_press(shallow, obs, cfg)
-        for invalid in (.348, .149, 0.):
+        for invalid in (.361, .099, 0.):
             obs['aligned_depth'].fill(invalid)
             with self.assertRaises(ValueError):
                 plan_press(shallow, obs, cfg)
@@ -146,9 +151,17 @@ class PressInputs(unittest.IsolatedAsyncioTestCase):
             second.require_ready(profile())
             second.stop()
             press.start(dict(input_topics=TOPICS))
-        await asyncio.sleep(.21)
-        for stamp, skew in [(time.time(), .2), (time.time()-2, 0)]:
-            bus.feed(stamp, skew=skew)
+        after = time.time()
+        with patch.object(ip.time, 'time', return_value=after + 1):
+            bus.feed(after + .7, skew=.6)
+            press.require_ready(profile())
+            with patch.object(ip, 'SYNC_TIMEOUT', .02), self.assertRaisesRegex(RuntimeError, 'Timed out'):
+                await press.snapshot(after, asyncio.Event())
+            bus.feed(after + .9, skew=.3)
+            press.require_ready(profile())
+            frame = await press.snapshot(after, asyncio.Event())
+            self.assertEqual(frame['synchronization']['rgb_depth_skew_ms'], 300)
+            bus.feed(after - 4)
             with self.assertRaises(ValueError):
                 press.require_ready(profile())
         press.stop()
@@ -251,6 +264,27 @@ class PressDriver(unittest.IsolatedAsyncioTestCase):
                          (name, accepted['action_id'], status), acp)
         return acp['result']
 
+    async def test_skewed_observe_and_camera_jitter_after_press_admission(self):
+        self.timer.cancel()
+        card = self.a.press_button
+        snapshot = card.inputs.snapshot
+
+        async def staggered(after, cancel):
+            await asyncio.sleep(.31)  # Both frame stamps must be after the actual stop.
+            self.a.publisher.feed(time.time(), skew=.30)
+            return await snapshot(after, cancel)
+
+        with patch.object(card.inputs, 'snapshot', staggered):
+            seen = await self.run_job(OBSERVE)
+        self.assertEqual(seen['synchronization']['rgb_depth_skew_ms'], 300)
+        ack = await self.a.execute_tool(PRESS, REQUEST)
+        self.assertEqual(ack['state'], 'running')
+        card.inputs._reset()  # The accepted press uses the consumed observation.
+        self.a.depth_cameras['camera_left_depth'].last_frame_at = None
+        await asyncio.wait_for(card.task, 8)
+        acp = self.post.call_args.kwargs['json']
+        self.assertEqual((acp['action_id'], acp['status']), (ack['action_id'], 'completed'))
+
     async def test_observe_then_one_press_with_z_compliance(self):
         tool = next(t for t in self.a.tools() if t['name'] == PRESS)
         self.assertEqual(tool['topic_in'], ip.TOPIC_IN_RGBD)
@@ -267,7 +301,7 @@ class PressDriver(unittest.IsolatedAsyncioTestCase):
             if title == MOVE and self.ws.pos[2] < -.448:
                 hits.append(self.ws.pos[2])
                 self.ws.pos = self.ws.pos.copy()
-                self.ws.pos[2] += .0035
+                self.ws.pos[2] += .008
 
         self.ws.fault = contact
         result = await self.run_job(args)
@@ -347,7 +381,7 @@ class PressDriver(unittest.IsolatedAsyncioTestCase):
             if title == MOVE:
                 moves.append(self.ws.pos[2])
                 self.ws.pos = self.ws.pos.copy()
-                self.ws.pos[2] = max(self.ws.pos[2], -.432)  # Stop 5 mm above pre-contact.
+                self.ws.pos[2] = max(self.ws.pos[2], -.431)  # Stop 6 mm above pre-contact.
 
         self.ws.fault = blocked
         await self.run_job(REQUEST, 'error')
@@ -399,9 +433,11 @@ class PressDriver(unittest.IsolatedAsyncioTestCase):
         def lag(title, reply):
             if title == MOVE and self.ws.pos[2] < -.436:
                 contact.append(self.ws.pos[:3])
-                if self.ws.pos[2] > -.440:  # 8 mm lag disappears on contact.
-                    self.ws.pos = self.ws.pos.copy()
+                self.ws.pos = self.ws.pos.copy()
+                if self.ws.pos[2] > -.440:  # 8 mm lag reverses by 2 mm at contact.
                     self.ws.pos[0] -= .008
+                else:
+                    self.ws.pos[0] += .002  # 7 mm from nominal, only 2 mm from the biased command.
 
         self.ws.fault = lag
         result = await self.run_job(REQUEST, 'error')
@@ -421,7 +457,7 @@ class PressDriver(unittest.IsolatedAsyncioTestCase):
             if title == MOVE and self.ws.pos[2] < -.448:
                 hits.append(self.ws.pos[2])
                 self.ws.pos = self.ws.pos.copy()
-                self.ws.pos[2] += .006
+                self.ws.pos[2] += .011
 
         self.ws.fault = early_contact
         result = await self.run_job(REQUEST, 'error')
@@ -431,13 +467,13 @@ class PressDriver(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.a.press_button.blocked)
         self.assertIsNotNone(self.a.press_button.active)
 
-    async def test_no_xy_compliance(self):
+    async def test_press_rejects_excessive_xy_error(self):
         await self.run_job(OBSERVE)
 
         def miss(title, reply):
             if title == MOVE and self.ws.pos[2] < -.448:
                 self.ws.pos = self.ws.pos.copy()
-                self.ws.pos[0] += .0035
+                self.ws.pos[0] += .0065
 
         self.ws.fault = miss
         result = await self.run_job(REQUEST, 'error')

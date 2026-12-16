@@ -119,13 +119,14 @@ class PickPlacePlugin:
         reader = a.reader
         side = cfg['arm']
         rgb, depth = a.cameras[f'camera_{side}'], a.depth_cameras[f'camera_{side}_depth']
+        meta = depth.camera_meta()
         if (not reader.connected or reader.ws is None or reader.ws.closed
                 or reader.configuration.get('mode') != 'upper_limb'
                 or not rgb.info()['available'] or not depth.info()['available']
-                or depth.camera_meta() is None):
+                or meta is None):
             raise ValueError('Live DACH and calibrated wrist RGB-D required')
         self.inputs.require_ready(cfg)
-        return (cfg, self.inputs.identity(), rgb.epoch, rgb.generation, depth.epoch, depth.generation)
+        return (cfg, meta, self.inputs.identity(), rgb.epoch, rgb.generation, depth.epoch, depth.generation)
 
     def _valid(self, obs, binding):
         return (obs['ws'] is self.adapter.reader.ws and obs['binding'] == binding
@@ -272,7 +273,8 @@ class PickPlacePlugin:
                 peer.observation = None
         action_id = f'tron2_{action}_{uuid4().hex}'
         job = dict(action_id=action_id, action=action, state='admitted', cancel=cancel,
-                   binding=binding, ws=self.adapter.reader.ws, motion=motion)
+                   binding=binding, ws=self.adapter.reader.ws, motion=motion,
+                   inputs=self.inputs, input_epoch=self.inputs.epoch)
         self.active = job
         self.task = asyncio.create_task(self._run(job, motion, dict(args), obs if action != 'observe' else None))
         return dict(state='running', action_id=action_id, completion_protocol='acp', motion_sent=False)
@@ -280,9 +282,18 @@ class PickPlacePlugin:
     def _check(self, job, obs=None):
         if job['cancel'].is_set():
             raise asyncio.CancelledError
-        binding = self._binding(self._config())
-        if (job['ws'] is not self.adapter.reader.ws or job['binding'] != binding
-                or self._busy_reason() or (obs and not self._valid(obs, binding))):
+        reader = self.adapter.reader
+        binding = job['binding']
+        if obs is None or job['action'] == 'observe':
+            valid = self._binding(self._config()) == binding
+        else:
+            # Revalidate the robot and profile against the admitted calibration, not a new frame.
+            cfg, meta = binding[:2]
+            inputs = self.inputs
+            valid = (inputs is job['inputs'] and inputs.handles and inputs.epoch == job['input_epoch']
+                     and inputs.side == cfg['arm'] and load_config(reader, meta) == cfg)
+        if (not valid or not reader.connected or job['ws'] is not reader.ws or reader.ws.closed
+                or self._busy_reason() or (obs is not None and not self._valid(obs, binding))):
             raise ValueError('Admission or observation changed')
 
     async def _observe(self, job, motion):

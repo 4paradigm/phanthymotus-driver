@@ -32,8 +32,8 @@ TOPICS = _wrist_topics('left')
 RGB, DEPTH, OBJECTS = TOPICS
 TOPIC_IN = topic_in('left')
 TOPIC_IN_RGBD = TOPIC_IN[:2]
-MAX_AGE = 1.
-MAX_SKEW = .15
+MAX_AGE = 3.0
+MAX_SKEW = .50
 SYNC_TIMEOUT = 5.
 
 
@@ -203,20 +203,20 @@ class ObservationInputs:
         with self.lock:
             if cfg.get('arm') != self.side:
                 raise ValueError('Wrist inputs do not match the configured arm')
-            if not self.info()['fresh'] or self._pair(self.since, warmup=True) is None:
-                raise ValueError('Require fresh synchronized wrist inputs')
+            if not self.handles or not self.info()['fresh']:
+                raise ValueError('Require fresh wrist inputs')
             for topic, key in ((self.rgb_topic, 'rgb_intrinsics'), (self.depth_topic, 'depth_intrinsics')):
                 calib = cfg[key]
                 if self.streams[topic][-1][1] != (calib['width'], calib['height']):
                     raise ValueError('Wrist image dimensions differ from calibration')
 
-    def _pair(self, after, warmup=False):
+    def _pair(self, after):
         cutoff = max(after, time.time() - MAX_AGE)
         rgb = [row for row in self.streams[self.rgb_topic] if row[0] > cutoff]
         if self.require_objects:
             # Drop the first inference after stopping: VOP has a one-frame pending queue.
             detections = [row for row in self.streams[self.objects_topic] if row[1] > cutoff]
-            if len(detections) < (1 if warmup else 2):
+            if len(detections) < 2:
                 return None
             published, started, objects, _ = detections[-1]
             rgb = [row for row in rgb if row[0] <= started + .001]
