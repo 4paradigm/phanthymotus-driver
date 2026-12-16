@@ -13,7 +13,15 @@ RUN curl -fsSL --retry 2 --connect-timeout 10 --max-time 300 "$Q1_SDK_URL" -o /t
 COPY motion_msgs/*.msg src/aimdk_msgs/msg/
 COPY tts_interfaces/msg/*.msg src/aimdk_msgs/msg/
 COPY tts_interfaces/srv/*.srv src/aimdk_msgs/srv/
-RUN . /opt/ros/humble/setup.sh && MAKEFLAGS=-j3 colcon build --packages-select aimdk_msgs --event-handlers console_direct+ --cmake-args -DBUILD_TESTING=OFF && rm -rf build log
+RUN . /opt/ros/humble/setup.sh && \
+    PYTHON_EXECUTABLE="$(command -v python3)" && \
+    PYTHON_INCLUDE_DIR="$(python3 -c 'import sysconfig; print(sysconfig.get_path("include"))')" && \
+    PYTHON_LIBRARY="$(python3 -c 'import os, sysconfig; print(os.path.join(sysconfig.get_config_var("LIBDIR"), sysconfig.get_config_var("LDLIBRARY")))')" && \
+    test -d "$PYTHON_INCLUDE_DIR" && test -f "$PYTHON_LIBRARY" && \
+    MAKEFLAGS=-j3 colcon build --packages-select aimdk_msgs --event-handlers console_direct+ \
+      --cmake-args -DBUILD_TESTING=OFF -DPYTHON_EXECUTABLE="$PYTHON_EXECUTABLE" \
+      -DPYTHON_INCLUDE_DIR="$PYTHON_INCLUDE_DIR" -DPYTHON_LIBRARY="$PYTHON_LIBRARY" && \
+    rm -rf build log
 RUN if ! command -v ffmpeg >/dev/null || ! dpkg -s gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good >/dev/null 2>&1; then \
       apt-get update && apt-get install -y --no-install-recommends ffmpeg gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good && rm -rf /var/lib/apt/lists/*; \
     fi
