@@ -74,7 +74,8 @@ class KuavoTeleopPlugin:
         description = (
             "库瓦索 5-W 双臂遥操：在画布添加 teleop_device 并连接本卡；在设备卡齿轮页获取 App 下载和配对入口。"
             "默认仅预览；显式启用 live 后，松开握把并长按 X+A 一秒建立实测基准，松开按钮后双握接通，松任一握把暂停。"
-            "支持轨迹录制与回放：play 传文件名，可选 speed_scale 设置 0.5～2 倍速（默认 1）；调用后限速移动到起点并回放，请先确认运动空间无人、无障碍。"
+            "支持轨迹录制与回放：play 传文件名，可选 speed_scale 设置 0.5～2 倍速（默认 1）。"
+            "回放会接管双臂并限速移动到起点；本次路径、环境和双臂接管经用户确认后，须显式传 confirm=true 才执行。"
             "遥操故障后锁定下发，故障恢复后须先松开双手握把，再重新双握继续。"
             "松握只停止遥操下发指令，不代表机器人已物理停止。")
         return {"name": self.PREFIX, "type": "actuator", "multiInstance": False,
@@ -93,6 +94,9 @@ class KuavoTeleopPlugin:
                                                "input_topic": {"type": "string"},
                                                "filename": {"type": "string"},
                                                "speed_scale": speed_scale_field(),
+                                               "confirm": {"type": "boolean", "default": False,
+                                                           "title": "确认本次双臂接管与回放",
+                                                           "description": "用户已确认移向起点及完整回放路径畅通，并同意本次接管双臂后才可设为 true"},
                                                "action_id": {"type": "string"}},
                                 "x-completion": {"actions": ["play"], "timeout": COMPLETION_TIMEOUT},
                                 "x-resource": ["arm_l", "arm_r"],
@@ -106,7 +110,8 @@ class KuavoTeleopPlugin:
                                     "recordings": {"params": []},
                                     "inspect": {"params": ["filename"]},
                                     "start_difference": {"params": ["filename"]},
-                                    "play": {"params": ["filename", "speed_scale"]},
+                                    "play": {"params": ["filename", "speed_scale", "confirm"],
+                                             "required": ["confirm"]},
                                     "action_status": {"params": ["action_id"]}}},
                 "topic_in": [{"port_id": "command", "format": COMMAND_FORMAT}],
                 "topic_out": [{"port_id": "state", "topic": STATE_TOPIC, "format": FEEDBACK_FORMAT}]}
@@ -292,6 +297,8 @@ class KuavoTeleopPlugin:
             if action == "start_difference":
                 return self._difference(args.get("filename") or args.get("file"))
             if action == "play":
+                if args.get("confirm") is not True:
+                    raise ValueError("play_requires_explicit_confirmation")
                 from .teach import validate_speed_scale
                 speed = validate_speed_scale(args.get("speed_scale", args.get("speed", 1.)))
                 return self._play(args.get("filename") or args.get("file"),
@@ -303,24 +310,8 @@ class KuavoTeleopPlugin:
                 if requested and str(requested) != status.get("action_id"):
                     raise ValueError('action_id_not_current')
                 return status
-            if action == "prepare":
-                if self._executor is None:
-                    raise ValueError(self._live_error or 'prepare_requires_explicit_live_teleop')
-                self._require_replay_idle()
-                result = self._executor.prepare()
-                self.session.reset_mapping()
-                return result
-            if action == "calibrate":
-                if self.session.require_chord:
-                    raise ValueError("use_pico_x_a_to_calibrate")
-                if "joint" in args or "delta_rad" in args:
-                    raise ValueError("calibrate_is_read_only_baseline_capture")
-                if self._live_error:
-                    raise ValueError(self._live_error)
-                self.session.calibrate()
-                return self.dispatch("info", {})
             if action != "start":
-                return None
+                raise ValueError("unsupported_teleop_action")
             if self._stop_failed:
                 # Retry pending cleanup before permitting another ROS owner.
                 self.stop()

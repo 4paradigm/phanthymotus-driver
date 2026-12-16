@@ -231,37 +231,6 @@ class SessionTest(unittest.TestCase):
         self.assertIsNone(self.session.anchor)
         self.assertIsNone(self.session.preview)
 
-    def test_prepare_clears_the_mapping_so_the_next_grip_reanchors(self):
-        plugin = KuavoTeleopPlugin({}, "test", None, bus_factory=lambda *a: None)
-        plugin.session.start("/teleop/command")
-        plugin.session.anchor = {"frame": {}, "alignment": [[1.] * 3] * 3, "poses": {}}
-        plugin.session.reset_mapping()
-        self.assertIsNone(plugin.session.anchor)
-        self.assertFalse(plugin.session.engaged)
-        self.assertFalse(plugin.session.must_release_buttons if hasattr(plugin.session, 'must_release_buttons') else plugin.session._must_release_buttons)
-
-    def test_chord_can_be_disabled_for_a_plain_double_grip(self):
-        from kuavo_teleop.offline import sample, VirtualClock
-        clock = VirtualClock()
-        session = PreviewSession(clock=clock, clock_id="offline-demo", require_chord=False)
-        session.start("/teleop/command")
-        seq = 0
-
-        def send(grip=0.):
-            nonlocal seq
-            seq += 1
-            clock.now += 33_000_000
-            frame = sample(seq, clock.now, grip=grip)
-            frame["received_monotonic_ns"] = clock.now
-            return session.receive(frame)
-
-        send()
-        session.calibrate()
-        send()
-        send(grip=1.)
-        session.step()
-        self.assertTrue(session.engaged)
-
     def test_double_grip_captures_the_baseline_when_live_has_none(self):
         from kuavo_teleop.offline import sample, VirtualClock
         clock = VirtualClock()
@@ -490,7 +459,8 @@ class OrientationFallbackTest(unittest.TestCase):
             return session.receive(frame)
 
         send()
-        session.calibrate()
+        for _ in range(34):
+            send(confirm=True)
         send(twist=True)
         send(twist=True)
         send(grip=1., twist=True)
@@ -837,9 +807,6 @@ class TeachingCardTest(unittest.TestCase):
             plugin, bundle = self.make(folder)
             control = plugin.adapter.control
             self.assertIn("X+A", plugin.adapter.info()["teleop_hint"])
-            with patch.object(control.session, "calibrate") as calibrate:
-                self.assertEqual(control.dispatch("calibrate", {})["error"], "use_pico_x_a_to_calibrate")
-                calibrate.assert_not_called()
             control.session.require_chord = False
             self.assertNotIn("X+A", plugin.adapter.info()["teleop_hint"])
             bundle.plugins = [plugin]
@@ -873,7 +840,7 @@ class TeachingCardTest(unittest.TestCase):
                     plugin.recorder.append([0.] * 14, [0., 0.])
                     plugin.recorder.append([end] * 14, [0., 0.])
                     name = plugin.recorder.stop()["file"]
-                    self.assertIn(reason, control.dispatch("play", {"filename": name})["error"])
+                    self.assertIn(reason, control.dispatch("play", {"filename": name, "confirm": True})["error"])
                     with self.assertRaisesRegex(ValueError, reason):
                         plugin.adapter.play(name, {})
                 prepare.assert_not_called()
@@ -893,7 +860,7 @@ class TeachingCardTest(unittest.TestCase):
             path.write_text('\n'.join(json.dumps(line) for line in lines)+'\n')
             draft = plugin.dispatch('new', {'filename': name})
             try:
-                result = control.dispatch('play', {'filename': name})
+                result = control.dispatch('play', {'filename': name, 'confirm': True})
                 control.response_sent(result['action_id'])
                 info = plugin.dispatch('info', {})
                 self.assertTrue(info['busy'])
@@ -912,8 +879,8 @@ class TeachingCardTest(unittest.TestCase):
             plugin.response_sent(result['action_id'])
             try:
                 before = len(bundle.ros1.published)
-                for action in ('prepare', 'record_start', 'play', 'start'):
-                    self.assertEqual(control.dispatch(action, {'filename': name})['error'], 'robot_busy_wait_for_completion')
+                for action in ('record_start', 'play', 'start'):
+                    self.assertEqual(control.dispatch(action, {'filename': name, 'confirm': True})['error'], 'robot_busy_wait_for_completion')
                 self.assertEqual(len(bundle.ros1.published), before)
             finally:
                 plugin.stop()
@@ -1340,11 +1307,41 @@ class PluginTest(unittest.TestCase):
         buses[1].stuck = False
         plugin.stop()
 
-    def test_prepare_without_live_executor_returns_a_clear_error_without_traceback(self):
-        plugin = KuavoTeleopPlugin({'mode': 'preview'}, 'test', None)
-        with patch('kuavo_teleop.LOGGER.exception') as log:
-            self.assertEqual(plugin.dispatch('prepare', {})['error'], 'prepare_requires_explicit_live_teleop')
-            log.assert_not_called()
+    def test_unadvertised_control_actions_cannot_prepare_or_calibrate(self):
+        for mode in ('preview', 'live'):
+            for require_chord in (False, True):
+                with self.subTest(mode=mode, require_chord=require_chord):
+                    executor = Mock()
+                    plugin = KuavoTeleopPlugin({'mode': mode, 'live': {'require_chord': require_chord}},
+                        'test', None, bundle=FakeBundle([0.] * 20),
+                        executor_factory=lambda *args: executor)
+                    with patch.object(plugin.session, '_confirm') as calibrate:
+                        for action in ('prepare', 'calibrate'):
+                            self.assertNotIn(action, plugin.get_tool()['inputSchema']['properties']['action']['enum'])
+                            self.assertNotIn(action, plugin.get_tool()['inputSchema']['x-action-params'])
+                            self.assertEqual(plugin.dispatch(action, {'confirm': True})['error'],
+                                             'unsupported_teleop_action')
+                        executor.prepare.assert_not_called()
+                        calibrate.assert_not_called()
+
+    def test_play_requires_boolean_true_before_entering_playback(self):
+        plugin = KuavoTeleopPlugin({}, 'test', None)
+        with patch.object(plugin, '_play', return_value={'state': 'playing'}) as play:
+            invalid = [{}, *({'confirm': value} for value in
+                (False, None, 0, 1, 1., -1, 'true', 'false', [], [True], {}, {'confirm': True}))]
+            for args in invalid:
+                with self.subTest(args=args):
+                    result = plugin.dispatch('play', dict(args, filename='clip.jsonl', speed_scale=2.))
+                    self.assertEqual(result['state'], 'error')
+                    self.assertEqual(result['error'], 'play_requires_explicit_confirmation')
+            play.assert_not_called()
+            self.assertEqual(plugin.dispatch('play', {'filename': 'clip.jsonl',
+                'speed_scale': 2., 'confirm': True}), {'state': 'playing'})
+            play.assert_called_once_with('clip.jsonl', 2.)
+        # Canvas may retain the confirmation value when changing actions.
+        self.assertEqual(plugin.dispatch('info', {'confirm': False})['state'], 'idle')
+        self.assertEqual(plugin.dispatch('stop', {'confirm': False})['state'], 'idle')
+
     def test_inspect_and_start_difference_only_read_local_regular_recordings(self):
         import tempfile
         from kuavo_teleop.teach import Recorder, list_recordings, latest_recording
@@ -1456,7 +1453,6 @@ class PluginTest(unittest.TestCase):
         self.assertEqual(result["state"], "error")
         self.assertIn("live_output_requires_the_robot_bundle", result["error"])
         self.assertEqual(plugin.dispatch("info", {})["mode"], "preview")
-        self.assertEqual(plugin.dispatch("calibrate", {"joint": 0})["state"], "error")
 
     def test_the_card_face_matches_the_g1_teleop_control_card(self):
         plugin = KuavoTeleopPlugin({}, "test", None)
@@ -1468,7 +1464,13 @@ class PluginTest(unittest.TestCase):
         self.assertIn("usage_guide", tool["configSchema"]["properties"])
         from kuavo_teleop.teach import COMPLETION_TIMEOUT
         self.assertEqual(tool["inputSchema"]["x-completion"], {"actions": ["play"], "timeout": COMPLETION_TIMEOUT})
-        self.assertEqual(tool['inputSchema']['x-action-params']['play']['params'], ['filename', 'speed_scale'])
+        self.assertEqual(tool['inputSchema']['x-action-params']['play']['params'], ['filename', 'speed_scale', 'confirm'])
+        self.assertEqual(tool['inputSchema']['x-action-params']['play']['required'], ['confirm'])
+        self.assertEqual(tool['inputSchema']['properties']['confirm']['type'], 'boolean')
+        self.assertIs(tool['inputSchema']['properties']['confirm']['default'], False)
+        for action, params in tool['inputSchema']['x-action-params'].items():
+            if action != 'play':
+                self.assertNotIn('confirm', params.get('required', []))
         self.assertEqual(tool["inputSchema"]["x-resource"], ["arm_l", "arm_r"])
 
     def test_unknown_mode_is_reported_not_raised(self):
@@ -1618,12 +1620,12 @@ class PluginTest(unittest.TestCase):
         self.assertFalse(teleop.session.running)
         self.assertEqual(bundle.dispatch("teleop_control", {"action": "stop"})["state"], "idle")
         self.assertIn('playback_requires_explicit_live_teleop',
-                      bundle.dispatch('teleop_control', {'action': 'play', 'filename': 'clip.jsonl'})['error'])
+                      bundle.dispatch('teleop_control', {'action': 'play', 'filename': 'clip.jsonl', 'confirm': True})['error'])
         enabled_without_mode = bundle_type(
             {"plugins": {"teleop_control": {"enabled": True}}}, "test", ros1, None)
         self.assertEqual(enabled_without_mode.dispatch('teleop_control', {'action': 'info'})['mode'], 'preview')
         self.assertIn('playback_requires_explicit_live_teleop',
-                      enabled_without_mode.dispatch('teleop_control', {'action': 'play'})['error'])
+                      enabled_without_mode.dispatch('teleop_control', {'action': 'play', 'confirm': True})['error'])
         old_config = bundle_type({"plugins": {"arm": {"enabled": True}}}, "test", ros1, None)
         self.assertNotIn('teleop_control', [t['name'] for t in old_config.get_all_tools()])
         self.assertNotIn('kuavo5w_teaching', [t['name'] for t in old_config.get_all_tools()])
@@ -1915,14 +1917,14 @@ class LiveExecutorTest(unittest.TestCase):
             plugin._player = types.SimpleNamespace(play=Mock(return_value={'state': 'playing'}),
                                                    status=lambda: {'playing': False})
             for value in (True, '2', None, 0, .49, 2.01, float('nan'), float('inf')):
-                result = plugin.dispatch('play', {'filename': 'clip.jsonl', 'speed_scale': value})
+                result = plugin.dispatch('play', {'filename': 'clip.jsonl', 'speed_scale': value, 'confirm': True})
                 self.assertIn('invalid_speed_scale', result['error'])
             executor.prepare.assert_not_called()
             plugin._player.play.assert_not_called()
             for scale in (.5, 1., 2.):
-                plugin.dispatch('play', {'filename': name, 'speed_scale': scale})
+                plugin.dispatch('play', {'filename': name, 'speed_scale': scale, 'confirm': True})
                 plugin._player.play.assert_called_with(name, speed=scale, prepare=executor.prepare)
-            plugin.dispatch('play', {'filename': name})
+            plugin.dispatch('play', {'filename': name, 'confirm': True})
             plugin._player.play.assert_called_with(name, speed=1., prepare=executor.prepare)
 
     def make(self, q=None, **live):

@@ -18,6 +18,10 @@
 
 `teleop_control.start_difference` 传录制文件的 `filename`，只读返回当前双臂关节减去录制首帧关节的 14 个弧度差及最大绝对差；它不会移动机器人。`teleop_control.play` 返回的 `action_id` 可传给 `action_status` 查看该次回放是否仍在运行、已完成或出错；此接口只保留最近一次回放，不查询示教卡的试运行。示教卡试运行结果看 `kuavo5w_teaching.info` 的 `draft.trial`。
 
+`teleop_control.play` 会接管双臂、移动到录制起点并回放整段动作。现场确认本次移动路径与回放空间畅通，并同意接管双臂后，在卡面勾选「确认本次双臂接管与回放」。直接调用 MCP 时须传 `{"action":"play","filename":"<录制文件名>.jsonl","speed_scale":1,"confirm":true}`。未传确认、传 false、数字或字符串都会在准备控制器和启动回放前拒绝。确认只适用于本次调用。示教卡继续使用自己的预览凭证与确认流程。
+
+控制准备由画布的 `start` 完成，标定通过 PICO 的 X+A 操作完成；遥操卡只提供卡面声明的动作。
+
 `teleop_control` 选择 `play` 后，卡面可设置 `speed_scale`（回放倍速），范围 `0.5～2`，默认 `1`：`0.5` 表示半速、`2` 表示两倍时间轴速度。`kuavo5w_teaching` 的 `preview` 和「运行技能」使用同名参数；预览会把本次倍率放入 `execution_arguments`，正式执行须使用相同倍率，修改后需重新预览。示例：先预览 `{"asset_id":"<ID>","speed_scale":0.5}`，再按返回的 `execution_arguments` 确认并运行。倍率仅用于本次录制回放；移向起点保持原限速，实时 PICO 遥操和工作台试运行保持原设置。
 
 回放仍限制每次下发的关节变化量和跟随误差，实际动作速度可能达不到请求倍率。`play` 返回值和状态的 `speed_scale` 表示本次请求的时间轴倍率。慢速会延长动作时间，完成等待上限为 1500 秒；超过回放时间预算的录制会在运动前拒绝，需选择更快倍率或更短录制。

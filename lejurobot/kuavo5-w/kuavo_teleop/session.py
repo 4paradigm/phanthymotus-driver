@@ -233,28 +233,6 @@ class PreviewSession:
         self.mapping_epoch += 1
         self.state, self.reason = "ready", "release_buttons_then_regrip"
 
-    def reset_mapping(self):
-        """Drop the anchor without inventing one: the next double grip re-anchors."""
-        with self.lock:
-            self.engaged = self.release_seen = False
-            self.anchor = self.preview = self._processed = None
-            self._button = self._button_since = None
-            self._button_fired = False
-            self._must_release_buttons = False
-            self.state, self.reason = "ready", "waiting_baseline_confirmation"
-
-    def calibrate(self):
-        """Capture a baseline without moving motors; same operation as X+A."""
-        with self.lock:
-            if not self.running or not self._fresh():
-                raise ValueError('calibrate_requires_running_and_fresh_pico_input')
-            if any(self.latest[s]['grip'] >= .5 for s in SIDES):
-                raise ValueError('release_both_grips_before_calibrate')
-            self.engaged = self.release_seen = False
-            self._processed = None
-            self._must_release_buttons = True
-            self._confirm(self.latest)
-
     def _fresh(self):
         if self.latest is None:
             return False
