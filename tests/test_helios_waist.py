@@ -789,3 +789,55 @@ def test_all_async_actions_are_declared_for_completion(waist):
     async_actions = set(card.MOVES) | set(card.LEG_ACTIONS) | set(card.ROTATION_ACTIONS) | set(card.POWER_ACTIONS)
     assert async_actions == set(schema["x-completion"]["actions"])
     assert async_actions <= set(card.ACTIONS)
+
+
+def test_move_cleans_up_when_start_rpc_fails():
+    async def run():
+        session = controller.InexWaistSession()
+        session.native = object()
+        calls = []
+        session.sample = AsyncMock(return_value=SimpleNamespace(
+            not_ready=None, planner_state=0, global_active=0,
+            speeds_deg_s=(0, 0, 0, 0), angles_deg=(0, 0, 0, 0)))
+        session.rpc = AsyncMock(return_value={})
+
+        async def native(action, args=()):
+            calls.append(action)
+            if action == "start":
+                raise TimeoutError("start reply lost")
+            if action == "query":
+                return {"global_active": 0, "waypoint_total": 0}
+            return {}
+
+        session._native_command = native
+        with pytest.raises(TimeoutError, match="start reply lost"):
+            await session.move([0, 0, 0, 3], 5, threading.Event(),
+                               timeout=10, start_timeout=2, tolerance=1)
+        assert calls[:2] == ["load", "start"]
+        assert "halt" in calls and "cancel" in calls and "query" in calls
+
+    asyncio.run(run())
+
+
+def test_safe_stop_cancels_even_when_halt_fails():
+    async def run():
+        session = controller.InexWaistSession()
+        session.native = object()
+        calls = []
+        session.sample = AsyncMock(return_value=SimpleNamespace(
+            planner_state=0, global_active=0, speeds_deg_s=(0, 0, 0, 0)))
+
+        async def native(action, args=()):
+            calls.append(action)
+            if action == "halt":
+                raise TimeoutError("halt reply lost")
+            if action == "query":
+                return {"global_active": 0, "waypoint_total": 0}
+            return {}
+
+        session._native_command = native
+        with pytest.raises(RuntimeError, match="halt failed"):
+            await session.safe_stop()
+        assert calls == ["halt", "cancel", "query"]
+
+    asyncio.run(run())
