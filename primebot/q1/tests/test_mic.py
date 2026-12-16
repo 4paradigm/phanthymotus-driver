@@ -13,6 +13,20 @@ from mic import CAPTURE_BYTES, CHUNK_SAMPLES, PCM_FORMAT, PULSE_SOURCE, MicCard,
 
 
 class MicTest(unittest.TestCase):
+    def test_read_one_block_publishes_pcm_and_reference_once(self):
+        from io import BytesIO
+        from mic import Capture
+
+        # 300 and -400 give RMS sqrt(125000), distinct from the speech mix.
+        raw = struct.pack("<8h", 300, -400, 0, 0, 100, 200, 0, 0) * CHUNK_SAMPLES
+        capture = Capture(Mock(stdout=BytesIO(raw)))
+        self.card.capture = capture
+        self.card.publish_reference = Mock()
+        self.card._read(capture)
+        self.assertEqual(capture.chunks, 1)
+        self.publish.assert_called_once_with(struct.pack("<h", 1500) * CHUNK_SAMPLES)
+        self.card.publish_reference.assert_called_once_with(125000 ** .5)
+
     def test_reference_opt_in(self):
         import json
         from types import SimpleNamespace
@@ -30,7 +44,10 @@ class MicTest(unittest.TestCase):
                     self.assertEqual(ports[1]["topic"], "/q1/mic/playback_level")
                     card.publish_reference(23)
                     msg = node.create_publisher.return_value.publish.call_args.args[0]
-                    self.assertEqual(json.loads(msg.data)["rms_s16"], 23)
+                    payload = json.loads(msg.data)
+                    self.assertEqual(payload["schema"], "motus.playback_level/1")
+                    self.assertIsInstance(payload["timestamp"], float)
+                    self.assertEqual(payload["rms_s16"], 23)
 
     def test_playback_level_uses_only_loopback_channels(self):
         from mic import playback_rms

@@ -274,6 +274,12 @@ with Unix seconds at publication and RMS over both hardware loopback channels
 in signed 16-bit sample units. The first PCM port is unchanged. This optional
 sensor output contains no playback audio and makes no speech or motion decisions.
 
+The matching [Perception consumer and tests](https://github.com/4paradigm/phanthymotus/pull/521)
+use raw S16 counts (0 through 32768 inclusive), not dB or normalized amplitudes.
+Merge the driver first with this option off. Once the consumer is deployed,
+enable the port and wire it to the optional JSON input of `avspeaker` alongside
+JPEG and mono PCM. Enabling this output alone does not suppress playback.
+
 ## Native speech with `tts`
 
 Add **PrimeBot Q1 Explorer Bundle → tts**. The card uses the Q1 vendor DDS link.
