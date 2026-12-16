@@ -59,16 +59,17 @@ class PantherTeaching:
         schema["x-resource"] = ["arm_l", "arm_r", "hand_l", "hand_r"]
         schema["x-hooks"] = {"on_interrupt_motion": {"action": "stop"}}
         schema["x-stop"] = {"pending_flags": {"busy": True, "authority_released": False}}
-        schema["x-completion"] = {"actions": ["run"], "timeout": 750}
+        schema["x-completion"] = {"actions": ["trial", "run"], "timeout": 750}
         schema["x-workbench"] = {"protocol": self.PROTOCOL, "kind": "skill-authoring",
                                  "title": "Record skill · Panther Pro", "entry": "ui", "actions": list(actions)}
         titles = {"ui": "Record skill", "preview": "Preview skill", "run": "Run skill"}
         schema["properties"]["action"]["oneOf"] = [
             {"const": a, "title": titles.get(a, a)} for a in actions]
-        schema["x-action-params"] = {a: schema["x-action-params"][a]
-                                     for a in ("start", "info", "stop", "preview", "run")}
-        for a in ("preview", "run"):
-            schema["x-action-params"][a]["required"] = actions[a][0]
+        # A new draft needs no filename. A trial starts with a draft-only
+        # preview; the execution path validates the one-use confirmation.
+        for action in ("record", "finish", "inspect", "save", "preview", "run"):
+            schema["x-action-params"][action]["required"] = actions[action][0]
+        schema["x-action-params"]["trial"]["required"] = ["draft_id"]
         return tool(self.PREFIX, "actuator", "Teach, test and save Panther dual-arm skills with PICO. Each run requires confirmation.", schema)
 
     def _call(self, action, **args):

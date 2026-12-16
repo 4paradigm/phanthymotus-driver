@@ -583,6 +583,29 @@ class TestPantherTeleopTrajectory(unittest.TestCase):
         self.assertFalse(bundle.dispatch("panther_teaching", {"action": "check"})["ready"])
         self.assertEqual(device.prepared_live, [])
 
+    def test_teaching_schema_covers_every_action_and_both_replay_completions(self):
+        from panther_teaching import PantherTeaching
+        control, _ = self.make_plugin()
+        schema = PantherTeaching(control).get_tool()["inputSchema"]
+        params = schema["x-action-params"]
+        self.assertEqual(set(params), set(schema["properties"]["action"]["enum"]))
+        self.assertEqual(set(params), set(schema["x-workbench"]["actions"]))
+        confirmation = ["execute", "preview_id", "workspace_clear", "take_control"]
+        expected = {
+            "start": [], "info": [], "ui": [], "check": [], "stop": [],
+            "new": ["filename"], "record": ["draft_id"], "finish": ["draft_id"],
+            "inspect": ["draft_id"], "trial": ["draft_id", *confirmation],
+            "save": ["draft_id", "name", "conditions", "effect_confirmed"],
+            "preview": ["asset_id"], "run": ["asset_id", *confirmation],
+        }
+        self.assertEqual(set(params), set(expected))
+        for action, fields in expected.items():
+            with self.subTest(action=action):
+                self.assertEqual(params[action]["params"], fields)
+                required = {"new": [], "trial": ["draft_id"]}.get(action, fields)
+                self.assertEqual(params[action].get("required", []), required)
+        self.assertCountEqual(schema["x-completion"]["actions"], ["trial", "run"])
+
     def test_teaching_trial_and_saved_skill_after_restart(self):
         from panther_teaching import PantherTeaching
         card, device, draft = self.teaching_clip()
@@ -593,7 +616,10 @@ class TestPantherTeleopTrajectory(unittest.TestCase):
         save = dict(draft, name="递水", conditions="水瓶在原位", effect_confirmed=True)
         with self.assertRaisesRegex(ValueError, "successful_trial_required"):
             card.dispatch("save", save)
-        token = card.dispatch("trial", draft)["preview_id"]
+        preview = card.dispatch("trial", draft)
+        self.assertFalse(preview["executed"])
+        self.assertNotIn("action_id", preview)
+        token = preview["preview_id"]
         args = dict(draft, preview_id=token, execute=True, take_control=True, workspace_clear=True)
         with self.assertRaisesRegex(ValueError, "user_confirmation_required"):
             card.dispatch("trial", dict(args, workspace_clear=1))
