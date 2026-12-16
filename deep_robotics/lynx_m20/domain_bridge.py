@@ -1,10 +1,9 @@
-"""Process-isolated bidirectional Core DDS with bounded per-topic queues."""
+"""Process-isolated Core DDS publishing with bounded per-topic queues."""
 from __future__ import annotations
 
 import multiprocessing
 import os
 import signal
-import re
 import threading
 import time
 from pathlib import Path
@@ -43,15 +42,6 @@ class CoreBridge:
         self._stop = self._context.Event()
         self._lanes = []
         self._worker = None
-        self._commands = self._context.Queue(maxsize=4)
-        self._replies = self._context.Queue(maxsize=4)
-        self._audio_in = self._context.Queue(maxsize=32)
-        self._sub_lock = threading.RLock()
-        self._subscription = None
-        self._serial = 0
-        self._rx_thread = None
-        self._sub_fault = False
-        self._audio_in_dropped = self._context.Value("L", 0)
 
     def create_publisher(self, msg_type, topic, depth, *, latest_only=None):
         from rclpy.serialization import serialize_message
@@ -117,87 +107,13 @@ class CoreBridge:
                                  max_wait_ms=lambda: generation.max_wait_ms.value)
         return result
 
-    def _command(self, operation, token, topic="", depth=10):
-        if self._worker is None or not self._worker.is_alive() or self._stop.is_set():
-            raise RuntimeError("Core DDS bridge unavailable")
-        if self._sub_fault:
-            raise RuntimeError("Core audio subscription state unresolved")
-        try:
-            self._commands.put((operation, token, topic, depth), timeout=1)
-            reply = self._replies.get(timeout=2)
-            if reply != (operation, token, True):
-                raise RuntimeError("Core audio subscription rejected")
-        except (Empty, Full, RuntimeError):
-            self._sub_fault = True
-            raise RuntimeError("Core audio subscription not confirmed") from None
-
-    def create_subscription(self, msg_type, topic, callback, depth):
-        # The only inbound lane is the existing Core audio message contract.
-        # Never bridge robot command types or arbitrary DDS subscriptions.
-        if (msg_type.__module__.split(".", 1)[0] != "audio_msgs"
-                or msg_type.__name__ != "AudioChunk"
-                or not isinstance(topic, str)
-                or not re.fullmatch(r"(?:/[A-Za-z_][A-Za-z0-9_]*)+", topic)
-                or "//" in topic or topic.endswith("/")
-                or not callable(callback) or not 1 <= int(depth) <= 32):
-            raise ValueError("invalid Core audio subscription")
-        with self._sub_lock:
-            if self._subscription is not None:
-                raise RuntimeError("Core audio subscription already active")
-            # Load generated type support before the first TTS burst, while
-            # there is no subscriber feeding the bounded IPC queue yet.
-            from rclpy.serialization import serialize_message, deserialize_message
-            deserialize_message(serialize_message(msg_type()), msg_type)
-            self._serial += 1
-            token = self._serial
-            self._command("subscribe", token, topic, int(depth))
-            self._subscription = (token, msg_type, callback)
-            return token
-
-    def destroy_subscription(self, token):
-        with self._sub_lock:
-            if self._subscription is None or self._subscription[0] != token:
-                return False
-            # Remove callback first: late frames from the old generation are dropped.
-            self._subscription = None
-            self._command("unsubscribe", token)
-            return True
-
-    def _receive_audio(self):
-        from rclpy.serialization import deserialize_message
-
-        while not self._stop.is_set():
-            try:
-                token, queued_at, encoded = self._audio_in.get(timeout=.1)
-            except Empty:
-                continue
-            except (OSError, ValueError):
-                return
-            with self._sub_lock:
-                item = self._subscription
-                if item is None or item[0] != token:
-                    continue
-                if time.monotonic() - queued_at > 0.2:
-                    with self._audio_in_dropped.get_lock():
-                        self._audio_in_dropped.value += 1
-                    continue
-                try:
-                    item[2](deserialize_message(encoded, item[1]))
-                except Exception:
-                    with self._audio_in_dropped.get_lock():
-                        self._audio_in_dropped.value += 1
-
-    def audio_in_dropped(self):
-        return self._audio_in_dropped.value
-
     def start(self):
         if self._worker is not None or self._stop.is_set():
             raise RuntimeError("Core bridge already started or stopped")
         ready = self._context.Event()
         self._worker = self._context.Process(
             target=_publish_core,
-            args=(self._profile, CORE_DOMAIN, self._lanes, self._stop, ready,
-                  self._commands, self._replies, self._audio_in, self._audio_in_dropped),
+            args=(self._profile, CORE_DOMAIN, self._lanes, self._stop, ready),
             name="lynx-m20-core-dds", daemon=True,
         )
         try:
@@ -214,9 +130,6 @@ class CoreBridge:
             raise
         threading.Thread(target=self._monitor_worker, daemon=True,
                          name="lynx-m20-core-watchdog").start()
-        self._rx_thread = threading.Thread(target=self._receive_audio, daemon=True,
-                                           name="lynx-m20-core-audio-rx")
-        self._rx_thread.start()
 
     def errors(self):
         dead = self._worker is not None and not self._worker.is_alive()
@@ -244,18 +157,12 @@ class CoreBridge:
             if self._worker.is_alive():
                 self._worker.kill()
                 self._worker.join(timeout=1)
-        if self._rx_thread is not None:
-            self._rx_thread.join(timeout=1)
-        for ipc in (self._commands, self._replies, self._audio_in):
-            ipc.cancel_join_thread()
-            ipc.close()
         for pending, *_ in self._lanes:
             pending.cancel_join_thread()
             pending.close()
 
 
-def _publish_core(profile, domain, lanes, stop, ready,
-                  commands=None, replies=None, audio_in=None, audio_in_dropped=None):
+def _publish_core(profile, domain, lanes, stop, ready):
     # A spawned child selects its own profile before any ROS participant.
     for key in ("FASTDDS_DEFAULT_PROFILES_FILE", "FASTDDS_BUILTIN_TRANSPORTS",
                 "ROS_DISCOVERY_SERVER", "ROS_SUPER_CLIENT"):
@@ -281,50 +188,8 @@ def _publish_core(profile, domain, lanes, stop, ready,
             # Preserve the existing integer-depth (reliable) publisher QoS.
             publishers.append((pending, msg_type, node.create_publisher(msg_type, topic, depth),
                                topic, generation, failed))
-        subscription = None
-        active_token = None
         ready.set()
         while not stop.is_set():
-            if commands is not None:
-                try:
-                    operation, token, topic, depth = commands.get_nowait()
-                except Empty:
-                    pass
-                else:
-                    success = False
-                    try:
-                        if operation == "subscribe" and subscription is None:
-                            from rclpy.serialization import serialize_message
-                            from audio_msgs.msg import AudioChunk
-                            from rclpy.qos import QoSProfile, ReliabilityPolicy
-                            def forward(message, generation=token):
-                                if len(message.data) <= 6400:
-                                    try:
-                                        audio_in.put_nowait((generation, time.monotonic(), serialize_message(message)))
-                                        return
-                                    except Full:
-                                        pass
-                                if audio_in_dropped is not None:
-                                    with audio_in_dropped.get_lock():
-                                        audio_in_dropped.value += 1
-
-                            qos = QoSProfile(depth=depth, reliability=ReliabilityPolicy.BEST_EFFORT)
-                            subscription = node.create_subscription(AudioChunk, topic, forward, qos)
-                            active_token = token
-                            success = True
-                        elif operation == "unsubscribe" and token == active_token:
-                            success = bool(node.destroy_subscription(subscription))
-                            if success:
-                                subscription = None
-                                active_token = None
-                    except Exception:
-                        success = False
-                    try:
-                        replies.put_nowait((operation, token, success))
-                    except Full:
-                        pass
-                if subscription is not None:
-                    rclpy.spin_once(node, timeout_sec=0.0)
             for pending, msg_type, publisher, topic, generation, failed in publishers:
                 try:
                     data = pending.get_nowait()
