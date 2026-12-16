@@ -275,6 +275,24 @@ class PantherHeadGestureRuntimeTest(unittest.TestCase):
         self.assertFalse(sentinel_stop.is_set())
         self.assertEqual(device._head_active["action_id"], "keep-me")
 
+    def test_rejects_out_of_limit_starting_pose_without_publishing_or_disrupting_active_motion(self):
+        for case, current_deg, live_limits_deg in (
+            ("exceeds_configured_yaw", (100.0, 0.0), {"joint_head0": (-120.0, 120.0), "joint_head1": (-86.0, 20.0)}),
+            ("exceeds_live_urdf_pitch", (0.0, 18.0), {"joint_head0": (-90.0, 90.0), "joint_head1": (-86.0, 15.0)}),
+        ):
+            with self.subTest(case=case):
+                device, published = _make_device(
+                    current_deg=current_deg,
+                    live_limits_deg=live_limits_deg,
+                )
+                sentinel_stop = threading.Event()
+                device._head_active = {"action_id": "keep-active", "stop": sentinel_stop}
+                with self.assertRaisesRegex(ValueError, "outside URDF limit"):
+                    device.head_gesture({"action": "nod", "nod_amplitude_deg": 10.0})
+                self.assertEqual(published, [])
+                self.assertFalse(sentinel_stop.is_set())
+                self.assertEqual(device._head_active["action_id"], "keep-active")
+
     def test_nod_executes_smoothly_and_notifies_completion(self):
         device, published = _make_device(current_deg=(5.0, 0.0))
         done = threading.Event()

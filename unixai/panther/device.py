@@ -1848,26 +1848,35 @@ class PantherDevice:
 
         plugins_cfg = self._cfg.get("plugins", {})
         cfg = {**plugins_cfg.get("head", {}), **plugins_cfg.get("head_gesture", {})}
-        waypoints, meta = plan_head_gesture(action, args, cfg)
 
-        yaw_min = float(cfg.get("yaw_min_deg", -90.0))
-        yaw_max = float(cfg.get("yaw_max_deg", 90.0))
-        pitch_min = float(cfg.get("pitch_min_deg", -86.0))
-        pitch_max = float(cfg.get("pitch_max_deg", 20.0))
+        yaw_min_rad = math.radians(float(cfg.get("yaw_min_deg", -90.0)))
+        yaw_max_rad = math.radians(float(cfg.get("yaw_max_deg", 90.0)))
+        pitch_min_rad = math.radians(float(cfg.get("pitch_min_deg", -86.0)))
+        pitch_max_rad = math.radians(float(cfg.get("pitch_max_deg", 20.0)))
+        configured_limits = {
+            HEAD_JOINTS[0]: (yaw_min_rad, yaw_max_rad),
+            HEAD_JOINTS[1]: (pitch_min_rad, pitch_max_rad),
+        }
+        effective_limits = intersect_joint_limits(
+            HEAD_JOINTS, configured_limits, self._joint_limits
+        )
+        # Reject an out-of-limit starting pose before planning/replacing any
+        # active motion so interpolated commands never leave the hard envelope
+        # and completion-time bounds remain valid.
+        start_pos = validate_joint_target(
+            HEAD_JOINTS,
+            start_pos,
+            effective_limits,
+            current,
+            commanded_joint_names=set(),
+            hold_limit_tolerance_rad=0.0,
+        )
+
+        waypoints, meta = plan_head_gesture(action, args, cfg)
         for yaw_rad, pitch_rad, _hold_s in waypoints:
-            yaw_deg = math.degrees(yaw_rad)
-            pitch_deg = math.degrees(pitch_rad)
-            if not yaw_min <= yaw_deg <= yaw_max:
-                raise ValueError(f"yaw_deg {yaw_deg:.2f} must be in [{yaw_min}, {yaw_max}]")
-            if not pitch_min <= pitch_deg <= pitch_max:
-                raise ValueError(f"pitch_deg {pitch_deg:.2f} must be in [{pitch_min}, {pitch_max}]")
-            for name, value in zip(HEAD_JOINTS, (yaw_rad, pitch_rad)):
-                lower, upper = self._joint_limits[name]
-                if not lower <= value <= upper:
-                    raise ValueError(
-                        f"{name} target {math.degrees(value):.2f} deg is outside URDF limit "
-                        f"[{math.degrees(lower):.2f}, {math.degrees(upper):.2f}] deg"
-                    )
+            validate_joint_target(
+                HEAD_JOINTS, [yaw_rad, pitch_rad], effective_limits, current
+            )
 
         speed_name = meta["speed"]
         speed_deg_s = finite_number(cfg.get(f"{speed_name}_speed_deg_s"),
