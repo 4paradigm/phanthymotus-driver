@@ -10,6 +10,7 @@ light:
   # paint over that warning; lower it to 15 to only respect the second stage.
   low_battery_percent: 25
 mic:
+  publish_playback_level: false
   pulse_server: ""
   source: alsa_input.platform-aw89403_sound.pro-input-0
 vision_capture:

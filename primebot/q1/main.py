@@ -4,7 +4,6 @@ from functools import partial
 from common.vendor_runtime import run_driver
 from battery import BatteryCard
 from camera_rgb import CameraRgbCard
-from speaker_facing import SpeakerFacingCard
 from expression import ExpressionCard
 from imu import ImuCard
 from joints import JointsCard
@@ -26,7 +25,6 @@ def build_plugins(config, namespace, ros):
                       target=partial(run_link, loco_state_output=state.samples,
                                      imu_output=imu.samples, locomotion=True))
     mic = MicCard.from_ros(namespace, ros, config.get("mic", {}))
-    camera = CameraRgbCard(namespace, ros, config.get("camera_rgb", {}))
     # Reverse shutdown closes BatteryCard's vendor link before the telemetry queues.
     return [
         state,
@@ -39,10 +37,9 @@ def build_plugins(config, namespace, ros):
         LocoCard(link),
         JointsCard(namespace, ros, config["ros"]["robot_domain_id"]),
         ExpressionCard(config["ros"]["robot_domain_id"]),
-        camera,
+        CameraRgbCard(namespace, ros, config.get("camera_rgb", {})),
         VisionCaptureCard(config.get("vision_capture", {}),
                           pulse_server=mic.pulse_server, pulse_source=mic.source),
-        SpeakerFacingCard(camera, link, mic.pulse_server, mic.source),
     ]
 
 if __name__ == "__main__":

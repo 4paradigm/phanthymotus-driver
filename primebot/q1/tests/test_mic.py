@@ -13,6 +13,33 @@ from mic import CAPTURE_BYTES, CHUNK_SAMPLES, PCM_FORMAT, PULSE_SOURCE, MicCard,
 
 
 class MicTest(unittest.TestCase):
+    def test_reference_opt_in(self):
+        import json
+        from types import SimpleNamespace
+        node = Mock()
+        modules = {"rclpy.node": SimpleNamespace(Node=Mock(return_value=node)),
+                   "rclpy.qos": Mock(), "audio_msgs.msg": Mock(),
+                   "std_msgs.msg": SimpleNamespace(String=SimpleNamespace)}
+        with patch.dict(sys.modules, modules):
+            for enabled in (False, True):
+                card = MicCard.from_ros("q1", Mock(), {"publish_playback_level": enabled})
+                ports = card.get_tool()["topic_out"]
+                self.assertEqual(ports[0]["format"], PCM_FORMAT)
+                self.assertEqual(len(ports), 1 + enabled)
+                if enabled:
+                    self.assertEqual(ports[1]["topic"], "/q1/mic/playback_level")
+                    card.publish_reference(23)
+                    msg = node.create_publisher.return_value.publish.call_args.args[0]
+                    self.assertEqual(json.loads(msg.data)["rms_s16"], 23)
+
+    def test_playback_level_uses_only_loopback_channels(self):
+        from mic import playback_rms
+        for a, b, expected in [(0, 0, 0), (400, -400, 400), (-32768, -32768, 32768)]:
+            raw = struct.pack("<8h", a, b, 0, 0, 1000, 2000, 0, 0) * CHUNK_SAMPLES
+            self.assertEqual(playback_rms(raw), expected)
+        with self.assertRaises(ValueError):
+            playback_rms(raw[:-1])
+
     def setUp(self):
         self.publish = Mock()
         self.card = MicCard("primebot_q1", self.publish, "tcp:q1.test:4713", PULSE_SOURCE)

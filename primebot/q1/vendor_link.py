@@ -62,7 +62,7 @@ class LinkSession:
             try:
                 if time.monotonic() >= deadline:
                     result = {"error": "移动卡请求已超时"}
-                elif (completion is not None or action == "speaker_begin") and self.tracker is not None:
+                elif completion is not None and self.tracker is not None:
                     result = {"error": "姿态动作仍在执行，请等机器人站稳"}
                 else:
                     result = self.motion.handle(action, args, completion)

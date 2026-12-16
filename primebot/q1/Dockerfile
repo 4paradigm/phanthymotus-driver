@@ -18,33 +18,6 @@ RUN if ! command -v ffmpeg >/dev/null || ! dpkg -s gstreamer1.0-tools gstreamer1
       apt-get update && apt-get install -y --no-install-recommends ffmpeg gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good && rm -rf /var/lib/apt/lists/*; \
     fi
 WORKDIR /work
-# Keep the inference stack (including its own numpy/protobuf) out of ROS Python.
-RUN set -eu; \
-    apt-get update && apt-get install -y --no-install-recommends python3-venv libportaudio2 && \
-    rm -rf /var/lib/apt/lists/*; \
-    /usr/bin/python3 -m venv /opt/q1-av
-# Scope mirror changes to pip so they cannot invalidate the ARM64 apt/SDK layers.
-ARG PYPI_MIRROR=https://pypi.org/simple/
-RUN set -eu; \
-    pip_install() { \
-      for attempt in 1 2 3; do \
-        if /opt/q1-av/bin/pip install --only-binary=:all: --no-cache-dir \
-          --disable-pip-version-check --progress-bar off \
-          --index-url "${PYPI_MIRROR:-https://pypi.org/simple/}" \
-          --timeout 60 --retries 5 "$@"; then \
-          return 0; \
-        fi; \
-        echo "pip install failed (attempt ${attempt}/3), retrying in 5s..." >&2; \
-        sleep 5; \
-      done; \
-      return 1; \
-    }; \
-    pip_install \
-      numpy==1.26.4 opencv-python-headless==4.10.0.84 protobuf==4.25.8 \
-      webrtcvad-wheels==2.0.14.post1 matplotlib==3.9.4 absl-py attrs flatbuffers sounddevice sentencepiece; \
-    pip_install --no-deps mediapipe==0.10.18; \
-    /opt/q1-av/bin/python -c 'import webrtcvad,mediapipe as mp; mp.solutions.face_mesh.FaceMesh(max_num_faces=5).close()'
-COPY speaker_facing.py speaker_sensors.py speaker_fusion.py primebot/q1/
 COPY deploy/service.yml deploy/camera-relay.yml /deploy/
 COPY common/ common/
 COPY camera_rgb.py camera_isp.py camera_relay.py primebot/q1/
