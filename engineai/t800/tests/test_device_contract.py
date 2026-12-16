@@ -315,6 +315,19 @@ CONFIG = {
 
 
 class DevicePluginContractTests(unittest.TestCase):
+    def test_interrupt_invalidates_all_queued_outputs(self):
+        group = self.device.MotionInterruptGroup()
+        start = group.motion_ticket("teleop_control")
+        gesture = group.motion_ticket("gesture")
+        group.cancel_pending("teleop_control")
+        self.assertIsNot(start, group.motion_ticket("teleop_control"))
+        self.assertIs(gesture, group.motion_ticket("gesture"))
+        during = []
+        group.register("gesture", lambda: during.append(group.motion_ticket("gesture")))
+        group.interrupt()
+        self.assertEqual(during, [None])
+        self.assertIsNot(gesture, group.motion_ticket("gesture"))
+
     @classmethod
     def setUpClass(cls):
         cls.device = load_device()

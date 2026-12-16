@@ -585,6 +585,10 @@ class TeleopControlPlugin:
     def _bridge_available(self) -> bool:
         return self._ros2 is None or (self._fastdds_bridge is not None and self._fastdds_bridge.running)
 
+    @property
+    def admission_lock(self):
+        return self._session_lock
+
     @staticmethod
     def needs_exclusive_output(action: str, args: dict) -> bool:
         # Only start/config can reserve motion. Admission is checked inside the session lock.

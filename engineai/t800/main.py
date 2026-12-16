@@ -144,11 +144,12 @@ class T800DeviceBundle:
         "joint_override", "joint_bridge", "virtual_gamepad", "gait",
         "motion_recorder", "head", "speaker", "teleop_control",
     })
-    _SAFE_WHILE_MOTION_SETTLING = frozenset({
-        "start", "stop", "info", "status", "list", "stop_move",
+    _STOP_ACTIONS = frozenset({
+        "stop", "stop_move",
         "stop_dance", "stop_gesture", "stop_playback", "cancel",
         "release", "stop_command", "record_stop",
     })
+    _SAFE_WHILE_MOTION_SETTLING = _STOP_ACTIONS | {"start", "info", "status", "list"}
 
     def __init__(self, config: dict, namespace: str, ros2: DualDomainROS2):
         from device import (
@@ -477,10 +478,9 @@ class T800DeviceBundle:
                         .get("x-hooks", {}).items()
                         if hook_id.startswith("on_interrupt")
                     }
-                    safe_action = (
-                        action in interrupt_actions
-                        or action in self._SAFE_WHILE_MOTION_SETTLING
-                    )
+                    if action in interrupt_actions or action in self._STOP_ACTIONS:
+                        interrupt_group.cancel_pending(tool_name)
+                    safe_action = action in interrupt_actions or action in self._SAFE_WHILE_MOTION_SETTLING
                     if (
                         tool_name == "gesture"
                         and action == "stop"
@@ -491,8 +491,11 @@ class T800DeviceBundle:
                     exclusive = policy(action, args) if policy else not safe_action
                 # Serialize checks and dispatch together. Stops and status bypass the queue.
                 gate = getattr(self, "_motion_gate", None) if exclusive else None
+                ticket = interrupt_group.motion_ticket(tool_name) if gate else None
+                # Keep the final ticket check atomic with session start vs. halt.
+                admission = getattr(plugin, "admission_lock", None) if gate else None
                 try:
-                    with (gate or nullcontext()):
+                    with (gate or nullcontext()), (admission or nullcontext()):
                         # Plugins with an admission policy check their own blockers under the gate.
                         if exclusive and not policy:
                             # RepeatingCommand.start replaces its own stream atomically.
@@ -505,6 +508,9 @@ class T800DeviceBundle:
                                     "action": action,
                                     "blocking_outputs": blocking_outputs,
                                 }
+                        if gate and (ticket is None or ticket is not interrupt_group.motion_ticket(tool_name)):
+                            return {"state": "error", "code": "motion_cancelled",
+                                    "error": "motion request cancelled", "tool": tool_name, "action": action}
                         result = plugin.dispatch(action, args)
                 except Exception as exc:
                     if self._motion_events is not None:

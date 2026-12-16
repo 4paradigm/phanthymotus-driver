@@ -3978,6 +3978,17 @@ class MotionInterruptGroup:
             tuple[Callable[[], dict], Callable[[], bool] | None],
         ] = {}
         self._interrupting = False
+        self._tickets: dict[str, object] = {}
+
+    def motion_ticket(self, tool: str) -> object | None:
+        with self._lock:
+            if self._interrupting:
+                return None
+            return self._tickets.setdefault(tool, object())
+
+    def cancel_pending(self, tool: str) -> None:
+        with self._lock:
+            self._tickets.pop(tool, None)
 
     def register(
         self,
@@ -3993,6 +4004,7 @@ class MotionInterruptGroup:
             if self._interrupting:
                 return {"state": "already_interrupting", "outputs": {}}
             self._interrupting = True
+            self._tickets.clear()
             callbacks = list(self._callbacks.items())
         results = {}
         try:

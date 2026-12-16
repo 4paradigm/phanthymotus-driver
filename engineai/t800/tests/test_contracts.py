@@ -449,8 +449,37 @@ class McpHttpContractTests(unittest.TestCase):
                 self.assertFalse(pending.done())
                 group.blocking_outputs.return_value = ["teleop_control"]
                 self.assertEqual(bundle.dispatch("speaker", {"action": "start"}), "start")
-                self.assertEqual(bundle.dispatch("gesture", {"action": "stop"}), "stop")
             self.assertEqual(pending.result(timeout=2)["blocking_outputs"], ["teleop_control"])
+
+    def test_stop_invalidates_queued_start_without_blocking_retry(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from unittest.mock import Mock
+
+        bundle = self.module.T800DeviceBundle.__new__(self.module.T800DeviceBundle)
+        bundle._motion_events = None
+        bundle._motion_gate = threading.Lock()
+        group = bundle._motion_interrupt_group = Mock()
+        queued = threading.Event()
+        tickets = {}
+        def ticket(name):
+            value = tickets.setdefault(name, object())
+            queued.set()
+            return value
+        group.motion_ticket.side_effect = ticket
+        group.cancel_pending.side_effect = tickets.pop
+        plugin = Mock(spec=["get_tool", "dispatch", "needs_exclusive_output"])
+        plugin.get_tool.return_value = {"name": "teleop_control", "type": "actuator", "inputSchema": {}}
+        plugin.needs_exclusive_output.side_effect = lambda action, args: action == "start"
+        plugin.dispatch.side_effect = lambda action, args: action
+        bundle._active_plugins = [plugin]
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with bundle._motion_gate:
+                pending = pool.submit(bundle.dispatch, "teleop_control", {"action": "start"})
+                self.assertTrue(queued.wait(2))
+                self.assertEqual(bundle.dispatch("teleop_control", {"action": "stop"}), "stop")
+            self.assertEqual(pending.result(timeout=2)["code"], "motion_cancelled")
+        self.assertEqual(plugin.dispatch.call_count, 1)
+        self.assertEqual(bundle.dispatch("teleop_control", {"action": "start"}), "start")
 
     def test_bundle_blocks_new_motion_while_interrupt_is_settling(self):
         class MotionPlugin:
@@ -475,6 +504,9 @@ class McpHttpContractTests(unittest.TestCase):
                 return {"state": "called"}
 
         class InterruptGroup:
+            def cancel_pending(self, tool):
+                pass
+
             def blocking_outputs(self, *, exclude=()):
                 return ["motion_recorder"]
 

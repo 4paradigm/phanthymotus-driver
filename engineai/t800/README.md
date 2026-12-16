@@ -250,6 +250,7 @@ Domain 42 处理，仅读取挂载的 `/opt/phanthy-motus/dds-local.xml` 回环�
 `status` 中的 `session_state` 和 `reason` 表示当前状态。以下统计在新会话开始时重置。
 
 - `last_ik_timing` 分别记录提交时输入帧年龄、排队、求解和结果读取等待时间，单位为毫秒。
+- `received_count`、`rejected_count`、`override_sent_count` 从驱动启动起累计。统计单次测试请取前后差值。
 - `ik_timeout_count` 按过期请求计数。`ik_timeout_ms` 是最近一次检测到过期时的输入帧年龄。
   `last_ik_timeout` 记录该帧序号、检测阶段和可用的计时数据。
 - `joint_gap_count` 统计进入短暂关节反馈中断处理的次数。
