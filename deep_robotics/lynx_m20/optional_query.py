@@ -126,6 +126,10 @@ class QueryCard:
 
     def info(self):
         with self.lock:
+            if self._worker is not None and self._worker.is_alive() and self._halt.is_set():
+                return {"state": "error", "available": False, "running": False,
+                        "stream_state": "stop_unconfirmed", "error": "stream still stopping",
+                        "topic_out": self.get_tool()["topic_out"]}
             if self._running():
                 sample = self._latest or {"state": "running", "available": False}
                 return {**sample, "running": True, "stream_state": "running",

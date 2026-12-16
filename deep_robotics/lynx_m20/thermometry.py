@@ -104,9 +104,11 @@ class Thermometry(QueryCard):
     def __init__(self,nodes,namespace,cfg,client=None):
         self.nodes,self.client=nodes,client or Client(cfg)
         self.pub=None
+        self.summary_pub=None
         super().__init__("thermometry","Verified Celsius radiometry",cfg,self._rules,
                          namespace=namespace,publish=self._publish_sample,stream_query=self._stream_matrix)
         self.topic=f"/{namespace}/lynx_m20/thermometry/matrix"
+        self.summary_topic=f"/{namespace}/lynx_m20/thermometry"
         self._stream_lock=self._query_lock
 
     def get_tool(self):
@@ -116,12 +118,13 @@ class Thermometry(QueryCard):
                               "point":(["x","y"],"Read pixel temperature"),"region":(["x","y","width","height"],"Read region temperature statistics")},
                              {k:{"type":"integer","minimum":0 if k in ("x","y") else 1} for k in ("x","y","width","height")})
         return tool("thermometry","sensor","Read-only thermal measurements in verified Celsius units",schema,
-                    topic_out=[{"topic":self.topic,"format":"data/json"}])
+                    topic_out=[{"topic":self.summary_topic,"format":"data/json"},
+                               {"topic":self.topic,"format":"data/json"}])
 
     def info(self):
         with self.lock:
             running=self._running()
-            if not running and getattr(self,"_needs_drain",False):
+            if self._worker is not None and self._worker.is_alive() and self._halt.is_set():
                 return super().info()
             sample=self._latest if running else None
             summary={k:v for k,v in (sample or {}).items() if k!="data"}
@@ -134,10 +137,9 @@ class Thermometry(QueryCard):
         # CoreBridge publisher lanes must be registered before its process starts.
         from std_msgs.msg import String
         if self.pub is None:
-            bridged=getattr(self.nodes,"core_bridge",None) is not None
-            self.pub=self.nodes.core.create_publisher(String,self.topic,1,**({"drainable":True} if bridged else {}))
-            if bridged:
-                self._fence=self.pub.fence
+            self.pub = self.nodes.core.create_publisher(String, self.topic, 1)
+        if self.summary_pub is None:
+            self.summary_pub = self.nodes.core.create_publisher(String, self.summary_topic, 1)
 
     def _matrix(self):
         if self.cfg.get("matrix_float32_c_verified") is not True:
@@ -156,6 +158,13 @@ class Thermometry(QueryCard):
             self.prepare_core()
         from std_msgs.msg import String
         msg=String();msg.data=json.dumps(sample,allow_nan=False);self.pub.publish(msg)
+        if self.summary_pub is not None:
+            summary = {"state": sample.get("data_status", sample.get("state")),
+                       "received_at_ms": sample.get("received_at_ms"),
+                       **{key: sample.get(key) for key in ("min_c", "max_c", "mean_c", "valid_pixels")}}
+            if sample.get("error"):
+                summary["error"] = sample["error"]
+            msg=String();msg.data=json.dumps(summary,allow_nan=False);self.summary_pub.publish(msg)
 
     @staticmethod
     def _matrix_sample(m):

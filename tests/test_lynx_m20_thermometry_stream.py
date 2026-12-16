@@ -15,7 +15,9 @@ from test_lynx_m20_matrix import fixture
 
 def test_info_preserves_shared_unconfirmed_stop_state():
     card=Thermometry(None,"test",{"enabled":True})
-    card._needs_drain=True
+    from unittest.mock import Mock
+    card._worker = Mock()
+    card._halt = Mock()
     expected={"state":"error","stream_state":"stop_unconfirmed","available":False}
     with patch.object(QueryCard,"info",return_value=expected):
         assert card.info()==expected

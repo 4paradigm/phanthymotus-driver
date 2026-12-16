@@ -1,8 +1,7 @@
 """Decode confirmed Lynx M20 BMS fields and track receipt freshness."""
 
 from copy import deepcopy
-from math import isfinite
-from numbers import Integral, Real
+from numbers import Integral
 
 
 # (vendor field, output field, minimum and maximum as encoded on the wire)
@@ -13,57 +12,26 @@ _FIELDS = (
     ("remaining_capacity", "remaining_capacity_ah", 0, 65535),
     ("nominal_capacity", "nominal_capacity_ah", 0, 65535),
     ("cycles", "cycles", 0, 65535),
-    ("production_date", "production_date_raw", 0, 65535),
-    ("balanced_low", "balanced_low", 0, 65535),
-    ("balanced_high", "balanced_high", 0, 65535),
-    ("protected_state", "protected_state", 0, 65535),
-    ("software_version", "software_version", 0, 255),
-    ("mos_state", "mos_state", 0, 255),
-    ("battery_quantity", "cell_count", 0, 255),
-    ("battery_ntc", "ntc_count", 0, 255),
 )
 _SCALED_FIELDS = ("voltage_v", "current_a", "remaining_capacity_ah", "nominal_capacity_ah")
 _LIVE_FIELDS = ("soc_percent", "voltage_v", "current_a", "remaining_capacity_ah")
 _REQUIRED_FIELDS = (*_LIVE_FIELDS, "nominal_capacity_ah")
+
+
 def _integer(value, low, high):
     if isinstance(value, Integral) and not isinstance(value, bool) and low <= value <= high:
         return int(value)
     return None
 
 
-def _finite(value, limit=None):
-    if not isinstance(value, Real) or isinstance(value, bool):
-        return None
-    try:
-        number = float(value)
-    except OverflowError:
-        return None
-    if not isfinite(number) or (limit is not None and abs(number) > limit):
-        return None
-    return number
-
-
 def _array(value):
-    # ROS uses array.array for float32[] and an array of bytes for char[32].
+    # ROS exposes sequence<BatteryInfo> as a list-like sequence.
     if isinstance(value, (str, dict)):
         return None
     try:
         return list(value)
     except TypeError:
         return None
-
-
-def _serial_number(octets):
-    if octets is None or len(octets) != 32:
-        return None
-    # Some ROS char bindings expose one-byte objects instead of integers.
-    codes = [item[0] if isinstance(item, bytes) and len(item) == 1 else item for item in octets]
-    if any(_integer(code, 0, 255) is None for code in codes):
-        return None
-    text = bytes(codes).split(b"\0", 1)[0]
-    if text and all(32 <= code <= 126 for code in text):
-        return text.decode("ascii").strip() or None
-    return None
 
 
 def _decode_slot(index, value):
@@ -110,7 +78,6 @@ def _summary(slots):
         "soc_difference_percent_points": abs(soc[0] - soc[1]) if len(soc) == 2 else None,
         "voltage_difference_v": round(abs(voltages[0] - voltages[1]), 2) if len(voltages) == 2 else None,
         "min_soc_percent": min(soc, default=None),
-        "aggregate_soc_percent": None,
     }
 
 
@@ -119,7 +86,9 @@ class BatteryMonitor:
 
     def __init__(self, settings, topic):
         self.topic = topic
-        self.stale_after_s = self._seconds(settings, "stale_after_s", 3.0)
+        self.stale_after_s = float(settings.get("stale_after_s", 3.0))
+        if not self.stale_after_s > 0:
+            raise ValueError("battery.stale_after_s must be positive")
         self.sample_count = 0
         self.slots = [_decode_slot(index, None) for index in range(2)]
         self.data_quality = None
@@ -128,13 +97,6 @@ class BatteryMonitor:
         self.received_at_unix_s = None
         self.received_at_monotonic = None
         self.source_stamp = None
-
-    @staticmethod
-    def _seconds(settings, name, default):
-        seconds = _finite(settings.get(name, default))
-        if seconds is None or seconds <= 0:
-            raise ValueError(f"battery.{name} must be a positive finite number")
-        return seconds
 
     def observe(self, msg, now, wall_time):
         reported = _array(getattr(msg, "data", None))
@@ -182,12 +144,9 @@ class BatteryMonitor:
         ]
         return {
             **status,
-            "source": {"kind": "dds", "topic": self.topic, "type": "drdds/msg/BatteryData"},
+            "topic": self.topic,
             "received_at_unix_s": self.received_at_unix_s,
-            "received_time_source": "local_wall_clock" if self.received_at_unix_s is not None else None,
             "source_stamp": self.source_stamp.copy() if self.source_stamp is not None else None,
-            "temperature_unit": None,
-            "temperature_unit_verified": False,
             "slots": slots,
             "summary": _summary(slots),
         }

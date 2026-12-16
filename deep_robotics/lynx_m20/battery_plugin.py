@@ -10,6 +10,7 @@ from deep_robotics.lynx_m20.battery import BatteryMonitor
 _TOPIC_SLOT_FIELDS = (
     "state", "soc_percent", "voltage_v", "current_a",
     "remaining_capacity_ah", "nominal_capacity_ah",
+    "cycles",
 )
 
 
@@ -17,14 +18,12 @@ class M20BatteryPlugin:
     def __init__(self, nodes, config, namespace, *, monotonic=time.monotonic, wall_time=time.time):
         self._robot = nodes.robot
         self._core = nodes.core
-        self._bridged = nodes.core_bridge is not None
         self._input_topic = config.get("topics", {}).get("battery", "/BATTERY_DATA")
         self._output_topic = f"/{namespace}/state/battery"
         self._monitor = BatteryMonitor(config.get("battery", {}), self._input_topic)
         self._monotonic = monotonic
         self._wall_time = wall_time
         self._lock = threading.Lock()
-        self._lifecycle_lock = threading.Lock()
         self._subscription = self._timer = self._publisher = None
         self._state = "idle"
         self._last_published = None
@@ -46,8 +45,7 @@ class M20BatteryPlugin:
     def prepare_publisher(self):
         from std_msgs.msg import String
 
-        options = {"drainable": True} if self._bridged else {}
-        self._publisher = self._core.create_publisher(String, self._output_topic, 10, **options)
+        self._publisher = self._core.create_publisher(String, self._output_topic, 10)
 
     def start(self):
         """Keep source reception available for queries even while the stream is idle."""
@@ -55,7 +53,7 @@ class M20BatteryPlugin:
         from rclpy.clock import Clock, ClockType
         from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 
-        with self._lifecycle_lock, self._lock:
+        with self._lock:
             if self._subscription is not None or self._state == "closed":
                 return
             input_qos = QoSProfile(depth=10, reliability=ReliabilityPolicy.BEST_EFFORT,
@@ -72,7 +70,7 @@ class M20BatteryPlugin:
 
     def stop(self):
         """During bundle shutdown, release endpoints owned by Battery."""
-        with self._lifecycle_lock, self._lock:
+        with self._lock:
             self._state = "closed"
             if self._timer is not None:
                 self._robot.destroy_timer(self._timer)
@@ -80,9 +78,7 @@ class M20BatteryPlugin:
             if self._subscription is not None:
                 self._robot.destroy_subscription(self._subscription)
                 self._subscription = None
-            if self._publisher is not None and not self._bridged:
-                self._core.destroy_publisher(self._publisher)
-            self._publisher = None
+            # The publisher is a bridge lane, released with the bridge.
 
     def _receive(self, msg):
         with self._lock:
@@ -100,11 +96,19 @@ class M20BatteryPlugin:
             if key == self._last_published:
                 return
             snapshot = self._monitor.snapshot(now)
+            # Canvas renders every key. Keep its stream flat and focused on
+            # battery readings; query/info retain the diagnostic details.
+            telemetry = {field: snapshot[field] for field in
+                         ("state", "fresh", "age_s", "data_quality")}
             for slot in snapshot["slots"]:
-                prefix = f"battery_{slot['slot']}_"
-                snapshot.update({prefix + field: slot[field] for field in _TOPIC_SLOT_FIELDS})
+                prefix = f"bat{slot['slot'] + 1}_"
+                telemetry.update({prefix + field: slot[field] for field in _TOPIC_SLOT_FIELDS})
+                if slot["field_issues"]:
+                    telemetry[prefix + "field_issues"] = slot["field_issues"]
+            telemetry.update({field: snapshot["summary"][field] for field in
+                              ("soc_difference_percent_points", "voltage_difference_v", "min_soc_percent")})
             output = String()
-            output.data = json.dumps(snapshot, ensure_ascii=False, allow_nan=False)
+            output.data = json.dumps(telemetry, ensure_ascii=False, allow_nan=False)
             try:
                 self._publisher.publish(output)
             except Exception as exc:
@@ -115,7 +119,7 @@ class M20BatteryPlugin:
             self._last_publish_error = None
 
     def dispatch(self, action, args):
-        if action in ("battery", "query"):
+        if action == "query":
             with self._lock:
                 return self._monitor.snapshot(self._monotonic())
         if action == "info":
@@ -128,31 +132,15 @@ class M20BatteryPlugin:
                         "published_messages": self._published_count,
                         "last_publish_error": self._last_publish_error}
         if action == "start":
-            with self._lifecycle_lock, self._lock:
+            with self._lock:
                 if self._state == "idle":
                     self._state = "running"
                     self._last_published = (self._monitor.sample_count,
                                             self._monitor.status(self._monotonic())["state"])
                 return {"state": self._state, "topic_out": self._topic_out()}
         if action == "stop":
-            with self._lifecycle_lock:
-                return self._stop_publishing()
-        return None
-
-    def _stop_publishing(self):
-        with self._lock:
-            if self._state not in ("running", "stop_unconfirmed"):
-                return {"state": self._state}
-            self._state = "stopping"
-        # The timer already stopped producing. The worker confirms that any
-        # accepted samples on this lane have passed the Core DDS publisher.
-        try:
-            if self._bridged:
-                self._publisher.fence()
-        except (RuntimeError, TimeoutError) as exc:
             with self._lock:
-                self._state = "stop_unconfirmed"
-            return {"state": "stop_unconfirmed", "error": str(exc)}
-        with self._lock:
-            self._state = "idle"
-        return {"state": "idle"}
+                if self._state == "running":
+                    self._state = "idle"
+                return {"state": self._state}
+        return None

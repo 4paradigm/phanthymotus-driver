@@ -68,7 +68,9 @@ class MatrixTests(unittest.TestCase):
         with patch.dict(sys.modules,{"std_msgs":std,"std_msgs.msg":msg}):
             card.prepare_core()
             card.prepare_core()
-        nodes.core.create_publisher.assert_called_once_with(msg.String,"/test/lynx_m20/thermometry/matrix",1)
+        self.assertEqual(2,nodes.core.create_publisher.call_count)
+        nodes.core.create_publisher.assert_any_call(msg.String,"/test/lynx_m20/thermometry/matrix",1)
+        nodes.core.create_publisher.assert_any_call(msg.String,"/test/lynx_m20/thermometry",1)
     def test_real_device_descriptor_and_jpeg_media_type(self):
         raw=fixture(channelID=2,channel=None,visiblePicLen=0)
         raw=raw.replace(b'"channel": null, ',b'').replace(b'image/jpeg',b'image/pjpeg')

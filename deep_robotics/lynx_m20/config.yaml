@@ -5,7 +5,9 @@ model_variant: "standard"
 velocity_command_timeout: 0.5
 ros:
   robot_domain_id: 0
-  core_domain_id: 42
+  # null: the parent process opens no Core participant; domain_bridge.py
+  # publishes domain 42 from a spawned, loopback-profiled process.
+  core_domain_id: null
   robot_interface: "eth0"
 basic_server:
   enabled: true
@@ -36,23 +38,6 @@ host_health:
   enabled: true
   frequency_hz: 1
 
-inspection_camera:
-  enabled: false
-  host: 10.21.31.64
-  http_port: 80
-  https_port: 443
-  scheme: https
-  tls_server_name: f74c63dd8978f53f1d0e7766cc6c7a5d
-  tls_ca_file: /run/secrets/m20_hikvision_device_cert.pem
-  allow_plain_http: false
-  credential_file: /run/secrets/m20_hikvision.json
-  snapshot_channel_id: 101
-  rtsp_channel_id: 102
-  rtsp_port: 554
-  target_fps: 25
-  preview_width: 704
-  preview_height: 576
-  jpeg_fallback: false
 
 thermometry:
   enabled: false

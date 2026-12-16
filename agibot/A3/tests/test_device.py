@@ -250,7 +250,6 @@ FULL_PLUGINS = {
     "audio": {"enabled": True, "max_volume": 70},
     "mic": {"enabled": True}, "ext_mic": {"enabled": True},
     "speaker": {"enabled": True},
-    "interaction": {"enabled": True},
     "resources": {"enabled": True}, "face_play": {"enabled": True},
     "controlled_spatial": {"enabled": True}, "spatial_map": {"enabled": True},
     "auto_charging": {"enabled": True},
@@ -536,7 +535,7 @@ class ToolInventoryTests(unittest.TestCase):
         by_name = {d["name"]: d["type"] for d in tool_definitions(plugins)}
         expected_actuators = {
             "mc_mode", "loco", "arm_control", "hand_control", "head_control",
-            "waist_control", "motion_play", "tts", "audio", "interaction",
+            "waist_control", "motion_play", "tts", "audio",
             "face_play", "controlled_spatial", "spatial_map", "auto_charging",
             "vision_capture",
         }
@@ -656,12 +655,13 @@ class ToolInventoryTests(unittest.TestCase):
         before the recording tap stamps it, so the mic gets its own serial group."""
         config = json.loads(json.dumps(BASE_CONFIG))
         config["plugins"] = FULL_PLUGINS
-        plugins, _ = build_bundle_plugins(config)
+        audio_msgs = types.SimpleNamespace(AudioCapture=FakeMsg, AudioPlayback=FakeMsg,
+                                          AudioChunk=FakeMsg)
+        with patch.dict(sys.modules, {"audio_msgs.msg": audio_msgs}):
+            plugins, _ = build_bundle_plugins(config)
         nodes = next(iter(plugins.values())).nodes
         node = nodes.media_robot or nodes.robot
         group = node.callback_groups.get("/audiohal/audio/capture")
-        if not nodes.audio_topics:
-            self.skipTest("audio_msgs not importable in this environment")
         self.assertIsNotNone(group)
         self.assertIs(group, nodes._audio_callback_group)
         self.assertIsNot(group, nodes._media_callback_group)
@@ -888,14 +888,15 @@ class StartStopLifecycleTests(unittest.TestCase):
                 f"{tool_name}'s start/stop must not publish to {topic}",
             )
 
-    def test_every_tool_handles_start_stop_without_side_effects(self):
+    def test_non_mic_tools_handle_start_stop_without_side_effects(self):
         config = json.loads(json.dumps(BASE_CONFIG))
         config["plugins"] = FULL_PLUGINS
         # fresh transport per run so nothing was recorded outside the lifecycle calls
         plugins, transport = build_bundle_plugins(config)
         nodes = next(iter(plugins.values())).nodes
         for name, plugin in plugins.items():
-            self._assert_inert(plugin, name, nodes)
+            if name not in ("mic", "ext_mic"):  # MicLifecycleTests covers source switching.
+                self._assert_inert(plugin, name, nodes)
         self.assertEqual(transport.calls, [], "start/stop must not issue any RPC")
 
         spatial_map = find_plugin(plugins, "spatial_map")
@@ -1181,6 +1182,176 @@ class VisionCaptureTests(unittest.TestCase):
         # Streams nobody registered are not copied into the cache.
         nodes.latest_frames.put("camera_head_left_fisheye", JPEG)
         self.assertIsNone(nodes.latest_frames.age("camera_head_left_fisheye"))
+
+
+class MicLifecycleTests(unittest.TestCase):
+    def setUp(self):
+        config = json.loads(json.dumps(BASE_CONFIG))
+        config["plugins"] = {key: {"enabled": True} for key in ("mic", "ext_mic", "interaction")}
+        audio = types.SimpleNamespace(AudioCapture=FakeMsg, AudioPlayback=FakeMsg, AudioChunk=FakeMsg)
+        with patch.dict(sys.modules, {"audio_msgs.msg": audio}):
+            self.plugins, self.transport = build_bundle_plugins(config)
+        self.mic = self.plugins["mic"]
+        self.ext = self.plugins["ext_mic"]
+        self.nodes = self.mic.nodes
+        self.source = 0
+
+        def hal(url, service):
+            if service.endswith("/SetMicSourceRequest"):
+                self.source = self.transport.calls[-1][1]["mic_source"]
+            self.hal_frame()
+            return {"header": {"code": "0"}, "mic_source": self.source}
+
+        self.transport.handler = hal
+
+    def hal_frame(self, source=None):
+        # The live HDU keeps streaming the selected input; stand in for one frame.
+        source = self.source if source is None else source
+        self.nodes._note_source_frame(("mic", "ext_mic")[int(source)])
+
+    def test_boot_and_discovery_do_not_select_a_source(self):
+        self.assertNotIn("interaction", {d["name"] for d in tool_definitions(self.plugins)})
+        self.assertNotIn("interaction", load_driver_yaml_cards())
+        for card in (self.mic, self.ext):
+            card.start()
+            self.assertEqual(card.dispatch("info", {})["state"], "idle")
+        self.assertEqual(len(self.transport.calls), 1)
+        self.assertEqual(self.transport.calls[0][1], {"enable_voice": False})
+
+    def test_disabled_takeover_has_no_boot_rpc(self):
+        self.nodes.config["disable_builtin_voice"] = False
+        self.ext.start()
+        self.mic.start()
+        self.assertEqual(self.transport.calls, [])
+
+    def test_switch_release_retry_and_duplicate_start(self):
+        arg = {"instance_id": "a"}
+        self.assertEqual(self.ext.dispatch("start", arg)["state"], "running")
+        self.assertEqual(self.source, 1)
+        (url, body), = self.transport.calls_to("HalAudioService", "SetMicSourceRequest")
+        self.assertIn("10.42.10.10:56666", url)
+        self.assertEqual(body["mic_source"], 1)
+        count = len(self.transport.calls)
+        self.ext.dispatch("start", arg)
+        self.ext.dispatch("stop", {"instance_id": "stale"})
+        self.mic.dispatch("stop", {})
+        self.assertEqual(self.mic.dispatch("start", {}),
+                         {"state": "error", "message": "不能同时启用内外置麦"})
+        self.assertEqual(len(self.transport.calls), count)
+        self.ext.dispatch("stop", arg)
+        self.assertEqual(self.mic.dispatch("start", {})["state"], "running")
+        self.assertEqual(self.source, 0)
+        self.mic.stop()
+        self.assertEqual(self.ext.dispatch("start", {})["state"], "running")
+
+    def test_already_selected_and_multiple_instances(self):
+        for name in ("a", "b"):
+            self.assertEqual(self.mic.dispatch("start", {"instance_id": name})["state"], "running")
+        self.assertFalse(self.transport.calls_to("HalAudioService", "SetMicSourceRequest"))
+        self.mic.dispatch("stop", {"instance_id": "a"})
+        self.assertEqual(self.mic.dispatch("info", {"instance_id": "a"})["state"], "idle")
+        self.assertEqual(self.mic.dispatch("info", {"instance_id": "b"})["state"], "running")
+        self.assertEqual(self.ext.dispatch("start", {})["state"], "error")
+        self.mic.dispatch("stop", {"instance_id": "b"})
+        self.assertEqual(self.ext.dispatch("start", {})["state"], "running")
+
+    def test_wrapped_source_and_missing_source(self):
+        self.transport.handler = lambda *_: (self.hal_frame(1), {"data": {"mic_source": "1"}})[1]
+        self.assertEqual(self.ext.dispatch("start", {})["state"], "running")
+        self.ext.dispatch("stop", {})
+        self.transport.handler = lambda *_: {"header": {"code": "0"}}
+        self.assertEqual(self.ext.dispatch("start", {})["state"], "error")
+
+    def test_ext_mic_without_usb_receiver_fails_and_restores_source(self):
+        # The HDU reads back mic_source=1 with no receiver attached, but the
+        # stream keeps the array layout. ext_mic must not claim to run then.
+        self.nodes._source_detect_s = 0.05
+        self.hal_frame = lambda source=None: self.nodes._note_source_frame("mic")
+        result = self.ext.dispatch("start", {"instance_id": "a"})
+        self.assertEqual(result["state"], "error")
+        self.assertIn("未检测到外置麦克风", result["message"])
+        self.assertFalse(result["detected"])
+        sets = [body["mic_source"] for _, body in
+                self.transport.calls_to("HalAudioService", "SetMicSourceRequest")]
+        self.assertEqual(sets, [1, 0])  # switched, then put back for whoever had it
+        self.assertEqual(self.source, 0)
+        self.assertEqual(self.ext.dispatch("info", {})["state"], "idle")
+        self.assertIsNone(self.nodes._mic_key)
+        self.assertEqual(self.mic.dispatch("start", {})["state"], "running")
+
+    def test_info_reports_whether_the_microphone_is_streaming(self):
+        self.assertFalse(self.ext.dispatch("info", {})["detected"])
+        self.assertEqual(self.ext.dispatch("start", {})["state"], "running")
+        self.assertTrue(self.ext.dispatch("info", {})["detected"])
+
+    def test_capture_frames_mark_their_layout_as_detected(self):
+        n = self.nodes
+        info = types.SimpleNamespace(channels=2, sample_rate=16000, sample_format="S16LE", coding_format="PCM")
+        msg = types.SimpleNamespace(mic_channels=1, ref_channels=1, info=info, data=bytes(64))
+        with patch.object(n, "_queue_audio_payload"):
+            n._publish_audio(msg)
+        self.assertTrue(n.source_detected("ext_mic"))
+        self.assertFalse(n.source_detected("mic"))
+
+    def test_concurrent_starts_have_one_owner(self):
+        barrier = threading.Barrier(2)
+        results = {}
+
+        def attempt(card):
+            barrier.wait(timeout=2)
+            results[card.key] = card.dispatch("start", {})
+
+        threads = [threading.Thread(target=attempt, args=(c,)) for c in (self.mic, self.ext)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(3)
+        self.assertCountEqual([r["state"] for r in results.values()], ["running", "error"])
+        self.assertEqual(results[("mic", "ext_mic")[self.source]]["state"], "running")
+        self.assertIn({"state": "error", "message": "不能同时启用内外置麦"}, results.values())
+
+    def test_rejection_or_failed_readback_never_claims_mic(self):
+        with patch.object(self.nodes.rpc, "set_mic_source", side_effect=RuntimeError("offline")):
+            self.assertIn("offline", self.ext.dispatch("start", {})["message"])
+        with patch.object(self.nodes.rpc, "set_mic_source", return_value={}):
+            self.assertEqual(self.ext.dispatch("start", {})["state"], "error")
+        self.assertEqual(self.mic.dispatch("start", {})["state"], "running")
+
+    def test_only_live_session_publishes_and_info_matches_card(self):
+        n = self.nodes
+        n._audio_threads.update(mic=object(), ext_mic=object())
+        pub = n._audio_publishers["ext_mic"]
+        for value in (1, 2):
+            self.ext.dispatch("start", {})
+            info = self.ext.dispatch("info", {})
+            self.assertEqual(info["topic_out"], self.ext.get_tool()["topic_out"])
+            n._queue_audio_payload(pub, "ext_mic", bytes([value]) * 1024)
+            n._queue_audio_payload(n._audio_publishers["mic"], "mic", bytes(1024))
+            if value == 1:
+                self.ext.dispatch("stop", {})
+        self.assertTrue(n._audio_queues["mic"].empty())
+        q = n._audio_queues["ext_mic"]
+        with patch.object(q, "get", side_effect=[q.get_nowait(), q.get_nowait()]):
+            with self.assertRaises(StopIteration):
+                n._audio_pump("ext_mic")
+        (output,) = pub.published
+        self.assertEqual(bytes(output.data), bytes([2]) * 1024)
+
+    def test_stop_drops_partial_frames_and_preserves_recording(self):
+        n = self.nodes
+        tap = n.register_audio_tap()
+        n._audio_threads.update(mic=object(), ext_mic=object())
+        for stamp, card in enumerate((self.mic, self.ext, self.mic), 1):
+            frame = bytes([stamp]) * 256
+            card.dispatch("start", {})
+            n._queue_audio_payload(object(), card.key, frame, stamp)
+            self.assertEqual(tap.get_nowait(), (stamp, frame))
+            self.assertEqual(n._audio_buffers[card.key], frame)
+            card.dispatch("stop", {})
+            n._queue_audio_payload(object(), card.key, frame, stamp)
+            self.assertEqual(tap.get_nowait(), (stamp, frame))
+            self.assertFalse(n._audio_buffers[card.key])
+        n.unregister_audio_tap(tap)
 
 
 class AudioTapTests(unittest.TestCase):
@@ -2469,7 +2640,7 @@ class RpcDispatchTests(unittest.TestCase):
         self.assertEqual(msg.position, [0] * 6)
 
     # -- HDU RPCs: tts (absorbs media_play) / audio (absorbs audio_play+volume) /
-    #    interaction (absorbs mic_source) / resources --
+    #    microphone selection / resources --
 
     def test_tts_speak_posts_to_hdu_59301(self):
         tts = find_plugin(self.plugins, "tts")
@@ -2871,20 +3042,6 @@ class RpcDispatchTests(unittest.TestCase):
         self.assertEqual(body["audio_volume"], 70)
         self.assertEqual(body["type"], "SPEAKER_BUILT_IN")
 
-    def test_interaction_mic_external(self):
-        interaction = find_plugin(self.plugins, "interaction")
-        interaction.dispatch("mic_external", {})
-        (url, body), = self.transport.calls_to("HalAudioService", "SetMicSourceRequest")
-        # :59301 returned 404 with an empty body; the service lives on :56666.
-        self.assertIn("10.42.10.10:56666", url)
-        self.assertEqual(body["mic_source"], 1)
-
-    def test_interaction_mode_set(self):
-        interaction = find_plugin(self.plugins, "interaction")
-        interaction.dispatch("mode_only_voice", {})
-        (url, body), = self.transport.calls_to("AgentControlService", "SetAgentPropertiesRequest")
-        self.assertEqual(body["contents"]["properties"]["2"], "only_voice")
-
     def test_resource_list_actions_per_play_card(self):
         # resource_list card dissolved: each play card exposes its own GetResourceList
         # query as a `list` action (ResourceService @ HDU :51049).
@@ -3038,7 +3195,6 @@ class RpcDispatchTests(unittest.TestCase):
             "motion_play": ["base", "arm_l", "arm_r", "hand_l", "hand_r", "waist", "head"],
             "tts": "mouth",
             "audio": "mouth",
-            "interaction": "mouth",
             "face_play": "head",
             "controlled_spatial": "base",
             "auto_charging": "base",
@@ -4689,7 +4845,7 @@ class MirrorStreamTests(unittest.TestCase):
             create_subscription=lambda t, topic, cb, depth: subscribed.setdefault("cb", cb))
         nodes.speaker_start("/perception/tts")
         pcm = struct.pack("<3h", 1, -2, 3)
-        subscribed["cb"](types.SimpleNamespace(data=list(pcm),
+        subscribed["cb"](types.SimpleNamespace(data=list(pcm), format="audio/pcm-16k",
                                                header=types.SimpleNamespace(stamp="t0")))
         out = published[0]
         self.assertEqual(bytes(out.data.data), pcm)
@@ -4728,6 +4884,29 @@ class MirrorStreamTests(unittest.TestCase):
                 self.assertEqual(result["state"], "unavailable",
                                  f"{name}.{action} must be explicit in degraded mode")
                 self.assertIn("a3_aimdk", result["reason"])
+
+    def test_hal_mic_switch_routes_each_frame_once_without_reference_audio(self):
+        audio_msgs = types.SimpleNamespace(AudioCapture=FakeMsg, AudioPlayback=FakeMsg,
+                                          AudioChunk=FakeMsg)
+        with patch.dict(sys.modules, {"audio_msgs.msg": audio_msgs}):
+            plugins, _ = build_bundle_plugins(self.config)
+        nodes = find_plugin(plugins, "mic").nodes
+        subscriptions = (nodes.media_robot or nodes.robot).subscriptions
+        capture, = [cb for topic, cb in subscriptions if topic == "/audiohal/audio/capture"]
+        self.assertNotIn("/agent/audio/data/external", dict(subscriptions))
+        with patch.object(nodes, "_queue_audio_payload") as enqueue:
+            for key, channels, refs in (("mic", 8, 2), ("ext_mic", 1, 1), ("ext_mic", 0, 1), ("mic", 8, 2)):
+                samples = [700] * (channels or 1) + [-32000] * refs
+                payload = struct.pack(f"<{len(samples)}h", *samples) * 128
+                msg = types.SimpleNamespace(
+                    mic_channels=channels, ref_channels=refs,
+                    info=types.SimpleNamespace(channels=len(samples), sample_rate=16000),
+                    data=types.SimpleNamespace(data=payload))
+                capture(msg)
+                self.assertEqual(nodes._audio_publishers[key].topic_name, f"/test_ns/{key}/audio")
+                enqueue.assert_called_once_with(nodes._audio_publishers[key], key,
+                                                struct.pack("<h", 700) * 128, None)
+                enqueue.reset_mock()
 
     def test_mic_cards_remain_visible_without_audio_msgs(self):
         config = json.loads(json.dumps(BASE_CONFIG))
@@ -5915,6 +6094,206 @@ class RelayDepthContractTests(unittest.TestCase):
         payload = np.frombuffer(zlib.decompress(bytes(out.data)), dtype=np.uint16)
         self.assertEqual(payload.size, 640 * 480)
         self.assertLess(int(payload.max()), width * height)
+
+
+
+class SpeakerRegressionTests(unittest.TestCase):
+    def setUp(self):
+        class AudioData:
+            def __init__(self):
+                self.data = b""
+
+        class AudioPlayback:
+            def __init__(self):
+                self.data = AudioData()
+                self.info = types.SimpleNamespace()
+                self.stamps = None
+
+            def __setattr__(self, name, value):
+                if name == "data" and not isinstance(value, AudioData):
+                    raise TypeError("data must be an AudioData message")
+                object.__setattr__(self, name, value)
+
+        self.nodes = object.__new__(device.A3Nodes)
+        self.nodes._AudioChunk = FakeMsg
+        self.nodes._AudioPlayback = AudioPlayback
+        self.nodes.robot = FakeNode("robot")
+        self.nodes.core = FakeNode("core")
+        self.destroyed = []
+        destroy = self.nodes.core.destroy_subscription
+
+        def destroy_subscription(subscription):
+            self.destroyed.append(subscription)
+            return destroy(subscription)
+
+        self.nodes.core.destroy_subscription = destroy_subscription
+        self.plugin = device.SpeakerPlugin(self.nodes)
+
+    def send(self, data=(1, 0), fmt="audio/pcm-16k"):
+        self.nodes.core.subscriptions[-1][1](types.SimpleNamespace(
+            data=data, format=fmt, header=types.SimpleNamespace(stamp=123)))
+
+    def test_pcm_conversion_uses_nested_audio_data(self):
+        self.plugin.dispatch("start", {"input_topic": "/tts/audio"})
+        for payload in (bytes([1, 0]), [255, 127], array.array("B", [0, 128])):
+            self.send(payload)
+        messages = self.nodes.speaker_pub.published
+        self.assertEqual([bytes(msg.data.data) for msg in messages],
+                         [bytes([1, 0]), bytes([255, 127]), bytes([0, 128])])
+        self.assertEqual(vars(messages[0].info), dict(channels=1, sample_rate=16000,
+                         sample_format="S16LE", coding_format="pcm"))
+        self.assertEqual(messages[0].stamps, 123)
+        self.assertEqual(self.nodes.speaker_pub.topic, "/audiohal/audio/playback")
+        self.assertEqual(self.nodes.core.subscriptions[-1][0], "/tts/audio")
+
+    def test_invalid_format_log_is_bounded_and_escaped(self):
+        self.plugin.dispatch("start", {"input_topic": "/tts/audio"})
+        with patch("builtins.print") as log:
+            self.send(fmt="bad\n\x1b" + "x" * 10000)
+        line = log.call_args.args[0]
+        self.assertIn(r"bad\n\x1b", line)
+        self.assertLessEqual(len(line.split("unsupported audio format ")[1]), 200)
+        self.assertFalse(self.nodes.speaker_pub.published)
+
+    def test_invalid_chunks_allow_subsequent_valid_audio(self):
+        self.plugin.dispatch("start", {"input_topic": "/tts/audio"})
+        self.send(fmt="audio/mp3")
+        self.send([0])
+        self.send([])
+        self.send([256, 0])
+        self.assertEqual(self.nodes.speaker_pub.published, [])
+        self.send()
+        self.assertEqual(len(self.nodes.speaker_pub.published), 1)
+
+    def test_stop_and_restart_state(self):
+        self.assertEqual(self.plugin.dispatch("start", {})["state"], "ready")
+        for action in ("stop", "interrupt"):
+            self.plugin.dispatch("start", {"input_topic": "/tts/audio"})
+            subscription = self.nodes.speaker_subscription
+            self.plugin.dispatch(action, {})
+            self.assertIn(subscription, self.destroyed)
+            self.assertIsNone(self.nodes.speaker_subscription)
+            self.assertEqual(self.plugin.dispatch("info", {}), {"state": "idle", "topic": ""})
+        self.plugin.dispatch("start", {"input_topic": "/tts/audio"})
+        self.plugin.dispatch("start", {})
+        self.assertEqual(self.plugin.dispatch("info", {})["state"], "running")
+        self.plugin.stop()
+        self.assertEqual(self.plugin.dispatch("info", {})["state"], "idle")
+
+    def test_concurrent_starts_keep_topic_and_subscription_consistent(self):
+        first_entered = threading.Event()
+        release_first = threading.Event()
+        second_attempted = threading.Event()
+        second_entered = threading.Event()
+        errors = []
+        lock = threading.RLock()
+
+        class ObservedLock:
+            def __enter__(self):
+                if threading.current_thread().name == "speaker-second":
+                    second_attempted.set()
+                lock.acquire()
+
+            def __exit__(self, *args):
+                lock.release()
+
+        self.plugin._lock = ObservedLock()
+        original_start = self.nodes.speaker_start
+
+        def blocked_start(topic):
+            original_start(topic)
+            if topic == "/first/audio":
+                first_entered.set()
+                if not release_first.wait(5):
+                    raise TimeoutError("first start was not released")
+            else:
+                second_entered.set()
+
+        self.nodes.speaker_start = blocked_start
+
+        def start(topic):
+            try:
+                self.plugin.dispatch("start", {"input_topic": topic})
+            except Exception as exc:
+                errors.append(exc)
+
+        first = threading.Thread(target=start, args=("/first/audio",), daemon=True)
+        second = threading.Thread(target=start, args=("/second/audio",),
+                                  name="speaker-second", daemon=True)
+        first.start()
+        try:
+            self.assertTrue(first_entered.wait(5))
+            second.start()
+            self.assertTrue(second_attempted.wait(5))
+            self.assertFalse(second_entered.is_set())
+        finally:
+            release_first.set()
+            first.join(5)
+            if second.ident is not None:
+                second.join(5)
+        self.assertFalse(first.is_alive())
+        self.assertFalse(second.is_alive())
+        self.assertEqual(errors, [])
+        self.assertEqual(self.plugin.dispatch("info", {}),
+                         {"state": "running", "topic": "/second/audio"})
+        self.assertEqual([topic for topic, _ in self.nodes.core.subscriptions],
+                         ["/second/audio"])
+        self.plugin.dispatch("play", {})
+        self.assertEqual([topic for topic, _ in self.nodes.core.subscriptions],
+                         ["/second/audio"])
+        self.send()
+        self.assertEqual(len(self.nodes.speaker_pub.published), 1)
+
+    def test_speaker_requests_best_effort_audio(self):
+        create_subscription = self.nodes.core.create_subscription
+        with patch.object(self.nodes.core, "create_subscription", wraps=create_subscription) as create:
+            self.plugin.dispatch("start", {"input_topic": "/perception/tts/audio"})
+        qos = create.call_args.args[3]
+        self.assertEqual(qos.reliability, FakeQoSReliabilityPolicy.BEST_EFFORT)
+        self.assertEqual(qos.depth, 5)
+
+    def test_bridge_preserves_audio_qos_and_integer_defaults(self):
+        import domain_bridge
+        import rclpy
+        from unittest.mock import MagicMock
+
+        policies = types.SimpleNamespace(BEST_EFFORT="BEST_EFFORT", RELIABLE="RELIABLE")
+
+        class AudioChunk:
+            pass
+
+        for msg_type, requested, expected in (
+            (AudioChunk, FakeQoSProfile(5, policies.BEST_EFFORT), policies.BEST_EFFORT),
+            (AudioChunk, 5, policies.BEST_EFFORT),
+            (type("String", (), {}), 5, policies.RELIABLE),
+        ):
+            with self.subTest(expected=expected):
+                context = MagicMock()
+                domain_bridge._BridgeSubscription(
+                    context, "/unused", 42, "/audio", msg_type, lambda msg: None, requested)
+                args = context.Process.call_args.kwargs["args"]
+                self.assertEqual(args[-1], 5)
+                node = MagicMock()
+                serialization = types.SimpleNamespace(serialize_message=bytes)
+                with (patch.object(rclpy.qos, "ReliabilityPolicy", policies, create=True),
+                      patch.object(sys.modules["rclpy.node"], "Node", return_value=node),
+                      patch.object(rclpy, "init", create=True),
+                      patch.object(rclpy, "ok", return_value=False, create=True),
+                      patch.dict(sys.modules, {"rclpy.serialization": serialization,
+                                               "audio_msgs.msg": types.SimpleNamespace(AudioChunk=AudioChunk)}),
+                      patch.object(os.path, "isfile", return_value=False),
+                      patch.dict(os.environ)):
+                    domain_bridge._run_subscription(*args)
+                qos = node.create_subscription.call_args.args[3]
+                self.assertEqual(qos.depth, 5)
+                self.assertEqual(qos.reliability, expected)
+
+    def test_failed_start_reports_idle(self):
+        self.plugin.dispatch("start", {"input_topic": "/tts/audio"})
+        self.nodes._AudioPlayback = None
+        with self.assertRaises(RuntimeError):
+            self.plugin.dispatch("start", {"input_topic": "/other/audio"})
+        self.assertEqual(self.plugin.dispatch("info", {})["state"], "idle")
 
 
 if __name__ == "__main__":
