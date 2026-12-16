@@ -17,7 +17,7 @@ elite-robots-armcafe:
     - RCUTILS_COLORIZED_OUTPUT=0
     - AGENT_CORE_URL=${ELITE_AGENT_CORE_URL:-https://phanthy-motus:15678}
     - AGENT_CORE_CA_CERT=${ELITE_AGENT_CORE_CA_CERT:-/opt/phanthy-motus/data/certs/cert.pem}
-    - ARMCAFE_API_BASE_URL=${ARMCAFE_API_BASE_URL:-https://coffee.armaster.cn/api}
+    - ARMCAFE_API_BASE_URL=${ARMCAFE_API_BASE_URL:-https://coffee.qarmbot.cn/api}
     - ARMCAFE_ACCOUNT=${ARMCAFE_ACCOUNT:-}
     - ARMCAFE_PASSWORD=${ARMCAFE_PASSWORD:-}
     - ARMCAFE_CORP_UUID=${ARMCAFE_CORP_UUID:-}

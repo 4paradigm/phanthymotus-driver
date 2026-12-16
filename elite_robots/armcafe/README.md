@@ -4,7 +4,7 @@
 
 ## 架构与解耦
 
-- **咖啡机通道**：通过 HTTPS 访问 `https://coffee.armaster.cn/api`，支持登录缓存 Token、MD5 签名（`/order/place/create` 按文档不带 `sign`）、菜单/设备查询、单杯与多杯合并下单以及异步轮询 `otdUUID` 至 `SUCCESS`。`coffee_state` 与 `coffee_maker` 共享同一套全局 `configSchema`（`account`/`password` 必填），未填写账密时保持 `idle` 不启动轮询，卡片 `start` 时强制校验登录；机械臂 7 张卡不依赖咖啡机鉴权。
+- **咖啡机通道**：通过 HTTPS 访问 `https://coffee.qarmbot.cn/api`，支持登录缓存 Token、MD5 签名（`/order/place/create` 按文档不带 `sign`）、菜单/设备查询、单杯与多杯合并下单以及异步轮询 `otdUUID` 至 `SUCCESS`。`coffee_state` 与 `coffee_maker` 共享同一套全局 `configSchema`（`account`/`password` 必填），未填写账密时保持 `idle` 不启动轮询，卡片 `start` 时强制校验登录；机械臂 7 张卡不依赖咖啡机鉴权。
 - **机械臂通道**：通过 `elite_cs_sdk` 连接 Dashboard（29999）、RTSI（30004）与外部控制脚本；当 `arm.controller_ip` 留空时，咖啡机通道仍可独立正常运行。
 - **共享互斥与安全门禁**：`ArmOwnership` 仲裁 `coffee_maker`、`motor_power`、`arm_control`、`teach`；咖啡机制作中或 `isBusy=423` 时阻断机械臂运动；未上电或未释放抱闸时调用 `arm_control`/`teach` 会直接报错并提示先调用 `motor_power`。
 

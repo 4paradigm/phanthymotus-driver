@@ -3,7 +3,7 @@ name: "Elite Robots ArmCafe 咖啡机与协作臂驱动"
 ros_namespace: elite_armcafe
 
 coffee:
-  base_url: "https://coffee.armaster.cn/api"
+  base_url: "https://coffee.qarmbot.cn/api"
   account: ""
   password: ""
   corp_uuid: ""

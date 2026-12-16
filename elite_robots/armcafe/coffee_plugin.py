@@ -91,9 +91,10 @@ class CoffeePlugin:
 
     @classmethod
     def _unknown_busy_state(cls, exc: Exception) -> dict[str, Any]:
+        status_code = 409 if isinstance(exc, CoffeeApiError) and exc.code == 409 else 500
         return {
-            "status": 500,
-            "status_label": BUSY_STATUS_DESCRIPTIONS.get(500, "error"),
+            "status": status_code,
+            "status_label": BUSY_STATUS_DESCRIPTIONS.get(status_code, "error"),
             "busy": False,
             "idle": False,
             "online": False,
@@ -142,7 +143,7 @@ class CoffeePlugin:
             "properties": {
                 "base_url": {
                     "type": "string",
-                    "default": "https://coffee.armaster.cn/api",
+                    "default": "https://coffee.qarmbot.cn/api",
                     "description": "千臂智能咖啡机云端 API 基地址",
                     "scope": "shared",
                     "x-sensitive": True,
@@ -169,7 +170,7 @@ class CoffeePlugin:
                 "equipment_id": {
                     "type": "integer",
                     "minimum": 1,
-                    "description": "默认目标咖啡机设备 ID（正整数 >= 1）",
+                    "description": "默认目标咖啡机设备 ID（正整数 >= 1；账号仅绑定单台设备时留空可自动发现）",
                     "scope": "shared",
                 },
                 "lang": {
@@ -443,17 +444,39 @@ class CoffeePlugin:
             raise ValueError(f"total cups per order must be within [1, {self._max_cups_per_order}]")
 
         # Fetch menu to resolve missing makeConfigId / mcUUID / price / goodsName.
+        # Live API items use id / nameCn / name, while doc examples use makeConfigId / goodsName.
         menu = self.client.query_menu(corp_uuid=corp_uuid, equipment_id=equipment_id, state=1)
-        by_id = {int(m["makeConfigId"]): m for m in menu if m.get("makeConfigId") is not None}
-        by_uuid = {str(m["mcUUID"]): m for m in menu if m.get("mcUUID")}
-        by_name = {str(m["goodsName"]).strip(): m for m in menu if m.get("goodsName")}
+        by_id: dict[int, dict[str, Any]] = {}
+        by_uuid: dict[str, dict[str, Any]] = {}
+        by_name: dict[str, dict[str, Any]] = {}
+        for m in menu:
+            if not isinstance(m, dict):
+                continue
+            raw_mid = m.get("makeConfigId") if m.get("makeConfigId") is not None else m.get("id")
+            if raw_mid is not None:
+                by_id[int(raw_mid)] = m
+            if m.get("mcUUID"):
+                by_uuid[str(m["mcUUID"])] = m
+            for name_key in ("goodsName", "nameCn", "name"):
+                name_val = m.get(name_key)
+                if name_val:
+                    by_name.setdefault(str(name_val).strip(), m)
 
         resolved: list[dict[str, Any]] = []
         for entry in raw_items:
             cnt = int(entry.get("count", 1) or 1)
-            mid = entry.get("makeConfigId") if entry.get("makeConfigId") is not None else entry.get("make_config_id")
+            mid = entry.get("makeConfigId")
+            if mid is None:
+                mid = entry.get("make_config_id")
+            if mid is None:
+                mid = entry.get("id")
             muuid = entry.get("mcUUID") or entry.get("mc_uuid")
-            gname = entry.get("goodsName") or entry.get("goods_name")
+            gname = (
+                entry.get("goodsName")
+                or entry.get("goods_name")
+                or entry.get("nameCn")
+                or entry.get("name")
+            )
 
             matched = None
             if mid is not None and int(mid) in by_id:
@@ -466,12 +489,22 @@ class CoffeePlugin:
             if matched is None:
                 raise ValueError(f"menu item not found for {entry}")
 
+            matched_id = matched.get("makeConfigId") if matched.get("makeConfigId") is not None else matched.get("id")
+            if matched_id is None:
+                raise ValueError(f"menu item missing makeConfigId/id for {entry}")
+            matched_name = (
+                matched.get("goodsName")
+                or matched.get("nameCn")
+                or matched.get("name")
+                or gname
+                or ""
+            )
             price = float(entry.get("price", matched.get("price", 0.0)))
             resolved.append(
                 {
-                    "makeConfigId": int(matched["makeConfigId"]),
+                    "makeConfigId": int(matched_id),
                     "mcUUID": str(matched.get("mcUUID", "")),
-                    "goodsName": str(matched.get("goodsName", gname or "")),
+                    "goodsName": str(matched_name),
                     "count": cnt,
                     "price": price,
                     "sum": round(price * cnt, 2),

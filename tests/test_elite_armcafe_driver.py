@@ -1695,3 +1695,181 @@ def test_coffee_cards_require_shared_credentials_and_login_to_start():
     finally:
         arm.stop()
         coffee.stop()
+def test_coffee_default_base_url_is_qarmbot(monkeypatch):
+    from elite_robots.armcafe.coffee_client import DEFAULT_BASE_URL
+
+    monkeypatch.delenv("ARMCAFE_API_BASE_URL", raising=False)
+    assert DEFAULT_BASE_URL == "https://coffee.qarmbot.cn/api"
+    assert CoffeeApiClient({}).base_url == "https://coffee.qarmbot.cn/api"
+    schema = CoffeePlugin._shared_config_schema()
+    assert schema["properties"]["base_url"]["default"] == "https://coffee.qarmbot.cn/api"
+
+
+def test_coffee_live_menu_schema_resolution_and_make():
+    created_orders = []
+
+    def fake_requester(url, payload, headers, timeout):
+        if url.endswith("/user/auth/login"):
+            return {
+                "code": 200,
+                "result": {"token": "tok_live", "corpUUID": "corp_live", "mobile": "13800138000", "expire": 86400},
+            }
+        if url.endswith("/order/place/isBusy"):
+            return {"code": 200, "result": {"status": 200}}
+        if url.endswith("/armbot/armCafe/makeConfig/queryList"):
+            return {
+                "code": 200,
+                "result": [
+                    {
+                        "id": 3124,
+                        "equipmentId": 12,
+                        "mcUUID": "mc_tulip_latte",
+                        "name": "hot_milk_coffee",
+                        "nameCn": "郁金香拿铁",
+                        "state": 1,
+                        "price": 18.5,
+                    },
+                    {
+                        "id": 3125,
+                        "equipmentId": 12,
+                        "mcUUID": "mc_americano",
+                        "name": "iced_americano",
+                        "nameCn": "冰美式",
+                        "state": 1,
+                        "price": 12.0,
+                    },
+                ],
+            }
+        if url.endswith("/order/place/create"):
+            created_orders.append(payload)
+            return {
+                "code": 200,
+                "result": {
+                    "orderCode": "ORD_LIVE_1",
+                    "orderUUID": "uuid_live_1",
+                    "items": [{"otdUUID": "otd_live_1"}],
+                },
+            }
+        if url.endswith("/order/place/otdstatus"):
+            return {"code": 200, "result": {"status": "SUCCESS"}}
+        return {"code": 200, "result": {}}
+
+    cfg = {
+        "coffee": {
+            "account": "u",
+            "password": "p",
+            "equipment_id": 12,
+            "order_poll_interval_s": 0.02,
+        }
+    }
+    done = threading.Event()
+    client = CoffeeApiClient(cfg, requester=fake_requester)
+    coffee = CoffeePlugin(cfg, client=client, notify=lambda *_: done.set())
+    bundle = DriverBundle([coffee])
+    try:
+        res = bundle.dispatch(
+            "coffee_maker",
+            {
+                "action": "make",
+                "items": [
+                    {"goodsName": "郁金香拿铁", "count": 1},
+                    {"name": "iced_americano", "count": 2},
+                    {"makeConfigId": 3124, "count": 1},
+                ],
+            },
+        )
+        assert res["state"] == "running"
+        coffee.response_sent(res["action_id"])
+        assert done.wait(timeout=2.0)
+        assert len(created_orders) == 1
+        items = created_orders[0]["items"]
+        assert items == [
+            {
+                "makeConfigId": 3124,
+                "mcUUID": "mc_tulip_latte",
+                "goodsName": "郁金香拿铁",
+                "count": 1,
+                "price": 18.5,
+                "sum": 18.5,
+            },
+            {
+                "makeConfigId": 3125,
+                "mcUUID": "mc_americano",
+                "goodsName": "冰美式",
+                "count": 2,
+                "price": 12.0,
+                "sum": 24.0,
+            },
+            {
+                "makeConfigId": 3124,
+                "mcUUID": "mc_tulip_latte",
+                "goodsName": "郁金香拿铁",
+                "count": 1,
+                "price": 18.5,
+                "sum": 18.5,
+            },
+        ]
+        assert created_orders[0]["totalPrice"] == 61.0
+    finally:
+        coffee.stop()
+
+
+def test_coffee_equipment_id_auto_discovery_and_config_error():
+    query_page_calls = []
+    equipment_list = [{"id": 12, "sn": "CA2-TEST-001"}]
+
+    def fake_requester(url, payload, headers, timeout):
+        if url.endswith("/user/auth/login"):
+            return {
+                "code": 200,
+                "result": {"token": "tok_auto", "corpUUID": "corp_auto", "mobile": "13800138000", "expire": 86400},
+            }
+        if url.endswith("/armCafe/equipment/queryPage"):
+            query_page_calls.append(payload)
+            return {"code": 200, "result": {"list": list(equipment_list)}}
+        if url.endswith("/order/place/isBusy"):
+            return {"code": 200, "result": {"status": 200, "equipmentId": payload.get("equipmentId")}}
+        return {"code": 200, "result": {}}
+
+    # Case 1: single equipment auto-discovered and cached, then reset on credential switch.
+    cfg = {"coffee": {"account": "u1", "password": "p1", "equipment_id": 0, "poll_interval_s": 60.0}}
+    client = CoffeeApiClient(cfg, requester=fake_requester)
+    coffee = CoffeePlugin(cfg, client=client, notify=lambda *_: None)
+    bundle = DriverBundle([coffee])
+    try:
+        st1 = bundle.dispatch("coffee_state", {"action": "status"})
+        assert st1["machine"]["status"] == 200
+        assert client.equipment_id == 12
+        assert len(query_page_calls) == 1
+
+        # Second call reuses cached equipment_id without re-querying equipment list.
+        st2 = bundle.dispatch("coffee_state", {"action": "status"})
+        assert st2["machine"]["status"] == 200
+        assert len(query_page_calls) == 1
+
+        # Switching account clears auto-discovered equipment_id so multiple devices return 409 config_error.
+        equipment_list[:] = [{"id": 12}, {"id": 13}]
+        bundle.dispatch("coffee_maker", {"action": "config", "account": "u2", "password": "p2"})
+        assert client.equipment_id == 0
+
+        st_multi = bundle.dispatch("coffee_state", {"action": "status"})
+        assert st_multi["machine"]["status"] == 409
+        assert st_multi["machine"]["status_label"] == "config_error"
+        assert st_multi["machine"]["idle"] is False
+        assert st_multi["machine"]["unknown"] is True
+        assert st_multi["machine"]["message"] == "CoffeeApiError(code=409)"
+
+        busy, reason = coffee.is_machine_busy()
+        assert busy is True
+        assert "CoffeeApiError(code=409)" in reason
+
+        # Zero equipments also yields 409 config_error and fail-closed arm gating.
+        equipment_list[:] = []
+        st_none = bundle.dispatch("coffee_state", {"action": "status"})
+        assert st_none["machine"]["status"] == 409
+        assert st_none["machine"]["status_label"] == "config_error"
+        busy_none, reason_none = coffee.is_machine_busy()
+        assert busy_none is True
+        assert "CoffeeApiError(code=409)" in reason_none
+    finally:
+        coffee.stop()

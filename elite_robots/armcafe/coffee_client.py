@@ -11,7 +11,7 @@ from typing import Any, Callable
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
-DEFAULT_BASE_URL = "https://coffee.armaster.cn/api"
+DEFAULT_BASE_URL = "https://coffee.qarmbot.cn/api"
 
 BUSY_STATUS_DESCRIPTIONS: dict[int, str] = {
     200: "idle",
@@ -92,6 +92,7 @@ class CoffeeApiClient:
         self.lang = str(cfg.get("lang", "zh_cn") or "zh_cn").strip()
         self.timeout_s = float(cfg.get("request_timeout_s", 10.0) or 10.0)
 
+        self._equipment_auto_discovered: bool = False
         self._token: str = ""
         self._mobile: str = ""
         self._token_expires_at: float = 0.0
@@ -130,6 +131,7 @@ class CoffeeApiClient:
                 self.corp_uuid = str(corp_uuid).strip()
             if equipment_id is not None:
                 self.equipment_id = int(equipment_id)
+                self._equipment_auto_discovered = False
             if lang is not None and str(lang).strip():
                 self.lang = str(lang).strip()
             if creds_changed:
@@ -137,6 +139,9 @@ class CoffeeApiClient:
                 self._token = ""
                 self._mobile = ""
                 self._token_expires_at = 0.0
+                if self._equipment_auto_discovered and equipment_id is None:
+                    self.equipment_id = 0
+                    self._equipment_auto_discovered = False
             return self.config_summary()
 
     def config_summary(self) -> dict[str, Any]:
@@ -259,15 +264,48 @@ class CoffeeApiClient:
         with self._lock:
             corp = (corp_uuid if corp_uuid is not None else self.corp_uuid).strip()
             eq_id = int(equipment_id) if equipment_id is not None else int(self.equipment_id)
+            epoch = self._cred_epoch
         if not corp and self.configured:
             # Attempt login once to populate corpUUID from account profile.
             self.login(force=False)
             with self._lock:
                 corp = self.corp_uuid.strip()
+                epoch = self._cred_epoch
         if not corp:
-            raise CoffeeApiError("corp_uuid is required (configure coffee.corp_uuid or log in first)")
+            raise CoffeeApiError(
+                "corp_uuid is required (configure coffee.corp_uuid or log in first)",
+                code=409,
+            )
+        if eq_id <= 0 and equipment_id is None and self.configured:
+            equipments = self.query_equipments(corp_uuid=corp, page_num=1, page_size=2)
+            if len(equipments) == 1 and isinstance(equipments[0], dict):
+                raw_id = (
+                    equipments[0].get("id")
+                    if equipments[0].get("id") is not None
+                    else equipments[0].get("equipmentId")
+                )
+                try:
+                    discovered = int(raw_id) if raw_id is not None else 0
+                except (TypeError, ValueError):
+                    discovered = 0
+                if discovered > 0:
+                    eq_id = discovered
+                    with self._lock:
+                        if self._cred_epoch == epoch and self.equipment_id <= 0:
+                            self.equipment_id = discovered
+                            self._equipment_auto_discovered = True
+            elif len(equipments) > 1:
+                raise CoffeeApiError(
+                    "multiple coffee equipments found; configure coffee.equipment_id explicitly",
+                    code=409,
+                )
+            else:
+                raise CoffeeApiError(
+                    "no coffee equipment found for this account; configure coffee.equipment_id",
+                    code=409,
+                )
         if eq_id <= 0:
-            raise CoffeeApiError("equipment_id must be a positive integer")
+            raise CoffeeApiError("equipment_id must be a positive integer", code=409)
         return corp, eq_id
 
     @staticmethod
