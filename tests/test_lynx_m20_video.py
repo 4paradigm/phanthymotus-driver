@@ -21,7 +21,8 @@ JPEG = bytes.fromhex("ffd8ffc0000b080002000301011100ffd9")
 def config(name="inspection_camera"):
     return {"enabled": True, "host": "127.0.0.1", "camera_name": name,
             "rtsp_channel_id": 102 if name == "inspection_camera" else 202,
-            "snapshot_channel_id": 101 if name == "inspection_camera" else 201}
+            "snapshot_channel_id": 101 if name == "inspection_camera" else 201,
+            "allow_insecure_rtsp": True}
 
 
 class Stream:
@@ -80,6 +81,22 @@ class VideoTests(unittest.TestCase):
                            ("preview_height", 10000), ("rtsp_port", False), ("jpeg_fallback", "yes")):
             with self.subTest(key=key, value=value), self.assertRaises(ValueError):
                 video_settings({**config(), key: value})
+
+    def test_plaintext_rtsp_requires_separate_explicit_approval(self):
+        for approval in (None, False, 1, "true"):
+            cfg = {**config(), "allow_insecure_rtsp": approval}
+            with self.subTest(approval=approval), self.assertRaises(ValueError):
+                video_settings(cfg)
+            with patch("hikvision_video.subprocess.Popen") as spawn:
+                with self.assertRaises(ValueError):
+                    Video(cfg, ("synthetic-user", "synthetic-password"))
+                spawn.assert_not_called()
+        card = self.card()
+        card.cfg["allow_insecure_rtsp"] = False
+        with patch("hikvision_camera.Video") as spawn:
+            self.assertEqual("error", card.dispatch("start", {})["state"])
+            spawn.assert_not_called()
+        card.client.credentials.assert_not_called()
 
     def test_credentials_are_stdin_only_and_logs_discarded(self):
         process = Mock()

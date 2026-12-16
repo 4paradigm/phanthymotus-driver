@@ -14,6 +14,8 @@ MAX_FRAME = 8 * 1024 * 1024
 
 
 def video_settings(cfg):
+    if cfg.get("allow_insecure_rtsp") is not True:
+        raise ValueError("plaintext RTSP requires explicit allow_insecure_rtsp approval")
     settings = {}
     for key, default, maximum in (("preview_width", 704, 2688), ("preview_height", 576, 1520),
                                   ("target_fps", 25, 30), ("jpeg_quality", 5, 31)):

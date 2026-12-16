@@ -107,8 +107,11 @@ the device PIP mode set to its existing `normal` mode for independent views.
 The default static card catalogue omits these disabled optional cameras;
 approved Pro configuration registers them through the live MCP tool list.
 Enable each card explicitly in the approved Pro configuration and mount its
-existing HIKMICRO credential JSON and TLS certificate read-only. The
-two previews publish `image/jpeg` on distinct Card topics. Use `start`,
+existing HIKMICRO credential JSON and TLS certificate read-only.
+The RTSP feeds use plaintext TCP, including credentials and video. Each camera
+requires its own approved `allow_insecure_rtsp: true` in the complete Pro YAML;
+the default is false. This approval is separate from ISAPI `allow_plain_http`.
+The two previews publish `image/jpeg` on distinct Card topics. Use `start`,
 `info` and `stop` on each Card, then display the two live Canvas topics side
 by side. Each camera declares exactly one output; there is no snapshot
 action or `/snapshot` output. The thermal image shows
