@@ -357,8 +357,8 @@ class TransportTests(unittest.TestCase):
         from unittest.mock import patch
         from hikvision_audio import HikvisionTransport
         for raw in (b'[]', b'null', b'{"username":"test"}'):
-            with patch("hikvision_audio.Path.open", return_value=io.BytesIO(raw)):
-                with self.assertRaisesRegex(ValueError, "invalid device credentials"):
+            with patch("hikvision_client.Path.open", return_value=io.BytesIO(raw)):
+                with self.assertRaisesRegex(ValueError, "invalid credential file"):
                     HikvisionTransport({})._session()
         transport = HikvisionTransport({})
         response = Mock(status_code=200)
@@ -423,7 +423,7 @@ class TransportTests(unittest.TestCase):
         cfg={"host":"10.21.31.64","scheme":"https","credential_file":"/run/secrets/m20_hikvision.json",
              "tls_ca_file":"/run/secrets/m20_hikvision_device_cert.pem",
              "tls_server_name":"f74c63dd8978f53f1d0e7766cc6c7a5d"}
-        with patch("hikvision_audio.Path.open",return_value=io.BytesIO(b'{"username":"u","password":"p"}')):
+        with patch("hikvision_client.Path.open",return_value=io.BytesIO(b'{"username":"u","password":"p"}')):
             session=HikvisionTransport(cfg)._session()
         self.assertEqual(cfg["tls_ca_file"],session.verify)
         adapter=session.get_adapter("https://10.21.31.64/ISAPI/System/deviceInfo")

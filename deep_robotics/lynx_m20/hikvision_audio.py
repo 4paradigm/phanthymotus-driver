@@ -6,19 +6,18 @@ occurs at construction. PCM is the existing Core mono 16 kHz S16_LE contract.
 from __future__ import annotations
 
 import ipaddress
-import json
 import queue
 import ssl
 import struct
 import threading
 import time
 import xml.etree.ElementTree as ET
-from pathlib import Path, PurePosixPath
 
 from requests import exceptions as http_errors
 from requests.adapters import HTTPAdapter
 
 from audio_common import FRAME_BYTES
+from hikvision_client import credentials_from_config, tls_settings
 
 
 class DeviceTLSAdapter(HTTPAdapter):
@@ -103,29 +102,12 @@ class HikvisionTransport:
     def _session(self):
         import requests
         from requests.auth import HTTPDigestAuth
-        secret_file = PurePosixPath(self.config.get("credential_file") or "/run/secrets/m20_hikvision.json")
-        if not secret_file.is_absolute() or secret_file.parent != PurePosixPath("/run/secrets"):
-            raise ValueError("credential_file must be in /run/secrets")
-        with Path(str(secret_file)).open("rb") as handle:
-            raw = handle.read(8193)
-        if len(raw) > 8192:
-            raise ValueError("invalid credential file")
-        pair = json.loads(raw)
-        if not isinstance(pair, dict):
-            raise ValueError("invalid device credentials")
-        values = (pair.get("username"), pair.get("password"))
-        if not all(isinstance(v, str) and v for v in values):
-            raise ValueError("invalid device credentials")
+        values = credentials_from_config(self.config)
         session = requests.Session()
         session.trust_env = False
         session.auth = HTTPDigestAuth(*values)
         if self.config.get("scheme", "https") == "https":
-            ca_file = PurePosixPath(self.config.get("tls_ca_file") or "")
-            name = self.config.get("tls_server_name")
-            if (not ca_file.is_absolute() or ca_file.parent != PurePosixPath("/run/secrets")
-                    or not isinstance(name, str) or not name or len(name) > 253
-                    or any(char in name for char in "/\\:@?#\r\n")):
-                raise ValueError("HTTPS requires mounted device certificate and TLS name")
+            name, ca_file = tls_settings(self.config, require_ca=True)
             session.verify = str(ca_file)
             host = str(ipaddress.IPv4Address(self.config.get("host", "10.21.31.64")))
             session.mount(f"https://{host}/", DeviceTLSAdapter(name))

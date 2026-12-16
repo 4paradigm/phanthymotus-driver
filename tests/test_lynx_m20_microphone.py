@@ -111,7 +111,8 @@ class AudioFlowTests(unittest.TestCase):
 
         context = multiprocessing.get_context("spawn")
         local = types.SimpleNamespace(Queue=lambda maxsize: queue.Queue(maxsize),
-                                      Event=threading.Event, Value=context.Value)
+                                      Event=threading.Event, Value=context.Value,
+                                      RawValue=context.RawValue)
         serialization = types.SimpleNamespace(serialize_message=lambda msg: msg,
                                               deserialize_message=lambda msg, _: msg)
         node = Mock()
@@ -120,7 +121,7 @@ class AudioFlowTests(unittest.TestCase):
              patch.dict(sys.modules, {"rclpy.serialization": serialization}):
             profile = Path(scratch) / "dds.xml"
             profile.touch()
-            bridge = domain_bridge.CoreBridge(profile, 42, None)
+            bridge = domain_bridge.CoreBridge(profile)
             publisher = bridge.create_publisher(AudioChunk, "/test/audio", 4)
             publisher.set_active(True)
             publisher.publish(b"old")
