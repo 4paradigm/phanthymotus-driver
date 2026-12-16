@@ -15,6 +15,7 @@ from loco_state import LocoStateCard
 from vendor_link import VendorLink, run_link
 from tts import NativeTtsCard
 from vision_capture import VisionCaptureCard
+from object_visualizer import ObjectVisualizerCard
 
 def build_plugins(config, namespace, ros):
     # The vendor DDS cards share a single connection to the Q1.
@@ -40,6 +41,7 @@ def build_plugins(config, namespace, ros):
         CameraRgbCard(namespace, ros, config.get("camera_rgb", {})),
         VisionCaptureCard(config.get("vision_capture", {}),
                           pulse_server=mic.pulse_server, pulse_source=mic.source),
+        ObjectVisualizerCard(namespace, ros, config.get("object_visualizer", {})),
     ]
 
 if __name__ == "__main__":

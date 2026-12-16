@@ -356,3 +356,14 @@ The Dockerfile reuses the same generated vendor message workspace for all cards 
 Building this branch does not update any running robot container.
 
 The Dockerfile keeps upstream's `ros-base:latest` reference and adds no new base image or ROS 2 package dependency for joints.
+
+## VOP 物体框与持续编号
+
+新增 `object_visualizer` 处理卡片，保持 VOP 卡片和检测服务不变。画布上连接：
+
+1. Q1 `camera_rgb` 的 `image/jpeg` 输出；
+2. VOP 的 `data/json` 检测输出（需启用 `publish_bbox`，VOP 默认开启）。
+
+启动后查看 `object_visualizer` 的 JPEG 数据流，即可看到类别框和 `#编号`。优先沿用检测消息中存在的 `track_id`、`object_id` 或 `id`；当前 VOP 没有这些字段时，卡片会按类别、框重叠与中心运动进行本地关联。短暂漏检期间会预测框并显示“遮挡”，默认保留 1.5 秒；超过时间后删除轨迹。新建轨迹只分配递增编号，不复用已发编号。
+
+输入需来自同一台相机，VOP 像素框也必须对应这路 JPEG 的尺寸。VOP 本身没有跨遮挡身份信息，因此本地运动关联无法在长时间完全遮挡、两个同类物体交叉或相机剧烈移动时数学上保证身份不混淆；这些场景的编号应以现场测试为准。配置 `object_visualizer.detection_stale_s`（默认 0.8 秒）可让卡片在 VOP 断流时停止显示旧检测；`max_missing_s`（默认 1.5 秒）、`match_distance` 和 `iou_threshold` 控制短遮挡保留及匹配范围。

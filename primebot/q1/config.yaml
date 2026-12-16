@@ -20,3 +20,9 @@ camera_rgb:
   isp_jpeg_quality: 80
   max_width: 640
   autostart: true
+
+object_visualizer:
+  max_missing_s: 1.5
+  detection_stale_s: 0.8
+  match_distance: 0.22
+  iou_threshold: 0.08
