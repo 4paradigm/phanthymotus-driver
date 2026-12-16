@@ -5,6 +5,7 @@ motion_timeout_s: 60
 start_timeout_s: 4
 target_tolerance_deg: 1.0
 max_speed_percent: 10
+preset_max_speed_percent: 100
 default_speed_percent: 5
 max_delta_deg: 20
 preset_max_delta_deg: 180
@@ -13,3 +14,4 @@ async_actions: true
 leg_height_zero_deg: [-70.0, 140.0, -70.0]
 leg_height_max_deg: [0.0, 0.0, 0.0]
 waist_yaw_index: 3
+rotation_max_delta_deg: 180.0

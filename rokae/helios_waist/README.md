@@ -8,13 +8,18 @@ read-only `rokae/helios` driver.
 
 `waist` (actuator):
 
+`waist_rotation` (actuator) is a separate card for yaw rotation only, with
+`rotate` / `rotate_relative` / `set_zero` actions. It shares the iNex control
+session with `waist`; rotation speed can reach `100%`, while `move_waist` /
+`rel_waist` remain capped at `10%`.
+
 | Action | Parameters | Notes |
 |---|---|---|
 | `status` | none | read-only angles, velocity, power, mode, e-stop and control owner |
 | `power_on` / `power_off` | `confirm_move=true` | body power group only |
 | `move_waist` | `j1..j4`, `speed`, `confirm_move=true` | absolute degrees; omitted axes hold |
 | `rel_waist` | `j1..j4`, `speed`, `confirm_move=true` | relative degrees; omitted axes hold current angle |
-| `move_leg` | `height`, `speed`, `confirm_move=true` | three-motor lift: height 0-100 maps j1=-70..0, j2=140..0, j3=-70..0; j4 holds |
+| `move_leg` | `height`, `speed`, `confirm_move=true` | three-motor lift: height 0-100 maps j1=-70..0, j2=140..0, j3=-70..0; j4 holds; speed up to 100% |
 | `set_zero_waist` | `confirm_move=true` | move the waist yaw axis to 0 degrees |
 | `set_zero_leg` | `confirm_move=true` | move the lift to height 0 |
 | `stop_motion` | none | halt the body path and clear the body queue |
@@ -41,10 +46,11 @@ interpolation endpoints are configurable through `leg_height_zero_deg` and
 `confirm_move`; they use `preset_max_delta_deg` (default 180) instead of the
 smaller `max_delta_deg` (default 20) used by absolute/relative waist moves. The example robot
 reported four axes around `J1 -70..5`, `J2 -90..140`, `J3 -90..90`,
-`J4 -180..90` degrees; those are observations, not constants. This build caps speed at `5..10` percent; `move_waist` / `rel_waist` are
-capped at `20` degrees per request, while `move_leg` / `set_zero_waist` /
-`set_zero_leg` use `preset_max_delta_deg` (default `180`). Only one waist action
-runs at a time.
+`J4 -180..90` degrees; those are observations, not constants. `move_waist` / `rel_waist` use `5..10%` speed and `max_delta_deg=20`;
+`move_leg`, `set_zero_waist`, `set_zero_leg`, and the separate
+`waist_rotation` card allow `5..100%` speed. Preset/rotation actions use
+`preset_max_delta_deg` / `rotation_max_delta_deg` (default `180`). Only one
+waist action runs at a time.
 
 ## Deployment
 

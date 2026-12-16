@@ -35,6 +35,7 @@ ACTIONS = (
 )
 MOVES = ("move_waist", "rel_waist")
 LEG_ACTIONS = ("move_leg", "set_zero_waist", "set_zero_leg")
+ROTATION_ACTIONS = ("rotate", "rotate_relative", "set_zero")
 POWER_ACTIONS = ("power_on", "power_off")
 LONG_ACTIONS = (*MOVES, *LEG_ACTIONS, *POWER_ACTIONS)
 
@@ -55,12 +56,13 @@ class WaistCard:
     # validation always reads limits from the controller at call time.
     DEFAULT_LIMITS = ((-70, 5), (-90, 140), (-90, 90), (-180, 90))
 
-    def __init__(self, config, notify=None):
+    def __init__(self, config, notify=None, control=None):
         self.config = config
-        self.control = InexWaistController(config)
+        self.control = control if control is not None else InexWaistController(config)
         self.notify = notify
         self.default_speed = int(config.get("default_speed_percent", 5))
         self.max_speed = int(config.get("max_speed_percent", 10))
+        self.preset_max_speed = int(config.get("preset_max_speed_percent", 100))
         self.min_speed = 5
         self.max_delta = float(config.get("max_delta_deg", 20))
         self.preset_max_delta = float(config.get("preset_max_delta_deg", 180))
@@ -149,11 +151,12 @@ class WaistCard:
                 "speed": {
                     "type": "integer",
                     "minimum": self.min_speed,
-                    "maximum": self.max_speed,
+                    "maximum": self.preset_max_speed,
                     "default": self.default_speed,
                     "description": (
-                        f"Speed percent {self.min_speed}-{self.max_speed} "
-                        f"(default {self.default_speed}%)"
+                        f"Speed percent {self.min_speed}-{self.max_speed} for "
+                        f"move_waist/rel_waist; {self.min_speed}-{self.preset_max_speed} "
+                        f"for move_leg/zero/rotation actions (default {self.default_speed}%)"
                     ),
                 },
                 "height": {
@@ -190,8 +193,8 @@ class WaistCard:
                     ["height", "speed", "confirm_move"],
                     f"Three-motor leg lift: {self._leg_note()}",
                 ),
-                "set_zero_waist": (["confirm_move"], "Move the waist yaw axis to 0 degrees"),
-                "set_zero_leg": (["confirm_move"], "Move the leg lift to height 0"),
+                "set_zero_waist": (["speed", "confirm_move"], "Move the waist yaw axis to 0 degrees"),
+                "set_zero_leg": (["speed", "confirm_move"], "Move the leg lift to height 0"),
                 "stop_motion": ([], "Stop the current waist motion and wait until it settles"),
                 "power_on": (["confirm_move"], "Power on the body group without changing robot mode"),
                 "power_off": (["confirm_move"], "Power off the body group"),
@@ -227,11 +230,11 @@ class WaistCard:
                 "description": "Three-motor leg lift, height 0-100",
             },
             "set_zero_waist": {
-                "params": ["confirm_move"],
+                "params": ["speed", "confirm_move"],
                 "description": "Move waist yaw axis to zero",
             },
             "set_zero_leg": {
-                "params": ["confirm_move"],
+                "params": ["speed", "confirm_move"],
                 "description": "Move leg lift to height zero",
             },
             "stop_motion": {"params": [], "description": "Stop waist motion"},
@@ -247,7 +250,8 @@ class WaistCard:
             "lift presets, zeroing, stop, power control and read-only status; "
             "targets are constrained by iNex soft limits, waist moves at most "
             f"{self.max_delta:.0f} deg per request, leg/zero presets at most "
-            f"{self.preset_max_delta:.0f} deg, speed capped at {self.max_speed}%.",
+            f"{self.preset_max_delta:.0f} deg; waist moves are capped at "
+            f"{self.max_speed}% speed, leg/zero presets at {self.preset_max_speed}%.",
             schema,
         )
 
@@ -336,9 +340,10 @@ class WaistCard:
         if args.get("confirm_move") is not True:
             raise ValueError("confirm_move=true is required for each motion request")
         speed = args.get("speed", self.default_speed)
-        if type(speed) is not int or not self.min_speed <= speed <= self.max_speed:
+        max_speed = self.preset_max_speed if action == "move_leg" else self.max_speed
+        if type(speed) is not int or not self.min_speed <= speed <= max_speed:
             raise ValueError(
-                f"speed must be an integer between {self.min_speed} and {self.max_speed}")
+                f"speed must be an integer between {self.min_speed} and {max_speed}")
         if action == "move_leg":
             height = args.get("height")
             if not _finite(height) or not 0.0 <= float(height) <= 100.0:
@@ -354,6 +359,10 @@ class WaistCard:
     def _validate_zero_args(self, args):
         if args.get("confirm_move") is not True:
             raise ValueError("confirm_move=true is required for zeroing requests")
+        speed = args.get("speed", self.default_speed)
+        if type(speed) is not int or not self.min_speed <= speed <= self.preset_max_speed:
+            raise ValueError(
+                f"speed must be an integer between {self.min_speed} and {self.preset_max_speed}")
 
     def _validate_power_args(self, args):
         if args.get("confirm_move") is not True:
@@ -391,7 +400,7 @@ class WaistCard:
         action, args, cancel = job["action"], job["args"], job["cancel"]
         status, result = "error", {}
         try:
-            if action in MOVES or action in LEG_ACTIONS:
+            if action in MOVES or action in LEG_ACTIONS or action in ROTATION_ACTIONS:
                 result = self._execute_move(action, args, cancel)
             else:
                 result = self._execute_power(action == "power_on")
