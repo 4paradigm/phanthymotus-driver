@@ -24,7 +24,6 @@ import time
 
 from common.control import ControlSink, parse_descriptor
 
-INPUT_TOPIC = "/actucore/navi/cmd"
 HEAD_CMD_TOPIC = "/head/cmd_pos"
 HEAD_STATUS_TOPIC = "/head/status"
 POWER_STATUS_TOPIC = "/power/board/key_status"
@@ -235,7 +234,7 @@ class HeadServoPlugin:
                         "type": "string",
                         "enum": ["start", "stop", "pause", "resume", "info", "config"],
                     },
-                    "input_topic": {"type": "string", "default": INPUT_TOPIC},
+                    "input_topic": {"type": "string"},
                 },
                 "x-resource": ["head"],
                 "x-is-dangerous": True,
@@ -406,13 +405,17 @@ class HeadServoPlugin:
         return self._info()
 
     def _start(self, args: dict) -> dict:
-        topic = (args.get("input_topic") or "").strip()
+        raw_topic = args.get("input_topic")
+        topic = raw_topic.strip() if isinstance(raw_topic, str) else ""
         if not topic:
             topics = args.get("input_topics")
-            if isinstance(topics, list) and topics:
-                topic = str(topics[0]).strip()
+            if isinstance(topics, list) and topics and isinstance(topics[0], str):
+                topic = topics[0].strip()
         if not topic:
-            topic = INPUT_TOPIC
+            return {
+                "state": "error",
+                "error": "input_topic is required; connect a control/head_velocity source",
+            }
 
         with self._lock:
             if self._running:
@@ -554,8 +557,11 @@ class HeadServoPlugin:
             return {
                 "state": state,
                 "input_topic": self._input_topic,
-                "topic_in": [{"topic": self._input_topic or INPUT_TOPIC,
-                              "format": "control/head_velocity"}],
+                "topic_in": (
+                    [{"topic": self._input_topic, "format": "control/head_velocity"}]
+                    if self._input_topic
+                    else [{"format": "control/head_velocity"}]
+                ),
                 "dry_run": self._dry_run,
                 "control_interface": descriptor,
                 "limits_deg": {

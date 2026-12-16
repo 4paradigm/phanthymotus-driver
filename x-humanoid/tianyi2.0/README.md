@@ -573,8 +573,9 @@ position increments). It accepts `motus.control/1` `twist` messages using `wy`
   head motion occurs until `dry_run: false` is explicitly set in `start` or
   `config`.
 - **Lifecycle & arbitration**: bundle startup is inert; only MCP/canvas `start`
-  subscribes to the input topic (default `/actucore/navi/cmd`, or
-  `/actucore/navi/head_cmd` when wired to `navi` port 2). `head_servo` and
+  with an explicit `input_topic` (wired from a `control/head_velocity` producer
+  such as `navi` port 2) subscribes to the stream—unwired `start` fails closed
+  without falling back to a hardcoded topic. `head_servo` and
   `head` / `head_gesture` share atomic bidirectional arbitration: active head
   gestures block `head_servo` start/resume, and a running `head_servo` blocks
   discrete head/gesture motions until paused or stopped.

@@ -86,6 +86,9 @@ def _twist_msg(wy, wz, seq=1, now_ms=None, vx=0.0):
     }
 
 
+TEST_INPUT_TOPIC = "/actucore/navi/head_cmd"
+
+
 def _make_plugin(**cfg):
     return HS.HeadServoPlugin(cfg, "nvidia_desktop", ros2=types.SimpleNamespace())
 
@@ -93,12 +96,14 @@ def _make_plugin(**cfg):
 def test_descriptor_and_tool_contract():
     plugin = _make_plugin()
     assert plugin.PREFIX == "head_servo"
+    assert not hasattr(HS, "INPUT_TOPIC")
     tool = plugin.get_tool()
     assert tool["name"] == "head_servo"
     assert tool["inputSchema"]["x-resource"] == ["head"]
+    assert "default" not in tool["inputSchema"]["properties"]["input_topic"]
     assert tool["topic_in"][0]["format"] == "control/head_velocity"
     idle_info = plugin._info()
-    assert idle_info["topic_in"] == [{"topic": HS.INPUT_TOPIC, "format": "control/head_velocity"}]
+    assert idle_info["topic_in"] == [{"format": "control/head_velocity"}]
 
     desc = plugin._info()["control_interface"]
     assert desc["control_interface"] == "motus.control/1"
@@ -111,6 +116,28 @@ def test_descriptor_and_tool_contract():
     limits_deg = plugin._info()["limits_deg"]
     assert limits_deg["pitch"] == [HS.DEFAULT_PITCH_MIN_DEG, HS.DEFAULT_PITCH_MAX_DEG]
     assert limits_deg["yaw"] == [HS.DEFAULT_YAW_MIN_DEG, HS.DEFAULT_YAW_MAX_DEG]
+
+
+def test_start_requires_input_topic_and_accepts_input_topics(monkeypatch):
+    plugin = _make_plugin(dry_run=True)
+    opened = []
+    monkeypatch.setattr(plugin, "_open_ros", lambda topic: opened.append(topic))
+    monkeypatch.setattr(plugin, "_start_watchdog", lambda: None)
+
+    for bad_args in ({}, {"input_topic": ""}, {"input_topic": "   "}, {"input_topics": []}):
+        res = plugin.dispatch("start", bad_args)
+        assert res["state"] == "error"
+        assert "input_topic" in res["error"]
+    assert opened == []
+    assert not plugin.reserves_head()
+
+    started = plugin.dispatch("start", {"input_topics": [TEST_INPUT_TOPIC]})
+    assert started["state"] == "running"
+    assert opened == [TEST_INPUT_TOPIC]
+    assert started["input_topic"] == TEST_INPUT_TOPIC
+    assert started["topic_in"] == [{"topic": TEST_INPUT_TOPIC, "format": "control/head_velocity"}]
+    assert plugin.dispatch("stop", {})["state"] == "idle"
+    assert plugin._info()["topic_in"] == [{"format": "control/head_velocity"}]
 
 
 def test_control_sink_rejects_linear_vx_and_accepts_wy_wz():
@@ -406,14 +433,14 @@ def test_bidirectional_head_arbitration_blocks_start_resume_and_gestures(monkeyp
     monkeypatch.setattr(plugin, "_open_ros", lambda _topic: None)
     monkeypatch.setattr(plugin, "_start_watchdog", lambda: None)
 
-    denied_start = plugin.dispatch("start", {})
+    denied_start = plugin.dispatch("start", {"input_topic": TEST_INPUT_TOPIC})
     assert denied_start["state"] == "error"
     assert "head_gesture" in denied_start["error"]
     assert not plugin.reserves_head()
 
     # Clear conflict -> start succeeds, then pause -> conflict returns -> resume blocked.
     conflict_reason[0] = ""
-    started = plugin.dispatch("start", {})
+    started = plugin.dispatch("start", {"input_topic": TEST_INPUT_TOPIC})
     assert started["state"] == "running"
     assert plugin.reserves_head()
 
@@ -455,13 +482,13 @@ def test_bidirectional_head_arbitration_blocks_start_resume_and_gestures(monkeyp
     bundle._dispatch = _fake_dispatch
 
     # While gesture is active, head_servo start is rejected.
-    res_block = bundle.dispatch("head_servo", {"action": "start"})
+    res_block = bundle.dispatch("head_servo", {"action": "start", "input_topic": TEST_INPUT_TOPIC})
     assert res_block["state"] == "error"
     assert "head_gesture" in res_block["error"]
 
     # Once gesture finishes, head_servo starts and blocks head / head_gesture motions.
     gesture_active[0] = False
-    res_ok = bundle.dispatch("head_servo", {"action": "start"})
+    res_ok = bundle.dispatch("head_servo", {"action": "start", "input_topic": TEST_INPUT_TOPIC})
     assert res_ok["state"] == "running"
 
     res_head = bundle.dispatch("head", {"action": "move_pos", "yaw": 10.0})
@@ -493,7 +520,7 @@ def test_unthrottled_resume_and_watchdog_transition_announcements(monkeypatch, c
     monkeypatch.setattr(plugin, "_start_watchdog", lambda: None)
     plugin._cmd_pub = pub
 
-    plugin.dispatch("start", {})
+    plugin.dispatch("start", {"input_topic": TEST_INPUT_TOPIC})
     capsys.readouterr()  # clear start log
 
     # 1) Explicit pause -> resume emits paused and resumed_from_pause once each.
@@ -554,7 +581,7 @@ def test_live_config_reconfigures_sink_preserving_seq_and_step_clamp(monkeypatch
     monkeypatch.setattr(plugin, "_open_ros", lambda _topic: None)
     monkeypatch.setattr(plugin, "_start_watchdog", lambda: None)
 
-    started = plugin.dispatch("start", {})
+    started = plugin.dispatch("start", {"input_topic": TEST_INPUT_TOPIC})
     assert started["state"] == "running"
     sink_before = plugin._sink
 
@@ -593,7 +620,7 @@ def test_watchdog_pause_and_stop_publish_feedback_anchored_hold(monkeypatch):
     monkeypatch.setattr(plugin, "_start_watchdog", lambda: None)
     plugin._cmd_pub = pub
 
-    assert plugin.dispatch("start", {})["state"] == "running"
+    assert plugin.dispatch("start", {"input_topic": TEST_INPUT_TOPIC})["state"] == "running"
     plugin._on_head_status(_status_msg(roll=0.01, pitch=0.0, yaw=0.0))
     plugin._on_power_status(_power_msg())
 
@@ -652,7 +679,7 @@ def test_watchdog_pause_and_stop_publish_feedback_anchored_hold(monkeypatch):
         def publish(self, _msg):
             raise RuntimeError("dds disconnected")
 
-    assert plugin.dispatch("start", {})["state"] == "running"
+    assert plugin.dispatch("start", {"input_topic": TEST_INPUT_TOPIC})["state"] == "running"
     plugin._cmd_pub = FailingPub()
     now[0] += 0.1
     plugin._on_head_status(_status_msg(roll=0.0, pitch=0.01, yaw=0.01))
@@ -813,14 +840,14 @@ def test_gesture_to_head_servo_ownership_transition(monkeypatch):
     bundle._dispatch = fake_dispatch
 
     # 1) While head_gesture is active, head_servo.start is rejected.
-    blocked = bundle.dispatch("head_servo", {"action": "start"})
+    blocked = bundle.dispatch("head_servo", {"action": "start", "input_topic": TEST_INPUT_TOPIC})
     assert blocked["state"] == "error"
     assert "head_gesture" in blocked["error"]
     assert not gesture.owner_busy()
 
     # 2) Cancel gesture -> head_servo.start succeeds and claims ownership.
     bundle.dispatch("head_gesture", {"action": "cancel"})
-    started = bundle.dispatch("head_servo", {"action": "start"})
+    started = bundle.dispatch("head_servo", {"action": "start", "input_topic": TEST_INPUT_TOPIC})
     assert started["state"] == "running"
     assert gesture.owner_busy() is True
 
@@ -843,7 +870,7 @@ def test_start_seeds_zero_velocity_baseline_and_dry_run_toggle_reanchors(monkeyp
     monkeypatch.setattr(plugin, "_open_ros", lambda _topic: None)
     monkeypatch.setattr(plugin, "_start_watchdog", lambda: None)
 
-    assert plugin.dispatch("start", {})["state"] == "running"
+    assert plugin.dispatch("start", {"input_topic": TEST_INPUT_TOPIC})["state"] == "running"
 
     # First command after start jumping to wz=1.0 must be clamped from 0.0 to 0.2 rad/s.
     res1 = plugin._sink.submit(_twist_msg(0.0, 1.0, seq=1))
@@ -930,7 +957,7 @@ def test_head_servo_rejects_command_missing_obs_stamp_ms(monkeypatch):
     monkeypatch.setattr(plugin, "_open_ros", lambda _topic: None)
     monkeypatch.setattr(plugin, "_start_watchdog", lambda: None)
 
-    assert plugin.dispatch("start", {})["state"] == "running"
+    assert plugin.dispatch("start", {"input_topic": TEST_INPUT_TOPIC})["state"] == "running"
     plugin._on_head_status(_status_msg(roll=0.0, pitch=0.0, yaw=0.0))
     plugin._on_power_status(_power_msg())
 
