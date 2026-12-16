@@ -28,21 +28,31 @@ DIAGNOSTICS = {
 }
 
 
+def _log_drop(counts, name, exc):
+    count = counts[name] = counts.get(name, 0) + 1
+    if count == 1 or count % 100 == 0:
+        print(f"[lynx-m20] dropped {name} frame count={count} error={type(exc).__name__}", flush=True)
+
+
 def _joint_frame(value):
+    data = value.get("data") if isinstance(value, dict) else None
+    entries = data.get("joints_data") if isinstance(data, dict) else None
+    if not isinstance(entries, list) or not entries:
+        raise ValueError("missing joints_data")
     joints = {}
-    for raw in value["data"]["joints_data"]:
-        name = raw["name"]
+    for raw in entries:
+        name = raw.get("name") if isinstance(raw, dict) else None
         if isinstance(name, list):
-            name = bytes(name).split(b"\0", 1)[0].decode("ascii", errors="replace")
+            name = bytes(name).split(b"\0", 1)[0].decode("ascii")
         if name in JOINT_NAMES:
             index = JOINT_NAMES.index(name)
         elif isinstance(name, str) and name.isascii() and name.isdecimal() and int(name) < len(JOINT_NAMES):
             index = int(name)
         else:
-            continue
+            raise ValueError("invalid joint name")
         position = raw.get("position")
-        if position is None or not math.isfinite(position):
-            continue
+        if index in joints or type(position) not in (int, float) or not math.isfinite(position):
+            raise ValueError("duplicate joint or invalid position")
         direction = JOINT_DIRECTIONS[index]
         name = JOINT_NAMES[index]
         angle = direction * position + JOINT_OFFSETS[index]
@@ -51,9 +61,9 @@ def _joint_frame(value):
         joint = {"idx": index, "name": name, "q": angle}
         for field, source in (("dq", "velocity"), ("tau", "torque"), ("temperature", "motion_temp")):
             reading = raw.get(source)
-            if reading is not None and math.isfinite(reading):
+            if type(reading) in (int, float) and math.isfinite(reading):
                 joint[field] = reading if field == "temperature" else direction * reading
-        joints.setdefault(index, joint)
+        joints[index] = joint
     return {"format": "sensor/skeleton", "joint_count": len(joints), "joints": [joints[i] for i in sorted(joints)]}
 
 
@@ -215,12 +225,10 @@ class M20Nodes:
         self.robot.create_timer(1.0, publish)
 
     def _record_stream(self, key, value, received_at):
-        value = _state_json_value(value)
         with self.lock:
             self.values[key] = value
             if received_at is not None:
                 self._received_at[key] = received_at
-        return value
 
     def _lidar_callback(self, key, publisher, array_type, *, reject_combined=True):
         last_stamp, last_at, reset_stamp = 0, float("-inf"), None
@@ -249,14 +257,14 @@ class M20Nodes:
             else:
                 publisher.publish(array_type(data=array("B", packet)))
                 last_stamp, last_at, reset_stamp = stamp, received_at, None
-            self._record_stream(key, value, received_at)
+            self._record_stream(key, _state_json_value(value), received_at)
 
         return publish
 
     def _callback(self, key, publisher, *, as_json=False, string_type=None):
-        def callback(msg):
+        def publish(msg):
             received_at = time.monotonic()
-            value = jsonable(msg)
+            value = _state_json_value(jsonable(msg))
             if key == "motion_info":
                 header = value.get("header", {})
                 if not any(header.get("stamp", {}).values()):
@@ -264,7 +272,6 @@ class M20Nodes:
                     if not header.get("frame_id"):
                         value.pop("header", None)
                     value.update(timestamp=time.time(), stamp_source="received")
-            value = self._record_stream(key, value, received_at)
             if as_json:
                 if string_type is None:
                     raise RuntimeError("JSON state streams require std_msgs/msg/String")
@@ -274,11 +281,11 @@ class M20Nodes:
             else:
                 publisher.publish(msg)
             if key == "joints":
-                frame = _joint_frame(value)
-                if frame["joint_count"]:
-                    output = string_type()
-                    output.data = json.dumps(frame)
-                    self.skeleton_pub.publish(output)
+                # Keep raw feedback available, but only a valid skeleton refreshes the cache.
+                output = string_type()
+                output.data = json.dumps(_joint_frame(value), allow_nan=False)
+                self.skeleton_pub.publish(output)
+            self._record_stream(key, value, received_at)
             if key == "motion_info":
                 data = value.get("data", {}) if isinstance(value, dict) else {}
                 motion_state = data.get("motion_state", {}).get("state")
@@ -291,7 +298,19 @@ class M20Nodes:
                     previous = self._last_gait
                     self._last_gait = gait
                     self.publish_motion_event("gait_changed", previous=previous, current=gait, confirmed=True)
-        return callback
+
+        if key != "joints":
+            return publish
+
+        drops = {}
+
+        def publish_joints(msg):
+            try:
+                publish(msg)
+            except Exception as exc:
+                _log_drop(drops, key, exc)
+
+        return publish_joints
 
     def publish_motion_event(self, event: str, **data) -> dict:
         from std_msgs.msg import String
@@ -547,14 +566,19 @@ class M20Nodes:
 
 
 class M20StatePlugin:
-    def __init__(self, nodes): self.nodes = nodes
+    def __init__(self, nodes):
+        self.nodes = nodes
+        self._diagnostic_drops = {}
 
     def _topic_out(self, name):
         if name == "state":
             return self.nodes.state_output
         item = self.nodes.streams.get(name) or self.nodes.rtsp_streams.get(name)
         if item:
-            return [{"topic": item.get("topic") or item["url"], "format": item["format"]}]
+            outputs = [{"topic": item.get("topic") or item["url"], "format": item["format"]}]
+            if raw := item.get("raw_topic"):
+                outputs.append({"topic": raw, "format": "data/json"})
+            return outputs
 
     def get_tools(self):
         result = [tool("state", "sensor", "山猫 M20 ROS 2 与 basic_server 聚合状态", topic_out=self._topic_out("state"))]
@@ -581,13 +605,16 @@ class M20StatePlugin:
         from std_msgs.msg import String
 
         for name, publisher in self.nodes.diagnostic_pubs.items():
-            if name == "errors":
-                result = self._fault_status(*self.nodes.native.latest_fault_report())
-            else:
-                result = self.dispatch(name, {"_tool_name": name})
-            message = String()
-            message.data = json.dumps(result, ensure_ascii=False)
-            publisher.publish(message)
+            try:
+                if name == "errors":
+                    result = self._fault_status(*self.nodes.native.latest_fault_report())
+                else:
+                    result = self.dispatch(name, {"_tool_name": name})
+                message = String()
+                message.data = json.dumps(result, ensure_ascii=False, allow_nan=False)
+                publisher.publish(message)
+            except Exception as exc:
+                _log_drop(self._diagnostic_drops, name, exc)
 
     def _fault_status(self, reply, stamp=None, error=None):
         if not self.nodes.native.enabled:

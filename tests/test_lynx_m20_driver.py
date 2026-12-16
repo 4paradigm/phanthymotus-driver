@@ -174,7 +174,8 @@ class LynxM20ContractTests(unittest.TestCase):
             streams = {
                 "motion_info": {"robot_topic": "/MOTION_INFO", "topic": "/host/lynx_m20/motion_info", "format": "data/json"},
                 "imu": {"robot_topic": "/IMU", "topic": "/host/lynx_m20/imu", "format": "data/json"},
-                "joints": {"robot_topic": "/JOINTS_DATA", "topic": "/host/lynx_m20/state/joints", "format": "sensor/skeleton"},
+                "joints": {"robot_topic": "/JOINTS_DATA", "topic": "/host/lynx_m20/state/joints",
+                           "format": "sensor/skeleton", "raw_topic": "/host/lynx_m20/joints"},
                 "lidar": {"robot_topic": "/LIDAR/POINTS", "topic": "/host/lynx_m20/lidar", "format": "sensor/pointcloud"},
             }
             rtsp_streams = {
@@ -232,6 +233,19 @@ class LynxM20ContractTests(unittest.TestCase):
         urdf = fromstring(m20.M20StatePlugin(None).dispatch("model", {"_tool_name": "model"})["urdf"])
         self.assertEqual(set(m20.JOINT_NAMES), {joint.get("name") for joint in urdf.findall("joint")})
 
+    def test_joints_decode_vendor_encoder_order_and_directions(self):
+        # Independent SDK encoder fixture in degrees, including continuous wheel turns.
+        encoded = (20, -290, 48, 370, -19, -69, 313, 380, -18, 292, -46, 390, 17, 67, -315, 400)
+        angles = (-5, -61, 112, 370, 6, -62, 113, -380, -7, 63, -114, 390, 8, 64, -115, -400)
+        raw = [{"name": list(str(i).encode().ljust(4, b"\0")), "position": math.radians(q)}
+               for i, q in enumerate(encoded)]
+        frame = m20._joint_frame({"data": {"joints_data": raw[::-1]}})
+        self.assertEqual(16, frame["joint_count"])
+        for i, joint in enumerate(frame["joints"]):
+            name = f"{('fl', 'fr', 'hl', 'hr')[i // 4]}_{('hipx', 'hipy', 'knee', 'wheel')[i % 4]}_joint"
+            self.assertEqual((i, name), (joint["idx"], joint["name"]))
+            self.assertAlmostEqual(angles[i], math.degrees(joint["q"]))
+
     def test_joints_callback_publishes_each_calibrated_frame_and_raw_feedback(self):
         nodes = object.__new__(m20.M20Nodes)
         nodes.lock = threading.Lock()
@@ -258,6 +272,28 @@ class LynxM20ContractTests(unittest.TestCase):
             self.assertIn("joints", nodes._received_at)
         self.assertEqual(nodes.skeleton_pub.publish.call_count, 2)
 
+    def test_malformed_joints_are_counted_without_refreshing_the_skeleton(self):
+        nodes = object.__new__(m20.M20Nodes)
+        nodes.lock, nodes.values, nodes._received_at = threading.Lock(), {}, {}
+        nodes.skeleton_pub, raw = Mock(), Mock()
+        receive = nodes._callback("joints", raw, as_json=True, string_type=SimpleNamespace)
+        good = {"name": "0", "position": 0.0}
+        with patch("builtins.print") as log:
+            for bad in ({}, {"name": [256]}, {"name": "1", "position": "bad"},
+                        {"name": "1", "position": math.nan}, good):
+                receive({"data": {"joints_data": [good, bad]}})
+            for _ in range(95):
+                receive({})
+            self.assertEqual(2, log.call_count)
+            self.assertIn("count=100", log.call_args.args[0])
+        nodes.skeleton_pub.publish.assert_not_called()
+        self.assertNotIn("joints", nodes._received_at)
+        self.assertNotIn("joints", nodes.values)
+        self.assertEqual(100, raw.publish.call_count)
+        receive({"data": {"joints_data": [good]}})
+        nodes.skeleton_pub.publish.assert_called_once()
+        self.assertIn("joints", nodes._received_at)
+
     def test_diagnostic_streams_publish_own_snapshots_without_polling_tcp(self):
         native = protocol.BasicServerClient({})
         pubs = {name: Mock() for name in ("errors", "capabilities", "ros_graph")}
@@ -280,6 +316,26 @@ class LynxM20ContractTests(unittest.TestCase):
         self.assertEqual("configuration", frames["capabilities"]["model_source"])
         self.assertEqual("/IMU", frames["ros_graph"]["topics"][0][0])
         self.assertEqual(1, frames["ros_graph"]["publishers"]["/IMU"])
+
+    def test_diagnostic_failures_are_isolated_and_retry_next_tick(self):
+        pubs = {name: Mock() for name in ("ros_graph", "errors", "capabilities")}
+        streams = {name: {"robot_topic": name} for name in ("motion_info", "imu", "joints")}
+        nodes = SimpleNamespace(native=protocol.BasicServerClient({}), robot=Mock(), diagnostic_pubs=pubs,
+                                streams=streams, rtsp_streams={}, is_pro=True)
+        nodes.robot.count_publishers.side_effect = [RuntimeError("graph unavailable"), 1, 1, 1]
+        nodes.robot.get_topic_names_and_types.return_value = []
+        nodes.robot.get_node_names_and_namespaces.return_value = []
+        plugin = m20.M20StatePlugin(nodes)
+        with patch.dict(sys.modules, {"std_msgs.msg": SimpleNamespace(String=SimpleNamespace)}), \
+             patch.object(plugin, "_fault_status", side_effect=[{"bad": object()}, {"state": "received"}]), \
+             patch("builtins.print") as log:
+            plugin._publish_diagnostics()
+            self.assertEqual(2, log.call_count)
+            self.assertIn("RuntimeError", log.call_args_list[0].args[0])
+            self.assertIn("TypeError", log.call_args_list[1].args[0])
+            self.assertEqual([0, 0, 1], [pub.publish.call_count for pub in pubs.values()])
+            plugin._publish_diagnostics()
+            self.assertEqual([1, 1, 2], [pub.publish.call_count for pub in pubs.values()])
 
     def test_background_fault_query_reports_timeout_recovers_and_expires(self):
         native = protocol.BasicServerClient({})
