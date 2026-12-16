@@ -71,6 +71,29 @@ A light write is also refused with a `busy` state while a motion RPC is in
 flight, because the link process answers one request at a time; the reverse does
 not hold, so a light awaiting its receipt never delays a stop.
 
+## Body IMU
+
+Add **PrimeBot Q1 Explorer Bundle → imu** to the canvas and open its data stream.
+The card publishes `data/json` on `/primebot_q1/state/imu` at 10 Hz. Its fields are
+`quaternion` in WXYZ order, `rpy` as roll, pitch, and yaw in radians, `gyroscope` in rad/s, and
+`accelerometer` in m/s² including gravity. `source_topic`, `frame_id` and
+`source_stamp_ns` identify the original ROS message. The nanosecond timestamp
+is a string to preserve precision.
+
+The card prefers `/aima/hal/imu/state` (`sensor_msgs/msg/Imu`), which the Q1 SDK
+documents for low-level control mode. If its orientation is unavailable, a fresh
+`/torso_imu_orientation` supplies the quaternion and RPY. Valid IMU vectors are
+preserved. For mixed readings, `orientation_source` identifies the torso message
+and age is measured from the older sample. With only torso data, both vectors are `null`.
+
+The stream reports `waiting` before the first valid sample, `live` while the latest
+sample is at most 0.5 s old, and `stale` afterward. Unavailable and stale measurements
+are `null`. `info` returns the latest reading, and `start` and `stop` resume and pause
+publication independently of the other cards.
+
+The local DDS test in `test_dds_link.py` forwards simulated IMU samples
+from domain 93 to Core on domain 94.
+
 ## Walking state and odometry
 
 Add **PrimeBot Q1 Explorer Bundle → loco_state** to see base pose, body-frame twist,
@@ -154,8 +177,8 @@ After a successful stop, the originating card reports `cancelled` to Core using 
 
 Deploy from the web console, which merges [the service fragment](deploy/service.yml) into the
 host's Compose file. One process, `vendor_link.py`, joins the Q1's domain 0 with the SDK
-profile for battery, walking state, and commands from the light, preset and locomotion cards. The
-driver process itself only talks to Core on domain 42 with Core's loopback DDS profile; Fast
+profile for battery, body IMU, walking state, and commands from the light, preset and locomotion
+cards. The driver process itself only talks to Core on domain 42 with Core's loopback DDS profile. Fast
 DDS profiles are process-wide, which is why the two never share a process. If the link
 process dies it is restarted after 5 s, and no request is ever replayed.
 
@@ -195,6 +218,41 @@ timeout 5 ros2 topic echo /aima/hal/bms/state --once
 
 See the [SDK quick start](https://github.com/PrimebotTech/primebot-q1-sdk/blob/main/docs/zh/SDK快速入门与集成指南.md)
 and [interface reference](https://github.com/PrimebotTech/primebot-q1-sdk/blob/main/docs/zh/接口说明.md).
+
+## Head RGB camera
+
+`camera_rgb` publishes JPEG frames on `/primebot_q1/camera_rgb` as `image/jpeg`
+(`sensor_msgs/msg/CompressedImage`). Open the card's data stream to preview, or connect the output
+to another card. The optical frame is `primebot_q1_head_camera_optical`, and timestamps record
+when the driver receives each frame. This is a single-instance card. `start` schedules capture,
+`stop` releases the capture device, and `info.available` indicates when frames are flowing.
+`info` also reports the dimensions, target frame rate and total published frames.
+Set `camera_rgb.autostart: false` to start manually.
+
+For a single-board deployment, set `Q1_CAMERA_ISP_DEVICE` in the Compose project `.env` to the robot's V4L2 node
+for `rkisp_selfpath`. Check `/sys/class/video4linux/videoN/name` and `dev` for the selected
+node's name and device number before deployment. The [Compose service](deploy/service.yml)
+grants read/write access to exactly that character device as `/dev/q1-camera`. Privileged mode
+is disabled. The driver verifies the mapped device's kernel name before opening it. Set
+`Q1_CAMERA_ISP_TCP=` and leave `Q1_CAMERA_ISP_DEVICE` empty to disable the camera without affecting the other cards.
+
+For a separate Orin running Core, run [the camera relay](deploy/camera-relay.yml) on the Q1.
+Set `Q1_CAMERA_RELAY_IMAGE`, `Q1_CAMERA_ISP_DEVICE`, `Q1_CAMERA_ISP_TCP` (Q1 wired IPv4
+address and port), and `Q1_CAMERA_RELAY_PEER` (Orin wired IPv4 address) in the relay Compose
+environment. The standard Orin image automatically connects to the Q1 on the direct wired link
+used by the SDK, on TCP port 15848. It uses `Q1_ROBOT_IP` as the robot address. Leave
+`Q1_CAMERA_ISP_DEVICE` empty on Orin. Set `Q1_CAMERA_ISP_TCP` to override the relay address or port.
+An explicit local device takes precedence over automatic relay selection. The relay captures
+while the driver is connected.
+The Orin driver publishes JPEG to its local DDS bus. To override the frame rate, set the same
+`Q1_CAMERA_ISP_FPS` on both boards. Set `Q1_CAMERA_ISP_JPEG_QUALITY` on the Q1 relay.
+
+Onboard capture defaults to 15 fps and JPEG quality 80. The GStreamer pipeline drops old raw
+frames before multithreaded scaling and conversion, then encodes the 960×696 source as 640×464 JPEG.
+The capture worker reads complete JPEGs and publishes them directly to DDS. Capture retries
+after one second if the stream fails. Set `camera_rgb.max_width` to limit output width.
+Onboard deployments can override `camera_rgb.isp_fps` and `camera_rgb.isp_jpeg_quality` via
+`Q1_CAMERA_ISP_FPS` and `Q1_CAMERA_ISP_JPEG_QUALITY`. DDS uses `BEST_EFFORT` with publisher depth one.
 
 ## Onboard microphone
 

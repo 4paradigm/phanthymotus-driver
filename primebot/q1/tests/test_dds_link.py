@@ -3,6 +3,8 @@
 Runs inside the driver image (needs the compiled aimdk_msgs):
     Q1_RUN_DDS_TESTS=1 python3 /work/primebot/q1/tests/test_dds_link.py
 """
+import json
+import math
 import os
 import sys
 import threading
@@ -16,6 +18,96 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 @unittest.skipUnless(os.environ.get("Q1_RUN_DDS_TESTS") == "1", "requires the Q1 driver image")
 class DdsLinkTest(unittest.TestCase):
+    def test_imu_from_vendor_to_core(self):
+        from nav_msgs.msg import Odometry
+        from rclpy.node import Node
+        from rclpy.qos import qos_profile_sensor_data
+        from sensor_msgs.msg import Imu
+        from std_msgs.msg import String
+
+        from common.vendor_runtime import DriverBundle, DualDomainROS2
+        from main import build_plugins
+        from imu_source import FULL_IMU, TORSO_ORIENTATION
+
+        ros = DualDomainROS2(93, 94)
+        robot = Node("q1_imu_fixture", context=ros.ctx_robot)
+        canvas = Node("q1_imu_canvas", context=ros.ctx_core)
+        ros.executor_robot.add_node(robot)
+        ros.executor_core.add_node(canvas)
+        full_publisher = robot.create_publisher(Imu, FULL_IMU, qos_profile_sensor_data)
+        torso_publisher = robot.create_publisher(Odometry, TORSO_ORIENTATION, qos_profile_sensor_data)
+        frames = []
+        canvas.create_subscription(String, "/test_q1/state/imu",
+                                   lambda msg: frames.append(json.loads(msg.data)), 1)
+        bundle = DriverBundle(build_plugins({"ros": {"robot_domain_id": 93}}, "test_q1", ros))
+
+        full = Imu()
+        full.header.frame_id = "imu_link"
+        full.header.stamp.sec, full.header.stamp.nanosec = 123, 45
+        full.orientation.w, full.orientation.z = math.sqrt(0.75), 0.5
+        full.linear_acceleration.z = 9.81
+        full.angular_velocity.z = 0.5
+        torso = Odometry()
+        torso.pose.pose.orientation.w = 1.0
+
+        def wait(predicate, publish=lambda: None):
+            end = time.monotonic() + 10
+            while time.monotonic() < end:
+                publish()
+                if frames and predicate(frames[-1]):
+                    return frames[-1]
+                time.sleep(0.05)
+            self.fail(f"Timed out waiting for IMU data; last frame: {frames[-1:]}")
+
+        def publish_both():
+            full_publisher.publish(full)
+            torso_publisher.publish(torso)
+
+        def call(action):
+            return bundle.dispatch("imu", {"action": action})
+
+        try:
+            ros.start_spin()
+            bundle.start_all()
+            definition = next(tool for tool in bundle.get_all_tools() if tool["name"] == "imu")
+            self.assertEqual(definition["type"], "sensor")
+            self.assertEqual(definition["topic_out"], [{"topic": "/test_q1/state/imu", "format": "data/json"}])
+            wait(lambda frame: frame["state"] == "waiting")
+
+            reading = wait(lambda frame: frame["source_topic"] == FULL_IMU, publish_both)
+            self.assertAlmostEqual(reading["quaternion"][0], math.sqrt(0.75))
+            self.assertAlmostEqual(reading["quaternion"][3], 0.5)
+            self.assertAlmostEqual(reading["rpy"][2], math.pi / 3)
+            self.assertEqual(reading["gyroscope"], [0.0, 0.0, 0.5])
+            self.assertEqual(reading["accelerometer"], [0.0, 0.0, 9.81])
+            self.assertEqual(reading["frame_id"], "imu_link")
+            self.assertEqual(reading["source_stamp_ns"], "123000000045")
+
+            reading = wait(lambda frame: frame["source_topic"] == TORSO_ORIENTATION,
+                           lambda: torso_publisher.publish(torso))
+            self.assertEqual(reading["quaternion"], [1.0, 0.0, 0.0, 0.0])
+            self.assertIsNone(reading["gyroscope"])
+            self.assertIsNone(reading["accelerometer"])
+            stale = wait(lambda frame: frame["state"] == "stale")
+            self.assertIsNone(stale["quaternion"])
+
+            self.assertEqual(call("stop")["state"], "idle")
+            time.sleep(0.15)
+            stopped = len(frames)
+            end = time.monotonic() + 0.35
+            while time.monotonic() < end:
+                publish_both()
+                time.sleep(0.05)
+            self.assertEqual(len(frames), stopped)
+            self.assertEqual(call("start")["state"], "running")
+            wait(lambda frame: frame["source_topic"] == FULL_IMU, publish_both)
+            self.assertEqual(call("info")["data"]["state"], "live")
+        finally:
+            bundle.stop_all()
+            ros.shutdown()
+            canvas.destroy_node()
+            robot.destroy_node()
+
     def test_native_speech_uses_vendor_status(self):
         import rclpy
         from rclpy.executors import SingleThreadedExecutor
