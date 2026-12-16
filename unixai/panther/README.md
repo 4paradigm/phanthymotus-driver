@@ -16,7 +16,7 @@ required for discovery.
 
 - Sensors: `joints`/`model`, compact `robot_state`, `battery`, `imu`, `odom`,
   `laser_scan` point cloud, lazy `camera_color`, and lazy `camera_depth`.
-- Actuators: `base_drive`, `arm_control`, `gripper`, `lifting`, and `head`.
+- Actuators: `base_drive`, `arm_control`, `gripper`, `lifting`, `head`, and `head_gesture`.
 - Audio: `mic` publishes `audio/pcm-16k` from the host PulseAudio source;
   `speaker` plays a canvas-connected `audio/pcm-16k` stream through its sink.
 - Media: `vision_capture` takes JPEG photos, records silent MP4 clips, and lists or deletes saved files.
@@ -416,6 +416,19 @@ use radians, so conversion happens only at the robot boundary. The head mapping
 follows physical-robot testing rather than the vendor URDF axis labels:
 `yaw_deg` controls the first head channel (`joint_head0`) and `pitch_deg`
 controls the second (`joint_head1`).
+
+`head_gesture` builds semantic 2-DOF head gestures (`nod`, `shake`, `scan`, and
+`reset`) on top of the same verified head controller and shared `head` resource
+gate as `head`. Every planned waypoint is validated against both the configured
+head bounds and live `/robot_description` limits before motion begins, segments
+use cosine easing scaled so peak velocity stays at or below the configured
+`low_speed_deg_s` / `high_speed_deg_s`, and `/joint_states` freshness plus
+controller active state are re-checked during execution. `x-completion.timeout`
+is derived from the configured worst-case duration so no accepted gesture can
+exceed its completion window. Calling `stop` (or starting a new `head` /
+`head_gesture` motion) cancels any in-flight gesture cleanly. Offline unit tests
+cover planning, limits, arbitration, runtime aborts, and cancellation; physical
+robot validation on the canvas is pending.
 
 `arm_control move` exposes one eight-axis pose. `side=left` and `side=right`
 apply it directly to one arm; `side=both` mirrors it across the sagittal plane

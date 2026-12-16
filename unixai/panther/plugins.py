@@ -3,7 +3,28 @@
 from __future__ import annotations
 
 from common.camera_info import build as build_camera_info
-from contracts import ARM_JOINT_FIELDS, ARM_MAX_SPEED_DEG_S, odom_interface
+from contracts import (
+    ARM_JOINT_FIELDS,
+    ARM_MAX_SPEED_DEG_S,
+    HEAD_GESTURE_ACTIONS,
+    HEAD_GESTURE_CYCLES_DEFAULT,
+    HEAD_GESTURE_CYCLES_MAX,
+    HEAD_GESTURE_CYCLES_MIN,
+    HEAD_GESTURE_NOD_DEFAULT_DEG,
+    HEAD_GESTURE_NOD_MAX_DEG,
+    HEAD_GESTURE_NOD_MIN_DEG,
+    HEAD_GESTURE_SCAN_DEFAULT_DEG,
+    HEAD_GESTURE_SCAN_HOLD_DEFAULT_S,
+    HEAD_GESTURE_SCAN_HOLD_MAX_S,
+    HEAD_GESTURE_SCAN_HOLD_MIN_S,
+    HEAD_GESTURE_SCAN_MAX_DEG,
+    HEAD_GESTURE_SCAN_MIN_DEG,
+    HEAD_GESTURE_SHAKE_DEFAULT_DEG,
+    HEAD_GESTURE_SHAKE_MAX_DEG,
+    HEAD_GESTURE_SHAKE_MIN_DEG,
+    head_gesture_completion_timeout_s,
+    odom_interface,
+)
 from panther_media import ENCODE_TIMEOUT_S, MAX_DURATION_S
 
 
@@ -138,6 +159,8 @@ class ActuatorPlugin:
             self.device.arm({"action": "stop"})
         elif self.name == "head":
             self.device.head({"action": "stop"})
+        elif self.name == "head_gesture":
+            return self.device.head_gesture({"action": "stop"})
         elif self.name == "vision_capture":
             self.device.vision_capture({"action": "stop"})
 
@@ -492,5 +515,79 @@ def build_plugins(config, namespace, device):
             {"actions": ["look", "home"], "timeout": 30}, True,
         )
         plugins.append(ActuatorPlugin(device, "head", "Panther head pan/tilt control using live URDF limits", schema, device.head))
+    if on("head_gesture"):
+        head_cfg = {**enabled.get("head", {}), **enabled.get("head_gesture", {})}
+        low_speed = head_cfg.get("low_speed_deg_s", 10.0)
+        high_speed = head_cfg.get("high_speed_deg_s", 20.0)
+        timeout_s = head_gesture_completion_timeout_s(head_cfg)
+        schema = _action_schema(
+            ["start", "info", "nod", "shake", "scan", "reset", "stop"],
+            {
+                "cycles": {
+                    "type": "integer",
+                    "minimum": HEAD_GESTURE_CYCLES_MIN,
+                    "maximum": HEAD_GESTURE_CYCLES_MAX,
+                    "default": HEAD_GESTURE_CYCLES_DEFAULT,
+                    "description": f"[{HEAD_GESTURE_CYCLES_MIN}, {HEAD_GESTURE_CYCLES_MAX}] gesture repetitions",
+                },
+                "nod_amplitude_deg": {
+                    "type": "number",
+                    "minimum": HEAD_GESTURE_NOD_MIN_DEG,
+                    "maximum": HEAD_GESTURE_NOD_MAX_DEG,
+                    "default": HEAD_GESTURE_NOD_DEFAULT_DEG,
+                    "description": f"[{HEAD_GESTURE_NOD_MIN_DEG:g}, {HEAD_GESTURE_NOD_MAX_DEG:g}] deg; downward nod pitch amplitude",
+                },
+                "shake_amplitude_deg": {
+                    "type": "number",
+                    "minimum": HEAD_GESTURE_SHAKE_MIN_DEG,
+                    "maximum": HEAD_GESTURE_SHAKE_MAX_DEG,
+                    "default": HEAD_GESTURE_SHAKE_DEFAULT_DEG,
+                    "description": f"[{HEAD_GESTURE_SHAKE_MIN_DEG:g}, {HEAD_GESTURE_SHAKE_MAX_DEG:g}] deg; left/right shake yaw amplitude",
+                },
+                "scan_amplitude_deg": {
+                    "type": "number",
+                    "minimum": HEAD_GESTURE_SCAN_MIN_DEG,
+                    "maximum": HEAD_GESTURE_SCAN_MAX_DEG,
+                    "default": HEAD_GESTURE_SCAN_DEFAULT_DEG,
+                    "description": f"[{HEAD_GESTURE_SCAN_MIN_DEG:g}, {HEAD_GESTURE_SCAN_MAX_DEG:g}] deg; left/right scan yaw amplitude",
+                },
+                "scan_hold_s": {
+                    "type": "number",
+                    "minimum": HEAD_GESTURE_SCAN_HOLD_MIN_S,
+                    "maximum": HEAD_GESTURE_SCAN_HOLD_MAX_S,
+                    "default": HEAD_GESTURE_SCAN_HOLD_DEFAULT_S,
+                    "description": f"[{HEAD_GESTURE_SCAN_HOLD_MIN_S:g}, {HEAD_GESTURE_SCAN_HOLD_MAX_S:g}] s; pause on each side during scan",
+                },
+                "speed": {
+                    "type": "string",
+                    "enum": ["low", "high"],
+                    "default": "high",
+                    "description": f"low={low_speed:g} deg/s; high={high_speed:g} deg/s",
+                },
+            },
+            {
+                "nod": {"params": ["cycles", "nod_amplitude_deg", "speed"],
+                        "description": "Nod the head down and back smoothly"},
+                "shake": {"params": ["cycles", "shake_amplitude_deg", "speed"],
+                          "description": "Shake the head left and right, then return home"},
+                "scan": {"params": ["cycles", "scan_amplitude_deg", "scan_hold_s", "speed"],
+                         "description": "Look left and right with pauses, then return home"},
+                "reset": {"params": ["speed"],
+                          "description": "Return the head to its home pose"},
+                "stop": {"params": [], "description": "Cancel the active head gesture"},
+                "start": {"params": [], "description": "Check controller and feedback readiness"},
+                "info": {"params": [], "description": "Read controller and feedback readiness"},
+            },
+            "head",
+            {"actions": list(HEAD_GESTURE_ACTIONS), "timeout": timeout_s},
+            True,
+        )
+        plugins.append(ActuatorPlugin(
+            device,
+            "head_gesture",
+            "Panther semantic head gestures (nod, shake, scan, reset) using live URDF limits",
+            schema,
+            device.head_gesture,
+        ))
     return plugins
 

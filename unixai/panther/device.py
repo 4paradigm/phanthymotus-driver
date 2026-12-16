@@ -24,6 +24,7 @@ from contracts import (
     ARM_JOINT_FIELDS,
     ARM_MAX_SPEED_DEG_S,
     ARM_MIRROR_SIGNS,
+    HEAD_GESTURE_ACTIONS,
     HEAD_JOINTS,
     LEFT_ARM_JOINTS,
     ODOM_MAX_MEASUREMENT_DELAY_MS,
@@ -34,6 +35,8 @@ from contracts import (
     degrees_vector_to_radians,
     finite_number,
     fresh,
+    head_gesture_duration_s,
+    head_gesture_segment_steps,
     head_target_from_degrees,
     intersect_joint_limits,
     json_float,
@@ -41,6 +44,7 @@ from contracts import (
     parse_joint_indices,
     parse_laser_mounts,
     parse_joint_limits,
+    plan_head_gesture,
     populate_switch_request,
     validate_drive,
     validate_joint_target,
@@ -1784,6 +1788,190 @@ class PantherDevice:
             thread.join(timeout=wait_s)
         return {"state": "idle" if not thread or not thread.is_alive() else "stopping",
                 "stopped": True, "reason": reason, "action_id": action_id}
+
+    def head_gesture(self, args: dict) -> dict:
+        action = args.get("action", "nod")
+        if action in ("start", "info"):
+            with self._head_lock:
+                active = ({key: self._head_active[key] for key in
+                           ("action_id", "action", "speed", "speed_deg_s")
+                           if key in self._head_active}
+                          if self._head_active else None)
+            states = self.controller_states()
+            self._require_states(states, {"head_forward_position_controller": "active"})
+            joint_msg, received = self._get("joints")
+            if joint_msg is None or not fresh(received):
+                raise RuntimeError("fresh /joint_states is required for head_gesture")
+            missing = [name for name in HEAD_JOINTS if name not in self._joint_limits]
+            if missing:
+                raise RuntimeError("live URDF limits are required for: " + ", ".join(missing))
+            return {"state": "moving" if active else "ready", "active": active,
+                    "limits_loaded": True, "controllers": states}
+        if action == "stop":
+            return self._stop_head("cancelled_by_request", wait_s=5.0)
+        if action not in HEAD_GESTURE_ACTIONS:
+            raise ValueError(f"unsupported head_gesture action: {action}")
+        self._ensure_motion_ready()
+        self._require_controller("head_forward_position_controller")
+        joint_msg, received = self._get("joints")
+        if joint_msg is None or not fresh(received):
+            raise RuntimeError("fresh /joint_states is required")
+        current = {name: value for name, value in zip(joint_msg.name, joint_msg.position)}
+        start_pos = []
+        for name in HEAD_JOINTS:
+            if name not in current:
+                raise RuntimeError(f"fresh joint state is missing {name}")
+            start_pos.append(finite_number(current[name], f"current.{name}"))
+        missing = [name for name in HEAD_JOINTS if name not in self._joint_limits]
+        if missing:
+            raise RuntimeError("live URDF limits are required for: " + ", ".join(missing))
+
+        plugins_cfg = self._cfg.get("plugins", {})
+        cfg = {**plugins_cfg.get("head", {}), **plugins_cfg.get("head_gesture", {})}
+        waypoints, meta = plan_head_gesture(action, args, cfg)
+
+        yaw_min = float(cfg.get("yaw_min_deg", -90.0))
+        yaw_max = float(cfg.get("yaw_max_deg", 90.0))
+        pitch_min = float(cfg.get("pitch_min_deg", -86.0))
+        pitch_max = float(cfg.get("pitch_max_deg", 20.0))
+        for yaw_rad, pitch_rad, _hold_s in waypoints:
+            yaw_deg = math.degrees(yaw_rad)
+            pitch_deg = math.degrees(pitch_rad)
+            if not yaw_min <= yaw_deg <= yaw_max:
+                raise ValueError(f"yaw_deg {yaw_deg:.2f} must be in [{yaw_min}, {yaw_max}]")
+            if not pitch_min <= pitch_deg <= pitch_max:
+                raise ValueError(f"pitch_deg {pitch_deg:.2f} must be in [{pitch_min}, {pitch_max}]")
+            for name, value in zip(HEAD_JOINTS, (yaw_rad, pitch_rad)):
+                lower, upper = self._joint_limits[name]
+                if not lower <= value <= upper:
+                    raise ValueError(
+                        f"{name} target {math.degrees(value):.2f} deg is outside URDF limit "
+                        f"[{math.degrees(lower):.2f}, {math.degrees(upper):.2f}] deg"
+                    )
+
+        speed_name = meta["speed"]
+        speed_deg_s = finite_number(cfg.get(f"{speed_name}_speed_deg_s"),
+                                    f"{speed_name}_speed_deg_s")
+        if speed_deg_s <= 0:
+            raise ValueError(f"{speed_name}_speed_deg_s must be positive")
+        publish_rate_hz = finite_number(cfg.get("publish_rate_hz", 20.0),
+                                        "publish_rate_hz")
+        if publish_rate_hz <= 0:
+            raise ValueError("publish_rate_hz must be positive")
+
+        estimated_s = head_gesture_duration_s(
+            start_pos, waypoints, math.radians(speed_deg_s), publish_rate_hz
+        )
+        self._stop_head("replaced_by_new_command", wait_s=5.0)
+
+        action_id = str(args.get("action_id") or f"panther_head_gesture_{uuid4().hex[:12]}")
+        active = {
+            "action_id": action_id,
+            "tool": "head_gesture",
+            "action": action,
+            "speed": speed_name,
+            "speed_deg_s": speed_deg_s,
+            "publish_rate_hz": publish_rate_hz,
+            "stop": threading.Event(),
+            "thread": None,
+        }
+        with self._head_lock:
+            if self._head_active is not None:
+                raise RuntimeError("a head motion is already active; call stop first")
+            self._head_active = active
+            thread = threading.Thread(
+                target=self._run_head_gesture,
+                args=(active, start_pos, waypoints, meta),
+                daemon=True,
+                name=f"panther_head_gesture_{action}",
+            )
+            active["thread"] = thread
+            thread.start()
+        response = {
+            "state": "queued",
+            "action_id": action_id,
+            "action": action,
+            "speed": speed_name,
+            "speed_deg_s": speed_deg_s,
+            "waypoints": len(waypoints),
+            "estimated_duration_s": round(estimated_s, 2),
+        }
+        for key in ("cycles", "amplitude_deg", "hold_s"):
+            if key in meta:
+                response[key] = meta[key]
+        return response
+
+    def _check_head_gesture_runtime_ready(self) -> None:
+        joint_msg, received = self._get("joints")
+        if joint_msg is None or not fresh(received):
+            raise RuntimeError("fresh /joint_states lost during head_gesture")
+        controllers, controllers_at = self._get("controllers")
+        if (controllers is not None and fresh(controllers_at, 3.0)
+                and controllers.get("head_forward_position_controller") != "active"):
+            raise RuntimeError("head_forward_position_controller is no longer active")
+
+    def _run_head_gesture(
+        self,
+        active: dict,
+        start: list[float],
+        waypoints: list[tuple[float, float, float]],
+        meta: dict,
+    ) -> None:
+        from std_msgs.msg import Float64MultiArray
+
+        rate = active["publish_rate_hz"]
+        speed_rad_s = math.radians(active["speed_deg_s"])
+        status = "completed"
+        result = {
+            "action": active["action"],
+            "speed": active["speed"],
+            "speed_deg_s": active["speed_deg_s"],
+            "waypoints": len(waypoints),
+            "completed_waypoints": 0,
+        }
+        for key in ("cycles", "amplitude_deg", "hold_s"):
+            if key in meta:
+                result[key] = meta[key]
+        current_cmd = [float(start[0]), float(start[1])]
+        try:
+            for yaw_rad, pitch_rad, hold_s in waypoints:
+                target = [yaw_rad, pitch_rad]
+                steps, _ = head_gesture_segment_steps(current_cmd, target, speed_rad_s, rate)
+                for index in range(1, steps + 1):
+                    if active["stop"].wait(1.0 / rate):
+                        status = "cancelled"
+                        break
+                    self._check_head_gesture_runtime_ready()
+                    alpha = 0.5 * (1.0 - math.cos(math.pi * index / steps))
+                    message = Float64MultiArray()
+                    message.data = [
+                        a + (b - a) * alpha for a, b in zip(current_cmd, target)
+                    ]
+                    self._head_pub.publish(message)
+                if status != "completed":
+                    break
+                current_cmd = target
+                if hold_s > 0.0:
+                    deadline = time.monotonic() + hold_s
+                    while True:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0.0:
+                            break
+                        if active["stop"].wait(min(0.1, remaining)):
+                            status = "cancelled"
+                            break
+                        self._check_head_gesture_runtime_ready()
+                if status != "completed":
+                    break
+                result["completed_waypoints"] += 1
+        except Exception as exc:
+            status = "error"
+            result["error"] = f"{type(exc).__name__}: {exc}"
+        finally:
+            with self._head_lock:
+                if self._head_active is active:
+                    self._head_active = None
+            _notify_completion(active["action_id"], status, result, "head_gesture")
 
     def camera_info(self, kind):
         card = "camera_color" if kind == "rgb" else "camera_depth"
