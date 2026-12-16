@@ -264,7 +264,7 @@ class PiperRuntime:
             return self.driver
         return self.planner_drivers.get(serial)
 
-    def connected(self, *, cancel_event=None, planner_serial=None):
+    def connected(self, *, cancel_event=None, planner_serial=None, retry=False):
         import fcntl
 
         # The monitor and arm_control keep their original receiver. A planner
@@ -278,8 +278,9 @@ class PiperRuntime:
             if driver is None:
                 serial = planner_serial or self.config.get("usb_serial")
                 # A gs_usb open resets the adapter. Do not let the background
-                # monitor repeat a failed planner probe every two seconds.
-                if serial in self.planner_usb_errors:
+                # monitor repeat a failed planner probe every two seconds; a
+                # deliberate card action may retry once past the sticky error.
+                if serial in self.planner_usb_errors and not retry:
                     raise RuntimeError(self.planner_usb_errors[serial])
                 if cancel_event is not None and cancel_event.is_set():
                     raise RuntimeError("Connection cancelled")

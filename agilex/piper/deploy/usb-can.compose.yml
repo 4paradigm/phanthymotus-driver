@@ -1,6 +1,0 @@
-# Optional overlay for Linux userspace candleLight. Pass only the selected
-# adapter. The runtime also matches its serial before opening CAN.
-services:
-  agilex-piper:
-    devices:
-      - "${PIPER_USB_CAN_DEVICE:?Set the selected /dev/bus/usb/BBB/DDD device}:${PIPER_USB_CAN_DEVICE}:rw"

@@ -1,7 +1,6 @@
 """MoveIt 2 pose planner card for USB-connected PiPER arms."""
 
 import math
-import os
 import threading
 import time
 
@@ -11,6 +10,10 @@ from agilex.piper.mac_can import linux_adapters
 
 POSE_FIELDS = ('x', 'y', 'z', 'roll', 'pitch', 'yaw')
 JOINT_NAMES = tuple(f'joint{i}' for i in range(1, 7))
+# Joint, motor and status frames a powered PiPER streams on its CAN bus. The
+# dropdown probe treats one of these as proof of a connected arm; other CAN
+# traffic never lists a port.
+PIPER_FEEDBACK_IDS = frozenset((0x2A1, 0x2A5, 0x2A6, 0x2A7, *range(0x261, 0x267)))
 
 
 def _finite_number(value, name):
@@ -82,9 +85,13 @@ def planner_settings(config):
                   end_effector_links=links,
                   action_name=_name(raw.get('action_name', '/move_action'), 'action_name'),
                   planning_time=_finite_number(raw.get('planning_time', 5), 'planning_time'),
-                  execution_timeout=_finite_number(raw.get('execution_timeout', 60), 'execution_timeout'))
+                  execution_timeout=_finite_number(raw.get('execution_timeout', 60), 'execution_timeout'),
+                  max_path_radius_deg=_finite_number(raw.get('max_path_radius_deg', 12), 'max_path_radius_deg'),
+                  domain_id=int(config.get('ros', {}).get('robot_domain_id', 0)))
     if not 0.1 <= values['planning_time'] <= 30 or not 1 <= values['execution_timeout'] <= 300:
         raise ValueError('planning_time 必须在 [0.1,30] 秒，execution_timeout 必须在 [1,300] 秒')
+    if not 1 <= values['max_path_radius_deg'] <= 180:
+        raise ValueError('max_path_radius_deg 必须在 [1,180] 度')
     return values
 
 
@@ -97,17 +104,37 @@ class MoveItBackend:
     accept_timeout, cancel_timeout, terminal_timeout = 5, 3, 10
 
     def __init__(self, ros2, settings):
+        import rclpy
         from rclpy.action import ActionClient
+        from rclpy.context import Context
+        from rclpy.executors import SingleThreadedExecutor
         from rclpy.node import Node
         from moveit_msgs.action import MoveGroup
 
         self.ros2, self.settings = ros2, settings
-        self.node = Node('piper_motion_planner', context=ros2.ctx_robot,
+        # A dedicated single-context executor. Sharing the driver process's
+        # multi-context executor reliably drops move_group's action responses
+        # on ARM64: the goal is accepted and the plan computed, but the
+        # response never routes back to this client (verified live on the
+        # bench 2026-12-16; a minimal same-container service pair passes, so
+        # the two same-domain rclpy contexts in one process are the trigger).
+        # The context is pinned to the move_group child's domain.
+        self.context = Context()
+        rclpy.init(context=self.context, domain_id=int(settings.get('domain_id', 0)))
+        self.node = Node('piper_motion_planner', context=self.context,
                          start_parameter_services=False)
         self.client = ActionClient(self.node, MoveGroup, settings['action_name'])
+        self.executor = SingleThreadedExecutor(context=self.context)
+        self.executor.add_node(self.node)
+        self._closed = False
+        threading.Thread(target=self._spin, daemon=True).start()
         self._lock = threading.RLock()
-        self._inflight = self._cancel_requested = self._unsafe = self._closed = False
-        ros2.executor_robot.add_node(self.node)
+        self._inflight = self._cancel_requested = self._unsafe = False
+
+    def _spin(self):
+        import rclpy
+        while not self._closed and rclpy.ok(context=self.context):
+            self.executor.spin_once(timeout_sec=.1)
 
     _runtime_cancel = None
 
@@ -281,12 +308,16 @@ class MoveItBackend:
         return {'state': 'stopping' if stopping else 'idle', 'operation_stopping': stopping}
 
     def close(self):
+        import rclpy
+
         self._closed = True
         try:
             self.stop()
         finally:
-            self.ros2.executor_robot.remove_node(self.node)
-            self.node.destroy_node()
+            try:
+                self.node.destroy_node()
+            finally:
+                rclpy.shutdown(context=self.context)
 
 
 class PiperMotionPlanner:
@@ -302,37 +333,73 @@ class PiperMotionPlanner:
         self._stop_requested = threading.Event()
         self.usb = self.settings['backend'] == 'bundled'
         self.target_key = 'usb_port' if self.usb else 'arm_side'
-        self.adapters, self.discovery_errors = {}, {}
-        if self.usb and self.settings['enabled']:
-            allowed = os.getenv('PIPER_PLANNER_USB_SERIALS') or runtime.config.get('usb_serial') or ''
-            available = linux_adapters()
-            for serial in dict.fromkeys(filter(None, allowed.split(','))):
-                try:
-                    if serial not in available:
-                        raise RuntimeError('USB-CAN 不可用或序列号重复')
-                    runtime.connected(planner_serial=serial).get_state()
-                    port, bus, address = available[serial]
-                    self.adapters[f'{port}@{serial}'] = (serial, port, bus, address)
-                except Exception as exc:
-                    self.discovery_errors[serial] = str(exc)
-        self.ports = {key: target[1] for key, target in self.adapters.items()}
+        # Dropdown entries are discovered at runtime, not from a deploy-time
+        # allowlist. Each candleLight adapter is opened once and its receiver is
+        # held: on these adapters an open/close cycle kills CAN receive until
+        # the next re-enumeration, and closing removes the bus's only ACK
+        # receiver, which can leave the arms stuck in bus-off. Fresh feedback
+        # on a held receiver is both the liveness proof and the arm's own
+        # connection reused by Run/Reset.
+        self.adapters, self.discovery_errors, self.ports = {}, {}, {}
+        self._connect_failures, self._last_error = {}, {}
+        self._refresh_lock = threading.Lock()
 
-    def _ports(self, errors):
-        # DriverBundle calls get_tools even for Stop. Refresh the dropdown only
-        # on status and motion requests, without reopening disconnected devices.
-        current = linux_adapters() if self.adapters else {}
-        ports = {}
-        for key, (serial, port, bus, address) in self.adapters.items():
-            try:
-                driver = self.runtime.receiver(serial)
-                if driver is None or current.get(serial) != (port, bus, address):
-                    raise RuntimeError('USB 设备已变化，请重新检测并部署')
-                driver.get_state()
-                ports[key] = port
-            except Exception as exc:
-                errors[serial] = str(exc)
-        self.ports = ports
-        return ports
+    CONNECT_RETRY_SECONDS = 30.
+
+    def _ports(self):
+        # DriverBundle calls get_tools even for Stop. Refresh on status and
+        # motion requests: reuse held receivers, open a new one only on first
+        # sight (and after a failure backoff), and drop receivers whose adapter
+        # vanished or went stale so the next sight reconnects cleanly.
+        if not (self.usb and self.settings['enabled']):
+            self.adapters, self.ports = {}, {}
+            return self.ports
+        with self._refresh_lock:
+            current = linux_adapters()
+            now = time.monotonic()
+            ports, adapters, discovery = {}, {}, {}
+            with self.runtime.connection_lock:
+                for serial, entry in sorted(current.items()):
+                    if entry is None:
+                        continue  # Duplicate serial: ambiguous wiring, never listed.
+                    port, bus, address = entry
+                    key = f'{port}@{serial}'
+                    driver = self.runtime.receiver(serial)
+                    held = True
+                    try:
+                        if driver is None or driver.usb_serial != serial:
+                            held = False
+                            if now - self._connect_failures.get(serial, 0.) < self.CONNECT_RETRY_SECONDS:
+                                raise RuntimeError(self._last_error.get(serial, 'USB-CAN 尚未连接成功，稍后重试'))
+                            driver = self.runtime.connected(planner_serial=serial, retry=True)
+                        driver.get_state()  # Fresh held-receiver feedback: a powered, live arm.
+                        adapters[key] = (serial, port, bus, address)
+                        ports[key] = port
+                        self._connect_failures.pop(serial, None)
+                    except Exception as exc:
+                        discovery[serial] = str(exc)
+                        self._connect_failures[serial] = now
+                        self._last_error[serial] = str(exc)
+                        # A stale held receiver never recovers on its own; close
+                        # it so the next refresh reconnects. The main receiver's
+                        # lifecycle belongs to the control cards, leave it alone.
+                        if held and driver is not None and driver is not self.runtime.driver:
+                            self._drop_receiver(serial)
+                for serial in list(self.runtime.planner_drivers):
+                    if serial not in current:
+                        self._drop_receiver(serial)
+            self.adapters, self.discovery_errors, self.ports = adapters, discovery, ports
+            return ports
+
+    def _drop_receiver(self, serial):
+        driver = self.runtime.planner_drivers.get(serial)
+        if driver is None:
+            return
+        try:
+            driver.close()
+        except Exception:
+            pass
+        self.runtime.planner_drivers.pop(serial, None)
 
     def get_tools(self):
         english = getattr(self.runtime, 'interface_language', None) == 'en'
@@ -344,7 +411,7 @@ class PiperMotionPlanner:
                    'start': ([], 'Start the card without motion' if english else '启动卡片；不移动'),
                    'info': ([], 'Read planner status' if english else '查看状态')}
         if self.usb:
-            ports = self.ports
+            ports = self._ports()
             target = {'type': 'string', 'enum': list(ports),
                       'title': 'USB port' if english else '机械臂 USB 端口'}
             if ports:
@@ -416,17 +483,16 @@ class PiperMotionPlanner:
         if not self.settings['enabled']:
             reasons.append('motion_planner 未启用，请核对 MoveIt 配置及 motion_planner.enabled=true')
         if self.usb and not ports:
-            reasons.append('未检测到有效 PiPER 反馈，请核对 USB-CAN 接线并重新部署')
+            reasons.append('未检测到已上电的 PiPER；请核对机械臂电源与 CAN 线，详见 info 返回的 usb_errors')
         return reasons
 
     def info(self):
-        errors = dict(self.discovery_errors)
-        ports = self._ports(errors) if self.usb else None
+        ports = self._ports() if self.usb else None
         reasons = self._blockers(ports)
         return {'state': 'disabled' if reasons else 'ready',
                 'blockers': reasons, 'planner_enabled': self.settings['enabled'],
                 'motion_enabled': getattr(self.runtime, 'motion_enabled', None),
-                **({'usb_ports': list(ports.values()), 'usb_errors': errors}
+                **({'usb_ports': list(ports.values()), 'usb_errors': dict(self.discovery_errors)}
                    if self.usb else {'configured_sides': sorted(self.settings['groups'])}),
                 'moveit_backend': self.settings['backend'],
                 'moveit_action': (self.settings['action_name'] if self.settings['backend'] == 'external'
@@ -451,7 +517,7 @@ class PiperMotionPlanner:
             return result
         if action not in {'run', 'reset'}:
             raise ValueError('运动轨迹规划器仅支持 run/reset/stop_motion/stop/start/info')
-        ports = self._ports({}) if self.usb else None
+        ports = self._ports() if self.usb else None
         reasons = self._blockers(ports)
         if reasons:
             raise RuntimeError(' / '.join(reasons))

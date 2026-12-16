@@ -49,16 +49,23 @@ during discovery. Check `info` for bindings and blockers. Supervised execution r
 `PIPER_MOTION_ENABLED=1`, CAN control and enabled motors. The card never enables motors or changes modes.
 **Collision checks cover one stock PiPER and gripper only.** Other arms, tables and attachments are outside the model.
 
-Map candleLight adapters in the workbench. For Compose, map each `/dev/bus/usb/BBB/DDD` to the same
-container path with rw access and list serials in `PIPER_PLANNER_USB_SERIALS` separated by commas.
-For one adapter use the [USB override](deploy/usb-can.compose.yml) with `PIPER_USB_CAN_DEVICE` and
-`PIPER_USB_CAN_SERIAL`. Arm control and Joints stay on that fixed serial or a separate SocketCAN
-interface set by `PIPER_CAN_INTERFACE`. Select only one of these two fixed bindings.
+The USB-port dropdown is discovered at runtime. Every candleLight adapter visible on the mapped
+USB bus is opened **once** and its receiver is held; fresh feedback on that receiver is the
+liveness proof, so the dropdown lists exactly the ports with a powered, cabled arm. Failed or
+stale receivers are surfaced in `info` `usb_errors` and retried with a backoff. Never cycle
+opens on these adapters: on workbench candleLight units an open/close loop stops CAN receive
+until the next re-enumeration, and dropping the bus's only ACK receiver can leave arms in
+bus-off. Arm control and Joints may stay bound to a fixed serial (`PIPER_USB_CAN_SERIAL`) or a
+SocketCAN interface (`PIPER_CAN_INTERFACE`); the planner picks its own adapter per action.
 
 - Choose a responding USB port on Run or Reset. The saved value binds both topology and serial.
-  Recreate old `arm_side` cards. After reconnection, verify wiring, detect devices again, redeploy and refresh tools.
+  An unplugged arm disappears from the dropdown within the probe interval; after reconnection
+  verify wiring and refresh tools.
 - Run accepts absolute XYZ in metres in `base_link`, RPY in degrees for `link6`, and speed.
-  Reset targets six zero joint angles. Both reject paths exceeding 12° per joint from the start.
+  Reset targets six zero joint angles. Both reject paths exceeding
+  `motion_planner.max_path_radius_deg` per joint from the start (repo default 12°, this
+  deployment 60°). Long paths are also refused — before any command — when the current speed
+  cannot finish them inside the execution budget, so raise the speed percentage for far targets.
 - On first use the driver starts `move_group` with measured joints and gripper width. The controller
   must be idle before planning and execution. SDK interpolation uses 0.5–5°/s and 1–10% SDK speed.
   Segment times are lower bounds. MoveIt velocities and accelerations are ignored.
@@ -143,12 +150,14 @@ credential or site configuration is committed.
 ## Device access and optional camera
 
 `deploy/service.yml` uses host networking for host SocketCAN and loopback DDS,
-with all Linux capabilities dropped and `no-new-privileges`. It grants no host
-`/dev` mount, privileged mode, device wildcard or NET_ADMIN. Configure and bring up
-the CAN interface on the host if using SocketCAN. For a candleLight adapter
-with no host driver attached, use the single-device USB override described
-above. The standard fragment keeps camera permission at 0 and needs no camera
-node to exist.
+with all Linux capabilities dropped and `no-new-privileges`. It maps exactly
+one host `/dev` subtree — `/dev/bus/usb` — so the motion planner can discover
+candleLight USB-CAN adapters at runtime, and a scoped `device_cgroup_rules`
+entry (`c 189:* rmw`) keeps every non-USB device class unreachable. There is
+still no privileged mode, `devices:` entry or NET_ADMIN. Configure and bring
+up the CAN interface on the host if using SocketCAN. The fragment keeps
+camera permission at 0 and needs no camera node to exist; camera access
+continues to require the explicit overrides below.
 
 For camera-enabled deployments, merge `deploy/camera.compose.yml` into the site's
 Compose configuration and set `PIPER_CAMERA_DEVICE` to the explicitly bound color

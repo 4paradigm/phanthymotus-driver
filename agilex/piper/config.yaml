@@ -12,7 +12,11 @@ motion_planner:
   enabled: true
   backend: bundled
   planning_time: 5
-  execution_timeout: 60
+  # Bench arms must reach targets far from the start pose. The conservative
+  # repo default is 12; larger values are checked against the same limits,
+  # follow-error and hold monitoring as every other trajectory.
+  max_path_radius_deg: 60
+  execution_timeout: 120
 # Deployment may narrow these limits; SDK limits always apply as well.
 joint_limits_deg:
   - [-150, 150]

@@ -11,6 +11,15 @@ agilex-piper:
   volumes:
     - /opt/phanthy-motus/data/piper:/opt/phanthy-motus/data/piper
     - /opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro
+    # The motion planner discovers candleLight USB-CAN adapters at runtime and
+    # probes each bus for a powered PiPER, so the whole USB tree is mapped
+    # instead of one pre-selected device node. Camera access is unchanged: it
+    # stays behind PIPER_CAMERA_ENABLED=0 and the explicit camera override.
+    - /dev/bus/usb:/dev/bus/usb
+  # candleLight adapters are char devices on USB major 189. This scoped rule
+  # keeps every other device class unreachable even with the bus tree mapped.
+  device_cgroup_rules:
+    - 'c 189:* rmw'
   environment:
     - ROS_DOMAIN_ID=42
     - RMW_IMPLEMENTATION=rmw_fastrtps_cpp
@@ -19,7 +28,6 @@ agilex-piper:
     - PYTHONUNBUFFERED=1
     - AGENT_CORE_URL=https://localhost:15678
     - PIPER_MOTION_ENABLED=${PIPER_MOTION_ENABLED:-0}
-    - PIPER_PLANNER_USB_SERIALS=${PIPER_PLANNER_USB_SERIALS:-}
     - PIPER_CAN_INTERFACE=${PIPER_CAN_INTERFACE:-}
     - PIPER_USB_CAN_SERIAL=${PIPER_USB_CAN_SERIAL:-}
     # Add camera.compose.yml only when an explicit color V4L2 device is selected.

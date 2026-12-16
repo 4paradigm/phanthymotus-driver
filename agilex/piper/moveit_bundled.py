@@ -13,7 +13,7 @@ from xml.etree import ElementTree
 import yaml
 
 from agilex.piper.intent_motion import checked_state
-from agilex.piper.user_motion import execute_target, require_controller_idle
+from agilex.piper.user_motion import MOVEMENT_TIMEOUT_SECONDS, execute_target, require_controller_idle
 from agilex.piper.motion_planner import JOINT_NAMES, MoveItBackend
 
 
@@ -57,7 +57,7 @@ def move_group_parameters(namespace, resource=RESOURCE):
     }
 
 
-def planned_path(trajectory, start_deg, bounds, *, measured=None):
+def planned_path(trajectory, start_deg, bounds, *, measured=None, max_delta_deg=12):
     names = list(trajectory.joint_names)
     if len(bounds) != 6 or len(names) != len(JOINT_NAMES) or set(names) != set(JOINT_NAMES) or not trajectory.points:
         raise RuntimeError('MoveIt 未返回所选机械臂的六轴轨迹')
@@ -69,9 +69,9 @@ def planned_path(trajectory, start_deg, bounds, *, measured=None):
         degrees = tuple(math.degrees(point.positions[i]) for i in order)
         if not all(low <= value <= high for value, (low, high) in zip(degrees, bounds)):
             raise RuntimeError('MoveIt 轨迹超出部署或 SDK 关节限位')
-        if any(abs(q - ref) > 12 for ref_pose in (start_deg, measured) if ref_pose is not None
+        if any(abs(q - ref) > max_delta_deg for ref_pose in (start_deg, measured) if ref_pose is not None
                for q, ref in zip(degrees, ref_pose)):
-            raise RuntimeError('内置单臂规划每次各轴最多移动 12°，请选择更近的目标')
+            raise RuntimeError(f'内置单臂规划每次各轴最多移动 {max_delta_deg:g}°，请选择更近的目标')
         path.append(degrees)
     if max(abs(value - initial) for value, initial in zip(path[0], start_deg)) > .1:
         raise RuntimeError('MoveIt 轨迹的起点与机械臂反馈不一致')
@@ -112,7 +112,11 @@ def intermediate_joints(driver, path, durations):
 
 class BundledMoveItBackend(MoveItBackend):
     plan_only = True
-    server_timeout = 12
+    # move_group cold-starts lazily at first motion; on Jetson (ARM64) the
+    # pipeline load alone can take ~15 s, so discovery and goal acceptance
+    # need wider windows than the external backend defaults.
+    server_timeout = 20
+    accept_timeout = 30
 
     def __init__(self, runtime, ros2, settings):
         self.runtime = runtime
@@ -184,9 +188,12 @@ class BundledMoveItBackend(MoveItBackend):
         from agilex.piper.mac_can import linux_adapters
 
         serial, port, bus, address = target
+        # The dropdown probe found this arm moments ago; open it now on demand.
         driver = self.runtime.receiver(serial)
-        if driver is None or driver.usb_serial != serial or linux_adapters().get(serial) != (port, bus, address):
-            raise RuntimeError('PiPER USB 设备已变化，请重新部署并选择端口')
+        if driver is None:
+            driver = self.runtime.connected(planner_serial=serial, retry=True)
+        if driver.usb_serial != serial or linux_adapters().get(serial) != (port, bus, address):
+            raise RuntimeError('PiPER USB 设备已变化，请重新检测并选择端口')
         require_controller_idle(driver)
         if not driver.stationary():
             raise RuntimeError('机械臂必须静止才能开始规划')
@@ -241,13 +248,18 @@ class BundledMoveItBackend(MoveItBackend):
         require_controller_idle(driver)
         if max(abs(value - initial) for value, initial in zip(actual, start)) > .5:
             raise RuntimeError('规划期间机械臂位置发生变化，请重新执行')
-        path = planned_path(trajectory, start, driver.joint_bounds_deg(), measured=actual)
+        path = planned_path(trajectory, start, driver.joint_bounds_deg(), measured=actual,
+                            max_delta_deg=self.settings['max_path_radius_deg'])
         # Start interpolation from measured feedback so small planning drift
         # cannot turn into an instantaneous first step.
         path[0] = actual
         durations = segment_times(trajectory.points, path, max(.5, self.speed_percent / 20.))
-        if sum(durations) + .5 > self.deadline - time.monotonic():
-            raise TimeoutError('轨迹超过执行时间限制，未下发运动指令')
+        # execute_target owns a hard 60 s movement budget. Refuse here, before
+        # any command, what that budget could only abandon mid-air.
+        budget = min(self.deadline - time.monotonic(), MOVEMENT_TIMEOUT_SECONDS - 5)
+        if sum(durations) + .5 > budget:
+            raise RuntimeError('按当前速度执行需 %.0f 秒，超过 %.0f 秒预算；请提高速度百分比或选择更近的目标，未下发运动指令'
+                               % (sum(durations) + .5, budget))
         traversed = any(abs(goal - q) > .05 for point in path[1:] for goal, q in zip(point, actual))
         if traversed:
             outcome = execute_target(

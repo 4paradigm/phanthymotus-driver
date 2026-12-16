@@ -71,6 +71,22 @@ def test_settings_require_literal_enable_and_six_reset_joints():
     assert planner_settings(config())['groups'] == {'left': 'arm_left', 'right': 'arm_right'}
 
 
+@pytest.mark.parametrize('bad', [0, -5, 181, True, '12'])
+def test_path_radius_setting_stays_a_bounded_number(bad):
+    with pytest.raises(ValueError, match='max_path_radius_deg'):
+        planner_settings(config(max_path_radius_deg=bad))
+
+
+def test_bundled_settings_carry_radius_and_fixed_frame():
+    parsed = planner_settings({'motion_planner': {'enabled': True, 'backend': 'bundled'}})
+    assert parsed['max_path_radius_deg'] == 12
+    assert parsed['base_frame'] == 'base_link'
+    assert parsed['groups'] == {'arm': 'arm'}
+    assert parsed['end_effector_links'] == {'arm': 'link6'}
+    radius = planner_settings(config(max_path_radius_deg=60))
+    assert radius['max_path_radius_deg'] == 60
+
+
 @pytest.mark.parametrize('key, value', [('base_frame', None), ('action_name', False)])
 def test_invalid_ros_names_are_not_coerced_to_strings(key, value):
     with pytest.raises(ValueError, match=key):
@@ -486,47 +502,129 @@ def test_motion_uses_execute_without_an_extra_confirmation(action):
     assert planner.dispatch(action, POSE)['state'] == 'completed'
 
 
-def test_bundled_planner_filters_and_routes_by_usb_port(monkeypatch):
+def test_bundled_planner_discovers_and_routes_by_usb_port(monkeypatch):
     import yaml
 
     config = yaml.safe_load((PIPER / 'config.yaml').read_text(encoding='utf-8'))
-    monkeypatch.delenv('PIPER_PLANNER_USB_SERIALS', raising=False)
+    monkeypatch.setattr('agilex.piper.motion_planner.linux_adapters', lambda: {})
     planner = plugin(config)
     assert planner.info()['state'] == 'disabled'
     with pytest.raises(RuntimeError, match='PiPER'):
         planner.dispatch('reset', {'speed_percent': 2})
 
-    adapters = {s: (f'1-2.2.{i}', 1, i) for i, s in enumerate('ABCDE', 1)}
+    adapters = {f'S{i}': (f'1-2.2.{i}', 1, i) for i in range(1, 6)}
     monkeypatch.setattr('agilex.piper.motion_planner.linux_adapters', lambda: adapters)
-    monkeypatch.setenv('PIPER_PLANNER_USB_SERIALS', 'A,B,C,D,MISSING')
-    def connected(self, planner_serial):
-        if planner_serial == 'B':
-            raise RuntimeError('no frames')
-        return SimpleNamespace(get_state=lambda: object(), usb_serial=planner_serial)
-    monkeypatch.setattr(UnifiedControlPlugin, 'connected', connected)
-    monkeypatch.setattr(UnifiedControlPlugin, 'receiver', connected)
+    drivers = {}
+    connects = []
+
+    def fake_connected(self, *, cancel_event=None, planner_serial=None, retry=False):
+        connects.append(planner_serial)
+        if planner_serial in {'S2', 'S5'}:
+            raise RuntimeError('总线上没有 PiPER 反馈帧')
+        driver = SimpleNamespace(get_state=Mock(return_value=object()),
+                                 usb_serial=planner_serial, close=Mock())
+        drivers[planner_serial] = driver
+        self.planner_drivers[planner_serial] = driver
+        return driver
+
+    monkeypatch.setattr(UnifiedControlPlugin, 'connected', fake_connected)
     planner = plugin(config)
     schema = planner.get_tools()[0]['inputSchema']
     assert 'arm_side' not in schema['properties']
     port = schema['properties']['usb_port']
+    # Only adapters whose held receiver delivers fresh arm feedback are listed.
     assert [item['title'] for item in port['oneOf']] == ['1-2.2.1', '1-2.2.3', '1-2.2.4']
-    assert planner.info()['usb_ports'] == ['1-2.2.1', '1-2.2.3', '1-2.2.4']
+    assert sorted(connects) == ['S1', 'S2', 'S3', 'S4', 'S5']
     for action in ('reset', 'run'):
         assert schema['x-action-params'][action]['params'][0] == 'usb_port'
+    info = planner.info()
+    assert info['usb_ports'] == ['1-2.2.1', '1-2.2.3', '1-2.2.4']
+    assert info['usb_errors'] == {'S2': '总线上没有 PiPER 反馈帧', 'S5': '总线上没有 PiPER 反馈帧'}
+    # Receivers are held: refreshes verify through live feedback, no reopen.
+    planner.get_tools()
+    planner.info()
+    assert sorted(connects) == ['S1', 'S2', 'S3', 'S4', 'S5']
+
     planner.backend = FakeBackend(None, planner.settings)
-    for bad in ({}, {'arm_side': 'left'}, {'usb_port': '1-2.2.3'}, {'usb_port': '1-2.2.3@A'}):
+    for bad in ({}, {'arm_side': 'left'}, {'usb_port': '1-2.2.3'}, {'usb_port': '1-2.2.3@S1'}):
         with pytest.raises(ValueError, match='USB'):
             planner.dispatch('reset', dict(bad, speed_percent=2))
-    args = dict(usb_port=port['enum'][1], speed_percent=2)
+    args = dict(usb_port='1-2.2.3@S3', speed_percent=2)
     assert planner.dispatch('reset', args)['usb_port'] == '1-2.2.3'
-    assert planner.backend.calls[-1] == ('reset', ('C', '1-2.2.3', 1, 3), 2)
-    planner.dispatch('run', dict(args, usb_port=port['enum'][0], x=.2, y=0, z=.1, roll=0, pitch=0, yaw=0))
-    assert planner.backend.calls[-1][1] == ('A', '1-2.2.1', 1, 1)
-    adapters['C'] = ('1-2.2.3', 1, 22)
-    assert 'C' in planner.info()['usb_errors']
-    with pytest.raises(ValueError, match='USB'):
-        planner.dispatch('reset', args)
+    assert planner.backend.calls[-1] == ('reset', ('S3', '1-2.2.3', 1, 3), 2)
+    planner.dispatch('run', dict(args, usb_port='1-2.2.1@S1', x=.2, y=0, z=.1, roll=0, pitch=0, yaw=0))
+    assert planner.backend.calls[-1][1] == ('S1', '1-2.2.1', 1, 1)
     assert len(planner.backend.calls) == 2
+
+
+def test_bundled_planner_drops_stale_and_vanished_receivers(monkeypatch):
+    import yaml
+
+    config = yaml.safe_load((PIPER / 'config.yaml').read_text(encoding='utf-8'))
+    adapters = {f'S{i}': (f'1-2.2.{i}', 1, i) for i in range(1, 6)}
+    monkeypatch.setattr('agilex.piper.motion_planner.linux_adapters', lambda: adapters)
+    drivers = {}
+    connects = []
+
+    def fake_connected(self, *, cancel_event=None, planner_serial=None, retry=False):
+        connects.append(planner_serial)
+        if planner_serial == 'S2':
+            raise RuntimeError('总线上没有 PiPER 反馈帧')
+        driver = SimpleNamespace(get_state=Mock(return_value=object()),
+                                 usb_serial=planner_serial, close=Mock())
+        drivers[planner_serial] = driver
+        self.planner_drivers[planner_serial] = driver
+        return driver
+
+    monkeypatch.setattr(UnifiedControlPlugin, 'connected', fake_connected)
+    planner = plugin(config)
+    assert planner.info()['usb_ports'] == ['1-2.2.1', '1-2.2.3', '1-2.2.4', '1-2.2.5']
+
+    # Liveness failure on a held receiver: close, drop, surface, then back off
+    # instead of hammering the adapter on every refresh.
+    drivers['S3'].get_state = Mock(side_effect=RuntimeError('CAN 帧超时'))
+    info = planner.info()
+    assert 'S3' not in info['usb_ports'] and '1-2.2.3' not in info['usb_ports']
+    assert 'S3' in info['usb_errors'] and 'CAN 帧超时' in info['usb_errors']['S3']
+    drivers['S3'].close.assert_called_once()
+    assert 'S3' not in planner.runtime.planner_drivers
+    before = len(connects)
+    assert 'S3' not in planner.info()['usb_ports']
+    assert len(connects) == before  # retry backoff: no immediate reopen
+
+    # A vanished adapter releases its held receiver.
+    adapters.pop('S4')
+    planner.info()
+    drivers['S4'].close.assert_called_once()
+    assert 'S4' not in planner.runtime.planner_drivers
+    assert '1-2.2.4' not in planner.get_tools()[0]['inputSchema']['properties']['usb_port']['enum']
+
+
+def test_bundled_planner_reuses_a_receiver_bound_to_the_control_cards(monkeypatch):
+    import yaml
+
+    config = yaml.safe_load((PIPER / 'config.yaml').read_text(encoding='utf-8'))
+    adapters = {'SA': ('1-2.2.1', 1, 4), 'SB': ('1-2.2.2', 1, 6)}
+    monkeypatch.setattr('agilex.piper.motion_planner.linux_adapters', lambda: adapters)
+    connects = []
+
+    def fake_connected(self, *, cancel_event=None, planner_serial=None, retry=False):
+        connects.append(planner_serial)
+        raise RuntimeError('总线上没有 PiPER 反馈帧')
+
+    monkeypatch.setattr(UnifiedControlPlugin, 'connected', fake_connected)
+    opened = SimpleNamespace(get_state=Mock(return_value=object()), usb_serial='SB')
+    monkeypatch.setattr(UnifiedControlPlugin, 'receiver', lambda self, serial: opened if serial == 'SB' else None)
+    planner = plugin(config)
+    schema = planner.get_tools()[0]['inputSchema']
+    # SB belongs to the control cards: verified through its live feedback and
+    # never reconnected; SA fails to connect once and backs off (error is
+    # served from the failure cache on immediate refreshes).
+    assert connects == ['SA']
+    assert [item['title'] for item in schema['properties']['usb_port']['oneOf']] == ['1-2.2.2']
+    assert planner.info()['usb_errors']['SA'] == '总线上没有 PiPER 反馈帧'
+    assert connects == ['SA']
+    assert 'SB' not in planner.info()['usb_errors']
 
 
 @pytest.mark.skipif(sys.platform == 'win32', reason='CAN ownership requires fcntl')
@@ -586,6 +684,21 @@ def test_bundled_moveit_checks_the_entire_path_before_commanding():
         planned_path(trajectory, start, bounds)
 
 
+def test_bundled_path_radius_is_configurable():
+    from agilex.piper.motion_planner import JOINT_NAMES
+    from agilex.piper.moveit_bundled import planned_path
+
+    start = (0.,) * 6
+    trajectory = SimpleNamespace(joint_names=list(JOINT_NAMES), points=[
+        SimpleNamespace(positions=start),
+        SimpleNamespace(positions=(math.radians(30), *start[1:])),
+    ])
+    bounds = [(-60., 60.)] * 6
+    assert planned_path(trajectory, start, bounds, max_delta_deg=30)[1][0] == pytest.approx(30.)
+    with pytest.raises(RuntimeError, match='30°'):
+        planned_path(trajectory, start, bounds, max_delta_deg=30., measured=(-1., 0., 0., 0., 0., 0.))
+
+
 @pytest.fixture
 def bundled(monkeypatch):
     from test_piper_intent import FastClock, IntentDriver
@@ -596,6 +709,7 @@ def bundled(monkeypatch):
     monkeypatch.setattr('agilex.piper.moveit_bundled.time', SimpleNamespace(monotonic=clock.now, sleep=clock.sleep))
     backend = BundledMoveItBackend.__new__(BundledMoveItBackend)
     backend.deadline = 10
+    backend.settings = {'max_path_radius_deg': 12}
     backend._cancel_requested = False
     backend.runtime = SimpleNamespace(require_motion_permission=lambda: None)
     driver = backend.driver = IntentDriver()
@@ -655,12 +769,14 @@ def test_untimed_path_obeys_speed_limit_and_rejects_short_deadline(bundled):
         point.time_from_start.nanosec = 0
     backend.speed_percent = 10
     backend.deadline = 5
-    with pytest.raises(TimeoutError):
+    # The refusal happens before any command: a 6 s interpolation can never
+    # fit the execution budget, at any deadline execute_target would grant.
+    with pytest.raises(RuntimeError, match='预算'):
         backend._result(result, 1)
     assert not sdk.calls
-    backend.deadline = 10
+    backend.speed_percent = 100
     backend._result(result, 1)
-    assert 6.5 <= clock.now() < 6.7
+    assert 1.05 <= clock.now() < 1.6
 
 
 def test_bundled_controller_rejection_never_sends_a_followup_hold(bundled):

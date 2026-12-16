@@ -346,6 +346,14 @@ class PiperDriver:
         if not state.teach_status.startswith(("DISABLED", "STOP_RECORDING", "TERMINATE_EXECUTION")):
             raise RuntimeError("示教/轨迹状态未停止，拒绝初始化")
         target = self._bounded_target(base)
+        # Nudge boundary-exact targets 250 mdeg inside the effective limits:
+        # control noise on a target clamped to exactly 0 deg reads as e.g.
+        # -0.017 deg, straddling the limit and tripping out-of-range checks.
+        bounds = self.joint_bounds_deg()
+        target = tuple(
+            round(low * 1000) + 250 if value == round(low * 1000) and (high - low) > .5 else
+            round(high * 1000) - 250 if value == round(high * 1000) and (high - low) > .5 else value
+            for value, (low, high) in zip(target, bounds))
         adjustment = tuple((t-b)/1000 for t,b in zip(target,base))
         if max(map(abs, adjustment)) > 3:
             raise RuntimeError("当前角度超出 SDK 限位超过 3°，需先检查实物姿态")

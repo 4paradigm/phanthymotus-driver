@@ -42,13 +42,16 @@ class PiperDeploymentTests(unittest.TestCase):
         self.assertEqual(self.environment["PIPER_MOTION_ENABLED"], "${PIPER_MOTION_ENABLED:-0}")
         self.assertEqual(self.environment["PIPER_CAMERA_ENABLED"], "0")
 
-    def test_can_service_exposes_no_host_devices_or_elevated_capabilities(self):
+    def test_usb_bus_mapping_is_scoped_and_capabilities_stay_dropped(self):
         self.assertFalse(self.service.get('privileged', False))
         self.assertEqual(self.service['cap_drop'], ['ALL'])
         self.assertFalse(self.service.get('cap_add'))
         self.assertFalse(self.service.get('devices'))
-        self.assertFalse(self.service.get('device_cgroup_rules'))
-        self.assertFalse(any(str(v).split(':', 1)[0] == '/dev' for v in self.service['volumes']))
+        # Runtime arm discovery maps the USB bus tree for candleLight adapters,
+        # guarded by the USB char-device cgroup rule and nothing else.
+        dev_mounts = [v for v in self.service['volumes'] if str(v).split(':', 1)[0].startswith('/dev')]
+        self.assertEqual(dev_mounts, ['/dev/bus/usb:/dev/bus/usb'])
+        self.assertEqual(self.service['device_cgroup_rules'], ['c 189:* rmw'])
         self.assertIn('no-new-privileges:true', self.service['security_opt'])
 
     def test_optional_camera_maps_only_an_explicit_color_device(self):

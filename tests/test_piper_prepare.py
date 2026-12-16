@@ -63,7 +63,9 @@ class PrepareTests(unittest.TestCase):
 
     def test_preview_is_readonly_and_discloses_boundary_adjustment(self):
         plan = self.d.prepare_control()
-        self.assertEqual(plan['boundary_adjustment_deg'], (0, 2, 0, 0, 0, 0))
+        # Boundary-exact targets are nudged 0.25 deg inside the effective
+        # limits so control noise cannot straddle the limit after enabling.
+        self.assertEqual(plan['boundary_adjustment_deg'], (0, 2.25, 0, 0, 0, 0))
         self.assertFalse(plan['executed'])
         self.assertEqual(self.d.arm.calls, [])
 
