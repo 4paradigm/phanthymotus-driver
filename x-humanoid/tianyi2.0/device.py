@@ -8118,6 +8118,7 @@ class LaserScanPlugin:
             "rate_hz": self._poll_hz,
         }
         self._running = False
+        self._stop_event = None
         self._thread = None
 
         self._pub_node = Node("tianyi2_laserscan_pub", context=ros2.ctx_core)
@@ -8153,14 +8154,20 @@ class LaserScanPlugin:
             if self._running:
                 return
             self._running = True
-            self._thread = threading.Thread(target=self._poll_loop, daemon=True)
+            stop_ev = threading.Event()
+            self._stop_event = stop_ev
+            self._thread = threading.Thread(
+                target=self._poll_loop, args=(stop_ev,), daemon=True)
             self._thread.start()
         print("[LaserScanPlugin] polling started")
 
     def stop(self):
         with self._lock:
             self._running = False
+            stop_ev, self._stop_event = self._stop_event, None
             poll_thread, self._thread = self._thread, None
+        if stop_ev is not None:
+            stop_ev.set()
         if poll_thread is not None and poll_thread.is_alive() and poll_thread is not threading.current_thread():
             poll_thread.join(timeout=1.0)
 
@@ -8186,17 +8193,19 @@ class LaserScanPlugin:
                 chunks.append(struct.pack("<fff", mx + d * math.cos(ab), my + d * math.sin(ab), 0.0))
         return struct.pack("<II", 12, len(chunks)) + b"".join(chunks)
 
-    def _poll_loop(self):
+    def _poll_loop(self, stop_ev: threading.Event):
         from array import array
         try:
             from std_msgs.msg import UInt8MultiArray
         except ImportError:
             UInt8MultiArray = None
         period = 1.0 / self._poll_hz
-        while self._running:
+        while not stop_ev.is_set():
             t0 = time.monotonic()
             try:
                 data = self._slamtec.get_laser_scan()
+                if stop_ev.is_set():
+                    break
                 if data and "error" not in data:
                     laser_points = data.get("laser_points", data.get("data", []))
                     if self._points_pub is not None and UInt8MultiArray is not None:
@@ -8207,7 +8216,7 @@ class LaserScanPlugin:
                 pass
             remaining = period - (time.monotonic() - t0)
             if remaining > 0.005:
-                time.sleep(remaining)
+                stop_ev.wait(remaining)
 
     def dispatch(self, action: str, args: dict) -> dict | None:
         if action == "start":

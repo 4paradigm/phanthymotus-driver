@@ -64,3 +64,52 @@ def test_laser_scan_plugin_applies_nonzero_mount_once_and_advertises_identity_re
     # Published points are already in base_link; residual mount must be identity
     # so consumers never apply a non-zero transform twice, while preserving provenance.
     assert iface["mount_to_base"] == {"x": 0.0, "y": 0.0, "yaw": 0.0, "source": "measured"}
+
+
+def test_laser_scan_stop_then_start_while_poll_blocked_does_not_leak_old_thread():
+    import threading
+
+    entered_first = threading.Event()
+    release_first = threading.Event()
+    calls_by_thread: dict[int, int] = {}
+    lock = threading.Lock()
+    first_tid = [None]
+
+    def get_laser_scan():
+        tid = threading.get_ident()
+        with lock:
+            calls_by_thread[tid] = calls_by_thread.get(tid, 0) + 1
+            is_first = first_tid[0] is None
+            if is_first:
+                first_tid[0] = tid
+        if is_first:
+            entered_first.set()
+            release_first.wait(timeout=2.0)
+        return {"laser_points": [{"angle": 0.0, "distance": 1.0, "valid": True}]}
+
+    slamtec = types.SimpleNamespace(get_laser_scan=get_laser_scan)
+    plugin = DEV.LaserScanPlugin({"poll_hz": 20.0}, "nvidia_desktop", _Ros2(), slamtec)
+    published = []
+    plugin._points_pub = types.SimpleNamespace(publish=published.append)
+
+    plugin.start()
+    assert entered_first.wait(timeout=1.0)
+    old_thread = plugin._thread
+
+    # Stop while first poll is blocked, then immediately start a fresh poller.
+    stop_thread = threading.Thread(target=plugin.stop, daemon=True)
+    stop_thread.start()
+    # Wait briefly for stop() to flip _stop_event, then start() a new thread
+    # before releasing the blocked first poll.
+    stop_thread.join(timeout=0.05)
+    plugin.start()
+    new_thread = plugin._thread
+    assert new_thread is not old_thread
+
+    release_first.set()
+    old_thread.join(timeout=1.0)
+    assert not old_thread.is_alive()
+    assert calls_by_thread[first_tid[0]] == 1
+
+    plugin.stop()
+    stop_thread.join(timeout=1.0)

@@ -16,6 +16,8 @@ for p in (str(REPO), str(DRIVER)):
     if p not in sys.path:
         sys.path.insert(0, p)
 
+import test_camera_lifecycle  # noqa: E402
+sys.modules.setdefault("device", test_camera_lifecycle.device)
 import head_servo as HS  # noqa: E402
 from common.control import ControlSink, Verdict  # noqa: E402
 

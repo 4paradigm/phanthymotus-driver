@@ -23,6 +23,7 @@ import threading
 import time
 
 from common.control import ControlSink, parse_descriptor
+from device import _RATED_MOTOR_CURRENT_A
 
 HEAD_CMD_TOPIC = "/head/cmd_pos"
 HEAD_STATUS_TOPIC = "/head/status"
@@ -40,12 +41,14 @@ STATUS_MAX_AGE_S = 1.0
 MAX_HZ = 30.0
 DEFAULT_HZ = 15.0
 
-# Tianyi 2.0 head motor IDs & hardware limits (matching device.py HeadPlugin /
-# _RATED_MOTOR_CURRENT_A; kept local so head_servo stays importable without rclpy).
+# Tianyi 2.0 head motor IDs & rated currents (imported from device._RATED_MOTOR_CURRENT_A).
 MOTOR_ROLL = 1
 MOTOR_PITCH = 2
 MOTOR_YAW = 3
-RATED_HEAD_CURRENT_A = {MOTOR_ROLL: 5.0, MOTOR_PITCH: 5.0, MOTOR_YAW: 5.0}
+RATED_HEAD_CURRENT_A = {
+    mid: _RATED_MOTOR_CURRENT_A[mid]
+    for mid in (MOTOR_ROLL, MOTOR_PITCH, MOTOR_YAW)
+}
 
 # Mechanical hard stops from Tianyi 2.0 head specification.
 HARD_PITCH_MIN_DEG = -25.0

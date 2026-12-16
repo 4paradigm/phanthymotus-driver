@@ -186,7 +186,7 @@ plugins:
       left: [[0.1308, 1.1695], [0.2291, 1.0758], [0.3381, 1.0242], [0.4310, 1.0]]
   laser_scan:
     enabled: true
-    # Slamtec /api/core/slam/v1/laserscan returns points already expressed in the
+    # Slamtec /api/core/system/v1/laserscan returns points already expressed in the
     # Slamtec chassis frame (base_link). Keep the declaration in config.yaml rather
     # than hardcoding a verified source in LaserScanPlugin.
     mount_to_base:
