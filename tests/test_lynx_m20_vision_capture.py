@@ -98,6 +98,8 @@ def test_failed_recording_removes_partial_file(camera, tmp_path, failure):
 def test_stop_before_process_registration(camera, tmp_path, monkeypatch):
     bundle, process, events = camera
     launch = subprocess.Popen
+    remove = Mock(wraps=snapshot_archive.remove_partial)
+    monkeypatch.setattr(snapshot_archive, "remove_partial", remove)
 
     def stop_during_launch(command):
         child = launch(command)
@@ -108,10 +110,30 @@ def test_stop_before_process_registration(camera, tmp_path, monkeypatch):
     process.poll.return_value = None
     reply = bundle.dispatch("vision_capture", {"action": "record_video"})
     bundle.action_response_sent(reply["action_id"])
-    assert events.get(timeout=2)[1] == "cancelled"
+    _, status, result, _ = events.get(timeout=2)
+    assert status == "cancelled" and result["code"] == "RECORD_CANCELLED"
+    remove.assert_called_once_with(Path(process.command[-1]))
     process.terminate.assert_called_once()
     process.wait.assert_called_once()
     subprocess.check_output.assert_not_called()
+    assert not list((tmp_path / "videos").iterdir())
+
+
+def test_stop_during_publish_removes_both_names_once(camera, tmp_path, monkeypatch):
+    bundle, process, events = camera
+    publish = snapshot_archive.publish_file
+    remove = Mock(wraps=snapshot_archive.remove_partial)
+
+    def stop_during_publish(temp, path):
+        publish(temp, path)
+        bundle.dispatch("vision_capture", {"action": "stop"})
+
+    monkeypatch.setattr(snapshot_archive, "publish_file", stop_during_publish)
+    monkeypatch.setattr(snapshot_archive, "remove_partial", remove)
+    reply = bundle.dispatch("vision_capture", {"action": "record_video"})
+    bundle.action_response_sent(reply["action_id"])
+    assert events.get(timeout=2)[1] == "cancelled"
+    assert remove.call_count == 2
     assert not list((tmp_path / "videos").iterdir())
 
 

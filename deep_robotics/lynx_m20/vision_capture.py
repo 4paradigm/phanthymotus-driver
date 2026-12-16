@@ -26,7 +26,7 @@ class M20VisionCapturePlugin:
             "info": ([], "查看录像目录及最近一次录像结果"),
             "start": ([], "启用录像卡"),
             "stop": ([], "取消当前录像"),
-            "record_video": (["duration_s"], "录制前置 RGB 视频，支持 1–30 秒，默认 5 秒"),
+            "record_video": (["duration_s"], f"录制前置 RGB 视频，支持 1–{MAX_DURATION_S} 秒，默认 {DEFAULT_DURATION_S} 秒"),
         }, {
             "duration_s": {"type": "integer", "minimum": 1, "maximum": MAX_DURATION_S,
                            "default": DEFAULT_DURATION_S},
@@ -61,11 +61,10 @@ class M20VisionCapturePlugin:
         path = self._output_dir / "videos" / f"{session.action_id}.mp4"
         path.parent.mkdir(parents=True, exist_ok=True)
         temporary = path.with_name(f".{path.stem}.tmp")
-        session.set_temp_output(temporary)
         try:
             self._encode(session, temporary)
             if session.cancelled:
-                return archive.error("RECORD_CANCELLED", "Video recording was cancelled")
+                return {}  # RecordingSlot supplies the cancellation result.
             duration = self._probe_duration(temporary, session.duration_s)
             size = temporary.stat().st_size
             archive.publish_file(temporary, path)
@@ -74,7 +73,10 @@ class M20VisionCapturePlugin:
                               channel_reply_path=archive.build_channel_path(path, self._output_dir),
                               mime="video/mp4", size=size, recorded_duration_s=duration)
         finally:
-            archive.remove_partial(temporary)
+            if session.cancelled:
+                session.set_temp_output(temporary)
+            else:
+                archive.remove_partial(temporary)
 
     def _encode(self, session, path):
         # Transcode the camera's H.265 stream to H.264 for browser playback.
