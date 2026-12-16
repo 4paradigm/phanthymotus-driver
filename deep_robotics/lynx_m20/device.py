@@ -672,7 +672,7 @@ class M20ChargePlugin:
         return {"state": "published", "topic": self.nodes.config["topics"]["charge"], "value": value}
 
 
-LIGHT_TARGETS = ("front", "rear", "both")
+LIGHT_SWITCHES = {"off": False, "on": True}
 
 
 def _light_reply(reply: object) -> dict:
@@ -719,25 +719,28 @@ def _send_lights(native, front: bool, rear: bool) -> dict:
     }
 
 
+def _light_switch_prop(description: str) -> dict:
+    return {
+        "type": "string",
+        "enum": list(LIGHT_SWITCHES),
+        "default": "off",
+        "description": description,
+    }
+
+
 class M20LightsPlugin:
-    def __init__(self, nodes):
-        self.nodes = nodes
-        self._lock = threading.Lock()
-        self._lamps = {"front": False, "rear": False}
+    def __init__(self, nodes): self.nodes = nodes
 
     def get_tool(self):
         return tool("lights", "actuator", "Lynx M20 front and rear lights control", action_schema(
             {
-                "on": (["target"], "Turn on the selected lamp(s)"),
-                "off": (["target"], "Turn off the selected lamp(s)"),
+                "set": (["front", "rear"], "Set front and rear lamps explicitly"),
+                "all_on": ([], "Turn on both front and rear lamps"),
+                "all_off": ([], "Turn off both front and rear lamps"),
             },
             {
-                "target": {
-                    "type": "string",
-                    "enum": list(LIGHT_TARGETS),
-                    "default": "front",
-                    "description": "Lamp selection: front, rear, or both",
-                },
+                "front": _light_switch_prop("Front lamp: on or off"),
+                "rear": _light_switch_prop("Rear lamp: on or off"),
             },
         ))
 
@@ -747,20 +750,21 @@ class M20LightsPlugin:
     def dispatch(self, action, args):
         if action in ("start", "info"): return {"state": "ready"}
         if action == "stop": return {"state": "idle"}
-        if action not in ("on", "off"):
+        if action == "all_on":
+            return _send_lights(self.nodes.native, True, True)
+        if action == "all_off":
+            return _send_lights(self.nodes.native, False, False)
+        if action != "set":
             raise ValueError(f"Unsupported lights action: {action}")
-        target = args.get("target")
-        if not isinstance(target, str) or target not in LIGHT_TARGETS:
-            raise ValueError("target must be 'front', 'rear', or 'both'")
-        turn_on = action == "on"
-        with self._lock:
-            front = turn_on if target in ("front", "both") else self._lamps["front"]
-            rear = turn_on if target in ("rear", "both") else self._lamps["rear"]
-            result = _send_lights(self.nodes.native, front, rear)
-            if result.get("state") == "acknowledged":
-                self._lamps["front"] = front
-                self._lamps["rear"] = rear
-        return {**result, "target": target}
+        front, rear = args.get("front"), args.get("rear")
+        if (
+            not isinstance(front, str)
+            or front not in LIGHT_SWITCHES
+            or not isinstance(rear, str)
+            or rear not in LIGHT_SWITCHES
+        ):
+            raise ValueError("front and rear must each be 'on' or 'off'")
+        return _send_lights(self.nodes.native, LIGHT_SWITCHES[front], LIGHT_SWITCHES[rear])
 
 
 class M20DevicePlugin:

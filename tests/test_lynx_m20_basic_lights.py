@@ -24,35 +24,33 @@ class LightCardTests(unittest.TestCase):
     def call(self, action, **arguments):
         return self.bundle.dispatch("lights", {"action": action, **arguments})
 
-    def test_on_and_off_preserve_other_lamp_only_after_ack(self):
+    def test_explicit_set_and_all_shortcuts_send_both_vendor_fields(self):
         self.native.request.return_value = _ack(0)
-        res = self.call("on", target="front")
+        front_only = self.call("set", front="on", rear="off")
         self.native.request.assert_called_with(1101, 2, {"Front": 1, "Back": 0})
-        self.assertEqual(("acknowledged", "front", True, False), (res["state"], res["target"], res["requested_front"], res["requested_rear"]))
-        self.assertFalse(res["physical_state_confirmed"])
+        self.assertEqual(("acknowledged", True, False), (front_only["state"], front_only["requested_front"], front_only["requested_rear"]))
+        self.assertFalse(front_only["physical_state_confirmed"])
 
-        self.call("on", target="rear")
+        rear_only = self.call("set", front="off", rear="on")
+        self.native.request.assert_called_with(1101, 2, {"Front": 0, "Back": 1})
+        self.assertEqual((False, True), (rear_only["requested_front"], rear_only["requested_rear"]))
+
+        all_on = self.call("all_on")
         self.native.request.assert_called_with(1101, 2, {"Front": 1, "Back": 1})
+        self.assertEqual(("acknowledged", True, True), (all_on["state"], all_on["requested_front"], all_on["requested_rear"]))
 
-        # Rejected write must not mutate tracked lamp state.
-        self.native.request.return_value = _ack(3)
-        rejected = self.call("off", target="front")
-        self.assertEqual(("rejected", 3), (rejected["state"], rejected["vendor_error_code"]))
-
-        self.native.request.return_value = _ack(0)
-        self.call("off", target="rear")
-        self.native.request.assert_called_with(1101, 2, {"Front": 1, "Back": 0})
-
-        self.call("off", target="both")
+        all_off = self.call("all_off")
         self.native.request.assert_called_with(1101, 2, {"Front": 0, "Back": 0})
+        self.assertEqual(("acknowledged", False, False), (all_off["state"], all_off["requested_front"], all_off["requested_rear"]))
 
-    def test_invalid_action_or_target_sends_no_command(self):
+    def test_invalid_action_or_switch_value_sends_no_command(self):
         for args in (
-            {"action": "on"},
-            {"action": "on", "target": "left"},
-            {"action": "off", "target": True},
-            {"action": "off", "target": None},
-            {"action": "lights", "target": "front"},
+            {"action": "set", "front": "on"},
+            {"action": "set", "front": "true", "rear": "off"},
+            {"action": "set", "front": True, "rear": False},
+            {"action": "set", "front": "off", "rear": 1},
+            {"action": "set", "front": None, "rear": "off"},
+            {"action": "on", "target": "front"},
             {"action": "lights_status"},
         ):
             with self.subTest(args=args):
@@ -69,7 +67,7 @@ class LightCardTests(unittest.TestCase):
         ):
             with self.subTest(items=items):
                 self.native.request.return_value = {"PatrolDevice": {"Type": 1101, "Command": 2, "Items": items}}
-                result = self.call("on", target="front")
+                result = self.call("set", front="on", rear="off")
                 self.assertEqual(expected, result["state"])
                 self.assertFalse(result["physical_state_confirmed"])
 
@@ -77,15 +75,15 @@ class LightCardTests(unittest.TestCase):
             "PatrolDevice": {"Type": 1101, "Command": 2, "Items": {"ErrorCode": 0}},
             "ErrorCode": 9,
         }
-        outer = self.call("on", target="both")
+        outer = self.call("all_on")
         self.assertEqual(("rejected", 9), (outer["state"], outer["vendor_error_code"]))
 
         self.native.request.side_effect = TimeoutError
-        timeout = self.call("on", target="front")
+        timeout = self.call("set", front="on", rear="off")
         self.assertEqual(("unconfirmed", "reply_timeout"), (timeout["state"], timeout["reason"]))
 
         self.native.request.side_effect = OSError("link down")
-        transport = self.call("off", target="both")
+        transport = self.call("all_off")
         self.assertEqual(("unconfirmed", "transport_error"), (transport["state"], transport["reason"]))
 
     def test_schema_and_lifecycle_never_write_lights(self):
@@ -93,13 +91,15 @@ class LightCardTests(unittest.TestCase):
         lights = tools["lights"]
         self.assertEqual("actuator", lights["type"])
         schema = lights["inputSchema"]
-        self.assertEqual(["on", "off"], list(schema["x-action-params"]))
-        self.assertEqual(["target"], schema["x-action-params"]["on"]["params"])
-        self.assertEqual(["target"], schema["x-action-params"]["off"]["params"])
-        target_prop = schema["properties"]["target"]
-        self.assertEqual("string", target_prop["type"])
-        self.assertEqual(["front", "rear", "both"], target_prop["enum"])
-        self.assertEqual("front", target_prop["default"])
+        self.assertEqual(["set", "all_on", "all_off"], list(schema["x-action-params"]))
+        self.assertEqual(["front", "rear"], schema["x-action-params"]["set"]["params"])
+        self.assertEqual([], schema["x-action-params"]["all_on"]["params"])
+        self.assertEqual([], schema["x-action-params"]["all_off"]["params"])
+        for prop_name in ("front", "rear"):
+            prop = schema["properties"][prop_name]
+            self.assertEqual("string", prop["type"])
+            self.assertEqual(["off", "on"], prop["enum"])
+            self.assertEqual("off", prop["default"])
 
         self.assertEqual("ready", self.call("start")["state"])
         self.assertEqual("ready", self.call("info")["state"])
