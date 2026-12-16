@@ -13,7 +13,7 @@ from urllib.request import parse_http_list, parse_keqv_list
 import requests
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "deep_robotics/lynx_m20"))
-from hikvision_audio import AudioSession, HikvisionTransport, CHANNEL, pcm_to_ulaw, ulaw_to_pcm
+from hikvision_audio import AudioSession, HikvisionTransport, CHANNEL, pcm_to_ulaw
 
 ORIGINAL = (b"<TwoWayAudioChannel><enabled>false</enabled>"
             b"<audioCompressionType>G.711ulaw</audioCompressionType>"
@@ -34,7 +34,7 @@ def until(predicate, timeout=4):
 
 @contextmanager
 def device_server():
-    state = SimpleNamespace(config=ORIGINAL, opens=0, closes=0, rx=0,
+    state = SimpleNamespace(config=ORIGINAL, opens=0, closes=0,
                             tx=[], end=threading.Event(), challenges=0)
 
     class Handler(BaseHTTPRequestHandler):
@@ -81,40 +81,27 @@ def device_server():
                 return self.reply(CAPS)
             if self.path == CHANNEL:
                 return self.reply(state.config)
-            assert self.path == CHANNEL + "/audioData"
-            state.rx += 1
-            self.send_response(200)
-            self.send_header("Content-Type", "audio/basic")
-            self.send_header("Transfer-Encoding", "chunked")
-            self.end_headers()
-            try:
-                while not state.end.wait(.02):
-                    data = bytes([160]) * 160
-                    self.wfile.write(b"a0\r\n" + data + b"\r\n")
-                    self.wfile.flush()
-                    if state.rx == 1:
-                        # End the first real HTTP stream to exercise the reconnect path.
-                        self.wfile.write(b"0\r\n\r\n")
-                        self.wfile.flush()
-                        break
-            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
-                pass
+            raise AssertionError(self.path)
 
         def do_PUT(self):
             if not self.authorized():
                 return
             if self.path == CHANNEL + "/audioData":
-                assert self.headers.get("Transfer-Encoding") == "chunked"
+                assert self.headers.get("Content-Length") == "0"
+                assert self.headers.get("Transfer-Encoding") is None
                 frames = []
                 state.tx.append(frames)
-                while True:
-                    size = int(self.rfile.readline().strip(), 16)
-                    if not size:
-                        self.rfile.readline()
+                self.send_response(200)
+                self.send_header("Content-Length", "0")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.close_connection = True
+                while not state.end.is_set():
+                    data = self.rfile.read(160)
+                    if not data:
                         break
-                    frames.append(self.rfile.read(size))
-                    assert self.rfile.read(2) == b"\r\n"
-                return self.reply(b"")
+                    frames.append(data)
+                return
             data = self.rfile.read(int(self.headers.get("Content-Length", 0)))
             if self.path == CHANNEL:
                 state.config = data
@@ -149,42 +136,23 @@ def device_server():
         worker.join(2)
 
 
-def test_http_duplex_reconnect_independent_stops_and_no_pcm_replay():
+def test_speaker_sends_unframed_g711_and_restores_device_configuration():
     with device_server() as (state, audio):
-        captured = []
         try:
-            audio.start("rx", captured.append)
             audio.start("tx")
-            until(lambda: state.rx >= 2 and len(captured) >= 4 and state.tx)
-            assert captured[0] == ulaw_to_pcm(bytes([160]) * 160)
-            assert struct.unpack("<h", captured[0][:2])[0] != 0
-            assert audio.info("rx")["reconnect_attempts"] == 1
+            until(lambda: bool(state.tx))
             first = struct.pack("<h", 1000) * 320
-            second = struct.pack("<h", 3000) * 320
+            second = struct.pack("<h", -3000) * 320
             assert audio.offer(first)
             assert audio.offer(second)
             until(lambda: pcm_to_ulaw(second) in state.tx[0])
             played = [frame for frame in state.tx[0] if frame != b"\xff" * 160]
             assert played == [pcm_to_ulaw(first), pcm_to_ulaw(second)]
-            audio.stop("rx")
-            stopped_count = len(captured)
-            assert audio.info("tx")["session_open"]
-            assert state.closes == 0
+            assert all(len(frame) == 160 for frame in state.tx[0])
             audio.stop("tx")
-            assert len(captured) == stopped_count
-            assert not audio.info("tx")["session_open"]
-            assert state.config == ORIGINAL and state.opens == state.closes == 1
-            audio.start("rx", captured.append)
-            audio.start("tx")
-            until(lambda: len(state.tx) == 2 and len(state.tx[1]) >= 3)
-            assert all(frame == b"\xff" * 160 for frame in state.tx[1])
-            audio.stop("tx")
-            previous = len(captured)
-            until(lambda: len(captured) > previous)
-            assert state.closes == 1
-            audio.stop("rx")
-            assert state.config == ORIGINAL and state.opens == state.closes == 2
-            assert state.challenges >= 4
+            assert audio.info("tx")["state"] == "idle"
+            assert audio.info("tx")["last_error"] is None
+            assert state.opens == state.closes == 1
+            assert state.config == ORIGINAL
         finally:
-            audio.stop("rx")
             audio.stop("tx")

@@ -1,4 +1,4 @@
-"""Shared opt-in HIKMICRO audio transport and per-direction lifecycle.
+"""Opt-in HIKMICRO speaker transport and playback lifecycle.
 
 The Driver owns one instance per configured device/channel. No network access
 occurs at construction. PCM is the existing Core mono 16 kHz S16_LE contract.
@@ -6,19 +6,18 @@ occurs at construction. PCM is the existing Core mono 16 kHz S16_LE contract.
 from __future__ import annotations
 
 import ipaddress
-import json
 import queue
 import ssl
 import struct
 import threading
 import time
 import xml.etree.ElementTree as ET
-from pathlib import Path, PurePosixPath
 
 from requests import exceptions as http_errors
 from requests.adapters import HTTPAdapter
 
 from audio_common import FRAME_BYTES
+from hikvision_client import credentials_from_config, tls_settings
 
 
 class DeviceTLSAdapter(HTTPAdapter):
@@ -57,29 +56,16 @@ def _encode(sample):
     return ((segment << 4) | ((x >> (segment + 3)) & 15)) ^ mask
 
 
-def _decode(value):
-    value = (~value) & 255
-    sample = (((value & 15) << 3) + 132) << ((value & 112) >> 4)
-    return 132 - sample if value & 128 else sample - 132
-
-
-def pcm_to_ulaw(pcm):
+def pcm_to_ulaw(pcm, *, volume=100):
     if len(pcm) != FRAME_BYTES:
         raise ValueError("expected 20 ms Core PCM frame")
+    if volume == 0:
+        return b"\xff" * WIRE_BYTES
     samples = struct.unpack("<320h", pcm)
-    return bytes(_encode((samples[i] + samples[i+1]) // 2) for i in range(0, 320, 2))
-
-
-def ulaw_to_pcm(data):
-    if len(data) != WIRE_BYTES:
-        raise ValueError("expected 20 ms G.711 frame")
-    samples = [_decode(v) for v in data]
-    # Linear interpolation; the final sample is held at the frame boundary.
-    output = []
-    for i, value in enumerate(samples):
-        following = samples[min(i+1, len(samples)-1)]
-        output.extend((value, (value + following) // 2))
-    return struct.pack("<320h", *output)
+    mono = ((samples[i] + samples[i+1]) // 2 for i in range(0, 320, 2))
+    if volume != 100:
+        mono = (int(sample * volume / 100) for sample in mono)
+    return bytes(map(_encode, mono))
 
 
 def _name(node):
@@ -103,29 +89,12 @@ class HikvisionTransport:
     def _session(self):
         import requests
         from requests.auth import HTTPDigestAuth
-        secret_file = PurePosixPath(self.config.get("credential_file") or "/run/secrets/m20_hikvision.json")
-        if not secret_file.is_absolute() or secret_file.parent != PurePosixPath("/run/secrets"):
-            raise ValueError("credential_file must be in /run/secrets")
-        with Path(str(secret_file)).open("rb") as handle:
-            raw = handle.read(8193)
-        if len(raw) > 8192:
-            raise ValueError("invalid credential file")
-        pair = json.loads(raw)
-        if not isinstance(pair, dict):
-            raise ValueError("invalid device credentials")
-        values = (pair.get("username"), pair.get("password"))
-        if not all(isinstance(v, str) and v for v in values):
-            raise ValueError("invalid device credentials")
+        values = credentials_from_config(self.config)
         session = requests.Session()
         session.trust_env = False
         session.auth = HTTPDigestAuth(*values)
         if self.config.get("scheme", "https") == "https":
-            ca_file = PurePosixPath(self.config.get("tls_ca_file") or "")
-            name = self.config.get("tls_server_name")
-            if (not ca_file.is_absolute() or ca_file.parent != PurePosixPath("/run/secrets")
-                    or not isinstance(name, str) or not name or len(name) > 253
-                    or any(char in name for char in "/\\:@?#\r\n")):
-                raise ValueError("HTTPS requires mounted device certificate and TLS name")
+            name, ca_file = tls_settings(self.config, require_ca=True)
             session.verify = str(ca_file)
             host = str(ipaddress.IPv4Address(self.config.get("host", "10.21.31.64")))
             session.mount(f"https://{host}/", DeviceTLSAdapter(name))
@@ -222,22 +191,6 @@ class HikvisionTransport:
         self.control.close()
         self.control = None
 
-    def receive(self, stop, emit):
-        with self._session() as session:
-            with self._request(session, "GET", CHANNEL + "/audioData", stream=True) as response:
-                if response.status_code != 200 or not response.headers.get("Content-Type", "").lower().startswith(("audio/", "application/octet-stream")):
-                    raise OSError("audio input rejected")
-                buffer = bytearray()
-                for chunk in response.iter_content(chunk_size=WIRE_BYTES):
-                    if stop.is_set():
-                        return
-                    buffer.extend(chunk)
-                    while len(buffer) >= WIRE_BYTES and not stop.is_set():
-                        emit(bytes(buffer[:WIRE_BYTES]))
-                        del buffer[:WIRE_BYTES]
-        if not stop.is_set():
-            raise AudioStreamEnded("audio input ended unexpectedly")
-
     def transmit(self, stop, frame):
         import requests
         with self._session() as session:
@@ -253,8 +206,14 @@ class HikvisionTransport:
                     yield frame()
                     deadline = max(deadline + .02, time.monotonic())
             request = requests.Request("PUT", self.base + CHANNEL + "/audioData", data=frames(),
-                                       headers={"Content-Type": "application/octet-stream"})
+                                       headers={"Content-Type": "application/octet-stream",
+                                                "Content-Length": "0"})
             prepared = session.prepare_request(request)
+            # This device consumes continuous G.711 bytes on its direct ISAPI
+            # connection. HTTP chunk delimiters would become audible payload.
+            # Retain the device's zero-length streaming header used in the
+            # physical playback probe; never send both framing headers.
+            prepared.headers.pop("Transfer-Encoding", None)
             try:
                 with session.send(prepared, timeout=(2, 3), allow_redirects=False, stream=True) as response:
                     if response.status_code != 200:
@@ -271,14 +230,15 @@ class HikvisionTransport:
 
 
 class AudioSession:
-    """Single session owner, separate RX/TX leases; fail closed on cleanup errors."""
+    """Single owner of the playback session; fail closed on cleanup errors."""
 
     def __init__(self, transport):
         self.transport = transport
         self._api = threading.RLock()
         self._lock = threading.RLock()
         self._workers = {}
-        self._stats = {d: self._initial() for d in ("rx", "tx")}
+        self._stats = self._initial()
+        self._tx_volume = 100
         self._open = False
         self._cleanup_error = None
 
@@ -291,10 +251,23 @@ class AudioSession:
                 "reconnect_attempts": 0}
 
     def info(self, direction):
+        if direction != "tx":
+            raise ValueError("speaker playback only")
         with self._lock:
-            return {**self._stats[direction], "backend": "hikvision",
+            return {**self._stats, "backend": "hikvision",
                     "session_open": self._open, "session_error": self._cleanup_error,
                     "cleanup_failures": list(getattr(self.transport, "cleanup_failures", []))}
+
+    def get_volume(self):
+        with self._lock:
+            return self._tx_volume
+
+    def set_volume(self, volume):
+        if type(volume) is not int or not 0 <= volume <= 100:
+            raise ValueError("音量必须是 0 到 100 的整数")
+        with self._lock:
+            self._tx_volume = volume
+            return self._tx_volume
 
     def _close_if_idle(self):
         if self._workers or not self._open:
@@ -306,9 +279,9 @@ class AudioSession:
         except Exception as exc:
             self._cleanup_error = type(exc).__name__
 
-    def start(self, direction, emit=None, *, cancelled=None):
-        if direction not in ("rx", "tx") or (direction == "rx" and not callable(emit)):
-            raise ValueError("invalid audio direction")
+    def start(self, direction, *, cancelled=None):
+        if direction != "tx":
+            raise ValueError("speaker playback only")
         with self._api, self._lock:
             if cancelled is not None and cancelled.is_set():
                 return self.info(direction)
@@ -332,30 +305,23 @@ class AudioSession:
             if cancelled is not None and cancelled.is_set():
                 self._close_if_idle()
                 return self.info(direction)
-            self._stats[direction] = self._initial()
-            self._stats[direction]["state"] = "starting"
+            self._stats = self._initial()
+            self._stats["state"] = "starting"
             cancel = threading.Event()
             pending = queue.Queue(maxsize=MAX_QUEUE_FRAMES)
             thread = threading.Thread(target=self._run,
-                                      args=(direction, cancel, pending, emit),
+                                      args=(direction, cancel, pending),
                                       name="m20-audio-"+direction, daemon=True)
             self._workers[direction] = (thread, cancel, pending)
             thread.start()
             return self.info(direction)
 
-    def _run(self, direction, cancel, pending, emit):
-        state = self._stats[direction]
+    def _run(self, direction, cancel, pending):
+        state = self._stats
         def counted():
             state["state"] = "running"
             state["frames"] += 1
             state["last_frame_at"] = time.time()
-
-        def receive(data):
-            if not cancel.is_set():
-                emit(ulaw_to_pcm(data))
-                with self._lock:
-                    if not cancel.is_set():
-                        counted()
 
         def frame():
             with self._lock:
@@ -371,7 +337,7 @@ class AudioSession:
                             continue
                         state["max_queue_wait_ms"] = max(state["max_queue_wait_ms"], round(age * 1000))
                         counted()
-                        return pcm_to_ulaw(chunk)
+                        return pcm_to_ulaw(chunk, volume=self._tx_volume)
             return b"\xff" * WIRE_BYTES
 
         try:
@@ -379,18 +345,14 @@ class AudioSession:
                 if cancel.is_set():
                     break
                 try:
-                    if direction == "rx":
-                        end = self.transport.receive(cancel, receive)
-                    else:
-                        end = self.transport.transmit(cancel, frame)
+                    end = self.transport.transmit(cancel, frame)
                     if not cancel.is_set():
                         raise AudioStreamEnded("audio worker ended unexpectedly")
                     state["transport_end"] = end
                     break
                 except (AudioStreamEnded, http_errors.ConnectionError, http_errors.Timeout,
-                        http_errors.ChunkedEncodingError) as exc:
-                    if isinstance(exc, http_errors.SSLError):
-                        raise
+                        http_errors.ChunkedEncodingError):
+                    # The device may close an established TX stream without a reply.
                     if cancel.is_set():
                         break
                     if attempt == 2:
@@ -421,7 +383,7 @@ class AudioSession:
             item = self._workers.get("tx")
             if not item or item[1].is_set():
                 return False
-            state = self._stats["tx"]
+            state = self._stats
             if not pcm or len(pcm) % 2 or len(pcm) > 6400:
                 state["chunks_rejected"] += 1
                 return False
@@ -442,22 +404,24 @@ class AudioSession:
             return True
 
     def stop(self, direction):
+        if direction != "tx":
+            raise ValueError("speaker playback only")
         with self._api:
             with self._lock:
                 item = self._workers.get(direction)
                 if item:
                     item[1].set()
-                    self._stats[direction]["state"] = "stopping"
+                    self._stats["state"] = "stopping"
             if item:
                 item[0].join(25)
                 if item[0].is_alive():
                     with self._lock:
-                        self._stats[direction]["state"] = "error"
-                        self._stats[direction]["last_error"] = "worker_stop_timeout"
+                        self._stats["state"] = "error"
+                        self._stats["last_error"] = "worker_stop_timeout"
                     return self.info(direction)
             with self._lock:
                 if self._cleanup_error and item is None:
                     self._close_if_idle()
                 if not self._cleanup_error and direction not in self._workers:
-                    self._stats[direction]["state"] = "idle"
+                    self._stats["state"] = "idle"
                 return self.info(direction)

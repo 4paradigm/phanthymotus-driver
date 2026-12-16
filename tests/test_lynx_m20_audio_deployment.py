@@ -26,28 +26,26 @@ def modules():
     return {"audio_msgs":pkg,"audio_msgs.msg":msg}
 
 class DeploymentTests(unittest.TestCase):
-    def test_both_cards_share_one_session_and_do_not_open_it_at_boot(self):
+    def test_pro_speaker_opt_in_does_not_open_audio_during_assembly(self):
         config = yaml.safe_load((DRIVER / "config.yaml").read_text(encoding="utf-8"))
         config.update(model_variant="pro", battery={"enabled": False},
-                      host_health={"enabled": False}, network_status={"enabled": False},
-                      gas_sensor={"enabled": False},
-                      microphone={"enabled": True}, speaker={"enabled": True},
-                      audio={"backend": "hikvision"})
-        nodes = Mock(is_pro=True)
+                      microphone={"enabled": True}, audio={"backend": "hikvision"})
+        nodes = Mock(is_pro=True, streams={}, rtsp_streams={}, state_output=[])
+        from common.vendor_runtime import DriverBundle
         with patch.dict("os.environ", {}, clear=True), patch.dict(sys.modules, modules()), \
              patch.object(device, "M20Nodes", return_value=nodes), \
              patch("hikvision_audio.HikvisionTransport") as transport:
-            plugins = device.build_plugins(config, "test", None)
-            audio = {plugin.get_tool()["name"]: plugin for plugin in plugins[-2:]}
-            self.assertIs(audio["microphone"].audio, audio["speaker"].audio)
-            self.assertEqual("idle", audio["microphone"].dispatch("info", {})["state"])
-            self.assertEqual("idle", audio["speaker"].dispatch("info", {})["state"])
-            for plugin in audio.values():
-                plugin.start()
+            disabled = DriverBundle(device.build_plugins(config, "test", Mock()))
+            baseline = {card["name"] for card in disabled.get_all_tools()}
+            self.assertNotIn("speaker", baseline)
+            transport.assert_not_called()
+            config["speaker"]["enabled"] = True
+            enabled = DriverBundle(device.build_plugins(config, "test", Mock()))
+            self.assertEqual(baseline | {"speaker"}, {card["name"] for card in enabled.get_all_tools()})
+            self.assertEqual(100, enabled.dispatch("speaker", {"action": "get_volume"})["volume"])
             transport.assert_called_once()
             transport.return_value.open.assert_not_called()
-        nodes.core.create_publisher.assert_called_once()
-        nodes.core_bridge.start.assert_called_once()
+        nodes.core.create_publisher.assert_not_called()
 
     def test_enabled_alsa_requires_explicit_device_passthrough(self):
         svc=yaml.safe_load((DRIVER/"deploy/alsa.override.yml").read_text())["services"]["deep-robotics-lynx-m20"]
@@ -64,12 +62,13 @@ class DeploymentTests(unittest.TestCase):
             profile=Path(directory)/"core.xml"
             profile.write_text("<dds/>")
             with patch.dict(os.environ,{"M20_CORE_FASTDDS_PROFILE":str(profile)}), \
-                 patch.object(entry,"validate_core_profile"), patch.object(entry,"configure_body_dds"), patch.object(entry,"run_driver") as run:
+                 patch.object(entry,"configure_body_dds"), patch.object(entry,"run_driver") as run:
                 entry.main()
-            self.assertIsNone(run.call_args.kwargs["core_domain_override"])
+            self.assertIsNone(run.call_args.kwargs["config"]["ros"]["core_domain_id"])
     def test_service_contract(self):
         svc = yaml.safe_load((DRIVER/"deploy/service.yml").read_text())["deep-robotics-lynx-m20"]
-        env = dict(line.split("=",1) for line in svc["environment"])
+        env = dict(line.split("=",1) for line in svc["environment"] if "=" in line)
+        self.assertIn("/opt/phanthy-motus/.env", svc["env_file"])
         profile = "/opt/phanthy-motus/dds-local.xml"
         self.assertEqual("host",svc["network_mode"])
         self.assertIn(profile+":"+profile+":ro",svc["volumes"])
@@ -81,7 +80,7 @@ class DeploymentTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             profile=Path(directory)/"dds.xml"
             profile.write_text("<dds/>")
-            bridge=CoreBridge(profile,42,None)
+            bridge=CoreBridge(profile)
             bridge._worker=Mock()
             bridge._worker.is_alive.return_value=True
             bridge._commands=Queue()
@@ -157,7 +156,7 @@ class DeploymentTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "dds.xml"
             path.touch()
-            bridge = CoreBridge(path, 42, None)
+            bridge = CoreBridge(path)
             accepted = []
             bridge._audio_in = Queue()
             bridge._subscription = (2, AudioChunk, accepted.append)

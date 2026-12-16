@@ -2,7 +2,7 @@ import sys, time, unittest
 from pathlib import Path
 from unittest.mock import Mock
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"deep_robotics"/"lynx_m20"))
-from hikvision_audio import AudioSession, pcm_to_ulaw, ulaw_to_pcm
+from hikvision_audio import AudioSession, pcm_to_ulaw
 
 class FakeTransport:
     def __init__(self):
@@ -10,8 +10,6 @@ class FakeTransport:
         self.played=[]
     def open(self): self.opens+=1
     def close(self): self.closes+=1
-    def receive(self, stop, emit):
-        while not stop.wait(.005): emit(bytes([255])*160)
     def transmit(self, stop, frame):
         while not stop.wait(.005):
             self.played.append(frame())
@@ -24,68 +22,32 @@ def wait(predicate):
     return False
 
 class NetworkAudioTests(unittest.TestCase):
-    def test_receive_timeout_exhausts_retry_budget_and_releases_session(self):
-        import requests
-        transport = FakeTransport()
-        transport.receive = Mock(side_effect=requests.Timeout("test-only timeout"))
-        audio = AudioSession(transport)
-        try:
-            audio.start("rx", lambda data: None)
-            self.assertTrue(wait(lambda: audio.info("rx")["state"] == "error"))
-            self.assertEqual(3, transport.receive.call_count)
-            self.assertEqual(2, audio.info("rx")["reconnect_attempts"])
-            self.assertEqual("Timeout", audio.info("rx")["last_error"])
-            self.assertFalse(audio.info("rx")["session_open"])
-            self.assertEqual(1, transport.closes)
-        finally:
-            audio.stop("rx")
 
-    def test_tls_failure_is_not_retried_or_allowed_to_close_the_other_direction(self):
-        import requests
-        transport = FakeTransport()
-        transport.receive = Mock(side_effect=requests.exceptions.SSLError("test-only trust failure"))
-        audio = AudioSession(transport)
-        try:
-            audio.start("tx")
-            audio.start("rx", lambda data: None)
-            self.assertTrue(wait(lambda: audio.info("rx")["state"] == "error"))
-            self.assertEqual(1, transport.receive.call_count)
-            self.assertEqual(0, audio.info("rx")["reconnect_attempts"])
-            self.assertEqual("SSLError", audio.info("rx")["last_error"])
-            self.assertEqual(0, transport.closes)
-            self.assertTrue(audio.info("tx")["session_open"])
-        finally:
-            audio.stop("rx")
-            audio.stop("tx")
 
-    def test_receive_reconnects_without_closing_the_other_direction(self):
+    def test_transmit_stream_tls_close_reconnects_without_terminal_error(self):
         import requests
         transport = FakeTransport()
         calls = 0
 
-        def receive(stop, emit):
+        def transmit(stop, frame):
             nonlocal calls
             calls += 1
             if calls == 1:
-                raise requests.ConnectionError("transient test failure")
-            emit(bytes([255]) * 160)
-            stop.wait(2)
+                raise requests.exceptions.SSLError("device closed streaming TLS connection")
+            while not stop.wait(.005):
+                frame()
 
-        transport.receive = receive
+        transport.transmit = transmit
         audio = AudioSession(transport)
         try:
             audio.start("tx")
-            audio.start("rx", lambda data: None)
-            self.assertTrue(wait(lambda: audio.info("rx")["frames"] == 1))
-            self.assertEqual(1, audio.info("rx")["reconnect_attempts"])
-            self.assertEqual(1, transport.opens)
-            self.assertEqual(0, transport.closes)
-            audio.stop("rx")
-            self.assertEqual("running", audio.info("tx")["state"])
+            self.assertTrue(wait(lambda: audio.info("tx")["reconnect_attempts"] == 1))
+            self.assertTrue(wait(lambda: audio.info("tx")["state"] == "running"))
+            self.assertIsNone(audio.info("tx")["last_error"])
+            self.assertEqual(2, calls)
         finally:
-            audio.stop("rx")
             audio.stop("tx")
-        self.assertEqual(1, transport.closes)
+
 
     def test_transmit_reconnect_discards_audio_queued_before_disconnect(self):
         import requests, threading
@@ -161,73 +123,21 @@ class NetworkAudioTests(unittest.TestCase):
         self.assertEqual(0, audio.info("tx")["buffer_frames"])
         self.assertFalse(audio.offer(chunks[0]))
 
-    def test_stop_cancels_an_inflight_device_open_without_starting_audio(self):
-        import threading
-        from unittest.mock import patch
-        from types import SimpleNamespace
-        from test_lynx_m20_microphone import modules
-        from microphone import HikvisionMicrophonePlugin
-
-        opening, release = threading.Event(), threading.Event()
-        transport = FakeTransport()
-
-        def open_device():
-            transport.opens += 1
-            opening.set()
-            release.wait(2)
-
-        transport.open = open_device
-        transport.receive = Mock()
-        audio = AudioSession(transport)
-        card = HikvisionMicrophonePlugin(SimpleNamespace(core=Mock()), "test", {"enabled": True}, audio)
-        started, stopped = [], []
-        with patch.dict(sys.modules, modules()):
-            start = threading.Thread(target=lambda: started.append(card.dispatch("start", {})))
-            stop = threading.Thread(target=lambda: stopped.append(card.dispatch("stop", {})))
-            start.start()
-            self.assertTrue(opening.wait(1))
-            stop.start()
-            self.assertTrue(wait(card._start_cancel.is_set))
-            release.set()
-            start.join(2)
-            stop.join(2)
-        self.assertFalse(start.is_alive() or stop.is_alive())
-        self.assertEqual("idle", started[0]["state"])
-        self.assertEqual("idle", stopped[0]["state"])
-        self.assertEqual(1, transport.closes)
-        transport.receive.assert_not_called()
 
     def test_codec(self):
         self.assertEqual(bytes([255])*160,pcm_to_ulaw(bytes(640)))
-        self.assertEqual(bytes(640),ulaw_to_pcm(bytes([255])*160))
-        self.assertEqual(640,len(ulaw_to_pcm(pcm_to_ulaw(bytes.fromhex("e803")*320))))
+        self.assertEqual(160,len(pcm_to_ulaw(bytes.fromhex("e803")*320)))
         with self.assertRaises(ValueError): pcm_to_ulaw(b"x")
 
-    def test_independent_leases_both_orders(self):
-        for order in (("rx","tx"),("tx","rx")):
-            with self.subTest(order=order):
-                t=FakeTransport(); a=AudioSession(t); received=[]
-                for direction in order:
-                    a.start(direction,received.append if direction=="rx" else None)
-                self.assertTrue(wait(lambda:received and t.played))
-                self.assertEqual(1,t.opens)
-                self.assertTrue(a.offer(bytes.fromhex("e803")*320))
-                self.assertTrue(wait(lambda:any(x!=bytes([255])*160 for x in t.played)))
-                a.stop(order[0])
-                self.assertEqual(0,t.closes)
-                self.assertEqual("running",a.info(order[1])["state"])
-                a.stop(order[1])
-                self.assertEqual(1,t.closes)
-                self.assertEqual("idle",a.info(order[1])["state"])
 
     def test_fault_releases_last_lease(self):
         t=FakeTransport()
         def fail(*args): raise OSError("test fault")
-        t.receive=fail
+        t.transmit=fail
         a=AudioSession(t)
-        a.start("rx",lambda _:None)
-        self.assertTrue(wait(lambda:a.info("rx")["state"]=="error" and t.closes==1))
-        self.assertNotIn("test fault",a.info("rx")["last_error"])
+        a.start("tx")
+        self.assertTrue(wait(lambda:a.info("tx")["state"]=="error" and t.closes==1))
+        self.assertNotIn("test fault",a.info("tx")["last_error"])
 
     def test_open_failure_does_not_spawn(self):
         t=FakeTransport(); t.open=Mock(side_effect=OSError("private"))
@@ -277,41 +187,26 @@ class FailureTests(unittest.TestCase):
         t=FakeTransport()
         t.close=Mock(side_effect=OSError("restore failed"))
         a=AudioSession(t)
-        a.start("rx",lambda _:None)
-        a.stop("rx")
-        self.assertEqual("error",a.info("rx")["state"])
-        self.assertEqual("OSError",a.info("rx")["session_error"])
+        a.start("tx")
+        a.stop("tx")
+        self.assertEqual("error",a.info("tx")["state"])
+        self.assertEqual("OSError",a.info("tx")["session_error"])
         with self.assertRaises(RuntimeError): a.start("tx")
         t.close.side_effect=None
-        a.stop("rx")
-        self.assertIsNone(a.info("rx")["session_error"])
-        self.assertFalse(a.info("rx")["session_open"])
+        a.stop("tx")
+        self.assertIsNone(a.info("tx")["session_error"])
+        self.assertFalse(a.info("tx")["session_open"])
 
     def test_repeat_start_stop(self):
         t=FakeTransport()
         a=AudioSession(t)
         for _ in range(20):
-            a.start("rx",lambda _:None)
             a.start("tx")
-            a.stop("rx")
             a.stop("tx")
         self.assertEqual(20,t.opens)
         self.assertEqual(20,t.closes)
-        self.assertFalse(a.info("rx")["session_open"])
+        self.assertFalse(a.info("tx")["session_open"])
 
-    def test_tx_fault_does_not_close_rx(self):
-        t=FakeTransport()
-        a=AudioSession(t)
-        t.transmit=Mock(side_effect=OSError("unexpected end"))
-        try:
-            a.start("rx",lambda _:None)
-            a.start("tx")
-            self.assertTrue(wait(lambda:a.info("tx")["state"]=="error"))
-            self.assertTrue(wait(lambda:a.info("rx")["state"]=="running"))
-            self.assertEqual(0,t.closes)
-        finally:
-            a.stop("rx")
-        self.assertEqual(1,t.closes)
 
     def test_config_rejected_before_network(self):
         from hikvision_audio import HikvisionTransport
@@ -357,8 +252,8 @@ class TransportTests(unittest.TestCase):
         from unittest.mock import patch
         from hikvision_audio import HikvisionTransport
         for raw in (b'[]', b'null', b'{"username":"test"}'):
-            with patch("hikvision_audio.Path.open", return_value=io.BytesIO(raw)):
-                with self.assertRaisesRegex(ValueError, "invalid device credentials"):
+            with patch("hikvision_client.Path.open", return_value=io.BytesIO(raw)):
+                with self.assertRaisesRegex(ValueError, "invalid credential file"):
                     HikvisionTransport({})._session()
         transport = HikvisionTransport({})
         response = Mock(status_code=200)
@@ -369,7 +264,7 @@ class TransportTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unsupported ISAPI XML"):
             transport._xml("GET", "/ISAPI/test")
 
-    def test_chunked_put_delivers_audio_bytes_to_http_server(self):
+    def test_device_put_delivers_raw_audio_bytes_without_chunk_delimiters(self):
         import http.server, threading, requests
         from hikvision_audio import HikvisionTransport
         received=[]
@@ -377,15 +272,7 @@ class TransportTests(unittest.TestCase):
             def do_PUT(self):
                 self.connection.settimeout(2)
                 received.append((self.headers.get("Transfer-Encoding"),self.headers.get("Content-Length")))
-                body=bytearray()
-                while True:
-                    size=int(self.rfile.readline().strip(),16)
-                    if size==0:
-                        self.rfile.readline()
-                        break
-                    body.extend(self.rfile.read(size))
-                    self.rfile.read(2)
-                received.append(bytes(body))
+                received.append(self.rfile.read(3*160))
                 self.send_response(200)
                 self.end_headers()
             def log_message(self,*args):
@@ -410,7 +297,7 @@ class TransportTests(unittest.TestCase):
                 if sent>=3:stop.set()
                 return bytes([sent])*160
             self.assertEqual("http_200",t.transmit(stop,frame))
-            self.assertEqual(("chunked",None),received[0])
+            self.assertEqual((None,"0"),received[0])
             self.assertEqual(bytes([1])*160+bytes([2])*160+bytes([3])*160,received[1])
         finally:
             server.shutdown()
@@ -423,7 +310,7 @@ class TransportTests(unittest.TestCase):
         cfg={"host":"10.21.31.64","scheme":"https","credential_file":"/run/secrets/m20_hikvision.json",
              "tls_ca_file":"/run/secrets/m20_hikvision_device_cert.pem",
              "tls_server_name":"f74c63dd8978f53f1d0e7766cc6c7a5d"}
-        with patch("hikvision_audio.Path.open",return_value=io.BytesIO(b'{"username":"u","password":"p"}')):
+        with patch("hikvision_client.Path.open",return_value=io.BytesIO(b'{"username":"u","password":"p"}')):
             session=HikvisionTransport(cfg)._session()
         self.assertEqual(cfg["tls_ca_file"],session.verify)
         adapter=session.get_adapter("https://10.21.31.64/ISAPI/System/deviceInfo")
@@ -451,8 +338,8 @@ class TransportTests(unittest.TestCase):
         stop=threading.Event()
         def send(prepared,**kwargs):
             self.assertEqual("PUT",prepared.method)
-            self.assertNotIn("Content-Length",prepared.headers)
-            self.assertEqual("chunked",prepared.headers["Transfer-Encoding"])
+            self.assertEqual("0",prepared.headers["Content-Length"])
+            self.assertNotIn("Transfer-Encoding",prepared.headers)
             it=iter(prepared.body)
             self.assertEqual(bytes([255])*160,next(it))
             stop.set()
@@ -465,24 +352,5 @@ class TransportTests(unittest.TestCase):
         with self.assertRaises(requests.ConnectionError):
             t.transmit(stop,lambda:bytes([255])*160)
 
-    def test_rx_fragmentation_is_not_published_as_partial_frame(self):
-        import threading
-        from hikvision_audio import HikvisionTransport
-        t=HikvisionTransport({})
-        s=Mock()
-        s.__enter__=Mock(return_value=s)
-        s.__exit__=Mock(return_value=False)
-        t._session=Mock(return_value=s)
-        r=Mock()
-        r.__enter__=Mock(return_value=r)
-        r.__exit__=Mock(return_value=False)
-        r.status_code=200
-        r.headers={"Content-Type":"audio/basic"}
-        r.iter_content.return_value=iter([bytes([255])*31,bytes([255])*129,bytes([255])*80])
-        t._request=Mock(return_value=r)
-        received=[]
-        with self.assertRaises(OSError):
-            t.receive(threading.Event(),received.append)
-        self.assertEqual([bytes([255])*160],received)
 
 if __name__=="__main__": unittest.main()

@@ -43,7 +43,7 @@ class Tests(unittest.TestCase):
 class IntegrationTests(unittest.TestCase):
     def test_registration_and_image(self):
         self.assertIn("plugins.append(SpeakerPlugin(", (DRIVER/"device.py").read_text(encoding="utf-8"))
-        self.assertIn("name: speaker,", (DRIVER/"driver.yaml").read_text(encoding="utf-8"))
+        self.assertNotIn("name: speaker,", (DRIVER/"driver.yaml").read_text(encoding="utf-8"))
         self.assertIn("speaker.py", (DRIVER/"Dockerfile").read_text(encoding="utf-8"))
         self.assertIn("speaker:", (DRIVER/"config.yaml").read_text(encoding="utf-8"))
 
@@ -65,6 +65,67 @@ def wait_for(predicate):
     return predicate()
 
 class AudioFlowTests(unittest.TestCase):
+    def test_hikvision_volume_changes_queued_playback_without_reopening(self):
+        from queue import Empty, Queue
+        from test_lynx_m20_network_audio import FakeTransport
+        from hikvision_audio import AudioSession, pcm_to_ulaw
+        from speaker import HikvisionSpeakerPlugin
+
+        transport = FakeTransport()
+        request, sent = Queue(), Queue()
+
+        def transmit(stop, next_frame):
+            while not stop.is_set():
+                try:
+                    request.get(timeout=.02)
+                except Empty:
+                    continue
+                sent.put(next_frame())
+
+        transport.transmit = transmit
+        audio = AudioSession(transport)
+        core = Mock()
+        card = HikvisionSpeakerPlugin(types.SimpleNamespace(core=core), {"enabled": True}, audio)
+        chunk = Chunk()
+        chunk.data = (12000).to_bytes(2, "little", signed=True) * 320
+
+        def play():
+            request.put(True)
+            encoded = sent.get(timeout=2)
+            return encoded
+
+        try:
+            self.assertEqual({"volume": 100}, card.dispatch("get_volume", {}))
+            self.assertEqual({"state": "set", "volume": 20}, card.dispatch("set_volume", {"volume": 20}))
+            self.assertEqual(0, transport.opens)
+            for invalid in (None, True, "50", -1, 101, 50.5):
+                self.assertEqual("error", card.dispatch("set_volume", {"volume": invalid})["state"])
+            self.assertEqual(20, card.dispatch("info", {})["volume"])
+
+            with patch.dict(sys.modules, modules()):
+                self.assertEqual("ready", card.dispatch("start", {"input_topic": "/audio/test"})["state"])
+            callback = core.create_subscription.call_args.args[2]
+
+            callback(chunk)
+            card.dispatch("set_volume", {"volume": 100})
+            self.assertEqual(pcm_to_ulaw(chunk.data), play())
+
+            chunk.format = "pcm_16k_16bit_mono"
+            callback(chunk)
+            card.dispatch("set_volume", {"volume": 50})
+            half = (6000).to_bytes(2, "little", signed=True) * 320
+            self.assertEqual(pcm_to_ulaw(half), play())
+
+            callback(chunk)
+            card.dispatch("set_volume", {"volume": 0})
+            self.assertEqual(b"\xff" * 160, play())
+            self.assertEqual(3, card.dispatch("info", {})["frames_written"])
+            self.assertEqual(1, transport.opens)
+            self.assertEqual(0, transport.closes)
+        finally:
+            card.stop()
+        self.assertEqual({"volume": 0}, card.dispatch("get_volume", {}))
+
     def test_first_tts_burst_arriving_inside_subscription_setup_is_preserved(self):
         import threading
         from test_lynx_m20_network_audio import FakeTransport, wait

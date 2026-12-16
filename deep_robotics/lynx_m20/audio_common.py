@@ -5,7 +5,6 @@ import subprocess
 FORMAT = "audio/pcm-16k"
 MESSAGE_TYPE = "audio_msgs/msg/AudioChunk"
 FRAME_BYTES = 640  # 20 ms, mono, signed 16-bit little endian, 16 kHz
-CAPTURE_BYTES = 2 * FRAME_BYTES  # Core ASR needs at least 512 samples per chunk.
 EOF = bytes.fromhex("0100ffff0100ffff")
 
 def command(program, device):

@@ -6,6 +6,10 @@ import threading
 from common.vendor_runtime import tool, action_schema
 from audio_common import FORMAT, MESSAGE_TYPE, EOF, command, close_process
 
+# Older Core file playback labels the same mono 16 kHz signed LE PCM differently.
+_PCM_FORMATS = frozenset((FORMAT, "pcm_16k_16bit_mono"))
+
+
 class SpeakerPlugin:
     def __init__(self, nodes, cfg):
         self.nodes, self.cfg = nodes, cfg
@@ -69,7 +73,7 @@ class SpeakerPlugin:
             def receive(msg):
                 if self.cancel.is_set() or self.process is not process: return
                 data = bytes(msg.data)
-                if msg.format != FORMAT or not data or len(data)%2 or len(data)>6400:
+                if msg.format not in _PCM_FORMATS or not data or len(data)%2 or len(data)>6400:
                     self.dropped += 1
                     return
                 if data == EOF:
@@ -146,8 +150,38 @@ class HikvisionSpeakerPlugin(SpeakerPlugin):
 
     def get_tool(self):
         result = super().get_tool()
-        result["description"] = "Opt-in HIKMICRO speaker; plays connected Core PCM audio through the shared network audio session."
+        result["description"] = "播放已连接的音频，可调节扬声器卡片的播放音量。"
+        schema = result["inputSchema"]
+        schema["description"] = "设置 0–100% 音量。0% 静音，100% 保持原始播放音量。"
+        action = schema["properties"]["action"]
+        action["enum"].extend(("set_volume", "get_volume"))
+        action["oneOf"] = [
+            {"const": name, "title": title} for name, title in (
+                ("start", "启动"), ("stop", "停止"), ("info", "状态"),
+                ("set_volume", "设置音量"), ("get_volume", "读取音量"),
+            )
+        ]
+        schema["properties"]["volume"] = {
+            "type": "integer", "title": "音量（%）", "minimum": 0, "maximum": 100,
+            "description": "输入 0 到 100 的整数，点击「执行」。播放中也可调整。",
+        }
+        schema["x-action-params"].update(
+            set_volume={"params": ["volume"], "description": "设定扬声器卡片的播放音量。"},
+            get_volume={"params": [], "description": "查看当前播放音量。"},
+        )
         return result
+
+    def dispatch(self, action, args):
+        if action == "get_volume":
+            return {"volume": self.audio.get_volume()}
+        if action == "set_volume":
+            if self.cfg.get("enabled") is not True:
+                return {"state": "error", "error": "扬声器未启用"}
+            try:
+                return {"state": "set", "volume": self.audio.set_volume(args.get("volume"))}
+            except ValueError as exc:
+                return {"state": "error", "error": str(exc)}
+        return super().dispatch(action, args)
 
     def _bridge_drops(self):
         count = getattr(type(self.nodes.core), "audio_in_dropped", None)
@@ -156,6 +190,7 @@ class HikvisionSpeakerPlugin(SpeakerPlugin):
     def _info(self):
         result = self.audio.info("tx")
         return {**result, "input_topic": self.topic, "frames_written": result["frames"],
+                "volume": self.audio.get_volume(),
                 "chunks_rejected": self.dropped + result.get("chunks_rejected", 0),
                 "bridge_queue_dropped": self._bridge_drops() - self._bridge_drop_start,
                 "playback_confirmed": False, "last_error": self.error or result["last_error"],
@@ -181,7 +216,7 @@ class HikvisionSpeakerPlugin(SpeakerPlugin):
             if generation != self._generation:
                 return
             data = bytes(msg.data)
-            if msg.format != FORMAT or not data or len(data) % 2 or len(data) > 6400:
+            if msg.format not in _PCM_FORMATS or not data or len(data) % 2 or len(data) > 6400:
                 self.dropped += 1
                 return
             if data == EOF:

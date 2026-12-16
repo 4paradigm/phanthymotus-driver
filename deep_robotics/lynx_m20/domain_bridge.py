@@ -5,8 +5,8 @@ import multiprocessing
 import os
 import signal
 import re
-import time
 import threading
+import time
 from pathlib import Path
 from queue import Empty, Full
 from types import SimpleNamespace
@@ -31,15 +31,14 @@ def enqueue_sample(pending, sample, *, latest_only):
         return False
 
 
+CORE_DOMAIN = 42
+
+
 class CoreBridge:
-    def __init__(self, profile, domain, clock):
+    def __init__(self, profile):
         if not Path(profile).is_file():
             raise RuntimeError("Missing Agent Core FastDDS profile")
         self._profile = str(profile)
-        self._domain = int(domain)
-        if self._domain != 42:
-            raise ValueError("Agent Core domain must be 42")
-        self._clock = clock
         self._context = multiprocessing.get_context("spawn")
         self._stop = self._context.Event()
         self._lanes = []
@@ -54,10 +53,7 @@ class CoreBridge:
         self._sub_fault = False
         self._audio_in_dropped = self._context.Value("L", 0)
 
-    def get_clock(self):
-        return self._clock
-
-    def create_publisher(self, msg_type, topic, depth, *, latest_only=None, drainable=False):
+    def create_publisher(self, msg_type, topic, depth, *, latest_only=None):
         from rclpy.serialization import serialize_message
 
         if self._worker is not None or self._stop.is_set():
@@ -65,22 +61,12 @@ class CoreBridge:
         depth = int(depth)
         if depth < 1 or any(lane[1] == str(topic) for lane in self._lanes):
             raise ValueError("Invalid queue depth or duplicate Core topic")
-        audio = msg_type.__name__ == "AudioChunk" and msg_type.__module__.split(".", 1)[0] == "audio_msgs"
-        generation = SimpleNamespace(epoch=self._context.Value("q", 0),
-                                     dropped=self._context.Value("L", 0),
-                                     max_wait_ms=self._context.Value("L", 0)) if audio else None
-        if audio and latest_only is True:
-            raise ValueError("audio requires an ordered queue")
         if latest_only is None:
-            latest_only = not audio and not str(topic).endswith("/motion_events")
+            latest_only = not str(topic).endswith("/motion_events")
         pending = self._context.Queue(maxsize=1 if latest_only else depth)
         package = msg_type.__module__.split(".", 1)[0]
-        drained = self._context.Event() if drainable else None
-        if generation is not None:
-            generation.drained = drained
-        control = generation if generation is not None else drained
-        self._lanes.append((pending, str(topic), f"{package}/msg/{msg_type.__name__}", depth, control))
-        fence_pending = False
+        failed = self._context.RawValue("b", False)
+        self._lanes.append((pending, str(topic), f"{package}/msg/{msg_type.__name__}", depth, failed))
         dropped = 0
         lock = threading.Lock()
 
@@ -93,11 +79,6 @@ class CoreBridge:
             encoded = serialize_message(message)
             with lock:
                 try:
-                    if generation is not None:
-                        with generation.epoch.get_lock():
-                            if generation.epoch.value % 2 == 0:
-                                return
-                            encoded = (generation.epoch.value, time.monotonic(), encoded)
                     accepted = enqueue_sample(pending, encoded, latest_only=latest_only)
                 except ValueError:
                     if self._stop.is_set():
@@ -105,44 +86,10 @@ class CoreBridge:
                     raise
                 if not accepted:
                     dropped += 1
-                    if generation is not None:
-                        with generation.dropped.get_lock():
-                            generation.dropped.value += 1
                     if dropped == 1 or dropped % 100 == 0:
                         print(f"[dds-bridge] dropped samples topic={topic!r} count={dropped}", flush=True)
 
-        def fence():
-            """Wait until the child has processed all queued messages on this lane."""
-            nonlocal fence_pending
-            deadline = time.monotonic() + 1
-            with lock:
-                if self._worker is None or not self._worker.is_alive() or self._stop.is_set():
-                    raise RuntimeError("Core DDS worker unavailable")
-                if not fence_pending:
-                    drained.clear()
-                    try:
-                        pending.put(None, timeout=max(0, deadline - time.monotonic()))
-                    except Full as exc:
-                        raise TimeoutError("Core DDS queue drain timed out") from exc
-                    fence_pending = True
-                if not drained.wait(max(0, deadline - time.monotonic())):
-                    raise TimeoutError("Core DDS queue drain timed out")
-                fence_pending = False
-
-        if generation is None:
-            return SimpleNamespace(publish=publish, fence=fence) if drainable else SimpleNamespace(publish=publish)
-
-        def set_active(active):
-            with generation.epoch.get_lock():
-                if bool(generation.epoch.value % 2) != active:
-                    generation.epoch.value += 1
-
-        result = SimpleNamespace(publish=publish, set_active=set_active,
-                                 dropped=lambda: generation.dropped.value,
-                                 max_wait_ms=lambda: generation.max_wait_ms.value)
-        if drainable:
-            result.fence = fence
-        return result
+        return SimpleNamespace(publish=publish)
 
     def _command(self, operation, token, topic="", depth=10):
         if self._worker is None or not self._worker.is_alive() or self._stop.is_set():
@@ -223,7 +170,7 @@ class CoreBridge:
         ready = self._context.Event()
         self._worker = self._context.Process(
             target=_publish_core,
-            args=(self._profile, self._domain, self._lanes, self._stop, ready,
+            args=(self._profile, CORE_DOMAIN, self._lanes, self._stop, ready,
                   self._commands, self._replies, self._audio_in, self._audio_in_dropped),
             name="lynx-m20-core-dds", daemon=True,
         )
@@ -244,6 +191,11 @@ class CoreBridge:
         self._rx_thread = threading.Thread(target=self._receive_audio, daemon=True,
                                            name="lynx-m20-core-audio-rx")
         self._rx_thread.start()
+
+    def errors(self):
+        dead = self._worker is not None and not self._worker.is_alive()
+        return {topic: "worker_exited" if dead else "publish_failed"
+                for _, topic, _, _, failed in self._lanes if dead or failed.value}
 
     def _monitor_worker(self):
         # Reuse the existing Driver shutdown/restart lifecycle, rather than
@@ -298,12 +250,10 @@ def _publish_core(profile, domain, lanes, stop, ready,
     node = Node("lynx_m20_driver_core")
     try:
         publishers = []
-        for pending, topic, type_name, depth, control in lanes:
-            generation = control if isinstance(control, SimpleNamespace) else None
-            drained = generation.drained if generation is not None else control
+        for pending, topic, type_name, depth, failed in lanes:
             msg_type = get_message(type_name)
             # Preserve the existing integer-depth (reliable) publisher QoS.
-            publishers.append((pending, msg_type, node.create_publisher(msg_type, topic, depth), drained, generation))
+            publishers.append((pending, msg_type, node.create_publisher(msg_type, topic, depth), topic, failed))
         subscription = None
         active_token = None
         ready.set()
@@ -348,25 +298,18 @@ def _publish_core(profile, domain, lanes, stop, ready,
                         pass
                 if subscription is not None:
                     rclpy.spin_once(node, timeout_sec=0.0)
-            for pending, msg_type, publisher, drained, generation in publishers:
+            for pending, msg_type, publisher, topic, failed in publishers:
                 try:
                     data = pending.get_nowait()
                 except Empty:
                     continue
-                if data is None and drained is not None:
-                    drained.set()
-                elif generation is None:
+                try:
                     publisher.publish(deserialize_message(data, msg_type))
-                else:
-                    token, queued_at, encoded = data
-                    with generation.epoch.get_lock():
-                        age_ms = round((time.monotonic() - queued_at) * 1000)
-                        if generation.epoch.value == token and age_ms <= 200:
-                            generation.max_wait_ms.value = max(generation.max_wait_ms.value, age_ms)
-                            publisher.publish(deserialize_message(encoded, msg_type))
-                        else:
-                            with generation.dropped.get_lock():
-                                generation.dropped.value += 1
+                    failed.value = False
+                except Exception as exc:
+                    if not failed.value:
+                        print(f"[dds-bridge] {topic} publish failed ({type(exc).__name__})", flush=True)
+                    failed.value = True
             stop.wait(0.005)
     finally:
         try:
