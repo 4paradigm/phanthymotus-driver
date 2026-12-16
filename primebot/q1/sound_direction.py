@@ -95,7 +95,7 @@ def estimate_delay(first, second, max_lag_samples=DEFAULT_MAX_LAG_SAMPLES):
 def estimate_window(first, second, *, max_lag_samples=DEFAULT_MAX_LAG_SAMPLES,
                     min_rms=DEFAULT_MIN_RMS, min_confidence=DEFAULT_MIN_CONFIDENCE,
                     positive_lag_side="left", center_lag_samples=DEFAULT_CENTER_LAG_SAMPLES,
-                    audio_window_end_us=None):
+                    reader_window_end_us=None):
     """Estimate which side of the Q1 microphone pair a sound came from."""
     if len(first) != WINDOW_SAMPLES or len(second) != WINDOW_SAMPLES:
         raise ValueError(f"sound_direction windows must contain {WINDOW_SAMPLES} samples")
@@ -129,15 +129,15 @@ def estimate_window(first, second, *, max_lag_samples=DEFAULT_MAX_LAG_SAMPLES,
         side = "left"
     else:
         side = "right"
-    end_us = round(time.time_ns() / 1_000) if audio_window_end_us is None else int(audio_window_end_us)
+    end_us = round(time.time_ns() / 1_000) if reader_window_end_us is None else int(reader_window_end_us)
     return {
         "state": "fresh",
         "side": side,
         "angle_deg": None,
         "angle_convention": "uncalibrated_bearing; side=left|center|right; front_back_ambiguous",
-        "audio_window_start_us": end_us - round(WINDOW_SAMPLES * 1_000_000 / SAMPLE_RATE),
-        "audio_window_end_us": end_us,
-        "timestamp_ms": end_us // 1000,
+        "reader_window_start_us": end_us - round(WINDOW_SAMPLES * 1_000_000 / SAMPLE_RATE),
+        "reader_window_end_us": end_us,
+        "reader_timestamp_ms": end_us // 1000,
         "delay_samples": lag,
         "delay_us": round(lag * 1_000_000 / SAMPLE_RATE, 1),
         "confidence": round(confidence, 3),
@@ -293,7 +293,7 @@ class SoundDirectionCard:
         if capture is not None:
             capture.stop()
 
-    def _on_chunk(self, chunk, captured_at_us, capture):
+    def _on_chunk(self, chunk, reader_received_at_us, capture):
         with self.condition:
             if self.capture is not capture:
                 return
@@ -304,14 +304,14 @@ class SoundDirectionCard:
                 # Keep the 512-sample hop: DSP runs synchronously under this lock.
                 # On Orin it takes ~4 ms of the 32 ms audio hop; reducing the hop
                 # without decoupling work risks back-pressuring parec and stale audio.
-                end_us = captured_at_us
+                end_us = reader_received_at_us
                 observation = estimate_window(
                     self._first_samples[:WINDOW_SAMPLES], self._second_samples[:WINDOW_SAMPLES],
                     max_lag_samples=self.max_lag_samples, min_rms=self.min_rms,
                     min_confidence=self.min_confidence,
                     positive_lag_side=self.positive_lag_side,
                     center_lag_samples=self.center_lag_samples,
-                    audio_window_end_us=end_us)
+                    reader_window_end_us=end_us)
                 del self._first_samples[:WINDOW_HOP]
                 del self._second_samples[:WINDOW_HOP]
                 self.counts["windows_processed"] += 1

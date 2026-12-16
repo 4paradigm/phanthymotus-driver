@@ -358,7 +358,7 @@ Building this branch does not update any running robot container.
 The Dockerfile keeps upstream's `ros-base:latest` reference and adds no new base image or ROS 2 package dependency for joints.
 ## 声源方向
 
-`PrimeBot Q1 Explorer Bundle → sound_direction` 使用 Q1 本体 AW89403 八声道麦克风的第 5、6 声道，在容器内以短时互相关估计声源位于阵列的左侧、右侧或中间。卡片只输出 `data/json`（`state`、`angle_deg`（当前为 `null`，因为未经标定的左右估计不是角度）、`angle_convention`、`audio_window_start_us`、`audio_window_end_us`、`timestamp_ms`，附加 `side`、`delay_samples`、`delay_us`、`confidence`），不会保存或发布原始音频。使用时单独启动 `sound_direction`；它与 `mic` 共享 PulseAudio 服务和输入源，但各自管理独立的 8 声道录音连接，因此会增加一份解码/重采样开销，且两路音频样本不保证对齐。
+`PrimeBot Q1 Explorer Bundle → sound_direction` 使用 Q1 本体 AW89403 八声道麦克风的第 5、6 声道，在容器内以短时互相关估计声源位于阵列的左侧、右侧或中间。卡片只输出 `data/json`（`state`、`angle_deg`（当前为 `null`，因为未经标定的左右估计不是角度）、`angle_convention`、`reader_window_start_us`、`reader_window_end_us`、`reader_timestamp_ms`，附加 `side`、`delay_samples`、`delay_us`、`confidence`），不会保存或发布原始音频。使用时单独启动 `sound_direction`；它与 `mic` 共享 PulseAudio 服务和输入源，但各自管理独立的 8 声道录音连接，因此会增加一份解码/重采样开销，且两路音频样本不保证对齐。时间字段是在 `parec` 读取完整 PCM 块后由本机时钟记录的接收时间估计；窗口起始时间按采样数回推，不代表 PulseAudio 源端实际采样时刻，不能用于精确跨传感器对时。
 
 双通道基线只能判断左右，不能区分前后，也不能在没有阵列间距和实机标定的情况下提供可信的绝对角度。默认将“第二通道晚到”映射到左侧。部署验收前应在机器人左右两侧分别播放测试音，确认该映射；如相反，将 `sound_direction.positive_lag_side` 设为 `right`。`min_rms`、`min_confidence` 和 `max_lag_samples` 可按机器人现场噪声调节。原始 PCM 只保留在内存窗口中参与互相关计算。
 
