@@ -19,10 +19,9 @@ from q5_acp import notify as _acp_notify
 
 CARD = "head_gesture"
 TYPE = "actuator"
-TOPIC = "/wr1_controller/commands"
 HEAD_JOINTS = ("neck_yaw_joint", "neck_pitch_joint")
 DESC = (
-    "Q5 头部语义动作：点头(nod)、摇头(shake)、双轴回正(reset)及停止(stop)；"
+    "Q5 头部语义动作：点头(nod)、摇头(shake)、双轴回正(reset)及取消(cancel)；"
     "基于颈部 2DOF 限位做平滑插补与关节反馈到位确认。"
 )
 
@@ -143,13 +142,13 @@ class Plugin:
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["start", "nod", "shake", "reset", "stop", "info"],
+                        "enum": ["start", "nod", "shake", "reset", "cancel", "info"],
                         "oneOf": [
                             {"const": "start", "title": "检查连接状态"},
                             {"const": "nod", "title": "点头"},
                             {"const": "shake", "title": "摇头"},
                             {"const": "reset", "title": "双轴回正"},
-                            {"const": "stop", "title": "停止并保持"},
+                            {"const": "cancel", "title": "取消并保持"},
                             {"const": "info", "title": "查看状态"},
                         ],
                     },
@@ -188,11 +187,11 @@ class Plugin:
                 "x-action-params": {
                     "start": {"params": [], "description": "检查 ROS 连接与安全条件。"},
                     "nod": {"params": ["cycles", "amplitude_deg", "speed"],
-                            "description": "从当前姿态向低头方向平稳点头并返回初始姿态。"},
+                            "description": "从当前姿态向低头方向平稳点头并返回初始姿态（幅度 3–14°）。"},
                     "shake": {"params": ["cycles", "amplitude_deg", "speed"],
-                              "description": "围绕当前朝向平稳左右摇头并返回初始姿态。"},
+                              "description": "围绕当前朝向平稳左右摇头并返回初始姿态（幅度 3–35°）。"},
                     "reset": {"params": ["speed"], "description": "将偏航与俯仰双轴平滑回正至 0 rad。"},
-                    "stop": {"params": [], "description": "停止当前头势并保持当前位置。"},
+                    "cancel": {"params": [], "description": "取消当前头势并保持当前位置。"},
                     "info": {"params": [], "description": "查看当前状态、安全条件与限位。"},
                 },
                 "x-completion": {
@@ -357,22 +356,24 @@ class Plugin:
 
             _acp_notify(action_id, acp_status, payload, CARD)
 
-    def _stop(self, reason: str) -> None:
-        del reason
+    def _stop(self, join_timeout_s: float = 1.5) -> bool:
+        """Signal active motion to stop and wait briefly; return True if worker is still alive."""
         with self._lock:
             event = self._stop_event
             thread = self._motion_thread
         if event is not None:
             event.set()
         if thread is not None and thread is not threading.current_thread():
-            thread.join(timeout=1.5)
+            thread.join(timeout=join_timeout_s)
+            return thread.is_alive()
+        return False
 
     def start(self) -> dict:
         return {"state": "ready" if self._router.status()["ros_publisher_available"] else "unavailable"}
 
     def stop(self) -> dict:
-        self._stop("driver_shutdown")
-        return {"state": "idle"}
+        still_running = self._stop()
+        return {"state": "stopping" if still_running else "idle"}
 
     def _parse_params(self, action: str, args: dict):
         speed_name = args.get("speed", "normal")
@@ -406,7 +407,7 @@ class Plugin:
             with self._lock:
                 status = dict(self._status)
             return {"ok": True, "state": status["state"], "status": status, "safety": self._safety()}
-        if action == "stop":
+        if action in ("cancel", "stop"):
             return self.stop()
         if action not in ("nod", "shake", "reset"):
             return None
@@ -438,7 +439,7 @@ class Plugin:
             if self._motion_thread is not None and self._motion_thread.is_alive():
                 return _failure(
                     "MOTION_IN_PROGRESS",
-                    "A head gesture is already active; call stop before starting another",
+                    "A head gesture is already active; call cancel before starting another",
                 )
             if not self._router.acquire(CARD):
                 return _failure(

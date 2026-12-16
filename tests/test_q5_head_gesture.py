@@ -142,9 +142,10 @@ class TestQ5HeadGesture(unittest.TestCase):
         self.assertEqual(schema["x-resource"], "head")
         self.assertEqual(schema["x-completion"]["actions"], ["nod", "shake", "reset"])
         actions = set(schema["properties"]["action"]["enum"])
-        self.assertEqual(actions, {"start", "nod", "shake", "reset", "stop", "info"})
+        self.assertEqual(actions, {"start", "nod", "shake", "reset", "cancel", "info"})
         self.assertEqual(actions, {x["const"] for x in schema["properties"]["action"]["oneOf"]})
         self.assertEqual(actions, set(schema["x-action-params"]))
+        self.assertIn("3–14°", schema["x-action-params"]["nod"]["description"])
         self.assertIn("head_gesture", (DRIVER / "config.yaml").read_text(encoding="utf-8"))
         self.assertIn("name: head_gesture", (DRIVER / "driver.yaml").read_text(encoding="utf-8"))
         self.assertIn("COPY head_gesture.py /work/head_gesture.py", (DRIVER / "Dockerfile").read_text(encoding="utf-8"))
@@ -236,22 +237,47 @@ class TestQ5HeadGesture(unittest.TestCase):
         self.assertEqual(router.published, [])
         self.assertIsNone(router.owner)
 
-    def test_stop_returns_idle_holds_last_command_releases_lease_and_notifies_once(self):
-        plugin, client, router = self._make(publish_rate_hz=20.0)
-        client.follow_commands = False  # Simulate lagging joint feedback at 0.0 while commands advance.
-        with patch.object(hg, "_acp_notify") as notify:
-            res = plugin.dispatch("shake", {"cycles": 5, "amplitude_deg": 20.0, "speed": "slow", "action_id": "stop-1"})
+    def test_cancel_and_stop_hold_last_command_release_lease_and_notify_once(self):
+        for stop_action in ("cancel", "stop"):
+            with self.subTest(stop_action=stop_action):
+                plugin, client, router = self._make(publish_rate_hz=20.0)
+                client.follow_commands = False  # Simulate lagging feedback at 0.0 while commands advance.
+                with patch.object(hg, "_acp_notify") as notify:
+                    res = plugin.dispatch(
+                        "shake",
+                        {"cycles": 5, "amplitude_deg": 20.0, "speed": "slow", "action_id": f"{stop_action}-1"},
+                    )
+                    self.assertTrue(res["ok"])
+                    time.sleep(0.08)
+                    stop_res = plugin.dispatch(stop_action, {})
+                    self.assertEqual(stop_res, {"state": "idle"})
+                    self._wait_idle(plugin)
+
+                notify.assert_called_once()
+                self.assertEqual(notify.call_args.args[1], "cancelled")
+                self.assertIsNone(router.owner)
+                self.assertGreater(abs(router.published[-1]["neck_yaw_joint"]), 0.0)
+                self.assertEqual(plugin.stop(), {"state": "idle"})
+
+    def test_stop_reports_stopping_when_worker_join_times_out(self):
+        plugin, _, router = self._make(publish_rate_hz=20.0)
+        unblock_acp = threading.Event()
+
+        def _slow_acp(*_args, **_kwargs):
+            unblock_acp.wait(timeout=2.0)
+
+        with patch.object(hg, "_acp_notify", side_effect=_slow_acp):
+            res = plugin.dispatch("shake", {"cycles": 5, "amplitude_deg": 20.0, "speed": "slow", "action_id": "slow-1"})
             self.assertTrue(res["ok"])
-            time.sleep(0.08)
-            stop_res = plugin.dispatch("stop", {})
-            self.assertEqual(stop_res, {"state": "idle"})
+            time.sleep(0.05)
+            # Patch short join timeout so the test finishes quickly while worker blocks in ACP POST.
+            with patch.object(plugin, "_stop", side_effect=lambda: hg.Plugin._stop(plugin, join_timeout_s=0.05)):
+                stop_res = plugin.stop()
+            self.assertEqual(stop_res, {"state": "stopping"})
+            unblock_acp.set()
             self._wait_idle(plugin)
 
-        notify.assert_called_once()
-        self.assertEqual(notify.call_args.args[1], "cancelled")
         self.assertIsNone(router.owner)
-        # Final hold repeats the last commanded non-zero yaw rather than snapping back to lagging 0.0 feedback.
-        self.assertGreater(abs(router.published[-1]["neck_yaw_joint"]), 0.0)
         self.assertEqual(plugin.stop(), {"state": "idle"})
 
     def test_duplicate_call_rejected_without_releasing_active_router_lease(self):
@@ -266,7 +292,7 @@ class TestQ5HeadGesture(unittest.TestCase):
             # Active lease must remain held by head_gesture until the first motion finishes.
             self.assertEqual(router.owner, "head_gesture")
             self.assertEqual(router.release_calls, [])
-            plugin.dispatch("stop", {})
+            plugin.dispatch("cancel", {})
             self._wait_idle(plugin)
 
         notify.assert_called_once()
@@ -360,7 +386,6 @@ class TestQ5HeadGesture(unittest.TestCase):
         self.assertEqual(plugin.dispatch("nod", {"amplitude_deg": 20.0})["code"], "INVALID_ARGUMENT")
         self.assertEqual(plugin.dispatch("shake", {"amplitude_deg": 40.0})["code"], "INVALID_ARGUMENT")
         self.assertEqual(plugin.dispatch("nod", {"speed": "turbo"})["code"], "INVALID_ARGUMENT")
-        self.assertIsNone(plugin.dispatch("cancel", {}))
         self.assertIsNone(plugin.dispatch("tilt", {}))
 
 
