@@ -31,7 +31,7 @@ from pathlib import Path
 import numpy as np
 
 from estop import EStopPlugin
-from leg_odometry import AdamLegOdometry, odom_interface as leg_odom_interface
+from leg_odometry import AdamLegOdometry, OdomRecorder, odom_interface as leg_odom_interface
 from battery_status import BatteryStatusReceiver
 try:
     from common import lifecycle as _lifecycle
@@ -703,6 +703,7 @@ class _StatePublisherNode(Node):
         self._latest_state_at_ms = None
         self._active = False
         self._leg_odom_active = self._leg_odom_enabled
+        self._recorder = None
         self._lock = threading.Lock()
 
         interval = 1.0 / publish_rate_hz
@@ -715,23 +716,25 @@ class _StatePublisherNode(Node):
         )
 
     def update_state(self, state):
-        now_s = time.monotonic()
-        now_ms = int(time.time() * 1000)
+        # Shared DDS state remains independent of the Domain 0 leg reader.
         with self._lock:
             self._latest_state = state
-            self._latest_state_at_ms = now_ms
-            leg_odom_active = self._active and self._leg_odom_active
-        if leg_odom_active and self._leg_odom is not None and state is not None:
-            motors = getattr(state, "motor_state", None)
-            imu = getattr(state, "imu_state", None)
-            if motors is not None and len(motors) >= 12 and imu is not None:
-                try:
-                    motor_q = [float(motors[i].q) for i in range(12)]
-                    quat = tuple(float(v) for v in list(imu.quaternion)[:4])
-                    gyro = tuple(float(v) for v in list(imu.gyroscope)[:3])
-                    self._leg_odom.update(motor_q, quat, gyro, now_s, now_ms)
-                except Exception:
-                    pass
+            self._latest_state_at_ms = int(time.time() * 1000)
+
+    def update_leg_state(self, state):
+        motors = getattr(state, "motor_state", None)
+        imu = getattr(state, "imu_state", None)
+        if motors is None or len(motors) < 12 or imu is None:
+            return
+        with self._lock:
+            if not self._active or not self._leg_odom_active or self._leg_odom is None:
+                return
+            return self._leg_odom.update(
+                [float(motors[i].q) for i in range(12)],
+                tuple(float(v) for v in imu.quaternion[:4]),
+                tuple(float(v) for v in imu.gyroscope[:3]),
+                time.monotonic(), int(time.time() * 1000),
+            )
 
     def set_leg_odom_active(self, active: bool):
         """Enable or pause leg odometry acquisition/publishing while preserving pose."""
@@ -749,6 +752,8 @@ class _StatePublisherNode(Node):
         if samples is None:
             return
         flat_sample, odom_sample = samples
+        if self._recorder is not None:
+            self._recorder.submit(flat_sample)
         if self._pub_leg_odom_json is not None:
             msg_json = String()
             msg_json.data = json.dumps(flat_sample)
@@ -867,6 +872,8 @@ class StatePlugin:
         self._poll_stop_event = None
 
         rate = plugin_config.get("publish_rate_hz", 50)
+        self._leg_reader = kwargs.get("leg_reader")
+        self._leg_thread = None
         leg_odom_cfg = kwargs.get("leg_odometry_config") or {}
         self._leg_odom_enabled = bool(
             leg_odom_cfg.get("enabled", True) and str(variant).lower() == "pro"
@@ -884,6 +891,8 @@ class StatePlugin:
             leg_odom_rate_hz=self._leg_odom_rate_hz,
         )
         executor.add_node(self._node)
+        if self._leg_odom_enabled and self._leg_reader is not None and leg_odom_cfg.get("record", True):
+            self._node._recorder = OdomRecorder("/opt/phanthy-motus/data/adam/leg_odometry.jsonl")
         battery_cfg = plugin_config.get("battery_pac", {})
         self._battery_receiver = BatteryStatusReceiver(
             battery_cfg.get("url") or kwargs.get("pac_url", "http://localhost:8626"),
@@ -894,6 +903,22 @@ class StatePlugin:
 
         # DDS subscribers (pre-created in main.py before rclpy.init to avoid conflict)
         self._lowstate_sub = dds_lowstate_sub
+
+    def _poll_legs(self, stop_event):
+        warn_after = time.monotonic() + 5
+        while not stop_event.is_set():
+            try:
+                msg = self._leg_reader.read()
+                if not self._node._leg_odom_active or (
+                        msg is not None and self._node.update_leg_state(msg)):
+                    warn_after = time.monotonic() + 5
+                    continue
+            except Exception:
+                if stop_event.wait(0.1):
+                    break
+            if time.monotonic() >= warn_after:
+                logging.getLogger(__name__).warning("No usable leg rt/lowstate on DDS domain 0")
+                warn_after = time.monotonic() + 30
 
     def _poll_dds(self, stop_event: threading.Event):
         """Poll DDS subscribers in a background thread."""
@@ -960,7 +985,7 @@ class StatePlugin:
                 "name": "leg_odometry",
                 "type": "sensor",
                 "description": (
-                    "Adam Pro read-only kinematic leg odometry from 12 leg joints "
+                    "Adam Pro read-only DDS domain 0 leg odometry from 12 leg joints "
                     "and IMU — flat data/json dashboard stream plus standard "
                     "motus.odom/1 on state/odom"
                 ),
@@ -976,18 +1001,20 @@ class StatePlugin:
         self._battery_receiver.start()
         self._running = True
         self._node.set_active(True)
-        if self._lowstate_sub:
-            with self._poll_lifecycle_lock:
-                if self._poll_thread is None or not self._poll_thread.is_alive():
-                    stop_event = threading.Event()
-                    self._poll_stop_event = stop_event
-                    self._poll_thread = threading.Thread(
-                        target=self._poll_dds,
-                        args=(stop_event,),
-                        daemon=True,
-                        name="adam_lowstate_poll",
-                    )
-                    self._poll_thread.start()
+        with self._poll_lifecycle_lock:
+            if self._poll_stop_event is not None:
+                return
+            self._poll_stop_event = threading.Event()
+            if self._lowstate_sub is not None:
+                self._poll_thread = threading.Thread(
+                    target=self._poll_dds, args=(self._poll_stop_event,),
+                    name="adam_lowstate_poll", daemon=True)
+                self._poll_thread.start()
+            if self._leg_odom_enabled and self._leg_reader is not None:
+                self._leg_thread = threading.Thread(
+                    target=self._poll_legs, args=(self._poll_stop_event,),
+                    name="adam_leg_domain0", daemon=True)
+                self._leg_thread.start()
 
     @staticmethod
     def _cleanup(resources):
@@ -1011,19 +1038,21 @@ class StatePlugin:
 
     def _stop_dds_polling(self):
         with self._poll_lifecycle_lock:
-            thread = self._poll_thread
-            stop_event = self._poll_stop_event
-            if stop_event is not None:
-                stop_event.set()
-            if thread is not None and thread is not threading.current_thread():
-                thread.join(1.5)
-            if thread is not None and thread.is_alive():
+            if self._poll_stop_event is not None:
+                self._poll_stop_event.set()
+            threads = (self._poll_thread, getattr(self, "_leg_thread", None))
+            for thread in threads:
+                if thread is not None and thread is not threading.current_thread():
+                    thread.join(1.5)
+            if any(t is not None and t.is_alive() for t in threads):
                 raise RuntimeError("DDS polling thread did not stop")
-            self._poll_thread = None
+            self._poll_thread = self._leg_thread = None
             self._poll_stop_event = None
 
     def close(self):
         resources = [("stop", self.stop)]
+        if self._node is not None and self._node._recorder is not None:
+            resources.append(("leg recorder", self._node._recorder.close))
         if self._node is not None:
             if self._executor is not None:
                 resources.append(("ROS executor detach", lambda: self._executor.remove_node(self._node)))
@@ -1036,6 +1065,9 @@ class StatePlugin:
                 {"topic": self._node._topic_leg_odom_json, "format": "data/json"},
                 {"topic": self._node._topic_leg_odom, "format": "state/odom"},
             ]
+            if action in ("start", "info", "leg_odometry") and self._leg_reader is None:
+                return {"success": False, "state": "unavailable", "code": "LEG_DDS_UNAVAILABLE",
+                        "dds_domain_id": 0, "topic_out": leg_topics}
             if action == "start":
                 if not self._running:
                     self.start()
@@ -1053,8 +1085,14 @@ class StatePlugin:
                 }
             if action in ("info", "leg_odometry"):
                 leg_running = self._running and self._node._leg_odom_active
+                recorder = self._node._recorder
                 return {
                     "state": "running" if leg_running else "idle",
+                    "dds_domain_id": 0,
+                    "recording": None if recorder is None else {
+                        "path": str(recorder.path), "session_id": recorder.session,
+                        "last_stamp_ms": recorder.last_stamp_ms, "dropped": recorder.dropped,
+                    },
                     "odom_interface": self._leg_odom_interface,
                     "topic_out": leg_topics,
                 }
@@ -1367,6 +1405,236 @@ class RlLocoPlugin:
         if action == "set_height":
             return self._grpc.set_height(args.get("height", 0.0))
         return None
+
+
+class MpcLocoPlugin(RlLocoPlugin):
+    """Independent traditional card sharing only the schema and initialization."""
+
+    PREFIX = "loco_mpc"
+    # Preserve the existing 1 rad/s command bound at the UI's 0.01°/s resolution.
+    MAX_YAW_DEG_S = 57.29
+
+    def __init__(self, plugin_config, namespace, executor, grpc_client, **kwargs):
+        super().__init__(plugin_config, namespace, executor, grpc_client, **kwargs)
+        self._allow_domain_1_walk = plugin_config.get("allow_domain_1_walk") is True
+
+    def get_tool(self):
+        tool = super().get_tool()
+        tool["name"] = self.PREFIX
+        tool["description"] = "Adam Pro 传统 MPC 控制，定时移动与停止，不切换控制域"
+        schema = tool["inputSchema"]
+        props = schema["properties"]
+        del props["height"], schema["x-action-params"]["set_height"]
+        props = schema["properties"] = {
+            ("vyaw_deg_s" if key == "vyaw" else key): value for key, value in props.items()
+        }
+        props["vyaw_deg_s"].update(
+            title="转向角速度（度/秒）", minimum=-self.MAX_YAW_DEG_S,
+            maximum=self.MAX_YAW_DEG_S,
+            description="每秒转动的度数，范围 -57.29 至 57.29 °/s。正负方向由机器人坐标系定义。")
+        schema["x-action-params"]["move"]["params"] = ["vx", "vy", "vyaw_deg_s", "duration_s"]
+        props["action"]["enum"] = ["move", "stop", "preview_move"]
+        props["action"]["oneOf"] = [v for v in props["action"]["oneOf"]
+                                    if v["const"] != "set_height"]
+        props["action"]["oneOf"].append(
+            {"const": "preview_move", "title": "模拟跳过控制域检查（只读）"})
+        schema["x-action-params"]["preview_move"] = {
+            "params": [], "description": "仅检查当前步态状态，不切换模式或发送速度。"}
+        props["duration_s"].update(maximum=5.0, description="0.1–5 秒，指速度指令时长。到时发零速度，控制域 0 另等速度和站立确认。")
+        return tool
+
+    @staticmethod
+    def _walk_step(state):
+        if state.get("fsm_state") == "Walk":
+            return "SetSpeed"
+        if state.get("fsm_state") == "Stand" and "Walk" in (state.get("mode_enable_list") or []):
+            return "SetMode(Walk)"
+        return "WALK_NOT_ALLOWED"
+
+    # Feedback tolerances, not a guarantee of physical standstill.
+    _LINEAR_EPS = 0.02  # m/s
+    _YAW_EPS = 0.03  # rad/s
+
+    def _return_to_stand(self, action_id, started, timing):
+        deadline = time.monotonic() + 5
+        requested = False
+        retried = False
+        state = {}
+        while time.monotonic() < deadline:
+            # Keep the action pending during readback, but allow stop to preempt it.
+            with self._move_lock:
+                if self._pending_action_id != action_id:
+                    return {"success": False, "code": "CANCELLED"}
+            state = self._grpc.check_walk()
+            if not state.get("success"):
+                return state
+            mode = state["fsm_state"]
+            elapsed = round((time.monotonic() - started) * 1000)
+            velocity = (state["x_vel"], state["y_vel"], state["yaw_vel"])
+            if not all(math.isfinite(v) for v in velocity):
+                return {"success": False, "code": "INVALID_VELOCITY_FEEDBACK"}
+            timing.setdefault("first_feedback_ms", elapsed)
+            timing.setdefault("first_velocity", velocity)
+            slow = (math.hypot(*velocity[:2]) <= self._LINEAR_EPS
+                    and abs(velocity[2]) <= self._YAW_EPS)
+            if slow:
+                timing.setdefault("first_low_speed_ms", elapsed)
+            if mode == "Stand" and slow:
+                return state
+            if mode not in ("Walk", "W2S", "Stand"):
+                return {"success": False, "code": "UNEXPECTED_MODE", "state": state}
+            # Never write speed during a mode transition or after cancellation.
+            if mode == "Walk" and not slow and not requested and not retried:
+                with self._move_lock:
+                    if self._pending_action_id != action_id:
+                        return {"success": False, "code": "CANCELLED"}
+                    timing["zero_retry_ms"] = round((time.monotonic() - started) * 1000)
+                    retry = self._grpc.set_velocity(0.0, 0.0, 0.0)
+                retried = True
+                if not retry.get("success"):
+                    return dict(retry, code="ZERO_RETRY_FAILED")
+                continue  # Refresh domain and allowed modes after the extra RPC.
+            if not requested and mode == "Walk" and "Stand" in state["mode_enable_list"]:
+                with self._move_lock:
+                    if self._pending_action_id != action_id:
+                        return {"success": False, "code": "CANCELLED"}
+                    timing["stand_request_ms"] = round((time.monotonic() - started) * 1000)
+                    reply = self._grpc.enter_stand()
+                if not reply.get("success"):
+                    return dict(reply, code="STAND_REJECTED")
+                requested = True
+            time.sleep(0.1)
+        code = "VELOCITY_TIMEOUT" if state.get("fsm_state") == "Stand" else "STAND_TIMEOUT"
+        return {"success": False, "code": code, "state": state}
+
+    def _finish(self, expected=None, *, timed=False, domain=None, started=None, duration=None):
+        with self._move_lock:
+            current = self._pending_action_id
+            if expected is not None and current != expected:
+                return
+            self._move_generation += 1
+            zero_at = time.monotonic()
+            result = self._grpc.set_velocity(0.0, 0.0, 0.0)
+            zero_ack = time.monotonic()
+            stand = timed and domain == 0 and result.get("success")
+            if not stand:
+                self._pending_action_id = None
+        if timed:
+            timing = {"duration_ms": round(duration * 1000),
+                      "zero_sent_ms": round((zero_at - started) * 1000),
+                      "zero_reply_ms": round((zero_ack - started) * 1000)}
+        if stand:
+            result = self._return_to_stand(current, started, timing)
+            with self._move_lock:
+                if self._pending_action_id != current:
+                    return
+                self._pending_action_id = None
+        if timed:
+            timing["finish_ms"] = round((time.monotonic() - started) * 1000)
+            result = dict(result, timing=timing)
+            print(f"[loco_mpc] {current} timed stop: {result}", flush=True)
+        if current:
+            status = "completed" if timed else "cancelled"
+            _notify_action_completion(current, status if result.get("success") else "failed",
+                                      result, self.PREFIX)
+        return result
+
+    def stop(self):
+        with self._move_lock:
+            self._move_generation += 1
+            current = self._pending_action_id
+        if current:
+            return self._finish(current)
+
+    def dispatch(self, action, args):
+        if action in ("start", "info"):
+            return {"state": "ready", "grpc_api": "mpc",
+                    "allow_domain_1_walk": self._allow_domain_1_walk}
+        if action == "preview_move":
+            state = self._grpc.get_robot_state()
+            if not state.get("success"):
+                return state
+            return {"success": True, "preview_only": True, "motion_sent": False,
+                    "robot_state": state, "next_step_without_domain_check": self._walk_step(state),
+                    "message": "仅模拟卡片判断，未验证控制器是否接受指令。"}
+        if action == "stop":
+            result = self._finish()
+            return dict(result, state="idle") if result.get("success") else result
+        if action != "move":
+            return {"success": False, "code": "UNSUPPORTED_IN_MPC", "message": str(action)}
+        duration = args.get("duration_s")
+        # Old saved calls used vyaw in rad/s. Never silently reinterpret them.
+        yaw = args.get("vyaw", 0.0)
+        if "vyaw_deg_s" in args:
+            degrees = args["vyaw_deg_s"]
+            if ("vyaw" in args or type(degrees) not in (int, float)
+                    or not -self.MAX_YAW_DEG_S <= degrees <= self.MAX_YAW_DEG_S):
+                return {"success": False, "code": "INVALID_ARGUMENT",
+                        "message": "Use only vyaw_deg_s in [-57.29, 57.29] degrees/s"}
+            yaw = math.radians(degrees)
+        speeds = (args.get("vx", 0.0), args.get("vy", 0.0), yaw)
+        if (type(duration) not in (int, float) or not 0.1 <= duration <= 5
+                or any(type(v) not in (int, float) or not -1 <= v <= 1 for v in speeds)):
+            return {"success": False, "code": "INVALID_ARGUMENT",
+                    "message": "duration_s must be in [0.1, 5], vx/vy in [-1, 1] m/s, legacy vyaw in [-1, 1] rad/s"}
+        if not any(speeds):
+            return self._finish()
+
+        # Stop invalidates a move even while the FSM transition is pending.
+        with self._move_lock:
+            if self._pending_action_id:
+                return {"success": False, "code": "BUSY", "message": "Stop the active move first"}
+            self._move_generation += 1
+            generation = self._move_generation
+        deadline = time.monotonic() + 5
+        requested = False
+        initial_domain = None
+        cancelled = {"success": False, "code": "CANCELLED", "message": "Move superseded"}
+        while time.monotonic() < deadline:
+            state = self._grpc.check_walk(allow_domain_1_walk=self._allow_domain_1_walk)
+            if not state.get("success"):
+                return state
+            if initial_domain is None:
+                initial_domain = state["current_control_mode"]
+            elif initial_domain != state["current_control_mode"]:
+                return {"success": False, "code": "DOMAIN_CHANGED",
+                        "message": "Control domain changed during transition"}
+            mode = state.get("fsm_state")
+            with self._move_lock:
+                if generation != self._move_generation:
+                    return cancelled
+                step = self._walk_step(state)
+                if step == "SetSpeed":
+                    break
+                if not requested and step == "SetMode(Walk)":
+                    transition = self._grpc.enter_walk()
+                    if not transition.get("success"):
+                        return transition
+                    requested = True
+                elif not requested or mode not in ("Stand", "S2W"):
+                    return {"success": False, "code": "WALK_NOT_ALLOWED",
+                            "message": "Expected Walk or Stand with Walk enabled", "state": state}
+            time.sleep(0.1)
+        else:
+            return {"success": False, "code": "WALK_TIMEOUT", "message": "Walk not confirmed"}
+
+        with self._move_lock:
+            if generation != self._move_generation:
+                return cancelled
+            action_id = f"adam_loco_mpc_move_{uuid.uuid4().hex[:8]}"
+            started = time.monotonic()
+            result = self._grpc.set_velocity(*speeds, timeout=min(duration, 1.0))
+            if not result.get("success"):
+                # A lost reply does not mean the controller missed the request.
+                return dict(result, stop_result=self._grpc.set_velocity(0.0, 0.0, 0.0))
+            self._pending_action_id = action_id
+            timer = threading.Timer(max(0, started + duration - time.monotonic()),
+                                    self._finish, args=(action_id,),
+                                    kwargs={"timed": True, "domain": initial_domain,
+                                            "started": started, "duration": duration})
+            timer.daemon = True
+            timer.start()
+            return dict(result, duration_s=duration, auto_stop=True, action_id=action_id)
 
 
 def _ensure_rl_locomotion(grpc_client):
@@ -5099,7 +5367,7 @@ class AdamDeviceBundle:
     def __init__(self, config: dict, namespace: str, executor, grpc_client,
                  dds_lowstate_sub=None, dds_handstate_sub=None,
                  dds_hand_pub=None, dds_lowcmd_pub=None,
-                 dds_arm_lowstate_sub=None, ros2_enabled: bool | None = None):
+                 dds_arm_lowstate_sub=None, ros2_enabled: bool | None = None, leg_reader=None):
         self._plugins = []
         self._tool_map = {}  # tool_name → plugin
 
@@ -5123,6 +5391,7 @@ class AdamDeviceBundle:
                 plugins_cfg.get("state", {}), namespace, executor,
                 variant=variant,
                 dds_lowstate_sub=dds_lowstate_sub,
+                leg_reader=leg_reader,
                 leg_odometry_config=plugins_cfg.get("leg_odometry", {}),
                 pac_url=plugins_cfg.get("estop", {}).get("pac_url") or
                     "http://{}:8626".format(os.environ.get("GRPC_HOST", config.get("grpc_host", "localhost"))),
@@ -5139,11 +5408,11 @@ class AdamDeviceBundle:
             )
             self._plugins.append(p)
 
-        # The default LocoPlugin preserves the historic dashboard contract;
-        # the RL variant exposes the full pnd.robot gRPC API.
-        loco_cfg = plugins_cfg.get("loco", {})
+        mpc = getattr(grpc_client, "api", "rl") == "mpc"
+        loco_cfg = plugins_cfg.get("loco_mpc" if mpc else "loco", {})
         if loco_cfg.get("enabled", True):
-            p = RlLocoPlugin(
+            loco_class = MpcLocoPlugin if mpc else RlLocoPlugin
+            p = loco_class(
                 loco_cfg, namespace, executor,
                 grpc_client=grpc_client,
             )
@@ -5157,7 +5426,7 @@ class AdamDeviceBundle:
                     ("tracking_motion", TrackingMotionPlugin))
         for card_name, card_class in rl_cards:
             card_cfg = plugins_cfg.get(card_name, {})
-            if card_cfg.get("enabled", False):
+            if not mpc and card_cfg.get("enabled", False):
                 self._plugins.append(card_class(
                     card_cfg, namespace, executor, grpc_client=grpc_client,
                 ))

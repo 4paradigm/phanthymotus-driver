@@ -14,8 +14,15 @@ on ``state/odom`` for Agent Core odometry consumers.
 
 from __future__ import annotations
 
+import json
+import logging
+from logging.handlers import RotatingFileHandler
 import math
+from pathlib import Path
+import queue
 import threading
+import time
+import uuid
 
 from common import odom as _odom
 
@@ -393,3 +400,91 @@ class AdamLegOdometry:
                 },
             )
             return flat_sample, odom_sample
+
+
+class LegStateReader:
+    """Dedicated read-only participant. Never reinitialize the SDK singleton."""
+
+    def __init__(self, interface, shared_domain):
+        from cyclonedds.domain import Domain, DomainParticipant
+        from pndbotics_sdk_py.core.channel import Channel
+        from pndbotics_sdk_py.core.channel_config import ChannelConfigAutoDetermine, ChannelConfigHasInterface
+        from pndbotics_sdk_py.idl.pnd_adam.msg.dds_ import LowState_
+
+        # Cyclone only permits one Domain instance per ID in this process.
+        self._domain = None
+        if shared_domain != 0:
+            config = (ChannelConfigHasInterface.replace("$__IF_NAME__$", interface)
+                      if interface else ChannelConfigAutoDetermine)
+            self._domain = Domain(0, config)
+        self._participant = DomainParticipant(0)
+        self._channel = Channel(self._participant, "rt/lowstate", LowState_)
+        self._channel.SetReader()
+
+    def read(self):
+        return self._channel.Read(timeout=0.2)
+
+    def close(self):
+        self._channel.CloseReader()
+
+
+class _OdomFile(RotatingFileHandler):
+    def handleError(self, record):
+        # Propagate writes/rollover failures to the logger worker only.
+        raise
+
+
+class OdomRecorder:
+    """Bounded, nonblocking JSONL sink for the same samples shown in the UI."""
+
+    def __init__(self, path, max_bytes=16 * 1024 * 1024, backups=3):
+        self.path = Path(path)
+        self.session = uuid.uuid4().hex
+        self.dropped = 0
+        self.last_stamp_ms = None
+        self._limit = max_bytes
+        self._backups = backups
+        self._queue = queue.Queue(maxsize=256)
+        self._closing = threading.Event()
+        self._thread = threading.Thread(target=self._write, name="adam_odom_log", daemon=True)
+        self._thread.start()
+
+    def submit(self, sample):
+        if self._closing.is_set():
+            return
+        try:
+            self._queue.put_nowait(dict(sample, session_id=self.session, dds_domain_id=0))
+        except queue.Full:
+            self.dropped += 1
+
+    def _write(self):
+        sink = None
+        retry_at = 0.0
+        try:
+            while not self._closing.is_set() or not self._queue.empty():
+                try:
+                    row = self._queue.get(timeout=0.2)
+                except queue.Empty:
+                    continue
+                if time.monotonic() < retry_at:
+                    self.dropped += 1
+                    continue
+                try:
+                    if sink is None:
+                        self.path.parent.mkdir(parents=True, exist_ok=True)
+                        sink = _OdomFile(self.path, maxBytes=self._limit,
+                                         backupCount=self._backups, encoding="utf-8")
+                    line = json.dumps(row, allow_nan=False, separators=(",", ":"))
+                    sink.emit(logging.LogRecord("leg_odometry", logging.INFO, "", 0, line, (), None))
+                    self.last_stamp_ms = row["stamp_ms"]
+                except (OSError, ValueError, TypeError) as exc:
+                    self.dropped += 1
+                    retry_at = time.monotonic() + 5
+                    logging.getLogger(__name__).warning("Leg odometry recording failed: %s", exc)
+        finally:
+            if sink is not None:
+                sink.close()
+
+    def close(self):
+        self._closing.set()
+        self._thread.join(timeout=2)
