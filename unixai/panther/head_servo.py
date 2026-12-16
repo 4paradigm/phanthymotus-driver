@@ -52,7 +52,9 @@ def descriptor(config: dict, head_config: dict) -> dict:
     max_wz = _positive(config, "max_wz_rad_s", head_speed_rad_s)
     if hz > MAX_HZ or max_wy > head_speed_rad_s + 1e-9 or max_wz > head_speed_rad_s + 1e-9:
         raise ValueError("head_servo rate/speed exceeds Panther head limits")
-    angular_step = _positive(config, "angular_acceleration_rad_s2", 1.0) / hz
+    # Bound per-message delta by MAX_HZ (20 Hz admission ceiling) so configured
+    # angular_acceleration_rad_s2 is a hard ceiling even at maximum message rate.
+    angular_step = _positive(config, "angular_acceleration_rad_s2", 1.0) / MAX_HZ
     result = {
         "control_interface": "motus.control/1",
         "mode": "twist",

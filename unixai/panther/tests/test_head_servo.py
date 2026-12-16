@@ -126,6 +126,7 @@ class HeadServoSchemaTest(unittest.TestCase):
         self.assertIs(cfg["plugins"]["head_servo"]["dry_run"], True)
         driver_yaml = yaml.safe_load((DRIVER / "driver.yaml").read_text(encoding="utf-8"))
         self.assertIn({"name": "head_servo", "type": "actuator"}, driver_yaml["cards"])
+        self.assertIn("head servo", driver_yaml["description"].lower())
         dockerfile = (DRIVER / "Dockerfile").read_text(encoding="utf-8")
         self.assertIn("head_servo.py", dockerfile)
 
@@ -201,18 +202,18 @@ class HeadServoStreamTest(unittest.TestCase):
         self.servo._step()
 
     def test_integrates_wy_wz_with_lead_and_joint_limit_clamping(self):
-        # Ramp limited: max_delta_per_step = 1.0 / 10.0 = 0.1 rad/s per step.
+        # Ramp limited by MAX_HZ (20 Hz): max_delta_per_step = 1.0 / 20.0 = 0.05 rad/s per step.
         self.send(make_cmd(self.clock, seq=1, values=[0, 0, 0, 0, 0.3, 0.3]))
         self.assertEqual(len(self.device.published), 1)
         yaw1, pitch1, moving1 = self.device.published[-1]
         self.assertTrue(moving1)
-        # First step applies ramp-limited wy=0.1, wz=0.1 over dt=0.1s -> 0.01 rad each.
-        self.assertAlmostEqual(yaw1, 0.01, places=5)
-        self.assertAlmostEqual(pitch1, 0.01, places=5)
+        # First step applies ramp-limited wy=0.05, wz=0.05 over dt=0.1s -> 0.005 rad each.
+        self.assertAlmostEqual(yaw1, 0.005, places=5)
+        self.assertAlmostEqual(pitch1, 0.005, places=5)
 
         # Repeatedly drive yaw while measured feedback stays at 0 -> lead clamp caps at 5 deg.
         max_lead = math.radians(5.0)
-        for seq in range(2, 25):
+        for seq in range(2, 35):
             self.clock.advance(0.06)
             self.send(make_cmd(self.clock, seq=seq, values=[0, 0, 0, 0, 0.0, 0.34]))
         last_yaw, _, _ = self.device.published[-1]
@@ -223,12 +224,29 @@ class HeadServoStreamTest(unittest.TestCase):
         self.device.measured = (0.0, math.radians(19.0))
         self.servo._target = None
         self.clock.advance(0.06)
-        self.send(make_cmd(self.clock, seq=30, values=[0, 0, 0, 0, 0.34, 0.0]))
-        for seq in range(31, 40):
+        self.send(make_cmd(self.clock, seq=40, values=[0, 0, 0, 0, 0.34, 0.0]))
+        for seq in range(41, 55):
             self.clock.advance(0.06)
             self.send(make_cmd(self.clock, seq=seq, values=[0, 0, 0, 0, 0.34, 0.0]))
         _, last_pitch, _ = self.device.published[-1]
         self.assertLessEqual(last_pitch, math.radians(20.0) + 1e-9)
+
+    def test_20hz_admission_velocity_ramp_respects_acceleration_ceiling(self):
+        # Submit constant max-speed twist at the 20 Hz admission limit (every 50 ms)
+        # and verify accepted velocity increases by at most 1.0 rad/s^2 (0.05 rad/s per step).
+        prev_wy = 0.0
+        prev_wz = 0.0
+        for seq in range(1, 7):
+            if seq > 1:
+                self.clock.advance(0.05)
+            self.send(make_cmd(self.clock, seq=seq, values=[0, 0, 0, 0, 0.34, 0.34]))
+            wy, wz = self.servo._values[4], self.servo._values[5]
+            self.assertAlmostEqual(wy - prev_wy, 0.05, places=6)
+            self.assertAlmostEqual(wz - prev_wz, 0.05, places=6)
+            prev_wy, prev_wz = wy, wz
+        # After 6 steps (0.30 s at 20 Hz), velocity reaches 0.30 rad/s (<= 1.0 rad/s^2).
+        self.assertAlmostEqual(self.servo._values[4], 0.30, places=6)
+        self.assertAlmostEqual(self.servo._values[5], 0.30, places=6)
 
     def test_rejects_unsupported_axes_and_invalid_commands(self):
         bad = [
