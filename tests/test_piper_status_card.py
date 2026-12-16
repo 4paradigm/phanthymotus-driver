@@ -145,7 +145,8 @@ class StatusCardTests(unittest.TestCase):
             entered.set();release.wait(5)
             # Simulate completion after the runtime's last cancellation check.
             return good(**kwargs)
-        def disconnect():
+        def disconnect(*, default_only):
+            self.assertTrue(default_only)
             disconnected.append(r.driver);r.driver=None
         r.connected=blocked;r.disconnect=disconnect
         plugin=PiperStatusCard(r,auto_connect=True)

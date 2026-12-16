@@ -219,9 +219,7 @@ class PiperPlugin(PiperRuntime):
                 in_scope = self.active_object == ('arm' if target == 'arm' else 'gripper')
             affected = self.gate.locked() and in_scope
             if affected:
-                self.cancel.set()
-                if self.driver is not None and active not in {'piper_photo', 'motion_planner'}:
-                    self.driver.cancel_motion()
+                self._cancel_active()
         return {'state': 'stopping' if affected else 'idle', 'operation_stopping': affected,
                 'active_card': active, 'motor_torque_released': False,
                 'message': '已请求取消并尽力保持；请读取反馈和完成结果' if affected else '本驱动当前没有所选范围内的动作',

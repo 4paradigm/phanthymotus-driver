@@ -16,67 +16,7 @@ motor state, faults, capabilities and actual task outcomes.
 | Set gripper | `set_gripper_opening`, `width_mm`, effective SDK/deployment bounds, normally 0–70 mm, default 20 mm adjusted to bounds |
 | Read feedback | `read_feedback`, no inputs. Returns measured opening (mm), signed torque (N·m), enable state, fault code, timestamp and sample age (ms). Missing, stale or future-dated feedback returns `unavailable`. |
 | Stop | Cancel current preparation/movement and attempt a measured hold; retain motor torque |
-
-## MoveIt 2 motion planner card
-
-The release Dockerfile packages MoveIt 2, OMPL, the KDL solver, and the official
-PiPER arm and gripper meshes. The shipped configuration enables the card
-(`motion_planner.enabled: true`). The service defaults to motion disabled
-(`PIPER_MOTION_ENABLED=0`) with no arm or CAN binding. Use `info` to check
-the active configuration and blockers before testing.
-
-The default `motion_planner.backend: bundled`
-starts `move_group` inside the container on the first motion request. It feeds
-MoveIt measured joint positions and gripper width. MoveIt plans the path, and
-the PiPER joint controller follows its waypoints using live CAN feedback.
-The bundled driver interpolates joint positions within the configured speed
-cap. Supplied segment times are lower bounds. Untimed paths use the speed
-cap alone. This mode does not replay MoveIt velocities or accelerations.
-The controller must report idle before planning and before execution. Only
-the final target requires fresh, idle feedback within 0.5° for 0.5 seconds.
-`info` reports the motion permission and physical arm binding.
-
-In the workbench, map the candleLight USB-CAN adapters connected to PiPER.
-The bundled planner checks each mapped serial for fresh PiPER status, joint
-and motor frames on startup. The USB port dropdown on Run and Reset only
-lists responding arms. Port labels such as `1-2.2.1.2` are Linux USB topology
-paths, independent of left/right placement. The saved option also binds the
-adapter serial. Recreate pre-upgrade cards with saved `arm_side` inputs.
-After a USB reconnection or topology change, detect devices again, redeploy
-and refresh the tool list. Recheck the wiring if the CAN side has changed.
-
-For manual Compose deployments, map each adapter's current
-`/dev/bus/usb/BBB/DDD` path to the same container path with `rw` access and
-set `PIPER_PLANNER_USB_SERIALS` to the comma-separated serials. For one
-adapter, [the existing override](deploy/usb-can.compose.yml) with
-`PIPER_USB_CAN_DEVICE` and `PIPER_USB_CAN_SERIAL` also works.
-`PIPER_USB_CAN_SERIAL` selects the fixed receiver for Arm control and Joints.
-Changing the planner target never retargets other cards. SocketCAN with
-`PIPER_CAN_INTERFACE` remains separate from USB discovery.
-
-Keep motion disabled for discovery. Supervised operation requires an explicit
-deployment grant (`PIPER_MOTION_ENABLED=1`), CAN control and enabled motors.
-The planner does not switch modes or enable motors. It handles one operation
-at a time. Its collision model covers a single stock PiPER and gripper only.
-Other arms, the table, and site attachments are outside that model.
-
-Enter the absolute XYZ target in metres in `base_link`, the RPY angles in
-degrees for `link6`, and speed, then click Execute. `reset` plans to the
-six-joint zero target. In bundled mode each joint must stay within 12° of its
-starting position for the entire path, and speed is limited to 0.5–5°/s and
-1–10% SDK speed. A distant zero target can therefore be rejected. Use Stop
-trajectory to cancel an active request. Wait for its terminal result before
-sending another movement.
-
-For a calibrated external MoveIt installation, use `motion_planner.backend:
-external` in the active YAML selected by `CONFIG_PATH`. Set `enabled: true`,
-`action_name`, `base_frame`, and the `groups`, `end_effector_links`, and
-`joint_names` mappings for each supported side. The external stack owns
-trajectory execution. Older configurations without `backend` retain this mode.
-If goal acceptance or termination cannot be confirmed, the shared runtime
-blocks further arm commands, including those from other cards. Check the
-external controller and verify that motion has stopped before restarting
-the driver. An RPC timeout alone does not confirm a stop.
+| Get status | Passive actual feedback and per-action task/completion-delivery records |
 
 Absolute arrays permit `null` to retain a fresh measured component and require
 at least one numeric target. Relative arrays require numbers; use 0 for no
@@ -101,6 +41,35 @@ submission for actual stable arrival. Low-speed large moves can still exceed thi
 limit. Reset is a trajectory, not firmware reset, zero calibration or error
 clearing; its target and source appear in Get status. Physical return paths and
 stopping latency require separate supervised acceptance.
+
+## MoveIt 2 motion planner
+
+The release enables `motion_planner` with the `bundled` backend. Leave `PIPER_MOTION_ENABLED=0`
+during discovery. Check `info` for bindings and blockers. Supervised execution requires
+`PIPER_MOTION_ENABLED=1`, CAN control and enabled motors. The card never enables motors or changes modes.
+**Collision checks cover one stock PiPER and gripper only.** Other arms, tables and attachments are outside the model.
+
+Map candleLight adapters in the workbench. For Compose, map each `/dev/bus/usb/BBB/DDD` to the same
+container path with rw access and list serials in `PIPER_PLANNER_USB_SERIALS` separated by commas.
+For one adapter use the [USB override](deploy/usb-can.compose.yml) with `PIPER_USB_CAN_DEVICE` and
+`PIPER_USB_CAN_SERIAL`. Arm control and Joints stay on that fixed serial or a separate SocketCAN
+interface set by `PIPER_CAN_INTERFACE`. Select only one of these two fixed bindings.
+
+- Choose a responding USB port on Run or Reset. The saved value binds both topology and serial.
+  Recreate old `arm_side` cards. After reconnection, verify wiring, detect devices again, redeploy and refresh tools.
+- Run accepts absolute XYZ in metres in `base_link`, RPY in degrees for `link6`, and speed.
+  Reset targets six zero joint angles. Both reject paths exceeding 12° per joint from the start.
+- On first use the driver starts `move_group` with measured joints and gripper width. The controller
+  must be idle before planning and execution. SDK interpolation uses 0.5–5°/s and 1–10% SDK speed.
+  Segment times are lower bounds. MoveIt velocities and accelerations are ignored.
+  A commanded endpoint requires fresh idle feedback within 0.5° for 0.5 seconds.
+- Use Stop trajectory to cancel. Wait for the terminal result before starting another motion.
+
+For a calibrated external stack, set `motion_planner.backend` to `external` in the YAML selected by
+`CONFIG_PATH`. Configure `enabled`, `action_name`, `base_frame` and per-side `groups`, `end_effector_links`
+and `joint_names`. Legacy configurations without a backend also use external execution.
+An RPC timeout cannot confirm a stop. If acceptance or termination is unknown, all arm commands
+remain blocked. Verify the external controller has stopped before restarting the driver.
 
 ## Three-view live video on ALOHA
 

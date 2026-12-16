@@ -88,7 +88,7 @@ class PiperStatusCard:
                             # acquire/use it between creation and rollback.
                             if (self._connection_stop.is_set() and previous_driver is None
                                     and runtime.driver is not None):
-                                runtime.disconnect()
+                                runtime.disconnect(default_only=True)
                         self._connection_error = None
                         return
                 except Exception as exc:

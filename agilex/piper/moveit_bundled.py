@@ -163,7 +163,7 @@ class BundledMoveItBackend(MoveItBackend):
         sample.name = list(STATE_JOINTS)
         half_width = gripper.width_mm / 2000.
         sample.position = [*map(math.radians, state.joints_deg), half_width, -half_width]
-        return sample, state, gripper.width_mm
+        return sample, gripper.width_mm
 
     def _publish_feedback(self):
         with self.runtime.connection_lock:
@@ -171,7 +171,7 @@ class BundledMoveItBackend(MoveItBackend):
             if driver is None:
                 return
             try:
-                sample, _, _ = self._sample(driver)
+                sample, _ = self._sample(driver)
             except RuntimeError:
                 return
             self.publisher.publish(sample)
@@ -184,13 +184,13 @@ class BundledMoveItBackend(MoveItBackend):
         from agilex.piper.mac_can import linux_adapters
 
         serial, port, bus, address = target
-        driver = self.runtime.connected(cancel_event=self._runtime_cancel, planner_serial=serial)
-        if driver.usb_serial != serial or linux_adapters().get(serial) != (port, bus, address):
+        driver = self.runtime.receiver(serial)
+        if driver is None or driver.usb_serial != serial or linux_adapters().get(serial) != (port, bus, address):
             raise RuntimeError('PiPER USB 设备已变化，请重新部署并选择端口')
         require_controller_idle(driver)
         if not driver.stationary():
             raise RuntimeError('机械臂必须静止才能开始规划')
-        self.start_state, _, self.gripper_width = self._sample(driver)
+        self.start_state, self.gripper_width = self._sample(driver)
         self.driver = driver
         try:
             if self.publisher is None:
@@ -259,18 +259,27 @@ class BundledMoveItBackend(MoveItBackend):
         return {**super()._result(result, code), 'joints_deg': list(actual),
                 'motion_commanded': traversed}
 
+    def stop(self):
+        result = super().stop()
+        driver = self.driver
+        if driver is not None:
+            # Drain a submission that already passed its last cancellation check.
+            with driver._send_lock:
+                return result
+        return result
+
     def close(self):
         try:
-            if self.process is not None:
+            if self.process is not None and self.process.poll() is None:
+                self.process.terminate()
                 try:
-                    if self.process.poll() is None:
-                        self.process.terminate()
-                        try:
-                            self.process.wait(timeout=3)
-                        except subprocess.TimeoutExpired:
-                            self.process.kill()
-                            self.process.wait()
-                finally:
-                    self.params_dir.cleanup()
+                    self.process.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    self.process.kill()
+                    self.process.wait()
         finally:
-            super().close()
+            try:
+                if self.process is not None:
+                    self.params_dir.cleanup()
+            finally:
+                super().close()
