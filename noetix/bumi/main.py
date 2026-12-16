@@ -220,17 +220,17 @@ class BumiDeviceBundle:
         if waist_cfg.get("enabled") is True:
             if waist_cfg.get("backend", "read_only") not in ("read_only", "simulation"):
                 print("[bundle] Unsupported waist_control backend, skipping card", flush=True)
-                return
-            from waist_control import WaistControlPlugin
+            else:
+                from waist_control import WaistControlPlugin
 
-            def chassis_busy():
-                if loco_plugin is not None and loco_plugin.is_moving():
-                    return True
-                return servo_plugin is not None and servo_plugin.is_active()
+                def chassis_busy():
+                    if loco_plugin is not None and loco_plugin.is_moving():
+                        return True
+                    return servo_plugin is not None and servo_plugin.is_active()
 
-            self._plugins.append(WaistControlPlugin(
-                waist_cfg, namespace, executor, high_ctrl, chassis_busy=chassis_busy))
-            print("[bundle] WaistControlPlugin loaded")
+                self._plugins.append(WaistControlPlugin(
+                    waist_cfg, namespace, executor, high_ctrl, chassis_busy=chassis_busy))
+                print("[bundle] WaistControlPlugin loaded")
 
     def start_all(self) -> None:
         failed = 0

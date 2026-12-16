@@ -9,7 +9,9 @@ Add `waist_control` to Canvas and choose `check` for a
 read-only capture of joint and IMU feedback. Connect DecisionCore to this
 card to expose `look_left`, `look_right`, `look_around` and `look_forward`.
 These actions and `run`/`reset` require a new stationary standing check for
-each request. Wait for the asynchronous result. A valid preview reports ACP `error` with `reason=PREVIEW_ONLY` and the simulated `sequence_deg`. No physical motion is reported as completed.
+each request. Wait for the asynchronous result. A completed preview compares each target with the same measured waist angle.
+The response carries `preview_only: true`. The result contains `state: previewed`,
+`sample_deg`, `sequence_deg` and `delta_from_sample_deg`. No motor command is sent.
 This card ships without a hardware command backend.
 See [waist control](WAIST_CONTROL.md) for the status codes and limitations.
 

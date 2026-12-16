@@ -90,7 +90,7 @@ def preview(card, action="look_around", **kwargs):
     assert queued["state"] == "queued" and not queued["hardware_command"]
     aid, status, result, tool = events.get(timeout=3)
     assert queued["action_id"] == aid == result["action_id"]
-    assert status == result["state"] == "error"
+    assert status == ("completed" if result["state"] == "previewed" else "error")
     assert tool == "waist_control" and events.empty()
     assert not result["hardware_command"] and not result["position_verified"]
     assert not result["standing_waist_supported"]
@@ -171,7 +171,7 @@ def test_native_failure_ignores_even_valid_output(modules,monkeypatch,code,reaso
     monkeypatch.setattr(c, "_waist_feedback", lambda: pytest.fail("cache fallback after rejected source"))
     assert not c.dispatch("info", {})["waist_feedback"]["available"]
     c.stop()
-    assert c._last_check is None
+    assert c.dispatch("info", {})["last_check"] == r
     assert r["state"]=="unavailable" and r["reason"]==reason and "local_trace" not in r
 
 
@@ -201,7 +201,7 @@ def test_unavailable_and_concurrent_cancel(modules,monkeypatch):
     assert action_id == queued["action_id"] == result["action_id"]
     assert tool == "waist_control" and status == result["state"] == "cancelled"
     assert not result["hardware_command"] and events.empty()
-    assert c.dispatch("info",{})["last_check"] is None
+    assert c.dispatch("info",{})["last_check"]["reason"] == "READER_UNAVAILABLE"
 
 
 @pytest.mark.parametrize("config", [{}, {"backend": "simulation"}])
@@ -240,7 +240,7 @@ def test_check_thread_failure_releases_admission(modules, monkeypatch):
     assert await_check(c)["state"] == "unavailable"
 
 
-def test_stop_clears_summary_while_callback_is_blocked(modules, monkeypatch):
+def test_stop_retains_summary_while_callback_is_blocked(modules, monkeypatch):
     check, card = modules
     c = card.WaistControlPlugin({"backend": "simulation"}, "test", None)
     fake_reader(monkeypatch, check, encode([frame(i) for i in range(3)]))
@@ -257,7 +257,7 @@ def test_stop_clears_summary_while_callback_is_blocked(modules, monkeypatch):
         c.response_sent(queued["action_id"])
         assert entered.wait(2)
         c.stop()
-        assert not done.is_set() and c.dispatch("info", {})["last_check"] is None
+        assert not done.is_set() and c.dispatch("info", {})["last_check"]["action_id"] == queued["action_id"]
     finally:
         release.set()
     assert done.wait(2)
@@ -354,7 +354,7 @@ def test_each_action_rechecks_and_cannot_use_previous_success(modules, monkeypat
 
 
 @pytest.mark.parametrize("busy", [True, False, None, "raises"])
-def test_recheck_chassis_before_every_step(modules, monkeypatch, busy):
+def test_recheck_chassis_after_capture(modules, monkeypatch, busy):
     check, card = modules
     fake_reader(monkeypatch, check, encode(standing_frames()))
     checks = 0
@@ -362,7 +362,7 @@ def test_recheck_chassis_before_every_step(modules, monkeypatch, busy):
     def chassis_busy():
         nonlocal checks
         checks += 1
-        if checks < 3:  # preflight and the first target
+        if checks == 1:  # preflight
             return False
         if busy == "raises":
             raise RuntimeError
@@ -371,10 +371,11 @@ def test_recheck_chassis_before_every_step(modules, monkeypatch, busy):
     c = card.WaistControlPlugin({"backend": "simulation"}, "test", None, chassis_busy=chassis_busy)
     result = preview(c, angle_deg=90)
     if busy is False:
-        assert result["sequence_deg"] == [-30, 30, 0] and checks == 4
+        assert result["sequence_deg"] == [-30, 30, 0] and checks == 2
+        assert result["sample_deg"] == 30 and result["delta_from_sample_deg"] == [-60, 0, -30]
         assert "look_around" in c.dispatch("info", {})["description"]
     else:
-        assert result["state"] == "error" and checks == 3
+        assert result["state"] == "error" and checks == 2
         assert result["reason"] in ("MOTION_CONFLICT", "MOTION_UNKNOWN")
     c.stop()
 

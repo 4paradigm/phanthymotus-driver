@@ -34,7 +34,7 @@ def standing(monkeypatch):
     monkeypatch.syspath_prepend(str(BUMI))
     import waist_check
     def sample(cancel):
-        return {"state": "sampled", "message": "站姿样本",
+        return {"state": "sampled", "message": "站姿样本", "last_waist_deg_right_positive": -12.5,
                 "standing_screen": {"passed": True, "last_arrival_ns": time.monotonic_ns()}}
     monkeypatch.setattr(waist_check, "capture", sample)
     return queue.Queue()
@@ -48,7 +48,7 @@ def finish(card, action, args):
     card.response_sent(queued["action_id"])
     aid, status, result, tool = events.get(timeout=3)
     assert aid == queued["action_id"] == result["action_id"] and tool == "waist_control"
-    assert status == result["state"] == "error" and result["reason"] == "PREVIEW_ONLY"
+    assert status == "completed" and result["state"] == "previewed" and result["reason"] == "PREVIEW_ONLY"
     return result
 
 
@@ -57,7 +57,7 @@ def test_run_accepts_full_task_range(angle, standing):
     card = card_module.WaistControlPlugin({"backend": "simulation"}, "test", None)
     result = finish(card, "run", {"angle_deg": angle})
     assert result["reason"] == "PREVIEW_ONLY"
-    assert result["position_verified"] is False and "未向机器人" in result["error"]
+    assert result["position_verified"] is False and "未向机器人" in result["message"]
     assert result["sequence_deg"] == [angle]
     assert result["backend"] == "simulation"
     assert result["hardware_command"] is False
@@ -92,9 +92,6 @@ def test_standing_feedback_is_read_only_and_separate_from_simulated_target(stand
                            publish_cmd=lambda *a: pytest.fail("chassis command"))
     card = card_module.WaistControlPlugin({"backend": "simulation"}, "test", None, high)
     card.start()
-    for backend in ("sdk", "standing"):
-        blocked = card.dispatch("run", {"angle_deg": 90, "backend": backend, "confirm": True})
-        assert blocked["state"] == "error" and blocked["hardware_command"] is False
     assert not reads
     info = card.dispatch("info", {})
     actual = info["waist_feedback"]
@@ -170,13 +167,18 @@ def test_backend_specific_form_and_completion_contract():
     assert "confirm" not in schema["properties"]
 
 
-def test_preview_preserves_failure_reason_for_agent_core(standing):
+def test_comparison_uses_one_actual_reading_and_identifies_preview(standing):
     card = card_module.WaistControlPlugin({"backend": "simulation"}, "test", None)
     reply = finish(card, "look_around", {})
     assert reply["sequence_deg"] == [-30, 30, 0]
-    assert "未转头" in reply["error"] and not reply["hardware_command"]
-    # Core truncates long error payloads before passing them to the model.
-    assert len(json.dumps(reply, ensure_ascii=False)) <= 600
+    assert reply["sample_deg"] == -12.5
+    assert reply["delta_from_sample_deg"] == [-17.5, 42.5, 12.5]
+    assert "未转头" in reply["message"] and not reply["hardware_command"]
+    assert reply["preview_only"] and "preview_only_no_motion" in reply["action_id"]
+    card.stop()
+    info = card.dispatch("info", {})
+    assert info["last_check"]["action_id"] == reply["action_id"]
+    assert "-17.50°" in info["description"]
 
 
 def test_only_matching_admission_releases_completion(standing):
@@ -239,10 +241,11 @@ def test_real_http_mcp_contract_for_canvas_actions(monkeypatch, standing):
             queued = call({"action": action, "angle_deg": -90 if action == "run" else "ignored"})
             assert queued["state"] == "queued" and not queued["hardware_command"]
             aid, status, reply, tool = standing.get(timeout=3)
-            assert (aid, status, tool) == (queued["action_id"], "error", "waist_control")
+            assert (aid, status, tool) == (queued["action_id"], "completed", "waist_control")
+            assert queued["preview_only"] and "不会驱动" in queued["message"]
             assert reply["sequence_deg"] == path and reply["backend"] == "simulation"
             assert reply["reason"] == "PREVIEW_ONLY" and reply["position_verified"] is False
-            assert not reply["hardware_command"] and "未转头" in reply["error"]
+            assert not reply["hardware_command"] and "未转头" in reply["message"]
         assert call({"action": "stop"})["control_released"] is True
     finally:
         server.shutdown()

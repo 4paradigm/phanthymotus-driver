@@ -71,7 +71,7 @@ class WaistControlPlugin:
         completion = ["check"]
         properties = {}
         if self._backend == "simulation":
-            description = ("Bumi 转腰看向指定方向，当前仅模拟，不驱动真机、不采集画面。"
+            description = ("Bumi 比较腰角读数与看向目标，完成仅指比较结束。当前仅模拟，不驱动真机、不采集画面。"
                            "仅响应明确的朝向请求，不用于否定、询问能力、走动或整机转向。"
                            "每次动作自动检查静止站姿。说明未执行的原因，不改用底盘或自动起身。")
             properties["angle_deg"] = {"type": "number", "minimum": -90, "maximum": 90,
@@ -144,9 +144,15 @@ class WaistControlPlugin:
         parts = [self.get_tool()["description"]]
         if check:
             parts.insert(0, f"上次检查（{check['state']}）" + check["message"])
-        if last and last.get("reason") == "PREVIEW_ONLY":
+        # Display one capture at a time. A later check must not inherit an
+        # earlier preview's angle when the new source is unavailable.
+        if check and last and check["action_id"] != last["action_id"]:
+            return " ".join(parts)
+        if last and last.get("state") == "previewed":
             path = " → ".join(f"{v:.2f}°" for v in last["sequence_deg"])
-            parts.append(f"上次模拟目标 {path}（{last['action']}），未驱动真机。")
+            deltas = "、".join(f"{v:+.2f}°" for v in last["delta_from_sample_deg"])
+            parts.append(f"上次模拟目标 {path}（{last['action']}），相对该次腰角读数"
+                         f"{last['sample_deg']:.2f}° 的差值为 {deltas}。未驱动真机。")
         elif last and last.get("error"):
             parts.append(f"上次请求未执行：{last['error']}")
         if check:
@@ -164,7 +170,6 @@ class WaistControlPlugin:
         with self._lock:
             if self._check_cancel is not None:
                 self._check_cancel.set()
-            self._last_check = None
             self._state = "idle"
         return {"state": "idle", "hardware_command": False,
                 "control_released": True, "position_verified": False}
@@ -219,12 +224,12 @@ class WaistControlPlugin:
                 return {"state": "busy", "message": "卡片正在执行。", **flags}
             self._busy = True
             self._check_cancel = cancel = threading.Event()
-            self._last_check = None
             self._state = "running"
             if angles:
                 self._last = None
                 flags["backend"] = "simulation"
-            prefix = "waist_preview" if angles else "waist"
+                flags["preview_only"] = True
+            prefix = "waist_preview_only_no_motion" if angles else "waist"
             self._action_id = action_id = f"{prefix}_{action}_{uuid4().hex}"
             self._pending_replies[action_id] = threading.Event()
             try:
@@ -237,7 +242,7 @@ class WaistControlPlugin:
                 self._busy = False
                 self._state = "error"
                 return {"state": "error", "error": "无法启动只读检查。未下发动作。", **flags}
-            message = ("正在检查站姿，通过后仅模拟。不会驱动机器人或获取画面。"
+            message = ("仅检查站姿并比较本次腰角与模拟目标。完成仅指读数比较。不会驱动机器人或获取画面。"
                        if angles else "正在只读检查，不发动作。")
             return {"message": message + "约 4 秒后点卡片右上角详情查看结果。",
                     "state": "queued", "action_id": _AdmissionID(action_id), **flags}
@@ -255,21 +260,20 @@ class WaistControlPlugin:
         if screen.get("passed") is not True:
             return refuse("STANDING_REQUIRED", screen.get("reason") or "无法确认站姿")
         received = screen.get("last_arrival_ns")
-        for _ in angles:
-            if cancel.is_set():
-                return {"state": "cancelled"}
-            conflict = self._conflict()
-            if conflict:
-                return refuse("MOTION_CONFLICT", conflict)
-            # steady_clock in the Linux reader and time.monotonic_ns use
-            # CLOCK_MONOTONIC. Do not interpret the vendor's motor timestamp.
-            if type(received) is not int or not 0 <= time.monotonic_ns() - received <= 500_000_000:
-                return refuse("STALE_STATUS", "站姿读数过期或时钟异常")
-        # Core strips most result fields on completed actions. Report the
-        # unavailable physical action as an error even for a valid preview.
-        return {"state": "error", "reason": "PREVIEW_ONLY",
-                "error": "站姿筛查通过，仅模拟目标。未向机器人发送指令，未转头、未采集画面。",
-                "sequence_deg": list(angles)}
+        if cancel.is_set():
+            return {"state": "cancelled"}
+        conflict = self._conflict()
+        if conflict:
+            return refuse("MOTION_CONFLICT", conflict)
+        # The Linux reader and Python share CLOCK_MONOTONIC. Compare the
+        # whole plan against a single observation, never a prior target.
+        if type(received) is not int or not 0 <= time.monotonic_ns() - received <= 500_000_000:
+            return refuse("STALE_STATUS", "站姿读数过期或时钟异常")
+        sample = report["last_waist_deg_right_positive"]
+        return {"state": "previewed", "reason": "PREVIEW_ONLY",
+                "message": "已比较本次腰角读数与目标。未向机器人发送指令，未转头、未采集画面。",
+                "sample_deg": sample, "sequence_deg": list(angles),
+                "delta_from_sample_deg": [round(angle - sample, 2) for angle in angles]}
 
     def _read_status(self, action_id, cancel, flags, angles):
         try:
@@ -300,7 +304,7 @@ class WaistControlPlugin:
                 self._last_check = result = {**report, **flags, "action_id": action_id}
                 if angles:
                     self._last = result = {**preview, **flags, "action_id": action_id}
-                    status = "error"
+                    status = "completed" if result["state"] == "previewed" else "error"
                     self._state = result["state"]
                 else:
                     status = "completed" if report["state"] in ("sampled", "attention") else "error"
@@ -328,12 +332,13 @@ class WaistControlPlugin:
                             "reason": "正在只读采集，请稍后查看结果。" if sampling else "本次以只读检查结果为准。"}
             else:
                 feedback = self._waist_feedback()
-            return {"description": self._detail(feedback, status["last_result"], check),
+            description = feedback["reason"] if sampling else self._detail(feedback, status["last_result"], check)
+            return {"description": description,
                     "last_check": check,
                     "waist_feedback": feedback, **status}
         if action not in ("run", "reset", *LOOKS):
             return None
-        if self._backend != "simulation" or args.get("backend", self._backend) != self._backend:
+        if self._backend != "simulation":
             return {"state": "error", "hardware_command": False, "position_verified": False,
                     "backend": self._backend, "error": "未启用请求的预览。地面站立转腰未开放。"}
         return self._capture_for(action, preview_angles(action, args))
