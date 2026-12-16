@@ -1601,9 +1601,12 @@ class PantherDevice:
             raise RuntimeError("replay_joint_feedback_unavailable")
         return positions
 
+    def teleop_joint_limits(self):
+        return dict(self._joint_limits or {})
+
     def teleop_prepare(self, live: bool = True, *, enable_gripper: bool = True) -> dict:
         with self._arm_lock:
-            if self._arm_active is not None:
+            if live and self._arm_active is not None:
                 raise RuntimeError("teleop_control cannot start while arm_control motion is active")
             if self.arm_joint_positions() is None:
                 raise RuntimeError("fresh /joint_states for all 16 arm joints is required")
@@ -1631,8 +1634,8 @@ class PantherDevice:
                     states = self.controller_states()
                     if states.get(forward) != "active":
                         raise RuntimeError(f"{forward} failed to activate")
-            self._teleop_active = True
-            self._teleop_grippers_owned = live and enable_gripper
+                self._teleop_active = True
+                self._teleop_grippers_owned = enable_gripper
         return {"controllers": states}
 
     def teleop_set_gripper_enabled(self, enabled: bool) -> None:

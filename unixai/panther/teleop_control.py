@@ -23,7 +23,6 @@ import secrets
 import threading
 import time
 from collections import Counter, deque
-from http.client import HTTPConnection, HTTPException
 from pathlib import Path
 
 import numpy as np
@@ -46,7 +45,6 @@ from teleop_trajectory import JOINT_NAMES, MAX_DURATION_S, TrajectoryRecorder, l
 
 DEFAULT_DDS_PROFILE = "/opt/phanthy-motus/dds-local.xml"
 DEFAULT_CORE_DOMAIN_ID = 42
-PICO_MCP_PORT = 15742
 BUTTON_HOLD_NS = 1_000_000_000
 BUTTON_GAP_NS = 300_000_000
 GRIP_ENGAGE_THRESHOLD = 0.5
@@ -66,42 +64,6 @@ def host_clock_id() -> str:
     if boot_id.exists():
         return boot_id.read_text(encoding="utf-8").strip()
     return "unknown-boot"
-
-
-def _read_pico_source() -> tuple[str, str] | None:
-    """Read the paired headset identity from the same-host PICO Driver."""
-    request = {
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "tools/call",
-        "params": {"name": "teleop_device", "arguments": {"action": "info"}},
-    }
-    connection = HTTPConnection("127.0.0.1", PICO_MCP_PORT, timeout=1.0)
-    try:
-        connection.request("POST", "/mcp", json.dumps(request), {"Content-Type": "application/json"})
-        response = connection.getresponse()
-        if response.status != 200:
-            raise ValueError("unexpected HTTP status")
-        reply = json.loads(response.read(65_536))
-        result = reply["result"]
-        if not isinstance(result, dict) or result.get("isError"):
-            raise ValueError("invalid teleop_device result")
-        status = json.loads(result["content"][0]["text"])
-        if not isinstance(status, dict):
-            raise ValueError("invalid teleop_device status")
-        if status.get("state") != "running":
-            return None
-        capture = status["capture"]
-        if capture["connected"] is not True:
-            return None
-        device_id = capture["capture_id"]
-        if not isinstance(device_id, str) or not 0 < len(device_id) <= 256:
-            raise ValueError("invalid capture_id")
-        return canonical_instance(status["instance_id"]), device_id
-    except (HTTPException, OSError, ValueError, KeyError, IndexError, TypeError) as exc:
-        raise RuntimeError("pico_device_info_unavailable") from exc
-    finally:
-        connection.close()
 
 
 def _put_latest(q, item) -> None:
@@ -335,6 +297,7 @@ class TeleopControlPlugin:
         self._timing = _TeleopTiming()
         self._last_feedback_ns = 0
         self._last_gripper_cmd: dict[str, tuple[float, float]] = {}
+        self._preparing = False
         self._authority_reserved = False
         self._last_ik_err_m = {"left": 0.0, "right": 0.0}
         self._generation = 0
@@ -360,7 +323,7 @@ class TeleopControlPlugin:
         return self._mode == "live"
 
     def _build_kinematics(self) -> PantherArmKinematics:
-        live_limits = getattr(self.device, "_joint_limits", None) or None
+        live_limits = self.device.teleop_joint_limits() or None
         return PantherArmKinematics(
             self._urdf_path,
             live_limits=live_limits,
@@ -404,7 +367,7 @@ class TeleopControlPlugin:
         actions = {
             "info": {"params": [], "readOnly": True},
             "config": {"params": []},
-            "start": {"params": ["input_topic"]},
+            "start": {"params": ["input_topic", "source_instance_id", "source_device_id"]},
             "stop": {"params": []},
             "record_start": {"params": [], "description": "Start recording a calibrated live session"},
             "record_stop": {"params": [], "description": "Finish recording and save the trajectory"},
@@ -424,7 +387,7 @@ class TeleopControlPlugin:
             "multiInstance": False,
             "description": (
                 "Panther PICO dual-arm teleoperation. Connect teleop_device to teleop_control in Canvas. "
-                "Connect the paired headset before starting the project. Lower both arms, release both grips and hold X+A for one second to calibrate. "
+                "Connect the paired headset and wait for live input. Lower both arms, release both grips and hold X+A for one second to calibrate. "
                 "Release the buttons and squeeze both grips to follow the controllers. The triggers control the grippers. "
                 "Release either grip to pause. Release both grips and hold Y+B for one second to reset calibration and return control. "
                 "Recording and playback require live mode. Finish recording and release teleoperation control before playback."
@@ -443,6 +406,9 @@ class TeleopControlPlugin:
                         "enum": list(actions),
                     },
                     "input_topic": {"type": "string"},
+                    "source_instance_id": {"type": "string", "description": "Optional expected PICO card instance"},
+                    "source_device_id": {"type": "string", "description": "Optional expected headset ID (requires source_instance_id)"},
+
                     "filename": {"type": "string", "description": "Copy the full filename from the recordings list"},
                     "confirm": {
                         "type": "boolean", "default": False, "enum": [False, True],
@@ -526,6 +492,8 @@ class TeleopControlPlugin:
                 if self._authority_reserved:
                     self.device.teleop_release()
                     self._authority_reserved = False
+                if self._preparing:
+                    return {"state": "stopping", "busy": True, "authority_released": False}
             result = {"state": "idle", "authority_released": True}
             if recorder:
                 result["recording"] = recorder.wait()
@@ -570,6 +538,46 @@ class TeleopControlPlugin:
         except (ValueError, RuntimeError, OSError, OverflowError) as exc:
             return {"state": "error", "code": str(exc), "error": str(exc)}
 
+    @property
+    def teaching_directory(self):
+        return self._recording_dir.parent / "skills"
+
+    def teaching_generation(self):
+        with self._lock:
+            return self._generation
+
+    def teaching_model_ready(self):
+        return self._build_kinematics() is not None
+
+    def check_teaching_replay(self, generation):
+        with self._lock:
+            self._check_replay_idle()
+            if self._generation != generation:
+                raise ValueError("replay_cancelled")
+
+    def play_teaching(self, clip, generation, expires_at):
+        return self._play({"filename": clip["filename"], "confirm": True},
+                          expected_generation=generation, expected_sha256=clip["sha256"],
+                          expires_at=expires_at)
+
+    def begin_teaching_recording(self, generation, session_id):
+        with self._lock:
+            if generation != self._generation or session_id != self._operator_session_id:
+                raise ValueError("teaching_session_changed")
+            result = self._record_start()
+            return result, (self._recorder, session_id)
+
+    def finish_teaching_recording(self, ticket):
+        with self._lifecycle_lock:
+            with self._lock:
+                if not ticket or self._recorder is not ticket[0] or self._operator_session_id not in (None, ticket[1]):
+                    raise ValueError("teaching_session_changed")
+                recorder = self._recorder
+                recorder.finish()
+                if self._operator_session_id is not None:
+                    self._reset_session()
+            return recorder.wait()
+
     def _can_record(self) -> bool:
         frame = self._latest
         return bool(self.live and not self._stop_event.is_set() and self._replay is None
@@ -607,7 +615,7 @@ class TeleopControlPlugin:
         return recorder.wait()
 
     def _live_arm_limits(self):
-        limits = getattr(self.device, "_joint_limits", {}) or {}
+        limits = self.device.teleop_joint_limits() or {}
         return tuple(limits.get(name) for name in JOINT_NAMES)
 
     def _load_recording(self, filename):
@@ -626,6 +634,8 @@ class TeleopControlPlugin:
                              "feedback_q": pose["feedback_q"], "grippers": pose["grippers"]} for pose in sampled]}
 
     def _check_replay_idle(self):
+        if self._preparing:
+            raise ValueError("controller_switch_pending")
         if not self.live:
             raise ValueError("live_mode_required_for_replay")
         if self._replay is not None:
@@ -837,7 +847,7 @@ class TeleopControlPlugin:
     def _start_session(self, args: dict) -> dict:
         with self._lifecycle_lock:
             with self._lock:
-                if self._state != "idle" or self._thread is not None:
+                if self._preparing or self._state != "idle" or self._thread is not None:
                     return {
                         "state": "error",
                         "code": "teleop_already_started",
@@ -852,27 +862,15 @@ class TeleopControlPlugin:
                     "error": "No valid input topic. Connect teleop_device to teleop_control",
                 }
             binding_from_topic(input_topic)
-            source = _read_pico_source()
-            if source is None:
-                return {
-                    "state": "error",
-                    "code": "pico_headset_not_connected",
-                    "error": "Open the app on the paired PICO headset and connect before starting the project",
-                }
+            source = (args.get("source_instance_id"), args.get("source_device_id"))
+            if source != (None, None) and not all(isinstance(x, str) and x.strip() for x in source):
+                raise ValueError("invalid_source_identity")
             if args.get("instance_id"):
                 self.instance_id = str(args["instance_id"])
 
-            # Verify hardware readiness (including live /robot_description limits), then build IK
-            if hasattr(self.device, "teleop_prepare"):
-                self.device.teleop_prepare(live=self.live, enable_gripper=self._enable_gripper)
-                self._authority_reserved = True
-            try:
-                self._kinematics = self._build_kinematics()
-            except Exception:
-                if hasattr(self.device, "teleop_release"):
-                    self.device.teleop_release()
-                self._authority_reserved = False
-                raise
+            # Validate both modes without taking hardware ownership until calibration.
+            self.device.teleop_prepare(live=False, enable_gripper=False)
+            self._kinematics = self._build_kinematics()
 
             with self._lock:
                 self._generation += 1
@@ -998,6 +996,9 @@ class TeleopControlPlugin:
                     instance_id=self._binding["source_instance_id"],
                     max_age_ns=MAX_INPUT_AGE_NS,
                 )
+                if self._binding["source_instance_id"] is None:
+                    self._binding.update(source_instance_id=frame["instance_id"],
+                                         source_device_id=frame["device_id"])
                 if frame["device_id"] != self._binding["source_device_id"]:
                     raise ValueError("input_binding_mismatch")
             except ValueError as exc:
@@ -1073,15 +1074,6 @@ class TeleopControlPlugin:
             self._state = "hold"
             self._reason = "joint_state_unavailable"
             return
-        if not self._authority_reserved and hasattr(self.device, "teleop_prepare"):
-            try:
-                self.device.teleop_prepare(live=self.live, enable_gripper=self._enable_gripper)
-                self._authority_reserved = True
-            except (ValueError, RuntimeError, OSError) as exc:
-                self._state = "hold"
-                self._reason = "device_unavailable"
-                self._last_error = str(exc)
-                return
         kin = self._get_kinematics()
         left_q, right_q = joints
         left_pose = kin.ee_pose_7("left", left_q)
@@ -1147,7 +1139,45 @@ class TeleopControlPlugin:
         self._last_step_ns = None
         self._pause_recording(now_ns)
 
+    def _prepare_calibration(self, generation, epochs, grippers):
+        # Controller switching may block. Keep stop and input processing responsive.
+        acquired = False
+        try:
+            self.device.teleop_prepare(live=True, enable_gripper=grippers)
+            acquired = True
+            with self._lock:
+                frame = self._latest
+                if (generation != self._generation or self._stop_event.is_set()
+                        or epochs != self._input_epochs or not frame
+                        or not 0 <= self._clock() - frame["received_monotonic_ns"] <= MAX_INPUT_AGE_NS
+                        or not self._combo_pressed(frame, "x", "a")
+                        or any(frame[k]["grip"] >= GRIP_ENGAGE_THRESHOLD for k in ("left", "right"))
+                        or grippers != self._enable_gripper):
+                    return
+                self._calibrate(frame)
+                if self._operator_session_id:
+                    self._authority_reserved = True
+                    acquired = False
+        except (ValueError, RuntimeError, OSError) as exc:
+            with self._lock:
+                if generation == self._generation and not self._stop_event.is_set():
+                    self._state, self._reason = "hold", "device_unavailable"
+                    self._last_error = str(exc)
+        finally:
+            if acquired:
+                self.device.teleop_release()
+            with self._lock:
+                self._preparing = False
+
     def step(self) -> None:
+        request = self._step_locked()
+        if request is not None:
+            if self._use_bus:
+                threading.Thread(target=self._prepare_calibration, args=request, daemon=True).start()
+            else:
+                self._prepare_calibration(*request)
+
+    def _step_locked(self):
         """Advance teleop state machine and emit one rate-limited IK command when active."""
         with self._lock:
             if self._stop_event.is_set() or self._binding is None or self._replay is not None:
@@ -1178,6 +1208,14 @@ class TeleopControlPlugin:
                 self._reset_session()
                 return
             if self._button_hold_event(frame, "confirm", xa_pressed):
+                if self._preparing:
+                    return
+                if self.live and not self._authority_reserved:
+                    if not all(frame[k]["tracked"] for k in ("head_reference", "left", "right")):
+                        self._state, self._reason = "hold", "tracking_lost"
+                        return
+                    self._preparing = True
+                    return self._generation, self._input_epochs, self._enable_gripper
                 self._calibrate(frame)
                 return
 
@@ -1308,7 +1346,7 @@ class TeleopControlPlugin:
             in_status = self.input_status()
             output_active = bool(self.live and self._state in ("active", "replay"))
             instance_id = (
-                self._binding["source_instance_id"]
+                self._binding["source_instance_id"] or "teleop_device"
                 if self._binding is not None
                 else "teleop_device"
             )
@@ -1332,7 +1370,7 @@ class TeleopControlPlugin:
                 "space_epoch": self._input_epochs[1] if self._input_epochs else 0,
                 "operator_session_id": self._operator_session_id,
                 "mapping_epoch": self.mapping.epoch,
-                "state": self._state,
+                "state": "stopping" if self._preparing and self._stop_event.is_set() else self._state,
                 "reason": self._reason,
                 "capabilities": list(self.CAPABILITIES),
                 "input_status": in_status,
@@ -1356,7 +1394,7 @@ class TeleopControlPlugin:
             tool = self.get_tool()
             input_status = self.input_status()
             return {
-                "state": self._state,
+                "state": "stopping" if self._preparing and self._stop_event.is_set() else self._state,
                 "reason": self._reason,
                 "mode": self._mode,
                 "position_scale": self._position_scale,
@@ -1374,6 +1412,8 @@ class TeleopControlPlugin:
                 "ik_pos_error_m": dict(self._last_ik_err_m),
                 "capabilities": list(self.CAPABILITIES),
                 "can_record": self._can_record(),
+                "controller_switch_pending": self._preparing,
+                "authority_released": not self._authority_reserved and not self._preparing and self._replay is None,
                 "recording": self._recorder.status() if self._recorder else None,
                 "replay_active": self._replay is not None,
                 "last_action": copy.deepcopy(self._last_action),

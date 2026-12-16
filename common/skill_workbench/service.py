@@ -57,6 +57,14 @@ def read_execution_policy(tool, instance_id, device_binding, asset_id, asset_bin
         connection.close()
 
 
+def workbench_html(language):
+    html = Path(__file__).with_name("workbench.html").read_text(encoding="utf-8")
+    if language != "en":
+        return html
+    translations = json.loads(Path(__file__).with_name("en.json").read_text(encoding="utf-8"))
+    return re.sub(r"""[^<>"'`{}\n]*[一-鿿][^<>"'`{}\n]*""", lambda m: translations[m.group()], html).replace('lang="zh"', 'lang="en"').replace('lang="zh-CN"', 'lang="en"')
+
+
 class TeachingPlugin:
     def __init__(self, adapter, directory, name):
         self.adapter, self.directory, self.name = adapter, Path(directory), name
@@ -323,6 +331,8 @@ class TeachingPlugin:
             if not stat.S_ISREG(info.st_mode) or info.st_size > 32768:
                 raise ValueError("invalid_teaching_asset")
             asset = json.load(stream)
+        if "schema" not in asset and hasattr(self.adapter, "legacy_recording"):
+            return asset, self.adapter.legacy_recording(asset, asset_id)
         if asset.get("schema") != ASSET_SCHEMA or asset.get("id") != asset_id or asset.get("adapter") != self.name:
             raise ValueError("incompatible_teaching_asset")
         recording = self.adapter.inspect(asset["recording"]["filename"])
@@ -411,7 +421,7 @@ class TeachingPlugin:
         if action == "stop":
             return self.adapter.stop()
         if action == "ui":
-            return {"protocol": PROTOCOL, "html": Path(__file__).with_name("workbench.html").read_text(encoding="utf-8")}
+            return {"protocol": PROTOCOL, "html": workbench_html(getattr(self.adapter, "language", "zh"))}
         with self.lock:
             if action == 'execution_binding':
                 return self._execution_binding(args.get('asset_id', ''))
@@ -541,7 +551,10 @@ class TeachingPlugin:
                     draft["teleop_id"] = status["session_id"]
                 if not draft.get("teleop_id") or status.get("session_id") != draft["teleop_id"]:
                     raise ValueError("start_teaching_teleop_first")
-                result = self.adapter.record()
+                if hasattr(self.adapter, "record_session"):
+                    result = self.adapter.record_session(draft["teleop_id"])
+                else:
+                    result = self.adapter.record()
                 self.record_started = time.monotonic()
                 draft["trial"] = None
                 return result

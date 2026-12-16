@@ -29,7 +29,7 @@ from common.teleop_contract import (
     TRACKING_FRAME,
     validate_feedback,
 )
-from teleop_control import TeleopControlPlugin, _read_pico_source
+from teleop_control import TeleopControlPlugin
 from teleop_kinematics import (
     DEFAULT_URDF_PATH,
     LEFT_ARM_JOINTS,
@@ -88,6 +88,9 @@ class _FakePantherDevice:
         assert self.teleop_active
         return self.arm_joint_positions()
 
+    def teleop_joint_limits(self):
+        return dict(self._joint_limits or {})
+
     def teleop_prepare(self, live: bool = True, *, enable_gripper: bool = True) -> dict:
         ordered = (*LEFT_ARM_JOINTS, *RIGHT_ARM_JOINTS)
         if not self._joint_limits:
@@ -98,7 +101,7 @@ class _FakePantherDevice:
                 f"live /robot_description limits missing arm joints: {', '.join(missing)}"
             )
         self.prepared_live.append(live)
-        self.teleop_active = True
+        self.teleop_active = live
         self.grippers_owned = live and enable_gripper
         return {"controllers": {"dual_arm_forward_position_controller": "active"}}
 
@@ -308,45 +311,11 @@ class TestPantherTeleopKinematics(unittest.TestCase):
         self.assertAlmostEqual(left_t[1], 0.2, places=5)
 
 
-class TestPicoSource(unittest.TestCase):
-    def test_reads_current_pairing_from_local_pico_driver(self):
-        status = {
-            "instance_id": "card-pico",
-            "state": "running",
-            "capture": {"connected": True, "capture_id": "pico-4ultra-01"},
-        }
-        reply = {"result": {"content": [{"type": "text", "text": json.dumps(status)}]}}
-        with mock.patch("teleop_control.HTTPConnection") as http:
-            connection = http.return_value
-            response = connection.getresponse.return_value
-            response.status = 200
-            response.read.return_value = json.dumps(reply).encode()
-            self.assertEqual(_read_pico_source(), ("card_pico", "pico-4ultra-01"))
-            http.assert_called_once_with("127.0.0.1", 15742, timeout=1.0)
-            method, path, payload, _ = connection.request.call_args.args
-            self.assertEqual((method, path), ("POST", "/mcp"))
-            self.assertEqual(json.loads(payload)["params"], {
-                "name": "teleop_device", "arguments": {"action": "info"},
-            })
-            connection.close.assert_called_once_with()
-
-    def test_rejects_failed_pico_info(self):
-        with mock.patch("teleop_control.HTTPConnection") as http:
-            connection = http.return_value
-            connection.request.side_effect = OSError("connection refused")
-            with self.assertRaisesRegex(RuntimeError, "pico_device_info_unavailable"):
-                _read_pico_source()
-            connection.close.assert_called_once_with()
-
-
 class TestPantherTeleopTrajectory(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.directory = Path(directory.name)
-        source = mock.patch("teleop_control._read_pico_source", return_value=("teleop_device", "pico-4ultra-01"))
-        source.start()
-        self.addCleanup(source.stop)
         self.clock = _FakeClock()
         self.sequence = 0
 
@@ -587,7 +556,8 @@ class TestPantherTeleopTrajectory(unittest.TestCase):
         from panther_teaching import PantherTeaching
         control, _ = self.make_plugin()
         schema = PantherTeaching(control).get_tool()["inputSchema"]
-        params = schema["x-action-params"]
+        self.assertEqual(set(schema["x-action-params"]), {"start", "info", "preview", "run", "stop"})
+        params = schema["x-workbench"]["action_params"]
         self.assertEqual(set(params), set(schema["properties"]["action"]["enum"]))
         self.assertEqual(set(params), set(schema["x-workbench"]["actions"]))
         confirmation = ["execute", "preview_id", "workspace_clear", "take_control"]
@@ -644,6 +614,24 @@ class TestPantherTeleopTrajectory(unittest.TestCase):
         self.assertEqual(restarted.dispatch("info", {})["last_run"]["status"], "completed")
         self.assertTrue(robot.arm_cmds)
         self.assertFalse(robot.teleop_active)
+
+    def test_shared_workbench_reads_legacy_panther_asset(self):
+        from panther_teaching import PantherTeaching
+        card, device, draft = self.teaching_clip()
+        inspected = card.dispatch("inspect", draft)["recording"]
+        ident = "10" * 16
+        asset = {
+            "id": ident, "tool": "panther_teaching",
+            "filename": inspected["filename"], "sha256": inspected["sha256"],
+            "metadata": {"name": "test_1", "conditions": "Test"},
+            "trial": {"status": "completed", "result": {"sha256": inspected["sha256"]}},
+        }
+        card.directory.mkdir()
+        (card.directory / (ident + ".json")).write_text(json.dumps(asset))
+        writes = len(device.arm_cmds)
+        preview = PantherTeaching(card.control).dispatch("preview", {"asset_id": ident})
+        self.assertFalse(preview["executed"])
+        self.assertEqual(len(device.arm_cmds), writes)
 
     def test_teaching_preview_rejects_stop_expiry_and_clip_substitution(self):
         card, device, draft = self.teaching_clip()
@@ -705,7 +693,9 @@ class TestPantherTeleopTrajectory(unittest.TestCase):
         plugin, _ = self.make_plugin(mode="shadow")
         tool = plugin.get_tool()
         schema = tool["inputSchema"]
-        self.assertEqual(set(schema["properties"]), {"action", "filename", "input_topic", "action_id", "confirm"})
+        self.assertEqual(set(schema["properties"]), {
+            "action", "filename", "input_topic", "action_id", "confirm", "source_instance_id", "source_device_id",
+        })
         self.assertEqual(schema["properties"]["action"]["enum"],
                          ["info", "config", "start", "stop", "record_start", "record_stop", "recordings",
                           "inspect", "start_difference", "play", "action_status"])
@@ -999,11 +989,6 @@ class TestPantherTeleopTrajectory(unittest.TestCase):
 
 
 class TestPantherTeleopControl(unittest.TestCase):
-    def setUp(self):
-        source = mock.patch("teleop_control._read_pico_source", return_value=("teleop_device", "pico-4ultra-01"))
-        self.pico_source = source.start()
-        self.addCleanup(source.stop)
-
     def test_start_requires_input_topic(self):
         clock = _FakeClock()
         dev = _FakePantherDevice()
@@ -1011,22 +996,61 @@ class TestPantherTeleopControl(unittest.TestCase):
         res = plugin.dispatch("start", {})
         self.assertEqual(res["state"], "error")
         self.assertEqual(res["reason"], "input_topic_required")
-        self.pico_source.assert_not_called()
 
-    def test_start_requires_connected_headset_before_reserving_arms(self):
-        self.pico_source.return_value = None
+    def test_first_verified_frame_binds_without_reserving_hardware(self):
+        clock = _FakeClock()
         dev = _FakePantherDevice()
-        plugin = TeleopControlPlugin(dev, {"mode": "live"}, use_bus=False)
-        result = plugin.dispatch("start", {"input_topic": COMMAND_TOPIC})
-        self.assertEqual(result["code"], "pico_headset_not_connected")
-        self.assertIsNone(plugin.info()["binding"])
-        self.assertEqual(dev.prepared_live, [])
+        plugin = TeleopControlPlugin(dev, {"mode": "live"}, clock=clock, clock_id="test-boot-id", use_bus=False)
+        plugin.dispatch("start", {"input_topic": COMMAND_TOPIC})
+        self.addCleanup(plugin.stop)
+        self.assertFalse(plugin.receive({}))
+        self.assertIsNone(plugin.info()["binding"]["source_device_id"])
+        frame = _make_frame(seq=1, received_ns=clock.now_ns)
+        self.assertTrue(plugin.receive(frame))
+        self.assertFalse(plugin.receive(dict(frame, sequence=2, device_id="foreign")))
+        self.assertEqual(plugin.info()["binding"]["source_device_id"], frame["device_id"])
+        self.assertFalse(dev.teleop_active)
+
+    def test_stop_during_switch_does_not_adopt_late_lease(self):
+        clock = _FakeClock()
+        dev = _FakePantherDevice()
+        plugin = TeleopControlPlugin(dev, {"mode": "live"}, clock=clock, clock_id="test-boot-id", use_bus=False)
+        plugin.dispatch("start", {"input_topic": COMMAND_TOPIC})
+        entered, resume = threading.Event(), threading.Event()
+        prepare = dev.teleop_prepare
+
+        def blocked(**kwargs):
+            entered.set()
+            resume.wait(4)
+            return prepare(**kwargs)
+
+        dev.teleop_prepare = blocked
+        for seq in range(1, 7):
+            plugin.receive(_make_frame(seq=seq, received_ns=clock.now_ns, x_pressed=True, a_pressed=True))
+            if seq < 6:
+                plugin.step()
+                clock.advance_ms(200)
+        worker = threading.Thread(target=plugin.step)
+        worker.start()
+        try:
+            self.assertTrue(entered.wait(1))
+            self.assertEqual(plugin.stop()["state"], "stopping")
+            self.assertFalse(plugin.info()["authority_released"])
+            self.assertEqual(plugin.dispatch("start", {"input_topic": COMMAND_TOPIC})["state"], "error")
+        finally:
+            resume.set()
+            worker.join(1)
+        self.assertFalse(worker.is_alive())
+        self.assertFalse(dev.teleop_active)
+        self.assertEqual(dev.arm_cmds, [])
+        self.assertEqual(plugin.stop()["state"], "idle")
 
     def test_foreign_producer_cannot_calibrate_reset_or_command_live_session(self):
         clock = _FakeClock()
         dev = _FakePantherDevice()
         plugin = TeleopControlPlugin(dev, {"mode": "live"}, clock=clock, clock_id="test-boot-id", use_bus=False)
-        result = plugin.dispatch("start", {"input_topic": COMMAND_TOPIC, "instance_id": "card-panther"})
+        result = plugin.dispatch("start", {"input_topic": COMMAND_TOPIC, "instance_id": "card-panther",
+                                           "source_instance_id": "teleop_device", "source_device_id": "pico-4ultra-01"})
         self.assertEqual(result["state"], "ready")
         self.assertEqual(result["feedback"]["control_instance_id"], "card-panther")
         self.assertEqual(result["feedback"]["instance_id"], "teleop_device")
@@ -1071,7 +1095,6 @@ class TestPantherTeleopControl(unittest.TestCase):
         self.assertEqual(after["feedback"]["source_sequence"], before["feedback"]["source_sequence"])
         self.assertEqual((len(dev.arm_cmds), len(dev.gripper_cmds)), (before_arm, before_gripper))
         self.assertEqual(dev.released, 0)
-        self.pico_source.assert_called_once_with()
 
         send(left_grip=0.9, right_grip=0.9)
         self.assertEqual(plugin.info()["state"], "active")
@@ -1121,7 +1144,7 @@ class TestPantherTeleopControl(unittest.TestCase):
         )
         res = plugin.dispatch("start", {"input_topic": COMMAND_TOPIC})
         self.assertEqual(res["state"], "ready")
-        self.assertEqual(dev.prepared_live, [True])
+        self.assertEqual(dev.prepared_live, [False])
 
         # Hold X+A for 1.1s (steps of 200 ms) -> calibrate
         seq = 1
@@ -1206,7 +1229,7 @@ class TestPantherTeleopControl(unittest.TestCase):
             clock.advance_ms(200)
         self.assertTrue(plugin.info()["mapped"])
         self.assertTrue(dev.teleop_active)
-        self.assertEqual(dev.prepared_live, [True, True])
+        self.assertEqual(dev.prepared_live, [False, True, True])
 
         # Stop cleanly releases device
         stop_res = plugin.dispatch("stop", {})
@@ -1268,6 +1291,8 @@ class TestPantherTeleopControl(unittest.TestCase):
         dev = _FakePantherDevice()
         plugin = TeleopControlPlugin(dev, use_bus=False)
         self.assertEqual(plugin.dispatch("start", {"input_topic": COMMAND_TOPIC})["state"], "ready")
+        dev.teleop_prepare(live=True)
+        plugin._authority_reserved = True
         worker = mock.Mock()
         worker.is_alive.return_value = True
         plugin._thread = worker
@@ -1288,11 +1313,18 @@ class TestPantherTeleopControl(unittest.TestCase):
 
     def test_gripper_configuration_updates_live_ownership(self):
         dev = _FakePantherDevice()
-        plugin = TeleopControlPlugin(dev, {"mode": "live", "enable_gripper": False}, use_bus=False)
+        clock = _FakeClock()
+        plugin = TeleopControlPlugin(dev, {"mode": "live", "enable_gripper": False},
+                                      clock=clock, clock_id="test-boot-id", use_bus=False)
         self.assertEqual(plugin.dispatch("start", {"input_topic": COMMAND_TOPIC})["state"], "ready")
         self.addCleanup(plugin.stop)
         self.assertFalse(dev.grippers_owned)
         plugin.dispatch("config", {"enable_gripper": True})
+        self.assertFalse(dev.grippers_owned)
+        for seq in range(1, 8):
+            plugin.receive(_make_frame(seq=seq, received_ns=clock.now_ns, x_pressed=True, a_pressed=True))
+            plugin.step()
+            clock.advance_ms(200)
         self.assertTrue(dev.grippers_owned)
         plugin._last_gripper_cmd["left"] = (0.5, 1.0)
         plugin.dispatch("config", {"enable_gripper": False})
@@ -1319,6 +1351,7 @@ class TestPantherTeleopControl(unittest.TestCase):
         dev._publish_gripper_position = mock.Mock()
 
         dev.teleop_prepare(live=False)
+        self.assertFalse(dev._teleop_active)
         self.assertEqual(dev.gripper({"action": "open", "side": "left"})["state"], "commanded")
         dev.teleop_release()
         dev.teleop_prepare(live=True, enable_gripper=False)
@@ -1434,12 +1467,12 @@ class TestPantherTeleopControl(unittest.TestCase):
         self.assertEqual(ok_res["state"], "ready")
         self.assertAlmostEqual(ok_res["position_scale"], 0.5)
 
-        # After stop, switching to live succeeds and start runs teleop_prepare(live=True)
+        # After stop, switching to live succeeds without acquiring a lease
         plugin.dispatch("stop", {})
         sw_res = plugin.dispatch("config", {"mode": "live"})
         self.assertEqual(sw_res["mode"], "live")
         plugin.dispatch("start", {"input_topic": COMMAND_TOPIC})
-        self.assertEqual(dev.prepared_live, [False, True])
+        self.assertEqual(dev.prepared_live, [False, False])
 
         # Attempting live -> shadow while running must also be rejected
         err_back = plugin.dispatch("config", {"mode": "shadow"})
@@ -1471,7 +1504,7 @@ class TestPantherTeleopControl(unittest.TestCase):
         joint_msg = SimpleNamespace(name=joint_names, position=list(q16))
 
         # Interleave: arm() passes its early _teleop_active check, then pauses in _get("joints")
-        # while a concurrent thread runs teleop_prepare(live=False) and reserves _teleop_active.
+        # while a concurrent thread runs teleop_prepare(live=True) and reserves _teleop_active.
         entered_arm = threading.Event()
         teleop_done = threading.Event()
 
@@ -1500,7 +1533,7 @@ class TestPantherTeleopControl(unittest.TestCase):
         t_arm.start()
         self.assertTrue(entered_arm.wait(timeout=2.0))
         # Concurrent teleop_prepare reserves authority before arm() reaches _arm_lock
-        dev.teleop_prepare(live=False)
+        dev.teleop_prepare(live=True)
         self.assertTrue(dev._teleop_active)
         teleop_done.set()
         t_arm.join(timeout=2.0)
