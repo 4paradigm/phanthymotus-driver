@@ -16,8 +16,7 @@ Contract for every card built on this module:
 * The photo name parameter is ``image_name``; ``photo_name`` is accepted as a
   transition alias for cards that used that name.
 
-Users today: agibot/A3 only. With a single adapter the seam is still hypothetical;
-it becomes real when a second driver's card adopts it.
+Used by the A3 and FR3 capture adapters.
 """
 
 from __future__ import annotations
@@ -30,6 +29,7 @@ import threading
 import time
 import urllib.request
 from collections import namedtuple
+from contextlib import nullcontext
 from datetime import datetime
 from pathlib import Path
 from typing import Protocol
@@ -84,9 +84,10 @@ def validate_filename(name):
     return None, NAME_RULE
 
 
-def build_channel_path(path, output_dir):
-    """Where the channel layer sees *path*. Re-reads the env var on every call."""
-    root = Path(os.environ.get("PHANTHY_CHANNEL_OUTPUT_DIR", DEFAULT_CHANNEL_ROOT))
+def build_channel_path(path, output_dir, *, channel_root=None):
+    """Where the channel layer sees *path*, using an explicit mount when supplied."""
+    root = Path(channel_root if channel_root is not None else
+                os.environ.get("PHANTHY_CHANNEL_OUTPUT_DIR", DEFAULT_CHANNEL_ROOT))
     try:
         return str(root / Path(path).relative_to(output_dir))
     except ValueError:
@@ -123,7 +124,7 @@ def save_photo(source, output_dir, image_name=None, *, photo_name=None, auto_pre
     if not data.startswith(b"\xff\xd8") or not data.endswith(b"\xff\xd9"):
         return error("CAMERA_UNAVAILABLE", "frame is not a complete JPEG")
     try:
-        _publish(path, data)
+        write_file_atomic(path, data)
     except FileExistsError:
         return error("FILE_EXISTS", f"file already exists: {path.name}")
     except OSError as exc:
@@ -230,13 +231,14 @@ def publish_file(temporary, destination):
     os.link(str(temporary), str(destination))
 
 
-def _publish(path, data):
+def write_file_atomic(path, data, *, publish_guard=nullcontext):
     """Write *data* to a unique hidden temp file, fsync, then publish exclusively.
 
     Each writer gets a unique temp file via ``uuid4``, so two captures of the
     same ``image_name`` never share a temp inode — the race the previous
     version had.  The destination is published via ``os.link(temp, dest)``
     which is atomic and exclusive on POSIX: only one link wins.
+    The optional guard holds caller state stable just while publishing.
     """
     path.parent.mkdir(parents=True, exist_ok=True)
     unique = uuid4().hex
@@ -246,7 +248,8 @@ def _publish(path, data):
             tmp.write(data)
             tmp.flush()
             os.fsync(tmp.fileno())
-        publish_file(temporary, path)
+        with publish_guard():
+            publish_file(temporary, path)
         temporary.unlink(missing_ok=True)
     except FileExistsError:
         temporary.unlink(missing_ok=True)
@@ -504,6 +507,12 @@ class RecordingSlot:
         self._join_timeout_s = join_timeout_s
         self._active = None
 
+    @property
+    def active(self):
+        """Current session, or None. Hold the slot lock to read a consistent snapshot."""
+        with self.lock:
+            return self._active
+
     def start(self, run, **fields):
         """Admit one recording; the adapter's ``run`` receives a session."""
         duration_s = fields.pop("duration_s", None)
@@ -541,11 +550,11 @@ class RecordingSlot:
         if isinstance(action_id, AdmittedAction):
             self._gate.release(str(action_id))
 
-    def stop(self):
+    def stop(self, *, action_id=None):
         """Cancel the running recording, terminate its encoder, wait briefly."""
         with self.lock:
             session = self._active
-            if session is None:
+            if session is None or (action_id is not None and session.action_id != action_id):
                 return ok("idle")
             if not session.finished:
                 session.set_state("stopping")
