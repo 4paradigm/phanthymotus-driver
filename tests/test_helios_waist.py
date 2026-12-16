@@ -1,0 +1,892 @@
+import asyncio
+import json
+import math
+from pathlib import Path
+import struct
+import threading
+import time
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+import yaml
+
+from rokae.helios_waist import card, controller, rpc
+
+
+@pytest.fixture
+def waist(monkeypatch):
+    backend = MagicMock()
+    backend.feedback.return_value = SimpleNamespace(
+        powered=True, angles_deg=(1.0, 2.0, 3.0, 4.0),
+    )
+    backend.soft_limits.return_value = ((-70, 5), (-90, 140), (-90, 90), (-180, 90))
+    backend.move.return_value = {"state": "completed", "max_error_deg": 0.1}
+    backend.power.side_effect = lambda on: SimpleNamespace(
+        powered=on, angles_deg=(1.0, 2.0, 3.0, 4.0),
+    )
+    monkeypatch.setattr(card, "InexWaistController", lambda config: backend)
+    return card.WaistCard({"state_url": "ws://localhost:8888/ws",
+                           "async_actions": False}), backend
+
+
+def test_unknown_action_returns_none_for_runtime_unsupported_path(waist):
+    plugin, backend = waist
+    assert plugin.dispatch("not_a_waist_action", {}) is None
+    backend.acquire.assert_not_called()
+
+
+@pytest.mark.parametrize("action", ["move_waist_absolute", "move_waist_relative", "power_on", "power_off"])
+@pytest.mark.parametrize("confirm", [None, False, 1, "true"])
+def test_confirmation_rejects_without_opening_controller(waist, action, confirm):
+    plugin, backend = waist
+    with pytest.raises(ValueError, match="confirm_move=true"):
+        plugin.dispatch(action, {"j4": 3, "confirm_move": confirm})
+    backend.acquire.assert_not_called()
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), -float("inf"), True, "3"])
+def test_invalid_axis_never_acquires_control(waist, value):
+    plugin, backend = waist
+    with pytest.raises(ValueError, match="finite"):
+        plugin.dispatch("move_waist_absolute", {"j4": value, "confirm_move": True})
+    backend.acquire.assert_not_called()
+
+
+@pytest.mark.parametrize("speed", [0, 4, 11, True, 5.0])
+def test_invalid_speed_never_acquires_control(waist, speed):
+    plugin, backend = waist
+    with pytest.raises(ValueError, match="speed"):
+        plugin.dispatch("move_waist_relative", {"j4": 3, "speed": speed, "confirm_move": True})
+    backend.acquire.assert_not_called()
+
+
+@pytest.mark.parametrize("action,args,message", [
+    ("move_waist_absolute", {}, "at least one"),
+    ("move_waist_absolute", {"j1": 6}, "outside soft limits"),
+    ("move_waist_relative", {"j1": 5}, "outside soft limits"),
+    ("move_waist_relative", {"j4": 21}, "single-request limit"),
+])
+def test_invalid_target_does_not_reach_motor_backend(waist, action, args, message):
+    plugin, backend = waist
+    with pytest.raises(ValueError, match=message):
+        plugin.dispatch(action, {**args, "confirm_move": True})
+    backend.move.assert_not_called()
+    assert not plugin._active
+
+
+def test_single_request_limit_allows_float_rounding(waist):
+    plugin, backend = waist
+    backend.feedback.return_value = SimpleNamespace(
+        powered=True, angles_deg=(1.0, 2.0, 3.0, 1.0))
+    result = plugin.dispatch("move_waist_relative", {
+        "j4": 20.0000000001, "speed": 5, "confirm_move": True,
+    })
+    assert result["state"] == "completed"
+    backend.move.assert_called_once()
+
+
+@pytest.mark.parametrize("action,j4,expected", [("move_waist_absolute", 7, 7), ("move_waist_relative", 3, 7)])
+def test_success_keeps_omitted_axes_and_returns_plain_dict(waist, action, j4, expected):
+    plugin, backend = waist
+    result = plugin.dispatch(action, {"j4": j4, "confirm_move": True})
+    target, speed, cancel = backend.move.call_args.args
+    assert target == [1.0, 2.0, 3.0, expected]
+    assert speed == 5 and not cancel.is_set()
+    assert result["state"] == "completed"
+    assert result["target_deg"] == target
+    json.dumps(result, allow_nan=False)
+    backend.release.assert_called_once()
+
+
+@pytest.mark.parametrize("action", ["move_waist_absolute", "move_waist_relative", "power_on", "power_off"])
+def test_active_action_is_rejected(waist, action):
+    plugin, backend = waist
+    plugin._active = True
+    with pytest.raises(RuntimeError, match="active"):
+        plugin.dispatch(action, {"j4": 3, "confirm_move": True})
+    backend.acquire.assert_not_called()
+
+
+def test_stop_lifecycle_cancels_and_returns_idle(waist):
+    plugin, backend = waist
+    plugin._active = True
+    assert plugin.dispatch("stop", {}) == {"state": "idle"}
+    assert plugin._cancel.is_set()
+    plugin._active = False
+    with pytest.raises(RuntimeError, match="stopped"):
+        plugin.dispatch("move_waist_absolute", {"j4": 3, "confirm_move": True})
+    assert plugin.dispatch("start", {}) == {"state": "ready"}
+    backend.acquire.assert_not_called()
+
+
+def test_status_reports_stopped_and_active_lifecycle(waist):
+    plugin, backend = waist
+    backend.status.return_value = {"state": "ready", "powered": True}
+    assert plugin.dispatch("stop", {}) == {"state": "idle"}
+    stopped = plugin.dispatch("status", {})
+    assert stopped["state"] == "stopped"
+    assert stopped["accepting"] is False
+    assert stopped["active_job"] is False
+    assert plugin.dispatch("start", {}) == {"state": "ready"}
+    ready = plugin.dispatch("status", {})
+    assert ready["state"] == "ready"
+    assert ready["accepting"] is True
+    assert ready["active_job"] is False
+
+
+def test_interrupt_sets_running_motion_cancel_event(waist):
+    plugin, backend = waist
+
+    def move(target, speed, cancel):
+        assert plugin.dispatch("request_stop", {}) == {"state": "stopping"}
+        assert cancel.is_set()
+        raise RuntimeError("motion cancelled")
+
+    backend.move.side_effect = move
+    with pytest.raises(RuntimeError, match="cancelled"):
+        plugin.dispatch("move_waist_relative", {"j4": 3, "confirm_move": True})
+    backend.release.assert_called_once()
+    assert not plugin._active
+
+
+@pytest.mark.parametrize("action,on", [("power_on", True), ("power_off", False)])
+def test_power_reply_is_plain_dict_and_session_released(waist, action, on):
+    plugin, backend = waist
+    result = plugin.dispatch(action, {"confirm_move": True})
+    assert result["state"] == "completed" and result["powered"] is on
+    backend.power.assert_called_once_with(on)
+    backend.release.assert_called_once()
+
+
+def test_controller_passes_monitor_options_to_session(monkeypatch):
+    backend = controller.InexWaistController({"state_url": "ws://localhost/ws"})
+    backend._call = MagicMock(return_value={"state": "completed"})
+    cancel = threading.Event()
+    backend.move([0, 0, 0, 3], 5, cancel)
+    backend._call.assert_called_once_with(
+        "move", (0, 0, 0, 3), 5, cancel, wait_timeout=80,
+        timeout=60, start_timeout=4, tolerance=1.0,
+    )
+
+
+def test_sample_refreshes_feedback_and_converts_radians_to_degrees():
+    async def run():
+        session = controller.InexWaistSession()
+        payloads = {
+            controller.SYSTEM: {"state": 1, "robot_mode": 3, "powered_mask": 4},
+            controller.PLAN: {"body": {"planner_state": 0}, "global_active": 0},
+            controller.ESTOP: {"estop_active": 0},
+            controller.JOINT: {"pos": {"waist": [0, 0, 0, math.pi / 2]},
+                               "vel": {"waist": [0, 0, 0, math.pi / 180]}},
+        }
+        session.messages = {topic: (0, value) for topic, value in payloads.items()}
+        pending = iter(payloads)
+
+        async def receive(deadline):
+            topic = next(pending)
+            session.messages[topic] = (time.monotonic(), payloads[topic])
+
+        session.receive = AsyncMock(side_effect=receive)
+        result = await session.sample()
+        assert session.receive.await_count == 4
+        assert result.angles_deg[3] == pytest.approx(90)
+        assert result.speeds_deg_s[3] == pytest.approx(1)
+        assert result.received_at > 0
+
+    asyncio.run(run())
+
+
+def test_power_on_can_acquire_from_unpowered_idle(monkeypatch):
+    async def run():
+        session = controller.InexWaistSession()
+        ws = SimpleNamespace(send_json=AsyncMock(), close=AsyncMock())
+        client = SimpleNamespace(ws_connect=AsyncMock(return_value=ws))
+        monkeypatch.setattr(controller.aiohttp, "ClientSession", lambda: client)
+        session.sample = AsyncMock(return_value=SimpleNamespace(not_ready="unpowered"))
+        session.rpc = AsyncMock(return_value={"mine": True})
+        session.open_worker = AsyncMock()
+        await session.open("ws://localhost/ws", acquire=True, sdk_root="/sdk", machine_id_file="/id")
+        session.open_worker.assert_awaited_once()
+        session.keepalive.cancel()
+        await asyncio.gather(session.keepalive, return_exceptions=True)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("unsafe", [
+    {"estop": 1}, {"system_state": 0}, {"system_state": 2},
+    {"system_state": 3}, {"robot_mode": 2},
+    {"planner_state": 1}, {"global_active": 1}, {"speeds_deg_s": (0, 0, 1, 0)},
+])
+def test_power_changes_reject_busy_or_faulted_feedback(unsafe):
+    async def run():
+        session = controller.InexWaistSession()
+        values = dict(estop=0, system_state=0, robot_mode=3, planner_state=0,
+                      global_active=0, speeds_deg_s=(0, 0, 0, 0))
+        session.sample = AsyncMock(return_value=SimpleNamespace(**{**values, **unsafe}))
+        session._native_command = AsyncMock()
+        with pytest.raises(controller.WaistNotReady):
+            await session.power(True)
+        session._native_command.assert_not_awaited()
+
+    asyncio.run(run())
+
+
+def plan_bytes(part=0, state=1, elapsed=0.5):
+    header = struct.pack("<QI4x", 7, 1)
+    body = struct.pack("<6I2d", part, 1, state, 0, 2, 3, elapsed, 1.0)
+    return header + body + bytes(3 * struct.calcsize("<6I2d"))
+
+
+def test_decode_body_plan():
+    result = rpc.decode_body_plan(plan_bytes())
+    assert (result.sequence, result.planner_state, result.waypoint_total) == (7, 1, 3)
+
+
+@pytest.mark.parametrize("payload", [b"", plan_bytes()[:-1], plan_bytes(part=1),
+                                      plan_bytes(state=9), plan_bytes(elapsed=-1),
+                                      plan_bytes(elapsed=float("nan"))])
+def test_malformed_plan_is_rejected(payload):
+    with pytest.raises(rpc.InexRpcError):
+        rpc.decode_body_plan(payload)
+
+
+def native_rpc(rc=0, raw=b""):
+    client = SimpleNamespace(call_rpc=MagicMock(return_value=(rc, raw)))
+    wire = SimpleNamespace(FMT_MOTION_REP="<IIIII", FMT_WP_LOAD_REP="<II",
+                           FMT_PART="<I", FMT_HALT="<II", FMT_START_WP="<II",
+                           FMT_CODE_REQ="<ii", FMT_CODE_REP="<i")
+    return rpc.InexBodyRpc(client, wire)
+
+
+@pytest.mark.parametrize("rc", [2, -2, True, "0"])
+def test_native_transport_error_is_not_success(rc):
+    with pytest.raises(rpc.InexRpcError, match="transport"):
+        native_rpc(rc, struct.pack("<IIIII", 1, 1, 0, 0, 0)).start_waypoints()
+
+
+@pytest.mark.parametrize("raw", [b"", b"short", struct.pack("<IIIII", 1, 1, 1, 0, 0),
+                                  struct.pack("<IIIII", 1, 1, 0, 2, 0),
+                                  struct.pack("<IIIII", 9, 1, 0, 0, 0),
+                                  struct.pack("<IIIII", 1, 2, 0, 0, 0)])
+def test_malformed_or_rejected_native_reply_fails(raw):
+    with pytest.raises(rpc.InexRpcError):
+        native_rpc(raw=raw).start_waypoints()
+
+
+def test_metadata_ports_match_and_lifecycle_schema(waist):
+    root = Path(__file__).resolve().parents[1] / "rokae/helios_waist"
+    config = yaml.safe_load((root / "config.yaml").read_text())
+    metadata = yaml.safe_load((root / "driver.yaml").read_text())
+    assert config["mcp_port"] == metadata["port"] == 15752
+    assert metadata["mcp_url"] == "http://localhost:15752/mcp"
+    assert waist[0].get_tool()["inputSchema"]["x-resource"] == "waist"
+
+
+def test_registration_rejects_http_and_missing_ca(monkeypatch):
+    from rokae.helios_waist import registration
+    monkeypatch.setenv("AGENT_CORE_URL", "http://localhost:15678")
+    with pytest.raises(RuntimeError, match="https"):
+        registration.start_registration(15752, {}, "rokae-helios-waist")
+    monkeypatch.setenv("AGENT_CORE_URL", "https://localhost:15678")
+    with pytest.raises(RuntimeError, match="AGENT_CORE_CA_CERT"):
+        registration.start_registration(15752, {}, "rokae-helios-waist")
+
+
+def test_close_cancels_heartbeat_before_release():
+    async def run():
+        session = controller.InexWaistSession()
+        session.owned = True
+        session.socket = SimpleNamespace(close=AsyncMock())
+        heartbeat_started = threading.Event()
+        release_order = []
+
+        async def heartbeat():
+            heartbeat_started.set()
+            await asyncio.sleep(10)
+
+        async def rpc(method, params, *, lease=True):
+            assert method == "session/release"
+            assert session.keepalive is None
+            release_order.append(method)
+            return {}
+
+        session.keepalive = asyncio.create_task(heartbeat())
+        await asyncio.to_thread(heartbeat_started.wait)
+        session.rpc = rpc
+        await session.close()
+        assert release_order == ["session/release"]
+        assert session.keepalive is None
+
+    asyncio.run(run())
+
+
+def test_worker_socket_ipc_is_independent_of_sdk_stdout(tmp_path, monkeypatch, capfd):
+    sdk = tmp_path / "sdk"
+    sdk.mkdir()
+    (sdk / "env.sh").write_text(f'export PYTHONPATH="{sdk}:$PYTHONPATH"\n')
+    machine_id = tmp_path / "machine_id"
+    machine_id.write_text("inex-test")
+    (sdk / "robot_wire.py").write_text(
+        'FMT_MOTION_REP="<IIIII"\nFMT_WP_LOAD_REP="<II"\nFMT_PART="<I"\n'
+        'FMT_HALT="<II"\nFMT_START_WP="<II"\nFMT_CODE_REQ="<ii"\nFMT_CODE_REP="<i"\n'
+    )
+    (sdk / "inex.py").write_text(
+        'import os\nimport struct\nclass Client:\n'
+        '    def connect(self, **kwargs):\n'
+        '        if os.environ.get("HELIOS_INEX_DEBUG") == "1":\n'
+        '            print("SDK diagnostic on stdout", flush=True)\n'
+        '        return 0\n'
+        '    def spin_once(self): pass\n'
+        '    def call_rpc(self, service, request, timeout):\n'
+        '        if os.environ.get("HELIOS_INEX_DEBUG") == "1":\n'
+        '            print("SDK request diagnostic", flush=True)\n'
+        '        return 0, struct.pack("<IIIII", 1, 1, 0, 0, 0)\n'
+        '    def disconnect(self): pass\n'
+    )
+    monkeypatch.setenv("PYTHONPATH", str(Path(__file__).resolve().parents[1]))
+
+    async def run():
+        session = controller.InexWaistSession()
+        try:
+            await session.open_worker("ws://localhost:8888/ws", str(sdk), str(machine_id))
+            assert await session._native_command("start") == {"mode": 1, "motion_active": 1}
+        finally:
+            await session.close()
+
+    asyncio.run(run())
+    stdout = capfd.readouterr().out
+    assert "SDK diagnostic on stdout" not in stdout
+    assert "SDK request diagnostic" not in stdout
+
+
+def test_action_parameter_map_matches_declared_actions(waist):
+    plugin, _ = waist
+    schema = plugin.get_tool()["inputSchema"]
+    action_params = schema["x-action-params"]
+    assert set(action_params) == set(card.ACTIONS)
+    for action in ("move_waist_absolute", "move_waist_relative", "power_on", "power_off"):
+        assert "confirm_move" in action_params[action]["params"]
+    for action in card.ACTIONS:
+        assert set(action_params[action]["params"]) <= set(schema["properties"])
+
+
+def test_soft_limits_can_use_the_read_only_rpc_path(waist):
+    async def run():
+        session = controller.InexWaistSession()
+        session.rpc = AsyncMock(return_value={
+            "n": 4, "q_min_deg": [-70, -90, -90, -180], "q_max_deg": [5, 140, 90, 90],
+        })
+        limits = await session.soft_limits(lease=False)
+        session.rpc.assert_awaited_once_with(
+            "robot/get_soft_limits", {"part": 0}, lease=False,
+        )
+        assert limits[0] == (-70.0, 5.0)
+        await session.soft_limits()
+        assert session.rpc.await_args.kwargs["lease"] is True
+
+    asyncio.run(run())
+
+
+def test_cancelled_move_never_loads_or_starts():
+    async def run():
+        session = controller.InexWaistSession()
+        cancel = threading.Event()
+        cancel.set()
+        session.sample = AsyncMock()
+        session.rpc = AsyncMock()
+        session._native_command = AsyncMock()
+        with pytest.raises(RuntimeError, match="cancelled"):
+            await session.move([0, 0, 0, 3], 5, cancel,
+                               timeout=10, start_timeout=2, tolerance=1.0)
+        session.sample.assert_not_awaited()
+        session.rpc.assert_not_awaited()
+        session._native_command.assert_not_awaited()
+
+    asyncio.run(run())
+
+
+def test_cancel_after_load_clears_queue_without_start():
+    async def run():
+        session = controller.InexWaistSession()
+        cancel = threading.Event()
+        calls = []
+
+        async def native(action, args=()):
+            calls.append(action)
+            if action == "load":
+                cancel.set()
+            if action == "query":
+                return {"global_active": 0, "waypoint_total": 0}
+            return {}
+
+        session.sample = AsyncMock(return_value=SimpleNamespace(not_ready=None))
+        session.rpc = AsyncMock(return_value={})
+        session._native_command = native
+        with pytest.raises(RuntimeError, match="cancelled"):
+            await session.move([0, 0, 0, 3], 5, cancel,
+                               timeout=10, start_timeout=2, tolerance=1.0)
+        assert calls == ["load", "cancel", "query"]
+
+    asyncio.run(run())
+
+
+def test_safe_stop_rejects_nonempty_queue():
+    async def run():
+        session = controller.InexWaistSession()
+        session.native = object()
+        session.sample = AsyncMock(return_value=SimpleNamespace(
+            planner_state=0, global_active=0, speeds_deg_s=(0, 0, 0, 0)))
+        replies = {
+            "halt": {},
+            "cancel": {},
+            "query": {"global_active": 0, "planner_state": 0, "waypoint_total": 1},
+        }
+
+        async def native(action, args=()):
+            return replies[action]
+
+        session._native_command = native
+        with pytest.raises(RuntimeError, match="still active"):
+            await session.safe_stop()
+
+    asyncio.run(run())
+
+
+def test_async_long_action_returns_id_and_reports_completion(monkeypatch):
+    backend = MagicMock()
+    backend.feedback.return_value = SimpleNamespace(powered=True, angles_deg=(1.0, 2.0, 3.0, 4.0))
+    backend.soft_limits.return_value = ((-70, 5), (-90, 140), (-90, 90), (-180, 90))
+    backend.move.return_value = {"state": "completed", "max_error_deg": 0.1}
+    monkeypatch.setattr(card, "InexWaistController", lambda config: backend)
+    received = []
+    done = threading.Event()
+    plugin = card.WaistCard({"state_url": "ws://localhost/ws", "async_actions": True},
+                            notify=lambda aid, status, result: (received.append((aid, status, result)), done.set()))
+    try:
+        plugin.start()
+        reply = plugin.dispatch("move_waist_relative", {"j4": 3, "confirm_move": True})
+        assert reply["state"] == "running" and reply["action_id"].startswith("rokae_waist_")
+        assert done.wait(3)
+        assert received[0][0] == reply["action_id"]
+        assert received[0][1] == "completed"
+    finally:
+        plugin.stop()
+
+
+def test_async_completion_waits_for_response_hook(monkeypatch):
+    backend = MagicMock()
+    backend.feedback.return_value = SimpleNamespace(powered=True, angles_deg=(1.0, 2.0, 3.0, 4.0))
+    backend.soft_limits.return_value = ((-70, 5), (-90, 140), (-90, 90), (-180, 90))
+    backend.move.return_value = {"state": "completed", "max_error_deg": 0.1}
+    monkeypatch.setattr(card, "InexWaistController", lambda config: backend)
+    plugin = card.WaistCard({"state_url": "ws://localhost/ws", "async_actions": True})
+    delivered = []
+    finished = threading.Event()
+    plugin._deliver = lambda aid, status, result: (delivered.append((aid, status, result)), finished.set())
+    try:
+        plugin.start()
+        reply = plugin.dispatch("move_waist_relative", {"j4": 3, "confirm_move": True})
+        assert reply["state"] == "running"
+        assert not finished.is_set()
+        plugin.response_sent(str(reply["action_id"]))
+        assert finished.wait(3)
+        assert delivered[0][1] == "completed"
+    finally:
+        plugin.stop()
+
+
+def test_power_job_is_not_cancellable():
+    plugin = card.WaistCard({"state_url": "ws://localhost/ws", "async_actions": True})
+    cancellation = threading.Event()
+    plugin._active = True
+    plugin._job = {"action": "power_on", "cancel": cancellation,
+                   "action_id": "rokae_waist_power_on_x", "response_sent": threading.Event()}
+    reply = plugin.dispatch("request_stop", {})
+    assert reply["state"] == "running"
+    assert reply["reason"] == "power action is not cancellable"
+    assert not cancellation.is_set()
+
+
+def test_waist_card_declares_prefix(waist):
+    plugin, _ = waist
+    assert plugin.PREFIX == "waist"
+    assert plugin.get_tool()["name"] == plugin.PREFIX
+
+
+class _FakeAcpResponse:
+    def __init__(self, body):
+        self._body = json.dumps(body).encode()
+
+    def read(self):
+        return self._body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+def _make_acp_plugin(monkeypatch, replies):
+    monkeypatch.setenv("AGENT_CORE_CA_CERT", "/fake/ca.pem")
+    monkeypatch.setenv("AGENT_CORE_URL", "https://localhost:15678")
+    monkeypatch.setattr(card.ssl, "create_default_context", lambda cafile: SimpleNamespace())
+    monkeypatch.setattr(card.time, "sleep", lambda _: None)
+    calls = []
+
+    def fake_urlopen(request, timeout, context):
+        calls.append(json.loads(request.data))
+        return _FakeAcpResponse(replies[len(calls) - 1])
+
+    monkeypatch.setattr(card, "urlopen", fake_urlopen)
+    plugin = card.WaistCard({"state_url": "ws://localhost/ws"})
+    return plugin, calls
+
+
+def test_acp_delivery_accepts_matching_acknowledgement(monkeypatch):
+    plugin, calls = _make_acp_plugin(monkeypatch, [{"ok": True, "action_id": "aid-1"}])
+    plugin._deliver("aid-1", "completed", {"state": "completed"})
+    assert len(calls) == 1
+    assert calls[0]["tool"] == plugin.PREFIX
+
+
+def test_acp_delivery_retries_application_rejection_in_2xx(monkeypatch):
+    plugin, calls = _make_acp_plugin(monkeypatch, [
+        {"ok": False, "error": "unknown_pending"},
+        {"ok": False, "error": "unknown_pending"},
+        {"ok": False, "error": "unknown_pending"},
+    ])
+    plugin._deliver("aid-2", "completed", {})
+    assert len(calls) == 3  # no early return on a 2xx application-level rejection
+
+
+def test_acp_delivery_retries_mismatched_action_id(monkeypatch):
+    plugin, calls = _make_acp_plugin(monkeypatch, [
+        {"ok": True, "action_id": "other"},
+        {"ok": True, "action_id": "aid-3"},
+    ])
+    plugin._deliver("aid-3", "completed", {})
+    assert len(calls) == 2  # first ack does not match, second succeeds
+
+
+def test_card_descriptions_are_english(waist):
+    plugin, _ = waist
+    tool = plugin.get_tool()
+    texts = [tool["description"]]
+    schema = tool["inputSchema"]
+    texts += [p["description"] for p in schema["properties"].values()]
+    texts += [a["description"] for a in schema["x-action-params"].values()
+              if "description" in a]
+    assert not any("\u4e00" <= ch <= "\u9fff" for t in texts for ch in t)
+
+
+def test_joint_parameters_show_soft_limits(waist):
+    plugin, _ = waist
+    props = plugin.get_tool()["inputSchema"]["properties"]
+    for index, field in enumerate(("j1", "j2", "j3", "j4")):
+        low, high = plugin._display_limits[index]
+        desc = props[field]["description"]
+        assert "Soft limits" in desc
+        assert f"{low:g}..{high:g} deg" in desc
+
+
+def test_absolute_motion_shows_current_angles(waist):
+    plugin, backend = waist
+    backend.status.return_value = {
+        "angles_deg": [11.0, -22.0, 33.0, -44.0],
+        "limits_deg": [(-80, 10), (-95, 145), (-95, 95), (-185, 95)],
+    }
+    plugin.dispatch("status", {})
+    tool = plugin.get_tool()
+    schema = tool["inputSchema"]
+    move_desc = schema["x-action-params"]["move_waist_absolute"]["description"]
+    assert "j1=11.0" in move_desc and "j4=-44.0" in move_desc
+    assert "Current angles" in move_desc
+    limits = [(-80, 10), (-95, 145), (-95, 95), (-185, 95)]
+    for field, (low, high) in zip(("j1", "j2", "j3", "j4"), limits):
+        assert f"{low:g}..{high:g} deg" in schema["properties"][field]["description"]
+
+
+@pytest.mark.parametrize("height,expected", [
+    (0, [-65.0, 130.0, -65.0, 4.0]),
+    (50, [-32.5, 65.0, -32.5, 4.0]),
+    (100, [0.0, 0.0, 0.0, 4.0]),
+])
+def test_set_leg_height_interpolates_three_motors(waist, height, expected):
+    plugin, backend = waist
+    result = plugin.dispatch("set_leg_height", {
+        "height": height, "speed": 5, "confirm_move": True,
+    })
+    target, speed, cancel = backend.move.call_args.args
+    assert target == pytest.approx(expected)
+    assert speed == 5 and not cancel.is_set()
+    assert result["state"] == "completed"
+    assert result["target_deg"] == target
+
+
+@pytest.mark.parametrize("height", [-1, 101, float("nan"), float("inf"), "50", True, None])
+def test_set_leg_height_rejects_invalid_height(waist, height):
+    plugin, backend = waist
+    with pytest.raises(ValueError, match="height"):
+        plugin.dispatch("set_leg_height", {
+            "height": height, "speed": 5, "confirm_move": True,
+        })
+    backend.move.assert_not_called()
+    backend.acquire.assert_not_called()
+
+
+def test_set_leg_height_requires_confirmation(waist):
+    plugin, backend = waist
+    with pytest.raises(ValueError, match="confirm_move=true"):
+        plugin.dispatch("set_leg_height", {"height": 50})
+    backend.acquire.assert_not_called()
+
+
+def test_home_waist_yaw_holds_other_axes(waist):
+    plugin, backend = waist
+    result = plugin.dispatch("home_waist_yaw", {"confirm_move": True})
+    target, speed, cancel = backend.move.call_args.args
+    assert target == pytest.approx([1.0, 2.0, 3.0, 0.0])
+    assert speed == 5 and not cancel.is_set()
+    assert result["state"] == "completed"
+
+
+def test_home_leg_lift_holds_yaw(waist):
+    plugin, backend = waist
+    result = plugin.dispatch("home_leg_lift", {"confirm_move": True})
+    target, speed, cancel = backend.move.call_args.args
+    assert target == pytest.approx([-65.0, 130.0, -65.0, 4.0])
+    assert speed == 5 and not cancel.is_set()
+    assert result["state"] == "completed"
+
+
+def test_leg_schema_exposes_new_actions_and_height(waist):
+    plugin, _ = waist
+    schema = plugin.get_tool()["inputSchema"]
+    assert {"set_leg_height", "rotate_waist_absolute", "rotate_waist_relative", "home_waist_yaw", "home_leg_lift"} <= set(schema["x-action-params"])
+    assert schema["properties"]["height"]["minimum"] == 0
+    assert schema["properties"]["height"]["maximum"] == 100
+    assert set(schema["x-completion"]["actions"]) >= {
+        "set_leg_height", "rotate_waist_absolute", "rotate_waist_relative", "home_waist_yaw", "home_leg_lift",
+    }
+
+
+def test_leg_preset_uses_explicit_larger_delta_cap(waist):
+    plugin, backend = waist
+    backend.feedback.return_value = SimpleNamespace(
+        powered=True, angles_deg=(-70.0, 140.0, -70.0, 0.0))
+    assert plugin.preset_max_delta == 180.0
+    result = plugin.dispatch("set_leg_height", {
+        "height": 100, "speed": 5, "confirm_move": True,
+    })
+    assert result["state"] == "completed"
+    target, _, _ = backend.move.call_args.args
+    assert target == pytest.approx([0.0, 0.0, 0.0, 0.0])
+
+
+def test_leg_preset_cap_can_be_configured(monkeypatch):
+    backend = MagicMock()
+    backend.feedback.return_value = SimpleNamespace(
+        powered=True, angles_deg=(100.0, 100.0, 100.0, 0.0))
+    backend.soft_limits.return_value = ((-180, 180), (-180, 180), (-180, 180), (-180, 180))
+    backend.move.return_value = {"state": "completed", "max_error_deg": 0.1}
+    monkeypatch.setattr(card, "InexWaistController", lambda config: backend)
+    plugin = card.WaistCard({
+        "state_url": "ws://localhost/ws", "async_actions": False,
+        "preset_max_delta_deg": 10,
+    })
+    with pytest.raises(ValueError, match="single-request limit"):
+        plugin.dispatch("set_leg_height", {
+            "height": 100, "speed": 5, "confirm_move": True,
+        })
+    backend.move.assert_not_called()
+
+
+def test_get_tool_does_not_probe_robot(waist):
+    plugin, backend = waist
+    backend.status.reset_mock()
+    plugin.get_tool()
+    backend.status.assert_not_called()
+
+
+def test_rotate_waist_absolute_absolute_holds_other_axes(waist):
+    plugin, backend = waist
+    result = plugin.dispatch("rotate_waist_absolute", {
+        "angle": 10, "speed": 100, "confirm_move": True,
+    })
+    target, speed, cancel = backend.move.call_args.args
+    assert target == pytest.approx([1.0, 2.0, 3.0, 10.0])
+    assert speed == 100 and not cancel.is_set()
+    assert result["state"] == "completed"
+
+
+def test_rotate_waist_relative_uses_current_yaw(waist):
+    plugin, backend = waist
+    result = plugin.dispatch("rotate_waist_relative", {
+        "angle": 5, "speed": 100, "confirm_move": True,
+    })
+    target, speed, _ = backend.move.call_args.args
+    assert target == pytest.approx([1.0, 2.0, 3.0, 9.0])
+    assert speed == 100
+    assert result["state"] == "completed"
+
+
+@pytest.mark.parametrize("speed", [4, 101, True, 5.0])
+def test_rotation_rejects_invalid_speed(waist, speed):
+    plugin, backend = waist
+    with pytest.raises(ValueError, match="speed"):
+        plugin.dispatch("rotate_waist_absolute", {"angle": 10, "speed": speed, "confirm_move": True})
+    backend.move.assert_not_called()
+
+
+@pytest.mark.parametrize("angle", [float("nan"), float("inf"), "10", True])
+def test_rotation_rejects_invalid_angle(waist, angle):
+    plugin, backend = waist
+    with pytest.raises(ValueError, match="angle"):
+        plugin.dispatch("rotate_waist_absolute", {"angle": angle, "confirm_move": True})
+    backend.move.assert_not_called()
+
+
+def test_rotation_rejects_out_of_soft_limits(waist):
+    plugin, backend = waist
+    with pytest.raises(ValueError, match="outside soft limits"):
+        plugin.dispatch("rotate_waist_absolute", {"angle": 100, "confirm_move": True})
+    backend.move.assert_not_called()
+
+
+def test_rotation_requires_confirmation(waist):
+    plugin, backend = waist
+    with pytest.raises(ValueError, match="confirm_move=true"):
+        plugin.dispatch("rotate_waist_relative", {"angle": 1})
+    backend.acquire.assert_not_called()
+
+
+def test_completion_timeout_covers_bounded_waist_budget(waist):
+    plugin, _ = waist
+    schema = plugin.get_tool()["inputSchema"]
+    required = 20 + (plugin.motion_timeout + 20) + 15 + 10
+    assert schema["x-completion"]["timeout"] >= required
+    assert schema["x-completion"]["timeout"] >= 150
+
+
+def test_request_stop_is_documented_as_async_request(waist):
+    plugin, backend = waist
+    plugin._active = True
+    plugin._job = {
+        "action": "move_waist_absolute",
+        "cancel": threading.Event(),
+        "action_id": "rokae_waist_move_waist_absolute_x",
+        "response_sent": threading.Event(),
+    }
+    result = plugin.dispatch("request_stop", {})
+    assert result == {"state": "stopping"}
+    description = plugin.get_tool()["inputSchema"]["x-action-params"]["request_stop"]["description"]
+    assert "Request stop" in description
+    assert "original action completion" in description
+
+
+def test_all_async_actions_are_declared_for_completion(waist):
+    plugin, _ = waist
+    schema = plugin.get_tool()["inputSchema"]
+    async_actions = set(card.MOVES) | set(card.LEG_ACTIONS) | set(card.ROTATION_ACTIONS) | set(card.POWER_ACTIONS)
+    assert async_actions == set(schema["x-completion"]["actions"])
+    assert async_actions <= set(card.ACTIONS)
+
+
+def test_move_cleans_up_when_start_rpc_fails():
+    async def run():
+        session = controller.InexWaistSession()
+        session.native = object()
+        calls = []
+        session.sample = AsyncMock(return_value=SimpleNamespace(
+            not_ready=None, planner_state=0, global_active=0,
+            speeds_deg_s=(0, 0, 0, 0), angles_deg=(0, 0, 0, 0)))
+        session.rpc = AsyncMock(return_value={})
+
+        async def native(action, args=()):
+            calls.append(action)
+            if action == "start":
+                raise TimeoutError("start reply lost")
+            if action == "query":
+                return {"global_active": 0, "waypoint_total": 0}
+            return {}
+
+        session._native_command = native
+        with pytest.raises(TimeoutError, match="start reply lost"):
+            await session.move([0, 0, 0, 3], 5, threading.Event(),
+                               timeout=10, start_timeout=2, tolerance=1)
+        assert calls[:2] == ["load", "start"]
+        assert "halt" in calls and "cancel" in calls and "query" in calls
+
+    asyncio.run(run())
+
+
+def test_safe_stop_cancels_even_when_halt_fails():
+    async def run():
+        session = controller.InexWaistSession()
+        session.native = object()
+        calls = []
+        session.sample = AsyncMock(return_value=SimpleNamespace(
+            planner_state=0, global_active=0, speeds_deg_s=(0, 0, 0, 0)))
+
+        async def native(action, args=()):
+            calls.append(action)
+            if action == "halt":
+                raise TimeoutError("halt reply lost")
+            if action == "query":
+                return {"global_active": 0, "waypoint_total": 0}
+            return {}
+
+        session._native_command = native
+        with pytest.raises(RuntimeError, match="halt failed"):
+            await session.safe_stop()
+        assert calls == ["halt", "cancel", "query"]
+
+    asyncio.run(run())
+
+
+def test_safe_stop_rejects_no_standstill(monkeypatch):
+    monkeypatch.setattr(controller, "SAFE_STOP_TIMEOUT_S", 0.01)
+
+    async def run():
+        session = controller.InexWaistSession()
+        session.native = object()
+        calls = []
+        session.sample = AsyncMock(return_value=SimpleNamespace(
+            planner_state=1, global_active=1, speeds_deg_s=(1, 1, 1, 1)))
+
+        async def native(action, args=()):
+            calls.append(action)
+            if action == "query":
+                return {"global_active": 0, "waypoint_total": 0}
+            return {}
+
+        session._native_command = native
+        with pytest.raises(RuntimeError, match="standstill"):
+            await session.safe_stop()
+        assert calls == ["halt", "cancel", "query"]
+
+    asyncio.run(run())
+
+
+def test_power_can_start_from_unpowered_ready_body():
+    async def run():
+        session = controller.InexWaistSession()
+        samples = [
+            SimpleNamespace(estop=0, system_state=1, robot_mode=3,
+                            planner_state=0, global_active=0,
+                            speeds_deg_s=(0, 0, 0, 0), powered=False),
+            SimpleNamespace(estop=0, system_state=1, robot_mode=3,
+                            planner_state=0, global_active=0,
+                            speeds_deg_s=(0, 0, 0, 0), powered=True),
+        ]
+        session.sample = AsyncMock(side_effect=samples)
+        session._native_command = AsyncMock(return_value={})
+        session.renew_lease = AsyncMock()
+        result = await session.power(True, timeout=1)
+        assert result.powered is True
+        session._native_command.assert_awaited_once()
+
+    asyncio.run(run())
