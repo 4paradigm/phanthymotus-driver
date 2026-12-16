@@ -152,6 +152,10 @@ class Q5SdkClient:
                     effort_map[name] = float(msg.effort[i])
 
             received_at_ms = int(time.time() * 1000)
+            # Monotonic receive stamp for the control loop. Wall time is kept
+            # for UI age, but teleop freshness must never depend on a clock
+            # that can jump (the Q5 host boots before NTP sync).
+            received_monotonic_ns = time.monotonic_ns()
             stamp = getattr(getattr(msg, "header", None), "stamp", None)
             message_timestamp_ms = None
             if stamp is not None and (stamp.sec or stamp.nanosec):
@@ -164,6 +168,7 @@ class Q5SdkClient:
                     "stale": False,
                     "timestamp_ms": received_at_ms,
                     "received_at_ms": received_at_ms,
+                    "received_monotonic_ns": received_monotonic_ns,
                     "message_timestamp_ms": message_timestamp_ms,
                     "joints": joint_map,
                     "velocities": velocity_map,
