@@ -14,7 +14,7 @@ from common.vendor_runtime import action_schema, tool
 
 NAME = "navi_preflight"
 STATUS_TOPIC = "/primebot_q1/navi_preflight"
-STATUS_PORT = {"topic": STATUS_TOPIC, "format": "data/json", "desc": "Q1 导航预检状态"}
+STATUS_PORT = {"topic": STATUS_TOPIC, "format": "data/json", "desc": 'Q1 navigation preflight status'}
 DEPTH_FORMAT = "16UC1; compressedDepth zlib"
 DEPTH_BYTES = 640 * 480 * 2
 DEPTH_SUFFIX = "/visual_depth"
@@ -95,18 +95,18 @@ class NavigationPreflight:
             },
         }
         schema = action_schema({
-            "start": (["input_topic", "input_topics", "camera_info"], "绑定三路输入并开始导航预检"),
-            "stop": ([], "取消订阅并停止导航预检"),
-            "info": ([], "查看导航预检状态"),
+            "start": (["input_topic", "input_topics", "camera_info"], 'Subscribe to the three inputs and start navigation preflight.'),
+            "stop": ([], 'Unsubscribe and stop navigation preflight.'),
+            "info": ([], 'Get navigation preflight status.'),
         }, {
-            "input_topic": {**topic_name, "description": "画布传入的首个输入话题"},
+            "input_topic": {**topic_name, "description": 'First input topic supplied by the canvas.'},
             "input_topics": {
                 "type": "array",
                 "items": topic_name,
-                "description": "与 input_topic 合并后应包含 RGB、对应的 visual_depth 和里程计话题",
+                "description": 'Together with input_topic, this should include the RGB topic, its corresponding visual_depth topic, and an odometry topic.',
             },
             "camera_info": {
-                "description": "可选的 motus.camera/1 相机声明列表或按话题索引的映射",
+                "description": 'Optional list of motus.camera/1 camera descriptors or a mapping keyed by topic.',
                 "oneOf": [
                     {"type": "array", "items": camera_declaration},
                     {"type": "object", "additionalProperties": camera_declaration},
@@ -114,11 +114,11 @@ class NavigationPreflight:
                 ],
             },
         })
-        return tool(NAME, "processor", "检查 Q1 视觉导航输入：RGB、单目深度和里程计。",
+        return tool(NAME, "processor", 'Check the Q1 visual-navigation inputs: RGB, monocular depth, and odometry.',
                     schema,
                     topic_out=[STATUS_PORT.copy()],
                     topic_in=[{"format": fmt, "desc": desc} for fmt, desc in zip(
-                        FORMATS.values(), ("Q1 RGB 相机", "同一相机的 visual_depth 深度图", "Q1 loco_state 里程计"))])
+                        FORMATS.values(), ('Q1 RGB camera', 'visual_depth map from the same camera', 'Q1 loco_state odometry'))])
 
     def dispatch(self, action, args):
         if action == "start":
