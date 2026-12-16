@@ -1392,7 +1392,7 @@ class MpcLocoPlugin(RlLocoPlugin):
             {"const": "preview_move", "title": "模拟跳过控制域检查（只读）"})
         schema["x-action-params"]["preview_move"] = {
             "params": [], "description": "仅检查当前步态状态，不切换模式或发送速度。"}
-        props["duration_s"].update(maximum=5.0, description="必填，0.1–5 秒。再次移动前请先停止。")
+        props["duration_s"].update(maximum=5.0, description="必填，0.1–5 秒。控制域 0 到时归零速度并等待站立确认。")
         return tool
 
     @staticmethod
@@ -1403,14 +1403,51 @@ class MpcLocoPlugin(RlLocoPlugin):
             return "SetMode(Walk)"
         return "WALK_NOT_ALLOWED"
 
-    def _finish(self, expected=None, *, timed=False):
+    def _return_to_stand(self, action_id):
+        deadline = time.monotonic() + 5
+        requested = False
+        state = {}
+        while time.monotonic() < deadline:
+            # Keep the action pending during readback, but allow stop to preempt it.
+            with self._move_lock:
+                if self._pending_action_id != action_id:
+                    return {"success": False, "code": "CANCELLED"}
+            state = self._grpc.check_walk()
+            if not state.get("success"):
+                return state
+            mode = state["fsm_state"]
+            if mode == "Stand":
+                return state
+            if mode not in ("Walk", "W2S"):
+                return {"success": False, "code": "UNEXPECTED_MODE", "state": state}
+            if not requested and mode == "Walk" and "Stand" in state["mode_enable_list"]:
+                with self._move_lock:
+                    if self._pending_action_id != action_id:
+                        return {"success": False, "code": "CANCELLED"}
+                    reply = self._grpc.enter_stand()
+                if not reply.get("success"):
+                    return dict(reply, code="STAND_REJECTED")
+                requested = True
+            time.sleep(0.1)
+        return {"success": False, "code": "STAND_TIMEOUT", "state": state}
+
+    def _finish(self, expected=None, *, timed=False, domain=None):
         with self._move_lock:
             current = self._pending_action_id
             if expected is not None and current != expected:
                 return
             self._move_generation += 1
-            self._pending_action_id = None
             result = self._grpc.set_velocity(0.0, 0.0, 0.0)
+            stand = timed and domain == 0 and result.get("success")
+            if not stand:
+                self._pending_action_id = None
+        if stand:
+            result = self._return_to_stand(current)
+            with self._move_lock:
+                if self._pending_action_id != current:
+                    return
+                self._pending_action_id = None
+            print(f"[loco_mpc] {current} stand confirmation: {result}", flush=True)
         if current:
             status = "completed" if timed else "cancelled"
             _notify_action_completion(current, status if result.get("success") else "failed",
@@ -1498,7 +1535,8 @@ class MpcLocoPlugin(RlLocoPlugin):
                 return dict(result, stop_result=self._grpc.set_velocity(0.0, 0.0, 0.0))
             self._pending_action_id = action_id
             timer = threading.Timer(max(0, started + duration - time.monotonic()),
-                                    self._finish, args=(action_id,), kwargs={"timed": True})
+                                    self._finish, args=(action_id,),
+                                    kwargs={"timed": True, "domain": initial_domain})
             timer.daemon = True
             timer.start()
             return dict(result, duration_s=duration, auto_stop=True, action_id=action_id)

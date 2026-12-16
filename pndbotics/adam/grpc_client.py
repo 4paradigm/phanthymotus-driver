@@ -266,6 +266,9 @@ class MpcGrpcClient:
     def enter_walk(self):
         return self._request("SetMode", mode="Walk")
 
+    def enter_stand(self):
+        return self._request("SetMode", mode="Stand")
+
     def set_velocity(self, vx, vy, vyaw):
         # Vendor spelling. False limits the server command to five seconds.
         return self._request("SetSpeed", x_speed=vx, y_speed=vy,

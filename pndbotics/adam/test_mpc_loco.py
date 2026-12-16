@@ -34,6 +34,7 @@ class Controller(rpc.RobotControlServicer):
     def SetMode(self, request, context):
         self.calls.append(request.mode)
         self.mode = request.mode
+        self.allowed = ["Stand"] if request.mode == "Walk" else ["Walk"]
         return pb.SetModeResponse(success=True)
 
     def SetSpeed(self, request, context):
@@ -82,9 +83,54 @@ class MpcTests(MpcFixture):
         self.assertTrue(result["success"], result)
         self.assertTrue(self.done.wait(2))
         self.assertEqual(["control", "state", "Walk", "control", "state",
-                          (0.1, 0, 0, False), (0, 0, 0, False)], self.controller.calls)
+                          (0.1, 0, 0, False), (0, 0, 0, False), "control", "state",
+                          "Stand", "control", "state"], self.controller.calls)
+        self.assertEqual("Stand", self.notify.call_args.args[2]["fsm_state"])
         self.assertEqual("loco_mpc", self.notify.call_args.args[3])
         self.assertEqual((result["action_id"], "completed"), self.notify.call_args.args[:2])
+
+    def test_stand_rejected(self):
+        plugin = self.bundle._tool_map["loco_mpc"]
+        with patch.object(plugin._grpc, "enter_stand", return_value={"success": False}):
+            self.assertTrue(self.move()["success"])
+            self.assertTrue(self.done.wait(2))
+        self.assertEqual("failed", self.notify.call_args.args[1])
+        self.assertEqual("STAND_REJECTED", self.notify.call_args.args[2]["code"])
+
+    def test_stand_requires_readback(self):
+        plugin = self.bundle._tool_map["loco_mpc"]
+        self.controller.mode = "Walk"
+        self.controller.allowed = ["Stand"]
+        with patch.object(plugin._grpc, "enter_stand", return_value={"success": True}) as stand:
+            self.assertTrue(self.move()["success"])
+            self.assertTrue(self.done.wait(8))
+        stand.assert_called_once()
+        self.assertEqual("failed", self.notify.call_args.args[1])
+        self.assertEqual("STAND_TIMEOUT", self.notify.call_args.args[2]["code"])
+
+    def test_domain_changed_before_stand(self):
+        self.assertTrue(self.move(0.3)["success"])
+        self.controller.domain = 1
+        self.assertTrue(self.done.wait(2))
+        self.assertNotIn("Stand", self.controller.calls)
+        self.assertEqual("failed", self.notify.call_args.args[1])
+
+    def test_already_standing(self):
+        self.assertTrue(self.move(0.3)["success"])
+        self.controller.mode = "Stand"
+        self.assertTrue(self.done.wait(2))
+        self.assertNotIn("Stand", self.controller.calls)
+        self.assertEqual("completed", self.notify.call_args.args[1])
+
+    def test_stop_preempts_stand_wait(self):
+        plugin = self.bundle._tool_map["loco_mpc"]
+        self.controller.mode = "Walk"
+        with patch("device.time.sleep", side_effect=lambda _: plugin.dispatch("stop", {})):
+            self.assertTrue(self.move()["success"])
+            self.assertTrue(self.done.wait(2))
+        self.assertNotIn("Stand", self.controller.calls)
+        self.notify.assert_called_once()
+        self.assertEqual("cancelled", self.notify.call_args.args[1])
 
     def test_preview_only_reads_state(self):
         self.controller.domain = 1
