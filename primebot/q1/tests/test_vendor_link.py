@@ -118,6 +118,39 @@ class FakeTransport:
 
 
 class SessionTest(unittest.TestCase):
+    def test_stop_supersedes_queued_play_and_preserves_unrelated_calls(self):
+        from collections import deque
+        sent = []
+        session = LinkSession(FakeTransport(), sent.append)
+        session.replay = Mock()
+        session.replay.handle.return_value = {"state": "stopped"}
+        other = ("status", "b", None, 2)
+        inbox = deque([("replay", "a", ("play", {"confirm": True}), 2), other,
+                       ("replay", "c", ("set_speed", {"speed_scale": 2}), 2)])
+        self.assertEqual(session.stop_replay(inbox), {"state": "stopped"})
+        self.assertEqual(list(inbox), [other])
+        self.assertEqual([(r[1], r[2]["state"]) for r in sent], [("a", "cancelled"), ("c", "cancelled")])
+        session.replay.handle.assert_called_once_with("stop", {})
+
+    def test_replay_ownership(self):
+        transport, sent, motion = FakeTransport(), [], Mock()
+        session = LinkSession(transport, sent.append, motion)
+        session.replay = Mock(playing=True)
+        deadline = time.monotonic() + 5
+        session.handle("motion", "a", ("wave", "a1"), deadline)
+        self.assertEqual(sent[-1][2]["error"], "upper_replay_busy")
+        completion = Mock()
+        session.handle("locomotion", "b", ("move", {"_completion": completion}), deadline)
+        completion.close.assert_called_once()
+        motion.handle.assert_not_called()
+        session.handle("replay", "c", ("set_speed", {"speed_scale": .75}), deadline)
+        session.replay.handle.assert_called_once_with("set_speed", {"speed_scale": .75})
+        session.replay.playing = False
+        motion.state = {"busy": True}
+        session.handle("replay", "d", ("play", {"confirm": True}), deadline)
+        self.assertEqual(sent[-1][2]["error"], "motion_busy")
+
+
     def test_accept_track_interrupt_and_report_once(self):
         transport, sent = FakeTransport(), []
         session = LinkSession(transport, sent.append)
@@ -212,6 +245,9 @@ class VendorLinkTest(unittest.TestCase):
         try:
             self.wait(lambda: link.state() == "ready")
             self.assertEqual(link.battery()[1], {"percentage": 80})
+            with link._call:
+                self.assertEqual(link.request("replay", ("play", {}), 1)["state"], "busy")
+                self.assertEqual(link.request("replay", ("stop", {}), 1)["state"], "ready")
             self.assertEqual(link.request("status", None, 2)["state"], "ready")
             self.assertEqual(link.request("motion", ("wave", "a1"), 2)["tracking"], "a1")
             self.wait(lambda: done)

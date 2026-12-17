@@ -1,0 +1,131 @@
+"""Exercise production bundle dispatch, vendor routing and MC callbacks without DDS."""
+import sys
+import time
+import unittest
+from copy import deepcopy
+from pathlib import Path
+from types import SimpleNamespace as NS
+from unittest.mock import Mock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+from common.vendor_runtime import DriverBundle
+from playback_speed import PlaybackSpeedCard, UpperReplayCard
+from upper_replay import STAND, UPPER, attach_replay
+from vendor_link import LinkSession
+
+
+def stamp(t):
+    return NS(sec=t // 10**9, nanosec=t % 10**9)
+
+
+class ReplayBridgeTest(unittest.TestCase):
+    def setUp(self):
+        self.now = 10**9
+        self.sent = []
+        self.node = Mock()
+        self.node.count_publishers.return_value = 1
+        clock = self.node.get_clock.return_value
+        clock.now.side_effect = lambda: NS(nanoseconds=self.now, to_msg=lambda: stamp(self.now))
+        self.pub = self.node.create_publisher.return_value
+        self.pub.get_subscription_count.return_value = 1
+        self.pub.publish.side_effect = lambda msg: self.sent.append(deepcopy(msg))
+        self.motion = Mock(state={"busy": False})
+        self.motion.standing_mode.return_value = NS(action_desc="BIPED_CUSTOM_UPPER")
+        msgs = NS(JointStateArray=object, JointCommand=NS,
+                  McCustomJointCommand=lambda: NS(header=NS(sequence=0, stamp=stamp(0))))
+        qos = NS(QoSProfile=NS, ReliabilityPolicy=NS(BEST_EFFORT=1), qos_profile_sensor_data=object())
+        with patch.dict(sys.modules, {"aimdk_msgs.msg": msgs, "rclpy.qos": qos}):
+            replay = attach_replay(self.node, self.motion, True)
+        replay.clock = lambda: self.now
+        timer = patch("upper_replay.time", NS(monotonic_ns=replay.clock))
+        timer.start()
+        self.addCleanup(timer.stop)
+        self.receive = self.node.create_subscription.call_args.args[2]
+        period, self.tick = self.node.create_timer.call_args.args
+        self.assertEqual(period, .01)
+        self.assertEqual(self.node.create_publisher.call_args.args[1], "/aima/mc/custom/joint/command")
+        replies = []
+        session = LinkSession(Mock(), replies.append, self.motion)
+        session.replay = replay
+
+        def request(kind, payload, timeout):
+            session.handle(kind, "id", payload, time.monotonic() + timeout)
+            return replies.pop()[2]
+
+        link = NS(request=request)
+        self.bundle = DriverBundle([UpperReplayCard(link), PlaybackSpeedCard(link)])
+        self.feed(STAND)
+        self.call("capture")
+        for i in range(101):
+            self.now += 20_000_000
+            pose = list(STAND)
+            pose[3] += min(i, 100 - i) * .004
+            self.feed(pose)
+        self.assertEqual(self.call("info")["captured_frames"], 101)
+        self.assertEqual(self.call("finish")["duration_s"], 2.)
+        self.assertEqual(self.call("play", confirm=True)["state"], "playing")
+
+    def call(self, action, **args):
+        return self.bundle.dispatch("upper_replay", dict(action=action, **args))
+
+    def feed(self, pose):
+        joints = [NS(name=name, position=value) for name, value in zip(UPPER, pose)]
+        self.receive(NS(header=NS(stamp=stamp(self.now)), joints=joints[::-1]))
+
+    def step(self, count):
+        for _ in range(count):
+            self.now += 10_000_000
+            self.feed([j.position for j in self.sent[-1].joints] if self.sent else STAND)
+            self.tick()
+
+    def test_command_sequence_and_interrupt(self):
+        self.step(50)
+        self.bundle.dispatch("motion_speed_control", {"action": "preset", "preset": "0.5x"})
+        self.step(25)
+        self.bundle.dispatch("motion_speed_control", {"action": "set_speed", "speed_scale": 1.5})
+        self.step(50)
+        self.assertEqual(len(self.sent), 125)
+        self.assertEqual([m.header.sequence for m in self.sent], list(range(1, 126)))
+        self.assertAlmostEqual(self.sent[-1].joints[3].position, STAND[3] + .1625)
+        for m in self.sent:
+            self.assertEqual([j.name for j in m.joints], UPPER)
+            self.assertEqual(tuple(j.position for j in m.joints[:2]), STAND[:2])
+        hook = self.bundle.get_all_tools()[0]["inputSchema"]["x-hooks"]["on_interrupt_all"]
+        self.assertEqual(self.bundle.dispatch("upper_replay", hook)["state"], "stopped")
+        self.step(10)
+        self.assertEqual(len(self.sent), 125)
+
+    def test_lost_subscriber(self):
+        self.step(1)
+        self.pub.get_subscription_count.return_value = 0
+        self.step(2)
+        self.assertEqual(self.call("info")["error"], "no_mc_subscriber")
+        self.assertEqual(len(self.sent), 1)
+
+    def test_duplicate_source_stamp(self):
+        self.step(1)
+        self.feed(STAND)
+        self.step(2)
+        self.assertEqual(self.call("info")["error"], "invalid_joint_feedback")
+        self.assertEqual(len(self.sent), 1)
+
+    def test_other_controller(self):
+        self.node.count_publishers.return_value = 2
+        self.step(2)
+        self.assertFalse(self.sent)
+        self.assertEqual(self.call("info")["error"], "exclusive_publisher_required")
+
+    def test_future_sample(self):
+        self.now += 10_000_000
+        joints = [NS(name=name, position=value) for name, value in zip(UPPER, STAND)]
+        self.receive(NS(header=NS(stamp=stamp(self.now + 48_000_000)), joints=joints))
+        self.step(2)
+        self.assertEqual(self.call("info")["error"], "invalid_joint_feedback")
+        self.assertFalse(self.sent)
+
+    def test_mode_change(self):
+        self.motion.standing_mode.return_value.action_desc = "BIPED_WALK_RUN"
+        self.step(2)
+        self.assertEqual(self.call("info")["error"], "custom_upper_required")
+        self.assertFalse(self.sent)

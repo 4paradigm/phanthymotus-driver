@@ -21,7 +21,7 @@ WORKDIR /work
 COPY deploy/service.yml deploy/camera-relay.yml /deploy/
 COPY common/ common/
 COPY camera_rgb.py camera_isp.py camera_relay.py primebot/q1/
-COPY main.py battery.py led.py led_robot.py loco_state.py loco.py motion.py relative_motion.py acp.py \
+COPY playback_speed.py upper_replay.py main.py battery.py led.py led_robot.py loco_state.py loco.py motion.py relative_motion.py acp.py \
      vendor_link.py sdk_network.py imu.py imu_source.py preset_postures.py preset_robot.py mic.py tts.py \
      joints.py joints_reader.py skeleton_model.py expression.py vision_capture.py config.yaml primebot/q1/
 COPY deploy/jetson_main.py /work/primebot/q1/jetson_main.py

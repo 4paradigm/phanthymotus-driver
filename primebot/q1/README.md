@@ -356,3 +356,43 @@ The Dockerfile reuses the same generated vendor message workspace for all cards 
 Building this branch does not update any running robot container.
 
 The Dockerfile keeps upstream's `ros-base:latest` reference and adds no new base image or ROS 2 package dependency for joints.
+
+### Upper-body replay and Motion Speed Control (experimental)
+
+The standard Q1 bundle provides `upper_replay` and `motion_speed_control`.
+The latter follows G1's replay clock and eight presets. It cannot retime the
+firmware's PlayCustomMotion, gestures, walking, or a live teleoperation stream.
+No mode transition, file import or robot-side save is performed.
+
+1. `upper_replay.capture` samples measured arms during a separately supervised
+   demonstration. `finish` validates and retains one clip in the vendor process
+   until a new successful capture or restart. A rejected finish can be cancelled
+   with `stop`. This is measured feedback, not the original command trajectory.
+2. Hardware output defaults off (`upper_replay_enabled: false`). Commission
+   the [Q1 custom upper interface](https://github.com/PrimebotTech/primebot-q1-sdk/blob/bd4899a5851ec0614db4daca36850bc8d792313e/docs/zh/接口说明.md)
+   and verify time sync (feedback age 0–100 ms, capture gaps at most 100 ms),
+   exclusive command ownership, mode, stop behavior and
+   the robot-specific motion envelope before enabling. An operator must keep
+   the robot in stable BIPED_CUSTOM_UPPER with no other controller publishing.
+   The experimental bounds below are software limits, not safety ratings.
+3. `upper_replay.play` requires `confirm=true`, defaults to 1x and accepts
+   `speed_scale` from 0.5 to 2. The 100 Hz MC command keeps both waist
+   joints at their measured starting angles and interpolates eight arm joints.
+   Clips must last 1–30 s, remain within 0.30 rad of SDK stand, start and end
+   within 0.04 rad of stand, and stay below 0.5 rad/s. Start mismatch above
+   0.015 rad is rejected. Smaller offsets are aligned at up to 0.15 rad/s
+   before the recording clock starts. Speed changes are refused in this phase.
+   Peak recorded speed constrains the allowed multiplier.
+4. While playing, use `motion_speed_control` with
+   `{"action":"preset","preset":"0.5x"}` or
+   `{"action":"set_speed","speed_scale":1.5}`. The ramp changes by at most
+   2 multiplier units per second. `info` reports requested, target and
+   instantaneous clock rates, bounds and position, not measured motor speeds.
+5. Poll `upper_replay.info` for terminal state. `commands_sent` only means the
+   last command was published. Stop, interruption, loss of valid feedback or
+   mode, excessive tracking error and timer stalls stop further publication.
+   This does not confirm physical standstill or switch modes. Use the hardware
+   stop procedure if necessary. Never rely on software stop for emergency braking.
+
+Offline from primebot/q1/tests:
+`python -B -m unittest test_upper_replay test_replay_bridge test_integration test_vendor_link test_preset_postures`.
