@@ -48,11 +48,11 @@ Agent Core 收到注册后会立即探测 MCP，所以共享运行时先绑定 H
 
 ## 状态和运动事件的 JSON 契约
 
-以下话题以 `/<ns>/lynx_m20/` 为前缀。`key` 取 `hard_estop`、`charge_status` 或 `gps`。这三张卡和 `motion_events` 的注册信息、`info`、`start` 和查询均按相同顺序返回两个 `data/json` 输出。画布的“查看数据流”默认打开端口 0 的 `monitor/<卡名>`，每秒可查看状态、数据来源或运动反馈和最近事件。端口 1 的 `<卡名>` 仅发送原始 DDS 样本或有序运动事件，可能长时间没有新帧。
+以下话题以 `/<ns>/lynx_m20/` 为前缀。`key` 取 `hard_estop`、`charge_status` 或 `gps`。这三张卡和 `motion_events` 在注册、`info`、`start` 和查询时各声明一个 `data/json` 输出 `monitor/<卡名>`。画布预览和监控页订阅同一条流。驱动继续向原始 ROS 2 话题 `<卡名>` 发布 DDS 样本或有序运动事件，供直接订阅的程序使用。
 
-**升级前请核对旧画布连线。** Agent Core 启动时按端口索引解析当前话题。由原始数据在端口 0 的版本升级时，刷新卡片后、重新启动项目前，将读取顶层 `value`、`state`、`data` 或逐条处理 `event` 的连线改接端口 1，将原先从端口 1 读取监控快照的连线改接端口 0，核对话题后保存。监控帧可重复携带同一条 `last_event`，不能按帧数统计事件。直接按话题名订阅的程序无需改动。
+**从双端口版本升级时，请先检查原始数据连线。** Agent Core 可能将旧端口 1 的连线解析到唯一的端口 0。重新启动项目前，移除旧原始连线或调整下游读取逻辑。监控数据在 `sample` 下，`last_event` 可能重复或跳过中间事件。需要逐条处理事件的程序应直接订阅原始 `motion_events`。在配置页以编辑身份刷新并保存画布，确认每卡只有一个输出，再进入监控页。旧布局保存的原始话题也会生成面板。
 
-两种型号的急停实时订阅均保持 `RELIABLE + VOLATILE`，队列深度为 10。若只有一个发布端、支持 `TRANSIENT_LOCAL` 且还没有实时样本，定时器使用独立的深度 1 订阅读取最新保留值。保留值只用于 `last_known`，年龄未知时 `sample_age_sec` 为 `null`，不会覆盖有效原生报告，也不会进入实时端口或触发变化通知。
+两种型号的急停实时订阅均保持 `RELIABLE + VOLATILE`，队列深度为 10。若只有一个发布端、支持 `TRANSIENT_LOCAL` 且还没有实时样本，定时器使用独立的深度 1 订阅读取最新保留值。保留值只用于 `last_known`，年龄未知时 `sample_age_sec` 为 `null`，不会覆盖有效原生报告，也不会进入原始话题或触发变化通知。
 
 - `<key>` 每次 DDS 回调保留原始结构。三种样本分别形如 `{"value":0}`、`{"state":2,"error_code":35}`、`{"data":{"fixquality":0}}`。
 - `monitor/<key>` 每秒发送一次，急停、充电状态或故障码变化时另行推送。TCP 线程只缓存报告，ROS 执行器每 20 ms 按序取走急停和充电报告，缓冲区保留最近 20 条。输出端的急停和充电各用深度 10 的 FIFO，队满时丢弃新帧并记录日志。GPS 只保留最新帧。示例为 `{"data_status":"received","source":"/HES_STATUS","publisher_count":1,"sample_age_sec":0.2,"sample":{"value":0}}`。
@@ -60,7 +60,7 @@ Agent Core 收到注册后会立即探测 MCP，所以共享运行时先绑定 H
 - `monitor/motion_events` 每秒发送当前运动反馈和本次驱动启动以来的最近事件。示例为 `{"data_status":"received","source":"/MOTION_INFO","publisher_count":1,"sample_age_sec":0.02,"sample":{"data":{"vel_x":0.0,"motion_state":{"state":0}}},"last_event":null}`。
 
 `publisher_count` 只计 DDS 发布端。急停和充电逐帧核对发布端标识，GPS 和运动反馈在首帧和每秒监控时复核，运动事件产生前再核对一次。确认失联或标识变化后，驱动丢弃来源无法确认的在途样本和旧队列，等待新样本。这个窗口内首次发出的非保留值可能被丢弃。运动状态和步态在重连后重新建立基线。主动查询只比较标识，不改缓存。若同一发布端短暂离线且中间件没有报告变化，驱动无法辨认这次中断。
-ROS 图查询失败时，卡片仍返回双端口定义。观测结果为 `data_status=graph_error`，发布端数量、来源、样本和样本年龄均为 `null`。运动卡查询的观测结果位于 `feedback`。单次查询失败不作为断线依据，恢复后重新校验发布端标识和样本年龄。监控仅在故障状态变化和成功恢复时记录日志。
+ROS 图查询失败时，卡片仍声明同一监控话题。观测结果为 `data_status=graph_error`，发布端数量、来源、样本和样本年龄均为 `null`。运动卡查询的观测结果位于 `feedback`。单次查询失败不作为断线依据，恢复后重新校验发布端标识和样本年龄。监控仅在故障状态变化和成功恢复时记录日志。
 监控与 `state.stream_status` 共用同一次采样和 3 秒过期线。两处的 `data_status`、`source` 和样本年龄一致，聚合卡保留原有的 `state=fresh`、`waiting` 等显示字段。优先使用年龄小于 3 秒且发布端仍匹配的 DDS 样本。回退要求原生样本也小于 3 秒，且接收时间晚于最近一次 DDS 样本（如有）。同一次 TCP 读取中收齐的所有帧共用读取完成时间。`basic_server:1002:6` 的急停、充电独立计时，充电故障码为 `null`。GPS 来自 `basic_server:1002:5`，缺报或空对象不刷新缓存，非空报告整帧替换。`fix_status` 为 `reported`、`no_fix` 或 `unknown`，后两者的监控经纬度均为 `null`。
 
 `received` 表示近期收到实时样本或有效原生报告。没有有效回退或保留值时，未发现发布端为 `no_publisher`，等待首帧或重连后的新帧为 `waiting_for_sample`，两者的来源、年龄和样本均为 `null`。实时样本达到 3 秒后急停值标为 `last_known`，其他数据标为 `stale`。监控帧的样本为空时，聚合卡同步省略该样本，避免回显旧 DDS 值。主动查询单卡保留可用的历史值和原始零值，非有限数字统一转为 `null`。

@@ -468,13 +468,20 @@ class M20DDSQueueTests(unittest.TestCase):
         nodes._readers = {key: m20._StreamReader(nodes, key, Int32, callback, QoSProfile(depth=10))}
         nodes.native._remember({"PatrolDevice": {"Type": 1002, "Command": 6, "Items": {"BasicStatus": {"HES": 1}}}})
 
-        def spin(seconds):
+        def spin(seconds, until=None):
             end = time.monotonic() + seconds
             while time.monotonic() < end:
                 executor.spin_once(timeout_sec=.02)
+                if until and until():
+                    return
 
-        robot.create_timer(.05, nodes._publish_monitor_frames)
-        spin(.6)
+        timer = robot.create_timer(.05, nodes._publish_monitor_frames)
+        # Drain an already scheduled timer callback before Humble destroys its handle.
+        self.addCleanup(spin, .05)
+        self.addCleanup(timer.cancel)
+        # Discovery and retained delivery are asynchronous. Keep the native report fresh.
+        spin(2, until=lambda: nodes._retained_estop is not None)
+        self.assertIsNotNone(nodes._retained_estop)
         self.assertEqual("basic_server:1002:6", nodes.stream_observation(key)["source"])
         nodes.native.close()
         frame = nodes.stream_observation(key)
@@ -580,8 +587,7 @@ class LynxM20ContractTests(unittest.TestCase):
         tool_def = m20.M20MotionEventsPlugin(FakeNodes()).get_tool()
         self.assertEqual(("motion_events", "sensor", False), (tool_def["name"], tool_def["type"], tool_def["multiInstance"]))
         self.assertEqual(
-            [{"topic": "/host/lynx_m20/monitor/motion_events", "format": "data/json"},
-             {"topic": "/host/lynx_m20/motion_events", "format": "data/json"}],
+            [{"topic": "/host/lynx_m20/monitor/motion_events", "format": "data/json"}],
             tool_def["topic_out"],
         )
 
@@ -767,7 +773,7 @@ class LynxM20ContractTests(unittest.TestCase):
         nodes.streams = {"imu": {"topic": "/host/lynx_m20/imu", "format": "data/json"},
                          "odometry": {"topic": "/host/lynx_m20/odometry", "format": "data/odometry"}}
         nodes.rtsp_streams = {"camera_front": {"url": "rtsp://robot/front", "format": "video/h265"}}
-        nodes.motion_event_topic = "/host/lynx_m20/motion_events"
+        nodes.motion_monitor_topic = "/host/lynx_m20/monitor/motion_events"
         plugins = [m20.M20StatePlugin(nodes), m20.M20MotionPlugin(nodes),
                    m20.M20MotionEventsPlugin(nodes), m20.M20ChargePlugin(nodes),
                    m20.M20DevicePlugin(nodes), m20.M20ProNavigationPlugin(nodes)]

@@ -182,8 +182,7 @@ class RuntimeIntegrationTests(unittest.TestCase):
                                 name = card["name"]
                                 with self.subTest(card=name):
                                     if name in ("hard_estop", "charge_status", "gps", "motion_events"):
-                                        ports = [dict(topic=f"/lynx_m20/lynx_m20/{prefix}{name}", format="data/json")
-                                                 for prefix in ("monitor/", "")]
+                                        ports = [dict(topic=f"/lynx_m20/lynx_m20/monitor/{name}", format="data/json")]
                                         self.assertEqual(ports, card["topic_out"])
                                         for action in ("info", "start", "read"):
                                             result = bundle.dispatch(name, {"action": action})
