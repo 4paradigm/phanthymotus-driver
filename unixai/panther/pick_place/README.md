@@ -110,7 +110,7 @@ X 向右、Y 向下为正，可以直接填 VOP 的 `position`。
    - side：接近方向从肩膀指向物体，再左右各转 20°、40°，以及顺着物体长边（偏离肩膀方向不超过 40° 时）。
      闭合方向水平、垂直于接近方向，夹持宽度和沿手指方向的深度都按该方向量轮廓；夹持最窄的方向先试。
      手指竖起来的那一边（`finger_width_mm`）下缘离桌面至少 8 mm、上缘低于物体顶面 5 mm，
-     所以物体至少要约 28 mm 高。指尖伸过物体中心最多 15 mm、不超过远侧面前 5 mm，
+     所以物体至少要高 `finger_width_mm`/2 + 13 mm（27 mm 宽的手指约 27 mm）。指尖伸过物体中心最多 15 mm、不超过远侧面前 5 mm，
      且物体近侧面离手指根部（`finger_length_mm`）至少 5 mm；放不进手指的方向跳过。
 4. 放置点：`grab_to` 取目标像素射线与桌面的交点，`grab_by` 由抓取中心加位移。放置区域必须在照片内、
    可见，且除被搬运物体本身外没有高出桌面 15 mm 的东西。
@@ -216,8 +216,8 @@ width_mm = 44.5 + 53.8 × cos(0.22 + 2.51 × position)
 
 `config.yaml` 的 `vision_pick_and_drop` 段保存硬件相关的值：`side`、`base_link`、`tip_link`、
 `tool_offset_m`（夹爪连接件到两指尖中点）、`gripper_curve`、`finger_thickness_mm` / `finger_width_mm`
-（手指沿闭合方向的厚度和横向宽度：厚度 10 mm 为 12-17 实测，宽度 30 mm 仍是偏保守的估计）、`finger_length_mm`
-（指尖到夹爪掌心，12-17 实测约 82 mm、取 80 mm，决定侧抓能伸多深、多深的物体放得进手指），以及 `grasp_mode` 和两个姿态的默认值。
+（手指沿闭合方向的厚度和横向宽度：12-17 实测厚 10 mm、宽 27 mm）、`finger_length_mm`
+（指尖到夹爪掌心，12-17 实测 70 多 mm、取 70 mm，决定侧抓能伸多深、多深的物体放得进手指），以及 `grasp_mode` 和两个姿态的默认值。
 
 ## 上机前
 
@@ -238,8 +238,8 @@ docker restart embodied-unixai-panther
 2. **工具点**：确认 `tool_offset_m` 对应两指尖中点：让夹爪悬在已知高度的桌面上方，比较 FK 与实测。
 3. **相机安装偏移**：Driver 目前把 `link_rgbd` 与 Orbbec `camera_link` 当作重合（CAD 估计）。
    用一个已知位置的标记物测出偏移，填入 `camera.estimated_body_mount`，所有使用相机位姿的卡片同时受益。
-4. **手指尺寸**：厚度和长度已于 12-17 实测（10 mm、约 82 mm），全开时两指内侧间距约 100 mm（与 `gripper_curve` 的约 98 mm 相符）；
-   还需量手指横向宽度，更新 `finger_width_mm`。
+4. **手指尺寸**：已于 12-17 实测：厚 10 mm、宽 27 mm、指尖到掌心 70 多 mm（配置 70），
+   全开时两指内侧间距约 100 mm（与 `gripper_curve` 的约 98 mm 相符）。
 5. 首次搬运用低速（如 `joint_speed_deg_s: 5`、`linear_speed_mm_s: 15`）和硬质、宽 3～6 cm 的物体。
 6. 以上都通过后，提交测得的值，把 `enabled` 改为 `true`，并在 `driver.yaml` 的 `cards` 中列出本卡片。
 
