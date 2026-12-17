@@ -30,7 +30,7 @@ from pathlib import Path
 
 import numpy as np
 
-from arm_path import ArmPath
+from arm_path import ArmPath, DualStopPath
 from estop import EStopPlugin
 from leg_odometry import AdamLegOdometry, odom_interface as leg_odom_interface
 from battery_status import BatteryStatusReceiver
@@ -400,13 +400,19 @@ class HandStateCache:
             return None
         return position
 
-    def snapshot(self, timeout_sec: float) -> dict | None:
+    def snapshot(self, timeout_sec: float, *, strict=False) -> dict | None:
         with self._lock:
             position = list(self._latest_position) if self._latest_position is not None else None
             received_at_ms = self._received_at_ms
             received_monotonic = self._received_monotonic
         if position is None:
             return None
+        if strict:
+            # Legacy displays pad missing channels with zero. They may never
+            # be treated as a measured fist during a supervised batch.
+            if len(position) != 12 or any(isinstance(v, bool) or not isinstance(v, (int, np.integer))
+                                          or v < 0 for v in position):
+                return None
         return _hand_state_payload(
             position,
             received_at_ms,
@@ -1644,6 +1650,7 @@ class ArmControlPlugin:
         self._namespace = namespace
         self._publisher = dds_lowcmd_pub
         self._lowstate_sub = dds_arm_lowstate_sub
+        self._air_gesture = kwargs.get("air_gesture")
         self._rate_hz = float(plugin_config.get("control_rate_hz", self._RATE_HZ))
         self._rate_hz = max(10.0, min(100.0, self._rate_hz))
         self._lock = threading.RLock()
@@ -1781,10 +1788,15 @@ class ArmControlPlugin:
         return (self._state_ready.is_set() and self._sample_time is not None
                 and 0 <= now - self._sample_time <= self._FRESH_S)
 
+    def _cancel_air_hand(self):
+        if isinstance(self._path, DualStopPath) and self._air_gesture is not None:
+            self._air_gesture._control._cancel_air()
+
     def _fault(self, message):
         # Never auto-resume old targets after DDS failure, feedback loss or
         # power interruption. Do not claim a successful handoff on this path.
         self._last_error = self._last_error or message
+        self._cancel_air_hand()
         self._prepared = None
         self._settled_since = None
         self._changed.notify_all()
@@ -1803,7 +1815,8 @@ class ArmControlPlugin:
         """Run once per accepted LowState, before replacing the previous sample."""
         self._review_limits.clear()
         holding = (self._active and self._terminal and self._final_at is not None
-                   and self._path and self._path.done and not self._path.reason
+                   and self._path and not isinstance(self._path, DualStopPath)
+                   and self._path.done and not self._path.reason
                    and not self._pending_takeover and self._release_started_at is None
                    and not flags and not self._last_error)
         if (not holding or self._sample_time is None
@@ -1888,6 +1901,9 @@ class ArmControlPlugin:
             elif self._settled_since is None:
                 self._settled_since = now
             self._observe_plateau(now, q, dq)
+            if (isinstance(self._path, DualStopPath) and self._active and self._terminal
+                    and self._release_started_at is None and not self._last_error):
+                self._path.observe(self, now)
             if review and review.get("offset_segment") is not None:
                 # The confirmation belongs to this exact stable observation.
                 # Motion followed by a return to the preview pose invalidates it.
@@ -2098,7 +2114,13 @@ class ArmControlPlugin:
                 else:
                     elapsed = max(0.0, now - self._seg_started_at)
                 if path is not None:
+                    if (isinstance(path, DualStopPath) and path.fresh_rest(now)
+                            and (len(path.events) not in path.CUES or len(path.events) in path.hand_done)):
+                        path.require_still(self)
                     result = path.sample(elapsed, now, self._current_q)
+                    if isinstance(path, DualStopPath) and path.done and not path.hand_closed:
+                        self._cancel_air_hand()
+                        path.hand_closed = True
                     if result is None:
                         # Keep the last successfully written setpoint. A pause
                         # must never mark the rest of this path as completed.
@@ -2138,6 +2160,11 @@ class ArmControlPlugin:
                 review = self._pending_takeover
                 if review is not None:
                     error = self._ready_error() or self._measurement_error()
+                    if not error and "air_start" in review:
+                        _, names, ids, goals, _ = review["path"]
+                        if not DualStopPath.start_matches(names, [self._current_q[i] for i in ids],
+                                                          False, goals[0]):
+                            error = self._error("REVIEW_CHANGED", "Start changed before first write")
                     if not error and not self._power_ok():
                         error = self._error("POWER_UNCONFIRMED", "PAC changed before first write")
                     if not error and (review["invalid"] or
@@ -2361,6 +2388,7 @@ class ArmControlPlugin:
                 if not self._active and not shutdown and not self._last_error:
                     return {"success": True, "state": "idle"}
                 if self._active and not self._last_error:
+                    self._cancel_air_hand()
                     self._release_started_at = time.monotonic()
                     self._changed.notify_all()
                     if not self._changed.wait_for(
@@ -2442,27 +2470,38 @@ class ArmControlPlugin:
     def _prepare_path(self, args):
         # Same localhost-only review/commit and same DDS publisher as manual steps.
         fields = {"points", "first", "previous", "duration_s"}
+        dual = args.get("profile") == DualStopPath.PROFILE
+        if dual:
+            fields.add("profile")
         if set(args) - {"_tool_name"} != fields:
             return self._error("INVALID_ARGUMENT", "Unexpected path arguments")
         points, first = args["points"], args["first"]
         if (type(first) is not int or first < 1 or not isinstance(points, list)
                 or not 1 <= len(points) <= ArmPath.MAX_POINTS):
             return self._error("INVALID_ARGUMENT", "Expected 1-10 points and a positive row number")
-        names = tuple(k for k in ARM_JOINT_CONTROLS if k.startswith("left_"))
+        names = tuple(k for k in ARM_JOINT_CONTROLS if dual or k.startswith("left_"))
         ids = tuple(self._joint_index(ARM_JOINT_CONTROLS[k][1]) for k in names)
         def read_row(row):
             if (not isinstance(row, dict) or set(row) != set(names)
                     or any(type(v) not in (float, int) for v in row.values())):
+                if dual:
+                    raise ValueError("Expected exactly 14 arm angles")
                 raise ValueError("Each point needs exactly seven left-arm absolute angles")
             return tuple(_arm_target_radians(k, row[k])[1] for k in names)
         try:
             previous = read_row(args["previous"])
             goals = [read_row(row) for row in points]
+            if dual:
+                if any(row[j] != goals[0][j] for row in goals for j, name in enumerate(names)
+                       if name.startswith("right_") or "wrist" in name):
+                    raise ValueError("Hold the right arm and wrists after the first point")
             # The path planner bounds the interpolated velocity, even when
             # adjacent user waypoints are far apart. Keep the start check below.
             duration = args["duration_s"]
             if type(duration) not in (float, int) or not 0 < duration <= 60:
                 raise ValueError("Expected seconds per point in (0, 60]")
+            if dual:
+                DualStopPath.validate(points, first, duration)
         except (TypeError, ValueError, OverflowError) as exc:
             return self._error("INVALID_ARGUMENT", str(exc))
         with self._changed:
@@ -2478,11 +2517,27 @@ class ArmControlPlugin:
                     return self._error("START_MISMATCH", "Previous commanded row does not match")
             elif max(abs(x-y) for x,y in zip(actual, previous)) > self._MANUAL_TOL:
                 return self._error("START_MISMATCH", "Idle pose differs from the start reference")
+            if dual:
+                if (not DualStopPath.start_matches(names, actual, self._active, goals[0])
+                        or args["previous"] != (points[0] if self._active else DualStopPath.START)
+                        or (self._path and (not self._path.done or self._path.reason
+                                            or self._path.pause_at is not None))):
+                    return self._error("START_MISMATCH", "Need a separated start or completed dual hold")
+                if self._air_gesture is None:
+                    return self._error("HAND_UNAVAILABLE", "Need hand and hand_gesture")
+                try:
+                    hand_start = self._air_gesture.air_snapshot()
+                except ValueError as exc:
+                    return self._error("HAND_UNAVAILABLE", str(exc))
             targets = {ADAM_PRO_JOINTS[i]: v for i,v in zip(ids, goals[-1])}
             reply = self._review_step(targets, args["duration_s"], None, points[-1], "fixed")
             if not reply.get("success"):
                 return reply
-            self._prepared["path"] = (first, names, ids, goals)
+            self._prepared["path"] = (first, names, ids, goals, dual)
+            if dual:
+                self._prepared["air_start"] = hand_start
+                reply.update(profile=DualStopPath.PROFILE, endpoint_limit_deg=DualStopPath.END_LIMIT_DEG,
+                             hand_cues={str(k): v for k, v in DualStopPath.CUES.items()})
             reply.update(path_api=1, first=first, points=[row.copy() for row in points],
                          previous=args["previous"].copy(), seconds=args["duration_s"])
             return reply
@@ -2493,7 +2548,20 @@ class ArmControlPlugin:
             if (not path or args.get("step_id") != path.token or
                     args.get("segment_id") != self._segment_id or not self._terminal):
                 return self._error("PATH_CHANGED", "Path token or owner changed")
-            path.pulse(time.monotonic(), args.get("pause") is True)
+            now = time.monotonic()
+            path.pulse(now, args.get("pause") is True)
+            if (isinstance(path, DualStopPath) and not path.done and path.pause_at is None):
+                row = len(path.events)
+                if (self._ready_error() or not self._power_ok() or not self._active
+                        or self._last_error or self._release_started_at is not None):
+                    path.reason = dict(code="ARM_UNAVAILABLE", row=row)
+                elif not path.cue_due(now) or path.require_still(self):
+                    try:
+                        self._air_gesture.air_update(path, now)
+                    except Exception as exc:
+                        path.reason = dict(code="HAND_CHECK", row=row, detail=str(exc))
+            if isinstance(path, DualStopPath) and (path.done or path.pause_at is not None):
+                self._cancel_air_hand()
             return self._joint_state()
 
     def _prepare_step(self, args):
@@ -2605,17 +2673,33 @@ class ArmControlPlugin:
                     return error
             if not self._thread or not self._thread.is_alive():
                 return self._error("ARM_STOPPED", "Start the feedback and writer threads first")
+            if review and "air_start" in review:
+                _, names, ids, goals, _ = review["path"]
+                if not DualStopPath.start_matches(names, [self._current_q[i] for i in ids],
+                                                  self._active, goals[0]):
+                    return self._error("REVIEW_CHANGED", "Start left the separated range")
+                try:
+                    if self._air_gesture.air_snapshot() != review["air_start"]:
+                        return self._error("REVIEW_CHANGED", "Hand changed during review")
+                except ValueError as exc:
+                    return self._error("HAND_UNAVAILABLE", str(exc))
             self._prepared = None
             self._path = None
             if review and "path" in review:
-                first, names, ids, goals = review["path"]
+                first, names, ids, goals, dual = review["path"]
                 start = self._seg_current if self._active else self._current_q
-                self._path = ArmPath(
+                profile = DualStopPath if dual else ArmPath
+                extra = dict(requested=preferred_span, easing=self._ease,
+                             speed_limit=min(self._MAX_VELOCITY_RAD_S, self._TERMINAL_INCREMENT*self._rate_hz),
+                             peak_rate=self._EASE_PEAK_RATE) if dual else {}
+                self._path = profile(
                     review["token"], first, names, ids, [start[i] for i in ids],
                     [self._current_q[i] for i in ids], goals, preferred_span,
                     min(self._MAX_VELOCITY_RAD_S, self._TERMINAL_INCREMENT*self._rate_hz),
                     self._MANUAL_TOL, self._MIN_RESPONSE,
-                    self._PATH_LAG_LIMIT, period=1.0 / self._rate_hz)
+                    self._PATH_LAG_LIMIT, period=1.0 / self._rate_hz, **extra)
+                if dual:
+                    self._path.right, self._path.hand_target, self._path.write_stamp = review["air_start"]
                 self._path.until = now + ArmPath.LEASE_S
             self._terminal = review is not None
             self._pending_takeover = review if not self._active else None
@@ -2752,6 +2836,9 @@ class ArmControlPlugin:
                 }
             return {
                 "terminal_api": 1, "path_api": 1,
+                "dual_stop_profile": DualStopPath.PROFILE if self._air_gesture is not None else None,
+                "dual_final_stable": bool(isinstance(self._path, DualStopPath)
+                                           and len(self._path.events) == 9 and self._plateau(now)),
                 "path_control_hz": self._rate_hz,
                 "path_speed_deg_s": math.degrees(min(
                     self._MAX_VELOCITY_RAD_S, self._TERMINAL_INCREMENT * self._rate_hz)),
@@ -3642,6 +3729,8 @@ class HandPlugin:
             self._state_timeout_sec = 1.0
 
         self._hand_pub = dds_hand_pub
+        self._air_until = 0.
+        self._air_active = False
         self._state_cache = state_cache or HandStateCache()
         self._owns_state_cache = state_cache is None
         self._lock = threading.Lock()
@@ -3886,7 +3975,8 @@ class HandPlugin:
 
     def stop(self):
         with self._lock:
-            self._active = False
+            self._air_active = self._active = False
+            self._air_until = 0.
         with self._lifecycle_lock:
             thread = self._control_thread
             stop_event = self._control_stop_event
@@ -3949,8 +4039,20 @@ class HandPlugin:
             result["last_write_error"] = last_write_error
         return result
 
+    def _cancel_air(self):
+        with self._lock:
+            if self._air_active:
+                self._air_active = self._active = False
+                # Discard an incomplete hand ramp. Never turn it into a
+                # deferred target on a later action for the opposite hand.
+                self._command_positions = self._target_positions = None
+            self._air_until = 0.
+
     def _record_write_failure(self, message: str):
         with self._lock:
+            if self._air_active:
+                self._air_active = self._active = False
+                self._command_positions = self._target_positions = None
             self._last_write_ok = False
             self._last_write_at_ms = int(time.time() * 1000)
             self._last_write_error = message
@@ -3973,6 +4075,9 @@ class HandPlugin:
             ok = False
             error = str(exc)
         with self._lock:
+            if not ok and self._air_active:
+                self._air_active = self._active = False
+                self._command_positions = self._target_positions = None
             self._last_write_ok = ok
             self._last_write_at_ms = int(time.time() * 1000)
             self._last_write_error = error
@@ -3985,6 +4090,9 @@ class HandPlugin:
                 if stop_event.is_set():
                     break
                 with self._lock:
+                    if self._air_active and time.monotonic() >= self._air_until:
+                        self._air_active = self._active = False
+                        self._command_positions = self._target_positions = None
                     active = self._active
                     target = list(self._target_positions) if self._target_positions is not None else None
                     command = list(self._command_positions) if self._command_positions is not None else None
@@ -4009,11 +4117,13 @@ class HandPlugin:
                             self._wake_event.clear()
                         continue
                     with self._lock:
+                        if self._target_positions is None:
+                            continue  # An in-flight air gesture was cancelled.
                         self._command_positions = list(command)
                         if converged:
                             # Reached the target; stop actively writing to save
                             # CPU/bus until a new target arrives.
-                            self._active = False
+                            self._air_active = self._active = False
                 if self._wake_event.wait(period):
                     self._wake_event.clear()
                     if stop_event.is_set():
@@ -4055,6 +4165,9 @@ class HandPlugin:
         if result.get("state") not in ("ready",):
             return result
         with self._lock:
+            if self._air_active or time.monotonic() < self._air_until:
+                return {"error": "RESOURCE_BUSY", "state": "error",
+                        "message": "Supervised dual-arm batch owns the hand"}
             if self._command_positions is None:
                 # First activation: start ramping from the current state so the
                 # hand doesn't snap to the new target in one 400Hz step.
@@ -4260,6 +4373,89 @@ class HandGesturePlugin:
 
     def __init__(self, control: HandPlugin):
         self._control = control
+
+    def _air_read(self):
+        # Called only by the supervised RPC, never by the 50 Hz arm writer.
+        h = self._control
+        p = h._state_cache.snapshot(h._state_timeout_sec, strict=True) or {}
+        if (h._closed or not h._control_thread or not h._control_thread.is_alive()
+                or (h._control_stop_event and h._control_stop_event.is_set())
+                or not h._publisher_matched() or h._last_write_ok is False or h._last_write_error
+                or p.get("fresh") is not True or not 0 <= p.get("age_ms", 9999) < 250
+                or len(p.get("position", [])) != 12 or h._max_val != 1000
+                or self._shape_for("open_palm", "left") != [1000]*5+[0]
+                or self._shape_for("fist", "left") != [0,0,0,0,100,1000]):
+            raise ValueError("Hand worker, profile, publisher or feedback unavailable")
+        return p
+
+    def air_snapshot(self):
+        h = self._control
+        with h._lock:
+            pos = self._air_read()["position"]
+            if h._active or any(v is not None and v[6:] != pos[6:]
+                                for v in (h._target_positions, h._command_positions)):
+                raise ValueError("Hand busy or right hand would change")
+            return (pos[6:], None if h._target_positions is None else h._target_positions[:],
+                    h._last_write_at_ms)
+
+    def air_update(self, path, now):
+        # A single in-memory enqueue to the running hand card. Never start a
+        # worker, open a second writer, wait for fingers or accept a client ACK.
+        h = self._control
+        with h._lock:
+            p = self._air_read()
+            now = time.monotonic()
+            if now >= path.until:
+                raise ValueError("Expired arm heartbeat")
+            h._air_until = path.until
+            pos = p["position"]
+            if h._target_positions != path.hand_target or pos[6:] != path.right:
+                raise ValueError("Hand target or right feedback changed")
+            if path.hand is None:
+                if h._active or h._last_write_at_ms != path.write_stamp:
+                    raise ValueError("Another hand command was detected")
+                if not path.cue_due(now):
+                    return
+                row = len(path.events)
+                name = path.CUES[row]
+                if (h._command_positions is not None and h._command_positions[6:] != path.right):
+                    raise ValueError("Right hand ramp changed")
+                # The target and ramp are applied by the existing _control_loop.
+                # Seed from the measured hand, including unchanged right channels.
+                path.hand_target = self._shape_for(name, "left") + path.right
+                path.hand = dict(row=row, name=name, before=pos[:6], start=now,
+                                 stamp=p["received_at_ms"], samples=0)
+                h._command_positions = pos[:]
+                h._target_positions = path.hand_target[:]
+                h._air_active = h._active = True
+                h._wake_event.set()
+                return
+            pending = path.hand
+            if now - pending["start"] >= 3.0:
+                raise ValueError("Left hand did not confirm the gesture within 3 s")
+            if (h._active or h._command_positions != path.hand_target or h._last_write_ok is not True
+                    or (h._last_write_at_ms or 0) <= (path.write_stamp or 0)
+                    or p["received_at_ms"] <= max(pending["stamp"], h._last_write_at_ms)):
+                return
+            # Two different post-write samples. Clamped readings do not prove
+            # physical finger extension. An already-open 003 can stay at 1000.
+            opening = pending["name"] == "open_palm"
+            start = pending["before"][:4]
+            already = pending["row"] == 3 and min(start) >= 900
+            moved = all((x >= 900 and (already or x > b)) if opening else
+                        (x <= 500 and x < b) for x,b in zip(pos[:4], start))
+            pending["stamp"] = p["received_at_ms"]
+            pending["samples"] = pending["samples"] + 1 if moved else 0
+            if pending["samples"] < 2 or not path.fresh_rest(now):
+                return
+            path.write_stamp = h._last_write_at_ms
+            path.events[-1]["hand"] = dict(gesture=pending["name"], side="left",
+                                           before=pending["before"], after=pos[:6],
+                                           already_open=already, sample_ms=pending["stamp"],
+                                           last_write_ms=path.write_stamp)
+            path.hand_done.append(pending["row"])
+            path.hand = None
+
 
     def _shape_for(self, gesture: str, side: str) -> list[int]:
         """Return the six per-hand channel values for a gesture."""
@@ -5828,13 +6024,15 @@ class AdamDeviceBundle:
                 plugins_cfg.get("vision_capture", {}), camera_plugin))
 
         # HandPlugin and the read-only hand-state sensor share one DDS cache.
+        air_gesture = None
         if hand_enabled:
             p = HandPlugin(plugins_cfg.get("hand", {}), namespace, executor,
                            dds_hand_pub=dds_hand_pub,
                            state_cache=self._hand_state_cache)
             self._plugins.append(p)
             if plugins_cfg.get("hand_gesture", {}).get("enabled", True):
-                self._plugins.append(HandGesturePlugin(p))
+                air_gesture = HandGesturePlugin(p)
+                self._plugins.append(air_gesture)
 
         # Direct upper-body control is DDS-only and intentionally remains
         # available when ROS2 is absent or isolated on the Jetson.
@@ -5844,6 +6042,7 @@ class AdamDeviceBundle:
                 grpc_client=grpc_client,
                 dds_lowcmd_pub=dds_lowcmd_pub,
                 dds_arm_lowstate_sub=dds_arm_lowstate_sub,
+                air_gesture=air_gesture,
                 estop=estop,
                 variant=variant,
             )
