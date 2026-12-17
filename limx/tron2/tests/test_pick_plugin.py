@@ -37,7 +37,8 @@ class PickPluginTests(unittest.IsolatedAsyncioTestCase):
         adapter = SimpleNamespace(reader=reader, publisher=Mock(), cameras={'camera_right': rgb},
                                   depth_cameras={'camera_right_depth': depth})
 
-        def load(device, resolve):
+        def load(device, resolve, *, overrides):
+            self.assertEqual(overrides, {})
             self.assertIs(device, reader)
             self.assertIs(resolve('right'), depth.camera_meta.return_value)
             return {'arm': 'right'}

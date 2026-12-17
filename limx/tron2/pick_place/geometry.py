@@ -13,6 +13,14 @@ from vendor import MOVE_P_BOUNDS, validate_movej, validate_movep
 _CONFIG = 'TRON2_VISION_PICK_AND_DROP_CONFIG'
 _OPTICS = ('rgb_intrinsics', 'depth_intrinsics', 'depth_to_color')
 
+OPERATIONAL_LIMITS = {
+    'speed': (1, 100), 'force': (1, 100), 'grasp_offset_m': (-.08, .20),
+    'approach_m': (.03, .30), 'lift_m': (.03, .30), 'open_mm': (0, 85), 'close_mm': (0, 85),
+    'press_offset_m': (-.08, .20), 'press_close_mm': (0, 82),
+}
+_OPERATIONAL = {*OPERATIONAL_LIMITS, 'observation_q', 'table_z_m', 'table_z_min_m'}
+_OPTIONAL_PRESS = {'press_offset_m', 'press_close_mm'}
+
 
 def _number(value, low, high, name):
     if type(value) not in (int, float) or not low <= value <= high:
@@ -170,21 +178,76 @@ def configured_arm() -> str:
     return 'right' if arm == 'right' else 'left'
 
 
-def load_config(reader, camera_meta=None) -> dict:
+def parse_observation_q(value):
+    if isinstance(value, str):
+        try:
+            value = [float(part) for part in value.split(',', 14)]
+        except ValueError:
+            raise ValueError('Expected 14 comma-separated joint angles in radians') from None
+    validate_movej(value, 8)
+    return [float(angle) for angle in value]
+
+
+def validate_operational(cfg, *, partial=False):
+    """Normalize the pose and check all known limits, including offline config replay."""
+    arms = ('left', 'right')
+    if not partial:
+        if cfg.get('arm') not in arms or _OPERATIONAL - cfg.keys() - _OPTIONAL_PRESS:
+            raise ValueError('Invalid arm or missing operational profile fields')
+        arms = (cfg['arm'],)
+        cfg.setdefault('press_offset_m', cfg['grasp_offset_m'])
+        cfg.setdefault('press_close_mm', 0.0)
+    if 'observation_q' in cfg:
+        cfg['observation_q'] = parse_observation_q(cfg['observation_q'])
+    for name, (lo, hi) in OPERATIONAL_LIMITS.items():
+        if name in cfg:
+            _number(cfg[name], lo, hi, name)
+    limits = [MOVE_P_BOUNDS[arm][2] for arm in arms]
+    for name in ('table_z_m', 'table_z_min_m'):
+        if name in cfg:
+            z = cfg[name]
+            if type(z) not in (int, float) or not any(lo <= z <= hi for lo, hi in limits):
+                raise ValueError(f'Invalid or out-of-range {name}')
+    if ('table_z_m' in cfg and 'table_z_min_m' in cfg and cfg['table_z_min_m'] < cfg['table_z_m'] + .005):
+        raise ValueError('TCP floor must be at least 5 mm above the table')
+    for name in ('approach_m', 'lift_m'):
+        if name in cfg and 'grasp_offset_m' in cfg and cfg[name] + cfg['grasp_offset_m'] < .01:
+            raise ValueError('Approach and lift must clear the measured surface')
+    if 'open_mm' in cfg:
+        if 'close_mm' in cfg and cfg['open_mm'] <= cfg['close_mm'] + 3:
+            raise ValueError('Insufficient gripper opening range')
+        if 'press_close_mm' in cfg and cfg['press_close_mm'] > cfg['open_mm'] - 3:
+            raise ValueError('Invalid or out-of-range press_close_mm')
+
+
+def validate_config_overrides(allowed_keys, current_overrides, updates):
+    if (updates.keys() | current_overrides.keys()) - (set(allowed_keys) & _OPERATIONAL):
+        raise ValueError('Unknown or protected configuration field')
+    candidate = {k: v for k, v in {**current_overrides, **updates}.items()
+                 if v is not None and not (isinstance(v, str) and not v.strip())}
+    validate_operational(candidate, partial=True)
+    try:
+        profile = _read_profile()
+    except ValueError:
+        return candidate  # Replay without a mounted profile never authorizes motion.
+    validate_operational({**profile, **candidate})
+    return candidate
+
+
+def load_config(reader, camera_meta=None, overrides=None) -> dict:
     """Only a complete, operator-approved profile may bind the observed MoveP TCP."""
+    if overrides is not None and (not isinstance(overrides, dict) or overrides.keys() - _OPERATIONAL):
+        raise ValueError('Unknown or protected configuration field')
     cfg = _read_profile()
     try:
         status = reader.sample('robot_status')
     except Exception:
         raise ValueError('Robot status is unavailable') from None
     try:
-        cfg.setdefault('press_offset_m', cfg['grasp_offset_m'])
-        cfg.setdefault('press_close_mm', 0.0)
-        if set(cfg) != {*_OPTICS, 'press_offset_m', 'press_close_mm',
-                       'arm', 'accid', 'firmware', 'camera_serial', 'T_tcp_from_color',
-                       'accepted_for_robot_motion', 'depth_scale_m', 'observation_q', 'table_z_m',
-                       'table_z_min_m', 'grasp_offset_m', 'approach_m', 'lift_m', 'open_mm',
-                       'close_mm', 'speed', 'force'} or set(cfg['depth_to_color']) != {'rotation', 'translation'}:
+        expected = {*_OPTICS, *_OPERATIONAL, 'arm', 'accid', 'firmware', 'camera_serial',
+                    'T_tcp_from_color', 'accepted_for_robot_motion', 'depth_scale_m'}
+        if (set(cfg) | _OPTIONAL_PRESS != expected
+                or set(cfg['depth_to_color']) != {'rotation', 'translation'}):
             raise ValueError('Unexpected or missing profile fields')
         arm = cfg['arm']
         if (arm not in ('left', 'right') or cfg['accepted_for_robot_motion'] is not True
@@ -194,20 +257,9 @@ def load_config(reader, camera_meta=None) -> dict:
                 or reader.configuration['mode'] != 'upper_limb' or status['available'] is not True
                 or cfg['firmware'] != status['data']['sw_version']):
             raise ValueError('Unapproved profile or robot identity/firmware mismatch')
-        validate_movej(cfg['observation_q'], 8)
-        lo, hi = MOVE_P_BOUNDS[arm][2]
-        table = _number(cfg['table_z_m'], lo, hi, 'table_z_m')
-        _number(cfg['table_z_min_m'], table + .005, hi, 'table_z_min_m')
-        _number(cfg['grasp_offset_m'], -.08, .20, 'grasp_offset_m')
-        for name in ('approach_m', 'lift_m'):
-            if _number(cfg[name], .03, .3, name) + cfg['grasp_offset_m'] < .01:
-                raise ValueError('Approach and lift must clear the measured surface')
-        for name in ('speed', 'force'):
-            _number(cfg[name], 1, 100, name)
-        if _number(cfg['open_mm'], 0, 85, 'open_mm') <= _number(cfg['close_mm'], 0, 85, 'close_mm') + 3:
-            raise ValueError('Insufficient gripper opening range')
-        _number(cfg['press_offset_m'], -.08, .20, 'press_offset_m')
-        _number(cfg['press_close_mm'], 0, cfg['open_mm'] - 3, 'press_close_mm')
+        if overrides:
+            cfg.update(overrides)
+        validate_operational(cfg)
         _calibration(cfg, camera_meta(arm) if callable(camera_meta) else camera_meta)
         return cfg
     except (KeyError, TypeError, AttributeError, IndexError, OverflowError, RecursionError):

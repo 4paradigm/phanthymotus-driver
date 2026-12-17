@@ -179,11 +179,11 @@ class Adapter:
     async def _report_completion(self, tool, action_id, status, result):
         if self.session is None or tool == 'vision_capture':
             return False
-        if isinstance(result, dict) and '_mcp_images' in result:
-            result = {k: v for k, v in result.items() if k != '_mcp_images'}
         url = os.environ.get('AGENT_CORE_URL', 'https://phanthy-motus:15678').rstrip('/')
-        payload = {'action_id': action_id, 'status': status, 'result': result,
-                   'tool': tool, 'ts': time.time()}
+        # Other tools may relay a capture result; inline images belong only in the MCP response.
+        payload = {'action_id': action_id, 'status': status, 'tool': tool, 'ts': time.time(),
+                   'result': {k: v for k, v in result.items() if k != '_mcp_images'}
+                             if isinstance(result, dict) else result}
         for attempt in range(3):
             if tool in self.vision_motions and not self._pick_acp_ready(url):
                 return False

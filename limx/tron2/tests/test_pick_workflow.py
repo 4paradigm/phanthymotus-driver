@@ -11,6 +11,8 @@ from unittest.mock import AsyncMock, Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import pick_place as pick
+from pick_place.press_button import PressButtonPlugin
+from test_pick_geometry import profile
 
 RECOVER = dict(action='recover', confirm_recovery=True)
 OBSERVE = dict(action='observe', confirm_motion=True)
@@ -129,6 +131,79 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
         await self.reject(BY)
         self.assertEqual((await self.call({'action': 'cancel'}))['state'], 'idle')
         self.assertFalse(self.commands)
+
+    async def test_config_is_instance_only_and_not_a_model_action(self):
+        common = {'observation_q', 'table_z_m', 'table_z_min_m', 'speed', 'force'}
+        for card, extra in [(self.card, {'grasp_offset_m', 'approach_m', 'lift_m', 'open_mm', 'close_mm'}),
+                            (PressButtonPlugin(self.adapter), {'press_offset_m', 'press_close_mm'})]:
+            tool = card.tool()
+            schema, action = tool['configSchema'], tool['inputSchema']
+            self.assertEqual(schema['type'], 'object')
+            self.assertIs(schema['additionalProperties'], False)
+            self.assertNotIn('required', schema)
+            self.assertNotIn('config', action['properties']['action']['enum'])
+            self.assertNotIn('config', action['x-action-params'])
+            self.assertEqual(set(schema['properties']), common | extra)
+            for key, field in schema['properties'].items():
+                self.assertEqual(field['scope'], 'instance')
+                self.assertEqual(field['type'], 'string' if key == 'observation_q' else 'number')
+                self.assertNotIn('default', field)
+                self.assertTrue(field['title'] and field['description'])
+                self.assertEqual(field.get('advanced', False), key in {
+                    'speed', 'force', 'approach_m', 'lift_m', 'open_mm', 'close_mm', 'press_close_mm'})
+            for key in ('arm', 'accid', 'firmware', 'camera_serial', 'T_tcp_from_color', 'depth_scale_m',
+                        'rgb_intrinsics', 'depth_intrinsics', 'depth_to_color', 'accepted_for_robot_motion',
+                        'unknown', 'camera_info'):
+                result = await card.dispatch({'action': 'config', key: None})
+                self.assertEqual((result['state'], result['code']), ('error', 'INVALID_CONFIG'))
+            for attr, value, code in [('active', {}, 'ACTION_IN_PROGRESS'), ('blocked', True, 'MOTION_BLOCKED'),
+                                      ('closed', True, 'MOTION_BLOCKED')]:
+                with patch.object(card, attr, value):
+                    result = await card.dispatch(dict(action='config', speed=50))
+                    self.assertEqual(result['code'], code)
+            self.assertFalse(card.overrides or self.commands)
+
+    async def test_offline_config_replay_validates_without_robot(self):
+        self.config.reset_mock()
+        q = profile()['observation_q']
+        with patch('pick_place.geometry._read_profile', side_effect=ValueError('not mounted')):
+            await self.call({'action': 'stop'})
+            replay = dict(action='config', observation_q=', '.join(map(str, q)), speed=20, force=30,
+                          instance_id='card', _trace_id='trace')
+            result = await self.call(replay)
+            self.assertEqual(result, dict(ok=True, state='idle', motion_sent=False,
+                                          config=dict(observation_q=q, speed=20, force=30)))
+            self.assertTrue(all(type(a) is float for a in result['config']['observation_q']))
+            self.assertEqual(await self.call(dict(action='config', observation_q=q)), result)
+            for bad in [dict(speed=True), dict(force=101), dict(speed='2'), dict(open_mm=float('nan')),
+                        dict(lift_m=float('inf')), dict(table_z_m=-1), dict(table_z_min_m=.51),
+                        dict(table_z_m=.1, table_z_min_m=.104), dict(observation_q=q[:-1]),
+                        dict(observation_q='0,1'), dict(observation_q=[True, *q[1:]]),
+                        dict(observation_q=[99, *q[1:]]), dict(observation_q=[*q, 0]),
+                        dict(observation_q=[float('nan'), *q[1:]]), dict(press_offset_m=0)]:
+                self.assertEqual((await self.reject(dict(action='config', **bad)))['code'], 'INVALID_CONFIG')
+            self.assertEqual(self.card.overrides, result['config'])
+            cleared = await self.call(dict(action='config', observation_q='  ', force=None, speed=''))
+            self.assertEqual(cleared['config'], {})
+        self.config.assert_not_called()
+        self.assertFalse(self.commands)
+
+    async def test_config_change_alone_invalidates_this_photo(self):
+        with patch('pick_place.geometry._read_profile', return_value=profile()):
+            update = dict(action='config', open_mm=50, close_mm=10)
+            self.assertEqual((await self.call(update))['state'], 'ready')
+            await self.finish(OBSERVE)
+            obs = self.card.observation
+            await self.call(update)
+            for bad in (dict(close_mm=47), dict(grasp_offset_m=-.06), dict(table_z_m=-.021)):
+                result = await self.reject(dict(action='config', speed=30, **bad))
+                self.assertEqual(result['code'], 'INVALID_CONFIG')
+            self.assertIs(self.card.observation, obs)
+            self.assertEqual(self.card.overrides, dict(open_mm=50, close_mm=10))
+            await self.call(dict(action='config', speed=30))
+            self.assertIsNone(self.card.observation)
+            self.assertEqual((await self.reject(BY))['code'], 'OBSERVATION_REQUIRED')
+            self.assertEqual(self.commands, ['observe'])
 
     async def test_start_without_profile_and_refuse_unready(self):
         self.config.side_effect = ValueError('Missing calibration')

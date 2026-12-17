@@ -59,12 +59,13 @@ class PickAdapterTests(unittest.IsolatedAsyncioTestCase):
         args = {'action': 'start', 'input_topics': [p['topic'] for p in ports]}
         with patch('pick_place.ObservationInputs') as inputs, patch('pick_place.load_config', return_value={}):
             result = await a.execute_tool(PICK, args)
-            inputs.assert_called_once_with(self.bus)
+            inputs.assert_called_once_with(self.bus, require_objects=True)
             inputs.return_value.start.assert_called_once_with(args)
             self.assertEqual(result['topic_in'], ports)
             await a.execute_tool(PICK, {'action': 'stop'})
             inputs.return_value.stop.assert_called_once()
-        for args in ({'action': 'observe'}, {'action': 'info', '_trace_id': 'x' * 129}):
+        for args in ({'action': 'observe'}, {'action': 'info', '_trace_id': 'x' * 129},
+                     {'action': 'config', 'accepted_for_robot_motion': True}):
             request = SimpleNamespace(json=AsyncMock(return_value={'jsonrpc': '2.0', 'id': 1,
                 'method': 'tools/call', 'params': {'name': PICK, 'arguments': args}}))
             result = json.loads((await a.rpc(request)).text)['result']

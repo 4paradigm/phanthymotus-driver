@@ -49,6 +49,20 @@ class PressGeometry(unittest.TestCase):
                 with self.subTest(changes=changes), config(dict(cfg, **changes)), self.assertRaises(ValueError):
                     load_config(reader)
 
+    def test_overrides_cannot_supply_hardware_or_bypass_profile_checks(self):
+        cfg = profile()
+        with fake_robot() as reader, config(cfg):
+            for key in ('arm', 'accid', 'firmware', 'camera_serial', 'rgb_intrinsics', 'depth_intrinsics',
+                        'depth_to_color', 'T_tcp_from_color', 'depth_scale_m', 'accepted_for_robot_motion'):
+                with self.subTest(key=key), self.assertRaises(ValueError):
+                    load_config(reader, overrides={key: cfg[key]})
+            for override in (dict(speed=True), dict(table_z_min_m=-.04), dict(press_close_mm=63)):
+                with self.assertRaises(ValueError):
+                    load_config(reader, overrides=override)
+            cfg['accepted_for_robot_motion'] = False
+            with self.assertRaises(ValueError):
+                load_config(reader, overrides=dict(force=10))
+
     def test_arguments(self):
         limits = dict(point_x=(-1, 1), point_y=(-1, 1), press_depth_mm=(1, 10),
                       hold_s=(.1, 3), approach_m=(.03, .12))
@@ -263,6 +277,39 @@ class PressDriver(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((acp['tool'], acp['action_id'], acp['status']),
                          (name, accepted['action_id'], status), acp)
         return acp['result']
+
+    async def test_instance_overrides_reach_press_and_reset_to_host(self):
+        call = self.a.execute_tool
+        update = dict(action='config', press_offset_m=.024, press_close_mm=10, speed=21, force=19)
+        applied = await call(PRESS, update)
+        self.assertEqual((applied['state'], applied['motion_sent']), ('ready', False))
+        info = await call(PRESS, {'action': 'info'})
+        self.assertEqual(info['config_overrides'], applied['config'])
+        self.assertEqual(info['config']['press_offset_m'], .024)
+        self.assertEqual(set(info['config']), set(self.a.press_button.config_fields))
+        pick = await call(PICK, {'action': 'info'})
+        self.assertEqual(pick['config_overrides'], {})
+        self.assertEqual(pick['config']['speed'], profile()['speed'])
+        self.assertNotIn('press_offset_m', pick['config'])
+        for bad in (dict(press_close_mm=63), dict(press_offset_m=.21), dict(approach_m=.04), dict(open_mm=85)):
+            result = await call(PRESS, dict(action='config', speed=99, **bad))
+            self.assertEqual(result['code'], 'INVALID_CONFIG')
+        self.assertFalse(self.reader.commands)
+
+        await self.run_job(OBSERVE)
+        self.assertEqual([m['data'] for m in self.reader.commands if m['title'] == CLAW],
+                         [dict(left_opening=round(10*94/85, 6), left_speed=21, left_force=19)])
+        await call(PRESS, update)  # Replaying identical settings preserves the photo.
+        self.assertTrue((await self.run_job(REQUEST))['press_motion_completed'])
+        z = [m['data']['pos'][2] for m in self.reader.commands if m['title'] == MOVE]
+        self.assertAlmostEqual(min(z), -.465 + .024 - .004)
+        await self.run_job(OBSERVE)
+        await call(PRESS, dict(action='config', press_offset_m='', press_close_mm=None))
+        self.assertEqual((await call(PRESS, REQUEST))['code'], 'OBSERVATION_REQUIRED')
+        info = await call(PRESS, {'action': 'info'})
+        self.assertEqual(info['config_overrides'], dict(speed=21, force=19))
+        self.assertEqual(info['config']['press_offset_m'], .02)
+        self.assertEqual(info['config']['press_close_mm'], 0.)
 
     async def test_skewed_observe_and_camera_jitter_after_press_admission(self):
         self.timer.cancel()

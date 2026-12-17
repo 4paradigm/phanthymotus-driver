@@ -1,5 +1,5 @@
 """One closed-jaw button press per synchronized wrist observation."""
-from . import PickPlacePlugin
+from . import COMMON_CONFIG, PickPlacePlugin
 from .geometry import plan_press, validate_press_args
 from .inputs import TOPIC_IN_RGBD
 
@@ -14,6 +14,12 @@ class PressButtonPlugin(PickPlacePlugin):
               'press': ['point_x', 'point_y', *optional, 'confirm_motion']}
     topics = TOPIC_IN_RGBD
     require_objects = False
+    config_fields = {
+        **COMMON_CONFIG,
+        'press_offset_m': dict(title='Press offset (m)', description='Signed Z offset from button surface to TCP.'),
+        'press_close_mm': dict(title='Press gap (mm)', description='Empty jaw gap, at least 3 mm below open gap.',
+                               advanced=True),
+    }
     input_error = 'Wire RGB and depth from the same calibrated left or right wrist'
     argument_error = 'Invalid button point, depth, dwell or approach'
     verification = {'press_verified': False}

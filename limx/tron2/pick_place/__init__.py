@@ -6,7 +6,8 @@ import re
 import time
 from uuid import uuid4
 
-from .geometry import align_depth, configured_arm, load_config, plan_transfer, validate_args
+from .geometry import (OPERATIONAL_LIMITS, align_depth, configured_arm, load_config, plan_transfer,
+                       validate_args, validate_config_overrides)
 from .inputs import ObservationInputs, TOPIC_IN, topic_in
 from .motion import Motion
 
@@ -22,6 +23,15 @@ PARAMS = {'observe': ['confirm_motion'], 'cancel': [], 'recover': ['confirm_reco
           'grab_to': POINT + TARGET + OPTIONAL + ['confirm_motion'],
           'grab_by': POINT + DELTA + OPTIONAL + ['confirm_motion']}
 
+COMMON_CONFIG = {
+    'observation_q': dict(type='string', title='Observation joints (rad)',
+                          description='14 comma-separated angles, left 7 then right 7. Blank restores the host pose.'),
+    'table_z_m': dict(title='Table Z (m)', description='Table surface height in the robot base frame.'),
+    'table_z_min_m': dict(title='Minimum TCP Z (m)', description='At least 5 mm above the table in the base frame.'),
+    'speed': dict(title='Gripper speed', description='Active jaw speed setting (1–100).', advanced=True),
+    'force': dict(title='Gripper force', description='Active jaw force setting (1–100), not newtons.', advanced=True),
+}
+
 
 def reject(code, message):
     return dict(state='error', ok=False, code=code, message=message, motion_sent=False)
@@ -34,12 +44,21 @@ class PickPlacePlugin:
     optional = OPTIONAL
     topics = TOPIC_IN
     require_objects = True
+    config_fields = {
+        **COMMON_CONFIG,
+        'grasp_offset_m': dict(title='Grasp offset (m)', description='Signed Z offset from object top to TCP.'),
+        'approach_m': dict(title='Approach (m)', description='Height above the grasp pose.', advanced=True),
+        'lift_m': dict(title='Lift (m)', description='Height above the grasp pose during transfer.', advanced=True),
+        'open_mm': dict(title='Open gap (mm)', description='More than 3 mm wider than the closed gap.', advanced=True),
+        'close_mm': dict(title='Closed gap (mm)', description='Target jaw gap when grasping.', advanced=True),
+    }
     input_error = 'Wire RGB, depth and VOP from the same calibrated left or right wrist'
     argument_error = 'Invalid coordinates, displacement or rotation'
     verification = {'grasp_checked': False, 'grasp_verified': False}
 
     def __init__(self, adapter):
         self.adapter = adapter
+        self.overrides = {}
         self.inputs = self.observation = self.last = None
         self.active = self.task = None
         self.closed = self.blocked = False
@@ -84,7 +103,11 @@ class PickPlacePlugin:
             'x-completion': {'actions': list(self.motions), 'timeout': ACP_TIMEOUT},
             'x-hooks': {k: {'action': 'cancel'} for k in ('on_interrupt_motion', 'on_interrupt_all')},
             'x-is-dangerous': True, 'x-resource': ['arm_l', 'arm_r', 'head', 'gripper_l', 'gripper_r']}
+        config = {k: {'scope': 'instance', 'type': 'number', **field} for k, field in self.config_fields.items()}
+        for k in config.keys() & OPERATIONAL_LIMITS.keys():
+            config[k]['minimum'], config[k]['maximum'] = OPERATIONAL_LIMITS[k]
         return dict(name=self.name, type='actuator', multiInstance=False, inputSchema=schema,
+                    configSchema=dict(type='object', additionalProperties=False, properties=config),
                     topic_in=self._ports(), topic_out=[], description=description)
 
     def _ports(self, cfg=None):
@@ -110,9 +133,13 @@ class PickPlacePlugin:
         await motion.transfer(obs, steps)  # verifies drift before sending
         return dict(transfer_completed=True, return_completed=True)
 
-    def _config(self):
-        return load_config(self.adapter.reader,
-                           lambda arm: self.adapter.depth_cameras[f'camera_{arm}_depth'].camera_meta())
+    def invalidate_observation(self):
+        self.observation = None
+
+    def _config(self, meta=None):
+        def resolve(arm):
+            return self.adapter.depth_cameras[f'camera_{arm}_depth'].camera_meta()
+        return load_config(self.adapter.reader, resolve if meta is None else meta, overrides=self.overrides)
 
     def _binding(self, cfg):
         a = self.adapter
@@ -156,13 +183,16 @@ class PickPlacePlugin:
             except Exception:
                 self.observation = None
         state = 'error' if self.blocked else 'running' if self.active else 'ready' if self.inputs else 'idle'
-        return dict(state=state, motion_sent=False, topic_in=self._ports(cfg), topic_out=[],
+        info = dict(state=state, motion_sent=False, topic_in=self._ports(cfg), topic_out=[],
                     inputs=self.inputs.info() if self.inputs else None, configured=error is None,
-                    config_error=error, **self._safety(),
+                    config_error=error, config_overrides=dict(self.overrides), **self._safety(),
                     stage=self.active and self.active['state'], action_id=self.active and self.active['action_id'],
                     observation_required=self.observation is None,
                     observation=copy.deepcopy(self.observation['result']) if self.observation else None,
                     last_result=copy.deepcopy(self.last))
+        if cfg is not None:
+            info['config'] = {k: cfg[k] for k in self.config_fields if k in cfg}
+        return info
 
     def _cancel(self, stop=False):
         self.observation = None
@@ -208,10 +238,11 @@ class PickPlacePlugin:
         if not isinstance(args, dict) or not isinstance(args.get('action', 'info'), str):
             return reject('INVALID_ARGUMENTS', 'Expected an action')
         action = args.get('action', 'info')
-        if action not in (*self.params, 'info', 'start', 'stop'):
+        if action not in (*self.params, 'info', 'start', 'stop', 'config'):
             return reject('INVALID_ACTION', 'Unknown action')
         fields = set(self.params[action]) if action in self.params else {'input_topic', 'input_topics', 'camera_info'}
-        if args.keys() - fields - {'action', 'instance_id', '_trace_id'}:
+        keys = args.keys() - {'action', 'instance_id', '_trace_id'}
+        if action != 'config' and keys - fields:
             return reject('INVALID_ARGUMENTS', 'Unexpected action arguments')
         if action == 'info':
             return self._info()
@@ -222,13 +253,22 @@ class PickPlacePlugin:
         if self.closed or self.blocked:
             return dict(reject('MOTION_BLOCKED', 'Closed or requires operator inspection'),
                         motion_blocked=True, recovery_required=self.blocked)
-        if self.active:
+        if self.active is not None:
             return reject('ACTION_IN_PROGRESS', 'Wait for ACP completion')
+        if action == 'config':
+            try:
+                candidate = validate_config_overrides(self.config_fields, self.overrides, {k: args[k] for k in keys})
+            except ValueError as exc:
+                return reject('INVALID_CONFIG', str(exc))
+            if candidate != self.overrides:
+                self.overrides = candidate
+                self.invalidate_observation()
+            return dict(ok=True, state='ready' if self.inputs else 'idle', motion_sent=False,
+                        config=dict(self.overrides))
         if action == 'start':
             self._cancel(stop=True)
             try:
-                self.inputs = (ObservationInputs(self.adapter.publisher) if self.require_objects else
-                               ObservationInputs(self.adapter.publisher, require_objects=False))
+                self.inputs = ObservationInputs(self.adapter.publisher, require_objects=self.require_objects)
                 self.inputs.start({k: v for k, v in args.items() if k != 'camera_info'})
             except Exception:
                 self._cancel(stop=True)
@@ -270,7 +310,7 @@ class PickPlacePlugin:
         # Another card may change the scene and return to the same pose.
         for peer in getattr(self.adapter, 'vision_motions', {}).values():
             if peer is not self:
-                peer.observation = None
+                peer.invalidate_observation()
         action_id = f'tron2_{action}_{uuid4().hex}'
         job = dict(action_id=action_id, action=action, state='admitted', cancel=cancel,
                    binding=binding, ws=self.adapter.reader.ws, motion=motion,
@@ -291,7 +331,7 @@ class PickPlacePlugin:
             cfg, meta = binding[:2]
             inputs = self.inputs
             valid = (inputs is job['inputs'] and inputs.handles and inputs.epoch == job['input_epoch']
-                     and inputs.side == cfg['arm'] and load_config(reader, meta) == cfg)
+                     and inputs.side == cfg['arm'] and self._config(meta) == cfg)
         if (not valid or not reader.connected or job['ws'] is not reader.ws or reader.ws.closed
                 or self._busy_reason() or (obs is not None and not self._valid(obs, binding))):
             raise ValueError('Admission or observation changed')

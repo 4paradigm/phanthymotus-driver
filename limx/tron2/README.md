@@ -221,13 +221,17 @@ Dockerfile按dpkg实际安装状态检查python3-pip和ca-certificates，仅缺�
 
 ## press_button
 
-仅用于 DACH 上肢构型和静止桌面。与抓放卡共用[同一份标定文件](pick_place/README.md#设备配置)，由 `arm` 指定主动臂（`left` 或 `right`）。另有两项可选值：`press_offset_m` 是按键表面到接触时主动臂 TCP 的有符号 Z 偏移（−0.08 至 0.20 m，默认 `grasp_offset_m`）；`press_close_mm` 是空载闭合开口（0–85 mm，至多 `open_mm - 3`，默认 0）。请用实际闭爪姿态标定接触点；默认值不保证安全。
+仅用于 DACH 上肢构型和静止桌面。与抓放卡共用[同一份标定文件](pick_place/README.md#设备配置)，由 `arm` 指定主动臂（`left` 或 `right`）。另有两项可选值：`press_offset_m` 是按键表面到接触时主动臂 TCP 的有符号 Z 偏移（−0.08 至 0.20 m，默认 `grasp_offset_m`）；`press_close_mm` 是空载闭合开口（0–82 mm，至多 `open_mm - 3`，默认 0）。请用实际闭爪姿态标定接触点；默认值不保证安全。
+
+两卡用 `configSchema` 和 `action: "config"` 独立设置[运营参数](pick_place/README.md#卡片调参)。按键卡可调整观察姿态、桌面和 TCP 下限、夹爪速度和力度及上述两项按键值。显式传空串或 `null` 恢复宿主值，变更后重新观察。配置不可修改设备身份、主动臂、相机及手眼标定或运动许可；宿主标定无效时禁止运动。
+
+根据上海 `DACH_TRON2A_379` 的 10 Hz 双流实测抖动，停稳后使用帧龄小于 3 秒、RGB 与深度时间差不超过 500 毫秒的输入。仅适用于静止场景，见[同步和安全阈值依据](pick_place/README.md#安全阈值依据)。
 
 1. 左臂接 `camera_left_depth` 和 `camera_left`，右臂接 `camera_right_depth` 和 `camera_right`。只接所选侧的两路，再用 `start` 订阅。先确认现场可安全停止、双爪空载且路径无人无障碍，再确认运动。
 2. `observe` 会移动双臂并按需闭合主动臂夹爪。等待 ACP 成功，用本次观察的同侧腕部 RGB 选点；回执提供 `observation_id` 和图像尺寸，不附照片或检测结果。观察仅可使用一次，30 秒失效。另一张视觉运动卡获准执行后须重新观察。
 3. `press` 使用 `point_x`、`point_y`（图像中心为 0，范围 −1 至 1，向右、向下为正）；建议传回 `observation_id`。下压 `press_depth_mm` 为 1–10 mm（默认 4），停留 `hold_s` 为 0.1–3 s（默认 0.5），接近高度 `approach_m` 为 0.03–0.12 m（默认 0.05）。`observe` 与 `press` 每次均需 `confirm_motion=true`。
 
-只接受高出桌面 3–200 mm 的按键，计划下压后指尖须高出标定桌面至少 1 mm，主动臂 TCP 不得低于 `table_z_min_m`。这是位姿控制，不是力控。`press_verified=false` 表示未验证物理按键是否生效。取消或停用不自动张爪、也不保证脱离接触；若锁定，人工确认已停稳、脱离接触、双爪空载且安全后，再用本卡 `recover` 和 `confirm_recovery=true` 申请只读回检。
+允许按键表面相对名义桌面为 −10 至 +250 mm，扣除下压深度后仍须满足 `Z ≥ table_z_m − 0.010 m`。主动臂 TCP 不得低于 `table_z_min_m`。这是位姿控制，不是力控。`press_verified=false` 表示未验证物理按键是否生效。取消或停用不自动张爪、也不保证脱离接触；若锁定，人工确认已停稳、脱离接触、双爪空载且安全后，再用本卡 `recover` 和 `confirm_recovery=true` 申请只读回检。
 
 ## 只读抓拍 `vision_capture`
 

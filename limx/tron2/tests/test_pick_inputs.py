@@ -89,6 +89,24 @@ class InputsTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(RuntimeError):
             await self.inputs.snapshot(after, self.cancel)
 
+    async def test_age_is_exclusive_and_pair_skew_inclusive(self):
+        stamp = int(time.time()) + 1
+        with patch.object(ip.time, 'time', return_value=stamp + 1):
+            self.bus.feed(stamp)  # Keep depth here while RGB and VOP advance.
+            for skew in (.500, .501):
+                self.bus.callbacks[ip.RGB](image(stamp + skew, jpeg()))
+                self.bus.callbacks[ip.OBJECTS](json.dumps(dict(timestamp=stamp + skew, count=0, objects=[])))
+                self.inputs.require_ready(CFG)
+                pair = self.inputs._pair(stamp - 1)
+                if skew == .500:
+                    self.assertEqual(pair['synchronization']['rgb_depth_skew_ms'], 500)
+                else:
+                    self.assertIsNone(pair)
+        with patch.object(ip.time, 'time', return_value=stamp + 2.999):
+            self.inputs.require_ready(CFG)
+        with patch.object(ip.time, 'time', return_value=stamp + 3), self.assertRaises(ValueError):
+            self.inputs.require_ready(CFG)
+
     async def test_small_future_tolerance_does_not_allow_replay(self):
         now = time.time()
         with patch.object(ip.time, 'time', return_value=now):
