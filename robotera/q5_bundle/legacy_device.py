@@ -342,7 +342,13 @@ else:
 
 def _q5_alsa_mic_command(device: str, sample_rate: int, channels: int,
                           open_retry_s: float = 6.0) -> str:
-    """Return a remote ALSA capture process which writes PCM16 to stdout."""
+    """Return a remote ALSA capture process which writes PCM16 to stdout.
+
+    Measured on Q5, XOS's native voice process holds /dev/snd/pcmC2D0c
+    (EBUSY = -16) for ~3.5-4.7 s after /robot/chat/quit_chat reports OFF, so
+    retrying -16 every 0.1 s inside the single remote process absorbs that
+    handoff race without blocking MicPlugin on chat_route_settle_s.
+    """
     return """import ctypes, sys, time
 alsa = ctypes.CDLL('libasound.so.2')
 alsa.snd_pcm_open.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_char_p, ctypes.c_int, ctypes.c_int]
@@ -544,7 +550,8 @@ class MicPlugin:
             chat_on, chat_error = _q5_xos_chat_is_on(self._xos_http_base)
             if chat_on:
                 if not should_release:
-                    print("[MicPlugin] capture deferred while XOS chat owns the audio route", flush=True)
+                    if not _from_retry:
+                        print("[MicPlugin] capture deferred while XOS chat owns the audio route", flush=True)
                     with self._lock:
                         if self._generation == start_gen and self._wanted and not self._running:
                             self._schedule_retry()
@@ -581,64 +588,56 @@ class MicPlugin:
                 return
 
             command = _q5_alsa_mic_command(device, self._rate, self._channels)
-            last_error = None
-            for attempt in range(3):
+            with self._lock:
+                if self._generation != start_gen or not self._wanted or self._running:
+                    return
+            proc = None
+            try:
+                proc = subprocess.Popen(
+                    _q5_ssh_args(_q5_mic_capture_shell(command)),
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
+                abort_not_wanted = False
+                aborted = False
                 with self._lock:
                     if self._generation != start_gen or not self._wanted or self._running:
-                        return
-                proc = None
-                try:
-                    proc = subprocess.Popen(
-                        _q5_ssh_args(_q5_mic_capture_shell(command)),
-                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
-                    abort_not_wanted = False
-                    aborted = False
-                    with self._lock:
-                        if self._generation != start_gen or not self._wanted or self._running:
-                            abort_not_wanted = not self._wanted
-                            aborted = True
-                        else:
-                            self._process = proc
-                    if aborted:
-                        self._terminate_process(proc)
-                        if abort_not_wanted:
-                            _stop_remote_mic_capture()
-                        return
-                    _raise_if_remote_process_exited(proc, "microphone")
-                    with self._lock:
-                        if self._generation != start_gen or not self._wanted:
-                            self._stop_capture()
-                            return
-                        self._running = True
-                        if self._device is None:
-                            self._resolved_device = device
-                        self._frames_sent = 0
-                        self._retry_wakeup.set()
-                        self._thread = threading.Thread(target=self._pump, daemon=True, name="q5_mic_stream")
-                        self._thread.start()
-                        print(f"[MicPlugin] capture started from device {device} -> {self._topic}", flush=True)
-                    return
-                except Exception as exc:
-                    last_error = exc
-                    with self._lock:
-                        if proc is not None and self._process is proc:
-                            self._running = False
-                            self._process = None
-                        superseded = self._generation != start_gen or not self._wanted
-                        if not superseded and self._device is None:
-                            self._resolved_device = None
+                        abort_not_wanted = not self._wanted
+                        aborted = True
+                    else:
+                        self._process = proc
+                if aborted:
                     self._terminate_process(proc)
-                    if superseded:
+                    if abort_not_wanted:
+                        _stop_remote_mic_capture()
+                    return
+                _raise_if_remote_process_exited(proc, "microphone")
+                with self._lock:
+                    if self._generation != start_gen or not self._wanted:
+                        self._stop_capture()
                         return
-                    if attempt < 2:
-                        self._cancel_event.wait(0.3)
-                        with self._lock:
-                            if self._generation != start_gen or not self._wanted:
-                                return
-            print(f"[MicPlugin] capture unavailable: {last_error}", flush=True)
-            with self._lock:
-                if self._generation == start_gen and self._wanted and not self._running:
-                    self._schedule_retry()
+                    self._running = True
+                    if self._device is None:
+                        self._resolved_device = device
+                    self._frames_sent = 0
+                    self._retry_wakeup.set()
+                    self._thread = threading.Thread(target=self._pump, daemon=True, name="q5_mic_stream")
+                    self._thread.start()
+                    print(f"[MicPlugin] capture started from device {device} -> {self._topic}", flush=True)
+                return
+            except Exception as exc:
+                with self._lock:
+                    if proc is not None and self._process is proc:
+                        self._running = False
+                        self._process = None
+                    superseded = self._generation != start_gen or not self._wanted
+                    if not superseded and self._device is None:
+                        self._resolved_device = None
+                self._terminate_process(proc)
+                if superseded:
+                    return
+                print(f"[MicPlugin] capture unavailable: {exc}", flush=True)
+                with self._lock:
+                    if self._generation == start_gen and self._wanted and not self._running:
+                        self._schedule_retry()
 
     def _schedule_retry(self):
         if self._retry_thread is not None and self._retry_thread.is_alive():
@@ -659,13 +658,7 @@ class MicPlugin:
                             self._retry_thread = None
                         return
                     self._retry_wakeup.clear()
-                    release = self._release_xos_chat
-                if release:
-                    self.start(release_xos_chat=True, _from_retry=True)
-                else:
-                    chat_on, _ = _q5_xos_chat_is_on(self._xos_http_base)
-                    if chat_on is not True:
-                        self.start(_from_retry=True)
+                self.start(_from_retry=True)
         finally:
             with self._lock:
                 if self._retry_thread is current:

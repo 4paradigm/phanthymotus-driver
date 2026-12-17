@@ -5,7 +5,6 @@ from __future__ import annotations
 import importlib.util
 import sys
 import threading
-import time
 import types
 from pathlib import Path
 from unittest.mock import patch
@@ -287,40 +286,35 @@ def test_start_from_under_xos_chat_lock_does_not_deadlock():
             mic.stop()
 
 
-def test_alsa_busy_transient_retries_then_succeeds():
+def test_startup_exit_failure_cleans_up_and_schedules_retry():
     mic = _make_mic(chat_route_settle_s=0.0)
-    attempts = {"n": 0}
-
-    def fake_check(_proc, _label):
-        attempts["n"] += 1
-        if attempts["n"] == 1:
-            raise RuntimeError("snd_pcm_open failed: -16")
-
+    proc = _FakeProc()
     try:
         with patch.object(ld, "_q5_xos_chat_is_on", return_value=(False, None)), \
              patch.object(ld, "_stop_remote_mic_capture"), \
-             patch.object(ld, "_raise_if_remote_process_exited", side_effect=fake_check), \
-             patch.object(ld.subprocess, "Popen", side_effect=lambda *a, **kw: _FakeProc()) as popen:
-            mic._cancel_event.wait = lambda _t=None: False
+             patch.object(ld, "_raise_if_remote_process_exited", side_effect=RuntimeError("snd_pcm_open failed: -16")), \
+             patch.object(mic, "_schedule_retry") as sched, \
+             patch.object(ld.subprocess, "Popen", return_value=proc) as popen:
             res = mic.dispatch("start", {})
-        assert res["state"] == "running"
-        assert popen.call_count == 2
+        assert res["state"] == "idle"
+        assert popen.call_count == 1
+        assert proc.closed.is_set()
+        sched.assert_called_once()
     finally:
         with patch.object(ld, "_stop_remote_mic_capture"):
             mic.stop()
 
 
-def test_popen_oserror_retries_and_schedules_fallback_retry():
+def test_popen_oserror_schedules_fallback_retry():
     mic = _make_mic(chat_route_settle_s=0.0)
     try:
         with patch.object(ld, "_q5_xos_chat_is_on", return_value=(False, None)), \
              patch.object(ld, "_stop_remote_mic_capture"), \
              patch.object(mic, "_schedule_retry") as sched, \
              patch.object(ld.subprocess, "Popen", side_effect=OSError("spawn failed")) as popen:
-            mic._cancel_event.wait = lambda _t=None: False
             res = mic.dispatch("start", {})
         assert res["state"] == "idle"
-        assert popen.call_count == 3
+        assert popen.call_count == 1
         sched.assert_called_once()
     finally:
         with patch.object(ld, "_stop_remote_mic_capture"):
@@ -352,9 +346,49 @@ def test_retry_thread_reattempts_explicit_xos_release():
         mic._running = True
 
     mic._retry_wakeup.wait = lambda _t=None: False
-    with patch.object(mic, "start", side_effect=fake_start):
+    with patch.object(ld, "_q5_xos_chat_is_on") as chat_on, \
+         patch.object(mic, "start", side_effect=fake_start):
         mic._retry_after_chat_releases()
-    assert calls == [(True, True)]
+    chat_on.assert_not_called()
+    assert calls == [(False, True)]
+
+    mic2 = _make_mic(chat_route_settle_s=0.0)
+    mic2._wanted = True
+    mic2._release_xos_chat = True
+    set_calls = []
+    try:
+        with patch.object(ld, "_q5_xos_chat_is_on", return_value=(True, None)), \
+             patch.object(ld, "_q5_xos_chat_set", side_effect=lambda b, p: set_calls.append(p) or (True, None)), \
+             patch.object(ld, "_q5_xos_chat_wait", return_value=(True, None)), \
+             patch.object(ld, "_stop_remote_mic_capture"), \
+             patch.object(ld, "_raise_if_remote_process_exited"), \
+             patch.object(ld.subprocess, "Popen", return_value=_FakeProc()):
+            mic2.start(_from_retry=True)
+        assert set_calls == ["/robot/chat/quit_chat?lang=zh"]
+        assert mic2._running is True
+    finally:
+        with patch.object(ld, "_stop_remote_mic_capture"):
+            mic2.stop()
+
+
+def test_retry_passive_defer_does_not_spam_log(capsys):
+    mic = _make_mic(chat_route_settle_s=0.0)
+    mic._wanted = True
+    mic._release_xos_chat = False
+    try:
+        with patch.object(ld, "_q5_xos_chat_is_on", return_value=(True, None)) as chat_on, \
+             patch.object(ld, "_q5_xos_chat_set") as chat_set, \
+             patch.object(mic, "_schedule_retry") as sched, \
+             patch.object(ld.subprocess, "Popen") as popen:
+            mic.start(_from_retry=True)
+        chat_on.assert_called_once()
+        chat_set.assert_not_called()
+        popen.assert_not_called()
+        sched.assert_called_once()
+        assert capsys.readouterr().out == ""
+    finally:
+        with patch.object(ld, "_stop_remote_mic_capture"):
+            mic.stop()
 
 
 def test_retry_thread_exits_clearing_handle_without_clearing_cancel_event():
@@ -403,22 +437,32 @@ def test_stop_during_popen_terminates_reaps_and_stops_remote_capture():
 def test_stop_cancels_start_blocked_on_global_xos_chat_lock():
     mic = _make_mic(chat_route_settle_s=0.0)
     worker = None
+    real_lock = ld._Q5_XOS_CHAT_LOCK
+    waiting_on_lock = threading.Event()
 
-    with patch.object(ld, "_q5_xos_chat_is_on") as chat_on, \
+    class _SignalingLockProxy:
+        def __enter__(self):
+            waiting_on_lock.set()
+            real_lock.acquire()
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            real_lock.release()
+
+    with patch.object(ld, "_Q5_XOS_CHAT_LOCK", _SignalingLockProxy()), \
+         patch.object(ld, "_q5_xos_chat_is_on") as chat_on, \
          patch.object(ld, "_q5_xos_chat_set") as chat_set, \
          patch.object(ld, "_stop_remote_mic_capture"), \
          patch.object(ld.subprocess, "Popen") as popen:
-        ld._Q5_XOS_CHAT_LOCK.acquire()
+        real_lock.acquire()
         try:
             worker = threading.Thread(target=mic.dispatch, args=("start", {}), daemon=True)
             worker.start()
-            deadline = time.monotonic() + 1.0
-            while not mic._wanted and time.monotonic() < deadline:
-                time.sleep(0.005)
+            assert waiting_on_lock.wait(2.0)
             assert mic._wanted is True
             mic.stop()
         finally:
-            ld._Q5_XOS_CHAT_LOCK.release()
+            real_lock.release()
 
         worker.join(timeout=2.0)
         assert not worker.is_alive()
@@ -474,7 +518,6 @@ def test_mic_caches_discovered_device_and_invalidates_on_failure():
              patch.object(ld, "_raise_if_remote_process_exited", side_effect=RuntimeError("boom")), \
              patch.object(ld.subprocess, "Popen", side_effect=lambda *a, **kw: _FakeProc()):
             mic.stop()
-            mic._cancel_event.wait = lambda _t=None: False
             assert mic.dispatch("start", {})["state"] == "idle"
         assert finder2.call_count == 0
         assert mic._resolved_device is None
