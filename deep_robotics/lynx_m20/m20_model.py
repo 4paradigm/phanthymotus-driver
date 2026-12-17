@@ -32,19 +32,22 @@ def ordered_joints(entries):
     """Use named motors first. Only the SDK's complete blank frame is positional."""
     count = len(JOINT_NAMES)
     records = [entry if isinstance(entry, dict) else {} for entry in entries]
-    if len(records) == count and all(r.get("name") == [32] * 4 for r in records):
-        return records
     ids = [r.get("data_id", r.get("DataId")) for r in records]
-    motor_ids = {i for i in ids if type(i) is int}
-    offset = 1 if len(ids) == count and motor_ids == set(range(1, count + 1)) else 0
+    offset = None
+    if len(ids) == count and all(type(i) is int for i in ids):
+        if not any(ids) and all(r.get("name") == [32] * 4 for r in records):
+            return records
+        if set(ids) == set(range(count)):
+            offset = 0
+        elif set(ids) == set(range(1, count + 1)):
+            offset = 1
     named, fallback = {}, {}
     for record, data_id in zip(records, ids):
         index = _joint_index(record.get("name", record.get("Name")))
         if index is not None:
             named[index] = record if index not in named else {}
-        elif type(data_id) is int and 0 <= data_id - offset < count:
-            index = data_id - offset
-            fallback[index] = record if index not in fallback else {}
+        elif offset is not None:
+            fallback[data_id - offset] = record
     return [named.get(i, fallback.get(i, {})) for i in range(count)]
 
 

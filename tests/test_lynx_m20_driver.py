@@ -13,7 +13,6 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
-from xml.etree.ElementTree import fromstring
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -221,21 +220,24 @@ class LynxM20ContractTests(unittest.TestCase):
         self.assertEqual(payload, nodes.values["imu"])
 
     def test_joint_mapping_matches_urdf_and_sdk_angles(self):
+        import xml.etree.ElementTree as ET
+
         urdf = m20.M20StatePlugin(None).dispatch("model", {"_tool_name": "model"})["urdf"]
-        names = [joint.get("name") for joint in fromstring(urdf).findall("joint")]
+        names = [joint.get("name") for joint in ET.fromstring(urdf).findall("joint")]
         encoded = (20, -290, 48, 370, -19, -69, 313, 380, -18, 292, -46, 390, 17, 67, -315, 400)
         angles = (-5, -61, 112, 370, 6, -62, 113, -380, -7, 63, -114, 390, 8, 64, -115, -400)
-        raw = [{"name": list(str(i).encode().ljust(4, b"\0")), "position": math.radians(q)}
+        raw = [{"name": list(str(i).encode().ljust(4, b"\0")), "data_id": 15 - i, "position": math.radians(q)}
                for i, q in enumerate(encoded)]
-        blank = [dict(row, name=[32] * 4) for row in raw]
-        by_id = [dict(position=row["position"], data_id=i) for i, row in enumerate(raw, 1)]
-        for rows in (raw[::-1], blank, by_id[::-1]):
+        blank = [dict(row, name=[32] * 4, data_id=0) for row in raw]
+        zero_based = [dict(row, data_id=i) for i, row in enumerate(blank)]
+        one_based = [dict(row, data_id=i) for i, row in enumerate(blank, 1)]
+        for rows in (raw[::-1], blank, zero_based[::-1], one_based[::-1]):
             frame = m20._joint_frame({"data": {"joints_data": rows}})
             self.assertEqual(16, frame["joint_count"])
             self.assertEqual(names, [joint["name"] for joint in frame["joints"]])
             for joint, angle in zip(frame["joints"], angles):
                 self.assertAlmostEqual(angle, math.degrees(joint["q"]))
-        for rows in (blank[:-1], [raw[0], *blank[1:]]):
+        for rows in (blank[:-1], one_based[:-1] + [one_based[-2]], [raw[0], *blank[1:]]):
             joints = m20._joint_frame({"data": {"joints_data": rows}})["joints"]
             self.assertTrue(all(j["q"] is None for j in joints[1:]))
 
@@ -244,7 +246,7 @@ class LynxM20ContractTests(unittest.TestCase):
                 {"name": [256], "data_id": 11, "position": 6}, {"name": "HR_WHEEL_JOINT", "position": 8},
                 {"data_id": 3, "position": 42}]
         joints = m20._joint_frame({"data": {"joints_data": rows}})["joints"]
-        self.assertEqual([4, -2, 6, -8], [joint["q"] for joint in joints[3::4]])
+        self.assertEqual([4, -2, None, -8], [joint["q"] for joint in joints[3::4]])
 
     def test_diagnostics_publish_independently_and_retry_without_tcp(self):
         pubs = {name: Mock() for name in ("ros_graph", "errors", "capabilities")}
@@ -272,8 +274,19 @@ class LynxM20ContractTests(unittest.TestCase):
         status = m20.M20StatePlugin(SimpleNamespace(native=native))._fault_status
         self.assertEqual({"state": "waiting"}, status(None))
         self.assertEqual({"state": "unavailable", "age_s": None, "error": "timeout"}, status(None, error="timeout"))
-        for items, state in (({}, "invalid"), ({"ErrorList": 0}, "invalid"), ({"ErrorCode": 9}, "error")):
-            self.assertEqual(state, status({"PatrolDevice": {"Items": items}})["state"])
+
+        def state(items):
+            result = status({"PatrolDevice": {"Items": items}})
+            json.dumps(result, allow_nan=False)
+            return result["state"]
+
+        for code in (0, "0", "0x0000"):
+            self.assertEqual("received", state({"ErrorCode": code, "ErrorList": []}))
+        self.assertEqual("error", state({"ErrorCode": 9}))
+        for code in (None, False, [], math.nan):
+            self.assertEqual("invalid", state({"ErrorCode": code, "ErrorList": []}))
+        for items in ({}, {"ErrorList": 0}, {"ErrorList": [None]}, {"ErrorList": [{}]}):
+            self.assertEqual("invalid", state(items))
         native.enabled = False
         self.assertEqual({"state": "disabled"}, status(None, error="timeout"))
 
@@ -282,7 +295,8 @@ class LynxM20ContractTests(unittest.TestCase):
         plugin = m20.M20StatePlugin(SimpleNamespace(native=native, streams={}, rtsp_streams={}))
         native._tcp = Mock()
         for mid, (kind, command) in enumerate((("1002", "3"), ("0X0000 03EA", "0x0000 0003")), 1):
-            body = {"Type": kind, "Command": command, "Items": {"ErrorList": [mid]}}
+            faults = [{"errorCode": 32769, "component": mid}]
+            body = {"Type": kind, "Command": command, "Items": {"ErrorList": faults}}
             data = json.dumps({"PatrolDevice": body}).encode()
             report = protocol.HEADER.pack(protocol.SYNC, len(data), 0, 1) + data
             native._tcp.recv.side_effect = [protocol.encode_frame(mid, 100, 100) + report, TimeoutError()]
@@ -290,7 +304,7 @@ class LynxM20ContractTests(unittest.TestCase):
                 native.request(100, 100)
                 reply = plugin.dispatch("read", {"_tool_name": "errors"})
                 self.assertEqual("received", reply["state"])
-                self.assertEqual([mid], reply["PatrolDevice"]["Items"]["ErrorList"])
+                self.assertEqual(faults, reply["PatrolDevice"]["Items"]["ErrorList"])
         with patch.object(time, "monotonic", return_value=6):
             self.assertEqual({"state": "stale", "age_s": 4}, plugin.dispatch("read", {"_tool_name": "errors"}))
 
@@ -302,9 +316,12 @@ class LynxM20ContractTests(unittest.TestCase):
         errors = m20.M20StatePlugin(nodes)
         report = protocol.encode_frame(0, 1002, 3, {"ErrorList": []})
         tcp = connect.return_value
-        # A partial report is still pending when the command arrives.
+        # A partial report is pending. Malformed neighbours must not consume the stop reply.
+        bad = b'{"PatrolDevice":null}'
+        malformed = protocol.HEADER.pack(protocol.SYNC, len(bad), 0, 1) + bad
         tcp.recv.side_effect = [protocol.encode_frame(1, 100, 100) + report[:9],
-                                report[9:] + protocol.encode_frame(2, 2, 22, {"ErrorCode": 0})]
+                                report[9:] + malformed + protocol.encode_frame(2, 2, 22, {"ErrorCode": 0}) + malformed,
+                                protocol.encode_frame(3, 100, 100)]
         with patch.object(native._stop, "wait", side_effect=[False, True]):
             native.start()
             native._thread.join(1)
@@ -316,6 +333,8 @@ class LynxM20ContractTests(unittest.TestCase):
         self.assertEqual([(100, 100), (2, 22)], [(p["Type"], p["Command"]) for p in sent])
         self.assertEqual({"MotionParam": 2}, sent[1]["Items"])
         self.assertEqual("received", errors.dispatch("read", {"_tool_name": "errors"})["state"])
+        self.assertEqual(100, native.request(100, 100)["PatrolDevice"]["Command"])
+        self.assertEqual(2, native.snapshot()["invalid_frames"])
 
     @patch.object(protocol.socket, "create_connection")
     def test_heartbeat_failure_invalidates_fault_reports_until_reconnect(self, connect):
@@ -604,14 +623,18 @@ class LynxM20LidarDeploymentTests(unittest.TestCase):
 
     def test_joint_stream_recovers_and_updates_both_outputs(self):
         nodes = self.nodes
+        nodes._joint_drops = {}
         nodes.skeleton_pub, raw = Mock(), Mock()
         nodes.streams["joints"] = dict(topic="/raw", skeleton_topic="/skeleton", robot_topic="/JOINTS_DATA")
         receive = nodes._callback("joints", raw, as_json=True, string_type=SimpleNamespace)
         with patch("builtins.print") as log:
             receive({})
-            receive({})
+            receive({"data": {"joints_data": [{"data_id": 3, "position": 1}]}})
             log.assert_called_once()
         nodes.skeleton_pub.publish.assert_not_called()
+        status = nodes.snapshot()["stream_status"]["joints"]
+        self.assertEqual("invalid", status["state"])
+        self.assertIsNone(status["skeleton_age_s"])
         for position in (0.3, 0.4):
             knee = {"name": "2", "position": position, "velocity": 0.5, "torque": -0.25, "motion_temp": 34}
             msg = {"data": {"joints_data": [knee, {"name": "1", "position": "bad"}]}}
@@ -622,7 +645,17 @@ class LynxM20LidarDeploymentTests(unittest.TestCase):
             self.assertIsNone(joints[1]["q"])
             self.assertAlmostEqual(math.radians(160) - position, joints[2]["q"])
             self.assertEqual((-0.5, 0.25, 34), (joints[2]["dq"], joints[2]["tau"], joints[2]["temperature"]))
-        self.assertEqual("fresh", nodes.snapshot()["stream_status"]["joints"]["state"])
+        for failed, other in ((nodes.skeleton_pub, raw), (raw, nodes.skeleton_pub)):
+            count = other.publish.call_count
+            failed.publish.side_effect = RuntimeError()
+            receive(msg)
+            failed.publish.side_effect = None
+            self.assertEqual(count + 1, other.publish.call_count)
+            self.assertEqual("publish_error", nodes.snapshot()["stream_status"]["joints"]["state"])
+        receive(msg)
+        status = nodes.snapshot()["stream_status"]["joints"]
+        self.assertEqual("fresh", status["state"])
+        self.assertIsNotNone(status["skeleton_age_s"])
         for topic in ("/raw", "/skeleton"):
             status = nodes._stream_status("joints", time.monotonic(), {topic: "failed"})
             self.assertEqual("publish_error", status["state"])

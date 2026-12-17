@@ -16,10 +16,31 @@ HEADER = struct.Struct("<4sHHB7x")
 
 def _protocol_int(value):
     """Accept decimal and space-separated hexadecimal fields from basic_server."""
-    if type(value) is int:
+    if type(value) is int and value >= 0:
         return value
-    text = "".join(str(value).split())
-    return int(text, 10 if text.isdecimal() else 16)
+    if isinstance(value, str):
+        text = value.strip()
+        if text.isdecimal():
+            return int(text)
+        if text.lower().startswith("0x"):
+            return int("".join(text.split()), 16)
+    raise ValueError("invalid basic_server integer")
+
+
+def fault_report_state(items):
+    if not isinstance(items, dict):
+        return "invalid"
+    try:
+        if _protocol_int(items.get("ErrorCode", 0)):
+            return "error"
+        if not isinstance(items.get("ErrorList"), list):
+            return "invalid"
+        for fault in items["ErrorList"]:
+            _protocol_int(fault["errorCode"])
+            _protocol_int(fault["component"])
+    except (KeyError, TypeError, ValueError):
+        return "invalid"
+    return "received"
 
 
 def encode_frame(message_id: int, message_type: int, command: int, items: dict | None = None) -> bytes:
@@ -54,6 +75,7 @@ def decode_frame(frame: bytes) -> tuple[int, dict]:
 class StreamDecoder:
     def __init__(self):
         self.buffer = bytearray()
+        self.invalid_frames = 0
 
     def feed(self, data: bytes) -> list[tuple[int, dict]]:
         if not data:
@@ -73,11 +95,18 @@ class StreamDecoder:
             total = HEADER.size + length
             if len(self.buffer) < total:
                 break
-            message_id, payload = decode_frame(bytes(self.buffer[:total]))
-            if not isinstance(payload, dict) or not isinstance(payload.get("PatrolDevice"), dict):
-                raise ValueError("invalid basic_server response")
-            frames.append((message_id, payload))
+            # Consume a complete frame even if its payload is bad. Keep adjacent replies.
+            frame = bytes(self.buffer[:total])
             del self.buffer[:total]
+            try:
+                message_id, payload = decode_frame(frame)
+                body = payload["PatrolDevice"]
+                body["Type"] = _protocol_int(body["Type"])
+                body["Command"] = _protocol_int(body["Command"])
+            except (KeyError, TypeError, ValueError, RecursionError):
+                self.invalid_frames += 1
+                continue
+            frames.append((message_id, payload))
         return frames
 
 
@@ -125,11 +154,6 @@ class BasicServerClient:
 
     def _remember(self, payload: dict, received_at: float | None = None) -> None:
         body = payload.get("PatrolDevice", {})
-        try:
-            body["Type"] = _protocol_int(body.get("Type"))
-            body["Command"] = _protocol_int(body.get("Command"))
-        except ValueError:
-            return
         key = f"{body.get('Type')}:{body.get('Command')}"
         with self._state_lock:
             if key == "1002:3":
@@ -184,7 +208,8 @@ class BasicServerClient:
     def snapshot(self) -> dict:
         with self._state_lock:
             latest = dict(self.latest)
-        return {"enabled": self.enabled, "host": self.host, "connected": self._tcp is not None, "last_error": self.last_error, "reports": latest}
+        return {"enabled": self.enabled, "host": self.host, "connected": self._tcp is not None,
+                "last_error": self.last_error, "invalid_frames": self._decoder.invalid_frames, "reports": latest}
 
     def _close_tcp(self):
         with self._tcp_lock:
