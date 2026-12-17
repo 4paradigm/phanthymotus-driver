@@ -1,19 +1,16 @@
 """Causal display-only EIS: background flow and optional calibrated gyro."""
-from __future__ import annotations
-
 import math
 from collections import deque
 
 import cv2
 import numpy as np
 
-try:
+if __package__:
+    from .camera_specs import intrinsic_matrix
     from .camera_translation import fit_depth_translation
-except ImportError:  # Flat /work modules in the Bumi image.
+else:  # Flat /work modules in the Bumi image.
+    from camera_specs import intrinsic_matrix
     from camera_translation import fit_depth_translation
-
-
-_GYRO_MAX_GAP_S = 0.1
 
 
 class GyroBuffer:
@@ -24,41 +21,36 @@ class GyroBuffer:
         if not math.isfinite(self.offset) or abs(self.offset) > 1:
             raise ValueError("imu_time_offset_s must be finite and within one second")
         self.samples = deque(maxlen=256)
-        self.rotation_status = "no_samples"
 
-    def add(self, stamp, angular_velocity):
-        try:
-            values = np.array(angular_velocity, dtype=float)
-            stamp = float(stamp)
-        except (TypeError, ValueError):
-            return False
-        if (values.shape != (3,) or not np.isfinite(values).all()
-                or not math.isfinite(stamp) or np.linalg.norm(values) > 30
-                or (self.samples and stamp <= self.samples[-1][0])):
-            return False
-        self.samples.append((stamp, values))
-        return True
+    def extend(self, samples):
+        # Rates are already in RGB axes. Rounding to ns can collapse adjacent stamps.
+        for sample in samples:
+            try:
+                stamp, rate = sample
+                rate = np.asarray(rate, dtype=float)
+                if (isinstance(stamp, (float, int)) and 0 < stamp < math.inf
+                        and (not self.samples or stamp > self.samples[-1][0])
+                        and rate.shape == (3,) and np.linalg.norm(rate) <= 30):
+                    self.samples.append((stamp, rate))
+            except (TypeError, ValueError, OverflowError):
+                continue
 
     def rotation(self, begin, end):
-        """Previous-image to current-image rotation; extrapolate at most 50 ms."""
+        """Return image rotation and status, extrapolating at most 50 ms."""
         begin, end = begin - self.offset, end - self.offset
         if not self.samples:
-            self.rotation_status = "no_samples"
-            return None
+            return None, "no_samples"
         if not 0 < end-begin <= 0.5 or begin < self.samples[0][0]:
-            self.rotation_status = "outside_history"
-            return None
+            return None, "outside_history"
         if end > self.samples[-1][0]+0.05:
-            self.rotation_status = "late_sample"
-            return None
+            return None, "late_sample"
         stamps, rates = zip(*self.samples)
         times = np.asarray(stamps)
         window = slice(np.searchsorted(times, begin, side="right")-1,
                        np.searchsorted(times, end, side="left")+1)
         times = times[window]
-        if np.any(np.diff(times) > _GYRO_MAX_GAP_S):
-            self.rotation_status = "sample_gap"
-            return None
+        if np.any(np.diff(times) > .1):
+            return None, "sample_gap"
         rates = np.asarray(rates[window])
         knots = np.r_[begin, times[(times > begin) & (times < end)], end]
         omega = np.column_stack([np.interp(knots, times, rates[:, axis]) for axis in range(3)])
@@ -67,8 +59,7 @@ class GyroBuffer:
             # Gyro is camera motion; image rays rotate in the opposite direction.
             delta = -0.5*(omega[index]+omega[index+1])*dt
             rotation = cv2.Rodrigues(delta)[0] @ rotation
-        self.rotation_status = "available"
-        return rotation
+        return rotation, "available"
 
 
 class CameraStabilizer:
@@ -87,51 +78,28 @@ class CameraStabilizer:
         self._stamp = self._capture_stamp = self._imu_stamp = None
         self._window = None
         self._clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
-        self._reset()
-        self.status = {"mode": "rgb"}
-
-    def _reset(self):
-        self._correction = self._rotation = np.eye(3)
-        self._zoom = 1.0
-        self._crop_limited = self._depth_used = False
-        self._background_mask = None
-        self._accepted_gyro = self._gyro_step = None
-        self._last_gyro_support = -math.inf
         self._imu_recent = deque(maxlen=60)
         self._pan_history = deque(maxlen=60)
-        self._pan_follow = False
-        self._quiet_s = 0.
-        self._depth_motion = False
+        self.status = {"mode": "rgb"}
 
     def reset_imu(self):
         """Discard inertial history without changing the visual path or crop."""
         self.gyro.samples.clear()
-        self.gyro.rotation_status = "no_samples"
         self._imu_stamp = None
-        self._accepted_gyro = self._gyro_step = None
         self._last_gyro_support = -math.inf
         self._imu_recent.clear()
 
-    def add_camera_imu(self, samples):
-        """RealSenseCapture already maps rates into RGB axes and checks clocks."""
-        accepted = 0
-        for sample in samples:
-            try:
-                stamp = sample["stamp_ns"]
-                if type(stamp) is int and stamp > 0:
-                    accepted += self.gyro.add(stamp / 1e9, sample["angular_vel"])
-            except (KeyError, TypeError, ValueError, OverflowError):
-                continue
-        return accepted
-
-    @staticmethod
-    def _tracking_scale(width):
-        return min(1., 320./width)
-
-    def _prepare_camera(self, shape):
+    def _prepare_camera(self, shape, ratio):
+        self._shape = shape
+        self._correction = self._rotation = np.eye(3)
+        self._zoom, self._quiet_s = 1., 0.
+        self._crop_limited = False
+        self._last_gyro_support = -math.inf
+        self._imu_recent.clear()
+        self._pan_history.clear()
         h, w = shape
         intr = self._intrinsics
-        fx, fy, cx, cy = (intr.get(key) for key in ("fx", "fy", "ppx", "ppy"))
+        matrix = intrinsic_matrix(intr)
         try:
             coeffs = np.asarray(intr.get("coeffs", [0.]*5), dtype=float)
             valid_coeffs = coeffs.shape == (5,) and np.isfinite(coeffs).all()
@@ -140,33 +108,28 @@ class CameraStabilizer:
         self._lens_model = str(intr.get("model", "none")).rsplit(".", 1)[-1]
         distorted = valid_coeffs and np.any(np.abs(coeffs) > 1e-9)
         self._calibrated_k = (
-            all(isinstance(v, (float, int)) and not isinstance(v, bool)
-                and math.isfinite(v) for v in (fx, fy, cx, cy))
-            and fx > 0 and fy > 0
-            and intr.get("width") == w and intr.get("height") == h
+            matrix is not None and intr.get("width") == w and intr.get("height") == h
             and valid_coeffs
             and ((not distorted and self._lens_model == "none") or self._lens_model in
                  ("brown_conrady", "inverse_brown_conrady", "modified_brown_conrady")))
         self._distortion = coeffs if self._calibrated_k and distorted else None
-        if not self._calibrated_k:
-            # Pixel-plane roll only; never use guessed focal lengths for gyro.
-            fx, fy, cx, cy = 1., 1., (w-1)/2, (h-1)/2
-        self._k = np.array([[fx, 0, cx], [0, fy, cy], [0, 0, 1.]])
+        self._center = np.array([(w-1)/2, (h-1)/2])
+        # Without calibration only pixel-plane roll is usable.
+        self._k = (np.reshape(matrix, (3, 3)) if self._calibrated_k else
+                   np.array([[1., 0., self._center[0]], [0., 1., self._center[1]], [0., 0., 1.]]))
         self._ki = np.linalg.inv(self._k)
-        ratio = self._tracking_scale(w)
         downsample = np.diag([ratio, ratio, 1.])
         downsample[:2, 2] = (ratio-1)/2
         self._tracking_k = downsample @ self._k
         self._tracking_ki = np.linalg.inv(self._tracking_k)
-        self._center = np.array([(w-1)/2, (h-1)/2, 1.])
-        self._corners = np.array([[0, 0, 1], [w-1, 0, 1],
-                                  [0, h-1, 1], [w-1, h-1, 1.]])
-        self._corner_offsets = self._corners-self._center
+        self._corners = np.array([[0., 0.], [w-1, 0], [0, h-1], [w-1, h-1]])
+        # Display zoom stays fixed from the first correction until a visual reset.
+        self._crop = np.diag([self._ZOOM, self._ZOOM, 1.])
+        self._crop[:2, 2] = (1-self._ZOOM)*self._center
         # Cubic interpolation needs two source pixels, without invented borders.
         self._planes = np.array([[1, 0, -2], [-1, 0, w-3], [0, 1, -2],
                                  [0, -1, h-3], [0, 0, 1.]])
-        self._lens_edges, self._lens_grid = {}, None
-        self._rest_grid = None
+        self._edges, self._lens_grid, self._rest_grid = {}, None, None
         self._render_key = self._render_map = self._crop_map = None
         if self._distortion is not None:
             # Distorted borders need more than the four corners.
@@ -212,13 +175,8 @@ class CameraStabilizer:
         return np.column_stack(((x*radial+2*p1*tx*ty+p2*(r2+2*tx*tx))*fx+cx,
                                 (y*radial+p1*(r2+2*ty*ty)+2*p2*tx*ty)*fy+cy))
 
-    def _crop_pixels(self, pixels, zoom=None):
-        return self._center[:2]+(pixels-self._center[:2])/(zoom or self._zoom)
-
-    def _crop_matrix(self):
-        crop = np.diag([self._zoom, self._zoom, 1.])
-        crop[:2, 2] = (1-self._zoom)*self._center[:2]
-        return crop
+    def _crop_pixels(self, pixels, zoom=_ZOOM):
+        return self._center+(pixels-self._center)/zoom
 
     def _render(self, color, matrix):
         self._map_cached = False
@@ -226,34 +184,32 @@ class CameraStabilizer:
             self._render_path = "passthrough"
             return color
         h, w = color.shape[:2]
-        crop = self._crop_matrix()
         # Cache maps only. Every new image is sampled exactly once.
-        if np.array_equal(matrix, crop):
+        if np.array_equal(matrix, self._crop):
             self._render_path = "crop"
-            self._map_cached = self._crop_map is not None and self._crop_map[0] == self._zoom
+            self._map_cached = self._crop_map is not None
             if not self._map_cached:
                 pixels = np.stack(np.indices((h, w), dtype=np.float32)[::-1], axis=-1)
-                self._crop_map = self._zoom, self._crop_pixels(pixels).astype(np.float32)
-            return cv2.remap(color, self._crop_map[1], None, cv2.INTER_CUBIC)
+                self._crop_map = self._crop_pixels(pixels).astype(np.float32)
+            return cv2.remap(color, self._crop_map, None, cv2.INTER_CUBIC)
         if self._distortion is None:
             self._render_path = "perspective"
             return cv2.warpPerspective(color, matrix, (w, h), flags=cv2.INTER_CUBIC)
         self._render_path = "lens_remap"
-        key = (h, w, self._zoom, matrix.tobytes())
+        key = matrix.tobytes()
         if key == self._render_key:
             self._map_cached = True
             return cv2.remap(color, self._render_map, None, cv2.INTER_CUBIC)
         step = 8
-        if self._lens_grid is None or self._lens_grid[0] != self._zoom:
+        if self._lens_grid is None:
             # Half-pixel alignment makes resize reproduce affine maps at the edges.
             gh, gw = math.ceil(h/step)+2, math.ceil(w/step)+2
             y, x = (np.indices((gh, gw))-.5)*step-.5
             pixels = self._crop_pixels(np.c_[x.ravel(), y.ravel()])
-            rays = self._undistort(pixels).astype(np.float32).reshape(-1, 1, 2)
-            self._lens_grid = self._zoom, rays, gh, gw
-        _, rays, gh, gw = self._lens_grid
-        projected = cv2.perspectiveTransform(rays, np.linalg.inv(matrix) @ crop).reshape(-1, 2)
-        grid = self._distort(projected, dtype=np.float32).reshape(gh, gw, 2)
+            self._lens_grid = self._undistort(pixels).astype(np.float32).reshape(gh, gw, 2)
+        gh, gw = self._lens_grid.shape[:2]
+        projected = cv2.perspectiveTransform(self._lens_grid, np.linalg.inv(matrix) @ self._crop)
+        grid = self._distort(projected.reshape(-1, 2), dtype=np.float32).reshape(gh, gw, 2)
         source = cv2.resize(grid, (gw*step, gh*step))[step:step+h, step:step+w].copy()
         np.clip(source[:, :, 0], 2., w-3., out=source[:, :, 0])
         np.clip(source[:, :, 1], 2., h-3., out=source[:, :, 1])
@@ -271,7 +227,7 @@ class CameraStabilizer:
             far = cv2.medianBlur(depth, 3) >= threshold
             mask = cv2.erode(far.astype(np.uint8)*255, np.ones((23, 23), np.uint8))
             mask[~valid] = 0
-        self._background_mask = mask
+        self._masked = mask is not None
         points = []
         for row, col in np.ndindex(3, 4):
             x, y = col*w//4, row*h//3
@@ -284,8 +240,8 @@ class CameraStabilizer:
         if len(points) == 12 and min(map(len, points)) >= 12:
             points = [cell[:12] for cell in points]
         enough = sum(map(len, points)) >= 20
-        self._depth_used = mask is not None and enough
-        if mask is None and not enough:
+        self._depth_used = self._masked and enough
+        if not self._masked and not enough:
             return cv2.goodFeaturesToTrack(self._previous, 150, .01, 8)
         return np.concatenate(points) if points else None
 
@@ -333,7 +289,7 @@ class CameraStabilizer:
             if compensation is not None:
                 return np.array([*compensation/ratio, 0.])
         rotation = cv2.Rodrigues(np.array([0., 0., angle]))[0]
-        full_center = self._center[None, :2]
+        full_center = self._center[None]
         residual = shift/ratio - (self._project(self._k @ rotation @ self._ki, full_center)[0]
                                    - full_center[0])
         return np.array([*residual, angle])
@@ -397,7 +353,7 @@ class CameraStabilizer:
 
     def _translation(self, gray, ratio):
         # Global phase cannot distinguish near foreground or undo lens distortion.
-        if self._background_mask is not None or self._distortion is not None:
+        if self._masked or self._distortion is not None:
             return None
         if min(self._previous.std(), gray.std()) < 5:
             return None
@@ -428,32 +384,30 @@ class CameraStabilizer:
 
     def _bounded_transform(self, rotation, shift):
         requested = self._matrix(rotation, shift)
-        displacement = self._project(requested, self._corners[:, :2])-self._corners[:, :2]
-        if self._zoom == 1 and np.max(np.abs(displacement)) <= 0.25:
-            identity = np.eye(3)
-            self._crop_limited = False
-            return identity, identity, identity
-        self._zoom = self._ZOOM
+        if self._zoom == 1:
+            if np.max(np.abs(self._project(requested, self._corners)-self._corners)) <= 0.25:
+                identity = np.eye(3)
+                return identity, identity, identity
+            self._zoom = self._ZOOM
 
         def fits(inverse, translation, zoom):
+            if zoom not in self._edges:
+                distorted = self._distortion is not None
+                edge = self._crop_pixels(self._border if distorted else self._corners, zoom)
+                self._edges[zoom] = self._undistort(edge) if distorted else edge
+            edge = self._edges[zoom]-translation
             if self._distortion is not None:
-                if zoom not in self._lens_edges:
-                    pixels = self._crop_pixels(self._border, zoom)
-                    self._lens_edges[zoom] = self._undistort(pixels)
-                rays = np.c_[self._lens_edges[zoom]-translation,
-                             np.ones(len(self._border))] @ inverse.T
+                rays = np.c_[edge, np.ones(len(edge))] @ inverse.T
                 if not np.all(rays[:, 2] > 1e-7):
                     return False
-                source = rays[:, :2]/rays[:, 2:]
-                source = self._distort(source)
+                source = self._distort(rays[:, :2]/rays[:, 2:])
                 return (np.isfinite(source).all() and np.all(source >= 2)
                         and np.all(source <= [self._shape[1]-3, self._shape[0]-3]))
-            corners = self._center + self._corner_offsets/zoom
-            rays = (corners[:, :2]-translation) @ inverse[:, :2].T + inverse[:, 2]
+            rays = edge @ inverse[:, :2].T + inverse[:, 2]
             return np.all(rays @ self._planes.T >= 1e-7)
 
         full_inverse = self._k @ rotation.T @ self._ki
-        requested_center = self._project(requested, self._center[None, :2])[0]
+        requested_center = self._project(requested, self._center[None])[0]
 
         def fraction(allowed):
             low, high = 0., 1.
@@ -474,7 +428,7 @@ class CameraStabilizer:
                 scale = fraction(lambda t: fits(self._k @ cv2.Rodrigues(-angles*t)[0] @ self._ki, shift*t, zoom))
                 reduced, translation = cv2.Rodrigues(angles*scale)[0], shift*scale
             inverse = self._k @ reduced.T @ self._ki
-            target = requested_center-self._project(self._k @ reduced @ self._ki, self._center[None, :2])[0]
+            target = requested_center-self._project(self._k @ reduced @ self._ki, self._center[None])[0]
             # Recover each axis independently within the remaining border margin.
             for axis in range(2):
                 candidate = translation.copy()
@@ -493,7 +447,7 @@ class CameraStabilizer:
         correction, state_rotation = requested, rotation
         if not fits(full_inverse, shift, self._STATE_ZOOM):
             correction, state_rotation = bounded(self._STATE_ZOOM)
-        return self._crop_matrix() @ display, correction, state_rotation
+        return self._crop @ display, correction, state_rotation
 
     def _pan_release(self, dx, correction, dt):
         """Follow sustained horizontal motion without spending the whole crop."""
@@ -535,14 +489,14 @@ class CameraStabilizer:
         step = self._matrix(step_rotation, motion[:2])
         prior = self._correction @ np.linalg.inv(step)
         rotation = self._rotation @ step_rotation.T
-        center = self._center[None, :2]
+        center = self._center[None]
         target = self._project(prior, center)[0]
         shift = target-self._project(self._k @ rotation @ self._ki, center)[0]
         keep, vertical = math.exp(-dt/self._SMOOTHING_S), math.exp(-dt/self._VERTICAL_SMOOTHING_S)
         angles = cv2.Rodrigues(rotation)[0].ravel()*[vertical, keep, keep]
         release = 0.
         if tracked:
-            corners = self._corners[:, :2]
+            corners = self._corners
             quiet = np.max(np.linalg.norm(self._project(step, corners)-corners, axis=1)) < 0.15
             if quiet and observed_gyro is not None:
                 angular_flow = self._project(self._k @ observed_gyro @ self._ki, corners)-corners
@@ -562,7 +516,7 @@ class CameraStabilizer:
         """Snap subpixel corrections to the cache only after verified rest."""
         if self._quiet_s < 0.25 or self._zoom == 1.:
             return matrix
-        if self._rest_grid is None or self._rest_grid[0] != self._zoom:
+        if self._rest_grid is None:
             h, w = self._shape
             y, x = np.meshgrid(np.linspace(0, h-1, 7), np.linspace(0, w-1, 9))
             pixels = np.column_stack((x.ravel(), y.ravel()))
@@ -570,21 +524,20 @@ class CameraStabilizer:
                 pixels = np.concatenate((pixels, self._border))
             crop_pixels = self._crop_pixels(pixels)
             rays = self._undistort(crop_pixels) if self._distortion is not None else pixels
-            self._rest_grid = (self._zoom, crop_pixels, rays)
-        _, crop_pixels, rays = self._rest_grid
-        crop = self._crop_matrix()
+            self._rest_grid = crop_pixels, rays
+        crop_pixels, rays = self._rest_grid
         if self._distortion is None:
             source = self._project(np.linalg.inv(matrix), rays)
         else:
-            source = self._distort(self._project(np.linalg.inv(matrix) @ crop, rays))
+            source = self._distort(self._project(np.linalg.inv(matrix) @ self._crop, rays))
         if np.max(np.linalg.norm(source-crop_pixels, axis=1)) < 0.05:
-            return crop
+            return self._crop
         return matrix
 
     def process(self, color, depth, stamp, *, capture_stamp=None, imu_stamp=None):
         """Return same-sized BGR preview, leaving input RGB-D untouched."""
         h, w = color.shape[:2]
-        ratio = self._tracking_scale(w)
+        ratio = min(1., 320./w)
         gray = cv2.resize(cv2.cvtColor(color, cv2.COLOR_BGR2GRAY),
                           (round(w*ratio), round(h*ratio)), interpolation=cv2.INTER_AREA)
         gray = self._clahe.apply(gray)
@@ -605,15 +558,12 @@ class CameraStabilizer:
         motion, model = None, "none"
         imu_frame = "no_history" if has_gyro else "no_samples"
         if not continuous:
-            self._shape = (h, w)
-            self._prepare_camera(self._shape)
-            self._reset()
+            self._prepare_camera((h, w), ratio)
         else:
             if has_gyro and not self._calibrated_k:
                 imu_frame = "no_intrinsics"
             elif has_gyro and self._imu_stamp is not None:
-                self._gyro_step = self.gyro.rotation(self._imu_stamp, imu_stamp)
-                imu_frame = self.gyro.rotation_status
+                self._gyro_step, imu_frame = self.gyro.rotation(self._imu_stamp, imu_stamp)
             observed_gyro = self._gyro_step
             try:
                 motion = self._motion(gray, ratio, capture_stamp)

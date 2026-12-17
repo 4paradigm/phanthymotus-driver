@@ -1,4 +1,4 @@
-"""One D435i pipeline. Only globally timed gyro data can assist RGB preview."""
+"""Optional D435i gyro for preview. RGB-D owns the pipeline and clock settings."""
 import math
 import threading
 from collections import deque
@@ -6,21 +6,23 @@ from collections import deque
 import numpy as np
 
 
-class RealSenseCapture:
-    """Keep RGB-D on the SDK's synchronous pipeline and its native clock settings.
+if __package__:
+    from .camera_specs import frame_time
+else:
+    from camera_specs import frame_time
 
-    Only the optional motion sensor uses a callback. Never request global time
-    on the video sensors: those settings also affect navigation and odometry.
-    """
+
+class CameraMotion:
+    """Only gyro frames use a callback. Never change the video timestamp domain."""
     _NATIVE = ('hardware_clock', 'global_time')
     _ERRORS = (AttributeError, RuntimeError, TypeError, ValueError, OverflowError)
     _HISTORY, _MAX_GAP = 2., .25
 
-    def __init__(self, rs):
-        self.rs, self.pipeline = rs, rs.pipeline()
+    def __init__(self, rs, profile):
+        self.rs, self._profile = rs, profile
         self._lock = threading.Lock()
         self._samples = deque(maxlen=1024)
-        self._sensor = self._profile = self._rotation = None
+        self._sensor = self._rotation = None
         self._fallback = 'gyro_unavailable'
         self._clear_epoch()
         self.motion_status = self._status('not_started')
@@ -32,15 +34,6 @@ class RealSenseCapture:
     def _status(self, cause):
         return dict(imu_source='d435i' if self.gyro_enabled else 'none', imu_capture=cause,
                     imu_domain=self._domain or 'unknown', imu_clock='sdk_default')
-
-    def start(self):
-        if self._profile is None:
-            rs = self.rs
-            config = rs.config()
-            config.enable_stream(rs.stream.color, 640, 480, rs.format.bgr8, 30)
-            config.enable_stream(rs.stream.depth, 640, 480, rs.format.z16, 30)
-            self._profile = self.pipeline.start(config)
-        return self._profile
 
     def set_gyro(self, enabled):
         if not enabled:
@@ -87,15 +80,6 @@ class RealSenseCapture:
                 except RuntimeError:
                     pass
 
-    def stop_video(self):
-        """The capture loop owns video. The preview worker owns the gyro."""
-        if self._profile is not None:
-            self._profile = None
-            self.pipeline.stop()
-
-    def wait_for_frames(self, timeout_ms=1000):
-        return self.pipeline.wait_for_frames(timeout_ms=timeout_ms)
-
     def _clear_samples(self):
         self._samples.clear()
         self._last_gyro = None
@@ -107,10 +91,11 @@ class RealSenseCapture:
 
     @staticmethod
     def _time(frame):
-        stamp = float(frame.get_timestamp())/1000
+        ms, domain = frame_time(frame)
+        stamp = ms/1000
         if not 0 < stamp < 1e11:
             raise ValueError('invalid capture timestamp')
-        return stamp, str(frame.get_frame_timestamp_domain()).rsplit('.', 1)[-1].lower()
+        return stamp, domain.lower()
 
     def _on_frame(self, frame):
         try:
@@ -138,7 +123,7 @@ class RealSenseCapture:
                         return
                     if stamp-self._last_gyro > self._MAX_GAP:
                         self._clear_samples()
-                self._samples.append((stamp, (self._rotation @ rate).tolist()))
+                self._samples.append((stamp, self._rotation @ rate))
                 self._last_gyro = stamp
         except self._ERRORS:
             return
@@ -186,9 +171,9 @@ class RealSenseCapture:
             else:
                 for t, rate in self._samples:
                     if stamp-self._HISTORY <= t <= stamp+self._MAX_GAP:
-                        packets.append(dict(stamp_ns=max(1, round(t*1e9)), angular_vel=rate))
+                        packets.append((max(1, round(t*1e9))/1e9, rate))
                     elif t > stamp+self._MAX_GAP:
-                        self._last_gyro = packets[-1]['stamp_ns']/1e9 if packets else None
+                        self._last_gyro = packets[-1][0] if packets else None
                 cause = 'ready' if packets else 'gyro_pending'
             self._samples.clear()
             if cause not in ('ready', 'gyro_pending'):

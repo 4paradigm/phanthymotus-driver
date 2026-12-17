@@ -132,14 +132,15 @@ SPECS = {
 # it also stays in `docker logs`, which is where somebody debugging a wrong
 # field of view will look first.
 INTRINSICS_MARKER = "[camera_subprocess] INTRINSICS "
+STABILIZATION_MARKER = "[camera_subprocess] STABILIZATION "
 
 # Tool → RealSense stream whose static geometry it preserves. The preview
 # deliberately has no entry: raw intrinsics do not describe its dynamic warp.
 _STREAM_OF_TOOL = {"camera": "color", "depth": "depth"}
 
 
-def parse_intrinsics_line(line: str) -> dict:
-    """The intrinsics out of a forwarded log line, or `{}`.
+def parse_camera_line(line: str, marker: str) -> dict:
+    """A camera payload from a forwarded log line, or `{}`.
 
     Returns `{}` for anything unparseable rather than raising: this runs on the
     thread that forwards the camera's stdout, and a malformed line must not take
@@ -149,14 +150,26 @@ def parse_intrinsics_line(line: str) -> dict:
 
     if not isinstance(line, str):
         return {}
-    index = line.find(INTRINSICS_MARKER)
+    index = line.find(marker)
     if index < 0:
         return {}
     try:
-        payload = json.loads(line[index + len(INTRINSICS_MARKER):])
+        payload = json.loads(line[index + len(marker):])
     except Exception:                                         # noqa: BLE001
         return {}
     return payload if isinstance(payload, dict) else {}
+
+
+def parse_intrinsics_line(line: str) -> dict:
+    return parse_camera_line(line, INTRINSICS_MARKER)
+
+
+def intrinsic_matrix(intrinsics):
+    """Return row-major RGB intrinsics for both declaration and preview projection."""
+    fx, fy, cx, cy = (intrinsics.get(k) for k in ('fx', 'fy', 'ppx', 'ppy'))
+    if (all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+            for v in (fx, fy, cx, cy)) and fx > 0 and fy > 0):
+        return [float(fx), 0., float(cx), 0., float(fy), float(cy), 0., 0., 1.]
 
 
 def _from_intrinsics(spec: dict, intrinsics: dict) -> dict:
@@ -171,14 +184,9 @@ def _from_intrinsics(spec: dict, intrinsics: dict) -> dict:
     """
     width = intrinsics.get("width")
     height = intrinsics.get("height")
-    fx = intrinsics.get("fx")
-    fy = intrinsics.get("fy")
-    ppx = intrinsics.get("ppx")
-    ppy = intrinsics.get("ppy")
-    if not all(isinstance(v, (int, float)) and not isinstance(v, bool)
-               for v in (width, height, fx, fy, ppx, ppy)):
-        return {}
-    if not (width > 0 and height > 0 and fx > 0 and fy > 0):
+    matrix = intrinsic_matrix(intrinsics)
+    if matrix is None or not all(isinstance(v, (int, float)) and not isinstance(v, bool)
+                                 and v > 0 for v in (width, height)):
         return {}
 
     coeffs = intrinsics.get("coeffs") or []
@@ -207,9 +215,7 @@ def _from_intrinsics(spec: dict, intrinsics: dict) -> dict:
         "height": int(height),
         "distortion_model": model,
         "D": coeffs or None,
-        "K": [float(fx), 0.0, float(ppx),
-              0.0, float(fy), float(ppy),
-              0.0, 0.0, 1.0],
+        "K": matrix,
         "half_fov_rad": None,
         "half_fov_v_rad": None,
         "source": "derived-from-K",
@@ -227,10 +233,14 @@ DEFAULT_CAMERA_TO_BODY = {
 }
 
 
+def frame_time(frame):
+    """SDK milliseconds and clock domain, before any host-time mapping."""
+    return float(frame.get_timestamp()), str(frame.get_frame_timestamp_domain()).rsplit(".", 1)[-1]
+
+
 def _convert_frame(frame, clock_map, received_ns: int) -> int:
     """Map a RealSense frame's source timestamp (ms) into `host_realtime` ns."""
-    source_ms = float(frame.get_timestamp())
-    domain = str(frame.get_frame_timestamp_domain()).rsplit(".", 1)[-1]
+    source_ms, domain = frame_time(frame)
     return clock_map.convert(source_ms, domain, received_ns)
 
 

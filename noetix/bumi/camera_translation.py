@@ -10,16 +10,15 @@ def _supported(rays, depth):
             and np.linalg.eigvalsh(np.cov(xy.T))[0] >= .0008)
 
 
-def fit_depth_translation(old, new, depth, k, rotation, *, reference_errors=None, max_error_px=1.25):
+def fit_depth_translation(old, new, depth, k, rotation, *, reference_errors=None):
     """Use undistorted pixels. Only the model with reference errors can authorize the gyro."""
     try:
         old, new, depth, k, rotation = (np.asarray(a, float) for a in (old, new, depth, k, rotation))
         ref = None if reference_errors is None else np.asarray(reference_errors, float)
-        limit = float(max_error_px)
     except (TypeError, ValueError, OverflowError):
         return None
     if (old.ndim != 2 or old.shape[1] != 2 or new.shape != old.shape or depth.shape != (len(old),)
-            or (ref is not None and ref.shape != depth.shape) or not 0 < limit < np.inf
+            or (ref is not None and ref.shape != depth.shape)
             or k.shape != (3, 3) or not np.isfinite(k).all() or min(k[0, 0], k[1, 1]) <= 0
             or not np.allclose(k[2], [0, 0, 1], atol=1e-9) or rotation.shape != (3, 3)
             or not np.isfinite(rotation).all() or not np.allclose(rotation.T @ rotation, np.eye(3), atol=1e-5)
@@ -29,7 +28,7 @@ def fit_depth_translation(old, new, depth, k, rotation, *, reference_errors=None
     if ref is not None:
         valid &= np.isfinite(ref) & (ref >= 0)
     z, observed = depth[valid], new[valid]
-    n = len(z)
+    n, limit = len(z), 1.25
     if n < 12:
         return None
     try:
@@ -60,11 +59,11 @@ def fit_depth_translation(old, new, depth, k, rotation, *, reference_errors=None
         projected = moved @ k.T
         xy = np.full_like(projected[..., :2], np.nan)
         np.divide(projected[..., :2], projected[..., 2:], out=xy, where=moved[..., 2:] > 1e-5)
-        return np.where(moved[..., 2] > 1e-5, np.linalg.norm(xy-observed, axis=-1), np.inf), xy
+        return np.where(moved[..., 2] > 1e-5, np.linalg.norm(xy-observed, axis=-1), np.inf)
 
     # Skip RANSAC on clean frames. Otherwise batch the same 48 deterministic triplets.
     initial = solve(slice(None))
-    residual = errors(initial)[0] if initial is not None else np.full(n, np.inf)
+    residual = errors(initial) if initial is not None else np.full(n, np.inf)
     best = residual < limit
     if not best.all() or np.median(residual) >= .25:
         rng = np.random.default_rng(217)
@@ -79,7 +78,7 @@ def fit_depth_translation(old, new, depth, k, rotation, *, reference_errors=None
         except np.linalg.LinAlgError:
             proposals = np.array([t for t in map(solve, samples) if t is not None])
         if len(proposals):
-            candidates = np.vstack((residual, errors(proposals)[0]))
+            candidates = np.vstack((residual, errors(proposals)))
             inliers = candidates < limit
             costs = np.minimum(candidates, limit).sum(axis=1)
             best = inliers[np.lexsort((costs, -inliers.sum(axis=1)))[0]]
@@ -92,7 +91,7 @@ def fit_depth_translation(old, new, depth, k, rotation, *, reference_errors=None
         translation = solve(best)
         if translation is None:
             return None
-        residual, predicted = errors(translation)
+        residual = errors(translation)
         updated = residual < limit
         if iteration == 3 or np.array_equal(best, updated):
             best &= updated
@@ -101,10 +100,10 @@ def fit_depth_translation(old, new, depth, k, rotation, *, reference_errors=None
     if best.sum() < minimum or (not best.all() and not _supported(rays[best], z[best])):
         return None
     error = float(np.median(residual[best]))
-    reference = None if ref is None else float(np.median(ref[valid][best]))
-    if reference is not None and (error > .8*reference or reference-error < .1):
-        return None
-    inliers, pixels = np.zeros(len(old), bool), np.full_like(old, np.nan)
-    inliers[valid], pixels[valid] = best, predicted
-    return dict(translation=translation*scale, predicted=pixels, inliers=inliers,
-                error_px=error, reference_error_px=reference)
+    if ref is not None:
+        reference = np.median(ref[valid][best])
+        if error > .8*reference or reference-error < .1:
+            return None
+    inliers = np.zeros(len(old), bool)
+    inliers[valid] = best
+    return dict(translation=translation*scale, inliers=inliers, error_px=error)

@@ -63,7 +63,7 @@ def test_turn_retains_speed_and_damps_shake(fps, gyro):
         if gyro:
             while sample/200 <= t:
                 rate = speed+amp*freq*math.cos(freq*sample/200)
-                st.add_camera_imu([dict(stamp_ns=100_000_000_000+sample*5_000_000, angular_vel=[0, -rate, 0])])
+                st.gyro.extend([(100.+sample/200, [0, -rate, 0])])
                 sample += 1
         else:
             st.reset_imu()
@@ -104,7 +104,7 @@ def test_single_pass_distorted_crop_and_bounds(model, size, monkeypatch):
         cropped = st._center[:2]+(pixels-st._center[:2])*.88
         rays = st._undistort(cropped)
         np.testing.assert_allclose(st._distort(rays), cropped, atol=1e-5)
-        dense = st._distort(st._project(np.linalg.inv(matrix) @ st._crop_matrix(), rays))
+        dense = st._distort(st._project(np.linalg.inv(matrix) @ st._crop, rays))
         assert np.max(np.abs(source-dense)) < .02
     assert len(maps) == 4
 
@@ -112,7 +112,7 @@ def test_single_pass_distorted_crop_and_bounds(model, size, monkeypatch):
 @pytest.mark.parametrize('direction', [-1, 0, 1])
 def test_only_visually_verified_gyro_bridges_short_dropouts(direction, monkeypatch):
     st, base = CameraStabilizer(INTR), texture()
-    st.add_camera_imu([dict(stamp_ns=100_000_000_000+i*5_000_000, angular_vel=[0, .3, 0]) for i in range(81)])
+    st.gyro.extend((100.+i/200, [0, .3, 0]) for i in range(81))
     for i in (0, 1, 2, 12):
         if i == 2:
             monkeypatch.setattr(st, '_motion', lambda *args: None)

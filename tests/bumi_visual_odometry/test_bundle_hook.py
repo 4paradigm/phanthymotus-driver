@@ -36,11 +36,9 @@ def capture(monkeypatch):
     monkeypatch.setattr(device.time, 'time_ns', lambda: 2_000_000_000 + 33_000_000*state.iterations)
 
     class PreviewWorker(device._CameraPreviewWorker):
-        def __init__(self, *args, publish, **kwargs):
-            def record(*args):
-                publish(*args)
-                state.done.set()
-            super().__init__(*args, publish=record, **kwargs)
+        def _report(self, *args):
+            super()._report(*args)
+            state.done.set()
 
         def submit(self, *args, **kwargs):
             state.done.clear()
@@ -60,15 +58,12 @@ def capture(monkeypatch):
         return NS(get_color_frame=lambda: frame(raw.color, getattr(state, 'color_ms', ms)) if raw.color else None,
                   get_depth_frame=lambda: frame(raw.depth, getattr(state, 'depth_ms', ms)))
 
-    class RealSenseCapture:
+    class CameraMotion:
         gyro_enabled = False
         motion_status = {'imu_source': 'd435i'}
 
-        def __init__(self, rs):
-            self.pipeline = self
-
-        def start(self):
-            pass
+        def __init__(self, rs, profile):
+            assert profile is state.profile
 
         def set_gyro(self, enabled):
             self.gyro_enabled = enabled
@@ -79,11 +74,13 @@ def capture(monkeypatch):
             self.visual_stamp = color.get_timestamp()/1000
             return self.visual_stamp-.008, [state.iterations], False
 
-        def get_active_profile(self):
+    class Pipeline:
+        def start(self, config):
+            state.starts.append(config)
             intr = NS(width=640, height=480, fx=600., fy=601., ppx=320., ppy=240.,
                       model='distortion.brown_conrady', coeffs=[0.]*5)
-            return NS(get_stream=lambda stream: NS(
-                as_video_stream_profile=lambda: NS(intrinsics=intr)))
+            state.profile = NS(get_stream=lambda stream: NS(as_video_stream_profile=lambda: NS(intrinsics=intr)))
+            return state.profile
 
         def wait_for_frames(self, timeout_ms):
             state.iterations += 1
@@ -94,7 +91,7 @@ def capture(monkeypatch):
             state.source = frames()
             return state.source
 
-        def stop_video(self):
+        def stop(self):
             state.stopped = True
 
     def align(source):
@@ -102,9 +99,12 @@ def capture(monkeypatch):
         state.registered = frames()
         return state.registered
 
-    monkeypatch.setitem(sys.modules, 'pyrealsense2', NS(stream=NS(color='color', depth='depth'),
+    state.starts, state.streams = [], []
+    config = NS(enable_stream=lambda *args: state.streams.append(args))
+    monkeypatch.setitem(sys.modules, 'pyrealsense2', NS(pipeline=Pipeline, config=lambda: config,
+                        stream=NS(color='color', depth='depth'), format=NS(bgr8='bgr8', z16='z16'),
                         align=lambda target: NS(process=align)))
-    monkeypatch.setitem(sys.modules, 'camera_motion', NS(RealSenseCapture=RealSenseCapture))
+    monkeypatch.setitem(sys.modules, 'camera_motion', NS(CameraMotion=CameraMotion))
     monkeypatch.setitem(sys.modules, 'numpy', NS(asanyarray=memoryview))
     monkeypatch.setitem(sys.modules, 'turbojpeg', None)
     monkeypatch.setitem(sys.modules, 'cv2', NS(IMWRITE_JPEG_QUALITY=1, imencode=lambda *a: (True, memoryview(b'JPEG'))))
@@ -115,12 +115,12 @@ def capture(monkeypatch):
     def message():
         return NS(header=NS(stamp=NS(sec=0, nanosec=0)))
 
-    monkeypatch.setattr(sys.modules['sensor_msgs.msg'], 'CompressedImage', message)
+    monkeypatch.setattr(device, 'CompressedImage', message)
     sys.modules['std_msgs.msg'].Bool = NS
     qos = sys.modules['rclpy.qos']
     qos.ReliabilityPolicy.RELIABLE = 'reliable'
     qos.DurabilityPolicy.TRANSIENT_LOCAL = 'transient_local'
-    qos.QoSProfile = lambda **kwargs: NS(**kwargs)
+    device.QoSProfile = lambda **kwargs: NS(**kwargs)
 
     class Node:
         def __init__(self, name):
@@ -145,7 +145,7 @@ def capture(monkeypatch):
             self.subscription_qos[topic] = qos
             return NS()
 
-    monkeypatch.setattr(sys.modules['rclpy.node'], 'Node', Node)
+    monkeypatch.setattr(device, 'Node', Node)
     rclpy = sys.modules['rclpy']
     rclpy.init = lambda: None
     rclpy.shutdown = lambda: None
@@ -191,8 +191,7 @@ def preview(capture, monkeypatch):
         def __init__(self, intrinsics, *, imu_time_offset_s=0.):
             state.config = intrinsics['fx'], imu_time_offset_s
 
-        def add_camera_imu(self, samples):
-            state.packets.extend(samples)
+        gyro = state.packets
 
         def process(self, color, depth, stamp, *, capture_stamp, imu_stamp):
             state.checkpoint('stabilize')
@@ -213,6 +212,8 @@ def test_default_preview_is_silent(preview, capsys):
     device, state = preview
     state.sync, state.frame_limit = True, 6
     device._camera_subprocess('robot')
+    assert len(state.starts) == 1 and state.stopped
+    assert state.streams == [('color', 640, 480, 'bgr8', 30), ('depth', 640, 480, 'z16', 30)]
     assert len(state.raw_seen) == 6
     assert all(len(state.published['/robot/camera/'+s]) == 6 for s in ('color', 'depth'))
     assert not state.gyro and not state.seen and not state.published['/robot/camera/preview']
@@ -234,8 +235,9 @@ def test_preview_switch_capture_time_and_raw_geometry(preview):
     state.sync = True
     state.on_spin = lambda node: node.subscriptions['/robot/camera/stabilize'](NS(data=state.iterations in (1, 3)))
     state.before_frame = lambda: setattr(state, 'depth_ms', 995.+33*state.iterations)
-    device._camera_subprocess('robot', False, {'imu_time_offset_s': .01})
+    device._camera_subprocess('robot', False, imu_time_offset_s=.01)
     color, depth, images = (state.published['/robot/camera/'+s] for s in ('color', 'depth', 'preview'))
+    assert len(state.starts) == 1 and state.stopped
     assert [bytes(m.data) for m in images] == [b'stable']*2
     assert [bytes(m.data) for m in color] == [b'BGR']*4
     assert all(zlib.decompress(m.data) == state.raw.depth for m in depth)
@@ -349,7 +351,7 @@ def test_invalid_preview_options_are_reported_at_startup(capture, capsys, option
     device, _ = capture
     plugin = device.CameraPlugin({'stabilization': options}, 'robot', NS(add_node=lambda node: None))
     assert 'invalid camera.stabilization' in capsys.readouterr().out
-    assert plugin._stabilization_config == {'imu_time_offset_s': 0.}
+    assert plugin._imu_time_offset_s == 0.
 
 
 @pytest.mark.parametrize('rate', [None, '5', '0', '-5', 'nan', 'inf', 'not-a-number', ''])
