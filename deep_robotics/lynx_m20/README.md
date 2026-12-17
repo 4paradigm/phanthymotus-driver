@@ -95,3 +95,32 @@ source timestamps; `info` reports the stream status. Other BMS fields
 temperatures) are not decoded.
 Consumers of the former `battery_0_*`/`battery_1_*` stream keys must switch
 to `bat1_*`/`bat2_*` respectively. The output topic and units are unchanged.
+
+## GPS
+
+The `gps` sensor card keeps the original raw `/GPS` DDS JSON stream on Port 0
+(`/{namespace}/lynx_m20/gps`, subscribed with `BEST_EFFORT + VOLATILE` QoS) so
+existing Canvas links remain compatible, and exposes a 1 Hz monitored snapshot
+on Port 1 (`/{namespace}/lynx_m20/monitor/gps`, `latest_only=True`). Both ports
+are returned in the same order by card metadata, `info`, `start`, and `query`.
+
+- **Liveness and fallback**: The monitor tracks `/GPS` DDS writer endpoint GIDs
+  and liveliness events; writer replacement or liveliness loss invalidates the
+  cached DDS sample until a new DDS sample arrives. Read-only `info`/`query`
+  calls never mutate cached state. When DDS is not `received` within 5 seconds,
+  the card falls back to `basic_server:1002:5` `Items.GPS` reports that are
+  within 5 seconds and newer than the last DDS sample. Empty `GPS: {}` or
+  non-zero `ErrorCode` reports do not refresh the cache, non-empty native
+  reports replace the cached frame whole, non-finite floats are sanitized to
+  `null`, and TCP disconnect clears cached native reports.
+- **Verified fix readout (`gps_readout`)**: Set `gps_verified_fix_qualities` in
+  `config.yaml` to the positive `int32` fix codes verified on the deployed
+  firmware (empty or malformed allowlists fail closed). `gps_readout.state` is
+  `fixed` only with an admitted code, finite coordinates within
+  `[-90, 90]` / `[-180, 180]`, and `numsatellites > 0` (`visiblesatellites` is
+  diagnostic only). When `data_status != "received"` (`no_publisher`,
+  `waiting_for_sample`, `stale`, `publish_error`), `gps_readout` and `sample`
+  are `null`; when `gps_readout.state != "fixed"`, `coordinates_deg` is `null`
+  and Port 1 monitor frames also clear `sample.data.latitude` and
+  `sample.data.longitude` to `null`. See `acceptance/basic-gps.md` for
+  acceptance steps.

@@ -18,8 +18,10 @@ from common.vendor_runtime import action_schema, jsonable, tool
 GAITS = {"basic": 0x1001, "standard_stairs": 0x1003, "agile_flat": 0x3002, "agile_stairs": 0x3003}
 MOTION_STATES = {"idle": 0, "stand": 1, "soft_estop": 2, "damping": 3, "lie": 4, "rl_control": 17}
 STREAM_STALE_AFTER_S = 3.0
+GPS_MAX_AGE_S = 5.0
 MAX_LIDAR_POINTS = 10000
 LIDAR_CARDS = ("lidar", "lidar_rear")
+GPS_DESCRIPTION = "山猫 M20 选配 GNSS 定位质量、卫星数量及有效坐标"
 
 
 def _state_json_value(value):
@@ -74,6 +76,60 @@ def resolve_model_variant(config):
     return variant
 
 
+INT32_MAX = 2**31 - 1
+
+
+def _verified_fix_qualities(codes: object) -> frozenset[int]:
+    """A malformed allowlist must never enable a subset of its codes."""
+    if not isinstance(codes, list) or any(
+        type(code) is not int or not 0 < code <= INT32_MAX for code in codes
+    ):
+        return frozenset()
+    return frozenset(codes)
+
+
+def _satellite_count(count: object) -> int | None:
+    return count if type(count) is int and 0 <= count <= INT32_MAX else None
+
+
+def _gps_readout(value: dict, verified_fix_qualities: frozenset[int]) -> dict:
+    """Interpret drdds/NavSatValue. Firmware quality codes must be verified locally."""
+    data = value.get("data")
+    data = data if isinstance(data, dict) else {}
+    latitude, longitude = data.get("latitude"), data.get("longitude")
+    quality = data.get("fixquality")
+    used = _satellite_count(data.get("numsatellites"))
+    visible = _satellite_count(data.get("visiblesatellites"))
+    coordinates_valid = (
+        type(latitude) in (int, float)
+        and math.isfinite(latitude)
+        and -90 <= latitude <= 90
+        and type(longitude) in (int, float)
+        and math.isfinite(longitude)
+        and -180 <= longitude <= 180
+    )
+    if type(quality) is not int or not 0 <= quality <= INT32_MAX:
+        state = "unknown"
+    elif quality == 0:
+        state = "no_fix"
+    elif quality not in verified_fix_qualities:
+        state = "unverified_fix"
+    elif not coordinates_valid:
+        state = "invalid_coordinates"
+    elif not used:
+        state = "inconsistent_fix"
+    else:
+        state = "fixed"
+    coordinates = {"latitude": latitude, "longitude": longitude} if state == "fixed" else None
+    return {
+        "state": state,
+        "fix_quality_raw": quality if type(quality) is int else None,
+        "satellite_count": used,
+        "visible_satellite_count": visible,
+        "coordinates_deg": coordinates,
+    }
+
+
 class M20Nodes:
     def __init__(self, config, namespace, ros2):
         from drdds.msg import Gait, JointsData, MotionInfo, MotionState, NavCmd, NavSat, StdMsgInt32, StdStatus
@@ -81,9 +137,13 @@ class M20Nodes:
         from sensor_msgs.msg import Imu, PointCloud2
         from std_msgs.msg import String, UInt8MultiArray
         from rclpy.node import Node
-        from rclpy.qos import QoSProfile, ReliabilityPolicy
+        from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+        from rclpy.qos_event import SubscriptionEventCallbacks
 
         self.config = config
+        self.gps_verified_fix_qualities = _verified_fix_qualities(
+            config.get("gps_verified_fix_qualities", [])
+        )
         self.variant = str(config.get("model_variant", "standard")).lower()
         self.is_pro = self.variant == "pro"
         self._closed = False
@@ -103,6 +163,8 @@ class M20Nodes:
         self._header_lock = threading.Lock()
         self.values = {}
         self._received_at = {}
+        self._sample_writers = {}
+        self._monitor_lock = threading.Lock()
         self.streams = {}
         self.frame_id = 0
         self.native_velocity_command = 25
@@ -149,13 +211,27 @@ class M20Nodes:
             as_json = fmt == "data/json"
             core_msg_type = String if as_json else msg_type
             pub = self.core.create_publisher(core_msg_type, core_topic, depth)
+            qos = depth
+            events = None
+            if key == "gps":
+                monitor_topic = f"/{namespace}/lynx_m20/monitor/{key}"
+                self.streams[key]["monitor_topic"] = monitor_topic
+                self._gps_monitor_pub = self.core.create_publisher(String, monitor_topic, 1)
+                qos = QoSProfile(
+                    depth=depth,
+                    reliability=ReliabilityPolicy.BEST_EFFORT,
+                    durability=DurabilityPolicy.VOLATILE,
+                )
+                events = SubscriptionEventCallbacks(liveliness=lambda event, k=key: self._liveliness(k, event))
             self.robot.create_subscription(
                 msg_type,
                 robot_topic,
                 self._callback(key, pub, as_json=as_json, string_type=String),
-                depth,
+                qos,
+                event_callbacks=events,
             )
 
+        self._gps_monitor_timer = self.robot.create_timer(1.0, self._publish_gps_monitor)
         self._start_state_stream(String, f"/{namespace}/lynx_m20/state")
         self._motion_thread.start()
 
@@ -166,6 +242,17 @@ class M20Nodes:
             payload = json.dumps(self.snapshot(), ensure_ascii=False, allow_nan=False)
             publisher.publish(string_type(data=payload))
         self.robot.create_timer(1.0, publish)
+
+    def _liveliness(self, key, event):
+        # Loss and rejoin may be coalesced into a net change of zero.
+        if event.alive_count_change <= 0:
+            with self.lock:
+                self._sample_writers.pop(key, None)
+
+    def _writers(self, key):
+        # A replacement writer can appear between ticks with the same publisher count.
+        endpoints = self.robot.get_publishers_info_by_topic(self.streams[key]["robot_topic"])
+        return frozenset(bytes(endpoint.endpoint_gid) for endpoint in endpoints)
 
     def _record_stream(self, key, value, received_at):
         value = _state_json_value(value)
@@ -226,6 +313,8 @@ class M20Nodes:
                 publisher.publish(output)
             else:
                 publisher.publish(msg)
+            if key == "gps":
+                self._update_gps_writers(dds=True)
             if key == "motion_info":
                 data = value.get("data", {}) if isinstance(value, dict) else {}
                 motion_state = data.get("motion_state", {}).get("state")
@@ -439,6 +528,14 @@ class M20Nodes:
         with self.lock:
             now = time.monotonic()
             values = dict(self.values, stream_status={key: self._stream_status(key, now, errors) for key in self.streams})
+        # Keep raw diagnostics but attach derived GPS readout only when fresh.
+        if "gps" in values:
+            gps_readout = (
+                _gps_readout(values["gps"], self.gps_verified_fix_qualities)
+                if values["stream_status"]["gps"]["state"] == "fresh"
+                else None
+            )
+            values["gps"] = {**values["gps"], "gps_readout": gps_readout}
         if errors:
             values["publish_errors"] = errors
         motion = values.get("motion_info", {})
@@ -451,16 +548,106 @@ class M20Nodes:
     def _stream_status(self, key, now, errors):
         age = now - self._received_at[key] if key in self._received_at else None
         state = "fresh"
+        stale_after = GPS_MAX_AGE_S if key == "gps" else STREAM_STALE_AFTER_S
         if self.streams[key]["topic"] in errors:
             state = "publish_error"
         elif key in LIDAR_CARDS and self.values.get(key, {}).get("error"):
             state = "invalid"
         elif age is None:
             state = "waiting"
-        elif age >= STREAM_STALE_AFTER_S:
+        elif age >= stale_after or (key == "gps" and not self._sample_writers.get("gps")):
             state = "last_known" if key in ("hard_estop", "charge_status", "gps") else "stale"
         return dict(robot_topic=self.streams[key]["robot_topic"], state=state,
                     age_s=None if age is None else round(age, 3))
+
+    def _update_gps_writers(self, *, dds: bool = False):
+        if self._closed:
+            return None
+        try:
+            with self._monitor_lock:
+                writers = self._writers("gps")
+                with self.lock:
+                    changed = self._sample_writers.get("gps") != writers
+                    if dds:
+                        self._sample_writers["gps"] = writers
+                    elif changed:
+                        self._sample_writers.pop("gps", None)
+                return writers
+        except Exception as exc:
+            print(f"[lynx_m20] monitor gps failed ({type(exc).__name__})", flush=True)
+            return None
+
+    def gps_observation(self, writers=None) -> dict:
+        """Observe GPS freshness, source, and validated fix readout without mutating state."""
+        stream = self.streams["gps"]
+        errors = self.core.errors()
+        if writers is None:
+            writers = self._writers("gps")
+        now = time.monotonic()
+        with self.lock:
+            last_dds = self._received_at.get("gps")
+            dds_writers = self._sample_writers.get("gps")
+            dds_sample = self.values.get("gps")
+        if stream["topic"] in errors:
+            return {
+                "data_status": "publish_error",
+                "error": errors[stream["topic"]],
+                "source": None,
+                "publisher_count": len(writers),
+                "sample_age_sec": None,
+                "sample_header": None,
+                "gps_readout": None,
+                "sample": None,
+            }
+        if writers and writers == dds_writers and last_dds is not None:
+            received, source, raw_sample = last_dds, stream["robot_topic"], dds_sample
+            status = "stale" if now - received >= GPS_MAX_AGE_S else "received"
+        else:
+            received = source = raw_sample = None
+            status = "waiting_for_sample" if writers else "no_publisher"
+        if status != "received":
+            report = self.native.status_report("gps", now, GPS_MAX_AGE_S)
+            if report and (last_dds is None or report[0] > last_dds):
+                received, source, raw_sample = report
+                status = "received"
+        age = round(max(0.0, now - received), 3) if received is not None else None
+        is_received = status == "received" and isinstance(raw_sample, dict)
+        readout = _gps_readout(raw_sample, self.gps_verified_fix_qualities) if is_received else None
+        return {
+            "data_status": status,
+            "source": source if is_received or status == "stale" else None,
+            "publisher_count": len(writers),
+            "sample_age_sec": age,
+            "sample_header": raw_sample.get("header") if is_received else None,
+            "gps_readout": readout,
+            "sample": raw_sample if is_received else None,
+        }
+
+    def _publish_gps_monitor(self) -> None:
+        if self._closed:
+            return
+        try:
+            from std_msgs.msg import String
+
+            with self._monitor_lock:
+                writers = self._writers("gps")
+                with self.lock:
+                    if self._sample_writers.get("gps") != writers:
+                        self._sample_writers.pop("gps", None)
+                frame = self.gps_observation(writers)
+                sample = frame["sample"]
+                readout = frame["gps_readout"]
+                if sample and readout and readout["state"] != "fixed":
+                    # Never show placeholder or unverified coordinates in the monitor view.
+                    frame["sample"] = {
+                        **sample,
+                        "data": {**sample.get("data", {}), "latitude": None, "longitude": None},
+                    }
+                self._gps_monitor_pub.publish(
+                    String(data=json.dumps(frame, ensure_ascii=False, allow_nan=False))
+                )
+        except Exception as exc:
+            print(f"[lynx_m20] monitor gps failed ({type(exc).__name__})", flush=True)
 
     def lidar_status(self, key):
         errors = self.core.errors()
@@ -481,6 +668,8 @@ class M20Nodes:
         try:
             if stop_motion:
                 self.stop_velocity(reason="driver_shutdown")
+            if hasattr(self, "_gps_monitor_timer"):
+                self._gps_monitor_timer.cancel()
         finally:
             if self._motion_thread.is_alive():
                 self._motion_thread.join(timeout=1.0)
@@ -501,11 +690,29 @@ class M20StatePlugin:
             return self.nodes.state_output
         item = self.nodes.streams.get(name) or self.nodes.rtsp_streams.get(name)
         if item:
-            return [{"topic": item.get("topic") or item["url"], "format": item["format"]}]
+            return [
+                {"topic": item[field], "format": item["format"]}
+                for field in ("topic", "monitor_topic", "url")
+                if field in item
+            ]
 
     def get_tools(self):
         result = [tool("state", "sensor", "山猫 M20 ROS 2 与 basic_server 聚合状态", topic_out=self._topic_out("state"))]
-        result.extend(tool(key, "sensor", f"山猫 M20 {key} 数据流", topic_out=self._topic_out(key)) for key in self.nodes.streams)
+        for key in self.nodes.streams:
+            schema = None
+            description = f"山猫 M20 {key} 数据流"
+            if key == "gps":
+                description = GPS_DESCRIPTION
+                schema = action_schema(
+                    {
+                        "info": ([], "查看共享数据流及数据新鲜度"),
+                        "start": ([], "连接共享数据流"),
+                        "stop": ([], "断开画布数据流，保留共享订阅"),
+                        "query": ([], "读取最新样本、源消息头和数据新鲜度"),
+                    },
+                    {},
+                )
+            result.append(tool(key, "sensor", description, schema, topic_out=self._topic_out(key)))
         result.extend(tool(key, "sensor", f"山猫 M20 {key} RTSP 视频流", topic_out=self._topic_out(key)) for key in self.nodes.rtsp_streams)
         result.extend([
             tool("native_motion_status", "sensor", "查询运控与 16 关节状态（Type=1002 Cmd=4）"),
@@ -519,6 +726,30 @@ class M20StatePlugin:
     def stop(self): self.nodes.close()
     def dispatch(self, action, args):
         name = args.get("_tool_name")
+        if name == "gps" and name in self.nodes.streams:
+            if action == "stop":
+                return {"state": "idle"}
+            if action not in ("query", name, "info", "start"):
+                raise ValueError(f"Unsupported {name} action: {action}")
+            stream = self.nodes.streams[name]
+            observation = self.nodes.gps_observation()
+            result = {
+                "state": "ready" if action == "info" else "running",
+                "topic_out": self._topic_out(name),
+                "raw_topic": stream["topic"],
+                "data_status": observation["data_status"],
+                "source": observation["source"],
+                "publisher_count": observation["publisher_count"],
+                "sample_age_sec": observation["sample_age_sec"],
+            }
+            if "monitor_topic" in stream:
+                result["monitor_topic"] = stream["monitor_topic"]
+            if "error" in observation:
+                result["error"] = observation["error"]
+            if action in ("query", name):
+                result.update(stream)
+                result.update(observation)
+            return result
         if action in ("info", "start"):
             if output := self._topic_out(name):
                 return {"state": "running" if action == "start" else "ready", "topic_out": output}
