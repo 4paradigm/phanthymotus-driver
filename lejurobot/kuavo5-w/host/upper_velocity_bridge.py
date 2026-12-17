@@ -176,8 +176,7 @@ def upper_observer(request, velocities, statuses, stopping, ownership, acknowled
         for sub in subscribers:
             sub.unregister()
         publisher.unregister()
-        try:gate.restore()
-        except Exception:pass
+        gate.restore()
 
 
 def bridge_values(sample, chassis, allowed, now):
@@ -203,11 +202,12 @@ def run_bridge(request):
             fcntl.flock(ownership_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise RuntimeError('upper_bridge_already_owned') from None
+        # A previous bridge may have died before either process cleaned up.
+        UpperInputGate(request['upper_master']).select('hold')
         return run_owned_bridge(request)
 
 
 def run_owned_bridge(request):
-    import secrets
     for path in ('/opt/ros/noetic/lib/python3/dist-packages','/opt/jaten/lib/python3/dist-packages'):
         sys.path.insert(0, path)
     # Fork BEFORE either process initializes rospy: one node per real master.
@@ -217,6 +217,36 @@ def run_owned_bridge(request):
     observer = context.Process(target=upper_observer, args=(request, velocities, statuses, stopping,
                                                           ownership,acknowledged,remote_ready))
     observer.start()
+    stopped = threading.Event()
+    try:
+        bridge_chassis(request, observer, velocities, statuses, stopping,
+                       ownership, acknowledged, remote_ready, stopped)
+    finally:
+        stop_upper_observer(observer, stopping, request['upper_master'])
+        if stopped.is_set():
+            print(json.dumps({'state':'stopped','stationary':True,'bridge_zero_sent':True}),flush=True)
+
+
+def stop_upper_observer(observer, stopping, master):
+    stopping.set()
+    observer.join(timeout=1.)
+    if observer.is_alive():
+        observer.terminate()
+        observer.join(timeout=1.)
+    if observer.is_alive():
+        observer.kill()
+        observer.join(timeout=1.)
+    if observer.is_alive():
+        raise RuntimeError('upper_bridge_observer_exit_unconfirmed')
+    if observer.exitcode != 0:
+        # A killed observer cannot run its subscription cleanup. Disconnect
+        # velocity inputs using the current graph; never reconnect stale peers.
+        UpperInputGate(master).select('hold')
+
+
+def bridge_chassis(request, observer, velocities, statuses, stopping,
+                   ownership, acknowledged, remote_ready, stopped):
+    import secrets
     os.environ['ROS_MASTER_URI'] = request['master']
     os.environ['ROS_IP'] = request['ros_ip']
     os.environ.pop('ROS_HOSTNAME', None)
@@ -298,12 +328,8 @@ def run_owned_bridge(request):
                     raise RuntimeError('upper_bridge_stop_rejected')
                 namespace['confirm_software_stop'](rospy, True)
                 namespace['confirm_stationary'](rospy, Odometry)
-            print(json.dumps({'state':'stopped','stationary':True,'bridge_zero_sent':True}),flush=True)
+            stopped.set()
         finally:
-            stopping.set()
-            observer.join(timeout=1.)
-            if observer.is_alive():observer.terminate();observer.join(timeout=1.)
-            if observer.is_alive():observer.kill();observer.join(timeout=1.)
             for sub in subscribers:sub.unregister()
             publisher.unregister()
 

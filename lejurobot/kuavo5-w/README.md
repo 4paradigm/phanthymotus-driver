@@ -189,7 +189,7 @@ controller/host/chassis分别报告checking/ready/blocked及错误，不传输�
 开机状态超过3秒未更新会阻止运动。新运动动作在参数/限位通过后自动恢复，不恢复旧目标；
 相机、音频或基础遥测的start/info不会触发enable=true。
 
-新安装默认关闭开机遥控交接。现场可显式设置 `host_runtime.remote_ready_on_first_boot: true`，允许驱动在上述初始化并暂停后为本次下位机开机做 **一次** G12 交接。监管服务本身依然不请求恢复控制。交接要求 G12 来源、摇杆回中、机型和全身暂停反馈均已确认，且没有活动任务或用户控制请求。残留操作须先核验，前置条件不足时保留暂停并报告原因。
+新安装默认启用开机 G12 遥控交接（`host_runtime.remote_ready_on_first_boot: true`）。驱动在上述初始化并暂停后为本次下位机开机做 **一次** G12 交接。监管服务本身依然不请求恢复控制。交接要求 G12 来源、摇杆回中、机型和全身暂停反馈均已确认，且没有活动任务或用户控制请求。残留操作须先核验，前置条件不足时保留暂停并报告原因。
 
 普通启动的 60 秒窗口和交接前最多 20 秒的底盘反馈等待是工程超时预算。若在前 60 秒内发现可核验的旧地图事务，同次开机窗口最多延长到 180 秒；此前真机冷启动曾在控制器就绪超过 100 秒后仍读不到厂商 WebSocket，后来在延长窗口内完成了交接。180 秒是留有余量的上限。等待期间重查停止、连接代次和控制权限；控制写入开始后不自动重试整段交接。
 
@@ -1133,7 +1133,7 @@ audit for timing, geometry limitations and deployment status.
 - **双 ROS 主站与跨主站遥测**：控制器主站为 `192.168.26.1:11311`，底盘原生导航/状态/键盘守护使用底盘本机主站（`127.0.0.1:11311`，可由 `provisioning.chassis.master` 覆盖），两套主站不混用。`host/battery_relay.py` 将底盘电池、激光、IMU、AMCL 与相机状态转发到私有 `/motus/kuavo5w/chassis/*` 话题，并提供受控 `/odom` 回退；`camera_head` 与 `camera_depth` 发布到各自独立的 `body_mount` 话题。
 - **建图起点坐标系 (`mapping_origin`)**：开始建图时自动记录起点关键帧作为 `(0, 0, 0)`，不依赖手动打 `P0` 点；位姿、点位列表、画布预览与 `navigate_to_pose` / `navigate_to_tag` 统一使用同一坐标系，并在下发底盘目标前执行逆变换。
 - **热交接、10 秒空闲窗口与软停恢复**：正常空闲交接（遥控、上层速度通路、AUTO 进建图）在核验底盘健康、跟踪器空闲、新鲜静止里程计与上层零速度后直接切换，不主动进入软急停。导航完成后保持导航通路 10 秒以便连续导航复用，超时无新目标再自动交回 G12 遥控。软停后可在现有 `controlled_spatial` 卡片直接调用 `resume_control`（有未确认任务时先 `stop_nav`）。
-- **开机一次性 G12 交接与自启开关**：`host_runtime.remote_ready_on_first_boot: true` 默认关闭。现场开启后，普通开机窗口为 60 秒，发现可核验的旧地图事务时最长 180 秒；任何控制写入开始后均不自动重试。如需临时关闭开机自启，关闭 `auto_initialize_and_pause`（或在控制器侧停用/禁用对应 systemd 服务）即可，不影响当前运行进程。
+- **开机一次性 G12 交接与自启开关**：新安装默认启用 `host_runtime.remote_ready_on_first_boot`。普通开机窗口为 60 秒，发现可核验的旧地图事务时最长 180 秒；任何控制写入开始后均不自动重试。只需关闭自动交接时，可将 `remote_ready_on_first_boot` 设为 `false`；需要关闭控制器开机初始化时，再关闭 `auto_initialize_and_pause` 或对应的 systemd 服务。
 - **建图键盘与恢复**：`keyboard_*` 仅作内部/工作台通道，不暴露在公有 MCP `action` 枚举中；停止或关闭 SSH 流异常时仍持久化 `keyboard_stop_unconfirmed` 栅栏，避免未确认停车放行后续控制。桥接 SSH 载荷采用显式模块拼接与 zlib 压缩。
 - **原生导航与规划器护栏**：提交目标至路径/mux/软停释放确认期间持续投递已核验内部地图，覆盖 `LocalObstacleAvoider` 延迟初始化；跟踪器卡死（如 `OP_CANCEL` 残留、`PAUSE_REJECT_AVOIDING`、`100728837`）仅在确认取消、软停且新鲜静止里程计后执行受控复位；导航默认避障间距 `avoid_distance=0.2` m，同步 TEB 基线并确保 Navfn `inflation_radius >= 0.70` m（适配 0.68 m 足迹），厂家明确错误直接透传。
 - **日志原子写与 fd-1 约束**：`host/battery_relay.py`、`host/upper_velocity_bridge.py` 与 `host/controller_boot.py` 均在子进程/长驻入口启用 `logsafe.install()`；`upper_observer()` 保持协议 stdout (fd 1) 完整，不使用 `os.dup2(2, 1)`，诊断输出经 logging 定向到 stderr。

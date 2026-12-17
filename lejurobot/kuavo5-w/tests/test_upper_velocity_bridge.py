@@ -19,6 +19,27 @@ remote.math=math
 
 
 class BridgeGateTests(unittest.TestCase):
+    def test_new_bridge_confirms_hold_before_starting_observer(self):
+        request = {'upper_master': 'upper-master'}
+        with patch('builtins.open'), patch('fcntl.flock'), \
+                patch.object(remote, 'UpperInputGate', create=True) as gate, \
+                patch.object(remote, 'run_owned_bridge') as run:
+            gate.return_value.select.side_effect = RuntimeError('hold unconfirmed')
+            with self.assertRaisesRegex(RuntimeError, 'hold unconfirmed'):
+                remote.run_bridge(request)
+            gate.return_value.select.assert_called_once_with('hold')
+            run.assert_not_called()
+
+    def test_parent_holds_current_inputs_when_observer_was_killed(self):
+        observer = Mock(exitcode=-9)
+        observer.is_alive.return_value = False
+        stopping = threading.Event()
+        with patch.object(remote, 'UpperInputGate', create=True) as gate:
+            remote.stop_upper_observer(observer, stopping, 'upper-master')
+        self.assertTrue(stopping.is_set())
+        gate.assert_called_once_with('upper-master')
+        gate.return_value.select.assert_called_once_with('hold')
+
     def test_native_task_rejection_is_not_feedback_for_disabled_upper_controller(self):
         gate = remote.status_belongs_to_upper
         self.assertFalse(gate(10., 0, 0, 0, True, False, 9., 10.1))
@@ -114,17 +135,22 @@ print(json.dumps({'state':'held'}),flush=True)
             def redirect(path, *args, **kwargs):
                 return builtin_open(lock_path if path == '/tmp/motus-upper-velocity-bridge.lock' else path,
                                     *args, **kwargs)
-            def start():
+            def check_lock():
                 with builtin_open(lock_path, 'a') as other:
                     with self.assertRaises(BlockingIOError):
                         fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            def start():
+                check_lock()
                 raise RuntimeError('test_stop_before_ros')
             context = Mock()
             context.Process.return_value.start.side_effect = start
             with patch('builtins.open', side_effect=redirect), \
-                    patch.object(remote.multiprocessing, 'get_context', return_value=context):
+                    patch.object(remote.multiprocessing, 'get_context', return_value=context), \
+                    patch.object(remote, 'UpperInputGate', create=True) as gate:
+                gate.return_value.select.side_effect = lambda owner: check_lock()
                 with self.assertRaisesRegex(RuntimeError, 'test_stop_before_ros'):
-                    remote.run_bridge({})
+                    remote.run_bridge({'upper_master': 'upper-master'})
+                gate.return_value.select.assert_called_once_with('hold')
 
     def state(self):
         return types.SimpleNamespace(manual_mode=False,mapping=False,soft_estop=False,
