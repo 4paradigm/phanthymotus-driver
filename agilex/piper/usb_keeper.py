@@ -27,6 +27,7 @@ from agilex.piper.mac_can import linux_adapters
 USB_VID, USB_PID = 0x1d50, 0x606f
 GS_USB_BREQ_MODE = 2
 GS_CAN_MODE_START = 1
+GS_CAN_MODE_HW_TIMESTAMP = 0x10
 GS_USB_BREQ_DEVICE_CONFIG = 5
 GS_USB_BREQ_GET_STATE = 14
 ADAPTER_STATES = ('error-active', 'error-warning', 'error-passive', 'bus-off', 'stopped', 'sleeping')
@@ -35,7 +36,8 @@ ADAPTER_STATES = ('error-active', 'error-warning', 'error-passive', 'bus-off', '
 def open_receiver(serial, bus, address):
     import can
     from can.interfaces.gs_usb import GsUsbBus
-    from gs_usb.constants import GS_CAN_MODE_HW_TIMESTAMP
+    from gs_usb.constants import GS_CAN_MODE_HW_TIMESTAMP as _HW_TIMESTAMP
+    assert _HW_TIMESTAMP == GS_CAN_MODE_HW_TIMESTAMP
     from gs_usb.gs_usb import GsUsb
     import usb.util
 
@@ -58,15 +60,15 @@ def open_receiver(serial, bus, address):
                 self.gs_usb.device_flags = capability.feature & GS_CAN_MODE_HW_TIMESTAMP
                 can.BusABC.__init__(self, channel=serial)
                 # On process restart, leave an already streaming controller alone.
-                self.first_rx = self.recv(timeout=.25)
+                self.first_rx = self._probe()
                 if self.first_rx is None and self.gs_usb.device_flags:
                     # An adapter already started by an earlier process keeps the
-                    # frame layout it was started with. Reading with the wrong
-                    # layout raises "unpack requires a buffer of N bytes" and
-                    # drops every frame, so retry once without HW timestamps
-                    # before concluding the bus is silent (bench 2026-12-17).
+                    # frame layout it was started with. Reading a timestamped
+                    # layout off a stream that has none raises "unpack requires
+                    # a buffer of 24 bytes" on every frame, so retry once
+                    # without HW timestamps before calling the bus silent.
                     self.gs_usb.device_flags = 0
-                    self.first_rx = self.recv(timeout=.25)
+                    self.first_rx = self._probe()
                     if self.first_rx is None:
                         self.gs_usb.device_flags = capability.feature & GS_CAN_MODE_HW_TIMESTAMP
                 if self.first_rx is None:
@@ -81,6 +83,18 @@ def open_receiver(serial, bus, address):
             except BaseException:
                 usb.util.dispose_resources(device)
                 raise
+
+        def _probe(self):
+            """One read that reports a layout mismatch as silence, not an error.
+
+            python-can unpacks the frame with the flags this handle was opened
+            with. When they disagree with the running adapter, every read
+            raises struct.error, which would otherwise abort the open.
+            """
+            try:
+                return self.recv(timeout=.25)
+            except Exception:
+                return None
 
         def shutdown(self):
             # Release process ownership without disabling the CAN transceiver.
@@ -221,6 +235,15 @@ class UsbKeeper:
                         continue
                     message = held.handle.recv(timeout=.1)
             except Exception as exc:
+                # A struct.error here means the adapter's frame layout differs
+                # from the one this handle unpacks with. Flip the flag instead
+                # of dropping the only receiver on the bus.
+                if isinstance(exc, struct.error):
+                    with held.read_lock:
+                        gs = getattr(held.handle, 'gs_usb', None)
+                        if gs is not None:
+                            gs.device_flags = 0 if gs.device_flags else GS_CAN_MODE_HW_TIMESTAMP
+                    continue
                 with self._lock:
                     if self._held.get(held.serial) is held:
                         self._failures[held.serial] = time.monotonic()
