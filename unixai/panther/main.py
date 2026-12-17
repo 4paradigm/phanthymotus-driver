@@ -15,6 +15,23 @@ from common.vendor_runtime import DriverBundle, load_config, make_handler, resol
 logsafe.install()
 
 
+def panther_handler(bundle):
+    base = make_handler(lambda: bundle, "unixai-panther", "unixai-panther-driver")
+    if not any(tool["name"] == "panther_teaching" for tool in bundle.get_all_tools()):
+        return base
+
+    class Handler(base):
+        def do_POST(self):
+            from common import file_intake
+            from common.skill_workbench.package import MAX_ARCHIVE
+
+            if file_intake.serve_upload(self, max_bytes=MAX_ARCHIVE):
+                return
+            super().do_POST()
+
+    return Handler
+
+
 def main() -> None:
     import rclpy
     import rclpy.executors
@@ -57,11 +74,7 @@ def main() -> None:
 
     server = ThreadingHTTPServer(
         ("", port),
-        make_handler(
-            lambda: bundle,
-            "unixai-panther",
-            "unixai-panther-driver",
-        ),
+        panther_handler(bundle),
     )
     # Bind the MCP socket before advertising it. Agent Core immediately calls
     # initialize/tools/list when a driver registers; advertising first creates

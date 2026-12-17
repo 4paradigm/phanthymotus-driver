@@ -123,6 +123,10 @@ footer {position:fixed;bottom:0;left:0;right:0;display:flex;align-items:center;j
     const frame=plotData[Math.round(Number($('scrub').value)/100*(plotData.length-1))],x=35+frame.t/Math.max(.001,plotData.at(-1).t)*570;
     $('cursor-time').textContent=frame.t.toFixed(2)+' s';$('cursor')?.setAttribute('x1',x);$('cursor')?.setAttribute('x2',x);
     const rows=frame.joints.map((q,i)=>[jointLabel(i),q.toFixed(3)]);
+    if(presentation().normalized_grippers) {
+      for(const [side,v] of Object.entries(frame.grippers || {}))
+        rows.push([side==='left'?'左夹爪目标':'右夹爪目标',(v*100).toFixed(1)+'%']);
+    }
     if(presentation().grippers && frame.widths)rows.push(...frame.widths.map((v,i)=>[`${groups()[i]?.label || ''}夹爪 / mm`,v.toFixed(2)]));
     table($('frame-values'),['目标','数值'],rows);
   }
@@ -281,7 +285,7 @@ footer {position:fixed;bottom:0;left:0;right:0;display:flex;align-items:center;j
   $('to-save-btn').onclick=()=>setStage(3);$('scrub').oninput=scrub;
   $('confirm-control').onchange=()=>{$('confirm-go').disabled=!$('confirm-control').checked;};
   $('confirm-cancel').onclick=()=>{preview=null;$('confirm').hidden=true;};
-  $('confirm-go').onclick=()=>act(async()=>{if(!preview || Date.now()-preview.created>60000)throw new Error('预览已过期，请取消后重试。');const p=preview;preview=null;$('confirm').hidden=true;await call(p.action,{draft_id:draft.id,execute:true,preview_id:p.preview_id,workspace_clear:true,take_control:true});if(p.action==='trial' && inspection)inspection.start={ready:false,can_trial:false,error:'再次试运行前需复查'};});
+  $('confirm-go').onclick=()=>act(async()=>{if(!$('confirm-control').checked || !preview || Date.now()-preview.created>60000)throw new Error('预览已过期，请取消后重试。');const p=preview;preview=null;$('confirm').hidden=true;await call(p.action,{draft_id:draft.id,execute:true,preview_id:p.preview_id,workspace_clear:true,take_control:true});if(p.action==='trial' && inspection)inspection.start={ready:false,can_trial:false,error:'再次试运行前需复查'};});
   $('stop-btn').onclick=async()=>{preview=null;$('confirm').hidden=true;try{await call('stop');await refresh();}catch(error){fail(error);}};
   function updatePhrase() {$('phrase-preview').textContent=$('skill-name').value.trim()?`“${$('skill-name').value.trim()}”`:'填写技能名称';}
   $('skill-name').oninput=updatePhrase;
