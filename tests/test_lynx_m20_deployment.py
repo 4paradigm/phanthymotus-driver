@@ -49,6 +49,8 @@ class DeploymentTests(unittest.TestCase):
         self.assertIn("domain_bridge.py", dockerfile)
         self.assertIn("fastdds-robot.xml.in", dockerfile)
         self.assertIn("battery_plugin.py", dockerfile)
+        self.assertIn("lidar_imu.py", dockerfile)
+        self.assertIn("lidar_imu_plugin.py", dockerfile)
         self.assertIn("COPY deploy/ /deploy/", dockerfile)
         # Logging must remain safe even when started outside Compose.
         image_env = " ".join(line[4:] for line in dockerfile.splitlines() if line.startswith("ENV "))
@@ -135,6 +137,7 @@ class RuntimeIntegrationTests(unittest.TestCase):
         for variant in ("standard", "pro"):
             with self.subTest(variant=variant):
                 robot, core, native = Mock(), Mock(), Mock(host="10.21.31.103")
+                robot.get_publishers_info_by_topic.return_value = []
                 modules = dict(imports, **{"rclpy.node": SimpleNamespace(Node=Mock(return_value=robot)),
                                           "domain_bridge": SimpleNamespace(CoreBridge=Mock(return_value=core))})
                 ros2 = SimpleNamespace(ctx_robot=object(), ctx_core=None, executor_robot=Mock(), executor_core=None)
@@ -152,6 +155,9 @@ class RuntimeIntegrationTests(unittest.TestCase):
                                                     for call in core.method_calls[:-1]))
                         self.assertEqual(1, sum(call[0] == "create_publisher" and
                                                 call.args[1] == "/lynx_m20/state/battery"
+                                                for call in core.method_calls[:-1]))
+                        self.assertEqual(1, sum(call[0] == "create_publisher" and
+                                                call.args[1] == "/lynx_m20/state/lidar_imu"
                                                 for call in core.method_calls[:-1]))
                         self.assertTrue(any(call[0] == "create_publisher" for call in core.method_calls[:-1]))
                         self.assertEqual("/lynx_m20/lynx_m20/motion_info", nodes.streams["motion_info"]["topic"])

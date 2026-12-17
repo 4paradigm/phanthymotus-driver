@@ -741,6 +741,15 @@ def build_plugins(config, namespace, ros2):
             battery = M20BatteryPlugin(nodes, config, namespace)
             battery.prepare_publisher()
             plugins.append(battery)
+        raw_lidar_imu_cfg = config.get("lidar_imu")
+        if raw_lidar_imu_cfg is not None and not isinstance(raw_lidar_imu_cfg, dict):
+            raise ValueError("lidar_imu config must be a mapping")
+        if (raw_lidar_imu_cfg or {}).get("enabled", True) is True:
+            from deep_robotics.lynx_m20.lidar_imu_plugin import M20LidarImuPlugin
+
+            lidar_imu = M20LidarImuPlugin(nodes, config, namespace)
+            lidar_imu.prepare_publisher()
+            plugins.append(lidar_imu)
         nodes.core.start()
         ros2.executor_robot.add_node(nodes.robot)
     except BaseException:
