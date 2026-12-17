@@ -373,19 +373,20 @@ def test_retry_thread_reattempts_explicit_xos_release():
 
 def test_retry_passive_defer_does_not_spam_log(capsys):
     mic = _make_mic(chat_route_settle_s=0.0)
-    mic._wanted = True
-    mic._release_xos_chat = False
     try:
         with patch.object(ld, "_q5_xos_chat_is_on", return_value=(True, None)) as chat_on, \
              patch.object(ld, "_q5_xos_chat_set") as chat_set, \
              patch.object(mic, "_schedule_retry") as sched, \
              patch.object(ld.subprocess, "Popen") as popen:
+            mic.start()
             mic.start(_from_retry=True)
-        chat_on.assert_called_once()
+            mic.start(_from_retry=True)
+        assert chat_on.call_count == 3
         chat_set.assert_not_called()
         popen.assert_not_called()
-        sched.assert_called_once()
-        assert capsys.readouterr().out == ""
+        assert sched.call_count == 3
+        out = capsys.readouterr().out
+        assert out.count("capture deferred while XOS chat owns the audio route") == 1
     finally:
         with patch.object(ld, "_stop_remote_mic_capture"):
             mic.stop()
@@ -441,13 +442,19 @@ def test_stop_cancels_start_blocked_on_global_xos_chat_lock():
     waiting_on_lock = threading.Event()
 
     class _SignalingLockProxy:
-        def __enter__(self):
+        def acquire(self, blocking=True, timeout=-1):
             waiting_on_lock.set()
-            real_lock.acquire()
+            return real_lock.acquire(blocking=blocking, timeout=timeout)
+
+        def release(self):
+            real_lock.release()
+
+        def __enter__(self):
+            self.acquire()
             return self
 
         def __exit__(self, exc_type, exc, tb):
-            real_lock.release()
+            self.release()
 
     with patch.object(ld, "_Q5_XOS_CHAT_LOCK", _SignalingLockProxy()), \
          patch.object(ld, "_q5_xos_chat_is_on") as chat_on, \
@@ -516,6 +523,7 @@ def test_mic_caches_discovered_device_and_invalidates_on_failure():
              patch.object(ld, "_find_remote_mic_device", return_value="plughw:3,0") as finder2, \
              patch.object(ld, "_stop_remote_mic_capture"), \
              patch.object(ld, "_raise_if_remote_process_exited", side_effect=RuntimeError("boom")), \
+             patch.object(mic, "_schedule_retry"), \
              patch.object(ld.subprocess, "Popen", side_effect=lambda *a, **kw: _FakeProc()):
             mic.stop()
             assert mic.dispatch("start", {})["state"] == "idle"
@@ -533,3 +541,160 @@ def test_mic_caches_discovered_device_and_invalidates_on_failure():
     finally:
         with patch.object(ld, "_stop_remote_mic_capture"):
             mic.stop()
+
+
+def test_start_defers_when_xos_chat_lock_held_by_another_thread():
+    mic = ld.MicPlugin(
+        {"device": "hw:1,0", "sample_rate_hz": 16000, "channels": 1, "chat_lock_timeout_s": 0.15},
+        "q5", None, types.SimpleNamespace(publish_audio=lambda _c: None),
+    )
+    acquired = threading.Event()
+    release_holder = threading.Event()
+
+    def hold_lock():
+        with ld._Q5_XOS_CHAT_LOCK:
+            acquired.set()
+            release_holder.wait(5.0)
+
+    holder = threading.Thread(target=hold_lock, daemon=True)
+    holder.start()
+    assert acquired.wait(2.0)
+    try:
+        with patch.object(ld, "_q5_xos_chat_is_on") as chat_on, \
+             patch.object(mic, "_schedule_retry") as sched, \
+             patch.object(ld.subprocess, "Popen") as popen:
+            res = mic.dispatch("start", {})
+        assert res["state"] == "idle"
+        sched.assert_called_once()
+        chat_on.assert_not_called()
+        popen.assert_not_called()
+    finally:
+        release_holder.set()
+        holder.join(timeout=2.0)
+        with patch.object(ld, "_stop_remote_mic_capture"):
+            mic.stop()
+
+
+def test_xos_chat_lock_released_before_device_probe_and_popen():
+    mic = ld.MicPlugin(
+        {"device": "auto", "sample_rate_hz": 16000, "channels": 1},
+        "q5", None, types.SimpleNamespace(publish_audio=lambda _c: None),
+    )
+
+    def lock_is_free() -> bool:
+        result = {"free": False}
+
+        def probe():
+            got = ld._Q5_XOS_CHAT_LOCK.acquire(blocking=False)
+            result["free"] = got
+            if got:
+                ld._Q5_XOS_CHAT_LOCK.release()
+
+        t = threading.Thread(target=probe)
+        t.start()
+        t.join(timeout=2.0)
+        return result["free"]
+
+    probe_free = []
+    popen_free = []
+
+    def fake_find():
+        probe_free.append(lock_is_free())
+        return "plughw:2,0"
+
+    def fake_popen(*_a, **_kw):
+        popen_free.append(lock_is_free())
+        return _FakeProc()
+
+    try:
+        with patch.object(ld, "_q5_xos_chat_is_on", return_value=(False, None)), \
+             patch.object(ld, "_find_remote_mic_device", side_effect=fake_find), \
+             patch.object(ld, "_stop_remote_mic_capture"), \
+             patch.object(ld, "_raise_if_remote_process_exited"), \
+             patch.object(ld.subprocess, "Popen", side_effect=fake_popen):
+            assert mic.dispatch("start", {})["state"] == "running"
+        assert probe_free == [True]
+        assert popen_free == [True]
+    finally:
+        with patch.object(ld, "_stop_remote_mic_capture"):
+            mic.stop()
+
+
+def test_retry_failure_logs_once_and_stop_cancellation_is_silent(capsys):
+    mic = _make_mic(chat_route_settle_s=0.0)
+    try:
+        with patch.object(ld, "_q5_xos_chat_is_on", return_value=(True, None)), \
+             patch.object(ld, "_q5_xos_chat_set", return_value=(False, "xos busy")), \
+             patch.object(mic, "_schedule_retry"), \
+             patch.object(ld.subprocess, "Popen"):
+            mic.dispatch("start", {})
+            mic.start(_from_retry=True)
+            mic.start(_from_retry=True)
+        out = capsys.readouterr().out
+        assert out.count("releasing XOS chat audio route") == 1
+        assert out.count("XOS chat did not release audio route: xos busy") == 1
+
+        entered_wait = threading.Event()
+        release_wait = threading.Event()
+
+        def cancelled_wait(_base, _wanted, _timeout, cancel_event=None):
+            del cancel_event
+            entered_wait.set()
+            release_wait.wait(2.0)
+            return False, "XOS chat wait cancelled"
+
+        with patch.object(ld, "_q5_xos_chat_is_on", return_value=(True, None)), \
+             patch.object(ld, "_q5_xos_chat_set", return_value=(True, None)), \
+             patch.object(ld, "_q5_xos_chat_wait", side_effect=cancelled_wait), \
+             patch.object(ld, "_stop_remote_mic_capture"), \
+             patch.object(ld.subprocess, "Popen"):
+            t = threading.Thread(target=lambda: mic.dispatch("start", {}))
+            t.start()
+            assert entered_wait.wait(2.0)
+            mic.stop()
+            release_wait.set()
+            t.join(timeout=2.0)
+        out2 = capsys.readouterr().out
+        assert "did not release audio route" not in out2
+    finally:
+        with patch.object(ld, "_stop_remote_mic_capture"):
+            mic.stop()
+
+
+def test_release_latch_clears_after_running():
+    mic = _make_mic(chat_route_settle_s=0.0)
+    try:
+        with patch.object(ld, "_q5_xos_chat_is_on", return_value=(False, None)), \
+             patch.object(ld, "_stop_remote_mic_capture"), \
+             patch.object(ld, "_raise_if_remote_process_exited"), \
+             patch.object(ld.subprocess, "Popen", return_value=_FakeProc()):
+            res = mic.dispatch("start", {})
+        assert res["state"] == "running"
+        assert mic._release_xos_chat is False
+    finally:
+        with patch.object(ld, "_stop_remote_mic_capture"):
+            mic.stop()
+
+
+def test_xos_json_request_handles_non_dict_body():
+    class _FakeResp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def read(self):
+            return b"[]"
+
+    with patch.object(ld.urllib.request, "urlopen", return_value=_FakeResp()):
+        chat_on, err = ld._q5_xos_chat_is_on("http://192.168.8.100:1888")
+    assert chat_on is None
+    assert "non-object JSON" in err
+
+
+def test_tool_description_documents_xos_chat_release():
+    mic = _make_mic(chat_route_settle_s=0.0)
+    desc = mic.get_tool()["description"].lower()
+    assert "xos voice chat" in desc
+    assert "project start" in desc
