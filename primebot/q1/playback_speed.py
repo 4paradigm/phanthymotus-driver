@@ -17,8 +17,7 @@ class PlaybackSpeedCard:
         return {'name': self.PREFIX, 'title': 'Motion Speed Control', 'type': 'actuator', 'multiInstance': False,
                 'description': '实时调整 Q1 正在进行的双臂动作速度，在限速范围内支持 0.5 到 2 倍速。',
                 'inputSchema': {'type': 'object', 'required': ['action'],
-                    # This card changes the owning replay's clock. It does not
-                    # acquire arm control; TrajectoryControl checks the active run.
+                    # The vendor child checks for an active replay before retiming.
                     'x-resource': 'q1_replay_tempo',
                     'properties': {'action': {'type': 'string', 'enum': ['preset', 'set_speed', 'info']},
                                    'preset': {'type': 'string', 'enum': list(SPEED_PRESETS), 'default': '1x'},
@@ -50,9 +49,15 @@ class PlaybackSpeedCard:
             else:
                 payload = ('speed_info' if action == 'info' else action, args)
             result = self.link.request('replay', payload, 1)
+            state = result.get('state')
+            if state in ('busy', 'unknown', 'initializing', 'cancelled'):
+                code = f'replay_{state}'
+                return {**result, 'state': 'error', 'code': code, 'error': code,
+                        'request_state': state, 'execution_confirmed': False}
             if result.get('error'):
                 raise ValueError(result['error'])
-            return result
+            return {**result, 'state': 'ready' if action == 'info' else state,
+                    'active': state == 'playing', 'replay_state': state}
         except ValueError as exc:
             # Match G1's machine-readable error contract for this card. Errors
             # raised in the replay child arrive as a normal reply rather than
@@ -73,7 +78,12 @@ class _ReplayRun:
     def __init__(self, action_id):
         self.action_id = action_id
         self.reply_sent = False
-        self.watching = False
+        self.stop_reply = None
+        self.timed_out = False
+
+    @property
+    def pending(self):
+        return self.reply_sent or self.timed_out
 
 
 class UpperReplayCard:
@@ -84,7 +94,9 @@ class UpperReplayCard:
         self.link = link
         self._lock = threading.Lock()
         self._active = None
-        self._timeout = REPLAY_TIMEOUT_S
+        # Leave room for the final stop RPC and ACP before Core's deadline.
+        # The longest valid clip at minimum speed takes 60 s plus alignment.
+        self._timeout = REPLAY_TIMEOUT_S - 5
         self._poll = REPLAY_POLL_S
 
     def get_tool(self):
@@ -110,8 +122,30 @@ class UpperReplayCard:
     def start(self):
         return {'state': 'ready'}
 
+    def _request_stop(self):
+        try:
+            result = self.link.request('replay', ('stop', {}), 1)
+        except (OSError, EOFError, RuntimeError):
+            return self._unknown('stop_unconfirmed')
+        if not isinstance(result, dict):
+            return self._unknown('stop_unconfirmed')
+        state = result.get('state')
+        if state not in ('stopped', 'idle', 'ready', 'commands_sent') and not (
+                state == 'error' and 'frames' in result):
+            return {**result, **self._unknown(result.get('error') or 'stop_unconfirmed')}
+        return {**result, 'state': 'idle', 'replay_state': state, 'execution_confirmed': False}
+
     def stop(self):
-        return self.link.request('replay', ('stop', {}), 1)
+        # Never wait for the command lock before sending a stop.
+        run = self._active
+        result = self._request_stop()
+        if run is not None and result['state'] == 'idle':
+            with self._lock:
+                if self._active is run:
+                    run.stop_reply = result
+                    if run.timed_out:
+                        self._active = None
+        return result
 
     @staticmethod
     def _pending():
@@ -127,21 +161,31 @@ class UpperReplayCard:
     def dispatch(self, action, args):
         if action == 'start':
             return self.start()
-        if action not in ('capture', 'finish', 'play', 'info', 'stop'):
+        if action == 'stop':
+            return self.stop()
+        if action not in ('capture', 'finish', 'play', 'info'):
             return {'error': 'unknown_action'}
         if action == 'play':
             with self._lock:
-                if self._active is not None and self._active.reply_sent:
+                if self._active is not None and self._active.pending:
                     return self._pending()
-                result = self.link.request('replay', (action, args), 1)
+                action_id = f'q1_replay_{uuid4().hex}'
+                result = self.link.request('replay', (action, {**args, '_action_id': action_id}), 1)
+                if result.get('state') == 'unknown':
+                    # The child may have started despite a lost play reply.
+                    # Never replay a write to discover its outcome.
+                    stopped = self._request_stop()
+                    if stopped['state'] != 'idle':
+                        self._active = _ReplayRun(action_id)
+                        self._active.timed_out = True
+                    return {**self._unknown('play_unconfirmed'), 'stop_state': stopped['state']}
                 if result.get('error') or result.get('state') != 'playing':
                     return result
-                action_id = f'q1_replay_{uuid4().hex}'
                 self._active = _ReplayRun(action_id)
                 return {**result, 'action_id': UpperReplayAction(action_id)}
         if action in ('capture', 'finish'):
             with self._lock:
-                if self._active is not None and self._active.reply_sent:
+                if self._active is not None and self._active.pending:
                     return self._pending()
                 return self.link.request('replay', (action, args), 1)
         return self.link.request('replay', (action, args), 1)
@@ -152,41 +196,44 @@ class UpperReplayCard:
             return
         with self._lock:
             run = self._active
-            if run is None or run.action_id != str(action_id) or run.reply_sent:
+            if run is None or run.action_id != str(action_id) or run.pending:
                 return
-            run.reply_sent = run.watching = True
+            run.reply_sent = True
         try:
             threading.Thread(target=self._watch_replay, args=(run,),
                              name='q1-upper-replay', daemon=True).start()
         except RuntimeError:
             self._watch_replay(run)
 
-    def _complete_replay(self, run, status, result):
+    def _complete_replay(self, run, status, result, *, timed_out=False):
         with self._lock:
             if self._active is not run:
                 return
-            self._active = None
+            run.timed_out = timed_out
+            if not timed_out or run.stop_reply is not None:
+                self._active = None
         self._notify(str(run.action_id), status, result, self.PREFIX, retries=2, verify_ack=True)
 
     def _watch_replay(self, run):
         # Replay commands finish in the vendor child, so poll its read-only
         # status. Never equate the last published command with physical rest.
         deadline = time.monotonic() + self._timeout
-        while True:
+        while time.monotonic() < deadline:
             try:
                 sample = self.link.request('replay', ('info', {}), 1)
-            except Exception as exc:
-                self._complete_replay(run, 'error', self._unknown(f'replay_status_unavailable: {exc}'))
-                return
+            except Exception:
+                sample = None
+            if run.stop_reply is not None:
+                sample = {**run.stop_reply, 'state': run.stop_reply['replay_state']}
             state = sample.get('state') if isinstance(sample, dict) else None
             if state == 'commands_sent':
                 self._complete_replay(run, 'completed', {
                     **sample, 'execution_confirmed': False,
                     'message': '回放指令序列已发送完毕；不确认机身已停止或到位。'})
                 return
-            if state in ('stopped', 'cancelled'):
+            if state == 'stopped':
                 self._complete_replay(run, 'cancelled', {
-                    **sample, 'state': 'stopped', 'execution_confirmed': False,
+                    **sample, 'execution_confirmed': False,
                     'message': '回放已停止发送指令；不确认机身已停止或到位。'})
                 return
             if state == 'error':
@@ -195,19 +242,13 @@ class UpperReplayCard:
                     'execution_confirmed': False,
                     'message': '回放异常终止；不确认机身已停止或到位。'})
                 return
-            if state in ('initializing', 'unknown'):
-                self._complete_replay(run, 'error', self._unknown('replay_status_unknown'))
-                return
-            if state not in ('playing', 'busy'):
-                reason = sample.get('error') if isinstance(sample, dict) else None
-                self._complete_replay(run, 'error', self._unknown(reason or 'replay_status_unknown'))
-                return
+            # A timeout, invalid response or cancelled *query* says nothing
+            # about the publisher. Only retry reads, never the motion itself.
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
             time.sleep(min(self._poll, remaining))
-        try:
-            self.link.request('replay', ('stop', {}), 1)
-        except Exception:
-            pass
-        self._complete_replay(run, 'error', self._unknown('completion_timeout'))
+        self.stop()
+        # If the stop RPC was also lost, keep new runs blocked until an
+        # explicit stop gets a reply. Report the timeout exactly once.
+        self._complete_replay(run, 'error', self._unknown('completion_timeout'), timed_out=True)

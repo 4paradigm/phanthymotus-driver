@@ -40,9 +40,12 @@ class ReplayTest(unittest.TestCase):
             self.replay.tick()
 
     def test_retime(self):
-        self.play()
+        action_id = self.play()["action_id"]
         self.advance(50)
         result = self.speed.dispatch("preset", {"preset": "0.5x"})
+        self.assertTrue(result["active"])
+        self.assertEqual(result["action_id"], action_id)
+        self.assertEqual(self.speed.dispatch("info", {})["state"], "ready")
         self.assertEqual(result["position_s"], .5)
         self.assertEqual(result["current_speed_scale"], 1)
         self.advance(25)
@@ -53,6 +56,7 @@ class ReplayTest(unittest.TestCase):
         self.assertAlmostEqual(self.commands[-1][2], STAND[2] + .1625)
         self.advance(60)
         self.assertEqual(self.replay.state, "commands_sent")
+        self.assertFalse(self.speed.dispatch("info", {})["active"])
         self.assertEqual(len(self.commands), 180)
         self.assertEqual(self.commands[-1], STAND)
         self.assertTrue(all(p[:2] == STAND[:2] for p in self.commands))
@@ -94,7 +98,9 @@ class ReplayTest(unittest.TestCase):
     def test_stop(self):
         self.play()
         self.advance(10)
-        self.owner.stop()
+        result = self.owner.stop()
+        self.assertEqual((result["state"], result["replay_state"]), ("idle", "stopped"))
+        self.assertFalse(result["execution_confirmed"])
         self.advance(20)
         self.assertEqual(len(self.commands), 10)
 
@@ -174,7 +180,41 @@ class ReplayTest(unittest.TestCase):
             pose = list(STAND)
             pose[7] += min(i, 100 - i) * .007
             self.replay.observe(self.now, tuple(pose))
+        self.assertEqual(self.owner.dispatch("finish", {})["error"], "joint_limit:right_shoulder_roll_joint")
+        self.assertEqual(self.replay.frames[-1][0], 2 * NS)
+
+    def test_stand_window_is_still_enforced_inside_joint_limits(self):
+        self.owner.dispatch("capture", {})
+        for i in range(101):
+            self.now += 20_000_000
+            pose = list(STAND)
+            pose[2] += min(i, 100 - i) * .007
+            self.replay.observe(self.now, tuple(pose))
         self.assertEqual(self.owner.dispatch("finish", {})["error"], "outside_replay_envelope")
+
+    def test_diagnostics_and_gap_between_callbacks(self):
+        self.play()
+        self.advance(2)
+        self.now += 101_000_000
+        self.replay.observe(self.now, STAND)
+        self.replay.tick()
+        self.assertEqual(len(self.commands), 2)
+        info = self.replay.info()
+        self.assertEqual(info["error"], "stale_joint_feedback")
+        stats = info["diagnostics"]
+        self.assertEqual(stats["feedback_gap_bins_ms"], [2, 0, 0, 0, 1])
+        self.assertEqual(stats["max_feedback_gap_ms"], 101)
+        self.assertEqual(stats["max_tick_ms"], 10)
+        self.assertGreater(stats["max_tracking_rad"], 0)
+
+    def test_speed_transport_errors_are_machine_readable(self):
+        link = Mock()
+        for state in ("busy", "unknown", "cancelled", "initializing"):
+            link.request.return_value = {"state": state}
+            result = PlaybackSpeedCard(link).dispatch("set_speed", {"speed_scale": .75})
+            self.assertEqual(result["state"], "error")
+            self.assertEqual(result["code"], "replay_" + state)
+            self.assertEqual(result["error"], result["code"])
 
     def test_disabled(self):
         self.check.side_effect = ValueError("upper_replay_disabled")
@@ -308,13 +348,10 @@ class ReplayCompletionTest(unittest.TestCase):
         self.assertEqual(args[2]["state"], "stopped")
         self.assertFalse(args[2]["execution_confirmed"])
 
-    def test_preempted_status_and_failure_are_distinct_terminal_events(self):
+    def test_only_child_terminal_states_end_polling(self):
         cases = [
-            ({"state": "cancelled", "accepted": False}, "cancelled", "stopped", None),
+            ({"state": "stopped"}, "cancelled", "stopped", None),
             ({"state": "error", "error": "tracking_error"}, "error", "error", "tracking_error"),
-            ({"state": "idle"}, "error", "unknown", "replay_status_unknown"),
-            ({"state": "unknown", "error": "send_failed"}, "error", "unknown", "replay_status_unknown"),
-            (RuntimeError("link closed"), "error", "unknown", "replay_status_unavailable: link closed"),
         ]
         for sample, status, state, error in cases:
             with self.subTest(sample=sample):
@@ -326,6 +363,48 @@ class ReplayCompletionTest(unittest.TestCase):
                 self.assertEqual((args[1], args[2]["state"], args[2].get("error")),
                                  (status, state, error))
                 self.assertFalse(args[2]["execution_confirmed"])
+
+    def test_transient_poll_failure_keeps_the_same_action_pending(self):
+        samples = iter([{"state": "unknown"}, {"error": "replay_unavailable"},
+                        RuntimeError("link closed"), {"state": "initializing"}, {"state": "idle"},
+                        {"state": "cancelled", "accepted": False}, None, {"state": "playing"},
+                        {"state": "commands_sent"}])
+        card, link, events, done = self.make_card(lambda: next(samples))
+        reply = card.dispatch("play", {"confirm": True})
+        card.response_sent(reply["action_id"])
+        self.wait(done)
+        self.assertEqual(link.calls, ["play"] + ["info"] * 9)
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0][0][:2], (reply["action_id"], "completed"))
+
+    def test_lost_play_reply_never_repeats_motion_or_assumes_stop(self):
+        link = Mock()
+        link.request.side_effect = [{"state": "unknown"}, RuntimeError("link closed"),
+                                    {"state": "stopped"}, {"state": "capturing"}]
+        card = UpperReplayCard(link)
+        result = card.dispatch("play", {"confirm": True})
+        self.assertEqual(result["error"], "play_unconfirmed")
+        self.assertEqual(result["stop_state"], "unknown")
+        self.assertEqual(card.dispatch("capture", {})["error"], "replay_action_pending")
+        self.assertEqual(card.dispatch("stop", {})["state"], "idle")
+        self.assertEqual(card.dispatch("capture", {})["state"], "capturing")
+        self.assertEqual([c.args[1][0] for c in link.request.call_args_list],
+                         ["play", "stop", "stop", "capture"])
+
+    def test_unconfirmed_timeout_stop_blocks_new_run_until_confirmed(self):
+        card, link, events, done = self.make_card(lambda: {"state": "unknown"}, timeout=.01)
+        original = link.request
+        link.request = lambda k, p, t: {"state": "unknown"} if p[0] == "stop" else original(k, p, t)
+        reply = card.dispatch("play", {"confirm": True})
+        card.response_sent(reply["action_id"])
+        self.wait(done)
+        self.assertEqual(events[0][0][2]["error"], "completion_timeout")
+        self.assertEqual(card.dispatch("stop", {})["state"], "unknown")
+        self.assertEqual(card.dispatch("play", {"confirm": True})["error"], "replay_action_pending")
+        link.request = original
+        self.assertEqual(card.dispatch("stop", {})["state"], "idle")
+        self.assertEqual(card.dispatch("capture", {})["state"], "ready")
+        self.assertEqual(len(events), 1)
 
     def test_timeout_stops_best_effort_and_never_reports_completion(self):
         card, link, events, done = self.make_card(lambda: {"state": "playing"}, timeout=.005)

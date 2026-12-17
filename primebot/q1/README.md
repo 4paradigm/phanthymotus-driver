@@ -552,7 +552,7 @@ save is performed.
    with `stop`. This is measured feedback, not the original command trajectory.
 2. Hardware output defaults off (`upper_replay_enabled: false`). Commission
    the [Q1 custom upper interface](https://github.com/PrimebotTech/primebot-q1-sdk/blob/bd4899a5851ec0614db4daca36850bc8d792313e/docs/zh/接口说明.md)
-   and verify time sync (feedback age 0–100 ms, capture gaps at most 100 ms),
+   and verify clock behaviour (local feedback age 0–100 ms, capture gaps at most 100 ms),
    exclusive command ownership, mode, stop behavior and
    the robot-specific motion envelope before enabling. An operator must keep
    the robot in stable BIPED_CUSTOM_UPPER with no other controller publishing.
@@ -564,24 +564,38 @@ save is performed.
    within 0.04 rad of stand, and stay below 0.5 rad/s. Start mismatch above
    0.015 rad is rejected. Smaller offsets are aligned at up to 0.15 rad/s
    before the recording clock starts. Speed changes are refused in this phase.
-   Peak recorded speed constrains the allowed multiplier.
+   Peak recorded speed constrains the allowed multiplier. Each recorded arm
+   position and each outgoing target must also satisfy the SDK joint limits.
 4. While playing, use `motion_speed_control` with
    `{"action":"preset","preset":"0.5x"}` or
    `{"action":"set_speed","speed_scale":1.5}`. The ramp changes by at most
    2 multiplier units per second. `info` reports requested, target and
    instantaneous clock rates, bounds and position, not measured motor speeds.
+   Speed queries return `state=ready`, `active`, `replay_state` and, while
+   active, the replay's `action_id`. A transport failure returns `state=error`
+   and a machine-readable `code`. Never infer a new speed from a timeout.
 5. Poll `upper_replay.info` for terminal state. `commands_sent` only means the
    last command was published. Stop, interruption, loss of valid feedback or
    mode, excessive tracking error and timer stalls stop further publication.
    This does not confirm physical standstill or switch modes. Use the hardware
    stop procedure if necessary. Never rely on software stop for emergency braking.
 
+   A successful lifecycle `stop` returns `idle` with the child state in
+   `replay_state`. An unconfirmed stop returns `unknown`. The completion
+   watcher retries only read-only polls. If no terminal result arrives within
+   70 s it requests stop before Core's 75 s timeout. An unanswered play
+   request also prompts a stop, never a second play. If that stop cannot be
+   confirmed, capture and replay remain blocked until an explicit stop succeeds.
+
    The command publisher uses the Q1 SDK interface's Best Effort, Volatile,
    depth-10 QoS for the 100 Hz custom-joint topic. Feedback is ordered and
    timed by its source stamps, while freshness and the feedback watchdog use
    local receipt time so a clock offset between the Orin and robot cannot make
    every sample look stale. Obviously future, corrupt and out-of-order source
-   samples cannot replace the last good feedback or block later normal samples.
+   samples cannot advance the source watermark. Read-only capture can skip
+   one isolated invalid or unordered sample. A second consecutive reject,
+   a stale local sample or a source gap over 100 ms still aborts capture.
+   Invalid poses and non-increasing source stamps abort active playback.
 
 The replay guards are provisional commissioning constraints. The nearest arm
 joint limit in the SDK table is right shoulder roll (0.0873 rad versus
@@ -592,6 +606,14 @@ trial cap. A 40 ms command gap is four nominal cycles, or up to 0.02 rad of
 reference motion. The 100 ms freshness and 0.10 rad tracking gates are
 engineering assumptions, not measured stopping bounds. Validate tracking,
 stop and mode loss under supervision before considering merge.
+
+For commissioning, record `upper_replay.info.diagnostics` separately after
+capture and after play. Each operation resets these counters. The five
+`feedback_gap_bins_ms` counts are local receipt intervals ≤10, (10,20],
+(20,40], (40,100] and >100 ms. Record `max_feedback_gap_ms`, `max_tick_ms`,
+`max_tracking_rad` and `rejected_capture_samples` alongside the device, image,
+action and observed physical outcome. These software observations alone do
+not verify the robot's stopping behaviour.
 
 Offline from primebot/q1/tests with tests/requirements.txt installed:
 `python -B -m unittest test_upper_replay test_replay_bridge test_integration test_vendor_link test_preset_postures`.

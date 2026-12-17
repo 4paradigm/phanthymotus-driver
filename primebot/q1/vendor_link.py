@@ -384,8 +384,11 @@ class VendorLink:
         light = kind == "light"
         speech = kind == "tts"
         replay_stop = kind == "replay" and payload[0] == "stop"
+        # Read-only polls have their own request IDs and cannot start motion.
+        # Holding _call across their round trip would reject live speed changes.
+        replay_query = kind == "replay" and payload[0] in ("info", "speed_info")
         epoch = self._replay_epoch
-        exclusive = not (light or speech or replay_stop)
+        exclusive = not (light or speech or replay_stop or replay_query)
         reserving = kind == "reserve_teaching"
         # stop_motion can issue DEFAULT_POS or a mode switch. No preset can
         # be active under a teaching reservation, so never reset the arms here.
@@ -446,7 +449,7 @@ class VendorLink:
                     slot["progress"].update(accepted=None, command_sent=None)
                 rid = uuid4().hex
                 self._pending[rid] = slot
-                if exclusive and not reserving:
+                if exclusive and not reserving and kind != "replay":
                     self._cancel.clear()
                 try:
                     # Leave the child time to answer its own timeout through the pipe.

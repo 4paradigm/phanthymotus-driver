@@ -12,6 +12,22 @@ VELOCITY = .5  # commissioning limit, rad/s
 NS = 1_000_000_000
 MAX_SOURCE_FUTURE_NS = int(STAMP_MAX_FUTURE * NS)
 
+# Q1 SDK joint table, radians. The stand-relative window remains an additional gate.
+LIMITS = {
+    "waist_roll_joint": (-.2618, .2618), "waist_yaw_joint": (-1.5708, 1.5708),
+    "left_shoulder_pitch_joint": (-3.1416, 1.5708), "right_shoulder_pitch_joint": (-3.1416, 1.5708),
+    "left_shoulder_roll_joint": (-.0873, 2.7925), "right_shoulder_roll_joint": (-2.7925, .0873),
+    "left_shoulder_yaw_joint": (-1.5708, 1.5708), "right_shoulder_yaw_joint": (-1.5708, 1.5708),
+    "left_elbow_joint": (-.8727, 1.6581), "right_elbow_joint": (-.8727, 1.6581),
+}
+
+
+def check_limits(names, positions):
+    for name, position in zip(names, positions, strict=True):
+        low, high = LIMITS[name]
+        if not low <= position <= high:
+            raise ValueError("joint_limit:" + name)
+
 
 def distance(a, b):
     return max(abs(x - y) for x, y in zip(a, b, strict=True))
@@ -27,6 +43,12 @@ class UpperReplay:
         # Owned here rather than by the ROS callback so a new capture/play can
         # start a fresh ordering epoch after a robot clock step backwards.
         self.last_source = None
+        self.reset_stats()
+
+    def reset_stats(self):
+        self.gaps = [0] * 5
+        self.max_gap_ms = self.max_tracking_rad = self.max_tick_ms = 0.
+        self.rejected = self.consecutive_rejects = 0
 
     @property
     def playing(self):
@@ -35,10 +57,24 @@ class UpperReplay:
     def observe(self, stamp, pose, *, source_ns=None):
         if (len(pose) != 10 or not all(map(math.isfinite, pose)) or
                 (self.sample and stamp <= self.sample[0])):
+            if self.capture is not None:
+                self.rejected += 1
+                self.consecutive_rejects += 1
+                # Only a read-only capture may skip one bad frame. Never
+                # refresh the watchdog or append a synthetic sample.
+                if self.consecutive_rejects == 1:
+                    return
             self.sample = None
             if self.playing or self.capture is not None:
                 self.abort("invalid_joint_feedback")
             return
+        self.consecutive_rejects = 0
+        if self.sample and (self.playing or self.capture is not None):
+            gap_ms = (stamp - self.sample[0]) / 1_000_000
+            self.max_gap_ms = max(self.max_gap_ms, gap_ms)
+            self.gaps[sum(gap_ms > edge for edge in (10, 20, 40, 100))] += 1
+            if gap_ms > 100:
+                self.abort("stale_joint_feedback")
         self.sample = stamp, pose
         if self.capture is None:
             return
@@ -61,8 +97,8 @@ class UpperReplay:
         frames = self.capture
         if not frames or frames[-1][0] - frames[0][0] < NS:
             raise ValueError("capture_too_short")
-        # The tightest SDK stop is right shoulder roll (+0.0873 rad),
-        # just 0.3099 rad from the SDK stand pose.
+        for _, q in frames:
+            check_limits(UPPER[2:], q)
         if any(distance(q, STAND[2:]) > .30 for _, q in frames):
             raise ValueError("outside_replay_envelope")
         if any(distance(q, STAND[2:]) > .04 for _, q in (frames[0], frames[-1])):
@@ -82,6 +118,11 @@ class UpperReplay:
 
     def info(self):
         result = {"state": self.state, "frames": len(self.frames), "execution_confirmed": False}
+        result["diagnostics"] = {
+            "feedback_gap_bins_ms": list(self.gaps), "max_feedback_gap_ms": self.max_gap_ms,
+            "max_tick_ms": self.max_tick_ms, "max_tracking_rad": self.max_tracking_rad,
+            "rejected_capture_samples": self.rejected,
+        }
         if self.capture is not None:
             result["captured_frames"] = len(self.capture)
             if self.capture:
@@ -111,8 +152,10 @@ class UpperReplay:
                     raise ValueError("approach_in_progress")
                 self.requested = validate_speed_scale(args.get("speed_scale"))
                 self.tempo.set_speed(self.requested, self.clock)
-            elif action in ("info", "speed_info"):
+            elif action == "info":
                 return self.info()
+            elif action == "speed_info":
+                return self.speed_info()
             elif action == "finish" and self.capture is not None:
                 self.feedback(now)
                 self.finish()
@@ -121,6 +164,7 @@ class UpperReplay:
             elif action == "capture":
                 self.feedback(now)
                 self.capture, self.failure, self.state = [], None, "capturing"
+                self.reset_stats()
                 self.last_source = None
             elif action == "play":
                 if args.get("confirm") is not True or not self.frames:
@@ -130,6 +174,9 @@ class UpperReplay:
                 pose = self.feedback(now)
                 if distance(pose, STAND) > .05 or distance(pose[2:], self.frames[0][1]) > .015:
                     raise ValueError("start_pose_mismatch")
+                check_limits(UPPER, pose)
+                self.reset_stats()
+                self.action_id = args.get("_action_id")
                 self.waist, self.last, self.index = pose[:2], now, 1
                 self.requested, self.failure, self.state = scale, None, "playing"
                 # Align before the recording clock starts. This phase is never retimed.
@@ -140,9 +187,15 @@ class UpperReplay:
                 self.last_source = None
             else:
                 raise ValueError("invalid_replay_action")
-            return self.info()
+            return self.speed_info() if action == "set_speed" else self.info()
         except ValueError as exc:
             return {"error": str(exc), "accepted": False}
+
+    def speed_info(self):
+        result = self.info()
+        if self.playing:
+            result["action_id"] = self.action_id
+        return result
 
     def tick(self):
         try:
@@ -153,6 +206,7 @@ class UpperReplay:
                 return
             self.check()
             pose = self.feedback(now)
+            self.max_tick_ms = max(self.max_tick_ms, (now - self.last) / 1_000_000)
             if not 0 < now - self.last <= 40_000_000:
                 raise ValueError("command_timing_fault")
             self.last = now
@@ -167,8 +221,12 @@ class UpperReplay:
                 tb, b = self.frames[self.index]
                 fraction = (pos - ta) / (tb - ta)
             target = self.waist + tuple(x + (y - x) * fraction for x, y in zip(a, b))
-            if distance(target, pose) > .10:
+            check_limits(UPPER, target)
+            tracking = distance(target, pose)
+            self.max_tracking_rad = max(self.max_tracking_rad, tracking)
+            if tracking > .10:
                 raise ValueError("tracking_error")
+            check_limits(UPPER, pose)
             self.publish(target)
             if pos >= self.frames[-1][0]:
                 self.tempo, self.state = None, "commands_sent"
@@ -226,9 +284,9 @@ def attach_replay(node, motion, enabled):
         if source > node.get_clock().now().nanoseconds + MAX_SOURCE_FUTURE_NS:
             return
         valid = replay.last_source is None or source > replay.last_source
-        if valid:
-            replay.last_source = source
         pose = tuple(values.get(name, math.nan) for name in UPPER) if valid else ()
+        if valid and all(map(math.isfinite, pose)):
+            replay.last_source = source
         # The ROS header comes from the robot clock. Only use it to order
         # samples and time the path; freshness is measured on local receipt.
         replay.observe(time.monotonic_ns(), pose, source_ns=source)

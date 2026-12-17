@@ -308,6 +308,29 @@ class VendorLinkTest(unittest.TestCase):
                 link._route(("reply", rid, {"state": "ready"}))
                 self.assertEqual(control.result(timeout=1)["state"], "ready")
 
+    def test_replay_polls_do_not_own_motion_lock_or_clear_cancel(self):
+        link = VendorLink(93)
+        sent = Queue()
+        link._ready, link._conn = True, Mock(send=sent.put)
+        link.cancel()
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            def submit(action):
+                future = pool.submit(link.request, "replay", (action, {}), 2)
+                kind, rid, payload, _ = sent.get(timeout=1)
+                self.assertEqual((kind, payload[0]), ("replay", action))
+                return future, rid
+
+            watcher = submit("info")
+            self.assertFalse(link.busy())
+            speed = submit("set_speed")
+            self.assertTrue(link.busy())
+            query = submit("speed_info")
+            self.assertTrue(link._cancel.is_set())
+            for future, rid in (query, speed, watcher):
+                link._route(("reply", rid, {"state": "playing", "id": rid}))
+                self.assertEqual(future.result(timeout=1)["id"], rid)
+            self.assertFalse(link.busy())
+
     def test_requests_battery_completion_and_restart(self):
         link = VendorLink(93, target=fake_link)
         done = []

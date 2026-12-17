@@ -93,7 +93,9 @@ class ReplayBridgeTest(unittest.TestCase):
             self.assertEqual([j.name for j in m.joints], UPPER)
             self.assertEqual(tuple(j.position for j in m.joints[:2]), STAND[:2])
         hook = self.bundle.get_all_tools()[0]["inputSchema"]["x-hooks"]["on_interrupt_all"]
-        self.assertEqual(self.bundle.dispatch("upper_replay", hook)["state"], "stopped")
+        reply = self.bundle.dispatch("upper_replay", hook)
+        self.assertEqual((reply["state"], reply["replay_state"]), ("idle", "stopped"))
+        self.assertFalse(reply["execution_confirmed"])
         self.step(10)
         self.assertEqual(len(self.sent), 125)
 
@@ -127,8 +129,34 @@ class ReplayBridgeTest(unittest.TestCase):
         self.assertNotIn("error", self.call("info"))
         self.assertEqual(self.call("info")["state"], "playing")
 
+    def test_capture_skips_only_isolated_rejects_without_refreshing_feedback(self):
+        self.call("stop")
+        self.call("capture")
+        self.now += 20_000_000
+        self.feed(STAND)
+        self.feed(STAND)
+        self.now += 20_000_000
+        self.feed(STAND)
+        info = self.call("info")
+        self.assertEqual(info["captured_frames"], 2)
+        self.assertEqual(info["diagnostics"]["rejected_capture_samples"], 1)
+        self.feed(STAND)
+        self.feed(STAND)
+        self.assertEqual(self.call("info")["error"], "invalid_joint_feedback")
+
+    def test_capture_rejected_stamp_never_refreshes_watchdog(self):
+        self.call("stop")
+        self.call("capture")
+        self.now += 20_000_000
+        self.feed(STAND)
+        self.now += 90_000_000
+        self.feed(STAND, source_ns=self.now - 90_000_000)
+        self.now += 11_000_000
+        self.tick()
+        self.assertEqual(self.call("info")["error"], "stale_joint_feedback")
+
     def test_capture_resets_source_order_after_clock_steps_backwards(self):
-        self.assertEqual(self.call("stop")["state"], "stopped")
+        self.assertEqual(self.call("stop")["state"], "idle")
         self.now += 10_000_000
         self.assertEqual(self.call("capture")["state"], "capturing")
         earlier = self.now - 30_000_000_000
@@ -144,7 +172,7 @@ class ReplayBridgeTest(unittest.TestCase):
         # This sample is within the allowed lead while idle and advances the
         # watermark. The next play must start a new ordering epoch even though
         # the following, rolled-back source stamps are below the old mark.
-        self.assertEqual(self.call("stop")["state"], "stopped")
+        self.assertEqual(self.call("stop")["state"], "idle")
         self.now += 10_000_000
         self.feed(STAND, source_ns=self.now + 48_000_000)
         reply = self.call("play", confirm=True)
