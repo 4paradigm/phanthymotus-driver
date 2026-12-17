@@ -635,7 +635,7 @@ class PantherDevice:
             if name not in joint_indices:
                 continue
             row = joint_row(msg, index)
-            if row is None:
+            if row is None or (name in ("joint_lf", "joint_rf") and not 0.0 <= row["q"] <= 1.0):
                 dropped += 1
             else:
                 rows[name] = row
@@ -917,13 +917,20 @@ class PantherDevice:
 
     def gripper_state(self) -> dict:
         out = {"timestamp_ms": int(time.time() * 1000), "source_topics": {}}
-        for side in ("left", "right"):
+        for side, joint in (("left", "joint_lf"), ("right", "joint_rf")):
             msg, received = self._get(f"gripper_{side}")
+            row = dedicated_row(msg, joint, gripper=True) if msg is not None else None
+            data = _message_dict(msg)
+            if data is not None:
+                positions = (json_float(value) for value in msg.position)
+                data["position"] = [value if value is not None and 0.0 <= value <= 1.0 else None
+                                    for value in positions]
             out[side] = {
                 "available": msg is not None,
                 "fresh": fresh(received),
                 "age_ms": age_ms(received),
-                "data": _message_dict(msg),
+                "position_valid": row is not None,
+                "data": data,
             }
             out["source_topics"][side] = f"/{side}_gripper/joint_states"
         return out
@@ -1588,6 +1595,11 @@ class PantherDevice:
             stale = [side for side in ("left", "right") if not feedback[side]["fresh"]]
             if stale:
                 raise RuntimeError("fresh gripper feedback is required for: " + ", ".join(stale))
+            invalid = [side for side in ("left", "right") if not feedback[side]["position_valid"]]
+            if invalid:
+                if action == "start":
+                    raise RuntimeError("valid gripper position is required for: " + ", ".join(invalid))
+                return {"state": "unavailable", "feedback": feedback, "controllers": states}
             return {"state": "ready", "feedback": feedback, "controllers": states}
         if action not in ("set", "open", "close"):
             raise ValueError(f"unsupported gripper action: {action}")
