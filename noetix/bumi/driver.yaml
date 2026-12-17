@@ -15,6 +15,7 @@ build_context_extras:
 cards:
   - { name: imu,               type: sensor }
   - { name: battery,           type: sensor }
+  - { name: battery_estimation, type: sensor }
   - { name: joints,            type: sensor }
   - { name: model,             type: resource }
   - { name: loco,              type: actuator }
