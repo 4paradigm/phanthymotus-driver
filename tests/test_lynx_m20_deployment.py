@@ -129,7 +129,7 @@ class RuntimeIntegrationTests(unittest.TestCase):
                 ("Gait", "JointsData", "MotionInfo", "MotionState", "NavCmd", "NavSat", "StdMsgInt32", "StdStatus")}),
             "nav_msgs.msg": SimpleNamespace(Odometry=type("Odometry", (), {})),
             "sensor_msgs.msg": SimpleNamespace(Imu=type("Imu", (), {}), PointCloud2=type("PointCloud2", (), {})),
-            "std_msgs.msg": SimpleNamespace(String=type("String", (), {}), UInt8MultiArray=type("UInt8MultiArray", (), {})),
+            "std_msgs.msg": SimpleNamespace(String=SimpleNamespace, UInt8MultiArray=type("UInt8MultiArray", (), {})),
             "rclpy.qos": Mock(QoSProfile=SimpleNamespace),
             "rclpy.qos_event": Mock(SubscriptionEventCallbacks=SimpleNamespace),
         }
@@ -161,7 +161,15 @@ class RuntimeIntegrationTests(unittest.TestCase):
                         qos = {c.args[1]: c.args[3] for c in robot.create_subscription.call_args_list}
                         policies = imports["rclpy.qos"]
                         self.assertEqual(policies.ReliabilityPolicy.RELIABLE, qos["/HES_STATUS"].reliability)
-                        self.assertEqual(policies.DurabilityPolicy.TRANSIENT_LOCAL, qos["/HES_STATUS"].durability)
+                        durability = policies.DurabilityPolicy
+                        self.assertEqual(durability.VOLATILE, qos["/HES_STATUS"].durability)
+                        for offered in (durability.TRANSIENT_LOCAL, durability.VOLATILE):
+                            writer = SimpleNamespace(endpoint_gid=[1], qos_profile=SimpleNamespace(durability=offered))
+                            robot.get_publishers_info_by_topic.return_value = [writer]
+                            nodes._publish_monitor_frames()
+                            sub = robot.create_subscription.call_args
+                            self.assertEqual(("/HES_STATUS", offered), (sub.args[1], sub.args[3].durability))
+                        robot.get_publishers_info_by_topic.return_value = []
                         self.assertEqual(policies.ReliabilityPolicy.BEST_EFFORT, qos["/GPS"].reliability)
                         # Exercise every actually registered Card for each model,
                         # not just representative fake state-stream names.

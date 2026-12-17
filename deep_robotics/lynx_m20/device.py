@@ -10,6 +10,7 @@ import struct
 import threading
 import time
 from array import array
+from functools import partial
 
 from basic_server import BasicServerClient
 from common.vendor_runtime import action_schema, jsonable, tool
@@ -165,20 +166,20 @@ class M20Nodes:
                 monitor = f"/{namespace}/lynx_m20/monitor/{key}"
                 self.streams[key]["monitor_topic"] = monitor
                 self._monitor_publishers[key] = self.core.create_publisher(String, monitor, depth, latest_only=key not in CHANGE_FIELDS)
-                retained = key == "hard_estop"
-                qos = QoSProfile(depth=depth,
-                                 reliability=ReliabilityPolicy.RELIABLE if retained else ReliabilityPolicy.BEST_EFFORT,
-                                 durability=DurabilityPolicy.TRANSIENT_LOCAL if retained else DurabilityPolicy.VOLATILE)
+                if key != "hard_estop":
+                    qos = QoSProfile(depth=depth, reliability=ReliabilityPolicy.BEST_EFFORT)
             events = None
             if key in self._monitor_publishers:
                 events = SubscriptionEventCallbacks(liveliness=lambda event, k=key: self._liveliness(k, event))
-            self.robot.create_subscription(
-                msg_type,
-                robot_topic,
-                self._callback(key, pub, as_json=as_json, string_type=String),
-                qos,
-                event_callbacks=events,
-            )
+            callback = self._callback(key, pub, as_json=as_json, string_type=String)
+            if key == "hard_estop":
+                self._subscribe_estop = partial(self.robot.create_subscription, msg_type, robot_topic,
+                                                callback, event_callbacks=events)
+                qos = QoSProfile(depth=depth, reliability=ReliabilityPolicy.RELIABLE, durability=DurabilityPolicy.VOLATILE)
+                self._estop_sub = self._subscribe_estop(qos)
+                self._estop_qos = qos
+            else:
+                self.robot.create_subscription(msg_type, robot_topic, callback, qos, event_callbacks=events)
 
         self.native.on_status = self._update_monitor
         self._monitor_timer = self.robot.create_timer(1.0, self._publish_monitor_frames)
@@ -273,14 +274,38 @@ class M20Nodes:
                 self._update_monitor(key, dds=True)
         return callback
 
-    def _writers(self, key: str) -> frozenset[bytes] | None:
+    def _sync_estop_qos(self, endpoints, writers):
+        from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+
+        # Request history only when every discovered writer can provide it.
+        retained = DurabilityPolicy.TRANSIENT_LOCAL
+        offers_history = endpoints and all(
+            getattr(e, "qos_profile", None) and e.qos_profile.durability == retained for e in endpoints
+        )
+        durability = retained if offers_history else DurabilityPolicy.VOLATILE
+        if self._estop_qos.durability == durability:
+            return
+        # A live sample already arrived. Rejoining would replay it on the raw port.
+        with self.lock:
+            if offers_history and self._sample_writers.get("hard_estop") == writers:
+                return
+        qos = QoSProfile(depth=self._estop_qos.depth, reliability=ReliabilityPolicy.RELIABLE, durability=durability)
+        previous = self._estop_sub
+        self._estop_sub = self._subscribe_estop(qos)
+        self._estop_qos = qos
+        self.robot.destroy_subscription(previous)
+
+    def _writers(self, key: str, *, periodic=False) -> frozenset[bytes] | None:
         # An empty set means no publishers. A failed lookup tells us nothing.
         topic = self.streams[key]["robot_topic"]
         try:
             endpoints = self.robot.get_publishers_info_by_topic(topic)
         except Exception:
             return None
-        return frozenset(bytes(e.endpoint_gid) for e in endpoints)
+        writers = frozenset(bytes(e.endpoint_gid) for e in endpoints)
+        if periodic and key == "hard_estop":
+            self._sync_estop_qos(endpoints, writers)
+        return writers
 
     def stream_observation(self, key: str) -> dict:
         return self._observation(key, self._writers(key))
@@ -327,7 +352,7 @@ class M20Nodes:
                     return
         with self._monitor_lock:
             try:
-                writers = self._writers(key)
+                writers = self._writers(key, periodic=periodic)
                 with self.lock:
                     changed = self._sample_writers.get(key) != writers
                     if dds:

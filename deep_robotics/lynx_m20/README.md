@@ -50,6 +50,8 @@ Agent Core 收到注册后会立即探测 MCP，所以共享运行时先绑定 H
 
 以下话题以 `/<ns>/lynx_m20/` 为前缀。`key` 取 `hard_estop`、`charge_status` 或 `gps`。四张卡的注册信息、`info`、`start` 和查询均按相同顺序返回两个 `data/json` 输出。端口 0 保留原始 DDS 样本或有序运动事件，已有连线继续使用原格式。端口 1 提供 `monitor/<卡名>` 监控快照。当前画布的“查看数据流”默认打开端口 0，查看原生回退数据或静止时的运动反馈请在监控页选择 `monitor/` 话题。
 
+两种型号的急停订阅均从 `RELIABLE + VOLATILE` 启动。每秒检查发布端 QoS，仅在所有发布端都提供 `TRANSIENT_LOCAL` 且尚未收到当前发布端的样本时切换以读取保留值。发布端消失或出现 `VOLATILE` 发布端时恢复 `VOLATILE`。切换完成前发出的非保留消息可能漏收，需等待新样本。
+
 - `<key>` 每次 DDS 回调保留原始结构。三种样本分别形如 `{"value":0}`、`{"state":2,"error_code":35}`、`{"data":{"fixquality":0}}`。
 - `monitor/<key>` 每秒发送一次。急停值、充电状态或故障码变化时立即发送，包括同一批 TCP 报文中的连续变化。急停和充电各用深度 10 的 FIFO，队满时丢弃新帧并记录日志。GPS 只保留最新帧。示例为 `{"data_status":"received","source":"/HES_STATUS","publisher_count":1,"sample_age_sec":0.2,"sample":{"value":0}}`。
 - `motion_events` 仅发布运动事件，首次状态和步态样本建立基线。示例为 `{"event":"gait_changed","seq":1,"timestamp":1760000000.5,"previous":2,"current":0,"confirmed":true}`。
