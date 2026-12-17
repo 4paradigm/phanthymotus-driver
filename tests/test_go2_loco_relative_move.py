@@ -122,6 +122,24 @@ class TestContract(unittest.TestCase):
 
 
 class TestMotion(unittest.TestCase):
+    def test_position_boundary_crossing_waits_for_stop_before_correcting(self):
+        initial = dict(x=0., y=0., yaw=0., odom_yaw=0.)
+        target = dict(x=.3, y=0., yaw=0.)
+        controller = RelativeController(initial, target, .2, .3, 0.)
+
+        def step(x, speed, now):
+            pose = dict(x=x, y=0., yaw=0., speed=speed, angular_speed=0., odom_stamp=now)
+            return controller.step(pose, now)
+
+        self.assertEqual(step(.227, .09, 2.), ((0., 0., 0.), False))
+        self.assertEqual(step(.215, .06, 2.1), ((0., 0., 0.), False))
+        self.assertEqual(step(.215, .01, 2.2), ((0., 0., 0.), False))
+        self.assertEqual(step(.215, .01, 2.8), ((.2, 0., 0.), False))
+        self.assertEqual(step(.227, .06, 2.9), ((.2, 0., 0.), False))
+        self.assertEqual(step(.245, .06, 3.), ((0., 0., 0.), False))
+        self.assertEqual(step(.235, .01, 3.1), ((0., 0., 0.), False))
+        self.assertEqual(step(.235, .01, 3.7), ((0., 0., 0.), True))
+
     def test_straight_move_finishes_after_one_settle_within_both_tolerances(self):
         initial = dict(x=0., y=0., yaw=0., odom_yaw=0.)
         target = dict(x=.3, y=0., yaw=0.)

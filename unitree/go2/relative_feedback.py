@@ -154,6 +154,7 @@ class PoseFeedback:
 
 class RelativeController:
     POSITION_TOLERANCE = .08
+    CORRECTION_SETTLE_DISTANCE = .06
     ANGLE_TOLERANCE = math.radians(5)
     SETTLE_SECONDS = .5
     STOP_SPEED = .05
@@ -178,6 +179,8 @@ class RelativeController:
         self.final_turn_started = not has_translation
         self.phase = 'rotate' if not has_translation and target['yaw'] != 0 else 'translate'
         self.settle_since = None
+        self.position_settling = False
+        self.position_correction = False
         self.best = float('inf')
         self.progress_time = now
         self.error = {}
@@ -216,23 +219,32 @@ class RelativeController:
             rotation = math.copysign(min(self.yaw_speed, max(self.min_yaw_speed, 1.2 * abs(ea))), ea)
             return (0., 0., rotation), False
         self._progress(distance, now)
-        if distance <= self.POSITION_TOLERANCE:
-            settled = self._settled(pose, now)
-            # Correct heading only after reaching and settling at the position.
-            if settled and abs(wrap(self.yaw - pose['yaw'])) > self.ANGLE_TOLERANCE:
-                self.final_turn_started = True
-                self._transition('rotate', now)
+        settle_distance = (self.CORRECTION_SETTLE_DISTANCE if self.position_correction
+                           else self.POSITION_TOLERANCE)
+        if distance <= settle_distance:
+            self.position_settling = True
+        if self.position_settling:
+            # A target-edge crossing during deceleration is not a new correction.
+            if not self._settled(pose, now):
                 return (0., 0., 0.), False
-            return (0., 0., 0.), settled
+            if distance <= self.POSITION_TOLERANCE:
+                if abs(wrap(self.yaw - pose['yaw'])) > self.ANGLE_TOLERANCE:
+                    self.final_turn_started = True
+                    self._transition('rotate', now)
+                    return (0., 0., 0.), False
+                return (0., 0., 0.), True
+            self.position_settling = False
+            self.position_correction = True
+            settle_distance = self.CORRECTION_SETTLE_DISTANCE
         self.settle_since = None
         heading = self.initial['odom_yaw'] + pose['yaw'] - self.initial['yaw']
         c, s = math.cos(heading), math.sin(heading)
         errors = [c * ex + s * ey, -s * ex + c * ey]
         velocity = [0., 0.]
-        if distance > self.POSITION_TOLERANCE:
+        if distance > settle_distance:
             # Per-axis deadband keeps the combined position error within the
             # circular tolerance, without commanding ineffective small components.
-            active = [i for i in range(2) if abs(errors[i]) > self.POSITION_TOLERANCE / math.sqrt(2)]
+            active = [i for i in range(2) if abs(errors[i]) > settle_distance / math.sqrt(2)]
             if len(active) == 2 and self.speed < math.sqrt(2) * self.min_speed:
                 active = [max(active, key=lambda i: abs(errors[i]))]
             magnitudes = [max(self.min_speed, .8 * abs(errors[i])) for i in active]
@@ -249,6 +261,8 @@ class RelativeController:
         self.phase = phase
         self.error['phase'] = phase
         self.settle_since = None
+        self.position_settling = False
+        self.position_correction = False
         self.best, self.progress_time = float('inf'), now
 
     def _progress(self, score, now, stalled_message=None):
