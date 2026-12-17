@@ -1,9 +1,0 @@
-# Pinned SSH ED25519 host public key for Q5 internal NUC developer container (192.168.8.100:2222).
-# Provenance: captured from Q5 external Orin board (10.100.128.225) on 2026-12-16 via
-#   ssh-keyscan -p 2222 -t ed25519 192.168.8.100
-# Verified SHA256 fingerprint: SHA256:J/ItncDFDjGvPbn3ogO9xUwQTVLDy0GylhqnhZEeMdg
-# Rotation procedure: if the Q5 NUC is replaced or re-imaged, capture and verify the new
-# ED25519 host key from the Q5 host (`ssh-keyscan -p 2222 -t ed25519 192.168.8.100` and
-# `ssh-keygen -lf`), then either update this file or override the path via
-# `Q5_NUC_SSH_KNOWN_HOSTS` (or `plugins.imu.iio_fallback.known_hosts`).
-[192.168.8.100]:2222 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDkf2/x7VQXVuEy9TJRv2S5zIDg0/ZYlp6DI8wan9D1w

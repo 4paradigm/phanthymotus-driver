@@ -336,7 +336,7 @@ class Q5SdkClient:
             }
 
         stale = any(item["stale"] for item in present)
-        fresh = all(item["fresh"] for item in present)
+        fresh = all(item["fresh"] for item in streams.values())
         age_ms = max(item["age_ms"] for item in present)
         received_times = [item["received_at_ms"] for item in present if item["received_at_ms"] is not None]
         return {

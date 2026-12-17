@@ -145,9 +145,6 @@ plugins:
   imu:
     enabled: true
     publish_rate_hz: 10.0
-    iio_fallback:
-      enabled: true
-      rate_hz: 10.0
   teleop_state:
     enabled: true
   robot_status:

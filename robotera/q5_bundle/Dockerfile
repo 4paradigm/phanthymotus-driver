@@ -96,11 +96,9 @@ COPY config.yaml /work/config.yaml
 COPY resource/q5_model.urdf /work/resource/q5_model.urdf
 COPY resource/fastdds_udp_only.xml /work/resource/fastdds_udp_only.xml
 COPY resource/startup_beep.pcm /work/resource/startup_beep.pcm
-COPY resource/ssh_known_hosts /work/resource/ssh_known_hosts
 COPY deploy/ /deploy/
 
 ENV PYTHONPATH=/work
-ENV RCUTILS_COLORIZED_OUTPUT=0
 
 RUN chmod +x /work/q5_bundle_entrypoint.sh
 
