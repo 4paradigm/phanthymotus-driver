@@ -331,24 +331,18 @@ default true) and are video-only otherwise.
 
 ## Tests
 
-The unit tests, including the microphone capture and lifecycle tests, need no ROS and run
-anywhere, from the repository root:
+Run the full suite in the Q1 driver image. The image entrypoint loads ROS 2 and the
+Q1 SDK for the default driver process and for commands supplied to `docker run`.
+The image provides `jsonschema` for the light card's schema test.
 
-```bash
-PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest primebot/q1/tests --ignore=primebot/q1/tests/test_battery.py
-```
-
-Two tests run inside the driver image, against local publishers on isolated domains and
-never the robot: `test_battery.py` (a BMS publisher on domains 87/88, through the link
-process) and `test_dds_link.py` (a fake Q1 controller on domain 93 with the SDK services and
-`McCommonState` playback states: a gesture completing, a routine interrupted by
-`stop_motion`, a basic posture settling):
+The DDS integration tests use simulated publishers and SDK services on isolated domains.
+The battery test runs by default. Set `Q1_RUN_DDS_TESTS=1` to run the optional
+`test_dds_link.py` against its fake Q1 controller.
 
 ```bash
 docker run --rm --network none \
   -v "$PWD/primebot/q1/tests:/work/primebot/q1/tests:ro" \
-  <driver image> bash -ec 'source /opt/ros/humble/setup.bash && source /q1_ws/install/setup.bash &&
-    /usr/bin/python3 /work/primebot/q1/tests/test_battery.py &&
+  <driver image> bash -ec '/usr/bin/python3 /work/primebot/q1/tests/test_battery.py &&
     Q1_RUN_DDS_TESTS=1 /usr/bin/python3 /work/primebot/q1/tests/test_dds_link.py'
 ```
 
