@@ -4248,12 +4248,14 @@ class ArmControlPlugin:
       - 速度、力矩字段必须为 0（底层按位置插值规划）；
       - 关节速度上限 4 rad/s；
       - 仅 MOTION 状态下可用；直接控臂前必须先停止 motion_player。
-    单次调用只发送一帧指令；维持时间由调用方循环下发实现（上层 Agent 按运动规划循环）。
+    位置指令按 duration_ms 重复下发；新目标接管整个双臂指令流，stop 结束下发。
     柔顺模式下手臂可被外力拖动（示教/人机交互安全），关闭后恢复刚度控制。
     """
 
     def __init__(self, nodes):
         self.nodes = nodes
+        self._arm_lock = threading.Lock()
+        self._generation = 0
 
     def get_tool(self):
         named_fields = {}
@@ -4291,12 +4293,27 @@ class ArmControlPlugin:
         pass
 
     def stop(self):
-        pass
+        # The generation check and the actual publish share this lock. Once
+        # stop returns even a worker already awake cannot publish another frame.
+        with self._arm_lock:
+            self._generation += 1
+
+    def _hold(self, generation, positions, deadline):
+        while time.monotonic() < deadline:
+            time.sleep(0.01)
+            with self._arm_lock:
+                if generation != self._generation or time.monotonic() >= deadline:
+                    return
+                try:
+                    self.nodes.publish_joint_command("arm_command_pub", positions, 0)
+                except Exception:
+                    return
 
     def dispatch(self, action, args):
         if action == "start":
             return {"state": "ready"}
         if action == "stop":
+            self.stop()
             return {"state": "idle"}
         if action == "info":
             return {"state": "ready"}
@@ -4307,6 +4324,8 @@ class ArmControlPlugin:
             return jsonable(self.nodes.rpc.arm_compliance(action.replace("compliance_", "")))
         if action not in ("set_position", "send"):
             raise ValueError(f"arm_control: unknown action {action!r}")
+        with self._arm_lock:
+            generation = self._generation
         rejected = _motion_gate(self.nodes.rpc, "arm_control")
         if rejected:
             return rejected
@@ -4325,7 +4344,15 @@ class ArmControlPlugin:
         _check_joint_limits(positions, ARM_JOINT_LIMITS)
         duration_ms = int(args.get("duration_ms", 100))
         _require(duration_ms >= 0, "duration_ms 不能为负")
-        self.nodes.publish_joint_command("arm_command_pub", positions, duration_ms)
+        with self._arm_lock:
+            if generation != self._generation:
+                return {"state": "cancelled", "reason": "stopped_or_superseded"}
+            self._generation += 1
+            self.nodes.publish_joint_command("arm_command_pub", positions, 0)
+            if duration_ms:
+                deadline = time.monotonic() + duration_ms / 1000.0
+                threading.Thread(target=self._hold, args=(self._generation, positions, deadline),
+                                 daemon=True).start()
         return {"joints": positions, "duration_ms": duration_ms, "state": "published"}
 
 
