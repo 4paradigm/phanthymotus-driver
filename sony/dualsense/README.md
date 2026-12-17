@@ -1,0 +1,112 @@
+# Sony DualSense (PS5) Controller Driver
+
+Universal Motus input driver (`sony/dualsense`) for **Sony DualSense** (`054c:0ce6`) and **DualSense Edge** (`054c:0df2`) controllers over **USB-C** or **Bluetooth**.
+
+Publishes the shared `motus.gamepad/1` wire contract (`format: "data/gamepad-cmd"`) on `/sony_dualsense/gamepad` at **50 Hz** (`BEST_EFFORT + KEEP_LAST(1) + VOLATILE`) for Franka FR3 (`gamepad_teleop`) and future robots.
+
+Zero external C/pip input dependencies — reads Linux `struct input_event` directly in pure Python (`evdev_reader.py`).
+
+---
+
+## Hardware Setup (Jetson Orin / Linux)
+
+### Option A: USB-C (Recommended for lowest latency)
+1. Connect the PS5 DualSense controller to the Orin USB port with a USB-C data cable.
+2. Verify Linux `hid-playstation` created the evdev node:
+   ```bash
+   grep -H . /sys/class/input/event*/device/name | grep -i -E "dualsense|wireless controller"
+   ls -l /dev/input/event*
+   ```
+   The driver automatically ignores the `Touchpad` and `Motion Sensors` sub-devices and binds to the main gamepad `event*` node.
+
+### Option B: Bluetooth Pairing on Orin
+1. Put DualSense into pairing mode: hold **Create (Share) + PS** together for ~3 seconds until the lightbar double-blinks blue.
+2. Pair and trust via `bluetoothctl`:
+   ```bash
+   bluetoothctl
+   power on
+   agent on
+   default-agent
+   scan on
+   # Wait for "DualSense Wireless Controller" (MAC XX:XX:XX:XX:XX:XX)
+   pair XX:XX:XX:XX:XX:XX
+   trust XX:XX:XX:XX:XX:XX
+   connect XX:XX:XX:XX:XX:XX
+   scan off
+   quit
+   ```
+3. Subsequent power-ons: press the **PS** button to auto-reconnect. The driver supports hotplug reconnect automatically.
+
+### Container Device Access
+`deploy/service.yml` mounts `/dev/input:/dev/input:ro` with minimal cgroup permission `device_cgroup_rules: ["c 13:* r"]` (read-only Linux input character devices, no `--privileged` required).
+
+---
+
+## Wire Contract (`motus.gamepad/1`)
+
+- **ROS2 Topic**: `/sony_dualsense/gamepad` (`std_msgs/msg/String`, UTF-8 JSON)
+- **Format**: `data/gamepad-cmd`
+- **QoS**: `BEST_EFFORT`, `KEEP_LAST(1)`, `VOLATILE`
+- **Rate**: 50 Hz (configurable via `config.yaml` `publish_hz`)
+
+```json
+{
+  "schema": "motus.gamepad/1",
+  "seq": 123,
+  "stamp_ms": 1797495740123,
+  "mono_ns": 123456789000,
+  "device": "sony_dualsense",
+  "connected": true,
+  "active": true,
+  "deadman_left": true,
+  "deadman_right": false,
+  "boost": false,
+  "axes": {"lx": 0.0, "ly": 0.0, "rx": 0.0, "ry": 0.0, "l2": 0.0, "r2": 0.0, "dpad_x": 0, "dpad_y": 0},
+  "buttons": {"cross": false, "circle": false, "triangle": false, "square": false, "l1": true, "r1": false, "l3": false, "r3": false, "options": false, "create": false, "ps": false}
+}
+```
+
+### Axis & Button Mapping
+
+| Field | DualSense Input | Range / Convention |
+|---|---|---|
+| `axes.lx` | Left Stick X (`ABS_X`) | `[-1.0, 1.0]`, right `+1` (deadzone + cubic shaping) |
+| `axes.ly` | Left Stick Y (`ABS_Y`) | `[-1.0, 1.0]`, forward/up `+1` (inverted from Linux Y-down) |
+| `axes.rx` | Right Stick X (`ABS_RX`) | `[-1.0, 1.0]`, right `+1` |
+| `axes.ry` | Right Stick Y (`ABS_RY`) | `[-1.0, 1.0]`, up `+1` (inverted from Linux Y-down) |
+| `axes.l2` / `axes.r2` | L2 / R2 Triggers (`ABS_Z` / `ABS_RZ`) | `[0.0, 1.0]` |
+| `axes.dpad_x` | D-Pad Left / Right (`ABS_HAT0X`) | `{-1, 0, 1}`, right `+1` |
+| `axes.dpad_y` | D-Pad Up / Down (`ABS_HAT0Y`) | `{-1, 0, 1}`, up `+1` (inverted from Linux Y-down) |
+| `deadman_left` / `deadman_right` | `L1` / `R1` | Hold to enable motion (`active: true`) |
+| `boost` | `L3` or `R3` | Speed boost flag |
+| `buttons` | `cross`, `circle`, `triangle`, `square`, `l1`, `r1`, `l3`, `r3`, `options`, `create`, `ps` | Boolean |
+
+### Safety Invariants
+- Whenever `connected == false`, neither `L1` nor `R1` is held, or input is stale (`> 150 ms`), the driver emits `active: false` and zeroes all axes (`lx=ly=rx=ry=l2=r2=0.0`, `dpad_x=dpad_y=0`).
+- On `stop`, the driver emits a final fail-safe zeroed frame before closing the publisher.
+
+---
+
+## Canvas Wiring (FR3 Teleop)
+
+1. Add the **Sony DualSense PS5 Controller (`gamepad`)** sensor card and the **Franka FR3 (`gamepad_teleop`)** actuator card to the Motus canvas.
+2. Connect `gamepad` (`data/gamepad-cmd`, `/sony_dualsense/gamepad`) → `gamepad_teleop` (`topic_in: data/gamepad-cmd`).
+3. Start the canvas project, then hold **L1** (left/single arm) or **R1** (right arm) to teleoperate; release to stop immediately. Press **PS** for immediate safe stop.
+
+---
+
+## Configuration (`config.yaml`)
+
+| Key | Default | Description |
+|---|---|---|
+| `mcp_port` | `15752` | Localhost MCP HTTP port (`/mcp`, `/health`) |
+| `device_path` | `""` | Optional explicit `/dev/input/eventN`; empty enables auto-discovery |
+| `publish_hz` | `50` | ROS2 publish frequency (Hz) |
+| `deadzone` | `0.08` | Stick/trigger deadzone before cubic shaping |
+| `stale_timeout_ms` | `150` | Max input age (ms) before fail-safe zeroing |
+
+## Offline Tests
+
+```bash
+pytest sony/dualsense/tests/ -q
+```

@@ -1,0 +1,566 @@
+"""Offline unit tests for Sony DualSense (PS5) Motus driver."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import math
+import os
+import sys
+import time
+from pathlib import Path
+
+import pytest
+import yaml
+from aiohttp.test_utils import TestClient, TestServer
+
+DRIVER_DIR = Path(__file__).resolve().parent.parent
+REPO_ROOT = DRIVER_DIR.parent.parent
+if str(DRIVER_DIR) not in sys.path:
+    sys.path.insert(0, str(DRIVER_DIR))
+
+import device  # noqa: E402
+import evdev_reader  # noqa: E402
+import main as driver_main  # noqa: E402
+import ros2  # noqa: E402
+
+
+def pack_event(ev_type: int, ev_code: int, ev_value: int, sec: int = 1, usec: int = 0) -> bytes:
+    return evdev_reader.INPUT_EVENT_STRUCT.pack(sec, usec, ev_type, ev_code, ev_value)
+
+
+def assert_contract_shape(payload: dict) -> None:
+    expected_top = {
+        "schema",
+        "seq",
+        "stamp_ms",
+        "mono_ns",
+        "device",
+        "connected",
+        "active",
+        "deadman_left",
+        "deadman_right",
+        "boost",
+        "axes",
+        "buttons",
+    }
+    assert set(payload.keys()) == expected_top
+    assert payload["schema"] == "motus.gamepad/1"
+    assert payload["device"] == "sony_dualsense"
+    assert isinstance(payload["seq"], int)
+    assert isinstance(payload["stamp_ms"], int)
+    assert isinstance(payload["mono_ns"], int)
+    assert isinstance(payload["connected"], bool)
+    assert isinstance(payload["active"], bool)
+    assert isinstance(payload["deadman_left"], bool)
+    assert isinstance(payload["deadman_right"], bool)
+    assert isinstance(payload["boost"], bool)
+
+    expected_axes = {"lx", "ly", "rx", "ry", "l2", "r2", "dpad_x", "dpad_y"}
+    assert set(payload["axes"].keys()) == expected_axes
+    for k in ("lx", "ly", "rx", "ry", "l2", "r2"):
+        assert isinstance(payload["axes"][k], float)
+        assert math.isfinite(payload["axes"][k])
+    for k in ("dpad_x", "dpad_y"):
+        assert isinstance(payload["axes"][k], int)
+        assert payload["axes"][k] in (-1, 0, 1)
+
+    expected_buttons = {
+        "cross",
+        "circle",
+        "triangle",
+        "square",
+        "l1",
+        "r1",
+        "l3",
+        "r3",
+        "options",
+        "create",
+        "ps",
+    }
+    assert set(payload["buttons"].keys()) == expected_buttons
+    for k, v in payload["buttons"].items():
+        assert isinstance(v, bool), f"button {k} must be bool"
+
+
+# ---------------------------------------------------------------------------
+# Binary input_event decoding, USB-C & Bluetooth axis normalization
+# ---------------------------------------------------------------------------
+
+
+def test_usb_binary_input_event_decode_and_y_inversion() -> None:
+    state = evdev_reader.DualSenseState(deadzone=0.08, stale_timeout_ms=150.0)
+    state.mark_connected(True, now_mono=10.0)
+
+    # Hold L1 deadman, push left stick right & up (Y=0 is up on Linux!),
+    # right stick left & down (Y=255 is down), L2 half, R2 full, D-pad up-right
+    blob = b"".join(
+        [
+            pack_event(evdev_reader.EV_KEY, evdev_reader.BTN_TL, 1),
+            pack_event(evdev_reader.EV_ABS, evdev_reader.ABS_X, 255),
+            pack_event(evdev_reader.EV_ABS, evdev_reader.ABS_Y, 0),
+            pack_event(evdev_reader.EV_ABS, evdev_reader.ABS_RX, 0),
+            pack_event(evdev_reader.EV_ABS, evdev_reader.ABS_RY, 255),
+            pack_event(evdev_reader.EV_ABS, evdev_reader.ABS_Z, 128),
+            pack_event(evdev_reader.EV_ABS, evdev_reader.ABS_RZ, 255),
+            pack_event(evdev_reader.EV_ABS, evdev_reader.ABS_HAT0X, 1),
+            pack_event(evdev_reader.EV_ABS, evdev_reader.ABS_HAT0Y, -1),
+            pack_event(evdev_reader.EV_SYN, evdev_reader.SYN_REPORT, 0),
+        ]
+    )
+    decoded = state.feed_bytes(blob, now_mono=10.05)
+    assert decoded == 10
+
+    snap = state.snapshot(seq=42, now_mono=10.08, now_wall_ms=1797495740123)
+    assert_contract_shape(snap)
+    assert snap["seq"] == 42
+    assert snap["stamp_ms"] == 1797495740123
+    assert snap["connected"] is True
+    assert snap["active"] is True
+    assert snap["deadman_left"] is True
+    assert snap["deadman_right"] is False
+    assert snap["boost"] is False
+
+    axes = snap["axes"]
+    assert axes["lx"] == pytest.approx(1.0)
+    assert axes["ly"] == pytest.approx(1.0)    # inverted from Linux Y=0
+    assert axes["rx"] == pytest.approx(-1.0)
+    assert axes["ry"] == pytest.approx(-1.0)   # inverted from Linux Y=255
+    assert 0.4 < axes["l2"] < 0.55
+    assert axes["r2"] == pytest.approx(1.0)
+    assert axes["dpad_x"] == 1
+    assert axes["dpad_y"] == 1                 # inverted from Linux HAT0Y=-1
+
+
+def test_bluetooth_signed_16bit_abs_ranges_via_set_abs_ranges() -> None:
+    state = evdev_reader.DualSenseState(deadzone=0.08, stale_timeout_ms=150.0)
+    state.set_abs_ranges(
+        {
+            evdev_reader.ABS_X: (-32768, 32767),
+            evdev_reader.ABS_Y: (-32768, 32767),
+            evdev_reader.ABS_RX: (-32768, 32767),
+            evdev_reader.ABS_RY: (-32768, 32767),
+            evdev_reader.ABS_Z: (0, 1023),
+            evdev_reader.ABS_RZ: (0, 1023),
+        }
+    )
+    state.mark_connected(True, now_mono=20.0)
+
+    blob = b"".join(
+        [
+            pack_event(evdev_reader.EV_KEY, evdev_reader.BTN_TR, 1),
+            pack_event(evdev_reader.EV_ABS, evdev_reader.ABS_X, 32767),
+            pack_event(evdev_reader.EV_ABS, evdev_reader.ABS_Y, -32768),
+            pack_event(evdev_reader.EV_ABS, evdev_reader.ABS_RZ, 1023),
+        ]
+    )
+    state.feed_bytes(blob, now_mono=20.01)
+    snap = state.snapshot(seq=1, now_mono=20.02)
+    assert snap["active"] is True
+    assert snap["deadman_right"] is True
+    assert snap["axes"]["lx"] == pytest.approx(1.0)
+    assert snap["axes"]["ly"] == pytest.approx(1.0)
+    assert snap["axes"]["r2"] == pytest.approx(1.0)
+
+
+def test_deadzone_and_cubic_shaping() -> None:
+    # Center / inside deadzone -> 0.0
+    assert evdev_reader.shape_stick_axis(128, 0, 255, deadzone=0.08) == 0.0
+    assert evdev_reader.shape_stick_axis(135, 0, 255, deadzone=0.08) == 0.0
+    assert evdev_reader.shape_stick_axis(120, 0, 255, deadzone=0.08) == 0.0
+
+    # Mid deflection -> strictly smaller magnitude than linear (cubic shaping)
+    mid = evdev_reader.shape_stick_axis(192, 0, 255, deadzone=0.08)
+    assert 0.0 < mid < 0.25
+
+    # Odd symmetry
+    mid_neg = evdev_reader.shape_stick_axis(63, 0, 255, deadzone=0.08)
+    assert mid_neg == pytest.approx(-mid, abs=1e-6)
+
+    # Full deflection -> ±1.0
+    assert evdev_reader.shape_stick_axis(255, 0, 255, deadzone=0.08) == pytest.approx(1.0)
+    assert evdev_reader.shape_stick_axis(0, 0, 255, deadzone=0.08) == pytest.approx(-1.0)
+    assert evdev_reader.shape_stick_axis(0, 0, 255, deadzone=0.08, invert=True) == pytest.approx(1.0)
+
+    # Trigger deadzone
+    assert evdev_reader.shape_trigger_axis(10, 0, 255, deadzone=0.08) == 0.0
+    assert evdev_reader.shape_trigger_axis(255, 0, 255, deadzone=0.08) == pytest.approx(1.0)
+
+
+def test_all_buttons_and_boost_mapping() -> None:
+    state = evdev_reader.DualSenseState()
+    state.mark_connected(True, now_mono=5.0)
+
+    for code, name in evdev_reader.BUTTON_CODE_MAP.items():
+        state.process_event(evdev_reader.EV_KEY, code, 1, now_mono=5.01)
+    snap = state.snapshot(seq=1, now_mono=5.02)
+    assert all(snap["buttons"].values())
+    assert snap["deadman_left"] is True
+    assert snap["deadman_right"] is True
+    assert snap["boost"] is True
+
+    # Release L3, keep R3 -> boost stays True
+    state.process_event(evdev_reader.EV_KEY, evdev_reader.BTN_THUMBL, 0, now_mono=5.03)
+    snap2 = state.snapshot(seq=2, now_mono=5.04)
+    assert snap2["boost"] is True
+
+    # Release R3 -> boost becomes False
+    state.process_event(evdev_reader.EV_KEY, evdev_reader.BTN_THUMBR, 0, now_mono=5.05)
+    snap3 = state.snapshot(seq=3, now_mono=5.06)
+    assert snap3["boost"] is False
+
+
+# ---------------------------------------------------------------------------
+# Safety invariants: deadman gating, disconnect, and stale timeout (>150ms)
+# ---------------------------------------------------------------------------
+
+
+def test_deadman_release_zeroes_all_axes_immediately() -> None:
+    state = evdev_reader.DualSenseState(stale_timeout_ms=150.0)
+    state.mark_connected(True, now_mono=1.0)
+    state.feed_bytes(
+        b"".join(
+            [
+                pack_event(evdev_reader.EV_ABS, evdev_reader.ABS_X, 255),
+                pack_event(evdev_reader.EV_ABS, evdev_reader.ABS_Y, 0),
+                pack_event(evdev_reader.EV_ABS, evdev_reader.ABS_RZ, 255),
+                pack_event(evdev_reader.EV_ABS, evdev_reader.ABS_HAT0X, 1),
+                pack_event(evdev_reader.EV_KEY, evdev_reader.BTN_MODE, 1),  # PS button
+            ]
+        ),
+        now_mono=1.01,
+    )
+    # Neither L1 nor R1 held
+    snap = state.snapshot(seq=1, now_mono=1.02)
+    assert snap["connected"] is True
+    assert snap["active"] is False
+    assert snap["axes"] == evdev_reader.ZERO_AXES
+    # Live PS button still observable when connected & fresh
+    assert snap["buttons"]["ps"] is True
+
+
+def test_stale_input_and_disconnect_zero_axes_and_deactivate() -> None:
+    state = evdev_reader.DualSenseState(stale_timeout_ms=150.0)
+    state.mark_connected(True, now_mono=100.0)
+    state.feed_bytes(
+        b"".join(
+            [
+                pack_event(evdev_reader.EV_KEY, evdev_reader.BTN_TL, 1),
+                pack_event(evdev_reader.EV_ABS, evdev_reader.ABS_Y, 0),
+            ]
+        ),
+        now_mono=100.0,
+    )
+    # At +100ms: fresh & active
+    fresh = state.snapshot(seq=1, now_mono=100.10)
+    assert fresh["active"] is True
+    assert fresh["axes"]["ly"] == pytest.approx(1.0)
+
+    # At +160ms (>150ms): stale -> fail-safe zeroed
+    stale = state.snapshot(seq=2, now_mono=100.16)
+    assert stale["connected"] is True
+    assert stale["active"] is False
+    assert stale["deadman_left"] is False
+    assert stale["axes"] == evdev_reader.ZERO_AXES
+    assert all(not v for v in stale["buttons"].values())
+
+    # Disconnect -> connected=False, active=False, all zeroed
+    state.mark_connected(False, now_mono=100.20)
+    disc = state.snapshot(seq=3, now_mono=100.20)
+    assert disc["connected"] is False
+    assert disc["active"] is False
+    assert disc["axes"] == evdev_reader.ZERO_AXES
+    assert all(not v for v in disc["buttons"].values())
+
+
+# ---------------------------------------------------------------------------
+# Sysfs auto-discovery & live pipe reader
+# ---------------------------------------------------------------------------
+
+
+def test_discover_dualsense_filters_touchpad_and_motion_sensors(tmp_path: Path) -> None:
+    sysfs = tmp_path / "sys_input"
+    dev_dir = tmp_path / "dev_input"
+    sysfs.mkdir()
+    dev_dir.mkdir()
+
+    def make_event(
+        name: str,
+        vendor: str,
+        product: str,
+        dev_name: str,
+        cap_key: str,
+    ) -> None:
+        d = sysfs / name / "device"
+        (d / "id").mkdir(parents=True)
+        (d / "capabilities").mkdir(parents=True)
+        (d / "id" / "vendor").write_text(vendor + "\n")
+        (d / "id" / "product").write_text(product + "\n")
+        (d / "name").write_text(dev_name + "\n")
+        (d / "capabilities" / "key").write_text(cap_key + "\n")
+        (dev_dir / name).write_text("")
+
+    # Unrelated keyboard
+    make_event("event0", "046d", "c52b", "Logitech Keyboard", "0")
+    # DualSense Touchpad (same VID:PID, no BTN_SOUTH)
+    make_event("event2", "054c", "0ce6", "Sony Interactive Entertainment DualSense Wireless Controller Touchpad", "0")
+    # DualSense Motion Sensors (same VID:PID, no BTN_SOUTH)
+    make_event("event3", "054c", "0ce6", "Sony Interactive Entertainment DualSense Wireless Controller Motion Sensors", "0")
+    # True DualSense Gamepad: bit 304 (BTN_SOUTH) = word 4 bit 48 = 1<<48 = 0x1000000000000
+    gamepad_cap = f"{(1 << 48):x} 0 0 0 0"
+    make_event("event4", "054c", "0ce6", "Sony Interactive Entertainment DualSense Wireless Controller", gamepad_cap)
+
+    found = evdev_reader.discover_dualsense_device(sysfs, dev_dir)
+    assert found == str(dev_dir / "event4")
+
+    # Also verify DualSense Edge (054c:0df2)
+    (sysfs / "event4" / "device" / "id" / "product").write_text("0df2\n")
+    found_edge = evdev_reader.discover_dualsense_device(sysfs, dev_dir)
+    assert found_edge == str(dev_dir / "event4")
+
+
+def test_reader_thread_reads_fifo_and_handles_disconnect(tmp_path: Path) -> None:
+    fifo_path = tmp_path / "fake_dualsense"
+    os.mkfifo(fifo_path)
+
+    reader = evdev_reader.DualSenseReader(
+        device_path=str(fifo_path),
+        deadzone=0.08,
+        stale_timeout_ms=500.0,
+        reconnect_interval_s=0.05,
+    )
+    # Open write end non-blocking after starting reader (or open RDWR so os.open never blocks)
+    writer_fd = os.open(str(fifo_path), os.O_RDWR | os.O_NONBLOCK)
+    try:
+        reader.start()
+        deadline = time.monotonic() + 2.0
+        while not reader.connected and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert reader.connected is True
+
+        os.write(
+            writer_fd,
+            pack_event(evdev_reader.EV_KEY, evdev_reader.BTN_TL, 1)
+            + pack_event(evdev_reader.EV_ABS, evdev_reader.ABS_Y, 0),
+        )
+
+        deadline = time.monotonic() + 2.0
+        snap = reader.snapshot(seq=1)
+        while not snap["active"] and time.monotonic() < deadline:
+            time.sleep(0.01)
+            snap = reader.snapshot(seq=1)
+        assert snap["active"] is True
+        assert snap["axes"]["ly"] == pytest.approx(1.0)
+    finally:
+        os.close(writer_fd)
+        reader.stop(timeout=2.0)
+
+    assert reader.connected is False
+    final_snap = reader.snapshot(seq=2)
+    assert final_snap["connected"] is False
+    assert final_snap["active"] is False
+    assert final_snap["axes"] == evdev_reader.ZERO_AXES
+
+
+# ---------------------------------------------------------------------------
+# DualSensePlugin & MCP HTTP server lifecycle
+# ---------------------------------------------------------------------------
+
+
+def test_plugin_lifecycle_50hz_and_failsafe_stop() -> None:
+    published: list[dict] = []
+
+    def fake_publish(raw: str) -> None:
+        published.append(json.loads(raw))
+
+    reader = evdev_reader.DualSenseReader(
+        device_path="/nonexistent/dualsense",
+        reconnect_interval_s=0.05,
+    )
+    pub = ros2.GamepadRosPublisher(publish_fn=fake_publish)
+    plugin = device.DualSensePlugin(
+        {"publish_hz": 50, "deadzone": 0.08, "stale_timeout_ms": 150},
+        reader=reader,
+        publisher=pub,
+    )
+
+    tool = plugin.get_tool()
+    assert tool["name"] == "gamepad"
+    assert tool["type"] == "sensor"
+    assert tool["topic_out"] == [{"topic": "/sony_dualsense/gamepad", "format": "data/gamepad-cmd"}]
+
+    assert plugin.dispatch("info")["state"] == "idle"
+    assert plugin.dispatch("unknown_action") is None
+
+    start_res = plugin.dispatch("start")
+    assert start_res["state"] == "running"
+    assert start_res["topic_out"] == [{"topic": "/sony_dualsense/gamepad", "format": "data/gamepad-cmd"}]
+
+    time.sleep(0.12)
+    stop_res = plugin.dispatch("stop")
+    assert stop_res["state"] == "idle"
+    assert len(published) >= 3
+
+    for msg in published:
+        assert_contract_shape(msg)
+    # Final emitted frame on stop is fail-safe zeroed
+    assert published[-1]["active"] is False
+    assert published[-1]["connected"] is False
+    assert published[-1]["axes"] == evdev_reader.ZERO_AXES
+
+
+def test_mcp_http_server_health_and_rpc_lifecycle() -> None:
+    published: list[dict] = []
+    reader = evdev_reader.DualSenseReader(device_path="/nonexistent/dualsense", reconnect_interval_s=0.05)
+    pub = ros2.GamepadRosPublisher(publish_fn=lambda raw: published.append(json.loads(raw)))
+    plugin = device.DualSensePlugin({"publish_hz": 50}, reader=reader, publisher=pub)
+
+    async def scenario() -> None:
+        app = driver_main.create_app(plugin)
+        async with TestClient(TestServer(app)) as client:
+            # /health
+            resp = await client.get("/health")
+            assert resp.status == 200
+            body = await resp.json()
+            assert body["status"] == "ok"
+            assert body["driver"] == "sony-dualsense-driver"
+            assert body["state"] == "idle"
+
+            # Reject Origin header on /mcp
+            resp = await client.post("/mcp", headers={"Origin": "https://evil.example"}, json={})
+            assert resp.status == 403
+
+            # initialize
+            resp = await client.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "initialize"})
+            assert resp.status == 200
+            data = await resp.json()
+            assert data["result"]["serverInfo"]["name"] == "sony-dualsense-driver"
+
+            # notifications/initialized
+            resp = await client.post("/mcp", json={"jsonrpc": "2.0", "method": "notifications/initialized"})
+            assert resp.status == 200
+
+            # tools/list
+            resp = await client.post("/mcp", json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+            tools = (await resp.json())["result"]["tools"]
+            assert len(tools) == 1
+            assert tools[0]["name"] == "gamepad"
+            assert tools[0]["topic_out"] == [{"topic": "/sony_dualsense/gamepad", "format": "data/gamepad-cmd"}]
+
+            # tools/call start -> info -> stop
+            resp = await client.post(
+                "/mcp",
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {"name": "gamepad", "arguments": {"action": "start"}},
+                },
+            )
+            payload = json.loads((await resp.json())["result"]["content"][0]["text"])
+            assert payload["state"] == "running"
+
+            await asyncio.sleep(0.06)
+
+            resp = await client.post(
+                "/mcp",
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "tools/call",
+                    "params": {"name": "gamepad", "arguments": {"action": "stop"}},
+                },
+            )
+            payload = json.loads((await resp.json())["result"]["content"][0]["text"])
+            assert payload["state"] == "idle"
+
+            # Unknown tool returns JSON-RPC error
+            resp = await client.post(
+                "/mcp",
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 5,
+                    "method": "tools/call",
+                    "params": {"name": "bogus", "arguments": {"action": "info"}},
+                },
+            )
+            err = await resp.json()
+            assert "error" in err
+
+    asyncio.run(scenario())
+    assert len(published) >= 1
+
+
+# ---------------------------------------------------------------------------
+# Packaging & manifest contract checks
+# ---------------------------------------------------------------------------
+
+
+def test_driver_yaml_config_and_unique_port() -> None:
+    manifest = yaml.safe_load((DRIVER_DIR / "driver.yaml").read_text(encoding="utf-8"))
+    config = yaml.safe_load((DRIVER_DIR / "config.yaml").read_text(encoding="utf-8"))
+
+    assert manifest["id"] == "sony-dualsense-driver"
+    assert manifest["category"] == "driver"
+    assert manifest["hardware_provider"] == "sony"
+    assert manifest["hardware_model"] == "dualsense"
+    assert manifest["image_name"] == "sony-dualsense"
+    assert manifest["port"] == manifest["mcp_port"] == config["mcp_port"]
+    assert manifest["mcp_url"] == f"http://localhost:{manifest['port']}/mcp"
+    assert "../../common" in manifest["build_context_extras"]
+    assert manifest["cards"] == [{"name": "gamepad", "type": "sensor"}]
+
+    assert config["publish_hz"] == 50
+    assert config["deadzone"] == pytest.approx(0.08)
+    assert config["stale_timeout_ms"] == 150
+
+    # Ensure port does not collide with any other driver.yaml in the repo
+    other_ports: set[int] = set()
+    for p in REPO_ROOT.glob("*/*/driver.yaml"):
+        if p.resolve() == (DRIVER_DIR / "driver.yaml").resolve():
+            continue
+        other = yaml.safe_load(p.read_text(encoding="utf-8"))
+        if isinstance(other, dict) and "port" in other:
+            other_ports.add(int(other["port"]))
+    assert int(manifest["port"]) not in other_ports
+
+
+def test_requirements_dockerfile_and_service_yml() -> None:
+    reqs = [
+        line.strip().lower()
+        for line in (DRIVER_DIR / "requirements.txt").read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+    assert len(reqs) == 2
+    assert any(r.startswith("aiohttp") for r in reqs)
+    assert any(r.startswith("pyyaml") for r in reqs)
+    assert not any("evdev" in r or "pygame" in r for r in reqs)
+
+    dockerfile = (DRIVER_DIR / "Dockerfile").read_text(encoding="utf-8")
+    for required in (
+        "common/logsafe.py",
+        "evdev_reader.py",
+        "ros2.py",
+        "device.py",
+        "main.py",
+        "config.yaml",
+        "driver.yaml",
+        "dds-local.xml",
+        "RCUTILS_COLORIZED_OUTPUT=0",
+        "PYTHONUNBUFFERED=1",
+        'RUN python3 -c "import common.logsafe, evdev_reader, ros2, device, main"',
+    ):
+        assert required in dockerfile
+
+    service = yaml.safe_load((DRIVER_DIR / "deploy" / "service.yml").read_text(encoding="utf-8"))
+    svc = service["sony-dualsense-driver"]
+    assert svc["network_mode"] == "host"
+    assert svc.get("privileged") is not True
+    assert "/dev/input:/dev/input:ro" in svc["volumes"]
+    assert "/opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro" in svc["volumes"]
+    assert svc["device_cgroup_rules"] == ["c 13:* r"]
+    assert "ROS_DOMAIN_ID=42" in svc["environment"]
+    assert svc["logging"]["driver"] == "local"
+    assert svc["logging"]["options"]["max-size"] == "10m"
+    assert svc["logging"]["options"]["max-file"] == "3"
+    assert svc["restart"] == "always"
