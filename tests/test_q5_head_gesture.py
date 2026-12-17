@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import math
 from pathlib import Path
+import re
 import sys
 import threading
 import time
@@ -145,12 +147,15 @@ class TestQ5HeadGesture(unittest.TestCase):
         self.assertEqual(actions, {"start", "nod", "shake", "reset", "cancel", "info"})
         self.assertEqual(actions, {x["const"] for x in schema["properties"]["action"]["oneOf"]})
         self.assertEqual(actions, set(schema["x-action-params"]))
-        self.assertIn("3–25°", schema["x-action-params"]["nod"]["description"])
+        self.assertIn("3-25 deg", schema["x-action-params"]["nod"]["description"])
+        self.assertIn("3-15 deg", schema["x-action-params"]["shake"]["description"])
         self.assertEqual(schema["x-action-params"]["nod"]["params"], ["cycles", "nod_amplitude_deg", "speed"])
         self.assertEqual(schema["x-action-params"]["shake"]["params"], ["cycles", "shake_amplitude_deg", "speed"])
         self.assertEqual(schema["properties"]["nod_amplitude_deg"]["maximum"], 25.0)
-        self.assertEqual(schema["properties"]["shake_amplitude_deg"]["maximum"], 35.0)
+        self.assertEqual(schema["properties"]["shake_amplitude_deg"]["maximum"], 15.0)
         self.assertNotIn("amplitude_deg", schema["properties"])
+        # All user-facing tool metadata must be English-only (no CJK characters).
+        self.assertIsNone(re.search(r"[\u4e00-\u9fff]", json.dumps(tool, ensure_ascii=False)))
         self.assertIn("head_gesture", (DRIVER / "config.yaml").read_text(encoding="utf-8"))
         self.assertIn("name: head_gesture", (DRIVER / "driver.yaml").read_text(encoding="utf-8"))
         self.assertIn("COPY head_gesture.py /work/head_gesture.py", (DRIVER / "Dockerfile").read_text(encoding="utf-8"))
@@ -265,7 +270,7 @@ class TestQ5HeadGesture(unittest.TestCase):
                 with patch.object(hg, "_acp_notify") as notify:
                     res = plugin.dispatch(
                         "shake",
-                        {"cycles": 5, "shake_amplitude_deg": 20.0, "speed": "slow", "action_id": f"{stop_action}-1"},
+                        {"cycles": 5, "shake_amplitude_deg": 15.0, "speed": "slow", "action_id": f"{stop_action}-1"},
                     )
                     self.assertTrue(res["ok"])
                     time.sleep(0.08)
@@ -287,7 +292,7 @@ class TestQ5HeadGesture(unittest.TestCase):
             unblock_acp.wait(timeout=2.0)
 
         with patch.object(hg, "_acp_notify", side_effect=_slow_acp):
-            res = plugin.dispatch("shake", {"cycles": 5, "shake_amplitude_deg": 20.0, "speed": "slow"})
+            res = plugin.dispatch("shake", {"cycles": 5, "shake_amplitude_deg": 15.0, "speed": "slow"})
             self.assertTrue(res["ok"])
             time.sleep(0.05)
             started = time.monotonic()
@@ -342,7 +347,7 @@ class TestQ5HeadGesture(unittest.TestCase):
 
         router._on_publish = _trip_estop
         with patch.object(hg, "_acp_notify") as notify:
-            res = plugin.dispatch("shake", {"cycles": 3, "shake_amplitude_deg": 20.0, "speed": "slow", "action_id": "estop-1"})
+            res = plugin.dispatch("shake", {"cycles": 3, "shake_amplitude_deg": 15.0, "speed": "slow", "action_id": "estop-1"})
             self.assertTrue(res["ok"])
             self._wait_idle(plugin)
 
@@ -405,7 +410,7 @@ class TestQ5HeadGesture(unittest.TestCase):
         self.assertEqual(plugin.dispatch("nod", {"cycles": 0})["code"], "INVALID_ARGUMENT")
         self.assertEqual(plugin.dispatch("nod", {"cycles": True})["code"], "INVALID_ARGUMENT")
         self.assertEqual(plugin.dispatch("nod", {"nod_amplitude_deg": 30.0})["code"], "INVALID_ARGUMENT")
-        self.assertEqual(plugin.dispatch("shake", {"shake_amplitude_deg": 40.0})["code"], "INVALID_ARGUMENT")
+        self.assertEqual(plugin.dispatch("shake", {"shake_amplitude_deg": 20.0})["code"], "INVALID_ARGUMENT")
         self.assertEqual(plugin.dispatch("nod", {"speed": "turbo"})["code"], "INVALID_ARGUMENT")
         self.assertIsNone(plugin.dispatch("tilt", {}))
 

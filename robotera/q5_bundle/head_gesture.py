@@ -22,8 +22,8 @@ CARD = "head_gesture"
 TYPE = "actuator"
 HEAD_JOINTS = ("neck_yaw_joint", "neck_pitch_joint")
 DESC = (
-    "Q5 头部语义动作：点头(nod)、摇头(shake)、双轴回正(reset)及取消(cancel)；"
-    "基于颈部 2DOF 限位做平滑插补与关节反馈到位确认。"
+    "Q5 semantic head gestures: nod, shake, reset, and cancel; "
+    "smoothly interpolated within 2-DOF neck limits with joint feedback verification."
 )
 
 SPEED_RADPS = {
@@ -32,7 +32,7 @@ SPEED_RADPS = {
     "fast": 0.75,
 }
 _NOD_MAX_DEG = 25.0
-_SHAKE_MAX_DEG = 35.0
+_SHAKE_MAX_DEG = 15.0
 _MIN_AMP_DEG = 3.0
 _QUINTIC_PEAK_SLOPE = 1.875
 
@@ -146,68 +146,68 @@ class Plugin:
                         "type": "string",
                         "enum": ["start", "nod", "shake", "reset", "cancel", "info"],
                         "oneOf": [
-                            {"const": "start", "title": "检查连接状态"},
-                            {"const": "nod", "title": "点头"},
-                            {"const": "shake", "title": "摇头"},
-                            {"const": "reset", "title": "双轴回正"},
-                            {"const": "cancel", "title": "取消并保持"},
-                            {"const": "info", "title": "查看状态"},
+                            {"const": "start", "title": "Check connection"},
+                            {"const": "nod", "title": "Nod"},
+                            {"const": "shake", "title": "Shake head"},
+                            {"const": "reset", "title": "Reset"},
+                            {"const": "cancel", "title": "Cancel and hold"},
+                            {"const": "info", "title": "View status"},
                         ],
                     },
                     "cycles": {
                         "type": "integer",
-                        "title": "循环次数",
+                        "title": "Cycles",
                         "minimum": 1,
                         "maximum": 5,
                         "default": 2,
-                        "description": "点头或摇头次数，范围 [1, 5]，默认 2。",
+                        "description": "Number of nod or shake cycles, from 1 to 5; defaults to 2.",
                     },
                     "nod_amplitude_deg": {
                         "type": "number",
-                        "title": "点头幅度 (度)",
+                        "title": "Nod amplitude (deg)",
                         "minimum": _MIN_AMP_DEG,
                         "maximum": _NOD_MAX_DEG,
                         "multipleOf": 0.5,
                         "default": 10.0,
-                        "description": "低头方向点头幅度，范围 [3, 25] 度，默认 10 度。",
+                        "description": "Downward nod amplitude in degrees, from 3 to 25; defaults to 10.",
                     },
                     "shake_amplitude_deg": {
                         "type": "number",
-                        "title": "摇头幅度 (度)",
+                        "title": "Shake amplitude (deg)",
                         "minimum": _MIN_AMP_DEG,
                         "maximum": _SHAKE_MAX_DEG,
                         "multipleOf": 0.5,
                         "default": 10.0,
-                        "description": "左右对称摇头幅度，范围 [3, 35] 度，默认 10 度。",
+                        "description": "Symmetric left/right shake amplitude in degrees, from 3 to 15; defaults to 10.",
                     },
                     "speed": {
                         "type": "string",
-                        "title": "动作速度",
+                        "title": "Speed",
                         "enum": list(SPEED_RADPS),
                         "oneOf": [
-                            {"const": "slow", "title": "慢速"},
-                            {"const": "normal", "title": "正常"},
-                            {"const": "fast", "title": "快速"},
+                            {"const": "slow", "title": "Slow"},
+                            {"const": "normal", "title": "Normal"},
+                            {"const": "fast", "title": "Fast"},
                         ],
                         "default": "normal",
-                        "description": "动作速度档位：slow / normal / fast，默认 normal。",
+                        "description": "Gesture speed preset: slow, normal, or fast; defaults to normal.",
                     },
                 },
                 "required": ["action"],
                 "additionalProperties": False,
                 "x-action-params": {
-                    "start": {"params": [], "description": "检查 ROS 连接与安全条件。"},
+                    "start": {"params": [], "description": "Check ROS connectivity and safety conditions."},
                     "nod": {"params": ["cycles", "nod_amplitude_deg", "speed"],
-                            "description": "从当前姿态向低头方向平稳点头并返回初始姿态（幅度 3–25°）。"},
+                            "description": "Nod downward from the current pose and return to the initial pose (3-25 deg)."},
                     "shake": {"params": ["cycles", "shake_amplitude_deg", "speed"],
-                              "description": "围绕当前朝向平稳左右摇头并返回初始姿态（幅度 3–35°）。"},
-                    "reset": {"params": ["speed"], "description": "将偏航与俯仰双轴平滑回正至 0 rad。"},
-                    "cancel": {"params": [], "description": "取消当前头势并保持当前位置。"},
-                    "info": {"params": [], "description": "查看当前状态、安全条件与限位。"},
+                              "description": "Shake left and right symmetrically around the current yaw and return (3-15 deg)."},
+                    "reset": {"params": ["speed"], "description": "Smoothly return both neck yaw and pitch to 0 rad."},
+                    "cancel": {"params": [], "description": "Cancel the active head gesture and hold the current position."},
+                    "info": {"params": [], "description": "View the current motion status, safety conditions, and joint limits."},
                 },
                 "x-completion": {
                     "actions": ["nod", "shake", "reset"],
-                    "timeout": 65,
+                    "timeout": 40,
                 },
                 "x-resource": "head",
             },
