@@ -2209,42 +2209,82 @@ class PointCloudPlugin:
         with self._native_lock:
             self._native_error = error
 
+    @staticmethod
+    def _to_renderer_frame_batch(x, y, z, gravity=None, floor_offset_m=0.0):
+        """Vectorized equivalent of _to_renderer_frame for 1D float32 arrays."""
+        import numpy as np
+        wx = np.asarray(x, dtype=np.float32)
+        wy = -np.asarray(y, dtype=np.float32)
+        wz = -np.asarray(z, dtype=np.float32)
+        if gravity is not None:
+            gx, gy, gz = (float(gravity[0]), float(gravity[1]), float(gravity[2]))
+            vx, vy, vz = -gz, 0.0, gx
+            sine_sq = vx * vx + vy * vy + vz * vz
+            if sine_sq > 1e-8:
+                factor = np.float32((1.0 - gy) / sine_sq)
+                vx, vz = np.float32(vx), np.float32(vz)
+                cx = -vz * wy
+                cy = vz * wx - vx * wz
+                cz = vx * wy
+                c2x = -vz * cy
+                c2y = vz * cx - vx * cz
+                c2z = vx * cy
+                wx = wx + cx + factor * c2x
+                wy = wy + cy + factor * c2y
+                wz = wz + cz + factor * c2z
+        wy = wy + np.float32(floor_offset_m)
+        return np.column_stack((-wz, wx, -wy)).astype('<f4', copy=False)
+
     def _on_cloud(self, msg):
         if not self._running: return
         self._forward_native(msg)
         if time.monotonic() - self._last < 0.5: return
         fields = {f.name: f.offset for f in msg.fields}
         if not all(k in fields for k in ("x", "y", "z")): return
-        self._last = time.monotonic(); raw = bytes(msg.data); count = min(msg.width * msg.height, 10000); gravity = self._gravity_snapshot()
-        packed = bytearray(struct.pack("<II", 12, count))
-        for i in range(count):
-            base = i * msg.point_step
-            x = struct.unpack_from("<f", raw, base + fields["x"])[0]
-            y = struct.unpack_from("<f", raw, base + fields["y"])[0]
-            z = struct.unpack_from("<f", raw, base + fields["z"])[0]
-            packed.extend(struct.pack("<fff", *self._to_renderer_frame(
-                x, y, z, gravity, self._floor_offset_m)))
+        import numpy as np
+        from array import array
+        self._last = time.monotonic()
+        total = msg.width * msg.height
+        count = min(total, 10000)
+        if count <= 0: return
+        buf = np.frombuffer(msg.data, dtype=np.uint8)
+        step = msg.point_step
+        usable = min(count, len(buf) // step)
+        if usable <= 0: return
+        rows = buf[:usable * step].reshape(usable, step)
+        ox, oy, oz = fields["x"], fields["y"], fields["z"]
+        x = rows[:, ox:ox + 4].copy().view('<f4').ravel()
+        y = rows[:, oy:oy + 4].copy().view('<f4').ravel()
+        z = rows[:, oz:oz + 4].copy().view('<f4').ravel()
+        pts = self._to_renderer_frame_batch(x, y, z, self._gravity_snapshot(), self._floor_offset_m)
+        payload = struct.pack("<II", 12, len(pts)) + pts.tobytes()
         from std_msgs.msg import UInt8MultiArray
-        out = UInt8MultiArray(); out.data = list(packed); self._pub.publish(out)
+        out = UInt8MultiArray(); out.data = array("B", payload); self._pub.publish(out)
     def _on_info(self, msg): self._intrinsics = (msg.k[0], msg.k[4], msg.k[2], msg.k[5])
     def _on_depth(self, msg):
         if not self._running or self._intrinsics is None or time.monotonic() - self._last < 0.5: return
         if msg.encoding not in ("16UC1", "mono16"): return
         fx, fy, cx, cy = self._intrinsics
         if fx <= 0 or fy <= 0: return
-        self._last = time.monotonic(); raw = bytes(msg.data); step = max(1, int(math.sqrt((msg.width * msg.height) / 10000))); gravity = self._gravity_snapshot()
-        packed = bytearray(); count = 0
-        for v in range(0, msg.height, step):
-            for u in range(0, msg.width, step):
-                d = struct.unpack_from("<H", raw, v * msg.step + u * 2)[0]
-                if d == 0: continue
-                z = d / 1000.0
-                x, y = (u - cx) * z / fx, (v - cy) * z / fy
-                packed.extend(struct.pack("<fff", *self._to_renderer_frame(
-                    x, y, z, gravity, self._floor_offset_m))); count += 1
-        if not count: return
+        import numpy as np
+        from array import array
+        self._last = time.monotonic()
+        step = max(1, int(math.sqrt((msg.width * msg.height) / 10000)))
+        buf = np.frombuffer(msg.data, dtype=np.uint8)
+        if len(buf) < msg.height * msg.step: return
+        depth_2d = buf[:msg.height * msg.step].reshape(msg.height, msg.step)[:, :msg.width * 2].copy().view('<u2')
+        sub = depth_2d[::step, ::step]
+        vs, us = np.nonzero(sub)
+        if not len(vs): return
+        z = sub[vs, us].astype(np.float32) * np.float32(0.001)
+        u_px = (us * step).astype(np.float32)
+        v_px = (vs * step).astype(np.float32)
+        x = (u_px - np.float32(cx)) * z / np.float32(fx)
+        y = (v_px - np.float32(cy)) * z / np.float32(fy)
+        pts = self._to_renderer_frame_batch(x, y, z, self._gravity_snapshot(), self._floor_offset_m)
+        payload = struct.pack("<II", 12, len(pts)) + pts.tobytes()
         from std_msgs.msg import UInt8MultiArray
-        out = UInt8MultiArray(); out.data = list(struct.pack("<II", 12, count) + packed); self._pub.publish(out)
+        out = UInt8MultiArray(); out.data = array("B", payload); self._pub.publish(out)
     def dispatch(self, action, args):
         if action == 'start':
             # Bundle dispatcher only calls start() on first activation.
