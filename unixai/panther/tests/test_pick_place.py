@@ -1063,6 +1063,25 @@ class PluginTests(unittest.TestCase):
         self.assertFalse(result["recovery_required"])
         self.assertNotIn(("arm", 1), self.device.calls[-3:])
 
+    def test_body_motion_mid_transfer_stops_the_remaining_segments(self):
+        from device import BodyMoved
+
+        self.observe()
+        moves = []
+
+        def gate(cancel):
+            moves.append(1)
+            if len(moves) == 2:  # the device saw the base move during the second segment
+                raise BodyMoved("the base moved during the arm motion")
+
+        self.device.trajectory_gate = gate
+        self.grab_to()
+        _, status, result, _ = self.wait()
+        self.assertEqual((status, result["code"]), ("error", "BODY_MOVED_DURING_ARM_MOTION"))
+        self.assertEqual(len(moves), 2)
+        self.assertEqual(sum(1 for call in self.device.calls if call[0] == "arm"), 1)
+        self.assertEqual(self.device.calls[-1], ("release",))
+
     def test_successful_transfer_reports_restored_controllers(self):
         self.observe()
         self.grab_to()
@@ -1245,7 +1264,7 @@ class DeviceArmTests(unittest.TestCase):
 
         ros = {name: mock.MagicMock() for name in (
             "builtin_interfaces", "builtin_interfaces.msg", "control_msgs", "control_msgs.action",
-            "trajectory_msgs", "trajectory_msgs.msg")}
+            "trajectory_msgs", "trajectory_msgs.msg", "sensor_msgs", "sensor_msgs.msg")}
         patcher = mock.patch.dict(sys.modules, ros)
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -1260,15 +1279,32 @@ class DeviceArmTests(unittest.TestCase):
             follow_arm_trajectory = PantherDevice.follow_arm_trajectory
             arm_limits = PantherDevice.arm_limits
             joint_positions = PantherDevice.joint_positions
+            base_check_available = PantherDevice.base_check_available
+            lifting = PantherDevice.lifting
+            _body_holder = PantherDevice._body_holder
+            _body_reference = PantherDevice._body_reference
+            _check_body_still = PantherDevice._check_body_still
 
             def __init__(self):
                 self._lock = threading.RLock()
+                self._base_gate = threading.RLock()
+                self._closed = False
+                self._base_servo = self._controlled_spatial = None
+                self._drive_stop_request = self._drive_action_id = None
+                self.lift = 0.6
+                self.lift_fresh = True
+                self.odom = {"frame_id": "odom", "x": 0.0, "y": 0.0, "yaw": 0.0}
+                self._lifting_pub = mock.Mock()
+                self._node = mock.MagicMock()
+                self._require_controller = mock.Mock()
+                self._lifting_limits = lambda: (0.0, 1.0, "test", "lift")
+                self._arm_actions = {"right": mock.Mock()}
                 self._arm_lock = threading.RLock()
                 self._arm_active = None
                 self._arm_fault = None
                 self._joint_limits = dict(LIMITS)
                 self._model_joint_limits = dict(LIMITS)
-                self._cfg = {"plugins": {"arm_control": {"max_speed_deg_s": 30.0}}}
+                self._cfg = {"plugins": {"arm_control": {"max_speed_deg_s": 30.0}, "lifting": {}}}
                 self._ensure_motion_ready = mock.Mock()
                 self.switches = []
                 self.switch_error = None
@@ -1280,6 +1316,16 @@ class DeviceArmTests(unittest.TestCase):
 
             def controller_states(self, max_cache_age_s=2.0):
                 return dict(self.states)
+
+            def lifting_state(self):
+                return {"fresh": self.lift_fresh, "position": [self.lift]}
+
+            def odom_pose(self):
+                return None if self.odom is None else dict(self.odom)
+
+            @staticmethod
+            def _wait_future(future, timeout_s):
+                return future
 
             @staticmethod
             def _require_controllers(states, names):
@@ -1359,6 +1405,75 @@ class DeviceArmTests(unittest.TestCase):
         cancel.set()
         with self.assertRaises(RuntimeError):
             self.device.follow_arm_trajectory(claim, [inside], [10.0], cancel)
+
+
+    def goal(self, during=lambda: None):
+        """A FollowJointTrajectory goal that calls ``during`` while running, then ends."""
+        handle = mock.Mock(accepted=True)
+        result = mock.Mock()
+        polls = []
+
+        def done():
+            polls.append(1)
+            if len(polls) == 1:
+                during()
+                return False
+            return True
+
+        result.done.side_effect = done
+        result.result.return_value = NS(status=4, result=NS(error_code=0, error_string=""))
+        handle.get_result_async.return_value = result
+        client = self.device._arm_actions["right"]
+        client.wait_for_server.return_value = True
+        client.send_goal_async.return_value = handle
+        return handle
+
+    def test_claim_holds_the_base_and_lift_until_release(self):
+        claim = self.device.claim_arm("right", "vision_pick_and_drop")
+        with self.assertRaisesRegex(RuntimeError, "vision_pick_and_drop"):
+            self.device.base_check_available("base_drive")
+        with self.assertRaisesRegex(RuntimeError, "lifting waits"):
+            self.device.lifting({"action": "set_position", "position_m": 0.5})
+        self.device._lifting_pub.publish.assert_not_called()
+        self.device.release_arm(claim)
+        self.device.base_check_available("base_drive")
+        self.assertEqual(self.device.lifting({"action": "set_position", "position_m": 0.5})["state"],
+                         "commanded")
+        self.device._lifting_pub.publish.assert_called_once()
+
+    def test_claim_waits_for_a_moving_base_and_needs_body_feedback(self):
+        self.device._drive_action_id = "base_drive_1"
+        with self.assertRaisesRegex(RuntimeError, "base_drive"):
+            self.device.claim_arm("right", "vision_pick_and_drop")
+        self.device._drive_action_id = None
+        self.device.lift_fresh = False
+        with self.assertRaisesRegex(RuntimeError, "lift feedback"):
+            self.device.claim_arm("right", "vision_pick_and_drop")
+        self.assertEqual(self.device.switches, [])
+        self.assertIsNone(self.device._arm_active)
+
+    def test_body_motion_cancels_the_running_trajectory(self):
+        from device import BodyMoved
+
+        claim = self.device.claim_arm("right", "vision_pick_and_drop")
+        inside = [0.0, -0.5, -0.2, 0.0, -1.0, 0.0, 0.0, 0.0]
+        handle = self.goal(lambda: self.device.odom.update(x=0.05))
+        with self.assertRaisesRegex(BodyMoved, "base moved"):
+            self.device.follow_arm_trajectory(claim, [inside], [10.0], threading.Event())
+        handle.cancel_goal_async.assert_called_once()
+
+    def test_lift_moved_after_a_segment_refuses_the_next_one(self):
+        from device import BodyMoved
+
+        claim = self.device.claim_arm("right", "vision_pick_and_drop")
+        inside = [0.0, -0.5, -0.2, 0.0, -1.0, 0.0, 0.0, 0.0]
+        self.goal()
+        self.assertEqual(self.device.follow_arm_trajectory(claim, [inside], [10.0], threading.Event())
+                         ["error_code"], 0)
+        self.device.lift += 0.01  # e.g. moved from outside this driver between segments
+        with self.assertRaisesRegex(BodyMoved, "lift moved"):
+            self.device.follow_arm_trajectory(claim, [inside], [10.0], threading.Event())
+        self.assertEqual(self.device._arm_actions["right"].send_goal_async.call_count, 1)
 
 
 if __name__ == "__main__":

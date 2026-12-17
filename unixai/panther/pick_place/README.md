@@ -146,6 +146,10 @@ X 向右、Y 向下为正，可以直接填 VOP 的 `position`。
 
 整个动作只切换一次控制器（`dual_arm_forward` → 该侧 `joint_trajectory`），结束后恢复。
 动作期间 `arm_control` 不能移动同一手臂；`arm_control` 的 `stop` 和中断也会停止本卡片的轨迹。
+手臂被本卡片占用期间，驱动同时锁住机身（轨迹是相对 `body_link` 算的）：
+`base_drive`、`base_servo`、导航和 `lifting` 的运动命令都被拒绝，停止命令照常可用；占用时底盘或升降
+正在被别的卡片使用，则本卡片不开始。若机身仍被驱动以外的来源移动（底盘超过 10 mm 或 1°、升降超过 3 mm），
+或里程计、升降读数不再新鲜，驱动取消当前轨迹、不再发后续段，结果 `code` 为 `BODY_MOVED_DURING_ARM_MOTION`。
 
 ## 夹爪
 

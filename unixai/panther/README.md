@@ -21,8 +21,8 @@ required for discovery.
   `speaker` plays a canvas-connected `audio/pcm-16k` stream through its sink.
 - Media: `vision_capture` takes JPEG photos, records silent MP4 clips, and lists or deletes saved files.
 - Manipulation: `vision_pick_and_drop` observes a table with the head RGB-D
-  camera and VOP, then picks and places one object top-down with the right arm
-  and gripper. Same MCP/ACP contract as RealMan RM75's card; see
+  camera and VOP, then picks and places one object with the right arm and
+  gripper: level fingers from the side by default, or top-down. Same MCP/ACP contract as RealMan RM75's card; see
   [pick_place/README.md](pick_place/README.md). It stays disabled and out of
   `driver.yaml` until its calibration and a low-speed run pass on the robot;
   transfers are also refused until a measured `ready_joints_deg` is configured.

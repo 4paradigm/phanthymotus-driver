@@ -61,6 +61,18 @@ class ArmControllerFault(RuntimeError):
     code = "ARM_CONTROLLER_FAULT"
 
 
+class BodyMoved(RuntimeError):
+    """The base or lift moved, or stopped reporting, while an arm claim held the body frame."""
+
+    code = "BODY_MOVED_DURING_ARM_MOTION"
+
+
+# How far the body may drift under an arm claim before its trajectory is stopped.
+CLAIM_BASE_SHIFT_M = 0.01
+CLAIM_BASE_TURN_RAD = math.radians(1.0)
+CLAIM_LIFT_SHIFT_M = 0.003
+
+
 def _notify_completion(action_id, status: str, result: dict, tool: str) -> None:
     """Report a long-running card result without blocking the motion worker."""
     if not action_id:
@@ -1141,6 +1153,38 @@ class PantherDevice:
             raise RuntimeError("Nav2 owns the chassis; stop navigation and await its terminal result")
         if self._drive_stop_request is not None or (owner != "base_drive" and self._drive_action_id is not None):
             raise RuntimeError("base_drive motion or its zero-output stop is still active")
+        holder = self._body_holder()
+        if holder is not None:
+            raise RuntimeError(f"{holder} is moving an arm in the body frame; base motion waits until it ends")
+
+    def _body_holder(self):
+        """The owner of an arm claim that holds the base and lift still, if any."""
+        with self._arm_lock:
+            active = self._arm_active
+            return active["action"] if active is not None and active.get("body") is not None else None
+
+    def _body_reference(self):
+        """Lift position and odometry pose now, or None when either is not fresh."""
+        lift = self.lifting_state()
+        values = lift.get("position") or []
+        odom = self.odom_pose()
+        if not lift.get("fresh") or not values or values[0] is None or odom is None:
+            return None
+        return {"lift_m": float(values[0]), "odom": odom}
+
+    def _check_body_still(self, active) -> None:
+        """Raise BodyMoved when the body left the pose recorded by claim_arm."""
+        reference = active["body"]
+        now = self._body_reference()
+        if now is None:
+            raise BodyMoved("base odometry or lift feedback went stale during the arm motion")
+        if abs(now["lift_m"] - reference["lift_m"]) > CLAIM_LIFT_SHIFT_M:
+            raise BodyMoved("the lift moved during the arm motion")
+        before, odom = reference["odom"], now["odom"]
+        turn = abs((odom["yaw"] - before["yaw"] + math.pi) % (2 * math.pi) - math.pi)
+        if (odom["frame_id"] != before["frame_id"] or turn > CLAIM_BASE_TURN_RAD
+                or math.hypot(odom["x"] - before["x"], odom["y"] - before["y"]) > CLAIM_BASE_SHIFT_M):
+            raise BodyMoved("the base moved during the arm motion")
 
     def servo_prepare(self, dry_run=False):
         if not dry_run:
@@ -1708,7 +1752,11 @@ class PantherDevice:
         message.header.stamp = self._node.get_clock().now().to_msg()
         message.name = [""]; message.position = [position]
         message.velocity = []; message.effort = []
-        self._lifting_pub.publish(message)
+        with self._arm_lock:  # claim_arm sets the body hold under this lock
+            holder = self._body_holder()
+            if holder is not None:
+                raise RuntimeError(f"{holder} is moving an arm in the body frame; lifting waits until it ends")
+            self._lifting_pub.publish(message)
         return {"state": "commanded", "action": action, "position_m": position,
                 "limits_m": [minimum, maximum], "limit_source": limit_source,
                 "joint_name": joint_name}
@@ -1879,16 +1927,25 @@ class PantherDevice:
                 "y": float(position.y), "yaw": float(yaw)}
 
     def claim_arm(self, side: str, owner: str) -> dict:
-        """Reserve one arm and activate its trajectory controller until release_arm."""
+        """Reserve one arm and activate its trajectory controller until release_arm.
+
+        The claim also holds the body: its trajectories are planned in body_link, so
+        base and lift commands are refused until release_arm, and follow_arm_trajectory
+        stops if the base or lift moves anyway (for example from outside this driver).
+        """
         if side not in ("left", "right"):
             raise ValueError("side must be left or right")
-        with self._arm_lock:
+        with self._base_gate, self._arm_lock:
             if self._arm_active:
                 raise RuntimeError("an arm move is already active; call stop first")
             self._check_arm_fault()
+            self.base_check_available(owner)
+            body = self._body_reference()
+            if body is None:
+                raise RuntimeError("fresh base odometry and lift feedback are required to claim an arm")
             active = {"action_id": f"{owner}_{uuid4().hex[:12]}", "action": owner, "side": side,
                       "duration_s": None, "stop": threading.Event(), "handles": {},
-                      "thread": threading.current_thread(), "restore": None}
+                      "thread": threading.current_thread(), "restore": None, "body": body}
             self._arm_active = active
         try:
             states = self.controller_states()
@@ -1958,6 +2015,7 @@ class PantherDevice:
             previous_time, previous = moment, target
         if cancel.is_set() or active["stop"].is_set():
             raise RuntimeError("arm motion cancelled")
+        self._check_body_still(active)
         client = self._arm_actions[side]
         if not client.wait_for_server(timeout_sec=3.0):
             raise RuntimeError(f"{side} FollowJointTrajectory action is unavailable")
@@ -1978,9 +2036,15 @@ class PantherDevice:
         result = handle.get_result_async()
         deadline = time.monotonic() + previous_time + 8.0
         cancelled = False
+        moved = None
         try:
             while not result.done():
-                if not cancelled and (cancel.is_set() or active["stop"].is_set()):
+                if not cancelled:
+                    try:
+                        self._check_body_still(active)
+                    except BodyMoved as exc:
+                        moved = exc
+                if not cancelled and (moved is not None or cancel.is_set() or active["stop"].is_set()):
                     handle.cancel_goal_async()
                     cancelled = True
                     deadline = min(deadline, time.monotonic() + 5.0)
@@ -1990,6 +2054,8 @@ class PantherDevice:
         finally:
             with self._arm_lock:
                 active["handles"].pop(side, None)
+        if moved is not None:
+            raise moved
         wrapped = result.result()
         if cancelled or active["stop"].is_set():
             raise RuntimeError("arm motion cancelled")
