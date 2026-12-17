@@ -6,7 +6,15 @@ import threading
 import time
 from typing import Callable
 
-from evdev_reader import DualSenseReader, ZERO_AXES, ZERO_BUTTONS, SCHEMA_VERSION, DEVICE_NAME
+from common.vendor_runtime import tool as build_tool
+from evdev_reader import (
+    DEFAULT_READER_WATCHDOG_MS,
+    DEVICE_NAME,
+    DualSenseReader,
+    SCHEMA_VERSION,
+    ZERO_AXES,
+    ZERO_BUTTONS,
+)
 from ros2 import GAMEPAD_FORMAT, GAMEPAD_TOPIC, GamepadRosPublisher
 
 
@@ -27,7 +35,9 @@ class DualSensePlugin:
         self.config = cfg
         self.publish_hz = max(1.0, min(200.0, float(cfg.get("publish_hz", 50))))
         self.deadzone = float(cfg.get("deadzone", 0.08))
-        self.stale_timeout_ms = float(cfg.get("stale_timeout_ms", 150))
+        self.reader_watchdog_ms = float(
+            cfg.get("reader_watchdog_ms", DEFAULT_READER_WATCHDOG_MS)
+        )
         self.device_path = str(cfg.get("device_path", "") or "")
         self.topic = str(cfg.get("topic", GAMEPAD_TOPIC) or GAMEPAD_TOPIC)
 
@@ -39,7 +49,7 @@ class DualSensePlugin:
             self._reader = DualSenseReader(
                 device_path=self.device_path,
                 deadzone=self.deadzone,
-                stale_timeout_ms=self.stale_timeout_ms,
+                reader_watchdog_ms=self.reader_watchdog_ms,
             )
 
         self._publisher = publisher if publisher is not None else GamepadRosPublisher(topic=self.topic)
@@ -63,21 +73,26 @@ class DualSensePlugin:
         return self._reader.connected
 
     def _topic_out(self) -> list[dict]:
-        return [{"topic": self.topic, "format": GAMEPAD_FORMAT}]
+        return [
+            {
+                "topic": self.topic,
+                "format": GAMEPAD_FORMAT,
+                "schema": SCHEMA_VERSION,
+            }
+        ]
 
     def get_tools(self) -> list[dict]:
         return [self.get_tool()]
 
     def get_tool(self) -> dict:
-        return {
-            "name": self.PREFIX,
-            "type": "sensor",
-            "multiInstance": False,
-            "description": (
+        return build_tool(
+            self.PREFIX,
+            "sensor",
+            (
                 "Sony DualSense (PS5) gamepad input sensor publishing "
                 "motus.gamepad/1 commands at 50 Hz over ROS2."
             ),
-            "inputSchema": {
+            schema={
                 "type": "object",
                 "properties": {
                     "action": {
@@ -88,8 +103,8 @@ class DualSensePlugin:
                 },
                 "required": ["action"],
             },
-            "topic_out": self._topic_out(),
-        }
+            topic_out=self._topic_out(),
+        )
 
     def start(self) -> dict:
         with self._lock:
@@ -136,7 +151,10 @@ class DualSensePlugin:
                 self._publisher.close()
             return self.info()
         thread.start()
-        print(f"[dualsense] gamepad sensor started ({self.publish_hz:.0f} Hz -> {self.topic})", flush=True)
+        print(
+            f"[dualsense] gamepad sensor started ({self.publish_hz:.0f} Hz -> {self.topic})",
+            flush=True,
+        )
         return self.info()
 
     def stop(self) -> dict:
@@ -200,6 +218,7 @@ class DualSensePlugin:
             "seq": seq,
             "stamp_ms": int(time.time() * 1000),
             "mono_ns": int(now_mono * 1_000_000_000),
+            "last_event_mono_ns": 0,
             "device": DEVICE_NAME,
             "connected": False,
             "active": False,
@@ -241,6 +260,6 @@ class DualSensePlugin:
             return self.start()
         if action == "stop":
             return self.stop()
-        if action == "info":
+        if action in ("info", self.PREFIX):
             return self.info()
         return None

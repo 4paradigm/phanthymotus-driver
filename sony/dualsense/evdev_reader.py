@@ -1,11 +1,12 @@
 """Pure-Python Linux evdev reader for Sony DualSense (PS5) controllers.
 
-Zero external dependencies: decodes 64-bit Linux ``struct input_event``
+Zero external dependencies: decodes native Linux ``struct input_event``
 (``struct.Struct('llHHi')``) directly from ``/dev/input/event*``, auto-discovers
 Sony DualSense (``054c:0ce6``) and DualSense Edge (``054c:0df2``) over both
 USB-C and Bluetooth, normalizes axis ranges via ``EVIOCGABS`` with safe
-fallbacks, and enforces fail-safe zeroing on disconnect, deadman release, or
-stale input.
+fallbacks, resyncs on ``SYN_DROPPED`` via ``EVIOCGABS`` + ``EVIOCGKEY``, and
+enforces level-based fail-safe zeroing on disconnect, deadman release, PS
+emergency-stop latch, ``SYN_DROPPED``, or reader-thread stall.
 """
 
 from __future__ import annotations
@@ -31,10 +32,18 @@ DEVICE_NAME = "sony_dualsense"
 SONY_VENDOR_ID = "054c"
 DUALSENSE_PRODUCT_IDS = frozenset({"0ce6", "0df2"})
 
-# 64-bit Linux struct input_event: timeval(long, long), u16 type, u16 code, s32 value
+# Native Linux struct input_event: timeval(long, long), u16 type, u16 code, s32 value
 INPUT_EVENT_STRUCT = struct.Struct("llHHi")
 # Linux struct input_absinfo: 6 x s32 (value, minimum, maximum, fuzz, flat, resolution)
 INPUT_ABSINFO_STRUCT = struct.Struct("iiiiii")
+
+# KEY_MAX = 0x2FF (767) -> 96 bytes covers all Linux key/button codes
+KEY_BITMASK_BYTES = 96
+
+# Default reader-thread heartbeat watchdog (ms). Linux evdev is level-based and
+# emits zero EV_ABS events while a stick is held steady, so we monitor the
+# reader loop's 50 ms select() heartbeat rather than raw event silence.
+DEFAULT_READER_WATCHDOG_MS = 500.0
 
 EV_SYN = 0x00
 SYN_REPORT = 0x00
@@ -124,19 +133,24 @@ ZERO_BUTTONS: dict[str, bool] = {name: False for name in BUTTON_NAMES}
 
 
 def eviocgabs(axis: int) -> int:
-    """Compute Linux EVIOCGABS(axis) ioctl request code (x86_64 & aarch64)."""
+    """Compute Linux ``EVIOCGABS(axis)`` ioctl request code (x86_64 & aarch64)."""
     return (2 << 30) | (INPUT_ABSINFO_STRUCT.size << 16) | (ord("E") << 8) | (0x40 + axis)
 
 
+def eviocgkey(length: int = KEY_BITMASK_BYTES) -> int:
+    """Compute Linux ``EVIOCGKEY(len)`` ioctl request code (x86_64 & aarch64)."""
+    return (2 << 30) | (length << 16) | (ord("E") << 8) | 0x18
+
+
 def query_abs_info(fd: int) -> tuple[dict[int, tuple[int, int]], dict[int, int]]:
-    """Query axis (min, max) ranges and initial values via EVIOCGABS ioctl.
+    """Query axis ``(min, max)`` ranges and current values via ``EVIOCGABS``.
 
     Falls back cleanly to USB-C/Bluetooth defaults when ioctl is unsupported.
     """
     ranges = dict(DEFAULT_ABS_RANGES)
-    initial_values: dict[int, int] = {}
+    current_values: dict[int, int] = {}
     if fcntl is None:
-        return ranges, initial_values
+        return ranges, current_values
     for axis in ALL_AXES:
         buf = bytearray(INPUT_ABSINFO_STRUCT.size)
         try:
@@ -144,14 +158,34 @@ def query_abs_info(fd: int) -> tuple[dict[int, tuple[int, int]], dict[int, int]]
             value, minimum, maximum, _fuzz, _flat, _res = INPUT_ABSINFO_STRUCT.unpack(buf)
             if minimum < maximum:
                 ranges[axis] = (minimum, maximum)
-                initial_values[axis] = value
+                current_values[axis] = value
         except OSError:
             continue
-    return ranges, initial_values
+    return ranges, current_values
+
+
+def query_key_states(fd: int) -> dict[str, bool] | None:
+    """Query current kernel button states via ``EVIOCGKEY``.
+
+    Returns ``None`` when ioctl is unsupported (e.g. non-evdev pipe in tests).
+    """
+    if fcntl is None:
+        return None
+    buf = bytearray(KEY_BITMASK_BYTES)
+    try:
+        fcntl.ioctl(fd, eviocgkey(len(buf)), buf)
+    except OSError:
+        return None
+    states: dict[str, bool] = {}
+    for code, name in BUTTON_CODE_MAP.items():
+        byte_idx = code // 8
+        bit_mask = 1 << (code % 8)
+        states[name] = bool(byte_idx < len(buf) and (buf[byte_idx] & bit_mask))
+    return states
 
 
 def _has_capability_bit(cap_hex: str, bit: int, word_bits: int | None = None) -> bool:
-    """Test whether `bit` is set in a Linux sysfs hex capability bitmask."""
+    """Test whether ``bit`` is set in a Linux sysfs hex capability bitmask."""
     words = [w for w in cap_hex.strip().split() if w]
     if not words:
         return False
@@ -172,21 +206,23 @@ def _event_sort_key(path: Path) -> tuple[int, str]:
     return (10**9, path.name)
 
 
-def discover_dualsense_device(
+def discover_dualsense_devices(
     sysfs_root: str | Path = "/sys/class/input",
     dev_root: str | Path = "/dev/input",
     *,
     verify_dev_exists: bool = True,
-) -> str | None:
-    """Auto-discover a Sony DualSense / DualSense Edge gamepad evdev node.
+) -> list[str]:
+    """Return all matching Sony DualSense / DualSense Edge gamepad evdev nodes.
 
-    Filters out the controller's Touchpad and Motion Sensors sub-devices which
-    share the same USB/BT vendor and product IDs (``054c:0ce6`` / ``054c:0df2``).
+    Results are sorted by ascending ``eventN`` index. Touchpad and Motion
+    Sensors auxiliary nodes (sharing ``054c:0ce6`` / ``054c:0df2``) are
+    filtered out.
     """
     sysfs = Path(sysfs_root)
     if not sysfs.is_dir():
-        return None
+        return []
 
+    matches: list[str] = []
     candidates = sorted(
         (p for p in sysfs.iterdir() if p.name.startswith("event")),
         key=_event_sort_key,
@@ -204,7 +240,6 @@ def discover_dualsense_device(
         if vendor != SONY_VENDOR_ID or product not in DUALSENSE_PRODUCT_IDS:
             continue
 
-        # Reject Touchpad / Motion Sensors auxiliary evdev nodes
         name_file = device_dir / "name"
         if name_file.is_file():
             try:
@@ -226,9 +261,30 @@ def discover_dualsense_device(
         dev_path = Path(dev_root) / entry.name
         if verify_dev_exists and not dev_path.exists():
             continue
-        return str(dev_path)
+        matches.append(str(dev_path))
 
-    return None
+    return matches
+
+
+def discover_dualsense_device(
+    sysfs_root: str | Path = "/sys/class/input",
+    dev_root: str | Path = "/dev/input",
+    *,
+    verify_dev_exists: bool = True,
+) -> str | None:
+    """Auto-discover the lowest-numbered Sony DualSense gamepad evdev node."""
+    matches = discover_dualsense_devices(
+        sysfs_root=sysfs_root,
+        dev_root=dev_root,
+        verify_dev_exists=verify_dev_exists,
+    )
+    if len(matches) > 1:
+        print(
+            f"[dualsense] multiple controllers found ({', '.join(matches)}); "
+            f"binding lowest {matches[0]} (set config.yaml device_path to override)",
+            flush=True,
+        )
+    return matches[0] if matches else None
 
 
 def shape_stick_axis(
@@ -290,22 +346,37 @@ def normalize_hat_axis(raw: int, *, invert: bool = False) -> int:
 
 
 class DualSenseState:
-    """Thread-safe decoded DualSense state enforcing ``motus.gamepad/1`` safety."""
+    """Thread-safe decoded DualSense state enforcing ``motus.gamepad/1`` safety.
+
+    Linux ``evdev`` is level-based: holding a steady stick deflection emits zero
+    ``EV_ABS`` events. Therefore, steady stick holds remain active as long as
+    the device fd is open and the reader loop heartbeat stays within
+    ``reader_watchdog_ms`` (default 500 ms). Fail-safe zeroing triggers on:
+      - device disconnect / EOF / ``ENODEV``
+      - reader thread stall (``now_mono - reader_alive_mono > reader_watchdog_ms``)
+      - ``EV_SYN`` / ``SYN_DROPPED`` until ``SYN_REPORT`` + ioctl resync completes
+      - ``PS`` emergency-stop latch (clears only after PS, L1, and R1 are all released)
+      - neither ``L1`` nor ``R1`` deadman held
+    """
 
     def __init__(
         self,
         *,
         deadzone: float = 0.08,
-        stale_timeout_ms: float = 150.0,
+        reader_watchdog_ms: float = DEFAULT_READER_WATCHDOG_MS,
     ) -> None:
         self._lock = threading.Lock()
         self._deadzone = max(0.0, min(0.95, float(deadzone)))
-        self._stale_timeout_ms = max(1.0, float(stale_timeout_ms))
+        self._reader_watchdog_ms = max(50.0, float(reader_watchdog_ms))
         self._ranges: dict[int, tuple[int, int]] = dict(DEFAULT_ABS_RANGES)
         self._raw_axes: dict[int, int] = self._neutral_raw_axes(self._ranges)
         self._buttons: dict[str, bool] = dict(ZERO_BUTTONS)
         self._connected = False
-        self._last_event_mono = 0.0
+        self._reader_alive_mono = 0.0
+        self._last_event_mono_ns = 0
+        self._syncing = False
+        self._sync_report_seen = False
+        self._ps_estop_latched = False
 
     @staticmethod
     def _neutral_raw_axes(ranges: dict[int, tuple[int, int]]) -> dict[int, int]:
@@ -325,6 +396,31 @@ class DualSenseState:
         with self._lock:
             return self._connected
 
+    @property
+    def syncing(self) -> bool:
+        with self._lock:
+            return self._syncing
+
+    @property
+    def needs_resync(self) -> bool:
+        with self._lock:
+            return self._syncing and self._sync_report_seen
+
+    @property
+    def ps_estop_latched(self) -> bool:
+        with self._lock:
+            return self._ps_estop_latched
+
+    def _update_ps_latch_locked(self) -> None:
+        if self._buttons.get("ps", False):
+            self._ps_estop_latched = True
+        elif (
+            self._ps_estop_latched
+            and not self._buttons.get("l1", False)
+            and not self._buttons.get("r1", False)
+        ):
+            self._ps_estop_latched = False
+
     def set_abs_ranges(
         self,
         ranges: dict[int, tuple[int, int]],
@@ -342,16 +438,100 @@ class DualSenseState:
                     if axis in ALL_AXES:
                         self._raw_axes[axis] = int(val)
 
-    def mark_connected(self, connected: bool, *, now_mono: float | None = None) -> None:
+    def apply_resync(
+        self,
+        *,
+        ranges: dict[int, tuple[int, int]] | None = None,
+        abs_values: dict[int, int] | None = None,
+        key_states: dict[str, bool] | None = None,
+        now_mono: float | None = None,
+    ) -> None:
+        """Apply kernel ``EVIOCGABS`` + ``EVIOCGKEY`` state after ``SYN_DROPPED``."""
+        ts = time.monotonic() if now_mono is None else float(now_mono)
+        with self._lock:
+            if ranges:
+                merged = dict(self._ranges)
+                for axis, bounds in ranges.items():
+                    if axis in ALL_AXES and len(bounds) == 2 and bounds[0] < bounds[1]:
+                        merged[axis] = (int(bounds[0]), int(bounds[1]))
+                self._ranges = merged
+            self._raw_axes = self._neutral_raw_axes(self._ranges)
+            if abs_values:
+                for axis, val in abs_values.items():
+                    if axis in ALL_AXES:
+                        self._raw_axes[axis] = int(val)
+            self._buttons = dict(ZERO_BUTTONS)
+            if key_states:
+                for name in BUTTON_NAMES:
+                    if name in key_states:
+                        self._buttons[name] = bool(key_states[name])
+            self._update_ps_latch_locked()
+            self._syncing = False
+            self._sync_report_seen = False
+            self._reader_alive_mono = ts
+
+    def touch_heartbeat(self, *, now_mono: float | None = None) -> None:
+        """Refresh reader-loop liveness timestamp."""
+        ts = time.monotonic() if now_mono is None else float(now_mono)
+        with self._lock:
+            if self._connected:
+                self._reader_alive_mono = ts
+
+    def mark_connected(
+        self,
+        connected: bool,
+        *,
+        now_mono: float | None = None,
+        initial_keys: dict[str, bool] | None = None,
+    ) -> None:
         ts = time.monotonic() if now_mono is None else float(now_mono)
         with self._lock:
             self._connected = bool(connected)
+            self._syncing = False
+            self._sync_report_seen = False
             if not self._connected:
                 self._raw_axes = self._neutral_raw_axes(self._ranges)
                 self._buttons = dict(ZERO_BUTTONS)
-                self._last_event_mono = 0.0
+                self._reader_alive_mono = 0.0
+                self._ps_estop_latched = False
             else:
-                self._last_event_mono = ts
+                self._reader_alive_mono = ts
+                if initial_keys:
+                    self._buttons = {
+                        name: bool(initial_keys.get(name, False)) for name in BUTTON_NAMES
+                    }
+                    self._update_ps_latch_locked()
+
+    def _apply_event_locked(self, ev_type: int, ev_code: int, ev_value: int, ts: float) -> None:
+        self._reader_alive_mono = ts
+        if ev_type == EV_SYN:
+            if ev_code == SYN_DROPPED:
+                # Kernel dropped evdev events: immediately fail-safe zero and
+                # discard partial events until SYN_REPORT + ioctl resync.
+                self._raw_axes = self._neutral_raw_axes(self._ranges)
+                self._buttons = dict(ZERO_BUTTONS)
+                self._syncing = True
+                self._sync_report_seen = False
+                return
+            if ev_code == SYN_REPORT:
+                if self._syncing:
+                    self._sync_report_seen = True
+                    return
+                self._last_event_mono_ns = int(ts * 1_000_000_000)
+            return
+
+        if self._syncing:
+            return
+
+        self._last_event_mono_ns = int(ts * 1_000_000_000)
+        if ev_type == EV_KEY:
+            name = BUTTON_CODE_MAP.get(ev_code)
+            if name is not None:
+                self._buttons[name] = bool(ev_value)
+                self._update_ps_latch_locked()
+        elif ev_type == EV_ABS:
+            if ev_code in ALL_AXES:
+                self._raw_axes[ev_code] = int(ev_value)
 
     def process_event(
         self,
@@ -363,17 +543,10 @@ class DualSenseState:
     ) -> None:
         ts = time.monotonic() if now_mono is None else float(now_mono)
         with self._lock:
-            self._last_event_mono = ts
-            if ev_type == EV_KEY:
-                name = BUTTON_CODE_MAP.get(ev_code)
-                if name is not None:
-                    self._buttons[name] = bool(ev_value)
-            elif ev_type == EV_ABS:
-                if ev_code in ALL_AXES:
-                    self._raw_axes[ev_code] = int(ev_value)
+            self._apply_event_locked(ev_type, ev_code, ev_value, ts)
 
     def feed_bytes(self, data: bytes, *, now_mono: float | None = None) -> int:
-        """Decode zero or more 24-byte Linux ``input_event`` structs."""
+        """Decode zero or more native Linux ``struct input_event`` records."""
         size = INPUT_EVENT_STRUCT.size
         usable = (len(data) // size) * size
         if usable == 0:
@@ -381,18 +554,11 @@ class DualSenseState:
         ts = time.monotonic() if now_mono is None else float(now_mono)
         count = 0
         with self._lock:
-            self._last_event_mono = ts
             for _sec, _usec, ev_type, ev_code, ev_value in INPUT_EVENT_STRUCT.iter_unpack(
                 data[:usable]
             ):
                 count += 1
-                if ev_type == EV_KEY:
-                    name = BUTTON_CODE_MAP.get(ev_code)
-                    if name is not None:
-                        self._buttons[name] = bool(ev_value)
-                elif ev_type == EV_ABS:
-                    if ev_code in ALL_AXES:
-                        self._raw_axes[ev_code] = int(ev_value)
+                self._apply_event_locked(ev_type, ev_code, ev_value, ts)
         return count
 
     def snapshot(
@@ -409,13 +575,14 @@ class DualSenseState:
 
         with self._lock:
             connected = self._connected
-            last_mono = self._last_event_mono
-            stale = (
+            alive_mono = self._reader_alive_mono
+            last_event_mono_ns = self._last_event_mono_ns
+            reader_stalled = (
                 (not connected)
-                or (last_mono <= 0.0)
-                or ((mono - last_mono) * 1000.0 > self._stale_timeout_ms)
+                or (alive_mono <= 0.0)
+                or ((mono - alive_mono) * 1000.0 > self._reader_watchdog_ms)
             )
-            if not connected or stale:
+            if not connected or reader_stalled or self._syncing:
                 buttons = dict(ZERO_BUTTONS)
                 deadman_left = False
                 deadman_right = False
@@ -427,7 +594,7 @@ class DualSenseState:
                 deadman_left = bool(buttons["l1"])
                 deadman_right = bool(buttons["r1"])
                 boost = bool(buttons["l3"] or buttons["r3"])
-                active = bool(deadman_left or deadman_right)
+                active = bool((deadman_left or deadman_right) and not self._ps_estop_latched)
                 if active:
                     dz = self._deadzone
                     r = self._ranges
@@ -450,6 +617,7 @@ class DualSenseState:
             "seq": int(seq),
             "stamp_ms": wall_ms,
             "mono_ns": mono_ns,
+            "last_event_mono_ns": last_event_mono_ns,
             "device": DEVICE_NAME,
             "connected": connected,
             "active": active,
@@ -469,14 +637,17 @@ class DualSenseReader:
         *,
         device_path: str = "",
         deadzone: float = 0.08,
-        stale_timeout_ms: float = 150.0,
+        reader_watchdog_ms: float = DEFAULT_READER_WATCHDOG_MS,
         reconnect_interval_s: float = 1.0,
         discover_fn: Callable[[], str | None] = discover_dualsense_device,
     ) -> None:
         self._configured_path = str(device_path or "").strip()
         self._reconnect_interval_s = max(0.05, float(reconnect_interval_s))
         self._discover_fn = discover_fn
-        self.state = DualSenseState(deadzone=deadzone, stale_timeout_ms=stale_timeout_ms)
+        self.state = DualSenseState(
+            deadzone=deadzone,
+            reader_watchdog_ms=reader_watchdog_ms,
+        )
 
         self._lock = threading.Lock()
         self._stop_event: threading.Event | None = None
@@ -549,10 +720,11 @@ class DualSenseReader:
             try:
                 fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
                 ranges, initial_values = query_abs_info(fd)
+                initial_keys = query_key_states(fd)
                 self.state.set_abs_ranges(ranges, initial_values)
                 with self._lock:
                     self._active_path = path
-                self.state.mark_connected(True)
+                self.state.mark_connected(True, initial_keys=initial_keys)
                 logged_waiting = False
                 print(f"[dualsense] connected: {path}", flush=True)
 
@@ -560,6 +732,7 @@ class DualSenseReader:
                 pending = b""
                 while not stop_event.is_set():
                     ready, _, _ = select.select([fd], [], [], 0.05)
+                    self.state.touch_heartbeat()
                     if not ready:
                         continue
                     try:
@@ -574,6 +747,15 @@ class DualSenseReader:
                     usable = (len(buf) // INPUT_EVENT_STRUCT.size) * INPUT_EVENT_STRUCT.size
                     if usable > 0:
                         self.state.feed_bytes(buf[:usable])
+                        if self.state.needs_resync:
+                            resync_ranges, resync_abs = query_abs_info(fd)
+                            resync_keys = query_key_states(fd)
+                            self.state.apply_resync(
+                                ranges=resync_ranges,
+                                abs_values=resync_abs,
+                                key_states=resync_keys,
+                            )
+                            print(f"[dualsense] resynced after SYN_DROPPED on {path}", flush=True)
                     pending = buf[usable:]
             except OSError as exc:
                 if not stop_event.is_set():

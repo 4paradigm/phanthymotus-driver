@@ -2,9 +2,9 @@
 
 Universal Motus input driver (`sony/dualsense`) for **Sony DualSense** (`054c:0ce6`) and **DualSense Edge** (`054c:0df2`) controllers over **USB-C** or **Bluetooth**.
 
-Publishes the shared `motus.gamepad/1` wire contract (`format: "data/gamepad-cmd"`) on `/sony_dualsense/gamepad` at **50 Hz** (`BEST_EFFORT + KEEP_LAST(1) + VOLATILE`) for Franka FR3 (`gamepad_teleop`) and future robots.
+Publishes the shared `motus.gamepad/1` wire contract (`format: "data/gamepad-cmd"`) on `/sony_dualsense/gamepad` at **50 Hz** (`BEST_EFFORT + KEEP_LAST(1) + VOLATILE`) for Franka FR3 (`gamepad_teleop`, companion PR #937) and future robots.
 
-Zero external C/pip input dependencies — reads Linux `struct input_event` directly in pure Python (`evdev_reader.py`).
+Zero external C/pip input dependencies — reads native Linux `struct input_event` directly in pure Python (`evdev_reader.py`) and serves MCP over stdlib `http.server` via `common/vendor_runtime.py`.
 
 ---
 
@@ -17,7 +17,7 @@ Zero external C/pip input dependencies — reads Linux `struct input_event` dire
    grep -H . /sys/class/input/event*/device/name | grep -i -E "dualsense|wireless controller"
    ls -l /dev/input/event*
    ```
-   The driver automatically ignores the `Touchpad` and `Motion Sensors` sub-devices and binds to the main gamepad `event*` node.
+   The driver automatically ignores the `Touchpad` and `Motion Sensors` sub-devices and binds to the lowest-numbered matching gamepad `eventN` node. If multiple DualSense controllers are attached, set `device_path` in `config.yaml` to bind a specific `/dev/input/eventN`.
 
 ### Option B: Bluetooth Pairing on Orin
 1. Put DualSense into pairing mode: hold **Create (Share) + PS** together for ~3 seconds until the lightbar double-blinks blue.
@@ -45,9 +45,12 @@ Zero external C/pip input dependencies — reads Linux `struct input_event` dire
 ## Wire Contract (`motus.gamepad/1`)
 
 - **ROS2 Topic**: `/sony_dualsense/gamepad` (`std_msgs/msg/String`, UTF-8 JSON)
-- **Format**: `data/gamepad-cmd`
+- **Format**: `data/gamepad-cmd` (`schema: "motus.gamepad/1"`)
 - **QoS**: `BEST_EFFORT`, `KEEP_LAST(1)`, `VOLATILE`
 - **Rate**: 50 Hz (configurable via `config.yaml` `publish_hz`)
+
+> **Why a separate contract from `motus.teleop.command/1`?**
+> `motus.teleop.command/1` (`data/teleop-cmd`, used by `pico/4ultra`) carries 6-DoF VR pose frames (`head`, `left_hand`, `right_hand` poses + calibration/arming handshakes). A gamepad has 2D analog sticks, triggers, and discrete buttons (`axes` + `buttons`), so `motus.gamepad/1` (`data/gamepad-cmd`) provides a clean, robot-agnostic gamepad contract without overloading VR pose semantics.
 
 ```json
 {
@@ -55,6 +58,7 @@ Zero external C/pip input dependencies — reads Linux `struct input_event` dire
   "seq": 123,
   "stamp_ms": 1797495740123,
   "mono_ns": 123456789000,
+  "last_event_mono_ns": 123456780000,
   "device": "sony_dualsense",
   "connected": true,
   "active": true,
@@ -82,8 +86,11 @@ Zero external C/pip input dependencies — reads Linux `struct input_event` dire
 | `buttons` | `cross`, `circle`, `triangle`, `square`, `l1`, `r1`, `l3`, `r3`, `options`, `create`, `ps` | Boolean |
 
 ### Safety Invariants
-- Whenever `connected == false`, neither `L1` nor `R1` is held, or input is stale (`> 150 ms`), the driver emits `active: false` and zeroes all axes (`lx=ly=rx=ry=l2=r2=0.0`, `dpad_x=dpad_y=0`).
-- On `stop`, the driver emits a final fail-safe zeroed frame before closing the publisher.
+- **Level-based evdev watchdog**: Linux `evdev` emits zero `EV_ABS` events while a stick is held steady. The driver retains the last kernel-reported state while the evdev fd is open and the reader loop's 50 ms `select()` heartbeat stays within `reader_watchdog_ms` (default `500 ms`), avoiding stop/resume stuttering during sustained motion while failing safe if the reader thread stalls.
+- **Disconnect & deadman gating**: Whenever `connected == false`, reader heartbeat exceeds `reader_watchdog_ms`, or neither `L1` nor `R1` is held, the driver emits `active: false` and zeroes all axes (`lx=ly=rx=ry=l2=r2=0.0`, `dpad_x=dpad_y=0`).
+- **`SYN_DROPPED` recovery**: On `EV_SYN` / `SYN_DROPPED`, the driver immediately zeroes axes/buttons/deadman, discards partial events until `SYN_REPORT`, and resyncs exact kernel state via `EVIOCGABS` + `EVIOCGKEY`.
+- **PS emergency-stop latch**: Pressing `PS` immediately latches `active: false` and zeroes all axes. The latch clears only once `PS`, `L1`, and `R1` are all released, preventing unexpected resumption while a deadman is still held.
+- **Stop frame**: On `stop`, the driver emits a final fail-safe zeroed frame before closing the publisher.
 
 ---
 
@@ -100,10 +107,10 @@ Zero external C/pip input dependencies — reads Linux `struct input_event` dire
 | Key | Default | Description |
 |---|---|---|
 | `mcp_port` | `15752` | Localhost MCP HTTP port (`/mcp`, `/health`) |
-| `device_path` | `""` | Optional explicit `/dev/input/eventN`; empty enables auto-discovery |
+| `device_path` | `""` | Optional explicit `/dev/input/eventN`; empty auto-discovers lowest `eventN` |
 | `publish_hz` | `50` | ROS2 publish frequency (Hz) |
 | `deadzone` | `0.08` | Stick/trigger deadzone before cubic shaping |
-| `stale_timeout_ms` | `150` | Max input age (ms) before fail-safe zeroing |
+| `reader_watchdog_ms` | `500` | Max reader-thread `select()` heartbeat age (ms) before fail-safe zeroing |
 
 ## Offline Tests
 

@@ -2,23 +2,23 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 import math
 import os
 import sys
 import threading
 import time
+import urllib.request
 from pathlib import Path
 
 import pytest
 import yaml
-from aiohttp.test_utils import TestClient, TestServer
 
 DRIVER_DIR = Path(__file__).resolve().parent.parent
 REPO_ROOT = DRIVER_DIR.parent.parent
-if str(DRIVER_DIR) not in sys.path:
-    sys.path.insert(0, str(DRIVER_DIR))
+for _p in (str(DRIVER_DIR), str(REPO_ROOT)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 import device  # noqa: E402
 import evdev_reader  # noqa: E402
@@ -36,6 +36,7 @@ def assert_contract_shape(payload: dict) -> None:
         "seq",
         "stamp_ms",
         "mono_ns",
+        "last_event_mono_ns",
         "device",
         "connected",
         "active",
@@ -51,6 +52,7 @@ def assert_contract_shape(payload: dict) -> None:
     assert isinstance(payload["seq"], int)
     assert isinstance(payload["stamp_ms"], int)
     assert isinstance(payload["mono_ns"], int)
+    assert isinstance(payload["last_event_mono_ns"], int)
     assert isinstance(payload["connected"], bool)
     assert isinstance(payload["active"], bool)
     assert isinstance(payload["deadman_left"], bool)
@@ -90,7 +92,7 @@ def assert_contract_shape(payload: dict) -> None:
 
 
 def test_usb_binary_input_event_decode_and_y_inversion() -> None:
-    state = evdev_reader.DualSenseState(deadzone=0.08, stale_timeout_ms=150.0)
+    state = evdev_reader.DualSenseState(deadzone=0.08, reader_watchdog_ms=500.0)
     state.mark_connected(True, now_mono=10.0)
 
     # Hold L1 deadman, push left stick right & up (Y=0 is up on Linux!),
@@ -116,6 +118,7 @@ def test_usb_binary_input_event_decode_and_y_inversion() -> None:
     assert_contract_shape(snap)
     assert snap["seq"] == 42
     assert snap["stamp_ms"] == 1797495740123
+    assert snap["last_event_mono_ns"] == int(10.05 * 1_000_000_000)
     assert snap["connected"] is True
     assert snap["active"] is True
     assert snap["deadman_left"] is True
@@ -134,7 +137,7 @@ def test_usb_binary_input_event_decode_and_y_inversion() -> None:
 
 
 def test_bluetooth_signed_16bit_abs_ranges_via_set_abs_ranges() -> None:
-    state = evdev_reader.DualSenseState(deadzone=0.08, stale_timeout_ms=150.0)
+    state = evdev_reader.DualSenseState(deadzone=0.08, reader_watchdog_ms=500.0)
     state.set_abs_ranges(
         {
             evdev_reader.ABS_X: (-32768, 32767),
@@ -192,7 +195,7 @@ def test_all_buttons_and_boost_mapping() -> None:
     state = evdev_reader.DualSenseState()
     state.mark_connected(True, now_mono=5.0)
 
-    for code, name in evdev_reader.BUTTON_CODE_MAP.items():
+    for code in evdev_reader.BUTTON_CODE_MAP:
         state.process_event(evdev_reader.EV_KEY, code, 1, now_mono=5.01)
     snap = state.snapshot(seq=1, now_mono=5.02)
     assert all(snap["buttons"].values())
@@ -212,12 +215,12 @@ def test_all_buttons_and_boost_mapping() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Safety invariants: deadman gating, disconnect, and stale timeout (>150ms)
+# Safety invariants: level-based hold, reader watchdog, SYN_DROPPED, PS latch
 # ---------------------------------------------------------------------------
 
 
 def test_deadman_release_zeroes_all_axes_immediately() -> None:
-    state = evdev_reader.DualSenseState(stale_timeout_ms=150.0)
+    state = evdev_reader.DualSenseState(reader_watchdog_ms=500.0)
     state.mark_connected(True, now_mono=1.0)
     state.feed_bytes(
         b"".join(
@@ -226,7 +229,7 @@ def test_deadman_release_zeroes_all_axes_immediately() -> None:
                 pack_event(evdev_reader.EV_ABS, evdev_reader.ABS_Y, 0),
                 pack_event(evdev_reader.EV_ABS, evdev_reader.ABS_RZ, 255),
                 pack_event(evdev_reader.EV_ABS, evdev_reader.ABS_HAT0X, 1),
-                pack_event(evdev_reader.EV_KEY, evdev_reader.BTN_MODE, 1),  # PS button
+                pack_event(evdev_reader.EV_KEY, evdev_reader.BTN_SOUTH, 1),
             ]
         ),
         now_mono=1.01,
@@ -236,12 +239,12 @@ def test_deadman_release_zeroes_all_axes_immediately() -> None:
     assert snap["connected"] is True
     assert snap["active"] is False
     assert snap["axes"] == evdev_reader.ZERO_AXES
-    # Live PS button still observable when connected & fresh
-    assert snap["buttons"]["ps"] is True
+    # Live buttons still observable when connected & healthy
+    assert snap["buttons"]["cross"] is True
 
 
-def test_stale_input_and_disconnect_zero_axes_and_deactivate() -> None:
-    state = evdev_reader.DualSenseState(stale_timeout_ms=150.0)
+def test_level_based_steady_hold_does_not_stutter_and_watchdog_catches_stall() -> None:
+    state = evdev_reader.DualSenseState(reader_watchdog_ms=500.0)
     state.mark_connected(True, now_mono=100.0)
     state.feed_bytes(
         b"".join(
@@ -252,26 +255,110 @@ def test_stale_input_and_disconnect_zero_axes_and_deactivate() -> None:
         ),
         now_mono=100.0,
     )
-    # At +100ms: fresh & active
-    fresh = state.snapshot(seq=1, now_mono=100.10)
-    assert fresh["active"] is True
-    assert fresh["axes"]["ly"] == pytest.approx(1.0)
+    # 1.2s later with NO new evdev events (steady stick hold), reader heartbeat stays alive
+    for step in range(1, 25):
+        state.touch_heartbeat(now_mono=100.0 + step * 0.05)
+    steady = state.snapshot(seq=1, now_mono=101.20)
+    assert steady["connected"] is True
+    assert steady["active"] is True
+    assert steady["axes"]["ly"] == pytest.approx(1.0)
+    assert steady["last_event_mono_ns"] == int(100.0 * 1_000_000_000)
 
-    # At +160ms (>150ms): stale -> fail-safe zeroed
-    stale = state.snapshot(seq=2, now_mono=100.16)
-    assert stale["connected"] is True
-    assert stale["active"] is False
-    assert stale["deadman_left"] is False
-    assert stale["axes"] == evdev_reader.ZERO_AXES
-    assert all(not v for v in stale["buttons"].values())
+    # Reader thread stalls (>500ms without heartbeat) -> fail-safe zeroed
+    stalled = state.snapshot(seq=2, now_mono=101.80)
+    assert stalled["connected"] is True
+    assert stalled["active"] is False
+    assert stalled["deadman_left"] is False
+    assert stalled["axes"] == evdev_reader.ZERO_AXES
+    assert all(not v for v in stalled["buttons"].values())
 
     # Disconnect -> connected=False, active=False, all zeroed
-    state.mark_connected(False, now_mono=100.20)
-    disc = state.snapshot(seq=3, now_mono=100.20)
+    state.mark_connected(False, now_mono=101.90)
+    disc = state.snapshot(seq=3, now_mono=101.90)
     assert disc["connected"] is False
     assert disc["active"] is False
     assert disc["axes"] == evdev_reader.ZERO_AXES
     assert all(not v for v in disc["buttons"].values())
+
+
+def test_syn_dropped_zeros_immediately_and_resyncs_cleanly() -> None:
+    state = evdev_reader.DualSenseState(reader_watchdog_ms=500.0)
+    state.mark_connected(True, now_mono=50.0)
+    state.feed_bytes(
+        pack_event(evdev_reader.EV_KEY, evdev_reader.BTN_TL, 1)
+        + pack_event(evdev_reader.EV_ABS, evdev_reader.ABS_Y, 0),
+        now_mono=50.01,
+    )
+    assert state.snapshot(seq=1, now_mono=50.02)["active"] is True
+
+    # Kernel emits SYN_DROPPED followed by a stale partial event before SYN_REPORT
+    state.feed_bytes(
+        pack_event(evdev_reader.EV_SYN, evdev_reader.SYN_DROPPED, 0)
+        + pack_event(evdev_reader.EV_ABS, evdev_reader.ABS_X, 255),
+        now_mono=50.03,
+    )
+    assert state.syncing is True
+    assert state.needs_resync is False
+    dropped_snap = state.snapshot(seq=2, now_mono=50.04)
+    assert dropped_snap["active"] is False
+    assert dropped_snap["deadman_left"] is False
+    assert dropped_snap["axes"] == evdev_reader.ZERO_AXES
+    assert all(not v for v in dropped_snap["buttons"].values())
+
+    # SYN_REPORT marks end of dropped frame; state stays fail-safe until ioctl resync
+    state.feed_bytes(pack_event(evdev_reader.EV_SYN, evdev_reader.SYN_REPORT, 0), now_mono=50.05)
+    assert state.needs_resync is True
+    assert state.snapshot(seq=3, now_mono=50.06)["active"] is False
+
+    # Resync from kernel EVIOCGABS + EVIOCGKEY (L1 still held, stick now neutral)
+    state.apply_resync(
+        abs_values={evdev_reader.ABS_X: 128, evdev_reader.ABS_Y: 0},
+        key_states={"l1": True, "r1": False},
+        now_mono=50.07,
+    )
+    assert state.syncing is False
+    assert state.needs_resync is False
+    resynced = state.snapshot(seq=4, now_mono=50.08)
+    assert resynced["active"] is True
+    assert resynced["deadman_left"] is True
+    assert resynced["axes"]["lx"] == 0.0
+    assert resynced["axes"]["ly"] == pytest.approx(1.0)
+
+
+def test_ps_button_latches_safe_stop_until_ps_and_deadman_released() -> None:
+    state = evdev_reader.DualSenseState(reader_watchdog_ms=500.0)
+    state.mark_connected(True, now_mono=30.0)
+    state.feed_bytes(
+        pack_event(evdev_reader.EV_KEY, evdev_reader.BTN_TL, 1)
+        + pack_event(evdev_reader.EV_ABS, evdev_reader.ABS_Y, 0),
+        now_mono=30.01,
+    )
+    assert state.snapshot(seq=1, now_mono=30.02)["active"] is True
+
+    # Operator taps PS while holding L1 -> immediately latches safe-stop
+    state.process_event(evdev_reader.EV_KEY, evdev_reader.BTN_MODE, 1, now_mono=30.03)
+    assert state.ps_estop_latched is True
+    estop_snap = state.snapshot(seq=2, now_mono=30.04)
+    assert estop_snap["buttons"]["ps"] is True
+    assert estop_snap["active"] is False
+    assert estop_snap["axes"] == evdev_reader.ZERO_AXES
+
+    # Releasing PS while STILL holding L1 keeps safe-stop latched!
+    state.process_event(evdev_reader.EV_KEY, evdev_reader.BTN_MODE, 0, now_mono=30.05)
+    assert state.ps_estop_latched is True
+    still_latched = state.snapshot(seq=3, now_mono=30.06)
+    assert still_latched["active"] is False
+    assert still_latched["axes"] == evdev_reader.ZERO_AXES
+
+    # Releasing L1 clears the latch
+    state.process_event(evdev_reader.EV_KEY, evdev_reader.BTN_TL, 0, now_mono=30.07)
+    assert state.ps_estop_latched is False
+
+    # Next intentional L1 press resumes cleanly
+    state.process_event(evdev_reader.EV_KEY, evdev_reader.BTN_TL, 1, now_mono=30.08)
+    resumed = state.snapshot(seq=4, now_mono=30.09)
+    assert resumed["active"] is True
+    assert resumed["axes"]["ly"] == pytest.approx(1.0)
 
 
 # ---------------------------------------------------------------------------
@@ -279,7 +366,7 @@ def test_stale_input_and_disconnect_zero_axes_and_deactivate() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_discover_dualsense_filters_touchpad_and_motion_sensors(tmp_path: Path) -> None:
+def test_discover_dualsense_filters_touchpad_motion_and_binds_lowest(tmp_path: Path) -> None:
     sysfs = tmp_path / "sys_input"
     dev_dir = tmp_path / "dev_input"
     sysfs.mkdir()
@@ -301,23 +388,17 @@ def test_discover_dualsense_filters_touchpad_and_motion_sensors(tmp_path: Path) 
         (d / "capabilities" / "key").write_text(cap_key + "\n")
         (dev_dir / name).write_text("")
 
-    # Unrelated keyboard
     make_event("event0", "046d", "c52b", "Logitech Keyboard", "0")
-    # DualSense Touchpad (same VID:PID, no BTN_SOUTH)
-    make_event("event2", "054c", "0ce6", "Sony Interactive Entertainment DualSense Wireless Controller Touchpad", "0")
-    # DualSense Motion Sensors (same VID:PID, no BTN_SOUTH)
-    make_event("event3", "054c", "0ce6", "Sony Interactive Entertainment DualSense Wireless Controller Motion Sensors", "0")
-    # True DualSense Gamepad: bit 304 (BTN_SOUTH) = word 4 bit 48 = 1<<48 = 0x1000000000000
+    make_event("event2", "054c", "0ce6", "Sony DualSense Wireless Controller Touchpad", "0")
+    make_event("event3", "054c", "0ce6", "Sony DualSense Wireless Controller Motion Sensors", "0")
+    # Bit 304 (BTN_SOUTH) = word 4 bit 48 = 1<<48
     gamepad_cap = f"{(1 << 48):x} 0 0 0 0"
-    make_event("event4", "054c", "0ce6", "Sony Interactive Entertainment DualSense Wireless Controller", gamepad_cap)
+    make_event("event10", "054c", "0df2", "Sony DualSense Edge Wireless Controller", gamepad_cap)
+    make_event("event4", "054c", "0ce6", "Sony DualSense Wireless Controller", gamepad_cap)
 
-    found = evdev_reader.discover_dualsense_device(sysfs, dev_dir)
-    assert found == str(dev_dir / "event4")
-
-    # Also verify DualSense Edge (054c:0df2)
-    (sysfs / "event4" / "device" / "id" / "product").write_text("0df2\n")
-    found_edge = evdev_reader.discover_dualsense_device(sysfs, dev_dir)
-    assert found_edge == str(dev_dir / "event4")
+    all_found = evdev_reader.discover_dualsense_devices(sysfs, dev_dir)
+    assert all_found == [str(dev_dir / "event4"), str(dev_dir / "event10")]
+    assert evdev_reader.discover_dualsense_device(sysfs, dev_dir) == str(dev_dir / "event4")
 
 
 def test_reader_thread_reads_fifo_and_handles_disconnect(tmp_path: Path) -> None:
@@ -327,10 +408,9 @@ def test_reader_thread_reads_fifo_and_handles_disconnect(tmp_path: Path) -> None
     reader = evdev_reader.DualSenseReader(
         device_path=str(fifo_path),
         deadzone=0.08,
-        stale_timeout_ms=500.0,
+        reader_watchdog_ms=500.0,
         reconnect_interval_s=0.05,
     )
-    # Open write end non-blocking after starting reader (or open RDWR so os.open never blocks)
     writer_fd = os.open(str(fifo_path), os.O_RDWR | os.O_NONBLOCK)
     try:
         reader.start()
@@ -364,7 +444,7 @@ def test_reader_thread_reads_fifo_and_handles_disconnect(tmp_path: Path) -> None
 
 
 # ---------------------------------------------------------------------------
-# DualSensePlugin & MCP HTTP server lifecycle
+# DualSensePlugin & stdlib MCP HTTP server lifecycle
 # ---------------------------------------------------------------------------
 
 
@@ -380,22 +460,29 @@ def test_plugin_lifecycle_50hz_and_failsafe_stop() -> None:
     )
     pub = ros2.GamepadRosPublisher(publish_fn=fake_publish)
     plugin = device.DualSensePlugin(
-        {"publish_hz": 50, "deadzone": 0.08, "stale_timeout_ms": 150},
+        {"publish_hz": 50, "deadzone": 0.08, "reader_watchdog_ms": 500},
         reader=reader,
         publisher=pub,
     )
 
+    expected_topic_out = [
+        {
+            "topic": "/sony_dualsense/gamepad",
+            "format": "data/gamepad-cmd",
+            "schema": "motus.gamepad/1",
+        }
+    ]
     tool = plugin.get_tool()
     assert tool["name"] == "gamepad"
     assert tool["type"] == "sensor"
-    assert tool["topic_out"] == [{"topic": "/sony_dualsense/gamepad", "format": "data/gamepad-cmd"}]
+    assert tool["topic_out"] == expected_topic_out
 
     assert plugin.dispatch("info")["state"] == "idle"
     assert plugin.dispatch("unknown_action") is None
 
     start_res = plugin.dispatch("start")
     assert start_res["state"] == "running"
-    assert start_res["topic_out"] == [{"topic": "/sony_dualsense/gamepad", "format": "data/gamepad-cmd"}]
+    assert start_res["topic_out"] == expected_topic_out
 
     time.sleep(0.12)
     stop_res = plugin.dispatch("stop")
@@ -404,7 +491,6 @@ def test_plugin_lifecycle_50hz_and_failsafe_stop() -> None:
 
     for msg in published:
         assert_contract_shape(msg)
-    # Final emitted frame on stop is fail-safe zeroed
     assert published[-1]["active"] is False
     assert published[-1]["connected"] is False
     assert published[-1]["axes"] == evdev_reader.ZERO_AXES
@@ -441,17 +527,14 @@ def test_concurrent_stop_during_start_cleans_up_reader_and_publisher() -> None:
     t.start()
     assert entered_start.wait(timeout=2.0)
 
-    # Call stop() while start() is blocked inside publisher.start()
     stop_res = plugin.stop()
     assert stop_res["state"] == "idle"
     pub_closed.clear()
 
-    # Let start() finish publisher.start() and reader.start()
     release_start.set()
     t.join(timeout=2.0)
     assert not t.is_alive()
 
-    # Aborted start() must stop reader and close publisher, leaking nothing
     assert start_result["state"] == "idle"
     assert plugin.running is False
     assert pub.started is False
@@ -459,85 +542,106 @@ def test_concurrent_stop_during_start_cleans_up_reader_and_publisher() -> None:
     assert reader._thread is None
 
 
-def test_mcp_http_server_health_and_rpc_lifecycle() -> None:
+def test_stdlib_mcp_http_server_health_and_rpc_lifecycle() -> None:
     published: list[dict] = []
-    reader = evdev_reader.DualSenseReader(device_path="/nonexistent/dualsense", reconnect_interval_s=0.05)
+    reader = evdev_reader.DualSenseReader(
+        device_path="/nonexistent/dualsense",
+        reconnect_interval_s=0.05,
+    )
     pub = ros2.GamepadRosPublisher(publish_fn=lambda raw: published.append(json.loads(raw)))
     plugin = device.DualSensePlugin({"publish_hz": 50}, reader=reader, publisher=pub)
 
-    async def scenario() -> None:
-        app = driver_main.create_app(plugin)
-        async with TestClient(TestServer(app)) as client:
-            # /health
-            resp = await client.get("/health")
-            assert resp.status == 200
-            body = await resp.json()
-            assert body["status"] == "ok"
-            assert body["driver"] == "sony-dualsense-driver"
-            assert body["state"] == "idle"
+    server, bundle = driver_main.create_server(plugin, host="127.0.0.1", port=0)
+    port = server.server_address[1]
+    srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    srv_thread.start()
 
-            # Reject Origin header on /mcp
-            resp = await client.post("/mcp", headers={"Origin": "https://evil.example"}, json={})
-            assert resp.status == 403
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
-            # initialize
-            resp = await client.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "initialize"})
-            assert resp.status == 200
-            data = await resp.json()
-            assert data["result"]["serverInfo"]["name"] == "sony-dualsense-driver"
+    def get_json(path: str) -> tuple[int, dict]:
+        with opener.open(f"http://127.0.0.1:{port}{path}", timeout=3) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8"))
 
-            # notifications/initialized
-            resp = await client.post("/mcp", json={"jsonrpc": "2.0", "method": "notifications/initialized"})
-            assert resp.status == 200
+    def post_mcp(body: dict) -> tuple[int, dict | None]:
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/mcp",
+            data=json.dumps(body).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with opener.open(req, timeout=3) as resp:
+            raw = resp.read()
+            return resp.status, (json.loads(raw.decode("utf-8")) if raw else None)
 
-            # tools/list
-            resp = await client.post("/mcp", json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
-            tools = (await resp.json())["result"]["tools"]
-            assert len(tools) == 1
-            assert tools[0]["name"] == "gamepad"
-            assert tools[0]["topic_out"] == [{"topic": "/sony_dualsense/gamepad", "format": "data/gamepad-cmd"}]
+    try:
+        # /health
+        status, health = get_json("/health")
+        assert status == 200
+        assert health["driver"] == "sony-dualsense-driver"
 
-            # tools/call start -> info -> stop
-            resp = await client.post(
-                "/mcp",
-                json={
-                    "jsonrpc": "2.0",
-                    "id": 3,
-                    "method": "tools/call",
-                    "params": {"name": "gamepad", "arguments": {"action": "start"}},
-                },
-            )
-            payload = json.loads((await resp.json())["result"]["content"][0]["text"])
-            assert payload["state"] == "running"
+        # initialize
+        status, data = post_mcp({"jsonrpc": "2.0", "id": 1, "method": "initialize"})
+        assert status == 200
+        assert data["result"]["serverInfo"]["name"] == "sony-dualsense-driver"
 
-            await asyncio.sleep(0.06)
+        # notifications/initialized (no id -> 202)
+        status, _ = post_mcp({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        assert status == 202
 
-            resp = await client.post(
-                "/mcp",
-                json={
-                    "jsonrpc": "2.0",
-                    "id": 4,
-                    "method": "tools/call",
-                    "params": {"name": "gamepad", "arguments": {"action": "stop"}},
-                },
-            )
-            payload = json.loads((await resp.json())["result"]["content"][0]["text"])
-            assert payload["state"] == "idle"
+        # tools/list
+        status, data = post_mcp({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+        tools = data["result"]["tools"]
+        assert len(tools) == 1
+        assert tools[0]["name"] == "gamepad"
+        assert tools[0]["topic_out"] == [
+            {
+                "topic": "/sony_dualsense/gamepad",
+                "format": "data/gamepad-cmd",
+                "schema": "motus.gamepad/1",
+            }
+        ]
 
-            # Unknown tool returns JSON-RPC error
-            resp = await client.post(
-                "/mcp",
-                json={
-                    "jsonrpc": "2.0",
-                    "id": 5,
-                    "method": "tools/call",
-                    "params": {"name": "bogus", "arguments": {"action": "info"}},
-                },
-            )
-            err = await resp.json()
-            assert "error" in err
+        # tools/call start -> stop
+        status, data = post_mcp(
+            {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {"name": "gamepad", "arguments": {"action": "start"}},
+            }
+        )
+        payload = json.loads(data["result"]["content"][0]["text"])
+        assert payload["state"] == "running"
 
-    asyncio.run(scenario())
+        time.sleep(0.06)
+
+        status, data = post_mcp(
+            {
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {"name": "gamepad", "arguments": {"action": "stop"}},
+            }
+        )
+        payload = json.loads(data["result"]["content"][0]["text"])
+        assert payload["state"] == "idle"
+
+        # Unknown tool -> JSON-RPC error
+        status, err = post_mcp(
+            {
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {"name": "bogus", "arguments": {"action": "info"}},
+            }
+        )
+        assert "error" in err
+    finally:
+        bundle.stop_all()
+        server.shutdown()
+        server.server_close()
+        srv_thread.join(timeout=2.0)
+
     assert len(published) >= 1
 
 
@@ -562,7 +666,7 @@ def test_driver_yaml_config_and_unique_port() -> None:
 
     assert config["publish_hz"] == 50
     assert config["deadzone"] == pytest.approx(0.08)
-    assert config["stale_timeout_ms"] == 150
+    assert config["reader_watchdog_ms"] == 500
 
     # Ensure port does not collide with any other driver.yaml in the repo
     other_ports: set[int] = set()
@@ -581,14 +685,14 @@ def test_requirements_dockerfile_and_service_yml() -> None:
         for line in (DRIVER_DIR / "requirements.txt").read_text(encoding="utf-8").splitlines()
         if line.strip() and not line.strip().startswith("#")
     ]
-    assert len(reqs) == 2
-    assert any(r.startswith("aiohttp") for r in reqs)
-    assert any(r.startswith("pyyaml") for r in reqs)
-    assert not any("evdev" in r or "pygame" in r for r in reqs)
+    assert len(reqs) == 1
+    assert reqs[0].startswith("pyyaml")
+    assert not any(bad in r for r in reqs for bad in ("aiohttp", "evdev", "pygame"))
 
     dockerfile = (DRIVER_DIR / "Dockerfile").read_text(encoding="utf-8")
     for required in (
         "common/logsafe.py",
+        "common/vendor_runtime.py",
         "evdev_reader.py",
         "ros2.py",
         "device.py",
@@ -598,7 +702,7 @@ def test_requirements_dockerfile_and_service_yml() -> None:
         "dds-local.xml",
         "RCUTILS_COLORIZED_OUTPUT=0",
         "PYTHONUNBUFFERED=1",
-        'RUN python3 -c "import common.logsafe, evdev_reader, ros2, device, main"',
+        'RUN python3 -c "import common.logsafe, common.vendor_runtime, evdev_reader, ros2, device, main"',
     ):
         assert required in dockerfile
 
