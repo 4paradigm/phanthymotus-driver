@@ -8,7 +8,7 @@ from threading import Lock
 import cv2
 import numpy as np
 
-from agilex.piper.monitor import JOINT_NAMES, MAX_FEEDBACK_AGE
+from agilex.piper_shared.monitor import JOINT_NAMES, MAX_FEEDBACK_AGE
 
 from .geometry import ARMS, BOARD_URL, VIEWS
 

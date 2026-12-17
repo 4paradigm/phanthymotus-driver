@@ -5,8 +5,8 @@ from pathlib import Path
 import tempfile
 import time
 
-from agilex.piper.intent_motion import checked_state
-from agilex.piper.user_motion import vector
+from agilex.piper_shared.intent_motion import checked_state
+from agilex.piper_shared.user_motion import vector
 
 
 def read_preset(directory, config, serial):

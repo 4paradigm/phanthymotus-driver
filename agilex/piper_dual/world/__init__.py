@@ -8,10 +8,10 @@ from threading import Event, RLock, local
 
 import numpy as np
 
-from agilex.piper.cards import choice
-from agilex.piper.completion import ActionCompletions, run_async
-from agilex.piper.monitor import JOINT_NAMES, MAX_FEEDBACK_AGE, load_model
-from agilex.piper.user_motion import vector
+from agilex.piper_shared.cards import choice
+from agilex.piper_shared.completion import ActionCompletions, run_async
+from agilex.piper_shared.monitor import JOINT_NAMES, MAX_FEEDBACK_AGE, load_model
+from agilex.piper_shared.user_motion import vector
 from common.vendor_runtime import action_schema, tool
 
 from . import geometry as geo
@@ -491,7 +491,8 @@ class WorldCard:
                         "topic_out": [self.board_output],
                         "message": "Scan the QR code. For other sizes, measure ten squares and enter the width in Auto Calibrate.",
                     }
-                width = vector([args.get("width_mm", BOARD_MM)], 1, "width_mm")[0]
+                value = args.get("width_mm")
+                width = BOARD_MM if value is None or value == "" else vector([value], 1, "width_mm")[0]
                 if width <= 0:
                     raise ValueError("Measure all ten squares in mm, excluding the margins.")
                 self.width_mm = width

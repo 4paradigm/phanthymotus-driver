@@ -12,7 +12,7 @@ from unittest.mock import patch
 import xml.etree.ElementTree as ET
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from agilex.piper.monitor import PiperMonitorPlugin, monitor_frame, _RosPublisher, JOINT_NAMES, RESOURCE_DIR, load_model
+from agilex.piper_shared.monitor import PiperMonitorPlugin, monitor_frame, _RosPublisher, JOINT_NAMES, RESOURCE_DIR, load_model
 from common.vendor_runtime import DriverBundle
 
 
@@ -311,7 +311,7 @@ class MonitorTests(unittest.TestCase):
         for rate in (0, 31, float("nan"), float("inf"), True):
             with self.subTest(rate=rate), self.assertRaises(ValueError):
                 PiperMonitorPlugin(snapshot, namespace="piper", device_name="test", publish_hz=rate)
-        with patch("agilex.piper.monitor.load_model", side_effect=ValueError("bad URDF")):
+        with patch("agilex.piper_shared.monitor.load_model", side_effect=ValueError("bad URDF")):
             with self.assertRaisesRegex(ValueError, "bad URDF"):
                 PiperMonitorPlugin(snapshot, namespace="piper", device_name="test")
 

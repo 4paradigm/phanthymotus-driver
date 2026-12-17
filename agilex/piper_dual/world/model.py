@@ -4,7 +4,7 @@ from xml.etree import ElementTree as ET
 
 import numpy as np
 
-from agilex.piper.monitor import load_model
+from agilex.piper_shared.monitor import load_model
 
 from .geometry import ARMS, pose
 

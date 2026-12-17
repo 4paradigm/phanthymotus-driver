@@ -23,7 +23,11 @@ def guide_frame(front, phase, progress, message, width_mm):
     if camera is None:
         label("Waiting for the camera", 120, 300, 0.88)
     else:
-        image[54:534] = cv2.resize(camera, (640, 480))
+        height, width = camera.shape[:2]
+        scale = min(640 / width, 480 / height)
+        w, h = round(width * scale), round(height * scale)
+        x, y = (640 - w) // 2, 54 + (480 - h) // 2
+        image[y : y + h, x : x + w] = cv2.resize(camera, (w, h))
     if not message.isascii():
         message = "Check Monitor for details."
     if phase == "Motion countdown":

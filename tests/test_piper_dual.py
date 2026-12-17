@@ -61,12 +61,25 @@ def test_official_service_fragment():
     assert len(wrist["devices"]) == 2
 
 
-def test_paired_image_uses_checkout_runtime_and_urdf():
-    descriptor = yaml.safe_load((ROOT / "driver.yaml").read_text())
-    assert "../piper" in descriptor["build_context_extras"]
-    dockerfile = (ROOT / "Dockerfile").read_text()
+@pytest.mark.parametrize("driver", ["piper", "piper_dual"])
+def test_both_images_build_from_the_shared_package(driver):
+    root = ROOT.parent / driver
+    descriptor = yaml.safe_load((root / "driver.yaml").read_text())
+    assert descriptor["build_context_extras"] == ["../../common", "../piper_shared"]
+    dockerfile = (root / "Dockerfile").read_text()
     for source in ("requirements.txt", "*.py", "resource/"):
-        assert f"COPY piper/{source} /work/agilex/piper/" in dockerfile
+        assert f"COPY piper_shared/{source} /work/agilex/piper_shared/" in dockerfile
+    assert "pyrealsense2" not in (ROOT.parent / "piper_shared/requirements.txt").read_text()
+    assert ("pyrealsense2" in dockerfile) == (driver == "piper")
+
+
+def test_direct_sensor_dispatch_defaults_to_joints_and_preserves_camera_selection(pair):
+    left = pair.plugins[0]
+    assert left.dispatch("start", {})["state"] == "running"
+    assert left.dispatch("info", {})["topic_out"] == left.get_tools()[0]["topic_out"]
+    assert left.dispatch("stop", {})["state"] == "idle"
+    assert left.dispatch("left_camera", {})["topic_out"] == left.get_tools()[1]["topic_out"]
+    assert left.camera.settings["fourcc"] == "MJPG"
 
 
 def test_real_catalogue_and_topic_specific_models(pair):
@@ -144,7 +157,7 @@ def test_mid_motion_abort_preserves_ownership_until_worker_exits(pair, monkeypat
         assert left.runtime.gate.locked()
         if reason == "interrupt":
             world.dispatch("stop_calibration", {})
-            assert driver.cancelled.is_set()
+            assert driver.cancelled.wait(1)
         else:
             raise RuntimeError("lost board")
 
@@ -160,6 +173,23 @@ def test_mid_motion_abort_preserves_ownership_until_worker_exits(pair, monkeypat
     assert not right.runtime.driver.arm.calls
 
 
+def test_stop_during_mode_submission_only_sends_measured_hold(pair, monkeypatch):
+    arm = pair.plugins[0].runtime
+    sdk = arm.driver.arm
+    initial = sdk.raw
+    mode = sdk.MotionCtrl_2
+
+    def stop_during_mode(*args):
+        mode(*args)
+        arm.interrupt()
+
+    monkeypatch.setattr(sdk, "MotionCtrl_2", stop_during_mode)
+    with pytest.raises(RuntimeError, match="cancelled|unconfirmed"):
+        arm.move([2, 11, -11, 1, 21, 1], lambda: None)
+    assert arm.driver.cancelled.wait(1)
+    assert [args for command, args, *_ in sdk.calls if command == "joints"] == [initial]
+
+
 def test_stalled_sdk_reports_stop_without_releasing_arm(pair, monkeypatch):
     left, right, world = pair.plugins
     arm = left.runtime
@@ -167,6 +197,7 @@ def test_stalled_sdk_reports_stop_without_releasing_arm(pair, monkeypatch):
     entered, release = threading.Event(), threading.Event()
 
     def stalled(*args, **kwargs):
+        assert threading.current_thread().daemon
         with driver._send_lock:
             entered.set()
             release.wait(3)
@@ -182,9 +213,11 @@ def test_stalled_sdk_reports_stop_without_releasing_arm(pair, monkeypatch):
     try:
         with world.operation(world.name, "auto_calibrate"), pytest.raises(hardware.StopUnconfirmed):
             arm.move([2, 11, -11, 1, 21, 1], monitor)
-        assert arm.gate.locked() and driver.cancelled.is_set()
+        assert arm.gate.locked() and arm.cancel.is_set()
+        assert not driver.cancelled.is_set()
         assert not right.runtime.driver.arm.calls
     finally:
         release.set()
+    assert driver.cancelled.wait(1)
     assert arm.gate.acquire(timeout=1)
     arm.gate.release()

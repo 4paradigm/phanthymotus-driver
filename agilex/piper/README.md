@@ -1,5 +1,9 @@
 # PiPER arm control and monitoring
 
+The [shared PiPER package](../piper_shared) supplies the arm connection,
+motion executor, joint model and RGB stream for both PiPER drivers. The
+single-arm image also installs the RealSense depth dependency.
+
 The canvas provides **Arm control** (`arm_control`), **Joints** (`joints`),
 **On camera** (`piper_camera_live`) and **Depth camera** (`piper_camera_depth`).
 The three sensors are read-only. They share the existing driver lifecycle and

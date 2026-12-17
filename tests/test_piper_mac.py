@@ -10,7 +10,7 @@ import unittest
 from unittest.mock import patch
 
 from agilex.piper.arm import PiperDriver
-from agilex.piper import mac_can
+from agilex.piper_shared import mac_can
 
 
 def test_mac_entrypoint_installs_logsafe_before_server_or_output():

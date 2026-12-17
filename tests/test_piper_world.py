@@ -728,7 +728,32 @@ def test_unconfirmed_hold_stops_sequence_and_warns_operator(bench, monkeypatch):
     assert card.phase == "Stop unconfirmed"
 
 
-@pytest.mark.parametrize("width", [0, -10, False, float("nan"), float("inf")])
+@pytest.mark.parametrize("arguments", [{}, {"width_mm": None}, {"width_mm": ""}])
+def test_blank_width_uses_a4_and_camera_setup_can_be_stopped(bench, arguments):
+    card, _, calls, _ = bench
+    card.lenses = {}
+    original = card.path.read_bytes()
+    assert card.dispatch("auto_calibrate", arguments)["state"] == "setup"
+    assert card.session.width == 200 and card.frame()[1]["棋盘 (mm)"] == 200
+    result = card.dispatch("stop_calibration", {})
+    assert result["calibration_status"] == "Camera setup stopped"
+    assert not calls and card.session is None and card.collecting is None
+    assert card.detail_frame() is None and card.path.read_bytes() == original
+
+
+def test_wide_front_guide_preserves_aspect_ratio_and_margins():
+    from agilex.piper_dual.world.guide import guide_frame
+
+    image = np.full((360, 640, 3), 255, np.uint8)
+    jpeg = cv2.imencode(".jpg", image)[1].tobytes()
+    frame = guide_frame((0, jpeg), "Place the board", "", "", 200)
+    gray = cv2.imdecode(np.frombuffer(frame, np.uint8), cv2.IMREAD_GRAYSCALE)[54:534]
+    assert gray.shape == (480, 640)
+    assert np.all(gray[60:420] > 245)
+    assert np.all(gray[:60] < 40) and np.all(gray[420:] < 40)
+
+
+@pytest.mark.parametrize("width", [0, -10, False, "200", float("nan"), float("inf")])
 def test_invalid_width_never_arms(bench, width):
     card, _, calls, _ = bench
     with pytest.raises(ValueError):

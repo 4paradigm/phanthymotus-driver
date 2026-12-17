@@ -60,7 +60,7 @@ point_to_point_acceptance:
   accepted: true
   device_serial: <observed USB-CAN serial>
   firmware: <exact firmware observed on this connection>
-  driver_sha256: <current Python source digest>
+  driver_sha256: <current single-arm and shared PiPER Python source digest>
   configuration_sha256: <current motion configuration digest>
   evidence: <reviewed trial record path and date>
 ```

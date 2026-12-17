@@ -6,8 +6,8 @@ from xml.etree import ElementTree
 import cv2
 import numpy as np
 
-from agilex.piper.monitor import JOINT_NAMES, RESOURCE_DIR
-from agilex.piper.user_motion import euler, rotation
+from agilex.piper_shared.monitor import JOINT_NAMES, RESOURCE_DIR
+from agilex.piper_shared.user_motion import euler, rotation
 
 ARMS = ("left", "right")
 VIEWS = ("front", *ARMS)

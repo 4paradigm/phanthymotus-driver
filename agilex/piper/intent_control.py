@@ -4,43 +4,21 @@ from contextlib import contextmanager
 from dataclasses import asdict
 import math
 import json
-import re
 import threading
 import time
 from uuid import uuid4
 
 from common.vendor_runtime import action_schema, tool
 from agilex.piper.device import PiperPlugin
+from agilex.piper_shared.cards import public_error
 from agilex.piper.runtime import PiperRuntime
-from agilex.piper.intent_motion import (DIRECTIONS, JOG_SPEED_PERCENT, SMALL_STEP_MM,
+from agilex.piper_shared.intent_motion import (DIRECTIONS, JOG_SPEED_PERCENT, SMALL_STEP_MM,
     DirectionUnavailable, checked_state, end_pose, move_cartesian)
 from agilex.piper.intent_teaching import exit_teaching_and_hold
 
 CONTROL = 'arm_control'
 DIRECTION_ACTIONS = {f'move_{direction}': direction for direction in DIRECTIONS}
 TASK_ACTIONS = {*DIRECTION_ACTIONS, 'open_gripper', 'close_gripper', 'set_gripper_opening', 'exit_teaching_and_hold'}
-
-
-def public_error(error):
-    message = str(error)
-    if not re.search(r'[\u3400-\u9fff]', message):
-        return message
-    for fragment, english in (
-            ('取消', 'The action was cancelled.'), ('超时', 'The action timed out; check the actual arm state.'),
-            ('未确认到位', 'Gripper target was not reached; check for contact or obstruction.'),
-            ('未更新', 'Device feedback is stale; check the CAN connection.'),
-            ('正在执行', 'The arm or camera is busy; wait or use Stop.'),
-            ('已停止', 'Arm control is stopped; start the card before retrying.'),
-            ('连接', 'The CAN connection is unavailable.'),
-            ('故障', 'The device reports a fault; check the robot.'),
-            ('初始化', 'Arm preparation failed; check the actual robot state.'),
-            ('夹爪', 'Gripper feedback or limits are invalid; check the gripper.'),
-            ('限位', 'The requested motion exceeds effective limits.'),
-            ('照片', 'Photo operation failed; check the image and camera settings.'),
-            ('相机', 'Camera operation failed; check the camera settings.')):
-        if fragment in message:
-            return english
-    return 'Device operation failed; check feedback and controller status.'
 
 
 def english_values(value):

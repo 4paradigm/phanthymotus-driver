@@ -119,7 +119,7 @@ def capture_worker(settings, mailbox, stop):
         cap = cv2.VideoCapture(settings['device'], cv2.CAP_V4L2)
         if not cap.isOpened():
             raise RuntimeError('无法打开绑定的彩色相机')
-        cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*'YUYV'))
+        cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*settings['fourcc']))
         cap.set(cv2.CAP_PROP_FRAME_WIDTH, settings['width'])
         cap.set(cv2.CAP_PROP_FRAME_HEIGHT, settings['height'])
         cap.set(cv2.CAP_PROP_FPS, 30)

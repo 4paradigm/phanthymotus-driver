@@ -14,7 +14,13 @@ runtimes with a single interruptible actuator. The two wrist cameras and
 joint publishers are local. A fixed front RGB camera provides the shared
 reference stream. All five streams use the same host clock and DDS domain.
 The ARM64 image uses the same ROS base as PiPER. The repository build
-includes the PiPER requirements, Python sources and URDF from the same checkout.
+uses the [PiPER shared package](../piper_shared) for both drivers. It contains
+the CAN connection and joint executor, live RGB capture, joint feedback, URDF
+and completion delivery. RealSense depth capture belongs to the single-arm image.
+
+For a local build, run `bash agilex/piper_dual/build-local.sh` from the
+repository root. The default is Linux amd64. Set `PIPER_BUILD_PLATFORM=linux/arm64`
+for Jetson. Both drivers accept the `ROS_BASE_IMAGE` build argument.
 
 Use [config.yaml](config.yaml) to assign the physical sides as viewed by the
 operator. The defaults are `can_a` and `can_b`. If needed, mount a replacement
@@ -26,7 +32,9 @@ Deploy [the service](deploy/service.yml) with the fleet loopback DDS profile.
 The default service starts with motion and wrist capture off. To use wrist
 video, set `PIPER_LEFT_CAMERA` and `PIPER_RIGHT_CAMERA` to two distinct host
 V4L2 color devices and apply [the camera overlay](deploy/wrists.compose.yml)
-to the generated Compose project. Set `PIPER_MOTION_ENABLED=1` only at a
+to the generated Compose project. The wrist streams use MJPG for DC1.
+For a YUYV device set `camera.live.fourcc` to `YUYV` in its arm configuration.
+Set `PIPER_MOTION_ENABLED=1` only at a
 commissioned workstation under operator supervision.
 
 For a handover, stop other motion clients and confirm standstill before stopping
@@ -82,7 +90,9 @@ The four reference corners are always checked, regardless of the width input.
 **Calibration successful** means both arms returned to their sampling starts,
 all six held-out poses passed and the new profile was written. Each of the
 last three poses per arm must be within 30 mm and 3 degrees of forward
-kinematics. Reopen the 3D viewer to reload the fixed mounts. A failed run
+kinematics. These are operator-selected acceptance limits for this workstation.
+They do not estimate measurement uncertainty or guarantee task accuracy.
+Reopen the 3D viewer to reload the fixed mounts. A failed run
 leaves `dual_world.json` in place.
 
 If the sector-based detector misses an oblique view, the driver tries the

@@ -1,5 +1,6 @@
 """Ten focused PiPER contracts; Chinese labels are presentation metadata."""
 from common.vendor_runtime import action_schema, tool
+from agilex.piper_shared.cards import choice
 
 
 TITLES = {
@@ -16,11 +17,6 @@ def flag(title, hidden=False):
             "title": title, "oneOf": [{"const": False, "title": "未确认"},
                                       {"const": True, "title": "已确认"}],
             **({"x-ui-hidden": True} if hidden else {})}
-
-
-def choice(title, pairs, default):
-    return {"type": "string", "enum": [v for v, _ in pairs], "default": default,
-            "title": title, "oneOf": [{"const": v, "title": label} for v, label in pairs]}
 
 
 def build_tools(topic):

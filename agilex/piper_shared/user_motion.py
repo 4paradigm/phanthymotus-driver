@@ -8,7 +8,7 @@ import json
 import math
 import time
 
-from agilex.piper.intent_motion import (EndPose, DirectionUnavailable, JointLimitViolation,
+from .intent_motion import (EndPose, DirectionUnavailable, JointLimitViolation,
                                        checked_state, cartesian_start_check, end_pose, fresh)
 
 
@@ -278,7 +278,8 @@ def send_target(driver, target, speed, kind, require_permission, *, hold=False,
 
 def execute_target(driver, target, speed, kind, *, require_permission, report=lambda data: None,
                    tcp_offset=None, tip_goal=None, clock=time.monotonic, sleep=time.sleep,
-                   motion_mode='linear', require_path_permission=None, boundary_settling=False):
+                   motion_mode='linear', require_path_permission=None, boundary_settling=False,
+                   cancel_event=None):
     """Submit one SDK trajectory; require fresh post-submission stable arrival."""
     checked_state(driver, ready=True)
     if kind == 'pose':
@@ -297,6 +298,10 @@ def execute_target(driver, target, speed, kind, *, require_permission, report=la
         attempted = True
     def target_started():
         nonlocal target_attempted
+        # A paired stop may already be waiting for the SDK submission lock.
+        # Cancel the requested target while still allowing a measured hold.
+        if cancel_event is not None and cancel_event.is_set():
+            raise RuntimeError("Motion cancelled")
         target_attempted = True
     try:
         driver._check_cancelled()

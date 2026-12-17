@@ -9,7 +9,7 @@ mcp_url: "http://localhost:15752/mcp"
 description: "One PiPER pair with two CAN interfaces, two wrist cameras, joint feedback and shared world calibration."
 build_context_extras:
   - ../../common
-  - ../piper
+  - ../piper_shared
 cards:
   - {name: left_joints, type: sensor}
   - {name: right_joints, type: sensor}

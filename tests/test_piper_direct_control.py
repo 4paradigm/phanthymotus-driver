@@ -6,9 +6,9 @@ import unittest
 from types import SimpleNamespace
 
 from agilex.piper.arm import ArmState
-from agilex.piper.control import Previews, ready_to_move
+from agilex.piper_shared.control import Previews, ready_to_move
 from agilex.piper.direct_control import direct_schema, install_direct_control
-from agilex.piper.monitor import monitor_frame
+from agilex.piper_shared.monitor import monitor_frame
 
 
 class FakeControl:

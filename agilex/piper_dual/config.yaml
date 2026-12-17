@@ -10,7 +10,7 @@ arms:
     data_dir: /opt/phanthy-motus/data/piper_a
     camera:
       device: /dev/piper-camera-1
-      live: &live {enabled: true, width: 640, height: 480, fps: 10, jpeg_quality: 82}
+      live: &live {enabled: true, fourcc: MJPG, width: 640, height: 480, fps: 10, jpeg_quality: 82}
   right:
     name: PiPER B
     can_interface: can_b

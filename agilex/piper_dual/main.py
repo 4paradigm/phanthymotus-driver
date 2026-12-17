@@ -1,7 +1,7 @@
 """PiPER pair on two CAN buses, with one actuator and four passive sensors."""
 
-from agilex.piper.camera_live import PiperCameraLive
-from agilex.piper.intent_monitor import add_intent_monitor
+from agilex.piper_shared.camera_live import PiperCameraLive
+from agilex.piper_shared.intent_monitor import add_intent_monitor
 from common.vendor_runtime import run_driver
 
 from .hardware import StationArm
@@ -28,9 +28,11 @@ class ArmSensors:
         self.camera.start()
 
     def dispatch(self, action, args):
-        name = args["_tool_name"]
+        name = args.get("_tool_name", action)
         sensor = self.camera if name == self.camera.NAME else self.joints
-        return sensor.dispatch("info" if action == name else action, args)
+        if action in (self.camera.NAME, f"{self.side}_joints"):
+            action = "info"
+        return sensor.dispatch(action, args)
 
     def stop(self):
         try:

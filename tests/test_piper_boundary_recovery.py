@@ -8,8 +8,8 @@ import unittest
 from unittest.mock import patch
 
 from agilex.piper.device import build_plugins
-from agilex.piper.intent_motion import checked_state, end_pose, cartesian_start_check
-from agilex.piper.user_motion import execute_target, send_target
+from agilex.piper_shared.intent_motion import checked_state, end_pose, cartesian_start_check
+from agilex.piper_shared.user_motion import execute_target, send_target
 from common.vendor_runtime import DriverBundle
 from test_piper_intent import FastClock, IntentDriver
 

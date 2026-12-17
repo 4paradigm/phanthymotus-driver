@@ -6,8 +6,8 @@ import time
 import cv2
 import numpy as np
 
-from agilex.piper.monitor import MAX_FEEDBACK_AGE
-from agilex.piper.user_motion import vector
+from agilex.piper_shared.monitor import MAX_FEEDBACK_AGE
+from agilex.piper_shared.user_motion import vector
 
 from . import geometry as geo
 from .session import observe, separation

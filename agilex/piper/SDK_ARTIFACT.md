@@ -23,7 +23,7 @@ This is an access/artifact-publication dependency, not a claim that COS technica
 
 1. Upload the exact pinned ZIP through the project's authorized artifact publication workflow.
 2. Download the public object and verify the SHA256 above before using it.
-3. Replace the Dockerfile PIPER_SDK_URL default and requirements.txt direct URL with that verified address; keep the existing hash.
+3. Replace the Dockerfile PIPER_SDK_URL default and the direct URL in `../piper_shared/requirements.txt` with that verified address; keep the existing hash.
 4. Retain the Dockerfile build ARG so infrastructure can choose the approved artifact; keep no-cache installation and same-layer temporary-file cleanup.
 5. Request a clean Bot build and check its architecture before any robot deployment.
 

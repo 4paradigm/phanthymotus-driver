@@ -12,7 +12,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from agilex.piper.completion import ActionCompletions
+from agilex.piper_shared.completion import ActionCompletions
 import test_piper_unified as fixtures
 
 
@@ -211,7 +211,7 @@ class CompletionTests(unittest.TestCase):
 
     def test_worker_start_failure_releases_reservation_without_a_robot_command(self):
         self.runtime.config['async_actions'] = True
-        with patch('agilex.piper.completion.threading.Thread.start', side_effect=RuntimeError('Thread unavailable')):
+        with patch('agilex.piper_shared.completion.threading.Thread.start', side_effect=RuntimeError('Thread unavailable')):
             with self.assertRaisesRegex(RuntimeError, 'Thread unavailable'):
                 self.call('move')
         self.assertFalse(self.runtime.gate.locked())

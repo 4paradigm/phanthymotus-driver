@@ -3,7 +3,7 @@ from copy import deepcopy
 import math
 import time
 
-from agilex.piper.monitor import PiperMonitorPlugin, fresh_gripper
+from agilex.piper_shared.monitor import PiperMonitorPlugin, fresh_gripper
 
 
 def read_passive_snapshot(runtime):

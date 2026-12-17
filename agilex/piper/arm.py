@@ -6,135 +6,15 @@ enabled after a successful move; use ``disable`` only when it is supported.
 """
 
 import argparse
-from dataclasses import asdict, dataclass
+from dataclasses import asdict
 import json
 import math
 import time
-import threading
+
+from agilex.piper_shared.connection import ArmState, PiperConnection
 
 
-@dataclass(frozen=True)
-class ArmState:
-    joints_deg: tuple[float, ...]
-    enabled: tuple[bool, ...]
-    control_mode: str
-    arm_status: str
-    teach_status: str
-    error_code: int
-    feedback_time: float = 0.0
-    motor_faults: tuple[str, ...] = ()
-
-
-@dataclass(frozen=True)
-class GripperState:
-    width_mm: float
-    effort_nm: float
-    enabled: bool
-    error_code: int
-    feedback_time: float
-
-
-class PiperDriver:
-    _sdk_type = None
-    def __init__(self, can_name="can0"):
-        self.can_name = can_name
-        self.arm = None
-        self.cancelled = threading.Event()
-        self._send_lock = threading.RLock()
-        self.joint_limits_deg = None
-        self.gripper_limits_mm = (0., 70.)
-        self.can_transport = "socketcan"
-        self.usb_index = 0
-        self.last_transport_diagnostics = {}
-
-    def connect(self):
-        from piper_sdk import C_PiperInterface_V2
-
-        class ObservedInterface(C_PiperInterface_V2):
-            # SDK aggregate timestamps can hide one stale joint/motor frame.
-            def __init__(self, *args, **kwargs):
-                if not hasattr(self, "frame_times"):
-                    self.frame_times = {}
-                    self.frame_counts = {}
-                    self.frame_lock = threading.Lock()
-                super().__init__(*args, **kwargs)
-
-            def ParseCANFrame(self, frame):
-                result = super().ParseCANFrame(frame)
-                if frame is not None:
-                    with self.frame_lock:
-                        self.frame_times[frame.arbitration_id] = time.time()
-                        self.frame_counts[frame.arbitration_id] = self.frame_counts.get(frame.arbitration_id,0)+1
-                return result
-
-        if PiperDriver._sdk_type is None:
-            PiperDriver._sdk_type = ObservedInterface
-        self.arm = PiperDriver._sdk_type(self.can_name, judge_flag=False,can_auto_init=self.can_transport == "socketcan")
-        receiver = getattr(self.arm, "_can_deal_th", None)
-        if receiver is not None and receiver.is_alive():
-            self.arm = None
-            raise RuntimeError("CAN 接收线程仍在运行，请先关闭现有连接")
-        if self.can_transport == "gs_usb":
-            from agilex.piper.mac_can import port
-            self.arm._arm_can = port(self.arm.ParseCANFrame,self.usb_index)
-        elif self.can_transport != "socketcan":
-            raise ValueError("can_transport 必须为 socketcan 或 gs_usb")
-        with self.arm.frame_lock:
-            self.arm.frame_times.clear()
-            self.arm.frame_counts.clear()
-        self.arm.ConnectPort(can_init=True, piper_init=False)
-        try:
-            deadline = time.monotonic() + 2
-            while True:
-                try:
-                    self.get_state()
-                    break
-                except RuntimeError:
-                    if time.monotonic() >= deadline:
-                        raise
-                    time.sleep(.05)
-        except Exception:
-            self.close()
-            raise
-        return self
-
-    def _raw_state(self):
-        if self.arm is None:
-            raise RuntimeError("请先 connect()")
-        joints = self.arm.GetArmJointMsgs()
-        status = self.arm.GetArmStatus()
-        motors = self.arm.GetArmLowSpdInfoMsgs()
-        now = time.time()
-        required = (0x2A1, 0x2A5, 0x2A6, 0x2A7, *range(0x261, 0x267))
-        frame_times = None
-        if hasattr(self.arm, "frame_times"):
-            with self.arm.frame_lock:
-                frame_times = [self.arm.frame_times.get(i, 0.) for i in required]
-            if any(abs(now-stamp) > .5 for stamp in frame_times):
-                raise RuntimeError("某个关节或电机 CAN 帧超过 0.5 秒未更新")
-        if any(abs(now - stamp) > 0.5 for stamp in (joints.time_stamp, status.time_stamp, motors.time_stamp)):
-            raise RuntimeError("CAN 关节、状态或电机反馈超过 0.5 秒未更新")
-        msg = status.arm_status
-        raw = tuple(getattr(joints.joint_state, f"joint_{i}") for i in range(1, 7))
-        if any(getattr(motors, f"motor_{i}").can_id == 0 for i in range(1, 7)):
-            raise RuntimeError("尚未收到全部六个电机的状态反馈")
-        enabled = tuple(self.arm.GetArmEnableStatus())
-        faults = tuple(f"J{i}:{flag}" for i in range(1,7) for flag in
-                       ("voltage_too_low", "motor_overheating", "driver_overcurrent", "driver_overheating",
-                        "collision_status", "driver_error_status", "stall_status")
-                       if getattr(getattr(motors,f"motor_{i}").foc_status,flag))
-        state = ArmState(
-            tuple(value / 1000 for value in raw), enabled,
-            str(msg._ctrl_mode), str(msg._arm_status),
-            str(msg._teach_status), int(msg._err_code),
-            min(frame_times) if frame_times else min(joints.time_stamp, status.time_stamp, motors.time_stamp), faults
-        )
-        return raw, state, int(msg._arm_status)
-
-    def get_state(self):
-        """Return fresh feedback, without sending a movement command."""
-        return self._raw_state()[1]
-
+class PiperDriver(PiperConnection):
     def firmware(self, query=False):
         """Only explicit query sends an information request, never a control frame."""
         if query:
@@ -149,15 +29,6 @@ class PiperDriver:
             return None
         version = self.arm.GetPiperFirmwareVersion()
         return version if isinstance(version, str) and len(version) == 8 else None
-
-    def get_gripper(self):
-        msg = self.arm.GetArmGripperMsgs()
-        if abs(time.time() - msg.time_stamp) > .5:
-            raise RuntimeError("夹爪反馈超过 0.5 秒未更新")
-        state = msg.gripper_state
-        return GripperState(state.grippers_angle / 1000, state.grippers_effort / 1000,
-                            bool(state.foc_status.driver_enable_status),
-                            int(state.status_code) & 0x3f, msg.time_stamp)
 
     def gripper_range(self):
         low, high = (v * 1000 for v in self.arm.GetSDKGripperRangeParam())
@@ -232,45 +103,6 @@ class PiperDriver:
             raise RuntimeError(f"机械臂状态异常: {state}")
         return raw, state
 
-    def cancel_motion(self):
-        """Prevent further trajectory commands; caller waits for best-effort hold."""
-        with self._send_lock:
-            self.cancelled.set()
-
-    def close(self):
-        """Close CAN threads without changing motor enable state."""
-        if self.arm is not None:
-            if hasattr(self.arm,"frame_times"):
-                with self.arm.frame_lock:
-                    self.last_transport_diagnostics = {"receive_counts":{hex(k):v for k,v in self.arm.frame_counts.items()},
-                        "tx_frames":list(getattr(self.arm._arm_can,"tx_frames",[]))}
-            # The pinned SDK's DisconnectPort does not stop its monitor thread.
-            monitor_stop = getattr(self.arm,"_can_monitor_stop_event",None)
-            if monitor_stop is not None:
-                monitor_stop.set()
-            read_stop = getattr(self.arm,"_read_can_stop_event",None)
-            if read_stop is not None:
-                read_stop.set()
-            receive_thread = getattr(self.arm,"_can_deal_th",None)
-            # SDK 1.0.0 checks 'can_deal_th' without its leading underscore,
-            # so its own DisconnectPort skips the join. Stop the reader before
-            # shutting down the USB handle it is using.
-            if receive_thread is not None:
-                receive_thread.join(timeout=1)
-            self.arm.DisconnectPort(thread_timeout=1)
-            if receive_thread is not None and receive_thread.is_alive():
-                receive_thread.join(timeout=1)
-            monitor_thread = getattr(self.arm,"_can_monitor_th",None)
-            if monitor_thread is not None:
-                monitor_thread.join(timeout=1)
-            if receive_thread is not None and receive_thread.is_alive():
-                raise RuntimeError("CAN 接收线程尚未退出，拒绝创建第二个连接")
-            self.arm = None
-
-    def _check_cancelled(self):
-        if self.cancelled.is_set():
-            raise RuntimeError("Motion cancelled; motor torque is not released")
-
     def _command(self, raw_target, speed_pct, allow_standby=False, expected_enabled=None):
         with self._send_lock:
             self._check_cancelled()
@@ -305,28 +137,6 @@ class PiperDriver:
                     self.arm.JointCtrl(*bounded)
         except Exception:
             pass  # Feedback/CAN failure means holding cannot be guaranteed.
-
-    def joint_bounds_deg(self):
-        """Read the effective SDK/deployment intersection; no CAN command."""
-        bounds = []
-        for i in range(1, 7):
-            low, high = self.arm.GetSDKJointLimitParam(f"j{i}")
-            low, high = round(math.degrees(low) * 1000), round(math.degrees(high) * 1000)
-            if self.joint_limits_deg is not None:
-                deployed_low, deployed_high = self.joint_limits_deg[i-1]
-                low, high = max(low, round(deployed_low * 1000)), min(high, round(deployed_high * 1000))
-            if low >= high:
-                raise RuntimeError(f"J{i} 的 SDK 限位无效")
-            bounds.append((low / 1000, high / 1000))
-        return tuple(bounds)
-
-    def _bounded_target(self, raw):
-        """Apply the same effective limits returned to the monitor."""
-        target = []
-        for value, (low_deg, high_deg) in zip(raw, self.joint_bounds_deg()):
-            low, high = round(low_deg * 1000), round(high_deg * 1000)
-            target.append(max(low, min(value, high)))
-        return tuple(target)
 
     def prepare_control(self, execute=False, workspace_clear=False,
                         allow_limit_adjustment=False, speed_pct=5):
@@ -413,7 +223,7 @@ class PiperDriver:
 
     def hold_current(self, seconds=0.5, speed_pct=10):
         """Ask an enabled arm to hold its measured pose; motors remain enabled."""
-        from agilex.piper.control import ready_to_move
+        from agilex.piper_shared.control import ready_to_move
         raw, state = self._healthy()
         ready_to_move(state)
         if not all(state.enabled):
@@ -443,7 +253,7 @@ class PiperDriver:
         raise RuntimeError("3 秒内未确认六关节失能；请现场检查")
 
     def joint_plan(self, target, speed_deg_s=1., speed_pct=5):
-        from agilex.piper.control import ready_to_move
+        from agilex.piper_shared.control import ready_to_move
         if (len(target) != 6 or any(isinstance(v, bool) or not isinstance(v, (int, float))
                                    or not math.isfinite(v) for v in target)):
             raise ValueError("目标必须是六个有限角度（度）")
@@ -466,7 +276,7 @@ class PiperDriver:
 
     def _move_joint_target(self, target, speed_deg_s=1., speed_pct=5):
         """Internal interpolation for move_joint; other axes hold their feedback."""
-        from agilex.piper.control import ready_to_move
+        from agilex.piper_shared.control import ready_to_move
         plan = self.joint_plan(target, speed_deg_s, speed_pct)
         start = tuple(round(v * 1000) for v in plan["start_deg"])
         finish = tuple(round(v * 1000) for v in plan["target_deg"])
@@ -521,7 +331,7 @@ class PiperDriver:
         while time.monotonic() < deadline:
             self._check_cancelled()
             state = self.get_state()
-            from agilex.piper.control import healthy
+            from agilex.piper_shared.control import healthy
             healthy(state, teaching=True)
             if state.feedback_time > sent_at and predicate(state):
                 return {"confirmed": True, "state": asdict(state), "reminder": label}
@@ -529,7 +339,7 @@ class PiperDriver:
         return {"confirmed": False, "reminder": "未确认切换成功；请读取状态，不要重复点击。"}
 
     def switch_mode(self, target, expected, verified_teaching=False):
-        from agilex.piper.control import signature, mode_name
+        from agilex.piper_shared.control import signature, mode_name
         with self._send_lock:
             self._check_cancelled()
             state = self.get_state()
@@ -551,10 +361,10 @@ class PiperDriver:
 
     def stop_teaching(self, verified_teaching=False):
         # Never send stop-record (which can exit/home on old firmware) blindly.
-        from agilex.piper.control import healthy
+        from agilex.piper_shared.control import healthy
         state = self.get_state()
         healthy(state, teaching=True)
-        from agilex.piper.control import teaching_stopped
+        from agilex.piper_shared.control import teaching_stopped
         if teaching_stopped(state):
             return {"confirmed": True, "state": asdict(state), "reminder": "录制和回放已停止；未接管控制。"}
         if not verified_teaching or state.teach_status.startswith("START_RECORD"):
@@ -570,7 +380,7 @@ class PiperDriver:
                                        sent_at, "已停止示教活动；未接管电脑控制。")
 
     def _gripper_command(self, width, torque, enabled=True):
-        from agilex.piper.control import ready_to_move
+        from agilex.piper_shared.control import ready_to_move
         with self._send_lock:
             self._check_cancelled()
             ready_to_move(self.get_state())
@@ -615,7 +425,7 @@ class PiperDriver:
                     permission = getattr(self, 'require_control_permission', None)
                     if permission is not None:
                         permission()
-                    from agilex.piper.control import ready_to_move
+                    from agilex.piper_shared.control import ready_to_move
                     ready_to_move(self.get_state())
                     grip = self.get_gripper()
                     low, high = self.gripper_range()
@@ -628,7 +438,7 @@ class PiperDriver:
             raise
 
     def disable_gripper(self):
-        from agilex.piper.control import healthy, mode_name
+        from agilex.piper_shared.control import healthy, mode_name
         grip = self.get_gripper()
         with self._send_lock:
             self._check_cancelled()
