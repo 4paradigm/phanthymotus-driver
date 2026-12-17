@@ -2675,6 +2675,7 @@ class LocomotionPlugin:
         self._release_failed = False
         self._release_error: str | None = None
         self._acp_notify = _t800_acp_notify
+        self._navigation_owner = None
         self._interrupt_group: MotionInterruptGroup | None = None
 
     def get_tool(self) -> dict:
@@ -2813,7 +2814,24 @@ class LocomotionPlugin:
     def halt(self) -> dict:
         """Stop physical output without tearing down the plugin."""
         with self._lifecycle_lock:
+            if self._navigation_owner is not None:
+                self._navigation_owner.set()
             return self._halt_locked()
+
+    def claim_navigation(self, cancel):
+        with self._lifecycle_lock:
+            if self._navigation_owner is not None or self.motion_active():
+                return False
+            self._navigation_owner = cancel
+            return True
+
+    def release_navigation(self, cancel):
+        with self._lifecycle_lock:
+            if self._navigation_owner is cancel:
+                self._navigation_owner = None
+
+    def navigation_step(self, args, cancel, expires):
+        return self._dispatch("move", args, owner=cancel, expires=expires)
 
     def _halt_locked(self) -> dict:
         snapshot = self._stream.snapshot()
@@ -2869,7 +2887,7 @@ class LocomotionPlugin:
             self.halt()
             raise
 
-    def _dispatch(self, action: str, args: dict) -> dict:
+    def _dispatch(self, action: str, args: dict, *, owner=None, expires=None) -> dict:
         if action == "start":
             return {"state": "ready"}
         if action == "stop":
@@ -2917,6 +2935,15 @@ class LocomotionPlugin:
         duration = command["duration"]
         open_loop = command["open_loop"]
         with self._lifecycle_lock:
+            if owner is not self._navigation_owner:
+                return {"error": "locomotion ownership changed"}
+            if owner is not None:
+                if owner.is_set():
+                    return {"state": "cancelled"}
+                # One bounded step, without a nested ACP or preparation delay.
+                duration = min(duration, expires - time.monotonic(), self._ACP_MIN_DURATION_SEC)
+                if duration <= 0 or self.motion_active():
+                    return {"error": "expired navigation step or busy velocity stream"}
             if self.motion_active():
                 halt_result = self._halt_locked()
                 if "error" in halt_result:
@@ -2926,7 +2953,7 @@ class LocomotionPlugin:
                     }
             command_duration = (
                 duration
-                if duration in (-1, 0)
+                if owner is not None or duration in (-1, 0)
                 else duration + self._prepare_duration_sec
             )
             self._command_generation += 1
@@ -2958,7 +2985,7 @@ class LocomotionPlugin:
             "vyaw": vyaw,
             "duration": duration,
             "preparation_duration": (
-                self._prepare_duration_sec if duration not in (-1, 0) else 0.0
+                self._prepare_duration_sec if owner is None and duration not in (-1, 0) else 0.0
             ),
             "command_duration": command_duration,
             "open_loop": open_loop,
@@ -6903,7 +6930,9 @@ class ControlledSpatialPlugin:
         ):
             if not math.isfinite(value) or value <= 0 or value > bound:
                 raise ValueError(f"{name} must be finite within (0, {bound}]")
-        self._nav_lock = threading.Lock()
+        self._nav_lock = threading.RLock()
+        self._odom_stamp = None
+        self._nav_stop_error = None
         self._nav_cancel = threading.Event()
         self._nav_thread: threading.Thread | None = None
         self._nav_action_id: str | None = None
@@ -7006,20 +7035,27 @@ class ControlledSpatialPlugin:
         self._db.close()
 
     def dispatch(self, action: str, args: dict) -> dict:
+        if action in ("start_mapping", "load_map", "delete_map", "navigate_to_tag", "navigate_to_pose"):
+            with self._nav_lock:
+                if action in ("start_mapping", "load_map", "delete_map") and self.nav_active():
+                    return {"error": "stop navigation before changing the active map"}
+                return self._dispatch_spatial(action, args)
+        return self._dispatch_spatial(action, args)
+
+    def _dispatch_spatial(self, action, args):
         if action in ("start",):
             return {"state": "ready"}
         if action == "info":
             with self._nav_lock:
                 nav = {
-                    "state": "navigating" if self._nav_thread_is_active() else "idle",
+                    "state": "navigating" if self.nav_active() else "idle",
                     "target": self._nav_target,
                     "label": self._nav_label,
                     "last_navigation": self._last_navigation,
                 }
             return {"state": "ready", "navigation": nav}
         if action == "stop":
-            self.stop_nav()
-            return {"state": "idle"}
+            return self.stop_nav()
         if action == "start_mapping":
             return self._start_mapping(args.get("map_name", ""), args.get("overwrite", False))
         if action == "stop_mapping":
@@ -7320,8 +7356,10 @@ class ControlledSpatialPlugin:
         if not active_map:
             return {"error": "no active map; call start_mapping or load_map first"}
         try:
-            target = {key: float(args.get(key)) for key in ("x", "y", "yaw")}
-        except (TypeError, ValueError):
+            if any(type(args.get(k)) not in (int, float) for k in ("x", "y", "yaw")):
+                raise ValueError
+            target = {key: float(args[key]) for key in ("x", "y", "yaw")}
+        except (TypeError, ValueError, OverflowError):
             return {"error": "x, y and yaw must be numbers"}
         if not all(math.isfinite(value) for value in target.values()):
             return {"error": "x, y and yaw must be finite"}
@@ -7337,18 +7375,22 @@ class ControlledSpatialPlugin:
             }
         if self._is_mapping:
             return {"error": "cannot navigate while mapping; call stop_mapping first"}
-        try:
-            speed = float(args.get("speed", 0.5))
-        except (TypeError, ValueError):
-            return {"error": "speed must be a number"}
-        speed = min(max(speed, self._NAV_SPEED_MIN_M_S), self._NAV_SPEED_MAX_M_S)
+        speed = args.get("speed", 0.5)
+        if type(speed) not in (float, int) or not self._NAV_SPEED_MIN_M_S <= speed <= self._NAV_SPEED_MAX_M_S:
+            return {"error": "speed must be a number within [0.2, 0.8] m/s"}
+        if not all(math.isfinite(v) for v in target.values()):
+            return {"error": "invalid navigation target"}
         with self._nav_lock:
-            if self._nav_thread_is_active():
+            if self.nav_active():
                 return {
                     "error": "navigation already active; call stop_nav first",
                     "action_id": self._nav_action_id,
                 }
-            self._nav_cancel.clear()
+            self._nav_cancel = threading.Event()
+            self._nav_stop_error = None
+            self._nav_braked = False
+            if not self._locomotion.claim_navigation(self._nav_cancel):
+                return {"error": "locomotion is busy or needs a successful stop"}
             action_id = f"t800_nav_{uuid4().hex[:12]}"
             self._nav_action_id = action_id
             self._nav_target = dict(target)
@@ -7365,7 +7407,12 @@ class ControlledSpatialPlugin:
                 name="t800-controlled-spatial-nav",
             )
             self._nav_thread = thread
-        thread.start()
+            try:
+                thread.start()
+            except RuntimeError:
+                self._locomotion.release_navigation(self._nav_cancel)
+                self._nav_thread = self._nav_action_id = self._nav_target = self._nav_label = None
+                raise
         print(
             f"[controlled_spatial] navigation started '{label}' -> "
             f"{target} (speed cap {speed:g} m/s)",
@@ -7388,25 +7435,17 @@ class ControlledSpatialPlugin:
             status = result.pop("status")
         except Exception as exc:
             status, result = "error", {"error": str(exc)}
-        finally:
-            # 无论结果如何都确保底盘归零；导航线程是速度流的唯一所有者
-            try:
-                self._locomotion.halt()
-            except Exception as exc:
-                if status == "completed":
-                    status = "error"
-                    result = {"error": f"final zero-velocity release failed: {exc}"}
-        payload = {"target": nav["target"], **result}
         with self._nav_lock:
-            if self._nav_action_id == nav["action_id"]:
-                self._nav_action_id = None
-                self._nav_target = None
-                self._nav_label = None
-                self._last_navigation = {
-                    "action_id": nav["action_id"],
-                    "status": status,
-                    **payload,
-                }
+            if self._nav_cancel.is_set() and status == "completed":
+                status, result = "cancelled", {"reason": "stop_nav"}
+            self._brake_navigation()
+            self._locomotion.release_navigation(self._nav_cancel)
+            if self._nav_stop_error:
+                status = "error"
+                result = {"error": f"zero-velocity release failed: {self._nav_stop_error}"}
+            payload = {"target": nav["target"], **result}
+            self._nav_action_id = self._nav_target = self._nav_label = None
+            self._last_navigation = {"action_id": nav["action_id"], "status": status, **payload}
         _notify_acp_completion(
             "controlled_spatial", nav["action_id"], status, payload,
             self._nav_timeout_s + 15,
@@ -7420,6 +7459,7 @@ class ControlledSpatialPlugin:
     def _navigate_steps(self, nav: dict) -> dict:
         target = nav["target"]
         deadline = time.monotonic() + self._nav_timeout_s
+        last_arrival_stamp = None
         stall_pose: dict | None = None
         stall_since = time.monotonic()
         arrival_steps = 0
@@ -7432,16 +7472,20 @@ class ControlledSpatialPlugin:
                     "status": "error",
                     "error": f"navigation timed out after {self._nav_timeout_s:g}s",
                 }
-            pose = self._fresh_pose()
-            if pose is None:
+            with self._lock:
+                pose = self._current_pose
+                stamp = self._pose_ts
+            if pose is None or not stamp or time.monotonic() - stamp >= self._pose_fresh_s:
                 return {"status": "error", "error": "odometry pose is missing or stale"}
             dist = math.hypot(target["x"] - pose["x"], target["y"] - pose["y"])
             yaw_error = self._wrap_angle(target["yaw"] - pose["yaw"])
 
             if dist <= self._nav_arrival_radius_m:
                 if abs(yaw_error) <= self._nav_yaw_tolerance_rad:
-                    # 连续两个控制周期都在容差内才判定到达，避免位姿毛刺
-                    arrival_steps += 1
+                    # A controller tick is not a new odometry observation.
+                    if stamp != last_arrival_stamp:
+                        arrival_steps += 1
+                        last_arrival_stamp = stamp
                     if arrival_steps >= self._NAV_ARRIVAL_HYSTERESIS_STEPS:
                         return {
                             "status": "completed",
@@ -7491,18 +7535,18 @@ class ControlledSpatialPlugin:
                             "pose": pose,
                         }
 
-            self._nav_step_move(vx, vy, vyaw)
-            time.sleep(self._nav_loop_interval_s)
-
-    def _nav_step_move(self, vx: float, vy: float, vyaw: float) -> None:
-        result = self._locomotion.dispatch("move", {
-            "vx": round(vx, 3),
-            "vy": round(vy, 3),
-            "vyaw": round(vyaw, 3),
-            "duration": self._nav_step_duration_s,
-        })
-        if isinstance(result, dict) and result.get("error"):
-            raise RuntimeError(f"loco rejected navigation step: {result['error']}")
+            expiry = min(deadline, stamp + self._pose_fresh_s)
+            result = self._locomotion.navigation_step({
+                "vx": round(vx, 3), "vy": round(vy, 3), "vyaw": round(vyaw, 3),
+                "duration": self._nav_step_duration_s,
+            }, self._nav_cancel, expiry)
+            if result.get("error"):
+                raise RuntimeError(f"loco rejected navigation step: {result['error']}")
+            if result.get("state") == "cancelled":
+                return {"status": "cancelled", "reason": "locomotion interrupted"}
+            if result.get("state") != "completed":
+                raise RuntimeError("unexpected locomotion step status")
+            self._nav_cancel.wait(self._nav_loop_interval_s)
 
     def _fresh_pose(self) -> dict | None:
         with self._lock:
@@ -7518,21 +7562,32 @@ class ControlledSpatialPlugin:
             return {"error": "no fresh odometry pose", "pose": self._get_pose()}
         return {"pose": pose}
 
-    def _nav_thread_is_active(self) -> bool:
-        thread = self._nav_thread
-        return thread is not None and thread.is_alive()
-
     def nav_active(self) -> bool:
         with self._nav_lock:
-            return self._nav_thread_is_active() and not self._nav_cancel.is_set()
+            return self._nav_action_id is not None
+
+    def _brake_navigation(self):
+        if self._nav_braked:
+            return
+        try:
+            stopped = self._locomotion.halt()
+            if stopped.get("error") or stopped.get("state") != "stopped":
+                self._nav_stop_error = stopped.get("error") or "stop not acknowledged"
+            else:
+                self._nav_braked = True
+        except Exception as exc:
+            self._nav_stop_error = str(exc) or type(exc).__name__
 
     def stop_nav(self) -> dict:
         with self._nav_lock:
-            if not self._nav_thread_is_active():
+            if not self.nav_active():
                 return {"state": "idle"}
             self._nav_cancel.set()
-            action_id = self._nav_action_id
-        return {"state": "canceling", "action_id": action_id}
+            self._brake_navigation()
+            if self._nav_stop_error:
+                return {"state": "error", "error": self._nav_stop_error,
+                        "action_id": self._nav_action_id}
+            return {"state": "canceling", "action_id": self._nav_action_id}
 
     @staticmethod
     def _wrap_angle(angle: float) -> float:
@@ -7604,8 +7659,20 @@ class ControlledSpatialPlugin:
     def _on_odometry(self, msg) -> None:
         position = msg.pose.pose.position
         orientation = msg.pose.pose.orientation
-        yaw = self._quaternion_to_yaw(orientation.x, orientation.y, orientation.z, orientation.w)
+        stamp = _ros_stamp_seconds(getattr(msg, "header", None))
+        try:
+            yaw = _quaternion_yaw(orientation.x, orientation.y, orientation.z, orientation.w)
+            if not all(math.isfinite(v) for v in (position.x, position.y, position.z)):
+                raise ValueError("invalid position")
+        except (TypeError, ValueError, OverflowError):
+            with self._lock:
+                self._current_pose = None
+            return
         with self._lock:
+            if stamp is not None and self._odom_stamp is not None and stamp <= self._odom_stamp:
+                return
+            if stamp is not None:
+                self._odom_stamp = stamp
             self._current_pose = {
                 "x": float(position.x),
                 "y": float(position.y),
@@ -7616,7 +7683,8 @@ class ControlledSpatialPlugin:
                 "qw": float(orientation.w),
                 "yaw": round(yaw, 4),
             }
-            self._pose_ts = time.monotonic()
+            # Unstamped poses can still serve manual mapping, never navigation.
+            self._pose_ts = time.monotonic() if stamp is not None else 0.0
 
     def _on_pointcloud(self, msg) -> None:
         with self._lock:

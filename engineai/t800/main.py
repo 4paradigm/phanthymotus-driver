@@ -457,7 +457,10 @@ class T800DeviceBundle:
                 if (
                     interrupt_group is not None
                     and definition["type"] == "actuator"
-                    and tool_name in self._MOTION_OUTPUT_TOOLS
+                    and (tool_name in self._MOTION_OUTPUT_TOOLS or (
+                        tool_name == "controlled_spatial"
+                        and action in ("navigate_to_tag", "navigate_to_pose")
+                    ))
                 ):
                     interrupt_actions = {
                         binding.get("action")

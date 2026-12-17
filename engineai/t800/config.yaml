@@ -132,7 +132,8 @@ plugins:
     nav_yaw_tolerance_rad: 0.15
     nav_max_turn_rad_s: 0.6
     nav_min_speed_m_s: 0.15
-    nav_step_duration_s: 0.5
+    nav_step_duration_s: 0.5  # 单步速度流上限，不叠加手动行走准备时长
+    nav_loop_interval_s: 0.05  # 单步结束后的可中断等待
     nav_stall_timeout_s: 60
     nav_pose_fresh_s: 1.0
   controlled_spatial_map:

@@ -51,6 +51,17 @@ class SimulatedLocomotion:
         self.reject_error = None
         self.lock = threading.Lock()
 
+    def claim_navigation(self, cancel):
+        self.owner = cancel
+        return True
+
+    def release_navigation(self, cancel):
+        self.owner = None
+
+    def navigation_step(self, args, cancel, expires):
+        assert self.owner is cancel
+        return self.dispatch("move", args)
+
     def dispatch(self, action, args):
         if action == "move":
             with self.lock:
@@ -71,8 +82,7 @@ class SimulatedLocomotion:
         return {"state": "stopped"}
 
     def _advance(self, args):
-        # loco streams for duration + prepare compensation (default 1.0s)
-        duration = float(args.get("duration", 0.0)) + 1.0
+        duration = float(args["duration"])
         vx, vy, vyaw = args["vx"], args["vy"], args["vyaw"]
         pose = self._spatial._fresh_pose() or {"x": 0.0, "y": 0.0, "yaw": 0.0}
         yaw = (pose["yaw"] + vyaw * duration + math.pi) % (2 * math.pi) - math.pi
@@ -82,7 +92,7 @@ class SimulatedLocomotion:
 
     def publish_pose(self, x, y, yaw):
         quaternion = (0.0, 0.0, math.sin(yaw / 2), math.cos(yaw / 2))
-        self._spatial._on_odometry(odometry_message(x=x, y=y, quaternion=quaternion))
+        self._spatial._on_odometry(odometry_message(x=x, y=y, quaternion=quaternion, stamp=time.monotonic()))
 
 
 class ControlledSpatialNavigationTests(unittest.TestCase):
@@ -256,7 +266,7 @@ class ControlledSpatialNavigationTests(unittest.TestCase):
         self.assertEqual(result["action_id"], stopping["action_id"])
         self.assertTrue(self.wait_for_navigation_end())
         self.assertEqual(["cancelled"], self.notifier.statuses(result["action_id"]))
-        self.assertGreater(locomotion.halt_count, 0)
+        self.assertEqual(locomotion.halt_count, 1)
         self.assertEqual({"state": "idle"}, spatial.dispatch("stop_nav", {}))
 
     def test_motion_interrupt_group_cancels_navigation(self):
@@ -298,6 +308,71 @@ class ControlledSpatialNavigationTests(unittest.TestCase):
         self.assertTrue(self.wait_for_navigation_end())
         self.assertEqual(["error"], self.notifier.statuses(result["action_id"]))
         self.assertIn("stalled", spatial._last_navigation["error"])
+
+    def test_single_or_replayed_odometry_never_completes(self):
+        loco = SimulatedLocomotion(None, advance_pose=False)
+        spatial = self.make_spatial(locomotion=loco, nav_pose_fresh_s=0.12)
+        spatial._active_map = "map"
+        spatial._on_odometry(odometry_message(stamp=10))
+        result = spatial.dispatch("navigate_to_pose", {"x": 0, "y": 0, "yaw": 0})
+        spatial._on_odometry(odometry_message(stamp=10))
+        spatial._on_odometry(odometry_message(stamp=9))
+        self.assertTrue(self.wait_for_navigation_end())
+        self.assertEqual(["error"], self.notifier.statuses(result["action_id"]))
+        self.assertIn("stale", spatial._last_navigation["error"])
+
+    def test_stop_error_is_not_arrival(self):
+        loco = SimulatedLocomotion(None)
+        spatial = self.make_spatial(locomotion=loco)
+        spatial._active_map = "map"
+        loco.publish_pose(0, 0, 0)
+        loco.halt = lambda: {"state": "error", "error": "brake failed"}
+        result = spatial.dispatch("navigate_to_pose", {"x": 0, "y": 0, "yaw": 0})
+        self.assertTrue(self.wait_for_navigation_end())
+        self.assertEqual(["error"], self.notifier.statuses(result["action_id"]))
+        self.assertIn("brake failed", spatial._last_navigation["error"])
+
+    def test_invalid_speeds_and_pose_cannot_start_motion(self):
+        loco = SimulatedLocomotion(None)
+        spatial = self.make_spatial(locomotion=loco)
+        spatial._active_map = "map"
+        for speed in (False, -1, 0, 1, "0.5", math.nan, math.inf):
+            result = spatial.dispatch("navigate_to_pose", dict(x=1, y=0, yaw=0, speed=speed))
+            self.assertIn("error", result)
+        spatial._on_odometry(odometry_message(stamp=0))
+        self.assertIsNone(spatial._fresh_pose())
+        spatial._on_odometry(odometry_message(x=math.nan))
+        self.assertIsNone(spatial._fresh_pose())
+        self.assertEqual([], loco.moves)
+
+    def test_real_loco_stops_synchronously_and_rejects_competing_moves(self):
+        from unittest.mock import Mock
+        from test_device_contract import CONFIG
+        loco = device.LocomotionPlugin(CONFIG, "robot", FakeRos(),
+                                       Mock(current_motion=Mock(return_value=("walk", None))))
+        loco.start()
+        self.addCleanup(loco.stop)
+        spatial = self.make_spatial(locomotion=loco, nav_step_duration_s=2)
+        spatial._active_map = "map"
+        spatial._on_odometry(odometry_message())
+        goal = dict(x=2, y=0, yaw=0)
+        loco.dispatch("move", {"vx": .1, "duration": -1})
+        self.assertIn("error", spatial.dispatch("navigate_to_pose", goal))
+        self.assertTrue(loco.motion_active())
+        loco.halt()
+        result = spatial.dispatch("navigate_to_pose", goal)
+        deadline = time.monotonic() + .5
+        while not loco.motion_active() and time.monotonic() < deadline:
+            time.sleep(.005)
+        self.assertTrue(loco.motion_active())
+        self.assertIn("error", loco.dispatch("move", {"vx": .2, "duration": -1}))
+        self.assertIn("error", spatial.dispatch("start_mapping", {"map_name": "new"}))
+        spatial.stop_nav()
+        self.assertFalse(loco.motion_active())
+        self.assertEqual([0., 0.], loco._publisher.messages[-1].linear_velocity)
+        self.assertTrue(self.wait_for_navigation_end())
+        self.assertEqual(["cancelled"], self.notifier.statuses(result["action_id"]))
+        self.assertFalse(loco.motion_active())
 
     def test_navigation_times_out(self):
         locomotion = SimulatedLocomotion(None, advance_pose=False)
