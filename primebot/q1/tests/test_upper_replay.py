@@ -1,5 +1,7 @@
 import math
 import sys
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import Mock
@@ -63,6 +65,7 @@ class ReplayTest(unittest.TestCase):
         self.assertCountEqual(schema["x-resource"], ["arm_l", "arm_r", "waist"])
         self.assertNotIn("default", schema["properties"]["confirm"])
         self.assertEqual(schema["x-action-params"]["play"]["required"], ["confirm"])
+        self.assertEqual(schema["x-completion"], {"actions": ["play"], "timeout": 75})
         Draft202012Validator.check_schema(schema)
         validator = Draft202012Validator(schema)
         for action in ("capture", "finish", "info", "stop"):
@@ -197,3 +200,142 @@ class ReplayTest(unittest.TestCase):
             self.assertEqual(g.status(self.now), self.replay.tempo.status(self.now))
             self.assertAlmostEqual(g.position(self.now) - origin, self.replay.tempo.position(self.now))
             self.now += 10_000_000
+
+
+class CompletionLink:
+    def __init__(self, info):
+        self.info = info
+        self.calls = []
+        self.info_seen = threading.Event()
+
+    def request(self, kind, payload, timeout):
+        action = payload[0]
+        self.calls.append(action)
+        if action == "play":
+            return {"state": "playing", "frames": 101, "execution_confirmed": False}
+        if action == "info":
+            self.info_seen.set()
+            result = self.info()
+            if isinstance(result, Exception):
+                raise result
+            return result
+        if action == "stop":
+            return {"state": "stopped"}
+        return {"state": "ready"}
+
+
+class ReplayCompletionTest(unittest.TestCase):
+    def make_card(self, info, timeout=1):
+        link = CompletionLink(info)
+        card = UpperReplayCard(link)
+        card._timeout, card._poll = timeout, .002
+        events = []
+        done = threading.Event()
+
+        def notify(*args, **kwargs):
+            events.append((args, kwargs))
+            done.set()
+
+        card._notify = notify
+        return card, link, events, done
+
+    def wait(self, event):
+        self.assertTrue(event.wait(1), "replay completion was not reported")
+
+    def test_success_waits_for_response_and_does_not_claim_execution(self):
+        terminal = {"state": "commands_sent", "frames": 101, "execution_confirmed": False}
+        card, link, events, done = self.make_card(lambda: terminal)
+        reply = card.dispatch("play", {"confirm": True})
+        action_id = reply["action_id"]
+        self.assertIsInstance(action_id, str)
+        self.assertEqual(type(action_id).response_mark, "q1_upper_replay")
+        self.assertEqual(link.calls, ["play"])
+        self.assertEqual(events, [])
+        card.response_sent(str(action_id))  # A plain string is not our receipt.
+        card.response_sent(action_id)
+        self.wait(done)
+        card.response_sent(action_id)
+        self.assertEqual(len(events), 1)
+        args, kwargs = events[0]
+        self.assertEqual(args[:2], (str(action_id), "completed"))
+        self.assertEqual(args[3], "upper_replay")
+        for key, value in terminal.items():
+            self.assertEqual(args[2][key], value)
+        self.assertEqual(kwargs, {"retries": 2, "verify_ack": True})
+        self.assertFalse(args[2]["execution_confirmed"])
+        self.assertIn("不确认", args[2]["message"])
+
+    def test_active_replay_refuses_new_motion_without_sending(self):
+        finish = threading.Event()
+        playing = {"state": "playing", "frames": 101, "execution_confirmed": False}
+        card, link, events, done = self.make_card(
+            lambda: {"state": "commands_sent", "frames": 101} if finish.is_set() else playing)
+        reply = card.dispatch("play", {"confirm": True})
+        card.response_sent(reply["action_id"])
+        self.assertTrue(link.info_seen.wait(1))
+        for action in ("play", "capture", "finish"):
+            refused = card.dispatch(action, {"confirm": True})
+            self.assertEqual(refused["error"], "replay_action_pending")
+            self.assertFalse(refused["accepted"])
+        self.assertEqual(link.calls.count("play"), 1)
+        self.assertNotIn("capture", link.calls)
+        self.assertEqual(events, [])
+        finish.set()
+        self.wait(done)
+        self.assertEqual(events[0][0][1], "completed")
+        self.assertNotIn("playing", [event[0][1] for event in events])
+
+    def test_stop_is_cancelled_and_reported_without_execution_claim(self):
+        stopped = threading.Event()
+        card, link, events, done = self.make_card(
+            lambda: {"state": "stopped", "frames": 3} if stopped.is_set()
+            else {"state": "playing", "frames": 101})
+        original_request = link.request
+
+        def request(kind, payload, timeout):
+            result = original_request(kind, payload, timeout)
+            if payload[0] == "stop":
+                stopped.set()
+            return result
+
+        link.request = request
+        reply = card.dispatch("play", {"confirm": True})
+        card.response_sent(reply["action_id"])
+        self.assertTrue(link.info_seen.wait(1))
+        card.dispatch("stop", {})
+        self.wait(done)
+        args = events[0][0]
+        self.assertEqual(args[1], "cancelled")
+        self.assertEqual(args[2]["state"], "stopped")
+        self.assertFalse(args[2]["execution_confirmed"])
+
+    def test_preempted_status_and_failure_are_distinct_terminal_events(self):
+        cases = [
+            ({"state": "cancelled", "accepted": False}, "cancelled", "stopped", None),
+            ({"state": "error", "error": "tracking_error"}, "error", "error", "tracking_error"),
+            ({"state": "idle"}, "error", "unknown", "replay_status_unknown"),
+            ({"state": "unknown", "error": "send_failed"}, "error", "unknown", "replay_status_unknown"),
+            (RuntimeError("link closed"), "error", "unknown", "replay_status_unavailable: link closed"),
+        ]
+        for sample, status, state, error in cases:
+            with self.subTest(sample=sample):
+                card, _, events, done = self.make_card(lambda sample=sample: sample)
+                reply = card.dispatch("play", {"confirm": True})
+                card.response_sent(reply["action_id"])
+                self.wait(done)
+                args = events[0][0]
+                self.assertEqual((args[1], args[2]["state"], args[2].get("error")),
+                                 (status, state, error))
+                self.assertFalse(args[2]["execution_confirmed"])
+
+    def test_timeout_stops_best_effort_and_never_reports_completion(self):
+        card, link, events, done = self.make_card(lambda: {"state": "playing"}, timeout=.005)
+        reply = card.dispatch("play", {"confirm": True})
+        card.response_sent(reply["action_id"])
+        self.wait(done)
+        args = events[0][0]
+        self.assertEqual(args[1], "error")
+        self.assertEqual(args[2]["state"], "unknown")
+        self.assertEqual(args[2]["error"], "completion_timeout")
+        self.assertFalse(args[2]["execution_confirmed"])
+        self.assertIn("stop", link.calls)

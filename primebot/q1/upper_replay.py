@@ -211,14 +211,14 @@ def attach_replay(node, motion, enabled):
         nonlocal last_source
         stamp = msg.header.stamp
         source = stamp.sec * NS + stamp.nanosec
-        age = node.get_clock().now().nanoseconds - source
         values = {j.name: j.position for j in msg.joints}
-        valid = (len(values) == len(msg.joints) and 0 <= age <= 100_000_000
-                 and (last_source is None or source > last_source))
+        valid = len(values) == len(msg.joints) and (last_source is None or source > last_source)
         if valid:
             last_source = source
         pose = tuple(values.get(name, math.nan) for name in UPPER) if valid else ()
-        replay.observe(time.monotonic_ns() - age, pose, source_ns=source)
+        # The ROS header comes from the robot clock. Only use it to order
+        # samples and time the path; freshness is measured on local receipt.
+        replay.observe(time.monotonic_ns(), pose, source_ns=source)
 
     node.create_subscription(JointStateArray, JOINT_TOPIC, receive, qos_profile_sensor_data)
     node.create_timer(.01, replay.tick)

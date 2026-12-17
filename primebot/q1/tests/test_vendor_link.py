@@ -152,6 +152,19 @@ class SessionTest(unittest.TestCase):
         session.handle("replay", "d", ("play", {"confirm": True}), deadline)
         self.assertEqual(sent[-1][2]["error"], "motion_busy")
 
+    def test_replaying_body_is_not_idle_for_a_teaching_reservation(self):
+        transport, sent, motion = FakeTransport(), [], Mock()
+        motion.state = {"busy": False}
+        session = LinkSession(transport, sent.append, motion)
+        session.replay = Mock(playing=True)
+        deadline = time.monotonic() + 5
+        session.handle("reserve_teaching", "r1", "record", deadline)
+        self.assertIs(sent[-1][2]["body_idle"], False)
+        session.replay.playing = False
+        session.handle("reserve_teaching", "r2", "record", deadline)
+        self.assertIs(sent[-1][2]["body_idle"], True)
+        motion.handle.assert_not_called()
+
     def test_teaching_probe_is_read_only_and_requires_idle_locomotion_and_presets(self):
         transport, sent, motion = FakeTransport(), [], Mock()
         session = LinkSession(transport, sent.append, motion)
@@ -274,6 +287,11 @@ class VendorLinkTest(unittest.TestCase):
                 self.assertEqual(claim.result(timeout=1), probe.get("body_idle", False))
             link.release_teaching("stale")
             self.assertFalse(link.reserve_teaching("other"))
+            refused = link.request("replay", ("play", {"confirm": True}), 1)
+            self.assertEqual(refused["error"], "teaching_busy")
+            self.assertEqual((refused["state"], refused["accepted"], refused["command_sent"],
+                              refused["execution_confirmed"]), ("busy", False, False, False))
+            self.assertTrue(sent.empty())
             for action in ("move", "move_distance", "rotate"):
                 self.assertIs(link.request("locomotion", (action, {}), 1)["accepted"], False)
             self.assertFalse(link.request("motion", ("wave", "m3"), 1)["motion_request_sent"])

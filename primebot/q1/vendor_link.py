@@ -80,8 +80,10 @@ class LinkSession:
                 return
         if kind == "reserve_teaching":
             # Covers locomotion workers and a preset whose reply missed its
-            # caller's deadline (and therefore never entered _tracked).
-            idle = (self.tracker is None and self.motion is not None
+            # caller's deadline (and therefore never entered _tracked). An
+            # accepted replay keeps publishing until its command sequence ends.
+            idle = (self.tracker is None and not (self.replay is not None and self.replay.playing)
+                    and self.motion is not None
                     and self.motion.state.get("busy") is False)
             self.send(("reply", rid, {"body_idle": idle}))
             return
@@ -389,12 +391,18 @@ class VendorLink:
         # be active under a teaching reservation, so never reset the arms here.
         changes_pose = kind in ("motion", "stop_motion") or (
             kind == "locomotion" and payload[0] not in ("info", "status", "start", "stop", "stop_move"))
+        replay_play = kind == "replay" and payload[0] == "play"
         if exclusive:
             none_sent = {"mode_request_sent": False, "motion_request_sent": False, "execution_confirmed": False}
-            if changes_pose:
-                teaching_busy = {"state": "busy", "accepted": False, **none_sent,
+            teaching_busy = {"state": "busy", "accepted": False, **none_sent,
+                             "message": "Recording or playback is using body control. "
+                                        "No motion command was sent."}
+            if replay_play:
+                teaching_busy = {"state": "busy", "error": "teaching_busy", "accepted": False,
+                                 "command_sent": False, "execution_confirmed": False,
                                  "message": "Recording or playback is using body control. "
-                                            "No motion command was sent."}
+                                            "No replay command was sent."}
+            if changes_pose or replay_play:
                 with self._lock:
                     if self._teaching_id is not None:
                         return teaching_busy
@@ -409,7 +417,7 @@ class VendorLink:
                 return {"state": "busy", **none_sent, "message": "厂家连接正忙，本次未发送"}
             try:
                 # A reservation may have started while we waited for _call.
-                if changes_pose and self._teaching_id is not None:
+                if (changes_pose or replay_play) and self._teaching_id is not None:
                     return teaching_busy
                 if cancelled is not None and cancelled.is_set():
                     return {"state": "cancelled", **none_sent, "message": "卡片已停止，本次未发送"}

@@ -69,9 +69,10 @@ class ReplayBridgeTest(unittest.TestCase):
     def call(self, action, **args):
         return self.bundle.dispatch("upper_replay", dict(action=action, **args))
 
-    def feed(self, pose):
+    def feed(self, pose, source_ns=None):
         joints = [NS(name=name, position=value) for name, value in zip(UPPER, pose)]
-        self.receive(NS(header=NS(stamp=stamp(self.now)), joints=joints[::-1]))
+        self.receive(NS(header=NS(stamp=stamp(self.now if source_ns is None else source_ns)),
+                        joints=joints[::-1]))
 
     def step(self, count):
         for _ in range(count):
@@ -123,6 +124,16 @@ class ReplayBridgeTest(unittest.TestCase):
         self.step(2)
         self.assertEqual(self.call("info")["error"], "invalid_joint_feedback")
         self.assertFalse(self.sent)
+
+    def test_source_clock_offset_does_not_make_locally_fresh_feedback_stale(self):
+        # The robot header is still monotonic for ordering, but is one second
+        # ahead of local receipt. Freshness and replay timing must use local time;
+        # the old local-minus-source age check rejected this sequence as stale.
+        self.now += 10_000_000
+        self.feed(STAND, source_ns=self.now + 1_000_000_000)
+        self.tick()
+        self.assertEqual(len(self.sent), 1)
+        self.assertNotIn("error", self.call("info"))
 
     def test_mode_change(self):
         self.motion.standing_mode.return_value.action_desc = "BIPED_WALK_RUN"
