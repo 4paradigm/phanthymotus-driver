@@ -39,13 +39,25 @@ Agent Core 收到注册后会立即探测 MCP，所以共享运行时先绑定 H
 
 - `basic_server` 原生协议：TCP `10.21.31.103:30001` 可靠指令与 1 Hz 心跳，UDP `10.21.31.103:30000` 高频运动指令；包含官方 16 字节帧头、JSON ASDU、响应关联与状态上报缓存。
 - ROS 2 / Fast DDS：`/MOTION_STATE`、`/GAIT`、`/NAV_CMD`、`/MOTION_INFO`、`/IMU`、前后雷达、硬急停、选配充电和 GNSS。
-- 运动：起立、趴下、软急停、4 种官方步态、归一化轴控制、导航速度与停止。`axis`/`velocity` 支持 `duration`：留空默认 1 秒，大于 0 时持续刷新并到期自动归零，明确设为 0 时持续到独立 `stop`；底层 0.5 秒失联看门狗保持生效。ROS 2 起立会按文档等待反馈后执行 `state=1 → state=17`。
+- 运动控制由 [motion](#motion) 动作卡提供，支持原生协议与 ROS 2。
 - 运动事件：新增只读 `motion_events` Sensor，发布动作请求/接受、真实运动状态与步态变化、运动开始/更新/停止、定时结束和命令失败；请求接受与真实反馈确认分开记录。
 - 选配自主充电：开始、退出和异常强制复位。
 - 照明灯：独立 `lights` Actuator 卡片（Standard / Pro 均注册），直接提供 `front` 和 `rear` 两个 `off`/`on` 开关参数（无额外 `action` 选择栏），下发原生 `basic_server` 命令 `1101/2`；详见下文 [Lights](#lights)。
 - 设备与状态：常规/导航/辅助模式、休眠与自动休眠、16 关节反馈、双电池、温度和错误列表（灯光控制已从 `device` 迁出至独立 `lights` 卡片，`device` 不再提供或接受灯光动作）。
 - 双路相机：返回官方 H.265 RTSP 地址 `video1`/`video2`；文档明确相机不发布 ROS 2/DDS 话题。
 - M20 Pro：将 `model_variant` 改为 `pro` 后，额外开放里程计、定位初始化、单点导航、取消和状态查询。
+
+## Motion
+
+`motion` 默认使用 `native`。起立、趴下、切换步态和发送非零速度前，驱动会检查最近 3 秒收到的 `/MOTION_INFO` 或心跳推送的 `BasicStatus`。姿态或步态请求后，需等待新的运动状态反馈。参数依据[云深处 M20 运动控制接口](https://developer.deeprobotics.cn/docs/m20/interfaces/control/state/)和 [ROS 2 话题定义](https://developer.deeprobotics.cn/docs/m20/guide/communication/ros2-dds/)。
+
+- `stand` 适用于状态 0、3 或 4。ROS 2 通道发送 1，最多等待 10 秒，收到本次请求后的状态 1 才发送 17。若已到 17 则不重复发送。
+- `lie` 和 `gait` 要求状态 17，操作前应确认机器人静止。步态可选 `basic`、`standard_stairs`、`agile_flat`、`agile_stairs`。
+- `axis` 仅用原生通道，适用于常规或辅助模式，输入为归一化轴值。`velocity` 适用于导航模式，`x/y` 为 m/s，`yaw` 为 rad/s。两者的非零指令要求状态 17。卡片沿用各分量 [-1, 1] 的输入范围，有模式上报时会检查匹配关系，不自动切换模式。
+- `duration` 单位为秒，留空默认 1，正数最多 60，到期发送零速度。显式设为 0 时持续刷新，使用 `stopmotion` 停止。反馈过期、状态不再允许或刷新超时也会结束发送。
+- `stopmotion` 和生命周期 `stop` 都会取消待执行的起立后续指令并清除速度流。`soft_estop` 会先中断速度流，再请求软急停。这些操作不依赖状态反馈。原生通道的软急停指令通过共享 TCP 连接发送，前一请求尚未结束时会等待。
+
+原生 TCP 返回保留厂商报文，按 [basic_server 回执](https://developer.deeprobotics.cn/docs/m20/guide/communication/basic-server/)区分 `acknowledged`、`rejected`、`unconfirmed`、`invalid_reply` 和 `disabled`。只有明确的零错误码表示请求已被接受。ROS 2 的 `published`、速度流的 `streaming` 和本地停止的 `stopped` 只描述驱动操作。请通过后续 `motion_info` 的状态、步态及速度字段核实实机结果。
 
 ## 型号边界
 

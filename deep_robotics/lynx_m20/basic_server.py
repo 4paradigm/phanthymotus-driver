@@ -92,6 +92,7 @@ class BasicServerClient:
         self._stop = threading.Event()
         self._thread = None
         self.latest = {}
+        self._basic_status = (None, {})
         self.last_error = None
 
     def _next_id(self) -> int:
@@ -109,22 +110,48 @@ class BasicServerClient:
         key = f"{body.get('Type')}:{body.get('Command')}"
         with self._state_lock:
             self.latest[key] = payload
+            if key == "1002:6":
+                items = body.get("Items")
+                status = items.get("BasicStatus") if isinstance(items, dict) else None
+                if isinstance(status, dict):
+                    self._basic_status = (time.monotonic(), status)
+
+    def basic_status(self):
+        """Read the last pushed status without sending a command or waiting on TCP."""
+        with self._state_lock:
+            return self._basic_status
 
     def request(self, message_type: int, command: int, items: dict | None = None) -> dict:
         if not self.enabled:
             return {"state": "disabled"}
         with self._tcp_lock:
-            self._connect_tcp()
-            message_id = self._next_id()
-            self._tcp.sendall(encode_frame(message_id, message_type, command, items))
-            deadline = time.monotonic() + self.timeout
-            while time.monotonic() < deadline:
-                for received_id, payload in self._decoder.feed(self._tcp.recv(65536)):
-                    self._remember(payload)
-                    body = payload.get("PatrolDevice", {})
-                    if received_id == message_id and body.get("Type") == int(message_type) and body.get("Command") == int(command):
-                        return payload
-            raise TimeoutError("basic_server TCP 响应超时")
+            try:
+                self._connect_tcp()
+                message_id = self._next_id()
+                self._tcp.sendall(encode_frame(message_id, message_type, command, items))
+                return self._receive_reply(message_id, message_type, command)
+            except (OSError, ValueError):
+                self._disconnect_locked()
+                raise
+
+    def _receive_reply(self, message_id, message_type, command):
+        deadline = time.monotonic() + self.timeout
+        while time.monotonic() < deadline:
+            data = self._tcp.recv(65536)
+            if not data:
+                raise ConnectionError("basic_server TCP connection closed")
+            reply = None
+            for received_id, payload in self._decoder.feed(data):
+                if not isinstance(payload, dict) or not isinstance(payload.get("PatrolDevice"), dict):
+                    raise ValueError("basic_server 响应格式无效")
+                self._remember(payload)
+                body = payload["PatrolDevice"]
+                if received_id == message_id and body.get("Type") == int(message_type) and body.get("Command") == int(command):
+                    reply = payload
+            # A BasicStatus frame can follow the heartbeat reply in the same read.
+            if reply is not None:
+                return reply
+        raise TimeoutError("basic_server TCP 响应超时")
 
     def send_velocity(self, command: int, items: dict) -> dict:
         if not self.enabled:
@@ -146,7 +173,6 @@ class BasicServerClient:
                     self.last_error = None
                 except Exception as exc:
                     self.last_error = str(exc)
-                    self._close_tcp()
         self._thread = threading.Thread(target=heartbeat, daemon=True, name="m20-basic-server")
         self._thread.start()
 
@@ -157,11 +183,16 @@ class BasicServerClient:
 
     def _close_tcp(self):
         with self._tcp_lock:
-            if self._tcp:
-                try: self._tcp.close()
-                except OSError: pass
-                self._tcp = None
-            self._decoder = StreamDecoder()
+            self._disconnect_locked()
+
+    def _disconnect_locked(self):
+        with self._state_lock:
+            self._basic_status = (None, {})
+        if self._tcp:
+            try: self._tcp.close()
+            except OSError: pass
+            self._tcp = None
+        self._decoder = StreamDecoder()
 
     def _close_udp(self):
         with self._udp_lock:
