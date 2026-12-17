@@ -99,15 +99,14 @@ to `bat1_*`/`bat2_*` respectively. The output topic and units are unchanged.
 ## Communication Status (`comm_status`)
 
 Standard and Pro both expose the read-only `comm_status` sensor card (set
-`comm_status.enabled: false` to omit it). It combines driver-namespace Linux
-network telemetry (primary NIC link, IPv4/IPv6, rx/tx Mbps, traffic totals,
-default IPv4 gateway via `/sys/class/net` and `/proc/net/route`, without
-cellular/internet assumptions or `ping` probes) with live robot protocol links:
-native `basic_server` TCP heartbeat & UDP velocity counters, robot Fast DDS
-stream freshness/publisher discovery, and `CoreBridge` health.
+`comm_status.enabled: false` to omit it). In one module it combines:
+Linux driver-namespace NIC/IP/rate/default-route telemetry (`/sys/class/net`,
+`/proc/net/route`, without `ping` or cellular assumptions), native
+`basic_server` TCP heartbeat & UDP velocity link counters, robot Fast DDS
+stream freshness/publisher counts plus live ROS 2 graph topic/node counts, and
+`CoreBridge` health.
 
 Canvas publishes flat scalars on `/{namespace}/lynx_m20/comm_status`
-(`data/json`, default 1 Hz); MCP `query` returns all interfaces, routes, and
-per-link diagnostics, while `info` reports card lifecycle (`ready`/`running`)
-and link summary. Stopping the card stops Canvas publishing only and leaves
-the native TCP heartbeat and shared `CoreBridge` untouched.
+(`data/json`, default 1 Hz); MCP `query` returns all interfaces, routes,
+ROS graph topics/nodes, and per-link details; `info` returns lifecycle state
+(`ready`/`running`) and summary. `stop` halts Canvas publishing only.
