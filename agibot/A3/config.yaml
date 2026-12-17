@@ -123,16 +123,14 @@ plugins:
     enabled: true
   tts:
     enabled: true
-  audio:
-    enabled: true
-    # Dev guide: volume above 70 risks hardware damage -- hard-clamped in device.py too.
-    max_volume: 70
   mic:
     enabled: true
   ext_mic:
     enabled: true
   speaker:
     enabled: true
+    # Dev guide: volume above 70 risks hardware damage. The driver enforces this ceiling.
+    max_volume: 70
   resources:
     enabled: true
   face_play:
