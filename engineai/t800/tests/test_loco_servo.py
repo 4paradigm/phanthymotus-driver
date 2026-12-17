@@ -423,6 +423,68 @@ class TestT800LocoServoPlugin(unittest.TestCase):
         self.assertTrue(to_dry["dry_run"])
         self.assertEqual(self.published[-1], (0.0, 0.0, 0.0))
 
+    def test_config_cannot_bypass_release_failed_until_zero_release_succeeds(self):
+        plugin = self._make_plugin({"dry_run": False})
+        started = plugin.dispatch("start", {"input_topic": "/actucore/navi/cmd"})
+        desc = started["control_interface"]
+        plugin.handle_command(make_cmd([0.15, 0.0, 0.0, 0.0, 0.0, 0.0], ts=self.clock(), seq=1, descriptor=desc))
+
+        # Fail zero-velocity brake during config(dry_run=True) -> must return ok=False, release_failed=True
+        self.publish_error = RuntimeError("dds down")
+        failed_cfg = plugin.dispatch("config", {"dry_run": True})
+        self.assertFalse(failed_cfg["ok"])
+        self.assertEqual(failed_cfg["code"], "RELEASE_FAILED")
+        self.assertTrue(failed_cfg["release_failed"])
+
+        # Recover DDS: attempting to re-enable live via config(dry_run=False) must stay blocked
+        self.publish_error = None
+        blocked_live = plugin.dispatch("config", {"dry_run": False})
+        self.assertFalse(blocked_live["ok"])
+        self.assertEqual(blocked_live["code"], "RELEASE_FAILED")
+        self.assertTrue(blocked_live["release_failed"])
+
+        # Direct _apply while _release_failed=True must never publish non-zero
+        count_before = len(self.published)
+        plugin._apply((0.15, 0.0, 0.0, 0.0, 0.0, 0.0))
+        self.assertEqual(len(self.published), count_before)
+
+        # Explicit stop retries zero release and clears the gate
+        stopped = plugin.dispatch("stop", {})
+        self.assertEqual(stopped["state"], "idle")
+        self.assertEqual(self.published[-1], (0.0, 0.0, 0.0))
+
+    def test_paused_servo_config_and_stop_never_publish_zero_to_robot(self):
+        plugin = self._make_plugin({"dry_run": False})
+        started = plugin.dispatch("start", {"input_topic": "/actucore/navi/cmd"})
+        desc = started["control_interface"]
+        plugin.handle_command(make_cmd([0.15, 0.0, 0.0, 0.0, 0.0, 0.0], ts=self.clock(), seq=1, descriptor=desc))
+
+        paused = plugin.dispatch("pause", {})
+        self.assertEqual(paused["state"], "paused")
+        self.assertFalse(plugin.output_reserved())
+        self.assertEqual(self.published[-1], (0.0, 0.0, 0.0))
+
+        # After releasing chassis ownership, config tweaks and stop must not touch /motion/body_vel_cmd
+        self.published.clear()
+        self.assertTrue(plugin.dispatch("config", {"rotate_only": True})["ok"])
+        self.assertTrue(plugin.dispatch("config", {"dry_run": True})["ok"])
+        self.assertEqual(plugin.dispatch("stop", {})["state"], "idle")
+        self.assertEqual(self.published, [])
+
+    def test_repeat_publish_reads_latest_twist_under_pub_lock_no_stale_writeback(self):
+        plugin = self._make_plugin({"dry_run": False, "publish_rate_hz": 10.0})
+        started = plugin.dispatch("start", {"input_topic": "/actucore/navi/cmd"})
+        desc = started["control_interface"]
+        plugin.handle_command(make_cmd([0.15, 0.0, 0.0, 0.0, 0.0, 0.0], ts=self.clock(), seq=1, descriptor=desc))
+        epoch_before = plugin._live_epoch
+        self.clock.advance(0.1)
+        plugin.handle_command(make_cmd([0.30, 0.0, 0.0, 0.0, 0.0, 0.0], ts=self.clock(), seq=2))
+
+        # Even if the repeat loop captured the epoch before the 0.30 update,
+        # _publish_live_once reads _live_twist inside _pub_lock and only emits 0.30.
+        plugin._publish_live_once(epoch_before)
+        self.assertEqual(self.published[-1], (0.30, 0.0, 0.0))
+
     def test_packaging_and_metadata_include_loco_servo(self):
         self.assertIn("loco_servo:", (T800_DIR / "config.yaml").read_text(encoding="utf-8"))
         self.assertIn("name: loco_servo", (T800_DIR / "driver.yaml").read_text(encoding="utf-8"))

@@ -532,6 +532,12 @@ class T800LocoServoPlugin:
                 and self._running
                 and not self._paused
             )
+            if check_arbitration and "dry_run" in changed and not changed["dry_run"] and self._release_failed:
+                return {
+                    "error": f"previous zero velocity release failed: {self._release_error}",
+                    "code": "RELEASE_FAILED",
+                    "release_failed": True,
+                }
             if check_arbitration and will_be_live:
                 blockers = self._blocking_outputs()
                 if blockers:
@@ -540,31 +546,44 @@ class T800LocoServoPlugin:
                         "code": "MOTION_BUSY",
                         "blocking_outputs": blockers,
                     }
+            owns_chassis = (
+                (self._running and not self._paused and not self._dry_run)
+                or self._active_motion
+                or self._release_failed
+            )
             if "dry_run" in changed:
-                if not self._dry_run and changed["dry_run"] and self._running:
+                if not self._dry_run and changed["dry_run"] and owns_chassis:
                     need_stop_force_live = True
                 if self._dry_run and not changed["dry_run"]:
                     enabled_live = True
                 self._dry_run = changed["dry_run"]
             if "rotate_only" in changed:
-                if not self._rotate_only and changed["rotate_only"] and self._running:
+                if not self._rotate_only and changed["rotate_only"] and owns_chassis:
                     need_brake = True
                 self._rotate_only = changed["rotate_only"]
             if "require_standing" in changed:
-                if not self._require_standing and changed["require_standing"] and self._running:
+                if not self._require_standing and changed["require_standing"] and owns_chassis:
                     need_brake = True
                 self._require_standing = changed["require_standing"]
         if enabled_live:
             print("[loco_servo] live control enabled (dry_run=False)", flush=True)
         if need_stop_force_live:
-            # Switching live -> dry_run while running must actively brake first.
+            # Switching live -> dry_run while owning the chassis must actively brake first.
             self._hold(force_live=True)
             self._rebase_zero()
         elif need_brake:
-            # Tightening rotate_only or require_standing must immediately clear
-            # any cached velocity in the 100Hz repeat loop and reset ControlSink.
+            # Tightening rotate_only or require_standing while owning the chassis must
+            # immediately clear any cached velocity in the 100Hz repeat loop and reset ControlSink.
             self._hold()
             self._rebase_zero()
+        if need_stop_force_live or need_brake:
+            with self._lock:
+                if self._release_failed:
+                    return {
+                        "error": f"zero velocity release failed: {self._release_error}",
+                        "code": "RELEASE_FAILED",
+                        "release_failed": True,
+                    }
         return changed
 
     def _status_summary(self) -> dict:
@@ -616,13 +635,16 @@ class T800LocoServoPlugin:
         applied = self._apply_toggles(changed, check_arbitration=True)
         if isinstance(applied, dict) and "error" in applied:
             summary = self._status_summary()
-            return {
+            reply = {
                 "ok": False,
                 "state": summary["state"],
                 "code": applied.get("code", "MOTION_BUSY"),
                 "error": applied["error"],
                 "blocking_outputs": applied.get("blocking_outputs", []),
             }
+            if applied.get("release_failed"):
+                reply["release_failed"] = True
+            return reply
         return {
             "ok": True,
             "status": "configured",
@@ -779,15 +801,27 @@ class T800LocoServoPlugin:
                 else:
                     return {"state": "idle"}
             was_running = self._running
+            was_owning = (
+                (self._running and not self._paused and not self._dry_run)
+                or self._active_motion
+                or self._release_failed
+            )
+            retry_release = self._release_failed
             self._running = False
             self._paused = False
             self._watchdog_held = False
             self._epoch += 1
+            self._live_twist = None
+            self._live_deadline = 0.0
+            self._active_motion = False
             self._sink = None
             node, ticker = self._sub_node, self._ticker
             self._sub_node = self._ticker = None
         try:
-            self._hold(force_live=self._release_failed)
+            # Only publish zero velocity if this card still owned the chassis
+            # or is retrying a previously failed zero-velocity release.
+            if was_owning:
+                self._hold(force_live=retry_release or was_owning)
         finally:
             if was_running:
                 self._close_node(node, ticker)
@@ -1005,7 +1039,13 @@ class T800LocoServoPlugin:
                 twist = self._live_twist
                 deadline = self._live_deadline
                 epoch = self._live_epoch
-                running = self._running and not self._paused and not self._shutdown and not self._dry_run
+                running = (
+                    self._running
+                    and not self._paused
+                    and not self._shutdown
+                    and not self._dry_run
+                    and not self._release_failed
+                )
             if not running or twist is None:
                 self._repeat_wakeup.wait(timeout=0.05)
                 self._repeat_wakeup.clear()
@@ -1020,7 +1060,7 @@ class T800LocoServoPlugin:
                 self._hold()
                 self._rebase_zero()
                 continue
-            self._publish_live_once(twist, epoch)
+            self._publish_live_once(epoch)
             self._repeat_stop.wait(timeout=period)
 
     def _publish_body_vel(self, vx: float, vy: float, wz: float) -> None:
@@ -1036,18 +1076,23 @@ class T800LocoServoPlugin:
         msg.yaw_velocity = float(wz)
         self._body_pub.publish(msg)
 
-    def _publish_live_once(self, twist: tuple[float, float, float], epoch: int) -> None:
-        vx, vy, wz = twist
+    def _publish_live_once(self, epoch: int) -> None:
         with self._pub_lock:
+            # Read the latest _live_twist inside _pub_lock so the repeat thread
+            # can never write back an older twist after _apply() updates it.
             with self._lock:
                 if (
                     self._shutdown
                     or not self._running
                     or self._paused
                     or self._dry_run
+                    or self._release_failed
                     or self._epoch != epoch
+                    or self._live_twist is None
+                    or self._clock() >= self._live_deadline
                 ):
                     return
+                vx, vy, wz = self._live_twist
             try:
                 self._publish_body_vel(vx, vy, wz)
                 with self._lock:
@@ -1063,7 +1108,7 @@ class T800LocoServoPlugin:
 
     def _apply(self, values, _gripper=None) -> None:
         with self._lock:
-            if self._shutdown or not self._running or self._paused:
+            if self._shutdown or not self._running or self._paused or self._release_failed:
                 return
             epoch = self._epoch
             dry_run = self._dry_run
