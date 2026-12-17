@@ -1389,6 +1389,19 @@ class S10MotionPlugin:
         return None
 
 
+class _NavigationActionId(str):
+    """MCP returns this exact object after writing the acceptance reply."""
+
+    response_mark = "s10_navigation_accepted"
+
+    def __new__(cls, owner):
+        value = super().__new__(cls, f"s10_navigation_{uuid4().hex}")
+        value.owner = owner
+        value.sent = False
+        value.terminal = None
+        return value
+
+
 class S10NavigationPlugin:
     CONFIRM_ACTIONS = {"goal", "route", "localize"}
     ACTIONS = {
@@ -1435,18 +1448,36 @@ class S10NavigationPlugin:
         return result
 
     def _acp_callback(self, action_id, status, result):
-        _notify_acp_async(action_id, status, result, "navigation")
+        _notify_acp_async(action_id, status, result, "controlled_spatial")
+
+    def response_sent(self, action_id):
+        if not isinstance(action_id, _NavigationActionId) or action_id.owner is not self:
+            return
+        with self._goal_lock:
+            action_id.sent = True
+            terminal, action_id.terminal = action_id.terminal, None
+        if terminal is not None:
+            self._acp_callback(str(action_id), *terminal)
+
+    def _notify_after_reply(self, action_id, status, result):
+        # Only the winner of the goal/cancel race calls this. Store the terminal
+        # on the receipt so a later goal cannot release it or overwrite it.
+        with self._goal_lock:
+            if not action_id.sent:
+                action_id.terminal = (status, result)
+                return
+        self._acp_callback(str(action_id), status, result)
 
     def _finish_goal(self, action_id, status, result):
         with self._goal_lock:
             if self._active_goal != action_id:
                 return False
             self._active_goal = None
-        self._acp_callback(action_id, status, result)
+        self._notify_after_reply(action_id, status, result)
         return True
 
     @staticmethod
-    def _response_error(response):
+    def _response_code(response):
         body = response.get("PatrolDevice", response) if isinstance(response, dict) else {}
         items = body.get("Items", body) if isinstance(body, dict) else {}
         code = items.get("ErrorCode") if isinstance(items, dict) else None
@@ -1457,9 +1488,17 @@ class S10NavigationPlugin:
             value = int(raw_code, 16 if raw_code.startswith("0x") else 10)
         except (TypeError, ValueError):
             return str(code)
+        return value
+
+    @classmethod
+    def _response_error(cls, response):
+        value = cls._response_code(response)
         return None if value in {0, 0x2300, 0x2302} else value
 
     def _run_goal(self, action_id, items, timeout):
+        with self._goal_lock:
+            if self._active_goal != action_id:
+                return
         try:
             deadline = time.monotonic() + timeout
             response = self.native.request(0x00100003, 0x00100002, {"Item": items}, response_timeout=timeout)
@@ -1473,6 +1512,9 @@ class S10NavigationPlugin:
                 self._finish_goal(action_id, state, {"state": state, "response": response, **detail})
                 return
             while time.monotonic() < deadline:
+                with self._goal_lock:
+                    if self._active_goal != action_id:
+                        return
                 status = self.native.request(0x00100003, 0x00100001)
                 terminal = self._navigation_terminal(status)
                 if terminal is not None:
@@ -1481,10 +1523,13 @@ class S10NavigationPlugin:
                                                          "command_response": response, **detail})
                     return
                 time.sleep(0.2)
-            self._finish_goal(action_id, "error", {"state": "error", "message": "navigation status timed out",
-                                                    "command_response": response})
+            self._abort_goal(action_id, "navigation status timed out")
         except Exception as exc:
-            self._finish_goal(action_id, "error", {"state": "error", "message": str(exc)})
+            self._abort_goal(action_id, str(exc))
+
+    def _abort_goal(self, action_id, message):
+        # A missing reply does not mean the chassis rejected the command.
+        self._cancel_goal(expected_id=action_id, failure=message)
 
     @staticmethod
     def _navigation_terminal(response):
@@ -1523,24 +1568,42 @@ class S10NavigationPlugin:
             return "error", {"message": "navigation task failed", "status": raw}
         return None
 
-    def _cancel_goal(self):
+    def _cancel_goal(self, expected_id=None, failure=None, *, explicit=False):
+        # Retain ownership until the cancellation request returns. A late timeout
+        # from an earlier worker must never cancel the next goal.
         with self._goal_lock:
             action_id = self._active_goal
-        if action_id is None:
-            return None
-        try:
-            response = self.native.request(0x00100003, 0x00100004)
-        except Exception as exc:
-            result = {"state": "error", "reason": "navigation_cancel_failed", "message": str(exc)}
-            self._finish_goal(action_id, "error", result)
-            return result
-        self._finish_goal(action_id, "cancelled", {"state": "cancelled", "reason": "navigation_cancelled"})
-        return response
+            if (action_id is None and not explicit) or (expected_id is not None and expected_id != action_id):
+                return None
+            result = {"state": "cancelled", "reason": "navigation_cancelled"}
+            response = None
+            try:
+                response = self.native.request(0x00100003, 0x00100004)
+                code = self._response_code(response)
+                if code is None:
+                    raise RuntimeError("missing cancellation ErrorCode")
+                statuses = {0: "cancel_requested", 0x2300: "completed", 0x2302: "cancelled"}
+                if code not in statuses:
+                    raise RuntimeError(f"cancel rejected: {code}")
+                reply = {**response, "status": statuses[code], "api_result": response}
+                if code == 0x2300:
+                    result = {"state": "completed", "response": response}
+                if failure is not None:
+                    result = {"state": "error", "message": failure}
+            except Exception as exc:
+                result = {"state": "error", "reason": "navigation_cancel_failed", "message": str(exc)}
+                if failure is not None:
+                    result["cause"] = failure
+                reply = {**result, "ok": False, "code": "CANCEL_FAILED", "error": str(exc),
+                         "api_result": response}
+            self._active_goal = None
+        if action_id is not None:
+            self._notify_after_reply(action_id, result["state"], result)
+        return reply
 
     def start(self): pass
     def stop(self):
-        if self._active_goal is not None:
-            self._cancel_goal()
+        return self._cancel_goal()
 
     def dispatch(self, action, args):
         # Keep servo resume/start outside the pause-to-ownership transition.
@@ -1562,8 +1625,7 @@ class S10NavigationPlugin:
         if action == "info": return {"state": "ready"}
         if action == "status": return self.native.request(0x00100003, 0x00100001)
         if action == "cancel":
-            response = self._cancel_goal()
-            return response if response is not None else self.native.request(0x00100003, 0x00100004)
+            return self._cancel_goal(explicit=True)
         if action == "pose":
             response = self.native.request(0x00100003, 0x00200001)
             body = response.get("PatrolDevice", {}) if isinstance(response, dict) else {}
@@ -1613,14 +1675,14 @@ class S10NavigationPlugin:
                     "Manner": int(bool(args.get("reverse", False))), "ObsMode": 0 if args.get("avoid_obstacles", True) else 1,
                     "NavMode": int(bool(args.get("autonomous", False))), "Terrain": 0, "Posture": 0, "Waypoints": {}})
             timeout = float(self.native.config.get("navigation_task_timeout", 180))
-            action_id = f"s10_navigation_{uuid4().hex}"
+            action_id = _NavigationActionId(self)
             if self._servo is not None:
                 error = self._servo.pause_for_explicit_command(action)
                 if error:
                     return error
             with self._goal_lock:
                 if self._active_goal is not None:
-                    return {"ok": False, "code": "ACTION_IN_PROGRESS", "action_id": self._active_goal,
+                    return {"ok": False, "code": "ACTION_IN_PROGRESS", "active_action_id": str(self._active_goal),
                             "error": "navigation goal already active; cancel it before sending another goal"}
                 self._active_goal = action_id
             worker = threading.Thread(target=self._run_goal, args=(action_id, items, timeout),
