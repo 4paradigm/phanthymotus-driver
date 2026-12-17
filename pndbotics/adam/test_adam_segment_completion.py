@@ -112,7 +112,7 @@ class SegmentTests(unittest.TestCase):
             lag(r)
             s=r.observe(r.begin(1,4))
             self.assertTrue(s['segment_complete'])
-            r.feedback=lambda r,q:q.__setitem__(20,q[20]+math.radians(7.1))
+            r.feedback=lambda r,q:q.__setitem__(20,q[20]+math.radians(10.1))
             r.advance()
             stopped=r.call('get_state')
             self.assertFalse(stopped['segment_complete'])

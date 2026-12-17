@@ -2,11 +2,16 @@
 """Adam Pro 左臂回放。Mac 端运行，每批最多 10 个路点，确认一次。
 python3 adam_player_v3.py --check                     离线检查
 python3 adam_player_v3.py --state                     读取驱动状态
+python3 adam_player_v3.py --align-preview             只读实测，预览到内置 000 的过渡
+python3 adam_player_v3.py --align                     单独确认并执行过渡，到 000 后保持
 python3 adam_player_v3.py --from 1 --to 10            首批预览
 python3 adam_player_v3.py --from 11 --to 313          分批续播，每批一次确认
 
 批末七轴稳定偏差只记录。下一批需复核，未确认跟随时不续播。
-NO_FOLLOW、PATH_LAG、断连和故障仍然停止。没有改变腕部目标、增益或限位。
+--hold-wrist 用于内置空载抬臂段 001–066，可配合 --align-preview、--align、--check。
+起始时记录腕三轴实测角，过渡和各批沿用同一组保持目标。手掌在空间中仍会转动。
+新版路径 NO_FOLLOW 记入事件。PATH_LAG、断连和故障仍会拦截。
+--seconds 是每点请求时长，默认 2 秒，可缩短。速度预算可能延长整批时间。
 仅限开发者模式，空载、可靠支撑、路径净空、急停可用、全程监护。
 首次接管为 31 轴。该程序不控制手指，不检查碰撞、平衡、腕部联合限位。
 回车请求在下一路点暂停，断连后驱动冻结后续插值并继续保持。均非急停。
@@ -30,6 +35,13 @@ AXES = ('left_shoulder_pitch', 'left_shoulder_roll', 'left_shoulder_yaw',
         'left_elbow', 'left_wrist_yaw', 'left_wrist_pitch', 'left_wrist_roll')
 TOL = 1.5
 SECONDS = 2.0
+# The driver requires positive row IDs. Keep the lead-in outside rows 001–313.
+ALIGN_FIRST = 10001
+HOLD_ALIGN_FIRST = 10011
+WRIST = AXES[4:]
+LIFT_END = 66
+ALIGN_STEP = 1.0  # degrees per reference point, leaving room for review drift
+ALIGN_MAX = 5.0   # local correction only, not a general return-to-home motion
 
 # This process in the existing container only handles one synchronous request
 # at a time. It has no path, queue, timer, replay loop or DDS publisher.
@@ -71,8 +83,6 @@ def rows():
         need(int(num) == len(table) and len(values) == 7 and
              all(map(math.isfinite, values)), '关节表格式错误')
         q = dict(zip(AXES, values))
-        if table:
-            need(max(abs(q[k]-table[-1][1][k]) for k in AXES) <= TOL, '轨迹数据不连续')
         table.append((stage, q))
     need(len(table) == 314 and table[0][1] == table[-1][1], '轨迹不完整')
     return table
@@ -172,6 +182,9 @@ def show(s):
     if batch:
         print('轨迹起始行', batch['first'], '已写入', batch['written'], '/', batch['count'],
               '暂停原因', batch['reason'])
+        for event in batch.get('events', ()):
+            if event.get('warning'):
+                print(f"路点 {event['row']:03} 跟随告警", event['warning'])
         reason = batch.get('reason') or {}
         if reason:
             print({'LINK_LOST': '客户端心跳超时，已冻结后续插值。',
@@ -211,8 +224,6 @@ def read_table(filename):
         need(isinstance(q, dict) and set(q) == set(AXES) and
              all(type(v) in (int, float) and math.isfinite(v) for v in q.values()),
              f'第 {i} 行需要左臂全部七轴的绝对度数')
-        if i:
-            need(difference(table[-1][1], q)[0] <= 1.5 + 1e-10, f'第 {i} 行过疏，请先重采样')
         table.append(('自定义', {k: q[k] for k in AXES}))
     return table, {len(table)-1}
 
@@ -287,12 +298,63 @@ def follow_issues(s, affected):
     return tuple(issues)
 
 
+def wrist_reference(s):
+    """Capture once on idle. After takeover reuse commands, never integrate drift."""
+    live(s)
+    if s['state'] == 'idle':
+        need(s.get('motion_phase') == 'IDLE' and not s.get('path'), '空闲状态不一致')
+        return {k: s['joints'][k]['measured_deg'] for k in WRIST}
+    p = s.get('path') or {}
+    ev = p.get('events') or []
+    need(s['motion_phase'] in ('AT_TARGET', 'OFFSET_WARNING') and not p.get('reason')
+         and p.get('first') != ALIGN_FIRST and tuple(p.get('names', ())) == AXES
+         and ev and len(ev) == p.get('written')
+         and (len(ev) == p.get('count') or len(ev) == p.get('pause_at')),
+         '上批未完成、已异常暂停或使用普通过渡，不能接入固定腕模式')
+    hold = {k: s['joints'][k]['target_deg'] for k in WRIST}
+    need(all(type(v) in (int,float) and math.isfinite(v) and
+             s['joints'][k].get('commanded_deg') == v for k,v in hold.items())
+         and all(e['commanded_deg'][4:] == [hold[k] for k in WRIST] for e in ev),
+         '上一批腕部指令未保持恒定，不能切换轨迹模式')
+    return hold
+
+
+def held_pose(q, hold):
+    return {**q, **hold} if hold is not None else q
+
+
+def check_alignment_end(s, goal):
+    """Require completed, measured alignment before joining the original path."""
+    live(s)
+    p = s.get('path') or {}
+    n = p.get('count')
+    events = p.get('events') or []
+    hold = wrist_reference(s) if p.get('first') == HOLD_ALIGN_FIRST else None
+    need(s['state'] == 'active' and s['owner'] == 'terminal'
+         and s['motion_phase'] == 'AT_TARGET' and s['settled'] and s['within_tolerance']
+         and s.get('segment_complete') is True and s.get('motion_observed') is True
+         and s.get('tracking_joint_count') == len(AXES) and not s.get('moving')
+         and p.get('first') in (ALIGN_FIRST, HOLD_ALIGN_FIRST) and tuple(p.get('names', ())) == AXES
+         and type(n) is int and 1 <= n <= 10 and p.get('written') == n == len(events)
+         and not p.get('reason') and p.get('pause_at') is None
+         and all(e.get('row') == p['first']+i for i,e in enumerate(events)),
+         '过渡尚未完整到位或已暂停，请检查 --state，不续播')
+    need(goal == held_pose(rows()[0][1], hold)
+         and events[-1].get('commanded_deg') == [goal[k] for k in AXES]
+         and all(s['joints'][k].get(f) == goal[k] for k in AXES
+                 for f in ('commanded_deg', 'target_deg'))
+         and difference(measured(s), goal)[0] <= TOL,
+         '过渡终点与内置 000 不一致或实测超出起点容差，不续播')
+
+
 def anchor(s, prev):
     live(s)
     if s['state'] == 'idle':
         delta, k = difference(measured(s), prev)
         need(delta <= TOL, f'起点不匹配，{k} 相差 {delta:.3f}°。不会自动移到起点')
     else:
+        if (s.get('path') or {}).get('first') in (ALIGN_FIRST, HOLD_ALIGN_FIRST):
+            check_alignment_end(s, prev)
         need((s['motion_phase'] == 'AT_TARGET' and s['settled'] and s['within_tolerance'])
              or stable_offsets(s), f"上一批 {s['motion_phase']}，未达到续播条件，不追加")
         issues = follow_issues(s, stable_offsets(s))
@@ -418,6 +480,8 @@ def monitor(call, receipt, token, start, goals, out):
         for event in path['events'][last:]:
             need(event['row'] == start+last, '回放行号异常')
             last += 1
+            if event.get('warning'):
+                print(f"[{event['row']:03}] 跟随告警",event['warning'],flush=True)
             j = max(range(7), key=event['error_deg'].__getitem__)
             print(f"[{event['row']:03}] 已写入，经过时最大偏差 {AXES[j]} "
                   f"{event['error_deg'][j]:.3f}°", flush=True)
@@ -425,6 +489,8 @@ def monitor(call, receipt, token, start, goals, out):
                    elapsed=s['segment']['elapsed_s'], written=last, writes=s['writes'],
                    q=[s['joints'][k]['measured_deg'] for k in AXES],
                    cmd=[s['joints'][k]['commanded_deg'] for k in AXES],
+                   warnings=[dict(row=e['row'], **e['warning']) for e in path['events']
+                             if e.get('warning')],
                    reason=path['reason'] or s.get('tracking_fault') or s['last_error'])
         if phase not in ('INTERPOLATING', 'OBSERVING') or not s.get('feedback_fresh'):
             show(s)
@@ -455,20 +521,99 @@ def monitor(call, receipt, token, start, goals, out):
     raise Stop('等待超时，已停止心跳。检查驱动状态，不要重复发送')
 
 
-def preview(table, first, end, seconds):
-    print(f'{first:03}–{end:03}  共 {end-first+1} 点，每点 {seconds:g} 秒。')
+def path_timing(state, start, goals, seconds):
+    # Same Hermite derivative bound as ArmPath. State is read-only at preview.
+    cfg = state or {}
+    hz = cfg.get('path_control_hz', 50.)
+    speed = cfg.get('path_speed_deg_s', min(math.degrees(.5), .2 * hz))
+    peak = max(abs(q[k]-p[k]) for p,q in zip([start]+goals, goals) for k in AXES)
+    dt = max(seconds, 3*peak/speed, 1./hz)
+    if state is not None and cfg.get('no_follow_policy') != 'warn':
+        print('驱动未声明新版路径策略，旧版仍可能拒绝稀疏路点、短时长或因 NO_FOLLOW 暂停。')
+    label = '按驱动参数估算' if 'path_speed_deg_s' in cfg else '按默认参数估算'
+    print(f'{label}每点 {dt:.3f} 秒，全批 {dt*len(goals):.3f} 秒，回车请求在下一点暂停。')
+    return dt
+
+
+def preview(table, first, end, seconds, *, offline_hold=False, hold=None):
+    print(f'{first:03}–{end:03}  共 {end-first+1} 点，每点请求 {seconds:g} 秒。')
+    if offline_hold:
+        print('肩 Pitch / Roll / Yaw，肘。腕 Yaw / Pitch / Roll 保持新会话初始实测值。')
     for i in range(first,end+1):
         name,q = table[i]
-        print(f'{i:03} {name}  ' + '  '.join(f'{q[k]:8.3f}' for k in AXES))
+        q = held_pose(q, hold)
+        print(f'{i:03} {name}  ' + '  '.join(
+            '    保持' if offline_hold and k in WRIST else f'{q[k]:8.3f}' for k in AXES))
 
 
-def session(call, table, groups, seconds, out):
+def alignment(call, out=None, *, hold_wrist=False):
+    """Preview with get_state only. A live run re-reads the pose and asks separately."""
+    s = call('get_state')
+    show(s)
+    live(s)
+    need(s['state'] == 'idle' and s['owner'] is None and s['motion_phase'] == 'IDLE'
+         and not s.get('path'), '只允许从空闲状态过渡，请检查 --state')
+    need('segment_complete' in s and 'tracking_limit_deg' in s and 'path_lag_limit_deg' in s,
+         '驱动未报告完整的终端状态，请核对镜像版本')
+    table = rows()
+    hold = wrist_reference(s) if hold_wrist else None
+    lead = HOLD_ALIGN_FIRST if hold_wrist else ALIGN_FIRST
+    if hold is not None:
+        print('固定腕模式，过渡与抬臂均保持腕部目标（度）', hold)
+    prev, goal = measured(s), held_pose(table[0][1], hold)
+    gap, axis = difference(prev, goal)
+    print('过渡至内置 000，最大差值', axis, f'{gap:.5f}°')
+    if gap <= TOL:
+        print('实测已在 000 起点容差内，无需过渡。没有写入。')
+        return
+    need(gap <= ALIGN_MAX, f'超出短距离过渡范围 {ALIGN_MAX:g}°，请先核对姿态与环境')
+    count = math.ceil(gap / ALIGN_STEP)
+    need(1 <= count <= 10, '过渡超过一批，不提交')
+    goals = [{k: round(prev[k] + (goal[k]-prev[k])*i/count, 5) for k in AXES}
+             for i in range(1, count)] + [goal]
+    for q in [prev] + goals:
+        for k,x in q.items():
+            lim = s['joints'][k]['limits_deg']
+            need(lim['minimum'] <= x <= lim['maximum'], f'{k} 超出单轴范围')
+    print('左臂绝对角度  肩 Pitch / Roll / Yaw，肘，腕 Yaw / Pitch / Roll')
+    print(f'独立过渡 {count} 点，预计 {count*SECONDS:g} 秒。仅最后一点为 000，不发送 001。')
+    for i,q in enumerate(goals):
+        print(f'{lead+i}  ' + '  '.join(f'{q[k]:9.5f}' for k in AXES))
+    k = 'left_shoulder_pitch'
+    print(f'左肩 Pitch 实测 {prev[k]:.5f}° → 000 {goal[k]:.5f}°。'
+          f'另行播放 001 时目标为 {table[1][1][k]:.5f}°，请核对方向。')
+    if out is None:
+        print('只读预览结束。未准备、未接管、未发送。')
+        return
+    print('首次接管全部 31 轴。仅限开发者模式、可靠悬挂、空载、净空、独占控制、急停可用、全程监护。')
+    print('未检查碰撞、平衡和腕部联合限位。回车请求下一点暂停，退出仍可能保持，均非急停。')
+    if input('只执行到 000 的过渡，输入 TAKEOVER 000 确认，回车取消 > ').strip() != 'TAKEOVER 000':
+        print('已取消，未提交。')
+        return
+    log_record(out, kind='plan', purpose='align_000', first=lead, previous=prev, wrist_hold=hold,
+               points=goals, seconds=SECONDS, axes=AXES, initial=prev,
+               segment=s['segment_id'], writes=s.get('writes'))
+    receipt, token = submit(call, s, prev, lead, goals, SECONDS, out)
+    written, paused = monitor(call, receipt, token, lead, goals, out)
+    need(not paused and written == count, '过渡暂停或跟随未确认。检查 --state，不续播')
+    end = call('get_state')
+    need(end.get('segment_id') == receipt['segment_id'], '过渡后驱动段已变化')
+    check_alignment_end(end, goal)
+    print('000 实测到位，驱动继续保持。尚未发送 001，首批须另行预览和确认。')
+
+
+def session(call, table, groups, seconds, out, *, hold_wrist=False):
+    hold = None
+    previous_segment = None
+    if hold_wrist:
+        need(table == rows(), '固定腕模式只使用内置抬臂轨迹')
+        print('固定腕空载验证。手掌的空间朝向仍会变化，请检查扫过区域和桌面净空。')
     print('左臂绝对角度顺序  肩俯仰  肩侧摆  肩偏航  肘  腕偏航  腕俯仰  腕侧摆')
     print('仅限开发者模式、可靠支撑、空载、全程监护。检查净空、腕部、控制独占和急停。')
     print('回车请求停在下一点，断连会暂停后续插值。驱动继续保持，均不代替急停。')
     for first,end in groups:
-        prev = table[first-1][1]
-        goals = [q for _,q in table[first:end+1]]
+        if hold_wrist:
+            need(1 <= first <= end <= LIFT_END, '固定腕抬臂只含 001–066')
         s = call('get_state')
         need(s.get('path_api') == 1, '请使用批量回放镜像，无单步回退')
         if s['state'] == 'idle' and not s['worker_running']:
@@ -478,9 +623,25 @@ def session(call, table, groups, seconds, out):
             time.sleep(.5)
             s = call('get_state')
         show(s)
+        if hold_wrist:
+            reference = wrist_reference(s)
+            if hold is None:
+                hold = reference
+            else:
+                need(s['state'] == 'active' and s['segment_id'] == previous_segment
+                     and reference == hold, '批间控制权、驱动段或腕部目标变化，不续播')
+            print('腕部保持目标（度）', hold)
+        prev = held_pose(table[first-1][1], hold)
+        goals = [held_pose(q, hold) for _,q in table[first:end+1]]
         anchor(s, prev)
         if s.get('path') and s['state'] == 'active':
             next_row = s['path']['first'] + s['path']['written']
+            if s['path']['first'] in (ALIGN_FIRST, HOLD_ALIGN_FIRST):
+                need(hold_wrist == (s['path']['first'] == HOLD_ALIGN_FIRST),
+                     '过渡和正式播放的 --hold-wrist 选项必须一致')
+                # anchor() verified all events and the measured pose at 000.
+                need(first == 1 and table == rows(), '过渡后仅能从内置 001 开始')
+                next_row = 1
             # An explicit second replay is allowed after a complete closed path.
             need(next_row == first or (first == 1 and next_row == len(table)
                  and table[0][1] == table[-1][1]), f'续播请从 {next_row:03} 开始')
@@ -489,7 +650,9 @@ def session(call, table, groups, seconds, out):
                 lim = s['joints'][k]['limits_deg']
                 need(lim['minimum'] <= x <= lim['maximum'], f'{k} 超出范围')
         for attempt in range(2):
-            preview(table, first,end,seconds)
+            preview(table, first,end,seconds, hold=hold)
+            origin = measured(s) if s['state']=='idle' else prev
+            path_timing(s, origin, goals, seconds)
             reviewed = stable_offsets(s)
             if reviewed:
                 print('上批已结束。确认已核对各轴偏差、无接触或受阻、后续路径净空后才可继续。')
@@ -504,7 +667,7 @@ def session(call, table, groups, seconds, out):
             if input(f'确认本批请输入 {word}，回车退出 > ').strip()!=word:
                 print('该批已取消。')
                 return
-            log_record(out,kind='plan',first=first,previous=prev,points=goals,seconds=seconds,
+            log_record(out,kind='plan',first=first,previous=prev,points=goals,seconds=seconds,wrist_hold=hold,
                        axes=AXES,initial=measured(s),segment=s['segment_id'],writes=s.get('writes'),
                    reviewed_offsets={k:s['joints'][k]['error_deg'] for k in reviewed})
             try:
@@ -512,6 +675,9 @@ def session(call, table, groups, seconds, out):
                 break
             except Repreview as exc:
                 print(exc)
+                if hold_wrist:
+                    print('固定腕接管被拒，未重发。请检查状态，重新预览时会读取新的保持目标。')
+                    return
                 if attempt:
                     print('再次接管被拒，已停止。请先解决原始提示的问题。')
                     return
@@ -525,42 +691,66 @@ def session(call, table, groups, seconds, out):
                      '等待期间驱动状态已改变，停止本批')
                 s = fresh
                 show(s)
-        print('已写入批次首帧，驱动段', receipt['segment_id'], flush=True)
+        print('已写入批次首帧，驱动段', receipt['segment_id'],
+              '驱动计划时长',receipt['span_s'],'秒',flush=True)
         n,paused = monitor(call,receipt,token,first,goals,out)
+        previous_segment = receipt['segment_id']
         if paused:
-            if first+n < len(table) and paused is True:
+            if first+n < (LIFT_END+1 if hold_wrist else len(table)) and paused is True:
                 print('继续时使用 --from', first+n)
             return
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('--from',dest='first',type=int,default=1)
+    parser.add_argument('--from',dest='first',type=int)
     parser.add_argument('--to',type=int)
-    parser.add_argument('--batch',type=int,default=10)
-    parser.add_argument('--seconds',type=float,default=SECONDS)
+    parser.add_argument('--batch',type=int)
+    parser.add_argument('--seconds',type=float)
     parser.add_argument('--file')
+    parser.add_argument('--hold-wrist', action='store_true',
+                        help='固定腕部目标，保留肩三轴和肘，仅用于空载抬臂 001–066')
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--check', action='store_true')
     mode.add_argument('--state', action='store_true')
+    mode.add_argument('--align-preview', action='store_true')
+    mode.add_argument('--align', action='store_true')
     opt=parser.parse_args()
-    if opt.state:
+    if opt.hold_wrist:
+        need(opt.file is None, '固定腕模式不与 --file 混用')
+    if opt.align or opt.align_preview:
+        need(all(x is None for x in (opt.first,opt.to,opt.batch,opt.seconds,opt.file)),
+             '起点过渡是独立操作，不能与文件、区间、批量或时长参数混用')
+    if opt.state or opt.align_preview:
         call=Link()
         try:
-            show(call('get_state'))
+            if opt.align_preview:
+                alignment(call, hold_wrist=opt.hold_wrist)
+            else:
+                show(call('get_state'))
         finally:
             call.close()
         return
+    if opt.first is None:
+        opt.first = 1
+    if opt.batch is None:
+        opt.batch = 10
+    if opt.seconds is None:
+        opt.seconds = SECONDS
     table,stops=read_table(opt.file)
     a=opt.first
-    b=opt.to if opt.to is not None else min(a+opt.batch-1,len(table)-1)
-    need(1<=a<=b<len(table) and 1<=opt.batch<=10 and 2<=opt.seconds<=60,
-         '检查起止行、每批 1–10 点和每点 2–60 秒')
+    ceiling = LIFT_END if opt.hold_wrist else len(table)-1
+    b=opt.to if opt.to is not None else min(a+opt.batch-1,ceiling)
+    if opt.hold_wrist:
+        need(1 <= a <= b <= LIFT_END, '固定腕空载抬臂范围为 001–066。后续抓取需重新规划。')
+    need(1<=a<=b<len(table) and 1<=opt.batch<=10 and 0<opt.seconds<=60,
+         '检查起止行、每批 1–10 点和每点请求时长须大于 0 且不超过 60 秒')
     groups=list(batches(a,b,opt.batch,stops))
     if opt.check:
         print('本地检查，未连接机器人。共',len(groups),'批')
         for first,end in groups:
-            preview(table,first,end,opt.seconds)
+            path_timing(None, table[first-1][1], [q for _,q in table[first:end+1]], opt.seconds)
+            preview(table,first,end,opt.seconds,offline_hold=opt.hold_wrist)
         return
     need(sys.stdin.isatty() and sys.stdout.isatty(),'请使用交互终端')
     log=Path('adam_replay_'+time.strftime('%Y%m%d_%H%M%S')+'.jsonl')
@@ -568,7 +758,10 @@ def main():
     with log.open('x',encoding='utf8') as out:
         call=Link()
         try:
-            session(call,table,groups,opt.seconds,out)
+            if opt.align:
+                alignment(call, out, hold_wrist=opt.hold_wrist)
+            else:
+                session(call,table,groups,opt.seconds,out,hold_wrist=opt.hold_wrist)
         finally:
             call.close()
             print('播放器退出不释放驱动。用 --state 查看，正常空载交接请在原终端使用 release。')

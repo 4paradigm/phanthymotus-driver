@@ -100,6 +100,10 @@ def show(s, plan=None):
         path = s["path"]
         print("批次起始行", path["first"], "已发送", path["written"], "/", path["count"],
               "暂停原因", path["reason"])
+        for e in path.get("events", ()):
+            warning = e.get("warning")
+            if warning:
+                print(f"路点 {e['row']:03} 跟随告警", warning)
     if phase == "OFFSET_WARNING":
         print("稳定偏差", "  ".join(f"{k} {s['joints'][k]['error_deg']:.5f}°"
                                     for k in s["offset_joints"]))

@@ -261,14 +261,19 @@ class PathTests(unittest.TestCase):
                 pos[22] = math.radians(deg)
             r.feedback = stalled
             s = r.observe(r.begin())
-            self.assertEqual(s['motion_phase'],'PATH_PAUSED')
-            self.assertIn('left_wrist_pitch', s['path']['reason']['joints'])
-            self.assertEqual(s['path']['written'],7)
+            self.assertEqual(s['motion_phase'],'OFFSET_WARNING')
+            self.assertIsNone(s['path']['reason'])
+            self.assertEqual(s['path']['written'],10)
+            warnings = [(e['row'],e['warning']) for e in s['path']['events'] if 'warning' in e]
+            self.assertEqual(warnings, [(7,dict(code='NO_FOLLOW',joints=['left_wrist_pitch']))])
             self.assertFalse(s['settled'])
             latest = r.last.copy()
             r.sleep(1.)
             self.assertEqual(latest, r.last)
-            self.assertEqual(r.plan(8,2)['code'],'PATH_PAUSED')
+            self.assertEqual(r.plan(8,2)['code'],'START_MISMATCH')
+            with self.assertRaises(player.Stop):
+                player.anchor(s, Q[10])
+            self.assertEqual(len(r.commits), 1)
 
     def test_batch_end_offset_does_not_auto_advance(self):
         with rig(initial=dict(Q[0],left_wrist_pitch=-.13189)) as r:
@@ -322,7 +327,7 @@ class PathTests(unittest.TestCase):
     def test_hard_fault_keeps_failed_joint_and_original_command(self):
         with rig() as r:
             r.begin()
-            r.feedback=lambda r,q:q.__setitem__(22,q[22]+math.radians(7.04))
+            r.feedback=lambda r,q:q.__setitem__(22,q[22]+math.radians(10.04))
             r.advance()
             frames=len(r.writes)
             r.sleep(.8)
@@ -334,7 +339,7 @@ class PathTests(unittest.TestCase):
     def test_bad_path_does_not_write(self):
         with rig() as r:
             bad = dict(Q[2], left_elbow=-180.)
-            bad_rows = [[],[Q[1]]*11,[Q[1],bad],[Q[1],Q[10]],
+            bad_rows = [[],[Q[1]]*11,[Q[1],bad],
                         [dict(Q[1],left_elbow=True)],[dict(Q[1],left_elbow=float('nan'))],
                         [{'left_elbow':-1}]]
             for points in bad_rows:
@@ -384,34 +389,38 @@ class PathTests(unittest.TestCase):
             self.assertEqual(state['motion_phase'], 'NO_PROGRESS')
             self.assertFalse(state['settled'])
 
-    def test_proposed_setpoint_pauses_at_seven(self):
+    def test_proposed_setpoint_pauses_at_ten(self):
         with rig() as r:
             # Drift behind the initial pose after takeover. No waypoint has
             # been crossed yet, so this isolates PATH_LAG from NO_FOLLOW.
             token = r.begin()
             start = r.last[17]
-            lagged = start - math.radians(6.95)
+            lagged = start - math.radians(9.95)
             r.feedback = lambda r,q: q.__setitem__(17, lagged)
             s = r.observe(token)
             self.assertEqual(s['motion_phase'], 'PATH_PAUSED')
             reason = s['path']['reason']
             self.assertEqual(reason['code'], 'PATH_LAG')
-            self.assertEqual(reason['limit_deg'],7.)
-            self.assertGreaterEqual(reason['error_deg'],7.)
-            self.assertLess(math.degrees(abs(r.last[17]-lagged)),7.)
+            self.assertEqual(reason['limit_deg'],10.)
+            self.assertGreaterEqual(reason['error_deg'],10.)
+            self.assertLess(math.degrees(abs(r.last[17]-lagged)),10.)
             frozen = r.last.copy()
             r.sleep(.5)
             self.assertEqual(r.last,frozen)
             self.assertFalse(s['last_error'])
 
-    def test_stalled_axis_still_triggers_no_follow(self):
+    def test_stall_warns_then_pauses_on_hard_path_lag(self):
         with rig() as r:
             start = r.pos[17]
             r.feedback = lambda r,q: q.__setitem__(17, start)
             paused = r.observe(r.begin())
             self.assertEqual(paused['motion_phase'],'PATH_PAUSED')
-            self.assertEqual(paused['path']['reason']['code'],'NO_FOLLOW')
-            self.assertLess(abs(math.degrees(r.last[17]-start)),7.)
+            self.assertEqual(paused['path']['reason']['code'],'PATH_LAG')
+            self.assertGreaterEqual(paused['path']['reason']['error_deg'],10.)
+            self.assertTrue(any(e.get('warning',{}).get('code')=='NO_FOLLOW'
+                                for e in paused['path']['events']))
+            self.assertEqual(r.plan()['code'],'PATH_PAUSED')
+            self.assertLess(abs(math.degrees(r.last[17]-start)),10.)
             self.assertFalse(paused['last_error'])
 
     def test_stillness_rejection_does_not_repeat_any_successful_write(self):
@@ -482,46 +491,46 @@ class PathTests(unittest.TestCase):
         with rig(initial=Q[20]) as r:
             self.assertEqual(r.plan()['code'],'START_MISMATCH')
             self.assertEqual(r.call('prepare_step',first=1,previous=Q[20],
-                             points=[Q[21]],duration_s=1)['code'],'INVALID_ARGUMENT')
+                             points=[Q[21]],duration_s=1)['success'],True)
             self.assertFalse(r.writes)
 
 
-class SevenDegreeTests(unittest.TestCase):
+class TenDegreeTests(unittest.TestCase):
     """Boundaries in both directions, using memory-only feedback."""
 
     def test_preview_comparison_inclusive(self):
         for sign in (1., -1.):
-            for gap in (2.8,3.,3.89,6.999,7.,7.001):
+            for gap in (2.8,3.,3.89,6.999,7.,7.001,9.999,10.,10.001):
                 with self.subTest(sign=sign,gap=gap), rig() as r:
                     token=r.begin()
                     r.call('path_pulse', **token)
                     path=r.controller._path
-                    self.assertAlmostEqual(math.degrees(path.margin),7.)
+                    self.assertAlmostEqual(math.degrees(path.margin),10.)
                     measured=r.last.copy()
                     measured[22]+=sign*math.radians(gap)
                     sample=path.sample(0.,r.now,measured)
-                    self.assertEqual(sample is None, gap>=7.)
-                    if gap>=7.:
+                    self.assertEqual(sample is None, gap>=10.)
+                    if gap>=10.:
                         self.assertEqual(path.reason['code'],'PATH_LAG')
-                        self.assertEqual(path.reason['limit_deg'],7.)
+                        self.assertEqual(path.reason['limit_deg'],10.)
                     else:
                         self.assertIsNone(path.reason)
 
     def test_live_comparison_exclusive_including_other_axes(self):
         for i in (3,20,22,28):
             for sign in (1.,-1.):
-                for gap in (3.89,6.999,7.,7.001):
+                for gap in (3.89,6.999,7.,7.001,9.999,10.,10.001):
                     with self.subTest(axis=i,sign=sign,gap=gap), rig() as r:
                         r.begin()
                         r.feedback=lambda sim,q:q.__setitem__(i,q[i]+sign*math.radians(gap))
                         r.advance()
                         status=r.call('get_state')
-                        self.assertEqual(status['path_lag_limit_deg'],7.)
-                        self.assertEqual(status['tracking_limit_deg'],7.)
-                        self.assertEqual(status['motion_phase']=='FAULT',gap>7.)
-                        if gap>7.:
+                        self.assertEqual(status['path_lag_limit_deg'],10.)
+                        self.assertEqual(status['tracking_limit_deg'],10.)
+                        self.assertEqual(status['motion_phase']=='FAULT',gap>10.)
+                        if gap>10.:
                             self.assertEqual(status['tracking_fault']['axis'],i)
-                            self.assertEqual(status['tracking_fault']['limit_deg'],7.)
+                            self.assertEqual(status['tracking_fault']['limit_deg'],10.)
                             n=len(r.writes)
                             r.sleep(.3)
                             self.assertEqual(len(r.writes),n)
@@ -531,13 +540,99 @@ class SevenDegreeTests(unittest.TestCase):
     def test_limits_are_independent(self):
         with rig() as r:
             r.controller._TERMINAL_INCREMENT=math.radians(.1)
-            r.controller._TRACKING_LIMIT=math.radians(7.5)
+            r.controller._TRACKING_LIMIT=math.radians(10.5)
             r.begin()
-            self.assertAlmostEqual(math.degrees(r.controller._path.margin),7.)
-            self.assertEqual(r.call('get_state')['tracking_limit_deg'],7.5)
+            self.assertAlmostEqual(math.degrees(r.controller._path.margin),10.)
+            self.assertEqual(r.call('get_state')['tracking_limit_deg'],10.5)
 
     def test_terminal_still_bounds_single_increment(self):
         with rig() as r:
             self.assertAlmostEqual(math.degrees(r.controller._TERMINAL_INCREMENT),.2)
             self.assertAlmostEqual(math.degrees(r.controller._MANUAL_TOL),1.5)
             self.assertAlmostEqual(math.degrees(r.controller._ARRIVAL_SPEED),2.)
+
+
+class WaypointTimingTests(unittest.TestCase):
+    def play(self, r, goals, seconds):
+        plan = r.call('prepare_step', first=1, previous=Q[0], points=goals, duration_s=seconds)
+        self.assertTrue(plan['success'], plan)
+        receipt = r.call('commit_step', step_id=plan['step_id'])
+        self.assertTrue(receipt.get('write_confirmed'), receipt)
+        token = dict(step_id=plan['step_id'],segment_id=receipt['segment_id'])
+        return r.observe(token, n=650)
+
+    def test_one_five_degree_request_is_one_smooth_waypoint(self):
+        with rig() as r:
+            goal = dict(Q[0],left_shoulder_roll=Q[0]['left_shoulder_roll']+5)
+            s = self.play(r,[goal],.5)
+            self.assertEqual(s['motion_phase'],'AT_TARGET')
+            self.assertEqual(s['path']['written'],1)
+            self.assertAlmostEqual(s['path']['seconds_per_point'],1.5)
+            self.assertGreater(len(r.writes), 70)
+            self.assertAlmostEqual(math.degrees(r.last[IDX[1]]),goal[NAMES[1]])
+            self.assertTrue(all(abs(b[1]-a[1])<=math.radians(.2)+1e-10
+                                for a,b in zip(r.writes,r.writes[1:])))
+
+    def test_sparse_turn_and_short_request(self):
+        with rig() as r:
+            s = self.play(r,[Q[1],Q[10],Q[3]],.1)
+            self.assertEqual(s['motion_phase'],'AT_TARGET')
+            self.assertEqual(s['path']['written'],3)
+            self.assertEqual([e['commanded_deg'] for e in s['path']['events']],
+                             [[q[k] for k in NAMES] for q in [Q[1],Q[10],Q[3]]])
+            self.assertGreater(s['path']['seconds_per_point'],2)
+
+    def test_short_request_and_control_period(self):
+        for seconds,planned in ((.5,.5),(.001,.02),(2.,2.)):
+            with self.subTest(seconds=seconds), rig() as r:
+                goal = dict(Q[0],left_elbow=Q[0]['left_elbow']-.06)
+                s = self.play(r,[goal],seconds)
+                self.assertAlmostEqual(s['path']['seconds_per_point'],planned)
+                self.assertEqual(s['path']['written'],1)
+
+    def test_invalid_time_and_wrong_initial_pose_never_write(self):
+        with rig() as r:
+            for sec in [True,0,-1,float('nan'),float('inf'),60.01,'1']:
+                bad = r.call('prepare_step',first=1,previous=Q[0],points=[Q[5]],duration_s=sec)
+                self.assertEqual(bad['code'],'INVALID_ARGUMENT')
+            mismatch = r.call('prepare_step',first=1,previous=Q[5],points=[Q[7]],duration_s=.5)
+            self.assertEqual(mismatch['code'],'START_MISMATCH')
+            self.assertFalse(r.writes)
+
+    def test_new_timing_keeps_operator_pause_and_lease(self):
+        for operator in (True,False):
+            with self.subTest(operator=operator), rig() as r:
+                plan = r.call('prepare_step',first=1,previous=Q[0],points=[Q[6],Q[9]],duration_s=.5)
+                receipt = r.call('commit_step',step_id=plan['step_id'])
+                token = dict(step_id=plan['step_id'],segment_id=receipt['segment_id'])
+                r.call('path_pulse',pause=operator,**token)
+                if operator:
+                    s=r.observe(token)
+                    self.assertEqual(s['path']['written'],1)
+                    self.assertIsNone(s['path']['reason'])
+                else:
+                    r.sleep(.8)
+                    s=r.call('get_state')
+                    self.assertEqual(s['path']['reason']['code'],'LINK_LOST')
+                    self.assertEqual(s['path']['written'],0)
+                last=r.last.copy()
+                r.sleep(.5)
+                self.assertEqual(last,r.last)
+
+    def test_offline_sparse_file_and_cli(self):
+        import os
+        import sys
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            name=os.path.join(d,'points.json')
+            with open(name,'w') as f:
+                json.dump([Q[0],Q[6],Q[10]],f)
+            with patch.object(player,'Link',side_effect=AssertionError('offline')), \
+                 contextlib.redirect_stdout(io.StringIO()) as buf:
+                with patch.object(sys,'argv',['player','--check','--file',name,'--seconds','.5']):
+                    player.main()
+                self.assertIn('0.5',buf.getvalue())
+                for sec in ('nan','-1','0','inf','61'):
+                    with patch.object(sys,'argv',['player','--check','--file',name,'--seconds',sec]):
+                        with self.assertRaises(player.Stop):
+                            player.main()

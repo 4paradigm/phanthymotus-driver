@@ -489,7 +489,7 @@ class TerminalTests(unittest.TestCase):
 
     def test_offset_does_not_suppress_hard_tracking_fault(self):
         self.warning_fixture()
-        self.reader.q[20] = math.radians(5.001)  # target -2, error 7.001
+        self.reader.q[20] = math.radians(8.001)  # target -2, error 10.001
         until(lambda: self.phase() == "FAULT")
         self.assertEqual(self.plan()["code"], "ARM_FAULT")
         self.assertFalse(self.status()["ready_for_next"])

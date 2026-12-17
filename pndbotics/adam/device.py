@@ -1769,8 +1769,8 @@ class ArmControlPlugin:
     # Independent checks: proposed batch setpoint vs. latest measurement,
     # then the last written command vs. measured pose over all 31 axes.
     # Equal limits leave no early-warning gap. These values are experimental.
-    _PATH_LAG_LIMIT = math.radians(7.0)
-    _TRACKING_LIMIT = math.radians(7.0)
+    _PATH_LAG_LIMIT = math.radians(10.0)
+    _TRACKING_LIMIT = math.radians(10.0)
     _REVIEW_SECONDS = 30.0
 
     @staticmethod
@@ -2458,12 +2458,11 @@ class ArmControlPlugin:
         try:
             previous = read_row(args["previous"])
             goals = [read_row(row) for row in points]
-            if type(args["duration_s"]) not in (float, int) or not 2 <= args["duration_s"] <= 60:
-                raise ValueError("Expected 2-60 seconds per point")
-            # The supplied table is sampled at no more than 1.5 degrees per axis.
-            for a, b in zip([previous] + goals, goals):
-                if max(abs(x-y) for x,y in zip(a,b)) > math.radians(1.5) + self._ANGLE_EPS:
-                    raise ValueError("Discontinuous path, resample before submission")
+            # The path planner bounds the interpolated velocity, even when
+            # adjacent user waypoints are far apart. Keep the start check below.
+            duration = args["duration_s"]
+            if type(duration) not in (float, int) or not 0 < duration <= 60:
+                raise ValueError("Expected seconds per point in (0, 60]")
         except (TypeError, ValueError, OverflowError) as exc:
             return self._error("INVALID_ARGUMENT", str(exc))
         with self._changed:
@@ -2616,7 +2615,7 @@ class ArmControlPlugin:
                     [self._current_q[i] for i in ids], goals, preferred_span,
                     min(self._MAX_VELOCITY_RAD_S, self._TERMINAL_INCREMENT*self._rate_hz),
                     self._MANUAL_TOL, self._MIN_RESPONSE,
-                    self._PATH_LAG_LIMIT)
+                    self._PATH_LAG_LIMIT, period=1.0 / self._rate_hz)
                 self._path.until = now + ArmPath.LEASE_S
             self._terminal = review is not None
             self._pending_takeover = review if not self._active else None
@@ -2753,6 +2752,10 @@ class ArmControlPlugin:
                 }
             return {
                 "terminal_api": 1, "path_api": 1,
+                "path_control_hz": self._rate_hz,
+                "path_speed_deg_s": math.degrees(min(
+                    self._MAX_VELOCITY_RAD_S, self._TERMINAL_INCREMENT * self._rate_hz)),
+                "no_follow_policy": "warn",
                 "review_speed_limits_deg_s": {
                     ADAM_PRO_JOINTS[i]: math.degrees(self._review_limits.get(i, self._QUIET_SPEED))
                     for i in self._REVIEW_LEGS

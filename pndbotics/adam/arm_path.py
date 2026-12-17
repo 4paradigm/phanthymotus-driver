@@ -10,7 +10,7 @@ class ArmPath:
     _ANGLE_EPS = 1.e-12  # Radian subtraction at the inclusive boundary.
 
     def __init__(self, token, first, names, indices, start, actual, goals, seconds,
-                 speed, tol, response, margin):
+                 speed, tol, response, margin, period=.02):
         self.token = token
         self.first = first
         self.names = names
@@ -41,7 +41,9 @@ class ArmPath:
         # In Bezier form the three derivative controls are m0, 3*d-m0-m1,
         # m1. Their magnitudes are bounded by 3*abs(d).
         peak = max(abs(d) for step in delta for d in step)
-        self.dt = max(seconds, 3 * peak / speed)
+        # At most one waypoint per control tick. A large displacement
+        # lengthens the interpolation instead of causing a setpoint jump.
+        self.dt = max(seconds, 3 * peak / speed, period)
         self.duration = self.dt * len(goals)
 
     @property
@@ -109,7 +111,7 @@ class ArmPath:
                        and requested*err > 0 and abs(requested) >= self.response
                        and travel*math.copysign(1., requested) < self.response)
             self.streak[j] = self.streak[j] + 1 if lagging else 0
-            if self.streak[j] >= 2:
+            if self.streak[j] == 2:
                 missing.append(name)
         def degrees(row):
             return [round(math.degrees(v), 5) for v in row]
@@ -117,7 +119,9 @@ class ArmPath:
                                 commanded_deg=degrees(target), measured_deg=degrees(pos),
                                 error_deg=degrees(abs(a-b) for a,b in zip(target, pos))))
         if missing:
-            self.reason = dict(code='NO_FOLLOW', joints=missing)
+            # Diagnostic at the start of each streak. This is independent
+            # of PATH_LAG, the whole-body tracking fault and end review.
+            self.events[-1]['warning'] = dict(code='NO_FOLLOW', joints=missing)
 
     def report(self):
         count = len(self.events)
