@@ -41,13 +41,20 @@ newest pose, so every reading is averaged rather than sampled.
 - Only `vx`/`vy`/`wz` are declared. The node also fills `vz`/`wx`/`wy`; they are
   published as `null` until they have been measured against a known trajectory
   on the robot.
+- `frame: body` assumes the node's `child_frame_id` is the A3 body frame with x
+  forward and y left. **Not yet verified on the robot**: check it with a
+  tape-measured straight walk and a turn in place (README_dev.md "Verifying
+  `frame`") and record the result here.
 - `pose` is dead reckoning from wherever the node started (`pose_drift`:
   `unbounded`), in the node's own frame (`vendor.frame_id`). It is not a map
   pose; `controlled_spatial` is the card for that.
-- `stamp_ms` is the host receive time (`timing.stamp_source: received`). navi
-  trusts a declared stamp against its own clock, and the robot's clock is not
-  known to be synchronised with the host. The robot's stamp and its offset are
-  reported in `vendor.source_stamp_ms` and `vendor.stamp_skew_ms`.
+- `stamp_ms` follows `common.odom.resolve_stamp_ms`. The robot's own stamp is
+  quoted when it is a plausible wall clock within 2 s of the host's, so a
+  reading delayed in transport keeps its true age; otherwise the host receive
+  time is published. `vendor.stamp_source`, `vendor.stamp_reason` and
+  `vendor.stamp_skew_ms` say which one arrived. Because the source is decided
+  per reading, the interface declares no `timing`; navi then ages samples by
+  its own receipt time and says so in `degraded`.
 
 The subscription is shared with `loco`, which reads the same topic to confirm
 relative turns; it exists when either card is enabled.

@@ -6,14 +6,17 @@ faster than a card needs, so every reading is buffered and one sample is emitted
 per publish interval with the window's mean twist and the newest pose — the
 "average, do not pick" rule of README_dev.md "Robot Odometry (motus.odom/1)".
 
-The consumer this is shaped for is ActuCore's ``navi`` card
-(``actucore/plugins/navi``): it reads vx/vy/wz from a ``state/odom`` topic for
-stuck detection and self-motion compensation, and judges each sample's age by
-``stamp_ms`` against its own clock.
+One consumer is ActuCore's ``navi`` card (``actucore/plugins/navi``), which reads
+vx/vy/wz from a ``state/odom`` topic for stuck detection and self-motion
+compensation.
 
 Only vx/vy/wz are declared. They are the axes this leg odometry is used for
 (walking and turning); vz, wx and wy are published as null until they have been
-measured against a known trajectory on the robot.
+measured against a known trajectory on the robot. The body frame itself still
+has to be checked the same way: nav_msgs/Odometry states the twist in
+``child_frame_id``, and that this is the A3's body frame with x forward and y
+left is an assumption until a tape-measured walk and a turn in place confirm the
+axis signs (README_dev.md, "Verifying `frame`").
 """
 
 from __future__ import annotations
@@ -30,8 +33,6 @@ DEFAULT_RATE_HZ = 10.0
 # Same orientation envelope as LocoOdometry.from_odometry in device.py.
 MIN_QUAT_NORM_SQ = 0.9
 MAX_QUAT_NORM_SQ = 1.1
-# A robot stamp below this is a boot-relative clock, not a wall clock.
-MIN_WALL_CLOCK_MS = 1_000_000_000_000
 
 
 def _finite(*values) -> bool:
@@ -47,15 +48,14 @@ class LegOdometryStream:
         self.enabled = bool(config.get("enabled"))
         rate_hz = float(config.get("rate_hz") or 0)
         self.rate_hz = rate_hz if rate_hz > 0 else DEFAULT_RATE_HZ
+        # No `timing` is declared: which clock a sample quotes is decided per
+        # reading by resolve_stamp_ms, so one fixed stamp_source would be wrong
+        # for some of them.
         self.interface = odom_format.build_interface(
             provides=list(AXES), rate_hz=self.rate_hz,
             # Legged dead reckoning: good for "how far since a moment ago",
             # useless as an absolute position.
-            pose_drift="unbounded",
-            # stamp_ms is the host receive time. navi trusts a declared stamp
-            # against its own clock and drops future-stamped samples, and the
-            # robot's clock is not known to be synchronised with the host.
-            timing={"stamp_source": "received"})
+            pose_drift="unbounded")
         self._lock = threading.Lock()
         self._burst = []
         self._latest = None
@@ -85,7 +85,11 @@ class LegOdometryStream:
         norm_sq = w * w + qx * qx + qy * qy + qz * qz
         if not MIN_QUAT_NORM_SQ <= norm_sq <= MAX_QUAT_NORM_SQ:
             return False
-        received_ms = int(time.time() * 1000)
+        # Quote the robot's stamp when it is a plausible wall clock close to
+        # ours, so a reading delayed in transport keeps its true age; otherwise
+        # publish the arrival time. Either way the provenance says which.
+        stamp_ms, provenance = odom_format.resolve_stamp_ms(
+            vendor_ms=source_stamp_ms, received_ms=int(time.time() * 1000))
         with self._lock:
             # Unmeasured axes stay None: zero would claim the robot measured no
             # vertical motion, roll rate or pitch rate.
@@ -93,7 +97,7 @@ class LegOdometryStream:
             self._latest = {"pose": (x, y, z), "q": (w, qx, qy, qz), "norm_sq": norm_sq,
                             "frame_id": header.frame_id,
                             "child_frame_id": msg.child_frame_id,
-                            "stamp_ms": received_ms, "source_stamp_ms": source_stamp_ms}
+                            "stamp_ms": stamp_ms, "provenance": provenance}
         return True
 
     def sample(self):
@@ -111,14 +115,6 @@ class LegOdometryStream:
         norm_sq = latest["norm_sq"]
         yaw = math.atan2(2 * (w * qz + qx * qy), norm_sq - 2 * (qy * qy + qz * qz))
         x, y, z = latest["pose"]
-        # The robot's own stamp is reported for diagnostics only: how far its
-        # clock sits from ours is worth knowing before anyone quotes it.
-        source_ms = latest["source_stamp_ms"]
-        if source_ms >= MIN_WALL_CLOCK_MS:
-            clock = {"source_stamp_ms": source_ms,
-                     "stamp_skew_ms": latest["stamp_ms"] - source_ms}
-        else:
-            clock = {"source_stamp_ms": None, "stamp_skew_ms": None}
         self._last_sample = odom_format.build_sample(
             stamp_ms=latest["stamp_ms"],
             twist=odom_format.mean_twist(burst),
@@ -129,8 +125,7 @@ class LegOdometryStream:
                     "child_frame_id": latest["child_frame_id"],
                     # How many raw readings the mean came from.
                     "samples": len(burst),
-                    "stamp_source": "received",
-                    **clock})
+                    **latest["provenance"]})
         return self._last_sample
 
     def last_sample(self):
