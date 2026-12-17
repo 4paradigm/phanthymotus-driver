@@ -434,3 +434,88 @@ def test_loco_reports_a_continuous_move_as_moving():
     assert plugin.is_moving() is True
     plugin.dispatch("stop_move", {})
     assert plugin.is_moving() is False
+
+
+# ── step limit baseline, watchdog, review follow-ups ─────────────────────────
+
+def test_the_first_command_after_start_is_step_limited_from_zero():
+    proxy = FakeProxy()
+    card = _started(proxy=proxy)
+    _send(card, [loco_servo.VX_LIMIT, 0, 0, 0, 0, loco_servo.WZ_LIMIT])
+    vx, _, wz = proxy.moves[-1]
+    assert vx == pytest.approx(loco_servo.VX_STEP)
+    assert wz == pytest.approx(loco_servo.WZ_STEP)
+
+
+def test_resume_after_pause_ramps_up_from_zero_not_the_old_speed():
+    proxy = FakeProxy()
+    card = _started(proxy=proxy)
+    for seq in range(1, 6):
+        _send(card, [0.5, 0, 0, 0, 0, 0], seq=seq)
+    assert proxy.moves[-1][0] == pytest.approx(0.5)
+    card.dispatch("pause", {})
+    card.dispatch("resume", {})
+    _send(card, [0.5, 0, 0, 0, 0, 0], seq=6)
+    assert proxy.moves[-1][0] == pytest.approx(loco_servo.VX_STEP)
+
+
+def test_an_unconfirmed_stop_keeps_the_old_baseline():
+    proxy = FakeProxy(stop_ret=3104)
+    card = _started(proxy=proxy)
+    for seq in range(1, 6):
+        _send(card, [0.5, 0, 0, 0, 0, 0], seq=seq)
+    card.dispatch("pause", {})
+    card.dispatch("resume", {})
+    _send(card, [0.5, 0, 0, 0, 0, 0], seq=6)
+    # The dog may still be moving at 0.5, so it is not forced back to 0.1.
+    assert proxy.moves[-1][0] == pytest.approx(0.5)
+
+
+def test_after_a_refused_stretch_the_stream_ramps_up_from_zero():
+    proxy = FakeProxy()
+    state = FakeState(code=DAMPING)
+    card = _started(proxy=proxy, state=state)
+    for seq in range(1, 4):
+        _send(card, [0.5, 0, 0, 0, 0, 0], seq=seq)
+    state.code = AGILE
+    _send(card, [0.5, 0, 0, 0, 0, 0], seq=4)
+    assert proxy.moves == [(pytest.approx(loco_servo.VX_STEP), 0.0, 0.0)]
+
+
+def test_a_silent_stream_trips_the_watchdog_into_a_stop():
+    proxy = FakeProxy()
+    card = _started(proxy=proxy)
+    _send(card, [0.05, 0, 0, 0, 0, 0])
+    stops = proxy.stops
+    time.sleep((loco_servo.WATCHDOG_MS + 80) / 1000.0)
+    card._tick()
+    assert proxy.stops == stops + 1
+    assert card.dispatch("info", {})["holds"] >= 1
+
+
+def test_repeated_stop_failures_do_not_flood_the_log(capsys):
+    proxy = FakeProxy(move_ret=3104, stop_ret=3104)
+    card = _started(proxy=proxy)
+    capsys.readouterr()
+    for seq in range(1, 51):
+        _send(card, [0.05, 0, 0, 0, 0, 0], seq=seq)
+    out = capsys.readouterr().out
+    assert card.dispatch("info", {})["stop_failures"] == 50
+    assert out.count("StopMove 未被确认") == 1
+
+
+def test_config_is_not_offered_as_a_tool_action_but_still_works():
+    card = _card()
+    enum = card.get_tool()["inputSchema"]["properties"]["action"]["enum"]
+    assert "config" not in enum
+    assert card.dispatch("config", {"rotate_only": True})["ok"] is True
+
+
+def test_a_new_session_clears_the_previous_sdk_error_count():
+    proxy = FakeProxy(move_ret=3104)
+    card = _started(proxy=proxy)
+    _send(card, [0.05, 0, 0, 0, 0, 0])
+    card.dispatch("stop", {})
+    proxy.move_ret = 0
+    card.dispatch("start", {"input_topic": "/actucore/navi/cmd"})
+    assert card.dispatch("info", {})["sdk_errors"] == 0

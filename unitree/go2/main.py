@@ -105,6 +105,8 @@ class Go2DeviceBundle:
                     plugins_cfg["loco_servo"], namespace, executor, rpc_proxy,
                     loco_plugin=loco, state_source=loco_state))
                 print("[bundle] LocoServoPlugin loaded")
+        elif plugins_cfg.get("loco_servo", {}).get("enabled", False):
+            print("[bundle] LocoServoPlugin skipped: it needs loco enabled")
 
         if plugins_cfg.get("obstacles_avoid", {}).get("enabled", False):
             from device import ObstaclesAvoidPlugin

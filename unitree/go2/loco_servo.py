@@ -22,7 +22,6 @@ message stays 0 on current firmware and says nothing. The reading comes from
 from __future__ import annotations
 
 import json
-import math
 import threading
 import time
 
@@ -52,6 +51,9 @@ FOOTPRINT_FRONT = 0.700 / 2.0
 FOOTPRINT_REAR = 0.700 / 2.0
 FOOTPRINT_HEIGHT = 0.400
 
+# Rate and freshness bounds are carried over from unitree/r1/loco_servo.py and
+# estimated for Go2, not measured on it. At the 0.8 m/s cap the 300 ms
+# watchdog is about 24 cm of travel before the chassis is told to stop.
 DEFAULT_EXPECTED_HZ = 10.0
 MAX_HZ = 20.0
 WATCHDOG_MS = 300
@@ -69,7 +71,8 @@ MOVABLE_FSM = {
     2007: "dodge_avoid",
     2010: "classic",
 }
-# A state reading older than this is no reading.
+# A state reading older than this is no reading. Estimated, as above;
+# rt/sportmodestate normally arrives far faster than this.
 STATE_MAX_AGE_S = 1.0
 
 AXIS_NAMES = ["vx", "vy", "vz", "wx", "wy", "wz"]
@@ -160,6 +163,9 @@ class LocoServoPlugin:
         self._stop_failures = 0
         self._last_command = None
         self._posture_error = ""
+        # True once a stop is confirmed and no Move has been sent since: the
+        # chassis is at rest, so the step limit must count from zero.
+        self._stopped = True
 
         if loco_plugin is not None:
             loco_plugin.attach_servo(self)
@@ -179,7 +185,7 @@ class LocoServoPlugin:
                 "type": "object",
                 "properties": {
                     "action": {"type": "string", "enum": [
-                        "start", "stop", "pause", "resume", "info", "config"]},
+                        "start", "stop", "pause", "resume", "info"]},
                     "input_topic": {"type": "string",
                                     "description": "control/velocity 指令流话题"},
                 },
@@ -329,8 +335,14 @@ class LocoServoPlugin:
             self._input_topic = topic
             self._running = True
             self._paused = False
+            # Without a baseline the sink passes the first command unclamped,
+            # so a fresh session could start at the full speed cap.
+            self._sink.rebase([0.0] * 6)
+            self._stopped = True
             self._applied = self._holds = self._refused = 0
-            self._stop_failures = 0
+            self._stop_failures = self._sdk_errors = 0
+            self._last_ret = 0
+            self._posture_error = ""
             try:
                 self._open(topic)
             except Exception as exc:                          # noqa: BLE001
@@ -382,6 +394,7 @@ class LocoServoPlugin:
             self._paused = bool(paused)
             if paused:
                 self._hold()
+            self._settle_baseline()
             return {"state": self._state_name(), "input": self._input_topic}
 
     def pause_for_explicit_command(self, reason=""):
@@ -391,6 +404,7 @@ class LocoServoPlugin:
                 return False
             self._paused = True
             self._hold()
+            self._settle_baseline()
         print(f"[loco_servo] paused by explicit loco command: {reason}", flush=True)
         return True
 
@@ -424,16 +438,9 @@ class LocoServoPlugin:
                 command = json.loads(message.data)
             except (TypeError, ValueError):
                 return          # one bad frame must not take the stream down
-            values = command.get("values") if isinstance(command, dict) else None
-            if isinstance(values, (list, tuple)) and any(
-                    isinstance(v, (int, float)) and not math.isfinite(v)
-                    for v in values):
-                self._last_command = {"verdict": "REJECTED",
-                                      "reason": "values must be finite",
-                                      "at": time.time()}
-                return
             self._last_command = None
             outcome = sink.submit(command)
+            self._settle_baseline()
             if self._last_command is None and outcome is not None:
                 self._last_command = {
                     "verdict": str(getattr(outcome.verdict, "name", outcome.verdict)),
@@ -445,6 +452,18 @@ class LocoServoPlugin:
         with self._lock:
             if self._sink is not None and self._running and not self._paused:
                 self._sink.tick()
+                self._settle_baseline()
+
+    def _settle_baseline(self):
+        """Count the next step from zero once the chassis is confirmed at rest.
+
+        Called after submit/tick return, never inside them: a submit records
+        the values it applied when it finishes, which would overwrite a rebase
+        made from within _apply. A refused command is recorded the same way,
+        though nothing moved.
+        """
+        if self._stopped and self._sink is not None:
+            self._sink.rebase([0.0] * 6)
 
     def _posture_problem(self):
         if not self._require_standing:
@@ -490,6 +509,7 @@ class LocoServoPlugin:
             reason = f"Move returned {ret}"
         if ret == 0:
             self._applied += 1
+            self._stopped = False
             if self._sdk_errors:
                 print(f"[loco_servo] SDK 恢复接受指令（此前拒绝 {self._sdk_errors} 条）",
                       flush=True)
@@ -518,14 +538,21 @@ class LocoServoPlugin:
                 return
             self._holds += 1
             if self._dry_run:
+                self._stopped = True
                 return
             try:
                 ret = self._proxy.StopMove()
             except Exception as exc:                          # noqa: BLE001
                 print(f"[loco_servo] StopMove raised: {exc}", flush=True)
                 ret = None
-            if ret != 0:
+            if ret == 0:
+                self._stopped = True
+            else:
+                # Not confirmed: the chassis may still be at the last commanded
+                # speed, so the step baseline stays where it was.
                 self._stop_failures += 1
                 self._last_ret = ret
-                print(f"[loco_servo] StopMove 未被确认（第 {self._stop_failures} 次）："
-                      f"ret={ret}", flush=True)
+                # Reachable once per command when every Move fails too.
+                if self._stop_failures == 1 or self._stop_failures % 100 == 0:
+                    print(f"[loco_servo] StopMove 未被确认（第 {self._stop_failures} 次）："
+                          f"ret={ret}", flush=True)
