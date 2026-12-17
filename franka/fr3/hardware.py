@@ -19,6 +19,7 @@ JOINT_LOWER = (-2.9007, -1.8361, -2.9007, -3.077, -2.8763, 0.4398, -3.0508)
 JOINT_UPPER = (2.9007, 1.8361, 2.9007, -0.1169, 2.8763, 4.6216, 3.0508)
 JOINT_MARGIN = 0.01
 MAX_JOINT_SPEED_RAD_S = math.radians(10)
+DEFAULT_GRIPPER_SPEED_M_S = 0.02
 TERMINAL_STATUSES = frozenset(("succeeded", "cancelled", "failed", "rejected"))
 
 

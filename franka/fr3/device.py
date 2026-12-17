@@ -976,10 +976,12 @@ def build_plugins(config, namespace, ros2, access_configured=None):
     from franka.fr3.arm_ip_sync import ControllerConfiguration
     from franka.fr3.camera import ExtCameraPlugin
     from franka.fr3.gripper import GripperPlugin
+    from franka.fr3.gripper_hardware import GripperSession
     from franka.fr3.pnp_remote_teleop import PnpRemoteTeleopPlugin
     from franka.fr3.servo import FrankaServoPlugin
     if access_configured is None:
         from franka.fr3.arm_ip_sync import access_configured
+    gripper_manager = SessionManager(session_factory=GripperSession)
     if not access_configured():
         # Without a trusted PNP controller nothing can verify which address is
         # which arm, and every motion card would refuse to move. Run the cards
@@ -994,9 +996,10 @@ def build_plugins(config, namespace, ros2, access_configured=None):
         sensor = FrankaPlugin(standalone, namespace, ros2)
         controller = JointControlPlugin(standalone, namespace, ros2,
             manager=sensor._manager, discovery=sensor._discovery)
-        gripper = GripperPlugin(standalone, namespace, ros2, discovery=sensor._discovery)
+        gripper = GripperPlugin(standalone, namespace, ros2, discovery=sensor._discovery,
+                               manager=gripper_manager)
         servo = FrankaServoPlugin(standalone, namespace, ros2, manager=sensor._manager,
-                                  gripper_manager=gripper._manager)
+                                  gripper_manager=gripper_manager)
         return [sensor, controller, gripper,
                 ExtCameraPlugin(config.get("ext_camera", {}), namespace, ros2),
                 PnpRemoteTeleopPlugin(), servo]
@@ -1006,15 +1009,15 @@ def build_plugins(config, namespace, ros2, access_configured=None):
     sensor = PnpJointStatesPlugin(config, namespace, ros2, controller_configuration)
     controller = JointControlPlugin(config, namespace, ros2,
         manager=sensor._manager, discovery=sensor._discovery, controller_configuration=controller_configuration)
-    gripper = GripperPlugin(config, namespace, ros2, discovery=sensor._discovery,
+    gripper = GripperPlugin(config, namespace, ros2, discovery=sensor._discovery, manager=gripper_manager,
                            controller_configuration=controller_configuration)
     controller._arm_ip_peer = gripper
     gripper._arm_ip_peer = controller
     camera = ExtCameraPlugin(config.get("ext_camera", {}), namespace, ros2)
-    pick = PickPlacePlugin(config, sensor._manager, camera, ros2, gripper_manager=gripper._manager,
+    pick = PickPlacePlugin(config, sensor._manager, camera, ros2, gripper_manager=gripper_manager,
                            controller_configuration=controller_configuration, acquire_gripper=gripper.acquire_for_vision)
     servo = FrankaServoPlugin(config, namespace, ros2, manager=sensor._manager,
-                              gripper_manager=gripper._manager,
+                              gripper_manager=gripper_manager,
                               controller_configuration=controller_configuration)
 
     return [controller_configuration, sensor, controller, gripper, camera, pick,

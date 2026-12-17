@@ -23,18 +23,24 @@ closure in `[0, 1]`) and publishes matching `state/joint` feedback on
 - **Operator confirmation**: `start` requires `confirm_motion: true`.
 - **Joint speed and resources**: Servo uses the same 10°/s arm speed ceiling
   and the same `arm` resource as the existing FR3 joint and gripper cards.
-- **Arm-only configuration**: Set `servo.gripper: false` in the driver configuration
-  to advertise seven arm joints without a Franka Hand axis.
+- **Driver configuration**: In `config.yaml`, set `servo.gripper: false` for
+  seven arm joints without a Franka Hand axis. `servo.expected_hz` sets the
+  nominal rate used for the per-frame step limit. The servo also limits each
+  applied step by the actual elapsed time between accepted frames.
 - **Safety chain & 200 ms watchdog**: Every incoming command passes through
   `common.control.ControlSink` (freshness, arbitration, step clamping, and hard
   joint limits) before handoff to the native 1 kHz jerk-limited `libfranka`
   tracker (`SERVO_START`/`SERVO_TARGET`). Silence beyond `200 ms` smoothly
   decelerates and holds the arm without overshoot; `pause`/`resume` and interrupt
   hooks (`on_interrupt_motion`, `on_interrupt_all`) emit explicit transition logs.
-- **Timing budget**: Keep the command producer and driver clocks synchronized.
+- **Timing budget**: These are initial FR3 timing estimates based on the
+  RM75 and Tianyi continuous-control defaults. Keep the clocks synchronized.
   Observe the command age, source observation age and accepted frame spacing
   during commissioning. The card rejects timestamps more than 50 ms ahead,
   rejects observations older than 300 ms, and caps command TTL at 200 ms.
+- **Partial command**: Arm and Hand have separate native channels. If the
+  Hand accepts a target and the arm target fails after the available native
+  retry, the card stops both channels and requires resume from fresh feedback.
 - **Busy Hand**: If a frame requests a different gripper width while the Hand
   has a move in flight, the card rejects that frame before submitting an arm
   target. A later fresh frame can submit the new width once the Hand is ready.

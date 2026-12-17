@@ -159,6 +159,19 @@ class FrankaServoTests(unittest.TestCase):
             self.plugin._send_arm_target(sink, session, "active", target)
         self.assertEqual(session.send_servo_target.call_count, 1)
 
+    def test_short_frame_interval_clamps_joint_speed_instead_of_rejecting(self):
+        self.assertEqual(self.plugin.dispatch("start", {
+            "input_topic": "/vla/control/joint", "confirm_motion": True,
+            "robot_ip": "172.16.0.3",
+        })["state"], "running")
+        self.plugin.ingest(make_command(self.clock, self.measured_state, seq=1))
+        self.clock.advance(27)
+        target = list(self.measured_state)
+        target[0] += 0.02
+        outcome = self.plugin.ingest(make_command(self.clock, target, seq=2))
+        self.assertEqual(outcome.verdict, Verdict.CLAMPED)
+        self.assertAlmostEqual(self.applied[-1][0][0], hardware.MAX_JOINT_SPEED_RAD_S * 0.027)
+
     def test_watchdog_escalation_does_not_hold_the_command_lock_during_stop(self):
         entered = threading.Event()
         release = threading.Event()
@@ -459,6 +472,7 @@ class FrankaServoTests(unittest.TestCase):
             "robot_mode": 1,
             "control_ready": True,
             "control_error": None,
+            "timestamp_ms": 1000,
         }
         session._send_locked = sent_lines.append
 
@@ -698,6 +712,24 @@ class FrankaServoTests(unittest.TestCase):
         self.assertEqual(rej_dispatch.verdict, Verdict.REJECTED)
         self.assertIn("disconnected during command", rej_dispatch.reason.lower())
         self.assertEqual(len(arm_sess.targets), 1)
+
+        grip_sess.fail_command = False
+        arm_sess.send_servo_target = mock.Mock(side_effect=RuntimeError("Arm pipe failed"))
+        grip_sess.stop_gripper = mock.Mock()
+        arm_sess.stop_motion = mock.Mock()
+        clock.advance(33)
+        rejected = ok_plugin.ingest(make_command(clock, q_cmd_fail, seq=4))
+        self.assertEqual(rejected.verdict, Verdict.REJECTED)
+        self.assertIn("after Hand submission", rejected.reason)
+        self.assertEqual(ok_plugin.dispatch("info", {})["state"], "paused")
+        with ok_plugin._lock:
+            worker = ok_plugin._abort_worker
+        if worker is not None:
+            worker.join(1)
+        grip_sess.stop_gripper.assert_called_once()
+        arm_sess.stop_motion.assert_called_once()
+        self.assertIsNone(ok_plugin.ingest(make_command(clock, q_cmd_fail, seq=5)))
+        self.assertEqual(ok_plugin.dispatch("resume", {})["state"], "running")
 
     def test_resume_rejects_commands_stamped_before_resume(self):
         started = self.plugin.dispatch(
@@ -1186,6 +1218,12 @@ class FrankaServoTests(unittest.TestCase):
         self.assertEqual(grip.stops, 3)
 
     def test_stop_cancels_in_flight_start_without_waiting_for_baseline_timeout(self):
+        self._check_interrupt_cancels_start("stop")
+
+    def test_pause_cancels_in_flight_start_without_waiting_for_baseline_timeout(self):
+        self._check_interrupt_cancels_start("pause")
+
+    def _check_interrupt_cancels_start(self, action):
         class SlowArmSession:
             def snapshot(self):
                 return {"connected": False}
@@ -1226,13 +1264,14 @@ class FrankaServoTests(unittest.TestCase):
         t.start()
         self.assertTrue(mgr.acquired.wait(1.0))
         t0 = time.monotonic()
-        stop_res = plugin.dispatch("stop", {})
+        stop_res = plugin.dispatch(action, {})
         elapsed = time.monotonic() - t0
         self.assertEqual(stop_res["state"], "idle")
         self.assertLess(elapsed, 0.5)
         t.join(timeout=1.0)
         self.assertFalse(t.is_alive())
         self.assertTrue(mgr.released.wait(1.0))
+        self.assertEqual(start_result[0]["state"], "idle")
 
 
 if __name__ == "__main__":
