@@ -6,12 +6,15 @@ from __future__ import annotations
 import json
 import math
 import os
+import queue
 import struct
 import threading
 import time
 from array import array
+from uuid import uuid4
 
 from basic_server import BasicServerClient
+from common.snapshot_archive import CompletionGate, acp_notify
 from common.vendor_runtime import action_schema, jsonable, tool
 
 
@@ -108,6 +111,7 @@ class M20Nodes:
         self.native_velocity_command = 25
         self._motion_condition = threading.Condition(threading.Lock())
         self._motion_command = None
+        self._navigation_active = False
         self._motion_shutdown = False
         self.motion_event_topic = f"/{namespace}/lynx_m20/motion_events"
         self.motion_event_pub = self.core.create_publisher(String, self.motion_event_topic, 50)
@@ -322,6 +326,8 @@ class M20Nodes:
         with self._motion_condition:
             if self._motion_shutdown:
                 raise RuntimeError("Driver is stopping")
+            if self._navigation_active:
+                raise ValueError("Navigation owns the base. Cancel navigation before streaming velocity.")
             previous_command = self._motion_command
             previous = previous_command["motion"] if previous_command else None
             if previous_command:
@@ -793,25 +799,229 @@ class M20DevicePlugin:
         return self.nodes.native.request(1101, 6, items)
 
 
+class _NavigationId(str):
+    __slots__ = ()
+    response_mark = "navigation_admitted"
+
+
 class M20ProNavigationPlugin:
-    def __init__(self, nodes): self.nodes = nodes
+    GOAL_TIMEOUT = 180
+    ACTIONS = {
+        "goal": (["x", "y", "z", "yaw", "point_type", "gait", "speed", "reverse",
+                  "avoid_obstacles", "autonomous", "confirm"], "在已定位的地图上前往目标点，可能自动起立"),
+        "cancel": ([], "取消当前导航任务"),
+        "status": ([], "查询当前导航任务状态"),
+        "localize": (["x", "y", "z", "yaw", "confirm"], "按机器人在当前地图中的实际位姿初始化定位"),
+    }
+    PROPERTIES = {
+        "x": {"type": "number", "description": "地图 X 坐标，米"},
+        "y": {"type": "number", "description": "地图 Y 坐标，米"},
+        "z": {"type": "number", "default": 0, "description": "地图 Z 坐标，米"},
+        "yaw": {"type": "number", "description": "地图坐标系航向角，弧度"},
+        "point_type": {"type": "integer", "enum": [0, 1, 3], "default": 1,
+                       "description": "0 过渡点，1 任务点，3 充电点（自动进桩）"},
+        "gait": {"type": "string", "enum": ["agile_flat", "agile_stairs"], "default": "agile_flat"},
+        "speed": {"type": "integer", "enum": [0, 1, 2], "default": 1, "description": "0 正常，1 低速，2 高速"},
+        "reverse": {"type": "boolean", "default": False, "description": "倒退行走"},
+        "avoid_obstacles": {"type": "boolean", "default": True, "description": "直线停障或自主避障"},
+        "autonomous": {"type": "boolean", "default": True, "description": "自主导航仅支持敏捷平地和低速，关闭则直线导航"},
+        "confirm": {"type": "boolean", "description": "确认执行导航或重置定位，必须显式为 true"},
+    }
+
+    def __init__(self, nodes):
+        self.nodes = nodes
+        self._lock = threading.Lock()
+        self._goal = None
+        self._gate = CompletionGate()
+        self._stopping = False
+
     def get_tool(self):
-        return tool("navigation", "actuator", "仅 M20 Pro：原生单点导航、取消、状态与定位初始化", action_schema(
-            {"goal": (["x", "y", "yaw"], "下发单点导航"), "cancel": ([], "取消任务"), "status": ([], "查询任务状态"), "localize": (["x", "y", "yaw"], "初始化定位")},
-            {"x": {"type": "number"}, "y": {"type": "number"}, "z": {"type": "number"}, "yaw": {"type": "number"}, "point_type": {"type": "integer"}, "gait": {"type": "string", "enum": ["agile_flat", "agile_stairs"]}, "speed": {"type": "integer", "minimum": 0, "maximum": 2}, "reverse": {"type": "boolean"}, "avoid_obstacles": {"type": "boolean"}, "autonomous": {"type": "boolean"}},
-        ))
+        schema = action_schema(self.ACTIONS, self.PROPERTIES)
+        schema["x-is-dangerous"] = True
+        schema["x-resource"] = ["base", "map"]
+        schema["x-completion"] = {"actions": ["goal"], "timeout": self.GOAL_TIMEOUT + 10}
+        return tool("navigation", "actuator", "仅 M20 Pro：原生单点导航、取消、状态与定位初始化", schema)
+
     def start(self): pass
-    def stop(self): pass
+
+    def stop(self):
+        # Driver shutdown only. Canvas stop is a lifecycle marker.
+        with self._lock:
+            self._stopping = True
+            if self._goal is not None:
+                self._cancel()
+
+    def response_sent(self, action_id):
+        if isinstance(action_id, _NavigationId):
+            self._gate.release(action_id)
+
+    @classmethod
+    def _command(cls, action, args):
+        if args.get("confirm") is not True:
+            raise ValueError(f"{action} requires boolean confirm=true")
+        values = {}
+        for name in cls.ACTIONS[action][0]:
+            prop = cls.PROPERTIES[name]
+            value = args.get(name, prop.get("default"))
+            if prop["type"] == "number":
+                if type(value) not in (int, float) or not math.isfinite(value):
+                    raise ValueError(f"{name} must be a finite number")
+                value = float(value)
+            elif prop["type"] == "boolean":
+                if type(value) is not bool:
+                    raise ValueError(f"{name} must be a boolean")
+            elif type(value) is not type(prop["default"]) or value not in prop["enum"]:
+                raise ValueError(f"Invalid navigation parameter: {name}")
+            values[name] = value
+        items = {"PosX": values["x"], "PosY": values["y"], "PosZ": values["z"]}
+        if action == "localize":
+            return dict(items, Yaw=values["yaw"])
+        if values["autonomous"] and (values["gait"] != "agile_flat" or values["speed"] != 1):
+            raise ValueError("Autonomous navigation requires agile_flat and speed=1")
+        return dict(items, Value=0, MapID=0, AngleYaw=values["yaw"], PointInfo=values["point_type"],
+                    Gait=GAITS[values["gait"]], Speed=values["speed"], Manner=int(values["reverse"]),
+                    ObsMode=int(not values["avoid_obstacles"]), NavMode=int(values["autonomous"]))
+
+    @staticmethod
+    def _items(reply):
+        body = reply.get("PatrolDevice") if isinstance(reply, dict) else None
+        items = body.get("Items") if isinstance(body, dict) else None
+        return items if isinstance(items, dict) else {}
+
+    @classmethod
+    def _result(cls, reply):
+        items = cls._items(reply)
+        code, status = items.get("ErrorCode"), items.get("Status")
+        if type(code) is not int:
+            return "unconfirmed"
+        if code == 0x2302:
+            return "cancelled"
+        if code == 0x2300:
+            return "completed"
+        if code:
+            return "error"
+        if type(status) is not int:
+            return "unconfirmed"
+        return {0: "idle", 1: "undocking", 2: "preparing", 3: "navigating",
+                4: "completed", 5: "docking", 255: "paused"}.get(status, "unconfirmed")
+
+    @classmethod
+    def _ack(cls, reply):
+        code = cls._items(reply).get("ErrorCode")
+        state = "unconfirmed" if type(code) is not int else ("acknowledged" if code == 0 else "error")
+        return {**_state_json_value(reply), "state": state}
+
+    def _release_base(self):
+        with self.nodes._motion_condition:
+            self.nodes._navigation_active = False
+
+    def _status(self):
+        reply = self.nodes.native.request(1007, 1)
+        state = self._result(reply)
+        status = self._items(reply).get("Status")
+        idle = (self._goal is None and type(status) is int and status in (0, 4)
+                and state in ("idle", "completed", "cancelled"))
+        return {**_state_json_value(reply), "state": state, "task_idle": idle}
+
+    def _cancel(self):
+        result = self._ack(self.nodes.native.request(1004, 1))
+        if result["state"] == "acknowledged":
+            if self._goal is not None:
+                self._goal.put(result)
+            else:
+                self._release_base()
+        return result
+
+    def _watch(self, action_id, replies):
+        deadline = time.monotonic() + self.GOAL_TIMEOUT
+        try:
+            while True:
+                reply = replies.get(timeout=max(0, deadline - time.monotonic()))
+                if reply is None:
+                    state, result = "error", {"reason": "connection_lost"}
+                    break
+                if reply["PatrolDevice"]["Type"] == 1004:
+                    state = "cancelled"
+                else:
+                    state = self._result(reply)
+                if state in ("completed", "cancelled", "error"):
+                    result = {"response": _state_json_value(reply)}
+                    break
+        except queue.Empty:
+            state, result = "error", {"reason": "navigation_timeout"}
+        with self._lock:
+            if self._goal is not replies:
+                return  # Submission failed before the MCP caller received an action_id.
+            self.nodes.native.finish_navigation(replies)
+            self._goal = None
+            # Lost TCP or a local timeout cannot prove the planner has stopped.
+            if "response" in result:
+                self._release_base()
+        self._gate.wait(action_id, timeout=3)
+        acp_notify(action_id, state, dict(result, state=state), "navigation", retries=2)
+
+    def _submit(self, items):
+        action_id = _NavigationId(f"m20_navigation_{uuid4().hex}")
+        replies = queue.SimpleQueue()
+        self._gate.open(action_id)
+        self._goal = replies
+        worker = threading.Thread(target=self._watch, args=(action_id, replies),
+                                  name="m20-navigation", daemon=True)
+        try:
+            worker.start()
+            self.nodes.native.send_navigation_goal(items, replies)
+        except Exception:
+            self._gate.close(action_id)
+            self._goal = None
+            if worker.ident is None:
+                self._release_base()
+            replies.put(None)
+            raise
+        return {"state": "accepted", "action_id": action_id}
+
     def dispatch(self, action, args):
         if action in ("start", "info"): return {"state": "ready"}
         if action == "stop": return {"state": "idle"}
-        if action == "cancel": return self.nodes.native.request(1004, 1)
-        if action == "status": return self.nodes.native.request(1007, 1)
-        if action == "localize": return self.nodes.native.request(2101, 1, {"PosX": args["x"], "PosY": args["y"], "PosZ": args.get("z", 0), "Yaw": args["yaw"]})
-        if action != "goal":
+        if action not in self.ACTIONS:
             raise ValueError(f"Unsupported navigation action: {action}")
-        items = {"Value": 0, "MapID": 0, "PosX": args["x"], "PosY": args["y"], "PosZ": args.get("z", 0), "AngleYaw": args["yaw"], "PointInfo": args.get("point_type", 1), "Gait": GAITS[args.get("gait", "agile_flat")], "Speed": args.get("speed", 0), "Manner": int(bool(args.get("reverse", False))), "ObsMode": 0 if args.get("avoid_obstacles", True) else 1, "NavMode": int(bool(args.get("autonomous", True)))}
-        return self.nodes.native.request(1003, 1, items)
+        native = self.nodes.native
+        if not native.enabled:
+            return {"state": "disabled"}
+        with self._lock:
+            if action == "status":
+                result = self._status()
+                if result["task_idle"]:
+                    self._release_base()
+                return result
+            if action == "cancel":
+                return self._cancel()
+            items = self._command(action, args)
+            if self._stopping or self._goal is not None:
+                return {"state": "error", "reason": "navigation_busy"}
+            # Never hold the velocity watchdog lock during a network request.
+            with self.nodes._motion_condition:
+                if self.nodes._motion_command is not None or self.nodes._motion_shutdown:
+                    return {"state": "error", "reason": "motion_busy"}
+                if self.nodes._navigation_active:
+                    return {"state": "unconfirmed", "reason": "check_status_or_cancel"}
+                self.nodes._navigation_active = True
+            sending_goal = False
+            try:
+                status = self._status()
+                if not status["task_idle"]:
+                    return {"state": "error", "reason": "navigation_not_ready", "response": status}
+                if action == "localize":
+                    return self._ack(native.request(2101, 1, items))
+                perception = native.request(2002, 1)
+                fields = self._items(perception)
+                location, code = fields.get("Location"), fields.get("ErrorCode", 0)
+                if type(location) is not int or location != 0 or type(code) is not int or code != 0:
+                    return {"state": "error", "reason": "localization_not_ready", "response": perception}
+                sending_goal = True
+                return self._submit(items)
+            finally:
+                if not sending_goal:
+                    self._release_base()
 
 
 def build_plugins(config, namespace, ros2):

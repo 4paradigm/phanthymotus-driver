@@ -53,6 +53,14 @@ Compose 读取宿主机的 `/opt/phanthy-motus/.env`（安装脚本创建，与�
 
 供应商文档未提供舞蹈、自定义特技或关节位置控制接口，本 Driver 不虚构这些能力。
 
+## M20 Pro 单点导航
+
+`navigation` 复用机载地图。**已有画布的 `goal` 和 `localize` 需补充布尔参数 `confirm=true`**。两者都要求地图坐标 `x`、`y`（米）和 `yaw`（弧度），`z` 默认为 0 米。`localize` 使用机器人当前实际位姿，回执仅确认初始化请求。下发目标前驱动检查任务状态和定位状态。
+
+`goal` 可能使机器人自动起立。默认使用自主导航、敏捷平地、低速（`speed=1`）和避障。直线导航设 `autonomous=false`。充电点（`point_type=3`）会触发自动进桩。详见厂商[导航任务](https://developer.deeprobotics.cn/docs/m20/interfaces/navigation/task/)和[定位接口](https://developer.deeprobotics.cn/docs/m20/interfaces/navigation/localization/)。
+
+`accepted` 表示驱动已下发目标。最终结果由关联的任务回包通过 ACP 通知。用 `status` 查询，用 `cancel` 取消。画布生命周期 `stop` 不取消任务。断线或等待 180 秒超时后，任务可能仍在执行。此时先用 `status` 确认 `task_idle=true` 或确认 `cancel` 成功，再下发新目标或速度指令。
+
 ## 标准部署与共享运行时
 
 - 使用公司 Dashboard / PR 镜像部署流程；镜像内的 `/deploy/service.yml` 是正式部署契约。使用 host 网络、只读 fleet DDS profile、固定 Driver ID 与有界日志。

@@ -80,6 +80,7 @@ class LynxM20ContractTests(unittest.TestCase):
         nodes.native_velocity_command = 25
         nodes._motion_condition = threading.Condition(threading.Lock())
         nodes._motion_command = None
+        nodes._navigation_active = False
         nodes._motion_shutdown = False
         nodes._active_motion = None
         nodes.events = []
@@ -445,6 +446,193 @@ class LynxM20ContractTests(unittest.TestCase):
         metadata = (DRIVER / "driver.yaml").read_text()
         self.assertIn("name: DEEP Robotics Lynx M20 Driver", metadata)
         self.assertNotRegex(metadata, r"[\u4e00-\u9fff]")
+
+
+class LynxM20NavigationTests(unittest.TestCase):
+    POSE = {"x": 1.5, "y": -2, "yaw": 0.5, "confirm": True}
+
+    def setUp(self):
+        from common.vendor_runtime import DriverBundle
+
+        self.nodes = object.__new__(m20.M20Nodes)
+        self.nodes._motion_condition = threading.Condition()
+        self.nodes._motion_command = None
+        self.nodes._motion_shutdown = self.nodes._navigation_active = False
+        self.native = self.nodes.native = protocol.BasicServerClient({})
+        self.tcp = self.native._tcp = Mock()
+        self.status = {"Status": 0, "ErrorCode": 0}
+        self.perception = {"Location": 0}
+        self.ack = {"ErrorCode": 0}
+        self.tcp.recv.side_effect = self.receive
+        self.plugin = m20.M20ProNavigationPlugin(self.nodes)
+        self.bundle = DriverBundle([self.plugin])
+        self.done = threading.Event()
+        callback = patch.object(m20, "acp_notify", side_effect=lambda *a, **kw: self.done.set())
+        self.notify = callback.start()
+        self.addCleanup(callback.stop)
+        self.addCleanup(self.native.close)
+
+    def sent(self):
+        message_id, frame = protocol.decode_frame(self.tcp.sendall.call_args.args[0])
+        return message_id, frame["PatrolDevice"]
+
+    def receive(self, size):
+        message_id, body = self.sent()
+        kind = body["Type"]
+        items = {1007: self.status, 2002: self.perception, 2101: self.ack, 1004: self.ack, 100: {}}[kind]
+        return protocol.encode_frame(message_id, kind, 1 if kind != 100 else 100, items)
+
+    def call(self, action, **args):
+        return self.bundle.dispatch("navigation", dict(args, action=action))
+
+    def goal(self, **options):
+        result = self.call("goal", **dict(self.POSE, **options))
+        self.assertEqual("accepted", result["state"])
+        self.action_id = result["action_id"]
+        self.bundle.action_response_sent(self.action_id)
+        return self.sent()
+
+    def terminal(self, state):
+        self.assertTrue(self.done.wait(1))
+        self.notify.assert_called_once()
+        action_id, status, result, tool = self.notify.call_args.args
+        self.assertEqual((self.action_id, state, state, "navigation"),
+                         (action_id, status, result["state"], tool))
+        return result
+
+    def test_schema_and_localization_use_map_metres_and_radians(self):
+        schema = self.plugin.get_tool()["inputSchema"]
+        self.assertEqual(["base", "map"], schema["x-resource"])
+        self.assertEqual(["goal"], schema["x-completion"]["actions"])
+        params = schema["x-action-params"]
+        self.assertEqual(set(schema["properties"]) - {"action"}, set(params["goal"]["params"]))
+        self.assertEqual(["x", "y", "z", "yaw", "confirm"], params["localize"]["params"])
+        self.assertEqual("acknowledged", self.call("localize", **self.POSE, z=0.25)["state"])
+        _, body = self.sent()
+        self.assertEqual((2101, 1), (body["Type"], body["Command"]))
+        self.assertEqual({"PosX": 1.5, "PosY": -2.0, "PosZ": 0.25, "Yaw": 0.5}, body["Items"])
+        self.ack = {"ErrorCode": 1}
+        self.assertEqual("error", self.call("localize", **self.POSE)["state"])
+
+    def test_invalid_inputs_never_send(self):
+        for action in ("goal", "localize"):
+            for bad in ({"x": True}, {"y": "2"}, {"yaw": float("nan")}, {"z": float("inf")},
+                        {"confirm": 1}, {"confirm": "true"}, {"confirm": False}):
+                with self.subTest(action=action, bad=bad), self.assertRaises(ValueError):
+                    self.call(action, **dict(self.POSE, **bad))
+            with self.assertRaises(ValueError):
+                self.call(action, x=1, y=2, yaw=0)
+            with self.assertRaises(ValueError):
+                self.call(action, confirm=True)
+        for bad in ({"point_type": 2}, {"speed": True}, {"speed": 0}, {"speed": 3},
+                    {"gait": "basic"}, {"gait": "agile_stairs"}, {"reverse": "false"},
+                    {"avoid_obstacles": 0}, {"autonomous": 1}):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                self.call("goal", **self.POSE, **bad)
+        self.tcp.sendall.assert_not_called()
+
+    def test_goal_preconditions_do_not_move_robot(self):
+        self.nodes._motion_command = {}
+        self.assertEqual("motion_busy", self.call("goal", **self.POSE)["reason"])
+        self.tcp.sendall.assert_not_called()
+        self.nodes._motion_command = None
+        self.status["Status"] = 3
+        self.assertEqual("navigation_not_ready", self.call("goal", **self.POSE)["reason"])
+        self.assertEqual(1007, self.sent()[1]["Type"])
+        self.status["Status"] = 0
+        for perception in ({"Location": 1}, {}, {"Location": False}, {"ErrorCode": 57347}):
+            self.perception = perception
+            self.assertEqual("localization_not_ready", self.call("goal", **self.POSE)["reason"])
+            self.assertEqual(2002, self.sent()[1]["Type"])
+        self.assertFalse(self.nodes._navigation_active)
+        self.native.enabled = False
+        self.assertEqual({"state": "disabled"}, self.call("goal", **self.POSE))
+
+    def test_delayed_result_is_matched_even_after_a_heartbeat_in_the_same_read(self):
+        from common.vendor_runtime import marked_strings
+
+        admitted = self.call("goal", **self.POSE)
+        self.action_id, = marked_strings(admitted)
+        mid, body = self.sent()
+        self.assertEqual((1003, 1), (body["Type"], body["Command"]))
+        self.assertEqual({"Value": 0, "MapID": 0, "PosX": 1.5, "PosY": -2.0, "PosZ": 0.0,
+                          "AngleYaw": 0.5, "PointInfo": 1, "Gait": 0x3002, "Speed": 1,
+                          "Manner": 0, "ObsMode": 0, "NavMode": 1}, body["Items"])
+        self.assertEqual("navigation_busy", self.call("goal", **self.POSE)["reason"])
+        self.assertEqual("navigation_busy", self.call("localize", **self.POSE)["reason"])
+        with self.assertRaisesRegex(ValueError, "Navigation"):
+            self.nodes._start_motion_stream("ros2", 0, (), 1, {})
+        self.status["Status"] = 3
+        stale = protocol.encode_frame(mid - 1, 1003, 1, {"Status": 4, "ErrorCode": 0})
+        ack = protocol.encode_frame(mid, 1003, 1, {"ErrorCode": 0})
+        self.tcp.recv.side_effect = lambda size: stale + ack + self.receive(size)
+        self.assertEqual("navigating", self.call("status")["state"])
+        final = protocol.encode_frame(mid, 1003, 1, {"Status": 4, "ErrorCode": 0x2300})
+        heartbeat = protocol.encode_frame(mid + 2, 100, 100)
+        self.tcp.recv.side_effect = [heartbeat[:6], heartbeat[6:9], heartbeat[9:] + final]
+        self.native.request(100, 100)
+        self.notify.assert_not_called()
+        self.bundle.action_response_sent(self.action_id)
+        result = self.terminal("completed")
+        self.assertEqual(0x2300, result["response"]["PatrolDevice"]["Items"]["ErrorCode"])
+        self.assertFalse(self.nodes._navigation_active)
+
+    def test_rejected_cancel_keeps_goal_until_confirmed_cancel(self):
+        _, body = self.goal(autonomous=False, gait="agile_stairs", speed=0, reverse=True)
+        items = body["Items"]
+        self.assertEqual((0x3003, 0, 1, 0), (items["Gait"], items["Speed"], items["Manner"], items["NavMode"]))
+        self.assertEqual("idle", self.call("stop")["state"])
+        self.assertEqual(1003, self.sent()[1]["Type"])
+        self.ack = {"ErrorCode": 1}
+        self.assertEqual("error", self.call("cancel")["state"])
+        self.assertTrue(self.nodes._navigation_active)
+        self.ack = {"ErrorCode": 0}
+        self.assertEqual("acknowledged", self.call("cancel")["state"])
+        self.assertEqual(1004, self.sent()[1]["Type"])
+        self.terminal("cancelled")
+
+    def test_vendor_error_overrides_completed_status(self):
+        mid, _ = self.goal()
+        error = protocol.encode_frame(mid, 1003, 1, {"Status": 4, "ErrorCode": 0xA328})
+        self.tcp.recv.side_effect = lambda size: error + self.receive(size)
+        self.call("status")
+        self.terminal("error")
+
+    def test_disconnect_does_not_report_arrival(self):
+        self.goal()
+        self.native.close()
+        self.assertEqual("connection_lost", self.terminal("error")["reason"])
+        self.assertTrue(self.nodes._navigation_active)
+
+    def test_timeout_does_not_infer_arrival_from_idle(self):
+        self.plugin.GOAL_TIMEOUT = 0.05
+        self.goal()
+        self.assertEqual("navigation_timeout", self.terminal("error")["reason"])
+        self.assertEqual("check_status_or_cancel", self.call("goal", **self.POSE)["reason"])
+        self.status = {"Status": 3, "ErrorCode": 0}
+        self.assertFalse(self.call("status")["task_idle"])
+        self.assertTrue(self.nodes._navigation_active)
+        self.status = {"Status": 0, "ErrorCode": 0}
+        self.assertTrue(self.call("status")["task_idle"])
+        self.assertFalse(self.nodes._navigation_active)
+
+    def test_failed_send_does_not_admit_or_replay_a_goal(self):
+        self.tcp.sendall.side_effect = [None, None, ConnectionError("lost")]
+        with self.assertRaises(ConnectionError):
+            self.call("goal", **self.POSE)
+        self.assertEqual("unconfirmed", self.call("goal", **self.POSE)["state"])
+        self.assertEqual(3, self.tcp.sendall.call_count)
+        self.assertIsNone(self.plugin._goal)
+        self.notify.assert_not_called()
+
+    def test_driver_shutdown_cancels_only_its_active_goal(self):
+        self.goal()
+        self.plugin.stop()
+        self.terminal("cancelled")
+        self.assertEqual(1004, self.sent()[1]["Type"])
+        self.tcp.sendall.reset_mock()
+        self.plugin.stop()
+        self.tcp.sendall.assert_not_called()
 
 
 class LynxM20LidarDeploymentTests(unittest.TestCase):
