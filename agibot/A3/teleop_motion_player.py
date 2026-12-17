@@ -24,6 +24,7 @@ MDU_ENV = "A3_TELEOP_MDU"
 AUTHORITY_AGE_NS = 500_000_000
 PROBE_PERIOD_S = .2
 PROBE_TIMEOUT_S = .2
+EXTERNAL_QUIET_NS = 1_000_000_000
 
 # MDU allows 10 s for StopProcess. The RPC port can close several seconds
 # before that request completes, while the manager still rejects start_app.
@@ -76,14 +77,19 @@ def _probe(host):
         return "unknown"
     if code == 0:
         return "active"
-    return "stopped" if code == errno.ECONNREFUSED else "unknown"
+    return "closed" if code == errno.ECONNREFUSED else "unknown"
 
 
-def verify_motion_player_stopped(host):
+class PlayerListening(ValueError):
+    """The listener has returned. A previous stop acknowledgement is no longer valid."""
+
+
+def require_closed_listener(host):
+    """Veto a live handoff. This probe alone never establishes one."""
     state = _probe(host)
     if state == "active":
-        raise ValueError("motion_player_port_56444_still_listening")
-    if state != "stopped":
+        raise PlayerListening("motion_player_port_56444_still_listening")
+    if state != "closed":
         raise ValueError("motion_player_status_unverifiable")
     return True
 
@@ -99,38 +105,29 @@ class MotionPlayer:
     def status(self):
         return self._status.copy()
 
-    def refresh(self):
-        state = _probe(self.host)
-        error = "motion_player_status_unverifiable" if state == "unknown" else None
-        self._status = {"state": state, "error": error}
-        return self.status()
-
     def _fail(self, reason):
         self._status = {**self._status, "error": reason}
         raise RuntimeError(reason)
 
-    def _observe(self):
-        status = self.refresh()
-        if status["error"]:
-            raise RuntimeError(status["error"])
-        return status["state"]
-
     def set_running(self, running: bool):
         if type(running) is not bool:
             raise RuntimeError("invalid_motion_player_running")
-        expected = "active" if running else "stopped"
-        if self._observe() == expected:
-            if running:
-                self.restart_pending = False
+        initial = _probe(self.host)
+        self._status = {"state": "unknown", "error": None}
+        if initial not in ("active", "closed"):
+            self._fail("motion_player_status_unverifiable")
+        if running and initial == "active":
+            self._status["state"] = "active"
+            self.restart_pending = False
             return self.status()
 
-        # Roll back only a stop we actually requested if startup fails.
-        # A successful live session always hands back to motion_player.
-        if not running:
+        # Even an initially closed listener needs a fresh manager receipt.
+        # If startup fails, do not turn on a service we never saw running.
+        if not running and initial == "active":
             self.restart_pending = True
+        expected = "active" if running else "closed"
         action = "start_app" if running else "stop_app"
         # A lost response does not prove that the manager ignored the request.
-        self._status = {"state": "unknown", "error": None}
         failed = False
         try:
             _request(action, self.host)
@@ -143,7 +140,8 @@ class MotionPlayer:
             if state == expected or remaining <= 0:
                 break
             time.sleep(min(.1, remaining))
-        self._status = {"state": state, "error": None}
+        if state == "active":
+            self._status["state"] = "active"
         # A live listener confirms startup. Stopping still requires the
         # manager's acknowledgement and a closed port.
         if failed and not (running and state == "active"):
@@ -154,4 +152,6 @@ class MotionPlayer:
             self._fail(f"motion_player_{action}_timeout")
         if running:
             self.restart_pending = False
+        else:
+            self._status["state"] = "stopped"
         return self.status()

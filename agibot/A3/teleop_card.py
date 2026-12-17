@@ -11,6 +11,7 @@ from pathlib import Path
 import secrets
 import threading
 import time
+from .teleop_motion_player import EXTERNAL_QUIET_NS, MDU_ENV, mdu_address, require_closed_listener
 from .teleop_output import arm_output_lock_path
 from .teleop_trace import TimingTrace
 from .teleop_trajectory import Capture, DEFAULT_RECORDING_DIR, trajectory_store
@@ -269,7 +270,7 @@ class TeleopPreviewCard:
             quiet_since = (self.last_external_command_ns
                            if self.last_external_command_ns is not None
                            else self.live_started_ns)
-            quiet = bool(quiet_since is not None and now - quiet_since >= 1_000_000_000)
+            quiet = bool(quiet_since is not None and now - quiet_since >= EXTERNAL_QUIET_NS)
             return cache.observation(external_writer_absent=quiet)
 
     def _resume_worker(self):
@@ -311,10 +312,14 @@ class TeleopPreviewCard:
                 from .teleop_executor import OfflineBus, OfflineExecutor, ReferenceExecutor
                 from .teleop_bridge import PreviewBridge
                 from .teleop_output import ControlStateCache, RobotReferenceBus
-                from .teleop_motion_player import MDU_ENV, verify_motion_player_stopped
                 if mode == "live":
-                    probe = self.motion_player_probe or verify_motion_player_stopped
-                    if probe(os.environ.get(MDU_ENV)) is not True:
+                    # A failed bridge cannot be rebuilt on a repeat start
+                    # using only a closed TCP listener. Require a new handoff.
+                    host = mdu_address(os.environ.get(MDU_ENV))
+                    if args.get("_stop_ack_mdu") != host:
+                        raise ValueError("motion_player_handoff_required")
+                    probe = self.motion_player_probe or require_closed_listener
+                    if probe(host) is not True:
                         raise ValueError("motion_player_status_unverifiable")
                 pipeline = (self.pipeline_factory or OfflinePipeline)(clock_id=self.clock_id, clock=self.clock)
                 pipeline.live_following = (mode == "live")
@@ -349,7 +354,7 @@ class TeleopPreviewCard:
                                     "reason": (ack or {}).get("reason", "arm_stop_ack_unconfirmed"),
                                     "ack": ack}
                         if (self.last_external_command_ns is not None
-                                and self.clock() - self.last_external_command_ns < 1_000_000_000):
+                                and self.clock() - self.last_external_command_ns < EXTERNAL_QUIET_NS):
                             return {"confirmed": False, "reason": "external_arm_command_active_during_stop"}
                         return {"confirmed": True, "strategy": "a3_t3d0_cut_velocity_verified",
                                 "write_error": ack.get("write_error"),

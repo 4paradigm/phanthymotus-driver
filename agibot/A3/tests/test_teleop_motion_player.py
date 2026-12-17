@@ -28,28 +28,38 @@ class MotionPlayerTest(unittest.TestCase):
         return p.start()
 
     def test_failed_stop_still_requires_ack_even_if_the_port_closed(self):
-        self.probe.side_effect = ["active", "stopped"]
+        self.probe.side_effect = ["active", "closed"]
         self.request.side_effect = subprocess.TimeoutExpired("ssh", 15)
         with self.assertRaisesRegex(RuntimeError, "motion_player_stop_app_failed"):
             self.player.set_running(False)
-        self.assertEqual(self.player.status(), {"state": "stopped", "error": "motion_player_stop_app_failed"})
+        self.assertEqual(self.player.status(), {"state": "unknown", "error": "motion_player_stop_app_failed"})
         self.request.assert_called_once_with("stop_app", MDU)
 
     def test_lost_start_reply_requires_active_listener(self):
-        self.probe.side_effect = ["stopped", "stopped", "stopped", "active"]
+        self.probe.side_effect = ["closed", "closed", "closed", "active"]
         self.request.side_effect = OSError("simulated ssh failure")
         with self.assertRaisesRegex(RuntimeError, "motion_player_start_app_failed"):
             self.player.set_running(True)
-        self.assertEqual(self.player.status()["state"], "stopped")
+        self.assertEqual(self.player.status()["state"], "unknown")
         self.assertEqual(self.player.set_running(True), {"state": "active", "error": None})
         self.assertEqual(self.request.call_args_list, [call("start_app", MDU), call("start_app", MDU)])
+
+    def test_stop_receipt_does_not_override_a_live_or_unverifiable_listener(self):
+        for final, error in (("active", "motion_player_stop_app_timeout"),
+                             ("unknown", "motion_player_status_unverifiable")):
+            with self.subTest(final=final):
+                self.probe.side_effect = ["closed", final]
+                with self.assertRaisesRegex(RuntimeError, error):
+                    self.player.set_running(False)
+                self.assertNotEqual(self.player.status()["state"], "stopped")
+                self.assertFalse(self.player.restart_pending)
 
 
 class TransportTest(unittest.TestCase):
     @patch.object(mp.socket, "socket")
-    def test_only_refused_counts_as_stopped(self, socket):
+    def test_refused_only_confirms_closed_listener(self, socket):
         sock = socket.return_value.__enter__.return_value
-        for code, expected in ((0, "active"), (errno.ECONNREFUSED, "stopped"),
+        for code, expected in ((0, "active"), (errno.ECONNREFUSED, "closed"),
                                (errno.ETIMEDOUT, "unknown"), (errno.EHOSTUNREACH, "unknown")):
             sock.connect_ex.return_value = code
             self.assertEqual(mp._probe(MDU), expected)

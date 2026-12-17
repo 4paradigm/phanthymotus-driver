@@ -474,7 +474,7 @@ class ToolInventoryTests(unittest.TestCase):
             nonlocal state
             self.assertEqual(host, config["rpc"]["mdu"])
             operations.append(action)
-            state = {"stop_app": "stopped", "start_app": "active"}[action]
+            state = {"stop_app": "closed", "start_app": "active"}[action]
 
         def failed_spawn():
             operations.append("spawn")

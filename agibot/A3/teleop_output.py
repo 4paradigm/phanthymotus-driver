@@ -187,7 +187,7 @@ class ControlStateCache:
             deadline = self.samples.get("authority", (None, 0))[1] + AUTHORITY_AGE_NS
             stopped = values["authority"] if now < deadline else None
             return ControlObservation(self.clock_id, min(stamps), values["mode"], values["estop"],
-                external_writer_absent, stopped, "periodic_mdu_56444_probe+live_arm_monitor", deadline)
+                external_writer_absent, stopped, "manager_stop_ack+56444_probe+live_arm_monitor", deadline)
 
 
 class RosJointReferenceWriter:

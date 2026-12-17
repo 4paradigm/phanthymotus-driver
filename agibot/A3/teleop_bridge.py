@@ -26,7 +26,8 @@ from .teleop_executor import ReferenceExecutor
 from .teleop_kinematics import ARM_REFERENCE_LIMIT_RAD_S, JOINT_NAMES, finite_vector
 from .teleop_output import RosJointReferenceWriter, decode_emergency
 from .teleop_motion_player import (
-    AUTHORITY_AGE_NS, MDU_ENV, PROBE_PERIOD_S, mdu_address, verify_motion_player_stopped,
+    AUTHORITY_AGE_NS, EXTERNAL_QUIET_NS, MDU_ENV, PROBE_PERIOD_S, PlayerListening,
+    mdu_address, require_closed_listener,
 )
 
 
@@ -466,8 +467,12 @@ def _poll_authority(host, stop, emit):
     while not stop.is_set():
         started = time.monotonic_ns()
         try:
-            verify_motion_player_stopped(host)
-            error = None
+            error = None if require_closed_listener(host) is True else "motion_player_status_unverifiable"
+        except PlayerListening:
+            # A later refusal cannot renew a revoked manager receipt. Stop
+            # the live session, leaving the arm reader up for its cut receipt.
+            emit({"kind": "fault", "reason": "motion_player_handoff_revoked"})
+            return
         except ValueError as exc:
             error = str(exc)
         emit({"kind": "authority", "motion_player_stopped": error is None,
@@ -540,7 +545,16 @@ def serve(role, protocol):
             subscriptions.append(node.create_subscription(JointState, f"/motion/control/{name}_joint_state",
                 lambda msg, name=name: joint(msg, name), qos))
         if role == "robot_live":
-            pnc_sub = subscribe_pnc_raw_monitor(node, qos, emit)
+            quiet_until_ns = 0
+
+            def external_command(event):
+                nonlocal quiet_until_ns
+                # Block queued positions here before the coordinator's
+                # event loop can observe and stop the competing stream.
+                quiet_until_ns = time.monotonic_ns() + EXTERNAL_QUIET_NS
+                emit(event)
+
+            pnc_sub = subscribe_pnc_raw_monitor(node, qos, external_command)
             if pnc_sub is None:
                 emit({"kind": "startup_error", "reason": "pnc_raw_monitor_unavailable"})
                 node.destroy_node()
@@ -559,7 +573,7 @@ def serve(role, protocol):
                 # Invalidate locally before notifying the parent. A position may
                 # already be queued or waiting for its minimum publish interval.
                 authority_deadline = (event["received_ns"] + AUTHORITY_AGE_NS
-                                      if event["motion_player_stopped"] is True else 0)
+                                      if event.get("motion_player_stopped") is True else 0)
                 emit(event)
 
             def before_publish(msg):
@@ -572,6 +586,8 @@ def serve(role, protocol):
                     raise ValueError("bridge_closed")
                 if publish_ns >= authority_deadline:
                     raise ValueError("motion_player_status_unverifiable")
+                if publish_ns < quiet_until_ns:
+                    raise ValueError("external_arm_command_detected")
 
             live_writer = RosJointReferenceWriter(node, JointState, before_publish=before_publish)
             def on_estop(msg):
@@ -584,8 +600,8 @@ def serve(role, protocol):
                 "/hal_state/emergency/pb_3Aaimdk_2Eprotocol_2EEmergencyStateChannel", on_estop, qos))
             def on_arm_command(msg):
                 if getattr(getattr(msg, "header", None), "frame_id", None) != own_frame_id:
-                    emit({"kind": "external_command", "topic": "/motion/control/arm_joint_command",
-                          "frame_id": getattr(getattr(msg, "header", None), "frame_id", "")})
+                    external_command({"kind": "external_command", "topic": "/motion/control/arm_joint_command",
+                                      "frame_id": getattr(getattr(msg, "header", None), "frame_id", "")})
             subscriptions.append(node.create_subscription(JointState, "/motion/control/arm_joint_command",
                 on_arm_command, qos))
             def mode_poll():
@@ -634,14 +650,20 @@ def serve(role, protocol):
                                       "write_error": write_error, "confirmed": False,
                                       "reason": f"arm_stop_failed: {exc}"})
                                 raise  # Latch the writer fault and report it as usual.
+                            # The coordinator can be blocked waiting for this
+                            # receipt while a competing ROS sample arrives.
+                            quiet = time.monotonic_ns() >= quiet_until_ns
+                            reason = "measured_joints_settled" if settled else "joints_not_confirmed_settled"
+                            if not quiet:
+                                reason = "external_arm_command_active_during_stop"
                             # CUT can succeed even when a queued frame failed after the last drain.
                             emit({"kind": "arm_stop_ack", "seq": cmd.get("seq"),
                                   "write_error": write_error,
-                                  "confirmed": settled,
+                                  "confirmed": settled and quiet,
                                   "max_joint_velocity_rad_s": observed_vel,
                                   "peak_reference_rad_s": rate.peak,
                                   "peak_feedback_rad_s": settle.peak_feedback,
-                                  "reason": "measured_joints_settled" if settled else "joints_not_confirmed_settled"})
+                                  "reason": reason})
                     except Exception as exc:
                         expired = isinstance(exc, _ExpiredCommand)
                         write_error = write_error or ("arm_command_expired" if expired else "arm_command_write_failed")

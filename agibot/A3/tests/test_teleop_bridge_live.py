@@ -33,12 +33,22 @@ class LiveBridgeTest(unittest.TestCase):
         stop.is_set.side_effect = [False, False, True]
         events = []
         with patch.object(bridge.time, "monotonic_ns", side_effect=[10, 200_000_010]), \
-                patch.object(bridge, "verify_motion_player_stopped", side_effect=[True, ValueError("busy")]) as probe:
+                patch.object(bridge, "require_closed_listener", side_effect=[True, ValueError("busy")]) as probe:
             bridge._poll_authority(host, stop, events.append)
         self.assertEqual([c.args for c in probe.call_args_list], [(host,), (host,)])
         self.assertEqual([c.args for c in stop.wait.call_args_list], [(.2,), (.2,)])
         self.assertEqual([(e["received_ns"], e["motion_player_stopped"]) for e in events],
                          [(10, True), (200_000_010, False)])
+
+    def test_listener_restart_revokes_handoff_even_if_the_port_closes_again(self):
+        events = []
+        stop = Mock()
+        stop.is_set.side_effect = [False, False, False, True]
+        with patch("agibot.A3.teleop_motion_player._probe", side_effect=["closed", "active", "closed"]) as probe:
+            bridge._poll_authority("192.0.2.23", stop, events.append)
+        self.assertTrue(events[0]["motion_player_stopped"])
+        self.assertEqual(events[1], {"kind": "fault", "reason": "motion_player_handoff_revoked"})
+        self.assertEqual(probe.call_count, 2)
 
     def test_queued_positions_cannot_exceed_teleop_rate_or_deadline(self):
         rate = bridge._ReferenceRate()
@@ -117,10 +127,11 @@ class LiveBridgeTest(unittest.TestCase):
             return SimpleNamespace(start=target if target.__name__ == "arm_reader" else lambda: None)
         stream = io.StringIO("".join(json.dumps(cmd) + "\n" for cmd in sequence))
         with self.mock_ros(), patch.dict("os.environ", {bridge.MDU_ENV: "192.0.2.23"}), patch("common.logsafe.install"), \
-                patch.object(bridge, "subscribe_pnc_raw_monitor"), patch("sys.stdin", stream), \
+                patch.object(bridge, "subscribe_pnc_raw_monitor") as pnc, patch("sys.stdin", stream), \
                 patch.object(bridge.threading, "Thread", thread), \
                 patch.object(bridge.time, "monotonic", side_effect=range(100)), \
                 patch.object(bridge.time, "monotonic_ns", return_value=100) as clock:
+            self.pnc = pnc
             yield clock
 
     def command(self, deadline=300):
@@ -136,6 +147,50 @@ class LiveBridgeTest(unittest.TestCase):
         publish.assert_called_once()
         self.assertEqual(self.events[1]["reason"], "arm_command_write_failed: motion_player_status_unverifiable")
         self.assertEqual(self.events[2]["kind"], "arm_stop_ack")
+
+    def test_both_external_command_streams_inhibit_queued_writes_before_parent_drain(self):
+        for raw in (False, True):
+            with self.subTest(raw=raw), self.arm_reader([self.command(), self.command(),
+                                                          {"kind": "arm_stop", "seq": 6}]):
+                def competing_write(msg):
+                    if raw:
+                        self.pnc.call_args.args[2]({"kind": "external_command"})
+                    else:
+                        callback = next(c.args[2] for c in self.node.create_subscription.call_args_list
+                                        if c.args[1] == "/motion/control/arm_joint_command")
+                        callback(joint_message())
+                    self.report_authority({"kind": "authority", "motion_player_stopped": True, "received_ns": 101})
+                publish = self.node.create_publisher.return_value.publish
+                publish.side_effect = competing_write
+                with patch.object(bridge.ArmSettle, "cut_and_wait", return_value=(True, 0.)):
+                    bridge.serve("robot_live", self.protocol)
+                publish.assert_called_once()
+                self.assertEqual(self.events[2]["reason"], "arm_command_write_failed: external_arm_command_detected")
+                self.assertEqual(self.events[3]["kind"], "arm_stop_ack")
+                self.assertIs(self.events[3]["confirmed"], False)
+
+    def test_competing_command_during_settle_prevents_a_false_release(self):
+        with self.arm_reader([self.command(), {"kind": "arm_stop", "seq": 6}]):
+            def settle(*args):
+                self.pnc.call_args.args[2]({"kind": "external_command"})
+                return True, 0.
+            with patch.object(bridge.ArmSettle, "cut_and_wait", side_effect=settle):
+                bridge.serve("robot_live", self.protocol)
+            ack, = (e for e in self.events if e["kind"] == "arm_stop_ack")
+            self.assertIs(ack["confirmed"], False)
+            self.assertEqual(ack["reason"], "external_arm_command_active_during_stop")
+
+    def test_revocation_blocks_queued_write_and_preserves_stop_receipt(self):
+        with self.arm_reader([self.command(), self.command(), {"kind": "arm_stop", "seq": 18}]):
+            publish = self.node.create_publisher.return_value.publish
+            publish.side_effect = lambda msg: self.report_authority({
+                "kind": "fault", "reason": "motion_player_handoff_revoked"})
+            with patch.object(bridge.ArmSettle, "cut_and_wait", return_value=(True, 0.)):
+                bridge.serve("robot_live", self.protocol)
+            publish.assert_called_once()
+            self.assertEqual(self.events[1]["reason"], "arm_command_write_failed: motion_player_status_unverifiable")
+            self.assertEqual(self.events[2]["seq"], 18)
+            self.assertTrue(self.events[2]["confirmed"])
 
     def test_live_writer_rechecks_expiry_before_publish_and_still_acknowledges_stop(self):
         calls = []

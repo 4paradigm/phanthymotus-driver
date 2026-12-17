@@ -16,6 +16,15 @@ import test_teleop_session as fixtures
 
 
 class TeleopCleanupTests(unittest.TestCase):
+    @patch.dict("os.environ", A3_TELEOP_MDU="192.0.2.23")
+    def test_rebuilding_live_bridge_requires_a_fresh_handoff_for_this_mdu(self):
+        probe = Mock(return_value=True)
+        card = TeleopPreviewCard(default_mode="live", background=False, motion_player_probe=probe)
+        for extra in ({}, {"_stop_ack_mdu": "192.0.2.19"}):
+            result = card.dispatch("start", {"input_topic": "/teleop/command", **extra})
+            self.assertEqual(result["error"], "motion_player_handoff_required")
+        probe.assert_not_called()
+
     def test_fault_cleanup_updates_errors_under_lock_but_closes_outside_it(self):
         writes = []
 
@@ -77,7 +86,8 @@ class LiveTeleopCardTests(unittest.TestCase):
                                      "reason": "measured_joints_settled"})
 
     def _start_live(self, *, grip=False):
-        res = self.card.dispatch("start", {"input_topic": "/teleop/command"})
+        with patch.dict("os.environ", A3_TELEOP_MDU="192.0.2.23"):
+            res = self.card.dispatch("start", {"input_topic": "/teleop/command", "_stop_ack_mdu": "192.0.2.23"})
         self.assertEqual(res["state"], "ready", res)
         self.assertEqual(res["mode"], "live")
         self.assertFalse(res["preview_only"])

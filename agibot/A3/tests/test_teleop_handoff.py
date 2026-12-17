@@ -38,7 +38,7 @@ class PlayerHandoffTests(unittest.TestCase):
     def request(self, action, host):
         self.assertEqual(host, "192.0.2.23")
         self.operations.append(action)
-        self.player = {"start_app": "active", "stop_app": "stopped"}[action]
+        self.player = {"start_app": "active", "stop_app": "closed"}[action]
 
     def rpc(self, action, args, timeout):
         if action == "stop":
@@ -52,7 +52,7 @@ class PlayerHandoffTests(unittest.TestCase):
         if action == "start_difference":
             return {"ready": False, "can_trial": True, "mode": "move_to_start"}
         if action == "start":
-            self.assertEqual(self.player, "stopped")
+            self.assertEqual(self.player, "closed")
         return {"state": "ready", "mode": "live"}
 
     def start(self, player=None):
@@ -69,7 +69,7 @@ class PlayerHandoffTests(unittest.TestCase):
         return self.card.dispatch("action_status", {"action_id": result["action_id"]})
 
     def test_boot_unwired_start_status_and_idle_shutdown_leave_other_projects_alone(self):
-        for state in ("active", "unknown", "stopped"):
+        for state in ("active", "unknown", "closed"):
             self.player = state
             with patch("agibot.A3.teleop_motion_player._probe") as probe:
                 self.card.start()
@@ -137,6 +137,33 @@ class PlayerHandoffTests(unittest.TestCase):
         self.card.stop()
         self.assertEqual(self.operations, ["stop_app", "start_app"])
 
+    def test_closed_port_needs_a_fresh_stop_receipt_only_on_first_start(self):
+        self.assertEqual(self.start("closed")["state"], "ready")
+        args = {"input_topic": "/teleop/command", "_stop_ack_mdu": "192.0.2.23"}
+        self.assertEqual(self.card.dispatch("start", args)["state"], "ready")
+        first, repeat = self.card._rpc.call_args_list
+        self.assertEqual(first.args[1]["_stop_ack_mdu"], self.card.player.host)
+        self.assertNotIn("_stop_ack_mdu", repeat.args[1])
+        self.assertEqual(self.operations, ["stop_app"])
+        self.card.stop()
+        self.assertEqual(self.operations, ["stop_app", "start_app"])
+
+    def test_closed_port_with_rejected_stop_cannot_start_or_turn_on_an_idle_player(self):
+        with patch("agibot.A3.teleop_motion_player._request", side_effect=RuntimeError("rejected")) as req, \
+                patch.object(self.card, "_spawn") as spawn:
+            self.assertEqual(self.start("closed")["error"], "motion_player_stop_app_failed")
+            self.card.stop()
+            req.assert_called_once_with("stop_app", self.card.player.host)
+            spawn.assert_not_called()
+            self.card._rpc.assert_not_called()
+            self.assertFalse(self.card.player.restart_pending)
+
+    def test_unreachable_player_is_neither_stopped_nor_started(self):
+        self.assertEqual(self.start("unknown")["error"], "motion_player_status_unverifiable")
+        self.card.stop()
+        self.assertFalse(self.operations)
+        self.card._rpc.assert_not_called()
+
     def test_stop_motion_stops_arms_but_only_control_stop_enables_player(self):
         self.start()
         self.assertEqual(self.card.stop_teaching()["state"], "idle")
@@ -154,7 +181,7 @@ class PlayerHandoffTests(unittest.TestCase):
         self.card.stop()
 
     def test_failed_start_only_rolls_back_a_player_this_attempt_stopped(self):
-        for state, operations in (("active", ["stop_app", "start_app"]), ("stopped", [])):
+        for state, operations in (("active", ["stop_app", "start_app"]), ("closed", ["stop_app"])):
             self.operations.clear()
             self.player = state
             self._fail_start(output_active=False)
@@ -173,7 +200,7 @@ class PlayerHandoffTests(unittest.TestCase):
         self.assertEqual(self.operations, ["stop_app", "start_app"])
 
     def test_unconfirmed_stop_blocks_service_restart_even_after_repeated_stop(self):
-        self.start(player="stopped")
+        self.start(player="closed")
         self.released = False
         action = self.play()
         self.assertEqual(action["status"], "error")
@@ -181,7 +208,7 @@ class PlayerHandoffTests(unittest.TestCase):
         self.card.stop()
         self.card.stop()
         self.assertFalse(self.card.output_released)
-        self.assertFalse(self.operations)
+        self.assertEqual(self.operations, ["stop_app"])
 
     def test_existing_arm_owner_blocks_service_switch(self):
         other = ArmLease(self.path)

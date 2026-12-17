@@ -300,6 +300,9 @@ class TeleopProcessCard:
                 if live_start:
                     mdu_address(self.player.host)
                     self._switch_player(False)
+                    # Private socket only. dispatch() filters caller-supplied
+                    # fields, and repeat starts carry no new stop receipt.
+                    args = dict(args, _stop_ack_mdu=self.player.host)
                     self.restore_error = None
                     if self.cancel.is_set():
                         raise ValueError("coordinator_start_cancelled")
