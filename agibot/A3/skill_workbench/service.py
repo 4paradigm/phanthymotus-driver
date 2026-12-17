@@ -19,6 +19,7 @@ from .package import pack, read_package, SCHEMA as PACKAGE_SCHEMA, SKILL_FIELDS
 
 PROTOCOL = "motus.workbench/1"
 ASSET_SCHEMA = "motus.teaching.asset/1"
+_MANIFEST_ID = re.compile(r"[a-f0-9]{32}")
 
 
 class _RecordingInUse(ValueError):
@@ -44,7 +45,13 @@ def _read_manifest(path, error, encoding=None):
         info = os.fstat(stream.fileno())
         if not stat.S_ISREG(info.st_mode) or info.st_size > 32768:
             raise ValueError(error)
-        return json.load(stream)
+        try:
+            manifest = json.load(stream)
+        except RecursionError as exc:
+            raise ValueError(error) from exc
+        if not isinstance(manifest, dict):
+            raise ValueError(error)
+        return manifest
 
 
 class TeachingPlugin:
@@ -161,7 +168,7 @@ class TeachingPlugin:
             json.dump(value, stream, ensure_ascii=False, allow_nan=False)
 
     def _load_draft(self, ident):
-        if not isinstance(ident, str) or not re.fullmatch('[a-f0-9]{32}', ident):
+        if not isinstance(ident, str) or not _MANIFEST_ID.fullmatch(ident):
             raise ValueError('invalid_draft_id')
         path = self.directory / 'drafts' / (ident+'.json')
         draft = _read_manifest(path, "invalid_import_draft")
@@ -261,7 +268,7 @@ class TeachingPlugin:
         return result
 
     def _asset_metadata(self, asset_id):
-        if not isinstance(asset_id, str) or not re.fullmatch(r"[a-f0-9]{32}", asset_id):
+        if not isinstance(asset_id, str) or not _MANIFEST_ID.fullmatch(asset_id):
             raise ValueError("invalid_teaching_asset_id")
         asset = _read_manifest(self.directory / (asset_id + ".json"), "invalid_teaching_asset", encoding="utf-8")
         if asset.get("schema") != ASSET_SCHEMA or asset.get("id") != asset_id or asset.get("adapter") != self.name:
@@ -344,8 +351,23 @@ class TeachingPlugin:
         # Read only the small manifests, never deserialize every referenced trajectory.
         for directory, read in ((self.directory, self._asset_metadata),
                                 (self.directory / "drafts", self._load_draft)):
-            for path in directory.glob("*.json"):
-                if read(path.stem)["recording"]["filename"] == filename:
+            # glob can hide directory read errors. Only missing directories are empty.
+            try:
+                names = os.listdir(directory)
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                raise ValueError(f"无法核对录制引用，请检查目录 {directory.name}。") from exc
+            for name in names:
+                ident, extension = os.path.splitext(name)
+                if extension != ".json" or not _MANIFEST_ID.fullmatch(ident):
+                    continue
+                try:
+                    reference = read(ident)["recording"]["filename"]
+                    self.adapter.store.title(reference)  # Validate the filename without reading the trajectory.
+                except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+                    raise ValueError(f"无法核对录制引用，请检查 {directory.name}/{name}。") from exc
+                if reference == filename:
                     raise _RecordingInUse("录制已被保存的技能或待验证动作引用，不能改名、覆盖或删除。")
 
     def _name_conflict(self, args, clip, identity):
@@ -525,7 +547,7 @@ class TeachingPlugin:
                         draft = self._load_draft(path.stem)
                         drafts.append({'id': draft['id'], 'name': draft['imported']['metadata']['name'],
                                        'compatibility': draft['imported']['compatibility']})
-                    except (ValueError, KeyError, OSError):
+                    except (ValueError, KeyError, OSError, TypeError, AttributeError):
                         continue
                 return {'drafts': drafts}
             if action in ("package_definition", "export"):

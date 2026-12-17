@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 import sys
 import tempfile
+import threading
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -12,6 +13,33 @@ from agibot.A3.teleop_card import TeleopPreviewCard
 from agibot.A3.teleop_pipeline import OfflinePipeline
 from agibot.A3.teleop_kinematics import A3Kinematics, JOINT_NAMES, WAIST_NAMES
 import test_teleop_session as fixtures
+
+
+class TeleopCleanupTests(unittest.TestCase):
+    def test_fault_cleanup_updates_errors_under_lock_but_closes_outside_it(self):
+        writes = []
+
+        class Card(TeleopPreviewCard):
+            def __setattr__(self, name, value):
+                if name == "error" and value:
+                    writes.append((value, self.lock.locked()))
+                super().__setattr__(name, value)
+
+        card = Card(background=False)
+        card.lock = threading.Lock()
+        card.step = Mock(side_effect=RuntimeError("bridge_fault"))
+        card._pause_tracking = Mock()
+
+        def close():
+            self.assertFalse(card.lock.locked())
+            raise RuntimeError("close_failed")
+
+        card.executor = SimpleNamespace(close=close, capture=None,
+                                        bus=SimpleNamespace(offline=False, owner="held"))
+        card._run()
+        self.assertEqual(writes, [("bridge_fault", True), ("arm_stop_unconfirmed", True),
+                                  ("arm_stop_unconfirmed; cleanup: preview_cleanup_unconfirmed: close_failed", True)])
+        self.assertFalse(card.output_released)
 
 
 class LiveTeleopCardTests(unittest.TestCase):

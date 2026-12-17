@@ -653,9 +653,10 @@ class TeleopPreviewCard:
             self._close_resources(executor, bridge, pipeline)
         finally:
             if executor is not None:
-                self.output_released = executor.bus.offline or executor.bus.owner is None
-                if not self.output_released:
-                    self.error = "arm_stop_unconfirmed"
+                with self.lock:
+                    self.output_released = executor.bus.offline or executor.bus.owner is None
+                    if not self.output_released:
+                        self.error = "arm_stop_unconfirmed"
                 if executor.capture is not None:
                     self._finish_recording(executor)
 
@@ -675,20 +676,22 @@ class TeleopPreviewCard:
                     self._pause_tracking("preview_fault")
                 self.cancel.set()
                 break
-        if self.error:
-            # Do not acquire management here: an external stop may own it while
-            # joining this thread. Cleanup is idempotent and stop can repeat it.
+        # Do not acquire management here: an external stop may own it while
+        # joining this thread. Cleanup is idempotent and stop can repeat it.
+        with self.lock:
+            if not self.error:
+                return
+            self.running = False
+            pipeline, bridge, executor = self.pipeline, self.bridge, self.executor
+        try:
+            self._shutdown(executor, bridge, pipeline)
+        except Exception as exc:
             with self.lock:
-                self.running = False
-                pipeline, bridge, executor = self.pipeline, self.bridge, self.executor
-            try:
-                self._shutdown(executor, bridge, pipeline)
-            except Exception as exc:
                 self.error += "; cleanup: " + str(exc)
-            else:
-                with self.lock:
-                    if self.pipeline is pipeline and self.error != "arm_stop_unconfirmed":
-                        self.pipeline = self.bridge = self.executor = self.thread = None
+        else:
+            with self.lock:
+                if self.pipeline is pipeline and self.error != "arm_stop_unconfirmed":
+                    self.pipeline = self.bridge = self.executor = self.thread = None
 
     def stop(self):
         self.cancel.set()

@@ -544,7 +544,15 @@ def serve(role, protocol):
                             live_writer(cmd["names"], cmd["positions"], cmd["velocities"], cmd["efforts"])
                             previous_publish_ns, previous_return_ns = publish_ns, time.monotonic_ns()
                         elif cmd.get("kind") == "arm_stop":
-                            settled, observed_vel = settle.cut_and_wait(live_writer, stop)
+                            try:
+                                settled, observed_vel = settle.cut_and_wait(live_writer, stop)
+                            except Exception as exc:
+                                # Only this CUT can fail this seq. A fault event alone
+                                # does not wake the parent waiting for its receipt.
+                                emit({"kind": "arm_stop_ack", "seq": cmd.get("seq"),
+                                      "write_error": write_error, "confirmed": False,
+                                      "reason": f"arm_stop_failed: {exc}"})
+                                raise  # Latch the writer fault and report it as usual.
                             # CUT can succeed even when a queued frame failed after the last drain.
                             emit({"kind": "arm_stop_ack", "seq": cmd.get("seq"),
                                   "write_error": write_error,

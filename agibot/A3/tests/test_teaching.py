@@ -1,4 +1,5 @@
 """Exercise the A3 workbench using a simulated controller."""
+import json
 import math
 from pathlib import Path
 import sys
@@ -293,6 +294,52 @@ class TeachingTests(TeachingFixture):
         target = self.store.rename(original.filename, "抬手", self.store.identity(original.filename))
         self.name_args = dict(name="抬手", draft_id=self.draft_id)
         return source, target
+
+    def test_recording_edits_ignore_unrelated_json(self):
+        _, target = self.duplicate_title()
+        root = self.service.directory
+        (root / "drafts").mkdir(parents=True)
+        (root / "notes.json").write_text("{")
+        (root / "drafts" / "settings.json").write_text("[]")
+        self.call("name_recording", draft_id=self.draft_id, name="新录制")
+        preview = self.call("name_recording", **self.name_args)
+        self.call("name_recording", **self.name_args, execute=True, preview_id=preview["preview_id"])
+        self.assertEqual(self.store.names(), [target])
+        self.call("delete_recording", **self.delete_args(target))
+        self.assertFalse(self.store.names())
+
+    def test_recording_edits_report_unreadable_manifest_and_preserve_clips(self):
+        source, target = self.duplicate_title()
+        clips = {name: self.store.load(name) for name in (source, target)}
+        delete = self.delete_args(target)
+        preview = self.call("name_recording", **self.name_args)
+        overwrite = dict(self.name_args, execute=True, preview_id=preview["preview_id"])
+        root, ident = self.service.directory, "a" * 32
+        (root / "drafts").mkdir(parents=True)
+        asset = root / (ident + ".json")
+        draft = root / "drafts" / asset.name
+        imported = dict(id=ident, imported=True)
+        for path, body in ((asset, "{"), (asset, "[]"), (draft, "null"), (draft, json.dumps(imported)),
+                           (draft, json.dumps(dict(imported, recording={"filename": None})))):
+            path.write_text(body)
+            with self.subTest(path=path, body=body):
+                reason = f"{path.parent.name}/{path.name}"
+                self.assertEqual(self.call("draft_list"), {"drafts": []})
+                self.assert_rejected("name_recording", reason, draft_id=self.draft_id, name="改名")
+                self.assert_rejected("name_recording", reason, **overwrite)
+                self.assert_rejected("delete_recording", reason, **delete)
+                self.assertEqual({name: self.store.load(name) for name in self.store.names()}, clips)
+            path.unlink()
+
+    def test_delete_requires_readable_manifest_directory_and_files(self):
+        filename = self.record()
+        root = self.service.directory
+        root.mkdir()
+        (root / "drafts").write_text("not a directory")
+        self.assert_rejected("delete_recording", "目录 drafts", filename=filename)
+        link = root / ("b" * 32 + ".json")
+        link.symlink_to("missing")
+        self.assert_rejected("delete_recording", link.name, filename=filename)
 
     def test_overwrite_requires_fresh_confirmation_and_updates_draft_and_playback(self):
         source, target = self.duplicate_title()

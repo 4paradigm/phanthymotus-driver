@@ -324,11 +324,9 @@ def build_bundle_plugins(config=None, transport=None, ros2=None):
     def patched_init(self, cfg, transport=None):
         original_init(self, cfg, cfg.pop("_transport_for_tests", None) or transport)
 
-    device.A3Rpc.__init__ = patched_init
-    try:
+    # Fake ROS bundles must not start real MQTT reconnect threads in the test image.
+    with patch.object(device.A3Rpc, "__init__", patched_init), patch.object(device.SkillStateSubscriber, "start"):
         return device.build_plugins(config, "test_ns", ros2 or FakeROS2()), transport
-    finally:
-        device.A3Rpc.__init__ = original_init
 
 
 def tool_definitions(plugins):
@@ -2180,12 +2178,28 @@ class RpcDispatchTests(unittest.TestCase):
 
         clock = types.SimpleNamespace(monotonic=lambda: sim.now, time=lambda: sim.now, time_ns=stamp_ns, sleep=tick)
         ros_clock = types.SimpleNamespace(now=lambda: types.SimpleNamespace(nanoseconds=stamp_ns()))
-        with patch.object(device, "time", clock), patch.object(loco, "_start_stream"), patch.object(loco, "_monitor"), \
+        owner = threading.current_thread()
+
+        class YawClock:
+            # The test drives _stream synchronously. Other device threads must
+            # not advance simulated odometry when they call time.sleep().
+            def __getattr__(self, name):
+                return getattr(clock if threading.current_thread() is owner else time, name)
+
+        with patch.object(device, "time", YawClock()), patch.object(loco, "_start_stream"), patch.object(loco, "_monitor"), \
                 patch.object(self.nodes.robot, "get_clock", return_value=ros_clock, create=True), \
                 patch.object(self.nodes, "publish_wrapper", side_effect=record), \
                 patch.object(device, "_notify_async", side_effect=lambda *args: sim.events.append(args)):
             feedback()
             yield sim
+
+    def test_yaw_clock_is_local_to_the_simulation_thread(self):
+        with self._yaw_robot() as sim, ThreadPoolExecutor(max_workers=1) as pool:
+            before = sim.now
+            pool.submit(lambda: device.time.sleep(0.01)).result(timeout=2)
+            self.assertEqual(sim.now, before)
+            device.time.sleep(0.01)
+            self.assertAlmostEqual(sim.now, before + 0.01)
 
     def test_canvas_move_reports_requested_and_measured_relative_yaw(self):
         bundle = DriverBundle(self.plugins)
@@ -4743,9 +4757,12 @@ class RobotSubnetIpTests(unittest.TestCase):
             def getsockname(self):
                 return (getsockname_ip, 12345)
 
-        original_socket = main.socket.socket
-        main.socket.socket = FakeSocket
-        self.addCleanup(setattr, main.socket, "socket", original_socket)
+        # Patch only the driver module. MQTT workers also use the stdlib socket.
+        proxy = types.SimpleNamespace(socket=FakeSocket, AF_INET=main.socket.AF_INET,
+                                      SOCK_DGRAM=main.socket.SOCK_DGRAM)
+        patcher = patch.object(main, "socket", proxy)
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def test_returns_address_on_robot_subnet(self):
         self._patch_socket("10.42.10.77")
@@ -4761,14 +4778,9 @@ class RobotSubnetIpTests(unittest.TestCase):
         self.assertEqual(main._robot_subnet_ip(), "")
 
     def test_socket_error_returns_empty(self):
-        class FailingSocket:
-            def __init__(self, family, kind):
-                raise OSError("no route to host")
-
-        original_socket = main.socket.socket
-        main.socket.socket = FailingSocket
-        self.addCleanup(setattr, main.socket, "socket", original_socket)
-        self.assertEqual(main._robot_subnet_ip(), "")
+        self._patch_socket("10.42.10.77")
+        with patch.object(main.socket, "socket", side_effect=OSError("no route to host")):
+            self.assertEqual(main._robot_subnet_ip(), "")
 
     def test_occupied_driver_port_rejects_start_before_dds_or_registration(self):
         import socket
@@ -4795,25 +4807,7 @@ class RobotSubnetIpTests(unittest.TestCase):
         # build step creates — the write failed on the robot, the OSError
         # branch cleared FASTRTPS_DEFAULT_PROFILES_FILE, and both domains
         # fell back to every interface.
-        class FakeSocket:
-            def __init__(self, family, kind):
-                pass
-
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *exc):
-                return False
-
-            def connect(self, address):
-                pass
-
-            def getsockname(self):
-                return ("10.42.10.77", 12345)
-
-        original_socket = main.socket.socket
-        main.socket.socket = FakeSocket
-        self.addCleanup(setattr, main.socket, "socket", original_socket)
+        self._patch_socket("10.42.10.77")
         # Redirect the profile path into a temp dir (parent directory exists,
         # so the write succeeds like it does in the container).
         with tempfile.TemporaryDirectory() as tmp:

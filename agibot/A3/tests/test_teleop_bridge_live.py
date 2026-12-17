@@ -135,6 +135,30 @@ class LiveBridgeTest(unittest.TestCase):
         self.assertEqual(order[:4], ["arm", "cut", "arm_stop_ack", "fault"])
         self.assertEqual(order.count("arm"), 1)
 
+    def test_failed_cut_acknowledges_only_its_own_stop_and_blocks_further_writes(self):
+        with self.arm_reader([]):
+            self.node.destroy_publisher.side_effect = [False, True]
+            commands = ('{"kind":"arm_stop","seq":7}\n{bad json\n'
+                        '{"kind":"arm_begin"}\n' + json.dumps(self.command()) + "\n")
+            with patch("sys.stdin", io.StringIO(commands)):
+                bridge.serve("robot_live", self.protocol)
+        self.node.create_publisher.return_value.publish.assert_not_called()
+        self.assertEqual([e["kind"] for e in self.events], ["arm_stop_ack", "fault", "fault", "ready"])
+        ack = self.events[0]
+        self.assertEqual(ack["seq"], 7)
+        self.assertIs(ack["confirmed"], False)
+        self.assertEqual(ack["reason"], "arm_stop_failed: arm_publisher_cut_failed")
+
+    def test_settle_exception_preserves_the_first_write_error(self):
+        with self.arm_reader([self.command(100), {"kind": "arm_stop", "seq": 8}]), \
+                patch.object(bridge.ArmSettle, "cut_and_wait", side_effect=RuntimeError("observe_failed")):
+            bridge.serve("robot_live", self.protocol)
+        ack, = (e for e in self.events if e["kind"] == "arm_stop_ack")
+        self.assertEqual(ack["seq"], 8)
+        self.assertIs(ack["confirmed"], False)
+        self.assertEqual(ack["write_error"], "arm_command_expired")
+        self.assertEqual(ack["reason"], "arm_stop_failed: observe_failed")
+
 
 if __name__ == "__main__":
     unittest.main()
