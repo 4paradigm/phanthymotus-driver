@@ -578,11 +578,9 @@ class S10ControlledSpatialPlugin:
     def _send_navigation(self, action, args, epoch, tag):
         public_goal = action in {"navigate_to_tag", "navigate_to_pose"}
         if public_goal:
-            unsupported = set(args) - set(self.ACTIONS[action][0]) - {"_tool_name"}
+            unsupported = set(args) - set(self.ACTIONS[action][0]) - {"_tool_name", "point_type"}
             if args.get("gait") == "navigation_flat":
                 unsupported.discard("gait")
-            if type(args.get("point_type")) is int and args["point_type"] == 1:
-                unsupported.discard("point_type")
             if unsupported:
                 return {"ok": False, "code": "INVALID_ARGUMENT",
                         "error": "unsupported navigation options: " + ", ".join(sorted(unsupported))}
