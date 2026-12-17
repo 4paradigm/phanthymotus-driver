@@ -31,10 +31,11 @@ from pick_place.transfer import (SIDE_GRASP_SEEDS_DEG, BodyStateUnavailable, Tra
 
 URDF = (ROOT / "resource" / "panther.urdf").read_text()
 LIMITS = parse_joint_limits(URDF)
-TOOL = (-0.013, 0.0, -0.085)
+TOOL = (-0.013, 0.0, -0.133)
 K = np.array([[522.754, 0, 323.204], [0, 522.828, 242.012], [0, 0, 1.0]])
 WIDTH, HEIGHT = 640, 480
-TABLE_Z = -0.52
+# Top-grasp scene: a desk low enough for a vertical hand with the 133 mm tool.
+TABLE_Z = -0.568
 BOX = {"centre": (0.40, -0.20), "size": (0.070, 0.040, 0.060), "yaw": math.radians(30)}
 RGB_TOPIC, DEPTH_TOPIC = "/ns/panther/camera/rgb", "/ns/panther/camera/depth"
 LONG_AXIS = np.array([math.cos(BOX["yaw"]), math.sin(BOX["yaw"])])
@@ -118,7 +119,7 @@ def ready_pose():
     """A raised pose above the workspace, solved once for the tests."""
     target = np.eye(4)
     target[:3, :3] = top_down_rotation([1, 0, 0])
-    target[:3, 3] = [0.40, -0.25, -0.35]
+    target[:3, 3] = [0.40, -0.25, -0.40]
     seed = np.radians([33, -92, -2, -140, -100, 68, -11, 39])
     return chain().solve(target, seed, LIMITS)
 

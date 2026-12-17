@@ -165,11 +165,14 @@ plugins:
     # head camera and both arms are mounted.
     base_link: body_link
     tip_link: right_connector
-    # Point between the fingertip pads in right_connector, from the vendor
-    # finger geometry (rf03 at about -0.089 m). Not measured yet: every table
-    # clearance check depends on it (pick_place/README.md, "阈值依据"), so it
-    # must be measured before the first transfer.
-    tool_offset_m: [-0.013, 0.0, -0.085]
+    # Fingertips (midpoint between the two) in right_connector. Measured from a
+    # tape photo on 2026-12-17: the connector seam is at 4.7 cm, the finger
+    # pivots at 9.5 and 13.5 cm (4.8 and 8.9 cm in the URDF), the tips at 18 cm,
+    # so z = -0.133 m. The vendor URDF stops at the lower pivot (about -0.089 m)
+    # and leaves out the 45 mm finger pads. x is still the URDF value. Every
+    # table clearance check depends on it (pick_place/README.md, "阈值依据");
+    # check it on the robot before the first transfer.
+    tool_offset_m: [-0.013, 0.0, -0.133]
     # Raised pose where the open gripper clears the base, joint_ra0..ra7 in
     # degrees. The vendor rest pose is outside the URDF limits and too low to
     # open the gripper. Leave empty until measured on the robot: transfers are

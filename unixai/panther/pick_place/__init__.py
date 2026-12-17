@@ -104,7 +104,7 @@ class PickPlacePlugin:
         self._joints = tuple(f"joint_{prefix}{i}" for i in range(8))
         self._base_link = driver_config.get("base_link", "body_link")
         self._tip_link = driver_config.get("tip_link", f"{self._side}_connector")
-        self._tool_offset = [float(v) for v in driver_config.get("tool_offset_m", [-0.013, 0.0, -0.085])]
+        self._tool_offset = [float(v) for v in driver_config.get("tool_offset_m", [-0.013, 0.0, -0.133])]
         self._curve = GripperCurve(driver_config.get("gripper_curve"))
         self._fingers_m = (float(driver_config.get("finger_thickness_mm", 15)) / 1000,
                            float(driver_config.get("finger_width_mm", 30)) / 1000)
