@@ -103,12 +103,20 @@ class UpperReplayCard:
         actions = {'capture': [], 'finish': [], 'play': ['confirm', 'speed_scale'], 'info': [], 'stop': []}
         return {'name': self.PREFIX, 'title': 'Q1 上肢轨迹回放', 'type': 'actuator',
                 'multiInstance': False, 'description': '采集当前双臂反馈，在自定义上肢模式回放最近一段。停止仅停止发送。',
-                'inputSchema': {'type': 'object', 'required': ['action'], 'x-resource': 'q1_upper_replay',
+                'inputSchema': {'type': 'object', 'required': ['action'], 'x-resource': ['arm_l', 'arm_r', 'waist'],
+                    'x-is-dangerous': True,
+                    'allOf': [{
+                        'if': {'properties': {'action': {'const': 'play'}}, 'required': ['action']},
+                        'then': {'required': ['confirm'], 'properties': {'confirm': {'const': True}}},
+                    }],
                     'x-hooks': {'on_interrupt_motion': {'action': 'stop'}, 'on_interrupt_all': {'action': 'stop'}},
                     'properties': {'action': {'type': 'string', 'enum': list(actions)},
-                                   'confirm': {'type': 'boolean', 'default': False},
+                                   'confirm': {'type': 'boolean',
+                                               'description': '每次回放前确认机身稳定、活动空间及急停准备，显式传入 true。'},
                                    'speed_scale': {'type': 'number', 'minimum': .5, 'maximum': 2, 'default': 1}},
-                    'x-action-params': {k: {'params': v} for k, v in actions.items()}}}
+                    'x-action-params': {
+                        k: {'params': v, 'required': ['confirm'] if k == 'play' else []}
+                        for k, v in actions.items()}}}
 
     def start(self):
         return {'state': 'ready'}

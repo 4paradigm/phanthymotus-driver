@@ -56,6 +56,23 @@ class ReplayTest(unittest.TestCase):
         self.assertTrue(all(p[:2] == STAND[:2] for p in self.commands))
         self.assertEqual(self.play()["speed_scale"], 1.)
 
+    def test_motion_contract(self):
+        from jsonschema import Draft202012Validator
+        schema = self.owner.get_tool()["inputSchema"]
+        self.assertIs(schema["x-is-dangerous"], True)
+        self.assertCountEqual(schema["x-resource"], ["arm_l", "arm_r", "waist"])
+        self.assertNotIn("default", schema["properties"]["confirm"])
+        self.assertEqual(schema["x-action-params"]["play"]["required"], ["confirm"])
+        Draft202012Validator.check_schema(schema)
+        validator = Draft202012Validator(schema)
+        for action in ("capture", "finish", "info", "stop"):
+            self.assertTrue(validator.is_valid({"action": action}))
+        self.assertFalse(validator.is_valid({"action": "play"}))
+        for value in (False, 1, "true", None):
+            self.assertFalse(validator.is_valid({"action": "play", "confirm": value}))
+            self.assertIn("error", self.owner.dispatch("play", {"confirm": value}))
+        self.assertTrue(validator.is_valid({"action": "play", "confirm": True}))
+
     def test_input(self):
         self.assertEqual(self.speed.dispatch("preset", {"preset": "1x"})["error"], "no_adjustable_replay")
         self.assertIn("error", self.owner.dispatch("play", {}))

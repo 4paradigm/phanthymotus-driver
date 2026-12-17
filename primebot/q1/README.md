@@ -394,5 +394,15 @@ No mode transition, file import or robot-side save is performed.
    This does not confirm physical standstill or switch modes. Use the hardware
    stop procedure if necessary. Never rely on software stop for emergency braking.
 
-Offline from primebot/q1/tests:
+The replay guards are provisional commissioning constraints. The nearest arm
+joint limit in the SDK table is right shoulder roll (0.0873 rad versus
+-0.22262 rad standing), leaving 0.30992 rad. The 0.30 rad window is a joint
+position check, not collision clearance. The trial velocity cap of 0.5 rad/s
+is below the SDK arm maximum of 22 rad/s. Approach is limited to 30% of the
+trial cap. A 40 ms command gap is four nominal cycles, or up to 0.02 rad of
+reference motion. The 100 ms freshness and 0.10 rad tracking gates are
+engineering assumptions, not measured stopping bounds. Validate tracking,
+stop and mode loss under supervision before considering merge.
+
+Offline from primebot/q1/tests with tests/requirements.txt installed:
 `python -B -m unittest test_upper_replay test_replay_bridge test_integration test_vendor_link test_preset_postures`.
