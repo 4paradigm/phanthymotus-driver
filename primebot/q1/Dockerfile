@@ -29,6 +29,11 @@ COPY playback_speed.py upper_replay.py main.py battery.py led.py led_robot.py lo
      joints.py joints_reader.py skeleton_model.py expression.py vision_capture.py config.yaml primebot/q1/
 COPY deploy/jetson_main.py /work/primebot/q1/jetson_main.py
 RUN /bin/bash -ec 'source /opt/ros/humble/setup.bash && source /q1_ws/install/setup.bash && python3 -c "from aimdk_msgs.srv import PlayTts, GetVolume, SetVolume, StopTtsTraceId; from aimdk_msgs.msg import TtsStatus; from rclpy.type_support import check_for_type_support; [check_for_type_support(t) for t in (PlayTts, GetVolume, SetVolume, StopTtsTraceId, TtsStatus)]"'
+# Validate replay types even when hardware output is disabled at runtime.
+RUN /bin/bash -ec 'source /opt/ros/humble/setup.bash && source /q1_ws/install/setup.bash && \
+    python3 -B -c "from aimdk_msgs.msg import JointCommand, McCustomJointCommand, JointStateArray; \
+    from rclpy.type_support import check_for_type_support; \
+    [check_for_type_support(t) for t in (JointCommand, McCustomJointCommand, JointStateArray)]"'
 ENV PYTHONPATH=/work PYTHONUNBUFFERED=1 RCUTILS_COLORIZED_OUTPUT=0 RMW_IMPLEMENTATION=rmw_fastrtps_cpp
 ENV HOME=/tmp ROS_LOG_DIR=/tmp/q1-ros-log
 RUN command -v parec >/dev/null && /bin/bash -ec 'source /opt/ros/humble/setup.bash && source /ros_ws/install/setup.bash && /usr/bin/python3 -c "from audio_msgs.msg import AudioChunk"'
