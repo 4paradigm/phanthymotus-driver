@@ -57,7 +57,9 @@ def definition():
         "on_interrupt_motion": {"action": "stop_nav"},
         "on_interrupt_all": {"action": "stop_nav"},
     }
-    schema["x-completion"] = {"actions": ["navigate_to_tag", "navigate_to_pose"], "timeout": Navigation.TIMEOUT_S}
+    # Leave room for cancellation, polling and three 3 s ACP attempts with two backoffs.
+    schema["x-completion"] = {"actions": ["navigate_to_tag", "navigate_to_pose"],
+                              "timeout": Navigation.TIMEOUT_S + 30}
     return tool("controlled_spatial", "actuator",
                 "Controlled mapping & navigation — user manually drives the robot during mapping. "
                 "Supports: start/stop mapping, tag places, list/delete maps, load map, navigate between tags.", schema)
@@ -138,17 +140,15 @@ class ControlledSpatial:
         return [dict(row) for row in self.db.execute(
             "SELECT name, description, x, y, yaw FROM tags WHERE map=? ORDER BY name", (name,))]
 
-    def execute(self, action, args, sensor):
+    def execute(self, action, args, sensor, stop_count=None):
         if action == "list_maps":
             return {"maps": sensor.maps(refresh=True)}
-        if action in ("pause_nav", "resume_nav", "stop_nav"):
+        if action in ("pause_nav", "resume_nav"):
             if action == "resume_nav":
                 self.require_localization(sensor)
-            if action == "stop_nav":
-                return sensor.command(action, confirm_inactive=args.get("confirm_inactive") is True)
-            return sensor.command(action)
+            return sensor.command(action, stop_count=stop_count)
         if action in ("start_mapping", "stop_mapping", "load_map", "delete_map"):
-            return self.change_map(action, args, sensor)
+            return sensor.change_map(action, args)
         if action == "relocalize":
             chassis = sensor.chassis.snapshot()
             if self.building or sensor.recording or (chassis["available"] and chassis["chassis"].get("mapping")):
@@ -209,51 +209,10 @@ class ControlledSpatial:
             target = args
         coords = _pose_coordinates(target)
         timeout = positive_number(args.get("stall_timeout", 90), "stall_timeout")
-        result = sensor.command("navigate", map_name=name, target=tag or "pose",
+        result = sensor.command("navigate", stop_count=stop_count, map_name=name, target=tag or "pose",
                                 speed_factor=factor, stall_timeout=timeout, **coords)
         return {"status": "navigating", "action_id": result["action_id"], "speed_factor": factor,
                 **({"target": tag, "pose": coords} if tag else {"target_pose": coords})}
-
-    def change_map(self, action, args, sensor):
-        stopping = action == "stop_mapping"
-        name = self.building if stopping else args.get("map_name")
-        if stopping and not name:
-            raise ValueError("No active mapping session")
-        if not isinstance(name, str) or not name.strip():
-            raise ValueError("map_name is required")
-        if not stopping and (self.building or sensor.recording):
-            raise ValueError("Finish the current mapping or recording session first")
-        if action == "delete_map" and not self.db.execute("SELECT 1 FROM owned_maps WHERE name=?", (name,)).fetchone():
-            raise ValueError("Only maps created by this card can be deleted")
-        if action == "load_map" and sensor.cloud_path(name).is_file() and name not in sensor.command("list_maps")["maps"]:
-            raise ValueError("This map is a preview-only cloud; load a native chassis map")
-        result = sensor.command(action, map_name=name, keep_capture=bool(sensor.recording))
-        with sensor._lock, self.db:
-            if action == "delete_map":
-                self.db.execute("DELETE FROM tags WHERE map=?", (name,))
-                self.db.execute("DELETE FROM owned_maps WHERE name=?", (name,))
-                sensor.cloud_path(name).unlink(missing_ok=True)
-                sensor.native_path(name).unlink(missing_ok=True)
-                sensor._map_names = tuple(m for m in sensor._map_names if m != name)
-                if sensor.preview_map == name:
-                    sensor.preview_map = None
-                return result
-            if action == "start_mapping":
-                self.db.execute("INSERT INTO mapping_session VALUES (?)", (name,))
-                self.db.execute("INSERT OR REPLACE INTO owned_maps VALUES (?,?)", (name, int(time.time())))
-                self.building = name
-            if stopping:
-                self.db.execute("DELETE FROM mapping_session")
-        if action in ("load_map", "stop_mapping"):
-            sensor.export_native(name, result)
-        with sensor._lock:
-            if stopping:
-                self.building = None
-            sensor.preview_map = name
-            sensor.cloud.clear()
-            if not sensor.recording:
-                sensor.voxels.clear()
-        return result
 
     def require_localization(self, sensor):
         chassis = sensor.chassis.snapshot()

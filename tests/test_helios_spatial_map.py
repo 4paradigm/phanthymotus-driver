@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.request import Request, urlopen
 import json
+import os
 from pathlib import Path
 from queue import Queue
 import ssl
@@ -78,7 +79,7 @@ def test_g1_card_contracts(g1_spatial):
     expected_view["inputSchema"]["properties"]["map_name"]["description"] = "Map name for select_map or record_cloud"
     assert view == expected_view
     expected = g1_spatial._tool_def(None)
-    expected["inputSchema"]["x-completion"]["timeout"] = 600
+    expected["inputSchema"]["x-completion"]["timeout"] = 630
     for key in ("speed", "mode"):
         # Helios documents the supported VMR policy in these field descriptions.
         expected["inputSchema"]["properties"][key]["description"] = control["inputSchema"]["properties"][key]["description"]
@@ -174,7 +175,7 @@ def test_navigation_rejects_invalid_callback_configuration(vmr_sensor, monkeypat
 @pytest.fixture
 def vmr_sensor(tmp_path):
     (tmp_path / "py_client_common.py").write_text(
-        "class ClientConfig: pass\ndef init_client(c): return True\ndef close_client(): pass\n")
+        "class ClientConfig: pass\ndef init_client(c): return True\ndef is_client_connected(): return True\ndef close_client(): pass\n")
     (tmp_path / "localization.py").write_text("""import asyncio, time
 from types import SimpleNamespace
 class ReLocationInfo: pass
@@ -234,6 +235,40 @@ def test_incomplete_spatial_sdk_reports_the_missing_module(vmr_sensor, missing):
     error = sensor.dispatch("start", {})["error"]
     assert missing in error and "HELIOS_VMR_SDK_DIR" in error
     assert sensor._process is None and not sensor._users
+
+
+def test_spatial_maps_use_configured_vmr_endpoint():
+    sensor = HeliosSpatialMap({"odometry_sdk_host": "controller.local", "odometry_sdk_port": 9012})
+    assert (sensor._host, sensor._port) == ("controller.local", 9012)
+
+
+def test_map_update_does_not_queue_ticks_or_block_ros(vmr_sensor, monkeypatch):
+    entered, release = threading.Event(), threading.Event()
+
+    def tick():
+        entered.set()
+        assert release.wait(4)
+
+    update = Mock(side_effect=tick)
+    monkeypatch.setattr(vmr_sensor, "_tick", update)
+    try:
+        vmr_sensor._schedule_tick()
+        assert entered.wait(2)
+        vmr_sensor._schedule_tick()
+    finally:
+        release.set()
+    vmr_sensor._last_tick.result(timeout=2)
+    update.assert_called_once_with()
+
+
+def test_bad_worker_line_does_not_lose_the_next_snapshot(vmr_sensor, capsys):
+    reader, writer = os.pipe()
+    with os.fdopen(writer, "w") as output:
+        print("invalid", file=output)
+        print(json.dumps({"state": "online", "map_name": "lab"}), file=output)
+    vmr_sensor._receive(None, reader)
+    assert "invalid spatial worker reply" in capsys.readouterr().err
+    assert vmr_sensor.payload()["map_name"] == "lab"
 
 
 def test_worker_timeout_is_a_card_error(vmr_sensor, monkeypatch):
@@ -648,23 +683,24 @@ def test_fast_navigation_waits_for_mcp_response(vmr_sensor, mcp_http, acp_posts,
     assert acp_posts.empty()
 
 
-def test_failed_mcp_write_does_not_publish_navigation(vmr_sensor, mcp_http, acp_posts, monkeypatch):
+@pytest.mark.parametrize("x, state", [(1, "completed"), (2, "cancelled")])
+def test_failed_mcp_write_does_not_publish_navigation(vmr_sensor, mcp_http, acp_posts, monkeypatch, x, state):
     from http.client import RemoteDisconnected
     call, handler = mcp_http
     call("start")
     wait_for(lambda: vmr_sensor.payload()["state"] == "online")
-    finished = threading.Event()
+    finished = Queue()
     original = vmr_sensor._finish_navigation
     def finish(result):
         original(result)
-        finished.set()
+        finished.put(result["state"])
     def broken_write(self, status, payload):
         raise BrokenPipeError("MCP client disconnected")
     monkeypatch.setattr(vmr_sensor, "_finish_navigation", finish)
     monkeypatch.setattr(handler, "send_json", broken_write)
     with pytest.raises(RemoteDisconnected):
-        call("navigate_to_pose", x=1, y=0, yaw=0)
-    assert finished.wait(4)
+        call("navigate_to_pose", x=x, y=0, yaw=0)
+    assert finished.get(timeout=4) == state
     vmr_sensor._callbacks.submit(lambda: None).result(timeout=3)
     assert acp_posts.empty()
 
@@ -684,7 +720,7 @@ def init_client(config):
     assert bundle.dispatch(sensor.PREFIX, {"action": "info"})["startup_error"] == "map service is offline\n" + "x" * 300 + "tail"
     out, err = capfd.readouterr()
     assert r"map service is offline\n" in out and "tail" not in out
-    assert "vendor telemetry" not in out + err
+    assert "vendor telemetry stdout" in out and "vendor telemetry stderr" in err
 
 
 def test_repeat_record_keeps_the_same_unsaved_points(vmr_sensor, monkeypatch):
@@ -805,6 +841,119 @@ def test_interrupt_discards_a_goal_waiting_for_map_io(vmr_sensor, mcp_http, acp_
     accepted = control("navigate_to_pose", x=1, y=0, yaw=0)
     _, result = acp_posts.get(timeout=3)
     assert (result["action_id"], result["status"]) == (accepted["action_id"], "completed")
+
+
+def test_stop_during_pose_lookup_prevents_dispatch(vmr_sensor, mcp_http, acp_posts, monkeypatch):
+    control, _ = mcp_http
+    control("start")
+    wait_for(lambda: vmr_sensor.payload()["state"] == "online")
+    command = vmr_sensor.command
+    reading, release = threading.Event(), threading.Event()
+
+    def slow_pose(action, **args):
+        if action == "pose":
+            reading.set()
+            assert release.wait(5)
+        return command(action, **args)
+
+    monkeypatch.setattr(vmr_sensor, "command", slow_pose)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        goal = pool.submit(control, "navigate_to_pose", x=2, y=0, yaw=0)
+        try:
+            assert reading.wait(3)
+            assert pool.submit(control, "stop_nav").result(timeout=2) == {"status": "stopped"}
+        finally:
+            release.set()
+        assert "interrupted" in goal.result(timeout=3)["error"]
+    assert vmr_sensor._navigation is None and acp_posts.empty()
+
+
+@pytest.mark.parametrize("resume", [False, True])
+def test_interrupt_during_speed_setup_prevents_vmr_launch(vmr_sensor, mcp_http, acp_posts, resume):
+    sdk = vmr_sensor._sdk
+    with (sdk / "nav.py").open("a") as file:
+        file.write("""
+from pathlib import Path
+import time
+root = Path(__file__).parent
+launch = async_NavigateTo
+def async_NavigateTo(params):
+    (root / "launched").touch()
+    return launch(params)
+def ctrl_speed_factor(factor):
+    if (root / "block").exists():
+        (root / "setting").touch()
+        deadline = time.monotonic() + 6
+        while (root / "block").exists() and time.monotonic() < deadline:
+            time.sleep(.01)
+    return True
+""")
+    call, _ = mcp_http
+    call("start")
+    wait_for(lambda: vmr_sensor.payload()["state"] == "online")
+    if resume:
+        first = call("navigate_to_pose", x=2, y=0, yaw=0)
+        assert call("pause_nav") == {"status": "paused"}
+        (sdk / "launched").unlink()
+    (sdk / "block").touch()
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        goal = pool.submit(call, "resume_nav") if resume else pool.submit(call, "navigate_to_pose", x=2, y=0, yaw=0)
+        try:
+            wait_for((sdk / "setting").exists)
+            stop = pool.submit(call, "stop_nav")
+            wait_for(lambda: any(a == "stop_nav" for a, _ in vmr_sensor._pending.values()), timeout=2)
+        finally:
+            (sdk / "block").unlink()
+        assert "interrupted" in goal.result(timeout=3)["error"]
+        assert stop.result(timeout=3) == {"status": "stopped"}
+    assert not (sdk / "launched").exists()
+    if resume:
+        _, result = acp_posts.get(timeout=3)
+        assert (result["action_id"], result["status"]) == (first["action_id"], "cancelled")
+    assert acp_posts.empty()
+    assert call("navigate_to_pose", x=1, y=0, yaw=0)["status"] == "navigating"
+    assert acp_posts.get(timeout=3)[1]["status"] == "completed"
+
+
+def test_lost_submission_reply_never_reports_stopped(vmr_sensor, mcp_http, acp_posts):
+    with (vmr_sensor._sdk / "nav.py").open("a") as file:
+        file.write("\ndef async_NavigateTo(params): raise ConnectionError('RPC disconnected')\n")
+    call, _ = mcp_http
+    call("start")
+    wait_for(lambda: vmr_sensor.payload()["state"] == "online")
+    assert "RPC disconnected" in call("navigate_to_pose", x=1, y=0, yaw=0)["error"]
+    assert "original VMR handle unavailable" in call("stop_nav")["error"]
+    assert "outcome unknown" in call("navigate_to_pose", x=1, y=0, yaw=0)["error"]
+    assert acp_posts.empty()
+
+
+def test_disconnect_retries_original_handle_and_blocks_new_motion(vmr_sensor, mcp_http, acp_posts):
+    sdk = vmr_sensor._sdk
+    with (sdk / "py_client_common.py").open("a") as file:
+        file.write("""
+from pathlib import Path
+def is_client_connected():
+    return not Path(__file__).with_name("offline").exists()
+""")
+    nav = sdk / "nav.py"
+    nav.write_text(nav.read_text().replace(" def cancel():", """ def cancel():
+  with open(__file__ + ".log", "a") as f:
+   print(x, file=f)
+  raise ConnectionError("no acknowledgement")"""))
+    call, _ = mcp_http
+    call("start")
+    wait_for(lambda: vmr_sensor.payload()["state"] == "online")
+    first = call("navigate_to_pose", x=2, y=0, yaw=0)
+    (sdk / "offline").touch()
+    _, reply = acp_posts.get(timeout=4)
+    assert reply["action_id"] == first["action_id"] and reply["result"]["outcome_unknown"]
+    assert "outcome unknown" in call("stop_nav")["error"]
+    attempts = (sdk / "nav.py.log").read_text
+    assert len(attempts().splitlines()) == 2
+    (sdk / "offline").unlink()
+    wait_for(lambda: len(attempts().splitlines()) == 3)
+    assert "outcome unknown" in call("navigate_to_pose", x=1, y=0, yaw=0)["error"]
+    assert acp_posts.empty()
 
 
 def test_navigation_requires_exact_tag_in_active_map(vmr_sensor, mcp_http, acp_posts, monkeypatch):
@@ -1003,6 +1152,11 @@ def test_g1_navigation_workflow(vmr_sensor, acp_posts, mcp_http):
     sensor._process.wait(timeout=3)
     sensor._tick()
     outcome(live, "error")
+    assert "original VMR handle unavailable" in control("stop_nav")["error"]
+    control("start")
+    wait_for(lambda: sensor.payload()["state"] == "online")
+    assert "original VMR handle unavailable" in control("stop_nav")["error"]
+    assert "outcome unknown" in control("navigate_to_pose", x=1, y=0, yaw=0)["error"]
     assert acp_posts.empty()
 
 def test_same_workflow_with_g1_and_helios_bindings(g1_spatial, vmr_sensor, tmp_path, monkeypatch):

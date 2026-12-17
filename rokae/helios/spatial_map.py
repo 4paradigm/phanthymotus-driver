@@ -18,6 +18,7 @@ import uuid
 from common.vendor_runtime import tool
 from .controlled_spatial import ControlledSpatial, NavigationCompletion, definition
 from .odometry import chassis_feedback
+from .spatial_map_worker import Navigation
 from .spatial_cloud import MAX_POINTS, XYZ, SavedCloud, load_native_cloud, mapping_frame, save_pcd
 from . import spatial_cloud
 
@@ -58,12 +59,13 @@ class HeliosSpatialMap:
         self._completion = None
         self._callbacks = ThreadPoolExecutor(max_workers=1, thread_name_prefix="helios-acp")
         self._operations = threading.RLock()
-        self._motion = threading.Lock()
         self._stop_count = 0
+        self._maintenance = ThreadPoolExecutor(max_workers=1, thread_name_prefix="helios-map")
+        self._last_tick = None
         self._python = Path(os.getenv("HELIOS_SDK_PYTHON_DIR", "/opt/sdk-python")) / "bin/python3.12"
         self._sdk = Path("/opt/helios-spatial-sdk") / "lib"
-        self._host = os.getenv("HELIOS_VMR_HOST") or config.get("spatial_map_sdk_host") or endpoint.hostname
-        self._port = int(config.get("spatial_map_sdk_port", 9003))
+        self._host = config.get("odometry_sdk_host", "192.168.0.100")
+        self._port = int(config.get("odometry_sdk_port", 9003))
         self._lock = threading.RLock()
         self._users = set()
         self._process = None
@@ -110,7 +112,7 @@ class HeliosSpatialMap:
         try:
             self._map_publisher = node.create_publisher(UInt8MultiArray, self._map_topic, 10)
             self._cloud_message = UInt8MultiArray
-            node.create_timer(1.0, self._tick)
+            node.create_timer(1.0, self._schedule_tick)
             self._ros2.executor_core.add_node(node)
             self._node = node
         except Exception:
@@ -126,16 +128,19 @@ class HeliosSpatialMap:
         env = dict(os.environ, PYTHONPATH=os.pathsep.join((str(self._sdk), str(Path(__file__).resolve().parents[2]))),
                    LD_LIBRARY_PATH=os.pathsep.join((str(self._sdk), str(self._python.parent.parent / "lib"))))
         reader, writer = os.pipe()
+        stop_reader, stop_writer = os.pipe()
         try:
-            with os.fdopen(writer, "wb") as output:
+            with os.fdopen(writer, "wb") as output, os.fdopen(stop_reader, "rb") as interrupt:
                 proc = subprocess.Popen(
                     [str(self._python), str(Path(__file__).with_name("spatial_map_worker.py")), self._host,
-                     str(self._port), str(output.fileno()), self.control.building or self.recording or ""],
-                    pass_fds=(output.fileno(),), env=env, stdin=subprocess.PIPE, text=True,
-                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                     str(self._port), str(output.fileno()), self.control.building or self.recording or "",
+                     str(interrupt.fileno())],
+                    pass_fds=(output.fileno(), interrupt.fileno()), env=env, stdin=subprocess.PIPE, text=True)
         except OSError:
             os.close(reader)
+            os.close(stop_writer)
             raise
+        self._stop_writer = stop_writer
         self._process = proc
         self._last_map_read = time.monotonic()
         threading.Thread(target=self._receive, args=(proc, reader), daemon=True).start()
@@ -145,7 +150,11 @@ class HeliosSpatialMap:
             for line in stream:
                 if not line.endswith("\n"):
                     break
-                data = json.loads(line)
+                try:
+                    data = json.loads(line)
+                except json.JSONDecodeError as exc:
+                    print(f"[helios] invalid spatial worker reply: {exc}", file=sys.stderr)
+                    continue
                 with self._lock:
                     if proc is not self._process:
                         return
@@ -154,6 +163,8 @@ class HeliosSpatialMap:
                         continue
                     if "reply" in data:
                         ident = data["reply"]
+                        if data.get("outcome_unknown"):
+                            self._navigation_uncertain = True
                         result = data.get("result", {})
                         if result.get("action_id") == ident:
                             self._navigation = result["action_id"] = NavigationId(ident)
@@ -177,6 +188,7 @@ class HeliosSpatialMap:
                         self._sample_count += 1
                         self._retried_localization_epoch = None
                     elif (epoch and epoch != self._retried_localization_epoch and not self._navigation
+                          and not self._navigation_uncertain
                           and not self._pending and self._operations.acquire(blocking=False)):
                         try:
                             # Rediscover the localization service without interrupting a card action.
@@ -200,9 +212,16 @@ class HeliosSpatialMap:
 
     def response_sent(self, action_id):
         # The runtime calls this hook in finally, including while a failed write unwinds.
-        if isinstance(action_id, NavigationId) and sys.exc_info()[0] is None:
-            action_id.terminal.add_done_callback(
-                lambda done: self._callbacks.submit(asyncio.run, self._completion.send(done.result())))
+        if not isinstance(action_id, NavigationId):
+            return
+        if sys.exc_info()[0] is not None:
+            try:
+                self.command("stop_nav", expected_id=action_id)
+            except (OSError, ValueError, RuntimeError) as exc:
+                print(f"[helios] failed to cancel unacknowledged navigation {action_id}: {exc}", file=sys.stderr)
+            return
+        action_id.terminal.add_done_callback(
+            lambda done: self._callbacks.submit(asyncio.run, self._completion.send(done.result())))
 
     def _end_process(self):
         proc, self._process = self._process, None
@@ -210,10 +229,13 @@ class HeliosSpatialMap:
             self._finish_navigation({"action_id": str(self._navigation), "state": "error",
                                      "error": "VMR connection closed before the navigation outcome was known",
                                      "outcome_unknown": True})
-        for _, future in self._pending.values():
+        for action, future in self._pending.values():
+            if action in ("navigate", "resume_nav"):
+                self._navigation_uncertain = True
             future.set_exception(ConnectionError("VMR connection closed; check chassis state before retrying"))
         self._pending.clear()
         if proc is not None:
+            os.close(self._stop_writer)
             proc.stdin.close()
             try:
                 proc.wait(timeout=1)
@@ -228,6 +250,12 @@ class HeliosSpatialMap:
             print("[helios] spatial VMR worker stopped reporting", flush=True)
         self._next_attempt = now + 2
 
+    def _schedule_tick(self):
+        if self._last_tick is None or self._last_tick.done():
+            if self._last_tick and self._last_tick.exception():
+                print(f"[helios] spatial map update failed: {self._last_tick.exception()}", file=sys.stderr)
+            self._last_tick = self._maintenance.submit(self._tick)
+
     def _tick(self):
         with self._lock:
             if self._release_if_unused():
@@ -235,7 +263,7 @@ class HeliosSpatialMap:
             now = time.monotonic()
             if self._process and self._process.poll() is not None:
                 self._restart_worker(now)
-            elif (self._process and now - self._last_map_read > 10 and not self._pending
+            elif (self._process and not self._navigation_uncertain and now - self._last_map_read > 10 and not self._pending
                   and self._operations.acquire(blocking=False)):
                 try:
                     self._restart_worker(now)
@@ -256,19 +284,39 @@ class HeliosSpatialMap:
                 data = {"state": "stale"}
             return {"map_name": None, "localization": None, **data}
 
-    def command(self, action, **args):
+    def command(self, action, *, stop_count=None, confirm_inactive=False, **args):
         ident, future = uuid.uuid4().hex, Future()
         try:
             with self._lock:
-                if self._navigation_uncertain and action in ("navigate", "pause_nav", "resume_nav", "stop_nav",
-                                                             "load_map", "relocalize", "start_mapping", "delete_map"):
-                    if action != "stop_nav" or not args.get("confirm_inactive"):
-                        raise ValueError("Navigation outcome unknown; confirm the stopped task in VMR, then use stop_nav with confirm_inactive")
-                    self._end_process()
-                    self._navigation_uncertain = False
-                    self._data = {"state": "waiting"}
-                    return {"status": "stopped", "confirmed_by": "operator"}
                 proc = self._process
+                if action == "stop_nav":
+                    if args.get("expected_id"):
+                        if args["expected_id"] != self._navigation:
+                            return
+                    else:
+                        # Operator interrupts also invalidate queued goals and outstanding pose reads.
+                        self._stop_count += 1
+                    if self._navigation_uncertain and confirm_inactive:
+                        self._end_process()
+                        self._navigation_uncertain = False
+                        self._data = {"state": "waiting"}
+                        return {"status": "stopped", "confirmed_by": "operator"}
+                    pending_motion = any(a in ("navigate", "resume_nav") for a, _ in self._pending.values())
+                    if not (self._navigation or self._navigation_uncertain or pending_motion):
+                        return {"status": "stopped"}
+                    if proc is None or proc.poll() is not None:
+                        self._end_process()
+                        raise ValueError(Navigation.LOST_HANDLE)
+                    if pending_motion and not args.get("expected_id"):
+                        # The worker may be awaiting supersession or setting speed before launch.
+                        os.write(self._stop_writer, b"!")
+                        args["interrupt_pending"] = True
+                    args["outcome_unknown"] = self._navigation_uncertain
+                elif self._navigation_uncertain and action in (
+                        "navigate", "pause_nav", "resume_nav", "load_map", "relocalize", "start_mapping", "delete_map"):
+                    raise ValueError("Navigation outcome unknown; confirm the stopped task in VMR, then use stop_nav with confirm_inactive")
+                if stop_count is not None and stop_count != self._stop_count:
+                    raise ValueError("Navigation interrupted before dispatch")
                 if proc is None or proc.poll() is not None:
                     raise ConnectionError("VMR worker unavailable")
                 if action == "navigate" and self._completion is None:
@@ -281,10 +329,54 @@ class HeliosSpatialMap:
                 raise ValueError(reply["error"])
             return reply["result"]
         except FutureTimeout as exc:
+            if action in ("navigate", "resume_nav"):
+                # A late acceptance has no MCP owner. Queue cancellation before releasing the request.
+                self.command("stop_nav")
             raise RuntimeError("VMR command timed out; check chassis state before retrying") from exc
         finally:
             with self._lock:
                 self._pending.pop(ident, None)
+
+    def change_map(self, action, args):
+        stopping = action == "stop_mapping"
+        name = self.control.building if stopping else args.get("map_name")
+        if stopping and not name:
+            raise ValueError("No active mapping session")
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("map_name is required")
+        if not stopping and (self.control.building or self.recording):
+            raise ValueError("Finish the current mapping or recording session first")
+        if action == "delete_map" and not self.control.db.execute("SELECT 1 FROM owned_maps WHERE name=?", (name,)).fetchone():
+            raise ValueError("Only maps created by this card can be deleted")
+        if action == "load_map" and self.cloud_path(name).is_file() and name not in self.command("list_maps")["maps"]:
+            raise ValueError("This map is a preview-only cloud; load a native chassis map")
+        result = self.command(action, map_name=name, keep_capture=bool(self.recording))
+        with self._lock, self.control.db:
+            if action == "delete_map":
+                self.control.db.execute("DELETE FROM tags WHERE map=?", (name,))
+                self.control.db.execute("DELETE FROM owned_maps WHERE name=?", (name,))
+                self.cloud_path(name).unlink(missing_ok=True)
+                self.native_path(name).unlink(missing_ok=True)
+                self._map_names = tuple(m for m in self._map_names if m != name)
+                if self.preview_map == name:
+                    self.preview_map = None
+                return result
+            if action == "start_mapping":
+                self.control.db.execute("INSERT INTO mapping_session VALUES (?)", (name,))
+                self.control.db.execute("INSERT OR REPLACE INTO owned_maps VALUES (?,?)", (name, int(time.time())))
+                self.control.building = name
+            if stopping:
+                self.control.db.execute("DELETE FROM mapping_session")
+        if action in ("load_map", "stop_mapping"):
+            self.export_native(name, result)
+        with self._lock:
+            if stopping:
+                self.control.building = None
+            self.preview_map = name
+            self.cloud.clear()
+            if not self.recording:
+                self.voxels.clear()
+        return result
 
     def cloud_path(self, name):
         return self.control.path.parent / (quote(name, safe="") + ".pcd")
@@ -381,7 +473,7 @@ class HeliosSpatialMap:
 
     def _info(self, state):
         with self._lock:
-            busy = bool(self._navigation) or any(
+            busy = self._navigation_uncertain or bool(self._navigation) or any(
                 action in ("navigate", "relocalize") for action, _ in self._pending.values())
             return {"state": state, "busy": busy, "topic_out": self.get_tool()["topic_out"],
                     **self._catalog_info(len(self.maps())), "slam_info_count": self._sample_count,
@@ -474,6 +566,7 @@ class HeliosSpatialMap:
                 self._ros2.executor_core.remove_node(self._node)
                 self._node.destroy_node()
                 self._node = self._map_publisher = None
+        self._maintenance.shutdown(wait=True)
         self._callbacks.shutdown(wait=True)
 
     def _inspect(self):
@@ -497,15 +590,6 @@ class HeliosSpatialMap:
                 state = "running" if key == self.PREFIX else "ready"
             return self._info(state) if key == self.PREFIX else {"state": state}
 
-    def _stop_navigation(self, args):
-        # Invalidate goals queued behind a map operation before acknowledging the stop.
-        with self._motion:
-            self._stop_count += 1
-            with self._lock:
-                if not self._navigation and not self._navigation_uncertain and self._process is None:
-                    return {"status": "stopped"}
-            return self.control.execute("stop_nav", args, self)
-
     def dispatch(self, action, args):
         key = args.get("_tool_name", self.PREFIX)
         stops = self._stop_count
@@ -513,11 +597,12 @@ class HeliosSpatialMap:
             if key == self.PREFIX and action == "inspect":
                 return self._inspect()
             if key == "controlled_spatial" and action == "stop_nav":
-                # Operator confirmation may restart the worker. Interrupts bypass cloud I/O.
                 if args.get("confirm_inactive") is True:
                     with self._operations:
-                        return self._stop_navigation(args)
-                return self._stop_navigation(args)
+                        return self.command("stop_nav", confirm_inactive=True)
+                return self.command("stop_nav")
+            if key == "controlled_spatial" and action == "stop":
+                self.command("stop_nav")
             # The workbench asks for busy while another request awaits the VMR reply.
             if action == "info":
                 return self._card_info(key)
@@ -528,11 +613,6 @@ class HeliosSpatialMap:
                     try:
                         if key == self.PREFIX and (self.recording or self._unsaved_cloud):
                             self._stop_recording()
-                        if key == "controlled_spatial":
-                            with self._motion:
-                                self._stop_count += 1
-                                if self._navigation:
-                                    self.command("stop_nav")
                     finally:
                         with self._lock:
                             self._users.discard(key)
@@ -543,11 +623,10 @@ class HeliosSpatialMap:
                 if key == self.PREFIX and self._unsaved_cloud and action in ("stop_record_cloud", "save_cloud"):
                     return self._preview(action, args)
                 if key == "controlled_spatial" and action in ("navigate_to_pose", "navigate_to_tag", "pause_nav", "resume_nav"):
-                    with self._motion:
-                        if stops != self._stop_count:
-                            return {"error": "Navigation interrupted before dispatch"}
-                        self._enable(key)
-                        return self.control.execute(action, args, self)
+                    if stops != self._stop_count:
+                        return {"error": "Navigation interrupted before dispatch"}
+                    self._enable(key)
+                    return self.control.execute(action, args, self, stop_count=stops)
                 self._enable(key)
                 if key == self.PREFIX:
                     return self._preview(action, args)

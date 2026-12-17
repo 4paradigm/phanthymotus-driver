@@ -15,9 +15,19 @@ cert="${HELIOS_CORE_CA_FILE:-/opt/phanthy-motus/data/certs/cert.pem}"
 openssl verify -CAfile "$cert" -verify_hostname phanthy-motus "$cert"
 ```
 
+## 空间卡导航参数与验证范围
+
+机载 VMR Python 绑定的 `nav.async_NavigateTo` 返回带 `cancel()` 和 `future` 的任务句柄。`nav` 和 `nav_ex` 的 Python 接口中未找到按旧任务 ID 取消自由导航或取消全部自由导航的入口。`py_client_common.close_client.__doc__` 只说明关闭 RPC 客户端。SDK 未说明断连时底盘是否自动停止。取消请求、任务终态和现场停稳需要分别确认。
+
+- `speed_factor` 的 0～1 范围来自原厂 `ctrl_speed_factor` 接口。0.2 是展厅试用的默认倍率，1 表示原厂当前规划速度的全倍率。未测定对应的最高线速度。停车使用任务取消。
+- 导航 600 秒是上海展厅长路线的等待预算。连续无有效位移 90 秒触发取消，等待取消回执最多 8 秒。ACP 另留 30 秒，覆盖这 8 秒、进度轮询和最多三次 3 秒请求及两次 0.5 秒间隔。
+- 重定位要求更新后的原厂状态有效，且距所选初值不超过 1 米、航向差不超过 45°。这是排除无关位姿更新的窗口。定位样本有效期 3 秒，录制点云时扫描与位姿时间差上限 350 毫秒，用于排除过期样本及明显错位的帧。
+
+以上时间和空间窗口均为工程估值。当前提交的硬件停稳、导航中断、停滞、超时与到点误差仍需实机验证。
+
 ## 空间卡离线回归
 
-`tests/test_helios_spatial_cloud.py` 按监控端的 v2 帧头和点数解码位姿、点云与标签标记。`tests/test_helios_spatial_map.py` 通过回环 MCP 验证工作台忙闲切换、暂停恢复的动作标识、取消终态、证书不受信或名称不匹配时拒绝回调等行为。
+`tests/test_helios_spatial_cloud.py` 按监控端的 v2 帧头和点数解码位姿、点云与标签标记。`tests/test_helios_spatial_map.py` 通过回环 MCP 验证工作台忙闲切换、暂停恢复的动作标识、取位姿和设置倍率期间中断、断连与重连时的取消尝试、子进程丢失句柄、MCP 回执写失败及 TLS 校验。
 
 ## 自动验证
 

@@ -5,6 +5,7 @@ import base64
 import json
 import math
 import os
+import select
 import struct
 import sys
 import time
@@ -68,9 +69,14 @@ class Navigation:
     TIMEOUT_S = 600
     TIMEOUT_ERROR = f"timeout_{TIMEOUT_S}s"
     CANCEL_TIMEOUT = 8
+    LOST_HANDLE = ("Navigation outcome unknown: original VMR handle unavailable. "
+                   "Stop the chassis locally and verify the task in VMR before confirming inactivity.")
 
-    def __init__(self, nav, manager, location, stream):
+    def __init__(self, nav, manager, location, stream, stop_reader=None):
         self.nav = nav
+        self.stop_reader = stop_reader
+        self.uncertain_handle = None
+        self.disconnected = False
         self.manager, self.location, self.stream = manager, location, stream
         self.goal = self.handle = self.reason = self.cancel_deadline = None
         self.paused = self.outcome_unknown = False
@@ -84,7 +90,16 @@ class Navigation:
         params.target_position = target
         if not self.nav.ctrl_speed_factor(goal["speed_factor"]):
             raise ValueError("VMR rejected speed_factor. Navigation was not started.")
-        self.handle = self.nav.async_NavigateTo(params)
+        # A stop can arrive during a superseded task's cancellation or either SDK call above.
+        if self.stop_reader is not None and select.select([self.stop_reader], [], [], 0)[0]:
+            raise ValueError("Navigation interrupted before dispatch")
+        try:
+            self.handle = self.nav.async_NavigateTo(params)
+        except Exception as exc:
+            self.outcome_unknown = True
+            if self.goal:
+                self.complete("error", error=str(exc), outcome_unknown=True)
+            raise ValueError(f"{self.LOST_HANDLE} {exc}") from exc
         self.handle.future.add_done_callback(self.finished)
         self.goal, self.reason, self.paused = goal, None, False
         self.last_pose, self.last_move = pose_of(self.location), time.monotonic()
@@ -99,7 +114,6 @@ class Navigation:
     def finished(self, future):
         if not self.handle or future is not self.handle.future:
             return
-        self.handle = self.cancel_deadline = None
         try:
             result = future.result()
             error = result.err_message if result.err_code else None
@@ -107,7 +121,10 @@ class Navigation:
         except asyncio.CancelledError:
             cancelled, error = True, "cancelled"
         except Exception as exc:
-            cancelled, error = False, str(exc)
+            self.mark_unknown(f"VMR navigation result unavailable: {exc}")
+            self.retry_cancel()
+            return
+        self.handle = self.cancel_deadline = None
         if cancelled and self.reason == "pause":
             self.paused, self.reason = True, None
         elif self.reason in ("stall_timeout", self.TIMEOUT_ERROR):
@@ -119,10 +136,26 @@ class Navigation:
         else:
             self.complete("completed", pose=pose_of(self.location))
 
-    def lose_cancellation(self, error):
-        self.handle = None
+    def mark_unknown(self, error):
+        self.uncertain_handle, self.handle = self.handle, None
         self.outcome_unknown = True
         self.complete("error", error=error, outcome_unknown=True)
+
+    def retry_cancel(self):
+        # Only the original Python handle exposes cancel(). Sending it is not a stop acknowledgement.
+        if self.uncertain_handle:
+            try:
+                self.uncertain_handle.cancel()
+            except Exception as exc:
+                print(f"[helios] VMR cancel retry failed: {exc}", file=sys.stderr)
+
+    def check_connection(self, connected):
+        if not connected and self.handle:
+            self.mark_unknown("VMR disconnected before the navigation outcome was known")
+            self.retry_cancel()
+        elif connected and self.disconnected:
+            self.retry_cancel()
+        self.disconnected = not connected
 
     def request_cancel(self, reason):
         if self.cancel_deadline is None:
@@ -131,7 +164,7 @@ class Navigation:
             try:
                 self.handle.cancel()
             except Exception as exc:
-                self.lose_cancellation(f"VMR cancellation failed: {exc}")
+                self.mark_unknown(f"VMR cancellation failed: {exc}")
 
     async def cancel(self, reason):
         handle = self.handle
@@ -140,15 +173,27 @@ class Navigation:
             if self.handle:
                 done, _ = await asyncio.wait([handle.future], timeout=max(0, self.cancel_deadline - time.monotonic()))
                 if not done and self.handle:
-                    self.lose_cancellation("VMR has not acknowledged cancellation")
-        if self.outcome_unknown:
-            raise ValueError("Navigation outcome unknown; verify the old task in VMR")
+                    self.mark_unknown("VMR has not acknowledged cancellation")
         if handle:
             await asyncio.sleep(0)
+        if self.outcome_unknown:
+            raise ValueError("Navigation outcome unknown; stop the chassis locally and verify the task in VMR")
         if self.paused and reason != "pause":
             self.complete("cancelled", reason=reason)
 
     async def command(self, action, req):
+        if action == "stop_nav":
+            if req.get("interrupt_pending"):
+                os.read(self.stop_reader, 1)
+            if req.get("expected_id") and self.goal and req["expected_id"] != self.goal["id"]:
+                return {"status": "superseded"}
+            if self.outcome_unknown or req.get("outcome_unknown"):
+                if not self.uncertain_handle:
+                    raise ValueError(self.LOST_HANDLE)
+                self.retry_cancel()
+                raise ValueError("Navigation outcome unknown after cancel attempt; stop locally and verify in VMR")
+            await self.cancel("stopped")
+            return {"status": "stopped"}
         if self.outcome_unknown:
             raise ValueError("Navigation outcome unknown; verify the old task in VMR")
         if action == "navigate":
@@ -156,9 +201,6 @@ class Navigation:
             self.started = time.monotonic()
             self.launch(req)
             return {"action_id": req["id"]}
-        if action == "stop_nav":
-            await self.cancel("stopped")
-            return {"status": "stopped"}
         if not self.goal:
             raise ValueError("No active navigation")
         if action == "pause_nav":
@@ -179,7 +221,7 @@ class Navigation:
             return
         if self.cancel_deadline is not None:
             if time.monotonic() >= self.cancel_deadline:
-                self.lose_cancellation("VMR has not acknowledged cancellation")
+                self.mark_unknown("VMR has not acknowledged cancellation")
             return
         pose = pose_of(self.location)
         if pose and (not self.last_pose or math.hypot(pose["x"]-self.last_pose["x"], pose["y"]-self.last_pose["y"]) > .05):
@@ -189,10 +231,10 @@ class Navigation:
 
 
 class VmrMaps:
-    def __init__(self, nav, manager, location, stream):
+    def __init__(self, nav, manager, location, stream, stop_reader=None):
         self.manager, self.location, self.stream = manager, location, stream
         self.scans = MappingScan(location)
-        self.navigation = Navigation(nav, manager, location, stream)
+        self.navigation = Navigation(nav, manager, location, stream, stop_reader)
         self.subscribed = False
 
     def capture(self, enabled):
@@ -221,6 +263,8 @@ class VmrMaps:
         next_discovery = time.monotonic() + 5
         while True:
             try:
+                if self.navigation.handle or self.navigation.uncertain_handle:
+                    self.navigation.check_connection(rpc.is_client_connected())
                 if not listening and localization.has_location_dev():
                     localization.loc_state(self.location.receive)
                     listening = True
@@ -334,7 +378,7 @@ class VmrMaps:
         return {"status": status, "map_name": name}
 
 
-async def run(host, port, stream, resume_capture):
+async def run(host, port, stream, resume_capture, stop_reader):
     import map_manager
     import nav
     import py_client_common as rpc
@@ -348,7 +392,7 @@ async def run(host, port, stream, resume_capture):
     try:
         if not map_manager.has_map_manager():
             raise ConnectionError("VMR map service unavailable")
-        maps = VmrMaps(nav, map_manager, LocationFeedback(), stream)
+        maps = VmrMaps(nav, map_manager, LocationFeedback(), stream, stop_reader)
         maps.capture(resume_capture)
         reader = asyncio.StreamReader()
         pipe, _ = await asyncio.get_running_loop().connect_read_pipe(lambda: asyncio.StreamReaderProtocol(reader), sys.stdin)
@@ -359,7 +403,7 @@ async def run(host, port, stream, resume_capture):
                 try:
                     reply = {"result": await maps.command(req)}
                 except Exception as exc:
-                    reply = {"error": str(exc)}
+                    reply = {"error": str(exc), "outcome_unknown": maps.navigation.outcome_unknown}
                 emit(stream, {"reply": req["id"], **reply})
         finally:
             pipe.close()
@@ -381,7 +425,7 @@ if __name__ == "__main__":
     logsafe.install(check_fd=False)
     with os.fdopen(int(sys.argv[3]), "w", encoding="utf-8") as snapshots:
         try:
-            asyncio.run(run(sys.argv[1], int(sys.argv[2]), snapshots, bool(sys.argv[4])))
+            asyncio.run(run(sys.argv[1], int(sys.argv[2]), snapshots, bool(sys.argv[4]), int(sys.argv[5])))
         except Exception as exc:
             emit(snapshots, {"state": "unavailable", "message": str(exc)})
             sys.exit(1)
