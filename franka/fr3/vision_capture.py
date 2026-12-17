@@ -19,7 +19,7 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 
 from common.snapshot_archive import (
-    RecordingSlot, acp_notify, build_channel_path, publish_file, terminate_process, write_file_atomic,
+    RecordingSlot, acp_notify, build_channel_path, error, publish_file, terminate_process, write_file_atomic,
 )
 
 LOG = logging.getLogger(__name__)
@@ -32,10 +32,6 @@ AUTO_SOURCE = "@auto"
 
 def timestamp():
     return datetime.now().astimezone().isoformat(timespec="milliseconds")
-
-
-def failure(code, exc):
-    return {"ok": False, "code": code, "message": str(exc)}
 
 
 @dataclass(frozen=True)
@@ -124,14 +120,13 @@ class VisionCapturePlugin:
     def get_tools(self):
         actions = {
             "start": ([], "启用拍照和录像卡"),
-            "capture_photo": (["external_instance_id"], "把所选相机的新鲜 RGB 帧保存为 JPG"),
+            "capture_photo": (["external_instance_id"], "把所选相机的新鲜 RGB 帧保存为 JPG，无新帧时最多等待 5 秒"),
             "record_video": (["duration_s", "external_instance_id"], "录制无声 H.264 MP4，受理后等待完成"),
             "list_cameras": ([], "列出已运行且有新帧的 RGB 相机实例"),
             "info": ([], "查看当前选源、文件目录及录像状态"),
             "cancel": ([], "取消当前录像并清理该次未完成文件"),
             "stop": ([], "停止本卡并取消未完成的拍摄，保留原相机流"),
         }
-        camera = {"type": "string", "enum": ["external"], "default": "external"}
         choices = [{"const": instance, "title": instance}
                    for instance in self._camera.configured_rgb_instances()]
         instance = {
@@ -147,7 +142,6 @@ class VisionCapturePlugin:
                 "type": "object", "required": ["action"], "additionalProperties": False,
                 "properties": {
                     "action": {"type": "string", "enum": list(actions)},
-                    "camera": camera,
                     "external_instance_id": instance,
                     "duration_s": {"type": "integer", "minimum": 1, "maximum": self._max_duration,
                                    "default": self._default_duration},
@@ -173,8 +167,6 @@ class VisionCapturePlugin:
         return {"ok": True, "state": "ready"}
 
     def _select(self, args):
-        if args.get("camera", "external") != "external":
-            raise ValueError("FR3 vision_capture requires an external RGB camera")
         instance = args.get("external_instance_id", "")
         if not isinstance(instance, str):
             raise ValueError("external_instance_id must be a string")
@@ -235,15 +227,15 @@ class VisionCapturePlugin:
     def _capture_photo(self, args):
         with self._lock:
             if not self._enabled:
-                return failure("CAPTURE_FAILED", "vision_capture is stopped")
+                return error("CAPTURE_FAILED", "vision_capture is stopped")
             if self._photo is not None:
-                return failure("CAPTURE_FAILED", "A photo request is already in progress")
+                return error("CAPTURE_FAILED", "A photo request is already in progress")
             try:
                 source = self._select(args)
             except ValueError as exc:
-                return failure("CAPTURE_FAILED", exc)
+                return error("CAPTURE_FAILED", str(exc))
             if self._recorder.active is not None and source.binding is not self._recording_source.binding:
-                return failure("RECORD_IN_PROGRESS", "Select the active recording's RGB source")
+                return error("RECORD_IN_PROGRESS", "Select the active recording's RGB source")
             cancel = self._photo = threading.Event()
 
         try:
@@ -269,7 +261,7 @@ class VisionCapturePlugin:
             return {**self._media(path, source, "photo", captured_at),
                     "frame_age_s": round(time.monotonic() - received, 3)}
         except Exception as exc:
-            return failure("CAPTURE_FAILED", exc)
+            return error("CAPTURE_FAILED", str(exc))
         finally:
             with self._lock:
                 self._photo = None
@@ -277,20 +269,20 @@ class VisionCapturePlugin:
     def _admit(self, args):
         duration = args.get("duration_s", self._default_duration)
         if type(duration) is not int or not 1 <= duration <= self._max_duration:
-            return failure("INVALID_DURATION", f"duration_s must be an integer in [1, {self._max_duration}]")
+            return error("INVALID_DURATION", f"duration_s must be an integer in [1, {self._max_duration}]")
         if not self._encoder_available():
-            return failure("RECORD_FAILED", "ffmpeg and ffprobe are required")
+            return error("RECORD_FAILED", "ffmpeg and ffprobe are required")
         with self._lock:
             if not self._enabled:
-                return failure("RECORD_FAILED", "vision_capture is stopped")
+                return error("RECORD_FAILED", "vision_capture is stopped")
             if self._recorder.active is not None:
-                return failure("RECORD_IN_PROGRESS", "A video recording is already in progress")
+                return error("RECORD_IN_PROGRESS", "A video recording is already in progress")
             try:
                 source = self._select(args)
             except ValueError as exc:
-                return failure("RECORD_FAILED", exc)
+                return error("RECORD_FAILED", str(exc))
             if self._photo is not None:
-                return failure("RECORD_FAILED", "Wait for the current photo request to complete")
+                return error("RECORD_FAILED", "Wait for the current photo request to complete")
             destination = self._destination("videos", "video", ".mp4")
             admitted = self._recorder.start(
                 lambda session: self._record(session, source, destination), duration_s=duration)
@@ -317,11 +309,11 @@ class VisionCapturePlugin:
                 self._check_source(source)
                 publish_file(temporary, destination)
                 session.set_final_output(destination)
-            temporary.unlink()
+            temporary.unlink(missing_ok=True)
             return {**self._media(destination, source, "video", result["captured_at"]),
                     "recorded_duration_s": result["duration_s"], "frames": result["frames"]}
         except Exception as exc:
-            result = failure("RECORD_FAILED", exc)
+            result = error("RECORD_FAILED", str(exc))
             cleanup_error = session.discard_output()
             if cleanup_error:
                 result["cleanup_error"] = cleanup_error
@@ -521,12 +513,12 @@ class VisionCapturePlugin:
         if action == "config":
             with self._lock:
                 instance = args.get("external_instance_id", self._instance)
-                if args.get("camera", "external") != "external" or not isinstance(instance, str):
-                    return failure("INVALID_CAMERA", "Invalid camera configuration")
+                if not isinstance(instance, str):
+                    return error("INVALID_CAMERA", "Invalid camera configuration")
                 if instance == AUTO_SOURCE:
                     instance = ""
                 if self._recorder.active is not None and instance != self._instance:
-                    return failure("RECORD_IN_PROGRESS", "Finish recording before changing the source")
+                    return error("RECORD_IN_PROGRESS", "Finish recording before changing the source")
                 self._instance = instance
                 return {"ok": True, "camera": "external", "external_instance_id": instance}
         return None

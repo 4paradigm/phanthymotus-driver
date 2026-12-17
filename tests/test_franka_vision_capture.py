@@ -92,13 +92,16 @@ def test_selects_existing_rgb_and_saves_a_real_jpeg(capture, jpeg, monkeypatch):
     assert config["external_instance_id"]["scope"] == "instance"
     assert [option["const"] for option in config["external_instance_id"]["oneOf"]] == [media.AUTO_SOURCE, "overhead", "wrist"]
     assert tool["inputSchema"]["properties"]["external_instance_id"]["enum"] == ["", "overhead", "wrist"]
+    assert set(tool["inputSchema"]["properties"]) == {"action", "external_instance_id", "duration_s"}
     params = tool["inputSchema"]["x-action-params"]
     assert params["capture_photo"]["params"] == ["external_instance_id"]
     assert params["record_video"]["params"] == ["duration_s", "external_instance_id"]
     install_frames(card, jpeg, monkeypatch)
     camera.rgb_sources.return_value = {"wrist": route("wrist"), "overhead": route("overhead")}
     assert card.dispatch("capture_photo", {})["code"] == "CAPTURE_FAILED"
-    assert card.dispatch("capture_photo", {"external_instance_id": "depth"})["code"] == "CAPTURE_FAILED"
+    rejected = card.dispatch("capture_photo", {"external_instance_id": "depth"})
+    assert rejected["ok"] is False and rejected["state"] == "error"
+    assert rejected["code"] == "CAPTURE_FAILED"
     sources = card.dispatch("list_cameras", {})["cameras"]
     assert len(sources) == 2
     assert all("frame_id" not in source for source in sources)
@@ -106,7 +109,7 @@ def test_selects_existing_rgb_and_saves_a_real_jpeg(capture, jpeg, monkeypatch):
     assert saved["ok"]
     photo = card.dispatch("capture_photo", {"external_instance_id": ""})
     assert photo["ok"] and photo["source"]["external_instance_id"] == "wrist"
-    override = card.dispatch("capture_photo", {"camera": "external", "external_instance_id": "overhead"})
+    override = card.dispatch("capture_photo", {"external_instance_id": "overhead"})
     assert override["ok"] and override["source"]["external_instance_id"] == "overhead"
     assert card.dispatch("info", {})["source"]["external_instance_id"] == "wrist"
     assert Path(photo["file_path"]).read_bytes() == Path(override["file_path"]).read_bytes() == jpeg
@@ -184,6 +187,27 @@ def test_cancel_wins_before_publish_and_releases_gate(capture, monkeypatch, tmp_
     assert cancelled[0]["state"] == "idle"
     assert not list(tmp_path.rglob("*.mp4"))
     assert card.dispatch("info", {})["state"] == "ready"
+
+
+def test_already_removed_temporary_file_preserves_published_video(capture, monkeypatch):
+    card, _, notify = capture
+    publish = media.publish_file
+
+    def fake_encode(session, source, temporary):
+        temporary.parent.mkdir()
+        temporary.write_bytes(b"encoded")
+        return {"captured_at": "test", "duration_s": session.duration_s, "frames": 1}
+
+    def publish_and_remove(temporary, destination):
+        publish(temporary, destination)
+        temporary.unlink()
+
+    monkeypatch.setattr(card, "_encode", fake_encode)
+    monkeypatch.setattr(card, "_encoder_available", lambda: True)
+    monkeypatch.setattr(media, "publish_file", publish_and_remove)
+    status, result = wait_terminal(card, notify, card.dispatch("record_video", {"duration_s": 1}))
+    assert status == "completed"
+    assert Path(result["file_path"]).read_bytes() == b"encoded"
 
 
 def test_immediate_error_waits_for_admission_and_runs_one_callback(capture, monkeypatch):

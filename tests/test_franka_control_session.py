@@ -137,7 +137,7 @@ class ControlSessionTests(PipeSessionCase):
     def test_different_robot_sessions_can_move_independently(self):
         manager, first, factory, owner = self.session("success")
         second = manager.acquire("172.16.0.4", owner)
-        self.wait_connected(second)
+        eventually(lambda: second.snapshot()["connected"])
         first_id = first.move(owner, TARGET)
         second_id = second.move(owner, TARGET)
         self.assertEqual(first.wait(first_id, 2)["status"], "succeeded")
@@ -194,8 +194,7 @@ class ControlSessionTests(PipeSessionCase):
         _, session, factory, owner = self.session("disconnect")
         command_id = session.move(owner, TARGET)
         self.assertEqual(session.wait(command_id, 2)["status"], "failed")
-        eventually(lambda: len(factory.processes) >= 2)
-        self.wait_connected(session)
+        eventually(lambda: len(factory.processes) >= 2 and session.snapshot()["connected"])
         self.assertEqual(len(factory.commands()), 1)
         self.assertIn("exited", session.motion(command_id)["error"])
 
@@ -230,8 +229,7 @@ class ControlSessionTests(PipeSessionCase):
         result = session.wait(command_id, 2)
         self.assertEqual(result["status"], "failed")
         self.assertEqual(result["error"], "stop failed")
-        eventually(lambda: len(factory.processes) >= 2)
-        self.wait_connected(session)
+        eventually(lambda: len(factory.processes) >= 2 and session.snapshot()["connected"])
         self.assertIsNotNone(factory.processes[0].poll())
         self.assertEqual(len(factory.commands()), 2)
 
@@ -242,8 +240,7 @@ class ControlSessionTests(PipeSessionCase):
         result = session.wait(command_id, 2)
         self.assertEqual(result["status"], "failed")
         self.assertIn("stop was not acknowledged", result["error"])
-        eventually(lambda: len(factory.processes) >= 2)
-        self.wait_connected(session)
+        eventually(lambda: len(factory.processes) >= 2 and session.snapshot()["connected"])
         self.assertIsNotNone(factory.processes[0].poll())
 
     def test_stop_ack_without_motion_terminal_never_counts_as_completion(self):
