@@ -208,4 +208,3 @@ class HikvisionMicrophonePlugin(MicrophonePlugin):
             self.partial_frames_dropped += len(self._partial) // FRAME_BYTES
             self._partial.clear()
             return {**self._info(), "state": result["state"]}
-
