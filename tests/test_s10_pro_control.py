@@ -1043,6 +1043,10 @@ def test_controlled_spatial_auto_detects_aos_and_external_execution(monkeypatch,
     monkeypatch.delenv("S10_DRMAP_MODE", raising=False)
     monkeypatch.delenv("S10_DRMAP_PASSWORD", raising=False)
 
+    # drmap accepts POSIX paths even when the test runner uses a drive letter.
+    monkeypatch.chdir(tmp_path)
+    directory = tmp_path.as_posix()[len(tmp_path.drive):]
+
     # AOS (103) can host the driver while NOS (106) continues to own drmap.
     monkeypatch.setattr(
         S10ControlledSpatialPlugin,
@@ -1052,7 +1056,7 @@ def test_controlled_spatial_auto_detects_aos_and_external_execution(monkeypatch,
     monkeypatch.setattr("spatial.shutil.which", lambda command: "/usr/bin/drmap" if command == "drmap" else "/usr/bin/ssh")
     plugin = S10ControlledSpatialPlugin({
         "basic_server": {"host": "10.21.33.103"},
-        "controlled_spatial": {"mode": "auto", "ssh_host": "10.21.33.106", "directory": str(tmp_path)},
+        "controlled_spatial": {"mode": "auto", "ssh_host": "10.21.33.106", "directory": directory},
     })
     assert plugin.mode == "ssh"
     assert plugin.dispatch("info", {})["deployment"] == "aos"
@@ -1062,7 +1066,7 @@ def test_controlled_spatial_auto_detects_aos_and_external_execution(monkeypatch,
     monkeypatch.setattr(S10ControlledSpatialPlugin, "_is_local_address", staticmethod(lambda _address: False))
     plugin = S10ControlledSpatialPlugin({
         "basic_server": {"host": "10.21.33.103"},
-        "controlled_spatial": {"mode": "auto", "ssh_host": "10.21.33.106", "directory": str(tmp_path)},
+        "controlled_spatial": {"mode": "auto", "ssh_host": "10.21.33.106", "directory": directory},
     })
     assert plugin.mode == "ssh"
     assert plugin.dispatch("info", {})["deployment"] == "external"
@@ -1073,7 +1077,7 @@ def test_controlled_spatial_auto_detects_aos_and_external_execution(monkeypatch,
     monkeypatch.setattr(S10ControlledSpatialPlugin, "_is_local_address", staticmethod(lambda _address: True))
     plugin = S10ControlledSpatialPlugin({
         "basic_server": {"host": "10.21.33.103"},
-        "controlled_spatial": {"mode": "auto", "ssh_host": "10.21.33.106", "directory": str(tmp_path)},
+        "controlled_spatial": {"mode": "auto", "ssh_host": "10.21.33.106", "directory": directory},
     })
     assert plugin.mode == "local"
 
@@ -1082,7 +1086,7 @@ def test_controlled_spatial_auto_detects_aos_and_external_execution(monkeypatch,
     with pytest.raises(ValueError, match="ssh client is required"):
         S10ControlledSpatialPlugin({
             "basic_server": {"host": "10.21.33.103"},
-            "controlled_spatial": {"mode": "auto", "ssh_host": "10.21.33.106", "directory": str(tmp_path)},
+            "controlled_spatial": {"mode": "auto", "ssh_host": "10.21.33.106", "directory": directory},
         })
 
 
@@ -1776,10 +1780,13 @@ def test_controlled_spatial_tags_match_g1_contract_and_persist_by_map(monkeypatc
     listed = plugin.dispatch("list_tags", {})
     assert listed["map"] == "office" and listed["tags"][0]["name"] == "dock"
     nav = plugin.dispatch("navigate_to_tag", {"tag_name": "dock", "speed": 0.5,
-                                                "mode": 1, "confirm": True})
+                                                "mode": 0, "confirm": True})
     assert nav["args"]["x"] == 1.25
     assert nav["args"]["yaw_degrees"] == 90
-    assert nav["args"]["avoid_obstacles"] is False
+    assert nav["args"]["avoid_obstacles"] is True
+    assert nav["args"]["autonomous"] is True
+    assert nav["status"] == "navigating" and nav["target"] == "dock"
+    assert nav["pose"]["yaw"] == pytest.approx(math.pi / 2)
     assert tags_file.exists()
 
 
@@ -1825,6 +1832,142 @@ def spatial_card(monkeypatch, tmp_path):
             return {"state": "accepted", "action_id": "fake-goal", "args": args}
 
     return lambda: S10ControlledSpatialPlugin({}, Navigation())
+
+
+def test_controlled_spatial_tianyi_menu_and_legacy_aliases(spatial_card):
+    card = spatial_card()
+    schema = card.get_tool()["inputSchema"]
+    actions = schema["properties"]["action"]["enum"]
+    assert actions[:13] == [
+        "start_mapping", "stop_mapping", "tag_place", "untag_place", "list_tags",
+        "list_maps", "delete_map", "load_map", "navigate_to_tag", "navigate_to_pose",
+        "stop_nav", "get_pose", "get_localization_quality",
+    ]
+    assert not set(actions).intersection({"mapping_start", "mapping_stop", "map_list",
+                                          "map_apply", "map_delete", "cancel", "pose"})
+    assert set(actions) == set(schema["x-action-params"])
+    params = {p for item in schema["x-action-params"].values() for p in item["params"]}
+    assert params == set(schema["properties"]) - {"action"}
+    for legacy, canonical in card.LEGACY_ACTIONS.items():
+        if canonical in card.CONFIRM_ACTIONS:
+            for action in (legacy, canonical):
+                assert card.dispatch(action, {})["code"] == "INVALID_ARGUMENT"
+    listed = card.dispatch("list_maps", {})
+    assert listed["active_map"] == "office"
+    assert listed["maps"] == card.dispatch("map_list", {})["data"]["maps"]
+    assert card.dispatch("load_map", {"map_name": "office", "confirm": True})["status"] == "loaded"
+    start = card.dispatch("start_mapping", {"map_name": "survey", "no_activate": True, "confirm": True})
+    assert start["status"] == "mapping"
+    assert card.dispatch("get_pose", {})["code"] == "MAPPING_ACTIVE"
+    stop = card.dispatch("stop_mapping", {"confirm": True})
+    assert stop["status"] == "stopped" and stop["map_name"] == "survey-1234"
+
+
+def test_controlled_spatial_pose_and_relative_tags(spatial_card):
+    card = spatial_card()
+    raw = card.navigation.pose
+    raw.update(Confidence=0.98)
+    assert card.dispatch("pose", {})["PatrolDevice"]["Items"] == raw
+    pose = card.dispatch("get_pose", {})
+    assert pose["pose"] == {"x": 1, "y": 2, "yaw": math.pi / 2}
+    assert pose["map"] == "office" and pose["map_status"] == "localized"
+    assert card.dispatch("get_localization_quality", {})["quality"] == 98
+    tag = card.dispatch("tag_place", {"name": "dock"})
+    assert tag["status"] == "tagged" and tag["name"] == "dock" and tag["pose"] == pose["pose"]
+    raw.update(PosX=0)
+    entry, = card.dispatch("list_tags", {})["tags"]
+    assert entry["yaw"] == math.pi / 2 and entry["distance"] == 1 and entry["bearing"] == "right"
+    raw.update(Location=1)
+    for action in ("get_pose", "get_localization_quality"):
+        assert card.dispatch(action, {})["code"] == "POSE_UNAVAILABLE"
+    entry, = card.dispatch("list_tags", {})["tags"]
+    assert "bearing" not in entry and "distance" not in entry
+    assert card.dispatch("untag_place", {"name": "dock", "confirm": True})["status"] == "deleted"
+
+
+@pytest.mark.parametrize("value", [None, True, math.nan, -0.1, 1.1])
+def test_controlled_spatial_quality_requires_valid_confidence(spatial_card, value):
+    card = spatial_card()
+    card.navigation.pose.update(Confidence=value)
+    assert card.dispatch("get_localization_quality", {})["code"] == "QUALITY_UNAVAILABLE"
+
+
+@pytest.mark.parametrize("ratio,level", [(0.1, 1), (0.5, 1), (0.6, 0), (0.7, 2), (1, 2)])
+def test_controlled_spatial_free_navigation_wire_arguments(spatial_card, monkeypatch, ratio, level):
+    device = _load_device(monkeypatch)
+    card = spatial_card()
+    assert card.dispatch("tag_place", {"name": "gate"})["ok"]
+    native = FakeNative({})
+    card.navigation = device.S10NavigationPlugin(native)
+    items = []
+
+    def request(message_type, command, *args, **kwargs):
+        if command == 0x00200001:
+            return {"PatrolDevice": {"Items": {"Location": 0, "Relocation": 1,
+                                                "PosX": 0, "PosY": 0, "Yaw": 0}}}
+        assert command == 0x00100002
+        items.extend(args[0]["Item"])
+        return {"PatrolDevice": {"Items": {"ErrorCode": 0x2300}}}
+
+    native.request = request
+    monkeypatch.setattr(threading.Thread, "start", lambda thread: thread.run())
+    for action, target in (("navigate_to_tag", {"tag_name": "gate"}),
+                           ("navigate_to_pose", {"x": 1, "y": 2, "yaw": math.pi / 2})):
+        result = card.dispatch(action, {**target, "speed": ratio, "confirm": True})
+        assert result["status"] == "navigating" and result["action_id"] and result["action"] == action
+    assert len(items) == 2
+    for item in items:
+        assert (item["PosX"], item["PosY"], item["AngleYaw"]) == (1, 2, pytest.approx(math.pi / 2))
+        assert (item["NavMode"], item["ObsMode"], item["Speed"]) == (1, 0, level)
+
+
+@pytest.mark.parametrize("invalid", [{"mode": 1}, {"mode": 2}, {"mode": False}, {"speed": True},
+                                      {"speed": 0}, {"speed": 1.1}, {"precise": True},
+                                      {"ignore_dynamic_obstacles": True}, {"avoid_obstacles": False}])
+def test_controlled_spatial_unsupported_options_never_move(spatial_card, invalid):
+    card = spatial_card()
+    card.dispatch("tag_place", {"name": "dock"})
+    for action, target in (("navigate_to_tag", {"tag_name": "dock"}),
+                           ("navigate_to_pose", {"x": 1, "y": 2})):
+        assert card.dispatch(action, {**target, **invalid, "confirm": True})["code"] == "INVALID_ARGUMENT"
+    assert card.navigation.goals == []
+
+
+def test_controlled_spatial_native_speed_and_stop_response(spatial_card):
+    card = spatial_card()
+    goal = {"x": 1, "y": 2, "yaw_degrees": 0, "confirm": True}
+    assert card.dispatch("goal", dict(goal, speed=0.5))["code"] == "INVALID_ARGUMENT"
+    assert card.dispatch("goal", dict(goal, speed=1))["args"]["speed"] == 1
+    response = {"PatrolDevice": {"Items": {"ErrorCode": 0}}}
+    card.navigation.dispatch = lambda action, args: response
+    assert card.dispatch("stop_nav", {"confirm": True})["status"] == "stopped"
+    response["PatrolDevice"]["Items"]["ErrorCode"] = 1
+    assert card.dispatch("stop_nav", {"confirm": True})["code"] == "CANCEL_FAILED"
+
+
+def test_controlled_spatial_delete_only_removes_verified_map_tags(spatial_card, monkeypatch):
+    card = spatial_card()
+    inventory = card._map_inventory()
+    card.dispatch("tag_place", {"name": "dock"})
+    inventory["maps"][0]["is_active"] = False
+    inventory["maps"].append({"name": "other", "is_valid": True, "is_active": True})
+    inventory["active_map"] = "other"
+    card.dispatch("tag_place", {"name": "dock"})
+    args = {"map_name": "office", "confirm": True}
+    assert card.dispatch("delete_map", args)["code"] == "MAP_NOT_VERIFIED"
+    assert "office" in card._tags["maps"]
+    run = card._run_drmap
+
+    def delete(argv):
+        if argv == ["map", "delete", "office"]:
+            inventory["maps"].pop(0)
+            return {"ok": True}
+        return run(argv)
+
+    monkeypatch.setattr(card, "_run_drmap", delete)
+    assert card.dispatch("delete_map", args)["status"] == "deleted"
+    assert list(spatial_card()._tags["maps"]) == ["other"]
+    assert json.loads(Path(card.tags_file).read_text())["active_map"] == "other"
 
 
 def test_controlled_spatial_no_activate_keeps_previous_tags(spatial_card):
@@ -1916,7 +2059,9 @@ def test_controlled_spatial_tag_writes_are_transactional(spatial_card, monkeypat
     monkeypatch.setattr(Path, "replace", fail)
     assert card.dispatch("tag_place", {"name": "new"})["code"] == "PERSISTENCE_FAILED"
     assert card.dispatch("untag_place", {"name": "dock", "confirm": True})["code"] == "PERSISTENCE_FAILED"
-    assert card.dispatch("list_tags", {}) == before == spatial_card().dispatch("list_tags", {})
+    reloaded = spatial_card()
+    reloaded.navigation.pose.update(card.navigation.pose)
+    assert card.dispatch("list_tags", {}) == before == reloaded.dispatch("list_tags", {})
     assert card.dispatch("navigate_to_tag", {"tag_name": "new", "confirm": True})["code"] == "NOT_FOUND"
 
 
@@ -1957,6 +2102,7 @@ def test_controlled_spatial_interrupt_hook_can_cancel(spatial_card):
     card = spatial_card()
     hook = card.get_tool()["inputSchema"]["x-hooks"]["on_interrupt_motion"]
     card.navigation.dispatch = lambda action, args: {"action": action}
+    assert hook == {"action": "stop_nav", "params": {"confirm": True}}
     assert card.dispatch(hook["action"], hook.get("params", {})) == {"action": "cancel"}
 
 

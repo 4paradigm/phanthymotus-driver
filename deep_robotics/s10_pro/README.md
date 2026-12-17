@@ -533,8 +533,8 @@ fail closed. The vendor's body-mapping guide documents a recommended maximum
 area of `50m x 50m`, a static environment, a loop-closure route, unobstructed
 LiDAR, online LiDAR/IMU, and a stationary standing robot in normal mode, agile
 mode, basic gait before mapping starts. `controlled_spatial` exposes `map_disk`,
-`map_list`, and read-only `mapping_status`, plus confirmed `map_activate`,
-`map_apply`, `mapping_start`, and `mapping_stop`. The guide documents
+`list_maps`, and read-only `mapping_status`, plus confirmed `map_activate`,
+`load_map`, `start_mapping`, and `stop_mapping`. The guide documents
 `drmap map activate MAP_NAME` after mapping and `drmap map apply MAP_NAME`
 followed by a localization restart when switching an existing map; the card
 preserves those two workflows separately. Start accepts an optional map name,
@@ -567,23 +567,44 @@ expose a tag API.
 
 ### Using controlled_spatial
 
-- Check `map_list` and `mapping_status` first. The active NOS entry must be valid
+The canvas follows the [Tianyi 2.0 spatial card](../../x-humanoid/tianyi2.0/controlled_spatial.py)
+for shared operations. The S10 uses `confirm=true` for changes to maps, tag
+deletion, localization reset, navigation and cancellation. The S10 firmware
+does not expose Tianyi's map unloading, virtual tracks, walls, areas or
+artifact POIs through this integration. Existing clients can still dispatch
+`mapping_start`, `mapping_stop`, `map_list`, `map_apply`, `map_delete`, `cancel`
+and the raw `pose` query. Use the following names for new workflows.
+
+- Check `list_maps` and `mapping_status` first. The active NOS entry must be valid
   and agree with the active flag. The driver reads the current inventory on card
   start, on tag operations and before navigation. It does not infer a map from a
   requested prefix or an old tag file. Unscoped legacy tags remain under
   `active` and are not silently moved to the current map.
-- `mapping_start` snapshots valid maps. `mapping_stop` returns `new_maps` and
+- `start_mapping` snapshots valid maps. `stop_mapping` returns `new_maps` and
   `active_map`. With `no_activate=true` the previous map should remain active.
-  If activation or the newly saved map cannot be verified, check `map_list` and
+  If activation or the newly saved map cannot be verified, check `list_maps` and
   `mapping_status` before retrying. A command may already have taken effect.
-- Check `pose` against the [S10 localization protocol](https://developer.deeprobotics.cn/docs/s10/interfaces/navigation/localization/).
+- Use `load_map` for an existing map. `delete_map` removes a map's tags only
+  after checking that the inactive map disappeared from the inventory.
+- Check `get_pose` against the [S10 localization protocol](https://developer.deeprobotics.cn/docs/s10/interfaces/navigation/localization/).
   Tag creation and navigation require finite pose data, `Location=0` and
-  `Relocation` idle (1) or successful (2). Confidence is informational.
+  `Relocation` idle (1) or successful (2). The returned yaw is in radians.
+  `get_localization_quality` scales valid S10 confidence from 0–1 to 0–100.
+  A lost fix cannot supply a pose or quality. This score is informational.
   When localization is lost, verify the map and use the operator-confirmed
   `localize` action with a known map pose. Do not infer the pose from a lost fix.
 - Use `tag_place` at a known location. To replace an existing name on the same
   map, explicitly set `overwrite=true`. Check `list_tags` after switching maps.
   A failed save leaves the previously committed points unchanged.
+  `list_tags` includes yaw in radians and, when localized, distance in meters
+  and bearing relative to the robot. `untag_place` removes one tag by name.
+- `navigate_to_tag` takes `tag_name`. Both `navigate_to_*` actions use free
+  navigation (mode 0) with obstacle avoidance enabled. Modes 1 and 2 require
+  virtual tracks on Tianyi and are rejected before dispatch on S10.
+  The driver maps speed ratios 0.1–0.5 (default 0.5) to low, above 0.5 and
+  below 0.7 to normal, and 0.7–1.0 to high. Native `goal` and `route` retain
+  the [vendor speed codes](https://developer.deeprobotics.cn/docs/s10/interfaces/navigation/task/)
+  (0 normal, 1 low, 2 high). `stop_nav` cancels an active task.
 - `navigate_to_pose` takes yaw in radians. Native `goal`, `route` and `localize`
   take yaw_degrees in degrees. Wait for the ACP terminal event after an accepted
   goal, including `navigate_to_tag` and `navigate_to_pose`. Card stop cancels a
@@ -598,7 +619,7 @@ Run from repository root:
 python3 -m pytest -q tests/test_s10_pro_control.py tests/test_s10_pro_audio.py
 ```
 
-The latest local run passed 99 tests. Tests use synthetic messages, fake native
+Tests use synthetic messages, fake native
 TCP clients, and fake Core-domain subscribers; they do not send robot commands.
 They cover interface auto-detection, AOS/NOS separation, control confirmation,
 valid/invalid continuous-control messages, tested `loco` speed-limit parity,
