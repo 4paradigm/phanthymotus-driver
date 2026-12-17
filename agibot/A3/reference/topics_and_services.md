@@ -12,8 +12,8 @@ and noetix/bumi: `lidar_cloud` (g1), `battery`/`estop` (tianyi2.0/q5_bundle),
 `loco` (noetix/bumi 腿式同款 — 轮式底盘卡才叫 base_drive/chassis_raw，A3 是
 双足人形), `arm_control`/`hand_control`/`head_control`/
 `waist_control` (tianyi2.0/q5_bundle style). The `resource_list` card is
-dissolved into `list` actions on the play cards; `arm_compliance` is absorbed
-by `arm_control`; `wakeup` is dropped (AimDK v3.2 exposes only wake-word
+dissolved into `list` actions on the cards for each resource type; `arm_compliance`
+is absorbed by `arm_control`; `wakeup` is dropped (AimDK v3.2 exposes only wake-word
 events, no raw mic stream — useless without audio access).
 
 Compute units (fixed IPs, subnet 10.42.10.x; third-party host joins the same
@@ -27,6 +27,15 @@ copied from HDU `/agibot/software/v0/entry/cfg/`):
 | MDU | 10.42.10.12 | motion control |
 
 ## Wired into this driver
+
+In existing A3 canvases and skills, replace the `audio` card with `speaker`
+for `get_volume`, `set_volume`, `mute`, and `unmute`, and with `tts` for
+`list` and playback (`tts.play_media`) -- the audio resource list sits on the
+card that plays those files, as it does for `motion_play` and `face_play`.
+Connecting an `audio/pcm-16k` stream to `speaker` starts playback through
+`/audiohal/audio/playback`. Configure the volume limit under
+`plugins.speaker.max_volume`; a persisted config may still carry the legacy
+`plugins.audio.max_volume`, which is read as a fallback.
 
 In existing A3 canvases and skills, change the `loco` action from `walk`
 to `move`. The canvas uses body-frame velocities `vx` (positive forward,
@@ -102,9 +111,8 @@ The `mc_mode` card exposes `stand`, `lie_down` and
 | TTSService@HDU:59301 | StopTTSTraceId | `tts` (`stop_trace_id`) | |
 | AgentControlService@HDU:59301 | SetVoiceEnable | driver startup | disable_builtin_voice |
 | HalAudioService@HDU:56666 | SetMicSourceRequest / GetMicSourceRequest | `mic` / `ext_mic` start | 0=internal, 1=external |
-| HalAudioService@HDU:56666 | GetAudioVolume / SetAudioVolume | `audio` (`get_volume`/`set_volume`/`mute`/`unmute`) | `type` `SPEAKER_BUILT_IN`; driver hard-caps at 70 (>70 risks damage) |
-| HalAudioService@HDU:56666 | PlayFile / StopPlay | `audio` (`play`/`stop_play`) | raw file playback (TTS alternative) |
-| ResourceService@HDU:51049 | GetResourceList | `list` actions on `motion_play` (motion) / `face_play` (emoticon) / `audio` (audio) + `controlled_spatial` (`list_maps`, map class) | resource_list card dissolved into the play cards |
+| HalAudioService@HDU:56666 | GetAudioVolume / SetAudioVolume | `speaker` (`get_volume`/`set_volume`/`mute`/`unmute`) | AimDK 3.2 enum `SPEAKRE_BUILT_IN`. Mute sends volume 0. Unmute restores the level it saved, or the configured limit when it has none (hard maximum 70). |
+| ResourceService@HDU:51049 | GetResourceList | `list` actions on `motion_play` (motion) / `face_play` (emoticon) / `tts` (audio) + `controlled_spatial` (`list_maps`, map class) | Each card lists the resources it plays. |
 | MappingService@ADU:50807 | StartMapping / StopMapping | `controlled_spatial` (`start_mapping`/`stop_mapping`) | StopMapping with `map_name` = SAVING_MAP |
 | MappingService@ADU:50807 | Get2DWholeMap | `spatial_map` | resolution/origin/occupancy grid; `spatial_map` republishes it as a `sensor/mapping` point cloud |
 | MappingService@ADU:50807 | GetRealtimeMapData | `spatial_map`, `controlled_spatial` (`tag_place` during mapping) | current mapping grid, robot pose and lidar hits |
