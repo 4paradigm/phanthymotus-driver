@@ -7,6 +7,7 @@ import socket
 import struct
 import threading
 import time
+from contextlib import nullcontext
 from datetime import datetime
 
 
@@ -110,13 +111,16 @@ class BasicServerClient:
         with self._state_lock:
             self.latest[key] = payload
 
-    def request(self, message_type: int, command: int, items: dict | None = None) -> dict:
+    def request(self, message_type: int, command: int, items: dict | None = None, *, send_guard=None) -> dict:
         if not self.enabled:
             return {"state": "disabled"}
         with self._tcp_lock:
             self._connect_tcp()
             message_id = self._next_id()
-            self._tcp.sendall(encode_frame(message_id, message_type, command, items))
+            # Revalidate queued motion at the wire, without holding its lock
+            # while connecting or waiting for the robot's reply.
+            with send_guard if send_guard is not None else nullcontext():
+                self._tcp.sendall(encode_frame(message_id, message_type, command, items))
             deadline = time.monotonic() + self.timeout
             while time.monotonic() < deadline:
                 for received_id, payload in self._decoder.feed(self._tcp.recv(65536)):
