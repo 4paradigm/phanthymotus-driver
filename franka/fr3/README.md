@@ -15,10 +15,12 @@ external RealSense cameras over USB. It registers with Agent Core as
 
 ## Photo and video capture
 
-Start an RGB `ext_camera` instance and use `vision_capture.list_cameras` to
-find its `external_instance_id`. Omit the ID when exactly one RGB instance is
-available. Capture reuses the selected instance's RGB stream and leaves the
-camera running when stopped.
+Add `vision_capture` to the canvas, then set its default RGB source in the
+card settings. Start an RGB `ext_camera` instance and use `list_cameras` to
+find its instance ID. Leave the capture action's `external_instance_id` blank
+to use the card setting, or provide an ID to override it for one capture.
+When only one RGB instance is available, the card can select it automatically.
+Capture reuses the selected instance's RGB stream and leaves it running when stopped.
 
 `capture_photo` returns the saved JPEG path after a new frame arrives.
 `record_video` accepts an integer `duration_s` from 1 to the configured limit

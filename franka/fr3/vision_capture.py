@@ -124,8 +124,8 @@ class VisionCapturePlugin:
     def get_tools(self):
         actions = {
             "start": ([], "启用拍照和录像卡"),
-            "capture_photo": (["camera", "external_instance_id"], "把所选相机的新鲜 RGB 帧保存为 JPG"),
-            "record_video": (["duration_s", "camera", "external_instance_id"], "录制无声 H.264 MP4，受理后等待完成"),
+            "capture_photo": (["external_instance_id"], "把所选相机的新鲜 RGB 帧保存为 JPG"),
+            "record_video": (["duration_s", "external_instance_id"], "录制无声 H.264 MP4，受理后等待完成"),
             "list_cameras": ([], "列出已运行且有新帧的 RGB 相机实例"),
             "info": ([], "查看当前选源、文件目录及录像状态"),
             "cancel": ([], "取消当前录像并清理该次未完成文件"),
@@ -133,7 +133,7 @@ class VisionCapturePlugin:
         }
         camera = {"type": "string", "enum": ["external"], "default": "external"}
         instance = {"type": "string", "default": "",
-                    "description": "RGB ext_camera 的 instance_id。仅一路可用时可留空。"}
+                    "description": "仅本次换机位时填写 RGB ext_camera 的 instance_id，留空沿用卡片选源。"}
         return [{
             "name": self.PREFIX, "type": "actuator", "multiInstance": False,
             "description": "Save a fresh FR3 RGB JPEG or a silent H.264 MP4 from an active ext_camera.",
@@ -151,7 +151,10 @@ class VisionCapturePlugin:
                 "x-completion": {"actions": ["record_video"], "timeout": self._max_duration + 25},
             },
             "configSchema": {"type": "object", "properties": {
-                "camera": camera, "external_instance_id": instance,
+                "external_instance_id": {
+                    **instance, "scope": "instance", "title": "默认 RGB 相机",
+                    "description": "输入已运行的 RGB ext_camera 实例 ID。仅一路可用时可留空。",
+                },
             }},
         }]
 
