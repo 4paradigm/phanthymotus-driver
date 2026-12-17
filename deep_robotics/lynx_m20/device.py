@@ -731,6 +731,18 @@ class M20ProNavigationPlugin:
 def build_plugins(config, namespace, ros2):
     config = dict(config)
     config["model_variant"] = resolve_model_variant(config)
+    audio_config = config.get("audio", {})
+    speaker_config = config.get("speaker", {})
+    audio_enabled = speaker_config.get("enabled") is True
+    backend = audio_config.get("backend", "alsa")
+    if backend not in ("alsa", "hikvision"):
+        raise ValueError("unsupported audio backend")
+    if backend == "hikvision" and config["model_variant"] != "pro":
+        raise ValueError("HIKMICRO audio requires model_variant: pro")
+    if backend == "alsa" and audio_enabled:
+        if os.environ.get("M20_ALSA_PASSTHROUGH") != "true" or not os.path.isdir("/dev/snd"):
+            raise ValueError("ALSA needs approved /dev/snd mapping via deploy/alsa.override.yml")
+
     nodes = M20Nodes(config, namespace, ros2)
     plugins = [M20StatePlugin(nodes), M20MotionPlugin(nodes), M20MotionEventsPlugin(nodes), M20ChargePlugin(nodes), M20DevicePlugin(nodes)]
     if nodes.is_pro: plugins.append(M20ProNavigationPlugin(nodes))
@@ -741,6 +753,14 @@ def build_plugins(config, namespace, ros2):
             battery = M20BatteryPlugin(nodes, config, namespace)
             battery.prepare_publisher()
             plugins.append(battery)
+        if audio_enabled:
+            from speaker import HikvisionSpeakerPlugin, SpeakerPlugin
+            if backend == "hikvision":
+                from hikvision_audio import AudioSession, HikvisionTransport
+                audio = AudioSession(HikvisionTransport(audio_config.get("hikvision", {})))
+                plugins.append(HikvisionSpeakerPlugin(nodes, speaker_config, audio))
+            else:
+                plugins.append(SpeakerPlugin(nodes, speaker_config))
         nodes.core.start()
         ros2.executor_robot.add_node(nodes.robot)
     except BaseException:
