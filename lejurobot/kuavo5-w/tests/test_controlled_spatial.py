@@ -566,6 +566,39 @@ class SpatialTests(unittest.TestCase):
         wait(lambda: ('cancel', {}) in self.client.calls)
         wait(lambda: not self.plugin.unresolved())
 
+    def test_global_plan_rejection_requests_g12_only_after_confirmed_cancel(self):
+        self.client.navigate = {'success': False, 'stage': 'confirm_new_path',
+                                'error_code': 'native_navigation_global_plan_failed',
+                                'goal_submitted': True, 'delivery_uncertain': False}
+        request_return = unittest.mock.Mock()
+        self.bundle.upper_bridge = types.SimpleNamespace(request_return=request_return, defer_return=lambda: None)
+        original = self.client.native
+
+        for cancelled in (True, False):
+            with self.subTest(cancel_confirmed=cancelled):
+                def native(operation, **args):
+                    result = original(operation, **args)
+                    if operation == 'cancel':
+                        return dict(result, software_estop=True, older_release_fenced=True,
+                                    cancel_accepted=True, tracker_pause_confirmed=cancelled)
+                    return result
+
+                self.bundle.tracker.events.clear()
+                with patch.object(self.client, 'native', side_effect=native):
+                    self.assertEqual(self.navigate()['state'], 'executing')
+                    status, result = self.completed()
+                    wait(lambda: not self.plugin.unresolved())
+                self.assertEqual(status, 'error')
+                self.assertIn('native_navigation_global_plan_failed', result['reason'])
+                if cancelled:
+                    self.assertTrue(result['remote_handoff_requested'])
+                    request_return.assert_called_once_with('controlled_spatial')
+                    self.assertFalse(self.bundle.pauses)
+                else:
+                    request_return.assert_not_called()
+                    self.assertTrue(self.bundle.pauses)
+                request_return.reset_mock()
+
     def test_explicit_factory_clearance_rejection_is_preserved_and_cancelled(self):
         self.client.navigate = {'success': False, 'stage': 'confirm_new_path',
                                 'error_code': 'native_navigation_clearance_rejected',

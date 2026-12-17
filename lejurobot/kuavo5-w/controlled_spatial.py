@@ -1009,6 +1009,7 @@ class ControlledSpatialPlugin:
 
         def worker():
             submitted = False
+            planning_rejected = False
             stage = 'preflight'
             try:
                 # A fresh socket can time out even while other snapshots are
@@ -1047,6 +1048,10 @@ class ControlledSpatialPlugin:
                         if response.get('stage') == 'dispatch_handoff':
                             raise RuntimeError('native_navigation_dispatch_handoff_rejected')
                         stage = response.get('stage')
+                        planning_rejected = (stage == 'confirm_new_path'
+                            and response.get('error_code') == 'native_navigation_global_plan_failed'
+                            and response.get('goal_submitted') is True
+                            and response.get('delivery_uncertain') is False)
                         if stage in ('hold_and_cancel', 'pause_old_tracker', 'configure_point_navigation', 'mux_handoff',
                                      'goal_submit', 'confirm_new_path', 'resume_new_tracker', 'confirm_mux_handoff',
                                      'release_software_stop', 'validate_runtime'):
@@ -1160,6 +1165,8 @@ class ControlledSpatialPlugin:
                                 'native_arrived': record.get('native_arrived')})
                         except sqlite3.Error:
                             pass  # Diagnostics must not prevent the stop.
+                if planning_rejected and self._settle_rejected_plan(aid, cancelled, epoch, generation, detail):
+                    return
                 self.bundle.pause('native_navigation_failed_or_unconfirmed: ' + detail,
                                   status='error', expected=('base', aid))
             finally:
@@ -1173,6 +1180,39 @@ class ControlledSpatialPlugin:
                 'frame': 'mapping_origin' if origin else 'map',
                 'linear_limit_m_s': speed, 'control_preparation': preparation,
                 'completion_basis': 'native_task_id_arrival_and_map_pose'}
+
+    def _settle_rejected_plan(self, aid, cancelled, epoch, generation, detail):
+        """Keep the failed result, but return a confirmed stopped base to G12."""
+        b = self.bundle
+
+        def current():
+            return (not cancelled.is_set() and b.tracker.current('base', aid)
+                    and epoch == b._stop_epoch and b.ros1.connection == (True, generation))
+
+        try:
+            with self._native_lock:
+                with b.tracker.lock:
+                    if not current():
+                        return False
+                stopped = self.client.native('cancel')
+                if not all(stopped.get(key) is True for key in (
+                        'success', 'stationary', 'software_estop', 'older_release_fenced',
+                        'cancel_accepted', 'tracker_pause_confirmed')):
+                    return False
+                with b.tracker.lock:
+                    if not current() or self._uncertain or self._task is None:
+                        return False
+                    self.store.state('last_navigation_stop', {
+                        'at': time.time(), 'task': self._task, 'result': stopped})
+                    self._task = None
+                    self._persist()
+                    b.upper_bridge.request_return(self.PREFIX)
+                    b.tracker.finish('base', aid, self.PREFIX, 'error', {
+                        'reason': 'native_navigation_failed_or_unconfirmed: ' + detail,
+                        'channel': 'base', 'remote_handoff_requested': True})
+                    return True
+        except Exception:
+            return False  # Preserve the ordinary pause fallback if settlement fails.
 
     def resume_control(self):
         """Explicit recovery on this card; never replay a previous target."""

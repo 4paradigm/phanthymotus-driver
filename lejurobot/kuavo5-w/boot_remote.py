@@ -155,9 +155,10 @@ class BootRemote:
             if self.map_recovery_boot is not None and self.map_recovery_boot != identity:
                 self.status = {'state': 'skipped', 'reason': 'controller_boot_changed_during_map_recovery'}
                 return True
+            map_pending = b.spatial.recoverable_map_operation()
             recovery = (connection[0] and not self.cancelled and not self.closed.is_set()
                         and boot['age_s'] <= 1. and b._transition is None and not b.tracker._active
-                        and b.spatial.recoverable_map_operation())
+                        and map_pending)
             if (recovery and self.map_recovery_boot is None
                     and type(age) in (int, float) and 0 <= age <= self.WINDOW_S
                     and (self.deadline is None or now <= self.deadline)):
@@ -195,9 +196,8 @@ class BootRemote:
                         or (self.deadline is not None and time.monotonic() > self.deadline)
                         or blocked):
                     reason = ('previous_map_operation_unconfirmed'
-                              if self.status.get('stage') == 'waiting_for_previous_map_operation'
+                              if self.map_recovery_boot == identity and map_pending and not within_window
                               and not self.cancelled and not self.closed.is_set()
-                              and b.spatial.recoverable_map_operation()
                               else 'boot_window_expired_or_control_already_used')
                     self.status = {'state': 'skipped', 'reason': reason}
                     return True

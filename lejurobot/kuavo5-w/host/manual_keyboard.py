@@ -19,7 +19,7 @@ import struct
 import threading
 
 LEASE_S = .3
-FEEDBACK_TIMEOUT_S = 1.
+FEEDBACK_TIMEOUT_S = .3
 LINEAR_LIMIT, ANGULAR_LIMIT = .15, .3
 
 
@@ -144,8 +144,7 @@ def validate_frame(frame, nonce, last_seq):
 
 def manual_feedback(latest, now):
     state, received = latest
-    # State broadcasts are ~10Hz and can jitter past the 300ms command lease.
-    # Keep their freshness budget separate; this never renews a motion command.
+    # Health feedback and operator input have independent freshness clocks.
     if state is None or not 0 <= now-received <= FEEDBACK_TIMEOUT_S:
         raise RuntimeError('keyboard_chassis_feedback_is_stale')
     if (state.manual_mode is not True or state.mapping is not True
@@ -378,7 +377,7 @@ def guard_error_code(exc):
         'keyboard_initial_stop_ownership_lost', 'keyboard_release_rejected',
         'keyboard_command_expired', 'keyboard_watchdog_expired',
         'keyboard_software_stop_is_active', 'keyboard_stop_rejected',
-        'keyboard_manual_stop_requires_manual_mode', 'keyboard_zero_stop_send_unconfirmed',
+        'keyboard_manual_stop_requires_manual_mode',
         'keyboard_fallback_stop_unconfirmed',
         'invalid_factory_websocket_handshake', 'factory_websocket_closed',
         'factory_websocket_api_error', 'factory_motion_rejected',

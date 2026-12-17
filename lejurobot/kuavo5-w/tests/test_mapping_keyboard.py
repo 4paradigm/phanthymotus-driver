@@ -607,10 +607,10 @@ class ChassisGuardTests(unittest.TestCase):
     def test_feedback_jitter_does_not_extend_keyboard_command_lease(self):
         state = types.SimpleNamespace(manual_mode=True, mapping=True, estop=False,
             bumper=False, driver_error=False, driver_enable=True)
-        self.assertIs(remote.manual_feedback([state, 10.], 10.351), state)
+        self.assertIs(remote.manual_feedback([state, 10.], 10.29), state)
         self.assertEqual(remote.LEASE_S, .3)
         with self.assertRaisesRegex(RuntimeError, 'feedback_is_stale'):
-            remote.manual_feedback([state, 10.], 11.01)
+            remote.manual_feedback([state, 10.], 10.31)
         state.bumper = True
         with self.assertRaisesRegex(RuntimeError, 'healthy_manual_mapping'):
             remote.manual_feedback([state, 10.], 10.1)
