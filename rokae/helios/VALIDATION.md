@@ -34,7 +34,9 @@
 
 ## 手臂语义动作验证
 
-PR #908 的左右臂预设来自 Helios-2.1 的点位示教数据库，导出时核对了路点顺序、七轴角度和回正点。当前版本在真机上完整回放预设路径的结果待补。
+PR #908 的左右臂预设来自 Helios-2.1 的点位示教数据库，导出时核对了路点顺序、七轴角度和回正点。
+
+2026-12-17，现场操作者在 Helios-2.1 `ms-1826` 上以 `release.261217.065dfed`（`3084f26`）验证了示教点位回放。速度为 50%，`welcome` 实际摆动三次并回正，`raise`、`reset`、`cancel` 和 `status` 均报告通过。报告中未记录末点误差。当前提交的回放结果待补。 [现场回报](https://github.com/4paradigm/phanthymotus-driver/pull/908#issuecomment-7800925163)
 
 | 动作 | 验收输入 | 现场需记录的结果 |
 |---|---|---|
@@ -42,4 +44,4 @@ PR #908 的左右臂预设来自 Helios-2.1 的点位示教数据库，导出时
 | `raise` | 选定手臂，`speed_pct=5`，从中性姿态开始 | 核对举手、退回和回正，保存视频或路点日志、ACP 终态及末点误差 |
 | `reset` | 选定手臂，`speed_pct=5`，从现场确认可安全回正的非中性姿态开始 | 核对实际移动到示教回正点，保存视频或反馈日志、ACP 终态及末点误差 |
 
-每项记录测试日期、机器、侧别、Driver 镜像及提交、Core 版本和点位来源。验证镜像预设时使用空的测试示教库，再核对既有示教数据和本机覆盖行为。
+每项记录测试日期、机器、侧别、Driver 镜像及提交、Core 版本、`action_id` 和回执中的 `source`。验证镜像预设时，在同配置真机的试用部署中设 `HELIOS_ARM_GESTURE_PRESETS_ENABLED=1`，将 `HELIOS_TEACH_DB` 指向空测试库（例如容器内的 `/tmp/helios-gesture-validation.db`），确认回执为 `source=preset`。用原示教库复测时，确认 `source=local`。

@@ -2,6 +2,7 @@
 
 from contextlib import closing
 import json
+import os
 from pathlib import Path
 import sqlite3
 
@@ -9,11 +10,12 @@ from common.vendor_runtime import tool
 
 from .arm_teach import TeachingCard, number
 from .joint_move import finite
-from .teach_inex import PART
+from .teach_inex import PART, PLAY_TIMEOUT
 from .teach_store import TeachEntryNotFound, TeachStore
 
 
 PRESETS_PATH = Path(__file__).with_name("resource") / "arm_gesture_presets.json"
+MAX_CYCLES = 5
 GESTURES = {
     "welcome": (["side", "cycles", "speed_pct", "confirm"], "单臂挥手指定次数，结束后回正"),
     "raise": (["side", "speed_pct", "confirm"], "单臂举手后回正"),
@@ -63,26 +65,33 @@ class ArmGesture(TeachingCard):
     CANCEL_ACTION = "cancel"
     IDLE_CANCEL_MESSAGE = "本卡当前没有正在执行的手势"
 
+    def __init__(self, config, **kwargs):
+        super().__init__(config, **kwargs)
+        self.presets_enabled = os.getenv("HELIOS_ARM_GESTURE_PRESETS_ENABLED") == "1"
+
     def get_tool(self):
         properties = {
-            "side": {"type": "string", "enum": list(PART), "default": "right",
+            "side": {"type": "string", "enum": list(PART),
                      "description": "选择一条手臂"},
-            "cycles": {"type": "integer", "minimum": 1, "maximum": 5, "default": 2,
+            "cycles": {"type": "integer", "minimum": 1, "maximum": MAX_CYCLES, "default": 2,
                        "description": "挥手摆动次数"},
             "speed_pct": {"type": "number", "minimum": 1, "maximum": 100, "default": 5,
                           "description": "珞石控制器速度比例（%）"},
             "confirm": {"type": "boolean", "default": False,
                         "description": "确认选臂及已示教路径可以执行"},
         }
-        schema = self.schema(ACTIONS, properties, optional=("side", "cycles", "speed_pct"))
-        return tool(self.PREFIX, "actuator", "Helios 单臂挥手、举手和回正。优先使用本机示教点位，其次使用镜像预设。", schema)
+        schema = self.schema(ACTIONS, properties, optional=("cycles", "speed_pct"),
+                             timeout=PLAY_TIMEOUT * MAX_CYCLES + 30)
+        return tool(self.PREFIX, "actuator", "Helios 单臂挥手、举手和回正。优先使用本机示教点位，启用后可用镜像预设。", schema)
 
     def gesture_points(self, side, action):
         with closing(self.store.connect()) as db:
             db.execute("BEGIN")
             try:
                 points = self.store.read_points(db, side, *gesture_entry(action))
-            except TeachEntryNotFound:
+            except TeachEntryNotFound as exc:
+                if not self.presets_enabled:
+                    raise TeachEntryNotFound(f"{exc}；镜像预设未启用，请示教或确认本机配置后启用预设") from exc
                 if not PRESETS_PATH.is_file():
                     raise
                 presets = json.loads(PRESETS_PATH.read_text(encoding="utf-8"))
@@ -92,8 +101,8 @@ class ArmGesture(TeachingCard):
                 points = validate_points(action, points)
                 if action != "reset":
                     self.check_preset_reset(db, side, action, points[-1])
-                return points
-            return validate_points(action, points)
+                return points, "preset"
+            return validate_points(action, points), "local"
 
     def check_preset_reset(self, db, side, action, final_point):
         try:
@@ -114,21 +123,21 @@ class ArmGesture(TeachingCard):
             raise ValueError(f"未知手臂语义动作 {action}")
         if args.get("confirm") is not True:
             raise ValueError("手臂动作需要显式确认 confirm=true")
-        side = args.get("side", "right")
+        side = args.get("side")
         if not isinstance(side, str) or side not in PART:
-            raise ValueError("请选择 left 或 right")
+            raise ValueError("side 必须显式选择 left 或 right")
         speed = number(args.get("speed_pct", 5), 1, 100, "speed_pct")
         cycles = args.get("cycles", 2) if action == "welcome" else 1
-        if type(cycles) is not int or not 1 <= cycles <= 5:
-            raise ValueError("cycles 须为 1 至 5 的整数")
-        points = self.gesture_points(side, action)
+        if type(cycles) is not int or not 1 <= cycles <= MAX_CYCLES:
+            raise ValueError(f"cycles 须为 1 至 {MAX_CYCLES} 的整数")
+        points, source = self.gesture_points(side, action)
         if action == "welcome":
             points = points[:1] + points[1:-2] * cycles + points[-2:]
 
         async def play(session, report):
-            return await session.move_path(points, speed, 0, self.cancelled, report)
+            return await session.move_path(points, speed, 0, self.cancelled, report, timeout=PLAY_TIMEOUT * cycles)
 
-        return self.launch(action, side, play)
+        return self.launch(action, side, play, source=source)
 
 
 if __name__ == "__main__":

@@ -9,11 +9,13 @@ from rokae.helios import arm_gesture
 from rokae.helios.arm_gesture import ArmGesture, export_presets
 from rokae.helios.arm_teach import ArmTeach
 from rokae.helios.joint_move import DISPLAY_SOFT_LIMITS_DEG
+from rokae.helios.teach_inex import PLAY_TIMEOUT, TeachSession
 from test_helios_arm_teach import Robot
 
 
 @pytest.fixture
-def rig(tmp_path):
+def rig(tmp_path, monkeypatch):
+    monkeypatch.setenv("HELIOS_ARM_GESTURE_PRESETS_ENABLED", "1")
     robot = Robot()
     completed = threading.Event()
     results = []
@@ -36,8 +38,8 @@ def rig(tmp_path):
     teach.store.save_sequence("right", "arm_gesture_raise",
                               ["prepare", "raised", "prepare", "arm_gesture_reset"])
 
-    def call(action, **fields):
-        return bundle.dispatch("arm_gesture", {"action": action, **fields})
+    def call(action, side="right", **fields):
+        return bundle.dispatch("arm_gesture", {"action": action, "side": side, **fields})
 
     yield robot, teach, bundle, call, completed, results
     bundle.stop_all()
@@ -47,8 +49,13 @@ def test_gesture_validates_before_connecting(rig, tmp_path, monkeypatch):
     monkeypatch.setattr(arm_gesture, "PRESETS_PATH", tmp_path / "missing-presets.json")
     robot, _, bundle, call, _, _ = rig
     definition = next(tool for tool in bundle.get_all_tools() if tool["name"] == "arm_gesture")
-    assert definition["inputSchema"]["x-completion"]["actions"] == ["welcome", "raise", "reset"]
-    assert set(hook["action"] for hook in definition["inputSchema"]["x-hooks"].values()) == {"cancel"}
+    schema = definition["inputSchema"]
+    assert schema["x-completion"] == {"actions": ["welcome", "raise", "reset"], "timeout": 5 * PLAY_TIMEOUT + 30}
+    assert {hook["action"] for hook in schema["x-hooks"].values()} == {"cancel"}
+    for action in ("welcome", "raise", "reset"):
+        assert "side" in schema["x-action-params"][action]["required"]
+        with pytest.raises(ValueError, match="side"):
+            bundle.dispatch("arm_gesture", {"action": action, "confirm": True})
     assert call("cancel") == {"state": "idle", "message": "本卡当前没有正在执行的手势"}
     with pytest.raises(ValueError, match="confirm=true"):
         call("welcome", confirm=1)
@@ -61,8 +68,16 @@ def test_gesture_validates_before_connecting(rig, tmp_path, monkeypatch):
     assert not robot.calls
 
 
-def test_wave_repeats_only_sweep_and_cancel_releases_motion_gate(rig):
+def test_wave_repeats_only_sweep_and_cancel_releases_motion_gate(rig, monkeypatch):
     robot, teach, bundle, call, completed, results = rig
+    move_path = TeachSession.move_path
+    budgets = []
+
+    async def observe_budget(session, *args, timeout):
+        budgets.append(timeout)
+        return await move_path(session, *args, timeout=timeout)
+
+    monkeypatch.setattr(TeachSession, "move_path", observe_budget)
     accepted = call("welcome", cycles=3, confirm=True, speed_pct=7)
     assert robot.started.wait(2)
     assert robot.track["part"] == 2
@@ -76,8 +91,10 @@ def test_wave_repeats_only_sweep_and_cancel_releases_motion_gate(rig):
     assert not completed.is_set()
     bundle.action_response_sent(accepted["action_id"])
     assert completed.wait(2)
+    assert budgets == [3 * PLAY_TIMEOUT]
     assert results[0]["action_id"] == accepted["action_id"]
     assert results[0]["state"] == "cancelled"
+    assert results[0]["source"] == "local"
 
 
 @pytest.mark.parametrize(("action", "angles"), [("raise", [15, 30, 15, 9]), ("reset", [9])])
@@ -138,23 +155,38 @@ def test_bundle_uses_presets_for_empty_arm_and_keeps_local_override(rig, tmp_pat
     }))
     monkeypatch.setattr(arm_gesture, "PRESETS_PATH", presets)
 
-    for side in ("left", "right"):
+    for side, source in (("left", "preset"), ("right", "local")):
         completed.clear()
         accepted = call("reset", side=side, confirm=True)
+        assert accepted["source"] == source
         bundle.action_response_sent(accepted["action_id"])
         assert completed.wait(2)
         assert results[-1]["state"] == "completed"
         assert results[-1]["already_at_target"] is True
+        assert results[-1]["source"] == call("status")["last_operation"]["source"] == source
     assert not robot.started.is_set()
 
 
-def test_shipped_presets_cover_both_arms_on_a_clean_install(tmp_path):
+def test_presets_require_an_explicit_deployment_opt_in(tmp_path, monkeypatch):
+    monkeypatch.delenv("HELIOS_ARM_GESTURE_PRESETS_ENABLED", raising=False)
+    gesture = ArmGesture({"state_url": "ws://localhost/ws"}, store_path=tmp_path / "teach.db")
+    with pytest.raises(ValueError, match="镜像预设未启用"):
+        gesture.dispatch("reset", {"side": "right", "confirm": True})
+    gesture.store.record("right", "arm_gesture_reset", [0] * 7)
+    assert gesture.gesture_points("right", "reset") == (
+        [{"name": "arm_gesture_reset", "joints_deg": [0] * 7}], "local",
+    )
+
+
+def test_shipped_presets_cover_both_arms_on_an_opted_in_install(tmp_path, monkeypatch):
+    monkeypatch.setenv("HELIOS_ARM_GESTURE_PRESETS_ENABLED", "1")
     gesture = ArmGesture({"state_url": "ws://localhost/ws"}, store_path=tmp_path / "teach.db")
     for side in ("left", "right"):
-        reset = gesture.gesture_points(side, "reset")[0]
+        reset, _ = gesture.gesture_points(side, "reset")
         for action in ("welcome", "raise", "reset"):
-            points = gesture.gesture_points(side, action)
-            assert points[-1] == reset
+            points, source = gesture.gesture_points(side, action)
+            assert source == "preset"
+            assert points[-1] == reset[0]
             for point in points:
                 for axis, (angle, (low, high)) in enumerate(zip(point["joints_deg"], DISPLAY_SOFT_LIMITS_DEG), 1):
                     assert low <= angle <= high, (side, action, point["name"], axis, angle)

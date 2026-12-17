@@ -142,7 +142,7 @@ class TeachingCard:
             if not action_id.written.done():
                 action_id.written.set_result(None)
 
-    def launch(self, operation, side, perform, *, resume_id=None):
+    def launch(self, operation, side, perform, *, resume_id=None, source=None):
         asynchronous = operation in self.ASYNC_ACTIONS
         callback = self.completion
         if asynchronous and callback is None:
@@ -160,6 +160,8 @@ class TeachingCard:
             self.save_recording = False
             self.cancelled = threading.Event()
             self.result = {"side": side, "state": "starting", "operation": operation}
+            if source is not None:
+                self.result["source"] = source
             operation_result = self.result
             accepted = dict(operation_result)
             admission = None

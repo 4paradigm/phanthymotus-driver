@@ -216,7 +216,7 @@ python scripts/check_service_yml.py rokae/helios
 
 ## 单臂语义动作 `arm_gesture`
 
-卡片优先使用本机 `point2point_teach` 保存的同侧同名点位或序列。对应记录缺失时，从镜像内的 `resource/arm_gesture_presets.json` 读取默认路径。含预设的镜像可用于同型号、同关节标定及末端配置的 Helios-2.1。现场需核对运动空间、末端和点位间的过渡，再确认执行。
+卡片优先使用本机 `point2point_teach` 保存的同侧同名点位或序列。镜像预设默认关闭。现场确认 Helios-2.1 型号、关节标定、末端配置及动作空间适用后，部署时设 `HELIOS_ARM_GESTURE_PRESETS_ENABLED=1` 并重建 Driver 容器。本机缺少对应记录时，才会从镜像内的 `resource/arm_gesture_presets.json` 读取预设。
 
 需要调整本机动作时，按下表在 `point2point_teach` 保存点位或序列。左臂和右臂分别示教。可以先用示教卡的 `preview` 查看目标和软限位余量。
 
@@ -226,7 +226,9 @@ python scripts/check_service_yml.py rokae/helios
 | `raise` 举手 | 序列 `arm_gesture_raise` | 准备点、举手点、回正点。可在回正前加入退回点。 |
 | `reset` 回正 | 点位 `arm_gesture_reset` | 单独记录该臂的中性姿态。 |
 
-调用示例 `{"action":"welcome","side":"right","cycles":2,"speed_pct":5,"confirm":true}`。默认右臂、两次摆动、5% 速度，三种动作都需要 `confirm=true`。开始后返回 `action_id`，ACP 回传完成、取消或错误。可用 `status` 查询进度。点 `cancel` 或中断项目时，驱动请求 iNex 停止本卡动作并检查规划器状态。要回正，可在取消完成后单独调用 `reset`。
+调用示例 `{"action":"welcome","side":"right","cycles":2,"speed_pct":5,"confirm":true}`。三种动作都需要明确选择 `side` 并设置 `confirm=true`。挥手默认两次摆动，动作默认速度 5%。指令回执、`status` 和 ACP 终态均有 `source`，取值为 `local`（本机示教）或 `preset`（镜像预设）。点 `cancel` 或中断项目时，驱动请求 iNex 停止本卡动作并检查规划器状态。
+
+挥手回放上限按现有单次路点回放的 300 秒乘循环次数计算，举手和回正上限仍为 300 秒。ACP 上限覆盖五次循环以及控制权和回执开销。手势卡的 `reset` 用于把所选侧手臂按指定速度送回手势所用的中性点，方便取消后单臂回正。`arm_control.reset` 用于按固定 10% 速度依次复位双臂。
 
 卡片使用现有示教数据库、iNex 路点通道和 ACP 证书。本机记录和发布预设同时缺少对应动作，或关节角无效时，调用返回错误。示教与动作卡共享会话锁，并由 iNex 非抢占控制权保护手臂。
 
