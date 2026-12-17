@@ -116,6 +116,9 @@ missing result), `invalid_reply`, or `disabled` (when `basic_server.enabled` is
 calls (`start`, `info`, `stop`) return `ready`/`idle` without transmitting lamp
 commands.
 
-The `device` card no longer exposes or dispatches `lights`, `front`, or `rear`;
-all lamp control uses the standalone `lights` card. See
+**Breaking change:** the `device` card no longer exposes or dispatches `lights`,
+`front`, or `rear`, and the switch values changed from booleans to `"off"`/`"on"`.
+A canvas or Solution that switched lamps through `device` fails with
+`Unsupported device action: lights` after upgrading; replace that step with the
+standalone `lights` card. See
 `acceptance/basic-lights.md` for hardware acceptance checks.

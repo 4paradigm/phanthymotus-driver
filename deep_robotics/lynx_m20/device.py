@@ -509,7 +509,7 @@ class M20StatePlugin:
         result.extend(tool(key, "sensor", f"山猫 M20 {key} RTSP 视频流", topic_out=self._topic_out(key)) for key in self.nodes.rtsp_streams)
         result.extend([
             tool("native_motion_status", "sensor", "查询运控与 16 关节状态（Type=1002 Cmd=4）"),
-            tool("native_device_status", "sensor", "查询双电池、温度、灯光和相机状态（Type=1002 Cmd=5）"),
+            tool("native_device_status", "sensor", "查询双电池、温度和相机状态（Type=1002 Cmd=5）；不含可用的灯光回读"),
             tool("native_basic_status", "sensor", "查询运动、步态、模式、充电和休眠状态（Type=1002 Cmd=6）"),
             tool("errors", "sensor", "查询设备异常列表（Type=1002 Cmd=3）"),
             tool("capabilities", "sensor", "查询按 M20/M20 Pro 区分的能力"), tool("ros_graph", "sensor", "查看 M20 实时 ROS 2 图"),
@@ -683,7 +683,8 @@ def _light_reply(reply: object) -> dict:
     if result.get("state") == "disabled":
         return result
     body = result.get("PatrolDevice")
-    if not isinstance(body, dict) or (body.get("Type"), body.get("Command")) != (1101, 2):
+    # BasicServerClient.request already matched the reply's Type/Command.
+    if not isinstance(body, dict):
         return {**result, "state": "invalid_reply"}
     acknowledged = False
     for section in (body.get("Items"), body, result):
