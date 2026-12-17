@@ -35,23 +35,32 @@ with `loco_state` and reconnect its display stream.
 
 ## Continuous velocity card
 
-`loco_servo` is deployed as the independent **PrimeBot Q1 Loco Servo** Driver on
-port `15752`. It is not part of this Explorer Bundle. See
-[`primebot/q1_loco_servo/README.md`](../q1_loco_servo/README.md) for its input,
-dry-run defaults, live enablement and validation steps.
+Add **Actuator → `loco_servo`** from the PrimeBot Q1 Explorer Bundle on port
+`15748`. Connect a `control/velocity` producer such as `navi`, or supply an
+absolute `input_topic` on the Core DDS domain. The card expects `motus.control/1`
+`twist` frames. It validates source priority, sequence, observation freshness,
+command TTL, rate, and slew. Planar velocity is limited to `0.30 m/s`, yaw to
+`0.30 rad/s`, and speeds below the `0.20` gait deadband are cleared. Nonzero
+`vz`, `wx`, and `wy` are rejected.
 
-Live motion is disabled by default. Enabling it requires `Q1_ENABLE_LIVE_SERVO=1`
-in both the Q1 and `loco_servo` deployments, the same private
-`Q1_SERVO_BRIDGE_TOKEN` (at least 32 characters) in both containers, and an
-explicit `loco_servo.start` call with `dry_run=false` and
-`confirm_hardware=true`. The signed cross-container bridge validates each
-short-lived velocity frame. The Q1 vendor controller independently checks
-telemetry, WALK mode, velocity limits, a 500 ms command lease and watchdog stop;
-it also blocks servo commands while `loco` or `loco_relative_move` owns the base.
-After such an action, a fresh zero-velocity frame is required before servo motion
-can resume. These software safeguards do not replace attended, low-speed
-validation on the actual robot. See the
-[`loco_servo` deployment and validation notes](../q1_loco_servo/README.md).
+`start` defaults to `dry_run=true`. In this mode `info` reports the shaped
+simulated output and command status. Live use requires `Q1_ENABLE_LIVE_SERVO=1`
+in the Q1 deployment and an explicit `start` with `dry_run=false` and
+`confirm_hardware=true`. Accepted live frames pass through the Q1 Driver's
+existing vendor process pipe. The vendor controller checks frame freshness,
+speed, fresh upright biped WALK telemetry, and chassis ownership before sending
+a command. `loco`, `loco_relative_move`, and `preset_postures` share this chassis
+with `loco_servo`. A fresh zero frame is required to re-arm after another motion
+interrupts active servo control.
+
+`stop` sends zero in live mode. The shared `ControlSink` watchdog enters a
+recoverable hold on expiry, and the vendor process enforces a separate 500 ms
+lease. `info.output` reports the command shaped by the card, not measured
+velocity. Live limits require attended validation on a Q1.
+
+To migrate a canvas built with the standalone Q1 Loco Servo Driver, replace its
+servo card with the one from the Explorer Bundle and reconnect the velocity
+input. The standalone service on port `15752` is retired.
 
 ## Factory motions with `preset_postures`
 

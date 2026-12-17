@@ -11,8 +11,7 @@ Q1 = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(Q1))
 sys.path.insert(0, str(Q1.parents[1]))
 from loco_servo import DESCRIPTOR, WATCHDOG_MS, ZERO, LocoServoCard, VelocityStream
-from common.control.bridge import sign_frame, validate_frame
-from primebot.q1.servo_protocol import shape_velocity
+from servo_protocol import shape_velocity, validate_frame
 
 
 def command(seq=1, stamp=20_000, **overrides):
@@ -94,7 +93,7 @@ class AdmissionTest(unittest.TestCase):
 
 class CardTest(unittest.TestCase):
     def test_schema_and_live_start_require_hardware_enablement(self):
-        card = LocoServoCard(Mock())
+        card = LocoServoCard(Mock(), Mock())
         definition = card.get_tools()[0]
         schema = definition["inputSchema"]
         self.assertEqual(LocoServoCard.PREFIX, "loco_servo")
@@ -117,33 +116,33 @@ class CardTest(unittest.TestCase):
             subscribe.assert_not_called()
         self.assertEqual(card.dispatch("info", {})["state"], "idle")
 
-    def test_start_uses_robot_executor_when_core_domain_is_disabled(self):
+    def test_requires_core_domain_for_upstream_subscription(self):
         ros = Mock()
         ros.executor_core = None
         ros.ctx_core = None
-        card = LocoServoCard(ros)
-        node = Mock()
-        with patch.object(card, "_subscription_node", return_value=node):
-            self.assertEqual(card.dispatch("start", {"input_topic": "/test"})["state"], "running")
-        self.assertIs(card.executor, ros.executor_robot)
-        self.assertIs(card.context, ros.ctx_robot)
-        card.stop()
-        ros.executor_robot.remove_node.assert_called_once_with(node)
+        card = LocoServoCard(ros, Mock())
+        with patch.object(card, "_subscription_node") as subscribe:
+            result = card.dispatch("start", {"input_topic": "/test"})
+        self.assertEqual(result["state"], "error")
+        subscribe.assert_not_called()
 
     def test_start_failure_destroys_partial_subscription_node(self):
         ros = Mock()
-        card = LocoServoCard(ros)
-        node = Mock()
-        with patch.object(card, "_subscription_node", side_effect=RuntimeError("executor unavailable")):
+        card = LocoServoCard(ros, Mock())
+        node = ros.rclpy.create_node.return_value
+        ros.executor_core.add_node.side_effect = RuntimeError("executor unavailable")
+        fake_modules = {name: Mock() for name in ("rclpy.clock", "rclpy.qos", "std_msgs.msg")}
+        with patch.dict(sys.modules, fake_modules):
             result = card.dispatch("start", {"input_topic": "/test"})
         self.assertEqual(result["state"], "error")
         self.assertIsNone(card.node)
         self.assertIsNone(card.stream)
+        node.destroy_node.assert_called_once()
 
     def test_watchdog_timer_expires_silent_stream_without_info(self):
         ros = Mock()
         node = ros.rclpy.create_node.return_value
-        card = LocoServoCard(ros)
+        card = LocoServoCard(ros, Mock())
         now = 10.
         stream = VelocityStream(clock=lambda: now, wall_clock=lambda: now + 10)
         fake_modules = {name: Mock() for name in ("rclpy.clock", "rclpy.qos", "std_msgs.msg")}
@@ -177,7 +176,7 @@ class CardTest(unittest.TestCase):
     def test_watchdog_resume_emits_one_bounded_log_event(self):
         now = 10.0
         stream = VelocityStream(clock=lambda: now, wall_clock=lambda: now + 10)
-        card = LocoServoCard(Mock())
+        card = LocoServoCard(Mock(), Mock())
         card.stream = stream
 
         with patch("builtins.print") as log_event:
@@ -200,7 +199,7 @@ class CardTest(unittest.TestCase):
 
     def test_subscription_lifecycle_and_no_messages_from_previous_start(self):
         ros, node, next_node = Mock(), Mock(), Mock()
-        card = LocoServoCard(ros)
+        card = LocoServoCard(ros, Mock())
         stream = VelocityStream(clock=lambda: 10., wall_clock=lambda: 20.)
         next_stream = VelocityStream(clock=lambda: 10., wall_clock=lambda: 20.)
         with patch("loco_servo.VelocityStream", side_effect=[stream, next_stream]), \
@@ -226,28 +225,49 @@ class CardTest(unittest.TestCase):
         next_node.destroy_node.assert_called_once()
 
 
-class LiveBridgeIntegrationTest(unittest.TestCase):
-    TOKEN = "q1-test-bridge-token-that-is-at-least-32-bytes"
+class VendorLinkIntegrationTest(unittest.TestCase):
+    def test_live_card_sends_admitted_velocity_and_zero_over_the_vendor_link(self):
+        ros, link = Mock(), Mock()
+        card = LocoServoCard(ros, link)
+        card.hardware_enabled = True
+        fake_modules = {name: Mock() for name in ("rclpy.clock", "rclpy.qos", "std_msgs.msg")}
+        now = 20.0
+        with patch.dict(sys.modules, fake_modules), patch("loco_servo.time.time", lambda: now):
+            params = {"input_topic": "/test", "dry_run": False}
+            self.assertEqual(card.dispatch("start", params)["state"], "error")
+            self.assertEqual(card.dispatch("start", {**params, "confirm_hardware": True})["state"], "running")
+            node = ros.rclpy.create_node.return_value
+            node.create_publisher.assert_not_called()
+            receive = node.create_subscription.call_args.args[2]
+            now += .05
+            receive(SimpleNamespace(data=json.dumps(command(stamp=20_000))))
+            (frame,) = link.offer_velocity.call_args.args
+            self.assertEqual(frame["values"], [.20, 0, -.20])
+            self.assertEqual(frame["stamp_ms"], 20_000)
+            self.assertIsNone(validate_frame(frame, now_ms=20_050))
+            self.assertIn("expired", validate_frame(frame, now_ms=20_200))
+            self.assertEqual(card.dispatch("stop", {}), {"state": "idle"})
+            (stop_frame,) = link.offer_velocity.call_args.args
+            self.assertEqual(stop_frame["values"], list(ZERO))
+            self.assertGreater(stop_frame["seq"], frame["seq"])
+            self.assertIsNone(validate_frame(stop_frame, now_ms=20_050))
 
-    def frame(self):
-        return {"schema": "phanthy.q1.velocity/1", "source": "primebot-q1-loco-servo",
-                "seq": 7, "stamp_ms": 10_000, "obs_stamp_ms": 9_900,
-                "ttl_ms": 500, "values": [0.2, 0.0, -0.2]}
+    def test_dry_run_never_sends_a_command_or_brake_to_vendor_link(self):
+        output = Mock()
+        stream = VelocityStream(clock=lambda: 10., wall_clock=lambda: 20., output=output)
+        self.assertEqual(stream.submit(command())["verdict"], "applied")
+        stream.watchdog()
+        output.assert_not_called()
 
-    def test_live_card_signs_the_frame_before_publishing(self):
-        card = LocoServoCard(Mock())
-        card.bridge_token = self.TOKEN
-        card.publisher = Mock()
-
-        class String:
-            def __init__(self):
-                self.data = ""
-
-        with patch.dict(sys.modules, {"std_msgs.msg": SimpleNamespace(String=String)}):
-            card._publish_velocity(self.frame())
-        encoded = card.publisher.publish.call_args.args[0].data
-        signed = json.loads(encoded)
-        self.assertIsNone(validate_frame(signed, self.TOKEN, now_ms=10_000))
+    def test_vendor_rejects_malformed_future_and_over_limit_frames(self):
+        frame = {"seq": 7, "stamp_ms": 10_000, "obs_stamp_ms": 9_900,
+                 "ttl_ms": 200, "values": [.2, 0., -.2]}
+        self.assertIn("future", validate_frame(frame, now_ms=9_949))
+        stale_obs = {**frame, "obs_stamp_ms": 9_300}
+        self.assertIn("observation", validate_frame(stale_obs, now_ms=10_000))
+        for values in ([.31, 0., 0.], [.3, -.3, 0.], [True, 0., 0.], [10**4000, 0., 0.]):
+            self.assertIn("envelope", validate_frame({**frame, "values": values}, now_ms=10_000))
+        self.assertIn("TTL", validate_frame({**frame, "ttl_ms": 501}, now_ms=10_000))
 
 
 class ServoShapingTest(unittest.TestCase):

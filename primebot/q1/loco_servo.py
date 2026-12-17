@@ -1,4 +1,4 @@
-"""Q1 velocity stream validation and guarded Core-to-vendor bridge."""
+"""Q1 actuator for a Core-domain continuous velocity stream."""
 from copy import deepcopy
 import json
 import math
@@ -8,18 +8,17 @@ import time
 
 from common.control import ControlSink
 from common.vendor_runtime import action_schema, tool
+from servo_protocol import (FUTURE_TOLERANCE_MS, MAX_AGE_MS, MAX_LINEAR_SPEED,
+                            MAX_OBSERVATION_AGE_MS, MAX_YAW_SPEED, MIN_GAIT_SPEED)
 
-WATCHDOG_MS = 500
+WATCHDOG_MS = MAX_AGE_MS
 WATCHDOG_POLL_S = .05
-LINEAR_LIMIT = .30
-YAW_LIMIT = .30
-MIN_SPEED = .20
+LINEAR_LIMIT = MAX_LINEAR_SPEED
+YAW_LIMIT = MAX_YAW_SPEED
+MIN_SPEED = MIN_GAIT_SPEED
 ACTIVE_AXIS_STEP = MIN_SPEED
 PINNED_AXIS_STEP = 1e-6
 MAX_PAYLOAD = 4096
-OUTPUT_TOPIC = "/primebot_q1/loco_servo/velocity"
-BRIDGE_SCHEMA = "phanthy.q1.velocity/1"
-BRIDGE_SOURCE = "primebot-q1-loco-servo"
 ZERO = (0., 0., 0.)
 DESCRIPTOR = {
     "control_interface": "motus.control/1", "mode": "twist", "dof": 6,
@@ -32,7 +31,7 @@ DESCRIPTOR = {
                                       PINNED_AXIS_STEP, PINNED_AXIS_STEP, ACTIVE_AXIS_STEP],
                "zero_immediate": True},
     "rate": {"max_hz": 20., "expected_hz": 10., "watchdog_ms": WATCHDOG_MS,
-             "max_command_ttl_ms": WATCHDOG_MS, "max_obs_age_ms": 600},
+             "max_command_ttl_ms": WATCHDOG_MS, "max_obs_age_ms": MAX_OBSERVATION_AGE_MS},
     "force_torque": None,
 }
 
@@ -42,20 +41,19 @@ class VelocityStream:
 
     def __init__(self, *, clock=None, wall_clock=None, output=None, dry_run=True):
         self.clock = clock or time.monotonic
-        wall_clock = wall_clock or time.time
+        self.wall_clock = wall_clock or time.time
         self.velocity = ZERO
-        self.output = output or (lambda velocity: None)
+        self.output = output
         self.dry_run = bool(dry_run)
         self.last_apply = -math.inf
         self.last = {}
-        # Keep the sequence monotonic across container restarts so the Q1
-        # controller's replay guard does not reject a newly started card.
-        self.bridge_seq = time.monotonic_ns()
+        # Restarting the card must advance beyond the prior stream's sequence.
+        self.vendor_seq = time.monotonic_ns()
         self._pending_frame = None
         self.sink = ControlSink(
             DESCRIPTOR, self.apply, clock=lambda: self.clock() * 1000,
-            wall_clock=lambda: wall_clock() * 1000, require_observation=True,
-            future_tolerance_ms=50, min_stamp_ms=math.floor(wall_clock() * 1000),
+            wall_clock=lambda: self.wall_clock() * 1000, require_observation=True,
+            future_tolerance_ms=FUTURE_TOLERANCE_MS, min_stamp_ms=math.floor(self.wall_clock() * 1000),
             require_live_lease=True, hold_on_command_expiry=True,
             on_watchdog=self.watchdog, on_abort=self.watchdog,
         )
@@ -66,21 +64,21 @@ class VelocityStream:
         self.sink.rebase((vx, vy, 0., 0., 0., wz))
 
     def _emit(self, velocity, frame=None):
-        wall_ms = int(time.time() * 1000)
+        if self.dry_run or self.output is None:
+            return
+        wall_ms = self.wall_clock() * 1000
         source = frame or {}
-        self.bridge_seq += 1
+        self.vendor_seq = max(self.vendor_seq + 1, time.monotonic_ns())
         self.output({
-            "schema": BRIDGE_SCHEMA,
-            "source": BRIDGE_SOURCE,
-            "seq": self.bridge_seq,
-            "stamp_ms": wall_ms,
+            "seq": self.vendor_seq,
+            "stamp_ms": source.get("stamp_ms", wall_ms),
             "obs_stamp_ms": source.get("obs_stamp_ms", wall_ms),
-            "ttl_ms": min(int(source.get("ttl_ms", WATCHDOG_MS)), WATCHDOG_MS),
+            "ttl_ms": min(source.get("ttl_ms", WATCHDOG_MS), WATCHDOG_MS),
             "values": list(velocity),
         })
 
     def watchdog(self):
-        """Publish an authenticated zero frame and reset the slew baseline."""
+        """Send zero velocity to the vendor link and reset the slew baseline."""
         self.velocity = ZERO
         self._emit(ZERO)
         self.rebase()
@@ -139,14 +137,14 @@ class VelocityStream:
 class LocoServoCard:
     PREFIX = "loco_servo"
 
-    def __init__(self, ros):
+    def __init__(self, ros, link):
         self.ros = ros
+        self.link = link
         self.lock = threading.RLock()
-        self.executor = getattr(ros, "executor_core", None) or getattr(ros, "executor_robot", None)
-        self.context = getattr(ros, "ctx_core", None) or getattr(ros, "ctx_robot", None)
-        self.stream = self.topic = self.node = self.publisher = None
+        self.executor = ros.executor_core
+        self.context = ros.ctx_core
+        self.stream = self.topic = self.node = None
         self.hardware_enabled = os.environ.get("Q1_ENABLE_LIVE_SERVO", "0").strip() == "1"
-        self.bridge_token = os.environ.get("Q1_SERVO_BRIDGE_TOKEN", "")
 
     def _descriptor(self, dry_run=True):
         descriptor = deepcopy(DESCRIPTOR)
@@ -161,7 +159,7 @@ class LocoServoCard:
         }
         schema = action_schema({
             "start": (list(properties), 'Subscribe to the velocity stream and run in the explicitly selected mode.'),
-            "stop": ([], 'Stop the velocity stream and publish zero velocity.'),
+            "stop": ([], 'Stop the velocity stream and send zero velocity.'),
             "info": ([], 'Get velocity-interface and output status.'),
         }, properties)
         schema["x-hooks"] = {"on_interrupt_motion": {"action": "stop"},
@@ -185,29 +183,15 @@ class LocoServoCard:
         node = self.ros.rclpy.create_node("primebot_q1_loco_servo", context=self.context,
                                          start_parameter_services=False)
         try:
-            if not stream.dry_run:
-                self.publisher = node.create_publisher(String, OUTPUT_TOPIC, 1)
-                stream.output = self._publish_velocity
             node.create_subscription(String, topic, lambda msg: self._receive(stream, msg.data),
                                      QoSProfile(depth=1, reliability=QoSReliabilityPolicy.BEST_EFFORT))
             node.create_timer(WATCHDOG_POLL_S, lambda: self._watchdog(stream),
                               clock=Clock(clock_type=ClockType.STEADY_TIME))
             self.executor.add_node(node)
         except Exception:
-            self.publisher = None
             node.destroy_node()
             raise
         return node
-
-    def _publish_velocity(self, frame):
-        if self.publisher is None:
-            return
-        from common.control.bridge import sign_frame
-        from std_msgs.msg import String
-        message = String()
-        signed = sign_frame(frame, self.bridge_token)
-        message.data = json.dumps(signed, separators=(",", ":"), sort_keys=True)
-        self.publisher.publish(message)
 
     def _receive(self, stream, data):
         if len(data) > MAX_PAYLOAD:
@@ -246,7 +230,6 @@ class LocoServoCard:
         node = self.node
         if self.stream is not None and not self.stream.dry_run:
             self.stream.watchdog()
-        self.publisher = None
         self.node = self.topic = self.stream = None
         if node is not None:
             self.executor.remove_node(node)
@@ -271,15 +254,13 @@ class LocoServoCard:
                 return {"state": "error", "message": 'Live hardware control requires both dry_run=false and confirm_hardware=true.'}
             if not dry_run and not self.hardware_enabled:
                 return {"state": "error", "message": 'Q1_ENABLE_LIVE_SERVO=1 is not set in the container; live hardware control remains disabled.'}
-            if not dry_run and len(self.bridge_token) < 32:
-                return {"state": "error", "message": 'Live hardware control also requires a shared Q1_SERVO_BRIDGE_TOKEN of at least 32 characters.'}
             topic = args.get("input_topic")
             if not isinstance(topic, str) or not topic.startswith("/"):
                 return {"state": "error", "message": 'Connect a control/velocity input or provide an absolute ROS topic name.'}
             if self.executor is None or self.context is None:
-                return {"state": "error", "message": 'ROS 2 DDS is not enabled.'}
+                return {"state": "error", "message": 'Core-domain ROS 2 DDS is not enabled.'}
             self._stop()
-            stream = VelocityStream(output=lambda _velocity: None, dry_run=dry_run)
+            stream = VelocityStream(output=self.link.offer_velocity, dry_run=dry_run)
             try:
                 self.node = self._subscription_node(topic, stream)
             except Exception as exc:

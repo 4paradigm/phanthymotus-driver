@@ -1,6 +1,0 @@
-name: PrimeBot Q1 Loco Servo
-mcp_port: 15752
-ros_namespace: primebot_q1_loco_servo
-ros:
-  robot_domain_id: 42
-  core_domain_id: null

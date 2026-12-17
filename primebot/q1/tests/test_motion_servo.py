@@ -56,7 +56,6 @@ class MotionServoOwnershipTest(unittest.TestCase):
         controller.lock = threading.Lock()
         controller.state = {"state": "idle", "busy": False}
         controller.servo_enabled = True
-        controller.servo_token = "test-bridge-token-that-is-longer-than-32-chars"
         controller.servo_last_seq = 10
         controller.servo_external_motion = True
         controller.servo_active = False

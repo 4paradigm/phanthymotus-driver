@@ -5,8 +5,7 @@ import time
 from threading import Event, Lock, Thread
 
 from relative_motion import RelativeMotion, brake_sample, displacement, settled_sample
-from servo_protocol import shape_velocity
-from common.control.bridge import validate_frame
+from servo_protocol import MAX_AGE_MS, shape_velocity, validate_frame
 
 import rclpy
 from rclpy.executors import SingleThreadedExecutor
@@ -19,9 +18,7 @@ WALK = "BIPED_WALK_RUN"
 STANDING_MODES = {"BIPED_STAND_DEFAULT", "BIPED_WHOLE_BODY_CTRL", "BIPED_CUSTOM_UPPER",
                   "BIPED_WALK_RUN_DEFAULT", "BIPED_BLIND_TERRAIN", "BIPED_RUN"}
 ZERO = (0.0, 0.0, 0.0)
-SERVO_MAX_LINEAR = 0.30
-SERVO_MAX_YAW = 0.30
-SERVO_LEASE_S = 0.50
+SERVO_LEASE_S = MAX_AGE_MS / 1000
 SERVO_REFRESH_S = 0.05
 
 
@@ -67,7 +64,6 @@ class MotionController:
         self.servo_last_seq = -1
         self.servo_rearm_required = False
         self.servo_enabled = os.environ.get("Q1_ENABLE_LIVE_SERVO", "0").strip() == "1"
-        self.servo_token = os.environ.get("Q1_SERVO_BRIDGE_TOKEN", "")
         self.servo_external_motion = False
         self.state = {"state": "idle", "busy": False}
 
@@ -242,23 +238,19 @@ class MotionController:
             raise ValueError("Q1 未处于已就绪的 WALK 模式；请先通过 loco 卡切换并站稳")
 
     def set_servo_velocity(self, frame):
-        """Admit only an authenticated, fresh frame before applying the Q1 limit."""
+        """Check freshness and limits on a frame received from the Driver pipe."""
         if not self.servo_enabled:
             return {"accepted": False, "reason": "Q1_ENABLE_LIVE_SERVO=1 未启用，实机速度入口保持关闭"}
-        reason = validate_frame(frame, self.servo_token)
+        reason = validate_frame(frame)
         if reason:
             return {"accepted": False, "reason": reason}
-        try:
-            values = frame["values"]
-            seq = frame["seq"]
-            vx, vy, wz = (float(value) for value in values)
-        except (AttributeError, TypeError, ValueError, OverflowError):
-            return {"accepted": False, "reason": "速度帧格式无效"}
+        vx, vy, wz = frame["values"]
+        seq = frame["seq"]
 
         with self.lock:
             if seq <= self.servo_last_seq:
                 return {"accepted": False, "reason": "速度帧序号回退或重复"}
-            # Consume every authenticated fresh sequence, including frames
+            # Consume every fresh sequence, including frames
             # refused by an ownership/readiness guard, so a captured frame
             # cannot be replayed after the other motion releases the base.
             self.servo_last_seq = seq
