@@ -164,14 +164,22 @@ class PantherDriverTest(unittest.TestCase):
         device._run_arm = lambda *_: None
         self.assertFalse(device.lifting({"action": "stop"})["lift_active"])
         self.assertEqual(device.arm(arm_request)["state"], "queued")
-        device._cache.pop("lifting")
+        device._arm_active = None
+        device._lift_active = None
         device._gripper_pending = {"left": {}}
         device._check_lifting_motion = reject_lift
         with patch.dict(sys.modules, {"sensor_msgs": sensor_msgs, "sensor_msgs.msg": sensor_msgs.msg}):
+            with self.assertRaisesRegex(RuntimeError, "gripper feedback not settled"):
+                device.lifting({"action": "home"})
+            device._gripper_pending = {}
+            with self.assertRaisesRegex(RuntimeError, "target collision"):
+                device.lifting({"action": "home"})
+            self.assertIsNone(device._lift_active)
+            device._check_lifting_motion = lambda _: None
+            device._put("lifting", SimpleNamespace(position=[0.5], velocity=[0.0]))
             self.assertEqual(device.lifting({"action": "home"})["state"], "commanded")
         self.assertEqual(published[-1].position, [0.6])
-        self.assertIsNone(device._lift_active)
-        self.assertIn("left", device._gripper_pending)
+        self.assertIsNotNone(device._lift_active)
 
     def test_lift_gripper_interlock_waits_for_both_sides_after_publish(self):
         device = object.__new__(device_module.PantherDevice)

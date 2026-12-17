@@ -1819,16 +1819,6 @@ class PantherDevice:
             raise RuntimeError("lifting limits are invalid; refusing motion")
         if not minimum <= position <= maximum:
             raise ValueError(f"position_m must be in [{minimum}, {maximum}]")
-        if action == "home":
-            # Preserve the original card's one-shot home command.
-            message = JointState()
-            message.header.stamp = self._node.get_clock().now().to_msg()
-            message.name = [""]; message.position = [position]
-            message.velocity = []; message.effort = []
-            self._lifting_pub.publish(message)
-            return {"state": "commanded", "action": action, "position_m": position,
-                    "limits_m": [minimum, maximum], "limit_source": limit_source,
-                    "joint_name": joint_name}
         with self._arm_lock:
             if self._arm_active is not None:
                 raise RuntimeError("arm motion is active; wait for it to finish before lifting")

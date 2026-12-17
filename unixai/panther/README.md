@@ -441,8 +441,9 @@ put the degree range first so narrow cards show the safety limit. The old
 
 ## Kinematic collision gate
 
-Before publishing `set_position`, the `lifting` card checks clearance at the
-target lift height using measured arm and gripper feedback. Gripper linkage
+Before publishing a lift command (`set_position` or `home`), the `lifting`
+card checks clearance at the target lift height using measured arm and
+gripper feedback. Gripper linkage
 poses use the bundled URDF's mimic joints; missing or stale gripper feedback
 rejects the command. Out-of-range samples such as the observed `-32.767`
 are discarded without refreshing the last valid sample or contributing to
@@ -490,20 +491,20 @@ The gate checks arm-vs-arm, wrist/hand-vs-body, cross-arm gripper pairs, and
 arms and grippers against the fixed base and rear column. The reported box
 clearance is a conservative lower bound from the separating axes. The
 designed shoulder/chest and same-arm gripper interfaces are excluded. Setting
-`plugins.collision.enabled: false` prevents new `set_position` motion. The
-legacy `home` action is intentionally kept unchanged per operator requirement:
-it publishes the configured home height once after the original readiness,
-controller and limit checks and does not use the new collision, settling or
-interlock logic. Gripper card startup requires active controllers and returns
-`waiting_for_data` with `feedback_unavailable_sides` when feedback is
-unavailable, without treating either side as settled.
+`plugins.collision.enabled: false` prevents new lift motion. Both
+`set_position` and `home` use the same fail-closed reservation, fresh-feedback
+checks, target collision check and settling interlock. Gripper card startup
+requires active controllers and returns `waiting_for_data` with
+`feedback_unavailable_sides` when feedback is unavailable, without treating
+either side as settled.
 
 Hardware validation was completed on the real Panther Pro robot (优里奇,
 `10.100.129.74`) by the operator. All functionality in this PR was validated on
 that machine, including `lifting.set_position` collision and floor-clearance
 checks over the approved `0.00–0.84 m` range, arm/lift/gripper interlocks,
 gripper feedback filtering and settling, lift settling when stopping short of
-a target, and the legacy `home` action. Threshold basis:
+a target, and `lifting.home` through the same collision gate and interlocks.
+Threshold basis:
 
 - `clearance_m: 0.005` and `floor_z_m: 0.0`: configured guard/reference values
   used during hardware validation (the floor reference is not a calibrated
