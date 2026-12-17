@@ -43,7 +43,9 @@ class MicTest(unittest.TestCase):
                 if enabled:
                     self.assertEqual(ports[1]["topic"], "/q1/mic/playback_level")
                     self.assertEqual(ports[1]["schema"], "motus.playback_level/1")
-                    self.assertEqual(ports[1]["desc"], "motus.playback_level/1")
+                    # schema is the machine-readable contract id; a duplicate
+                    # "desc" would shadow the human-readable label convention.
+                    self.assertNotIn("desc", ports[1])
                     clock = node.get_clock.return_value.now
                     clock.return_value.to_msg.return_value = SimpleNamespace(sec=123, nanosec=500000000)
                     stamp = card.publish(bytes(1024))

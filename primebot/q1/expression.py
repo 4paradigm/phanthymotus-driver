@@ -117,16 +117,11 @@ def expression_worker(domain, channel, stopping):
 class ExpressionCard:
     PREFIX = "expression"
 
-    lifecycle_hooks = False
-
-    @classmethod
-    def from_config(cls, config):
-        settings = config.get("expression") or {}
-        return cls(config["ros"]["robot_domain_id"],
-                   lifecycle_hooks=settings.get("lifecycle_hooks") is True)
-
-    def __init__(self, robot_domain, *, lifecycle_hooks=False):
-        self.lifecycle_hooks = lifecycle_hooks is True
+    def __init__(self, robot_domain, settings=None):
+        # Opt-in is strict `is True` so a YAML "true"-as-string or a truthy
+        # integer cannot enable the hooks silently (LedCard/CameraRgbCard pass
+        # their settings dict the same way).
+        self.lifecycle_hooks = (settings or {}).get("lifecycle_hooks") is True
         ctx = multiprocessing.get_context("spawn")
         self.channel, child = ctx.Pipe()
         self.child = child
@@ -150,9 +145,12 @@ class ExpressionCard:
         if self.lifecycle_hooks:
             schema["x-hooks"] = {k: {"action": v["action"], "params": dict(v["params"])}
                              for k, v in LIFECYCLE_HOOKS.items()}
-        return tool(self.PREFIX, "actuator",
-                    "Q1 内置屏幕表情。播放一次或恢复平静，不驱动身体；支持系统对话生命周期 hook 联动。",
-                    schema)
+        description = "Q1 内置屏幕表情。播放一次或恢复平静，不驱动身体。"
+        if self.lifecycle_hooks:
+            # Only advertise the hook clause on the path where x-hooks exists;
+            # the LLM otherwise assumes the screen reacts to dialogue events.
+            description += "支持系统对话生命周期 hook 联动。"
+        return tool(self.PREFIX, "actuator", description, schema)
 
     def start(self):
         self.worker.start()

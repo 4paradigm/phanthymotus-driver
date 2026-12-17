@@ -105,7 +105,6 @@ class MicCard:
                 "topic": topic,
                 "format": "data/json",
                 "schema": "motus.playback_level/1",
-                "desc": "motus.playback_level/1",
             })
         return card
 

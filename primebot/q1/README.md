@@ -281,8 +281,15 @@ enable the port and wire it to the optional JSON input of `avspeaker` alongside
 JPEG and mono PCM. Enabling this output alone does not suppress playback.
 The loopback channel indices (0 and 1) inherit the SDK `record_audio.py` convention;
 the resulting RMS scale and the consumer's initial threshold (50) have not yet been
-calibrated on a physical Q1. The consumer's 300 ms freshness check compares Unix wall
-clocks, so keep driver and Perception hosts clock-synced when deployed on separate machines.
+calibrated on a physical Q1. **Calibration on a real Q1 is required before enabling
+`publish_playback_level`, not optional**: play a known tone and compare the published
+`rms_s16` for channels 0/1 against 4/5 — if 0/1 are microphone channels rather than
+speaker loopback, the consumer will treat human speech as the robot's own playback,
+and nothing in the driver can catch that. The consumer's 300 ms freshness check
+compares Unix wall clocks and rejects everything outside the window, so an
+unsynchronized driver/Perception host pair stops visible-speaker events entirely
+(it looks like a Perception fault, not a clock problem); keep the hosts clock-synced
+when deployed on separate machines.
 
 ## Native speech with `tts`
 
