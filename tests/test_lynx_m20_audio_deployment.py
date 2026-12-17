@@ -2,6 +2,7 @@
 import sys
 import tempfile
 import unittest
+import json
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -10,9 +11,13 @@ import yaml
 DRIVER = Path(__file__).resolve().parents[1] / "deep_robotics/lynx_m20"
 sys.path.insert(0, str(DRIVER))
 import device
-from microphone import HikvisionMicrophonePlugin
+from microphone import HikvisionMicrophonePlugin, MicrophonePlugin
 
 class DeploymentTests(unittest.TestCase):
+
+    def test_workbench_audio_manifest_matches_microphone_card(self):
+        manifest = json.loads((DRIVER / "deploy/m20-audio.json").read_text(encoding="utf-8"))
+        self.assertEqual({"version": 1, "card": "microphone"}, manifest)
 
     def test_enabled_hikvision_pro_registers_microphone_before_bridge_start(self):
         config = yaml.safe_load((DRIVER / "config.yaml").read_text(encoding="utf-8"))
@@ -37,10 +42,19 @@ class DeploymentTests(unittest.TestCase):
         svc=yaml.safe_load((DRIVER/"deploy/alsa.override.yml").read_text())["services"]["deep-robotics-lynx-m20"]
         self.assertEqual(["/dev/snd:/dev/snd"],svc["devices"])
         self.assertEqual("true",svc["environment"]["M20_ALSA_PASSTHROUGH"])
-        with patch.dict("os.environ",{},clear=True),patch.object(device,"M20Nodes") as nodes:
-            with self.assertRaisesRegex(ValueError,"ALSA needs"):
-                device.build_plugins({"microphone":{"enabled":True},"audio":{"backend":"alsa"}},"test",None)
-        nodes.assert_not_called()
+        with patch.dict("os.environ",{},clear=True),patch.object(device,"M20Nodes", return_value=SimpleNamespace(is_pro=False, core=Mock(), robot=Mock(), close=Mock())) as nodes:
+            plugins = device.build_plugins({"microphone":{"enabled":True},"audio":{"backend":"alsa"},"battery":{"enabled":False}},"test",SimpleNamespace(executor_robot=Mock()))
+            microphone = next(plugin for plugin in plugins if isinstance(plugin, MicrophonePlugin))
+            self.assertEqual("error", microphone.dispatch("info", {} )["state"])
+            self.assertIn("ALSA needs", microphone.dispatch("start", {})["error"])
+        nodes.assert_called_once()
+
+    def test_disabled_microphone_ignores_unrelated_audio_backend(self):
+        config = {"microphone": {"enabled": False}, "audio": {"backend": "invalid"}, "battery": {"enabled": False}}
+        nodes = SimpleNamespace(is_pro=False, core=Mock(), robot=Mock(), close=Mock())
+        with patch.object(device, "M20Nodes", return_value=nodes):
+            plugins = device.build_plugins(config, "test", SimpleNamespace(executor_robot=Mock()))
+        self.assertFalse(any(isinstance(plugin, MicrophonePlugin) for plugin in plugins))
     def test_bridge_mode_skips_parent_core_participant(self):
         import main as entry
         import os
@@ -65,3 +79,4 @@ class DeploymentTests(unittest.TestCase):
 
 if __name__=="__main__":
     unittest.main()
+

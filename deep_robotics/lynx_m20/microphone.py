@@ -15,6 +15,7 @@ class MicrophonePlugin:
         self.frames = 0
         self.last_frame_at = None
         self.error = None
+        self.config_error = cfg.get("_config_error")
         self._start_intent_lock = threading.Lock()
         self._start_cancel = threading.Event()
 
@@ -38,9 +39,10 @@ class MicrophonePlugin:
 
     def _info(self):
         running = self.worker is not None and self.worker.is_alive() and self.process is not None and self.process.poll() is None and not self.cancel.is_set()
-        return {"state":"running" if running else "idle", "frames":self.frames,
+        state = "error" if self.config_error else ("running" if running else "idle")
+        return {"state":state, "frames":self.frames,
                 "last_frame_at":self.last_frame_at, "capture_timestamp_trusted":False,
-                "last_error":self.error, "topic_out":self.get_tool()["topic_out"]}
+                "last_error":self.error or self.config_error, "topic_out":self.get_tool()["topic_out"]}
 
     def _capture(self, process):
         from audio_msgs.msg import AudioChunk
@@ -70,6 +72,8 @@ class MicrophonePlugin:
 
     def _open(self, cancelled=None):
         with self.lock:
+            if self.config_error:
+                return {"state":"error", "error":self.config_error}
             if self._info()["state"] == "running": return self._info()
             if self.cfg.get("enabled") is not True:
                 return {"state":"error","error":"microphone disabled; verify hardware and configure local ALSA device"}
@@ -204,3 +208,4 @@ class HikvisionMicrophonePlugin(MicrophonePlugin):
             self.partial_frames_dropped += len(self._partial) // FRAME_BYTES
             self._partial.clear()
             return {**self._info(), "state": result["state"]}
+

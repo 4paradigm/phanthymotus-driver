@@ -735,13 +735,14 @@ def build_plugins(config, namespace, ros2):
     mic_config = config.get("microphone", {})
     audio_enabled = mic_config.get("enabled") is True
     backend = audio_config.get("backend", "alsa")
-    if backend not in ("alsa", "hikvision"):
-        raise ValueError("unsupported audio backend")
-    if backend == "hikvision" and config["model_variant"] != "pro":
-        raise ValueError("HIKMICRO audio requires model_variant: pro")
-    if backend == "alsa" and audio_enabled:
+    audio_error = None
+    if audio_enabled and backend not in ("alsa", "hikvision"):
+        audio_error = "unsupported audio backend"
+    elif audio_enabled and backend == "hikvision" and config["model_variant"] != "pro":
+        audio_error = "HIKMICRO audio requires model_variant: pro"
+    elif audio_enabled and backend == "alsa":
         if os.environ.get("M20_ALSA_PASSTHROUGH") != "true" or not os.path.isdir("/dev/snd"):
-            raise ValueError("ALSA needs approved /dev/snd mapping via deploy/alsa.override.yml")
+            audio_error = "ALSA needs approved /dev/snd mapping via deploy/alsa.override.yml"
 
     nodes = M20Nodes(config, namespace, ros2)
     plugins = [M20StatePlugin(nodes), M20MotionPlugin(nodes), M20MotionEventsPlugin(nodes), M20ChargePlugin(nodes), M20DevicePlugin(nodes)]
@@ -755,7 +756,10 @@ def build_plugins(config, namespace, ros2):
             plugins.append(battery)
         if audio_enabled:
             from microphone import HikvisionMicrophonePlugin, MicrophonePlugin
-            if backend == "hikvision":
+            if audio_error:
+                microphone = MicrophonePlugin(nodes, namespace,
+                                              {"enabled": False, "_config_error": audio_error})
+            elif backend == "hikvision":
                 from hikvision_audio import AudioSession, HikvisionTransport
                 audio = AudioSession(HikvisionTransport(audio_config.get("hikvision", {})))
                 microphone = HikvisionMicrophonePlugin(nodes, namespace, mic_config, audio)
@@ -770,3 +774,4 @@ def build_plugins(config, namespace, ros2):
         nodes.close(stop_motion=False)
         raise
     return plugins
+

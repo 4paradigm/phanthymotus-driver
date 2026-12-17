@@ -127,9 +127,16 @@ authorized `audio.hikvision.exclusive: true`. The alternative ALSA backend needs
 mapping using the Compose override and a configured real capture device.
 HIKMICRO 20 ms frames are combined into 40 ms, 1280-byte mono S16_LE 16 kHz AudioChunk packets.
 Stop releases capture, discards partial packets and invalidates queued packets from the old session.
-The receive-only transport has bounded retry and configuration restoration. The verified
-TwoWayAudio channel setup selects MicIn and Speaker while capture runs, then restores the
-original settings; this PR has no Core inbound audio lane or device audio transmission.
+The receive-only transport has bounded retry and configuration restoration. The
+TwoWayAudio channel setup is intended to select MicIn and Speaker while capture runs,
+then restore the original settings; confirm that behaviour during the commissioned
+physical acceptance. This PR has no Core inbound audio lane or device audio transmission.
 No recordings are saved. The speaker card remains in separate PR #754.
 
 ALSA utilities support the existing local-device backend; requests supports HTTPS/Digest streaming. These dependencies grow only this component image. apt recommendations and pip caches are disabled. The existing audio_msgs workspace is sourced for AudioChunk.
+
+`deploy/m20-audio.json` is the workbench deployment declaration. It is version 1 and
+its `card` value must match the live MCP card name (`microphone`). The workbench uses
+this declaration to select the approved M20 audio configuration; the file contains no
+credentials.
+
