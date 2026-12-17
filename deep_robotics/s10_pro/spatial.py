@@ -149,8 +149,8 @@ class S10ControlledSpatialPlugin:
                           "z": {"type": "number", "default": 0},
                           "yaw": {"type": "number", "description": "Target yaw in radians for navigate_to_pose."},
                           "yaw_degrees": {"type": "number", "description": "Map-frame target yaw in degrees."},
-                          "point_type": {"type": "integer", "enum": [0, 1, 2, 3, 4], "default": 1},
-                          "gait": {"type": "string", "enum": ["navigation_flat", "navigation_stairs"], "default": "navigation_flat"},
+                          "point_type": {"type": "integer", "enum": [0, 1, 2, 3, 4], "description": "Native goal only (default 1)."},
+                          "gait": {"type": "string", "enum": ["navigation_flat", "navigation_stairs"], "description": "Native goal/route only (default navigation_flat)."},
                           "speed": {"type": "number", "description": "navigate_to_* ratio 0.1–1.0 (default 0.5). Native goal/route use 0=normal, 1=low, 2=high."},
                           "reverse": {"type": "boolean", "default": False},
                           "avoid_obstacles": {"type": "boolean", "default": True},
@@ -579,6 +579,10 @@ class S10ControlledSpatialPlugin:
         public_goal = action in {"navigate_to_tag", "navigate_to_pose"}
         if public_goal:
             unsupported = set(args) - set(self.ACTIONS[action][0]) - {"_tool_name"}
+            if args.get("gait") == "navigation_flat":
+                unsupported.discard("gait")
+            if type(args.get("point_type")) is int and args["point_type"] == 1:
+                unsupported.discard("point_type")
             if unsupported:
                 return {"ok": False, "code": "INVALID_ARGUMENT",
                         "error": "unsupported navigation options: " + ", ".join(sorted(unsupported))}

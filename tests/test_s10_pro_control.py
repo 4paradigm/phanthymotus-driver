@@ -1954,7 +1954,22 @@ def test_controlled_spatial_free_navigation_wire_arguments(spatial_card, monkeyp
         assert (item["NavMode"], item["ObsMode"], item["Speed"]) == (1, 0, level)
 
 
-@pytest.mark.parametrize("invalid", [{"mode": 1}, {"mode": 2}, {"mode": False}, {"speed": True},
+def test_spatial_navigation_ignores_only_legacy_canvas_defaults(spatial_card):
+    card = spatial_card()
+    card.dispatch("tag_place", {"name": "dock"})
+    for action, target in (("navigate_to_tag", {"tag_name": "dock"}),
+                           ("navigate_to_pose", {"x": 1, "y": 2})):
+        args = dict(target, speed=0.3, mode=0, confirm=True)
+        expected = card.dispatch(action, args)["args"]
+        result = card.dispatch(action, dict(args, gait="navigation_flat", point_type=1))
+        assert result["args"] == expected
+        assert expected["speed"] == 1 and expected["avoid_obstacles"] is True
+        assert not {"gait", "point_type"}.intersection(expected)
+
+
+@pytest.mark.parametrize("invalid", [{"gait": "navigation_stairs"}, {"point_type": 0}, {"point_type": True},
+                                      {"map_name": "other", "name": "old", "gait": "navigation_flat", "point_type": 1},
+                                      {"mode": 1}, {"mode": 2}, {"mode": False}, {"speed": True},
                                       {"speed": 0}, {"speed": 1.1}, {"precise": True},
                                       {"ignore_dynamic_obstacles": True}, {"avoid_obstacles": False}])
 def test_controlled_spatial_unsupported_options_never_move(spatial_card, invalid):
