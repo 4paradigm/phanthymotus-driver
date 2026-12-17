@@ -25,7 +25,7 @@ class MicTest(unittest.TestCase):
         self.card._read(capture)
         self.assertEqual(capture.chunks, 1)
         self.publish.assert_called_once_with(struct.pack("<h", 1500) * CHUNK_SAMPLES)
-        self.card.publish_reference.assert_called_once_with(125000 ** .5)
+        self.card.publish_reference.assert_called_once_with(125000 ** .5, self.publish.return_value)
 
     def test_reference_opt_in(self):
         import json
@@ -42,12 +42,15 @@ class MicTest(unittest.TestCase):
                 self.assertEqual(len(ports), 1 + enabled)
                 if enabled:
                     self.assertEqual(ports[1]["topic"], "/q1/mic/playback_level")
+                    self.assertEqual(ports[1]["schema"], "motus.playback_level/1")
+                    self.assertEqual(ports[1]["desc"], "motus.playback_level/1")
                     clock = node.get_clock.return_value.now
                     clock.return_value.to_msg.return_value = SimpleNamespace(sec=123, nanosec=500000000)
-                    card.publish(bytes(1024))
+                    stamp = card.publish(bytes(1024))
+                    self.assertIs(stamp, clock.return_value.to_msg.return_value)
                     pcm = node.create_publisher.return_value.publish.call_args.args[0]
                     self.assertIs(pcm.header.stamp, clock.return_value.to_msg.return_value)
-                    card.publish_reference(23)
+                    card.publish_reference(23, stamp)
                     clock.assert_called_once()
                     msg = node.create_publisher.return_value.publish.call_args.args[0]
                     payload = json.loads(msg.data)
@@ -55,6 +58,8 @@ class MicTest(unittest.TestCase):
                     self.assertEqual(payload["timestamp"], 123.5)
                     self.assertEqual(payload["unit"], "s16")
                     self.assertEqual(payload["rms_s16"], 23)
+                    with self.assertRaises(ValueError):
+                        card.publish_reference(23, None)
 
     def test_playback_level_uses_only_loopback_channels(self):
         from mic import playback_rms

@@ -73,16 +73,14 @@ class MicCard:
             QoSProfile(depth=10, reliability=ReliabilityPolicy.BEST_EFFORT),
         )
 
-        block_stamp = None
-
         def publish(pcm):
-            nonlocal block_stamp
             message = AudioChunk()
-            block_stamp = node.get_clock().now().to_msg()
-            message.header.stamp = block_stamp
+            stamp = node.get_clock().now().to_msg()
+            message.header.stamp = stamp
             message.format = PCM_FORMAT
             message.data = list(pcm)
             publisher.publish(message)
+            return stamp
 
         card = cls(
             namespace, publish,
@@ -95,15 +93,20 @@ class MicCard:
             reference = node.create_publisher(
                 String, topic, QoSProfile(depth=10, reliability=ReliabilityPolicy.BEST_EFFORT))
 
-            def publish_reference(level):
-                # _read publishes both streams in one critical section.
-                stamp = block_stamp
+            def publish_reference(level, stamp):
+                if stamp is None:
+                    raise ValueError("missing PCM block timestamp")
                 reference.publish(String(data=json.dumps({
                     "schema": "motus.playback_level/1", "unit": "s16",
                     "timestamp": stamp.sec + stamp.nanosec * 1e-9, "rms_s16": level})))
 
             card.publish_reference = publish_reference
-            card.topic_out.append({"topic": topic, "format": "data/json"})
+            card.topic_out.append({
+                "topic": topic,
+                "format": "data/json",
+                "schema": "motus.playback_level/1",
+                "desc": "motus.playback_level/1",
+            })
         return card
 
     def get_tool(self):
@@ -201,9 +204,9 @@ class MicCard:
                     with self.condition:
                         if self.capture is not capture:
                             return
-                        self.publish(pcm)
+                        stamp = self.publish(pcm)
                         if level is not None:
-                            self.publish_reference(level)
+                            self.publish_reference(level, stamp)
                         capture.chunks += 1
                         capture.last_chunk_at = time.monotonic()
                         if capture.chunks == 1:

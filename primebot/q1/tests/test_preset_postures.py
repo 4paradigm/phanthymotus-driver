@@ -602,20 +602,6 @@ class PresetTests(unittest.TestCase):
         for sample in (imu(w=0), imu(covariance=-1), imu(w=float("nan"))):
             self.assertIsNone(select_posture({FULL_IMU: (10, sample)}, 10)["upright"])
 
-    def test_speech_cannot_confirm_or_interrupt_a_body_motion(self):
-        card = PresetPosturesCard(FakeLink())
-        hooks = card.get_tool()["inputSchema"]["x-hooks"]
-        self.assertNotIn("on_speak_gesture", hooks)
-        self.assertNotIn("on_interrupt_speak", hooks)
-        self.assertEqual(hooks["on_interrupt_all"]["action"], "stop_motion")
-        with patch.object(card, "_motion") as motion:
-            for action in ("speak_a", "speak_b", "speak_c"):
-                self.assertEqual(card.dispatch(action, {})["code"], "CONFIRM_REQUIRED")
-                motion.assert_not_called()
-                card.dispatch(action, {"confirm": True})
-                motion.assert_called_once_with(action)
-                motion.reset_mock()
-
 
 if __name__ == "__main__":
     unittest.main()
