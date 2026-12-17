@@ -1,10 +1,17 @@
 """JSON transport shared by the Office Fanshi+ cards."""
 import json
 import os
+import re
 import ssl
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import Request, HTTPRedirectHandler, HTTPSHandler, build_opener
+
+
+def parse_group_id(value):
+    if not re.fullmatch(r"[0-9]{1,20}", str(value)) or int(value) <= 0:
+        raise ValueError("群 ID 必须是正整数。")
+    return int(value)
 
 
 class _NoRedirect(HTTPRedirectHandler):

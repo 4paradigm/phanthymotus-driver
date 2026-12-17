@@ -13,8 +13,8 @@ from urllib.error import URLError
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-from fanshi_callback import parse_group_id
-from fanshi_http import agent_core, post_json as _post_json
+from fanshi_http import agent_core, parse_group_id
+from fanshi_http import post_json as _post_json
 
 
 # Base64 must be strictly below 1,000,000 bytes: 4 * ceil(n / 3).

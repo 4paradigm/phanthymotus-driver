@@ -2,12 +2,34 @@ primebot-q1:
   image: __IMAGE__
   container_name: embodied-primebot-q1
   network_mode: host
-  ipc: host
+  privileged: false
+  # Grant read/write access only to the configured V4L2 capture node.
+  # Relay and battery-only deployments use the null-device placeholder.
+  devices:
+    - "${Q1_CAMERA_ISP_DEVICE:-/dev/null}:/dev/q1-camera:rw"
   volumes:
     - /opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro
+    - /opt/phanthy-motus/models/q1:/opt/phanthy-motus/models/q1:ro
+    - /opt/phanthy-motus/data/vision_capture:/opt/phanthy-motus/data/vision_capture
   environment:
+    # Q1 Explorer commissioning values from the Orin straight-line trials.
+    Q1_FORWARD_COAST_M: "0.1423"
+    Q1_FORWARD_COAST_LEFT_M: "-0.042"
+    Q1_FORWARD_TIMES_S: "${Q1_FORWARD_TIMES_S:-}"
+    Q1_REVERSE_TIMES_S: "${Q1_REVERSE_TIMES_S:-}"
+    Q1_LEFT_TURN_SCALE: "${Q1_LEFT_TURN_SCALE:-}"
+    Q1_RIGHT_TURN_SCALE: "${Q1_RIGHT_TURN_SCALE:-}"
+    HOME: /tmp
+    ROS_LOG_DIR: /tmp/q1-ros-log
     FASTRTPS_DEFAULT_PROFILES_FILE: /opt/phanthy-motus/dds-local.xml
     Q1_ROBOT_IP: ${Q1_ROBOT_IP:-10.1.1.100}
+    Q1_MIC_PULSE_SERVER: "${Q1_MIC_PULSE_SERVER:-}"
+    Q1_MIC_SOURCE: "${Q1_MIC_SOURCE:-}"
+    Q1_VISION_RTSP_URL: "${Q1_VISION_RTSP_URL:-}"
+    Q1_CAMERA_ISP_DEVICE: ${Q1_CAMERA_ISP_DEVICE:+/dev/q1-camera}
+    Q1_CAMERA_ISP_TCP: ${Q1_CAMERA_ISP_TCP-auto}
+    Q1_CAMERA_ISP_FPS: ${Q1_CAMERA_ISP_FPS:-}
+    Q1_CAMERA_ISP_JPEG_QUALITY: ${Q1_CAMERA_ISP_JPEG_QUALITY:-}
   restart: always
   logging:
     driver: local
