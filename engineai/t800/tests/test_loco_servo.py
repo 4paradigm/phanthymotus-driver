@@ -1,0 +1,380 @@
+"""Offline unit tests for EngineAI T800 `loco_servo` (`control/velocity`)."""
+from __future__ import annotations
+
+import sys
+import threading
+import time
+import unittest
+from pathlib import Path
+
+T800_DIR = Path(__file__).resolve().parents[1]
+REPO_ROOT = T800_DIR.parents[1]
+for candidate in (str(T800_DIR), str(REPO_ROOT)):
+    if candidate not in sys.path:
+        sys.path.insert(0, candidate)
+
+from common.control import parse_descriptor
+import loco_servo
+
+
+class FakeClock:
+    def __init__(self, now: float = 100.0):
+        self.now = float(now)
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, dt: float) -> None:
+        self.now += float(dt)
+
+
+class FakeInterruptGroup:
+    def __init__(self, blockers: list[str] | None = None):
+        self.blockers = list(blockers or [])
+
+    def blocking_outputs(self, *, exclude=()):
+        return [name for name in self.blockers if name not in exclude]
+
+
+def make_cmd(
+    values,
+    *,
+    ts: float,
+    obs_ts: float | None = None,
+    seq: int = 1,
+    source: str = "navi",
+    descriptor: dict | None = None,
+    ttl_ms: int = 300,
+) -> dict:
+    stamp_ms = int(ts * 1000)
+    obs_stamp_ms = stamp_ms if obs_ts is None else int(obs_ts * 1000)
+    cmd = {
+        "schema": "motus.control/1",
+        "mode": "twist",
+        "dof": 6,
+        "values": [float(v) for v in values],
+        "stamp_ms": stamp_ms,
+        "obs_stamp_ms": obs_stamp_ms,
+        "seq": seq,
+        "source": source,
+        "priority": 50,
+        "ttl_ms": ttl_ms,
+    }
+    if descriptor is not None:
+        cmd["descriptor"] = descriptor
+    return cmd
+
+
+class TestT800LocoServoDescriptor(unittest.TestCase):
+    def test_descriptor_parses_and_derives_step_limits_from_si_accel(self):
+        raw = loco_servo.build_descriptor(expected_hz=10.0, min_vx=0.15, min_wz=0.25)
+        desc = parse_descriptor(raw)
+        self.assertEqual(desc.mode, "twist")
+        self.assertEqual(desc.dof, 6)
+        self.assertEqual(raw["joint_names"], ["vx", "vy", "vz", "wx", "wy", "wz"])
+        self.assertTrue(raw["limits"]["zero_immediate"])
+        self.assertAlmostEqual(raw["limits"]["max_delta_per_step"][0], 0.15)
+        self.assertAlmostEqual(raw["limits"]["max_delta_per_step"][5], 0.25)
+        self.assertEqual(raw["footprint"]["shape"], "box")
+        self.assertEqual(raw["footprint"]["half_width"], loco_servo.FOOTPRINT_HALF_WIDTH_M)
+
+    def test_hard_control_limits_cap_plugin_velocity_bounds(self):
+        plugin = loco_servo.T800LocoServoPlugin(
+            {
+                "control": {"max_vx": 0.4, "max_vy": 0.2, "max_vyaw": 0.8},
+                "plugins": {
+                    "loco_servo": {
+                        "max_vx_forward": 1.2,
+                        "max_vx_backward": 1.0,
+                        "max_vy": 0.5,
+                        "max_wz": 1.5,
+                    }
+                },
+            },
+            "t800",
+            None,
+        )
+        limits = plugin.dispatch("info", {})["control_interface"]["limits"]
+        self.assertEqual(limits["upper"][0], 0.4)
+        self.assertEqual(limits["lower"][0], -0.4)
+        self.assertEqual(limits["upper"][1], 0.2)
+        self.assertEqual(limits["upper"][5], 0.8)
+
+
+class TestT800LocoServoPlugin(unittest.TestCase):
+    def setUp(self):
+        self.clock = FakeClock(1000.0)
+        self.motion_state = {"motion": "rl_basic", "age_sec": 0.05, "stale": False}
+        self.published: list[tuple[float, float, float]] = []
+        self.publish_error: Exception | None = None
+
+    def _publish(self, vx: float, vy: float, wz: float) -> None:
+        if self.publish_error is not None:
+            raise self.publish_error
+        self.published.append((vx, vy, wz))
+
+    def _make_plugin(self, plugin_cfg: dict | None = None, *, blockers: list[str] | None = None):
+        cfg = {
+            "control": {"velocity_rate_hz": 50.0, "max_vx": 2.0, "max_vy": 1.0, "max_vyaw": 2.0},
+            "topics": {"body_velocity": "/motion/body_vel_cmd"},
+            "plugins": {"loco_servo": plugin_cfg or {}},
+        }
+        plugin = loco_servo.T800LocoServoPlugin(
+            cfg,
+            "t800",
+            None,
+            motion_reader=lambda: dict(self.motion_state),
+            velocity_publisher=self._publish,
+            clock=self.clock,
+        )
+        if blockers is not None:
+            plugin.set_interrupt_group(FakeInterruptGroup(blockers))
+        self.addCleanup(plugin.stop)
+        return plugin
+
+    def test_tool_schema_and_lifecycle_contract(self):
+        plugin = self._make_plugin()
+        tool = plugin.get_tool()
+        self.assertEqual(tool["name"], "loco_servo")
+        self.assertEqual(tool["type"], "actuator")
+        self.assertEqual(tool["topic_in"][0]["format"], "control/velocity")
+        self.assertTrue(tool["inputSchema"]["x-is-dangerous"])
+        self.assertEqual(tool["inputSchema"]["x-hooks"]["on_interrupt_motion"]["action"], "pause")
+        self.assertIn("configSchema", tool)
+
+        # Missing input_topic is rejected
+        err = plugin.dispatch("start", {})
+        self.assertEqual(err["state"], "error")
+
+        # Valid start returns state="ready" and control_interface
+        started = plugin.dispatch("start", {"input_topic": "/actucore/navi/cmd"})
+        self.assertEqual(started["state"], "ready")
+        self.assertEqual(started["stream_state"], "running")
+        self.assertTrue(started["dry_run"])
+        self.assertEqual(started["control_interface"]["control_interface"], "motus.control/1")
+        self.assertTrue(started["control_interface"].get("dry_run"))
+
+        # Stop returns state="idle"
+        stopped = plugin.dispatch("stop", {})
+        self.assertEqual(stopped["state"], "idle")
+
+    def test_dry_run_default_never_publishes_to_robot(self):
+        plugin = self._make_plugin({"dry_run": True})
+        started = plugin.dispatch("start", {"input_topic": "/actucore/navi/cmd"})
+        desc = started["control_interface"]
+        plugin.handle_command(make_cmd([0.2, 0.0, 0.0, 0.0, 0.0, 0.0], ts=self.clock(), descriptor=desc))
+        info = plugin.dispatch("info", {})
+        self.assertEqual(info["applied"], 1)
+        self.assertEqual(self.published, [])
+        self.assertFalse(plugin.output_reserved())
+
+    def test_live_motion_publishes_and_zero_immediate_brakes(self):
+        plugin = self._make_plugin({"dry_run": False, "publish_rate_hz": 50.0})
+        started = plugin.dispatch("start", {"input_topic": "/actucore/navi/cmd"})
+        desc = started["control_interface"]
+        self.assertTrue(plugin.output_reserved())
+
+        # Step up to 0.30 m/s over two commands
+        plugin.handle_command(make_cmd([0.15, 0.0, 0.0, 0.0, 0.0, 0.0], ts=self.clock(), seq=1, descriptor=desc))
+        self.clock.advance(0.1)
+        plugin.handle_command(make_cmd([0.30, 0.0, 0.0, 0.0, 0.0, 0.0], ts=self.clock(), seq=2))
+        self.assertTrue(any(abs(vx - 0.30) < 1e-6 for vx, _, _ in self.published))
+
+        # Single zero command must brake immediately (bypassing slew clamp)
+        self.clock.advance(0.1)
+        plugin.handle_command(make_cmd([0.0, 0.0, 0.0, 0.0, 0.0, 0.0], ts=self.clock(), seq=3))
+        self.assertEqual(self.published[-1], (0.0, 0.0, 0.0))
+        self.assertFalse(plugin.motion_active())
+
+    def test_rotate_only_suppresses_linear_velocity(self):
+        plugin = self._make_plugin({"dry_run": False, "rotate_only": True})
+        started = plugin.dispatch("start", {"input_topic": "/actucore/navi/cmd"})
+        desc = started["control_interface"]
+        plugin.handle_command(make_cmd([0.20, 0.10, 0.0, 0.0, 0.0, 0.25], ts=self.clock(), seq=1, descriptor=desc))
+        self.assertEqual(self.published[-1], (0.0, 0.0, 0.25))
+        info = plugin.dispatch("info", {})
+        self.assertEqual(info["suppressed_translations"], 1)
+
+    def test_posture_gate_refuses_non_walk_and_brakes_mid_motion(self):
+        plugin = self._make_plugin({"dry_run": False, "require_standing": True})
+        started = plugin.dispatch("start", {"input_topic": "/actucore/navi/cmd"})
+        desc = started["control_interface"]
+
+        # Valid walk state moves
+        plugin.handle_command(make_cmd([0.15, 0.0, 0.0, 0.0, 0.0, 0.0], ts=self.clock(), seq=1, descriptor=desc))
+        self.assertEqual(self.published[-1], (0.15, 0.0, 0.0))
+
+        # Robot leaves walk state mid-motion -> immediate brake + refusal
+        self.motion_state = {"motion": "pd_stand", "age_sec": 0.05, "stale": False}
+        self.clock.advance(0.1)
+        plugin.handle_command(make_cmd([0.15, 0.0, 0.0, 0.0, 0.0, 0.0], ts=self.clock(), seq=2))
+        self.assertEqual(self.published[-1], (0.0, 0.0, 0.0))
+        info = plugin.dispatch("info", {})
+        self.assertEqual(info["refused"], 1)
+        self.assertIn("pd_stand", info["posture_problem"])
+
+    def test_watchdog_hold_brakes_and_allows_clean_resume(self):
+        plugin = self._make_plugin({"dry_run": False})
+        started = plugin.dispatch("start", {"input_topic": "/actucore/navi/cmd"})
+        desc = started["control_interface"]
+
+        plugin.handle_command(make_cmd([0.15, 0.0, 0.0, 0.0, 0.0, 0.0], ts=self.clock(), seq=1, descriptor=desc))
+        self.assertEqual(self.published[-1], (0.15, 0.0, 0.0))
+
+        # Advance past 300ms watchdog and tick
+        self.clock.advance(0.4)
+        plugin._tick()
+        self.assertEqual(self.published[-1], (0.0, 0.0, 0.0))
+        self.assertFalse(plugin.motion_active())
+
+        # Fresh valid command resumes cleanly
+        self.clock.advance(0.05)
+        plugin.handle_command(make_cmd([0.15, 0.0, 0.0, 0.0, 0.0, 0.0], ts=self.clock(), seq=2))
+        self.assertEqual(self.published[-1], (0.15, 0.0, 0.0))
+
+    def test_switching_live_to_dry_run_brakes_first(self):
+        plugin = self._make_plugin({"dry_run": False})
+        started = plugin.dispatch("start", {"input_topic": "/actucore/navi/cmd"})
+        desc = started["control_interface"]
+        plugin.handle_command(make_cmd([0.15, 0.0, 0.0, 0.0, 0.0, 0.0], ts=self.clock(), seq=1, descriptor=desc))
+        self.assertEqual(self.published[-1], (0.15, 0.0, 0.0))
+
+        res = plugin.dispatch("config", {"dry_run": True})
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["dry_run"])
+        self.assertEqual(self.published[-1], (0.0, 0.0, 0.0))
+
+        # Non-boolean toggle is rejected
+        bad = plugin.dispatch("config", {"dry_run": "no"})
+        self.assertFalse(bad["ok"])
+        self.assertEqual(bad["code"], "INVALID_ARGUMENT")
+
+    def test_arbitration_blocks_live_start_and_config_when_loco_active(self):
+        plugin = self._make_plugin({"dry_run": False}, blockers=["locomotion"])
+        blocked = plugin.dispatch("start", {"input_topic": "/actucore/navi/cmd"})
+        self.assertEqual(blocked["state"], "error")
+        self.assertEqual(blocked["blocking_outputs"], ["locomotion"])
+
+        # Dry-run start is allowed even when another motion output is active,
+        # but enabling live mode while blocked is rejected.
+        plugin_dry = self._make_plugin({"dry_run": True}, blockers=["locomotion"])
+        ok = plugin_dry.dispatch("start", {"input_topic": "/actucore/navi/cmd"})
+        self.assertEqual(ok["state"], "ready")
+        denied = plugin_dry.dispatch("config", {"dry_run": False})
+        self.assertFalse(denied["ok"])
+        self.assertEqual(denied["blocking_outputs"], ["locomotion"])
+
+    def test_zero_release_failure_stays_fail_closed_until_retry_succeeds(self):
+        plugin = self._make_plugin({"dry_run": False})
+        started = plugin.dispatch("start", {"input_topic": "/actucore/navi/cmd"})
+        desc = started["control_interface"]
+        plugin.handle_command(make_cmd([0.15, 0.0, 0.0, 0.0, 0.0, 0.0], ts=self.clock(), seq=1, descriptor=desc))
+
+        self.publish_error = RuntimeError("dds write failed")
+        halted = plugin.halt()
+        self.assertEqual(halted["state"], "error")
+        self.assertTrue(halted["release_failed"])
+        self.assertTrue(plugin.output_reserved())
+
+        # Cannot resume while release_failed
+        resumed = plugin.dispatch("resume", {})
+        self.assertEqual(resumed["state"], "error")
+        self.assertTrue(resumed["release_failed"])
+
+        # Retry stop after publisher recovers clears gate
+        self.publish_error = None
+        stopped = plugin.dispatch("stop", {})
+        self.assertEqual(stopped["state"], "idle")
+        self.assertFalse(plugin.output_reserved())
+        self.assertEqual(self.published[-1], (0.0, 0.0, 0.0))
+
+    def test_packaging_and_metadata_include_loco_servo(self):
+        self.assertIn("loco_servo:", (T800_DIR / "config.yaml").read_text(encoding="utf-8"))
+        self.assertIn("name: loco_servo", (T800_DIR / "driver.yaml").read_text(encoding="utf-8"))
+        dockerfile = (T800_DIR / "Dockerfile").read_text(encoding="utf-8")
+        self.assertIn("loco_servo.py", dockerfile)
+        self.assertIn("camera_specs.py", dockerfile)
+
+
+class TestT800NaviCameraAndOdomContracts(unittest.TestCase):
+    def test_camera_specs_unknown_and_calibrated_declarations(self):
+        import camera_specs
+        from common.camera_info import parse as parse_camera_info, resolve_half_fov
+
+        # Unknown optics must honestly declare source="unknown"
+        unknown_cam = camera_specs.declare_camera("/t800/vision/camera_left", "/t800/vision/camera_right")
+        self.assertEqual(len(unknown_cam), 2)
+        for entry in unknown_cam:
+            parsed = parse_camera_info(entry)
+            self.assertEqual(parsed.source, "unknown")
+            self.assertEqual(resolve_half_fov(parsed), (None, "unknown"))
+
+        # Calibrated intrinsics scale cleanly to 640x480 for depth and include motus.camera_mount/1
+        intr = camera_specs.Intrinsics(
+            width=1280, height=960, fx=700.0, fy=700.0, cx=640.0, cy=480.0,
+            distortion_model="pinhole",
+        )
+        depth_decls = camera_specs.declare_depth(
+            "/t800/vision/depth",
+            body_mount_topic="/t800/vision/depth/body_mount",
+            intrinsics=intr,
+            mount_cfg={"z": 1.35, "pitch_deg": 15.0},
+        )
+        self.assertEqual(len(depth_decls), 1)
+        depth_info = parse_camera_info(depth_decls[0])
+        self.assertEqual(depth_info.width, 640)
+        self.assertEqual(depth_info.height, 480)
+        self.assertAlmostEqual(depth_info.K[0], 350.0)
+        self.assertAlmostEqual(depth_info.K[2], 320.0)
+        mount = depth_decls[0]["vendor"]["body_mount"]
+        self.assertEqual(mount["schema"], "motus.camera_mount/1")
+        self.assertEqual(mount["origin"], "ground_projected")
+        self.assertAlmostEqual(mount["matrix"][2][3], 1.35)
+
+    def test_odin2_calib_yaml_parser_handles_cam_0_and_resolution_suffix(self):
+        import tempfile
+        import camera_specs
+
+        yaml_text = (
+            "cam_0_1280_960:\n"
+            "  image_width: 1280\n"
+            "  image_height: 960\n"
+            "  intrinsics: [680.0, 682.0, 640.0, 480.0]\n"
+            "  distortion_model: pinhole\n"
+            "  distortion_coeffs: [0.0, 0.0, 0.0, 0.0]\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            calib = Path(tmp) / "calib.yaml"
+            calib.write_text(yaml_text, encoding="utf-8")
+            left, right = camera_specs.load_odin2_calibration(calib)
+        self.assertIsNotNone(left)
+        self.assertIsNone(right)
+        self.assertEqual(left.width, 1280)
+        self.assertAlmostEqual(left.fx, 680.0)
+
+    def test_odom_interface_and_sample_parse_with_common_odom(self):
+        from common.odom import build_interface, build_sample, parse_interface
+
+        iface = build_interface(
+            provides=("vx", "vy", "vz", "wx", "wy", "wz"),
+            rate_hz=5.0,
+            pose_drift="bounded",
+            timing={"stamp_source": "received", "max_measurement_delay_ms": 250.0},
+        )
+        iface["topic"] = "/t800/state/odom"
+        parsed = parse_interface(iface)
+        self.assertEqual(parsed.frame, "body")
+        self.assertTrue(parsed.usable_for_control)
+
+        sample = build_sample(
+            stamp_ms=1_700_000_000_000,
+            twist=[0.2, 0.0, 0.0, 0.0, 0.0, 0.1],
+            pose=[1.0, 2.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+            vendor={"source": "engineai_t800/odin2_odometry"},
+        )
+        self.assertEqual(sample["schema"], "motus.odom/1")
+        self.assertEqual(sample["twist"][0], 0.2)
+
+
+if __name__ == "__main__":
+    unittest.main()

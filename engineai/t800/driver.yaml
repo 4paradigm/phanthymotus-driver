@@ -39,6 +39,7 @@ cards:
   - { name: odometer,                type: sensor }
   - { name: native_interface_probe,  type: sensor }
   - { name: loco,                    type: actuator }
+  - { name: loco_servo,              type: actuator }
   - { name: safe_motion_mode,        type: actuator }
   - { name: dance,                   type: actuator }
   - { name: joint_plan,              type: actuator }

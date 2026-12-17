@@ -1,0 +1,457 @@
+"""Optical and mounting geometry for EngineAI T800's Odin2 LiDAR-camera.
+
+Kept free of `rclpy` so every `motus.camera/1` declaration, K-matrix scaling
+step, Odin2 calibration YAML parser, and rigid `motus.camera_mount/1` transform
+can be tested offline on a laptop.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+import math
+from pathlib import Path
+import re
+import sys
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+if (_REPO_ROOT / "common").is_dir() and str(_REPO_ROOT) not in sys.path:
+    sys.path.append(str(_REPO_ROOT))
+
+CAMERA_ID_LEFT = "engineai/t800/odin2_left"
+CAMERA_ID_RIGHT = "engineai/t800/odin2_right"
+CAMERA_ID_DEPTH = "engineai/t800/odin2_depth"
+
+DEPTH_W, DEPTH_H = 640, 480
+
+LEFT_OPTICAL_FRAME = "odin2_camera0_optical_frame"
+RIGHT_OPTICAL_FRAME = "odin2_camera1_optical_frame"
+DEPTH_OPTICAL_FRAME = LEFT_OPTICAL_FRAME
+
+CLOCK_ID = "host_realtime"
+CLOCK_DOMAIN_ID = "t800_orin"
+MOUNT_SCHEMA = "motus.camera_mount/1"
+MOUNT_EPOCH = "1"
+MOUNT_VERSION = "1"
+
+# Conservative initial static mount for T800's chest/head Odin2 LiDAR-camera in
+# ground-projected base_link (+X forward, +Y left, +Z up; positive pitch tilts
+# the optical axis downward). Keep `accuracy_validated: False` until verified on
+# the physical robot and override in config.yaml (`plugins.vision.body_mount`).
+DEFAULT_BODY_MOUNT = {
+    "x": 0.10,
+    "y": 0.0,
+    "z": 1.35,
+    "pitch_deg": 15.0,
+    "roll_deg": 0.0,
+    "yaw_deg": 0.0,
+    "parent_frame": "base_link",
+    "origin": "ground_projected",
+    "source": "estimated",
+    "accuracy_validated": False,
+}
+
+DEFAULT_CALIB_PATHS = (
+    "/home/ubuntu/odin-depth-ws/calib.yaml",
+)
+
+
+@dataclass(frozen=True)
+class Intrinsics:
+    width: int
+    height: int
+    fx: float
+    fy: float
+    cx: float
+    cy: float
+    coeffs: tuple[float, ...] = (0.0, 0.0, 0.0, 0.0)
+    distortion_model: str = "pinhole"
+    frame_id: str = LEFT_OPTICAL_FRAME
+    serial: str = ""
+
+    def __post_init__(self) -> None:
+        if self.width <= 0 or self.height <= 0:
+            raise ValueError(f"invalid image size: {self.width}x{self.height}")
+        for name, val in (("fx", self.fx), ("fy", self.fy), ("cx", self.cx), ("cy", self.cy)):
+            if not math.isfinite(val):
+                raise ValueError(f"non-finite {name}: {val}")
+        if self.fx <= 0.0 or self.fy <= 0.0:
+            raise ValueError(f"non-positive focal length: fx={self.fx}, fy={self.fy}")
+        if not (0.0 <= self.cx < self.width and 0.0 <= self.cy < self.height):
+            raise ValueError(
+                f"principal point ({self.cx}, {self.cy}) outside {self.width}x{self.height}"
+            )
+
+    @classmethod
+    def from_dict(cls, data: dict, *, default_frame_id: str = LEFT_OPTICAL_FRAME) -> "Intrinsics":
+        return cls(
+            width=int(data["width"]),
+            height=int(data["height"]),
+            fx=float(data["fx"]),
+            fy=float(data["fy"]),
+            cx=float(data["cx"]),
+            cy=float(data["cy"]),
+            coeffs=tuple(float(c) for c in data.get("coeffs", data.get("D", (0.0, 0.0, 0.0, 0.0)))),
+            distortion_model=str(data.get("distortion_model", "pinhole")),
+            frame_id=str(data.get("frame_id", default_frame_id)),
+            serial=str(data.get("serial", "")),
+        )
+
+    def scaled(self, target_w: int, target_h: int) -> "Intrinsics":
+        """Exact K-matrix rescaling for direct resize (supports non-square pixels)."""
+        if target_w <= 0 or target_h <= 0:
+            raise ValueError(f"invalid target size: {target_w}x{target_h}")
+        sx = target_w / float(self.width)
+        sy = target_h / float(self.height)
+        return Intrinsics(
+            width=int(target_w),
+            height=int(target_h),
+            fx=self.fx * sx,
+            fy=self.fy * sy,
+            cx=self.cx * sx,
+            cy=self.cy * sy,
+            coeffs=self.coeffs,
+            distortion_model=self.distortion_model,
+            frame_id=self.frame_id,
+            serial=self.serial,
+        )
+
+    @property
+    def K(self) -> list[float]:
+        return [
+            self.fx, 0.0, self.cx,
+            0.0, self.fy, self.cy,
+            0.0, 0.0, 1.0,
+        ]
+
+    @property
+    def half_fov_rad(self) -> float:
+        return math.atan((self.width / 2.0) / self.fx)
+
+    @property
+    def half_fov_v_rad(self) -> float:
+        return math.atan((self.height / 2.0) / self.fy)
+
+
+def _normalize_distortion_model(raw: str | None) -> str:
+    lowered = str(raw or "").strip().lower()
+    if "fisheye" in lowered or "kannala" in lowered:
+        return "fisheye"
+    if "equidistant" in lowered:
+        return "equidistant"
+    if lowered in ("pinhole", "plumb_bob", "radtan", "rational_polynomial", ""):
+        return "pinhole"
+    return "unknown"
+
+
+def _parse_odin2_cam_block(block: dict, *, frame_id: str) -> Intrinsics | None:
+    if not isinstance(block, dict):
+        return None
+    width = block.get("image_width") or block.get("width")
+    height = block.get("image_height") or block.get("height")
+    if width is None or height is None:
+        res = block.get("resolution")
+        if isinstance(res, (list, tuple)) and len(res) >= 2:
+            width, height = res[0], res[1]
+
+    fx = block.get("fx")
+    fy = block.get("fy")
+    cx = block.get("cx")
+    cy = block.get("cy")
+    if None in (fx, fy, cx, cy):
+        intr = block.get("intrinsics")
+        if isinstance(intr, (list, tuple)) and len(intr) >= 4:
+            fx, fy, cx, cy = intr[0], intr[1], intr[2], intr[3]
+        elif isinstance(block.get("K"), (list, tuple)) and len(block["K"]) == 9:
+            k = block["K"]
+            fx, fy, cx, cy = k[0], k[4], k[2], k[5]
+
+    if None in (width, height, fx, fy, cx, cy):
+        return None
+
+    raw_coeffs = block.get("distortion_coeffs") or block.get("D") or block.get("coeffs") or (0.0, 0.0, 0.0, 0.0)
+    coeffs = tuple(float(c) for c in raw_coeffs)
+    model = _normalize_distortion_model(block.get("distortion_model") or block.get("camera_model"))
+    return Intrinsics(
+        width=int(width),
+        height=int(height),
+        fx=float(fx),
+        fy=float(fy),
+        cx=float(cx),
+        cy=float(cy),
+        coeffs=coeffs,
+        distortion_model=model,
+        frame_id=frame_id,
+    )
+
+
+def _parse_simple_calib_yaml(text: str) -> dict:
+    """Minimal fallback parser for flat two-level Odin2 calib.yaml when PyYAML is absent."""
+    import ast
+    root: dict = {}
+    section: dict | None = None
+    for raw_line in text.splitlines():
+        line = raw_line.split("#", 1)[0].rstrip()
+        if not line.strip() or line.strip().startswith("%"):
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        stripped = line.strip()
+        if ":" not in stripped:
+            continue
+        key, val = stripped.split(":", 1)
+        key, val = key.strip(), val.strip()
+        if indent == 0 and not val:
+            section = {}
+            root[key] = section
+        elif indent > 0 and section is not None and val:
+            try:
+                section[key] = ast.literal_eval(val)
+            except Exception:
+                section[key] = val.strip("'\"")
+    return root
+
+
+def load_odin2_calibration(calib_path: str | Path | None = None) -> tuple[Intrinsics | None, Intrinsics | None]:
+    """Load (left, right) Odin2 intrinsics from calib.yaml if present and valid."""
+    candidates: list[Path] = []
+    if calib_path:
+        candidates.append(Path(calib_path))
+    else:
+        candidates.extend(Path(p) for p in DEFAULT_CALIB_PATHS)
+
+    target: Path | None = None
+    for path in candidates:
+        if path.is_file():
+            target = path
+            break
+    if target is None:
+        return None, None
+
+    text = target.read_text(encoding="utf-8")
+    raw = None
+    try:
+        import yaml
+        raw = yaml.safe_load(text)
+    except Exception:
+        raw = _parse_simple_calib_yaml(text)
+    if not isinstance(raw, dict):
+        return None, None
+
+    def _find_cam(index: int, frame_id: str) -> Intrinsics | None:
+        direct = raw.get(f"cam_{index}")
+        if isinstance(direct, dict):
+            parsed = _parse_odin2_cam_block(direct, frame_id=frame_id)
+            if parsed is not None:
+                return parsed
+        pattern = re.compile(rf"^cam_{index}_\d+_\d+$")
+        for key, value in raw.items():
+            if isinstance(key, str) and pattern.match(key) and isinstance(value, dict):
+                parsed = _parse_odin2_cam_block(value, frame_id=frame_id)
+                if parsed is not None:
+                    return parsed
+        return None
+
+    return _find_cam(0, LEFT_OPTICAL_FRAME), _find_cam(1, RIGHT_OPTICAL_FRAME)
+
+
+def _matmul3(a, b):
+    return [
+        [sum(a[i][k] * b[k][j] for k in range(3)) for j in range(3)]
+        for i in range(3)
+    ]
+
+
+def body_from_optical_matrix(
+    x_m: float,
+    y_m: float,
+    z_m: float,
+    pitch_rad: float,
+    roll_rad: float = 0.0,
+    yaw_rad: float = 0.0,
+) -> list[list[float]]:
+    """4x4 rigid transform `T_body_from_optical` in ground-projected body frame.
+
+    Optical frame: +X right, +Y down, +Z forward.
+    Body frame:    +X forward, +Y left, +Z up.
+    Positive pitch tilts the optical axis downward toward the floor.
+    """
+    cr, sr = math.cos(roll_rad), math.sin(roll_rad)
+    cp, sp = math.cos(pitch_rad), math.sin(pitch_rad)
+    cy, sy = math.cos(yaw_rad), math.sin(yaw_rad)
+
+    rx = [[1.0, 0.0, 0.0], [0.0, cr, -sr], [0.0, sr, cr]]
+    ry = [[cp, 0.0, sp], [0.0, 1.0, 0.0], [-sp, 0.0, cp]]
+    rz = [[cy, -sy, 0.0], [sy, cy, 0.0], [0.0, 0.0, 1.0]]
+    r_opt = [
+        [0.0, 0.0, 1.0],
+        [-1.0, 0.0, 0.0],
+        [0.0, -1.0, 0.0],
+    ]
+    rot = _matmul3(_matmul3(_matmul3(rz, ry), rx), r_opt)
+    return [
+        [rot[0][0], rot[0][1], rot[0][2], float(x_m)],
+        [rot[1][0], rot[1][1], rot[1][2], float(y_m)],
+        [rot[2][0], rot[2][1], rot[2][2], float(z_m)],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+
+
+def build_static_body_mount(
+    *,
+    topic: str,
+    child_frame: str = DEPTH_OPTICAL_FRAME,
+    mount_cfg: dict | None = None,
+    clock_id: str = CLOCK_ID,
+) -> dict:
+    """Build a `motus.camera_mount/1` static ground-projected mount declaration."""
+    cfg = {**DEFAULT_BODY_MOUNT, **(mount_cfg or {})}
+    pitch_rad = math.radians(float(cfg["pitch_deg"]))
+    roll_rad = math.radians(float(cfg.get("roll_deg", 0.0)))
+    yaw_rad = math.radians(float(cfg.get("yaw_deg", 0.0)))
+    mat = body_from_optical_matrix(
+        float(cfg["x"]),
+        float(cfg["y"]),
+        float(cfg["z"]),
+        pitch_rad=pitch_rad,
+        roll_rad=roll_rad,
+        yaw_rad=yaw_rad,
+    )
+    mount = {
+        "schema": MOUNT_SCHEMA,
+        "mode": "static",
+        "status": "available",
+        "length_unit": "m",
+        "transform_direction": "body_from_camera",
+        "parent_frame": str(cfg.get("parent_frame", "base_link")),
+        "child_frame": child_frame,
+        "topic": topic,
+        "epoch": MOUNT_EPOCH,
+        "version": MOUNT_VERSION,
+        "clock_id": clock_id,
+        "stamp_ns": 0,
+        "source": str(cfg.get("source", "estimated")),
+        "accuracy_validated": bool(cfg.get("accuracy_validated", False)),
+        "matrix": mat,
+    }
+    if cfg.get("origin"):
+        mount["origin"] = str(cfg["origin"])
+    return mount
+
+
+def _declare_image_port(
+    topic: str,
+    camera_id: str,
+    intrinsics: Intrinsics | None,
+    *,
+    default_frame_id: str,
+    measured_on: str = "",
+) -> dict:
+    from common.camera_info import build
+
+    if intrinsics is None:
+        return build(
+            topic=topic,
+            id=camera_id,
+            format="image/jpeg",
+            source="unknown",
+            pipeline=[camera_id],
+            vendor={"frame_id": default_frame_id},
+        )
+    return build(
+        topic=topic,
+        id=camera_id,
+        format="image/jpeg",
+        width=intrinsics.width,
+        height=intrinsics.height,
+        distortion_model=intrinsics.distortion_model,
+        D=intrinsics.coeffs,
+        K=intrinsics.K,
+        half_fov_rad=intrinsics.half_fov_rad,
+        half_fov_v_rad=intrinsics.half_fov_v_rad,
+        source="derived-from-K",
+        measured_on=measured_on,
+        pipeline=[camera_id],
+        vendor={"frame_id": intrinsics.frame_id, "serial": intrinsics.serial},
+    )
+
+
+def declare_camera(
+    left_topic: str,
+    right_topic: str,
+    *,
+    left_intrinsics: Intrinsics | None = None,
+    right_intrinsics: Intrinsics | None = None,
+    measured_on: str = "",
+) -> list[dict]:
+    """`motus.camera/1` declarations for T800 Odin2 stereo `camera` ports."""
+    return [
+        _declare_image_port(
+            left_topic,
+            CAMERA_ID_LEFT,
+            left_intrinsics,
+            default_frame_id=LEFT_OPTICAL_FRAME,
+            measured_on=measured_on,
+        ),
+        _declare_image_port(
+            right_topic,
+            CAMERA_ID_RIGHT,
+            right_intrinsics,
+            default_frame_id=RIGHT_OPTICAL_FRAME,
+            measured_on=measured_on,
+        ),
+    ]
+
+
+def declare_depth(
+    topic: str,
+    *,
+    body_mount_topic: str,
+    intrinsics: Intrinsics | None = None,
+    mount_cfg: dict | None = None,
+    measured_on: str = "",
+) -> list[dict]:
+    """`motus.camera/1` declaration for T800 Odin2 `depth` port (640x480 zlib mm)."""
+    from common.camera_info import build
+
+    mount = build_static_body_mount(
+        topic=body_mount_topic,
+        child_frame=DEPTH_OPTICAL_FRAME,
+        mount_cfg=mount_cfg,
+    )
+    vendor = {
+        "frame_id": DEPTH_OPTICAL_FRAME,
+        "registration_to_color": "registered",
+        "clock_id": CLOCK_ID,
+        "clock_reference": {
+            "domain_id": CLOCK_DOMAIN_ID,
+            "clock_id": CLOCK_ID,
+            "timestamp_basis": CLOCK_ID,
+        },
+        "body_mount": mount,
+    }
+    if intrinsics is None:
+        return [build(
+            topic=topic,
+            id=CAMERA_ID_DEPTH,
+            format="image/depth-zlib",
+            width=DEPTH_W,
+            height=DEPTH_H,
+            source="unknown",
+            pipeline=[CAMERA_ID_LEFT, "pcd2depth_ros2_node", CAMERA_ID_DEPTH],
+            vendor=vendor,
+        )]
+    scaled = intrinsics.scaled(DEPTH_W, DEPTH_H)
+    return [build(
+        topic=topic,
+        id=CAMERA_ID_DEPTH,
+        format="image/depth-zlib",
+        width=scaled.width,
+        height=scaled.height,
+        distortion_model=scaled.distortion_model,
+        D=scaled.coeffs,
+        K=scaled.K,
+        half_fov_rad=scaled.half_fov_rad,
+        half_fov_v_rad=scaled.half_fov_v_rad,
+        source="derived-from-K",
+        measured_on=measured_on,
+        pipeline=[CAMERA_ID_LEFT, "pcd2depth_ros2_node", CAMERA_ID_DEPTH],
+        vendor=vendor,
+    )]

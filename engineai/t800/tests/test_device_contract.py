@@ -471,6 +471,7 @@ class DevicePluginContractTests(unittest.TestCase):
                     "topic": "/runtime_robot/state/odometer/trajectory",
                     "format": "sensor/mapping",
                 },
+                {"topic": "/runtime_robot/state/odom", "format": "state/odom"},
             ],
             tool["topic_out"],
         )

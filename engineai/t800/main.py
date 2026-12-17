@@ -137,10 +137,10 @@ class T800DeviceBundle:
     _MOTION_OUTPUT_TOOLS = frozenset({
         "loco", "safe_motion_mode", "dance", "joint_plan", "gesture",
         "joint_override", "joint_bridge", "virtual_gamepad", "gait",
-        "motion_recorder", "head", "speaker",
+        "motion_recorder", "head", "speaker", "loco_servo",
     })
     _SAFE_WHILE_MOTION_SETTLING = frozenset({
-        "start", "stop", "info", "status", "list", "stop_move",
+        "start", "stop", "pause", "info", "status", "list", "stop_move",
         "stop_dance", "stop_gesture", "stop_playback", "cancel",
         "release", "stop_command", "record_stop",
     })
@@ -177,6 +177,7 @@ class T800DeviceBundle:
             _t800_acp_preflight,
             _t800_acp_status,
         )
+        from loco_servo import T800LocoServoPlugin
         from virtual_gamepad import VirtualGamepadPlugin
 
         self._plugins: list = []
@@ -308,6 +309,15 @@ class T800DeviceBundle:
             instances["virtual_gamepad"] = instance
             self._plugins.append(instance)
 
+        if plugins.get("loco_servo", {}).get("enabled", False):
+            instance = T800LocoServoPlugin(config, namespace, ros2, state)
+            instance.set_interrupt_group(motion_interrupt_group)
+            motion_interrupt_group.register(
+                "loco_servo", instance.halt, instance.output_reserved
+            )
+            instances["loco_servo"] = instance
+            self._plugins.append(instance)
+
         controlled_spatial_config = plugins.get("controlled_spatial", {})
         if controlled_spatial_config.get("enabled", False):
             try:
@@ -331,7 +341,7 @@ class T800DeviceBundle:
                 [
                     instances[key]
                     for key in (
-                        "locomotion", "joint_override", "joint_bridge",
+                        "locomotion", "loco_servo", "joint_override", "joint_bridge",
                         "virtual_gamepad", "gesture", "motion_recorder", "head",
                         "speaker",
                     )
