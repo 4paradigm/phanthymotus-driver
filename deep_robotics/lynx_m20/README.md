@@ -111,6 +111,16 @@ Use the same generated service key `deep-robotics-lynx-m20`; the override is not
 
 The default static card catalogue omits this disabled optional microphone;
 approved configuration registers it through the live MCP tool list.
+Building or switching the image alone does not grant access to the site microphone.
+The approved deployment must mount a complete Pro Driver configuration at
+`/run/secrets/m20_hikvision_driver.yaml` plus the credential JSON and device
+certificate at the read-only paths above. That configuration must retain
+`ros.robot_domain_id: 0` and `ros.core_domain_id: null`, set
+`microphone.enabled: true`, and select `audio.backend: hikvision`.
+Before treating the image as usable, verify the three mounts are regular files,
+`CONFIG_PATH` selects the mounted configuration, and the live MCP tool list
+contains `microphone`. A `/dev/null` fallback means the optional configuration
+was not supplied, so the microphone will be absent even if the image built.
 Capture is opt-in and starts only on explicit `start`. Choose `audio.backend: hikvision` on Pro,
 mount the approved complete YAML, credential JSON and device certificate, and set the separately
 authorized `audio.hikvision.exclusive: true`. The alternative ALSA backend needs approved `/dev/snd`
