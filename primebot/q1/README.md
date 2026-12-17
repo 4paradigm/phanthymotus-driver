@@ -125,12 +125,22 @@ with `loco_servo`. A fresh zero frame is required to re-arm after another motion
 interrupts active servo control.
 
 `stop` sends zero in live mode. The shared `ControlSink` watchdog enters a
-recoverable hold on expiry. The vendor process has an independent 300 ms lease,
-using the same starting value as the R1 watchdog. At 0.30 m/s, 300 ms corresponds
-to 9 cm of travel at constant speed, before braking. The 600 ms maximum upstream
-observation age is an initial allowance for perception and transport latency.
-Q1 still needs attended tests to measure stopping distance and verify both timing
-values. `info.output` reports the velocity accepted by the card after sink shaping.
+recoverable hold on expiry. The vendor process has an independent command lease.
+The current values are commissioning starting points and have not been measured
+on a Q1 or confirmed against a Q1 vendor safety specification.
+
+| Limit | Current value | Basis |
+| --- | --- | --- |
+| Minimum gait speed | `0.20 m/s` | Initial software threshold, not Q1-validated |
+| Linear and yaw caps | `0.30 m/s` and `0.30 rad/s` | Initial software envelope, not Q1-validated |
+| Command lease | `300 ms` | Starting value copied from the R1 watchdog, not Q1-validated |
+| Observation age | `600 ms` | Initial perception/transport allowance, not Q1-validated |
+
+At the linear cap, 300 ms permits 9 cm of constant-speed travel before braking.
+Keep `Q1_ENABLE_LIVE_SERVO=0` until attended testing on an identified Q1 records
+live start and motion, stream-loss/watchdog stop, explicit stop, handoff to `loco`
+and preset motion, command/observation timing, and measured stopping distance.
+`info.output` reports the velocity accepted by the card after sink shaping.
 
 
 ## Factory motions with `preset_postures`
@@ -509,21 +519,24 @@ default true) and are video-only otherwise.
 
 ## Tests
 
-Run the full suite in the Q1 driver image. The default command sources ROS 2 and
-the Q1 SDK for the driver process. Install test-only requirements (including
-`jsonschema`) in the test environment; they are intentionally not added to the
-production image.
+Run the suite in the Q1 driver image. Source ROS 2 and both installed overlays
+before invoking pytest so `rclpy` and the compiled Q1 SDK messages are importable.
+The command installs the test-only requirements, including `pytest` and
+`jsonschema`, without adding them to the production image.
 
 The DDS integration tests use simulated publishers and SDK services on isolated domains.
-The battery test runs by default. Set `Q1_RUN_DDS_TESTS=1` to run the optional
-`test_dds_link.py` against its fake Q1 controller.
+The default suite includes the battery integration test. Set `Q1_RUN_DDS_TESTS=1`
+to run the optional `test_dds_link.py` against its fake Q1 controller.
 
 ```bash
-docker run --rm --network none \
+docker run --rm \
   -v "$PWD/primebot/q1/tests:/work/primebot/q1/tests:ro" \
-  <driver image> bash -ec 'source /opt/ros/humble/setup.bash && source /ros_ws/install/setup.bash && source /q1_ws/install/setup.bash && /usr/bin/python3 /work/primebot/q1/tests/test_battery.py &&
-    Q1_RUN_DDS_TESTS=1 /usr/bin/python3 /work/primebot/q1/tests/test_dds_link.py'
+  <driver image> bash -ec 'source /opt/ros/humble/setup.bash && source /ros_ws/install/setup.bash && source /q1_ws/install/setup.bash && /usr/bin/python3 -m pip install --user -r /work/primebot/q1/tests/requirements.txt && /usr/bin/python3 -m pytest -q /work/primebot/q1/tests'
 ```
+
+Run the optional DDS link integration test separately with `-e Q1_RUN_DDS_TESTS=1`
+and replace the final pytest command with
+`/usr/bin/python3 /work/primebot/q1/tests/test_dds_link.py`.
 
 ## joints card
 
