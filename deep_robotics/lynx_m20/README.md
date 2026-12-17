@@ -44,9 +44,14 @@ Agent Core 收到注册后会立即探测 MCP，所以共享运行时先绑定 H
 - 选配自主充电：开始、退出和异常强制复位。
 - 照明灯：独立 `lights` Actuator 卡片（Standard / Pro 均注册），直接提供 `front` 和 `rear` 两个 `off`/`on` 开关参数（无额外 `action` 选择栏），下发原生 `basic_server` 命令 `1101/2`；详见下文 [Lights](#lights)。
 - 设备与状态：常规/导航/辅助模式、休眠与自动休眠、16 关节反馈、双电池、温度和错误列表（灯光控制已从 `device` 迁出至独立 `lights` 卡片，`device` 不再提供或接受灯光动作）。
-- 原生状态卡把心跳触发的 `1002/4`、`1002/5`、`1002/6` 有效上报以 `data/json` 发布到画布。自接收起满 3 秒即过期。错误响应记录在 `state.basic_server.report_errors` 中，不覆盖有效样本或延长其有效期。
+- 原生状态卡使用心跳触发的 `1002/4`、`1002/5`、`1002/6` 上报。直接查询读取缓存，保留原协议的 `PatrolDevice.Items` 结构，不额外发送 TCP 请求。画布只发布 `Items` 的内容。有效样本自接收起满 3 秒即过期。错误或全空上报记录在 `state.basic_server.report_errors` 中，不刷新有效样本。
 - 双路相机在启动卡片时拉取 H.265 RTSP `video1`/`video2`，等比缩小并按需补边，输出 480×360 JPEG。`info` 在启动前即可返回 `motus.camera/1` 声明，视场角未标定，`half_fov_rad` 为 `null`，`source` 为 `unknown`。查询中的 `source_url` 和 `source_format` 描述输入源，`topic_out` 只发布 `image/jpeg`。编码上限为 30 FPS，低帧率输入不补帧。断流后自动重连。重复启动不延长首帧等待时间，停止时工作线程尚未退出会返回 `stream_state=stopping`。
 - M20 Pro 额外开放里程计、定位初始化、单点导航、取消和状态查询。`odometry` 卡的第一个端口保留 `/<ns>/lynx_m20/odometry`（`data/odometry`），转发原始 `/ODOM`。第二个端口 `/<ns>/lynx_m20/state/odom`（`state/odom`）以 `motus.odom/1` 发布 `/MOTION_INFO` 测得的机体前向、侧向和偏航速度。定位异常不影响速度输出。快照和卡片查询的 `stream_status` 分别用 `odometry` 和 `odom` 记录两路状态。
+
+### 已有调用方迁移
+
+- 相机查询的 `url`、`format` 分别改为 `source_url`、`source_format`。直接拉流请读取 `source_url`。旧画布如绑定了 RTSP 地址，需将对应输出改绑到 `camera_front` 或 `camera_rear` 的 JPEG 话题。
+- 里程计原端口无需改绑。标准速度流优先使用通过时钟偏差检查的机器人时间，否则使用回调入口接收时间。每条样本的 `vendor.stamp_source` 标明时间来源。
 
 ## 型号边界
 

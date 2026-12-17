@@ -11,8 +11,8 @@ import threading
 import time
 from array import array
 
-from basic_server import BasicServerClient, STREAM_STALE_AFTER_S
-from common.odom import build_interface, build_sample
+from basic_server import BasicServerClient
+from common.odom import build_interface, build_sample, resolve_stamp_ms
 from common.vendor_runtime import action_schema, jsonable, tool
 from deep_robotics.lynx_m20.camera import M20CameraPlugin
 
@@ -20,6 +20,7 @@ from deep_robotics.lynx_m20.camera import M20CameraPlugin
 GAITS = {"basic": 0x1001, "standard_stairs": 0x1003, "agile_flat": 0x3002, "agile_stairs": 0x3003}
 MOTION_STATES = {"idle": 0, "stand": 1, "soft_estop": 2, "damping": 3, "lie": 4, "rl_control": 17}
 MAX_LIDAR_POINTS = 10000
+STREAM_STALE_AFTER_S = 3.0
 LIDAR_CARDS = ("lidar", "lidar_rear")
 NATIVE_REPORTS = {
     "native_motion_status": (4, "机器人上报的运控与 16 关节状态"),
@@ -39,6 +40,13 @@ def _state_json_value(value):
 def _number(value):
     # JSON booleans must not turn into 0 or 1 when build_sample calls float().
     return value if type(value) in (int, float) else None
+
+
+def _motion_stamp_ms(stamp):
+    sec, ns = stamp.get("sec"), stamp.get("nanosec", 0)
+    if type(sec) is int and sec > 0 and type(ns) is int and 0 <= ns < 1_000_000_000:
+        return sec * 1000 + ns // 1_000_000
+    return None
 
 
 def pack_lidar_cloud(msg, *, reject_combined=True):
@@ -114,6 +122,7 @@ class M20Nodes:
         self._header_lock = threading.Lock()
         self.values = {}
         self._received_at = {}
+        self._publish_errors = {}
         self.streams = {}
         self.frame_id = 0
         self.native_velocity_command = 25
@@ -229,6 +238,22 @@ class M20Nodes:
 
         return publish
 
+    def _publish_json(self, key, publisher, string_type, value, received_at):
+        # Serialization and enqueue can fail before the DDS worker sees a sample.
+        try:
+            message = string_type()
+            message.data = json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+            publisher.publish(message)
+        except Exception as exc:
+            with self.lock:
+                self._publish_errors[key] = str(exc) or type(exc).__name__
+            return
+        with self.lock:
+            self._publish_errors.pop(key, None)
+            self._received_at[key] = received_at
+            if key == "odom":
+                self.values[key] = value
+
     def _publish_native_reports(self):
         from std_msgs.msg import String
 
@@ -237,21 +262,21 @@ class M20Nodes:
             if "PatrolDevice" not in report or received_at == self._received_at.get(name):
                 continue
             items = _state_json_value(report["PatrolDevice"]["Items"])
-            publisher.publish(String(data=json.dumps(items, ensure_ascii=False, allow_nan=False)))
-            with self.lock:
-                self._received_at[name] = received_at
+            self._publish_json(name, publisher, String, items, received_at)
 
     def _callback(self, key, publisher, *, as_json=False, string_type=None):
         def callback(msg):
             received_at = time.monotonic()
+            received_ms = time.time_ns() // 1_000_000 if key == "motion_info" else None
             value = jsonable(msg)
             if key == "motion_info":
                 header = value.get("header", {})
-                if not any(header.get("stamp", {}).values()):
+                stamp = header.get("stamp") or {}
+                if not any(stamp.values()):
                     header.pop("stamp", None)
                     if not header.get("frame_id"):
                         value.pop("header", None)
-                    value.update(timestamp=time.time(), stamp_source="received")
+                    value.update(timestamp=received_ms / 1000, stamp_source="received")
             value = self._record_stream(key, value, received_at)
             if as_json:
                 if string_type is None:
@@ -264,7 +289,8 @@ class M20Nodes:
             if key == "motion_info":
                 data = value.get("data", {}) if isinstance(value, dict) else {}
                 if self.odom_publisher is not None:
-                    self._publish_odometry(data, string_type, received_at)
+                    timing = resolve_stamp_ms(vendor_ms=_motion_stamp_ms(stamp), received_ms=received_ms)
+                    self._publish_odometry(data, string_type, received_at, timing)
                 motion_state = data.get("motion_state", {}).get("state")
                 gait = data.get("gait_state", {}).get("gait")
                 if motion_state is not None and motion_state != self._last_motion_state:
@@ -277,34 +303,27 @@ class M20Nodes:
                     self.publish_motion_event("gait_changed", previous=previous, current=gait, confirmed=True)
         return callback
 
-    def _publish_odometry(self, motion, string_type, received_at):
+    def _publish_odometry(self, motion, string_type, received_at, timing):
         vx, vy, wz = (_number(motion.get(key)) for key in ("vel_x", "vel_y", "vel_yaw"))
         if vx is None and vy is None and wz is None:
             return
 
+        stamp_ms, provenance = timing
         report = self.native.report(7)
-        body = report.get("PatrolDevice")
-        items = body.get("Items") if isinstance(body, dict) else None
-        location = items.get("LocationStatus") if isinstance(items, dict) else None
-        location = location if isinstance(location, dict) else {}
-        code = _state_json_value(_number(location.get("Location")))
+        location = report["PatrolDevice"]["Items"]["LocationStatus"] if "PatrolDevice" in report else {}
         localization = {
-            "code": code,
+            "code": location.get("Location"),
             "confidence": _state_json_value(_number(location.get("Confidence"))),
-            "report_state": report.get("state", "received" if code is not None else "invalid"),
+            "report_state": report.get("state", "received"),
         }
         sample = build_sample(
-            stamp_ms=time.time_ns() // 1_000_000,
+            stamp_ms=stamp_ms,
             twist=[vx, vy, None, None, None, wz],
-            vendor={"motion_state": motion.get("motion_state"), "gait_state": motion.get("gait_state"),
+            vendor={**provenance, "motion_state": motion.get("motion_state"), "gait_state": motion.get("gait_state"),
                     "localization": localization},
         )
-        message = string_type()
         # Put velocity first so the monitor's short log preview shows it.
-        message.data = json.dumps({"twist": sample["twist"], **sample}, ensure_ascii=False,
-                                  allow_nan=False, separators=(",", ":"))
-        self.odom_publisher.publish(message)
-        self._record_stream("odom", sample, received_at)
+        self._publish_json("odom", self.odom_publisher, string_type, {"twist": sample["twist"], **sample}, received_at)
 
     def publish_motion_event(self, event: str, **data) -> dict:
         from std_msgs.msg import String
@@ -530,8 +549,9 @@ class M20Nodes:
             elif received_at is not None and now - received_at >= STREAM_STALE_AFTER_S:
                 state = "last_known" if key in ("hard_estop", "charge_status", "gps") else "stale"
         age = None if received_at is None else max(0, now - received_at)
-        if stream["topic"] in errors:
-            state, error = "publish_error", errors[stream["topic"]]
+        publish_error = errors.get(stream["topic"]) or self._publish_errors.get(key)
+        if publish_error:
+            state, error = "publish_error", publish_error
         result = dict(robot_topic=stream["robot_topic"], state=state, age_s=None if age is None else round(age, 3))
         if error:
             result["error"] = error
@@ -602,9 +622,6 @@ class M20StatePlugin:
         if "error" in status and state != "idle":
             result.update(state="error", error=status["error"])
         elif state is None:
-            if name in NATIVE_REPORTS:
-                report = self.nodes.native.report(NATIVE_REPORTS[name][0])
-                return _state_json_value(report.get("PatrolDevice", {}).get("Items", report))
             result["state"] = result["stream_state"]
         return result
 
@@ -630,7 +647,9 @@ class M20StatePlugin:
                 return self._stream_response(name, state)
             return {"state": "idle" if action == "stop" else "ready"}
         if name == "state": return self.nodes.snapshot()
-        if name in self.nodes.streams and (name == "odometry" or name in NATIVE_REPORTS):
+        if name in NATIVE_REPORTS:
+            return _state_json_value(self.nodes.native.report(NATIVE_REPORTS[name][0]))
+        if name == "odometry" and name in self.nodes.streams:
             return self._stream_response(name)
         if name in LIDAR_CARDS: return {**self.nodes.streams[name], **self.nodes.lidar_status(name)}
         if name in self.nodes.streams: return {"state": "running", **self.nodes.streams[name]}

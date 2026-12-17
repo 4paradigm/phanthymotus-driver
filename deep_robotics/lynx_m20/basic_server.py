@@ -13,13 +13,23 @@ from datetime import datetime
 
 SYNC = b"\xeb\x91\xeb\x90"
 HEADER = struct.Struct("<4sHHB7x")
-STREAM_STALE_AFTER_S = 3.0
+REPORT_STALE_AFTER_S = 3.0
 REPORT_GROUPS = {
     "1002:4": ("MotionStatus", "MotorStatus"),
     "1002:5": ("BatteryStatus", "DeviceTemperature", "DevEnable", "GPS", "CPU"),
     "1002:6": ("BasicStatus",),
     "1002:7": ("LocationStatus",),
 }
+
+
+def _has_data(value):
+    if isinstance(value, dict):
+        return any(map(_has_data, value.values()))
+    if isinstance(value, list):
+        return any(map(_has_data, value))
+    if isinstance(value, float):
+        return math.isfinite(value)
+    return value is not None and value != ""
 
 
 def _report_error(key, items):
@@ -37,7 +47,7 @@ def _report_error(key, items):
     groups = [items.get(field) for field in REPORT_GROUPS[key]]
     if key == "1002:5" and isinstance(items.get("BatteryList"), list):
         groups.extend(items["BatteryList"])
-    return None if any(isinstance(group, dict) and group for group in groups) else "invalid"
+    return None if any(isinstance(group, dict) and _has_data(group) for group in groups) else "invalid"
 
 
 def encode_frame(message_id: int, message_type: int, command: int, items: dict | None = None) -> bytes:
@@ -158,7 +168,7 @@ class BasicServerClient:
                 return None, {"state": "invalid" if error == "invalid" else "error", "report": key, "error": error}
             return None, {"state": "waiting", "report": key}
         received_at, payload = report
-        if (time.monotonic() if now is None else now) - received_at >= STREAM_STALE_AFTER_S:
+        if (time.monotonic() if now is None else now) - received_at >= REPORT_STALE_AFTER_S:
             return received_at, {"state": "stale", "report": key}
         return received_at, payload
 

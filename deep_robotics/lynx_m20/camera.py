@@ -25,7 +25,8 @@ def _ffmpeg_command(url: str) -> list[str]:
         "-rtsp_transport", "tcp", "-stimeout", "5000000", "-threads", "2",
         "-fflags", "+discardcorrupt", "-flags", "low_delay", "-err_detect", "explode",
         "-filter_threads", "1", "-i", url,
-        "-map", "0:v:0", "-an", "-vf", video_filter, "-vsync", "vfr", "-fpsmax", "30",
+        # VFR emits at most one frame per 1/30 s tick without filling gaps.
+        "-map", "0:v:0", "-an", "-vf", video_filter, "-vsync", "vfr", "-enc_time_base", "1:30",
         "-threads", "1", "-q:v", "5", "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1",
     ]
 
@@ -69,8 +70,7 @@ class M20CameraPlugin:
 
     def stop(self):
         with self._lifecycle:
-            with self._lock:
-                self._stop.set()
+            self._stop.set()
             # The reader checks this event every 250 ms and reaps its own process.
             if self._thread is not None:
                 self._thread.join(timeout=3)
@@ -180,7 +180,10 @@ class M20CameraPlugin:
                         stderr_tail.extend(chunk)
                         del stderr_tail[:-4096]
                         if self.MISSING_REFERENCE in stderr_tail:
-                            raise ValueError("H.265 缺少参考帧，正在重新连接相机")
+                            if last_frame_at is not None:
+                                raise ValueError("H.265 缺少参考帧，正在重新连接相机")
+                            # Mid-GOP joins can warn until the filter sees its first keyframe.
+                            stderr_tail.clear()
                     else:
                         yield chunk
 
@@ -190,6 +193,7 @@ class M20CameraPlugin:
             if not chunk or self._stop.is_set():
                 return
             buffer.extend(chunk)
+            # Prefer the newest complete JPEG when the pipe has backed up.
             end = buffer.rfind(b"\xff\xd9")
             if end >= 0:
                 start = buffer.rfind(b"\xff\xd8", 0, end)
@@ -209,16 +213,18 @@ class M20CameraPlugin:
         message.header.stamp = self.clock.now().to_msg()
         message.format = "jpeg"
         message.data = array("B", frame)
+        if self._stop.is_set():
+            return
         with self._lock:
-            if not self._stop.is_set():
-                self._last_frame_at = time.monotonic()
-                self._last_error = None
-                try:
-                    self.publisher.publish(message)
-                except Exception as exc:
-                    self._publish_failure = str(exc) or type(exc).__name__
-                else:
-                    self._publish_failure = None
+            self._last_frame_at = time.monotonic()
+            self._last_error = None
+        failure = None
+        try:
+            self.publisher.publish(message)
+        except Exception as exc:
+            failure = str(exc) or type(exc).__name__
+        with self._lock:
+            self._publish_failure = failure
 
     def _status(self, action):
         with self._lock:
@@ -234,23 +240,26 @@ class M20CameraPlugin:
                 result.update(state="error", stream_state="publish_error", error=error)
                 return result
             now = time.monotonic()
-            result["state"] = "waiting"
-            if self._last_error:
-                result.update(state="unavailable", error=self._last_error)
+            error = self._last_error
+            stream = "waiting"
             if self._last_frame_at is not None:
                 age = now - self._last_frame_at
                 result["last_frame_age_s"] = round(age, 3)
-                alive = self._process and self._process.poll() is None
-                if age <= self.STALE_SECONDS and alive:
-                    result["state"] = "running"
-                elif self._last_error is None:
-                    result.update(state="unavailable", error="RTSP stream stopped delivering frames")
-            if action in ("start", "info"):
-                result["stream_state"] = result["state"]
-            if action in ("start", "info") and result["state"] != "running":
-                if now < self._startup_deadline:
-                    result.update(state="loading", message="等待相机首帧")
+                if age <= self.STALE_SECONDS and self._process and self._process.poll() is None:
+                    stream = "running"
                 else:
-                    result["state"] = "error"
-                    result.setdefault("error", "相机未收到有效帧")
+                    error = error or "RTSP stream stopped delivering frames"
+            if error:
+                stream = "unavailable"
+                result["error"] = error
+            result["state"] = stream
+            if action not in ("start", "info"):
+                return result
+            result["stream_state"] = stream
+            if stream == "running":
+                return result
+            if now < self._startup_deadline:
+                result.update(state="loading", message="等待相机首帧")
+            else:
+                result.update(state="error", error=error or "相机未收到有效帧")
             return result

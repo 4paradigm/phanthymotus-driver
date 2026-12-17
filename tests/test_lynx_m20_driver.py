@@ -526,6 +526,7 @@ class LynxM20LidarDeploymentTests(unittest.TestCase):
         self.nodes = object.__new__(m20.M20Nodes)
         self.nodes.lock = threading.Lock()
         self.nodes.values, self.nodes._received_at = {}, {}
+        self.nodes._publish_errors = {}
         self.nodes.robot = Mock()
         self.nodes.core = SimpleNamespace(errors=dict)
         self.nodes.native = protocol.BasicServerClient({})
@@ -565,6 +566,22 @@ class LynxM20LidarDeploymentTests(unittest.TestCase):
             self.assertIsNone(cached["vel_x"])
             self.assertEqual(load or None, cached.get("payload"))
 
+    def test_odometry_uses_measurement_or_arrival_time_before_publish_delay(self):
+        from common.odom import is_fresh
+
+        nodes = self.nodes
+        nodes.odom_publisher = Mock()
+        source = Mock()
+        receive = nodes._callback("motion_info", source, as_json=True, string_type=SimpleNamespace)
+        now = 1_800_000_000_000
+        for sec, offset, origin in ((0, 0, "received"), (5, 0, "received"), (1_799_999_999, -1000, "robot")):
+            with patch.object(time, "time_ns", return_value=now * 1_000_000) as clock:
+                source.publish.side_effect = lambda _: setattr(clock, "return_value", (now + 4500) * 1_000_000)
+                receive({"header": {"stamp": {"sec": sec}}, "data": {"vel_x": 0}})
+            sample = nodes.values["odom"]
+            self.assertEqual((now + offset, origin), (sample["stamp_ms"], sample["vendor"]["stamp_source"]))
+            self.assertFalse(is_fresh(sample, now + 4500, 3000))
+
     def test_bad_localization_never_interrupts_motion_odometry(self):
         nodes = self.nodes
         nodes.odom_publisher = Mock()
@@ -594,6 +611,12 @@ class LynxM20LidarDeploymentTests(unittest.TestCase):
                 self.assertEqual("publish_error", result["stream_status"][key]["state"])
         nodes.core.errors = dict
         self.assertEqual("running", plugin.dispatch("odometry", args)["state"])
+        nodes.odom_publisher.publish.side_effect = RuntimeError("queue failed")
+        nodes.publish_motion_event = Mock()
+        nodes._last_motion_state = None
+        receive({"data": {"vel_x": 0, "motion_state": {"state": 4}}})
+        nodes.publish_motion_event.assert_called_once()
+        self.assertEqual("publish_error", nodes.stream_status("odom")["state"])
 
     def test_native_errors_do_not_publish_or_refresh_last_good_sample(self):
         nodes = self.nodes
@@ -608,7 +631,8 @@ class LynxM20LidarDeploymentTests(unittest.TestCase):
 
         with (patch.dict(sys.modules, {"std_msgs.msg": SimpleNamespace(String=SimpleNamespace)}),
               patch.object(time, "monotonic", return_value=100) as clock):
-            for invalid in ({"ErrorCode": 57347}, {"BasicStatus": {"Gait": 0}}, {"MotionStatus": {}}, []):
+            for invalid in ({"ErrorCode": 57347}, {"BasicStatus": {"Gait": 0}}, {"MotionStatus": {}},
+                            {"MotorStatus": {"Joint": [None, {}, []]}}, []):
                 receive(invalid)
                 nodes._publish_native_reports()
                 self.assertIn(plugin.dispatch("info", args)["stream_state"], ("error", "invalid"))
@@ -621,7 +645,8 @@ class LynxM20LidarDeploymentTests(unittest.TestCase):
             receive({"ErrorCode": 57347, "MotionStatus": {"Roll": 9}})
             nodes._publish_native_reports()
             nodes._native_publishers[name].publish.assert_called_once()
-            self.assertEqual(good, plugin.dispatch(name, args))
+            receive({"MotionStatus": {"Roll": None}})
+            self.assertEqual(good, plugin.dispatch(name, args)["PatrolDevice"]["Items"])
             self.assertEqual(0.19, nodes.snapshot()["stream_status"][name]["age_s"])
             nodes.core.errors = lambda: {"/core/motion": "publish_failed"}
             self.assertEqual("publish_error", plugin.dispatch("info", args)["stream_state"])
