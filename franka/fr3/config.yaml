@@ -64,3 +64,6 @@ vision_pick_and_drop:
             - [0.004540924273065007, -0.44581776347345603, 0.895112228593863, -0.06536126753038357]
             - [0.0, 0.0, 0.0, 1.0]
           accepted: true
+
+garment_detection:
+  weights: /opt/models/deepfashion2_yolov8s-seg.pt

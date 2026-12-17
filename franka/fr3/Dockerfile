@@ -108,6 +108,12 @@ COPY main.py device.py joint_monitor.py arm_ips.py arm_ip_sync.py hardware.py pn
 ARG PYPI_MIRROR=https://pypi.org/simple/
 RUN python3 -m pip install --no-cache-dir --only-binary=:all: -i ${PYPI_MIRROR} \
     numpy==1.23.5 opencv-python-headless==4.11.0.86 pyrealsense2==2.56.5.9235
+# Keep the existing headless OpenCV package. Avoid the GUI wheel pulled by YOLO.
+RUN python3 -m pip install --no-cache-dir --only-binary=:all: --index-url https://download.pytorch.org/whl/cpu torch==2.6.0 torchvision==0.21.0 --extra-index-url "${PYPI_MIRROR}" \
+    && python3 -m pip install --no-cache-dir --only-binary=:all: -i "${PYPI_MIRROR}" numpy==1.23.5 torch==2.6.0 matplotlib pillow requests psutil polars nvidia-ml-py "ultralytics-thop>=2.2.4" \
+    && python3 -m pip install --no-cache-dir --no-deps -i "${PYPI_MIRROR}" ultralytics==8.4.234
+COPY garment_detection.py garment_plugin.py /work/franka/fr3/
+RUN PYTHONPATH=/work python3 -c "from franka.fr3.garment_plugin import GarmentPlugin; from franka.fr3.garment_detection import GarmentDetector; from ultralytics import YOLO"
 COPY resource/ /work/franka/fr3/resource/
 COPY pick_place/ /work/franka/fr3/pick_place/
 COPY deploy/ /deploy/
