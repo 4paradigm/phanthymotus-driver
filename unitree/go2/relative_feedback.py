@@ -219,7 +219,7 @@ class RelativeController:
         if distance <= self.POSITION_TOLERANCE:
             settled = self._settled(pose, now)
             # Correct heading only after reaching and settling at the position.
-            if settled and (not self.final_turn_started or abs(ea) > self.ANGLE_TOLERANCE):
+            if settled and abs(wrap(self.yaw - pose['yaw'])) > self.ANGLE_TOLERANCE:
                 self.final_turn_started = True
                 self._transition('rotate', now)
                 return (0., 0., 0.), False

@@ -204,12 +204,19 @@ class Go2DeviceBundle:
             sport = loco_state._node.get_sport_mode()
             age = time.monotonic() - sport["ts"] if sport else None
             remote = state._node.motion_remote
-            remote_blocked = not (isinstance(remote, dict) and remote.get("available") is True
-                                  and remote.get("fresh") is True and remote.get("active") is False)
+            if not isinstance(remote, dict) or remote.get("available") is not True:
+                remote_status = "unavailable"
+            elif remote.get("fresh") is not True:
+                remote_status = "stale"
+            elif remote.get("active") is True:
+                remote_status = "operator_input"
+            else:
+                remote_status = "idle" if remote.get("active") is False else "unavailable"
+            remote_blocked = remote_status != "idle"
             admitted = (age is not None and 0 <= age < 1.0 and sport["mode"] in allowed_modes
                         and sport["progress"] == 0 and not remote_blocked)
             return dict(admitted=admitted, sport_mode=sport, age_s=age, allowed_modes=allowed_modes.copy(),
-                        remote_controller_blocked=remote_blocked,
+                        remote_controller_blocked=remote_blocked, remote_controller_status=remote_status,
                         source="rt/sportmodestate", max_age_s=1.0)
 
         def base_available():

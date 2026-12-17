@@ -1221,6 +1221,10 @@ _REMOTE_BUTTONS_BYTE3 = (
 _AXIS_DEADZONE = 0.1
 _REMOTE_CONTROL_LEVEL = "LOWLEVEL"
 _REMOTE_STALE_AFTER = 0.5
+_REMOTE_ACTIVITY_HOLD = 0.2
+_REMOTE_AXES = (("lx", 4), ("rx", 8), ("ry", 12), ("ly", 20))
+_REMOTE_BUTTON_MASKS = tuple(sum(1 << bit for _, bit in layout)
+                             for layout in (_REMOTE_BUTTONS_BYTE2, _REMOTE_BUTTONS_BYTE3))
 
 
 def _parse_wireless_remote(raw) -> dict:
@@ -1240,7 +1244,7 @@ def _parse_wireless_remote(raw) -> dict:
     }
     axes = {
         name: round(struct.unpack('f', bytes(raw[offset:offset + 4]))[0], 4)
-        for name, offset in (("lx", 4), ("rx", 8), ("ry", 12), ("ly", 20))
+        for name, offset in _REMOTE_AXES
     }
     return {
         "available": True,
@@ -1273,6 +1277,9 @@ class _LowStateNode(Node):
         self._last_bms_time:    float = 0.0
         self._last_remote_time: float = 0.0
         self._last_remote: dict | None = None
+        self._motion_remote_time: float | None = None
+        self._motion_remote_available = False
+        self._last_remote_blocker: tuple[float, bool] | None = None
         self._remote_lock = threading.Lock()
 
         try:
@@ -1287,6 +1294,8 @@ class _LowStateNode(Node):
 
     def _on_state(self, msg) -> None:
         now = time.monotonic()
+        raw = getattr(msg, "wireless_remote", None)
+        self._record_motion_remote(raw, now)
 
         # IMU: throttle to 20 Hz
         if now - self._last_imu_time >= self._IMU_INTERVAL:
@@ -1343,35 +1352,51 @@ class _LowStateNode(Node):
 
         # Remote controller: throttle to 10 Hz.
         if now - self._last_remote_time >= self._REMOTE_INTERVAL:
-            raw = getattr(msg, "wireless_remote", None)
             remote = _parse_wireless_remote(raw)
             remote["timestamp_ms"] = int(time.time() * 1000)
             with self._remote_lock:
                 self._last_remote_time = now
-                # A live LowState stream can carry an entirely empty remote payload.
-                self._remote_has_data = raw is not None and len(raw) == 40 and any(raw)
                 self._last_remote = remote
             remote_out = String()
             remote_out.data = json.dumps(remote)
             self._remote_pub.publish(remote_out)
 
+    def _record_motion_remote(self, raw, now):
+        # Safety observes each frame, independently of the dashboard publish rate.
+        available = raw is not None and len(raw) == 40 and any(raw)
+        active = False
+        if available:
+            axes = [round(struct.unpack('f', bytes(raw[offset:offset + 4]))[0], 4)
+                    for _, offset in _REMOTE_AXES]
+            available = all(math.isfinite(axis) for axis in axes)
+            active = (any(raw[i] & mask for i, mask in enumerate(_REMOTE_BUTTON_MASKS, 2))
+                      or any(abs(axis) > _AXIS_DEADZONE for axis in axes))
+        with self._remote_lock:
+            self._motion_remote_time = now
+            self._motion_remote_available = available
+            if active or not available:
+                self._last_remote_blocker = (now, available)
+
     @property
     def motion_remote(self) -> dict | None:
-        return self._remote_snapshot(require_data=True)
+        now = time.monotonic()
+        with self._remote_lock:
+            stamp = self._motion_remote_time
+            available = self._motion_remote_available
+            blocker = self._last_remote_blocker
+        if stamp is None or not available:
+            return None
+        recent_blocker = blocker is not None and now - blocker[0] < _REMOTE_ACTIVITY_HOLD
+        if recent_blocker and not blocker[1]:
+            return None
+        return {"available": True, "fresh": 0 <= now - stamp <= _REMOTE_STALE_AFTER,
+                "active": recent_blocker}
 
     @property
     def last_remote(self) -> dict | None:
-        return self._remote_snapshot(require_data=False)
-
-    def _remote_snapshot(self, require_data):
         with self._remote_lock:
-            if require_data and not getattr(self, '_remote_has_data', False):
-                return None
             remote = copy.deepcopy(self._last_remote)
             last_remote_time = self._last_remote_time
-        if require_data and remote is not None:
-            if not all(math.isfinite(axis) for axis in remote["axes"].values()):
-                return None
         if remote is not None and remote["available"]:
             remote["fresh"] = time.monotonic() - last_remote_time <= _REMOTE_STALE_AFTER
         return remote

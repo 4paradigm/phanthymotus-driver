@@ -346,6 +346,9 @@ class LocoRelativeMovePlugin:
                              ensure_ascii=True, allow_nan=False)
         summary = {key: result[key] for key in (
             'safety_reason', 'stop_confirmed_by_feedback') if key in result}
+        admission = result.get('locomotion_admission')
+        if isinstance(admission, dict) and 'remote_controller_status' in admission:
+            summary['remote_controller_status'] = admission['remote_controller_status']
         if 'error' in result:
             summary['error'] = str(result['error'])[:120]
         for key in ('position_error_m', 'angle_error_deg', 'phase'):
@@ -396,7 +399,7 @@ class LocoRelativeMovePlugin:
     def _send_stop(self):
         if not self._may_write():
             return {'ret': None, 'state': 'stop_failed', 'stop_acknowledged': False,
-                    'error': 'Remote controller owns the base; no command sent'}
+                    'error': 'Remote input active or control ownership unconfirmed; no command sent'}
         trace = self.active.get('trace') if self.active else None
         record = trace.add('stop_send', command=[0., 0., 0.]) if trace else None
         started = time.monotonic()
@@ -526,7 +529,8 @@ class LocoRelativeMovePlugin:
                 stopped = True  # Controller already observed stable zero-speed feedback.
             if self.yielded:
                 status = 'error'
-                result.update(safety_reason='remote_control_lost', error='Motion control yielded to remote')
+                result.update(safety_reason='remote_control_lost',
+                              error='Velocity commands ceased; remote input active or ownership unconfirmed')
             result.update(controller.error)
             result['stop_confirmed_by_feedback'] = stopped
             trace.add('terminal', status=status, stop_confirmed_by_feedback=stopped, error=result.get('error'))
