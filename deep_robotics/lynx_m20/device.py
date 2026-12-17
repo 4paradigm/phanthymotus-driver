@@ -741,10 +741,6 @@ def build_plugins(config, namespace, ros2):
             battery = M20BatteryPlugin(nodes, config, namespace)
             battery.prepare_publisher()
             plugins.append(battery)
-        host_cfg = {"enabled": True, **config.get("host_health", {})}
-        if host_cfg["enabled"] is True:
-            from host_health import build as build_host_health
-            plugins.append(build_host_health(nodes, namespace, host_cfg))
         if config.get("thermometry", {}).get("enabled") is True:
             from thermometry import build
             card = build(nodes, namespace, config["thermometry"])

@@ -96,17 +96,6 @@ temperatures) are not decoded.
 Consumers of the former `battery_0_*`/`battery_1_*` stream keys must switch
 to `bat1_*`/`bat2_*` respectively. The output topic and units are unchanged.
 
-## host_health
-
-`host_health` is enabled by default, including with older configurations. Set
-`host_health.enabled: false` to disable it. Use `query` for raw CPU, memory, root
-filesystem, thermal zones and fan PWM visible to the Driver. `start` publishes
-flat `data/json` samples at 1 Hz by default, `info` provides raw detail, and
-`stop` ends sampling. CPU usage needs two counter samples. Memory and disk
-capacities in the stream use GiB, and thermal zones report °C. Missing values
-are null. `pwm_raw` is the read-only 0–255 value from the single verified
-`pwmfan` device. Fan RPM and remote AOS/NOS metrics are unavailable.
-
 ## Thermometry stream
 
 The default static card catalogue omits this disabled optional sensor;
