@@ -130,11 +130,14 @@ class RuntimeIntegrationTests(unittest.TestCase):
             "nav_msgs.msg": SimpleNamespace(Odometry=type("Odometry", (), {})),
             "sensor_msgs.msg": SimpleNamespace(Imu=type("Imu", (), {}), PointCloud2=type("PointCloud2", (), {})),
             "std_msgs.msg": SimpleNamespace(String=type("String", (), {}), UInt8MultiArray=type("UInt8MultiArray", (), {})),
-            "rclpy.qos": Mock(),
+            "rclpy.qos": Mock(QoSProfile=SimpleNamespace),
+            "rclpy.qos_event": Mock(SubscriptionEventCallbacks=SimpleNamespace),
         }
         for variant in ("standard", "pro"):
             with self.subTest(variant=variant):
                 robot, core, native = Mock(), Mock(), Mock(host="10.21.31.103")
+                robot.get_publishers_info_by_topic.return_value = []
+                native.status_report.return_value = None
                 core.errors.return_value = {}
                 modules = dict(imports, **{"rclpy.node": SimpleNamespace(Node=Mock(return_value=robot)),
                                           "domain_bridge": SimpleNamespace(CoreBridge=Mock(return_value=core))})
@@ -147,7 +150,7 @@ class RuntimeIntegrationTests(unittest.TestCase):
                         self.assertEqual(expected | ({"odometry", "navigation"} if variant == "pro" else set()), names)
                         core.start.assert_called_once()
                         self.assertEqual("start", core.method_calls[-1][0])
-                        for name in ("lidar", "lidar_rear", "state"):
+                        for name in ("lidar", "lidar_rear", "state", "gps", "monitor/gps"):
                             self.assertEqual(1, sum(call[0] == "create_publisher" and
                                                     call.args[1] == f"/lynx_m20/lynx_m20/{name}"
                                                     for call in core.method_calls[:-1]))
@@ -156,6 +159,10 @@ class RuntimeIntegrationTests(unittest.TestCase):
                                                 for call in core.method_calls[:-1]))
                         self.assertTrue(any(call[0] == "create_publisher" for call in core.method_calls[:-1]))
                         self.assertEqual("/lynx_m20/lynx_m20/motion_info", nodes.streams["motion_info"]["topic"])
+                        qos = {call.args[1]: call.args[3] for call in robot.create_subscription.call_args_list}
+                        policies = imports["rclpy.qos"]
+                        self.assertEqual(policies.ReliabilityPolicy.BEST_EFFORT, qos["/GPS"].reliability)
+                        self.assertEqual(policies.DurabilityPolicy.VOLATILE, qos["/GPS"].durability)
                         # Exercise every actually registered Card for each model,
                         # not just representative fake state-stream names.
                         bundle = DriverBundle(plugins)
@@ -163,6 +170,14 @@ class RuntimeIntegrationTests(unittest.TestCase):
                             for card in bundle.get_all_tools():
                                 name = card["name"]
                                 with self.subTest(card=name):
+                                    if name == "gps":
+                                        ports = [
+                                            {"topic": "/lynx_m20/lynx_m20/gps", "format": "data/json"},
+                                            {"topic": "/lynx_m20/lynx_m20/monitor/gps", "format": "data/json"},
+                                        ]
+                                        self.assertEqual(ports, card["topic_out"])
+                                        for action in ("info", "start", "query"):
+                                            self.assertEqual(ports, bundle.dispatch(name, {"action": action})["topic_out"])
                                     self.assertEqual("ready", bundle.dispatch(name, {"action": "info"})["state"])
                                     start = "running" if card.get("topic_out") else "ready"
                                     self.assertEqual(start, bundle.dispatch(name, {"action": "start"})["state"])

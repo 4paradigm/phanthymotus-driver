@@ -535,6 +535,7 @@ class LynxM20LidarDeploymentTests(unittest.TestCase):
         robot, core, outputs = Mock(), Mock(), {}
         core.create_publisher.side_effect = lambda cls, topic, depth: outputs.setdefault(topic, Mock())
         modules = {name: Mock() for name in ("drdds.msg", "nav_msgs.msg", "sensor_msgs.msg", "rclpy.qos")}
+        modules["rclpy.qos_event"] = Mock(SubscriptionEventCallbacks=SimpleNamespace)
         modules["rclpy.node"] = Mock(Node=Mock(return_value=robot))
         modules["domain_bridge"] = Mock(CoreBridge=Mock(return_value=core))
         core.errors.return_value = {}

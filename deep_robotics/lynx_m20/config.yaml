@@ -2,8 +2,9 @@ mcp_port: 15716
 ros_namespace: ""
 name: "云深处山猫 M20"
 model_variant: "standard"
-# Positive int32 /GPS codes verified on this firmware. An empty or malformed
-# list disables derived coordinates and leaves raw diagnostics available.
+# Positive int32 GPS fix-quality codes verified on this firmware (/GPS or
+# basic_server 1002:5). An empty or malformed list disables derived coordinates
+# while keeping raw diagnostics available.
 gps_verified_fix_qualities: []
 velocity_command_timeout: 0.5
 ros:

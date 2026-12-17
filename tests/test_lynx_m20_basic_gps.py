@@ -1,7 +1,11 @@
+from __future__ import annotations
+
 import json
+import queue
 import sys
 import threading
 import unittest
+from contextlib import ExitStack
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -10,161 +14,289 @@ from common.vendor_runtime import DriverBundle
 
 DRIVER = Path(__file__).resolve().parents[1] / "deep_robotics/lynx_m20"
 with patch.object(sys, "path", [str(DRIVER), *sys.path]):
-    from deep_robotics.lynx_m20 import device
+    from deep_robotics.lynx_m20 import basic_server, device
 
 
-class GpsReadoutTests(unittest.TestCase):
+class _FakeQueue(queue.Queue):
+    def close(self):
+        pass
+
+    def cancel_join_thread(self):
+        pass
+
+
+class GpsReadoutAndMonitorTests(unittest.TestCase):
     def setUp(self):
-        self.nodes = object.__new__(device.M20Nodes)
-        self.nodes.gps_verified_fix_qualities = frozenset({2})
-        self.nodes.lock, self.nodes.values, self.nodes._received_at = threading.Lock(), {}, {}
-        self.nodes.core = SimpleNamespace(errors=lambda: {})
-        self.nodes.streams = {
-            "gps": {"robot_topic": "/GPS", "topic": "/host/lynx_m20/gps", "format": "data/json"}
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        self.clock = stack.enter_context(patch("time.monotonic", return_value=100.0))
+        stack.enter_context(
+            patch.dict(
+                sys.modules,
+                {
+                    "drdds.msg": Mock(),
+                    "nav_msgs.msg": Mock(Odometry=type("Odometry", (), {})),
+                    "sensor_msgs.msg": Mock(PointCloud2=object),
+                    "std_msgs.msg": Mock(String=SimpleNamespace, UInt8MultiArray=object),
+                    "rclpy.node": Mock(),
+                    "rclpy.qos": Mock(QoSProfile=SimpleNamespace),
+                    "rclpy.qos_event": Mock(SubscriptionEventCallbacks=SimpleNamespace),
+                    "rclpy.serialization": Mock(
+                        serialize_message=lambda msg: json.loads(msg.data, parse_constant=self.fail)
+                    ),
+                },
+            )
+        )
+        context = SimpleNamespace(
+            Queue=_FakeQueue,
+            Event=threading.Event,
+            RawValue=lambda _, value: SimpleNamespace(value=value),
+        )
+        with (
+            patch("multiprocessing.get_context", return_value=context),
+            patch("threading.Thread"),
+            patch.object(Path, "is_file", return_value=True),
+        ):
+            self.nodes = device.M20Nodes({"gps_verified_fix_qualities": [2]}, "host", Mock())
+        self.writers = self.nodes.robot.get_publishers_info_by_topic
+        self.connected = [SimpleNamespace(endpoint_gid=b"\x01")]
+        self.writers.return_value = self.connected
+        self.receive = {
+            call.args[1]: call.args[2]
+            for call in self.nodes.robot.create_subscription.call_args_list
         }
-        self.nodes.rtsp_streams, self.nodes.state_output = {}, []
+        self.queues = {
+            topic.removeprefix("/host/lynx_m20/"): pending
+            for pending, topic, *_ in self.nodes.core._lanes
+        }
         self.bundle = DriverBundle([device.M20StatePlugin(self.nodes)])
-        self.publisher = Mock()
-        self.receive = self.nodes._callback(
-            "gps", self.publisher, as_json=True, string_type=SimpleNamespace
+
+    def send_dds_gps(self, quality, latitude=0.0, longitude=0.0, satellites=6, visible=None):
+        data = {
+            "fixquality": quality,
+            "numsatellites": satellites,
+            "latitude": latitude,
+            "longitude": longitude,
+        }
+        if visible is not None:
+            data["visiblesatellites"] = visible
+        self.receive["/GPS"]({"header": {"id": 3}, "data": data})
+        return self.queues["gps"].get_nowait()
+
+    def monitor_frame(self):
+        self.nodes._publish_gps_monitor()
+        return self.queues["monitor/gps"].get_nowait()
+
+    def test_port0_preserves_raw_payload_and_port1_exposes_monitor(self):
+        card = next(item for item in self.bundle.get_all_tools() if item["name"] == "gps")
+        expected_ports = [
+            {"topic": "/host/lynx_m20/gps", "format": "data/json"},
+            {"topic": "/host/lynx_m20/monitor/gps", "format": "data/json"},
+        ]
+        self.assertEqual(expected_ports, card["topic_out"])
+        for action in ("info", "start", "query"):
+            self.assertEqual(expected_ports, self.bundle.dispatch("gps", {"action": action})["topic_out"])
+
+        raw = self.send_dds_gps(2, latitude=31.1, longitude=120.2)
+        self.assertNotIn("gps_readout", raw)
+        self.assertEqual(
+            {"fixquality": 2, "numsatellites": 6, "latitude": 31.1, "longitude": 120.2},
+            raw["data"],
         )
 
-    def readout(self, quality, latitude=0.0, longitude=0.0, satellites=6):
-        sample = {
-            "header": {"id": 3},
-            "data": {
-                "fixquality": quality,
-                "numsatellites": satellites,
-                "latitude": latitude,
-                "longitude": longitude,
-            },
-        }
-        self.receive(sample)
-        return json.loads(self.publisher.publish.call_args.args[0].data)
+        mon = self.monitor_frame()
+        self.assertEqual("received", mon["data_status"])
+        self.assertEqual("/GPS", mon["source"])
+        self.assertEqual(1, mon["publisher_count"])
+        self.assertEqual("fixed", mon["gps_readout"]["state"])
+        self.assertEqual({"latitude": 31.1, "longitude": 120.2}, mon["gps_readout"]["coordinates_deg"])
 
     def test_verified_fix_can_report_zero_coordinates(self):
-        result = self.readout(2)
+        self.send_dds_gps(2, latitude=0.0, longitude=0.0)
+        result = self.bundle.dispatch("gps", {"action": "query"})
         self.assertEqual("fixed", result["gps_readout"]["state"])
-        self.assertEqual(
-            {"latitude": 0.0, "longitude": 0.0}, result["gps_readout"]["coordinates_deg"]
-        )
+        self.assertEqual({"latitude": 0.0, "longitude": 0.0}, result["gps_readout"]["coordinates_deg"])
 
-    def test_no_fix_and_unverified_quality_withhold_coordinates(self):
-        for quality, state in ((0, "no_fix"), (1, "unverified_fix"), (True, "unknown")):
+    def test_no_fix_unverified_inconsistent_and_invalid_coordinates_withheld(self):
+        for quality, state in ((0, "no_fix"), (1, "unverified_fix"), (True, "unknown"), (-1, "unknown"), (2**31, "unknown")):
             with self.subTest(quality=quality):
-                result = self.readout(quality)["gps_readout"]
-                self.assertEqual(state, result["state"])
-                self.assertIsNone(result["coordinates_deg"])
+                self.send_dds_gps(quality, latitude=31.1, longitude=120.2)
+                mon = self.monitor_frame()
+                self.assertEqual(state, mon["gps_readout"]["state"])
+                self.assertIsNone(mon["gps_readout"]["coordinates_deg"])
+                self.assertIsNone(mon["sample"]["data"]["latitude"])
+                self.assertIsNone(mon["sample"]["data"]["longitude"])
 
-    def test_nonfinite_coordinates_are_never_published_as_a_fix(self):
-        result = self.readout(2, latitude=float("inf"))
-        self.assertEqual("invalid_coordinates", result["gps_readout"]["state"])
-        self.assertIsNone(result["data"]["latitude"])
-        json.dumps(result, allow_nan=False)
-
-    def test_verified_quality_without_satellites_does_not_publish_a_fix(self):
-        for count in (0, -1, None, True):
-            with self.subTest(count=count):
-                readout = self.readout(2, satellites=count)["gps_readout"]
-                self.assertEqual("inconsistent_fix", readout["state"])
+        for lat, lon in ((90.1, 0), (0, -180.1), (True, 0), (0, False), (float("nan"), 1), (float("inf"), 0)):
+            with self.subTest(latitude=lat, longitude=lon):
+                raw = self.send_dds_gps(2, latitude=lat, longitude=lon)
+                json.dumps(raw, allow_nan=False)
+                readout = self.bundle.dispatch("gps", {"action": "query"})["gps_readout"]
+                self.assertEqual("invalid_coordinates", readout["state"])
                 self.assertIsNone(readout["coordinates_deg"])
 
-    def test_default_configuration_treats_positive_codes_as_unverified(self):
-        self.nodes.gps_verified_fix_qualities = frozenset()
-        self.assertEqual("unverified_fix", self.readout(2)["gps_readout"]["state"])
+        for count in (0, -1, None, True, 2**31):
+            with self.subTest(satellites=count):
+                self.send_dds_gps(2, latitude=25.0, longitude=118.0, satellites=count, visible=11)
+                readout = self.bundle.dispatch("gps", {"action": "query"})["gps_readout"]
+                self.assertEqual("inconsistent_fix", readout["state"])
+                self.assertEqual(11, readout["visible_satellite_count"])
+                self.assertIsNone(readout["coordinates_deg"])
 
-    def test_query_matches_the_stream_and_withholds_stale_coordinates(self):
-        tool = next(card for card in self.bundle.get_all_tools() if card["name"] == "gps")
-        self.assertIn("query", tool["inputSchema"]["x-action-params"])
-        with patch.object(device.time, "monotonic", return_value=10):
-            waiting = self.bundle.dispatch("gps", {"action": "query"})
-            self.assertEqual("waiting", waiting["data_status"]["state"])
-            self.assertIsNone(waiting["gps_readout"])
-            published = self.readout(2, latitude=19.2, longitude=110.1)
-            fresh = self.bundle.dispatch("gps", {"action": "query"})
-            self.assertEqual("fresh", fresh["data_status"]["state"])
-            self.assertEqual(published["gps_readout"], fresh["gps_readout"])
-            self.assertEqual(published["header"], fresh["sample_header"])
-        with patch.object(device.time, "monotonic", return_value=13):
-            stale = self.bundle.dispatch("gps", {"action": "query"})
-        self.assertEqual("last_known", stale["data_status"]["state"])
-        self.assertIsNone(stale["gps_readout"])
-        self.assertIsNone(stale["sample_header"])
-
-    def test_malformed_allowlist_never_partially_enables_coordinates(self):
-        for codes in (2, "2", None, [2, 0], [2, True], [2, 1.0], [2, 2**31]):
+    def test_malformed_allowlist_and_default_empty_allowlist_fail_closed(self):
+        for codes in ([], 2, "2", None, [2, 0], [2, True], [2, 1.0], [2, 2**31]):
             with self.subTest(codes=codes):
                 self.nodes.gps_verified_fix_qualities = device._verified_fix_qualities(codes)
-                self.assertEqual("unverified_fix", self.readout(2)["gps_readout"]["state"])
+                self.send_dds_gps(2, latitude=31.1, longitude=120.2)
+                self.assertEqual("unverified_fix", self.bundle.dispatch("gps", {"action": "query"})["gps_readout"]["state"])
         self.assertEqual(frozenset({2, 3}), device._verified_fix_qualities([2, 2, 3]))
 
-    def test_visible_satellites_do_not_replace_participating_satellites(self):
-        self.receive(
-            SimpleNamespace(
-                data=SimpleNamespace(
-                    fixquality=2, latitude=25, longitude=118, numsatellites=0, visiblesatellites=11
-                )
-            )
-        )
-        result = self.bundle.dispatch("gps", {"action": "query"})["gps_readout"]
-        self.assertEqual(11, result["visible_satellite_count"])
-        self.assertEqual(0, result["satellite_count"])
-        self.assertEqual("inconsistent_fix", result["state"])
-        self.assertIsNone(result["coordinates_deg"])
-
     def test_valid_fix_is_replaced_immediately_on_signal_loss(self):
-        self.readout(2, latitude=90, longitude=-180)
+        self.send_dds_gps(2, latitude=90, longitude=-180)
         self.assertEqual("fixed", self.bundle.dispatch("gps", {})["gps_readout"]["state"])
-        self.readout(0, latitude=90, longitude=-180)
-        result = self.bundle.dispatch("gps", {})["gps_readout"]
-        self.assertEqual("no_fix", result["state"])
-        self.assertIsNone(result["coordinates_deg"])
+        self.send_dds_gps(0, latitude=90, longitude=-180)
+        mon = self.monitor_frame()
+        self.assertEqual("no_fix", mon["gps_readout"]["state"])
+        self.assertIsNone(mon["gps_readout"]["coordinates_deg"])
+        self.assertIsNone(mon["sample"]["data"]["latitude"])
+        self.assertIsNone(mon["sample"]["data"]["longitude"])
 
-    def test_out_of_range_values_and_boolean_coordinates_are_rejected(self):
-        for lat, lon in ((90.1, 0), (0, -180.1), (True, 0), (0, False), (float("nan"), 1)):
-            with self.subTest(latitude=lat, longitude=lon):
-                result = self.readout(2, latitude=lat, longitude=lon)["gps_readout"]
-                self.assertEqual("invalid_coordinates", result["state"])
-                self.assertIsNone(result["coordinates_deg"])
-        self.assertIsNone(self.readout(2, satellites=2**31)["gps_readout"]["coordinates_deg"])
-        self.assertEqual("unknown", self.readout(2**31)["gps_readout"]["state"])
+    def test_query_is_read_only_and_never_locks_during_graph_query(self):
+        def no_writers(_topic):
+            self.assertFalse(self.nodes.lock.locked())
+            return []
 
-    def test_status_and_summary_withhold_unavailable_readouts_and_recover(self):
-        self.nodes.native = Mock()
-        self.nodes.native.snapshot.return_value = {}
-        self.nodes.core = Mock()
+        self.send_dds_gps(2, latitude=19.2, longitude=110.1)
+        self.writers.side_effect = no_writers
+        before = self.nodes.snapshot()
+        for action in ("info", "query"):
+            result = self.bundle.dispatch("gps", {"action": action})
+            self.assertEqual("no_publisher", result["data_status"])
+        self.assertEqual(before, self.nodes.snapshot())
+
+    def test_replaced_publisher_and_liveliness_loss_invalidate_dds_until_new_sample(self):
+        self.send_dds_gps(2, latitude=19.2, longitude=110.1)
+        self.assertEqual("received", self.nodes.gps_observation()["data_status"])
+
+        # Same publisher count (1), different endpoint_gid -> waiting_for_sample.
+        self.writers.return_value = [SimpleNamespace(endpoint_gid=b"\x02")]
+        obs = self.nodes.gps_observation()
+        self.assertEqual("waiting_for_sample", obs["data_status"])
+        self.assertIsNone(obs["gps_readout"])
+        self.assertIsNone(self.monitor_frame()["sample"])
+
+        # Recover with a new sample from the replacement publisher.
+        self.send_dds_gps(2, latitude=20.0, longitude=111.0)
+        self.assertEqual("received", self.nodes.gps_observation()["data_status"])
+
+        # Liveliness loss (even followed by rejoin) invalidates until a fresh DDS sample arrives.
+        sub = next(c for c in self.nodes.robot.create_subscription.call_args_list if c.args[1] == "/GPS")
+        for delta in (-1, 1):
+            sub.kwargs["event_callbacks"].liveliness(SimpleNamespace(alive_count_change=delta))
+        obs = self.nodes.gps_observation()
+        self.assertEqual("waiting_for_sample", obs["data_status"])
+        self.assertIsNone(obs["gps_readout"])
+        self.send_dds_gps(2, latitude=20.1, longitude=111.1)
+        self.assertEqual("received", self.nodes.gps_observation()["data_status"])
+
+    def test_native_1002_5_fallback_precedence_partial_reports_and_disconnect_clear(self):
+        self.writers.return_value = []
+        gps = {
+            "FixQuality": 2,
+            "NumSatellites": 8,
+            "VisibleSatellites": 12,
+            "Latitude": 31.1,
+            "Longitude": 120.2,
+            "Altitude": float("inf"),
+        }
+        frames = basic_server.encode_frame(1, 100, 100)
+        for items in ({"GPS": gps}, {"GPS": {}}, {"ErrorCode": 57347}):
+            frames += basic_server.encode_frame(2, 1002, 5, items)
+        self.nodes.native._tcp = Mock(recv=Mock(side_effect=[frames]))
+        self.nodes.native.request(100, 100)
+
+        self.assertTrue(self.queues["gps"].empty())
+        mon = self.monitor_frame()
+        self.assertEqual(("received", "basic_server:1002:5"), (mon["data_status"], mon["source"]))
+        self.assertEqual("fixed", mon["gps_readout"]["state"])
+        self.assertEqual({"latitude": 31.1, "longitude": 120.2}, mon["gps_readout"]["coordinates_deg"])
+        self.assertIsNone(mon["sample"]["data"]["altitude"])
+
+        # Non-empty native report replaces the frame whole without merging old coordinates.
+        self.clock.return_value += 1.0
+        self.nodes.native._remember({"PatrolDevice": {"Type": 1002, "Command": 5, "Items": {"GPS": {"FixQuality": 0}}}})
+        mon = self.monitor_frame()
+        self.assertEqual("no_fix", mon["gps_readout"]["state"])
+        self.assertIsNone(mon["gps_readout"]["coordinates_deg"])
+        self.assertIsNone(mon["sample"]["data"]["latitude"])
+        self.assertNotIn("longitude", self.nodes.gps_observation()["sample"]["data"])
+
+        # Older native report cannot override a newly disconnected DDS sample.
+        self.clock.return_value += 1.0
+        self.writers.return_value = self.connected
+        self.send_dds_gps(2, latitude=32.0, longitude=121.0)
+        self.clock.return_value += 1.0
+        self.writers.return_value = []
+        obs = self.nodes.gps_observation()
+        self.assertEqual(("no_publisher", None, None), (obs["data_status"], obs["source"], obs["gps_readout"]))
+
+        # A newer native report takes over cleanly while DDS is absent.
+        self.nodes.native._remember(
+            {
+                "PatrolDevice": {
+                    "Type": 1002,
+                    "Command": 5,
+                    "Items": {"GPS": {"FixQuality": 2, "NumSatellites": 7, "Latitude": 32.5, "Longitude": 121.5}},
+                }
+            }
+        )
+        obs = self.nodes.gps_observation()
+        self.assertEqual(("received", "basic_server:1002:5"), (obs["data_status"], obs["source"]))
+        self.assertEqual({"latitude": 32.5, "longitude": 121.5}, obs["gps_readout"]["coordinates_deg"])
+
+        # TCP disconnect immediately clears cached native reports.
+        self.nodes.native._close_tcp()
+        obs = self.nodes.gps_observation()
+        self.assertEqual(("no_publisher", None), (obs["data_status"], obs["gps_readout"]))
+
+    def test_stale_publish_error_monitor_isolation_and_lifecycle(self):
+        self.send_dds_gps(2, latitude=19.2, longitude=110.1)
+        self.assertEqual("fixed", self.nodes.snapshot()["gps"]["gps_readout"]["state"])
+
+        # Publish error withholds readout in query, monitor, and aggregate snapshot.
+        self.nodes.core.errors = Mock(return_value={"/host/lynx_m20/gps": "worker_exited"})
+        failed = self.bundle.dispatch("gps", {"action": "query"})
+        self.assertEqual(("publish_error", "worker_exited"), (failed["data_status"], failed["error"]))
+        self.assertIsNone(failed["gps_readout"])
+        self.assertIsNone(self.monitor_frame()["gps_readout"])
+        self.assertIsNone(self.nodes.snapshot()["gps"]["gps_readout"])
+
+        # Recover when error clears; expire past 5 s window -> stale with null readout & sample.
         self.nodes.core.errors.return_value = {}
-        invoke = self.bundle.dispatch
-        stream = self.nodes.streams["gps"]
-        with patch.object(device.time, "monotonic", return_value=1):
-            self.assertEqual("waiting", invoke("gps", {"action": "info"})["data_status"]["state"])
-            self.readout(2)
-            original = invoke("gps", {"action": "query"})["gps_readout"]
-            self.assertIsNotNone(original)
-            self.assertEqual(stream["topic"], invoke("gps", {})["topic"])
-            self.nodes.core.errors.return_value = {stream["topic"]: "worker_exited"}
-            failed = invoke("gps", {"action": "query"})
-            self.assertEqual("publish_error", failed["data_status"]["state"])
-            self.assertEqual("worker_exited", failed["data_status"]["error"])
-            self.assertIsNone(failed["gps_readout"])
-            self.assertIsNone(self.nodes.snapshot()["gps"]["gps_readout"])
-            self.nodes.core.errors.return_value = {}
-            self.assertEqual(original, self.nodes.snapshot()["gps"]["gps_readout"])
-        with patch.object(device.time, "monotonic", return_value=4):
-            self.assertIsNone(self.nodes.snapshot()["gps"]["gps_readout"])
-            self.readout(2)
-            self.assertEqual("fresh", invoke("gps", {"action": "info"})["data_status"]["state"])
+        self.assertEqual("fixed", self.nodes.snapshot()["gps"]["gps_readout"]["state"])
+        self.clock.return_value += 6.0
+        stale = self.bundle.dispatch("gps", {"action": "query"})
+        self.assertEqual("stale", stale["data_status"])
+        self.assertIsNone(stale["gps_readout"])
+        self.assertIsNone(stale["sample"])
+        self.assertIsNone(self.monitor_frame()["sample"])
+        self.assertIsNone(self.nodes.snapshot()["gps"]["gps_readout"])
 
-    def test_action_schema_and_lifecycle_leave_shared_subscription_active(self):
+        # Monitor/graph failures never break Port 0 raw DDS delivery.
+        self.writers.side_effect = RuntimeError("graph error")
+        raw = self.send_dds_gps(2, latitude=22.2, longitude=113.3)
+        self.assertEqual(22.2, raw["data"]["latitude"])
+        self.writers.side_effect = None
+
+        # Action schema, lifecycle, close() timer cancellation, and unknown action rejection.
         card = next(item for item in self.bundle.get_all_tools() if item["name"] == "gps")
-        actions = card["inputSchema"]["x-action-params"]
-        self.assertEqual({"info", "start", "stop", "query"}, set(actions))
-        for action in ("start", "info"):
-            self.assertEqual(
-                card["topic_out"], self.bundle.dispatch("gps", {"action": action})["topic_out"]
-            )
+        self.assertEqual({"info", "start", "stop", "query"}, set(card["inputSchema"]["x-action-params"]))
         self.assertEqual("idle", self.bundle.dispatch("gps", {"action": "stop"})["state"])
-        self.readout(2)
-        self.assertIsNotNone(self.bundle.dispatch("gps", {"action": "query"})["gps_readout"])
         with self.assertRaises(ValueError):
             self.bundle.dispatch("gps", {"action": "typo"})
+        self.nodes.close(stop_motion=False)
+        self.nodes._gps_monitor_timer.cancel.assert_called_once()
+
+
+if __name__ == "__main__":
+    unittest.main()

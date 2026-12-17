@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import socket
 import struct
 import threading
@@ -12,6 +13,24 @@ from datetime import datetime
 
 SYNC = b"\xeb\x91\xeb\x90"
 HEADER = struct.Struct("<4sHHB7x")
+GPS_FIELDS = (
+    "Latitude",
+    "Longitude",
+    "Speed",
+    "Course",
+    "FixQuality",
+    "NumSatellites",
+    "Altitude",
+    "HDOP",
+    "VDOP",
+    "PDOP",
+    "VisibleSatellites",
+)
+
+
+def _finite_float(token: str) -> float | None:
+    value = float(token)
+    return value if math.isfinite(value) else None
 
 
 def encode_frame(message_id: int, message_type: int, command: int, items: dict | None = None) -> bytes:
@@ -40,7 +59,11 @@ def decode_frame(frame: bytes) -> tuple[int, dict]:
         raise ValueError("当前 Driver 仅支持官方推荐的 JSON ASDU")
     if len(frame) != HEADER.size + length:
         raise ValueError("basic_server ASDU 长度不匹配")
-    return message_id, json.loads(frame[HEADER.size:].decode("utf-8"))
+    return message_id, json.loads(
+        frame[HEADER.size:].decode("utf-8"),
+        parse_float=_finite_float,
+        parse_constant=_finite_float,
+    )
 
 
 class StreamDecoder:
@@ -92,6 +115,7 @@ class BasicServerClient:
         self._stop = threading.Event()
         self._thread = None
         self.latest = {}
+        self._status_reports = {}
         self.last_error = None
 
     def _next_id(self) -> int:
@@ -107,8 +131,27 @@ class BasicServerClient:
     def _remember(self, payload: dict) -> None:
         body = payload.get("PatrolDevice", {})
         key = f"{body.get('Type')}:{body.get('Command')}"
+        items = body.get("Items")
         with self._state_lock:
             self.latest[key] = payload
+            if key != "1002:5" or not isinstance(items, dict) or items.get("ErrorCode") not in (None, 0, "0"):
+                return
+            gps = items.get("GPS")
+            # Empty/error reports must not refresh cached age; non-empty reports replace whole.
+            if isinstance(gps, dict) and gps:
+                sample = {
+                    "data": {
+                        name.lower(): (None if isinstance(gps[name], float) and not math.isfinite(gps[name]) else gps[name])
+                        for name in GPS_FIELDS
+                        if name in gps
+                    }
+                }
+                self._status_reports["gps"] = (time.monotonic(), "basic_server:1002:5", sample)
+
+    def status_report(self, key: str, now: float, max_age: float):
+        with self._state_lock:
+            report = self._status_reports.get(key)
+            return report if report and now - report[0] <= max_age else None
 
     def request(self, message_type: int, command: int, items: dict | None = None) -> dict:
         if not self.enabled:
@@ -119,8 +162,10 @@ class BasicServerClient:
             self._tcp.sendall(encode_frame(message_id, message_type, command, items))
             deadline = time.monotonic() + self.timeout
             while time.monotonic() < deadline:
-                for received_id, payload in self._decoder.feed(self._tcp.recv(65536)):
+                frames = self._decoder.feed(self._tcp.recv(65536))
+                for _, payload in frames:
                     self._remember(payload)
+                for received_id, payload in frames:
                     body = payload.get("PatrolDevice", {})
                     if received_id == message_id and body.get("Type") == int(message_type) and body.get("Command") == int(command):
                         return payload
@@ -162,6 +207,8 @@ class BasicServerClient:
                 except OSError: pass
                 self._tcp = None
             self._decoder = StreamDecoder()
+            with self._state_lock:
+                self._status_reports.clear()
 
     def _close_udp(self):
         with self._udp_lock:
