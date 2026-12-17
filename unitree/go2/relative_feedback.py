@@ -160,6 +160,8 @@ class RelativeController:
     STOP_SPEED = .05
     STOP_YAW_RATE = .05
     STALL_SECONDS = 10.
+    TURN_PROGRESS_WINDOW = .75
+    TURN_SPEED_INCREMENT = .05
 
     def __init__(self, initial, target, speed, yaw_speed, now, min_speed=.2, min_yaw_speed=.3):
         if not math.isfinite(min_speed) or not 0 < min_speed <= speed:
@@ -181,6 +183,8 @@ class RelativeController:
         self.settle_since = None
         self.position_settling = False
         self.position_correction = False
+        self.turn_speed_floor = min_yaw_speed
+        self.turn_speed_changed_at = now
         self.best = float('inf')
         self.progress_time = now
         self.error = {}
@@ -212,11 +216,16 @@ class RelativeController:
                                   f'angular_speed={pose["angular_speed"]:.3f} rad/s')
             self._progress(.2 * abs(ea), now, settling_error)
             if abs(ea) <= self.ANGLE_TOLERANCE:
+                self.turn_speed_floor = self.min_yaw_speed
+                self.turn_speed_changed_at = now
                 if self._settled(pose, now):
                     self._transition('translate', now)
                 return (0., 0., 0.), False
             self.settle_since = None
-            rotation = math.copysign(min(self.yaw_speed, max(self.min_yaw_speed, 1.2 * abs(ea))), ea)
+            if now - max(self.progress_time, self.turn_speed_changed_at) >= self.TURN_PROGRESS_WINDOW:
+                self.turn_speed_floor = min(self.yaw_speed, self.turn_speed_floor + self.TURN_SPEED_INCREMENT)
+                self.turn_speed_changed_at = now
+            rotation = math.copysign(min(self.yaw_speed, max(self.turn_speed_floor, 1.2 * abs(ea))), ea)
             return (0., 0., rotation), False
         self._progress(distance, now)
         settle_distance = (self.CORRECTION_SETTLE_DISTANCE if self.position_correction
@@ -263,6 +272,8 @@ class RelativeController:
         self.settle_since = None
         self.position_settling = False
         self.position_correction = False
+        self.turn_speed_floor = self.min_yaw_speed
+        self.turn_speed_changed_at = now
         self.best, self.progress_time = float('inf'), now
 
     def _progress(self, score, now, stalled_message=None):
