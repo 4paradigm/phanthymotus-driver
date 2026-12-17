@@ -279,7 +279,9 @@ class PantherDriverTest(unittest.TestCase):
             {"yaw_deg": 30.0, "pitch_deg": -10.0}, current
         )
         self.assertAlmostEqual(target[0], math.radians(30.0))
-        self.assertAlmostEqual(target[1], math.radians(-10.0))
+        self.assertAlmostEqual(target[1], math.radians(10.0))
+        current["joint_head1"] = 0.25
+        self.assertEqual(contracts.head_target_from_degrees({"yaw_deg": 30.0}, current)[1], 0.25)
         self.assertEqual(contracts.HEAD_YAW_JOINT, "joint_head0")
         self.assertEqual(contracts.HEAD_PITCH_JOINT, "joint_head1")
 

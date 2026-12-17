@@ -144,8 +144,8 @@ plugins:
     enabled: true
     yaw_min_deg: -90.0
     yaw_max_deg: 90.0
-    pitch_min_deg: -86.0
-    pitch_max_deg: 20.0
+    pitch_min_deg: -20.0
+    pitch_max_deg: 86.0
     high_speed_deg_s: 20.0
     low_speed_deg_s: 10.0
     publish_rate_hz: 20.0

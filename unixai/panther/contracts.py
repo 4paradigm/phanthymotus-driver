@@ -108,7 +108,7 @@ def head_target_from_degrees(args: dict, current: dict[str, float]) -> list[floa
         raise ValueError("at least one of yaw_deg/pitch_deg is required")
     return [
         current.get(HEAD_YAW_JOINT) if yaw is None else degrees_to_radians(yaw, "yaw_deg"),
-        current.get(HEAD_PITCH_JOINT) if pitch is None else degrees_to_radians(pitch, "pitch_deg"),
+        current.get(HEAD_PITCH_JOINT) if pitch is None else -degrees_to_radians(pitch, "pitch_deg"),
     ]
 
 
