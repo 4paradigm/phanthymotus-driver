@@ -18,6 +18,11 @@ from control_contract import q5_active_status, q5_is_control_ready
 from joint_limits import JOINT_LIMITS, limits_for
 from q5_acp import notify as _acp_notify
 
+try:
+    from legacy_direct_control import PositionControlPreparer
+except ImportError:
+    PositionControlPreparer = None
+
 CARD = "head_gesture"
 TYPE = "actuator"
 HEAD_JOINTS = ("neck_yaw_joint", "neck_pitch_joint")
@@ -31,6 +36,11 @@ SPEED_RADPS = {
     "normal": 0.45,
     "fast": 0.75,
 }
+# Hardware-verified limits on RobotEra Q5 (10.100.128.225) with config.yaml
+# defaults (max_step_rad=0.045 @ 20 Hz, settle_tolerance_rad=0.04, settle_timeout_s=1.0):
+# - nod(cycles=2, 25 deg, fast) and shake(cycles=2, 15 deg, fast) settle cleanly.
+# - shake at 20 deg exceeded settle_tolerance_rad=0.04 and tripped SETTLE_TIMEOUT;
+#   raising _SHAKE_MAX_DEG requires re-measuring and raising settle_timeout_s/tolerance.
 _NOD_MAX_DEG = 25.0
 _SHAKE_MAX_DEG = 15.0
 _MIN_AMP_DEG = 3.0
@@ -133,6 +143,13 @@ class Plugin:
         self._motion_thread: threading.Thread | None = None
         self._status: dict = {"state": "idle", "gesture": None, "updated_at_ms": int(time.time() * 1000)}
 
+        self._preparer = None
+        if PositionControlPreparer is not None and executor is not None:
+            try:
+                self._preparer = PositionControlPreparer(plugin_config, "", executor, client)
+            except Exception:
+                self._preparer = None
+
     def get_tool(self) -> dict:
         return {
             "name": CARD,
@@ -221,10 +238,31 @@ class Plugin:
             "lifecycle_state": self._client.get_lifecycle_state(),
             "joint_state_fresh": bool(self._client.snapshot().get("fresh", False)),
             "q5_fsm": q5_active_status(self._client),
+            "position_control_prepared": bool(getattr(self._client, "q5_position_control_prepared", False)),
             "joints": list(HEAD_JOINTS),
             "limits": limits_for(HEAD_JOINTS),
         })
         return status
+
+    def _ensure_prepared(self) -> dict | None:
+        if bool(getattr(self._client, "q5_position_control_prepared", False)):
+            return None
+        if self._preparer is None:
+            return _failure(
+                "POSITION_CONTROL_NOT_PREPARED",
+                "Q5 position-control mode is not prepared and preparer is unavailable",
+                status=self._safety(),
+            )
+        result = self._preparer._prepare()
+        if isinstance(result, dict) and result.get("ok") is False:
+            return result
+        if not bool(getattr(self._client, "q5_position_control_prepared", False)):
+            return _failure(
+                "PREPARE_FAILED",
+                "Auto-prepare did not set q5_position_control_prepared",
+                prepare_result=result,
+            )
+        return None
 
     def _check_runtime_ready(self) -> tuple[dict[str, float] | None, dict | None]:
         lifecycle_state = self._client.get_lifecycle_state()
@@ -248,6 +286,9 @@ class Plugin:
         status = self._safety()
         if not status["ros_publisher_available"]:
             return None, _failure("ROS_UNAVAILABLE", "Q5 body command publisher is unavailable", status=status)
+        prepare_err = self._ensure_prepared()
+        if prepare_err is not None:
+            return None, prepare_err
         current, err = self._check_runtime_ready()
         if err is not None:
             return None, {**err, "details": {**err.get("details", {}), "status": status}}
@@ -393,7 +434,7 @@ class Plugin:
 
     def _parse_params(self, action: str, args: dict):
         speed_name = args.get("speed", "normal")
-        if speed_name not in SPEED_RADPS:
+        if not isinstance(speed_name, str) or speed_name not in SPEED_RADPS:
             return _failure("INVALID_ARGUMENT", f"speed must be one of {list(SPEED_RADPS)}")
         if action == "reset":
             return 1, 0.0, speed_name, SPEED_RADPS[speed_name]

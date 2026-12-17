@@ -76,13 +76,14 @@ class _FakeRouter:
 
 
 class _FakeClient:
-    def __init__(self, yaw: float = 0.0, pitch: float = 0.0):
+    def __init__(self, yaw: float = 0.0, pitch: float = 0.0, prepared: bool = True):
         self.joints = {"neck_yaw_joint": yaw, "neck_pitch_joint": pitch}
         self.fresh = True
         self.lifecycle = "active"
         self.fsm_state = 4  # ACTIVE
         self.fsm_fresh = True
         self.follow_commands = True
+        self.q5_position_control_prepared = prepared
 
     def get_lifecycle_state(self) -> str:
         return self.lifecycle
@@ -110,8 +111,8 @@ with patch.dict(sys.modules, {
 
 
 class TestQ5HeadGesture(unittest.TestCase):
-    def _make(self, yaw: float = 0.0, pitch: float = 0.0, **cfg):
-        client = _FakeClient(yaw=yaw, pitch=pitch)
+    def _make(self, yaw: float = 0.0, pitch: float = 0.0, prepared: bool = True, **cfg):
+        client = _FakeClient(yaw=yaw, pitch=pitch, prepared=prepared)
         router = _FakeRouter(on_publish=client.apply_command)
         client.router = router
         plugin_cfg = {
@@ -126,11 +127,13 @@ class TestQ5HeadGesture(unittest.TestCase):
         plugin = hg.Plugin(plugin_cfg, "q5", None, client)
         return plugin, client, router
 
-    def _wait_idle(self, plugin, timeout: float = 8.0):
+    def _wait_idle(self, plugin, timeout: float = 8.0, notify_event: threading.Event | None = None):
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             t = plugin._motion_thread
-            if t is None or not t.is_alive():
+            thread_done = t is None or not t.is_alive()
+            notified = notify_event is None or notify_event.is_set()
+            if thread_done and notified:
                 return
             time.sleep(0.01)
         self.fail("head_gesture worker thread did not finish within timeout")
@@ -405,6 +408,31 @@ class TestQ5HeadGesture(unittest.TestCase):
         self.assertAlmostEqual(router.published[-1]["neck_yaw_joint"], 0.0, places=4)
         self.assertAlmostEqual(router.published[-1]["neck_pitch_joint"], 0.0, places=4)
 
+    def test_unprepared_position_control_blocks_and_auto_prepares(self):
+        # Without a preparer, fail closed with POSITION_CONTROL_NOT_PREPARED and expose flag in info.
+        plugin, client, router = self._make(prepared=False)
+        info = plugin.dispatch("info", {})
+        self.assertFalse(info["safety"]["position_control_prepared"])
+        blocked = plugin.dispatch("nod", {"cycles": 1, "nod_amplitude_deg": 5.0, "speed": "fast"})
+        self.assertFalse(blocked["ok"])
+        self.assertEqual(blocked["code"], "POSITION_CONTROL_NOT_PREPARED")
+        self.assertEqual(router.published, [])
+
+        # With a preparer attached, auto-prepare succeeds and unlocks execution.
+        def _do_prepare():
+            client.q5_position_control_prepared = True
+            return {"ok": True, "state": "active", "position_control_prepared": True}
+
+        plugin._preparer = SimpleNamespace(_prepare=_do_prepare)
+        done = threading.Event()
+        with patch.object(hg, "_acp_notify", side_effect=lambda *_: done.set()) as notify:
+            res = plugin.dispatch("nod", {"cycles": 1, "nod_amplitude_deg": 5.0, "speed": "fast"})
+            self.assertTrue(res["ok"])
+            self._wait_idle(plugin, notify_event=done)
+        self.assertTrue(client.q5_position_control_prepared)
+        notify.assert_called_once()
+        self.assertEqual(notify.call_args.args[1], "completed")
+
     def test_invalid_arguments_rejected(self):
         plugin, _, _ = self._make()
         self.assertEqual(plugin.dispatch("nod", {"cycles": 0})["code"], "INVALID_ARGUMENT")
@@ -412,6 +440,7 @@ class TestQ5HeadGesture(unittest.TestCase):
         self.assertEqual(plugin.dispatch("nod", {"nod_amplitude_deg": 30.0})["code"], "INVALID_ARGUMENT")
         self.assertEqual(plugin.dispatch("shake", {"shake_amplitude_deg": 20.0})["code"], "INVALID_ARGUMENT")
         self.assertEqual(plugin.dispatch("nod", {"speed": "turbo"})["code"], "INVALID_ARGUMENT")
+        self.assertEqual(plugin.dispatch("nod", {"speed": ["fast"]})["code"], "INVALID_ARGUMENT")
         self.assertIsNone(plugin.dispatch("tilt", {}))
 
 
