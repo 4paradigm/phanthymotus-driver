@@ -4657,7 +4657,12 @@ class TtsPlugin:
         "stop_trace_id": (["trace_id"], "按 trace_id 打断指定播报"),
     }
 
-    _POLL_INTERVAL_S = 1.0
+    # 原厂 TTS 状态话题收不到时只能轮询；1 s 一次时说完要再等 1–2 s 才结算（连续两次
+    # NOTInQue），说话表情跟着多挂这么久（A3 实测）。GetAudioStatus 是本地 RPC。
+    _POLL_INTERVAL_S = 0.2
+    # 播完判定：观察到播放之后连续两次 NOTInQue。播放前的 NOTInQue 由 observed_playing
+    # 和预估时长挡住，所以缩短间隔不会把还没开播的句子误判成说完。
+    _NOT_IN_QUEUE_POLLS = 2
     _ESTIMATED_CHARS_PER_SECOND = 3.0
     _PLAYBACK_MARGIN_S = 8.0
     _STATUS_TOPIC = "/interaction/tts_status/pb_3Aaimdk_2Eprotocol_2ETTSStatus"
@@ -4846,7 +4851,7 @@ class TtsPlugin:
             # HDU may remove played items before the next poll can observe End.
             # An unobserved start can also be settled after a conservative wait
             # for text playback, provided the trace is absent on consecutive polls.
-            if missing_polls >= 2:
+            if missing_polls >= self._NOT_IN_QUEUE_POLLS:
                 if observed_playing:
                     result["completion_source"] = "playing_then_not_in_queue"
                 elif estimated_wait_s is not None and time.monotonic() - started_at >= estimated_wait_s:
@@ -5224,8 +5229,9 @@ class FacePlayPlugin:
     仲裁规则和固件绕行在 face_play.py。
     """
 
-    # 说完到交回的间隔：一段话分几句播时，句间不闪回原厂画面。
-    SPEECH_END_GRACE_SEC = 1.0
+    # 说完到交回的间隔：perception tts 一段话分几句连着播，句间不闪回空闲脸。
+    # 原厂 TTS 一次 speak 播完整段，用不上；1 s 时说话脸明显多挂（A3 实测），取 0.3 s。
+    SPEECH_END_GRACE_SEC = 0.3
     PLAY_TIMEOUT_S = 600
     # 留出 RPC 和 ACP 回调的余量，不超过 x-completion 超时（motion_play 同款）。
     MAX_PLAY_MS = (PLAY_TIMEOUT_S - 10) * 1000

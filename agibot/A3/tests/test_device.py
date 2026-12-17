@@ -2816,6 +2816,7 @@ class RpcDispatchTests(unittest.TestCase):
     def test_tts_estimated_duration_requires_consecutive_missing_states(self):
         tts = find_plugin(self.plugins, "tts")
         tts._play_action_id = "timed-speak"
+        tts._POLL_INTERVAL_S = 1.0   # 用秒级时钟走完预估时长（4 s）
         elapsed = 0.0
 
         def advance(seconds):
