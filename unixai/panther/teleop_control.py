@@ -49,6 +49,7 @@ BUTTON_HOLD_NS = 1_000_000_000
 BUTTON_GAP_NS = 300_000_000
 GRIP_ENGAGE_THRESHOLD = 0.5
 TELEOP_POS_TOL_M = 0.0004
+# Estimated tuning values, not measured hardware limits. See README, Replay guards.
 JOINT_SMOOTHING_S = 0.020
 GRIPPER_DEADBAND = 0.03
 GRIPPER_MIN_INTERVAL_S = 0.1
@@ -57,6 +58,9 @@ REPLAY_START_SPEED_RAD_S = 0.1
 REPLAY_WATCHDOG_S = 0.2
 REPLAY_MAX_STEP_S = 0.05
 REPLAY_START_TIMEOUT_S = 120.0
+REPLAY_TRACKING_RAD = 0.05
+REPLAY_SETTLE_RAD = 0.01
+REPLAY_TRACKING_TIMEOUT_S = 0.5
 
 
 def host_clock_id() -> str:
@@ -695,7 +699,10 @@ class TeleopControlPlugin:
     def response_sent(self, action_id):
         self._completion_gate.release(action_id)
 
-    def _wait_replay(self, replay, deadline):
+    def _wait_replay(self, replay, deadline, *, tolerance=REPLAY_TRACKING_RAD):
+        # Keep checking the previous command across interpolation and hold
+        # boundaries. Fresh feedback alone does not imply that the arm moved.
+        lag_since = None
         while True:
             if replay["cancel"].is_set():
                 raise RuntimeError("replay_cancelled")
@@ -711,6 +718,19 @@ class TeleopControlPlugin:
             if checked - now > REPLAY_WATCHDOG_S:
                 raise RuntimeError("replay_watchdog_timeout")
             replay["checked_at"] = checked
+            feedback = np.asarray(current, dtype=float)
+            if feedback.shape != (len(JOINT_NAMES),) or not np.isfinite(feedback).all():
+                raise RuntimeError("replay_joint_feedback_unavailable")
+            commanded = replay.get("commanded")
+            if commanded is not None and np.max(np.abs(commanded - feedback)) > tolerance:
+                if lag_since is None:
+                    lag_since = checked
+                if checked - lag_since >= REPLAY_TRACKING_TIMEOUT_S:
+                    raise RuntimeError("replay_tracking_timeout")
+                # Do not advance the command or send gripper events while lagging.
+                replay["cancel"].wait(min(REPLAY_MAX_STEP_S, 1.0 / self._rate_hz))
+                continue
+            lag_since = None
             if checked >= deadline:
                 return current
             replay["cancel"].wait(min(REPLAY_MAX_STEP_S, deadline - checked))
@@ -731,6 +751,7 @@ class TeleopControlPlugin:
                 if replay["cancel"].is_set():
                     raise RuntimeError("replay_cancelled")
                 self.device.teleop_publish_arms(current.tolist())
+                replay["commanded"] = current.copy()
                 self._applied_sequence += 1
                 last_write = time.monotonic()
         return current, last_write
@@ -773,6 +794,7 @@ class TeleopControlPlugin:
                 min(REPLAY_START_SPEED_RAD_S, self._max_joint_speed_rad_s),
                 timeout_at=time.monotonic() + REPLAY_START_TIMEOUT_S,
             )
+            self._wait_replay(replay, time.monotonic(), tolerance=REPLAY_SETTLE_RAD)
             with self._lock:
                 self._last_action["phase"] = self._reason = "replaying"
 
@@ -784,6 +806,8 @@ class TeleopControlPlugin:
                 previous = frame
                 due += (frame["t_ns"] - last_stamp) / 1e9
                 if frame["kind"] == "target":
+                    if any(grippers.get(side) != value for side, value in frame["grippers"].items()):
+                        self._wait_replay(replay, time.monotonic())
                     with self._lock:
                         if replay["cancel"].is_set():
                             raise RuntimeError("replay_cancelled")
@@ -795,6 +819,7 @@ class TeleopControlPlugin:
                 due = max(due, time.monotonic())
                 last_stamp = frame["t_ns"]
             self._wait_replay(replay, due + (recording["duration_ns"] - last_stamp) / 1e9)
+            self._wait_replay(replay, time.monotonic(), tolerance=REPLAY_SETTLE_RAD)
             status = "completed"
             result["frames"] = len(frames)
         except Exception as exc:
@@ -828,11 +853,13 @@ class TeleopControlPlugin:
                     raise RuntimeError(
                         "cannot switch teleop mode while session is running; stop teleop_control first"
                     )
+                if scale != self._position_scale and (self._state != "idle" or self._authority_reserved):
+                    raise RuntimeError("cannot change position_scale during a session; stop teleop_control first")
                 if gripper != self._enable_gripper:
                     if self._replay is not None:
                         raise ValueError("cannot change gripper settings during replay")
-                    if self._recorder:
-                        self._recorder.finish()
+                    if self._recorder and self._recorder.thread.is_alive():
+                        raise ValueError("cannot change gripper settings during recording")
                     if self._authority_reserved:
                         self.device.teleop_set_gripper_enabled(mode == "live" and gripper)
                     self._last_gripper_cmd.clear()

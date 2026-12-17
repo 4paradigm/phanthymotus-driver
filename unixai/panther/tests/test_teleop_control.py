@@ -760,7 +760,8 @@ class TestPantherTeleopTrajectory(unittest.TestCase):
         self.send(control, left_grip=1, right_grip=1)
         self.assertEqual(len(device.arm_cmds), before)
         token = card.dispatch("trial", draft)["preview_id"]
-        control.dispatch("config", {"position_scale": 0.5})
+        control.stop()
+        self.assertEqual(control.dispatch("config", {"position_scale": 0.5})["position_scale"], 0.5)
         with self.assertRaisesRegex(ValueError, "teaching_preview_expired"):
             card.dispatch("trial", dict(draft, preview_id=token, execute=True,
                                         workspace_clear=True, take_control=True))
@@ -876,6 +877,7 @@ class TestPantherTeleopTrajectory(unittest.TestCase):
         log = []
 
         def publish(q):
+            device.q16 = list(q)
             log.append((now[0], q[0] - origin[0]))
             if cancel:
                 event.set()
@@ -986,6 +988,69 @@ class TestPantherTeleopTrajectory(unittest.TestCase):
         self.assertEqual(replay.dispatch("play", {"filename": filename, "confirm": True})["state"], "error")
         self.assertEqual(robot.prepared_live, [])
         self.assertEqual(robot.arm_cmds, [])
+
+    def test_live_config_does_not_rescale_or_end_recording(self):
+        plugin, robot = self.make_plugin()
+        self.record(plugin)
+        self.assertTrue(plugin._authority_reserved)
+        before = len(robot.arm_cmds)
+        scale = plugin.mapping.scale
+        for args in ({"position_scale": 1.0}, {"enable_gripper": False}):
+            self.assertEqual(plugin.dispatch("config", args)["state"], "error")
+        self.assertEqual(plugin.mapping.scale, scale)
+        self.assertEqual(len(robot.arm_cmds), before)
+        self.assertTrue(robot.grippers_owned)
+        self.assertTrue(plugin.info()["recording"]["recording"])
+        self.finish(plugin)
+
+    def test_teaching_shutdown_closes_service_and_joins_observer(self):
+        from panther_teaching import PantherTeaching
+        control, _ = self.make_plugin()
+        card = PantherTeaching(control)
+        card.observer = mock.Mock()
+        card.stop()
+        card.observer.join.assert_called_once()
+        with self.assertRaisesRegex(RuntimeError, "teaching_service_closed"):
+            card.dispatch("new", {})
+        card.start()
+        self.assertEqual(card.dispatch("start", {})["state"], "ready")
+
+    def test_replay_transient_lag_waits_for_feedback_without_publishing(self):
+        plugin, robot = self.make_plugin()
+        target = np.asarray(robot.q16)
+        lagging = target.copy()
+        lagging[0] += 0.06
+        robot.teleop_replay_positions = mock.Mock(side_effect=[lagging, target])
+        now = time.monotonic()
+        replay = dict(cancel=threading.Event(), live_limits=plugin._live_arm_limits(),
+                      deadline=now + 2, checked_at=now, commanded=target)
+        np.testing.assert_array_equal(plugin._wait_replay(replay, now), target)
+        self.assertEqual(robot.arm_cmds, [])
+
+    def test_replay_frozen_feedback_aborts_mid_segment_and_releases(self):
+        from teleop_trajectory import TrajectoryRecorder
+        plugin, robot = self.make_plugin()
+        limits = plugin._recording_limits(plugin._build_kinematics())
+        recorder = TrajectoryRecorder(plugin._recording_dir, plugin._recording_binding(), limits, self.clock)
+        origin = list(robot.q16)
+        target = origin.copy()
+        target[0] += 0.2
+        recorder.capture(self.clock(), origin, origin, {})
+        recorder.capture(self.clock.advance_ms(100), target, origin, {"left": 0.5})
+        recorder.finish()
+        clip = recorder.wait()
+        self.assertTrue(clip["complete"], clip)
+        robot.teleop_replay_positions = mock.Mock(return_value=origin)
+        action = plugin.dispatch("play", {"filename": clip["filename"], "confirm": True})
+        outcome = self.await_replay(plugin, action["action_id"])
+        self.assertEqual(outcome["status"], "error")
+        self.assertEqual(outcome["result"]["reason"], "replay_tracking_timeout")
+        self.assertTrue(outcome["result"]["authority_released"])
+        self.assertFalse(robot.teleop_active)
+        self.assertFalse(robot.grippers_owned)
+        self.assertTrue(robot.arm_cmds)
+        self.assertLess(robot.arm_cmds[-1][0], target[0])
+        self.assertEqual(robot.gripper_cmds, [])
 
     def test_replay_stops_and_releases_if_joint_feedback_unavailable(self):
         plugin, _ = self.make_plugin()
@@ -1554,10 +1619,11 @@ class TestPantherTeleopControl(unittest.TestCase):
         self.assertIn("stop teleop_control first", err_res["error"])
         self.assertEqual(plugin.info()["mode"], "shadow")
 
-        # Updating non-mode settings while running still succeeds
-        ok_res = plugin.dispatch("config", {"mode": "shadow", "position_scale": 0.5})
+        # Repeat settings are idempotent, changing scale requires idle.
+        self.assertEqual(plugin.dispatch("config", {"position_scale": 0.5})["state"], "error")
+        ok_res = plugin.dispatch("config", {"mode": "shadow", "position_scale": 0.7})
         self.assertEqual(ok_res["state"], "ready")
-        self.assertAlmostEqual(ok_res["position_scale"], 0.5)
+        self.assertAlmostEqual(ok_res["position_scale"], 0.7)
 
         # After stop, switching to live succeeds without acquiring a lease
         plugin.dispatch("stop", {})

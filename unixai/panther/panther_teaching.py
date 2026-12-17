@@ -164,9 +164,6 @@ class PantherTeaching(TeachingPlugin):
         self.control = control
         self.preview = None
 
-    def stop(self):
-        return self.adapter.stop()
-
     def get_tools(self):
         return [self.get_tool()]
 

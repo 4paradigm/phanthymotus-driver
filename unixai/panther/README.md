@@ -500,6 +500,27 @@ identical locally verified asset can be reused. G1 trajectories are incompatible
 
 Playback remains fixed-trajectory with manual confirmation for each run.
 
+### Replay guards
+
+Stop teleoperation before changing position scale or mode. Finish recording
+before changing gripper enablement. Both teaching and teleoperation cards
+are registered by the same `teleop_control.enabled` setting.
+
+The following defaults are engineering estimates, not measured Panther
+hardware limits. Validate tracking and stopping on the target hardware.
+
+- 45 deg/s caps joint commands. The 20 ms smoothing constant corresponds
+  to one nominal 50 Hz cycle. The initial approach uses at most 0.1 rad/s
+  with a 120 s timeout to separate slow positioning from normal playback.
+- The 200 ms watchdog bounds gaps between checks. The 50 ms integration
+  cap limits a late command to 2.25 degrees at the default speed.
+- If any joint trails its last command by more than 0.05 rad, pause
+  command advancement. This allowance is slightly above one maximum step
+  at the default speed. Require 0.01 rad at the start and end to check
+  settling. A continuous violation for 0.5 s (25 nominal cycles) aborts
+  replay with `replay_tracking_timeout` and releases control. This checks
+  position tracking and does not detect contact or measure joint torque.
+
 ### Teleop timing
 
 In shadow and live mode the IK position tolerance is 0.4 mm. Each tick blends
