@@ -738,11 +738,15 @@ class M20StatePlugin:
         item = self.nodes.streams.get(name) or self.nodes.rtsp_streams.get(name)
         if item:
             return [{"topic": item[field], "format": item["format"]}
-                    for field in ("topic", "monitor_topic", "url") if field in item]
+                    for field in ("monitor_topic", "topic", "url") if field in item]
 
     def get_tools(self):
         result = [tool("state", "sensor", "山猫 M20 ROS 2 与 basic_server 聚合状态", topic_out=self._topic_out("state"))]
-        result.extend(tool(key, "sensor", f"山猫 M20 {key} 数据流", topic_out=self._topic_out(key)) for key in self.nodes.streams)
+        for key in self.nodes.streams:
+            description = f"山猫 M20 {key} 数据流"
+            if key in STATUS_SENSORS:
+                description += "（端口 0 为实时监控，端口 1 为原始 DDS 样本）"
+            result.append(tool(key, "sensor", description, topic_out=self._topic_out(key)))
         result.extend(tool(key, "sensor", f"山猫 M20 {key} RTSP 视频流", topic_out=self._topic_out(key)) for key in self.nodes.rtsp_streams)
         result.extend([
             tool("native_motion_status", "sensor", "查询运控与 16 关节状态（Type=1002 Cmd=4）"),
@@ -876,11 +880,11 @@ class M20MotionPlugin:
 class M20MotionEventsPlugin:
     def __init__(self, nodes): self.nodes = nodes
     def _topic_out(self):
-        return [{"topic": topic, "format": "data/json"} for topic in (self.nodes.motion_event_topic, self.nodes.motion_monitor_topic)]
+        return [{"topic": topic, "format": "data/json"} for topic in (self.nodes.motion_monitor_topic, self.nodes.motion_event_topic)]
     def get_tool(self):
         return tool(
             "motion_events", "sensor",
-            "山猫 M20 运动生命周期事件：动作请求/接受、真实状态和步态变化、运动开始/更新/停止、定时结束及命令失败",
+            "山猫 M20 运动反馈与事件（端口 0 为实时反馈和最近事件，端口 1 按序发布动作请求、接受、状态和步态变化、运动开始、更新、停止、定时结束及命令失败事件）",
             topic_out=self._topic_out(),
         )
     def start(self): pass

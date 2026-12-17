@@ -580,8 +580,8 @@ class LynxM20ContractTests(unittest.TestCase):
         tool_def = m20.M20MotionEventsPlugin(FakeNodes()).get_tool()
         self.assertEqual(("motion_events", "sensor", False), (tool_def["name"], tool_def["type"], tool_def["multiInstance"]))
         self.assertEqual(
-            [{"topic": "/host/lynx_m20/motion_events", "format": "data/json"},
-             {"topic": "/host/lynx_m20/monitor/motion_events", "format": "data/json"}],
+            [{"topic": "/host/lynx_m20/monitor/motion_events", "format": "data/json"},
+             {"topic": "/host/lynx_m20/motion_events", "format": "data/json"}],
             tool_def["topic_out"],
         )
 

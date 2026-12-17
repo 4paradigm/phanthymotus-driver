@@ -183,10 +183,13 @@ class RuntimeIntegrationTests(unittest.TestCase):
                                 with self.subTest(card=name):
                                     if name in ("hard_estop", "charge_status", "gps", "motion_events"):
                                         ports = [dict(topic=f"/lynx_m20/lynx_m20/{prefix}{name}", format="data/json")
-                                                 for prefix in ("", "monitor/")]
+                                                 for prefix in ("monitor/", "")]
                                         self.assertEqual(ports, card["topic_out"])
                                         for action in ("info", "start", "read"):
-                                            self.assertEqual(ports, bundle.dispatch(name, {"action": action})["topic_out"])
+                                            result = bundle.dispatch(name, {"action": action})
+                                            self.assertEqual(ports, result["topic_out"])
+                                            if action != "start":
+                                                self.assertEqual(ports[0]["topic"], result["topic"])
                                     self.assertEqual("ready", bundle.dispatch(name, {"action": "info"})["state"])
                                     start = "running" if card.get("topic_out") else "ready"
                                     self.assertEqual(start, bundle.dispatch(name, {"action": "start"})["state"])
