@@ -124,3 +124,16 @@ deep_robotics/lynx_m20/deploy/hikvision.override.yml config` before an approved 
 Use the same generated service key `deep-robotics-lynx-m20`; the override is not a standalone service fragment.
 
 PyAV 15.1.0 is pinned in requirements.txt because the RTSP decoder needs libav; this adds a binary wheel to the M20 image. Dependencies are installed before source copies with pip cache disabled; no second decoder, model, or new archive is included.
+
+### Remote Container Manager
+
+The image declares its deployment requirements in `/deploy/m20-card.json`.
+The workbench resolves this contract against an approved per-robot
+`/opt/phanthy-motus/lynx-m20-cards.json` before replacing the driver. The
+profile is maintained on the robot, never bundled with the image.
+
+For this card the profile must select the Pro variant and reference the
+approved credential, device certificate and full Driver configuration. The
+workbench mounts them read-only and loads the full configuration at startup.
+The device profile must explicitly enable `inspection_camera` and approve
+any unencrypted RTSP preview. HTTPS snapshot verification remains required.
