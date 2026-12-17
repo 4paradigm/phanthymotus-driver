@@ -20,6 +20,7 @@ class SpeakerPlugin:
         self.process = self.worker = self.subscription = self.topic = None
         self.frames = self.dropped = 0
         self.error = None
+        self.config_error = cfg.get("_config_error")
         self._start_intent_lock = threading.Lock()
         self._start_cancel = threading.Event()
 
@@ -39,10 +40,13 @@ class SpeakerPlugin:
     def _info(self):
         running = self.worker is not None and self.worker.is_alive() and self.process is not None and self.process.poll() is None and not self.cancel.is_set()
         bridge_fault = self._bridge_fault()
-        return {"state":"running" if running else "idle","input_topic":self.topic,
-                "frames_written":self.frames,"frames_dropped":self.dropped,"last_error":self.error,
+        state = "error" if self.config_error else ("running" if running else "idle")
+        return {"state":state,"input_topic":self.topic,
+                "frames_written":self.frames,"frames_dropped":self.dropped,"last_error":self.error or self.config_error,
                 "bridge_subscription_fault":bridge_fault,
-                "restart_required":bridge_fault}
+                "restart_required":bridge_fault,
+                "topic_in":[{"topic":self.topic,"format":FORMAT,"message_type":MESSAGE_TYPE}]
+                if self.topic else []}
 
     def _play(self, process, pending):
         try:
@@ -65,6 +69,8 @@ class SpeakerPlugin:
 
     def _open(self, topic, cancelled=None):
         with self.lock:
+            if self.config_error:
+                return {"state":"error", "error":self.config_error}
             if self.cfg.get("enabled") is not True:
                 return {"state":"error","error":"speaker disabled; verify hardware and configure local ALSA device"}
             if not isinstance(topic,str) or not re.fullmatch(r"(?:/[A-Za-z_][A-Za-z0-9_]*)+",topic) or "//" in topic or topic.endswith("/"):
@@ -99,7 +105,8 @@ class SpeakerPlugin:
                 close_process(process)
                 self.process = self.topic = None
                 self.cancel.set()
-                raise
+                self.error = "core_audio_subscription_failed"
+                return {**self._info(), "state":"error"}
             self.worker = threading.Thread(target=self._play,args=(process,pending),daemon=True)
             self.worker.start()
             return self._info()
@@ -196,8 +203,11 @@ class HikvisionSpeakerPlugin(SpeakerPlugin):
         return super().dispatch(action, args)
 
     def _bridge_drops(self):
-        count = getattr(type(self.nodes.core), "audio_in_dropped", None)
-        return count(self.nodes.core) if count is not None else 0
+        count = getattr(self.nodes.core, "audio_in_dropped", None)
+        if not callable(count):
+            return 0
+        value = count()
+        return int(value) if isinstance(value, (int, float)) else 0
 
     def _info(self):
         result = self.audio.info("tx")
@@ -273,3 +283,4 @@ class HikvisionSpeakerPlugin(SpeakerPlugin):
                 self.error = subscription_error
                 return {**self._info(), "state": "error"}
             return {**self._info(), "state": result["state"]}
+

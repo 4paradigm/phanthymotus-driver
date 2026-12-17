@@ -8,7 +8,7 @@ FRAME_BYTES = 640  # 20 ms, mono, signed 16-bit little endian, 16 kHz
 EOF = bytes.fromhex("0100ffff0100ffff")
 
 def command(program, device):
-    if program not in ("arecord", "aplay"):
+    if program != "aplay":
         raise ValueError("unsupported audio program")
     if not isinstance(device, str) or not re.fullmatch(r"[A-Za-z0-9_:=,.-]{1,128}", device):
         raise ValueError("explicit ALSA device required")
@@ -25,3 +25,4 @@ def close_process(process):
             process.wait(timeout=1)
     for stream in (process.stdin, process.stdout):
         if stream is not None: stream.close()
+

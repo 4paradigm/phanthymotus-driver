@@ -3,6 +3,7 @@ import sys
 import time
 import tempfile
 import unittest
+import json
 from pathlib import Path
 from queue import Empty, Queue
 from types import ModuleType, SimpleNamespace
@@ -26,6 +27,10 @@ def modules():
     return {"audio_msgs":pkg,"audio_msgs.msg":msg}
 
 class DeploymentTests(unittest.TestCase):
+    def test_workbench_audio_manifest_matches_speaker_card(self):
+        manifest = json.loads((DRIVER / "deploy/m20-audio.json").read_text(encoding="utf-8"))
+        self.assertEqual({"version": 1, "card": "speaker"}, manifest)
+
     def test_pro_speaker_opt_in_does_not_open_audio_during_assembly(self):
         config = yaml.safe_load((DRIVER / "config.yaml").read_text(encoding="utf-8"))
         config.update(model_variant="pro", battery={"enabled": False},
@@ -51,10 +56,12 @@ class DeploymentTests(unittest.TestCase):
         svc=yaml.safe_load((DRIVER/"deploy/alsa.override.yml").read_text())["services"]["deep-robotics-lynx-m20"]
         self.assertEqual(["/dev/snd:/dev/snd"],svc["devices"])
         self.assertEqual("true",svc["environment"]["M20_ALSA_PASSTHROUGH"])
-        with patch.dict("os.environ",{},clear=True),patch.object(device,"M20Nodes") as nodes:
-            with self.assertRaisesRegex(ValueError,"ALSA needs"):
-                device.build_plugins({"speaker":{"enabled":True},"audio":{"backend":"alsa"}},"test",None)
-        nodes.assert_not_called()
+        with patch.dict("os.environ",{},clear=True),patch.object(device,"M20Nodes", return_value=SimpleNamespace(is_pro=False, core=Mock(), robot=Mock(), close=Mock())) as nodes:
+            plugins = device.build_plugins({"speaker":{"enabled":True},"audio":{"backend":"alsa"},"battery":{"enabled":False}},"test",SimpleNamespace(executor_robot=Mock()))
+            speaker = next(plugin for plugin in plugins if isinstance(plugin, SpeakerPlugin))
+            self.assertEqual("error", speaker.dispatch("info", {})["state"])
+            self.assertIn("ALSA needs", speaker.dispatch("start", {"input_topic":"/test/audio"})["error"])
+        nodes.assert_called_once()
 
     def test_cancelled_alsa_start_does_not_launch_playback(self):
         from threading import Event
@@ -74,19 +81,14 @@ class DeploymentTests(unittest.TestCase):
                  patch.object(entry,"configure_body_dds"), patch.object(entry,"run_driver") as run:
                 entry.main()
             self.assertIsNone(run.call_args.kwargs["config"]["ros"]["core_domain_id"])
-    def test_image_builds_own_audio_message_package(self):
+    def test_image_uses_shared_audio_message_package(self):
         manifest = yaml.safe_load((DRIVER / "driver.yaml").read_text(encoding="utf-8"))
         self.assertNotIn("../../noetix/bumi/audio_msgs", manifest["build_context_extras"])
-        package = DRIVER / "resource/audio_msgs"
-        self.assertTrue((package / "msg/AudioChunk.msg").is_file())
-        self.assertEqual(
-            ["std_msgs/Header header", "string format", "uint8[] data"],
-            (package / "msg/AudioChunk.msg").read_text(encoding="utf-8").splitlines())
         docker = (DRIVER / "Dockerfile").read_text(encoding="utf-8")
-        self.assertIn("COPY resource/audio_msgs/ /lynx_m20_ws/src/audio_msgs/", docker)
-        self.assertIn("colcon build --packages-select drdds audio_msgs", docker)
+        self.assertNotIn("COPY resource/audio_msgs/", docker)
+        self.assertIn("colcon build --packages-select drdds", docker)
         self.assertIn("source /lynx_m20_ws/install/setup.bash", docker)
-        self.assertNotIn("source /ros_ws/", docker)
+        self.assertIn("source /ros_ws/install/setup.bash", docker)
 
     def test_service_contract(self):
         svc = yaml.safe_load((DRIVER/"deploy/service.yml").read_text())["deep-robotics-lynx-m20"]
@@ -239,3 +241,4 @@ class DeploymentTests(unittest.TestCase):
 
 if __name__=="__main__":
     unittest.main()
+

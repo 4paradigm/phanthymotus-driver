@@ -135,8 +135,8 @@ HIKMICRO TX sends raw G.711 bytes in the device's supported HTTP stream and retr
 a transient stream loss within the bounded retry policy. Stop releases the input
 subscription and playback lease. No microphone or other optional payload card
 is registered by this image. ALSA utilities and Requests are scoped to this image;
-the image builds its own minimal `resource/audio_msgs` package alongside drdds,
-removes temporary build/source/log artifacts, and sources that workspace at startup.
+`audio_msgs` comes from the shared `ros-base` workspace and is sourced at startup.
+The image removes temporary build, source and log artifacts from its own workspace.
 ALSA utilities add a small runtime dependency for the supported local `aplay`
 backend; their current M20 image installation is required by that optional path.
 
@@ -145,3 +145,9 @@ If the Core audio subscription command times out or receives an unexpected reply
 The current Driver process cannot confirm whether the Core child subscribed.
 Stop playback, inspect the audio channel state, then restart the Driver under the
 approved deployment procedure before starting a new audio subscription.
+
+`deploy/m20-audio.json` is the workbench deployment declaration. It is version 1 and
+its `card` value must match the live MCP card name (`speaker`). The workbench uses
+this declaration to select the approved M20 audio configuration; the file contains no
+credentials.
+
