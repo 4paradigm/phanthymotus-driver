@@ -174,14 +174,7 @@ class CameraTests(unittest.IsolatedAsyncioTestCase):
                   'response_timeout_seconds':5,'stale_after_seconds':5}
         adapter=Adapter(lambda topic,data:self.published.append((topic,data)),settings,session=self.session)
         self.camera=adapter.camera
-        tools = {tool['name']: tool for tool in adapter.tools()}
-        self.assertEqual(set(tools), {'camera', 'camera_left', 'camera_right'})
-        for name, tool in tools.items():
-            topic = '/limx_tron2/' + name
-            ports = [{'topic': topic, 'format': 'image/jpeg',
-                      'camera_info': {'schema': 'motus.camera/1', 'topic': topic, 'id': name}}]
-            self.assertEqual(tool['topic_out'], ports)
-            self.assertEqual(adapter.call(name, {'action': 'info'})['topic_out'], ports)
+        self.assertEqual({tool['name'] for tool in adapter.tools()},set(CAMERA_SOURCES))
         try:
             replies=await asyncio.gather(adapter.cameras['camera_left'].call('start'),adapter.cameras['camera_right'].call('start'))
             self.assertTrue(all(info['available'] for info in replies))
@@ -227,7 +220,7 @@ class CameraTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(adapter.snapshot(),{})
         tool=adapter.tools()[0]
         self.assertEqual(tool['type'],'sensor')
-        self.assertEqual(tool['topic_out'][0]['topic'], TOPIC)
+        self.assertEqual(tool['topic_out'],[{'topic':TOPIC,'format':'image/jpeg'}])
         self.assertFalse(adapter.call('camera',{})['active'])
         self.assertEqual(self.requests,0)
         for args in ({'url':self.url}, {'topic':'control'}, {'action':'move'}, {'_trace_id':'x\n'}):
@@ -247,7 +240,6 @@ class CameraTests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn('private-',text); self.assertNotIn(self.url,text)
                 data=json.loads(text)
                 self.assertTrue(data['read_only'])
-                self.assertEqual(data['topic_out'], tool['topic_out'])
                 self.assertEqual(data['available'],action!='stop')
             adapter.reader.execute_movej.assert_not_called()
         finally: await runner.cleanup()

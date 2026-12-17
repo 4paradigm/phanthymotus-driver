@@ -25,18 +25,17 @@ SERVO_UPPER = tuple(ARM_UPPER) + tuple(high for _, high in HEAD_RAD_LIMITS)
 STATE_TOPIC = '/limx_tron2/servo/state'
 # Cap both state publication and its read-only joint poll; retain receipt stamps.
 STATE_MAX_HZ = 20.0
+STATE_ACTIVE_PERIOD = 1 / STATE_MAX_HZ
+STATE_IDLE_PERIOD = .15
 
 DEFAULT_EXPECTED_HZ = 30.0
 MAX_HZ = 50.0
 OUTPUT_HZ = 300
 WATCHDOG_MS = 200
 DEFAULT_MAX_OBS_AGE_MS = 300
-MAX_OBS_AGE_MS = DEFAULT_MAX_OBS_AGE_MS
-# Upper bound for configurable observation age (10 s): accommodates remote
-# chunked VLA policies over WAN RTT (~100-300 ms) plus a 50-step 10 Hz action
-# chunk horizon (5000 ms) and inference/network jitter while keeping 300 ms as
-# the default for local policies.
-MAX_CONFIGURABLE_OBS_AGE_MS = 10000
+# orin-wifi -> wlcb-23: measured RTT ~133 ms + 150–400 ms inference +
+# 15 steps at 15 Hz (~1000 ms); 5 s includes jitter margin.
+MAX_CONFIGURABLE_OBS_AGE_MS = 5000
 MAX_FEEDBACK_AGE = .35
 MAX_OUTPUT_GAP = .05
 MAX_VELOCITY = .5  # rad/s, initial application envelope, not motor maximum
@@ -154,7 +153,7 @@ class ArmServoPlugin:
                     'description': f'Optional for config. Maximum accepted observation age in milliseconds (1–{MAX_CONFIGURABLE_OBS_AGE_MS}, default {DEFAULT_MAX_OBS_AGE_MS}). Raise for remote chunked VLA policies. Resume after changing this option.'}},
                 'required': ['action'],
                 'x-action-params': {
-                    'config': {'params': ['dry_run', 'max_obs_age_ms'], 'description': 'Configure dry_run (boolean) and/or max_obs_age_ms (1–10000 ms). Changing an option pauses output.'},
+                    'config': {'params': ['dry_run', 'max_obs_age_ms'], 'description': f'Configure dry_run (boolean) and/or max_obs_age_ms (1–{MAX_CONFIGURABLE_OBS_AGE_MS} ms). Changing an option pauses output.'},
                     'pause': {'params': [], 'description': 'Pause joint and gripper output and clear old targets while keeping the subscription.'},
                     'resume': {'params': [], 'description': 'Resume with fresh targets and interpolate from measured joint angles.'}},
                 'x-hooks': {'on_interrupt_motion': {'action': 'pause'}, 'on_interrupt_all': {'action': 'pause'}},
@@ -289,7 +288,7 @@ class ArmServoPlugin:
             last = time.monotonic()
             changed_at = last
             # Use the reader's existing exclusive writer and faster feedback lease.
-            with self.reader.pose_feedback(), self.reader.pose_servo({'motion_tool': self.PREFIX}) as token:
+            with self.reader.pose_feedback(STATE_ACTIVE_PERIOD), self.reader.pose_servo({'motion_tool': self.PREFIX}) as token:
                 self.gripper_task = asyncio.create_task(self._gripper_output(token))
                 while self.running and not self.paused and self.target is not None:
                     now = time.monotonic()
@@ -354,17 +353,18 @@ class ArmServoPlugin:
         pub = self.publisher
         if pub is None or not callable(getattr(pub, 'publish', None)):
             return False
-        publishers = getattr(pub, 'publishers', None)
-        if isinstance(publishers, dict) and STATE_TOPIC not in publishers:
-            return False
-        return True
+        return not hasattr(pub, 'has_topic') or pub.has_topic(STATE_TOPIC)
 
-    def _joint_state_feedback(self):
+    def _state_profile(self):
         profile = self.reader.configuration
         if profile.get('mode') != 'upper_limb' or profile.get('state') != 'identified':
             raise ValueError('loco_servo_arm仅支持已识别的DACH上肢构型')
         if not getattr(self.reader, 'connected', False):
             raise ValueError('机器人未连接')
+        return profile
+
+    def _joint_state_feedback(self):
+        profile = self._state_profile()
         sample = self.reader.sample('joint_state')
         data = skeleton_stream(sample, profile)
         age = sample.get('reception_age_seconds')
@@ -387,7 +387,7 @@ class ArmServoPlugin:
         return q16, int(received_at * 1000)
 
     async def _collect_state_payload(self):
-        self._joint_state_feedback()
+        self._state_profile()
         read_gripper = getattr(self.reader, 'read_gripper', None)
         if not callable(read_gripper):
             raise ValueError('夹爪状态读取接口不可用')
@@ -410,12 +410,11 @@ class ArmServoPlugin:
         }
 
     async def _state_loop(self):
-        # The single WebSocket reader also drains gripper replies during each joint poll.
-        period = 1.0 / STATE_MAX_HZ
-        with self.reader.pose_feedback(period) if self._can_publish_state() else nullcontext():
-            await self._publish_states(period)
+        # The output writer holds the shorter lease only while following a target.
+        with self.reader.pose_feedback(STATE_IDLE_PERIOD) if self._can_publish_state() else nullcontext():
+            await self._publish_states()
 
-    async def _publish_states(self, period):
+    async def _publish_states(self):
         while self.running:
             started = time.monotonic()
             try:
@@ -435,7 +434,13 @@ class ArmServoPlugin:
             except Exception as exc:
                 self.state_skipped += 1
                 self.state_last_error = str(exc) or type(exc).__name__
-            await asyncio.sleep(max(0.0, period - (time.monotonic() - started)))
+            # Notice the first target within one active tick without renewing the lease.
+            while self.running:
+                period = STATE_ACTIVE_PERIOD if self.target is not None else STATE_IDLE_PERIOD
+                remaining = started + period - time.monotonic()
+                if remaining <= 0:
+                    break
+                await asyncio.sleep(min(remaining, STATE_ACTIVE_PERIOD))
 
     async def _watchdog(self):
         while self.running:

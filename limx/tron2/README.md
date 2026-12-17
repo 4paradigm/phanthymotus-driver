@@ -223,9 +223,7 @@ camera、camera_left、camera_right使用三路独立中继和DDS topic。默认
 
 固定读取同一TRON2_ROBOT_URL主机HTTP59001：`/stream?topic=<表中厂家源>&quality=80&rotate=0`。左右腕使用现场ROS2发布并有连续有效帧的image_rect_raw，不将其他话题名称套用到这三路源。厂家的camera_service状态不是每路实时帧证据；话题存在/有发布者也不能代替实际帧验收。保留厂家left/right标识，现场可分别在对应镜头前放纸核对左右画面，不发运动命令。
 
-三路 RGB 的 `tools/list` 和 `info` 均在 `topic_out` 端口内声明 `camera_info`：`schema` 为 `motus.camera/1`，`topic` 与该输出话题一致，`id` 为上表卡名。支持此契约的 Core 可直接按卡名绑定 VLA 视角，无需填写 `camera_map`。这只标识端口，不提供相机标定。
-
-只接入三路RGB，不发布depth或逐帧metadata，不支持PTZ、录制或调用者指定URL/topic。原始JPEG不解码转码，复用既有aiohttp与ROS sensor_msgs/CompressedImage，声明image/jpeg供平台现有CameraRenderer显示。每路header.frame_id分别为tron2_head_camera、tron2_left_wrist_camera、tron2_right_wrist_camera；stamp是中继接收/发布时间，不是已验证的厂家测量时钟。原有Core和loopback domain42总线配置不变。
+只接入三路RGB，不发布depth/标定/metadata，不支持PTZ、录制或调用者指定URL/topic。原始JPEG不解码转码，复用既有aiohttp与ROS sensor_msgs/CompressedImage，声明image/jpeg供平台现有CameraRenderer显示。每路header.frame_id分别为tron2_head_camera、tron2_left_wrist_camera、tron2_right_wrist_camera；stamp是中继接收/发布时间，不是已验证的厂家测量时钟。原有Core和loopback domain42总线配置不变。
 
 每路限10fps（实际受厂家源影响）、4MiB/帧、宽高各≤4096；三路各自depth=1、best-effort/volatile，独立任务/连接/锁/代际标记。校验JPEG封装、头部尺寸、SOF/SOS分段，不宣称完整熵解码。拒绝非200、重定向、非MJPEG、压缩HTTP编码及非法帧。整帧限3秒，断流清空available/尺寸/接收时间并按1秒间隔重连；首次start限8秒且要求成功发布一帧，并发start共用该路连接，stop能中断该路等待。一路断流不会停止另外两路或机械臂任务。health.cameras独立列出各路状态，旧health.camera保留头部；普通关节就绪不受可选相机idle/断流影响。只启用相机时则要求所有已启用源可用。
 
@@ -248,7 +246,9 @@ sudo docker exec embodied-limx-tron2 /bin/bash -c 'source /opt/ros/humble/setup.
 
 - loco_leg：stand_up先进入STAND准备，再进入WALK平衡；sit_down先发零速度后请求折叠。完成依据发送后收到的厂家status。move参数vx为m/s、[-3,3]（正前负后），vyaw为deg/s、约±90（正左负右），duration为-1持续移动、0停止或0.1～60秒，默认2秒。无横移，结束另发约1秒零速度。start/stop是生命周期，不自动起立/坐下；需要停车用stop_move。不宣称精确距离、转角或物理停稳。
 - loco_servo_arm：将标准control/joint流接到输入口，motus.control/1、joint_position、18维目标，采用官方tron2_env启用头部的DEFAULT_LAYOUT_WITH_HEAD：索引0～6左臂(rad)、7左夹爪(0～1)、8～14右臂(rad)、15右夹爪(0～1)、16头部pitch(rad)、17头部yaw(rad)。消息包含seq、stamp_ms、obs_stamp_ms、ttl_ms、source、priority、mode、dof、values。时间戳为Unix毫秒。建议30Hz，最大50Hz；Driver从实测姿态插值，目标300Hz发送官方ServoJ。应用速度上限0.5rad/s、加速度1.5rad/s²，不是电机额定极限或硬实时保证。夹爪0表示闭合、1表示全开，按官方实现乘100并取整，独立发送request_set_limx_2fclaw_cmd（双侧速度100、夹持力50，无量纲）；ServoJ仍只发送16个关节角。夹爪输入应用步长与速度上限2归一化开口/秒；目标仅在变化时发送，最多跟随声明的expected_hz频率，等待ACK不阻塞关节输出；ACK不代表到位。原单侧gripper卡片的0～94开口限制保持原样，本流式接口按官方0～100协议执行。
-- 伺服生命周期start及已启动时info返回state=ready，stop返回state=idle；暂停状态由paused布尔字段表示，内部运行标志保持独立。`info` 同时返回 `state_topic` 和 `topic_out`。start 后即使尚无控制指令，状态任务也会使用只读快速关节轮询（上限20Hz，与夹爪应答共用单条 WebSocket；实际帧率取决于设备响应），不占用运动写入权；350ms 内的同一关节样本可重复发布，保留原接收时间。独立异步任务按上限20Hz在`/limx_tron2/servo/state`发布18维`state/joint`（与控制指令同序同单位，夹爪原值0～100除以100映射为0～1，`stamp_ms`取关节与夹爪本地接收Unix毫秒中的较旧值，任一通道缺失/过期/无效则跳过发布并在`info()`记录诊断计数和错误，不伪造0值或假时间戳；pause或dry_run期间保持发布，stop取消）。公开config动作接收dry_run布尔参数和/或max_obs_age_ms整数参数（1～10000ms，默认300ms，可在config.yaml或config动作中配置以适配远程分块VLA观测延迟），与configSchema一致；任一选项变化后暂停输出并重建descriptor/sink，需显式resume。伺服start仅订阅并启动状态发布；pause清空目标并暂停输出，resume接受新目标，stop释放订阅并停止状态发布。dry_run=true只校验、不发电机指令；切换空跑设置后需resume。200ms断流、目标过期停止后续输出。ServoJ无成功ACK，提交数不表示到位。双臂/头部/夹爪显式动作优先并暂停整路流，不自动回零。没有增加确认弹窗或持久保护文件。
+- 伺服生命周期：`start` 订阅目标并启动状态发布，`start` 和运行中的 `info` 返回 `state=ready`，`info` 同时返回 `state_topic` 和 `topic_out`。`pause` 清空目标并暂停输出，`paused` 表示暂停状态；`resume` 接受新目标。`stop` 释放订阅、停止状态发布并返回 `state=idle`。200ms 断流或目标过期时停止后续输出。ServoJ 无成功 ACK，提交数不表示到位。双臂、头部、夹爪显式动作优先并暂停整路流，不自动回零。
+- `state/joint`：启动后无需先发目标，待命、暂停或停流后按 0.15s 周期轮询关节并发布，输出活跃时按 0.05s 周期执行。实际频率受设备响应影响。18 维反馈与控制指令同序同单位，夹爪读数除以 100。与 `x-humanoid/tianyi2.0/servo.py` 一样，`stamp_ms` 是本机接收时间而非设备采样时间：夹爪 RPC 返回后取两路较早的 Unix 毫秒值；VLA 配置 `max_obs_age_ms` 时需额外预留约 1 RTT。关节反馈超过 350ms 或数据无效时跳过发布，`info` 提供诊断计数和错误。
+- `config` 可设置 `dry_run`（布尔值，空跑只校验、不发电机指令，仍发布状态）和/或 `max_obs_age_ms`（观测最大年龄，整数 1–5000ms，默认 300ms，也可在 `config.yaml` 中设置）。任一设置变化后暂停输出，需显式 `resume`。
 
 通用下肢入口使用厂家SIT/DAMPING/STAND/WALK状态。启动或重连后从实际反馈绑定当前机型、序列号与固件版本，不限定某台设备或固定版本。UNKNOW准备姿态采用机型级宽松折叠范围：膝关节索引3、8均在[-2.95,-2.0]rad，不限制髋关节和轮累计角；范围是应用判据而非厂家机械限位。有效且静止反馈首次匹配时记录本连接准备姿态，仅用于识别，不作运动目标；断线清除，下次连接重新采集。不会将任意开机姿态或摔倒状态自动标为准备。
 

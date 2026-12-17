@@ -86,8 +86,8 @@ class Adapter:
         self.motion.gripper_step = self.grippers['gripper_right'].execute_pose_step
         urls = settings.get('camera_urls', {})
         self.cameras = {name: CameraStream(urls.get(name, settings.get('camera_url', '') if name == 'camera' else ''),
-                                          publish, session, name=name)
-                        for name in CAMERA_SOURCES}
+                                          publish, session, topic=source[0])
+                        for name, source in CAMERA_SOURCES.items()}
         self.camera = self.cameras['camera']
         from arm_servo import ArmServoPlugin
         self.arm_servo = ArmServoPlugin(self, settings.get('loco_servo_arm', {}))
@@ -212,7 +212,7 @@ class Adapter:
                 'inputSchema': {'type': 'object', 'additionalProperties': False,
                     'properties': {'action': {'type': 'string', 'enum': ['info', 'start', 'stop']},
                                    **metadata_properties()}},
-                'topic_out': self.cameras[name].topic_out()})
+                'topic_out': [{'topic': CAMERA_SOURCES[name][0], 'format': 'image/jpeg'}]})
         for name in self.enabled:
             if name in ({'loco_servo_arm', 'loco_leg', 'arm_control', 'move_head', 'gripper', 'pose', 'head_visual_follow'} | set(GRIPPER_SIDES)) or name in CAMERA_SOURCES:
                 continue

@@ -78,10 +78,9 @@ async def read_frame(reader):
 
 
 class CameraStream:
-    def __init__(self, url, publish, session=None, name='camera'):
+    def __init__(self, url, publish, session=None, topic=TOPIC):
         self.url, self.publish, self.session = url, publish, session
-        self.name = name
-        self.topic = CAMERA_SOURCES[name][0]
+        self.topic = topic
         self.task = None
         self.active = False
         self.received_at = self.last_frame_at = None
@@ -94,10 +93,6 @@ class CameraStream:
         self.lock = None
         self.epoch = 0
 
-    def topic_out(self):
-        return [{'topic': self.topic, 'format': 'image/jpeg',
-                 'camera_info': {'schema': 'motus.camera/1', 'topic': self.topic, 'id': self.name}}]
-
     def info(self):
         age = None if self.last_frame_at is None else max(0, time.monotonic()-self.last_frame_at)
         available = self.active and age is not None and age < FRAME_TIMEOUT
@@ -108,7 +103,7 @@ class CameraStream:
                 'width': self.width, 'height': self.height, 'last_frame_bytes': self.frame_bytes,
                 'publish_fps_limit': 10, 'received_at': self.received_at,
                 'reception_age_seconds': age, 'measurement_time_verified': False,
-                'last_error': self.error, 'topic_out': self.topic_out()}
+                'last_error': self.error, 'topic_out': [{'topic': self.topic, 'format': 'image/jpeg'}]}
 
     async def call(self, action):
         if action == 'info':

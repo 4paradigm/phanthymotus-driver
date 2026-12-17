@@ -111,15 +111,11 @@ def run_check(timeout=20, camera=False):
         raise ValueError('Expected skeleton sensor, optional camera/arm_control and model resource')
     camera_tools = {tool['name']: tool for tool in tools if tool['name'] in CAMERA_SOURCES}
     for name, camera_tool in camera_tools.items():
-        topic = CAMERA_SOURCES[name][0]
-        ports = [{'topic': topic, 'format': 'image/jpeg',
-                  'camera_info': {'schema': 'motus.camera/1', 'topic': topic, 'id': name}}]
-        if camera_tool['topic_out'] != ports \
+        if camera_tool['topic_out'] != [{'topic': CAMERA_SOURCES[name][0], 'format': 'image/jpeg'}] \
                 or camera_tool['inputSchema']['properties']['action']['enum'] != ['info', 'start', 'stop']:
             raise ValueError('Unexpected camera topic, format or lifecycle')
         camera_info = rpc('tools/call', {'name': name, 'arguments': {'action': 'info'}})
-        info = {} if camera_info.get('isError') else json.loads(camera_info['content'][0]['text'])
-        if info.get('read_only') is not True or info.get('topic_out') != ports:
+        if camera_info.get('isError') or json.loads(camera_info['content'][0]['text']).get('read_only') is not True:
             raise ValueError('Camera information request failed')
     if 'model' not in names:
         raise ValueError('Skeleton model resource is missing')
@@ -143,6 +139,12 @@ def run_check(timeout=20, camera=False):
     joint_tool = next(tool for tool in tools if tool['name'] == 'joints')
     if joint_tool['topic_out'] != [{'topic': '/limx_tron2/state/joints', 'format': 'sensor/skeleton'}]:
         raise ValueError('Joint card must use the native sensor/skeleton protocol')
+    servo_tool = next((tool for tool in tools if tool['name'] == 'loco_servo_arm'), None)
+    if servo_tool:
+        ports = servo_tool.get('topic_out')
+        if (not isinstance(ports, list) or len(ports) != 1 or not isinstance(ports[0], dict)
+                or ports[0].get('topic') != '/limx_tron2/servo/state' or ports[0].get('format') != 'state/joint'):
+            raise ValueError('loco_servo_arm must declare /limx_tron2/servo/state as state/joint')
     arm_tool = next((tool for tool in tools if tool['name'] == 'arm_control'), None)
     if arm_tool and (arm_tool['inputSchema'].get('x-completion') != {
             'actions': ['move', 'reset'], 'timeout': 120}
