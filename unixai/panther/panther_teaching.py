@@ -13,7 +13,6 @@ from teleop_trajectory import JOINT_NAMES, MAX_BYTES, SCHEMA as RECORDING_SCHEMA
 
 
 class PantherTeachingAdapter:
-    language = "zh"
     title = "Panther Pro · 双臂"
     HINT = "请确认双臂和夹爪的运动路径无障碍。机器人会先缓慢移动到起点，再回放录制动作。"
     CHECKS = (("feedback", "双臂反馈"), ("model", "关节模型与限位"),
@@ -24,7 +23,7 @@ class PantherTeachingAdapter:
         "waiting_input": "已连接，等待 PICO 输入。",
         "input_stale": "输入超时（超过 300 毫秒），已自动暂停。",
     }
-    CALIBRATE = "松开双手握键，同时按住 X+A 一秒完成标定。"
+    CALIBRATE = "松开双手握键，同时按住 X+A 一秒完成标定。接通遥操后移动扳机，才会控制对应夹爪。"
 
     presentation = {
         "normalized_grippers": True,
@@ -41,12 +40,13 @@ class PantherTeachingAdapter:
         self.control = control
         self.ticket = None
         self.generation = None
+        self.session_id = None
 
     def stop(self):
         return self.control.stop()
 
-    def record_session(self, session_id):
-        result, self.ticket = self.control.begin_teaching_recording(self.generation, session_id)
+    def record(self):
+        result, self.ticket = self.control.begin_teaching_recording(self.generation, self.session_id)
         return result
 
     def finish(self):
@@ -80,12 +80,15 @@ class PantherTeachingAdapter:
 
     def info(self):
         value = self.control.info()
+        # The shared workbench validates this snapshot under the teaching lock
+        # before record(). The controller rechecks both IDs under its own lock.
+        self.session_id = value["operator_session_id"]
         rec = value["recording"] or {}
         prepare = not (rec.get("recording") or rec.get("stopping") or value["replay_active"]
                        or value["controller_switch_pending"])
         return {
             "authority_released": value["authority_released"],
-            "session_id": value["operator_session_id"],
+            "session_id": self.session_id,
             "state": "teleop" if value["binding"] else value["state"],
             "can_prepare": prepare, "busy": not prepare or value["mapped"],
             "can_record": value["can_record"], "mapped": value["mapped"],

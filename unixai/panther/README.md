@@ -450,6 +450,9 @@ or replay. The Canvas form exposes the same trajectory actions as G1.
 1. In a live project, lower both sets of arms, release both grips, then hold
    left `X` and right `A` for one second to calibrate.
 2. Select `record_start`, then squeeze both grips to demonstrate the motion.
+   Each gripper keeps its current state on engagement or resume. Move the
+   corresponding trigger by at least 0.03 of its normalized range after
+   engagement to send the first command. Untouched sides send no command.
    Releasing either grip adds a pause. Use `record_stop` to save the trajectory.
 3. Release both grips and hold left `Y` and right `B` for one second to hand
    back control. `recordings` lists saved files. Use `inspect` for the timeline

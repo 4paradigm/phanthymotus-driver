@@ -47,7 +47,7 @@ footer {position:fixed;bottom:0;left:0;right:0;display:flex;align-items:center;j
   </section>
   <section id="save" hidden>
     <div id="skill-form" class="layout"><div class="panel"><h2 class="section-title">保存为技能</h2><label class="field"><span>技能名称</span><input id="skill-name" maxlength="100" placeholder="例如：零件放入托盘"></label><label class="field" style="margin-bottom:0"><span>使用条件</span><textarea id="skill-conditions" maxlength="1000" placeholder="例如：零件和托盘位置固定，双臂已恢复录制起点。"></textarea></label></div><aside class="panel soft"><div class="aside-block"><h3 class="success">✓ 试运行与效果已确认</h3></div><div id="compatibility-panel" class="aside-block" hidden><h3>适用设备</h3><p id="compatibility-label"></p><p class="note">型号与完整动作会一起保存在动作包中。</p></div><div id="save-auto-row" class="aside-block" hidden><label class="effect"><input id="save-auto-execute" type="checkbox"><span>保存后允许自动执行</span></label><p id="save-auto-hint" class="note"></p></div><div class="aside-block"><h3>以后可以这样说</h3><span id="phrase-preview" class="phrase">填写技能名称</span><p class="note">保存后加入现有技能库。</p></div></aside></div>
-    <div id="confirmation-result" class="panel saved" role="status" hidden><div class="saved-mark">✓</div><h2>技能已保存</h2><p id="saved-hint" class="muted"></p><span id="saved-phrase" class="phrase"></span><label class="field" style="margin-top:18px"><span>ASSET_ID（预览、运行和导出时使用）</span><input id="saved-asset-id" readonly aria-label="已保存技能的 ASSET_ID"></label><p class="note">可在现有技能列表中查看和管理。</p><button id="another-btn" class="link">重新录制</button></div>
+    <div id="confirmation-result" class="panel saved" role="status" hidden><div class="saved-mark">✓</div><h2>技能已保存</h2><p id="saved-hint" class="muted"></p><span id="saved-phrase" class="phrase"></span><label class="field" style="margin-top:18px"><span>ASSET_ID（预览、运行和导出时使用）</span><input id="saved-asset-id" readonly aria-label="已保存技能的 ASSET_ID"></label><p class="note">可在现有技能列表中查看和管理。</p></div>
   </section>
       <details id="existing" class="details-card"><summary>使用已有录制</summary><div class="load"><select id="recordings" aria-label="选择已有录制"><option value="">选择完整录制…</option></select><button id="load-btn">载入</button></div></details>
       <details id="pending-drafts" class="details-card"><summary>待验证动作</summary><div class="load"><select id="drafts" aria-label="选择待验证动作"><option value="">暂无待验证动作</option></select><button id="open-draft-btn" disabled>继续验证</button></div></details>
@@ -280,7 +280,6 @@ footer {position:fixed;bottom:0;left:0;right:0;display:flex;align-items:center;j
     $('saved-phrase').textContent=`“${draft.imported.metadata.name}”`;
   });
   $('again-btn').onclick=()=>act(async()=>{reset(await call('new'));setStage(0);showChecks();});
-  $('another-btn').onclick=$('again-btn').onclick;
   $('back-btn').onclick=()=>{setStage(stage===3?2:0);if(stage===0)showChecks();};
   $('effect').onchange=()=>{approvedTrial=$('effect').checked?draft.trial?.action_id:null;render();};
   $('to-save-btn').onclick=()=>setStage(3);$('scrub').oninput=scrub;

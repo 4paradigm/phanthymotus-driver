@@ -300,6 +300,7 @@ class TeleopControlPlugin:
         self._last_step_ns: int | None = None
         self._timing = _TeleopTiming()
         self._last_feedback_ns = 0
+        self._trigger_baseline: dict[str, float] = {}
         self._last_gripper_cmd: dict[str, tuple[float, float]] = {}
         self._preparing = False
         self._authority_reserved = False
@@ -392,7 +393,7 @@ class TeleopControlPlugin:
             "description": (
                 "Panther PICO dual-arm teleoperation. Connect teleop_device to teleop_control in Canvas. "
                 "Connect the paired headset and wait for live input. Lower both arms, release both grips and hold X+A for one second to calibrate. "
-                "Release the buttons and squeeze both grips to follow the controllers. The triggers control the grippers. "
+                "Release the buttons and squeeze both grips to follow the controllers. After engagement, move each trigger to control its gripper. "
                 "Release either grip to pause. Release both grips and hold Y+B for one second to reset calibration and return control. "
                 "Recording and playback require live mode. Finish recording and release teleoperation control before playback."
             ),
@@ -862,6 +863,7 @@ class TeleopControlPlugin:
                         raise ValueError("cannot change gripper settings during recording")
                     if self._authority_reserved:
                         self.device.teleop_set_gripper_enabled(mode == "live" and gripper)
+                    self._trigger_baseline.clear()
                     self._last_gripper_cmd.clear()
                 if (mode, scale, gripper) != (self._mode, self._position_scale, self._enable_gripper):
                     self._generation += 1
@@ -1111,6 +1113,7 @@ class TeleopControlPlugin:
         self.mapping.calibrate(frame, (left_pose, right_pose))
         self._mapping_epochs = frame["connection_epoch"], frame["space_epoch"]
         self._needs_calibration = False
+        self._last_gripper_cmd.clear()
         self._operator_session_id = secrets.token_hex(16)
         self._cmd_q = {"left": left_q.copy(), "right": right_q.copy()}
         self._nominal_q = {"left": left_q.copy(), "right": right_q.copy()}
@@ -1146,6 +1149,11 @@ class TeleopControlPlugin:
         now = time.monotonic()
         for side in ("left", "right"):
             target = float(min(1.0, max(0.0, frame[side]["trigger"])))
+            # A resting trigger is not an open command. Each side needs its
+            # own movement after engagement, resume or gripper re-enable.
+            baseline = self._trigger_baseline.setdefault(side, target)
+            if abs(target - baseline) < GRIPPER_DEADBAND:
+                continue
             prev = self._last_gripper_cmd.get(side)
             if prev is not None:
                 prev_pos, prev_t = prev
@@ -1153,6 +1161,7 @@ class TeleopControlPlugin:
                     continue
             self.device.teleop_publish_gripper(side, target)
             self._last_gripper_cmd[side] = (target, now)
+            self._trigger_baseline[side] = target
 
     def _pause_recording(self, stamp):
         if self._recorder:
@@ -1329,6 +1338,8 @@ class TeleopControlPlugin:
             self._last_delta = steps
             self._cmd_q = next_q
             self._last_step_ns = now_ns
+            if self._state != "active":
+                self._trigger_baseline.clear()
             self._state, self._reason = "active", None
             self._applied_sequence += 1
 

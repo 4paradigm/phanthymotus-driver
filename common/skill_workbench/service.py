@@ -57,20 +57,6 @@ def read_execution_policy(tool, instance_id, device_binding, asset_id, asset_bin
         connection.close()
 
 
-# Catalog keys include literal fragments of JS template strings. Keep en.json in sync.
-WORKBENCH_MESSAGE = re.compile(r"""[^<>"'`{}\n]*[一-鿿][^<>"'`{}\n]*""")
-
-
-def workbench_html(language):
-    html = Path(__file__).with_name("workbench.html").read_text(encoding="utf-8")
-    if language != "en":
-        return html
-    translations = json.loads(Path(__file__).with_name("en.json").read_text(encoding="utf-8"))
-    # Keep the page usable if a new message precedes its translation.
-    html = WORKBENCH_MESSAGE.sub(lambda m: translations.get(m[0], m[0]), html)
-    return html.replace('lang="zh"', 'lang="en"').replace('lang="zh-CN"', 'lang="en"')
-
-
 class TeachingPlugin:
     def __init__(self, adapter, directory, name):
         self.adapter, self.directory, self.name = adapter, Path(directory), name
@@ -435,7 +421,7 @@ class TeachingPlugin:
         if action == "stop":
             return self.adapter.stop()
         if action == "ui":
-            return {"protocol": PROTOCOL, "html": workbench_html(getattr(self.adapter, "language", "zh"))}
+            return {"protocol": PROTOCOL, "html": Path(__file__).with_name("workbench.html").read_text(encoding="utf-8")}
         with self.lock:
             if action == 'execution_binding':
                 return self._execution_binding(args.get('asset_id', ''))
@@ -565,10 +551,7 @@ class TeachingPlugin:
                     draft["teleop_id"] = status["session_id"]
                 if not draft.get("teleop_id") or status.get("session_id") != draft["teleop_id"]:
                     raise ValueError("start_teaching_teleop_first")
-                if hasattr(self.adapter, "record_session"):
-                    result = self.adapter.record_session(draft["teleop_id"])
-                else:
-                    result = self.adapter.record()
+                result = self.adapter.record()
                 self.record_started = time.monotonic()
                 draft["trial"] = None
                 return result

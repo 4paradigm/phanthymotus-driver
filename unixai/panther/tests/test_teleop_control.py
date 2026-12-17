@@ -341,6 +341,7 @@ class TestPantherTeleopTrajectory(unittest.TestCase):
 
     def record(self, plugin):
         self.calibrate(plugin)
+        self.send(plugin, left_grip=0.9, right_grip=0.9)
         self.assertTrue(plugin.dispatch("record_start")["recording"])
         for step in range(1, 4):
             self.send(plugin, left_grip=0.9, right_grip=0.9, left_trigger=0.75, right_trigger=0.25,
@@ -492,6 +493,34 @@ class TestPantherTeleopTrajectory(unittest.TestCase):
         self.assertEqual(stats["reused_input_ticks"], 4)
         self.assertEqual(stats["pause_counts"], {})
 
+    def test_first_active_tick_and_resume_do_not_command_grippers(self):
+        plugin, device = self.make_plugin()
+        self.calibrate(plugin)
+        grips = dict(left_grip=1, right_grip=1)
+        self.send(plugin, **grips, right_trigger=0.6)
+        self.send(plugin, **grips, left_trigger=0.01, right_trigger=0.61)
+        self.assertEqual(device.gripper_cmds, [])
+        self.send(plugin, **grips, left_trigger=0.4, right_trigger=0.6)
+        self.assertEqual(device.gripper_cmds, [("left", 0.4)])
+        self.send(plugin)
+        self.send(plugin, **grips)
+        self.send(plugin, **grips)
+        self.assertEqual(device.gripper_cmds, [("left", 0.4)])
+        self.send(plugin, **grips, right_trigger=0.7)
+        self.assertEqual(device.gripper_cmds[-1], ("right", 0.7))
+        self.assertEqual(len(device.gripper_cmds), 2)
+
+    def test_untouched_grippers_are_absent_from_recording(self):
+        plugin, device = self.make_plugin()
+        self.calibrate(plugin)
+        self.assertTrue(plugin.dispatch("record_start")["recording"])
+        for _ in range(3):
+            self.send(plugin, left_grip=1, right_grip=1)
+        clip = plugin.dispatch("inspect", {"filename": self.finish(plugin)})
+        self.assertTrue(clip["preview"])
+        self.assertTrue(all(frame["grippers"] == {} for frame in clip["preview"]))
+        self.assertEqual(device.gripper_cmds, [])
+
     def test_input_expiring_during_ik_cannot_reach_arms_or_grippers(self):
         plugin, device = self.make_plugin()
         self.calibrate(plugin)
@@ -507,7 +536,7 @@ class TestPantherTeleopTrajectory(unittest.TestCase):
         with mock.patch.object(kin, "solve_ik", side_effect=slow_solve):
             self.send(plugin, **grips, left_trigger=0.9)
         self.assertEqual(len(device.arm_cmds), 1)
-        self.assertEqual(len(device.gripper_cmds), 2)
+        self.assertEqual(device.gripper_cmds, [])
         stats = plugin.info()["timing"]
         self.assertEqual(stats["ik_cost_max_ms"], 320)
         self.assertEqual(stats["pause_counts"], {"input_stale": 1})
@@ -519,6 +548,7 @@ class TestPantherTeleopTrajectory(unittest.TestCase):
         self.calibrate(control)
         self.assertTrue(card.dispatch("check", {})["ready"])
         draft = {"draft_id": card.dispatch("new", {})["id"]}
+        self.send(control, left_grip=1, right_grip=1)
         card.dispatch("record", draft)
         for offset in (0.001, 0.002, 0.003):
             self.send(control, left_grip=1, right_grip=1, left_trigger=0.25,
@@ -555,30 +585,23 @@ class TestPantherTeleopTrajectory(unittest.TestCase):
         self.assertFalse(bundle.dispatch("panther_teaching", {"action": "check"})["ready"])
         self.assertEqual(device.prepared_live, [])
 
-    def test_workbench_english_catalog_covers_all_template_messages(self):
-        from common.skill_workbench import service
+    def test_record_rechecks_validated_session_before_start(self):
+        from panther_teaching import PantherTeaching
+        control, _ = self.make_plugin()
+        self.calibrate(control)
+        card = PantherTeaching(control)
+        draft = card.dispatch("new", {})
+        begin = control.begin_teaching_recording
 
-        root = Path(service.__file__).parent
-        source = (root / "workbench.html").read_text(encoding="utf-8")
-        translations = json.loads((root / "en.json").read_text(encoding="utf-8"))
-        messages = set(service.WORKBENCH_MESSAGE.findall(source))
-        self.assertTrue(messages)
-        self.assertEqual(messages - translations.keys(), set())
-        self.assertEqual(service.workbench_html("zh"), source)
-        self.assertNotRegex(service.workbench_html("en"), r"[\u3400-\u9fff]")
+        def switch_session(generation, session_id):
+            self.assertEqual(session_id, control.info()["operator_session_id"])
+            control._operator_session_id = "different-session"
+            return begin(generation, session_id)
 
-    def test_workbench_missing_translation_keeps_only_untranslated_message(self):
-        from common.skill_workbench import service
-
-        root = Path(service.__file__).parent
-        translations = json.loads((root / "en.json").read_text(encoding="utf-8"))
-        translations.pop("设备检查")
-        with mock.patch.object(service.json, "loads", return_value=translations):
-            html = service.workbench_html("en")
-        self.assertIn('lang="en"', html)
-        self.assertIn("设备检查", html)
-        self.assertIn("Device checks", html)
-        self.assertNotIn("设备与前置条件", html)
+        with mock.patch.object(control, "begin_teaching_recording", side_effect=switch_session):
+            with self.assertRaisesRegex(ValueError, "teaching_session_changed"):
+                card.dispatch("record", {"draft_id": draft["id"]})
+        self.assertIsNone(control._recorder)
 
     def test_teaching_schema_covers_every_action_and_both_replay_completions(self):
         from panther_teaching import PantherTeaching
@@ -922,7 +945,7 @@ class TestPantherTeleopTrajectory(unittest.TestCase):
         preview = controller.dispatch("inspect", {"filename": filename})
         self.assertEqual(len(preview["joint_names"]), 16)
         self.assertEqual([pose["kind"] for pose in preview["preview"]], ["target", "target", "target", "hold", "target"])
-        self.assertEqual([pose["target_q"] for pose in preview["preview"] if pose["kind"] == "target"], device.arm_cmds)
+        self.assertEqual([pose["target_q"] for pose in preview["preview"] if pose["kind"] == "target"], device.arm_cmds[1:])
         self.assertEqual(preview["preview"][0]["grippers"], {"left": 0.75, "right": 0.25})
         self.assertEqual(controller.dispatch("start_difference", {"filename": filename})["current_q"], device.q16)
         controller.stop()
@@ -1326,8 +1349,8 @@ class TestPantherTeleopControl(unittest.TestCase):
                 right_pos=(0.2 + dx, -0.25, 1.0),
                 left_grip=0.9,
                 right_grip=0.9,
-                left_trigger=0.8,
-                right_trigger=0.4,
+                left_trigger=0.8 if step_idx else 0.0,
+                right_trigger=0.4 if step_idx else 0.0,
             )
             self.assertTrue(plugin.receive(frame))
             plugin.step()
