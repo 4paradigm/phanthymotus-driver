@@ -281,7 +281,7 @@ class Adapter:
     def call(self, name, args):
         allowed = {'action', 'instance_id', '_trace_id'}
         if name == 'loco_servo_arm':
-            allowed |= {'input_topic', 'input_topics', 'dry_run'}
+            allowed |= {'input_topic', 'input_topics', 'dry_run', 'max_obs_age_ms'}
         if name == 'head_visual_follow':
             allowed |= {'input_topic','input_topics','non_follow_action','speed'}
         if name == 'loco_leg':allowed |= {'vx','vy','vyaw','duration'}

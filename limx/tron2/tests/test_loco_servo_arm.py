@@ -8,7 +8,11 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock
 
-from arm_servo import ArmServoPlugin, Limiter, build_descriptor, MAX_VELOCITY, MAX_ACCELERATION, CONTROL_JOINT_NAMES
+from arm_servo import (
+    ArmServoPlugin, Limiter, build_descriptor, MAX_VELOCITY, MAX_ACCELERATION,
+    CONTROL_JOINT_NAMES, STATE_TOPIC, STATE_MAX_HZ,
+    DEFAULT_MAX_OBS_AGE_MS, MAX_OBS_AGE_MS, MAX_CONFIGURABLE_OBS_AGE_MS,
+)
 from common.control import parse_descriptor
 from reset import ARM_NAMES
 from skeleton import JOINT_NAMES
@@ -117,8 +121,39 @@ class ContractTests(unittest.TestCase):
         t = plugin().get_tool()
         self.assertFalse(t['multiInstance'])
         self.assertEqual(t['topic_in'][0]['format'], 'control/joint')
+        self.assertEqual(t['topic_out'], [{
+            'topic': STATE_TOPIC,
+            'format': 'state/joint',
+            'desc': '18 维本体状态（左臂7+左夹爪1+右臂7+右夹爪1+头部2），与控制指令同序同单位',
+        }])
+        self.assertEqual(STATE_TOPIC, '/limx_tron2/servo/state')
+        self.assertGreaterEqual(STATE_MAX_HZ, 10.0)
+        self.assertLessEqual(STATE_MAX_HZ, 20.0)
+        self.assertEqual(DEFAULT_MAX_OBS_AGE_MS, 300)
+        self.assertEqual(MAX_OBS_AGE_MS, 300)
+        self.assertEqual(MAX_CONFIGURABLE_OBS_AGE_MS, 10000)
+        self.assertEqual(d.max_obs_age_ms, 300)
         self.assertEqual(set(t['inputSchema']['x-action-params']), {'pause', 'resume', 'config'})
+        self.assertEqual(t['inputSchema']['x-action-params']['config']['params'], ['dry_run', 'max_obs_age_ms'])
+        self.assertEqual(t['configSchema']['properties']['max_obs_age_ms']['default'], 300)
+        self.assertEqual(t['configSchema']['properties']['max_obs_age_ms']['maximum'], 10000)
         self.assertIsNone(build_descriptor()['force_torque'])
+
+    def test_max_obs_age_ms_validation_in_descriptor_and_init(self):
+        self.assertEqual(build_descriptor(30, 6000)['rate']['max_obs_age_ms'], 6000)
+        self.assertEqual(build_descriptor(30, 6000.0)['rate']['max_obs_age_ms'], 6000)
+        self.assertEqual(build_descriptor(30, 1)['rate']['max_obs_age_ms'], 1)
+        self.assertEqual(build_descriptor(30, 10000)['rate']['max_obs_age_ms'], 10000)
+        adapter = SimpleNamespace(reader=Reader(), motion=SimpleNamespace(active=None),
+            head=SimpleNamespace(active=None), follow_runtime=None)
+        self.assertEqual(ArmServoPlugin(adapter, {'max_obs_age_ms': 6000}).max_obs_age_ms, 6000)
+        self.assertEqual(ArmServoPlugin(adapter).max_obs_age_ms, 300)
+        for bad in (True, False, 0, -1, -300, 0.5, 1500.5, float('nan'), float('inf'), float('-inf'), 10001, '300', None):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    build_descriptor(30, bad)
+                with self.assertRaises(ValueError):
+                    ArmServoPlugin(adapter, {'max_obs_age_ms': bad})
 
     def test_first_target_and_reversal_slew_are_bounded(self):
         limiter = Limiter([0.] * 16)
@@ -353,15 +388,37 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
             schema = card['inputSchema']
             self.assertIn('config', schema['properties']['action']['enum'])
             self.assertEqual(schema['properties']['dry_run']['type'], 'boolean')
-            self.assertEqual(schema['x-action-params']['config']['params'], ['dry_run'])
+            self.assertEqual(schema['properties']['max_obs_age_ms']['type'], 'integer')
+            self.assertEqual(schema['properties']['max_obs_age_ms']['default'], 300)
+            self.assertEqual(schema['properties']['max_obs_age_ms']['maximum'], 10000)
+            self.assertEqual(schema['x-action-params']['config']['params'], ['dry_run', 'max_obs_age_ms'])
+            self.assertEqual(card['topic_out'][0]['topic'], STATE_TOPIC)
+            self.assertEqual(card['topic_out'][0]['format'], 'state/joint')
             error, result = await call(action='start', input_topic='/test/public_servo')
             self.assertFalse(error); self.assertEqual(result['state'], 'ready')
             error, result = await call(action='info')
             self.assertFalse(error); self.assertEqual(result['state'], 'ready')
+            self.assertEqual(result['max_obs_age_ms'], 300)
+            error, result = await call(action='config')
+            self.assertTrue(error)
             for value in (None, 'true', 1):
                 error, result = await call(action='config', dry_run=value)
                 self.assertTrue(error)
                 self.assertFalse(a.arm_servo.dry_run)
+            for value in (None, True, False, 0, -5, 10001, '6000'):
+                error, result = await call(action='config', max_obs_age_ms=value)
+                self.assertTrue(error)
+                self.assertEqual(a.arm_servo.max_obs_age_ms, 300)
+            # Atomic validation: invalid max_obs_age_ms must not mutate dry_run or pause.
+            error, result = await call(action='config', dry_run=True, max_obs_age_ms=0)
+            self.assertTrue(error)
+            self.assertFalse(a.arm_servo.dry_run)
+            self.assertEqual(a.arm_servo.max_obs_age_ms, 300)
+            self.assertFalse(a.arm_servo.paused)
+            error, result = await call(action='config', max_obs_age_ms=6000)
+            self.assertFalse(error); self.assertEqual(result['max_obs_age_ms'], 6000)
+            self.assertEqual(result['control_interface']['rate']['max_obs_age_ms'], 6000)
+            self.assertTrue(result['paused']); self.assertEqual(result['state'], 'ready')
             error, result = await call(action='config', dry_run=True)
             self.assertFalse(error); self.assertTrue(result['dry_run'])
             self.assertTrue(result['paused']); self.assertEqual(result['state'], 'ready')
@@ -609,6 +666,239 @@ class PrivateDdsPacketTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await card.close()
             bus.close()
+
+
+class StateBus(Bus):
+    def __init__(self, topics=(STATE_TOPIC,)):
+        self.publishers = {topic: object() for topic in topics}
+        self.published = []
+
+    def publish(self, topic, data):
+        self.published.append((topic, json.loads(json.dumps(data, allow_nan=False))))
+
+
+class StateReader(Reader):
+    def __init__(self):
+        super().__init__()
+        self.joint_rx = None
+        self.joint_available = True
+        self.gripper_reply = {
+            'result': 'success',
+            'left_opening': 25, 'left_speed': 0, 'left_force': 50,
+            'right_opening': 75, 'right_speed': 0, 'right_force': 50,
+            'timestamp': 123456,
+        }
+        self.gripper_error = None
+        self.gripper_delay = 0.0
+
+    def sample(self, name):
+        base = super().sample(name)
+        if name == 'joint_state':
+            base['available'] = self.joint_available
+            if self.joint_rx is not None:
+                base['received_at'] = self.joint_rx
+        return base
+
+    async def read_gripper(self):
+        if self.gripper_delay:
+            await asyncio.sleep(self.gripper_delay)
+        if self.gripper_error is not None:
+            raise self.gripper_error
+        return dict(self.gripper_reply)
+
+
+class StateAndObsAgeTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.reader = StateReader()
+        self.adapter = SimpleNamespace(reader=self.reader, motion=SimpleNamespace(active=None),
+            head=SimpleNamespace(active=None), follow_runtime=None)
+        self.card = ArmServoPlugin(self.adapter, {'dry_run': False})
+        self.bus = StateBus()
+        self.card.publisher = self.bus
+
+    async def asyncTearDown(self):
+        await self.card.close()
+
+    async def test_state_payload_order_gripper_inverse_and_oldest_stamp(self):
+        from unittest.mock import patch
+        self.reader.q = [round(0.01 * (i + 1), 3) for i in range(16)]
+        self.reader.gripper_reply.update(left_opening=20, right_opening=80)
+        # Joint older than gripper -> stamp_ms equals joint reception ms.
+        self.reader.joint_rx = 1700000001.100
+        with patch('gripper.time.time', return_value=1700000001.250):
+            payload = await self.card._collect_state_payload()
+        self.assertEqual(payload['schema'], 'motus.control/1')
+        self.assertEqual(payload['kind'], 'joint_state')
+        self.assertEqual(payload['dof'], 18)
+        self.assertEqual(payload['joint_names'], list(CONTROL_JOINT_NAMES))
+        self.assertEqual(len(payload['values']), 18)
+        self.assertEqual(payload['values'][:7], self.reader.q[:7])
+        self.assertAlmostEqual(payload['values'][7], 0.20, places=6)
+        self.assertEqual(payload['values'][8:15], self.reader.q[7:14])
+        self.assertAlmostEqual(payload['values'][15], 0.80, places=6)
+        self.assertEqual(payload['values'][16:18], self.reader.q[14:16])
+        self.assertEqual(payload['stamp_ms'], 1700000001100)
+        self.assertIsInstance(payload['stamp_ms'], int)
+
+        # Gripper older than joint -> stamp_ms equals gripper reception ms (never "now").
+        self.reader.joint_rx = 1700000001.500
+        self.reader.gripper_reply.update(left_opening=0, right_opening=100)
+        with patch('gripper.time.time', return_value=1700000001.200):
+            payload = await self.card._collect_state_payload()
+        self.assertAlmostEqual(payload['values'][7], 0.0, places=6)
+        self.assertAlmostEqual(payload['values'][15], 1.0, places=6)
+        self.assertEqual(payload['stamp_ms'], 1700000001200)
+
+    async def test_state_loop_publishes_while_idle_paused_dry_run_and_stops_cleanly(self):
+        self.card.dry_run = True
+        await self.card.call({'action': 'start', 'input_topic': '/test/control'})
+        deadline = time.monotonic() + 1.0
+        while self.card.state_published < 1 and time.monotonic() < deadline:
+            await asyncio.sleep(.01)
+        self.assertGreaterEqual(self.card.state_published, 1)
+        topic, payload = self.bus.published[-1]
+        self.assertEqual(topic, STATE_TOPIC)
+        self.assertEqual(payload['dof'], 18)
+        self.assertEqual(payload['joint_names'], list(CONTROL_JOINT_NAMES))
+        self.assertAlmostEqual(payload['values'][7], 0.25, places=6)
+        self.assertAlmostEqual(payload['values'][15], 0.75, places=6)
+        self.assertIsNone(self.card.info()['state_last_error'])
+        self.assertEqual(self.card.info()['state_published'], self.card.state_published)
+
+        # Pausing must keep publishing proprioception for VLA.
+        await self.card.call({'action': 'pause'})
+        self.assertTrue(self.card.paused)
+        before_pause = self.card.state_published
+        deadline = time.monotonic() + 1.0
+        while self.card.state_published <= before_pause and time.monotonic() < deadline:
+            await asyncio.sleep(.01)
+        self.assertGreater(self.card.state_published, before_pause)
+
+        # Stopping cancels the state loop cleanly; no further publishes occur.
+        await self.card.call({'action': 'stop'})
+        self.assertIsNone(self.card.state_task)
+        count = len(self.bus.published)
+        await asyncio.sleep(.08)
+        self.assertEqual(len(self.bus.published), count)
+
+    async def test_state_loop_fail_honest_never_fabricates_when_channel_missing_or_stale(self):
+        await self.card.call({'action': 'start', 'input_topic': '/test/control'})
+        await self.card.call({'action': 'stop'})
+        self.bus.published.clear()
+        self.card.state_published = 0
+        self.card.state_skipped = 0
+
+        # 1. Stale joint feedback -> skip, do not publish.
+        self.reader.age = 1.0
+        await self.card.call({'action': 'start', 'input_topic': '/test/control'})
+        await asyncio.sleep(.08)
+        self.assertEqual(self.bus.published, [])
+        self.assertEqual(self.card.info()['state_published'], 0)
+        self.assertGreater(self.card.info()['state_skipped'], 0)
+        self.assertTrue(self.card.info()['state_last_error'])
+
+        # 2. Fresh joint, failing gripper RPC -> skip, do not fabricate 0.0 gripper!
+        self.reader.age = .001
+        self.reader.gripper_error = MoveError('gripper read timeout', False)
+        await asyncio.sleep(.08)
+        self.assertEqual(self.bus.published, [])
+        self.assertIn('timeout', self.card.info()['state_last_error'])
+
+        # 3. Vendor gripper error payload / invalid opening -> skip.
+        self.reader.gripper_error = None
+        self.reader.gripper_reply = {'result': 'fail'}
+        await asyncio.sleep(.08)
+        self.assertEqual(self.bus.published, [])
+        self.assertTrue(self.card.info()['state_last_error'])
+
+        # 4. Non-upper_limb configuration -> skip.
+        self.reader.gripper_reply = {
+            'result': 'success',
+            'left_opening': 50, 'left_speed': 0, 'left_force': 50,
+            'right_opening': 50, 'right_speed': 0, 'right_force': 50,
+        }
+        self.reader.configuration = configuration('WF_TRON2A_TEST')
+        await asyncio.sleep(.08)
+        self.assertEqual(self.bus.published, [])
+        self.assertTrue(self.card.info()['state_last_error'])
+
+        # 5. Recovery to fresh DACH + valid gripper resumes clean publishing & clears error.
+        self.reader.configuration = configuration('DACH_TRON2A_TEST')
+        deadline = time.monotonic() + 1.0
+        while self.card.state_published < 1 and time.monotonic() < deadline:
+            await asyncio.sleep(.01)
+        self.assertGreaterEqual(self.card.state_published, 1)
+        self.assertIsNone(self.card.info()['state_last_error'])
+        self.assertFalse(self.card.paused)
+
+    async def test_slow_gripper_state_read_never_blocks_servoj_loop(self):
+        self.reader.gripper_delay = .25
+        await self.card.call({'action': 'start', 'input_topic': '/test/control'})
+        await feed(self.card, message(seq=1, ttl=200))
+        before = len(self.reader.sent)
+        await asyncio.sleep(.03)
+        self.assertGreater(len(self.reader.sent), before)
+
+    async def test_max_obs_age_ms_gates_remote_chunked_vla_and_rebuilds_sink(self):
+        await self.card.call({'action': 'start', 'input_topic': '/test/control'})
+        old_obs_msg = message(seq=1, ttl=200)
+        old_obs_msg['obs_stamp_ms'] = int(time.time() * 1000) - 1500
+        # Default 300 ms rejects 1500 ms observation age.
+        await feed(self.card, old_obs_msg)
+        self.assertEqual(self.reader.sent, [])
+        self.assertEqual(self.card.last_outcome['verdict'], 'dropped')
+        self.assertIn('limit 300 ms', self.card.last_outcome['reason'])
+
+        # Raising max_obs_age_ms to 6000 pauses output and rebuilds descriptor & sink.
+        prev_sink = self.card.sink
+        info = await self.card.call({'action': 'config', 'max_obs_age_ms': 6000})
+        self.assertTrue(self.card.paused)
+        self.assertEqual(info['max_obs_age_ms'], 6000)
+        self.assertEqual(info['control_interface']['rate']['max_obs_age_ms'], 6000)
+        self.assertIsNot(self.card.sink, prev_sink)
+        self.assertEqual(self.card.descriptor.max_obs_age_ms, 6000)
+
+        # Resume and feed the same 1500 ms obs_age command -> now accepted!
+        await self.card.call({'action': 'resume'})
+        old_obs_msg2 = message(seq=2, ttl=200)
+        old_obs_msg2['obs_stamp_ms'] = int(time.time() * 1000) - 1500
+        await feed(self.card, old_obs_msg2)
+        self.assertGreater(len(self.reader.sent), 0)
+        self.assertEqual(self.card.last_outcome['verdict'], 'applied')
+
+        # Observation older than configured 6000 ms is still dropped.
+        too_old = message(seq=3, ttl=200)
+        too_old['obs_stamp_ms'] = int(time.time() * 1000) - 6500
+        await feed(self.card, too_old)
+        self.assertEqual(self.card.last_outcome['verdict'], 'dropped')
+        self.assertIn('limit 6000 ms', self.card.last_outcome['reason'])
+
+    async def test_config_yaml_and_main_json_topics_registration(self):
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        import yaml
+        import main as tron2_main
+        from device import Adapter
+
+        # Default config.yaml preserves max_obs_age_ms == 300 and main registers STATE_TOPIC.
+        default_settings = tron2_main.load_settings()
+        self.assertEqual(default_settings['loco_servo_arm'].get('max_obs_age_ms', 300), 300)
+        self.assertIn(STATE_TOPIC, tron2_main.json_topics(default_settings['enabled_cards']))
+        self.assertNotIn(STATE_TOPIC, tron2_main.json_topics(['joints', 'battery']))
+
+        # Custom config.yaml with max_obs_age_ms=6000 flows into Adapter & ArmServoPlugin.
+        config = yaml.safe_load((Path(tron2_main.__file__).with_name('config.yaml')).read_text())
+        config['plugins']['loco_servo_arm']['max_obs_age_ms'] = 6000
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / 'config.yaml'
+            path.write_text(yaml.safe_dump(config))
+            with patch.dict(os.environ, CONFIG_PATH=str(path)):
+                loaded = tron2_main.load_settings()
+        adapter = Adapter(lambda *args: None, loaded)
+        self.assertEqual(adapter.arm_servo.max_obs_age_ms, 6000)
+        self.assertEqual(adapter.arm_servo.descriptor.max_obs_age_ms, 6000)
+        self.assertEqual(adapter.arm_servo.info()['control_interface']['rate']['max_obs_age_ms'], 6000)
 
 
 if __name__ == '__main__':
