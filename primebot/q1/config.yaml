@@ -12,6 +12,14 @@ light:
 mic:
   pulse_server: ""
   source: alsa_input.platform-aw89403_sound.pro-input-0
+speaker:
+  # Canvas versions that only forward input_topic use these live sources.
+  live_topics: ["/remote_control/mic"]
+  pulse_server: ""
+  pulse_sink: ""
+  host: ""
+  port: 6001
+  timeout_s: 2
 vision_capture:
   rtsp_url: "rtsp://127.0.0.1:2554/live_head_monocular_centra"
 camera_rgb:

@@ -14,13 +14,13 @@ class IntegratedEntryContract(unittest.TestCase):
         tree = ast.parse(path.read_text())
         function = next(n for n in tree.body
                         if isinstance(n, ast.FunctionDef) and n.name == function_name)
-        names = ("BatteryCard", "JointsCard", "ExpressionCard", "LedCard", "MicCard",
+        names = ("BatteryCard", "JointsCard", "ExpressionCard", "LedCard", "MicCard", "SpeakerCard",
                  "PresetPosturesCard", "VendorLink", "LocoCard", "LocoStateCard",
                  "CameraRgbCard", "VisionCaptureCard", "ActionRecordingCard", "NativeTtsCard")
         scope = {name: Mock(name=name, return_value=name) for name in names}
         # Cards whose attributes are read need named objects instead of strings.
         scope['MicCard'].from_ros = Mock(
-            return_value=type('MicCard', (), {'pulse_server': None, 'source': None})())
+            return_value=type('MicCard', (), {'pulse_server': 'tcp:test-mic', 'source': None})())
         scope['LocoStateCard'] = Mock(
             return_value=type('LocoStateCard', (), {'samples': 'samples'})())
         scope['ImuCard'] = Mock(
@@ -40,10 +40,14 @@ class IntegratedEntryContract(unittest.TestCase):
         self.assertIs(vendor_target.keywords["imu_output"], imu.samples)
         self.assertEqual([type(x).__name__ if not isinstance(x, str) else x for x in result],
                          ["LocoStateCard", "BatteryCard", "LedCard", "PresetPosturesCard",
-                          "ActionRecordingCard", "NativeTtsCard", "MicCard", "LocoCard", "JointsCard", "ExpressionCard",
-                          "CameraRgbCard", "VisionCaptureCard"])
-        constructors["ActionRecordingCard"].assert_called_once_with(17, motion_link=constructors["VendorLink"].return_value)
-        constructors["NativeTtsCard"].assert_called_once_with(constructors["VendorLink"].return_value)
+                          "ActionRecordingCard", "SpeakerCard", "NativeTtsCard", "MicCard",
+                          "LocoCard", "JointsCard", "ExpressionCard", "CameraRgbCard", "VisionCaptureCard"])
+        link = constructors["VendorLink"].return_value
+        constructors["ActionRecordingCard"].assert_called_once_with(17, motion_link=link)
+        constructors["NativeTtsCard"].assert_called_once_with(link, speaker=constructors["SpeakerCard"].return_value)
+        speaker = constructors["SpeakerCard"].call_args
+        self.assertIs(speaker.args[1], link)
+        self.assertIs(speaker.kwargs["mic_server"], constructors["MicCard"].from_ros.return_value.pulse_server)
 
     def test_jetson_serves_both_new_cards_without_robot_bundle(self):
         result, constructors = self.build(Q1 / "deploy/jetson_main.py", "plugins")
