@@ -777,6 +777,144 @@ class TestQ1TeleopControl(unittest.TestCase):
         self.assertEqual(len(link.commands), cmds_at_cal + 7)
         self.assertEqual(link.commands[-1]["arm_velocity"], [0.0] * 8)
 
+    def test_p0_send_upper_body_holds_lock_atomically_against_concurrent_release(self):
+        """Final generation check and send_command are serialized under _lock so receive() cannot slip between them."""
+        import threading
+
+        card, clock, link, _, _ = self._make_card(mode="live")
+        card.dispatch("start", {"input_topic": COMMAND_TOPIC})
+        seq = 1
+        card.receive(_make_frame(seq, clock(), x=True, a=True))
+        card.step()
+        for _ in range(5):
+            seq += 1
+            clock.advance_ms(210)
+            card.receive(_make_frame(seq, clock(), x=True, a=True))
+            card.step()
+        seq += 1
+        clock.advance_ms(40)
+        card.receive(_make_frame(seq, clock()))
+        card.step()
+        seq += 1
+        clock.advance_ms(40)
+        card.receive(_make_frame(seq, clock(), left_grip=1.0, right_grip=1.0))
+        card.step()
+
+        # Verify _lock is held during link.send_command (a concurrent receive() thread blocks until send finishes).
+        in_send = threading.Event()
+        release_started = threading.Event()
+        release_finished = threading.Event()
+        orig_send = link.send_command
+
+        def checked_send(payload):
+            in_send.set()
+            release_started.wait(1.0)
+            time.sleep(0.03)
+            # Concurrent receive() must NOT have completed while we are inside send_command!
+            self.assertFalse(release_finished.is_set())
+            return orig_send(payload)
+
+        link.send_command = checked_send
+        seq += 1
+        clock.advance_ms(40)
+        card.receive(_make_frame(seq, clock(), left_pos=(0.35, 0.20, 0.95), left_grip=1.0, right_grip=1.0))
+
+        def concurrent_release():
+            in_send.wait(1.0)
+            release_started.set()
+            card.receive(_make_frame(seq + 1, clock(), left_grip=0.0, right_grip=0.0))
+            release_finished.set()
+
+        t = threading.Thread(target=concurrent_release)
+        t.start()
+        card.step()
+        t.join(2.0)
+        self.assertTrue(release_finished.is_set())
+
+    def test_p1_mode_switch_timeout_still_rolls_back_when_robot_entered_custom_upper(self):
+        """If SetMcAction entered 1014 but GetMcAction timed out, acquire() still rolls back to 1002."""
+        import threading
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        import teleop_robot
+
+        backend = teleop_robot.UpperBodyTeleopBackend.__new__(teleop_robot.UpperBodyTeleopBackend)
+        backend._lock = threading.Lock()
+        backend._authority = False
+        backend._mode_entered = False
+        backend._source_registered = False
+        mode_state = {"desc": "BIPED_WALK_RUN"}
+        switches = []
+
+        backend._sample_getter = lambda: (
+            time.monotonic(),
+            SimpleNamespace(action_info=SimpleNamespace(action_desc=mode_state["desc"])),
+        )
+        backend._check_standing = lambda require_custom_upper=False: SimpleNamespace(action_desc=mode_state["desc"])
+
+        def switch_that_times_out_on_1014(desc, code, timeout_s=8.0):
+            switches.append((desc, code))
+            mode_state["desc"] = desc
+            if code == 1014:
+                raise RuntimeError("GetMcAction timeout")
+
+        backend._switch_mode = switch_that_times_out_on_1014
+        backend._input_source = lambda *a, **kw: None
+
+        fake_mc_action = SimpleNamespace(INPUTACTION_DELETE=2, INPUTACTION_ADD=1)
+        fake_aimdk = SimpleNamespace(McInputAction=fake_mc_action)
+        with patch.dict(sys.modules, {"aimdk_msgs": SimpleNamespace(msg=fake_aimdk), "aimdk_msgs.msg": fake_aimdk}):
+            res = backend.acquire(timeout_ms=500)
+
+        self.assertFalse(res["ok"])
+        self.assertFalse(backend.active)
+        self.assertEqual(mode_state["desc"], "BIPED_WALK_RUN")
+        self.assertEqual(switches, [("BIPED_CUSTOM_UPPER", 1014), ("BIPED_WALK_RUN", 1002)])
+
+    def test_p1_release_preserves_externally_switched_mode(self):
+        """Release must never overwrite an external/safety mode transition (e.g. BIPED_STAND_DEFAULT)."""
+        import threading
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        import teleop_robot
+
+        backend = teleop_robot.UpperBodyTeleopBackend.__new__(teleop_robot.UpperBodyTeleopBackend)
+        backend._lock = threading.Lock()
+        backend._authority = False
+        backend._mode_entered = False
+        backend._source_registered = False
+        mode_state = {"desc": "BIPED_WALK_RUN"}
+        switches = []
+
+        backend._sample_getter = lambda: (
+            time.monotonic(),
+            SimpleNamespace(action_info=SimpleNamespace(action_desc=mode_state["desc"])),
+        )
+        backend._check_standing = lambda require_custom_upper=False: SimpleNamespace(action_desc=mode_state["desc"])
+
+        def fake_switch(desc, code, timeout_s=8.0):
+            switches.append((desc, code))
+            mode_state["desc"] = desc
+
+        backend._switch_mode = fake_switch
+        backend._input_source = lambda *a, **kw: None
+
+        fake_mc_action = SimpleNamespace(INPUTACTION_DELETE=2, INPUTACTION_ADD=1)
+        fake_aimdk = SimpleNamespace(McInputAction=fake_mc_action)
+        with patch.dict(sys.modules, {"aimdk_msgs": SimpleNamespace(msg=fake_aimdk), "aimdk_msgs.msg": fake_aimdk}):
+            self.assertTrue(backend.acquire(timeout_ms=500)["ok"])
+            self.assertEqual(mode_state["desc"], "BIPED_CUSTOM_UPPER")
+
+            # External controller / safety switches robot to BIPED_STAND_DEFAULT
+            mode_state["desc"] = "BIPED_STAND_DEFAULT"
+            rel = backend.release(restore_walk=True)
+
+        self.assertTrue(rel["ok"])
+        self.assertFalse(backend.active)
+        # Mode remains BIPED_STAND_DEFAULT; NOT overwritten with BIPED_WALK_RUN!
+        self.assertEqual(mode_state["desc"], "BIPED_STAND_DEFAULT")
+        self.assertEqual(switches, [("BIPED_CUSTOM_UPPER", 1014)])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

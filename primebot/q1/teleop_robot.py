@@ -181,16 +181,30 @@ class UpperBodyTeleopBackend:
             except Exception as exc:
                 return {"ok": False, "error": str(exc)}
 
+    def _current_mode_desc(self) -> str:
+        """Read the robot's real current mode from fresh telemetry or GetMcAction."""
+        sample = self._sample_getter()
+        if sample is not None and time.monotonic() - sample[0] <= 1.0:
+            desc = getattr(sample[1].action_info, "action_desc", None)
+            if desc:
+                return str(desc)
+        from aimdk_msgs.srv import GetMcAction
+
+        cur = self._call(self._get_mode, GetMcAction.Request(), timeout_s=2.0)
+        if cur.header.code != 0 or not cur.info.action_desc:
+            raise RuntimeError(f"GetMcAction 查询失败（code={cur.header.code}）")
+        return str(cur.info.action_desc)
+
     def _acquire_unlocked(self, timeout_ms: int) -> dict:
         from aimdk_msgs.msg import McInputAction
 
-        switched_now = False
         try:
             info = self._check_standing(require_custom_upper=False)
             if info.action_desc != CUSTOM_UPPER_MODE:
-                self._switch_mode(CUSTOM_UPPER_MODE, CUSTOM_UPPER_CODE)
+                # Mark mode transition in flight BEFORE issuing SetMcAction so even a
+                # subsequent GetMcAction timeout triggers compensation/rollback.
                 self._mode_entered = True
-                switched_now = True
+                self._switch_mode(CUSTOM_UPPER_MODE, CUSTOM_UPPER_CODE)
             else:
                 self._mode_entered = True
             if not self._source_registered:
@@ -201,7 +215,7 @@ class UpperBodyTeleopBackend:
             return {"ok": True, "mode": CUSTOM_UPPER_MODE}
         except Exception as exc:
             err = str(exc)
-            if switched_now or self._mode_entered or self._source_registered:
+            if self._mode_entered or self._source_registered:
                 rollback = self._release_unlocked(restore_walk=True)
                 if not rollback.get("ok"):
                     err = f"{err}; rollback failed: {rollback.get('error')}"
@@ -226,12 +240,11 @@ class UpperBodyTeleopBackend:
         self._authority = False
         if (was_auth or was_mode) and restore_walk:
             try:
-                sample = self._sample_getter()
-                in_custom = (
-                    sample is not None
-                    and sample[1].action_info.action_desc == CUSTOM_UPPER_MODE
-                )
-                if in_custom or was_mode:
+                current_mode = self._current_mode_desc()
+                # Only switch back to BIPED_WALK_RUN if the robot is STILL in the
+                # BIPED_CUSTOM_UPPER mode we acquired; never overwrite external or
+                # safety-protection mode transitions (e.g. DAMPING / STAND_DEFAULT).
+                if current_mode == CUSTOM_UPPER_MODE:
                     self._switch_mode(RELEASE_MODE, RELEASE_CODE, timeout_s=5.0)
                 self._mode_entered = False
             except Exception as exc:

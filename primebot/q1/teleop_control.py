@@ -1194,13 +1194,6 @@ class Q1TeleopControlCard:
         *,
         expected_generation: int | None = None,
     ) -> dict:
-        with self._lock:
-            if self._closed.is_set():
-                return {"ok": False, "error": "teleop_session_closing"}
-            if expected_generation is not None and (
-                expected_generation != self._generation or self._input_pause is not None
-            ):
-                return {"ok": False, "stale_generation": True}
         payload = {
             "waist_position": [float(v) for v in waist_pos],
             "arm_position": [float(v) for v in arm_pos],
@@ -1208,9 +1201,17 @@ class Q1TeleopControlCard:
             "stiffness": list(self._stiffness),
             "damping": list(self._damping),
         }
-        res = self._link.send_command(payload)
-        if isinstance(res, dict) and res.get("ok"):
-            with self._lock:
+        # Hold _lock across the final generation/pause check and send_command so
+        # no receive() release/tracking-loss frame can slip in between check and send.
+        with self._lock:
+            if self._closed.is_set():
+                return {"ok": False, "error": "teleop_session_closing"}
+            if expected_generation is not None and (
+                expected_generation != self._generation or self._input_pause is not None
+            ):
+                return {"ok": False, "stale_generation": True}
+            res = self._link.send_command(payload)
+            if isinstance(res, dict) and res.get("ok"):
                 self._command_sent_count += 1
         return res if isinstance(res, dict) else {"ok": False, "error": "invalid_reply"}
 
