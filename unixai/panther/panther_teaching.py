@@ -220,8 +220,8 @@ class PantherTeaching(TeachingPlugin):
                     pending.update(result)
 
     def _run(self, args):
-        _, clip = self._read_asset(args.get("asset_id"))
-        return self._play(clip, args, "run")
+        asset, clip = self._read_asset(args.get("asset_id"))
+        return self._play(clip, dict(args, asset_id=asset["id"]), "run")
 
     def _play(self, clip, args, purpose, draft_id=None):
         generation = self.adapter.generation

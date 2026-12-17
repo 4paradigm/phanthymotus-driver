@@ -168,5 +168,9 @@
   "连接执行卡后，即可在对话里说：": "After connecting the actuator, say:",
   "对话调用待连接：将 $": "To use chat, connect $",
   "此执行卡": "this actuator",
-  " 连接到决策核心，仅需配置一次。": " to decision_core once."
+  " 连接到决策核心，仅需配置一次。": " to decision_core once.",
+  "左夹爪目标": "Left gripper target",
+  "右夹爪目标": "Right gripper target",
+  "ASSET_ID（预览、运行和导出时使用）": "ASSET_ID (for preview, execution and export)",
+  "已保存技能的 ASSET_ID": "Saved skill ASSET_ID"
 }

@@ -637,7 +637,8 @@ class TestPantherTeleopTrajectory(unittest.TestCase):
         replay, robot = self.make_plugin()
         restarted = PantherTeaching(replay)
         asset = {"asset_id": saved["asset_id"]}
-        preview = restarted.dispatch("preview", asset)
+        preview = restarted.dispatch("preview", {"asset_id": asset["asset_id"] + ".json"})
+        self.assertEqual(preview["execution_arguments"]["asset_id"], asset["asset_id"])
         self.assertTrue(preview["confirmation_required"])
         self.assertEqual(robot.arm_cmds, [])
         run = dict(preview["execution_arguments"], workspace_clear=True, take_control=True)

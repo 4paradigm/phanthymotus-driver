@@ -7,6 +7,9 @@ import zipfile
 
 import pytest
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'unitree/g1'))
 from common.skill_workbench.package import MAX_ARCHIVE, MAX_RECORDING, pack, read_package, unpack
 from common.skill_workbench.service import TeachingPlugin
 

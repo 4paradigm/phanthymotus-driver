@@ -8,6 +8,9 @@ import time
 
 import pytest
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'unitree/g1'))
 from common.skill_workbench.service import read_execution_policy
 from common.skill_workbench.package import pack, read_package
 from test_file_upload_endpoint import server
