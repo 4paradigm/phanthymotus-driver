@@ -17,6 +17,7 @@ if(BUILD_TESTING)
   add_executable(franka-cartesian-vel-test test_cartesian_vel.cpp)
   target_compile_features(franka-cartesian-vel-test PRIVATE cxx_std_17)
   target_compile_options(franka-cartesian-vel-test PRIVATE -Wall -Wextra -Wpedantic)
+  target_link_libraries(franka-cartesian-vel-test PRIVATE Threads::Threads)
   add_test(NAME franka-cartesian-vel COMMAND franka-cartesian-vel-test)
 endif()
 

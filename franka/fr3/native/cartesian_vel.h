@@ -14,6 +14,10 @@ namespace fr3 {
 
 using Twist = std::array<double, 6>;  // [vx, vy, vz, wx, wy, wz] in base frame
 
+// Initial conservative safety ceilings & slew bounds pending FR3 real-hardware validation:
+// - 0.25 m/s linear, 0.80 rad/s angular: ISO/TS 15066 low-speed human-proximity ceiling
+// - 0.8 m/s^2 linear, 2.5 rad/s^2 angular: <= 320 ms smooth ramp-down without libfranka reflex
+// - 150 ms watchdog: 7.5 missed frames at the 50 Hz DualSense publish rate
 constexpr double kHardMaxLinearVel = 0.25;    // m/s hard ceiling
 constexpr double kHardMaxAngularVel = 0.80;   // rad/s hard ceiling
 constexpr double kMaxLinearAccel = 0.8;       // m/s^2 slew rate limit
@@ -102,7 +106,7 @@ inline CartVelCommand parse_cart_vel_command(const std::string& line) {
         throw std::invalid_argument("CART_VEL requires six finite velocity values");
       }
     }
-  } else if (verb == "CART_VEL_STOP" || verb == "STOP") {
+  } else if (verb == "CART_VEL_STOP") {
     cmd.action = CartVelAction::kStop;
     if (!(input >> cmd.id) || !valid_cart_id(cmd.id)) {
       throw std::invalid_argument("Invalid CART_VEL_STOP command ID");

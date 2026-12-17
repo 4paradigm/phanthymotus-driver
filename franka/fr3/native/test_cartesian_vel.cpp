@@ -1,12 +1,14 @@
 // Hardware-free Cartesian velocity wire validation, slew limiter & watchdog tests.
 // Runnable with:
-// c++ -std=c++17 -Wall -Wextra -Wpedantic test_cartesian_vel.cpp -o /tmp/fr3-cart-vel-test
+// c++ -std=c++17 -pthread -Wall -Wextra -Wpedantic test_cartesian_vel.cpp -o /tmp/fr3-cart-vel-test
 #include "cartesian_vel.h"
 
+#include <atomic>
 #include <cmath>
 #include <iostream>
 #include <limits>
 #include <stdexcept>
+#include <thread>
 
 namespace {
 void require(bool condition, const char* message) {
@@ -52,9 +54,6 @@ int main() {
     const auto stop1 = fr3::parse_cart_vel_command("CART_VEL_STOP cid_1");
     require(stop1.action == fr3::CartVelAction::kStop && stop1.id == "cid_1",
             "CART_VEL_STOP mismatch");
-    const auto stop2 = fr3::parse_cart_vel_command("STOP cid_1");
-    require(stop2.action == fr3::CartVelAction::kStop && stop2.id == "cid_1",
-            "STOP mismatch");
   }
 
   // 2. Wire parsing: malformed, NaN/Inf, ceiling violations, trailing data
@@ -191,7 +190,7 @@ int main() {
     require(finished, "Explicit stop did not finish cleanly");
   }
 
-  // 7. Lock-free mailbox roundtrip
+  // 7. Lock-free mailbox roundtrip & 2-thread zero-tear stress test
   {
     fr3::CartVelMailbox box;
     std::uint64_t seq = 0;
@@ -202,6 +201,37 @@ int main() {
     require(std::abs(out[0] - 0.05) < 1e-12 && std::abs(out[5] - 0.2) < 1e-12,
             "Mailbox twist data mismatch");
     require(!box.try_read(seq, out), "Mailbox should not re-deliver unchanged twist");
+
+    // 2-thread concurrency stress: every lane carries the same marker value so any
+    // torn read across lanes is caught immediately.
+    box.reset();
+    std::atomic<bool> done{false};
+    std::atomic<bool> torn{false};
+    std::atomic<int> reads{0};
+    std::thread reader([&] {
+      std::uint64_t rseq = 0;
+      fr3::Twist sample{};
+      while (!done.load(std::memory_order_acquire)) {
+        if (box.try_read(rseq, sample)) {
+          reads.fetch_add(1, std::memory_order_relaxed);
+          const double expected = sample[0];
+          for (std::size_t i = 1; i < 6; ++i) {
+            if (sample[i] != expected) {
+              torn.store(true, std::memory_order_relaxed);
+              return;
+            }
+          }
+        }
+      }
+    });
+    for (int i = 1; i <= 50000; ++i) {
+      const double v = static_cast<double>(i) * 1e-6;
+      box.write({v, v, v, v, v, v});
+    }
+    done.store(true, std::memory_order_release);
+    reader.join();
+    require(!torn.load(), "CartVelMailbox produced a torn twist across threads");
+    require(reads.load() > 0, "CartVelMailbox stress reader observed zero samples");
   }
 
   std::cout << "FR3 Cartesian velocity validation, slew bounds and watchdog passed\n";
