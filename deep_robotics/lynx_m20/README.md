@@ -43,7 +43,7 @@ Agent Core 收到注册后会立即探测 MCP，所以共享运行时先绑定 H
 - 运动事件：新增只读 `motion_events` Sensor，发布动作请求/接受、真实运动状态与步态变化、运动开始/更新/停止、定时结束和命令失败；请求接受与真实反馈确认分开记录。
 - 选配自主充电：开始、退出和异常强制复位。
 - 照明灯：独立 `lights` Actuator 卡片（Standard / Pro 均注册），直接提供 `front` 和 `rear` 两个 `off`/`on` 开关参数（无额外 `action` 选择栏），下发原生 `basic_server` 命令 `1101/2`；详见下文 [Lights](#lights)。
-- 设备与状态：常规/导航/辅助模式、休眠与自动休眠、16 关节反馈、双电池、温度和错误列表（`device` 卡片不再在界面展示灯光动作，仅保留旧版保存卡片 `action="lights"` 的隐藏兼容路由）。
+- 设备与状态：常规/导航/辅助模式、休眠与自动休眠、16 关节反馈、双电池、温度和错误列表（灯光控制已从 `device` 迁出至独立 `lights` 卡片，`device` 不再提供或接受灯光动作）。
 - 双路相机：返回官方 H.265 RTSP 地址 `video1`/`video2`；文档明确相机不发布 ROS 2/DDS 话题。
 - M20 Pro：将 `model_variant` 改为 `pro` 后，额外开放里程计、定位初始化、单点导航、取消和状态查询。
 
@@ -111,12 +111,11 @@ field:
 
 Responses preserve the native reply, classify `acknowledged` (only on explicit
 zero `ErrorCode`), `rejected`, `unconfirmed` (timeout, transport error, or
-missing result), and `invalid_reply`, and always report
-`physical_state_confirmed: false`. Card lifecycle calls (`start`, `info`,
-`stop`) return `ready`/`idle` without transmitting lamp commands.
+missing result), `invalid_reply`, or `disabled` (when `basic_server.enabled` is
+`false`), and always report `physical_state_confirmed: false`. Card lifecycle
+calls (`start`, `info`, `stop`) return `ready`/`idle` without transmitting lamp
+commands.
 
-The `device` card hides `lights`, `front`, and `rear` from its Canvas schema,
-while keeping a hidden dispatch-only compatibility route for legacy saved
-`device` calls carrying `action: "lights"` with boolean `front` and `rear`
-(`deprecated: true`, `replacement_card: "lights"`). See
+The `device` card no longer exposes or dispatches `lights`, `front`, or `rear`;
+all lamp control uses the standalone `lights` card. See
 `acceptance/basic-lights.md` for hardware acceptance checks.

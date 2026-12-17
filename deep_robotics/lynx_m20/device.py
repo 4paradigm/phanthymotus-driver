@@ -781,12 +781,6 @@ class M20DevicePlugin:
     def dispatch(self, action, args):
         if action in ("start", "info"): return {"state": "ready"}
         if action == "stop": return {"state": "idle"}
-        if action == "lights":
-            # Keep legacy saved `device` cards working without exposing lights in device's UI.
-            front, rear = args.get("front"), args.get("rear")
-            if not isinstance(front, bool) or not isinstance(rear, bool):
-                raise ValueError("front and rear must both be booleans")
-            return {**_send_lights(self.nodes.native, front, rear), "deprecated": True, "replacement_card": "lights"}
         if action == "mode": return self.nodes.native.request(1101, 5, {"Mode": {"normal": 0, "navigation": 1, "assist": 2}[args["mode"]]})
         if action == "sleep": return self.nodes.native.request(1101, 6, {"Sleep": True})
         if action == "wake": return self.nodes.native.request(1101, 6, {"Sleep": False})

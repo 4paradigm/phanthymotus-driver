@@ -1,14 +1,32 @@
+import importlib.util
 import sys
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock
+
+ROOT = Path(__file__).resolve().parents[1]
+DRIVER = ROOT / "deep_robotics/lynx_m20"
+for entry in (str(ROOT), str(DRIVER)):
+    if entry not in sys.path:
+        sys.path.insert(0, entry)
 
 from common.vendor_runtime import DriverBundle
 
-DRIVER = Path(__file__).resolve().parents[1] / "deep_robotics/lynx_m20"
-with patch.object(sys, "path", [str(DRIVER), *sys.path]):
-    from deep_robotics.lynx_m20 import device
+
+def _load_device():
+    existing = sys.modules.get("lynx_m20_contract")
+    if existing is not None:
+        return existing
+    spec = importlib.util.spec_from_file_location("lynx_m20_contract", DRIVER / "device.py")
+    module = importlib.util.module_from_spec(spec)
+    assert spec and spec.loader
+    sys.modules["lynx_m20_contract"] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+device = _load_device()
 
 
 def _ack(code=0):
@@ -72,6 +90,19 @@ class LightCardTests(unittest.TestCase):
                 self.assertEqual(expected, result["state"])
                 self.assertFalse(result["physical_state_confirmed"])
 
+        # Non-dict native replies and disabled basic_server state
+        for raw_reply, expected in (
+            (None, "invalid_reply"),
+            ("ok", "invalid_reply"),
+            (["unexpected"], "invalid_reply"),
+            ({"state": "disabled"}, "disabled"),
+        ):
+            with self.subTest(raw_reply=raw_reply):
+                self.native.request.return_value = raw_reply
+                result = self.call(front="on", rear="off")
+                self.assertEqual(expected, result["state"])
+                self.assertFalse(result["physical_state_confirmed"])
+
         self.native.request.return_value = {
             "PatrolDevice": {"Type": 1101, "Command": 2, "Items": {"ErrorCode": 0}},
             "ErrorCode": 9,
@@ -86,6 +117,11 @@ class LightCardTests(unittest.TestCase):
         self.native.request.side_effect = OSError("link down")
         transport = self.call(front="off", rear="off")
         self.assertEqual(("unconfirmed", "transport_error"), (transport["state"], transport["reason"]))
+
+        self.native.request.side_effect = ValueError("malformed frame")
+        malformed = self.call(front="off", rear="off")
+        self.assertEqual("invalid_reply", malformed["state"])
+        self.assertFalse(malformed["physical_state_confirmed"])
 
     def test_schema_and_lifecycle_never_write_lights(self):
         tools = {item["name"]: item for item in self.bundle.get_all_tools()}
@@ -107,7 +143,7 @@ class LightCardTests(unittest.TestCase):
         self.assertEqual("idle", self.call(action="stop")["state"])
         self.native.request.assert_not_called()
 
-    def test_device_hides_lights_in_schema_but_keeps_legacy_dispatch_compat(self):
+    def test_device_omits_and_rejects_lights_actions(self):
         tools = {item["name"]: item for item in self.bundle.get_all_tools()}
         device_schema = tools["device"]["inputSchema"]
         self.assertNotIn("lights", device_schema["x-action-params"])
@@ -115,14 +151,12 @@ class LightCardTests(unittest.TestCase):
         self.assertNotIn("front", device_schema["properties"])
         self.assertNotIn("rear", device_schema["properties"])
 
-        self.native.request.return_value = _ack(0)
-        legacy = self.bundle.dispatch("device", {"action": "lights", "front": True, "rear": False})
-        self.native.request.assert_called_once_with(1101, 2, {"Front": 1, "Back": 0})
-        self.assertEqual("acknowledged", legacy["state"])
-        self.assertTrue(legacy["deprecated"])
-        self.assertEqual("lights", legacy["replacement_card"])
+        for action in ("lights", "lights_status"):
+            with self.subTest(action=action):
+                with self.assertRaises(ValueError):
+                    self.bundle.dispatch("device", {"action": action, "front": True, "rear": False})
+        self.native.request.assert_not_called()
 
-        with self.assertRaises(ValueError):
-            self.bundle.dispatch("device", {"action": "lights", "front": "yes", "rear": False})
-        with self.assertRaises(ValueError):
-            self.bundle.dispatch("device", {"action": "lights_status"})
+
+if __name__ == "__main__":
+    unittest.main()
