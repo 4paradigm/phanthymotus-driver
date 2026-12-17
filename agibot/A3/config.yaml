@@ -12,7 +12,7 @@ ros_namespace: "agibot_a3"
 rpc:
   hdu: "10.42.10.10"   # :59301 TTS/AgentControl, :56666 HalAudio, :51049 Resource
   adu: "10.42.10.11"   # :50807 Mapping/Localization, :53176 Pnc navi, :50583 SLAM relocalization
-  mdu: "10.42.10.12"   # :56322 MotionControlAction/Motion, :56444 MotionCommand
+  mdu: "10.42.10.12"   # :52893 SkillPilot (posture, emoticon), :56322 MotionControlAction/Motion, :56444 MotionCommand
   timeout: 5.0
 
 ros:
@@ -24,6 +24,12 @@ ros:
   # Publish core-domain streams from an isolated child process so Agent Core's
   # loopback-only FastDDS profile can discover them.
   core_bridge: true
+
+# Disable built-in voice once at driver startup, independently of mic selection.
+disable_builtin_voice: true
+# mic/ext_mic start: how long to wait for a capture frame from the selected
+# microphone before failing (an unplugged USB receiver never produces one).
+mic_detect_timeout_s: 1.5
 
 plugins:
   # --- sensors ---
@@ -83,7 +89,7 @@ plugins:
       min_width: 1000
       wait_s: 2.0
       lease_s: 60
-    # 拾音源探测：录像前先探当前 mic_source，通路全零才切到另一只麦；
+    # 拾音源探测：录像前先探当前 mic_source，仅在没有麦克风卡运行且通路全零时切源；
     # 切过去的麦可用就保持，两只都没信号则切回原值。
     mic_probe:
       enabled: true
@@ -114,26 +120,34 @@ plugins:
     enabled: true
   tts:
     enabled: true
-  audio:
-    enabled: true
-    # Dev guide: volume above 70 risks hardware damage -- hard-clamped in device.py too.
-    max_volume: 70
   mic:
     enabled: true
   ext_mic:
     enabled: true
   speaker:
     enabled: true
-  interaction:
-    enabled: true
-    # Full takeover: disable the robot's built-in voice interaction at startup.
-    full_takeover: true
+    # Dev guide: volume above 70 risks hardware damage. The driver enforces this ceiling.
+    max_volume: 70
   resources:
     enabled: true
   face_play:
     enabled: true
-  skill_play:
-    enabled: true
+    # agent 状态表情（x-hooks）。e_path 填 face_play list 返回的表情路径，留空 = 不绑。
+    # repeat：1 播一次（按表情库时长播完交回），0 循环；on_error 例外，固定循环 3 s 后自动收尾。
+    # on_speaking 由本驱动的 tts 卡 speak 触发；speak 带 error: true 时先显示 on_error 的表情，
+    # 3 s 后还在说就换成说话表情。
+    effects:
+      on_kws_wakeup: {e_path: "", repeat: 1}   # 唤醒词
+      on_hearing:    {e_path: "", repeat: 1}   # 有人开口（VAD）；思考 / 说话表情在屏上时不生效
+      on_thinking:   {e_path: "", repeat: 0}   # agent 开始一轮
+      on_speaking:   {e_path: "", repeat: 0}   # tts 说话，说完交回
+      on_error:      {e_path: "", repeat: 1}   # agent 报错 / 报告失败的那句话：忽略 repeat，循环 3 s
+    # 收尾时接的画面：原厂平时的画面（如 .../emoticon/current_style/disable_voice/emoticon.mp4），
+    # 配了收尾立刻切过去；留空则等循环表情播完当前一遍。
+    idle_e_path: ""
+    # 空闲时循环停在 idle_e_path（一般填自制中性脸），不回原厂画面：驱动启动就播上，
+    # 并订阅 MDU 屏幕心跳，屏幕掉回原厂空闲画面（priority 1040）时自动播回去。
+    idle_hold: false
   # --- advanced modules, opt-in like X2's slam ---
   controlled_spatial:
     enabled: true

@@ -55,6 +55,10 @@ def configure_cyclonedds(config: dict) -> str:
     return interface
 
 
+class DriverStopping(RuntimeError):
+    """Raised for MCP requests that arrive after shutdown has begun."""
+
+
 class DualDomainROS2:
     """Separate vendor and Agent Core DDS domains with independent executors."""
 
@@ -99,6 +103,8 @@ class DualDomainROS2:
             self.rclpy.shutdown(context=self.ctx_robot)
         if self.ctx_core is not None and self.rclpy.ok(context=self.ctx_core):
             self.rclpy.shutdown(context=self.ctx_core)
+        for thread in self._threads:
+            thread.join(timeout=1)
 
 
 def jsonable(value: Any) -> Any:
@@ -335,6 +341,8 @@ def make_handler(bundle_getter: Callable[[], DriverBundle], server_name: str, dr
                     error(-32601, f"Method not found: {method}")
             except (TypeError, ValueError) as exc:
                 error(-32602, str(exc))
+            except DriverStopping as exc:
+                error(-32000, str(exc))
             except Exception as exc:
                 import traceback
                 traceback.print_exc()
@@ -411,6 +419,7 @@ def run_driver(
     build_plugins: Callable[[dict, str, DualDomainROS2], Iterable[Any]],
     *,
     listen_host: str = "",
+    config: dict | None = None,
     registration_refresh: threading.Event | None = None,
 ) -> None:
     # Every driver routed through this helper gets the atomic line writer, so a
@@ -421,7 +430,7 @@ def run_driver(
         logsafe.install()
     except ImportError:
         pass
-    config = load_config(driver_file)
+    config = load_config(driver_file) if config is None else config
     namespace = resolve_namespace(config)
     interface = configure_cyclonedds(config)
     ros_cfg = config.get("ros", {})
@@ -435,22 +444,33 @@ def run_driver(
     ros2.start_spin()
     bundle = DriverBundle(build_plugins(config, namespace, ros2))
     bundle.start_all()
-    server = ThreadingHTTPServer((listen_host, port), make_handler(lambda: bundle, server_name, driver_id))
-    start_registration(port, config, driver_id, refresh_event=registration_refresh)
-    stopping = threading.Event()
+    stopping = threading.Lock()
 
-    def shutdown(signum, _frame):
-        if stopping.is_set():
+    def active_bundle():
+        if stopping.locked():
+            raise DriverStopping("Driver is stopping")
+        return bundle
+
+    server = ThreadingHTTPServer((listen_host, port), make_handler(active_bundle, server_name, driver_id))
+
+    def shutdown(signum=None, _frame=None):
+        # One-shot gate. A second signal can interrupt the first handler on the main thread.
+        if not stopping.acquire(blocking=False):
             return
-        stopping.set()
-        print(f"[bundle] signal {signum}; stopping", flush=True)
         bundle.stop_all()
-        threading.Thread(target=server.shutdown, daemon=True).start()
+        if signum is not None:
+            print(f"[bundle] signal {signum}; stopping", flush=True)
+            threading.Thread(target=server.shutdown, daemon=True).start()
 
     signal.signal(signal.SIGTERM, shutdown)
     signal.signal(signal.SIGINT, shutdown)
     try:
+        # Agent Core can probe MCP as soon as it receives the registration.
+        if registration_refresh is None:
+            start_registration(port, config, driver_id)
+        else:
+            start_registration(port, config, driver_id, refresh_event=registration_refresh)
         server.serve_forever()
     finally:
-        bundle.stop_all()
+        shutdown()
         ros2.shutdown()

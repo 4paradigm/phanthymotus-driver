@@ -6,6 +6,7 @@ from modbus_device import build_plugins
 
 
 if __name__ == "__main__":
+    # run_driver() installs common.logsafe before serving (common/vendor_runtime.py).
     run_driver(
         __file__,
         "linkerhand-l20-lite-driver",
