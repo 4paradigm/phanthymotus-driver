@@ -24,20 +24,21 @@ SERVO_UPPER = tuple(ARM_UPPER) + tuple(high for _, high in HEAD_RAD_LIMITS)
 
 STATE_TOPIC = '/limx_tron2/servo/state'
 # Cap both state publication and its read-only joint poll; retain receipt stamps.
-STATE_MAX_HZ = 20.0
-STATE_ACTIVE_PERIOD = 1 / STATE_MAX_HZ
-STATE_IDLE_PERIOD = .15
+STATE_ACTIVE_HZ = 10.0
+STATE_ACTIVE_PERIOD = 1 / STATE_ACTIVE_HZ
+STATE_IDLE_PERIOD = .25
 
 DEFAULT_EXPECTED_HZ = 30.0
 MAX_HZ = 50.0
 OUTPUT_HZ = 300
 WATCHDOG_MS = 200
 DEFAULT_MAX_OBS_AGE_MS = 300
-# Remote GPU VLA round trip (orin-wifi -> wlcb-23): ~133–400 ms, plus
-# ~1000 ms for 15 steps at 15 Hz. The 5 s cap allows for remote Wi-Fi jitter.
+# sh-tron2/orin-wifi -> wlcb-23: measured uplink 0.55 MiB/s. Three full-resolution
+# JPEGs (~250 KB) take ~450 ms to upload, remote VLA inference 200–400 ms,
+# and 15 steps at 15 Hz ~1000 ms: ~1.85 s nominal. 5 s allows for Wi-Fi jitter.
 MAX_CONFIGURABLE_OBS_AGE_MS = 5000
 # Local robot LAN only (10.192.1.2, WS RTT <5 ms), independent of remote VLA:
-# 150 ms idle poll + 20 ms WS budget + 180 ms margin = 350 ms.
+# 250 ms idle poll + 100 ms WS/scheduling margin = 350 ms.
 MAX_FEEDBACK_AGE = .35
 MAX_OUTPUT_GAP = .05
 MAX_VELOCITY = .5  # rad/s, initial application envelope, not motor maximum
@@ -101,6 +102,14 @@ class Limiter:
             if bounded != self.q[i]:
                 self.q[i], self.v[i] = bounded, 0.
         return list(self.q)
+
+
+def _start_task(coro):
+    try:
+        return asyncio.create_task(coro)
+    except Exception:
+        coro.close()  # A failed create_task did not take ownership.
+        raise
 
 
 class ArmServoPlugin:
@@ -355,7 +364,8 @@ class ArmServoPlugin:
         pub = self.publisher
         if pub is None or not callable(getattr(pub, 'publish', None)):
             return False
-        return bool(pub.has_topic(STATE_TOPIC))
+        has_topic = getattr(pub, 'has_topic', None)
+        return callable(has_topic) and bool(has_topic(STATE_TOPIC))
 
     def _state_profile(self):
         profile = self.reader.configuration
@@ -510,18 +520,10 @@ class ArmServoPlugin:
                 sid = self._subscription_generation
                 self.subscription = self.publisher.subscribe_json(topic, lambda raw: self._receive(raw, self._generation)
                     if sid == self._subscription_generation else None)
-                self.watchdog_task = asyncio.create_task(self._watchdog())
-                self.state_task = asyncio.create_task(self._state_loop())
+                self.watchdog_task = _start_task(self._watchdog())
+                self.state_task = _start_task(self._state_loop())
             except Exception:
-                self.running = False
-                if self.subscription is not None:
-                    self.publisher.unsubscribe(self.subscription)
-                    self.subscription = None
-                for attr in ('watchdog_task', 'state_task'):
-                    task = getattr(self, attr)
-                    if task is not None:
-                        task.cancel()
-                        setattr(self, attr, None)
+                await self.close()
                 raise
             return self.info()
         if action in ('stop', 'pause'):

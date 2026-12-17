@@ -63,10 +63,10 @@ class StateTests(unittest.TestCase):
         self.assertEqual([j['name'] for j in packet['joints']], skeleton.JOINT_NAMES)
         self.assertEqual(packet['joints'][14]['q'], .14)
         self.assertEqual(packet['joints'][15]['q'], .15)
-        self.assertEqual(packet['joints'][3]['label'], '肘')
-        self.assertEqual(packet['joints'][3]['group'], '左臂')
-        self.assertEqual(packet['joints'][10]['group'], '右臂')
-        self.assertEqual(packet['joints'][14]['group'], '头部')
+        self.assertEqual(packet['joints'][3]['label'], 'Elbow')
+        self.assertEqual(packet['joints'][3]['group'], 'Left arm')
+        self.assertEqual(packet['joints'][10]['group'], 'Right arm')
+        self.assertEqual(packet['joints'][14]['group'], 'Head')
         self.assertAlmostEqual(packet['joints'][3]['q_deg'], math.degrees(.03))
         self.assertNotIn('imu_quat', packet)
         sample['data'] = state.joint_state(joints(names=list(reversed(skeleton.JOINT_NAMES))))
@@ -170,13 +170,22 @@ class CacheTests(unittest.TestCase):
             self.reader.accept_info(bad)
         self.assertFalse(self.reader.connected)
 
-    def test_auto_identity_is_bound_once_per_process(self):
+        self.reader.accept_info(info())
+        self.reader.disconnect('Disconnected')
+        with self.assertRaises(ValueError):
+            self.reader.accept_info(info('WF_TRON2A_TEST'))
+
+    def test_auto_identity_is_bound_once_per_connection(self):
         reader = RobotReader(settings(serial=''))
         reader.accept_info(info())
         self.assertEqual(reader.serial, 'DACH_TRON2A_TEST')
-        reader.disconnect('Disconnected')
         with self.assertRaises(ValueError):
-            reader.accept_info(info('OTHER'))
+            reader.accept_info(info('WF_TRON2A_TEST'))
+        reader.disconnect('Disconnected')
+        self.assertIsNone(reader.serial)
+        reader.accept_info(info('WF_TRON2A_TEST'))
+        self.assertEqual(reader.serial, 'WF_TRON2A_TEST')
+        self.assertEqual(reader.configuration['mode'], 'wheel_foot')
 
 
 class JointPublicationTests(unittest.IsolatedAsyncioTestCase):
@@ -866,14 +875,18 @@ class PackagingTests(unittest.TestCase):
                 env={**os.environ,'PYTHONPATH':temp}, text=True, capture_output=True, timeout=8)
             self.assertEqual(result.returncode, 0, result.stderr)
 
-    def test_wire_commands_are_limited_to_joint_head_and_gripper_protocols(self):
+    def test_wire_commands_are_limited_to_joint_head_gripper_and_imu_protocols(self):
         source = ast.parse((DRIVER/'vendor.py').read_text())
         calls = [n for n in ast.walk(source) if isinstance(n,ast.Call)
                  and isinstance(n.func,ast.Attribute) and n.func.attr == 'send_json']
-        self.assertEqual(len(calls),6)
+        self.assertEqual(len(calls), 7)
         payloads = [{k.value:v for k,v in zip(c.args[0].keys,c.args[0].values)} for c in calls]
         literal = [p for p in payloads if isinstance(p['title'], ast.Constant)]
-        self.assertEqual({p['title'].value for p in literal}, {'request_get_joint_state', 'request_movej', 'request_moveh', 'request_servoj'})
+        self.assertCountEqual([p['title'].value for p in literal], [
+            'request_get_joint_state', 'request_enable_imu', 'request_movej', 'request_moveh',
+            'request_servoj', 'request_servoj'])
+        imu = next(p for p in literal if p['title'].value == 'request_enable_imu')
+        self.assertEqual(ast.literal_eval(imu['data']), {'enable': True})
         query = next(p for p in literal if p['title'].value == 'request_get_joint_state')
         self.assertEqual(query['data'].keys, [])
         for filename in ('motion.py','control.py','record.py','teach.py'):

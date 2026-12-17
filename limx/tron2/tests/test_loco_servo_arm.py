@@ -724,6 +724,40 @@ class StateAndObsAgeTests(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self):
         await self.card.close()
 
+    async def test_missing_has_topic_keeps_state_task_alive_without_polling(self):
+        self.card.publisher = SimpleNamespace(publish=self.bus.publish,
+            subscribe_json=self.bus.subscribe_json, unsubscribe=self.bus.unsubscribe)
+        await self.card.call({'action': 'start', 'input_topic': '/test/control'})
+        await asyncio.sleep(0)
+        self.assertFalse(self.card.state_task.done())
+        self.assertEqual(self.reader.lease, 0)
+        self.assertEqual(self.card.state_skipped, 1)
+        self.assertFalse(self.bus.published)
+
+    async def test_state_task_creation_failure_unsubscribes_and_cancels_watchdog(self):
+        import inspect
+        create = asyncio.create_task
+        tasks = []
+
+        def fail_second(coro):
+            if tasks:
+                self.assertIs(self.card.watchdog_task, tasks[0])
+                tasks.append(coro)
+                raise RuntimeError('cannot create state task')
+            tasks.append(create(coro))
+            return tasks[0]
+
+        with patch('arm_servo.asyncio.create_task', fail_second):
+            with self.assertRaisesRegex(RuntimeError, 'cannot create state task'):
+                await self.card.call({'action': 'start', 'input_topic': '/test/control'})
+        self.assertTrue(self.bus.removed)
+        self.assertFalse(self.card.running)
+        self.assertIsNone(self.card.subscription)
+        self.assertIsNone(self.card.watchdog_task)
+        self.assertIsNone(self.card.state_task)
+        self.assertTrue(tasks[0].cancelled())
+        self.assertEqual(inspect.getcoroutinestate(tasks[1]), inspect.CORO_CLOSED)
+
     async def test_state_poll_lease_does_not_change_other_owners_or_idle_period(self):
         card, socket = real_transport_plugin()
         card.publisher = self.bus
@@ -731,37 +765,38 @@ class StateAndObsAgeTests(unittest.IsolatedAsyncioTestCase):
         try:
             await card.call({'action': 'start', 'input_topic': '/test/control'})
             await asyncio.sleep(0)
-            self.assertEqual(card.reader.joint_poll_interval(), .15)
+            self.assertEqual(card.reader.joint_poll_interval(), .25)
             self.assertTrue(self.bus.published)
             self.assertFalse(socket.packets)
             self.assertIsNone(card.last_outcome)
+            await feed(card, message())
+            self.assertEqual(card.reader.joint_poll_interval(), .1)
             with card.reader.pose_feedback():
-                self.assertEqual(card.reader.joint_poll_interval(), .1)
-                await feed(card, message())
-                self.assertEqual(card.reader.joint_poll_interval(), .05)
                 await card.call({'action': 'pause'})
                 self.assertEqual(card.reader.joint_poll_interval(), .1)
-            self.assertEqual(card.reader.joint_poll_interval(), .15)
+            self.assertEqual(card.reader.joint_poll_interval(), .25)
         finally:
             await card.close()
         self.assertEqual(card.reader.joint_poll_interval(), .5)
 
     async def test_state_publish_period_tracks_target_without_renewing_lease(self):
         now, stamps = 0., []
+        self.reader.read_gripper = AsyncMock(wraps=self.reader.read_gripper)
 
         async def advance(delay):
             nonlocal now
             now += delay
-            self.card.target = q0() if .16 <= now < .26 else None
-            self.card.running = now < .5
+            self.card.target = q0() if .3 <= now < .5 else None
+            self.card.running = now < .8
 
         self.bus.publish = lambda *_: stamps.append(round(now * 1000))
         self.card.running = True
         with patch('arm_servo.time', monotonic=lambda: now), patch('arm_servo.asyncio', sleep=advance), \
                 patch.object(self.reader, 'pose_feedback', wraps=self.reader.pose_feedback) as lease:
             await self.card._state_loop()
-        lease.assert_called_once_with(.15)
-        self.assertEqual(stamps, [0, 150, 200, 250, 400])
+        lease.assert_called_once_with(.25)
+        self.assertEqual(stamps, [0, 250, 350, 450, 700])
+        self.assertEqual(self.reader.read_gripper.await_count, len(stamps))
 
     async def test_state_checks_topic_and_profile_before_rpc_and_samples_once_after_it(self):
         self.card.publisher = StateBus(topics=())
