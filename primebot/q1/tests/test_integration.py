@@ -18,7 +18,7 @@ class IntegratedEntryContract(unittest.TestCase):
                         if isinstance(n, ast.FunctionDef) and n.name == function_name)
         names = ("BatteryCard", "JointsCard", "ExpressionCard", "LedCard", "MicCard",
                  "PresetPosturesCard", "VendorLink", "LocoCard", "LocoStateCard", "LocoServoCard",
-                 "ImuCard", "CameraRgbCard", "VisionCaptureCard", "NativeTtsCard")
+                 "ImuCard", "CameraRgbCard", "VisionCaptureCard", "ActionRecordingCard", "NativeTtsCard")
         scope = {name: Mock(name=name, return_value=name) for name in names}
         scope["MicCard"].from_ros = Mock(return_value=SimpleNamespace(pulse_server="pulse-server", source="pulse-source"))
         scope["LocoStateCard"].return_value = SimpleNamespace(samples=object())
@@ -38,7 +38,8 @@ class IntegratedEntryContract(unittest.TestCase):
         mic = constructors["MicCard"].from_ros.return_value
         link = constructors["VendorLink"].return_value
         self.assertEqual(result, [state, imu, "BatteryCard", "LedCard", "PresetPosturesCard",
-                                  "NativeTtsCard", mic, "LocoCard", "LocoServoCard", "JointsCard",
+                                  "ActionRecordingCard", "NativeTtsCard", mic, "LocoCard",
+                                  "LocoServoCard", "JointsCard",
                                   "ExpressionCard", "CameraRgbCard", "VisionCaptureCard"])
         vendor_target = constructors["VendorLink"].call_args.kwargs["target"]
         self.assertIs(vendor_target.keywords["loco_state_output"], state.samples)
@@ -47,6 +48,7 @@ class IntegratedEntryContract(unittest.TestCase):
         driver = yaml.safe_load((Q1 / "driver.yaml").read_text(encoding="utf-8"))
         self.assertIn({"name": "loco_servo", "type": "actuator"}, driver["cards"])
         self.assertIn("loco_servo.py", (Q1 / "Dockerfile").read_text(encoding="utf-8"))
+        constructors["ActionRecordingCard"].assert_called_once_with(17, motion_link=link)
         constructors["NativeTtsCard"].assert_called_once_with(link)
         constructors["LocoCard"].assert_called_once_with(link)
         constructors["LocoServoCard"].assert_called_once_with(constructors["_ros"], link)
