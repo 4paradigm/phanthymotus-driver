@@ -1,16 +1,16 @@
-# M20 Pro Hikvision PTZ State (`ptz_state`)
+# Lynx M20 Pro Hikvision PTZ Status (`ptz_state`) Acceptance
 
-Read-only sensor card for querying the Lynx M20 Pro Hikvision gimbal position and move status over ISAPI (`GET /ISAPI/PTZCtrl/channels/{channel}/status`). It never sends PTZ movement commands.
+## Scope & Safety Boundaries
+- **Card**: `ptz_state` (`sensor`, strictly read-only, opt-in on `model_variant: pro` when `ptz_state.enabled: true`).
+- **Standard / Default isolation**: Standard M20 (`model_variant: standard`) and default `config.yaml` (`ptz_state.enabled: false`) do not register `ptz_state` and never contact the PTZ IP.
+- **Output stream**: `/{namespace}/lynx_m20/ptz_state` (`data/json`), registered via `prepare_publisher()` before `nodes.core.start()`.
+- **ISAPI endpoint**: Read-only `GET /ISAPI/PTZCtrl/channels/{channel_id}/status` only (no `PUT`, no movement, no focus/preset/patrol writes).
+- **Credentials & TLS**: Loaded strictly from mounted read-only files under `/run/secrets/` via `deploy/hikvision.override.yml` (`create_host_path: false`). No passwords or private keys appear in `configSchema` or MCP responses. Plain HTTP fails closed unless `allow_plain_http: true`.
+- **Unverified units**: Retains device-native `raw_status` (`azimuth`, `elevation`, `absoluteZoom`) and flat Canvas scalars (`raw_azimuth`, `raw_elevation`, `raw_absolute_zoom`). `pan_deg`, `tilt_deg`, `zoom_ratio`, `moving`, and `preset_id` remain `null` (`units_verified: false`) until verified against live PTZ firmware.
 
-## Configuration
-
-Configure the gimbal host, protocol/port, channel and credentials via either:
-- The card's Canvas config gear (`config` action — all credential and private endpoint fields are marked sensitive so solution packaging blanks them), or
-- Environment variables in `/opt/phanthy-motus/.env`: `M20_PTZ_HOST`, `M20_PTZ_SCHEME`, `M20_PTZ_PORT`, `M20_PTZ_CHANNEL`, `M20_PTZ_USERNAME`, `M20_PTZ_PASSWORD`, and optional `M20_PTZ_TLS_CA_FILE`, `M20_PTZ_TLS_SERVER_NAME`, `M20_PTZ_ALLOW_INSECURE_TLS`, or `M20_PTZ_CREDENTIAL_FILE`.
-
-## Acceptance checks
-
-1. Deploy this build on M20 Pro and confirm `ptz_state` registers alongside existing cards. Before setting credentials, confirm `info` returns `state: "ready"` and `query` returns `state: "unconfigured"` without moving the gimbal.
-2. Configure valid gimbal credentials and call `query`. Confirm `azimuth_raw`, `elevation_raw`, `zoom_raw` and derived `pan_deg`, `tilt_deg`, `zoom_x` (`scale_verified: false` until verified against physical angle) match the gimbal's actual pose.
-3. Click `start` on the Canvas card and verify `/{namespace}/lynx_m20/ptz_state` publishes `data/json` updates. Move the gimbal externally and verify the reported raw values update.
-4. Click `stop` and verify polling stops immediately (`state: "idle"`). Disconnect/block the gimbal or use invalid credentials and confirm `unavailable` / `auth_failed` / `stale` never report fake zero angles or leak credentials.
+## Verification Checklist
+- [x] Offline unit tests (`tests/test_lynx_m20_ptz_state.py`, `tests/test_lynx_m20_hikvision_client.py`): XML validation (missing/duplicate/non-finite/DTD rejection), raw-only fields, passive `info` while idle, explicit `start`/`stop`/restart lifecycle, failed read clearing previous raw values, worker join timeout & publisher fence `stop_unconfirmed` latching, Pro-only opt-in registration, Digest-only & mounted-CA TLS enforcement.
+- [x] Offline deployment & manifest tests (`tests/test_lynx_m20_deployment.py`, `scripts/check_service_yml.py`): default Standard/Pro manifests unaffected, `deploy/service.yml` untouched, `Dockerfile` packages `hikvision_client.py` and `ptz_state.py` without extra packages.
+- [ ] On-robot M20 Pro deployment with `deploy/hikvision.override.yml`: confirm `/run/secrets/m20_hikvision.json` and `/run/secrets/m20_hikvision_device_cert.pem` authenticate cleanly via HTTPS Digest against `10.21.31.64`.
+- [ ] Live MCP + Canvas verification: confirm `info` is passive before `start`, `query` returns `data_status: "fresh"` with live `raw_status`, `start` publishes flat `raw_azimuth`/`raw_elevation`/`raw_absolute_zoom` at 1 Hz, camera disconnect transitions to `unavailable` with `null` positions, and `stop` returns `idle` cleanly.
+- [ ] Physical scale check (optional follow-up): compare `raw_status` changes across known pan/tilt/zoom angles before ever enabling converted physical units.

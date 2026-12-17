@@ -38,4 +38,3 @@ cards:
   - { name: charging,              type: actuator }
   - { name: device,                type: actuator }
   - { name: battery,               type: sensor }
-  - { name: ptz_state,             type: sensor }
