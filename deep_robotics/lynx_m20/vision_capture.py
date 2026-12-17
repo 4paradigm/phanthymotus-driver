@@ -1,5 +1,6 @@
 """Record the M20 front RGB camera on demand."""
 
+import os
 import re
 import shutil
 import subprocess
@@ -19,17 +20,15 @@ MIB = 1024**2
 MAX_VIDEO_BYTES = 64 * MIB
 MIN_FREE_BYTES = 64 * MIB
 ERROR_TAIL_BYTES = 1024
-# Reserve 15 seconds for process cleanup and ACP notification retries.
-COMPLETION_TIMEOUT_S = MAX_DURATION_S + ENCODE_GRACE_S + PROBE_TIMEOUT_S + 15
-# The volume can contain other drivers' clips. Recognize both generations of M20 names.
-RECORDING_NAME = re.compile(
-    r"(?:m20_front_[0-9]{8}_[0-9]{6}Z_[a-f0-9]{8}|vision_capture_record_video_[a-f0-9]{32})\.mp4"
-)
+# Agent Core adds this to expected_duration_s for probing, cleanup and ACP retries.
+COMPLETION_GRACE_S = PROBE_TIMEOUT_S + 15
+COMPLETION_TIMEOUT_S = MAX_DURATION_S + ENCODE_GRACE_S + COMPLETION_GRACE_S
+RECORDING_NAME = re.compile(r"m20_front_[0-9]{8}_[0-9]{6}Z_[a-f0-9]{8}\.mp4")
 
 
 class M20VisionCapturePlugin:
-    def __init__(self, streams, config):
-        self._streams = streams
+    def __init__(self, front_url, config):
+        self.front_url = front_url
         self._output_dir = Path(config.get("output_dir", "/opt/phanthy-motus/data/vision_capture"))
         self._recording = archive.RecordingSlot(CARD)
 
@@ -46,7 +45,8 @@ class M20VisionCapturePlugin:
             "duration_s": {"type": "integer", "minimum": 1, "maximum": MAX_DURATION_S,
                            "default": DEFAULT_DURATION_S},
         })
-        schema["x-completion"] = {"actions": ["record_video"], "timeout": COMPLETION_TIMEOUT_S}
+        schema["x-completion"] = {"actions": ["record_video"], "timeout": COMPLETION_TIMEOUT_S,
+                                  "grace": COMPLETION_GRACE_S}
         return tool(CARD, "actuator", "山猫 M20 前置 RGB 视频录制", schema)
 
     def start(self):
@@ -79,7 +79,10 @@ class M20VisionCapturePlugin:
         duration = args.get("duration_s", DEFAULT_DURATION_S)
         if type(duration) is not int or not 1 <= duration <= MAX_DURATION_S:
             return archive.error("INVALID_DURATION", f"duration_s must be an integer from 1 to {MAX_DURATION_S}")
-        return self._recording.start(self._record, duration_s=duration)
+        reply = self._recording.start(self._record, duration_s=duration)
+        if reply["ok"]:
+            reply["expected_duration_s"] = duration + ENCODE_GRACE_S
+        return reply
 
     def _record(self, session):
         stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%SZ")
@@ -100,6 +103,8 @@ class M20VisionCapturePlugin:
             duration = self._probe_duration(temporary, session.duration_s)
             if shutil.disk_usage(path.parent).free < MIN_FREE_BYTES:
                 return archive.error("INSUFFICIENT_STORAGE", f"Recording would leave less than {MIN_FREE_BYTES // MIB} MiB free")
+            with temporary.open("rb+") as clip:
+                os.fsync(clip.fileno())
             archive.publish_file(temporary, path)
             session.set_final_output(path)
             return archive.ok("recorded", media_type="video", file_path=str(path), filename=path.name,
@@ -112,11 +117,15 @@ class M20VisionCapturePlugin:
                 archive.remove_partial(temporary)
 
     def _encode(self, session, path):
-        # Transcode the camera's H.265 stream to H.264 for browser playback.
+        # Start the clip clock at the first keyframe, even when joining mid-GOP.
+        video_filter = r"select=if(key\,st(0\,1)\,ld(0)),setpts=PTS-STARTPTS"
+        # 30 s at 12 Mbit/s plus a 12 Mbit VBV buffer leaves room for MP4 overhead.
         command = ["ffmpeg", "-nostdin", "-loglevel", "error", "-rtsp_transport", "tcp",
-                   "-i", self._streams["camera_front"]["url"], "-map", "0:v:0", "-an",
-                   "-vf", "setpts=PTS-STARTPTS", "-t", str(session.duration_s),
+                   "-fflags", "+discardcorrupt", "-threads", "4", "-filter_threads", "1",
+                   "-i", self.front_url, "-map", "0:v:0", "-an",
+                   "-vf", video_filter, "-t", str(session.duration_s),
                    "-c:v", "libx264", "-preset", "ultrafast", "-threads", "2", "-pix_fmt", "yuv420p",
+                   "-crf", "23", "-maxrate", "12M", "-bufsize", "12M",
                    "-fs", str(MAX_VIDEO_BYTES), "-movflags", "+faststart", "-f", "mp4", str(path)]
         # Waiting on a process with an undrained stderr pipe can deadlock.
         with tempfile.TemporaryFile() as errors:

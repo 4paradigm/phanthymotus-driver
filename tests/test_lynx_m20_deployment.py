@@ -49,10 +49,12 @@ class DeploymentTests(unittest.TestCase):
         self.assertEqual("always", svc["restart"])
         self.assertEqual("local", svc["logging"]["driver"])
         dockerfile = (DRIVER / "Dockerfile").read_text()
+        self.assertIn("vision_capture.py", dockerfile)
+        self.assertIn("libx264", dockerfile)
+        self.assertIn("ffprobe -version", dockerfile)
         self.assertIn("domain_bridge.py", dockerfile)
         self.assertIn("fastdds-robot.xml.in", dockerfile)
         self.assertIn("battery_plugin.py", dockerfile)
-        self.assertIn("vision_capture.py", dockerfile)
         self.assertIn("COPY deploy/ /deploy/", dockerfile)
         # Logging must remain safe even when started outside Compose.
         image_env = " ".join(line[4:] for line in dockerfile.splitlines() if line.startswith("ENV "))
@@ -124,6 +126,7 @@ class DeploymentTests(unittest.TestCase):
 class RuntimeIntegrationTests(unittest.TestCase):
     def test_factory_retains_manifest_and_pro_capabilities(self):
         from common.vendor_runtime import DriverBundle
+        from deep_robotics.lynx_m20.vision_capture import M20VisionCapturePlugin
 
         config = yaml.safe_load((DRIVER / "config.yaml").read_text(encoding="utf-8"))
         manifest = yaml.safe_load((DRIVER / "driver.yaml").read_text(encoding="utf-8"))
@@ -159,6 +162,10 @@ class RuntimeIntegrationTests(unittest.TestCase):
                                                 for call in core.method_calls[:-1]))
                         self.assertTrue(any(call[0] == "create_publisher" for call in core.method_calls[:-1]))
                         self.assertEqual("/lynx_m20/lynx_m20/motion_info", nodes.streams["motion_info"]["topic"])
+                        recorder = next(p for p in plugins if isinstance(p, M20VisionCapturePlugin))
+                        front = DriverBundle(plugins).dispatch("camera_front", {})
+                        self.assertEqual(f"rtsp://{native.host}:8554/video1", recorder.front_url)
+                        self.assertEqual(front.get("source_url", front.get("url")), recorder.front_url)
                         # Exercise every actually registered Card for each model,
                         # not just representative fake state-stream names.
                         bundle = DriverBundle(plugins)

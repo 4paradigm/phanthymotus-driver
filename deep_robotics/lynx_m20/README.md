@@ -23,7 +23,7 @@ Dockerfile 会在解压和编译前再次校验 SHA256。归档内保留上游 `
 
 Standard 和 Pro 的雷达卡都以 `sensor/pointcloud` 发布，每帧最多 10,000 个点。聚合状态仅记录点数、帧信息和数据新鲜度。解码使用 `python3-numpy` 批量读取带步长的 XYZ，Pro 还会检查采集时间以拒绝合流帧。这样可以避免在两路 ROS 回调内逐点执行 Python 解码。Ubuntu 22.04 ARM64 的 NumPy 包约 4 MB，安装后约 22 MB。这是软件包本身的大小，镜像实际增量取决于基础镜像和已有依赖。[Ubuntu 软件包](https://packages.ubuntu.com/jammy-updates/python/python3-numpy)
 
-前置相机输出 H.265。为方便浏览器播放，录像时使用 FFmpeg 的 `libx264` 转为 H.264，再用 `ffprobe` 校验时长。转码会占用机载 CPU。镜像通过 `--no-install-recommends` 安装 `ffmpeg`，新增的编解码库会增大镜像，实际增量取决于基础镜像已有的依赖。Compose 将 `/opt/phanthy-motus/data/vision_capture` 挂载到宿主机同名目录，容器重建后录像仍保留。
+录像使用 Ubuntu 的 `ffmpeg` 包解码 H.265、编码 H.264 并用 `ffprobe` 校验时长。镜像只安装一次该包，使用 `--no-install-recommends`。在同一台主机上用 `docker image ls --tree` 对比使用相同 ROS 基础层的 M20 ARM64 构建，未安装 FFmpeg 的 `release.261215.60ce035` 占 1.14 GB，相机预览版 `release.261216.0ed5989` 占 1.52 GB，录像版 `release.261217.af7c01c` 占 1.53 GB。录像版比未安装 FFmpeg 的版本多约 385 MB（磁盘占用），压缩内容从 264 MB 增至 369 MB。这是不同构建的整镜像差值，不能把预览和录像的增量相加。
 
 ## 双雷达和状态监控
 
@@ -46,22 +46,23 @@ Agent Core 收到注册后会立即探测 MCP，所以共享运行时先绑定 H
 - 选配自主充电：开始、退出和异常强制复位。
 - 设备与状态：前后灯、常规/导航/辅助模式、休眠与自动休眠、16 关节反馈、双电池、温度和错误列表。
 - 双路相机：返回官方 H.265 RTSP 地址 `video1`/`video2`；文档明确相机不发布 ROS 2/DDS 话题。
-- RGB 录像通过 `vision_capture` 的 `record_video` 动作录制前置相机。`duration_s` 接受 1–30 的整数，省略时录制 5 秒。完成事件返回无声 H.264 MP4 的路径，默认保存在 `/opt/phanthy-motus/data/vision_capture/videos/`。`stop` 可取消本次录像。
 - M20 Pro：将 `model_variant` 改为 `pro` 后，额外开放里程计、定位初始化、单点导航、取消和状态查询。
 
 ## 录像管理和验证
 
-前置相机录像按 UTC 时间命名，例如 `m20_front_20261217_093000Z_0123abcd.mp4`。录制前要求目标分区至少有 128 MiB 可用空间。单段达到 64 MiB 或发布前剩余空间低于 64 MiB 时，驱动会放弃本次录像并清理临时文件。已保存的录像不会自动删除。
+在 `vision_capture` 中调用 `{"action":"record_video","duration_s":5}` 录制前置 RGB 视频。`duration_s` 接受 1–30 的整数，省略时录制 5 秒。录像直接连接 `rtsp://<basic_server.host>:8554/video1`，无需启动预览。预览和录像同时使用时会建立两条 RTSP 连接。`stop` 仅取消录像。完成事件返回无声 H.264 MP4 的路径，默认保存在宿主机和容器同名挂载的 `/opt/phanthy-motus/data/vision_capture/videos/`。
 
-在 `vision_capture` 中调用 `{"action":"list"}` 可按修改时间从新到旧查看录像，包括旧版以动作 ID 命名的 MP4。需要释放空间时，用 `{"action":"delete","name":"m20_front_20261217_093000Z_0123abcd.mp4"}` 指定列表中的完整文件名。该操作会永久删除所选文件。
+FFmpeg 从首个关键帧开始计时，为 H.265 解码指定 4 个线程，为 H.264 编码指定 2 个线程。`libx264` 使用 CRF 23，峰值码率设置为 12 Mbit/s，VBV 缓冲为 12 Mbit。按 30 秒加一个缓冲区估算，视频数据约 46.5 MB，给 64 MiB 单段上限留出封装余量。录制前要求目标分区至少有 128 MiB 可用空间。单段达到 64 MiB 或发布前剩余空间低于 64 MiB 时，驱动会放弃本次录像并清理临时文件。
 
-在仓库根目录运行以下测试。默认用 `libx265` 生成合成输入，实际调用 FFmpeg 转码，并用 ffprobe 逐帧解码 1 秒和 30 秒两段成片。缺少 FFmpeg、ffprobe 或合成编码器时会跳过合成测试。
+`{"action":"list"}` 按修改时间从新到旧列出本卡按 UTC 时间命名的 `m20_front_*.mp4`。已保存的录像不会自动删除。用 `{"action":"delete","name":"m20_front_20261217_093000Z_0123abcd.mp4"}` 指定列表中的完整文件名可永久删除该文件。
+
+在仓库根目录运行媒体测试。默认用 `libx265` 合成 1 秒输入，缺少 FFmpeg、ffprobe 或合成编码器时跳过。以下命令使用 1080p、30 FPS 的动态噪声画面，录制 1 秒和 30 秒并逐帧解码成片。
 
 ```bash
-python3 -m pytest -q -s -rs tests/test_lynx_m20_video_media.py
+M20_TEST_VIDEO_STRESS=1 python3 -m pytest -q -s -rs tests/test_lynx_m20_video_media.py
 ```
 
-在已获准录制的 M20 Pro 机载测试环境中，给同一命令设置前置 RTSP 地址即可使用实际相机。测试写入 pytest 临时目录，输出请求时长、实际耗时、文件大小、成片时长和解码帧数。现场画面按当地数据管理要求处理。
+在已获准录制的 M20 Pro 上指定前置 RTSP 地址即可直接测试两种时长。测试写入 pytest 临时目录，输出分辨率、平均帧率、解码帧数、大小、录制耗时和时长偏差。`child_cpu` 是录制和时长校验子进程的平均 CPU 占用，100% 表示占满一个逻辑核。测试用本地回调接收结果，无需启动 Agent Core。
 
 ```bash
 M20_TEST_FRONT_RTSP=rtsp://10.21.31.103:8554/video1 python3 -m pytest -q -s tests/test_lynx_m20_video_media.py
