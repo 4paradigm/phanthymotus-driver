@@ -2988,6 +2988,43 @@ class RpcDispatchTests(unittest.TestCase):
             self._wait_until(lambda: hand.stream.ended is not None)
         self.assertTrue(hand.stream.ended.startswith("gate_rejected"))
 
+    def test_hand_hold_keeps_streaming_while_gate_blocks(self):
+        # A slow state query must not open a gap: the hand lets go 3-4 s
+        # after commands stop, and the streaming contract is <=30 ms.
+        self._o10_feedback()
+        hand = find_plugin(self.plugins, "hand_control")
+        self.addCleanup(hand.stop)
+        entered = threading.Event()
+
+        def slow_gate():
+            entered.set()
+            time.sleep(4)
+            return None
+
+        stamps = []
+        publish = self.nodes.hand_command_pub.publish
+        with patch.object(hand.stream, "GATE_PERIOD_S", 0.01), \
+                patch.object(hand.stream, "gate", side_effect=slow_gate), \
+                patch.object(self.nodes.hand_command_pub, "publish",
+                             side_effect=lambda msg: (stamps.append(time.monotonic()), publish(msg))):
+            hand.dispatch("close", {"side": "right", "hold": True})
+            self.assertTrue(entered.wait(2))
+            begin = time.monotonic()
+            time.sleep(4)
+            window = [t for t in stamps if t >= begin]
+        self.assertGreater(len(window), 200)
+        gaps = [b - a for a, b in zip(window, window[1:])]
+        self.assertLess(max(gaps), 0.1, "publishing stalled behind the state query")
+        self.assertTrue(hand.stream.snapshot()[1])
+
+    def test_hand_hold_gate_uses_short_rpc_timeout(self):
+        hand = find_plugin(self.plugins, "hand_control")
+        info = {"action": "MOTION", "status": "RUNNING", "stage": ""}
+        with patch.object(device, "_mc_info", return_value=info) as mc_info:
+            self.assertIsNone(hand.stream.gate())
+        mc_info.assert_called_once_with(self.nodes.rpc, hand.GATE_RPC_TIMEOUT_S)
+        self.assertLess(hand.GATE_RPC_TIMEOUT_S, 1.0)
+
     def test_hand_lifecycle_stop_releases_hold(self):
         self._o10_feedback()
         hand = self._hold_hand()

@@ -3401,10 +3401,10 @@ def _notify_async(action_id, status, result, tool_name):
                      daemon=True, name=f"a3_acp_{action_id}").start()
 
 
-def _motion_gate(rpc, card: str):
+def _motion_gate(rpc, card: str, timeout=None):
     """Structured rejection for actuators that only act in MOTION, else None."""
     try:
-        info = _mc_info(rpc)
+        info = _mc_info(rpc, timeout)
     except Exception as exc:
         return _rejected("NOT_READY", f"无法读取运动控制状态: {exc}",
                          "检查 MDU 连接后重试", current="UNKNOWN")
@@ -4357,6 +4357,10 @@ class JointCommandStream:
     in a row, so one dropped RPC does not drop what the hand holds. The O10Hand
     drops back to its default pose 3-4 s after commands stop (A3, 2026-12-17),
     so holding a grasp means the driver keeps sending it.
+
+    The gate is an RPC and runs on its own watcher thread: the publishing thread
+    never waits on it, so a slow or timed-out state query cannot open a gap in
+    the 100 Hz stream (dev guide §7.3 allows <=30 ms) and let the hand go.
     """
 
     PERIOD_S = 0.01
@@ -4371,6 +4375,7 @@ class JointCommandStream:
         self._deadline = None
         self._generation = 0
         self._thread = None
+        self._watcher = None
         self.ended = None
 
     def snapshot(self):
@@ -4392,6 +4397,10 @@ class JointCommandStream:
             if self._thread is None:
                 self._thread = threading.Thread(target=self._run, daemon=True, name=self.name)
                 self._thread.start()
+            if self._deadline is None and self._watcher is None:
+                self._watcher = threading.Thread(target=self._watch, daemon=True,
+                                                 name=f"{self.name}_gate")
+                self._watcher.start()
 
     def release(self, reason="released"):
         with self._lock:
@@ -4403,9 +4412,16 @@ class JointCommandStream:
             self._positions, self._deadline, self.ended = None, None, reason
             self._generation += 1
 
+    def _end_if_current(self, generation, reason):
+        with self._lock:
+            current = generation == self._generation
+            if current:
+                self._end(reason)
+        if current:
+            print(f"[{self.name}] stream ended: {reason}", flush=True)
+
     def _run(self):
-        next_gate = time.monotonic() + self.GATE_PERIOD_S
-        unknown = 0
+        """Publishing thread: never blocks on anything but the publish itself."""
         while True:
             time.sleep(self.PERIOD_S)
             now = time.monotonic()
@@ -4416,27 +4432,29 @@ class JointCommandStream:
                     self._thread = None
                     return
                 positions, frame_id, generation = self._positions, self._frame_id, self._generation
-                held = self._deadline is None
-            reason = None
-            if held and now >= next_gate:
-                next_gate = now + self.GATE_PERIOD_S
+            try:
+                getattr(self.nodes, self.pub_attr).publish(
+                    self.nodes.joint_command_frame(positions, frame_id))
+            except Exception as exc:
+                self._end_if_current(generation, f"publish_failed: {exc}")
+
+    def _watch(self):
+        """Gate thread for held streams; exits once nothing is held."""
+        unknown = 0
+        while True:
+            time.sleep(self.GATE_PERIOD_S)
+            with self._lock:
+                if self._positions is None or self._deadline is not None:
+                    self._watcher = None
+                    return
+                generation = self._generation
+            try:
                 rejected = self.gate()
-                unknown = unknown + 1 if rejected and rejected.get("current") == "UNKNOWN" else 0
-                if rejected and (unknown == 0 or unknown >= self.GATE_UNKNOWN_LIMIT):
-                    reason = f"gate_rejected: {rejected.get('reason', rejected)}"
-            if reason is None:
-                try:
-                    getattr(self.nodes, self.pub_attr).publish(
-                        self.nodes.joint_command_frame(positions, frame_id))
-                except Exception as exc:
-                    reason = f"publish_failed: {exc}"
-            if reason:
-                with self._lock:
-                    current = generation == self._generation
-                    if current:
-                        self._end(reason)
-                if current:
-                    print(f"[{self.name}] stream ended: {reason}", flush=True)
+            except Exception as exc:
+                rejected = {"current": "UNKNOWN", "reason": str(exc)}
+            unknown = unknown + 1 if rejected and rejected.get("current") == "UNKNOWN" else 0
+            if rejected and (unknown == 0 or unknown >= self.GATE_UNKNOWN_LIMIT):
+                self._end_if_current(generation, f"gate_rejected: {rejected.get('reason', rejected)}")
 
 
 def _hand_side(name):
@@ -4458,10 +4476,15 @@ class HandControlPlugin:
     不会让它松开；O10Hand 只认整手帧，所以保持期间另一只手也停在最后一次指令的位置。
     """
 
+    # Hold re-check of MOTION; same bound as the mc_mode monitor, not the 5 s
+    # RPC default, so an outage is noticed within GATE_UNKNOWN_LIMIT seconds.
+    GATE_RPC_TIMEOUT_S = 0.4
+
     def __init__(self, nodes):
         self.nodes = nodes
         self.stream = JointCommandStream(
-            nodes, "hand_command_pub", lambda: _motion_gate(nodes.rpc, "hand_control"), "a3_hand_hold")
+            nodes, "hand_command_pub",
+            lambda: _motion_gate(nodes.rpc, "hand_control", self.GATE_RPC_TIMEOUT_S), "a3_hand_hold")
         self._held_sides = set()
         self._lock = threading.RLock()
 
