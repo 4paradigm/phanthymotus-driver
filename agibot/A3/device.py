@@ -8,8 +8,8 @@ control/query, plus rclpy topic mirroring for sensor streams, on top of the same
 `common/vendor_runtime.py` bundle/MCP skeleton as `agibot/AimDK_X2`.
 
 Compute-unit layout (fixed internal IPs, dev guide §3.2):
-  - HDU 10.42.10.10 — interaction: :59301 TTS/AgentControl, :56666 HalAudio/MicSource
-    volume/PlayFile/StopPlay, :51049 ResourceService
+  - HDU 10.42.10.10 — :59301 TTS/AgentControl, :56666 HalAudio mic source/volume,
+    :51049 ResourceService
   - ADU 10.42.10.11 — :50807 Mapping/Localization/Topo, :53176 PncService navigation,
     :50583 SLAM relocalization
   - MDU 10.42.10.12 — :56322 MotionControlAction/MotionService, :56444 MotionCommand,
@@ -328,8 +328,10 @@ TTS_AIMDK_STATES = {
 # 媒体文件播放留出充足裕量；轮询 GetAudioStatus，超时兜底。
 TTS_COMPLETION_TIMEOUT_S = 180
 
-# Volume (docs §7.2.3): 0-100 scale but >70 risks damage — clamped in dispatch too.
+# Volume (AimDK §7.2.7): 0-100 scale but >70 risks speaker damage.
 VOLUME_HARD_MAX = 70
+# Spelling in the shipped AimDK 3.2 VolumeType protobuf enum.
+BUILT_IN_SPEAKER = "SPEAKRE_BUILT_IN"
 
 # spatial_map renderer budget (same contract as tianyi2.0/g1 map-view cards):
 # canonical binary = struct('<fffBI', x, y, display_yaw, flags=7, n) + xyz points
@@ -442,11 +444,25 @@ def create_header(control_source: str = "ControlSource_SAFE") -> dict:
 
 
 class RpcError(RuntimeError):
-    """Vendor RPC rejected the request (nonzero header.code in the response)."""
+    """The robot RPC failed or returned an unusable response."""
 
     def __init__(self, message, *, code=None):
         super().__init__(message)
         self.code = str(code) if code is not None else None
+
+
+class RpcTransportError(RpcError):
+    """The HTTP exchange itself failed, so the robot's answer is unknown.
+
+    Separate from a plain `RpcError`, which means the robot answered and
+    REJECTED the request. A caller deciding whether a command may already have
+    taken effect needs that distinction: a rejection is final, a transport
+    failure is not.
+    """
+
+
+class EmptyRpcResponse(RpcTransportError):
+    """The HTTP request received a 2xx status with no response body."""
 
 
 class RpcClient:
@@ -462,15 +478,41 @@ class RpcClient:
         self._transport = transport  # callable(url, payload, timeout) -> response dict
 
     def call(self, service: str, method: str, payload: dict | None = None) -> dict:
+        """POST one RPC and return its JSON object, raising `RpcError` otherwise.
+
+        Every unusable-answer shape is classified here, for every service on
+        every compute unit -- not per call site. The field report that started
+        this (`Expecting value: line 1 column 1`) was `requests`' own JSON
+        decoder reacting to an empty 2xx body, and it named neither the URL,
+        the status nor the body. The volume write is only where it was noticed
+        first: the other thirty RPCs in this driver post to the same vendor
+        HTTP layer and fail the same way.
+        """
         url = f"http://{self.host}/rpc/aimdk.protocol.{service}/{method}"
         body = payload if payload is not None else {"header": create_header()}
         if self._transport is not None:
             response = self._transport(url, body, self.timeout)
         else:
             import requests
-            response = requests.post(url, json=body, timeout=self.timeout).json()
+            try:
+                reply = requests.post(url, json=body, timeout=self.timeout)
+            except requests.RequestException as exc:
+                raise RpcTransportError(f"{url}: {exc}") from exc
+            context = f"{url}: HTTP {reply.status_code}"
+            if not 200 <= reply.status_code < 300:
+                raise RpcTransportError(f"{context}, response={reply.text[:160]!r}")
+            if not reply.content.strip():
+                raise EmptyRpcResponse(f"{context}, empty response")
+            try:
+                response = reply.json()
+            except ValueError as exc:
+                raise RpcTransportError(
+                    f"{context}, expected JSON, response={reply.text[:160]!r}") from exc
         if not isinstance(response, dict):
-            raise ValueError(f"{service}/{method}: non-dict response {response!r}")
+            raise RpcTransportError(
+                f"{url}: expected a JSON object, got {type(response).__name__}")
+        if response.get("header") is not None and not isinstance(response["header"], dict):
+            raise RpcTransportError(f"{url}: expected a valid RPC header")
         # Vendor protocol signals failures via header.code — an HTTP 200 with a
         # nonzero code means the robot REJECTED the command. Raising here keeps
         # callers from treating the rejection as success (e.g. motion_play must
@@ -497,6 +539,30 @@ def _strip_prefix(value: str, prefix: str) -> str:
 def _require(condition: bool, message: str):
     if not condition:
         raise ValueError(message)
+
+
+def _builtin_volume_state(response: dict) -> tuple[int, bool]:
+    """Read the built-in speaker state, including protobuf JSON's omitted defaults."""
+    state = response.get("data", response)
+    if not isinstance(state, dict):
+        raise RpcError("GetAudioVolume: expected a speaker state object")
+    if error := response.get("error") or state.get("error"):
+        raise RpcError(f"GetAudioVolume: {str(error)[:160]}")
+    fields = {"audio_volume", "audioVolume", "is_mute", "isMute", "type"}
+    # A successful VolumeResponse may contain only its header when all
+    # three scalar fields have their protobuf defaults (built-in, 0, false).
+    if not fields.intersection(state) and not (
+            state.keys() == {"header"} and isinstance(state["header"], dict)):
+        raise RpcError("GetAudioVolume: response contains no speaker state")
+    speaker = state.get("type", BUILT_IN_SPEAKER)
+    if not ((type(speaker) is int and speaker == 0)
+            or speaker in (BUILT_IN_SPEAKER, "SPEAKER_BUILT_IN")):
+        raise RpcError("GetAudioVolume: response is for a different speaker")
+    volume = state.get("audio_volume", state.get("audioVolume", 0))
+    muted = state.get("is_mute", state.get("isMute", False))
+    if type(volume) is not int or not 0 <= volume <= 100 or type(muted) is not bool:
+        raise RpcError("GetAudioVolume: invalid audio_volume or is_mute")
+    return volume, muted
 
 
 def _clamp(value: float, low: float, high: float, label: str) -> float:
@@ -2251,7 +2317,7 @@ class A3Rpc:
 
     # -- MDU :50587 HDSService ---------------------------------------------------------
 
-    # -- HDU :59301 TTSService / AgentControlService / HalAudioService mic ------------
+    # -- HDU :59301 TTSService / AgentControlService ------------
 
     def play_tts(self, text: str, priority_level: str = "INTERACTION_L6", is_interrupted: bool = True,
                  trace_id: str = "") -> dict:
@@ -2275,6 +2341,8 @@ class A3Rpc:
     def set_voice_enable(self, enable: bool) -> dict:
         return self._unit(self.hdu_port, 59301).call("AgentControlService", "SetVoiceEnable", {"enable_voice": bool(enable)})
 
+    # -- HDU :56666 HalAudioService mic source and volume ---------------------------
+
     def set_mic_source(self, source: int) -> dict:
         # HalAudioService listens on the volume service port, 56666.
         payload = {"header": create_header(), "mic_source": int(source)}
@@ -2288,29 +2356,54 @@ class A3Rpc:
                 return item
         raise ValueError("HDU 未返回拾音源")
 
-    # -- HDU :56666 HalAudioService volume / PlayFile --------------------------------
-
     def get_audio_volume(self) -> dict:
-        return self._unit(self.hdu_port, 56666).call("HalAudioService", "GetAudioVolume", {})
+        return self._unit(self.hdu_port, 56666).call(
+            "HalAudioService", "GetAudioVolume", {})
 
     def set_audio_volume(self, volume: int, is_mute: bool = False) -> dict:
-        payload = {"audio_volume": int(volume), "is_mute": bool(is_mute), "type": "SPEAKER_BUILT_IN"}
-        return self._unit(self.hdu_port, 56666).call("HalAudioService", "SetAudioVolume", payload)
+        payload = {"audio_volume": volume, "is_mute": is_mute, "type": BUILT_IN_SPEAKER}
+        try:
+            response = self._unit(self.hdu_port, 56666).call(
+                "HalAudioService", "SetAudioVolume", payload)
+        except EmptyRpcResponse as exc:
+            reason = str(exc)
+        else:
+            if response.get("error"):
+                raise RpcError(f"HalAudioService/SetAudioVolume: {str(response['error'])[:160]}")
+            # §7.2.7: header.code acknowledges a volume write. is_success is unused.
+            if isinstance(response.get("header"), dict):
+                return {**response, "audio_volume": volume, "is_mute": is_mute}
+            # Anything else is unacknowledged, whatever fields it carries: the
+            # readback below decides, rather than an allowlist of response
+            # shapes guessed from one firmware build.
+            reason = f"HalAudioService/SetAudioVolume: no acknowledgment header in {str(response)[:160]}"
 
-    def play_file(self, file_name: str, priority: str = "DEFAULT") -> dict:
-        payload = {"pkg_name": "", "file_name": file_name, "file_path": "",
-                   "priority": priority, "priority_weight": 0, "samplerate": 16000}
-        return self._unit(self.hdu_port, 56666).call("HalAudioService", "PlayFile", payload)
-
-    def stop_play(self) -> dict:
-        return self._unit(self.hdu_port, 56666).call("HalAudioService", "StopPlay", {})
+        # A write may already have taken effect. Verify it, never replay it.
+        try:
+            readback = self.get_audio_volume()
+            actual = _builtin_volume_state(readback)
+        except RpcError as exc:
+            raise RpcError(f"{reason}; GetAudioVolume could not confirm the write: {exc}") from exc
+        if actual != (volume, is_mute):
+            raise RpcError(f"{reason}; GetAudioVolume returned volume={actual[0]}, mute={actual[1]}"
+                           f" (requested volume={volume}, mute={is_mute})")
+        return {**readback, "audio_volume": volume, "is_mute": is_mute, "confirmed_by": "GetAudioVolume"}
 
     # -- HDU :51049 ResourceService ---------------------------------------------------
 
-    def resource_list(self, resource_type: str) -> dict:
-        return self._unit(self.hdu_port, 51049).call(
+    def list_resources(self, resource_type: str) -> list:
+        response = self._unit(self.hdu_port, 51049).call(
             "ResourceService", "GetResourceList",
             {"header": create_header(), "resource_type": RESOURCE_TYPE_NAMES[resource_type]})
+        listing = response if "resources" in response else response.get("data")
+        if listing is None:
+            return []
+        if not isinstance(listing, dict):
+            raise RpcError("GetResourceList: expected a resource list object")
+        resources = listing.get("resources", [])
+        if not isinstance(resources, list):
+            raise RpcError("GetResourceList: expected an array of resources")
+        return resources
 
     # -- ADU :50807 MappingService / LocalizationService -------------------------------
 
@@ -4575,9 +4668,7 @@ class MotionPlayPlugin:
 
     def _list_motions(self):
         """Playable motions: a resource needs an absolute path and a duration."""
-        response = self.nodes.rpc.resource_list("motion")
-        # AimDK returns resources at the top level; older firmware nests them in data.
-        resources = response.get("resources") or (response.get("data") or {}).get("resources") or []
+        resources = self.nodes.rpc.list_resources("motion")
         motions = []
         for r in resources:
             path, duration = r.get("resource_path") or r.get("path"), r.get("duration")
@@ -4685,6 +4776,8 @@ class TtsPlugin:
 
       - speak：PlayTTS 文本转语音（text ≤ 1024 字节，priority_level 分
         BACKGROUND_L1 / SERVICE_L2 / INTERACTION_L6，is_interrupted 可打断）；
+      - list：GetResourceList 列出 audio 资源（play_media 的文件名来源，
+        和 motion_play / face_play 一样「谁播谁列」）；
       - play_media：PlayMediaFile 播放音频/视频文件；
       - status：GetAudioStatus 按 trace_id 查询播报状态
         （AimDK 返回 TTSStatusType）；
@@ -4696,6 +4789,7 @@ class TtsPlugin:
 
     ACTIONS = {
         "speak": (["text"], "播报一段中文/英文文本（异步：播完由 ACP 通知，无需重复查询 status）"),
+        "list": ([], "列出可播放的 audio 媒体资源（GetResourceList audio 类）"),
         "play_media": (["file_name"], "播放媒体文件（audio 资源文件名，含扩展名；"
                                        "异步：返回 action_id，完成后回报 ACP）"),
         "status": (["trace_id"], "按 trace_id 查询 AimDK 播报状态"),
@@ -4960,6 +5054,8 @@ class TtsPlugin:
             return {"state": "idle", "response": response}
         if action == "info":
             return {"state": "ready"}
+        if action == "list":
+            return {"resources": self.nodes.rpc.list_resources("audio")}
         if action == "speak":
             text = args.get("text", "")
             _require(len(text.encode("utf-8")) <= TTS_MAX_TEXT_BYTES,
@@ -5019,78 +5115,6 @@ class TtsPlugin:
                                                       "trace_id": requested_trace or active_trace})
             return jsonable(self.nodes.rpc.stop_tts_trace_id(requested_trace))
         raise ValueError(f"tts: unknown action {action!r}")
-
-
-class AudioPlugin:
-    """audio 卡片：音频播放 + 音量控制一体化（原 audio_play/volume 两卡并入 —
-    同为 HDU HalAudioService）。
-
-      - play / stop_play：PlayFile 播放音频文件（DEFAULT 优先级）/ StopPlay 停止；
-      - get_volume / set_volume / mute / unmute：GetAudioVolume / SetAudioVolume。
-    开发文档硬性限制：音量 >70 有损坏硬件风险，本插件在 RPC 之外再次钳制
-    max_volume（config plugins.audio.max_volume，默认 70）。
-    """
-
-    ACTIONS = {
-        "list": ([], "列出可用 audio 音频资源（GetResourceList audio 类）"),
-        "play": (["file_name"], "播放音频文件（audio 资源文件名）"),
-        "stop_play": ([], "停止当前正在播放的音频（HalAudioService/StopPlay）"),
-        "get_volume": ([], "查询当前音量（返回 is_sucess —— 官方接口拼写如此）"),
-        "set_volume": (["volume"], f"设置音量 0~{VOLUME_HARD_MAX}"),
-        "mute": ([], "静音（is_mute=true）"),
-        "unmute": ([], "取消静音（is_mute=false）"),
-    }
-
-    def __init__(self, nodes, max_volume=VOLUME_HARD_MAX):
-        self.nodes = nodes
-        self.max_volume = min(int(max_volume), VOLUME_HARD_MAX)
-
-    def get_tool(self):
-        schema = action_schema(self.ACTIONS, {
-            "file_name": {"type": "string", "description": "音频文件名（list → audio）"},
-            "volume": {"type": "integer", "minimum": 0, "maximum": self.max_volume,
-                       "description": f"目标音量 0~{self.max_volume}"},
-        })
-        # 与 tts 卡共用同一扬声器 —— 同一物理通道，两个工具需互相排队。
-        schema["x-resource"] = "mouth"
-        return tool("audio", "actuator", f"音频播放与音量控制 + 音频资源列表（HalAudioService/ResourceService RPC；"
-                                          f"音量 0~{self.max_volume}，硬件上限 {VOLUME_HARD_MAX}，超限有损坏风险）",
-                    schema)
-
-    def start(self):
-        pass
-
-    def stop(self):
-        pass
-
-    def dispatch(self, action, args):
-        if action == "start":
-            return {"state": "ready"}
-        if action == "stop":
-            return {"state": "idle"}
-        if action == "info":
-            return {"state": "ready", "max_volume": self.max_volume}
-        if action == "list":
-            response = self.nodes.rpc.resource_list("audio")
-            return {"resources": (response.get("data") or {}).get("resources", [])}
-        if action == "play":
-            file_name = args.get("file_name", "")
-            _require(file_name, "file_name 不能为空")
-            return jsonable(self.nodes.rpc.play_file(file_name))
-        if action == "stop_play":
-            return jsonable(self.nodes.rpc.stop_play())
-        if action == "get_volume":
-            return jsonable(self.nodes.rpc.get_audio_volume())
-        if action == "set_volume":
-            volume = int(args.get("volume", 0))
-            _require(0 <= volume <= self.max_volume,
-                     f"音量必须在 0~{self.max_volume} 之间（开发文档限制 >70 有硬件损坏风险）")
-            return jsonable(self.nodes.rpc.set_audio_volume(volume, is_mute=False))
-        if action == "mute":
-            return jsonable(self.nodes.rpc.set_audio_volume(self.max_volume, is_mute=True))
-        if action == "unmute":
-            return jsonable(self.nodes.rpc.set_audio_volume(self.max_volume, is_mute=False))
-        raise ValueError(f"audio: unknown action {action!r}")
 
 
 class MicPlugin:
@@ -5207,16 +5231,34 @@ class MicPlugin:
 
 
 class SpeakerPlugin:
-    def __init__(self, nodes):
+    """Play PCM streams and control the built-in speaker via HDU RPCs."""
+
+    ACTIONS = {
+        "get_volume": ([], "查询扬声器音量和静音状态"),
+        "set_volume": (["volume"], "设置扬声器音量并解除静音"),
+        "mute": ([], "记住当前音量，将音量设为 0 并静音"),
+        "unmute": ([], "解除静音并恢复静音前的音量；无记录（如驱动重启）时恢复到配置上限"),
+    }
+
+    def __init__(self, nodes, max_volume=VOLUME_HARD_MAX):
         self.nodes = nodes
         self.topic = ""
         self._lock = threading.RLock()
+        self.max_volume = max(0, min(int(max_volume), VOLUME_HARD_MAX))
+        self._volume_lock = threading.Lock()
+        self._restore_volume = None
 
     def get_tool(self):
-        return tool("speaker", "actuator", "A3 扬声器（订阅 audio/pcm-16k 并输出到 AudioPlayback）",
-                    {"type": "object", "properties": {
-                        "input_topic": {"type": "string", "description": "输入音频 topic"},
-                    }}, topic_in=[{"format": "audio/pcm-16k"}])
+        schema = action_schema(self.ACTIONS, {
+            "input_topic": {"type": "string", "description": "输入音频 topic"},
+            "volume": {"type": "integer", "minimum": 0, "maximum": self.max_volume,
+                       "description": f"目标音量 0~{self.max_volume}"},
+        })
+        schema["x-resource"] = "mouth"
+        return tool("speaker", "actuator",
+                    f"A3 内置扬声器：接收 PCM 音频流，调节音量和静音（音量 0~{self.max_volume}；"
+                    f"媒体文件清单与播放在 tts 卡片）",
+                    schema, topic_in=[{"format": "audio/pcm-16k"}])
 
     def start(self):
         pass
@@ -5226,7 +5268,51 @@ class SpeakerPlugin:
             self.nodes.speaker_stop()
             self.topic = ""
 
+    def _change_mute(self, mute: bool) -> dict:
+        rpc = self.nodes.rpc
+        with self._volume_lock:
+            if mute:
+                try:
+                    level, was_muted = _builtin_volume_state(rpc.get_audio_volume())
+                except RpcError:
+                    pass  # Missing readback must not prevent a mute write.
+                else:
+                    if not was_muted or self._restore_volume is None:
+                        # Keep the snapshot even if the write loses its reply.
+                        self._restore_volume = level
+                return rpc.set_audio_volume(0, True)
+
+            current = rpc.get_audio_volume()
+            level, was_muted = _builtin_volume_state(current)
+            if was_muted:
+                # No snapshot means the driver restarted while muted, or something
+                # outside it muted the speaker. A nonzero reported level is such an
+                # outside mute keeping its volume, so honour it; zero is either this
+                # card's own mute (which writes 0) or genuine silence, and restoring
+                # that would "unmute" into silence and report success. Fall back to
+                # the configured ceiling there -- audible, never above the limit.
+                restore = self._restore_volume
+                if restore is None:
+                    restore = level or self.max_volume
+                current = rpc.set_audio_volume(min(restore, self.max_volume), False)
+            self._restore_volume = None
+            return current
+
     def dispatch(self, action, args):
+        if action == "get_volume":
+            return jsonable(self.nodes.rpc.get_audio_volume())
+        if action == "set_volume":
+            volume = args.get("volume")
+            if isinstance(volume, str) and volume.strip().isdecimal():
+                volume = int(volume)
+            _require(type(volume) is int and 0 <= volume <= self.max_volume,
+                     f"volume 必须是 0~{self.max_volume} 之间的整数")
+            with self._volume_lock:
+                response = self.nodes.rpc.set_audio_volume(volume)
+                self._restore_volume = None
+                return jsonable(response)
+        if action in ("mute", "unmute"):
+            return jsonable(self._change_mute(action == "mute"))
         with self._lock:
             if action in ("start", "play"):
                 topic = str(args.get("input_topic") or self.topic or "").strip()
@@ -5240,7 +5326,8 @@ class SpeakerPlugin:
                 self.stop()
                 return {"state": "idle"}
             if action == "info":
-                return {"state": "running" if self.topic else "idle", "topic": self.topic}
+                return {"state": "running" if self.topic else "idle", "topic": self.topic,
+                        "max_volume": self.max_volume}
             raise ValueError(f"speaker: unknown action {action!r}")
 
 
@@ -5287,8 +5374,7 @@ class FacePlayPlugin:
         if action == "info":
             return {"state": "ready"}
         if action == "list":
-            response = self.nodes.rpc.resource_list("emoticon")
-            return {"resources": (response.get("data") or {}).get("resources", [])}
+            return {"resources": self.nodes.rpc.list_resources("emoticon")}
         if action == "play":
             e_path = args.get("e_path", "")
             _require(e_path or args.get("e_id") is not None, "需要 e_path 或 e_id")
@@ -6119,8 +6205,11 @@ class AutoChargingPlugin:
             after = time.monotonic()
             try:
                 response = self._submit_command("charge_start")
-            except (OSError, ValueError) as exc:
+            except (OSError, ValueError, RpcTransportError) as exc:
                 # A lost HTTP response does not show whether the MDU started moving.
+                # `RpcTransportError` is that same case now that `RpcClient.call`
+                # classifies it instead of letting `requests` raise a bare
+                # ValueError; a vendor REJECTION stays an RpcError and propagates.
                 response = {"state": "start_unconfirmed", "reason": str(exc)}
             with self._lock:
                 if self._pending is not None:
@@ -6872,8 +6961,8 @@ def build_plugins(config, namespace, ros2):
     hand_control / head_control / waist_control (tianyi2.0/q5_bundle style).
     Card consolidation: joints merges the three joint-state streams; mc_mode
     absorbs mc_state and enforces the fixed FSM transition map; arm_control
-    absorbs arm_compliance; tts absorbs media_play; audio absorbs audio_play +
-    volume + the audio resource list; motion_play /
+    absorbs arm_compliance; tts absorbs media_play and the audio
+    resource list; speaker handles PCM playback and volume/mute; motion_play and
     face_play expose their own resource-list queries; controlled_spatial merges
     mapping + navigation + relocalization + map_get (incl. the map resource
     list); spatial_map is the sensor/mapping visualization card. wakeup dropped
@@ -6947,15 +7036,16 @@ def build_plugins(config, namespace, ros2):
         plugins["motion_play"] = MotionPlayPlugin(nodes)
     if enabled("tts"):
         plugins["tts"] = TtsPlugin(nodes)
-    if enabled("audio"):
-        plugins["audio"] = AudioPlugin(nodes,
-                                        max_volume=plugins_cfg.get("audio", {}).get("max_volume", VOLUME_HARD_MAX))
     if enabled("mic"):
         plugins["mic"] = MicPlugin(nodes, "mic")
     if enabled("ext_mic"):
         plugins["ext_mic"] = MicPlugin(nodes, "ext_mic")
     if enabled("speaker"):
-        plugins["speaker"] = SpeakerPlugin(nodes)
+        # `plugins.audio.max_volume` is where the limit used to live; a persisted
+        # config written before the cards merged still carries it there.
+        legacy_max = (plugins_cfg.get("audio") or {}).get("max_volume", VOLUME_HARD_MAX)
+        plugins["speaker"] = SpeakerPlugin(
+            nodes, max_volume=(plugins_cfg.get("speaker") or {}).get("max_volume", legacy_max))
     if enabled("resources"):
         plugins["model"] = ModelPlugin(nodes)
     if enabled("face_play") and wrapper_cmds:
