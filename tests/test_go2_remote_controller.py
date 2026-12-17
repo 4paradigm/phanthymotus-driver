@@ -114,6 +114,9 @@ def test_sport_mode_is_raw_and_malformed_sample_invalidates_it():
         assert node.get_sport_mode() == {
             "mode": 1, "progress": 0., "gait_type": 2, "error_code": 1002, "ts": 100.01,
         }
+        sample.progress = float("nan")
+        node._on_state(sample)
+        assert node.get_sport_mode() is None
         node._on_state(types.SimpleNamespace(mode=None))
         assert node.get_sport_mode() is None
 
