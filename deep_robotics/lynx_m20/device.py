@@ -427,11 +427,15 @@ class M20Nodes:
     def motion_summary(self):
         with self.lock:
             info = self.values.get("motion_info", {})
+            received_at = self._received_at.get("motion_info")
         data = info.get("data", {}) if isinstance(info, dict) else {}
+        age_s = max(0.0, time.monotonic() - received_at) if received_at is not None else None
         return {
             "state": data.get("motion_state", {}).get("state"),
             "gait": data.get("gait_state", {}).get("gait"),
             "vel_x": data.get("vel_x"), "vel_y": data.get("vel_y"), "vel_yaw": data.get("vel_yaw"),
+            "age_s": None if age_s is None else round(age_s, 3),
+            "fresh": age_s is not None and age_s <= STREAM_STALE_AFTER_S,
         }
 
     def snapshot(self):
@@ -672,39 +676,243 @@ class M20ChargePlugin:
         return {"state": "published", "topic": self.nodes.config["topics"]["charge"], "value": value}
 
 
+DEVICE_MODES = {"normal": 0, "navigation": 1, "assist": 2}
+AUTO_SLEEP_MIN_MINUTES = 5
+AUTO_SLEEP_MAX_MINUTES = 30
+
+
+def _classify_native_reply(reply: object, expected_type: int, expected_command: int) -> dict:
+    """Classify a basic_server reply; only explicit zero ErrorCode acknowledges."""
+    if not isinstance(reply, dict):
+        return {"state": "invalid_reply"}
+    result = _state_json_value(reply)
+    if result.get("state") == "disabled":
+        return {"state": "disabled"}
+    body = result.get("PatrolDevice")
+    if not isinstance(body, dict) or (body.get("Type"), body.get("Command")) != (expected_type, expected_command):
+        return {**result, "state": "invalid_reply"}
+    acknowledged = False
+    for section in (body.get("Items"), body, result):
+        if not isinstance(section, dict) or "ErrorCode" not in section:
+            continue
+        code = section["ErrorCode"]
+        if type(code) not in (int, str) or code == "":
+            return {**result, "state": "invalid_reply"}
+        if code not in (0, "0"):
+            return {**result, "state": "rejected", "vendor_error_code": code}
+        acknowledged = True
+    if not acknowledged:
+        return {**result, "state": "unconfirmed", "reason": "missing_result"}
+    return {**result, "state": "acknowledged"}
+
+
+def _send_native_command(native, expected_type: int, expected_command: int, items: dict) -> dict:
+    try:
+        reply = native.request(expected_type, expected_command, items)
+    except TimeoutError:
+        return {"state": "unconfirmed", "reason": "reply_timeout"}
+    except OSError:
+        return {"state": "unconfirmed", "reason": "transport_error"}
+    except ValueError:
+        return {"state": "invalid_reply"}
+    return _classify_native_reply(reply, expected_type, expected_command)
+
+
+def _parse_flag(value: object) -> bool | None:
+    if isinstance(value, bool):
+        return value
+    if type(value) is int and value in (0, 1):
+        return bool(value)
+    return None
+
+
 class M20DevicePlugin:
-    def __init__(self, nodes): self.nodes = nodes
+    def __init__(self, nodes):
+        self.nodes = nodes
+        self._sleep_lock = threading.Lock()
+        self._pending_sleep = None
+        self._last_mode = None
+
     def get_tool(self):
-        return tool("device", "actuator", "山猫 M20 灯光、使用模式和休眠管理", action_schema(
+        return tool("device", "actuator", "Lynx M20 usage mode and sleep management (lights moved to standalone lights card)", action_schema(
             {
-                "lights": (["front", "rear"], "独立设置前后照明灯"),
-                "mode": (["mode"], "切换常规、导航或辅助模式"),
-                "sleep": ([], "进入休眠；仅趴下且处于常规/辅助模式时允许"),
-                "wake": ([], "退出休眠"),
-                "auto_sleep": (["enabled"], "配置 5 到 30 分钟自动休眠"),
-                "sleep_status": ([], "查询休眠状态"),
+                "mode": (["mode"], "Switch usage mode: normal, navigation, or assist"),
+                "sleep": (["confirm"], "Request robot sleep; requires confirm=true, idle chassis, and fresh lying feedback"),
+                "wake": (["confirm"], "Request robot wake; requires confirm=true"),
+                "auto_sleep": (["enabled", "confirm"], "Configure 5 to 30 minute automatic sleep; requires confirm=true"),
+                "sleep_status": ([], "Query read-only sleep and auto-sleep status"),
             },
             {
-                "front": {"type": "boolean"}, "rear": {"type": "boolean"},
-                "mode": {"type": "string", "enum": ["normal", "navigation", "assist"]},
-                "enabled": {"type": "boolean"}, "minutes": {"type": "integer", "minimum": 5, "maximum": 30},
+                "mode": {"type": "string", "enum": list(DEVICE_MODES), "description": "Target usage mode"},
+                "enabled": {"type": "boolean", "description": "Enable or disable automatic sleep"},
+                "minutes": {
+                    "type": "integer",
+                    "minimum": AUTO_SLEEP_MIN_MINUTES,
+                    "maximum": AUTO_SLEEP_MAX_MINUTES,
+                    "default": AUTO_SLEEP_MIN_MINUTES,
+                    "description": "Idle timeout in minutes when auto_sleep is enabled (5-30)",
+                },
+                "confirm": {"type": "boolean", "description": "Must be true to execute sleep, wake, or auto_sleep writes"},
             },
         ))
+
     def start(self): pass
     def stop(self): pass
+
     def dispatch(self, action, args):
         if action in ("start", "info"): return {"state": "ready"}
         if action == "stop": return {"state": "idle"}
-        if action == "lights": return self.nodes.native.request(1101, 2, {"Front": int(args["front"]), "Back": int(args["rear"])})
-        if action == "mode": return self.nodes.native.request(1101, 5, {"Mode": {"normal": 0, "navigation": 1, "assist": 2}[args["mode"]]})
-        if action == "sleep": return self.nodes.native.request(1101, 6, {"Sleep": True})
-        if action == "wake": return self.nodes.native.request(1101, 6, {"Sleep": False})
-        if action == "sleep_status": return self.nodes.native.request(1101, 7)
-        if action != "auto_sleep":
-            raise ValueError(f"Unsupported device action: {action}")
-        items = {"Auto": bool(args["enabled"])}
-        if items["Auto"]: items.update({"Sleep": False, "Time": int(args.get("minutes", 5))})
-        return self.nodes.native.request(1101, 6, items)
+        if action == "mode":
+            return self._set_mode(args)
+        if action == "sleep_status":
+            return self._sleep_status()
+        if action in ("sleep", "wake", "auto_sleep"):
+            return self._sleep_command(action, args)
+        raise ValueError(f"Unsupported device action: {action}")
+
+    def _set_mode(self, args):
+        mode = args.get("mode")
+        if not isinstance(mode, str) or mode not in DEVICE_MODES:
+            raise ValueError("mode must be one of: normal, navigation, assist")
+        result = _send_native_command(self.nodes.native, 1101, 5, {"Mode": DEVICE_MODES[mode]})
+        if result["state"] in ("acknowledged", "unconfirmed"):
+            with self._sleep_lock:
+                self._last_mode = mode
+        return {**result, "requested_mode": mode, "physical_state_confirmed": False}
+
+    def _sleep_command(self, action, args):
+        if args.get("confirm") is not True:
+            return {"state": "confirmation_required", "action": action, "physical_state_confirmed": False}
+        if action == "auto_sleep":
+            enabled = args.get("enabled")
+            if not isinstance(enabled, bool):
+                raise ValueError("auto_sleep.enabled must be a boolean")
+            items = {"Auto": enabled}
+            expected = {"auto_sleep": enabled}
+            if enabled:
+                minutes = args.get("minutes", AUTO_SLEEP_MIN_MINUTES)
+                if type(minutes) is not int or not AUTO_SLEEP_MIN_MINUTES <= minutes <= AUTO_SLEEP_MAX_MINUTES:
+                    raise ValueError(f"auto_sleep.minutes must be an integer in [{AUTO_SLEEP_MIN_MINUTES}, {AUTO_SLEEP_MAX_MINUTES}]")
+                items.update({"Sleep": False, "Time": minutes})
+                expected.update({"sleep": False, "minutes": minutes})
+        elif action == "wake":
+            items = {"Sleep": False}
+            expected = {"sleep": False}
+        else:
+            items = {"Sleep": True}
+            expected = {"sleep": True}
+
+        with self._sleep_lock:
+            if self._pending_sleep is not None:
+                return {
+                    "state": "command_unresolved",
+                    "action": action,
+                    "pending_action": self._pending_sleep["action"],
+                    "physical_state_confirmed": False,
+                }
+            if action == "sleep":
+                if getattr(self.nodes, "_active_motion", None):
+                    return {
+                        "state": "precondition_failed",
+                        "action": action,
+                        "reason": "chassis_motion_active",
+                        "physical_state_confirmed": False,
+                    }
+                if self._last_mode == "navigation":
+                    return {
+                        "state": "precondition_failed",
+                        "action": action,
+                        "reason": "navigation_mode_active",
+                        "physical_state_confirmed": False,
+                    }
+                motion = self.nodes.motion_summary()
+                if motion.get("fresh") is not True or motion.get("state") != MOTION_STATES["lie"]:
+                    return {
+                        "state": "precondition_failed",
+                        "action": action,
+                        "reason": "fresh_lying_feedback_required",
+                        "motion_state": motion.get("state"),
+                        "motion_age_s": motion.get("age_s"),
+                        "physical_state_confirmed": False,
+                    }
+
+            result = _send_native_command(self.nodes.native, 1101, 6, items)
+            if result["state"] not in ("disabled", "rejected"):
+                self._pending_sleep = {"action": action, "expected": expected}
+            pending_name = self._pending_sleep["action"] if self._pending_sleep else None
+            return {
+                **result,
+                "action": action,
+                "pending_action": pending_name,
+                "physical_state_confirmed": False,
+            }
+
+    @staticmethod
+    def _matches_pending(pending, sleep_val, auto_val, minutes_val) -> bool:
+        if not pending:
+            return False
+        expected = pending["expected"]
+        return all(
+            actual is not None and actual == want
+            for actual, want in (
+                (sleep_val, expected.get("sleep")),
+                (auto_val, expected.get("auto_sleep")),
+                (minutes_val, expected.get("minutes")),
+            )
+            if want is not None
+        )
+
+    def _sleep_status(self):
+        with self._sleep_lock:
+            pending = self._pending_sleep
+            pending_name = pending["action"] if pending else None
+            try:
+                reply = self.nodes.native.request(1101, 7)
+            except TimeoutError:
+                return {"state": "status_unavailable", "reason": "reply_timeout", "physical_state_confirmed": False, "pending_action": pending_name}
+            except OSError:
+                return {"state": "status_unavailable", "reason": "transport_error", "physical_state_confirmed": False, "pending_action": pending_name}
+            except ValueError:
+                return {"state": "status_unavailable", "reason": "invalid_reply", "physical_state_confirmed": False, "pending_action": pending_name}
+
+            if not isinstance(reply, dict):
+                return {"state": "status_unavailable", "reason": "invalid_reply", "physical_state_confirmed": False, "pending_action": pending_name}
+            result = _state_json_value(reply)
+            if result.get("state") == "disabled":
+                return {"state": "disabled", "physical_state_confirmed": False, "pending_action": pending_name}
+            body = result.get("PatrolDevice")
+            if not isinstance(body, dict) or (body.get("Type"), body.get("Command")) != (1101, 7):
+                return {"state": "status_unavailable", "reason": "invalid_reply", "physical_state_confirmed": False, "pending_action": pending_name}
+
+            for section in (body.get("Items"), body, result):
+                if not isinstance(section, dict) or "ErrorCode" not in section:
+                    continue
+                code = section["ErrorCode"]
+                if type(code) not in (int, str) or code == "":
+                    return {"state": "status_unavailable", "reason": "invalid_reply", "physical_state_confirmed": False, "pending_action": pending_name}
+                if code not in (0, "0"):
+                    return {"state": "status_unavailable", "vendor_error_code": code, "physical_state_confirmed": False, "pending_action": pending_name}
+
+            items = body.get("Items") if isinstance(body.get("Items"), dict) else {}
+            sleep_val = _parse_flag(items.get("Sleep"))
+            auto_val = _parse_flag(items.get("Auto"))
+            raw_minutes = items.get("Time")
+            minutes_val = raw_minutes if type(raw_minutes) is int and raw_minutes >= 0 else None
+
+            confirmed = self._matches_pending(pending, sleep_val, auto_val, minutes_val)
+            if confirmed:
+                self._pending_sleep = None
+                pending_name = None
+            state = "confirmed" if confirmed else ("pending_feedback" if pending_name else "status")
+            physical_confirmed = confirmed if pending is not None else (sleep_val is not None)
+            return {
+                "state": state,
+                "sleep": sleep_val,
+                "auto_sleep": auto_val,
+                "auto_sleep_minutes": minutes_val,
+                "physical_state_confirmed": physical_confirmed,
+                "pending_action": pending_name,
+            }
 
 
 class M20ProNavigationPlugin:

@@ -327,13 +327,14 @@ class LynxM20ContractTests(unittest.TestCase):
         self.assertEqual(1, len(client._udp.sent))
 
     def test_device_commands_use_documented_native_protocol(self):
-        plugin = m20.M20DevicePlugin(FakeNodes())
-        lights = plugin.dispatch("lights", {"front": True, "rear": False})
-        self.assertEqual((1101, 2, {"Front": 1, "Back": 0}), (lights["type"], lights["command"], lights["items"]))
+        nodes = FakeNodes()
+        plugin = m20.M20DevicePlugin(nodes)
+        with self.assertRaises(ValueError):
+            plugin.dispatch("lights", {"front": True, "rear": False})
         mode = plugin.dispatch("mode", {"mode": "assist"})
-        self.assertEqual({"Mode": 2}, mode["items"])
-        sleep = plugin.dispatch("auto_sleep", {"enabled": True, "minutes": 10})
-        self.assertEqual({"Auto": True, "Sleep": False, "Time": 10}, sleep["items"])
+        self.assertEqual((1101, 5, {"Mode": 2}), (mode["type"], mode["command"], mode["items"]))
+        sleep = plugin.dispatch("auto_sleep", {"enabled": True, "minutes": 10, "confirm": True})
+        self.assertEqual((1101, 6, {"Auto": True, "Sleep": False, "Time": 10}), (sleep["type"], sleep["command"], sleep["items"]))
 
     def test_all_card_lifecycle_dispatch_is_separate_from_business_commands(self):
         from unittest.mock import Mock

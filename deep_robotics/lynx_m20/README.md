@@ -42,7 +42,7 @@ Agent Core 收到注册后会立即探测 MCP，所以共享运行时先绑定 H
 - 运动：起立、趴下、软急停、4 种官方步态、归一化轴控制、导航速度与停止。`axis`/`velocity` 支持 `duration`：留空默认 1 秒，大于 0 时持续刷新并到期自动归零，明确设为 0 时持续到独立 `stop`；底层 0.5 秒失联看门狗保持生效。ROS 2 起立会按文档等待反馈后执行 `state=1 → state=17`。
 - 运动事件：新增只读 `motion_events` Sensor，发布动作请求/接受、真实运动状态与步态变化、运动开始/更新/停止、定时结束和命令失败；请求接受与真实反馈确认分开记录。
 - 选配自主充电：开始、退出和异常强制复位。
-- 设备与状态：前后灯、常规/导航/辅助模式、休眠与自动休眠、16 关节反馈、双电池、温度和错误列表。
+- 设备与状态：常规/导航/辅助模式、休眠与自动休眠（不含灯光控制）、16 关节反馈、双电池、温度和错误列表。
 - 双路相机：返回官方 H.265 RTSP 地址 `video1`/`video2`；文档明确相机不发布 ROS 2/DDS 话题。
 - M20 Pro：将 `model_variant` 改为 `pro` 后，额外开放里程计、定位初始化、单点导航、取消和状态查询。
 
@@ -95,3 +95,36 @@ source timestamps; `info` reports the stream status. Other BMS fields
 temperatures) are not decoded.
 Consumers of the former `battery_0_*`/`battery_1_*` stream keys must switch
 to `bat1_*`/`bat2_*` respectively. The output topic and units are unchanged.
+
+## Device (`device`)
+
+The `device` actuator card (Standard and Pro) manages usage mode (`1101/5`),
+sleep/wake/auto-sleep (`1101/6`), and read-only sleep status (`1101/7`). Lamp
+control (`lights`, `front`, `rear`) is intentionally excluded from `device` and
+rejected as an unsupported action.
+
+- **Actions**:
+  - `mode` (`mode`: `"normal"` | `"navigation"` | `"assist"`): validates the
+    target mode strictly and sends `1101/5`.
+  - `sleep` (`confirm: true`): requires explicit boolean `confirm=true`, no
+    unresolved pending sleep write, no active chassis motion stream, no active
+    `navigation` mode tracked on this card, and fresh `/MOTION_INFO` lying
+    posture (`state == 4`, `age_s <= 3.0`) before sending `1101/6 {"Sleep": true}`.
+  - `wake` (`confirm: true`): requires `confirm=true` and no unresolved pending
+    sleep write; sends `1101/6 {"Sleep": false}`.
+  - `auto_sleep` (`enabled`: bool, `minutes`: int in `[5, 30]` when enabled,
+    `confirm: true`): rejects non-boolean `enabled` and out-of-range/boolean
+    `minutes`; sends `1101/6`.
+  - `sleep_status`: read-only `1101/7` query returning parsed `sleep`,
+    `auto_sleep`, and `auto_sleep_minutes`, and clearing any matching pending
+    sleep action (`state: "confirmed"`, `physical_state_confirmed: true`).
+- **Reply classification**: write commands preserve the native envelope,
+  always report `physical_state_confirmed: false`, and classify five terminal
+  states — `acknowledged` (only on explicit zero `ErrorCode`), `rejected`,
+  `unconfirmed` (timeout, transport error, or missing `ErrorCode`),
+  `invalid_reply`, and `disabled` (`basic_server.enabled: false`). Any
+  `acknowledged`, `unconfirmed`, or `invalid_reply` sleep write latches
+  `pending_action` and blocks subsequent sleep writes (`command_unresolved`)
+  until `sleep_status` confirms the target state. Note that positive `1101/5`,
+  `1101/6`, and `1101/7` replies in unit tests use the documented `PatrolDevice`
+  envelope and remain pending live M20 Pro hardware verification.
