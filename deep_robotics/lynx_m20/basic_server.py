@@ -73,7 +73,10 @@ class StreamDecoder:
             total = HEADER.size + length
             if len(self.buffer) < total:
                 break
-            frames.append(decode_frame(bytes(self.buffer[:total])))
+            message_id, payload = decode_frame(bytes(self.buffer[:total]))
+            if not isinstance(payload, dict) or not isinstance(payload.get("PatrolDevice"), dict):
+                raise ValueError("invalid basic_server response")
+            frames.append((message_id, payload))
             del self.buffer[:total]
         return frames
 
@@ -121,9 +124,7 @@ class BasicServerClient:
             return report, self._fault_report_at, error
 
     def _remember(self, payload: dict) -> None:
-        if not isinstance(payload, dict) or not isinstance(payload.get("PatrolDevice"), dict):
-            raise ValueError("invalid basic_server response")
-        body = payload["PatrolDevice"]
+        body = payload.get("PatrolDevice", {})
         body["Type"] = _protocol_int(body.get("Type"))
         body["Command"] = _protocol_int(body.get("Command"))
         # Fault replies are solicited. Only the matching request can commit one.
@@ -155,19 +156,20 @@ class BasicServerClient:
             self._tcp.sendall(encode_frame(message_id, *query, items))
             sent = True
             self._tcp.settimeout(max(0, deadline - time.monotonic()))
+            reply = None
             while time.monotonic() < deadline:
-                frames = self._decoder.feed(self._tcp.recv(65536))
-                for _, payload in frames:
+                for received_id, payload in self._decoder.feed(self._tcp.recv(65536)):
                     self._remember(payload)
-                for received_id, payload in frames:
                     body = payload.get("PatrolDevice", {})
-                    if received_id != message_id or (body["Type"], body["Command"]) != query:
-                        continue
+                    if reply is None and received_id == message_id and (body["Type"], body["Command"]) == query:
+                        reply = payload
+                # Process every interleaved report in the batch before returning the reply.
+                if reply is not None:
                     if fault:
                         with self._state_lock:
-                            self.latest["1002:3"] = payload
+                            self.latest["1002:3"] = reply
                             self._fault_report_at, self._fault_query_error = time.monotonic(), None
-                    return payload
+                    return reply
                 self._tcp.settimeout(max(0, deadline - time.monotonic()))
             raise TimeoutError("basic_server TCP 响应超时")
         except (OSError, ValueError) as exc:

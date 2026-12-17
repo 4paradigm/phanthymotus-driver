@@ -568,11 +568,11 @@ class M20StatePlugin:
         if name in DIAGNOSTICS:
             return self.nodes.diagnostic_topics[name]
         item = self.nodes.streams.get(name) or self.nodes.rtsp_streams.get(name)
+        if item and "skeleton_topic" in item:
+            return [{"topic": item["topic"], "format": item["format"]},
+                    {"topic": item["skeleton_topic"], "format": "sensor/skeleton"}]
         if item:
-            outputs = [{"topic": item.get("topic") or item["url"], "format": item["format"]}]
-            if skeleton := item.get("skeleton_topic"):
-                outputs.append({"topic": skeleton, "format": "sensor/skeleton"})
-            return outputs
+            return [{"topic": item.get("topic") or item["url"], "format": item["format"]}]
 
     def get_tools(self):
         result = [tool("state", "sensor", "山猫 M20 ROS 2 与 basic_server 聚合状态", topic_out=self._topic_out("state"))]
