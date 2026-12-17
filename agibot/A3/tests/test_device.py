@@ -590,14 +590,14 @@ class ToolInventoryTests(unittest.TestCase):
             switch.assert_called_once_with(False)
             card.stop()
 
-    def test_image_packages_shared_teaching_workbench(self):
+    def test_image_packages_local_teaching_workbench(self):
         manifest = yaml.safe_load((DEVICE_DIR / "driver.yaml").read_text())
         self.assertEqual(manifest["build_context_extras"], ["../../common"])
         for filename in ("__init__.py", "service.py", "package.py", "workbench.html"):
-            self.assertTrue((REPO_ROOT / "common" / "skill_workbench" / filename).is_file())
+            self.assertTrue((DEVICE_DIR / "skill_workbench" / filename).is_file())
         dockerfile = (DEVICE_DIR / "Dockerfile").read_text()
         self.assertIn("COPY common/ /work/common/", dockerfile)
-        self.assertNotIn("COPY skill_workbench/", dockerfile)
+        self.assertIn("COPY skill_workbench/ /work/agibot/A3/skill_workbench/", dockerfile)
         cards = {card["name"] for card in manifest["cards"]}
         self.assertTrue({"teleop_control", "a3_teaching"} <= cards)
         self.assertNotIn("motion_speed_control", cards)

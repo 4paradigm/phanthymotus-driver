@@ -43,7 +43,6 @@ footer.managing {z-index:4}
 <main class="shell">
   <ol class="steps" aria-label="进度"><li class="current"><b>1</b>设备检查</li><li><b>2</b>录制</li><li><b>3</b>试运行</li><li><b>4</b>保存</li></ol>
   <div id="error" class="error" role="alert" hidden></div>
-  <div id="control-recovery" class="error" role="status" hidden></div>
   <div id="refresh-error" class="error" role="status" hidden></div>
   <section id="prepare" class="layout">
     <div class="panel"><div class="row between section-title"><h2>设备与前置条件</h2><span class="status"><i id="connection-dot" class="dot"></i><span id="connection">连接中</span></span></div><div id="checks"></div>
@@ -54,7 +53,7 @@ footer.managing {z-index:4}
   </section>
   <section id="record" class="layout" hidden>
     <div><h2 class="section-title">动作录制</h2><div class="ready-strip"><span id="input-state" class="status">等待 VR 输入</span><span id="mapping-state" class="status">等待建立映射</span></div>
-      <div class="panel recording"><span class="status"><i id="record-dot" class="dot"></i><span id="motion-state">准备进入遥操</span></span><div id="live-duration" class="duration">00:00.0</div><p id="teleop-hint">先进入遥操，确认本次接管。</p><small id="frame-count" hidden>0</small><div class="actions"><button id="begin-btn" hidden>进入遥操</button><button id="record-btn" class="primary" hidden>开始录制</button><button id="finish-btn" class="primary" hidden>结束录制</button></div></div>
+      <div class="panel recording"><span class="status"><i id="record-dot" class="dot"></i><span id="motion-state">准备进入遥操</span></span><div id="live-duration" class="duration">00:00.0</div><p id="teleop-hint">先进入遥操，确认本次接管。</p><div class="actions"><button id="record-btn" class="primary" hidden>开始录制</button><button id="finish-btn" class="primary" hidden>结束录制</button></div></div>
 
     </div><aside class="panel soft"><div class="aside-block"><h3>示范一次完整动作</h3><p>开始录制后，按住双手握键操作。动作完成后结束录制。</p></div><div class="aside-block"><h3>下一步：试运行</h3><p id="trial-hint"></p></div></aside>
   </section>
@@ -81,10 +80,10 @@ footer.managing {z-index:4}
           </div>
           <small id="speed-hint">可输入 0.5–2，1 为原速。</small>
         </div>
-      <div id="import-summary" hidden><h3 id="import-name"></h3><label id="import-auto-row" class="effect" hidden><input id="import-auto-execute" type="checkbox"><span>启用后允许自动执行</span></label><p id="import-auto-hint" class="note" hidden></p><p id="import-conditions" class="note"></p><p class="note">点击“开始试运行”即确认本次路径与活动空间畅通、其他控制已停止，并允许接管双臂。</p><p class="note">可关闭页面稍后验证。回到本卡的“录制技能”，展开“待验证动作”继续验证。</p></div><label id="effect-label" class="effect"><input id="effect" type="checkbox" disabled><span>已观察真机，动作效果符合预期</span></label></aside>
+      <div id="import-summary" hidden><h3 id="import-name"></h3><p id="import-conditions" class="note"></p><p class="note">点击“开始试运行”即确认本次路径与活动空间畅通、其他控制已停止，并允许接管双臂。</p><p class="note">可关闭页面稍后验证。回到本卡的“录制技能”，展开“待验证动作”继续验证。</p></div><label id="effect-label" class="effect"><input id="effect" type="checkbox" disabled><span>已观察真机，动作效果符合预期</span></label></aside>
   </section>
   <section id="save" hidden>
-    <div id="skill-form" class="layout"><div class="panel"><h2 class="section-title">保存为技能</h2><label class="field"><span>技能名称</span><input id="skill-name" maxlength="100" placeholder="例如：零件放入托盘"></label><label class="field" style="margin-bottom:0"><span>使用条件</span><textarea id="skill-conditions" maxlength="1000" placeholder="例如：零件和托盘位置固定，双臂已恢复录制起点。"></textarea></label></div><aside class="panel soft"><div class="aside-block"><h3 class="success">✓ 试运行与效果已确认</h3></div><div id="compatibility-panel" class="aside-block" hidden><h3>适用设备</h3><p id="compatibility-label"></p><p class="note">型号与完整动作会一起保存在动作包中。</p></div><div id="save-auto-row" class="aside-block" hidden><label class="effect"><input id="save-auto-execute" type="checkbox"><span>保存后允许自动执行</span></label><p id="save-auto-hint" class="note"></p></div><div class="aside-block"><h3>以后可以这样说</h3><span id="phrase-preview" class="phrase">填写技能名称</span><p class="note">保存后加入现有技能库。</p></div></aside></div>
+    <div id="skill-form" class="layout"><div class="panel"><h2 class="section-title">保存为技能</h2><label class="field"><span>技能名称</span><input id="skill-name" maxlength="100" placeholder="例如：零件放入托盘"></label><label class="field" style="margin-bottom:0"><span>使用条件</span><textarea id="skill-conditions" maxlength="1000" placeholder="例如：零件和托盘位置固定，双臂已恢复录制起点。"></textarea></label></div><aside class="panel soft"><div class="aside-block"><h3 class="success">✓ 试运行与效果已确认</h3></div><div id="compatibility-panel" class="aside-block" hidden><h3>适用设备</h3><p id="compatibility-label"></p><p class="note">型号与完整动作会一起保存在动作包中。</p></div><div class="aside-block"><h3>以后可以这样说</h3><span id="phrase-preview" class="phrase">填写技能名称</span><p class="note">保存后加入现有技能库。</p></div></aside></div>
     <div id="confirmation-result" class="panel saved" role="status" hidden><div class="saved-mark">✓</div><h2>技能已保存</h2><p id="saved-hint" class="muted"></p><span id="saved-phrase" class="phrase"></span><p class="note">可在现有技能列表中查看和管理。</p></div>
   </section>
       <details id="existing" class="details-card"><summary>使用已有录制</summary><div class="load" id="recordings-list"><select id="recordings" aria-label="选择已有录制"><option value="">选择完整录制…</option></select><button id="load-btn">载入</button><button id="delete-recording-btn" class="stop" hidden disabled>删除</button></div></details>
@@ -136,7 +135,7 @@ footer.managing {z-index:4}
   const $ = id => document.getElementById(id);
   let port, serial=0, pending=new Map(), status={}, draft={}, stage=0, busy=false, online=false;
   let preview, plotData, plottedId, inspection, checks, checkedAt=0, installed=false, approvedTrial, refreshVersion=0;
-  let inspectedImport, autoExecuteChoice=null;
+  let inspectedImport;
   let trialVersion=0;
   let fileDialog, fileVersion=0;
   const errors={
@@ -164,9 +163,6 @@ footer.managing {z-index:4}
   const readable = value => errors[value] || value;
   const presentation = () => status.presentation || {};
   const managesRecordings = () => presentation().manage_recordings===true;
-  const trialSpeedEnabled = () => presentation().trial_speed ?? managesRecordings();
-  const automaticArgs = () => status.execution_policy?.supported && autoExecuteChoice!==null
-    ? {auto_execute:autoExecuteChoice} : {};
   const isSaved = () => installed || !!status.saved;
   const canEditRecording = () => managesRecordings() && draft.recording?.filename && !draft.imported && !isSaved();
   const currentName = () => status.recordings?.find(r=>r.filename===draft.recording?.filename)?.name || draft.recording?.name || '';
@@ -354,7 +350,6 @@ footer.managing {z-index:4}
     const frame=plotData[Math.round(Number($('scrub').value)/100*(plotData.length-1))],x=35+frame.t/Math.max(.001,plotData.at(-1).t)*570;
     $('cursor-time').textContent=frame.t.toFixed(2)+' s';$('cursor')?.setAttribute('x1',x);$('cursor')?.setAttribute('x2',x);
     const rows=frame.joints.map((q,i)=>[jointLabel(i),q.toFixed(3)]);
-    if(presentation().grippers && frame.widths)rows.push(...frame.widths.map((v,i)=>[`${groups()[i]?.label || ''}夹爪 / mm`,v.toFixed(2)]));
     table($('frame-values'),['目标','数值'],rows);
   }
   async function inspect() {
@@ -366,8 +361,6 @@ footer.managing {z-index:4}
     const start=result.start;$('start-values').replaceChildren();
     if(start.joint_delta_deg){
       const rows=start.joint_delta_deg.map((v,i)=>[jointLabel(i),start.target_joints_deg[i].toFixed(3),v.toFixed(3)]);
-      if(presentation().grippers && start.width_delta_mm)rows.push(...start.width_delta_mm.map((v,i)=>[`${groups()[i]?.label || ''}夹爪 / mm`,start.target_width_mm[i].toFixed(2),v.toFixed(2)]));
-      if(start.tolerance_label)rows.push(['允许误差',start.tolerance_label,'']);
       table($('start-values'),['部位','起点','当前 − 起点'],rows);
     }
   }
@@ -378,7 +371,7 @@ footer.managing {z-index:4}
     const limits=inspection?.recording || draft.recording;
     const target=Math.max(limits?.min_speed_scale ?? 0.5,Math.min(limits?.max_speed_scale ?? 2,n));
     const running=draft.trial?.status==='running';
-    $('trial-speed').hidden=!trialSpeedEnabled() || running || isSaved();
+    $('trial-speed').hidden=running || isSaved();
     input.disabled=busy || !online || !!preview || isSaved() || !!status.busy || running;
     input.setAttribute('aria-invalid',String(!valid));
     $('speed-hint').classList.toggle('warning',!valid || n!==target);
@@ -391,30 +384,19 @@ footer.managing {z-index:4}
     const blocked=locked || moving,completed=trial?.status==='completed';
     const canPrepare=!locked && (status.can_prepare ?? !moving);
     renderRecordings(blocked,moving);
-    const recovery=status.control_recovery;
-    $('control-recovery').hidden=!recovery;
-    $('control-recovery').textContent=recovery ? `${recovery.hint}${recovery.sdk_code != null ? ' SDK '+recovery.sdk_code : ''}` : '';
-    const execution=status.execution_policy || {};
-    for(const prefix of ['save','import']){
-      $(prefix+'-auto-row').hidden=!execution.supported;
-      $(prefix+'-auto-execute').checked=autoExecuteChoice===true;
-      $(prefix+'-auto-execute').disabled=locked || moving || installed;
-      $(prefix+'-auto-hint').hidden=!execution.supported;
-      $(prefix+'-auto-hint').textContent='仅对此技能生效，设置保存在本设备，重启后保留。';
-    }
     $('next-hint').textContent=presentation().next_hint || '';
     $('trial-hint').textContent=presentation().trial_hint || '';
     $('skill-conditions').placeholder=presentation().conditions_placeholder || '';
     const compatible=status.compatibility;
     $('compatibility-panel').hidden=!compatible;
-    $('compatibility-label').textContent=compatible?[compatible.variant || compatible.model,presentation().recording_label,({palm:'手掌',fixed_hand:'固定手'})[compatible.end_effectors] || compatible.end_effectors].filter(Boolean).join(' · '):'';
+    $('compatibility-label').textContent=compatible?[compatible.variant || compatible.model,presentation().recording_label,compatible.end_effectors==='palm'?'手掌':compatible.end_effectors].filter(Boolean).join(' · '):'';
     ['prepare','record','review','save'].forEach((id,i)=>{$(id).hidden=i!==stage;});
     document.querySelectorAll('.steps li').forEach((el,i)=>{el.classList.toggle('current',i===stage);el.classList.toggle('done',i<stage);el.querySelector('b').textContent=i<stage?'✓':String(i+1);if(i===stage)el.setAttribute('aria-current','step');else el.removeAttribute('aria-current');});
     const imported=!!draft.imported,saved=isSaved();
     $('check-btn').hidden=$('next-btn').hidden=stage!==0;
     $('to-save-btn').hidden=(imported && !saved) || stage!==2;
     $('to-save-btn').textContent=saved?'返回保存页 →':'下一步：保存 →';
-    $('new-skill-btn').hidden=!managesRecordings() || stage!==3 || !saved;
+    $('new-skill-btn').hidden=stage!==3 || !saved;
     $('new-skill-btn').disabled=!saved || !canPrepare || moving;
     $('save-btn').hidden=stage!==3 || installed;
     $('save-btn').textContent=saved?'重试安装':'保存技能';
@@ -427,17 +409,16 @@ footer.managing {z-index:4}
     $('check-btn').disabled=!canPrepare;$('check-btn').textContent=busy && stage===0?'检查中…':checks?'重新检查':'检查设备';
     $('next-btn').disabled=!canPrepare || !checks?.ready || Date.now()-checkedAt>=30000;
     $('next-btn').classList.toggle('primary',!!checks?.ready);$('check-btn').classList.toggle('primary',!checks?.ready);
-    $('back-btn').hidden=stage===0 || stage===2 || (installed && !managesRecordings());$('back-btn').disabled=blocked;
+    $('back-btn').hidden=stage===0 || stage===2;$('back-btn').disabled=blocked;
     $('stop-btn').disabled=online && !moving && !busy;
     const paused=rec.recording && rec.paused;
     $('record-dot').classList.toggle('live',!!rec.recording && !paused);
     const teleop=moving || (status.mapped && status.state==='teleop');
     $('motion-state').textContent=paused?'录制已暂停':rec.recording?'正在录制':teleop?'遥操中':'准备进入遥操';
     $('live-duration').textContent=timeLabel(rec.duration_s ?? rec.elapsed_seconds);
-    $('frame-count').textContent=String(rec.frames || 0);
     $('input-state').textContent=status.input_fresh?'● VR 输入正常':status.state==='teleop'?'○ 等待有效 VR 输入':'○ 进入遥操后确认输入';
     $('input-state').classList.toggle('success',!!status.input_fresh);$('mapping-state').textContent=status.mapped?'✓ 映射已建立':'○ 等待建立映射';
-    $('teleop-hint').textContent=rec.error?readable(rec.error):rec.recording?(presentation().record_hint || '按住双手握键操作，完成后结束录制。'):status.teleop_hint;
+    $('teleop-hint').textContent=rec.error?readable(rec.error):rec.recording?presentation().record_hint:status.teleop_hint;
     $('record-btn').hidden=!!rec.recording;$('record-btn').disabled=locked || !status.can_record;
     $('finish-btn').hidden=!draft.teleop_id || (!rec.recording && !rec.complete && !rec.error);$('finish-btn').disabled=locked;
     $('existing').hidden=moving || ![0,1].includes(stage);$('load-btn').disabled=blocked;
@@ -470,7 +451,6 @@ footer.managing {z-index:4}
   function reset(next) {
     ++trialVersion;
     closeFileDialog();
-    autoExecuteChoice=null;
     draft=next;installed=false;preview=null;plottedId=null;plotData=null;inspection=null;
     inspectedImport=null;checks=null;checkedAt=0;approvedTrial=null;
     for(const key of ['name','conditions'])$('skill-'+key).value=next.imported?.metadata[key] || '';
@@ -548,14 +528,11 @@ footer.managing {z-index:4}
     if(version!==trialVersion)return;
     if(!canTrial())throw new Error(inspection?.start.error || '请重新检查起点。');
     approvedTrial=null;$('effect').checked=false;
-    const args={draft_id:draft.id};
-    if(trialSpeedEnabled()){
-      args.speed_scale=$('speed-scale').valueAsNumber;
-      if(!validSpeed(args.speed_scale))throw new Error('invalid_speed_scale');
-    }
+    const args={draft_id:draft.id,speed_scale:$('speed-scale').valueAsNumber};
+    if(!validSpeed(args.speed_scale))throw new Error('invalid_speed_scale');
     const result=await call('trial',{...args,execute:false});
     if(!result.preview_id)throw new Error('未获得本次动作预览');
-    if('speed_scale' in args && (result.requested_speed_scale!==args.speed_scale || !validSpeed(result.speed_scale)))throw new Error('teaching_preview_expired');
+    if(result.requested_speed_scale!==args.speed_scale || !validSpeed(result.speed_scale))throw new Error('teaching_preview_expired');
     if(version!==trialVersion)return;
     const trial={...result,args,created:Date.now()};
     if(draft.imported){
@@ -566,8 +543,7 @@ footer.managing {z-index:4}
     }
     preview=trial;
     $('confirm-description').textContent=preview.description || '试运行前请先恢复物体布置。';
-    $('confirm-speed').hidden=!('speed_scale' in args);
-    $('confirm-speed').textContent=$('confirm-speed').hidden ? '' : preview.speed_scale===preview.args.speed_scale
+    $('confirm-speed').textContent=preview.speed_scale===preview.args.speed_scale
       ? '回放倍速 '+speedLabel(preview.speed_scale)
       : '设定 '+speedLabel(preview.args.speed_scale)+'，本段限速后按 '+speedLabel(preview.speed_scale)+' 回放。';
     $('confirm-binding').textContent=preview.binding_label || `左臂 ${preview.binding?.arms?.left || ''} · 右臂 ${preview.binding?.arms?.right || ''} · 标定 ${preview.binding?.calibration_id || ''}`;
@@ -585,9 +561,6 @@ footer.managing {z-index:4}
     const result=await call('draft_open',{draft_id:$('drafts').value});
     reset(result.draft);setStage(2);await inspect();
   });
-  for(const prefix of ['save','import']){
-    $(prefix+'-auto-execute').onchange=e=>{autoExecuteChoice=e.target.checked;render();};
-  }
   $('check-btn').onclick=()=>act(runChecks);
   $('next-btn').onclick=()=>act(async()=>{if(!await runChecks())return;if(!draft.id)reset(await call('new'));setStage(1);});
   $('record-btn').onclick=()=>act(()=>call('record',{draft_id:draft.id}));
@@ -622,7 +595,7 @@ footer.managing {z-index:4}
   $('speed-scale').oninput=renderSpeed;
   $('trial-btn').onclick=()=>act(previewTrial);
   $('import-enable-btn').onclick=()=>act(async()=>{
-    const result=await request('save',{draft_id:draft.id,effect_confirmed:true,...draft.imported.metadata,...automaticArgs()});
+    const result=await request('save',{draft_id:draft.id,effect_confirmed:true,...draft.imported.metadata});
     installed=true;stage=3;showContext(result.context);
     $('saved-hint').textContent=result.context?.conversation_ready?'现在可以在对话里说：':'连接执行卡后，即可对话调用：';
     $('saved-phrase').textContent=`“${draft.imported.metadata.name}”`;
@@ -643,7 +616,7 @@ footer.managing {z-index:4}
   $('stop-btn').onclick=async()=>{++trialVersion;closeFileDialog();preview=null;$('confirm').hidden=true;try{await call('stop');await refresh();}catch(error){fail(error);}};
   function updatePhrase() {$('phrase-preview').textContent=$('skill-name').value.trim()?`“${$('skill-name').value.trim()}”`:'填写技能名称';}
   $('skill-name').oninput=updatePhrase;
-  $('save-btn').onclick=()=>act(async()=>{const args={draft_id:draft.id,effect_confirmed:$('effect').checked,...automaticArgs()};for(const key of ['name','conditions']){args[key]=$('skill-'+key).value.trim();if(!args[key])throw new Error('请填写技能名称和使用条件。');}const result=await request('save',args);installed=true;showContext(result.context);$('saved-hint').textContent=result.context?.conversation_ready?'现在可以在对话里说：':'连接执行卡后，即可在对话里说：';$('saved-phrase').textContent=`“${args.name}”`;});
+  $('save-btn').onclick=()=>act(async()=>{const args={draft_id:draft.id,effect_confirmed:$('effect').checked};for(const key of ['name','conditions']){args[key]=$('skill-'+key).value.trim();if(!args[key])throw new Error('请填写技能名称和使用条件。');}const result=await request('save',args);installed=true;showContext(result.context);$('saved-hint').textContent=result.context?.conversation_ready?'现在可以在对话里说：':'连接执行卡后，即可在对话里说：';$('saved-phrase').textContent=`“${args.name}”`;});
   function showContext(context) {$('chat-hint').hidden=!!context?.conversation_ready;$('chat-hint').textContent=`对话调用待连接：将 ${context?.tool || '此执行卡'} 连接到决策核心，仅需配置一次。`;}
   window.addEventListener('message',async event=>{
     if(port || event.source!==parent || event.data?.protocol!=='motus.workbench/1' || !event.ports[0])return;

@@ -48,8 +48,6 @@
 
 ## 实现
 
-[共享工作台](../../../common/skill_workbench/)提供下表前三个文件。原有 `skill_workbench` 导入路径保留，G1 的逐技能授权和运行中调速仍由本机接口和 G1 控制器执行。
-
 | 文件 | 内容 |
 | --- | --- |
 | `service.py` | `TeachingPlugin`：工作台动作、草稿、试运行回执、资产保存、Skill 定义、从本机 Core 读逐技能执行策略 |

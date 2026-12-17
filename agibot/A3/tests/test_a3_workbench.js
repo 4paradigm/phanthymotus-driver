@@ -1,12 +1,12 @@
-// node --test agibot/A3/tests/test_shared_workbench.js
-// Exercise the shared page through its message port. No SDK or network.
+// node --test agibot/A3/tests/test_a3_workbench.js
+// Exercise the A3 page through its message port. No SDK or network.
 const {test} = require('node:test');
 const assert = require('node:assert/strict');
 const path = require('node:path');
 const html = require('node:fs').readFileSync(
-  path.resolve(__dirname, '../../../common/skill_workbench/workbench.html'), 'utf8');
+  path.resolve(__dirname, '../skill_workbench/workbench.html'), 'utf8');
 
-async function importedDraft({manage, persistent}) {
+async function importedDraft() {
   const elements = {};
   const element = () => ({
     classList: {add(){}, remove(){}, toggle(){}}, options: [{}], value: '',
@@ -28,8 +28,8 @@ async function importedDraft({manage, persistent}) {
   });
   const recording = {filename:'file', duration_seconds:1};
   const draft = {id:'draft', recording, imported:{metadata:{name:'技能',conditions:'路径畅通'}}};
-  const info = {draft, busy:false, presentation:{manage_recordings:manage, trial_speed:manage},
-                execution_policy:{supported:persistent}};
+  const info = {draft, busy:false, presentation:{manage_recordings:true},
+                execution_policy:{supported:false}};
   const calls = [];
   const port = {postMessage({id, method, args}) {
     calls.push({method, args});
@@ -46,25 +46,23 @@ async function importedDraft({manage, persistent}) {
   return {el:elements, calls};
 }
 
-for (const [model, manage, persistent] of [['A3',true,false], ['G1',false,true]]) {
-  test(model + ' preserves trial speed, recording controls and execution policy', async () => {
-    const {el, calls} = await importedDraft({manage, persistent});
-    assert.equal(el['trial-speed'].hidden, !manage);
-    assert.equal(el['delete-recording-btn'].hidden, !manage);
-    assert.equal(el['save-auto-row'].hidden, !persistent);
-    assert.equal(el['import-auto-row'].hidden, !persistent);
-    assert.equal(el['trial-btn'].disabled, false);
-    el['speed-scale'].value = '2';
-    await el['trial-btn'].onclick();
-    const trial = calls.filter(c => c.args?.action === 'trial').map(c => c.args);
-    assert.deepEqual(trial.map(a => a.execute), [false, true]);
-    assert.equal(trial[1].preview_id, 'token');
-    for (const args of trial) assert.equal(args.speed_scale, manage ? 2 : undefined);
-    assert.equal(el['import-enable-btn'].disabled, false);
-    el['import-auto-execute'].onchange({target:{checked:true}});
-    await el['import-enable-btn'].onclick();
-    const save = calls.find(c => c.method === 'save').args;
-    assert.equal(save.auto_execute, persistent ? true : undefined);
-    assert.equal(save.effect_confirmed, true);
-  });
-}
+test('A3 confirms imported trials at the selected speed and saves without auto-execution', async () => {
+  const {el, calls} = await importedDraft();
+  assert.equal(el['trial-speed'].hidden, false);
+  assert.equal(el['delete-recording-btn'].hidden, false);
+  assert.equal(el['import-auto-execute'], undefined);
+  assert.equal(el['trial-btn'].disabled, false);
+  el['speed-scale'].value = '2';
+  await el['trial-btn'].onclick();
+  const trial = calls.filter(c => c.args?.action === 'trial').map(c => c.args);
+  assert.deepEqual(trial.map(a => a.execute), [false, true]);
+  assert.equal(trial[1].preview_id, 'token');
+  assert.equal(trial[1].take_control, true);
+  assert.equal(trial[1].workspace_clear, true);
+  for (const args of trial) assert.equal(args.speed_scale, 2);
+  assert.equal(el['import-enable-btn'].disabled, false);
+  await el['import-enable-btn'].onclick();
+  const save = calls.find(c => c.method === 'save').args;
+  assert.equal(save.auto_execute, undefined);
+  assert.equal(save.effect_confirmed, true);
+});

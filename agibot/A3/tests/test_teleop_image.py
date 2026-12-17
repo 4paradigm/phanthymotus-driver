@@ -54,7 +54,6 @@ class ImageTests(unittest.TestCase):
 
     def test_default_image_excludes_engineering_entry_points(self):
         source = (A3/"Dockerfile").read_text()
-        self.assertIn("COPY teleop_*.py", source)
         copied = runtime_files(source)
         for name in ("teleop_behavior.py", "teleop_probe.py", "teleop_evidence.py", "engineering/"):
             self.assertNotIn(name, source)

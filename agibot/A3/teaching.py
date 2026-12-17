@@ -5,8 +5,8 @@ import re
 import secrets
 import time
 
-from common.skill_workbench import TeachingPlugin
-from .teleop_replay import COMPLETION_TIMEOUT, MAX_SPEED_SCALE, MIN_SPEED_SCALE, validate_speed_scale
+from .skill_workbench import TeachingPlugin
+from .teleop_replay import COMPLETION_TIMEOUT, validate_speed_scale
 
 
 def _degrees(values):
@@ -17,16 +17,11 @@ class A3TeachingAdapter:
     title = "智元 A3 Ultra · 双臂"
     resources = ["arm_l", "arm_r"]
     completion_timeout = COMPLETION_TIMEOUT
-    trial_speed_range = MIN_SPEED_SCALE, MAX_SPEED_SCALE
-    validate_trial_speed = staticmethod(validate_speed_scale)
-    tool_description = ("A3 双臂示教技能。回放前在 preview 和 run 中指定相同的 speed_scale，默认 1 倍。"
-                        "实际倍速受轨迹限速约束，回放开始后保持不变。")
     presentation = {
         "session_start": "controller",
         "joint_groups": [{"label": "左臂", "count": 7}, {"label": "右臂", "count": 7}],
         "grippers": False,
         "manage_recordings": True,
-        "trial_speed": True,
         "recording_label": "双臂 · 14 关节",
         "prepare_hint": "先连接 PICO 与 teleop_control 并启动画布项目，再检查本体反馈和运控状态。",
         "next_hint": "松开双握把，长按 X+A 一秒确认基准，松键后开始录制。",
@@ -116,16 +111,6 @@ class A3TeachingAdapter:
     def begin(self, args):
         raise ValueError("请在画布启动 teleop_control")
 
-    def reset_draft(self):
-        self.capture = None
-
-    def record_draft(self, draft):
-        if draft.get("recording") or draft.get("saved"):
-            raise ValueError("已有录制，请点「重新录制」创建新草稿。")
-        result = self.record()
-        draft["teleop_id"] = self.capture[0]
-        return result
-
     def record(self):
         status = self.info()
         if status["recording"]["complete"]:
@@ -136,32 +121,6 @@ class A3TeachingAdapter:
         result = self._call("record_start", session, expected_mapping=mapping)
         self.capture = session, mapping, result["recording"]["filename"]
         return result
-
-    def edit_recording(self, filename, identity, clip, *, delete=False, name=None, replace=None):
-        control, store = self.control, self.store
-        renaming = not delete
-        # Serialize the final file operation with direct Control play requests.
-        # Keep the large checksum read outside the controller's lock.
-        with control.lock:
-            if (control.last_action or {}).get("status") == "running":
-                raise ValueError("robot_busy_wait_for_completion")
-            if renaming:
-                if replace:
-                    new = store.overwrite(filename, replace["target"], identity, replace["identity"])
-                else:
-                    new = store.rename(filename, name, identity)
-            else:
-                store.delete(filename, identity)
-            latest = (control.last_recording or {}).get("filename")
-            if latest == filename:
-                control.last_recording = dict(control.last_recording, filename=new) if renaming else None
-            elif renaming and replace and latest == new:
-                # 保存的轨迹只包含合并后的帧，无法还原原始发送和过渡帧各自的数量。
-                control.last_recording = {"filename": new, "complete": True, "active": False, "paused": False,
-                                          "reason": "recording_overwritten", "frames": clip["frames"],
-                                          "duration_s": clip["duration_s"]}
-        self.preview = None
-        return new if renaming else None
 
     def finish(self):
         if self.capture is None:
