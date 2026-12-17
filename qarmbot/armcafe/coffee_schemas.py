@@ -46,12 +46,6 @@ _INCLUDE_SUB_CORP_OPTIONS: list[dict[str, Any]] = [
     {"const": 1, "title": "Include subsidiaries"},
 ]
 
-_IMAGE_STATUS_OPTIONS: list[dict[str, Any]] = [
-    {"const": 1, "title": "Enabled"},
-    {"const": 0, "title": "Disabled"},
-]
-
-
 def build_shared_config_schema() -> dict[str, Any]:
     """Single shared configSchema exposed exclusively on coffee_state."""
     return {
@@ -102,7 +96,7 @@ def build_shared_config_schema() -> dict[str, Any]:
             "ops_password": {
                 "type": "string",
                 "format": "password",
-                "description": "受保护高危运维操作（关机/复位/停运/归零/强制关门/退款/物料重置与增删/删图/调价）所需的密码；无默认密码，未配置前受保护操作一律拒绝（也可通过环境变量 ARMCAFE_OPS_PASSWORD 注入）",
+                "description": "受保护高危运维操作（关机/复位/停运/归零/强制关门/退款/物料重置与增删/调价）所需的密码；无默认密码，未配置前受保护操作一律拒绝（也可通过环境变量 ARMCAFE_OPS_PASSWORD 注入）",
                 "scope": "shared",
                 "x-sensitive": True,
             },
@@ -139,7 +133,7 @@ def build_coffee_tools(
     name_options: list[dict[str, Any]],
     id_options: list[dict[str, Any]],
     full_name_options: list[dict[str, Any]] | None = None,
-    print_options: list[dict[str, Any]] | None = None,
+    art_options: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Build all 4 ArmCafe MCP tool definitions."""
     # Sensors stream continuously via topic_out without exposing executable action forms.
@@ -174,16 +168,15 @@ def build_coffee_tools(
             ),
             "make_latte_art": (
                 [
-                    "goods_name",
+                    "art_goods_name",
                     "count",
-                    "print_image_id",
                     "flower",
                     "print_image_path",
                     "print_image_base64",
                     "print_image_filename",
                     "order_timeout_s",
                 ],
-                "制作带艺术拉花/印花的饮品（传入拉花图 URL 或本地/Base64 图片，ACP 异步等待出杯）",
+                "制作艺术打印饮品。须提供自定义图片 URL 或本地/Base64 图片，ACP 异步等待出杯。",
             ),
             "make_batch": (
                 ["items", "order_timeout_s"],
@@ -212,12 +205,8 @@ def build_coffee_tools(
                 default=1,
                 description=f"下单杯数，限位范围 [1, {max_cups_per_order}]（默认 1）",
             ),
-            "print_image_id": _choice(
-                [{"const": "", "title": "Select a pattern (optional)" if print_options else "No gallery patterns available"},
-                 *(print_options or [])],
-                type=["integer", "string"],
-                minimum=1,
-                description="选择设备图库中已启用的印花图案。也可用图片 URL 或上传自定义图。",
+            "art_goods_name": _menu_choice(
+                art_options or [], "Select an available printable drink", prompt="Select a printable drink",
             ),
             "flower": {
                 "type": "string",
@@ -225,7 +214,7 @@ def build_coffee_tools(
             },
             "print_image_path": {
                 "type": "string",
-                "description": "本地拉花图片文件路径（须位于允许上传目录如 /tmp/armcafe_uploads 或 ARMCAFE_UPLOAD_DIR 内，JPEG/PNG，限位 < 2MB）",
+                "description": "本地拉花图片文件路径（须位于 ARMCAFE_UPLOAD_DIR 内，容器默认 /opt/phanthy-motus/data/armcafe_uploads，JPEG/PNG，限位 < 2MB）",
             },
             "print_image_base64": {
                 "type": "string",
@@ -246,7 +235,7 @@ def build_coffee_tools(
                 "items": {
                     "type": "object",
                     "properties": {
-                        "goodsName": goods_name_prop,
+                        "goodsName": _menu_choice([*name_options, *(art_options or [])], "Select an available drink"),
                         "makeConfigId": {"type": "integer", "minimum": 1, "description": "饮品配置 ID（正整数 >= 1）"},
                         "mcUUID": {"type": "string", "description": "饮品配置 UUID"},
                         "count": {
@@ -262,7 +251,7 @@ def build_coffee_tools(
                         },
                         "print_image_path": {
                             "type": "string",
-                            "description": "该杯本地拉花图片路径（可选，须位于允许上传目录如 /tmp/armcafe_uploads 或 ARMCAFE_UPLOAD_DIR 内，JPEG/PNG，限位 < 2MB）",
+                            "description": "该杯本地拉花图片路径（可选，须位于 ARMCAFE_UPLOAD_DIR 内，容器默认 /opt/phanthy-motus/data/armcafe_uploads，JPEG/PNG，限位 < 2MB）",
                         },
                         "print_image_base64": {
                             "type": "string",
@@ -382,19 +371,6 @@ def build_coffee_tools(
             "order_update_memo": (["otd_uuid", "memo"], "更新指定杯次订单运维备注"),
             "order_refund": (["order_uuid", "otd_uuid", "refund_type", "ops_password"], "对指定订单/杯次发起退款（需传密码）"),
             "print_image_upload": (["print_image_path", "print_image_base64", "print_image_filename"], "上传艺术拉花打印图片并返回云端 URL（JPEG/PNG，< 2MB）"),
-            "print_images_list": (
-                ["page_num", "page_size", "device_sn", "status", "start_time", "end_time"],
-                "分页查询设备拉花打印图库列表",
-            ),
-            "print_images_batch_add": (
-                ["images", "device_sn", "org_id", "sort", "status"],
-                "批量将云端图片 URL 绑定到设备拉花打印图库",
-            ),
-            "print_image_enable": (["image_id"], "启用指定拉花打印图片"),
-            "print_image_disable": (["image_id"], "禁用指定拉花打印图片"),
-            "print_images_copy": (["image_ids", "target_devices"], "将指定拉花打印图片复制到目标设备列表"),
-            "print_image_delete": (["image_id", "ops_password"], "删除指定拉花打印图片（需传密码）"),
-            "print_images_batch_delete": (["image_ids", "ops_password"], "批量删除指定拉花打印图片（需传密码）"),
             "prices_list": ([], "只读查看当前生效的饮品单价覆盖列表"),
             "set_price": (
                 ["goods_name", "price", "ops_password"],
@@ -413,7 +389,7 @@ def build_coffee_tools(
             "ops_password": {
                 "type": "string",
                 "format": "password",
-                "description": "🔒 向操作者索取密码后传入。执行受保护操作（关机/复位/停运/归零/强制关门/退款/物料重置与增删/删图/调价）时必须提供。",
+                "description": "🔒 向操作者索取密码后传入。执行受保护操作（关机/复位/停运/归零/强制关门/退款/物料重置与增删/调价）时必须提供。",
             },
             "goods_name": full_goods_name_prop,
             "price": {
@@ -481,7 +457,7 @@ def build_coffee_tools(
             },
             "print_image_path": {
                 "type": "string",
-                "description": "本地拉花图片文件路径（须位于允许上传目录如 /tmp/armcafe_uploads 或 ARMCAFE_UPLOAD_DIR 内，JPEG/PNG，限位 < 2MB）",
+                "description": "本地拉花图片文件路径（须位于 ARMCAFE_UPLOAD_DIR 内，容器默认 /opt/phanthy-motus/data/armcafe_uploads，JPEG/PNG，限位 < 2MB）",
             },
             "print_image_base64": {
                 "type": "string",
@@ -563,56 +539,6 @@ def build_coffee_tools(
                 "default": "ITEM",
                 "description": "退款类型（默认 ITEM）",
             },
-            "device_sn": {
-                "type": "string",
-                "description": "设备序列号 SN（可选，留空自动补全）",
-            },
-            "status": _choice(
-                [{"const": "", "title": "Use default"}, *_IMAGE_STATUS_OPTIONS],
-                type=["integer", "string"],
-                description="选择拉花图片启停状态（默认查询全部，新增时默认启用）",
-            ),
-            "start_time": {
-                "type": "string",
-                "description": "图库查询起始时间（可选，如 YYYY-MM-DD HH:MM:SS）",
-            },
-            "end_time": {
-                "type": "string",
-                "description": "图库查询结束时间（可选，如 YYYY-MM-DD HH:MM:SS）",
-            },
-            "images": {
-                "type": "array",
-                "minItems": 1,
-                "description": "待批量入库的云端图片 URL 列表（至少 1 个非空字符串）",
-                "items": {"type": "string"},
-            },
-            "org_id": {
-                "type": "string",
-                "description": "设备所属组织 ID（可选，留空自动补全）",
-            },
-            "sort": {
-                "type": "integer",
-                "minimum": 0,
-                "default": 1,
-                "description": "图库排序权重，非负整数 >= 0（默认 1）",
-            },
-            "image_id": {
-                "type": "integer",
-                "minimum": 1,
-                "description": "拉花图片记录 ID（正整数 >= 1）",
-            },
-            "image_ids": {
-                "type": "array",
-                "minItems": 1,
-                "description": "拉花图片记录 ID 列表（至少 1 个正整数 >= 1）",
-                "items": {"type": "integer", "minimum": 1},
-            },
-            "target_devices": {
-                "type": "array",
-                "minItems": 1,
-                "description": "复制图库的目标设备对象列表（至少 1 项）",
-                "items": {"type": "object"},
-            },
             "order_timeout_s": {
                 "type": "number",
                 "minimum": 10.0,
@@ -627,7 +553,7 @@ def build_coffee_tools(
     coffee_ops_tool = tool(
         "coffee_ops",
         "actuator",
-        "⚠ 受保护高危操作需要密码：执行 operate(poweroff/armreset/turnOff)、zero_init、unit_door(close)、material_init、material_save、material_delete、order_refund、print_image_delete、print_images_batch_delete、set_price、clear_price 前，必须先向操作者索取密码并通过 ops_password 参数传入。\n\n千臂智能咖啡机全量云端运维控制卡（设备启停/复位/清洗/门控/迎宾/试做、物料管理、订单运维与退款、拉花图库管理、饮品单价覆盖管理；复用 coffee_state 全局配置）",
+        "⚠ 受保护高危操作需要密码：执行 operate(poweroff/armreset/turnOff)、zero_init、unit_door(close)、material_init、material_save、material_delete、order_refund、set_price、clear_price 前，必须先向操作者索取密码并通过 ops_password 参数传入。\n\n千臂智能咖啡机全量云端运维控制卡（设备启停/复位/清洗/门控/迎宾/试做、物料管理、订单运维与退款、自定义印花图片上传、饮品单价覆盖管理；复用 coffee_state 全局配置）",
         schema=ops_schema,
     )
     return [coffee_state_tool, coffee_menu_tool, coffee_maker_tool, coffee_ops_tool]

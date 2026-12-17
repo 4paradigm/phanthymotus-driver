@@ -193,67 +193,6 @@ def dispatch_ops(plugin: CoffeePlugin, action: str, args: dict[str, Any]) -> dic
             filename=str(args["print_image_filename"]) if args.get("print_image_filename") else None,
         )
         return {"state": "ok", "url": url}
-    if action == "print_images_list":
-        page_num = int(args.get("page_num", 1) or 1)
-        page_size = int(args.get("page_size", 20) or 20)
-        status_val = int(args["status"]) if args.get("status") is not None else None
-        res = plugin.client.query_print_images(
-            page_num=page_num,
-            page_size=page_size,
-            device_sn=str(args.get("device_sn", "") or ""),
-            status=status_val,
-            start_time=str(args["start_time"]) if args.get("start_time") else None,
-            end_time=str(args["end_time"]) if args.get("end_time") else None,
-            corp_uuid=corp_uuid,
-            equipment_id=eq_id,
-        )
-        return {"state": "ok", "images": res}
-    if action == "print_images_batch_add":
-        images = args.get("images")
-        if not isinstance(images, list) or not images:
-            raise ValueError("images must be a non-empty list of URLs")
-        res = plugin.client.batch_add_print_images(
-            images=[str(u) for u in images],
-            device_sn=str(args.get("device_sn", "") or ""),
-            org_id=args.get("org_id"),
-            sort=int(args.get("sort", 1) if args.get("sort") is not None else 1),
-            status=int(args.get("status", 1) if args.get("status") is not None else 1),
-            corp_uuid=corp_uuid,
-            equipment_id=eq_id,
-        )
-        return {"state": "ok", "result": res}
-    if action == "print_image_enable":
-        if args.get("image_id") is None:
-            raise ValueError("image_id is required")
-        res = plugin.client.enable_print_image(int(args["image_id"]))
-        return {"state": "ok", "result": res}
-    if action == "print_image_disable":
-        if args.get("image_id") is None:
-            raise ValueError("image_id is required")
-        res = plugin.client.disable_print_image(int(args["image_id"]))
-        return {"state": "ok", "result": res}
-    if action == "print_images_copy":
-        image_ids = args.get("image_ids")
-        target_devices = args.get("target_devices")
-        if not isinstance(image_ids, list) or not image_ids:
-            raise ValueError("image_ids must be a non-empty list")
-        if not isinstance(target_devices, list) or not target_devices:
-            raise ValueError("target_devices must be a non-empty list")
-        res = plugin.client.copy_print_images([int(i) for i in image_ids], target_devices)
-        return {"state": "ok", "result": res}
-    if action == "print_image_delete":
-        if args.get("image_id") is None:
-            raise ValueError("image_id is required")
-        plugin.verify_ops_password(args.get("ops_password"), "print_image_delete")
-        res = plugin.client.delete_print_image(int(args["image_id"]))
-        return {"state": "ok", "result": res}
-    if action == "print_images_batch_delete":
-        image_ids = args.get("image_ids")
-        if not isinstance(image_ids, list) or not image_ids:
-            raise ValueError("image_ids must be a non-empty list")
-        plugin.verify_ops_password(args.get("ops_password"), "print_images_batch_delete")
-        res = plugin.client.batch_delete_print_images([int(i) for i in image_ids])
-        return {"state": "ok", "result": res}
 
     if action == "prices_list":
         return {"state": "ok", "overrides": plugin.price_overrides_snapshot()}

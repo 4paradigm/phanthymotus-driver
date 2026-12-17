@@ -431,23 +431,12 @@ class CoffeeApiClient:
         path: str,
         payload: dict[str, Any],
         *,
-        use_wxmini_admin_token: bool = False,
         include_app_code: bool = True,
     ) -> dict[str, Any]:
-        """Invoke ArmCafe web-portal JSON endpoints (no MD5 sign; optional wxmini admin token)."""
+        """Invoke ArmCafe web-portal JSON endpoints (no MD5 sign)."""
         body = dict(payload)
         if include_app_code and "appCode" not in body:
             body["appCode"] = PORTAL_APP_CODE
-
-        with self._lock:
-            admin_token = self.wxmini_admin_token if use_wxmini_admin_token else ""
-
-        if admin_token:
-            data = self._http_post(path, body, {"Access-Token": admin_token})
-            code = data.get("code")
-            if code == 200:
-                return data
-            raise CoffeeApiError(f"{path} failed (code={code})", code=code, payload=data)
 
         for attempt in range(2):
             token, _ = self._ensure_user_token(force=False)
@@ -966,7 +955,7 @@ class CoffeeApiClient:
         return {"order_uuid": ouid, "otd_uuid": tuid, "result": data.get("result")}
 
     # ------------------------------------------------------------------ #
-    # Portal O&M: Print images / Latte art upload & gallery
+    # Portal O&M: Custom print image upload
     # ------------------------------------------------------------------ #
 
     def upload_print_image(
@@ -1058,154 +1047,3 @@ class CoffeeApiClient:
                 payload=fallback_data,
             ) from primary_error
         raise CoffeeApiError("print image upload response missing image URL", payload=fallback_data)
-
-    def query_print_images(
-        self,
-        *,
-        page_num: int = 1,
-        page_size: int = 20,
-        device_sn: str = "",
-        status: int | None = None,
-        start_time: str | None = None,
-        end_time: str | None = None,
-        corp_uuid: str | None = None,
-        equipment_id: int | None = None,
-    ) -> dict[str, Any]:
-        corp, eq_id = self._require_target(corp_uuid, equipment_id)
-        payload: dict[str, Any] = {
-            "pageNum": int(page_num),
-            "pageSize": int(page_size),
-            "equipmentId": eq_id,
-            "corpUUID": corp,
-        }
-        if device_sn:
-            payload["deviceSn"] = str(device_sn).strip()
-        if status is not None:
-            payload["status"] = int(status)
-        if start_time:
-            payload["startTime"] = str(start_time).strip()
-        if end_time:
-            payload["endTime"] = str(end_time).strip()
-        data = self._call_portal(
-            "/wxmini/wxmini/admin/print-image/page",
-            payload,
-            use_wxmini_admin_token=True,
-            include_app_code=False,
-        )
-        result = data.get("result")
-        items = self._extract_list(result)
-        total = result.get("total", len(items)) if isinstance(result, dict) else len(items)
-        return {"total": total, "count": len(items), "images": items}
-
-    def batch_add_print_images(
-        self,
-        *,
-        images: list[str],
-        device_sn: str = "",
-        org_id: int | str | None = None,
-        sort: int = 1,
-        status: int = 1,
-        corp_uuid: str | None = None,
-        equipment_id: int | None = None,
-    ) -> dict[str, Any]:
-        if not isinstance(images, list) or not images:
-            raise ValueError("images must be a non-empty list of image URLs")
-        if len(images) > 20:
-            raise ValueError("images batch size must be within [1, 20]")
-        cleaned_images = [str(u).strip() for u in images if str(u).strip()]
-        if not cleaned_images:
-            raise ValueError("images must contain at least one non-empty URL")
-        sort_val = int(sort)
-        if sort_val < 1:
-            raise ValueError("sort must be >= 1")
-        status_val = int(status)
-        if status_val not in (0, 1):
-            raise ValueError("status must be 0 or 1")
-        corp, eq_id = self._require_target(corp_uuid, equipment_id)
-        payload: dict[str, Any] = {
-            "equipmentId": eq_id,
-            "deviceSn": str(device_sn or "").strip(),
-            "corpUUID": corp,
-            "images": cleaned_images,
-            "sort": sort_val,
-            "status": status_val,
-        }
-        if org_id is not None:
-            payload["orgId"] = org_id
-        data = self._call_portal(
-            "/wxmini/wxmini/admin/print-image/batch",
-            payload,
-            use_wxmini_admin_token=True,
-            include_app_code=False,
-        )
-        return {"count": len(cleaned_images), "result": data.get("result")}
-
-    def enable_print_image(self, image_id: int) -> dict[str, Any]:
-        iid = int(image_id)
-        if iid < 1:
-            raise ValueError("image_id must be a positive integer >= 1")
-        data = self._call_portal(
-            "/wxmini/wxmini/admin/print-image/enable",
-            {"id": iid},
-            use_wxmini_admin_token=True,
-            include_app_code=False,
-        )
-        return {"image_id": iid, "result": data.get("result")}
-
-    def disable_print_image(self, image_id: int) -> dict[str, Any]:
-        iid = int(image_id)
-        if iid < 1:
-            raise ValueError("image_id must be a positive integer >= 1")
-        data = self._call_portal(
-            "/wxmini/wxmini/admin/print-image/disable",
-            {"id": iid},
-            use_wxmini_admin_token=True,
-            include_app_code=False,
-        )
-        return {"image_id": iid, "result": data.get("result")}
-
-    def copy_print_images(
-        self,
-        image_ids: list[int],
-        target_devices: list[dict[str, Any]],
-    ) -> dict[str, Any]:
-        if not isinstance(image_ids, list) or not image_ids:
-            raise ValueError("image_ids must be a non-empty list")
-        if not isinstance(target_devices, list) or not target_devices:
-            raise ValueError("target_devices must be a non-empty list")
-        ids = [int(i) for i in image_ids]
-        if any(i < 1 for i in ids):
-            raise ValueError("each image_id must be a positive integer >= 1")
-        data = self._call_portal(
-            "/wxmini/wxmini/admin/print-image/copy",
-            {"imageIds": ids, "targetDevices": target_devices},
-            use_wxmini_admin_token=True,
-            include_app_code=False,
-        )
-        return {"image_ids": ids, "target_count": len(target_devices), "result": data.get("result")}
-
-    def delete_print_image(self, image_id: int) -> dict[str, Any]:
-        iid = int(image_id)
-        if iid < 1:
-            raise ValueError("image_id must be a positive integer >= 1")
-        data = self._call_portal(
-            "/wxmini/wxmini/admin/print-image/delete",
-            {"id": iid},
-            use_wxmini_admin_token=True,
-            include_app_code=False,
-        )
-        return {"image_id": iid, "result": data.get("result")}
-
-    def batch_delete_print_images(self, image_ids: list[int]) -> dict[str, Any]:
-        if not isinstance(image_ids, list) or not image_ids:
-            raise ValueError("image_ids must be a non-empty list")
-        ids = [int(i) for i in image_ids]
-        if any(i < 1 for i in ids):
-            raise ValueError("each image_id must be a positive integer >= 1")
-        data = self._call_portal(
-            "/wxmini/wxmini/admin/print-image/delete-batch",
-            {"ids": ids},
-            use_wxmini_admin_token=True,
-            include_app_code=False,
-        )
-        return {"image_ids": ids, "result": data.get("result")}

@@ -85,8 +85,6 @@ def _make_fake_coffee_requester(
             otd_counters[uid] = pos + 1
             st = seq[min(pos, len(seq) - 1)]
             return {"code": 200, "result": {"otdUUID": uid, "makeState": st}}
-        if url.endswith("/wxmini/wxmini/admin/print-image/page"):
-            return {"code": 200, "result": {"list": [], "total": 0}}
         raise AssertionError(f"unexpected url: {url}")
 
     return requester, calls
@@ -162,8 +160,8 @@ def test_driver_yaml_and_tool_schemas_contract():
         assert removed_key not in maker_schema["properties"]
     assert "oneOf" in maker_schema["properties"]["state"]
     assert "oneOf" in maker_schema["properties"]["include_sub_corp"]
-    assert "/tmp/armcafe_uploads" in maker_schema["properties"]["print_image_path"]["description"]
-    assert "/tmp/armcafe_uploads" in maker_schema["properties"]["items"]["items"]["properties"]["print_image_path"]["description"]
+    assert "/opt/phanthy-motus/data/armcafe_uploads" in maker_schema["properties"]["print_image_path"]["description"]
+    assert "/opt/phanthy-motus/data/armcafe_uploads" in maker_schema["properties"]["items"]["items"]["properties"]["print_image_path"]["description"]
     assert "price" not in maker_schema["x-action-params"]["make"]["params"]
     assert "price_password" not in maker_schema["x-action-params"]["make"]["params"]
     assert "price" not in maker_schema["properties"]
@@ -182,7 +180,7 @@ def test_driver_yaml_and_tool_schemas_contract():
         assert removed_key not in ops_schema["properties"]
     for schema, fields in (
         (maker_schema, ("count", "state", "include_sub_corp")),
-        (ops_schema, ("operation", "door_action", "order_operation", "status", "is_welcome", "count_way")),
+        (ops_schema, ("operation", "door_action", "order_operation", "is_welcome", "count_way")),
     ):
         for field in fields:
             prop = schema["properties"][field]
@@ -197,7 +195,7 @@ def test_driver_yaml_and_tool_schemas_contract():
     assert "material_id" in ops_schema["x-action-params"]["material_update_remain"]["params"]
     assert "otd_uuid" in ops_schema["x-action-params"]["order_operate"]["params"]
     assert "print_image_base64" in ops_schema["x-action-params"]["print_image_upload"]["params"]
-    assert "/tmp/armcafe_uploads" in ops_schema["properties"]["print_image_path"]["description"]
+    assert "/opt/phanthy-motus/data/armcafe_uploads" in ops_schema["properties"]["print_image_path"]["description"]
     assert ops_schema["x-action-params"]["set_price"]["params"] == ["goods_name", "price", "ops_password"]
     assert ops_schema["x-action-params"]["clear_price"]["params"] == ["goods_name", "ops_password"]
     assert "goods_name" in ops_schema["properties"]
@@ -313,7 +311,7 @@ def test_coffee_menu_sensor_lifecycle_polling_and_isolation():
         assert started["state"] == "running"
         assert started["count"] == 2
         assert len(published_menu) >= 1
-        assert published_menu[-1]["count"] == 2
+        assert published_menu[-1] == {"拿铁 (101)": "¥18.0", "美式 (102)": "¥12.0"}
         assert bundle.dispatch("coffee_menu", {"action": "info"})["state"] == "running"
         assert bundle.dispatch("coffee_state", {"action": "info"})["state"] == "idle"
 
@@ -778,7 +776,10 @@ def test_dynamic_menu_oneof_dropdown_zero_network_io():
         assert menu["menu"][0]["price"] == 0.01
         assert menu["menu"][0]["cloud_price"] == 18.5
         assert menu["menu"][0]["price_overridden"] is True
-        assert coffee._menu_payload()["郁金香拿铁 (3124)"] == "¥0.01 (cloud: ¥18.5)"
+        published = []
+        coffee._publish_json = lambda _, payload: published.append(payload)
+        coffee.set_price_override("郁金香拿铁", 0.01)
+        assert published[-1] == {"郁金香拿铁 (3124)": "¥0.01 (cloud: ¥18.5)", "冰美式 (3125)": "¥12.0"}
         assert "¥0.01" in coffee.get_tools()[2]["inputSchema"]["properties"]["goods_name"]["oneOf"][1]["title"]
         coffee.clear_price_override("郁金香拿铁")
         assert coffee._menu_payload()["menu"][0]["price"] == 18.5
@@ -864,18 +865,15 @@ def test_latte_art_flower_url_and_print_image_upload_validation(tmp_path):
         if url.endswith("/armbot/equipment/material/queryList"):
             return _available_materials()
         if url.endswith("/armbot/armCafe/makeConfig/queryList"):
-            return {"code": 200, "result": [{"id": 101, "mcUUID": "mc1", "nameCn": "拿铁", "price": 18.0}]}
+            return {"code": 200, "result": [
+                {"id": 101, "mcUUID": "mc1", "nameCn": "拿铁", "price": 18.0},
+                {"id": 102, "mcUUID": "mc2", "nameCn": "艺术打印拿铁", "name": "printable_beverage", "price": 20.0},
+            ]}
         if url.endswith("/order/place/create"):
             created_orders.append(payload)
             return {"code": 200, "result": {"orderCode": "ORD-ART", "orderUUID": "ou", "items": [{"otdUUID": "otd_1"}]}}
         if url.endswith("/order/place/otdstatus"):
             return {"code": 200, "result": {"otdUUID": "otd_1", "makeState": "SUCCESS"}}
-        if url.endswith("/wxmini/wxmini/admin/print-image/page"):
-            assert payload["status"] == 1
-            return {"code": 200, "result": {"list": [
-                {"id": 7, "name": "星星", "url": "https://cdn.example.com/star.png", "status": 1},
-                {"id": 8, "url": "https://cdn.example.com/off.png", "status": 0},
-            ]}}
         raise AssertionError(url)
 
 
@@ -921,7 +919,7 @@ def test_latte_art_flower_url_and_print_image_upload_validation(tmp_path):
         # 3. Direct upload via /wxmini/file/upload with wxminiAdminToken using make_latte_art.
         res = bundle.dispatch(
             "coffee_maker",
-            {"action": "make_latte_art", "goods_name": "拿铁", "print_image_path": str(png_file)},
+            {"action": "make_latte_art", "art_goods_name": "艺术打印拿铁", "print_image_path": str(png_file)},
         )
         coffee.response_sent(res["action_id"])
         assert done.wait(timeout=2.0)
@@ -934,7 +932,7 @@ def test_latte_art_flower_url_and_print_image_upload_validation(tmp_path):
         done.clear()
         res2 = bundle.dispatch(
             "coffee_maker",
-            {"action": "make", "goods_name": "拿铁", "print_image_base64": f"data:image/png;base64,{png_b64}"},
+            {"action": "make_latte_art", "art_goods_name": "艺术打印拿铁", "print_image_base64": f"data:image/png;base64,{png_b64}"},
         )
         coffee.response_sent(res2["action_id"])
         assert done.wait(timeout=2.0)
@@ -946,7 +944,7 @@ def test_latte_art_flower_url_and_print_image_upload_validation(tmp_path):
         done.clear()
         res3 = bundle.dispatch(
             "coffee_maker",
-            {"action": "make", "goods_name": "拿铁", "flower": "https://cdn.example.com/custom.png", "print_image_id": 7},
+            {"action": "make_latte_art", "art_goods_name": "艺术打印拿铁", "flower": "https://cdn.example.com/custom.png"},
         )
         coffee.response_sent(res3["action_id"])
         assert done.wait(timeout=2.0)
@@ -963,18 +961,17 @@ def test_latte_art_flower_url_and_print_image_upload_validation(tmp_path):
         assert done.wait(timeout=2.0)
         assert len(created_orders[3]["items"]) == 1 and created_orders[3]["items"][0]["count"] == 2
         assert bundle.dispatch("coffee_maker", {"action": "start"})["state"] == "ready"
-        image_prop = coffee.get_tools()[2]["inputSchema"]["properties"]["print_image_id"]
-        assert image_prop["enum"] == ["", 7]
-        done.clear()
-        selected = bundle.dispatch(
-            "coffee_maker",
-            {"action": "make_latte_art", "goods_name": "拿铁", "print_image_id": "7"},
-        )
-        coffee.response_sent(selected["action_id"])
-        assert done.wait(timeout=2.0)
-        assert created_orders[-1]["items"][0]["flower"] == "https://cdn.example.com/star.png"
-        with pytest.raises(ValueError, match="unavailable"):
-            bundle.dispatch("coffee_maker", {"action": "make_latte_art", "goods_name": "拿铁", "print_image_id": 8})
+        props = coffee.get_tools()[2]["inputSchema"]["properties"]
+        assert props["goods_name"]["enum"] == ["", "拿铁"]
+        assert props["art_goods_name"]["enum"] == ["", "艺术打印拿铁"]
+        assert "print_image_id" not in props
+        with pytest.raises(ValueError, match="Use make_latte_art"):
+            bundle.dispatch("coffee_maker", {"action": "make", "goods_name": "艺术打印拿铁"})
+        with pytest.raises(ValueError, match="requires a printable drink"):
+            bundle.dispatch("coffee_maker", {"action": "make_latte_art", "art_goods_name": "拿铁"})
+        with pytest.raises(ValueError, match="custom image is required"):
+            bundle.dispatch("coffee_maker", {"action": "make_latte_art", "art_goods_name": "艺术打印拿铁"})
+        assert len(created_orders) == 4
     finally:
         coffee.stop()
 
@@ -1012,8 +1009,6 @@ def test_coffee_ops_lifecycle_guards_and_portal_dispatches():
                 try_make_phase[0] = 2
                 return {"code": 200, "result": {"status": 423, "message": "making"}}
             return {"code": 200, "result": {"status": 200, "message": "ok"}}
-        if url.endswith("/wxmini/wxmini/admin/print-image/page"):
-            return {"code": 200, "result": {"list": [{"id": 7, "url": "https://cdn.example.com/ops_art.jpg"}], "total": 1}}
         return {"code": 200, "result": {"ok": True}}
 
     def multipart_requester(url: str, body: bytes, headers: dict, timeout: float) -> dict:
@@ -1141,17 +1136,8 @@ def test_coffee_ops_lifecycle_guards_and_portal_dispatches():
         jpg_b64 = base64.b64encode(b"\xff\xd8\xff\xe0" + b"\x00" * 20).decode("ascii")
         up = bundle.dispatch("coffee_ops", {"action": "print_image_upload", "print_image_base64": jpg_b64})
         assert up["url"] == "https://cdn.example.com/ops_art.jpg"
-        assert bundle.dispatch("coffee_ops", {"action": "print_images_list"})["state"] == "ok"
-        assert bundle.dispatch("coffee_ops", {"action": "print_images_batch_add", "images": [up["url"]]})["state"] == "ok"
-        assert bundle.dispatch("coffee_ops", {"action": "print_image_enable", "image_id": 7})["state"] == "ok"
-        assert bundle.dispatch("coffee_ops", {"action": "print_image_disable", "image_id": 7})["state"] == "ok"
-        assert bundle.dispatch("coffee_ops", {"action": "print_images_copy", "image_ids": [7], "target_devices": [{"sn": "SN-013"}]})["state"] == "ok"
-        with pytest.raises(ValueError, match="需要密码"):
-            bundle.dispatch("coffee_ops", {"action": "print_image_delete", "image_id": 7})
-        assert bundle.dispatch("coffee_ops", {"action": "print_image_delete", "image_id": 7, "ops_password": ops_pwd})["state"] == "ok"
-        with pytest.raises(ValueError, match="需要密码"):
-            bundle.dispatch("coffee_ops", {"action": "print_images_batch_delete", "image_ids": [7, 8]})
-        assert bundle.dispatch("coffee_ops", {"action": "print_images_batch_delete", "image_ids": [7, 8], "ops_password": ops_pwd})["state"] == "ok"
+        with pytest.raises(ValueError, match="unsupported coffee_ops action"):
+            bundle.dispatch("coffee_ops", {"action": "print_images_list"})
 
         # Stop -> idle.
         assert bundle.dispatch("coffee_ops", {"action": "stop"})["state"] == "idle"
@@ -1653,7 +1639,6 @@ def test_ops_password_fail_closed_and_blank_replay_safety(monkeypatch):
             {"action": "unit_door", "door_action": "close"},
             {"action": "order_refund", "order_uuid": "o1", "otd_uuid": "t1"},
             {"action": "material_delete", "material_id": 1},
-            {"action": "print_image_delete", "image_id": 1},
             {"action": "set_price", "goods_name": "拿铁", "price": 1.0},
             {"action": "clear_price"},
         ):
