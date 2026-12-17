@@ -122,3 +122,8 @@ A canvas or Solution that switched lamps through `device` fails with
 `Unsupported device action: lights` after upgrading; replace that step with the
 standalone `lights` card. See
 `acceptance/basic-lights.md` for hardware acceptance checks.
+
+## 导航任务反馈（`navigation`）
+
+M20 Pro 可在画布使用 `navigation` 查看原厂导航状态、下发单点目标、取消和初始化定位。
+默认操作为只读状态查询。下发目标和初始化定位需显式确认。参阅[使用方法和验收步骤](acceptance/navigation-feedback.md)。
