@@ -10,7 +10,7 @@ from joints import JointsCard
 from led import LedCard
 from mic import MicCard
 from preset_postures import PresetPosturesCard
-from loco import LocoCard
+from loco import LocoCard, WaistCard
 from loco_state import LocoStateCard
 from vendor_link import VendorLink, run_link
 from tts import NativeTtsCard
@@ -35,6 +35,7 @@ def build_plugins(config, namespace, ros):
         NativeTtsCard(link),
         mic,
         LocoCard(link),
+        WaistCard(link),
         JointsCard(namespace, ros, config["ros"]["robot_domain_id"]),
         ExpressionCard(config["ros"]["robot_domain_id"]),
         CameraRgbCard(namespace, ros, config.get("camera_rgb", {})),

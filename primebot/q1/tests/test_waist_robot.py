@@ -1,0 +1,247 @@
+"""Run the waist card against a simulated Q1 MC on isolated domains 91/92.
+
+Needs the driver image:
+    Q1_RUN_DDS_TESTS=1 python3 /work/primebot/q1/tests/test_waist_robot.py
+"""
+import json
+import math
+import os
+import queue
+import sys
+import threading
+import time
+import unittest
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import waist
+
+RUN = os.environ.get("Q1_RUN_DDS_TESTS") == "1"
+if RUN:
+    from aimdk_msgs.msg import (Bms, CommonState, JointState, JointStateArray, McActionStatus, McCommonState,
+                                McCustomJointCommand, McFormState, McLocomotionVelocity)
+    from aimdk_msgs.srv import GetMcAction, SetMcAction, SetMcInputSource, SetMcMotion, SetMcPresetMotion
+    from rclpy.executors import SingleThreadedExecutor
+    from rclpy.node import Node
+    from rclpy.qos import QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
+    from common.vendor_runtime import DriverBundle, DualDomainROS2
+    from main import build_plugins
+
+WALK, CUSTOM = "BIPED_WALK_RUN", "BIPED_CUSTOM_UPPER"
+STAND = dict(zip(waist.UPPER_JOINTS, (-0.0198, -0.0002, 0.0172, 0.2251, -0.0035, 1.0187,
+                                      0.0172, -0.2226, 0.0042, 1.0185)))
+
+
+@unittest.skipUnless(RUN, "requires the Q1 driver image")
+class WaistRobotTest(unittest.TestCase):
+    def setUp(self):
+        self.callbacks = queue.Queue()
+        callbacks = self.callbacks
+
+        class Core(BaseHTTPRequestHandler):
+            def do_POST(self):
+                data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                callbacks.put((self.path, data))
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(json.dumps({"ok": True, "action_id": data["action_id"]}).encode())
+
+        core = HTTPServer(("127.0.0.1", 0), Core)
+        threading.Thread(target=core.serve_forever, daemon=True).start()
+        self.addCleanup(core.server_close)
+        self.addCleanup(core.shutdown)
+        core_env = patch.dict(os.environ, AGENT_CORE_URL=f"http://127.0.0.1:{core.server_port}")
+        core_env.start()
+        self.addCleanup(core_env.stop)
+        ros = DualDomainROS2(91, 92)
+        ros.executor_robot.shutdown()
+        ros.executor_robot = SingleThreadedExecutor(context=ros.ctx_robot)
+        self.robot = Node("simulated_q1_waist", context=ros.ctx_robot)
+        ros.executor_robot.add_node(self.robot)
+        self.mode = "BIPED_STAND_DEFAULT"
+        self.mode_requests = []
+        self.lifted = False
+        self.publish_joints = True
+        self.positions = {**STAND, "left_knee_joint": .3, "right_knee_joint": .3}
+        self.commands = []
+        self.velocity = []
+        self.lock = threading.Lock()
+
+        def get_mode(req, res):
+            res.info.status.value = McActionStatus.RUNNING
+            res.info.action_desc = self.mode
+            return res
+
+        def set_mode(req, res):
+            self.mode_requests.append(req.command.action_desc)
+            self.mode = req.command.action_desc
+            res.response.state.value = CommonState.SUCCESS
+            return res
+
+        def source(req, res):
+            res.response.state.value = CommonState.SUCCESS
+            return res
+
+        for service, callback in ((GetMcAction, get_mode), (SetMcAction, set_mode), (SetMcInputSource, source)):
+            self.robot.create_service(service, "/aimdk_5Fmsgs/srv/" + service.__name__, callback)
+        for service in (SetMcMotion, SetMcPresetMotion):
+            self.robot.create_service(service, "/aimdk_5Fmsgs/srv/" + service.__name__, lambda req, res: res)
+
+        def record_command(msg):
+            with self.lock:
+                frame = {joint.name: joint.position for joint in msg.joints}
+                self.commands.append((self.mode, frame, [(j.stiffness, j.damping) for j in msg.joints]))
+                self.positions.update(frame)  # ideal tracking
+
+        self.robot.create_subscription(McCustomJointCommand, "/aima/mc/custom/joint/command", record_command,
+                                       QoSProfile(depth=100, reliability=ReliabilityPolicy.BEST_EFFORT))
+        self.robot.create_subscription(McLocomotionVelocity, "/aima/mc/locomotion/velocity",
+                                       lambda msg: self.velocity.append(msg.forward_velocity), 10)
+        native_pub = self.robot.create_publisher(McCommonState, "/aima/mc/common/state", qos_profile_sensor_data)
+        joint_pub = self.robot.create_publisher(JointStateArray, "/aima/hal/joint/state", qos_profile_sensor_data)
+
+        def publish_state():
+            native = McCommonState()
+            native.form_state.current_form = McFormState.BIPEDAL
+            native.action_info.action_desc = self.mode
+            native.action_info.status.value = McActionStatus.RUNNING
+            native.action_info.switch_ready = True
+            native.lift_state.is_lifted = self.lifted
+            native_pub.publish(native)
+
+        def publish_joints():
+            if self.publish_joints:
+                with self.lock:
+                    joints = [JointState(name=name, position=value) for name, value in self.positions.items()]
+                joint_pub.publish(JointStateArray(joints=joints))
+
+        self.robot.create_timer(.04, publish_state)
+        self.robot.create_timer(.05, publish_joints)  # the Q1 publishes about 19 Hz
+        battery = self.robot.create_publisher(Bms, "/aima/hal/bms/state", qos_profile_sensor_data)
+        self.robot.create_timer(0.1, lambda: battery.publish(Bms(remaining_capacity_percentage=73)))
+        self.bundle = DriverBundle(build_plugins({"ros": {"robot_domain_id": 91}}, "test_q1", ros))
+        ros.start_spin()
+        self.bundle.start_all()
+        self.addCleanup(ros.shutdown)
+        self.addCleanup(self.robot.destroy_node)
+        self.addCleanup(self.bundle.stop_all)
+        self.wait(lambda: self.bundle.dispatch("battery", {"action": "info"})["data"]["battery"]["state"] == "live",
+                  timeout=30)
+        self.wait(lambda: self.call("info").get("last_mode") == self.mode)
+
+    def wait(self, condition, timeout=10):
+        deadline = time.monotonic() + timeout
+        while not condition():
+            if time.monotonic() >= deadline:
+                self.fail("Timed out waiting for simulator or motion worker")
+            time.sleep(0.05)
+
+    def call(self, action, card="waist", **args):
+        result = self.bundle.dispatch(card, {"action": action, **args})
+        if result is not None:
+            self.bundle.action_response_sent(result.get("action_id"))
+        return result
+
+    def expect(self, reply, state, timeout=15):
+        self.assertTrue(reply["accepted"], reply)
+        self.wait(lambda: not self.call("status").get("busy", True), timeout)
+        result = self.call("status")
+        self.assertEqual(result["state"], state, result)
+        path, body = self.callbacks.get(timeout=4)
+        self.assertEqual(path, "/api/acp/complete")
+        self.assertEqual((body["action_id"], body["tool"]), (reply["action_id"], "waist"))
+        self.assertEqual(body["status"], {"completed": "completed", "stopped": "cancelled", "failed": "error"}[state])
+        return result
+
+    def frames(self):
+        with self.lock:
+            return list(self.commands)
+
+    def test_turn_goes_out_holds_and_comes_back_with_arms_still(self):
+        reply = self.call("turn", yaw_deg=20, hold_s=.3, duration_s=.5)
+        result = self.expect(reply, "completed")
+        self.assertEqual(self.mode_requests, [WALK, CUSTOM, WALK])
+        self.assertEqual(self.mode, WALK)
+        self.assertTrue(result["reached_target"])
+        self.assertAlmostEqual(result["measured_yaw_deg"], 20 + math.degrees(STAND["waist_yaw_joint"]), delta=.5)
+        # 20 deg at 0.6 rad/s peak needs more than the 0.5 s asked for.
+        self.assertGreater(result["transition_s"], .5)
+        frames = self.frames()
+        self.assertGreater(len(frames), 100)
+        for mode, frame, gains in frames:
+            self.assertEqual(set(frame), set(waist.UPPER_JOINTS))
+            self.assertEqual(set(gains), {(waist.STIFFNESS, waist.DAMPING)})
+            self.assertIn(mode, (CUSTOM, WALK))
+            for name in waist.UPPER_JOINTS[2:]:
+                self.assertAlmostEqual(frame[name], STAND[name])
+        yaw = [frame["waist_yaw_joint"] for _, frame, _ in frames]
+        self.assertAlmostEqual(max(yaw), STAND["waist_yaw_joint"] + math.radians(20))
+        self.assertAlmostEqual(yaw[-1], STAND["waist_yaw_joint"])
+        steps = [abs(b - a) * waist.RATE_HZ for a, b in zip(yaw, yaw[1:])]
+        self.assertLess(max(steps), waist.MAX_SPEED_RAD_S * 1.3)
+        self.assertEqual(self.velocity, [])
+
+    def test_stop_during_hold_returns_smoothly_and_reports_cancelled(self):
+        reply = self.call("turn", yaw_deg=-30, hold_s=8)
+        self.wait(lambda: self.call("status")["state"] == "holding")
+        self.assertEqual(self.call("stop_move")["state"], "stopping")
+        self.expect(reply, "stopped")
+        yaw = [frame["waist_yaw_joint"] for _, frame, _ in self.frames()]
+        self.assertAlmostEqual(min(yaw), STAND["waist_yaw_joint"] - math.radians(30))
+        self.assertAlmostEqual(yaw[-1], STAND["waist_yaw_joint"])
+        self.assertEqual(self.mode, WALK)
+
+    def test_lift_stops_commands_immediately(self):
+        reply = self.call("turn", yaw_deg=30, hold_s=8)
+        self.wait(lambda: self.call("status")["state"] == "holding")
+        self.lifted = True
+        result = self.expect(reply, "failed")
+        self.assertIn("提起", result["message"])
+        count = len(self.frames())
+        time.sleep(.4)
+        self.assertEqual(len(self.frames()), count)
+        self.assertEqual(self.mode_requests, [WALK, CUSTOM])
+
+    def test_mode_taken_away_stops_without_fighting(self):
+        reply = self.call("turn", yaw_deg=30, hold_s=8)
+        self.wait(lambda: self.call("status")["state"] == "holding")
+        self.mode = "DAMPING_DEFAULT"
+        result = self.expect(reply, "failed")
+        self.assertIn("DAMPING_DEFAULT", result["message"])
+        count = len(self.frames())
+        time.sleep(.4)
+        self.assertEqual(len(self.frames()), count)
+        self.assertEqual(self.mode_requests, [WALK, CUSTOM])
+
+    def test_missing_joint_state_sends_no_command_and_leaves_custom_mode(self):
+        self.publish_joints = False
+        reply = self.call("turn", yaw_deg=10)
+        result = self.expect(reply, "failed")
+        self.assertIn("关节状态", result["message"])
+        self.assertEqual(self.frames(), [])
+        self.assertEqual(self.mode_requests, [WALK, CUSTOM, WALK])
+
+    def test_waist_and_locomotion_exclude_each_other(self):
+        reply = self.call("turn", yaw_deg=15, hold_s=8)
+        self.wait(lambda: self.call("status")["state"] == "holding")
+        self.assertIn("error", self.call("move", card="loco", vx=.25))
+        self.assertIn("error", self.call("turn", yaw_deg=-15))
+        self.call("stop_move")
+        self.expect(reply, "stopped")
+        self.assertEqual(self.velocity, [])
+
+    def test_invalid_requests_send_nothing(self):
+        for args in ({"yaw_deg": 61}, {"roll_deg": 11}, {}, {"yaw_deg": 10, "hold_s": 20}):
+            with self.subTest(args=args), self.assertRaises(ValueError):
+                self.call("turn", **args)
+        self.lifted = True
+        self.wait(lambda: self.call("info").get("last_mode") == self.mode)
+        time.sleep(.1)
+        self.assertIn("error", self.call("turn", yaw_deg=10))
+        self.assertEqual((self.mode_requests, self.frames()), ([], []))
+
+
+if __name__ == "__main__":
+    unittest.main()

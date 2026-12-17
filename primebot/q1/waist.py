@@ -1,0 +1,91 @@
+"""Q1 waist turn: a bounded excursion through the SDK's custom upper-body mode.
+
+The Q1 SDK drives the two waist joints only through BIPED_CUSTOM_UPPER
+(``/aima/mc/custom/joint/command``), which also takes the eight arm joints.
+A turn therefore holds the arms where they were, eases the waist to the
+target, holds it, eases it back and returns the controller to BIPED_WALK_RUN.
+This module has no ROS or runtime imports: the motion worker in the vendor link
+process (motion.py) runs the episode, and the card lives in loco.py.
+"""
+import math
+
+TOOL = "waist"
+ACTION = "turn_waist"
+CUSTOM_UPPER = ("BIPED_CUSTOM_UPPER", 1014)
+
+# Every frame carries all ten joints: the SDK treats a missing joint as 0 rad.
+UPPER_JOINTS = (
+    "waist_roll_joint", "waist_yaw_joint",
+    "left_shoulder_pitch_joint", "left_shoulder_roll_joint",
+    "left_shoulder_yaw_joint", "left_elbow_joint",
+    "right_shoulder_pitch_joint", "right_shoulder_roll_joint",
+    "right_shoulder_yaw_joint", "right_elbow_joint",
+)
+# Software limits inside the SDK's ±90° yaw and ±15° roll.
+WAIST = {
+    # +yaw turns to the robot's left (observed on the robot); the roll sign is not yet observed.
+    "yaw_deg": ("waist_yaw_joint", "转腰目标角度（°，相对正直站立，正值向左、负值向右）", -60, 60),
+    "roll_deg": ("waist_roll_joint", "侧倾目标角度（°，相对正直站立；正负方向待真机确认）", -10, 10),
+}
+# Gains of the SDK's upper_body_control example.
+STIFFNESS, DAMPING = 20.0, 3.0
+RATE_HZ = 100
+MAX_SPEED_RAD_S = 0.6
+DEFAULT_DURATION_S, MAX_DURATION_S = 1.5, 10.0
+DEFAULT_HOLD_S, MAX_HOLD_S = 1.0, 10.0
+# The Q1 publishes /aima/hal/joint/state at about 19 Hz.
+JOINT_FRESH_S = 0.3
+
+TURN = {"turn": (["yaw_deg", "roll_deg", "hold_s", "duration_s"],
+                 "转腰到目标角度，保持 hold_s 秒后自动回到起始角度并恢复走跑模式")}
+
+
+def smooth_step(alpha):
+    alpha = max(0.0, min(1.0, alpha))
+    return 0.5 - 0.5 * math.cos(math.pi * alpha)
+
+
+def transition_time(start, target, requested):
+    """Never faster than MAX_SPEED_RAD_S at the cosine profile's peak."""
+    largest = max((abs(target[name] - start[name]) for name in target), default=0.0)
+    return max(requested, math.pi / 2 * largest / MAX_SPEED_RAD_S)
+
+
+def blend(start, target, alpha):
+    ratio = smooth_step(alpha)
+    return {name: start[name] + (target.get(name, start[name]) - start[name]) * ratio
+            for name in start}
+
+
+def upper_pose(joints):
+    """Positions of the ten custom-upper joints from a JointStateArray, or None."""
+    positions = {joint.name: joint.position for joint in joints}
+    pose = {}
+    for name in UPPER_JOINTS:
+        value = positions.get(name)
+        if value is None or not math.isfinite(value):
+            return None
+        pose[name] = float(value)
+    return pose
+
+
+def turn_parameters(args):
+    values = {}
+    for key, (_, label, low, high) in WAIST.items():
+        value = args.get(key, 0)
+        if type(value) not in (int, float) or not low <= value <= high:
+            raise ValueError(f"{label}应在 {low} 到 {high} 之间")
+        values[key] = float(value)
+    if not any(values.values()):
+        raise ValueError("至少填写一个非零角度：yaw_deg 或 roll_deg")
+    for key, low, high, default in (("hold_s", 0, MAX_HOLD_S, DEFAULT_HOLD_S),
+                                    ("duration_s", 0.5, MAX_DURATION_S, DEFAULT_DURATION_S)):
+        value = args.get(key, default)
+        if type(value) not in (int, float) or not low <= value <= high:
+            raise ValueError(f"{key} 应在 {low} 到 {high} 秒之间")
+        values[key] = float(value)
+    return values
+
+
+def waist_targets(values):
+    return {joint: math.radians(values[key]) for key, (joint, *_rest) in WAIST.items()}

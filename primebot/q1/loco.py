@@ -5,7 +5,8 @@ import os
 from uuid import uuid4
 
 from common.vendor_runtime import action_schema, tool
-from acp import LocoAction
+from acp import LocoAction, WaistAction
+import waist
 
 MIN_YAW_DEG_S = math.degrees(0.2)
 MAX_YAW_DEG_S = math.degrees(1.0)
@@ -159,3 +160,55 @@ class LocoCard:
         if "message" in result and "error" not in result and result.get("state") in {"initializing", "unknown"}:
             return {**result, "error": result["message"]}
         return result
+
+
+class WaistCard(LocoCard):
+    """Waist turns share the base's motion worker, so they exclude loco and presets."""
+
+    PREFIX = waist.TOOL
+
+    def get_tools(self):
+        properties = {key: {"type": "number", "description": label, "minimum": low, "maximum": high,
+                            "default": 0}
+                      for key, (_, label, low, high) in waist.WAIST.items()}
+        properties["hold_s"] = {"type": "number", "description": "到位后保持时长（秒）",
+                                "minimum": 0, "maximum": waist.MAX_HOLD_S, "default": waist.DEFAULT_HOLD_S}
+        properties["duration_s"] = {
+            "type": "number", "minimum": 0.5, "maximum": waist.MAX_DURATION_S,
+            "default": waist.DEFAULT_DURATION_S,
+            "description": "单程过渡时长（秒），只能放慢；角度大时按限速自动延长"}
+        controls = {**CONTROLS, "stop_move": ([], "提前结束并平滑回正")}
+        schema = action_schema({**waist.TURN, **controls}, properties)
+        # BIPED_CUSTOM_UPPER takes both arms as well, and the base must stand still.
+        schema["x-resource"] = ["base", "waist", "arm_l", "arm_r"]
+        schema["x-completion"] = {"actions": list(waist.TURN), "timeout": 120}
+        schema["x-hooks"] = {"on_interrupt_motion": {"action": "stop_move"},
+                             "on_interrupt_all": {"action": "stop_move"}}
+        return [tool(waist.TOOL, "actuator",
+                     "Q1 腰部转动：切到官方二开上肢模式，手臂保持原位，腰部平滑转到目标后自动回正并恢复走跑模式。",
+                     schema)]
+
+    def response_sent(self, action_id):
+        if isinstance(action_id, WaistAction):
+            action_id.notify_completion()
+
+    def dispatch(self, action, args):
+        if action in (waist.TOOL, "status"):
+            action = "info"
+        if action in CONTROLS:
+            return self.request(action, {"_tool_name": waist.TOOL})
+        if action != "turn":
+            return None
+        values = waist.turn_parameters(args)
+        receiver, sender = multiprocessing.Pipe(duplex=False)
+        try:
+            with sender:
+                reply = self.request(waist.ACTION, {**values, "_tool_name": waist.TOOL, "_completion": sender})
+            if reply.get("accepted"):
+                action_id = WaistAction(f"q1_{waist.TOOL}_{uuid4().hex}", receiver, waist.TOOL, "turn")
+                return {**reply, "action_id": action_id}
+        except BaseException:
+            receiver.close()
+            raise
+        receiver.close()
+        return reply

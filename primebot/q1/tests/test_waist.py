@@ -1,0 +1,130 @@
+"""Waist card contract and motion helpers; no ROS required."""
+import math
+import sys
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+import waist
+from acp import LocoAction, WaistAction
+from loco import LocoCard, WaistCard
+
+STAND = dict(zip(waist.UPPER_JOINTS, (-0.0198, -0.0002, 0.0172, 0.2251, -0.0035, 1.0187,
+                                      0.0172, -0.2226, 0.0042, 1.0185)))
+
+
+class Joint:
+    def __init__(self, name, position):
+        self.name, self.position = name, position
+
+
+class FakeLink:
+    def __init__(self, reply):
+        self.reply, self.requests = reply, []
+
+    def request(self, kind, payload, timeout):
+        self.requests.append((kind, payload, timeout))
+        return dict(self.reply)
+
+
+class ParameterTest(unittest.TestCase):
+    def test_defaults_and_limits(self):
+        self.assertEqual(waist.turn_parameters({"yaw_deg": 30}),
+                         {"yaw_deg": 30.0, "roll_deg": 0.0, "hold_s": 1.0, "duration_s": 1.5})
+        self.assertEqual(waist.turn_parameters({"yaw_deg": -60, "roll_deg": 10, "hold_s": 0, "duration_s": 10}),
+                         {"yaw_deg": -60.0, "roll_deg": 10.0, "hold_s": 0.0, "duration_s": 10.0})
+
+    def test_rejects_out_of_range_zero_and_non_numbers(self):
+        for args in ({"yaw_deg": 61}, {"roll_deg": -10.5}, {}, {"yaw_deg": 0, "roll_deg": 0},
+                     {"yaw_deg": True}, {"yaw_deg": "30"}, {"yaw_deg": math.nan},
+                     {"yaw_deg": 30, "hold_s": 11}, {"yaw_deg": 30, "duration_s": .4},
+                     {"yaw_deg": 30, "hold_s": None}):
+            with self.subTest(args=args), self.assertRaises(ValueError):
+                waist.turn_parameters(args)
+
+    def test_targets_are_radians_on_the_sdk_joint_names(self):
+        self.assertEqual(waist.waist_targets({"yaw_deg": 45, "roll_deg": -9}),
+                         {"waist_yaw_joint": math.radians(45), "waist_roll_joint": math.radians(-9)})
+
+
+class ProfileTest(unittest.TestCase):
+    def test_transition_never_exceeds_speed_limit(self):
+        target = {**STAND, "waist_yaw_joint": math.radians(60)}
+        span = waist.transition_time(STAND, target, .5)
+        peak = math.pi / 2 * abs(target["waist_yaw_joint"] - STAND["waist_yaw_joint"]) / span
+        self.assertAlmostEqual(peak, waist.MAX_SPEED_RAD_S)
+        self.assertEqual(waist.transition_time(STAND, {**STAND, "waist_yaw_joint": .1}, 3), 3)
+
+    def test_blend_moves_only_the_waist_and_ends_exactly(self):
+        target = {**STAND, "waist_yaw_joint": .5, "waist_roll_joint": -.1}
+        self.assertEqual(waist.blend(STAND, target, 0), STAND)
+        self.assertEqual(waist.blend(STAND, target, 1), target)
+        middle = waist.blend(STAND, target, .5)
+        self.assertAlmostEqual(middle["waist_yaw_joint"], (STAND["waist_yaw_joint"] + .5) / 2)
+        for name in waist.UPPER_JOINTS[2:]:
+            self.assertEqual(middle[name], STAND[name])
+
+    def test_upper_pose_needs_all_ten_finite_joints(self):
+        joints = [Joint(name, value) for name, value in STAND.items()] + [Joint("left_knee_joint", .3)]
+        self.assertEqual(waist.upper_pose(joints), STAND)
+        self.assertIsNone(waist.upper_pose(joints[1:]))
+        joints[0] = Joint(joints[0].name, math.inf)
+        self.assertIsNone(waist.upper_pose(joints))
+
+
+class CardTest(unittest.TestCase):
+    def schema(self):
+        tool, = WaistCard(FakeLink({})).get_tools()
+        self.assertEqual((tool["name"], tool["type"]), ("waist", "actuator"))
+        return tool["inputSchema"]
+
+    def test_schema_declares_exclusion_completion_and_interrupts(self):
+        schema = self.schema()
+        self.assertEqual(schema["x-resource"], ["base", "waist", "arm_l", "arm_r"])
+        self.assertEqual(schema["x-completion"]["actions"], ["turn"])
+        self.assertEqual(schema["x-hooks"]["on_interrupt_motion"], {"action": "stop_move"})
+        self.assertEqual(schema["x-hooks"]["on_interrupt_all"], {"action": "stop_move"})
+        self.assertEqual(set(schema["properties"]["action"]["enum"]),
+                         {"turn", "stop_move", "status", "info", "start", "stop"})
+        self.assertEqual((schema["properties"]["yaw_deg"]["minimum"], schema["properties"]["yaw_deg"]["maximum"]),
+                         (-60, 60))
+
+    def test_accepted_turn_returns_a_waist_action_only_the_waist_card_reports(self):
+        link = FakeLink({"accepted": True, "busy": True, "state": "preparing"})
+        card = WaistCard(link)
+        reply = card.dispatch("turn", {"yaw_deg": 20, "_tool_name": "waist"})
+        kind, (action, payload), timeout = link.requests[0]
+        self.assertEqual((kind, action, timeout), ("locomotion", "turn_waist", 2))
+        self.assertEqual(payload["_tool_name"], "waist")
+        self.assertEqual(payload["yaw_deg"], 20.0)
+        self.assertIsInstance(reply["action_id"], WaistAction)
+        self.assertNotIsInstance(reply["action_id"], LocoAction)
+        with patch.object(WaistAction, "notify_completion") as notify:
+            LocoCard(link).response_sent(reply["action_id"])
+            notify.assert_not_called()
+            card.response_sent(reply["action_id"])
+            notify.assert_called_once()
+        reply["action_id"].completion[0].close()
+
+    def test_rejected_turn_has_no_action_id(self):
+        link = FakeLink({"error": "上一条指令仍在执行", "busy": True})
+        reply = WaistCard(link).dispatch("turn", {"yaw_deg": 20, "_tool_name": "waist"})
+        self.assertNotIn("action_id", reply)
+
+    def test_controls_go_to_the_shared_motion_worker(self):
+        link = FakeLink({"state": "stopping"})
+        card = WaistCard(link)
+        card.dispatch("stop_move", {"_tool_name": "waist"})
+        card.dispatch("status", {"_tool_name": "waist"})
+        self.assertEqual([r[1] for r in link.requests],
+                         [("stop_move", {"_tool_name": "waist"}), ("info", {"_tool_name": "waist"})])
+        self.assertIsNone(card.dispatch("move", {"_tool_name": "waist"}))
+        with self.assertRaises(ValueError):
+            card.dispatch("turn", {"yaw_deg": 90, "_tool_name": "waist"})
+        self.assertEqual(len(link.requests), 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

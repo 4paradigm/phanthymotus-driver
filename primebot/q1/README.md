@@ -167,6 +167,43 @@ While a motion is running, select `status` or `stop_move` on either Q1 locomotio
 
 After a successful stop, the originating card reports `cancelled` to Core using the original `action_id`. The card status becomes `stopped`. An ordinary agent-issued actuator call on the occupied base goes through the ACP barrier; use the canvas control above for an immediate operator stop.
 
+## Waist turns with `waist`
+
+The Q1 SDK drives the two waist joints only through the custom upper-body mode
+`BIPED_CUSTOM_UPPER` (1014) on `/aima/mc/custom/joint/command`, and every frame must carry
+all ten upper joints (both arms and the waist). Add **PrimeBot Q1 Explorer Bundle → waist**
+and run `turn` for one bounded excursion:
+
+| Parameter | Range | Meaning |
+|---|---|---|
+| `yaw_deg` | −60 to 60 | Waist yaw target from upright; positive turns to the robot's left |
+| `roll_deg` | −10 to 10 | Waist roll target from upright; the side each sign leans to is not yet confirmed on the robot |
+| `hold_s` | 0 to 10 (default 1) | Hold at the target before returning |
+| `duration_s` | 0.5 to 10 (default 1.5) | One-way transition time; lengthened automatically so the cosine profile never exceeds 0.6 rad/s |
+
+The card switches `BIPED_WALK_RUN` → `BIPED_CUSTOM_UPPER`, reads the ten joints from
+`/aima/hal/joint/state` as the start pose, holds the arms there, eases the waist to the target
+at 100 Hz (stiffness 20, damping 3, as in the SDK example), holds, eases back to the start
+pose and switches back to `BIPED_WALK_RUN`. Only then is the action `completed`. The result
+reports `target_yaw_deg`, `target_roll_deg`, `transition_s`, `reached_target` and the
+`measured_yaw_deg` / `measured_roll_deg` read at the end of the hold. The SDK limits are
+±90° yaw and ±15° roll; the card keeps a margin because exceeding them can trip the
+firmware's joint protection.
+
+The card shares the locomotion worker, so a turn is refused while `loco`,
+`loco_relative_move` or a preset is running, and the reverse. It declares `x-resource`
+`base`, `waist`, `arm_l` and `arm_r`, and binds `on_interrupt_motion` / `on_interrupt_all`
+to `stop_move`, which ends the hold early and eases back before leaving the mode; a stopped
+turn reports `cancelled`. If the robot falls, is lifted, the MC state goes stale or another
+controller switches the mode away, the card stops publishing at once and reports `error`
+without trying to take the mode back. With no complete joint state it sends no joint command
+and returns to `BIPED_WALK_RUN`.
+
+Measured with the same command sequence on the Shanghai Q1 Explorer (2026-12-17, stiffness 20): commands of +5°, +20°
+and ±60° reached 3.9°, 17.7° and about ±55° from the start pose, so the result always gives
+the measured angle. Mode changes in both directions were accepted every time.
+`/aima/hal/joint/state` arrives at about 19 Hz.
+
 ## Deployment
 
 Deploy from the web console, which merges [the service fragment](deploy/service.yml) into the
@@ -313,14 +350,17 @@ Two tests run inside the driver image, against local publishers on isolated doma
 never the robot: `test_battery.py` (a BMS publisher on domains 87/88, through the link
 process) and `test_dds_link.py` (a fake Q1 controller on domain 93 with the SDK services and
 `McCommonState` playback states: a gesture completing, a routine interrupted by
-`stop_motion`, a basic posture settling):
+`stop_motion`, a basic posture settling) and `test_waist_robot.py` (a simulated MC on domains
+91/92 for `waist`: a full turn, a stop during the hold, a lift, the mode being taken away,
+missing joint state and exclusion against `loco`):
 
 ```bash
 docker run --rm --network none \
   -v "$PWD/primebot/q1/tests:/work/primebot/q1/tests:ro" \
   <driver image> bash -ec 'source /opt/ros/humble/setup.bash && source /q1_ws/install/setup.bash &&
     /usr/bin/python3 /work/primebot/q1/tests/test_battery.py &&
-    Q1_RUN_DDS_TESTS=1 /usr/bin/python3 /work/primebot/q1/tests/test_dds_link.py'
+    Q1_RUN_DDS_TESTS=1 /usr/bin/python3 /work/primebot/q1/tests/test_dds_link.py &&
+    Q1_RUN_DDS_TESTS=1 /usr/bin/python3 /work/primebot/q1/tests/test_waist_robot.py'
 ```
 
 ## joints card

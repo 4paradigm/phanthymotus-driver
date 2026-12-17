@@ -4,10 +4,13 @@ import time
 from threading import Event, Lock, Thread
 
 from relative_motion import RelativeMotion, brake_sample, displacement, settled_sample
+import waist
 
 import rclpy
 from rclpy.executors import SingleThreadedExecutor
-from aimdk_msgs.msg import CommonState, McActionStatus, McFormState, McInputAction, McLocomotionVelocity
+from rclpy.qos import QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
+from aimdk_msgs.msg import (CommonState, JointCommand, JointStateArray, McActionStatus, McCustomJointCommand,
+                            McFormState, McInputAction, McLocomotionVelocity)
 from aimdk_msgs.srv import GetMcAction, SetMcAction, SetMcInputSource
 
 SOURCE = "phanthymotus_q1"
@@ -112,7 +115,7 @@ class MotionController:
 
     def run(self, action, args, completion):
         try:
-            result = self.move(action, args) or {}
+            result = (self.turn_waist(args) if action == waist.ACTION else self.move(action, args)) or {}
             outcome = {"state": "failed" if result.get("message") else "completed", "busy": False, **result}
         except MotionCancelled:
             outcome = {"state": "stopped", "busy": False}
@@ -294,6 +297,159 @@ class MotionController:
             if now - started > 4:
                 raise RuntimeError("等待机器人收步超时")
             self.cancel.wait(0.02)
+
+    # -- waist turn through BIPED_CUSTOM_UPPER --------------------------------
+
+    def turn_waist(self, args):
+        """Ease the waist out and back with the arms held; always try to leave in WALK."""
+        self.prepare_walking()
+        if self.cancel.is_set():
+            raise MotionCancelled()
+        joints = {"sample": None}
+        feed = self.node.create_subscription(
+            JointStateArray, "/aima/hal/joint/state",
+            lambda msg: joints.update(sample=(time.monotonic(), waist.upper_pose(msg.joints))),
+            qos_profile_sensor_data)
+        # SDK: Best Effort / Volatile / depth 10 at 100 Hz.
+        publisher = self.node.create_publisher(McCustomJointCommand, "/aima/mc/custom/joint/command",
+                                               QoSProfile(depth=10, reliability=ReliabilityPolicy.BEST_EFFORT))
+        stream = {"sequence": 0, "pose": None}
+        error = None
+        try:
+            # Not cancellable once requested: a stop still leaves through the return path below.
+            self.switch_mode(*waist.CUSTOM_UPPER, (WALK,), honour_cancel=False)
+            start = self.fresh_upper_pose(joints)
+            stream["pose"] = start
+            target = {**start, **waist.waist_targets(args)}
+            span = waist.transition_time(start, target, args["duration_s"])
+            with self.lock:
+                self.state = {**self.state, "state": "turning", "transition_s": round(span, 3)}
+            reached = self.ease(publisher, stream, start, target, span, abortable=True)
+            measured = None
+            if reached:
+                with self.lock:
+                    self.state = {**self.state, "state": "holding"}
+                self.hold(publisher, stream, args["hold_s"])
+                measured = self.measured_waist(joints)
+            with self.lock:
+                self.state = {**self.state, "state": "returning"}
+            back = waist.transition_time(stream["pose"], start, args["duration_s"])
+            self.ease(publisher, stream, dict(stream["pose"]), start, back, abortable=False)
+            self.hold(publisher, stream, .3, abortable=False)
+            result = {"target_yaw_deg": args["yaw_deg"], "target_roll_deg": args["roll_deg"],
+                      "transition_s": round(span, 3), "reached_target": reached}
+            if measured:
+                result.update(measured)
+            return result
+        except BaseException as exc:
+            error = exc
+            raise
+        finally:
+            try:
+                with self.lock:
+                    self.state = {**self.state, "state": "leaving_custom_upper"}
+                self.switch_mode(WALK, 1002, (waist.CUSTOM_UPPER[0],), honour_cancel=False,
+                                 keep=lambda: self.publish_upper(publisher, stream))
+            except Exception as exc:
+                if error is None:
+                    raise RuntimeError(f"腰部已回正，但未能恢复走跑模式：{exc}") from exc
+                print(f"[waist] leaving BIPED_CUSTOM_UPPER after an error failed: {exc}", flush=True)
+            finally:
+                self.node.destroy_subscription(feed)
+                self.node.destroy_publisher(publisher)
+
+    def switch_mode(self, desc, value, origins, *, honour_cancel, keep=None):
+        """Request one SDK transition and wait until both telemetry and GetMcAction confirm it."""
+        native = self.custom_state(origins + (desc,))
+        if native.action_desc != desc:
+            if honour_cancel and self.cancel.is_set():
+                raise MotionCancelled()
+            req = SetMcAction.Request()
+            req.source = SOURCE
+            req.command.action_desc = desc
+            req.command.action.value = value
+            response = self.call(self.set_mode, req).response
+            if response.header.code or response.state.value != CommonState.SUCCESS:
+                raise RuntimeError(f"切换到 {desc} 被拒绝（code={response.header.code}, "
+                                   f"state={response.state.value}, reason={response.state.reason}）")
+        deadline = time.monotonic() + 15
+        while not (honour_cancel and self.cancel.is_set()):
+            if keep is not None:
+                keep()
+            live = self.custom_state(origins + (desc,))
+            if live.action_desc == desc and live.status.value == McActionStatus.RUNNING:
+                rpc = self.read_mode()
+                if rpc.action_desc == desc and rpc.status.value == McActionStatus.RUNNING:
+                    return
+            if time.monotonic() >= deadline:
+                raise RuntimeError(f"等待 {desc} 就绪超时，请确认机器人状态")
+            time.sleep(1 / waist.RATE_HZ)
+        raise MotionCancelled()
+
+    def custom_state(self, allowed):
+        """Fresh, upright and in one of *allowed*; the waist never runs on a fallen or lifted robot."""
+        sample = self.sample
+        if sample is None or time.monotonic() - sample[0] > .5:
+            raise RuntimeError("Q1 运控状态过期，已停止腰部控制")
+        msg = sample[1]
+        if msg.is_fallen or msg.lift_state.is_lifted or msg.form_state.current_form != McFormState.BIPEDAL:
+            raise RuntimeError("Q1 报告跌倒、被提起或非双足形态，已停止腰部控制")
+        if msg.action_info.action_desc not in allowed:
+            raise RuntimeError(f"机器人已切换到 {msg.action_info.action_desc or '未知模式'}，已停止腰部控制")
+        return msg.action_info
+
+    def fresh_upper_pose(self, joints):
+        deadline = time.monotonic() + 1
+        while time.monotonic() < deadline:
+            self.executor.spin_once(timeout_sec=.02)
+            sample = joints["sample"]
+            if sample and sample[1] and time.monotonic() - sample[0] <= waist.JOINT_FRESH_S:
+                return dict(sample[1])
+        raise RuntimeError("未收到完整的上肢与腰部关节状态，未发送关节指令")
+
+    def publish_upper(self, publisher, stream):
+        if stream["pose"] is None:
+            return
+        msg = McCustomJointCommand()
+        msg.header.stamp = self.node.get_clock().now().to_msg()
+        msg.header.sequence = stream["sequence"]
+        stream["sequence"] += 1
+        for name in waist.UPPER_JOINTS:
+            msg.joints.append(JointCommand(name=name, position=stream["pose"][name], velocity=0.0, effort=0.0,
+                                           stiffness=waist.STIFFNESS, damping=waist.DAMPING))
+        publisher.publish(msg)
+
+    def tick(self, publisher, stream, next_tick):
+        self.publish_upper(publisher, stream)
+        self.executor.spin_once(timeout_sec=0)
+        self.custom_state((waist.CUSTOM_UPPER[0],))
+        time.sleep(max(0, next_tick - time.monotonic()))
+        return next_tick + 1 / waist.RATE_HZ
+
+    def ease(self, publisher, stream, start, target, span, *, abortable):
+        """Cosine profile at 100 Hz; on stop it halts where it is and returns False."""
+        steps = max(1, int(span * waist.RATE_HZ))
+        next_tick = time.monotonic()
+        for step in range(steps + 1):
+            if abortable and self.cancel.is_set():
+                return False
+            stream["pose"] = waist.blend(start, target, step / steps)
+            next_tick = self.tick(publisher, stream, next_tick)
+        return True
+
+    def hold(self, publisher, stream, seconds, *, abortable=True):
+        end = time.monotonic() + seconds
+        next_tick = time.monotonic()
+        while time.monotonic() < end and not (abortable and self.cancel.is_set()):
+            next_tick = self.tick(publisher, stream, next_tick)
+
+    @staticmethod
+    def measured_waist(joints):
+        sample = joints["sample"]
+        if not sample or not sample[1] or time.monotonic() - sample[0] > waist.JOINT_FRESH_S:
+            return None
+        return {"measured_yaw_deg": round(math.degrees(sample[1]["waist_yaw_joint"]), 2),
+                "measured_roll_deg": round(math.degrees(sample[1]["waist_roll_joint"]), 2)}
 
     def close(self):
         self.cancel.set()
