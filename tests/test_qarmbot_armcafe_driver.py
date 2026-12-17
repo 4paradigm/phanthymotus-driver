@@ -870,7 +870,14 @@ def test_coffee_ops_lifecycle_guards_and_portal_dispatches():
         if url.endswith("/armCafe/operate/unitDoorStatus"):
             return {"code": 200, "result": {"doorOpen": False}}
         if url.endswith("/armbot/equipment/material/queryList"):
-            return {"code": 200, "result": [{"id": 55, "name": "牛奶", "remain": 500}]}
+            return {
+                "code": 200,
+                "result": {
+                    "equipment": {"id": 12},
+                    "materialList": [{"id": 55, "materialName": "牛奶", "remain": 500}],
+                    "pickerSummary": {},
+                },
+            }
         if url.endswith("/order/tradeDetail/queryPage"):
             return {"code": 200, "result": {"list": [{"orderUUID": "o1"}], "total": 1}}
         if url.endswith("/armCafe/operate/tryMake"):
@@ -951,7 +958,11 @@ def test_coffee_ops_lifecycle_guards_and_portal_dispatches():
         assert completions[-1][1] == "completed"
 
         # Materials: count_way==20 omits stopThreshold; otherwise includes it.
-        assert bundle.dispatch("coffee_ops", {"action": "materials_list"})["count"] == 1
+        assert bundle.dispatch("coffee_ops", {"action": "materials_list"}) == {
+            "state": "ok",
+            "count": 1,
+            "materials": [{"id": 55, "materialName": "牛奶", "remain": 500}],
+        }
         bundle.dispatch(
             "coffee_ops",
             {

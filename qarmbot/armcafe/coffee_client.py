@@ -818,7 +818,10 @@ class CoffeeApiClient:
             "/armbot/equipment/material/queryList",
             {"equipmentId": eq_id, "corpUUID": corp},
         )
-        return self._extract_list(data.get("result"))
+        result = data.get("result")
+        if isinstance(result, dict) and isinstance(result.get("materialList"), list):
+            return result["materialList"]
+        return self._extract_list(result)
 
     def update_material_remain(
         self,
