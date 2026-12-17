@@ -257,5 +257,18 @@ def dispatch_ops(plugin: CoffeePlugin, action: str, args: dict[str, Any]) -> dic
 
     if action == "prices_list":
         return {"state": "ok", "overrides": plugin.price_overrides_snapshot()}
+    if action == "set_price":
+        goods_name = str(args.get("goods_name") or "").strip()
+        if not goods_name:
+            raise ValueError("goods_name is required")
+        if "price" not in args or args.get("price") is None:
+            raise ValueError("price is required")
+        plugin.verify_ops_password(args.get("ops_password"), "set_price")
+        res = plugin.set_price_override(goods_name, args["price"])
+        return {"state": "ok", **res}
+    if action == "clear_price":
+        plugin.verify_ops_password(args.get("ops_password"), "clear_price")
+        res = plugin.clear_price_override(args.get("goods_name"))
+        return {"state": "ok", **res}
 
     raise ValueError(f"unsupported coffee_ops action: {action}")

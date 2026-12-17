@@ -39,9 +39,9 @@ _CONFIG_KEYS = (
     "wxmini_admin_token",
     "equipment_id",
     "lang",
-    "price_overrides_json",
     "ops_password",
 )
+_START_FORBIDDEN_CONFIG_KEYS = (*_CONFIG_KEYS, "price_overrides_json")
 
 
 class CoffeeBusyError(RuntimeError):
@@ -108,6 +108,7 @@ class CoffeePlugin:
             "message": "not polled yet",
         }
         self._last_menu: list[dict[str, Any]] = []
+        self._last_full_menu: list[dict[str, Any]] = []
         self._last_menu_state_filter: int = 1
         self._last_menu_error: str | None = None
         self._order_in_progress = False
@@ -124,7 +125,7 @@ class CoffeePlugin:
 
         env_ops_pwd = os.environ.get("ARMCAFE_OPS_PASSWORD")
         raw_ops_pwd = env_ops_pwd if (env_ops_pwd is not None and env_ops_pwd.strip()) else cfg.get("ops_password", "")
-        self._ops_password: str = str(raw_ops_pwd or "").strip() or "123456"
+        self._ops_password: str = str(raw_ops_pwd or "").strip()
 
         self._topics = {
             "coffee_state": [
@@ -165,10 +166,53 @@ class CoffeePlugin:
             "message": cls._format_cloud_error(exc),
         }
 
-    def _cached_menu_dropdown_options(self) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-        """Build menu hint options strictly from in-memory _last_menu (zero network I/O)."""
+    @staticmethod
+    def _extract_menu_item_meta(item: dict[str, Any]) -> tuple[int | None, str, Any]:
+        raw_mid = item.get("makeConfigId") if item.get("makeConfigId") is not None else item.get("id")
+        mid: int | None = None
+        if raw_mid is not None:
+            try:
+                mid = int(raw_mid)
+            except (TypeError, ValueError):
+                mid = None
+        name = str(
+            item.get("goodsName")
+            or item.get("nameCn")
+            or item.get("name")
+            or ""
+        ).strip()
+        return mid, name, item.get("price")
+
+    @classmethod
+    def _merge_full_menu(
+        cls,
+        on_sale_items: list[dict[str, Any]],
+        off_sale_items: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        """Merge on-sale (state=1) and off-sale (state=0) items, keeping on-sale first."""
+        merged: list[dict[str, Any]] = []
+        seen_keys: set[tuple[int | None, str]] = set()
+        for state_flag, batch in ((1, on_sale_items), (0, off_sale_items)):
+            for item in batch:
+                if not isinstance(item, dict):
+                    continue
+                mid, name, _ = cls._extract_menu_item_meta(item)
+                dedup_key = (mid, name)
+                if dedup_key in seen_keys:
+                    continue
+                seen_keys.add(dedup_key)
+                tagged = dict(item)
+                tagged["_menu_state"] = state_flag
+                merged.append(tagged)
+        return merged
+
+    def _cached_menu_dropdown_options(
+        self,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+        """Build menu hint options strictly from in-memory caches (zero network I/O)."""
         with self._lock:
             menu_snapshot = list(self._last_menu)
+            full_snapshot = list(self._last_full_menu) if self._last_full_menu else list(self._last_menu)
         name_options: list[dict[str, Any]] = []
         id_options: list[dict[str, Any]] = []
         seen_names: set[str] = set()
@@ -176,20 +220,7 @@ class CoffeePlugin:
         for item in menu_snapshot:
             if not isinstance(item, dict):
                 continue
-            raw_mid = item.get("makeConfigId") if item.get("makeConfigId") is not None else item.get("id")
-            mid: int | None = None
-            if raw_mid is not None:
-                try:
-                    mid = int(raw_mid)
-                except (TypeError, ValueError):
-                    mid = None
-            name = str(
-                item.get("goodsName")
-                or item.get("nameCn")
-                or item.get("name")
-                or ""
-            ).strip()
-            price = item.get("price")
+            mid, name, price = self._extract_menu_item_meta(item)
             meta_parts: list[str] = []
             if mid is not None:
                 meta_parts.append(f"ID:{mid}")
@@ -202,16 +233,37 @@ class CoffeePlugin:
             if mid is not None and mid not in seen_ids:
                 seen_ids.add(mid)
                 id_options.append({"const": mid, "title": title})
-        return name_options, id_options
+
+        full_name_options: list[dict[str, Any]] = []
+        seen_full_names: set[str] = set()
+        for item in full_snapshot:
+            if not isinstance(item, dict):
+                continue
+            mid, name, price = self._extract_menu_item_meta(item)
+            if not name or name in seen_full_names:
+                continue
+            seen_full_names.add(name)
+            raw_state = item.get("_menu_state", item.get("state", 1))
+            is_off_sale = str(raw_state).strip() == "0"
+            meta_parts = []
+            if mid is not None:
+                meta_parts.append(f"ID:{mid}")
+            if price is not None:
+                meta_parts.append(f"¥{price}")
+            tag = " [已下架]" if is_off_sale else ""
+            title = f"{name}{tag} ({', '.join(meta_parts)})" if meta_parts else f"{name}{tag}"
+            full_name_options.append({"const": name, "title": title})
+        return name_options, id_options, full_name_options
 
     def get_tools(self) -> list[dict[str, Any]]:
-        name_options, id_options = self._cached_menu_dropdown_options()
+        name_options, id_options, full_name_options = self._cached_menu_dropdown_options()
         return build_coffee_tools(
             topics=self._topics,
             max_cups_per_order=self._max_cups_per_order,
             order_timeout_s=self._order_timeout_s,
             name_options=name_options,
             id_options=id_options,
+            full_name_options=full_name_options,
         )
 
     def _ensure_ros_publishers(self) -> None:
@@ -434,16 +486,33 @@ class CoffeePlugin:
     ) -> dict[str, Any]:
         if self.client.configured:
             try:
+                state_int = int(state)
                 items = self.client.query_menu(
                     corp_uuid=corp_uuid,
                     equipment_id=equipment_id,
-                    state=int(state),
+                    state=state_int,
                 )
                 if stop_event is not None and stop_event.is_set():
                     return self._menu_payload()
+                off_sale_items: list[dict[str, Any]] = []
+                if state_int == 1:
+                    try:
+                        off_sale_items = self.client.query_menu(
+                            corp_uuid=corp_uuid,
+                            equipment_id=equipment_id,
+                            state=0,
+                        )
+                    except Exception:
+                        off_sale_items = []
+                if stop_event is not None and stop_event.is_set():
+                    return self._menu_payload()
                 with self._lock:
-                    self._last_menu = list(items)
-                    self._last_menu_state_filter = int(state)
+                    if state_int == 1:
+                        self._last_menu = list(items)
+                        self._last_full_menu = self._merge_full_menu(list(items), list(off_sale_items))
+                    else:
+                        self._last_full_menu = self._merge_full_menu(list(self._last_menu), list(items))
+                    self._last_menu_state_filter = state_int
                     self._last_menu_error = None
                 self._log_error_transition("_last_menu_log_err", "menu poll", None)
             except Exception as exc:
@@ -540,7 +609,8 @@ class CoffeePlugin:
         if menu_price is None or (isinstance(menu_price, str) and not menu_price.strip()):
             raise ValueError(
                 f"menu item {goods_name or make_config_id!r} has no price; "
-                "refusing to default to 0.0 (configure price_overrides_json or verify cloud menu)"
+                "refusing to default to 0.0 (configure via coffee_ops.set_price or ARMCAFE_PRICE_OVERRIDES_JSON, "
+                "or verify cloud menu)"
             )
         try:
             return self._parse_override_price(menu_price)
@@ -566,6 +636,34 @@ class CoffeePlugin:
     def price_overrides_snapshot(self) -> dict[str, Any]:
         return self._price_overrides_snapshot()
 
+    def set_price_override(self, goods_name_or_id: Any, raw_price: Any) -> dict[str, Any]:
+        key = str(goods_name_or_id or "").strip()
+        if not key:
+            raise ValueError("goods_name is required")
+        price = self._parse_override_price(raw_price)
+        with self._lock:
+            if key.isdigit() and int(key) >= 1:
+                self._price_overrides_by_id[int(key)] = price
+            else:
+                self._price_overrides_by_name[key] = price
+        return {"key": key, "price": price, "overrides": self._price_overrides_snapshot()}
+
+    def clear_price_override(self, goods_name_or_id: Any = None) -> dict[str, Any]:
+        key = str(goods_name_or_id or "").strip()
+        with self._lock:
+            if not key:
+                removed = bool(self._price_overrides_by_id or self._price_overrides_by_name)
+                self._price_overrides_by_id.clear()
+                self._price_overrides_by_name.clear()
+                cleared = "all"
+            elif key.isdigit() and int(key) >= 1:
+                removed = self._price_overrides_by_id.pop(int(key), None) is not None
+                cleared = key
+            else:
+                removed = self._price_overrides_by_name.pop(key, None) is not None
+                cleared = key
+        return {"cleared": cleared, "removed": removed, "overrides": self._price_overrides_snapshot()}
+
     def start_try_make(self, args: dict[str, Any]) -> dict[str, Any]:
         return self._start_try_make(args)
 
@@ -577,6 +675,13 @@ class CoffeePlugin:
     def verify_ops_password(self, provided: Any, label: str) -> None:
         with self._lock:
             expected = self._ops_password
+        if not expected:
+            raise ValueError(
+                "未配置运维密码，已拒绝受保护操作。请先在 coffee_state 设置中配置 ops_password "
+                "或通过环境变量 ARMCAFE_OPS_PASSWORD 注入后再重试。"
+                "(ops_password is not configured; refusing protected operation. "
+                "Configure ops_password in coffee_state or ARMCAFE_OPS_PASSWORD.)"
+            )
         candidate = str(provided or "").strip()
         if not candidate:
             raise ValueError(
@@ -1080,10 +1185,13 @@ class CoffeePlugin:
                 raise ValueError(f"action='config' is only supported on coffee_state, not {tool_name}")
             if "base_url" in args and str(args.get("base_url") or "").strip():
                 raise ValueError("base_url can only be configured via ARMCAFE_API_BASE_URL environment variable")
+            if "price_overrides_json" in args:
+                raise ValueError(
+                    "price_overrides_json is not a coffee_state setting; "
+                    "use coffee_ops.set_price / clear_price (with ops_password) or ARMCAFE_PRICE_OVERRIDES_JSON"
+                )
             has_cfg_keys = any(k in args for k in _CONFIG_KEYS)
             if has_cfg_keys:
-                if "price_overrides_json" in args:
-                    self._apply_price_overrides_json(args["price_overrides_json"])
                 if "ops_password" in args:
                     new_ops_pwd = str(args.get("ops_password") or "").strip()
                     if new_ops_pwd:
@@ -1103,7 +1211,7 @@ class CoffeePlugin:
         if action == "start":
             if "base_url" in args and str(args.get("base_url") or "").strip():
                 raise ValueError("base_url can only be configured via ARMCAFE_API_BASE_URL environment variable")
-            forbidden = [k for k in _CONFIG_KEYS if k in args]
+            forbidden = [k for k in _START_FORBIDDEN_CONFIG_KEYS if k in args]
             if forbidden:
                 raise ValueError(
                     f"configuration keys {forbidden} cannot be passed to action='start'; use coffee_state config"
@@ -1210,7 +1318,12 @@ class CoffeePlugin:
                     state=state_filter,
                 )
                 with self._lock:
-                    self._last_menu = list(menu)
+                    if state_filter == 1:
+                        self._last_menu = list(menu)
+                        off_existing = [m for m in self._last_full_menu if m.get("_menu_state") == 0]
+                        self._last_full_menu = self._merge_full_menu(list(menu), off_existing)
+                    else:
+                        self._last_full_menu = self._merge_full_menu(list(self._last_menu), list(menu))
                     self._last_menu_state_filter = state_filter
                     self._last_menu_error = None
                 return {"state": "ok", "count": len(menu), "menu": menu}
