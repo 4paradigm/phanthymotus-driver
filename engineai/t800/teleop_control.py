@@ -86,7 +86,7 @@ DEFAULT_ARM_STIFFNESS = (30.0, 30.0, 15.0, 30.0, 15.0, 40.0, 40.0, 20.0, 40.0, 2
 DEFAULT_ARM_DAMPING = (1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0)
 
 HOLD_CONFIRM_NS = 1_000_000_000  # 1.0 s hold for X+A calibration and Y+B release
-MAX_JOINT_FEEDBACK_AGE_S = 0.1
+MAX_JOINT_FEEDBACK_AGE_S = 0.2  # G1 #330 ArmStreamExecutor._fresh
 # Retain only the baseline during a brief gap. Never extend output validity.
 JOINT_GAP_FAULT_NS = 300_000_000
 ARM_BOUNDS = np.array([T800_JOINT_POSITION_LIMITS[i] for i in DUAL_ARM_INDICES])
@@ -159,7 +159,7 @@ def _operator_controls(frame):
         combo = "confirm" if confirm else "reset"
         if not released or (confirm and reset):
             combo = "conflict"
-    return left and right, released, combo
+    return left and right, combo
 
 
 DEFAULT_FASTDDS_PROFILE = "/opt/phanthy-motus/dds-local.xml"
@@ -1132,7 +1132,7 @@ class TeleopControlPlugin:
             self._input_sequence = frame["sequence"]
             # G1 #330: coalesce poses, but retain every interruption between ticks.
             previous = self._latest_frame
-            held, _, combo = _operator_controls(frame)
+            held, combo = _operator_controls(frame)
             stamp = frame["received_monotonic_ns"]
             gap = previous and stamp - previous["received_monotonic_ns"] > MAX_INPUT_AGE_NS
             tracked = all(frame[k]["tracked"] for k in ("head_reference", "left", "right"))
@@ -1226,7 +1226,7 @@ class TeleopControlPlugin:
         stale = age_ns < 0 or age_ns > MAX_INPUT_AGE_NS
         tracked = all(bool(frame[k]["tracked"]) for k in ("head_reference", "left", "right"))
 
-        both_gripped, both_released, combo = _operator_controls(frame)
+        both_gripped, combo = _operator_controls(frame)
         if stale or not tracked:
             pause = "input_stale" if stale else "tracking_lost"
         if pause == "operator_pause" and not both_gripped:
@@ -1261,7 +1261,8 @@ class TeleopControlPlugin:
                     self._enter_hold(f"holding_{combo}_combo", q_25=q_25, now_ns=now_ns)
             return self._maybe_publish_feedback(frame, measured_fk, now_ns, stale=False)
 
-        if both_released and frame["received_monotonic_ns"] > self._regrip_after_ns:
+        # G1 #330: either grip can break the hold. Only a fresh double grip resumes.
+        if not both_gripped and frame["received_monotonic_ns"] > self._regrip_after_ns:
             with self._lock:
                 self._ready_after_release = False
                 if self._session_reason == "release_buttons_then_regrip":
@@ -1358,7 +1359,7 @@ class TeleopControlPlugin:
             return self._maybe_publish_feedback(frame, measured_fk, now_ns, stale=True)
 
         # Never follow an unreachable solution hidden by the headset.
-        # Require both grips to be released before another engagement.
+        # Require a new double grip before another engagement.
         if not (ik_left.reachable and ik_right.reachable):
             with self._lock:
                 self._ready_after_release = True

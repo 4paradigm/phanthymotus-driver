@@ -226,7 +226,7 @@ class TestT800TeleopControlPlugin(unittest.TestCase):
         plugin._feedback_sink = feedbacks.append
         return plugin, clock, state, group, overrides, feedbacks
 
-    def _calibrate(self, plugin, clock, seq_start=1):
+    def _calibrate(self, plugin, clock, seq_start=1, *, grips=(0., 0.)):
         seq = seq_start
         # Hold X+A for 1.05s across multiple fresh frames
         for _ in range(12):
@@ -236,7 +236,7 @@ class TestT800TeleopControlPlugin(unittest.TestCase):
             seq += 1
             clock.advance_ms(100)
         # Release X+A
-        frame = _make_pico_frame(clock.now_ns, seq=seq)
+        frame = _make_pico_frame(clock.now_ns, seq=seq, grip_l=grips[0], grip_r=grips[1])
         plugin.receive(frame)
         plugin.step()
         return seq + 1
@@ -349,23 +349,25 @@ class TestT800TeleopControlPlugin(unittest.TestCase):
         p, c, state, _, out, seq = self._engage()
         epoch = p.info()["mapping_epoch"]
 
-        def tick(age, grip=1.):
+        def tick(age, left=1.):
             nonlocal seq
             state.joint_age = age
             c.advance_ms(10)
             seq += 1
-            p.receive(_make_pico_frame(c.now_ns, seq=seq, grip_l=grip, grip_r=grip))
+            p.receive(_make_pico_frame(c.now_ns, seq=seq, grip_l=left, grip_r=1.))
             p.step()
 
-        tick(.100)
-        self.assertTrue(p.info()["engaged"])
         tick(.101)
+        tick(.200)
+        self.assertTrue(p.info()["engaged"])
+        self.assertEqual(p.info()["joint_gap_count"], 0)
+        tick(.201)
         self.assertEqual(out[-1]["weight"], 0.)
         count = len(out)
         self.assertFalse(p.motion_active())
         self.assertTrue(p.output_reserved())
         self.assertEqual(p.info()["reason"], "joint_state_stale")
-        tick(.111, 0.)  # pre-recovery release does not count
+        tick(.211, 0.)  # pre-recovery release does not count
         tick(.012)
         tick(.012)
         self.assertEqual(len(out), count)
@@ -382,7 +384,7 @@ class TestT800TeleopControlPlugin(unittest.TestCase):
         for fault in ("J22", "expired", "late_recovery", "invalid"):
             with self.subTest(fault=fault):
                 p, c, state, _, out, _ = self._engage()
-                state.joint_age = .101
+                state.joint_age = .201
                 p.step()
                 count = len(out)
                 if fault == "J22":
@@ -390,7 +392,7 @@ class TestT800TeleopControlPlugin(unittest.TestCase):
                 elif fault == "expired":
                     state.joint_age = .300
                 elif fault == "late_recovery":
-                    c.advance_ms(199)
+                    c.advance_ms(99)
                     state.joint_age = .015
                 else:
                     state.joints.pop()
@@ -407,7 +409,7 @@ class TestT800TeleopControlPlugin(unittest.TestCase):
         def fail(cmd):
             raise OSError("release unavailable")
         p._override_sink = fail
-        state.joint_age = .101
+        state.joint_age = .201
         p.step()
         state.joint_age = .012
         p.step()
@@ -564,6 +566,39 @@ class TestT800TeleopControlPlugin(unittest.TestCase):
                         self.assertEqual(out[-1]["velocity"], [0.]*10)
                 self.assertTrue(p.info()["engaged"])
                 self.assertIsNone(p.info()["reason"])
+
+    def test_either_grip_rearms_after_calibration_and_unreachable_target(self):
+        for released in ((0., 1.), (1., 0.)):
+            with self.subTest(released=released):
+                p, c, _, _, out, _ = self._make_plugin("live")
+                self.addCleanup(p.halt)
+                p.dispatch("start", {"input_topic": COMMAND_TOPIC})
+                seq = self._calibrate(p, c, grips=released)
+                epoch = p.info()["mapping_epoch"]
+
+                def tick(grips, high=False):
+                    nonlocal seq
+                    c.advance_ms(30)
+                    p.receive(_make_pico_frame(
+                        c.now_ns, seq=seq, grip_l=grips[0], grip_r=grips[1],
+                        left_pos=(.8, .25, 1.55) if high else (.25, .25, 1.)))
+                    seq += 1
+                    p.step()
+
+                both = (1., 1.)
+                tick(both)
+                self.assertTrue(p.info()["engaged"])
+                tick(both, high=True)
+                self.assertEqual(p.info()["reason"], "ik_target_unreachable")
+                tick(both)
+                self.assertFalse(p.info()["engaged"])
+                for _ in range(2):
+                    tick(released)
+                    self.assertFalse(p.info()["engaged"])
+                    self.assertEqual(out[-1]["velocity"], [0.] * 10)
+                    tick(both)
+                    self.assertTrue(p.info()["engaged"])
+                    self.assertEqual(p.info()["mapping_epoch"], epoch)
 
     def test_normal_source_coalescing_does_not_pause_following(self):
         p, c, _, _, _, seq = self._engage()
