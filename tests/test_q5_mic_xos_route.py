@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import sys
 import threading
+import time
 import types
 from pathlib import Path
 from unittest.mock import patch
@@ -396,4 +397,95 @@ def test_stop_during_popen_terminates_reaps_and_stops_remote_capture():
 
     assert proc.closed.is_set()
     assert proc.waited is True
-    assert stop_remote_calls == ["outer", "inner", "outer"]
+    assert stop_remote_calls == ["inner", "outer"]
+
+
+def test_stop_cancels_start_blocked_on_global_xos_chat_lock():
+    mic = _make_mic(chat_route_settle_s=0.0)
+    worker = None
+
+    with patch.object(ld, "_q5_xos_chat_is_on") as chat_on, \
+         patch.object(ld, "_q5_xos_chat_set") as chat_set, \
+         patch.object(ld, "_stop_remote_mic_capture"), \
+         patch.object(ld.subprocess, "Popen") as popen:
+        ld._Q5_XOS_CHAT_LOCK.acquire()
+        try:
+            worker = threading.Thread(target=mic.dispatch, args=("start", {}), daemon=True)
+            worker.start()
+            deadline = time.monotonic() + 1.0
+            while not mic._wanted and time.monotonic() < deadline:
+                time.sleep(0.005)
+            assert mic._wanted is True
+            mic.stop()
+        finally:
+            ld._Q5_XOS_CHAT_LOCK.release()
+
+        worker.join(timeout=2.0)
+        assert not worker.is_alive()
+
+    assert mic._running is False
+    assert mic._wanted is False
+    assert mic._cancel_event.is_set() is True
+    assert chat_on.call_count == 0
+    assert chat_set.call_count == 0
+    assert popen.call_count == 0
+
+
+def test_default_chat_route_settle_is_zero():
+    mic = ld.MicPlugin(
+        {"device": "hw:1,0", "sample_rate_hz": 16000, "channels": 1},
+        "q5", None, types.SimpleNamespace(publish_audio=lambda _c: None),
+    )
+    assert mic._chat_route_settle == 0.0
+
+
+def test_alsa_mic_command_compiles_with_ebusy_retry_and_shell_cleans_pid():
+    script = ld._q5_alsa_mic_command("plughw:2,0", 16000, 1, open_retry_s=6.0)
+    compile(script, "<q5_alsa_mic_command>", "exec")
+    assert "rc != -16" in script
+    assert "time.sleep(0.1)" in script
+
+    shell = ld._q5_mic_capture_shell("true")
+    assert "q5_mic_capture" in shell
+    assert shell.index("kill ") < shell.index('echo $$ > "$pidfile"')
+
+
+def test_mic_caches_discovered_device_and_invalidates_on_failure():
+    mic = ld.MicPlugin(
+        {"device": "auto", "sample_rate_hz": 16000, "channels": 1},
+        "q5", None, types.SimpleNamespace(publish_audio=lambda _c: None),
+    )
+    try:
+        with patch.object(ld, "_q5_xos_chat_is_on", return_value=(False, None)), \
+             patch.object(ld, "_find_remote_mic_device", return_value="plughw:2,0") as finder, \
+             patch.object(ld, "_stop_remote_mic_capture"), \
+             patch.object(ld, "_raise_if_remote_process_exited"), \
+             patch.object(ld.subprocess, "Popen", side_effect=lambda *a, **kw: _FakeProc()):
+            assert mic.dispatch("start", {})["state"] == "running"
+            mic.stop()
+            assert mic.dispatch("start", {})["state"] == "running"
+        assert finder.call_count == 1
+
+        # A capture startup failure invalidates the cached device so the next start re-probes.
+        with patch.object(ld, "_q5_xos_chat_is_on", return_value=(False, None)), \
+             patch.object(ld, "_find_remote_mic_device", return_value="plughw:3,0") as finder2, \
+             patch.object(ld, "_stop_remote_mic_capture"), \
+             patch.object(ld, "_raise_if_remote_process_exited", side_effect=RuntimeError("boom")), \
+             patch.object(ld.subprocess, "Popen", side_effect=lambda *a, **kw: _FakeProc()):
+            mic.stop()
+            mic._cancel_event.wait = lambda _t=None: False
+            assert mic.dispatch("start", {})["state"] == "idle"
+        assert finder2.call_count == 0
+        assert mic._resolved_device is None
+
+        with patch.object(ld, "_q5_xos_chat_is_on", return_value=(False, None)), \
+             patch.object(ld, "_find_remote_mic_device", return_value="plughw:3,0") as finder3, \
+             patch.object(ld, "_stop_remote_mic_capture"), \
+             patch.object(ld, "_raise_if_remote_process_exited"), \
+             patch.object(ld.subprocess, "Popen", side_effect=lambda *a, **kw: _FakeProc()):
+            assert mic.dispatch("start", {})["state"] == "running"
+        assert finder3.call_count == 1
+        assert mic._resolved_device == "plughw:3,0"
+    finally:
+        with patch.object(ld, "_stop_remote_mic_capture"):
+            mic.stop()
