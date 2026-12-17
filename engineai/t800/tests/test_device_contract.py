@@ -133,8 +133,8 @@ class FakeNode:
         self.publishers.append(publisher)
         return publisher
 
-    def create_subscription(self, message_type, topic, callback, qos):
-        subscription = types.SimpleNamespace(topic=topic, callback=callback)
+    def create_subscription(self, message_type, topic, callback, qos, *, callback_group=None):
+        subscription = types.SimpleNamespace(topic=topic, callback=callback, callback_group=callback_group)
         self.subscriptions.append(subscription)
         return subscription
 
@@ -197,6 +197,9 @@ def install_ros_stubs():
     rclpy_qos.DurabilityPolicy = types.SimpleNamespace(VOLATILE=1)
     sys.modules["rclpy.node"] = rclpy_node
     sys.modules["rclpy.qos"] = rclpy_qos
+    groups = types.ModuleType("rclpy.callback_groups")
+    groups.MutuallyExclusiveCallbackGroup = object
+    sys.modules["rclpy.callback_groups"] = groups
 
     std_msgs = types.ModuleType("std_msgs.msg")
     std_msgs.Header = type("Header", (Message,), {})
@@ -315,6 +318,14 @@ CONFIG = {
 
 
 class DevicePluginContractTests(unittest.TestCase):
+    def test_state_feedback_readers_do_not_share_callback_groups(self):
+        self.state.start()
+        self.addCleanup(self.state.stop)
+        groups = {s.topic: s.callback_group for s in self.state._sub_node.subscriptions}
+        readers = [groups[CONFIG["topics"][key]] for key in ("joint_state", "motor_debug", "motion_state")]
+        self.assertNotIn(None, readers)
+        self.assertEqual(len(set(readers)), 3)
+
     def test_interrupt_invalidates_all_queued_outputs(self):
         group = self.device.MotionInterruptGroup()
         start = group.motion_ticket("teleop_control")
