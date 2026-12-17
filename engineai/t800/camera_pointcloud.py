@@ -53,7 +53,14 @@ class CameraPointCloudPlugin:
         self._timeout = float(config["ros"].get("source_timeout_sec", 1.0))
         self._sub_node = Node("t800_camera_pointcloud_sub", context=ros2.ctx_robot)
         self._pub_node = Node("t800_camera_pointcloud_pub", context=ros2.ctx_core)
-        ros2.executor_robot.add_node(self._sub_node)
+        if self._mode == "fusion":
+            # Only fusion recreates subscriptions on each run. Never invalidate
+            # handles in the robot-wide executor while it is waiting on them.
+            self._robot_context = ros2.ctx_robot
+            self._input_thread = None
+            self._input_error = None
+        else:
+            ros2.executor_robot.add_node(self._sub_node)
         ros2.executor_core.add_node(self._pub_node)
         # Lifecycle changes and both publishes are atomic with respect to each
         # other. Input callbacks never acquire this gate or wait on DDS writes.
@@ -150,15 +157,47 @@ class CameraPointCloudPlugin:
         except Exception:
             self._sub_node.destroy_subscription(cloud)
             raise
+        from rclpy.executors import SingleThreadedExecutor
+
+        executor = None
+        try:
+            executor = SingleThreadedExecutor(context=self._robot_context)
+            executor.add_node(self._sub_node)
+            child = FusionProcess(self._calibration, self._interval)
+            stop = threading.Event()
+            thread = threading.Thread(target=self._spin_inputs,
+                                      args=(executor, stop, generation),
+                                      name="t800-camera-input", daemon=True)
+            thread.start()
+        except Exception:
+            if executor is not None:
+                executor.shutdown()
+            self._sub_node.destroy_subscription(cloud)
+            self._sub_node.destroy_subscription(image)
+            raise
+        self._input_stop, self._input_thread = stop, thread
         self._subscription, self._image_subscription = cloud, image
         self._reset_metrics()
         self._generation = generation
         self._running = True
-        self._fusion_error = None
-        self._delta_ms = None
-        self._child = FusionProcess(self._calibration, self._interval)
-        threading.Thread(target=self._worker, args=(generation, self._child), daemon=True,
+        self._input_error = self._fusion_error = self._delta_ms = None
+        self._child = child
+        threading.Thread(target=self._worker, args=(generation, child), daemon=True,
                          name="t800-camera-fusion").start()
+
+    def _spin_inputs(self, executor, stop, generation):
+        try:
+            while not stop.is_set():
+                executor.spin_once(timeout_sec=0.05)
+        except Exception as exc:
+            with self._lock:
+                if self._running and generation == self._generation:
+                    self._input_error = f"{type(exc).__name__}: {exc}"
+                    print(f"[camera_pointcloud] input executor stopped: {self._input_error}",
+                          flush=True)
+        finally:
+            executor.remove_node(self._sub_node)
+            executor.shutdown()
 
     def _enqueue(self, msg, image, generation):
         stamp = msg.header.stamp
@@ -258,25 +297,32 @@ class CameraPointCloudPlugin:
         return msg
 
     def stop(self) -> None:
-        with self._publish_gate, self._lock:
-            self._running = False
-            if self._viewer is not None:
-                self._viewer.close()
-                self._viewer = None
-            self._web_error = None
-            self._updated = None
-            if self._mode == "fusion":
-                if self._child is not None:
-                    self._child.cancel()
-                    self._child = None
-                self._images.clear()
-                self._clouds.clear()
-                self._pending = None
-                self._ready.notify_all()
-                if self._subscription is not None:
-                    self._sub_node.destroy_subscription(self._subscription)
-                    self._sub_node.destroy_subscription(self._image_subscription)
-                    self._subscription = self._image_subscription = None
+        # Serialize against start/publish, but release the callback lock before
+        # waiting for a running ROS callback or the HTTP server to finish.
+        with self._publish_gate:
+            with self._lock:
+                self._running = False
+                self._updated = None
+                viewer, self._viewer = self._viewer, None
+                self._web_error = None
+                if self._mode == "fusion":
+                    if self._input_thread is not None:
+                        self._input_stop.set()
+                    if self._child is not None:
+                        self._child.cancel()
+                        self._child = None
+                    self._images.clear()
+                    self._clouds.clear()
+                    self._pending = None
+                    self._ready.notify_all()
+            if self._mode == "fusion" and self._input_thread is not None:
+                self._input_thread.join()
+                self._input_thread = None
+                self._sub_node.destroy_subscription(self._subscription)
+                self._sub_node.destroy_subscription(self._image_subscription)
+                self._subscription = self._image_subscription = None
+            if viewer is not None:
+                viewer.close()
 
     def dispatch(self, action: str, args: dict) -> dict:
         if action == "start":
@@ -305,7 +351,7 @@ class CameraPointCloudPlugin:
                 "frames": self._frames,
                 "mode": self._mode,
                 **({"image_topic": self._image_topic, "sync_delta_ms": self._delta_ms,
-                    "fusion_error": self._fusion_error, "performance": self._metrics()} if self._mode == "fusion" else {}),
+                    "fusion_error": self._input_error or self._fusion_error, "performance": self._metrics()} if self._mode == "fusion" else {}),
                 "source_topic": self._source_topic,
                 "topic_out": self.get_tool()["topic_out"],
                 "native_topic": self._native_color_cloud_topic,

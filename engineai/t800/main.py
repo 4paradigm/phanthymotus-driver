@@ -109,10 +109,25 @@ class DualDomainROS2:
         self._threads: list[threading.Thread] = []
 
     def start_spin(self) -> None:
+        from rclpy.exceptions import InvalidHandle
+
         def spin(executor, context, label):
+            retries = 0
             try:
                 while rclpy.ok(context=context):
-                    executor.spin_once(timeout_sec=0.1)
+                    try:
+                        executor.spin_once(timeout_sec=0.1)
+                        retries = 0
+                    except InvalidHandle as exc:
+                        # A card can retire a subscription while a wait set is
+                        # being built. Re-spin without replaying any tool call.
+                        if not rclpy.ok(context=context):
+                            return
+                        retries += 1
+                        if retries > 3:
+                            raise
+                        print(f"[ros2] {label} InvalidHandle, retry {retries}: {exc}", flush=True)
+                        time.sleep(0.02)
             except Exception as exc:
                 print(f"[ros2] {label} executor stopped: {exc}", flush=True)
 

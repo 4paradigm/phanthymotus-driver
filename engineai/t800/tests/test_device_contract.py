@@ -182,6 +182,21 @@ class FakeExecutor:
         self.nodes.append(node)
 
 
+class FakeInputExecutor(FakeExecutor):
+    def __init__(self, *, context):
+        super().__init__()
+        self.closed = False
+
+    def spin_once(self, timeout_sec):
+        time.sleep(min(timeout_sec, 0.005))
+
+    def remove_node(self, node):
+        self.nodes.remove(node)
+
+    def shutdown(self):
+        self.closed = True
+
+
 class FakeRos:
     def __init__(self):
         self.ctx_robot = object()
@@ -191,6 +206,8 @@ class FakeRos:
 
 
 def install_ros_stubs():
+    executors = sys.modules.setdefault("rclpy.executors", types.ModuleType("rclpy.executors"))
+    executors.SingleThreadedExecutor = FakeInputExecutor
     rclpy_node = types.ModuleType("rclpy.node")
     rclpy_node.Node = FakeNode
     rclpy_qos = types.ModuleType("rclpy.qos")
@@ -3142,6 +3159,42 @@ cam_0: {image_width: 126, image_height: 126, cam_model: FishPoly}
         self.assertEqual(native.width, meta["total"])
         self.assertEqual(2, meta["origin"][2])
         self.assertEqual([99, 45, 12], list(frame[end+6*native.width::native.width]))
+
+    def test_fusion_stop_drains_input_before_destroy_and_restarts(self):
+        entered, release = threading.Event(), threading.Event()
+        inputs = []
+
+        def spin(executor, timeout_sec):
+            inputs.append(executor)
+            entered.set()
+            release.wait(2)
+
+        with mock.patch.object(FakeInputExecutor, "spin_once", spin):
+            plugin, cloud, image = self._fusion_fixture(web=True)
+            self.assertTrue(entered.wait(1))
+            self.assertNotIn(plugin._sub_node, self.ros.executor_robot.nodes)
+            thread = plugin._input_thread
+            stopping = threading.Thread(target=plugin.stop)
+            stopping.start()
+            try:
+                self.assertTrue(plugin._input_stop.wait(1))
+                self.assertTrue(thread.is_alive())
+                self.assertEqual(2, len(plugin._sub_node.subscriptions))
+                self.assertTrue(plugin._lock.acquire(timeout=0.5))
+                plugin._lock.release()
+                plugin._subscription.callback(cloud)
+                self.assertEqual(0, len(plugin._clouds))
+            finally:
+                release.set()
+                stopping.join(2)
+        self.assertFalse(stopping.is_alive())
+        self.assertFalse(thread.is_alive())
+        self.assertTrue(inputs[0].closed)
+        self.assertEqual([], plugin._sub_node.subscriptions)
+        plugin.start()
+        self.assertTrue(plugin._input_thread.is_alive())
+        self.assertEqual(2, len(plugin._sub_node.subscriptions))
+        self.assertIsNotNone(plugin._viewer)
 
     def test_fusion_rejects_unsynced_and_previous_generation(self):
         plugin, cloud, image = self._fusion_fixture()
