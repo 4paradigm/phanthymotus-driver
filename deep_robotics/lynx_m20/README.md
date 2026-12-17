@@ -122,40 +122,43 @@ use the standalone `lights` card with `"off"`/`"on"` switches. See
 
 ## 使用模式与休眠管理（`loco`）
 
-山猫 M20 标准版和 Pro 均可在画布上单独使用这张执行卡。升级后，请将画布和
-Solution 中原有的 `device` 模式切换与休眠操作改用 `loco`。MCP 调用也使用
-`loco`，动作与参数沿用原定义。首次打开时默认选择
-**检查休眠条件（只读）**。执行后只查看本地记录，不向机器人发指令。
-结果开头的 `state` 和 `message` 给出判断和下一步。灯光控制请使用独立的 `lights` 卡。
+山猫 M20 标准版和 Pro 均可在画布上单独使用这张执行卡（声明 `x-is-dangerous: true`
+与底盘共享资源 `x-resource: "base"`）。该卡专注**使用模式切换、休眠条件检查与休眠管理**，
+不接管 `motion` 底盘速度/步态控制，也不改动 `motion_info` / `motion_events` 遥测卡。
+升级后，请将画布和 Solution 中原有的 `device` 模式切换与休眠操作改用 `loco`。MCP 调用也使用
+`loco`，动作与参数沿用原定义。首次打开时默认选择**检查休眠条件（只读）**。执行后只查看本地记录，
+不向机器人发指令。结果开头的 `state` 和 `message` 给出判断和下一步。灯光控制请使用独立的 `lights` 卡。
 
 | 画布操作 | MCP action | 填写和验证 |
 | --- | --- | --- |
-| 检查休眠条件（只读） | `check` | 无需填参。查看 `sleep_ready` 和全部 `sleep_blockers`。MCP `info` 返回相同信息。 |
-| 切换使用模式 | `mode` | 从 `mode` 下拉框选择常规（`normal`）、导航（`navigation`）或辅助（`assist`）。执行会立即发送 `1101/5`，请在原厂界面核对实际模式。 |
+| 检查休眠条件（只读） | `check` | 无需填参。查看 `mode_switch_ready`、`sleep_ready` 和全部 `sleep_blockers`。MCP `info` 返回相同信息。 |
+| 切换使用模式 | `mode` | 从 `mode` 下拉框选择常规（`normal`）、导航（`navigation`）或辅助（`assist`）。要求底盘无活跃速度流、无实测速度且无待确认休眠操作；执行会发送 `1101/5`，请在原厂界面核对实际模式。 |
 | 查询休眠状态 | `sleep_status` | 保留“仅查询”并执行。通过 `1101/7` 读取休眠、自动休眠开关和时长。 |
-| 进入休眠 | `sleep` | 先检查休眠条件，确认机器人静止、已趴下并退出导航。 |
-| 唤醒机器人 | `wake` | 确认周围安全后执行，随后查询休眠状态。 |
-| 设置自动休眠 | `auto_sleep` | 选择开启或关闭。开启时填写 5 至 30 的整数分钟数，留空为 5。关闭时忽略时长。 |
+| 进入休眠 | `sleep` | 先检查休眠条件，确认机器人静止、已趴下并退出导航。可选 `wait_confirm_s`（0–15 秒）自动轮询确认。 |
+| 唤醒机器人 | `wake` | 确认周围安全后执行，可设置 `wait_confirm_s` 或随后手动查询休眠状态。 |
+| 设置自动休眠 | `auto_sleep` | 选择开启或关闭。开启时填写 5 至 30 的整数分钟数，留空为 5。关闭时忽略时长。可选 `wait_confirm_s` 自动轮询确认。 |
 
 ### 操作示例
 
 将自动休眠设为 15 分钟时，选择“设置自动休眠” → “开启自动休眠”，在
-`minutes` 填 `15`。核对参数和现场条件，选择“确认执行所选操作”，再点执行。
-随后选择“查询休眠状态” → “仅查询”，检查 `state=confirmed`、
+`minutes` 填 `15`。核对参数和现场条件，选择“确认执行所选操作”，再点执行
+（默认 `wait_confirm_s=0` 立即返回；若填入 `3` 或 `5` 秒，将在单次调用内自动轮询 `1101/7` 直到确认或超时）。
+手动核对时选择“查询休眠状态” → “仅查询”，检查 `state=confirmed`、
 `auto_sleep=true` 和 `auto_sleep_minutes=15`。切换动作后请重新核对确认选项，
 画布可能保留上次选择。
 
 ### 回执和保护条件
 
 - 休眠、唤醒和自动休眠设置共用 `1101/6`，只有布尔值 `confirm=true` 才发送。
-  进入休眠还要求已启用 `basic_server`、无活跃速度流、无待确认操作、
-  本卡无导航或模式不明记录，且最近 3 秒内收到 `/MOTION_INFO` 的趴下反馈（`state=4`）。
+  进入休眠还要求已启用 `basic_server`、无活跃速度流、`/MOTION_INFO` 新鲜实测速度静止（`|vel| <= 0.05`）、
+  无待确认操作、本卡无导航或模式不明记录，且最近 3 秒内（`0 <= age_s <= 3.0`）收到 `/MOTION_INFO` 的趴下反馈（`state=4`）。
+- 切换使用模式（`mode`）同样要求底盘无活跃速度流、无新鲜实测速度且无未核实休眠操作；本卡不会越权替 `motion` 停止速度流，拦截时返回 `precondition_failed` / `command_unresolved` 与明确提示。
 - 写入返回 `acknowledged` 只表示收到零错误码，`physical_state_confirmed` 仍为
   `false`。`last_mode` 仅记录本卡上次收到成功应答的模式。模式切换超时或应答无效时，
   `mode_uncertain=true`，核实实际状态后需取得常规或辅助模式的成功应答才能再次请求休眠。
 - 休眠相关写入返回 `acknowledged`、`unconfirmed` 或 `invalid_reply` 时，
-  `pending_action` 会阻止重复写入。`rejected` 和 `disabled` 不产生待确认操作。
-  查询结果与目标一致时自动解除限制。若显示 `pending_feedback`，先核对提示中的目标和实测值。
+  `pending_action` 会阻止重复写入与模式切换。`rejected` 和 `disabled` 不产生待确认操作。
+  查询结果与目标一致（或在 `wait_confirm_s` 内轮询匹配）时自动解除限制；若 `wait_confirm_s` 超时未核实，仍保留 `pending_action` 并附带 `confirmation_timed_out=true` 与 `last_status`。
 - 只有在现场已核实上次指令未生效且回读字段齐全时，才选择“核实后解除待确认限制”
   （`clear_pending=true`）。`pending_cleared` 仅解除本地限制，不撤销设备指令。
   查询失败或缺少目标字段时仍保留限制。真机模式和休眠回执待现场验证。

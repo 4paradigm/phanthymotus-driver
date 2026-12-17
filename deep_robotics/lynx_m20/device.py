@@ -681,6 +681,8 @@ LIGHT_SWITCHES = {"off": False, "on": True}
 DEVICE_MODES = {"normal": 0, "navigation": 1, "assist": 2}
 AUTO_SLEEP_MIN_MINUTES = 5
 AUTO_SLEEP_MAX_MINUTES = 30
+LOCO_CONFIRM_MAX_WAIT_S = 15.0
+LOCO_MOVING_EPS = 0.05
 
 
 def _native_reply(reply: object) -> dict:
@@ -785,9 +787,9 @@ DEVICE_ACTIONS = {
     "check": ([], "检查休眠条件（只读）"),
     "mode": (["mode"], "切换使用模式"),
     "sleep_status": (["clear_pending"], "查询休眠状态"),
-    "sleep": (["confirm"], "进入休眠"),
-    "wake": (["confirm"], "唤醒机器人"),
-    "auto_sleep": (["enabled", "minutes", "confirm"], "设置自动休眠"),
+    "sleep": (["confirm", "wait_confirm_s"], "进入休眠"),
+    "wake": (["confirm", "wait_confirm_s"], "唤醒机器人"),
+    "auto_sleep": (["enabled", "minutes", "confirm", "wait_confirm_s"], "设置自动休眠"),
 }
 
 
@@ -843,6 +845,8 @@ def _device_write_reply(result: dict, message: str, **fields) -> dict:
 
 
 class M20LocoPlugin:
+    CONFIRM_POLL_INTERVAL_S = 0.25
+
     def __init__(self, nodes):
         self.nodes = nodes
         self._sleep_lock = threading.Lock()
@@ -854,7 +858,7 @@ class M20LocoPlugin:
         schema = action_schema(
             DEVICE_ACTIONS,
             {
-                "mode": _device_choices(MODE_LABELS, "执行后请在原厂界面核对使用模式"),
+                "mode": _device_choices(MODE_LABELS, "执行后请在原厂界面核对使用模式（需机器人静止）"),
                 "enabled": _device_choices(
                     {True: "开启自动休眠", False: "关闭自动休眠"}, "自动休眠开关"
                 ),
@@ -869,6 +873,14 @@ class M20LocoPlugin:
                     {False: "暂不执行", True: "确认执行所选操作"},
                     "请先确认现场安全，再执行休眠、唤醒或自动休眠设置",
                 ),
+                "wait_confirm_s": {
+                    "type": "number",
+                    "minimum": 0,
+                    "maximum": LOCO_CONFIRM_MAX_WAIT_S,
+                    "default": 0,
+                    "examples": [0, 3, 5],
+                    "description": "自动轮询确认等待时长（0–15 秒）；0 或留空表示立即返回，大于 0 时自动查询 1101/7 直到核实或超时。",
+                },
                 "clear_pending": _device_choices(
                     {False: "仅查询", True: "核实后解除待确认限制"},
                     "仅在已核实上次指令未生效时选择解除。不会撤销设备指令。",
@@ -880,10 +892,11 @@ class M20LocoPlugin:
             "选择要执行的操作",
         )
         schema["x-is-dangerous"] = True
+        schema["x-resource"] = "base"
         return tool(
             "loco",
             "actuator",
-            "山猫 M20 使用模式切换、休眠条件检查和休眠管理",
+            "山猫 M20 使用模式切换、休眠条件检查和休眠管理（不含底盘运动控制与运动遥测）",
             schema,
         )
 
@@ -893,27 +906,58 @@ class M20LocoPlugin:
     def stop(self):
         pass
 
-    def _sleep_readiness_locked(self) -> dict:
+    def _motion_snapshot(self) -> dict:
         summary = getattr(self.nodes, "motion_summary", None)
         motion = summary() if callable(summary) else None
-        motion = motion if isinstance(motion, dict) else {}
+        return motion if isinstance(motion, dict) else {}
+
+    @staticmethod
+    def _is_motion_fresh(motion: dict) -> bool:
+        if motion.get("fresh") is not True:
+            return False
+        age = motion.get("age_s")
+        if age is None:
+            return True
+        return (
+            type(age) in (int, float)
+            and math.isfinite(age)
+            and 0 <= age <= STREAM_STALE_AFTER_S
+        )
+
+    @classmethod
+    def _measured_moving(cls, motion: dict) -> bool:
+        if not cls._is_motion_fresh(motion):
+            return False
+        for axis in ("vel_x", "vel_y", "vel_yaw"):
+            value = motion.get(axis)
+            if type(value) in (int, float) and math.isfinite(value) and abs(value) > LOCO_MOVING_EPS:
+                return True
+        return False
+
+    def _sleep_readiness_locked(self) -> dict:
+        motion = self._motion_snapshot()
         state = motion.get("state")
         name = (
             MOTION_STATE_NAMES.get(state, "unknown")
             if type(state) is int
             else "unknown"
         )
-        fresh = motion.get("fresh") is True
+        fresh = self._is_motion_fresh(motion)
+        motion_active = isinstance(getattr(self.nodes, "_active_motion", None), dict)
+        measured_moving = self._measured_moving(motion)
+        native_disabled = getattr(self.nodes.native, "enabled", True) is False
         pending = self._pending_sleep
         blockers = {}
         if pending:
             blockers[f"pending_action:{pending['action']}"] = (
                 f"请先查询休眠状态，核对「{pending['label']}」的结果。"
             )
-        if getattr(self.nodes.native, "enabled", True) is False:
+        if native_disabled:
             blockers["disabled"] = "请先启用 basic_server。"
-        if isinstance(getattr(self.nodes, "_active_motion", None), dict):
+        if motion_active:
             blockers["chassis_motion_active"] = "底盘仍在接收速度指令，请先停止运动。"
+        if measured_moving:
+            blockers["robot_moving"] = "检测到机器人仍有实测运动速度，请等待完全静止后再操作。"
         if self._mode_uncertain:
             blockers["mode_unconfirmed"] = (
                 "上次切换结果未知，请在原厂界面核实，切换至常规或辅助模式并检查应答。"
@@ -938,6 +982,11 @@ class M20LocoPlugin:
             )
         return {
             "message": message,
+            "mode_switch_ready": not (
+                native_disabled or pending or motion_active or measured_moving
+            ),
+            "chassis_motion_active": motion_active,
+            "measured_moving": measured_moving,
             "sleep_ready": not blockers,
             "sleep_blockers": list(blockers),
             "pending_action": pending["action"] if pending else None,
@@ -974,6 +1023,38 @@ class M20LocoPlugin:
         # Serialize the mode reply with the sleep check so a late response cannot
         # overwrite the result of a newer command.
         with self._sleep_lock:
+            if self._pending_sleep:
+                pending = self._pending_sleep
+                return {
+                    "state": "command_unresolved",
+                    "message": f"请先查询休眠状态，核对「{pending['label']}」的结果。未发送「切换至{MODE_LABELS[mode]}」。",
+                    "action": "mode",
+                    "requested_mode": mode,
+                    "pending_action": pending["action"],
+                    "physical_state_confirmed": False,
+                }
+            motion = self._motion_snapshot()
+            if isinstance(getattr(self.nodes, "_active_motion", None), dict):
+                return {
+                    "state": "precondition_failed",
+                    "message": "底盘仍在接收速度指令，请先停止运动后再切换使用模式。",
+                    "action": "mode",
+                    "requested_mode": mode,
+                    "reason": "chassis_motion_active",
+                    "physical_state_confirmed": False,
+                }
+            if self._measured_moving(motion):
+                return {
+                    "state": "precondition_failed",
+                    "message": "检测到机器人仍有实测运动速度，请等待完全静止后再切换使用模式。",
+                    "action": "mode",
+                    "requested_mode": mode,
+                    "reason": "robot_moving",
+                    "vel_x": motion.get("vel_x"),
+                    "vel_y": motion.get("vel_y"),
+                    "vel_yaw": motion.get("vel_yaw"),
+                    "physical_state_confirmed": False,
+                }
             result = _send_native_command(
                 self.nodes.native, 1101, 5, {"Mode": DEVICE_MODES[mode]}
             )
@@ -988,6 +1069,21 @@ class M20LocoPlugin:
             message += "请在原厂界面核对实际模式。"
         return _device_write_reply(result, message, requested_mode=mode)
 
+    @staticmethod
+    def _parse_wait_confirm(args: dict) -> float:
+        raw = args.get("wait_confirm_s", 0)
+        if raw in (None, ""):
+            return 0.0
+        if (
+            type(raw) not in (int, float)
+            or not math.isfinite(raw)
+            or not 0 <= raw <= LOCO_CONFIRM_MAX_WAIT_S
+        ):
+            raise ValueError(
+                f"确认等待时长须为 0 至 {int(LOCO_CONFIRM_MAX_WAIT_S)} 之间的有限数值（秒）。"
+            )
+        return float(raw)
+
     def _sleep_command(self, action, args):
         label = DEVICE_ACTIONS[action][1]
         if args.get("confirm") is not True:
@@ -997,6 +1093,7 @@ class M20LocoPlugin:
                 "action": action,
                 "physical_state_confirmed": False,
             }
+        wait_s = self._parse_wait_confirm(args)
 
         if action == "auto_sleep":
             enabled = args.get("enabled")
@@ -1042,19 +1139,59 @@ class M20LocoPlugin:
 
             result = _send_native_command(self.nodes.native, 1101, 6, items)
             message = _reply_message(label, result)
+            pending_token = None
             if result["state"] not in ("disabled", "rejected"):
-                self._pending_sleep = {
+                pending_token = {
                     "action": action,
                     "expected": expected,
                     "label": label,
                 }
+                self._pending_sleep = pending_token
                 message += "请选择「查询休眠状态」核对结果。"
-            return _device_write_reply(
+            write_reply = _device_write_reply(
                 result,
                 message,
                 action=action,
                 pending_action=action if self._pending_sleep else None,
             )
+
+        if wait_s <= 0 or pending_token is None:
+            return write_reply
+        return self._await_sleep_confirmation(action, label, write_reply, pending_token, wait_s)
+
+    def _await_sleep_confirmation(
+        self, action: str, label: str, write_reply: dict, pending_token: dict, wait_s: float
+    ) -> dict:
+        deadline = time.monotonic() + wait_s
+        while True:
+            last_status = self._sleep_status({"clear_pending": False})
+            if last_status.get("state") == "confirmed":
+                return {
+                    **last_status,
+                    "action": action,
+                    "write_state": write_reply["state"],
+                }
+            with self._sleep_lock:
+                if self._pending_sleep is not pending_token:
+                    return {
+                        **write_reply,
+                        "pending_action": (
+                            self._pending_sleep["action"] if self._pending_sleep else None
+                        ),
+                        "last_status": last_status,
+                    }
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return {
+                    **write_reply,
+                    "confirmation_timed_out": True,
+                    "last_status": last_status,
+                    "message": (
+                        f"「{label}」在 {wait_s:g} 秒内尚未核实完成（写入状态：{write_reply['state']}）；"
+                        "请稍后继续执行「查询休眠状态」，或核实未生效后选择解除待确认限制。"
+                    ),
+                }
+            time.sleep(min(self.CONFIRM_POLL_INTERVAL_S, remaining))
 
     def _sleep_status(self, args):
         clear_pending = args.get("clear_pending", False)
