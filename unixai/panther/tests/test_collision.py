@@ -13,16 +13,14 @@ from unixai.panther.collision import (
     _pair_distance,
 )
 
-# Use the bundled URDF and its mesh-derived box collision model.
+# Use the bundled single runtime URDF with embedded box collision geometry.
 _HERE = pathlib.Path(__file__).resolve().parent
 _URDF_PATH = _HERE.parent / "resource" / "panther.urdf"
-_COLLISION_URDF_PATH = _HERE.parent / "panther-mesh-box-model.urdf"
 
 
 def _checker(**kwargs):
     return PantherCollision(_URDF_PATH.read_text(encoding="utf-8"),
-                            collision_urdf_text=_COLLISION_URDF_PATH.read_text(encoding="utf-8"),
-                            **kwargs)
+                            require_mesh_boxes=True, **kwargs)
 
 
 def test_fit_primitive():
@@ -53,26 +51,39 @@ def test_joint_origin_and_fixed_descendant():
     assert poses["finger"][0] == pytest.approx((1, 0, -1))
 
 
-def test_mesh_collision_model_loads_real_boxes_and_matches_urdf_joints():
+def test_runtime_urdf_loads_embedded_box_collisions():
     checker = _checker()
     assert sum(len(boxes) for boxes in checker.mesh_boxes.values()) == 62
     assert len(checker.mesh_boxes["base_link"]) == 15
     assert all(prim.kind == "box" for boxes in checker.mesh_boxes.values() for prim, _, _ in boxes)
-    with pytest.raises(ValueError, match="joint names do not match"):
-        PantherCollision(_URDF_PATH.read_text(encoding="utf-8"), collision_urdf_text="<robot name='invalid'/>")
+    model = ET.parse(_URDF_PATH).getroot()
+    for link in model.findall("link"):
+        for collision in list(link.findall("collision")):
+            link.remove(collision)
+    with pytest.raises(ValueError, match="URDF has no box collision geometry"):
+        PantherCollision(ET.tostring(model, encoding="unicode"), require_mesh_boxes=True)
+
+
+def test_runtime_urdf_rejects_non_box_collision_geometry():
+    model = ET.parse(_URDF_PATH).getroot()
+    geometry = model.find("link[@name='body_link']/collision/geometry")
+    for child in list(geometry):
+        geometry.remove(child)
+    ET.SubElement(geometry, "mesh", filename="body_link.STL")
+    with pytest.raises(ValueError, match="collision geometry for body_link is not a box"):
+        PantherCollision(ET.tostring(model, encoding="unicode"))
 
 
 @pytest.mark.parametrize("link_name", ["body_link", "link_lf13", "right_connector"])
 def test_mesh_collision_model_rejects_missing_required_boxes(link_name):
-    model = ET.parse(_COLLISION_URDF_PATH).getroot()
+    model = ET.parse(_URDF_PATH).getroot()
     link = model.find(f"link[@name='{link_name}']")
     boxes = link.findall("collision")
     assert boxes
     for box in boxes:
         link.remove(box)
     with pytest.raises(ValueError, match=f"missing required box geometry: {link_name}"):
-        PantherCollision(_URDF_PATH.read_text(encoding="utf-8"),
-                         collision_urdf_text=ET.tostring(model, encoding="unicode"))
+        PantherCollision(ET.tostring(model, encoding="unicode"), require_mesh_boxes=True)
 
 
 def test_rotated_capsule_uses_world_center_and_orientation():

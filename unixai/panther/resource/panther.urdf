@@ -34,13 +34,94 @@
           rgba="0.776470588235294 0.756862745098039 0.737254901960784 1" />
       </material>
     </visual>
-    <collision>
-      <origin
-        xyz="0 0 0"
-        rpy="0 0 0" />
+    <collision name="base_link_box_0">
+      <origin xyz="-0.002250000834465027 0.0 0.014090321213006976" rpy="0 0 0" />
       <geometry>
-        <mesh
-          filename="package://pmm_urdf/meshes/base_link.STL" />
+        <box size="0.4544999897480011 0.15000000596046448 0.1" />
+      </geometry>
+    </collision>
+    <collision name="base_link_box_1">
+      <origin xyz="0.0 0.0 0.11409032121300698" rpy="0 0 0" />
+      <geometry>
+        <box size="0.45350000262260437 0.45350000262260437 0.1" />
+      </geometry>
+    </collision>
+    <collision name="base_link_box_2">
+      <origin xyz="0.0 0.0 0.214090321213007" rpy="0 0 0" />
+      <geometry>
+        <box size="0.45350000262260437 0.45350000262260437 0.10000000000000003" />
+      </geometry>
+    </collision>
+    <collision name="base_link_box_3">
+      <origin xyz="-3.7637245128702146e-05 0.0 0.314090321213007" rpy="0 0 0" />
+      <geometry>
+        <box size="0.4529909516279637 0.4530662261182211 0.09999999999999998" />
+      </geometry>
+    </collision>
+    <collision name="base_link_box_4">
+      <origin xyz="-0.07749999687075615 0.0 0.414090321213007" rpy="0 0 0" />
+      <geometry>
+        <box size="0.24199999123811722 0.15199999511241913 0.09999999999999998" />
+      </geometry>
+    </collision>
+    <collision name="base_link_box_5">
+      <origin xyz="-0.07749999687075615 0.0 0.514090321213007" rpy="0 0 0" />
+      <geometry>
+        <box size="0.24199999123811722 0.15199999511241913 0.10000000000000009" />
+      </geometry>
+    </collision>
+    <collision name="base_link_box_6">
+      <origin xyz="-0.07749999687075615 0.0 0.6140903212130071" rpy="0 0 0" />
+      <geometry>
+        <box size="0.24199999123811722 0.15199999511241913 0.09999999999999998" />
+      </geometry>
+    </collision>
+    <collision name="base_link_box_7">
+      <origin xyz="-0.07749999687075615 0.0 0.714090321213007" rpy="0 0 0" />
+      <geometry>
+        <box size="0.24199999123811722 0.15199999511241913 0.09999999999999998" />
+      </geometry>
+    </collision>
+    <collision name="base_link_box_8">
+      <origin xyz="-0.07749999687075615 0.0 0.8140903212130071" rpy="0 0 0" />
+      <geometry>
+        <box size="0.24199999123811722 0.15199999511241913 0.09999999999999998" />
+      </geometry>
+    </collision>
+    <collision name="base_link_box_9">
+      <origin xyz="-0.07749999687075615 0.0 0.9140903212130069" rpy="0 0 0" />
+      <geometry>
+        <box size="0.24199999123811722 0.15199999511241913 0.09999999999999998" />
+      </geometry>
+    </collision>
+    <collision name="base_link_box_10">
+      <origin xyz="-0.08300000056624413 0.0 1.014090321213007" rpy="0 0 0" />
+      <geometry>
+        <box size="0.25299999862909317 0.15199999511241913 0.10000000000000009" />
+      </geometry>
+    </collision>
+    <collision name="base_link_box_11">
+      <origin xyz="-0.07750000432133675 6.17797006538523e-08 1.114090321213007" rpy="0 0 0" />
+      <geometry>
+        <box size="0.2420000061392784 0.21252412749007416 0.10000000000000009" />
+      </geometry>
+    </collision>
+    <collision name="base_link_box_12">
+      <origin xyz="-0.07749999687075615 0.0 1.214090321213007" rpy="0 0 0" />
+      <geometry>
+        <box size="0.24199999123811722 0.24401015043258667 0.09999999999999987" />
+      </geometry>
+    </collision>
+    <collision name="base_link_box_13">
+      <origin xyz="-0.07749999687075615 0.0 1.314090321213007" rpy="0 0 0" />
+      <geometry>
+        <box size="0.24199999123811722 0.24400255550040054 0.10000000000000009" />
+      </geometry>
+    </collision>
+    <collision name="base_link_box_14">
+      <origin xyz="-0.07750535383820534 2.1979212760925293e-07 1.4040057051926853" rpy="0 0 0" />
+      <geometry>
+        <box size="0.2420107051730156 0.24400391429662704 0.07983076795935617" />
       </geometry>
     </collision>
   </link>
@@ -74,13 +155,10 @@
           rgba="0.776470588235294 0.756862745098039 0.737254901960784 1" />
       </material>
     </visual>
-    <collision>
-      <origin
-        xyz="0 0 0"
-        rpy="0 0 0" />
+    <collision name="link_fl_rev_box_0">
+      <origin xyz="9.024515748023987e-06 -0.008750000968575478 -0.05649781785905361" rpy="0 0 0" />
       <geometry>
-        <mesh
-          filename="package://pmm_urdf/meshes/link_fl_rev.STL" />
+        <box size="0.08000854775309563 0.09750000014901161 0.16502459719777107" />
       </geometry>
     </collision>
   </link>
@@ -132,13 +210,10 @@
           rgba="0.894117647058823 0.894117647058823 0.894117647058823 1" />
       </material>
     </visual>
-    <collision>
-      <origin
-        xyz="0 0 0"
-        rpy="0 0 0" />
+    <collision name="link_fl_con_box_0">
+      <origin xyz="0.0 0.014437694102525711 0.0" rpy="0 0 0" />
       <geometry>
-        <mesh
-          filename="package://pmm_urdf/meshes/link_fl_con.STL" />
+        <box size="0.15000000596046448 0.13512461632490158 0.15000000596046448" />
       </geometry>
     </collision>
   </link>
@@ -185,13 +260,10 @@
           rgba="0.776470588235294 0.756862745098039 0.737254901960784 1" />
       </material>
     </visual>
-    <collision>
-      <origin
-        xyz="0 0 0"
-        rpy="0 0 0" />
+    <collision name="link_bl_rev_box_0">
+      <origin xyz="4.513189196586609e-06 -0.008750000968575478 -0.05049781873822212" rpy="0 0 0" />
       <geometry>
-        <mesh
-          filename="package://pmm_urdf/meshes/link_bl_rev.STL" />
+        <box size="0.08000854775309563 0.09750000014901161 0.16502460092306137" />
       </geometry>
     </collision>
   </link>
@@ -243,13 +315,10 @@
           rgba="0.894117647058823 0.894117647058823 0.894117647058823 1" />
       </material>
     </visual>
-    <collision>
-      <origin
-        xyz="0 0 0"
-        rpy="0 0 0" />
+    <collision name="link_bl_con_box_0">
+      <origin xyz="0.0 0.014437694102525711 0.0" rpy="0 0 0" />
       <geometry>
-        <mesh
-          filename="package://pmm_urdf/meshes/link_bl_con.STL" />
+        <box size="0.1499999612569809 0.13512461632490158 0.1499999612569809" />
       </geometry>
     </collision>
   </link>
@@ -296,13 +365,10 @@
           rgba="0.776470588235294 0.756862745098039 0.737254901960784 1" />
       </material>
     </visual>
-    <collision>
-      <origin
-        xyz="0 0 0"
-        rpy="0 0 0" />
+    <collision name="link_fr_rev_box_0">
+      <origin xyz="-4.513189196586609e-06 0.008750000968575478 -0.05049781873822212" rpy="0 0 0" />
       <geometry>
-        <mesh
-          filename="package://pmm_urdf/meshes/link_fr_rev.STL" />
+        <box size="0.08000854775309563 0.09750000014901161 0.16502460092306137" />
       </geometry>
     </collision>
   </link>
@@ -354,13 +420,10 @@
           rgba="0.894117647058823 0.894117647058823 0.894117647058823 1" />
       </material>
     </visual>
-    <collision>
-      <origin
-        xyz="0 0 0"
-        rpy="0 0 0" />
+    <collision name="link_fr_con_box_0">
+      <origin xyz="0.0 -0.014437694102525711 0.0" rpy="0 0 0" />
       <geometry>
-        <mesh
-          filename="package://pmm_urdf/meshes/link_fr_con.STL" />
+        <box size="0.1499999612569809 0.13512461632490158 0.1499999612569809" />
       </geometry>
     </collision>
   </link>
@@ -407,13 +470,10 @@
           rgba="0.776470588235294 0.756862745098039 0.737254901960784 1" />
       </material>
     </visual>
-    <collision>
-      <origin
-        xyz="0 0 0"
-        rpy="0 0 0" />
+    <collision name="link_br_rev_box_0">
+      <origin xyz="-3.7606805562973022e-06 0.008750000968575478 -0.04949781857430935" rpy="0 0 0" />
       <geometry>
-        <mesh
-          filename="package://pmm_urdf/meshes/link_br_rev.STL" />
+        <box size="0.08000854775309563 0.09750000014901161 0.16502459719777107" />
       </geometry>
     </collision>
   </link>
@@ -465,13 +525,10 @@
           rgba="0.894117647058823 0.894117647058823 0.894117647058823 1" />
       </material>
     </visual>
-    <collision>
-      <origin
-        xyz="0 0 0"
-        rpy="0 0 0" />
+    <collision name="link_br_con_box_0">
+      <origin xyz="0.0 -0.014437694102525711 0.0" rpy="0 0 0" />
       <geometry>
-        <mesh
-          filename="package://pmm_urdf/meshes/link_br_con.STL" />
+        <box size="0.1499999612569809 0.13512461632490158 0.1499999612569809" />
       </geometry>
     </collision>
   </link>
@@ -518,13 +575,10 @@
           rgba="1 1 1 1" />
       </material>
     </visual>
-    <collision>
-      <origin
-        xyz="0 0 0"
-        rpy="0 0 0" />
+    <collision name="link_front_lidar_box_0">
+      <origin xyz="1.862645149230957e-09 0.0 0.017424539888452273" rpy="0 0 0" />
       <geometry>
-        <mesh
-          filename="package://pmm_urdf/meshes/link_front_lidar.STL" />
+        <box size="0.04261426627635956 0.04261426627635956 0.035049078534939326" />
       </geometry>
     </collision>
   </link>
@@ -571,13 +625,10 @@
           rgba="1 1 1 1" />
       </material>
     </visual>
-    <collision>
-      <origin
-        xyz="0 0 0"
-        rpy="0 0 0" />
+    <collision name="link_behind_lidar_box_0">
+      <origin xyz="-1.862645149230957e-09 0.0 0.017424539888452273" rpy="0 0 0" />
       <geometry>
-        <mesh
-          filename="package://pmm_urdf/meshes/link_behind_lidar.STL" />
+        <box size="0.04261426627635956 0.04261426627635956 0.035049078534939326" />
       </geometry>
     </collision>
   </link>
@@ -624,13 +675,10 @@
           rgba="0.698039215686274 0.698039215686274 0.698039215686274 1" />
       </material>
     </visual>
-    <collision>
-      <origin
-        xyz="0 0 0"
-        rpy="0 0 0" />
+    <collision name="body_link_box_0">
+      <origin xyz="-0.011242769658565521 7.450580596923828e-09 -0.014180399477481842" rpy="0 0 0" />
       <geometry>
-        <mesh
-          filename="package://pmm_urdf/meshes/body_link.STL" />
+        <box size="0.24651531875133514 0.38581080734729767 0.3183528035879135" />
       </geometry>
     </collision>
   </link>
@@ -682,13 +730,10 @@
           rgba="0.894117647058823 0.894117647058823 0.894117647058823 1" />
       </material>
     </visual>
-    <collision>
-      <origin
-        xyz="0 0 0"
-        rpy="0 0 0" />
+    <collision name="link_head0_box_0">
+      <origin xyz="3.345310688018799e-06 -6.081908941268921e-05 0.015814298763871193" rpy="0 0 0" />
       <geometry>
-        <mesh
-          filename="package://pmm_urdf/meshes/link_head0.STL" />
+        <box size="0.07270902395248413 0.07503719627857208 0.10434448346495628" />
       </geometry>
     </collision>
   </link>
@@ -740,13 +785,16 @@
           rgba="0.894117647058823 0.894117647058823 0.894117647058823 1" />
       </material>
     </visual>
-    <collision>
-      <origin
-        xyz="0 0 0"
-        rpy="0 0 0" />
+    <collision name="link_head1_box_0">
+      <origin xyz="0.004537887871265411 -9.000301361083984e-06 0.05875880145758605" rpy="0 0 0" />
       <geometry>
-        <mesh
-          filename="package://pmm_urdf/meshes/link_head1.STL" />
+        <box size="0.14790096879005432 0.18027591705322266 0.11751760793268251" />
+      </geometry>
+    </collision>
+    <collision name="paired_eyes_box_0">
+      <origin xyz="0.07820602338196724 1.9315630197525024e-05 0.029474593356251716" rpy="0 0 0" />
+      <geometry>
+        <box size="0.009701831750192014 0.133761964738369 0.05558592081069946" />
       </geometry>
     </collision>
   </link>
@@ -798,15 +846,6 @@
           rgba="0.89412 0.89412 0.89412 1" />
       </material>
     </visual>
-    <collision>
-      <origin
-        xyz="0 0 0"
-        rpy="0 0 0" />
-      <geometry>
-        <mesh
-          filename="package://pmm_urdf/meshes/link_right_eye.STL" />
-      </geometry>
-    </collision>
   </link>
   <joint
     name="joint_right_eye"
@@ -851,15 +890,6 @@
           rgba="0.89412 0.89412 0.89412 1" />
       </material>
     </visual>
-    <collision>
-      <origin
-        xyz="0 0 0"
-        rpy="0 0 0" />
-      <geometry>
-        <mesh
-          filename="package://pmm_urdf/meshes/link_left_eye.STL" />
-      </geometry>
-    </collision>
   </link>
   <joint
     name="joint_left_eye"
@@ -906,13 +936,10 @@
           rgba="0.89412 0.89412 0.89412 1" />
       </material>
     </visual>
-    <collision>
-      <origin
-        xyz="0 0 0"
-        rpy="0 0 0" />
+    <collision name="link_rgbd_box_0">
+      <origin xyz="-0.014525001141009852 2.2761523723602295e-06 -7.031485438346863e-08" rpy="0 0 0" />
       <geometry>
-        <mesh
-          filename="package://pmm_urdf/meshes/link_rgbd.STL" />
+        <box size="0.03065000247443095 0.08945976197719574 0.02502469625324011" />
       </geometry>
     </collision>
   </link>
@@ -945,10 +972,10 @@
         <color rgba="1 1 1 1" />
       </material>
     </visual>
-    <collision>
-      <origin xyz="0 0 0" rpy="0 0 0" />
+    <collision name="link_la0_box_0">
+      <origin xyz="0.0 0.04175000265240669 0.002499999478459358" rpy="0 0 0" />
       <geometry>
-        <mesh filename="package://pmm_urdf/meshes/link_la0.STL" />
+        <box size="0.07700000703334808 0.16049999743700027 0.08999999985098839" />
       </geometry>
     </collision>
   </link>
@@ -974,10 +1001,10 @@
         <color rgba="1 1 1 1" />
       </material>
     </visual>
-    <collision>
-      <origin xyz="0 0 0" rpy="0 0 0" />
+    <collision name="link_la1_box_0">
+      <origin xyz="-0.0017499476671218872 0.06474997560144402 -9.872019290924072e-08" rpy="0 0 0" />
       <geometry>
-        <mesh filename="package://pmm_urdf/meshes/link_la1.STL" />
+        <box size="0.08050010353326797 0.12850003520725295 0.07700025662779808" />
       </geometry>
     </collision>
   </link>
@@ -1003,10 +1030,10 @@
         <color rgba="1 1 1 1" />
       </material>
     </visual>
-    <collision>
-      <origin xyz="0 0 0" rpy="0 0 0" />
+    <collision name="link_la2_box_0">
+      <origin xyz="0.006664810702204704 -0.01122843287885189 -0.05071241408586502" rpy="0 0 0" />
       <geometry>
-        <mesh filename="package://pmm_urdf/meshes/link_la2.STL" />
+        <box size="0.1175135113298893 0.12634346261620522 0.18051470816135406" />
       </geometry>
     </collision>
   </link>
@@ -1032,10 +1059,10 @@
         <color rgba="1 1 1 1" />
       </material>
     </visual>
-    <collision>
-      <origin xyz="0 0 0" rpy="0 0 0" />
+    <collision name="link_la3_box_0">
+      <origin xyz="-1.601502299308777e-05 2.7120113372802734e-06 -0.08788676627619196" rpy="0 0 0" />
       <geometry>
-        <mesh filename="package://pmm_urdf/meshes/link_la3.STL" />
+        <box size="0.09629648923873901 0.09625494480133057 0.17577397687945506" />
       </geometry>
     </collision>
   </link>
@@ -1061,10 +1088,10 @@
         <color rgba="1 1 1 1" />
       </material>
     </visual>
-    <collision>
-      <origin xyz="0 0 0" rpy="0 0 0" />
+    <collision name="link_la4_box_0">
+      <origin xyz="7.115490734577179e-05 -0.0032253824174404144 -0.05116808041930199" rpy="0 0 0" />
       <geometry>
-        <mesh filename="package://pmm_urdf/meshes/link_la4.STL" />
+        <box size="0.07859219238162041 0.08029747009277344 0.1801648810505867" />
       </geometry>
     </collision>
   </link>
@@ -1090,10 +1117,10 @@
         <color rgba="1 1 1 1" />
       </material>
     </visual>
-    <collision>
-      <origin xyz="0 0 0" rpy="0 0 0" />
+    <collision name="link_la5_box_0">
+      <origin xyz="0.00176234170794487 9.6149742603302e-06 -0.07437187410611301" rpy="0 0 0" />
       <geometry>
-        <mesh filename="package://pmm_urdf/meshes/link_la5.STL" />
+        <box size="0.07672268152236938 0.07320547103881836 0.14874413654767693" />
       </geometry>
     </collision>
   </link>
@@ -1119,10 +1146,10 @@
         <color rgba="1 1 1 1" />
       </material>
     </visual>
-    <collision>
-      <origin xyz="0 0 0" rpy="0 0 0" />
+    <collision name="link_la6_box_0">
+      <origin xyz="0.0012500006705522537 0.004050002433359623 -0.0012499932199716568" rpy="0 0 0" />
       <geometry>
-        <mesh filename="package://pmm_urdf/meshes/link_la6.STL" />
+        <box size="0.06630000099539757 0.05950002186000347 0.05750002712011337" />
       </geometry>
     </collision>
   </link>
@@ -1148,10 +1175,10 @@
         <color rgba="1 1 1 1" />
       </material>
     </visual>
-    <collision>
-      <origin xyz="0 0 0" rpy="0 0 0" />
+    <collision name="link_la7_box_0">
+      <origin xyz="3.725290298461914e-09 0.005300018936395645 -0.01125000324100256" rpy="0 0 0" />
       <geometry>
-        <mesh filename="package://pmm_urdf/meshes/link_la7.STL" />
+        <box size="0.059947166591882706 0.06800000369548798 0.0775000099092722" />
       </geometry>
     </collision>
   </link>
@@ -1178,10 +1205,10 @@
         <color rgba="1 1 1 1" />
       </material>
     </visual>
-    <collision>
-      <origin xyz="0 0 0" rpy="0 0 0" />
+    <collision name="left_connector_box_0">
+      <origin xyz="-0.0017986474558711052 0.0 -0.03794403118081391" rpy="0 0 0" />
       <geometry>
-        <mesh filename="package://pmm_urdf/meshes/left_connector.STL" />
+        <box size="0.05338054336607456 0.09200000017881393 0.0896886638365686" />
       </geometry>
     </collision>
   </link>
@@ -1207,10 +1234,10 @@
         <color rgba="1 1 1 1" />
       </material>
     </visual>
-    <collision>
-      <origin xyz="0 0 0" rpy="0 0 0" />
-      <geometry>z
-        <mesh filename="package://pmm_urdf/meshes/link_lf.STL" />
+    <collision name="link_lf_box_0">
+      <origin xyz="0.0 0.0 -0.020749999908730388" rpy="0 0 0" />
+      <geometry>
+        <box size="0.03493767976760864 0.03499075025320053 0.05400000000372529" />
       </geometry>
     </collision>
   </link>
@@ -1236,10 +1263,10 @@
         <color rgba="1 1 1 1" />
       </material>
     </visual>
-    <collision>
-      <origin xyz="0 0 0" rpy="0 0 0" />
+    <collision name="link_lf01_box_0">
+      <origin xyz="-0.009499999810941517 0.006301820278167725 -0.013829074800014496" rpy="0 0 0" />
       <geometry>
-        <mesh filename="package://pmm_urdf/meshes/link_lf01.STL" />
+        <box size="0.025000000139698386 0.021415065973997116 0.06281260401010513" />
       </geometry>
     </collision>
   </link>
@@ -1265,10 +1292,10 @@
         <color rgba="1 1 1 1" />
       </material>
     </visual>
-    <collision>
-      <origin xyz="0 0 0" rpy="0 0 0" />
+    <collision name="link_lf02_box_0">
+      <origin xyz="-0.01250000009313225 0.010007610777392983 -0.01850475580431521" rpy="0 0 0" />
       <geometry>
-        <mesh filename="package://pmm_urdf/meshes/link_lf02.STL" />
+        <box size="0.02500000055879356 0.027984778862446547 0.04500951198861003" />
       </geometry>
     </collision>
   </link>
@@ -1295,10 +1322,10 @@
         <color rgba="1 1 1 1" />
       </material>
     </visual>
-    <collision>
-      <origin xyz="0 0 0" rpy="0 0 0" />
+    <collision name="link_lf03_box_0">
+      <origin xyz="0.0005000000819563866 -0.0032792184501886368 -0.033768279012292624" rpy="0 0 0" />
       <geometry>
-        <mesh filename="package://pmm_urdf/meshes/link_lf03.STL" />
+        <box size="0.027000000700354576 0.017344996333122253 0.07545660901814699" />
       </geometry>
     </collision>
   </link>
@@ -1325,10 +1352,10 @@
         <color rgba="1 1 1 1" />
       </material>
     </visual>
-    <collision>
-      <origin xyz="0 0 0" rpy="0 0 0" />
+    <collision name="link_lf11_box_0">
+      <origin xyz="-0.009499999810941517 -0.006301820278167725 -0.013829074800014496" rpy="0 0 0" />
       <geometry>
-        <mesh filename="package://pmm_urdf/meshes/link_lf11.STL" />
+        <box size="0.025000000139698386 0.021415065973997116 0.06281260401010513" />
       </geometry>
     </collision>
   </link>
@@ -1355,10 +1382,10 @@
         <color rgba="1 1 1 1" />
       </material>
     </visual>
-    <collision>
-      <origin xyz="0 0 0" rpy="0 0 0" />
+    <collision name="link_lf12_box_0">
+      <origin xyz="-0.012499999999999886 -0.010007611010223627 -0.018504768842831254" rpy="0 0 0" />
       <geometry>
-        <mesh filename="package://pmm_urdf/meshes/link_lf12.STL" />
+        <box size="0.025000000745058287 0.02798477839678526 0.04500953806564212" />
       </geometry>
     </collision>
   </link>
@@ -1385,10 +1412,10 @@
         <color rgba="1 1 1 1" />
       </material>
     </visual>
-    <collision>
-      <origin xyz="0 0 0" rpy="0 0 0" />
+    <collision name="link_lf13_box_0">
+      <origin xyz="0.0005000000819563866 0.0032793208956718445 -0.033768279710784554" rpy="0 0 0" />
       <geometry>
-        <mesh filename="package://pmm_urdf/meshes/link_lf13.STL" />
+        <box size="0.027000000700354576 0.01734493114054203 0.07545660762116313" />
       </geometry>
     </collision>
   </link>
@@ -1418,10 +1445,10 @@
         <color rgba="1 1 1 1" />
       </material>
     </visual>
-    <collision>
-      <origin xyz="0 0 0" rpy="0 0 0" />
+    <collision name="link_ra0_box_0">
+      <origin xyz="0.0 -0.04175000265240669 0.002499999478459358" rpy="0 0 0" />
       <geometry>
-        <mesh filename="package://pmm_urdf/meshes/link_ra0.STL" />
+        <box size="0.07700000703334808 0.16049999743700027 0.08999999985098839" />
       </geometry>
     </collision>
   </link>
@@ -1447,10 +1474,10 @@
         <color rgba="1 1 1 1" />
       </material>
     </visual>
-    <collision>
-      <origin xyz="0 0 0" rpy="0 0 0" />
+    <collision name="link_ra1_box_0">
+      <origin xyz="-0.0017499420791864395 -0.06474998721387237 -1.1362135410308838e-07" rpy="0 0 0" />
       <geometry>
-        <mesh filename="package://pmm_urdf/meshes/link_ra1.STL" />
+        <box size="0.08050011470913887 0.12850004178471863 0.07700022682547569" />
       </geometry>
     </collision>
   </link>
@@ -1476,10 +1503,10 @@
         <color rgba="1 1 1 1" />
       </material>
     </visual>
-    <collision>
-      <origin xyz="0 0 0" rpy="0 0 0" />
+    <collision name="link_ra2_box_0">
+      <origin xyz="0.0066648367792367935 0.011228282004594803 -0.05071612633764744" rpy="0 0 0" />
       <geometry>
-        <mesh filename="package://pmm_urdf/meshes/link_ra2.STL" />
+        <box size="0.1175135038793087 0.1263434812426567 0.1805085353553295" />
       </geometry>
     </collision>
   </link>
@@ -1505,10 +1532,10 @@
         <color rgba="1 1 1 1" />
       </material>
     </visual>
-    <collision>
-      <origin xyz="0 0 0" rpy="0 0 0" />
+    <collision name="link_ra3_box_0">
+      <origin xyz="4.1909515857696533e-07 -2.602115273475647e-06 -0.08788621532113439" rpy="0 0 0" />
       <geometry>
-        <mesh filename="package://pmm_urdf/meshes/link_ra3.STL" />
+        <box size="0.09634297713637352 0.09625501558184624 0.1757751085918926" />
       </geometry>
     </collision>
   </link>
@@ -1534,10 +1561,10 @@
         <color rgba="1 1 1 1" />
       </material>
     </visual>
-    <collision>
-      <origin xyz="0 0 0" rpy="0 0 0" />
+    <collision name="link_ra4_box_0">
+      <origin xyz="7.589533925056458e-05 0.0032257139682769775 -0.05116792768239975" rpy="0 0 0" />
       <geometry>
-        <mesh filename="package://pmm_urdf/meshes/link_ra4.STL" />
+        <box size="0.0786018967628479 0.0802968293428421 0.18016459047794342" />
       </geometry>
     </collision>
   </link>
@@ -1563,10 +1590,10 @@
         <color rgba="1 1 1 1" />
       </material>
     </visual>
-    <collision>
-      <origin xyz="0 0 0" rpy="0 0 0" />
+    <collision name="link_ra5_box_0">
+      <origin xyz="0.0017619766294956207 9.6149742603302e-06 -0.07437203898570877" rpy="0 0 0" />
       <geometry>
-        <mesh filename="package://pmm_urdf/meshes/link_ra5.STL" />
+        <box size="0.07672196626663208 0.07320547103881836 0.1487441048117093" />
       </geometry>
     </collision>
   </link>
@@ -1592,10 +1619,10 @@
         <color rgba="1 1 1 1" />
       </material>
     </visual>
-    <collision>
-      <origin xyz="0 0 0" rpy="0 0 0" />
+    <collision name="link_ra6_box_0">
+      <origin xyz="0.0012499969452619553 -0.004049999639391899 -0.001249978318810463" rpy="0 0 0" />
       <geometry>
-        <mesh filename="package://pmm_urdf/meshes/link_ra6.STL" />
+        <box size="0.06630000844597816 0.05950002744793892 0.05750000476837158" />
       </geometry>
     </collision>
   </link>
@@ -1621,10 +1648,10 @@
         <color rgba="1 1 1 1" />
       </material>
     </visual>
-    <collision>
-      <origin xyz="0 0 0" rpy="0 0 0" />
+    <collision name="link_ra7_box_0">
+      <origin xyz="1.778826117515564e-07 -0.0052999937906861305 -0.011250142008066177" rpy="0 0 0" />
       <geometry>
-        <mesh filename="package://pmm_urdf/meshes/link_ra7.STL" />
+        <box size="0.059947168454527855 0.06800003163516521 0.07749998569488525" />
       </geometry>
     </collision>
   </link>
@@ -1651,10 +1678,10 @@
         <color rgba="1 1 1 1" />
       </material>
     </visual>
-    <collision>
-      <origin xyz="0 0 0" rpy="0 0 0" />
+    <collision name="right_connector_box_0">
+      <origin xyz="0.0013962313532829285 0.0 -0.03841661894693971" rpy="0 0 0" />
       <geometry>
-        <mesh filename="package://pmm_urdf/meshes/right_connector.STL" />
+        <box size="0.05220753699541092 0.09200000017881393 0.08883323799818754" />
       </geometry>
     </collision>
   </link>
@@ -1680,10 +1707,10 @@
         <color rgba="1 1 1 1" />
       </material>
     </visual>
-    <collision>
-      <origin xyz="0 0 0" rpy="0 0 0" />
-      <geometry>z
-        <mesh filename="package://pmm_urdf/meshes/link_rf.STL" />
+    <collision name="link_rf_box_0">
+      <origin xyz="0.0 0.0 -0.020749999908730388" rpy="0 0 0" />
+      <geometry>
+        <box size="0.03493767976760864 0.03499075025320053 0.05400000000372529" />
       </geometry>
     </collision>
   </link>
@@ -1709,10 +1736,10 @@
         <color rgba="1 1 1 1" />
       </material>
     </visual>
-    <collision>
-      <origin xyz="0 0 0" rpy="0 0 0" />
+    <collision name="link_rf01_box_0">
+      <origin xyz="0.009499999810941517 -0.006301820278167725 -0.013829074800014496" rpy="0 0 0" />
       <geometry>
-        <mesh filename="package://pmm_urdf/meshes/link_rf01.STL" />
+        <box size="0.025000000139698386 0.021415065973997116 0.06281260401010513" />
       </geometry>
     </collision>
   </link>
@@ -1738,10 +1765,10 @@
         <color rgba="1 1 1 1" />
       </material>
     </visual>
-    <collision>
-      <origin xyz="0 0 0" rpy="0 0 0" />
+    <collision name="link_rf02_box_0">
+      <origin xyz="0.012347115756710991 -0.010002666153013706 -0.018204051535576582" rpy="0 0 0" />
       <geometry>
-        <mesh filename="package://pmm_urdf/meshes/link_rf02.STL" />
+        <box size="0.02500000112922862 0.0279864352196455 0.045147486962378025" />
       </geometry>
     </collision>
   </link>
@@ -1768,10 +1795,10 @@
         <color rgba="1 1 1 1" />
       </material>
     </visual>
-    <collision>
-      <origin xyz="0 0 0" rpy="0 0 0" />
+    <collision name="link_rf03_box_0">
+      <origin xyz="0.012345946161076427 0.0032792184501886368 -0.033768279012292624" rpy="0 0 0" />
       <geometry>
-        <mesh filename="package://pmm_urdf/meshes/link_rf03.STL" />
+        <box size="0.027000001166015863 0.017344996333122253 0.07545660901814699" />
       </geometry>
     </collision>
   </link>
@@ -1798,10 +1825,10 @@
         <color rgba="1 1 1 1" />
       </material>
     </visual>
-    <collision>
-      <origin xyz="0 0 0" rpy="0 0 0" />
+    <collision name="link_rf11_box_0">
+      <origin xyz="0.009499999810941517 0.006417741533368826 -0.014038731344044209" rpy="0 0 0" />
       <geometry>
-        <mesh filename="package://pmm_urdf/meshes/link_rf11.STL" />
+        <box size="0.025000000139698386 0.02158334944397211 0.0628106202930212" />
       </geometry>
     </collision>
   </link>
@@ -1828,10 +1855,10 @@
         <color rgba="1 1 1 1" />
       </material>
     </visual>
-    <collision>
-      <origin xyz="0 0 0" rpy="0 0 0" />
+    <collision name="link_rf12_box_0">
+      <origin xyz="0.012345946073764935 0.010007610777392983 -0.01850475580431521" rpy="0 0 0" />
       <geometry>
-        <mesh filename="package://pmm_urdf/meshes/link_rf12.STL" />
+        <box size="0.0250000010128133 0.027984778862446547 0.04500951198861003" />
       </geometry>
     </collision>
   </link>
@@ -1858,10 +1885,10 @@
         <color rgba="1 1 1 1" />
       </material>
     </visual>
-    <collision>
-      <origin xyz="0 0 0" rpy="0 0 0" />
+    <collision name="link_rf13_box_0">
+      <origin xyz="0.012345946161076427 -0.0032792184501886368 -0.033768279012292624" rpy="0 0 0" />
       <geometry>
-        <mesh filename="package://pmm_urdf/meshes/link_rf13.STL" />
+        <box size="0.027000001166015863 0.017344996333122253 0.07545660901814699" />
       </geometry>
     </collision>
   </link>

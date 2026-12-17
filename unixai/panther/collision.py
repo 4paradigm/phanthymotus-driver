@@ -1,14 +1,10 @@
 """Panther self-collision and ground-collision detection.
 
-Joint topology comes from ``resource/panther.urdf``. Runtime geometry comes
-from the committed ``panther-mesh-box-model.urdf``, generated from the Panther
-Pro's installed MH3 collision meshes. Missing or invalid mesh-derived boxes
-are a hard error; inertial-fit primitives remain only for standalone legacy
-geometry tests.
-
-The runtime uses boxes from ``panther-mesh-box-model.urdf``. Inertial-fit
-primitives remain available only when callers omit ``collision_urdf_text``
-(for isolated geometry tests and offline diagnostics).
+The single bundled ``resource/panther.urdf`` supplies both joint kinematics and
+the collision geometry. Each collision element is a conservative box envelope
+generated from the Panther Pro's installed MH3 collision meshes. Missing or
+invalid boxes are a hard error. Inertial-fit primitives remain available only
+for standalone legacy geometry tests whose URDF has no collision elements.
 
 Usage:
 
@@ -22,7 +18,6 @@ from __future__ import annotations
 import math
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 JointMap = Dict[str, float]
@@ -30,7 +25,6 @@ JointMap = Dict[str, float]
 CLEARANCE_DEFAULT = 0.005
 # Use the prior conservative floor reference in base_link.
 FLOOR_Z_DEFAULT = 0.0
-MESH_COLLISION_MODEL_PATH = Path(__file__).with_name("panther-mesh-box-model.urdf")
 
 
 @dataclass
@@ -344,7 +338,7 @@ class PantherCollision:
 
     def __init__(self, urdf_text: str, clearance_m: float = CLEARANCE_DEFAULT,
                  floor_z_m: float = FLOOR_Z_DEFAULT, floor_tolerance_m: float = 0.02,
-                 collision_urdf_text: Optional[str] = None):
+                 require_mesh_boxes: bool = False):
         self.clearance = float(clearance_m)
         self.floor_z = float(floor_z_m)
         self.floor_tolerance = float(floor_tolerance_m)
@@ -360,15 +354,16 @@ class PantherCollision:
         }
         self.mesh_boxes: Dict[str, List[Tuple[Primitive, Tuple[float, float, float],
                                                 Tuple[Tuple[float, float, float], ...]]]] = {}
-        if collision_urdf_text is not None:
-            self._load_mesh_boxes(collision_urdf_text)
+        self._load_box_collisions()
+        if require_mesh_boxes and not self.mesh_boxes:
+            raise ValueError("URDF has no box collision geometry")
         self.nodes: Dict[str, LinkNode] = {}
         self.joint_for_child: Dict[str, str] = {}
         self._build_model()
         self.moveable_pairs: List[Tuple[str, str]] = []
         self.ground_links: List[Tuple[str, str]] = []
         self._select_pairs()
-        if collision_urdf_text is not None:
+        if self.mesh_boxes:
             required = {link for pair in self.moveable_pairs for link in pair}
             required.update(link for link, _ in self.ground_links)
             missing = required - self.mesh_boxes.keys()
@@ -376,46 +371,29 @@ class PantherCollision:
                 raise ValueError("mesh collision model missing required box geometry: "
                                  + ", ".join(sorted(missing)))
 
-    def _load_mesh_boxes(self, collision_urdf_text: str) -> None:
-        """Load box envelopes and verify their kinematic frames match source URDF."""
-        collision_root = ET.fromstring(collision_urdf_text)
-        source_joints = {j.get("name"): j for j in self.root.findall("joint")}
-        model_joints = {j.get("name"): j for j in collision_root.findall("joint")}
-        if source_joints.keys() != model_joints.keys():
-            raise ValueError("mesh collision model joint names do not match Panther URDF")
-        for name, source in source_joints.items():
-            model = model_joints[name]
-            for tag in ("parent", "child"):
-                if source.find(tag).get("link") != model.find(tag).get("link"):
-                    raise ValueError(f"mesh collision model topology mismatch at {name}")
-            for tag in ("origin", "axis"):
-                a, b = source.find(tag), model.find(tag)
-                if (a is None) != (b is None):
-                    raise ValueError(f"mesh collision model {tag} mismatch at {name}")
-                if a is not None:
-                    for field in (("xyz", "rpy") if tag == "origin" else ("xyz",)):
-                        if _parse_floats(a.get(field, "0 0 0")) != _parse_floats(b.get(field, "0 0 0")):
-                            raise ValueError(f"mesh collision model {tag}.{field} mismatch at {name}")
-        for link in collision_root.findall("link"):
+    def _load_box_collisions(self) -> None:
+        """Load box envelopes directly from the single runtime URDF."""
+        for link in self.root.findall("link"):
             name = link.get("name")
             for collision in link.findall("collision"):
                 box = collision.find("geometry/box")
                 if box is None:
-                    raise ValueError(f"mesh collision geometry for {name} is not a box")
+                    raise ValueError(f"collision geometry for {name} is not a box")
                 size = _parse_floats(box.get("size", ""))
                 if len(size) != 3 or not all(math.isfinite(v) and v > 0 for v in size):
-                    raise ValueError(f"invalid mesh collision box size for {name}")
+                    raise ValueError(f"invalid collision box size for {name}")
                 origin = collision.find("origin")
                 xyz = tuple(_parse_floats(origin.get("xyz", "0 0 0"))) if origin is not None else (0., 0., 0.)
                 rpy = tuple(_parse_floats(origin.get("rpy", "0 0 0"))) if origin is not None else (0., 0., 0.)
                 if len(xyz) != 3 or len(rpy) != 3 or not all(math.isfinite(v) for v in (*xyz, *rpy)):
-                    raise ValueError(f"invalid mesh collision box origin for {name}")
+                    raise ValueError(f"invalid collision box origin for {name}")
                 self.mesh_boxes.setdefault(name, []).append((
                     Primitive("box", hx=size[0]/2, hy=size[1]/2, hz=size[2]/2),
                     xyz, _rpy_rotation(rpy)))
-        if not self.mesh_boxes or "base_link" not in self.mesh_boxes:
+        if self.mesh_boxes and "base_link" not in self.mesh_boxes:
             raise ValueError("mesh collision model has no base geometry")
-        missing_arms = {f"link_{side}a{i}" for side in ("l", "r") for i in range(8)} - self.mesh_boxes.keys()
+        missing_arms = ({f"link_{side}a{i}" for side in ("l", "r") for i in range(8)}
+                        - self.mesh_boxes.keys()) if self.mesh_boxes else set()
         if missing_arms:
             raise ValueError("mesh collision model missing arm geometry: " + ", ".join(sorted(missing_arms)))
 

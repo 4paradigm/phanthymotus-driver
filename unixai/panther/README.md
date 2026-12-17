@@ -468,15 +468,15 @@ start is observed, the driver allows a 3 s startup window before looking for
 a stable stop. A feedback gap does not count toward settling; the interlock
 can recover when live feedback resumes and confirms stability. The lift
 card's `stop` does not cancel the controller's position command.
-Runtime geometry is loaded from
-`panther-mesh-box-model.urdf`, a checked-in set of link-local box envelopes
-generated from 48 Panther Pro STL meshes in the robot's ROS 2 Humble
+Runtime kinematics and collision geometry are loaded from the single bundled
+`resource/panther.urdf`. Its link-local `<collision>` boxes are conservative
+envelopes generated from 48 Panther Pro STL meshes in the robot's ROS 2 Humble
 `mh3_description` package (version `0.0.1`, installed under
-`/opt/ros/humble/share/mh3_description/meshes`). The boxes use axis-aligned
-mesh bounds in each link's local frame from the bundled `resource/panther.urdf`.
-The fixed base STL includes the rear lift column; the chest, head and both arms
-follow the bundled `body_joint` kinematic branch. A missing or mismatched mesh
-collision model rejects motion rather than falling back to inertial estimates.
+`/opt/ros/humble/share/mh3_description/meshes`). Joints, limits and mimic
+definitions exist only once in this file. The fixed base STL includes the rear
+lift column; the chest, head and both arms follow the bundled `body_joint`
+kinematic branch. Missing or non-box collision geometry rejects motion rather
+than falling back to inertial estimates.
 The boxes conservatively bound STL geometry (the base is split into 100 mm
 horizontal slices). MH3 front and rear radar meshes replace the two PMM lidar
 references. The combined-eye mesh uses the midpoint of the two PMM eye joint
@@ -499,8 +499,8 @@ side as settled.
 Verification on the real robot (joint angles in radians, lift in metres):
 
 ```python
-from unixai.panther.collision import MESH_COLLISION_MODEL_PATH, PantherCollision
-checker = PantherCollision(urdf_text, collision_urdf_text=MESH_COLLISION_MODEL_PATH.read_text())
+from unixai.panther.collision import PantherCollision
+checker = PantherCollision(urdf_text)
 checker.check_state(joints, lifting_m)          # None or list of violations
 checker.check_lifting_target(joints, target_m)  # raises on a clearance violation
 ```

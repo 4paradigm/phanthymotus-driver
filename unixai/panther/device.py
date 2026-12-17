@@ -48,7 +48,7 @@ from contracts import (
 from common.odom import build_sample, mean_twist, resolve_stamp_ms
 from core_bridge import BridgeWorker, XYZ_POINT_STEP, output_topics
 from joint_display import dedicated_row, display_gripper_row, joint_row, render_model
-from collision import CLEARANCE_DEFAULT, FLOOR_Z_DEFAULT, MESH_COLLISION_MODEL_PATH, PantherCollision
+from collision import CLEARANCE_DEFAULT, FLOOR_Z_DEFAULT, PantherCollision
 from panther_media import VisionCapture
 from spatial_inputs import odom_pose, stamp_ns
 
@@ -1034,8 +1034,7 @@ class PantherDevice:
             cfg = self._cfg.get("plugins", {}).get("collision", {})
             self._collision_model = PantherCollision(
                 self._model_urdf, clearance_m=cfg.get("clearance_m", CLEARANCE_DEFAULT),
-                floor_z_m=cfg.get("floor_z_m", FLOOR_Z_DEFAULT),
-                collision_urdf_text=MESH_COLLISION_MODEL_PATH.read_text(encoding="utf-8"),
+                floor_z_m=cfg.get("floor_z_m", FLOOR_Z_DEFAULT), require_mesh_boxes=True,
             )
         return self._collision_model
 
