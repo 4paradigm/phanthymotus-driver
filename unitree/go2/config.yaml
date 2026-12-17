@@ -15,9 +15,16 @@ plugins:
   loco_servo:
     enabled: true
     expected_hz: 10
-    dry_run: false
+    dry_run: true  # 默认空跑，和 S10 Pro 一致；画布 ⚙ 里关掉后重新启动才驱动底盘。
+    rotate_only: false
     # 只有站立/行走状态才执行速度指令；只有没接底盘的台架才需要关。
     require_standing: true
+    speed_preset: normal  # 前后速度上限：slow=.30、normal=.60、fast=1.00 m/s。
+    min_vx: 0.0  # 仅向规划器声明；未实测，不做最低速度补偿。
+    min_wz: 0.0  # rad/s，向规划器声明的最小稳定转向；未实测。
+    linear_acceleration: 0.3  # m/s²，按 expected_hz 换算每帧步长。
+    angular_acceleration: 2.0  # rad/s²。
+    wz_limit: 1.0  # rad/s，不超过本卡的转向上限。
   obstacles_avoid:
     enabled: true
   camera:

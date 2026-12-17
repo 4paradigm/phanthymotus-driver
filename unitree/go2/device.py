@@ -531,6 +531,19 @@ class LocoStatePlugin:
             return None, float("inf")
         return node.last_fsm, time.monotonic() - node.last_fsm_at
 
+    def standing_problem(self, max_age_s=1.0):
+        """Return why the dog is not known to be freshly standing, or None."""
+        code, age = self.latest_fsm()
+        if code is None:
+            return "没有可用的 rt/sportmodestate 运动状态，拒绝速度命令"
+        if age < 0 or age > max_age_s:
+            return f"运动状态已过期（{max(0.0, age):.2f}s），拒绝速度命令"
+        if code not in _GO2_MOVABLE_FSM:
+            name = _GO2_STATE_CODES.get(code, "unknown")
+            return (f"机器狗当前状态码 {code}（{name}），不是站立/行走状态，拒绝速度命令。"
+                    "请先用 loco 的 stand_up / balance_stand 让它站起来")
+        return None
+
     def start(self) -> None:
         pass
 
@@ -557,6 +570,9 @@ _GO2_STATE_CODES = {
     2011: "handstand", 2012: "front_flip", 2013: "back_flip", 2014: "left_flip",
     2016: "cross_step", 2017: "upright",
 }
+# FSM codes in which a Move is a walk. Anything else, including cross_step,
+# upright and any code this table does not know, refuses loco_servo commands.
+_GO2_MOVABLE_FSM = frozenset({100, 1013, 1015, 1016, 1017, 2007, 2010})
 
 
 class LocoPlugin:
@@ -567,31 +583,29 @@ class LocoPlugin:
     # chassis and pauses loco_servo first.
     _NON_MOTION = {"speed_level", "switch_joystick", "auto_recovery_set",
                    "auto_recovery_get"}
+    # Still allowed when loco_servo cannot confirm its own stop.
+    _STOP_ACTIONS = {"stop_move", "damp"}
 
     def __init__(self, plugin_config: dict, namespace: str, executor, rpc_proxy):
         self._proxy = rpc_proxy
         self._continuous_move_lock = threading.Lock()
         self._continuous_move_stop: threading.Event | None = None
-        # Shared with loco_servo so its stream and these commands never
-        # interleave on one SportClient. Held only around short decisions,
-        # never across a timed move.
-        self.motion_lock = threading.RLock()
         self._servo = None
         self._timed_moving = False
+        # Motion commands in flight; loco_servo will not start or resume meanwhile.
+        self._claims_lock = threading.Lock()
+        self._claims = 0
 
     def attach_servo(self, servo) -> None:
         self._servo = servo
 
     def is_moving(self) -> bool:
-        """Whether a loco move (timed or until stop_move) is in progress."""
+        """Whether a loco motion command or move is in progress."""
         with self._continuous_move_lock:
             continuous = self._continuous_move_stop is not None
-        return continuous or self._timed_moving
-
-    def _preempt_servo(self, reason: str) -> bool:
-        if self._servo is None:
-            return False
-        return bool(self._servo.pause_for_explicit_command(reason))
+        with self._claims_lock:
+            claimed = self._claims > 0
+        return continuous or self._timed_moving or claimed
 
     def get_tools(self) -> list:
         return [self._loco_tool(), self._switch_gait_tool(), self._gesture_tool(), self._acrobatics_tool()]
@@ -783,13 +797,24 @@ class LocoPlugin:
             return {"state": "ready"}
         if action == "stop":
             return {"state": "idle"}
+        if self._servo is None or action in self._NON_MOTION:
+            return self._dispatch(action, args)
+        # An explicit instruction outranks a streaming policy, as on the S10
+        # Pro: pause loco_servo under its lifecycle lock, then claim the
+        # chassis so the stream cannot start or resume until this returns.
+        with self._servo.chassis_lifecycle:
+            error = self._servo.pause_for_explicit_command(f"loco.{action}")
+            if error and action not in self._STOP_ACTIONS:
+                return error
+            with self._claims_lock:
+                self._claims += 1
+        try:
+            return self._dispatch(action, args)
+        finally:
+            with self._claims_lock:
+                self._claims -= 1
 
-        # An explicit instruction outranks a streaming policy: pause loco_servo
-        # before touching the chassis, so the two never write Move together.
-        if action not in self._NON_MOTION:
-            with self.motion_lock:
-                self._preempt_servo(f"loco.{action}")
-
+    def _dispatch(self, action: str, args: dict) -> dict | None:
         # ── loco tool actions ──
         if action == "move":
             vx   = max(-2.5, min(3.8, float(args.get("vx",   0))))
