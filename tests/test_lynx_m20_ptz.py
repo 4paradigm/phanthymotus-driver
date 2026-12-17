@@ -97,13 +97,17 @@ class CardTest(unittest.TestCase):
         import device
         from types import SimpleNamespace
         from common.vendor_runtime import DriverBundle
-        nodes=SimpleNamespace(is_pro=True,streams={},rtsp_streams={},motion_event_topic="/test/events")
+        nodes=SimpleNamespace(is_pro=True,streams={},rtsp_streams={},motion_event_topic="/test/events",
+                              state_output=[{"topic":"/test/lynx_m20/state","format":"data/json"}])
         config={"model_variant":"pro","battery":{"enabled":False},"ptz":cfg()}
         nodes.core=Mock()
+        nodes.robot=Mock()
+        nodes.close=Mock()
         nodes.core_bridge=Mock()
+        ros2=SimpleNamespace(executor_robot=Mock())
         with patch.dict("os.environ",{},clear=True),patch.object(device,"M20Nodes",return_value=nodes), \
              patch.dict("sys.modules", {"std_msgs.msg": SimpleNamespace(String=type("String", (), {}))}):
-            bundle=DriverBundle(device.build_plugins(config,"test",None))
+            bundle=DriverBundle(device.build_plugins(config,"test",ros2))
         names={tool["name"] for tool in bundle.get_all_tools()}
         self.assertIn("ptz",names)
         self.assertNotIn("ptz_state",names)

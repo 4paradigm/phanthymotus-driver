@@ -11,8 +11,6 @@ deep-robotics-lynx-m20:
       read_only: true
       bind:
         create_host_path: false
-  env_file:
-    - /opt/phanthy-motus/.env
     - type: bind
       source: ${M20_HIKVISION_CA_FILE:-/dev/null}
       target: /run/secrets/m20_hikvision_device_cert.pem
@@ -25,10 +23,12 @@ deep-robotics-lynx-m20:
       read_only: true
       bind:
         create_host_path: false
+  env_file:
+    - /opt/phanthy-motus/.env
   environment:
     - ROS_DOMAIN_ID=42
     - ROS_NAMESPACE=lynx_m20
-    - M20_MODEL_VARIANT=${M20_MODEL_VARIANT:-standard}
+    - M20_MODEL_VARIANT
     # Entry point preserves the fleet profile for the Core child only.
     # The main process selects the separate robot-interface profile before ROS init.
     - FASTRTPS_DEFAULT_PROFILES_FILE=/opt/phanthy-motus/dds-local.xml
