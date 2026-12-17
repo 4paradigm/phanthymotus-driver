@@ -232,8 +232,33 @@ class TeachingTests(TeachingFixture):
         self.assertEqual(schema["x-action-params"]["import"]["required"], ["package"])
         self.assertEqual(schema["x-skill-package"], {"schema": "motus.teaching.package/1", "persistent_execution": False})
         self.assertNotIn("execution_binding", schema["x-workbench"]["actions"])
+        self.assertEqual(set(schema["x-action-params"]), {"start", "info", "preview", "run", "stop", "import", "export"})
+        page = self.call("ui")
+        self.assertEqual(page["protocol"], schema["x-workbench"]["protocol"])
+        self.assertIn('id="trial-speed"', page["html"])
+        self.assertIn('id="delete-recording-btn"', page["html"])
+        for action in ("name_recording", "delete_recording"):
+            self.assertIn(action, schema["x-workbench"]["actions"])
+            self.assertIn(action, schema["properties"]["action"]["enum"])
         with self.assertRaisesRegex(ValueError, "invalid_teaching_argument_auto_execute_verified"):
             self.call("info", auto_execute_verified=True)
+
+    def test_saved_skill_run_requires_the_previewed_speed_and_manual_confirmation(self):
+        self.record()
+        saved = self.trial_and_save("抬臂", "路径畅通")
+        self.assertNotIn("自动执行", saved["skill"]["instruction"])
+        request = dict(asset_id=saved["asset_id"], speed_scale=2.)
+        preview = self.call("preview", **request)
+        self.assertTrue(preview["confirmation_required"])
+        self.assertEqual(preview["execution_arguments"]["speed_scale"], 2.)
+        confirmed = dict(preview["execution_arguments"], workspace_clear=True, take_control=True)
+        self.assert_rejected("run", "teaching_preview_expired", **dict(confirmed, speed_scale=1.))
+        self.assert_rejected("run", "teaching_preview_expired", **confirmed)
+        self.assertEqual(len(self.control.plays), 1)
+        fresh = self.call("preview", **request)
+        self.call("run", **dict(fresh["execution_arguments"], workspace_clear=True, take_control=True))
+        self.assertEqual(self.control.plays[-1]["speed_scale"], 2.)
+        self.complete()
 
     def test_next_skill_starts_empty_and_preserves_saved_recording(self):
         first = self.record()
@@ -283,6 +308,7 @@ class TeachingTests(TeachingFixture):
         expected = {"filename": filename, "execute": True, "expected_mapping": 7, "expected_checksum": recording["sha256"]}
         self.assertEqual(self.control.plays, [expected])
         self.assertTrue(self.call("info")["busy"])
+        self.assertIs(type(self.call("info")["draft"]["trial"]["action_id"]), str)
         self.complete()
         trial = self.call("info")["draft"]["trial"]
         self.assertEqual((trial["action_id"], trial["status"]), (result["action_id"], "completed"))
@@ -316,6 +342,12 @@ class TeachingTests(TeachingFixture):
         saved = self.trial_and_save("双臂演示", "活动空间畅通")
         package = self.call("export", asset_id=saved["asset_id"])
         original = self.store.load(filename)
+        # The shared importer may reuse only the local trial receipt.
+        reused = self.call("import", package=package["path"])
+        self.assertEqual(reused["asset_id"], saved["asset_id"])
+        self.assertTrue(reused["reused"])
+        self.assertFalse(reused["executed"])
+        self.assertEqual(len(self.control.plays), 1)
         self.control = FakeControl(self.store.directory.parent / "other" / "recordings")
         self.load_service()
         imported = self.call("import", package=package["path"])
@@ -330,6 +362,12 @@ class TeachingTests(TeachingFixture):
         self.load_service()
         with self.assertRaises(DELETE_ERRORS):
             self.call("delete_recording", **self.delete_args(draft["recording"]["filename"]))
+        pending, = self.call("draft_list")["drafts"]
+        self.assertEqual(pending["id"], draft["id"])
+        reopened = self.call("draft_open", draft_id=pending["id"])["draft"]
+        self.assertEqual(reopened["recording"], draft["recording"])
+        self.assertIsNone(reopened["trial"])
+        self.assertFalse(self.control.plays)
         self.assertEqual(self.store.load(draft["recording"]["filename"]), original)
 
     def save_clip(self, frames, filename=None):

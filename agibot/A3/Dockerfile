@@ -14,7 +14,7 @@ ARG A3_AIMDK_SHA256=2ce4ede82a5e82f4724414c0cb82f9966538b7232eef6cf70c96c1b6dd55
 # binary artifact to Git. ros2_plugin_proto remains built from this source tree.
 # Camera conversion is performed by the host Jazzy relay in the deployed
 # service. The driver uses Pillow only for the map PNGs from the A3 RPCs.
-# A manually selected non-relay development run must provide numpy/OpenCV in
+# A manually selected non-relay development run must provide OpenCV in
 # that interpreter before using the local re-encoding fallback.
 COPY requirements.txt /tmp/agibot-a3-requirements.txt
 COPY requirements-teleop.txt /tmp/agibot-a3-teleop-requirements.txt
@@ -25,14 +25,17 @@ RUN python3 -c "import urllib.request; urllib.request.urlretrieve('${A3_AIMDK_UR
 # Keep the 14 locked numerical packages. Trim development files and non-runtime
 # ELF symbols before this layer is committed. Wheel aliases may have different
 # installation timestamps. Keep every library path and the dynamic symbol tables.
-# NumPy is shared by all A3 cards. hardlink below makes identical .so aliases
-# share an inode. Rebuild the layer on upgrades, never patch those files in place.
-RUN python3 -m pip install --no-cache-dir --no-compile --require-hashes --only-binary=:all: -i ${PYPI_MIRROR} \
+# NumPy 1.21.5 -> 2.2.6 affects every A3 card. Require a fresh CMeel tree:
+# upgrades must rebuild from the lock, never mutate an existing hardlinked tree.
+RUN command -v strip && command -v hardlink && \
+    test ! -e /usr/local/lib/python3.10/dist-packages/cmeel.prefix && \
+    python3 -m pip install --no-cache-dir --no-compile --require-hashes --only-binary=:all: -i ${PYPI_MIRROR} \
       -r /tmp/agibot-a3-teleop-requirements.txt && \
     cd /usr/local/lib/python3.10/dist-packages && \
     rm -rf cmeel.prefix/include cmeel.prefix/lib/cmake cmeel.prefix/lib/pkgconfig cmeel.prefix/lib/*.a && \
     find cmeel.prefix/lib -type f -name '*.so*' -exec strip --strip-unneeded --preserve-dates {} + && \
     hardlink --ignore-time --respect-xattrs --include '[.]so([.][0-9]+)*$' cmeel.prefix/lib && \
+    find cmeel.prefix/lib -type f -name '*.so*' -links +1 -print -quit | grep -q . && \
     python3 -m pip check && rm -f /tmp/agibot-a3-teleop-requirements.txt
 COPY audio_msgs/ /tmp/a3_ws/src/audio_msgs/
 COPY ros2_plugin_proto/ /tmp/a3_ws/src/ros2_plugin_proto/
@@ -61,7 +64,8 @@ COPY teleop_bridge.py teleop_card.py teleop_executor.py teleop_kinematics.py tel
 COPY teleop_motion_player.py teleop_replay.py teleop_trajectory.py teaching.py prepare_joint_msgs.sh start.sh /work/agibot/A3/
 COPY skill_workbench/ /work/agibot/A3/skill_workbench/
 COPY zenoh_bridge.sh jazzy_relay.py jazzy_relay.sh /work/agibot/A3/
-RUN chmod 0755 /work/agibot/A3/zenoh_bridge.sh /work/agibot/A3/jazzy_relay.sh
+RUN chmod 0755 /work/agibot/A3/zenoh_bridge.sh /work/agibot/A3/jazzy_relay.sh \
+               /work/agibot/A3/start.sh /work/agibot/A3/prepare_joint_msgs.sh
 COPY resource/ /work/agibot/A3/resource/
 # service.yml must be INSIDE the image (12th PR review): Agent Core extracts the
 # deployment fragment from the driver image and merges it into the host's unified

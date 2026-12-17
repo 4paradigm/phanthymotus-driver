@@ -22,9 +22,9 @@ class ReplayTempoTest(ReplayFixture):
         self.writes.clear()
         self.replay = Replay("demo", frames, self.bus, clock=lambda: self.now, speed_scale=speed)
 
-    def test_peak_joint_on_either_arm_caps_request_at_four_rad_per_second(self):
-        # 旧文件右腕 2.5 ms 走 0.008 rad，最快片段为 3.2 rad/s。
-        frames = [(0, pose()), (12_000_000, pose(.001, .001)), (14_500_000, pose(.001, .009))]
+    def test_peak_joint_on_either_arm_caps_request_at_two_rad_per_second(self):
+        # 旧文件右腕 5 ms 走 0.008 rad，最快片段为 1.6 rad/s。
+        frames = [(0, pose()), (10_000_000, pose(.001, .001)), (15_000_000, pose(.001, .009))]
         self.assertEqual(recording_speed_bounds(frames), (.5, 1.25))
         self.start(frames, 2.)
         self.assertEqual(self.replay.status()["current_speed_scale"], 1.25)
@@ -36,10 +36,10 @@ class ReplayTempoTest(ReplayFixture):
         self.assertEqual(self.writes[-1], frames[-1][1])
         self.assertEqual(self.tick(), "replay_completed")
 
-    def test_four_rad_s_only_for_accelerated_replay(self):
-        # Dense, valid 2 rad/s clip. At 2x, four 5 ms segments fit a 10 ms tick.
-        frames = [(i * 5_000_000, pose(.01 * i)) for i in range(21)]
-        for speed, first_step in ((.5, .005), (1., .005), (2., .04)):
+    def test_two_rad_s_only_for_accelerated_replay(self):
+        # A 1 rad/s clip at 2x advances at most 0.02 rad in a 10 ms tick.
+        frames = [(i * 5_000_000, pose(.005 * i)) for i in range(21)]
+        for speed, first_step in ((.5, .005), (1., .005), (2., .02)):
             with self.subTest(speed=speed):
                 self.start(frames, speed)
                 self.tick()
@@ -47,7 +47,7 @@ class ReplayTempoTest(ReplayFixture):
                 self.assertAlmostEqual(self.writes[-1][0], first_step)
                 self.replay.stop()
         # A peak already at the cap cannot accelerate. Retain the normal limiter.
-        fast = [(i * 2_500_000, pose(.01 * i)) for i in range(9)]
+        fast = [(i * 5_000_000, pose(.01 * i)) for i in range(9)]
         self.start(fast, 2.)
         self.assertEqual(self.replay.speed_info()["speed_scale"], 1.)
         self.tick()
@@ -76,8 +76,8 @@ class ReplayTempoTest(ReplayFixture):
         self.assertEqual(self.writes, [pose(-.002), pose(-.001), pose()])
         self.tick(12)
         self.assertAlmostEqual(self.writes[-1][0], .024)
-        self.tick(30)  # At most six source frames can advance in one tick.
-        self.assertAlmostEqual(self.writes[-1][0], .080)
+        self.tick(30)  # Limit catch-up to 20 ms of motion even at the gap deadline.
+        self.assertAlmostEqual(self.writes[-1][0], .024 + 2. * .020)
         self.assertEqual(self.tick(31), "command_deadline_missed")
         self.assertIsNone(self.bus.owner)
 

@@ -421,7 +421,7 @@ def _check_arm_deadline(deadline_ns):
 
 
 class _ReferenceRate:
-    """Enforce the interface limit even when IPC compresses two scheduler ticks."""
+    """Enforce the teleop limit even when IPC compresses two scheduler ticks."""
     def __init__(self):
         self.previous = None
         self.peak = None

@@ -1,14 +1,14 @@
 # A3 Ultra 双臂遥操部署与验证
 
-A3 的[两张卡片](README.md#画布操作)使用 T3D0 双臂跟踪，每臂控制 7 个关节。[示教工作台](skill_workbench/)随 A3 独立打包。A3 每次执行均需确认，预览时确定倍速，回放中保持不变。G1 支持逐技能持久授权和运行中调速。共用页面和服务会同时改变两种设备的运行代码，需单独验证两者的授权、回放和停止流程。
+A3 的[两张卡片](README.md#画布操作)使用 T3D0 双臂跟踪，每臂控制 7 个关节。[示教适配器](teaching.py)继承[公共工作台](../../common/skill_workbench/)的服务，复用动作包校验、草稿和技能存储。[A3 页面](skill_workbench/workbench.html)保留录制改名、覆盖和删除确认以及试运行倍速。已保存技能按名称选择，每次执行均需确认，预览时确定倍速，回放中保持不变。
 
 ## 发布与更新
 
 - ADU 只更新 A3 镜像，保留 G1、PICO 和宿主 ROS 环境。HDU 的 [15743 转发自启服务](../../scripts/a3-pico-forward/README.md#hdu-开机自启) 独立维护，更新前先断开头显。仓库 `build.sh` 配置了 registry 时会推送镜像。
-- `config.yaml` 默认 `live`，已连线的 Control 启动会交接服务。只读检查在配置中改为 `default_mode: "preview"` 并重启，此时保留输入、反馈和 FK/IK，不创建命令发布者。
+- `config.yaml` 默认只读 `preview`，保留输入、反馈和 FK/IK，不创建手臂命令发布者。仅在[已核验授权的实机部署](README.md#部署权限与现场验收)中显式配置 `A3_TELEOP_MODE=live`。镜像升级时保留该机专用配置，启动后先核对 Control 的模式。
 - 实机启动和运行期间检查 MDU 服务、`GetAction`（MOTION / RUNNING）、三路急停和外部臂命令。不检查或启停 `humanoid_policy`。启动脚本按宿主消息定义生成并校验 `joint_msgs`，缓存默认在容器 `/tmp`。订阅失败报 `pnc_raw_monitor_unavailable`，预览和其他卡片仍可用。
 - 同一驱动中的 `arm_control` 和 `teleop_control` 共用一个锁文件。按全局 `arm_output_lock`、卡片 `plugins.teleop_control.arm_output_lock`、环境变量 `A3_OUTPUT_LOCK_PATH` 的顺序取首个非空值，默认路径为 `/opt/phanthy-motus/data/a3-arm-output.lock`。此锁只约束使用该文件的写入方。
-- **单关节指令限速** 两张卡共用关节角度和速度限制。仅在实际回放倍率超过 1 倍时采用 [AimDK v3.3 手臂关节位置指令上限](README.md#调整回放倍速) 4.0 rad/s。原速和慢速回放、实时跟随与录制仍限 0.5 rad/s。移至起点始终限 0.1 rad/s。指令调度仍为 100 Hz。旧录制和导入动作如果选择加速，执行速度可能高于旧版，请重新核对预览。
+- **单关节指令限速** 两张卡共用[回放限速](README.md#调整回放倍速)。仅在实际倍率超过 1 倍时允许达到 2.0 rad/s。原速和慢速回放、实时跟随与录制仍限 0.5 rad/s。移至起点始终限 0.1 rad/s。调度仍为 100 Hz。发布前再次检查相邻位置指令的时间间隔和截止时间。
 - Control 的 `play` 需要文件名和显式布尔值 `execute=true`。先用 `inspect` 和 `start_difference` 检查，确认移至起点和回放的完整路径。Control 和 Teaching 的[预设倍速](README.md#调整回放倍速)均为 0.5～2 倍，省略 `speed_scale` 时为 1 倍，回放中固定。移至起点、折返与停稳等待会影响总时长。
 
 ### 实时跟踪时限
@@ -96,7 +96,7 @@ A3 的[两张卡片](README.md#画布操作)使用 T3D0 双臂跟踪，每臂控
 | 2 倍，250 ms 中断 | 26 | 250 | 1.0 | 0.045121 | 155 | 18.206 |
 | 快轨迹 2 倍 | 55 | 540 | 2.0 | 0.090416 | 142 | 13.313 |
 
-四组最小掌心间距均为 434 mm，仅表示两个参考点的距离。快轨迹下模型的 1 ms 差分峰值为 2.232376 rad/s，反映阶梯参考下的模型响应。该表沿用此前的测试输入和结果。当前 4.0 rad/s 上限的离线边界用例见[回放调度测试](tests/test_teleop_tempo.py)和[桥接发布测试](tests/test_teleop_bridge_live.py)。
+四组最小掌心间距均为 434 mm，仅表示两个参考点的距离。快轨迹下模型的 1 ms 差分峰值为 2.232376 rad/s，反映阶梯参考下的模型响应。该表沿用此前的测试输入和结果。当前 2.0 rad/s 指令上限的离线边界用例见[回放调度测试](tests/test_teleop_tempo.py)和[桥接发布测试](tests/test_teleop_bridge_live.py)。
 
 **服务交接**　使用模拟的管理接口、端口及进程回执。启动前、等待关闭、Control 就绪、Teaching 停止、等待重开和结束后各注入一帧 JPEG、一份 XYZ 点云及转换后的 Core 数据包。两条服务请求各一次。内存队列完成 18/18 次 ROS 消息往返，丢弃 0 条，统计范围为进程内路由和序列化。
 

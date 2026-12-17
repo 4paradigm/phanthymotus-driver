@@ -41,6 +41,8 @@ class ImageTests(unittest.TestCase):
         self.assertIn("COPY resource/ /work/agibot/A3/resource/", before_check)
         self.assertIn("--only-binary=:all:", dockerfile)
         self.assertIn("python3 -m pip check", dockerfile)
+        self.assertIn("test ! -e /usr/local/lib/python3.10/dist-packages/cmeel.prefix", before_check)
+        self.assertIn("-links +1", before_check)
         self.assertNotIn("COPY tests/", dockerfile)
 
     def test_numeric_dependencies_are_explicitly_versioned(self):

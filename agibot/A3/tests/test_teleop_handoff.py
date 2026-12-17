@@ -95,6 +95,17 @@ class PlayerHandoffTests(unittest.TestCase):
                 probe.assert_not_called()
         self.assertFalse(self.operations)
 
+    def test_deployment_mode_is_exact_and_overrides_explicit_yaml(self):
+        for yaml_mode, override, expected in (("live", "", "preview"), ("live", "preview", "preview"),
+                                               ("live", "LIVE", "preview"), ("preview", "live", "live")):
+            with self.subTest(mode=override), patch.dict("os.environ", A3_TELEOP_MODE=override):
+                card = TeleopProcessCard({"default_mode": yaml_mode}, mdu="192.0.2.23")
+                self.assertEqual(card.info()["mode"], expected)
+                with patch("agibot.A3.teleop_process.subprocess.Popen", side_effect=OSError("mock")) as spawn:
+                    with self.assertRaisesRegex(OSError, "mock"):
+                        card._spawn()
+                    self.assertEqual(spawn.call_args.kwargs["env"]["A3_TELEOP_DEFAULT_MODE"], expected)
+
     def test_coordinator_target_is_from_config_not_inherited_environment(self):
         for mode, expected in (("live", "192.0.2.23"), ("preview", None)):
             card = TeleopProcessCard({"default_mode": mode}, mdu="192.0.2.23", command=["test"])

@@ -1,4 +1,4 @@
-"""A3 PICO dual-arm teleop. The shipped config selects live mode.
+"""A3 PICO dual-arm teleop. Live control requires explicit deployment opt-in.
 
 An unconfigured card falls back to read-only preview. Registering the card
 does not start a session or issue commands.
@@ -131,6 +131,7 @@ class TeleopPreviewCard:
                     if not self.replay:
                         return {"active": False, "reason": "no_replay"}
                     return {**self.replay.status(), "released": self.replay.bus.owner is None}
+            # Only TeleopProcessCard.teaching can request finish. Keep it off the canvas schema.
             if action in ("record_start", "record_stop", "finish", "recordings", "inspect", "start_difference", "play"):
                 return self._trajectory(action, args)
             if action == "start":

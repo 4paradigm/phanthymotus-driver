@@ -326,7 +326,7 @@ class TrajectoryStore:
             os.unlink(filename, dir_fd=fd)
 
     def compatibility(self):
-        from .skill_workbench.package import SCHEMA as PACKAGE_SCHEMA
+        from common.skill_workbench.package import SCHEMA as PACKAGE_SCHEMA
 
         binding = self._header()
         return {"manufacturer": "agibot", "model": "A3", "variant": "A3_ULTRA_T3D0",
@@ -346,6 +346,8 @@ class TrajectoryStore:
         return output.getvalue()
 
     def import_recording(self, manifest, data):
+        from .teleop_kinematics import ARM_REFERENCE_LIMIT_RAD_S
+
         current, required = self.compatibility(), manifest["compatibility"]
         fields = current.keys() - {"driver_version", "labels"}
         if not fields <= required.keys():
@@ -358,6 +360,13 @@ class TrajectoryStore:
         # 包内没有本机文件名。沿用录制的校验和原子保存流程，为每次导入分配新文件。
         capture = Capture()
         capture.frames, _, _ = self._decode(data)
+        # A small joint step can still encode a very high rate at a short interval.
+        # Only apply this admission check to new imports. Replay independently
+        # limits every reference, including those from historical local files.
+        for (t0, start), (t1, end) in zip(capture.frames, capture.frames[1:]):
+            limit = ARM_REFERENCE_LIMIT_RAD_S * (t1 - t0) / 1e9
+            if any(abs(q - p) > limit + 1e-12 for p, q in zip(start, end)):
+                raise ValueError("imported_trajectory_speed_limit")
         self.save(capture)
         return capture.filename
 

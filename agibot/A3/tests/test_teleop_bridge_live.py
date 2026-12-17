@@ -40,19 +40,19 @@ class LiveBridgeTest(unittest.TestCase):
         self.assertEqual([(e["received_ns"], e["motion_player_stopped"]) for e in events],
                          [(10, True), (200_000_010, False)])
 
-    def test_queued_positions_cannot_exceed_interface_rate_or_deadline(self):
+    def test_queued_positions_cannot_exceed_teleop_rate_or_deadline(self):
         rate = bridge._ReferenceRate()
         with patch.object(bridge.time, "monotonic_ns", side_effect=[0, 8_000_000, 10_000_000, 11_000_000]), \
                 patch.object(bridge.time, "sleep") as sleep:
             rate.check([0.], 30_000_000)
-            rate.check([.04], 30_000_000)
+            rate.check([.02], 30_000_000)
             sleep.assert_called_once_with(.002)
-            self.assertEqual(rate.peak, 4.)
+            self.assertEqual(rate.peak, 2.)
             with self.assertRaisesRegex(ValueError, "arm_command_rate_limit"):
-                rate.check([.08], 20_000_000)
+                rate.check([.04], 20_000_000)
         with patch.object(bridge.time, "monotonic_ns", side_effect=[12_000_000, 25_000_000]), \
                 patch.object(bridge.time, "sleep"), self.assertRaisesRegex(ValueError, "arm_command_expired"):
-            rate.check([.08], 25_000_000)
+            rate.check([.04], 25_000_000)
 
     def test_latest_state_precedes_all_input_edges(self):
         b = object.__new__(bridge.PreviewBridge)

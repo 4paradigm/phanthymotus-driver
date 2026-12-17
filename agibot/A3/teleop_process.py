@@ -37,6 +37,10 @@ class TeleopProcessCard:
     def __init__(self, plugin_config=None, namespace="agibot_a3", executor=None, *, command=None,
                  lock_path=None, mdu=None):
         self.plugin_config = dict(plugin_config or {})
+        # Resolve once in the parent, before any service handoff. The child
+        # receives this exact decision via A3_TELEOP_DEFAULT_MODE in _spawn.
+        mode = os.environ.get("A3_TELEOP_MODE", self.plugin_config.get("default_mode"))
+        self.plugin_config["default_mode"] = "live" if mode == "live" else "preview"
         self.namespace, self.executor = namespace, executor
         self.command = command  # Internal fault fixture injection, never an MCP argument.
         self.lock = threading.Lock()
