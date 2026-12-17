@@ -116,6 +116,106 @@ def rig(*args, **kwargs):
         yield r
 
 
+class ReviewSpeedTests(unittest.TestCase):
+    HIP = "hipPitch_Left"
+    KNEE = "kneePitch_Right"
+
+    @staticmethod
+    def sample(r, speeds, gap=.02, positions=None, flags=None):
+        r.now += gap
+        r.tick += 1
+        motors = [Obj(q=(positions or {}).get(name, q),
+                      dq=math.radians(speeds.get(name, 0.)), state=(flags or {}).get(name, 0))
+                  for name, q in zip(device.ADAM_PRO_JOINTS, r.pos)]
+        r.controller._feed(Obj(tick=r.tick, motor_state=motors))
+        return r.call('get_state')
+
+    def hold(self, r):
+        self.assertEqual(r.observe(r.begin(1, 1))['motion_phase'], 'AT_TARGET')
+        r.sleep(.16)
+
+    def test_first_takeover_unchanged(self):
+        with rig() as r:
+            r.sleep(.2)
+            self.sample(r, {self.HIP: 5.48767, self.KNEE: -6.06602})
+            error = r.plan(1, 1)
+            self.assertEqual(error['code'], 'NOT_STILL')
+            self.assertEqual(error['limits_deg_s'], {self.HIP: 5., self.KNEE: 5.})
+            self.assertFalse(r.writes)
+
+    def test_review_allows_isolated_samples_up_to_seven_in_both_directions(self):
+        with rig() as r:
+            self.hold(r)
+            for sign in (1., -1.):
+                s = self.sample(r, {self.HIP: sign*7., self.KNEE: -sign*7.})
+                self.assertTrue(s['ready_for_next'])
+                self.assertEqual(s['review_speed_limits_deg_s'], {self.HIP: 7., self.KNEE: 7.})
+                self.assertTrue(r.plan(2, 1)['success'])
+                self.sample(r, {})
+            self.assertEqual(len(r.commits), 1)
+
+    def test_other_axes_and_above_seven_still_block_with_correct_limits(self):
+        with rig() as r:
+            self.hold(r)
+            speeds = {self.HIP: 7.00001, self.KNEE: -7.1, 'kneePitch_Left': -5.01,
+                      'hipPitch_Right': 5.01, 'elbow_Right': 5.01}
+            self.sample(r, speeds)
+            error = r.plan(2, 1)
+            self.assertEqual(error['code'], 'NOT_STILL')
+            self.assertEqual(error['over_limit_deg_s'], speeds)
+            self.assertEqual(error['limits_deg_s'],
+                             {name: 7. if name in (self.HIP, self.KNEE) else 5. for name in speeds})
+
+    def test_consecutive_spikes_or_motion_cancel_each_exception_independently(self):
+        with rig() as r:
+            self.hold(r)
+            self.sample(r, {self.HIP: 5.48767})
+            s = self.sample(r, {self.HIP: -5.48767, self.KNEE: -6.06602})
+            self.assertEqual(s['next_block']['over_limit_deg_s'], {self.HIP: -5.48767})
+            self.sample(r, {})
+            s = self.sample(r, {self.KNEE: 6.}, positions={self.KNEE: math.radians(.03)})
+            self.assertEqual(s['next_block']['over_limit_deg_s'], {self.KNEE: 6.})
+
+    def test_missing_history_after_gap_rejects_spike(self):
+        with rig() as r:
+            self.hold(r)
+            s = self.sample(r, {self.KNEE: -6.06602}, gap=.06)
+            # The gap also invalidates the independent arrival observation.
+            self.assertEqual(s['next_block']['code'], 'OBSERVING')
+            self.assertFalse(s['ready_for_next'])
+            self.assertEqual(s['review_speed_limits_deg_s'][self.KNEE], 5.)
+            self.assertEqual(r.controller._measurement_error()['code'], 'NOT_STILL')
+
+    def test_commit_rechecks_new_feedback(self):
+        with rig() as r:
+            self.hold(r)
+            self.sample(r, {self.KNEE: -6.06602})
+            plan = r.plan(2, 1)
+            self.assertTrue(plan['success'])
+            self.sample(r, {self.KNEE: -6.06602})
+            self.assertEqual(r.call('commit_step', step_id=plan['step_id'])['code'], 'NOT_STILL')
+            self.assertEqual(len(r.commits), 1)
+
+    def test_offset_still_requires_explicit_confirmation(self):
+        with rig(initial=dict(Q[0],left_wrist_pitch=-.13189)) as r:
+            r.feedback = lambda r,q: q.__setitem__(22, math.radians(-.13189))
+            s = r.observe(r.begin(1, 6))
+            self.assertEqual(s['motion_phase'], 'OFFSET_WARNING')
+            s = self.sample(r, {self.HIP: 5.48767, self.KNEE: -6.06602})
+            self.assertTrue(s['ready_for_next'])
+            plan = r.plan(7, 1)
+            self.assertEqual(plan['offset_segment'], 1)
+            self.assertFalse(r.call('commit_step', step_id=plan['step_id'])['success'])
+            self.assertEqual(len(r.commits), 1)
+
+    def test_motor_flag_still_faults(self):
+        with rig() as r:
+            self.hold(r)
+            s = self.sample(r, {self.KNEE: -6.06602}, flags={self.KNEE: 1})
+            self.assertEqual(s['motion_phase'], 'FAULT')
+            self.assertFalse(s['ready_for_next'])
+
+
 class PathTests(unittest.TestCase):
     def test_ten_no_intermediate_rest_or_duplicate(self):
         with rig() as r:
