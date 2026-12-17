@@ -30,6 +30,7 @@ from __future__ import annotations
 import math
 
 import numpy as np
+from spatial_inputs import body_drift
 
 from .geometry import decode_depth, intrinsics_matrix, pixel, transform
 from .gripper import CLOSED_POSITION, GripperCurve, feedback_position
@@ -51,9 +52,6 @@ SIDE_GRASP_SEEDS_DEG = ((19, -8, -1, 1, -77, -5, -36, -6),
                         (57, -58, -3, -126, -82, 78, 30, -39),
                         (32, -12, -4, -13, -37, -25, -25, -46))
 MIRROR_SIGNS = (-1.0, 1.0, -1.0, -1.0, 1.0, -1.0, -1.0, 1.0)
-MAX_BASE_SHIFT_M = 0.01
-MAX_BASE_TURN_RAD = math.radians(1.0)
-MAX_LIFT_SHIFT_M = 0.003
 # Finger thickness along the closing axis and width across it (metres).
 DEFAULT_FINGER_M = (0.015, 0.030)
 # Fingertip to where the finger meets the gripper body: how deep a side grasp can reach.
@@ -104,13 +102,11 @@ def check_unchanged(observation, lift, odom):
         raise TransferRejected("The photograph has no lift or base odometry reference; run observe again")
     if lift is None:
         raise TransferRejected("Lift feedback is unavailable; run observe again")
-    if abs(lift - before) > MAX_LIFT_SHIFT_M:
-        raise TransferRejected("The lift moved after the photograph; run observe again")
     if odom is None or odom["frame_id"] != reference["frame_id"]:
         raise TransferRejected("Base odometry is unavailable; run observe again")
-    turn = abs((odom["yaw"] - reference["yaw"] + math.pi) % (2 * math.pi) - math.pi)
-    if math.hypot(odom["x"] - reference["x"], odom["y"] - reference["y"]) > MAX_BASE_SHIFT_M or turn > MAX_BASE_TURN_RAD:
-        raise TransferRejected("The base moved after the photograph; run observe again")
+    moved = body_drift(before, reference, lift, odom)
+    if moved is not None:
+        raise TransferRejected(f"The {moved} moved after the photograph; run observe again")
 
 
 def grasp_seeds(side, ready_q, seeds_deg=TOP_GRASP_SEEDS_DEG):
@@ -482,6 +478,8 @@ class Transfer:
         names = self.claim_names()
         actual = self.device.joint_positions()
         error = max(abs(actual[joint] - value) for joint, value in zip(names, target))
+        # Estimate, to be checked on the first low-speed run: 1.5 deg of joint
+        # error is about 15 mm at the fingertips at full reach.
         if error > math.radians(1.5):
             raise RuntimeError(f"Arm stopped {math.degrees(error):.1f} deg from the {name} target")
 
@@ -524,6 +522,8 @@ class Transfer:
         command = self.plan["close_position"]
         stopped = self.gripper(command, settle_s=0.6)
         # Fingers stopped short of the narrower command => something is between them.
+        # 0.012 is about 1.5 mm of finger travel mid-range on the 2026-12-04 curve:
+        # four times the 0.003 settling band, under the default 5 mm squeeze.
         detected = None if stopped is None else command - stopped >= 0.012
         self.grasp = {"commanded_position": command, "stopped_position": stopped, "detected": detected,
                       "method": "finger_stop_position"}

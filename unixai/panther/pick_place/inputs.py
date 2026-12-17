@@ -14,6 +14,10 @@ is stored only to look up the camera pose in TF. Panther's
 RGB and depth are already registered and rectified to one 640x480 pinhole
 camera by this driver, so no alignment step is needed and the intrinsics come
 from the driver's own ``camera_info`` declaration.
+
+Differences from the RM75 copy: ``resolve_topics`` also accepts topics the
+driver publishes itself (``own_topics``), and pixels come from
+``geometry.pixel``. See ``geometry.py`` on moving the shared parts to ``common/``.
 """
 
 from __future__ import annotations

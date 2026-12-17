@@ -1,4 +1,12 @@
-"""Request arguments and photograph coordinates (same contract as RealMan RM75)."""
+"""Request arguments and photograph coordinates (same contract as RealMan RM75).
+
+``positions``, ``rotation_degrees`` and ``displacement`` are copied from
+``realman/rm75_6f_v/pick_place/geometry.py`` (Franka FR3 keeps a third variant).
+They have already drifted: ``pixel`` is a separate function here and depth is
+decoded strictly by ``decode_depth``. Moving the robot-independent parts, with
+the snapshot loop in ``inputs.py``, into ``common/`` is left to a separate change
+that switches RM75 and FR3 at the same time.
+"""
 
 from __future__ import annotations
 

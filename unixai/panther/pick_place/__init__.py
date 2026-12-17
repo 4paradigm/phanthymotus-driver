@@ -24,6 +24,7 @@ from .transfer import (GraspMissed, Transfer, TransferRejected, check_unchanged,
                        require_body_state)
 
 
+STOP_WAIT_S = 15.0
 MOTION_ACTIONS = ("observe", "grab_to", "grab_by")
 # How long observe waits for the head TF to reach the photograph's capture time.
 CAPTURE_TF_WAIT_S = 1.0
@@ -129,8 +130,16 @@ class PickPlacePlugin:
         self._chain_cache = (None, None)
 
     # ── configuration ──────────────────────────────────────────────────────
+    def _limits_deg(self):
+        """The limits planning will use (bundled and live URDF), or bundled ones before the live URDF arrives."""
+        try:
+            limits = self.device.arm_limits(self._side)
+        except RuntimeError:
+            return self.device.schema_joint_limits_deg() or {}
+        return {name: (math.degrees(low), math.degrees(high)) for name, (low, high) in limits.items()}
+
     def _validate_config(self, config):
-        limits = self.device.schema_joint_limits_deg() or {}
+        limits = self._limits_deg()
         for name, value in config.items():
             prop = self._config_properties[name]
             if "enum" in prop:
@@ -221,7 +230,7 @@ class PickPlacePlugin:
         schema["x-is-dangerous"] = True
         schema["x-resource"] = ["arm_r", "hand_r"] if self._side == "right" else ["arm_l", "hand_l"]
         definition = tool(self.PREFIX, "actuator", (
-            f"用头部 RGB-D 相机观察桌面，用{hand}臂从正上方抓取并搬运一个物体。先 observe 获取物品列表；"
+            f"用头部 RGB-D 相机观察桌面，用{hand}臂抓取并搬运一个物体（默认手指水平从侧面抓，grasp_mode=top 时从正上方抓）。先 observe 获取物品列表；"
             "放到照片中的位置用 grab_to，沿照片方向移动指定毫米用 grab_by。位置用中心归一化坐标 [-1,1]，"
             "可直接使用返回的 VOP position。每次运动传 confirm_motion=true，收到 action_id 后等待 ACP 终态。"
             "物体大小和夹爪朝向由深度测得；够不到、放置处被占或底盘/升降移动过时在运动前拒绝。"
@@ -262,10 +271,10 @@ class PickPlacePlugin:
             self._cancel()
             with self._config_lock:
                 active = self._active
-            if active is not None:
-                active["done"].wait()
+            # A running segment ends within a few seconds of the cancel; do not hang the shutdown on it.
+            finished = active is None or active["done"].wait(STOP_WAIT_S)
             self._inputs.stop()
-            return {"state": "idle"}
+            return {"state": "idle" if finished else "stopping"}
         finally:
             with self._config_lock:
                 self._stopping = False

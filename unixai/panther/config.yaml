@@ -166,7 +166,9 @@ plugins:
     base_link: body_link
     tip_link: right_connector
     # Point between the fingertip pads in right_connector, from the vendor
-    # finger geometry (rf03 at about -0.089 m). Verify on the robot.
+    # finger geometry (rf03 at about -0.089 m). Not measured yet: every table
+    # clearance check depends on it (pick_place/README.md, "阈值依据"), so it
+    # must be measured before the first transfer.
     tool_offset_m: [-0.013, 0.0, -0.085]
     # Raised pose where the open gripper clears the base, joint_ra0..ra7 in
     # degrees. The vendor rest pose is outside the URDF limits and too low to

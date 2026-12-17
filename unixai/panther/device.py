@@ -49,7 +49,7 @@ from common.odom import build_sample, mean_twist, resolve_stamp_ms
 from core_bridge import BridgeWorker, XYZ_POINT_STEP, output_topics
 from joint_display import dedicated_row, display_gripper_row, joint_row, render_model
 from panther_media import VisionCapture
-from spatial_inputs import odom_pose, stamp_ns
+from spatial_inputs import body_drift, odom_pose, stamp_ns
 
 
 MODEL_PATH = Path(__file__).with_name("resource") / "panther.urdf"
@@ -65,12 +65,6 @@ class BodyMoved(RuntimeError):
     """The base or lift moved, or stopped reporting, while an arm claim held the body frame."""
 
     code = "BODY_MOVED_DURING_ARM_MOTION"
-
-
-# How far the body may drift under an arm claim before its trajectory is stopped.
-CLAIM_BASE_SHIFT_M = 0.01
-CLAIM_BASE_TURN_RAD = math.radians(1.0)
-CLAIM_LIFT_SHIFT_M = 0.003
 
 
 def _notify_completion(action_id, status: str, result: dict, tool: str) -> None:
@@ -1178,13 +1172,9 @@ class PantherDevice:
         now = self._body_reference()
         if now is None:
             raise BodyMoved("base odometry or lift feedback went stale during the arm motion")
-        if abs(now["lift_m"] - reference["lift_m"]) > CLAIM_LIFT_SHIFT_M:
-            raise BodyMoved("the lift moved during the arm motion")
-        before, odom = reference["odom"], now["odom"]
-        turn = abs((odom["yaw"] - before["yaw"] + math.pi) % (2 * math.pi) - math.pi)
-        if (odom["frame_id"] != before["frame_id"] or turn > CLAIM_BASE_TURN_RAD
-                or math.hypot(odom["x"] - before["x"], odom["y"] - before["y"]) > CLAIM_BASE_SHIFT_M):
-            raise BodyMoved("the base moved during the arm motion")
+        moved = body_drift(reference["lift_m"], reference["odom"], now["lift_m"], now["odom"])
+        if moved is not None:
+            raise BodyMoved(f"the {moved} moved during the arm motion")
 
     def servo_prepare(self, dry_run=False):
         if not dry_run:
