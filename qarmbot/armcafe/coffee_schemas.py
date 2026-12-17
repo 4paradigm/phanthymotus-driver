@@ -109,35 +109,25 @@ def build_shared_config_schema() -> dict[str, Any]:
     }
 
 
-def _build_menu_name_prop(
-    description: str,
-    name_options: list[dict[str, Any]],
-) -> dict[str, Any]:
-    """Build a string property with direct oneOf dropdown options once menu is synced."""
-    prop: dict[str, Any] = {
-        "type": "string",
-        "description": description,
-    }
-    if name_options:
-        prop["oneOf"] = name_options
-        prop["examples"] = [opt["const"] for opt in name_options]
-    return prop
+def _choice(options: list[dict[str, Any]], **schema: Any) -> dict[str, Any]:
+    # Canvas actuator fields use enum for the values and oneOf for their labels.
+    return {**schema, "enum": [option["const"] for option in options], "oneOf": options}
 
 
-def _build_menu_id_prop(
+def _menu_choice(
+    options: list[dict[str, Any]],
     description: str,
-    id_options: list[dict[str, Any]],
+    *,
+    value_type: str = "string",
+    prompt: str = "请选择饮品",
 ) -> dict[str, Any]:
-    """Build an integer property with direct oneOf dropdown options once menu is synced."""
-    prop: dict[str, Any] = {
-        "type": "integer",
-        "minimum": 1,
-        "description": description,
-    }
-    if id_options:
-        prop["oneOf"] = id_options
-        prop["examples"] = [opt["const"] for opt in id_options]
-    return prop
+    placeholder = {"const": "", "title": prompt if options else "暂无可选饮品"}
+    schema: dict[str, Any] = {"type": value_type, "description": description}
+    if value_type == "integer":
+        schema.update(type=["integer", "string"], minimum=1)
+    if options:
+        schema["examples"] = [option["const"] for option in options]
+    return _choice([placeholder, *options], **schema)
 
 
 def build_coffee_tools(
@@ -169,10 +159,7 @@ def build_coffee_tools(
         topic_out=topics["coffee_menu"],
     )
 
-    goods_name_prop = _build_menu_name_prop(
-        "选择要制作的饮品（菜单同步后自动刷新为实时下拉列表）",
-        name_options,
-    )
+    goods_name_prop = _menu_choice(name_options, "选择当前在售饮品")
 
     maker_schema = action_schema(
         {
@@ -214,13 +201,14 @@ def build_coffee_tools(
         },
         {
             "goods_name": goods_name_prop,
-            "count": {
-                "type": "integer",
-                "minimum": 1,
-                "maximum": max_cups_per_order,
-                "default": 1,
-                "description": f"下单杯数，限位范围 [1, {max_cups_per_order}]（默认 1）",
-            },
+            "count": _choice(
+                [{"const": count, "title": f"{count} 杯"} for count in range(1, max_cups_per_order + 1)],
+                type="integer",
+                minimum=1,
+                maximum=max_cups_per_order,
+                default=1,
+                description=f"下单杯数，限位范围 [1, {max_cups_per_order}]（默认 1）",
+            ),
             "flower": {
                 "type": "string",
                 "description": "艺术拉花/印花图片 URL（可选，非空 http/https 地址）",
@@ -248,7 +236,7 @@ def build_coffee_tools(
                 "items": {
                     "type": "object",
                     "properties": {
-                        "goodsName": {"type": "string", "description": "饮品名称，需与菜单返回的饮品名匹配"},
+                        "goodsName": goods_name_prop,
                         "makeConfigId": {"type": "integer", "minimum": 1, "description": "饮品配置 ID（正整数 >= 1）"},
                         "mcUUID": {"type": "string", "description": "饮品配置 UUID"},
                         "count": {
@@ -277,22 +265,20 @@ def build_coffee_tools(
                     },
                 },
             },
-            "state": {
-                "type": "integer",
-                "oneOf": _MENU_STATE_OPTIONS,
-                "default": 1,
-                "description": "菜单在售状态筛选（默认在售）",
-            },
+            "state": _choice(
+                _MENU_STATE_OPTIONS, type="integer",
+                default=1,
+                description="菜单在售状态筛选（默认在售）",
+            ),
             "otd_uuid": {
                 "type": "string",
                 "description": "单杯制作单号 otdUUID（用于查询单杯实时制作进度）",
             },
-            "include_sub_corp": {
-                "type": "integer",
-                "oneOf": _INCLUDE_SUB_CORP_OPTIONS,
-                "default": 0,
-                "description": "查询设备列表时是否包含下级企业（默认不包含）",
-            },
+            "include_sub_corp": _choice(
+                _INCLUDE_SUB_CORP_OPTIONS, type="integer",
+                default=0,
+                description="查询设备列表时是否包含下级企业（默认不包含）",
+            ),
             "page_num": {
                 "type": "integer",
                 "minimum": 1,
@@ -326,14 +312,12 @@ def build_coffee_tools(
         schema=maker_schema,
     )
 
-    try_make_config_prop = _build_menu_id_prop(
-        "选择试做饮品的配方（菜单同步后自动刷新为实时下拉列表）",
-        id_options,
-    )
+    try_make_config_prop = _menu_choice(id_options, "选择试做饮品的配方", value_type="integer")
 
-    full_goods_name_prop = _build_menu_name_prop(
-        "选择要设置或清除单价覆盖的饮品（完整菜单，含在售与已下架饮品；菜单同步后自动刷新为实时下拉列表）",
+    full_goods_name_prop = _menu_choice(
         full_name_options if full_name_options is not None else name_options,
+        "选择饮品（含已下架饮品）。清除单价覆盖时留空会清除全部。",
+        prompt="未选择（清除单价时表示全部）",
     )
 
     ops_schema = action_schema(
@@ -412,11 +396,10 @@ def build_coffee_tools(
             ),
         },
         {
-            "operation": {
-                "type": "string",
-                "oneOf": _OPERATION_OPTIONS,
-                "description": "选择要执行的设备运维指令（poweroff/armreset/turnOff 需传 ops_password）",
-            },
+            "operation": _choice(
+                _OPERATION_OPTIONS, type="string",
+                description="选择要执行的设备运维指令（poweroff/armreset/turnOff 需传 ops_password）",
+            ),
             "ops_password": {
                 "type": "string",
                 "format": "password",
@@ -428,21 +411,25 @@ def build_coffee_tools(
                 "minimum": 0,
                 "description": "饮品单价（元，非负有限数值且最多两位小数，拒绝小于 0.01 的非零小数；设为 0 表示免费）",
             },
-            "door_action": {
-                "type": "string",
-                "oneOf": _DOOR_ACTION_OPTIONS,
-                "description": "选择单元门控制动作（强制关门需传 ops_password）",
-            },
+            "door_action": _choice(
+                _DOOR_ACTION_OPTIONS, type="string",
+                description="选择单元门控制动作（强制关门需传 ops_password）",
+            ),
             "pumps": {
                 "type": "array",
                 "minItems": 1,
                 "description": "泵清洗参数列表（至少 1 项对象，包含泵编号及清洗时长等字段）",
                 "items": {"type": "object"},
             },
-            "is_welcome": {
-                "type": "boolean",
-                "description": "是否开启迎宾动作（true=开启，false=关闭）",
-            },
+            "is_welcome": _choice(
+                [
+                    {"const": "", "title": "请选择"},
+                    {"const": True, "title": "开启"},
+                    {"const": False, "title": "关闭"},
+                ],
+                type=["boolean", "string"],
+                description="选择是否开启迎宾动作",
+            ),
             "project": {
                 "type": "string",
                 "default": "",
@@ -519,10 +506,11 @@ def build_coffee_tools(
                 "minimum": 0,
                 "description": "物料停机阈值（可选，非负数值 >= 0；count_way=20 时不提交该字段）",
             },
-            "count_way": {
-                "type": "integer",
-                "description": "物料计量方式编码（可选整数，例如 10=按量，20=按次）",
-            },
+            "count_way": _choice(
+                [{"const": "", "title": "使用默认行为"}, {"const": 10, "title": "按量"}, {"const": 20, "title": "按次"}],
+                type=["integer", "string"],
+                description="选择物料计量方式",
+            ),
             "material_payload": {
                 "type": "object",
                 "description": "新增或保存物料时提交的完整物料对象（非空 JSON 对象）",
@@ -544,11 +532,10 @@ def build_coffee_tools(
                 "type": "object",
                 "description": "订单分页查询附加筛选条件对象（可选）",
             },
-            "order_operation": {
-                "type": "string",
-                "oneOf": _ORDER_OPERATION_OPTIONS,
-                "description": "选择单杯订单运维指令",
-            },
+            "order_operation": _choice(
+                _ORDER_OPERATION_OPTIONS, type="string",
+                description="选择单杯订单运维指令",
+            ),
             "otd_uuid": {
                 "type": "string",
                 "description": "单杯订单明细 UUID（otdUUID）",
@@ -570,11 +557,11 @@ def build_coffee_tools(
                 "type": "string",
                 "description": "设备序列号 SN（可选，留空自动补全）",
             },
-            "status": {
-                "type": "integer",
-                "oneOf": _IMAGE_STATUS_OPTIONS,
-                "description": "选择拉花图片启停状态（查询时留空表示不筛选，新增时默认启用）",
-            },
+            "status": _choice(
+                [{"const": "", "title": "使用默认行为"}, *_IMAGE_STATUS_OPTIONS],
+                type=["integer", "string"],
+                description="选择拉花图片启停状态（默认查询全部，新增时默认启用）",
+            ),
             "start_time": {
                 "type": "string",
                 "description": "图库查询起始时间（可选，如 YYYY-MM-DD HH:MM:SS）",

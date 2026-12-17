@@ -69,7 +69,7 @@ class CoffeePlugin:
         self._namespace = namespace.strip("/") or "qarmbot_armcafe"
 
         self._poll_interval_s = max(0.5, float(cfg.get("poll_interval_s", 3.0) or 3.0))
-        self._menu_poll_interval_s = max(0.5, float(cfg.get("menu_poll_interval_s", 30.0) or 30.0))
+        self._menu_poll_interval_s = max(0.5, float(cfg.get("menu_poll_interval_s", 5.0) or 5.0))
         self._order_poll_interval_s = max(1.0, float(cfg.get("order_poll_interval_s", 2.0) or 2.0))
         self._order_timeout_s = max(10.0, float(cfg.get("order_timeout_s", 600.0) or 600.0))
         self._max_cups_per_order = max(1, min(10, int(cfg.get("max_cups_per_order", 10) or 10)))

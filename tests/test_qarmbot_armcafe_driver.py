@@ -168,8 +168,13 @@ def test_driver_yaml_and_tool_schemas_contract():
     assert ops_schema["properties"]["ops_password"].get("format") == "password"
     for removed_key in ("equipment_id", "corp_uuid", "lang"):
         assert removed_key not in ops_schema["properties"]
-    for dropdown_key in ("operation", "door_action", "order_operation", "status"):
-        assert "oneOf" in ops_schema["properties"][dropdown_key]
+    for schema, fields in (
+        (maker_schema, ("count", "state", "include_sub_corp")),
+        (ops_schema, ("operation", "door_action", "order_operation", "status", "is_welcome", "count_way")),
+    ):
+        for field in fields:
+            prop = schema["properties"][field]
+            assert prop["enum"] == [option["const"] for option in prop["oneOf"]]
     assert "confirm" not in ops_schema["properties"]
     assert "confirm_force_close" not in ops_schema["properties"]
     assert "operation" in ops_schema["x-action-params"]["operate"]["params"]
@@ -696,7 +701,7 @@ def test_dynamic_menu_oneof_dropdown_zero_network_io():
     coffee = CoffeePlugin(cfg, client=client, notify=lambda *_: None)
     bundle = DriverBundle([coffee])
     try:
-        # Before menu sync: no examples/oneOf yet, and get_tools() performs zero network I/O.
+        # Before menu sync: render a placeholder dropdown with zero network I/O.
         tools_before = {t["name"]: t for t in bundle.get_all_tools()}
         assert "make_config_id" not in tools_before["coffee_maker"]["inputSchema"]["properties"]
         for prop in (
@@ -705,8 +710,8 @@ def test_dynamic_menu_oneof_dropdown_zero_network_io():
             tools_before["coffee_ops"]["inputSchema"]["properties"]["incafe_make_config_id"],
         ):
             assert "examples" not in prop
-            assert "oneOf" not in prop
-            assert "anyOf" not in prop
+            assert prop["enum"] == [""]
+            assert prop["oneOf"] == [{"const": "", "title": "暂无可选饮品"}]
         assert len(calls) == 0
 
         # Refresh menu via coffee_menu.status (syncs on-sale + off-sale for full menu dropdown).
@@ -729,12 +734,14 @@ def test_dynamic_menu_oneof_dropdown_zero_network_io():
         name_oneof = name_prop["oneOf"]
         ops_name_oneof = ops_name_prop["oneOf"]
         try_make_oneof = try_make_prop["oneOf"]
-        assert [o["const"] for o in name_oneof] == ["郁金香拿铁", "冰美式"]
-        assert [o["const"] for o in ops_name_oneof] == ["郁金香拿铁", "冰美式", "季节限定摩卡"]
-        assert [o["const"] for o in try_make_oneof] == [3124, 3125]
-        assert "18.5" in name_oneof[0]["title"]
-        assert "[已下架]" not in ops_name_oneof[0]["title"]
-        assert "[已下架]" in ops_name_oneof[2]["title"]
+        assert name_prop["enum"] == [o["const"] for o in name_oneof] == ["", "郁金香拿铁", "冰美式"]
+        assert ops_name_prop["enum"] == [o["const"] for o in ops_name_oneof] == ["", "郁金香拿铁", "冰美式", "季节限定摩卡"]
+        assert try_make_prop["enum"] == [o["const"] for o in try_make_oneof] == ["", 3124, 3125]
+        assert "18.5" in name_oneof[1]["title"]
+        assert "[已下架]" not in ops_name_oneof[1]["title"]
+        assert "[已下架]" in ops_name_oneof[3]["title"]
+        batch_item = tools_after["coffee_maker"]["inputSchema"]["properties"]["items"]["items"]
+        assert batch_item["properties"]["goodsName"]["enum"] == name_prop["enum"]
     finally:
         coffee.stop()
 
