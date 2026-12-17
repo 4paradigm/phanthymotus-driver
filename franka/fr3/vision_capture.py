@@ -1,14 +1,12 @@
 """Archive JPEG and silent H.264 MP4 from an existing FR3 RGB route."""
 
 from contextlib import contextmanager
+from ipaddress import ip_address
 from dataclasses import dataclass
 from datetime import datetime
-import json
 import logging
-import math
 import os
 from pathlib import Path
-import select
 import shutil
 import ssl
 import subprocess
@@ -19,7 +17,9 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 
 from common.snapshot_archive import (
-    RecordingSlot, acp_notify, build_channel_path, error, publish_file, terminate_process, write_file_atomic,
+    Frame, RecordingSlot, acp_notify, build_channel_path, error, finish_encoder,
+    mjpeg_h264_command, probe_silent_h264, publish_file, save_photo, terminate_process,
+    write_encoder_frame,
 )
 
 LOG = logging.getLogger(__name__)
@@ -96,6 +96,27 @@ class JpegFrames:
         if self._cancel.is_set():
             raise RuntimeError("Capture cancelled")
         self._check_source()
+
+
+@dataclass
+class FreshPhoto:
+    """Adapt the FR3 request's fresh-frame stream to the archive interface."""
+
+    frames: JpegFrames
+    captured_at: str = ""
+
+    def take_frame(self):
+        import cv2
+        import numpy as np
+
+        frame = self.frames.next(0, time.monotonic() + FIRST_FRAME_S)
+        if frame is None:
+            raise RuntimeError("No fresh RGB JPEG received after the request")
+        _, received, data = frame
+        self.captured_at = timestamp()
+        if cv2.imdecode(np.frombuffer(data, dtype=np.uint8), cv2.IMREAD_COLOR) is None:
+            raise RuntimeError("Invalid JPEG from selected RGB camera")
+        return Frame(data, time.monotonic() - received)
 
 
 class VisionCapturePlugin:
@@ -239,27 +260,24 @@ class VisionCapturePlugin:
             cancel = self._photo = threading.Event()
 
         try:
-            import cv2
-            import numpy as np
-
             with self._subscribe(source, cancel) as frames:
-                frame = frames.next(0, time.monotonic() + FIRST_FRAME_S)
-                if frame is None:
-                    raise RuntimeError("No fresh RGB JPEG received after the request")
-                _, received, data = frame
-                captured_at = timestamp()
-            if cv2.imdecode(np.frombuffer(data, dtype=np.uint8), cv2.IMREAD_COLOR) is None:
-                raise RuntimeError("Invalid JPEG from selected RGB camera")
-            path = self._destination("photos", "IMG", ".jpg")
-            @contextmanager
-            def publish_guard():
-                with self._lock:
-                    frames.check()
-                    yield
+                @contextmanager
+                def publish_guard():
+                    with self._lock:
+                        frames.check()
+                        yield
 
-            write_file_atomic(path, data, publish_guard=publish_guard)
-            return {**self._media(path, source, "photo", captured_at),
-                    "frame_age_s": round(time.monotonic() - received, 3)}
+                photo = FreshPhoto(frames)
+                result = save_photo(photo, self._output, publish_guard=publish_guard)
+
+            if result["ok"]:
+                result.update(source=source.public(), captured_at=photo.captured_at)
+                path = Path(result["file_path"])
+                if path.is_relative_to(DATA_ROOT):
+                    result["channel_reply_path"] = build_channel_path(path, DATA_ROOT, channel_root="/work/resource")
+                else:
+                    result.pop("channel_reply_path")
+            return result
         except Exception as exc:
             return error("CAPTURE_FAILED", str(exc))
         finally:
@@ -326,48 +344,28 @@ class VisionCapturePlugin:
             if frame is None:
                 raise RuntimeError("No fresh RGB JPEG available for recording")
             captured_at = timestamp()
-            process = subprocess.Popen(self._ffmpeg_command(temporary, session.duration_s),
+            process = subprocess.Popen(mjpeg_h264_command(temporary, session.duration_s, self._fps),
                                        stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
                                        stderr=errors, bufsize=0)
             session.set_process(process)
             try:
                 os.set_blocking(process.stdin.fileno(), False)
                 written = self._feed_encoder(process, frames, frame, session, source)
-                process.stdin.close()
-                end = time.monotonic() + 10
-                while process.poll() is None:
-                    if session.cancel_event.wait(0.1):
-                        raise RuntimeError("Video recording was cancelled")
-                    if time.monotonic() >= end:
-                        raise RuntimeError("ffmpeg finalization timed out")
-                if process.returncode:
-                    errors.seek(0)
-                    detail = errors.read(1024).decode("utf-8", "replace").strip()
-                    raise RuntimeError(detail or "ffmpeg failed to create MP4")
+                finish_encoder(process, errors, session.cancel_event)
             finally:
                 terminate_process(process)
                 session.set_process(None)
-        duration = self._probe(temporary, session.duration_s)
+        duration = probe_silent_h264(temporary, session.duration_s, self._fps)
         with temporary.open("rb+") as stream:
             os.fsync(stream.fileno())
         return {"captured_at": captured_at, "duration_s": duration, "frames": written}
-
-    def _ffmpeg_command(self, path, duration):
-        filters = ("scale=out_range=tv,pad=ceil(iw/2)*2:ceil(ih/2)*2,"
-                   f"setpts=PTS-STARTPTS,fps={self._fps},tpad=stop_mode=clone:stop=-1")
-        return ["ffmpeg", "-hide_banner", "-nostdin", "-y", "-v", "error", "-xerror",
-                "-use_wallclock_as_timestamps", "1", "-f", "mjpeg", "-probesize", "32",
-                "-analyzeduration", "0", "-framerate", str(self._fps), "-i", "pipe:0",
-                "-an", "-c:v", "libx264", "-preset", "ultrafast", "-threads", "2",
-                "-vf", filters, "-frames:v", str(self._fps * duration),
-                "-pix_fmt", "yuv420p", "-color_range", "tv", "-movflags", "+faststart", str(path)]
 
     def _feed_encoder(self, process, frames, frame, session, source):
         started = time.monotonic()
         deadline = started + session.duration_s
         max_gap = min(MAX_FRAME_AGE_S, max(0.5, 3 / (source.fps or self._fps)))
         last_written = frame
-        self._write_frame(process, frame[2], session.cancel_event)
+        write_encoder_frame(process, frame[2], session.cancel_event)
         count = 1
         next_write = started + 1 / self._fps
         # Monitor the input at the camera's rate, even for a low output fps.
@@ -382,7 +380,7 @@ class VisionCapturePlugin:
             frame = next_frame
             now = time.monotonic()
             if next_write <= now < deadline:
-                self._write_frame(process, frame[2], session.cancel_event)
+                write_encoder_frame(process, frame[2], session.cancel_event)
                 count += 1
                 last_written = frame
                 next_write = started + (int((now - started) * self._fps) + 1) / self._fps
@@ -392,42 +390,8 @@ class VisionCapturePlugin:
         if count < min(2, self._fps * session.duration_s):
             raise RuntimeError("Not enough fresh RGB frames to record video")
         # The MJPEG demuxer needs the next image boundary to flush its final packet.
-        self._write_frame(process, last_written[2], session.cancel_event)
+        write_encoder_frame(process, last_written[2], session.cancel_event)
         return count
-
-    @staticmethod
-    def _write_frame(process, data, cancel):
-        pending = memoryview(data)
-        deadline = time.monotonic() + 3
-        while pending:
-            if cancel.is_set():
-                raise RuntimeError("Video recording was cancelled")
-            if process.poll() is not None or time.monotonic() >= deadline:
-                raise RuntimeError("ffmpeg stopped accepting RGB frames")
-            if select.select([], [process.stdin], [], 0.1)[1]:
-                try:
-                    pending = pending[os.write(process.stdin.fileno(), pending):]
-                except BlockingIOError:
-                    continue
-
-    def _probe(self, file, requested):
-        metadata = json.loads(subprocess.check_output(
-            ["ffprobe", "-v", "error", "-show_entries",
-             "format=duration:stream=codec_name,codec_type,width,height,duration,nb_frames",
-             "-of", "json", str(file)], stderr=subprocess.PIPE, timeout=5))
-        streams = metadata.get("streams", [])
-        if len(streams) != 1 or streams[0].get("codec_type") != "video":
-            raise RuntimeError("Expected a single video stream without audio")
-        stream = streams[0]
-        duration = float(metadata["format"]["duration"])
-        stream_duration = float(stream["duration"])
-        if (stream["codec_name"] != "h264" or min(stream["width"], stream["height"]) <= 0
-                or not math.isfinite(duration) or not math.isfinite(stream_duration)
-                or abs(duration - requested) > 0.001
-                or abs(stream_duration - requested) > 0.001
-                or int(stream["nb_frames"]) != self._fps * requested):
-            raise RuntimeError("Encoded MP4 has invalid codec, dimensions, duration or frame count")
-        return duration
 
     @staticmethod
     def _encoder_available():
@@ -435,19 +399,27 @@ class VisionCapturePlugin:
 
     @staticmethod
     def _notify_core(action_id, status, result):
-        url = os.environ.get("AGENT_CORE_URL", "https://phanthy-motus:15678").rstrip("/")
+        url = os.environ.get("AGENT_CORE_URL") or "https://localhost:15678"
         host = urlsplit(url)
-        if host.scheme != "https":
-            raise ValueError("FR3 ACP requires HTTPS")
+        loopback = host.hostname == "localhost"
+        if host.hostname and not loopback:
+            try:
+                loopback = ip_address(host.hostname).is_loopback
+            except ValueError:
+                pass
+        if host.scheme != "https" and not (host.scheme == "http" and loopback):
+            raise ValueError("FR3 ACP requires HTTPS except on loopback")
+
         ca = os.environ.get("AGENT_CORE_CA_CERT")
-        if not ca:
-            raise RuntimeError("AGENT_CORE_CA_CERT is required for FR3 ACP")
-        context = ssl.create_default_context(cafile=ca)
-        if host.hostname in {"phanthy-motus", "localhost", "127.0.0.1", "::1"}:
-            # Fleet-local self-signed certs may lack a SAN; verify the mounted CA.
-            context.check_hostname = False
+        context = None
+        if host.scheme == "https" and ca:
+            context = ssl.create_default_context(cafile=ca)
+            if loopback or host.hostname == "phanthy-motus":
+                # Fleet-local self-signed certs may lack a SAN; verify the mounted CA.
+                context.check_hostname = False
         return acp_notify(action_id, status, result, VisionCapturePlugin.PREFIX,
-                          retries=2, verify_ack=True, url=url, context=context)
+                          retries=2, verify_ack=True, url=url, context=context,
+                          hostname_whitelist=(host.hostname,) if loopback else ())
 
     def _deliver_terminal(self, action_id, status, result):
         try:
@@ -464,10 +436,7 @@ class VisionCapturePlugin:
             session = self._recorder.active
             if session is None:
                 return {"ok": True, "state": "idle"}
-        result = self._recorder.stop(action_id=session.action_id)
-        if stop:
-            result["state"] = "idle"
-        return result
+        return self._recorder.stop(action_id=session.action_id)
 
     def stop(self):
         return self._interrupt(stop=True)

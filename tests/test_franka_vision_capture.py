@@ -109,6 +109,9 @@ def test_selects_existing_rgb_and_saves_a_real_jpeg(capture, jpeg, monkeypatch):
     assert saved["ok"]
     photo = card.dispatch("capture_photo", {"external_instance_id": ""})
     assert photo["ok"] and photo["source"]["external_instance_id"] == "wrist"
+    assert photo["state"] == "captured"
+    assert photo["filename"] == Path(photo["file_path"]).name
+    assert photo["mime"] == "image/jpeg" and photo["size"] == len(jpeg)
     override = card.dispatch("capture_photo", {"external_instance_id": "overhead"})
     assert override["ok"] and override["source"]["external_instance_id"] == "overhead"
     assert card.dispatch("info", {})["source"]["external_instance_id"] == "wrist"
@@ -187,6 +190,36 @@ def test_cancel_wins_before_publish_and_releases_gate(capture, monkeypatch, tmp_
     assert cancelled[0]["state"] == "idle"
     assert not list(tmp_path.rglob("*.mp4"))
     assert card.dispatch("info", {})["state"] == "ready"
+
+
+def test_recording_reserves_its_source_and_rebind_blocks_publish(capture, monkeypatch, tmp_path):
+    card, camera, notify = capture
+    entered = threading.Event()
+    release = threading.Event()
+    wrist = route("wrist")
+    overhead = route("overhead")
+    camera.rgb_sources.return_value = {"wrist": wrist, "overhead": overhead}
+
+    def fake_encode(session, source, temporary):
+        temporary.parent.mkdir()
+        temporary.write_bytes(b"encoded")
+        entered.set()
+        assert release.wait(3)
+        return {"captured_at": "test", "duration_s": 1, "frames": 1}
+
+    monkeypatch.setattr(card, "_encode", fake_encode)
+    monkeypatch.setattr(card, "_encoder_available", lambda: True)
+    take = card.dispatch("record_video", {"duration_s": 1, "external_instance_id": "wrist"})
+    try:
+        assert entered.wait(2)
+        refused = card.dispatch("capture_photo", {"external_instance_id": "overhead"})
+        assert refused["code"] == "RECORD_IN_PROGRESS"
+        camera.rgb_sources.return_value = {"wrist": route("wrist"), "overhead": overhead}
+    finally:
+        release.set()
+    status, result = wait_terminal(card, notify, take)
+    assert status == "error" and result["code"] == "RECORD_FAILED"
+    assert not list(tmp_path.rglob("*.mp4"))
 
 
 def test_already_removed_temporary_file_preserves_published_video(capture, monkeypatch):
@@ -296,6 +329,58 @@ def test_tls_keeps_ca_verification_and_checks_ack(monkeypatch):
     send.side_effect = lambda *a, **k: io.BytesIO(ack)
     assert not media.VisionCapturePlugin._notify_core("another-id", "completed", {})
     assert send.call_count == 3
+
+
+@pytest.mark.parametrize("url", [None, "http://127.0.0.1:15678", "https://core.example:15678"])
+def test_legacy_acp_uses_default_transport_without_ca(monkeypatch, url):
+    from io import BytesIO
+
+    monkeypatch.delenv("AGENT_CORE_CA_CERT", raising=False)
+    monkeypatch.delenv("AGENT_CORE_URL", raising=False)
+    if url:
+        monkeypatch.setenv("AGENT_CORE_URL", url)
+    send = Mock(return_value=BytesIO(b'{"ok": true, "action_id": "legacy"}'))
+    monkeypatch.setattr(archive.urllib.request, "urlopen", send)
+
+    assert media.VisionCapturePlugin._notify_core("legacy", "completed", {})
+    request = send.call_args.args[0]
+    assert request.full_url == (url or "https://localhost:15678") + "/api/acp/complete"
+    context = send.call_args.kwargs["context"]
+    assert context.verify_mode == (ssl.CERT_NONE if url is None else ssl.CERT_REQUIRED)
+
+
+def test_acp_rejects_cleartext_remote_core(monkeypatch):
+    monkeypatch.setenv("AGENT_CORE_URL", "http://core.example:15678")
+    with pytest.raises(ValueError, match="requires HTTPS"):
+        media.VisionCapturePlugin._notify_core("take", "completed", {})
+
+
+def test_stop_reports_stopping_until_the_recording_worker_exits(capture, monkeypatch, tmp_path):
+    card, _, notify = capture
+    entered = threading.Event()
+    release = threading.Event()
+
+    def blocked_encoder(session, source, temporary):
+        temporary.parent.mkdir()
+        temporary.write_bytes(b"unfinished")
+        entered.set()
+        assert release.wait(3)
+        return {"captured_at": "test", "duration_s": 1, "frames": 1}
+
+    monkeypatch.setattr(card, "_encode", blocked_encoder)
+    monkeypatch.setattr(card, "_encoder_available", lambda: True)
+    monkeypatch.setattr(card._recorder, "_join_timeout_s", 0.01)
+    take = card.dispatch("record_video", {"duration_s": 1})
+    try:
+        assert entered.wait(2)
+        assert card.stop() == {"ok": True, "state": "stopping", "action_id": take["action_id"]}
+        assert list(tmp_path.rglob(".*.mp4"))
+        notify.assert_not_called()
+    finally:
+        release.set()
+    assert wait_terminal(card, notify, take)[0] == "cancelled"
+    assert card.stop() == {"ok": True, "state": "idle"}
+    assert not list(tmp_path.rglob("*.mp4"))
 
 
 def test_stop_disables_capture_while_the_photo_drains(capture):
