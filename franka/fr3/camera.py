@@ -129,6 +129,12 @@ class ExtCameraPlugin:
         )]
         return result
 
+    def configured_rgb_instances(self):
+        """RGB instances available for configuration, including stopped routes."""
+        with self._lock:
+            return sorted(instance for instance, cfg in self._instance_configs.items()
+                          if cfg["channel"] == "rgb")
+
     def rgb_sources(self):
         """Read the existing RGB routes without starting or reconfiguring a camera."""
         with self._lock:

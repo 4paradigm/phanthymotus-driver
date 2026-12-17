@@ -28,6 +28,7 @@ DATA_ROOT = Path("/opt/phanthy-motus/data")
 DEFAULT_OUTPUT = DATA_ROOT / "vision_capture/franka/fr3"
 FIRST_FRAME_S = 5.0
 MAX_FRAME_AGE_S = 3.0
+AUTO_SOURCE = "@auto"
 
 
 def timestamp():
@@ -132,8 +133,14 @@ class VisionCapturePlugin:
             "stop": ([], "停止本卡并取消未完成的拍摄，保留原相机流"),
         }
         camera = {"type": "string", "enum": ["external"], "default": "external"}
-        instance = {"type": "string", "default": "",
-                    "description": "仅本次换机位时填写 RGB ext_camera 的 instance_id，留空沿用卡片选源。"}
+        choices = [{"const": instance, "title": instance}
+                   for instance in self._camera.configured_rgb_instances()]
+        instance = {
+            "type": "string", "default": "",
+            "enum": ["", *(choice["const"] for choice in choices)],
+            "oneOf": [{"const": "", "title": "沿用默认相机"}, *choices],
+            "description": "仅用于这一次拍照或录像。",
+        }
         return [{
             "name": self.PREFIX, "type": "actuator", "multiInstance": False,
             "description": "Save a fresh FR3 RGB JPEG or a silent H.264 MP4 from an active ext_camera.",
@@ -152,8 +159,9 @@ class VisionCapturePlugin:
             },
             "configSchema": {"type": "object", "properties": {
                 "external_instance_id": {
-                    **instance, "scope": "instance", "title": "默认 RGB 相机",
-                    "description": "输入已运行的 RGB ext_camera 实例 ID。仅一路可用时可留空。",
+                    "type": "string", "default": AUTO_SOURCE, "scope": "instance", "title": "默认 RGB 相机",
+                    "oneOf": [{"const": AUTO_SOURCE, "title": "自动选择（仅一路 RGB 可用时）"}, *choices],
+                    "description": "从已配置的 RGB 相机中选择。列表无机位时，先启动 RGB ext_camera 并刷新设备。",
                 },
             }},
         }]
@@ -168,9 +176,10 @@ class VisionCapturePlugin:
     def _select(self, args):
         if args.get("camera", "external") != "external":
             raise ValueError("FR3 vision_capture requires an external RGB camera")
-        instance = args.get("external_instance_id", self._instance)
+        instance = args.get("external_instance_id", "")
         if not isinstance(instance, str):
             raise ValueError("external_instance_id must be a string")
+        instance = instance or self._instance
         sources = self._camera.rgb_sources()
         if not instance and len(sources) > 1:
             raise ValueError("Multiple RGB cameras are running; specify external_instance_id")
@@ -523,6 +532,8 @@ class VisionCapturePlugin:
                 instance = args.get("external_instance_id", self._instance)
                 if args.get("camera", "external") != "external" or not isinstance(instance, str):
                     return failure("INVALID_CAMERA", "Invalid camera configuration")
+                if instance == AUTO_SOURCE:
+                    instance = ""
                 if self._recorder.active is not None and instance != self._instance:
                     return failure("RECORD_IN_PROGRESS", "Finish recording before changing the source")
                 self._instance = instance
