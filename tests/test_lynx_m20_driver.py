@@ -621,7 +621,7 @@ class LynxM20LidarDeploymentTests(unittest.TestCase):
         front, rear, stop, node = Mock(), Mock(), Mock(), Mock()
         front.publish.side_effect = [RuntimeError(), None]
         node.create_publisher.side_effect = [front, rear]
-        lanes = [(Mock(), name, "std_msgs/msg/UInt8MultiArray", 1, SimpleNamespace(value=False))
+        lanes = [(Mock(), name, "std_msgs/msg/UInt8MultiArray", 1, None, SimpleNamespace(value=False))
                  for name in ("front", "rear")]
         stop.is_set.side_effect = [False, False, True]
         errors = []
