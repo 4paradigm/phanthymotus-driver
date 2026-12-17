@@ -206,7 +206,7 @@ class LiveTeleopCardTests(unittest.TestCase):
         deadlines = []
         bus = self.card.executor.bus
         bus.forward_deadline = True
-        bus.publish = lambda *args, deadline_ns: deadlines.append(deadline_ns)
+        bus.publish = lambda *args, deadline_ns, rate_limit_rad_s: deadlines.append(deadline_ns)
         # The next GetAction starts at 500 ms and takes 390 ms. Feedback,
         # estop and authority continue to arrive even when later polls stall.
         self._live_tick(count=50)

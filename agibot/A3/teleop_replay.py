@@ -4,15 +4,15 @@ from collections import deque
 import math
 import time
 
-from .teleop_executor import ReferenceExecutor, ReferenceFrame
-from .teleop_kinematics import ARM_REFERENCE_LIMIT_RAD_S, JOINT_NAMES, checked_joints
+from .teleop_executor import ReferenceExecutor, ReferenceFrame, reference_step_seconds
+from .teleop_kinematics import (ARM_REFERENCE_LIMIT_RAD_S, JOINT_NAMES, START_SPEED_RAD_S,
+                                TRACKING_SPEED_RAD_S, checked_joints)
 from .teleop_output import RobotReferenceBus
 from .teleop_trajectory import MAX_DURATION_NS, model_limits
 
 
 REPLAY_START_TOLERANCE = .05  # 起点差异的显示参考，回放从当前实测姿态低速接近。
-START_SPEED_RAD_S = .1
-REPLAY_SPEED_RAD_S = .5
+REPLAY_SPEED_RAD_S = TRACKING_SPEED_RAD_S
 ACCELERATED_REPLAY_SPEED_RAD_S = ARM_REFERENCE_LIMIT_RAD_S  # 仅实际倍率大于 1。
 MIN_SPEED_SCALE = .5
 MAX_SPEED_SCALE = 2.
@@ -207,6 +207,7 @@ class Replay:
         deadline = min(self._expires, feedback_deadline, gap_deadline)
         source = "gap" if deadline == gap_deadline else "feedback" if deadline == feedback_deadline else "timeout"
         index = self._index
+        limit = START_SPEED_RAD_S if index == 0 else self._speed_limit
         if self._end is not None:
             if now - self._end >= SETTLE_NS:
                 raise ValueError("replay_end_pose_timeout")
@@ -219,11 +220,11 @@ class Replay:
                 deadline, source = self._end + SETTLE_NS, "end_settle"
             position, advance = self._previous, False
         else:
-            dt = min(gap / 1e9, .02)
+            dt = reference_step_seconds(gap, self.bus)
             if index == 0:
                 # 从实测角度逐步过渡，起点确认后才启动录制时间轴。
                 target = self.frames[0][1]
-                position = _approach(self._previous, target, START_SPEED_RAD_S * dt)
+                position = _approach(self._previous, target, limit * dt)
                 advance = position == target and _distance(measured, target) <= SETTLE_TOLERANCE_RAD
                 if self._start_sent is not None:
                     if now - self._start_sent >= SETTLE_NS:
@@ -232,9 +233,10 @@ class Replay:
                         deadline, source = self._start_sent + SETTLE_NS, "start_settle"
                     advance = advance and feedback_ns > self._start_sent
             else:
-                index, position, advance = self._waypoint(gap, self._speed_limit * dt)
+                index, position, advance = self._waypoint(gap, limit * dt)
 
-        frame = ReferenceFrame(JOINT_NAMES, position, ZERO, ZERO, index, now, deadline, offline=False)
+        frame = ReferenceFrame(JOINT_NAMES, position, ZERO, ZERO, index, now, deadline,
+                               offline=False, rate_limit_rad_s=limit)
         self.bus.record(self._owner, frame)
         self._writes.append((now, self.clock(), deadline, source, index))
         self._index = index

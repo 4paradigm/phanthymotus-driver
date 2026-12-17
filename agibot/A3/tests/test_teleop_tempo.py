@@ -3,8 +3,10 @@
 from pathlib import Path
 import sys
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+from agibot.A3 import teleop_bridge
 from agibot.A3.teleop_replay import Replay, recording_speed_bounds
 from agibot.A3.tests.test_teleop_replay import ReplayFixture, pose
 
@@ -53,6 +55,54 @@ class ReplayTempoTest(ReplayFixture):
         self.tick()
         self.tick()
         self.assertAlmostEqual(self.writes[-1][0], .005)
+
+    def test_bridge_receives_approach_then_effective_replay_limit(self):
+        limits = []
+        def send(*args, deadline_ns, rate_limit_rad_s):
+            limits.append(rate_limit_rad_s)
+            self.publish(*args)
+        self.bus.forward_deadline = True
+        self.bus.publish = send
+        for speed, step, expected in ((.5, .005, .5), (1., .005, .5), (2., .005, 2.), (2., .02, .5)):
+            with self.subTest(requested=speed, step=step):
+                limits.clear()
+                self.start(line(count=4, step=step), speed)
+                self.tick(measured=pose(-.002))
+                self.tick()
+                self.tick()
+                self.assertEqual(limits, [.1, .1, expected])
+                self.replay.stop()
+
+    def test_saturated_ramp_recovers_from_late_wakeups_without_missing_deadline(self):
+        # Simulate IPC compression and 100 us of extra wait at each busy tick.
+        rate = teleop_bridge._ReferenceRate()
+        now = self.now
+        lags, waits = [], []
+        def sleep(seconds):
+            nonlocal now
+            now += round(seconds * 1e9) + 100_000
+        def send(names, positions, velocities, efforts, *, deadline_ns, rate_limit_rad_s):
+            nonlocal now
+            now = max(now, self.now + (3_000_000 if not lags else 100_000))
+            rate.check(positions, deadline_ns, rate_limit_rad_s)
+            lags.append(now - self.now)
+            waits.append(rate.wait_ns)
+            # Feedback can reach the scheduler a few ticks later.
+            if len(lags) > 2:
+                self.bus.rate_wait_ns = waits[-3]
+            self.publish(names, positions, velocities, efforts)
+        self.bus.forward_deadline = True
+        self.bus.publish = send
+        self.start(line(count=400, step=.005))
+        with patch.object(teleop_bridge.time, "monotonic_ns", side_effect=lambda: now), \
+                patch.object(teleop_bridge.time, "sleep", side_effect=sleep):
+            for _ in range(450):
+                if self.tick() == "replay_completed":
+                    break
+        self.assertEqual(self.replay.reason, "replay_completed")
+        self.assertEqual(self.writes[-1], pose(2.))
+        self.assertLessEqual(rate.peak, .5)
+        self.assertLess(max(lags), 10_000_000)
 
     def test_double_speed_resamples_straight_lines_but_preserves_reversals_and_corners(self):
         # The straight path reaches 2 rad/s. A small third-axis motion must not hide a corner.

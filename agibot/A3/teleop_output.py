@@ -117,6 +117,29 @@ def decode_motion(response):
     return None
 
 
+ESTOP_AGE_NS = 500_000_000
+
+
+def emergency_state(payload):
+    # Require the three stop switches explicitly. Protobuf adapters must
+    # materialize default bool fields via the message API, not assume an
+    # omitted field in an arbitrary JSON object means false.
+    active = None
+    data = payload.get("data") if isinstance(payload, dict) else None
+    if isinstance(data, dict):
+        keys = ("wired_emergency_stop", "wireless_emergency_stop", "software_emergency_stop")
+        switches = [data.get(name) for name in keys]
+        alarms = [value for name, value in data.items() if name.endswith("_alarm")]
+        if any(value is True for value in (*switches, *alarms)) or data.get("active") is True:
+            active = True
+        elif all(type(value) is bool for value in switches):
+            if (all(type(value) is bool and not value for value in alarms)
+                    and data.get("reason") == "Reason_UNDEFINED"
+                    and data.get("active", False) is False):
+                active = False
+    return active
+
+
 class ControlStateCache:
     """Receive real observations with separate immutable source deadlines.
 
@@ -153,24 +176,8 @@ class ControlStateCache:
             self._update("mode", decode_motion(response), received_ns)
 
     def update_estop(self, payload, *, received_ns):
-        # Require the three stop switches explicitly. Protobuf adapters must
-        # materialize default bool fields via the message API, not assume an
-        # omitted field in an arbitrary JSON object means false.
         with self.lock:
-            active = None
-            data = payload.get("data") if isinstance(payload, dict) else None
-            if isinstance(data, dict):
-                keys = ("wired_emergency_stop", "wireless_emergency_stop", "software_emergency_stop")
-                switches = [data.get(name) for name in keys]
-                alarms = [value for name, value in data.items() if name.endswith("_alarm")]
-                if any(value is True for value in (*switches, *alarms)) or data.get("active") is True:
-                    active = True
-                elif all(type(value) is bool for value in switches):
-                    if (all(type(value) is bool and not value for value in alarms)
-                            and data.get("reason") == "Reason_UNDEFINED"
-                            and data.get("active", False) is False):
-                        active = False
-            self._update("estop", active, received_ns)
+            self._update("estop", emergency_state(payload), received_ns)
 
     def update_authority(self, *, motion_player_stopped, received_ns):
         """Record only real MDU samples. Reads and external traffic cannot renew them."""
@@ -202,7 +209,8 @@ class ControlStateCache:
             if now >= mode_deadline:
                 values["mode"] = None
             # Renewals cannot extend a reference already in the bridge queue.
-            deadline = min(authority_deadline, mode_deadline)
+            estop_deadline = self.samples.get("estop", (None, 0))[1] + self.max_ages["estop"]
+            deadline = min(authority_deadline, mode_deadline, estop_deadline)
             return ControlObservation(self.clock_id, min(stamps), values["mode"], values["estop"],
                 external_writer_absent, stopped, "manager_stop_ack+56444_probe+live_arm_monitor", deadline)
 
@@ -277,6 +285,7 @@ class RobotReferenceBus:
         self.owner = None
         self.transmitted = False
         self.last_stop = None
+        self.rate_wait_ns = 0
         self.fault = None
 
     def _check(self):
@@ -303,6 +312,7 @@ class RobotReferenceBus:
             except Exception:
                 self.lease.release()
                 raise
+            self.rate_wait_ns = 0
             self.owner = secrets.token_hex(16)
             self.transmitted = False
             return self.owner
@@ -327,7 +337,8 @@ class RobotReferenceBus:
             # A publisher may send before raising; mark possible activity first.
             self.transmitted = True
             try:
-                kwargs = {"deadline_ns": deadline} if self.forward_deadline else {}
+                kwargs = ({"deadline_ns": deadline, "rate_limit_rad_s": frame.rate_limit_rad_s}
+                          if self.forward_deadline else {})
                 self.publish(JOINT_NAMES, q, (0.,)*14, (0.,)*14, **kwargs)
             except Exception:
                 self.fault = "arm_write_result_unknown"

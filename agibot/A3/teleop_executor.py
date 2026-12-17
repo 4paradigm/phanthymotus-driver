@@ -10,7 +10,8 @@ import threading
 import time
 
 from common.teleop_contract import MAX_INPUT_AGE_NS
-from .teleop_kinematics import ARM_REFERENCE_LIMIT_RAD_S, JOINT_NAMES, MODEL_SHA256, checked_joints, load_arm_model
+from .teleop_kinematics import (ARM_REFERENCE_LIMIT_RAD_S, JOINT_NAMES, MODEL_SHA256,
+                                TRACKING_SPEED_RAD_S, checked_joints, load_arm_model)
 from .teleop_session import IK_BUDGET_NS, TRACKING_FEEDBACK_AGE_NS, IntentToken
 from .teleop_trace import TimingTrace
 
@@ -54,6 +55,17 @@ class ReferenceFrame:
     emitted_ns: int
     deadline_ns: int
     offline: bool = True
+    rate_limit_rad_s: float = TRACKING_SPEED_RAD_S
+
+
+def reference_step_seconds(gap_ns, bus):
+    # Sleep overshoot on long, saturated ramps can build a queue at the
+    # publisher. Above half a scheduler period, recover up to 10% of one
+    # step at a time. Never grant extra distance or extend a deadline.
+    step_ns = min(gap_ns, 20_000_000)
+    lag = getattr(bus, "rate_wait_ns", 0)
+    excess = max(0, lag - OfflineExecutor.PERIOD_NS // 2)
+    return (step_ns - min(excess, step_ns // 10)) / 1e9
 
 
 class OfflineBus:
@@ -91,7 +103,7 @@ class OfflineExecutor:
     INPUT_AGE_NS = MAX_INPUT_AGE_NS
     FIRST_TARGET_WAIT_NS = IK_BUDGET_NS
 
-    def __init__(self, bus, *, clock=time.monotonic_ns, velocity=.5, smoothing_sec=.12,
+    def __init__(self, bus, *, clock=time.monotonic_ns, velocity=TRACKING_SPEED_RAD_S, smoothing_sec=.12,
                  gap_policy="halt", trace=None):
         from .teleop_output import RobotReferenceBus
         if not isinstance(bus, (OfflineBus, RobotReferenceBus)):
@@ -103,6 +115,8 @@ class OfflineExecutor:
         if not bus.offline and gap_policy != "halt":
             raise ValueError("record_gap_policy_is_preview_only")
         if type(velocity) not in (int, float) or not 0 < velocity <= ARM_REFERENCE_LIMIT_RAD_S:
+            raise ValueError("invalid_reference_velocity")
+        if not bus.offline and velocity > TRACKING_SPEED_RAD_S:
             raise ValueError("invalid_reference_velocity")
         if (type(smoothing_sec) not in (int, float) or not math.isfinite(smoothing_sec)
                 or not 0 < smoothing_sec <= 1.):
@@ -322,7 +336,7 @@ class OfflineExecutor:
                     return None
                 dt = min(gap/1e9, .02)
                 alpha = -math.expm1(-dt/self.smoothing_sec)
-                bound = self.velocity*dt
+                bound = self.velocity * reference_step_seconds(gap, self.bus)
                 values = tuple(p+max(-bound, min(bound, (q-p)*alpha))
                                for p, q in zip(self.reference, self.target.joints))
                 checked_joints(values, self.limits, "reference")

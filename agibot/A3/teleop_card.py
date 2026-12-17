@@ -12,7 +12,7 @@ import secrets
 import threading
 import time
 from .teleop_motion_player import EXTERNAL_QUIET_NS, MDU_ENV, mdu_address, require_closed_listener
-from .teleop_output import arm_output_lock_path
+from .teleop_output import ESTOP_AGE_NS, arm_output_lock_path
 from .teleop_trace import TimingTrace
 from .teleop_trajectory import Capture, DEFAULT_RECORDING_DIR, trajectory_store
 
@@ -342,7 +342,7 @@ class TeleopPreviewCard:
                     bridge = (self.bridge_factory or PreviewBridge)(live=True)
                     control_cache = ControlStateCache(
                         clock_id=self.clock_id, clock=self.clock,
-                        mode_age_ns=MODE_AGE_NS, estop_age_ns=500_000_000)
+                        mode_age_ns=MODE_AGE_NS, estop_age_ns=ESTOP_AGE_NS)
                     self.control_cache = control_cache
                     self.last_external_command_ns = None
                     self.live_started_ns = self.clock()
@@ -459,6 +459,9 @@ class TeleopPreviewCard:
             mapping = dict(zip(group["name"], group["position"]))
             return [mapping[name] for name in names]
         arm, waist = groups["arm"], groups["waist"]
+        lag = value.get("rate_wait_ns")
+        if self.executor and not self.executor.bus.offline and type(lag) is int and lag >= 0:
+            self.executor.bus.rate_wait_ns = lag
         # The oldest component limits the combined snapshot age.
         stamp = min(arm["received_ns"], waist["received_ns"])
         self.pipeline.update_feedback(ordered(arm, JOINT_NAMES),

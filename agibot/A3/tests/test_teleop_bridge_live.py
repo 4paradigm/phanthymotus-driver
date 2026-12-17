@@ -79,14 +79,14 @@ class LiveBridgeTest(unittest.TestCase):
         with patch.object(bridge.time, "monotonic_ns", side_effect=[0, 8_000_000, 10_000_000, 11_000_000]), \
                 patch.object(bridge.time, "sleep") as sleep:
             rate.check([0.], 30_000_000)
-            rate.check([.02], 30_000_000)
+            rate.check([.02], 30_000_000, rate_limit_rad_s=2.)
             sleep.assert_called_once_with(.002)
             self.assertEqual(rate.peak, 2.)
             with self.assertRaisesRegex(ValueError, "arm_command_rate_limit"):
-                rate.check([.04], 20_000_000)
+                rate.check([.04], 20_000_000, rate_limit_rad_s=2.)
         with patch.object(bridge.time, "monotonic_ns", side_effect=[12_000_000, 25_000_000]), \
                 patch.object(bridge.time, "sleep"), self.assertRaisesRegex(ValueError, "arm_command_expired"):
-            rate.check([.04], 25_000_000)
+            rate.check([.04], 25_000_000, rate_limit_rad_s=2.)
 
     def test_latest_state_precedes_all_input_edges(self):
         b = object.__new__(bridge.PreviewBridge)
@@ -119,11 +119,13 @@ class LiveBridgeTest(unittest.TestCase):
         b.live, b.children, b.closed, b.fault = True, [child, child], threading.Event(), None
         b.arm_write_lock = threading.Lock()
         with patch.object(bridge.time, "monotonic_ns", return_value=100):
-            b.send_arm_reference([], [], [], [], deadline_ns=101)
+            b.send_arm_reference([], [], [], [], deadline_ns=101, rate_limit_rad_s=.1)
             for deadline in (None, 99, 100, 101., True):
                 with self.assertRaisesRegex(ValueError, "arm_command_expired"):
-                    b.send_arm_reference([], [], [], [], deadline_ns=deadline)
-        self.assertEqual(json.loads(child.stdin.getvalue())["deadline_ns"], 101)
+                    b.send_arm_reference([], [], [], [], deadline_ns=deadline, rate_limit_rad_s=.5)
+        payload = json.loads(child.stdin.getvalue())
+        self.assertEqual(payload["deadline_ns"], 101)
+        self.assertEqual(payload["rate_limit_rad_s"], .1)
 
     def mock_ros(self):
         self.node, ros = Mock(), Mock()
@@ -158,6 +160,11 @@ class LiveBridgeTest(unittest.TestCase):
                 def start():
                     with patch.object(self.protocol, "sendall"):
                         self.report_mode(mode_event(100))
+                        self.report_estop = next(call.args[2] for call in self.node.create_subscription.call_args_list
+                                                 if "/emergency/" in call.args[1])
+                        self.clear_estop = {"data": {"wired_emergency_stop": False, "wireless_emergency_stop": False,
+                                                    "software_emergency_stop": False, "reason": "Reason_UNDEFINED"}}
+                        self.report_estop(self.clear_estop)
                 return SimpleNamespace(start=start)
             if target is bridge._poll_authority:
                 self.report_authority = kwargs["args"][2]
@@ -170,6 +177,7 @@ class LiveBridgeTest(unittest.TestCase):
         stream = io.StringIO("".join(json.dumps(cmd) + "\n" for cmd in sequence))
         with self.mock_ros(), patch.dict("os.environ", {bridge.MDU_ENV: "192.0.2.23"}), patch("common.logsafe.install"), \
                 patch.object(bridge, "subscribe_pnc_raw_monitor") as pnc, patch("sys.stdin", stream), \
+                patch.object(bridge, "decode_emergency", side_effect=lambda msg: msg), \
                 patch.object(bridge.threading, "Thread", thread), \
                 patch.object(bridge.time, "monotonic", side_effect=range(100)), \
                 patch.object(bridge.time, "monotonic_ns", return_value=100) as clock:
@@ -178,7 +186,64 @@ class LiveBridgeTest(unittest.TestCase):
 
     def command(self, deadline=300):
         return {"kind": "arm_command", "names": JOINT_NAMES, "positions": [0.] * 14,
-                "velocities": [0.] * 14, "efforts": [0.] * 14, "deadline_ns": deadline}
+                "velocities": [0.] * 14, "efforts": [0.] * 14, "deadline_ns": deadline,
+                "rate_limit_rad_s": .5}
+
+    def test_compressed_ipc_preserves_per_frame_rate_at_publication(self):
+        # A queued update arrives just 3.5 ms after the previous publish. Use
+        # the incoming frame's phase, even when changing phase on this tick.
+        for limit, delta in ((.1, .001), (.5, .005), (2., .02)):
+            second = dict(self.command(30_000_100), positions=[delta] * 14, rate_limit_rad_s=limit)
+            with self.subTest(limit=limit), self.arm_reader([
+                    self.command(), second, {"kind": "arm_stop", "seq": 9}]) as clock:
+                stamps = []
+                def publish(msg):
+                    stamps.append(clock.return_value)
+                    clock.return_value += 3_500_000
+                def wait(seconds):
+                    clock.return_value += round(seconds * 1e9)
+                self.node.create_publisher.return_value.publish = publish
+                with patch.object(bridge.time, "sleep", side_effect=wait), \
+                        patch.object(bridge.ArmSettle, "cut_and_wait", return_value=(True, 0.)):
+                    bridge.serve("robot_live", self.protocol)
+                self.assertEqual(stamps, [100, 10_000_100])
+                ack, = (e for e in self.events if e["kind"] == "arm_stop_ack")
+                self.assertEqual(ack["peak_reference_rad_s"], limit)
+                self.assertIsNone(ack["write_error"])
+
+    def test_missing_or_invalid_rate_latches_a_write_fault_before_first_publish(self):
+        for value in (..., None, True, "2", 0, 1., 2.1, float("nan"), float("inf")):
+            bad = self.command()
+            if value is ...:
+                del bad["rate_limit_rad_s"]
+            else:
+                bad["rate_limit_rad_s"] = value
+            with self.subTest(rate=value), self.arm_reader([bad, self.command()]):
+                bridge.serve("robot_live", self.protocol)
+                self.node.create_publisher.return_value.publish.assert_not_called()
+                self.assertEqual(self.events[0]["kind"], "fault")
+
+    def test_normal_replay_rejects_frame_if_earliest_publish_is_at_deadline(self):
+        second = dict(self.command(10_000_100), positions=[.005] * 14)
+        with self.arm_reader([self.command(), second]), patch.object(bridge.time, "sleep") as sleep:
+            bridge.serve("robot_live", self.protocol)
+            self.node.create_publisher.return_value.publish.assert_called_once()
+            sleep.assert_not_called()
+            self.assertIn("arm_command_rate_limit", self.events[0]["reason"])
+
+    def test_feedback_reports_only_rate_wait_for_current_lease(self):
+        for restart in (False, True):
+            commands = [self.command(), dict(self.command(30_000_100), positions=[.005] * 14)]
+            if restart:
+                commands.extend([{"kind": "arm_stop", "seq": 8}, {"kind": "arm_begin"}])
+            with self.subTest(restart=restart), self.arm_reader(commands) as clock, \
+                    patch.object(bridge.ArmSettle, "cut_and_wait", return_value=(True, 0.)), \
+                    patch.object(bridge.JointSamples, "snapshot", return_value={"kind": "feedback"}):
+                sys.modules["rclpy"].ok.side_effect = [True, False]
+                with patch.object(bridge.time, "sleep", side_effect=lambda _: setattr(clock, "return_value", 10_000_100)):
+                    bridge.serve("robot_live", self.protocol)
+                feedback, = (e for e in self.events if e["kind"] == "feedback")
+                self.assertEqual(feedback["rate_wait_ns"], 0 if restart else 10_000_000)
 
     def test_new_negative_probe_blocks_a_frame_already_queued_in_the_writer(self):
         with self.arm_reader([self.command(), self.command(), {"kind": "arm_stop", "seq": 12}]):
@@ -203,8 +268,25 @@ class LiveBridgeTest(unittest.TestCase):
                 self.assertEqual(self.events[2]["kind"], "arm_stop_ack")
                 self.assertTrue(self.events[2]["confirmed"])
 
+    def test_estop_during_rate_wait_vetoes_queued_frame_even_after_clear(self):
+        second = dict(self.command(30_000_100), positions=[.005] * 14, submitted_ns=100)
+        for state in ("active", "cleared", "missing", "invalid"):
+            with self.subTest(state=state), self.arm_reader([self.command(), second]) as clock:
+                def stop_during_wait(seconds):
+                    clock.return_value += round(seconds * 1e9)
+                    event = {"data": {"wired_emergency_stop": True}}
+                    if state == "invalid":
+                        bridge.decode_emergency.side_effect = ValueError("bad wrapper")
+                    self.report_estop({} if state == "missing" else event)
+                    if state == "cleared":
+                        self.report_estop(self.clear_estop)
+                with patch.object(bridge.time, "sleep", side_effect=stop_during_wait):
+                    bridge.serve("robot_live", self.protocol)
+                self.node.create_publisher.return_value.publish.assert_called_once()
+                self.assertIn("arm_estop_unverified", self.events[-2]["reason"])
+
     def test_mode_expiry_during_position_rate_wait_is_checked_before_publish(self):
-        second = dict(self.command(1_050_000_100), positions=[.02] * 14)
+        second = dict(self.command(1_050_000_100), positions=[.02] * 14, rate_limit_rad_s=2.)
         with self.arm_reader([self.command(1_050_000_100), second]) as clock:
             def expire_mode(interval):
                 self.assertAlmostEqual(interval, .01)

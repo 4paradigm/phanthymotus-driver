@@ -1,6 +1,30 @@
-ARG ROS_BASE_IMAGE=bj-warehouse.tencentcloudcr.com/phanthy-motus/ros-base:latest
-FROM ${ROS_BASE_IMAGE}
+ARG ROS_BASE_IMAGE=bj-warehouse.tencentcloudcr.com/phanthy-motus/ros-base@sha256:82d45949e7c3fd85e6baf4a2b24b384a3ec020a5e237c5f801bc2f2269ca649f
+FROM ${ROS_BASE_IMAGE} AS ros-base
 ARG PYPI_MIRROR=https://pypi.org/simple/
+
+# Keep a pristine wheel installation. Only the teleoperation process tree
+# needs Pinocchio and NumPy 2. The other cards use the ROS base interpreter.
+FROM ros-base AS wheels
+COPY requirements-teleop.txt /tmp/requirements-teleop.txt
+RUN python3 -c 'import sys; sys.exit(0 if sys.version_info[:2] == (3, 10) else "Revalidate A3 wheel hashes and ROS ABI")' && \
+    python3 -m venv --without-pip --system-site-packages /opt/a3-teleop && \
+    /opt/a3-teleop/bin/python3 -m pip install --ignore-installed --no-cache-dir --no-compile \
+        --require-hashes --only-binary=:all: -i ${PYPI_MIRROR} -r /tmp/requirements-teleop.txt
+
+FROM ros-base AS trimmed
+COPY --from=wheels /opt/a3-teleop/ /opt/a3-teleop/
+COPY image/runtime_records.py /tmp/runtime_records.py
+ENV PATH="/opt/a3-teleop/bin:${PATH}" PYTHONDONTWRITEBYTECODE=1
+RUN site="$(python3 -c 'import sysconfig; print(sysconfig.get_path("purelib"))')" && \
+    test -n "$site" && cd "$site" && \
+    rm -rf cmeel.prefix/include cmeel.prefix/lib/cmake cmeel.prefix/lib/pkgconfig cmeel.prefix/lib/*.a && \
+    test -d cmeel.prefix/lib && \
+    if command -v strip >/dev/null 2>&1; then \
+        find cmeel.prefix/lib -type f -name '*.so*' -exec strip --strip-unneeded --preserve-dates {} +; \
+    else echo 'A3: strip unavailable, retaining ELF symbols'; fi && \
+    python3 /tmp/runtime_records.py && python3 -m pip check
+
+FROM ros-base AS driver
 ARG A3_AIMDK_URL=https://agi-phanthy-dev-1252788780.cos.ap-beijing.myqcloud.com/public/agibot/a3_aimdk-3.2.0-py3-none-any.whl
 ARG A3_AIMDK_SHA256=2ce4ede82a5e82f4724414c0cb82f9966538b7232eef6cf70c96c1b6dd55edb4
 
@@ -17,33 +41,10 @@ ARG A3_AIMDK_SHA256=2ce4ede82a5e82f4724414c0cb82f9966538b7232eef6cf70c96c1b6dd55
 # A manually selected non-relay development run must provide OpenCV in
 # that interpreter before using the local re-encoding fallback.
 COPY requirements.txt /tmp/agibot-a3-requirements.txt
-COPY requirements-teleop.txt /tmp/agibot-a3-teleop-requirements.txt
 RUN python3 -c "import urllib.request; urllib.request.urlretrieve('${A3_AIMDK_URL}', '/tmp/a3_aimdk-3.2.0-py3-none-any.whl')" && \
     echo "${A3_AIMDK_SHA256}  /tmp/a3_aimdk-3.2.0-py3-none-any.whl" | sha256sum -c - && \
     pip3 install --no-cache-dir -i ${PYPI_MIRROR} -r /tmp/agibot-a3-requirements.txt /tmp/a3_aimdk-3.2.0-py3-none-any.whl && \
     rm -f /tmp/agibot-a3-requirements.txt /tmp/a3_aimdk-3.2.0-py3-none-any.whl
-# Keep the 14 locked numerical packages. Trim development files and non-runtime
-# ELF symbols before this layer is committed. Wheel aliases may have different
-# installation timestamps. Keep every library path and the dynamic symbol tables.
-# NumPy 1.21.5 -> 2.2.6 affects every A3 card. The pinned runtime image is
-# immutable. Trimming changes files listed in wheel RECORD, and hardlinked
-# aliases share an inode. pip check validates dependencies only. Rebuild from
-# the hash lock on a fresh tree for upgrades or repairs, never reinstall in place.
-RUN test ! -e /usr/local/lib/python3.10/dist-packages/cmeel.prefix && \
-    python3 -m pip install --no-cache-dir --no-compile --require-hashes --only-binary=:all: -i ${PYPI_MIRROR} \
-      -r /tmp/agibot-a3-teleop-requirements.txt && \
-    cd /usr/local/lib/python3.10/dist-packages && \
-    rm -rf cmeel.prefix/include cmeel.prefix/lib/cmake cmeel.prefix/lib/pkgconfig cmeel.prefix/lib/*.a && \
-    test -d cmeel.prefix/lib && \
-    if command -v strip >/dev/null 2>&1; then \
-        find cmeel.prefix/lib -type f -name '*.so*' -exec strip --strip-unneeded --preserve-dates {} +; \
-    else echo 'A3: strip unavailable, retaining ELF symbols'; fi && \
-    if command -v hardlink >/dev/null 2>&1; then \
-        hardlink --ignore-time --respect-xattrs --include '[.]so([.][0-9]+)*$' cmeel.prefix/lib && \
-        linked=$(find cmeel.prefix/lib -type f -name '*.so*' -links +1 -print -quit) && \
-        echo "A3: first hardlinked library: ${linked:-none}"; \
-    else echo 'A3: hardlink unavailable, skipping deduplication'; fi && \
-    python3 -m pip check && rm -f /tmp/agibot-a3-teleop-requirements.txt
 COPY audio_msgs/ /tmp/a3_ws/src/audio_msgs/
 COPY ros2_plugin_proto/ /tmp/a3_ws/src/ros2_plugin_proto/
 RUN cd /tmp/a3_ws && \
@@ -63,6 +64,7 @@ RUN pip3 install --no-cache-dir --no-deps --require-hashes --only-binary=:all: \
         --progress-bar off -i ${PYPI_MIRROR} -r /tmp/agibot-a3-requirements.media.lock && \
     rm -f /tmp/agibot-a3-requirements.media.lock && \
     python3 -c "import imageio_ffmpeg, subprocess; out = subprocess.run([imageio_ffmpeg.get_ffmpeg_exe(), '-hide_banner', '-encoders'], check=True, capture_output=True, text=True).stdout; missing = [name for name in (' libx264 ', ' aac ') if name not in out]; assert not missing, f'ffmpeg lacks encoders {missing}'"
+COPY --from=trimmed /opt/a3-teleop/ /opt/a3-teleop/
 COPY common/ /work/common/
 COPY main.py device.py cameras.py face_play.py spatial_cloud.py vision_capture.py av_recording.py media_collect.py latest_frames.py domain_bridge.py skill_state.py config.yaml driver.yaml /work/agibot/A3/
 # The repository's sibling-import check requires explicit source names.
@@ -86,6 +88,9 @@ COPY deploy/ /deploy/
 # logsafe scrubs them anyway, but the fleet contract (README_dev, 11 drivers)
 # is to keep raw rclpy output plain so every consumer sees identical records.
 ENV RMW_IMPLEMENTATION=rmw_fastrtps_cpp ROS_LOCALHOST_ONLY=0 PYTHONUNBUFFERED=1 RCUTILS_COLORIZED_OUTPUT=0 PYTHONPATH=/work
-RUN PYTHONDONTWRITEBYTECODE=1 /bin/bash -c 'set -e; source /opt/ros/humble/setup.bash; source /tmp/a3_ws/install/setup.bash; python3 -m agibot.A3.teleop_selfcheck --image'
+# Interactive tools and image tests use the numerical interpreter. start.sh
+# selects the stock interpreter for the main driver and its non-teleop cards.
+ENV PATH="/opt/a3-teleop/bin:${PATH}"
+RUN PYTHONDONTWRITEBYTECODE=1 /bin/bash -c 'set -e; source /opt/ros/humble/setup.bash; source /tmp/a3_ws/install/setup.bash; /usr/bin/python3 -m agibot.A3.teleop_selfcheck --driver; python3 -m pip check; python3 -m agibot.A3.teleop_selfcheck --image'
 EXPOSE 15719
 CMD ["/bin/bash", "/work/agibot/A3/start.sh"]

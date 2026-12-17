@@ -1,6 +1,10 @@
 #!/bin/bash
 set -e
 
+# The coordinator and its children select the numerical interpreter separately.
+# The ROS entrypoint can prepend other directories before start.sh runs.
+teleop_bin=/opt/a3-teleop/bin
+export PATH="${PATH/$teleop_bin:/}"
 source /opt/ros/humble/setup.bash
 source /tmp/a3_ws/install/setup.bash
 
@@ -51,7 +55,7 @@ stop_driver() {
     exit $?
 }
 
-python3 /work/agibot/A3/main.py &
+/usr/bin/python3 /work/agibot/A3/main.py &
 driver=$!
 trap stop_driver TERM INT
 wait "$driver"

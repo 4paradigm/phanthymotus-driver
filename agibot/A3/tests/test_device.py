@@ -1057,6 +1057,26 @@ class ToolInventoryTests(unittest.TestCase):
         self.assertEqual(zlib.decompress(out.data), np.ascontiguousarray(expected).tobytes())
         self.assertEqual(len(zlib.decompress(out.data)), 640 * 480 * 2)
 
+    def test_camera_depth_encoder_discards_row_padding_before_uint16_view(self):
+        try:
+            import numpy as np
+        except ImportError:
+            self.skipTest("numpy not installed on this host")
+
+        # NumPy 1.21 rejects a dtype-changing view of the strided crop.
+        width, height = device.a3_cameras.DEPTH_CONTRACT
+        depth = np.arange(width * height, dtype=np.uint16).reshape(height, width)
+        rows = np.full((height, width + 2), 0xffff, dtype=np.uint16)
+        rows[:, :width] = depth
+        msg = types.SimpleNamespace(width=width, height=height, encoding="16UC1",
+                                    step=rows.strides[0], data=rows.tobytes())
+        nodes = object.__new__(device.A3Nodes)
+        out = nodes._encode_depth(msg)
+        self.assertIsNotNone(out)
+        self.assertEqual(out.format, "16UC1; compressedDepth zlib")
+        decoded = np.frombuffer(zlib.decompress(out.data), dtype=np.uint16)
+        np.testing.assert_array_equal(decoded.reshape(height, width), depth)
+
     def test_camera_encoder_skips_unknown_encoding(self):
         config = json.loads(json.dumps(BASE_CONFIG))
         config["plugins"] = FULL_PLUGINS

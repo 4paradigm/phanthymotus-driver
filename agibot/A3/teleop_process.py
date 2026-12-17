@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from contextlib import nullcontext
 import os
+from pathlib import Path
 import secrets
 import signal
 import socket
@@ -24,6 +25,13 @@ from .teleop_output import ArmLease, arm_output_lock_path
 from .teleop_replay import validate_speed_scale
 from .teleop_trajectory import DEFAULT_RECORDING_DIR, RECORDING_NAME, trajectory_store
 from .teleop_worker import DeadlineSocket, python_command
+
+
+def coordinator_command():
+    # Fixed image path. Development checkouts use their current interpreter.
+    venv = Path("/opt/a3-teleop")
+    python = [str(venv / "bin/python3")] if venv.is_dir() else python_command()
+    return python + ["-m", "agibot.A3.teleop_process"]
 
 
 class _AdmittedReplay(str):
@@ -123,7 +131,7 @@ class TeleopProcessCard:
     def _spawn(self):
         parent, child = socket.socketpair()
         try:
-            command = self.command or python_command()+["-m", "agibot.A3.teleop_process"]
+            command = self.command or coordinator_command()
             with self.state_lock:
                 if self.cancel.is_set():
                     raise ValueError("coordinator_start_cancelled")

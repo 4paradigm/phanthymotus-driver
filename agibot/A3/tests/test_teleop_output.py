@@ -49,6 +49,7 @@ class OutputTests(unittest.TestCase):
         self.observation = replace(self.observation, authority_deadline_ns=deadline)
         self.emit()
         self.assertEqual(self.bus.publish.call_args.kwargs["deadline_ns"], deadline)
+        self.assertEqual(self.bus.publish.call_args.kwargs["rate_limit_rad_s"], .5)
         self.now += 10_000_000
         self.assertIsNone(self.executor.tick())
         self.bus.publish.assert_called_once()

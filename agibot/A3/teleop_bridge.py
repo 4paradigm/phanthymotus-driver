@@ -23,8 +23,10 @@ import xml.etree.ElementTree as ET
 
 from .teleop_worker import python_command
 from .teleop_executor import ReferenceExecutor
-from .teleop_kinematics import ARM_REFERENCE_LIMIT_RAD_S, JOINT_NAMES, finite_vector
-from .teleop_output import RosJointReferenceWriter, decode_emergency, decode_motion
+from .teleop_kinematics import (ARM_REFERENCE_LIMIT_RAD_S, JOINT_NAMES, START_SPEED_RAD_S,
+                                TRACKING_SPEED_RAD_S, finite_vector)
+from .teleop_output import (ESTOP_AGE_NS, RosJointReferenceWriter, decode_emergency,
+                            decode_motion, emergency_state)
 from .teleop_motion_player import (
     AUTHORITY_AGE_NS, EXTERNAL_QUIET_NS, MDU_ENV, PROBE_PERIOD_S, PlayerListening,
     mdu_address, require_closed_listener,
@@ -323,7 +325,7 @@ class PreviewBridge:
                 self.stop_ack_cond.wait(remaining)
             return self.stop_acks.pop(seq)
 
-    def send_arm_reference(self, names, positions, velocities, efforts, *, deadline_ns=None):
+    def send_arm_reference(self, names, positions, velocities, efforts, *, deadline_ns=None, rate_limit_rad_s):
         if not self.live:
             raise ValueError("live_mode_required_for_arm_output")
         self.check()
@@ -331,6 +333,7 @@ class PreviewBridge:
             "kind": "arm_command",
             "submitted_ns": time.monotonic_ns(),
             "deadline_ns": deadline_ns,
+            "rate_limit_rad_s": rate_limit_rad_s,
             "names": list(names),
             "positions": list(positions),
             "velocities": list(velocities),
@@ -436,19 +439,26 @@ class _ReferenceRate:
     def __init__(self):
         self.previous = None
         self.peak = None
+        self.wait_ns = 0
 
-    def check(self, positions, deadline_ns):
+    def check(self, positions, deadline_ns, rate_limit_rad_s=TRACKING_SPEED_RAD_S):
+        if (type(rate_limit_rad_s) not in (int, float)
+                or rate_limit_rad_s not in (START_SPEED_RAD_S, TRACKING_SPEED_RAD_S, ARM_REFERENCE_LIMIT_RAD_S)):
+            raise ValueError("invalid_arm_rate_limit")
         now = _check_arm_deadline(deadline_ns)
+        self.wait_ns = 0
         if self.previous is not None:
             stamp, prior = self.previous
             delta = max(abs(p - q) for p, q in zip(positions, prior))
             if delta:
-                earliest = stamp + math.ceil(delta * 1e9 / ARM_REFERENCE_LIMIT_RAD_S)
+                earliest = stamp + math.ceil(delta * 1e9 / rate_limit_rad_s)
                 if earliest >= deadline_ns:
                     raise ValueError("arm_command_rate_limit")
                 if now < earliest:
+                    started = now
                     time.sleep((earliest - now) / 1e9)
                     now = _check_arm_deadline(deadline_ns)
+                    self.wait_ns = now - started
                     if now < earliest:
                         raise ValueError("arm_command_rate_limit")
                 speed = delta * 1e9 / (now - stamp)
@@ -592,9 +602,11 @@ def serve(role, protocol):
             host = mdu_address(os.environ.get(MDU_ENV))
             from ros2_plugin_proto.msg import RosMsgWrapper
             own_frame_id = f"motus_teleop_live_{os.getpid()}"
-            arm_deadline = publish_ns = None
+            arm_deadline = publish_ns = arm_limit = None
             rate = _ReferenceRate()
-            authority_deadline = mode_deadline = 0
+            authority_deadline = mode_deadline = estop_deadline = 0
+            last_estop_ns = -1
+            submitted = None
 
             def report_mode(event):
                 nonlocal mode_deadline
@@ -616,22 +628,32 @@ def serve(role, protocol):
                 msg.header.frame_id = own_frame_id
                 if stop.is_set():
                     raise ValueError("bridge_closed")
-                publish_ns = rate.check(msg.position, arm_deadline)
+                publish_ns = rate.check(msg.position, arm_deadline, arm_limit)
                 if stop.is_set():
                     raise ValueError("bridge_closed")
                 if publish_ns >= authority_deadline:
                     raise ValueError("motion_player_status_unverifiable")
                 if publish_ns >= mode_deadline:
                     raise ValueError("motion_mode_unverified")
+                if publish_ns >= estop_deadline or (last_estop_ns >= 0 and
+                        (type(submitted) is not int or submitted <= last_estop_ns)):
+                    raise ValueError("arm_estop_unverified")
                 if publish_ns < quiet_until_ns:
                     raise ValueError("external_arm_command_detected")
 
             live_writer = RosJointReferenceWriter(node, JointState, before_publish=before_publish)
             def on_estop(msg):
+                nonlocal estop_deadline, last_estop_ns
                 now = time.monotonic_ns()
                 try:
-                    emit({"kind": "estop", "value": decode_emergency(msg), "received_ns": now})
+                    value = decode_emergency(msg)
+                    if emergency_state(value) is False:
+                        estop_deadline = now + ESTOP_AGE_NS
+                    else:
+                        estop_deadline, last_estop_ns = 0, now
+                    emit({"kind": "estop", "value": value, "received_ns": now})
                 except Exception as exc:
+                    estop_deadline, last_estop_ns = 0, now
                     emit({"kind": "fault", "reason": "estop_decode: "+str(exc)})
             subscriptions.append(node.create_subscription(RosMsgWrapper,
                 "/hal_state/emergency/pb_3Aaimdk_2Eprotocol_2EEmergencyStateChannel", on_estop, qos))
@@ -644,7 +666,7 @@ def serve(role, protocol):
             threading.Thread(target=_poll_mode, args=(host, stop, report_mode), daemon=True).start()
             threading.Thread(target=_poll_authority, args=(host, stop, report_authority), daemon=True).start()
             def arm_reader():
-                nonlocal arm_deadline, rate
+                nonlocal arm_deadline, arm_limit, rate, submitted
                 write_error = None
                 previous_publish_ns = previous_return_ns = None
                 while not stop.is_set():
@@ -664,6 +686,8 @@ def serve(role, protocol):
                             if write_error:
                                 continue  # A failed writer can only acknowledge a stop.
                             arm_deadline = cmd.get("deadline_ns")
+                            arm_limit = cmd.get("rate_limit_rad_s")
+                            submitted = cmd.get("submitted_ns")
                             decoded_ns = None
                             decoded_ns = _check_arm_deadline(arm_deadline)
                             live_writer(cmd["names"], cmd["positions"], cmd["velocities"], cmd["efforts"])
@@ -724,6 +748,8 @@ def serve(role, protocol):
             else:
                 snapshot = samples.snapshot()
                 if snapshot:
+                    if role == "robot_live":
+                        snapshot["rate_wait_ns"] = rate.wait_ns
                     emit(snapshot)
     finally:
         stop.set()

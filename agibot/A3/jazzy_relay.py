@@ -335,7 +335,8 @@ def _encode_image(msg, key, profile=None, *, preview=None):
         raw = np.frombuffer(bytes(msg.data), dtype=np.uint8)
         depth = raw[:step * height].reshape(height, step)[:, :width * 2].reshape(height, width, 2)
         _record_source_size(key, width, height)
-        depth = _depth_to_contract(depth.view(np.uint16).reshape(height, width))
+        depth = np.ascontiguousarray(depth).view(np.uint16).reshape(height, width)
+        depth = _depth_to_contract(depth)
         out.format = "16UC1; compressedDepth zlib"
         out.data = list(zlib.compress(np.ascontiguousarray(depth).tobytes(), 1))
     else:
