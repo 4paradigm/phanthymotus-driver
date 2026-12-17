@@ -430,14 +430,22 @@ def test_live_bridge_exit_sends_hold_and_releases_control(rig):
     assert rig.router.owner is None
 
 
-def test_failed_stop_hold_is_reported_without_retaining_ownership(rig):
+@pytest.mark.parametrize("action,local_state", [("pause", "paused"), ("stop", "idle")])
+def test_failed_hold_is_reported_without_retaining_ownership(rig, action, local_state):
     plugin = rig.make(False)
     assert plugin.dispatch("start", WIRE)["ok"]
     rig.tick(plugin, [0, 0, 0, 0, 0.1, 0])
     rig.router.publish = lambda positions: False
-    result = plugin.dispatch("stop", {})
-    assert not result["ok"] and result["state"] == "idle" and result["hold_status"] == "blocked"
+    result = plugin.dispatch(action, {})
+    assert not result["ok"] and result["state"] == "error"
+    assert result["servo_state"] == local_state and result["hold_status"] == "blocked"
+    assert "hold blocked" in result["error"]
+    assert result["activity"]["event"] == action + "_failed"
+    info = plugin.dispatch("info", {})
+    assert info["state"] == local_state and not info["ok"]
     assert rig.router.owner is None
+    assert plugin.dispatch("config", {"max_wy": 0.1})["ok"]
+    assert plugin.dispatch("stop", {})["state"] == "error"
 
 
 def test_inbox_keeps_zero_separate_from_motion_and_clears_on_session_change():
@@ -671,3 +679,79 @@ def test_canvas_dry_run_switch_is_idle_only_and_checks_real_hardware(rig, monkey
     rig.tick(plugin, move)
     assert plugin.dispatch("info", {})["counts"]["dry_run"] == 1
     assert len(rig.router.messages) == before and rig.router.owner is None
+
+
+@pytest.mark.parametrize("action", ["start", "resume"])
+def test_loading_failure_allows_explicit_retry_with_fresh_checks(rig, action):
+    plugin = rig.make(False)
+    if action == "resume":
+        plugin.dispatch("start", WIRE)
+        rig.tick(plugin)
+        plugin.dispatch("pause", {})
+    args = WIRE if action == "start" else {}
+    rig.bridge.subscription = "failed"
+    assert plugin.dispatch(action, args)["state"] == "loading"
+    session = plugin._session
+    waits = iter((False, True))
+    plugin._shutdown.wait = lambda timeout: next(waits)
+    plugin._run()
+    assert plugin.dispatch("info", {})["state"] == "error"
+    assert rig.router.owner is None
+    assert not plugin.dispatch("config", {"max_wy": 0.1})["ok"]
+    assert plugin.dispatch("info", {})["config"]["max_wy"] == 0.2
+    if action == "start":
+        assert not plugin.dispatch("resume", {})["ok"]
+    rig.bridge.subscription = "ready"
+    rig.robot["state"] = 7
+    assert "fresh ACTIVE" in plugin.dispatch(action, args)["error"]
+    assert rig.router.owner is None
+    rig.robot["state"] = 4
+    assert plugin.dispatch(action, args)["state"] == "loading"
+    assert plugin._session != session
+    rig.tick(plugin)
+    info = plugin.dispatch("info", {})
+    assert info["state"] == "running" and not info["fault_reason"]
+    assert info["activity"]["event"] == ("resumed" if action == "resume" else "started")
+    assert not rig.router.messages
+
+
+def test_stop_retries_only_failed_unsubscribe(rig):
+    plugin = rig.make(False)
+    plugin.dispatch("start", WIRE)
+    rig.tick(plugin, [0, 0, 0, 0, 0.1, 0])
+    configure = rig.bridge.configure_head_servo
+    rig.bridge.configure_head_servo = lambda topic, session: False
+    failed = plugin.dispatch("stop", {})
+    assert failed["state"] == "error" and failed["subscription"] == "unsubscribe_failed"
+    assert failed["servo_state"] == "idle" and rig.router.owner is None
+    assert not plugin.dispatch("start", WIRE)["ok"]
+    messages = list(rig.router.messages)
+    rig.bridge.configure_head_servo = configure
+    assert rig.router.acquire("another_card")
+    retry = plugin.dispatch("stop", {})
+    assert retry["ok"] and retry["state"] == "idle" and not retry["error"]
+    assert retry["subscription"] == "inactive" and rig.bridge.configured[-1] == (None, None)
+    assert rig.router.messages == messages and rig.router.owner == "another_card"
+    assert plugin.dispatch("stop", {})["ok"]
+    assert rig.bridge.configured.count((None, None)) == 1
+
+
+def test_watchdog_zero_restores_stream_before_motion(rig):
+    plugin = rig.make(False)
+    plugin.dispatch("start", WIRE)
+    move = [0, 0, 0, 0, 0.1, 0]
+    rig.tick(plugin, move)
+    rig.tick(plugin, dt=0.6)
+    count = len(rig.router.messages)
+    rig.tick(plugin, [0] * 6, seq=2)
+    info = plugin.dispatch("info", {})
+    assert info["holding_state"] == "running" and not info["sink"]["holding"]
+    assert info["activity"]["event"] == "stream_restored"
+    assert len(rig.router.messages) == count
+    rig.tick(plugin, dt=0.6)
+    assert plugin.dispatch("info", {})["activity"]["event"] == "watchdog_hold"
+    rig.tick(plugin, [0] * 6, seq=3)
+    rig.tick(plugin, move, seq=4)
+    rig.tick(plugin, move, seq=5)
+    events = [e["event"] for e in plugin.dispatch("info", {})["events"]]
+    assert events.count("watchdog_recovered") == 1

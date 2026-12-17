@@ -172,7 +172,7 @@ class Plugin:
         self._settings, self._descriptor, _ = self._candidate(config, CONFIG_LIMITS)
         self._interlocks = _RobotInterlocks(executor) if not self._dry_run and executor is not None else None
         self._events = []
-        self._watchdog_hold = False
+        self._awaiting_motion = False
         self._fault = ""
         self._last_twist = (0.0,) * 6
         self._lock = threading.Lock()
@@ -183,6 +183,7 @@ class Plugin:
         self._session = None
         self._session_number = 0
         self._subscription = "inactive"
+        self._unsubscribe_error = ""
         self._subscription_deadline = 0.0
         self._sink = None
         self._target = None
@@ -313,7 +314,7 @@ class Plugin:
         with self._lock:
             try:
                 if action == "start":
-                    if self._state != "idle":
+                    if self._state not in ("idle", "error"):
                         raise ValueError("head_servo already started")
                     unknown = args.keys() - CONFIG_LIMITS.keys() - {"instance_id", "input_topic", "input_topics"}
                     if unknown:
@@ -328,11 +329,14 @@ class Plugin:
                         raise ValueError("input_topic and input_topics disagree")
                     self._activate(topic, args)
                 elif action == "config":
+                    if self._state == "error":
+                        raise ValueError("stop or retry startup before configuring head_servo")
                     self._configure(args)
                 elif action == "resume":
-                    if self._state != "paused":
+                    retry = self._state == "error" and self._ready_event == "resumed"
+                    if self._state != "paused" and not retry:
                         raise ValueError("resume requires a paused head_servo")
-                    self._activate(self._topic, {})
+                    self._activate(self._topic, {}, resume=True)
                 elif action == "pause":
                     if self._state in ("loading", "running"):
                         self._deactivate("paused")
@@ -344,22 +348,25 @@ class Plugin:
                 # Agent Core uses state, not ok, to detect a failed project start.
                 return {"ok": False, "state": "error", "servo_state": self._state,
                         "error": str(exc), "message": str(exc)}
-            stop_failed = action in ("pause", "stop") and (
-                self._hold_status == "blocked" or self._subscription == "unsubscribe_failed"
+            # Core reads state, so keep the action result distinct from local lifecycle.
+            failed = action in ("pause", "stop", "info") and (
+                self._hold_status == "blocked" or bool(self._unsubscribe_error)
             )
+            state = "error" if failed and action in ("pause", "stop") else self._state
+            reason = "; ".join(filter(None, (self._reason, self._unsubscribe_error)))
             port = {"format": INPUT_FORMAT}
             if self._topic:
                 port["topic"] = self._topic
             return {
-                "ok": self._state != "error" and not stop_failed,
-                "error": self._fault if self._state == "error" else "",
+                "ok": state != "error" and not failed,
+                "error": reason if state == "error" or failed else "",
                 "fault_reason": self._fault, "events": copy.deepcopy(self._events),
-                "holding_state": "watchdog" if self._watchdog_hold else self._state,
-                "state": self._state, "dry_run": self._dry_run,
+                "holding_state": "watchdog" if self._sink and self._sink.holding else self._state,
+                "state": state, "servo_state": self._state, "dry_run": self._dry_run,
                 "config": {**self._settings, "dry_run": self._dry_run},
                 "input_topic": self._topic,
                 "topic_in": [port],
-                "message": "等待头部控制话题订阅就绪" if self._state == "loading" else self._reason,
+                "message": "等待头部控制话题订阅就绪" if self._state == "loading" else reason,
                 "activity": dict(self._events[-1]) if self._events else None,
                 "control_interface": copy.deepcopy(self._descriptor),
                 "subscription": self._subscription, "hold_status": self._hold_status,
@@ -367,12 +374,14 @@ class Plugin:
                 "soft_limits_rad": dict(self._soft_limits),
                 "actual_rad": self._feedback(),
                 "target_rad": dict(self._target) if self._target is not None else None,
-                "last_verdict": self._last_verdict, "reason": self._reason,
+                "last_verdict": self._last_verdict, "reason": reason,
                 "counts": dict(self._counts),
                 "sink": self._sink.stats() if self._sink is not None else None,
             }
 
-    def _activate(self, topic, args):
+    def _activate(self, topic, args, *, resume=False):
+        if self._unsubscribe_error:
+            raise RuntimeError("retry stop to clear the previous subscription before starting")
         settings, descriptor, parsed = self._candidate(args)
         if self._shutdown.is_set() or self._bridge is None:
             raise RuntimeError("Q5 Domain-42 bridge is unavailable")
@@ -405,7 +414,7 @@ class Plugin:
         self._subscription_deadline = time.monotonic() + SUBSCRIPTION_TIMEOUT_S
         self._target = self._last_apply = self._last_verdict = None
         self._hold_status = "not_needed"
-        self._ready_event = "resumed" if self._state == "paused" else "started"
+        self._ready_event = "resumed" if resume else "started"
         self._fault = self._reason = ""
         self._state = "loading"
         self._announce("loading", topic)
@@ -421,16 +430,25 @@ class Plugin:
             finally:
                 if not self._dry_run:
                     self._router.release(CARD)
-                try:
-                    if not self._bridge.configure_head_servo(None, None):
-                        raise RuntimeError("bridge unavailable")
-                except Exception as exc:
-                    self._subscription = "unsubscribe_failed"
-                    self._reason = "; ".join(filter(None, (self._reason, f"bridge unsubscribe failed: {exc}")))
+        # Retrying cleanup must never publish again after the lease was released.
+        retry = bool(self._unsubscribe_error)
+        if previous in ("running", "loading") or retry:
+            try:
+                if not self._bridge.configure_head_servo(None, None):
+                    raise RuntimeError("bridge unavailable")
+                self._unsubscribe_error = ""
+                if retry:
+                    self._subscription = "inactive"
+            except Exception as exc:
+                self._subscription = "unsubscribe_failed"
+                self._unsubscribe_error = f"bridge unsubscribe failed: {exc}"
         self._state, self._session, self._sink = state, None, None
-        self._watchdog_hold = False
-        if previous != state and state != "error":
-            self._announce("stopped" if state == "idle" else state, self._reason)
+        self._awaiting_motion = False
+        if state != "error" and (previous != state or retry):
+            event = "stopped" if state == "idle" else state
+            if self._hold_status == "blocked" or self._unsubscribe_error:
+                event = "stop_failed" if state == "idle" else "pause_failed"
+            self._announce(event, "; ".join(filter(None, (self._reason, self._unsubscribe_error))))
         if state == "idle":
             self._topic = None
         if self._subscription in ("pending", "ready"):
@@ -540,9 +558,7 @@ class Plugin:
         self._last_twist = (0.0,) * 6
         self._sink.rebase(self._last_twist)
         self._last_verdict, self._reason = "hold", "command stream timed out"
-        if not self._watchdog_hold:
-            self._watchdog_hold = True
-            self._announce("watchdog_hold", self._reason)
+        self._awaiting_motion = True
 
     def _poll(self):
         if self._state not in ("loading", "running"):
@@ -557,7 +573,10 @@ class Plugin:
             return
         if self._subscription != "ready":
             raise RuntimeError(f"head_servo input subscription {self._subscription}")
+        was_holding = self._sink.holding
         outcome = self._sink.tick()
+        if not was_holding and self._sink.holding:
+            self._announce("watchdog_hold", self._reason)
         if outcome is not None and outcome.verdict == Verdict.ABORTED:
             self._announce("watchdog_stood_down", outcome.reason)
         # _apply checks hardware before publishing. Also check quiet ticks
@@ -595,10 +614,13 @@ class Plugin:
             self._counts["malformed"] += 1
             self._last_verdict, self._reason = "rejected", "head_servo has no gripper input"
             return False
+        was_holding = self._sink.holding
         outcome = self._sink.submit(payload)
-        if outcome.applied and self._watchdog_hold and any(outcome.values):
-            self._watchdog_hold = False
+        if outcome.applied and self._awaiting_motion and any(outcome.values):
+            self._awaiting_motion = False
             self._announce("watchdog_recovered")
+        elif outcome.applied and was_holding:
+            self._announce("stream_restored", "valid zero velocity")
         self._last_verdict = outcome.verdict.value
         self._reason = outcome.reason or ""
         return outcome.applied
