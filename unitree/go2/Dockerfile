@@ -69,6 +69,7 @@ COPY resource/ /work/resource/
 COPY common/ /work/common/
 COPY main.py   /work/main.py
 COPY device.py /work/device.py
+COPY loco_servo.py /work/loco_servo.py
 COPY rpc_proxy.py /work/rpc_proxy.py
 COPY controlled_spatial.py /work/controlled_spatial.py
 COPY spatial.py /work/spatial.py

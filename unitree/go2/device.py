@@ -459,6 +459,9 @@ class _LocoStateNode(Node):
         self._topic = topic
         self._pub = self.create_publisher(String, topic, _LOW_LAT_QOS)
         self._last_pub_time = 0.0
+        # Latest FSM code at full DDS rate, for loco_servo's posture gate.
+        self.last_fsm = None
+        self.last_fsm_at = float("-inf")
 
         try:
             from unitree_sdk2py.core.channel import ChannelSubscriber
@@ -471,6 +474,11 @@ class _LocoStateNode(Node):
 
     def _on_state(self, msg) -> None:
         now = time.monotonic()
+        try:
+            self.last_fsm = int(msg.error_code)
+            self.last_fsm_at = now
+        except Exception:
+            pass
         if now - self._last_pub_time < self._THROTTLE_INTERVAL:
             return
         self._last_pub_time = now
@@ -516,6 +524,13 @@ class LocoStatePlugin:
             "topic_out": [{"topic": self._topic, "format": "data/json"}],
         }
 
+    def latest_fsm(self):
+        """(FSM code or None, age in seconds) from rt/sportmodestate."""
+        node = self._node
+        if node.last_fsm is None:
+            return None, float("inf")
+        return node.last_fsm, time.monotonic() - node.last_fsm_at
+
     def start(self) -> None:
         pass
 
@@ -548,10 +563,35 @@ class LocoPlugin:
     """Go2 locomotion control via SportClient RPC — exposes 4 tools."""
     PREFIX = "loco"
 
+    # Actions that only read or set a preference; everything else drives the
+    # chassis and pauses loco_servo first.
+    _NON_MOTION = {"speed_level", "switch_joystick", "auto_recovery_set",
+                   "auto_recovery_get"}
+
     def __init__(self, plugin_config: dict, namespace: str, executor, rpc_proxy):
         self._proxy = rpc_proxy
         self._continuous_move_lock = threading.Lock()
         self._continuous_move_stop: threading.Event | None = None
+        # Shared with loco_servo so its stream and these commands never
+        # interleave on one SportClient. Held only around short decisions,
+        # never across a timed move.
+        self.motion_lock = threading.RLock()
+        self._servo = None
+        self._timed_moving = False
+
+    def attach_servo(self, servo) -> None:
+        self._servo = servo
+
+    def is_moving(self) -> bool:
+        """Whether a loco move (timed or until stop_move) is in progress."""
+        with self._continuous_move_lock:
+            continuous = self._continuous_move_stop is not None
+        return continuous or self._timed_moving
+
+    def _preempt_servo(self, reason: str) -> bool:
+        if self._servo is None:
+            return False
+        return bool(self._servo.pause_for_explicit_command(reason))
 
     def get_tools(self) -> list:
         return [self._loco_tool(), self._switch_gait_tool(), self._gesture_tool(), self._acrobatics_tool()]
@@ -744,6 +784,12 @@ class LocoPlugin:
         if action == "stop":
             return {"state": "idle"}
 
+        # An explicit instruction outranks a streaming policy: pause loco_servo
+        # before touching the chassis, so the two never write Move together.
+        if action not in self._NON_MOTION:
+            with self.motion_lock:
+                self._preempt_servo(f"loco.{action}")
+
         # ── loco tool actions ──
         if action == "move":
             vx   = max(-2.5, min(3.8, float(args.get("vx",   0))))
@@ -773,6 +819,7 @@ class LocoPlugin:
             if ret != 0:
                 return {"ret": ret, "vx": vx, "vy": vy, "vyaw": vyaw_dps, "duration": duration}
 
+            self._timed_moving = True
             try:
                 deadline = time.monotonic() + duration
                 while time.monotonic() < deadline:
@@ -782,6 +829,7 @@ class LocoPlugin:
                         if ret != 0:
                             return {"ret": ret, "vx": vx, "vy": vy, "vyaw": vyaw_dps, "duration": duration}
             finally:
+                self._timed_moving = False
                 self._proxy.StopMove()
             return {"ret": ret, "vx": vx, "vy": vy, "vyaw": vyaw_dps, "duration": duration}
         elif action == "stop_move":

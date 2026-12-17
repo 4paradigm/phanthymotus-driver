@@ -11,6 +11,13 @@ plugins:
     enabled: true
   loco:
     enabled: true
+  # 给 navi 等导航策略用的连续速度输入（motus.control/1 twist）。需要 loco 也启用。
+  loco_servo:
+    enabled: true
+    expected_hz: 10
+    dry_run: false
+    # 只有站立/行走状态才执行速度指令；只有没接底盘的台架才需要关。
+    require_standing: true
   obstacles_avoid:
     enabled: true
   camera:

@@ -91,9 +91,20 @@ class Go2DeviceBundle:
 
         if plugins_cfg.get("loco", {}).get("enabled", False):
             from device import LocoStatePlugin, LocoPlugin
-            self._plugins.append(LocoStatePlugin(plugins_cfg["loco"], namespace, executor))
-            self._plugins.append(LocoPlugin(plugins_cfg["loco"], namespace, executor, rpc_proxy))
+            loco_state = LocoStatePlugin(plugins_cfg["loco"], namespace, executor)
+            loco = LocoPlugin(plugins_cfg["loco"], namespace, executor, rpc_proxy)
+            self._plugins.append(loco_state)
+            self._plugins.append(loco)
             print("[bundle] LocoStatePlugin + LocoPlugin loaded")
+
+            # Stream-shaped twin of loco, for navi and other policies. Built
+            # here because it shares loco's RpcProxy and arbitrates with it.
+            if plugins_cfg.get("loco_servo", {}).get("enabled", False):
+                from loco_servo import LocoServoPlugin
+                self._plugins.append(LocoServoPlugin(
+                    plugins_cfg["loco_servo"], namespace, executor, rpc_proxy,
+                    loco_plugin=loco, state_source=loco_state))
+                print("[bundle] LocoServoPlugin loaded")
 
         if plugins_cfg.get("obstacles_avoid", {}).get("enabled", False):
             from device import ObstaclesAvoidPlugin
