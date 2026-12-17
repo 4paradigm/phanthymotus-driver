@@ -1,0 +1,27 @@
+services:
+  q1-camera-relay:
+    image: ${Q1_CAMERA_RELAY_IMAGE:?Set the Q1 driver image}
+    init: true
+    network_mode: host
+    privileged: false
+    devices:
+      - "${Q1_CAMERA_ISP_DEVICE:?Set the rkisp_selfpath node}:/dev/q1-camera:rw"
+    environment:
+      Q1_CAMERA_ISP_FPS: ${Q1_CAMERA_ISP_FPS:-}
+      Q1_CAMERA_ISP_JPEG_QUALITY: ${Q1_CAMERA_ISP_JPEG_QUALITY:-}
+    command:
+      - /usr/bin/python3
+      - -m
+      - primebot.q1.camera_relay
+      - --listen
+      - "${Q1_CAMERA_ISP_TCP:?Set the Q1 wired IPv4 address and port}"
+      - --peer
+      - "${Q1_CAMERA_RELAY_PEER:?Set the Orin wired IPv4 address}"
+      - --device
+      - /dev/q1-camera
+    restart: always
+    logging:
+      driver: local
+      options:
+        max-size: "10m"
+        max-file: "3"
