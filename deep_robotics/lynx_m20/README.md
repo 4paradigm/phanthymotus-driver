@@ -126,32 +126,47 @@ standalone `lights` card. See
 ## Device (`device`)
 
 The `device` actuator card (Standard and Pro) manages usage mode (`1101/5`),
-sleep/wake/auto-sleep (`1101/6`), and read-only sleep status (`1101/7`). Lamp
-control (`lights`, `front`, `rear`) lives in the standalone `lights` card and is
+sleep/wake/auto-sleep (`1101/6`), and read-only sleep status (`1101/7`), and
+declares `x-is-dangerous: true` for its power/sleep controls. Lamp control
+(`lights`, `front`, `rear`) lives in the standalone `lights` card and is
 rejected by `device` as an unsupported action.
 
-- **Actions**:
-  - `mode` (`mode`: `"normal"` | `"navigation"` | `"assist"`): validates the
-    target mode strictly and sends `1101/5`.
-  - `sleep` (`confirm: true`): requires explicit boolean `confirm=true`, no
-    unresolved pending sleep write, no active chassis motion stream, no active
-    `navigation` mode tracked on this card, and fresh `/MOTION_INFO` lying
-    posture (`state == 4`, `age_s <= 3.0`) before sending `1101/6 {"Sleep": true}`.
-  - `wake` (`confirm: true`): requires `confirm=true` and no unresolved pending
-    sleep write; sends `1101/6 {"Sleep": false}`.
-  - `auto_sleep` (`enabled`: bool, `minutes`: int in `[5, 30]` when enabled,
-    `confirm: true`): rejects non-boolean `enabled` and out-of-range/boolean
-    `minutes`; sends `1101/6`.
-  - `sleep_status`: read-only `1101/7` query returning parsed `sleep`,
-    `auto_sleep`, and `auto_sleep_minutes`, and clearing any matching pending
-    sleep action (`state: "confirmed"`, `physical_state_confirmed: true`).
+- **Actions & Canvas UX**:
+  - `mode` (`mode`: `"normal"` | `"navigation"` | `"assist"`, default
+    `"normal"`): validates the target mode strictly and sends `1101/5`.
+  - `sleep` (`confirm: true`, default `false`): requires explicit boolean
+    `confirm=true`, no unresolved pending sleep write, no active chassis motion
+    stream, no active `navigation` mode tracked on this card, and fresh
+    `/MOTION_INFO` lying posture (`state == 4`, `age_s <= 3.0`) before sending
+    `1101/6 {"Sleep": true}`. Blocked calls include `motion_state_name` and an
+    actionable `message`.
+  - `wake` (`confirm: true`, default `false`): requires `confirm=true` and no
+    unresolved pending sleep write; sends `1101/6 {"Sleep": false}`.
+  - `auto_sleep` (`enabled`: bool default `true`, `minutes`: int in `[5, 30]`
+    default `5` when enabled, `confirm: true` default `false`): exposes
+    `minutes` directly in `x-action-params`, defaults blank `minutes` (`null` or
+    `""`) to `5`, ignores `minutes` when `enabled=false`, rejects non-boolean
+    `enabled` and out-of-range/boolean `minutes`, and sends `1101/6`.
+  - `sleep_status` (`clear_pending`: bool, default `false`): read-only `1101/7`
+    query returning parsed `sleep`, `auto_sleep`, and `auto_sleep_minutes`,
+    clearing any matching pending sleep action (`state: "confirmed"`,
+    `physical_state_confirmed: true`). If a valid parsed `1101/7` readback does
+    not match a stuck pending action (e.g. a timed-out write that never took
+    effect), passing `clear_pending: true` explicitly releases the lock
+    (`state: "pending_cleared"`, `physical_state_confirmed: false`); failed or
+    disabled status queries never clear `pending_action`.
+  - `info`: read-only readiness snapshot (`state: "ready"`, `sleep_ready`,
+    `sleep_blockers`, `last_mode`, `pending_action`, `motion_state`,
+    `motion_state_name`, `motion_fresh`) without transmitting hardware commands.
 - **Reply classification**: write commands preserve the native envelope,
-  always report `physical_state_confirmed: false`, and classify five terminal
-  states — `acknowledged` (only on explicit zero `ErrorCode`), `rejected`,
-  `unconfirmed` (timeout, transport error, or missing `ErrorCode`),
-  `invalid_reply`, and `disabled` (`basic_server.enabled: false`). Any
-  `acknowledged`, `unconfirmed`, or `invalid_reply` sleep write latches
-  `pending_action` and blocks subsequent sleep writes (`command_unresolved`)
-  until `sleep_status` confirms the target state. Note that positive `1101/5`,
-  `1101/6`, and `1101/7` replies in unit tests use the documented `PatrolDevice`
-  envelope and remain pending live M20 Pro hardware verification.
+  always report `physical_state_confirmed: false`, include a human-readable
+  `message`, and classify five terminal states — `acknowledged` (only on
+  explicit zero `ErrorCode`), `rejected`, `unconfirmed` (timeout, transport
+  error, or missing `ErrorCode`), `invalid_reply`, and `disabled`
+  (`basic_server.enabled: false`). Any `acknowledged`, `unconfirmed`, or
+  `invalid_reply` sleep write latches `pending_action` and blocks subsequent
+  sleep writes (`command_unresolved`) until `sleep_status` confirms the target
+  state or explicitly releases it via `clear_pending: true` after a valid
+  parsed readback. Note that positive `1101/5`, `1101/6`, and `1101/7` replies
+  in unit tests use the documented `PatrolDevice` envelope and remain pending
+  live M20 Pro hardware verification.

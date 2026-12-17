@@ -65,14 +65,25 @@ class DeviceCardTests(unittest.TestCase):
         tool_def, = self.bundle.get_all_tools()
         self.assertEqual(("device", "actuator"), (tool_def["name"], tool_def["type"]))
         schema = tool_def["inputSchema"]
+        self.assertIs(True, schema["x-is-dangerous"])
         actions = list(schema["x-action-params"])
         self.assertEqual(["mode", "sleep", "wake", "auto_sleep", "sleep_status"], actions)
+        self.assertEqual(["enabled", "minutes", "confirm"], schema["x-action-params"]["auto_sleep"]["params"])
+        self.assertEqual(["clear_pending"], schema["x-action-params"]["sleep_status"]["params"])
+        self.assertEqual("normal", schema["properties"]["mode"]["default"])
+        self.assertIs(True, schema["properties"]["enabled"]["default"])
+        self.assertEqual(5, schema["properties"]["minutes"]["default"])
+        self.assertIs(False, schema["properties"]["confirm"]["default"])
+        self.assertIs(False, schema["properties"]["clear_pending"]["default"])
         for forbidden in ("lights", "lights_status", "front", "rear"):
             self.assertNotIn(forbidden, actions)
             self.assertNotIn(forbidden, schema["properties"])
 
         self.assertEqual({"state": "ready"}, self.call(action="start"))
-        self.assertEqual({"state": "ready"}, self.call(action="info"))
+        info = self.call(action="info")
+        self.assertEqual(("ready", True, [], "lie", True, None, None),
+                         (info["state"], info["sleep_ready"], info["sleep_blockers"],
+                          info["motion_state_name"], info["motion_fresh"], info["last_mode"], info["pending_action"]))
         self.assertEqual({"state": "idle"}, self.call(action="stop"))
 
         for bad_action in ("lights", "lights_status", "unknown"):
@@ -135,16 +146,21 @@ class DeviceCardTests(unittest.TestCase):
         self.assertEqual(("precondition_failed", "chassis_motion_active"), (res["state"], res["reason"]))
         self.nodes._active_motion = None
 
-        # Non-lying or stale posture blocks sleep.
-        for motion in (
-            {"state": 1, "fresh": True, "age_s": 0.1},
-            {"state": 4, "fresh": False, "age_s": 5.0},
-            {"state": None, "fresh": False, "age_s": None},
+        # Non-lying or stale posture blocks sleep with named state and actionable guidance.
+        for motion, expected_name in (
+            ({"state": 1, "fresh": True, "age_s": 0.1}, "stand"),
+            ({"state": 4, "fresh": False, "age_s": 5.0}, "lie"),
+            ({"state": None, "fresh": False, "age_s": None}, "unknown"),
         ):
             with self.subTest(motion=motion):
                 self.motion = motion
                 res = self.call(action="sleep", confirm=True)
-                self.assertEqual(("precondition_failed", "fresh_lying_feedback_required"), (res["state"], res["reason"]))
+                self.assertEqual(("precondition_failed", "fresh_lying_feedback_required", expected_name),
+                                 (res["state"], res["reason"], res["motion_state_name"]))
+                self.assertTrue(res["message"])
+                info = self.call(action="info")
+                self.assertFalse(info["sleep_ready"])
+                self.assertIn("fresh_lying_feedback_required", info["sleep_blockers"])
         self.native.request.assert_not_called()
 
         # Tracked navigation mode blocks sleep until switched back to normal/assist.
@@ -182,15 +198,26 @@ class DeviceCardTests(unittest.TestCase):
             {"enabled": True, "minutes": 4, "confirm": True},
             {"enabled": True, "minutes": 31, "confirm": True},
             {"enabled": True, "minutes": True, "confirm": True},
+            {"enabled": True, "minutes": "10", "confirm": True},
         ):
             with self.subTest(bad_args=bad_args):
                 with self.assertRaises(ValueError):
                     self.call(action="auto_sleep", **bad_args)
+        with self.assertRaises(ValueError):
+            self.call(action="sleep_status", clear_pending="true")
         self.native.request.assert_not_called()
+
+        # Blank minutes from Canvas defaults to 5 when enabled=True.
+        self.native.request.return_value = {"state": "disabled"}
+        for blank in (None, ""):
+            with self.subTest(blank_minutes=blank):
+                res = self.call(action="auto_sleep", enabled=True, minutes=blank, confirm=True)
+                self.assertEqual(("disabled", None), (res["state"], res["pending_action"]))
+                self.native.request.assert_called_with(1101, 6, {"Auto": True, "Sleep": False, "Time": 5})
 
         # Rejected or disabled writes do not latch pending_action.
         self.native.request.return_value = {"state": "disabled"}
-        dis = self.call(action="auto_sleep", enabled=False, confirm=True)
+        dis = self.call(action="auto_sleep", enabled=False, minutes="", confirm=True)
         self.assertEqual(("disabled", None), (dis["state"], dis["pending_action"]))
         self.native.request.assert_called_with(1101, 6, {"Auto": False})
 
@@ -238,6 +265,36 @@ class DeviceCardTests(unittest.TestCase):
         ok = self.call(action="sleep_status")
         self.assertEqual(("confirmed", False, True, 15, True, None),
                          (ok["state"], ok["sleep"], ok["auto_sleep"], ok["auto_sleep_minutes"], ok["physical_state_confirmed"], ok["pending_action"]))
+        self.assertTrue(ok["message"])
+
+        # Clear-pending recovery: a timed-out write that never took effect can be released
+        # ONLY after a valid parsed 1101/7 reply with explicit clear_pending=True.
+        self.native.request.side_effect = TimeoutError("dropped")
+        self.assertEqual("unconfirmed", self.call(action="sleep", confirm=True)["state"])
+        self.assertEqual("command_unresolved", self.call(action="sleep", confirm=True)["state"])
+
+        # Failed status or empty Items never clears pending_action even with clear_pending=True.
+        self.assertEqual(("status_unavailable", "sleep"),
+                         (self.call(action="sleep_status", clear_pending=True)["state"],
+                          self.call(action="sleep_status", clear_pending=True)["pending_action"]))
+        self.native.request.side_effect = None
+        self.native.request.return_value = {"PatrolDevice": {"Type": 1101, "Command": 7, "Items": {}}}
+        empty_st = self.call(action="sleep_status", clear_pending=True)
+        self.assertEqual(("pending_feedback", "sleep", False),
+                         (empty_st["state"], empty_st["pending_action"], empty_st["physical_state_confirmed"]))
+
+        # Valid parsed mismatch + clear_pending=True releases the stuck lock cleanly.
+        self.native.request.return_value = _sleep_reply(sleep=0, auto=0, minutes=5)
+        cleared = self.call(action="sleep_status", clear_pending=True)
+        self.assertEqual(("pending_cleared", "sleep", None, False, False),
+                         (cleared["state"], cleared["cleared_pending_action"], cleared["pending_action"],
+                          cleared["sleep"], cleared["physical_state_confirmed"]))
+        self.assertTrue(cleared["message"])
+
+        # Subsequent write is now unblocked.
+        self.native.request.return_value = _ack(6, 0)
+        retried = self.call(action="sleep", confirm=True)
+        self.assertEqual(("acknowledged", "sleep"), (retried["state"], retried["pending_action"]))
 
     def test_motion_summary_reports_freshness_from_received_at(self):
         nodes = object.__new__(device.M20Nodes)
