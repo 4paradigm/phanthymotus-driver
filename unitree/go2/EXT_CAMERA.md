@@ -126,14 +126,48 @@ it is streaming. Consumers such as `measure` and `navi` join it by `topic`.
   `unitree/go2/realsense_color` with the intrinsics of the configured RGB
   resolution. Because the ids differ, `navi` and `measure` refuse color
   detections paired with this unregistered depth; detect on infrared instead.
-- Depth/infrared declare the message `frame_id` but no
-  `vendor.registration_to_color`: `navi` stops as BLIND on `unknown`, while
-  depth is already on the infrared grid, so the id comparison is the guard.
-  Depth's pipeline is `["unitree/go2/ext_camera", "native_depth"]`.
+- Depth/infrared declare the message `frame_id`. As on
+  `deep_robotics/s10_pro`, depth says what it is registered to with
+  `vendor.registered_view: "infrared_left"` and `depth_aligned_to_rgb: false`,
+  not with `registration_to_color` (whose `unknown` `navi` reads as BLIND);
+  the differing color id is what refuses a color+depth pairing.
+  Every pipeline is `["unitree/go2/ext_camera"]`: the driver is the only stage.
+- The probe runs once per camera: concurrent `config`/`start` calls share one
+  probe, a later failure never replaces intrinsics already read, and the
+  device list is re-enumerated first, so a RealSense plugged in after the
+  driver started is still probed on its first `start`.
 - A plain USB camera, an RGB size without SDK intrinsics, or a failed probe is
   declared with `K: null`, `source: unknown`; a probe failure is also reported
   as `camera_info_error` and retried on the next `config`/`start`. Streaming is
   never blocked by it.
+
+## Camera mount (`body_mount`)
+
+`navi` drops floor pixels by height only when it knows where the camera is
+relative to the ground. Without that it stays in 2D camera mode, and on a
+walking Go2 the floor ahead reads as an obstacle ("前方被挡住了 … 前向制动").
+Following `deep_robotics/s10_pro/front_depth.py`, the depth output can declare
+a dynamic, ground-projected `motus.camera_mount/1`:
+
+- Set `plugins.ext_camera.realsense_mount` in `config.yaml` to the **measured**
+  lens position relative to the trunk centre (`base_link`): `forward_m`,
+  `left_m`, `up_m`, `pitch_down_deg`, and `measured_on`. Roll and yaw of the
+  mount are taken as zero. Left at `null` (the default), nothing is declared
+  and `navi` says so in `degraded`; a malformed value is reported under
+  `info().realsense_mount.error` and treated the same way.
+- With a mount, the capture process subscribes `rt/sportmodestate` and, for
+  every depth frame, publishes on `<depth topic>/body_mount` (std_msgs/String
+  JSON, before the frame, same `stamp_ns` as its header) the transform
+  levelled by IMU roll/pitch and lifted by `body_height`. A pose older than
+  100 ms relative to the frame, a `body_height` outside 0.10–0.60 m (lying
+  down), or a missing feed is published as `status: "unavailable"` with a
+  reason. Counts are in `info().body_mount`.
+- Depth headers carry the RealSense capture time mapped to host realtime
+  (`global_time_enabled`), declared as `timestamp_semantics:
+  source_capture_mapped` with a `clock_reference`, which is what lets `navi`
+  pair each frame with its mount.
+- `accuracy_validated` is `false`: the mount is hand-measured. Check it on the
+  robot by confirming the standing floor projects to about 0 m.
 
 ## Build and verification
 

@@ -5,14 +5,23 @@ profile; no stream is opened). Depth is published on the left-infrared pixel
 grid and is not registered to color, so depth and infrared share one camera id
 and color has another: measure refuses to combine detections and depth whose
 ids differ, which is exactly the color+depth pairing that would measure wrong;
-navi refuses the same pairing at start.
+navi refuses the same pairing at start. Like s10_pro's front depth, the
+depth entry says so in `vendor` (`registered_view`, `depth_aligned_to_rgb`)
+instead of declaring `registration_to_color`, whose `unknown` navi reads as
+BLIND.
 A plain USB camera has no calibration and is declared `unknown`.
+
+With a measured `realsense_mount`, the depth entry also declares the capture
+clock and a dynamic `vendor.body_mount` (see body_mount.py).
 """
 from __future__ import annotations
 
 import math
+import socket
 
 from common.camera_info import build
+
+import body_mount
 
 STEREO_ID = 'unitree/go2/realsense_stereo'
 COLOR_ID = 'unitree/go2/realsense_color'
@@ -67,17 +76,32 @@ def read(rs, device, width: int, height: int) -> dict:
 
 
 def declaration(*, topic: str, format: str, channel: str, namespace: str, width=None, height=None,
-                realsense: bool = False, factory: dict = None) -> dict:
-    """One `camera_info` entry for an ext_camera instance's current output."""
+                realsense: bool = False, factory: dict = None, mount_epoch: str = None) -> dict:
+    """One `camera_info` entry for an ext_camera instance's current output.
+
+    `mount_epoch` is given only when a measured mount is configured; the depth
+    entry then declares its capture clock and `vendor.body_mount`.
+    """
     if channel in ('depth', 'infrared'):
         ident = STEREO_ID
-        # No `registration_to_color`: navi treats `unknown` as BLIND, yet depth is
-        # already on the infrared grid. The distinct color id is the guard.
-        vendor = {'frame_id': f'{namespace}_{channel}_optical'}
+        frame_id = f'{namespace}_{channel}_optical'
+        vendor = {'frame_id': frame_id}
+        if channel == 'depth':
+            vendor.update(registered_view='infrared_left', depth_aligned_to_rgb=False,
+                          depth_unit='mm', depth_quantity='optical_z', invalid_depth_value=0)
+            if mount_epoch:
+                vendor.update(
+                    clock_id=body_mount.CLOCK_ID,
+                    clock_reference={'domain_id': socket.gethostname() or 'go2_host',
+                                     'clock_id': 'host_realtime',
+                                     'timestamp_basis': 'host_realtime'},
+                    timestamp_semantics='source_capture_mapped',
+                    timestamp_source='realsense_global_time',
+                    body_mount=body_mount.declaration(topic=f'{topic}/body_mount',
+                                                      frame_id=frame_id, epoch=mount_epoch))
     else:
         ident = COLOR_ID if realsense else USB_ID
         vendor = {}
-    pipeline = [STAGE, 'native_depth'] if channel == 'depth' else [STAGE]
     geometry = {}
     if factory and (factory['width'], factory['height']) == (width, height):
         geometry = dict(K=factory['K'], D=factory['D'],
@@ -85,4 +109,4 @@ def declaration(*, topic: str, format: str, channel: str, namespace: str, width=
                         source='derived-from-K')
         vendor['realsense_distortion_model'] = factory['realsense_distortion_model']
     return build(topic=topic, id=ident, format=format, width=width, height=height,
-                 pipeline=pipeline, vendor=vendor, **geometry)
+                 pipeline=[STAGE], vendor=vendor, **geometry)

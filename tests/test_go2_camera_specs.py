@@ -108,5 +108,27 @@ class ProbeTests(unittest.TestCase):
                 self.assertIn(key, out.get_nowait())
 
 
+
+class CaptureStampTests(unittest.TestCase):
+    """Depth headers carry capture time on host_realtime only when the SDK maps it."""
+    sdk = types.SimpleNamespace(timestamp_domain=types.SimpleNamespace(
+        global_time='global', system_time='system', hardware_clock='hw'))
+
+    def frame(self, domain, stamp_ms):
+        return types.SimpleNamespace(get_frame_timestamp_domain=lambda: domain,
+                                     get_timestamp=lambda: stamp_ms)
+
+    def test_global_time_is_mapped_to_nanoseconds(self):
+        # A float ms stamp near 1.8e12 resolves to ~0.25 us; the header and the
+        # mount reuse the same integer, so pairing is exact regardless.
+        stamp = realsense.capture_ns(self.sdk, self.frame('global', 1797500643261.5))
+        self.assertIsInstance(stamp, int)
+        self.assertLess(abs(stamp - 1797500643261500000), 1000)
+
+    def test_device_clock_is_not_a_host_stamp(self):
+        self.assertIsNone(realsense.capture_ns(self.sdk, self.frame('hw', 123456.0)))
+        self.assertIsNone(realsense.capture_ns(self.sdk, self.frame('global', float('nan'))))
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -1,4 +1,5 @@
 """Camera discovery regression tests using V4L2 output from the Go2 host."""
+import itertools
 import sys
 from contextlib import nullcontext
 import threading
@@ -168,8 +169,9 @@ class FakeRGB:
 
 
 class FakeStereo:
-    def __init__(self, namespace, usb_path):
+    def __init__(self, namespace, usb_path, mount=None, network_iface=''):
         self.usb_path = usb_path
+        self.mount, self.network_iface = mount, network_iface
         self.routes = {}
 
     def start(self, instance_id, channel):
@@ -320,10 +322,17 @@ class CameraInfoTests(unittest.TestCase):
     def test_depth_and_infrared_share_a_grid_and_id(self):
         self.plugin.dispatch('config', {'instance_id': 'card-a', 'channel': 'depth'})
         depth, _ = self.declaration()
-        # navi goes BLIND on registration_to_color 'unknown'; the ids guard instead.
+        # As s10_pro: say what depth is registered to instead of declaring
+        # registration_to_color, whose 'unknown' navi reads as BLIND.
         self.assertNotIn('registration_to_color', depth['vendor'])
+        self.assertEqual((depth['vendor']['registered_view'], depth['vendor']['depth_aligned_to_rgb']),
+                         ('infrared_left', False))
         self.assertEqual(depth['vendor']['frame_id'], 'robot_a_depth_optical')
-        self.assertEqual(depth['pipeline'], ['unitree/go2/ext_camera', 'native_depth'])
+        # No invented stages: the driver is the only one that touched it.
+        self.assertEqual(depth['pipeline'], ['unitree/go2/ext_camera'])
+        # Without a measured mount there is no body_mount and no clock claim.
+        self.assertNotIn('body_mount', depth['vendor'])
+        self.assertNotIn('timestamp_semantics', depth['vendor'])
         self.plugin.dispatch('config', {'instance_id': 'card-b', 'channel': 'infrared'})
         infrared, _ = self.declaration('card-b')
         self.assertEqual(infrared['pipeline'], ['unitree/go2/ext_camera'])
@@ -383,6 +392,96 @@ class CameraInfoTests(unittest.TestCase):
         self.probe.side_effect = probe
         self.plugin.dispatch('start', {'instance_id': 'card-a', 'channel': 'depth'})
         self.assertEqual(seen[0]['state'], 'running')
+
+
+    def test_concurrent_probes_run_once_and_an_error_never_replaces_a_result(self):
+        gate, entered = threading.Event(), threading.Event()
+
+        def slow_probe(usb_path):
+            entered.set()
+            self.assertTrue(gate.wait(2))
+            return INTRINSICS
+
+        self.probe.side_effect = slow_probe
+        first = threading.Thread(target=self.plugin.dispatch,
+                                 args=('config', {'instance_id': 'card-a', 'channel': 'depth'}))
+        first.start()
+        self.assertTrue(entered.wait(2))
+        # A second instance on the same RealSense while the probe is in flight.
+        self.plugin.dispatch('config', {'instance_id': 'card-b', 'channel': 'infrared'})
+        gate.set()
+        first.join(2)
+        self.assertEqual(self.probe.call_count, 1)
+        self.plugin._intrinsics['test-a'] = INTRINSICS
+        self.probe.side_effect = RuntimeError('late failure')
+        self.plugin._read_intrinsics('card-a', {})
+        decl, result = self.declaration()
+        self.assertEqual(decl['source'], 'derived-from-K')
+        self.assertNotIn('camera_info_error', result)
+
+    def test_camera_plugged_in_after_start_is_probed_on_its_first_start(self):
+        # Nothing at driver start; the RealSense appears before the first start.
+        ext._enumerate_ext_cameras.side_effect = itertools.chain([[]], itertools.repeat(self.devices))
+        plugin = ext.ExtCameraPlugin({}, 'robot_a', None)
+        self.assertEqual(plugin._available_devices, [])
+        plugin.dispatch('start', {'instance_id': 'card-a', 'device_path': '/dev/video4', 'channel': 'depth'})
+        self.probe.assert_called_once_with('test-a')
+        decl = plugin.dispatch('info', {'instance_id': 'card-a'})['camera_info'][0]
+        self.assertEqual(decl['source'], 'derived-from-K')
+
+MOUNT = {'forward_m': 0.30, 'left_m': 0.0, 'up_m': 0.10, 'pitch_down_deg': 15, 'measured_on': '2026-12-18'}
+
+
+class BodyMountDeclarationTests(unittest.TestCase):
+    """A measured mount turns on the dynamic depth body_mount, as on s10_pro."""
+    setUp = CameraChannelTests.setUp
+
+    def depth(self, plugin):
+        plugin.dispatch('config', {'instance_id': 'card-a', 'channel': 'depth'})
+        result = plugin.dispatch('info', {'instance_id': 'card-a'})
+        decl = result['camera_info'][0]
+        parse(decl)
+        return decl, result
+
+    def test_declaration_satisfies_navis_mount_contract(self):
+        plugin = ext.ExtCameraPlugin({'realsense_mount': MOUNT}, 'robot_a', None, network_iface='eth0')
+        decl, result = self.depth(plugin)
+        vendor = decl['vendor']
+        mount = vendor['body_mount']
+        # The checks navi's camera.mount_topic() applies before using a mount.
+        self.assertEqual(vendor['clock_reference']['clock_id'], 'host_realtime')
+        self.assertEqual(vendor['clock_reference']['timestamp_basis'], 'host_realtime')
+        self.assertTrue(vendor['clock_reference']['domain_id'])
+        self.assertEqual(vendor['timestamp_semantics'], 'source_capture_mapped')
+        self.assertEqual((mount['schema'], mount['mode'], mount['length_unit']),
+                         ('motus.camera_mount/1', 'dynamic', 'm'))
+        self.assertEqual((mount['parent_frame'], mount['origin'], mount['transform_direction']),
+                         ('base_link', 'ground_projected', 'body_from_camera'))
+        self.assertEqual(mount['child_frame'], vendor['frame_id'])
+        self.assertEqual(mount['topic'], decl['topic'] + '/body_mount')
+        for key in ('epoch', 'version'):
+            self.assertTrue(isinstance(mount[key], str) and mount[key])
+        self.assertTrue(isinstance(vendor['clock_id'], str) and vendor['clock_id'])
+        self.assertIs(mount['accuracy_validated'], False)
+        self.assertEqual(result['realsense_mount'], {'configured': True, 'measured_on': '2026-12-18',
+                                                     'error': None})
+        plugin.dispatch('start', {'instance_id': 'card-a'})
+        session = plugin._sessions['test-a']
+        self.assertEqual((session.mount['epoch'], session.network_iface), (mount['epoch'], 'eth0'))
+
+    def test_infrared_and_color_never_carry_a_mount(self):
+        plugin = ext.ExtCameraPlugin({'realsense_mount': MOUNT}, 'robot_a', None)
+        for channel in ('infrared', 'rgb'):
+            plugin.dispatch('config', {'instance_id': 'card-a', 'channel': channel})
+            decl = plugin.dispatch('info', {'instance_id': 'card-a'})['camera_info'][0]
+            self.assertNotIn('body_mount', decl['vendor'])
+
+    def test_malformed_mount_is_reported_and_treated_as_unmeasured(self):
+        plugin = ext.ExtCameraPlugin({'realsense_mount': {**MOUNT, 'measured_on': ''}}, 'robot_a', None)
+        decl, result = self.depth(plugin)
+        self.assertNotIn('body_mount', decl['vendor'])
+        self.assertFalse(result['realsense_mount']['configured'])
+        self.assertIn('measured_on', result['realsense_mount']['error'])
 
 
 if __name__ == '__main__':

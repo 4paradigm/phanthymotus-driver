@@ -14,6 +14,7 @@ import re
 import subprocess
 import threading
 import time
+import uuid
 from typing import Any, Optional
 from pathlib import Path
 
@@ -27,6 +28,7 @@ from std_msgs.msg import Header
 from sensor_msgs.msg import CompressedImage
 from audio_msgs.msg import AudioChunk
 
+import body_mount
 import camera_specs
 
 log = logging.getLogger(__name__)
@@ -709,15 +711,26 @@ class _StereoCameraNode:
 class ExtCameraPlugin:
     PREFIX = "ext_camera"
 
-    def __init__(self, plugin_cfg: dict, namespace: str, executor):
+    def __init__(self, plugin_cfg: dict, namespace: str, executor, network_iface: str = ''):
         self._namespace = namespace
         self._executor = executor
+        self._network_iface = network_iface
         self._lock = threading.RLock()
         self._nodes = {}
         self._instance_configs = {}
         self._sessions = {}
         self._intrinsics = {}  # usb_path -> factory intrinsics, or an error string
+        self._probing = set()  # usb_paths with a probe in flight
         self._available_devices = _enumerate_ext_cameras()
+        # A measured RealSense mount enables the dynamic depth body_mount;
+        # a malformed one is reported and treated as not measured.
+        self._mount = self._mount_error = None
+        try:
+            self._mount = body_mount.parse_config((plugin_cfg or {}).get('realsense_mount'))
+        except ValueError as exc:
+            self._mount_error = str(exc)
+            log.warning(f'[ext_camera] {exc}; depth body_mount disabled')
+        self._mount_epoch = f'go2-ext-camera-{uuid.uuid4().hex[:12]}' if self._mount else None
 
     def get_tools(self) -> list:
         devices = [{"const": d["path"], "title": f"{d['name']} ({d['path']})"}
@@ -783,7 +796,7 @@ class ExtCameraPlugin:
             return [camera_specs.declaration(topic=topic, format=topic_out[0]['format'],
                                              channel=channel, namespace=self._namespace,
                                              width=width, height=height, realsense=realsense,
-                                             factory=factory)], error
+                                             factory=factory, mount_epoch=self._mount_epoch)], error
         except ValueError as exc:
             return [], str(exc)
 
@@ -795,19 +808,26 @@ class ExtCameraPlugin:
         """
         with self._lock:
             path = args.get('device_path') or self._instance_configs.get(instance_id, {}).get('device_path')
-            devices = self._available_devices
-        device = next((d for d in devices if d['path'] == path), None) if path else (
-            devices[0] if devices else None)
-        usb_path = (device or {}).get('usb_path')
-        if not device or not device.get('realsense') or not usb_path \
-                or isinstance(self._intrinsics.get(usb_path), dict):
-            return
+            # Re-enumerate as `_validate` does: a camera plugged in after start
+            # must be probed, not skipped from the startup list.
+            self._available_devices = devices = _enumerate_ext_cameras()
+            device = next((d for d in devices if d['path'] == path), None) if path else (
+                devices[0] if devices else None)
+            usb_path = (device or {}).get('usb_path')
+            if not device or not device.get('realsense') or not usb_path \
+                    or isinstance(self._intrinsics.get(usb_path), dict) or usb_path in self._probing:
+                return
+            self._probing.add(usb_path)  # one probe per device; others read its result
         from realsense import read_intrinsics
         try:
-            self._intrinsics[usb_path] = read_intrinsics(usb_path)
+            result = read_intrinsics(usb_path)
         except Exception as exc:  # Declared as unknown; never blocks streaming.
-            self._intrinsics[usb_path] = f'RealSense intrinsics unavailable: {exc}'
-            log.warning(f'[ext_camera] {self._intrinsics[usb_path]}')
+            result = f'RealSense intrinsics unavailable: {exc}'
+            log.warning(f'[ext_camera] {result}')
+        with self._lock:
+            self._probing.discard(usb_path)
+            if not isinstance(self._intrinsics.get(usb_path), dict):
+                self._intrinsics[usb_path] = result
 
     def _info(self, instance_id):
         cfg = self._instance_configs.get(instance_id, {})
@@ -821,6 +841,10 @@ class ExtCameraPlugin:
                   'active_instances': list(self._nodes)}
         if error:
             result['camera_info_error'] = error
+        if channel == 'depth':
+            result['realsense_mount'] = {'configured': self._mount is not None,
+                                         'measured_on': (self._mount or {}).get('measured_on'),
+                                         'error': self._mount_error}
         return result
 
     def _validate(self, cfg):
@@ -868,7 +892,10 @@ class ExtCameraPlugin:
         from realsense import RealSenseSession
         usb_path = device['usb_path']
         if usb_path not in self._sessions:
-            self._sessions[usb_path] = RealSenseSession(self._namespace, usb_path)
+            mount = ({'matrix': body_mount.body_from_optical(self._mount), 'epoch': self._mount_epoch}
+                     if self._mount else None)
+            self._sessions[usb_path] = RealSenseSession(self._namespace, usb_path, mount=mount,
+                                                        network_iface=self._network_iface)
         return _StereoCameraNode(self._sessions[usb_path], instance_id, channel)
 
     def dispatch(self, action, args):

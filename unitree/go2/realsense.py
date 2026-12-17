@@ -8,6 +8,8 @@ from __future__ import annotations
 import multiprocessing as mp
 import copy
 import hashlib
+import json
+import math
 from pathlib import Path
 import queue
 import re
@@ -123,14 +125,50 @@ def read_intrinsics(usb_path, timeout=PROBE_SECONDS):
     return result['intrinsics']
 
 
-def _capture(namespace, usb_path, routes, commands, quit_event, status_queue):
-    """Process boundary bounds SDK failures and isolates capture from robot RPC."""
+def capture_ns(rs, frame):
+    """Capture time on the host realtime clock, or None if the SDK cannot map it.
+
+    With `global_time_enabled` the SDK translates the device clock into host
+    system time; only those domains are capture stamps on `host_realtime`.
+    """
+    if frame.get_frame_timestamp_domain() not in (rs.timestamp_domain.global_time,
+                                                  rs.timestamp_domain.system_time):
+        return None
+    stamp = frame.get_timestamp()
+    return int(round(stamp * 1e6)) if math.isfinite(stamp) and stamp > 0 else None
+
+
+def _start_pose_feed(network_iface):
+    """Subscribe `rt/sportmodestate` in this process, as the speaker worker does."""
+    from body_mount import PoseCache
+    from unitree_sdk2py.core.channel import ChannelFactoryInitialize, ChannelSubscriber
+    from unitree_sdk2py.idl.unitree_go.msg.dds_ import SportModeState_
+    poses = PoseCache()
+    if network_iface:
+        ChannelFactoryInitialize(0, network_iface)
+    else:
+        ChannelFactoryInitialize(0)
+    subscriber = ChannelSubscriber("rt/sportmodestate", SportModeState_)
+    subscriber.Init(poses.on_state, 10)
+    return poses, subscriber
+
+
+def _capture(namespace, usb_path, routes, commands, quit_event, status_queue,
+             mount=None, network_iface=''):
+    """Process boundary bounds SDK failures and isolates capture from robot RPC.
+
+    `mount` (`{"matrix", "epoch"}`) pairs every depth frame with a dynamic
+    body mount on `<depth topic>/body_mount`, published before the frame.
+    """
     from common import logsafe
     logsafe.install(check_fd=False)
 
     sensor = node = None
     opened = streaming = False
     status = {"frames": {}, "last_frame": {}, "channels": {}, "error": None}
+    if mount:
+        status["body_mount"] = {"available": 0, "unavailable": 0, "last_reason": None,
+                                "error": None}
     try:
         import cv2
         import pyrealsense2 as rs
@@ -152,6 +190,16 @@ def _capture(namespace, usb_path, routes, commands, quit_event, status_queue):
             raise RuntimeError("RealSense reported an invalid depth scale")
         status["device_name"] = device.get_info(rs.camera_info.name)
         status["depth_scale_m"] = scale
+        poses = state_subscriber = None
+        if mount:
+            from std_msgs.msg import String
+            from body_mount import sample as mount_sample
+            try:
+                if sensor.supports(rs.option.global_time_enabled):
+                    sensor.set_option(rs.option.global_time_enabled, 1)
+                poses, state_subscriber = _start_pose_feed(network_iface)
+            except Exception as exc:  # Mounts go out as unavailable; depth keeps streaming.
+                status["body_mount"]["error"] = f"body pose feed unavailable: {exc}"
         profiles = []
         for kind, fmt, index in ((rs.stream.depth, rs.format.z16, 0),
                                  (rs.stream.infrared, rs.format.y8, 1)):
@@ -168,6 +216,7 @@ def _capture(namespace, usb_path, routes, commands, quit_event, status_queue):
         usb_suffix = hashlib.sha256(usb_path.encode()).hexdigest()[:12]
         node = rclpy.create_node(f"{namespace}_realsense_stereo_{usb_suffix}")
         publishers = {}
+        mount_publishers = {}
         frames = rs.frame_queue(4)
         sensor.open(profiles)
         opened = True
@@ -185,11 +234,15 @@ def _capture(namespace, usb_path, routes, commands, quit_event, status_queue):
             for key in list(publishers):
                 if key not in routes or publishers[key][0] != routes[key]:
                     node.destroy_publisher(publishers.pop(key)[1])
+                    if key in mount_publishers:
+                        node.destroy_publisher(mount_publishers.pop(key))
             for key, channel in routes.items():
                 if key not in publishers:
                     topic = f"/{namespace}/ext_camera/{key.replace('-', '_')}/{channel}"
                     publishers[key] = (channel, node.create_publisher(
                         CompressedImage, topic, qos_profile_sensor_data))
+                    if mount and channel == "depth":
+                        mount_publishers[key] = node.create_publisher(String, f"{topic}/body_mount", 10)
             ok, frame = frames.try_wait_for_frame(200)
             now = time.monotonic()
             if any(t is None for t in last_received.values()):
@@ -211,8 +264,27 @@ def _capture(namespace, usb_path, routes, commands, quit_event, status_queue):
                 continue
             raw = np.asanyarray(frame.get_data())
             msg = CompressedImage()
-            msg.header.stamp = node.get_clock().now().to_msg()
+            stamp_ns = capture_ns(rs, frame)
+            mapped = stamp_ns is not None
+            if not mapped:
+                stamp_ns = time.time_ns()
+            msg.header.stamp.sec = stamp_ns // 1_000_000_000
+            msg.header.stamp.nanosec = stamp_ns % 1_000_000_000
             msg.header.frame_id = f"{namespace}_{stream}_optical"
+            if stream == "depth" and mount_publishers:
+                counts = status["body_mount"]
+                pose, reason = None, counts["error"]
+                if reason is None:
+                    pose, reason = (poses.at(stamp_ns) if mapped else
+                                    (None, "depth frame has no host-mapped capture timestamp"))
+                payload = mount_sample(frame_id=msg.header.frame_id, epoch=mount["epoch"],
+                                       stamp_ns=stamp_ns, body_from_camera=mount["matrix"],
+                                       pose=pose, reason=reason)
+                text = String(data=json.dumps(payload, allow_nan=False))
+                for key, pub in mount_publishers.items():
+                    pub.publish(text)
+                counts["available" if pose else "unavailable"] += 1
+                counts["last_reason"] = reason
             if stream == "depth":
                 msg.format = "16UC1; compressedDepth zlib"
                 msg.data = encode_depth(raw, scale)
@@ -257,8 +329,9 @@ def _capture(namespace, usb_path, routes, commands, quit_event, status_queue):
 class RealSenseSession:
     """One stereo device shared by ext_camera instances bound to its physical USB path."""
 
-    def __init__(self, namespace, usb_path):
+    def __init__(self, namespace, usb_path, mount=None, network_iface=''):
         self.namespace, self.usb_path = namespace, usb_path
+        self.mount, self.network_iface = mount, network_iface
         self._lock = threading.RLock()
         self._ctx = mp.get_context('spawn')
         self._proc = self._queue = self._quit = None
@@ -312,7 +385,7 @@ class RealSenseSession:
                     self._requested_at[s] = time.monotonic()
                 self._proc = self._ctx.Process(target=_capture, args=(
                     self.namespace, self.usb_path, dict(self._wanted), self._commands,
-                    self._quit, self._queue),
+                    self._quit, self._queue, self.mount, self.network_iface),
                     name='go2_realsense_stereo', daemon=True)
                 self._proc.start()
             else:
@@ -360,6 +433,7 @@ class RealSenseSession:
                 'unit': 'mm' if channel == 'depth' else 'intensity',
                 'depth_scale_m': self._status.get('depth_scale_m') if channel == 'depth' else None,
                 'frames_published': self._status.get('frames', {}).get(instance_id, 0),
+                'body_mount': self._status.get('body_mount') if channel == 'depth' else None,
                 'last_frame_age_s': None if last is None else max(0, now-last),
                 'topic_in': [],
                 'topic_out': [{'topic': f"/{self.namespace}/ext_camera/{instance_id.replace('-', '_')}/{channel}",
