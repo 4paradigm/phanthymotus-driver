@@ -56,7 +56,7 @@ class CoffeePlugin:
     def __init__(
         self,
         config: dict[str, Any],
-        namespace: str = "elite_armcafe",
+        namespace: str = "qarmbot_armcafe",
         ros2: Any = None,
         *,
         client: CoffeeApiClient | None = None,
@@ -66,7 +66,7 @@ class CoffeePlugin:
         cfg = self.config.get("coffee", {})
         self.client = client if client is not None else CoffeeApiClient(self.config)
         self._ros2 = ros2
-        self._namespace = namespace.strip("/") or "elite_armcafe"
+        self._namespace = namespace.strip("/") or "qarmbot_armcafe"
 
         self._poll_interval_s = max(0.5, float(cfg.get("poll_interval_s", 3.0) or 3.0))
         self._menu_poll_interval_s = max(0.5, float(cfg.get("menu_poll_interval_s", 30.0) or 30.0))
@@ -223,7 +223,7 @@ class CoffeePlugin:
 
             ctx = getattr(self._ros2, "ctx_core", None) or self._ros2.ctx_robot
             executor = getattr(self._ros2, "executor_core", None) or self._ros2.executor_robot
-            self._node = Node("elite_armcafe_coffee", context=ctx)
+            self._node = Node("qarmbot_armcafe_coffee", context=ctx)
             self._msg_type = String
             self._state_publisher = self._node.create_publisher(
                 String,
@@ -251,7 +251,7 @@ class CoffeePlugin:
                 target=self._state_poll_loop,
                 args=(stop_event,),
                 daemon=True,
-                name="elite_coffee_state",
+                name="qarmbot_coffee_state",
             )
             self._state_poll_thread.start()
 
@@ -276,7 +276,7 @@ class CoffeePlugin:
                 target=self._menu_poll_loop,
                 args=(stop_event,),
                 daemon=True,
-                name="elite_coffee_menu",
+                name="qarmbot_coffee_menu",
             )
             self._menu_poll_thread.start()
 

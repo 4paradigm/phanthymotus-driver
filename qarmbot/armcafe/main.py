@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Elite Robots ArmCafe cloud coffee machine MCP driver entry point."""
+"""QarmBot ArmCafe cloud coffee machine MCP driver entry point."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ from common import logsafe
 logsafe.install()
 
 from common.vendor_runtime import run_driver
-from elite_robots.armcafe.coffee_plugin import CoffeePlugin
+from qarmbot.armcafe.coffee_plugin import CoffeePlugin
 
 
 def build_plugins(config: dict, namespace: str, ros2):
@@ -25,8 +25,8 @@ def build_plugins(config: dict, namespace: str, ros2):
 def main() -> None:
     run_driver(
         __file__,
-        "elite-robots-armcafe-driver",
-        "elite-robots-armcafe",
+        "qarmbot-armcafe-driver",
+        "qarmbot-armcafe",
         build_plugins,
     )
 

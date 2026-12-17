@@ -1,9 +1,9 @@
-id: elite-robots-armcafe-driver
-name: Elite Robots ArmCafe Coffee Driver
+id: qarmbot-armcafe-driver
+name: QarmBot ArmCafe Coffee Driver
 category: driver
-hardware_provider: elite_robots
+hardware_provider: qarmbot
 hardware_model: armcafe
-image_name: elite-robots-armcafe
+image_name: qarmbot-armcafe
 port: 15752
 mcp_url: "http://localhost:15752/mcp"
 description: "千臂智能咖啡机（ArmBot 云端 API）驱动，提供状态监测、常驻菜单、下单制作（含实时菜单下拉与艺术拉花）及全量云端运维控制"

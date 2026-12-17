@@ -1,4 +1,4 @@
-# Elite Robots ArmCafe 驱动
+# QarmBot ArmCafe 驱动
 
 千臂智能咖啡机（ArmCafe 云端 REST API）驱动，提供在线/忙碌状态监测、常驻饮品菜单发布、单/多杯下单制作（支持实时菜单提示与艺术拉花上传）以及完整云端运维控制。
 
@@ -40,10 +40,10 @@
 
 ```bash
 # 本驱动单元测试
-python3 -B -m pytest tests/test_elite_armcafe_driver.py -v
+python3 -B -m pytest tests/test_qarmbot_armcafe_driver.py -v
 
 # 共享 ACP 辅助函数与仓库级部署契约校验
 python3 -B -m pytest tests/test_snapshot_archive.py tests/test_deploy_restart_policy.py -v
 python3 -B -m pytest tests/test_dockerfile_copies.py -k armcafe -v
-python3 -B scripts/check_service_yml.py elite_robots/armcafe
+python3 -B scripts/check_service_yml.py qarmbot/armcafe
 ```

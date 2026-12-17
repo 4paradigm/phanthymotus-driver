@@ -1,4 +1,4 @@
-"""Unit tests for the Elite Robots ArmCafe cloud coffee driver."""
+"""Unit tests for the QarmBot ArmCafe cloud coffee driver."""
 
 from __future__ import annotations
 
@@ -16,8 +16,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from common.vendor_runtime import DriverBundle, marked_strings
-from elite_robots.armcafe.coffee_client import CoffeeApiClient, CoffeeApiError, compute_md5_sign
-from elite_robots.armcafe.coffee_plugin import CoffeeBusyError, CoffeePlugin
+from qarmbot.armcafe.coffee_client import CoffeeApiClient, CoffeeApiError, compute_md5_sign
+from qarmbot.armcafe.coffee_plugin import CoffeeBusyError, CoffeePlugin
 
 
 def _make_fake_coffee_requester(
@@ -81,8 +81,16 @@ def _make_fake_coffee_requester(
 
 
 def test_driver_yaml_and_tool_schemas_contract():
-    driver_yaml = yaml.safe_load((ROOT / "elite_robots/armcafe/driver.yaml").read_text(encoding="utf-8"))
+    driver_yaml = yaml.safe_load((ROOT / "qarmbot/armcafe/driver.yaml").read_text(encoding="utf-8"))
     assert driver_yaml["port"] == 15752
+    assert driver_yaml["hardware_provider"] == "qarmbot"
+    assert driver_yaml["image_name"] == "qarmbot-armcafe"
+
+    # deploy/service.yml top-level service key must start at column 0 (no leading indentation)
+    # so run-pr-image.sh can parse the service name from /deploy/service.yml.
+    service_text = (ROOT / "qarmbot/armcafe/deploy/service.yml").read_text(encoding="utf-8")
+    first_non_empty = next(line for line in service_text.splitlines() if line.strip() and not line.lstrip().startswith("#"))
+    assert first_non_empty == "qarmbot-armcafe:"
     card_pairs = [(c["name"], c["type"]) for c in driver_yaml["cards"]]
     assert card_pairs == [
         ("coffee_state", "sensor"),
@@ -118,10 +126,10 @@ def test_driver_yaml_and_tool_schemas_contract():
 
     # Persistent sensor topics.
     assert tools["coffee_state"]["topic_out"] == [
-        {"topic": "/elite_armcafe/state/coffee_state", "format": "data/json"}
+        {"topic": "/qarmbot_armcafe/state/coffee_state", "format": "data/json"}
     ]
     assert tools["coffee_menu"]["topic_out"] == [
-        {"topic": "/elite_armcafe/state/coffee_menu", "format": "data/json"}
+        {"topic": "/qarmbot_armcafe/state/coffee_menu", "format": "data/json"}
     ]
 
     # coffee_maker schema contract.
@@ -1467,7 +1475,7 @@ def test_ops_password_fail_closed_and_blank_replay_safety(monkeypatch):
 
 
 def test_try_make_does_not_complete_without_seeing_busy(monkeypatch):
-    import elite_robots.armcafe.coffee_plugin as cp_mod
+    import qarmbot.armcafe.coffee_plugin as cp_mod
 
     poll_count = [0]
     completions: list[tuple[str, str, dict]] = []
