@@ -12,6 +12,12 @@ from agibot.A3.teleop_selfcheck import check
 A3 = Path(__file__).resolve().parents[1]
 
 
+def runtime_files(dockerfile):
+    return {path.name for line in dockerfile.splitlines() if line.startswith("COPY ")
+            and line.split()[-1] == "/work/agibot/A3/"
+            for pattern in line.split()[1:-1] for path in A3.glob(pattern) if path.is_file()}
+
+
 class ImageTests(unittest.TestCase):
     def test_numerical_selfcheck_runs_child_and_reaps_it(self):
         result = check()
@@ -29,8 +35,7 @@ class ImageTests(unittest.TestCase):
     def test_image_runs_selfcheck_after_modules_and_model_are_copied(self):
         dockerfile = (A3/"Dockerfile").read_text()
         before_check = dockerfile[:dockerfile.index("python3 -m agibot.A3.teleop_selfcheck --image")]
-        copied = {name for line in before_check.splitlines() if line.startswith("COPY ")
-                  and line.split()[-1] == "/work/agibot/A3/" for name in line.split()[1:-1]}
+        copied = runtime_files(before_check)
         self.assertIn("teleop_selfcheck.py", copied)
         self.assertIn("teleop_bridge.py", copied)
         self.assertIn("COPY resource/ /work/agibot/A3/resource/", before_check)
@@ -49,15 +54,17 @@ class ImageTests(unittest.TestCase):
 
     def test_default_image_excludes_engineering_entry_points(self):
         source = (A3/"Dockerfile").read_text()
-        self.assertNotIn("COPY teleop_*.py", source)
+        self.assertIn("COPY teleop_*.py", source)
+        copied = runtime_files(source)
         for name in ("teleop_behavior.py", "teleop_probe.py", "teleop_evidence.py", "engineering/"):
             self.assertNotIn(name, source)
+            self.assertNotIn(name, copied)
         self.assertIn("main.py", source)
 
     def test_runtime_copies_all_relative_teleop_dependencies(self):
         source = (A3/"Dockerfile").read_text()
-        copied = {word for line in source.splitlines() if line.startswith("COPY ")
-                  for word in line.split()[1:-1] if word.startswith("teleop_")}
+        copied = {name for name in runtime_files(source) if name.startswith("teleop_")}
+        self.assertEqual(copied, {path.name for path in A3.glob("teleop_*.py")})
         for filename in copied:
             tree = ast.parse((A3/filename).read_text())
             for node in ast.walk(tree):

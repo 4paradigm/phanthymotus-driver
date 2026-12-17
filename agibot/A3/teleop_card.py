@@ -46,7 +46,6 @@ class TeleopPreviewCard:
         self.control_cache = None
         self.last_external_command_ns = None
         self.live_started_ns = None
-        self.motion_player_probe_sample = None
         self.running = False
         self.error = None
         self.input_topic = None
@@ -270,17 +269,7 @@ class TeleopPreviewCard:
                            if self.last_external_command_ns is not None
                            else self.live_started_ns)
             quiet = bool(quiet_since is not None and now - quiet_since >= 1_000_000_000)
-            sample = self.motion_player_probe_sample
-            mp_stopped = bool(sample is not None and sample[0] is True
-                              and 0 <= now - sample[1] <= 5_000_000_000)
-            old = cache.samples.get("authority")
-            if old is None or now > old[1]:
-                cache.update_authority(
-                    external_writer_absent=quiet,
-                    motion_player_stopped=mp_stopped,
-                    evidence_id="periodic_mdu_56444_probe+live_arm_monitor",
-                    received_ns=now)
-            return cache.observation()
+            return cache.observation(external_writer_absent=quiet)
 
     def _resume_worker(self):
         # A repeat start is idempotent unless the numerical child retired.
@@ -320,9 +309,12 @@ class TeleopPreviewCard:
                 from .teleop_pipeline import OfflinePipeline
                 from .teleop_executor import OfflineBus, OfflineExecutor, ReferenceExecutor
                 from .teleop_bridge import PreviewBridge
-                from .teleop_output import ControlStateCache, RobotReferenceBus, verify_motion_player_stopped
+                from .teleop_output import ControlStateCache, RobotReferenceBus
+                from .teleop_motion_player import MDU_ENV, verify_motion_player_stopped
                 if mode == "live":
-                    (self.motion_player_probe or verify_motion_player_stopped)()
+                    probe = self.motion_player_probe or verify_motion_player_stopped
+                    if probe(os.environ.get(MDU_ENV)) is not True:
+                        raise ValueError("motion_player_status_unverifiable")
                 pipeline = (self.pipeline_factory or OfflinePipeline)(clock_id=self.clock_id, clock=self.clock)
                 pipeline.live_following = (mode == "live")
                 self.trace = TimingTrace(clock=self.clock)
@@ -341,7 +333,6 @@ class TeleopPreviewCard:
                     self.control_cache = control_cache
                     self.last_external_command_ns = None
                     self.live_started_ns = self.clock()
-                    self.motion_player_probe_sample = (True, self.clock())
                     def verified_a3_cut_stop():
                         # Require healthy bridge, explicit round-trip stop ack with settled measured
                         # joint velocities (<0.05 rad/s), and no competing external arm writer.
@@ -361,7 +352,9 @@ class TeleopPreviewCard:
                             return {"confirmed": False, "reason": "external_arm_command_active_during_stop"}
                         return {"confirmed": True, "strategy": "a3_t3d0_cut_velocity_verified",
                                 "write_error": ack.get("write_error"),
-                                "max_joint_velocity_rad_s": ack.get("max_joint_velocity_rad_s")}
+                                "max_joint_velocity_rad_s": ack.get("max_joint_velocity_rad_s"),
+                                "peak_reference_rad_s": ack.get("peak_reference_rad_s"),
+                                "peak_feedback_rad_s": ack.get("peak_feedback_rad_s")}
                     bus_args = dict(observe=self._live_observation, stop_strategy=verified_a3_cut_stop,
                                     clock_id=self.clock_id, lock_path=self.lock_path)
                     if self.bus_factory is not None:
@@ -501,14 +494,9 @@ class TeleopPreviewCard:
                         update = cache.update_mode if kind == "mode" else cache.update_estop
                         update(event.get("value"), received_ns=stamp)
                 elif kind == "authority" and self.mode == "live":
-                    stamp = event.get("received_ns")
-                    if stamp is None:
-                        stamp = self.clock()
-                    stopped = bool(event.get("motion_player_stopped"))
-                    if self.motion_player_probe_sample and stamp < self.motion_player_probe_sample[1]:
-                        continue
-                    self.motion_player_probe_sample = (stopped, stamp)
-                    if not stopped:
+                    if not self.control_cache.update_authority(
+                            motion_player_stopped=event.get("motion_player_stopped"),
+                            received_ns=event.get("received_ns")):
                         self._pause_tracking("motion_player_active_detected")
                 elif kind == "external_command" and self.mode == "live":
                     self.last_external_command_ns = self.clock()
@@ -711,7 +699,6 @@ class TeleopPreviewCard:
                 self.pipeline = self.bridge = self.executor = self.thread = None
                 self.control_cache = None
                 self.live_started_ns = None
-                self.motion_player_probe_sample = None
                 self.input_topic = None
                 self.mode = self.default_mode
 

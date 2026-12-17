@@ -1,13 +1,30 @@
 """A3 实机遥操会话与 MDU motion_player 之间的交接。"""
 
 import errno
+from ipaddress import IPv4Address
 import json
 import socket
 import subprocess
 import time
 
 
-_MDU = "10.42.10.12"
+def mdu_address(value):
+    """Only a concrete IPv4 literal from the driver's rpc.mdu is a live target."""
+    try:
+        address = IPv4Address(value) if isinstance(value, str) else None
+    except ValueError:
+        address = None
+    if (address is None or address.is_unspecified or address.is_loopback
+            or address.is_multicast or address.is_reserved):
+        raise ValueError("invalid_rpc_mdu")
+    return str(address)
+
+
+MDU_ENV = "A3_TELEOP_MDU"
+AUTHORITY_AGE_NS = 500_000_000
+PROBE_PERIOD_S = .2
+PROBE_TIMEOUT_S = .2
+
 # MDU allows 10 s for StopProcess. The RPC port can close several seconds
 # before that request completes, while the manager still rejects start_app.
 _APP_REQUEST_S = 12
@@ -20,7 +37,6 @@ _SSH = (
     "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", "UpdateHostKeys=no",
     "-o", "ClearAllForwardings=yes", "-o", "ForwardAgent=no",
     "-o", "ConnectTimeout=2", "-o", "ServerAliveInterval=1", "-o", "ServerAliveCountMax=2",
-    "agi@" + _MDU,
 )
 # Only these literal remote commands are allowed. Disable curlrc, proxies and
 # redirects, and keep the response code separate from the JSON response body.
@@ -34,11 +50,11 @@ _POST = (
 _COMMANDS = {"stop_app": _POST + "stop_app", "start_app": _POST + "start_app"}
 
 
-def _request(action):
+def _request(action, host):
     if action not in _COMMANDS:
         raise ValueError("invalid_motion_player_action")
     result = subprocess.run(
-        [*_SSH, _COMMANDS[action]], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+        [*_SSH, "agi@" + mdu_address(host), _COMMANDS[action]], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL, env={"PATH": "/usr/bin:/bin"}, cwd="/", timeout=_SSH_TIMEOUT_S, check=True,
     )
     body, _, code = result.stdout.rstrip().rpartition(b"\n")
@@ -49,12 +65,13 @@ def _request(action):
         raise RuntimeError("motion_player_request_rejected")
 
 
-def _probe():
+def _probe(host):
     # Only an explicit TCP refusal is evidence that the RPC listener is down.
+    host = mdu_address(host)
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-            sock.settimeout(.2)
-            code = sock.connect_ex((_MDU, 56444))
+            sock.settimeout(PROBE_TIMEOUT_S)
+            code = sock.connect_ex((host, 56444))
     except OSError:
         return "unknown"
     if code == 0:
@@ -62,10 +79,20 @@ def _probe():
     return "stopped" if code == errno.ECONNREFUSED else "unknown"
 
 
+def verify_motion_player_stopped(host):
+    state = _probe(host)
+    if state == "active":
+        raise ValueError("motion_player_port_56444_still_listening")
+    if state != "stopped":
+        raise ValueError("motion_player_status_unverifiable")
+    return True
+
+
 class MotionPlayer:
     """The caller serializes operations. Only set_running can send a request."""
 
-    def __init__(self):
+    def __init__(self, host):
+        self.host = host
         self._status = {"state": "unknown", "error": None}
         self.restart_pending = False
 
@@ -73,7 +100,7 @@ class MotionPlayer:
         return self._status.copy()
 
     def refresh(self):
-        state = _probe()
+        state = _probe(self.host)
         error = "motion_player_status_unverifiable" if state == "unknown" else None
         self._status = {"state": state, "error": error}
         return self.status()
@@ -106,12 +133,12 @@ class MotionPlayer:
         self._status = {"state": "unknown", "error": None}
         failed = False
         try:
-            _request(action)
+            _request(action, self.host)
         except (OSError, subprocess.SubprocessError, ValueError, RuntimeError):
             failed = True
         deadline = time.monotonic() + _TRANSITION_S
         while True:
-            state = _probe()
+            state = _probe(self.host)
             remaining = deadline - time.monotonic()
             if state == expected or remaining <= 0:
                 break

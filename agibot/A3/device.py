@@ -6997,7 +6997,7 @@ def build_plugins(config, namespace, ros2):
         from agibot.A3.teleop_process import TeleopProcessCard
 
         control = TeleopProcessCard(teleop_config, namespace, ros2.executor_core,
-                                    lock_path=nodes.arm_output_lock)
+                                    lock_path=nodes.arm_output_lock, mdu=config.get("rpc", {}).get("mdu"))
         plugins["teleop_control"] = control
         plugins["a3_teaching"] = teaching_plugin(control)
     if enabled("hand_control"):

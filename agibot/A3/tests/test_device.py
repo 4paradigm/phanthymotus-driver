@@ -441,8 +441,15 @@ class ToolInventoryTests(unittest.TestCase):
         operations = []
         state = "active"
 
-        def switch(action):
+        config["rpc"]["mdu"] = "192.0.2.23"
+
+        def probe(host):
+            self.assertEqual(host, config["rpc"]["mdu"])
+            return state
+
+        def switch(action, host):
             nonlocal state
+            self.assertEqual(host, config["rpc"]["mdu"])
             operations.append(action)
             state = {"stop_app": "stopped", "start_app": "active"}[action]
 
@@ -451,7 +458,7 @@ class ToolInventoryTests(unittest.TestCase):
             raise RuntimeError("coordinator_start_failed")
 
         with tempfile.TemporaryDirectory() as folder, \
-                patch("agibot.A3.teleop_motion_player._probe", side_effect=lambda: state), \
+                patch("agibot.A3.teleop_motion_player._probe", side_effect=probe), \
                 patch("agibot.A3.teleop_motion_player._request", side_effect=switch), \
                 patch("agibot.A3.teleop_process.TeleopProcessCard._spawn", side_effect=failed_spawn):
             config["arm_output_lock"] = str(Path(folder) / "arm.lock")
@@ -583,19 +590,14 @@ class ToolInventoryTests(unittest.TestCase):
             switch.assert_called_once_with(False)
             card.stop()
 
-    def test_image_packages_local_teaching_workbench(self):
+    def test_image_packages_shared_teaching_workbench(self):
         manifest = yaml.safe_load((DEVICE_DIR / "driver.yaml").read_text())
         self.assertEqual(manifest["build_context_extras"], ["../../common"])
         for filename in ("__init__.py", "service.py", "package.py", "workbench.html"):
-            self.assertTrue((DEVICE_DIR / "skill_workbench" / filename).is_file())
+            self.assertTrue((REPO_ROOT / "common" / "skill_workbench" / filename).is_file())
         dockerfile = (DEVICE_DIR / "Dockerfile").read_text()
         self.assertIn("COPY common/ /work/common/", dockerfile)
-        self.assertIn("COPY skill_workbench/ /work/agibot/A3/skill_workbench/", dockerfile)
-        copied = {source for line in dockerfile.splitlines()
-                  if line.startswith("COPY ") and line.endswith("/work/agibot/A3/")
-                  for source in line.split()[1:-1]}
-        self.assertTrue({"teaching.py", "teleop_motion_player.py"} <= copied)
-        self.assertNotIn("teleop_speed.py", copied)
+        self.assertNotIn("COPY skill_workbench/", dockerfile)
         cards = {card["name"] for card in manifest["cards"]}
         self.assertTrue({"teleop_control", "a3_teaching"} <= cards)
         self.assertNotIn("motion_speed_control", cards)
@@ -656,13 +658,13 @@ class ToolInventoryTests(unittest.TestCase):
         self.assertNotIn("--hash", (DEVICE_DIR / "requirements.txt").read_text(encoding="utf-8"))
 
     def test_image_copies_every_root_module(self):
-        # The Dockerfile copies an explicit file list; a new module that is not
-        # listed ships as an ImportError at container start. vision_capture.py
-        # is imported lazily by build_plugins, so its absence would only show up
-        # when the card is enabled — i.e. in production.
+        # Resolve COPY globs too. Lazy imports might otherwise fail only on first use.
         dockerfile = (DEVICE_DIR / "Dockerfile").read_text(encoding="utf-8")
-        copies = " ".join(line for line in dockerfile.splitlines()
-                          if line.strip().startswith("COPY "))
+        copies = {path.name for line in dockerfile.splitlines() if line.startswith("COPY ")
+                  and line.split()[-1] == "/work/agibot/A3/"
+                  for pattern in line.split()[1:-1] for path in DEVICE_DIR.glob(pattern)}
+        self.assertTrue({"teaching.py", "teleop_motion_player.py"} <= copies)
+        self.assertNotIn("teleop_speed.py", copies)
         for module in sorted(path.name for path in DEVICE_DIR.glob("*.py")):
             self.assertIn(module, copies, f"{module} must be COPYed into the image")
 

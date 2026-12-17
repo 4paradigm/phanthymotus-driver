@@ -25,6 +25,8 @@ RUN python3 -c "import urllib.request; urllib.request.urlretrieve('${A3_AIMDK_UR
 # Keep the 14 locked numerical packages. Trim development files and non-runtime
 # ELF symbols before this layer is committed. Wheel aliases may have different
 # installation timestamps. Keep every library path and the dynamic symbol tables.
+# NumPy is shared by all A3 cards. hardlink below makes identical .so aliases
+# share an inode. Rebuild the layer on upgrades, never patch those files in place.
 RUN python3 -m pip install --no-cache-dir --no-compile --require-hashes --only-binary=:all: -i ${PYPI_MIRROR} \
       -r /tmp/agibot-a3-teleop-requirements.txt && \
     cd /usr/local/lib/python3.10/dist-packages && \
@@ -53,9 +55,7 @@ RUN pip3 install --no-cache-dir --no-deps --require-hashes --only-binary=:all: \
     python3 -c "import imageio_ffmpeg, subprocess; out = subprocess.run([imageio_ffmpeg.get_ffmpeg_exe(), '-hide_banner', '-encoders'], check=True, capture_output=True, text=True).stdout; missing = [name for name in (' libx264 ', ' aac ') if name not in out]; assert not missing, f'ffmpeg lacks encoders {missing}'"
 COPY common/ /work/common/
 COPY main.py device.py cameras.py spatial_cloud.py vision_capture.py av_recording.py media_collect.py latest_frames.py domain_bridge.py skill_state.py config.yaml driver.yaml /work/agibot/A3/
-COPY teleop_bridge.py teleop_card.py teleop_executor.py teleop_kinematics.py teleop_local_ik.py teleop_mapping.py teleop_output.py teleop_pipeline.py teleop_process.py teleop_selfcheck.py teleop_session.py teleop_trace.py teleop_worker.py /work/agibot/A3/
-COPY teleop_motion_player.py teleop_replay.py teleop_trajectory.py teaching.py prepare_joint_msgs.sh start.sh /work/agibot/A3/
-COPY skill_workbench/ /work/agibot/A3/skill_workbench/
+COPY teleop_*.py teaching.py prepare_joint_msgs.sh start.sh /work/agibot/A3/
 COPY zenoh_bridge.sh jazzy_relay.py jazzy_relay.sh /work/agibot/A3/
 RUN chmod 0755 /work/agibot/A3/zenoh_bridge.sh /work/agibot/A3/jazzy_relay.sh
 COPY resource/ /work/agibot/A3/resource/

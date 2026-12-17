@@ -12,12 +12,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 from agibot.A3 import teleop_motion_player as mp
 
 
+MDU = "192.0.2.23"
+
+
 class MotionPlayerTest(unittest.TestCase):
     def setUp(self):
         self.probe = self.mock("_probe")
         self.request = self.mock("_request")
         self.mock("_TRANSITION_S", 0.)
-        self.player = mp.MotionPlayer()
+        self.player = mp.MotionPlayer(MDU)
 
     def mock(self, name, *args):
         p = patch.object(mp, name, *args)
@@ -30,7 +33,7 @@ class MotionPlayerTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "motion_player_stop_app_failed"):
             self.player.set_running(False)
         self.assertEqual(self.player.status(), {"state": "stopped", "error": "motion_player_stop_app_failed"})
-        self.request.assert_called_once_with("stop_app")
+        self.request.assert_called_once_with("stop_app", MDU)
 
     def test_lost_start_reply_requires_active_listener(self):
         self.probe.side_effect = ["stopped", "stopped", "stopped", "active"]
@@ -39,7 +42,7 @@ class MotionPlayerTest(unittest.TestCase):
             self.player.set_running(True)
         self.assertEqual(self.player.status()["state"], "stopped")
         self.assertEqual(self.player.set_running(True), {"state": "active", "error": None})
-        self.assertEqual(self.request.call_args_list, [call("start_app"), call("start_app")])
+        self.assertEqual(self.request.call_args_list, [call("start_app", MDU), call("start_app", MDU)])
 
 
 class TransportTest(unittest.TestCase):
@@ -49,27 +52,27 @@ class TransportTest(unittest.TestCase):
         for code, expected in ((0, "active"), (errno.ECONNREFUSED, "stopped"),
                                (errno.ETIMEDOUT, "unknown"), (errno.EHOSTUNREACH, "unknown")):
             sock.connect_ex.return_value = code
-            self.assertEqual(mp._probe(), expected)
+            self.assertEqual(mp._probe(MDU), expected)
         sock.connect_ex.side_effect = OSError("network unavailable")
-        self.assertEqual(mp._probe(), "unknown")
-        sock.connect_ex.assert_called_with(("10.42.10.12", 56444))
+        self.assertEqual(mp._probe(MDU), "unknown")
+        sock.connect_ex.assert_called_with((MDU, 56444))
         self.assertLess(sock.settimeout.call_args.args[0], 1.)
 
     @patch.object(mp.subprocess, "run")
     def test_fixed_trusted_mdu_command(self, run):
         with self.assertRaises(ValueError):
-            mp._request("restart_app")
+            mp._request("restart_app", MDU)
         run.assert_not_called()
         run.return_value.stdout = b'{"status":"success"}\n200'
         for action in ("stop_app", "start_app"):
-            mp._request(action)
+            mp._request(action, MDU)
             args = run.call_args.args[0]
             options = run.call_args.kwargs
             self.assertEqual(args[:10], ["/usr/bin/nsenter", "-t", "1", "-r", "--",
                              "/usr/sbin/runuser", "-u", "agi", "--", "/usr/bin/ssh"])
             self.assertIn("StrictHostKeyChecking=yes", args)
             self.assertIn("BatchMode=yes", args)
-            self.assertEqual(args[-2], "agi@10.42.10.12")
+            self.assertEqual(args[-2], "agi@" + MDU)
             self.assertIn('/usr/bin/hostname -s)" = mdu &&', args[-1])
             self.assertIn("--noproxy '*'", args[-1])
             self.assertIn("""--data '{"app_name":"motion_player"}'""", args[-1])
@@ -90,7 +93,7 @@ class TransportTest(unittest.TestCase):
                        b'{"status":"success"}', b'[]\n200', b'invalid\n200', b' ' * 8193 + b'{}\n200'):
             run.return_value.stdout = output
             with self.assertRaises((RuntimeError, ValueError)):
-                mp._request("stop_app")
+                mp._request("stop_app", MDU)
 
 
 if __name__ == "__main__":

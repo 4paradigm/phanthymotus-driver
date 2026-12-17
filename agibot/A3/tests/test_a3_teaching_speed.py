@@ -58,9 +58,9 @@ class TeachingSpeedTests(TeachingFixture):
         self.assertEqual(self.control.plays[0]["speed_scale"], 2.)
 
     def test_trial_binds_requested_speed_even_when_limited_to_same_target(self):
-        # A legacy clip with a 1.6 rad/s peak is limited to 1.25x.
+        # A legacy clip with a 3.2 rad/s peak is limited to 1.25x.
         self.control.status["session"]["mapped"] = True
-        self.record((15_000_000, (.013,) + (0.,)*13))
+        self.record((12_500_000, (.013,) + (0.,)*13))
         inspected = self.call("inspect", self.draft)["recording"]
         preview = self.preview(speed_scale=2.)
         self.assertEqual(preview["requested_speed_scale"], 2.)

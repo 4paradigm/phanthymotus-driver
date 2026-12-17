@@ -59,7 +59,7 @@ class LiveTeleopCardTests(unittest.TestCase):
         self.card = TeleopPreviewCard(
             clock=lambda: self.input.now, background=False, default_mode="live",
             pipeline_factory=lambda **kwargs: OfflinePipeline(**kwargs, solver=self.kin.solve),
-            bridge_factory=self.bridge, motion_player_probe=lambda: True,
+            bridge_factory=self.bridge, motion_player_probe=lambda host: True,
             recordings_dir=Path(tmp.name) / "recordings", lock_path=str(Path(tmp.name) / "arm.lock"))
         self.card.clock_id = "boot"
         self.addCleanup(self.card.stop)
@@ -106,6 +106,9 @@ class LiveTeleopCardTests(unittest.TestCase):
                     "current_action": "MotionControlAction_MOTION",
                     "status": "MotionControlActionStatus_RUNNING"}}}
 
+    def _authority_event(self):
+        return {"kind": "authority", "received_ns": self.input.now, "motion_player_stopped": True}
+
     def _estop_event(self):
         return {"kind": "estop", "received_ns": self.input.now,
                 "value": {"data": {"wired_emergency_stop": False, "wireless_emergency_stop": False,
@@ -114,7 +117,7 @@ class LiveTeleopCardTests(unittest.TestCase):
     def _calibrate_and_grip(self):
         events = self.card.bridge.events
         for _ in range(11):
-            events.extend([self._mode_event(), self._estop_event()])
+            events.extend([self._mode_event(), self._authority_event(), self._estop_event()])
             self._step_input(buttons={"left": ["x"], "right": ["a"]})
             self.input.now += 100_000_000
         events.append(self._estop_event())
@@ -125,11 +128,60 @@ class LiveTeleopCardTests(unittest.TestCase):
         for _ in range(count):
             self.input.now += 10_000_000
             events = self.card.bridge.events
-            events.append(self._estop_event())
-            events.append(self._feedback_event())
+            events.extend([self._estop_event(), self._authority_event(), self._feedback_event()])
             if grips is not None:
                 self.frame(grips=grips)
             self.card.step()
+
+    def test_status_reads_and_fresh_feedback_do_not_renew_authority(self):
+        self._start_live()
+        self.input.now += 1_100_000_000
+        events = self.card.bridge.events
+        events.extend([self._mode_event(), self._estop_event(), self._feedback_event()])
+        self.card.step()
+        self.assertFalse(self.card.info()["control_ready"])
+        stamp = self.input.now
+        events.append(self._authority_event())
+        self.card.step()
+        for elapsed in (0, 200_000_000, 499_999_999, 500_000_000):
+            self.input.now = stamp + elapsed
+            events.extend([self._estop_event(), self._feedback_event()])
+            self.card.step()
+            self.assertEqual(self.card.info()["control_ready"], elapsed < 500_000_000)
+            self.assertEqual(self.card.control_cache.samples["authority"][1], stamp)
+        with self.assertRaisesRegex(ValueError, "real_control_conditions_unverified"):
+            self.card.executor.bus.claim()
+        events.append(self._authority_event())
+        self.card.step()
+        self.assertTrue(self.card.info()["control_ready"])
+        self.input.now += 1
+        events.append(dict(self._authority_event(), motion_player_stopped="false"))
+        self.card.step()
+        self.assertFalse(self.card.info()["control_ready"])
+
+    def test_authority_expiration_cuts_an_active_replay_with_fresh_feedback(self):
+        self._start_live()
+        self.input.now += 1_100_000_000
+        events = self.card.bridge.events
+        events.extend([self._mode_event(), self._authority_event(), self._estop_event(), self._feedback_event()])
+        self.card.step()
+        frames = [(i * 10_000_000, tuple(self.positions)) for i in range(100)]
+        self.card.store.read = Mock(return_value=(frames, "sha", {}))
+        result = self.card.dispatch("play", {"filename": "clip", "execute": True})
+        self.assertEqual(result["state"], "running")
+        for _ in range(49):
+            self.input.now += 10_000_000
+            events.extend([self._estop_event(), self._feedback_event()])
+            self.card.step()
+        count = len(self.published)
+        self.assertGreater(count, 0)
+        self.input.now += 10_000_000
+        events.extend([self._estop_event(), self._feedback_event()])
+        self.card.step()
+        self.assertEqual(len(self.published), count)
+        self.assertEqual(self.card.info()["replay"]["reason"], "real_control_conditions_unverified")
+        self.assertTrue(self.card.info()["last_stop"]["confirmed"])
+        self.assertIsNone(self.card.executor.bus.owner)
 
     def test_tracking_does_not_emit_or_record_an_expired_target_at_300_ms(self):
         self._start_live()
@@ -168,7 +220,7 @@ class LiveTeleopCardTests(unittest.TestCase):
     def test_child_expiry_stops_replay_and_retains_timing_and_cut_receipt(self):
         self._start_live()
         self.input.now += 1_100_000_000
-        self.card.bridge.events.extend([self._mode_event(), self._estop_event(), self._feedback_event()])
+        self.card.bridge.events.extend([self._mode_event(), self._authority_event(), self._estop_event(), self._feedback_event()])
         self.card.step()
         frames = [(i * 10_000_000, tuple(self.positions)) for i in range(8)]
         self.card.store.read = Mock(return_value=(frames, "sha", {}))

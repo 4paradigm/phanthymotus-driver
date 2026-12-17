@@ -10,7 +10,7 @@ import threading
 import time
 
 from common.teleop_contract import MAX_INPUT_AGE_NS
-from .teleop_kinematics import JOINT_NAMES, MODEL_SHA256, checked_joints, load_arm_model
+from .teleop_kinematics import ARM_REFERENCE_LIMIT_RAD_S, JOINT_NAMES, MODEL_SHA256, checked_joints, load_arm_model
 from .teleop_session import IK_BUDGET_NS, TRACKING_FEEDBACK_AGE_NS, IntentToken
 from .teleop_trace import TimingTrace
 
@@ -102,7 +102,7 @@ class OfflineExecutor:
         self.gap_policy = gap_policy
         if not bus.offline and gap_policy != "halt":
             raise ValueError("record_gap_policy_is_preview_only")
-        if type(velocity) not in (int, float) or not 0 < velocity <= 4.:
+        if type(velocity) not in (int, float) or not 0 < velocity <= ARM_REFERENCE_LIMIT_RAD_S:
             raise ValueError("invalid_reference_velocity")
         if (type(smoothing_sec) not in (int, float) or not math.isfinite(smoothing_sec)
                 or not 0 < smoothing_sec <= 1.):

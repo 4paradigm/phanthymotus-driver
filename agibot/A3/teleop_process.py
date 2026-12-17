@@ -19,7 +19,7 @@ import time
 from common.motion.worker import send, receive
 from common.snapshot_archive import CompletionGate, acp_notify
 from .teleop_card import TeleopPreviewCard
-from .teleop_motion_player import MotionPlayer
+from .teleop_motion_player import MDU_ENV, MotionPlayer, mdu_address
 from .teleop_output import ArmLease, arm_output_lock_path
 from .teleop_replay import validate_speed_scale
 from .teleop_trajectory import DEFAULT_RECORDING_DIR, RECORDING_NAME, trajectory_store
@@ -35,12 +35,12 @@ class TeleopProcessCard:
     PREFIX = "teleop_control"
 
     def __init__(self, plugin_config=None, namespace="agibot_a3", executor=None, *, command=None,
-                 lock_path=None):
+                 lock_path=None, mdu=None):
         self.plugin_config = dict(plugin_config or {})
         self.namespace, self.executor = namespace, executor
         self.command = command  # Internal fault fixture injection, never an MCP argument.
         self.lock = threading.Lock()
-        self.player = MotionPlayer()
+        self.player = MotionPlayer(mdu)
         self.restore_error = None
         self.stop_lock = threading.Lock()
         self.player_guard = nullcontext
@@ -123,6 +123,10 @@ class TeleopProcessCard:
                 env["A3_RECORDING_DIR"] = str(self.store.directory)
                 env["A3_OUTPUT_LOCK_PATH"] = str(self.player_lease.path)
                 env["A3_TELEOP_DEFAULT_MODE"] = str(self.plugin_config.get("default_mode", "preview"))
+                # The live bridge inherits exactly the same target as the SSH handoff.
+                env.pop(MDU_ENV, None)
+                if env["A3_TELEOP_DEFAULT_MODE"] == "live":
+                    env[MDU_ENV] = mdu_address(self.player.host)
                 self.process = subprocess.Popen([*command, str(child.fileno())],
                     pass_fds=(child.fileno(),), start_new_session=True, env=env,
                     stdin=subprocess.DEVNULL, stdout=None, stderr=None)
@@ -290,6 +294,7 @@ class TeleopProcessCard:
             if initial:
                 self.error = None
                 if live_start:
+                    mdu_address(self.player.host)
                     self._switch_player(False)
                     self.restore_error = None
                     if self.cancel.is_set():
@@ -356,7 +361,7 @@ class TeleopProcessCard:
                 if self.error:
                     value.update(state="error", error=self.error)
                 player = self.player.status()
-                if value.get("motion_player_stopped") is False:
+                if value.get("mode") == "live" and value.get("motion_player_stopped") is not True:
                     player = {"state": "unknown", "error": "motion_player_status_unverifiable"}
                 return {**value, "coordinator_pid": self.process.pid, "last_action": self.last_action,
                         "last_recording": self._latest_recording(value.get("last_recording")),

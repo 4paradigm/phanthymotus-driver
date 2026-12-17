@@ -22,6 +22,9 @@ TIP_FRAMES = ("left_palm_Link", "right_palm_Link")
 ARM_SUFFIXES = ("shoulder_pitch", "shoulder_roll", "shoulder_yaw", "elbow",
                 "wrist_roll", "wrist_pitch", "wrist_yaw")
 JOINT_NAMES = tuple(f"{side}_{name}_joint" for side in ("left", "right") for name in ARM_SUFFIXES)
+# AimDK A3 Ultra v3.3 §7.1.5, /motion/control/arm_joint_command.
+# Applies to successive position references, not the unused velocity field.
+ARM_REFERENCE_LIMIT_RAD_S = 4.0
 WAIST_NAMES = ("waist_yaw_joint", "waist_roll_joint", "waist_pitch_joint")
 # High-level v3.3 interface position limits, not URDF motor velocity limits.
 POSITION_LIMITS = ((-2.87979, 2.87979), (-.08727, 2.61799), (-2.79253, 2.79253),

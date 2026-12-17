@@ -1,13 +1,14 @@
 """Isolated ROS bridge for A3 PICO teleop.
 
-In preview mode (default), robot domain only subscribes and never publishes.
-In live mode (explicit opt-in), robot_live child subscribes arm/waist/estop/command,
-polls MDU GetAction at <=0.25 Hz, and publishes validated 14-DOF JointState frames.
+In preview mode, robot domain only subscribes and never publishes.
+In live mode, robot_live child subscribes arm/waist/estop/command,
+polls mode and player authority independently, and publishes validated 14-DOF references.
 Core input FIFO is bounded; overflow latches a fault rather than dropping a
 release edge. Feedback uses latest snapshots. No ROS daemon is started/stopped.
 """
 from collections import deque
 import copy
+from http.client import HTTPConnection
 import json
 import math
 import os
@@ -18,13 +19,15 @@ import subprocess
 import sys
 import threading
 import time
-import urllib.request
 import xml.etree.ElementTree as ET
 
 from .teleop_worker import python_command
 from .teleop_executor import ReferenceExecutor
-from .teleop_kinematics import JOINT_NAMES, finite_vector
-from .teleop_output import RosJointReferenceWriter, decode_emergency, verify_motion_player_stopped
+from .teleop_kinematics import ARM_REFERENCE_LIMIT_RAD_S, JOINT_NAMES, finite_vector
+from .teleop_output import RosJointReferenceWriter, decode_emergency
+from .teleop_motion_player import (
+    AUTHORITY_AGE_NS, MDU_ENV, PROBE_PERIOD_S, mdu_address, verify_motion_player_stopped,
+)
 
 
 class JointSamples:
@@ -75,6 +78,13 @@ class ArmSettle:
         self.cut_ns = None
         self.velocity = None
         self.low = deque(maxlen=2)
+        self.measuring = False
+        self.peak_feedback = None
+
+    def begin_measurement(self):
+        with self.changed:
+            self.peak_feedback = None
+            self.measuring = True
 
     def update(self, group, msg, received_ns):
         stamp = msg.header.stamp.sec * 1_000_000_000 + msg.header.stamp.nanosec
@@ -84,13 +94,18 @@ class ArmSettle:
             except ValueError:
                 self.low.clear()
                 raise
-            if self.cut_ns is None or not fresh:
+            if not fresh or (self.cut_ns is None and not self.measuring):
                 return
-            if group == "arm" and received_ns > self.cut_ns:
+            if group == "arm":
                 velocities = getattr(msg, "velocity", ())
                 valid = (set(msg.name) == set(JOINT_NAMES) and len(velocities) == len(JOINT_NAMES)
                          and all(type(v) in (int, float) and math.isfinite(v) for v in velocities))
-                self.velocity = max(map(abs, velocities)) if valid else None
+                speed = max(map(abs, velocities)) if valid else None
+                if self.measuring and speed is not None:
+                    self.peak_feedback = max(self.peak_feedback or 0., speed)
+                if self.cut_ns is None or received_ns <= self.cut_ns:
+                    return
+                self.velocity = speed
                 if self.velocity is not None and self.velocity < .05:
                     self.low.append(received_ns)
                 else:
@@ -101,6 +116,7 @@ class ArmSettle:
         epoch = self.samples.epoch
         live_writer.cut()
         with self.changed:
+            self.measuring = False
             self.cut_ns = time.monotonic_ns()
             deadline = time.monotonic() + .4
             self.velocity = None
@@ -172,9 +188,9 @@ class PreviewBridge:
                 env = core_environment(profile) if role == "core" else dict(os.environ)
                 if role != "core":
                     env.update(ROS_DOMAIN_ID="232", RMW_IMPLEMENTATION="rmw_fastrtps_cpp",
-                               ROS_DISCOVERY_SERVER="10.42.10.10:11811;10.42.10.12:11811",
                                ROS_SUPER_CLIENT="TRUE", ROS_LOCALHOST_ONLY="0")
                     if self.live:
+                        env["ROS_DISCOVERY_SERVER"] = f"10.42.10.10:11811;{mdu_address(env.get(MDU_ENV))}:11811"
                         candidate = robot_profile or env.get("FASTRTPS_DEFAULT_PROFILES_FILE") or "/opt/phanthy-motus/data/a3-relay/dds-profile.xml"
                         if candidate and Path(candidate).is_file():
                             env["FASTRTPS_DEFAULT_PROFILES_FILE"] = str(candidate)
@@ -230,7 +246,11 @@ class PreviewBridge:
                         value["sequence"] = self.sequence
                         self.latest[kind] = value
                     elif role == "robot_live" and kind in ("mode", "estop", "authority"):
-                        self.latest[kind] = value
+                        # A short loss of authority must reach the controller even if
+                        # a later successful probe arrives before the next drain.
+                        if (kind != "authority" or kind not in self.latest
+                                or self.latest[kind].get("motion_player_stopped") is True):
+                            self.latest[kind] = value
                     elif kind == "arm_stop_ack" and role == "robot_live":
                         self.stop_acks[value.get("seq")] = value
                         self.stop_ack_cond.notify_all()
@@ -400,6 +420,61 @@ def _check_arm_deadline(deadline_ns):
     return now
 
 
+class _ReferenceRate:
+    """Enforce the interface limit even when IPC compresses two scheduler ticks."""
+    def __init__(self):
+        self.previous = None
+        self.peak = None
+
+    def check(self, positions, deadline_ns):
+        now = _check_arm_deadline(deadline_ns)
+        if self.previous is not None:
+            stamp, prior = self.previous
+            delta = max(abs(p - q) for p, q in zip(positions, prior))
+            if delta:
+                earliest = stamp + math.ceil(delta * 1e9 / ARM_REFERENCE_LIMIT_RAD_S)
+                if earliest >= deadline_ns:
+                    raise ValueError("arm_command_rate_limit")
+                if now < earliest:
+                    time.sleep((earliest - now) / 1e9)
+                    now = _check_arm_deadline(deadline_ns)
+                    if now < earliest:
+                        raise ValueError("arm_command_rate_limit")
+                speed = delta * 1e9 / (now - stamp)
+            else:
+                speed = 0.
+            self.peak = max(self.peak or 0., speed)
+        self.previous = now, positions
+        return now
+
+
+def _get_action(host):
+    # Connect directly to the same MDU as the player probe. No proxy or redirects.
+    connection = HTTPConnection(host, 56322, timeout=1.)
+    try:
+        connection.request("POST", "/rpc/aimdk.protocol.MotionControlActionService/GetAction",
+                           body=b"{}", headers={"Content-Type": "application/json"})
+        response = connection.getresponse()
+        if response.status != 200:
+            raise ValueError("motion_mode_http_error")
+        return json.load(response)
+    finally:
+        connection.close()
+
+
+def _poll_authority(host, stop, emit):
+    while not stop.is_set():
+        started = time.monotonic_ns()
+        try:
+            verify_motion_player_stopped(host)
+            error = None
+        except ValueError as exc:
+            error = str(exc)
+        emit({"kind": "authority", "motion_player_stopped": error is None,
+              "error": error, "received_ns": started})
+        stop.wait(PROBE_PERIOD_S)
+
+
 def serve(role, protocol):
     # Both normal streams are logs, never JSON IPC. The dedicated inherited
     # socket preserves large packets without logsafe truncation/scrubbing.
@@ -472,15 +547,32 @@ def serve(role, protocol):
                 rclpy.shutdown()
                 return
             subscriptions.append(pnc_sub)
+            host = mdu_address(os.environ.get(MDU_ENV))
             from ros2_plugin_proto.msg import RosMsgWrapper
             own_frame_id = f"motus_teleop_live_{os.getpid()}"
             arm_deadline = publish_ns = None
+            rate = _ReferenceRate()
+            authority_deadline = 0
+
+            def report_authority(event):
+                nonlocal authority_deadline
+                # Invalidate locally before notifying the parent. A position may
+                # already be queued or waiting for its minimum publish interval.
+                authority_deadline = (event["received_ns"] + AUTHORITY_AGE_NS
+                                      if event["motion_player_stopped"] is True else 0)
+                emit(event)
+
             def before_publish(msg):
                 nonlocal publish_ns
                 msg.header.frame_id = own_frame_id
                 if stop.is_set():
                     raise ValueError("bridge_closed")
-                publish_ns = _check_arm_deadline(arm_deadline)
+                publish_ns = rate.check(msg.position, arm_deadline)
+                if stop.is_set():
+                    raise ValueError("bridge_closed")
+                if publish_ns >= authority_deadline:
+                    raise ValueError("motion_player_status_unverifiable")
+
             live_writer = RosJointReferenceWriter(node, JointState, before_publish=before_publish)
             def on_estop(msg):
                 now = time.monotonic_ns()
@@ -499,29 +591,16 @@ def serve(role, protocol):
             def mode_poll():
                 while not stop.is_set():
                     started = time.monotonic_ns()
-                    request = urllib.request.Request(
-                        "http://10.42.10.12:56322/rpc/aimdk.protocol.MotionControlActionService/GetAction",
-                        data=b"{}", headers={"Content-Type": "application/json"})
                     try:
-                        with urllib.request.urlopen(request, timeout=1.) as response:
-                            payload = json.load(response)
+                        payload = _get_action(host)
                         emit({"kind": "mode", "value": payload, "received_ns": started})
                     except Exception as exc:
                         emit({"kind": "mode", "value": {}, "received_ns": started, "error": str(exc)})
-                    mp_ts = time.monotonic_ns()
-                    try:
-                        verify_motion_player_stopped()
-                        mp_stopped = True
-                        mp_error = None
-                    except ValueError as exc:
-                        mp_stopped = False
-                        mp_error = str(exc)
-                    emit({"kind": "authority", "motion_player_stopped": mp_stopped,
-                          "error": mp_error, "received_ns": mp_ts})
-                    stop.wait(4.)  # Stay below the 5s bus observation age cap.
+                    stop.wait(4.)  # Mode has a separate 5 s lifetime.
             threading.Thread(target=mode_poll, daemon=True).start()
+            threading.Thread(target=_poll_authority, args=(host, stop, report_authority), daemon=True).start()
             def arm_reader():
-                nonlocal arm_deadline
+                nonlocal arm_deadline, rate
                 write_error = None
                 previous_publish_ns = previous_return_ns = None
                 while not stop.is_set():
@@ -534,6 +613,8 @@ def serve(role, protocol):
                         if cmd.get("kind") == "arm_begin":
                             if not write_error:
                                 live_writer.begin()
+                                rate = _ReferenceRate()
+                                settle.begin_measurement()
                                 previous_publish_ns = previous_return_ns = None
                         elif cmd.get("kind") == "arm_command":
                             if write_error:
@@ -558,6 +639,8 @@ def serve(role, protocol):
                                   "write_error": write_error,
                                   "confirmed": settled,
                                   "max_joint_velocity_rad_s": observed_vel,
+                                  "peak_reference_rad_s": rate.peak,
+                                  "peak_feedback_rad_s": settle.peak_feedback,
                                   "reason": "measured_joints_settled" if settled else "joints_not_confirmed_settled"})
                     except Exception as exc:
                         expired = isinstance(exc, _ExpiredCommand)

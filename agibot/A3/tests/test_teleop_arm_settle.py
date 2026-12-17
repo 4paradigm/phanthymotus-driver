@@ -67,6 +67,20 @@ class ArmSettleTest(unittest.TestCase):
         self.assertEqual(self.observe(sample(100, 101), sample(200, 102, names=JOINT_NAMES[::-1])),
                          (True, .01))
 
+    def test_peak_velocity_uses_only_valid_samples_in_this_lease(self):
+        settle = bridge.ArmSettle(bridge.JointSamples())
+        settle.update(*sample(0, 100, speed=9.))
+        settle.begin_measurement()
+        self.assertIsNone(settle.peak_feedback)
+        settle.update(*sample(1, 101, speed=-2.1))
+        settle.update(*sample(2, 101, speed=3.))
+        settle.update(*sample(3, 102, speed=float("nan")))
+        settle.update(*sample(4, 103, speed=.01))
+        self.assertEqual(settle.peak_feedback, 2.1)
+        self.assertIsNone(settle.velocity)
+        settle.begin_measurement()
+        self.assertIsNone(settle.peak_feedback)
+
     def test_failed_cut_never_reaches_feedback_confirmation(self):
         writer = Mock()
         writer.cut.side_effect = RuntimeError("arm_publisher_cut_failed")

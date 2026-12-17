@@ -20,6 +20,40 @@ def joint_message():
 
 
 class LiveBridgeTest(unittest.TestCase):
+    def test_mdu_mode_and_probe_use_one_target_and_original_probe_time(self):
+        host = "192.0.2.23"
+        with patch.object(bridge, "HTTPConnection") as connection:
+            client = connection.return_value
+            client.getresponse.return_value = io.BytesIO(b'{"info": {}}')
+            client.getresponse.return_value.status = 200
+            self.assertEqual(bridge._get_action(host), {"info": {}})
+            connection.assert_called_once_with(host, 56322, timeout=1.)
+            client.close.assert_called_once()
+        stop = Mock()
+        stop.is_set.side_effect = [False, False, True]
+        events = []
+        with patch.object(bridge.time, "monotonic_ns", side_effect=[10, 200_000_010]), \
+                patch.object(bridge, "verify_motion_player_stopped", side_effect=[True, ValueError("busy")]) as probe:
+            bridge._poll_authority(host, stop, events.append)
+        self.assertEqual([c.args for c in probe.call_args_list], [(host,), (host,)])
+        self.assertEqual([c.args for c in stop.wait.call_args_list], [(.2,), (.2,)])
+        self.assertEqual([(e["received_ns"], e["motion_player_stopped"]) for e in events],
+                         [(10, True), (200_000_010, False)])
+
+    def test_queued_positions_cannot_exceed_interface_rate_or_deadline(self):
+        rate = bridge._ReferenceRate()
+        with patch.object(bridge.time, "monotonic_ns", side_effect=[0, 8_000_000, 10_000_000, 11_000_000]), \
+                patch.object(bridge.time, "sleep") as sleep:
+            rate.check([0.], 30_000_000)
+            rate.check([.04], 30_000_000)
+            sleep.assert_called_once_with(.002)
+            self.assertEqual(rate.peak, 4.)
+            with self.assertRaisesRegex(ValueError, "arm_command_rate_limit"):
+                rate.check([.08], 20_000_000)
+        with patch.object(bridge.time, "monotonic_ns", side_effect=[12_000_000, 25_000_000]), \
+                patch.object(bridge.time, "sleep"), self.assertRaisesRegex(ValueError, "arm_command_expired"):
+            rate.check([.08], 25_000_000)
+
     def test_latest_state_precedes_all_input_edges(self):
         b = object.__new__(bridge.PreviewBridge)
         b.lock, b.events = threading.Lock(), deque(maxlen=128)
@@ -59,7 +93,7 @@ class LiveBridgeTest(unittest.TestCase):
         return patch.dict(sys.modules, modules)
 
     def test_missing_pnc_blocks_live_before_arm_reader_but_not_preview(self):
-        with self.mock_ros(), patch.dict("os.environ"), patch("common.logsafe.install"), \
+        with self.mock_ros(), patch.dict("os.environ", {bridge.MDU_ENV: "192.0.2.23"}), patch("common.logsafe.install"), \
                 patch.object(bridge, "subscribe_pnc_raw_monitor", return_value=None) as monitor, \
                 patch.object(bridge.threading, "Thread") as thread:
             bridge.serve("robot_live", self.protocol)
@@ -74,9 +108,15 @@ class LiveBridgeTest(unittest.TestCase):
     def arm_reader(self, sequence):
         # Stub both ROS and child threads. Only run arm_reader, synchronously.
         def thread(target, **kwargs):
+            if target is bridge._poll_authority:
+                self.report_authority = kwargs["args"][2]
+                def start():
+                    with patch.object(self.protocol, "sendall"):
+                        self.report_authority({"kind": "authority", "motion_player_stopped": True, "received_ns": 100})
+                return SimpleNamespace(start=start)
             return SimpleNamespace(start=target if target.__name__ == "arm_reader" else lambda: None)
         stream = io.StringIO("".join(json.dumps(cmd) + "\n" for cmd in sequence))
-        with self.mock_ros(), patch.dict("os.environ"), patch("common.logsafe.install"), \
+        with self.mock_ros(), patch.dict("os.environ", {bridge.MDU_ENV: "192.0.2.23"}), patch("common.logsafe.install"), \
                 patch.object(bridge, "subscribe_pnc_raw_monitor"), patch("sys.stdin", stream), \
                 patch.object(bridge.threading, "Thread", thread), \
                 patch.object(bridge.time, "monotonic", side_effect=range(100)), \
@@ -86,6 +126,16 @@ class LiveBridgeTest(unittest.TestCase):
     def command(self, deadline=300):
         return {"kind": "arm_command", "names": JOINT_NAMES, "positions": [0.] * 14,
                 "velocities": [0.] * 14, "efforts": [0.] * 14, "deadline_ns": deadline}
+
+    def test_new_negative_probe_blocks_a_frame_already_queued_in_the_writer(self):
+        with self.arm_reader([self.command(), self.command(), {"kind": "arm_stop", "seq": 12}]):
+            publish = self.node.create_publisher.return_value.publish
+            publish.side_effect = lambda msg: self.report_authority({
+                "kind": "authority", "motion_player_stopped": False, "received_ns": 100})
+            bridge.serve("robot_live", self.protocol)
+        publish.assert_called_once()
+        self.assertEqual(self.events[1]["reason"], "arm_command_write_failed: motion_player_status_unverifiable")
+        self.assertEqual(self.events[2]["kind"], "arm_stop_ack")
 
     def test_live_writer_rechecks_expiry_before_publish_and_still_acknowledges_stop(self):
         calls = []

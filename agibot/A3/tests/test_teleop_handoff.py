@@ -14,7 +14,7 @@ class PlayerHandoffTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.path = str(Path(tmp.name) / "arms.lock")
-        self.card = TeleopProcessCard({"default_mode": "live", "arm_output_lock": self.path})
+        self.card = TeleopProcessCard({"default_mode": "live", "arm_output_lock": self.path}, mdu="192.0.2.23")
         self.player = "active"
         self.operations = []
         self.done = threading.Event()
@@ -23,7 +23,7 @@ class PlayerHandoffTests(unittest.TestCase):
         self.card._rpc = Mock(side_effect=self.rpc)
         self.card._signal_group = Mock()
         for name, method in [
-                ("teleop_motion_player._probe", lambda: self.player),
+                ("teleop_motion_player._probe", lambda host: self.player),
                 ("teleop_motion_player._request", self.request),
                 ("teleop_process.acp_notify", lambda *args, **kwargs: self.done.set())]:
             mock = patch("agibot.A3." + name, side_effect=method)
@@ -35,7 +35,8 @@ class PlayerHandoffTests(unittest.TestCase):
         self.card.process = Mock(pid=11, poll=Mock(return_value=None))
         self.card.epoch = "test_epoch"
 
-    def request(self, action):
+    def request(self, action, host):
+        self.assertEqual(host, "192.0.2.23")
         self.operations.append(action)
         self.player = {"start_app": "active", "stop_app": "stopped"}[action]
 
@@ -83,6 +84,25 @@ class PlayerHandoffTests(unittest.TestCase):
         self.assertFalse(self.operations)
         self.card._rpc.assert_not_called()
         self.assertIsNone(self.card.process)
+
+    def test_unconfigured_or_invalid_live_target_fails_before_handoff(self):
+        for host in (None, "", 1, "127.0.0.1", "0.0.0.0", "224.0.0.1", "mdu", "1.2.3.4 -oProxyCommand=x"):
+            card = TeleopProcessCard({"default_mode": "live"}, lock_path=self.path, mdu=host)
+            with patch("agibot.A3.teleop_motion_player._probe") as probe, patch.object(card, "_spawn") as spawn:
+                result = card.dispatch("start", {"input_topic": "/teleop/command"})
+                self.assertEqual(result["error"], "invalid_rpc_mdu")
+                spawn.assert_not_called()
+                probe.assert_not_called()
+        self.assertFalse(self.operations)
+
+    def test_coordinator_target_is_from_config_not_inherited_environment(self):
+        for mode, expected in (("live", "192.0.2.23"), ("preview", None)):
+            card = TeleopProcessCard({"default_mode": mode}, mdu="192.0.2.23", command=["test"])
+            with self.subTest(mode=mode), patch.dict("os.environ", A3_TELEOP_MDU="192.0.2.99"), \
+                    patch("agibot.A3.teleop_process.subprocess.Popen", side_effect=OSError("mock")) as spawn:
+                with self.assertRaisesRegex(OSError, "mock"):
+                    card._spawn()
+                self.assertEqual(spawn.call_args.kwargs["env"].get("A3_TELEOP_MDU"), expected)
 
     def test_preview_session_never_switches_the_player(self):
         self.card.plugin_config["default_mode"] = "preview"

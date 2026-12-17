@@ -172,6 +172,58 @@ class TeachingTests(TeachingFixture):
         self.assertEqual((preview["duration_seconds"], preview["frames"]), (.01, 2))
         return dict(filename=filename, execute=True, preview_id=preview["preview_id"])
 
+    def asset_field(self):
+        tool, = self.bundle.get_all_tools()
+        return tool["inputSchema"]["properties"]["asset_id"]
+
+    def test_asset_picker_is_empty_until_saved_and_never_autoselects(self):
+        self.assertEqual(self.asset_field()["enum"], [""])
+        self.record()
+        self.assertEqual(self.asset_field()["enum"], [""])
+        first = self.trial_and_save("左臂演示", "空场")["asset_id"]
+        self.assertEqual(self.asset_field()["enum"], ["", first])
+        self.draft_id = self.call("new", draft_id=self.draft_id)["id"]
+        self.control.status["session"].update(mapped=True, mapping_epoch=8)
+        self.call("record", draft_id=self.draft_id)
+        self.finish_recording(self.control.capture.filename)
+        second = self.trial_and_save("左臂演示", "空场")["asset_id"]
+        self.load_service()
+        field = self.asset_field()
+        self.assertEqual(field["enum"], ["", *sorted([first, second])])
+        labels = {item["const"]: item["title"] for item in field["oneOf"]}
+        self.assertEqual(set(labels), set(field["enum"]))
+        self.assertNotEqual(labels[first], labels[second])
+        self.assertIn("左臂演示", labels[first])
+        self.assert_rejected("preview", "missing_asset_id", asset_id="")
+        preview = self.call("preview", asset_id=first)
+        self.assertFalse(preview["executed"])
+        self.assert_rejected("run", "teaching_preview_expired", asset_id=second,
+                             preview_id=preview["preview_id"], execute=True,
+                             workspace_clear=True, take_control=True)
+        self.assertEqual(len(self.control.plays), 2)
+
+    def test_asset_picker_ignores_broken_manifests_and_does_not_scan_on_stop(self):
+        self.record()
+        valid = self.trial_and_save("抬手", "空场")["asset_id"]
+        folder = self.service.directory
+        original = folder / (valid + ".json")
+        (folder / ("1" * 32 + ".json")).write_text("{")
+        (folder / ("2" * 32 + ".json")).symlink_to(original)
+        for n, change in enumerate(({"adapter": "other"}, {"metadata": None},
+                                    {"effect_confirmed": False}, {"trial": {"status": "error"}},
+                                    {"recording": {"filename": "missing.json"}}), 3):
+            ident = str(n) * 32
+            data = dict(json.loads(original.read_text()), id=ident, **change)
+            (folder / (ident + ".json")).write_text(json.dumps(data))
+        with patch.object(self.store, "inspect", side_effect=AssertionError("read trajectory")):
+            self.load_service()
+            self.assertEqual(self.asset_field()["enum"], ["", valid])
+        with patch.object(self.store, "names", side_effect=AssertionError("scanned recordings")), \
+                patch.object(self.service, "_asset_metadata", side_effect=AssertionError("read manifest")):
+            self.asset_field()["enum"].clear()
+            self.assertEqual(self.asset_field()["enum"], ["", valid])
+            self.call("stop")
+
     def test_package_import_and_manual_execution_contract(self):
         tool, = self.bundle.get_all_tools()
         schema = tool["inputSchema"]
