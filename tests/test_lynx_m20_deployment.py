@@ -171,8 +171,8 @@ class RuntimeIntegrationTests(unittest.TestCase):
                                     started = bundle.dispatch(name, {"action": "start"})
                                     self.assertEqual(start, started["state"])
                                     if name == "joints":
-                                        ports = [{"topic": "/lynx_m20/lynx_m20/joints", "format": "data/json"},
-                                                 {"topic": "/lynx_m20/lynx_m20/state/joints", "format": "sensor/skeleton"}]
+                                        ports = [{"topic": "/lynx_m20/lynx_m20/state/joints", "format": "sensor/skeleton"},
+                                                 {"topic": "/lynx_m20/lynx_m20/joints", "format": "data/json"}]
                                         self.assertEqual(ports, bundle.dispatch(name, {"action": "info"})["topic_out"])
                                         self.assertEqual(ports, card["topic_out"])
                                         self.assertEqual(ports, started["topic_out"])

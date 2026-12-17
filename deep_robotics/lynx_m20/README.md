@@ -58,7 +58,8 @@ Compose 读取宿主机的 `/opt/phanthy-motus/.env`（安装脚本创建，与�
 - 本体 ROS Domain 0 只启用 GOS 本机雷达使用的回环地址和经校验的机器人网卡地址（`10.21.31.0/24` 或 `10.21.33.0/24`）。父进程在创建 DDS 参与者前加载机器人配置，`ros.core_domain_id` 为 `null`。独立发布进程使用只读挂载的 `dds-local.xml` 接入 Core Domain 42。缺少该文件或机器人路由时启动失败。
 - 现场 M20 Pro 可通过持久环境变量 `M20_MODEL_VARIANT=pro` 或上文的宿主机配置选择型号。切换镜像后核对生效的型号，不要直接修改运行容器。
 - 各 Card 在组装阶段通过共享 `nodes.core.create_publisher` 注册 Topic，Bridge 启动前完成注册。连续数据采用有界最新值队列，运动事件保留已入队顺序，队满拒绝新事件并记录丢弃；不是可靠持久化事件总线。后续音频输入/控制订阅需独立验证其队列和生命周期，不能直接假定与输出等价。
-- `joints` 保持端口 0 输出原始 JSON（`/<ns>/lynx_m20/joints`），端口 1 输出骨架（`/<ns>/lynx_m20/state/joints`）。当前画布的「查看数据流」默认打开端口 0，可在监控中查看骨架。使用过端口顺序反转的 `0afdc14e` 镜像时，请核对该版本保存的连线。
+- `joints` 的「查看数据流」默认打开端口 0 的骨架（`/<ns>/lynx_m20/state/joints`）。端口 1 输出原始 JSON（`/<ns>/lynx_m20/joints`）。
+- **升级前请核对旧画布连线。** 端口顺序已调整，话题路径不变。原先从端口 0 读取 JSON 的连线需改接端口 1，原先从端口 1 读取骨架的连线需改接端口 0。
 - 关节优先按名称匹配。仅当 `data_id` 完整覆盖 0–15 或 1–16 时按编号补全。仅对 16 个名称均为四空格、编号均为 0 的 SDK 占位帧按数组顺序映射。无法确认的角度输出 `null`。`stream_status.joints` 分别显示原始数据接收时长 `age_s` 和距上次骨架成功提交的时长 `skeleton_age_s`，转换失败标记 `invalid`，任一输出发布失败标记 `publish_error`。
 - `errors` 取自 [basic_server 协议](https://developer.deeprobotics.cn/docs/m20/guide/communication/basic-server/) 的 TCP 主动上报（`1002:3`）。每秒发布最新快照，手动查询也只读缓存，不发送故障查询或获取控制请求的 TCP 锁。两次刷新间出现并恢复的故障可能不会显示。首次上报前显示 `waiting`，超过 3 秒未更新显示 `stale`，心跳失败时清除旧报告并显示 `unavailable`。协议错误码非零显示 `error`，格式异常显示 `invalid`。只有新鲜、有效的空列表才表示未报告故障。
 - 保留原厂协议与控制路径。选配气体/云台授权及 Secret 由对应适配层声明，不纳入通用 Runtime。
@@ -76,7 +77,7 @@ Compose 读取宿主机的 `/opt/phanthy-motus/.env`（安装脚本创建，与�
 
 此次未下发运动、`stopmotion` 或 `soft_estop` 指令。原生软急停仅用模拟报文验证，未测实机响应时间。合并前仍需现场记录机器标识、固件与驱动版本、心跳超时和重连期间原生停止与软急停的指令回执、时间戳和独立运动状态反馈。现有心跳和原生控制请求仍共用 TCP 锁。
 
-当前版本仍需现场验证 Fast DDS 发现、原有画布连线接收 JSON、骨架与实机的动态同步、速度方向、选配件、充电及 Pro 导航。联调前请确认系统版本为 V1.1.8、外接主机接入 `10.21.31.x` 或 `10.21.33.x` 网段，并确保没有与 `planner` 或 `charge_manager` 并发发布 `/NAV_CMD`。
+当前版本仍需现场验证 Fast DDS 发现、旧画布改接端口 1 后的 JSON 接收、骨架与实机的动态同步、速度方向、选配件、充电及 Pro 导航。联调前请确认系统版本为 V1.1.8、外接主机接入 `10.21.31.x` 或 `10.21.33.x` 网段，并确保没有与 `planner` 或 `charge_manager` 并发发布 `/NAV_CMD`。
 
 ## Battery
 
