@@ -471,8 +471,10 @@ class FrankaServoPlugin:
 
     def _on_watchdog(self):
         with self._lock:
+            already_held = self._hold_reason == "watchdog"
             self._hold_reason = "watchdog"
-        self._announce_transition("held", "watchdog")
+        if not already_held:
+            self._announce_transition("held", "watchdog")
         # In native 1 kHz SERVO_START mode, the C++ loop already decelerates and
         # holds smoothly when no SERVO_TARGET arrives within watchdog_s, so we
         # keep the active session alive for instant, race-free recovery. Only

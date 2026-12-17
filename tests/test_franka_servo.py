@@ -251,11 +251,16 @@ class FrankaServoTests(unittest.TestCase):
         self.assertEqual(self.transitions[-1]["event"], "motion_resumed")
         self.assertEqual(self.transitions[-1]["reason"], "first_command_after_pause")
 
-        # Watchdog expiry announces held, and next valid command announces motion_resumed.
+        # Watchdog expiry announces held once across repeated silent periods,
+        # and next valid command announces motion_resumed.
         self.clock.advance(250)
         self.plugin._sink.tick()
         self.assertEqual(self.transitions[-1]["event"], "held")
         self.assertEqual(self.transitions[-1]["reason"], "watchdog")
+        held_count = len(self.transitions)
+        self.clock.advance(250)
+        self.plugin._sink.tick()
+        self.assertEqual(len(self.transitions), held_count)
         self.clock.advance(33)
         outcome3 = self.plugin.ingest(make_command(self.clock, valid_q, seq=5))
         self.assertEqual(outcome3.verdict, Verdict.APPLIED)
