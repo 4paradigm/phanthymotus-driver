@@ -2676,6 +2676,25 @@ class LocomotionPlugin:
         self._release_error: str | None = None
         self._acp_notify = _t800_acp_notify
         self._interrupt_group: MotionInterruptGroup | None = None
+        self._servo = None
+
+    def attach_servo(self, servo) -> None:
+        """关联 loco_servo，使显式 loco 指令与持续速度流互相仲裁。"""
+        self._servo = servo
+
+    def is_moving(self) -> bool:
+        return self.motion_active()
+
+    def _preempt_servo(self, reason: str) -> bool:
+        if self._servo is None:
+            return False
+        return bool(self._servo.pause_for_explicit_command(reason))
+
+    def _servo_release_failed(self) -> bool:
+        if self._servo is None:
+            return False
+        active = getattr(self._servo, "motion_active", None)
+        return bool(callable(active) and active())
 
     def get_tool(self) -> dict:
         schema = action_schema(
@@ -2883,14 +2902,20 @@ class LocomotionPlugin:
                 "release_error": self._release_error,
             }
         if action == "stop_move":
+            preempted = self._preempt_servo("loco.stop_move")
             if self._interrupt_group is not None:
                 group_result = self._interrupt_group.interrupt()
                 result = dict(group_result["outputs"].get("locomotion") or {
                     "state": group_result["state"],
                 })
                 result["interrupted_outputs"] = group_result["outputs"]
+                if preempted:
+                    result["preempted_loco_servo"] = True
                 return result
-            return self.halt()
+            result = self.halt()
+            if preempted:
+                result["preempted_loco_servo"] = True
+            return result
         if action not in ("move", "move_displacement", "turn_angle", "arc"):
             return self._reject_and_halt(f"unknown locomotion action: {action}")
 
@@ -2916,6 +2941,14 @@ class LocomotionPlugin:
         vyaw = command["vyaw"]
         duration = command["duration"]
         open_loop = command["open_loop"]
+        preempted = self._preempt_servo(f"loco.{action}({vx}, {vy}, {vyaw})")
+        if self._servo_release_failed():
+            return {
+                "state": "error",
+                "code": "RELEASE_FAILED",
+                "error": "loco_servo zero velocity release failed; refusing new locomotion command",
+                "release_failed": True,
+            }
         with self._lifecycle_lock:
             if self.motion_active():
                 halt_result = self._halt_locked()
@@ -2964,6 +2997,8 @@ class LocomotionPlugin:
             "open_loop": open_loop,
             "stream": asdict(snapshot),
         }
+        if preempted:
+            result["preempted_loco_servo"] = True
         if action_id is not None:
             result["action_id"] = action_id
         elif duration not in (-1, 0):
@@ -3195,6 +3230,22 @@ class SafeMotionModePlugin:
         ros2.executor_robot.add_node(self._node)
         self._publisher = None
         self._last_confirmed_mode: str | None = None
+        self._servo = None
+
+    def attach_servo(self, servo) -> None:
+        """关联 loco_servo，在切姿态/步态/舞蹈前先暂停底盘连续速度流。"""
+        self._servo = servo
+
+    def _preempt_servo(self, reason: str) -> bool:
+        if self._servo is None:
+            return False
+        return bool(self._servo.pause_for_explicit_command(reason))
+
+    def _servo_release_failed(self) -> bool:
+        if self._servo is None:
+            return False
+        active = getattr(self._servo, "motion_active", None)
+        return bool(callable(active) and active())
 
     def get_tool(self) -> dict:
         return {
@@ -3300,6 +3351,15 @@ class SafeMotionModePlugin:
                 "current": current,
             }
         expected = frozenset(expected_actions or {_motion_mode_action(target)})
+        self._preempt_servo(f"motion_state->{target}")
+        if self._servo_release_failed():
+            return {
+                "state": "error",
+                "code": "RELEASE_FAILED",
+                "error": "loco_servo zero velocity release failed; refusing motion state transition",
+                "release_failed": True,
+                "current": current,
+            }
         msg = self._message_type()
         msg.target_motion_name = target
         self._publisher.publish(msg)
@@ -3346,6 +3406,18 @@ class SafeMotionModePlugin:
         return _first_available_motion(candidates, available)
 
     def _request_and_wait(self, target: str, *, desired_mode: str, timeout: float) -> dict:
+        self._preempt_servo(f"safe_motion_mode->{target}")
+        if self._servo_release_failed():
+            current, available = self._state.current_motion()
+            return {
+                "state": "error",
+                "code": "RELEASE_FAILED",
+                "error": "loco_servo zero velocity release failed; refusing posture transition",
+                "release_failed": True,
+                "target": target,
+                "current": current,
+                "available": available,
+            }
         msg = self._message_type()
         msg.target_motion_name = target
         self._publisher.publish(msg)
@@ -5606,7 +5678,10 @@ class SafetyControlPlugin:
             return {"error": f"unknown safety action: {action}"}
         stopped_streams = []
         for control in self._controls:
-            if action == "soft_stop" and not isinstance(control, LocomotionPlugin):
+            if action == "soft_stop" and not (
+                isinstance(control, LocomotionPlugin)
+                or getattr(control, "_is_chassis_velocity_control", False)
+            ):
                 continue
             halt = getattr(control, "halt", None)
             if callable(halt):
@@ -7653,6 +7728,18 @@ class GaitPlugin:
                 "gait": profile,
                 "current": current,
                 "available": available,
+            }
+
+        preempt_servo = getattr(self._motion_mode, "_preempt_servo", None)
+        if callable(preempt_servo):
+            preempt_servo(f"gait.select->{target}")
+        servo_failed = getattr(self._motion_mode, "_servo_release_failed", None)
+        if callable(servo_failed) and servo_failed():
+            return {
+                "state": "error",
+                "code": "RELEASE_FAILED",
+                "error": "loco_servo zero velocity release failed; refusing gait transition",
+                "release_failed": True,
             }
 
         action_id = ""

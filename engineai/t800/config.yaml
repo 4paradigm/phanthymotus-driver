@@ -81,6 +81,19 @@ plugins:
     enabled: true
   locomotion:
     enabled: true
+  loco_servo:
+    enabled: true
+    # 默认空跑：照常校验、整形并计数，但不向 /motion/body_vel_cmd 下发实机速度。
+    # 首次接入导航流时先观察日志与计数，确认方向与量级后可在画布卡片齿轮中关闭。
+    dry_run: true
+    rotate_only: false
+    require_standing: true
+    expected_hz: 10.0
+    max_vx: 0.5
+    max_vy: 0.3
+    max_vyaw: 0.8
+    # T800 /motion/motion_state 偶发 ~2.1s 周期抖动，单独放宽新鲜度阈值避免误刹停
+    motion_state_timeout_sec: 3.0
   safe_motion_mode:
     enabled: true
   dance:

@@ -87,6 +87,20 @@ pending。
 卡片 UI 对未填写的 move 可选字段可能发送 `null`；Driver 将其等同于省略，
 使用 `vy=0`、`vyaw=0`、`duration=1s` 默认值，布尔值和字符串仍严格拒绝。
 
+`loco_servo` 面向官方 Navi 等连续规划器，作为流式数据面执行器接入
+`motus.control/1` `twist` 速度流（Domain 42 订阅 `control/velocity`，Domain 69
+以高频持续刷新 `/motion/body_vel_cmd`）。默认保守室内上限为 `vx=±0.5m/s`、
+`vy=±0.3m/s`、`vyaw=±0.8rad/s`（不超过 `control.max_*`），启用 `zero_immediate=true`
+与共享 `common/control.ControlSink` 审查链（契约、新鲜度、步长钳制、硬限幅与
+`300ms` 看门狗）。卡片默认开启 `dry_run=true`、`require_standing=true`、
+`rotate_only=false`，三项开关均声明 `scope: instance` 可在画布卡片齿轮中实时热切换；
+在 `start`、`resume` 及关闭 `dry_run` 时会刷新 `barrier_ms` 丢弃旧缓冲帧。
+仅在 `motion_state` 未超过 `motion_state_timeout_sec`（默认 `3.0s`，规避实机 ~2.1s
+周期抖动）且位于 `rl_basic`/`walk`/`lower_body_balance` 时下发实机速度。`loco`、
+`safe_motion_mode`、`dance`、`gait` 等显式指令执行前会自动暂停 `loco_servo` 并发布
+零速度，且 `safety.soft_stop`、`safety.emergency_passive` 与设备级 interrupt group
+均可立即刹停 `loco_servo`；若零速发布失败将保持 fail-closed 运动门禁直到重试成功。
+
 `gesture.play` 与旧的 `joint_plan.preset` 不同：前者执行官方示例里的完整多步
 动作（挥手包含准备、举手、5 次摆动和复位；握手包含伸手、收手和复位），
 后者保留为兼容接口，只发送单个目标姿势。`gesture.sequence` 可提交任意多步
