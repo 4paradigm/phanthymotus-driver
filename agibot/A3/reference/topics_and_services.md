@@ -12,8 +12,8 @@ and noetix/bumi: `lidar_cloud` (g1), `battery`/`estop` (tianyi2.0/q5_bundle),
 `loco` (noetix/bumi 腿式同款 — 轮式底盘卡才叫 base_drive/chassis_raw，A3 是
 双足人形), `arm_control`/`hand_control`/`head_control`/
 `waist_control` (tianyi2.0/q5_bundle style). The `resource_list` card is
-dissolved into `list` actions on the play cards; `arm_compliance` is absorbed
-by `arm_control`; `wakeup` is dropped (AimDK v3.2 exposes only wake-word
+dissolved into `list` actions on the cards for each resource type; `arm_compliance`
+is absorbed by `arm_control`; `wakeup` is dropped (AimDK v3.2 exposes only wake-word
 events, no raw mic stream — useless without audio access).
 
 Compute units (fixed IPs, subnet 10.42.10.x; third-party host joins the same
@@ -27,6 +27,15 @@ copied from HDU `/agibot/software/v0/entry/cfg/`):
 | MDU | 10.42.10.12 | motion control |
 
 ## Wired into this driver
+
+In existing A3 canvases and skills, replace the `audio` card with `speaker`
+for `get_volume`, `set_volume`, `mute`, and `unmute`, and with `tts` for
+`list` and playback (`tts.play_media`) -- the audio resource list sits on the
+card that plays those files, as it does for `motion_play` and `face_play`.
+Connecting an `audio/pcm-16k` stream to `speaker` starts playback through
+`/audiohal/audio/playback`. Configure the volume limit under
+`plugins.speaker.max_volume`; a persisted config may still carry the legacy
+`plugins.audio.max_volume`, which is read as a fallback.
 
 In existing A3 canvases and skills, change the `loco` action from `walk`
 to `move`. The canvas uses body-frame velocities `vx` (positive forward,
@@ -91,21 +100,20 @@ The `mc_mode` card exposes `stand`, `lie_down` and
 | Service@unit:port | Method | Driver tool | Notes |
 |---|---|---|---|
 | SkillPilotService@MDU:52893 | PosturalTransition | `mc_mode` (`stand` / `lie_down`) | `type=PosturalTransitionType_GetUp/LieDown`, request header in `req_header`; same entry as the remote/App, keeping SkillPilot posture state synchronized; ACP completes after GetAction confirms MOTION / PASSIVE (stand also waits for settling) |
+| SkillPilotService@MDU:52893 | PlayEmoticon / StopEmoticon | `face_play` (`play` / `cancel`, state hooks) | dev guide v3.3 §7.10.5–6; `priority` 440; robot `repeat` −1 = loop (card exposes 0 = loop); played by `e_path` with `e_id` −1. Finite plays complete over ACP after the catalog duration × repeat (no playback receipt). Shipped firmware: StopEmoticon answers code 0 but does not end a loop (the forwarded HFAEmoction carries no priority); re-sending the same file with `repeat` 1 ends it after the current pass, so `cancel` does that first (A3 Ultra, 2026-12-07) |
 | MotionControlActionService@MDU:56322 | GetAction | `mc_mode` (`get_state`) / motion gates | reads `info.current_action`, `info.status`, `info.stage.description`; motion commands require MOTION and reject PREPARE |
 | MotionControlActionService@MDU:56322 | GetNextActions | `mc_mode` | `get_state.next_actions` lists firmware action names; `can` reports availability of the card actions `stand` and `lie_down` |
 | MotionControlMotionService@MDU:56322 | GetVelocityLimitValue | `loco.move` | firmware limits intersect the card limits; firmware angular rad/s converted to card deg/s |
 | MotionControlMotionService@MDU:56322 | Enable/Disable/CheckArmCompliance | `arm_control` (`compliance_enable`/`compliance_disable`/`compliance_check`) | all take `{}` |
-| MotionCommandService@MDU:56444 | SendMotionCommand | `motion_play` | `motion_id` is the motion file's **absolute path**; `cmd_end` auto-returns to initial pose |
+| MotionCommandService@MDU:56444 | SendMotionCommand | `motion_play` (`execute`/`reset`) | `motion_id` is the motion file's **absolute path**, taken from the motion catalog; `cmd_end` auto-returns to initial pose |
 | TTSService@HDU:59301 | PlayTTS | `tts` | `text` ≤1024 bytes, `priority_level` `INTERACTION_L6` |
 | TTSService@HDU:59301 | PlayMediaFile | `tts` (`play_media`) | |
 | TTSService@HDU:59301 | GetAudioStatus | `tts` (`status`) | by `trace_id` |
 | TTSService@HDU:59301 | StopTTSTraceId | `tts` (`stop_trace_id`) | |
-| AgentControlService@HDU:59301 | SetVoiceEnable / GetVoiceEnable | `interaction` | |
-| AgentControlService@HDU:59301 | SetAgentPropertiesRequest | `interaction` (`mode_*`) | properties `{"2": "normal"\|"only_voice"}` — needs reboot |
-| HalAudioService@HDU:56666 | SetMicSourceRequest / GetMicSourceRequest | `interaction` (`mic_*`) | 2026-12-02 实测：在 56666（与音量同一端口），59301 返回 404；0=internal, 1=external |
-| HalAudioService@HDU:56666 | GetAudioVolume / SetAudioVolume | `audio` (`get_volume`/`set_volume`/`mute`/`unmute`) | `type` `SPEAKER_BUILT_IN`; driver hard-caps at 70 (>70 risks damage) |
-| HalAudioService@HDU:56666 | PlayFile / StopPlay | `audio` (`play`/`stop_play`) | raw file playback (TTS alternative) |
-| ResourceService@HDU:51049 | GetResourceList | `list` actions on `motion_play` (motion) / `face_play` (emoticon) / `audio` (audio) / `skill_play` (skill, `list_offring_work` for offring_work) + `controlled_spatial` (`list_maps`, map class) | resource_list card dissolved into the play cards |
+| AgentControlService@HDU:59301 | SetVoiceEnable | driver startup | disable_builtin_voice |
+| HalAudioService@HDU:56666 | SetMicSourceRequest / GetMicSourceRequest | `mic` / `ext_mic` start | 0=internal, 1=external |
+| HalAudioService@HDU:56666 | GetAudioVolume / SetAudioVolume | `speaker` (`get_volume`/`set_volume`/`mute`/`unmute`) | AimDK 3.2 enum `SPEAKRE_BUILT_IN`. Mute sends volume 0. Unmute restores the level it saved, or the configured limit when it has none (hard maximum 70). |
+| ResourceService@HDU:51049 | GetResourceList | `list` actions on `motion_play` (motion) / `face_play` (emoticon) / `tts` (audio) + `controlled_spatial` (`list_maps`, map class) | Each card lists the resources it plays. |
 | MappingService@ADU:50807 | StartMapping / StopMapping | `controlled_spatial` (`start_mapping`/`stop_mapping`) | StopMapping with `map_name` = SAVING_MAP |
 | MappingService@ADU:50807 | Get2DWholeMap | `spatial_map` | resolution/origin/occupancy grid; `spatial_map` republishes it as a `sensor/mapping` point cloud |
 | MappingService@ADU:50807 | GetRealtimeMapData | `spatial_map`, `controlled_spatial` (`tag_place` during mapping) | current mapping grid, robot pose and lidar hits |
@@ -114,17 +122,17 @@ The `mc_mode` card exposes `stand`, `lie_down` and
 | PncService@ADU:53176 | ActionNaviToPose / ActionNaviToPoint / … | `controlled_spatial` (`navigate_to_pose`/`navigate_to_tag`) | `task_id=0` auto-assigns; driver remembers the assigned id |
 | PncService@ADU:53176 | ActionGetState | `controlled_spatial` navigation completion polling | |
 | PncService@ADU:53176 | ActionCancelTask / ActionEmergencyStop / … | `controlled_spatial` (`stop_nav`) | |
-| SkillPilotService@ADU:50583 | AutoCharging | `auto_charging` | command START/STOP/RESET; trigger AGENT=1 |
-| SkillPilotService@ADU:50583 | SkillPackage | `skill_play` | Start/Pause/Continue/Stop by `session_id`; `state` reads the mirrored skill_status stream |
+| SkillPilotService@MDU:52893 | AutoCharging | `auto_charging` | START/STOP/RESET; trigger AGENT=1. START requires an idle or finished SkillPilot state. ACP holds `base` during docking and stopping. |
 
 ### ROS 2 topics (robot domain 232, BEST_EFFORT QoS)
+
+`/skill/pilot/face/play` (RosMsgWrapper `HFAEmoction`, dev guide v3.2) is no longer used: on shipped robots MDU `skillpilot.yaml` enables only the `mqtt` backend for it, so ROS 2 samples have no consumer. `face_play` uses the SkillPilot RPC above.
 
 | Topic | Message | Driver tool | Notes |
 |---|---|---|---|
 | `/motion/control/locomotion_velocity/pb_3Aaimdk_2Eprotocol_2EMotionControlLocomotionVelocityChannel` | RosMsgWrapper (pb `MotionControlLocomotionVelocityChannel`) | `loco.move` | SAFE, NAVIGATION, 20 Hz. All three velocity fields carry signed fractions of the firmware limit for that direction. |
 | `/legged_odometry_node/legged_odometry` | nav_msgs/Odometry | `loco.move` with nonzero `vyaw` | Tracks signed yaw across ±180° during both translating and yaw-only moves. |
 | `/motion/control/move_waist` | RosMsgWrapper (pb `MoveWaist`) | `waist_control` | waist_pitch/waist_yaw rad, waist_height m |
-| `/skill/pilot/face/play/pb_3Aaimdk_2Eprotocol_2EHFAEmoction` | RosMsgWrapper (pb `HFAEmoction`) | `face_play` | e_path/e_id/repeat/priority(440)/is_stop |
 | `/motion/control/arm_joint_command` | sensor_msgs/JointState | `arm_control` (`send`) | 100 Hz ≤30 ms gap, velocity/effort = 0, ≤4 rad/s |
 | `/motion/control/hand_joint_command` | sensor_msgs/JointState | `hand_control` | 0..2000 per finger; frame_id = AgiHand/O10Hand |
 | `/motion/control/neck_joint_command` | sensor_msgs/JointState | `head_control` | head_yaw/head_pitch |
@@ -135,7 +143,7 @@ The `mc_mode` card exposes `stand`, `lie_down` and
 | `/hal/neck_middle_livox_lidar/pointcloud` | sensor_msgs/PointCloud2 | `lidar_cloud` | neck Livox |
 | `/ros2/body_drive/pelvis_imu/data` | sensor_msgs/Imu | `imu` | pelvis IMU |
 | `/ros2/body_drive/torso_imu/data` | sensor_msgs/Imu | `imu` | torso IMU (merged into one card) |
-| 9× camera topics (see `device.py` `CAMERA_TOPICS`) | sensor_msgs/Image | `camera` | head×3 fisheye, chest D457 rgb+depth, waist D415 rgb+depth, wrist×2 D405; config picks the streams (default includes chest depth) — RGB re-encoded to `image/jpeg`, depth to `image/depth-zlib` (README_dev renderer formats; raw mirror would be 614KB/frame) |
+| 10× camera streams (see `cameras.py` `STREAMS`) | sensor_msgs/Image | `ext_camera` | head left/right/rear fisheye, head stereo left/right, right armpit fisheye, chest D457 rgb+depth, waist D415 rgb+depth. Wrist D405×2 advertised but emit no frames, not wired. `plugins.camera.streams` picks the mirrored streams; each `ext_camera` instance selects one and declares its `camera_info`. RGB re-encoded to `image/jpeg` (relay default: long side ≤ 384 px, q30, ~6 FPS, configurable), depth stretched to 640×480 and compressed to `image/depth-zlib` |
 
 ### Protobuf-carrier streams (need `a3_aimdk` wheel to decode)
 
@@ -143,7 +151,10 @@ The `mc_mode` card exposes `stand`, `lie_down` and
 |---|---|---|
 | `/aima/bms/data/pb_3Aaimdk_2Eprotocol_2EBmsStateChannel` | BmsStateChannel | `battery` |
 | `/hal_state/emergency/pb_3Aaimdk_2Eprotocol_2EEmergencyStateChannel` | EmergencyStateChannel | `estop` |
-| `/skill/pilot/skill_status` | SkillStatus | `skill_play` (`state`) |
+
+### MQTT skill state
+
+The MDU publishes `SkillPilotState` on AimRT channel `/skill/pilot/state` through its broker on port `1883`. The driver subscribes to `/channel/%2Fskill%2Fpilot%2Fstate/pb%3Aaimdk.protocol.SkillPilotState`. `auto_charging.state` returns the current `auto_charging` enum, or `{"state":"unknown"}` when feedback is missing or more than five seconds old. A fresh `Charging` sample completes docking, and a fresh `Idle` or `Finished` sample confirms stopping.
 
 ## Documented but not wired
 
