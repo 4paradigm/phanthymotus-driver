@@ -7,6 +7,7 @@ StartLimitIntervalSec=0
 Type=simple
 User=agi
 UMask=0077
+NoNewPrivileges=yes
 ExecStart=/usr/bin/python3 -I -B /usr/local/lib/a3-pico-forward/hdu_forward.py serve %i
 Restart=on-failure
 RestartSec=5s

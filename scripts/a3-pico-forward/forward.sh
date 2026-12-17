@@ -27,7 +27,8 @@ case "$action" in
 esac
 
 # 仅将 Python 源码送到 HDU。SSH 沿用本机的密钥、主机别名和 known_hosts。
-ssh -o ConnectTimeout=7 -o StrictHostKeyChecking=yes -T -- "$target" "$remote" < "$here/hdu_forward.py"
+ssh -o ConnectTimeout=7 -o StrictHostKeyChecking=yes -o ForwardAgent=no \
+    -o ForwardX11=no -o ClearAllForwardings=yes -T -- "$target" "$remote" < "$here/hdu_forward.py"
 
 if [[ "$action" == start ]]; then
     url="https://$ip:15743/onboarding"

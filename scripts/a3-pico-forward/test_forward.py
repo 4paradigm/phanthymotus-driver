@@ -1,6 +1,5 @@
-"""仅用本机回环测试转发。SSH 和 curl 由临时的命令替身记录参数。"""
+"""仅用本机回环测试转发。启动脚本与权限检查见 test_security.py。"""
 
-import os
 from pathlib import Path
 import socket
 import subprocess
@@ -160,30 +159,6 @@ class RelayTests(unittest.TestCase):
         path.write_bytes(b"keep")
         self.command("start", 1)
         self.assertEqual(path.read_bytes(), b"keep")
-
-
-class LauncherTests(unittest.TestCase):
-    def test_only_python_crosses_ssh_and_ca_stays_local(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            ca = root / "test ca"
-            ca.write_text("test placeholder")
-            for name, tail in (("ssh", "cat > script"), ("curl", "printf 200")):
-                tool = root / name
-                tool.write_text(f'#!/bin/bash\nprintf "%s\\n" "$@" > {name}.args\n{tail}\n')
-                tool.chmod(0o700)
-            env = {"PATH": f"{root}:/bin:/usr/bin", "A3_HDU_SSH": "test-hdu",
-                   "A3_HDU_IP": HOST, "A3_PICO_CA": str(ca)}
-            subprocess.run(["/bin/bash", str(HERE / "forward.sh"), "start"], cwd=root, env=env,
-                           check=True, capture_output=True, timeout=5)
-            args = (root / "ssh.args").read_text().splitlines()
-            self.assertIn("StrictHostKeyChecking=yes", args)
-            self.assertEqual(args[-2:], ["test-hdu", f"/usr/bin/python3 - start {HOST}"])
-            self.assertNotIn(str(ca), args)
-            self.assertEqual((root / "script").read_bytes(), (HERE / "hdu_forward.py").read_bytes())
-            curl = (root / "curl.args").read_text().splitlines()
-            self.assertEqual(curl[curl.index("--cacert") + 1], str(ca))
-            self.assertEqual(curl[-1], f"https://{HOST}:15743/onboarding")
 
 
 if __name__ == "__main__":
