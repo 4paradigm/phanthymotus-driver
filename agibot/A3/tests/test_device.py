@@ -3537,6 +3537,36 @@ class RpcDispatchTests(unittest.TestCase):
         self.assertIn("mc_mode stand", result["suggestion"])
         self.assertEqual(self.transport.calls_to("MotionCommandService", "SendMotionCommand"), [])
 
+    def test_motion_play_reset_timeout_blocks_execute_until_stop_retries(self):
+        motion = self._motion_with_test_catalog(wave=9000)
+        with patch.object(device, "_acp_notify") as notify:
+            started = motion.dispatch("execute", {"skill": "wave"})
+            with patch.object(motion.nodes.rpc, "send_motion_command", side_effect=TimeoutError):
+                with self.assertRaises(TimeoutError):
+                    motion.dispatch("reset", {})
+            notify.assert_not_called()
+            self.assertEqual(motion.dispatch("execute", {"skill": "wave"})["reason"], "motion_busy")
+            self.assertEqual(motion.dispatch("stop", {})["state"], "stopped")
+            self.assertTrue(self.transport.calls_to("MotionCommandService", "SendMotionCommand")[-1][1]["cmd_reset"])
+            notify.assert_called_once()
+            self.assertEqual(notify.call_args.args[:2], (started["action_id"], "cancelled"))
+
+    def test_motion_play_failed_stop_cannot_time_out_as_completed(self):
+        motion = self._motion_with_test_catalog(wave=9000)
+        with patch.object(device, "_acp_notify") as notify:
+            started = motion.dispatch("execute", {"skill": "wave"})
+            with patch.object(motion.nodes.rpc, "send_motion_command", side_effect=device.RpcError("refused")):
+                with self.assertRaises(device.RpcError):
+                    motion.dispatch("stop", {})
+            # Drive the original duration estimate to expiry without sleeping.
+            motion._play_worker(started["action_id"], {"duration_ms": 0})
+            self.assertEqual(notify.call_args.args[:2], (started["action_id"], "failed"))
+            self.assertEqual(motion.dispatch("execute", {"skill": "wave"})["reason"], "motion_busy")
+            self.assertEqual(motion.dispatch("stop", {})["state"], "stopped")
+            notify.assert_called_once()
+            self.assertEqual(motion.dispatch("execute", {"skill": "wave"})["state"], "playing")
+            motion.stop()
+
     def test_motion_play_reset_settles_pending_waiter(self):
         # reset must invalidate the duration-based completion
         # worker AND post an immediate cancelled to Agent Core — merely clearing

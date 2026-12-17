@@ -4566,6 +4566,9 @@ class MotionPlayPlugin:
         # ThreadingHTTPServer serves MCP calls concurrently — the check-then-set
         # on _play_action_id must be atomic.
         self._play_lock = threading.Lock()
+        # A failed reset outlives the estimated playback deadline. Only a
+        # successful reset can make the physical channel available again.
+        self._reset_required = False
         # Last catalog read, used for the canvas dropdown. get_tool() runs on
         # every dispatch, so it never queries the robot itself.
         self._motions = []
@@ -4629,11 +4632,16 @@ class MotionPlayPlugin:
     def _reset(self, reason, only_if_active=False):
         """Settle the ACP action as cancelled, then abort playback on the robot."""
         with self._play_lock:
-            if only_if_active and self._play_action_id is None:
+            if only_if_active and self._play_action_id is None and not self._reset_required:
                 return None
+            # Serialize reset with execute and the duration worker. On RPC
+            # failure keep the waiter and let framework stop retry the reset.
+            self._reset_required = True
+            response = self.nodes.rpc.send_motion_command(
+                motion_id="", cmd_end=False, cmd_reset=True)
+            self._reset_required = False
             self._settle_active("cancelled", {"reason": reason})
-        return jsonable(self.nodes.rpc.send_motion_command(
-            motion_id="", cmd_end=False, cmd_reset=True))
+            return jsonable(response)
 
     def stop(self):
         # 插件生命周期卸载：有动作在跑就先物理停掉并结算，
@@ -4654,6 +4662,9 @@ class MotionPlayPlugin:
                 return
         with self._play_lock:
             if self._play_action_id != action_id:
+                return
+            if self._reset_required:
+                self._settle_active("failed", {"reason": "reset_unconfirmed"})
                 return
             self._play_action_id = None
         _acp_notify(action_id, "completed", result, "motion_play")
@@ -4678,9 +4689,9 @@ class MotionPlayPlugin:
             # The lock spans check → robot command → arm, so two concurrent
             # executes can never both send a motion.
             with self._play_lock:
-                if self._play_action_id is not None:
+                if self._play_action_id is not None or self._reset_required:
                     return {"state": "rejected", "reason": "motion_busy",
-                            "message": "当前已有动作，请等待完成或 reset 后再执行"}
+                            "message": "动作未结束或复位未确认，请等待完成或重试 reset"}
                 # cmd_end=true：播放完自动回初始姿态。
                 response = jsonable(self.nodes.rpc.send_motion_command(
                     motion["path"], motion["duration_ms"], cmd_end=True))
