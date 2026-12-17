@@ -84,7 +84,19 @@ class CameraPointCloudPlugin:
         )
 
     def start(self) -> None:
-        with self._publish_gate, self._lock:
+        with self._publish_gate:
+            with self._lock:
+                failed = (self._mode == "fusion" and self._running and
+                          (self._input_error is not None or self._input_thread is None
+                           or not self._input_thread.is_alive()))
+            if failed:
+                # Drain the failed generation before attaching a new executor.
+                # Joining while holding _lock would block the exiting callback.
+                self._stop_under_gate()
+            self._start_under_gate()
+
+    def _start_under_gate(self):
+        with self._lock:
             if self._subscription is None:
                 qos = QoSProfile(
                     reliability=ReliabilityPolicy.BEST_EFFORT,
@@ -300,29 +312,33 @@ class CameraPointCloudPlugin:
         # Serialize against start/publish, but release the callback lock before
         # waiting for a running ROS callback or the HTTP server to finish.
         with self._publish_gate:
-            with self._lock:
-                self._running = False
-                self._updated = None
-                viewer, self._viewer = self._viewer, None
-                self._web_error = None
-                if self._mode == "fusion":
-                    if self._input_thread is not None:
-                        self._input_stop.set()
-                    if self._child is not None:
-                        self._child.cancel()
-                        self._child = None
-                    self._images.clear()
-                    self._clouds.clear()
-                    self._pending = None
-                    self._ready.notify_all()
-            if self._mode == "fusion" and self._input_thread is not None:
+            self._stop_under_gate()
+
+    def _stop_under_gate(self):
+        with self._lock:
+            self._running = False
+            self._updated = None
+            viewer, self._viewer = self._viewer, None
+            self._web_error = None
+            if self._mode == "fusion":
+                if self._input_thread is not None:
+                    self._input_stop.set()
+                if self._child is not None:
+                    self._child.cancel()
+                    self._child = None
+                self._images.clear()
+                self._clouds.clear()
+                self._pending = None
+                self._ready.notify_all()
+        if self._mode == "fusion" and self._subscription is not None:
+            if self._input_thread is not None:
                 self._input_thread.join()
                 self._input_thread = None
-                self._sub_node.destroy_subscription(self._subscription)
-                self._sub_node.destroy_subscription(self._image_subscription)
-                self._subscription = self._image_subscription = None
-            if viewer is not None:
-                viewer.close()
+            self._sub_node.destroy_subscription(self._subscription)
+            self._sub_node.destroy_subscription(self._image_subscription)
+            self._subscription = self._image_subscription = None
+        if viewer is not None:
+            viewer.close()
 
     def dispatch(self, action: str, args: dict) -> dict:
         if action == "start":

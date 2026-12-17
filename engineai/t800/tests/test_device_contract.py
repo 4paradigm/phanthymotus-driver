@@ -3160,6 +3160,42 @@ cam_0: {image_width: 126, image_height: 126, cam_model: FishPoly}
         self.assertEqual(2, meta["origin"][2])
         self.assertEqual([99, 45, 12], list(frame[end+6*native.width::native.width]))
 
+    def test_fusion_start_recovers_after_input_executor_exit(self):
+        import camera_pointcloud as camera
+
+        with mock.patch.object(FakeInputExecutor, "spin_once", side_effect=RuntimeError("input lost")):
+            plugin, cloud, image = self._fusion_fixture()
+            failed = plugin._input_thread
+            failed.join(2)
+        self.assertFalse(failed.is_alive())
+        self.assertIn("input lost", plugin.dispatch("status", {})["fusion_error"])
+        old_cloud, old_image = plugin._subscription, plugin._image_subscription
+        old_child = plugin._child
+        status = plugin.dispatch("start", {})
+        self.assertIsNone(status["fusion_error"])
+        self.assertEqual("waiting", status["state"])
+        self.assertTrue(old_child.cancelled)
+        self.assertEqual(2, len(plugin._sub_node.subscriptions))
+        self.assertIsNot(old_cloud, plugin._subscription)
+        self.assertIsNot(old_image, plugin._image_subscription)
+        recovered = plugin._input_thread
+        self.assertTrue(recovered.is_alive())
+        plugin.start()
+        self.assertIs(recovered, plugin._input_thread)
+        old_cloud.callback(cloud)
+        old_image.callback(image)
+        self.assertFalse(plugin._events["cloud"])
+        self.assertFalse(plugin._events["image"])
+        with mock.patch.object(camera, "PointField", type("Field", (), {"FLOAT32": 7, "UINT32": 6})):
+            plugin._subscription.callback(cloud)
+            plugin._image_subscription.callback(image)
+            deadline = time.monotonic() + 3
+            while not plugin._frames and time.monotonic() < deadline:
+                time.sleep(0.01)
+        self.assertEqual("running", plugin.dispatch("status", {})["state"])
+        self.assertEqual(1, len(plugin._native_color_cloud_pub.messages))
+        self.assertEqual(1, len(plugin._color_cloud_pub.messages))
+
     def test_fusion_stop_drains_input_before_destroy_and_restarts(self):
         entered, release = threading.Event(), threading.Event()
         inputs = []
