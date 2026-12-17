@@ -551,6 +551,67 @@ class TeleopControlBehaviorTests(unittest.TestCase):
         self.assertLess(elapsed, 0.2)
         self.assertEqual(self.subscribers[0].closed, 1)
 
+    def test_native_failure_is_captured_survives_stop_and_applies_cooldown(self):
+        plugin = self._make_plugin({})
+        plugin.dispatch(
+            "start",
+            {"_tool_name": "teleop_control", "input_topic": GAMEPAD_TOPIC, "robot_ip": "172.16.0.3"},
+        )
+        session = self.manager._sessions["172.16.0.3"][0]
+
+        self._feed(plugin, self._next_pkt(deadman_left=True, axes={"ly": 1.0}))
+        cid1 = session._active
+        self.assertIsNotNone(cid1)
+
+        # Simulate native backend failing the active Cartesian velocity motion
+        session._motions[cid1]["status"] = "failed"
+        session._motions[cid1]["error"] = "communication_constraints_violation"
+        session._active = None
+
+        # Next packet observes terminal failure, records error, and enters 250 ms cooldown
+        self.now_ns += 20_000_000
+        self._feed(plugin, self._next_pkt(deadman_left=True, axes={"ly": 1.0}))
+        info = plugin.dispatch("info", {"_tool_name": "teleop_control"})
+        self.assertEqual(info["error"], "communication_constraints_violation")
+        arm_info = info["arms"]["single"]
+        self.assertEqual(arm_info["last_motion_status"], "failed")
+        self.assertEqual(arm_info["last_motion_error"], "communication_constraints_violation")
+        self.assertEqual(arm_info["motion_failures"], 1)
+        self.assertEqual(arm_info["motion_starts"], 1)
+        self.assertIsNone(session._active)
+        self.assertTrue(
+            any(
+                ev["event"] == "cart_vel_terminal"
+                and ev.get("error") == "communication_constraints_violation"
+                for ev in info["recent_events"]
+            )
+        )
+
+        # Within 250 ms cooldown: 5 consecutive 20 ms packets must NOT spin a retry storm
+        for _ in range(5):
+            self.now_ns += 20_000_000
+            self._feed(plugin, self._next_pkt(deadman_left=True, axes={"ly": 1.0}))
+        self.assertIsNone(session._active)
+        self.assertEqual(plugin.dispatch("info", {"_tool_name": "teleop_control"})["arms"]["single"]["motion_starts"], 1)
+
+        # Diagnostics survive stop()
+        stopped = plugin.dispatch("stop", {"_tool_name": "teleop_control"})
+        self.assertEqual(stopped["state"], "idle")
+        self.assertEqual(stopped["error"], "communication_constraints_violation")
+        self.assertEqual(stopped["arms"]["single"]["last_motion_error"], "communication_constraints_violation")
+        self.assertTrue(any(ev["event"] == "cart_vel_terminal" for ev in stopped["recent_events"]))
+        self.assertTrue(any(ev["event"] == "stopped" for ev in stopped["recent_events"]))
+
+        # After cooldown elapses on a fresh run, motion starts cleanly again
+        plugin.dispatch(
+            "start",
+            {"_tool_name": "teleop_control", "input_topic": GAMEPAD_TOPIC, "robot_ip": "172.16.0.3"},
+        )
+        self.now_ns += 300_000_000
+        self._feed(plugin, self._next_pkt(deadman_left=True, axes={"ly": 0.5}))
+        session2 = self.manager._sessions["172.16.0.3"][0]
+        self.assertIsNotNone(session2._active)
+
 
 class RobotSessionMutualExclusionTests(unittest.TestCase):
     """Verify real RobotSession enforces single-owner mutual exclusion and prunes deadman cycles."""

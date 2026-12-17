@@ -22,6 +22,7 @@ validation):
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 import copy
 import json
 import logging
@@ -71,6 +72,8 @@ GRIPPER_OPEN_WIDTH_M = 0.08
 GRIPPER_SPEED_M_S = 0.05
 GRIPPER_GRASP_FORCE_N = 30.0
 GRIPPER_JOIN_TIMEOUT_S = 0.5
+FAILURE_RETRY_COOLDOWN_NS = 250_000_000  # 250 ms cooldown after native failure
+RECENT_EVENTS_MAXLEN = 40
 
 
 def _finite_number(value: Any, name: str) -> float:
@@ -170,7 +173,15 @@ class _ArmTeleopState:
         self.session: Any = None
         self.command_id: str | None = None
         self.stopping_command_id: str | None = None
+        self.waiting_stopping_since_ns: int | None = None
         self.last_twist: tuple[float, float, float, float, float, float] = (0.0,) * 6
+        self.last_motion_id: str | None = None
+        self.last_motion_status: str | None = None
+        self.last_motion_error: str | None = None
+        self.motion_starts: int = 0
+        self.motion_failures: int = 0
+        self.watchdog_exits: int = 0
+        self.retry_after_ns: int = 0
         self.gripper_lock = threading.Lock()
         self.gripper_session: Any = None
         self.gripper_thread: threading.Thread | None = None
@@ -255,11 +266,18 @@ class TeleopControlPlugin:
         self._input_topic = GAMEPAD_TOPIC
         self._subscriber: Any = None
         self._arms: dict[str, _ArmTeleopState] = {}
+        self._last_arms_info: dict[str, dict[str, Any]] = {}
         # Remember per-IP gripper closed state across stop/re-arm so held objects are preserved.
         self._gripper_closed_by_ip: dict[str, bool] = {}
 
         self._boost_toggled = False
         self._prev_buttons: dict[str, bool] = {k: False for k in GAMEPAD_BUTTONS}
+        self._prev_input_flags: dict[str, bool] = {
+            "connected": False,
+            "active": False,
+            "deadman_left": False,
+            "deadman_right": False,
+        }
         self._source_cursor: dict[tuple[str, str], tuple[int, int]] = {}
         self._latest_packet: dict[str, Any] | None = None
         self._latest_packet_ns: int | None = None
@@ -270,6 +288,7 @@ class TeleopControlPlugin:
 
         self._last_error: str | None = None
         self._last_event: str | None = None
+        self._recent_events: deque[dict[str, Any]] = deque(maxlen=RECENT_EVENTS_MAXLEN)
         self._packets_received = 0
         self._packets_rejected = 0
         self._watchdog_trips = 0
@@ -277,6 +296,69 @@ class TeleopControlPlugin:
         self._control_stop = threading.Event()
         self._control_wake = threading.Event()
         self._control_thread: threading.Thread | None = None
+
+    def _record_event(
+        self,
+        kind: str,
+        *,
+        side: str | None = None,
+        detail: str | None = None,
+        error: str | None = None,
+        emit_log: bool = True,
+    ) -> None:
+        mono_s = round(self._clock_ns() / 1_000_000_000.0, 3)
+        entry: dict[str, Any] = {
+            "ts_ms": int(time.time() * 1000),
+            "mono_s": mono_s,
+            "event": kind,
+        }
+        if side is not None:
+            entry["side"] = side
+        if detail is not None:
+            entry["detail"] = detail
+        if error is not None:
+            entry["error"] = str(error)[:240]
+        with self._lock:
+            self._recent_events.append(entry)
+        if emit_log:
+            parts = [f"[teleop_control] {kind}"]
+            if side is not None:
+                parts.append(f"side={side}")
+            if detail is not None:
+                parts.append(detail)
+            if error is not None:
+                parts.append(f"error={str(error)[:240]}")
+            print(" ".join(parts), flush=True)
+
+    @staticmethod
+    def _arm_info_dict(arm: _ArmTeleopState, *, active_override: bool | None = None) -> dict[str, Any]:
+        snap = {}
+        if arm.session is not None:
+            try:
+                snap = arm.session.snapshot() or {}
+            except Exception:
+                snap = {}
+        return {
+            "robot_ip": arm.address,
+            "active": (arm.command_id is not None) if active_override is None else active_override,
+            "command_id": arm.command_id,
+            "stopping_command_id": arm.stopping_command_id,
+            "last_twist": list(arm.last_twist),
+            "last_motion_id": arm.last_motion_id,
+            "last_motion_status": arm.last_motion_status,
+            "last_motion_error": arm.last_motion_error,
+            "motion_starts": arm.motion_starts,
+            "motion_failures": arm.motion_failures,
+            "watchdog_exits": arm.watchdog_exits,
+            "session_state": snap.get("state"),
+            "robot_mode": snap.get("robot_mode"),
+            "control_ready": snap.get("control_ready"),
+            "control_error": snap.get("control_error"),
+            "gripper_closed": arm.gripper_closed,
+            "gripper_busy": arm.gripper_busy,
+            "last_gripper_action": arm.last_gripper_action,
+            "last_gripper_error": arm.last_gripper_error,
+        }
 
     @staticmethod
     def _clamp_speed(value: Any, name: str, hard_max: float) -> float:
@@ -557,12 +639,19 @@ class TeleopControlPlugin:
             else:
                 rollback = False
                 self._arms = arms
+                self._last_arms_info = {}
                 self._input_topic = topic
                 self._subscriber = subscriber
                 self._running = True
                 self._aborted = False
                 self._boost_toggled = False
                 self._prev_buttons = {k: False for k in GAMEPAD_BUTTONS}
+                self._prev_input_flags = {
+                    "connected": False,
+                    "active": False,
+                    "deadman_left": False,
+                    "deadman_right": False,
+                }
                 self._source_cursor.clear()
                 self._latest_packet = None
                 self._latest_packet_ns = None
@@ -572,6 +661,7 @@ class TeleopControlPlugin:
                 self._pending_halt_emergency = False
                 self._last_error = None
                 self._last_event = "started"
+                self._recent_events.clear()
                 self._control_stop = threading.Event()
                 self._control_wake = threading.Event()
                 self._control_thread = threading.Thread(
@@ -593,6 +683,14 @@ class TeleopControlPlugin:
                     pass
             raise RuntimeError("Driver is shutting down")
 
+        self._record_event(
+            "started",
+            detail=(
+                f"topic={topic} arms={target_arms} "
+                f"lin={self._config['linear_speed_m_s']}/{self._config['boost_linear_m_s']} "
+                f"ang={self._config['angular_speed_rad_s']}/{self._config['boost_angular_rad_s']}"
+            ),
+        )
         return self._info()
 
     @staticmethod
@@ -605,12 +703,16 @@ class TeleopControlPlugin:
 
     def _stop_teleop(self, *, release_sessions: bool, emergency: bool) -> None:
         with self._lock:
+            was_running = self._running
             self._running = False
             subscriber, self._subscriber = self._subscriber, None
             control_stop = self._control_stop
             control_wake = self._control_wake
             control_thread, self._control_thread = self._control_thread, None
             arms = list(self._arms.values())
+            rx_count = self._packets_received
+            rej_count = self._packets_rejected
+            wd_count = self._watchdog_trips
             for arm in arms:
                 self._gripper_closed_by_ip[arm.address] = arm.gripper_closed
             if release_sessions:
@@ -633,8 +735,12 @@ class TeleopControlPlugin:
             control_thread.join(timeout=0.2)
 
         for arm in arms:
-            self._halt_arm_unlocked(arm, emergency=emergency)
+            self._halt_arm_unlocked(arm, emergency=emergency, reason="stop")
             if release_sessions:
+                # Snapshot final per-arm diagnostics before releasing session so
+                # post-stop info() retains last_motion_status / last_motion_error.
+                with self._lock:
+                    self._last_arms_info[arm.side] = self._arm_info_dict(arm, active_override=False)
                 # Join any active gripper worker thread before releasing its session.
                 gthread = arm.gripper_thread
                 if (
@@ -660,16 +766,65 @@ class TeleopControlPlugin:
                     except Exception as exc:
                         log.warning("teleop_control gripper release error (%s): %s", arm.side, exc)
 
+        if was_running:
+            self._record_event(
+                "stopped",
+                detail=f"rx={rx_count} rejected={rej_count} watchdog_trips={wd_count}",
+            )
+
     def _halt_all_arms_direct(self, *, emergency: bool, reason: str) -> None:
         with self._lock:
             arms = list(self._arms.values())
             self._last_event = reason
             if reason == "ps_abort":
                 self._aborted = True
+        self._record_event(reason, detail=f"emergency={emergency}")
         for arm in arms:
-            self._halt_arm_unlocked(arm, emergency=emergency)
+            self._halt_arm_unlocked(arm, emergency=emergency, reason=reason)
 
-    def _halt_arm_unlocked(self, arm: _ArmTeleopState, *, emergency: bool) -> None:
+    def _observe_terminal_motion(
+        self,
+        arm: _ArmTeleopState,
+        cmd_id: str,
+        motion: dict[str, Any],
+        session: Any,
+    ) -> None:
+        status = motion.get("status")
+        err = motion.get("error")
+        snap = {}
+        try:
+            snap = session.snapshot() or {}
+        except Exception:
+            snap = {}
+        robot_mode = snap.get("robot_mode")
+        now_ns = self._clock_ns()
+        with self._lock:
+            arm.last_motion_id = cmd_id
+            arm.last_motion_status = status
+            if err is not None:
+                arm.last_motion_error = str(err)[:240]
+            if isinstance(err, str) and "native_watchdog_timeout" in err:
+                arm.watchdog_exits += 1
+            if status == "failed":
+                arm.motion_failures += 1
+                msg = str(err or "native_motion_failed")[:240]
+                arm.last_motion_error = msg
+                self._last_error = msg
+                arm.retry_after_ns = now_ns + FAILURE_RETRY_COOLDOWN_NS
+        self._record_event(
+            "cart_vel_terminal",
+            side=arm.side,
+            detail=f"id={cmd_id[:8]} status={status} robot_mode={robot_mode}",
+            error=str(err) if err else None,
+        )
+
+    def _halt_arm_unlocked(
+        self,
+        arm: _ArmTeleopState,
+        *,
+        emergency: bool,
+        reason: str = "halt",
+    ) -> None:
         """Stop an arm's active Cartesian velocity stream. MUST be called outside `self._lock`."""
         with self._lock:
             session = arm.session
@@ -680,6 +835,11 @@ class TeleopControlPlugin:
                 arm.stopping_command_id = cmd_id
         if session is None or cmd_id is None:
             return
+        self._record_event(
+            "cart_vel_halt",
+            side=arm.side,
+            detail=f"id={cmd_id[:8]} emergency={emergency} reason={reason}",
+        )
         owner = self._owner_key(arm.side)
         try:
             if not emergency:
@@ -687,12 +847,21 @@ class TeleopControlPlugin:
                     session.send_cartesian_vel(owner, cmd_id, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
                 except Exception:
                     pass
-                session.stop_cartesian_vel(owner, cmd_id)
+                motion = session.stop_cartesian_vel(owner, cmd_id)
             else:
-                session.stop_motion(owner=owner, command_id=cmd_id)
+                motion = session.stop_motion(owner=owner, command_id=cmd_id)
+            if isinstance(motion, dict) and motion.get("status") in TERMINAL_STATUSES:
+                self._observe_terminal_motion(arm, cmd_id, motion, session)
+                with self._lock:
+                    if arm.stopping_command_id == cmd_id:
+                        arm.stopping_command_id = None
+                        arm.waiting_stopping_since_ns = None
         except Exception as exc:
+            err = str(exc)[:240]
             with self._lock:
-                self._last_error = str(exc)[:240]
+                self._last_error = err
+                arm.last_motion_error = err
+            self._record_event("cart_vel_halt_error", side=arm.side, error=err)
 
     def _drive_arm_unlocked(
         self,
@@ -702,10 +871,12 @@ class TeleopControlPlugin:
         max_ang: float,
     ) -> None:
         """Start or feed a Cartesian velocity stream. MUST be called outside `self._lock`."""
+        now_ns = self._clock_ns()
         with self._lock:
             session = arm.session
             cmd_id = arm.command_id
             stopping_id = arm.stopping_command_id
+            retry_after_ns = arm.retry_after_ns
         if session is None:
             return
         owner = self._owner_key(arm.side)
@@ -717,25 +888,59 @@ class TeleopControlPlugin:
                 prev_motion = session.motion(stopping_id)
             except Exception:
                 prev_motion = {"status": "idle"}
-            if prev_motion.get("status") not in ("idle", *TERMINAL_STATUSES):
+            prev_status = prev_motion.get("status")
+            if prev_status not in ("idle", *TERMINAL_STATUSES):
+                log_enter = False
+                with self._lock:
+                    if arm.waiting_stopping_since_ns is None:
+                        arm.waiting_stopping_since_ns = now_ns
+                        log_enter = True
+                if log_enter:
+                    self._record_event(
+                        "cart_vel_wait_stopping",
+                        side=arm.side,
+                        detail=f"id={stopping_id[:8]} status={prev_status}",
+                    )
                 return
             with self._lock:
+                wait_since = arm.waiting_stopping_since_ns
                 if arm.stopping_command_id == stopping_id:
                     arm.stopping_command_id = None
+                    arm.waiting_stopping_since_ns = None
+            if prev_status in TERMINAL_STATUSES:
+                self._observe_terminal_motion(arm, stopping_id, prev_motion, session)
+            if wait_since is not None:
+                wait_ms = round(max(0.0, (now_ns - wait_since) / 1_000_000.0), 1)
+                self._record_event(
+                    "cart_vel_stopping_cleared",
+                    side=arm.side,
+                    detail=f"id={stopping_id[:8]} wait_ms={wait_ms} status={prev_status}",
+                    error=prev_motion.get("error"),
+                )
+            with self._lock:
+                retry_after_ns = arm.retry_after_ns
 
         if cmd_id is not None:
             try:
                 motion = session.motion(cmd_id)
                 if motion.get("status") in TERMINAL_STATUSES:
+                    self._observe_terminal_motion(arm, cmd_id, motion, session)
                     cmd_id = None
                     with self._lock:
                         arm.command_id = None
-            except Exception:
+                        retry_after_ns = arm.retry_after_ns
+            except Exception as exc:
+                err = str(exc)[:240]
                 cmd_id = None
                 with self._lock:
                     arm.command_id = None
+                    arm.last_motion_error = err
+                    self._last_error = err
+                self._record_event("cart_vel_poll_error", side=arm.side, error=err)
 
         if cmd_id is None:
+            if now_ns < retry_after_ns:
+                return
             try:
                 cmd_id = session.start_cartesian_vel(
                     owner,
@@ -744,19 +949,47 @@ class TeleopControlPlugin:
                     watchdog_ms=WATCHDOG_MS,
                 )
             except Exception as exc:
+                err = str(exc)[:240]
                 with self._lock:
-                    self._last_error = str(exc)[:240]
+                    self._last_error = err
+                    arm.last_motion_error = err
+                    arm.motion_failures += 1
+                    arm.retry_after_ns = now_ns + FAILURE_RETRY_COOLDOWN_NS
+                self._record_event("cart_vel_start_error", side=arm.side, error=err)
                 return
+            snap = {}
+            try:
+                snap = session.snapshot() or {}
+            except Exception:
+                snap = {}
             with self._lock:
                 arm.command_id = cmd_id
                 arm.stopping_command_id = None
+                arm.waiting_stopping_since_ns = None
+                arm.last_motion_id = cmd_id
+                arm.last_motion_status = "running"
+                arm.motion_starts += 1
+            self._record_event(
+                "cart_vel_start",
+                side=arm.side,
+                detail=(
+                    f"id={cmd_id[:8]} max_lin={max_lin} max_ang={max_ang} "
+                    f"session_state={snap.get('state')} robot_mode={snap.get('robot_mode')} "
+                    f"control_ready={snap.get('control_ready')}"
+                ),
+            )
 
         try:
             clamped = session.send_cartesian_vel(owner, cmd_id, *twist)
         except Exception as exc:
+            err = str(exc)[:240]
             with self._lock:
-                self._last_error = str(exc)[:240]
-            self._halt_arm_unlocked(arm, emergency=False)
+                self._last_error = err
+                arm.last_motion_error = err
+                arm.motion_failures += 1
+                arm.retry_after_ns = now_ns + FAILURE_RETRY_COOLDOWN_NS
+            self._record_event("cart_vel_send_error", side=arm.side, error=err)
+            self._halt_arm_unlocked(arm, emergency=False, reason="send_error")
             return
 
         with self._lock:
@@ -769,6 +1002,7 @@ class TeleopControlPlugin:
                 return
             arm.gripper_busy = True
             arm.last_gripper_action = action
+        self._record_event("gripper_trigger", side=arm.side, detail=f"action={action}")
 
         def _worker() -> None:
             try:
@@ -780,9 +1014,12 @@ class TeleopControlPlugin:
                     arm.gripper_closed = action == "close"
                     self._gripper_closed_by_ip[arm.address] = arm.gripper_closed
                     arm.last_gripper_error = None
+                self._record_event("gripper_done", side=arm.side, detail=f"action={action}")
             except Exception as exc:
+                err = str(exc)[:240]
                 with self._lock:
-                    arm.last_gripper_error = str(exc)[:240]
+                    arm.last_gripper_error = err
+                self._record_event("gripper_error", side=arm.side, detail=f"action={action}", error=err)
             finally:
                 with self._lock:
                     arm.gripper_busy = False
@@ -848,11 +1085,13 @@ class TeleopControlPlugin:
         try:
             payload = json.loads(raw_data)
         except Exception as exc:
+            err = f"Invalid gamepad JSON: {type(exc).__name__}"
             with self._lock:
                 self._packets_rejected += 1
-                self._last_error = f"Invalid gamepad JSON: {type(exc).__name__}"
+                self._last_error = err
                 self._pending_halt_reason = "invalid_json"
                 self._pending_halt_emergency = False
+            self._record_event("invalid_json", error=err)
             self._control_wake.set()
             return
         self.on_packet(payload)
@@ -868,11 +1107,13 @@ class TeleopControlPlugin:
                 max_age_ns=MAX_GAMEPAD_AGE_NS,
             )
         except ValueError as exc:
+            err = str(exc)
             with self._lock:
                 self._packets_rejected += 1
-                self._last_error = str(exc)
+                self._last_error = err
                 self._pending_halt_reason = "invalid_packet"
                 self._pending_halt_emergency = False
+            self._record_event("invalid_packet", error=err)
             self._control_wake.set()
             return
 
@@ -889,6 +1130,12 @@ class TeleopControlPlugin:
                 if epoch < prev_epoch or (epoch == prev_epoch and seq <= prev_seq):
                     self._packets_rejected += 1
                     self._last_error = "out_of_order_sequence"
+                    log_ooo = self._packets_rejected <= 3 or self._packets_rejected % 50 == 0
+                    if log_ooo:
+                        self._record_event(
+                            "out_of_order_sequence",
+                            detail=f"epoch={epoch}/{prev_epoch} seq={seq}/{prev_seq}",
+                        )
                     return
             self._source_cursor[source_key] = (epoch, seq)
             self._packets_received += 1
@@ -906,6 +1153,7 @@ class TeleopControlPlugin:
         ts_ns = self._clock_ns() if now_ns is None else int(now_ns)
         actions: list[tuple[str, _ArmTeleopState, Any]] = []
         gripper_actions: list[tuple[_ArmTeleopState, str]] = []
+        edge_events: list[tuple[str, str | None]] = []
         watchdog_tripped = False
         max_lin = DEFAULT_BOOST_LIN
         max_ang = DEFAULT_BOOST_ANG
@@ -924,7 +1172,7 @@ class TeleopControlPlugin:
                 self._pending_halt_emergency = False
                 self._last_event = reason
                 for arm in arms:
-                    actions.append(("halt", arm, emergency))
+                    actions.append(("halt", arm, (emergency, reason)))
             elif self._pending_packet_seq != self._processed_packet_seq and self._latest_packet is not None:
                 self._processed_packet_seq = self._pending_packet_seq
                 packet = self._latest_packet
@@ -932,18 +1180,26 @@ class TeleopControlPlugin:
                 curr = extract_gamepad_buttons(packet)
                 self._prev_buttons = dict(curr)
 
+                for flag in ("connected", "active", "deadman_left", "deadman_right"):
+                    new_val = bool(packet[flag])
+                    if new_val != self._prev_input_flags[flag]:
+                        self._prev_input_flags[flag] = new_val
+                        edge_events.append((f"input_{flag}", f"{flag}={new_val}"))
+
                 if curr["ps"]:
+                    if not self._aborted:
+                        edge_events.append(("ps_abort", "ps_button_pressed"))
                     self._aborted = True
                     self._boost_toggled = False
                     self._last_event = "ps_abort"
                     for arm in arms:
-                        actions.append(("halt", arm, True))
+                        actions.append(("halt", arm, (True, "ps_abort")))
                 elif self._aborted:
                     pass
                 elif not packet["connected"] or not packet["active"]:
                     self._last_event = "inactive_or_disconnected"
                     for arm in arms:
-                        actions.append(("halt", arm, False))
+                        actions.append(("halt", arm, (False, "inactive_or_disconnected")))
                 else:
                     if curr["triangle"] and not prev.get("triangle", False):
                         self._boost_toggled = not self._boost_toggled
@@ -971,19 +1227,25 @@ class TeleopControlPlugin:
                                 next_act = "open" if arm.gripper_closed else "close"
                                 gripper_actions.append((arm, next_act))
                         else:
-                            actions.append(("halt", arm, False))
+                            actions.append(("halt", arm, (False, "deadman_released")))
             elif self._latest_packet_ns is not None and (ts_ns - self._latest_packet_ns) > MAX_GAMEPAD_AGE_NS:
                 if any(arm.command_id is not None for arm in arms):
                     self._watchdog_trips += 1
                     self._last_event = "watchdog_timeout"
                     watchdog_tripped = True
+                    age_ms = round((ts_ns - self._latest_packet_ns) / 1_000_000.0, 1)
+                    edge_events.append(("watchdog_timeout", f"age_ms={age_ms}"))
                     for arm in arms:
-                        actions.append(("halt", arm, False))
+                        actions.append(("halt", arm, (False, "watchdog_timeout")))
+
+        for ev_kind, ev_detail in edge_events:
+            self._record_event(ev_kind, detail=ev_detail)
 
         # Execute all blocking RobotSession calls outside self._lock!
         for kind, arm, payload in actions:
             if kind == "halt":
-                self._halt_arm_unlocked(arm, emergency=bool(payload))
+                emergency, reason = payload
+                self._halt_arm_unlocked(arm, emergency=bool(emergency), reason=str(reason))
             elif kind == "drive":
                 self._drive_arm_unlocked(arm, payload, max_lin, max_ang)
 
@@ -1031,19 +1293,11 @@ class TeleopControlPlugin:
                     **({"topic": self._input_topic} if self._input_topic else {}),
                 }
             ]
-            arms_info = {
-                side: {
-                    "robot_ip": arm.address,
-                    "active": arm.command_id is not None,
-                    "command_id": arm.command_id,
-                    "last_twist": list(arm.last_twist),
-                    "gripper_closed": arm.gripper_closed,
-                    "gripper_busy": arm.gripper_busy,
-                    "last_gripper_action": arm.last_gripper_action,
-                    "last_gripper_error": arm.last_gripper_error,
-                }
-                for side, arm in self._arms.items()
-            }
+            arms_info = (
+                {side: self._arm_info_dict(arm) for side, arm in self._arms.items()}
+                if self._arms
+                else copy.deepcopy(self._last_arms_info)
+            )
             return {
                 "state": state,
                 "input_topic": self._input_topic,
@@ -1058,6 +1312,7 @@ class TeleopControlPlugin:
                 "connected": bool((self._latest_packet or {}).get("connected", False)) and fresh,
                 "active": bool((self._latest_packet or {}).get("active", False)) and fresh,
                 "last_event": self._last_event,
+                "recent_events": copy.deepcopy(list(self._recent_events)),
                 "error": self._last_error,
                 "stats": {
                     "packets_received": self._packets_received,

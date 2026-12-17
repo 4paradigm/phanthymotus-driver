@@ -628,6 +628,44 @@ def test_plugin_lifecycle_50hz_and_failsafe_stop() -> None:
     assert _axes(published[-1]) == evdev_reader.ZERO_AXES
 
 
+def test_info_exposes_edge_telemetry_counters_and_survives_stop(capsys: pytest.CaptureFixture[str]) -> None:
+    reader = evdev_reader.DualSenseReader(
+        device_path="/nonexistent/dualsense",
+        reconnect_interval_s=0.05,
+    )
+    pub = ros2.GamepadRosPublisher(publish_fn=lambda _raw: None)
+    plugin = device.DualSensePlugin({"publish_hz": 50}, reader=reader, publisher=pub)
+
+    reader.state.mark_connected(True, now_mono=10.0)
+    reader.state.feed_bytes(
+        pack_event(evdev_reader.EV_KEY, evdev_reader.BTN_TL, 1)
+        + pack_event(evdev_reader.EV_ABS, evdev_reader.ABS_Y, 0),
+        now_mono=10.01,
+    )
+    # 20 steady-state snapshots -> edge transitions logged once, zero 50 Hz log flooding
+    for i in range(20):
+        reader.state.snapshot(seq=i + 1, now_mono=10.02 + i * 0.02)
+    captured = capsys.readouterr().out
+    assert captured.count("deadman_left=True") == 1
+
+    # Trigger SYN_DROPPED and disconnect
+    reader.state.feed_bytes(pack_event(evdev_reader.EV_SYN, evdev_reader.SYN_DROPPED, 0), now_mono=10.5)
+    reader.state.mark_connected(False, now_mono=10.6)
+
+    info = plugin.info()
+    assert info["syn_dropped_count"] == 1
+    assert info["disconnect_count"] == 1
+    assert "last_axes" in info and "last_buttons" in info
+    assert any(ev["event"] == "syn_dropped" for ev in info["recent_events"])
+    assert any(ev["event"] == "disconnected" for ev in info["recent_events"])
+
+    # Diagnostics survive stop()
+    stopped = plugin.stop()
+    assert stopped["syn_dropped_count"] == 1
+    assert stopped["disconnect_count"] == 1
+    assert any(ev["event"] == "syn_dropped" for ev in stopped["recent_events"])
+
+
 def test_concurrent_stop_during_start_cleans_up_reader_and_publisher() -> None:
     entered_start = threading.Event()
     release_start = threading.Event()

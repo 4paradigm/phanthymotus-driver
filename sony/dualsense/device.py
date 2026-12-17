@@ -201,6 +201,7 @@ class DualSensePlugin:
             return self._status_locked()
 
     def _status_locked(self) -> dict:
+        diag = self._reader.state.diagnostics()
         status = {
             "state": "running" if self._running else "idle",
             "connected": self._reader.connected,
@@ -209,6 +210,7 @@ class DualSensePlugin:
             "publish_hz": self.publish_hz,
             "published_count": self._published_count,
             "topic_out": self._topic_out(),
+            **diag,
         }
         if self._last_error:
             status["error"] = self._last_error

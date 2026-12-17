@@ -525,6 +525,9 @@ class Session {
 
   void execute_cart_vel(const fr3::CartVelCommand& cmd) {
     std::string failure;
+    bool watchdog_tripped = false;
+    std::uint64_t step_count = 0;
+    bool first_cmd_received = false;
     try {
       if (!cancelled_ && !cart_vel_stop_ && !quitting_ && !interrupted) {
         auto initial = robot_.readOnce();
@@ -555,12 +558,17 @@ class Session {
           in_control_ = true;
           fr3::Twist next_target{};
           if (cart_vel_mailbox_.try_read(last_seq, next_target)) {
+            first_cmd_received = true;
             controller.set_target(next_target);
           }
           if (cart_vel_stop_ || cancelled_ || quitting_ || interrupted) {
             controller.request_stop();
           }
+          ++step_count;
           const auto result = controller.step(period.toSec());
+          if (result.watchdog_tripped) {
+            watchdog_tripped = true;
+          }
           franka::CartesianVelocities output(result.velocity);
           if (result.finished) {
             return franka::MotionFinished(output);
@@ -609,6 +617,10 @@ class Session {
     } else if (cancelled_ || cart_vel_stop_) {
       event("motion", cmd.id, "cancelled");
       event("stop", cmd.id, "stopped");
+    } else if (watchdog_tripped) {
+      event("motion", cmd.id, "succeeded",
+            "native_watchdog_timeout (steps=" + std::to_string(step_count) +
+            ", cmd_rx=" + (first_cmd_received ? "1" : "0") + ")");
     } else {
       event("motion", cmd.id, "succeeded");
     }

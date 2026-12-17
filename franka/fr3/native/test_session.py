@@ -310,6 +310,7 @@ class NativeSessionTest(NativeProcessCase):
         result = self.terminal(item)
         self.assertEqual(result["command_id"], "cv2")
         self.assertEqual(result["status"], "succeeded")
+        self.assertIn("native_watchdog_timeout", result.get("error") or "")
 
 
 if __name__ == "__main__":

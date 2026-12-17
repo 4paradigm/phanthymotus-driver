@@ -11,6 +11,7 @@ emergency-stop latch, ``SYN_DROPPED``, or reader-thread stall.
 
 from __future__ import annotations
 
+from collections import deque
 import math
 import os
 import select
@@ -523,6 +524,44 @@ class DualSenseState:
         self._syncing = False
         self._sync_report_seen = False
         self._ps_estop_latched = False
+        self._syn_dropped_count = 0
+        self._reader_stall_count = 0
+        self._disconnect_count = 0
+        self._was_stalled = False
+        self._prev_flags = {
+            "deadman_left": False,
+            "deadman_right": False,
+            "active": False,
+            "ps_estop_latched": False,
+        }
+        self._last_axes: dict[str, float | int] = dict(ZERO_AXES)
+        self._last_buttons: dict[str, bool] = dict(ZERO_BUTTONS)
+        self._recent_events: deque[dict] = deque(maxlen=30)
+
+    def _record_event_locked(self, kind: str, detail: str = "") -> str:
+        entry = {
+            "ts_ms": int(time.time() * 1000),
+            "event": kind,
+            **({"detail": detail} if detail else {}),
+        }
+        self._recent_events.append(entry)
+        return f"[dualsense] {kind}" + (f" {detail}" if detail else "")
+
+    def diagnostics(self) -> dict:
+        """Return bounded edge-triggered telemetry snapshot (survives stop/disconnect)."""
+        with self._lock:
+            return {
+                "last_axes": dict(self._last_axes),
+                "last_buttons": dict(self._last_buttons),
+                "deadman_left": bool(self._prev_flags["deadman_left"]),
+                "deadman_right": bool(self._prev_flags["deadman_right"]),
+                "active": bool(self._prev_flags["active"]),
+                "ps_estop_latched": bool(self._ps_estop_latched),
+                "syn_dropped_count": self._syn_dropped_count,
+                "reader_stall_count": self._reader_stall_count,
+                "disconnect_count": self._disconnect_count,
+                "recent_events": [dict(e) for e in self._recent_events],
+            }
 
     @staticmethod
     def _neutral_raw_axes(
@@ -650,6 +689,7 @@ class DualSenseState:
         initial_keys: dict[str, bool] | None = None,
     ) -> None:
         ts = time.monotonic() if now_mono is None else float(now_mono)
+        log_line: str | None = None
         with self._lock:
             was_connected = self._connected
             self._connected = bool(connected)
@@ -660,15 +700,27 @@ class DualSenseState:
                 self._buttons = dict(ZERO_BUTTONS)
                 self._reader_alive_mono = 0.0
                 self._ps_estop_latched = False
+                self._was_stalled = False
+                if was_connected:
+                    self._disconnect_count += 1
+                    log_line = self._record_event_locked(
+                        "disconnected", f"disconnect_count={self._disconnect_count}"
+                    )
             else:
                 if not was_connected:
                     self._connection_epoch += 1
+                    log_line = self._record_event_locked(
+                        "connected",
+                        f"layout={self._layout.name} epoch={self._connection_epoch}",
+                    )
                 self._reader_alive_mono = ts
                 if initial_keys:
                     self._buttons = {
                         name: bool(initial_keys.get(name, False)) for name in BUTTON_NAMES
                     }
                     self._update_ps_latch_locked()
+        if log_line is not None:
+            print(log_line, flush=True)
 
     def _apply_event_locked(self, ev_type: int, ev_code: int, ev_value: int, ts: float) -> None:
         self._reader_alive_mono = ts
@@ -680,6 +732,11 @@ class DualSenseState:
                 self._buttons = dict(ZERO_BUTTONS)
                 self._syncing = True
                 self._sync_report_seen = False
+                self._syn_dropped_count += 1
+                msg = self._record_event_locked(
+                    "syn_dropped", f"count={self._syn_dropped_count}"
+                )
+                print(msg, flush=True)
                 return
             if ev_code == SYN_REPORT:
                 if self._syncing:
@@ -743,16 +800,30 @@ class DualSenseState:
         mono = time.monotonic() if now_mono is None else float(now_mono)
         received_ns = time.monotonic_ns() if now_mono is None else int(mono * 1_000_000_000)
 
+        edge_logs: list[str] = []
         with self._lock:
             connected = self._connected
             connection_epoch = self._connection_epoch
             alive_mono = self._reader_alive_mono
             last_event_mono_ns = self._last_event_mono_ns
-            reader_stalled = (
-                (not connected)
-                or (alive_mono <= 0.0)
-                or ((mono - alive_mono) * 1000.0 > self._reader_watchdog_ms)
+            stalled_heartbeat = (
+                connected
+                and alive_mono > 0.0
+                and ((mono - alive_mono) * 1000.0 > self._reader_watchdog_ms)
             )
+            reader_stalled = (not connected) or (alive_mono <= 0.0) or stalled_heartbeat
+            if stalled_heartbeat and not self._was_stalled:
+                self._was_stalled = True
+                self._reader_stall_count += 1
+                edge_logs.append(
+                    self._record_event_locked(
+                        "reader_stalled", f"count={self._reader_stall_count}"
+                    )
+                )
+            elif not stalled_heartbeat and self._was_stalled:
+                self._was_stalled = False
+                edge_logs.append(self._record_event_locked("reader_recovered"))
+
             if not connected or reader_stalled or self._syncing:
                 buttons = dict(ZERO_BUTTONS)
                 deadman_left = False
@@ -787,6 +858,22 @@ class DualSenseState:
                             )
                 else:
                     axes = dict(ZERO_AXES)
+
+            self._last_axes = dict(axes)
+            self._last_buttons = dict(buttons)
+            new_flags = {
+                "deadman_left": deadman_left,
+                "deadman_right": deadman_right,
+                "active": active,
+                "ps_estop_latched": bool(self._ps_estop_latched),
+            }
+            for fname, fval in new_flags.items():
+                if fval != self._prev_flags[fname]:
+                    self._prev_flags[fname] = fval
+                    edge_logs.append(self._record_event_locked(fname, f"{fname}={fval}"))
+
+        for line in edge_logs:
+            print(line, flush=True)
 
         return build_gamepad_input(
             instance_id=instance_id or self._instance_id,
