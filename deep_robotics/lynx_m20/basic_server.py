@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import select
 import socket
 import struct
 import threading
@@ -12,6 +13,7 @@ from datetime import datetime
 
 SYNC = b"\xeb\x91\xeb\x90"
 HEADER = struct.Struct("<4sHHB7x")
+BASIC_STATUS_PERIOD_S = 0.5  # 1002/6 is pushed at 2 Hz.
 
 
 def encode_frame(message_id: int, message_type: int, command: int, items: dict | None = None) -> bytes:
@@ -88,6 +90,7 @@ class BasicServerClient:
         self._udp_lock = threading.Lock()
         self._message_id_lock = threading.Lock()
         self._state_lock = threading.Lock()
+        self._basic_received_at = None
         self._message_id = 0
         self._stop = threading.Event()
         self._thread = None
@@ -104,27 +107,88 @@ class BasicServerClient:
             self._tcp = socket.create_connection((self.host, self.tcp_port), timeout=self.timeout)
             self._tcp.settimeout(self.timeout)
 
-    def _remember(self, payload: dict) -> None:
-        body = payload.get("PatrolDevice", {})
-        key = f"{body.get('Type')}:{body.get('Command')}"
+    def _receive(self, deadline: float) -> list[tuple[int, dict]]:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("basic_server TCP 响应超时")
+        self._tcp.settimeout(remaining)
+        try:
+            data = self._tcp.recv(65536)
+        finally:
+            self._tcp.settimeout(self.timeout)
+        if not data:
+            raise ConnectionError("basic_server TCP 连接已关闭")
+        frames = self._decoder.feed(data)
+        # feed() has already consumed the entire batch, including reports
+        # following a matching reply in the same TCP read.
         with self._state_lock:
-            self.latest[key] = payload
+            for _, payload in frames:
+                body = payload.get("PatrolDevice") if isinstance(payload, dict) else None
+                if not isinstance(body, dict):
+                    raise ValueError("basic_server 响应缺少 PatrolDevice")
+                self.latest[f"{body.get('Type')}:{body.get('Command')}"] = payload
+                if (body.get("Type"), body.get("Command")) == (1002, 6):
+                    self._basic_received_at = time.monotonic()
+        return frames
 
-    def request(self, message_type: int, command: int, items: dict | None = None) -> dict:
+    def _request_locked(self, message_type: int, command: int, items: dict | None, deadline: float):
+        message_id = self._next_id()
+        self._tcp.sendall(encode_frame(message_id, message_type, command, items))
+        while True:
+            frames = self._receive(deadline)
+            for index, (received_id, payload) in enumerate(frames):
+                body = payload["PatrolDevice"]
+                if (received_id, body.get("Type"), body.get("Command")) == (message_id, message_type, command):
+                    return payload, frames[index + 1:]
+
+    def request(self, message_type: int, command: int, items: dict | None = None, *, expected_basic=None) -> dict:
+        if not self.enabled:
+            return {"state": "disabled"}
+        with self._tcp_lock:
+            # A sleep precheck can be overtaken while queued for the TCP lock.
+            # Never carry it across a reconnect, a control command or a stale sample.
+            if expected_basic is not None and (
+                self._basic_received_at is None
+                or time.monotonic() - self._basic_received_at >= BASIC_STATUS_PERIOD_S
+                or self.latest.get("1002:6", {}).get("PatrolDevice") is not expected_basic
+            ):
+                return {"state": "precondition_failed", "reason": "basic_status_changed"}
+            self._connect_tcp()
+            if message_type != 100:
+                self._basic_received_at = None
+            reply, _ = self._request_locked(message_type, command, items, time.monotonic() + self.timeout)
+            return reply
+
+    def read_basic_status(self) -> dict:
+        """Read a 2 Hz push after a matching heartbeat, never a queued sample."""
         if not self.enabled:
             return {"state": "disabled"}
         with self._tcp_lock:
             self._connect_tcp()
-            message_id = self._next_id()
-            self._tcp.sendall(encode_frame(message_id, message_type, command, items))
+            tcp = self._tcp
             deadline = time.monotonic() + self.timeout
-            while time.monotonic() < deadline:
-                for received_id, payload in self._decoder.feed(self._tcp.recv(65536)):
-                    self._remember(payload)
-                    body = payload.get("PatrolDevice", {})
-                    if received_id == message_id and body.get("Type") == int(message_type) and body.get("Command") == int(command):
-                        return payload
-            raise TimeoutError("basic_server TCP 响应超时")
+            _, trailing = self._request_locked(100, 100, None, deadline)
+            previous = self.latest.get("1002:6")
+            if any(payload is previous for _, payload in trailing):
+                return previous
+
+        # Let other TCP commands run while waiting. They may consume the
+        # next push, so check the cache and socket again under the lock.
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("basic_server 基础状态上报超时")
+            ready, _, _ = select.select([tcp], [], [], min(remaining, 0.1))
+            with self._tcp_lock:
+                if self._tcp is not tcp:
+                    raise ConnectionError("basic_server TCP 连接已更换")
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("basic_server 基础状态上报超时")
+                if ready and select.select([tcp], [], [], 0)[0]:
+                    self._receive(deadline)
+                report = self.latest.get("1002:6")
+                if report is not previous:
+                    return report
 
     def send_velocity(self, command: int, items: dict) -> dict:
         if not self.enabled:
@@ -157,6 +221,7 @@ class BasicServerClient:
 
     def _close_tcp(self):
         with self._tcp_lock:
+            self._basic_received_at = None
             if self._tcp:
                 try: self._tcp.close()
                 except OSError: pass

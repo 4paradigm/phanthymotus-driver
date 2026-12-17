@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -445,6 +445,245 @@ class LynxM20ContractTests(unittest.TestCase):
         metadata = (DRIVER / "driver.yaml").read_text()
         self.assertIn("name: DEEP Robotics Lynx M20 Driver", metadata)
         self.assertNotRegex(metadata, r"[\u4e00-\u9fff]")
+
+
+class LynxM20DeviceTests(unittest.TestCase):
+    def setUp(self):
+        from common.vendor_runtime import DriverBundle
+
+        self.native = Mock()
+        self.bundle = DriverBundle([m20.M20DevicePlugin(SimpleNamespace(native=self.native))])
+
+    @staticmethod
+    def reply(command, items, message_type=1101):
+        return {"PatrolDevice": {"Type": message_type, "Command": command, "Items": items}}
+
+    def device(self, action, **kwargs):
+        return self.bundle.dispatch("device", {"action": action, **kwargs})
+
+    def test_auto_sleep_schema_and_input_validation(self):
+        schema = self.bundle.get_all_tools()[0]["inputSchema"]
+        self.assertEqual(["enabled", "minutes"], schema["x-action-params"]["auto_sleep"]["params"])
+        self.assertEqual(5, schema["properties"]["minutes"]["default"])
+        for value in (None, "false", 0, 1, [], {}):
+            with self.subTest(enabled=value), self.assertRaises(ValueError):
+                self.device("auto_sleep", enabled=value)
+        for value in (None, True, 4, 31, 5.0, 8.5, "10"):
+            with self.subTest(minutes=value), self.assertRaises(ValueError):
+                self.device("auto_sleep", enabled=True, minutes=value)
+        for args in ({}, {"mode": 0}, {"mode": "invalid"}, {"mode": []}):
+            with self.subTest(args=args), self.assertRaises(ValueError):
+                self.device("mode", **args)
+        with self.assertRaises(ValueError):
+            self.device("auto_sleep")
+        self.assertEqual([], self.native.mock_calls)
+
+    def test_auto_sleep_checks_the_settings_but_disable_leaves_sleep_untouched(self):
+        for args, items in (
+            ({"enabled": True}, {"Auto": True, "Sleep": False, "Time": 5}),
+            ({"enabled": True, "minutes": 30}, {"Auto": True, "Sleep": False, "Time": 30}),
+            ({"enabled": False, "minutes": 10}, {"Auto": False}),
+        ):
+            with self.subTest(args=args):
+                self.native.reset_mock()
+                ack = self.reply(6, {"ErrorCode": 0})
+                status = {"Sleep": not args["enabled"], "Auto": args["enabled"], "Time": args.get("minutes", 5)}
+                self.native.request.side_effect = [ack, self.reply(7, {"Code": "0x0000", **status})]
+                result = self.device("auto_sleep", **args)
+                self.assertEqual([call(1101, 6, items), call(1101, 7)], self.native.request.call_args_list)
+                self.assertEqual(ack["PatrolDevice"], result["PatrolDevice"])
+                self.assertEqual("confirmed", result["state"])
+                self.assertTrue(result["physical_state_confirmed"])
+
+    def test_wrong_minutes_or_sleep_state_cannot_confirm_auto_sleep(self):
+        for changes in ({"Time": 5}, {"Auto": False}, {"Sleep": True}, {"Time": 12.0}):
+            status = {"Sleep": False, "Auto": True, "Time": 12, **changes}
+            self.native.request.side_effect = [self.reply(6, {"ErrorCode": "0"}), self.reply(7, status)]
+            result = self.device("auto_sleep", enabled=True, minutes=12)
+            self.assertFalse(result["physical_state_confirmed"])
+            self.assertEqual("unconfirmed", result["state"])
+
+    def test_sleep_requires_both_lying_and_allowed_mode_in_one_report(self):
+        for items in (
+            {}, {"MotionState": 4}, {"ControlUsageMode": 0},
+            {"MotionState": 4, "ControlUsageMode": 1}, {"MotionState": 17, "ControlUsageMode": 2},
+            {"MotionState": 4, "ControlUsageMode": False}, {"MotionState": 4.0, "ControlUsageMode": 0},
+            {"BasicStatus": {"MotionState": 4}, "ControlUsageMode": 2},
+            {"MotionState": 4, "ControlUsageMode": 0, "ErrorCode": 57347},
+        ):
+            with self.subTest(items=items):
+                self.native.read_basic_status.return_value = self.reply(6, items, 1002)
+                result = self.device("sleep")
+                self.assertEqual("precondition_failed", result["state"])
+                self.assertFalse(result["physical_state_confirmed"])
+        rejected = self.reply(6, {"ErrorCode": 57352}, 1002)
+        self.native.read_basic_status.return_value = dict(rejected, motion_state=4, mode=0)
+        self.assertEqual("precondition_failed", self.device("sleep")["state"])
+        self.native.read_basic_status.side_effect = TimeoutError
+        self.assertEqual("basic_status_unavailable", self.device("sleep")["reason"])
+        self.native.request.assert_not_called()
+
+    def test_sleep_and_wake_verify_status_with_both_vendor_encodings(self):
+        for action, mode, reported in (("sleep", 0, True), ("sleep", 2, 1), ("wake", None, 0)):
+            with self.subTest(action=action, mode=mode):
+                self.native.reset_mock()
+                basic = {"MotionState": 4, "ControlUsageMode": mode}
+                self.native.read_basic_status.return_value = self.reply(6, {"BasicStatus": basic}, 1002)
+                status = self.reply(7, {"Sleep": reported, "Auto": False, "Time": 5})
+                self.native.request.side_effect = [self.reply(6, {"ErrorCode": "0x0000"}), status]
+                result = self.device(action)
+                self.assertEqual(int(action == "sleep"), self.native.read_basic_status.call_count)
+                guard = {"expected_basic": self.native.read_basic_status.return_value["PatrolDevice"]} if action == "sleep" else {}
+                self.assertEqual([call(1101, 6, {"Sleep": action == "sleep"}, **guard), call(1101, 7)],
+                                 self.native.request.call_args_list)
+                self.assertEqual("confirmed", result["state"])
+                self.assertTrue(result["physical_state_confirmed"])
+
+    def test_mode_is_checked_against_feedback_after_ack(self):
+        for name, value in (("normal", 0), ("navigation", 1), ("assist", 2)):
+            self.native.reset_mock()
+            self.native.request.return_value = self.reply(5, {"ErrorCode": 0})
+            items = {"ControlUsageMode": value}
+            self.native.read_basic_status.return_value = self.reply(6, {"BasicStatus": items} if value else items, 1002)
+            result = self.device("mode", mode=name)
+            self.assertEqual([call.request(1101, 5, {"Mode": value}), call.read_basic_status()], self.native.mock_calls)
+            self.assertEqual("confirmed", result["state"])
+        self.native.read_basic_status.return_value = self.reply(6, {"ControlUsageMode": 0}, 1002)
+        self.assertFalse(self.device("mode", mode="assist")["physical_state_confirmed"])
+        self.native.read_basic_status.side_effect = TimeoutError
+        self.assertEqual("unconfirmed", self.device("mode", mode="normal")["state"])
+
+    def test_writes_do_not_retry_or_read_back_on_invalid_or_rejected_ack(self):
+        for reply, state in (
+            (self.reply(6, {"ErrorCode": "0xE008"}), "rejected"),
+            (self.reply(6, {"Code": "0x0000"}), "unconfirmed"),
+            (dict(self.reply(6, {"ErrorCode": 0}), ErrorCode=57347), "rejected"),
+            (self.reply(6, {}), "unconfirmed"), (self.reply(6, {"ErrorCode": False}), "invalid_reply"),
+            (self.reply(7, {"ErrorCode": 0}), "invalid_reply"), (None, "invalid_reply"),
+            ({"state": "disabled"}, "disabled"), (TimeoutError(), "unconfirmed"), (OSError(), "unconfirmed"),
+        ):
+            with self.subTest(reply=reply):
+                self.native.reset_mock()
+                self.native.request.side_effect = [reply]
+                result = self.device("wake")
+                self.assertEqual(state, result["state"])
+                self.assertFalse(result["physical_state_confirmed"])
+                self.native.request.assert_called_once_with(1101, 6, {"Sleep": False})
+
+    def test_status_is_read_only_and_failures_cannot_confirm_a_write(self):
+        fields = {"Sleep": 0, "Auto": True, "Time": 10}
+        self.native.request.return_value = self.reply(7, fields)
+        result = self.device("sleep_status")
+        self.native.request.assert_called_once_with(1101, 7)
+        self.assertEqual("status", result["state"])
+        self.assertEqual(fields, result["PatrolDevice"]["Items"])
+        for status in (self.reply(7, {**fields, "Code": "0xE008"}), self.reply(7, {**fields, "Sleep": 2}),
+                       self.reply(7, {**fields, "Sleep": 1}), self.reply(7, {"ErrorCode": 0}), TimeoutError()):
+            self.native.request.side_effect = [self.reply(6, {"ErrorCode": 0}), status]
+            result = self.device("wake")
+            self.assertEqual("unconfirmed", result["state"])
+            self.assertFalse(result["physical_state_confirmed"])
+
+    def test_tcp_keeps_reports_after_matching_reply_in_same_read(self):
+        client = protocol.BasicServerClient({})
+        client._tcp = Mock()
+        basic = {"BasicStatus": {"MotionState": 4, "ControlUsageMode": 0}}
+        client._tcp.recv.return_value = (protocol.encode_frame(1, 100, 100, {"ErrorCode": 0})
+                                         + protocol.encode_frame(20, 1002, 6, basic))
+        self.assertEqual(100, client.request(100, 100)["PatrolDevice"]["Type"])
+        self.assertEqual(basic, client.snapshot()["reports"]["1002:6"]["PatrolDevice"]["Items"])
+
+    def test_disabled_transport_never_connects_for_device_actions(self):
+        client = protocol.BasicServerClient({"basic_server": {"enabled": False}})
+        plugin = m20.M20DevicePlugin(SimpleNamespace(native=client))
+        for action in ("mode", "sleep", "wake", "auto_sleep", "sleep_status"):
+            result = plugin.dispatch(action, {"mode": "assist", "enabled": False})
+            self.assertEqual("disabled", result["state"])
+            self.assertFalse(result["physical_state_confirmed"])
+        self.assertIsNone(client._tcp)
+
+    @patch.object(protocol.select, "select", return_value=([True], [], []))
+    def test_sleep_ignores_cached_and_queued_reports_before_heartbeat_reply(self, _select):
+        old = {"MotionState": 4, "ControlUsageMode": 0}
+        queued = protocol.encode_frame(90, 1002, 6, old)
+        heartbeat = protocol.encode_frame(1, 100, 100, {"ErrorCode": 0})
+        navigation = protocol.encode_frame(91, 1002, 6, {**old, "ControlUsageMode": 1})
+        for chunks in (
+            [queued + heartbeat + navigation],
+            [protocol.encode_frame(8, 100, 100) + queued, heartbeat, TimeoutError()],
+            [queued, heartbeat, b""],
+            [heartbeat + queued + navigation],
+        ):
+            client = protocol.BasicServerClient({})
+            client.latest["1002:6"] = self.reply(6, old, 1002)
+            client._tcp = Mock()
+            client._tcp.recv.side_effect = chunks
+            result = m20.M20DevicePlugin(SimpleNamespace(native=client)).dispatch("sleep", {})
+            self.assertEqual("precondition_failed", result["state"])
+            client._tcp.sendall.assert_called_once()
+            body = protocol.decode_frame(client._tcp.sendall.call_args.args[0])[1]["PatrolDevice"]
+            self.assertEqual((100, 100), (body["Type"], body["Command"]))
+            client._tcp.settimeout.assert_called_with(client.timeout)
+
+    @patch.object(protocol.select, "select", return_value=([True], [], []))
+    def test_sleep_flow_over_fragmented_tcp_frames(self, _select):
+        client = protocol.BasicServerClient({})
+        client._tcp = Mock()
+        basic = protocol.encode_frame(75, 1002, 6, {"BasicStatus": {"MotionState": 4, "ControlUsageMode": 2}})
+        client._tcp.recv.side_effect = [
+            protocol.encode_frame(1, 100, 100, {"ErrorCode": 0}) + basic[:9], basic[9:],
+            protocol.encode_frame(2, 1101, 6, {"ErrorCode": 0}),
+            protocol.encode_frame(3, 1101, 7, {"Code": "0x0000", "Sleep": 1, "Auto": False, "Time": 5}),
+        ]
+        result = m20.M20DevicePlugin(SimpleNamespace(native=client)).dispatch("sleep", {})
+        self.assertEqual("confirmed", result["state"])
+        requests = [protocol.decode_frame(sent.args[0])[1]["PatrolDevice"] for sent in client._tcp.sendall.call_args_list]
+        self.assertEqual([(100, 100, {}), (1101, 6, {"Sleep": True}), (1101, 7, {})],
+                         [(r["Type"], r["Command"], r["Items"]) for r in requests])
+
+    def test_sleep_rechecks_status_under_tcp_lock_before_sending(self):
+        for event in ("new_status", "same_values", "control", "reconnect", "expired"):
+            with self.subTest(event=event):
+                client = protocol.BasicServerClient({})
+                tcp = client._tcp = Mock()
+                basic = {"MotionState": 4, "ControlUsageMode": 0}
+                tcp.recv.return_value = protocol.encode_frame(1, 100, 100) + protocol.encode_frame(8, 1002, 6, basic)
+                checked = client.read_basic_status()["PatrolDevice"]
+                if event == "reconnect":
+                    client._close_tcp()
+                elif event == "expired":
+                    client._basic_received_at -= 0.5
+                else:
+                    tcp.recv.return_value = protocol.encode_frame(2, 2, 22, {"ErrorCode": 0})
+                    if event == "new_status":
+                        tcp.recv.return_value += protocol.encode_frame(9, 1002, 6, {**basic, "ControlUsageMode": 1})
+                    elif event == "same_values":
+                        tcp.recv.return_value += protocol.encode_frame(9, 1002, 6, basic)
+                    client.request(2, 22, {"MotionParam": 2})
+                tcp.reset_mock()
+                with patch.object(client, "_connect_tcp") as connect:
+                    result = client.request(1101, 6, {"Sleep": True}, expected_basic=checked)
+                self.assertEqual("precondition_failed", result["state"])
+                connect.assert_not_called()
+                tcp.sendall.assert_not_called()
+
+    def test_another_tcp_request_can_receive_the_next_basic_status(self):
+        client = protocol.BasicServerClient({})
+        client._tcp = Mock()
+        basic = {"ControlUsageMode": 2}
+        client._tcp.recv.side_effect = [
+            protocol.encode_frame(1, 100, 100, {"ErrorCode": 0}),
+            protocol.encode_frame(2, 2, 22, {"ErrorCode": 0}) + protocol.encode_frame(20, 1002, 6, basic),
+        ]
+
+        def during_wait(*args):
+            self.assertFalse(client._tcp_lock.locked())
+            client.request(2, 22, {"MotionParam": 2})
+            return [], [], []
+
+        with patch.object(protocol.select, "select", side_effect=during_wait):
+            self.assertEqual(basic, client.read_basic_status()["PatrolDevice"]["Items"])
+        self.assertEqual(2, client._tcp.recv.call_count)
 
 
 class LynxM20LidarDeploymentTests(unittest.TestCase):

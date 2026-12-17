@@ -70,6 +70,26 @@ Compose 读取宿主机的 `/opt/phanthy-motus/.env`（安装脚本创建，与�
 
 当前合并版本尚待真机回归，Fast DDS 发现、真实状态机、速度方向、选配件存在性、充电及 Pro 导航仍需真机验真。首次联调前请确认系统版本为 V1.1.8、外接主机接入 `10.21.31.x` 或 `10.21.33.x` 网段，并确保没有与 `planner` 或 `charge_manager` 并发发布 `/NAV_CMD`。
 
+## Device
+
+Standard 和 Pro 都提供 `device` 执行卡。灯光由独立的 [Lights](#lights) 卡控制。
+
+| 动作 | 参数与行为 | 如何核对结果 |
+| --- | --- | --- |
+| `mode` | `mode` 取 `normal`、`navigation` 或 `assist`。切换后步态重置为基础步态 | 发送 `1101/5` 后，核对新上报的 `ControlUsageMode` |
+| `sleep` | 同一条新上报须同时满足趴下（`MotionState=4`）和常规或辅助模式（`ControlUsageMode=0/2`），否则返回 `precondition_failed` 并跳过休眠指令 | 发送 `1101/6` 后查询 `1101/7`，核对 `Sleep=true` |
+| `wake` | 唤醒后保持趴下，恢复常规模式 | 核对 `Sleep=false` |
+| `auto_sleep` | `enabled` 必须是布尔值。启用时 `minutes` 为 5 到 30 的整数，默认 5。**启用会同时发送唤醒字段 `Sleep=false`**。关闭时只发送 `Auto=false` | 启用时核对 `Auto`、`Time` 和 `Sleep`，关闭时只比对 `Auto` |
+| `sleep_status` | 只读查询 `1101/7` | 有效回包返回 `state=status` 和 `sleep`、`auto_sleep`、`minutes` |
+
+检查姿态和模式时，驱动在同一 TCP 连接上等待本次心跳回执之后的 `1002/6` 上报。驱动按 2 Hz 上报周期设置了 0.5 秒的休眠检查有效期。若发送前已超时、上报被替换、TCP 连接重建或其他设备控制请求已插入，驱动会取消本次休眠并返回 `precondition_failed`。
+
+设备写入须收到明确的零值 `ErrorCode`，且随后一次回读与目标一致，才返回 `state=confirmed` 和 `physical_state_confirmed=true`。确认范围仅限表中核对的字段。原始回包保留在 `PatrolDevice`，回读结果放在 `feedback`。
+
+设备拒绝写入时返回 `rejected` 和 `vendor_error_code`。写入回包无效或通道禁用时分别返回 `invalid_reply` 或 `disabled`。超时、缺少写入回执、回读失败或设备仍在切换时返回 `unconfirmed`。驱动不会自动重发写指令。此时可稍后查询 `sleep_status`，或查看 `state` 卡中 `basic_server.reports["1002:6"]` 的新上报。
+
+协议依据见山猫 M20 开发指南的[使用模式管理](https://alidocs.dingtalk.com/i/p/OlnXRl7ed542DGLp/docs/lyQod3RxJK3d4eNdSokApxaaJkb4Mw9r)、[休眠模式](https://alidocs.dingtalk.com/i/p/OlnXRl7ed542DGLp/docs/dpYLaezmVNLdDRkdFPYOBM918rMqPxX6)、[运动状态上报](https://alidocs.dingtalk.com/i/p/OlnXRl7ed542DGLp/docs/Gl6Pm2Db8D30AMZ0Se3l4yB5JxLq0Ee4)和[通信协议](https://alidocs.dingtalk.com/i/p/OlnXRl7ed542DGLp/docs/gwva2dxOW4Kb6v3btk13Eplv8bkz3BRL)。真机验收需记录固件版本、写入回执、后续上报及状态变化的时间差。
+
 ## Battery
 
 The read-only `battery` sensor uses `/BATTERY_DATA` (`drdds/msg/BatteryData`)

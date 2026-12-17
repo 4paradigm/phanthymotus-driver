@@ -761,36 +761,161 @@ class M20LightsPlugin:
         return _send_lights(self.nodes.native, LIGHT_SWITCHES[front], LIGHT_SWITCHES[rear])
 
 
+USAGE_MODES = {"normal": 0, "navigation": 1, "assist": 2}
+
+
+def _device_request(native, message_type: int, command: int, items: dict | None = None, **guards) -> dict:
+    """Keep the original envelope and distinguish write ACKs from status data."""
+    try:
+        if message_type == 1002:
+            reply = native.read_basic_status()
+        elif items is None:
+            reply = native.request(message_type, command)
+        else:
+            reply = native.request(message_type, command, items, **guards)
+    except TimeoutError:
+        return {"state": "unconfirmed", "reason": "reply_timeout"}
+    except OSError:
+        return {"state": "unconfirmed", "reason": "transport_error"}
+    except ValueError:
+        return {"state": "invalid_reply"}
+    if not isinstance(reply, dict):
+        return {"state": "invalid_reply"}
+    if reply.get("state") in ("disabled", "precondition_failed"):
+        return reply
+    body = reply.get("PatrolDevice")
+    if not isinstance(body, dict) or (body.get("Type"), body.get("Command")) != (message_type, command):
+        return {**reply, "state": "invalid_reply"}
+    data = body.get("Items")
+    if not isinstance(data, dict):
+        return {**reply, "state": "invalid_reply"}
+    acknowledged = False
+    for section in (data, body, reply):
+        for key in ("ErrorCode", "Code"):
+            if key not in section:
+                continue
+            code = section[key]
+            if type(code) not in (int, str) or code == "":
+                return {**reply, "state": "invalid_reply"}
+            if code not in (0, "0", "0x0000"):
+                return {**reply, "state": "rejected", "vendor_error_code": code}
+            if key == "ErrorCode":
+                acknowledged = True
+    if items is None:
+        return {**reply, "state": "status"}
+    if not acknowledged:
+        return {**reply, "state": "unconfirmed", "reason": "missing_result"}
+    return {**reply, "state": "acknowledged"}
+
+
 class M20DevicePlugin:
-    def __init__(self, nodes): self.nodes = nodes
+    def __init__(self, nodes):
+        self.nodes = nodes
+        self._lock = threading.Lock()
+
     def get_tool(self):
         return tool("device", "actuator", "山猫 M20 使用模式和休眠管理", action_schema(
             {
-                "mode": (["mode"], "切换常规、导航或辅助模式"),
+                "mode": (["mode"], "切换常规、导航或辅助模式，切换后步态重置为基础步态"),
                 "sleep": ([], "进入休眠；仅趴下且处于常规/辅助模式时允许"),
-                "wake": ([], "退出休眠"),
-                "auto_sleep": (["enabled"], "配置 5 到 30 分钟自动休眠"),
-                "sleep_status": ([], "查询休眠状态"),
+                "wake": ([], "退出休眠，唤醒后保持趴下并恢复常规模式"),
+                "auto_sleep": (["enabled", "minutes"], "配置自动休眠，启用时同时发送唤醒指令"),
+                "sleep_status": ([], "查询休眠状态和自动休眠配置"),
             },
             {
-                "mode": {"type": "string", "enum": ["normal", "navigation", "assist"]},
-                "enabled": {"type": "boolean"}, "minutes": {"type": "integer", "minimum": 5, "maximum": 30},
+                "mode": {"type": "string", "enum": list(USAGE_MODES)},
+                "enabled": {"type": "boolean", "description": "是否启用自动休眠"},
+                "minutes": {"type": "integer", "minimum": 5, "maximum": 30, "default": 5,
+                            "description": "启用时的空闲分钟数，关闭时忽略"},
             },
         ))
     def start(self): pass
     def stop(self): pass
+
+    @staticmethod
+    def _command(action, args):
+        if action == "mode":
+            mode = args.get("mode")
+            if not isinstance(mode, str) or mode not in USAGE_MODES:
+                raise ValueError("mode must be normal, navigation or assist")
+            return 5, {"Mode": USAGE_MODES[mode]}
+        if action in ("sleep", "wake"):
+            return 6, {"Sleep": action == "sleep"}
+        if action != "auto_sleep":
+            raise ValueError(f"Unsupported device action: {action}")
+        enabled = args.get("enabled")
+        if not isinstance(enabled, bool):
+            raise ValueError("enabled must be a boolean")
+        if not enabled:
+            return 6, {"Auto": False}
+        minutes = args.get("minutes", 5)
+        if type(minutes) is not int or not 5 <= minutes <= 30:
+            raise ValueError("minutes must be an integer from 5 to 30")
+        return 6, {"Auto": True, "Sleep": False, "Time": minutes}
+
+    def _basic_status(self):
+        result = _device_request(self.nodes.native, 1002, 6)
+        if result["state"] != "status":
+            return result
+        items = result["PatrolDevice"]["Items"]
+        # The motion guide nests both fields. The mode guide shows flat Items.
+        basic = items.get("BasicStatus", items)
+        if not isinstance(basic, dict):
+            return {**result, "state": "invalid_reply"}
+        mode, motion = basic.get("ControlUsageMode"), basic.get("MotionState")
+        if type(mode) is not int or mode not in USAGE_MODES.values():
+            return {**result, "state": "invalid_reply"}
+        return {**result, "mode": mode, "motion_state": motion if type(motion) is int else None}
+
+    def _sleep_status(self):
+        result = _device_request(self.nodes.native, 1101, 7)
+        if result["state"] != "status":
+            return result
+        items = result["PatrolDevice"]["Items"]
+        sleep, auto, minutes = items.get("Sleep"), items.get("Auto"), items.get("Time")
+        if type(sleep) not in (bool, int) or sleep not in (0, 1):
+            return {**result, "state": "invalid_reply"}
+        if not isinstance(auto, bool) or type(minutes) is not int or not 5 <= minutes <= 30:
+            return {**result, "state": "invalid_reply"}
+        return {**result, "sleep": bool(sleep), "auto_sleep": auto, "minutes": minutes}
+
     def dispatch(self, action, args):
         if action in ("start", "info"): return {"state": "ready"}
         if action == "stop": return {"state": "idle"}
-        if action == "mode": return self.nodes.native.request(1101, 5, {"Mode": {"normal": 0, "navigation": 1, "assist": 2}[args["mode"]]})
-        if action == "sleep": return self.nodes.native.request(1101, 6, {"Sleep": True})
-        if action == "wake": return self.nodes.native.request(1101, 6, {"Sleep": False})
-        if action == "sleep_status": return self.nodes.native.request(1101, 7)
-        if action != "auto_sleep":
-            raise ValueError(f"Unsupported device action: {action}")
-        items = {"Auto": bool(args["enabled"])}
-        if items["Auto"]: items.update({"Sleep": False, "Time": int(args.get("minutes", 5))})
-        return self.nodes.native.request(1101, 6, items)
+        # Do not let a second device write overtake the first write's readback.
+        with self._lock:
+            result = self._sleep_status() if action == "sleep_status" else self._write(action, args)
+        # Preserve the original report identity until the sleep send guard has run.
+        result["physical_state_confirmed"] = result["state"] in ("status", "confirmed")
+        return _state_json_value(result)
+
+    def _write(self, action, args):
+        command, items = self._command(action, args)
+        if action == "sleep":
+            basic = self._basic_status()
+            if basic["state"] == "disabled":
+                return basic
+            if basic["state"] != "status" or basic["motion_state"] is None:
+                return {"state": "precondition_failed", "reason": "basic_status_unavailable", "feedback": basic}
+            if basic["motion_state"] != MOTION_STATES["lie"] or basic["mode"] not in (0, 2):
+                return {"state": "precondition_failed", "reason": "lying_in_normal_or_assist_required", "feedback": basic}
+            result = _device_request(self.nodes.native, 1101, command, items, expected_basic=basic["PatrolDevice"])
+        else:
+            result = _device_request(self.nodes.native, 1101, command, items)
+        if result["state"] != "acknowledged":
+            return result
+        if action == "mode":
+            feedback = self._basic_status()
+            matches = feedback.get("mode") == items["Mode"]
+        else:
+            feedback = self._sleep_status()
+            fields = {"Sleep": "sleep", "Auto": "auto_sleep", "Time": "minutes"}
+            matches = all(feedback.get(fields[key]) == value for key, value in items.items())
+        if feedback["state"] != "status":
+            return {**result, "state": "unconfirmed", "reason": "status_unavailable", "feedback": feedback}
+        if not matches:
+            return {**result, "state": "unconfirmed", "reason": "status_mismatch", "feedback": feedback}
+        return {**result, "state": "confirmed", "feedback": feedback}
 
 
 class M20ProNavigationPlugin:
