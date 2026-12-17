@@ -81,6 +81,21 @@ plugins:
     enabled: true
   locomotion:
     enabled: true
+  loco_servo:
+    enabled: true
+    # 默认空跑：照常校验、整形并计数，但不向 /motion/body_vel_cmd 下发实机速度。
+    # 首次接入导航流时先观察日志与计数，确认方向与量级后可在画布卡片齿轮中关闭。
+    dry_run: true
+    rotate_only: false
+    require_standing: true
+    expected_hz: 10.0
+    # 初始上限、看门狗与观测新鲜度为保守估算值（estimate, pending calibration on T800），
+    # 沿用 R1 标杆并待上海 008 T800 真机接入 Navi 后按实测微调。
+    max_vx: 0.5
+    max_vy: 0.3
+    max_vyaw: 0.8
+    watchdog_ms: 300
+    max_obs_age_ms: 500
   safe_motion_mode:
     enabled: true
   dance:

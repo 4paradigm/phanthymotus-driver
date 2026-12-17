@@ -135,7 +135,7 @@ class DualDomainROS2:
 
 class T800DeviceBundle:
     _MOTION_OUTPUT_TOOLS = frozenset({
-        "loco", "safe_motion_mode", "dance", "joint_plan", "gesture",
+        "loco", "loco_servo", "safe_motion_mode", "dance", "joint_plan", "gesture",
         "joint_override", "joint_bridge", "virtual_gamepad", "gait",
         "motion_recorder", "head", "speaker",
     })
@@ -178,6 +178,7 @@ class T800DeviceBundle:
             _t800_acp_status,
         )
         from virtual_gamepad import VirtualGamepadPlugin
+        from loco_servo import LocoServoPlugin
 
         self._plugins: list = []
         self._active_plugins: list = []
@@ -326,12 +327,93 @@ class T800DeviceBundle:
             except Exception as e:
                 print(f"[bundle] ControlledSpatialMapPlugin load skipped: {e}", flush=True)
 
+        loco_servo = None
+        if plugins.get("loco_servo", {}).get("enabled", False):
+            loco_servo = LocoServoPlugin(
+                config, namespace, ros2, state, loco_plugin=locomotion
+            )
+            instances["loco_servo"] = loco_servo
+            self._plugins.append(loco_servo)
+            motion_interrupt_group.register(
+                "loco_servo", loco_servo.halt, loco_servo.motion_active
+            )
+            if "safe_motion_mode" in instances:
+                instances["safe_motion_mode"].attach_servo(loco_servo)
+            if "joint_plan" in instances:
+                joint_plan_plugin = instances["joint_plan"]
+                joint_plan_plugin.attach_servo(loco_servo)
+                loco_servo.register_conflict_provider(
+                    lambda: (
+                        "joint_plan 正在执行涉及腿部的关节规划，请等待完成或取消后再启动或恢复 loco_servo"
+                        if joint_plan_plugin.legs_active()
+                        else ""
+                    )
+                )
+            if "motion_recorder" in instances:
+                recorder_plugin = instances["motion_recorder"]
+                recorder_plugin.attach_servo(loco_servo)
+                loco_servo.register_conflict_provider(
+                    lambda: (
+                        "motion_recorder 正在录制或回放全身轨迹，请先停止后再启动或恢复 loco_servo"
+                        if recorder_plugin.motion_active()
+                        else ""
+                    )
+                )
+            if "joint_override" in instances:
+                joint_override_plugin = instances["joint_override"]
+                joint_override_plugin.attach_servo(loco_servo)
+                loco_servo.register_conflict_provider(
+                    lambda: (
+                        "joint_override 正在覆盖腿部关节，请先释放后再启动或恢复 loco_servo"
+                        if joint_override_plugin.legs_active()
+                        else ""
+                    )
+                )
+            if "joint_bridge" in instances:
+                joint_bridge_plugin = instances["joint_bridge"]
+                joint_bridge_plugin.attach_servo(loco_servo)
+                loco_servo.register_conflict_provider(
+                    lambda: (
+                        "joint_bridge 底层关节流正在运行，请先停止后再启动或恢复 loco_servo"
+                        if joint_bridge_plugin.motion_active()
+                        else ""
+                    )
+                )
+            if "virtual_gamepad" in instances:
+                vgp_plugin = instances["virtual_gamepad"]
+                vgp_plugin.attach_servo(loco_servo)
+                loco_servo.register_conflict_provider(
+                    lambda: (
+                        "virtual_gamepad 正在发送控制流，请先释放后再启动或恢复 loco_servo"
+                        if vgp_plugin.motion_active()
+                        else ""
+                    )
+                )
+            if "gait" in instances:
+                gait_plugin = instances["gait"]
+                gait_plugin.attach_servo(loco_servo)
+                loco_servo.register_conflict_provider(
+                    lambda: (
+                        "gait 正在切换或稳定步态，暂不能启动或恢复 loco_servo"
+                        if gait_plugin.motion_active()
+                        else ""
+                    )
+                )
+            if "dance" in instances:
+                loco_servo.register_conflict_provider(
+                    lambda: (
+                        "dance 正在播放，请先停止舞蹈后再启动或恢复 loco_servo"
+                        if "dance" in str(state.current_motion()[0] or "").lower()
+                        else ""
+                    )
+                )
+
         if "safety" in instances:
             instances["safety"].set_controls(
                 [
                     instances[key]
                     for key in (
-                        "locomotion", "joint_override", "joint_bridge",
+                        "locomotion", "loco_servo", "joint_override", "joint_bridge",
                         "virtual_gamepad", "gesture", "motion_recorder", "head",
                         "speaker",
                     )
@@ -459,6 +541,7 @@ class T800DeviceBundle:
                     safe_action = (
                         action in interrupt_actions
                         or action in self._SAFE_WHILE_MOTION_SETTLING
+                        or (tool_name == "loco_servo" and action == "config")
                     )
                     if (
                         tool_name == "gesture"
