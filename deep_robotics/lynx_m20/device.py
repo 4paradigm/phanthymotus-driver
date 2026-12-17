@@ -741,6 +741,17 @@ def build_plugins(config, namespace, ros2):
             battery = M20BatteryPlugin(nodes, config, namespace)
             battery.prepare_publisher()
             plugins.append(battery)
+        raw_gas_cfg = config.get("gas_sensor")
+        if raw_gas_cfg is not None and not isinstance(raw_gas_cfg, dict):
+            raise ValueError("gas_sensor config must be a mapping")
+        gas_cfg = {"enabled": True, **(raw_gas_cfg or {})}
+        if gas_cfg["enabled"] is True:
+            from deep_robotics.lynx_m20.gas_sensor import GasSensorPlugin
+
+            gas = GasSensorPlugin(nodes, namespace, gas_cfg)
+            # Declare the CoreBridge lane before start(); vendor relay registration stays opt-in.
+            gas.prepare_publisher()
+            plugins.append(gas)
         nodes.core.start()
         ros2.executor_robot.add_node(nodes.robot)
     except BaseException:

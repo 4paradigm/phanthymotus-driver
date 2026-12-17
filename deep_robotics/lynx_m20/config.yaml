@@ -33,3 +33,9 @@ topics:
   gps: "/GPS"
   joints: "/JOINTS_DATA"
   odometry: "/ODOM"
+
+gas_sensor:
+  enabled: true
+  # Single relay receiver: authorize only after on-site exclusive confirmation.
+  allow_exclusive_registration: false
+  stale_after_s: 3.0

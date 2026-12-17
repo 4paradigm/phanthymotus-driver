@@ -49,11 +49,21 @@ class DeploymentTests(unittest.TestCase):
         self.assertIn("domain_bridge.py", dockerfile)
         self.assertIn("fastdds-robot.xml.in", dockerfile)
         self.assertIn("battery_plugin.py", dockerfile)
+        self.assertIn("gas_sensor.py", dockerfile)
         self.assertIn("COPY deploy/ /deploy/", dockerfile)
         # Logging must remain safe even when started outside Compose.
         image_env = " ".join(line[4:] for line in dockerfile.splitlines() if line.startswith("ENV "))
         self.assertIn("RCUTILS_COLORIZED_OUTPUT=0", image_env.split())
         self.assertEqual("0", env["RCUTILS_COLORIZED_OUTPUT"])
+
+    def test_gas_authorization_is_inherited_from_persistent_host_env_file(self):
+        service, = yaml.safe_load((DRIVER / "deploy/service.yml").read_text(encoding="utf-8")).values()
+        self.assertIn("/opt/phanthy-motus/.env", service["env_file"])
+        # Explicit service environment overrides env_file after Compose interpolation.
+        # Omit this key so an approved persistent value reaches the plugin unchanged.
+        environment = service.get("environment", {})
+        keys = environment if isinstance(environment, dict) else [entry.split("=", 1)[0] for entry in environment]
+        self.assertNotIn("M20_GAS_RELAY_EXCLUSIVE", keys)
 
     def test_model_selection_keeps_standard_and_pro_compatibility(self):
         with patch.dict(os.environ, {}, clear=True):
@@ -146,7 +156,7 @@ class RuntimeIntegrationTests(unittest.TestCase):
                         self.assertEqual(expected | ({"odometry", "navigation"} if variant == "pro" else set()), names)
                         core.start.assert_called_once()
                         self.assertEqual("start", core.method_calls[-1][0])
-                        for name in ("lidar", "lidar_rear", "state"):
+                        for name in ("lidar", "lidar_rear", "state", "gas_sensor"):
                             self.assertEqual(1, sum(call[0] == "create_publisher" and
                                                     call.args[1] == f"/lynx_m20/lynx_m20/{name}"
                                                     for call in core.method_calls[:-1]))
@@ -158,15 +168,22 @@ class RuntimeIntegrationTests(unittest.TestCase):
                         # Exercise every actually registered Card for each model,
                         # not just representative fake state-stream names.
                         bundle = DriverBundle(plugins)
-                        with patch.object(nodes, "stop_velocity") as safe_stop:
+                        with patch.object(nodes, "stop_velocity") as safe_stop, patch(
+                            "deep_robotics.lynx_m20.gas_sensor.socket.socket"
+                        ) as gas_socket:
                             for card in bundle.get_all_tools():
                                 name = card["name"]
                                 with self.subTest(card=name):
                                     self.assertEqual("ready", bundle.dispatch(name, {"action": "info"})["state"])
-                                    start = "running" if card.get("topic_out") else "ready"
+                                    start = (
+                                        "error"
+                                        if name == "gas_sensor"
+                                        else "running" if card.get("topic_out") else "ready"
+                                    )
                                     self.assertEqual(start, bundle.dispatch(name, {"action": "start"})["state"])
                                     self.assertEqual("idle", bundle.dispatch(name, {"action": "stop"})["state"])
                             safe_stop.assert_called_once_with(reason="command")
+                            gas_socket.assert_not_called()
                         native.request.assert_not_called()
                         native.close.assert_not_called()
                         core.destroy_node.assert_not_called()

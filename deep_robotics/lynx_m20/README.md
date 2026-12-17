@@ -95,3 +95,38 @@ source timestamps; `info` reports the stream status. Other BMS fields
 temperatures) are not decoded.
 Consumers of the former `battery_0_*`/`battery_1_*` stream keys must switch
 to `bat1_*`/`bat2_*` respectively. The output topic and units are unchanged.
+
+## Gas Sensor
+
+The discoverable `gas_sensor` card reads six verified gas concentrations from
+the on-robot GOS `gas-modbus` UDP relay (`127.0.0.1:8686`) and publishes flat
+JSON telemetry to `/{namespace}/lynx_m20/gas_sensor`:
+
+- Verified channels and fixed units: `CO` (`PPM`), `H2S` (`PPM`), `O2` (`%VOL`),
+  `EX` (`%LEL`), `CO2` (`PPM`), and `NOX` (`PPM`).
+- Wire format (for independent revalidation against a live GOS relay capture):
+  send UDP datagram `b"read"` to `127.0.0.1:8686`; each reply frame carries the
+  4-byte magic header `0x22010f01`, a 2-byte big-endian payload length, and a
+  UTF-8 JSON array of six objects containing `name`, `unit`, and `value`.
+- Set `gas_sensor.enabled: false` in `config.yaml` to omit the card. No serial
+  access, Modbus writes, alarm interpretation, or unverified environmental /
+  instrument status fields are exposed.
+
+Because the vendor relay retains only its last UDP receiver, registration fails
+closed by default (`gas_sensor.allow_exclusive_registration: false`). After
+on-site sole-receiver confirmation, set `M20_GAS_RELAY_EXCLUSIVE=true` in
+`/opt/phanthy-motus/.env`, which `deploy/service.yml` loads via `env_file`
+without an overriding Compose interpolation default. Explicit false or invalid
+environment values override YAML and deny access; MCP call arguments cannot
+authorize takeover.
+
+Driver startup only registers the shared `CoreBridge` lane (`prepare_publisher`)
+and never opens a relay socket. Explicit Card `start` registers the UDP
+receiver; repeated `start` reuses the active receiver. `info` returns card
+lifecycle state (`ready`/`running`/`error`), `topic_out`, `relay_authorized`,
+and frame counters; `query` returns flat concentrations without `topic_out`;
+`stop` stops the worker, closes the local socket, and publishes an `idle` frame
+without destroying the shared `CoreBridge` (stop does not guarantee vendor-side
+unregister). Samples older than `gas_sensor.stale_after_s` (default 3.0 s) or
+invalid/disconnected frames clear all concentrations to `null` with
+`fresh=false` and surface an explicit `error` reason when faulted.
