@@ -6,10 +6,18 @@ TRON2's read-only container and zero-hop multimodal tool calls in Agent Core).
 """
 import asyncio
 import base64
+from copy import deepcopy
 from datetime import datetime
 import io
 import math
 import time
+
+import numpy as np
+
+import wrist_ruler
+from action_states import _is_fresh_msg
+from depth_camera import decode_depth_zlib
+from eef import axes_in_reference
 
 CAMERA_MAP = {
     'head': 'camera',
@@ -38,6 +46,9 @@ ALLOWED_FIELDS = METADATA_FIELDS | {'camera', 'cameras', 'bbox'}
 MIN_BBOX_SPAN = 0.02
 CROP_JPEG_QUALITY = 90
 CAPTURE_TIMEOUT_S = 5.0
+RULER_MAX_AGE_S = .5
+RULER_MAX_SKEW_NS = 50_000_000
+WALL_EPOCH_MIN_NS = 1_577_836_800_000_000_000  # Same clock-domain test as tron4_readonly_bridge.
 
 
 def _finite(value):
@@ -204,12 +215,104 @@ def tool(metadata=None):
     }
 
 
+def _world_up(bridge, role, idle_since=0.):
+    """Read measured xyzw from the same telemetry used by action_states, never a goal."""
+    max_age = min(RULER_MAX_AGE_S, time.monotonic() - idle_since)
+    tel = bridge.get_latest_telemetry(max_age_s=max_age) or {}
+    msg = tel.get(role.split('_')[0] + '_ee_pose')
+    stamp = tel.get('bridge_ts_ns')
+    if type(stamp) is not int or not _is_fresh_msg(msg, stamp, int(1e9 * max_age)):
+        return None
+    pose = msg.get('pose')
+    if (str(msg.get('frame_id', '')).lower() != 'base_link' or not isinstance(pose, list)
+            or len(pose) != 7 or not all(map(_finite, pose)) or abs(math.hypot(*pose[3:]) - 1) > .001):
+        return None
+    axes = axes_in_reference(pose[3:])
+    return [axes[axis][2] for axis in 'xyz']  # R_base_from_tcp.T @ [0, 0, 1]
+
+
+def _measure(role, cfg, frames, bbox_px, up):
+    decoded = []
+    for blob in frames:
+        raw = decode_depth_zlib(blob)
+        if raw is None:
+            return None
+        decoded.append(np.frombuffer(raw, dtype='<u2').reshape(wrist_ruler.DEPTH_SHAPE))
+    uv, xyz = wrist_ruler.samples(role, wrist_ruler.median_depth_mm(decoded), cfg)
+    options = dict(tip_offset_mm=cfg['tip_offset_mm'], world_up_in_tcp=up)
+    result = dict(camera=role, frame='local TCP', tip_offset_mm=cfg['tip_offset_mm'],
+                  world_z_aligned=up is not None)
+    if bbox_px is not None:
+        rgb = cfg['rgb_intrinsics']
+        roi = wrist_ruler.measure_roi(uv, xyz, bbox_px, rgb_size=(rgb['width'], rgb['height']), **options)
+        return dict(result, mode='roi', roi=roi)
+    options.update({k: cfg[k] for k in wrist_ruler.DEFAULTS})
+    return dict(result, mode='patches', patches=wrist_ruler.patches(uv, xyz, **options))
+
+
 class VisionCapture:
     """Read-only multi-view fresh frame capture and ROI cropping for TRON2."""
 
-    def __init__(self, adapter):
+    def __init__(self, adapter, ruler_config=None):
         self.adapter = adapter
         self.last_capture = None
+        self.ruler_config = ruler_config or {}
+        self._measuring = False
+        self._peer_epoch = None
+        self._peer_idle_since = 0.
+
+    def _idle_since(self):
+        eef = getattr(self.adapter, 'eef', None)
+        if eef is None or eef.active or eef.closed:
+            return None
+        try:
+            state = eef.runtime_snapshot()
+        except Exception:
+            return None
+        peers = [self.adapter.motion, *self.adapter.grippers.values()]
+        servo = self.adapter.arm_servo
+        if (state['motion_active'] or state['phase'] != 'idle' or any(p.active for p in peers)
+                or (servo.running and not servo.paused)):
+            return None
+        # Do not fuse across completed MoveJ, gripper or servo sessions either.
+        epoch = (servo.commands, *(p.last and p.last.get('action_id') for p in peers))
+        if epoch != self._peer_epoch:
+            self._peer_epoch = epoch
+            if any(epoch):
+                self._peer_idle_since = time.monotonic()
+        return max(state['updated_at'], self._peer_idle_since)
+
+    async def _ruler(self, role, pair, meta, requested_at):
+        bridge, cfg = self.adapter.bridge, self.ruler_config[role]
+        rgb = cfg['rgb_intrinsics']
+        if (self._measuring or not bridge.connected or meta['original_width'] != rgb['width']
+                or meta['original_height'] != rgb['height']):
+            return None
+        idle = self._idle_since()
+        if idle is None or idle > requested_at:
+            return None
+        stamp, history = pair
+        latest, _, received = history[-1]
+        now = time.monotonic()
+
+        def fresh(ts):
+            # Hardware clock stamps are only comparable to one another; always bound local age.
+            return 0 < ts < WALL_EPOCH_MIN_NS or -RULER_MAX_SKEW_NS <= time.time_ns() - ts <= 500_000_000
+
+        if (not fresh(stamp) or not fresh(latest) or abs(stamp - latest) > RULER_MAX_SKEW_NS
+                or received < requested_at or not 0 <= now - received <= RULER_MAX_AGE_S):
+            return None
+        frames = [data for ts, data, mono in history if mono >= idle and now - mono <= RULER_MAX_AGE_S
+                  and fresh(ts) and 0 <= latest - ts <= 500_000_000]
+        self._measuring = True
+        try:
+            result = await asyncio.to_thread(_measure, role, cfg, frames, meta.get('crop_pixels'),
+                                             _world_up(bridge, role, idle))
+            if (idle == self._idle_since() and bridge.connected and fresh(stamp) and fresh(latest)
+                    and time.monotonic() - received <= RULER_MAX_AGE_S):
+                return result
+        finally:
+            self._measuring = False
 
     def list_cameras(self):
         cameras = []
@@ -238,10 +341,17 @@ class VisionCapture:
             'last_capture': self.last_capture,
         }
 
-    async def _capture_one(self, role, bbox):
+    async def _capture_one(self, role, bbox, measure):
         source_name = CAMERA_MAP[role]
         stream = self.adapter.cameras[source_name]
         jpeg_bytes, (orig_w, orig_h), captured_mono = await stream.capture_fresh(timeout=CAPTURE_TIMEOUT_S)
+        # Snapshot before cropping or waiting on a slower head camera can advance the bridge.
+        pair = None
+        if measure and self.adapter.bridge:
+            try:
+                pair = self.adapter.bridge.wrist_snapshot(role, jpeg_bytes)
+            except Exception:
+                pass  # No synchronized pair: keep the normal capture path.
         meta = {
             'camera': role,
             'source': source_name,
@@ -265,7 +375,7 @@ class VisionCapture:
                 'crop_pixels': pixel_box,
             })
         b64 = base64.b64encode(jpeg_bytes).decode('ascii')
-        return meta, {'mimeType': 'image/jpeg', 'data': b64}
+        return meta, {'mimeType': 'image/jpeg', 'data': b64}, pair
 
     async def capture_photo(self, args):
         cameras = resolve_requested_cameras(args)
@@ -275,12 +385,29 @@ class VisionCapture:
             if len(cameras) != 1:
                 raise ValueError('bbox crop requires selecting exactly one camera (e.g. camera="head")')
 
-        captured = await asyncio.gather(*(self._capture_one(role, bbox) for role in cameras))
+        wrists = [role for role in cameras if role in wrist_ruler.WRISTS]
+        wrist = wrists[0] if len(wrists) == 1 and wrists[0] in self.ruler_config else None
+        if wrist and self._idle_since() is None:
+            wrist = None
+        requested_at = time.monotonic()
+        captured = await asyncio.gather(*(self._capture_one(role, bbox, role == wrist) for role in cameras))
         images_meta = []
         mcp_images = []
-        for idx, (meta, img_payload) in enumerate(captured):
+        extras = {}
+        for idx, (meta, img_payload, pair) in enumerate(captured):
             images_meta.append({'index': idx, **meta})
             mcp_images.append(img_payload)
+            if pair:
+                try:
+                    ruler = await self._ruler(wrist, pair, meta, requested_at)
+                    if ruler is not None:
+                        extras['wrist_ruler'] = ruler
+                except Exception:
+                    pass  # Optional geometry must never suppress a valid RGB photo.
+        last = getattr(getattr(self.adapter, 'eef', None), 'last', None)
+        if last:
+            extras['eef_feedback'] = deepcopy({key: last.get(key) for key in (
+                'action_id', 'status', 'target_reached', 'clipped', 'diagnostic', 'actual')})
 
         order_desc = ', '.join(
             f'[{item["index"]}] {item["camera"]}'
@@ -301,6 +428,7 @@ class VisionCapture:
             'images': images_meta,
             'image_order_note': f'Attached images follow this exact order: {order_desc}.',
             '_mcp_images': mcp_images,
+            **extras,
         }
 
     async def call(self, args):

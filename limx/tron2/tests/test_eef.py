@@ -540,7 +540,10 @@ class EefExecutionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status, 'completed')
         self.assertTrue(res['target_reached'])
         self.assertNotIn('reason', res)
-        self.assertAlmostEqual(res['position_error_m'], 0.008, places=4)
+        # A persistent 8 mm tracking loss should be cancelled, not merely tolerated.
+        self.assertAlmostEqual(reader.movep_calls[-1][1][0], .438)
+        self.assertAlmostEqual(res['target']['eef']['position_m'][0], .430)
+        self.assertAlmostEqual(res['position_error_m'], 0., places=4)
 
     async def test_bounded_jitter_at_settle_timeout_completes_without_outcome_unknown(self):
         adapter, reader = self._make_adapter()
@@ -698,7 +701,9 @@ class EefExecutionTests(unittest.IsolatedAsyncioTestCase):
             })
         self.assertEqual(status, 'completed')
         self.assertTrue(res['target_reached'])
-        self.assertEqual(res['segments_sent'], 2)
+        # A transient loss disappears on retry: unwind the bias, retaining the original goal.
+        self.assertEqual(res['segments_sent'], 3)
+        self.assertEqual([round(call[1][0], 3) for call in reader.movep_calls], [.407, .423, .415])
         self.assertLess(res['position_error_m'], 0.002)
 
     async def test_cancel_during_feedback_read_sends_zero_motion(self):

@@ -121,7 +121,8 @@ class Adapter:
         self.vision_capture = None
         if 'vision_capture' in self.enabled:
             from vision_capture import VisionCapture
-            self.vision_capture = VisionCapture(self)
+            from wrist_ruler import load_config
+            self.vision_capture = VisionCapture(self, load_config())
         self.action_states = None
         if 'action_states' in self.enabled:
             from action_states import Tron2ActionStates

@@ -152,6 +152,7 @@ class Tron4BridgeClient:
 
         self._latest_rgb: Dict[str, Tuple[int, int, int, bytes, float]] = {}
         self._latest_depth: Dict[str, Tuple[int, bytes, float]] = {}
+        self._wrist_depth = {name: deque(maxlen=3) for name in ('left_wrist', 'right_wrist')}
         self._cam_times: Dict[str, Deque[float]] = {name: deque(maxlen=60) for name in CAM_ID_TO_NAME.values()}
         self._cam_hw_skews_ms: Dict[str, Deque[float]] = {name: deque(maxlen=60) for name in CAM_ID_TO_NAME.values()}
         self._cam_pairs_total: Dict[str, int] = {name: 0 for name in CAM_ID_TO_NAME.values()}
@@ -285,6 +286,9 @@ class Tron4BridgeClient:
                     self._sock = sock
                     self._sent_mode = None
                 with self._data_lock:
+                    for history in self._wrist_depth.values():
+                        history.clear()
+                    self._telemetry = None
                     self._connected = True
                     self._connected_at = time.time()
                     self._last_error = None
@@ -375,6 +379,14 @@ class Tron4BridgeClient:
             with self._data_lock:
                 self._latest_rgb[cam_name] = (r_ts, rw, rh, rgb_jpeg, now_mono)
                 self._latest_depth[cam_name] = (d_ts, depth_zlib, now_mono)
+                if cam_name in self._wrist_depth:
+                    history = self._wrist_depth[cam_name]
+                    if not r_ts or not d_ts or skew_ms > 50:
+                        history.clear()
+                    else:
+                        if history and d_ts <= history[-1][0]:
+                            history.clear()
+                        history.append(self._latest_depth[cam_name])
                 self._cam_times[cam_name].append(now_mono)
                 self._cam_hw_skews_ms[cam_name].append(skew_ms)
                 self._cam_pairs_total[cam_name] += 1
@@ -419,6 +431,15 @@ class Tron4BridgeClient:
             if (time.monotonic() - entry[4]) > max_age_s:
                 return None
             return entry
+
+    def wrist_snapshot(self, cam_name, jpeg):
+        """Only match the exact packet handed to CameraStream, never MJPEG or a newer pair."""
+        with self._data_lock:
+            rgb = self._latest_rgb.get(cam_name)
+            history = self._wrist_depth.get(cam_name)
+            if self._connected and rgb and rgb[3] is jpeg and history:
+                return rgb[0], tuple(history)
+            return None
 
     def get_latest_depth_zlib(self, cam_name: str, *, max_age_s: float = 2.0) -> Optional[Tuple[int, bytes, float]]:
         with self._data_lock:

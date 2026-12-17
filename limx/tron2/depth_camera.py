@@ -86,17 +86,25 @@ def resize_depth_nearest_u16(
     return dst.tobytes()
 
 
-def validate_depth_zlib(depth_zlib: bytes) -> bool:
-    """Verify bounded zlib depth decompresses to exact 614,400 bytes (<u2 mm) with >=1 valid pixel."""
+def decode_depth_zlib(depth_zlib: bytes) -> Optional[bytes]:
+    """Bound decompression to one exact 640x480 little-endian uint16 frame."""
     if not isinstance(depth_zlib, (bytes, bytearray)) or not depth_zlib:
-        return False
+        return None
     try:
         decompressor = zlib.decompressobj()
         raw = decompressor.decompress(depth_zlib, DEPTH_BYTES + 1)
     except zlib.error:
-        return False
+        return None
     if (len(raw) != DEPTH_BYTES or not decompressor.eof
             or decompressor.unused_data or decompressor.unconsumed_tail):
+        return None
+    return raw
+
+
+def validate_depth_zlib(depth_zlib: bytes) -> bool:
+    """Verify bounded zlib depth with at least one valid pixel."""
+    raw = decode_depth_zlib(depth_zlib)
+    if raw is None:
         return False
     arr = array.array('H')
     arr.frombytes(raw)

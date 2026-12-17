@@ -63,10 +63,10 @@ class StateTests(unittest.TestCase):
         self.assertEqual([j['name'] for j in packet['joints']], skeleton.JOINT_NAMES)
         self.assertEqual(packet['joints'][14]['q'], .14)
         self.assertEqual(packet['joints'][15]['q'], .15)
-        self.assertEqual(packet['joints'][3]['label'], '肘')
-        self.assertEqual(packet['joints'][3]['group'], '左臂')
-        self.assertEqual(packet['joints'][10]['group'], '右臂')
-        self.assertEqual(packet['joints'][14]['group'], '头部')
+        self.assertEqual(packet['joints'][3]['label'], 'Elbow')
+        self.assertEqual(packet['joints'][3]['group'], 'Left arm')
+        self.assertEqual(packet['joints'][10]['group'], 'Right arm')
+        self.assertEqual(packet['joints'][14]['group'], 'Head')
         self.assertAlmostEqual(packet['joints'][3]['q_deg'], math.degrees(.03))
         self.assertNotIn('imu_quat', packet)
         sample['data'] = state.joint_state(joints(names=list(reversed(skeleton.JOINT_NAMES))))
@@ -170,13 +170,16 @@ class CacheTests(unittest.TestCase):
             self.reader.accept_info(bad)
         self.assertFalse(self.reader.connected)
 
-    def test_auto_identity_is_bound_once_per_process(self):
+    def test_auto_identity_is_bound_once_per_connection(self):
         reader = RobotReader(settings(serial=''))
         reader.accept_info(info())
         self.assertEqual(reader.serial, 'DACH_TRON2A_TEST')
-        reader.disconnect('Disconnected')
         with self.assertRaises(ValueError):
             reader.accept_info(info('OTHER'))
+        reader.disconnect('Disconnected')
+        self.assertIsNone(reader.serial)
+        reader.accept_info(info('WF_TRON2A_TEST'))
+        self.assertEqual(reader.serial, 'WF_TRON2A_TEST')
 
 
 class JointPublicationTests(unittest.IsolatedAsyncioTestCase):
@@ -853,12 +856,12 @@ class PackagingTests(unittest.TestCase):
         from device import VERSION
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
-            for name in ('main.py','device.py','vendor.py','eef.py','vision_capture.py','bridge_client.py','depth_camera.py','action_states.py','arm_servo.py','stand.py','sit_down.py','walk.py','state.py','reset.py','skeleton.py','completion.py','trajectory.py','pose.py','head.py','gripper.py','camera.py','ros2.py','config.yaml'):
+            for name in ('main.py','device.py','vendor.py','eef.py','vision_capture.py','wrist_ruler.py','bridge_client.py','depth_camera.py','action_states.py','arm_servo.py','stand.py','sit_down.py','walk.py','state.py','reset.py','skeleton.py','completion.py','trajectory.py','pose.py','head.py','gripper.py','camera.py','ros2.py','config.yaml'):
                 shutil.copyfile(DRIVER/name, root/name)
             shutil.copytree(DRIVER/'resource', root/'resource')
             shutil.copytree(DRIVER/'head_follow', root/'head_follow')
             shutil.copytree(DRIVER.parents[1]/'common', root/'common')
-            script = ('from pathlib import Path; import main, device, vendor, eef, vision_capture, bridge_client, depth_camera, action_states, state, ros2, common, skeleton; '
+            script = ('from pathlib import Path; import main, device, vendor, eef, vision_capture, wrist_ruler, bridge_client, depth_camera, action_states, state, ros2, common, skeleton; '
                 'assert "<robot" in skeleton.model()["urdf"]; '
                 'assert device.VERSION == '+repr(VERSION)+'; assert Path(common.__file__).parent.resolve() == Path('+
                 repr(str(root/'common'))+').resolve()')

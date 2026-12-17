@@ -16,7 +16,7 @@ RUN set -eu; missing=""; \
 COPY requirements.txt /tmp/tron2-requirements.txt
 RUN python3 -m pip install --no-cache-dir -i ${PYPI_MIRROR} -r /tmp/tron2-requirements.txt
 COPY common/ /work/common/
-COPY main.py device.py vendor.py eef.py vision_capture.py bridge_client.py depth_camera.py action_states.py arm_servo.py stand.py sit_down.py walk.py state.py reset.py skeleton.py completion.py trajectory.py pose.py head.py gripper.py camera.py ros2.py check.py config.yaml driver.yaml /work/
+COPY main.py device.py vendor.py eef.py vision_capture.py wrist_ruler.py bridge_client.py depth_camera.py action_states.py arm_servo.py stand.py sit_down.py walk.py state.py reset.py skeleton.py completion.py trajectory.py pose.py head.py gripper.py camera.py ros2.py check.py config.yaml driver.yaml /work/
 COPY tools/tron4_readonly_bridge.py /work/tools/
 COPY head_follow/__init__.py head_follow/client.py head_follow/engine.py head_follow/runtime.py /work/head_follow/
 COPY head_follow/servo.py /work/head_follow/
@@ -29,7 +29,7 @@ ENV ROS_DOMAIN_ID=42
 ENV RMW_IMPLEMENTATION=rmw_fastrtps_cpp
 ENV ROS_LOG_DIR=/tmp/ros-log
 # Import from the actual /work image layout; no robot or DDS participant is opened.
-RUN /bin/bash -c "source /opt/ros/humble/setup.bash && python3 -c 'import main, device, vendor, eef, vision_capture, bridge_client, depth_camera, action_states, state, ros2, rclpy, PIL.Image; import head_follow.engine, head_follow.runtime; from std_msgs.msg import String; from sensor_msgs.msg import CompressedImage'"
+RUN /bin/bash -c "source /opt/ros/humble/setup.bash && python3 -c 'import main, device, vendor, eef, vision_capture, wrist_ruler, numpy, bridge_client, depth_camera, action_states, state, ros2, rclpy, PIL.Image; import head_follow.engine, head_follow.runtime; from std_msgs.msg import String; from sensor_msgs.msg import CompressedImage'"
 EXPOSE 15791
 STOPSIGNAL SIGTERM
 CMD ["/bin/bash", "-c", "source /opt/ros/humble/setup.bash && exec python3 /work/main.py"]

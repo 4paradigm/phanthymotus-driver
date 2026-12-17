@@ -6,6 +6,8 @@ continuous ROS2 control/state topics or separate servo card required.
 """
 import asyncio
 from collections import deque
+import json
+import logging
 import math
 import os
 from pathlib import Path
@@ -227,6 +229,66 @@ def _check_pose_bounds(side, pose):
             raise ValueError(f'Target TCP pose is outside the declared limits for the {side} arm')
 
 
+def _load_workspace_guard():
+    path = Path(os.getenv('TRON2_WORKSPACE_GUARD_CONFIG', '/config/tron2/workspace_guard.json'))
+    try:
+        guards = json.loads(path.read_text(encoding='utf-8'))
+        if not isinstance(guards, dict) or not guards or guards.keys() - set(SIDES):
+            raise ValueError('expected left and/or right arm')
+        for side, cfg in guards.items():
+            if not isinstance(cfg, dict) or cfg.keys() - {'table_z_min_m', 'tip_offset_m', 'overhang_boxes'}:
+                raise ValueError(f'{side}: invalid guard fields')
+            floor, tip = cfg.get('table_z_min_m'), cfg.get('tip_offset_m')
+            boxes = cfg.get('overhang_boxes', [])
+            if 'table_z_min_m' in cfg or 'tip_offset_m' in cfg or not boxes:
+                if not (finite(floor) and -1 <= floor <= .5 and finite(tip) and 0 <= tip <= .12):
+                    raise ValueError(f'{side}: check table_z_min_m and tip_offset_m (metres)')
+            if not isinstance(boxes, list):
+                raise ValueError(f'{side}: expected a list of overhang_boxes')
+            for box in boxes:
+                if (not isinstance(box, dict) or len(box) != 6
+                        or not all(finite(v) and abs(v) <= 2 for v in box.values())
+                        or not all(box[a + '_min'] < box[a + '_max'] for a in 'xyz')):
+                    raise ValueError(f'{side}: invalid overhang box bounds (metres)')
+        return guards
+    except FileNotFoundError:
+        return {}
+    except (ValueError, TypeError, OSError, KeyError, RecursionError) as exc:
+        logging.getLogger(__name__).error('MoveP blocked: invalid workspace guard %s: %s', path, exc)
+        return None
+
+
+def _crosses_box(start, end, box):
+    """Intersect the whole closed segment with three slabs, including thin overhangs."""
+    enter, leave = 0., 1.
+    for i, axis in enumerate('xyz'):
+        lo, hi = box[axis + '_min'], box[axis + '_max']
+        delta = end[i] - start[i]
+        if delta == 0:
+            if not lo <= start[i] <= hi:
+                return False
+        else:
+            a, b = (lo - start[i]) / delta, (hi - start[i]) / delta
+            enter, leave = max(enter, min(a, b)), min(leave, max(a, b))
+    return enter <= leave
+
+
+def _refinement(side, goal, actual, previous, descending):
+    """Correct the previous command by measured residual, bounding total bias from goal."""
+    # previous - actual = applied bias + (goal - actual); never accumulate unclipped error.
+    bias = [max(-.008, min(.008, previous[i] - actual[i])) for i in range(3)]
+    if descending:
+        bias[2] = max(0., bias[2])
+    scale = .010 / max(.010, math.hypot(*bias))
+    command = list(goal)
+    for i, (lo, hi) in enumerate(MOVE_P_BOUNDS[side]):
+        command[i] = max(lo, min(hi, goal[i] + scale * bias[i]))
+    if (descending and actual[2] > goal[2] and math.dist(actual[:2], goal[:2]) <= REFINE_TOL_POS_M
+            and rotation.angle_between(actual[3:], goal[3:]) <= REFINE_TOL_ANG_RAD):
+        return None  # A short descent alone is not a reason to press again.
+    return command
+
+
 def parse_vendor_poses(data):
     """Validate and convert vendor response_get_move_pose (wxyz) to public xyzw."""
     if not isinstance(data, dict) or data.get('result') != 'success':
@@ -445,6 +507,7 @@ class EefController:
         self.task = None
         self.closed = False
         self.last = None
+        self.workspace_guard = _load_workspace_guard()
         self._cancel_event = None
         self._done_event = None
         self._runtime_lock = threading.Lock()
@@ -483,6 +546,22 @@ class EefController:
 
     def _workspace_dict(self):
         return {side: [[lo, hi] for lo, hi in MOVE_P_BOUNDS[side]] for side in SIDES}
+
+    def _guard_path(self, side, start, end):
+        if self.workspace_guard is None:
+            raise MoveError('Invalid workspace guard; correct the configuration and restart before MoveP',
+                            False, 'workspace_guard')
+        cfg = self.workspace_guard.get(side, {})
+        if 'table_z_min_m' in cfg:
+            # Full tip extension is conservative at any interpolated wrist rotation.
+            floor = cfg['table_z_min_m'] + cfg['tip_offset_m']
+            if min(start[2], end[2]) < floor:
+                raise MoveError(f'{side} table guard: keep TCP z >= {floor:.4f} m including tip clearance; '
+                                'check the measured pose and raise the target', False, 'workspace_guard')
+        for i, box in enumerate(cfg.get('overhang_boxes', [])):
+            if _crosses_box(start, end, box):
+                raise MoveError(f'{side} path intersects overhang_boxes[{i}]; choose a clear waypoint',
+                                False, 'workspace_guard')
 
     def summary(self):
         return {
@@ -650,6 +729,12 @@ class EefController:
         await _wait_interruptible(cancel_event, MOVE_TIME_S)
         if cancel_event.is_set():
             raise asyncio.CancelledError()
+        if self.workspace_guard:
+            poses = await self._read_poses()
+            self._guard_path('left', poses['left'], left)
+            self._guard_path('right', poses['right'], right)
+            if cancel_event.is_set():
+                raise asyncio.CancelledError()
         self._check_ready(check_peers=False, allow_self_servo=token)
         await self.reader.send_move_p(left, right, MOVE_TIME_S, token)
 
@@ -715,6 +800,8 @@ class EefController:
                 # Send one measured hold if arm is still actively drifting past settle timeout.
                 try:
                     self._check_ready(check_peers=False)
+                    for side in SIDES:
+                        self._guard_path(side, poses[side], poses[side])
                     with self.reader.pose_servo({'motion_tool': 'eef'}) as token:
                         await self.reader.send_move_p(poses['left'], poses['right'], MOVE_TIME_S, token)
                     hold_sent = True
@@ -872,6 +959,7 @@ class EefController:
 
                 # ── Phase A: Segmented MoveP + Pose Settling ────────────────
                 if goal_pose is not None:
+                    self._guard_path(arm, start_arm, goal_pose)
                     goal_left, goal_right = ((goal_pose, held_peer) if arm == 'left'
                                              else (held_peer, goal_pose))
                     target_poses = {'left': list(goal_left), 'right': list(goal_right)}
@@ -879,6 +967,9 @@ class EefController:
                     initial_angle = rotation.angle_between(start_arm[3:], goal_pose[3:])
                     if initial_dist > 1e-6 or initial_angle > 1e-6:
                         _check_pose_bounds(peer, held_peer)
+                        self._guard_path(peer, held_peer, held_peer)
+                        command_goal = goal_pose
+                        descending = goal_pose[2] < start_arm[2] - .002 or args.get('dz_m', 0.) < -.002
                         pose_reached = False
                         expected_segs = max(1, math.ceil(max(
                             initial_dist / LINEAR_STEP_M, initial_angle / ANGULAR_STEP_RAD)))
@@ -931,7 +1022,7 @@ class EefController:
                                         best_angle = min(best_angle, rem_angle)
                                         stalled_segs = 0
 
-                                step_pose, is_final = _plan_segment(cur_arm, goal_pose)
+                                step_pose, is_final = _plan_segment(cur_arm, command_goal)
                                 left_cmd, right_cmd = ((step_pose, held_peer) if arm == 'left'
                                                        else (held_peer, step_pose))
                                 if cancel_event.is_set():
@@ -945,6 +1036,11 @@ class EefController:
                                 )
                                 try:
                                     self._check_ready(check_peers=False, allow_self_servo=token)
+                                    if descending and step_pose[2] < goal_pose[2]:
+                                        raise MoveError('TCP below requested descent; verify the measured pose',
+                                                        False, 'descent_guard')
+                                    self._guard_path(arm, cur_arm, command_goal)
+                                    self._guard_path(peer, cur_peer, held_peer)
                                     await self._send_segment_with_retry(left_cmd, right_cmd, token, cancel_event)
                                 except asyncio.CancelledError:
                                     cancelled = True
@@ -962,7 +1058,7 @@ class EefController:
                                 if cancel_event.is_set():
                                     cancelled = True
                                     break
-                                if is_final:
+                                if is_final or final_refinements:
                                     if final_refinements >= MAX_FINAL_REFINEMENTS:
                                         break
                                     try:
@@ -972,6 +1068,9 @@ class EefController:
                                     post_arm = post_poses[arm]
                                     final_pose = post_arm
                                     if _pose_near(post_arm, goal_pose, REFINE_TOL_POS_M, REFINE_TOL_ANG_RAD):
+                                        break
+                                    command_goal = _refinement(arm, goal_pose, post_arm, step_pose, descending)
+                                    if command_goal is None:
                                         break
                                     final_refinements += 1
                                     cur_poses = post_poses
@@ -1215,7 +1314,7 @@ class EefController:
                     delivered = bool(await self.report(action_id, acp_status, result))
                 except Exception:
                     delivered = False
-            self.last = {
+            last = {
                 'action_id': action_id,
                 'action': action,
                 'arm': arm,
@@ -1225,13 +1324,16 @@ class EefController:
                 'motion_sent': result.get('motion_sent', motion_sent),
                 'arrival_verified': result.get('arrival_verified', False),
                 'target_reached': result.get('target_reached', False),
+                'clipped': result.get('clipped', clipped or gripper_clipped),
+                'diagnostic': result.get('reason') or result.get('error'),
                 'segments_sent': result.get('segments_sent', segments_sent),
                 'elapsed_s': result.get('elapsed_s', 0.0),
             }
             if 'actual' in result:
-                self.last['actual'] = result['actual']
+                last['actual'] = result['actual']
             if 'reason' in result:
-                self.last['reason'] = result['reason']
+                last['reason'] = result['reason']
+            self.last = last
             if self.active is job:
                 if detail_status == 'outcome_unknown':
                     # Retain blocked motion ownership on outcome_unknown (matching ArmCompletion safety).
