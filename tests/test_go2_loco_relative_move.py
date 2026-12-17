@@ -295,11 +295,10 @@ def load_main():
 class TestMainWiring(unittest.TestCase):
     def build(self, sport=None, remote=None, nav=False, *, with_state=True, **cfg):
         main, bundle, stubs = load_main()
-        loco_state = types.SimpleNamespace(PREFIX="loco_state", _node=mock.Mock())
-        loco_state._node.get_sport_mode.return_value = sport
-        loco = types.SimpleNamespace(PREFIX="loco", _continuous_move_stop=None)
-        state = types.SimpleNamespace(PREFIX="state", _node=types.SimpleNamespace(motion_remote=remote))
-        spatial = types.SimpleNamespace(PREFIX="spatial", _nav_executing=nav)
+        loco_state = types.SimpleNamespace(PREFIX="loco_state", sport_mode=sport)
+        loco = types.SimpleNamespace(PREFIX="loco", continuous_move_active=False)
+        state = types.SimpleNamespace(PREFIX="state", motion_remote=remote)
+        spatial = types.SimpleNamespace(PREFIX="spatial", nav_executing=nav)
         bundle._plugins = [loco_state, loco, spatial]
         if with_state:
             bundle._plugins.append(state)
@@ -347,26 +346,37 @@ class TestMainWiring(unittest.TestCase):
             with self.subTest(modes=invalid), self.assertRaisesRegex(ValueError, "allowed_modes"):
                 self.build(allowed_modes=invalid)
 
-    def test_remote_loss_during_motion_stops_and_latches(self):
-        remote = dict(available=True, fresh=True, active=False)
-        wired = self.build(self.sport(), remote, allowed_modes=[1])[0]
-        plugin, sim, events = make(Sim(converge=False), admission=wired.admission)
-        started = threading.Event()
-        def command(vx, vy, vyaw):
-            if vx:
-                remote.clear()
-                started.set()
-            return Sim.command(sim, vx, vy, vyaw)
-        sim.command = command
-        plugin.dispatch("move", {"x": 1.})
-        self.assertTrue(started.wait(2))
-        wait_idle(self, plugin, events=events)
-        self.assertTrue(plugin.faulted)
-        self.assertEqual(events[0][1], "error")
-        self.assertEqual(events[0][2]["safety_reason"], "remote_control_lost")
-        self.assertEqual(events[0][2]["remote_controller_status"], "unavailable")
-        self.assertFalse(events[0][2]["stop_confirmed_by_feedback"])
-        self.assertEqual(len(sim.sent), 1)
+    def test_remote_feedback_fault_stops_and_operator_input_yields(self):
+        for status in ("unavailable", "stale", "operator_input"):
+            with self.subTest(status=status):
+                remote = dict(available=True, fresh=True, active=False)
+                wired = self.build(self.sport(), remote, allowed_modes=[1])[0]
+                plugin, sim, events = make(Sim(converge=False), admission=wired.admission)
+
+                def command(vx, vy, vyaw):
+                    if vx and status == "unavailable":
+                        remote.clear()
+                    elif vx and status == "stale":
+                        remote["fresh"] = False
+                    elif vx:
+                        remote.update(active=True, available=False, fresh=False)
+                    return Sim.command(sim, vx, vy, vyaw)
+
+                sim.command = command
+                plugin.dispatch("move", {"x": 1.})
+                wait_idle(self, plugin, events=events)
+                self.assertTrue(plugin.faulted)
+                self.assertEqual(events[0][1], "error")
+                self.assertEqual(events[0][2]["safety_reason"], "remote_control_lost")
+                self.assertEqual(events[0][2]["remote_controller_status"], status)
+                self.assertNotEqual(sim.sent[0], (0., 0., 0.))
+                if status == "operator_input":
+                    self.assertEqual(len(sim.sent), 1)
+                    self.assertFalse(events[0][2]["stop_confirmed_by_feedback"])
+                else:
+                    self.assertTrue(events[0][2]["stop_confirmed_by_feedback"])
+                    self.assertTrue(sim.sent[1:])
+                    self.assertEqual(set(sim.sent[1:]), {(0., 0., 0.)})
 
     def test_takeover_during_stop_confirmation_remains_passive_until_reset(self):
         state = dict(admitted=True, remote_controller_blocked=False)
@@ -408,7 +418,7 @@ class TestMainWiring(unittest.TestCase):
         plugin.loco.feedback.update_odom({"position": [0, 0, 0], "velocity": [0, 0, 0],
                                           "imu": {"rpy": [0, 0, 0]}, "yaw_speed": 0})
         self.assertEqual(plugin.can_start(), {"available": True, "busy": []})
-        loco._continuous_move_stop = threading.Event()
+        loco.continuous_move_active = True
         self.assertEqual(plugin.can_start()["busy"], ["loco_continuous_move"])
         plugin = self.build(self.sport(), nav=True, allowed_modes=[1])[0]
         plugin.loco.feedback.update_odom({"position": [0, 0, 0], "velocity": [.3, 0, 0],
@@ -424,7 +434,14 @@ class TestMainWiring(unittest.TestCase):
 
     def test_base_tools_and_stop_order(self):
         main, bundle, _ = load_main()
-        self.assertTrue({"loco", "obstacles_avoid", "spatial", "switch_gait"} <= main._BASE_TOOLS)
+        point = mock.Mock()
+        peer = types.SimpleNamespace(get_tool=lambda: {
+            "name": "future_base_tool", "type": "actuator", "inputSchema": {"x-resource": ["base", "arm"]},
+        })
+        bundle._point_card = point
+        bundle._plugins = [peer]
+        bundle.dispatch("future_base_tool", {"action": "move"})
+        point.dispatch_base.assert_called_once_with(peer, "move", {"_tool_name": "future_base_tool"})
         order = []
         bundle._plugins = [types.SimpleNamespace(PREFIX=p, stop=lambda p=p: order.append(p))
                            for p in ("loco", "spatial", "loco_relative_move")]
