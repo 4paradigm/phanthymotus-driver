@@ -51,12 +51,13 @@ Agent Core 收到注册后会立即探测 MCP，所以共享运行时先绑定 H
 以下话题以 `/<ns>/lynx_m20/` 为前缀。`key` 取 `hard_estop`、`charge_status` 或 `gps`。四张卡的注册信息、`info`、`start` 和查询均按相同顺序返回两个 `data/json` 输出。端口 0 保留原始 DDS 样本或有序运动事件，已有连线继续使用原格式。端口 1 提供 `monitor/<卡名>` 监控快照。当前画布的“查看数据流”默认打开端口 0，查看原生回退数据或静止时的运动反馈请在监控页选择 `monitor/` 话题。
 
 - `<key>` 每次 DDS 回调保留原始结构。三种样本分别形如 `{"value":0}`、`{"state":2,"error_code":35}`、`{"data":{"fixquality":0}}`。
-- `monitor/<key>` 每秒发送一次。当前有效来源的急停值、充电状态或故障码变化时立即发送，包括同一批 TCP 报文中的连续变化。每路按深度 10 的 FIFO 排队，队满时丢弃新帧并记录日志。示例为 `{"data_status":"received","source":"/HES_STATUS","publisher_count":1,"sample_age_sec":0.2,"sample":{"value":0}}`。
+- `monitor/<key>` 每秒发送一次。急停值、充电状态或故障码变化时立即发送，包括同一批 TCP 报文中的连续变化。急停和充电各用深度 10 的 FIFO，队满时丢弃新帧并记录日志。GPS 只保留最新帧。示例为 `{"data_status":"received","source":"/HES_STATUS","publisher_count":1,"sample_age_sec":0.2,"sample":{"value":0}}`。
 - `motion_events` 仅发布运动事件，首次状态和步态样本建立基线。示例为 `{"event":"gait_changed","seq":1,"timestamp":1760000000.5,"previous":2,"current":0,"confirmed":true}`。
 - `monitor/motion_events` 每秒发送当前运动反馈和本次驱动启动以来的最近事件。示例为 `{"data_status":"received","source":"/MOTION_INFO","publisher_count":1,"sample_age_sec":0.02,"sample":{"data":{"vel_x":0.0,"motion_state":{"state":0}}},"last_event":null}`。
 
-`publisher_count` 只计 DDS 发布端。驱动记录采样时发现的发布端标识集合。发现集合变化或收到存活丢失通知后，必须收到新 DDS 样本才能恢复这一路数据。查询只比较标识，不改缓存。若同一发布端短暂离线且中间件没有报告变化，驱动无法辨认这次中断。
-优先使用 5 秒内且发布端仍匹配的 DDS 样本。回退要求原生样本在 5 秒内，且接收时间晚于最近一次 DDS 样本（如有）。`basic_server:1002:6` 的急停、充电独立计时，充电故障码为 `null`。GPS 来自 `basic_server:1002:5`，缺报或空对象不刷新缓存，非空报告整帧替换。`fix_status` 为 `reported`、`no_fix` 或 `unknown`，后两者的监控经纬度均为 `null`。
+`publisher_count` 只计 DDS 发布端。运动反馈在首帧记录发布端标识，后续每秒复核。定时监控发现标识变化或收到存活丢失通知后，需收到新样本才能恢复。主动查询只比较标识，不改缓存。若同一发布端短暂离线且中间件没有报告变化，驱动无法辨认这次中断。
+ROS 图查询失败时，卡片仍返回双端口定义。观测结果为 `data_status=graph_error`，发布端数量、来源、样本和样本年龄均为 `null`。运动卡查询的观测结果位于 `feedback`。单次查询失败不作为断线依据，恢复后重新校验发布端标识和样本年龄。监控仅在故障状态变化和成功恢复时记录日志。
+优先使用 5 秒内且发布端仍匹配的 DDS 样本。回退要求原生样本在 5 秒内，且接收时间晚于最近一次 DDS 样本（如有）。同一次 TCP 读取中收齐的所有帧共用读取完成时间。`basic_server:1002:6` 的急停、充电独立计时，充电故障码为 `null`。GPS 来自 `basic_server:1002:5`，缺报或空对象不刷新缓存，非空报告整帧替换。`fix_status` 为 `reported`、`no_fix` 或 `unknown`，后两者的监控经纬度均为 `null`。
 仅 `received` 表示近期收到数据。没有有效回退时，未发现发布端为 `no_publisher`，等待首帧或重连后的新帧为 `waiting_for_sample`，两者的来源、年龄和样本均为 `null`。超过 5 秒时急停保留值标为 `last_known`，其他数据标为 `stale` 并在监控帧中清空样本。主动查询保留可用的历史值和原始零值，非有限数字统一转为 `null`。
 事件按 `event` 分类，`seq` 在一次驱动运行中从 1 递增，`timestamp` 为 Unix 秒。`last_event` 在首个事件前为 `null`，之后保留最近事件的名称、序号、时间及可用的原因或动作。动作依次取自 `action`、`current.action`、`previous.action`。连续运动数据订阅 `motion_info`。查询 `motion_events` 时反馈位于 `feedback.sample.data`，最近事件位于 `feedback.last_event`。
 

@@ -125,6 +125,27 @@ class M20MonitorTests(unittest.TestCase):
         frame = self.observe("hard_estop")
         self.assertEqual(("no_publisher", None, None), (frame["data_status"], frame["source"], frame["sample"]))
 
+    def test_tcp_batch_cannot_overtake_dds_while_processing_an_earlier_frame(self):
+        native = self.nodes.native
+        frames = protocol.encode_frame(1, 100, 100)
+        for fields in ({"Charge": 1}, {"HES": 0}):
+            frames += protocol.encode_frame(2, 1002, 6, {"BasicStatus": fields})
+        native._tcp = Mock(recv=Mock(side_effect=[frames]))
+        notify = native.on_status
+
+        def interleave(key):
+            notify(key)
+            if key == "charge_status":
+                self.clock.return_value += .01
+                self.receive["/HES_STATUS"]({"value": 1})
+                self.clock.return_value += .01
+                self.writers.return_value = []
+
+        native.on_status = interleave
+        native.request(100, 100)
+        self.assertEqual("no_publisher", self.observe("hard_estop")["data_status"])
+        self.assertEqual(1, self.queues["monitor/hard_estop"].qsize())
+
     def test_subsecond_reconnect_keeps_newer_native_until_next_sample(self):
         self.receive["/HES_STATUS"]({"value": 0})
         self.clock.return_value += .2
@@ -178,6 +199,68 @@ class M20MonitorTests(unittest.TestCase):
         self.assertEqual({"value": 1}, self.queues["hard_estop"].get_nowait())
         self.nodes._publish_monitor_frames()
         self.assertFalse(self.queues["monitor/gps"].empty())
+
+    def test_graph_error_preserves_ports_and_read_only_status(self):
+        from common.vendor_runtime import DriverBundle
+
+        bundle = DriverBundle([m20.M20StatePlugin(self.nodes), m20.M20MotionEventsPlugin(self.nodes)])
+        self.receive["/HES_STATUS"]({"value": 1})
+        self.writers.side_effect = RuntimeError("graph")
+        for key in (*m20.STATUS_SENSORS, "motion_events"):
+            ports = bundle.dispatch(key, {"action": "start"})["topic_out"]
+            for action in ("info", "read"):
+                result = bundle.dispatch(key, {"action": action})
+                self.assertEqual(ports, result["topic_out"])
+                if key == "motion_events" and action == "info":
+                    continue
+                frame = result.get("feedback", result)
+                self.assertEqual("graph_error", frame["data_status"])
+                self.assertIsNone(frame["publisher_count"])
+                self.assertIsNone(frame["sample"])
+        self.writers.side_effect = None
+        self.assertEqual({"value": 1}, self.observe("hard_estop")["sample"])
+
+    def test_graph_outage_is_not_proof_of_a_writer_change(self):
+        self.receive["/HES_STATUS"]({"value": 1})
+        monitor = self.queues["monitor/hard_estop"]
+        monitor.get_nowait()
+        for writers, expected in ((self.connected, "received"), ([], "no_publisher")):
+            self.writers.side_effect = RuntimeError("graph")
+            self.nodes._publish_monitor_frames()
+            self.assertEqual("graph_error", monitor.get_nowait()["data_status"])
+            self.writers.side_effect = None
+            self.writers.return_value = writers
+            self.nodes._publish_monitor_frames()
+            self.assertEqual(expected, monitor.get_nowait()["data_status"])
+        self.writers.return_value = self.connected
+        self.assertEqual("waiting_for_sample", self.observe("hard_estop")["data_status"])
+
+    def test_monitor_logs_only_failure_and_recovery(self):
+        pub = self.nodes._monitor_publishers["hard_estop"]
+        self.receive["/HES_STATUS"]({"value": 0})
+        with patch.object(pub, "publish", side_effect=RuntimeError("monitor")), patch("builtins.print") as log:
+            for i in range(20):
+                self.receive["/HES_STATUS"]({"value": (i + 1) % 2})
+            self.assertEqual(1, log.call_count)
+            pub.publish.side_effect = None
+            self.nodes._publish_monitor_frames()
+            self.nodes._publish_monitor_frames()
+            self.assertEqual(2, log.call_count)
+            self.assertIn("recovered", log.call_args.args[0])
+
+    def test_motion_reuses_writers_until_replacement_and_requires_a_new_sample(self):
+        motion = self.receive["/MOTION_INFO"]
+        for i in range(20):
+            motion({"data": {"vel_x": i}})
+        self.writers.assert_called_once_with("/MOTION_INFO")
+        self.assertEqual(19, self.observe("motion_info")["sample"]["data"]["vel_x"])
+        self.writers.return_value = [SimpleNamespace(endpoint_gid=[2])]
+        self.nodes._publish_monitor_frames()
+        frame = self.queues["monitor/motion_events"].get_nowait()
+        self.assertEqual("waiting_for_sample", frame["data_status"])
+        self.assertIsNone(frame["sample"])
+        motion({"data": {"vel_x": 0}})
+        self.assertEqual("received", self.observe("motion_info")["data_status"])
 
     def test_estop_reconnect_and_partial_reports(self):
         self.receive["/HES_STATUS"]({"value": 0})

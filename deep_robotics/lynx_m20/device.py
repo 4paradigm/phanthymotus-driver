@@ -111,6 +111,7 @@ class M20Nodes:
         self._sample_writers = {}  # DDS endpoint IDs observed with each sample
         self._monitor_lock = threading.Lock()
         self._last_status = {}
+        self._monitor_errors = {}
         self.streams = {}
         self.frame_id = 0
         self.native_velocity_command = 25
@@ -272,15 +273,21 @@ class M20Nodes:
                 self._update_monitor(key, dds=True)
         return callback
 
-    def _writers(self, key):
-        # A replacement writer can appear between ticks with the same publisher count.
-        endpoints = self.robot.get_publishers_info_by_topic(self.streams[key]["robot_topic"])
+    def _writers(self, key: str) -> frozenset[bytes] | None:
+        # An empty set means no publishers. A failed lookup tells us nothing.
+        topic = self.streams[key]["robot_topic"]
+        try:
+            endpoints = self.robot.get_publishers_info_by_topic(topic)
+        except Exception:
+            return None
         return frozenset(bytes(e.endpoint_gid) for e in endpoints)
 
-    def stream_observation(self, key, writers=None):
+    def stream_observation(self, key: str) -> dict:
+        return self._observation(key, self._writers(key))
+
+    def _observation(self, key, writers):
         topic = self.streams[key]["robot_topic"]
-        if writers is None:
-            writers = self._writers(key)
+        count = len(writers) if writers is not None else None
         now = time.monotonic()
         with self.lock:
             last_dds = self._received_at.get(key)
@@ -292,13 +299,15 @@ class M20Nodes:
             else:
                 received = source = sample = None
                 status = "waiting_for_sample" if writers else "no_publisher"
-        if status != "received" and key in STATUS_SENSORS:
+                if writers is None:
+                    status = "graph_error"
+        if status not in ("received", "graph_error") and key in STATUS_SENSORS:
             report = self.native.status_report(key, now, STATUS_MAX_AGE_SEC)
             if report and (last_dds is None or report[0] > last_dds):
                 received, source, sample = report
                 status = "received"
         age = round(max(0, now - received), 3) if received is not None else None
-        result = dict(data_status=status, source=source, publisher_count=len(writers), sample=sample, sample_age_sec=age)
+        result = dict(data_status=status, source=source, publisher_count=count, sample=sample, sample_age_sec=age)
         if key == "gps":
             quality = sample.get("data", {}).get("fixquality") if status == "received" else None
             result["fix_status"] = "unknown"
@@ -311,25 +320,38 @@ class M20Nodes:
     def _update_monitor(self, key, *, dds=False, periodic=False):
         if self._closed:
             return
-        try:
-            with self._monitor_lock:
+        # Bind the first motion sample. The timer and liveliness events invalidate it.
+        if dds and key == "motion_info":
+            with self.lock:
+                if key in self._sample_writers:
+                    return
+        with self._monitor_lock:
+            try:
                 writers = self._writers(key)
                 with self.lock:
                     changed = self._sample_writers.get(key) != writers
                     if dds:
                         self._sample_writers[key] = writers
-                    elif changed:
+                    elif writers is not None and changed:
                         self._sample_writers.pop(key, None)
                 if dds and changed:
                     self._last_status.pop(key, None)
+                published = False
                 if periodic or key in CHANGE_FIELDS:
-                    self._publish_monitor_frame(key, writers, periodic)
-        except Exception as exc:
-            print(f"[lynx_m20] monitor {key} failed ({type(exc).__name__})", flush=True)
+                    published = self._publish_monitor_frame(key, writers, periodic)
+                if writers is not None and not published:
+                    return  # Skipping an unchanged frame is not a successful retry.
+                error = "graph_error" if writers is None else None
+            except Exception as exc:
+                self._last_status.pop(key, None)
+                error = type(exc).__name__
+            if self._monitor_errors.get(key) != error:
+                self._monitor_errors[key] = error
+                print(f"[lynx_m20] monitor {key} {error or 'recovered'}", flush=True)
 
-    def _publish_monitor_frame(self, key, writers, periodic):
+    def _publish_monitor_frame(self, key, writers, periodic) -> bool:
         from std_msgs.msg import String
-        frame = self.stream_observation(key, writers)
+        frame = self._observation(key, writers)
         sample = frame["sample"] or {}
         if frame["data_status"] == "stale":
             frame["sample"] = None
@@ -338,10 +360,11 @@ class M20Nodes:
         if key in CHANGE_FIELDS:
             signature = (frame["data_status"], frame["source"], *(sample.get(k) for k in CHANGE_FIELDS[key]))
             if not periodic and (frame["data_status"] != "received" or signature == self._last_status.get(key)):
-                return
+                return False
         self._monitor_publishers[key].publish(String(data=json.dumps(frame, allow_nan=False)))
         if key in CHANGE_FIELDS:
             self._last_status[key] = signature
+        return True
 
     def _publish_monitor_frames(self):
         for key in self._monitor_publishers:

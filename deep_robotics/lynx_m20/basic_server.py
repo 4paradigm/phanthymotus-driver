@@ -114,7 +114,7 @@ class BasicServerClient:
             self._tcp = socket.create_connection((self.host, self.tcp_port), timeout=self.timeout)
             self._tcp.settimeout(self.timeout)
 
-    def _remember(self, payload: dict) -> None:
+    def _remember(self, payload: dict, received_at: float | None = None) -> None:
         body = payload.get("PatrolDevice", {})
         key = f"{body.get('Type')}:{body.get('Command')}"
         items = body.get("Items")
@@ -124,7 +124,7 @@ class BasicServerClient:
             if not isinstance(items, dict) or items.get("ErrorCode"):
                 return
             # Partial reports must not refresh the age of an omitted field.
-            now, source = time.monotonic(), f"basic_server:{key}"
+            now = time.monotonic() if received_at is None else received_at
             basic, gps = items.get("BasicStatus"), items.get("GPS")
             if key == "1002:6" and isinstance(basic, dict):
                 if type(basic.get("HES")) is int and basic["HES"] in (0, 1):
@@ -134,7 +134,7 @@ class BasicServerClient:
             if key == "1002:5" and isinstance(gps, dict) and gps:
                 samples["gps"] = {"data": {k.lower(): gps[k] for k in GPS_FIELDS if k in gps}}
             for name, sample in samples.items():
-                self._status_reports[name] = now, source, sample
+                self._status_reports[name] = now, f"basic_server:{key}", sample
         # The listener can read status_report() and must run before the next TCP frame.
         if self.on_status:
             for name in samples:
@@ -154,9 +154,12 @@ class BasicServerClient:
             self._tcp.sendall(encode_frame(message_id, message_type, command, items))
             deadline = time.monotonic() + self.timeout
             while time.monotonic() < deadline:
-                frames = self._decoder.feed(self._tcp.recv(65536))
+                chunk = self._tcp.recv(65536)
+                # One receive time, even if a DDS update interleaves with frame processing.
+                received_at = time.monotonic()
+                frames = self._decoder.feed(chunk)
                 for _, payload in frames:
-                    self._remember(payload)
+                    self._remember(payload, received_at)
                 for received_id, payload in frames:
                     body = payload.get("PatrolDevice", {})
                     if received_id == message_id and body.get("Type") == int(message_type) and body.get("Command") == int(command):
