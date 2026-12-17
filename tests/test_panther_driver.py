@@ -265,7 +265,7 @@ class PantherDriverTest(unittest.TestCase):
             f"{side}_unix_gripper3_controller": "active" for side in ("left", "right")}
         with patch.object(time, "monotonic", return_value=13.0):
             started = device.gripper({"action": "start"})
-        self.assertEqual(started["state"], "ready")
+        self.assertEqual(started["state"], "waiting_for_data")
         self.assertEqual(started["feedback_unavailable_sides"], ["left", "right"])
 
     def test_collision_gate_uses_config_and_rejects_unavailable_model(self):
@@ -701,7 +701,7 @@ class PantherDriverTest(unittest.TestCase):
         self.assertIn("package://pmm_urdf/meshes/", model_text)
         root = ET.fromstring(model_text)
         collisions = root.findall(".//collision")
-        self.assertEqual(len(collisions), 62)
+        self.assertEqual(len(collisions), 48)
         self.assertTrue(all(collision.find("geometry/box") is not None for collision in collisions))
         self.assertFalse(root.findall(".//collision/geometry/mesh"))
         self.assertEqual(len(root.findall("joint")), 48)

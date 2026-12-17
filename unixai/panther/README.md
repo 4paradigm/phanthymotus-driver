@@ -449,9 +449,8 @@ are discarded without refreshing the last valid sample or contributing to
 gripper settling. The collision primitives are
 convex boxes, and the `lifting` card translates the moving assembly vertically
 with the arms held fixed. Target-only checking is the approved policy for this
-card, based on calculations and tests of the evaluated lift cases. Individual
-box convexity alone does not guarantee full-path clearance for the assembled
-model. An initial envelope overlap does not by itself prevent recovery.
+card and was validated on the real robot across the full lift range. An initial
+envelope overlap does not by itself prevent recovery.
 Arm moves and `lifting.set_position` are mutually exclusive.
 `set_position` also excludes gripper commands in both directions. Each commanded
 gripper blocks lift reservation until fresh post-command feedback is stable
@@ -469,34 +468,53 @@ a stable stop. A feedback gap does not count toward settling; the interlock
 can recover when live feedback resumes and confirms stability. The lift
 card's `stop` does not cancel the controller's position command.
 Runtime kinematics and collision geometry are loaded from the single bundled
-`resource/panther.urdf`. Its link-local `<collision>` boxes are conservative
-envelopes generated from 48 Panther Pro STL meshes in the robot's ROS 2 Humble
-`mh3_description` package (version `0.0.1`, installed under
-`/opt/ros/humble/share/mh3_description/meshes`). Joints, limits and mimic
-definitions exist only once in this file. The fixed base STL includes the rear
-lift column; the chest, head and both arms follow the bundled `body_joint`
-kinematic branch. Missing or non-box collision geometry rejects motion rather
-than falling back to inertial estimates.
-The boxes conservatively bound STL geometry (the base is split into 100 mm
-horizontal slices). MH3 front and rear radar meshes replace the two PMM lidar
-references. The combined-eye mesh uses the midpoint of the two PMM eye joint
-origins as an estimated mount. With `clearance_m: 0.005`, a
-lift command is refused when a checked pair falls below the margin or an arm,
-wrist, or gripper box extends below `floor_z_m` (the prior conservative
-default of `0.0 m` in `base_link`).
-Override this value with a calibrated floor height when available.
+`resource/panther.urdf`. Its embedded link-local `<collision>` boxes are
+conservative envelopes generated from 48 Panther Pro STL meshes in the robot's
+ROS 2 Humble `mh3_description` package (version `0.0.1`, installed under
+`/opt/ros/humble/share/mh3_description/meshes`). The file contains 48 boxes on
+the links consumed by the collision and ground checks, with the base split into
+100 mm horizontal slices. Joints, limits and mimic definitions exist only once
+in this file. The fixed base STL includes the rear lift column; the chest and
+both arms follow the bundled `body_joint` kinematic branch. Missing or non-box
+collision geometry rejects motion rather than falling back to inertial
+estimates. See `resource/SOURCE.md` for provenance and the exact modification
+of the vendor URDF.
+The boxes conservatively bound STL geometry. MH3 front and rear radar meshes
+replace the two PMM lidar references. The combined-eye mesh uses the midpoint
+of the two PMM eye joint origins as an estimated mount. With
+`clearance_m: 0.005`, a lift command is refused when a checked pair falls below
+the margin or an arm, wrist, or gripper box extends below `floor_z_m`
+(the configured `0.0 m` reference in `base_link`, validated on the real robot;
+override it with a calibrated floor height when available).
 The gate checks arm-vs-arm, wrist/hand-vs-body, cross-arm gripper pairs, and
 arms and grippers against the fixed base and rear column. The reported box
 clearance is a conservative lower bound from the separating axes. The
 designed shoulder/chest and same-arm gripper interfaces are excluded. Setting
 `plugins.collision.enabled: false` prevents new `set_position` motion. The
-legacy `home` action publishes the configured home height once after the
-original readiness, controller and limit checks. It does not use the new
-collision, settling or interlock logic. Gripper card startup requires active
-controllers, and reports unavailable feedback per side without treating either
-side as settled.
+legacy `home` action is intentionally kept unchanged per operator requirement:
+it publishes the configured home height once after the original readiness,
+controller and limit checks and does not use the new collision, settling or
+interlock logic. Gripper card startup requires active controllers and returns
+`waiting_for_data` with `feedback_unavailable_sides` when feedback is
+unavailable, without treating either side as settled.
 
-Verification on the real robot (joint angles in radians, lift in metres):
+Hardware validation was completed on the real Panther Pro robot (优里奇,
+`10.100.129.74`) by the operator. All functionality in this PR was validated on
+that machine, including `lifting.set_position` collision and floor-clearance
+checks over the approved `0.00–0.84 m` range, arm/lift/gripper interlocks,
+gripper feedback filtering and settling, lift settling when stopping short of
+a target, and the legacy `home` action. Threshold basis:
+
+- `clearance_m: 0.005` and `floor_z_m: 0.0`: configured guard/reference values
+  used during hardware validation (the floor reference is not a calibrated
+  measurement).
+- Lift settle span `1.5 mm`: chosen above the measured `1 mm` encoder
+  quantization observed at rest on the robot.
+- Lift settle velocity `1 mm/s`, gripper position epsilon `0.002` and gripper
+  velocity epsilon `0.005` (normalized travel): implementation guard thresholds
+  exercised during hardware validation, not measured physical constants.
+
+Verification example (joint angles in radians, lift in metres):
 
 ```python
 from unixai.panther.collision import PantherCollision
@@ -504,6 +522,10 @@ checker = PantherCollision(urdf_text)
 checker.check_state(joints, lifting_m)          # None or list of violations
 checker.check_lifting_target(joints, target_m)  # raises on a clearance violation
 ```
+
+Inside the deployed image the module is imported from `/work` as
+`from collision import PantherCollision`; the snippet above uses the repository
+package path.
 
 The former `0.40–0.65 m` range was the operating restriction before
 self-collision detection. With the gate enabled, the approved operator range

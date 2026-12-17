@@ -155,12 +155,6 @@
           rgba="0.776470588235294 0.756862745098039 0.737254901960784 1" />
       </material>
     </visual>
-    <collision name="link_fl_rev_box_0">
-      <origin xyz="9.024515748023987e-06 -0.008750000968575478 -0.05649781785905361" rpy="0 0 0" />
-      <geometry>
-        <box size="0.08000854775309563 0.09750000014901161 0.16502459719777107" />
-      </geometry>
-    </collision>
   </link>
   <joint
     name="joint_fl_rev"
@@ -210,12 +204,6 @@
           rgba="0.894117647058823 0.894117647058823 0.894117647058823 1" />
       </material>
     </visual>
-    <collision name="link_fl_con_box_0">
-      <origin xyz="0.0 0.014437694102525711 0.0" rpy="0 0 0" />
-      <geometry>
-        <box size="0.15000000596046448 0.13512461632490158 0.15000000596046448" />
-      </geometry>
-    </collision>
   </link>
   <joint
     name="joint_fl_con"
@@ -260,12 +248,6 @@
           rgba="0.776470588235294 0.756862745098039 0.737254901960784 1" />
       </material>
     </visual>
-    <collision name="link_bl_rev_box_0">
-      <origin xyz="4.513189196586609e-06 -0.008750000968575478 -0.05049781873822212" rpy="0 0 0" />
-      <geometry>
-        <box size="0.08000854775309563 0.09750000014901161 0.16502460092306137" />
-      </geometry>
-    </collision>
   </link>
   <joint
     name="joint_bl_rev"
@@ -315,12 +297,6 @@
           rgba="0.894117647058823 0.894117647058823 0.894117647058823 1" />
       </material>
     </visual>
-    <collision name="link_bl_con_box_0">
-      <origin xyz="0.0 0.014437694102525711 0.0" rpy="0 0 0" />
-      <geometry>
-        <box size="0.1499999612569809 0.13512461632490158 0.1499999612569809" />
-      </geometry>
-    </collision>
   </link>
   <joint
     name="joint_bl_con"
@@ -365,12 +341,6 @@
           rgba="0.776470588235294 0.756862745098039 0.737254901960784 1" />
       </material>
     </visual>
-    <collision name="link_fr_rev_box_0">
-      <origin xyz="-4.513189196586609e-06 0.008750000968575478 -0.05049781873822212" rpy="0 0 0" />
-      <geometry>
-        <box size="0.08000854775309563 0.09750000014901161 0.16502460092306137" />
-      </geometry>
-    </collision>
   </link>
   <joint
     name="joint_fr_rev"
@@ -420,12 +390,6 @@
           rgba="0.894117647058823 0.894117647058823 0.894117647058823 1" />
       </material>
     </visual>
-    <collision name="link_fr_con_box_0">
-      <origin xyz="0.0 -0.014437694102525711 0.0" rpy="0 0 0" />
-      <geometry>
-        <box size="0.1499999612569809 0.13512461632490158 0.1499999612569809" />
-      </geometry>
-    </collision>
   </link>
   <joint
     name="joint_fr_con"
@@ -470,12 +434,6 @@
           rgba="0.776470588235294 0.756862745098039 0.737254901960784 1" />
       </material>
     </visual>
-    <collision name="link_br_rev_box_0">
-      <origin xyz="-3.7606805562973022e-06 0.008750000968575478 -0.04949781857430935" rpy="0 0 0" />
-      <geometry>
-        <box size="0.08000854775309563 0.09750000014901161 0.16502459719777107" />
-      </geometry>
-    </collision>
   </link>
   <joint
     name="joint_br_rev"
@@ -525,12 +483,6 @@
           rgba="0.894117647058823 0.894117647058823 0.894117647058823 1" />
       </material>
     </visual>
-    <collision name="link_br_con_box_0">
-      <origin xyz="0.0 -0.014437694102525711 0.0" rpy="0 0 0" />
-      <geometry>
-        <box size="0.1499999612569809 0.13512461632490158 0.1499999612569809" />
-      </geometry>
-    </collision>
   </link>
   <joint
     name="joint_br_con"
@@ -575,12 +527,6 @@
           rgba="1 1 1 1" />
       </material>
     </visual>
-    <collision name="link_front_lidar_box_0">
-      <origin xyz="1.862645149230957e-09 0.0 0.017424539888452273" rpy="0 0 0" />
-      <geometry>
-        <box size="0.04261426627635956 0.04261426627635956 0.035049078534939326" />
-      </geometry>
-    </collision>
   </link>
   <joint
     name="joint_front_lidar"
@@ -625,12 +571,6 @@
           rgba="1 1 1 1" />
       </material>
     </visual>
-    <collision name="link_behind_lidar_box_0">
-      <origin xyz="-1.862645149230957e-09 0.0 0.017424539888452273" rpy="0 0 0" />
-      <geometry>
-        <box size="0.04261426627635956 0.04261426627635956 0.035049078534939326" />
-      </geometry>
-    </collision>
   </link>
   <joint
     name="joint_behind_lidar"
@@ -730,12 +670,6 @@
           rgba="0.894117647058823 0.894117647058823 0.894117647058823 1" />
       </material>
     </visual>
-    <collision name="link_head0_box_0">
-      <origin xyz="3.345310688018799e-06 -6.081908941268921e-05 0.015814298763871193" rpy="0 0 0" />
-      <geometry>
-        <box size="0.07270902395248413 0.07503719627857208 0.10434448346495628" />
-      </geometry>
-    </collision>
   </link>
   <joint
     name="joint_head0"
@@ -785,18 +719,6 @@
           rgba="0.894117647058823 0.894117647058823 0.894117647058823 1" />
       </material>
     </visual>
-    <collision name="link_head1_box_0">
-      <origin xyz="0.004537887871265411 -9.000301361083984e-06 0.05875880145758605" rpy="0 0 0" />
-      <geometry>
-        <box size="0.14790096879005432 0.18027591705322266 0.11751760793268251" />
-      </geometry>
-    </collision>
-    <collision name="paired_eyes_box_0">
-      <origin xyz="0.07820602338196724 1.9315630197525024e-05 0.029474593356251716" rpy="0 0 0" />
-      <geometry>
-        <box size="0.009701831750192014 0.133761964738369 0.05558592081069946" />
-      </geometry>
-    </collision>
   </link>
   <joint
     name="joint_head1"
@@ -936,12 +858,6 @@
           rgba="0.89412 0.89412 0.89412 1" />
       </material>
     </visual>
-    <collision name="link_rgbd_box_0">
-      <origin xyz="-0.014525001141009852 2.2761523723602295e-06 -7.031485438346863e-08" rpy="0 0 0" />
-      <geometry>
-        <box size="0.03065000247443095 0.08945976197719574 0.02502469625324011" />
-      </geometry>
-    </collision>
   </link>
   <joint
     name="joint_rgbd"

@@ -54,14 +54,19 @@ from spatial_inputs import odom_pose, stamp_ns
 
 
 MODEL_PATH = Path(__file__).with_name("resource") / "panther.urdf"
+# 1 mm near-target no-op tolerance; matches observed encoder quantization.
 LIFT_SETTLE_POSITION_M = 0.001
-# At rest the real controller alternates between adjacent 1 mm readings.
+# At rest the real controller alternates between adjacent 1 mm readings;
+# 1.5 mm is the chosen guard span above that measured quantization.
 LIFT_SETTLE_SPAN_M = 0.0015
+# Low-velocity guard threshold; exercised during real-robot validation.
 LIFT_SETTLE_VELOCITY_M_S = 0.001
 LIFT_SETTLE_TIME_S = 0.5
 LIFT_START_GRACE_S = 3.0
 GRIPPER_SETTLE_TIME_S = 0.5
-GRIPPER_POSITION_EPS = 0.002  # Normalized controller travel, not metres.
+# Normalized controller travel/velocity guard thresholds (not metres);
+# exercised during real-robot validation.
+GRIPPER_POSITION_EPS = 0.002
 GRIPPER_VELOCITY_EPS = 0.005
 
 
@@ -537,6 +542,9 @@ class PantherDevice:
 
     def _update_gripper_interlock(self, side, msg, received):
         with self._arm_lock:
+            # Settling requires two stable samples at least 0.5 s apart and
+            # resets on any valid-feedback gap over 0.5 s; this assumes valid
+            # feedback faster than 2 Hz (roughly 100 Hz observed on the robot).
             pending = self._gripper_pending.get(side)
             if pending is None or received <= pending["last_at"]:
                 return
@@ -1034,7 +1042,7 @@ class PantherDevice:
             cfg = self._cfg.get("plugins", {}).get("collision", {})
             self._collision_model = PantherCollision(
                 self._model_urdf, clearance_m=cfg.get("clearance_m", CLEARANCE_DEFAULT),
-                floor_z_m=cfg.get("floor_z_m", FLOOR_Z_DEFAULT), require_mesh_boxes=True,
+                floor_z_m=cfg.get("floor_z_m", FLOOR_Z_DEFAULT),
             )
         return self._collision_model
 
@@ -1728,7 +1736,8 @@ class PantherDevice:
             stale = [side for side in ("left", "right") if not feedback[side]["fresh"]]
             with self._arm_lock:
                 pending = sorted(self._gripper_pending)
-            return {"state": "moving" if pending else "ready", "pending_sides": pending,
+            state = "moving" if pending else "waiting_for_data" if stale else "ready"
+            return {"state": state, "pending_sides": pending,
                     "feedback_unavailable_sides": stale,
                     "feedback": feedback, "controllers": states}
         if action not in ("set", "open", "close"):
@@ -1837,8 +1846,9 @@ class PantherDevice:
                     or not math.isfinite(feedback.position[0])):
                 raise RuntimeError("fresh lifting position is required for the arm/lift interlock")
             active["initial_position"] = feedback.position[0]
+            velocity = feedback.velocity[0] if feedback.velocity else 0.0
             if (abs(position - active["initial_position"]) <= LIFT_SETTLE_POSITION_M
-                    and feedback.velocity and abs(feedback.velocity[0]) <= LIFT_SETTLE_VELOCITY_M_S):
+                    and math.isfinite(velocity) and abs(velocity) <= LIFT_SETTLE_VELOCITY_M_S):
                 with self._arm_lock:
                     self._lift_active = None
                 return {"state": "already_at_target", "action": action, "position_m": feedback.position[0],

@@ -9,7 +9,6 @@ import pytest
 from unixai.panther.collision import (
     PantherCollision,
     Primitive,
-    _fit_primitive,
     _pair_distance,
 )
 
@@ -19,25 +18,13 @@ _URDF_PATH = _HERE.parent / "resource" / "panther.urdf"
 
 
 def _checker(**kwargs):
-    return PantherCollision(_URDF_PATH.read_text(encoding="utf-8"),
-                            require_mesh_boxes=True, **kwargs)
-
-
-def test_fit_primitive():
-    """Verify primitive fitting produces valid geometry."""
-    prim = _fit_primitive(1.0, (0.1, 0.1, 0.2), is_arm=True, is_body=False)
-    assert prim.kind in ("sphere", "capsule", "box")
-    if prim.kind == "sphere":
-        assert prim.radius > 0
-    elif prim.kind == "capsule":
-        assert prim.radius > 0 and prim.length >= 0
-    else:
-        assert prim.hx > 0 and prim.hy > 0 and prim.hz > 0
+    return PantherCollision(_URDF_PATH.read_text(encoding="utf-8"), **kwargs)
 
 
 def test_joint_origin_and_fixed_descendant():
     checker = PantherCollision('''<robot name="test">
-      <link name="base_link"/><link name="pivot"/><link name="finger"/>
+      <link name="base_link"><collision><geometry><box size="0.1 0.1 0.1"/></geometry></collision></link>
+      <link name="pivot"/><link name="finger"/>
       <joint name="joint_la1" type="revolute">
         <parent link="base_link"/><child link="pivot"/>
         <origin xyz="1 0 0"/><axis xyz="0 1 0"/>
@@ -53,15 +40,16 @@ def test_joint_origin_and_fixed_descendant():
 
 def test_runtime_urdf_loads_embedded_box_collisions():
     checker = _checker()
-    assert sum(len(boxes) for boxes in checker.mesh_boxes.values()) == 62
+    assert sum(len(boxes) for boxes in checker.mesh_boxes.values()) == 48
     assert len(checker.mesh_boxes["base_link"]) == 15
-    assert all(prim.kind == "box" for boxes in checker.mesh_boxes.values() for prim, _, _ in boxes)
+    assert all(prim.hx > 0 and prim.hy > 0 and prim.hz > 0
+               for boxes in checker.mesh_boxes.values() for prim, _, _ in boxes)
     model = ET.parse(_URDF_PATH).getroot()
     for link in model.findall("link"):
         for collision in list(link.findall("collision")):
             link.remove(collision)
     with pytest.raises(ValueError, match="URDF has no box collision geometry"):
-        PantherCollision(ET.tostring(model, encoding="unicode"), require_mesh_boxes=True)
+        PantherCollision(ET.tostring(model, encoding="unicode"))
 
 
 def test_runtime_urdf_rejects_non_box_collision_geometry():
@@ -83,19 +71,11 @@ def test_mesh_collision_model_rejects_missing_required_boxes(link_name):
     for box in boxes:
         link.remove(box)
     with pytest.raises(ValueError, match=f"missing required box geometry: {link_name}"):
-        PantherCollision(ET.tostring(model, encoding="unicode"), require_mesh_boxes=True)
-
-
-def test_rotated_capsule_uses_world_center_and_orientation():
-    capsule = Primitive("capsule", radius=0.1, axis_z=1, length=2)
-    sphere = Primitive("sphere", radius=0.1)
-    identity = ((1, 0, 0), (0, 1, 0), (0, 0, 1))
-    pitch = ((0, 0, 1), (0, 1, 0), (-1, 0, 0))
-    assert _pair_distance(capsule, (2, 0, 0), pitch, sphere, (2.75, 0, 0), identity) == pytest.approx(-0.2)
+        PantherCollision(ET.tostring(model, encoding="unicode"))
 
 
 def test_parallel_box_distance_skips_degenerate_cross_axes():
-    box = Primitive("box", hx=0.5, hy=0.5, hz=0.5)
+    box = Primitive(hx=0.5, hy=0.5, hz=0.5)
     identity = ((1, 0, 0), (0, 1, 0), (0, 0, 1))
     assert _pair_distance(box, (0, 0, 0), identity, box, (2.2, 0, 0), identity) == pytest.approx(1.2)
 
@@ -191,7 +171,7 @@ def test_arm_toward_body_detected():
 @pytest.mark.parametrize("bottom, expect_floor_hit", [(-0.001, True), (0.0, False), (0.005, False)])
 def test_ground_checks_arm_penetration_without_pair_clearance(monkeypatch, bottom, expect_floor_hit):
     checker = _checker()
-    box = Primitive("box", hx=0.02, hy=0.02, hz=0.02)
+    box = Primitive(hx=0.02, hy=0.02, hz=0.02)
     identity = ((1, 0, 0), (0, 1, 0), (0, 0, 1))
     checker.mesh_boxes = {"link_la7": [box], "body_link": [box], "base_link": [box]}
     checker.moveable_pairs = []

@@ -3,8 +3,7 @@
 The single bundled ``resource/panther.urdf`` supplies both joint kinematics and
 the collision geometry. Each collision element is a conservative box envelope
 generated from the Panther Pro's installed MH3 collision meshes. Missing or
-invalid boxes are a hard error. Inertial-fit primitives remain available only
-for standalone legacy geometry tests whose URDF has no collision elements.
+invalid boxes are a hard error.
 
 Usage:
 
@@ -18,105 +17,39 @@ from __future__ import annotations
 import math
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 JointMap = Dict[str, float]
 
+# Configured 5 mm clearance guard; validated on the real robot.
 CLEARANCE_DEFAULT = 0.005
-# Use the prior conservative floor reference in base_link.
+# Configured floor reference in base_link; validated on the real robot, not a
+# calibrated height measurement. Override with floor_z_m after calibration.
 FLOOR_Z_DEFAULT = 0.0
+_IDENTITY = ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))
 
 
 @dataclass
 class Primitive:
-    kind: str  # "sphere" | "capsule" | "box"
-    radius: float = 0.0
-    axis_x: float = 0.0
-    axis_y: float = 0.0
-    axis_z: float = 0.0
-    length: float = 0.0
-    hx: float = 0.0
-    hy: float = 0.0
-    hz: float = 0.0
+    hx: float
+    hy: float
+    hz: float
 
 
 @dataclass
 class LinkNode:
     name: str
     parent: Optional[str]
-    joint_type: str  # "revolute" | "prismatic" | "fixed"
+    joint_type: str  # "revolute" | "continuous" | "prismatic" | "fixed"
     axis: Tuple[float, float, float]  # joint axis in the joint frame
     origin_xyz: Tuple[float, float, float]  # joint origin in parent frame
-    prim: Primitive
-    origin_rot: Tuple[Tuple[float, float, float], ...] = (
-        (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0),
-    )
-    inertial_offset: Tuple[float, float, float] = (0.0, 0.0, 0.0)
+    origin_rot: Tuple[Tuple[float, float, float], ...] = _IDENTITY
     origin: Tuple[float, float, float] = (0.0, 0.0, 0.0)
-    rot: Tuple[Tuple[float, float, float], ...] = (
-        (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0),
-    )
+    rot: Tuple[Tuple[float, float, float], ...] = _IDENTITY
 
 
 def _parse_floats(s: str) -> List[float]:
     return [float(v) for v in s.split()]
-
-
-def _principal_axes(tensor: List[List[float]], max_iter: int = 100) -> Tuple[float, ...]:
-    """Eigenvalues of a symmetric 3x3 matrix (smallest, middle, largest)."""
-    a = [row[:] for row in tensor]
-    for _ in range(max_iter):
-        off = 0.0
-        for p in range(3):
-            for q in range(p + 1, 3):
-                if a[p][q] == 0.0:
-                    continue
-                theta_p, theta_q = a[p][p], a[q][q]
-                t = a[p][q]
-                phi = math.pi / 4 if abs(theta_q - theta_p) < 1e-12 else 0.5 * math.atan2(2 * t, theta_q - theta_p)
-                c, s = math.cos(phi), math.sin(phi)
-                for k in range(3):
-                    if k == p or k == q:
-                        continue
-                    a[p][k] = c * a[p][k] + s * a[q][k]
-                    a[q][k] = -s * a[p][k] + c * a[q][k]
-                    a[k][p] = c * a[k][p] + s * a[k][q]
-                    a[k][q] = -s * a[k][p] + c * a[k][q]
-                a[p][p] = c * c * theta_p + 2 * c * s * t + s * s * theta_q
-                a[q][q] = s * s * theta_p - 2 * c * s * t + c * c * theta_q
-                a[p][q] = a[q][p] = 0.0
-                off += t * t
-        if off < 1e-12:
-            break
-    return tuple(sorted(round(a[i][i], 8) for i in range(3)))
-
-
-def _inertia_tensor(mass: float, inertial: ET.Element) -> List[List[float]]:
-    i = inertial.find("inertia")
-    return [
-        [float(i.get("ixx")), float(i.get("ixy")), float(i.get("ixz"))],
-        [float(i.get("ixy")), float(i.get("iyy")), float(i.get("iyz"))],
-        [float(i.get("ixz")), float(i.get("iyz")), float(i.get("izz"))],
-    ]
-
-
-def _fit_primitive(mass: float, eigvals: Tuple[float, ...], is_arm: bool, is_body: bool) -> Primitive:
-    eig = sorted(eigvals)
-    if is_arm or (eig[2] > 0.0 and eig[0] > 0.0 and eig[2] / eig[0] > 2.0):
-        # Elongated body: capsule along the largest-moment axis.
-        length = math.sqrt(max(12.0 * eig[2] / mass, 1e-8))
-        radius = math.sqrt(max(2.0 * eig[0] / mass, 1e-8))
-        return Primitive("capsule", radius=radius, length=min(length, 2.0),
-                         axis_x=0.0, axis_y=0.0, axis_z=1.0)
-    if is_body or (eig[0] > 0.0 and eig[2] / eig[0] < 1.5 and eig[0] < 0.1):
-        # Compact flat body: box fitted from the inertial ellipsoid.
-        hx = math.sqrt(max((12.0 / mass) * (eigvals[1] + eigvals[2] - eigvals[0]), 1e-8) / 2.0)
-        hy = math.sqrt(max((12.0 / mass) * (eigvals[0] + eigvals[2] - eigvals[1]), 1e-8) / 2.0)
-        hz = math.sqrt(max((12.0 / mass) * (eigvals[0] + eigvals[1] - eigvals[2]), 1e-8) / 2.0)
-        return Primitive("box", hx=hx, hy=hy, hz=hz)
-    # Compact body: sphere sized from the smallest moment.
-    radius = math.sqrt(max(2.5 * eig[0] / mass, 1e-8))
-    return Primitive("sphere", radius=max(radius, 1e-4))
 
 
 def _unit(v: Tuple[float, float, float]) -> Tuple[float, float, float]:
@@ -175,98 +108,10 @@ def _cross(a: Tuple[float, float, float], b: Tuple[float, float, float]) -> Tupl
     return (a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0])
 
 
-def _box_corners(hx: float, hy: float, hz: float, rot: Tuple[Tuple[float, float, float], ...]) -> List[Tuple[float, float, float]]:
-    corners = []
-    for sx in (-hx, hx):
-        for sy in (-hy, hy):
-            for sz in (-hz, hz):
-                corners.append((rot[0][0]*sx + rot[0][1]*sy + rot[0][2]*sz,
-                                rot[1][0]*sx + rot[1][1]*sy + rot[1][2]*sz,
-                                rot[2][0]*sx + rot[2][1]*sy + rot[2][2]*sz))
-    return corners
-
-
-def _capsule_segments(prim: Primitive) -> Tuple[Tuple[float, float, float], Tuple[float, float, float]]:
-    half = prim.length * 0.5
-    return ((-half * prim.axis_x, -half * prim.axis_y, -half * prim.axis_z),
-            (half * prim.axis_x, half * prim.axis_y, half * prim.axis_z))
-
-
-def _transformed_endpoints(center: Tuple[float, float, float],
-                           rot: Tuple[Tuple[float, float, float], ...],
-                           prim: Primitive) -> Tuple[Tuple[float, float, float], Tuple[float, float, float]]:
-    """Global capsule segment endpoints (segment transformed by the link pose)."""
-    seg1, seg2 = _capsule_segments(prim)
-    r1, r2 = _matvec(rot, seg1), _matvec(rot, seg2)
-    return (tuple(center[i] + r1[i] for i in range(3)),
-            tuple(center[i] + r2[i] for i in range(3)))
-
-
-def _segment_segment(a1: Tuple[float, float, float], a2: Tuple[float, float, float],
-                     b1: Tuple[float, float, float], b2: Tuple[float, float, float]) -> float:
-    d = tuple(a2[i] - a1[i] for i in range(3))
-    e = tuple(b2[i] - b1[i] for i in range(3))
-    f = tuple(a1[i] - b1[i] for i in range(3))
-    dd = sum(x * x for x in d)
-    ee = sum(x * x for x in e)
-    de = sum(x * y for x, y in zip(d, e))
-    ef = sum(x * y for x, y in zip(e, f))
-    fd = sum(x * y for x, y in zip(d, f))
-    denom = dd * ee - de * de
-    if denom < 1e-12 or dd < 1e-12:
-        if dd < 1e-12:
-            return math.sqrt(sum((b1[i] - a1[i]) ** 2 for i in range(3)))
-        t = max(0.0, min(1.0, -fd / dd))
-        closest_a = tuple(a1[i] + t * d[i] for i in range(3))
-        return math.sqrt(sum((closest_a[i] - b1[i]) ** 2 for i in range(3)))
-    t = max(0.0, min(1.0, (ef * de - fd * ee) / denom))
-    u = max(0.0, min(1.0, (de * t + ef) / ee))
-    pa = tuple(a1[i] + t * d[i] for i in range(3))
-    pb = tuple(b1[i] + u * e[i] for i in range(3))
-    return math.sqrt(sum((pa[i] - pb[i]) ** 2 for i in range(3)))
-
-
-def _sphere_capsule(sc: Tuple[float, float, float], sr: float,
-                    c1: Tuple[float, float, float], c2: Tuple[float, float, float], cr: float) -> float:
-    d = tuple(c2[i] - c1[i] for i in range(3))
-    dd = sum(x * x for x in d)
-    if dd < 1e-12:
-        return math.sqrt(sum((sc[i] - c1[i]) ** 2 for i in range(3))) - sr - cr
-    t = max(0.0, min(1.0, sum((sc[i] - c1[i]) * d[i] for i in range(3)) / dd))
-    closest = tuple(c1[i] + t * d[i] for i in range(3))
-    return math.sqrt(sum((sc[i] - closest[i]) ** 2 for i in range(3))) - sr - cr
-
-
-def _sphere_sphere(c1: Tuple[float, float, float], r1: float,
-                   c2: Tuple[float, float, float], r2: float) -> float:
-    d = math.sqrt(sum((c1[i] - c2[i]) ** 2 for i in range(3)))
-    return d - r1 - r2
-
-
-def _point_box(p: Tuple[float, float, float],
-               center: Tuple[float, float, float], hx: float, hy: float, hz: float,
-               rot: Tuple[Tuple[float, float, float], ...]) -> float:
-    """Signed distance from point p to box (center, half-extents, orientation)."""
-    q = _matvecT(rot, tuple(p[i] - center[i] for i in range(3)))
-    clamped = tuple(max(-e, min(e, v)) for v, e in zip(q, (hx, hy, hz)))
-    return math.sqrt(sum((q[i] - clamped[i]) ** 2 for i in range(3)))
-
-
-def _sphere_box(sc: Tuple[float, float, float], sr: float,
-                prim_b: Primitive, center_b: Tuple[float, float, float],
-                rot_b: Tuple[Tuple[float, float, float], ...]) -> float:
-    return _point_box(sc, center_b, prim_b.hx, prim_b.hy, prim_b.hz, rot_b) - sr
-
-
-def _capsule_box(prim_c: Primitive, c1: Tuple[float, float, float], c2: Tuple[float, float, float],
-                 cr: float, prim_b: Primitive, center_b: Tuple[float, float, float],
-                 rot_b: Tuple[Tuple[float, float, float], ...]) -> float:
-    d1 = _point_box(c1, center_b, prim_b.hx, prim_b.hy, prim_b.hz, rot_b)
-    d2 = _point_box(c2, center_b, prim_b.hx, prim_b.hy, prim_b.hz, rot_b)
-    return min(d1, d2) - cr
-
-
-def _box_projections(prim_a, center_a, rot_a, prim_b, center_b, rot_b):
+def _box_projections(prim_a: Primitive, center_a: Tuple[float, float, float],
+                     rot_a: Tuple[Tuple[float, float, float], ...],
+                     prim_b: Primitive, center_b: Tuple[float, float, float],
+                     rot_b: Tuple[Tuple[float, float, float], ...]):
     axes: List[Tuple[float, float, float]] = []
     for i in range(3):
         axes.append((rot_a[0][i], rot_a[1][i], rot_a[2][i]))
@@ -275,7 +120,7 @@ def _box_projections(prim_a, center_a, rot_a, prim_b, center_b, rot_b):
 
     half_a = (prim_a.hx, prim_a.hy, prim_a.hz)
     half_b = (prim_b.hx, prim_b.hy, prim_b.hz)
-    delta = tuple(b-a for a, b in zip(center_a, center_b))
+    delta = tuple(b - a for a, b in zip(center_a, center_b))
     for ax in axes:
         length = math.sqrt(sum(value * value for value in ax))
         if length < 1e-9:
@@ -289,38 +134,19 @@ def _box_projections(prim_a, center_a, rot_a, prim_b, center_b, rot_b):
         yield ax, distance, radius_a + radius_b
 
 
-def _box_box(prim_a, center_a, rot_a, prim_b, center_b, rot_b):
+def _box_box(prim_a: Primitive, center_a: Tuple[float, float, float],
+             rot_a: Tuple[Tuple[float, float, float], ...],
+             prim_b: Primitive, center_b: Tuple[float, float, float],
+             rot_b: Tuple[Tuple[float, float, float], ...]) -> float:
     return max(abs(distance) - radius for _, distance, radius in
                _box_projections(prim_a, center_a, rot_a, prim_b, center_b, rot_b))
 
 
-def _pair_distance(prim_a: Primitive, center_a: Tuple[float, float, float], rot_a: Tuple[Tuple[float, float, float], ...],
-                   prim_b: Primitive, center_b: Tuple[float, float, float], rot_b: Tuple[Tuple[float, float, float], ...]) -> float:
-    if prim_a.kind == "sphere" and prim_b.kind == "sphere":
-        return _sphere_sphere(center_a, prim_a.radius, center_b, prim_b.radius)
-    if prim_a.kind == "sphere" and prim_b.kind == "capsule":
-        se1, se2 = _transformed_endpoints(center_b, rot_b, prim_b)
-        return _sphere_capsule(center_a, prim_a.radius, se1, se2, prim_b.radius)
-    if prim_a.kind == "capsule" and prim_b.kind == "sphere":
-        se1, se2 = _transformed_endpoints(center_a, rot_a, prim_a)
-        return _sphere_capsule(center_b, prim_b.radius, se1, se2, prim_a.radius)
-    if prim_a.kind == "sphere" and prim_b.kind == "box":
-        return _sphere_box(center_a, prim_a.radius, prim_b, center_b, rot_b)
-    if prim_a.kind == "box" and prim_b.kind == "sphere":
-        return _sphere_box(center_b, prim_b.radius, prim_a, center_a, rot_a)
-    if prim_a.kind == "capsule" and prim_b.kind == "box":
-        return _capsule_box(prim_a, *_transformed_endpoints(center_a, rot_a, prim_a),
-                            prim_a.radius, prim_b, center_b, rot_b)
-    if prim_a.kind == "box" and prim_b.kind == "capsule":
-        return _capsule_box(prim_b, *_transformed_endpoints(center_b, rot_b, prim_b),
-                            prim_b.radius, prim_a, center_a, rot_a)
-    if prim_a.kind == "box" and prim_b.kind == "box":
-        return _box_box(prim_a, center_a, rot_a, prim_b, center_b, rot_b)
-    # capsule-capsule fallback: segment-segment with radius sum.
-    a1, a2 = _transformed_endpoints(center_a, rot_a, prim_a)
-    b1, b2 = _transformed_endpoints(center_b, rot_b, prim_b)
-    d = _segment_segment(a1, a2, b1, b2)
-    return d - prim_a.radius - prim_b.radius
+def _pair_distance(prim_a: Primitive, center_a: Tuple[float, float, float],
+                   rot_a: Tuple[Tuple[float, float, float], ...],
+                   prim_b: Primitive, center_b: Tuple[float, float, float],
+                   rot_b: Tuple[Tuple[float, float, float], ...]) -> float:
+    return _box_box(prim_a, center_a, rot_a, prim_b, center_b, rot_b)
 
 
 class PantherCollision:
@@ -337,15 +163,13 @@ class PantherCollision:
     GRIPPER_JOINT_NAMES = ("joint_lf", "joint_rf")
 
     def __init__(self, urdf_text: str, clearance_m: float = CLEARANCE_DEFAULT,
-                 floor_z_m: float = FLOOR_Z_DEFAULT, floor_tolerance_m: float = 0.02,
-                 require_mesh_boxes: bool = False):
+                 floor_z_m: float = FLOOR_Z_DEFAULT):
         self.clearance = float(clearance_m)
         self.floor_z = float(floor_z_m)
-        self.floor_tolerance = float(floor_tolerance_m)
-        if not all(math.isfinite(v) for v in (self.clearance, self.floor_z, self.floor_tolerance)):
+        if not all(math.isfinite(v) for v in (self.clearance, self.floor_z)):
             raise ValueError("collision settings must be finite")
-        if self.clearance < 0 or self.floor_tolerance < 0:
-            raise ValueError("collision clearance and floor tolerance must be non-negative")
+        if self.clearance < 0:
+            raise ValueError("collision clearance must be non-negative")
         self.root = ET.fromstring(urdf_text)
         self._mimics = {
             joint.get("name"): (mimic.get("joint"), float(mimic.get("multiplier", "1")),
@@ -355,21 +179,18 @@ class PantherCollision:
         self.mesh_boxes: Dict[str, List[Tuple[Primitive, Tuple[float, float, float],
                                                 Tuple[Tuple[float, float, float], ...]]]] = {}
         self._load_box_collisions()
-        if require_mesh_boxes and not self.mesh_boxes:
-            raise ValueError("URDF has no box collision geometry")
         self.nodes: Dict[str, LinkNode] = {}
         self.joint_for_child: Dict[str, str] = {}
         self._build_model()
         self.moveable_pairs: List[Tuple[str, str]] = []
         self.ground_links: List[Tuple[str, str]] = []
         self._select_pairs()
-        if self.mesh_boxes:
-            required = {link for pair in self.moveable_pairs for link in pair}
-            required.update(link for link, _ in self.ground_links)
-            missing = required - self.mesh_boxes.keys()
-            if missing:
-                raise ValueError("mesh collision model missing required box geometry: "
-                                 + ", ".join(sorted(missing)))
+        required = {link for pair in self.moveable_pairs for link in pair}
+        required.update(link for link, _ in self.ground_links)
+        missing = required - self.mesh_boxes.keys()
+        if missing:
+            raise ValueError("mesh collision model missing required box geometry: "
+                             + ", ".join(sorted(missing)))
 
     def _load_box_collisions(self) -> None:
         """Load box envelopes directly from the single runtime URDF."""
@@ -388,103 +209,55 @@ class PantherCollision:
                 if len(xyz) != 3 or len(rpy) != 3 or not all(math.isfinite(v) for v in (*xyz, *rpy)):
                     raise ValueError(f"invalid collision box origin for {name}")
                 self.mesh_boxes.setdefault(name, []).append((
-                    Primitive("box", hx=size[0]/2, hy=size[1]/2, hz=size[2]/2),
+                    Primitive(hx=size[0] / 2, hy=size[1] / 2, hz=size[2] / 2),
                     xyz, _rpy_rotation(rpy)))
-        if self.mesh_boxes and "base_link" not in self.mesh_boxes:
+        if not self.mesh_boxes:
+            raise ValueError("URDF has no box collision geometry")
+        if "base_link" not in self.mesh_boxes:
             raise ValueError("mesh collision model has no base geometry")
-        missing_arms = ({f"link_{side}a{i}" for side in ("l", "r") for i in range(8)}
-                        - self.mesh_boxes.keys()) if self.mesh_boxes else set()
-        if missing_arms:
-            raise ValueError("mesh collision model missing arm geometry: " + ", ".join(sorted(missing_arms)))
 
     def _build_model(self) -> None:
         root = self.root
         joint_elems: Dict[str, ET.Element] = {}
-        joint_params: Dict[str, Dict[str, Any]] = {}
         for j in root.iter("joint"):
             jname = j.get("name")
-            if not jname:
-                continue
-            jtype = j.get("type")
-            params: Dict[str, Any] = {"type": jtype or "revolute"}
-            limit = j.find("limit")
-            if limit is not None:
-                params["min"] = float(limit.get("lower", 0.0))
-                params["max"] = float(limit.get("upper", 0.0))
-                params["effort"] = float(limit.get("effort", 0.0))
-                params["velocity"] = float(limit.get("velocity", 0.0))
-            joint_params[jname] = params
-            joint_elems[jname] = j
-        links = {link.get("name"): link for link in root.iter("link") if link.get("name")}
+            if jname:
+                joint_elems[jname] = j
 
         children: Dict[str, List[str]] = {}
         parent_for_child: Dict[str, str] = {}
-        joint_for_child: Dict[str, str] = {}
-        self.joint_for_child = joint_for_child
+        self.joint_for_child = {}
         for jname, j in joint_elems.items():
             parent = j.find("parent").get("link")
             child = j.find("child").get("link")
             children.setdefault(parent, []).append(child)
             parent_for_child[child] = parent
-            joint_for_child[child] = jname
+            self.joint_for_child[child] = jname
 
         order: List[str] = []
         queue: List[str] = ["base_link"]
         while queue:
             name = queue.pop(0)
             order.append(name)
-            for child in children.get(name, []):
-                queue.append(child)
-
-        # Collect inertial data and repair known corrupted right-arm links.
-        link_inertias = {}
-        for name in order:
-            link = links.get(name)
-            if link is None:
-                continue
-            inert = link.find("inertial")
-            mass, eig = 1e-6, (1e-14, 1e-14, 1e-14)
-            inertial_offset = (0.0, 0.0, 0.0)
-            if inert is not None:
-                try:
-                    mass = float(inert.find("mass").get("value"))
-                    inertial_offset = tuple(_parse_floats(inert.find("origin").get("xyz", "0 0 0")))
-                    eig = _principal_axes(_inertia_tensor(mass, inert))
-                except (AttributeError, ValueError):
-                    pass
-            link_inertias[name] = (mass, inertial_offset, eig)
-
-        for name in link_inertias:
-            if not (name.startswith("link_ra") and name[7:].isdigit()) or name == "link_ra0":
-                continue
-            digit = name[7:]
-            left = f"link_la{digit}"
-            mass, inertial_offset, eig = link_inertias[name]
-            if mass > 1.0 or eig[2] > 1.0:
-                lm, lo, le = link_inertias[left]
-                link_inertias[name] = (lm, inertial_offset, le)
+            queue.extend(children.get(name, []))
 
         for name in order:
-            mass, inertial_offset, eig = link_inertias[name]
-            is_arm = name.startswith("link_la") or name.startswith("link_ra")
-            is_body = name in ("body_link", "base_link")
             jtype = "base"
-            jaxis = (1, 0, 0)  # URDF default when no axis is declared
+            jaxis = (1.0, 0.0, 0.0)  # URDF default when no axis is declared
             jorigin = (0.0, 0.0, 0.0)
-            jorigin_rot = _rpy_rotation((0.0, 0.0, 0.0))
-            jname_for_node = joint_for_child.get(name)
-            if jname_for_node is not None:
-                jp = joint_params[jname_for_node]
-                jtype = jp["type"]
-                joint = joint_elems[jname_for_node]
+            jorigin_rot = _IDENTITY
+            jname = self.joint_for_child.get(name)
+            if jname is not None:
+                joint = joint_elems[jname]
+                jtype = joint.get("type") or "revolute"
                 axis_elem = joint.find("axis")
                 if axis_elem is not None and jtype in ("revolute", "continuous", "prismatic"):
                     parsed_axis = tuple(_parse_floats(axis_elem.get("xyz", "1 0 0")))
                     if len(parsed_axis) != 3 or not all(math.isfinite(v) for v in parsed_axis):
-                        raise ValueError(f"invalid axis for {jname_for_node}")
+                        raise ValueError(f"invalid axis for {jname}")
                     jaxis = _unit(parsed_axis)
                     if not any(jaxis):
-                        raise ValueError(f"zero axis for {jname_for_node}")
+                        raise ValueError(f"zero axis for {jname}")
                 origin_elem = joint.find("origin")
                 if origin_elem is not None:
                     jorigin = tuple(_parse_floats(origin_elem.get("xyz", "0 0 0")))
@@ -492,17 +265,13 @@ class PantherCollision:
                     jorigin_rot = _rpy_rotation(rpy)
             self.nodes[name] = LinkNode(
                 name=name, parent=None if name == "base_link" else parent_for_child.get(name),
-                joint_type=jtype, axis=jaxis,
-                origin_xyz=jorigin,
-                prim=_fit_primitive(mass, eig, is_arm, is_body), origin_rot=jorigin_rot,
-                inertial_offset=inertial_offset,
+                joint_type=jtype, axis=jaxis, origin_xyz=jorigin, origin_rot=jorigin_rot,
             )
 
     def _select_pairs(self) -> None:
         names = list(self.nodes.keys())
         arm_names = [n for n in names if n.startswith("link_la") or n.startswith("link_ra")]
         body_names = [n for n in names if n.startswith("link_head") or n == "body_link"]
-        wheel_names = [n for n in names if "rev" in n]
 
         la = [n for n in arm_names if n.startswith("link_la")]
         ra = [n for n in arm_names if n.startswith("link_ra")]
@@ -516,14 +285,14 @@ class PantherCollision:
                     self.moveable_pairs.append((a, b))
 
         grippers = [n for n in names if n.startswith("link_lf") or n.startswith("link_rf")]
-        if self.mesh_boxes:
-            grippers.extend(n for n in ("left_connector", "right_connector") if n in self.nodes)
-            for n in arm_names + grippers:
-                self.moveable_pairs.append((n, "base_link"))
-            for a in grippers:
-                if a.startswith("link_lf") or a == "left_connector":
-                    self.moveable_pairs.extend((a, b) for b in grippers
-                                               if b.startswith("link_rf") or b == "right_connector")
+        grippers.extend(n for n in ("left_connector", "right_connector") if n in self.nodes)
+        for n in arm_names + grippers:
+            self.moveable_pairs.append((n, "base_link"))
+        for a in grippers:
+            if a.startswith("link_lf") or a == "left_connector":
+                self.moveable_pairs.extend(
+                    (a, b) for b in grippers
+                    if b.startswith("link_rf") or b == "right_connector")
         for g in grippers:
             for a in arm_names:
                 if g != a:
@@ -531,11 +300,7 @@ class PantherCollision:
             for b in body_names:
                 if not b.startswith("link_head"):
                     self.moveable_pairs.append((g, b))
-
-        if self.mesh_boxes:
-            self.ground_links = [(n, "arm") for n in arm_names + grippers]
-        else:
-            self.ground_links = [(n, "wheel") for n in wheel_names] + [("base_link", "base")]
+        self.ground_links = [(n, "arm") for n in arm_names + grippers]
 
     # ------------------------------------------------------------------
     # Forward kinematics
@@ -564,7 +329,7 @@ class PantherCollision:
             node = self.nodes[name]
             if node.parent is None:
                 node.origin = (0.0, 0.0, 0.0)
-                node.rot = ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))
+                node.rot = _IDENTITY
                 out[name] = (node.origin, node.rot)
                 continue
             po, pr = out[node.parent]
@@ -584,13 +349,6 @@ class PantherCollision:
             out[name] = (node.origin, node.rot)
         return out
 
-    def center(self, pose: Dict[str, Tuple[Tuple[float, float, float], Tuple[float, float, float]]],
-               name: str) -> Tuple[float, float, float]:
-        """Primitive center in base_link coordinates (inertial origin, not frame origin)."""
-        origin, rot = pose[name]
-        off = self.nodes[name].inertial_offset
-        return tuple(origin[i] + sum(rot[i][k] * off[k] for k in range(3)) for i in range(3))
-
     # ------------------------------------------------------------------
     # Public API
     # ------------------------------------------------------------------
@@ -602,81 +360,48 @@ class PantherCollision:
         for a, b in self.moveable_pairs:
             if a not in pose or b not in pose:
                 continue
-            if self.mesh_boxes:
-                arm, gripper = (a, b) if a.startswith("link_l") and b.startswith("link_lf") else (
-                    (b, a) if b.startswith("link_l") and a.startswith("link_lf") else (None, None))
-                if arm and gripper:
-                    # The palm/fingers are a fitted tool assembly on the same
-                    # arm; their close reach envelopes are not self-collision pairs.
-                    continue
-                arm, gripper = (a, b) if a.startswith("link_r") and b.startswith("link_rf") else (
-                    (b, a) if b.startswith("link_r") and a.startswith("link_rf") else (None, None))
-                if arm and gripper:
-                    continue
-                if "body_link" in (a, b):
-                    arm_link = b if a == "body_link" else a
-                    if arm_link.startswith(("link_la", "link_ra")) and int(arm_link[7:]) <= 5:
-                        # Shoulder/upper-arm meshes are designed to pass
-                        # alongside and partly within the chest envelope.
-                        continue
-                if self._kinematic_distance(a, b) <= 2:
-                    # Adjacent housings overlap by design; pairwise box bounds
-                    # are particularly conservative around shared joints.
-                    continue
-                a_boxes, b_boxes = world_boxes.get(a, ()), world_boxes.get(b, ())
-                if not a_boxes or not b_boxes:
-                    continue
-                best = min(_pair_distance(pa, ca, ra, pb, cb, rb)
-                           for pa, ca, ra in a_boxes for pb, cb, rb in b_boxes)
-                if best < self.clearance:
-                    violations.append({"pair": (a, b), "type": "box/box",
-                                       "distance_m": round(best, 4)})
+            arm, gripper = (a, b) if a.startswith("link_l") and b.startswith("link_lf") else (
+                (b, a) if b.startswith("link_l") and a.startswith("link_lf") else (None, None))
+            if arm and gripper:
+                # The palm/fingers are a fitted tool assembly on the same
+                # arm; their close reach envelopes are not self-collision pairs.
                 continue
-            ca = self.center(pose, a)
-            cb = self.center(pose, b)
-            dist = _pair_distance(self.nodes[a].prim, ca, pose[a][1],
-                                  self.nodes[b].prim, cb, pose[b][1])
-            if dist < self.clearance:
-                violations.append({
-                    "pair": (a, b),
-                    "type": f"{self.nodes[a].prim.kind}/{self.nodes[b].prim.kind}",
-                    "distance_m": round(dist, 4),
-                })
+            arm, gripper = (a, b) if a.startswith("link_r") and b.startswith("link_rf") else (
+                (b, a) if b.startswith("link_r") and a.startswith("link_rf") else (None, None))
+            if arm and gripper:
+                continue
+            if "body_link" in (a, b):
+                arm_link = b if a == "body_link" else a
+                if arm_link.startswith(("link_la", "link_ra")) and int(arm_link[7:]) <= 5:
+                    # Shoulder/upper-arm meshes are designed to pass
+                    # alongside and partly within the chest envelope.
+                    continue
+            if self._kinematic_distance(a, b) <= 2:
+                # Adjacent housings overlap by design; pairwise box bounds
+                # are particularly conservative around shared joints.
+                continue
+            a_boxes, b_boxes = world_boxes.get(a, ()), world_boxes.get(b, ())
+            if not a_boxes or not b_boxes:
+                continue
+            best = min(_box_box(pa, ca, ra, pb, cb, rb)
+                       for pa, ca, ra in a_boxes for pb, cb, rb in b_boxes)
+            if best < self.clearance:
+                violations.append({"pair": (a, b), "type": "box/box",
+                                   "distance_m": round(best, 4)})
         for name, _ in self.ground_links:
             if name not in pose:
                 continue
-            if self.mesh_boxes:
-                bottoms = []
-                for prim, center, rot in world_boxes.get(name, ()):
-                    q = _matvecT(rot, (0, 0, 1))
-                    bottoms.append(center[2] - (prim.hx*abs(q[0]) + prim.hy*abs(q[1]) + prim.hz*abs(q[2])))
-                if not bottoms:
-                    continue
-                bottom = min(bottoms)
-                if bottom < self.floor_z:
-                    violations.append({"pair": (f"{name}::ground", "floor"),
-                                       "type": "box/floor",
-                                       "distance_m": round(bottom-self.floor_z, 4)})
-                continue
-            center = self.center(pose, name)
-            prim = self.nodes[name].prim
-            if prim.kind == "sphere":
-                bottom = center[2] - prim.radius
-            elif prim.kind == "capsule":
-                half = prim.length * 0.5
-                rot = pose[name][1]
-                az = rot[2][0] * prim.axis_x + rot[2][1] * prim.axis_y + rot[2][2] * prim.axis_z
-                bottom = center[2] - abs(az) * half - prim.radius
-            else:  # box
-                rot = pose[name][1]
+            bottoms = []
+            for prim, center, rot in world_boxes.get(name, ()):
                 q = _matvecT(rot, (0, 0, 1))
-                bottom = center[2] - (prim.hx * abs(q[0]) + prim.hy * abs(q[1]) + prim.hz * abs(q[2]))
-            if bottom < self.floor_z - self.floor_tolerance:
-                violations.append({
-                    "pair": (f"{name}::ground", "floor"),
-                    "type": f"{prim.kind}/floor",
-                    "distance_m": round(bottom - self.floor_z, 4),
-                })
+                bottoms.append(center[2] - (prim.hx * abs(q[0]) + prim.hy * abs(q[1]) + prim.hz * abs(q[2])))
+            if not bottoms:
+                continue
+            bottom = min(bottoms)
+            if bottom < self.floor_z:
+                violations.append({"pair": (f"{name}::ground", "floor"),
+                                   "type": "box/floor",
+                                   "distance_m": round(bottom - self.floor_z, 4)})
         return violations if violations else None
 
     def _world_mesh_boxes(self, pose, link_name):
@@ -699,7 +424,7 @@ class PantherCollision:
                 result[name] = distance
             return result
         a, b = ancestors(first), ancestors(second)
-        return min((da+b[link] for link, da in a.items() if link in b), default=10**6)
+        return min((da + b[link] for link, da in a.items() if link in b), default=10**6)
 
     def check_lifting_target(self, joints: JointMap, target_m: float) -> None:
         """Check the target lift height with the measured arm pose."""
