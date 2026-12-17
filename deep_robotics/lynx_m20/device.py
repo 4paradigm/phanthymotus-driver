@@ -10,7 +10,6 @@ import struct
 import threading
 import time
 from array import array
-from functools import partial
 
 from basic_server import BasicServerClient
 from common.vendor_runtime import action_schema, jsonable, tool
@@ -78,6 +77,45 @@ def resolve_model_variant(config):
     return variant
 
 
+class _StreamReader:
+    """Keep each live queue bound to one observed set of DDS writers."""
+
+    def __init__(self, nodes, key, msg_type, callback, qos):
+        from rclpy.qos_event import SubscriptionEventCallbacks
+
+        self.nodes, self.key, self.callback = nodes, key, callback
+        self.writers = nodes._writers(key)
+        events = SubscriptionEventCallbacks(liveliness=self._liveliness)
+        self.live = nodes.robot.create_subscription(msg_type, nodes.streams[key]["robot_topic"],
+                                                    self._receive, qos, event_callbacks=events)
+
+    def _liveliness(self, event):
+        if event.alive_count_change <= 0:
+            self.writers = None
+            self.nodes._invalidate(self.key)
+
+    def _receive(self, msg):
+        bound = self.writers
+        writers = bound
+        if self.key in CHANGE_FIELDS or not self.nodes._sample_writers.get(self.key):
+            writers = self.nodes._writers(self.key, refresh=True)
+        # The message being handled was taken before the graph check.
+        if writers is None or writers == bound:
+            self.callback(msg, writers)
+
+    def refresh(self, writers):
+        if self.writers == writers:
+            return
+        self.nodes._invalidate(self.key)
+        # Humble strips MessageInfo. Flush the previous queue in the same mutually
+        # exclusive callback group, without destroying a handle in the executor's wait set.
+        with self.live.handle:
+            for _ in range(self.live.qos_profile.depth):
+                if self.live.handle.take_message(self.live.msg_type, False) is None:
+                    break
+        self.writers = writers
+
+
 class M20Nodes:
     def __init__(self, config, namespace, ros2):
         from drdds.msg import Gait, JointsData, MotionInfo, MotionState, NavCmd, NavSat, StdMsgInt32, StdStatus
@@ -86,7 +124,6 @@ class M20Nodes:
         from std_msgs.msg import String, UInt8MultiArray
         from rclpy.node import Node
         from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
-        from rclpy.qos_event import SubscriptionEventCallbacks
 
         self.config = config
         self.variant = str(config.get("model_variant", "standard")).lower()
@@ -108,7 +145,10 @@ class M20Nodes:
         self._header_lock = threading.Lock()
         self.values = {}
         self._received_at = {}
-        self._sample_writers = {}  # DDS endpoint IDs observed with each sample
+        self._readers = {}
+        self._sample_writers = {}
+        self._retained_estop = None
+        self._history_node = None
         self._last_status = {}
         self._monitor_errors = {}
         self.streams = {}
@@ -164,17 +204,13 @@ class M20Nodes:
                 monitor = f"/{namespace}/lynx_m20/monitor/{key}"
                 self.streams[key]["monitor_topic"] = monitor
                 self._monitor_publishers[key] = self.core.create_publisher(String, monitor, depth, latest_only=key not in CHANGE_FIELDS)
-                if key != "hard_estop":
-                    qos = QoSProfile(depth=depth, reliability=ReliabilityPolicy.BEST_EFFORT)
+                qos = QoSProfile(depth=depth, durability=DurabilityPolicy.VOLATILE,
+                                 reliability=ReliabilityPolicy.RELIABLE if key == "hard_estop" else ReliabilityPolicy.BEST_EFFORT)
             callback = self._callback(key, pub, as_json=as_json, string_type=String)
-            if key == "hard_estop":
-                self._subscribe_estop = partial(self._set_estop_subscription, msg_type, robot_topic, callback, depth)
-                self._subscribe_estop(DurabilityPolicy.VOLATILE)
-                continue
-            events = None
             if key in self._monitor_publishers:
-                events = SubscriptionEventCallbacks(liveliness=lambda event, k=key: self._liveliness(k, event))
-            self.robot.create_subscription(msg_type, robot_topic, callback, qos, event_callbacks=events)
+                self._readers[key] = _StreamReader(self, key, msg_type, callback, qos)
+            else:
+                self.robot.create_subscription(msg_type, robot_topic, callback, qos)
 
         # Subscriptions and both timers share the node's mutually exclusive callback group.
         self._change_timer = self.robot.create_timer(0.02, self._drain_status_changes)
@@ -190,16 +226,23 @@ class M20Nodes:
             publisher.publish(string_type(data=payload))
         self._monitor_timer = self.robot.create_timer(1.0, publish)
 
-    def _liveliness(self, key, event):
-        # Loss and rejoin may be coalesced into a net change of zero.
-        if event.alive_count_change <= 0:
-            with self.lock:
-                self._sample_writers.pop(key, None)
+    def _invalidate(self, key):
+        with self.lock:
+            self._sample_writers.pop(key, None)
+            self._last_status.pop(key, None)
+            if key == "motion_info":
+                self._feedback_baseline.clear()
+            elif key == "hard_estop":
+                self._retained_estop = None
+        if key == "hard_estop":
+            self._close_history()
 
-    def _record_stream(self, key, value, received_at):
+    def _record_stream(self, key, value, received_at, writers=None):
         value = _state_json_value(value)
         with self.lock:
             self.values[key] = value
+            if key in MONITORED_STREAMS:
+                self._sample_writers[key] = writers
             if received_at is not None:
                 self._received_at[key] = received_at
         return value
@@ -236,7 +279,7 @@ class M20Nodes:
         return publish
 
     def _callback(self, key, publisher, *, as_json=False, string_type=None):
-        def callback(msg):
+        def callback(msg, writers=None):
             received_at = time.monotonic()
             value = jsonable(msg)
             if key == "motion_info":
@@ -246,7 +289,7 @@ class M20Nodes:
                     if not header.get("frame_id"):
                         value.pop("header", None)
                     value.update(timestamp=time.time(), stamp_source="received")
-            value = self._record_stream(key, value, received_at)
+            value = self._record_stream(key, value, received_at, writers)
             if as_json:
                 if string_type is None:
                     raise RuntimeError("JSON state streams require std_msgs/msg/String")
@@ -255,69 +298,76 @@ class M20Nodes:
                 publisher.publish(output)
             else:
                 publisher.publish(msg)
-            if key == "motion_info":
+            if key == "motion_info" and writers:
                 data = value.get("data", {}) if isinstance(value, dict) else {}
                 motion_state = data.get("motion_state", {}).get("state")
                 gait = data.get("gait_state", {}).get("gait")
+                checked = False
                 for event, current in (("motion_state_changed", motion_state), ("gait_changed", gait)):
                     if current is None:
                         continue
                     previous = self._feedback_baseline.get(event)
                     self._feedback_baseline[event] = current
                     if previous is not None and current != previous:
+                        if not checked and self._writers(key, refresh=True) != writers:
+                            self._feedback_baseline.clear()
+                            return
+                        checked = True
                         self.publish_motion_event(event, previous=previous, current=current, confirmed=True)
-            if key in MONITORED_STREAMS:
-                self._update_monitor(key, dds=True)
+            if key in CHANGE_FIELDS:
+                self._update_monitor(key, writers)
         return callback
 
-    def _set_estop_subscription(self, msg_type, topic, callback, depth, durability):
-        from rclpy.qos import QoSProfile, ReliabilityPolicy
-        from rclpy.qos_event import SubscriptionEventCallbacks
+    def _close_history(self):
+        if self._history_node is not None:
+            self._history_node.destroy_node()
+            self._history_node = None
 
-        # Only the active subscription can forward data or liveliness during a handover.
-        def receive(msg):
-            if self._estop_sub is sub:
-                callback(msg)
+    def _read_estop_history(self, endpoints, writers):
+        from rclpy.node import Node
+        from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 
-        def liveliness(event):
-            if self._estop_sub is sub:
-                self._liveliness("hard_estop", event)
-
-        qos = QoSProfile(depth=depth, reliability=ReliabilityPolicy.RELIABLE, durability=durability)
-        sub = self.robot.create_subscription(msg_type, topic, receive, qos,
-                                             event_callbacks=SubscriptionEventCallbacks(liveliness=liveliness))
-        previous = getattr(self, "_estop_sub", None)
-        self._estop_sub, self._estop_durability = sub, durability
-        if previous is not None:
-            self.robot.destroy_subscription(previous)
-
-    def _sync_estop_qos(self, endpoints, writers):
-        from rclpy.qos import DurabilityPolicy
-
-        # Request history only when every discovered writer can provide it.
-        retained = DurabilityPolicy.TRANSIENT_LOCAL
-        offers_history = endpoints and all(
-            getattr(e, "qos_profile", None) and e.qos_profile.durability == retained for e in endpoints
-        )
-        durability = retained if offers_history else DurabilityPolicy.VOLATILE
-        if self._estop_durability == durability:
+        if self._sample_writers.get("hard_estop") or self._retained_estop is not None:
+            self._close_history()
             return
-        # A live sample already arrived. Rejoining would replay it on the raw port.
-        with self.lock:
-            if offers_history and self._sample_writers.get("hard_estop") == writers:
-                return
-        self._subscribe_estop(durability)
+        retained = DurabilityPolicy.TRANSIENT_LOCAL
+        if len(endpoints) != 1 or endpoints[0].qos_profile.durability != retained:
+            self._close_history()
+            return
+        # This temporary reader is never added to the shared executor. Only the
+        # timer takes its newest sample, whose original age is unknown.
+        if self._history_node is None:
+            node = Node("lynx_m20_hes_history", context=self.robot.context,
+                        enable_rosout=False, start_parameter_services=False)
+            qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE, durability=retained)
+            try:
+                live = self._readers["hard_estop"].live
+                self._history_sub = node.create_subscription(live.msg_type, self.streams["hard_estop"]["robot_topic"],
+                                                             lambda msg: None, qos)
+            except Exception:
+                node.destroy_node()
+                raise
+            self._history_node = node
+            return
+        sub = self._history_sub
+        with sub.handle:
+            pair = sub.handle.take_message(sub.msg_type, False)
+        if pair is not None:
+            self._close_history()
+            with self.lock:
+                self._retained_estop = writers, jsonable(pair[0])
 
-    def _writers(self, key: str, *, periodic=False) -> frozenset[bytes] | None:
-        # An empty set means no publishers. A failed lookup tells us nothing.
-        topic = self.streams[key]["robot_topic"]
+    def _writers(self, key: str, *, refresh=False, history=False) -> frozenset[bytes] | None:
+        # Read-only queries never rebind a subscription.
         try:
-            endpoints = self.robot.get_publishers_info_by_topic(topic)
+            endpoints = self.robot.get_publishers_info_by_topic(self.streams[key]["robot_topic"])
+            writers = frozenset(bytes(e.endpoint_gid) for e in endpoints)
+            if refresh:
+                self._readers[key].refresh(writers)
+            if history:
+                self._read_estop_history(endpoints, writers)
         except Exception:
             return None
-        writers = frozenset(bytes(e.endpoint_gid) for e in endpoints)
-        if periodic and key == "hard_estop":
-            self._sync_estop_qos(endpoints, writers)
         return writers
 
     def stream_observation(self, key: str) -> dict:
@@ -334,6 +384,9 @@ class M20Nodes:
                 status = "received"
                 if now - received >= STREAM_STALE_AFTER_S:
                     status = "last_known" if key == "hard_estop" else "stale"
+            elif key == "hard_estop" and writers and self._retained_estop and self._retained_estop[0] == writers:
+                received, source, sample = None, topic, self._retained_estop[1]
+                status = "last_known"
             else:
                 received = source = sample = None
                 status = "waiting_for_sample" if writers else "no_publisher"
@@ -359,31 +412,16 @@ class M20Nodes:
             result["last_event"] = self._last_motion_event
         return result
 
-    def _update_monitor(self, key, *, dds=False, periodic=False, report=None):
+    def _update_monitor(self, key, writers=None, *, periodic=False, report=None):
         if self._closed:
             return
         frame = None
         try:
-            with self.lock:
-                bound = self._sample_writers.get(key)
-            # A replacement HES writer may send its only sample between two ticks.
-            # Only continuous streams can wait for another sample after invalidation.
-            if dds and bound and key not in CHANGE_FIELDS:
-                return
-            writers = self._writers(key, periodic=periodic)
-            with self.lock:
-                if dds:
-                    self._sample_writers[key] = writers
-                elif writers is not None and bound != writers:
-                    self._sample_writers.pop(key, None)
-            if dds and bound != writers:
-                self._last_status.pop(key, None)
-            if periodic or key in CHANGE_FIELDS:
-                frame = self._observation(key, writers, report, display=True)
-                if not self._publish_monitor_frame(key, frame, periodic) and writers is not None:
-                    return frame
-            elif writers is not None:
-                return
+            if periodic:
+                writers = self._writers(key, refresh=True, history=key == "hard_estop")
+            frame = self._observation(key, writers, report, display=True)
+            if not self._publish_monitor_frame(key, frame, periodic) and writers is not None:
+                return frame
             error = "graph_error" if writers is None else None
         except Exception as exc:
             self._last_status.pop(key, None)
@@ -406,8 +444,11 @@ class M20Nodes:
         return True
 
     def _drain_status_changes(self):
+        writers = {}
         for key, report in self.native.take_status_changes():
-            self._update_monitor(key, report=report)
+            if key not in writers:
+                writers[key] = self._writers(key, refresh=True)
+            self._update_monitor(key, writers[key], report=report)
 
     def _publish_monitor_frames(self):
         self._drain_status_changes()
@@ -682,6 +723,7 @@ class M20Nodes:
                 self.native.close()
             finally:
                 try:
+                    self._close_history()
                     self.robot.destroy_node()
                 finally:
                     self.core.destroy_node()
@@ -715,9 +757,9 @@ class M20StatePlugin:
     def dispatch(self, action, args):
         name = args.get("_tool_name")
         if name in STATUS_SENSORS and action not in ("start", "stop"):
-            stream = self.nodes.streams[name]
-            return {"state": "ready" if action == "info" else "running", **stream, "raw_topic": stream["topic"],
-                    "topic_out": self._topic_out(name), **self.nodes.stream_observation(name)}
+            ports = self._topic_out(name)
+            return {"state": "ready" if action == "info" else "running", **ports[0], "topic_out": ports,
+                    "robot_topic": self.nodes.streams[name]["robot_topic"], **self.nodes.stream_observation(name)}
         if action in ("info", "start"):
             if output := self._topic_out(name):
                 return {"state": "running" if action == "start" else "ready", "topic_out": output}
@@ -850,8 +892,7 @@ class M20MotionEventsPlugin:
         topic_out = self._topic_out()
         result = {"state": "ready" if action == "info" else "running", **topic_out[0], "topic_out": topic_out}
         if action not in ("info", "start"):
-            result.update(raw_topic=topic_out[0]["topic"], monitor_topic=topic_out[1]["topic"],
-                          feedback=self.nodes.stream_observation("motion_info"))
+            result["feedback"] = self.nodes.stream_observation("motion_info")
         return result
 
 

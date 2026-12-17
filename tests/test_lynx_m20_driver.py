@@ -13,7 +13,7 @@ from contextlib import ExitStack
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -87,13 +87,24 @@ class M20MonitorTests(unittest.TestCase):
             "rclpy.serialization": Mock(serialize_message=lambda msg: json.loads(msg.data, parse_constant=self.fail)),
         }))
         context = SimpleNamespace(Queue=queue.Queue, Event=threading.Event, RawValue=lambda _, v: SimpleNamespace(value=v))
+        robot = sys.modules["rclpy.node"].Node.return_value
+        self.writers = robot.get_publishers_info_by_topic
+        self.connected = [SimpleNamespace(endpoint_gid=[1], qos_profile=SimpleNamespace(durability=0))]
+        self.writers.return_value = self.connected
+        self.receive = {}
+
+        def subscribe(kind, topic, callback, qos, **kwargs):
+            if "event_callbacks" in kwargs:
+                self.receive[topic] = callback
+            sub = SimpleNamespace(handle=MagicMock(), msg_type=kind, topic_name=topic, qos_profile=SimpleNamespace(depth=10))
+            sub.handle.take_message.return_value = None
+            return sub
+
+        robot.create_subscription.side_effect = subscribe
         with (patch("multiprocessing.get_context", return_value=context), patch("threading.Thread"),
               patch.object(Path, "is_file", return_value=True)):
             self.nodes = m20.M20Nodes({"model_variant": "pro"}, "test", Mock())
-        self.writers = self.nodes.robot.get_publishers_info_by_topic
-        self.connected = [SimpleNamespace(endpoint_gid=[1])]
-        self.writers.return_value = self.connected
-        self.receive = {c.args[1]: c.args[2] for c in self.nodes.robot.create_subscription.call_args_list}
+        self.writers.reset_mock()
         self.queues = {topic.removeprefix("/test/lynx_m20/"): q for q, topic, *_ in self.nodes.core._lanes}
         self.observe = self.nodes.stream_observation
 
@@ -140,6 +151,18 @@ class M20MonitorTests(unittest.TestCase):
         self.assertEqual(("no_publisher", None, None), (frame["data_status"], frame["source"], frame["sample"]))
         self.assertNotIn("hard_estop", self.nodes.snapshot())
 
+    def test_retained_estop_never_becomes_a_live_transition(self):
+        self.connected[0].qos_profile.durability = sys.modules["rclpy.qos"].DurabilityPolicy.TRANSIENT_LOCAL
+        self.report(HES=1)
+        self.nodes._publish_monitor_frames()
+        self.nodes._history_sub.handle.take_message.return_value = ({"value": 0}, {})
+        frame = self.nodes._publish_monitor_frames()["hard_estop"]
+        self.assertEqual(("basic_server:1002:6", {"value": 1}), (frame["source"], frame["sample"]))
+        self.clock.return_value += 4
+        frame = self.observe("hard_estop")
+        self.assertEqual(("last_known", None, {"value": 0}), (frame["data_status"], frame["sample_age_sec"], frame["sample"]))
+        self.assertTrue(self.queues["hard_estop"].empty())
+
     def test_tcp_batch_cannot_overtake_dds_while_processing_an_earlier_frame(self):
         native = self.nodes.native
         frames = protocol.encode_frame(1, 100, 100)
@@ -176,16 +199,21 @@ class M20MonitorTests(unittest.TestCase):
 
     def test_replaced_publisher_with_unchanged_count_needs_new_sample(self):
         self.receive["/HES_STATUS"]({"value": 1})
-        self.writers.return_value = [SimpleNamespace(endpoint_gid=[2])]
+        handle = self.nodes._readers["hard_estop"].live.handle
+        handle.take_message.side_effect = [({"value": 1}, {}), None]
+        self.writers.return_value = [SimpleNamespace(endpoint_gid=[2], qos_profile=SimpleNamespace(durability=0))]
         self.assertEqual("waiting_for_sample", self.observe("hard_estop")["data_status"])
+        self.receive["/HES_STATUS"]({"value": 1})
+        self.assertEqual(2, handle.take_message.call_count)
+        handle.take_message.side_effect = None
         self.nodes._publish_monitor_frames()
         self.assertIsNone(self.observe("hard_estop")["sample"])
         self.receive["/HES_STATUS"]({"value": 0})
         self.assertEqual({"value": 0}, self.observe("hard_estop")["sample"])
-        # A replacement writer can deliver its only retained sample before the next tick.
+        # A queued sample cannot be attributed to another writer between ticks.
         self.writers.return_value = self.connected
         self.receive["/HES_STATUS"]({"value": 0})
-        self.assertEqual("received", self.nodes._publish_monitor_frames()["hard_estop"]["data_status"])
+        self.assertEqual("waiting_for_sample", self.nodes._publish_monitor_frames()["hard_estop"]["data_status"])
 
     def test_liveliness_loss_invalidates_dds_without_poll_or_native_report(self):
         self.receive["/HES_STATUS"]({"value": 1})
@@ -193,19 +221,21 @@ class M20MonitorTests(unittest.TestCase):
         for delta in (-1, 1):
             sub.kwargs["event_callbacks"].liveliness(SimpleNamespace(alive_count_change=delta))
         self.assertEqual("waiting_for_sample", self.observe("hard_estop")["data_status"])
+        self.nodes._writers("hard_estop", refresh=True)
         self.receive["/HES_STATUS"]({"value": 1})
         self.assertEqual("received", self.observe("hard_estop")["data_status"])
         self.assertEqual(2, self.queues["monitor/hard_estop"].qsize())
 
     def test_native_changes_between_ticks_preserve_order(self):
         self.writers.return_value = []
-        frames = protocol.encode_frame(1, 100, 100)
+        frames = protocol.encode_frame(2, 1002, 5, {"GPS": {"FixQuality": 0}})
         for v in (0, 1, 1, 0):
             frames += protocol.encode_frame(2, 1002, 6, {"BasicStatus": {"HES": v, "Charge": v}})
-        self.nodes.native._tcp = Mock(recv=Mock(side_effect=[frames]))
+        self.nodes.native._tcp = Mock(recv=Mock(side_effect=[frames, protocol.encode_frame(1, 100, 100)]))
         self.nodes.native.request(100, 100)
         self.writers.assert_not_called()
         self.nodes._drain_status_changes()
+        self.assertEqual(["/HES_STATUS", "/CHARGE_STATUS"], [c.args[0] for c in self.writers.call_args_list])
         for key, field in (("hard_estop", "value"), ("charge_status", "state")):
             q = self.queues["monitor/" + key]
             self.assertEqual([0, 1, 0], [q.get_nowait()["sample"][field] for _ in range(q.qsize())])
@@ -285,7 +315,7 @@ class M20MonitorTests(unittest.TestCase):
         frame = self.queues["monitor/motion_events"].get_nowait()
         self.assertEqual("waiting_for_sample", frame["data_status"])
         self.assertIsNone(frame["sample"])
-        motion({"data": {"vel_x": 0}})
+        self.receive["/MOTION_INFO"]({"data": {"vel_x": 0}})
         self.assertEqual("received", self.observe("motion_info")["data_status"])
 
     def test_estop_reconnect_and_partial_reports(self):
@@ -302,6 +332,7 @@ class M20MonitorTests(unittest.TestCase):
         self.assertEqual({"value": 1}, self.nodes.snapshot()["hard_estop"])
         self.clock.return_value += 1
         self.writers.return_value = self.connected
+        self.nodes._publish_monitor_frames()
         self.report(Charge=1)
         self.report()
         self.assertEqual({"value": 1}, self.observe("hard_estop")["sample"])
@@ -364,6 +395,22 @@ class M20MonitorTests(unittest.TestCase):
             self.assertEqual("velocity", summary["action"])
             self.assertNotIn(field, summary)
 
+    def test_motion_first_graph_failure_and_reconnect_reset_event_baseline(self):
+        def motion(value):
+            self.receive["/MOTION_INFO"]({"data": {"motion_state": {"state": value}, "gait_state": {"gait": value}}})
+
+        self.writers.side_effect = RuntimeError("graph")
+        motion(0)
+        self.writers.side_effect = None
+        motion(1)
+        self.assertEqual("received", self.observe("motion_info")["data_status"])
+        self.writers.return_value = [SimpleNamespace(endpoint_gid=[2], qos_profile=SimpleNamespace(durability=0))]
+        self.nodes._publish_monitor_frames()
+        motion(3)
+        self.assertTrue(self.queues["motion_events"].empty())
+        motion(4)
+        self.assertEqual(2, self.queues["motion_events"].qsize())
+
     def test_motion_feedback_and_simultaneous_events_use_fifo(self):
         events = self.queues["motion_events"]
         motion = self.receive["/MOTION_INFO"]
@@ -384,6 +431,67 @@ class M20MonitorTests(unittest.TestCase):
             self.assertEqual((seq, name, 0), (event["seq"], event["event"], event["current"]))
             self.assertEqual({"event", "seq", "timestamp", "previous", "current", "confirmed"}, set(event))
         self.assertTrue(events.empty())
+
+
+@unittest.skipUnless(os.getenv("ROS_LOCALHOST_ONLY") == "1", "requires local ROS 2 loopback")
+class M20DDSQueueTests(unittest.TestCase):
+    def test_retained_history_and_queued_samples_do_not_become_live(self):
+        import rclpy
+        from rclpy.context import Context
+        from rclpy.executors import MultiThreadedExecutor
+        from rclpy.qos import DurabilityPolicy, QoSProfile
+        from std_msgs.msg import Int32, String
+
+        context = Context()
+        rclpy.init(context=context)
+        self.addCleanup(context.shutdown)
+        nodes = object.__new__(m20.M20Nodes)
+        robot = nodes.robot = rclpy.create_node("test_m20_queue", context=context)
+        self.addCleanup(robot.destroy_node)
+        nodes._history_node = nodes._retained_estop = None
+        self.addCleanup(nodes._close_history)
+        executor = MultiThreadedExecutor(num_threads=2, context=context)
+        executor.add_node(robot)
+        self.addCleanup(executor.shutdown)
+        key, topic = "hard_estop", f"/m20_test_{os.getpid()}/hes"
+        nodes.streams = {key: {"robot_topic": topic}}
+        nodes.lock, nodes._closed = threading.Lock(), False
+        nodes._received_at, nodes.values, nodes._sample_writers = {}, {}, {}
+        nodes._monitor_errors, nodes._last_status, nodes._monitor_publishers = {}, {}, {key: Mock()}
+        nodes.native = protocol.BasicServerClient({})
+        qos = QoSProfile(depth=10, durability=DurabilityPolicy.TRANSIENT_LOCAL)
+        writer = robot.create_publisher(Int32, topic, qos)
+        for value in (1, 0, 1, 0):
+            writer.publish(Int32(data=value))
+        raw = Mock()
+        callback = nodes._callback(key, raw, as_json=True, string_type=String)
+        nodes._readers = {key: m20._StreamReader(nodes, key, Int32, callback, QoSProfile(depth=10))}
+        nodes.native._remember({"PatrolDevice": {"Type": 1002, "Command": 6, "Items": {"BasicStatus": {"HES": 1}}}})
+
+        def spin(seconds):
+            end = time.monotonic() + seconds
+            while time.monotonic() < end:
+                executor.spin_once(timeout_sec=.02)
+
+        robot.create_timer(.05, nodes._publish_monitor_frames)
+        spin(.6)
+        self.assertEqual("basic_server:1002:6", nodes.stream_observation(key)["source"])
+        nodes.native.close()
+        frame = nodes.stream_observation(key)
+        self.assertEqual(("last_known", None, {"data": 0}), (frame["data_status"], frame["sample_age_sec"], frame["sample"]))
+        raw.publish.assert_not_called()
+        writer.publish(Int32(data=1))
+        time.sleep(.05)  # Let DDS queue the sample without spinning the executor.
+        robot.destroy_publisher(writer)
+        replacement = robot.create_publisher(Int32, topic, qos)
+        self.assertEqual("waiting_for_sample", nodes.stream_observation(key)["data_status"])
+        spin(.4)
+        self.assertEqual("waiting_for_sample", nodes.stream_observation(key)["data_status"])
+        raw.publish.assert_not_called()
+        for value in (1, 0, 1, 0):
+            replacement.publish(Int32(data=value))
+        spin(.3)
+        self.assertEqual([1, 0, 1, 0], [json.loads(c.args[0].data)["data"] for c in raw.publish.call_args_list])
 
 
 class LynxM20ContractTests(unittest.TestCase):
@@ -794,6 +902,7 @@ class LynxM20LidarDeploymentTests(unittest.TestCase):
     def test_motion_json_keeps_payload_and_normalizes_nonfinite_values(self):
         pub = Mock()
         self.nodes._feedback_baseline = {}
+        self.nodes._sample_writers = {}
         self.nodes._update_monitor = Mock()
         receive = self.nodes._callback("motion_info", pub, as_json=True, string_type=SimpleNamespace)
         for load in (0.0, 6.25):

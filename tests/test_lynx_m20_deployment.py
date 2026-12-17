@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 import yaml
 
@@ -136,7 +136,8 @@ class RuntimeIntegrationTests(unittest.TestCase):
         for variant in ("standard", "pro"):
             with self.subTest(variant=variant):
                 robot, core, native = Mock(), Mock(), Mock(host="10.21.31.103")
-                robot.create_subscription.side_effect = lambda *args, **kwargs: object()
+                robot.create_subscription.return_value = MagicMock()
+                robot.create_subscription.return_value.handle.take_message.return_value = None
                 robot.get_publishers_info_by_topic.return_value = []
                 native.status_report.return_value = None
                 native.take_status_changes.return_value = ()
@@ -165,16 +166,12 @@ class RuntimeIntegrationTests(unittest.TestCase):
                         self.assertEqual(policies.ReliabilityPolicy.RELIABLE, qos["/HES_STATUS"].reliability)
                         durability = policies.DurabilityPolicy
                         self.assertEqual(durability.VOLATILE, qos["/HES_STATUS"].durability)
-                        old = next(c for c in robot.create_subscription.call_args_list if c.args[1] == "/HES_STATUS")
-                        for offered in (durability.TRANSIENT_LOCAL, durability.VOLATILE):
-                            writer = SimpleNamespace(endpoint_gid=[1], qos_profile=SimpleNamespace(durability=offered))
-                            robot.get_publishers_info_by_topic.return_value = [writer]
-                            nodes._publish_monitor_frames()
-                            sub = robot.create_subscription.call_args
-                            self.assertEqual(("/HES_STATUS", offered), (sub.args[1], sub.args[3].durability))
-                            old.args[2]({"value": 1})
-                            self.assertNotIn("hard_estop", nodes.values)
-                            old = sub
+                        writer = SimpleNamespace(endpoint_gid=[1], qos_profile=SimpleNamespace(durability=durability.TRANSIENT_LOCAL))
+                        robot.get_publishers_info_by_topic.return_value = [writer]
+                        nodes._publish_monitor_frames()
+                        live, history = [c.args[3] for c in robot.create_subscription.call_args_list if c.args[1] == "/HES_STATUS"][-2:]
+                        self.assertEqual((10, durability.VOLATILE), (live.depth, live.durability))
+                        self.assertEqual((1, durability.TRANSIENT_LOCAL), (history.depth, history.durability))
                         robot.get_publishers_info_by_topic.return_value = []
                         self.assertEqual(policies.ReliabilityPolicy.BEST_EFFORT, qos["/GPS"].reliability)
                         # Exercise every actually registered Card for each model,
