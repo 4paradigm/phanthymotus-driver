@@ -6,7 +6,7 @@ hardware_model: "as2w"
 image_name: as2w
 port: 15709
 mcp_url: "http://localhost:15709/mcp"
-description: "Unitree As2W — 轮足运动、特技、语音、视频、RGB 灯、SLAM 空间动作、状态感知与雷达"
+description: "Unitree As2W — 轮足运动、特技、语音、视频、RGB 灯、SLAM 空间动作、状态感知、雷达与可选的地形感知（负障碍检测）"
 build_context_extras:
   - ../../common
 cards:
@@ -18,6 +18,8 @@ cards:
   - { name: speaker, type: actuator }
   - { name: led, type: actuator }
   - { name: camera, type: sensor }
+  # Optional card, registered at runtime when plugins.traversability.enabled is true.
+  - { name: traversability, type: actuator }
   - { name: vision_capture, type: actuator }
   - { name: controlled_spatial, type: actuator }
   - { name: slam_mapping, type: sensor }

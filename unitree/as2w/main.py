@@ -151,6 +151,12 @@ class Bundle:
         if dds_ready and p.get("speaker", {}).get("enabled", True): self.plugins.append(SpeakerPlugin(p.get("speaker", {}), namespace, executor, interface))
         if p.get("led", {}).get("enabled", True): self.plugins.append(LedPlugin(p.get("led", {}), namespace, executor, proxy))
         if dds_ready and p.get("camera", {}).get("enabled", True): self.plugins.append(CameraPlugin(p.get("camera", {}), namespace, executor, interface))
+        traversability_cfg = p.get("traversability", {})
+        if traversability_cfg.get("enabled", False):
+            from common.traversability.plugin import TraversabilityPlugin
+            self.plugins.append(TraversabilityPlugin(
+                traversability_cfg, namespace, executor,
+                declarations=cfg.get("traversability_camera_info", ())))
         if dds_ready and p.get("vision_capture", {}).get("enabled", False):
             from vision_capture import VisionCapturePlugin
             self.plugins.append(VisionCapturePlugin(
@@ -329,6 +335,8 @@ def handler(bundle):
                     "type": "text", "text": json.dumps(call_result)}]}
                 if isinstance(call_result, dict):
                     action_id = call_result.get("action_id")
+                    if params.get("name") == "traversability" and "error" in call_result:
+                        result["isError"] = True
             else:
                 respond({"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": f"Method not found: {method}"}}); return
             try:
