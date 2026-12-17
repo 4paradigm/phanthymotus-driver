@@ -580,6 +580,10 @@ and the raw `pose` query. Use the following names for new workflows.
   start, on tag operations and before navigation. It does not infer a map from a
   requested prefix or an old tag file. Unscoped legacy tags remain under
   `active` and are not silently moved to the current map.
+- `list_maps` puts `active_map`, `map_count` and `map_summary` before full
+  `maps` and `data` details. Successful lists omit duplicate raw command output.
+  After a successful stop command, `map_name`, `saved` and `activated` report
+  the verified result; null means unknown, not a confirmed failure.
 - `start_mapping` snapshots valid maps. `stop_mapping` returns `new_maps` and
   `active_map`. With `no_activate=true` the previous map should remain active.
   If activation or the newly saved map cannot be verified, check `list_maps` and

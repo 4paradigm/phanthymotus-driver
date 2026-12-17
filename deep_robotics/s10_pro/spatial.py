@@ -395,7 +395,16 @@ class S10ControlledSpatialPlugin:
                 data = result.get("data")
                 if not isinstance(data, dict) or not isinstance(data.get("maps"), list):
                     return {"ok": False, "code": "INVALID_JSON_OUTPUT", "error": "missing map list"}
-                result.update(maps=data["maps"], active_map=self._active_map(data))
+                active = self._active_map(data)
+                valid = self._valid_maps(data)
+                names = sorted({entry["name"] for entry in data["maps"] if isinstance(entry, dict)
+                                and isinstance(entry.get("name"), str) and entry["name"]},
+                               key=lambda name: (name != active, name not in valid, name))
+                summary = [{"name": name, "status": "当前使用" if name == active else
+                            "已保存" if name in valid else "未验证"} for name in names]
+                return {"ok": True, "active_map": active, "map_count": len(names),
+                        "map_summary": summary, "maps": data["maps"], "data": data,
+                        "mode": result.get("mode"), "exit_code": result.get("exit_code")}
             return result
         if action == "map_disk":
             return self._run_drmap(["map", "disk"])
@@ -501,18 +510,22 @@ class S10ControlledSpatialPlugin:
             if result.get("ok"):
                 before, self._mapping_before = self._mapping_before, None
                 after = self._map_inventory()
-                result["active_map"] = self._active_map(after)
+                active = self._active_map(after)
                 old_maps, previous, no_activate = before or (set(), None, False)
                 created = sorted(self._valid_maps(after) - old_maps) if after and before else []
-                result["new_maps"] = created
+                name = created[0] if len(created) == 1 else None
+                result = {"map_name": name, "saved": True if name else None,
+                          "activated": active == name if name and active else None,
+                          "active_map": active, "new_maps": created}
                 if len(created) != 1:
                     result.update(ok=False, code="MAP_NOT_VERIFIED",
-                                  error="mapping stopped, check list_maps for the saved map before continuing")
-                elif result["active_map"] != (previous if no_activate else created[0]):
+                                  error="建图已停止，未能确认唯一新地图，请执行 list_maps 核对")
+                elif active != (previous if no_activate else name):
                     result.update(ok=False, code="MAP_NOT_VERIFIED",
-                                  error="map created but the active map differs from the expected map")
+                                  error="新地图已保存，但当前地图与预期不符，请执行 list_maps 核对")
                 else:
-                    result.update(status="stopped", map_name=created[0])
+                    result.update(ok=True, status="stopped",
+                                  message="地图已保存，未请求激活" if no_activate else "地图已保存并激活")
             return result
         return None
 

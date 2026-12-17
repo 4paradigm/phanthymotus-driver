@@ -1861,6 +1861,24 @@ def test_controlled_spatial_tianyi_menu_and_legacy_aliases(spatial_card):
     assert card.dispatch("get_pose", {})["code"] == "MAPPING_ACTIVE"
     stop = card.dispatch("stop_mapping", {"confirm": True})
     assert stop["status"] == "stopped" and stop["map_name"] == "survey-1234"
+    assert stop["saved"] is True and stop["activated"] is False
+
+
+def test_spatial_map_summary_precedes_details(spatial_card, monkeypatch):
+    card = spatial_card()
+    inventory = {"active_map": "old", "maps": [{"name": "old", "is_valid": True, "is_active": True}]}
+    monkeypatch.setattr(card, "_run_drmap", lambda *args: {"ok": True, "data": inventory, "stdout": "x" * 5000})
+    assert card.dispatch("start_mapping", {"confirm": True})["ok"]
+    inventory["maps"][0]["is_active"] = False
+    inventory["active_map"] = "survey-1234"
+    inventory["maps"].append({"name": "survey-1234", "is_valid": True, "is_active": True})
+    stop = card.dispatch("stop_mapping", {"confirm": True})
+    assert stop["ok"] and stop["saved"] and stop["activated"] and "stdout" not in stop
+    listed = card.dispatch("list_maps", {})
+    assert listed["map_count"] == 2 and "stdout" not in listed
+    assert listed["map_summary"] == [{"name": "survey-1234", "status": "当前使用"},
+                                     {"name": "old", "status": "已保存"}]
+    assert list(listed).index("map_summary") < list(listed).index("maps")
 
 
 def test_controlled_spatial_pose_and_relative_tags(spatial_card):
