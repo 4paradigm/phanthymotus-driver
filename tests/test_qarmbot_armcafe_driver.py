@@ -170,7 +170,7 @@ def test_driver_yaml_and_tool_schemas_contract():
 
     # coffee_ops schema contract.
     ops_schema = tools["coffee_ops"]["inputSchema"]
-    assert ops_schema["x-is-dangerous"] is True
+    assert "x-is-dangerous" not in ops_schema
     assert ops_schema["x-resource"] == ["coffee_machine"]
     assert ops_schema["x-completion"] == {"actions": ["try_make"], "timeout": 630}
     assert ops_schema["properties"]["order_timeout_s"]["maximum"] == 600.0
@@ -1245,10 +1245,11 @@ def test_price_overrides_config_only_and_blank_replay_safety(monkeypatch):
             "coffee_ops",
             {"action": "set_price", "goods_name": "拿铁", "price": 2.5, "ops_password": "ops_pw"},
         )
-        bundle.dispatch(
+        price_change = bundle.dispatch(
             "coffee_ops",
             {"action": "set_price", "goods_name": "102", "price": 5.5, "ops_password": "ops_pw"},
         )
+        assert price_change["price"] == 5.5
         assert bundle.dispatch("coffee_ops", {"action": "prices_list"})["overrides"] == {
             "by_id": {"102": 5.5},
             "by_name": {"拿铁": 2.5},
@@ -2189,3 +2190,32 @@ def test_stop_racing_inflight_make_and_try_make_emits_cancelled():
     assert done.wait(timeout=2.0)
     assert completions[-1][1] == "cancelled"
     assert coffee._order_in_progress is False
+
+def test_price_overrides_survive_restart_and_failed_write(tmp_path, monkeypatch):
+    monkeypatch.setenv("ARMCAFE_PRICES_DIR", str(tmp_path))
+    monkeypatch.setenv("ARMCAFE_PRICE_OVERRIDES_JSON", '{"拿铁": 5}')
+
+    def plugin():
+        return CoffeePlugin({"coffee": {"ops_password": "ops_pw"}})
+
+    first = plugin()
+    bundle = DriverBundle([first])
+    result = bundle.dispatch("coffee_ops", {
+        "action": "set_price", "goods_name": "拿铁", "price": 2.5, "ops_password": "ops_pw",
+    })
+    assert result["persisted"] is True
+    bundle.dispatch("coffee_ops", {
+        "action": "set_price", "goods_name": "101", "price": 4, "ops_password": "ops_pw",
+    })
+    assert plugin().price_overrides_snapshot()["by_id"] == {"101": 4}
+    assert plugin().price_overrides_snapshot()["by_name"] == {"拿铁": 2.5}
+    with monkeypatch.context() as patch:
+        def fail_replace(*args):
+            raise OSError("disk write failed")
+        patch.setattr(Path, "replace", fail_replace)
+        with pytest.raises(ValueError, match="persist"):
+            first.set_price_override("拿铁", 3)
+        assert first.price_overrides_snapshot()["by_name"] == {"拿铁": 2.5}
+    assert plugin().price_overrides_snapshot()["by_name"] == {"拿铁": 2.5}
+    bundle.dispatch("coffee_ops", {"action": "clear_price", "ops_password": "ops_pw"})
+    assert plugin().price_overrides_snapshot()["count"] == 0

@@ -7,9 +7,11 @@ import hmac
 import json
 import math
 import os
+import tempfile
 import threading
 import time
 import uuid
+from pathlib import Path
 from typing import Any, Callable, Iterator
 
 from common.snapshot_archive import AdmittedAction, CompletionGate, acp_notify
@@ -78,6 +80,7 @@ def _is_printable(item: dict[str, Any]) -> bool:
 
 
 def _material_availability(row: dict[str, Any]) -> str:
+    # 10 uses quantity, 20 counts uses, and 30 reports a sensor state.
     if str(row.get("countWay")) == "30":
         signal = row.get("cupStatus")
         if str(signal) == "1":
@@ -106,6 +109,7 @@ def _drink_availability(
         unknown.append("Machine operating state unknown")
 
     kind = item.get("name")
+    # Rules reflect the deployed ArmCafe menu and material codes.
     # Older menu responses can omit the vendor recipe type.
     display_name = str(item.get("nameCn") or item.get("goodsName") or "")
     needs_syrup = "syrup" in str(kind) or any(word in display_name for word in ("玫瑰", "榛果"))
@@ -117,12 +121,12 @@ def _drink_availability(
     if kind in _MILK_TYPES or ("拿铁" in display_name or display_name in ("卡布奇诺", "澳白咖啡")):
         required.append("milk")
     elif kind not in _COFFEE_TYPES and "美式" not in display_name:
-        unknown.append("Recipe type unknown")
+        unknown.append(f"Unsupported recipe type: {str(kind or 'missing')[:80]}")
     if needs_syrup or syrup:
         if syrup in ({"syrup1"}, {"syrup2"}):
             required.extend(syrup)
         else:
-            unknown.append("Syrup mapping unknown")
+            unknown.append("Syrup mapping unknown (check materialLabels.syrup)")
     for code in required:
         status = materials.get(code, "unknown")
         if status == "unavailable":
@@ -206,11 +210,18 @@ class CoffeePlugin:
         self._price_overrides_by_id: dict[int, float] = {}
         self._price_overrides_by_name: dict[str, float] = {}
 
-        raw_overrides = os.environ.get("ARMCAFE_PRICE_OVERRIDES_JSON")
-        if raw_overrides is None or not str(raw_overrides).strip():
-            raw_overrides = cfg.get("price_overrides_json", "")
-        if raw_overrides is not None and str(raw_overrides).strip():
-            self._apply_price_overrides_json(raw_overrides)
+        prices_dir = os.environ.get("ARMCAFE_PRICES_DIR", "").strip()
+        self._prices_file = Path(prices_dir) / "armcafe.json" if prices_dir else None
+        raw_overrides = os.environ.get("ARMCAFE_PRICE_OVERRIDES_JSON", "").strip() or cfg.get("price_overrides_json", "")
+        if self._prices_file is not None:
+            try:
+                raw_overrides = json.loads(self._prices_file.read_text(encoding="utf-8"))
+            except FileNotFoundError:
+                pass  # Only a missing file permits using the startup defaults.
+            else:
+                if not isinstance(raw_overrides, dict):
+                    raise ValueError("Persisted ArmCafe prices must be a JSON object")
+        self._apply_price_overrides_json(raw_overrides)
 
         env_ops_pwd = os.environ.get("ARMCAFE_OPS_PASSWORD")
         raw_ops_pwd = env_ops_pwd if (env_ops_pwd is not None and env_ops_pwd.strip()) else cfg.get("ops_password", "")
@@ -812,38 +823,69 @@ class CoffeePlugin:
     def price_overrides_snapshot(self) -> dict[str, Any]:
         return self._price_overrides_snapshot()
 
+    def _save_price_overrides(self, by_id: dict[int, float], by_name: dict[str, float]) -> None:
+        """Persist under the caller's lock before replacing the active overrides."""
+        path = self._prices_file
+        if path is not None:
+            temporary = None
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                with tempfile.NamedTemporaryFile(
+                    mode="w", encoding="utf-8", dir=path.parent, prefix=".armcafe-", delete=False,
+                ) as f:
+                    temporary = Path(f.name)
+                    json.dump({**{str(key): price for key, price in by_id.items()}, **by_name}, f, ensure_ascii=False)
+                    f.flush()
+                    os.fsync(f.fileno())
+                temporary.replace(path)
+            except OSError as exc:
+                raise ValueError("Could not persist ArmCafe price changes") from exc
+            finally:
+                if temporary is not None:
+                    temporary.unlink(missing_ok=True)
+        self._price_overrides_by_id = by_id
+        self._price_overrides_by_name = by_name
+
     def set_price_override(self, goods_name_or_id: Any, raw_price: Any) -> dict[str, Any]:
         key = str(goods_name_or_id or "").strip()
         if not key:
             raise ValueError("goods_name is required")
         price = self._parse_override_price(raw_price)
         with self._lock:
+            by_id = self._price_overrides_by_id.copy()
+            by_name = self._price_overrides_by_name.copy()
             if key.isdigit() and int(key) >= 1:
-                self._price_overrides_by_id[int(key)] = price
+                by_id[int(key)] = price
             else:
-                self._price_overrides_by_name[key] = price
+                by_name[key] = price
+            self._save_price_overrides(by_id, by_name)
+            result = {"key": key, "price": price, "overrides": self._price_overrides_snapshot(),
+                      "persisted": self._prices_file is not None}
         self._publish_menu(self._menu_payload()["menu"])
         self._menu_changed()
-        return {"key": key, "price": price, "overrides": self._price_overrides_snapshot()}
+        return result
 
     def clear_price_override(self, goods_name_or_id: Any = None) -> dict[str, Any]:
         key = str(goods_name_or_id or "").strip()
         with self._lock:
+            by_id = self._price_overrides_by_id.copy()
+            by_name = self._price_overrides_by_name.copy()
             if not key:
-                removed = bool(self._price_overrides_by_id or self._price_overrides_by_name)
-                self._price_overrides_by_id.clear()
-                self._price_overrides_by_name.clear()
-                cleared = "all"
+                removed = bool(by_id or by_name)
+                by_id.clear()
+                by_name.clear()
             elif key.isdigit() and int(key) >= 1:
-                removed = self._price_overrides_by_id.pop(int(key), None) is not None
-                cleared = key
+                removed = by_id.pop(int(key), None) is not None
             else:
-                removed = self._price_overrides_by_name.pop(key, None) is not None
-                cleared = key
+                removed = by_name.pop(key, None) is not None
+            if removed or not key:
+                self._save_price_overrides(by_id, by_name)
+            result = {"cleared": key or "all", "removed": removed,
+                      "overrides": self._price_overrides_snapshot(), "persisted": self._prices_file is not None}
         if removed:
             self._publish_menu(self._menu_payload()["menu"])
             self._menu_changed()
-        return {"cleared": cleared, "removed": removed, "overrides": self._price_overrides_snapshot()}
+        return result
 
     def start_try_make(self, args: dict[str, Any]) -> dict[str, Any]:
         return self._start_try_make(args)

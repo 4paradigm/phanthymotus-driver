@@ -548,7 +548,6 @@ def build_coffee_tools(
         },
     )
     ops_schema["x-resource"] = ["coffee_machine"]
-    ops_schema["x-is-dangerous"] = True
     ops_schema["x-completion"] = {"actions": ["try_make"], "timeout": int(order_timeout_s) + 30}
     coffee_ops_tool = tool(
         "coffee_ops",
