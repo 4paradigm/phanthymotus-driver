@@ -51,10 +51,12 @@ try:
     from .domain_bridge import BridgePublisher, CoreBridge
     from .skill_state import TOPIC as SKILL_STATE_TOPIC, SkillStateSubscriber
     from . import cameras as a3_cameras
+    from . import face_play as a3_face
 except ImportError:  # main.py loads this module as a top-level file in the image
     from domain_bridge import BridgePublisher, CoreBridge
     from skill_state import TOPIC as SKILL_STATE_TOPIC, SkillStateSubscriber
     import cameras as a3_cameras
+    import face_play as a3_face
 
 
 def _core_topic(namespace: str, suffix: str) -> str:
@@ -5355,7 +5357,6 @@ class FacePlayPlugin:
     _STYLES = {"style_anthropomorphic": "拟人风", "style_tech": "科技风"}
 
     def __init__(self, nodes):
-        from face_play import FaceArbiter, SkillPilotFaceScreen
         self.nodes = nodes
         config = nodes.config.get("plugins", {}).get("face_play") or {}
         idle_e_path, idle_hold = config.get("idle_e_path") or None, config.get("idle_hold", False)
@@ -5363,8 +5364,8 @@ class FacePlayPlugin:
                  "plugins.face_play.idle_e_path 必须是字符串")
         _require(isinstance(idle_hold, bool) and (idle_e_path or not idle_hold),
                  "plugins.face_play.idle_hold 是布尔值，打开时需要 idle_e_path")
-        self.arbiter = FaceArbiter(
-            SkillPilotFaceScreen(nodes.rpc, idle_e_path, idle_hold, transitions=self._transitions_of),
+        self.arbiter = a3_face.FaceArbiter(
+            a3_face.SkillPilotFaceScreen(nodes.rpc, idle_e_path, idle_hold, transitions=self._transitions_of),
             config.get("effects"),
             standing=lambda: _motion_gate(nodes.rpc, "face_play") is None,
             duration_of=self._duration_of)
@@ -5379,8 +5380,12 @@ class FacePlayPlugin:
 
     @classmethod
     def _is_transition_clip(cls, path):
-        """``<源>_to_<目标>_NN``（以及 v5 的 ``_in`` / ``_out_NN``）：切换动画片段，
-        不进下拉框和 list。"""
+        """``<源>_to_<目标>_NN``：切换动画片段，不进下拉框和 list。
+
+        ``_in`` / ``_out_NN`` 是 v5 生成脚本留下的进出场片段 —— 生成脚本已经是 v6，
+        但跑过 v5 的机器上这些资源还在表情库里，一样要挡掉（见
+        FacePlayWiringTests.TRANSITION_CATALOG）。
+        """
         return bool(cls._TRANSITION_CLIP.search(os.path.basename(os.path.dirname(path))))
 
     def _transitions_of(self, current, target):
@@ -5389,14 +5394,13 @@ class FacePlayPlugin:
         两张脸要在同一目录下；片段时长取表情库时长减去末尾静止尾巴。表情库还没读到、
         或没有过渡段时返回 None，屏幕直接硬切。
         """
-        from face_play import SkillPilotFaceScreen
         by_path = {e["path"]: e for e in self._emoticons}
         me = by_path.get(current)
         parent = os.path.dirname(os.path.dirname(current))
         if not me or not me["duration_ms"] or os.path.dirname(os.path.dirname(target)) != parent:
             return None
         src, dst = os.path.basename(os.path.dirname(current)), os.path.basename(os.path.dirname(target))
-        tail = SkillPilotFaceScreen.TRANSITION_TAIL_SEC
+        tail = a3_face.SkillPilotFaceScreen.TRANSITION_TAIL_SEC
         bridges = []
         while True:
             e = by_path.get(f"{parent}/{src}_to_{dst}_{len(bridges):02d}/{os.path.basename(current)}")
@@ -5431,6 +5435,9 @@ class FacePlayPlugin:
         # 表情显示在头部屏幕上 —— 与 head_control 同一 head 通道。
         schema["x-resource"] = "head"
         schema["x-completion"] = {"actions": ["play"], "timeout": self.PLAY_TIMEOUT_S}
+        # `effect` 故意不进 action 枚举和 x-action-params：状态表情由框架按钩子发，
+        # 大模型不该直接点（agent-core 的 hooks.register 不校验枚举，README_dev §System
+        # Hooks 的范例也是这个 action 名）。G1 的 led.state 反过来是要给大模型用的，所以它申报。
         schema["x-hooks"] = {hook: {"action": "effect", "params": {"hook_id": hook}}
                              for hook in self.arbiter.HOOKS}
         return tool("face_play", "actuator", "头部屏幕表情：从机器人表情库选表情播放 / 停止，可按 agent "
@@ -5458,8 +5465,6 @@ class FacePlayPlugin:
         （disable_builtin_voice）会让原厂 agent 清掉 440 优先级的表情；这里在它之后播。原厂 agent 清屏是异步的，
         万一晚于这里，由看门狗补回。
         """
-        from face_play import FaceWatchdog, HeartbeatSubscriber
-
         def show_idle():
             for _ in range(12):   # MDU 可能还没起来：每 5 s 重试，最多 1 分钟
                 try:
@@ -5470,8 +5475,8 @@ class FacePlayPlugin:
                     time.sleep(5)
         threading.Thread(target=show_idle, daemon=True, name="face-idle").start()
         try:
-            watchdog = FaceWatchdog(self.arbiter)
-            self._heartbeat = HeartbeatSubscriber(self.nodes.rpc.mdu_port, watchdog.on_priority)
+            watchdog = a3_face.FaceWatchdog(self.arbiter)
+            self._heartbeat = a3_face.HeartbeatSubscriber(self.nodes.rpc.mdu_port, watchdog.on_priority)
             self._heartbeat.start()
             self.watchdog = watchdog
         except Exception as exc:   # 缺 paho-mqtt 等：只少了看门狗
@@ -5535,8 +5540,7 @@ class FacePlayPlugin:
         _acp_notify(action_id, "completed", result, "face_play")
 
     def _play(self, args):
-        from face_play import repeat_arg
-        repeat = repeat_arg(args.get("repeat", 1))
+        repeat = a3_face.repeat_arg(args.get("repeat", 1))
         expression = str(args.get("expression") or "").strip()
         e_path = str(args.get("e_path") or "").strip()
         _require(expression or e_path, "需要 expression（list 返回的 ID）或 e_path")

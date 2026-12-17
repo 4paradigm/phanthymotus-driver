@@ -242,7 +242,7 @@ class FaceArbiter:
         self._effects = self.parse_effects(effects)
         self._standing = standing
         self._clock = clock
-        self._schedule = schedule or self._start_timer
+        self._schedule = schedule or _start_timer
         self._duration_of = duration_of   # 表情文件 → 一遍的秒数（表情库）；未知为 None
         self.error_hold_sec = self.ERROR_HOLD_SEC
         self._lock = threading.Lock()
@@ -257,18 +257,6 @@ class FaceArbiter:
         self._speaking = False            # on_speaking 之后、这句话说完之前
         self._single: tuple[str, float] | None = None   # 屏上单次表情 (文件, 预计播完时刻)
         self.skipped = 0
-
-    @staticmethod
-    def _start_timer(delay: float, callback: Callable[[], None]) -> None:
-        """后台定时器；RPC 失败只记日志，不能把异常留在 timer 线程里。"""
-        def fire():
-            try:
-                callback()
-            except Exception as exc:
-                print(f"[face_play] scheduled release failed: {exc}", flush=True)
-        timer = threading.Timer(delay, fire)
-        timer.daemon = True
-        timer.start()
 
     @classmethod
     def parse_effects(cls, effects) -> dict:
@@ -385,7 +373,7 @@ class FaceArbiter:
             return {"showing": self.showing, "loop": self.screen.loop, "skipped": self.skipped,
                     "manual": self._clock() < self._manual_until}
 
-    # -- 以下在锁内调用 -----------------------------------------------------------
+    # -- 定时器回调：自己拿锁，不能从持锁的代码里调 ---------------------------------
 
     def _error_expired(self, seq: int) -> dict:
         """报错保持窗口到期：屏幕还是这次报错就交回空闲画面。
@@ -410,6 +398,8 @@ class FaceArbiter:
             if seq != self.show_seq or self.showing is None:
                 return {"state": "skipped"}
             return self._release()
+
+    # -- 以下在锁内调用（_lock 是 Lock 不是 RLock：这些里面不能再拿锁）-----------------
 
     def _expire_after(self, e_path: str, repeat: int, lead: float = 0.0) -> None:
         """有限遍数的表情播完交回。``lead``：目标脸开播前的过渡片段时长。"""
