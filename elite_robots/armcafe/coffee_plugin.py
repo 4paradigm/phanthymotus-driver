@@ -319,6 +319,8 @@ class CoffeePlugin:
         if self._notify is not None:
             self._notify(action_id, status, result)
             return
+        # require_ca_cert=True enforces HTTPS + CERT_REQUIRED against AGENT_CORE_CA_CERT
+        # with check_hostname=False because Agent Core's self-signed cert has no SAN (README_dev.md).
         acp_notify(
             action_id,
             status,
@@ -344,18 +346,20 @@ class CoffeePlugin:
         while not stop_event.is_set():
             if self.client.configured:
                 try:
-                    self._refresh_state()
+                    self._refresh_state(stop_event=stop_event)
                 except Exception as exc:
-                    self._log_error_transition("_last_state_log_err", "state poll", self._format_cloud_error(exc))
+                    if not stop_event.is_set():
+                        self._log_error_transition("_last_state_log_err", "state poll", self._format_cloud_error(exc))
             stop_event.wait(self._poll_interval_s)
 
     def _menu_poll_loop(self, stop_event: threading.Event) -> None:
         while not stop_event.is_set():
             if self.client.configured:
                 try:
-                    self._refresh_menu()
+                    self._refresh_menu(stop_event=stop_event)
                 except Exception as exc:
-                    self._log_error_transition("_last_menu_log_err", "menu poll", self._format_cloud_error(exc))
+                    if not stop_event.is_set():
+                        self._log_error_transition("_last_menu_log_err", "menu poll", self._format_cloud_error(exc))
             stop_event.wait(self._menu_poll_interval_s)
 
     def _publish_json(self, publisher: Any, payload: dict[str, Any]) -> None:
@@ -397,18 +401,25 @@ class CoffeePlugin:
         *,
         corp_uuid: str | None = None,
         equipment_id: int | None = None,
+        stop_event: threading.Event | None = None,
     ) -> dict[str, Any]:
         if self.client.configured:
             try:
                 busy = self.client.is_busy(corp_uuid=corp_uuid, equipment_id=equipment_id)
+                if stop_event is not None and stop_event.is_set():
+                    return self._state_payload()
                 with self._lock:
                     self._last_busy = busy
                 self._log_error_transition("_last_state_log_err", "state poll", None)
             except Exception as exc:
+                if stop_event is not None and stop_event.is_set():
+                    return self._state_payload()
                 err_label = self._format_cloud_error(exc)
                 with self._lock:
                     self._last_busy = self._unknown_busy_state(exc)
                 self._log_error_transition("_last_state_log_err", "state poll", err_label)
+        if stop_event is not None and stop_event.is_set():
+            return self._state_payload()
         payload = self._state_payload()
         self._publish_json(self._state_publisher, payload)
         return payload
@@ -419,6 +430,7 @@ class CoffeePlugin:
         corp_uuid: str | None = None,
         equipment_id: int | None = None,
         state: int = 1,
+        stop_event: threading.Event | None = None,
     ) -> dict[str, Any]:
         if self.client.configured:
             try:
@@ -427,16 +439,22 @@ class CoffeePlugin:
                     equipment_id=equipment_id,
                     state=int(state),
                 )
+                if stop_event is not None and stop_event.is_set():
+                    return self._menu_payload()
                 with self._lock:
                     self._last_menu = list(items)
                     self._last_menu_state_filter = int(state)
                     self._last_menu_error = None
                 self._log_error_transition("_last_menu_log_err", "menu poll", None)
             except Exception as exc:
+                if stop_event is not None and stop_event.is_set():
+                    return self._menu_payload()
                 err_label = self._format_cloud_error(exc)
                 with self._lock:
                     self._last_menu_error = err_label
                 self._log_error_transition("_last_menu_log_err", "menu poll", err_label)
+        if stop_event is not None and stop_event.is_set():
+            return self._menu_payload()
         payload = self._menu_payload()
         self._publish_json(self._menu_publisher, payload)
         return payload
@@ -754,11 +772,14 @@ class CoffeePlugin:
 
             def worker() -> None:
                 deadline = time.time() + timeout_s
-                final_status = "completed"
+                final_status = "error"
                 error_msg = ""
                 otd_states = dict(order_record["otd_states"])
                 try:
-                    if otd_uuids:
+                    if not otd_uuids:
+                        final_status = "error"
+                        error_msg = "order response missing otdUUID"
+                    else:
                         last_poll_error = ""
                         while not self._order_shutdown_event.is_set():
                             all_done = True
@@ -1045,6 +1066,8 @@ class CoffeePlugin:
         if tool_name not in ("coffee_state", "coffee_menu", "coffee_maker", "coffee_ops"):
             return None
         if action == "config":
+            if tool_name != "coffee_state":
+                raise ValueError(f"action='config' is only supported on coffee_state, not {tool_name}")
             if "base_url" in args and str(args.get("base_url") or "").strip():
                 raise ValueError("base_url can only be configured via ARMCAFE_API_BASE_URL environment variable")
             has_cfg_keys = any(k in args for k in _CONFIG_KEYS)

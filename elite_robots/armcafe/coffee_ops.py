@@ -12,7 +12,9 @@ else:
 if TYPE_CHECKING:
     from .coffee_plugin import CoffeePlugin
 
-# Device operations that physically cut power, stop operations, or move/reset the arm.
+# Device operations that cut power, halt operations, or reset the arm require ops_password;
+# routine maintenance/cleaning cycles (clean/disinfection/jug*/sinkclean/syrupclean/recovery/turnOn/poweron)
+# remain deliberately open to operators while serialized by acquire_hardware_op().
 DANGEROUS_DEVICE_OPERATIONS: frozenset[str] = frozenset({"poweroff", "armreset", "turnOff"})
 
 

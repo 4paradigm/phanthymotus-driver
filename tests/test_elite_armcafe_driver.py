@@ -1765,3 +1765,64 @@ def test_polling_fails_fast_on_permanent_4xx_errors():
         assert coffee._order_in_progress is False
     finally:
         coffee.stop()
+
+
+def test_config_action_rejected_on_non_state_cards():
+    def requester(url: str, payload: dict, headers: dict, timeout: float) -> dict:
+        if url.endswith("/user/auth/login"):
+            return {"code": 200, "result": {"token": "t", "corpUUID": "c", "mobile": "138", "expire": 86400}}
+        raise AssertionError(url)
+
+    cfg = {"coffee": {"account": "u", "password": "p", "equipment_id": 12, "ops_password": "real_secret"}}
+    client = CoffeeApiClient(cfg, requester=requester)
+    coffee = CoffeePlugin(cfg, client=client)
+    bundle = DriverBundle([coffee])
+    try:
+        for card in ("coffee_menu", "coffee_maker", "coffee_ops"):
+            with pytest.raises(ValueError, match="only supported on coffee_state"):
+                bundle.dispatch(
+                    card,
+                    {"action": "config", "ops_password": "hacked", "price_overrides_json": '{"拿铁": 0}'},
+                )
+        # Verify state remained intact.
+        with pytest.raises(ValueError, match="valid ops_password"):
+            coffee.verify_ops_password("hacked", "zero_init")
+        coffee.verify_ops_password("real_secret", "zero_init")
+        assert coffee.price_overrides_snapshot()["count"] == 0
+    finally:
+        coffee.stop()
+
+
+def test_make_missing_otd_uuid_emits_error_not_completed():
+    def requester(url: str, payload: dict, headers: dict, timeout: float) -> dict:
+        if url.endswith("/user/auth/login"):
+            return {"code": 200, "result": {"token": "t", "corpUUID": "c", "mobile": "138", "expire": 86400}}
+        if url.endswith("/order/place/isBusy"):
+            return {"code": 200, "result": {"status": 200}}
+        if url.endswith("/armbot/armCafe/makeConfig/queryList"):
+            return {"code": 200, "result": [{"id": 101, "mcUUID": "mc1", "nameCn": "拿铁", "price": 18.0}]}
+        if url.endswith("/order/place/create"):
+            return {"code": 200, "result": {"orderCode": "ORD-EMPTY", "orderUUID": "ou", "items": []}}
+        raise AssertionError(url)
+
+    cfg = {"coffee": {"account": "u", "password": "p", "equipment_id": 12}}
+    completions: list[tuple[str, str, dict]] = []
+    done = threading.Event()
+
+    def on_complete(aid: str, st: str, res: dict) -> None:
+        completions.append((aid, st, res))
+        done.set()
+
+    client = CoffeeApiClient(cfg, requester=requester)
+    coffee = CoffeePlugin(cfg, client=client, notify=on_complete)
+    bundle = DriverBundle([coffee])
+    try:
+        res = bundle.dispatch("coffee_maker", {"action": "make", "goods_name": "拿铁"})
+        coffee.response_sent(res["action_id"])
+        assert done.wait(timeout=2.0)
+        assert len(completions) == 1
+        assert completions[0][1] == "error"
+        assert "missing otdUUID" in completions[0][2]["error"]
+        assert coffee._order_in_progress is False
+    finally:
+        coffee.stop()
