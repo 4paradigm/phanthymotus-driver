@@ -1955,8 +1955,10 @@ class ImuPlugin(_JsonSensor):
         # Keep dashboard socket writes off the camera-motion executor.
         with self._sample_ready:
             if self._running:
+                was_empty = not self._pending_samples
                 self._pending_samples[kind] = msg
-                self._sample_ready.notify()
+                if was_empty:
+                    self._sample_ready.notify()
 
     def _publish_camera_imu(self):
         """Publish only the samples actually received from the camera."""
@@ -1988,10 +1990,26 @@ class ImuPlugin(_JsonSensor):
 
     def _publish_snapshot_loop(self):
         next_snapshot = time.monotonic()
+        min_interval = 1.0 / 30.0
         while self._running:
             with self._sample_ready:
-                self._sample_ready.wait_for(lambda: self._pending_samples or not self._running,
-                                            timeout=max(0., next_snapshot - time.monotonic()))
+                if not self._pending_samples:
+                    self._sample_ready.wait_for(
+                        lambda: self._pending_samples or not self._running,
+                        timeout=max(0.0, next_snapshot - time.monotonic()),
+                    )
+                if not self._running:
+                    break
+                if self._pending_samples and self._last_pub > 0.0:
+                    now = time.monotonic()
+                    wait_pub = (self._last_pub + min_interval) - now
+                    if wait_pub > 0.0:
+                        self._sample_ready.wait_for(
+                            lambda: not self._running,
+                            timeout=min(wait_pub, max(0.0, next_snapshot - now)),
+                        )
+                        if not self._running:
+                            break
                 samples, self._pending_samples = self._pending_samples, {}
             for kind, msg in samples.items():
                 if kind == 'accel':

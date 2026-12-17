@@ -179,22 +179,32 @@ class _TianyiBodyMount(BodyMountSource):
     """Release TF subscriptions only after their executor has finished taking messages."""
     def __init__(self, context, output, root, **kwargs):
         from rclpy.node import Node
-        from head_body_mount import HeadBodyMountSource
         with ExitStack() as rollback:
             source = Node('tianyi_body_mount_tf', context=context)
             rollback.callback(source.destroy_node)
-            fk_source = HeadBodyMountSource(
-                source, None, root + '/body_mount',
-                body_frame=kwargs.get('body_frame', 'base_link'),
-            )
+            fk_lock = threading.Lock()
+            fk_source = None
+            body_frame = kwargs.get('body_frame', 'base_link')
             def _fk_fallback(stamp_ns, child_frame):
+                nonlocal fk_source
+                with fk_lock:
+                    if fk_source is None:
+                        from head_body_mount import HeadBodyMountSource
+                        fk_source = HeadBodyMountSource(
+                            source, None, root + '/body_mount',
+                            body_frame=body_frame,
+                        )
+                        self._fk_source = fk_source
+                        runner = getattr(self, '_runner', None)
+                        if runner is not None:
+                            runner.executor.wake()
                 pkt = fk_source.compute_packet(stamp_ns, child_frame)
                 if pkt.get('status') == 'available' and 'matrix' in pkt:
                     return pkt['matrix'], 'calibrated_joint_fk'
                 return None
             kwargs.setdefault('fallback_provider', _fk_fallback)
+            self._fk_source = None
             super().__init__(_MountNode(source, output), root, **kwargs)
-            self._fk_source = fk_source
             rollback.callback(super().close)
             self._runner = _ExecutorRunner(
                 context, source, 'tianyi_body_mount_tf',
