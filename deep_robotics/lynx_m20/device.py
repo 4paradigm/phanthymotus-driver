@@ -741,6 +741,15 @@ def build_plugins(config, namespace, ros2):
             battery = M20BatteryPlugin(nodes, config, namespace)
             battery.prepare_publisher()
             plugins.append(battery)
+        raw_ptz_state_cfg = config.get("ptz_state")
+        if raw_ptz_state_cfg is not None and not isinstance(raw_ptz_state_cfg, dict):
+            raise ValueError("ptz_state config must be a mapping")
+        if nodes.is_pro and (raw_ptz_state_cfg or {}).get("enabled") is True:
+            from deep_robotics.lynx_m20.ptz_state import PTZStatePlugin
+
+            ptz_state = PTZStatePlugin(raw_ptz_state_cfg, nodes=nodes, namespace=namespace)
+            ptz_state.prepare_publisher()
+            plugins.append(ptz_state)
         nodes.core.start()
         ros2.executor_robot.add_node(nodes.robot)
     except BaseException:

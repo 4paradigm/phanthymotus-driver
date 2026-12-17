@@ -95,3 +95,40 @@ source timestamps; `info` reports the stream status. Other BMS fields
 temperatures) are not decoded.
 Consumers of the former `battery_0_*`/`battery_1_*` stream keys must switch
 to `bat1_*`/`bat2_*` respectively. The output topic and units are unchanged.
+
+## PTZ Status (`ptz_state`)
+
+The opt-in `ptz_state` read-only sensor card is registered **only on M20 Pro**
+(`model_variant: pro`) when `ptz_state.enabled: true` is set in an approved
+deployment configuration. Standard deployments and default `config.yaml`
+(`ptz_state.enabled: false`) do not register `ptz_state`, and `driver.yaml`
+intentionally omits it (matching `odometry`, `navigation`, and `ptz`).
+
+- **Optional Compose override**: Use `deploy/hikvision.override.yml` to mount
+  existing, read-only host files (`create_host_path: false`) for credentials
+  (`/run/secrets/m20_hikvision.json`), device CA certificate
+  (`/run/secrets/m20_hikvision_device_cert.pem`), and Pro driver YAML
+  (`/run/secrets/m20_hikvision_driver.yaml`). `deploy/service.yml` remains
+  unchanged so non-PTZ robots run without Hikvision files.
+- **Transport security**: `hikvision_client.py` enforces Digest-only auth,
+  explicit IPv4 device address, TLS hostname verification via
+  `DeviceHTTPSConnection` against the mounted CA under `/run/secrets`,
+  no HTTP redirects or proxies, bounded secret/response reads, and DTD-free
+  XML parsing. Plain HTTP fails closed unless `allow_plain_http: true`.
+- **Read-only ISAPI status & raw units**: Sends only `GET /ISAPI/PTZCtrl/channels/{channel_id}/status`
+  (never `PUT` or motion commands). Raw `azimuth`, `elevation`, and `absoluteZoom`
+  values are retained in `raw_status` and exposed as flat scalars
+  (`raw_azimuth`, `raw_elevation`, `raw_absolute_zoom`) on
+  `/{namespace}/lynx_m20/ptz_state` (`data/json`). Until physical scale ratios,
+  optical magnification, motion flags, and presets are verified on the target
+  firmware, `pan_deg`, `tilt_deg`, `zoom_ratio`, `moving`, and `preset_id`
+  remain `null` with `units_verified: false`.
+- **Lifecycle & fault behavior**: Driver startup only registers the CoreBridge
+  lane (`prepare_publisher`) and never polls the camera. `info` is passive while
+  idle (`state: "ready"`, `stream_state: "idle"`), while `query` performs a live
+  read. Failed reads clear previous raw position values (`data_status: "unavailable"`).
+  `stop` halts and joins the local polling thread so no further reads or
+  publishes are enqueued (and calls optional publisher `fence()` when exposed
+  by a bridge; the default `CoreBridge` flushes its 1-slot queue asynchronously
+  without a fence), latching `stop_unconfirmed: true` if shutdown cannot be
+  confirmed within the bounded timeout. See `acceptance/ptz-state.md`.
