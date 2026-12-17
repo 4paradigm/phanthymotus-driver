@@ -9,6 +9,7 @@ import json
 import math
 import time
 
+from agilex.piper.mac_can import CanWriteUnconfirmed
 from agilex.piper.intent_motion import (EndPose, DirectionUnavailable, JointLimitViolation,
                                        checked_state, cartesian_start_check, end_pose, fresh)
 
@@ -397,7 +398,7 @@ def execute_target(driver, target, speed, kind, *, require_permission, report=la
                 elif attempted:
                     exc.args = (f'The controller reported {status} during motion setup. '
                         'The requested target was not submitted. No fault clear was sent.',)
-        suppress_hold = (isinstance(exc, (JointLimitViolation, DirectionUnavailable))
+        suppress_hold = (isinstance(exc, (JointLimitViolation, DirectionUnavailable, CanWriteUnconfirmed))
                          or getattr(exc, 'failure_code', None) in {
                              'cartesian_start_at_joint_limit', 'cartesian_start_near_wrist_alignment'})
         if attempted and not suppress_hold:
@@ -414,7 +415,7 @@ def execute_target(driver, target, speed, kind, *, require_permission, report=la
                     'target_kind': kind, 'motion_mode': path, 'first_error_feedback': first_feedback,
                     'measured_hold_sent': held,
                     'hold_unconfirmed_reason': (None if held else
-                        'No follow-up target after a controller rejection, measured-limit violation or boundary refusal.' if suppress_hold else
+                        'No follow-up target after an unconfirmed CAN write or a controller or limit refusal.' if suppress_hold else
                         'Feedback or permission did not allow a verified hold.'),
                     'actual_feedback': failure_feedback(driver)})
         except Exception:

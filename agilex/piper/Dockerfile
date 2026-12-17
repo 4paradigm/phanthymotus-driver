@@ -66,6 +66,6 @@ COPY resource/ /work/agilex/piper/resource/
 COPY deploy/ /deploy/
 RUN PYTHONPATH=/work python3 -c "from agilex.piper.moveit_bundled import move_group_parameters; move_group_parameters('/piper_ci')"
 ENV PYTHONPATH=/work PYTHONUNBUFFERED=1 RCUTILS_COLORIZED_OUTPUT=0 \
-    RMW_IMPLEMENTATION=rmw_fastrtps_cpp ROS_LOCALHOST_ONLY=0 PIPER_MOTION_ENABLED=0 PIPER_CAMERA_ENABLED=0
+    RMW_IMPLEMENTATION=rmw_fastrtps_cpp ROS_LOCALHOST_ONLY=0 PIPER_MOTION_ENABLED=1 PIPER_CAMERA_ENABLED=0
 EXPOSE 15741
 CMD ["/bin/bash", "-c", "source /opt/ros/humble/setup.bash && python3 /work/agilex/piper/main.py"]

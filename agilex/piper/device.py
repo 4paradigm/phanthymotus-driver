@@ -2,6 +2,7 @@
 from dataclasses import asdict
 import math
 import os
+from pathlib import Path
 import time
 
 from agilex.piper.cards import TITLES, build_tools
@@ -242,6 +243,15 @@ def build_plugins(config, namespace, ros2):
         config.update(can_transport='socketcan', can_interface=can_interface)
     if usb_serial:
         config.update(can_transport='gs_usb', usb_serial=usb_serial, can_interface=f'usb:{usb_serial}')
+    # Hold every candleLight adapter open from process start: arms stream
+    # feedback only while the bus has an ACK receiver, and open/close cycles
+    # on these adapters can hang their firmware. PIPER_USB_KEEPER=0 or an
+    # explicit SocketCAN deployment disables it.
+    if (os.environ.get('PIPER_USB_KEEPER', '1') != '0'
+            and not can_interface and Path('/sys/bus/usb/devices').is_dir()):
+        from agilex.piper import usb_keeper
+
+        usb_keeper.start()
     runtime = UnifiedControlPlugin(config, namespace, ros2)
     plugins = add_intent_monitor([runtime], config, ros2, joints_card=True)
     plugins = [*add_camera_live(plugins, config, ros2, sensor_card=True), PiperCameraDepth(runtime, ros2),

@@ -27,7 +27,9 @@ agilex-piper:
     - ROS_LOCALHOST_ONLY=0
     - PYTHONUNBUFFERED=1
     - AGENT_CORE_URL=https://localhost:15678
-    - PIPER_MOTION_ENABLED=${PIPER_MOTION_ENABLED:-0}
+    # Motion ships enabled for canvas/decisioncore use; deploy with
+    # PIPER_MOTION_ENABLED=0 to disable all arm motion fleet-wide.
+    - PIPER_MOTION_ENABLED=${PIPER_MOTION_ENABLED:-1}
     - PIPER_CAN_INTERFACE=${PIPER_CAN_INTERFACE:-}
     - PIPER_USB_CAN_SERIAL=${PIPER_USB_CAN_SERIAL:-}
     # Add camera.compose.yml only when an explicit color V4L2 device is selected.

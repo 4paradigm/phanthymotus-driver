@@ -44,19 +44,28 @@ stopping latency require separate supervised acceptance.
 
 ## MoveIt 2 motion planner
 
-The release enables `motion_planner` with the `bundled` backend. Leave `PIPER_MOTION_ENABLED=0`
-during discovery. Check `info` for bindings and blockers. Supervised execution requires
-`PIPER_MOTION_ENABLED=1`, CAN control and enabled motors. The card never enables motors or changes modes.
+The release enables `motion_planner` with the `bundled` backend, and motion ships enabled
+(`PIPER_MOTION_ENABLED=1`; deploy with `0` to disable all arm motion). Check `info` for bindings
+and blockers. One canvas action owns the full take-control workflow: a teaching arm exits holding
+its measured pose, a standby arm enters CAN control, a disabled arm enables exactly where it
+stands, and an enabled arm that rests marginally outside its soft limits (or carries a stuck
+controller trajectory flag) is held up to 1.5 deg inside them — the only disclosed correction,
+verified arrived and idle before planning. The planned motion itself then
+runs through the guarded planning and execution pipeline below.
 **Collision checks cover one stock PiPER and gripper only.** Other arms, tables and attachments are outside the model.
 
 The USB-port dropdown is discovered at runtime. Every candleLight adapter visible on the mapped
-USB bus is opened **once** and its receiver is held; fresh feedback on that receiver is the
-liveness proof, so the dropdown lists exactly the ports with a powered, cabled arm. Failed or
-stale receivers are surfaced in `info` `usb_errors` and retried with a backoff. Never cycle
-opens on these adapters: on workbench candleLight units an open/close loop stops CAN receive
-until the next re-enumeration, and dropping the bus's only ACK receiver can leave arms in
-bus-off. Arm control and Joints may stay bound to a fixed serial (`PIPER_USB_CAN_SERIAL`) or a
-SocketCAN interface (`PIPER_CAN_INTERFACE`); the planner picks its own adapter per action.
+USB bus is opened **once** at driver startup by the process-wide USB keeper (`usb_keeper.py`)
+and its receiver is held for the process lifetime — one MODE_START per enumeration, zero
+transmissions, and card handovers adopt the held handle instead of closing it. Arms therefore
+keep streaming from the moment they power up while the driver runs, which is what makes the
+dropdown list exactly the ports with a powered, cabled arm and keeps decisioncore calls working
+without any manual recovery. Failed or stale receivers are surfaced in `info` (`usb_errors`,
+`usb_keeper` health) and retried with a backoff. Never cycle opens on these adapters: their
+firmware can hang in its USB interrupt on rapid MODE transitions (the host then cannot even
+enumerate the device until it loses power), and dropping the bus's only ACK receiver leaves
+arms in bus-off. Arm control and Joints may stay bound to a fixed serial (`PIPER_USB_CAN_SERIAL`)
+or a SocketCAN interface (`PIPER_CAN_INTERFACE`); the planner picks its own adapter per action.
 
 - Choose a responding USB port on Run or Reset. The saved value binds both topology and serial.
   An unplugged arm disappears from the dropdown within the probe interval; after reconnection

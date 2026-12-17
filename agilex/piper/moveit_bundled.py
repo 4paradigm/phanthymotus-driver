@@ -21,6 +21,8 @@ RESOURCE = Path(__file__).parent / 'resource'
 MOVE_GROUP = '/opt/ros/humble/lib/moveit_ros_move_group/move_group'
 STATE_JOINTS = (*JOINT_NAMES, 'joint7', 'joint8')
 
+TEACH_STOPPED = ('DISABLED', 'STOP_RECORDING', 'PAUSE_EXECUTION', 'TERMINATE_EXECUTION')
+
 
 def move_group_parameters(namespace, resource=RESOURCE):
     robot = ElementTree.parse(resource / 'upstream/piper_description.urdf').getroot()
@@ -180,6 +182,100 @@ class BundledMoveItBackend(MoveItBackend):
                 return
             self.publisher.publish(sample)
 
+    def _take_control(self, driver):
+        state = driver.get_state()
+        if not all(state.enabled):
+            for index, (angle, (low, high)) in enumerate(
+                    zip(state.joints_deg, driver.joint_bounds_deg()), 1):
+                if not math.isfinite(angle) or not low <= angle <= high:
+                    raise RuntimeError(
+                        f'PiPER {driver.usb_serial} J{index}: measured {angle:.3f}° '
+                        f'outside [{low:.3f}°, {high:.3f}°]; enable refused')
+        print(f"[take_control] ctrl={state.control_mode} teach={state.teach_status} "
+              f"enabled={state.enabled}", flush=True)
+        if (not state.teach_status.startswith(TEACH_STOPPED)
+                or state.control_mode.startswith('TEACHING_MODE')):
+            # Recorded teaching (this includes factory S-V1 firmware): leave
+            # teaching holding the measured pose at 1% speed — the same
+            # frames the seamless exit sends, stationary re-checked before
+            # and after. Motors must already be enabled inside teaching.
+            measured = driver.get_state()
+            if not all(measured.enabled):
+                raise RuntimeError('teaching exit requires all six motors enabled; '
+                                   'the card never enables motors inside teaching')
+            target = tuple(round(q * 1000) for q in measured.joints_deg)
+            time.sleep(.4)
+            again = driver.get_state()
+            if max(abs(a-b) for a, b in zip(again.joints_deg, measured.joints_deg)) > .2:
+                raise RuntimeError('arm is moving; refusing teaching exit')
+            with driver._send_lock:
+                self.runtime.require_motion_permission()
+                driver.arm.MotionCtrl_2(0x01, 0x01, 1, 0x00)
+                self.runtime.require_motion_permission()
+                driver.arm.JointCtrl(*target)
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                if driver.get_state().control_mode.startswith('CAN_CTRL'):
+                    break
+                time.sleep(.3)
+            else:
+                raise RuntimeError('teaching exit did not reach CAN control')
+        state = driver.get_state()
+        if not all(state.enabled):
+            print("[take_control] enabling at measured pose (prepare_control)", flush=True)
+            driver.prepare_control(execute=True, workspace_clear=True,
+                                   allow_limit_adjustment=False, speed_pct=5)
+            print("[take_control] enable complete", flush=True)
+        elif state.control_mode.startswith('STANDBY'):
+            with driver._send_lock:
+                self.runtime.require_motion_permission()
+                driver.arm.MotionCtrl_2(0x01, 0x01, 5, 0x00)
+        self._settle_enabled(driver)
+
+    def _settle_enabled(self, driver):
+        """Stationary hold for an already-enabled arm.
+
+        Bench reality (2026-12-16): an enabled CAN_CTRL arm can rest marginally
+        outside its effective soft limits (J2 measured -0.19 deg against a
+        reported 0 deg floor) and carry a stuck controller trajectory flag
+        (motion_status=1) that blocks planning. One disclosed stationary hold
+        at the pose nudged 1500 mdeg inside the limits clears both; the arm
+        moves at most the correction itself and is verified arrived and idle.
+        """
+        state = driver.get_state()
+        stuck = int(driver.arm.GetArmStatus().arm_status.motion_status) != 0
+        bounds = driver.joint_bounds_deg()
+        nudged = tuple(
+            max(round(low * 1000) + 1500, min(round(high * 1000) - 1500, round(q * 1000)))
+            if (high - low) > 3 else round(q * 1000)
+            for q, (low, high) in zip(state.joints_deg, bounds))
+        adjustment = max(abs((t - round(b * 1000)) / 1000)
+                         for t, b in zip(nudged, state.joints_deg))
+        if not stuck and adjustment <= 0.05:
+            return
+        if adjustment > 3:
+            raise RuntimeError('机械臂超出有效限位超过 3°；请先检查实物姿态')
+        time.sleep(.4)
+        again = driver.get_state()
+        if max(abs(a - b) for a, b in zip(again.joints_deg, state.joints_deg)) > .2:
+            raise RuntimeError('arm is moving; refusing boundary hold')
+        with driver._send_lock:
+            self.runtime.require_motion_permission()
+            driver.arm.MotionCtrl_2(0x01, 0x01, 1, 0x00)
+            self.runtime.require_motion_permission()
+            driver.arm.JointCtrl(*nudged)
+        deadline = time.monotonic() + 12
+        target_deg = tuple(t / 1000 for t in nudged)
+        while time.monotonic() < deadline:
+            state = driver.get_state()
+            arrived = all(abs(a - b) <= .8 for a, b in zip(state.joints_deg, target_deg))
+            if arrived and int(driver.arm.GetArmStatus().arm_status.motion_status) == 0:
+                print(f"[take_control] boundary hold settled at {list(state.joints_deg)} "
+                      f"(max correction {adjustment:.2f} deg)", flush=True)
+                return
+            time.sleep(.3)
+        raise RuntimeError('boundary hold did not settle; refusing to plan')
+
     @contextmanager
     def _prepare(self, target):
         self.runtime.require_motion_permission()
@@ -194,6 +290,12 @@ class BundledMoveItBackend(MoveItBackend):
             driver = self.runtime.connected(planner_serial=serial, retry=True)
         if driver.usb_serial != serial or linux_adapters().get(serial) != (port, bus, address):
             raise RuntimeError('PiPER USB 设备已变化，请重新检测并选择端口')
+        # One canvas action owns the whole take-control workflow so a decision
+        # core never needs a second tool call before motion: a teaching arm
+        # exits holding its measured pose, a standby arm enters CAN control,
+        # and a disabled arm enables exactly where it stands (disclosed
+        # boundary corrections only; none of these steps move the arm).
+        self._take_control(driver)
         require_controller_idle(driver)
         if not driver.stationary():
             raise RuntimeError('机械臂必须静止才能开始规划')
@@ -214,8 +316,16 @@ class BundledMoveItBackend(MoveItBackend):
                 self.driver = self.start_state = None
 
     def run(self, target, pose, speed_percent):
+        # The stock fingers share a tip plane at +135.8 mm on link6 Z.
+        # Transform the requested jaw midpoint into the flange pose for IK.
+        roll, pitch, yaw = map(math.radians, pose[3:])
+        cr, sr = math.cos(roll), math.sin(roll)
+        cp, sp = math.cos(pitch), math.sin(pitch)
+        cy, sy = math.cos(yaw), math.sin(yaw)
+        axis = (cy*sp*cr + sy*sr, sy*sp*cr - cy*sr, cp*cr)
+        flange = tuple(p - .1358*d for p, d in zip(pose[:3], axis)) + tuple(pose[3:])
         with self._prepare(target):
-            return super().run('arm', pose, speed_percent)
+            return super().run('arm', flange, speed_percent)
 
     def reset(self, target, speed_percent):
         with self._prepare(target):
@@ -223,8 +333,30 @@ class BundledMoveItBackend(MoveItBackend):
 
     def _goal(self, side, speed_percent):
         goal = super()._goal(side, speed_percent)
+        from geometry_msgs.msg import Pose
+        from moveit_msgs.msg import CollisionObject
+        from shape_msgs.msg import SolidPrimitive
+
+        # Bench edge at base X=0. Cover the forward workspace below Z=0;
+        # leave the rear workspace open. Applies to pose and joint goals.
+        table = CollisionObject()
+        table.id = 'piper_front_table'
+        table.header.frame_id = self.settings['base_frame']
+        table.operation = CollisionObject.ADD
+        block = SolidPrimitive(type=SolidPrimitive.BOX, dimensions=[2., 4., 2.])
+        center = Pose()
+        center.orientation.w = 1.
+        center.position.x, center.position.z = 1., -1.
+        table.primitives, table.primitive_poses = [block], [center]
+        scene = goal.planning_options.planning_scene_diff
+        scene.is_diff = scene.robot_state.is_diff = True
+        scene.world.collision_objects.append(table)
         goal.request.start_state.is_diff = False
         goal.request.start_state.joint_state = self.start_state
+        # OMPL goal sampling can fail sporadically near joint-limit regions;
+        # let move_group retry its planner before surfacing an error.
+        goal.planning_options.replan = True
+        goal.planning_options.replan_attempts = 3
         self.speed_percent = speed_percent
         return goal
 

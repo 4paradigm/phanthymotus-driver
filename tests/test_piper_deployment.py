@@ -39,7 +39,7 @@ class PiperDeploymentTests(unittest.TestCase):
     def test_repo_deployment_checks_and_motion_default(self):
         violations, _ = check(str(SERVICE), "agilex/piper")
         self.assertEqual(violations, [])
-        self.assertEqual(self.environment["PIPER_MOTION_ENABLED"], "${PIPER_MOTION_ENABLED:-0}")
+        self.assertEqual(self.environment["PIPER_MOTION_ENABLED"], "${PIPER_MOTION_ENABLED:-1}")
         self.assertEqual(self.environment["PIPER_CAMERA_ENABLED"], "0")
 
     def test_usb_bus_mapping_is_scoped_and_capabilities_stay_dropped(self):

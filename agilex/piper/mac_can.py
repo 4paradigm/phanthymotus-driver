@@ -5,6 +5,14 @@ import platform
 import threading
 import time
 
+from agilex.piper.completion import UnconfirmedMotion
+
+
+class CanWriteUnconfirmed(UnconfirmedMotion):
+    """A failed USB write cannot establish which target frames reached PiPER."""
+
+    failure_code = 'can_write_unconfirmed'
+
 
 _configured = False
 
@@ -63,6 +71,7 @@ def port(callback, index=0, *, serial=None):
                              judge_flag=False,auto_init=False,callback_function=callback)
             self.tx_frames = []
             self.tx_lock = threading.Lock()
+            self._keeper_serial = None
 
         def Init(self):
             if self.recv_bus is not None:
@@ -70,6 +79,17 @@ def port(callback, index=0, *, serial=None):
             if mac:
                 bus = can.Bus(interface="gs_usb", channel=index, bitrate=1_000_000)
             else:
+                from agilex.piper import usb_keeper
+                keeper = usb_keeper.active()
+                if keeper is not None:
+                    # The keeper opened this adapter once per enumeration and
+                    # holds its receiver; adopt that handle so handover never
+                    # closes it (a close would cut the bus's only ACK receiver
+                    # and can hang the adapter firmware).
+                    handle = keeper.acquire(serial)
+                    self._keeper_serial = serial
+                    self.recv_bus = self.send_bus = handle
+                    return self.CAN_STATUS.INIT_CAN_BUS_OPENED_SUCCESS
                 number, address = linux_address(serial)
                 device = usb.core.find(idVendor=0x1d50, idProduct=0x606f, bus=number, address=address)
                 if device is None:
@@ -108,9 +128,15 @@ def port(callback, index=0, *, serial=None):
             if arbitration_id != 0x4AF and os.environ.get("PIPER_MOTION_ENABLED","0") != "1":
                 raise RuntimeError("USB-CAN 只读门禁拒绝控制帧")
             with self.tx_lock:
-                result = super().SendCanMessage(arbitration_id,data,dlc,is_extended_id)
+                try:
+                    result = super().SendCanMessage(arbitration_id,data,dlc,is_extended_id)
+                except Exception as exc:
+                    raise CanWriteUnconfirmed(
+                        f'PiPER USB-CAN {serial or index}: write 0x{arbitration_id:03X} '
+                        f'unconfirmed: {exc}') from exc
                 if result != self.CAN_STATUS.SEND_MESSAGE_SUCCESS:
-                    raise RuntimeError("USB-CAN 发送未成功")
+                    raise CanWriteUnconfirmed(
+                        f'PiPER CAN write 0x{arbitration_id:03X} unconfirmed: {result}')
                 if mac:
                     self.tx_frames.append({"id":hex(arbitration_id),"data":bytes(data).hex()})
                 return result
@@ -119,10 +145,20 @@ def port(callback, index=0, *, serial=None):
             if self.recv_bus is not None:
                 bus = self.recv_bus
                 self.recv_bus = self.send_bus = None
+                keeper_serial, self._keeper_serial = self._keeper_serial, None
                 try:
-                    bus.shutdown()
+                    if keeper_serial is not None:
+                        # Return the handle to the keeper; its receiver keeps
+                        # ACKing on the bus so the arms never lose their
+                        # listener across driver close/reconnect cycles.
+                        from agilex.piper import usb_keeper
+                        keeper = usb_keeper.active()
+                        if keeper is not None:
+                            keeper.release(keeper_serial)
+                    else:
+                        bus.shutdown()
                 finally:
-                    if not mac:
+                    if not mac and keeper_serial is None:
                         usb.util.dispose_resources(bus.gs_usb.gs_usb)
             return self.CAN_STATUS.CLOSE_CAN_BUS_CONNECT_SHUT_DOWN
 

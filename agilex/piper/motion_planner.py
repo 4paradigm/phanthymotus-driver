@@ -15,6 +15,20 @@ JOINT_NAMES = tuple(f'joint{i}' for i in range(1, 7))
 # traffic never lists a port.
 PIPER_FEEDBACK_IDS = frozenset((0x2A1, 0x2A5, 0x2A6, 0x2A7, *range(0x261, 0x267)))
 
+# moveit_msgs/MoveItErrorCodes values seen on this bench, translated for the
+# operator; unmapped codes keep the raw number.
+MOVEIT_ERROR_HINTS = {
+    -1: 'MoveIt 规划失败',
+    -2: 'MoveIt 认为轨迹无效，已丢弃；请重试',
+    -3: '规划期间机械臂状态发生变化，轨迹已失效；请重试',
+    -6: '规划或执行超时；请重试或提高速度百分比',
+    -12: '目标位置与碰撞模型冲突；请检查机械臂周边空间',
+    -10: '起始状态处于碰撞；请检查机械臂周边空间',
+    -26: '起始关节状态无效；请确认机械臂反馈正常后重试',
+    -27: '目标位姿超出机械臂可达范围（受关节限位/工作空间约束）；请调整坐标或朝向',
+    -31: '该位姿无逆运动学解；请调整位置或姿态',
+}
+
 
 def _finite_number(value, name):
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
@@ -260,7 +274,10 @@ class MoveItBackend:
         result = outcome.result
         code = int(result.error_code.val)
         if outcome.status != GoalStatus.STATUS_SUCCEEDED or code != self.SUCCESS:
-            raise RuntimeError(f'MoveIt 规划或执行失败（action_status={outcome.status}, error_code={code}）')
+            hint = MOVEIT_ERROR_HINTS.get(code)
+            detail = f'：{hint}' if hint else ''
+            raise RuntimeError(f'MoveIt 规划或执行失败（action_status={outcome.status}, '
+                               f'error_code={code}）{detail}')
         return self._result(result, code)
 
     def _result(self, result, code):
@@ -282,11 +299,11 @@ class MoveItBackend:
          stamped.pose.orientation.z, stamped.pose.orientation.w) = rpy_quaternion(*pose[3:])
         link = self.settings['end_effector_links'][side]
         position = PositionConstraint(header=stamped.header, link_name=link, weight=1.)
-        position.constraint_region.primitives = [SolidPrimitive(type=SolidPrimitive.SPHERE, dimensions=[.002])]
+        position.constraint_region.primitives = [SolidPrimitive(type=SolidPrimitive.SPHERE, dimensions=[.005])]
         position.constraint_region.primitive_poses = [stamped.pose]
         orientation = OrientationConstraint(
             header=stamped.header, link_name=link, orientation=stamped.pose.orientation, weight=1.,
-            absolute_x_axis_tolerance=.01, absolute_y_axis_tolerance=.01, absolute_z_axis_tolerance=.01)
+            absolute_x_axis_tolerance=.05, absolute_y_axis_tolerance=.05, absolute_z_axis_tolerance=.05)
         goal.request.goal_constraints = [Constraints(position_constraints=[position],
                                                      orientation_constraints=[orientation])]
         return self._execute(goal)
@@ -416,6 +433,8 @@ class PiperMotionPlanner:
                       'title': 'USB port' if english else '机械臂 USB 端口'}
             if ports:
                 target['oneOf'] = [{'const': key, 'title': port} for key, port in ports.items()]
+                if len(ports) == 1:
+                    target['default'] = next(iter(ports))
         else:
             sides = list(self.settings['groups']) or ['left', 'right']
             target = {'type': 'string', 'enum': sides, 'default': sides[0],
@@ -489,10 +508,14 @@ class PiperMotionPlanner:
     def info(self):
         ports = self._ports() if self.usb else None
         reasons = self._blockers(ports)
+        from agilex.piper import usb_keeper
+
+        keeper = usb_keeper.active()
         return {'state': 'disabled' if reasons else 'ready',
                 'blockers': reasons, 'planner_enabled': self.settings['enabled'],
                 'motion_enabled': getattr(self.runtime, 'motion_enabled', None),
-                **({'usb_ports': list(ports.values()), 'usb_errors': dict(self.discovery_errors)}
+                **({'usb_ports': list(ports.values()), 'usb_errors': dict(self.discovery_errors),
+                    'usb_keeper': keeper.health() if keeper is not None else None}
                    if self.usb else {'configured_sides': sorted(self.settings['groups'])}),
                 'moveit_backend': self.settings['backend'],
                 'moveit_action': (self.settings['action_name'] if self.settings['backend'] == 'external'
@@ -540,13 +563,15 @@ class PiperMotionPlanner:
     def _motion_args(self, action, args, ports):
         side = args.get(self.target_key)
         if self.usb:
+            if side is None and len(ports) == 1:
+                side = next(iter(ports))
             if 'arm_side' in args or not isinstance(side, str) or side not in ports:
                 raise ValueError('请在新版卡片选择当前可用的 PiPER USB 端口')
         elif side is None and len(self.settings['groups']) == 1:
             side = next(iter(self.settings['groups']))
         if not self.usb and side not in self.settings['groups']:
             raise ValueError(f'{side or "所选机械臂"} 未绑定 MoveIt planning group')
-        speed = args.get('speed_percent')
+        speed = args.get('speed_percent', 10)
         if type(speed) is not int or not 0 <= speed <= 100:
             raise ValueError('speed_percent 必须是 0–100 的整数')
         pose = None if action == 'reset' else tuple(
