@@ -277,76 +277,64 @@ class LynxM20ContractTests(unittest.TestCase):
         native.enabled = False
         self.assertEqual({"state": "disabled"}, status(None, error="timeout"))
 
-    @patch.object(protocol.socket, "create_connection")
-    def test_only_matching_fault_replies_refresh_the_canvas(self, connect):
-        for kind, command in (("1002", "3"), ("0X0000 03EA", "0x0000 0003")):
-            native = protocol.BasicServerClient({})
-            plugin = m20.M20StatePlugin(SimpleNamespace(native=native, streams={}, rtsp_streams={}))
-            native.last_error = "earlier heartbeat failed"
-            body = {"Type": kind, "Command": command, "Items": {"ErrorList": [7]}}
-            payload = json.dumps({"PatrolDevice": body}).encode()
-            current = protocol.HEADER.pack(protocol.SYNC, len(payload), 2, 1) + payload
-            late = protocol.encode_frame(1, 1002, 3, {"ErrorList": []})
-            heartbeat = protocol.encode_frame(3, 100, 100)
-            connect.return_value.recv.side_effect = [TimeoutError(), current + late, late + heartbeat]
-            args = {"_tool_name": "errors"}
-            self.assertEqual("unavailable", plugin.dispatch("read", args)["state"])
-            reply = plugin.dispatch("read", args)
-            self.assertEqual([7], reply["PatrolDevice"]["Items"]["ErrorList"])
-            self.assertEqual("received", reply["state"])
-            self.assertEqual(reply, plugin._fault_status(*native.latest_fault_report()))
-            native.request(100, 100)
-            self.assertEqual(reply, plugin._fault_status(*native.latest_fault_report()))
-
-    @patch.object(protocol.socket, "create_connection")
-    def test_heartbeat_and_fault_poll_share_one_socket_and_keep_deadlines(self, connect):
+    def test_fault_reports_after_heartbeat_reply_refresh_the_cache(self):
         native = protocol.BasicServerClient({})
-        tcp = connect.return_value
-        now, sent = 0.0, []
-
-        def wait(delay):
-            nonlocal now
-            now += delay
-            return now > 6
-
-        def respond(size):
-            nonlocal now
-            mid, payload = protocol.decode_frame(tcp.sendall.call_args.args[0])
-            body = payload["PatrolDevice"]
-            query = body["Type"], body["Command"]
-            sent.append((now, query))
-            if query == (1002, 3):
-                self.assertLessEqual(tcp.settimeout.call_args.args[0], 0.25)
-                if now == 1:
-                    now += 0.25
-                    raise TimeoutError()
-            elif now == 5:
-                now += 0.9  # Defer the poll when less than 250 ms remain before the next beat.
-            return protocol.encode_frame(mid, *query, {"ErrorList": []})
-
-        tcp.recv.side_effect = respond
-        with patch.object(native._stop, "wait", side_effect=wait), \
-             patch.object(time, "monotonic", side_effect=lambda: now):
-            native._heartbeat()
-            now = 10
-            plugin = m20.M20StatePlugin(SimpleNamespace(native=native))
-            self.assertEqual({"state": "stale", "age_s": 4}, plugin._fault_status(*native.latest_fault_report()))
-        beat, poll = (100, 100), (1002, 3)
-        self.assertEqual([(1, beat), (1, poll), (2, beat), (3, beat), (3, poll),
-                          (4, beat), (5, beat), (6, beat), (6, poll)], sent)
-        connect.assert_called_once()
-        tcp.close.assert_not_called()
-
-    def test_partial_reply_forces_reconnect(self):
-        for failure in (ConnectionResetError(), b"", TimeoutError()):
-            native = protocol.BasicServerClient({})
-            broken = native._tcp = Mock(recv=Mock(side_effect=[protocol.encode_frame(1, 1002, 3)[:9], failure]))
-            with self.assertRaises(OSError):
-                native.request(1002, 3)
-            broken.close.assert_called_once()
-            with patch.object(protocol.socket, "create_connection") as connect:
-                connect.return_value.recv.return_value = protocol.encode_frame(2, 100, 100)
+        plugin = m20.M20StatePlugin(SimpleNamespace(native=native, streams={}, rtsp_streams={}))
+        native._tcp = Mock()
+        for mid, (kind, command) in enumerate((("1002", "3"), ("0X0000 03EA", "0x0000 0003")), 1):
+            body = {"Type": kind, "Command": command, "Items": {"ErrorList": [mid]}}
+            data = json.dumps({"PatrolDevice": body}).encode()
+            report = protocol.HEADER.pack(protocol.SYNC, len(data), 0, 1) + data
+            native._tcp.recv.side_effect = [protocol.encode_frame(mid, 100, 100) + report, TimeoutError()]
+            with patch.object(time, "monotonic", return_value=mid):
                 native.request(100, 100)
+                reply = plugin.dispatch("read", {"_tool_name": "errors"})
+                self.assertEqual("received", reply["state"])
+                self.assertEqual([mid], reply["PatrolDevice"]["Items"]["ErrorList"])
+        with patch.object(time, "monotonic", return_value=6):
+            self.assertEqual({"state": "stale", "age_s": 4}, plugin.dispatch("read", {"_tool_name": "errors"}))
+
+    @patch.object(protocol.socket, "create_connection")
+    def test_pending_fault_frame_does_not_delay_native_soft_estop(self, connect):
+        nodes = FakeNodes()
+        nodes.native = native = protocol.BasicServerClient({})
+        nodes.streams, nodes.rtsp_streams = {}, {}
+        errors = m20.M20StatePlugin(nodes)
+        report = protocol.encode_frame(0, 1002, 3, {"ErrorList": []})
+        tcp = connect.return_value
+        # A partial report is still pending when the command arrives.
+        tcp.recv.side_effect = [protocol.encode_frame(1, 100, 100) + report[:9],
+                                report[9:] + protocol.encode_frame(2, 2, 22, {"ErrorCode": 0})]
+        with patch.object(native._stop, "wait", side_effect=[False, True]):
+            native.start()
+            native._thread.join(1)
+        self.assertEqual(1, tcp.sendall.call_count)
+        self.assertEqual("waiting", errors.dispatch("read", {"_tool_name": "errors"})["state"])
+        reply = m20.M20MotionPlugin(nodes).dispatch("soft_estop", {"transport": "native"})
+        self.assertEqual(0, reply["PatrolDevice"]["Items"]["ErrorCode"])
+        sent = [protocol.decode_frame(c.args[0])[1]["PatrolDevice"] for c in tcp.sendall.call_args_list]
+        self.assertEqual([(100, 100), (2, 22)], [(p["Type"], p["Command"]) for p in sent])
+        self.assertEqual({"MotionParam": 2}, sent[1]["Items"])
+        self.assertEqual("received", errors.dispatch("read", {"_tool_name": "errors"})["state"])
+
+    @patch.object(protocol.socket, "create_connection")
+    def test_heartbeat_failure_invalidates_fault_reports_until_reconnect(self, connect):
+        native = protocol.BasicServerClient({})
+        first, second = Mock(), Mock()
+        connect.side_effect = [first, second]
+        report = protocol.encode_frame(0, 1002, 3, {"ErrorList": []})
+        first.recv.side_effect = [report + protocol.encode_frame(1, 100, 100), report[:9], TimeoutError()]
+        with patch.object(native._stop, "wait", side_effect=[False, False, True]):
+            native.start()
+            native._thread.join(1)
+        first.close.assert_called_once()
+        self.assertEqual((None, None, "TimeoutError"), native.latest_fault_report())
+        second.recv.return_value = report + protocol.encode_frame(3, 2, 22, {"ErrorCode": 0})
+        reply = native.request(2, 22, {"MotionParam": 2})
+        self.assertEqual(0, reply["PatrolDevice"]["Items"]["ErrorCode"])
+        cached, _, error = native.latest_fault_report()
+        self.assertIsNotNone(cached)
+        self.assertIsNone(error)
 
     def test_json_state_streams_use_agent_core_compatible_format(self):
         source = (DRIVER / "device.py").read_text()

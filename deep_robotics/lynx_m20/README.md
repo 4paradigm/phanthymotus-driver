@@ -59,7 +59,7 @@ Compose 读取宿主机的 `/opt/phanthy-motus/.env`（安装脚本创建，与�
 - 现场 M20 Pro 可通过持久环境变量 `M20_MODEL_VARIANT=pro` 或上文的宿主机配置选择型号。切换镜像后核对生效的型号，不要直接修改运行容器。
 - 各 Card 在组装阶段通过共享 `nodes.core.create_publisher` 注册 Topic，Bridge 启动前完成注册。连续数据采用有界最新值队列，运动事件保留已入队顺序，队满拒绝新事件并记录丢弃；不是可靠持久化事件总线。后续音频输入/控制订阅需独立验证其队列和生命周期，不能直接假定与输出等价。
 - `joints` 端口 0 保留原始 JSON（`/<ns>/lynx_m20/joints`），端口 1 显示骨架（`/<ns>/lynx_m20/state/joints`）。优先按关节编号、模型名称或短名称匹配，缺失时尝试 `data_id`。仅当 16 个名称全为 SDK 的四空格占位符时按数组顺序映射。无法确定的角度显示为 `null`，其余关节和原始数据继续更新。
-- `errors` 复用心跳的 TCP 连接，正常每 2 秒查询一次故障，查询最多占用连接 250 ms。连接繁忙或距下一次心跳不足 250 ms 时推迟轮询。画布每秒读取缓存，查询失败显示 `unavailable` 和原因，上次响应超过 3 秒显示 `stale`。`age_s` 表示上次故障响应距今的秒数，尚无响应时为 `null`。只有收到有效的空列表才表示未报告故障。
+- `errors` 使用 [basic_server 协议](https://developer.deeprobotics.cn/docs/m20/guide/communication/basic-server/) 中的 TCP 主动上报（`1002:3`）。每秒发布和手动读取都只读缓存，不发送故障查询，也不获取控制请求的 TCP 锁。首次上报前显示 `waiting`，超过 3 秒未更新显示 `stale`。心跳失败时清除旧故障列表并显示 `unavailable`。只有新鲜、有效的空列表才表示未报告故障。
 - 保留原厂协议与控制路径。选配气体/云台授权及 Secret 由对应适配层声明，不纳入通用 Runtime。
 - Card 生命周期与业务动作分离：`info` 返回 `ready`，`start` 对传感器返回 `running`、对执行器返回 `ready`，`stop` 返回 `idle`；不得把通用启停映射为充电、导航或休眠命令。实际充电使用 `start_charging`/`stop_charging`（原 `start`/`stop` 名称保留给生命周期），实际运动停止使用 `stopmotion`，运动 Card 的生命周期停止仍执行安全停止。共享状态/运动事件发布器由 bundle 管理，Canvas 停止不会关闭其他 Card 的共享资源；该响应不证明硬件已停止发布。独立采样、录音或控制资源必须按各自 Card 契约验证停止及释放。
 - 新增或迁移 Card 必须通过生命周期/业务命令分离、共享资源所有权、显式业务动作与错误参数回归测试。注册和生命周期通过不代表真实硬件功能验收通过。
@@ -71,7 +71,11 @@ Compose 读取宿主机的 `/opt/phanthy-motus/.env`（安装脚本创建，与�
 
 已在静止的 M20 Pro 实机上只读订阅 `/JOINTS_DATA` 和 `/IMU`，并确认现有驱动会持续转发原始关节数据。采集到的关节数据已在开发机回放，验证每帧能转换为完整的 16 关节骨架数据。另用官方 [SDK 编码公式](https://github.com/DeepRoboticsLab/sdk_deploy/blob/aebe93a7db39ecfec01af40ba269b8456b733d94/src/M20_sdk_deploy/interface/robot/simulation/mujoco_simulation_ros2.py) 和 [URDF](https://github.com/DeepRoboticsLab/deep_robotics_model/blob/d87167d022441480821c5b952781b51ff7521b4c/M20/urdf/M20.urdf) 离线核对了关节顺序、轴方向和零点偏移。
 
-当前版本仍需现场验证 Fast DDS 发现、原有画布连线接收 JSON、骨架与实机的动态同步，以及心跳与故障查询共用 `basic_server` 连接时的响应时间。运动状态转换、速度方向、选配件、充电及 Pro 导航也有待实机验收。联调前请确认系统版本为 V1.1.8、外接主机接入 `10.21.31.x` 或 `10.21.33.x` 网段，并确保没有与 `planner` 或 `charge_manager` 并发发布 `/NAV_CMD`。
+2026-12-17 在 M20 Pro（AOS 脱敏标识 `9e9897f79c`，发布记录 `1.1.7`）上只读验证。首次采样 6 秒仅发送 6 次心跳，收到 15 条 `1002:3` 主动上报，均含空的 `ErrorList`。随后本地驱动通过 SSH 转发连接实机，仅允许发送 `100:100`。第 4 次心跳在本地模拟接收超时，故障卡从 `received` 转为 `unavailable`，重连后经 `waiting` 恢复为 `received`。这轮收到 13 条故障上报，49 次手动读与发布结果的状态一致，观测到的 `BasicStatus.MotionState` 始终为 `0`。
+
+此次未下发运动、`stopmotion` 或 `soft_estop` 指令。原生软急停仅用模拟报文验证，未测实机响应时间。合并前仍需现场记录机器标识、固件与驱动版本、心跳超时和重连期间原生停止与软急停的指令回执、时间戳和独立运动状态反馈。现有心跳和原生控制请求仍共用 TCP 锁。
+
+当前版本仍需现场验证 Fast DDS 发现、原有画布连线接收 JSON、骨架与实机的动态同步、速度方向、选配件、充电及 Pro 导航。联调前请确认系统版本为 V1.1.8、外接主机接入 `10.21.31.x` 或 `10.21.33.x` 网段，并确保没有与 `planner` 或 `charge_manager` 并发发布 `/NAV_CMD`。
 
 ## Battery
 

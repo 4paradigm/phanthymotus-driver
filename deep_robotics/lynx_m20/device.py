@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import functools
 import json
 import math
 import os
@@ -10,7 +11,6 @@ import struct
 import threading
 import time
 from array import array
-from functools import cached_property
 
 from basic_server import BasicServerClient
 from common.vendor_runtime import action_schema, jsonable, tool
@@ -641,11 +641,7 @@ class M20StatePlugin:
         if name in self.nodes.streams: return {"state": "running", **self.nodes.streams[name]}
         if name in self.nodes.rtsp_streams: return {"state": "ready", **self.nodes.rtsp_streams[name]}
         if name == "errors":
-            try:
-                return self._fault_status(self.nodes.native.request(*BasicServerClient.FAULT_QUERY))
-            except (OSError, ValueError) as exc:
-                _, stamp, _ = self.nodes.native.latest_fault_report()
-                return self._fault_status(None, stamp, str(exc) or type(exc).__name__)
+            return self._fault_status(*self.nodes.native.latest_fault_report())
         native_queries = {"native_motion_status": (1002, 4), "native_device_status": (1002, 5), "native_basic_status": (1002, 6)}
         if name in native_queries: return self.nodes.native.request(*native_queries[name])
         if name == "ros_graph":
@@ -659,7 +655,7 @@ class M20StatePlugin:
                 "nodes": self.nodes.robot.get_node_names_and_namespaces(),
                 "publishers": {topic: self.nodes.robot.count_publishers(topic) for topic in sources}}
 
-    @cached_property
+    @functools.cached_property
     def _capabilities_json(self):
         return json.dumps(self._capabilities(), ensure_ascii=False, allow_nan=False)
 
