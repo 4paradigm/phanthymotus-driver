@@ -79,8 +79,8 @@ def build_shared_config_schema() -> dict[str, Any]:
             },
             "equipment_id": {
                 "type": "integer",
-                "minimum": 1,
-                "description": "默认目标咖啡机设备 ID（正整数 >= 1；单台设备留空可自动发现）",
+                "minimum": 0,
+                "description": "默认目标咖啡机设备 ID（正整数；首次配置时留空或 0 可自动发现单台设备）",
                 "scope": "shared",
             },
             "lang": {

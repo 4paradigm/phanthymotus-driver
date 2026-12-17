@@ -757,7 +757,7 @@ def test_dynamic_menu_oneof_dropdown_zero_network_io():
         ops_name_prop = tools_after["coffee_ops"]["inputSchema"]["properties"]["goods_name"]
         try_make_prop = tools_after["coffee_ops"]["inputSchema"]["properties"]["incafe_make_config_id"]
         assert name_prop["examples"] == ["郁金香拿铁", "冰美式"]
-        assert ops_name_prop["examples"] == ["郁金香拿铁", "冰美式", "季节限定摩卡"]
+        assert ops_name_prop["examples"] == ["3124", "3125", "3126"]
         assert try_make_prop["examples"] == [3124, 3125]
         assert "anyOf" not in name_prop
         assert "anyOf" not in ops_name_prop
@@ -766,7 +766,7 @@ def test_dynamic_menu_oneof_dropdown_zero_network_io():
         ops_name_oneof = ops_name_prop["oneOf"]
         try_make_oneof = try_make_prop["oneOf"]
         assert name_prop["enum"] == [o["const"] for o in name_oneof] == ["", "郁金香拿铁", "冰美式"]
-        assert ops_name_prop["enum"] == [o["const"] for o in ops_name_oneof] == ["", "郁金香拿铁", "冰美式", "季节限定摩卡"]
+        assert ops_name_prop["enum"] == [o["const"] for o in ops_name_oneof] == ["", "3124", "3125", "3126"]
         assert try_make_prop["enum"] == [o["const"] for o in try_make_oneof] == ["", 3124, 3125]
         assert "18.5" in name_oneof[1]["title"]
         assert "[已下架]" not in ops_name_oneof[1]["title"]
@@ -2219,3 +2219,38 @@ def test_price_overrides_survive_restart_and_failed_write(tmp_path, monkeypatch)
     assert plugin().price_overrides_snapshot()["by_name"] == {"拿铁": 2.5}
     bundle.dispatch("coffee_ops", {"action": "clear_price", "ops_password": "ops_pw"})
     assert plugin().price_overrides_snapshot()["count"] == 0
+
+def test_damaged_prices_keep_driver_available_and_block_unpriced_orders(tmp_path, monkeypatch):
+    monkeypatch.setenv("ARMCAFE_PRICES_DIR", str(tmp_path))
+    path = tmp_path / "armcafe.json"
+    path.write_text("{", encoding="utf-8")
+    coffee = CoffeePlugin({})
+    bundle = DriverBundle([coffee])
+    assert bundle.dispatch("coffee_state", {})["state"] == "idle"
+    assert bundle.dispatch("coffee_menu", {})["state"] == "idle"
+    with pytest.raises(ValueError, match="Price overrides unavailable"):
+        coffee._resolve_effective_price(101, "拿铁", 10)
+    assert path.read_text(encoding="utf-8") == "{"
+    coffee.clear_price_override()
+    assert coffee._resolve_effective_price(101, "拿铁", 10) == 10
+
+def test_menu_keeps_choices_after_single_timeout_then_expires(monkeypatch):
+    requester, _ = _make_fake_coffee_requester()
+    cfg = {"coffee": {"account": "u", "password": "p", "equipment_id": 12}}
+    client = CoffeeApiClient(cfg, requester=requester)
+    changed = threading.Event()
+    coffee = CoffeePlugin(cfg, client=client, tools_changed=changed.set)
+    assert coffee._refresh_menu()["count"] == 2
+    changed.clear()
+    before = coffee.get_tools()[2]["inputSchema"]["properties"]["goods_name"]
+
+    def timeout(**kwargs):
+        raise TimeoutError("test timeout")
+
+    monkeypatch.setattr(client, "query_materials", timeout)
+    assert coffee._refresh_menu()["stale"] is True
+    assert coffee.get_tools()[2]["inputSchema"]["properties"]["goods_name"] == before
+    assert not changed.is_set()
+    coffee._last_menu_success -= 16
+    assert coffee._refresh_menu()["count"] == 0
+    assert changed.is_set()
