@@ -83,14 +83,16 @@ class M20MonitorTests(unittest.TestCase):
         stack.enter_context(patch.dict(sys.modules, {
             "drdds.msg": Mock(), "nav_msgs.msg": Mock(Odometry=type("Odometry", (), {})), "sensor_msgs.msg": Mock(PointCloud2=object),
             "std_msgs.msg": Mock(String=SimpleNamespace, UInt8MultiArray=object), "rclpy.node": Mock(), "rclpy.qos": Mock(),
+            "rclpy.qos_event": Mock(SubscriptionEventCallbacks=SimpleNamespace),
             "rclpy.serialization": Mock(serialize_message=lambda msg: json.loads(msg.data, parse_constant=self.fail)),
         }))
         context = SimpleNamespace(Queue=queue.Queue, Event=threading.Event, RawValue=lambda _, v: SimpleNamespace(value=v))
         with (patch("multiprocessing.get_context", return_value=context), patch("threading.Thread"),
               patch.object(Path, "is_file", return_value=True)):
             self.nodes = m20.M20Nodes({"model_variant": "pro"}, "test", Mock())
-        self.writers = self.nodes.robot.count_publishers
-        self.writers.return_value = 1
+        self.writers = self.nodes.robot.get_publishers_info_by_topic
+        self.connected = [SimpleNamespace(endpoint_gid=[1])]
+        self.writers.return_value = self.connected
         self.receive = {c.args[1]: c.args[2] for c in self.nodes.robot.create_subscription.call_args_list}
         self.queues = {topic.removeprefix("/test/lynx_m20/"): q for q, topic, *_ in self.nodes.core._lanes}
         self.observe = self.nodes.stream_observation
@@ -98,7 +100,7 @@ class M20MonitorTests(unittest.TestCase):
     def test_query_does_not_invalidate_or_republish(self):
         def no_writers(topic):
             self.assertFalse(self.nodes.lock.locked())
-            return 0
+            return []
 
         self.receive["/HES_STATUS"]({"value": 0})
         self.assertEqual({"value": 0}, self.queues["hard_estop"].get_nowait())
@@ -111,25 +113,88 @@ class M20MonitorTests(unittest.TestCase):
         self.receive["/HES_STATUS"]({"value": 0})
         self.assertEqual(1, self.queues["monitor/hard_estop"].qsize())
 
-    def test_estop_reconnect_and_partial_reports(self):
-        def report(**fields):
-            self.nodes.native._remember({"PatrolDevice": {"Type": 1002, "Command": 6, "Items": {"BasicStatus": fields}}})
+    def report(self, **fields):
+        self.nodes.native._remember({"PatrolDevice": {"Type": 1002, "Command": 6, "Items": {"BasicStatus": fields}}})
 
+    def test_older_native_report_cannot_override_disconnected_dds(self):
+        self.report(HES=0)
+        self.clock.return_value += 1
+        self.receive["/HES_STATUS"]({"value": 1})
+        self.clock.return_value += 1
+        self.writers.return_value = []
+        frame = self.observe("hard_estop")
+        self.assertEqual(("no_publisher", None, None), (frame["data_status"], frame["source"], frame["sample"]))
+
+    def test_subsecond_reconnect_keeps_newer_native_until_next_sample(self):
+        self.receive["/HES_STATUS"]({"value": 0})
+        self.clock.return_value += .2
+        self.writers.return_value = []
+        self.report(HES=1)
+        self.clock.return_value += .6
+        self.writers.return_value = self.connected
+        self.nodes._publish_monitor_frames()
+        self.assertEqual({"value": 1}, self.observe("hard_estop")["sample"])
+        self.receive["/HES_STATUS"]({"value": 0})
+        self.assertEqual("/HES_STATUS", self.observe("hard_estop")["source"])
+
+    def test_replaced_publisher_with_unchanged_count_needs_new_sample(self):
+        self.receive["/HES_STATUS"]({"value": 1})
+        self.writers.return_value = [SimpleNamespace(endpoint_gid=[2])]
+        self.assertEqual("waiting_for_sample", self.observe("hard_estop")["data_status"])
+        self.nodes._publish_monitor_frames()
+        self.assertIsNone(self.observe("hard_estop")["sample"])
+        self.receive["/HES_STATUS"]({"value": 0})
+        self.assertEqual({"value": 0}, self.observe("hard_estop")["sample"])
+
+    def test_liveliness_loss_invalidates_dds_without_poll_or_native_report(self):
+        self.receive["/HES_STATUS"]({"value": 1})
+        sub = next(c for c in self.nodes.robot.create_subscription.call_args_list if c.args[1] == "/HES_STATUS")
+        for delta in (-1, 1):
+            sub.kwargs["event_callbacks"].liveliness(SimpleNamespace(alive_count_change=delta))
+        self.assertEqual("waiting_for_sample", self.observe("hard_estop")["data_status"])
+        self.receive["/HES_STATUS"]({"value": 1})
+        self.assertEqual("received", self.observe("hard_estop")["data_status"])
+        self.assertEqual(2, self.queues["monitor/hard_estop"].qsize())
+
+    def test_native_changes_between_ticks_preserve_order(self):
+        self.writers.return_value = []
+        frames = protocol.encode_frame(1, 100, 100)
+        for v in (0, 1, 1, 0):
+            frames += protocol.encode_frame(2, 1002, 6, {"BasicStatus": {"HES": v, "Charge": v}})
+        self.nodes.native._tcp = Mock(recv=Mock(side_effect=[frames]))
+        self.nodes.native.request(100, 100)
+        for key, field in (("hard_estop", "value"), ("charge_status", "state")):
+            q = self.queues["monitor/" + key]
+            self.assertEqual([0, 1, 0], [q.get_nowait()["sample"][field] for _ in range(q.qsize())])
+            self.assertTrue(self.queues[key].empty())
+
+    def test_monitor_errors_do_not_break_raw_or_other_monitors(self):
+        self.writers.side_effect = RuntimeError("graph")
+        self.receive["/HES_STATUS"]({"value": 0})
+        self.assertEqual({"value": 0}, self.queues["hard_estop"].get_nowait())
+        self.writers.side_effect = None
+        self.nodes._monitor_publishers["hard_estop"].publish = Mock(side_effect=RuntimeError("monitor"))
+        self.receive["/HES_STATUS"]({"value": 1})
+        self.assertEqual({"value": 1}, self.queues["hard_estop"].get_nowait())
+        self.nodes._publish_monitor_frames()
+        self.assertFalse(self.queues["monitor/gps"].empty())
+
+    def test_estop_reconnect_and_partial_reports(self):
         self.receive["/HES_STATUS"]({"value": 0})
         self.nodes._publish_monitor_frames()
         frames = self.queues["monitor/hard_estop"]
         self.assertEqual(frames.get_nowait(), frames.get_nowait())
         self.clock.return_value += 50
         self.assertEqual("last_known", self.observe("hard_estop")["data_status"])
-        report(HES=1, Charge=0)
+        self.report(HES=1, Charge=0)
         self.assertEqual({"value": 1}, self.observe("hard_estop")["sample"])
-        self.writers.return_value = 0
+        self.writers.return_value = []
         self.nodes._publish_monitor_frames()
         self.assertEqual({"value": 0}, self.nodes.snapshot()["hard_estop"])
         self.clock.return_value += 1
-        self.writers.return_value = 1
-        report(Charge=1)
-        report()
+        self.writers.return_value = self.connected
+        self.report(Charge=1)
+        self.report()
         self.assertEqual({"value": 1}, self.observe("hard_estop")["sample"])
         self.clock.return_value += 4.5
         self.assertEqual("waiting_for_sample", self.observe("hard_estop")["data_status"])
@@ -164,6 +229,31 @@ class M20MonitorTests(unittest.TestCase):
         self.assertEqual(sample, self.queues["gps"].get_nowait())
         self.clock.return_value += 6
         self.assertEqual("stale", self.observe("gps")["data_status"])
+
+    def test_invalid_fix_replaces_old_coordinates_without_merging(self):
+        def gps(**fields):
+            self.nodes.native._remember({"PatrolDevice": {"Type": 1002, "Command": 5, "Items": {"GPS": fields}}})
+            self.nodes._publish_monitor_frames()
+            return self.queues["monitor/gps"].get_nowait()
+
+        self.assertEqual("reported", gps(FixQuality=2, Latitude=31.1, Longitude=120.0)["fix_status"])
+        self.clock.return_value += 1
+        self.assertEqual(1, gps()["sample_age_sec"])
+        self.assertEqual("unknown", gps(Latitude=31.2)["fix_status"])
+        for quality in (None, True, "2", -1):
+            frame = gps(FixQuality=quality, Latitude=31.1)
+            self.assertEqual("unknown", frame["fix_status"])
+            self.assertIsNone(frame["sample"]["data"]["latitude"])
+            self.assertIsNone(frame["sample"]["data"]["longitude"])
+            self.assertNotIn("longitude", self.observe("gps")["sample"]["data"])
+        self.assertEqual("no_fix", gps(FixQuality=0)["fix_status"])
+
+    def test_event_summary_extracts_action_without_copying_command(self):
+        for event, field in (("motion_started", "current"), ("motion_stopped", "previous")):
+            self.nodes.publish_motion_event(event, **{field: {"action": "velocity", "transport": "ros2"}})
+            summary = self.observe("motion_info")["last_event"]
+            self.assertEqual("velocity", summary["action"])
+            self.assertNotIn(field, summary)
 
     def test_motion_feedback_and_simultaneous_events_use_fifo(self):
         events = self.queues["motion_events"]
@@ -323,7 +413,6 @@ class LynxM20ContractTests(unittest.TestCase):
         nodes.lock = threading.Lock()
         nodes.values = {}
         nodes._received_at = {}
-        nodes._disconnected = set()
         publisher = FakePublisher()
         callback = nodes._callback("imu", publisher, as_json=True, string_type=FakeString)
         callback(FakeImu())
@@ -567,7 +656,6 @@ class LynxM20LidarDeploymentTests(unittest.TestCase):
         self.nodes = object.__new__(m20.M20Nodes)
         self.nodes.lock = threading.Lock()
         self.nodes.values, self.nodes._received_at = {}, {}
-        self.nodes._disconnected = set()
         self.nodes.robot = Mock()
         self.nodes.core = SimpleNamespace(errors=dict)
         self.nodes.native = protocol.BasicServerClient({})
@@ -596,7 +684,8 @@ class LynxM20LidarDeploymentTests(unittest.TestCase):
 
     def test_motion_json_keeps_payload_and_normalizes_nonfinite_values(self):
         pub = Mock()
-        self.nodes._last_motion_state = self.nodes._last_gait = None
+        self.nodes._feedback_baseline = {}
+        self.nodes._update_monitor = Mock()
         receive = self.nodes._callback("motion_info", pub, as_json=True, string_type=SimpleNamespace)
         for load in (0.0, 6.25):
             receive({"data": {"payload": load, "vel_x": float("nan")}})
@@ -653,6 +742,7 @@ class LynxM20LidarDeploymentTests(unittest.TestCase):
         robot, core, outputs = Mock(), Mock(), {}
         core.create_publisher.side_effect = lambda cls, topic, depth, *, latest_only=None: outputs.setdefault(topic, Mock())
         modules = {name: Mock() for name in ("drdds.msg", "nav_msgs.msg", "sensor_msgs.msg", "rclpy.qos")}
+        modules["rclpy.qos_event"] = Mock(SubscriptionEventCallbacks=SimpleNamespace)
         modules["rclpy.node"] = Mock(Node=Mock(return_value=robot))
         modules["domain_bridge"] = Mock(CoreBridge=Mock(return_value=core))
         core.errors.return_value = {}

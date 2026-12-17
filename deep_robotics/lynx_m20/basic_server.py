@@ -101,6 +101,7 @@ class BasicServerClient:
         self._thread = None
         self.latest = {}
         self._status_reports = {}
+        self.on_status = None
         self.last_error = None
 
     def _next_id(self) -> int:
@@ -117,6 +118,7 @@ class BasicServerClient:
         body = payload.get("PatrolDevice", {})
         key = f"{body.get('Type')}:{body.get('Command')}"
         items = body.get("Items")
+        samples = {}
         with self._state_lock:
             self.latest[key] = payload
             if not isinstance(items, dict) or items.get("ErrorCode"):
@@ -126,12 +128,17 @@ class BasicServerClient:
             basic, gps = items.get("BasicStatus"), items.get("GPS")
             if key == "1002:6" and isinstance(basic, dict):
                 if type(basic.get("HES")) is int and basic["HES"] in (0, 1):
-                    self._status_reports["hard_estop"] = now, source, {"value": basic["HES"]}
+                    samples["hard_estop"] = {"value": basic["HES"]}
                 if type(basic.get("Charge")) is int:
-                    self._status_reports["charge_status"] = now, source, {"state": basic["Charge"], "error_code": None}
-            if key == "1002:5" and isinstance(gps, dict) and type(gps.get("FixQuality")) is int:
-                data = {k.lower(): gps[k] for k in GPS_FIELDS if k in gps}
-                self._status_reports["gps"] = now, source, {"data": data}
+                    samples["charge_status"] = {"state": basic["Charge"], "error_code": None}
+            if key == "1002:5" and isinstance(gps, dict) and gps:
+                samples["gps"] = {"data": {k.lower(): gps[k] for k in GPS_FIELDS if k in gps}}
+            for name, sample in samples.items():
+                self._status_reports[name] = now, source, sample
+        # The listener can read status_report() and must run before the next TCP frame.
+        if self.on_status:
+            for name in samples:
+                self.on_status(name)
 
     def status_report(self, key: str, now: float, max_age: float):
         with self._state_lock:

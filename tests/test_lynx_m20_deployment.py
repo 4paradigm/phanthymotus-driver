@@ -131,11 +131,12 @@ class RuntimeIntegrationTests(unittest.TestCase):
             "sensor_msgs.msg": SimpleNamespace(Imu=type("Imu", (), {}), PointCloud2=type("PointCloud2", (), {})),
             "std_msgs.msg": SimpleNamespace(String=type("String", (), {}), UInt8MultiArray=type("UInt8MultiArray", (), {})),
             "rclpy.qos": Mock(QoSProfile=SimpleNamespace),
+            "rclpy.qos_event": Mock(SubscriptionEventCallbacks=SimpleNamespace),
         }
         for variant in ("standard", "pro"):
             with self.subTest(variant=variant):
                 robot, core, native = Mock(), Mock(), Mock(host="10.21.31.103")
-                robot.count_publishers.return_value = 0
+                robot.get_publishers_info_by_topic.return_value = []
                 native.status_report.return_value = None
                 modules = dict(imports, **{"rclpy.node": SimpleNamespace(Node=Mock(return_value=robot)),
                                           "domain_bridge": SimpleNamespace(CoreBridge=Mock(return_value=core))})

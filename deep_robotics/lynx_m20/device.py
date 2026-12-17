@@ -21,6 +21,7 @@ STREAM_STALE_AFTER_S = 3.0
 MAX_LIDAR_POINTS = 10000
 LIDAR_CARDS = ("lidar", "lidar_rear")
 STATUS_SENSORS = ("hard_estop", "charge_status", "gps")
+MONITORED_STREAMS = (*STATUS_SENSORS, "motion_info")
 STATUS_MAX_AGE_SEC = 5.0
 CHANGE_FIELDS = {"hard_estop": ("value",), "charge_status": ("state", "error_code")}
 
@@ -85,6 +86,7 @@ class M20Nodes:
         from std_msgs.msg import String, UInt8MultiArray
         from rclpy.node import Node
         from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+        from rclpy.qos_event import SubscriptionEventCallbacks
 
         self.config = config
         self.variant = str(config.get("model_variant", "standard")).lower()
@@ -106,7 +108,9 @@ class M20Nodes:
         self._header_lock = threading.Lock()
         self.values = {}
         self._received_at = {}
-        self._disconnected = set()
+        self._sample_writers = {}  # DDS endpoint IDs observed with each sample
+        self._monitor_lock = threading.Lock()
+        self._last_status = {}
         self.streams = {}
         self.frame_id = 0
         self.native_velocity_command = 25
@@ -120,8 +124,7 @@ class M20Nodes:
         self._last_motion_event = None
         self._motion_event_seq = 0
         self._active_motion = None
-        self._last_motion_state = None
-        self._last_gait = None
+        self._feedback_baseline = {}
         self.rtsp_streams = {
             "camera_front": {"url": f"rtsp://{self.native.host}:8554/video1", "format": "video/h265"},
             "camera_rear": {"url": f"rtsp://{self.native.host}:8554/video2", "format": "video/h265"},
@@ -159,19 +162,24 @@ class M20Nodes:
             qos = depth
             if key in STATUS_SENSORS:
                 monitor = f"/{namespace}/lynx_m20/monitor/{key}"
-                self.streams[key].update(raw_topic=core_topic, monitor_topic=monitor)
+                self.streams[key]["monitor_topic"] = monitor
                 self._monitor_publishers[key] = self.core.create_publisher(String, monitor, depth, latest_only=key not in CHANGE_FIELDS)
                 retained = key == "hard_estop"
                 qos = QoSProfile(depth=depth,
                                  reliability=ReliabilityPolicy.RELIABLE if retained else ReliabilityPolicy.BEST_EFFORT,
                                  durability=DurabilityPolicy.TRANSIENT_LOCAL if retained else DurabilityPolicy.VOLATILE)
+            events = None
+            if key in self._monitor_publishers:
+                events = SubscriptionEventCallbacks(liveliness=lambda event, k=key: self._liveliness(k, event))
             self.robot.create_subscription(
                 msg_type,
                 robot_topic,
                 self._callback(key, pub, as_json=as_json, string_type=String),
                 qos,
+                event_callbacks=events,
             )
 
+        self.native.on_status = self._update_monitor
         self._monitor_timer = self.robot.create_timer(1.0, self._publish_monitor_frames)
         self._start_state_stream(String, f"/{namespace}/lynx_m20/state")
         self._motion_thread.start()
@@ -184,16 +192,18 @@ class M20Nodes:
             publisher.publish(string_type(data=payload))
         self.robot.create_timer(1.0, publish)
 
+    def _liveliness(self, key, event):
+        # Loss and rejoin may be coalesced into a net change of zero.
+        if event.alive_count_change <= 0:
+            with self.lock:
+                self._sample_writers.pop(key, None)
+
     def _record_stream(self, key, value, received_at):
         value = _state_json_value(value)
         with self.lock:
-            previous = {} if key in self._disconnected else self.values.get(key, {})
-            self._disconnected.discard(key)
             self.values[key] = value
             if received_at is not None:
                 self._received_at[key] = received_at
-        if any(value.get(k) != previous.get(k) for k in CHANGE_FIELDS.get(key, ())):
-            self._publish_monitor_frame(key)
         return value
 
     def _lidar_callback(self, key, publisher, array_type, *, reject_combined=True):
@@ -251,72 +261,102 @@ class M20Nodes:
                 data = value.get("data", {}) if isinstance(value, dict) else {}
                 motion_state = data.get("motion_state", {}).get("state")
                 gait = data.get("gait_state", {}).get("gait")
-                if motion_state is not None and motion_state != self._last_motion_state:
-                    previous = self._last_motion_state
-                    self._last_motion_state = motion_state
-                    if previous is not None:
-                        self.publish_motion_event("motion_state_changed", previous=previous, current=motion_state, confirmed=True)
-                if gait is not None and gait != self._last_gait:
-                    previous = self._last_gait
-                    self._last_gait = gait
-                    if previous is not None:
-                        self.publish_motion_event("gait_changed", previous=previous, current=gait, confirmed=True)
+                for event, current in (("motion_state_changed", motion_state), ("gait_changed", gait)):
+                    if current is None:
+                        continue
+                    previous = self._feedback_baseline.get(event)
+                    self._feedback_baseline[event] = current
+                    if previous is not None and current != previous:
+                        self.publish_motion_event(event, previous=previous, current=current, confirmed=True)
+            if key in MONITORED_STREAMS:
+                self._update_monitor(key, dds=True)
         return callback
 
-    def _dds_sample(self, key, now, count):
-        topic = self.streams[key]["robot_topic"]
-        count = self.robot.count_publishers(topic) if count is None else count
-        with self.lock:
-            received = self._received_at.get(key)
-            if not count or received is None or key in self._disconnected:
-                return count, "waiting_for_sample" if count else "no_publisher", None, None, None
-            status = "received"
-            if now - received > STATUS_MAX_AGE_SEC:
-                status = "last_known" if key == "hard_estop" else "stale"
-            return count, status, received, topic, self.values[key]
+    def _writers(self, key):
+        # A replacement writer can appear between ticks with the same publisher count.
+        endpoints = self.robot.get_publishers_info_by_topic(self.streams[key]["robot_topic"])
+        return frozenset(bytes(e.endpoint_gid) for e in endpoints)
 
-    def stream_observation(self, key, count=None):
+    def stream_observation(self, key, writers=None):
+        topic = self.streams[key]["robot_topic"]
+        if writers is None:
+            writers = self._writers(key)
         now = time.monotonic()
-        count, status, received, source, sample = self._dds_sample(key, now, count)
-        if status != "received" and (report := self.native.status_report(key, now, STATUS_MAX_AGE_SEC)):
-            received, source, sample = report
-            status = "received"
+        with self.lock:
+            last_dds = self._received_at.get(key)
+            if writers and writers == self._sample_writers.get(key):
+                received, source, sample = last_dds, topic, self.values[key]
+                status = "received"
+                if now - received > STATUS_MAX_AGE_SEC:
+                    status = "last_known" if key == "hard_estop" else "stale"
+            else:
+                received = source = sample = None
+                status = "waiting_for_sample" if writers else "no_publisher"
+        if status != "received" and key in STATUS_SENSORS:
+            report = self.native.status_report(key, now, STATUS_MAX_AGE_SEC)
+            if report and (last_dds is None or report[0] > last_dds):
+                received, source, sample = report
+                status = "received"
         age = round(max(0, now - received), 3) if received is not None else None
-        result = dict(data_status=status, source=source, publisher_count=count, sample=_state_json_value(sample), sample_age_sec=age)
+        result = dict(data_status=status, source=source, publisher_count=len(writers), sample=sample, sample_age_sec=age)
         if key == "gps":
             quality = sample.get("data", {}).get("fixquality") if status == "received" else None
             result["fix_status"] = "unknown"
             if type(quality) is int and quality >= 0:
                 result["fix_status"] = "reported" if quality else "no_fix"
         if key == "motion_info":
-            result["last_event"] = _state_json_value(self._last_motion_event)
+            result["last_event"] = self._last_motion_event
         return result
 
-    def _publish_monitor_frame(self, key, count=None):
-        from std_msgs.msg import String
-        frame = self.stream_observation(key, count)
-        if frame["data_status"] == "stale":
-            frame["sample"] = None
-        elif key == "gps" and frame["sample"] and frame["fix_status"] != "reported":
-            frame["sample"].setdefault("data", {}).update(latitude=None, longitude=None)
-        self._monitor_publishers[key].publish(String(data=json.dumps(frame, allow_nan=False)))
-
-    def _publish_monitor_frames(self):
+    def _update_monitor(self, key, *, dds=False, periodic=False):
         if self._closed:
             return
-        for key in self._monitor_publishers:
-            count = self.robot.count_publishers(self.streams[key]["robot_topic"])
-            if not count:
+        try:
+            with self._monitor_lock:
+                writers = self._writers(key)
                 with self.lock:
-                    self._disconnected.add(key)
-            self._publish_monitor_frame(key, count)
+                    changed = self._sample_writers.get(key) != writers
+                    if dds:
+                        self._sample_writers[key] = writers
+                    elif changed:
+                        self._sample_writers.pop(key, None)
+                if dds and changed:
+                    self._last_status.pop(key, None)
+                if periodic or key in CHANGE_FIELDS:
+                    self._publish_monitor_frame(key, writers, periodic)
+        except Exception as exc:
+            print(f"[lynx_m20] monitor {key} failed ({type(exc).__name__})", flush=True)
+
+    def _publish_monitor_frame(self, key, writers, periodic):
+        from std_msgs.msg import String
+        frame = self.stream_observation(key, writers)
+        sample = frame["sample"] or {}
+        if frame["data_status"] == "stale":
+            frame["sample"] = None
+        elif key == "gps" and sample and frame["fix_status"] != "reported":
+            frame["sample"] = dict(sample, data=dict(sample.get("data", {}), latitude=None, longitude=None))
+        if key in CHANGE_FIELDS:
+            signature = (frame["data_status"], frame["source"], *(sample.get(k) for k in CHANGE_FIELDS[key]))
+            if not periodic and (frame["data_status"] != "received" or signature == self._last_status.get(key)):
+                return
+        self._monitor_publishers[key].publish(String(data=json.dumps(frame, allow_nan=False)))
+        if key in CHANGE_FIELDS:
+            self._last_status[key] = signature
+
+    def _publish_monitor_frames(self):
+        for key in self._monitor_publishers:
+            self._update_monitor(key, periodic=True)
 
     def publish_motion_event(self, event: str, **data) -> dict:
         from std_msgs.msg import String
         with self._event_lock:
             self._motion_event_seq += 1
             payload = {**_state_json_value(jsonable(data)), "event": event, "seq": self._motion_event_seq, "timestamp": time.time()}
-            self._last_motion_event = {k: payload[k] for k in ("event", "seq", "timestamp", "reason", "action") if k in payload}
+            summary = {k: payload[k] for k in ("event", "seq", "timestamp", "reason", "action") if k in payload}
+            for command in (payload.get("current"), payload.get("previous")):
+                if isinstance(command, dict) and "action" in command:
+                    summary.setdefault("action", command["action"])
+            self._last_motion_event = summary
             self.motion_event_pub.publish(String(data=json.dumps(payload, ensure_ascii=False, allow_nan=False)))
         return payload
 
@@ -527,7 +567,7 @@ class M20Nodes:
             state = "invalid"
         elif age is None:
             state = "waiting"
-        elif age >= STREAM_STALE_AFTER_S or key in self._disconnected:
+        elif age >= STREAM_STALE_AFTER_S or (key in MONITORED_STREAMS and not self._sample_writers.get(key)):
             state = "last_known" if key in STATUS_SENSORS else "stale"
         return dict(robot_topic=self.streams[key]["robot_topic"], state=state,
                     age_s=None if age is None else round(age, 3))
@@ -571,10 +611,9 @@ class M20StatePlugin:
         if name == "state":
             return self.nodes.state_output
         item = self.nodes.streams.get(name) or self.nodes.rtsp_streams.get(name)
-        if item and "monitor_topic" in item:
-            return [{"topic": item[field], "format": item["format"]} for field in ("topic", "monitor_topic")]
         if item:
-            return [{"topic": item.get("topic") or item["url"], "format": item["format"]}]
+            return [{"topic": item[field], "format": item["format"]}
+                    for field in ("topic", "monitor_topic", "url") if field in item]
 
     def get_tools(self):
         result = [tool("state", "sensor", "山猫 M20 ROS 2 与 basic_server 聚合状态", topic_out=self._topic_out("state"))]
@@ -593,7 +632,8 @@ class M20StatePlugin:
     def dispatch(self, action, args):
         name = args.get("_tool_name")
         if name in STATUS_SENSORS and action not in ("start", "stop"):
-            return {"state": "ready" if action == "info" else "running", **self.nodes.streams[name],
+            stream = self.nodes.streams[name]
+            return {"state": "ready" if action == "info" else "running", **stream, "raw_topic": stream["topic"],
                     "topic_out": self._topic_out(name), **self.nodes.stream_observation(name)}
         if action in ("info", "start"):
             if output := self._topic_out(name):
