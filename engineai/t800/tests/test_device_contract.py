@@ -17,6 +17,9 @@ from pathlib import Path
 from unittest import mock
 
 
+import yaml
+
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
@@ -179,6 +182,21 @@ class FakeExecutor:
         self.nodes.append(node)
 
 
+class FakeInputExecutor(FakeExecutor):
+    def __init__(self, *, context):
+        super().__init__()
+        self.closed = False
+
+    def spin_once(self, timeout_sec):
+        time.sleep(min(timeout_sec, 0.005))
+
+    def remove_node(self, node):
+        self.nodes.remove(node)
+
+    def shutdown(self):
+        self.closed = True
+
+
 class FakeRos:
     def __init__(self):
         self.ctx_robot = object()
@@ -188,6 +206,8 @@ class FakeRos:
 
 
 def install_ros_stubs():
+    executors = sys.modules.setdefault("rclpy.executors", types.ModuleType("rclpy.executors"))
+    executors.SingleThreadedExecutor = FakeInputExecutor
     rclpy_node = types.ModuleType("rclpy.node")
     rclpy_node.Node = FakeNode
     rclpy_qos = types.ModuleType("rclpy.qos")
@@ -206,6 +226,7 @@ def install_ros_stubs():
 
     sensor_msgs = types.ModuleType("sensor_msgs.msg")
     sensor_msgs.PointCloud2 = type("PointCloud2", (Message,), {})
+    sensor_msgs.PointField = types.SimpleNamespace(UINT32=6, FLOAT32=7)
     sensor_msgs.CompressedImage = type("CompressedImage", (Message,), {})
     sensor_msgs.Image = type("Image", (Message,), {})
     sys.modules["sensor_msgs.msg"] = sensor_msgs
@@ -328,6 +349,7 @@ class DevicePluginContractTests(unittest.TestCase):
         self.device._notify_acp_completion = self._original_notify_acp
 
     def test_complete_tool_surface_is_declared(self):
+        from camera_pointcloud import CameraPointCloudPlugin
         from virtual_gamepad import VirtualGamepadPlugin
 
         motion_mode = self.device.SafeMotionModePlugin(CONFIG, "robot", self.ros, self.state)
@@ -347,6 +369,7 @@ class DevicePluginContractTests(unittest.TestCase):
             self.device.MicPlugin(CONFIG, "robot", self.ros),
             self.device.SpeakerPlugin(CONFIG, "robot", self.ros),
             self.device.VisionPlugin(CONFIG, "robot", self.ros),
+            CameraPointCloudPlugin(CONFIG, "robot", self.ros),
             self.device.MotorPowerPlugin(CONFIG, "robot", self.ros),
             self.device.NativeNodeControlPlugin(CONFIG, "robot", self.ros),
             self.device.SafetyControlPlugin(CONFIG, "robot", self.ros, self.state),
@@ -372,12 +395,12 @@ class DevicePluginContractTests(unittest.TestCase):
              "native_interface_probe",
              "loco", "safe_motion_mode", "dance", "joint_plan", "joint_plan_state", "gesture", "head",
              "joint_override", "joint_bridge",
-             "led", "tts", "mic", "speaker", "pointcloud", "camera", "depth",
+             "led", "tts", "mic", "speaker", "pointcloud", "camera", "depth", "camera_pointcloud",
              "motor_power", "native_node_control", "virtual_gamepad", "safety", "native_sdk"},
             names,
         )
-        self.assertEqual(44, len(names))
-        self.assertEqual(44, len(definitions), "tool names must be unique")
+        self.assertEqual(45, len(names))
+        self.assertEqual(45, len(definitions), "tool names must be unique")
         for tool in definitions:
             schema = tool.get("inputSchema")
             self.assertEqual("object", schema.get("type"), tool["name"])
@@ -3076,6 +3099,473 @@ class DevicePluginContractTests(unittest.TestCase):
         health = plugin.health_sources()["odin2_pointcloud"]
         self.assertEqual("running", health["state"])
         self.assertFalse(health["stale"])
+
+    def _fusion_fixture(self, web=False, deployed=False):
+        import camera_pointcloud as camera
+
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        path = Path(folder.name) / "calib.yaml"
+        path.write_text("""
+Tcl_0: [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]
+cam_0: {image_width: 63, image_height: 63, cam_model: FishPoly,
+        A11: 60, A22: 60, A12: 0, u0: 30, v0: 30,
+        k2: 0, k3: 0, k4: 0, k5: 0, k6: 0, k7: 0}
+cam_0: {image_width: 126, image_height: 126, cam_model: FishPoly}
+""")
+        opts = {"mode": "fusion", "calibration": str(path),
+                "web": {"enabled": web, "port": 0}}
+        if deployed:
+            config = yaml.safe_load((ROOT / "config.yaml").read_text())
+            settings = config["plugins"]["camera_pointcloud"]
+            self.assertEqual("fusion", settings["mode"])
+            self.assertEqual("/etc/odin2/calib.yaml", settings["calibration"])
+            # Simulate the container bind mount in a private temporary directory.
+            settings["calibration"] = str(path)
+            settings["web"]["enabled"] = False
+        else:
+            config = dict(CONFIG, plugins={"camera_pointcloud": opts})
+        with mock.patch.dict(os.environ, {"T800_CAMERA_POINTCLOUD_MODE": ""}):
+            plugin = camera.CameraPointCloudPlugin(config, "robot", self.ros)
+        self.addCleanup(plugin.stop)
+        plugin.start()
+        ns = types.SimpleNamespace
+        cloud = ns(header=ns(stamp=ns(sec=1, nanosec=0), frame_id="device0/odom"),
+                   width=1, height=1, point_step=12, row_step=12, is_bigendian=True,
+                   fields=[ns(name=k, offset=4*i, datatype=7, count=1)
+                           for i, k in enumerate("xyz")], data=struct.pack(">fff", 0, 0, 2))
+        image = ns(header=ns(stamp=ns(sec=1, nanosec=1000000)), width=63, height=63,
+                   encoding="rgb8", step=190, data=(bytes([12, 45, 99])*63 + b"0")*63)
+        return plugin, cloud, image
+
+    def test_fusion_native_color_header_and_height_preview(self):
+        import camera_pointcloud as camera
+
+        plugin, cloud, image = self._fusion_fixture(web=True)
+        self.assertTrue(plugin._subscription.topic.endswith("/cloud/raw"))
+        self.assertTrue(plugin._image_subscription.topic.endswith("/camera0/raw"))
+        with mock.patch.object(camera, "PointField", type("Field", (), {"FLOAT32": 7, "UINT32": 6})):
+            plugin._subscription.callback(cloud)
+            plugin._image_subscription.callback(image)
+            deadline = time.monotonic() + 2
+            while not plugin._color_cloud_pub.messages and time.monotonic() < deadline:
+                time.sleep(0.01)
+        status = plugin.dispatch("status", {})
+        self.assertIsNone(status["fusion_error"])
+        self.assertEqual(1, status["frames"])
+        self.assertEqual(1.0, status["sync_delta_ms"])
+        native = plugin._native_color_cloud_pub.messages[0]
+        self.assertIs(native.header, cloud.header)
+        self.assertEqual([0, 4, 8, 16], [f.offset for f in native.fields])
+        self.assertEqual(32 * native.width, len(native.data))
+        self.assertEqual((99, 45, 12), struct.unpack_from("BBB", native.data, 16))
+        self.assertEqual(2, struct.unpack_from("<f", native.data, 8)[0])
+        preview = plugin._color_cloud_pub.messages[0]
+        self.assertEqual((12, native.width), struct.unpack_from("<II", preview.data))
+        self.assertEqual(-2, struct.unpack_from("<f", preview.data, 16)[0])
+        frame = plugin._viewer.frame(0, 0)
+        end = 4 + struct.unpack_from("<I", frame)[0]
+        meta = json.loads(frame[4:end])
+        self.assertEqual(native.width, meta["total"])
+        self.assertEqual(2, meta["origin"][2])
+        self.assertEqual([99, 45, 12], list(frame[end+6*native.width::native.width]))
+
+    def test_fusion_start_recovers_after_input_executor_exit(self):
+        import camera_pointcloud as camera
+
+        with mock.patch.object(FakeInputExecutor, "spin_once", side_effect=RuntimeError("input lost")):
+            plugin, cloud, image = self._fusion_fixture()
+            failed = plugin._input_thread
+            failed.join(2)
+        self.assertFalse(failed.is_alive())
+        self.assertIn("input lost", plugin.dispatch("status", {})["fusion_error"])
+        old_cloud, old_image = plugin._subscription, plugin._image_subscription
+        old_child = plugin._child
+        status = plugin.dispatch("start", {})
+        self.assertIsNone(status["fusion_error"])
+        self.assertEqual("running", status["state"])
+        self.assertEqual("waiting", status["data_state"])
+        self.assertTrue(old_child.cancelled)
+        self.assertEqual(2, len(plugin._sub_node.subscriptions))
+        self.assertIsNot(old_cloud, plugin._subscription)
+        self.assertIsNot(old_image, plugin._image_subscription)
+        recovered = plugin._input_thread
+        self.assertTrue(recovered.is_alive())
+        plugin.start()
+        self.assertIs(recovered, plugin._input_thread)
+        old_cloud.callback(cloud)
+        old_image.callback(image)
+        self.assertFalse(plugin._events["cloud"])
+        self.assertFalse(plugin._events["image"])
+        with mock.patch.object(camera, "PointField", type("Field", (), {"FLOAT32": 7, "UINT32": 6})):
+            plugin._subscription.callback(cloud)
+            plugin._image_subscription.callback(image)
+            deadline = time.monotonic() + 3
+            while not plugin._frames and time.monotonic() < deadline:
+                time.sleep(0.01)
+        self.assertEqual("running", plugin.dispatch("status", {})["data_state"])
+        self.assertEqual(1, len(plugin._native_color_cloud_pub.messages))
+        self.assertEqual(1, len(plugin._color_cloud_pub.messages))
+
+    def test_fusion_stop_drains_input_before_destroy_and_restarts(self):
+        entered, release = threading.Event(), threading.Event()
+        inputs = []
+
+        def spin(executor, timeout_sec):
+            inputs.append(executor)
+            entered.set()
+            release.wait(2)
+
+        with mock.patch.object(FakeInputExecutor, "spin_once", spin):
+            plugin, cloud, image = self._fusion_fixture(web=True)
+            self.assertTrue(entered.wait(1))
+            self.assertNotIn(plugin._sub_node, self.ros.executor_robot.nodes)
+            thread = plugin._input_thread
+            stopping = threading.Thread(target=plugin.stop)
+            stopping.start()
+            try:
+                self.assertTrue(plugin._input_stop.wait(1))
+                self.assertTrue(thread.is_alive())
+                self.assertEqual(2, len(plugin._sub_node.subscriptions))
+                self.assertTrue(plugin._lock.acquire(timeout=0.5))
+                plugin._lock.release()
+                plugin._subscription.callback(cloud)
+                self.assertEqual(0, len(plugin._clouds))
+            finally:
+                release.set()
+                stopping.join(2)
+        self.assertFalse(stopping.is_alive())
+        self.assertFalse(thread.is_alive())
+        self.assertTrue(inputs[0].closed)
+        self.assertEqual([], plugin._sub_node.subscriptions)
+        plugin.start()
+        self.assertTrue(plugin._input_thread.is_alive())
+        self.assertEqual(2, len(plugin._sub_node.subscriptions))
+        self.assertIsNotNone(plugin._viewer)
+
+    def test_fusion_rejects_unsynced_and_previous_generation(self):
+        plugin, cloud, image = self._fusion_fixture()
+        old_image = plugin._image_subscription.callback
+        image.header.stamp.nanosec = 50000000
+        plugin._subscription.callback(cloud)
+        old_image(image)
+        self.assertIn("timestamp", plugin.dispatch("status", {})["fusion_error"])
+        plugin.stop()
+        plugin.start()
+        image.header.stamp.nanosec = 0
+        old_image(image)
+        plugin._subscription.callback(cloud)
+        self.assertEqual(0, len(plugin._images))
+        self.assertEqual("waiting", plugin.dispatch("status", {})["data_state"])
+        self.assertEqual(2, len(plugin._sub_node.subscriptions))
+
+    def test_fusion_restart_during_worker_conversion(self):
+        import camera_pointcloud as camera
+
+        plugin, cloud, image = self._fusion_fixture()
+        entered, release = threading.Event(), threading.Event()
+        workers = []
+
+        run = camera.FusionProcess.run
+
+        def block(model, xyz, image_data):
+            result = run(model, xyz, image_data)
+            workers.append(threading.current_thread())
+            entered.set()
+            release.wait(2)
+            return result
+
+        with mock.patch.object(camera.FusionProcess, "run", block), \
+             mock.patch.object(camera, "PointField", type("Field", (), {"FLOAT32": 7, "UINT32": 6})), \
+             mock.patch.object(plugin, "_publish", wraps=plugin._publish) as publish:
+            plugin._subscription.callback(cloud)
+            plugin._image_subscription.callback(image)
+            self.assertTrue(entered.wait(2))
+            plugin.stop()
+            plugin.start()
+            release.set()
+            workers[0].join(2)
+            self.assertFalse(workers[0].is_alive())
+            publish.assert_called_once()
+            self.assertEqual("waiting", plugin.dispatch("status", {})["data_state"])
+            self.assertEqual([], plugin._native_color_cloud_pub.messages)
+            self.assertEqual([], plugin._color_cloud_pub.messages)
+            self.assertIsNone(plugin.dispatch("status", {})["fusion_error"])
+
+    def test_fusion_child_reuse_and_recovery(self):
+        from camera_pointcloud_fusion import Fusion, FusionProcess, image_data, xyz_data
+
+        plugin, cloud, image = self._fusion_fixture()
+        child = FusionProcess(plugin._calibration, 3)
+        self.addCleanup(child.close)
+        xyz, bgr = xyz_data(cloud), image_data(image)
+        expected = Fusion(plugin._calibration.read_text(), 63, 63).run(xyz, bgr)
+        result, elapsed = child.run(xyz, bgr)
+        self.assertEqual(expected.tobytes(), result.tobytes())
+        self.assertGreaterEqual(elapsed, 0)
+        first = child.process
+        self.assertNotEqual(os.getpid(), first.pid)
+        child.run(xyz, bgr)
+        self.assertIs(first, child.process)
+        first.kill()
+        first.wait(timeout=2)
+        with self.assertRaises((OSError, EOFError)):
+            child.run(xyz, bgr)
+        self.assertIsNone(child.process)
+        child.retry_after = 0
+        self.assertEqual(expected.tobytes(), child.run(xyz, bgr)[0].tobytes())
+        second = child.process
+        child.close()
+        self.assertIsNotNone(second.poll())
+
+    def test_fusion_stop_reaps_active_child(self):
+        import camera_pointcloud as camera
+
+        plugin, cloud, image = self._fusion_fixture()
+        child = plugin._child
+        with mock.patch.object(camera, "PointField", type("Field", (), {"FLOAT32": 7, "UINT32": 6})):
+            plugin._subscription.callback(cloud)
+            plugin._image_subscription.callback(image)
+            deadline = time.monotonic() + 4
+            while not plugin._frames and time.monotonic() < deadline:
+                time.sleep(0.01)
+        stats = plugin.dispatch("status", {})["performance"]
+        self.assertIsNotNone(stats["compute_ms"])
+        self.assertGreaterEqual(stats["ipc_ms"], 0)
+        process = child.process
+        plugin.stop()
+        self.assertTrue(child.cancelled)
+        self.assertEqual(0, process.wait(timeout=2))
+
+    def test_fusion_missing_calibration_reports_error_without_fallback(self):
+        self._check_invalid_mount(directory=False)
+
+    def test_fusion_calibration_mounted_as_directory_reports_error(self):
+        self._check_invalid_mount(directory=True)
+
+    def _check_invalid_mount(self, directory):
+        plugin, cloud, image = self._fusion_fixture(deployed=True)
+        plugin._calibration.unlink()
+        if directory:
+            plugin._calibration.mkdir()
+        plugin._subscription.callback(cloud)
+        plugin._image_subscription.callback(image)
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            status = plugin.dispatch("status", {})
+            if status["fusion_error"]:
+                break
+            time.sleep(0.01)
+        self.assertIn(str(plugin._calibration), status["fusion_error"])
+        self.assertIn("[Errno 21]" if directory else "[Errno 2]", status["fusion_error"])
+        self.assertEqual("running", status["state"])
+        self.assertEqual("waiting", status["data_state"])
+        self.assertEqual([], plugin._native_color_cloud_pub.messages)
+        self.assertEqual([], plugin._color_cloud_pub.messages)
+
+    def test_fusion_default_config_and_passthrough_override(self):
+        from camera_pointcloud import CameraPointCloudPlugin
+
+        config = yaml.safe_load((ROOT / "config.yaml").read_text())
+        with mock.patch.dict(os.environ, {"T800_CAMERA_POINTCLOUD_MODE": ""}):
+            plugin = CameraPointCloudPlugin(config, "robot", self.ros)
+            self.assertEqual("fusion", plugin.dispatch("status", {})["mode"])
+        with mock.patch.dict(os.environ, {"T800_CAMERA_POINTCLOUD_MODE": "passthrough"}):
+            plugin = CameraPointCloudPlugin(config, "robot", self.ros)
+            self.addCleanup(plugin.stop)
+            self.assertEqual("passthrough", plugin.dispatch("start", {})["mode"])
+            self.assertEqual("/manifold/ODIN2/device0/depth_cloud", plugin._subscription.topic)
+
+    def test_camera_web_native_rgb_and_restart(self):
+        from http.client import HTTPConnection
+        from urllib.parse import urlsplit
+        from camera_pointcloud import CameraPointCloudPlugin
+
+        options = {"web": {"enabled": True, "bind": "127.0.0.1", "port": 0}}
+        config = dict(CONFIG, plugins={"camera_pointcloud": options})
+        plugin = CameraPointCloudPlugin(config, "robot", self.ros)
+        self.addCleanup(plugin.stop)
+        url = urlsplit(plugin.dispatch("start", {})["viewer_url"])
+        self.assertEqual(url.geturl(), plugin.dispatch("start", {})["viewer_url"])
+        self.assertNotIn("viewer_url", plugin.dispatch("info", {}))
+
+        def get(address, path, token=""):
+            conn = HTTPConnection(address.hostname, address.port, timeout=3)
+            try:
+                conn.request("GET", path, headers={"Authorization": "Bearer " + token})
+                response = conn.getresponse()
+                return response.status, response.read()
+            finally:
+                conn.close()
+
+        self.assertIn(b"webgl2", get(url, "/")[1])
+        self.assertEqual(403, get(url, "/frame?0&0")[0])
+        ns = types.SimpleNamespace
+        msg = ns(header=ns(frame_id="odom", stamp=ns(sec=1, nanosec=2)),
+                 width=1, height=3, point_step=16, row_step=20, is_bigendian=True,
+                 fields=[ns(name=name, offset=i*4, datatype=7)
+                         for i, name in enumerate(("x", "y", "z", "rgba"))],
+                 data=b"".join(struct.pack(">fffI4x", x, 2, 3, color)
+                               for x, color in [(1, 0xff123456), (math.nan, 0), (4, 0xffabcdef)]))
+        plugin._on_cloud(msg)
+        code, buf = get(url, "/frame?0&0", url.fragment)
+        self.assertEqual(200, code)
+        end = 4 + struct.unpack_from("<I", buf)[0]
+        meta = json.loads(buf[4:end])
+        self.assertEqual([1, 2, 3], meta["origin"])
+        self.assertEqual(2, meta["total"])
+        self.assertEqual("1.000000002", meta["stamp"])
+        self.assertEqual(bytes.fromhex("56 ef 34 cd 12 ab"), buf[end+12:])
+        self.assertIs(msg, plugin._native_color_cloud_pub.messages[-1])
+        plugin.stop()
+        self.assertIsNone(plugin.dispatch("status", {})["viewer_url"])
+        options["web"]["port"] = url.port
+        newer = urlsplit(plugin.dispatch("start", {})["viewer_url"])
+        self.assertNotEqual(url.fragment, newer.fragment)
+        self.assertEqual(403, get(newer, "/frame?0&0", url.fragment)[0])
+        self.assertIsNone(plugin._viewer.latest)
+
+    def test_camera_web_port_error_does_not_block_fusion(self):
+        import camera_pointcloud as camera
+
+        plugin, cloud, image = self._fusion_fixture()
+        plugin.stop()
+        plugin._web_options = {"enabled": True}
+        with mock.patch.object(camera, "Viewer", side_effect=OSError("busy")):
+            self.assertEqual("busy", plugin.dispatch("start", {})["viewer_error"])
+        with mock.patch.object(camera, "PointField", type("Field", (), {"FLOAT32": 7, "UINT32": 6})):
+            plugin._subscription.callback(cloud)
+            plugin._image_subscription.callback(image)
+            deadline = time.monotonic() + 3
+            while not plugin._color_cloud_pub.messages and time.monotonic() < deadline:
+                time.sleep(0.01)
+        self.assertEqual(1, len(plugin._native_color_cloud_pub.messages))
+        self.assertEqual(1, len(plugin._color_cloud_pub.messages))
+
+    def test_camera_pointcloud_negates_only_preview_z_and_preserves_native_xyzrgb(self):
+        from camera_pointcloud import CameraPointCloudPlugin
+
+        plugin = CameraPointCloudPlugin(CONFIG, "robot", self.ros)
+        args = {"_tool_name": "camera_pointcloud"}
+        status = plugin.dispatch("start", args)
+        self.assertEqual("running", status["state"])
+        self.assertEqual("waiting", status["data_state"])
+        self.assertEqual("/manifold/ODIN2/device0/depth_cloud", plugin._subscription.topic)
+        topic_out = [{"topic": "/robot/vision/camera_pointcloud", "format": "sensor/pointcloud"}]
+        self.assertEqual(topic_out, plugin.get_tool()["topic_out"])
+        self.assertEqual(topic_out, plugin.dispatch("info", args)["topic_out"])
+
+        # Three padded, big-endian rows with nonstandard field offsets.
+        def point(x, rgb, z=3.0):
+            return struct.pack(">Ifff", rgb, 2.0, x, z) + bytes(8)
+
+        msg = types.SimpleNamespace(
+            header=types.SimpleNamespace(frame_id="odin_lidar", stamp=object()),
+            width=1,
+            height=3,
+            point_step=20,
+            row_step=24,
+            is_bigendian=True,
+            fields=[
+                types.SimpleNamespace(name=name, offset=offset, datatype=7)
+                for name, offset in (("rgb", 0), ("y", 4), ("x", 8), ("z", 12))
+            ],
+            data=point(float("nan"), 0) + point(1.0, 0x00AE27F1) + point(4.0, 0x00123456, -5.0),
+        )
+        original = bytes(msg.data)
+        plugin._on_cloud(msg)
+        self.assertIs(msg, plugin._native_color_cloud_pub.messages[-1])
+        self.assertEqual(original, bytes(msg.data))
+        self.assertEqual(
+            struct.pack("<II6f", 12, 2, 1.0, 2.0, -3.0, 4.0, 2.0, 5.0),
+            bytes(plugin._color_cloud_pub.messages[-1].data),
+        )
+        status = plugin.dispatch("status", args)
+        self.assertEqual("running", status["state"])
+        self.assertEqual("running", status["data_state"])
+        with mock.patch.object(self.device.time, "monotonic", return_value=time.monotonic() + 10):
+            status = plugin.dispatch("status", args)
+            self.assertEqual("running", status["state"])
+            self.assertEqual("stale", status["data_state"])
+        status = plugin.dispatch("stop", args)
+        self.assertEqual("idle", status["state"])
+        self.assertEqual("idle", status["data_state"])
+        plugin._on_cloud(msg)
+        self.assertEqual(1, len(plugin._color_cloud_pub.messages))
+        status = plugin.dispatch("start", args)
+        self.assertEqual("running", status["state"])
+        self.assertEqual("waiting", status["data_state"])
+        self.assertEqual(1, len(plugin._sub_node.subscriptions))
+        self.assertEqual(2, len(plugin._pub_node.publishers))
+
+    def test_camera_pointcloud_samples_evenly_across_valid_points(self):
+        import numpy as np
+        from camera_pointcloud import CameraPointCloudPlugin
+
+        plugin = CameraPointCloudPlugin(CONFIG, "robot", self.ros)
+        plugin.start()
+        for n in (1, 39_999, 40_000, 40_001, 63_808, 80_001):
+            with self.subTest(valid_points=n):
+                points = np.zeros((n + 1, 4), dtype="<f4")
+                points[:, 0] = np.arange(n + 1)
+                points[n // 2, 1] = np.nan
+                payload = points.tobytes()
+                msg = types.SimpleNamespace(
+                    width=n + 1, height=1, point_step=16, row_step=len(payload),
+                    is_bigendian=False, data=payload,
+                    fields=[types.SimpleNamespace(name=k, offset=4 * i, datatype=7)
+                            for i, k in enumerate(("x", "y", "z", "rgb"))],
+                )
+                plugin._on_cloud(msg)
+                raw = bytes(plugin._color_cloud_pub.messages[-1].data)
+                count = min(n, 40_000)
+                self.assertEqual((12, count), struct.unpack_from("<II", raw))
+                preview = np.frombuffer(raw, dtype="<f4", offset=8).reshape(count, 3)
+                valid = np.delete(points[:, 0], n // 2)
+                indices = [i * (n - 1) // max(1, count - 1) for i in range(count)]
+                np.testing.assert_array_equal(preview[:, 0], valid[indices])
+                self.assertIs(msg, plugin._native_color_cloud_pub.messages[-1])
+                self.assertEqual(payload, msg.data)
+
+    def test_camera_pointcloud_discards_inflight_frame_after_restart(self):
+        import camera_pointcloud as camera
+
+        plugin = camera.CameraPointCloudPlugin(CONFIG, "robot", self.ros)
+        plugin.start()
+        msg = types.SimpleNamespace(
+            width=1, height=1, point_step=16, row_step=16, is_bigendian=False,
+            fields=[
+                types.SimpleNamespace(name=name, offset=i * 4, datatype=7)
+                for i, name in enumerate(("x", "y", "z", "rgb"))
+            ],
+            data=struct.pack("<fffI", 1.0, 2.0, 3.0, 0x00AE27F1),
+        )
+        make_preview = camera.UInt8MultiArray
+
+        # Force the lifecycle change during conversion, before either publish.
+        def restart_during_conversion():
+            plugin.stop()
+            self.assertEqual("running", plugin.dispatch("start", {})["state"])
+            return make_preview()
+
+        with mock.patch.object(camera, "UInt8MultiArray", side_effect=restart_during_conversion) as build:
+            plugin._on_cloud(msg)
+            build.assert_called_once()
+
+        self.assertEqual([], plugin._native_color_cloud_pub.messages)
+        self.assertEqual([], plugin._color_cloud_pub.messages)
+        status = plugin.dispatch("status", {})
+        self.assertEqual("waiting", status["data_state"])
+        self.assertIsNone(status["age_sec"])
+        self.assertEqual(0, status["frames"])
+
+        fresh = types.SimpleNamespace(**vars(msg))
+        plugin._on_cloud(fresh)
+        self.assertIs(fresh, plugin._native_color_cloud_pub.messages[0])
+        self.assertEqual(1, len(plugin._color_cloud_pub.messages))
+        status = plugin.dispatch("status", {})
+        self.assertEqual("running", status["state"])
+        self.assertEqual(1, status["frames"])
 
     def test_vision_defaults_to_slam_source(self):
         plugin = self.device.VisionPlugin(CONFIG, "robot", self.ros)

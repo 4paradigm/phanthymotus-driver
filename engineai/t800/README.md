@@ -49,6 +49,7 @@ Domain 69；Agent Core 数据流使用 Domain 42。驱动兼容两种部署方�
 | `tts` | actuator | 众擎 TTS 消息；topic 可配置 |
 | `mic` | sensor | 内置麦克风 PCM-16 16kHz 采集，缓冲 1024 字节发布（满足 perception ASR 协议） |
 | `speaker` | actuator | 订阅画布连接的 `audio/pcm-16k` 流，经官方 ALSA `aplay` 接口播放到机器人喇叭；音量经官方 `pactl` 接口控制 |
+| `camera_pointcloud` | sensor | Odin2 XYZRGB 融合或厂家透传，带独立真彩色网页 |
 | `pointcloud` | sensor | Odin2 原始/SLAM 点云转发（`sensor/pointcloud` 二进制渲染流） |
 | `camera` | sensor | Odin2 双目 JPEG 图像转发（左/右目 `image/jpeg` 流） |
 | `depth` | sensor | Odin2 官方标定深度图转 640×480 毫米 16UC1、zlib 压缩（`image/depth-zlib`） |
@@ -190,7 +191,33 @@ Sobel 边缘抑制和最近邻上采样均由众擎节点完成。使用 `depth`
 文档 7.2 节启动该深度图节点。
 点云默认转发 `cloud/slam`。Odin2 的 `cloud/raw` 虽然数据稳定，但处于
 传感器坐标系，设备安装俯角会直接体现在画面中；仅做 z 取反不能消除该倾斜。
-`cloud/slam` 是重力对齐的 odom 标准坐标系，适合作为监控页默认源；仍可用
+`cloud/slam` 是重力对齐的 odom 标准坐标系，适合作为监控页默认源。
+
+**camera_pointcloud 状态**　两种模式都通过 `state` 表示生命周期。成功启动后为 `running`，停止后为 `idle`。通过 `data_state` 判断是否出帧，首帧前为 `waiting`，数据正常为 `running`，超时为 `stale`，停止后为 `idle`。
+
+**新版默认模式 fusion** 直接订阅 `topics.vision_cloud_raw` 与 `topics.vision_camera_raw`，按时间戳选取最近图像（默认容差 40 ms），使用与图像尺寸匹配的 FishPoly 标定和 Tcl_0 外参生成 XYZRGB。每隔 3 个像素采样，保留 raw 的时间戳和坐标系。原生输出是融合结果，不能与厂家 depth_cloud 逐字节比较。画布仍只显示 XYZ 高度色。status 增加 mode、image_topic、sync_delta_ms 和 fusion_error。支持 RGB8、BGR8、RGBA8、BGRA8。
+
+融合模式在首对数据到达时启动容器内的独立 Python 子进程，不需要额外服务。父进程保留 ROS 订阅、时间配对和发布，子进程复用标定与投影表。一次仅处理一对输入，忙时仅保留最新待处理帧。停止时中断通信并回收子进程。子进程意外退出后，后续帧会在约一秒退避后触发重建。
+
+`status.performance` 中各频率取最近 5 秒，耗时为最近一次成功样本。`fusion_ms` 包含输入解析 `input_ms`、子进程计算 `compute_ms` 和其余往返开销 `ipc_ms`（含调度、拷贝及首次启动）。`publish_ms` 单独统计两路发布调用，`drops.pending_replaced` 统计本轮被替换的待处理帧数。
+
+部署时请先确认宿主机 `/home/ubuntu/odin-depth-ws/calib.yaml` 存在，或通过 `T800_ODIN_CALIB_FILE` 指向本机标定文件。容器只读挂载至 `/etc/odin2/calib.yaml`。标定异常时检查 fusion_error，不会自动混用两种来源。
+
+**厂家透传模式 passthrough** 保留以下原有行为。设置 `T800_CAMERA_POINTCLOUD_MODE=passthrough` 或将 `plugins.camera_pointcloud.mode` 设为 `passthrough` 后重新部署。旧配置未指定模式时沿用透传。
+
+`camera_pointcloud` 订阅 `topics.vision_depth_cloud`。`status` 会返回数据状态（`waiting`、`running`、`stale` 或 `idle`）和 `native_topic`。下游 ROS 2 节点可在 Core 域订阅 `/<namespace>/vision/camera_pointcloud/points`（`sensor_msgs/msg/PointCloud2`，Best Effort），直接读取原生 XYZRGB、时间戳和 `frame_id`。画布预览使用现有 `sensor/pointcloud` 格式，颜色由画布按高度映射。每帧有效 XYZ 点不超过 40,000 个时全部保留，超过时按有效点的原始顺序均匀选取 40,000 个点，包含首尾点。采样仅用于预览，原生 XYZRGB 输出不降采样。
+
+**独立真彩色监控网页（两种模式通用）**
+
+1. 在画布选择 `camera_pointcloud`，执行 `start` 或在运行中执行 `status`。
+2. 把返回的完整 `viewer_url`（含 `#` 后的临时访问令牌）复制到同一可信局域网内的 Safari 打开。浏览器需支持 WebGL 2。无需安装脚本，画布不会自动弹窗。
+3. 拖动旋转、滚动缩放、Shift 加拖动平移。可切换真实 RGB 和高度着色、调节点大小、暂停或重置视角。默认显示最多 18,000 点，选择“全量”可查看所有有效点。
+4. 关闭网页不影响卡片。执行 `stop` 关闭监听并清空缓存，重新启动后请取新链接。
+
+随镜像发布的配置在插件启动时开启网页（包括 Driver 启动时的自动启动）。`plugins.camera_pointcloud.web.bind` 默认为 `auto`，按默认路由选择本机 IPv4，无路由时回退到环回地址。多网卡时可指定机器人局域网 IP。确保客户端能访问 TCP `18088`，端口冲突时查看 `viewer_error` 并调整 `web.port`。设置 `web.enabled: false` 可关闭网页，旧配置没有 `web` 时也默认关闭。HTTP 不加密，能读取卡片状态的人可以获得令牌，请限制网络和日志访问，勿暴露到公网。
+
+网页复用最近一次两路发布成功的原生帧，不新增 ROS 订阅或重复融合。只在浏览器请求时编码，将坐标按每帧各轴范围量化为 16 位，保留 RGB 字节。页面显示的源频率为卡片输出频率。网页抽样与量化不改变原生消息或画布预览。
+
 `pointcloud` 工具的 `select_source` action 在 `raw`/`slam` 之间切换。Odin2 topic 带逐设备前缀 `/{topic_prefix}/{model}/device{N}/`，
 默认按 `config.yaml:topics.vision_*` 的 `/manifold/ODIN2/device0` 订阅，
 上机前请用 `ros_graph` 工具核对实际前缀。
@@ -246,6 +273,7 @@ REGISTRY= REGISTRY_USER= REGISTRY_PASSWORD= IMAGE_NAMESPACE= \
 T800_IMAGE=local/phanthy-motus/drivers/engineai/t800:<TAG>
 docker run --rm --network host --privileged \
   --add-host "${T800_AGENT_CORE_HOSTNAME:-phanthy-motus}:${T800_AGENT_CORE_ADDRESS:-127.0.0.1}" \
+  -v "${T800_ODIN_CALIB_FILE:-/home/ubuntu/odin-depth-ws/calib.yaml}:/etc/odin2/calib.yaml:ro" \
   -v /dev:/dev \
   -v /opt/phanthy-motus/data:/opt/phanthy-motus/data \
   -v ${T800_NATIVE_SDK_DIR:-/opt/engineai/native_sdk}:/opt/engineai/native_sdk \

@@ -177,6 +177,7 @@ class T800DeviceBundle:
             _t800_acp_preflight,
             _t800_acp_status,
         )
+        from camera_pointcloud import CameraPointCloudPlugin
         from virtual_gamepad import VirtualGamepadPlugin
 
         self._plugins: list = []
@@ -221,6 +222,7 @@ class T800DeviceBundle:
             ("mic", MicPlugin, (config, namespace, ros2)),
             ("speaker", SpeakerPlugin, (config, namespace, ros2)),
             ("vision", VisionPlugin, (config, namespace, ros2)),
+            ("camera_pointcloud", CameraPointCloudPlugin, (config, namespace, ros2)),
             ("motor_power", MotorPowerPlugin, (config, namespace, ros2)),
             ("native_node_control", NativeNodeControlPlugin, (config, namespace, ros2)),
             ("safety", SafetyControlPlugin, (config, namespace, ros2, state)),
