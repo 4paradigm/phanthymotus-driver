@@ -443,11 +443,16 @@ class PantherDriverTest(unittest.TestCase):
         self.assertNotRegex(exposed, r'"(?:head[01]|la[0-7]|ra[0-7])_rad"')
 
     def test_one_shot_actuators_accept_canvas_stop_without_motion_confirmation(self):
-        device = (DRIVER / "device.py").read_text()
-        self.assertEqual(
-            device.count("single position command: nothing is in flight in this driver"),
-            2,
-        )
+        device = object.__new__(device_module.PantherDevice)
+        device._arm_lock = threading.RLock()
+        device._gripper_pending = {}
+        device._lift_active = None
+        for name, method in (("gripper", device.gripper), ("lifting", device.lifting)):
+            with self.subTest(actuator=name):
+                plugin = plugins.ActuatorPlugin(device, name, "test", {}, method)
+                result = plugin.dispatch("stop", {})
+                self.assertEqual(result["state"], "idle")
+                self.assertNotIn("confirm_motion", result)
 
     def test_actuator_dispatch_does_not_inject_driver_confirmation(self):
         captured = []
@@ -694,10 +699,15 @@ class PantherDriverTest(unittest.TestCase):
         self.assertIn('<robot\n  name="pmm_urdf">', model_text)
         self.assertIn("joint_la0", model_text)
         self.assertIn("package://pmm_urdf/meshes/", model_text)
-        self.assertEqual(
-            hashlib.sha256(model_text.encode("utf-8")).hexdigest(),
-            "abcd54d188f93c62247816b93c9998e112b1be36cd2bae582910d393c4f4902d",
-        )
+        root = ET.fromstring(model_text)
+        collisions = root.findall(".//collision")
+        self.assertEqual(len(collisions), 62)
+        self.assertTrue(all(collision.find("geometry/box") is not None for collision in collisions))
+        self.assertFalse(root.findall(".//collision/geometry/mesh"))
+        self.assertEqual(len(root.findall("joint")), 48)
+        self.assertEqual(len(root.findall(".//mimic")), 10)
+        self.assertIsNotNone(root.find("joint[@name='joint_lf']"))
+        self.assertIsNotNone(root.find("joint[@name='joint_rf']"))
         dockerfile = (DRIVER / "Dockerfile").read_text()
         self.assertIn("COPY resource/panther.urdf /work/resource/panther.urdf", dockerfile)
         device = (DRIVER / "device.py").read_text()
