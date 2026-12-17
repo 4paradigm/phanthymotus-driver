@@ -140,7 +140,7 @@ class T800DeviceBundle:
         "motion_recorder", "head", "speaker",
     })
     _SAFE_WHILE_MOTION_SETTLING = frozenset({
-        "start", "stop", "info", "status", "list", "stop_move",
+        "start", "stop", "info", "status", "list", "stop_move", "stop_nav",
         "stop_dance", "stop_gesture", "stop_playback", "cancel",
         "release", "stop_command", "record_stop",
     })
@@ -340,9 +340,9 @@ class T800DeviceBundle:
                 [
                     instances[key]
                     for key in (
-                        "locomotion", "joint_override", "joint_bridge",
-                        "virtual_gamepad", "gesture", "motion_recorder", "head",
-                        "speaker",
+                        "controlled_spatial", "locomotion", "joint_override",
+                        "joint_bridge", "virtual_gamepad", "gesture",
+                        "motion_recorder", "head", "speaker",
                     )
                     if key in instances
                 ]
