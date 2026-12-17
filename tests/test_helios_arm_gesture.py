@@ -8,6 +8,7 @@ from common.vendor_runtime import DriverBundle
 from rokae.helios import arm_gesture
 from rokae.helios.arm_gesture import ArmGesture, export_presets
 from rokae.helios.arm_teach import ArmTeach
+from rokae.helios.joint_move import DISPLAY_SOFT_LIMITS_DEG
 from test_helios_arm_teach import Robot
 
 
@@ -47,7 +48,8 @@ def test_gesture_validates_before_connecting(rig, tmp_path, monkeypatch):
     robot, _, bundle, call, _, _ = rig
     definition = next(tool for tool in bundle.get_all_tools() if tool["name"] == "arm_gesture")
     assert definition["inputSchema"]["x-completion"]["actions"] == ["welcome", "raise", "reset"]
-    assert definition["inputSchema"]["x-hooks"]["on_interrupt_motion"]["action"] == "cancel"
+    assert set(hook["action"] for hook in definition["inputSchema"]["x-hooks"].values()) == {"cancel"}
+    assert call("cancel") == {"state": "idle", "message": "本卡当前没有正在执行的手势"}
     with pytest.raises(ValueError, match="confirm=true"):
         call("welcome", confirm=1)
     with pytest.raises(ValueError, match="cycles"):
@@ -149,7 +151,31 @@ def test_bundle_uses_presets_for_empty_arm_and_keeps_local_override(rig, tmp_pat
 def test_shipped_presets_cover_both_arms_on_a_clean_install(tmp_path):
     gesture = ArmGesture({"state_url": "ws://localhost/ws"}, store_path=tmp_path / "teach.db")
     for side in ("left", "right"):
-        reset = arm_gesture.validate_points("reset", gesture.gesture_points(side, "reset"))
-        for action in ("welcome", "raise"):
-            points = arm_gesture.validate_points(action, gesture.gesture_points(side, action))
-            assert points[-1] == reset[0]
+        reset = gesture.gesture_points(side, "reset")[0]
+        for action in ("welcome", "raise", "reset"):
+            points = gesture.gesture_points(side, action)
+            assert points[-1] == reset
+            for point in points:
+                for axis, (angle, (low, high)) in enumerate(zip(point["joints_deg"], DISPLAY_SOFT_LIMITS_DEG), 1):
+                    assert low <= angle <= high, (side, action, point["name"], axis, angle)
+
+
+@pytest.mark.parametrize("action", ["welcome", "raise"])
+def test_changed_local_reset_requires_a_local_sequence(rig, action):
+    robot, teach, _, call, _, _ = rig
+    teach.store.record("left", "arm_gesture_reset", [5] * 7)
+
+    with pytest.raises(ValueError, match=f"回正点与镜像预设末点不一致.*arm_gesture_{action}"):
+        call(action, side="left", confirm=True)
+    assert not robot.calls
+
+
+@pytest.mark.parametrize(("length", "axes", "error"), [(2, 7, "至少 5"), (5, 6, "七个有限关节角")])
+def test_invalid_local_sequence_is_rejected_without_preset_fallback(rig, length, axes, error):
+    robot, teach, _, call, _, _ = rig
+    teach.store.record("left", "local_point", [5] * axes)
+    teach.store.save_sequence("left", "arm_gesture_welcome", ["local_point"] * length)
+
+    with pytest.raises(ValueError, match=error):
+        call("welcome", side="left", confirm=True)
+    assert not robot.calls

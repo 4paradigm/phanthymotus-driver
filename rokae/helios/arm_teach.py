@@ -34,7 +34,7 @@ ACTIONS = {
 
 
 def number(value, minimum, maximum, key):
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or not minimum <= value <= maximum:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not minimum <= value <= maximum or not math.isfinite(value):
         raise ValueError(f"{key} 数值超出范围")
     return float(value)
 
@@ -84,7 +84,9 @@ class AcceptedTeachAction(str):
 class TeachingCard:
     """Own one motion session and share the robot lease with the other teaching card."""
 
-    ASYNC_ACTIONS = ("play", "resume")
+    ASYNC_ACTIONS = ("play",)
+    CANCEL_ACTION = "stop_motion"
+    IDLE_CANCEL_MESSAGE = "本卡当前没有活动示教会话"
 
     def __init__(self, config, *, connect=connection, store_path=None, completion=None, motion_gate=None):
         self.url = validate_url(os.getenv("HELIOS_STATE_URL", config["state_url"]))
@@ -122,7 +124,7 @@ class TeachingCard:
                     self.result.update(state="cancelled")
                     self.motion_gate.release()
                     return dict(self.result)
-                return {"state": "idle", "message": "本卡当前没有活动示教会话"}
+                return {"state": "idle", "message": self.IDLE_CANCEL_MESSAGE}
             operation_result = self.result
             if expected and self.result.get("operation") != expected:
                 raise ValueError("当前操作类型不匹配，请使用 stop_motion")
@@ -225,14 +227,15 @@ class TeachingCard:
                 if session.owned:
                     await session.rpc("session/release", {})
 
-    @staticmethod
-    def schema(actions, properties, optional=(), timeout=PLAY_TIMEOUT + 30):
+    @classmethod
+    def schema(cls, actions, properties, optional=(), timeout=PLAY_TIMEOUT + 30):
         schema = action_schema(actions, properties)
         for action, (params, _) in actions.items():
             schema["x-action-params"][action]["required"] = [p for p in params if p not in optional]
-        schema.update({"x-completion": {"actions": ["play"], "timeout": timeout},
+        schema.update({"x-completion": {"actions": list(cls.ASYNC_ACTIONS), "timeout": timeout},
                        "x-resource": "arm", "x-is-dangerous": True, "x-hooks": {
-                           "on_interrupt_motion": {"action": "stop_motion"}, "on_interrupt_all": {"action": "stop_motion"}}})
+                           "on_interrupt_motion": {"action": cls.CANCEL_ACTION},
+                           "on_interrupt_all": {"action": cls.CANCEL_ACTION}}})
         return schema
 
     def _common_dispatch(self, action):

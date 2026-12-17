@@ -230,6 +230,8 @@ python scripts/check_service_yml.py rokae/helios
 
 卡片使用现有示教数据库、iNex 路点通道和 ACP 证书。本机记录和发布预设同时缺少对应动作，或关节角无效时，调用返回错误。示教与动作卡共享会话锁，并由 iNex 非抢占控制权保护手臂。
 
+重录本机 `arm_gesture_reset` 后，需要用该点作末点保存同侧的挥手和举手序列。如果本机回正点与镜像序列末点不一致，对应的镜像序列会在发送路点前被拒绝。
+
 发布团队共用的预设时，在 Driver 源码环境运行以下命令。导出只读访问 SQLite，筛选两侧的挥手、举手和回正记录。导出成功后，将 JSON 作为 `rokae/helios/resource/arm_gesture_presets.json` 随 Driver 提交并构建镜像。
 
 ```bash

@@ -31,6 +31,7 @@ ACTIONS = {
 
 class TrajectoryTeach(TeachingCard):
     PREFIX = "trajectory_teach"
+    ASYNC_ACTIONS = ("play", "resume")
 
     def __init__(self, config, *, servo=native_servo, **kwargs):
         super().__init__(config, **kwargs)
@@ -53,7 +54,6 @@ class TrajectoryTeach(TeachingCard):
         }
         schema = self.schema(ACTIONS, props, ("timing", "rate", "speed_pct"),
                              timeout=PLAY_TIMEOUT + int(MAX_RECORD_S / min(RATES.values())) + 60)
-        schema["x-completion"]["actions"].append("resume")
         schema["x-action-params"]["set_rate"]["required"] = ["rate", "confirm"]
         return tool(self.PREFIX, "actuator", "Helios 单臂拖动轨迹录制、预览、回起点及节奏回放。", schema)
 

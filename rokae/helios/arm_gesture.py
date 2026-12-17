@@ -7,12 +7,12 @@ import sqlite3
 
 from common.vendor_runtime import tool
 
-from .arm_teach import TeachingCard
+from .arm_teach import TeachingCard, number
 from .joint_move import finite
+from .teach_inex import PART
 from .teach_store import TeachEntryNotFound, TeachStore
 
 
-SIDES = ("left", "right")
 PRESETS_PATH = Path(__file__).with_name("resource") / "arm_gesture_presets.json"
 GESTURES = {
     "welcome": (["side", "cycles", "speed_pct", "confirm"], "单臂挥手指定次数，结束后回正"),
@@ -53,17 +53,19 @@ def export_presets(database):
                 action: validate_points(action, TeachStore.read_points(db, side, *gesture_entry(action)))
                 for action in GESTURES
             }
-            for side in SIDES
+            for side in PART
         }
 
 
 class ArmGesture(TeachingCard):
     PREFIX = "arm_gesture"
     ASYNC_ACTIONS = tuple(GESTURES)
+    CANCEL_ACTION = "cancel"
+    IDLE_CANCEL_MESSAGE = "本卡当前没有正在执行的手势"
 
     def get_tool(self):
         properties = {
-            "side": {"type": "string", "enum": list(SIDES), "default": "right",
+            "side": {"type": "string", "enum": list(PART), "default": "right",
                      "description": "选择一条手臂"},
             "cycles": {"type": "integer", "minimum": 1, "maximum": 5, "default": 2,
                        "description": "挥手摆动次数"},
@@ -73,43 +75,53 @@ class ArmGesture(TeachingCard):
                         "description": "确认选臂及已示教路径可以执行"},
         }
         schema = self.schema(ACTIONS, properties, optional=("side", "cycles", "speed_pct"))
-        schema["x-completion"]["actions"] = list(self.ASYNC_ACTIONS)
-        for hook in schema["x-hooks"].values():
-            hook["action"] = "cancel"
         return tool(self.PREFIX, "actuator", "Helios 单臂挥手、举手和回正。优先使用本机示教点位，其次使用镜像预设。", schema)
 
     def gesture_points(self, side, action):
+        with closing(self.store.connect()) as db:
+            db.execute("BEGIN")
+            try:
+                points = self.store.read_points(db, side, *gesture_entry(action))
+            except TeachEntryNotFound:
+                if not PRESETS_PATH.is_file():
+                    raise
+                presets = json.loads(PRESETS_PATH.read_text(encoding="utf-8"))
+                points = presets.get(side, {}).get(action)
+                if points is None:
+                    raise
+                points = validate_points(action, points)
+                if action != "reset":
+                    self.check_preset_reset(db, side, action, points[-1])
+                return points
+            return validate_points(action, points)
+
+    def check_preset_reset(self, db, side, action, final_point):
         try:
-            return self.store.get(side, *gesture_entry(action))
+            points = self.store.read_points(db, side, *gesture_entry("reset"))
         except TeachEntryNotFound:
-            if not PRESETS_PATH.is_file():
-                raise
-            presets = json.loads(PRESETS_PATH.read_text(encoding="utf-8"))
-            points = presets.get(side, {}).get(action)
-            if points is None:
-                raise
-            return points
+            return
+        reset = validate_points("reset", points)[0]
+        if final_point["joints_deg"] != reset["joints_deg"]:
+            raise ValueError(f"{side} 本机回正点与镜像预设末点不一致，请先保存以 arm_gesture_reset 结尾的 arm_gesture_{action} 序列")
 
     def dispatch(self, action, args):
         common = self._common_dispatch(action)
         if common is not None:
             return common
-        if action in ("cancel", "stop"):
+        if action in (self.CANCEL_ACTION, "stop"):
             return self.end()
         if action not in GESTURES:
             raise ValueError(f"未知手臂语义动作 {action}")
         if args.get("confirm") is not True:
             raise ValueError("手臂动作需要显式确认 confirm=true")
         side = args.get("side", "right")
-        if side not in SIDES:
+        if not isinstance(side, str) or side not in PART:
             raise ValueError("请选择 left 或 right")
-        speed = args.get("speed_pct", 5)
-        if not finite(speed) or not 1 <= speed <= 100:
-            raise ValueError("speed_pct 须在 1 至 100 之间")
+        speed = number(args.get("speed_pct", 5), 1, 100, "speed_pct")
         cycles = args.get("cycles", 2) if action == "welcome" else 1
         if type(cycles) is not int or not 1 <= cycles <= 5:
             raise ValueError("cycles 须为 1 至 5 的整数")
-        points = validate_points(action, self.gesture_points(side, action))
+        points = self.gesture_points(side, action)
         if action == "welcome":
             points = points[:1] + points[1:-2] * cycles + points[-2:]
 
