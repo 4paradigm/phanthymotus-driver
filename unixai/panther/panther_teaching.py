@@ -1,28 +1,40 @@
 """Panther adapter for the shared teaching workbench."""
+import hashlib
 import math
+import os
 import secrets
+import tempfile
 import time
+from pathlib import Path
 
 from common.skill_workbench import TeachingPlugin
-from common.vendor_runtime import action_schema, tool
+from common.skill_workbench.package import SCHEMA as PACKAGE_SCHEMA
+from teleop_trajectory import JOINT_NAMES, MAX_BYTES, SCHEMA as RECORDING_SCHEMA, read_recording
 
 
 class PantherTeachingAdapter:
-    language = "en"
-    title = "Panther Pro · Dual arm"
-    HINT = "Check that both arms and grippers have a clear path. The robot will move slowly to the start pose before replaying the trajectory."
-    CHECKS = (("feedback", "Arm feedback"), ("model", "Joint model and limits"),
-              ("control", "Live teleoperation"), ("transport", "PICO input"))
+    language = "zh"
+    title = "Panther Pro · 双臂"
+    HINT = "请确认双臂和夹爪的运动路径无障碍。机器人会先缓慢移动到起点，再回放录制动作。"
+    CHECKS = (("feedback", "双臂反馈"), ("model", "关节模型与限位"),
+              ("control", "真机遥操"), ("transport", "PICO 输入"))
+    INPUT_HINTS = {
+        "waiting_binding": "请将 teleop_device 连接到 teleop_control，并启动画布项目。",
+        "stopped": "请在画布中启动项目。",
+        "waiting_input": "已连接，等待 PICO 输入。",
+        "input_stale": "输入超时（超过 300 毫秒），已自动暂停。",
+    }
+    CALIBRATE = "松开双手握键，同时按住 X+A 一秒完成标定。"
 
     presentation = {
         "normalized_grippers": True,
         "session_start": "controller",
-        "recording_label": "Both arms · 16 joints",
-        "joint_groups": [{"label": label, "count": 8} for label in ("Left arm", "Right arm")],
-        "prepare_hint": "Check joint feedback, limits and the PICO connection.",
-        "next_hint": "Start teleop_control in live mode. Release both grips and hold X+A for one second to calibrate.",
+        "recording_label": "双臂 · 16 关节",
+        "joint_groups": [{"label": label, "count": 8} for label in ("左臂", "右臂")],
+        "prepare_hint": "请检查关节反馈、限位和 PICO 连接。",
+        "next_hint": "请在 teleop_control 中启动真机模式（live）。" + CALIBRATE,
         "trial_hint": HINT,
-        "conditions_placeholder": "Keep objects in their recorded positions and clear both arm paths.",
+        "conditions_placeholder": "请保持物体位置与录制时一致，并清空双臂运动路径。",
     }
 
     def __init__(self, control):
@@ -52,10 +64,10 @@ class PantherTeachingAdapter:
     def check(self):
         c = self.control
         tests = (
-            (lambda: c.device.arm_joint_positions(max_age_s=0.2) is not None, "Check feedback from both arms"),
-            (lambda: c.teaching_model_ready(), "Check the joint model and hardware limits"),
-            (lambda: c.live and self.info()["can_prepare"], "Select live mode and finish any other actions"),
-            (lambda: c.input_status()["state"] == "fresh", "Check the PICO connection and start teleoperation"),
+            (lambda: c.device.arm_joint_positions(max_age_s=0.2) is not None, "请检查双臂关节反馈。"),
+            (lambda: c.teaching_model_ready(), "请检查关节模型与硬件限位。"),
+            (lambda: c.live and self.info()["can_prepare"], "请选择真机模式（live），并结束其他动作。"),
+            (lambda: c.input_status()["state"] == "fresh", "请检查 PICO 连接并启动遥操。"),
         )
         checks = []
         for (key, label), (test, hint) in zip(self.CHECKS, tests):
@@ -78,16 +90,60 @@ class PantherTeachingAdapter:
             "can_prepare": prepare, "busy": not prepare or value["mapped"],
             "can_record": value["can_record"], "mapped": value["mapped"],
             "input_fresh": value["input_fresh"], "recording": rec,
-            "teleop_hint": value["input_status"]["hint"] or (
-                "Ready to record" if value["can_record"] else "Release both grips and hold X+A for one second to calibrate"),
+            "teleop_hint": self.INPUT_HINTS.get(value["input_status"]["state"],
+                                               "可以开始录制。" if value["can_record"] else self.CALIBRATE),
             "checks": [{"id": k, "label": v, "ok": None} for k, v in self.CHECKS],
             "recordings": self._call("recordings")["recordings"],
         }
+
+    def compatibility(self):
+        return {
+            "manufacturer": "unixai", "model": "Panther Pro", "variant": "Panther Pro",
+            "labels": ["优理奇 Panther Pro", "双臂", "双夹爪", "16 关节"],
+            "scope": "dual_arm", "end_effectors": "双夹爪", "joint_names": JOINT_NAMES.copy(),
+            "driver": "unixai/panther", "tool": "panther_teaching", "package_api": PACKAGE_SCHEMA,
+            "recording_schema": RECORDING_SCHEMA, "driver_version": os.getenv("IMAGE_TAG", "unknown"),
+            "requires_local_trial": True, **self.control._recording_binding(),
+        }
+
+    def export_recording(self, recording):
+        # Panther headers contain the model digest only, no device or session identity.
+        path = self.control._recording_dir / recording["filename"]
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            data = stream.read(MAX_BYTES + 1)
+        if len(data) > MAX_BYTES or hashlib.sha256(data).hexdigest() != recording["sha256"]:
+            raise ValueError("recording_changed_record_again")
+        return data
+
+    def import_recording(self, manifest, data):
+        current = self.compatibility()
+        for key in current.keys() - {"driver_version", "labels"}:
+            if manifest["compatibility"].get(key) != current[key]:
+                raise ValueError("incompatible_robot_" + key)
+        directory = self.control._recording_dir
+        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        filename = "panther-" + secrets.token_hex(16) + ".jsonl"
+        # Never publish an unchecked trajectory in the recording picker.
+        with tempfile.TemporaryDirectory(dir=directory) as staging:
+            path = Path(staging) / filename
+            with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as stream:
+                stream.write(data)
+                stream.flush()
+                os.fsync(stream.fileno())
+            limits = self.control._recording_limits(self.control._build_kinematics())
+            clip = read_recording(staging, filename, self.control._recording_binding(), limits)
+            os.link(path, directory / filename)
+        return self._preview(self.control._inspect_recording(clip))
 
     def inspect(self, filename, expected=None):
         clip = self._call("inspect", filename=filename)
         if expected and clip["sha256"] != expected:
             raise ValueError("recording_changed_record_again")
+        return self._preview(clip)
+
+    @staticmethod
+    def _preview(clip):
         for frame in clip["preview"]:
             frame["joints"] = list(map(math.degrees, frame.pop("target_q")))
             frame.pop("feedback_q")
@@ -96,13 +152,12 @@ class PantherTeachingAdapter:
     def start_difference(self, filename):
         value = self._call("start_difference", filename=filename)
         return {"can_trial": value["ready"] and self.control.live, "ready": value["ready"],
-                "mode": "move_to_start", "message": self.HINT if self.control.live else "Preview only in shadow mode",
+                "mode": "move_to_start", "message": self.HINT if self.control.live else "影子模式（shadow）仅支持预览。",
                 "target_joints_deg": list(map(math.degrees, value["target_q"])),
                 "joint_delta_deg": list(map(math.degrees, value["joint_delta_rad"]))}
 
 class PantherTeaching(TeachingPlugin):
     PREFIX = "panther_teaching"
-    PROTOCOL = "motus.workbench/1"
 
     def __init__(self, control):
         super().__init__(PantherTeachingAdapter(control), control.teaching_directory, self.PREFIX)
@@ -116,47 +171,47 @@ class PantherTeaching(TeachingPlugin):
         return [self.get_tool()]
 
     def get_tool(self):
-        confirm = ["execute", "preview_id", "workspace_clear", "take_control"]
-        actions = {
-            "start": ([], "Prepare workbench"), "info": ([], "Read teaching and execution status"),
-            "ui": ([], "Open teaching workbench"), "check": ([], "Check devices without moving the robot"),
-            "new": (["filename"], "Create a draft or load a recording"),
-            "record": (["draft_id"], "Start recording"), "finish": (["draft_id"], "Finish recording and release control"),
-            "inspect": (["draft_id"], "Inspect trajectory and start pose"),
-            "trial": (["draft_id", *confirm], "Preview first, then confirm this trial"),
-            "save": (["draft_id", "name", "conditions", "effect_confirmed"], "Save skill after verifying the result"),
-            "preview": (["asset_id"], "Preview skill without moving the robot"),
-            "run": (["asset_id", *confirm], "Run only after the operator confirms clearance and control transfer for this run"),
-            "stop": ([], "Stop teleoperation or replay"),
-        }
-        fields = {
-            "instance_id": {"type": "string", "x-ui-hidden": True},
-            "_trace_id": {"type": "string", "x-ui-hidden": True},
-            **{k: {"type": "string"} for k in (
-                "filename", "draft_id", "name", "conditions", "asset_id", "preview_id")},
-        }
-        for key in ("execute", "workspace_clear", "take_control", "effect_confirmed"):
-            fields[key] = {"type": "boolean", "enum": [False, True], "default": False}
-        schema = action_schema(actions, fields)
+        definition = super().get_tools()[0]
+        definition["description"] = "使用 PICO 录制、试运行和保存 Panther 双臂技能，支持导入和导出动作包。每次执行均需用户确认。"
+        schema = definition["inputSchema"]
         schema["x-is-dangerous"] = True
         schema["x-resource"] = ["arm_l", "arm_r", "hand_l", "hand_r"]
-        schema["x-hooks"] = {"on_interrupt_motion": {"action": "stop"}}
-        schema["x-stop"] = {"pending_flags": {"busy": True, "authority_released": False}}
         schema["x-completion"] = {"actions": ["trial", "run"], "timeout": 750}
-        schema["x-workbench"] = {"protocol": self.PROTOCOL, "kind": "skill-authoring",
-                                 "title": "Record skill · Panther Pro", "entry": "ui", "actions": list(actions)}
-        titles = {"ui": "Record skill", "preview": "Preview skill", "run": "Run skill"}
-        schema["properties"]["action"]["oneOf"] = [
-            {"const": a, "title": titles.get(a, a)} for a in actions]
-        # A new draft needs no filename. A trial starts with a draft-only
-        # preview; the execution path validates the one-use confirmation.
-        for action in ("record", "finish", "inspect", "save", "preview", "run"):
-            schema["x-action-params"][action]["required"] = actions[action][0]
-        schema["x-action-params"]["trial"]["required"] = ["draft_id"]
-        schema["x-workbench"]["action_params"] = schema["x-action-params"]
-        schema["x-action-params"] = {key: schema["x-action-params"][key]
-                                     for key in ("start", "info", "preview", "run", "stop")}
-        return tool(self.PREFIX, "actuator", "Teach, test and save Panther dual-arm skills with PICO. Each run requires confirmation.", schema)
+        props = schema["properties"]
+        for key in ("execute", "workspace_clear", "take_control", "effect_confirmed"):
+            props[key].update(enum=[False, True], default=False)
+        props["execute"]["description"] = "请先预览，用户确认后才可设为 true 执行。"
+        # Panther enters teleoperation through the controller, never through begin.
+        action = props["action"]
+        action["enum"].remove("begin")
+        action["oneOf"] = [item for item in action["oneOf"] if item["const"] != "begin"]
+        for item in action["oneOf"]:
+            if item["const"] == "preview":
+                item["title"] = "预览技能"
+        public = schema["x-action-params"]
+        public["preview"]["description"] = "预览技能，不移动机器人。"
+        public["run"]["description"] = "请先预览，用户确认本次运动空间和控制权交接后执行。"
+        public["run"]["required"] = public["run"]["params"]
+        workbench = schema["x-workbench"]
+        workbench["actions"] = action["enum"].copy()
+        extra = {
+            "ui": [], "check": [], "new": ["filename"], "record": ["draft_id"],
+            "finish": ["draft_id"], "inspect": ["draft_id"],
+            "trial": ["draft_id", "execute", "preview_id", "workspace_clear", "take_control"],
+            "save": ["draft_id", "name", "conditions", "effect_confirmed", "description", "phrase"],
+            "package_definition": ["asset_id"], "draft_list": [], "draft_open": ["draft_id"],
+        }
+        params = {**public, **{key: {"params": fields, "required": fields} for key, fields in extra.items()}}
+        params["new"]["required"] = []
+        params["trial"]["required"] = ["draft_id"]
+        params["save"]["required"] = ["draft_id", "name", "conditions", "effect_confirmed"]
+        workbench["action_params"] = params
+        return definition
+
+    def _validated_package(self, manifest, data):
+        if manifest["recording"]["schema"] != RECORDING_SCHEMA:
+            raise ValueError("incompatible_recording_schema")
+        return super()._validated_package(manifest, data)
 
     def _sync(self):
         for pending in ((self.draft or {}).get("trial"), self.last_run):
@@ -213,14 +268,16 @@ class PantherTeaching(TeachingPlugin):
         return {"name": meta["name"], "slug": "taught-" + ident, "category": "robotics",
                  "oneLiner": meta["name"], "description": meta["conditions"], "version": "1.0.0",
                  "requiredTools": [self.PREFIX],
+                 "compatibility": self.adapter.compatibility(),
+                 "attachment": {"schema": PACKAGE_SCHEMA, "tool": self.name, "asset_id": ident},
                  "instruction": (
-                     f"Fixed Panther trajectory. Operating conditions: {meta['conditions']}. This skill cannot adapt to changes in object position. "
-                     f"First call panther_teaching.preview with asset_id={ident}. Preview does not move the robot. "
-                     "Obtain explicit user confirmation of the conditions, clearance for both arms and grippers, and control transfer for this run. Never confirm on behalf of the user. "
-                     "Then call panther_teaching.run with the same asset_id, the current preview_id, "
-                     "execute=true, workspace_clear=true and take_control=true. After expiry or a stop, preview again and obtain fresh confirmation. "
-                     "A running response only acknowledges submission. Wait for the matching action_id to finish or query info.last_run. "
-                     "Use stop to cancel. Never retry automatically on failure. Completion only confirms trajectory dispatch. Verify the physical outcome on site.")}
+                     f"Panther 固定轨迹。使用条件：{meta['conditions']}。无法适应物体位置变化。"
+                     f"先调用 panther_teaching.preview，传入 asset_id={ident}。预览不会移动机器人。"
+                     "请用户明确确认本次使用条件、双臂和夹爪的运动空间及控制权交接，不得代替用户确认。"
+                     "再调用 panther_teaching.run，传入相同的 asset_id、本次 preview_id、"
+                     "execute=true、workspace_clear=true 和 take_control=true。过期或停止后必须重新预览并确认。"
+                     "running 仅表示已提交，请等待对应 action_id 完成或查询 info.last_run。"
+                     "使用 stop 取消。失败后不得自动重试。完成只代表轨迹已下发，请现场核实实际效果。")}
 
     def _validate(self, action, args):
         if action in ("trial", "run") and any(
@@ -239,6 +296,6 @@ class PantherTeaching(TeachingPlugin):
             if action == "record" and self._current(args).get("recording"):
                 raise ValueError("create_new_draft_to_record_again")
             result = super().dispatch(action, args)
-            if action == "new":
+            if action in ("new", "import", "draft_open"):
                 self.preview = self.adapter.ticket = None
             return result

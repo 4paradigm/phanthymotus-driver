@@ -542,13 +542,16 @@ class TestPantherTeleopTrajectory(unittest.TestCase):
         self.assertEqual(spec["kind"], "skill-authoring")
         ui = bundle.dispatch("panther_teaching", {"action": "ui"})
         self.assertEqual(ui["protocol"], spec["protocol"])
-        self.assertIn("Start trial", ui["html"])
-        self.assertIn('lang="en"', ui["html"])
+        self.assertIn("试运行检查", ui["html"])
+        self.assertIn('lang="zh"', ui["html"])
         labels = tools["panther_teaching"]["inputSchema"]["properties"]["action"]["oneOf"]
         titles = {item["const"]: item["title"] for item in labels}
-        self.assertEqual([titles[key] for key in ("ui", "preview", "run")],
-                         ["Record skill", "Preview skill", "Run skill"])
-        self.assertNotRegex(json.dumps([tools, ui], ensure_ascii=False), r"[\u3400-\u9fff]")
+        self.assertEqual([titles[key] for key in ("ui", "preview", "run", "import", "export")],
+                         ["录制技能", "预览技能", "运行技能", "导入动作包", "导出动作包"])
+        self.assertIn("录制技能", spec["title"])
+        status = bundle.dispatch("panther_teaching", {"action": "info"})
+        self.assertIn("双臂", status["presentation"]["recording_label"])
+        self.assertIn("画布", status["teleop_hint"])
         self.assertFalse(bundle.dispatch("panther_teaching", {"action": "check"})["ready"])
         self.assertEqual(device.prepared_live, [])
 
@@ -581,7 +584,9 @@ class TestPantherTeleopTrajectory(unittest.TestCase):
         from panther_teaching import PantherTeaching
         control, _ = self.make_plugin()
         schema = PantherTeaching(control).get_tool()["inputSchema"]
-        self.assertEqual(set(schema["x-action-params"]), {"start", "info", "preview", "run", "stop"})
+        self.assertEqual(set(schema["x-action-params"]), {"start", "info", "preview", "run", "stop", "import", "export"})
+        self.assertEqual(schema["properties"]["package"]["uploadTo"], "mcp")
+        self.assertFalse(schema["x-skill-package"]["persistent_execution"])
         params = schema["x-workbench"]["action_params"]
         self.assertEqual(set(params), set(schema["properties"]["action"]["enum"]))
         self.assertEqual(set(params), set(schema["x-workbench"]["actions"]))
@@ -590,14 +595,16 @@ class TestPantherTeleopTrajectory(unittest.TestCase):
             "start": [], "info": [], "ui": [], "check": [], "stop": [],
             "new": ["filename"], "record": ["draft_id"], "finish": ["draft_id"],
             "inspect": ["draft_id"], "trial": ["draft_id", *confirmation],
-            "save": ["draft_id", "name", "conditions", "effect_confirmed"],
+            "save": ["draft_id", "name", "conditions", "effect_confirmed", "description", "phrase"],
+            "import": ["package"], "export": ["asset_id"], "package_definition": ["asset_id"],
+            "draft_open": ["draft_id"], "draft_list": [],
             "preview": ["asset_id"], "run": ["asset_id", *confirmation],
         }
         self.assertEqual(set(params), set(expected))
         for action, fields in expected.items():
             with self.subTest(action=action):
                 self.assertEqual(params[action]["params"], fields)
-                required = {"new": [], "trial": ["draft_id"]}.get(action, fields)
+                required = {"new": [], "trial": ["draft_id"], "save": fields[:4]}.get(action, fields)
                 self.assertEqual(params[action].get("required", []), required)
         self.assertCountEqual(schema["x-completion"]["actions"], ["trial", "run"])
 
@@ -639,6 +646,59 @@ class TestPantherTeleopTrajectory(unittest.TestCase):
         self.assertEqual(restarted.dispatch("info", {})["last_run"]["status"], "completed")
         self.assertTrue(robot.arm_cmds)
         self.assertFalse(robot.teleop_active)
+
+    def test_teaching_package_roundtrip_and_local_validation(self):
+        from common.skill_workbench.package import pack, read_package
+        from panther_teaching import PantherTeaching
+
+        source, device, draft = self.teaching_clip()
+        preview = source.dispatch("trial", draft)
+        trial = source.dispatch("trial", dict(draft, preview_id=preview["preview_id"], execute=True,
+                                              take_control=True, workspace_clear=True))
+        self.assertEqual(self.await_replay(source.control, trial["action_id"])["status"], "completed")
+        saved = source.dispatch("save", dict(draft, name="递水", conditions="水瓶在原位", effect_confirmed=True))
+        asset = {"asset_id": saved["asset_id"]}
+        self.assertEqual(saved["skill"]["attachment"]["asset_id"], saved["asset_id"])
+        writes = len(device.arm_cmds)
+        exported = source.dispatch("export", asset)
+        self.assertFalse(exported["executed"])
+        self.assertTrue(source.dispatch("import", {"package": exported["path"]})["reused"])
+        self.assertEqual(len(device.arm_cmds), writes)
+
+        self.directory = self.directory / "receiver"
+        control, robot = self.make_plugin()
+        card = PantherTeaching(control)
+        manifest, data = read_package(exported["path"])
+        compat, schema = manifest["compatibility"], manifest["recording"]["schema"]
+        bad = Path(exported["path"]).with_name("invalid.motus-skill")
+        for profile, raw, fmt, error in (
+            (dict(compat, model="G1"), data, schema, "incompatible_robot"),
+            (dict(compat, joint_names=compat["joint_names"][::-1]), data, schema, "incompatible_robot"),
+            (compat, data, "unknown", "incompatible_recording_schema"),
+            (compat, data.rsplit(b"\n", 2)[0] + b"\n", schema, "recording_incomplete"),
+        ):
+            bad.write_bytes(pack(manifest["skill"], profile, raw, fmt)[1])
+            with self.assertRaisesRegex(ValueError, error):
+                card.dispatch("import", {"package": str(bad)})
+        self.assertEqual(card.dispatch("info", {})["recordings"], [])
+        result = card.dispatch("import", {"package": exported["path"]})
+        self.assertTrue(result["requires_local_trial"])
+        self.assertFalse(result["executed"])
+        draft = {"draft_id": result["draft"]["id"]}
+        card = PantherTeaching(control)
+        self.assertEqual(card.dispatch("draft_list", {})["drafts"][0]["id"], draft["draft_id"])
+        loaded = card.dispatch("draft_open", draft)["draft"]
+        self.assertEqual(loaded["recording"]["sha256"], manifest["recording"]["sha256"])
+        save = dict(draft, **loaded["imported"]["metadata"], effect_confirmed=True)
+        with self.assertRaisesRegex(ValueError, "successful_trial_required"):
+            card.dispatch("save", save)
+        self.assertEqual(robot.arm_cmds, [])
+        preview = card.dispatch("trial", draft)
+        trial = card.dispatch("trial", dict(draft, preview_id=preview["preview_id"], execute=True,
+                                            take_control=True, workspace_clear=True))
+        self.assertEqual(self.await_replay(control, trial["action_id"])["status"], "completed")
+        self.assertEqual(card.dispatch("save", save)["skill"]["name"], "递水")
+        self.assertEqual(card.dispatch("draft_list", {})["drafts"], [])
 
     def test_teaching_accepts_core_instance_id_and_trace_id(self):
         from panther_teaching import PantherTeaching

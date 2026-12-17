@@ -491,8 +491,14 @@ share a single controller. No additional port or service is needed.
    run using the one-use preview ID within 60 seconds. Check the matching
    completion event or `info.last_run`. Stop routes to the original controller.
 
-This is fixed-trajectory playback. Cross-device packages, automatic execution
-and variable playback speed are outside this initial version.
+The canvas and teaching workbench use Chinese labels. Use **导出动作包**
+with a saved skill's `asset_id` to write a `.motus-skill` file on the device.
+Use **导入动作包** to upload a package for a matching Panther Pro. Import
+does not move the robot. Open **录制技能** to inspect the imported draft,
+confirm a local trial and verify the result before enabling the skill. An
+identical locally verified asset can be reused. G1 trajectories are incompatible.
+
+Playback remains fixed-trajectory with manual confirmation for each run.
 
 ### Teleop timing
 
