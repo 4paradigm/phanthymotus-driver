@@ -45,12 +45,19 @@ def rig(tmp_path, monkeypatch):
     bundle.stop_all()
 
 
+def wait_for_waypoint(call):
+    deadline = time.monotonic() + 2
+    while "waypoint_index" not in call("status") and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert "waypoint_index" in call("status")
+
+
 def test_gesture_validates_before_connecting(rig, tmp_path, monkeypatch):
     monkeypatch.setattr(arm_gesture, "PRESETS_PATH", tmp_path / "missing-presets.json")
     robot, _, bundle, call, _, _ = rig
     definition = next(tool for tool in bundle.get_all_tools() if tool["name"] == "arm_gesture")
     schema = definition["inputSchema"]
-    assert schema["x-completion"] == {"actions": ["welcome", "raise", "reset"], "timeout": 5 * PLAY_TIMEOUT + 30}
+    assert schema["x-completion"] == {"actions": ["welcome", "raise", "reset"], "timeout": 3330}
     assert {hook["action"] for hook in schema["x-hooks"].values()} == {"cancel"}
     for action in ("welcome", "raise", "reset"):
         assert "side" in schema["x-action-params"][action]["required"]
@@ -97,18 +104,46 @@ def test_wave_repeats_only_sweep_and_cancel_releases_motion_gate(rig, monkeypatc
     assert results[0]["source"] == "local"
 
 
+@pytest.mark.parametrize(("action", "length", "cycles", "expected"), [
+    ("welcome", 12, 5, (48, 3000)),
+    ("raise", 55, 1, (55, 3300)),
+])
+def test_long_gesture_budget_uses_expanded_waypoints(rig, monkeypatch, action, length, cycles, expected):
+    _, teach, bundle, call, completed, results = rig
+    teach.store.save_sequence("right", f"arm_gesture_{action}", ["prepare"] * (length - 1) + ["arm_gesture_reset"])
+    observed = []
+
+    async def observe_path(session, points, speed, blend, cancelled, report, *, timeout):
+        observed.append((len(points), timeout))
+        return {"state": "completed"}
+
+    monkeypatch.setattr(TeachSession, "move_path", observe_path)
+    accepted = call(action, cycles=cycles, confirm=True)
+    bundle.action_response_sent(accepted["action_id"])
+    assert completed.wait(2)
+    assert results[0]["state"] == "completed"
+    assert observed == [expected]
+
+
+def test_gesture_rejects_excess_waypoints_before_connecting(rig):
+    robot, teach, _, call, _, _ = rig
+    teach.store.save_sequence("right", "arm_gesture_raise", ["prepare"] * 55 + ["arm_gesture_reset"])
+
+    with pytest.raises(ValueError, match="路点不能超过 55"):
+        call("raise", confirm=True)
+    assert not robot.calls
+
+
 @pytest.mark.parametrize(("action", "angles"), [("raise", [15, 30, 15, 9]), ("reset", [9])])
 def test_raise_and_reset_complete(rig, action, angles):
     robot, _, bundle, call, completed, results = rig
     robot.angles["right"] = [8.0] * 7
-    accepted = call(action, confirm=True)
+    accepted = call(action, confirm=True, speed_pct=50)
     bundle.action_response_sent(accepted["action_id"])
     assert robot.started.wait(2)
+    assert robot.track["speed_scale"] == 0.5
     assert [point["joints"][0] for point in robot.track["waypoints"]] == angles
-    deadline = time.monotonic() + 2
-    while "waypoint_index" not in call("status") and time.monotonic() < deadline:
-        time.sleep(0.01)
-    assert "waypoint_index" in call("status")
+    wait_for_waypoint(call)
     robot.finish.set()
     assert completed.wait(2)
     assert results[0]["state"] == "completed"
@@ -167,6 +202,25 @@ def test_bundle_uses_presets_for_empty_arm_and_keeps_local_override(rig, tmp_pat
     assert not robot.started.is_set()
 
 
+@pytest.mark.parametrize("action", ["welcome", "raise", "reset"])
+def test_presets_reject_speeds_above_five_percent(rig, action):
+    robot, _, _, call, _, _ = rig
+
+    with pytest.raises(ValueError, match="镜像预设的 speed_pct 不得超过 5"):
+        call(action, side="left", confirm=True, speed_pct=5.01)
+    assert not robot.calls
+
+
+@pytest.mark.parametrize("value", [None, "", "/tmp/helios-gesture-validation.db"])
+def test_teaching_db_uses_one_default_and_accepts_deployment_override(monkeypatch, value):
+    if value is None:
+        monkeypatch.delenv("HELIOS_TEACH_DB", raising=False)
+    else:
+        monkeypatch.setenv("HELIOS_TEACH_DB", value)
+    gesture = ArmGesture({"state_url": "ws://localhost/ws"})
+    assert str(gesture.store.path) == (value or "/var/lib/helios-teach/points.db")
+
+
 def test_presets_require_an_explicit_deployment_opt_in(tmp_path, monkeypatch):
     monkeypatch.delenv("HELIOS_ARM_GESTURE_PRESETS_ENABLED", raising=False)
     gesture = ArmGesture({"state_url": "ws://localhost/ws"}, store_path=tmp_path / "teach.db")
@@ -193,9 +247,30 @@ def test_shipped_presets_cover_both_arms_on_an_opted_in_install(tmp_path, monkey
 
 
 @pytest.mark.parametrize("action", ["welcome", "raise"])
+def test_near_equal_local_reset_allows_preset_sequence(rig, action):
+    robot, teach, bundle, call, completed, results = rig
+    robot.limits = 145
+    preset = json.loads(arm_gesture.PRESETS_PATH.read_text(encoding="utf-8"))["left"]["reset"][0]["joints_deg"]
+    teach.store.record("left", "arm_gesture_reset", [angle + 0.00001 for angle in preset])
+
+    accepted = call(action, side="left", confirm=True, speed_pct=5)
+    assert accepted["source"] == "preset"
+    bundle.action_response_sent(accepted["action_id"])
+    assert robot.started.wait(2)
+    assert robot.track["waypoints"][-1]["joints"] == preset
+    wait_for_waypoint(call)
+    robot.finish.set()
+    assert completed.wait(2)
+    assert results[0]["state"] == "completed"
+    assert results[0]["source"] == "preset"
+
+
+@pytest.mark.parametrize("action", ["welcome", "raise"])
 def test_changed_local_reset_requires_a_local_sequence(rig, action):
     robot, teach, _, call, _, _ = rig
-    teach.store.record("left", "arm_gesture_reset", [5] * 7)
+    reset = json.loads(arm_gesture.PRESETS_PATH.read_text(encoding="utf-8"))["left"]["reset"][0]["joints_deg"]
+    reset[-1] += 0.06
+    teach.store.record("left", "arm_gesture_reset", reset)
 
     with pytest.raises(ValueError, match=f"回正点与镜像预设末点不一致.*arm_gesture_{action}"):
         call(action, side="left", confirm=True)

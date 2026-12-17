@@ -91,7 +91,7 @@ class TeachingCard:
     def __init__(self, config, *, connect=connection, store_path=None, completion=None, motion_gate=None):
         self.url = validate_url(os.getenv("HELIOS_STATE_URL", config["state_url"]))
         self.connect = connect
-        self.store = TeachStore(store_path or os.getenv("HELIOS_TEACH_DB", "/var/lib/helios-teach/points.db"))
+        self.store = TeachStore(store_path or os.getenv("HELIOS_TEACH_DB") or "/var/lib/helios-teach/points.db")
         self.completion = completion
         self.motion_gate = motion_gate if motion_gate is not None else threading.Lock()
         self.save_recording = False

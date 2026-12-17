@@ -2,6 +2,7 @@
 
 from contextlib import closing
 import json
+import math
 import os
 from pathlib import Path
 import sqlite3
@@ -15,7 +16,14 @@ from .teach_store import TeachEntryNotFound, TeachStore
 
 
 PRESETS_PATH = Path(__file__).with_name("resource") / "arm_gesture_presets.json"
+PRESET_MAX_SPEED_PCT = 5
+PRESET_RESET_TOLERANCE_DEG = 0.05
 MAX_CYCLES = 5
+MIN_WELCOME_POINTS = 5
+# Budget one nominal wave path per PLAY_TIMEOUT. Eleven paths leave room for
+# session setup and the terminal receipt within Agent Core's 3600-second limit.
+MAX_PLAYBACK_WINDOWS = 11
+MAX_GESTURE_WAYPOINTS = MAX_PLAYBACK_WINDOWS * MIN_WELCOME_POINTS
 GESTURES = {
     "welcome": (["side", "cycles", "speed_pct", "confirm"], "单臂挥手指定次数，结束后回正"),
     "raise": (["side", "speed_pct", "confirm"], "单臂举手后回正"),
@@ -33,7 +41,7 @@ def gesture_entry(action):
 
 
 def validate_points(action, points):
-    minimum = {"welcome": 5, "raise": 3, "reset": 1}[action]
+    minimum = {"welcome": MIN_WELCOME_POINTS, "raise": 3, "reset": 1}[action]
     if not isinstance(points, list) or len(points) < minimum or (action == "reset" and len(points) != 1):
         raise ValueError(f"{action} 需要至少 {minimum} 个示教点，reset 只接受一个回正点")
     for point in points:
@@ -76,12 +84,12 @@ class ArmGesture(TeachingCard):
             "cycles": {"type": "integer", "minimum": 1, "maximum": MAX_CYCLES, "default": 2,
                        "description": "挥手摆动次数"},
             "speed_pct": {"type": "number", "minimum": 1, "maximum": 100, "default": 5,
-                          "description": "珞石控制器速度比例（%）"},
+                          "description": f"珞石控制器速度比例（%），镜像预设最高 {PRESET_MAX_SPEED_PCT}%"},
             "confirm": {"type": "boolean", "default": False,
                         "description": "确认选臂及已示教路径可以执行"},
         }
         schema = self.schema(ACTIONS, properties, optional=("cycles", "speed_pct"),
-                             timeout=PLAY_TIMEOUT * MAX_CYCLES + 30)
+                             timeout=PLAY_TIMEOUT * MAX_PLAYBACK_WINDOWS + 30)
         return tool(self.PREFIX, "actuator", "Helios 单臂挥手、举手和回正。优先使用本机示教点位，启用后可用镜像预设。", schema)
 
     def gesture_points(self, side, action):
@@ -110,8 +118,12 @@ class ArmGesture(TeachingCard):
         except TeachEntryNotFound:
             return
         reset = validate_points("reset", points)[0]
-        if final_point["joints_deg"] != reset["joints_deg"]:
-            raise ValueError(f"{side} 本机回正点与镜像预设末点不一致，请先保存以 arm_gesture_reset 结尾的 arm_gesture_{action} 序列")
+        difference = max(abs(a - b) for a, b in zip(final_point["joints_deg"], reset["joints_deg"]))
+        if difference > PRESET_RESET_TOLERANCE_DEG:
+            raise ValueError(
+                f"{side} 本机回正点与镜像预设末点不一致（最大轴差 {difference:.4f}°），"
+                f"请先保存以 arm_gesture_reset 结尾的 arm_gesture_{action} 序列"
+            )
 
     def dispatch(self, action, args):
         common = self._common_dispatch(action)
@@ -131,11 +143,16 @@ class ArmGesture(TeachingCard):
         if type(cycles) is not int or not 1 <= cycles <= MAX_CYCLES:
             raise ValueError(f"cycles 须为 1 至 {MAX_CYCLES} 的整数")
         points, source = self.gesture_points(side, action)
+        if source == "preset" and speed > PRESET_MAX_SPEED_PCT:
+            raise ValueError(f"镜像预设的 speed_pct 不得超过 {PRESET_MAX_SPEED_PCT}")
         if action == "welcome":
             points = points[:1] + points[1:-2] * cycles + points[-2:]
+        if len(points) > MAX_GESTURE_WAYPOINTS:
+            raise ValueError(f"手势展开后的路点不能超过 {MAX_GESTURE_WAYPOINTS} 个，请缩短序列或减少循环次数")
+        timeout = PLAY_TIMEOUT * max(cycles, math.ceil(len(points) / MIN_WELCOME_POINTS))
 
         async def play(session, report):
-            return await session.move_path(points, speed, 0, self.cancelled, report, timeout=PLAY_TIMEOUT * cycles)
+            return await session.move_path(points, speed, 0, self.cancelled, report, timeout=timeout)
 
         return self.launch(action, side, play, source=source)
 

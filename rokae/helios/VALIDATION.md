@@ -36,12 +36,19 @@
 
 PR #908 的左右臂预设来自 Helios-2.1 的点位示教数据库，导出时核对了路点顺序、七轴角度和回正点。
 
-2026-12-17，现场操作者在 Helios-2.1 `ms-1826` 上以 `release.261217.065dfed`（`3084f26`）验证了示教点位回放。速度为 50%，`welcome` 实际摆动三次并回正，`raise`、`reset`、`cancel` 和 `status` 均报告通过。报告中未记录末点误差。当前提交的回放结果待补。 [现场回报](https://github.com/4paradigm/phanthymotus-driver/pull/908#issuecomment-7800925163)
+2026-12-17，现场操作者在 Helios-2.1 `ms-1826` 上用本机示教点位完成了两轮回放，速度均为 50%。两轮的 `welcome` 都实际摆动三次并回正，`raise`、`reset`、`cancel` 和 `status` 均报告通过。报告未附逐次 ACP 回执及末点误差。
 
-| 动作 | 验收输入 | 现场需记录的结果 |
+| 提交 | 真机测试镜像 | 现场记录 |
 |---|---|---|
-| `welcome` | 选定手臂，`speed_pct=5`，从中性姿态开始，分别试一次和两次循环 | 核对准备、摆动循环、退回和回正，保存视频或路点日志、ACP 终态及末点误差 |
-| `raise` | 选定手臂，`speed_pct=5`，从中性姿态开始 | 核对举手、退回和回正，保存视频或路点日志、ACP 终态及末点误差 |
-| `reset` | 选定手臂，`speed_pct=5`，从现场确认可安全回正的非中性姿态开始 | 核对实际移动到示教回正点，保存视频或反馈日志、ACP 终态及末点误差 |
+| `3084f26` | `release.261217.065dfed` | [首次回放](https://github.com/4paradigm/phanthymotus-driver/pull/908#issuecomment-7800925163) |
+| `3704ec1` | `release.261217.177dd67` | [复测](https://github.com/4paradigm/phanthymotus-driver/pull/908#issuecomment-7801567313) |
 
-每项记录测试日期、机器、侧别、Driver 镜像及提交、Core 版本、`action_id` 和回执中的 `source`。验证镜像预设时，在同配置真机的试用部署中设 `HELIOS_ARM_GESTURE_PRESETS_ENABLED=1`，将 `HELIOS_TEACH_DB` 指向空测试库（例如容器内的 `/tmp/helios-gesture-validation.db`），确认回执为 `source=preset`。用原示教库复测时，确认 `source=local`。
+镜像预设的真机验收待现场安排。试用部署使用 `HELIOS_ARM_GESTURE_PRESETS_ENABLED=1`，并将 `HELIOS_TEACH_DB` 指向隔离的空测试库，例如试用容器内尚未创建的 `/tmp/helios-gesture-validation.db`。验收后恢复使用原示教库。
+
+| 动作 | 左右臂分别使用的验收输入 | 现场需观察的结果 |
+|---|---|---|
+| `welcome` | `speed_pct=5`、`cycles=3`，从中性姿态开始 | 准备、三次摆动、退回和回正 |
+| `raise` | `speed_pct=5`，从中性姿态开始 | 举手、退回和回正 |
+| `reset` | `speed_pct=5`，从现场确认可安全回正的非中性姿态开始 | 实际移动到回正点 |
+
+每项记录测试日期、机器、侧别、Driver 镜像及提交、Core 版本、`action_id`、终态和 `max_error_deg`，并确认回执中的 `source=preset`。复用原示教库时可用 `source=local` 确认本机覆盖生效。
