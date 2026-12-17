@@ -118,12 +118,40 @@ class ReplayBridgeTest(unittest.TestCase):
         self.assertEqual(self.call("info")["error"], "exclusive_publisher_required")
 
     def test_future_sample(self):
+        # An unambiguously corrupt/stepped-forward header is ignored without
+        # replacing the live sample, advancing the watermark or aborting play.
         self.now += 10_000_000
-        joints = [NS(name=name, position=value) for name, value in zip(UPPER, STAND)]
-        self.receive(NS(header=NS(stamp=stamp(self.now + 48_000_000)), joints=joints))
+        self.feed(STAND, source_ns=self.now + 70_000_000_000)
         self.step(2)
-        self.assertEqual(self.call("info")["error"], "invalid_joint_feedback")
-        self.assertFalse(self.sent)
+        self.assertEqual(len(self.sent), 2)
+        self.assertNotIn("error", self.call("info"))
+        self.assertEqual(self.call("info")["state"], "playing")
+
+    def test_capture_resets_source_order_after_clock_steps_backwards(self):
+        self.assertEqual(self.call("stop")["state"], "stopped")
+        self.now += 10_000_000
+        self.assertEqual(self.call("capture")["state"], "capturing")
+        earlier = self.now - 30_000_000_000
+        self.feed(STAND, source_ns=earlier)
+        self.now += 20_000_000
+        self.feed(STAND, source_ns=earlier + 20_000_000)
+        info = self.call("info")
+        self.assertEqual(info["state"], "capturing")
+        self.assertEqual(info["captured_frames"], 2)
+        self.assertNotIn("error", info)
+
+    def test_play_resets_source_order_after_clock_steps_backwards(self):
+        # This sample is within the allowed lead while idle and advances the
+        # watermark. The next play must start a new ordering epoch even though
+        # the following, rolled-back source stamps are below the old mark.
+        self.assertEqual(self.call("stop")["state"], "stopped")
+        self.now += 10_000_000
+        self.feed(STAND, source_ns=self.now + 48_000_000)
+        reply = self.call("play", confirm=True)
+        self.assertEqual(reply["state"], "playing")
+        self.step(1)
+        self.assertEqual(len(self.sent), 1)
+        self.assertNotIn("error", self.call("info"))
 
     def test_source_clock_offset_does_not_make_locally_fresh_feedback_stale(self):
         # The robot header is still monotonic for ordering, but is one second

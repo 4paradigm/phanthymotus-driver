@@ -2,7 +2,7 @@
 import math
 import time
 
-from joints import JOINT_NAMES, JOINT_TOPIC
+from joints import JOINT_NAMES, JOINT_TOPIC, STAMP_MAX_FUTURE
 from playback_speed import ReplayTempo, validate_speed_scale
 
 UPPER = JOINT_NAMES[12:]
@@ -10,6 +10,7 @@ UPPER = JOINT_NAMES[12:]
 STAND = (-.01982, -.000216, .01723, .22511, -.00353, 1.01867, .01716, -.22262, .00420, 1.01853)
 VELOCITY = .5  # commissioning limit, rad/s
 NS = 1_000_000_000
+MAX_SOURCE_FUTURE_NS = int(STAMP_MAX_FUTURE * NS)
 
 
 def distance(a, b):
@@ -23,6 +24,9 @@ class UpperReplay:
         self.frames = []
         self.state = "idle"
         self.failure = None
+        # Owned here rather than by the ROS callback so a new capture/play can
+        # start a fresh ordering epoch after a robot clock step backwards.
+        self.last_source = None
 
     @property
     def playing(self):
@@ -117,6 +121,7 @@ class UpperReplay:
             elif action == "capture":
                 self.feedback(now)
                 self.capture, self.failure, self.state = [], None, "capturing"
+                self.last_source = None
             elif action == "play":
                 if args.get("confirm") is not True or not self.frames:
                     raise ValueError("confirmed_recording_required")
@@ -132,6 +137,7 @@ class UpperReplay:
                 self.approach_ns = math.ceil(distance(self.initial, self.frames[0][1]) * NS / .15)
                 self.start_ns = now + self.approach_ns
                 self.tempo = ReplayTempo(self.start_ns, self.maximum, initial_scale=scale)
+                self.last_source = None
             else:
                 raise ValueError("invalid_replay_action")
             return self.info()
@@ -177,6 +183,8 @@ def attach_replay(node, motion, enabled):
     publisher = None
     if enabled:
         from aimdk_msgs.msg import JointCommand, McCustomJointCommand
+        # Q1 SDK interface table for this topic: Best Effort / Volatile /
+        # Depth=10, 100 Hz; its MC consumes this sensor-data QoS.
         publisher = node.create_publisher(McCustomJointCommand, "/aima/mc/custom/joint/command",
                                           QoSProfile(depth=10, reliability=ReliabilityPolicy.BEST_EFFORT))
         command = McCustomJointCommand()
@@ -205,16 +213,21 @@ def attach_replay(node, motion, enabled):
 
     replay = UpperReplay(check, publish)
 
-    last_source = None
-
     def receive(msg):
-        nonlocal last_source
         stamp = msg.header.stamp
         source = stamp.sec * NS + stamp.nanosec
         values = {j.name: j.position for j in msg.joints}
-        valid = len(values) == len(msg.joints) and (last_source is None or source > last_source)
+        if len(values) != len(msg.joints):
+            replay.observe(time.monotonic_ns(), ())
+            return
+        # A corrupt/stepped-forward header must not move the high-water mark
+        # or replace a good sample. Ignore only samples beyond the same bound
+        # the joints display uses; ordinary source-clock lead is tolerated.
+        if source > node.get_clock().now().nanoseconds + MAX_SOURCE_FUTURE_NS:
+            return
+        valid = replay.last_source is None or source > replay.last_source
         if valid:
-            last_source = source
+            replay.last_source = source
         pose = tuple(values.get(name, math.nan) for name in UPPER) if valid else ()
         # The ROS header comes from the robot clock. Only use it to order
         # samples and time the path; freshness is measured on local receipt.

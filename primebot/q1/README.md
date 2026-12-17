@@ -538,9 +538,13 @@ The Dockerfile keeps upstream's `ros-base:latest` reference and adds no new base
 ### Upper-body replay and Motion Speed Control (experimental)
 
 The standard Q1 bundle provides `upper_replay` and `motion_speed_control`.
-The latter follows G1's replay clock and eight presets. It cannot retime the
-firmware's PlayCustomMotion, gestures, walking, or a live teleoperation stream.
-No mode transition, file import or robot-side save is performed.
+Both drivers use the replay clock in `common/replay_tempo.py` and the same
+eight presets. The speed card declares its own `q1_replay_tempo` resource: it
+changes only the clock of the active recorded replay, does not acquire either
+arm or the waist, and cannot retime the firmware's PlayCustomMotion, gestures,
+walking, or a live teleoperation stream. The replay holds its arm and waist
+resources while it is active. No mode transition, file import or robot-side
+save is performed.
 
 1. `upper_replay.capture` samples measured arms during a separately supervised
    demonstration. `finish` validates and retains one clip in the vendor process
@@ -571,6 +575,13 @@ No mode transition, file import or robot-side save is performed.
    mode, excessive tracking error and timer stalls stop further publication.
    This does not confirm physical standstill or switch modes. Use the hardware
    stop procedure if necessary. Never rely on software stop for emergency braking.
+
+   The command publisher uses the Q1 SDK interface's Best Effort, Volatile,
+   depth-10 QoS for the 100 Hz custom-joint topic. Feedback is ordered and
+   timed by its source stamps, while freshness and the feedback watchdog use
+   local receipt time so a clock offset between the Orin and robot cannot make
+   every sample look stale. Obviously future, corrupt and out-of-order source
+   samples cannot replace the last good feedback or block later normal samples.
 
 The replay guards are provisional commissioning constraints. The nearest arm
 joint limit in the SDK table is right shoulder roll (0.0873 rad versus

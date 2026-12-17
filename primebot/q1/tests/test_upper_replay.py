@@ -183,14 +183,13 @@ class ReplayTest(unittest.TestCase):
         self.assertFalse(self.commands)
 
     def test_g1_clock_parity(self):
-        import runpy
-        g1 = Path(__file__).resolve().parents[3] / "unitree/g1/playback_speed.py"
-        if not g1.exists():
-            self.skipTest("G1 source only present in the full driver checkout")
-        reference = runpy.run_path(str(g1))
-        self.assertEqual(reference["SPEED_PRESETS"], SPEED_PRESETS)
+        import playback_speed
+        from common.replay_tempo import ReplayTempo
+        self.assertIs(playback_speed.ReplayTempo, ReplayTempo)
+        self.assertEqual(ReplayTempo.MIN_SCALE, .5)
+        self.assertEqual(ReplayTempo.MAX_SCALE, 2.)
         self.play()
-        g = reference["ReplayTempo"](self.now, 2.)
+        g = ReplayTempo(self.now, 2.)
         origin = g.position(self.now)
         for i in range(1001):
             if i in (100, 300, 500, 700, 800):
