@@ -8,12 +8,13 @@ things differ because the S10 sources differ:
 * No high-quality profile: the recorder uses the published 640x360 front
   camera frames as they are, so there is no width gate before the window.
 * Audio is placed on a sample clock. The S10 microphone card reads ``arecord``
-  over SSH and stamps every 32 ms frame with its *arrival* time, so frames can
-  arrive in bunches. Placing each frame by its arrival stamp (the A3 approach)
-  would treat a bunch as overlap and trim real samples. ``SampleClockAssembler``
-  lays frames back to back from the first stamp and re-anchors only when the
-  arrival time runs ahead of the sample clock by more than ``MAX_GAP_S`` — that
-  is, when samples were really lost.
+  over SSH and stamps every 32 ms frame when it arrives, minus one frame
+  duration, as an estimate of its *first* sample (``audio.py``). Arrivals bunch
+  up over SSH, so placing each frame by its stamp (the A3 approach) would treat
+  a bunch as overlap and trim real samples. ``SampleClockAssembler`` converts
+  the first stamp to an end-of-chunk time, lays frames back to back from there,
+  and re-anchors only when a stamp runs ahead of the sample clock by more than
+  ``MAX_GAP_S`` — that is, when samples were really lost.
 """
 
 from __future__ import annotations
@@ -186,9 +187,10 @@ class AudioTimeline:
 class SampleClockAssembler:
     """Lay arecord chunks back to back; re-anchor only on a real gap.
 
-    The chunk stamps are arrival times, so their spacing jitters with SSH and
-    scheduling while the samples themselves are continuous. The first chunk
-    anchors the clock; each later chunk is placed right after the previous one.
+    The chunk stamps come from arrival times, so their spacing jitters with SSH
+    and scheduling while the samples themselves are continuous. Stamps mark the
+    first sample; the timeline wants the last, so each is shifted by the chunk
+    duration. The first chunk anchors the clock; each later chunk is placed right after the previous one.
     When a chunk arrives more than ``MAX_GAP_S`` after the sample clock says it
     should have ended, samples were lost upstream: the clock jumps to the
     arrival time and the timeline pads the hole with silence.
@@ -211,15 +213,17 @@ class SampleClockAssembler:
         self.timeline.mark_interrupted()
 
     def add(self, stamp_ns, pcm):
+        """*stamp_ns* is the chunk's first-sample time, as audio.py publishes it."""
         if not pcm or len(pcm) % 2 or len(pcm) > RATE * 2:
             raise RecordingError("INVALID_AUDIO", "Expected bounded mono 16 kHz s16le PCM")
         duration_ns = round(len(pcm) // 2 * 1e9 / RATE)
+        stamped_end = stamp_ns + duration_ns
         if self.clock_end_ns is None:
-            placed = stamp_ns
+            placed = stamped_end
         else:
             placed = self.clock_end_ns + duration_ns
-            if stamp_ns - placed > MAX_GAP_S * 1e9:
-                placed = stamp_ns
+            if stamped_end - placed > MAX_GAP_S * 1e9:
+                placed = stamped_end
                 self.reanchors += 1
         self.clock_end_ns = placed
         self.timeline.add(placed, pcm)

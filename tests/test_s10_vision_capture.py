@@ -81,6 +81,7 @@ class FakeNodes:
         self.bridge = CoreBridge.__new__(CoreBridge)
         self.bridge._taps = {}
         self.bridge._taps_lock = threading.Lock()
+        self.bridge._tap_failures = {}
         self.camera_undistortion = FakeUndistortion()
         self.owners = set()
         self.events = []
@@ -211,6 +212,7 @@ def test_bridge_tap_sees_messages_before_the_dds_queue_and_survives_errors():
     bridge = CoreBridge.__new__(CoreBridge)
     bridge._taps = {}
     bridge._taps_lock = threading.Lock()
+    bridge._tap_failures = {}
     bridge._processes = {}
     bridge._queues = {}
     bridge._errors = {}
@@ -311,13 +313,15 @@ def test_sample_clock_keeps_bunched_arrivals_and_pads_real_gaps():
     timeline = media_collect.AudioTimeline(wav, origin, 2)
     assembler = media_collect.SampleClockAssembler(timeline)
     chunk = struct.pack("<512h", *([1000] * 512))  # 32 ms
-    # Ten chunks arrive in two bunches of five (SSH jitter): nothing is lost.
+    # audio.py stamps the first sample. Ten chunks arrive in two bunches of
+    # five (SSH jitter), starting exactly at the window origin: nothing lost.
     for index in range(10):
-        bunch_end = origin + (5 if index < 5 else 10) * 32_000_000
-        assembler.add(bunch_end + index, chunk)
+        bunch_first = origin + (0 if index < 5 else 5) * 32_000_000
+        assembler.add(bunch_first + index, chunk)
     assert timeline.received == 10 * 512 and timeline.trimmed == 0
+    assert timeline.padded == 0  # the first chunk lands at the origin, not 32 ms early
     # Then 400 ms of samples never arrive: the clock re-anchors, the gap pads.
-    assembler.add(origin + 10 * 32_000_000 + 400_000_000 + 32_000_000, chunk)
+    assembler.add(origin + 10 * 32_000_000 + 400_000_000, chunk)
     info = assembler.finish()
     assert info["audio_reanchors"] == 1
     assert info["audio_state"] == "interrupted"
@@ -376,7 +380,8 @@ class _Feeder:
             delay = due - time.monotonic()
             if delay > 0 and self.stop.wait(delay):
                 return
-            self.nodes.publish("mic_audio", tone)
+            # Stamp like audio.py: arrival minus one frame (first-sample time).
+            self.nodes.publish("mic_audio", tone, stamp_ns=time.time_ns() - 32_000_000)
             sent += 1
 
 
@@ -514,6 +519,33 @@ def test_stalled_camera_fails_with_video_interrupted(tmp_path, monkeypatch):
     assert status == "error" and result["code"] == "VIDEO_INTERRUPTED"
 
 
+def test_first_sample_stamp_at_origin_is_not_clipped():
+    """A chunk whose first sample is at the origin must start the WAV at 0."""
+    wav = _Wav()
+    origin = 5_000_000_000
+    timeline = media_collect.AudioTimeline(wav, origin, 1)
+    assembler = media_collect.SampleClockAssembler(timeline)
+    assembler.add(origin, struct.pack("<512h", *([1234] * 512)))
+    assert timeline.position == 512 and timeline.padded == 0 and timeline.trimmed == 0
+    assert struct.unpack("<h", bytes(wav.data[:2]))[0] == 1234
+
+
+def test_bridge_tap_failures_are_throttled(capsys):
+    bridge = CoreBridge.__new__(CoreBridge)
+    bridge._taps = {}
+    bridge._taps_lock = threading.Lock()
+    bridge._tap_failures = {}
+
+    def broken(_message):
+        raise RuntimeError("boom")
+
+    bridge.add_tap("camera_front", broken)
+    for _ in range(150):
+        bridge._run_taps("camera_front", object())
+    lines = [line for line in capsys.readouterr().out.splitlines() if "tap failed" in line]
+    assert len(lines) == 2 and "count=1:" in lines[0] and "count=100:" in lines[1]
+
+
 def test_input_buffer_rejects_stale_stamps():
     buffer = av_recording.InputBuffer()
     buffer.put("video", time.time_ns() - 5_000_000_000, _jpeg())
@@ -526,21 +558,21 @@ def test_encoder_command_uses_ffmpeg_4_spelling():
     command = av_recording.encoder_command(Path("frames.ffconcat"), None, Path("o.mp4"), 10)
     assert "-vsync" in command and "-fps_mode" not in command
     assert command[command.index("-c:v") + 1] == "libx264"
-    assert "-itsoffset" not in command
-    delayed = av_recording.encoder_command(Path("f"), Path("a.wav"), Path("o.mp4"), 10,
-                                           video_offset_s=0.25)
-    assert delayed[delayed.index("-itsoffset") + 1] == "0.250"
+    with_audio = av_recording.encoder_command(Path("f"), Path("a.wav"), Path("o.mp4"), 10)
+    assert with_audio[with_audio.index("-c:a") + 1] == "aac"
 
 
 def test_concat_list_carries_real_frame_durations(tmp_path):
     frames = [(0.0, "000000.jpg"), (0.07, "000001.jpg"), (0.2, "000002.jpg")]
-    listing, offset = av_recording.prepare_frames(tmp_path, frames, 1)
-    assert offset == 0.0
+    listing, kept = av_recording.prepare_frames(tmp_path, frames, 1)
+    assert kept == 3
     lines = listing.read_text().splitlines()
     assert lines == ["ffconcat version 1.0",
                      "file '000000.jpg'", "duration 0.070",
                      "file '000001.jpg'", "duration 0.130",
                      "file '000002.jpg'", "duration 0.800",
                      "file '000002.jpg'"]
-    with pytest.raises(media_collect.RecordingError):
-        av_recording.prepare_frames(tmp_path, [(0.1, "a"), (0.1, "b")], 1)
+    # Same-millisecond frames keep the first instead of aborting the take.
+    listing, kept = av_recording.prepare_frames(
+        tmp_path, [(0.0, "a"), (0.1001, "b"), (0.1004, "c"), (0.2, "d")], 1)
+    assert kept == 3 and "file 'c'" not in listing.read_text()

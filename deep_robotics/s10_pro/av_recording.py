@@ -11,7 +11,6 @@ publisher put in the header.
 The card supplies a :class:`RecordingHost`; this module never touches rclpy.
 """
 
-import os
 import shutil
 import subprocess
 import tempfile
@@ -108,38 +107,43 @@ def message_stamp_ns(message):
 def prepare_frames(directory, frames, duration_s):
     """Write an ffmpeg concat list that carries each frame's real duration.
 
+    The first frame opens the collection window, so it always sits at 0.
     Frame *i* lasts until frame *i+1* starts; the last one lasts until the end
-    of the window. The concat demuxer ignores the final ``duration`` unless the
-    last file is listed once more, hence the repeat. This works on every
-    platform, unlike image2's nanosecond file timestamps.
+    of the window. Two frames that round to the same millisecond keep the
+    first; dropping one 15 fps frame beats aborting a finished take. The concat
+    demuxer ignores the final ``duration`` unless the last file is listed once
+    more, hence the repeat.
     """
     end_tick = round(duration_s * 1000)
-    ticks = [round(t * 1000) for t, _name in frames]
-    if any(b <= a for a, b in zip(ticks, ticks[1:])) or not ticks or ticks[-1] >= end_tick:
-        raise RecordingError("INVALID_MEDIA_TIMESTAMP", "Video frames need distinct millisecond timestamps")
+    kept = []
+    for t, name in frames:
+        tick = round(t * 1000)
+        if tick >= end_tick:
+            break
+        if kept and tick <= kept[-1][0]:
+            continue
+        kept.append((tick, name))
+    if not kept:
+        raise RecordingError("VIDEO_UNAVAILABLE", "No video frame fell inside the recording window")
     lines = ["ffconcat version 1.0"]
-    for index, (_t, name) in enumerate(frames):
-        following = ticks[index + 1] if index + 1 < len(ticks) else end_tick
+    for index, (tick, name) in enumerate(kept):
+        following = kept[index + 1][0] if index + 1 < len(kept) else end_tick
         lines.append(f"file '{name}'")
-        lines.append(f"duration {(following - ticks[index]) / 1000:.3f}")
-    lines.append(f"file '{frames[-1][1]}'")
+        lines.append(f"duration {(following - tick) / 1000:.3f}")
+    lines.append(f"file '{kept[-1][1]}'")
     listing = directory / "frames.ffconcat"
     listing.write_text("\n".join(lines) + "\n", encoding="ascii")
-    return listing, ticks[0] / 1000
+    return listing, len(kept)
 
 
-def encoder_command(listing, audio, output, duration_s, crf=20, executable="ffmpeg",
-                    video_offset_s=0.0):
+def encoder_command(listing, audio, output, duration_s, crf=20, executable="ffmpeg"):
     """Build the ffmpeg mux command; *audio* is None for a video-only take.
 
-    *video_offset_s* delays the first frame to where it fell in the window, so
-    audio (which starts at the window origin) stays in sync. Ubuntu 22.04 ships
-    ffmpeg 4.4, which predates ``-fps_mode``; ``-vsync vfr`` is its spelling.
+    Ubuntu 22.04 ships ffmpeg 4.4, which predates ``-fps_mode``; ``-vsync vfr``
+    is its spelling.
     """
-    command = [executable, "-nostdin", "-y", "-loglevel", "error"]
-    if video_offset_s > 0:
-        command += ["-itsoffset", f"{video_offset_s:.3f}"]
-    command += ["-f", "concat", "-safe", "0", "-i", str(listing)]
+    command = [executable, "-nostdin", "-y", "-loglevel", "error",
+               "-f", "concat", "-safe", "0", "-i", str(listing)]
     if audio is not None:
         command += ["-i", str(audio), "-map", "0:v:0", "-map", "1:a:0"]
     else:
@@ -174,7 +178,8 @@ def _encode(session, spool_dir, frames, output_dir, audio_path=None):
     if session.cancelled:
         raise RecordingError("RECORD_CANCELLED", "Video recording was cancelled")
     session.set_state("encoding")
-    listing, video_offset_s = prepare_frames(spool_dir, frames, session.duration_s)
+    listing, kept = prepare_frames(spool_dir, frames, session.duration_s)
+    session.frames_encoded = kept
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     path = output_dir / ("video_%s.mp4" % stamp)
     # The leading dot keeps list/delete away from a half-written file; the
@@ -186,7 +191,7 @@ def _encode(session, spool_dir, frames, output_dir, audio_path=None):
             raise RecordingError("RECORD_CANCELLED", "Video recording was cancelled")
         process = subprocess.Popen(
             encoder_command(listing, audio_path, temp, session.duration_s,
-                            executable=ffmpeg_executable(), video_offset_s=video_offset_s),
+                            executable=ffmpeg_executable()),
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=errors)
         session.set_process(process)
         encode_deadline = time.monotonic() + ENCODE_TIMEOUT_S
@@ -245,7 +250,8 @@ def record_av(host, session, *, collect_audio=True, audio_meta=None):
         payload = {"ok": True, "media_type": "video", "file_path": str(path),
                    "include_audio": bool(collect_audio), "video_timing": "vfr",
                    "timestamp_source": "bridge_publish_header", "camera": VIDEO_LANE,
-                   "recorded_duration_s": session.duration_s, "frames": len(result.frames),
+                   "recorded_duration_s": session.duration_s,
+                   "frames": getattr(session, "frames_encoded", len(result.frames)),
                    "video_width": result.video_width, "video_height": result.video_height,
                    "captured_at": datetime.now().astimezone().isoformat(timespec="seconds")}
         if collect_audio:

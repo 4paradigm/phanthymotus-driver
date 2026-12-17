@@ -48,6 +48,7 @@ class CoreBridge:
         # from them). Copy-on-write tuples: publish reads without locking.
         self._taps = {}
         self._taps_lock = threading.Lock()
+        self._tap_failures = {}
 
     def create_publisher(self, lane: str, topic: str, msg_type, *, queue_depth=1, latest_only=True):
         from rclpy.serialization import serialize_message
@@ -98,7 +99,10 @@ class CoreBridge:
             try:
                 tap(message)
             except Exception as exc:
-                print(f"[dds-bridge] tap failed lane={lane}: {exc!r}", flush=True)
+                count = self._tap_failures.get(lane, 0) + 1
+                self._tap_failures[lane] = count
+                if _should_log_failure(count):
+                    print(f"[dds-bridge] tap failed lane={lane} count={count}: {exc!r}", flush=True)
 
     def publish(self, lane, topic, msg_type, serialize_message, message):
         if self._taps:
