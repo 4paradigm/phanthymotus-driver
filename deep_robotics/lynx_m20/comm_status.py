@@ -20,10 +20,10 @@ _DOWN = ("down", "lowerlayerdown", "notpresent")
 
 
 def _pos_float(raw: object, name: str, upper: float | None = None) -> float:
-    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+    val = _finite(raw)
+    if val is None:
         raise ValueError(f"comm_status.{name} must be a positive number")
-    val = float(raw)
-    if not math.isfinite(val) or val <= 0.0 or (upper is not None and val > upper):
+    if val <= 0.0 or (upper is not None and val > upper):
         raise ValueError(f"comm_status.{name} out of range")
     return val
 
@@ -138,7 +138,7 @@ class NetworkRateTracker:
     def snapshot(self, *, advance: bool = True) -> dict[str, Any]:
         try:
             raw = self._reader()
-        except Exception:
+        except (OSError, ValueError, RuntimeError):
             if advance:
                 self.reset()
             return {"scope": "driver_network_namespace", "available": False, "status": "unavailable", "interfaces": {}, "default_ipv4_routes": []}
@@ -181,6 +181,80 @@ class NetworkRateTracker:
         }
 
 
+def _summarize_dds(
+    dds_streams: dict[str, dict[str, Any]],
+    ros_graph: dict[str, Any] | None,
+    stale_after_s: float,
+) -> dict[str, Any]:
+    streams = {}
+    stale_names, missing_names, waiting_names = [], [], []
+    ages = []
+    discovered = fresh = 0
+    for name, sample in sorted(dds_streams.items()):
+        sample = sample or {}
+        pubs = sample.get("publisher_count")
+        if type(pubs) is not int or pubs < 0:
+            pubs = None
+        if pubs:
+            discovered += 1
+        age = _finite(sample.get("sample_age_s"))
+        if age is not None:
+            age = max(0.0, age)
+            ages.append(age)
+            if age < stale_after_s:
+                state = "fresh"
+                fresh += 1
+            elif sample.get("retain_last"):
+                state = "last_known"
+            else:
+                state = "stale"
+                stale_names.append(name)
+        elif pubs == 0:
+            state = "no_publisher"
+            missing_names.append(name)
+        elif pubs is None:
+            state = "unknown"
+        else:
+            state = "waiting"
+            waiting_names.append(name)
+        streams[name] = {
+            "robot_topic": sample.get("robot_topic"),
+            "publisher_count": pubs,
+            "sample_age_ms": None if age is None else round(age * 1_000, 1),
+            "fresh": state == "fresh",
+            "status": state,
+        }
+
+    # A missing optional sensor alone says nothing about the DDS connection.
+    if fresh:
+        dds_st = "degraded" if stale_names else "healthy"
+    elif ages:
+        dds_st = "stale"
+    elif discovered:
+        dds_st = "waiting"
+    elif streams and len(missing_names) == len(streams):
+        dds_st = "no_publisher"
+    else:
+        dds_st = "unavailable"
+    graph = ros_graph or {}
+    topics = graph.get("topics") if isinstance(graph.get("topics"), list) else None
+    nodes_list = graph.get("nodes") if isinstance(graph.get("nodes"), list) else None
+    return {
+        "status": dds_st,
+        "total_streams": len(streams),
+        "discovered_streams": discovered,
+        "fresh_streams": fresh,
+        "stale_streams": len(stale_names),
+        "stale_names": stale_names,
+        "no_publisher_names": missing_names,
+        "waiting_names": waiting_names,
+        "last_rx_age_ms": round(min(ages) * 1_000, 1) if ages else None,
+        "ros_topic_count": None if topics is None else len(topics),
+        "ros_node_count": None if nodes_list is None else len(nodes_list),
+        "topics": topics, "nodes": nodes_list, "streams": streams,
+    }
+
+
 def summarize_comm_status(
     network: dict[str, Any],
     native_comm: dict[str, Any],
@@ -192,33 +266,8 @@ def summarize_comm_status(
     core_worker_alive: bool | None = None,
 ) -> dict[str, Any]:
     """Aggregate Linux network, native TCP/UDP, robot DDS/ROS graph, and CoreBridge health."""
-    streams, fresh, stale, disc, min_age = {}, 0, 0, 0, None
-    for name in sorted(dds_streams):
-        e = dds_streams[name] or {}
-        pubs = e.get("publisher_count") if type(e.get("publisher_count")) is int and e.get("publisher_count") >= 0 else None
-        age = _finite(e.get("sample_age_s"))
-        age = 0.0 if age is not None and age < 0.0 else age
-        is_fresh = age is not None and age <= stale_after_s
-        disc += bool(pubs)
-        fresh += is_fresh
-        stale += (age is not None and not is_fresh)
-        min_age = age if age is not None and (min_age is None or age < min_age) else min_age
-        streams[name] = {"robot_topic": e.get("robot_topic"), "publisher_count": pubs,
-                         "sample_age_ms": None if age is None else round(age * 1_000, 1), "fresh": is_fresh}
-
-    total = len(streams)
-    dds_st = ("unavailable" if not total else "healthy" if fresh else "stale" if stale else "waiting" if disc else "no_publisher")
-    graph = ros_graph or {}
-    topics = graph.get("topics") if isinstance(graph.get("topics"), list) else None
-    nodes_list = graph.get("nodes") if isinstance(graph.get("nodes"), list) else None
-    dds_robot = {
-        "status": dds_st, "total_streams": total, "discovered_streams": disc, "fresh_streams": fresh,
-        "stale_streams": stale, "last_rx_age_ms": None if min_age is None else round(min_age * 1_000, 1),
-        "ros_topic_count": None if topics is None else len(topics),
-        "ros_node_count": None if nodes_list is None else len(nodes_list),
-        "topics": topics, "nodes": nodes_list, "streams": streams,
-    }
-
+    dds_robot = _summarize_dds(dds_streams, ros_graph, stale_after_s)
+    dds_st = dds_robot["status"]
     errs = {str(k): str(v) for k, v in sorted((core_errors or {}).items())}
     core_st = (
         ("worker_exited" if core_worker_alive is False else "unavailable") if core_errors is None
@@ -229,18 +278,18 @@ def summarize_comm_status(
     tcp_st, udp_st, net_st = str(tcp.get("status", "unknown")), str(udp.get("status", "unknown")), str(network.get("status", "unavailable"))
     degraded = [k for k, bad in (
         ("network", net_st == "disconnected"), ("tcp", tcp_st in ("failed", "stale")),
-        ("udp", udp_st == "error"), ("dds_robot", dds_st in ("stale", "no_publisher")),
+        ("udp", udp_st == "error"), ("dds_robot", dds_st in ("degraded", "stale", "no_publisher")),
         ("core_bridge", core_st in ("degraded", "worker_exited")),
     ) if bad]
 
     aux_ok = net_st != "disconnected" and udp_st != "error" and core_st in ("healthy", "unavailable")
     if core_st == "worker_exited":
         overall = "failed"
-    elif tcp_st == "stopped" and dds_st != "healthy":
+    elif tcp_st == "stopped":
         overall = "stopped"
     elif tcp_st in ("healthy", "disabled") and dds_st == "healthy" and aux_ok:
         overall = "healthy"
-    elif tcp_st == "healthy" or dds_st == "healthy":
+    elif tcp_st == "healthy" or dds_st in ("healthy", "degraded"):
         overall = "degraded"
     elif tcp_st in ("waiting", "disabled") and dds_st in ("waiting", "no_publisher", "unavailable") and aux_ok:
         overall = "waiting"
@@ -277,11 +326,24 @@ def format_canvas_payload(snap: dict[str, Any]) -> dict[str, Any]:
         "heartbeat_failure_count": tcp.get("failure_count", 0),
         "heartbeat_timeout_count": tcp.get("timeout_count", 0),
         "heartbeat_consecutive_failures": tcp.get("consecutive_failures", 0),
-        "tcp_disconnect_count": tcp.get("disconnect_count", 0), "tcp_last_error": tcp.get("last_error"),
+        "heartbeat_attempts_60s": tcp.get("attempts_60s"),
+        "heartbeat_success_pct_60s": tcp.get("success_pct_60s"),
+        "heartbeat_avg_response_ms_60s": tcp.get("avg_response_ms_60s"),
+        "heartbeat_max_response_ms_60s": tcp.get("max_response_ms_60s"),
+        "tcp_disconnect_count": tcp.get("disconnect_count", 0),
+        "tcp_last_error": tcp.get("last_error"),
+        "tcp_last_failure": tcp.get("last_failure"),
+        "tcp_last_failure_unix_ms": tcp.get("last_failure_unix_ms"),
+        "tcp_failure_age_ms": tcp.get("failure_age_ms"),
+        "tcp_last_recovery_ms": tcp.get("last_recovery_ms"),
+        "udp_last_send_age_ms": udp.get("last_send_age_ms"),
         "udp_status": udp.get("status"), "udp_send_count": udp.get("send_count", 0), "udp_error_count": udp.get("error_count", 0),
         "dds_robot_status": dds.get("status"), "dds_robot_fresh_streams": dds.get("fresh_streams", 0),
         "dds_robot_discovered_streams": dds.get("discovered_streams", 0), "dds_robot_total_streams": dds.get("total_streams", 0),
         "dds_robot_last_rx_age_ms": _finite(dds.get("last_rx_age_ms")),
+        "dds_robot_stale_names": ", ".join(dds.get("stale_names", [])) or "none",
+        "dds_robot_no_publisher_names": ", ".join(dds.get("no_publisher_names", [])) or "none",
+        "dds_robot_waiting_names": ", ".join(dds.get("waiting_names", [])) or "none",
         "ros_topic_count": dds.get("ros_topic_count"), "ros_node_count": dds.get("ros_node_count"),
         "core_bridge_status": core.get("status"), "core_bridge_error_count": core.get("error_count", 0),
     }
@@ -293,7 +355,7 @@ def _safe_call(obj: object, attr: str, *args):
         return None
     try:
         return fn(*args)
-    except Exception:
+    except (OSError, RuntimeError, ValueError, TypeError, AssertionError):
         return None
 
 
@@ -328,12 +390,12 @@ class M20CommStatusPlugin:
     def get_tool(self) -> dict[str, Any]:
         return tool(
             self.PREFIX, "sensor",
-            "Read-only Lynx M20 communication status: Linux NIC/rate/route, native TCP/UDP, robot DDS/ROS graph, and Core bridge",
+            "山猫 M20 通信诊断，查看 TCP 心跳、断线恢复、UDP 发送、网卡、DDS 数据流和 Core 桥接状态",
             action_schema({
-                "info": ([], "Read communication summary and stream state"),
-                "query": ([], "Read full network, protocol, and ROS graph diagnostics"),
-                "start": ([], "Start periodic Canvas communication status stream"),
-                "stop": ([], "Stop Canvas stream without stopping native heartbeat"),
+                "info": ([], "查看通信摘要和卡片运行状态"),
+                "query": ([], "查看最近一分钟心跳统计、故障记录、各话题状态和网络详情"),
+                "start": ([], "定期向画布推送通信状态"),
+                "stop": ([], "停止画布推送，驱动继续发送心跳"),
             }, {}),
             topic_out=self._topic_out(),
         )
@@ -360,7 +422,6 @@ class M20CommStatusPlugin:
             self._robot.destroy_timer(timer)
 
     def _collect(self, tracker: NetworkRateTracker, *, advance: bool = True) -> dict[str, Any]:
-        now = self._monotonic()
         raw_streams = getattr(self._nodes, "streams", None)
         topics = {str(k): v["robot_topic"] for k, v in (raw_streams.items() if isinstance(raw_streams, dict) else ())
                   if isinstance(v, dict) and v.get("robot_topic")}
@@ -374,7 +435,9 @@ class M20CommStatusPlugin:
         else:
             rx = {}
 
+        now = self._monotonic()
         dds_streams = {}
+        retained = getattr(self._nodes, "LAST_KNOWN_STREAMS", ())
         for name, topic in topics.items():
             pubs = _safe_call(self._robot, "get_publishers_info_by_topic", topic)
             cnt = len(pubs) if isinstance(pubs, (list, tuple, set)) else None
@@ -383,7 +446,12 @@ class M20CommStatusPlugin:
                 cnt = raw_cnt if type(raw_cnt) is int and raw_cnt >= 0 else None
             stamp = rx.get(name)
             age = max(0.0, now - float(stamp)) if not isinstance(stamp, bool) and isinstance(stamp, (int, float)) else None
-            dds_streams[name] = {"robot_topic": topic, "publisher_count": cnt, "sample_age_s": age}
+            dds_streams[name] = {
+                "robot_topic": topic,
+                "publisher_count": cnt,
+                "sample_age_s": age,
+                "retain_last": name in retained,
+            }
 
         raw_topics = _safe_call(self._robot, "get_topic_names_and_types")
         raw_nodes = _safe_call(self._robot, "get_node_names_and_namespaces")
@@ -396,7 +464,7 @@ class M20CommStatusPlugin:
         raw_errs = _safe_call(self._core, "errors")
         core_errors = raw_errs if isinstance(raw_errs, dict) else None
         alive = _safe_call(getattr(self._core, "_worker", None), "is_alive")
-        raw_nat = _safe_call(self._native, "comm_snapshot", now)
+        raw_nat = _safe_call(self._native, "comm_snapshot", self._monotonic())
         native_comm = raw_nat if isinstance(raw_nat, dict) else {
             "host": getattr(self._native, "host", None), "tcp_port": getattr(self._native, "tcp_port", None),
             "udp_port": getattr(self._native, "udp_port", None),
@@ -423,7 +491,7 @@ class M20CommStatusPlugin:
                 return
             try:
                 pub.publish(msg)
-            except Exception as exc:
+            except (OSError, RuntimeError, ValueError, TypeError) as exc:
                 self._last_err = type(exc).__name__
                 return
             self._published += 1
@@ -441,6 +509,9 @@ class M20CommStatusPlugin:
                 "network_status": snap["network"].get("status"), "tcp_status": snap["tcp"].get("status"),
                 "udp_status": snap["udp"].get("status"), "dds_robot_status": snap["dds_robot"].get("status"),
                 "core_bridge_status": snap["core_bridge"].get("status"),
+                "heartbeat_success_pct_60s": snap["tcp"].get("success_pct_60s"),
+                "tcp_last_failure": snap["tcp"].get("last_failure"),
+                "dds_robot_stale_names": snap["dds_robot"]["stale_names"],
                 "ros_topic_count": snap["dds_robot"].get("ros_topic_count"),
                 "ros_node_count": snap["dds_robot"].get("ros_node_count"),
                 "topic_out": self._topic_out(), "published_messages": pub, "last_publish_error": err,

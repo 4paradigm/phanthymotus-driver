@@ -51,41 +51,70 @@ class CommStatusTests(unittest.TestCase):
         client = protocol.BasicServerClient({})
         self.assertEqual(("waiting", "idle"), (client.comm_snapshot(10.0)["tcp"]["status"], client.comm_snapshot(10.0)["udp"]["status"]))
 
-        with patch.object(client, "request", side_effect=[{}, TimeoutError("timeout"), OSError("reset"), {}]):
-            with patch.object(protocol.time, "monotonic", side_effect=[10.0, 10.025]):
-                client._heartbeat_once()
+        first, second, recovered = Mock(), Mock(), Mock()
+        with (
+            patch.object(protocol.socket, "create_connection", side_effect=[first, second, recovered]),
+            patch.object(protocol.time, "monotonic", return_value=10.0) as clock,
+        ):
+            def respond(_size):
+                clock.return_value += 0.025
+                return protocol.encode_frame(1, 100, 100)
+
+            first.recv.side_effect = respond
+            client._heartbeat_once()
             ok = client.comm_snapshot(10.125)["tcp"]
-            self.assertEqual(("healthy", 25.0, 100.0, 1), (ok["status"], ok["last_response_ms"], ok["last_success_age_ms"], ok["success_count"]))
+            self.assertEqual("healthy", ok["status"])
+            self.assertEqual(25.0, ok["last_response_ms"])
+            self.assertEqual(100.0, ok["last_success_age_ms"])
+            self.assertEqual(1, ok["success_count"])
 
+            clock.return_value = 11.0
+            first.recv.side_effect = TimeoutError("timeout")
             client._heartbeat_once()
+            clock.return_value = 12.0
+            second.recv.side_effect = OSError("reset")
             client._heartbeat_once()
-            err = client.comm_snapshot(12.0)["tcp"]
-            self.assertEqual(("failed", 2, 1, 2), (err["status"], err["failure_count"], err["timeout_count"], err["consecutive_failures"]))
+            err = client.comm_snapshot()["tcp"]
+            self.assertEqual("failed", err["status"])
+            self.assertEqual(2, err["failure_count"])
+            self.assertEqual(1, err["timeout_count"])
+            self.assertEqual(2, err["consecutive_failures"])
+            self.assertEqual(1000, err["failure_age_ms"])
+            self.assertEqual("reset", err["last_failure"])
+            self.assertEqual(33.3, err["success_pct_60s"])
+            self.assertEqual(25, err["avg_response_ms_60s"])
+            first.close.assert_called_once()
+            second.close.assert_called_once()
 
-            with patch.object(protocol.time, "monotonic", side_effect=[20.0, 20.01]):
-                client._heartbeat_once()
-            self.assertEqual("healthy", client.comm_snapshot(20.05)["tcp"]["status"])
+            clock.return_value = 20.0
+            recovered.recv.return_value = protocol.encode_frame(4, 100, 100)
+            client._heartbeat_once()
+            current = client.comm_snapshot(20.05)["tcp"]
+            self.assertEqual("healthy", current["status"])
+            self.assertEqual(4, current["attempts_60s"])
+            self.assertEqual(50, current["success_pct_60s"])
+            self.assertEqual(12.5, current["avg_response_ms_60s"])
+            self.assertEqual(25, current["max_response_ms_60s"])
+            self.assertEqual(9000, current["last_recovery_ms"])
+            self.assertIsNone(current["failure_age_ms"])
+            self.assertIsNone(current["last_error"])
+            self.assertEqual("reset", current["last_failure"])
+            self.assertEqual(err["last_failure_unix_ms"], current["last_failure_unix_ms"])
             self.assertEqual("stale", client.comm_snapshot(26.0)["tcp"]["status"])
-
-        fake_tcp = Mock()
-        fake_tcp.recv.return_value = b""
-        with patch.object(protocol.socket, "create_connection", return_value=fake_tcp):
-            with self.assertRaises(ConnectionError):
-                client.request(100, 100)
-        self.assertEqual((False, 1), (client.comm_snapshot()["tcp"]["connected"], client.comm_snapshot()["tcp"]["disconnect_count"]))
-
-        # Expired deadline raises TimeoutError cleanly without passing 0.0 (non-blocking) to settimeout.
-        expired_tcp = Mock()
-        with patch.object(protocol.socket, "create_connection", return_value=expired_tcp), \
-                patch.object(protocol.time, "monotonic", side_effect=[100.0, 102.0]):
-            with self.assertRaises(TimeoutError):
-                client.request(100, 100)
-        self.assertFalse(any(c.args == (0.0,) for c in expired_tcp.settimeout.call_args_list))
+            self.assertEqual(1, client.comm_snapshot(72.0)["tcp"]["attempts_60s"])
+            expired = client.comm_snapshot(80.0)["tcp"]
+            self.assertEqual(0, expired["attempts_60s"])
+            self.assertIsNone(expired["success_pct_60s"])
+            self.assertIsNone(expired["avg_response_ms_60s"])
+            self.assertEqual(2, expired["success_count"])
 
         fake_udp = Mock()
         with patch.object(protocol.socket, "socket", return_value=fake_udp):
             client.send_velocity(25, {"X": 0.0, "Y": 0.0, "Yaw": 0.0})
             self.assertEqual("active", client.comm_snapshot()["udp"]["status"])
+            later = client.comm_snapshot(client._udp_ok_at + 3.0)["udp"]
+            self.assertEqual("idle", later["status"])
+            self.assertEqual(3000, later["last_send_age_ms"])
             fake_udp.sendto.side_effect = OSError("unreachable")
             with self.assertRaises(OSError):
                 client.send_velocity(25, {"X": 0.0, "Y": 0.0, "Yaw": 0.0})
@@ -97,6 +126,97 @@ class CommStatusTests(unittest.TestCase):
         client.close()
         self.assertEqual("stopped", client.comm_snapshot()["tcp"]["status"])
         self.assertEqual("disabled", protocol.BasicServerClient({"basic_server": {"enabled": False}}).comm_snapshot()["tcp"]["status"])
+
+    def test_query_disconnect_invalidates_health_until_new_heartbeat(self):
+        client = protocol.BasicServerClient({})
+        old, new = Mock(), Mock()
+        old.recv.side_effect = [protocol.encode_frame(1, 100, 100), b""]
+        new.recv.side_effect = [
+            protocol.encode_frame(3, 1002, 5), protocol.encode_frame(4, 100, 100)
+        ]
+        with patch.object(protocol.socket, "create_connection", side_effect=[old, new]):
+            client._heartbeat_once()
+            with self.assertRaises(ConnectionError):
+                client.request(1002, 5)
+            comm = client.comm_snapshot()
+            self.assertFalse(comm["tcp"]["connected"])
+            self.assertEqual(1, comm["tcp"]["disconnect_count"])
+            self.assertEqual(0, comm["tcp"]["failure_count"])
+            summary = summarize_comm_status(
+                {"status": "healthy"}, comm, {"imu": {"sample_age_s": 0.1}}, {}
+            )
+            self.assertEqual("degraded", summary["status"])
+            self.assertEqual(["tcp"], summary["degraded_links"])
+            self.assertEqual("failed", format_canvas_payload(summary)["tcp_status"])
+            client.request(1002, 5)
+            self.assertTrue(client.comm_snapshot()["tcp"]["connected"])
+            self.assertNotEqual("healthy", client.comm_snapshot()["tcp"]["status"])
+            client._heartbeat_once()
+            self.assertEqual("healthy", client.comm_snapshot()["tcp"]["status"])
+            new.close.assert_not_called()
+
+    def test_heartbeat_exception_cannot_close_a_replacement_connection(self):
+        client = protocol.BasicServerClient({})
+        old, new = Mock(), Mock()
+        old.recv.return_value = b""
+        new.recv.return_value = protocol.encode_frame(2, 1002, 5)
+        request = client.request
+
+        def reconnect_before_error_accounting(*args):
+            try:
+                return request(*args)
+            except ConnectionError:
+                request(1002, 5)
+                raise
+
+        with (
+            patch.object(protocol.socket, "create_connection", side_effect=[old, new]),
+            patch.object(client, "request", side_effect=reconnect_before_error_accounting),
+        ):
+            client._heartbeat_once()
+        old.close.assert_called_once()
+        new.close.assert_not_called()
+        tcp = client.comm_snapshot()["tcp"]
+        self.assertTrue(tcp["connected"])
+        self.assertEqual(1, tcp["disconnect_count"])
+        self.assertEqual(0, tcp["success_pct_60s"])
+        self.assertIsNone(tcp["max_response_ms_60s"])
+
+    def test_expired_connect_never_uses_nonblocking_mode(self):
+        client = protocol.BasicServerClient({})
+        expired_tcp = Mock()
+        with (
+            patch.object(protocol.socket, "create_connection", return_value=expired_tcp),
+            patch.object(protocol.time, "monotonic", side_effect=[100.0, 102.0, 102.0]),
+            self.assertRaises(TimeoutError),
+        ):
+            client.request(100, 100)
+        self.assertTrue(all(c.args[0] > 0 for c in expired_tcp.settimeout.call_args_list))
+        expired_tcp.sendall.assert_not_called()
+
+    def test_dds_names_distinguish_stale_waiting_and_missing_sources(self):
+        streams = {
+            "imu": {"sample_age_s": 0.2, "publisher_count": 1},
+            "gps": {"publisher_count": 0},
+            "charge_status": {"sample_age_s": 40, "publisher_count": 1, "retain_last": True},
+            "joints": {"sample_age_s": 3, "publisher_count": 1},
+            "motion_info": {"publisher_count": 1},
+            "lidar": {"publisher_count": None},
+        }
+        native = {"tcp": {"status": "healthy", "connected": True}}
+        snap = summarize_comm_status({"status": "healthy"}, native, streams, {})
+        self.assertEqual("degraded", snap["status"])
+        self.assertEqual(["dds_robot"], snap["degraded_links"])
+        self.assertEqual("unknown", snap["dds_robot"]["streams"]["lidar"]["status"])
+        self.assertEqual("last_known", snap["dds_robot"]["streams"]["charge_status"]["status"])
+        flat = format_canvas_payload(snap)
+        self.assertEqual("joints", flat["dds_robot_stale_names"])
+        self.assertEqual("gps", flat["dds_robot_no_publisher_names"])
+        self.assertEqual("motion_info", flat["dds_robot_waiting_names"])
+        streams["joints"]["sample_age_s"] = 0
+        snap = summarize_comm_status({"status": "healthy"}, native, streams, {})
+        self.assertEqual("healthy", snap["status"])
+        self.assertEqual([], snap["dds_robot"]["stale_names"])
 
     def test_network_sysfs_routes_rate_tracker_and_disconnect_reset(self):
         with tempfile.TemporaryDirectory() as td:
@@ -197,6 +317,10 @@ class CommStatusTests(unittest.TestCase):
             payload = json.loads(pub.publish.call_args.args[0].data)
             self.assertEqual(("eth0", "healthy", 1, 1), (payload["interface"], payload["dds_robot_status"], payload["ros_topic_count"], payload["ros_node_count"]))
             self.assertNotIn("topic_out", payload)
+            self.assertEqual(0, payload["heartbeat_attempts_60s"])
+            self.assertIsNone(payload["heartbeat_success_pct_60s"])
+            self.assertEqual("none", payload["dds_robot_stale_names"])
+            self.assertEqual([], info["dds_robot_stale_names"])
 
             pub.publish.side_effect = RuntimeError("bridge err")
             tick()

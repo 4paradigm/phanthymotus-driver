@@ -75,6 +75,8 @@ def resolve_model_variant(config):
 
 
 class M20Nodes:
+    LAST_KNOWN_STREAMS = frozenset({"hard_estop", "charge_status", "gps"})
+
     def __init__(self, config, namespace, ros2):
         from drdds.msg import Gait, JointsData, MotionInfo, MotionState, NavCmd, NavSat, StdMsgInt32, StdStatus
         from nav_msgs.msg import Odometry
@@ -458,7 +460,7 @@ class M20Nodes:
         elif age is None:
             state = "waiting"
         elif age >= STREAM_STALE_AFTER_S:
-            state = "last_known" if key in ("hard_estop", "charge_status", "gps") else "stale"
+            state = "last_known" if key in self.LAST_KNOWN_STREAMS else "stale"
         return dict(robot_topic=self.streams[key]["robot_topic"], state=state,
                     age_s=None if age is None else round(age, 3))
 

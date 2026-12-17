@@ -110,3 +110,10 @@ Canvas publishes flat scalars on `/{namespace}/lynx_m20/comm_status`
 (`data/json`, default 1 Hz); MCP `query` returns all interfaces, routes,
 ROS graph topics/nodes, and per-link details; `info` returns lifecycle state
 (`ready`/`running`) and summary. `stop` halts Canvas publishing only.
+
+在画布启动 `comm_status` 后，先看 `status` 和 `degraded_links`，再选 `query` 查看各链路明细。
+
+- **TCP 断线与恢复**。任一 TCP 请求遇到断线或超时，`tcp_status` 进入 `failed`，新连接收到心跳回复后恢复。故障期间 `tcp_failure_age_ms` 从首次失败开始计时。恢复后 `tcp_last_recovery_ms` 记录这段时间，`tcp_last_failure` 和 `tcp_last_failure_unix_ms` 保留最近一次失败原因和时间。重启驱动会清空记录。
+- **最近 60 秒心跳**。`heartbeat_attempts_60s` 统计已结束的心跳请求，`heartbeat_success_pct_60s` 显示成功百分比。平均和最大响应耗时仅统计成功回复。无样本时相应指标为 `null`。普通查询失败会影响 TCP 状态，心跳成功率单独统计。
+- **DDS 数据流**。`dds_robot_stale_names` 列出已过期的连续数据流，`dds_robot_waiting_names` 和 `dds_robot_no_publisher_names` 区分等待首帧和未发现发布者。部分连续流过期时显示 `degraded`。硬急停、充电状态和 GPS 按聚合状态卡的规则保留 `last_known` 标记。
+- **UDP 发送**。`udp_last_send_age_ms` 表示距本地上次成功发送的时间。停止发送 3 秒后从 `active` 转为 `idle`。对端执行情况需结合机器人反馈确认。
