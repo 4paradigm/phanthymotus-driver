@@ -50,11 +50,14 @@ class LegOdometrySource:
     ``invalidate`` directly. Publication never changes a sample's read time.
     """
 
-    def __init__(self, namespace, child_frame_id='base_link'):
+    def __init__(self, namespace, child_frame_id='base_link', *, slip_scale=1.0):
         self.namespace = str(namespace).strip('/').replace('/', '_') or 'bumi'
         self.child_frame_id = str(child_frame_id)
         if not self.child_frame_id:
             raise ValueError('leg odometry child_frame_id must be nonempty')
+        self.slip_scale = float(slip_scale)
+        if not math.isfinite(self.slip_scale) or self.slip_scale <= 0:
+            raise ValueError('leg odometry slip_scale must be positive and finite')
         self.reset()
 
     @property
@@ -79,7 +82,7 @@ class LegOdometrySource:
         self.frame_id = f'{self.namespace}_leg_odom_{self.session_id}'
         # Existing locomotion retains its own configured slip corrections.
         # Visual and scale correction belong to the generic consumer.
-        self.leg = LegOdometry(slip_scale=1.0, max_step_velocity_m_s=1.0,
+        self.leg = LegOdometry(slip_scale=self.slip_scale, max_step_velocity_m_s=1.0,
                                contact_confidence=True)
         self._baseline_stamp_ns = None
         self._baseline_monotonic_s = None

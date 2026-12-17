@@ -7,8 +7,10 @@ import threading
 import time
 
 try:
+    from .leg_odometry import DISTANCE_SLIP_SCALE
     from .leg_odometry_source import LegOdometrySource
 except ImportError:  # The bundle image copies modules into /work.
+    from leg_odometry import DISTANCE_SLIP_SCALE
     from leg_odometry_source import LegOdometrySource
 
 
@@ -35,7 +37,9 @@ class LegOdometryPlugin:
         self.pub = self.node.create_publisher(String, self.topic, qos_profile_sensor_data)
         self.status_pub = self.node.create_publisher(String, self.status_topic, 10)
         self.lock = threading.RLock()
-        self.source = LegOdometrySource(namespace)
+        leg_cfg = (config or {}).get('leg_odometry') or {}
+        slip_scale = float(leg_cfg.get('slip_scale', DISTANCE_SLIP_SCALE))
+        self.source = LegOdometrySource(namespace, slip_scale=slip_scale)
         self.active = False
         self.thread = None
         self.stop_event = None

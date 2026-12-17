@@ -357,3 +357,14 @@ def test_failed_odometry_publish_leaves_epoch_pending(stream, monkeypatch):
     recovered = stream.publish()
     assert recovered['pose'] is not None
     assert recovered.get('reset') is True
+
+
+def test_leg_odometry_plugin_uses_measured_slip_scale_and_allows_override(sensor):
+    from noetix.bumi.leg_odometry import DISTANCE_SLIP_SCALE
+    module, executor = sensor()
+    default_plugin = module.LegOdometryPlugin({}, 'robot', executor, object())
+    assert default_plugin.source.slip_scale == pytest.approx(DISTANCE_SLIP_SCALE)
+    assert default_plugin.source.leg.slip_scale == pytest.approx(DISTANCE_SLIP_SCALE)
+    custom_plugin = module.LegOdometryPlugin({'leg_odometry': {'slip_scale': 1.25}}, 'robot', executor, object())
+    assert custom_plugin.source.slip_scale == pytest.approx(1.25)
+    assert custom_plugin.source.leg.slip_scale == pytest.approx(1.25)
