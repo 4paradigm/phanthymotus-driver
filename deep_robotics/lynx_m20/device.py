@@ -513,7 +513,7 @@ class M20StatePlugin:
         result.extend(tool(key, "sensor", f"山猫 M20 {key} RTSP 视频流", topic_out=self._topic_out(key)) for key in self.nodes.rtsp_streams)
         result.extend([
             tool("native_motion_status", "sensor", "查询运控与 16 关节状态（Type=1002 Cmd=4）"),
-            tool("native_device_status", "sensor", "查询双电池、温度、灯光和相机状态（Type=1002 Cmd=5）"),
+            tool("native_device_status", "sensor", "查询双电池、温度和相机状态（Type=1002 Cmd=5）；不含可用的灯光回读"),
             tool("native_basic_status", "sensor", "查询运动、步态、模式、充电和休眠状态（Type=1002 Cmd=6）"),
             tool("errors", "sensor", "查询设备异常列表（Type=1002 Cmd=3）"),
             tool("capabilities", "sensor", "查询按 M20/M20 Pro 区分的能力"), tool("ros_graph", "sensor", "查看 M20 实时 ROS 2 图"),
@@ -676,20 +676,22 @@ class M20ChargePlugin:
         return {"state": "published", "topic": self.nodes.config["topics"]["charge"], "value": value}
 
 
+LIGHT_SWITCHES = {"off": False, "on": True}
 DEVICE_MODES = {"normal": 0, "navigation": 1, "assist": 2}
 AUTO_SLEEP_MIN_MINUTES = 5
 AUTO_SLEEP_MAX_MINUTES = 30
 
 
-def _classify_native_reply(reply: object, expected_type: int, expected_command: int) -> dict:
-    """Classify a basic_server reply; only explicit zero ErrorCode acknowledges."""
+def _native_reply(reply: object) -> dict:
+    """Preserve the native envelope. Only explicit zero ErrorCode acknowledges."""
     if not isinstance(reply, dict):
         return {"state": "invalid_reply"}
     result = _state_json_value(reply)
     if result.get("state") == "disabled":
-        return {"state": "disabled"}
+        return result
     body = result.get("PatrolDevice")
-    if not isinstance(body, dict) or (body.get("Type"), body.get("Command")) != (expected_type, expected_command):
+    # BasicServerClient.request already matched the reply's Type/Command.
+    if not isinstance(body, dict):
         return {**result, "state": "invalid_reply"}
     acknowledged = False
     for section in (body.get("Items"), body, result):
@@ -706,16 +708,26 @@ def _classify_native_reply(reply: object, expected_type: int, expected_command: 
     return {**result, "state": "acknowledged"}
 
 
-def _send_native_command(native, expected_type: int, expected_command: int, items: dict) -> dict:
+def _send_native_command(native, cmd_type: int, command: int, items: dict) -> dict:
     try:
-        reply = native.request(expected_type, expected_command, items)
+        reply = native.request(cmd_type, command, items)
     except TimeoutError:
         return {"state": "unconfirmed", "reason": "reply_timeout"}
     except OSError:
         return {"state": "unconfirmed", "reason": "transport_error"}
     except ValueError:
         return {"state": "invalid_reply"}
-    return _classify_native_reply(reply, expected_type, expected_command)
+    return _native_reply(reply)
+
+
+def _send_lights(native, front: bool, rear: bool) -> dict:
+    result = _send_native_command(native, 1101, 2, {"Front": int(front), "Back": int(rear)})
+    return {
+        **result,
+        "requested_front": front,
+        "requested_rear": rear,
+        "physical_state_confirmed": False,
+    }
 
 
 def _parse_flag(value: object) -> bool | None:
@@ -726,6 +738,47 @@ def _parse_flag(value: object) -> bool | None:
     return None
 
 
+def _light_switch_prop(description: str) -> dict:
+    return {
+        "type": "string",
+        "enum": list(LIGHT_SWITCHES),
+        "default": "off",
+        "description": description,
+    }
+
+
+class M20LightsPlugin:
+    def __init__(self, nodes): self.nodes = nodes
+
+    def get_tool(self):
+        return tool("lights", "actuator", "Lynx M20 front and rear lights control", {
+            "type": "object",
+            "properties": {
+                "front": _light_switch_prop("Front lamp: on or off"),
+                "rear": _light_switch_prop("Rear lamp: on or off"),
+            },
+            "required": ["front", "rear"],
+        })
+
+    def start(self): pass
+    def stop(self): pass
+
+    def dispatch(self, action, args):
+        if action in ("start", "info"): return {"state": "ready"}
+        if action == "stop": return {"state": "idle"}
+        if action != "lights":
+            raise ValueError(f"Unsupported lights action: {action}")
+        front, rear = args.get("front"), args.get("rear")
+        if (
+            not isinstance(front, str)
+            or front not in LIGHT_SWITCHES
+            or not isinstance(rear, str)
+            or rear not in LIGHT_SWITCHES
+        ):
+            raise ValueError("front and rear must each be 'on' or 'off'")
+        return _send_lights(self.nodes.native, LIGHT_SWITCHES[front], LIGHT_SWITCHES[rear])
+
+
 class M20DevicePlugin:
     def __init__(self, nodes):
         self.nodes = nodes
@@ -734,7 +787,7 @@ class M20DevicePlugin:
         self._last_mode = None
 
     def get_tool(self):
-        return tool("device", "actuator", "Lynx M20 usage mode and sleep management (lights moved to standalone lights card)", action_schema(
+        return tool("device", "actuator", "Lynx M20 usage mode and sleep management", action_schema(
             {
                 "mode": (["mode"], "Switch usage mode: normal, navigation, or assist"),
                 "sleep": (["confirm"], "Request robot sleep; requires confirm=true, idle chassis, and fresh lying feedback"),
@@ -881,7 +934,8 @@ class M20DevicePlugin:
             if result.get("state") == "disabled":
                 return {"state": "disabled", "physical_state_confirmed": False, "pending_action": pending_name}
             body = result.get("PatrolDevice")
-            if not isinstance(body, dict) or (body.get("Type"), body.get("Command")) != (1101, 7):
+            # BasicServerClient.request already matched the reply's Type/Command.
+            if not isinstance(body, dict):
                 return {"state": "status_unavailable", "reason": "invalid_reply", "physical_state_confirmed": False, "pending_action": pending_name}
 
             for section in (body.get("Items"), body, result):
@@ -940,7 +994,7 @@ def build_plugins(config, namespace, ros2):
     config = dict(config)
     config["model_variant"] = resolve_model_variant(config)
     nodes = M20Nodes(config, namespace, ros2)
-    plugins = [M20StatePlugin(nodes), M20MotionPlugin(nodes), M20MotionEventsPlugin(nodes), M20ChargePlugin(nodes), M20DevicePlugin(nodes)]
+    plugins = [M20StatePlugin(nodes), M20MotionPlugin(nodes), M20MotionEventsPlugin(nodes), M20ChargePlugin(nodes), M20DevicePlugin(nodes), M20LightsPlugin(nodes)]
     if nodes.is_pro: plugins.append(M20ProNavigationPlugin(nodes))
     try:
         if config.get("battery", {}).get("enabled", True) is True:

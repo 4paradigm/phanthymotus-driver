@@ -328,6 +328,8 @@ class LynxM20ContractTests(unittest.TestCase):
 
     def test_device_commands_use_documented_native_protocol(self):
         nodes = FakeNodes()
+        lights = m20.M20LightsPlugin(nodes).dispatch("lights", {"front": "on", "rear": "off"})
+        self.assertEqual((1101, 2, {"Front": 1, "Back": 0}), (lights["type"], lights["command"], lights["items"]))
         plugin = m20.M20DevicePlugin(nodes)
         with self.assertRaises(ValueError):
             plugin.dispatch("lights", {"front": True, "rear": False})
@@ -348,7 +350,8 @@ class LynxM20ContractTests(unittest.TestCase):
         nodes.motion_event_topic = "/host/lynx_m20/motion_events"
         plugins = [m20.M20StatePlugin(nodes), m20.M20MotionPlugin(nodes),
                    m20.M20MotionEventsPlugin(nodes), m20.M20ChargePlugin(nodes),
-                   m20.M20DevicePlugin(nodes), m20.M20ProNavigationPlugin(nodes)]
+                   m20.M20DevicePlugin(nodes), m20.M20LightsPlugin(nodes),
+                   m20.M20ProNavigationPlugin(nodes)]
         bundle = DriverBundle(plugins)
         for definition in bundle.get_all_tools():
             name = definition["name"]
@@ -384,7 +387,7 @@ class LynxM20ContractTests(unittest.TestCase):
 
     def test_unknown_device_and_navigation_actions_fail_without_commands(self):
         from unittest.mock import Mock
-        for cls in (m20.M20DevicePlugin, m20.M20ProNavigationPlugin):
+        for cls in (m20.M20DevicePlugin, m20.M20LightsPlugin, m20.M20ProNavigationPlugin):
             nodes = Mock()
             plugin = cls(nodes)
             with self.assertRaises(ValueError):

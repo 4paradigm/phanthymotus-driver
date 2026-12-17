@@ -96,7 +96,8 @@ class DeviceCardTests(unittest.TestCase):
             (_ack(5, "9"), "rejected"),
             ({"PatrolDevice": {"Type": 1101, "Command": 5, "Items": {}}}, "unconfirmed"),
             ({"PatrolDevice": {"Type": 1101, "Command": 5, "Items": {"ErrorCode": False}}}, "invalid_reply"),
-            ({"PatrolDevice": {"Type": 1101, "Command": 2, "Items": {"ErrorCode": 0}}}, "invalid_reply"),
+            ({}, "invalid_reply"),
+            ({"PatrolDevice": "bad"}, "invalid_reply"),
             ({"state": "disabled"}, "disabled"),
             (None, "invalid_reply"),
             ("bad", "invalid_reply"),
@@ -207,13 +208,27 @@ class DeviceCardTests(unittest.TestCase):
         self.native.request.side_effect = None
         for bad_status in (
             _sleep_reply(sleep=0, auto=1, minutes=15, error_code=7),
-            {"PatrolDevice": {"Type": 1101, "Command": 6, "Items": {"Sleep": 0}}},
+            _sleep_reply(sleep=0, auto=1, minutes=15, error_code=False),
+            {"PatrolDevice": "bad"},
+            {},
             None,
         ):
             with self.subTest(bad_status=bad_status):
                 self.native.request.return_value = bad_status
                 st = self.call(action="sleep_status")
                 self.assertEqual(("status_unavailable", False, "auto_sleep"), (st["state"], st["physical_state_confirmed"], st["pending_action"]))
+
+        for exc, expected_reason in (
+            (TimeoutError("t"), "reply_timeout"),
+            (OSError("net"), "transport_error"),
+            (ValueError("bad"), "invalid_reply"),
+        ):
+            with self.subTest(status_exc=type(exc).__name__):
+                self.native.request.side_effect = exc
+                st = self.call(action="sleep_status")
+                self.assertEqual(("status_unavailable", expected_reason, False, "auto_sleep"),
+                                 (st["state"], st.get("reason"), st["physical_state_confirmed"], st["pending_action"]))
+        self.native.request.side_effect = None
 
         self.native.request.return_value = {"state": "disabled"}
         self.assertEqual(("disabled", "auto_sleep"), (self.call(action="sleep_status")["state"], self.call(action="sleep_status")["pending_action"]))
