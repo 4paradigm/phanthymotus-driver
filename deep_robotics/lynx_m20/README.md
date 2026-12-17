@@ -42,7 +42,8 @@ Agent Core 收到注册后会立即探测 MCP，所以共享运行时先绑定 H
 - 运动：起立、趴下、软急停、4 种官方步态、归一化轴控制、导航速度与停止。`axis`/`velocity` 支持 `duration`：留空默认 1 秒，大于 0 时持续刷新并到期自动归零，明确设为 0 时持续到独立 `stop`；底层 0.5 秒失联看门狗保持生效。ROS 2 起立会按文档等待反馈后执行 `state=1 → state=17`。
 - 运动事件：新增只读 `motion_events` Sensor，发布动作请求/接受、真实运动状态与步态变化、运动开始/更新/停止、定时结束和命令失败；请求接受与真实反馈确认分开记录。
 - 选配自主充电：开始、退出和异常强制复位。
-- 设备与状态：前后灯、常规/导航/辅助模式、休眠与自动休眠、16 关节反馈、双电池、温度和错误列表。
+- 照明灯：独立 `lights` Actuator 卡片（Standard / Pro 均注册），直接提供 `front` 和 `rear` 两个 `off`/`on` 开关参数（无额外 `action` 选择栏），下发原生 `basic_server` 命令 `1101/2`；详见下文 [Lights](#lights)。
+- 设备与状态：常规/导航/辅助模式、休眠与自动休眠、16 关节反馈、双电池、温度和错误列表（灯光控制已从 `device` 迁出至独立 `lights` 卡片，`device` 不再提供或接受灯光动作）。
 - 双路相机：返回官方 H.265 RTSP 地址 `video1`/`video2`；文档明确相机不发布 ROS 2/DDS 话题。
 - M20 Pro：将 `model_variant` 改为 `pro` 后，额外开放里程计、定位初始化、单点导航、取消和状态查询。
 
@@ -96,30 +97,32 @@ temperatures) are not decoded.
 Consumers of the former `battery_0_*`/`battery_1_*` stream keys must switch
 to `bat1_*`/`bat2_*` respectively. The output topic and units are unchanged.
 
-## Thermometry stream
+## Lights
 
-The default static card catalogue omits this disabled optional sensor;
-approved configuration registers it through the live MCP tool list.
-Output 0, `/<namespace>/lynx_m20/thermometry/matrix`, retains the complete
-existing matrix schema, dimensions, encoding and Base64 data for existing
-Canvas connections. Output 1, `/<namespace>/lynx_m20/thermometry`, is a compact
-display summary: state, receive time in milliseconds, minimum/maximum/mean
-Celsius temperature, and valid pixel count. Select output 1 for the Canvas
-JSON view.
-Both outputs come from the same acquisition; no second device poll is added.
-Errors clear the measurements and appear only when present in the summary.
+The standalone `lights` actuator card is registered on both Lynx M20 Standard
+and Pro variants. Because native `basic_server` command `1101/2` always writes
+both lamps together (`{"Front": 0|1, "Back": 0|1}`) and M20 Pro firmware
+provides no verified lamp readback (`1002/5` returns `ErrorCode: 57347`), the
+card exposes two required switch dropdowns directly without an extra `action`
+field:
 
-The optional thermometry Card uses the shared QueryCard to acquire the verified 640x512 Celsius matrix at 1 Hz by default (configurable in (0,1] Hz). start/stop own its sampling thread; idle info does no I/O. The matrix topic remains /<namespace>/lynx_m20/thermometry/matrix. Errors and timeouts emit data=null, available=false and cleared min/mean/max values. Failed frames do not reuse the previous matrix. Query reads existing rules; matrix/point/region remain available on demand. Raw matrix data is omitted from MCP info to bound the response size. Request timeout defaults to 2 seconds; physical interfaces and temperature encoding are unchanged.
+- `front`: `"off"` or `"on"` (default `"off"`)
+- `rear`: `"off"` or `"on"` (default `"off"`)
 
-## HIKMICRO configuration
+Responses preserve the native reply, classify `acknowledged` (only on explicit
+zero `ErrorCode`), `rejected`, `unconfirmed` (timeout, transport error, or
+missing result), `invalid_reply`, or `disabled` (when `basic_server.enabled` is
+`false`), and always report `physical_state_confirmed: false`. Card lifecycle
+calls (`start`, `info`, `stop`) return `ready`/`idle` without transmitting lamp
+commands.
 
-The normal service fragment mounts a complete Driver YAML at `/run/secrets/m20_hikvision_driver.yaml`.
-When `CONFIG_PATH` is empty, the entry point selects that file only if it is a regular file;
-an explicit `M20_HIKVISION_CONFIG_PATH` takes precedence. Without a mount the image defaults remain active.
-Credential JSON and device certificate are separate read-only binds; never add credentials to YAML or Git.
-`deploy/service.yml` is the Agent Core single-service fragment. `hikvision.override.yml` is a standard
-Compose override for a generated project, consumed with `docker compose -f <generated.yml> -f
-deep_robotics/lynx_m20/deploy/hikvision.override.yml config` before an approved deployment.
-Use the same generated service key `deep-robotics-lynx-m20`; the override is not a standalone service fragment.
+**Breaking change:** the `device` card no longer exposes or dispatches `lights`,
+`front`, or `rear`, and the switch values changed from booleans to `"off"`/`"on"`.
+A canvas or Solution that switched lamps through `device` fails with
+`Unsupported device action: lights` after upgrading; replace that step with the
+standalone `lights` card. See
+`acceptance/basic-lights.md` for hardware acceptance checks.
 
-Stopping ends new sampling after the sampling worker exits; already accepted Core DDS tail frames may still arrive. It does not promise DDS queue draining. A worker still stopping is reported as an error and prevents restart.
+## Thermometry card
+
+The optional Pro-only thermometry card retains the 640x512 float32 little-endian Celsius matrix on /<namespace>/lynx_m20/thermometry/matrix as output 0 and the compact summary on /<namespace>/lynx_m20/thermometry as output 1. Both outputs come from one acquisition. Failed, truncated or invalid responses clear the matrix and summary. The card uses only the authenticated ISAPI client and its local QueryCard lifecycle, without video decoding or thermal-camera registration.
