@@ -99,34 +99,15 @@ to `bat1_*`/`bat2_*` respectively. The output topic and units are unchanged.
 ## Communication Status (`comm_status`)
 
 Standard and Pro both expose the read-only `comm_status` sensor card (set
-`comm_status.enabled: false` to omit it). It aggregates the four live
-driver-to-robot and driver-to-Core communication links without sending any
-extra control or probe packets:
+`comm_status.enabled: false` to omit it). It combines driver-namespace Linux
+network telemetry (primary NIC link, IPv4/IPv6, rx/tx Mbps, traffic totals,
+default IPv4 gateway via `/sys/class/net` and `/proc/net/route`, without
+cellular/internet assumptions or `ping` probes) with live robot protocol links:
+native `basic_server` TCP heartbeat & UDP velocity counters, robot Fast DDS
+stream freshness/publisher discovery, and `CoreBridge` health.
 
-- **Native `basic_server` TCP (`10.21.31.103:30001`)**: reuses the existing
-  1 Hz `(100, 100)` heartbeat and reports `tcp_status` (`waiting`, `healthy`,
-  `failed`, `stale`, `disabled`, `stopped`), socket connected state,
-  connect/disconnect counts, heartbeat latency (`heartbeat_response_ms`),
-  last-success age, timeout/failure counters, received frame count, and
-  `tcp_last_error` (cleared on recovery).
-- **Native `basic_server` UDP (`10.21.31.103:30000`)**: passive accounting on
-  `send_velocity` (`udp_status`: `idle`, `active`, `error`, `disabled`,
-  `stopped`, plus send/error counts). `idle` is normal when no UDP velocity
-  command has been issued and does not degrade overall status.
-- **Robot Fast DDS (Domain 0)**: summarizes configured robot streams
-  (`dds_robot_status`: `healthy`, `waiting`, `stale`, `no_publisher`,
-  `unavailable`) using observed receipt times (`comm_status.stale_after_s`,
-  default `3.0` s) and unlocked publisher discovery queries.
-- **Agent Core DDS Bridge (Domain 42)**: reflects `CoreBridge.errors()` and
-  worker liveness (`core_bridge_status`: `healthy`, `degraded`,
-  `worker_exited`, `unavailable`).
-
-Canvas telemetry on `/{namespace}/lynx_m20/comm_status` (`data/json`,
-`comm_status.publish_interval_s`, default `1.0` s) publishes flat scalar fields
-and a top-level `status` / `degraded_links` summary. MCP `query` returns the
-full nested per-link and per-stream breakdown; `info` returns card lifecycle
-state (`ready`/`running`/`closed`) and link summary. Stopping the card halts
-Canvas publication only and never stops the underlying `basic_server` TCP
-heartbeat or shared `CoreBridge`. This card monitors driver protocol/DDS links
-and does not duplicate OS interface counters (`network_status`) or full topic
-listings (`ros_graph`). See `acceptance/comm-status.md`.
+Canvas publishes flat scalars on `/{namespace}/lynx_m20/comm_status`
+(`data/json`, default 1 Hz); MCP `query` returns all interfaces, routes, and
+per-link diagnostics, while `info` reports card lifecycle (`ready`/`running`)
+and link summary. Stopping the card stops Canvas publishing only and leaves
+the native TCP heartbeat and shared `CoreBridge` untouched.

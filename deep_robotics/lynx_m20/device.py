@@ -745,7 +745,7 @@ def build_plugins(config, namespace, ros2):
         if raw_comm_cfg is not None and not isinstance(raw_comm_cfg, dict):
             raise ValueError("comm_status config must be a mapping")
         if (raw_comm_cfg or {}).get("enabled", True) is True:
-            from deep_robotics.lynx_m20.comm_status_plugin import M20CommStatusPlugin
+            from deep_robotics.lynx_m20.comm_status import M20CommStatusPlugin
 
             comm_status = M20CommStatusPlugin(nodes, config, namespace)
             comm_status.prepare_publisher()

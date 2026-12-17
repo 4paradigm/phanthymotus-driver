@@ -214,77 +214,31 @@ class BasicServerClient:
                 self._last_heartbeat_success = completed
 
     def heartbeat_snapshot(self, now: float | None = None) -> dict:
-        stale_after_s = 2 * (HEARTBEAT_INTERVAL_S + self.timeout)
-        with self._state_lock:
-            current = time.monotonic() if now is None else float(now)
-            age_s = None
-            if self._last_heartbeat_success is not None:
-                age_s = max(0.0, current - self._last_heartbeat_success)
-
-            if not self.enabled:
-                status = "disabled"
-            elif self._stop.is_set():
-                status = "stopped"
-            elif self._heartbeat["consecutive_failures"]:
-                status = "failed"
-            elif age_s is None:
-                status = "waiting"
-            elif age_s > stale_after_s:
-                status = "stale"
-            else:
-                status = "healthy"
-
-            return {
-                **self._heartbeat,
-                "status": status,
-                "last_success_age_ms": None if age_s is None else round(age_s * 1_000, 1),
-                "last_error": self.last_error,
-            }
+        return self.comm_snapshot(now)["tcp"]
 
     def comm_snapshot(self, now: float | None = None) -> dict:
-        """Read-only lock-safe snapshot of native basic_server TCP and UDP link health."""
+        """Lock-safe passive snapshot of native TCP heartbeat and UDP velocity link."""
         stale_after_s = 2 * (HEARTBEAT_INTERVAL_S + self.timeout)
         with self._state_lock:
             current = time.monotonic() if now is None else float(now)
-            hb_age_s = (
-                max(0.0, current - self._last_heartbeat_success)
-                if self._last_heartbeat_success is not None
-                else None
-            )
-            frame_age_s = (
-                max(0.0, current - self._last_frame_mono)
-                if self._last_frame_mono is not None
-                else None
-            )
-            udp_age_s = (
-                max(0.0, current - self._udp_last_send_mono)
-                if self._udp_last_send_mono is not None
-                else None
-            )
-
+            age_ms = lambda stamp: None if stamp is None else round(max(0.0, current - stamp) * 1_000, 1)
+            hb_age_s = None if self._last_heartbeat_success is None else max(0.0, current - self._last_heartbeat_success)
             if not self.enabled:
-                tcp_status = "disabled"
-                udp_status = "disabled"
+                tcp_status = udp_status = "disabled"
             elif self._stop.is_set():
-                tcp_status = "stopped"
-                udp_status = "stopped"
+                tcp_status = udp_status = "stopped"
             else:
-                if self._heartbeat["consecutive_failures"]:
-                    tcp_status = "failed"
-                elif hb_age_s is None:
-                    tcp_status = "waiting"
-                elif hb_age_s > stale_after_s:
-                    tcp_status = "stale"
-                else:
-                    tcp_status = "healthy"
-
-                if self._udp_last_error is not None:
-                    udp_status = "error"
-                elif self._udp_send_count > 0:
-                    udp_status = "active"
-                else:
-                    udp_status = "idle"
-
+                tcp_status = (
+                    "failed" if self._heartbeat["consecutive_failures"]
+                    else "waiting" if hb_age_s is None
+                    else "stale" if hb_age_s > stale_after_s
+                    else "healthy"
+                )
+                udp_status = (
+                    "error" if self._udp_last_error is not None
+                    else "active" if self._udp_send_count > 0
+                    else "idle"
+                )
             return {
                 "enabled": self.enabled,
                 "host": self.host,
@@ -297,7 +251,7 @@ class BasicServerClient:
                     "connect_count": self._tcp_connect_count,
                     "disconnect_count": self._tcp_disconnect_count,
                     "received_frame_count": self._received_frame_count,
-                    "last_frame_age_ms": None if frame_age_s is None else round(frame_age_s * 1_000, 1),
+                    "last_frame_age_ms": age_ms(self._last_frame_mono),
                     "last_success_age_ms": None if hb_age_s is None else round(hb_age_s * 1_000, 1),
                     "last_error": self.last_error,
                 },
@@ -305,7 +259,7 @@ class BasicServerClient:
                     "status": udp_status,
                     "send_count": self._udp_send_count,
                     "error_count": self._udp_error_count,
-                    "last_send_age_ms": None if udp_age_s is None else round(udp_age_s * 1_000, 1),
+                    "last_send_age_ms": age_ms(self._udp_last_send_mono),
                     "last_error": self._udp_last_error,
                 },
             }

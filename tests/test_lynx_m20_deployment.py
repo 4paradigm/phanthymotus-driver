@@ -50,7 +50,6 @@ class DeploymentTests(unittest.TestCase):
         self.assertIn("fastdds-robot.xml.in", dockerfile)
         self.assertIn("battery_plugin.py", dockerfile)
         self.assertIn("comm_status.py", dockerfile)
-        self.assertIn("comm_status_plugin.py", dockerfile)
         self.assertIn("COPY deploy/ /deploy/", dockerfile)
         # Logging must remain safe even when started outside Compose.
         image_env = " ".join(line[4:] for line in dockerfile.splitlines() if line.startswith("ENV "))
