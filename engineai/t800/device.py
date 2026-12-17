@@ -600,10 +600,14 @@ class StatePlugin:
             MotorDebug,
             PowerInfo,
         )
+        from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
 
+        # Like G1's independent feedback readers, serialize each stream only
+        # with itself. The high-rate joint stream must not starve mode or motor updates.
         self._running = True
         self._sub_node.create_subscription(
-            JointState, self._topics["joint_state"], self._on_joints, _BEST_EFFORT
+            JointState, self._topics["joint_state"], self._on_joints, _BEST_EFFORT,
+            callback_group=MutuallyExclusiveCallbackGroup(),
         )
         self._sub_node.create_subscription(
             ImuInfo, self._topics["imu"], self._on_imu, _BEST_EFFORT
@@ -612,7 +616,8 @@ class StatePlugin:
             GamepadKeys, self._topics["gamepad"], self._on_gamepad, _BEST_EFFORT
         )
         self._sub_node.create_subscription(
-            MotorDebug, self._topics["motor_debug"], self._on_motor_debug, _BEST_EFFORT
+            MotorDebug, self._topics["motor_debug"], self._on_motor_debug, _BEST_EFFORT,
+            callback_group=MutuallyExclusiveCallbackGroup(),
         )
         self._sub_node.create_subscription(
             JointState, self._topics["motor_state"], self._on_motor_state, _BEST_EFFORT
@@ -627,7 +632,8 @@ class StatePlugin:
             PowerInfo, self._topics["power"], self._on_power, _BEST_EFFORT
         )
         self._sub_node.create_subscription(
-            MotionState, self._topics["motion_state"], self._on_motion, _BEST_EFFORT
+            MotionState, self._topics["motion_state"], self._on_motion, _BEST_EFFORT,
+            callback_group=MutuallyExclusiveCallbackGroup(),
         )
         self._timer = self._pub_node.create_timer(0.05, self._publish_tick)
 
@@ -3978,6 +3984,17 @@ class MotionInterruptGroup:
             tuple[Callable[[], dict], Callable[[], bool] | None],
         ] = {}
         self._interrupting = False
+        self._tickets: dict[str, object] = {}
+
+    def motion_ticket(self, tool: str) -> object | None:
+        with self._lock:
+            if self._interrupting:
+                return None
+            return self._tickets.setdefault(tool, object())
+
+    def cancel_pending(self, tool: str) -> None:
+        with self._lock:
+            self._tickets.pop(tool, None)
 
     def register(
         self,
@@ -3993,6 +4010,7 @@ class MotionInterruptGroup:
             if self._interrupting:
                 return {"state": "already_interrupting", "outputs": {}}
             self._interrupting = True
+            self._tickets.clear()
             callbacks = list(self._callbacks.items())
         results = {}
         try:
@@ -4019,11 +4037,11 @@ class MotionInterruptGroup:
                 active.append(name)
         return active
 
-    def blocking_outputs(self) -> list[str]:
+    def blocking_outputs(self, *, exclude=()) -> list[str]:
         with self._lock:
             if self._interrupting:
                 return list(self._callbacks)
-            callbacks = list(self._callbacks.items())
+            callbacks = [(k, v) for k, v in self._callbacks.items() if k not in exclude]
         return self._active_outputs(callbacks)
 
 
@@ -5118,6 +5136,11 @@ class GesturePlugin:
 
 
 class _JointStreamBase:
+    replaces_own_stream = True
+
+    def motion_active(self) -> bool:
+        return self._stream.snapshot().active
+
     def stop(self) -> None:
         self._stream.stop()
 
