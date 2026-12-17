@@ -1,0 +1,51 @@
+"""Exercise the Q1 relay accept loop without a camera or a listening port."""
+
+import subprocess
+import unittest
+from unittest.mock import MagicMock, Mock, call, patch
+
+from primebot.q1 import camera_relay
+
+
+PEER = "192.0.2.2"
+COMMAND = ["gst-launch-1.0", "videotestsrc"]
+
+
+class CameraRelayTest(unittest.TestCase):
+    def serve(self, connections, start_capture=None):
+        with patch.object(camera_relay, "socket") as sockets, \
+                patch.object(camera_relay, "select") as events, \
+                patch.object(camera_relay.subprocess, "Popen", side_effect=start_capture) as spawn:
+            listener = sockets.create_server.return_value.__enter__.return_value
+            listener.accept.side_effect = [*connections, StopIteration("end of clients")]
+            # The receive-only peer has closed its end. The relay sees a readable socket.
+            events.select.side_effect = [([stream], [], []) for stream, _ in connections]
+            with self.assertRaisesRegex(StopIteration, "end of clients"):
+                camera_relay.serve(("192.0.2.1", 15848), PEER, COMMAND)
+            return spawn
+
+    def test_non_peer_is_closed_without_starting_capture(self):
+        stranger = MagicMock()
+        spawn = self.serve([(stranger, ("192.0.2.3", 1000))])
+        spawn.assert_not_called()
+        stranger.__exit__.assert_called_once()
+
+    def test_eof_reaps_capture_before_peer_reconnects(self):
+        first, second = MagicMock(), MagicMock()
+        captures = [Mock(stdout=None, stderr=None) for _ in range(2)]
+        for capture in captures:
+            capture.poll.return_value = None
+
+        def start_capture(command, *, stdin, stdout):
+            if stdout is second:
+                captures[0].wait.assert_called_once()
+            return captures[0] if stdout is first else captures[1]
+
+        spawn = self.serve([(first, (PEER, 1001)), (second, (PEER, 1002))], start_capture)
+        self.assertEqual(spawn.call_args_list, [
+            call(COMMAND, stdin=subprocess.DEVNULL, stdout=first),
+            call(COMMAND, stdin=subprocess.DEVNULL, stdout=second),
+        ])
+        for capture in captures:
+            capture.terminate.assert_called_once_with()
+            capture.wait.assert_called_once()

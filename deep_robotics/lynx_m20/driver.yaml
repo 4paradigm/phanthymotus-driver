@@ -38,3 +38,4 @@ cards:
   - { name: motion,                type: actuator }
   - { name: charging,              type: actuator }
   - { name: device,                type: actuator }
+  - { name: battery,               type: sensor }
