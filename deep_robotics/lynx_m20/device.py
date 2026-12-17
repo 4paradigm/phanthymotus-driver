@@ -608,20 +608,6 @@ def build_plugins(config, namespace, ros2):
             battery = M20BatteryPlugin(nodes, config, namespace)
             battery.prepare_publisher()
             plugins.append(battery)
-        host_cfg = {"enabled": True, **config.get("host_health", {})}
-        if host_cfg["enabled"] is True:
-            from host_health import build as build_host_health
-            plugins.append(build_host_health(nodes, namespace, host_cfg))
-
-        if config.get("inspection_camera", {}).get("enabled") is True:
-            from inspection_camera import build
-            camera = build(nodes, namespace, config["inspection_camera"])
-            camera.prepare_core()
-            plugins.append(camera)
-        if config.get("ptz_state", {}).get("enabled") is True:
-            from ptz_state import build
-            card = build(nodes, namespace, config["ptz_state"])
-            plugins.append(card)
         if config.get("ptz", {}).get("enabled") is True:
             from ptz import build
             card = build(nodes, namespace, config["ptz"])

@@ -32,39 +32,6 @@ topics:
   joints: "/JOINTS_DATA"
   odometry: "/ODOM"
 
-host_health:
-  enabled: true
-  frequency_hz: 1
-
-inspection_camera:
-  enabled: false
-  host: 10.21.31.64
-  http_port: 80
-  https_port: 443
-  scheme: https
-  tls_server_name: f74c63dd8978f53f1d0e7766cc6c7a5d
-  tls_ca_file: /run/secrets/m20_hikvision_device_cert.pem
-  allow_plain_http: false
-  credential_file: /run/secrets/m20_hikvision.json
-  snapshot_channel_id: 101
-  rtsp_channel_id: 102
-  rtsp_port: 554
-  target_fps: 25
-  preview_width: 704
-  preview_height: 576
-  jpeg_fallback: false
-
-ptz_state:
-  enabled: false
-  frequency_hz: 1
-  host: 10.21.31.64
-  scheme: https
-  tls_server_name: f74c63dd8978f53f1d0e7766cc6c7a5d
-  allow_plain_http: false
-  credential_file: /run/secrets/m20_hikvision.json
-  tls_ca_file: /run/secrets/m20_hikvision_device_cert.pem
-  channel_id: 1
-
 ptz:
   enabled: false
   host: 10.21.31.64

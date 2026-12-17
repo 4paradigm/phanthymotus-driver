@@ -10,6 +10,23 @@ AXES=("pan","tilt","zoom")
 ABS={"pan":"azimuth","tilt":"elevation","zoom":"absoluteZoom"}
 
 
+def parse_status(raw):
+    root = parse_xml(raw, "PTZStatus")
+    values = {}
+    for node in root.iter():
+        name = local_name(node.tag)
+        if name in ABS.values():
+            if name in values:
+                raise ValueError("duplicate PTZ status field")
+            try:
+                values[name] = float(node.text)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("invalid PTZ status field") from exc
+    if set(values) != set(ABS.values()) or not all(math.isfinite(value) for value in values.values()):
+        raise ValueError("incomplete or non-finite PTZ status")
+    return values
+
+
 def response_ok(raw):
     root=parse_xml(raw,"ResponseStatus")
     fields={}
@@ -61,7 +78,7 @@ class PTZControl:
            "confirm":{"type":"boolean"}})
         schema["x-is-dangerous"]=True
         schema["x-resource"]=["ptz"]
-        return tool("ptz","actuator","Verified, bounded cloud gimbal controls; feedback via ptz_state",schema)
+        return tool("ptz","actuator","Verified, bounded cloud gimbal controls with internal device feedback",schema)
 
     def start(self):pass
 
@@ -81,6 +98,9 @@ class PTZControl:
 
     def _base(self):
         return f"/ISAPI/PTZCtrl/channels/{positive_id(self.cfg.get('channel_id'))}"
+
+    def _status(self):
+        return parse_status(self._get("/status"))
 
     def _put(self,suffix,body):
         response_ok(self.client.request(self._base()+suffix,method="PUT",data=body,
@@ -132,6 +152,7 @@ class PTZControl:
         duration=args.get("duration_ms",200)
         if type(duration) is not int or not 100<=duration<=1000 or not any(values.values()):
             raise ValueError("invalid bounded pulse")
+        self._status()
         accepted=False
         interrupted=False
         try:
@@ -157,6 +178,7 @@ class PTZControl:
             low,high=limits[k]
             if not finite(low)<finite(high) or not low<=v<=high:
                 raise ValueError("outside installation limits")
+        self._status()
         deadline=time.monotonic()+2
         cap=parse_xml(self._get("/absoluteEx/capabilities"),"PTZAbsoluteEx")
         fields={}

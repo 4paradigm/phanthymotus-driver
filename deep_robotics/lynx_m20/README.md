@@ -69,50 +69,8 @@ and clears measurements until a new frame arrives. The stream follows
 the BMS cadence (about 1 Hz). Aggregate SOC and temperature unit are unknown.
 The monitor and topic contract are based on PR #799.
 
-## host_health
-
-`host_health` is enabled by default, including with older configurations. Set
-`host_health.enabled: false` to disable it. Use `query` for raw CPU, memory, root
-filesystem, thermal zones and fan PWM visible to the Driver. `start` publishes
-flat `data/json` samples at 1 Hz by default, `info` provides raw detail, and
-`stop` ends sampling. CPU usage needs two counter samples. Memory and disk
-capacities in the stream use GiB, and thermal zones report °C. Missing values
-are null. `pwm_raw` is the read-only 0–255 value from the single verified
-`pwmfan` device. Fan RPM and remote AOS/NOS metrics are unavailable.
-
-## HIKMICRO optical and thermal video
-
-
-The optional Pro cards use separate physical inputs. `inspection_camera`
-previews RTSP 102 (704×576) and snapshots ISAPI 101 (2688×1520).
-`thermal_camera` previews RTSP 202 (640×512) and snapshots ISAPI 201
-(1920×1080). RTSP 101 and 201 are the corresponding main streams. Leave
-the device PIP mode set to its existing `normal` mode for independent views.
-
-Enable each card explicitly in the approved Pro configuration and mount its
-existing HIKMICRO credential JSON and TLS certificate read-only. The
-two previews publish `image/jpeg` on distinct Card topics. Use `start`,
-`info` and `stop` on each Card, then open the corresponding Canvas topic.
-`snapshot` publishes an on-demand full-resolution image on that Card's
-`/snapshot` topic, even while preview is stopped. The thermal image shows
-the device palette and overlays. For numeric temperature data use the
-separate thermometry interface.
-
-`preview_width` and `preview_height` bound the output without cropping or
-upscaling. `target_fps` caps preview rate without generating repeated frames.
-`jpeg_fallback` is disabled by default. When enabled, a failing RTSP stream
-can temporarily publish low-rate ISAPI JPEGs; `info` then reports
-`source=jpeg_fallback` and `degraded=true`. Each Card reconnects and releases
-its own decoder. It uses the existing credential Secret for Digest RTSP and
-the verified certificate for HTTPS snapshot requests. The decoder's
-credential input stays on its private stdin and is absent from process args.
-
-## PTZ status
-
-Optional read-only ptz_state uses the shared QueryCard at 1 Hz, channel 1. start/stop own only this sampling thread; no hardware control is sent. info is passive while idle, query requests a live sample. Raw azimuth/elevation/absoluteZoom are retained; degree scales, zoom ratio and motion state remain unknown. A failed read clears the previous position.
-
 ## PTZ control (disabled by default)
 
-ptz is a separate actuator and depends on the shared authenticated client and independent ptz_state. Registration does not grant motion permission. enabled, allow_control, exclusive_control_verified and installation_clearance_verified must all be true before any control; momentary_verified and absolute_stop_verified separately gate each command type. These physical verification flags remain false until supervised hardware acceptance.
+ptz is a separate actuator and uses the shared authenticated client plus an internal read-only status check before every control request. Registration does not grant motion permission. enabled, allow_control, exclusive_control_verified and installation_clearance_verified must all be true before any control; momentary_verified and absolute_stop_verified separately gate each command type. These physical verification flags remain false until supervised hardware acceptance.
 
 Relative pulses require integer speeds within an explicitly verified limit (hard ceiling 20) and 100-1000 ms duration. AbsoluteEx targets must fit installation bounds and fresh device capabilities. Requests use a validated 0.1-1 s socket timeout and absolute feedback has a 2 s observation deadline. Socket timeouts do not guarantee a hard physical stop. Concurrent commands are rejected; stop wakes the active command and all submitted movement paths attempt a zero command in finally. A failed stop latches an error until explicit stopmotion is acknowledged. Lifecycle info/start/idle stop issue no hardware commands. Responses distinguish interruption, target feedback and stop acknowledgment; physical_confirmed always remains false.
