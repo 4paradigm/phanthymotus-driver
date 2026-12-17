@@ -576,3 +576,15 @@ def test_concat_list_carries_real_frame_durations(tmp_path):
     listing, kept = av_recording.prepare_frames(
         tmp_path, [(0.0, "a"), (0.1001, "b"), (0.1004, "c"), (0.2, "d")], 1)
     assert kept == 3 and "file 'c'" not in listing.read_text()
+
+
+def test_pcm_overlap_beyond_250ms_is_a_clock_fault():
+    """Same rule as the A3 copy: a stamp 300 ms behind the timeline is rejected."""
+    wav = _Wav()
+    origin = 1_000_000_000
+    timeline = media_collect.AudioTimeline(wav, origin, 2)
+    half_second = struct.pack("<8000h", *([5] * 8000))
+    timeline.add(origin + 500_000_000, half_second)
+    with pytest.raises(media_collect.RecordingError) as raised:
+        timeline.add(origin + 200_000_000 + 1, struct.pack("<512h", *([5] * 512)))
+    assert raised.value.code == "INVALID_MEDIA_TIMESTAMP"

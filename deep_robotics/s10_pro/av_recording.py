@@ -9,6 +9,11 @@ recorder each message object before it is queued for DDS, with the stamp the
 publisher put in the header.
 
 The card supplies a :class:`RecordingHost`; this module never touches rclpy.
+
+Deliberate fork, like ``media_collect.py``: fixes to the A3 or G1 recorder do
+not reach this copy, and the reverse. The tap seam is also S10's own —
+``CoreBridge.add_tap`` / ``remove_tap`` cover video and audio, where A3's
+device exposes ``register_audio_tap`` for audio only.
 """
 
 import shutil

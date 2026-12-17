@@ -1,12 +1,27 @@
 """Bounded A/V collection for the S10 Pro recorder: spool JPEGs + PCM.
 
-Forked from ``agibot/A3/media_collect.py`` (drivers are self-contained); the
-window rules are the same — start timeout, ``duration_s`` window, 3 s video
-interruption, 500 ms clock check, 256 MB spool limit, frame ordering. Two
-things differ because the S10 sources differ:
+Forked from ``agibot/A3/media_collect.py``; the window rules are the same —
+start timeout, ``duration_s`` window, 3 s video interruption, 500 ms clock
+check, 256 MB spool limit, frame ordering, and a PCM overlap above 250 ms is a
+clock fault.
+
+Deliberate fork. The repo has other copies of this recording core
+(``agibot/A3/media_collect.py`` + ``av_recording.py``, ``unitree/g1/
+av_recording.py``) and none lives in ``common/``. Lifting one into ``common/``
+would change cards that are already merged and in use, so this card keeps its
+own copy and touches no other driver. Consequence: a fix to the shared loop in
+one copy does not reach the others; port it by hand. Differences from the A3
+copy are listed below; everything else (window rules, InputBuffer limits
+aside) is meant to match.
+
+What differs from A3, and why:
 
 * No high-quality profile: the recorder uses the published 640x360 front
   camera frames as they are, so there is no width gate before the window.
+* A3-only knobs are dropped: ``origin_delay_s`` (an A3 media-node stall),
+  ``video_min_width`` / ``video_wait_s`` / ``quality`` (A3's relay HQ
+  profile), strict audio mode (this card never fails a take on audio) and
+  ``AudioBurstAssembler._stretch`` (A3's 12.8 kHz capture endpoint).
 * Audio is placed on a sample clock. The S10 microphone card reads ``arecord``
   over SSH and stamps every 32 ms frame when it arrives, minus one frame
   duration, as an estimate of its *first* sample (``audio.py``). Arrivals bunch
@@ -155,6 +170,8 @@ class AudioTimeline:
         if start_clip > self.position:
             self._pad(start_clip - self.position)
         overlap = max(0, self.position - start_clip)
+        if overlap > round(MAX_GAP_S * RATE):
+            raise RecordingError("INVALID_MEDIA_TIMESTAMP", "PCM overlap exceeded 250 ms")
         begin = max(self.position, start_clip)
         if begin >= end:
             self.trimmed += samples
