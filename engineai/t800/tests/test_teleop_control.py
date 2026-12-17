@@ -252,6 +252,37 @@ class TestT800TeleopControlPlugin(unittest.TestCase):
         self.assertTrue(p.info()["engaged"], p.info())
         return p, c, state, group, out, seq
 
+    def test_takeover_outside_j16_limit_preserves_mapping_until_safe_regrip(self):
+        p, c, state, _, out, _ = self._make_plugin("live")
+        self.addCleanup(p.halt)
+        p.dispatch("start", {"input_topic": COMMAND_TOPIC})
+        seq = self._calibrate(p, c)
+        epoch = p.info()["mapping_epoch"]
+
+        def tick(grip):
+            nonlocal seq
+            c.advance_ms(20)
+            p.receive(_make_pico_frame(c.now_ns, seq=seq, grip_l=grip, grip_r=grip))
+            seq += 1
+            p.step()
+
+        original = state.joints[16]
+        state.joints[16] = .274536
+        tick(1.)
+        self.assertEqual(p.info()["reason"], "motion_envelope_exceeded")
+        self.assertTrue(p.info()["calibrated"])
+        self.assertFalse(p.info()["live_authority"])
+        tick(0.)
+        tick(1.)
+        state.joints[16] = original
+        tick(1.)
+        self.assertEqual(out, [])
+        tick(0.)
+        tick(1.)
+        self.assertTrue(p.info()["engaged"])
+        self.assertEqual(p.info()["mapping_epoch"], epoch)
+        self.assertAlmostEqual(out[-1]["position"][3], original)
+
     def test_t800_j22_endpoint_clips_before_rate_limit(self):
         p, c, state, _, out, _ = self._engage()
         q = p._commanded_arms.copy()

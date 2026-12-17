@@ -1421,8 +1421,14 @@ class TeleopControlPlugin:
             # T800 uses a 10-joint position/velocity override. Anchor once at
             # takeover, then integrate from the last successful command (G1 #330).
             previous = self._commanded_arms if self._live_authority else measured_arms
-            if not self._live_authority:
-                validate_joint_positions(list(DUAL_ARM_INDICES), previous.tolist())
+            if not self._live_authority and not np.all(
+                (ARM_BOUNDS[:, 0] <= previous) & (previous <= ARM_BOUNDS[:, 1])
+            ):
+                # An out-of-range takeover reference cannot seed a safe first command.
+                # Keep the mapping, but require a new grip before retrying.
+                self._ready_after_release = True
+                self._enter_hold("motion_envelope_exceeded", q_25=q_25, now_ns=now_ns)
+                return
             if freshly_engaged or not self._live_authority:
                 self._blend_start_ns = now_ns
             dt = max(0., min(.05, (now_ns - self._last_override_pub_ns) / 1e9))

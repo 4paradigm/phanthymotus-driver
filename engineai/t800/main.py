@@ -319,7 +319,7 @@ class T800DeviceBundle:
             instances["virtual_gamepad"] = instance
             self._plugins.append(instance)
 
-        if plugins.get("teleop_control", {}).get("enabled", True):
+        if plugins.get("teleop_control", {}).get("enabled", False):
             instance = TeleopControlPlugin(config, namespace, ros2, state)
             instance.set_interrupt_group(motion_interrupt_group)
             motion_interrupt_group.register(

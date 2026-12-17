@@ -344,9 +344,10 @@ class DevicePluginContractTests(unittest.TestCase):
         from main import T800DeviceBundle
         from virtual_gamepad import VirtualGamepadPlugin
         names = {"joint_override", "joint_bridge", "virtual_gamepad"}
-        for enabled in (False, True):
+        for enabled in (None, False, True):
             plugins = {key: {"enabled": True} for key in names}
-            plugins["teleop_control"] = {"enabled": enabled}
+            if enabled is not None:
+                plugins["teleop_control"] = {"enabled": enabled}
             with mock.patch.dict(sys.modules, {"device": self.device}):
                 bundle = T800DeviceBundle(dict(CONFIG, plugins=plugins), "robot", FakeRos())
             group = bundle._motion_interrupt_group
@@ -362,7 +363,7 @@ class DevicePluginContractTests(unittest.TestCase):
             outputs = group.interrupt()["outputs"]
             self.assertFalse(pad.motion_active())
             self.assertTrue(names.issubset(outputs))
-            self.assertEqual("teleop_control" in outputs, enabled)
+            self.assertEqual("teleop_control" in outputs, bool(enabled))
 
     def test_complete_tool_surface_is_declared(self):
         from teleop_control import TeleopControlPlugin
