@@ -42,7 +42,8 @@ Agent Core 收到注册后会立即探测 MCP，所以共享运行时先绑定 H
 - 运动：起立、趴下、软急停、4 种官方步态、归一化轴控制、导航速度与停止。`axis`/`velocity` 支持 `duration`：留空默认 1 秒，大于 0 时持续刷新并到期自动归零，明确设为 0 时持续到独立 `stop`；底层 0.5 秒失联看门狗保持生效。ROS 2 起立会按文档等待反馈后执行 `state=1 → state=17`。
 - 运动事件：新增只读 `motion_events` Sensor，发布动作请求/接受、真实运动状态与步态变化、运动开始/更新/停止、定时结束和命令失败；请求接受与真实反馈确认分开记录。
 - 选配自主充电：开始、退出和异常强制复位。
-- 设备与状态：前后灯、常规/导航/辅助模式、休眠与自动休眠、16 关节反馈、双电池、温度和错误列表。
+- 照明灯：独立 `lights` Actuator 卡片（Standard / Pro 均注册），直接提供 `front` 和 `rear` 两个 `off`/`on` 开关参数（无额外 `action` 选择栏），下发原生 `basic_server` 命令 `1101/2`；详见下文 [Lights](#lights)。
+- 设备与状态：常规/导航/辅助模式、休眠与自动休眠、16 关节反馈、双电池、温度和错误列表（灯光控制已从 `device` 迁出至独立 `lights` 卡片，`device` 不再提供或接受灯光动作）。
 - 双路相机：返回官方 H.265 RTSP 地址 `video1`/`video2`；文档明确相机不发布 ROS 2/DDS 话题。
 - M20 Pro：将 `model_variant` 改为 `pro` 后，额外开放里程计、定位初始化、单点导航、取消和状态查询。
 
@@ -150,4 +151,28 @@ approved deployment procedure before starting a new audio subscription.
 its `card` value must match the live MCP card name (`speaker`). The workbench uses
 this declaration to select the approved M20 audio configuration; the file contains no
 credentials.
+## Lights
 
+The standalone `lights` actuator card is registered on both Lynx M20 Standard
+and Pro variants. Because native `basic_server` command `1101/2` always writes
+both lamps together (`{"Front": 0|1, "Back": 0|1}`) and M20 Pro firmware
+provides no verified lamp readback (`1002/5` returns `ErrorCode: 57347`), the
+card exposes two required switch dropdowns directly without an extra `action`
+field:
+
+- `front`: `"off"` or `"on"` (default `"off"`)
+- `rear`: `"off"` or `"on"` (default `"off"`)
+
+Responses preserve the native reply, classify `acknowledged` (only on explicit
+zero `ErrorCode`), `rejected`, `unconfirmed` (timeout, transport error, or
+missing result), `invalid_reply`, or `disabled` (when `basic_server.enabled` is
+`false`), and always report `physical_state_confirmed: false`. Card lifecycle
+calls (`start`, `info`, `stop`) return `ready`/`idle` without transmitting lamp
+commands.
+
+**Breaking change:** the `device` card no longer exposes or dispatches `lights`,
+`front`, or `rear`, and the switch values changed from booleans to `"off"`/`"on"`.
+A canvas or Solution that switched lamps through `device` fails with
+`Unsupported device action: lights` after upgrading; replace that step with the
+standalone `lights` card. See
+`acceptance/basic-lights.md` for hardware acceptance checks.

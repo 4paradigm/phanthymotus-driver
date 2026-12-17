@@ -25,4 +25,3 @@ def close_process(process):
             process.wait(timeout=1)
     for stream in (process.stdin, process.stdout):
         if stream is not None: stream.close()
-

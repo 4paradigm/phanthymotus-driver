@@ -283,4 +283,3 @@ class HikvisionSpeakerPlugin(SpeakerPlugin):
                 self.error = subscription_error
                 return {**self._info(), "state": "error"}
             return {**self._info(), "state": result["state"]}
-
