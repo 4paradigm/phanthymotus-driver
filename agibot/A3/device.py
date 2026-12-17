@@ -219,6 +219,18 @@ NECK_JOINTS = ("head_yaw_joint", "head_pitch_joint")
 HAND_COMMAND_MAX = 2000
 HAND_O10_MAX = 4096
 HAND_TYPES = {"AgiHand": "agi_hand", "O10Hand": "o10_hand"}
+# O10Hand raw poses, one value per channel in the order the hand reports on
+# /motion/control/hand_joint_state (thumb rotation/wiggles/bent, index
+# wiggles/bent, middle bent, ring wiggles/bent, pinky wiggles/bent).  The
+# channels do not share a direction, so "open" and "close" are poses, not
+# 0 and the maximum.  Right hand: open_positions / close_positions of the
+# vendor grasp policy (/opt/agibot/config/humanoid_policy/aruco_pnc_grasp/
+# shared.json).  The four wiggles channels run the other way on the left hand:
+# mirrored, the right close pose matches the vendor left_hold_positions.
+O10_HAND_POSES = {"right": {"open": (4000, 4000, 3000, 0, 3766, 3766, 0, 3706, 4095, 3730),
+                            "close": (4000, 4000, 0, 0, 0, 0, 0, 0, 4095, 0)}}
+O10_HAND_POSES["left"] = {name: tuple(4095 - v if i in (1, 3, 6, 8) else v for i, v in enumerate(pose))
+                          for name, pose in O10_HAND_POSES["right"].items()}
 
 # A3's O10Hand state is ten encoder channels per side. The channel order is
 # from the official A3/O10 URDF; position counts are mapped through each
@@ -1509,12 +1521,16 @@ class A3Nodes:
                     pass
 
     def hand_command_layout(self, hand_type):
-        """Use the real channel names reported by the installed hand."""
-        state = self._joint_cache.get("hand_state") or {}
+        """Use the real channel names and positions reported by the installed hand."""
+        with self._joint_cache_lock:
+            state = self._joint_cache.get("hand_state") or {}
         live_type = str(state.get("header", {}).get("frame_id", ""))
         selected = live_type if hand_type == "AgiHand" and live_type in HAND_TYPES else hand_type
         names = [str(name) for name in state.get("name", [])]
-        return selected, [n for n in names if n.startswith("left_")], [n for n in names if n.startswith("right_")]
+        values = state.get("position") or []
+        current = {n: float(v) for n, v in zip(names, values)} if len(values) == len(names) else {}
+        return (selected, [n for n in names if n.startswith("left_")],
+                [n for n in names if n.startswith("right_")], current)
 
     @staticmethod
     def _pointcloud_packet(msg):
@@ -4334,7 +4350,9 @@ class HandControlPlugin:
 
     对应 /motion/control/hand_joint_command 话题（sensor_msgs/JointState）。
     frame_id 标识手部类型：AgiHand（默认）或 O10Hand，当前安装类型可从
-    joints 卡片（group=hand）的 frame_id 读取。position 为 0~2000 的张合等级。
+    joints 卡片（group=hand）的 frame_id 读取。AgiHand position 为 0~2000 的张合等级。
+    O10Hand 每通道 0~4095、方向各不相同；它只执行带齐左右手 20 个通道的指令帧，
+    只带一只手时整手跳到固定姿势（2026-12-17 真机），所以另一只手按当前反馈补齐。
     """
 
     def __init__(self, nodes):
@@ -4345,7 +4363,7 @@ class HandControlPlugin:
             {
                 "open": (["side"], "指定手完全张开；side 可选 left/right/both"),
                 "close": (["side"], "指定手完全握紧；side 可选 left/right/both"),
-                "set_position": (["left", "right"], "设置指定手指张合等级；0 张开，2000 握紧"),
+                "set_position": (["left", "right"], "按通道顺序设置手指位置；AgiHand 0 张开、2000 握紧，O10Hand 各通道方向不同"),
             },
             {
                 "side": {"type": "string", "enum": ["left", "right", "both"],
@@ -4360,7 +4378,8 @@ class HandControlPlugin:
         # 手指关节 —— 与手臂是独立自由度，可以同时动（tianyi hand 同款结论）。
         schema["x-resource"] = ["hand_l", "hand_r"]
         return tool("hand_control", "actuator", "下发灵巧手张合指令（话题 /motion/control/hand_joint_command，"
-                                                "position 0~2000，frame_id 区分 AgiHand/O10Hand）",
+                                                "AgiHand 0~2000，O10Hand 0~4095 且整手 20 通道下发，"
+                                                "frame_id 区分 AgiHand/O10Hand）",
                     schema)
 
     def start(self):
@@ -4380,24 +4399,33 @@ class HandControlPlugin:
             raise ValueError(f"hand_control: unknown action {action!r}")
         hand_type = args.get("hand_type", "AgiHand")
         _require(hand_type in HAND_TYPES, f"未知手部类型 {hand_type!r}，可选 {sorted(HAND_TYPES)}")
-        hand_type, live_left, live_right = self.nodes.hand_command_layout(hand_type)
-        max_value = HAND_O10_MAX if hand_type == "O10Hand" else HAND_COMMAND_MAX
+        hand_type, live_left, live_right, current = self.nodes.hand_command_layout(hand_type)
+        o10 = hand_type == "O10Hand"
+        max_value = HAND_O10_MAX if o10 else HAND_COMMAND_MAX
+        if o10:
+            _require(len(live_left) == len(live_right) == 10 and len(current) == 20,
+                     "O10Hand 指令须带齐左右手 20 个通道：尚未收到完整的 hand_state 反馈，无法补齐")
         if action in ("open", "close"):
             side = args.get("side")
             _require(side in ("left", "right", "both"), "open/close 必须指定 side=left/right/both")
-            closed = max_value
-            count = max(len(live_left), len(live_right), 6)
-            values = [0] * count if action == "open" else [closed] * count
-            args = {**args, "left": values if side in ("left", "both") else None,
-                    "right": values if side in ("right", "both") else None}
+            if o10:
+                poses = {s: list(O10_HAND_POSES[s][action]) for s in ("left", "right")}
+            else:
+                count = max(len(live_left), len(live_right), 6)
+                values = [0] * count if action == "open" else [max_value] * count
+                poses = {"left": values, "right": values}
+            args = {**args, "left": poses["left"] if side in ("left", "both") else None,
+                    "right": poses["right"] if side in ("right", "both") else None}
             action = "set_position"
         positions = {}
         for side in ("left", "right"):
             values = args.get(side)
             if values is None:
                 continue
+            live_names = live_left if side == "left" else live_right
+            _require(not o10 or len(values) <= len(live_names),
+                     f"O10Hand {side} 手最多 {len(live_names)} 个通道，收到 {len(values)} 个")
             for i, value in enumerate(values):
-                live_names = live_left if side == "left" else live_right
                 # Prefer the names reported by the active O10Hand/AgiHand.
                 # Some firmware accepts only these channel labels; indexed
                 # names remain the documented fallback when no feedback has
@@ -4405,6 +4433,8 @@ class HandControlPlugin:
                 name = live_names[i] if i < len(live_names) else f"{side}_hand_joint_{i}"
                 positions[name] = _clamp(float(value), 0.0, max_value, f"{side} 手指 {i}")
         _require(positions, "至少提供 left 或 right 张合等级")
+        if o10:
+            positions = {**current, **positions}
         rejected = _motion_gate(self.nodes.rpc, "hand_control")
         if rejected:
             return rejected

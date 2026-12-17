@@ -2850,14 +2850,60 @@ class RpcDispatchTests(unittest.TestCase):
                 msg = self.nodes.neck_command_pub.published[-1]
                 self.assertEqual(dict(zip(msg.name, msg.position)), expected)
 
-    def test_hand_control_publishes_with_hand_type(self):
+    O10_NAMES = [f"{side}_{name}" for side in ("left", "right") for name in (
+        "thumb_rotation_0", "thumb_wiggles_1", "thumb_bent_2", "index_wiggles_0", "index_bent_1",
+        "middle_bent", "ring_wiggles_0", "ring_bent_1", "pinky_wiggles_0", "pinky_bent_1")]
+
+    def _o10_feedback(self):
+        current = [1000.0 + i for i in range(20)]
+        self.nodes._joint_cache["hand_state"] = {
+            "header": {"frame_id": "O10Hand"}, "name": list(self.O10_NAMES), "position": current}
+        return dict(zip(self.O10_NAMES, current))
+
+    def test_hand_control_agihand_without_feedback_keeps_indexed_names(self):
         hand = find_plugin(self.plugins, "hand_control")
-        hand.dispatch("send", {"right": [100, 200], "hand_type": "O10Hand"})
+        hand.dispatch("send", {"right": [100, 200]})
         (msg,) = self.nodes.hand_command_pub.published
         self.assertEqual(msg.name, ["right_hand_joint_0", "right_hand_joint_1"])
-        self.assertEqual(msg.header.frame_id, "O10Hand")
+        self.assertEqual(msg.header.frame_id, "AgiHand")
         with self.assertRaises(ValueError):
             hand.dispatch("send", {"left": [3000]})
+
+    def test_o10hand_one_side_command_carries_both_hands(self):
+        # A frame with only one hand's channels makes the O10Hand jump to a
+        # fixed pose; the other hand must be filled from its feedback.
+        current = self._o10_feedback()
+        hand = find_plugin(self.plugins, "hand_control")
+        hand.dispatch("send", {"right": [100, 200], "duration_ms": 100})
+        msg = self.nodes.hand_command_pub.published[0]
+        self.assertEqual(msg.header.frame_id, "O10Hand")
+        frame = dict(zip(msg.name, msg.position))
+        self.assertEqual(sorted(frame), sorted(self.O10_NAMES))
+        expected = {**current, "right_thumb_rotation_0": 100.0, "right_thumb_wiggles_1": 200.0}
+        self.assertEqual(frame, expected)
+
+    def test_o10hand_open_close_use_vendor_poses(self):
+        current = self._o10_feedback()
+        hand = find_plugin(self.plugins, "hand_control")
+        hand.dispatch("close", {"side": "right", "duration_ms": 100})
+        frame = dict(zip(*(lambda m: (m.name, m.position))(self.nodes.hand_command_pub.published[0])))
+        right = [frame[n] for n in self.O10_NAMES[10:]]
+        self.assertEqual(right, [4000, 4000, 0, 0, 0, 0, 0, 0, 4095, 0])
+        self.assertEqual([frame[n] for n in self.O10_NAMES[:10]], [current[n] for n in self.O10_NAMES[:10]])
+        hand.dispatch("open", {"side": "left", "duration_ms": 100})
+        frame = dict(zip(*(lambda m: (m.name, m.position))(self.nodes.hand_command_pub.published[-1])))
+        # Left open mirrors the four wiggles channels of the right open pose.
+        self.assertEqual([frame[n] for n in self.O10_NAMES[:10]],
+                         [4000, 95, 3000, 4095, 3766, 3766, 4095, 3706, 0, 3730])
+
+    def test_o10hand_rejects_without_full_feedback(self):
+        hand = find_plugin(self.plugins, "hand_control")
+        with self.assertRaises(ValueError):
+            hand.dispatch("send", {"right": [100], "hand_type": "O10Hand"})
+        self._o10_feedback()
+        with self.assertRaises(ValueError):
+            hand.dispatch("send", {"right": [100] * 11})
+        self.assertEqual(self.nodes.hand_command_pub.published, [])
 
     def test_hand_control_rejects_unknown_type(self):
         hand = find_plugin(self.plugins, "hand_control")
