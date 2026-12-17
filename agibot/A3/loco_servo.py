@@ -113,7 +113,9 @@ class LocoServoPlugin:
             on_watchdog=self._clear_preview, on_abort=self._clear_preview,
             clock=self._clock, wall_clock=self._wall_clock,
             require_observation=True, require_live_lease=True,
-            future_tolerance_ms=100, max_ttl_ms=WATCHDOG_MS,
+            # Navi and this receiver use the same ADU wall clock. A future
+            # timestamp must never buy extra command or observation lifetime.
+            future_tolerance_ms=0, max_ttl_ms=WATCHDOG_MS,
             min_stamp_ms=self._wall_clock(),
         )
         sink.rebase(ZERO_TWIST)
@@ -217,6 +219,10 @@ class LocoServoPlugin:
 
     def _info(self):
         with self._lock:
+            # A read may fall between lease expiry and the next 50 ms timer.
+            # Report the effective preview without ticking or rebasing the sink.
+            expired = (self._motion is None and self._expires_at_ms is not None
+                       and self._clock() >= self._expires_at_ms)
             state = "idle"
             if self._session is not None:
                 state = "error" if self._motion_faulted() else "running"
@@ -224,7 +230,8 @@ class LocoServoPlugin:
                 "state": state,
                 "input": self._topic,
                 "dry_run": self._motion is None,
-                "preview_velocity": list(self._preview),
+                "preview_velocity": list(ZERO_TWIST if expired else self._preview),
+                "preview_lease_expired": expired,
                 "last": self._last_result,
                 "control_interface": deepcopy(self._interface),
             }

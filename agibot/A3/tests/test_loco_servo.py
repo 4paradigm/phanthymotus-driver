@@ -131,6 +131,25 @@ class LocoServoReceiveTests(unittest.TestCase):
         self.assertEqual(self.info()["preview_velocity"], list(ZERO_TWIST))
         self.assertEqual(self.info()["last"]["reason"], "command lease expired")
 
+    def test_future_stamps_cannot_extend_a_local_lease(self):
+        for field in ("stamp_ms", "obs_stamp_ms"):
+            with self.subTest(field=field):
+                self.receive(self.command(**{field: self.now + 1}))
+                self.assertEqual(self.info()["last"]["verdict"], "rejected")
+                self.assertEqual(self.info()["preview_velocity"], list(ZERO_TWIST))
+
+    def test_preview_read_respects_observation_deadline_before_next_tick(self):
+        self.receive(self.command(obs_stamp_ms=self.now - 490))
+        self.now += 9
+        self.assertGreater(self.info()["preview_velocity"][0], 0)
+        self.now += 1
+        info = self.info()
+        self.assertTrue(info["preview_lease_expired"])
+        self.assertEqual(info["preview_velocity"], list(ZERO_TWIST))
+        self.assertEqual(info["last"]["verdict"], "applied")
+        self.tick()
+        self.assertEqual(self.info()["last"]["reason"], "command lease expired")
+
     def test_watchdog_clears_preview_after_stream_goes_silent(self):
         self.receive(self.command(ttl_ms=WATCHDOG_MS))
         self.now += WATCHDOG_MS - 1
