@@ -122,6 +122,43 @@ class FrankaServoTests(unittest.TestCase):
         self.assertEqual(len(captured.output), 2)
         self.assertNotIn("PRIVATE", "\n".join(captured.output))
 
+    def test_pause_serializes_with_an_in_flight_arm_write(self):
+        entered, release, paused = (threading.Event() for _ in range(3))
+        self.assertEqual(self.plugin.dispatch("start", {
+            "input_topic": "/vla/control/joint", "confirm_motion": True,
+            "robot_ip": "172.16.0.3",
+        })["state"], "running")
+        session = mock.Mock()
+        target = self.measured_state[:7]
+        sink = self.plugin._sink
+
+        def write(*_):
+            entered.set()
+            release.wait(3)
+
+        def pause():
+            self.plugin.dispatch("pause", {})
+            paused.set()
+
+        session.send_servo_target.side_effect = write
+        sender = threading.Thread(target=self.plugin._send_arm_target,
+                                  args=(sink, session, "active", target))
+        interrupt = threading.Thread(target=pause)
+        sender.start()
+        try:
+            self.assertTrue(entered.wait(1))
+            interrupt.start()
+            self.assertFalse(paused.wait(0.05))
+        finally:
+            release.set()
+            sender.join(2)
+            if interrupt.ident is not None:
+                interrupt.join(2)
+        self.assertTrue(paused.is_set())
+        with self.assertRaisesRegex(RuntimeError, "cancelled"):
+            self.plugin._send_arm_target(sink, session, "active", target)
+        self.assertEqual(session.send_servo_target.call_count, 1)
+
     def test_watchdog_escalation_does_not_hold_the_command_lock_during_stop(self):
         entered = threading.Event()
         release = threading.Event()
@@ -180,6 +217,9 @@ class FrankaServoTests(unittest.TestCase):
         self.assertEqual(parsed.dof, 8)
         self.assertEqual(list(parsed.joint_names), list(JOINT_NAMES))
         self.assertEqual([g["name"] for g in raw["groups"]], ["arm", "gripper"])
+        self.assertEqual(parsed.resources, ("arm",))
+        self.assertEqual(raw["limits"]["max_velocity"][:7],
+                         [hardware.MAX_JOINT_SPEED_RAD_S] * 7)
         self.assertIsNone(raw["force_torque"])
         self.assertNotIn("urdf_ref", raw)
         self.assertEqual(raw["control_interface"], "motus.control/1")
@@ -199,6 +239,7 @@ class FrankaServoTests(unittest.TestCase):
         self.assertEqual(set(spec["inputSchema"]["properties"]["action"]["enum"]), {"pause", "resume"})
         self.assertEqual(spec["inputSchema"]["x-hooks"]["on_interrupt_motion"], {"action": "pause"})
         self.assertEqual(spec["inputSchema"]["x-hooks"]["on_interrupt_all"], {"action": "pause"})
+        self.assertEqual(spec["inputSchema"]["x-resource"], ["arm"])
         self.assertEqual(spec["topic_in"][0]["format"], "control/joint")
         self.assertEqual(spec["topic_out"][0]["format"], "state/joint")
         self.assertEqual(spec["topic_out"][0]["topic"], "/franka/servo/state")

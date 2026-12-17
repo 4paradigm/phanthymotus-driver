@@ -169,24 +169,26 @@ int main() {
 
   // SERVO_START / SERVO_TARGET parsing and ServoTracker C2 smoothness checks.
   {
-    const auto start_cmd = fr3::parse_command("SERVO_START s1 0.5 0.25");
+    const auto start_cmd = fr3::parse_command("SERVO_START s1 0.17453292519943295 0.25");
     require(start_cmd.action == "SERVO_START" && start_cmd.id == "s1", "SERVO_START parse failed");
-    require(std::abs(start_cmd.speed - 0.5) < 1e-12 && std::abs(start_cmd.watchdog - 0.25) < 1e-12,
+    require(std::abs(start_cmd.speed - fr3::kMaxSpeed) < 1e-12 &&
+                std::abs(start_cmd.watchdog - 0.25) < 1e-12,
             "SERVO_START parameters mismatch");
-    rejects([&] { fr3::parse_command("SERVO_START s1 5.0 0.25"); });
-    rejects([&] { fr3::parse_command("SERVO_START s1 0.5 0.01"); });
+    rejects([&] { fr3::parse_command("SERVO_START s1 0.5 0.25"); });
+    rejects([&] { fr3::parse_command("SERVO_START s1 0.17 0.01"); });
     const auto target_cmd = fr3::parse_command("SERVO_TARGET s1 0.1 -0.2 0.0 -1.5 0.0 1.5 0.0");
     require(target_cmd.action == "SERVO_TARGET" && target_cmd.id == "s1", "SERVO_TARGET parse failed");
     rejects([&] { fr3::parse_command("SERVO_TARGET s1 0.0 0.0 0.0 0.5 0.0 1.5 0.0"); });
 
     const fr3::Joints init{0.0, -0.2, 0.0, -1.5, 0.0, 1.5, 0.0};
     const fr3::Joints goal{0.2, -0.2, 0.0, -1.5, 0.0, 1.5, 0.0};
-    fr3::ServoTracker tracker(init, 0.5);
+    fr3::ServoTracker tracker(init, fr3::kMaxSpeed);
     fr3::Joints prev = init;
-    for (int step = 0; step < 1000; ++step) {
+    for (int step = 0; step < 2000; ++step) {
       const auto q = tracker.step(goal, 0.001);
       for (std::size_t j = 0; j < 7; ++j) {
-        require(std::abs(q[j] - prev[j]) / 0.001 <= 0.501, "ServoTracker exceeded max_speed");
+        require(std::abs(q[j] - prev[j]) / 0.001 <= fr3::kMaxSpeed + 1e-9,
+                "ServoTracker exceeded max_speed");
         require(q[j] >= fr3::kLower[j] + fr3::kLimitMargin - 1e-12 &&
                     q[j] <= fr3::kUpper[j] - fr3::kLimitMargin + 1e-12,
                 "ServoTracker exceeded joint limits");
@@ -200,7 +202,7 @@ int main() {
     // Hold from active nonzero velocity and acceleration (both positive and negative
     // directions): verify zero reverse overshoot past stop point and strict jerk continuity.
     const fr3::Joints active_goal{0.8, -0.8, 0.5, -1.5, 0.0, 1.5, 0.0};
-    fr3::ServoTracker braking_tracker(init, 0.5);
+    fr3::ServoTracker braking_tracker(init, fr3::kMaxSpeed);
     fr3::Joints prev_q = init;
     fr3::Joints prev_v{};
     fr3::Joints prev_a{};
@@ -216,8 +218,10 @@ int main() {
       }
       prev_q = q;
     }
-    require(prev_v[0] > 0.1 && prev_v[1] < -0.1,
-            "ServoTracker did not build nonzero velocity before hold() test");
+    const double moving_speed = 0.4 * fr3::kMaxSpeed;
+    require(prev_v[0] > moving_speed && prev_v[1] < -moving_speed &&
+                prev_a[0] > 0.0 && prev_a[1] < 0.0,
+            "ServoTracker was not accelerating in both directions before hold() test");
     for (int step = 0; step < 1000; ++step) {
       const auto q = braking_tracker.hold(kDt);
       // Joint 0/2 were moving positively: must never reverse downward.

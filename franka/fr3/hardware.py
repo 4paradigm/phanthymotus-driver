@@ -18,6 +18,7 @@ import uuid
 JOINT_LOWER = (-2.9007, -1.8361, -2.9007, -3.077, -2.8763, 0.4398, -3.0508)
 JOINT_UPPER = (2.9007, 1.8361, 2.9007, -0.1169, 2.8763, 4.6216, 3.0508)
 JOINT_MARGIN = 0.01
+MAX_JOINT_SPEED_RAD_S = math.radians(10)
 TERMINAL_STATUSES = frozenset(("succeeded", "cancelled", "failed", "rejected"))
 
 
@@ -173,7 +174,7 @@ class RobotSession:
             if not low + JOINT_MARGIN <= value <= high - JOINT_MARGIN:
                 raise ValueError(f"J{index} target is outside the permitted FR3 range")
         for name, value, low, high in (
-                ("speed_rad_s", speed_rad_s, math.radians(0.1), math.radians(10)),
+                ("speed_rad_s", speed_rad_s, math.radians(0.1), MAX_JOINT_SPEED_RAD_S),
                 ("tolerance_rad", tolerance_rad, 0.0, math.radians(1)),
                 ("timeout_s", timeout_s, 1.0, 600.0)):
             if (isinstance(value, bool) or not isinstance(value, (int, float))
@@ -210,10 +211,10 @@ class RobotSession:
                     (end, *(q for point in controls for q in point))))
         return self._submit_motion(owner, segments[-1][1][-1], "TIMED", fields, timeout_s)
 
-    def start_servo(self, owner, *, max_speed_rad_s=math.radians(10), watchdog_s=0.25):
+    def start_servo(self, owner, *, max_speed_rad_s=MAX_JOINT_SPEED_RAD_S, watchdog_s=0.25):
         """Start a continuous 1 kHz streaming servo session on the native backend."""
         for name, value, low, high in (
-                ("max_speed_rad_s", max_speed_rad_s, math.radians(0.1), 1.5),
+                ("max_speed_rad_s", max_speed_rad_s, math.radians(0.1), MAX_JOINT_SPEED_RAD_S),
                 ("watchdog_s", watchdog_s, 0.05, 5.0)):
             if (isinstance(value, bool) or not isinstance(value, (int, float))
                     or not math.isfinite(value) or not low <= value <= high):

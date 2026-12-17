@@ -22,7 +22,6 @@ constexpr Joints kUpper{2.9007, 1.8361, 2.9007, -0.1169, 2.8763, 4.6216, 3.0508}
 constexpr double kLimitMargin = 0.01;
 constexpr double kMinSpeed = 0.0017453292519943296;  // 0.1 degree/s
 constexpr double kMaxSpeed = 0.17453292519943295;    // 10 degrees/s
-constexpr double kMaxServoSpeed = 1.5;               // rad/s
 constexpr double kMinServoWatchdog = 0.05;           // seconds
 constexpr double kMaxServoWatchdog = 5.0;            // seconds
 
@@ -118,8 +117,8 @@ inline Command parse_command(const std::string& line) {
     if (!(input >> command.speed >> command.watchdog)) {
       throw std::invalid_argument("SERVO_START requires max_speed and watchdog_s");
     }
-    if (!std::isfinite(command.speed) || command.speed < kMinSpeed || command.speed > kMaxServoSpeed) {
-      throw std::invalid_argument("SERVO_START speed must be in [0.1 deg/s, 1.5 rad/s]");
+    if (!std::isfinite(command.speed) || command.speed < kMinSpeed || command.speed > kMaxSpeed) {
+      throw std::invalid_argument("SERVO_START speed must be in [0.1, 10] deg/s");
     }
     if (!std::isfinite(command.watchdog) || command.watchdog < kMinServoWatchdog ||
         command.watchdog > kMaxServoWatchdog) {
@@ -356,7 +355,7 @@ class ServoTracker {
                double max_acc = 2.0, double max_jerk = 40.0)
       : q_(initial), max_speed_(max_speed), max_acc_(max_acc), max_jerk_(max_jerk) {
     validate_joints(initial);
-    if (!std::isfinite(max_speed) || max_speed < kMinSpeed || max_speed > kMaxServoSpeed)
+    if (!std::isfinite(max_speed) || max_speed < kMinSpeed || max_speed > kMaxSpeed)
       throw std::invalid_argument("Invalid ServoTracker max_speed");
   }
 

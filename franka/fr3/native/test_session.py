@@ -218,7 +218,7 @@ class NativeSessionTest(NativeProcessCase):
 
     def test_servo_watchdog_holds_before_explicit_stop(self):
         item = self.start()
-        self.send(item, "SERVO_START servo 0.5 0.2")
+        self.send(item, "SERVO_START servo 0.17453292519943295 0.2")
         self.wait_for(item, lambda r: r.get("command_id") == "servo" and
                       r.get("status") == "running")
         self.send(item, "SERVO_TARGET servo 0.5 -0.5 0 -1.5 0 1.5 0")

@@ -23,9 +23,7 @@ class ControllerConfigurationTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.state = Path(temp.name)
-        state_patch = patch.object(controller, 'STATE', self.state)
-        state_patch.start()
-        self.addCleanup(state_patch.stop)
+        self.enterContext(patch.object(controller, 'STATE', self.state))
         self.plugin = controller.ControllerConfiguration(ARMS)
         self.addCleanup(self.stop)
 

@@ -26,9 +26,11 @@ from common.control import ControlSink, Outcome, Verdict, parse_descriptor
 from common.vendor_runtime import action_schema, tool
 
 try:
-    from hardware import JOINT_LOWER, JOINT_MARGIN, JOINT_UPPER, canonical_ip
+    from hardware import JOINT_LOWER, JOINT_MARGIN, JOINT_UPPER, MAX_JOINT_SPEED_RAD_S, canonical_ip
 except ImportError:
-    from franka.fr3.hardware import JOINT_LOWER, JOINT_MARGIN, JOINT_UPPER, canonical_ip
+    from franka.fr3.hardware import (
+        JOINT_LOWER, JOINT_MARGIN, JOINT_UPPER, MAX_JOINT_SPEED_RAD_S, canonical_ip,
+    )
 
 log = logging.getLogger(__name__)
 
@@ -36,30 +38,19 @@ ARM_JOINT_NAMES = tuple(f"fr3_joint{i}" for i in range(1, 8))
 GRIPPER_JOINT_NAME = "fr3_gripper"
 JOINT_NAMES = (*ARM_JOINT_NAMES, GRIPPER_JOINT_NAME)
 ARM_DOF = 7
-# Conservative engineering estimates for FR3 streaming safety bounds (not yet
-# empirically optimized across all network topologies; verified functional on
-# local LAN 30 Hz mock VLA and cloud FR3 VLA over 100 Mbps LAN):
-# - DEFAULT_EXPECTED_HZ / MAX_HZ: nominal 30 Hz policy stream, 100 Hz ceiling.
-# - WATCHDOG_MS / MAX_COMMAND_TTL_MS (200 ms): ~6 missed 30 Hz frames; chosen
-#   as a conservative upper bound before C++ ServoTracker::hold() brakes the arm.
-# - MAX_OBS_AGE_MS (300 ms): conservative estimate for observation staleness
-#   (camera + VLA inference + LAN transport).
-# - FUTURE_TOLERANCE_MS (50 ms): conservative clock-skew allowance between
-#   policy host and driver host.
-# - MAX_JOINT_VELOCITY_RAD_S (0.5 rad/s ≈ 28.6 deg/s): conservative 1/3rd of
-#   native kMaxServoSpeed (1.5 rad/s) and well below FR3 hardware joint limits.
 DEFAULT_EXPECTED_HZ = 30.0
 MAX_HZ = 100.0
+# Match the RM75 and Tianyi continuous-control watchdog and observation limits.
 WATCHDOG_MS = 200
 MAX_OBS_AGE_MS = 300
 MAX_COMMAND_TTL_MS = WATCHDOG_MS
+# The producer and driver need synchronized wall clocks.
 FUTURE_TOLERANCE_MS = 50
 STATE_READY_TIMEOUT_S = 2.0
 # Minimum spacing between native SERVO_START re-arms after a failed/rejected session.
 NATIVE_REARM_INTERVAL_S = 1.0
 MAX_CONSECUTIVE_SPIN_ERRORS = 20
 STATE_MAX_AGE_MS = 500
-MAX_JOINT_VELOCITY_RAD_S = 0.5
 # Allow single-step binary gripper open/close transitions from VLA models;
 # physical finger speed is bounded by GRIPPER_SPEED_M_S at the Franka Hand SDK.
 GRIPPER_MAX_VELOCITY = 40.0  # normalized closure units / s
@@ -77,7 +68,7 @@ def build_descriptor(
     joint_names = list(ARM_JOINT_NAMES)
     lower = [lo + JOINT_MARGIN for lo in JOINT_LOWER]
     upper = [hi - JOINT_MARGIN for hi in JOINT_UPPER]
-    max_velocity = [MAX_JOINT_VELOCITY_RAD_S] * ARM_DOF
+    max_velocity = [MAX_JOINT_SPEED_RAD_S] * ARM_DOF
     groups = [
         {"name": "arm", "offset": 0, "count": ARM_DOF, "unit": "rad", "resource": "arm"},
     ]
@@ -87,7 +78,7 @@ def build_descriptor(
         upper.append(1.0)
         max_velocity.append(GRIPPER_MAX_VELOCITY)
         groups.append(
-            {"name": "gripper", "offset": ARM_DOF, "count": 1, "unit": "normalized", "resource": "gripper"}
+            {"name": "gripper", "offset": ARM_DOF, "count": 1, "unit": "normalized", "resource": "arm"}
         )
     period = 1.0 / expected_hz
     max_delta = [speed * period for speed in max_velocity]
@@ -176,8 +167,13 @@ class FrankaServoPlugin:
         # or `thread.join()`, so `stop`/`pause` never queue behind `start`.
         self._lock = threading.RLock()
         self._command_lock = threading.Lock()
+        # Order the final arm pipe write against pause/stop, without waiting on
+        # other command processing or a busy Hand submission.
+        self._arm_target_lock = threading.Lock()
+        self._gripper_target_lock = threading.Lock()
         self._abort_worker: threading.Thread | None = None
         self._stopping = False
+        self._pause_pending = False
         self._card_config: dict = {}
         self._sink: ControlSink | None = None
         self._node = None
@@ -452,7 +448,7 @@ class FrankaServoPlugin:
             self._last_rearm_at = now
             command_id = session.start_servo(
                 self._owner,
-                max_speed_rad_s=MAX_JOINT_VELOCITY_RAD_S,
+                max_speed_rad_s=MAX_JOINT_SPEED_RAD_S,
                 watchdog_s=max(0.05, WATCHDOG_MS / 1000.0),
             )
             try:
@@ -600,23 +596,24 @@ class FrankaServoPlugin:
                 self._uncollected_gripper_ids.append(cmd_id)
 
     def _stop_gripper(self, grip, *, wait_timeout: float = 0.0):
-        with self._lock:
-            self._last_gripper_width_m = None
         if grip is None:
             return
         self._collect_gripper_motions(grip)
         stop_id = None
         try:
-            if hasattr(grip, "stop_gripper"):
-                res = grip.stop_gripper(self._owner)
-                if isinstance(res, dict):
-                    stop_id = res.get("command_id")
-                elif isinstance(res, str):
-                    stop_id = res
-            elif hasattr(grip, "stop_motion"):
-                res = grip.stop_motion(owner=self._owner)
-                if isinstance(res, dict):
-                    stop_id = res.get("command_id")
+            with self._gripper_target_lock:
+                with self._lock:
+                    self._last_gripper_width_m = None
+                if hasattr(grip, "stop_gripper"):
+                    res = grip.stop_gripper(self._owner)
+                    if isinstance(res, dict):
+                        stop_id = res.get("command_id")
+                    elif isinstance(res, str):
+                        stop_id = res
+                elif hasattr(grip, "stop_motion"):
+                    res = grip.stop_motion(owner=self._owner)
+                    if isinstance(res, dict):
+                        stop_id = res.get("command_id")
         except Exception as exc:
             log.warning("[fr3-servo] gripper stop failed: %s", type(exc).__name__)
         if isinstance(stop_id, str) and stop_id:
@@ -759,11 +756,11 @@ class FrankaServoPlugin:
         arm_targets = list(values[:ARM_DOF])
         session, command_id = self._ensure_native_servo(sink)
         if pending_gripper is not None:
-            self._require_active_sink(sink)
-            self._dispatch_gripper(*pending_gripper)
-        self._require_active_sink(sink)
+            with self._gripper_target_lock:
+                self._require_active_sink(sink)
+                self._dispatch_gripper(*pending_gripper)
         try:
-            session.send_servo_target(self._owner, command_id, arm_targets)
+            self._send_arm_target(sink, session, command_id, arm_targets)
         except RuntimeError as exc:
             # If the previous native SERVO_START session ended or rejected
             # between motion() check and send_servo_target(), clear the stale ID
@@ -774,8 +771,7 @@ class FrankaServoPlugin:
                     self._require_active_sink(sink)
                     self._servo_command_id = None
                 session, command_id = self._ensure_native_servo(sink)
-                self._require_active_sink(sink)
-                session.send_servo_target(self._owner, command_id, arm_targets)
+                self._send_arm_target(sink, session, command_id, arm_targets)
             else:
                 raise
         resumed_from = None
@@ -786,6 +782,11 @@ class FrankaServoPlugin:
                 self._hold_reason = None
         if resumed_from is not None:
             self._announce_transition("motion_resumed", f"first_command_after_{resumed_from}")
+
+    def _send_arm_target(self, sink, session, command_id, target):
+        with self._arm_target_lock:
+            self._require_active_sink(sink)
+            session.send_servo_target(self._owner, command_id, target)
 
     def _slow_stop(self):
         with self._lock:
@@ -1119,13 +1120,23 @@ class FrankaServoPlugin:
     def _halt(self, pause: bool):
         if not pause:
             return self._resume()
-        with self._lock:
+        with self._arm_target_lock, self._lock:
             if not self._running:
                 return {"state": "idle", "message": "servo is not running"}
+            if self._pause_pending:
+                return self._info()
+            self._lifecycle_epoch += 1
+            epoch = self._lifecycle_epoch
             self._paused = True
+            self._pause_pending = True
             self._hold_reason = "pause"
         self._announce_transition("held", "pause")
-        self._slow_stop()
+        try:
+            self._slow_stop()
+        finally:
+            with self._lock:
+                if self._lifecycle_epoch == epoch:
+                    self._pause_pending = False
         return self._info()
 
     def _resume(self):
@@ -1135,7 +1146,7 @@ class FrankaServoPlugin:
             with self._lock:
                 if not self._running:
                     return {"state": "idle", "message": "servo is not running"}
-                if self._abort_worker is not None:
+                if self._pause_pending or self._abort_worker is not None:
                     return {"state": "error", "message": "Waiting for native stop confirmation"}
                 if self._spin_error:
                     return {
@@ -1163,7 +1174,7 @@ class FrankaServoPlugin:
         return self._info()
 
     def _stop(self):
-        with self._lock:
+        with self._arm_target_lock, self._lock:
             if self._stopping:
                 return {"state": "stopping"}
             self._stopping = True
@@ -1172,6 +1183,7 @@ class FrankaServoPlugin:
             self._running = False
             self._starting = False
             self._paused = False
+            self._pause_pending = False
             self._spin_error = None
             self._spin_stop.set()
             self._node = None
