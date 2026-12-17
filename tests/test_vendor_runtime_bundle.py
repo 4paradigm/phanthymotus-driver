@@ -1,16 +1,21 @@
-"""Shared DriverBundle accepts ordered plugin collections and mappings."""
+"""Shared vendor bundle and driver lifecycle contracts."""
 
 from __future__ import annotations
 
+import io
+import json
 import sys
 import unittest
 from collections import OrderedDict
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, call, patch, sentinel
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from common import vendor_runtime  # noqa: E402
 from common.vendor_runtime import DriverBundle  # noqa: E402
 
 
@@ -24,6 +29,172 @@ class DriverBundleCollectionTests(unittest.TestCase):
         plugin = object()
         bundle = DriverBundle([plugin])
         self.assertEqual(bundle.plugins, [plugin])
+
+
+class DriverLifecycleTests(unittest.TestCase):
+    def test_bind_before_registration_and_stop_once(self):
+        events, handlers = Mock(), {}
+        server = events.bind.return_value
+
+        def serve():
+            for signum in (vendor_runtime.signal.SIGTERM, vendor_runtime.signal.SIGINT):
+                handlers[signum](signum, None)
+
+        server.serve_forever.side_effect = serve
+        with (patch.multiple(vendor_runtime, load_config=lambda _: {"mcp_port": 9000},
+                             configure_cyclonedds=Mock(), DualDomainROS2=events.ros,
+                             ThreadingHTTPServer=events.bind, start_registration=events.register),
+              patch.object(vendor_runtime.signal, "signal", handlers.__setitem__),
+              patch("threading.Thread", side_effect=lambda target, daemon: SimpleNamespace(start=target)),
+              patch("common.logsafe.install")):
+            vendor_runtime.run_driver(__file__, "driver", "server", lambda *_: [events.plugin])
+        self.assertEqual([c[0] for c in events.mock_calls], [
+            "ros", "ros().start_spin", "plugin.start", "bind", "register", "bind().serve_forever",
+            "plugin.stop", "bind().shutdown", "ros().shutdown",
+        ])
+
+    def test_isolated_driver_skips_core_executor_and_cleans_up_on_server_error(self):
+        events = Mock()
+        config = {"mcp_port": 9000, "ros": {"core_domain_id": None}}
+        events.server.return_value.serve_forever.side_effect = OSError
+        with (patch.multiple(vendor_runtime, load_config=Mock(side_effect=AssertionError),
+                             configure_cyclonedds=Mock(), DualDomainROS2=events.ros,
+                             ThreadingHTTPServer=events.server, start_registration=events.register),
+              patch.object(vendor_runtime.signal, "signal"), patch("common.logsafe.install"),
+              self.assertRaises(OSError)):
+            vendor_runtime.run_driver(__file__, "driver", "server", lambda *_: [events.plugin], config=config)
+        events.ros.assert_called_once_with(0, None)
+        events.plugin.stop.assert_called_once()
+        events.ros.return_value.shutdown.assert_called_once()
+
+    def test_request_while_stopping_is_refused_without_traceback(self):
+        import contextlib
+        import threading
+        import urllib.request
+        from http.server import ThreadingHTTPServer
+
+        def stopping():
+            raise vendor_runtime.DriverStopping("Driver is stopping")
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), vendor_runtime.make_handler(stopping, "server", "driver"))
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).encode()
+        request = urllib.request.Request(f"http://127.0.0.1:{server.server_port}/mcp", body,
+                                         {"Content-Type": "application/json"})
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr), contextlib.redirect_stdout(io.StringIO()):
+            reply = json.loads(urllib.request.urlopen(request, timeout=5).read())
+        self.assertEqual({"code": -32000, "message": "Driver is stopping"}, reply["error"])
+        self.assertNotIn("Traceback", stderr.getvalue())
+
+    def test_shutdown_joins_threads_after_both_contexts(self):
+        events = Mock()
+        ros = object.__new__(vendor_runtime.DualDomainROS2)
+        ros.rclpy, ros.ctx_robot, ros.ctx_core = events, sentinel.robot, sentinel.core
+        ros.executor_robot, ros.executor_core = events.robot, events.core
+        ros._threads = [events.first, events.second]
+        ros.shutdown()
+        self.assertEqual(events.mock_calls, [
+            call.robot.shutdown(), call.core.shutdown(),
+            call.ok(context=sentinel.robot), call.shutdown(context=sentinel.robot),
+            call.ok(context=sentinel.core), call.shutdown(context=sentinel.core),
+            call.first.join(timeout=1), call.second.join(timeout=1),
+        ])
+
+
+class ActionResponseHookTests(unittest.TestCase):
+    def test_hook_reaches_only_plugins_that_define_it(self):
+        class WithHook:
+            def __init__(self):
+                self.seen = []
+
+            def response_sent(self, action_id):
+                self.seen.append(action_id)
+
+        hook, plain = WithHook(), object()
+        DriverBundle([hook, plain]).action_response_sent("aid")
+        self.assertEqual(hook.seen, ["aid"])
+
+    def test_hook_exception_does_not_escape(self):
+        class Bad:
+            def response_sent(self, action_id):
+                raise RuntimeError("boom")
+
+        DriverBundle([Bad()]).action_response_sent("aid")  # must not raise
+
+    def test_empty_action_id_is_ignored(self):
+        class WithHook:
+            def __init__(self):
+                self.seen = []
+
+            def response_sent(self, action_id):
+                self.seen.append(action_id)
+
+        hook = WithHook()
+        DriverBundle([hook]).action_response_sent(None)
+        self.assertEqual(hook.seen, [])
+
+
+class ResponseGateMarkerTests(unittest.TestCase):
+    """Only an admission response may release an async completion gate."""
+
+    def _post(self, result):
+        from common.vendor_runtime import make_handler
+
+        class Bundle:
+            released = []
+
+            def dispatch(self, name, arguments):
+                return dict(result)
+
+            def action_response_sent(self, action_id):
+                self.released.append(action_id)
+
+        bundle = Bundle()
+        handler_type = make_handler(lambda: bundle, "test", "test-driver")
+        handler = handler_type.__new__(handler_type)
+        handler.path = "/mcp"
+        body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                           "params": {"name": "x", "arguments": {}}}).encode()
+        handler.headers = {"Content-Length": str(len(body))}
+        handler.rfile = io.BytesIO(body)
+        handler.wfile = io.BytesIO()
+        handler.send_response = lambda *args, **kwargs: None
+        handler.send_header = lambda *args, **kwargs: None
+        handler.end_headers = lambda: None
+        handler.do_POST()
+        raw = handler.wfile.getvalue().decode()
+        outer = json.loads(raw)
+        inner = json.loads(outer["result"]["content"][0]["text"])
+        return bundle, inner, raw
+
+    def test_an_admitted_action_id_is_returned_after_the_write(self):
+        from common.snapshot_archive import AdmittedAction
+
+        bundle, result, raw = self._post({"ok": True, "action_id": AdmittedAction("aid")})
+        self.assertEqual(bundle.released, ["aid"])
+        self.assertEqual(result["action_id"], "aid")  # the reply holds the plain id
+        self.assertNotIn("response_mark", raw)
+        self.assertEqual(json.loads(raw)["result"]["content"][0]["text"],
+                         '{"ok": true, "action_id": "aid"}')
+
+    def test_a_marked_value_nested_in_the_result_is_found(self):
+        from common.snapshot_archive import AdmittedAction
+
+        bundle, _, _ = self._post({"ok": True, "items": [{"action_id": AdmittedAction("aid")}]})
+        self.assertEqual(bundle.released, ["aid"])
+
+    def test_an_unmarked_response_returns_nothing(self):
+        bundle, _, _ = self._post({"ok": True, "action_id": "aid"})
+        self.assertEqual(bundle.released, [])
+
+    def test_busy_response_does_not_release(self):
+        bundle, result, _ = self._post({"ok": False, "code": "RECORD_IN_PROGRESS",
+                                        "action_id": "aid"})
+        self.assertEqual(bundle.released, [])
+        self.assertEqual(result["action_id"], "aid")
 
 
 if __name__ == "__main__":

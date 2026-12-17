@@ -7,7 +7,7 @@ interactive session.  It answers every pending request with `<id>.result.json`,
 then lingers a few seconds for late requests (longer while a login window is
 open) and exits — nothing listens on the network.
 
-Job: {"action": "list" | "print" | "login", "page_url", "printer", "name", "host"}
+Job: {"action": "list" | "print" | "login", "page_url", "printer", "name", "host", "status"}
 Result: {"ok": true, ...} or {"ok": false, "code", "error"}
 """
 
@@ -21,19 +21,29 @@ import traceback
 from datetime import date
 from pathlib import Path
 
-from visitor_site import (ADMITTED, LEFT, NOT_ADMITTED, SiteError, Visit, VisitorSite,
-                          close_profile_edge, login_window_open, open_for_login)
+from visitor_site import (ADMITTED, LEFT, NOT_ADMITTED, STATUSES, SiteError, Visit, VisitorSite,
+                          close_profile_edge, login_window_open, open_for_login, timings)
 
 
 BASE = Path(__file__).resolve().parent
 DATA = BASE / "data"
 JOBS = DATA / "jobs"
 PROFILE = DATA / "edge-profile"
-IDLE_EXIT_S = 10
+IDLE_EXIT_S = 90
+# Keep a visible print window brief so it does not linger on the front-desk
+# screen, while headless reads stay warm across a guest's list -> print flow.
+VISIBLE_IDLE_EXIT_S = 10
+# Only a young worker stays warm. An old one leaves after a short idle, so the
+# next job starts a fresh one and a login window it opens gets the full wait
+# below instead of being cut off by the task limit.
+WARM_LIFE_S = 2 * 60
 # Edge started from the scheduled task goes down with it, so the worker stays
-# while the login window is open — up to this long (install.ps1's task limit
-# is longer).
+# while the login window is open — up to this long.
 LOGIN_WAIT_S = 15 * 60
+# install.ps1 stops the task after 20 minutes, killing Edge and any print in
+# progress. Leave between jobs while there is still room for the longest one
+# (a print: 150 s by default).
+MAX_LIFE_S = 17 * 60
 
 
 def choose(visits: list[Visit], name: str, host: str) -> Visit:
@@ -66,6 +76,19 @@ class Worker:
             self._site = None
 
     def run(self, job: dict) -> dict:
+        try:
+            return self._run(job)
+        except SiteError as exc:
+            if exc.code == "login_required" and job.get("action") in ("list", "print"):
+                # Open the login window in this same job. Leaving it to a second
+                # job from the robot cost another SSH round trip, scheduled-task
+                # start and process scan before the window appeared.
+                self.close()
+                open_for_login(PROFILE, str(job.get("page_url") or ""))
+                exc.login_window = True
+            raise
+
+    def _run(self, job: dict) -> dict:
         action = job.get("action")
         page_url = str(job.get("page_url") or "")
         today = date.today().isoformat()
@@ -79,7 +102,14 @@ class Worker:
             open_for_login(PROFILE, page_url)
             return {"ok": True}
         if action == "list":
-            visits = [v for v in self.site(page_url).visits(today) if v.status == NOT_ADMITTED]
+            wanted = str(job.get("status") or NOT_ADMITTED).strip() or NOT_ADMITTED
+            all_visits = self.site(page_url).visits(today)
+            if wanted == "all":
+                visits = list(all_visits)
+            elif wanted in STATUSES:
+                visits = [v for v in all_visits if v.status == wanted]
+            else:
+                raise SiteError("bad_args", f"不支持的访客状态筛选：{wanted}")
             visits.sort(key=lambda v: (v.visit_time, v.name))
             return {"ok": True, "date": today, "visits": [v.public() for v in visits]}
         if action == "print":
@@ -100,33 +130,45 @@ def main() -> int:
         os.replace(log, log.with_suffix(".log.1"))
     sys.stdout = sys.stderr = log.open("a", encoding="utf-8", buffering=1)
     worker = Worker()
-    idle_since = time.monotonic()
+    started_at = time.monotonic()
+    idle_since = started_at
     next_login_check = 0.0
     try:
         while True:
-            idle = time.monotonic() - idle_since
-            if idle >= IDLE_EXIT_S and time.monotonic() >= next_login_check:
+            now = time.monotonic()
+            age = now - started_at
+            if age >= MAX_LIFE_S:
+                break
+            idle = now - idle_since
+            visible_site = worker._site is not None and not worker._site._headless
+            idle_limit = VISIBLE_IDLE_EXIT_S if visible_site or age >= WARM_LIFE_S else IDLE_EXIT_S
+            if idle >= idle_limit and now >= next_login_check:
                 if idle >= LOGIN_WAIT_S or not login_window_open(PROFILE):
                     break
-                next_login_check = time.monotonic() + 5
+                next_login_check = now + 5
             pending = sorted(JOBS.glob("*.request.json"), key=lambda p: p.stat().st_mtime)
             if not pending:
-                time.sleep(0.1)
+                time.sleep(0.05)
                 continue
             request = pending[0]
             job_id = request.name.removesuffix(".request.json")
             job: dict = {}
+            started = time.monotonic()
+            timings.reset()
             try:
                 job = json.loads(request.read_text(encoding="utf-8-sig"))
                 result = worker.run(job)
             except SiteError as exc:
                 result = {"ok": False, "code": exc.code, "error": str(exc)}
+                if getattr(exc, "login_window", False):
+                    result["login_window"] = True
             except Exception as exc:
                 traceback.print_exc()
                 result = {"ok": False, "code": "automation_error", "error": str(exc)[:300]}
             finally:
                 request.unlink(missing_ok=True)
-            print(f"{time.strftime('%F %T')} {job_id[:8]} {job.get('action')} ok={result['ok']} {result.get('code', '')}")
+            print(f"{time.strftime('%F %T')} {job_id[:8]} {job.get('action')} ok={result['ok']} "
+                  f"{result.get('code', '')} {time.monotonic() - started:.1f}s {timings.report()}")
             out = JOBS / f"{job_id}.result.json"
             tmp = out.with_suffix(".tmp")
             tmp.write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
