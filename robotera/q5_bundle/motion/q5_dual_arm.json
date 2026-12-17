@@ -1,0 +1,87 @@
+{
+  "schema": "motus.q5-calibration.v1",
+  "profile_id": "robotera_q5_dual_arm_relative_v1",
+  "version": "q5-dual-arm-v1",
+  "arm_joint_names": [
+    "left_shoulder_pitch_joint",
+    "left_shoulder_roll_joint",
+    "left_arm_yaw_joint",
+    "left_elbow_pitch_joint",
+    "left_elbow_yaw_joint",
+    "left_wrist_pitch_joint",
+    "left_wrist_roll_joint",
+    "right_shoulder_pitch_joint",
+    "right_shoulder_roll_joint",
+    "right_arm_yaw_joint",
+    "right_elbow_pitch_joint",
+    "right_elbow_yaw_joint",
+    "right_wrist_pitch_joint",
+    "right_wrist_roll_joint"
+  ],
+  "urdf_path": "../resource/q5_model.urdf",
+  "urdf_sha256": "f2a745f84b0fbfa586b9ad7859ab16fe05a7d30762184781a25ddce066768bd7",
+  "torso_frame": "waist_yaw_link",
+  "joint_velocity_rad_s": 1.0,
+  "palm_frames": {
+    "left": {
+      "position": [0.0, 0.0, 0.0],
+      "orientation": [0.0, 0.0, 0.0, 1.0]
+    },
+    "right": {
+      "position": [0.0, 0.0, 0.0],
+      "orientation": [0.0, 0.0, 0.0, 1.0]
+    }
+  },
+  "controller_to_palm": {
+    "left": {
+      "position": [0.0, 0.0, 0.0],
+      "orientation": [0.0, 0.0, 0.0, 1.0]
+    },
+    "right": {
+      "position": [0.0, 0.0, 0.0],
+      "orientation": [0.0, 0.0, 0.0, 1.0]
+    }
+  },
+  "runtime_baseline": "fresh_low_state",
+  "locked_joint_names": [
+    "ankle_joint",
+    "knee_joint",
+    "hip_joint",
+    "waist_yaw_joint",
+    "neck_yaw_joint",
+    "neck_pitch_joint"
+  ],
+  "locked_joint_defaults": {
+    "left_drv_hang_joint": 0.0,
+    "right_drv_hang_joint": 0.0,
+    "left_drv_wheel_joint": 0.0,
+    "right_drv_wheel_joint": 0.0,
+    "left_hand_thumb_bend_joint": 0.0,
+    "left_hand_thumb_rota_joint1": 0.0,
+    "left_hand_thumb_rota_joint2": 0.0,
+    "left_hand_index_rota_joint1": 0.0,
+    "left_hand_index_rota_joint2": 0.0,
+    "left_hand_mid_joint1": 0.0,
+    "left_hand_mid_joint2": 0.0,
+    "left_hand_ring_joint1": 0.0,
+    "left_hand_ring_joint2": 0.0,
+    "left_hand_pinky_joint1": 0.0,
+    "left_hand_pinky_joint2": 0.0,
+    "right_hand_thumb_bend_joint": 0.0,
+    "right_hand_thumb_rota_joint1": 0.0,
+    "right_hand_thumb_rota_joint2": 0.0,
+    "right_hand_index_rota_joint1": 0.0,
+    "right_hand_index_rota_joint2": 0.0,
+    "right_hand_mid_joint1": 0.0,
+    "right_hand_mid_joint2": 0.0,
+    "right_hand_ring_joint1": 0.0,
+    "right_hand_ring_joint2": 0.0,
+    "right_hand_pinky_joint1": 0.0,
+    "right_hand_pinky_joint2": 0.0
+  },
+  "provenance": {
+    "geometry": "Bundled RobotEra Q5 (wr1) URDF; absolute TCP is the URDF hand_ee link, 0.103 m beyond wrist_roll.",
+    "scope": "Dual arms only. Waist, legs, neck, suspension and both hands are locked; no hand teleoperation.",
+    "baseline": "Body joints come from a fresh /joint_states sample at every teleop session; hands are locked at 0 rad."
+  }
+}

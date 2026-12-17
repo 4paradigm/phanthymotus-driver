@@ -21,6 +21,7 @@ RUN . /opt/ros/humble/setup.sh && \
     colcon build --packages-select xbot_common_interfaces audio_msgs
 
 FROM ${ROS_BASE_IMAGE}
+ARG PYPI_MIRROR=https://pypi.org/simple/
 
 ENV ROS_DOMAIN_ID=211
 ENV RMW_IMPLEMENTATION=rmw_cyclonedds_cpp
@@ -35,6 +36,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     openssh-client \
     sshpass \
     python3-yaml \
+    python3-pip \
     ros-humble-rmw-cyclonedds-cpp \
     ros-humble-rmw-fastrtps-cpp \
     ros-humble-geometry-msgs \
@@ -44,6 +46,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ros-humble-diagnostic-msgs \
     ros-humble-action-msgs \
     && rm -rf /var/lib/apt/lists/*
+
+COPY requirements.txt /work/requirements.txt
+RUN python3 -m pip install --no-cache-dir -i ${PYPI_MIRROR} -r /work/requirements.txt
+
+# PyPI's pin wheel omits CasADi bindings; use the verified ARM64 artifact that
+# the G1 image already ships.
+ARG PIN_WHEEL_URL=https://agi-phanthy-dev-1252788780.cos.ap-beijing.myqcloud.com/public/pinocchio/pin-4.1.0-0-cp310-cp310-manylinux_2_35_aarch64.whl
+ARG PIN_WHEEL_SHA256=bde8d1726200b93ee2fd291128ccc97d32123db6e1b49dfaa4b311cbfcaa28ef
+RUN python3 -m pip install --no-cache-dir --no-deps "${PIN_WHEEL_URL}#sha256=${PIN_WHEEL_SHA256}"
 
 WORKDIR /work
 COPY --from=interface-builder /q5_ws/install /q5_ws/install
@@ -90,6 +101,9 @@ COPY q5_media_bridge.py /work/q5_media_bridge.py
 COPY q5_camera_worker.py /work/q5_camera_worker.py
 COPY odom.py /work/odom.py
 COPY teleop_state.py /work/teleop_state.py
+COPY arm_stream.py motion_control.py teleop_control.py teleop_bus.py teleop_host.py teleop_child.py teleop_rpc.py trajectory.py trajectory_control.py playback_speed.py ros_spin.py /work/
+COPY motion/ /work/motion/
+RUN python3 -c 'import numpy, casadi, pinocchio; from pinocchio import casadi as cpin; assert numpy.__version__ == "2.2.6"; assert casadi.__version__ == "3.8.1"; assert pinocchio.__version__ == "4.1.0"; cpin.Model(pinocchio.buildSampleModelManipulator())'
 COPY robot_status.py /work/robot_status.py
 COPY config.yaml /work/config.yaml
 COPY resource/q5_model.urdf /work/resource/q5_model.urdf
