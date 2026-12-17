@@ -13,7 +13,7 @@ host_runtime:
   # One durable attempt per controller host boot, after initialization/pause.
   # Requires verified fresh neutral G12, no operator action/map/task, and AUTO.
   # Container restarts and software stops never replay this handoff.
-  remote_ready_on_first_boot: true
+  remote_ready_on_first_boot: false
 provisioning:
   enabled: true
   master: http://192.168.26.1:11311
