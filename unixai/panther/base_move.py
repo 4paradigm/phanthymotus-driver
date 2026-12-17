@@ -1,16 +1,18 @@
 """Distance- and angle-bounded Panther base moves via vendor Nav2 behaviors.
 
-The card does not drive the wheels itself. It sends one goal to the vendor
-behavior server that is already running on the robot:
+The card sends one goal to the vendor behavior server that is already
+running on the robot:
 
 - ``move_by`` forward  -> ``/drive_on_heading`` (nav2_msgs/DriveOnHeading)
 - ``move_by`` backward -> ``/backup`` (nav2_msgs/BackUp)
 - ``rotate``           -> ``/spin`` (nav2_msgs/Spin)
 
 Nav2 stops on distance/angle reached, its own collision check of the local
-costmap, or the goal's time allowance. Its terminal status is the card's
-completion; this module only validates bounds, shares the chassis gate with
-the other base cards and reports what odometry measured.
+costmap, or the goal's time allowance. The base then coasts past the target
+(about 5 cm / 20 deg on Panther). After a goal Nav2 reports as reached, the
+card waits for the base to stop and creeps back toward the target at low speed
+on ``/cmd_vel``, closed loop on ``/odom`` (fine correction). It only ever moves
+back over ground the base has just covered; it never extends a move.
 """
 
 from __future__ import annotations
@@ -29,6 +31,7 @@ COMPLETION_MARGIN_S = 5.0   # watchdog tick + completion POST
 SETTLE_TICK_S = 0.05        # /odom poll period while the base coasts to a stop
 SETTLE_SPEED_MPS = 0.01     # below both rates the base counts as still
 SETTLE_RATE_DEG_S = 1.0
+TRIM_RATE_WINDOW_S = 0.15   # /odom span used to estimate the creep speed
 
 
 def _yaw(q) -> float:
@@ -80,17 +83,38 @@ class BaseMovePlugin:
         # settle_timeout_s, so the reported odometry is where the base stopped.
         self.settle_timeout = float(config.get("settle_timeout_s", 3.0))
         self.settle_still = float(config.get("settle_still_s", 0.3))
+        # Fine correction after a reached goal: creep back at trim speed and
+        # release the command trim_lead_s (the measured coast time) early.
+        self.trim_enabled = bool(config.get("trim_enabled", True)) and self.settle_timeout > 0
+        self.trim_tol_m = float(config.get("trim_tolerance_m", 0.01))
+        self.trim_tol_rad = math.radians(float(config.get("trim_tolerance_deg", 1.5)))
+        self.trim_speed_mps = min(float(config.get("trim_speed_mps", 0.03)), float(drive["max_linear_mps"]))
+        self.trim_speed_rad = math.radians(min(float(config.get("trim_speed_deg_s", 8.0)),
+                                               float(drive["max_angular_deg_s"])))
+        self.trim_lead = float(config.get("trim_lead_s", 0.35))
+        self.trim_max_m = float(config.get("trim_max_m", 0.15))
+        self.trim_max_rad = math.radians(float(config.get("trim_max_deg", 45.0)))
+        self.trim_passes = int(config.get("trim_passes", 2))
+        self.trim_pass_timeout = float(config.get("trim_pass_timeout_s", 8.0))
+        self.trim_stop_repeats = max(1, int(drive.get("stop_repetitions", 5)))
+        trim_budget = (self.trim_passes * (self.trim_pass_timeout + self.settle_timeout + 0.5)
+                       if self.trim_enabled else 0.0)
         # Agent Core must wait at least as long as the slowest terminal path:
         # allowance <= max_time, driver cancel CANCEL_AFTER_S later, then
-        # result_grace (or accept_timeout if Nav2 never accepts), then settling,
+        # result_grace (or accept_timeout if Nav2 never accepts), then settling
+        # and the fine-correction passes (each creep, zero stop and settle),
         # plus a margin for the 0.5 s watchdog tick and posting the completion.
         self.completion_timeout = (max(self.max_time + CANCEL_AFTER_S + self.result_grace,
                                        self.accept_timeout)
-                                   + self.settle_timeout + COMPLETION_MARGIN_S)
+                                   + self.settle_timeout + trim_budget + COMPLETION_MARGIN_S)
         if not (0 < self.min_distance < self.max_distance and 0 < self.default_speed <= self.max_speed
                 and 0 < self.min_angle < self.max_angle and self.max_spin > 0
                 and self.accept_timeout > 0 and self.result_grace > 0
                 and self.settle_timeout >= 0 and self.settle_still > 0
+                and self.trim_tol_m > 0 and self.trim_tol_rad > 0 and self.trim_speed_mps > 0
+                and self.trim_speed_rad > 0 and self.trim_lead >= 0 and self.trim_passes >= 0
+                and self.trim_max_m > self.trim_tol_m and self.trim_max_rad > self.trim_tol_rad
+                and self.trim_pass_timeout > 0
                 and self.max_time > self.allowance_margin):
             raise ValueError("base_move bounds are inconsistent")
         self.lock = threading.RLock()
@@ -185,7 +209,8 @@ class BaseMovePlugin:
     def stop(self):
         result = self.cancel()
         if result["state"] not in ("idle",):
-            deadline = time.monotonic() + 3.0 + self.settle_timeout
+            # A cancel ends a correction creep at the next tick; it still waits to stop.
+            deadline = time.monotonic() + 4.0 + 2 * self.settle_timeout
             while self.goal is not None and time.monotonic() < deadline:
                 time.sleep(0.05)
             if self.goal is not None:
@@ -434,8 +459,20 @@ class BaseMovePlugin:
             self._finish(record, status, message)
 
     def _settle(self, record, status, message):
-        """Hold the chassis until /odom shows the base still, then finish."""
-        settled, still_since, last = False, None, None
+        """Hold the chassis until /odom shows the base still, correct, then finish."""
+        settled = self._wait_still()
+        if settled and status == "completed" and self.trim_enabled:
+            trim = self._trim(record)
+            settled = trim.pop("settled")
+            record["fine_correction"] = trim
+            if trim["reason"] == "cancelled":
+                status, message = "cancelled", "cancelled during fine correction"
+        record["settled"] = settled
+        self._finish(record, status, message)
+
+    def _wait_still(self) -> bool:
+        """True once /odom has been still for settle_still_s, within settle_timeout_s."""
+        still_since, last = None, None
         try:
             for _ in range(max(1, math.ceil(self.settle_timeout / SETTLE_TICK_S))):
                 msg, received = self.device._get("odom")
@@ -450,14 +487,122 @@ class BaseMovePlugin:
                         else:
                             still_since = None
                         if still_since is not None and received - still_since >= self.settle_still:
-                            settled = True
-                            break
+                            return True
                     last = (pose, received)
                 self._sleep(SETTLE_TICK_S)
         except Exception:
-            settled = False
-        record["settled"] = settled
-        self._finish(record, status, message)
+            pass
+        return False
+
+    @staticmethod
+    def _remaining(record, pose) -> float:
+        """Signed metres (or radians) still to go toward the target from ``pose``."""
+        start = record["start_pose"]
+        if record["kind"] == "spin":
+            return _wrap(start[2] + math.radians(record["target"]["angle_deg"]) - pose[2])
+        dx, dy = pose[0] - start[0], pose[1] - start[1]
+        return record["target"]["distance_m"] - (dx * math.cos(start[2]) + dy * math.sin(start[2]))
+
+    def _trim(self, record) -> dict:
+        """Creep back over the coast, closed loop on /odom, at most trim_passes times.
+
+        Only an overshoot is corrected, so the base only re-enters ground it has
+        just covered; a target not reached is left to the caller.
+        """
+        spin = record["kind"] == "spin"
+        tol, limit = (self.trim_tol_rad, self.trim_max_rad) if spin else (self.trim_tol_m, self.trim_max_m)
+        sign = math.copysign(1.0, record["target"]["angle_deg" if spin else "distance_m"])
+        passes, settled, reason = 0, True, "within_tolerance"
+        while True:
+            pose = self._odom_pose()
+            if record.get("stop_requested"):
+                reason = "cancelled"
+                break
+            if pose is None:
+                reason, settled = "odom_unavailable", False
+                break
+            remaining = self._remaining(record, pose)
+            if abs(remaining) <= tol:
+                break
+            if remaining * sign > 0:
+                reason = "short_of_target"
+                break
+            if abs(remaining) > limit:
+                reason = "overshoot_too_large"
+                break
+            if passes >= self.trim_passes:
+                reason = "passes_exhausted"
+                break
+            passes += 1
+            with self.lock:
+                if record.get("stop_requested"):
+                    reason = "cancelled"
+                    break
+                record["state"] = "trimming"
+            outcome = self._creep(record, spin)
+            settled = self._wait_still()
+            if outcome != "done":
+                reason = outcome
+                break
+            if not settled:
+                reason = "not_settled"
+                break
+        pose = self._odom_pose()
+        result = {"passes": passes, "reason": reason, "settled": settled}
+        if pose is not None:
+            error = -self._remaining(record, pose)  # + means past the target
+            result["error_deg" if spin else "error_m"] = round(math.degrees(error), 2) if spin else round(error, 3)
+        return result
+
+    def _creep(self, record, spin) -> str:
+        """One correction pass on the base command topic; always ends with zero commands."""
+        device = self.device
+        try:
+            device._select_drive_topic()
+            publisher = device._drive_pub
+        except Exception:
+            return "base_topic_unavailable"
+        twist = device._twist_type
+        speed = self.trim_speed_rad if spin else self.trim_speed_mps
+        direction, history, outcome = None, [], "timeout"
+        try:
+            for _ in range(max(1, math.ceil(self.trim_pass_timeout / SETTLE_TICK_S))):
+                if record.get("stop_requested"):
+                    outcome = "cancelled"
+                    break
+                msg, received = device._get("odom")
+                if msg is None or not fresh(received, 1.0):
+                    outcome = "odom_unavailable"
+                    break
+                remaining = self._remaining(record, self._pose(msg))
+                if direction is None:
+                    direction = math.copysign(1.0, remaining)
+                if not history or received > history[-1][0]:
+                    history.append((received, remaining))
+                older = [h for h in history if received - h[0] >= TRIM_RATE_WINDOW_S]
+                closing = ((older[-1][1] - remaining) * direction / (received - older[-1][0])
+                           if older else 0.0)
+                # Release early by the coast the base will still make at this speed.
+                if remaining * direction <= max(closing, 0.0) * self.trim_lead:
+                    outcome = "done"
+                    break
+                if not device._drive_publisher_matched(publisher):
+                    outcome = "base_topic_lost"
+                    break
+                command = twist()
+                if spin:
+                    command.angular.z = direction * speed
+                else:
+                    command.linear.x = direction * speed
+                with device._drive_lock:
+                    publisher.publish(command)
+                self._sleep(SETTLE_TICK_S)
+        finally:
+            for _ in range(self.trim_stop_repeats):
+                with device._drive_lock:
+                    publisher.publish(twist())
+                self._sleep(SETTLE_TICK_S)
+        return outcome
 
     def _measured(self, record):
         end = self._odom_pose()
@@ -485,6 +630,8 @@ class BaseMovePlugin:
                   **self._measured(record), **(extra or {})}
         if "settled" in record:
             result["settled"] = record["settled"]
+        if "fine_correction" in record:
+            result["fine_correction"] = record["fine_correction"]
         if traveled is not None:
             key = "nav2_turned_deg" if record["kind"] == "spin" else "nav2_distance_m"
             result[key] = round(math.degrees(traveled) if record["kind"] == "spin" else traveled, 3)
@@ -501,9 +648,11 @@ class BaseMovePlugin:
             record = self.goal
             if record is None:
                 return {"state": "idle"}
-            if record["state"] == "settling":
-                # Nav2 has already ended the goal; the base is coasting to a stop.
-                return {"state": "settling", "action_id": record["action_id"]}
+            if record["state"] in ("settling", "trimming"):
+                # Nav2 has already ended the goal. Skip or end the fine
+                # correction; the card sends zero velocity and waits for the stop.
+                record["stop_requested"] = True
+                return {"state": record["state"], "action_id": record["action_id"]}
             record["state"] = "canceling"
             handle = record.get("handle")
         if handle is not None and handle.accepted:
@@ -517,7 +666,7 @@ class BaseMovePlugin:
         now = time.monotonic()
         with self.lock:
             record = self.goal
-            if record is None or record["state"] == "settling":
+            if record is None or record["state"] in ("settling", "trimming"):
                 return
             handle = record.get("handle")
             if handle is None and now > record["accept_deadline"]:

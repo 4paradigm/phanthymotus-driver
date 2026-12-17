@@ -135,9 +135,30 @@ def odom(x=0.0, y=0.0, yaw=0.0):
         position=SimpleNamespace(x=x, y=y), orientation=q)))
 
 
+class Twist:
+    def __init__(self):
+        self.linear = SimpleNamespace(x=0.0, y=0.0, z=0.0)
+        self.angular = SimpleNamespace(x=0.0, y=0.0, z=0.0)
+
+
+class Publisher:
+    def __init__(self):
+        self.sent, self.matched = [], True
+
+    def publish(self, msg):
+        self.sent.append((msg.linear.x, msg.angular.z))
+
+    def get_subscription_count(self):
+        return 1 if self.matched else 0
+
+
 class FakeDevice:
     def __init__(self):
-        self._cfg = {"plugins": {"base_drive": {"max_linear_mps": 0.5, "max_angular_deg_s": 45.0}}}
+        self._cfg = {"plugins": {"base_drive": {"max_linear_mps": 0.5, "max_angular_deg_s": 45.0,
+                                                "stop_repetitions": 5}}}
+        self._drive_lock = threading.Lock()
+        self._twist_type = Twist
+        self._drive_pub = Publisher()
         self._base_gate = threading.RLock()
         self._base_servo = None
         self.odom = odom()
@@ -162,6 +183,13 @@ class FakeDevice:
     def base_check_available(self, owner):
         self.checked.append(owner)
 
+    def _select_drive_topic(self):
+        return "/cmd_vel", {"/cmd_vel": 1}
+
+    @staticmethod
+    def _drive_publisher_matched(publisher):
+        return publisher.get_subscription_count() > 0
+
 
 def config():
     return yaml.safe_load((DRIVER / "config.yaml").read_text())["plugins"]["base_move"]
@@ -178,6 +206,8 @@ class BaseMoveTest(unittest.TestCase):
         self.card._spawn = lambda fn: fn()
         self.coast = []
         self.card._sleep = self._tick
+        self.plant = None  # set to a lag queue to simulate the base under /cmd_vel
+        self.seen = 0
 
     def _tick(self, _seconds):
         hook = self.coast.pop(0) if self.coast else None
@@ -185,7 +215,34 @@ class BaseMoveTest(unittest.TestCase):
             hook()
         elif hook is not None:
             self.device.odom = hook
+        if self.plant is not None:
+            self._drive_plant()
         self.device.odom_time += base_move.SETTLE_TICK_S
+
+    def _drive_plant(self):
+        """Base follows /cmd_vel 0.35 s late, as measured on Panther, and stops without commands."""
+        sent = self.device._drive_pub.sent
+        command = sent[-1] if len(sent) > self.seen else (0.0, 0.0)
+        self.seen = len(sent)
+        self.plant.append(command)
+        vx, wz = self.plant.pop(0)
+        x, y, yaw = base_move.BaseMovePlugin._pose(self.device.odom)
+        dt = base_move.SETTLE_TICK_S
+        self.device.odom = odom(x + vx * math.cos(yaw) * dt, y + vx * math.sin(yaw) * dt, yaw + wz * dt)
+
+    def finish_at(self, kind, pose, status=4, **dispatch):
+        """Run one goal to Nav2's terminal status with the base left at ``pose``."""
+        with fake_ros(spin_speed=1.0):
+            action = "rotate" if kind == "spin" else "move_by"
+            r = self.card.dispatch(action, dispatch)
+            self.assertEqual(r["state"], "accepted", r)
+            handle = Handle()
+            self.sent(kind)[-1][2].set(handle)
+            self.device.odom = pose
+            self.plant = [(0.0, 0.0)] * 7
+            handle.result_future.set(SimpleNamespace(status=status))
+        (_id, status, result, _tool), = self.notes
+        return status, result
 
     def sent(self, kind):
         return self.card.clients[kind].sent
@@ -317,6 +374,7 @@ class BaseMoveTest(unittest.TestCase):
     def test_result_waits_until_the_base_stops_and_reports_that_pose(self):
         # Measured on Panther: the base coasts about 5 cm after Nav2 succeeds.
         held = []
+        self.card.trim_enabled = False
         self.coast = [lambda: held.append((self.card.goal or {}).get("state")),
                       odom(x=0.53), odom(x=0.55)]
         with fake_ros():
@@ -358,6 +416,87 @@ class BaseMoveTest(unittest.TestCase):
         self.assertEqual(answers, [{"state": "settling", "action_id": r["action_id"]}])
         self.assertEqual(handle.cancels, 0)
         self.assertEqual(self.notes[0][1], "error")
+
+    def test_fine_correction_turns_back_a_spin_overshoot(self):
+        # Measured 2026-12-17: -90 deg asked, the base stopped at -113.6 deg.
+        held = []
+        self.coast = [None] * 10 + [lambda: held.append(self.card.goal["state"])]
+        status, result = self.finish_at("spin", odom(yaw=math.radians(-113.6)), angle_deg=-90)
+        self.assertEqual(status, "completed")
+        trim = result["fine_correction"]
+        self.assertEqual((trim["reason"], trim["passes"]), ("within_tolerance", 1))
+        self.assertLessEqual(abs(trim["error_deg"]), 1.5)
+        self.assertAlmostEqual(result["odom_turn_deg"], -90, delta=1.5)
+        self.assertTrue(result["settled"])
+        self.assertEqual(held, ["trimming"])
+        sent = self.device._drive_pub.sent
+        turning = [wz for _vx, wz in sent if wz]
+        self.assertTrue(turning)
+        self.assertTrue(all(wz == math.radians(8.0) for wz in turning))  # left, back toward -90
+        self.assertEqual(sent[-5:], [(0.0, 0.0)] * 5)
+        self.assertTrue(all(vx == 0.0 for vx, _wz in sent))
+
+    def test_fine_correction_backs_out_a_forward_coast(self):
+        status, result = self.finish_at("drive_on_heading", odom(x=0.341), distance_m=0.3)
+        self.assertEqual(status, "completed")
+        self.assertEqual(result["fine_correction"]["reason"], "within_tolerance")
+        self.assertAlmostEqual(result["odom_distance_m"], 0.3, delta=0.01)
+        moving = [vx for vx, _wz in self.device._drive_pub.sent if vx]
+        self.assertTrue(moving and all(vx == -0.03 for vx in moving))
+
+    def test_fine_correction_backup_overshoot_creeps_forward(self):
+        status, result = self.finish_at("backup", odom(x=-0.35), distance_m=-0.3)
+        self.assertEqual(status, "completed")
+        self.assertAlmostEqual(result["odom_distance_m"], -0.3, delta=0.01)
+        moving = [vx for vx, _wz in self.device._drive_pub.sent if vx]
+        self.assertTrue(moving and all(vx == 0.03 for vx in moving))
+
+    def test_fine_correction_never_extends_a_move(self):
+        for pose, reason in ((odom(x=0.27), "short_of_target"), (odom(x=0.305), "within_tolerance"),
+                             (odom(x=0.5), "overshoot_too_large")):
+            self.notes.clear()
+            self.card.goal = None
+            self.device.odom = odom()
+            status, result = self.finish_at("drive_on_heading", pose, distance_m=0.3)
+            self.assertEqual((status, result["fine_correction"]["passes"]), ("completed", 0))
+            self.assertEqual(result["fine_correction"]["reason"], reason)
+        self.assertEqual(self.device._drive_pub.sent, [])
+
+    def test_no_fine_correction_after_abort_or_when_disabled(self):
+        status, result = self.finish_at("drive_on_heading", odom(x=0.4), status=6, distance_m=0.3)
+        self.assertEqual(status, "error")
+        self.assertNotIn("fine_correction", result)
+        self.notes.clear()
+        self.card.goal = None
+        self.card.trim_enabled = False
+        self.device.odom = odom()
+        status, result = self.finish_at("drive_on_heading", odom(x=0.34), distance_m=0.3)
+        self.assertEqual(status, "completed")
+        self.assertNotIn("fine_correction", result)
+        self.assertEqual(self.device._drive_pub.sent, [])
+
+    def test_cancel_during_fine_correction_stops_and_reports_cancelled(self):
+        answers = []
+        self.coast = [None] * 12 + [lambda: answers.append(self.card.dispatch("cancel", {}))]
+        status, result = self.finish_at("spin", odom(yaw=math.radians(-113.6)), angle_deg=-90)
+        self.assertEqual(answers[0]["state"], "trimming")
+        self.assertEqual(status, "cancelled")
+        self.assertEqual(result["fine_correction"]["reason"], "cancelled")
+        self.assertEqual(self.device._drive_pub.sent[-5:], [(0.0, 0.0)] * 5)
+        self.assertIsNone(self.card.goal)
+
+    def test_cancel_while_settling_skips_the_correction(self):
+        self.coast = [lambda: self.card.dispatch("cancel", {})]
+        status, result = self.finish_at("drive_on_heading", odom(x=0.34), distance_m=0.3)
+        self.assertEqual((status, result["fine_correction"]["reason"]), ("cancelled", "cancelled"))
+        self.assertEqual(self.device._drive_pub.sent, [])
+
+    def test_lost_base_topic_ends_the_correction_with_zeros(self):
+        self.coast = [None] * 12 + [lambda: setattr(self.device._drive_pub, "matched", False)]
+        status, result = self.finish_at("spin", odom(yaw=math.radians(-113.6)), angle_deg=-90)
+        self.assertEqual(status, "completed")
+        self.assertEqual(result["fine_correction"]["reason"], "base_topic_lost")
+        self.assertEqual(self.device._drive_pub.sent[-5:], [(0.0, 0.0)] * 5)
 
     def test_cancel_before_acceptance_cancels_once_accepted(self):
         with fake_ros():
@@ -431,8 +570,9 @@ class BaseMoveTest(unittest.TestCase):
 
     def test_completion_timeout_covers_the_slowest_terminal_path(self):
         schema_timeout = self.card.get_tool()["inputSchema"]["x-completion"]["timeout"]
-        # 60 s allowance + 10 s driver cancel + 10 s result grace + 3 s settle, plus margin.
-        self.assertEqual(schema_timeout, 88.0)
+        # 60 s allowance + 10 s driver cancel + 10 s result grace + 3 s settle,
+        # two fine-correction passes of 8 + 3 + 0.5 s, plus margin.
+        self.assertEqual(schema_timeout, 111.0)
         with fake_ros():
             # Longest move the card accepts: allowance exactly max_time_s.
             distance = self.card.max_distance
@@ -445,7 +585,8 @@ class BaseMoveTest(unittest.TestCase):
             self.sent("drive_on_heading")[0][2].set(Handle())
             # Last moment the watchdog can still be waiting, relative to the start.
             give_up_after = record["deadline"] + self.card.result_grace - record["started"]
-        self.assertLessEqual(give_up_after + self.card.settle_timeout + 0.5, schema_timeout - 1.0)
+        trim = self.card.trim_passes * (self.card.trim_pass_timeout + self.card.settle_timeout + 0.5)
+        self.assertLessEqual(give_up_after + self.card.settle_timeout + trim + 0.5, schema_timeout - 1.0)
         # Even when Nav2 never accepts and accept_timeout_s is set very long.
         card = base_move.BaseMovePlugin(self.device, dict(config(), accept_timeout_s=200.0),
                                         self.executor, notify=lambda *a: None)
