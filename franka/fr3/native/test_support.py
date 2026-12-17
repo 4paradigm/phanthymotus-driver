@@ -118,13 +118,21 @@ class PipeFactory:
 
 
 class PipeSessionCase(unittest.TestCase):
+    def wait_connected(self, session):
+        # Starting a Python subprocess on an emulated runner can take longer
+        # than the deadlines used to exercise stop and stale state handling.
+        try:
+            eventually(lambda: session.snapshot()["connected"], timeout=6)
+        except AssertionError as exc:
+            self.fail(f"{exc}: {session.snapshot()}")
+
     def session(self, mode="hold", **options):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         path = str(Path(directory.name) / "commands.log")
         Path(path).touch()
         factory = PipeFactory(path, mode, self.backend, self.split_commands)
-        defaults = dict(connect_timeout=.3, stale_after=.15, retry_delay=.1,
+        defaults = dict(connect_timeout=5, stale_after=.15, retry_delay=.1,
                         retry_max=.2, stop_timeout=.1, motion_stop_timeout=.4)
         defaults.update(options)
         manager = self.hardware.SessionManager(
@@ -132,5 +140,5 @@ class PipeSessionCase(unittest.TestCase):
         self.addCleanup(manager.close)
         owner = (self.owner_tool, "first")
         session = manager.acquire("172.16.0.3", owner)
-        eventually(lambda: session.snapshot()["connected"])
+        self.wait_connected(session)
         return manager, session, factory, owner
