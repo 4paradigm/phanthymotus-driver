@@ -24,6 +24,11 @@ from collections import deque
 from collections.abc import Callable
 from dataclasses import asdict
 from pathlib import Path
+import sys
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+if (_REPO_ROOT / "common").is_dir() and str(_REPO_ROOT) not in sys.path:
+    sys.path.append(str(_REPO_ROOT))
 from uuid import uuid4
 
 import numpy as np
@@ -555,6 +560,44 @@ class StatePlugin:
             for name, (relative_topic, _) in self._DERIVED_STREAMS.items()
         }
         self._urdf_path = Path(__file__).parent / "resource" / "serial_t800.urdf"
+
+    def _load_camera_specs(self) -> None:
+        try:
+            import camera_specs
+        except Exception:
+            return
+        left, right = camera_specs.load_odin2_calibration(self._calib_path)
+        if isinstance(self._intrinsics_cfg.get("left"), dict):
+            left = camera_specs.Intrinsics.from_dict(
+                self._intrinsics_cfg["left"],
+                default_frame_id=camera_specs.LEFT_OPTICAL_FRAME,
+            )
+        if isinstance(self._intrinsics_cfg.get("right"), dict):
+            right = camera_specs.Intrinsics.from_dict(
+                self._intrinsics_cfg["right"],
+                default_frame_id=camera_specs.RIGHT_OPTICAL_FRAME,
+            )
+        self._left_intrinsics = left
+        self._right_intrinsics = right
+
+    def _camera_info_for(self, tool_name: str) -> list[dict]:
+        import camera_specs
+
+        if tool_name == "camera":
+            return camera_specs.declare_camera(
+                self._cam_left_topic,
+                self._cam_right_topic,
+                left_intrinsics=self._left_intrinsics,
+                right_intrinsics=self._right_intrinsics,
+            )
+        if tool_name == "depth":
+            return camera_specs.declare_depth(
+                self._depth_topic,
+                body_mount_topic=self._body_mount_topic,
+                intrinsics=self._left_intrinsics,
+                mount_cfg=self._mount_cfg,
+            )
+        return []
 
     def get_tools(self) -> list[dict]:
         tools = [
@@ -1576,6 +1619,7 @@ class OdometerPlugin:
         self._ns = namespace
         self._topic = f"/{namespace}/state/odometer"
         self._visual_topic = f"/{namespace}/state/odometer/trajectory"
+        self._motus_odom_topic = f"/{namespace}/state/odom"
         plugin_config = config.get("plugins", {}).get("odometer", {})
         self._timeout = max(
             0.1,
@@ -1613,6 +1657,9 @@ class OdometerPlugin:
         self._visual_publisher = self._pub_node.create_publisher(
             UInt8MultiArray, self._visual_topic, _RELIABLE_ONE
         )
+        self._motus_odom_publisher = self._pub_node.create_publisher(
+            String, self._motus_odom_topic, _RELIABLE
+        )
 
         self._lock = threading.RLock()
         self._latest: dict | None = None
@@ -1633,10 +1680,26 @@ class OdometerPlugin:
         self._visual_pose: tuple[float, float, float] | None = None
         self._trajectory = deque(maxlen=self._trajectory_capacity)
 
+    _MOTUS_ODOM_AXES = ("vx", "vy", "vz", "wx", "wy", "wz")
+
+    def _odom_interface(self) -> dict:
+        from common.odom import build_interface
+
+        max_delay_ms = max(150.0, 1000.0 / self._publish_rate_hz + 50.0)
+        iface = build_interface(
+            provides=self._MOTUS_ODOM_AXES,
+            rate_hz=self._publish_rate_hz,
+            pose_drift="bounded",
+            timing={"stamp_source": "received", "max_measurement_delay_ms": max_delay_ms},
+        )
+        iface["topic"] = self._motus_odom_topic
+        return iface
+
     def _topic_out(self) -> list[dict]:
         return [
             {"topic": self._topic, "format": "data/json"},
             {"topic": self._visual_topic, "format": "sensor/mapping"},
+            {"topic": self._motus_odom_topic, "format": "state/odom"},
         ]
 
     def get_tool(self) -> dict:
@@ -1680,7 +1743,11 @@ class OdometerPlugin:
 
     def dispatch(self, action: str, args: dict) -> dict:
         if action == "info":
-            return {**self._snapshot(), "topic_out": self._topic_out()}
+            return {
+                **self._snapshot(),
+                "topic_out": self._topic_out(),
+                "odom_interface": self._odom_interface(),
+            }
         if action == "start":
             # Sensor lifecycle start: report the lifecycle as running even
             # before the first Odin2 sample arrives.  Data availability
@@ -1689,6 +1756,8 @@ class OdometerPlugin:
                 **self._snapshot(),
                 "state": "running",
                 "data_state": self._snapshot().get("state"),
+                "topic_out": self._topic_out(),
+                "odom_interface": self._odom_interface(),
             }
         if action in ("odometer", "status"):
             return self._snapshot()
@@ -1912,8 +1981,43 @@ class OdometerPlugin:
         }
 
     def _publish(self) -> None:
-        self._publisher.publish(_json_message(self._snapshot()))
+        snapshot = self._snapshot()
+        self._publisher.publish(_json_message(snapshot))
         self._publish_visual()
+        self._publish_motus_odom(snapshot)
+
+    def _publish_motus_odom(self, snapshot: dict) -> None:
+        if snapshot.get("state") != "running" or snapshot.get("stale", True):
+            return
+        lin = snapshot.get("linear_velocity_m_s")
+        ang = snapshot.get("angular_velocity_rad_s")
+        if not isinstance(lin, dict) or not isinstance(ang, dict):
+            return
+        from common.odom import build_sample
+
+        twist = [
+            float(lin["x"]), float(lin["y"]), float(lin["z"]),
+            float(ang["x"]), float(ang["y"]), float(ang["z"]),
+        ]
+        pos = snapshot.get("position_m")
+        ori = snapshot.get("orientation")
+        pose = None
+        if isinstance(pos, dict) and isinstance(ori, dict) and len(ori.get("quaternion_xyzw") or ()) == 4:
+            q = ori["quaternion_xyzw"]
+            pose = [
+                float(pos["x"]), float(pos["y"]), float(pos["z"]),
+                float(q[0]), float(q[1]), float(q[2]), float(q[3]),
+            ]
+        sample = build_sample(
+            stamp_ms=int(time.time() * 1000),
+            twist=twist,
+            pose=pose,
+            vendor={
+                "source": "engineai_t800/odin2_odometry",
+                "stationary": bool(snapshot.get("stationary", False)),
+            },
+        )
+        self._motus_odom_publisher.publish(_json_message(sample))
 
     def _reset_visual_locked(self, x: float, y: float, yaw: float) -> None:
         self._visual_origin = (x, y)
@@ -3530,6 +3634,44 @@ class JointPlanPlugin:
         self._state = state
         self._core_topic = f"/{namespace}/state/joint_plan"
         self._core_pub = self._pub_node.create_publisher(String, self._core_topic, _BEST_EFFORT)
+
+    def _load_camera_specs(self) -> None:
+        try:
+            import camera_specs
+        except Exception:
+            return
+        left, right = camera_specs.load_odin2_calibration(self._calib_path)
+        if isinstance(self._intrinsics_cfg.get("left"), dict):
+            left = camera_specs.Intrinsics.from_dict(
+                self._intrinsics_cfg["left"],
+                default_frame_id=camera_specs.LEFT_OPTICAL_FRAME,
+            )
+        if isinstance(self._intrinsics_cfg.get("right"), dict):
+            right = camera_specs.Intrinsics.from_dict(
+                self._intrinsics_cfg["right"],
+                default_frame_id=camera_specs.RIGHT_OPTICAL_FRAME,
+            )
+        self._left_intrinsics = left
+        self._right_intrinsics = right
+
+    def _camera_info_for(self, tool_name: str) -> list[dict]:
+        import camera_specs
+
+        if tool_name == "camera":
+            return camera_specs.declare_camera(
+                self._cam_left_topic,
+                self._cam_right_topic,
+                left_intrinsics=self._left_intrinsics,
+                right_intrinsics=self._right_intrinsics,
+            )
+        if tool_name == "depth":
+            return camera_specs.declare_depth(
+                self._depth_topic,
+                body_mount_topic=self._body_mount_topic,
+                intrinsics=self._left_intrinsics,
+                mount_cfg=self._mount_cfg,
+            )
+        return []
 
     def get_tools(self) -> list[dict]:
         return [
@@ -6316,6 +6458,13 @@ class VisionPlugin:
         self._cam_left_topic = f"/{namespace}/vision/camera_left"
         self._cam_right_topic = f"/{namespace}/vision/camera_right"
         self._depth_topic = f"/{namespace}/vision/depth"
+        self._body_mount_topic = f"/{namespace}/vision/depth/body_mount"
+        self._calib_path = vision_config.get("calib_path")
+        self._intrinsics_cfg = dict(vision_config.get("intrinsics", {}) or {})
+        self._mount_cfg = dict(vision_config.get("body_mount", {}) or {})
+        self._left_intrinsics = None
+        self._right_intrinsics = None
+        self._load_camera_specs()
         self._sub_node = Node("t800_vision_sub", context=ros2.ctx_robot)
         self._pub_node = Node("t800_vision_pub", context=ros2.ctx_core)
         ros2.executor_robot.add_node(self._sub_node)
@@ -6327,6 +6476,44 @@ class VisionPlugin:
         self._frames = {"pointcloud": 0, "camera_left": 0, "camera_right": 0, "depth": 0}
         self._updated: dict[str, float] = {}
         self._timeout = float(config["ros"].get("source_timeout_sec", 1.0))
+
+    def _load_camera_specs(self) -> None:
+        try:
+            import camera_specs
+        except Exception:
+            return
+        left, right = camera_specs.load_odin2_calibration(self._calib_path)
+        if isinstance(self._intrinsics_cfg.get("left"), dict):
+            left = camera_specs.Intrinsics.from_dict(
+                self._intrinsics_cfg["left"],
+                default_frame_id=camera_specs.LEFT_OPTICAL_FRAME,
+            )
+        if isinstance(self._intrinsics_cfg.get("right"), dict):
+            right = camera_specs.Intrinsics.from_dict(
+                self._intrinsics_cfg["right"],
+                default_frame_id=camera_specs.RIGHT_OPTICAL_FRAME,
+            )
+        self._left_intrinsics = left
+        self._right_intrinsics = right
+
+    def _camera_info_for(self, tool_name: str) -> list[dict]:
+        import camera_specs
+
+        if tool_name == "camera":
+            return camera_specs.declare_camera(
+                self._cam_left_topic,
+                self._cam_right_topic,
+                left_intrinsics=self._left_intrinsics,
+                right_intrinsics=self._right_intrinsics,
+            )
+        if tool_name == "depth":
+            return camera_specs.declare_depth(
+                self._depth_topic,
+                body_mount_topic=self._body_mount_topic,
+                intrinsics=self._left_intrinsics,
+                mount_cfg=self._mount_cfg,
+            )
+        return []
 
     def get_tools(self) -> list[dict]:
         return [self._cloud_tool(), self._camera_tool(), self._depth_tool()]
@@ -6661,11 +6848,16 @@ class VisionPlugin:
             is_running = (
                 tool_name in self._enabled_tools if tool_name else bool(self._enabled_tools)
             )
-            return {"state": "running" if is_running else "idle",
-                    "source": self._source,
-                    "topic_out": topic_out,
-                    "frames": dict(self._frames),
-                    "health": self.health_sources()}
+            reply = {
+                "state": "running" if is_running else "idle",
+                "source": self._source,
+                "topic_out": topic_out,
+                "frames": dict(self._frames),
+                "health": self.health_sources(),
+            }
+            if action != "stop" and tool_name in ("camera", "depth"):
+                reply["camera_info"] = self._camera_info_for(tool_name)
+            return reply
         if action == "select_source":
             source = str(args.get("source", "")).strip()
             if source not in self._SOURCES:

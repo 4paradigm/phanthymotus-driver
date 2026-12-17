@@ -81,6 +81,24 @@ plugins:
     enabled: true
   locomotion:
     enabled: true
+  loco_servo:
+    enabled: true
+    dry_run: true              # 默认空跑，确认 navi 指令流正常后再关闭
+    rotate_only: false
+    require_standing: true
+    expected_hz: 10.0
+    publish_rate_hz: 100.0
+    cmd_duration_s: 0.5
+    max_vx_forward: 0.6
+    max_vx_backward: 0.5
+    max_vy: 0.3
+    max_wz: 1.0
+    min_vx: 0.15
+    min_wz: 0.25
+    footprint_half_width: 0.35
+    footprint_half_length: 0.26
+    footprint_height: 1.73
+    footprint_source: "estimated"
   safe_motion_mode:
     enabled: true
   dance:
@@ -147,6 +165,18 @@ plugins:
   vision:
     enabled: true
     source: "slam"           # raw | slam —— slam 为重力对齐的 odom 标准坐标系源
+    calib_path: "/home/ubuntu/odin-depth-ws/calib.yaml"
+    body_mount:
+      x: 0.10
+      y: 0.0
+      z: 1.35
+      pitch_deg: 15.0
+      roll_deg: 0.0
+      yaw_deg: 0.0
+      parent_frame: "base_link"
+      origin: "ground_projected"
+      source: "estimated"
+      accuracy_validated: false
   gait:
     enabled: true
     # Native SDK releases use either rl_basic or walk for basic locomotion.

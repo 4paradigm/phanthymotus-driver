@@ -1,0 +1,1178 @@
+#!/usr/bin/env python3
+"""loco_servo.py — EngineAI T800 guarded velocity-stream actuator (`control/velocity`).
+
+Subscribes to a `motus.control/1` twist stream on the Agent Core ROS2 domain
+(Domain 42, e.g. `/actucore/navi/cmd`), validates every command through
+`common.control.ControlSink` (schema, freshness, step clamp, hard limits,
+300ms watchdog), and publishes continuous 100 Hz `interface_protocol/BodyVelCmd`
+messages on the T800 robot ROS2 domain (Domain 69, `/motion/body_vel_cmd`).
+
+Safety properties:
+  * **300ms software watchdog + bounded command hold**: if the upstream Navi
+    policy stops publishing or a command expires, the repeat loop immediately
+    publishes zero velocity and stops forwarding non-zero commands.
+  * **Serialized publish lock + epoch fencing**: pause, stop, watchdog, abort,
+    and posture-loss transitions advance `_epoch` before acquiring `_pub_lock`
+    so no stale in-flight velocity command can land after a zero brake.
+  * **`dry_run: true` by default**: wiring and starting the card never moves
+    hardware until an operator explicitly disables `dry_run`.
+  * **Walk-state admission**: requires fresh `/motion/motion_state` in
+    `WALK_MOTION_STATES` (`rl_basic`, `walk`, `lower_body_balance`) when
+    `require_standing` is enabled.
+  * **Bundle motion arbitration**: integrates with `T800DeviceBundle`'s
+    `MotionInterruptGroup`, `_motion_gate`, and `SafetyControlPlugin`.
+"""
+from __future__ import annotations
+
+import json
+import math
+import threading
+import time
+from typing import Callable
+
+from common.control import ControlSink, parse_descriptor
+from control import WALK_MOTION_STATES
+
+AXIS_NAMES = ["vx", "vy", "vz", "wx", "wy", "wz"]
+DEFAULT_EXPECTED_HZ = 10.0
+MAX_HZ = 20.0
+WATCHDOG_MS = 300
+MAX_OBS_AGE_MS = 500
+DEFAULT_CMD_DURATION_S = 0.5
+DEFAULT_PUBLISH_RATE_HZ = 100.0
+MOTION_STATE_MAX_AGE_S = 1.0
+
+# Conservative initial T800 footprint estimate (full-size ~1.73m humanoid with
+# arm-swing clearance). Override in config.yaml once measured on the target unit.
+FOOTPRINT_HALF_WIDTH_M = 0.35
+FOOTPRINT_HALF_LENGTH_M = 0.26
+FOOTPRINT_HEIGHT_M = 1.73
+
+# Conservative autonomous navigation velocity bounds (always capped by config.yaml
+# control.max_vx / max_vy / max_vyaw).
+DEFAULT_MAX_VX_FORWARD = 0.6
+DEFAULT_MAX_VX_BACKWARD = 0.5
+DEFAULT_MAX_VY = 0.3
+DEFAULT_MAX_WZ = 1.0
+
+# SI acceleration limits (m/s^2 and rad/s^2); divided by expected_hz in
+# build_descriptor() to obtain per-step deltas (floored at standstill deadband).
+VX_ACCEL_MPS2 = 1.5
+VY_ACCEL_MPS2 = 1.0
+WZ_ACCEL_RADPS2 = 2.5
+PINNED_ACCEL = 1e-6
+
+DEFAULT_MIN_VX = 0.15
+DEFAULT_MIN_VY = 0.15
+DEFAULT_MIN_WZ = 0.25
+DEFAULT_MIN_VX_MOVING = 0.10
+DEFAULT_MIN_VY_MOVING = 0.10
+DEFAULT_MIN_WZ_MOVING = 0.10
+
+_ZERO_TWIST = (0.0, 0.0, 0.0)
+
+
+def _step_limit(accel_per_s2: float, expected_hz: float, floor: float) -> float:
+    """Convert SI acceleration to per-step delta at expected_hz, floored at deadband."""
+    per_step = float(accel_per_s2) / float(expected_hz)
+    return max(per_step, float(floor))
+
+
+def _is_zero_twist(vx: float, vy: float, wz: float) -> bool:
+    return abs(vx) <= 1e-6 and abs(vy) <= 1e-6 and abs(wz) <= 1e-6
+
+
+def build_descriptor(
+    expected_hz: float = DEFAULT_EXPECTED_HZ,
+    *,
+    max_vx_forward: float = DEFAULT_MAX_VX_FORWARD,
+    max_vx_backward: float = DEFAULT_MAX_VX_BACKWARD,
+    max_vy: float = DEFAULT_MAX_VY,
+    max_wz: float = DEFAULT_MAX_WZ,
+    min_vx: float = DEFAULT_MIN_VX,
+    min_wz: float = DEFAULT_MIN_WZ,
+    footprint_half_width: float = FOOTPRINT_HALF_WIDTH_M,
+    footprint_half_length: float = FOOTPRINT_HALF_LENGTH_M,
+    footprint_height: float = FOOTPRINT_HEIGHT_M,
+    footprint_source: str = "estimated",
+) -> dict:
+    """Authoritative motus.control/1 descriptor for EngineAI T800 base twist."""
+    if not math.isfinite(expected_hz) or expected_hz <= 0.0:
+        raise ValueError(f"expected_hz must be positive, got {expected_hz}")
+    return {
+        "control_interface": "motus.control/1",
+        "mode": "twist",
+        "dof": 6,
+        "joint_names": list(AXIS_NAMES),
+        "units": {"linear": "m/s", "angular": "rad/s", "time": "s"},
+        "limits": {
+            "lower": [-float(max_vx_backward), -float(max_vy), 0.0, 0.0, 0.0, -float(max_wz)],
+            "upper": [float(max_vx_forward), float(max_vy), 0.0, 0.0, 0.0, float(max_wz)],
+            "max_delta_per_step": [
+                _step_limit(VX_ACCEL_MPS2, expected_hz, min_vx),
+                _step_limit(VY_ACCEL_MPS2, expected_hz, DEFAULT_MIN_VY),
+                PINNED_ACCEL,
+                PINNED_ACCEL,
+                PINNED_ACCEL,
+                _step_limit(WZ_ACCEL_RADPS2, expected_hz, min_wz),
+            ],
+            "min_magnitude": [float(min_vx), DEFAULT_MIN_VY, 0.0, 0.0, 0.0, float(min_wz)],
+            "min_magnitude_moving": [
+                min(DEFAULT_MIN_VX_MOVING, float(min_vx)),
+                DEFAULT_MIN_VY_MOVING,
+                0.0,
+                0.0,
+                0.0,
+                min(DEFAULT_MIN_WZ_MOVING, float(min_wz)),
+            ],
+            # Explicit zero on any velocity axis must bypass max_delta_per_step
+            # slew clamping so a single stop command brakes immediately.
+            "zero_immediate": True,
+        },
+        "footprint": {
+            "shape": "box",
+            "half_width": float(footprint_half_width),
+            "half_length": float(footprint_half_length),
+            "front": float(footprint_half_length),
+            "rear": float(footprint_half_length),
+            "height": float(footprint_height),
+            "source": str(footprint_source),
+            "arms": "at-rest",
+        },
+        "groups": [
+            {"name": "base_linear", "offset": 0, "count": 3, "unit": "m/s", "resource": "base"},
+            {"name": "base_angular", "offset": 3, "count": 3, "unit": "rad/s", "resource": "base"},
+        ],
+        "frame": "base_link",
+        "rate": {
+            "max_hz": MAX_HZ,
+            "expected_hz": expected_hz,
+            "watchdog_ms": WATCHDOG_MS,
+            "max_obs_age_ms": MAX_OBS_AGE_MS,
+        },
+        "force_torque": None,
+    }
+
+
+def _default_motion_reader(state) -> Callable[[], dict]:
+    """Read current T800 motion state and freshness from StatePlugin."""
+    def _read() -> dict:
+        if state is None:
+            return {"motion": "", "age_sec": None, "stale": True}
+        snapshot_fn = getattr(state, "_snapshot", None)
+        if callable(snapshot_fn):
+            snap = snapshot_fn("motion_state")
+            motion = str(snap.get("current_motion_task") or "")
+            age_sec = snap.get("age_sec")
+            stale = bool(snap.get("stale", True))
+            return {"motion": motion, "age_sec": age_sec, "stale": stale}
+        current_fn = getattr(state, "current_motion", None)
+        if callable(current_fn):
+            motion, _ = current_fn()
+            return {"motion": str(motion or ""), "age_sec": 0.0 if motion else None, "stale": not bool(motion)}
+        return {"motion": "", "age_sec": None, "stale": True}
+    return _read
+
+
+class T800LocoServoPlugin:
+    PREFIX = "loco_servo"
+    _TOGGLES = ("dry_run", "rotate_only", "require_standing")
+
+    def __init__(
+        self,
+        config: dict,
+        namespace: str,
+        ros2,
+        state=None,
+        *,
+        plugin_cfg: dict | None = None,
+        motion_reader: Callable[[], dict] | None = None,
+        velocity_publisher: Callable[[float, float, float], None] | None = None,
+        clock: Callable[[], float] | None = None,
+    ):
+        self._root_config = dict(config or {})
+        cfg = dict(
+            plugin_cfg
+            if plugin_cfg is not None
+            else self._root_config.get("plugins", {}).get("loco_servo", {})
+        )
+        control_cfg = self._root_config.get("control", {})
+        topics_cfg = self._root_config.get("topics", {})
+
+        self._namespace = namespace
+        self._ros2 = ros2
+        self._state = state
+        self._motion_reader = motion_reader or _default_motion_reader(state)
+        self._custom_publisher = velocity_publisher
+        self._custom_clock = clock
+        self._clock = clock or time.monotonic
+        self._body_vel_topic = str(topics_cfg.get("body_velocity", "/motion/body_vel_cmd"))
+
+        self._expected_hz = float(cfg.get("expected_hz", DEFAULT_EXPECTED_HZ))
+        if not math.isfinite(self._expected_hz) or not (0.0 < self._expected_hz <= MAX_HZ):
+            raise ValueError(f"loco_servo.expected_hz must be in (0, {MAX_HZ}]")
+
+        self._cmd_duration_s = float(cfg.get("cmd_duration_s", DEFAULT_CMD_DURATION_S))
+        if not math.isfinite(self._cmd_duration_s) or not (0.15 <= self._cmd_duration_s <= 1.0):
+            raise ValueError("loco_servo.cmd_duration_s must be in [0.15, 1.0]")
+
+        self._publish_rate_hz = float(
+            cfg.get("publish_rate_hz", control_cfg.get("velocity_rate_hz", DEFAULT_PUBLISH_RATE_HZ))
+        )
+        if not math.isfinite(self._publish_rate_hz) or not (10.0 <= self._publish_rate_hz <= 200.0):
+            raise ValueError("loco_servo.publish_rate_hz must be in [10, 200]")
+
+        self._motion_max_age_s = float(
+            cfg.get("motion_state_max_age_s", self._root_config.get("ros", {}).get("source_timeout_sec", MOTION_STATE_MAX_AGE_S))
+        )
+        if not math.isfinite(self._motion_max_age_s) or self._motion_max_age_s <= 0.0:
+            raise ValueError("loco_servo.motion_state_max_age_s must be positive")
+
+        hard_vx = abs(float(control_cfg.get("max_vx", 2.0)))
+        hard_vy = abs(float(control_cfg.get("max_vy", 1.0)))
+        hard_wz = abs(float(control_cfg.get("max_vyaw", 2.0)))
+
+        max_vx_fwd = min(abs(float(cfg.get("max_vx_forward", DEFAULT_MAX_VX_FORWARD))), hard_vx)
+        max_vx_bwd = min(abs(float(cfg.get("max_vx_backward", DEFAULT_MAX_VX_BACKWARD))), hard_vx)
+        max_vy = min(abs(float(cfg.get("max_vy", DEFAULT_MAX_VY))), hard_vy)
+        max_wz = min(abs(float(cfg.get("max_wz", DEFAULT_MAX_WZ))), hard_wz)
+        if not all(math.isfinite(v) and v > 0.0 for v in (max_vx_fwd, max_vx_bwd, max_vy, max_wz)):
+            raise ValueError("loco_servo velocity limits must be finite and positive")
+
+        self._min_vx = float(cfg.get("min_vx", DEFAULT_MIN_VX))
+        self._min_wz = float(cfg.get("min_wz", DEFAULT_MIN_WZ))
+        if not (math.isfinite(self._min_vx) and 0.0 <= self._min_vx <= max_vx_fwd):
+            raise ValueError(f"loco_servo.min_vx must be in [0.0, {max_vx_fwd}]")
+        if not (math.isfinite(self._min_wz) and 0.0 <= self._min_wz <= max_wz):
+            raise ValueError(f"loco_servo.min_wz must be in [0.0, {max_wz}]")
+
+        self._dry_run = bool(cfg.get("dry_run", True))
+        self._rotate_only = bool(cfg.get("rotate_only", False))
+        self._require_standing = bool(cfg.get("require_standing", True))
+
+        self._descriptor_raw = build_descriptor(
+            self._expected_hz,
+            max_vx_forward=max_vx_fwd,
+            max_vx_backward=max_vx_bwd,
+            max_vy=max_vy,
+            max_wz=max_wz,
+            min_vx=self._min_vx,
+            min_wz=self._min_wz,
+            footprint_half_width=float(cfg.get("footprint_half_width", FOOTPRINT_HALF_WIDTH_M)),
+            footprint_half_length=float(cfg.get("footprint_half_length", FOOTPRINT_HALF_LENGTH_M)),
+            footprint_height=float(cfg.get("footprint_height", FOOTPRINT_HEIGHT_M)),
+            footprint_source=str(cfg.get("footprint_source", "estimated")),
+        )
+        self._descriptor = parse_descriptor(self._descriptor_raw)
+
+        self._lock = threading.RLock()
+        self._session_lock = threading.RLock()
+        self._pub_lock = threading.Lock()
+        self._epoch = 0
+
+        self._interrupt_group = None
+        self._robot_node = None
+        self._body_pub = None
+        self._body_msg_type = None
+
+        self._sub_node = None
+        self._ticker = None
+        self._sink: ControlSink | None = None
+        self._running = False
+        self._paused = False
+        self._shutdown = False
+        self._input_topic = ""
+
+        # Continuous 100 Hz repeat-loop state (driven while live twist is non-zero).
+        self._repeat_stop = threading.Event()
+        self._repeat_wakeup = threading.Event()
+        self._repeat_thread: threading.Thread | None = None
+        self._live_twist: tuple[float, float, float] | None = None
+        self._live_deadline: float = 0.0
+        self._live_epoch: int = 0
+
+        # Telemetry & diagnostics
+        self._applied = 0
+        self._published = 0
+        self._holds = 0
+        self._refused = 0
+        self._publish_errors = 0
+        self._suppressed_translations = 0
+        self._last_command: dict | None = None
+        self._last_twist: tuple[float, float, float] | None = None
+        self._active_motion = False
+        self._watchdog_held = False
+        self._apply_rejected_posture = False
+        self._pub_err_streak = 0
+        self._stop_err_streak = 0
+        self._posture_reason = ""
+        self._release_failed = False
+        self._release_error: str | None = None
+
+    # ── bundle lifecycle & arbitration hooks ─────────────────────────────────
+
+    def set_interrupt_group(self, group) -> None:
+        self._interrupt_group = group
+
+    @property
+    def admission_lock(self):
+        return self._session_lock
+
+    @staticmethod
+    def needs_exclusive_output(action: str, args: dict) -> bool:
+        if action in ("start", "resume"):
+            return True
+        if action == "config" and args.get("dry_run") is False:
+            return True
+        return False
+
+    def output_reserved(self) -> bool:
+        with self._lock:
+            return (
+                (self._running and not self._paused and not self._dry_run)
+                or self._active_motion
+                or self._release_failed
+            )
+
+    def motion_active(self) -> bool:
+        with self._lock:
+            return self._active_motion or self._release_failed
+
+    def start(self) -> None:
+        """Prepare robot-side BodyVelCmd publisher; never subscribe or move on boot."""
+        if self._custom_publisher is not None or self._ros2 is None:
+            return
+        from interface_protocol.msg import BodyVelCmd
+        from rclpy.node import Node
+        from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy
+
+        with self._pub_lock:
+            if self._body_pub is not None:
+                return
+            self._robot_node = Node("t800_loco_servo_pub", context=self._ros2.ctx_robot)
+            self._ros2.executor_robot.add_node(self._robot_node)
+            qos = QoSProfile(
+                depth=10,
+                history=HistoryPolicy.KEEP_LAST,
+                reliability=ReliabilityPolicy.RELIABLE,
+            )
+            self._body_msg_type = BodyVelCmd
+            self._body_pub = self._robot_node.create_publisher(BodyVelCmd, self._body_vel_topic, qos)
+
+    def halt(self) -> dict:
+        """Immediate safe stop without tearing down ROS publisher."""
+        with self._lock:
+            was_running = self._running
+            if not was_running and not self._active_motion and not self._release_failed:
+                return {"state": "idle", "was_active": False}
+            self._paused = True
+            self._epoch += 1
+        self._hold(force_live=True)
+        self._rebase_zero()
+        with self._lock:
+            if self._release_failed:
+                return {
+                    "state": "error",
+                    "error": f"zero velocity release failed: {self._release_error}",
+                    "release_failed": True,
+                }
+        return {"state": "paused" if was_running else "idle", "was_active": True}
+
+    def stop(self) -> None:
+        """Bundle shutdown: stop session, publish zero, join repeat loop, teardown ROS nodes."""
+        with self._lock:
+            self._shutdown = True
+        self._stop()
+        self._stop_repeat_thread()
+        with self._pub_lock:
+            node = self._robot_node
+            self._robot_node = None
+            self._body_pub = None
+            self._body_msg_type = None
+        if node is not None and self._ros2 is not None:
+            try:
+                self._ros2.executor_robot.remove_node(node)
+            except Exception:
+                pass
+            try:
+                node.destroy_node()
+            except Exception:
+                pass
+
+    # ── MCP tool schema & dispatch ───────────────────────────────────────────
+
+    def get_tool(self) -> dict:
+        return {
+            "name": "loco_servo",
+            "type": "actuator",
+            "multiInstance": False,
+            "description": (
+                "T800 底盘连续速度伺服（control/velocity）：接收 navi 等策略发来的 "
+                "motus.control/1 twist 流，经 ControlSink 限幅、300ms 看门狗与 "
+                "100Hz /motion/body_vel_cmd 下发给底盘。默认开启 dry_run 空跑，确认决策正常后再关闭。"
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["start", "stop", "pause", "resume", "info", "status", "config"],
+                    },
+                    "input_topic": {
+                        "type": "string",
+                        "description": "control/velocity 指令流话题（如 /actucore/navi/cmd）",
+                    },
+                    "dry_run": {
+                        "type": "boolean",
+                        "description": "空跑模式：只校验和计数，不向 /motion/body_vel_cmd 发送运动指令",
+                    },
+                    "rotate_only": {
+                        "type": "boolean",
+                        "description": "仅原地转向：将 vx/vy 清零，只执行 wz",
+                    },
+                    "require_standing": {
+                        "type": "boolean",
+                        "description": "要求 T800 处于可行走运控状态（rl_basic/walk/lower_body_balance）才允许执行",
+                    },
+                },
+                "required": ["action"],
+                "x-action-params": {
+                    "start": {
+                        "params": ["input_topic", "dry_run", "rotate_only", "require_standing"],
+                        "description": "订阅 control/velocity 指令流并启动底盘速度伺服",
+                    },
+                    "stop": {
+                        "params": [],
+                        "description": "停稳底盘并取消订阅，退回空闲态",
+                    },
+                    "info": {
+                        "params": [],
+                        "description": "查看当前状态、已执行计数、实时运控状态与安全开关",
+                    },
+                    "status": {
+                        "params": [],
+                        "description": "查看当前状态、已执行计数、实时运控状态与安全开关",
+                    },
+                    "pause": {
+                        "params": [],
+                        "description": "立即停稳底盘并暂停消费指令流",
+                    },
+                    "resume": {
+                        "params": [],
+                        "description": "恢复消费指令流",
+                    },
+                    "config": {
+                        "params": ["dry_run", "rotate_only", "require_standing"],
+                        "description": "更新安全开关（dry_run / rotate_only / require_standing）",
+                    },
+                },
+                "x-hooks": {
+                    "on_interrupt_motion": {"action": "pause"},
+                    "on_interrupt_all": {"action": "pause"},
+                },
+                "x-is-dangerous": True,
+                "x-resource": ["base"],
+            },
+            "topic_in": [
+                {
+                    "format": "control/velocity",
+                    "desc": "motus.control/1 twist [vx, vy, vz, wx, wy, wz]",
+                },
+            ],
+            "configSchema": {
+                "type": "object",
+                "properties": {
+                    "dry_run": {
+                        "type": "boolean",
+                        "default": True,
+                        "title": "空跑模式 (dry_run)",
+                        "description": "开启时只校验和计数，不向底盘发送任何速度指令",
+                        "scope": "instance",
+                    },
+                    "rotate_only": {
+                        "type": "boolean",
+                        "default": False,
+                        "title": "仅转向模式 (rotate_only)",
+                        "description": "开启时强制 vx=vy=0，只允许原地转向 wz",
+                        "scope": "instance",
+                    },
+                    "require_standing": {
+                        "type": "boolean",
+                        "default": True,
+                        "title": "要求可行走运控态 (require_standing)",
+                        "description": "校验 T800 motion_state 处于 rl_basic/walk/lower_body_balance 才执行",
+                        "scope": "instance",
+                    },
+                },
+            },
+        }
+
+    def dispatch(self, action: str, args: dict):
+        if action in ("info", "status"):
+            return self._info()
+        if action == "start":
+            return self._start(args)
+        if action == "stop":
+            return self._stop()
+        if action == "pause":
+            return self._halt_action(True)
+        if action == "resume":
+            return self._halt_action(False)
+        if action == "config":
+            return self._config(args)
+        return {"error": f"unknown loco_servo action: {action}", "code": "INVALID_ARGUMENT"}
+
+    # ── actions ──────────────────────────────────────────────────────────────
+
+    def _blocking_outputs(self) -> list[str]:
+        if self._interrupt_group is None:
+            return []
+        try:
+            return list(self._interrupt_group.blocking_outputs(exclude=("loco_servo",)))
+        except Exception:
+            return []
+
+    def _validate_toggles(self, args: dict) -> tuple[dict | None, dict | None]:
+        changed = {}
+        for key in self._TOGGLES:
+            if key in args and args[key] is not None:
+                if not isinstance(args[key], bool):
+                    return None, {"error": f"{key} 必须是布尔值", "code": "INVALID_ARGUMENT"}
+                changed[key] = args[key]
+        return changed, None
+
+    def _apply_toggles(self, changed: dict, *, check_arbitration: bool = False) -> dict | None:
+        if not changed:
+            return {}
+        need_stop = False
+        enabled_live = False
+        with self._lock:
+            will_be_live = (
+                "dry_run" in changed
+                and self._dry_run
+                and not changed["dry_run"]
+                and self._running
+                and not self._paused
+            )
+            if check_arbitration and will_be_live:
+                blockers = self._blocking_outputs()
+                if blockers:
+                    return {
+                        "error": "motion output is active or still settling",
+                        "code": "MOTION_BUSY",
+                        "blocking_outputs": blockers,
+                    }
+            if "dry_run" in changed:
+                if not self._dry_run and changed["dry_run"] and self._running:
+                    need_stop = True
+                if self._dry_run and not changed["dry_run"]:
+                    enabled_live = True
+                self._dry_run = changed["dry_run"]
+            if "rotate_only" in changed:
+                self._rotate_only = changed["rotate_only"]
+            if "require_standing" in changed:
+                self._require_standing = changed["require_standing"]
+        if enabled_live:
+            print("[loco_servo] live control enabled (dry_run=False)", flush=True)
+        if need_stop:
+            # Switching live -> dry_run while running must actively brake first.
+            self._hold(force_live=True)
+            self._rebase_zero()
+        return changed
+
+    def _status_summary(self) -> dict:
+        posture_problem = self._posture_problem()
+        motion_snapshot = {}
+        try:
+            raw = self._motion_reader() or {}
+            motion_snapshot = {
+                "current_motion": raw.get("motion") or "unknown",
+                "age_sec": round(float(raw["age_sec"]), 3) if isinstance(raw.get("age_sec"), (int, float)) else None,
+                "stale": bool(raw.get("stale", True)),
+            }
+        except Exception:
+            motion_snapshot = {"current_motion": "unknown", "age_sec": None, "stale": True}
+        with self._lock:
+            state = ("paused" if self._paused else "running") if self._running else "idle"
+            return {
+                "state": state,
+                "input": self._input_topic,
+                "dry_run": self._dry_run,
+                "rotate_only": self._rotate_only,
+                "require_standing": self._require_standing,
+                "applied": self._applied,
+                "published": self._published,
+                "holds": self._holds,
+                "refused": self._refused,
+                "publish_errors": self._publish_errors,
+                "suppressed_translations": self._suppressed_translations,
+                "last_twist": list(self._last_twist) if self._last_twist else None,
+                "motion_state": motion_snapshot,
+                "posture_problem": posture_problem,
+                "release_failed": self._release_failed,
+                "release_error": self._release_error,
+                "last": self._last_command,
+            }
+
+    def _config(self, args: dict) -> dict:
+        changed, err = self._validate_toggles(args)
+        if err is not None:
+            summary = self._status_summary()
+            return {
+                "ok": False,
+                "state": summary["state"],
+                "code": err.get("code", "INVALID_ARGUMENT"),
+                "message": err["error"],
+                "dry_run": summary["dry_run"],
+                "require_standing": summary["require_standing"],
+            }
+        applied = self._apply_toggles(changed, check_arbitration=True)
+        if isinstance(applied, dict) and "error" in applied:
+            summary = self._status_summary()
+            return {
+                "ok": False,
+                "state": summary["state"],
+                "code": applied.get("code", "MOTION_BUSY"),
+                "error": applied["error"],
+                "blocking_outputs": applied.get("blocking_outputs", []),
+            }
+        return {
+            "ok": True,
+            "status": "configured",
+            "config": applied or {},
+            **self._status_summary(),
+        }
+
+    def _start(self, args: dict) -> dict:
+        changed, err = self._validate_toggles(args)
+        if err is not None:
+            return {
+                "ok": False,
+                "state": "error",
+                "code": err.get("code", "INVALID_ARGUMENT"),
+                "message": err["error"],
+            }
+
+        topic = (args.get("input_topic") or "").strip()
+        if not topic:
+            topics = args.get("input_topics") or []
+            if topics:
+                topic = str(topics[0] or "").strip()
+        if not topic:
+            return {
+                "state": "error",
+                "message": "缺少 input_topic，请在画布上将 control/velocity 连入 loco_servo",
+            }
+
+        with self._lock:
+            target_dry_run = changed["dry_run"] if "dry_run" in changed else self._dry_run
+            if not target_dry_run:
+                blockers = self._blocking_outputs()
+                if blockers:
+                    return {
+                        "state": "error",
+                        "error": "motion output is active or still settling",
+                        "blocking_outputs": blockers,
+                    }
+            if self._release_failed:
+                return {
+                    "state": "error",
+                    "error": f"previous zero velocity release failed: {self._release_error}",
+                    "release_failed": True,
+                }
+
+        self._apply_toggles(changed, check_arbitration=False)
+
+        with self._lock:
+            if self._shutdown:
+                return {"state": "error", "message": "驱动正在关闭"}
+            if self._running:
+                if topic == self._input_topic:
+                    if self._paused:
+                        self._paused = False
+                    return self._start_reply()
+                old_node, old_ticker = self._sub_node, self._ticker
+                self._sub_node = self._ticker = self._sink = None
+                self._running = self._paused = False
+                self._epoch += 1
+            else:
+                old_node = old_ticker = None
+
+        if old_node is not None:
+            self._hold()
+            self._close_node(old_node, old_ticker)
+
+        self._ensure_repeat_thread()
+
+        with self._lock:
+            self._epoch += 1
+            self._input_topic = topic
+            self._paused = False
+            self._watchdog_held = False
+            sink_kwargs: dict = {
+                "apply": self._apply,
+                "on_watchdog": self._on_watchdog,
+                "on_abort": self._on_abort,
+                "hold_on_command_expiry": True,
+            }
+            if self._custom_clock is not None:
+                clock_ms = lambda: int(self._custom_clock() * 1000)
+                sink_kwargs["clock"] = clock_ms
+                sink_kwargs["wall_clock"] = clock_ms
+            self._sink = ControlSink(self._descriptor, **sink_kwargs)
+            try:
+                self._open(topic)
+            except Exception as exc:
+                self._sink = None
+                self._input_topic = ""
+                return {"state": "error", "message": f"订阅 {topic} 失败：{exc}"}
+            self._running = True
+            return self._start_reply()
+
+    def _start_reply(self) -> dict:
+        summary = self._status_summary()
+        return {
+            **summary,
+            # Actuator lifecycle contract: `start` returns state="ready", `stop` returns state="idle".
+            "state": "ready",
+            "stream_state": summary["state"],
+            "publish_rate_hz": self._publish_rate_hz,
+            "cmd_duration_s": self._cmd_duration_s,
+            "control_interface": self._interface(),
+        }
+
+    def _halt_action(self, halted: bool) -> dict:
+        if not halted:
+            with self._lock:
+                if not self._dry_run:
+                    blockers = self._blocking_outputs()
+                    if blockers:
+                        return {
+                            "state": "error",
+                            "error": "motion output is active or still settling",
+                            "blocking_outputs": blockers,
+                        }
+                if self._release_failed:
+                    return {
+                        "state": "error",
+                        "error": f"previous zero velocity release failed: {self._release_error}",
+                        "release_failed": True,
+                    }
+        resumed = False
+        with self._lock:
+            if self._shutdown and not halted:
+                return {"state": "error", "message": "驱动正在关闭"}
+            if not self._running:
+                return {"state": "idle", "message": "卡片未在运行"}
+            if not halted and self._paused:
+                resumed = True
+            self._paused = bool(halted)
+            if halted:
+                self._epoch += 1
+        if halted:
+            self._hold()
+            self._rebase_zero()
+        elif resumed:
+            print("[loco_servo] resumed: fresh valid commands may move the chassis", flush=True)
+        return self._status_summary()
+
+    def _stop(self) -> dict:
+        with self._lock:
+            if not self._running:
+                if self._release_failed:
+                    # Retry zero release on explicit stop.
+                    pass
+                else:
+                    return {"state": "idle"}
+            was_running = self._running
+            self._running = False
+            self._paused = False
+            self._watchdog_held = False
+            self._epoch += 1
+            self._sink = None
+            node, ticker = self._sub_node, self._ticker
+            self._sub_node = self._ticker = None
+        try:
+            self._hold(force_live=self._release_failed)
+        finally:
+            if was_running:
+                self._close_node(node, ticker)
+        with self._lock:
+            if self._release_failed:
+                return {
+                    "state": "error",
+                    "error": f"zero velocity release failed: {self._release_error}",
+                    "release_failed": True,
+                }
+        return {"state": "idle"}
+
+    def _interface(self) -> dict:
+        out = dict(self._descriptor_raw)
+        if self._dry_run:
+            out["dry_run"] = True
+        if self._rotate_only:
+            out["rotate_only"] = True
+        return out
+
+    def _info(self) -> dict:
+        summary = self._status_summary()
+        with self._lock:
+            return {
+                **summary,
+                "publish_rate_hz": self._publish_rate_hz,
+                "cmd_duration_s": self._cmd_duration_s,
+                "control_interface": self._interface(),
+            }
+
+    # ── ROS2 subscription (core domain) & watchdog ───────────────────────────
+
+    def _open(self, topic: str) -> None:
+        if self._ros2 is None:
+            return
+        from rclpy.node import Node
+        from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy
+        from std_msgs.msg import String
+
+        node = Node(f"t800_loco_servo_{abs(hash(topic)) % 100000}", context=self._ros2.ctx_core)
+        qos = QoSProfile(
+            depth=1,
+            history=HistoryPolicy.KEEP_LAST,
+            reliability=ReliabilityPolicy.BEST_EFFORT,
+        )
+        node.create_subscription(String, topic, self._on_message, qos)
+        ticker = node.create_timer(WATCHDOG_MS / 2000.0, self._tick)
+        self._ros2.executor_core.add_node(node)
+        self._sub_node = node
+        self._ticker = ticker
+
+    def _close_node(self, node, ticker) -> None:
+        if node is None:
+            return
+        if ticker is not None:
+            try:
+                node.destroy_timer(ticker)
+            except Exception:
+                pass
+        if self._ros2 is not None:
+            try:
+                self._ros2.executor_core.remove_node(node)
+            except Exception:
+                pass
+        try:
+            node.destroy_node()
+        except Exception:
+            pass
+
+    def _on_message(self, message) -> None:
+        raw_data = message.data if hasattr(message, "data") else message
+        if isinstance(raw_data, dict):
+            command = raw_data
+        else:
+            try:
+                command = json.loads(raw_data)
+            except (ValueError, TypeError):
+                return
+        self.handle_command(command)
+
+    def handle_command(self, command: dict) -> None:
+        """Process one decoded `motus.control/1` command dict (also used in offline tests)."""
+        with self._lock:
+            sink = self._sink
+            dry_run = self._dry_run
+            if self._shutdown or not self._running or self._paused or sink is None:
+                return
+        if not dry_run:
+            problem = self._posture_problem()
+            if problem:
+                with self._lock:
+                    self._refused += 1
+                    self._last_command = {
+                        "verdict": "REFUSED",
+                        "reason": problem,
+                        "at": time.time(),
+                    }
+                    need_brake = self._active_motion
+                    self._active_motion = False
+                if need_brake:
+                    self._hold()
+                self._rebase_zero()
+                return
+        with self._lock:
+            self._apply_rejected_posture = False
+        outcome = sink.submit(command)
+        need_rebase = False
+        with self._lock:
+            if self._apply_rejected_posture:
+                self._apply_rejected_posture = False
+                need_rebase = True
+                self._last_command = {
+                    "verdict": "REFUSED",
+                    "reason": self._posture_reason or "posture rejected",
+                    "at": time.time(),
+                }
+            else:
+                self._last_command = {
+                    "verdict": str(getattr(outcome.verdict, "name", outcome.verdict)),
+                    "reason": outcome.reason,
+                    "at": time.time(),
+                }
+                if not outcome.applied:
+                    self._refused += 1
+        if need_rebase:
+            self._rebase_zero()
+
+    def _tick(self) -> None:
+        with self._lock:
+            sink = self._sink if (self._running and not self._paused) else None
+            active_live = self._active_motion and not self._dry_run
+        if active_live and self._posture_problem():
+            self._hold()
+            self._rebase_zero()
+            return
+        if sink is not None:
+            sink.tick()
+
+    def _rebase_zero(self) -> None:
+        with self._lock:
+            sink = self._sink
+        if sink is not None:
+            try:
+                sink.rebase((0.0,) * 6)
+            except Exception:
+                pass
+
+    def _on_watchdog(self) -> None:
+        with self._lock:
+            self._watchdog_held = True
+        self._hold()
+        self._rebase_zero()
+
+    def _on_abort(self, _reason: str = "") -> None:
+        with self._lock:
+            self._watchdog_held = True
+        self._hold()
+        self._rebase_zero()
+
+    # ── motion-state admission & continuous 100Hz publishing ─────────────────
+
+    def _posture_problem(self) -> str:
+        if not self._require_standing:
+            self._posture_reason = ""
+            return ""
+        try:
+            snap = self._motion_reader() or {}
+            motion = str(snap.get("motion") or "")
+            age_sec = snap.get("age_sec")
+            stale = bool(snap.get("stale", False))
+            age_ok = (
+                isinstance(age_sec, (int, float))
+                and not isinstance(age_sec, bool)
+                and math.isfinite(age_sec)
+                and 0.0 <= float(age_sec) <= self._motion_max_age_s
+            )
+            if stale or not age_ok:
+                self._posture_reason = "motion_state 缺失或过期（等待 /motion/motion_state）"
+            elif motion not in WALK_MOTION_STATES:
+                self._posture_reason = (
+                    f"T800 motion_state={motion or 'unknown'}，"
+                    f"不在可行走运控态（{'/'.join(WALK_MOTION_STATES)}）"
+                )
+            else:
+                self._posture_reason = ""
+        except Exception as exc:
+            self._posture_reason = f"读取 motion_state 失败：{exc}"
+        return self._posture_reason
+
+    def _ensure_repeat_thread(self) -> None:
+        with self._lock:
+            if self._repeat_thread is not None and self._repeat_thread.is_alive():
+                return
+            self._repeat_stop.clear()
+            self._repeat_thread = threading.Thread(
+                target=self._repeat_loop,
+                daemon=True,
+                name="t800_loco_servo_repeat",
+            )
+            self._repeat_thread.start()
+
+    def _stop_repeat_thread(self) -> None:
+        self._repeat_stop.set()
+        self._repeat_wakeup.set()
+        with self._lock:
+            thread = self._repeat_thread
+            self._repeat_thread = None
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=1.0)
+
+    def _repeat_loop(self) -> None:
+        period = 1.0 / self._publish_rate_hz
+        while not self._repeat_stop.is_set():
+            with self._lock:
+                twist = self._live_twist
+                deadline = self._live_deadline
+                epoch = self._live_epoch
+                running = self._running and not self._paused and not self._shutdown and not self._dry_run
+            if not running or twist is None:
+                self._repeat_wakeup.wait(timeout=0.05)
+                self._repeat_wakeup.clear()
+                continue
+            now = self._clock()
+            if now >= deadline:
+                # Bounded command duration expired — brake immediately.
+                self._hold()
+                self._rebase_zero()
+                continue
+            if self._posture_problem():
+                self._hold()
+                self._rebase_zero()
+                continue
+            self._publish_live_once(twist, epoch)
+            self._repeat_stop.wait(timeout=period)
+
+    def _publish_body_vel(self, vx: float, vy: float, wz: float) -> None:
+        if self._custom_publisher is not None:
+            self._custom_publisher(vx, vy, wz)
+            return
+        if self._body_pub is None or self._body_msg_type is None or self._robot_node is None:
+            raise RuntimeError("loco_servo BodyVelCmd publisher is not initialized")
+        msg = self._body_msg_type()
+        msg.header.stamp = self._robot_node.get_clock().now().to_msg()
+        msg.header.frame_id = "body"
+        msg.linear_velocity = [float(vx), float(vy)]
+        msg.yaw_velocity = float(wz)
+        self._body_pub.publish(msg)
+
+    def _publish_live_once(self, twist: tuple[float, float, float], epoch: int) -> None:
+        vx, vy, wz = twist
+        with self._pub_lock:
+            with self._lock:
+                if (
+                    self._shutdown
+                    or not self._running
+                    or self._paused
+                    or self._dry_run
+                    or self._epoch != epoch
+                ):
+                    return
+            try:
+                self._publish_body_vel(vx, vy, wz)
+                with self._lock:
+                    self._published += 1
+                    self._pub_err_streak = 0
+            except Exception as exc:
+                with self._lock:
+                    self._publish_errors += 1
+                    self._pub_err_streak += 1
+                    streak = self._pub_err_streak
+                if streak == 1 or streak % 100 == 0:
+                    print(f"[loco_servo] BodyVelCmd publish failed (n={streak}): {exc}", flush=True)
+
+    def _apply(self, values, _gripper=None) -> None:
+        with self._lock:
+            if self._shutdown or not self._running or self._paused:
+                return
+            epoch = self._epoch
+            dry_run = self._dry_run
+            rotate_only = self._rotate_only
+            duration_s = self._cmd_duration_s
+
+        vx, vy, wz = float(values[0]), float(values[1]), float(values[5])
+        if rotate_only and (abs(vx) > 1e-6 or abs(vy) > 1e-6):
+            vx, vy = 0.0, 0.0
+            with self._lock:
+                self._suppressed_translations += 1
+
+        if dry_run:
+            with self._lock:
+                self._applied += 1
+                self._last_twist = (vx, vy, wz)
+            return
+
+        problem = self._posture_problem()
+        if problem:
+            with self._lock:
+                self._refused += 1
+                self._apply_rejected_posture = True
+                need_brake = self._active_motion
+                self._active_motion = False
+            if need_brake:
+                self._hold()
+            return
+
+        if _is_zero_twist(vx, vy, wz):
+            self._hold()
+            return
+
+        with self._pub_lock:
+            resuming_from_hold = False
+            with self._lock:
+                if (
+                    self._shutdown
+                    or not self._running
+                    or self._paused
+                    or self._epoch != epoch
+                    or self._dry_run
+                ):
+                    return
+                if self._watchdog_held:
+                    self._watchdog_held = False
+                    resuming_from_hold = True
+            if resuming_from_hold:
+                print(
+                    f"[loco_servo] resuming live motion after watchdog/abort hold "
+                    f"(vx={vx:+.2f}, vy={vy:+.2f}, wz={wz:+.2f})",
+                    flush=True,
+                )
+            try:
+                self._publish_body_vel(vx, vy, wz)
+                with self._lock:
+                    self._applied += 1
+                    self._published += 1
+                    self._last_twist = (vx, vy, wz)
+                    self._live_twist = (vx, vy, wz)
+                    self._live_deadline = self._clock() + duration_s
+                    self._live_epoch = epoch
+                    self._active_motion = True
+                    self._pub_err_streak = 0
+                self._repeat_wakeup.set()
+            except Exception as exc:
+                with self._lock:
+                    self._publish_errors += 1
+                    self._pub_err_streak += 1
+                    streak = self._pub_err_streak
+                if streak == 1 or streak % 100 == 0:
+                    print(f"[loco_servo] BodyVelCmd publish failed (n={streak}): {exc}", flush=True)
+
+    def _hold(self, *, force_live: bool = False) -> None:
+        # Advance _epoch under _lock before waiting on _pub_lock so any
+        # in-flight _apply() or repeat-loop publish is invalidated and cannot
+        # emit a non-zero command after zero brake.
+        with self._lock:
+            self._epoch += 1
+            self._live_twist = None
+            self._live_deadline = 0.0
+            self._active_motion = False
+            if self._dry_run and not force_live:
+                self._holds += 1
+                self._last_twist = _ZERO_TWIST
+                return
+        with self._pub_lock:
+            try:
+                self._publish_body_vel(0.0, 0.0, 0.0)
+                with self._lock:
+                    self._holds += 1
+                    self._published += 1
+                    self._last_twist = _ZERO_TWIST
+                    self._active_motion = False
+                    self._release_failed = False
+                    self._release_error = None
+                    self._stop_err_streak = 0
+            except Exception as exc:
+                with self._lock:
+                    self._publish_errors += 1
+                    self._stop_err_streak += 1
+                    self._release_failed = True
+                    self._release_error = str(exc)
+                    streak = self._stop_err_streak
+                if streak == 1 or streak % 100 == 0:
+                    print(f"[loco_servo] zero brake publish failed (n={streak}): {exc}", flush=True)
