@@ -365,7 +365,12 @@ class VendorLinkTest(unittest.TestCase):
             first_ack = child_events.pop()
             self.assertEqual(first_ack[:2], ("velocity_ack", first_rid))
             link._route(first_ack)
+            self.assertEqual(link.velocity_status(), {
+                "last_ack": {"seq": 9001, "accepted": True, "reason": None},
+                "rejected_count": 0,
+            })
 
+            motion.set_servo_velocity.return_value = {"accepted": False, "reason": "base is not ready"}
             second = {"seq": 9002, "values": [0.0, 0.0, 0.0]}
             link.offer_velocity(second)
             link._send_latest_velocity(conn)
@@ -378,6 +383,12 @@ class VendorLinkTest(unittest.TestCase):
             second_ack = child_events.pop()
             self.assertEqual(second_ack[:2], ("velocity_ack", second_rid))
             link._route(second_ack)
+            self.assertEqual(link.velocity_status(), {
+                "last_ack": {"seq": 9002, "accepted": False, "reason": "base is not ready"},
+                "rejected_count": 1,
+            })
+            link._route(("velocity_ack", first_rid, {"accepted": False, "reason": "late"}))
+            self.assertEqual(link.velocity_status()["rejected_count"], 1)
         finally:
             link.close()
 

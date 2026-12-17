@@ -44,6 +44,15 @@ class DeployContract(unittest.TestCase):
         dockerfile = (HERE / 'Dockerfile').read_text()
         self.assertIn('from audio_msgs.msg import AudioChunk', dockerfile)
 
+    def test_image_starts_with_ros_and_q1_overlays_for_test_commands(self):
+        dockerfile = (HERE / 'Dockerfile').read_text()
+        entrypoint = (HERE / 'deploy' / 'entrypoint.sh').read_text()
+        self.assertIn('ENTRYPOINT ["/bin/bash", "/usr/local/bin/q1-entrypoint"]', dockerfile)
+        self.assertIn('jsonschema>=4,<5', dockerfile)
+        for overlay in ('/opt/ros/humble/setup.bash', '/ros_ws/install/setup.bash',
+                        '/q1_ws/install/setup.bash'):
+            self.assertIn(f'source {overlay}', entrypoint)
+
 
 
 if __name__ == '__main__':

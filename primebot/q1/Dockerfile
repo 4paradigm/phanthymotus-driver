@@ -31,10 +31,14 @@ COPY deploy/jetson_main.py /work/primebot/q1/jetson_main.py
 RUN /bin/bash -ec 'source /opt/ros/humble/setup.bash && source /q1_ws/install/setup.bash && python3 -c "from aimdk_msgs.srv import PlayTts, GetVolume, SetVolume, StopTtsTraceId; from aimdk_msgs.msg import TtsStatus; from rclpy.type_support import check_for_type_support; [check_for_type_support(t) for t in (PlayTts, GetVolume, SetVolume, StopTtsTraceId, TtsStatus)]"'
 ENV PYTHONPATH=/work PYTHONUNBUFFERED=1 RCUTILS_COLORIZED_OUTPUT=0 RMW_IMPLEMENTATION=rmw_fastrtps_cpp
 ENV HOME=/tmp ROS_LOG_DIR=/tmp/q1-ros-log
-RUN command -v parec >/dev/null && /bin/bash -ec 'source /opt/ros/humble/setup.bash && source /ros_ws/install/setup.bash && /usr/bin/python3 -c "from audio_msgs.msg import AudioChunk"'
+COPY deploy/entrypoint.sh /usr/local/bin/q1-entrypoint
+# The review runner overrides CMD and installs only the pytest runner packages.
+RUN /usr/bin/python3 -m pip install --no-cache-dir --index-url https://pypi.org/simple 'jsonschema>=4,<5'
+RUN command -v parec >/dev/null && /bin/bash /usr/local/bin/q1-entrypoint /usr/bin/python3 -c \
+    'import rclpy; from aimdk_msgs.msg import Bms; from audio_msgs.msg import AudioChunk; from nav_msgs.msg import Odometry; from jsonschema import Draft202012Validator'
 RUN gst-inspect-1.0 v4l2src >/dev/null && gst-inspect-1.0 jpegenc >/dev/null \
     && gst-inspect-1.0 videorate >/dev/null && gst-inspect-1.0 videoscale >/dev/null \
     && /usr/bin/python3 -c "from primebot.q1 import camera_rgb, camera_relay"
 EXPOSE 15748
-ENTRYPOINT []
-CMD ["/bin/bash", "-c", "source /opt/ros/humble/setup.bash && source /ros_ws/install/setup.bash && source /q1_ws/install/setup.bash && exec /usr/bin/python3 /work/primebot/q1/main.py"]
+ENTRYPOINT ["/bin/bash", "/usr/local/bin/q1-entrypoint"]
+CMD ["/usr/bin/python3", "/work/primebot/q1/main.py"]

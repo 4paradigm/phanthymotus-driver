@@ -13,9 +13,6 @@ from servo_protocol import (FUTURE_TOLERANCE_MS, MAX_AGE_MS, MAX_LINEAR_SPEED,
 
 WATCHDOG_MS = MAX_AGE_MS
 WATCHDOG_POLL_S = .05
-LINEAR_LIMIT = MAX_LINEAR_SPEED
-YAW_LIMIT = MAX_YAW_SPEED
-MIN_SPEED = MIN_GAIT_SPEED
 PINNED_AXIS_STEP = 1e-6
 MAX_PAYLOAD = 4096
 ZERO = (0., 0., 0.)
@@ -23,11 +20,11 @@ DESCRIPTOR = {
     "control_interface": "motus.control/1", "mode": "twist", "dof": 6,
     "joint_names": ["vx", "vy", "vz", "wx", "wy", "wz"], "frame": "base_link",
     "units": {"linear": "m/s", "angular": "rad/s", "time": "s"},
-    "limits": {"lower": [-LINEAR_LIMIT, -LINEAR_LIMIT, 0, 0, 0, -YAW_LIMIT],
-               "upper": [LINEAR_LIMIT, LINEAR_LIMIT, 0, 0, 0, YAW_LIMIT],
-               "min_magnitude": [MIN_SPEED, MIN_SPEED, 0, 0, 0, MIN_SPEED],
-               "max_delta_per_step": [MIN_SPEED, MIN_SPEED, PINNED_AXIS_STEP,
-                                      PINNED_AXIS_STEP, PINNED_AXIS_STEP, MIN_SPEED],
+    "limits": {"lower": [-MAX_LINEAR_SPEED, -MAX_LINEAR_SPEED, 0, 0, 0, -MAX_YAW_SPEED],
+               "upper": [MAX_LINEAR_SPEED, MAX_LINEAR_SPEED, 0, 0, 0, MAX_YAW_SPEED],
+               "min_magnitude": [MIN_GAIT_SPEED, MIN_GAIT_SPEED, 0, 0, 0, MIN_GAIT_SPEED],
+               "max_delta_per_step": [MIN_GAIT_SPEED, MIN_GAIT_SPEED, PINNED_AXIS_STEP,
+                                      PINNED_AXIS_STEP, PINNED_AXIS_STEP, MIN_GAIT_SPEED],
                "zero_immediate": True},
     "rate": {"max_hz": 20., "expected_hz": 10., "watchdog_ms": WATCHDOG_MS,
              "max_command_ttl_ms": WATCHDOG_MS, "max_obs_age_ms": MAX_OBSERVATION_AGE_MS},
@@ -48,6 +45,7 @@ class VelocityStream:
         self.last = {}
         # Restarting the card must advance beyond the prior stream's sequence.
         self.vendor_seq = time.monotonic_ns()
+        self.last_submitted_seq = None
         self._pending_frame = None
         self.sink = ControlSink(
             DESCRIPTOR, self.apply, clock=lambda: self.clock() * 1000,
@@ -75,6 +73,7 @@ class VelocityStream:
             "ttl_ms": min(source.get("ttl_ms", WATCHDOG_MS), WATCHDOG_MS),
             "values": list(velocity),
         })
+        self.last_submitted_seq = self.vendor_seq
 
     def watchdog(self):
         """Send zero velocity to the vendor link and reset the slew baseline."""
@@ -88,7 +87,7 @@ class VelocityStream:
     def apply(self, values, _gripper):
         vx, vy, _, _, _, wz = values
         # ControlSink limits the step; only this adapter applies the Q1 gait floor.
-        self.velocity = tuple(value if abs(value) >= MIN_SPEED else 0.
+        self.velocity = tuple(value if abs(value) >= MIN_GAIT_SPEED else 0.
                               for value in (vx, vy, wz))
         self._emit(self.velocity, self._pending_frame)
 
@@ -107,8 +106,8 @@ class VelocityStream:
         if type(message.get("dof")) is not int or not valid_values:
             self.last = {"verdict": "rejected", "reason": "Invalid velocity dimensions or axis limits."}
             return self.last
-        if planar_speed > LINEAR_LIMIT + 1e-9:
-            self.last = {"verdict": "rejected", "reason": f"Planar speed exceeds {LINEAR_LIMIT:.2f} m/s."}
+        if planar_speed > MAX_LINEAR_SPEED + 1e-9:
+            self.last = {"verdict": "rejected", "reason": f"Planar speed exceeds {MAX_LINEAR_SPEED:.2f} m/s."}
             return self.last
         now = self.clock()
         # A brake frame bypasses the rate limiter. No other frame can renew a lease
@@ -241,6 +240,11 @@ class LocoServoCard:
         with self.lock:
             if action in (self.PREFIX, "info"):
                 status = self.stream.info() if self.stream else {"state": "idle", "dry_run": True}
+                if self.stream and not self.stream.dry_run:
+                    status["vendor_velocity"] = {
+                        **self.link.velocity_status(),
+                        "last_submitted_seq": self.stream.last_submitted_seq,
+                    }
                 return {**status, "hardware_enabled": self.hardware_enabled,
                         "control_interface": self._descriptor(),
                         "input_topic": self.topic}

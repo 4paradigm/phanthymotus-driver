@@ -53,7 +53,10 @@ class LinkSession:
                 if time.monotonic() >= deadline:
                     result = {"accepted": False, "reason": "速度帧在厂家进程中已过期"}
                 else:
-                    result = self.motion.set_servo_velocity(payload) if self.motion else {"accepted": False}
+                    if self.motion is None:
+                        result = {"accepted": False, "reason": "Q1 motion controller is unavailable"}
+                    else:
+                        result = self.motion.set_servo_velocity(payload)
             except Exception as exc:  # malformed frames must not kill the vendor link
                 result = {"accepted": False, "reason": str(exc)}
             self.send(("velocity_ack", rid, result))
@@ -301,6 +304,8 @@ class VendorLink:
         self._velocity_latest = None
         self._velocity_seq = 0
         self._velocity_inflight = None
+        self._velocity_ack = None
+        self._velocity_rejections = 0
         self.on_done = lambda action_id, status, result: None
 
     # -- lifecycle -------------------------------------------------------------
@@ -342,6 +347,11 @@ class VendorLink:
 
     def battery(self):
         return self._battery
+
+    def velocity_status(self):
+        with self._lock:
+            return {"last_ack": dict(self._velocity_ack) if self._velocity_ack else None,
+                    "rejected_count": self._velocity_rejections}
 
     def offer_velocity(self, command):
         """Keep only the newest Core-domain velocity frame while the link is ready."""
@@ -511,14 +521,27 @@ class VendorLink:
             self._velocity_latest = None
             # Serialize writes with motion, light, TTS and shutdown messages.
             conn.send(("velocity", seq, command, time.monotonic() + 0.5))
-            self._velocity_inflight = seq
+            self._velocity_inflight = (seq, command["seq"])
 
     def _route(self, event):
         kind = event[0]
         if kind == "velocity_ack":
+            _, rid, result = event
             with self._lock:
-                if self._velocity_inflight == event[1]:
-                    self._velocity_inflight = None
+                if self._velocity_inflight is None or self._velocity_inflight[0] != rid:
+                    return  # Late acknowledgements cannot change the current status.
+                _, frame_seq = self._velocity_inflight
+                self._velocity_inflight = None
+                previous = self._velocity_ack
+                accepted = result["accepted"]
+                reason = result.get("reason")
+                self._velocity_ack = {"seq": frame_seq, "accepted": accepted, "reason": reason}
+                if not accepted:
+                    self._velocity_rejections += 1
+                count = self._velocity_rejections
+            if not accepted and (previous is None or previous["accepted"]
+                                 or previous["reason"] != reason or count % 100 == 0):
+                print(f"[loco_servo] vendor rejected velocity frame (total {count}): {reason}", flush=True)
             return
         if kind == "battery":
             self._battery = event[1]
@@ -560,6 +583,7 @@ class VendorLink:
             self._conn = self._process = None
             self._velocity_inflight = None
             self._velocity_latest = None
+            self._velocity_ack = None
             pending, self._pending = self._pending, {}
             tracked, self._tracked = self._tracked, set()
         if not self._closing.is_set() and self._unreachable is None:

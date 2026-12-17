@@ -131,7 +131,7 @@ on a Q1 or confirmed against a Q1 vendor safety specification.
 
 | Limit | Current value | Basis |
 | --- | --- | --- |
-| Minimum gait speed | `0.20 m/s` | Initial software threshold, not Q1-validated |
+| Minimum gait speed | `0.20 m/s` | Matches the existing `loco` movement floor, not a vendor safety specification |
 | Linear and yaw caps | `0.30 m/s` and `0.30 rad/s` | Initial software envelope, not Q1-validated |
 | Command lease | `300 ms` | Starting value copied from the R1 watchdog, not Q1-validated |
 | Observation age | `600 ms` | Initial perception/transport allowance, not Q1-validated |
@@ -522,7 +522,8 @@ default true) and are video-only otherwise.
 Run the suite in the Q1 driver image. Source ROS 2 and both installed overlays
 before invoking pytest so `rclpy` and the compiled Q1 SDK messages are importable.
 The command installs the test-only requirements, including `pytest` and
-`jsonschema`, without adding them to the production image.
+`jsonschema`. Container network access is used for that installation. The DDS tests
+use isolated ROS domains and simulated publishers.
 
 The DDS integration tests use simulated publishers and SDK services on isolated domains.
 The default suite includes the battery integration test. Set `Q1_RUN_DDS_TESTS=1`

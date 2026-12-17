@@ -113,6 +113,18 @@ class CardTest(unittest.TestCase):
         status = card.dispatch("info", {})
         self.assertTrue(status["dry_run"])
         self.assertEqual(status["control_interface"], DESCRIPTOR)
+        card.stream = VelocityStream(dry_run=False)
+        card.topic = "/servo"
+        card.link.velocity_status.return_value = {
+            "last_ack": {"seq": 3, "accepted": False, "reason": "Q1 not ready"},
+            "rejected_count": 2,
+        }
+        status = card.dispatch("info", {})
+        self.assertEqual(status["vendor_velocity"], {
+            "last_ack": {"seq": 3, "accepted": False, "reason": "Q1 not ready"},
+            "rejected_count": 2, "last_submitted_seq": None,
+        })
+        card.stream = None
         with patch.object(card, "_subscription_node") as subscribe:
             card.hardware_enabled = False
             result = card.dispatch("start", {"input_topic": "/test", "dry_run": False,

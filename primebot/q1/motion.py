@@ -111,15 +111,12 @@ class MotionController:
                 return {"error": "Q1 姿态动作正在执行，底盘暂不可用于移动", "state": "busy"}
             if self.servo_active:
                 self._stop_servo_locked()
-            # Require a fresh zero before a navigation stream may reacquire
-            # the base after a call-shaped locomotion action.
-            self.servo_rearm_required = True
-            self.active_tool = tool_name
             try:
                 self.standing_mode()
             except ValueError as exc:
                 self.state = {"state": "failed", "busy": False, "message": str(exc)}
                 return {"error": str(exc), **self.state}
+            self.active_tool = tool_name
             self.cancel.clear()
             self.state = {"state": "preparing", "busy": True, "action": action}
             if action == "move":
@@ -131,6 +128,8 @@ class MotionController:
                 self.worker = None
                 self.state = {"state": "failed", "busy": False, "message": str(exc)}
                 return {"error": str(exc), **self.state}
+            # Require a fresh zero before streaming can reacquire the base.
+            self.servo_rearm_required = True
             return {**self.state, "accepted": True}
 
     def run(self, action, args, completion):

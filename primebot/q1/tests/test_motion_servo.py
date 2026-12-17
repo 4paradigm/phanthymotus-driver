@@ -5,7 +5,7 @@ import sys
 import threading
 from types import ModuleType
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 Q1 = Path(__file__).resolve().parents[1]
 ROOT = Q1.parents[1]
@@ -80,6 +80,39 @@ class MotionServoOwnershipTest(unittest.TestCase):
         self.assertEqual(controller.servo_last_seq, 11)
         self.assertFalse(replayed["accepted"])
         self.assertIn("序号回退或重复", replayed["reason"])
+
+    def test_failed_loco_precondition_does_not_require_servo_rearm(self):
+        motion_module = load_motion_module()
+        controller = self.controller(motion_module)
+        controller.disabled_tools = set()
+        controller.cancel = Mock()
+        controller.servo_external_motion = False
+        controller.servo_active = True
+
+        def stop_servo():
+            controller.servo_active = False
+
+        with patch.object(controller, "_stop_servo_locked", side_effect=stop_servo) as stop_servo_mock, \
+             patch.object(controller, "standing_mode", side_effect=ValueError("not standing")), \
+             patch.object(motion_module, "Thread") as worker:
+            result = controller.handle("move", {"_tool_name": "loco", "duration": 1.0, "publish_duration": 1.0})
+        self.assertEqual(result["state"], "failed")
+        self.assertFalse(controller.servo_active)
+        self.assertFalse(controller.servo_rearm_required)
+        stop_servo_mock.assert_called_once()
+        worker.assert_not_called()
+
+    def test_accepted_loco_action_requires_servo_rearm(self):
+        motion_module = load_motion_module()
+        controller = self.controller(motion_module)
+        controller.disabled_tools = set()
+        controller.cancel = Mock()
+        controller.servo_external_motion = False
+        with patch.object(controller, "standing_mode"), patch.object(motion_module, "Thread") as worker:
+            result = controller.handle("move", {"_tool_name": "loco", "duration": 1.0, "publish_duration": 1.0})
+        self.assertTrue(result["accepted"])
+        self.assertTrue(controller.servo_rearm_required)
+        worker.return_value.start.assert_called_once()
 
     def test_guard_has_single_owner_until_explicit_release(self):
         motion_module = load_motion_module()
