@@ -257,3 +257,51 @@ def validate_feedback(value, *, instance_id, clock_id, now_ns,
         if receipt.get("error") is not None:
             _text(receipt["error"], "receipt_error", maximum=1024)
     return copy.deepcopy(value)
+
+
+
+def validate_loopback_dds_profile(path, *, error: str = "dds_requires_loopback_profile") -> None:
+    """Ensure a FastDDS profile pins Domain 42 traffic strictly to loopback UDPv4."""
+    import ipaddress
+    import xml.etree.ElementTree as ET
+
+    try:
+        root = ET.parse(path).getroot()
+    except (OSError, ET.ParseError, ValueError) as exc:
+        raise ValueError(error) from exc
+
+    for element in root.iter():
+        element.tag = element.tag.split("}")[-1]
+
+    defaults = [
+        p for p in root.iter("participant") if p.get("is_default_profile") == "true"
+    ]
+    if (
+        len(defaults) != 1
+        or (defaults[0].findtext("rtps/useBuiltinTransports") or "").strip().lower() != "false"
+    ):
+        raise ValueError(error)
+
+    transports = {}
+    for descriptor in root.iter("transport_descriptor"):
+        tid = (descriptor.findtext("transport_id") or "").strip()
+        if not tid or tid in transports:
+            raise ValueError(error)
+        transports[tid] = descriptor
+
+    ids = [(p.text or "").strip() for p in defaults[0].findall("rtps/userTransports/transport_id")]
+    if not ids or any(not tid or tid not in transports for tid in ids):
+        raise ValueError(error)
+
+    for tid in ids:
+        descriptor = transports[tid]
+        if (descriptor.findtext("type") or "").strip() != "UDPv4":
+            raise ValueError(error)
+        addresses = [(a.text or "").strip() for a in descriptor.findall("interfaceWhiteList/*")]
+        if not addresses:
+            raise ValueError(error)
+        try:
+            if any(not ipaddress.ip_address(addr).is_loopback for addr in addresses):
+                raise ValueError(error)
+        except ValueError as exc:
+            raise ValueError(error) from exc
