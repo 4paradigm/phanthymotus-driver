@@ -64,18 +64,44 @@ ABS_RZ = 0x05     # R2 analog trigger
 ABS_HAT0X = 0x10  # D-pad X (-1 left, +1 right)
 ABS_HAT0Y = 0x11  # D-pad Y (-1 up, +1 down -> inverted to +1 up)
 
-# Linux input-event-codes.h BTN codes for DualSense (hid-playstation)
-BTN_SOUTH = 0x130   # Cross
-BTN_EAST = 0x131    # Circle
-BTN_NORTH = 0x133   # Triangle
-BTN_WEST = 0x134    # Square
-BTN_TL = 0x136      # L1
-BTN_TR = 0x137      # R1
-BTN_SELECT = 0x13A  # Create / Share
-BTN_START = 0x13B   # Options
-BTN_MODE = 0x13C    # PS
-BTN_THUMBL = 0x13D  # L3
-BTN_THUMBR = 0x13E  # R3
+# Linux input-event-codes.h BTN codes (hid-playstation vs hid-generic)
+BTN_SOUTH = 0x130   # hid-playstation: Cross | hid-generic: Square
+BTN_EAST = 0x131    # hid-playstation: Circle | hid-generic: Cross
+BTN_C = 0x132       # hid-generic only: Circle
+BTN_NORTH = 0x133   # Triangle (both)
+BTN_WEST = 0x134    # hid-playstation: Square | hid-generic: L1
+BTN_Z = 0x135       # hid-generic only: R1
+BTN_TL = 0x136      # hid-playstation: L1 | hid-generic: L2 digital
+BTN_TR = 0x137      # hid-playstation: R1 | hid-generic: R2 digital
+BTN_TL2 = 0x138     # hid-generic: Create
+BTN_TR2 = 0x139     # hid-generic: Options
+BTN_SELECT = 0x13A  # hid-playstation: Create | hid-generic: L3
+BTN_START = 0x13B   # hid-playstation: Options | hid-generic: R3
+BTN_MODE = 0x13C    # PS (both)
+BTN_THUMBL = 0x13D  # hid-playstation: L3 | hid-generic: Touchpad click
+BTN_THUMBR = 0x13E  # hid-playstation: R3 | hid-generic: Mic mute
+
+
+class AxisSpec:
+    __slots__ = ("name", "kind", "invert")
+
+    def __init__(self, name: str, kind: str, invert: bool = False) -> None:
+        self.name = name
+        self.kind = kind  # "stick", "trigger", or "hat"
+        self.invert = invert
+
+
+class DriverLayout:
+    __slots__ = ("name", "axes", "buttons", "stick_axes", "trigger_axes", "hat_axes")
+
+    def __init__(self, name: str, axes: dict[int, AxisSpec], buttons: dict[int, str]) -> None:
+        self.name = name
+        self.axes = axes
+        self.buttons = buttons
+        self.stick_axes = tuple(code for code, spec in axes.items() if spec.kind == "stick")
+        self.trigger_axes = tuple(code for code, spec in axes.items() if spec.kind == "trigger")
+        self.hat_axes = tuple(code for code, spec in axes.items() if spec.kind == "hat")
+
 
 BUTTON_CODE_MAP: dict[int, str] = {
     BTN_SOUTH: "cross",
@@ -90,6 +116,52 @@ BUTTON_CODE_MAP: dict[int, str] = {
     BTN_SELECT: "create",
     BTN_MODE: "ps",
 }
+
+HID_GENERIC_BUTTON_CODE_MAP: dict[int, str] = {
+    BTN_SOUTH: "square",    # 0x130
+    BTN_EAST: "cross",      # 0x131
+    BTN_C: "circle",        # 0x132
+    BTN_NORTH: "triangle",  # 0x133
+    BTN_WEST: "l1",         # 0x134
+    BTN_Z: "r1",            # 0x135
+    BTN_TL2: "create",      # 0x138
+    BTN_TR2: "options",     # 0x139
+    BTN_SELECT: "l3",       # 0x13A
+    BTN_START: "r3",        # 0x13B
+    BTN_MODE: "ps",         # 0x13C
+}
+
+LAYOUT_HID_PLAYSTATION = DriverLayout(
+    name="hid-playstation",
+    axes={
+        ABS_X: AxisSpec("lx", "stick", False),
+        ABS_Y: AxisSpec("ly", "stick", True),
+        ABS_RX: AxisSpec("rx", "stick", False),
+        ABS_RY: AxisSpec("ry", "stick", True),
+        ABS_Z: AxisSpec("l2", "trigger", False),
+        ABS_RZ: AxisSpec("r2", "trigger", False),
+        ABS_HAT0X: AxisSpec("dpad_x", "hat", False),
+        ABS_HAT0Y: AxisSpec("dpad_y", "hat", True),
+    },
+    buttons=BUTTON_CODE_MAP,
+)
+
+# Verified on Jetson 5.15.148-tegra (sh-fr3) without CONFIG_HID_PLAYSTATION:
+# ABS_Z/ABS_RZ carry the right stick (~128 at rest) and ABS_RX/ABS_RY carry L2/R2 (0 at rest).
+LAYOUT_HID_GENERIC = DriverLayout(
+    name="hid-generic",
+    axes={
+        ABS_X: AxisSpec("lx", "stick", False),
+        ABS_Y: AxisSpec("ly", "stick", True),
+        ABS_Z: AxisSpec("rx", "stick", False),
+        ABS_RZ: AxisSpec("ry", "stick", True),
+        ABS_RX: AxisSpec("l2", "trigger", False),
+        ABS_RY: AxisSpec("r2", "trigger", False),
+        ABS_HAT0X: AxisSpec("dpad_x", "hat", False),
+        ABS_HAT0Y: AxisSpec("dpad_y", "hat", True),
+    },
+    buttons=HID_GENERIC_BUTTON_CODE_MAP,
+)
 
 BUTTON_NAMES: tuple[str, ...] = (
     "cross",
@@ -145,6 +217,72 @@ def eviocgkey(length: int = KEY_BITMASK_BYTES) -> int:
     return (2 << 30) | (length << 16) | (ord("E") << 8) | 0x18
 
 
+def eviocgbit(ev_type: int, length: int = KEY_BITMASK_BYTES) -> int:
+    """Compute Linux ``EVIOCGBIT(ev, len)`` ioctl request code (x86_64 & aarch64)."""
+    return (2 << 30) | (length << 16) | (ord("E") << 8) | (0x20 + ev_type)
+
+
+def _bit_is_set(buf: bytes | bytearray, code: int) -> bool:
+    byte_idx = code // 8
+    return byte_idx < len(buf) and bool(buf[byte_idx] & (1 << (code % 8)))
+
+
+def detect_layout_from_key_bits(key_bits: bytes | bytearray) -> DriverLayout:
+    """Detect ``hid-generic`` vs ``hid-playstation`` from an ``EVIOCGBIT(EV_KEY)`` bitmask.
+
+    Under ``hid-generic``, HID Button Page 0x09 usages 1..15 map contiguously to
+    ``0x130..0x13e``, setting both ``BTN_C`` (0x132) and ``BTN_Z`` (0x135).
+    ``hid-playstation`` leaves both unset.
+    """
+    if _bit_is_set(key_bits, BTN_C) and _bit_is_set(key_bits, BTN_Z):
+        return LAYOUT_HID_GENERIC
+    return LAYOUT_HID_PLAYSTATION
+
+
+def detect_driver_layout(
+    device_path: str | Path,
+    fd: int | None = None,
+    *,
+    sysfs_root: str | Path = "/sys/class/input",
+) -> DriverLayout:
+    """Auto-detect ``hid-generic`` vs ``hid-playstation`` for an opened DualSense node."""
+    event_name = Path(device_path).name
+    if event_name.startswith("event"):
+        hid_dev = Path(sysfs_root) / event_name / "device" / "device"
+        uevent = hid_dev / "uevent"
+        if uevent.is_file():
+            try:
+                for line in uevent.read_text(encoding="utf-8").splitlines():
+                    if line.startswith("DRIVER="):
+                        drv = line.split("=", 1)[1].strip().lower()
+                        if drv == "hid-generic":
+                            return LAYOUT_HID_GENERIC
+                        if drv == "playstation" or "playstation" in drv:
+                            return LAYOUT_HID_PLAYSTATION
+            except OSError:
+                pass
+        driver_link = hid_dev / "driver"
+        if driver_link.is_symlink():
+            try:
+                drv = os.path.basename(os.readlink(driver_link)).lower()
+                if drv == "hid-generic":
+                    return LAYOUT_HID_GENERIC
+                if drv == "playstation" or "playstation" in drv:
+                    return LAYOUT_HID_PLAYSTATION
+            except OSError:
+                pass
+
+    if fd is not None and fcntl is not None:
+        buf = bytearray(KEY_BITMASK_BYTES)
+        try:
+            fcntl.ioctl(fd, eviocgbit(EV_KEY, len(buf)), buf)
+            return detect_layout_from_key_bits(buf)
+        except OSError:
+            pass
+
+    return LAYOUT_HID_PLAYSTATION
+
+
 def query_abs_info(fd: int) -> tuple[dict[int, tuple[int, int]], dict[int, int]]:
     """Query axis ``(min, max)`` ranges and current values via ``EVIOCGABS``.
 
@@ -167,8 +305,12 @@ def query_abs_info(fd: int) -> tuple[dict[int, tuple[int, int]], dict[int, int]]
     return ranges, current_values
 
 
-def query_key_states(fd: int) -> dict[str, bool] | None:
-    """Query current kernel button states via ``EVIOCGKEY``.
+def query_key_states(
+    fd: int,
+    *,
+    layout: DriverLayout = LAYOUT_HID_PLAYSTATION,
+) -> dict[str, bool] | None:
+    """Query current kernel button states via ``EVIOCGKEY`` using ``layout``.
 
     Returns ``None`` when ioctl is unsupported (e.g. non-evdev pipe in tests).
     """
@@ -179,12 +321,7 @@ def query_key_states(fd: int) -> dict[str, bool] | None:
         fcntl.ioctl(fd, eviocgkey(len(buf)), buf)
     except OSError:
         return None
-    states: dict[str, bool] = {}
-    for code, name in BUTTON_CODE_MAP.items():
-        byte_idx = code // 8
-        bit_mask = 1 << (code % 8)
-        states[name] = bool(byte_idx < len(buf) and (buf[byte_idx] & bit_mask))
-    return states
+    return {name: _bit_is_set(buf, code) for code, name in layout.buttons.items()}
 
 
 def _has_capability_bit(cap_hex: str, bit: int, word_bits: int | None = None) -> bool:
@@ -367,12 +504,14 @@ class DualSenseState:
         *,
         deadzone: float = 0.08,
         reader_watchdog_ms: float = DEFAULT_READER_WATCHDOG_MS,
+        layout: DriverLayout = LAYOUT_HID_PLAYSTATION,
     ) -> None:
         self._lock = threading.Lock()
         self._deadzone = max(0.0, min(0.95, float(deadzone)))
         self._reader_watchdog_ms = max(50.0, float(reader_watchdog_ms))
+        self._layout: DriverLayout = layout
         self._ranges: dict[int, tuple[int, int]] = dict(DEFAULT_ABS_RANGES)
-        self._raw_axes: dict[int, int] = self._neutral_raw_axes(self._ranges)
+        self._raw_axes: dict[int, int] = self._neutral_raw_axes(self._ranges, self._layout)
         self._buttons: dict[str, bool] = dict(ZERO_BUTTONS)
         self._connected = False
         self._connection_epoch = 0
@@ -386,17 +525,31 @@ class DualSenseState:
         self._ps_estop_latched = False
 
     @staticmethod
-    def _neutral_raw_axes(ranges: dict[int, tuple[int, int]]) -> dict[int, int]:
+    def _neutral_raw_axes(
+        ranges: dict[int, tuple[int, int]],
+        layout: DriverLayout = LAYOUT_HID_PLAYSTATION,
+    ) -> dict[int, int]:
         raw: dict[int, int] = {}
-        for axis in STICK_AXES:
+        for axis in layout.stick_axes:
             lo, hi = ranges[axis]
             raw[axis] = (lo + hi) // 2
-        for axis in TRIGGER_AXES:
+        for axis in layout.trigger_axes:
             lo, _hi = ranges[axis]
             raw[axis] = lo
-        for axis in HAT_AXES:
+        for axis in layout.hat_axes:
             raw[axis] = 0
         return raw
+
+    @property
+    def layout(self) -> DriverLayout:
+        with self._lock:
+            return self._layout
+
+    def set_layout(self, layout: DriverLayout) -> None:
+        with self._lock:
+            self._layout = layout
+            self._raw_axes = self._neutral_raw_axes(self._ranges, self._layout)
+            self._buttons = dict(ZERO_BUTTONS)
 
     @property
     def connected(self) -> bool:
@@ -444,10 +597,10 @@ class DualSenseState:
                 if axis in ALL_AXES and len(bounds) == 2 and bounds[0] < bounds[1]:
                     merged[axis] = (int(bounds[0]), int(bounds[1]))
             self._ranges = merged
-            self._raw_axes = self._neutral_raw_axes(merged)
+            self._raw_axes = self._neutral_raw_axes(merged, self._layout)
             if initial_values:
                 for axis, val in initial_values.items():
-                    if axis in ALL_AXES:
+                    if axis in self._layout.axes:
                         self._raw_axes[axis] = int(val)
 
     def apply_resync(
@@ -467,10 +620,10 @@ class DualSenseState:
                     if axis in ALL_AXES and len(bounds) == 2 and bounds[0] < bounds[1]:
                         merged[axis] = (int(bounds[0]), int(bounds[1]))
                 self._ranges = merged
-            self._raw_axes = self._neutral_raw_axes(self._ranges)
+            self._raw_axes = self._neutral_raw_axes(self._ranges, self._layout)
             if abs_values:
                 for axis, val in abs_values.items():
-                    if axis in ALL_AXES:
+                    if axis in self._layout.axes:
                         self._raw_axes[axis] = int(val)
             self._buttons = dict(ZERO_BUTTONS)
             if key_states:
@@ -503,7 +656,7 @@ class DualSenseState:
             self._syncing = False
             self._sync_report_seen = False
             if not self._connected:
-                self._raw_axes = self._neutral_raw_axes(self._ranges)
+                self._raw_axes = self._neutral_raw_axes(self._ranges, self._layout)
                 self._buttons = dict(ZERO_BUTTONS)
                 self._reader_alive_mono = 0.0
                 self._ps_estop_latched = False
@@ -523,7 +676,7 @@ class DualSenseState:
             if ev_code == SYN_DROPPED:
                 # Kernel dropped evdev events: immediately fail-safe zero and
                 # discard partial events until SYN_REPORT + ioctl resync.
-                self._raw_axes = self._neutral_raw_axes(self._ranges)
+                self._raw_axes = self._neutral_raw_axes(self._ranges, self._layout)
                 self._buttons = dict(ZERO_BUTTONS)
                 self._syncing = True
                 self._sync_report_seen = False
@@ -540,12 +693,12 @@ class DualSenseState:
 
         self._last_event_mono_ns = int(ts * 1_000_000_000)
         if ev_type == EV_KEY:
-            name = BUTTON_CODE_MAP.get(ev_code)
+            name = self._layout.buttons.get(ev_code)
             if name is not None:
                 self._buttons[name] = bool(ev_value)
                 self._update_ps_latch_locked()
         elif ev_type == EV_ABS:
-            if ev_code in ALL_AXES:
+            if ev_code in self._layout.axes:
                 self._raw_axes[ev_code] = int(ev_value)
 
     def process_event(
@@ -617,16 +770,21 @@ class DualSenseState:
                     dz = self._deadzone
                     r = self._ranges
                     raw = self._raw_axes
-                    axes = {
-                        "lx": shape_stick_axis(raw[ABS_X], *r[ABS_X], deadzone=dz, invert=False),
-                        "ly": shape_stick_axis(raw[ABS_Y], *r[ABS_Y], deadzone=dz, invert=True),
-                        "rx": shape_stick_axis(raw[ABS_RX], *r[ABS_RX], deadzone=dz, invert=False),
-                        "ry": shape_stick_axis(raw[ABS_RY], *r[ABS_RY], deadzone=dz, invert=True),
-                        "l2": shape_trigger_axis(raw[ABS_Z], *r[ABS_Z], deadzone=dz),
-                        "r2": shape_trigger_axis(raw[ABS_RZ], *r[ABS_RZ], deadzone=dz),
-                        "dpad_x": normalize_hat_axis(raw[ABS_HAT0X], invert=False),
-                        "dpad_y": normalize_hat_axis(raw[ABS_HAT0Y], invert=True),
-                    }
+                    axes = dict(ZERO_AXES)
+                    for code, spec in self._layout.axes.items():
+                        val = raw[code]
+                        if spec.kind == "stick":
+                            axes[spec.name] = shape_stick_axis(
+                                val, *r[code], deadzone=dz, invert=spec.invert
+                            )
+                        elif spec.kind == "trigger":
+                            axes[spec.name] = shape_trigger_axis(
+                                val, *r[code], deadzone=dz
+                            )
+                        elif spec.kind == "hat":
+                            axes[spec.name] = normalize_hat_axis(
+                                val, invert=spec.invert
+                            )
                 else:
                     axes = dict(ZERO_AXES)
 
@@ -682,6 +840,23 @@ class DualSenseReader:
     @property
     def connected(self) -> bool:
         return self.state.connected
+
+    @property
+    def driver_layout(self) -> str | None:
+        if not self.state.connected:
+            return None
+        return self.state.layout.name
+
+    def resync_from_kernel(self, fd: int) -> None:
+        """Query current kernel ABS ranges/values and KEY states for the active layout."""
+        layout = self.state.layout
+        ranges, abs_values = query_abs_info(fd)
+        key_states = query_key_states(fd, layout=layout)
+        self.state.apply_resync(
+            ranges=ranges,
+            abs_values=abs_values,
+            key_states=key_states,
+        )
 
     def start(self) -> None:
         with self._lock:
@@ -749,14 +924,17 @@ class DualSenseReader:
             fd: int | None = None
             try:
                 fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
-                ranges, initial_values = query_abs_info(fd)
-                initial_keys = query_key_states(fd)
-                self.state.set_abs_ranges(ranges, initial_values)
+                layout = detect_driver_layout(path, fd)
+                self.state.set_layout(layout)
+                self.state.mark_connected(True)
+                self.resync_from_kernel(fd)
                 with self._lock:
                     self._active_path = path
-                self.state.mark_connected(True, initial_keys=initial_keys)
                 logged_waiting = False
-                print(f"[dualsense] connected: {path}", flush=True)
+                print(
+                    f"[dualsense] connected: {path} (layout={layout.name})",
+                    flush=True,
+                )
 
                 read_chunk = INPUT_EVENT_STRUCT.size * 64
                 pending = b""
@@ -778,14 +956,11 @@ class DualSenseReader:
                     if usable > 0:
                         self.state.feed_bytes(buf[:usable])
                         if self.state.needs_resync:
-                            resync_ranges, resync_abs = query_abs_info(fd)
-                            resync_keys = query_key_states(fd)
-                            self.state.apply_resync(
-                                ranges=resync_ranges,
-                                abs_values=resync_abs,
-                                key_states=resync_keys,
+                            self.resync_from_kernel(fd)
+                            print(
+                                f"[dualsense] resynced after SYN_DROPPED on {path} (layout={layout.name})",
+                                flush=True,
                             )
-                            print(f"[dualsense] resynced after SYN_DROPPED on {path}", flush=True)
                     pending = buf[usable:]
             except OSError as exc:
                 if not stop_event.is_set():

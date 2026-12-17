@@ -97,20 +97,22 @@ Defined in `common/teleop_contract.py` (`build_gamepad_input` / `validate_gamepa
 }
 ```
 
-### Axis & Button Mapping
+### Axis & Button Mapping (`hid-playstation` & `hid-generic` Auto-Detection)
 
-| Field | DualSense Input | Range / Convention |
-|---|---|---|
-| `axes.lx` | Left Stick X (`ABS_X`) | `[-1.0, 1.0]`, right `+1` (deadzone + cubic shaping) |
-| `axes.ly` | Left Stick Y (`ABS_Y`) | `[-1.0, 1.0]`, forward/up `+1` (inverted from Linux Y-down) |
-| `axes.rx` | Right Stick X (`ABS_RX`) | `[-1.0, 1.0]`, right `+1` |
-| `axes.ry` | Right Stick Y (`ABS_RY`) | `[-1.0, 1.0]`, up `+1` (inverted from Linux Y-down) |
-| `axes.l2` / `axes.r2` | L2 / R2 Triggers (`ABS_Z` / `ABS_RZ`) | `[0.0, 1.0]` |
-| `axes.dpad_x` | D-Pad Left / Right (`ABS_HAT0X`) | `{-1, 0, 1}`, right `+1` |
-| `axes.dpad_y` | D-Pad Up / Down (`ABS_HAT0Y`) | `{-1, 0, 1}`, up `+1` (inverted from Linux Y-down) |
-| `deadman_left` / `deadman_right` | `L1` / `R1` | Hold to enable motion (`active: true`) |
-| `boost` | `L3` or `R3` | Speed boost flag |
-| `buttons` | `cross`, `circle`, `triangle`, `square`, `l1`, `r1`, `l3`, `r3`, `options`, `create`, `ps` | Boolean |
+The reader automatically detects whether the Linux kernel bound the DualSense to **`hid-playstation`** or **`hid-generic`** (as on Jetson `5.15.148-tegra` kernels without `CONFIG_HID_PLAYSTATION`, verified on `sh-fr3`) by checking `/sys/class/input/<eventN>/device/device/uevent` (`DRIVER=hid-generic` vs `DRIVER=playstation`) with fallback to `EVIOCGBIT(EV_KEY)` (`0x132` `BTN_C` + `0x135` `BTN_Z` set under `hid-generic`). The detected `driver_layout` is logged at connect and reported in `teleop_device` `info()`.
+
+| Canonical Field | `hid-playstation` | `hid-generic` (Jetson `5.15.148-tegra`) | Range / Convention |
+|---|---|---|---|
+| `axes.lx` | `ABS_X` (`0x00`) | `ABS_X` (`0x00`) | `[-1.0, 1.0]`, right `+1` (deadzone + cubic shaping) |
+| `axes.ly` | `ABS_Y` (`0x01`) | `ABS_Y` (`0x01`) | `[-1.0, 1.0]`, forward/up `+1` (inverted from Linux Y-down) |
+| `axes.rx` | `ABS_RX` (`0x03`) | `ABS_Z` (`0x02`) | `[-1.0, 1.0]`, right `+1` |
+| `axes.ry` | `ABS_RY` (`0x04`) | `ABS_RZ` (`0x05`) | `[-1.0, 1.0]`, up `+1` (inverted from Linux Y-down) |
+| `axes.l2` / `axes.r2` | `ABS_Z` (`0x02`) / `ABS_RZ` (`0x05`) | `ABS_RX` (`0x03`) / `ABS_RY` (`0x04`) | `[0.0, 1.0]` |
+| `axes.dpad_x` | `ABS_HAT0X` (`0x10`) | `ABS_HAT0X` (`0x10`) | `{-1, 0, 1}`, right `+1` |
+| `axes.dpad_y` | `ABS_HAT0Y` (`0x11`) | `ABS_HAT0Y` (`0x11`) | `{-1, 0, 1}`, up `+1` (inverted from Linux Y-down) |
+| `deadman_left` / `deadman_right` | `L1` (`0x136`) / `R1` (`0x137`) | `L1` (`0x134`) / `R1` (`0x135`) | Hold to enable motion (`active: true`) |
+| `boost` | `L3` (`0x13d`) / `R3` (`0x13e`) | `L3` (`0x13a`) / `R3` (`0x13b`) | Speed boost flag |
+| Face / System Buttons | `cross=0x130`, `circle=0x131`, `triangle=0x133`, `square=0x134`, `create=0x13a`, `options=0x13b`, `ps=0x13c` | `square=0x130`, `cross=0x131`, `circle=0x132`, `triangle=0x133`, `create=0x138`, `options=0x139`, `ps=0x13c` | Boolean |
 
 ### Safety Invariants
 - **Level-based evdev watchdog**: Linux `evdev` emits zero `EV_ABS` events while a stick is held steady. The driver retains the last kernel-reported state while the evdev fd is open and the reader loop's 50 ms `select()` heartbeat stays within `reader_watchdog_ms` (default `500 ms`), avoiding stop/resume stuttering during sustained motion while failing safe if the reader thread stalls.

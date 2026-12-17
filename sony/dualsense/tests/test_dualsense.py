@@ -205,6 +205,145 @@ def test_all_buttons_and_boost_mapping() -> None:
 
 
 # ---------------------------------------------------------------------------
+# hid-generic vs hid-playstation auto-detection & mapping (Jetson 5.15-tegra)
+# ---------------------------------------------------------------------------
+
+
+def test_detect_driver_layout_from_sysfs_and_key_bits(tmp_path: Path) -> None:
+    sysfs = tmp_path / "sys_input"
+    (sysfs / "event8" / "device" / "device").mkdir(parents=True)
+    (sysfs / "event8" / "device" / "device" / "uevent").write_text(
+        "DRIVER=hid-generic\nHID_ID=0003:0000054C:00000CE6\n", encoding="utf-8"
+    )
+    assert (
+        evdev_reader.detect_driver_layout("/dev/input/event8", sysfs_root=sysfs)
+        is evdev_reader.LAYOUT_HID_GENERIC
+    )
+
+    (sysfs / "event9" / "device" / "device").mkdir(parents=True)
+    (sysfs / "event9" / "device" / "device" / "uevent").write_text(
+        "DRIVER=playstation\n", encoding="utf-8"
+    )
+    assert (
+        evdev_reader.detect_driver_layout("/dev/input/event9", sysfs_root=sysfs)
+        is evdev_reader.LAYOUT_HID_PLAYSTATION
+    )
+
+    # EVIOCGBIT(EV_KEY) fallback: 0x132 (BTN_C) + 0x135 (BTN_Z) both set -> hid-generic
+    generic_bits = bytearray(evdev_reader.KEY_BITMASK_BYTES)
+    for code in range(0x130, 0x13F):
+        generic_bits[code // 8] |= 1 << (code % 8)
+    assert (
+        evdev_reader.detect_layout_from_key_bits(generic_bits)
+        is evdev_reader.LAYOUT_HID_GENERIC
+    )
+
+    # hid-playstation leaves 0x132 and 0x135 unset
+    ps_bits = bytearray(evdev_reader.KEY_BITMASK_BYTES)
+    for code in evdev_reader.BUTTON_CODE_MAP:
+        ps_bits[code // 8] |= 1 << (code % 8)
+    assert (
+        evdev_reader.detect_layout_from_key_bits(ps_bits)
+        is evdev_reader.LAYOUT_HID_PLAYSTATION
+    )
+
+
+def test_hid_generic_rest_frame_axes_buttons_and_syn_dropped_resync() -> None:
+    state = evdev_reader.DualSenseState(
+        deadzone=0.08,
+        reader_watchdog_ms=500.0,
+        layout=evdev_reader.LAYOUT_HID_GENERIC,
+    )
+    state.mark_connected(True, now_mono=10.0)
+
+    # Exact sh-fr3 rest frame: sticks near 128 (ABS_X=128, ABS_Y=128, ABS_Z=127, ABS_RZ=129),
+    # triggers at 0 (ABS_RX=0, ABS_RY=0) -> MUST normalize to exact 0.0 (zero phantom motion!)
+    state.apply_resync(
+        abs_values={
+            evdev_reader.ABS_X: 128,
+            evdev_reader.ABS_Y: 128,
+            evdev_reader.ABS_Z: 127,
+            evdev_reader.ABS_RZ: 129,
+            evdev_reader.ABS_RX: 0,
+            evdev_reader.ABS_RY: 0,
+            evdev_reader.ABS_HAT0X: 0,
+            evdev_reader.ABS_HAT0Y: 0,
+        },
+        key_states={"l1": True},
+        now_mono=10.01,
+    )
+    rest = state.snapshot(seq=1, now_mono=10.02)
+    assert_contract_shape(rest)
+    assert rest["active"] is True
+    assert rest["deadman_left"] is True
+    assert _axes(rest) == {k: 0.0 for k in GAMEPAD_AXES}
+
+    # Verify hid-generic right stick (ABS_Z/ABS_RZ), triggers (ABS_RX/ABS_RY),
+    # and all canonical buttons (0x130..0x13c)
+    blob = b"".join(
+        [
+            pack_event(evdev_reader.EV_ABS, evdev_reader.ABS_Z, 255),   # rx = +1
+            pack_event(evdev_reader.EV_ABS, evdev_reader.ABS_RZ, 0),    # ry = +1 (inverted)
+            pack_event(evdev_reader.EV_ABS, evdev_reader.ABS_RX, 255),  # l2 = +1
+            pack_event(evdev_reader.EV_ABS, evdev_reader.ABS_RY, 128),  # r2 ~ 0.46
+            pack_event(evdev_reader.EV_KEY, 0x130, 1),  # square
+            pack_event(evdev_reader.EV_KEY, 0x131, 1),  # cross
+            pack_event(evdev_reader.EV_KEY, 0x132, 1),  # circle
+            pack_event(evdev_reader.EV_KEY, 0x133, 1),  # triangle
+            pack_event(evdev_reader.EV_KEY, 0x134, 1),  # l1
+            pack_event(evdev_reader.EV_KEY, 0x135, 1),  # r1
+            pack_event(evdev_reader.EV_KEY, 0x138, 1),  # create
+            pack_event(evdev_reader.EV_KEY, 0x139, 1),  # options
+            pack_event(evdev_reader.EV_KEY, 0x13A, 1),  # l3
+            pack_event(evdev_reader.EV_KEY, 0x13B, 1),  # r3
+            pack_event(evdev_reader.EV_SYN, evdev_reader.SYN_REPORT, 0),
+        ]
+    )
+    state.feed_bytes(blob, now_mono=10.03)
+    snap = state.snapshot(seq=2, now_mono=10.04)
+    assert_contract_shape(snap)
+    axes = _axes(snap)
+    btns = _buttons(snap)
+    assert axes["rx"] == pytest.approx(1.0)
+    assert axes["ry"] == pytest.approx(1.0)
+    assert axes["l2"] == pytest.approx(1.0)
+    assert 0.4 < axes["r2"] < 0.55
+    for name in ("square", "cross", "circle", "triangle", "l1", "r1", "create", "options", "l3", "r3"):
+        assert btns[name] is True, f"hid-generic button {name} not decoded"
+    assert snap["deadman_left"] is True
+    assert snap["deadman_right"] is True
+    assert snap["boost"] is True
+
+    # PS (0x13c) latches safe-stop under hid-generic
+    state.process_event(evdev_reader.EV_KEY, 0x13C, 1, now_mono=10.05)
+    ps_snap = state.snapshot(seq=3, now_mono=10.06)
+    assert _buttons(ps_snap)["ps"] is True
+    assert ps_snap["active"] is False
+    assert _axes(ps_snap) == {k: 0.0 for k in GAMEPAD_AXES}
+
+    # Clear PS latch, then test SYN_DROPPED resync under hid-generic
+    state.process_event(evdev_reader.EV_KEY, 0x13C, 0, now_mono=10.07)
+    state.process_event(evdev_reader.EV_KEY, 0x134, 0, now_mono=10.07)
+    state.process_event(evdev_reader.EV_KEY, 0x135, 0, now_mono=10.07)
+    state.feed_bytes(
+        pack_event(evdev_reader.EV_SYN, evdev_reader.SYN_DROPPED, 0)
+        + pack_event(evdev_reader.EV_SYN, evdev_reader.SYN_REPORT, 0),
+        now_mono=10.08,
+    )
+    assert state.needs_resync is True
+    state.apply_resync(
+        abs_values={evdev_reader.ABS_Z: 0, evdev_reader.ABS_RZ: 128, evdev_reader.ABS_RX: 0, evdev_reader.ABS_RY: 0},
+        key_states={"r1": True},
+        now_mono=10.09,
+    )
+    resynced = state.snapshot(seq=4, now_mono=10.10)
+    assert resynced["active"] is True
+    assert resynced["deadman_right"] is True
+    assert _axes(resynced)["rx"] == pytest.approx(-1.0)
+    assert _axes(resynced)["l2"] == 0.0
+
+
+# ---------------------------------------------------------------------------
 # Safety invariants: level-based hold, reader watchdog, SYN_DROPPED, PS latch
 # ---------------------------------------------------------------------------
 

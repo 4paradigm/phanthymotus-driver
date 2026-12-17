@@ -205,6 +205,7 @@ class DualSensePlugin:
             "state": "running" if self._running else "idle",
             "connected": self._reader.connected,
             "device_path": self._reader.active_device_path,
+            "driver_layout": self._reader.driver_layout,
             "publish_hz": self.publish_hz,
             "published_count": self._published_count,
             "topic_out": self._topic_out(),
