@@ -8,46 +8,46 @@ from common.vendor_runtime import action_schema, tool
 
 
 _OPERATION_OPTIONS: list[dict[str, str]] = [
-    {"const": "turnOn", "title": "开启运营 (turnOn)"},
-    {"const": "turnOff", "title": "关闭运营 (turnOff，需密码)"},
-    {"const": "poweron", "title": "设备上电 (poweron)"},
-    {"const": "poweroff", "title": "设备断电 (poweroff，需密码)"},
-    {"const": "armreset", "title": "机械臂复位 (armreset，需密码)"},
-    {"const": "recovery", "title": "故障恢复 (recovery)"},
-    {"const": "clean", "title": "整机清洗 (clean)"},
-    {"const": "disinfection", "title": "消毒 (disinfection)"},
-    {"const": "jugclean", "title": "奶缸清洗 (jugclean)"},
-    {"const": "jugback", "title": "奶缸回位 (jugback)"},
-    {"const": "sinkclean", "title": "水槽清洗 (sinkclean)"},
-    {"const": "syrupclean", "title": "糖浆管路清洗 (syrupclean)"},
+    {"const": "turnOn", "title": "turnOn"},
+    {"const": "turnOff", "title": "turnOff"},
+    {"const": "poweron", "title": "poweron"},
+    {"const": "poweroff", "title": "poweroff"},
+    {"const": "armreset", "title": "armreset"},
+    {"const": "recovery", "title": "recovery"},
+    {"const": "clean", "title": "clean"},
+    {"const": "disinfection", "title": "disinfection"},
+    {"const": "jugclean", "title": "jugclean"},
+    {"const": "jugback", "title": "jugback"},
+    {"const": "sinkclean", "title": "sinkclean"},
+    {"const": "syrupclean", "title": "syrupclean"},
 ]
 
 _DOOR_ACTION_OPTIONS: list[dict[str, str]] = [
-    {"const": "open", "title": "开门 (open)"},
-    {"const": "close", "title": "强制关门 (close，需密码)"},
+    {"const": "open", "title": "open"},
+    {"const": "close", "title": "close"},
 ]
 
 _ORDER_OPERATION_OPTIONS: list[dict[str, str]] = [
-    {"const": "pause", "title": "暂停制作 (pause)"},
-    {"const": "cancelPause", "title": "取消暂停 (cancelPause)"},
-    {"const": "ignore", "title": "忽略该杯 (ignore)"},
-    {"const": "cancelIgnore", "title": "取消忽略 (cancelIgnore)"},
-    {"const": "redo", "title": "重做该杯 (redo)"},
+    {"const": "pause", "title": "pause"},
+    {"const": "cancelPause", "title": "cancelPause"},
+    {"const": "ignore", "title": "ignore"},
+    {"const": "cancelIgnore", "title": "cancelIgnore"},
+    {"const": "redo", "title": "redo"},
 ]
 
 _MENU_STATE_OPTIONS: list[dict[str, Any]] = [
-    {"const": 1, "title": "在售 (1)"},
-    {"const": 0, "title": "下架 (0)"},
+    {"const": 1, "title": "On sale"},
+    {"const": 0, "title": "Off sale"},
 ]
 
 _INCLUDE_SUB_CORP_OPTIONS: list[dict[str, Any]] = [
-    {"const": 0, "title": "不包含下级企业 (0)"},
-    {"const": 1, "title": "包含下级企业 (1)"},
+    {"const": 0, "title": "Exclude subsidiaries"},
+    {"const": 1, "title": "Include subsidiaries"},
 ]
 
 _IMAGE_STATUS_OPTIONS: list[dict[str, Any]] = [
-    {"const": 1, "title": "启用 (1)"},
-    {"const": 0, "title": "禁用 (0)"},
+    {"const": 1, "title": "Enabled"},
+    {"const": 0, "title": "Disabled"},
 ]
 
 
@@ -119,9 +119,9 @@ def _menu_choice(
     description: str,
     *,
     value_type: str = "string",
-    prompt: str = "请选择饮品",
+    prompt: str = "Select a drink",
 ) -> dict[str, Any]:
-    placeholder = {"const": "", "title": prompt if options else "暂无可选饮品"}
+    placeholder = {"const": "", "title": prompt if options else "No drinks available"}
     schema: dict[str, Any] = {"type": value_type, "description": description}
     if value_type == "integer":
         schema.update(type=["integer", "string"], minimum=1)
@@ -138,6 +138,7 @@ def build_coffee_tools(
     name_options: list[dict[str, Any]],
     id_options: list[dict[str, Any]],
     full_name_options: list[dict[str, Any]] | None = None,
+    print_options: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Build all 4 ArmCafe MCP tool definitions."""
     # Sensors stream continuously via topic_out without exposing executable action forms.
@@ -174,6 +175,7 @@ def build_coffee_tools(
                 [
                     "goods_name",
                     "count",
+                    "print_image_id",
                     "flower",
                     "print_image_path",
                     "print_image_base64",
@@ -202,12 +204,19 @@ def build_coffee_tools(
         {
             "goods_name": goods_name_prop,
             "count": _choice(
-                [{"const": count, "title": f"{count} 杯"} for count in range(1, max_cups_per_order + 1)],
+                [{"const": count, "title": f"{count} cup" if count == 1 else f"{count} cups"} for count in range(1, max_cups_per_order + 1)],
                 type="integer",
                 minimum=1,
                 maximum=max_cups_per_order,
                 default=1,
                 description=f"下单杯数，限位范围 [1, {max_cups_per_order}]（默认 1）",
+            ),
+            "print_image_id": _choice(
+                [{"const": "", "title": "Select a pattern (optional)" if print_options else "No gallery patterns available"},
+                 *(print_options or [])],
+                type=["integer", "string"],
+                minimum=1,
+                description="选择设备图库中已启用的印花图案。也可用图片 URL 或上传自定义图。",
             ),
             "flower": {
                 "type": "string",
@@ -317,7 +326,7 @@ def build_coffee_tools(
     full_goods_name_prop = _menu_choice(
         full_name_options if full_name_options is not None else name_options,
         "选择饮品（含已下架饮品）。清除单价覆盖时留空会清除全部。",
-        prompt="未选择（清除单价时表示全部）",
+        prompt="No drink selected (clear all overrides)",
     )
 
     ops_schema = action_schema(
@@ -423,9 +432,9 @@ def build_coffee_tools(
             },
             "is_welcome": _choice(
                 [
-                    {"const": "", "title": "请选择"},
-                    {"const": True, "title": "开启"},
-                    {"const": False, "title": "关闭"},
+                    {"const": "", "title": "Select an option"},
+                    {"const": True, "title": "On"},
+                    {"const": False, "title": "Off"},
                 ],
                 type=["boolean", "string"],
                 description="选择是否开启迎宾动作",
@@ -507,7 +516,7 @@ def build_coffee_tools(
                 "description": "物料停机阈值（可选，非负数值 >= 0；count_way=20 时不提交该字段）",
             },
             "count_way": _choice(
-                [{"const": "", "title": "使用默认行为"}, {"const": 10, "title": "按量"}, {"const": 20, "title": "按次"}],
+                [{"const": "", "title": "Use default"}, {"const": 10, "title": "By quantity"}, {"const": 20, "title": "By count"}],
                 type=["integer", "string"],
                 description="选择物料计量方式",
             ),
@@ -558,7 +567,7 @@ def build_coffee_tools(
                 "description": "设备序列号 SN（可选，留空自动补全）",
             },
             "status": _choice(
-                [{"const": "", "title": "使用默认行为"}, *_IMAGE_STATUS_OPTIONS],
+                [{"const": "", "title": "Use default"}, *_IMAGE_STATUS_OPTIONS],
                 type=["integer", "string"],
                 description="选择拉花图片启停状态（默认查询全部，新增时默认启用）",
             ),

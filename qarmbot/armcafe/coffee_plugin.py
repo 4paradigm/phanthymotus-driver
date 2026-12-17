@@ -60,6 +60,7 @@ class CoffeePlugin:
         ros2: Any = None,
         *,
         client: CoffeeApiClient | None = None,
+        tools_changed: Callable[[], None] | None = None,
         notify: Callable[[str, str, dict[str, Any]], None] | None = None,
     ):
         self.config = config or {}
@@ -69,15 +70,18 @@ class CoffeePlugin:
         self._namespace = namespace.strip("/") or "qarmbot_armcafe"
 
         self._poll_interval_s = max(0.5, float(cfg.get("poll_interval_s", 3.0) or 3.0))
-        self._menu_poll_interval_s = max(0.5, float(cfg.get("menu_poll_interval_s", 5.0) or 5.0))
+        self._menu_poll_interval_s = max(0.5, float(cfg.get("menu_poll_interval_s", 2.0) or 2.0))
         self._order_poll_interval_s = max(1.0, float(cfg.get("order_poll_interval_s", 2.0) or 2.0))
         self._order_timeout_s = max(10.0, float(cfg.get("order_timeout_s", 600.0) or 600.0))
         self._max_cups_per_order = max(1, min(10, int(cfg.get("max_cups_per_order", 10) or 10)))
 
         self._notify = notify
+        self._tools_changed = tools_changed
+        self._print_options: dict[int, tuple[str, str]] = {}
         self._completion_gate = CompletionGate()
         self._last_state_log_err: str | None = None
         self._last_menu_log_err: str | None = None
+        self._last_gallery_log_err: str | None = None
         self._last_publish_log_err: str | None = None
 
         self._lock = threading.RLock()
@@ -109,7 +113,6 @@ class CoffeePlugin:
         }
         self._last_menu: list[dict[str, Any]] = []
         self._last_full_menu: list[dict[str, Any]] = []
-        self._last_menu_state_filter: int = 1
         self._last_menu_error: str | None = None
         self._order_in_progress = False
         self._active_order: dict[str, Any] | None = None
@@ -211,8 +214,8 @@ class CoffeePlugin:
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
         """Build menu hint options strictly from in-memory caches (zero network I/O)."""
         with self._lock:
-            menu_snapshot = list(self._last_menu)
-            full_snapshot = list(self._last_full_menu) if self._last_full_menu else list(self._last_menu)
+            menu_snapshot = self._menu_with_prices(self._last_menu)
+            full_snapshot = self._menu_with_prices(self._last_full_menu or self._last_menu)
         name_options: list[dict[str, Any]] = []
         id_options: list[dict[str, Any]] = []
         seen_names: set[str] = set()
@@ -257,6 +260,11 @@ class CoffeePlugin:
 
     def get_tools(self) -> list[dict[str, Any]]:
         name_options, id_options, full_name_options = self._cached_menu_dropdown_options()
+        with self._lock:
+            print_options = [
+                {"const": image_id, "title": title}
+                for image_id, (title, _) in self._print_options.items()
+            ]
         return build_coffee_tools(
             topics=self._topics,
             max_cups_per_order=self._max_cups_per_order,
@@ -264,6 +272,7 @@ class CoffeePlugin:
             name_options=name_options,
             id_options=id_options,
             full_name_options=full_name_options,
+            print_options=print_options,
         )
 
     def _ensure_ros_publishers(self) -> None:
@@ -405,6 +414,7 @@ class CoffeePlugin:
             stop_event.wait(self._poll_interval_s)
 
     def _menu_poll_loop(self, stop_event: threading.Event) -> None:
+        next_gallery_poll = 0.0
         while not stop_event.is_set():
             if self.client.configured:
                 try:
@@ -412,6 +422,9 @@ class CoffeePlugin:
                 except Exception as exc:
                     if not stop_event.is_set():
                         self._log_error_transition("_last_menu_log_err", "menu poll", self._format_cloud_error(exc))
+                if not stop_event.is_set() and time.monotonic() >= next_gallery_poll:
+                    self._poll_print_options()
+                    next_gallery_poll = time.monotonic() + 30
             stop_event.wait(self._menu_poll_interval_s)
 
     def _publish_json(self, publisher: Any, payload: dict[str, Any]) -> None:
@@ -435,15 +448,43 @@ class CoffeePlugin:
                 "last_order": dict(self._last_order) if self._last_order else None,
             }
 
+    def _menu_with_prices(self, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        with self._lock:
+            decorated = []
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                mid, name, cloud_price = self._extract_menu_item_meta(item)
+                override = self._price_override(mid, name)
+                decorated.append({
+                    **item,
+                    "price": cloud_price if override is None else override,
+                    "cloud_price": cloud_price,
+                    "price_overridden": override is not None,
+                })
+            return decorated
+
+    def _menu_changed(self) -> None:
+        if self._tools_changed is not None:
+            self._tools_changed()
+
     def _menu_payload(self) -> dict[str, Any]:
         with self._lock:
+            menu = self._menu_with_prices(self._last_menu)
             payload: dict[str, Any] = {
                 "timestamp": time.time(),
                 "configured": self.client.configured,
-                "state_filter": self._last_menu_state_filter,
-                "count": len(self._last_menu),
-                "menu": list(self._last_menu),
+                "state_filter": 1,
+                "count": len(menu),
+                "menu": menu,
             }
+            for item in menu:
+                mid, name, price = self._extract_menu_item_meta(item)
+                if name and mid is not None:
+                    summary = f"¥{price}" if price is not None else "Price unavailable"
+                    if item["price_overridden"]:
+                        summary += f" (cloud: ¥{item['cloud_price']})"
+                    payload[f"{name} ({mid})"] = summary
             if self._last_menu_error:
                 payload["error"] = self._last_menu_error
             return payload
@@ -494,7 +535,7 @@ class CoffeePlugin:
                 )
                 if stop_event is not None and stop_event.is_set():
                     return self._menu_payload()
-                off_sale_items: list[dict[str, Any]] = []
+                off_sale_items: list[dict[str, Any]] | None = None
                 if state_int == 1:
                     try:
                         off_sale_items = self.client.query_menu(
@@ -502,18 +543,23 @@ class CoffeePlugin:
                             equipment_id=equipment_id,
                             state=0,
                         )
-                    except Exception:
-                        off_sale_items = []
+                    except CoffeeApiError:
+                        pass
                 if stop_event is not None and stop_event.is_set():
                     return self._menu_payload()
                 with self._lock:
+                    before = (self._last_menu, self._last_full_menu)
                     if state_int == 1:
                         self._last_menu = list(items)
-                        self._last_full_menu = self._merge_full_menu(list(items), list(off_sale_items))
+                        if off_sale_items is None:
+                            off_sale_items = [item for item in self._last_full_menu if item.get("_menu_state") == 0]
+                        self._last_full_menu = self._merge_full_menu(list(items), off_sale_items)
                     else:
                         self._last_full_menu = self._merge_full_menu(list(self._last_menu), list(items))
-                    self._last_menu_state_filter = state_int
                     self._last_menu_error = None
+                    changed = before != (self._last_menu, self._last_full_menu)
+                if changed:
+                    self._menu_changed()
                 self._log_error_transition("_last_menu_log_err", "menu poll", None)
             except Exception as exc:
                 if stop_event is not None and stop_event.is_set():
@@ -528,7 +574,41 @@ class CoffeePlugin:
         self._publish_json(self._menu_publisher, payload)
         return payload
 
+    def _poll_print_options(self) -> None:
+        try:
+            self._refresh_print_options()
+        except Exception as exc:
+            self._log_error_transition("_last_gallery_log_err", "print gallery", self._format_cloud_error(exc))
+        else:
+            self._log_error_transition("_last_gallery_log_err", "print gallery", None)
+
+    def _refresh_print_options(self) -> None:
+        page = self.client.query_print_images(status=1, page_size=100)
+        options = {}
+        for image in page["images"]:
+            if not isinstance(image, dict) or str(image.get("status", 1)) != "1":
+                continue
+            raw_id = str(image.get("id", ""))
+            url = image.get("url") or image.get("imageUrl") or image.get("printImageUrl")
+            if raw_id.isdigit() and int(raw_id) > 0 and isinstance(url, str) and url.startswith(("https://", "http://")):
+                image_id = int(raw_id)
+                title = str(image.get("name") or image.get("imageName") or f"Pattern {image_id}")
+                options[image_id] = (title, url)
+        with self._lock:
+            changed = self._print_options != options
+            self._print_options = options
+        if changed:
+            self._menu_changed()
+
     def _resolve_flower_url(self, source: dict[str, Any], *, default_flower: str = "") -> str:
+        image_id = source.get("print_image_id")
+        if image_id not in (None, ""):
+            self._refresh_print_options()
+            with self._lock:
+                selected = self._print_options.get(int(image_id))
+            if selected is None:
+                raise ValueError("Selected print pattern is unavailable")
+            return selected[1]
         flower = str(source.get("flower") or "").strip()
         if flower:
             return flower
@@ -599,13 +679,14 @@ class CoffeePlugin:
             "count": len(by_id) + len(by_name),
         }
 
-    def _resolve_effective_price(self, make_config_id: int, goods_name: str, menu_price: Any) -> float:
+    def _price_override(self, make_config_id: int | None, goods_name: str) -> float | None:
         with self._lock:
-            if make_config_id in self._price_overrides_by_id:
-                return self._price_overrides_by_id[make_config_id]
-            name_key = goods_name.strip()
-            if name_key and name_key in self._price_overrides_by_name:
-                return self._price_overrides_by_name[name_key]
+            return self._price_overrides_by_id.get(make_config_id, self._price_overrides_by_name.get(goods_name.strip()))
+
+    def _resolve_effective_price(self, make_config_id: int, goods_name: str, menu_price: Any) -> float:
+        override = self._price_override(make_config_id, goods_name)
+        if override is not None:
+            return override
         if menu_price is None or (isinstance(menu_price, str) and not menu_price.strip()):
             raise ValueError(
                 f"menu item {goods_name or make_config_id!r} has no price; "
@@ -646,6 +727,8 @@ class CoffeePlugin:
                 self._price_overrides_by_id[int(key)] = price
             else:
                 self._price_overrides_by_name[key] = price
+        self._publish_json(self._menu_publisher, self._menu_payload())
+        self._menu_changed()
         return {"key": key, "price": price, "overrides": self._price_overrides_snapshot()}
 
     def clear_price_override(self, goods_name_or_id: Any = None) -> dict[str, Any]:
@@ -662,6 +745,9 @@ class CoffeePlugin:
             else:
                 removed = self._price_overrides_by_name.pop(key, None) is not None
                 cleared = key
+        if removed:
+            self._publish_json(self._menu_publisher, self._menu_payload())
+            self._menu_changed()
         return {"cleared": cleared, "removed": removed, "overrides": self._price_overrides_snapshot()}
 
     def start_try_make(self, args: dict[str, Any]) -> dict[str, Any]:
@@ -743,7 +829,6 @@ class CoffeePlugin:
         menu = self.client.query_menu(corp_uuid=corp_uuid, equipment_id=equipment_id, state=1)
         with self._lock:
             self._last_menu = list(menu)
-            self._last_menu_state_filter = 1
             self._last_menu_error = None
 
         default_flower = self._resolve_flower_url(args)
@@ -1294,6 +1379,9 @@ class CoffeePlugin:
                 }
             if action == "start":
                 self._require_authenticated_for_start("coffee_maker")
+                if not self._menu_poller_running:
+                    self._refresh_menu()
+                    self._poll_print_options()
                 with self._lock:
                     self._active_tools.add("coffee_maker")
                 return {"state": "ready", "configured": self.client.configured}
@@ -1324,9 +1412,9 @@ class CoffeePlugin:
                         self._last_full_menu = self._merge_full_menu(list(menu), off_existing)
                     else:
                         self._last_full_menu = self._merge_full_menu(list(self._last_menu), list(menu))
-                    self._last_menu_state_filter = state_filter
                     self._last_menu_error = None
-                return {"state": "ok", "count": len(menu), "menu": menu}
+                self._menu_changed()
+                return {"state": "ok", "count": len(menu), "menu": self._menu_with_prices(menu)}
             if action == "status":
                 otd_uuid = args.get("otd_uuid")
                 if otd_uuid:
@@ -1339,6 +1427,9 @@ class CoffeePlugin:
                     return {"state": "ok", "otd_uuid": str(otd_uuid), "otd": otd}
                 return {"state": "ok", **self._state_payload()}
             if action in ("make", "make_latte_art", "make_batch"):
+                # The canvas can submit values from fields hidden by an action switch.
+                if action != "make_latte_art":
+                    args.pop("print_image_id", None)
                 return self._start_make(args)
             raise ValueError(f"unsupported coffee_maker action: {action}")
 

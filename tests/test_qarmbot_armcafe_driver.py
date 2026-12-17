@@ -75,6 +75,8 @@ def _make_fake_coffee_requester(
             otd_counters[uid] = pos + 1
             st = seq[min(pos, len(seq) - 1)]
             return {"code": 200, "result": {"otdUUID": uid, "makeState": st}}
+        if url.endswith("/wxmini/wxmini/admin/print-image/page"):
+            return {"code": 200, "result": {"list": [], "total": 0}}
         raise AssertionError(f"unexpected url: {url}")
 
     return requester, calls
@@ -698,7 +700,8 @@ def test_dynamic_menu_oneof_dropdown_zero_network_io():
 
     cfg = {"coffee": {"account": "u", "password": "p", "equipment_id": 12, "menu_poll_interval_s": 60.0}}
     client = CoffeeApiClient(cfg, requester=requester)
-    coffee = CoffeePlugin(cfg, client=client, notify=lambda *_: None)
+    changed = threading.Event()
+    coffee = CoffeePlugin(cfg, client=client, notify=lambda *_: None, tools_changed=changed.set)
     bundle = DriverBundle([coffee])
     try:
         # Before menu sync: render a placeholder dropdown with zero network I/O.
@@ -711,12 +714,16 @@ def test_dynamic_menu_oneof_dropdown_zero_network_io():
         ):
             assert "examples" not in prop
             assert prop["enum"] == [""]
-            assert prop["oneOf"] == [{"const": "", "title": "暂无可选饮品"}]
+            assert prop["oneOf"] == [{"const": "", "title": "No drinks available"}]
         assert len(calls) == 0
 
         # Refresh menu via coffee_menu.status (syncs on-sale + off-sale for full menu dropdown).
         st = bundle.dispatch("coffee_menu", {"action": "status"})
         assert st["count"] == 2
+        assert changed.is_set()
+        changed.clear()
+        coffee._refresh_menu()
+        assert not changed.is_set()
         calls_after_refresh = len(calls)
 
         # get_tools() now exposes direct top-level oneOf dropdowns with zero additional network I/O.
@@ -742,6 +749,17 @@ def test_dynamic_menu_oneof_dropdown_zero_network_io():
         assert "[已下架]" in ops_name_oneof[3]["title"]
         batch_item = tools_after["coffee_maker"]["inputSchema"]["properties"]["items"]["items"]
         assert batch_item["properties"]["goodsName"]["enum"] == name_prop["enum"]
+
+        coffee.set_price_override("郁金香拿铁", 0.01)
+        assert changed.is_set()
+        menu = bundle.dispatch("coffee_maker", {"action": "menu"})
+        assert menu["menu"][0]["price"] == 0.01
+        assert menu["menu"][0]["cloud_price"] == 18.5
+        assert menu["menu"][0]["price_overridden"] is True
+        assert coffee._menu_payload()["郁金香拿铁 (3124)"] == "¥0.01 (cloud: ¥18.5)"
+        assert "¥0.01" in coffee.get_tools()[2]["inputSchema"]["properties"]["goods_name"]["oneOf"][1]["title"]
+        coffee.clear_price_override("郁金香拿铁")
+        assert coffee._menu_payload()["menu"][0]["price"] == 18.5
     finally:
         coffee.stop()
 
@@ -765,6 +783,12 @@ def test_latte_art_flower_url_and_print_image_upload_validation(tmp_path):
             return {"code": 200, "result": {"orderCode": "ORD-ART", "orderUUID": "ou", "items": [{"otdUUID": "otd_1"}]}}
         if url.endswith("/order/place/otdstatus"):
             return {"code": 200, "result": {"otdUUID": "otd_1", "makeState": "SUCCESS"}}
+        if url.endswith("/wxmini/wxmini/admin/print-image/page"):
+            assert payload["status"] == 1
+            return {"code": 200, "result": {"list": [
+                {"id": 7, "name": "星星", "url": "https://cdn.example.com/star.png", "status": 1},
+                {"id": 8, "url": "https://cdn.example.com/off.png", "status": 0},
+            ]}}
         raise AssertionError(url)
 
 
@@ -835,7 +859,7 @@ def test_latte_art_flower_url_and_print_image_upload_validation(tmp_path):
         done.clear()
         res3 = bundle.dispatch(
             "coffee_maker",
-            {"action": "make", "goods_name": "拿铁", "flower": "https://cdn.example.com/custom.png"},
+            {"action": "make", "goods_name": "拿铁", "flower": "https://cdn.example.com/custom.png", "print_image_id": 7},
         )
         coffee.response_sent(res3["action_id"])
         assert done.wait(timeout=2.0)
@@ -851,6 +875,19 @@ def test_latte_art_flower_url_and_print_image_upload_validation(tmp_path):
         coffee.response_sent(res4["action_id"])
         assert done.wait(timeout=2.0)
         assert len(created_orders[3]["items"]) == 1 and created_orders[3]["items"][0]["count"] == 2
+        assert bundle.dispatch("coffee_maker", {"action": "start"})["state"] == "ready"
+        image_prop = coffee.get_tools()[2]["inputSchema"]["properties"]["print_image_id"]
+        assert image_prop["enum"] == ["", 7]
+        done.clear()
+        selected = bundle.dispatch(
+            "coffee_maker",
+            {"action": "make_latte_art", "goods_name": "拿铁", "print_image_id": "7"},
+        )
+        coffee.response_sent(selected["action_id"])
+        assert done.wait(timeout=2.0)
+        assert created_orders[-1]["items"][0]["flower"] == "https://cdn.example.com/star.png"
+        with pytest.raises(ValueError, match="unavailable"):
+            bundle.dispatch("coffee_maker", {"action": "make_latte_art", "goods_name": "拿铁", "print_image_id": 8})
     finally:
         coffee.stop()
 
