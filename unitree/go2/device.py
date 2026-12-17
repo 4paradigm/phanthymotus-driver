@@ -477,7 +477,10 @@ class _LocoStateNode(Node):
     def _on_state(self, msg) -> None:
         now = time.monotonic()
         try:
-            self._sport_mode = {"mode": int(msg.mode), "progress": float(msg.progress),
+            progress = float(msg.progress)
+            if not math.isfinite(progress):
+                raise ValueError("Non-finite sport-mode progress")
+            self._sport_mode = {"mode": int(msg.mode), "progress": progress,
                                 "gait_type": int(msg.gait_type),
                                 "error_code": int(msg.error_code), "ts": now}
         except Exception:

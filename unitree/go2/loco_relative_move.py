@@ -2,17 +2,51 @@
 import math
 import json
 import os
+from collections import deque
 from pathlib import Path
 import threading
 import time
 from uuid import uuid4
 
-from common.relative_motion import MotionTrace
-
 try:
     from .relative_feedback import RelativeController, MotionSafety, SafetyViolation
 except ImportError:
     from relative_feedback import RelativeController, MotionSafety, SafetyViolation
+
+
+class MotionTrace:
+    """Recent preview plus full history for the time-limited task; no per-tick stdout."""
+    def __init__(self, initial, target, settings):
+        self.started = time.monotonic()
+        self.wall_time = time.time()
+        self.records = deque(maxlen=400)
+        self.total = 0
+        self.all_records = []
+        self.initial, self.target, self.settings = dict(initial), dict(target), settings
+
+    def add(self, event, **fields):
+        now = time.monotonic()
+        record = dict(event=event, elapsed_s=now - self.started, **fields)
+        self.records.append(record)
+        self.all_records.append(record)
+        self.total += 1
+        return record
+
+    def export(self, full=False):
+        def clean(value):
+            if isinstance(value, float) and not math.isfinite(value):
+                return None
+            if isinstance(value, dict):
+                return {key: clean(item) for key, item in value.items()}
+            if isinstance(value, (list, tuple, deque)):
+                return [clean(item) for item in value]
+            return value
+        return clean(dict(version=1, started_unix_s=self.wall_time,
+                          started_monotonic_s=self.started,
+                          time_basis='local_callback_receive; source_capture_time_unavailable',
+                          initial=self.initial, requested_target=self.target, settings=self.settings,
+                          record_count=self.total, dropped_records=0 if full else max(0, self.total - len(self.records)),
+                          records=self.all_records if full else self.records))
 
 
 class LocoRelativeMovePlugin:
@@ -241,10 +275,7 @@ class LocoRelativeMovePlugin:
         return state
 
     def dispatch_base(self, plugin, action, args):
-        # Go2 adds damp (emergency stop) and navigation stops to G1's list.
-        stopping = action in ("stop_move", "emergency_stop", "stop", "interrupt_motion",
-                              "damp", "stop_nav") or (
-            action == "switch_mode" and args.get("mode") == "emergency_stop")
+        stopping = action in ("stop_move", "stop", "damp", "stop_nav")
         querying = action.startswith("get_") or action.endswith("_get") or action in (
             "list", "list_tags", "list_maps", "check", "check_mode", "info")
         cancelled = None

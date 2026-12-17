@@ -23,7 +23,7 @@ plugins:
     allowed_modes: []
     # Initial G1-derived safety estimates. The timing, tilt and speed
     # envelopes are not validated for Go2. Controller tolerances and limits
-    # in common.relative_motion (position, heading, settling, stall) are also
+    # in relative_feedback.py (position, heading, settling, stall) are also
     # initial estimates. The Shanghai 0.30 m run timed out at ~0.224 m by
     # odometry and confirmed standstill; it did not validate these settings.
     safety:
