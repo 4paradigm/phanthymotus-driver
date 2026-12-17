@@ -340,13 +340,13 @@ class CameraPointCloudPlugin:
         if viewer is not None:
             viewer.close()
 
-    def dispatch(self, action: str, args: dict) -> dict:
+    def dispatch(self, action: str, args: dict) -> dict | None:
         if action == "start":
             self.start()
         elif action == "stop":
             self.stop()
         elif action not in ("info", "status", self._NAME):
-            return {"error": f"unknown camera_pointcloud action: {action}"}
+            return None
 
         with self._lock:
             age = None if self._updated is None else time.monotonic() - self._updated
