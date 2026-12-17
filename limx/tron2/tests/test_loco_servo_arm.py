@@ -83,6 +83,9 @@ class Reader:
 
 
 class Bus:
+    def has_topic(self, topic):
+        return False
+
     def subscribe_json(self, topic, callback):
         self.callback = callback
         return object()
@@ -770,13 +773,15 @@ class StateAndObsAgeTests(unittest.IsolatedAsyncioTestCase):
         self.reader.read_gripper.assert_not_awaited()
         self.reader.configuration = configuration('DACH_TRON2A_TEST')
 
-        def sample_after_rpc():
-            self.reader.read_gripper.assert_awaited_once()
-            return self.reader.q, 1700000000000
+        def stale_by_reply():
+            self.reader.age = .351
+            return self.reader.gripper_reply
 
-        with patch.object(self.card, '_joint_state_feedback', side_effect=sample_after_rpc) as snapshot:
-            await self.card._collect_state_payload()
-        snapshot.assert_called_once_with()
+        self.reader.read_gripper.side_effect = stale_by_reply
+        with patch.object(self.reader, 'sample', wraps=self.reader.sample) as sample:
+            with self.assertRaisesRegex(ValueError, '新鲜'):
+                await self.card._collect_state_payload()
+        sample.assert_called_once_with('joint_state')
 
     async def test_state_payload_order_gripper_inverse_and_oldest_stamp(self):
         self.reader.q = [round(0.01 * (i + 1), 3) for i in range(16)]
@@ -935,7 +940,7 @@ class StateAndObsAgeTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(.03)
         self.assertGreater(len(self.reader.sent), before)
 
-    async def test_max_obs_age_ms_gates_remote_chunked_vla_and_rebuilds_sink(self):
+    async def test_max_obs_age_ms_gates_remote_chunked_vla_and_preserves_counters(self):
         await self.card.call({'action': 'start', 'input_topic': '/test/control'})
         old_obs_msg = message(seq=1, ttl=200)
         old_obs_msg['obs_stamp_ms'] = int(time.time() * 1000) - 1500
@@ -945,13 +950,14 @@ class StateAndObsAgeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.card.last_outcome['verdict'], 'dropped')
         self.assertIn('limit 300 ms', self.card.last_outcome['reason'])
 
-        # Raising max_obs_age_ms to 3000 pauses output and rebuilds descriptor & sink.
+        self.assertEqual(self.card.info()['counters'], {'dropped': 1})
         prev_sink = self.card.sink
         info = await self.card.call({'action': 'config', 'max_obs_age_ms': 3000})
         self.assertTrue(self.card.paused)
         self.assertEqual(info['max_obs_age_ms'], 3000)
         self.assertEqual(info['control_interface']['rate']['max_obs_age_ms'], 3000)
-        self.assertIsNot(self.card.sink, prev_sink)
+        self.assertEqual(info['counters'], {'dropped': 1})
+        self.assertIs(self.card.sink, prev_sink)
         self.assertEqual(self.card.descriptor.max_obs_age_ms, 3000)
 
         # Resume and feed the same 1500 ms obs_age command -> now accepted!
@@ -968,6 +974,15 @@ class StateAndObsAgeTests(unittest.IsolatedAsyncioTestCase):
         await feed(self.card, too_old)
         self.assertEqual(self.card.last_outcome['verdict'], 'dropped')
         self.assertIn('limit 3000 ms', self.card.last_outcome['reason'])
+
+        info = await self.card.call({'action': 'config', 'dry_run': True})
+        self.assertTrue(info['paused'])
+        self.assertEqual(info['counters'], {'dropped': 2, 'applied': 1})
+        sent = len(self.reader.sent)
+        await self.card.call({'action': 'resume'})
+        await feed(self.card, message(seq=4))
+        self.assertEqual(self.card.info()['counters']['applied'], 2)
+        self.assertEqual(len(self.reader.sent), sent)
 
     async def test_config_yaml_and_main_json_topics_registration(self):
         import tempfile

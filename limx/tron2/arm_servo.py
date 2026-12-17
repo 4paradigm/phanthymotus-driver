@@ -33,9 +33,11 @@ MAX_HZ = 50.0
 OUTPUT_HZ = 300
 WATCHDOG_MS = 200
 DEFAULT_MAX_OBS_AGE_MS = 300
-# orin-wifi -> wlcb-23: measured RTT ~133 ms + 150–400 ms inference +
-# 15 steps at 15 Hz (~1000 ms); 5 s includes jitter margin.
+# Remote GPU VLA round trip (orin-wifi -> wlcb-23): ~133–400 ms, plus
+# ~1000 ms for 15 steps at 15 Hz. The 5 s cap allows for remote Wi-Fi jitter.
 MAX_CONFIGURABLE_OBS_AGE_MS = 5000
+# Local robot LAN only (10.192.1.2, WS RTT <5 ms), independent of remote VLA:
+# 150 ms idle poll + 20 ms WS budget + 180 ms margin = 350 ms.
 MAX_FEEDBACK_AGE = .35
 MAX_OUTPUT_GAP = .05
 MAX_VELOCITY = .5  # rad/s, initial application envelope, not motor maximum
@@ -144,7 +146,7 @@ class ArmServoPlugin:
 
     def get_tool(self):
         return {'name': self.PREFIX, 'type': 'actuator', 'multiInstance': False,
-            'description': 'Stream motus.control/1 targets in official 18-value order: left arm (7), left gripper (1), right arm (7), right gripper (1), head pitch and yaw (2). Joint angles are in radians and gripper opening is 0–1. Recommended input rate is 30 Hz, maximum 50 Hz. The driver interpolates with speed limits and targets 300 Hz ServoJ. Gripper opening maps to 0–100 with default speed 100 and force 50. Publishes 18D state/joint feedback in the same order and units while started. Stale targets or 200 ms without input halt new output without homing. Use arm_control or pose for discrete motion.',
+            'description': 'Stream motus.control/1 targets in official 18-value order: left arm (7), left gripper (1), right arm (7), right gripper (1), head pitch and yaw (2). Joint angles are in radians and gripper opening is 0–1. Recommended input rate is 30 Hz, maximum 50 Hz. The driver interpolates with speed limits and targets 300 Hz ServoJ. Gripper opening maps to 0–100 with default speed 100 and force 50. Publishes 18D state/joint feedback in the same order and units while started. stamp_ms is the earlier of the local joint and gripper receipt times. Stale targets or 200 ms without input halt new output without homing. Use arm_control or pose for discrete motion.',
             'inputSchema': {'type': 'object', 'properties': {
                 'action': {'type': 'string', 'enum': ['start', 'stop', 'pause', 'resume', 'info', 'config']},
                 'input_topic': {'type': 'string', 'description': 'Topic carrying the control/joint command stream.'},
@@ -353,7 +355,7 @@ class ArmServoPlugin:
         pub = self.publisher
         if pub is None or not callable(getattr(pub, 'publish', None)):
             return False
-        return not hasattr(pub, 'has_topic') or pub.has_topic(STATE_TOPIC)
+        return bool(pub.has_topic(STATE_TOPIC))
 
     def _state_profile(self):
         profile = self.reader.configuration
@@ -398,6 +400,7 @@ class ArmServoPlugin:
             raise ValueError('需要有效的夹爪接收时间戳')
         left_gripper = gripper_info['left']['opening'] / 100.0
         right_gripper = gripper_info['right']['opening'] / 100.0
+        # The gripper RPC may outlast MAX_FEEDBACK_AGE; sample and validate joints only after it returns.
         q16, joint_rx_ms = self._joint_state_feedback()
         gripper_rx_ms = int(gripper_rx * 1000)
         return {
@@ -487,8 +490,7 @@ class ArmServoPlugin:
                     self.descriptor_raw = build_descriptor(self.expected_hz, self.max_obs_age_ms)
                     self.descriptor = parse_descriptor(self.descriptor_raw)
                     if self.running:
-                        self.sink = ControlSink(self.descriptor, self._apply,
-                            on_watchdog=self._clear, on_abort=self._clear)
+                        self.sink.reconfigure(self.descriptor)
             return self.info()
         if action == 'start':
             if self.running:
