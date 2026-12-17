@@ -8,6 +8,7 @@ import socket
 import struct
 import threading
 import time
+from collections import deque
 from datetime import datetime
 
 
@@ -101,7 +102,7 @@ class BasicServerClient:
         self._thread = None
         self.latest = {}
         self._status_reports = {}
-        self.on_status = None
+        self._status_changes = deque(maxlen=20)
         self.last_error = None
 
     def _next_id(self) -> int:
@@ -134,16 +135,21 @@ class BasicServerClient:
             if key == "1002:5" and isinstance(gps, dict) and gps:
                 samples["gps"] = {"data": {k.lower(): gps[k] for k in GPS_FIELDS if k in gps}}
             for name, sample in samples.items():
-                self._status_reports[name] = now, f"basic_server:{key}", sample
-        # The listener can read status_report() and must run before the next TCP frame.
-        if self.on_status:
-            for name in samples:
-                self.on_status(name)
+                report = now, f"basic_server:{key}", sample
+                self._status_reports[name] = report
+                if name != "gps":
+                    self._status_changes.append((name, report))
 
-    def status_report(self, key: str, now: float, max_age: float):
+    def take_status_changes(self):
+        # TCP takes _tcp_lock then _state_lock. Release both before any ROS work.
         with self._state_lock:
-            report = self._status_reports.get(key)
-            return report if report and now - report[0] <= max_age else None
+            changes = tuple(self._status_changes)
+            self._status_changes.clear()
+            return changes
+
+    def status_report(self, key: str):
+        with self._state_lock:
+            return self._status_reports.get(key)
 
     def request(self, message_type: int, command: int, items: dict | None = None) -> dict:
         if not self.enabled:
@@ -204,6 +210,7 @@ class BasicServerClient:
             self._decoder = StreamDecoder()
             with self._state_lock:
                 self._status_reports.clear()
+                self._status_changes.clear()
 
     def _close_udp(self):
         with self._udp_lock:

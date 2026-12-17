@@ -53,14 +53,15 @@ Agent Core 收到注册后会立即探测 MCP，所以共享运行时先绑定 H
 两种型号的急停订阅均从 `RELIABLE + VOLATILE` 启动。每秒检查发布端 QoS，仅在所有发布端都提供 `TRANSIENT_LOCAL` 且尚未收到当前发布端的样本时切换以读取保留值。发布端消失或出现 `VOLATILE` 发布端时恢复 `VOLATILE`。切换完成前发出的非保留消息可能漏收，需等待新样本。
 
 - `<key>` 每次 DDS 回调保留原始结构。三种样本分别形如 `{"value":0}`、`{"state":2,"error_code":35}`、`{"data":{"fixquality":0}}`。
-- `monitor/<key>` 每秒发送一次。急停值、充电状态或故障码变化时立即发送，包括同一批 TCP 报文中的连续变化。急停和充电各用深度 10 的 FIFO，队满时丢弃新帧并记录日志。GPS 只保留最新帧。示例为 `{"data_status":"received","source":"/HES_STATUS","publisher_count":1,"sample_age_sec":0.2,"sample":{"value":0}}`。
+- `monitor/<key>` 每秒发送一次，急停、充电状态或故障码变化时另行推送。TCP 线程只缓存报告，ROS 执行器每 20 ms 按序取走急停和充电报告，缓冲区保留最近 20 条。输出端的急停和充电各用深度 10 的 FIFO，队满时丢弃新帧并记录日志。GPS 只保留最新帧。示例为 `{"data_status":"received","source":"/HES_STATUS","publisher_count":1,"sample_age_sec":0.2,"sample":{"value":0}}`。
 - `motion_events` 仅发布运动事件，首次状态和步态样本建立基线。示例为 `{"event":"gait_changed","seq":1,"timestamp":1760000000.5,"previous":2,"current":0,"confirmed":true}`。
 - `monitor/motion_events` 每秒发送当前运动反馈和本次驱动启动以来的最近事件。示例为 `{"data_status":"received","source":"/MOTION_INFO","publisher_count":1,"sample_age_sec":0.02,"sample":{"data":{"vel_x":0.0,"motion_state":{"state":0}}},"last_event":null}`。
 
-`publisher_count` 只计 DDS 发布端。运动反馈在首帧记录发布端标识，后续每秒复核。定时监控发现标识变化或收到存活丢失通知后，需收到新样本才能恢复。主动查询只比较标识，不改缓存。若同一发布端短暂离线且中间件没有报告变化，驱动无法辨认这次中断。
+`publisher_count` 只计 DDS 发布端。运动反馈和 GPS 在首帧记录发布端标识，后续每秒复核。急停和充电逐帧校验，以免漏掉两次检查之间重建的发布端仅发送的一帧。定时监控发现标识变化或收到存活丢失通知后，需收到新样本才能恢复。主动查询只比较标识，不改缓存。若同一发布端短暂离线且中间件没有报告变化，驱动无法辨认这次中断。
 ROS 图查询失败时，卡片仍返回双端口定义。观测结果为 `data_status=graph_error`，发布端数量、来源、样本和样本年龄均为 `null`。运动卡查询的观测结果位于 `feedback`。单次查询失败不作为断线依据，恢复后重新校验发布端标识和样本年龄。监控仅在故障状态变化和成功恢复时记录日志。
-优先使用 5 秒内且发布端仍匹配的 DDS 样本。回退要求原生样本在 5 秒内，且接收时间晚于最近一次 DDS 样本（如有）。同一次 TCP 读取中收齐的所有帧共用读取完成时间。`basic_server:1002:6` 的急停、充电独立计时，充电故障码为 `null`。GPS 来自 `basic_server:1002:5`，缺报或空对象不刷新缓存，非空报告整帧替换。`fix_status` 为 `reported`、`no_fix` 或 `unknown`，后两者的监控经纬度均为 `null`。
-仅 `received` 表示近期收到数据。没有有效回退时，未发现发布端为 `no_publisher`，等待首帧或重连后的新帧为 `waiting_for_sample`，两者的来源、年龄和样本均为 `null`。超过 5 秒时急停保留值标为 `last_known`，其他数据标为 `stale` 并在监控帧中清空样本。主动查询保留可用的历史值和原始零值，非有限数字统一转为 `null`。
+监控与 `state.stream_status` 共用同一次采样和 3 秒过期线。两处的 `data_status`、`source` 和样本年龄一致，聚合卡保留原有的 `state=fresh`、`waiting` 等显示字段。优先使用年龄小于 3 秒且发布端仍匹配的 DDS 样本。回退要求原生样本也小于 3 秒，且接收时间晚于最近一次 DDS 样本（如有）。同一次 TCP 读取中收齐的所有帧共用读取完成时间。`basic_server:1002:6` 的急停、充电独立计时，充电故障码为 `null`。GPS 来自 `basic_server:1002:5`，缺报或空对象不刷新缓存，非空报告整帧替换。`fix_status` 为 `reported`、`no_fix` 或 `unknown`，后两者的监控经纬度均为 `null`。
+
+`received` 表示近期收到数据，晚加入收到的保留值可能早于接收时间。没有有效回退时，未发现发布端为 `no_publisher`，等待首帧或重连后的新帧为 `waiting_for_sample`，两者的来源、年龄和样本均为 `null`。达到 3 秒后急停保留值标为 `last_known`，其他数据标为 `stale`。监控帧的样本为空时，聚合卡同步省略该样本，避免回显旧 DDS 值。主动查询单卡保留可用的历史值和原始零值，非有限数字统一转为 `null`。
 事件按 `event` 分类，`seq` 在一次驱动运行中从 1 递增，`timestamp` 为 Unix 秒。`last_event` 在首个事件前为 `null`，之后保留最近事件的名称、序号、时间及可用的原因或动作。动作依次取自 `action`、`current.action`、`previous.action`。连续运动数据订阅 `motion_info`。查询 `motion_events` 时反馈位于 `feedback.sample.data`，最近事件位于 `feedback.last_event`。
 
 ## 型号边界
@@ -84,7 +85,11 @@ Compose 读取宿主机的 `/opt/phanthy-motus/.env`（安装脚本创建，与�
 
 Pro 旧版 `2ac106e8` 已验证 `/HES_STATUS` 的 `RELIABLE + TRANSIENT_LOCAL` 和晚加入订阅，尚未确认急停发布周期。`d9d02eb0` 只读采样 14 秒，三条状态监控流各收到 15 帧（含连接时首帧），充电和 GPS 均无 DDS 发布端，原生 GPS 未定位。事件话题回放了一条早于容器启动的记录。
 
-本版在 ROS Humble、Fast DDS 回环网络中用模拟发布端验证了 Standard 和 Pro 配置，覆盖急停晚加入、约 0.2 秒内重建发布端、静止反馈和八路话题订阅。Standard 实机急停 QoS 和新版实机画布仍待验证。
+2026-12-17 在 M20 Pro 上只读观察 `a34940b` 镜像的 `state` 流，约 25 秒收到 26 个时间戳不同的 `1002:6` 报告，观测间隔为 0.940 至 1.061 秒。沿用聚合卡的 3 秒过期线可容纳一次漏报及本次观测到的抖动。此值用于显示接收时效，未测得急停开关的物理响应时间或 DDS 固定发布周期。
+
+同日使用本分支的订阅和监控函数在 Pro 上单独只读订阅 `/HES_STATUS`，未启用原生回退，输出仅在内存中采集。发现 1 个 `RELIABLE + TRANSIENT_LOCAL` 发布端，晚加入切换后收到 1 帧 `{"value":0}`。监控与聚合判定在样本年龄 2.983 秒时均为 `received`，3.983 秒时均为 `last_known`。
+
+ROS 2 Humble / Fast DDS 回环测试用模拟发布端验证两种型号配置下的晚加入、约 0.2 秒内重建发布端、原生回退和恢复。Standard 实机、两款设备的真实发布端重启以及完整新版镜像的画布验收仍待现场验证。
 在 Agent Core `d7dab14` 的 Chrome 回放中，监控帧从 `sample.value` 变为 `sample: null` 后，“最新”面板仍可能保留旧单元格。请先看 `data_status`，断线时可在“日志”中核对当前帧，不能据残留值判断急停状态。
 
 在 M20 Pro 上使用提交 `78cb6635` 的驱动，通过 Agent Core 监控 WebSocket 只读采样 10 秒，前后雷达各收到 101 帧，每帧 10,000 个有效点，状态收到 11 帧。统计可能包含连接时的缓存帧。该结果仅覆盖当时的传感器数据流，后续退出和故障恢复修改需单独验证。

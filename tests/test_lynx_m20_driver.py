@@ -115,6 +115,20 @@ class M20MonitorTests(unittest.TestCase):
 
     def report(self, **fields):
         self.nodes.native._remember({"PatrolDevice": {"Type": 1002, "Command": 6, "Items": {"BasicStatus": fields}}})
+        self.nodes._drain_status_changes()
+
+    def test_state_and_monitor_agree_on_estop_age_and_native_fallback(self):
+        self.receive["/HES_STATUS"]({"value": 0})
+        self.clock.return_value += 4
+        for state, expected, value in (("last_known", "last_known", 0), ("fresh", "received", 1)):
+            if value:
+                self.report(HES=1)
+            frame = self.nodes._publish_monitor_frames()["hard_estop"]
+            snapshot = self.nodes.snapshot()
+            status = snapshot["stream_status"]["hard_estop"]
+            self.assertEqual((state, expected, value), (status["state"], frame["data_status"], snapshot["hard_estop"]["value"]))
+            self.assertEqual((frame["data_status"], frame["source"], frame["sample_age_sec"]),
+                             (status["data_status"], status["source"], status["age_s"]))
 
     def test_older_native_report_cannot_override_disconnected_dds(self):
         self.report(HES=0)
@@ -124,6 +138,7 @@ class M20MonitorTests(unittest.TestCase):
         self.writers.return_value = []
         frame = self.observe("hard_estop")
         self.assertEqual(("no_publisher", None, None), (frame["data_status"], frame["source"], frame["sample"]))
+        self.assertNotIn("hard_estop", self.nodes.snapshot())
 
     def test_tcp_batch_cannot_overtake_dds_while_processing_an_earlier_frame(self):
         native = self.nodes.native
@@ -131,18 +146,19 @@ class M20MonitorTests(unittest.TestCase):
         for fields in ({"Charge": 1}, {"HES": 0}):
             frames += protocol.encode_frame(2, 1002, 6, {"BasicStatus": fields})
         native._tcp = Mock(recv=Mock(side_effect=[frames]))
-        notify = native.on_status
+        remember = native._remember
 
-        def interleave(key):
-            notify(key)
-            if key == "charge_status":
+        def interleave(payload, received_at):
+            remember(payload, received_at)
+            if "Charge" in payload["PatrolDevice"]["Items"].get("BasicStatus", {}):
                 self.clock.return_value += .01
                 self.receive["/HES_STATUS"]({"value": 1})
                 self.clock.return_value += .01
                 self.writers.return_value = []
 
-        native.on_status = interleave
-        native.request(100, 100)
+        with patch.object(native, "_remember", interleave):
+            native.request(100, 100)
+        self.nodes._drain_status_changes()
         self.assertEqual("no_publisher", self.observe("hard_estop")["data_status"])
         self.assertEqual(1, self.queues["monitor/hard_estop"].qsize())
 
@@ -166,6 +182,10 @@ class M20MonitorTests(unittest.TestCase):
         self.assertIsNone(self.observe("hard_estop")["sample"])
         self.receive["/HES_STATUS"]({"value": 0})
         self.assertEqual({"value": 0}, self.observe("hard_estop")["sample"])
+        # A replacement writer can deliver its only retained sample before the next tick.
+        self.writers.return_value = self.connected
+        self.receive["/HES_STATUS"]({"value": 0})
+        self.assertEqual("received", self.nodes._publish_monitor_frames()["hard_estop"]["data_status"])
 
     def test_liveliness_loss_invalidates_dds_without_poll_or_native_report(self):
         self.receive["/HES_STATUS"]({"value": 1})
@@ -184,6 +204,8 @@ class M20MonitorTests(unittest.TestCase):
             frames += protocol.encode_frame(2, 1002, 6, {"BasicStatus": {"HES": v, "Charge": v}})
         self.nodes.native._tcp = Mock(recv=Mock(side_effect=[frames]))
         self.nodes.native.request(100, 100)
+        self.writers.assert_not_called()
+        self.nodes._drain_status_changes()
         for key, field in (("hard_estop", "value"), ("charge_status", "state")):
             q = self.queues["monitor/" + key]
             self.assertEqual([0, 1, 0], [q.get_nowait()["sample"][field] for _ in range(q.qsize())])
@@ -253,6 +275,10 @@ class M20MonitorTests(unittest.TestCase):
         for i in range(20):
             motion({"data": {"vel_x": i}})
         self.writers.assert_called_once_with("/MOTION_INFO")
+        self.writers.reset_mock()
+        for i in range(20):
+            self.receive["/GPS"]({"data": {"speed": i}})
+        self.writers.assert_called_once_with("/GPS")
         self.assertEqual(19, self.observe("motion_info")["sample"]["data"]["vel_x"])
         self.writers.return_value = [SimpleNamespace(endpoint_gid=[2])]
         self.nodes._publish_monitor_frames()
@@ -273,13 +299,13 @@ class M20MonitorTests(unittest.TestCase):
         self.assertEqual({"value": 1}, self.observe("hard_estop")["sample"])
         self.writers.return_value = []
         self.nodes._publish_monitor_frames()
-        self.assertEqual({"value": 0}, self.nodes.snapshot()["hard_estop"])
+        self.assertEqual({"value": 1}, self.nodes.snapshot()["hard_estop"])
         self.clock.return_value += 1
         self.writers.return_value = self.connected
         self.report(Charge=1)
         self.report()
         self.assertEqual({"value": 1}, self.observe("hard_estop")["sample"])
-        self.clock.return_value += 4.5
+        self.clock.return_value += 2.5
         self.assertEqual("waiting_for_sample", self.observe("hard_estop")["data_status"])
         self.assertEqual(1, self.observe("charge_status")["sample"]["state"])
         self.receive["/HES_STATUS"]({"value": 0})
@@ -823,6 +849,7 @@ class LynxM20LidarDeploymentTests(unittest.TestCase):
 
     def test_standard_publishes_both_clouds_and_only_caches_metadata(self):
         robot, core, outputs = Mock(), Mock(), {}
+        robot.get_publishers_info_by_topic.return_value = []
         core.create_publisher.side_effect = lambda cls, topic, depth, *, latest_only=None: outputs.setdefault(topic, Mock())
         modules = {name: Mock() for name in ("drdds.msg", "nav_msgs.msg", "sensor_msgs.msg", "rclpy.qos")}
         modules["rclpy.qos_event"] = Mock(SubscriptionEventCallbacks=SimpleNamespace)
@@ -846,7 +873,7 @@ class LynxM20LidarDeploymentTests(unittest.TestCase):
             packet = outputs[topic].publish.call_args.args[0].data
             self.assertEqual((12, m20.MAX_LIDAR_POINTS), struct.unpack_from("<II", packet))
             self.assertEqual(8 + 12 * m20.MAX_LIDAR_POINTS, len(packet))
-        with patch.object(time, "monotonic", return_value=time.monotonic()):
+        with patch.dict(sys.modules, modules), patch.object(time, "monotonic", return_value=time.monotonic()):
             robot.create_timer.call_args.args[1]()
             snapshot = state.dispatch("read", {"_tool_name": "state"})
         self.assertEqual(snapshot, json.loads(outputs["/host/lynx_m20/state"].publish.call_args.args[0].data))
