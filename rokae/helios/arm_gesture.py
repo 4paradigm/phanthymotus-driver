@@ -16,8 +16,12 @@ from .teach_store import TeachEntryNotFound, TeachStore
 
 
 PRESETS_PATH = Path(__file__).with_name("resource") / "arm_gesture_presets.json"
+DEFAULT_SPEED_PCT = 5
+MIN_SPEED_PCT = 1
+MAX_SPEED_PCT = 100
 PRESET_MAX_SPEED_PCT = 5
 PRESET_RESET_TOLERANCE_DEG = 0.05
+DEFAULT_CYCLES = 2
 MAX_CYCLES = 5
 MIN_WELCOME_POINTS = 5
 # Budget one nominal wave path per PLAY_TIMEOUT. Eleven paths leave room for
@@ -81,9 +85,10 @@ class ArmGesture(TeachingCard):
         properties = {
             "side": {"type": "string", "enum": list(PART),
                      "description": "选择一条手臂"},
-            "cycles": {"type": "integer", "minimum": 1, "maximum": MAX_CYCLES, "default": 2,
+            "cycles": {"type": "integer", "minimum": 1, "maximum": MAX_CYCLES, "default": DEFAULT_CYCLES,
                        "description": "挥手摆动次数"},
-            "speed_pct": {"type": "number", "minimum": 1, "maximum": 100, "default": 5,
+            "speed_pct": {"type": "number", "minimum": MIN_SPEED_PCT, "maximum": MAX_SPEED_PCT,
+                          "default": DEFAULT_SPEED_PCT,
                           "description": f"珞石控制器速度比例（%），镜像预设最高 {PRESET_MAX_SPEED_PCT}%"},
             "confirm": {"type": "boolean", "default": False,
                         "description": "确认选臂及已示教路径可以执行"},
@@ -94,7 +99,9 @@ class ArmGesture(TeachingCard):
 
     def gesture_points(self, side, action):
         with closing(self.store.connect()) as db:
+            # Keep the action lookup and any preset reset check on the same snapshot.
             db.execute("BEGIN")
+            source = "local"
             try:
                 points = self.store.read_points(db, side, *gesture_entry(action))
             except TeachEntryNotFound as exc:
@@ -106,11 +113,11 @@ class ArmGesture(TeachingCard):
                 points = presets.get(side, {}).get(action)
                 if points is None:
                     raise
-                points = validate_points(action, points)
-                if action != "reset":
-                    self.check_preset_reset(db, side, action, points[-1])
-                return points, "preset"
-            return validate_points(action, points), "local"
+                source = "preset"
+            points = validate_points(action, points)
+            if source == "preset" and action != "reset":
+                self.check_preset_reset(db, side, action, points[-1])
+            return points, source
 
     def check_preset_reset(self, db, side, action, final_point):
         try:
@@ -138,18 +145,22 @@ class ArmGesture(TeachingCard):
         side = args.get("side")
         if not isinstance(side, str) or side not in PART:
             raise ValueError("side 必须显式选择 left 或 right")
-        speed = number(args.get("speed_pct", 5), 1, 100, "speed_pct")
-        cycles = args.get("cycles", 2) if action == "welcome" else 1
-        if type(cycles) is not int or not 1 <= cycles <= MAX_CYCLES:
-            raise ValueError(f"cycles 须为 1 至 {MAX_CYCLES} 的整数")
+        speed = number(args.get("speed_pct", DEFAULT_SPEED_PCT), MIN_SPEED_PCT, MAX_SPEED_PCT, "speed_pct")
+        cycles = 1
+        if action == "welcome":
+            cycles = args.get("cycles", DEFAULT_CYCLES)
+            if type(cycles) is not int or not 1 <= cycles <= MAX_CYCLES:
+                raise ValueError(f"cycles 须为 1 至 {MAX_CYCLES} 的整数")
         points, source = self.gesture_points(side, action)
         if source == "preset" and speed > PRESET_MAX_SPEED_PCT:
             raise ValueError(f"镜像预设的 speed_pct 不得超过 {PRESET_MAX_SPEED_PCT}")
         if action == "welcome":
-            points = points[:1] + points[1:-2] * cycles + points[-2:]
-        if len(points) > MAX_GESTURE_WAYPOINTS:
+            prepare, *sweep, retreat, neutral = points
+            points = [prepare] + sweep * cycles + [retreat, neutral]
+        waypoint_count = len(points)
+        if waypoint_count > MAX_GESTURE_WAYPOINTS:
             raise ValueError(f"手势展开后的路点不能超过 {MAX_GESTURE_WAYPOINTS} 个，请缩短序列或减少循环次数")
-        timeout = PLAY_TIMEOUT * max(cycles, math.ceil(len(points) / MIN_WELCOME_POINTS))
+        timeout = PLAY_TIMEOUT * max(cycles, math.ceil(waypoint_count / MIN_WELCOME_POINTS))
 
         async def play(session, report):
             return await session.move_path(points, speed, 0, self.cancelled, report, timeout=timeout)
