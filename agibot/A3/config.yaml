@@ -112,6 +112,40 @@ plugins:
     # Also carries arm compliance enable/disable/check (former arm_compliance card).
   hand_control:
     enabled: true
+  # 接物交付（递送）：present 双臂到接物姿势、手张开保持；grasp 握紧保持并按手指提前停住
+  # 判断握住没有；give 张开、等人拿走、手臂回到 present 前的位置后结束保持。与 arm_control /
+  # hand_control 共用下发流。只支持 O10Hand。
+  handover:
+    enabled: false
+    # 接物姿势：每只手一组 14 个手臂关节角（rad），左臂 7 个在前、右臂 7 个在后，关节顺序同
+    # arm_control（shoulder_pitch, shoulder_roll, shoulder_yaw, elbow, wrist_roll, wrist_pitch,
+    # wrist_yaw）。用 a3_teaching 录或从厂商动作库取；为空时 present 返回
+    # PRESENT_POSE_NOT_CONFIGURED，不猜关节值。
+    present_pose:
+      right: []
+      left: []
+    # 手臂移到接物姿势、收回时的最大关节速度（rad/s，不超过开发文档的 4）。
+    arm_speed_rad_s: 0.5
+    # give 张开后等多久再收手臂（秒）。
+    give_wait_s: 3.0
+    grasp:
+      # close 后至少等这么久再判断停稳（秒），避免手指还没开始动就判断。
+      min_wait_s: 0.5
+      # 所有弯曲通道在 settle_s 秒内变化都不超过 settle_counts 算停稳；timeout_s 内没停稳就报 HAND_NOT_SETTLED。
+      settle_s: 0.3
+      settle_counts: 30
+      timeout_s: 4.0
+      # 弯曲通道停在参考位置之前超过 margin_counts 算被挡住；至少 min_blocked 个被挡住算握住。
+      margin_counts: 400
+      min_blocked: 2
+      # 参考位置：空手 close 时各弯曲通道停住的位置（键是完整通道名）；没配的通道用 close 指令值。
+      # 右手为 2026-12-17 远征A3 实测（食指被拇指挡在 2301，到不了指令值 0）；左手未测。
+      empty_close:
+        right_thumb_bent_2: 31
+        right_index_bent_1: 2301
+        right_middle_bent: 19
+        right_ring_bent_1: 8
+        right_pinky_bent_1: 11
   head_control:
     enabled: true
   waist_control:

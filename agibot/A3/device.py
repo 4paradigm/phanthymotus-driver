@@ -262,6 +262,18 @@ NECK_JOINTS = ("head_yaw_joint", "head_pitch_joint")
 HAND_COMMAND_MAX = 2000
 HAND_O10_MAX = 4096
 HAND_TYPES = {"AgiHand": "agi_hand", "O10Hand": "o10_hand"}
+# O10Hand raw poses, one value per channel in the order the hand reports on
+# /motion/control/hand_joint_state (thumb rotation/wiggles/bent, index
+# wiggles/bent, middle bent, ring wiggles/bent, pinky wiggles/bent).  The
+# channels do not share a direction, so "open" and "close" are poses, not
+# 0 and the maximum.  Right hand: open_positions / close_positions of the
+# vendor grasp policy (/opt/agibot/config/humanoid_policy/aruco_pnc_grasp/
+# shared.json).  The four wiggles channels run the other way on the left hand:
+# mirrored, the right close pose matches the vendor left_hold_positions.
+O10_HAND_POSES = {"right": {"open": (4000, 4000, 3000, 0, 3766, 3766, 0, 3706, 4095, 3730),
+                            "close": (4000, 4000, 0, 0, 0, 0, 0, 0, 4095, 0)}}
+O10_HAND_POSES["left"] = {name: tuple(4095 - v if i in (1, 3, 6, 8) else v for i, v in enumerate(pose))
+                          for name, pose in O10_HAND_POSES["right"].items()}
 
 # A3's O10Hand state is ten encoder channels per side. The channel order is
 # from the official A3/O10 URDF; position counts are mapped through each
@@ -847,6 +859,7 @@ class A3Nodes:
 
         self.streams = {}
         self._joint_cache = {}
+        self._joint_received = {}
         self._joint_cache_lock = threading.RLock()
         # Joint feedback can be high-rate. Give it a separate mutually
         # exclusive group so it cannot serialize IMU/BMS/estop callbacks on
@@ -956,6 +969,7 @@ class A3Nodes:
                 if key in ("arm_state", "hand_state", "neck_state", "waist_state", "leg_state"):
                     with self._joint_cache_lock:
                         self._joint_cache[key] = jsonable(msg)
+                        self._joint_received[key] = time.monotonic()
                         self._publish_joint_streams()
                 elif key in ("imu_pelvis", "imu_torso"):
                     self._publish_imu_streams(key, jsonable(msg))
@@ -1543,12 +1557,27 @@ class A3Nodes:
                     pass
 
     def hand_command_layout(self, hand_type):
-        """Use the real channel names reported by the installed hand."""
-        state = self._joint_cache.get("hand_state") or {}
+        """Use the real channel names and positions reported by the installed hand."""
+        with self._joint_cache_lock:
+            state = self._joint_cache.get("hand_state") or {}
         live_type = str(state.get("header", {}).get("frame_id", ""))
         selected = live_type if hand_type == "AgiHand" and live_type in HAND_TYPES else hand_type
         names = [str(name) for name in state.get("name", [])]
-        return selected, [n for n in names if n.startswith("left_")], [n for n in names if n.startswith("right_")]
+        values = state.get("position") or []
+        current = {n: float(v) for n, v in zip(names, values)} if len(values) == len(names) else {}
+        return (selected, [n for n in names if n.startswith("left_")],
+                [n for n in names if n.startswith("right_")], current)
+
+    def joint_feedback(self, key):
+        """Positions by joint name of one joint-state group and their age in
+        seconds (None if that group never arrived)."""
+        with self._joint_cache_lock:
+            state = self._joint_cache.get(key) or {}
+            received = self._joint_received.get(key)
+        names, values = state.get("name") or [], state.get("position") or []
+        positions = ({str(n): float(v) for n, v in zip(names, values)}
+                     if len(names) == len(values) else {})
+        return positions, None if received is None else time.monotonic() - received
 
     @staticmethod
     def _pointcloud_packet(msg):
@@ -1838,6 +1867,22 @@ class A3Nodes:
             wrapper = self._make_wrapper(topic, payload)
         publisher.publish(wrapper)
 
+    def joint_command_frame(self, positions, frame_id=""):
+        """One JointState command frame; velocity/effort zero (dev guide §7.3)."""
+        msg = self._JointState()
+        try:
+            msg.header.stamp = self.clock.now().to_msg()
+        except Exception:
+            pass
+        if frame_id:
+            msg.header.frame_id = frame_id
+        names = list(positions.keys())
+        msg.name = names
+        msg.position = [float(positions[name]) for name in names]
+        msg.velocity = [0.0] * len(names)
+        msg.effort = [0.0] * len(names)
+        return msg
+
     def publish_joint_command(self, pub_attr, positions, duration_ms=None, frame_id=""):
         """Publish a JointState command frame, repeating at 100 Hz for duration_ms.
 
@@ -1846,23 +1891,9 @@ class A3Nodes:
         the same frame for the requested hold window on a background thread.
         """
         publisher = getattr(self, pub_attr)
-        JointState = self._JointState
 
         def frame():
-            msg = JointState()
-            try:
-                stamp = self.clock.now().to_msg()
-                msg.header.stamp = stamp
-            except Exception:
-                pass
-            if frame_id:
-                msg.header.frame_id = frame_id
-            names = list(positions.keys())
-            msg.name = names
-            msg.position = [float(positions[name]) for name in names]
-            msg.velocity = [0.0] * len(names)
-            msg.effort = [0.0] * len(names)
-            return msg
+            return self.joint_command_frame(positions, frame_id)
 
         publisher.publish(frame())
         if duration_ms:
@@ -3431,10 +3462,10 @@ def _notify_async(action_id, status, result, tool_name):
                      daemon=True, name=f"a3_acp_{action_id}").start()
 
 
-def _motion_gate(rpc, card: str):
+def _motion_gate(rpc, card: str, timeout=None):
     """Structured rejection for actuators that only act in MOTION, else None."""
     try:
-        info = _mc_info(rpc)
+        info = _mc_info(rpc, timeout)
     except Exception as exc:
         return _rejected("NOT_READY", f"无法读取运动控制状态: {exc}",
                          "检查 MDU 连接后重试", current="UNKNOWN")
@@ -4296,12 +4327,16 @@ class ArmControlPlugin:
       - 速度、力矩字段必须为 0（底层按位置插值规划）；
       - 关节速度上限 4 rad/s；
       - 仅 MOTION 状态下可用；直接控臂前必须先停止 motion_player。
-    单次调用只发送一帧指令；维持时间由调用方循环下发实现（上层 Agent 按运动规划循环）。
+    duration_ms 内由驱动以 100 Hz 重复同一帧；hold=true 时一直下发，直到 release、卡片
+    stop、新指令改该侧手臂，或机器人离开 MOTION（独立线程每秒复查，不阻塞下发）。
     柔顺模式下手臂可被外力拖动（示教/人机交互安全），关闭后恢复刚度控制。
     """
 
     def __init__(self, nodes):
         self.nodes = nodes
+        self.held = HeldJoints(JointCommandStream(
+            nodes, "arm_command_pub",
+            lambda: _motion_gate(nodes.rpc, "arm_control", HOLD_GATE_RPC_TIMEOUT_S), "a3_arm_hold"))
 
     def get_tool(self):
         named_fields = {}
@@ -4316,6 +4351,7 @@ class ArmControlPlugin:
         schema = action_schema(
             {
                 "set_position": (list(named_fields), "按具名关节设置手臂目标位置（rad）"),
+                "release": (["side"], "结束手臂保持、停止下发；side 可选 left/right/both，默认双臂"),
             },
             {
                 "left": {"type": "array", "items": {"type": "number"},
@@ -4323,7 +4359,10 @@ class ArmControlPlugin:
                 "right": {"type": "array", "items": {"type": "number"},
                           "description": "右臂 7 关节 rad，顺序同左臂"},
                 **named_fields,
-                "duration_ms": {"type": "integer", "description": "保持时长（毫秒），期间以 100Hz 重复下发同一帧指令", "default": 100},
+                "duration_ms": {"type": "integer", "description": "保持时长（毫秒），期间以 100Hz 重复下发同一帧指令；hold=true 时不用", "default": 100},
+                "hold": {"type": "boolean", "default": False,
+                         "description": "保持：持续下发直到 release、卡片停止、再次指令该侧手臂或机器人离开 MOTION"},
+                "side": {"type": "string", "enum": ["left", "right", "both"], "description": "release 的手臂"},
             },
         )
         # 双臂关节 —— side 按调用变化而 schema 是静态的，只声明一侧会让双臂动作
@@ -4331,7 +4370,8 @@ class ArmControlPlugin:
         schema["x-resource"] = ["arm_l", "arm_r"]
         return tool("arm_control", "actuator", "下发双臂 14 关节位置指令 + 手臂柔顺控制"
                                               "（话题 /motion/control/arm_joint_command 需 100Hz 连续下发、间隔 ≤30ms；"
-                                              "velocity/effort 固定 0；柔顺 Enable/Disable/CheckArmCompliance RPC；"
+                                              "velocity/effort 固定 0；hold=true 持续下发保持姿势，release 结束；"
+                                              "柔顺 Enable/Disable/CheckArmCompliance RPC；"
                                               "先经 mc_mode stand 站立并停止 motion_player）",
                     schema)
 
@@ -4339,15 +4379,22 @@ class ArmControlPlugin:
         pass
 
     def stop(self):
-        pass
+        with self.held.lock:
+            self.held.release(("left", "right"), "card_stopped", owner="arm_control")
 
     def dispatch(self, action, args):
         if action == "start":
             return {"state": "ready"}
         if action == "stop":
+            self.stop()
             return {"state": "idle"}
         if action == "info":
-            return {"state": "ready"}
+            return {"state": "ready", **self.held.state()}
+        if action == "release":
+            sides = _release_sides(args)
+            with self.held.lock:
+                self.held.release(sides, "released")
+                return {**self.held.state(), "state": "released"}
         # Backward-compatible aliases for callers that used the former
         # arm-compliance card. They are intentionally omitted from the action
         # schema: compliance is a setup/safety operation, not a joint move.
@@ -4371,10 +4418,203 @@ class ArmControlPlugin:
                 positions[joint] = float(value)
         _require(positions, "至少提供 left 或 right 关节位置")
         _check_joint_limits(positions, ARM_JOINT_LIMITS)
+        hold = bool(args.get("hold", False))
         duration_ms = int(args.get("duration_ms", 100))
-        _require(duration_ms >= 0, "duration_ms 不能为负")
-        self.nodes.publish_joint_command("arm_command_pub", positions, duration_ms)
-        return {"joints": positions, "duration_ms": duration_ms, "state": "published"}
+        _require(hold or duration_ms >= 0, "duration_ms 不能为负")
+        with self.held.lock:
+            commanded = {_joint_side(name) for name in positions}
+            frame = self.held.frame(positions, commanded)
+            holding = self.held.send(frame, "", commanded, "arm_control", hold, duration_ms)
+        result = {"joints": positions, "holding": holding,
+                  "state": "holding" if holding else "published"}
+        if not holding:
+            result["duration_ms"] = duration_ms
+        return result
+
+
+class JointCommandStream:
+    """Stream one joint command frame at 100 Hz from a single thread (dev guide §7.3).
+
+    `send` replaces the frame being streamed. With `duration_ms` the stream ends
+    after that window; with `None` it keeps going until `release`, the card stops,
+    publishing fails or `gate` (checked once a second) rejects — e.g. the robot
+    left MOTION. An unreadable state ends it only after GATE_UNKNOWN_LIMIT checks
+    in a row, so one dropped RPC does not drop what the hand holds. The O10Hand
+    drops back to its default pose 3-4 s after commands stop (A3, 2026-12-17),
+    so holding a grasp means the driver keeps sending it.
+
+    The gate is an RPC and runs on its own watcher thread: the publishing thread
+    never waits on it, so a slow or timed-out state query cannot open a gap in
+    the 100 Hz stream (dev guide §7.3 allows <=30 ms) and let the hand go.
+    """
+
+    PERIOD_S = 0.01
+    GATE_PERIOD_S = 1.0
+    GATE_UNKNOWN_LIMIT = 3
+
+    def __init__(self, nodes, pub_attr, gate, name):
+        self.nodes, self.pub_attr, self.gate, self.name = nodes, pub_attr, gate, name
+        self._lock = threading.Lock()
+        self._positions = None
+        self._frame_id = ""
+        self._deadline = None
+        self._generation = 0
+        self._thread = None
+        self._watcher = None
+        self.ended = None
+
+    def snapshot(self):
+        """(positions, held, frame_id) being streamed; held = no end time."""
+        with self._lock:
+            if self._positions is None:
+                return {}, False, ""
+            return dict(self._positions), self._deadline is None, self._frame_id
+
+    def send(self, positions, frame_id, duration_ms=None):
+        publisher = getattr(self.nodes, self.pub_attr)
+        publisher.publish(self.nodes.joint_command_frame(positions, frame_id))
+        with self._lock:
+            self._generation += 1
+            self._positions, self._frame_id = dict(positions), frame_id
+            self._deadline = (None if duration_ms is None
+                              else time.monotonic() + max(int(duration_ms), 0) / 1000.0)
+            self.ended = None
+            if self._thread is None:
+                self._thread = threading.Thread(target=self._run, daemon=True, name=self.name)
+                self._thread.start()
+            if self._deadline is None and self._watcher is None:
+                self._watcher = threading.Thread(target=self._watch, daemon=True,
+                                                 name=f"{self.name}_gate")
+                self._watcher.start()
+
+    def release(self, reason="released"):
+        with self._lock:
+            self._end(reason)
+
+    def _end(self, reason):
+        """Called with the lock held."""
+        if self._positions is not None:
+            self._positions, self._deadline, self.ended = None, None, reason
+            self._generation += 1
+
+    def _end_if_current(self, generation, reason):
+        with self._lock:
+            current = generation == self._generation
+            if current:
+                self._end(reason)
+        if current:
+            print(f"[{self.name}] stream ended: {reason}", flush=True)
+
+    def _run(self):
+        """Publishing thread: never blocks on anything but the publish itself."""
+        while True:
+            time.sleep(self.PERIOD_S)
+            now = time.monotonic()
+            with self._lock:
+                if self._positions is None or (self._deadline is not None and now >= self._deadline):
+                    if self._positions is not None:
+                        self._positions, self.ended = None, "completed"
+                    self._thread = None
+                    return
+                positions, frame_id, generation = self._positions, self._frame_id, self._generation
+            try:
+                getattr(self.nodes, self.pub_attr).publish(
+                    self.nodes.joint_command_frame(positions, frame_id))
+            except Exception as exc:
+                self._end_if_current(generation, f"publish_failed: {exc}")
+
+    def _watch(self):
+        """Gate thread for held streams; exits once nothing is held."""
+        unknown = 0
+        while True:
+            time.sleep(self.GATE_PERIOD_S)
+            with self._lock:
+                if self._positions is None or self._deadline is not None:
+                    self._watcher = None
+                    return
+                generation = self._generation
+            try:
+                rejected = self.gate()
+            except Exception as exc:
+                rejected = {"current": "UNKNOWN", "reason": str(exc)}
+            unknown = unknown + 1 if rejected and rejected.get("current") == "UNKNOWN" else 0
+            if rejected and (unknown == 0 or unknown >= self.GATE_UNKNOWN_LIMIT):
+                self._end_if_current(generation, f"gate_rejected: {rejected.get('reason', rejected)}")
+
+
+def _joint_side(name):
+    return "left" if name.startswith("left_") else "right" if name.startswith("right_") else None
+
+
+def _release_sides(args):
+    side = args.get("side", "both")
+    _require(side in ("left", "right", "both"), "release 的 side 只能是 left/right/both")
+    return ("left", "right") if side == "both" else (side,)
+
+
+# Hold re-check of MOTION; same bound as the mc_mode monitor, not the 5 s RPC
+# default, so an outage is noticed within GATE_UNKNOWN_LIMIT seconds.
+HOLD_GATE_RPC_TIMEOUT_S = 0.4
+
+
+class HeldJoints:
+    """Per-side holds on one JointCommandStream and the card holding each side.
+
+    Every card that drives the same joints shares one of these (arm_control and
+    handover the arms, hand_control and handover the hands), so one thread
+    publishes each command topic and a card's stop releases only the sides it
+    holds. A held side keeps its streamed channels while the other side is
+    commanded. Frames of `whole_frame` types (the O10Hand) execute only
+    complete, so a released side stays at its last commanded position while
+    the other side is held; otherwise its channels leave the frame.
+    Callers hold `lock` around a read-modify-send sequence.
+    """
+
+    def __init__(self, stream, whole_frame=()):
+        self.stream, self.whole_frame = stream, frozenset(whole_frame)
+        self.owners = {}
+        self.lock = threading.RLock()
+
+    def _streaming(self):
+        positions, held, frame_id = self.stream.snapshot()
+        if not held:
+            self.owners.clear()
+        return positions, frame_id
+
+    def frame(self, positions, commanded, base=None):
+        """`positions` on top of the streamed channels of held sides it does not command."""
+        streaming, _ = self._streaming()
+        kept = {n: v for n, v in streaming.items()
+                if _joint_side(n) in self.owners.keys() - set(commanded)}
+        return {**(base or {}), **kept, **positions}
+
+    def send(self, positions, frame_id, commanded, owner, hold, duration_ms=None):
+        owners = {s: o for s, o in self.owners.items() if s not in commanded}
+        if hold:
+            owners.update(dict.fromkeys(commanded, owner))
+        self.stream.send(positions, frame_id, None if owners else duration_ms)
+        self.owners = owners
+        return sorted(owners)
+
+    def release(self, sides, reason, owner=None):
+        """Release `sides` (only those `owner` holds, when given)."""
+        streaming, frame_id = self._streaming()
+        released = {s for s in sides if s in self.owners and owner in (None, self.owners[s])}
+        if not released:
+            return
+        for side in released:
+            del self.owners[side]
+        if not self.owners:
+            self.stream.release(reason)
+            return
+        if frame_id not in self.whole_frame:
+            streaming = {n: v for n, v in streaming.items() if _joint_side(n) not in released}
+        self.stream.send(streaming, frame_id, None)
+
+    def state(self):
+        self._streaming()
+        return {"holding": sorted(self.owners), "holders": dict(self.owners),
+                "hold_ended": self.stream.ended}
 
 
 class HandControlPlugin:
@@ -4382,24 +4622,40 @@ class HandControlPlugin:
 
     对应 /motion/control/hand_joint_command 话题（sensor_msgs/JointState）。
     frame_id 标识手部类型：AgiHand（默认）或 O10Hand，当前安装类型可从
-    joints 卡片（group=hand）的 frame_id 读取。position 为 0~2000 的张合等级。
+    joints 卡片（group=hand）的 frame_id 读取。AgiHand position 为 0~2000 的张合等级。
+    O10Hand 每通道 0~4095、方向各不相同；它只执行带齐左右手 20 个通道的指令帧，
+    只带一只手时整手跳到固定姿势（2026-12-17 真机），所以另一只手按当前反馈补齐。
+
+    保持：停发后 O10Hand 约 3~4 s 回到默认姿势（2026-12-17 真机），所以 hold=true 时
+    由驱动以 100 Hz 持续下发同一帧，直到 release、卡片 stop、新指令覆盖该手，或机器人
+    离开 MOTION（每秒复查一次）。一只手保持期间对另一只手的指令会带上保持中的通道，
+    不会让它松开；O10Hand 只认整手帧，所以保持期间另一只手也停在最后一次指令的位置。
     """
+
+    GATE_RPC_TIMEOUT_S = HOLD_GATE_RPC_TIMEOUT_S
 
     def __init__(self, nodes):
         self.nodes = nodes
+        self.stream = JointCommandStream(
+            nodes, "hand_command_pub",
+            lambda: _motion_gate(nodes.rpc, "hand_control", self.GATE_RPC_TIMEOUT_S), "a3_hand_hold")
+        self.held = HeldJoints(self.stream, whole_frame=("O10Hand",))
 
     def get_tool(self):
         schema = action_schema(
             {
                 "open": (["side"], "指定手完全张开；side 可选 left/right/both"),
                 "close": (["side"], "指定手完全握紧；side 可选 left/right/both"),
-                "set_position": (["left", "right"], "设置指定手指张合等级；0 张开，2000 握紧"),
+                "set_position": (["left", "right"], "按通道顺序设置手指位置；AgiHand 0 张开、2000 握紧，O10Hand 各通道方向不同"),
+                "release": ([], "结束保持、停止下发；side 可选，默认双手。停发后手回到厂商默认姿势，要张开请用 open"),
             },
             {
                 "side": {"type": "string", "enum": ["left", "right", "both"],
                          "description": "选择左手、右手或双手"},
                 "duration_ms": {"type": "integer", "minimum": 100, "maximum": 5000,
-                                 "default": 500, "description": "持续下发时长；设备要求关节指令连续发布"},
+                                 "default": 500, "description": "持续下发时长；设备要求关节指令连续发布。hold=true 时不用"},
+                "hold": {"type": "boolean", "default": False,
+                         "description": "保持：持续下发直到 release、卡片停止、再次指令该手或机器人离开 MOTION"},
                 "left": {"type": "array", "minItems": 1, "items": {"type": "number", "minimum": 0, "maximum": HAND_O10_MAX}, "description": "左手各指张合等级；O10Hand 为 0~4096，AgiHand 为 0~2000"},
                 "right": {"type": "array", "minItems": 1, "items": {"type": "number", "minimum": 0, "maximum": HAND_O10_MAX}, "description": "右手各指张合等级；O10Hand 为 0~4096，AgiHand 为 0~2000"},
                 "hand_type": {"type": "string", "enum": ["AgiHand", "O10Hand"], "default": "AgiHand"},
@@ -4408,44 +4664,69 @@ class HandControlPlugin:
         # 手指关节 —— 与手臂是独立自由度，可以同时动（tianyi hand 同款结论）。
         schema["x-resource"] = ["hand_l", "hand_r"]
         return tool("hand_control", "actuator", "下发灵巧手张合指令（话题 /motion/control/hand_joint_command，"
-                                                "position 0~2000，frame_id 区分 AgiHand/O10Hand）",
+                                                "AgiHand 0~2000，O10Hand 0~4095 且整手 20 通道下发，"
+                                                "frame_id 区分 AgiHand/O10Hand；hold=true 持续下发保持姿势，release 结束）",
                     schema)
 
     def start(self):
         pass
 
     def stop(self):
-        pass
+        with self.held.lock:
+            self.held.release(("left", "right"), "card_stopped", owner="hand_control")
 
     def dispatch(self, action, args):
+        return self.command(action, args, "hand_control")
+
+    def command(self, action, args, owner):
+        """dispatch on behalf of `owner`, the card that holds what this sends."""
+        with self.held.lock:
+            return self._dispatch(action, args, owner)
+
+    def _dispatch(self, action, args, owner):
         if action == "start":
             return {"state": "ready"}
         if action == "stop":
+            self.stop()
             return {"state": "idle"}
         if action == "info":
-            return {"state": "ready"}
+            return {"state": "ready", **self.held.state()}
+        if action == "release":
+            self.held.release(_release_sides(args), "released")
+            return {**self.held.state(), "state": "released"}
         if action not in ("open", "close", "set_position", "send"):
             raise ValueError(f"hand_control: unknown action {action!r}")
         hand_type = args.get("hand_type", "AgiHand")
         _require(hand_type in HAND_TYPES, f"未知手部类型 {hand_type!r}，可选 {sorted(HAND_TYPES)}")
-        hand_type, live_left, live_right = self.nodes.hand_command_layout(hand_type)
-        max_value = HAND_O10_MAX if hand_type == "O10Hand" else HAND_COMMAND_MAX
+        hand_type, live_left, live_right, current = self.nodes.hand_command_layout(hand_type)
+        o10 = hand_type == "O10Hand"
+        max_value = HAND_O10_MAX if o10 else HAND_COMMAND_MAX
+        if o10:
+            _require(len(live_left) == len(live_right) == 10 and len(current) == 20,
+                     "O10Hand 指令须带齐左右手 20 个通道：尚未收到完整的 hand_state 反馈，无法补齐")
         if action in ("open", "close"):
             side = args.get("side")
             _require(side in ("left", "right", "both"), "open/close 必须指定 side=left/right/both")
-            closed = max_value
-            count = max(len(live_left), len(live_right), 6)
-            values = [0] * count if action == "open" else [closed] * count
-            args = {**args, "left": values if side in ("left", "both") else None,
-                    "right": values if side in ("right", "both") else None}
+            if o10:
+                poses = {s: list(O10_HAND_POSES[s][action]) for s in ("left", "right")}
+            else:
+                count = max(len(live_left), len(live_right), 6)
+                values = [0] * count if action == "open" else [max_value] * count
+                poses = {"left": values, "right": values}
+            args = {**args, "left": poses["left"] if side in ("left", "both") else None,
+                    "right": poses["right"] if side in ("right", "both") else None}
             action = "set_position"
         positions = {}
+        commanded = set()
         for side in ("left", "right"):
             values = args.get(side)
             if values is None:
                 continue
+            commanded.add(side)
+            live_names = live_left if side == "left" else live_right
+            _require(not o10 or len(values) <= len(live_names),
+                     f"O10Hand {side} 手最多 {len(live_names)} 个通道，收到 {len(values)} 个")
             for i, value in enumerate(values):
-                live_names = live_left if side == "left" else live_right
                 # Prefer the names reported by the active O10Hand/AgiHand.
                 # Some firmware accepts only these channel labels; indexed
                 # names remain the documented fallback when no feedback has
@@ -4453,15 +4734,268 @@ class HandControlPlugin:
                 name = live_names[i] if i < len(live_names) else f"{side}_hand_joint_{i}"
                 positions[name] = _clamp(float(value), 0.0, max_value, f"{side} 手指 {i}")
         _require(positions, "至少提供 left 或 right 张合等级")
+        hold = bool(args.get("hold", False))
+        duration_ms = int(args.get("duration_ms", 500))
+        _require(hold or 100 <= duration_ms <= 5000, "duration_ms 必须在 100~5000 毫秒之间")
+        # A hand that is being held keeps its streamed channels unless this
+        # command addresses it; feedback would loosen a grasp that stopped short.
+        positions = self.held.frame(positions, commanded, base=current if o10 else None)
         rejected = _motion_gate(self.nodes.rpc, "hand_control")
         if rejected:
             return rejected
-        duration_ms = int(args.get("duration_ms", 500))
-        _require(100 <= duration_ms <= 5000, "duration_ms 必须在 100~5000 毫秒之间")
-        self.nodes.publish_joint_command("hand_command_pub", positions,
-                                         duration_ms=duration_ms, frame_id=hand_type)
-        return {"hand_type": hand_type, "positions": positions,
-                "duration_ms": duration_ms, "state": "published"}
+        sides = self.held.send(positions, hand_type, commanded, owner, hold, duration_ms)
+        result = {"hand_type": hand_type, "positions": positions,
+                  "holding": sorted(sides), "state": "holding" if sides else "published"}
+        if not sides:
+            result["duration_ms"] = duration_ms
+        return result
+
+
+class HandoverPlugin:
+    """handover 卡片：递送时接物和交付，只管一只手和双臂。
+
+    present 双臂移到配置的接物姿势、手张开并保持；grasp 握紧并保持，手指停稳后看
+    弯曲通道是否比空手合拢的位置提前停住来判断握住没有（O10Hand 没有力反馈，也没有
+    张合计数到毫米的标定，只能看手指停在哪里）；没握住也保持握紧、不自动松开。
+    give 张开、等 give_wait_s 让人拿走，手臂回到 present 之前的位置，再结束手和臂的
+    保持。卡片 stop 时释放本卡的所有保持。导航与整个递送流程由上层 skill 串。
+
+    下发复用 arm_control / hand_control 的同一条流（每个话题一个 100 Hz 线程），
+    所以与那两张卡共用 x-resource。
+    """
+
+    POLL_S = 0.05
+    ARM_STEP_S = 0.02
+    FEEDBACK_MAX_AGE_S = 0.5
+    BOTH = ("left", "right")
+
+    def __init__(self, nodes, arm, hand, config):
+        self.nodes, self.arm, self.hand = nodes, arm, hand
+        self.poses = config.get("present_pose") or {}
+        self.give_wait_s = float(config.get("give_wait_s", 3.0))
+        self.arm_speed = min(float(config.get("arm_speed_rad_s", 0.5)), ARM_MAX_VELOCITY)
+        grasp = config.get("grasp") or {}
+        self.min_wait_s = float(grasp.get("min_wait_s", 0.5))
+        self.settle_s = float(grasp.get("settle_s", 0.3))
+        self.settle_counts = float(grasp.get("settle_counts", 30))
+        self.settle_timeout_s = float(grasp.get("timeout_s", 4.0))
+        self.margin = float(grasp.get("margin_counts", 400))
+        self.min_blocked = int(grasp.get("min_blocked", 2))
+        self.empty_close = {str(k): float(v) for k, v in (grasp.get("empty_close") or {}).items()}
+        self._lock = threading.Lock()
+        self._cancel = threading.Event()
+        self.phase, self.side, self._arm_home, self.last_grasp = "idle", None, None, None
+
+    def get_tool(self):
+        schema = action_schema(
+            {
+                "present": (["side"], "双臂到接物姿势、手张开并保持"),
+                "grasp": ([], "握紧并保持；手指停稳后返回握住没有和各弯曲通道的指令与停住位置。没握住时手仍握紧保持"),
+                "give": ([], "手张开，等 give_wait_s 秒，手臂回到 present 之前的位置，结束手和臂的保持"),
+                "info": ([], "当前阶段、手和手臂的保持状态、上次 grasp 结果"),
+            },
+            {"side": {"type": "string", "enum": ["left", "right"], "default": "right",
+                      "description": "接物的手"}},
+        )
+        schema["x-resource"] = ["arm_l", "arm_r", "hand_l", "hand_r"]
+        return tool("handover", "actuator",
+                    "接物交付：双臂接物姿势 + O10Hand 张开、握紧（按手指提前停住判断握住）、交付后收回；"
+                    "手和臂由驱动 100Hz 持续下发保持，卡片停止时释放", schema)
+
+    def start(self):
+        pass
+
+    def stop(self):
+        self._cancel.set()
+        with self._lock:
+            self._release_all("card_stopped")
+            self._cancel.clear()
+
+    def dispatch(self, action, args):
+        if action == "start":
+            return {"state": "ready"}
+        if action == "stop":
+            self.stop()
+            return {"state": "idle"}
+        if action == "info":
+            # Not behind the lock: present/grasp/give run for seconds.
+            return self._info()
+        with self._lock:
+            if action == "present":
+                return self._present(args.get("side", "right"))
+            if action == "grasp":
+                return self._grasp()
+            if action == "give":
+                return self._give()
+        raise ValueError(f"handover: unknown action {action!r}")
+
+    def _info(self):
+        with self.hand.held.lock:
+            hands = self.hand.held.state()
+        with self.arm.held.lock:
+            arm = self.arm.held.state()
+        return {"state": "ready", "phase": self.phase, "side": self.side,
+                "hands": hands, "arm": arm, "last_grasp": self.last_grasp}
+
+    def _release_all(self, reason):
+        with self.hand.held.lock:
+            self.hand.held.release(self.BOTH, reason, owner="handover")
+        with self.arm.held.lock:
+            self.arm.held.release(self.BOTH, reason, owner="handover")
+        self.phase, self.side, self._arm_home = "idle", None, None
+
+    def _present(self, side):
+        _require(side in self.BOTH, "side 只能是 left/right")
+        if self.phase != "idle" and side != self.side:
+            return _rejected("HANDOVER_IN_PROGRESS", f"{self.side} 手正在接物/持物（{self.phase}）")
+        pose = self.poses.get(side) or []
+        if not pose:
+            return _rejected("PRESENT_POSE_NOT_CONFIGURED",
+                             f"配置 plugins.handover.present_pose.{side} 为空，没有接物姿势的关节值")
+        joints = [*ARM_JOINTS["left"], *ARM_JOINTS["right"]]
+        _require(len(pose) == len(joints),
+                 f"plugins.handover.present_pose.{side} 需要 14 个关节值，配置了 {len(pose)} 个")
+        target = {name: float(value) for name, value in zip(joints, pose)}
+        _check_joint_limits(target, ARM_JOINT_LIMITS)
+        if self.nodes.hand_command_layout("AgiHand")[0] != "O10Hand":
+            return _rejected("HAND_UNSUPPORTED", "handover 只支持 O10Hand，hand_state 反馈不是 O10Hand")
+        start, age = self.nodes.joint_feedback("arm_state")
+        if age is None or age > self.FEEDBACK_MAX_AGE_S or not all(n in start for n in joints):
+            return _rejected("ARM_FEEDBACK_UNAVAILABLE", "读不到最新的手臂关节反馈（arm_state）")
+        rejected = _motion_gate(self.nodes.rpc, "handover")
+        if rejected:
+            return rejected
+        if self.phase == "idle":
+            self._arm_home = {n: start[n] for n in joints}
+        self.side, self.phase = side, "presenting"
+        moved = self._move_arm({n: start[n] for n in joints}, target)
+        if moved is not True:
+            self._release_all(moved)
+            return _rejected("ARM_MOVE_ABORTED", f"手臂移到接物姿势时中止：{moved}")
+        opened = self.hand.command("open", {"side": side, "hold": True, "hand_type": "O10Hand"},
+                                   "handover")
+        if opened.get("state") == "rejected":
+            # The arm stays held at the pose; present again or give/stop release it.
+            return {**opened, "phase": self.phase}
+        self.phase = "presented"
+        return {"state": "presented", "side": side, "arm": target,
+                "hand": self._side_channels(opened["positions"], side)}
+
+    def _move_arm(self, start, target):
+        """Ramp the held 14-joint arm frame to `target` at arm_speed_rad_s.
+
+        True when it got there; otherwise why it stopped (card stopped, or the
+        stream ended, e.g. the robot left MOTION).
+        """
+        span = max(abs(target[n] - start[n]) for n in target)
+        steps = max(1, math.ceil(span / self.arm_speed / self.ARM_STEP_S))
+        for i in range(1, steps + 1):
+            frame = {n: start[n] + (target[n] - start[n]) * i / steps for n in target}
+            with self.arm.held.lock:
+                if i > 1 and not self.arm.held.stream.snapshot()[1]:
+                    return f"arm stream ended: {self.arm.held.stream.ended}"
+                self.arm.held.send(frame, "", self.BOTH, "handover", True)
+            if self._cancel.wait(self.ARM_STEP_S):
+                return "cancelled"
+        return True
+
+    @staticmethod
+    def _side_channels(positions, side):
+        return {n: v for n, v in positions.items() if _joint_side(n) == side}
+
+    def _bend_feedback(self, names):
+        positions, age = self.nodes.joint_feedback("hand_state")
+        if age is None or age > self.FEEDBACK_MAX_AGE_S or not all(n in positions for n in names):
+            return None
+        return {n: positions[n] for n in names}
+
+    def _grasp(self):
+        if self.phase not in ("presented", "grasped", "not_grasped"):
+            return _rejected("NOT_PRESENTED", "还没有 present：手臂不在接物姿势")
+        side = self.side
+        names = [n for n in self.nodes.hand_command_layout("O10Hand")[2 if side == "right" else 1]
+                 if "bent" in n]
+        start = self._bend_feedback(names) if names else None
+        if start is None:
+            return _rejected("HAND_FEEDBACK_UNAVAILABLE", "读不到最新的手指反馈（hand_state）")
+        closed = self.hand.command("close", {"side": side, "hold": True, "hand_type": "O10Hand"},
+                                   "handover")
+        if closed.get("state") == "rejected":
+            return closed
+        command = {n: closed["positions"][n] for n in names}
+        actual, code = self._wait_settled(names)
+        result = {"side": side, "settled": code is None,
+                  "reference": "empty_close" if all(n in self.empty_close for n in names) else "command",
+                  "channels": {n: {"command": command[n], "actual": actual.get(n)} for n in names}}
+        if code is None:
+            blocked = []
+            for n in names:
+                ref = self.empty_close.get(n, command[n])
+                closing = 1.0 if command[n] >= start[n] else -1.0
+                short = (ref - actual[n]) * closing
+                result["channels"][n]["short_by"] = round(short, 1)
+                if short > self.margin:
+                    blocked.append(n)
+            result["blocked"] = blocked
+            result["held"] = len(blocked) >= self.min_blocked
+            if not result["held"]:
+                code = "NOT_HELD"
+                result["reason"] = (f"只有 {len(blocked)} 个弯曲通道比参考位置提前停住超过 "
+                                    f"{self.margin:g}，少于 {self.min_blocked} 个")
+        else:
+            result["held"] = False
+            result["reason"] = {"HAND_NOT_SETTLED": f"{self.settle_timeout_s:g} 秒内手指没有停稳",
+                                "HAND_FEEDBACK_UNAVAILABLE": "等待停稳时手指反馈中断",
+                                "CANCELLED": "卡片已停止"}[code]
+        if code:
+            result["code"] = code
+        result["state"] = "grasped" if result["held"] else "not_grasped"
+        if code != "CANCELLED":
+            self.phase = result["state"]
+        self.last_grasp = result
+        return result
+
+    def _wait_settled(self, names):
+        """Last bend positions once no channel moved more than settle_counts for
+        settle_s (and at least min_wait_s after the close command), else (last, code)."""
+        began = time.monotonic()
+        reference, moved_at, last = None, began, {}
+        while not self._cancel.wait(self.POLL_S):
+            now = time.monotonic()
+            current = self._bend_feedback(names)
+            if current is None:
+                return last, "HAND_FEEDBACK_UNAVAILABLE"
+            last = current
+            if reference is None or max(abs(current[n] - reference[n]) for n in names) > self.settle_counts:
+                reference, moved_at = current, now
+            elif now - moved_at >= self.settle_s and now - began >= self.min_wait_s:
+                return current, None
+            if now - began >= self.settle_timeout_s:
+                return current, "HAND_NOT_SETTLED"
+        return last, "CANCELLED"
+
+    def _give(self):
+        if self.phase == "idle":
+            return _rejected("NOT_PRESENTED", "没有在接物/持物，无需交付")
+        side = self.side
+        opened = self.hand.command("open", {"side": side, "hold": True, "hand_type": "O10Hand"},
+                                   "handover")
+        if opened.get("state") == "rejected":
+            return opened
+        self.phase = "giving"
+        if self._cancel.wait(self.give_wait_s):
+            return {"state": "cancelled", "side": side}
+        with self.hand.held.lock:
+            self.hand.held.release((side,), "given", owner="handover")
+        with self.arm.held.lock:
+            current, held, _ = self.arm.held.stream.snapshot()
+        home = self._arm_home
+        moved = self._move_arm(current, home) if held and current.keys() >= home.keys() else "arm not held"
+        self._release_all("given")
+        result = {"state": "given", "side": side, "arm_returned": moved is True}
+        if moved is not True:
+            result["arm_reason"] = moved
+        return result
 
 
 class HeadControlPlugin:
@@ -7249,6 +7783,11 @@ def build_plugins(config, namespace, ros2):
         plugins["arm_control"] = ArmControlPlugin(nodes)
     if enabled("hand_control"):
         plugins["hand_control"] = HandControlPlugin(nodes)
+    if enabled("handover"):
+        # Shares the arm and hand command streams with those cards.
+        plugins["handover"] = HandoverPlugin(
+            nodes, plugins.get("arm_control") or ArmControlPlugin(nodes),
+            plugins.get("hand_control") or HandControlPlugin(nodes), plugins_cfg["handover"])
     if enabled("head_control"):
         plugins["head_control"] = HeadControlPlugin(nodes)
     if enabled("waist_control") and wrapper_cmds:

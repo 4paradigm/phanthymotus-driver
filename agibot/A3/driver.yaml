@@ -42,3 +42,4 @@ cards:
   # --- config-gated advanced modules (mirrors X2's slam gating) ---
   - { name: controlled_spatial, type: actuator }
   - { name: auto_charging,      type: actuator }
+  - { name: handover,           type: actuator }
