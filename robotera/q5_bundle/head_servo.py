@@ -179,7 +179,6 @@ class Plugin:
                      "watchdog_ms": WATCHDOG_MS, "max_obs_age_ms": MAX_OBS_AGE_MS},
             "groups": [{"name": "head", "offset": 0, "count": 6, "unit": "rad/s", "resource": "head"}],
             "force_torque": None,
-            "dry_run": self._dry_run,
         }
         self._settings, self._descriptor, _ = self._candidate(config, CONFIG_LIMITS)
         self._interlocks = _RobotInterlocks(executor) if not self._dry_run and executor is not None else None
@@ -251,7 +250,7 @@ class Plugin:
                 if self._executor is None:
                     raise RuntimeError("Q5 interlocks unavailable")
                 self._interlocks = _RobotInterlocks(self._executor)
-            self._dry_run = descriptor["dry_run"] = dry_run
+            self._dry_run = dry_run
         if self._sink is not None:
             self._sink.reconfigure(parsed)
             # Keep the slew baseline inside tighter bounds without resetting sequence or TTL.
@@ -602,19 +601,18 @@ class Plugin:
             self._announce(self._ready_event, self._topic)
 
     def _drain(self):
+        # Drain queued stops, but never restart motion in the same tick as a hold.
+        stopped = False
         for _ in range(HEAD_ZERO_QUEUE_DEPTH + 1):
-            command = self._bridge.pop_head_command(self._session)
+            command = self._bridge.pop_head_command(self._session, stops_only=stopped)
             if command is None:
-                return False
-            data, stop_order = command
+                break
+            data, is_stop = command
             applied = self._submit_command(data)
-            if stop_order is None:
+            if not is_stop:
                 return applied
-            if applied:
-                if not self._bridge.confirm_head_stop(self._session, stop_order):
-                    raise RuntimeError("could not discard motion queued before the head_servo stop")
-                return True
-        return False
+            stopped |= applied
+        return stopped
 
     def _submit_command(self, data):
         self._counts["received"] += 1

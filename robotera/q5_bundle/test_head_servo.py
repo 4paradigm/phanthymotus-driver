@@ -27,7 +27,9 @@ def rig(monkeypatch):
 
     bridge.configure_head_servo = configure
     bridge.head_servo_subscription = lambda session: bridge.subscription
-    bridge.pop_head_command = lambda session: (bridge.inbox.pop(0), None) if bridge.inbox else None
+    bridge.pop_head_command = lambda session, *, stops_only: (
+        (bridge.inbox.pop(0), False) if bridge.inbox and not stops_only else None
+    )
 
     class Router:
         owner = None
@@ -457,58 +459,52 @@ def test_inbox_keeps_zero_separate_from_motion_and_clears_on_session_change():
     inbox.put(1, zero)
     for i in range(16):
         inbox.put(1, str(i))
-    assert inbox.pop(1) == (zero.encode(), 2)
-    assert inbox.confirm_stop(1, 2)
-    assert inbox.pop(1) == (b"15", None)
+    assert inbox.pop(1) == (zero.encode(), True)
+    assert inbox.pop(1, stops_only=True) is None
+    assert inbox.pop(1) == (b"15", False)
     inbox.put(1, "pre-stop")
     inbox.put(1, zero)
-    packet, order = inbox.pop(1)
-    assert packet == zero.encode()
-    assert inbox.confirm_stop(1, order)
+    assert inbox.pop(1) == (zero.encode(), True)
     assert inbox.pop(1) is None
     inbox.put(1, zero)
     inbox.activate(2)
     inbox.put(1, zero)
     inbox.put(2, "new session")
     assert inbox.pop(1) is None
-    assert inbox.pop(2) == (b"new session", None)
+    assert inbox.pop(2) == (b"new session", False)
+
+
+@pytest.fixture
+def queued_servo(rig):
+    plugin = rig.make(False)
+    assert plugin.dispatch("start", WIRE)["ok"]
+    inbox = _HeadServoInbox(mp.get_context("spawn"))
+    session = plugin._session
+    inbox.activate(session)
+    rig.bridge.pop_head_command = inbox.pop
+
+    def put(seq, speed=0, *, ttl_ms=200, age_ms=0):
+        stamp = int(rig.clock.wall * 1000) - age_ms
+        inbox.put(session, json.dumps(dict(schema="motus.control/1", mode="twist", dof=6,
+                                         seq=seq, source="test", ttl_ms=ttl_ms, stamp_ms=stamp,
+                                         obs_stamp_ms=stamp, values=[0] * 5 + [speed])))
+
+    return plugin, put, inbox
 
 
 @pytest.mark.parametrize("zeros", ["valid", "stale_only", "valid_then_stale", "stale_then_valid"])
-def test_zero_has_priority_but_must_pass_the_sink(rig, zeros):
-    inbox = _HeadServoInbox(mp.get_context("spawn"))
-    configure = rig.bridge.configure_head_servo
-
-    def activate(topic, session):
-        inbox.activate(session or 0)
-        return configure(topic, session)
-
-    rig.bridge.configure_head_servo = activate
-    rig.bridge.pop_head_command = inbox.pop
-    rig.bridge.confirm_head_stop = inbox.confirm_stop
-    plugin = rig.make(False)
-    assert plugin.dispatch("start", WIRE)["ok"]
-    session = rig.bridge.configured[-1][1]
-
-    def put(seq, values, age_ms=0):
-        inbox.put(session, json.dumps({
-            "schema": "motus.control/1", "mode": "twist", "dof": 6,
-            "source": "test", "seq": seq, "ttl_ms": 200,
-            "stamp_ms": int(rig.clock.wall * 1000) - age_ms,
-            "obs_stamp_ms": int(rig.clock.wall * 1000), "values": values,
-        }))
-
-    move = [0, 0, 0, 0, 0, 0.1]
-    put(1, move)
+def test_zero_has_priority_but_must_pass_the_sink(rig, queued_servo, zeros):
+    plugin, put, _ = queued_servo
+    put(1, 0.1)
     rig.tick(plugin)
     if zeros in ("stale_only", "stale_then_valid"):
-        put(0, [0] * 6, age_ms=500)
+        put(0, age_ms=500)
     if zeros != "stale_only":
-        put(2, [0] * 6)
+        put(2)
     if zeros == "valid_then_stale":
         for _ in range(HEAD_ZERO_QUEUE_DEPTH - 1):
-            put(0, [0] * 6, age_ms=500)
-    put(3, move)
+            put(0, age_ms=500)
+    put(3, 0.1)
     rig.tick(plugin)
     if zeros == "stale_only":
         assert len(rig.router.messages) == 2
@@ -519,26 +515,44 @@ def test_zero_has_priority_but_must_pass_the_sink(rig, zeros):
     assert rig.router.messages[-1]["neck_yaw_joint"] > rig.joints["neck_yaw_joint"]
 
 
-def test_stop_overflow_pauses_without_releasing_queued_motion(rig):
-    inbox = _HeadServoInbox(mp.get_context("spawn"))
-    plugin = rig.make(False)
-    plugin.dispatch("start", WIRE)
-    rig.tick(plugin, [0, 0, 0, 0, 0, 0.1])
+def test_continuous_20hz_zeros_survive_slower_consumer(rig, queued_servo):
+    plugin, put, _ = queued_servo
+    # Simulate six seconds, including 10 ms processing time per 50 ms wait.
+    for ms in range(0, 6001, 10):
+        if ms % 50 == 0:
+            put(1 + ms // 50, ttl_ms=head_servo.WATCHDOG_MS)
+        if ms % 60 == 0:
+            plugin._poll()
+        rig.clock.wall += 0.01
+        rig.clock.mono += 0.01
+    info = plugin.dispatch("info", {})
+    assert info["state"] == "running"
+    assert info["counts"]["received"] == 121
+    assert info["last_verdict"] == "applied"
+
+
+def test_rejected_stop_discards_older_motion(rig, queued_servo):
+    plugin, put, _ = queued_servo
+    put(1, 0.1)
+    put(2, ttl_ms=head_servo.WATCHDOG_MS + 1)
+    rig.tick(plugin)
+    rig.tick(plugin)
+    assert not rig.router.messages
+    assert plugin.dispatch("info", {})["counts"]["received"] == 1
+    put(3, 0.1)
+    rig.tick(plugin)
+    assert rig.router.messages[-1]["neck_yaw_joint"] > rig.joints["neck_yaw_joint"]
+
+
+def test_stop_overflow_pauses_without_releasing_queued_motion(rig, queued_servo):
+    plugin, put, inbox = queued_servo
     session = plugin._session
-    inbox.activate(session)
-    rig.bridge.pop_head_command = inbox.pop
-    rig.bridge.confirm_head_stop = inbox.confirm_stop
-
-    def put(seq, speed, age=0):
-        stamp = int(rig.clock.wall * 1000) - age
-        inbox.put(session, json.dumps(dict(schema="motus.control/1", mode="twist", dof=6,
-                                         seq=seq, source="test", ttl_ms=200, stamp_ms=stamp,
-                                         obs_stamp_ms=stamp, values=[0] * 5 + [speed])))
-
+    put(1, 0.1)
+    rig.tick(plugin)
     for _ in range(HEAD_ZERO_QUEUE_DEPTH):
-        put(0, 0, 500)
+        put(0, age_ms=500)
     put(2, 0.1)
-    put(3, 0)
+    put(3)
     waits = iter((False, True))
     plugin._shutdown.wait = lambda timeout: next(waits)
     plugin._run()
@@ -657,7 +671,7 @@ def test_canvas_dry_run_switch_is_idle_only_and_checks_real_hardware(rig, monkey
     assert plugin._interlocks is None
     result = plugin.dispatch("config", {"instance_id": "q5", "dry_run": False})
     assert result["ok"] and result["config"]["dry_run"] is False
-    assert result["control_interface"]["dry_run"] is False
+    assert result["dry_run"] is False and "dry_run" not in result["control_interface"]
     assert not rig.router.messages and rig.router.owner is None
     gates.idle = lambda now: False
     assert not plugin.dispatch("start", WIRE)["ok"]
@@ -674,7 +688,9 @@ def test_canvas_dry_run_switch_is_idle_only_and_checks_real_hardware(rig, monkey
     assert not plugin.dispatch("config", {"dry_run": True})["ok"]
     plugin.dispatch("stop", {})
     before = len(rig.router.messages)
-    assert plugin.dispatch("config", {"dry_run": True})["control_interface"]["dry_run"]
+    result = plugin.dispatch("config", {"dry_run": True})
+    assert result["dry_run"] and result["config"]["dry_run"]
+    assert "dry_run" not in result["control_interface"]
     gates.poll = lambda now: pytest.fail("MPC polled in dry run")
     assert plugin.dispatch("start", WIRE)["ok"]
     rig.tick(plugin, move)

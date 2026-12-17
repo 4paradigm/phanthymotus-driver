@@ -47,19 +47,16 @@ class _HeadServoInbox:
         self._session = ctx.Value("q", 0, lock=False)
         self._zeros = tuple(ctx.Array("c", self._MAX_BYTES + 1, lock=False)
                             for _ in range(HEAD_ZERO_QUEUE_DEPTH))
-        self._zero_orders = ctx.Array("q", HEAD_ZERO_QUEUE_DEPTH, lock=False)
         self._overflow = ctx.Value("b", False, lock=False)
         self._zero_head = ctx.Value("i", 0, lock=False)
         self._zero_count = ctx.Value("i", 0, lock=False)
         self._motion = ctx.Array("c", self._MAX_BYTES + 1, lock=False)
-        self._motion_order = ctx.Value("q", 0, lock=False)
-        self._order = ctx.Value("q", 0, lock=False)
 
     def activate(self, session):
         with self._lock:
             self._session.value = session
             self._overflow.value = False
-            self._zero_head.value = self._zero_count.value = self._order.value = 0
+            self._zero_head.value = self._zero_count.value = 0
             self._motion.value = b""
 
     def put(self, session, data):
@@ -78,25 +75,24 @@ class _HeadServoInbox:
         with self._lock:
             if self._session.value != session or self._overflow.value:
                 return
-            self._order.value += 1
             if zero:
+                # Under this lock any pending motion predates this stop candidate.
+                # Never replay it, even if ControlSink later rejects the stop.
+                self._motion.value = b""
                 # A later candidate has not been validated and must not evict
                 # an earlier stop when this bounded inbox is full.
                 if self._zero_count.value == HEAD_ZERO_QUEUE_DEPTH:
                     # We cannot tell which stop is valid here. Fail closed until
                     # a new session instead of releasing queued motion.
                     self._overflow.value = True
-                    self._motion.value = b""
                     return
                 tail = (self._zero_head.value + self._zero_count.value) % HEAD_ZERO_QUEUE_DEPTH
                 self._zeros[tail].value = encoded
-                self._zero_orders[tail] = self._order.value
                 self._zero_count.value += 1
             else:
                 self._motion.value = encoded
-                self._motion_order.value = self._order.value
 
-    def pop(self, session):
+    def pop(self, session, *, stops_only=False):
         # The child may exit while holding the lock. Leave the servo's watchdog
         # and bridge-exit check able to run.
         if not self._lock.acquire(timeout=0.005):
@@ -110,22 +106,12 @@ class _HeadServoInbox:
                 head = self._zero_head.value
                 self._zero_head.value = (head + 1) % HEAD_ZERO_QUEUE_DEPTH
                 self._zero_count.value -= 1
-                return self._zeros[head].value, self._zero_orders[head]
+                return self._zeros[head].value, True
+            if stops_only:
+                return None
             data = self._motion.value
             self._motion.value = b""
-            return (data, None) if data else None
-        finally:
-            self._lock.release()
-
-    def confirm_stop(self, session, order):
-        if not self._lock.acquire(timeout=0.005):
-            return False
-        try:
-            if self._session.value != session:
-                return False
-            if self._motion_order.value < order:
-                self._motion.value = b""
-            return True
+            return (data, False) if data else None
         finally:
             self._lock.release()
 
@@ -231,11 +217,8 @@ class BridgeWorker:
             return "failed"
         return "pending"
 
-    def pop_head_command(self, session):
-        return self._head_inbox.pop(session)
-
-    def confirm_head_stop(self, session, order):
-        return self._head_inbox.confirm_stop(session, order)
+    def pop_head_command(self, session, *, stops_only=False):
+        return self._head_inbox.pop(session, stops_only=stops_only)
 
     def shutdown(self):
         """Gracefully stop the bridge subprocess."""
