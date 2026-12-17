@@ -20,6 +20,27 @@ from qarmbot.armcafe.coffee_client import CoffeeApiClient, CoffeeApiError, compu
 from qarmbot.armcafe.coffee_plugin import CoffeeBusyError, CoffeePlugin
 
 
+def test_main_binds_mcp_to_loopback(monkeypatch):
+    from qarmbot.armcafe import main
+
+    calls = []
+    monkeypatch.setattr(main, "run_driver", lambda *args, **kwargs: calls.append(kwargs))
+    main.main()
+    assert calls[0]["listen_host"] == "127.0.0.1"
+
+
+def test_oversized_base64_rejected_before_decode(monkeypatch):
+    from qarmbot.armcafe import coffee_client
+
+    def unexpected_decode(*args, **kwargs):
+        pytest.fail("Oversized image must be rejected before decoding")
+
+    monkeypatch.setattr(coffee_client.base64, "b64decode", unexpected_decode)
+    encoded = "A" * (4 * ((coffee_client.MAX_PRINT_IMAGE_BYTES + 2) // 3) + 4)
+    with pytest.raises(ValueError, match="2MB"):
+        CoffeeApiClient({}).upload_print_image(image_base64=encoded)
+
+
 def _available_materials():
     return {"code": 200, "result": {"materialList": [
         {"materialCode": "cup_hot_10oz", "countWay": 30, "cupStatus": 1},
@@ -969,6 +990,17 @@ def test_latte_art_flower_url_and_print_image_upload_validation(tmp_path):
         assert props["goods_name"]["enum"] == ["", "拿铁"]
         assert props["art_goods_name"]["enum"] == ["", "艺术打印拿铁"]
         assert "print_image_id" not in props
+        with pytest.raises(ValueError, match="art_goods_name"):
+            bundle.dispatch("coffee_maker", {
+                "action": "make_latte_art", "art_goods_name": "",
+                "goods_name": "艺术打印拿铁", "make_config_id": 102,
+                "flower": "https://cdn.example.com/custom.png",
+            })
+        with pytest.raises(ValueError, match="HTTP or HTTPS"):
+            bundle.dispatch("coffee_maker", {
+                "action": "make_latte_art", "art_goods_name": "艺术打印拿铁",
+                "flower": "file:///tmp/logo.png",
+            })
         with pytest.raises(ValueError, match="Use make_latte_art"):
             bundle.dispatch("coffee_maker", {"action": "make", "goods_name": "艺术打印拿铁"})
         with pytest.raises(ValueError, match="requires a printable drink"):

@@ -33,6 +33,8 @@ python3 -B scripts/check_service_yml.py qarmbot/armcafe
 
 画布下单和运维卡使用 `coffee_state` 的共享设备配置。驱动保留已有直接 RPC 调用的可选设备与订单参数。
 
+`coffee_menu` 的监控流是逐饮品价格格子，完整的菜单列表从 `coffee_maker.menu` 查询。默认部署可用 `ARMCAFE_PRICES_HOST_DIR` 指定价格文件的宿主机目录。MCP 仅监听本机 `127.0.0.1:15752`，由同机 Agent Core 调用。
+
 ## 验证范围
 
 用户已确认设备 12 可制作咖啡，已试用的运维动作表现正常。当前记录未列明逐项运维动作，也未单独记录印花出杯结果。

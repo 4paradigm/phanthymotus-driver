@@ -5,7 +5,7 @@ qarmbot-armcafe:
   extra_hosts:
     - "${QARMBOT_AGENT_CORE_HOSTNAME:-phanthy-motus}:${QARMBOT_AGENT_CORE_ADDRESS:-127.0.0.1}"
   volumes:
-    - /opt/phanthy-motus/data/prices:/opt/phanthy-motus/data/prices
+    - ${ARMCAFE_PRICES_HOST_DIR:-/opt/phanthy-motus/data/prices}:/opt/phanthy-motus/data/prices
     - ${ARMCAFE_UPLOAD_HOST_DIR:-/opt/phanthy-motus/data/armcafe_uploads}:${ARMCAFE_UPLOAD_DIR:-/opt/phanthy-motus/data/armcafe_uploads}:ro
     - ${QARMBOT_CA_DIR:-/opt/phanthy-motus/data/certs}:/opt/phanthy-motus/data/certs:ro
     - /opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro

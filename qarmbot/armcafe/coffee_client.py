@@ -988,6 +988,9 @@ class CoffeeApiClient:
             b64_str = str(image_base64 or "").strip()
             if "," in b64_str and b64_str.lower().startswith("data:"):
                 b64_str = b64_str.split(",", 1)[1]
+            max_encoded_length = 4 * ((MAX_PRINT_IMAGE_BYTES + 1) // 3)
+            if len(b64_str) > max_encoded_length:
+                raise ValueError("print image size must be strictly less than 2MB")
             try:
                 raw_bytes = base64.b64decode(b64_str, validate=True)
             except Exception as exc:

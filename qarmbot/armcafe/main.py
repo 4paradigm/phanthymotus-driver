@@ -30,6 +30,7 @@ def main() -> None:
         "qarmbot-armcafe-driver",
         "qarmbot-armcafe",
         build_plugins,
+        listen_host="127.0.0.1",
         registration_refresh=refresh,
     )
 

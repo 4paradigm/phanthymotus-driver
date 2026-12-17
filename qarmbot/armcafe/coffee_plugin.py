@@ -12,6 +12,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
+from urllib.parse import urlsplit
 from typing import Any, Callable, Iterator
 
 from common.snapshot_archive import AdmittedAction, CompletionGate, acp_notify
@@ -741,6 +742,13 @@ class CoffeePlugin:
     def _resolve_flower_url(self, source: dict[str, Any], *, default_flower: str = "") -> str:
         flower = str(source.get("flower") or "").strip()
         if flower:
+            try:
+                url = urlsplit(flower)
+                valid = url.scheme in ("http", "https") and bool(url.hostname)
+            except ValueError:
+                valid = False
+            if not valid or any(char.isspace() for char in flower):
+                raise ValueError("flower must be an absolute HTTP or HTTPS image URL")
             return flower
         file_path = source.get("print_image_path")
         image_base64 = source.get("print_image_base64")
@@ -974,10 +982,14 @@ class CoffeePlugin:
         if action == "make_latte_art" and raw_items is not None:
             raise ValueError("Use make_latte_art for a single printable drink selection")
         if raw_items is None:
-            goods_name = args.get("goods_name")
             if action == "make_latte_art":
-                goods_name = args.get("art_goods_name") or goods_name
-            make_config_id = args.get("make_config_id")
+                goods_name = str(args.get("art_goods_name") or "").strip()
+                if not goods_name:
+                    raise ValueError("Select a printable drink (art_goods_name)")
+                make_config_id = None
+            else:
+                goods_name = args.get("goods_name")
+                make_config_id = args.get("make_config_id")
             if not goods_name and make_config_id is None:
                 raise ValueError("either items or goods_name/make_config_id is required")
             single: dict[str, Any] = {"count": int(args.get("count", 1) or 1)}

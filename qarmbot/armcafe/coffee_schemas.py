@@ -150,7 +150,7 @@ def build_coffee_tools(
     coffee_menu_tool = tool(
         "coffee_menu",
         "sensor",
-        "千臂智能咖啡机常驻菜单传感器（持续同步并发布可制作饮品列表，并同步完整菜单供下单/调价下拉刷新；复用 coffee_state 全局配置）",
+        "千臂智能咖啡机常驻菜单传感器（监控流按饮品发布独立价格格子，完整菜单供下单及调价查询；复用 coffee_state 全局配置）",
         schema=None,
         topic_out=topics["coffee_menu"],
     )
