@@ -247,9 +247,8 @@ FULL_PLUGINS = {
     "hand_control": {"enabled": True}, "head_control": {"enabled": True},
     "waist_control": {"enabled": True},
     "motion_play": {"enabled": True}, "tts": {"enabled": True},
-    "audio": {"enabled": True, "max_volume": 70},
     "mic": {"enabled": True}, "ext_mic": {"enabled": True},
-    "speaker": {"enabled": True},
+    "speaker": {"enabled": True, "max_volume": 70},
     "resources": {"enabled": True}, "face_play": {"enabled": True},
     "controlled_spatial": {"enabled": True}, "spatial_map": {"enabled": True},
     "auto_charging": {"enabled": True},
@@ -535,12 +534,32 @@ class ToolInventoryTests(unittest.TestCase):
         by_name = {d["name"]: d["type"] for d in tool_definitions(plugins)}
         expected_actuators = {
             "mc_mode", "loco", "arm_control", "hand_control", "head_control",
-            "waist_control", "motion_play", "tts", "audio",
+            "waist_control", "motion_play", "tts", "speaker",
             "face_play", "controlled_spatial", "spatial_map", "auto_charging",
             "vision_capture",
         }
         for name in expected_actuators:
             self.assertEqual(by_name[name], "actuator", f"'{name}' must be an actuator tool")
+
+    def test_legacy_audio_config_sets_the_speaker_volume_limit(self):
+        # The legacy block carries the volume limit over, but not the card's own
+        # gate: an absent `plugins.speaker` means off, like every other card.
+        for speaker_config, expected_limit in (
+            ({}, None),
+            ({"speaker": {"enabled": True}}, 35),
+            ({"speaker": {"enabled": True, "max_volume": 45}}, 45),
+            ({"speaker": {"enabled": False}}, None),
+        ):
+            with self.subTest(speaker_config=speaker_config):
+                config = dict(BASE_CONFIG, plugins={
+                    "audio": {"enabled": True, "max_volume": 35}, **speaker_config,
+                })
+                plugins, _ = build_bundle_plugins(config)
+                self.assertNotIn("audio", plugins)
+                if expected_limit is None:
+                    self.assertNotIn("speaker", plugins)
+                else:
+                    self.assertEqual(plugins["speaker"].max_volume, expected_limit)
 
     def test_sensor_and_resource_tools_carry_expected_types(self):
         config = json.loads(json.dumps(BASE_CONFIG))
@@ -1400,6 +1419,231 @@ class AudioTapTests(unittest.TestCase):
 # ---------------------------------------------------------------------------
 # RPC payload / publisher dispatch tests
 # ---------------------------------------------------------------------------
+
+class SpeakerVolumeTests(unittest.TestCase):
+    def setUp(self):
+        self.transport = RecordingTransport()
+        self.rpc = device.A3Rpc(BASE_CONFIG, self.transport)
+        plugin = device.SpeakerPlugin(types.SimpleNamespace(rpc=self.rpc), max_volume=40)
+        self.bundle = DriverBundle([plugin])
+
+    def call(self, action, **args):
+        return self.bundle.dispatch("speaker", {"action": action, **args})
+
+    def volume_state(self, **fields):
+        self.transport.responses["HalAudioService/GetAudioVolume"] = fields
+
+    def test_repeated_mute_then_unmute_restores_original_level(self):
+        self.volume_state(audio_volume=23, is_mute=False)
+        # SetAudioVolume's documented success reply has is_success=false.
+        self.transport.responses["HalAudioService/SetAudioVolume"] = {
+            "header": {"code": "0"}, "is_success": False}
+        self.assertIs(self.call("mute")["is_mute"], True)
+        self.volume_state(isMute=True)  # protobuf omits a zero audio_volume
+        self.call("mute")
+        self.assertEqual(self.call("unmute")["audio_volume"], 23)
+        self.volume_state(audioVolume=17)  # e.g. a later panel adjustment
+        self.assertEqual(self.call("unmute"), self.call("get_volume"))
+        writes = self.transport.calls_to("HalAudioService", "SetAudioVolume")
+        self.assertEqual([body for _, body in writes], [
+            {"audio_volume": level, "is_mute": muted, "type": "SPEAKRE_BUILT_IN"}
+            for level, muted in [(0, True), (0, True), (23, False)]])
+
+    def test_repeated_mute_keeps_first_snapshot_even_if_muted_level_is_nonzero(self):
+        for original_level in (0, 23):
+            with self.subTest(original_level=original_level):
+                self.volume_state(audio_volume=original_level, is_mute=False)
+                self.call("mute")
+                self.volume_state(audio_volume=11, is_mute=True)
+                self.call("mute")
+                self.assertEqual(self.call("unmute")["audio_volume"], original_level)
+
+    def test_default_protobuf_volume_is_unmuted_zero(self):
+        # AimDK VolumeResponse omits default scalars from protobuf JSON.
+        self.volume_state(header={})
+        self.assertEqual(self.call("unmute"), {"header": {}})
+        self.assertFalse(self.transport.calls_to("HalAudioService", "SetAudioVolume"))
+        self.transport.responses["HalAudioService/SetAudioVolume"] = {}
+        self.assertEqual(self.call("set_volume", volume=0)["confirmed_by"], "GetAudioVolume")
+        for bad in ({}, {"header": {}, "error": "unrelated reply"}, {"type": False}):
+            with self.subTest(reply=bad):
+                self.volume_state(**bad)
+                with self.assertRaises(device.RpcError):
+                    self.call("set_volume", volume=0)
+
+    def test_unmute_without_a_snapshot_restores_the_configured_ceiling(self):
+        # `_restore_volume` is in memory only, so a driver restart while muted
+        # loses it. A level the device still reports is honoured (an outside mute
+        # kept it); a reported 0 is this card's own mute, and honouring that would
+        # unmute into silence and report success -- so the ceiling wins there.
+        for reported, expected in ((0, 40), (15, 15), (95, 40)):
+            with self.subTest(reported=reported):
+                self.volume_state(audio_volume=reported, is_mute=True)
+                self.assertEqual(self.call("unmute")["audio_volume"], expected)
+        # With a snapshot, the saved level wins and the cap still applies.
+        self.volume_state(audio_volume=86, is_mute=False)
+        self.call("mute")
+        self.volume_state(audio_volume=0, is_mute=True)
+        self.assertEqual(self.call("unmute")["audio_volume"], 40)
+        self.volume_state(audio_volume=31, is_mute=False)
+        self.call("mute")
+        self.volume_state(audio_volume=0, is_mute=True)
+        self.assertEqual(self.call("unmute")["audio_volume"], 31)
+
+    def test_set_volume_forgets_old_restore_level_only_on_success(self):
+        self.volume_state(audio_volume=18)
+        self.call("mute")
+        self.volume_state(is_mute=True)
+        self.transport.responses["HalAudioService/SetAudioVolume"] = {"header": {"code": 2, "msg": "busy"}}
+        with self.assertRaisesRegex(device.RpcError, "busy"):
+            self.call("set_volume", volume=27)
+        del self.transport.responses["HalAudioService/SetAudioVolume"]
+        self.assertEqual(self.call("unmute")["audio_volume"], 18)
+        self.volume_state(audio_volume=18)
+        self.call("mute")
+        self.call("set_volume", volume="27")
+        self.volume_state(is_mute=True)  # a new mute outside this driver
+        # It reported no level, so the configured ceiling is the only audible
+        # answer; a mute that kept its level is honoured instead.
+        self.assertEqual(self.call("unmute")["audio_volume"], 40)
+        self.volume_state(audio_volume=22, is_mute=True)
+        self.assertEqual(self.call("unmute")["audio_volume"], 22)
+
+    def test_unavailable_snapshot_still_allows_mute(self):
+        self.volume_state(header={"code": 5, "msg": "query unavailable"})
+        self.assertEqual(self.call("mute")["audio_volume"], 0)
+        with self.assertRaisesRegex(device.RpcError, "GetAudioVolume"):
+            self.call("unmute")
+        self.assertEqual(len(self.transport.calls_to("HalAudioService", "SetAudioVolume")), 1)
+
+    def test_invalid_volume_never_writes(self):
+        for args in ({}, {"volume": True}, {"volume": 2.5}, {"volume": -1}, {"volume": 41}):
+            with self.subTest(args=args), self.assertRaisesRegex(ValueError, "volume"):
+                self.call("set_volume", **args)
+        self.assertFalse(self.transport.calls)
+
+    def test_speaker_does_not_list_files_it_cannot_play(self):
+        # `list` belongs to `tts`, which is what plays those files (see
+        # test_resource_list_actions_per_play_card) -- the speaker card only
+        # takes a PCM stream.
+        with self.assertRaisesRegex(ValueError, "speaker: unknown action"):
+            self.call("list")
+        self.assertEqual(self.transport.calls, [])
+
+    def test_canvas_exposes_stream_input_and_volume_actions(self):
+        tool, = self.bundle.get_all_tools()
+        self.assertEqual(tool["name"], "speaker")
+        self.assertEqual(tool["topic_in"], [{"format": "audio/pcm-16k"}])
+        schema = tool["inputSchema"]
+        actions = {"get_volume", "set_volume", "mute", "unmute"}
+        self.assertEqual(set(schema["properties"]["action"]["enum"]), actions)
+        self.assertEqual(set(schema["x-action-params"]), actions)
+        self.assertEqual(set(schema["properties"]), {"action", "input_topic", "volume"})
+        self.assertEqual(schema["x-action-params"]["set_volume"]["params"], ["volume"])
+
+    def test_old_audio_tool_and_stop_play_are_unavailable(self):
+        for action in ("play", "stop_play", "set_volume"):
+            self.assertIsNone(self.bundle.dispatch("audio", {"action": action}))
+        with self.assertRaisesRegex(ValueError, "speaker: unknown action"):
+            self.call("stop_play")
+        self.assertEqual(self.transport.calls, [])
+
+    @staticmethod
+    def http_reply(status, body):
+        from requests import Response
+        reply = Response()
+        reply.status_code = status
+        reply._content = body
+        return reply
+
+    def test_empty_volume_write_is_verified_once_without_replaying(self):
+        self.rpc.transport = None
+        for status, body in ((200, b" \n"), (204, b"")):
+            replies = [self.http_reply(200, b'{"audio_volume":22}'), self.http_reply(status, body),
+                       self.http_reply(200, b'{"isMute":true}')]
+            with self.subTest(status=status), patch("requests.post", side_effect=replies) as post:
+                result = self.call("mute")
+                self.assertEqual(result["confirmed_by"], "GetAudioVolume")
+                self.assertEqual([call.args[0].rsplit("/", 1)[1] for call in post.call_args_list],
+                                 ["GetAudioVolume", "SetAudioVolume", "GetAudioVolume"])
+
+    def test_empty_ack_cannot_hide_a_failed_or_unrelated_readback(self):
+        self.rpc.transport = None
+        for readback in (b'{"audio_volume":5}', b'{"audio_volume":28,"type":"SPEAKER_BLUETOOTH"}',
+                         b'{"error":"unavailable","data":{"audio_volume":28}}',
+                         b'{"header":{"code":"0"}}', b"", b"not JSON"):
+            replies = [self.http_reply(204, b""), self.http_reply(200, readback)]
+            with self.subTest(readback=readback), patch("requests.post", side_effect=replies) as post:
+                with self.assertRaisesRegex(device.RpcError, "SetAudioVolume.*HTTP 204.*GetAudioVolume"):
+                    self.call("set_volume", volume=28)
+                self.assertEqual(post.call_count, 2)
+
+    def test_http_diagnostics_preserve_endpoint_and_status(self):
+        self.rpc.transport = None
+        for status, body, message in ((400, b"invalid enum", "HTTP 400.*invalid enum"),
+                                      (503, b'{"header":{"code":"0"}}', "HTTP 503"),
+                                      (200, b"<html>wrong service</html>", "HTTP 200.*expected JSON")):
+            with self.subTest(status=status), patch("requests.post", return_value=self.http_reply(status, body)) as post:
+                with self.assertRaisesRegex(device.RpcError, "56666/rpc/.*SetAudioVolume.*" + message):
+                    self.call("set_volume", volume=28)
+                post.assert_called_once()
+        for body in (b'{"error":"unknown method"}', b'{"header":{},"error":"unknown method"}'):
+            with self.subTest(body=body), patch("requests.post", return_value=self.http_reply(200, body)) as post:
+                with self.assertRaisesRegex(device.RpcError, "SetAudioVolume.*unknown method"):
+                    self.call("set_volume", volume=28)
+                post.assert_called_once()
+
+
+class RpcHttpClassificationTests(unittest.TestCase):
+    """Every RPC gets the same diagnosis, not just the audio ones.
+
+    The field report behind this ("Expecting value: line 1 column 1") was
+    `requests`' JSON decoder reacting to an empty 2xx body. The volume write is
+    where it was noticed; the other RPCs post to the same vendor HTTP layer, so
+    the classification belongs in `RpcClient.call`, not at the call site.
+    """
+
+    def setUp(self):
+        self.rpc = device.A3Rpc(BASE_CONFIG, None)
+
+    @staticmethod
+    def reply(status, body):
+        from requests import Response
+        reply = Response()
+        reply.status_code = status
+        reply._content = body
+        return reply
+
+    def test_non_audio_rpcs_report_the_endpoint_and_status(self):
+        calls = {
+            "GetResourceList": lambda: self.rpc.list_resources("motion"),
+            "GetAction": lambda: self.rpc.get_action(),
+            "PlayTTS": lambda: self.rpc.play_tts("hello"),
+        }
+        cases = ((502, b"<html>bad gateway</html>", "HTTP 502.*bad gateway"),
+                 (200, b"", "HTTP 200.*empty response"),
+                 (200, b"not json", "HTTP 200.*expected JSON"),
+                 (200, b"[1, 2]", "expected a JSON object"))
+        for method, call in calls.items():
+            for status, body, message in cases:
+                with self.subTest(method=method, status=status):
+                    with patch("requests.post", return_value=self.reply(status, body)):
+                        with self.assertRaisesRegex(device.RpcError, f"{method}.*{message}"):
+                            call()
+
+    def test_a_transport_failure_is_not_a_vendor_rejection(self):
+        import requests
+        with patch("requests.post", side_effect=requests.ConnectionError("MDU unreachable")):
+            with self.assertRaisesRegex(device.RpcTransportError, "GetAction.*MDU unreachable"):
+                self.rpc.get_action()
+        # A rejection is final and stays a plain RpcError, so callers that retry
+        # or report "may already have taken effect" can tell the two apart.
+        with patch("requests.post", return_value=self.reply(200, b'{"header":{"code":"7"}}')):
+            with self.assertRaises(device.RpcError) as caught:
+                self.rpc.get_action()
+        self.assertNotIsInstance(caught.exception, device.RpcTransportError)
+        self.assertEqual(caught.exception.code, "7")
+
 
 class CommandEncodingTests(unittest.TestCase):
     def setUp(self):
@@ -2639,8 +2883,7 @@ class RpcDispatchTests(unittest.TestCase):
         self.assertEqual(msg.name, [f"left_hand_joint_{index}" for index in range(6)])
         self.assertEqual(msg.position, [0] * 6)
 
-    # -- HDU RPCs: tts (absorbs media_play) / audio (absorbs audio_play+volume) /
-    #    microphone selection / resources --
+    # -- HDU RPCs: TTS/media playback, audio volume, microphone selection, resources --
 
     def test_tts_speak_posts_to_hdu_59301(self):
         tts = find_plugin(self.plugins, "tts")
@@ -3025,38 +3268,32 @@ class RpcDispatchTests(unittest.TestCase):
         self.assertIn("10.42.10.10:59301", url)
         self.assertEqual(body["file_name"], "welcome.mp3")
 
-    def test_audio_play_posts_play_file(self):
-        audio = find_plugin(self.plugins, "audio")
-        audio.dispatch("play", {"file_name": "ding.wav"})
-        (url, body), = self.transport.calls_to("HalAudioService", "PlayFile")
-        self.assertIn("10.42.10.10:56666", url)
-        self.assertEqual(body["file_name"], "ding.wav")
-
-    def test_audio_volume_clamped_to_hard_max(self):
-        audio = find_plugin(self.plugins, "audio")
+    def test_speaker_volume_respects_the_hard_max(self):
+        speaker = find_plugin(self.plugins, "speaker")
         with self.assertRaises(ValueError):
-            audio.dispatch("set_volume", {"volume": 85})
-        audio.dispatch("set_volume", {"volume": 70})
+            speaker.dispatch("set_volume", {"volume": 85})
+        speaker.dispatch("set_volume", {"volume": 70})
         (url, body), = self.transport.calls_to("HalAudioService", "SetAudioVolume")
         self.assertIn("10.42.10.10:56666", url)
         self.assertEqual(body["audio_volume"], 70)
-        self.assertEqual(body["type"], "SPEAKER_BUILT_IN")
+        self.assertEqual(body["type"], "SPEAKRE_BUILT_IN")
 
     def test_resource_list_actions_per_play_card(self):
         # resource_list card dissolved: each play card exposes its own GetResourceList
         # query as a `list` action (ResourceService @ HDU :51049).
-        self.transport.responses["ResourceService"] = {"data": {"resources": ["握手"]}}
         cases = [
             (find_plugin(self.plugins, "face_play"), "list", "RESOURCE_TYPE_EMOTICON"),
-            (find_plugin(self.plugins, "audio"), "list", "RESOURCE_TYPE_AUDIO"),
+            (find_plugin(self.plugins, "tts"), "list", "RESOURCE_TYPE_AUDIO"),
         ]
-        for plugin, action, expected_type in cases:
-            result = plugin.dispatch(action, {})
-            self.assertEqual(result["resources"], ["握手"])
-            (url, body), = self.transport.calls_to("ResourceService", "GetResourceList")
-            self.assertIn("10.42.10.10:51049", url)
-            self.assertEqual(body["resource_type"], expected_type)
-            self.transport.calls.clear()
+        for reply in ({"resources": ["握手"]}, {"data": {"resources": ["握手"]}}):
+            self.transport.responses["ResourceService"] = reply
+            for plugin, action, expected_type in cases:
+                result = plugin.dispatch(action, {})
+                self.assertEqual(result["resources"], ["握手"])
+                (url, body), = self.transport.calls_to("ResourceService", "GetResourceList")
+                self.assertIn("10.42.10.10:51049", url)
+                self.assertEqual(body["resource_type"], expected_type)
+                self.transport.calls.clear()
 
     # -- MDU motion_play / arm_compliance --
 
@@ -3194,7 +3431,7 @@ class RpcDispatchTests(unittest.TestCase):
             "waist_control": "waist",
             "motion_play": ["base", "arm_l", "arm_r", "hand_l", "hand_r", "waist", "head"],
             "tts": "mouth",
-            "audio": "mouth",
+            "speaker": "mouth",
             "face_play": "head",
             "controlled_spatial": "base",
             "auto_charging": "base",
@@ -4217,6 +4454,31 @@ class RpcDispatchTests(unittest.TestCase):
         self.assertEqual(body["command"], "AutoChargingCommand_START")
         self.assertEqual(body["trigger"], "AutoChargingTrigger_AGENT")
         self.assertIn("timestamp", body["header"])
+
+    def test_auto_charging_start_reports_a_lost_response_as_unconfirmed(self):
+        # The MDU may have started moving, so this is not a rejection. It used to
+        # arrive as `requests`' bare ValueError; `RpcClient.call` now classifies
+        # it as RpcTransportError, and this path has to keep treating it the same.
+        charging = find_plugin(self.plugins, "auto_charging")
+        charging._POLL_INTERVAL_S = 0.005
+        self._charging_status("Idle")
+        fallback = RecordingTransport(dict(self.transport.responses))
+
+        def handler(url, service):
+            if service.startswith("SkillPilotService/AutoCharging"):
+                raise device.EmptyRpcResponse(f"{url}: HTTP 200, empty response")
+            return fallback(url, {}, None)
+        self.transport.handler = handler
+        done = threading.Event()
+        with patch.object(device, "_acp_notify", side_effect=lambda *_: done.set()):
+            result = charging.dispatch("charge_start", {})
+            self.assertEqual(result["state"], "start_unconfirmed")
+            self.assertIn("empty response", result["reason"])
+            self.assertTrue(result["action_id"].startswith("auto_charging_"))
+            # Let the tracked action finish so its watcher thread does not outlive
+            # the test and keep polling the shared transport.
+            self._charging_status("Charging")
+            self.assertTrue(done.wait(1))
 
     def test_auto_charging_stop_waits_for_skillpilot_then_cancels_once(self):
         charging = find_plugin(self.plugins, "auto_charging")
@@ -6173,12 +6435,31 @@ class SpeakerRegressionTests(unittest.TestCase):
             self.plugin.dispatch(action, {})
             self.assertIn(subscription, self.destroyed)
             self.assertIsNone(self.nodes.speaker_subscription)
-            self.assertEqual(self.plugin.dispatch("info", {}), {"state": "idle", "topic": ""})
+            self.assertEqual(self.plugin.dispatch("info", {}),
+                             {"state": "idle", "topic": "", "max_volume": 70})
         self.plugin.dispatch("start", {"input_topic": "/tts/audio"})
         self.plugin.dispatch("start", {})
         self.assertEqual(self.plugin.dispatch("info", {})["state"], "running")
         self.plugin.stop()
         self.assertEqual(self.plugin.dispatch("info", {})["state"], "idle")
+
+    def test_volume_actions_leave_the_pcm_subscription_running(self):
+        transport = RecordingTransport()
+        self.nodes.rpc = device.A3Rpc(BASE_CONFIG, transport)
+        transport.responses["HalAudioService/GetAudioVolume"] = {"audio_volume": 40}
+        bundle = DriverBundle([self.plugin])
+        bundle.dispatch("speaker", {"action": "start", "input_topic": "/tts/audio"})
+        subscription = self.nodes.speaker_subscription
+
+        result = bundle.dispatch("speaker", {"action": "set_volume", "volume": 40})
+        self.assertEqual(result["audio_volume"], 40)
+        self.assertTrue(bundle.dispatch("speaker", {"action": "mute"})["is_mute"])
+        transport.responses["HalAudioService/GetAudioVolume"] = {"is_mute": True}
+        self.assertEqual(bundle.dispatch("speaker", {"action": "unmute"})["audio_volume"], 40)
+        self.assertIs(self.nodes.speaker_subscription, subscription)
+        self.assertFalse(self.destroyed)
+        self.send()
+        self.assertEqual(len(self.nodes.speaker_pub.published), 1)
 
     def test_concurrent_starts_keep_topic_and_subscription_consistent(self):
         first_entered = threading.Event()
@@ -6235,7 +6516,7 @@ class SpeakerRegressionTests(unittest.TestCase):
         self.assertFalse(second.is_alive())
         self.assertEqual(errors, [])
         self.assertEqual(self.plugin.dispatch("info", {}),
-                         {"state": "running", "topic": "/second/audio"})
+                         {"state": "running", "topic": "/second/audio", "max_volume": 70})
         self.assertEqual([topic for topic, _ in self.nodes.core.subscriptions],
                          ["/second/audio"])
         self.plugin.dispatch("play", {})
