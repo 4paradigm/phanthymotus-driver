@@ -600,7 +600,7 @@ class S10ControlledSpatialPlugin:
             mode = args.get("mode", 0)
             if type(speed) not in (int, float) or not 0.1 <= speed <= 1:
                 return {"ok": False, "code": "INVALID_ARGUMENT", "error": "expected speed ratio 0.1–1.0"}
-            if type(mode) is not int or mode != 0:
+            if not ((type(mode) in (int, float) and mode == 0) or mode in ("0", "0.0")):
                 return {"ok": False, "code": "INVALID_ARGUMENT", "error": "S10 supports free mode 0 only"}
             # Vendor Speed is not ordinal: 1=low, 0=normal, 2=high.
             level = 1 if speed <= 0.5 else 0 if speed < 0.7 else 2
