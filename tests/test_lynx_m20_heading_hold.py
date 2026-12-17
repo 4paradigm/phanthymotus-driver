@@ -128,6 +128,39 @@ def tick(nodes):
         nodes._run_heading_hold_locked(0.5)
 
 
+@pytest.mark.parametrize("name,started", [
+    ("heading_hold_enable", "ready"),
+    ("heading_hold_disable", "ready"),
+    ("heading_hold_state", "running"),
+])
+def test_canvas_lifecycle_does_not_start_heading_hold(driver, name, started):
+    nodes, bundle, _, _, frames, _, requests = driver
+    info = {"state": "ready"}
+    if name == "heading_hold_state":
+        info["topic_out"] = [{"topic": nodes.heading_hold_topic, "format": "data/json"}]
+    assert bundle.dispatch(name, {"action": "info"}) == info
+    assert bundle.dispatch(name, {"action": "start", "target_yaw_deg": 10,
+                                  "max_corr_rate": 0.2}) == {"state": started}
+    assert bundle.dispatch(name, {"action": "stop"}) == {"state": "idle"}
+    assert not nodes.heading_hold.active
+    assert frames == requests == []
+
+
+def test_canvas_stopping_enable_releases_heading_hold(driver):
+    nodes, bundle, _, _, frames, states, _ = driver
+    assert enable(bundle)["active"]
+    for name in ("heading_hold_state", "heading_hold_disable"):
+        assert bundle.dispatch(name, {"action": "stop"}) == {"state": "idle"}
+        assert nodes.heading_hold.active
+    assert bundle.dispatch("heading_hold_state", {"action": "query"})["active"]
+    assert frames == []
+    assert bundle.dispatch("heading_hold_enable", {"action": "stop"}) == {"state": "idle"}
+    assert frames == [(0, 0, 0)] * 3
+    assert not states[-1]["active"]
+    assert bundle.dispatch("heading_hold_enable", {"action": "stop"}) == {"state": "idle"}
+    assert len(frames) == 3
+
+
 def test_mcp_rejects_other_nav_publisher(driver):
     _, bundle, _, endpoints, frames, _, _ = driver
     endpoints.append(NS(node_name="planner", node_namespace="/"))

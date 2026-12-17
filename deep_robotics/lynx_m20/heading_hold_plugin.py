@@ -37,7 +37,14 @@ class HeadingHoldPlugin:
         name = args["_tool_name"]
         if action == "info":
             return {"state": "ready", **({"topic_out": self.topic_out()} if name == "heading_hold_state" else {})}
-        if name == "heading_hold_state" and action in (name, "query", "start", "stop"):
+        if action == "start":
+            # Canvas lifecycle starts the card, not the controller.
+            return {"state": "running" if name == "heading_hold_state" else "ready"}
+        if action == "stop":
+            if name == "heading_hold_enable":
+                self.nodes.disable_heading_hold("canvas_stop")
+            return {"state": "idle"}
+        if name == "heading_hold_state" and action in (name, "query"):
             return self.nodes.heading_hold_state()
         if action != name:
             raise ValueError(f"unsupported heading_hold action: {action}")
