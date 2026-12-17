@@ -11,7 +11,7 @@ Q1 = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(Q1))
 sys.path.insert(0, str(Q1.parents[1]))
 from loco_servo import DESCRIPTOR, WATCHDOG_MS, ZERO, LocoServoCard, VelocityStream
-from servo_protocol import shape_velocity, validate_frame
+from servo_protocol import validate_frame
 
 
 def command(seq=1, stamp=20_000, **overrides):
@@ -26,16 +26,23 @@ class AdmissionTest(unittest.TestCase):
         self.stream = VelocityStream(clock=lambda: self.now, wall_clock=lambda: self.now + 10)
 
     def test_limits_and_sdk_deadband(self):
-        self.stream.submit(command(values=[.20, -.20, 0, 0, 0, 0]))
+        self.stream.submit(command(values=[.20, 0, 0, 0, 0, 0]))
         self.now += .1
-        self.assertEqual(self.stream.submit(command(2, 20100, values=[.30, -.30, 0, 0, 0, .15]))["verdict"], "applied")
+        self.assertEqual(self.stream.submit(command(2, 20100, values=[.30, 0, 0, 0, 0, .15]))["verdict"], "applied")
         vx, vy, wz = self.stream.velocity
-        self.assertAlmostEqual(math.hypot(vx, vy), .30)
-        self.assertLess(vy, 0)
+        self.assertEqual((vx, vy), (.30, 0.))
         self.assertEqual(wz, 0)
         self.now += .1
         for values in ([.31, 0, 0, 0, 0, 0], [0, 0, .1, 0, 0, 0], [math.nan, 0, 0, 0, 0, 0]):
             self.assertEqual(self.stream.submit(command(3, 20200, values=values))["verdict"], "rejected")
+
+    def test_planar_speed_cap_is_rejected_before_arbitration(self):
+        self.assertEqual(self.stream.submit(command())["verdict"], "applied")
+        self.now += .1
+        result = self.stream.submit(command(2, 20100, source="high", priority=60,
+                                            values=[.30, -.30, 0, 0, 0, 0]))
+        self.assertEqual(result["verdict"], "rejected")
+        self.assertEqual(self.stream.info()["holder"], "navi")
 
     def test_slew_limits_initial_command_and_reversal_from_simulated_output(self):
         for seq, target, expected_verdict, expected_output in (
@@ -103,7 +110,9 @@ class CardTest(unittest.TestCase):
         self.assertIn("confirm_hardware", schema["properties"])
         self.assertEqual(schema["x-resource"], ["base"])
         self.assertIn("input_topic", schema["x-action-params"]["start"]["params"])
-        self.assertEqual(card.dispatch("info", {})["control_interface"], {**DESCRIPTOR, "dry_run": True})
+        status = card.dispatch("info", {})
+        self.assertTrue(status["dry_run"])
+        self.assertEqual(status["control_interface"], DESCRIPTOR)
         with patch.object(card, "_subscription_node") as subscribe:
             card.hardware_enabled = False
             result = card.dispatch("start", {"input_topic": "/test", "dry_run": False,
@@ -267,16 +276,4 @@ class VendorLinkIntegrationTest(unittest.TestCase):
         self.assertIn("observation", validate_frame(stale_obs, now_ms=10_000))
         for values in ([.31, 0., 0.], [.3, -.3, 0.], [True, 0., 0.], [10**4000, 0., 0.]):
             self.assertIn("envelope", validate_frame({**frame, "values": values}, now_ms=10_000))
-        self.assertIn("TTL", validate_frame({**frame, "ttl_ms": 501}, now_ms=10_000))
-
-
-class ServoShapingTest(unittest.TestCase):
-    def test_ramp_and_direction_reversal_respect_gait_floor_and_step(self):
-        self.assertEqual(shape_velocity(ZERO, (0.3, 0.0, 0.3)), (0.2, 0.0, 0.2))
-        self.assertEqual(shape_velocity((0.3, 0.0, 0.3), (-0.3, 0.0, -0.3)),
-                         (0.2, 0.0, 0.2))
-        self.assertEqual(shape_velocity((0.2, 0.0, 0.2), (-0.3, 0.0, -0.3)), ZERO)
-        self.assertEqual(shape_velocity(ZERO, (-0.3, 0.0, -0.3)), (-0.2, 0.0, -0.2))
-
-    def test_explicit_zero_is_an_immediate_stop(self):
-        self.assertEqual(shape_velocity((0.3, 0.0, -0.3), ZERO), ZERO)
+        self.assertIn("TTL", validate_frame({**frame, "ttl_ms": WATCHDOG_MS + 1}, now_ms=10_000))

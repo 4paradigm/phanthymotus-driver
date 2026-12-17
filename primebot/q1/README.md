@@ -110,9 +110,9 @@ Add **Actuator → `loco_servo`** from the PrimeBot Q1 Explorer Bundle on port
 `15748`. Connect a `control/velocity` producer such as `navi`, or supply an
 absolute `input_topic` on the Core DDS domain. The card expects `motus.control/1`
 `twist` frames. It validates source priority, sequence, observation freshness,
-command TTL, rate, and slew. Planar velocity is limited to `0.30 m/s`, yaw to
-`0.30 rad/s`, and speeds below the `0.20` gait deadband are cleared. Nonzero
-`vz`, `wx`, and `wy` are rejected.
+command TTL, rate, and slew. The card rejects frames with `hypot(vx, vy)` above
+`0.30 m/s`, yaw magnitude above `0.30 rad/s`, or nonzero `vz`, `wx`, or `wy`.
+The Q1 gait deadband clears active axes with magnitude below `0.20`.
 
 `start` defaults to `dry_run=true`. In this mode `info` reports the shaped
 simulated output and command status. Live use requires `Q1_ENABLE_LIVE_SERVO=1`
@@ -125,13 +125,13 @@ with `loco_servo`. A fresh zero frame is required to re-arm after another motion
 interrupts active servo control.
 
 `stop` sends zero in live mode. The shared `ControlSink` watchdog enters a
-recoverable hold on expiry, and the vendor process enforces a separate 500 ms
-lease. `info.output` reports the command shaped by the card, not measured
-velocity. Live limits require attended validation on a Q1.
+recoverable hold on expiry. The vendor process has an independent 300 ms lease,
+using the same starting value as the R1 watchdog. At 0.30 m/s, 300 ms corresponds
+to 9 cm of travel at constant speed, before braking. The 600 ms maximum upstream
+observation age is an initial allowance for perception and transport latency.
+Q1 still needs attended tests to measure stopping distance and verify both timing
+values. `info.output` reports the velocity accepted by the card after sink shaping.
 
-To migrate a canvas built with the standalone Q1 Loco Servo Driver, replace its
-servo card with the one from the Explorer Bundle and reconnect the velocity
-input. The standalone service on port `15752` is retired.
 
 ## Factory motions with `preset_postures`
 
@@ -509,9 +509,10 @@ default true) and are video-only otherwise.
 
 ## Tests
 
-Run the full suite in the Q1 driver image. The image entrypoint loads ROS 2 and the
-Q1 SDK for the default driver process and for commands supplied to `docker run`.
-The image provides `jsonschema` for the light card's schema test.
+Run the full suite in the Q1 driver image. The default command sources ROS 2 and
+the Q1 SDK for the driver process. Install test-only requirements (including
+`jsonschema`) in the test environment; they are intentionally not added to the
+production image.
 
 The DDS integration tests use simulated publishers and SDK services on isolated domains.
 The battery test runs by default. Set `Q1_RUN_DDS_TESTS=1` to run the optional
@@ -520,7 +521,7 @@ The battery test runs by default. Set `Q1_RUN_DDS_TESTS=1` to run the optional
 ```bash
 docker run --rm --network none \
   -v "$PWD/primebot/q1/tests:/work/primebot/q1/tests:ro" \
-  <driver image> bash -ec '/usr/bin/python3 /work/primebot/q1/tests/test_battery.py &&
+  <driver image> bash -ec 'source /opt/ros/humble/setup.bash && source /ros_ws/install/setup.bash && source /q1_ws/install/setup.bash && /usr/bin/python3 /work/primebot/q1/tests/test_battery.py &&
     Q1_RUN_DDS_TESTS=1 /usr/bin/python3 /work/primebot/q1/tests/test_dds_link.py'
 ```
 

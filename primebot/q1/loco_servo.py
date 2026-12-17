@@ -16,7 +16,6 @@ WATCHDOG_POLL_S = .05
 LINEAR_LIMIT = MAX_LINEAR_SPEED
 YAW_LIMIT = MAX_YAW_SPEED
 MIN_SPEED = MIN_GAIT_SPEED
-ACTIVE_AXIS_STEP = MIN_SPEED
 PINNED_AXIS_STEP = 1e-6
 MAX_PAYLOAD = 4096
 ZERO = (0., 0., 0.)
@@ -27,8 +26,8 @@ DESCRIPTOR = {
     "limits": {"lower": [-LINEAR_LIMIT, -LINEAR_LIMIT, 0, 0, 0, -YAW_LIMIT],
                "upper": [LINEAR_LIMIT, LINEAR_LIMIT, 0, 0, 0, YAW_LIMIT],
                "min_magnitude": [MIN_SPEED, MIN_SPEED, 0, 0, 0, MIN_SPEED],
-               "max_delta_per_step": [ACTIVE_AXIS_STEP, ACTIVE_AXIS_STEP, PINNED_AXIS_STEP,
-                                      PINNED_AXIS_STEP, PINNED_AXIS_STEP, ACTIVE_AXIS_STEP],
+               "max_delta_per_step": [MIN_SPEED, MIN_SPEED, PINNED_AXIS_STEP,
+                                      PINNED_AXIS_STEP, PINNED_AXIS_STEP, MIN_SPEED],
                "zero_immediate": True},
     "rate": {"max_hz": 20., "expected_hz": 10., "watchdog_ms": WATCHDOG_MS,
              "max_command_ttl_ms": WATCHDOG_MS, "max_obs_age_ms": MAX_OBSERVATION_AGE_MS},
@@ -88,11 +87,9 @@ class VelocityStream:
 
     def apply(self, values, _gripper):
         vx, vy, _, _, _, wz = values
-        norm = math.hypot(vx, vy)
-        if norm > LINEAR_LIMIT:
-            vx, vy = vx * LINEAR_LIMIT / norm, vy * LINEAR_LIMIT / norm
-        # The timed-motion SDK path only accepts zero or at least 0.2 per axis.
-        self.velocity = tuple(v if abs(v) >= MIN_SPEED else 0. for v in (vx, vy, wz))
+        # ControlSink limits the step; only this adapter applies the Q1 gait floor.
+        self.velocity = tuple(value if abs(value) >= MIN_SPEED else 0.
+                              for value in (vx, vy, wz))
         self._emit(self.velocity, self._pending_frame)
 
     def submit(self, message):
@@ -104,8 +101,14 @@ class VelocityStream:
             type(value) in (int, float) and lower <= value <= upper
             for value, lower, upper in zip(values, limits["lower"], limits["upper"])
         )
+        planar_speed = math.hypot(values[0], values[1]) if valid_values else 0.
+        # Reject before ControlSink arbitration so an invalid diagonal command
+        # cannot evict a currently healthy holder.
         if type(message.get("dof")) is not int or not valid_values:
-            self.last = {"verdict": "rejected", "reason": 'Velocity exceeds limits, has the wrong dimensions, or uses an unsupported axis.'}
+            self.last = {"verdict": "rejected", "reason": "Invalid velocity dimensions or axis limits."}
+            return self.last
+        if planar_speed > LINEAR_LIMIT + 1e-9:
+            self.last = {"verdict": "rejected", "reason": f"Planar speed exceeds {LINEAR_LIMIT:.2f} m/s."}
             return self.last
         now = self.clock()
         # A brake frame bypasses the rate limiter. No other frame can renew a lease
@@ -146,10 +149,8 @@ class LocoServoCard:
         self.stream = self.topic = self.node = None
         self.hardware_enabled = os.environ.get("Q1_ENABLE_LIVE_SERVO", "0").strip() == "1"
 
-    def _descriptor(self, dry_run=True):
-        descriptor = deepcopy(DESCRIPTOR)
-        descriptor["dry_run"] = bool(dry_run)
-        return descriptor
+    def _descriptor(self):
+        return deepcopy(DESCRIPTOR)
 
     def get_tools(self):
         properties = {
@@ -241,7 +242,7 @@ class LocoServoCard:
             if action in (self.PREFIX, "info"):
                 status = self.stream.info() if self.stream else {"state": "idle", "dry_run": True}
                 return {**status, "hardware_enabled": self.hardware_enabled,
-                        "control_interface": self._descriptor(status.get("dry_run", True)),
+                        "control_interface": self._descriptor(),
                         "input_topic": self.topic}
             if action == "stop":
                 return self._stop()
@@ -267,4 +268,4 @@ class LocoServoCard:
                 return {"state": "error", "message": f'Unable to subscribe to velocity stream: {exc}'}
             self.stream, self.topic = stream, topic
             return {"state": "running", "input_topic": topic, "dry_run": dry_run,
-                    "control_interface": self._descriptor(dry_run)}
+                    "control_interface": self._descriptor()}

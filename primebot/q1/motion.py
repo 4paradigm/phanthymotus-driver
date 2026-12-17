@@ -5,7 +5,7 @@ import time
 from threading import Event, Lock, Thread
 
 from relative_motion import RelativeMotion, brake_sample, displacement, settled_sample
-from servo_protocol import MAX_AGE_MS, shape_velocity, validate_frame
+from servo_protocol import MAX_AGE_MS, validate_frame
 
 import rclpy
 from rclpy.executors import SingleThreadedExecutor
@@ -20,6 +20,7 @@ STANDING_MODES = {"BIPED_STAND_DEFAULT", "BIPED_WHOLE_BODY_CTRL", "BIPED_CUSTOM_
 ZERO = (0.0, 0.0, 0.0)
 SERVO_LEASE_S = MAX_AGE_MS / 1000
 SERVO_REFRESH_S = 0.05
+SERVO_SOURCE_RPC_TIMEOUT_S = 0.1
 
 
 class MotionCancelled(Exception):
@@ -151,13 +152,16 @@ class MotionController:
             except (BrokenPipeError, OSError) as exc:
                 print(f"[loco] terminal {action}: {exc}", flush=True)
 
-    def call(self, client, request):
-        if not client.wait_for_service(timeout_sec=1):
+    def call(self, client, request, *, timeout_sec=None):
+        # Servo RPCs run on the link loop and must not wait for discovery.
+        ready = (client.wait_for_service(timeout_sec=1) if timeout_sec is None
+                 else client.service_is_ready())
+        if not ready:
             raise RuntimeError(f"服务不可用：{client.srv_name}")
         header = request.header if isinstance(request, SetMcAction.Request) else request.request.header
         header.stamp = self.node.get_clock().now().to_msg()
         future = client.call_async(request)
-        self.executor.spin_until_future_complete(future, timeout_sec=2)
+        self.executor.spin_until_future_complete(future, timeout_sec=2 if timeout_sec is None else timeout_sec)
         if not future.done():
             client.remove_pending_request(future)
             raise RuntimeError(f"服务超时：{client.srv_name}")
@@ -200,14 +204,14 @@ class MotionController:
             self.cancel.wait(.1)
         raise MotionCancelled()
 
-    def input_source(self, action, missing_ok=False, timeout_ms=1000):
+    def input_source(self, action, missing_ok=False, timeout_ms=1000, *, call_timeout_sec=None):
         req = SetMcInputSource.Request()
         req.action.value = action
         req.input_source.name = SOURCE
         if action == McInputAction.INPUTACTION_ADD:
             req.input_source.priority = 60
             req.input_source.timeout = timeout_ms
-        response = self.call(self.source, req).response
+        response = self.call(self.source, req, timeout_sec=call_timeout_sec).response
         if not missing_ok and (response.header.code or response.state.value not in (CommonState.UNKNOWN, CommonState.SUCCESS)):
             raise RuntimeError(f"SetMcInputSource({action}) 返回 code={response.header.code}, state={response.state.value}")
 
@@ -249,19 +253,22 @@ class MotionController:
             if not any((vx, vy, wz)):
                 if self.servo_active:
                     self._stop_servo_locked()
-                if not self.state["busy"]:
-                    self.servo_rearm_required = False
+                self.servo_rearm_required = False
                 return {"accepted": True, "stopped": True}
             if self.servo_rearm_required:
                 return {"accepted": False, "reason": "底盘刚由 loco 卡控制；请先停止/重启导航并发送零速度帧"}
             try:
                 self._servo_ready()
                 if not self.servo_active:
-                    self.input_source(McInputAction.INPUTACTION_ADD, timeout_ms=250)
+                    self.input_source(McInputAction.INPUTACTION_ADD, timeout_ms=SERVO_LEASE_S * 1000,
+                                      call_timeout_sec=SERVO_SOURCE_RPC_TIMEOUT_S)
                     self.servo_active = True
-                self.servo_velocity = shape_velocity(self.servo_velocity, (vx, vy, wz))
-                if not any(self.servo_velocity):
-                    return {"accepted": False, "reason": "速度经步长和步态死区处理后为零"}
+                    # The frame may have expired while the RPC was in flight.
+                    reason = validate_frame(frame)
+                    if reason:
+                        self._stop_servo_locked()
+                        return {"accepted": False, "reason": reason}
+                self.servo_velocity = (vx, vy, wz)
                 self.servo_deadline = time.monotonic() + SERVO_LEASE_S
                 self._publish_servo_locked()
                 return {"accepted": True}
@@ -305,7 +312,8 @@ class MotionController:
             self.servo_deadline = 0.0
             if was_active:
                 try:
-                    self.input_source(McInputAction.INPUTACTION_DELETE, missing_ok=True)
+                    self.input_source(McInputAction.INPUTACTION_DELETE, missing_ok=True,
+                                      call_timeout_sec=SERVO_SOURCE_RPC_TIMEOUT_S)
                 except Exception as exc:
                     print(f"[loco-servo] source cleanup failed: {exc}", flush=True)
 

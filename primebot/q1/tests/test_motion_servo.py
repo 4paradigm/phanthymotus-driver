@@ -30,6 +30,8 @@ def load_motion_module():
             "CommonState", "McActionStatus", "McFormState", "McInputAction",
             "McLocomotionVelocity")
     })
+    msg.McInputAction.INPUTACTION_ADD = 1
+    msg.McInputAction.INPUTACTION_DELETE = 2
     srv = stub_module("aimdk_msgs.srv", **{
         name: type(name, (), {}) for name in ("GetMcAction", "SetMcAction", "SetMcInputSource")
     })
@@ -60,6 +62,9 @@ class MotionServoOwnershipTest(unittest.TestCase):
         controller.servo_external_motion = True
         controller.servo_active = False
         controller.servo_rearm_required = False
+        controller.servo_velocity = (0.2, 0.0, 0.0)
+        controller.servo_deadline = 0.0
+        controller.servo_last_publish = 0.0
         return controller
 
     def test_posture_guard_rejects_velocity_and_consumes_sequence(self):
@@ -87,6 +92,34 @@ class MotionServoOwnershipTest(unittest.TestCase):
         self.assertFalse(second["accepted"])
         controller.end_external_motion()
         self.assertFalse(controller.servo_external_motion)
+
+    def test_lease_expiry_publishes_zero_before_releasing_input_source(self):
+        motion_module = load_motion_module()
+        controller = self.controller(motion_module)
+        controller.servo_external_motion = False
+        controller.servo_active = True
+        controller.servo_deadline = 9.0
+        events = []
+        controller.publish = lambda velocity: events.append(("publish", velocity))
+        controller.input_source = lambda action, **kwargs: events.append(("source", action))
+
+        with patch.object(motion_module.time, "monotonic", return_value=10.0):
+            controller.servo_tick()
+
+        self.assertEqual(events, [("publish", motion_module.ZERO),
+                                  ("source", motion_module.McInputAction.INPUTACTION_DELETE)])
+        self.assertFalse(controller.servo_active)
+        self.assertEqual(controller.servo_velocity, motion_module.ZERO)
+
+    def test_servo_source_cleanup_uses_a_short_rpc_timeout(self):
+        motion_module = load_motion_module()
+        controller = self.controller(motion_module)
+        controller.servo_active = True
+        controller.publish = lambda _velocity: None
+        with patch.object(controller, "input_source") as input_source:
+            controller._stop_servo_locked()
+        input_source.assert_called_once_with(motion_module.McInputAction.INPUTACTION_DELETE,
+                                             missing_ok=True, call_timeout_sec=0.1)
 
 
 if __name__ == "__main__":
