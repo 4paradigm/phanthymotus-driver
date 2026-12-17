@@ -69,11 +69,6 @@ def _resolve_namespace(cfg: dict) -> str:
 
 # ── Bundle ────────────────────────────────────────────────────────────────────
 
-# Tools that drive the base; mutually exclusive with loco_relative_move
-# (Go2 tools declare no x-resource, so match by name).
-_BASE_TOOLS = frozenset({"loco", "switch_gait", "gesture", "acrobatics", "obstacles_avoid",
-                         "spatial", "controlled_spatial", "motion_switcher"})
-
 class Go2DeviceBundle:
     def __init__(self, cfg: dict, namespace: str, executor, rpc_proxy: RpcProxy, network_iface: str = "eth0"):
         self._plugins: list = []
@@ -193,7 +188,6 @@ class Go2DeviceBundle:
         client.Init()
         feedback = PoseFeedback(timeout=cfg.get("safety", {}).get("feedback_timeout_s", .5))
         feedback_node = create_feedback_node(namespace, feedback)
-        executor.add_node(feedback_node)
 
         def close_feedback():  # stop_all runs twice on SIGTERM (handler + finally).
             if feedback_node in executor.get_nodes():
@@ -201,15 +195,15 @@ class Go2DeviceBundle:
                 feedback_node.destroy_node()
 
         def admission():
-            sport = loco_state._node.get_sport_mode()
+            sport = loco_state.sport_mode
             age = time.monotonic() - sport["ts"] if sport else None
-            remote = state._node.motion_remote
-            if not isinstance(remote, dict) or remote.get("available") is not True:
+            remote = state.motion_remote
+            if isinstance(remote, dict) and remote.get("active") is True:
+                remote_status = "operator_input"
+            elif not isinstance(remote, dict) or remote.get("available") is not True:
                 remote_status = "unavailable"
             elif remote.get("fresh") is not True:
                 remote_status = "stale"
-            elif remote.get("active") is True:
-                remote_status = "operator_input"
             else:
                 remote_status = "idle" if remote.get("active") is False else "unavailable"
             remote_blocked = remote_status != "idle"
@@ -221,9 +215,9 @@ class Go2DeviceBundle:
 
         def base_available():
             busy = []
-            if loco._continuous_move_stop is not None:
+            if loco.continuous_move_active:
                 busy.append("loco_continuous_move")
-            if spatial is not None and spatial._nav_executing:
+            if spatial is not None and spatial.nav_executing:
                 busy.append("spatial_navigation")
             try:
                 pose = feedback.snapshot()
@@ -234,8 +228,14 @@ class Go2DeviceBundle:
                 busy.append(f"feedback_unavailable: {exc}")
             return {"available": not busy, "busy": busy}
 
-        return LocoRelativeMovePlugin(cfg, PointBackend(client, feedback, close_feedback),
-                                      acp_notify, can_start=base_available, admission=admission)
+        try:
+            plugin = LocoRelativeMovePlugin(cfg, PointBackend(client, feedback, close_feedback),
+                                            acp_notify, can_start=base_available, admission=admission)
+            executor.add_node(feedback_node)
+        except Exception:
+            feedback_node.destroy_node()
+            raise
+        return plugin
 
     def start_all(self) -> None:
         for i, p in enumerate(self._plugins):
@@ -285,7 +285,9 @@ class Go2DeviceBundle:
                     action = args.pop("action", tool_name)
                     args['_tool_name'] = tool_name
                     point = getattr(self, "_point_card", None)
-                    if point and tool_name in _BASE_TOOLS and tool_def["type"] == "actuator":
+                    resource = tool_def.get("inputSchema", {}).get("x-resource")
+                    uses_base = resource == "base" or (isinstance(resource, list) and "base" in resource)
+                    if point and p is not point and uses_base and tool_def["type"] == "actuator":
                         result = point.dispatch_base(p, action, args)
                     else:
                         result = p.dispatch(action, args)

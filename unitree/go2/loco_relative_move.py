@@ -3,50 +3,16 @@ import math
 import json
 import os
 from pathlib import Path
-from collections import deque
 import threading
 import time
 from uuid import uuid4
+
+from common.relative_motion import MotionTrace
 
 try:
     from .relative_feedback import RelativeController, MotionSafety, SafetyViolation
 except ImportError:
     from relative_feedback import RelativeController, MotionSafety, SafetyViolation
-
-
-class MotionTrace:
-    """Recent preview plus full history for the time-limited task; no per-tick stdout."""
-    def __init__(self, initial, target, settings):
-        self.started = time.monotonic()
-        self.wall_time = time.time()
-        self.records = deque(maxlen=400)
-        self.total = 0
-        self.all_records = []
-        self.initial, self.target, self.settings = dict(initial), dict(target), settings
-
-    def add(self, event, **fields):
-        now = time.monotonic()
-        record = dict(event=event, elapsed_s=now - self.started, **fields)
-        self.records.append(record)
-        self.all_records.append(record)
-        self.total += 1
-        return record
-
-    def export(self, full=False):
-        def clean(value):
-            if isinstance(value, float) and not math.isfinite(value):
-                return None
-            if isinstance(value, dict):
-                return {key: clean(item) for key, item in value.items()}
-            if isinstance(value, (list, tuple, deque)):
-                return [clean(item) for item in value]
-            return value
-        return clean(dict(version=1, started_unix_s=self.wall_time,
-                          started_monotonic_s=self.started,
-                          time_basis='local_callback_receive; source_capture_time_unavailable',
-                          initial=self.initial, requested_target=self.target, settings=self.settings,
-                          record_count=self.total, dropped_records=0 if full else max(0, self.total - len(self.records)),
-                          records=self.all_records if full else self.records))
 
 
 class LocoRelativeMovePlugin:
@@ -226,7 +192,7 @@ class LocoRelativeMovePlugin:
             except Exception as exc:
                 return {"error": str(exc)}
             job = dict(id=f"go2_point_{uuid4().hex[:8]}", cancel=threading.Event(),
-                       motion_done=threading.Event(), stop_confirmed=False,
+                       motion_done=threading.Event(), stop_confirmed=False, velocity_attempted=False,
                        deadline=time.monotonic() + self.MAX_MOTION_SECONDS,
                        initial=initial, safety=safety, admission=admission)
             self.active = job
@@ -238,20 +204,36 @@ class LocoRelativeMovePlugin:
                 raise
         return {"ret": 0, "state": "moving", "action_id": job["id"], "target": target, "control": "closed_loop"}
 
-    def _read_admission(self):
+    def _admission_state(self):
         try:
-            state = self.admission() if self.admission else None
+            return self.admission() if self.admission else None
         except Exception:
-            state = None
-        if not isinstance(state, dict) or state.get('remote_controller_blocked') is not False:
-            if self.active:
-                self.yielded = self.faulted = True
+            return None
+
+    def _remote_write_allowed(self, state, *, stopping=False):
+        if self.yielded:
+            return False
+        if isinstance(state, dict):
+            if state.get('remote_controller_blocked') is False:
+                return True
+            if state.get('remote_controller_status') in ('stale', 'unavailable'):
+                # Cancel this card's own velocity after feedback loss. Never
+                # claim a new movement or an idle base on missing feedback.
+                return bool(stopping and self.active and self.active['velocity_attempted'])
+        if self.active or stopping:
+            self.yielded = self.faulted = True
+        return False
+
+    def _read_admission(self, *, reset=False):
+        state = self._admission_state()
+        ready_to_reset = reset and isinstance(state, dict) and state.get('remote_controller_blocked') is False
+        if not ready_to_reset and not self._remote_write_allowed(state):
             raise SafetyViolation('remote_control_lost', 'Remote controller active or unavailable',
                                   {'locomotion_admission': state})
         return state
 
-    def _check_admission(self):
-        state = self._read_admission()
+    def _check_admission(self, *, reset=False):
+        state = self._read_admission(reset=reset)
         if state.get('admitted') is not True:
             raise SafetyViolation('locomotion_not_ready',
                 'Fresh upright balanced locomotion FSM required; stand up before moving',
@@ -261,7 +243,7 @@ class LocoRelativeMovePlugin:
     def dispatch_base(self, plugin, action, args):
         # Go2 adds damp (emergency stop) and navigation stops to G1's list.
         stopping = action in ("stop_move", "emergency_stop", "stop", "interrupt_motion",
-                              "damp", "stop_nav", "pause_nav") or (
+                              "damp", "stop_nav") or (
             action == "switch_mode" and args.get("mode") == "emergency_stop")
         querying = action.startswith("get_") or action.endswith("_get") or action in (
             "list", "list_tags", "list_maps", "check", "check_mode", "info")
@@ -297,7 +279,7 @@ class LocoRelativeMovePlugin:
             recovering = self.yielded and reset and not job
             if recovering:
                 try:
-                    self._check_admission()
+                    self._check_admission(reset=True)
                 except SafetyViolation:
                     recovering = False
             result = self._send_stop()
@@ -308,7 +290,7 @@ class LocoRelativeMovePlugin:
                 if stopped:
                     try:
                         if recovering:
-                            self._check_admission()
+                            self._check_admission(reset=True)
                         pose = self.loco.snapshot()
                         safety = MotionSafety(self.speed, self.yaw_speed, self.safety_config)
                         safety.check(pose, time.monotonic())
@@ -318,7 +300,8 @@ class LocoRelativeMovePlugin:
                         stopped = False
                 if stopped:
                     self.yielded = False
-                    result.update(ret=0, error=None)
+                    result.update(ret=0)
+                    result.pop('error', None)
                 self.faulted = not stopped
                 result.update(state='idle' if stopped else 'stop_failed',
                               stop_confirmed_by_feedback=stopped)
@@ -334,8 +317,11 @@ class LocoRelativeMovePlugin:
                     self.faulted = True
                 result.update(ret=0 if stopped else None,
                               state='idle' if stopped else 'stop_failed',
-                              stop_confirmed_by_feedback=bool(finished and job['stop_confirmed']),
-                              error=None if stopped else 'Cancelled motion did not release the base with a confirmed stop')
+                              stop_confirmed_by_feedback=bool(finished and job['stop_confirmed']))
+                if stopped:
+                    result.pop('error', None)
+                else:
+                    result['error'] = 'Cancelled motion did not release the base with a confirmed stop'
         return result
 
     def _save_diagnostics(self, action_id, status, result):
@@ -387,17 +373,8 @@ class LocoRelativeMovePlugin:
             summary['diagnostics_error'] = 'File write failed; full numbered data in docker logs'
         return summary
 
-    def _may_write(self):
-        # Called under command_lock. A neutral sample cannot resume a yielded job.
-        if not self.yielded:
-            try:
-                self._read_admission()
-            except SafetyViolation:
-                self.yielded = self.faulted = True
-        return not self.yielded
-
     def _send_stop(self):
-        if not self._may_write():
+        if not self._remote_write_allowed(self._admission_state(), stopping=True):
             return {'ret': None, 'state': 'stop_failed', 'stop_acknowledged': False,
                     'error': 'Remote input active or control ownership unconfirmed; no command sent'}
         trace = self.active.get('trace') if self.active else None
@@ -408,7 +385,8 @@ class LocoRelativeMovePlugin:
             if record is not None:
                 record.update(send_ret=ret, send_elapsed_s=time.monotonic() - started)
             return {"ret": ret, "state": "stop_pending" if ret == 0 else "stop_failed",
-                    "stop_acknowledged": False, "error": None if ret == 0 else f"Stop send failed: {ret}"}
+                    "stop_acknowledged": False,
+                    **({"error": f"Stop send failed: {ret}"} if ret != 0 else {})}
         except Exception as exc:
             if record is not None:
                 record.update(send_error=str(exc), send_elapsed_s=time.monotonic() - started)
@@ -493,8 +471,9 @@ class LocoRelativeMovePlugin:
                                 error=dict(controller.error), done=done)
                     send_started = time.monotonic()
                     try:
-                        if not self._may_write():
-                            raise SafetyViolation('remote_control_lost', 'Remote controller active or unavailable')
+                        self._read_admission()
+                        if any(velocity):
+                            job['velocity_attempted'] = True
                         ret = self.loco.command(*velocity)
                         tick['send_ret'] = ret
                     finally:
