@@ -324,10 +324,40 @@ class BootRemoteTests(fixtures.unittest.TestCase):
         self.assertEqual(self.remote.info()['error'], 'boot_remote_previous_release_not_fenced')
         self.assertFalse(any(call[2].get('data') is True for call in self.ros.sent_services))
 
+    def test_persisted_navigation_and_upper_handoff_share_native_stop_before_g12(self):
+        spatial = self.bundle.spatial
+        preparation = {'operation': 'upper_handoff', 'stage': 'native_upper_handoff',
+                       'delivery_uncertain': True}
+        spatial.store.state('pending', {'chassis_preparation': preparation,
+                                        'navigation': {'action_id': 'old'}, 'uncertain': True})
+        original = self.client.native
+
+        def native(operation, **args):
+            result = original(operation, **args)
+            if operation == 'soft_stop':
+                self.assertFalse(self.ros.sent_services)
+                result['older_release_fenced'] = True
+            return result
+
+        with patch.object(self.client, 'native', side_effect=native):
+            self.assertTrue(self.remote.attempt())
+        self.assertEqual(self.remote.info()['state'], 'ready', self.remote.info())
+        self.assertEqual([operation for operation, _ in self.client.calls], ['soft_stop', 'remote_ready'])
+        self.assertIsNone(spatial.store.state('pending')['chassis_preparation'])
+        self.assertIsNone(spatial.store.state('pending')['navigation'])
+        self.assertFalse(spatial.store.state('pending')['uncertain'])
+
+    def test_persisted_navigation_without_native_fence_never_enables(self):
+        spatial = self.bundle.spatial
+        spatial.store.state('pending', {'navigation': {'action_id': 'old'}, 'uncertain': True})
+        self.assertTrue(self.remote.attempt())
+        self.assertEqual(self.remote.info()['error'], 'boot_remote_previous_release_not_fenced')
+        self.assertNotIn('remote_ready', [operation for operation, _ in self.client.calls])
+        self.assertFalse(any(call[2].get('data') is True for call in self.ros.sent_services))
+
     def test_boot_preparation_does_not_override_other_unresolved_operations(self):
         spatial = self.bundle.spatial
-        for field, value in (('_task', {'action_id': 'old'}), ('_uncertain', True),
-                             ('_map_pending', {'operation': 'load_map'}), ('_keyboard_pending', True)):
+        for field, value in (('_map_pending', {'operation': 'load_map'}), ('_keyboard_pending', True)):
             with self.subTest(field=field):
                 spatial._preparation = {'owner': 'boot_remote_ready', 'delivery_uncertain': True}
                 original = getattr(spatial, field)
@@ -594,6 +624,7 @@ class BootRemoteTests(fixtures.unittest.TestCase):
                         self.bundle.spatial.store.state('mapping', {'phase': 'mapping'})
                     elif kind == 'navigation':
                         self.bundle.spatial._task = {'task_id': 'existing'}
+                        self.bundle.tracker.begin('base', 'controlled_spatial', notify=False)
                     else:
                         self.bundle.tracker.begin('arms', 'arm', notify=False)
                     BootRemote(self.bundle, True).attempt()

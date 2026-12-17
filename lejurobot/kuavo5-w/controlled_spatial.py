@@ -18,6 +18,11 @@ from mapping_keyboard import MappingKeyboard, confirmed_stop
 NAV_SPEED_MIN, NAV_SPEED_MAX, NAV_SPEED_DEFAULT = .05, .5, .15
 
 
+def is_native_release_preparation(preparation):
+    return bool(preparation and (preparation.get('owner') == 'boot_remote_ready'
+                                or preparation.get('operation') == 'upper_handoff'))
+
+
 def text(value, field):
     if (not isinstance(value, str) or not value.strip() or len(value) > 80
             or any(ord(c) < 32 for c in value) or any(c in value for c in '/\\')):
@@ -1147,12 +1152,11 @@ class ControlledSpatialPlugin:
                 if (response.get('success') is not True or response.get('stationary') is not True
                         or response.get('software_estop') is not True):
                     raise RuntimeError('chassis_soft_stop_unconfirmed')
-                # Boot handoff releases use the native stop-generation lock.
+                # Both handoff releases use the native stop-generation lock.
                 # A new confirmed stop fences those old releases, including
                 # after container restart. Other uncertain writes (map/mode)
                 # must retain their own reconciliation requirements.
-                release_fenced = ((self._preparation.get('owner') == 'boot_remote_ready'
-                                   or self._preparation.get('operation') == 'upper_handoff')
+                release_fenced = (is_native_release_preparation(self._preparation)
                                   and response.get('older_release_fenced') is True)
                 if uncertain and not release_fenced:
                     raise RuntimeError('older_chassis_release_unresolved')

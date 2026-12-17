@@ -11,6 +11,7 @@ from pathlib import Path
 from uuid import UUID
 from spatial_client import NavigationStateUnavailable
 from bootstrap import ProvisionError
+from controlled_spatial import is_native_release_preparation
 
 
 class BootRemote:
@@ -88,7 +89,8 @@ class BootRemote:
                 or boot.get('g12_neutral') is not True
                 or type(boot.get('g12_age_s')) not in (int, float) or not 0 <= boot['g12_age_s'] <= .3
                 or b.spatial.mapping_active() or b.spatial._map_pending is not None
-                or b.spatial._task is not None or b.spatial._keyboard_pending
+                or (b.spatial._task, b.spatial._uncertain) != token['pending_navigation']
+                or b.spatial._keyboard_pending
                 or b.tracker._active):
             raise RuntimeError('boot_remote_guard_changed')
 
@@ -112,14 +114,11 @@ class BootRemote:
 
     def _unresolved_blocks_boot(self):
         spatial = self.bundle.spatial
-        if not spatial.unresolved():
-            return False
-        # A previous boot handoff can be fenced by this boot's native stop.
-        # Never treat navigation, mapping, keyboard or mode writes this way.
-        preparation = spatial._preparation
-        return not (preparation is not None and preparation.get('owner') == 'boot_remote_ready'
-                    and spatial._task is None and not spatial._uncertain
-                    and spatial._map_pending is None and not spatial._keyboard_pending)
+        spatial.unresolved()  # Restore persisted control state before classifying it.
+        # Native goals and handoffs share the chassis stop generation.
+        return (spatial._map_pending is not None or spatial._keyboard_pending
+                or (spatial._preparation is not None
+                    and not is_native_release_preparation(spatial._preparation)))
 
     def _await_prewrite(self, token):
         b = self.bundle
@@ -218,6 +217,7 @@ class BootRemote:
                     token, _, was_blocked = b._begin_control('boot_remote_ready')
                     token['was_blocked'] = was_blocked
                     token['boot_id'], token['tool'] = identity, 'boot_remote_ready'
+                    token['pending_navigation'] = (b.spatial._task, b.spatial._uncertain)
                     self.token = token
                     self._check(token)
                     self.status = {'state': 'preparing', 'message': 'Preparing G12 remote control; no motion target is sent.'}
@@ -285,17 +285,24 @@ class BootRemote:
                     writes_attempted = True
                     self.stage = 'hold_and_cancel_old_chassis_task'
                     previous_preparation = b.spatial._preparation
-                    b.spatial._preparation = {'delivery_uncertain': True, 'owner': 'boot_remote_ready',
-                                              'boot_id': identity}
-                    b.spatial._persist()
+                    previous_task, uncertain = token['pending_navigation']
                 held = b.spatial.client.native('soft_stop')
                 if not (held.get('success') is True and held.get('stationary') is True
                         and held.get('software_estop') is True):
                     raise RuntimeError('boot_remote_chassis_hold_unconfirmed')
-                if previous_preparation is not None and held.get('older_release_fenced') is not True:
+                recovering_control = previous_preparation is not None or previous_task is not None or uncertain
+                if recovering_control and held.get('older_release_fenced') is not True:
                     raise RuntimeError('boot_remote_previous_release_not_fenced')
                 with b.tracker.lock:
                     self._check(token)
+                    if b.spatial._preparation != previous_preparation:
+                        raise RuntimeError('boot_remote_guard_changed')
+                    b.spatial._task = None
+                    b.spatial._uncertain = False
+                    token['pending_navigation'] = (None, False)
+                    b.spatial._preparation = {'delivery_uncertain': True, 'owner': 'boot_remote_ready',
+                                              'boot_id': identity}
+                    b.spatial._persist()
                     token['boot_zero_input'] = True
                 # HOLD disconnects ROS velocity publishers from MPC. Open the
                 # card input only after confirmed chassis hold, and wait for
