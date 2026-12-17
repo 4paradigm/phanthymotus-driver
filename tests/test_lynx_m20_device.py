@@ -67,9 +67,16 @@ class DeviceCardTests(unittest.TestCase):
         schema = tool_def["inputSchema"]
         self.assertIs(True, schema["x-is-dangerous"])
         actions = list(schema["x-action-params"])
-        self.assertEqual(["mode", "sleep", "wake", "auto_sleep", "sleep_status"], actions)
-        self.assertEqual(["enabled", "minutes", "confirm"], schema["x-action-params"]["auto_sleep"]["params"])
-        self.assertEqual(["clear_pending"], schema["x-action-params"]["sleep_status"]["params"])
+        self.assertEqual(
+            ["check", "mode", "sleep_status", "sleep", "wake", "auto_sleep"], actions
+        )
+        self.assertEqual(
+            ["enabled", "minutes", "confirm"],
+            schema["x-action-params"]["auto_sleep"]["params"],
+        )
+        self.assertEqual(
+            ["clear_pending"], schema["x-action-params"]["sleep_status"]["params"]
+        )
         self.assertEqual("normal", schema["properties"]["mode"]["default"])
         self.assertIs(True, schema["properties"]["enabled"]["default"])
         self.assertEqual(5, schema["properties"]["minutes"]["default"])
@@ -81,22 +88,129 @@ class DeviceCardTests(unittest.TestCase):
 
         self.assertEqual({"state": "ready"}, self.call(action="start"))
         info = self.call(action="info")
-        self.assertEqual(("ready", True, [], "lie", True, None, None),
-                         (info["state"], info["sleep_ready"], info["sleep_blockers"],
-                          info["motion_state_name"], info["motion_fresh"], info["last_mode"], info["pending_action"]))
+        self.assertEqual(
+            ("ready", True, [], "lie", True, None, None),
+            (
+                info["state"],
+                info["sleep_ready"],
+                info["sleep_blockers"],
+                info["motion_state_name"],
+                info["motion_fresh"],
+                info["last_mode"],
+                info["pending_action"],
+            ),
+        )
         self.assertEqual({"state": "idle"}, self.call(action="stop"))
 
         for bad_action in ("lights", "lights_status", "unknown"):
-            with self.subTest(bad_action=bad_action):
-                with self.assertRaises(ValueError):
-                    self.call(action=bad_action, front=True, rear=False)
+            with self.subTest(bad_action=bad_action), self.assertRaises(ValueError):
+                self.call(action=bad_action, front=True, rear=False)
         self.native.request.assert_not_called()
+
+    def test_canvas_defaults_and_typed_choices(self):
+        schema = self.plugin.get_tool()["inputSchema"]
+        props = schema["properties"]
+        defaults = {}
+        for key in ("action", "mode", "confirm", "enabled", "clear_pending"):
+            field = props[key]
+            choices = field["oneOf"]
+            self.assertEqual(field["enum"], [choice["const"] for choice in choices])
+            self.assertEqual(field["default"], choices[0]["const"])
+            self.assertTrue(all(choice["title"] for choice in choices))
+            defaults[key] = field["default"]
+        self.assertEqual("check", defaults["action"])
+        self.assertEqual([], schema["x-action-params"]["check"]["params"])
+        self.assertEqual(
+            ["常规模式", "导航模式", "辅助模式"],
+            [entry["title"] for entry in props["mode"]["oneOf"]],
+        )
+        for key in ("confirm", "enabled", "clear_pending"):
+            self.assertTrue(all(type(option) is bool for option in props[key]["enum"]))
+        # Canvas sends values for hidden fields as well.
+        self.assertTrue(self.call(**defaults)["sleep_ready"])
+        for action in ("sleep", "wake", "auto_sleep"):
+            response = self.call(**{**defaults, "action": action})
+            self.assertEqual("confirmation_required", response["state"])
+            self.assertIn("确认执行所选操作", response["message"])
+        self.native.request.assert_not_called()
+
+    def test_check_reports_all_blockers_and_never_sends_a_command(self):
+        self.motion.update(fresh=False, age_s=9)
+        self.nodes._active_motion = {"action": "velocity"}
+        self.native.enabled = False
+        info = self.call(action="check", confirm=True, clear_pending=True)
+        self.assertEqual(self.call(action="info"), info)
+        self.assertFalse(info["sleep_ready"])
+        self.assertEqual(
+            ["disabled", "chassis_motion_active", "fresh_lying_feedback_required"],
+            info["sleep_blockers"],
+        )
+        for hint in ("basic_server", "停止运动", "MOTION_INFO"):
+            self.assertIn(hint, info["message"])
+        blocked = self.call(action="sleep", confirm=True)
+        self.assertEqual(info["message"], blocked["message"])
+        self.native.request.assert_not_called()
+
+    def test_mode_timeout_does_not_report_requested_mode_as_acknowledged(self):
+        self.native.request.return_value = _ack(5)
+        self.call(action="mode", mode="navigation")
+        self.native.request.side_effect = TimeoutError()
+        result = self.call(action="mode", mode="normal")
+        self.assertIn("常规模式", result["message"])
+        self.assertIn("超时", result["message"])
+        info = self.call(action="check")
+        self.assertEqual("navigation", info["last_mode"])
+        self.assertTrue(info["mode_uncertain"])
+        self.assertEqual(
+            "mode_unconfirmed", self.call(action="sleep", confirm=True)["reason"]
+        )
+        self.native.request.side_effect = None
+        self.native.request.return_value = _ack(5, 7)
+        self.assertEqual("rejected", self.call(action="mode", mode="normal")["state"])
+        self.assertFalse(self.call(action="check")["sleep_ready"])
+        self.native.request.return_value = _ack(5)
+        result = self.call(action="mode", mode="assist")
+        self.assertEqual(["state", "message"], list(result)[:2])
+        self.assertFalse(result["physical_state_confirmed"])
+        self.assertTrue(self.call(action="check")["sleep_ready"])
+
+    def test_partial_status_cannot_clear_pending_and_shows_target(self):
+        self.native.request.return_value = _ack(6)
+        self.call(action="sleep", confirm=True)
+        self.native.request.return_value = _sleep_reply(sleep=None, auto=0)
+        result = self.call(action="sleep_status", clear_pending=True)
+        self.assertEqual("pending_feedback", result["state"])
+        self.assertEqual("sleep", result["pending_action"])
+        self.assertIn("反馈不完整", result["message"])
+        self.native.request.return_value = _sleep_reply(sleep=1)
+        self.assertEqual("confirmed", self.call(action="sleep_status")["state"])
+
+        self.native.request.return_value = _ack(6)
+        result = self.call(action="auto_sleep", enabled=True, minutes=15, confirm=True)
+        self.assertIn("15 分钟", result["message"])
+        self.assertIn("查询休眠状态", result["message"])
+        self.native.request.return_value = _sleep_reply(auto=1, minutes=None)
+        result = self.call(action="sleep_status", clear_pending=True)
+        self.assertEqual("auto_sleep", result["pending_action"])
+        self.native.request.return_value = _sleep_reply(auto=1, minutes=10)
+        result = self.call(action="sleep_status")
+        self.assertIn("10 分钟", result["message"])
+        self.assertIn("15 分钟", result["message"])
+        self.assertFalse(result["physical_state_confirmed"])
+        self.native.request.return_value = _sleep_reply(auto=1, minutes=15)
+        self.assertEqual("confirmed", self.call(action="sleep_status")["state"])
+
+    def test_no_state_is_not_a_successful_query(self):
+        self.native.request.return_value = _sleep_reply(sleep=None, auto=None)
+        result = self.call(action="sleep_status")
+        self.assertEqual("status_unavailable", result["state"])
+        self.assertEqual("missing_status", result["reason"])
+        self.assertFalse(result["physical_state_confirmed"])
 
     def test_mode_validation_and_five_reply_classifications(self):
         for bad_mode in (None, "", "sport", 0, True):
-            with self.subTest(bad_mode=bad_mode):
-                with self.assertRaises(ValueError):
-                    self.call(action="mode", mode=bad_mode)
+            with self.subTest(bad_mode=bad_mode), self.assertRaises(ValueError):
+                self.call(action="mode", mode=bad_mode)
         self.native.request.assert_not_called()
 
         # Five documented terminal reply states + non-dict / bool ErrorCode / exceptions.
@@ -200,9 +314,8 @@ class DeviceCardTests(unittest.TestCase):
             {"enabled": True, "minutes": True, "confirm": True},
             {"enabled": True, "minutes": "10", "confirm": True},
         ):
-            with self.subTest(bad_args=bad_args):
-                with self.assertRaises(ValueError):
-                    self.call(action="auto_sleep", **bad_args)
+            with self.subTest(bad_args=bad_args), self.assertRaises(ValueError):
+                self.call(action="auto_sleep", **bad_args)
         with self.assertRaises(ValueError):
             self.call(action="sleep_status", clear_pending="true")
         self.native.request.assert_not_called()

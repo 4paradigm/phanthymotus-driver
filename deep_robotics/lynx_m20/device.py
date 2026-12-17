@@ -780,17 +780,66 @@ class M20LightsPlugin:
         return _send_lights(self.nodes.native, LIGHT_SWITCHES[front], LIGHT_SWITCHES[rear])
 
 
+MODE_LABELS = {"normal": "常规模式", "navigation": "导航模式", "assist": "辅助模式"}
+DEVICE_ACTIONS = {
+    "check": ([], "检查休眠条件（只读）"),
+    "mode": (["mode"], "切换使用模式"),
+    "sleep_status": (["clear_pending"], "查询休眠状态"),
+    "sleep": (["confirm"], "进入休眠"),
+    "wake": (["confirm"], "唤醒机器人"),
+    "auto_sleep": (["enabled", "minutes", "confirm"], "设置自动休眠"),
+}
+
+
+def _device_choices(labels: dict, description: str) -> dict:
+    # Canvas uses the first option initially and submits the original enum value.
+    default = next(iter(labels))
+    return {
+        "type": "boolean" if isinstance(default, bool) else "string",
+        "description": description,
+        "enum": list(labels),
+        "default": default,
+        "oneOf": [{"const": key, "title": title} for key, title in labels.items()],
+    }
+
+
 def _reply_message(label: str, result: dict) -> str:
-    state = result.get("state")
+    state = result["state"]
     if state == "acknowledged":
-        return f"{label} acknowledged by basic_server (physical state not independently confirmed)."
+        return f"控制服务已应答「{label}」。"
     if state == "rejected":
-        return f"{label} rejected by basic_server (ErrorCode={result.get('vendor_error_code')})."
+        return f"控制服务拒绝了「{label}」，错误码 {result['vendor_error_code']}。"
     if state == "disabled":
-        return f"basic_server is disabled; {label} was not sent."
-    if state == "unconfirmed":
-        return f"{label} could not be confirmed ({result.get('reason', 'unknown')}); verify robot state before retrying."
-    return f"{label} received an invalid native reply."
+        return f"未启用 basic_server，未发送「{label}」。"
+    reason = {
+        "reply_timeout": "应答超时",
+        "transport_error": "通信异常",
+        "missing_result": "未返回执行结果",
+    }.get(result.get("reason"), "应答格式异常")
+    return f"「{label}」{reason}，请先核实状态，避免重复操作。"
+
+
+def _sleep_summary(
+    sleep: bool | None, auto_sleep: bool | None, minutes: int | None
+) -> str:
+    posture = {True: "休眠中", False: "已唤醒", None: "休眠状态未知"}[sleep]
+    setting = {True: "已开启", False: "已关闭", None: "状态未知"}[auto_sleep]
+    if auto_sleep and minutes is not None:
+        setting = f"已开启（{minutes} 分钟）"
+    return f"{posture}，自动休眠{setting}。"
+
+
+def _device_write_reply(result: dict, message: str, **fields) -> dict:
+    # Keep the operator summary above the native envelope in the Canvas result.
+    response = {
+        "state": result["state"],
+        "message": message,
+        **fields,
+        "physical_state_confirmed": False,
+    }
+    for key, value in result.items():
+        response.setdefault(key, value)
+    return response
 
 
 class M20DevicePlugin:
@@ -799,227 +848,321 @@ class M20DevicePlugin:
         self._sleep_lock = threading.Lock()
         self._pending_sleep = None
         self._last_mode = None
+        self._mode_uncertain = False
 
     def get_tool(self):
         schema = action_schema(
+            DEVICE_ACTIONS,
             {
-                "mode": (["mode"], "Switch usage mode: normal, navigation, or assist"),
-                "sleep": (["confirm"], "Request robot sleep; requires confirm=true, idle chassis, and fresh lying feedback"),
-                "wake": (["confirm"], "Request robot wake; requires confirm=true"),
-                "auto_sleep": (["enabled", "minutes", "confirm"], "Configure 5 to 30 minute automatic sleep; requires confirm=true"),
-                "sleep_status": (["clear_pending"], "Query read-only sleep/auto-sleep status; set clear_pending=true to release a stuck lock after a valid reply"),
-            },
-            {
-                "mode": {"type": "string", "enum": list(DEVICE_MODES), "default": "normal",
-                         "description": "Target usage mode: normal=general/manual, navigation=autonomous nav, assist=assisted control"},
-                "enabled": {"type": "boolean", "default": True, "description": "Enable (true) or disable (false) automatic sleep"},
-                "minutes": {"type": "integer", "minimum": AUTO_SLEEP_MIN_MINUTES, "maximum": AUTO_SLEEP_MAX_MINUTES,
-                            "default": AUTO_SLEEP_MIN_MINUTES, "examples": [5, 10, 15, 30],
-                            "description": "Idle timeout in minutes when enabled (5-30); blank defaults to 5; ignored when disabled"},
-                "confirm": {"type": "boolean", "default": False, "description": "Must be true to execute sleep, wake, or auto_sleep writes"},
-                "clear_pending": {"type": "boolean", "default": False,
-                                  "description": "Only with sleep_status: release an unresolved pending_action after receiving a valid parsed 1101/7 reply"},
+                "mode": _device_choices(MODE_LABELS, "执行后请在原厂界面核对使用模式"),
+                "enabled": _device_choices(
+                    {True: "开启自动休眠", False: "关闭自动休眠"}, "自动休眠开关"
+                ),
+                "minutes": {
+                    "type": "integer",
+                    "minimum": AUTO_SLEEP_MIN_MINUTES,
+                    "maximum": AUTO_SLEEP_MAX_MINUTES,
+                    "default": AUTO_SLEEP_MIN_MINUTES,
+                    "description": "空闲时长（5–30 分钟），留空为 5 分钟。关闭时忽略。",
+                },
+                "confirm": _device_choices(
+                    {False: "暂不执行", True: "确认执行所选操作"},
+                    "请先确认现场安全，再执行休眠、唤醒或自动休眠设置",
+                ),
+                "clear_pending": _device_choices(
+                    {False: "仅查询", True: "核实后解除待确认限制"},
+                    "仅在已核实上次指令未生效时选择解除。不会撤销设备指令。",
+                ),
             },
         )
+        schema["properties"]["action"] = _device_choices(
+            {key: title for key, (_, title) in DEVICE_ACTIONS.items()},
+            "选择要执行的操作",
+        )
         schema["x-is-dangerous"] = True
-        return tool("device", "actuator", "Lynx M20 usage mode and sleep management", schema)
+        return tool(
+            "device",
+            "actuator",
+            "山猫 M20 使用模式切换、休眠条件检查和休眠管理",
+            schema,
+        )
 
-    def start(self): pass
-    def stop(self): pass
+    def start(self):
+        pass
 
-    def _motion_snapshot(self) -> dict:
-        summary_fn = getattr(self.nodes, "motion_summary", None)
-        motion = summary_fn() if callable(summary_fn) else None
-        return motion if isinstance(motion, dict) else {}
+    def stop(self):
+        pass
 
-    def _sleep_readiness_locked(self) -> tuple[list[str], dict]:
-        blockers = []
-        if self._pending_sleep is not None:
-            blockers.append(f"pending_action:{self._pending_sleep['action']}")
+    def _sleep_readiness_locked(self) -> dict:
+        summary = getattr(self.nodes, "motion_summary", None)
+        motion = summary() if callable(summary) else None
+        motion = motion if isinstance(motion, dict) else {}
+        state = motion.get("state")
+        name = (
+            MOTION_STATE_NAMES.get(state, "unknown")
+            if type(state) is int
+            else "unknown"
+        )
+        fresh = motion.get("fresh") is True
+        pending = self._pending_sleep
+        blockers = {}
+        if pending:
+            blockers[f"pending_action:{pending['action']}"] = (
+                f"请先查询休眠状态，核对「{pending['label']}」的结果。"
+            )
+        if getattr(self.nodes.native, "enabled", True) is False:
+            blockers["disabled"] = "请先启用 basic_server。"
         if isinstance(getattr(self.nodes, "_active_motion", None), dict):
-            blockers.append("chassis_motion_active")
-        if self._last_mode == "navigation":
-            blockers.append("navigation_mode_active")
-        motion = self._motion_snapshot()
-        if motion.get("fresh") is not True or motion.get("state") != MOTION_STATES["lie"]:
-            blockers.append("fresh_lying_feedback_required")
-        return blockers, motion
-
-    def _info(self) -> dict:
-        with self._sleep_lock:
-            blockers, motion = self._sleep_readiness_locked()
-            last_mode = self._last_mode
-            pending_name = self._pending_sleep["action"] if self._pending_sleep else None
-        motion_state = motion.get("state")
-        motion_name = MOTION_STATE_NAMES.get(motion_state, "unknown") if type(motion_state) is int else None
+            blockers["chassis_motion_active"] = "底盘仍在接收速度指令，请先停止运动。"
+        if self._mode_uncertain:
+            blockers["mode_unconfirmed"] = (
+                "上次切换结果未知，请在原厂界面核实，切换至常规或辅助模式并检查应答。"
+            )
+        elif self._last_mode == "navigation":
+            blockers["navigation_mode_active"] = "请先退出导航，切换至常规或辅助模式。"
+        if not fresh:
+            blockers["fresh_lying_feedback_required"] = (
+                "姿态反馈缺失或已过期，请等待 /MOTION_INFO 更新后重试。"
+            )
+        elif name != "lie":
+            blockers["fresh_lying_feedback_required"] = (
+                "尚未确认趴下，请在现场确认机器人安全趴下后再检查。"
+            )
+        message = (
+            "".join(blockers.values())
+            or "休眠条件检查通过。请确认现场安全后再选择进入休眠。"
+        )
+        if self._last_mode and not self._mode_uncertain:
+            message += (
+                f"上次应答为{MODE_LABELS[self._last_mode]}，实际模式请以原厂界面为准。"
+            )
         return {
-            "state": "ready", "last_mode": last_mode, "pending_action": pending_name,
-            "sleep_ready": not blockers, "sleep_blockers": blockers,
-            "motion_state": motion_state, "motion_state_name": motion_name,
-            "motion_fresh": motion.get("fresh") is True,
+            "message": message,
+            "sleep_ready": not blockers,
+            "sleep_blockers": list(blockers),
+            "pending_action": pending["action"] if pending else None,
+            "last_mode": self._last_mode,
+            "mode_uncertain": self._mode_uncertain,
+            "motion_state": state,
+            "motion_state_name": name,
+            "motion_fresh": fresh,
+            "motion_age_s": _state_json_value(motion.get("age_s")),
         }
 
     def dispatch(self, action, args):
-        if action == "start": return {"state": "ready"}
-        if action == "info": return self._info()
-        if action == "stop": return {"state": "idle"}
-        if action == "mode": return self._set_mode(args)
-        if action == "sleep_status": return self._sleep_status(args)
-        if action in ("sleep", "wake", "auto_sleep"): return self._sleep_command(action, args)
+        if action == "start":
+            return {"state": "ready"}
+        if action in ("info", "check"):
+            with self._sleep_lock:
+                return {"state": "ready", **self._sleep_readiness_locked()}
+        if action == "stop":
+            return {"state": "idle"}
+        if action == "mode":
+            return self._set_mode(args)
+        if action == "sleep_status":
+            return self._sleep_status(args)
+        if action in ("sleep", "wake", "auto_sleep"):
+            return self._sleep_command(action, args)
         raise ValueError(f"Unsupported device action: {action}")
 
     def _set_mode(self, args):
         mode = args.get("mode")
         if not isinstance(mode, str) or mode not in DEVICE_MODES:
-            raise ValueError("mode must be one of: normal, navigation, assist")
-        result = _send_native_command(self.nodes.native, 1101, 5, {"Mode": DEVICE_MODES[mode]})
-        if result["state"] in ("acknowledged", "unconfirmed"):
-            with self._sleep_lock:
+            raise ValueError(
+                "请选择常规（normal）、导航（navigation）或辅助（assist）模式。"
+            )
+        # Serialize the mode reply with the sleep check so a late response cannot
+        # overwrite the result of a newer command.
+        with self._sleep_lock:
+            result = _send_native_command(
+                self.nodes.native, 1101, 5, {"Mode": DEVICE_MODES[mode]}
+            )
+            if result["state"] == "acknowledged":
                 self._last_mode = mode
-        return {**result, "requested_mode": mode, "physical_state_confirmed": False,
-                "message": _reply_message(f"Mode '{mode}'", result)}
+                self._mode_uncertain = False
+            elif result["state"] in ("unconfirmed", "invalid_reply"):
+                self._mode_uncertain = True
+
+        message = _reply_message(f"切换至{MODE_LABELS[mode]}", result)
+        if result["state"] == "acknowledged":
+            message += "请在原厂界面核对实际模式。"
+        return _device_write_reply(result, message, requested_mode=mode)
 
     def _sleep_command(self, action, args):
+        label = DEVICE_ACTIONS[action][1]
         if args.get("confirm") is not True:
-            return {"state": "confirmation_required", "action": action, "physical_state_confirmed": False,
-                    "message": f"Set confirm=true to execute '{action}'."}
+            return {
+                "state": "confirmation_required",
+                "message": f"尚未发送「{label}」。请检查参数和现场安全，选择「确认执行所选操作」后再执行。",
+                "action": action,
+                "physical_state_confirmed": False,
+            }
+
         if action == "auto_sleep":
             enabled = args.get("enabled")
             if not isinstance(enabled, bool):
-                raise ValueError("auto_sleep.enabled must be a boolean")
+                raise ValueError("请选择开启或关闭自动休眠（enabled 必须为布尔值）。")
             items, expected = {"Auto": enabled}, {"auto_sleep": enabled}
+            label = "关闭自动休眠"
             if enabled:
-                raw_minutes = args.get("minutes", AUTO_SLEEP_MIN_MINUTES)
-                minutes = AUTO_SLEEP_MIN_MINUTES if raw_minutes in (None, "") else raw_minutes
-                if type(minutes) is not int or not AUTO_SLEEP_MIN_MINUTES <= minutes <= AUTO_SLEEP_MAX_MINUTES:
-                    raise ValueError(f"auto_sleep.minutes must be an integer in [{AUTO_SLEEP_MIN_MINUTES}, {AUTO_SLEEP_MAX_MINUTES}]")
+                minutes = args.get("minutes")
+                if minutes in (None, ""):
+                    minutes = AUTO_SLEEP_MIN_MINUTES
+                if (
+                    type(minutes) is not int
+                    or not AUTO_SLEEP_MIN_MINUTES <= minutes <= AUTO_SLEEP_MAX_MINUTES
+                ):
+                    raise ValueError("自动休眠时长须为 5 至 30 的整数，单位为分钟。")
                 items.update({"Sleep": False, "Time": minutes})
                 expected.update({"sleep": False, "minutes": minutes})
+                label = f"开启自动休眠（{minutes} 分钟）"
         else:
-            want_sleep = action == "sleep"
-            items, expected = {"Sleep": want_sleep}, {"sleep": want_sleep}
-
-        def blocked(reason: str, message: str, **extra) -> dict:
-            return {"state": "precondition_failed", "action": action, "reason": reason, **extra,
-                    "physical_state_confirmed": False, "message": message}
+            items, expected = {"Sleep": action == "sleep"}, {"sleep": action == "sleep"}
 
         with self._sleep_lock:
-            if self._pending_sleep is not None:
-                pending_name = self._pending_sleep["action"]
-                return {"state": "command_unresolved", "action": action, "pending_action": pending_name,
-                        "physical_state_confirmed": False,
-                        "message": f"Previous '{pending_name}' command is unresolved; call sleep_status to verify robot state before sending '{action}'."}
+            if self._pending_sleep:
+                pending = self._pending_sleep
+                return {
+                    "state": "command_unresolved",
+                    "message": f"请先查询休眠状态，核对「{pending['label']}」的结果。未发送「{label}」。",
+                    "action": action,
+                    "pending_action": pending["action"],
+                    "physical_state_confirmed": False,
+                }
             if action == "sleep":
-                blockers, motion = self._sleep_readiness_locked()
-                if "chassis_motion_active" in blockers:
-                    return blocked("chassis_motion_active", "Chassis motion stream is active; stop motion before requesting sleep.")
-                if "navigation_mode_active" in blockers:
-                    return blocked("navigation_mode_active", "Navigation mode is active; switch to 'normal' or 'assist' mode before requesting sleep.")
-                if "fresh_lying_feedback_required" in blockers:
-                    motion_state = motion.get("state")
-                    motion_name = MOTION_STATE_NAMES.get(motion_state, "unknown") if type(motion_state) is int else "unknown"
-                    msg = (f"Robot is currently in '{motion_name}' state (state=4 'lie' required); lie down first before sleeping."
-                           if motion.get("fresh") is True
-                           else f"No fresh /MOTION_INFO feedback (<= {STREAM_STALE_AFTER_S:.1f}s); confirm robot is lying down before sleeping.")
-                    return blocked("fresh_lying_feedback_required", msg,
-                                   motion_state=motion_state, motion_state_name=motion_name, motion_age_s=motion.get("age_s"))
+                readiness = self._sleep_readiness_locked()
+                if not readiness["sleep_ready"]:
+                    return {
+                        "state": "precondition_failed",
+                        **readiness,
+                        "action": action,
+                        "reason": readiness["sleep_blockers"][0],
+                        "physical_state_confirmed": False,
+                    }
 
             result = _send_native_command(self.nodes.native, 1101, 6, items)
+            message = _reply_message(label, result)
             if result["state"] not in ("disabled", "rejected"):
-                self._pending_sleep = {"action": action, "expected": expected}
-            pending_name = self._pending_sleep["action"] if self._pending_sleep else None
-            msg = _reply_message(f"Action '{action}'", result)
-            if pending_name:
-                msg += " Call sleep_status to confirm physical state."
-            return {**result, "action": action, "pending_action": pending_name,
-                    "physical_state_confirmed": False, "message": msg}
+                self._pending_sleep = {
+                    "action": action,
+                    "expected": expected,
+                    "label": label,
+                }
+                message += "请选择「查询休眠状态」核对结果。"
+            return _device_write_reply(
+                result,
+                message,
+                action=action,
+                pending_action=action if self._pending_sleep else None,
+            )
 
-    @staticmethod
-    def _matches_pending(pending, sleep_val, auto_val, minutes_val) -> bool:
-        if not pending:
-            return False
-        expected = pending["expected"]
-        return all(
-            actual is not None and actual == want
-            for actual, want in ((sleep_val, expected.get("sleep")), (auto_val, expected.get("auto_sleep")), (minutes_val, expected.get("minutes")))
-            if want is not None
-        )
-
-    def _sleep_status(self, args=None):
-        clear_pending = (args or {}).get("clear_pending", False)
-        if not isinstance(clear_pending, bool):
-            raise ValueError("sleep_status.clear_pending must be a boolean")
+    def _sleep_status(self, args):
+        clear_pending = args.get("clear_pending", False)
+        if type(clear_pending) is not bool:
+            raise ValueError(
+                "请选择仅查询或核实后解除待确认限制（clear_pending 必须为布尔值）。"
+            )
 
         with self._sleep_lock:
             pending = self._pending_sleep
             pending_name = pending["action"] if pending else None
 
             def unavailable(message: str, **extra) -> dict:
-                return {"state": "status_unavailable", **extra, "physical_state_confirmed": False,
-                        "pending_action": pending_name, "message": message}
+                return {
+                    "state": "status_unavailable",
+                    "message": message,
+                    "physical_state_confirmed": False,
+                    "pending_action": pending_name,
+                    **extra,
+                }
 
             try:
                 reply = self.nodes.native.request(1101, 7)
             except TimeoutError:
-                return unavailable("Sleep status query timed out; retry sleep_status once the link recovers.", reason="reply_timeout")
+                return unavailable(
+                    "查询休眠状态超时，请在通信恢复后重新查询。", reason="reply_timeout"
+                )
             except OSError:
-                return unavailable("Sleep status query failed due to transport error; check connection to basic_server.", reason="transport_error")
+                return unavailable(
+                    "查询失败，请检查与 basic_server 的连接。", reason="transport_error"
+                )
             except ValueError:
-                return unavailable("Sleep status query received an invalid native frame.", reason="invalid_reply")
+                return unavailable(
+                    "休眠状态应答格式异常，请重新查询。", reason="invalid_reply"
+                )
 
-            if not isinstance(reply, dict):
-                return unavailable("Sleep status query received a non-dict reply.", reason="invalid_reply")
-            result = _state_json_value(reply)
-            if result.get("state") == "disabled":
-                return {"state": "disabled", "physical_state_confirmed": False, "pending_action": pending_name,
-                        "message": "basic_server is disabled; sleep status could not be queried."}
-            body = result.get("PatrolDevice")
-            # BasicServerClient.request already matched the reply's Type/Command.
-            if not isinstance(body, dict):
-                return unavailable("Sleep status reply is missing the PatrolDevice body.", reason="invalid_reply")
+            result = _native_reply(reply)
+            if result["state"] == "disabled":
+                return {
+                    "state": "disabled",
+                    "message": "未启用 basic_server，无法查询休眠状态。",
+                    "physical_state_confirmed": False,
+                    "pending_action": pending_name,
+                }
+            if result["state"] == "rejected":
+                code = result["vendor_error_code"]
+                return unavailable(
+                    f"休眠状态查询被拒绝，错误码 {code}。", vendor_error_code=code
+                )
+            if result["state"] == "invalid_reply":
+                return unavailable(
+                    "休眠状态应答格式异常，请重新查询。", reason="invalid_reply"
+                )
 
-            for section in (body.get("Items"), body, result):
-                if not isinstance(section, dict) or "ErrorCode" not in section:
-                    continue
-                code = section["ErrorCode"]
-                if type(code) not in (int, str) or code == "":
-                    return unavailable("Sleep status reply contains an invalid ErrorCode.", reason="invalid_reply")
-                if code not in (0, "0"):
-                    return unavailable(f"Sleep status query rejected by basic_server (ErrorCode={code}).", vendor_error_code=code)
+            # A status read may contain telemetry without an ErrorCode.
+            items = result["PatrolDevice"].get("Items")
+            items = items if isinstance(items, dict) else {}
+            minutes = items.get("Time")
+            observed = {
+                "sleep": _parse_flag(items.get("Sleep")),
+                "auto_sleep": _parse_flag(items.get("Auto")),
+                "minutes": minutes if type(minutes) is int and minutes >= 0 else None,
+            }
+            if (
+                not pending
+                and observed["sleep"] is None
+                and observed["auto_sleep"] is None
+            ):
+                return unavailable(
+                    "未读到有效的休眠状态，请检查设备反馈。", reason="missing_status"
+                )
 
-            items = body.get("Items") if isinstance(body.get("Items"), dict) else {}
-            sleep_val, auto_val = _parse_flag(items.get("Sleep")), _parse_flag(items.get("Auto"))
-            raw_minutes = items.get("Time")
-            minutes_val = raw_minutes if type(raw_minutes) is int and raw_minutes >= 0 else None
-            has_observed_state = sleep_val is not None or auto_val is not None
-
-            confirmed = self._matches_pending(pending, sleep_val, auto_val, minutes_val)
+            message = _sleep_summary(**observed)
+            state = "status"
             cleared_name = None
-            if confirmed:
-                self._pending_sleep = None
-                pending_name = None
-                state = "confirmed"
-                msg = f"Confirmed '{pending['action']}': sleep={sleep_val}, auto_sleep={auto_val}, minutes={minutes_val}."
-            elif pending_name and clear_pending and has_observed_state:
-                cleared_name = pending_name
-                self._pending_sleep = None
-                pending_name = None
-                state = "pending_cleared"
-                msg = f"Released unresolved '{cleared_name}' lock after observing sleep={sleep_val}, auto_sleep={auto_val}, minutes={minutes_val}."
-            elif pending_name:
-                state = "pending_feedback"
-                msg = (f"Robot reported sleep={sleep_val}, auto_sleep={auto_val}, minutes={minutes_val} "
-                       f"(does not match pending '{pending_name}'); query sleep_status again or set clear_pending=true if the previous command did not take effect.")
-            else:
-                state = "status"
-                msg = f"Observed sleep={sleep_val}, auto_sleep={auto_val}, minutes={minutes_val}."
+            if pending:
+                target = pending["expected"]
+                label = pending["label"]
+                # An unrelated field (e.g. Auto alone after sleep) cannot release a pending write.
+                complete = all(observed[key] is not None for key in target)
+                if not complete:
+                    state = "pending_feedback"
+                    message += f"「{label}」所需的反馈不完整，请重新查询。"
+                elif all(observed[key] == value for key, value in target.items()):
+                    state = "confirmed"
+                    message = f"已核实。{message}"
+                    self._pending_sleep = None
+                elif clear_pending:
+                    state = "pending_cleared"
+                    cleared_name = pending_name
+                    self._pending_sleep = None
+                    message += f"已解除「{label}」的待确认限制，未撤销原指令。"
+                else:
+                    state = "pending_feedback"
+                    message += f"与「{label}」不符，请稍后重新查询。"
 
             response = {
-                "state": state, "sleep": sleep_val, "auto_sleep": auto_val, "auto_sleep_minutes": minutes_val,
-                "physical_state_confirmed": confirmed if pending is not None else (sleep_val is not None),
-                "pending_action": pending_name, "message": msg,
+                "state": state,
+                "message": message,
+                "sleep": observed["sleep"],
+                "auto_sleep": observed["auto_sleep"],
+                "auto_sleep_minutes": observed["minutes"],
+                "physical_state_confirmed": state == "confirmed"
+                if pending
+                else observed["sleep"] is not None,
+                "pending_action": pending_name if self._pending_sleep else None,
             }
-            if cleared_name is not None:
+            if cleared_name:
                 response["cleared_pending_action"] = cleared_name
             return response
 

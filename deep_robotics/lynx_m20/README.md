@@ -123,50 +123,40 @@ A canvas or Solution that switched lamps through `device` fails with
 standalone `lights` card. See
 `acceptance/basic-lights.md` for hardware acceptance checks.
 
-## Device (`device`)
+## 使用模式与休眠管理（`device`）
 
-The `device` actuator card (Standard and Pro) manages usage mode (`1101/5`),
-sleep/wake/auto-sleep (`1101/6`), and read-only sleep status (`1101/7`), and
-declares `x-is-dangerous: true` for its power/sleep controls. Lamp control
-(`lights`, `front`, `rear`) lives in the standalone `lights` card and is
-rejected by `device` as an unsupported action.
+山猫 M20 标准版和 Pro 均可在画布上单独使用这张执行卡。首次打开时默认选择
+**检查休眠条件（只读）**。执行后只查看本地记录，不向机器人发指令。
+结果开头的 `state` 和 `message` 给出判断和下一步。灯光控制请使用独立的 `lights` 卡。
 
-- **Actions & Canvas UX**:
-  - `mode` (`mode`: `"normal"` | `"navigation"` | `"assist"`, default
-    `"normal"`): validates the target mode strictly and sends `1101/5`.
-  - `sleep` (`confirm: true`, default `false`): requires explicit boolean
-    `confirm=true`, no unresolved pending sleep write, no active chassis motion
-    stream, no active `navigation` mode tracked on this card, and fresh
-    `/MOTION_INFO` lying posture (`state == 4`, `age_s <= 3.0`) before sending
-    `1101/6 {"Sleep": true}`. Blocked calls include `motion_state_name` and an
-    actionable `message`.
-  - `wake` (`confirm: true`, default `false`): requires `confirm=true` and no
-    unresolved pending sleep write; sends `1101/6 {"Sleep": false}`.
-  - `auto_sleep` (`enabled`: bool default `true`, `minutes`: int in `[5, 30]`
-    default `5` when enabled, `confirm: true` default `false`): exposes
-    `minutes` directly in `x-action-params`, defaults blank `minutes` (`null` or
-    `""`) to `5`, ignores `minutes` when `enabled=false`, rejects non-boolean
-    `enabled` and out-of-range/boolean `minutes`, and sends `1101/6`.
-  - `sleep_status` (`clear_pending`: bool, default `false`): read-only `1101/7`
-    query returning parsed `sleep`, `auto_sleep`, and `auto_sleep_minutes`,
-    clearing any matching pending sleep action (`state: "confirmed"`,
-    `physical_state_confirmed: true`). If a valid parsed `1101/7` readback does
-    not match a stuck pending action (e.g. a timed-out write that never took
-    effect), passing `clear_pending: true` explicitly releases the lock
-    (`state: "pending_cleared"`, `physical_state_confirmed: false`); failed or
-    disabled status queries never clear `pending_action`.
-  - `info`: read-only readiness snapshot (`state: "ready"`, `sleep_ready`,
-    `sleep_blockers`, `last_mode`, `pending_action`, `motion_state`,
-    `motion_state_name`, `motion_fresh`) without transmitting hardware commands.
-- **Reply classification**: write commands preserve the native envelope,
-  always report `physical_state_confirmed: false`, include a human-readable
-  `message`, and classify five terminal states — `acknowledged` (only on
-  explicit zero `ErrorCode`), `rejected`, `unconfirmed` (timeout, transport
-  error, or missing `ErrorCode`), `invalid_reply`, and `disabled`
-  (`basic_server.enabled: false`). Any `acknowledged`, `unconfirmed`, or
-  `invalid_reply` sleep write latches `pending_action` and blocks subsequent
-  sleep writes (`command_unresolved`) until `sleep_status` confirms the target
-  state or explicitly releases it via `clear_pending: true` after a valid
-  parsed readback. Note that positive `1101/5`, `1101/6`, and `1101/7` replies
-  in unit tests use the documented `PatrolDevice` envelope and remain pending
-  live M20 Pro hardware verification.
+| 画布操作 | MCP action | 填写和验证 |
+| --- | --- | --- |
+| 检查休眠条件（只读） | `check` | 无需填参。查看 `sleep_ready` 和全部 `sleep_blockers`。MCP `info` 返回相同信息。 |
+| 切换使用模式 | `mode` | 从 `mode` 下拉框选择常规（`normal`）、导航（`navigation`）或辅助（`assist`）。执行会立即发送 `1101/5`，请在原厂界面核对实际模式。 |
+| 查询休眠状态 | `sleep_status` | 保留“仅查询”并执行。通过 `1101/7` 读取休眠、自动休眠开关和时长。 |
+| 进入休眠 | `sleep` | 先检查休眠条件，确认机器人静止、已趴下并退出导航。 |
+| 唤醒机器人 | `wake` | 确认周围安全后执行，随后查询休眠状态。 |
+| 设置自动休眠 | `auto_sleep` | 选择开启或关闭。开启时填写 5 至 30 的整数分钟数，留空为 5。关闭时忽略时长。 |
+
+### 操作示例
+
+将自动休眠设为 15 分钟时，选择“设置自动休眠” → “开启自动休眠”，在
+`minutes` 填 `15`。核对参数和现场条件，选择“确认执行所选操作”，再点执行。
+随后选择“查询休眠状态” → “仅查询”，检查 `state=confirmed`、
+`auto_sleep=true` 和 `auto_sleep_minutes=15`。切换动作后请重新核对确认选项，
+画布可能保留上次选择。
+
+### 回执和保护条件
+
+- 休眠、唤醒和自动休眠设置共用 `1101/6`，只有布尔值 `confirm=true` 才发送。
+  进入休眠还要求已启用 `basic_server`、无活跃速度流、无待确认操作、
+  本卡无导航或模式不明记录，且最近 3 秒内收到 `/MOTION_INFO` 的趴下反馈（`state=4`）。
+- 写入返回 `acknowledged` 只表示收到零错误码，`physical_state_confirmed` 仍为
+  `false`。`last_mode` 仅记录本卡上次收到成功应答的模式。模式切换超时或应答无效时，
+  `mode_uncertain=true`，核实实际状态后需取得常规或辅助模式的成功应答才能再次请求休眠。
+- 休眠相关写入返回 `acknowledged`、`unconfirmed` 或 `invalid_reply` 时，
+  `pending_action` 会阻止重复写入。`rejected` 和 `disabled` 不产生待确认操作。
+  查询结果与目标一致时自动解除限制。若显示 `pending_feedback`，先核对提示中的目标和实测值。
+- 只有在现场已核实上次指令未生效且回读字段齐全时，才选择“核实后解除待确认限制”
+  （`clear_pending=true`）。`pending_cleared` 仅解除本地限制，不撤销设备指令。
+  查询失败或缺少目标字段时仍保留限制。真机模式和休眠回执待现场验证。
