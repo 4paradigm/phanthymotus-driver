@@ -43,6 +43,7 @@ footer.managing {z-index:4}
 <main class="shell">
   <ol class="steps" aria-label="进度"><li class="current"><b>1</b>设备检查</li><li><b>2</b>录制</li><li><b>3</b>试运行</li><li><b>4</b>保存</li></ol>
   <div id="error" class="error" role="alert" hidden></div>
+  <div id="refresh-error" class="error" role="status" hidden></div>
   <section id="prepare" class="layout">
     <div class="panel"><div class="row between section-title"><h2>设备与前置条件</h2><span class="status"><i id="connection-dot" class="dot"></i><span id="connection">连接中</span></span></div><div id="checks"></div>
       <div class="check-row"><span>实时跟踪与握键</span><span class="check-result"><i class="pill">·</i>进入遥操后确认</span></div>
@@ -138,6 +139,9 @@ footer.managing {z-index:4}
   let trialVersion=0;
   let fileDialog, fileVersion=0;
   const errors={
+    'Failed to fetch':'未收到操作回执，执行结果未知。请先核对设备和任务状态，不要重复操作。',
+    arm_command_expired:'双臂指令已过期，本次试运行失败。请先核对机器人状态和画布遥操连接。',
+    arm_stop_unconfirmed:'尚未确认双臂已停止并交还控制权。请勿再次试运行，先按现场规程核实机器人状态。',
     robot_busy_wait_for_completion:'请等待当前动作结束。',
     successful_trial_required:'请先完成试运行。',
     complete_recording_required:'尚无完整录制，请结束录制或重新录制。',
@@ -428,7 +432,14 @@ footer.managing {z-index:4}
     renderSpeed();
     $('trial-status').textContent=completed?'✓ 试运行已完成':trial?.status==='running'?'正在试运行':trial?.status==='cancelled'?'试运行已取消':trial?.status==='error'?'试运行失败':draft.imported?'导入完成 · 等待本机试运行':'等待试运行';
     $('trial-status').classList.toggle('success',completed);
-    $('trial-help').textContent=saved?'已保存的录制仅供查看。返回保存页后可录制下一个技能。':completed?'请观察实际动作效果，确认后保存技能。':trial?.status==='error'?readable(trial.result?.reason) || '请检查设备后重试。':moving?'请观察真机，必要时停止动作。':presentation().trial_hint || '恢复物体布置，检查起点后试运行。';
+    const stopUnconfirmed=status.reason==='arm_stop_unconfirmed' || trial?.result?.reason==='arm_stop_unconfirmed';
+    $('trial-help').textContent=stopUnconfirmed?errors.arm_stop_unconfirmed:
+      saved?'已保存的录制仅供查看。返回保存页后可录制下一个技能。':
+      completed?'请观察实际动作效果，确认后保存技能。':
+      trial?.status==='error'?readable(trial.result?.reason) || '请检查设备后重试。':
+      trial?.status==='running'?'回放期间暂停手柄控制和头显遥操状态更新。请观察真机，必要时停止动作。':
+      moving?'请观察真机，必要时停止动作。':
+      presentation().trial_hint || '恢复物体布置，检查起点后试运行。';
     if(!completed || approvedTrial!==trial.action_id){approvedTrial=null;$('effect').checked=false;}
     $('effect').disabled=$('import-enable-btn').disabled=blocked || !completed || saved;
     $('to-save-btn').disabled=blocked || (!saved && !$('effect').checked);
@@ -457,6 +468,7 @@ footer.managing {z-index:4}
     const version=++refreshVersion;
     try {
       const value=await call('info');if(version!==refreshVersion)return;
+      $('refresh-error').hidden=true;
       const wasSaved=isSaved(),changed=draft.id!==value.draft?.id;
       status=value;online=true;
       if(changed){
@@ -497,7 +509,12 @@ footer.managing {z-index:4}
         approvedTrial=draft.trial?.action_id;$('effect').checked=true;stage=3;updatePhrase();
       }
       render();
-    } catch(error) {if(version!==refreshVersion)return;online=false;checks=null;checkedAt=0;$('connection').textContent='连接中断';$('connection-dot').classList.remove('online');fail(error);render();}
+    } catch(error) {
+      if(version!==refreshVersion)return;
+      online=false;checks=null;checkedAt=0;$('connection').textContent='连接中断';$('connection-dot').classList.remove('online');
+      $('refresh-error').textContent=error.message==='Failed to fetch'?'状态刷新失败，正在重新读取设备状态。':readable(error.message);
+      $('refresh-error').hidden=false;render();
+    }
   }
   async function executePreview(p) {
     if(isSaved() || !p || Date.now()-p.created>60000 || p.args.draft_id!==draft.id)throw new Error('teaching_preview_expired');

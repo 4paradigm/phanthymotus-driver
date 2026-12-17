@@ -329,6 +329,10 @@ class RobotReferenceBus:
                     self.last_stop = receipt
                     if not isinstance(receipt, dict) or receipt.get("confirmed") is not True:
                         raise RuntimeError("arm_stop_unconfirmed")
+                    if receipt.get("write_error"):
+                        # The bus can release a verified stop, but cannot reuse a failed writer.
+                        self.fault = ("arm_command_expired" if receipt["write_error"] == "arm_command_expired"
+                                      else "arm_command_write_failed")
                 except Exception as exc:
                     self.fault = str(exc)
                     # Retain lease on uncertain handback; another local writer

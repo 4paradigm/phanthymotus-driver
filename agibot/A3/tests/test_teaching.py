@@ -123,6 +123,17 @@ class TeachingTests(TeachingFixture):
         with self.assertRaisesRegex(ValueError, reason):
             self.call(action, **args)
 
+    def test_start_check_explains_the_last_failure_without_retrying_play(self):
+        self.control.status.update(state="error", error="arm_command_write_failed: arm_command_expired")
+        with patch.object(self.control, "teaching", return_value={
+                "state": "error", "error": "start_teleop_before_recording_or_replay"}):
+            result = self.service.adapter.start_difference("clip")
+            self.assertFalse(result["can_trial"])
+            self.assertIn("指令过期", result["message"])
+            self.control.status["error"] = "arm_stop_unconfirmed"
+            self.assertIn("尚未确认", self.service.adapter.start_difference("clip")["message"])
+        self.assertFalse(self.control.plays)
+
     def begin_recording(self):
         self.draft_id = self.call("new")["id"]
         self.call("record", draft_id=self.draft_id)

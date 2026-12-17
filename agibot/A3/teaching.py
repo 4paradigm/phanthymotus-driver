@@ -154,11 +154,19 @@ class A3TeachingAdapter:
             {"t": frame["t"], "joints": _degrees(frame["target_q"])} for frame in recording["preview"]]}
 
     def start_difference(self, filename):
+        status = self.control.info()
         try:
-            result = self._call("start_difference", self.control.info().get("session_id"), filename=filename)
+            result = self._call("start_difference", status.get("session_id"), filename=filename)
         except ValueError as exc:
-            return {"ready": False, "can_trial": False, "error": str(exc),
-                    "message": "请先启动画布遥操并检查双臂反馈。"}
+            error = str(exc)
+            message = "请先启动画布遥操并检查双臂反馈。"
+            if "arm_stop_unconfirmed" in (error, status.get("error")):
+                message = "尚未确认双臂已停止并交还控制权，请先按现场规程核实。"
+            elif status.get("error") == "arm_command_write_failed: arm_command_expired":
+                message = "上次双臂指令过期，遥操已中断。请先确认停稳和交权，再重新启动画布遥操。"
+            elif error == "teaching_session_changed":
+                message = "遥操会话已更换，请重新检查设备和录制状态。"
+            return {"ready": False, "can_trial": False, "error": error, "message": message}
         return {"ready": result["ready"], "can_trial": True, "mode": "move_to_start",
                 "target_joints_deg": _degrees(result["target_q"]),
                 "joint_delta_deg": _degrees(result["joint_delta_rad"]),

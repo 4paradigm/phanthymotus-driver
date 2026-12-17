@@ -1,5 +1,6 @@
 """在 A3 卡片的调度循环内回放已校验的双臂轨迹。"""
 
+from collections import deque
 import math
 import time
 
@@ -107,6 +108,17 @@ class Replay:
         self._start_sent = self._end = None
         self._expires = clock() + TIMEOUT_NS
         self._index = 0
+        # Only scalar timing data. A child fault may refer to an earlier queued command.
+        self._writes = deque(maxlen=16)
+
+    def command_timing(self, submitted_ns, deadline_ns):
+        # Multiple hold frames can share a deadline. Never guess from the current cursor.
+        if type(submitted_ns) is int:
+            for start, end, limit, source, index in reversed(self._writes):
+                if start <= submitted_ns <= end and deadline_ns == limit:
+                    return {"tick_ns": start, "flushed_ns": end, "deadline_source": source,
+                            "source_index": index}
+        return {}
 
     def status(self):
         return {**(self.speed_info() if self.active else {}),
@@ -157,6 +169,10 @@ class Replay:
                 self.reason = "arm_stop_unconfirmed"
             else:
                 self._owner = None
+                # A confirmed CUT only acknowledges the stop. The writer can have
+                # rejected the last pending command while we were waiting for CUT.
+                if self.bus.fault in ("arm_command_expired", "arm_command_write_failed"):
+                    self.reason = self.bus.fault
 
     def tick(self, measured, feedback_ns):
         if self.active:
@@ -186,7 +202,10 @@ class Replay:
 
         # record 在检查实时控制条件后、写入前再次检查本帧时限。
         base = self._last_write if self._last_write is not None else now
-        deadline = min(self._expires, feedback_ns + FEEDBACK_AGE_NS, base + ReferenceExecutor.MAX_GAP_NS + 1)
+        gap_deadline = base + ReferenceExecutor.MAX_GAP_NS + 1
+        feedback_deadline = feedback_ns + FEEDBACK_AGE_NS
+        deadline = min(self._expires, feedback_deadline, gap_deadline)
+        source = "gap" if deadline == gap_deadline else "feedback" if deadline == feedback_deadline else "timeout"
         index = self._index
         if self._end is not None:
             if now - self._end >= SETTLE_NS:
@@ -196,7 +215,8 @@ class Replay:
                 self.bus._check()
                 self.stop("replay_completed")
                 return
-            deadline = min(deadline, self._end + SETTLE_NS)
+            if self._end + SETTLE_NS < deadline:
+                deadline, source = self._end + SETTLE_NS, "end_settle"
             position, advance = self._previous, False
         else:
             dt = min(gap / 1e9, .02)
@@ -208,13 +228,15 @@ class Replay:
                 if self._start_sent is not None:
                     if now - self._start_sent >= SETTLE_NS:
                         raise ValueError("replay_start_pose_timeout")
-                    deadline = min(deadline, self._start_sent + SETTLE_NS)
+                    if self._start_sent + SETTLE_NS < deadline:
+                        deadline, source = self._start_sent + SETTLE_NS, "start_settle"
                     advance = advance and feedback_ns > self._start_sent
             else:
                 index, position, advance = self._waypoint(gap, self._speed_limit * dt)
 
         frame = ReferenceFrame(JOINT_NAMES, position, ZERO, ZERO, index, now, deadline, offline=False)
         self.bus.record(self._owner, frame)
+        self._writes.append((now, self.clock(), deadline, source, index))
         self._index = index
         self._previous, self._last_write = position, now
         if self._index == 0 and self._start_sent is None and position == self.frames[0][1]:

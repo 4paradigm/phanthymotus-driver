@@ -142,6 +142,31 @@ class ReplayTest(ReplayFixture):
         self.tick()
         self.assertEqual(self.tick(), "settling")
 
+    def test_late_writer_fault_during_confirmed_cut_prevents_false_completion(self):
+        self.reach_last_frame()
+        self.stop_ack.return_value = {"confirmed": True, "write_error": "arm_command_expired"}
+        self.assert_stops("arm_command_expired")
+        with self.assertRaisesRegex(ValueError, "arm_output_recovery_required"):
+            self.bus.claim()
+
+    def test_unconfirmed_stop_takes_priority_over_writer_fault(self):
+        self.reach_last_frame()
+        self.stop_ack.return_value = {"confirmed": False, "write_error": "arm_command_expired"}
+        self.assertEqual(self.tick(), "arm_stop_unconfirmed")
+        self.assertIsNotNone(self.bus.owner)
+
+    def test_expiry_diagnostics_identify_the_queued_frame_and_binding_deadline(self):
+        self.reach_last_frame()
+        end = self.now
+        self.assertEqual(self.tick(age=149_000_000), "settling")
+        self.assertEqual(self.replay.command_timing(end, end + 20_000_001)["source_index"], 1)
+        self.assertEqual(self.replay.command_timing(self.now, self.now + 1_000_000)["deadline_source"], "feedback")
+        for _ in range(48):
+            self.assertEqual(self.tick(measured=pose(.05)), "settling")
+        self.assertEqual(self.replay.command_timing(self.now, end + 500_000_000)["deadline_source"], "end_settle")
+        self.assertEqual(self.replay.command_timing(end, end + 20_000_001), {})
+        self.assertEqual(self.tick(measured=pose(.05)), "replay_end_pose_timeout")
+
     def test_unconfirmed_stop_retains_owner_and_never_resumes(self):
         self.reach_last_frame()
         self.stop_ack.return_value = {"confirmed": False}

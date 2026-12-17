@@ -99,8 +99,31 @@ class LiveBridgeTest(unittest.TestCase):
             self.node.get_clock.return_value.now.side_effect = build_stamp
             bridge.serve("robot_live", self.protocol)
         self.assertEqual(calls, ["arm"])
-        self.assertIn("arm_command_expired", self.events[0]["reason"])
+        self.assertEqual(self.events[0]["reason"], "arm_command_write_failed: arm_command_expired")
+        timing = self.events[0]["deadline_timing"]
+        self.assertEqual(timing["stage"], "before_publish")
+        self.assertEqual((timing["decoded_ns"], timing["checked_ns"]), (150, 200))
         self.assertEqual(self.events[1]["kind"], "arm_stop_ack")
+        self.assertEqual(self.events[1]["write_error"], "arm_command_expired")
+
+    def test_blocked_previous_publish_expires_queued_command_and_latches_until_cut(self):
+        # The first publish occupies the reader through the second command's deadline.
+        queued = dict(self.command(30_000_101), submitted_ns=11_000_100)
+        commands = [self.command(), queued, self.command(80_000_000), {"kind": "arm_stop", "seq": 2}]
+        with self.arm_reader(commands) as clock:
+            publish = self.node.create_publisher.return_value.publish
+            publish.side_effect = lambda msg: setattr(clock, "return_value", 35_000_100)
+            with patch.object(bridge.ArmSettle, "cut_and_wait", return_value=(True, 0.)):
+                bridge.serve("robot_live", self.protocol)
+        publish.assert_called_once()
+        fault, ack = self.events[:2]
+        self.assertEqual(fault["reason"], "arm_command_write_failed: arm_command_expired")
+        self.assertEqual(fault["deadline_timing"], {
+            "stage": "after_decode", "submitted_ns": 11_000_100, "deadline_ns": 30_000_101,
+            "read_ns": 35_000_100, "decoded_ns": None, "checked_ns": 35_000_100,
+            "previous_publish_ns": 100, "previous_return_ns": 35_000_100})
+        self.assertTrue(ack["confirmed"])
+        self.assertEqual(ack["write_error"], "arm_command_expired")
 
     def test_live_cut_destroys_writer_before_ack_and_reopens_only_on_new_claim(self):
         order = []

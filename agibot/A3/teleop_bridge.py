@@ -298,6 +298,7 @@ class PreviewBridge:
         self.check()
         payload = json.dumps({
             "kind": "arm_command",
+            "submitted_ns": time.monotonic_ns(),
             "deadline_ns": deadline_ns,
             "names": list(names),
             "positions": list(positions),
@@ -384,9 +385,19 @@ def subscribe_pnc_raw_monitor(node, qos, emit, get_message=None):
         return None
 
 
+class _ExpiredCommand(ValueError):
+    def __init__(self, checked_ns):
+        super().__init__("arm_command_expired")
+        self.checked_ns = checked_ns
+
+
 def _check_arm_deadline(deadline_ns):
-    if type(deadline_ns) is not int or time.monotonic_ns() >= deadline_ns:
+    if type(deadline_ns) is not int:
         raise ValueError("arm_command_expired")
+    now = time.monotonic_ns()
+    if now >= deadline_ns:
+        raise _ExpiredCommand(now)
+    return now
 
 
 def serve(role, protocol):
@@ -407,9 +418,10 @@ def serve(role, protocol):
         with output_lock:
             encoded = json.dumps({**value, "bridge_child_emit_ns": time.monotonic_ns()},
                                  allow_nan=False, separators=(",", ":")) + "\n"
-            if len(encoded.encode("utf-8")) > 131072:
+            data = encoded.encode("utf-8")
+            if len(data) > 131072:
                 raise ValueError("bridge_event_too_large")
-            protocol.sendall(encoded.encode("utf-8"))
+            protocol.sendall(data)
     subscriptions = []
     stop = threading.Event()
     live_writer = None
@@ -462,12 +474,13 @@ def serve(role, protocol):
             subscriptions.append(pnc_sub)
             from ros2_plugin_proto.msg import RosMsgWrapper
             own_frame_id = f"motus_teleop_live_{os.getpid()}"
-            arm_deadline = None
+            arm_deadline = publish_ns = None
             def before_publish(msg):
+                nonlocal publish_ns
                 msg.header.frame_id = own_frame_id
                 if stop.is_set():
                     raise ValueError("bridge_closed")
-                _check_arm_deadline(arm_deadline)
+                publish_ns = _check_arm_deadline(arm_deadline)
             live_writer = RosJointReferenceWriter(node, JointState, before_publish=before_publish)
             def on_estop(msg):
                 now = time.monotonic_ns()
@@ -509,31 +522,46 @@ def serve(role, protocol):
             threading.Thread(target=mode_poll, daemon=True).start()
             def arm_reader():
                 nonlocal arm_deadline
-                failed = False
+                write_error = None
+                previous_publish_ns = previous_return_ns = None
                 while not stop.is_set():
                     line = sys.stdin.readline(131073)
+                    read_ns = time.monotonic_ns()
                     if not line or stop.is_set():
                         return
                     try:
                         cmd = json.loads(line)
                         if cmd.get("kind") == "arm_begin":
-                            if not failed:
+                            if not write_error:
                                 live_writer.begin()
+                                previous_publish_ns = previous_return_ns = None
                         elif cmd.get("kind") == "arm_command":
-                            if failed:
+                            if write_error:
                                 continue  # A failed writer can only acknowledge a stop.
                             arm_deadline = cmd.get("deadline_ns")
-                            _check_arm_deadline(arm_deadline)
+                            decoded_ns = None
+                            decoded_ns = _check_arm_deadline(arm_deadline)
                             live_writer(cmd["names"], cmd["positions"], cmd["velocities"], cmd["efforts"])
+                            previous_publish_ns, previous_return_ns = publish_ns, time.monotonic_ns()
                         elif cmd.get("kind") == "arm_stop":
                             settled, observed_vel = settle.cut_and_wait(live_writer, stop)
+                            # CUT can succeed even when a queued frame failed after the last drain.
                             emit({"kind": "arm_stop_ack", "seq": cmd.get("seq"),
+                                  "write_error": write_error,
                                   "confirmed": settled,
                                   "max_joint_velocity_rad_s": observed_vel,
                                   "reason": "measured_joints_settled" if settled else "joints_not_confirmed_settled"})
                     except Exception as exc:
-                        failed = True
-                        emit({"kind": "fault", "reason": "arm_command_write_failed: "+str(exc)})
+                        expired = isinstance(exc, _ExpiredCommand)
+                        write_error = write_error or ("arm_command_expired" if expired else "arm_command_write_failed")
+                        fault = {"kind": "fault", "reason": "arm_command_write_failed: "+str(exc)}
+                        if expired:
+                            fault["deadline_timing"] = {
+                                "stage": "after_decode" if decoded_ns is None else "before_publish",
+                                "submitted_ns": cmd.get("submitted_ns"), "deadline_ns": arm_deadline,
+                                "read_ns": read_ns, "decoded_ns": decoded_ns, "checked_ns": exc.checked_ns,
+                                "previous_publish_ns": previous_publish_ns, "previous_return_ns": previous_return_ns}
+                        emit(fault)
             threading.Thread(target=arm_reader, daemon=True).start()
     emit({"kind": "ready"})
     next_publish = 0.
@@ -568,5 +596,8 @@ def serve(role, protocol):
 
 
 if __name__ == "__main__":
+    if sys.argv[1] == "robot_live":
+        # Let the command reader run sooner when ROS callbacks compete for the GIL.
+        sys.setswitchinterval(min(sys.getswitchinterval(), .001))
     with socket.socket(fileno=int(sys.argv[2])) as protocol:
         serve(sys.argv[1], protocol)

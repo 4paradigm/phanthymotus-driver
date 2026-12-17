@@ -144,6 +144,8 @@ class TeleopPreviewCard:
             with self.lock:
                 active = bool(self.mode == "live" and self.executor and self.executor.bus.transmitted)
                 result = {"state": "error", "error": str(exc), "output_active": active}
+                if str(exc) == "start_teleop_before_recording_or_replay" and self.error:
+                    result["last_fault"] = self.error
                 if action == "stop":
                     # Saving a pending clip may fail after the arm bus was released.
                     result["released"] = self.output_released
@@ -358,6 +360,7 @@ class TeleopPreviewCard:
                                 and self.clock() - self.last_external_command_ns < 1_000_000_000):
                             return {"confirmed": False, "reason": "external_arm_command_active_during_stop"}
                         return {"confirmed": True, "strategy": "a3_t3d0_cut_velocity_verified",
+                                "write_error": ack.get("write_error"),
                                 "max_joint_velocity_rad_s": ack.get("max_joint_velocity_rad_s")}
                     bus_args = dict(observe=self._live_observation, stop_strategy=verified_a3_cut_stop,
                                     clock_id=self.clock_id, lock_path=self.lock_path)
@@ -511,6 +514,16 @@ class TeleopPreviewCard:
                     self.last_external_command_ns = self.clock()
                     self._pause_tracking("external_arm_command_detected")
                 elif kind == "fault":
+                    timing = event.get("deadline_timing")
+                    if isinstance(timing, dict) and timing.get("stage") in ("after_decode", "before_publish"):
+                        keys = ("submitted_ns", "deadline_ns", "read_ns", "decoded_ns", "checked_ns",
+                                "previous_publish_ns", "previous_return_ns")
+                        fields = {k: timing[k] for k in keys if type(timing.get(k)) is int}
+                        if "deadline_ns" in fields and "checked_ns" in fields:
+                            fields["late_ns"] = fields["checked_ns"] - fields["deadline_ns"]
+                        if self.replay:
+                            fields.update(self.replay.command_timing(fields.get("submitted_ns"), fields.get("deadline_ns")))
+                        self.trace.event("arm_command_expired", stage=timing["stage"], **fields)
                     raise ValueError(event.get("reason") or "preview_bridge_overflow_or_fault")
                 else:
                     raise ValueError("preview_bridge_overflow_or_fault")
@@ -654,7 +667,9 @@ class TeleopPreviewCard:
                 with self.lock:
                     self.error = str(exc)
                     if self.replay and self.replay.active:
-                        self.replay.stop("replay_fault")
+                        reason = ("arm_command_expired" if self.error == "arm_command_write_failed: arm_command_expired"
+                                  else "replay_fault")
+                        self.replay.stop(reason)
                     self.trace.event("card_fault", error=str(exc)[:160])
                     self.trace.freeze("card_fault", error=str(exc)[:160])
                     self._pause_tracking("preview_fault")
@@ -714,6 +729,9 @@ class TeleopPreviewCard:
                                  and self.executor.lease is not None and self.executor.has_emitted)
             replay = self.replay.status() if self.replay else None
             bus = self.executor.bus if live and self.executor else None
+            if live and bus is None and self.error and self.replay:
+                # Keep the original receipt visible after the fault closes the bridge.
+                bus = self.replay.bus
             if replay and bus:
                 replay["released"] = bus.owner is None
                 output_active = bus.transmitted

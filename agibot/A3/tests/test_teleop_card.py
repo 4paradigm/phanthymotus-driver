@@ -5,6 +5,7 @@ import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 from agibot.A3.teleop_card import TeleopPreviewCard
@@ -135,6 +136,40 @@ class LiveTeleopCardTests(unittest.TestCase):
         self.assertTrue(status["active"] and status["paused"], status)
         self.assertIsNone(self.card.executor.bus.owner)
         return status
+
+    def test_child_expiry_stops_replay_and_retains_timing_and_cut_receipt(self):
+        self._start_live()
+        self.input.now += 1_100_000_000
+        self.card.bridge.events.extend([self._mode_event(), self._estop_event(), self._feedback_event()])
+        self.card.step()
+        frames = [(i * 10_000_000, tuple(self.positions)) for i in range(8)]
+        self.card.store.read = Mock(return_value=(frames, "sha", {}))
+        args = {"filename": "clip", "execute": True}
+        self.assertEqual(self.card.dispatch("play", args)["state"], "running")
+        self._live_tick()
+        issued = self.input.now
+        self._live_tick(count=2)
+        self.input.now += 12_000_000
+        fault = "arm_command_write_failed: arm_command_expired"
+        self.card.bridge.events.append({"kind": "fault", "reason": fault, "deadline_timing": {
+            "stage": "after_decode", "submitted_ns": issued, "deadline_ns": issued + 30_000_001,
+            "checked_ns": self.input.now}})
+        self.card.bridge.stop_arm_output = lambda: {"confirmed": True, "write_error": "arm_command_expired"}
+        with patch.object(self.card.cancel, "wait", side_effect=[False, True]):
+            self.card._run()
+        info = self.card.info()
+        self.assertTrue(info["last_stop"]["confirmed"])
+        self.assertEqual(info["replay"]["reason"], "arm_command_expired")
+        self.assertFalse(info["output_active"])
+        events = info["timing_trace"]["first_fault"]["events"]
+        rejected, = [e for e in events if e["kind"] == "arm_command_expired"]
+        self.assertEqual(rejected["source_index"], 0)
+        self.assertEqual(rejected["deadline_source"], "gap")
+        self.assertEqual(rejected["late_ns"], 1_999_999)
+        retry = self.card.dispatch("play", args)
+        self.assertEqual(retry["error"], "start_teleop_before_recording_or_replay")
+        self.assertEqual(retry["last_fault"], fault)
+        self.assertEqual(len(self.published), 3)
 
     def test_teaching_can_regrip_and_recalibrate_without_splitting_a_recording(self):
         self._start_live(grip=True)
