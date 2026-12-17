@@ -58,7 +58,8 @@ Compose 读取宿主机的 `/opt/phanthy-motus/.env`（安装脚本创建，与�
 - 本体 ROS Domain 0 只启用 GOS 本机雷达使用的回环地址和经校验的机器人网卡地址（`10.21.31.0/24` 或 `10.21.33.0/24`）。父进程在创建 DDS 参与者前加载机器人配置，`ros.core_domain_id` 为 `null`。独立发布进程使用只读挂载的 `dds-local.xml` 接入 Core Domain 42。缺少该文件或机器人路由时启动失败。
 - 现场 M20 Pro 可通过持久环境变量 `M20_MODEL_VARIANT=pro` 或上文的宿主机配置选择型号。切换镜像后核对生效的型号，不要直接修改运行容器。
 - 各 Card 在组装阶段通过共享 `nodes.core.create_publisher` 注册 Topic，Bridge 启动前完成注册。连续数据采用有界最新值队列，运动事件保留已入队顺序，队满拒绝新事件并记录丢弃；不是可靠持久化事件总线。后续音频输入/控制订阅需独立验证其队列和生命周期，不能直接假定与输出等价。
-- `joints` 端口 0 保留原始 JSON（`/<ns>/lynx_m20/joints`），端口 1 显示骨架（`/<ns>/lynx_m20/state/joints`）。优先按关节编号、模型名称或短名称匹配，缺失时尝试 `data_id`。仅当 16 个名称全为 SDK 的四空格占位符时按数组顺序映射。无法确定的角度显示为 `null`，其余关节和原始数据继续更新。
+- `joints` 的「查看数据流」默认打开端口 0 的骨架（`/<ns>/lynx_m20/state/joints`）。原始 JSON 话题 `/<ns>/lynx_m20/joints` 保持不变，改由端口 1 输出。升级后请将旧画布中从端口 0 读取 JSON 的连线改接端口 1，原先从端口 1 读取骨架的连线改接端口 0。
+- 关节优先按编号、模型名称或短名称匹配，缺失时尝试 `data_id`。仅当 16 个名称全为 SDK 的四空格占位符时按数组顺序映射。无法确定的角度显示为 `null`，其余关节和原始数据继续更新。
 - `errors` 使用 [basic_server 协议](https://developer.deeprobotics.cn/docs/m20/guide/communication/basic-server/) 中的 TCP 主动上报（`1002:3`）。每秒发布和手动读取都只读缓存，不发送故障查询，也不获取控制请求的 TCP 锁。首次上报前显示 `waiting`，超过 3 秒未更新显示 `stale`。心跳失败时清除旧故障列表并显示 `unavailable`。只有新鲜、有效的空列表才表示未报告故障。
 - 保留原厂协议与控制路径。选配气体/云台授权及 Secret 由对应适配层声明，不纳入通用 Runtime。
 - Card 生命周期与业务动作分离：`info` 返回 `ready`，`start` 对传感器返回 `running`、对执行器返回 `ready`，`stop` 返回 `idle`；不得把通用启停映射为充电、导航或休眠命令。实际充电使用 `start_charging`/`stop_charging`（原 `start`/`stop` 名称保留给生命周期），实际运动停止使用 `stopmotion`，运动 Card 的生命周期停止仍执行安全停止。共享状态/运动事件发布器由 bundle 管理，Canvas 停止不会关闭其他 Card 的共享资源；该响应不证明硬件已停止发布。独立采样、录音或控制资源必须按各自 Card 契约验证停止及释放。

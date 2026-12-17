@@ -569,8 +569,9 @@ class M20StatePlugin:
             return self.nodes.diagnostic_topics[name]
         item = self.nodes.streams.get(name) or self.nodes.rtsp_streams.get(name)
         if item and "skeleton_topic" in item:
-            return [{"topic": item["topic"], "format": item["format"]},
-                    {"topic": item["skeleton_topic"], "format": "sensor/skeleton"}]
+            # Canvas opens the first output in the stream detail panel.
+            return [{"topic": item["skeleton_topic"], "format": "sensor/skeleton"},
+                    {"topic": item["topic"], "format": item["format"]}]
         if item:
             return [{"topic": item.get("topic") or item["url"], "format": item["format"]}]
 
