@@ -119,6 +119,12 @@ class ExpressionCard:
 
     lifecycle_hooks = False
 
+    @classmethod
+    def from_config(cls, config):
+        settings = config.get("expression") or {}
+        return cls(config["ros"]["robot_domain_id"],
+                   lifecycle_hooks=settings.get("lifecycle_hooks") is True)
+
     def __init__(self, robot_domain, *, lifecycle_hooks=False):
         self.lifecycle_hooks = lifecycle_hooks is True
         ctx = multiprocessing.get_context("spawn")

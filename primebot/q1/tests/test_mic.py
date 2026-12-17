@@ -45,6 +45,8 @@ class MicTest(unittest.TestCase):
                     clock = node.get_clock.return_value.now
                     clock.return_value.to_msg.return_value = SimpleNamespace(sec=123, nanosec=500000000)
                     card.publish(bytes(1024))
+                    pcm = node.create_publisher.return_value.publish.call_args.args[0]
+                    self.assertIs(pcm.header.stamp, clock.return_value.to_msg.return_value)
                     card.publish_reference(23)
                     clock.assert_called_once()
                     msg = node.create_publisher.return_value.publish.call_args.args[0]

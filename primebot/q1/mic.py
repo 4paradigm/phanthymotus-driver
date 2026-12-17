@@ -97,7 +97,7 @@ class MicCard:
 
             def publish_reference(level):
                 # _read publishes both streams in one critical section.
-                stamp = block_stamp if block_stamp is not None else node.get_clock().now().to_msg()
+                stamp = block_stamp
                 reference.publish(String(data=json.dumps({
                     "schema": "motus.playback_level/1", "unit": "s16",
                     "timestamp": stamp.sec + stamp.nanosec * 1e-9, "rms_s16": level})))

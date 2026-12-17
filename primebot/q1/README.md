@@ -373,6 +373,8 @@ The Dockerfile keeps upstream's `ros-base:latest` reference and adds no new base
 ### Optional screen feedback
 
 Set `expression.lifecycle_hooks: true` to opt in to screen-only feedback (default off).
+Use `config.yaml` for the integrated bundle or `deploy/config.jetson.yaml` for
+the standalone Jetson entry. Use a YAML boolean, not a quoted string.
 Wake and hearing display listening, thinking and speaking use the corresponding
 screen states, idle resets the face and errors display confused. Speaking signals
 dispatch, not confirmed playback. No TTS hook starts or stops body motion.

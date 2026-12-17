@@ -36,7 +36,7 @@ def build_plugins(config, namespace, ros):
         mic,
         LocoCard(link),
         JointsCard(namespace, ros, config["ros"]["robot_domain_id"]),
-        ExpressionCard(config["ros"]["robot_domain_id"], lifecycle_hooks=(config.get("expression") or {}).get("lifecycle_hooks") is True),
+        ExpressionCard.from_config(config),
         CameraRgbCard(namespace, ros, config.get("camera_rgb", {})),
         VisionCaptureCard(config.get("vision_capture", {}),
                           pulse_server=mic.pulse_server, pulse_source=mic.source),
