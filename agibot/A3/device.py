@@ -104,10 +104,10 @@ def _imu_quaternion(value):
             return None
         orientation = value.get("orientation") or {}
         candidate = [float(orientation[key]) for key in ("w", "x", "y", "z")]
-        norm = math.sqrt(sum(component * component for component in candidate))
+        norm = math.hypot(*candidate)
     except (KeyError, TypeError, ValueError):
         return None
-    if not all(math.isfinite(component) for component in candidate) or norm <= 1e-6:
+    if not math.isfinite(norm) or norm <= 1e-6:
         return None
     return [component / norm for component in candidate]
 
@@ -398,20 +398,32 @@ def _a3_urdf_root():
     return root
 
 
+_SKELETON_JOINT_INDICES = None
+
+
 def _skeleton_joint_indices() -> dict[str, int]:
     """Return stable indices for the A3 URDF's kinematic joints.
 
     The robot also reports sensor mounts and implementation-only fields in
     some JointState groups.  Those must not be assigned arbitrary stream-order
     indices: the canvas uses ``idx`` to look up the URDF joint transform.
+
+    The packaged URDF never changes at runtime, so the result is computed once.
+    ``_publish_joint_streams`` calls this for every joint packet and pelvis IMU
+    sample; parsing both URDF files each time cost milliseconds per sample.
+    Callers must treat the returned mapping as immutable.
     """
+    global _SKELETON_JOINT_INDICES
+    if _SKELETON_JOINT_INDICES is not None:
+        return _SKELETON_JOINT_INDICES
     try:
         root = _a3_urdf_root()
     except (OSError, ET.ParseError):
+        # Not cached: a later call may succeed.
         return {}
     # Keep the original URDF element index.  The canvas model indexes joints
     # using the complete XML order, including fixed joints between actuators.
-    return {
+    _SKELETON_JOINT_INDICES = {
         joint.get("name"): index
         for index, joint in enumerate(root.findall("joint"))
         if joint.get("name") and (
@@ -419,6 +431,7 @@ def _skeleton_joint_indices() -> dict[str, int]:
             or "_hand_joint" in (joint.get("name") or "")
         )
     }
+    return _SKELETON_JOINT_INDICES
 
 
 # ---------------------------------------------------------------------------
@@ -910,18 +923,7 @@ class A3Nodes:
                     interval = 300 if self._jazzy_relay and key.startswith("camera_") else 1000
                     if count == 1 or count % interval == 0:
                         print(f"[media] received={count} key={key} topic={robot_topic}", flush=True)
-                if key in ("arm_state", "hand_state", "neck_state", "waist_state", "leg_state"):
-                    with self._joint_cache_lock:
-                        self._joint_cache[key] = jsonable(msg)
-                        self._publish_joint_streams()
-                elif key in ("imu_pelvis", "imu_torso"):
-                    self._publish_imu_streams(key, jsonable(msg))
-                    # The IMU quaternion is the root orientation in the
-                    # skeleton contract. Re-emit the aggregate pose whenever
-                    # IMU data changes, otherwise the model stays at the
-                    # orientation captured when the last joint packet arrived.
-                    self._publish_joint_streams()
-                elif key in ("battery", "estop"):
+                if key in ("battery", "estop"):
                     count = self._media_received.get(key, 0) + 1
                     self._media_received[key] = count
                     if count == 1 or count % 100 == 0:
@@ -985,6 +987,14 @@ class A3Nodes:
                     pub.publish(output)
                     with self.lock:
                         self.values[key] = value
+                    if key in ("arm_state", "hand_state", "neck_state", "waist_state", "leg_state"):
+                        with self._joint_cache_lock:
+                            self._joint_cache[key] = value
+                            self._publish_joint_streams()
+                    elif key in ("imu_pelvis", "imu_torso"):
+                        self._publish_imu_streams()
+                        if key == "imu_pelvis":
+                            self._publish_joint_streams()
                 else:
                     pub.publish(msg)
 
@@ -2073,7 +2083,7 @@ class A3Nodes:
                                "dq": velocity * multiplier, "tau": 0.0})
                 seen.add(mimic)
         output = self._String()
-        imu_quat = _imu_quaternion(self.values.get("imu_pelvis") or {})
+        imu_quat = _imu_quaternion(self.snapshot("imu_pelvis"))
         output.data = json.dumps({"format": "sensor/skeleton", "available": bool(joints),
                                   "fresh": bool(joints), "complete": len(seen) == len(model_indices),
                                   "coverage": len(seen), "joint_count": len(joints),
@@ -2082,11 +2092,10 @@ class A3Nodes:
                                   "joints": joints}, ensure_ascii=False)
         self._joint_skeleton_pub.publish(output)
 
-    def _publish_imu_streams(self, key, value):
-        self.values[key] = value
+    def _publish_imu_streams(self):
         payload = {"available": False}
         for prefix, key in (("pelvis", "imu_pelvis"), ("torso", "imu_torso")):
-            value = self.values.get(key, {})
+            value = self.snapshot(key)
             if not isinstance(value, dict) or not value:
                 continue
             payload["available"] = True
@@ -2097,7 +2106,14 @@ class A3Nodes:
                 payload[f"{prefix}_stamp_nanosec"] = stamp.get("nanosec", 0)
             if header.get("frame_id"):
                 payload[f"{prefix}_frame_id"] = header["frame_id"]
+            # Same validity rule as the skeleton's imu_quat: do not present a
+            # placeholder quaternion (covariance[0] == -1, zero norm, NaN) as
+            # a measured attitude.
+            orientation_available = _imu_quaternion(value) is not None
+            payload[f"{prefix}_orientation_available"] = orientation_available
             for field in ("orientation", "angular_velocity", "linear_acceleration"):
+                if field == "orientation" and not orientation_available:
+                    continue
                 vector = value.get(field) or {}
                 for axis in ("x", "y", "z", "w"):
                     if axis in vector:
