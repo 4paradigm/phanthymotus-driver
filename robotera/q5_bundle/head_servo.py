@@ -190,6 +190,7 @@ class Plugin:
         self._shutdown = threading.Event()
         self._worker = None
         self._state = "idle"
+        self._ready_event = None
         self._topic = None
         self._session = None
         self._session_number = 0
