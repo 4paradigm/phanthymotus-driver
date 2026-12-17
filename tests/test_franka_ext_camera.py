@@ -160,6 +160,8 @@ class FrankaExtCameraTests(unittest.TestCase):
         self.start("rgb-b", serial="5678")
         result = self.call("stop", "rgb-a")
         self.assertEqual(result["state"], "idle")
+        self.assertEqual(self.plugin.configured_rgb_instances(), ["rgb-a", "rgb-b"])
+        self.assertEqual(list(self.plugin.rgb_sources()), ["rgb-b"])
         self.assertEqual(self.session().routes, {"depth-a": "depth"})
         self.assertEqual(self.session("5678").routes, {"rgb-b": "rgb"})
         self.assertEqual(self.call(instance_id="depth-a")["state"], "running")

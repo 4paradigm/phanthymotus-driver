@@ -23,7 +23,10 @@ def route(instance):
 
 @pytest.fixture
 def capture(tmp_path):
-    camera = SimpleNamespace(rgb_sources=Mock(return_value={"wrist": route("wrist")}))
+    camera = SimpleNamespace(
+        rgb_sources=Mock(return_value={"wrist": route("wrist")}),
+        configured_rgb_instances=Mock(return_value=["overhead", "wrist"]),
+    )
     notify = Mock()
     card = media.VisionCapturePlugin({"output_dir": str(tmp_path)}, None, camera, notify=notify)
     card.start()
@@ -83,6 +86,14 @@ def test_selects_existing_rgb_and_saves_a_real_jpeg(capture, jpeg, monkeypatch):
     card, camera, _ = capture
     tool, = card.get_tools()
     assert tool["inputSchema"]["x-completion"]["actions"] == ["record_video"]
+    config = tool["configSchema"]["properties"]
+    assert set(config) == {"external_instance_id"}
+    assert config["external_instance_id"]["scope"] == "instance"
+    assert [option["const"] for option in config["external_instance_id"]["oneOf"]] == [media.AUTO_SOURCE, "overhead", "wrist"]
+    assert tool["inputSchema"]["properties"]["external_instance_id"]["enum"] == ["", "overhead", "wrist"]
+    params = tool["inputSchema"]["x-action-params"]
+    assert params["capture_photo"]["params"] == ["external_instance_id"]
+    assert params["record_video"]["params"] == ["duration_s", "external_instance_id"]
     install_frames(card, jpeg, monkeypatch)
     camera.rgb_sources.return_value = {"wrist": route("wrist"), "overhead": route("overhead")}
     assert card.dispatch("capture_photo", {})["code"] == "CAPTURE_FAILED"
@@ -90,9 +101,19 @@ def test_selects_existing_rgb_and_saves_a_real_jpeg(capture, jpeg, monkeypatch):
     sources = card.dispatch("list_cameras", {})["cameras"]
     assert len(sources) == 2
     assert all("frame_id" not in source for source in sources)
-    photo = card.dispatch("capture_photo", {"external_instance_id": "overhead"})
-    assert photo["ok"] and photo["source"]["external_instance_id"] == "overhead"
-    assert Path(photo["file_path"]).read_bytes() == jpeg
+    saved = card.dispatch("config", {"instance_id": "card-1", "external_instance_id": "wrist"})
+    assert saved["ok"]
+    photo = card.dispatch("capture_photo", {"external_instance_id": ""})
+    assert photo["ok"] and photo["source"]["external_instance_id"] == "wrist"
+    override = card.dispatch("capture_photo", {"camera": "external", "external_instance_id": "overhead"})
+    assert override["ok"] and override["source"]["external_instance_id"] == "overhead"
+    assert card.dispatch("info", {})["source"]["external_instance_id"] == "wrist"
+    assert Path(photo["file_path"]).read_bytes() == Path(override["file_path"]).read_bytes() == jpeg
+    assert card.dispatch("config", {"external_instance_id": media.AUTO_SOURCE})["ok"]
+    assert card.dispatch("capture_photo", {})["code"] == "CAPTURE_FAILED"
+    camera.rgb_sources.return_value = {"wrist": route("wrist")}
+    automatic = card.dispatch("capture_photo", {})
+    assert automatic["ok"] and automatic["source"]["external_instance_id"] == "wrist"
     card.stop()
     assert card.dispatch("capture_photo", {})["code"] == "CAPTURE_FAILED"
 
