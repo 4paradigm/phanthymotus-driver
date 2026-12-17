@@ -761,7 +761,8 @@ class ExtCameraPlugin:
     def _camera_info(self, cfg, topic_out):
         """Declaration of the current output, answered whether or not it streams."""
         topic = topic_out[0]['topic']
-        if not topic:
+        if not topic or not cfg:
+            # Never configured: no camera was selected, so there is nothing to declare.
             return [], None
         channel = cfg.get('channel', 'rgb')
         device = next((d for d in self._available_devices
@@ -779,15 +780,27 @@ class ExtCameraPlugin:
         else:
             factory = None
         try:
-            return [camera_specs.declaration(topic=topic, channel=channel, namespace=self._namespace,
+            return [camera_specs.declaration(topic=topic, format=topic_out[0]['format'],
+                                             channel=channel, namespace=self._namespace,
                                              width=width, height=height, realsense=realsense,
                                              factory=factory)], error
         except ValueError as exc:
             return [], str(exc)
 
-    def _read_intrinsics(self, device):
-        usb_path = device.get('usb_path')
-        if not device.get('realsense') or not usb_path or isinstance(self._intrinsics.get(usb_path), dict):
+    def _read_intrinsics(self, instance_id, args):
+        """Probe the selected RealSense before `dispatch` takes the lock.
+
+        A probe can take seconds; holding the lock for it would stall `info`
+        for every other instance.
+        """
+        with self._lock:
+            path = args.get('device_path') or self._instance_configs.get(instance_id, {}).get('device_path')
+            devices = self._available_devices
+        device = next((d for d in devices if d['path'] == path), None) if path else (
+            devices[0] if devices else None)
+        usb_path = (device or {}).get('usb_path')
+        if not device or not device.get('realsense') or not usb_path \
+                or isinstance(self._intrinsics.get(usb_path), dict):
             return
         from realsense import read_intrinsics
         try:
@@ -860,6 +873,8 @@ class ExtCameraPlugin:
 
     def dispatch(self, action, args):
         instance_id = args.get('instance_id', '')
+        if action in ('config', 'start'):
+            self._read_intrinsics(instance_id, args)
         with self._lock:
             if action == 'info':
                 return self._info(instance_id)
@@ -882,7 +897,6 @@ class ExtCameraPlugin:
                         ('channel', 'device_path', 'device_name', 'fps', 'resolution', 'pixel_format')}
             previous = self._instance_configs.get(instance_id, {})
             cfg, device = self._validate({**previous, **supplied})
-            self._read_intrinsics(device)
             changed = cfg != previous
             node = self._nodes.get(instance_id)
             if node is not None and changed:

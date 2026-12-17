@@ -19,7 +19,8 @@ from common.camera_info import parse, resolve_half_fov  # noqa: E402
 # D435i values reported by librealsense for the 640x480 depth grid.
 DEPTH_K = dict(fx=383.2, fy=383.2, ppx=320.4, ppy=238.9)
 
-rs = types.SimpleNamespace(stream=types.SimpleNamespace(depth='depth', infrared='infrared', color='color'))
+rs = types.SimpleNamespace(stream=types.SimpleNamespace(depth='depth', infrared='infrared', color='color',
+                                                     gyro='gyro', accel='accel'))
 
 
 def profile(kind, index, width, height, fx, fy, ppx, ppy, model='distortion.brown_conrady', coeffs=(0.,) * 5):
@@ -28,6 +29,14 @@ def profile(kind, index, width, height, fx, fy, ppx, ppy, model='distortion.brow
     video = types.SimpleNamespace(width=lambda: width, height=lambda: height, get_intrinsics=lambda: intr)
     return types.SimpleNamespace(stream_type=lambda: kind, stream_index=lambda: index,
                                  as_video_stream_profile=lambda: video)
+
+
+def motion(kind):
+    """A D435i IMU profile: casting it to a video profile raises in the SDK."""
+    def not_video():
+        raise RuntimeError('not a video stream profile')
+    return types.SimpleNamespace(stream_type=lambda: kind, stream_index=lambda: 0,
+                                 as_video_stream_profile=not_video)
 
 
 def device(*profiles):
@@ -46,6 +55,7 @@ class ReadTests(unittest.TestCase):
             profile('color', 0, 1280, 720, model='distortion.inverse_brown_conrady',
                     coeffs=(.1, -.2, 0., 0., .05), **color),
             profile('color', 0, 1280, 720, 1., 1., 1., 1.),           # another fps, same size
+            motion('gyro'), motion('accel'),                          # D435i motion module
         ), 640, 480)
         self.assertEqual(out['depth']['K'], [383.2, 0., 320.4, 0., 383.2, 238.9, 0., 0., 1.])
         self.assertEqual(out['infrared']['K'], out['depth']['K'])
@@ -65,7 +75,8 @@ class ReadTests(unittest.TestCase):
 class DeclarationTests(unittest.TestCase):
     def test_depth_half_fov_is_derived_from_k(self):
         factory = camera_specs.read(rs, device(profile('depth', 0, 640, 480, **DEPTH_K)), 640, 480)['depth']
-        decl = camera_specs.declaration(topic='/r/ext_camera/a/depth', channel='depth', namespace='r',
+        decl = camera_specs.declaration(topic='/r/ext_camera/a/depth', format='image/depth-zlib',
+                                        channel='depth', namespace='r',
                                         width=640, height=480, realsense=True, factory=factory)
         half, source = resolve_half_fov(parse(decl))
         self.assertEqual(source, 'derived-from-K')
@@ -74,7 +85,8 @@ class DeclarationTests(unittest.TestCase):
     def test_size_mismatch_does_not_borrow_another_resolutions_k(self):
         factory = {'width': 1280, 'height': 720, 'K': [1.] * 9, 'D': [], 'distortion_model': 'pinhole',
                    'realsense_distortion_model': 'none'}
-        decl = camera_specs.declaration(topic='/t', channel='rgb', namespace='r', width=640, height=480,
+        decl = camera_specs.declaration(topic='/t', format='image/jpeg', channel='rgb', namespace='r',
+                                        width=640, height=480,
                                         realsense=True, factory=factory)
         self.assertEqual((decl['K'], decl['source']), (None, 'unknown'))
 

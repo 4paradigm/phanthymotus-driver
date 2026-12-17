@@ -18,8 +18,6 @@ STEREO_ID = 'unitree/go2/realsense_stereo'
 COLOR_ID = 'unitree/go2/realsense_color'
 USB_ID = 'unitree/go2/usb_camera'
 STAGE = 'unitree/go2/ext_camera'
-MEASURED_ON = 'pyrealsense2 get_intrinsics()'
-FORMATS = {'rgb': 'image/jpeg', 'depth': 'image/depth-zlib', 'infrared': 'image/jpeg'}
 
 
 def intrinsics(profile) -> dict:
@@ -46,15 +44,18 @@ def read(rs, device, width: int, height: int) -> dict:
     out = {'rgb': {}}
     for sensor in device.query_sensors():
         for profile in sensor.get_stream_profiles():
+            # Filter by stream type first: the D435i IMU's gyro/accel profiles
+            # are not video profiles and must never reach the video cast.
             kind, index = profile.stream_type(), profile.stream_index()
+            if kind not in (rs.stream.depth, rs.stream.color) and not (
+                    kind == rs.stream.infrared and index == 1):
+                continue
             video = profile.as_video_stream_profile()
             size = (video.width(), video.height())
-            if kind == rs.stream.depth and size == (width, height):
-                key, table = 'depth', out
-            elif kind == rs.stream.infrared and index == 1 and size == (width, height):
-                key, table = 'infrared', out
-            elif kind == rs.stream.color:
+            if kind == rs.stream.color:
                 key, table = f'{size[0]}x{size[1]}', out['rgb']
+            elif size == (width, height):
+                key, table = ('depth' if kind == rs.stream.depth else 'infrared'), out
             else:
                 continue
             if key not in table:
@@ -65,7 +66,7 @@ def read(rs, device, width: int, height: int) -> dict:
     return out
 
 
-def declaration(*, topic: str, channel: str, namespace: str, width=None, height=None,
+def declaration(*, topic: str, format: str, channel: str, namespace: str, width=None, height=None,
                 realsense: bool = False, factory: dict = None) -> dict:
     """One `camera_info` entry for an ext_camera instance's current output."""
     if channel in ('depth', 'infrared'):
@@ -81,7 +82,7 @@ def declaration(*, topic: str, channel: str, namespace: str, width=None, height=
     if factory and (factory['width'], factory['height']) == (width, height):
         geometry = dict(K=factory['K'], D=factory['D'],
                         distortion_model=factory['distortion_model'],
-                        source='derived-from-K', measured_on=MEASURED_ON)
+                        source='derived-from-K')
         vendor['realsense_distortion_model'] = factory['realsense_distortion_model']
-    return build(topic=topic, id=ident, format=FORMATS[channel], width=width, height=height,
+    return build(topic=topic, id=ident, format=format, width=width, height=height,
                  pipeline=pipeline, vendor=vendor, **geometry)

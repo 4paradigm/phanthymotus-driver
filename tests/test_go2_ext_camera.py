@@ -1,6 +1,7 @@
 """Camera discovery regression tests using V4L2 output from the Go2 host."""
 import sys
 from contextlib import nullcontext
+import threading
 import types
 import unittest
 import numpy as np  # Load before patching sys.modules so NumPy is not reimported.
@@ -360,6 +361,28 @@ class CameraInfoTests(unittest.TestCase):
 
     def test_no_instance_has_no_declaration(self):
         self.assertEqual(self.plugin.dispatch('info', {})['camera_info'], [])
+
+    def test_unconfigured_instance_declares_nothing(self):
+        # e.g. a card whose start failed validation: no camera was selected.
+        result = self.plugin.dispatch('info', {'instance_id': 'never-configured'})
+        self.assertEqual(result['camera_info'], [])
+        self.assertNotIn('camera_info_error', result)
+
+    def test_probe_runs_outside_the_lock_so_other_instances_stay_responsive(self):
+        self.plugin.dispatch('start', {'instance_id': 'card-b', 'device_path': '/dev/video8'})
+        seen = []
+
+        def probe(usb_path):
+            done = threading.Event()
+            worker = threading.Thread(target=lambda: (
+                seen.append(self.plugin.dispatch('info', {'instance_id': 'card-b'})), done.set()))
+            worker.start()
+            self.assertTrue(done.wait(2), 'info blocked while the probe was running')
+            return INTRINSICS
+
+        self.probe.side_effect = probe
+        self.plugin.dispatch('start', {'instance_id': 'card-a', 'channel': 'depth'})
+        self.assertEqual(seen[0]['state'], 'running')
 
 
 if __name__ == '__main__':
