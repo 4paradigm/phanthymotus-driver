@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>T800 · 真彩色点云</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#0a1017;color:#e3ebf3;font:14px -apple-system,BlinkMacSystemFont,sans-serif;display:flex;flex-direction:column;height:100vh;height:100dvh}
+header,footer,nav{display:flex;align-items:center;gap:14px;flex-wrap:wrap;padding:15px 22px;background:#111b26}
+header{border-bottom:1px solid #263747}strong{font-size:19px}b{color:#60dec1;letter-spacing:2px}#status{margin-left:auto;color:#ffca77}
+main{flex:1;min-height:100px;position:relative}canvas{width:100%;height:100%;display:block;touch-action:none;cursor:grab}canvas:active{cursor:grabbing}
+nav{padding-block:10px;background:#0d1620}select,button{font:inherit;background:#1c2b3a;color:inherit;border:1px solid #344556;border-radius:7px;padding:7px 14px;cursor:pointer}
+button.on{color:#08221e;background:#79e4cb;border-color:#79e4cb}input{vertical-align:middle;accent-color:#79e4cb;width:100px}
+footer,small{color:#a0b4c7;font-size:12px}footer{justify-content:space-between}#info{font:13px ui-monospace,monospace;position:absolute;top:15px;left:20px;pointer-events:none;white-space:pre-line;line-height:1.8;color:#bdd0df;text-shadow:0 1px 3px black}
+#tip{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);color:#ffca77;text-align:center;pointer-events:none}
+</style>
+<header><b>T800</b><strong>真彩色点云</strong><small>ODIN2 · PointCloud2</small><span id="status">正在连接</span></header>
+<nav><select id="quality" aria-label="预览点数"><option value="6000">流畅 · 6 千点</option><option value="18000" selected>清晰 · 1.8 万点</option><option value="32000">精细 · 3.2 万点</option><option value="0">全量</option></select><button id="rgb" class="on">真实 RGB</button><button id="height">高度着色</button><button id="pause">暂停</button><button id="reset">重置视角</button><label>点大小 <input id="size" type="range" min="1" max="16" value="7"></label></nav>
+<main><canvas id="cloud"></canvas><div id="info"></div><div id="tip">等待第一帧点云…</div></main>
+<footer><span id="topic">camera_pointcloud</span><span>拖动旋转 · 双指滚动缩放 · Shift + 拖动平移</span></footer>
+<script>
+'use strict';
+const $=id=>document.getElementById(id), c=$('cloud'), gl=c.getContext('webgl2',{antialias:false});
+function fail(s){$('tip').textContent=s; $('status').textContent='无法显示'}
+if(!gl){fail('Safari 未能启动 WebGL 2，请检查浏览器图形设置');throw Error('WebGL2')}
+const prog=gl.createProgram();
+function shader(type,code){
+ const s=gl.createShader(type);gl.shaderSource(s,code);gl.compileShader(s);
+ if(!gl.getShaderParameter(s,gl.COMPILE_STATUS)){fail(gl.getShaderInfoLog(s));throw Error('shader')}
+ gl.attachShader(prog,s)
+}
+shader(gl.VERTEX_SHADER,`#version 300 es
+layout(location=0) in vec3 xyz;
+layout(location=1) in vec3 bgr;
+uniform vec3 center;
+uniform vec2 angle, pan, zr;
+uniform float dist, aspect, size;
+uniform bool heightMode;
+out vec3 col;
+void main(){
+ vec3 p=xyz-center;
+ float a=angle.x,b=angle.y;
+ float f=cos(a)*p.x+sin(a)*p.y;
+ float x=sin(a)*p.x-cos(a)*p.y;
+ float y=sin(b)*f+cos(b)*p.z;
+ float w=dist+cos(b)*f-sin(b)*p.z;
+ gl_Position=vec4((x+pan.x)*1.85/aspect,(y+pan.y)*1.85,w*1.0001-0.04,w);
+ gl_PointSize=size;
+ float t=clamp((xyz.z-zr.x)/max(0.001,zr.y-zr.x),0.,1.);
+ col=heightMode?clamp(abs(mod(vec3(0.,4.,2.)+t*4.7,6.)-3.)-1.,0.,1.):bgr.bgr;
+}`);
+shader(gl.FRAGMENT_SHADER,`#version 300 es
+precision highp float;
+in vec3 col;
+out vec4 frag;
+void main(){if(distance(gl_PointCoord,vec2(0.5))>0.5)discard;frag=vec4(col,1.);}`);
+gl.linkProgram(prog);if(!gl.getProgramParameter(prog,gl.LINK_STATUS)){fail(gl.getProgramInfoLog(prog));throw Error('link')}
+gl.useProgram(prog);gl.enable(gl.DEPTH_TEST);gl.clearColor(.043,.064,.09,1);
+gl.bindBuffer(gl.ARRAY_BUFFER,gl.createBuffer());
+gl.enableVertexAttribArray(0);gl.vertexAttribPointer(0,3,gl.FLOAT,false,16,0);
+gl.enableVertexAttribArray(1);gl.vertexAttribPointer(1,3,gl.UNSIGNED_BYTE,true,16,12);
+const u=k=>gl.getUniformLocation(prog,k);
+let yaw=0,pitch=0,px=0,py=0,d=5,center=null,zr=[0,1],count=0,seq=0,paused=false,height=false,last=null,drag=null;
+function fit(){
+ if(!last)return;
+ const v=new Float32Array(last),axes=[[],[],[]],step=4*Math.max(1,Math.floor(count/3000));
+ for(let i=0;i<v.length;i+=step)for(let j=0;j<3;j++)axes[j].push(v[i+j]);
+ const bounds=axes.map(a=>{a.sort((x,y)=>x-y);return [a[Math.floor(a.length*.02)],a[Math.floor(a.length*.98)]]});
+ center=bounds.map(([l,h])=>(l+h)/2);zr=bounds[2];
+ const widths=bounds.map(([l,h])=>h-l);
+ d=Math.max(.6,widths[0]*.5+1.30*Math.max(widths[1]*c.clientHeight/Math.max(1,c.clientWidth),widths[2]));
+ yaw=px=py=0;pitch=0;draw()
+}
+function draw(){
+ const r=Math.min(devicePixelRatio,2),w=Math.max(1,Math.round(c.clientWidth*r)),h=Math.max(1,Math.round(c.clientHeight*r));
+ if(c.width!==w||c.height!==h){c.width=w;c.height=h}
+ gl.viewport(0,0,w,h);gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);if(!center)return;
+ gl.uniform3fv(u('center'),center);gl.uniform2f(u('angle'),yaw,pitch);gl.uniform2f(u('pan'),px,py);
+ gl.uniform2fv(u('zr'),zr);gl.uniform1f(u('dist'),d);gl.uniform1f(u('aspect'),w/h);
+ gl.uniform1f(u('size'),Number($('size').value)*r);gl.uniform1i(u('heightMode'),height?1:0);
+ gl.drawArrays(gl.POINTS,0,count)
+}
+new ResizeObserver(draw).observe(c);
+c.onpointerdown=e=>{drag=[e.clientX,e.clientY];c.setPointerCapture(e.pointerId)};
+c.onlostpointercapture=c.onpointercancel=c.onpointerup=()=>drag=null;
+c.onpointermove=e=>{if(!drag)return;const x=e.clientX-drag[0],y=e.clientY-drag[1];drag=[e.clientX,e.clientY];
+ if(e.shiftKey){px+=x*d/c.clientHeight;py-=y*d/c.clientHeight}else{yaw+=x*.007;pitch=Math.max(-1.56,Math.min(1.56,pitch+y*.007))}draw()};
+c.addEventListener('wheel',e=>{e.preventDefault();d=Math.min(180,Math.max(.05,d*Math.exp(e.deltaY*.003)));draw()},{passive:false});
+$('reset').onclick=fit;$('size').oninput=draw;
+for(const id of ['height','rgb'])$(id).onclick=()=>{height=id==='height';$('height').classList.toggle('on',height);$('rgb').classList.toggle('on',!height);draw()};
+let times=[],prevFrame='',quality='18000';
+$('pause').onclick=()=>{paused=!paused;$('pause').textContent=paused?'继续':'暂停';times=[];if(paused)$('status').textContent='已暂停'};
+$('quality').onchange=()=>{quality=$('quality').value;seq=0;times=[]};
+function unpack(bytes,m){
+ if(!m.count)return bytes;
+ const n=m.count,src=new Uint8Array(bytes),v=new DataView(bytes);
+ const out=new Float32Array(n*4),b=new Uint8Array(out.buffer);
+ for(let k=0;k<3;k++){
+  for(let i=0;i<n;i++){
+   out[i*4+k]=m.origin[k]+m.scale[k]*v.getUint16(2*(k*n+i),true);
+   b[i*16+12+k]=src[(6+k)*n+i]
+  }
+ }
+ return out.buffer
+}
+function whites(buf){
+ const b=new Uint8Array(buf);let white=0;
+ for(let i=12;i<b.length;i+=16)if(b[i]>=245&&b[i+1]>=245&&b[i+2]>=245)white++;
+ return (white*1600/b.length).toFixed(1)
+}
+const token=location.hash.slice(1);
+window.addEventListener('hashchange',()=>location.reload());
+async function poll(){
+ if(paused||document.hidden){setTimeout(poll,400);return}
+ const mode=quality;
+ let delay=0;
+ const abort=new AbortController(),timer=setTimeout(()=>abort.abort(),5000);
+ try{
+ const res=await fetch('/frame?'+seq+'&'+mode,{headers:{Authorization:'Bearer '+token},cache:'no-store',signal:abort.signal});
+ if(res.status===403){delay=-1;fail('链接无效或已过期，请从卡片 status 获取新地址');return}
+ if(!res.ok)throw Error(res.status);
+ const buf=await res.arrayBuffer(),n=new DataView(buf).getUint32(0,true),m=JSON.parse(new TextDecoder().decode(new Uint8Array(buf,4,n)));
+ if(paused||mode!==quality)return;
+
+ $('topic').textContent=m.topic;
+ const bad=m.error||(m.age===null?'等待真彩色点云，请检查卡片是否运行':m.age>2?'源数据已中断，当前为最后一帧':'');
+ $('tip').textContent=bad;$('status').style.color=bad?'#ffca77':'#79e4cb';
+ if(buf.byteLength>4+n){
+ last=unpack(buf.slice(4+n),m);count=last.byteLength/16;
+ gl.bufferData(gl.ARRAY_BUFFER,new Uint8Array(last),gl.DYNAMIC_DRAW);
+ if(!center||prevFrame!==m.frame||m.seq<seq)fit();else draw();
+ seq=m.seq;prevFrame=m.frame;times.push(performance.now());
+ $('info').textContent=count.toLocaleString()+' / '+m.total.toLocaleString()+' 点  ·  '+m.frame+'  ·  近白 '+whites(last)+'%'+'\n源时间戳 '+m.stamp
+ }
+ times=times.filter(t=>performance.now()-t<2000);
+ $('status').textContent=bad?'等待数据':'源 '+m.hz+' Hz · 网页 '+(times.length>1?((times.length-1)*1000/(times.at(-1)-times[0])).toFixed(1):'–')+' FPS'
+ }catch(e){delay=800;if(!paused)fail('连接中断，请检查卡片和网络')}
+ finally{clearTimeout(timer);if(delay>=0)setTimeout(poll,paused?500:delay)}
+}
+poll();
+</script></html>

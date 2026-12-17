@@ -3083,7 +3083,7 @@ class DevicePluginContractTests(unittest.TestCase):
         self.assertEqual("running", health["state"])
         self.assertFalse(health["stale"])
 
-    def _fusion_fixture(self):
+    def _fusion_fixture(self, web=False):
         import camera_pointcloud as camera
 
         folder = tempfile.TemporaryDirectory()
@@ -3096,7 +3096,8 @@ cam_0: {image_width: 63, image_height: 63, cam_model: FishPoly,
         k2: 0, k3: 0, k4: 0, k5: 0, k6: 0, k7: 0}
 cam_0: {image_width: 126, image_height: 126, cam_model: FishPoly}
 """)
-        opts = {"mode": "fusion", "calibration": str(path)}
+        opts = {"mode": "fusion", "calibration": str(path),
+                "web": {"enabled": web, "port": 0}}
         config = dict(CONFIG, plugins={"camera_pointcloud": opts})
         plugin = camera.CameraPointCloudPlugin(config, "robot", self.ros)
         self.addCleanup(plugin.stop)
@@ -3113,7 +3114,7 @@ cam_0: {image_width: 126, image_height: 126, cam_model: FishPoly}
     def test_fusion_native_color_header_and_height_preview(self):
         import camera_pointcloud as camera
 
-        plugin, cloud, image = self._fusion_fixture()
+        plugin, cloud, image = self._fusion_fixture(web=True)
         self.assertTrue(plugin._subscription.topic.endswith("/cloud/raw"))
         self.assertTrue(plugin._image_subscription.topic.endswith("/camera0/raw"))
         with mock.patch.object(camera, "PointField", type("Field", (), {"FLOAT32": 7, "UINT32": 6})):
@@ -3135,6 +3136,12 @@ cam_0: {image_width: 126, image_height: 126, cam_model: FishPoly}
         preview = plugin._color_cloud_pub.messages[0]
         self.assertEqual((12, native.width), struct.unpack_from("<II", preview.data))
         self.assertEqual(-2, struct.unpack_from("<f", preview.data, 16)[0])
+        frame = plugin._viewer.frame(0, 0)
+        end = 4 + struct.unpack_from("<I", frame)[0]
+        meta = json.loads(frame[4:end])
+        self.assertEqual(native.width, meta["total"])
+        self.assertEqual(2, meta["origin"][2])
+        self.assertEqual([99, 45, 12], list(frame[end+6*native.width::native.width]))
 
     def test_fusion_rejects_unsynced_and_previous_generation(self):
         plugin, cloud, image = self._fusion_fixture()
@@ -3258,6 +3265,72 @@ cam_0: {image_width: 126, image_height: 126, cam_model: FishPoly}
             self.addCleanup(plugin.stop)
             self.assertEqual("passthrough", plugin.dispatch("start", {})["mode"])
             self.assertEqual("/manifold/ODIN2/device0/depth_cloud", plugin._subscription.topic)
+
+    def test_camera_web_native_rgb_and_restart(self):
+        from http.client import HTTPConnection
+        from urllib.parse import urlsplit
+        from camera_pointcloud import CameraPointCloudPlugin
+
+        options = {"web": {"enabled": True, "bind": "127.0.0.1", "port": 0}}
+        config = dict(CONFIG, plugins={"camera_pointcloud": options})
+        plugin = CameraPointCloudPlugin(config, "robot", self.ros)
+        self.addCleanup(plugin.stop)
+        url = urlsplit(plugin.dispatch("start", {})["viewer_url"])
+        self.assertEqual(url.geturl(), plugin.dispatch("start", {})["viewer_url"])
+        self.assertNotIn("viewer_url", plugin.dispatch("info", {}))
+
+        def get(address, path, token=""):
+            conn = HTTPConnection(address.hostname, address.port, timeout=3)
+            try:
+                conn.request("GET", path, headers={"Authorization": "Bearer " + token})
+                response = conn.getresponse()
+                return response.status, response.read()
+            finally:
+                conn.close()
+
+        self.assertIn(b"webgl2", get(url, "/")[1])
+        self.assertEqual(403, get(url, "/frame?0&0")[0])
+        ns = types.SimpleNamespace
+        msg = ns(header=ns(frame_id="odom", stamp=ns(sec=1, nanosec=2)),
+                 width=1, height=3, point_step=16, row_step=20, is_bigendian=True,
+                 fields=[ns(name=name, offset=i*4, datatype=7)
+                         for i, name in enumerate(("x", "y", "z", "rgba"))],
+                 data=b"".join(struct.pack(">fffI4x", x, 2, 3, color)
+                               for x, color in [(1, 0xff123456), (math.nan, 0), (4, 0xffabcdef)]))
+        plugin._on_cloud(msg)
+        code, buf = get(url, "/frame?0&0", url.fragment)
+        self.assertEqual(200, code)
+        end = 4 + struct.unpack_from("<I", buf)[0]
+        meta = json.loads(buf[4:end])
+        self.assertEqual([1, 2, 3], meta["origin"])
+        self.assertEqual(2, meta["total"])
+        self.assertEqual("1.000000002", meta["stamp"])
+        self.assertEqual(bytes.fromhex("56 ef 34 cd 12 ab"), buf[end+12:])
+        self.assertIs(msg, plugin._native_color_cloud_pub.messages[-1])
+        plugin.stop()
+        self.assertIsNone(plugin.dispatch("status", {})["viewer_url"])
+        options["web"]["port"] = url.port
+        newer = urlsplit(plugin.dispatch("start", {})["viewer_url"])
+        self.assertNotEqual(url.fragment, newer.fragment)
+        self.assertEqual(403, get(newer, "/frame?0&0", url.fragment)[0])
+        self.assertIsNone(plugin._viewer.latest)
+
+    def test_camera_web_port_error_does_not_block_fusion(self):
+        import camera_pointcloud as camera
+
+        plugin, cloud, image = self._fusion_fixture()
+        plugin.stop()
+        plugin._web_options = {"enabled": True}
+        with mock.patch.object(camera, "Viewer", side_effect=OSError("busy")):
+            self.assertEqual("busy", plugin.dispatch("start", {})["viewer_error"])
+        with mock.patch.object(camera, "PointField", type("Field", (), {"FLOAT32": 7, "UINT32": 6})):
+            plugin._subscription.callback(cloud)
+            plugin._image_subscription.callback(image)
+            deadline = time.monotonic() + 3
+            while not plugin._color_cloud_pub.messages and time.monotonic() < deadline:
+                time.sleep(0.01)
+        self.assertEqual(1, len(plugin._native_color_cloud_pub.messages))
+        self.assertEqual(1, len(plugin._color_cloud_pub.messages))
 
     def test_camera_pointcloud_negates_only_preview_z_and_preserves_native_xyzrgb(self):
         from camera_pointcloud import CameraPointCloudPlugin

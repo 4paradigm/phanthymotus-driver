@@ -16,6 +16,7 @@ from sensor_msgs.msg import PointCloud2, PointField
 from std_msgs.msg import UInt8MultiArray
 
 from camera_pointcloud_fusion import FusionProcess, image_data, xyz_data
+from camera_pointcloud_web import Viewer
 from control import sensor_tool
 
 
@@ -29,6 +30,8 @@ class CameraPointCloudPlugin:
             "vision_depth_cloud", "/manifold/ODIN2/device0/depth_cloud"
         )
         opts = config.get("plugins", {}).get(self._NAME, {})
+        self._web_options = opts.get("web", {})
+        self._viewer = self._web_error = None
         self._mode = os.getenv("T800_CAMERA_POINTCLOUD_MODE") or opts.get("mode", "passthrough")
         if self._mode not in ("fusion", "passthrough"):
             raise ValueError("Expected camera_pointcloud mode fusion or passthrough")
@@ -68,7 +71,7 @@ class CameraPointCloudPlugin:
     def get_tool(self) -> dict:
         return sensor_tool(
             self._NAME,
-            "T800-Odin2 彩色点云，保留原始坐标系。status 可查看原生 PointCloud2 输出及数据状态。",
+            "T800-Odin2 彩色点云，保留原始坐标系。start/status 返回真彩色网页地址 viewer_url、原生 PointCloud2 输出及数据状态。",
             self._color_cloud_topic,
             self._FORMAT,
         )
@@ -92,6 +95,7 @@ class CameraPointCloudPlugin:
                     )
                 if self._mode == "fusion":
                     self._start_fusion()
+                    self._start_web()
                     return
                 self._subscription = self._sub_node.create_subscription(
                     PointCloud2, self._source_topic, self._on_cloud, qos
@@ -99,6 +103,16 @@ class CameraPointCloudPlugin:
             if not self._running:
                 self._generation += 1
                 self._running = True
+                self._start_web()
+
+    def _start_web(self):
+        if self._web_options.get("enabled"):
+            try:
+                self._viewer = Viewer(self._web_options, self._native_color_cloud_topic)
+                self._web_error = None
+            except (OSError, ValueError, OverflowError, RuntimeError, TypeError) as exc:
+                # A busy port must never disable either ROS output.
+                self._web_error = str(exc)
 
     def _reset_metrics(self):
         self._started_at = time.monotonic()
@@ -246,6 +260,10 @@ class CameraPointCloudPlugin:
     def stop(self) -> None:
         with self._publish_gate, self._lock:
             self._running = False
+            if self._viewer is not None:
+                self._viewer.close()
+                self._viewer = None
+            self._web_error = None
             self._updated = None
             if self._mode == "fusion":
                 if self._child is not None:
@@ -279,6 +297,9 @@ class CameraPointCloudPlugin:
             else:
                 state = "running"
             return {
+                **({"viewer_url": self._viewer.url if self._viewer else None,
+                    "viewer_error": self._web_error}
+                   if action in ("start", "status", self._NAME) and self._web_options.get("enabled") else {}),
                 "state": state,
                 "age_sec": age,
                 "frames": self._frames,
@@ -319,9 +340,9 @@ class CameraPointCloudPlugin:
         endian = ">" if msg.is_bigendian else "<"
         xyz_names = ("x", "y", "z")
         dtype = np.dtype({
-            "names": xyz_names,
-            "formats": (endian + "f4",) * 3,
-            "offsets": offsets[:3],
+            "names": (*xyz_names, "rgb"),
+            "formats": (endian + "f4",) * 3 + (endian + "u4",),
+            "offsets": offsets,
             "itemsize": step,
         })
         cloud = np.ndarray(
@@ -332,6 +353,7 @@ class CameraPointCloudPlugin:
         )
         if not rows.size:
             return
+        valid_rows, valid_columns = rows, columns
         if rows.size > self._PREVIEW_POINTS:
             # Spread the full preview budget over valid points, including both ends.
             limit = self._PREVIEW_POINTS
@@ -365,3 +387,5 @@ class CameraPointCloudPlugin:
                     self._delta_ms = delta
                 self._frames += 1
                 self._updated = finished
+                if self._viewer is not None:
+                    self._viewer.update(self._frames, cloud, valid_rows, valid_columns, msg.header)
