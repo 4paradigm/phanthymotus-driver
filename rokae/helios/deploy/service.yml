@@ -23,6 +23,11 @@ rokae-helios:
   # opens a free /dev/capture-vi-channelN by path in the caller's mount namespace
   # when streaming starts, and the kernel picks N; without them no frames arrive.
   # No privileged mode, no extra capabilities, MKNOD stays dropped (cap_drop ALL).
+  # Audio: all ALSA devices (char major 116) for the AIUI USB mic array and the onboard
+  # codec playback/mixer, through the same read-only /dev bind: a `devices:` entry copies
+  # /dev/snd when the container is created, so a USB mic that enumerates later (card numbers
+  # change across reboots) would be missing until a restart. Devices are addressed by card
+  # name (plughw:CARD=...).
   device_cgroup_rules:
     - "c 81:26 rw"
     - "c 81:29 rw"
@@ -36,7 +41,10 @@ rokae-helios:
     - "c 81:46 rw"
     - "c 81:48 rw"
     - "c 504:* rw"
+    - "c 116:* rw"
   volumes:
+    # Teaching points and trajectories persist across upgrades.
+    - /opt/phanthy-motus/data/helios-arm-teach:/var/lib/helios-teach
     - /dev:/dev:ro
     - /opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro
     # The Orbbec SDK reads device properties from the udev database.

@@ -1,5 +1,85 @@
 # LinkerHand L20 Lite USB-RS485 driver
 
+## Continuous `hand_imitate` card
+
+Wire camera → pose (`hands:true`) → hand_imitate using **sensor/pose2d**, not data/json.
+The 59 points contain 17 body, 21 left-hand and 21 right-hand points. Configure
+each hand_imitate instance's `bound_side` when multiple hands are connected. hand_imitate does
+not start or reconfigure pose/Core. Canvas start subscribes but stays disarmed and returns the platform lifecycle state `ready` (with `armed: true`), not a custom state.
+Choose **Start** (`execute`) and `confirm_motion=true` to energize; **Pause**
+releases torque; **Resume** requires confirmation and a previously activated
+session. `stop` stops all hand_imitate instances. Keep the hardware-specific open/fist
+calibration, gains, gamma, thumb travel and speed settings for this installation.
+
+**Required extension:** `topic_in[].contract` and `info().input_contract` declare `motus.pose2d.timestamped/1`:
+persons and finite positive Unix **capture** seconds. A visible bound-hand slice gates **motion**, not energizing; generic pose2d without timestamps cannot activate hand_imitate.
+Transport remains sensor/pose2d for the existing pose card; Core is unchanged. Project start subscribes with torque off.
+Paused callbacks validate without submitting commands. Numeric safety settings reject booleans explicitly, so a YAML `true` cannot silently become `1`.
+Start/Resume refuses with visible `Input contract not ready` when the **contract** is wrong (no timestamp, or pose `hands` off so fewer than 59 points). A confirmed Start energizes **immediately**, whether or not the bound hand is visible at that instant; no position is commanded until a visible, valid bound-hand frame arrives. Momentary invisibility is reported in `hand_error` (including whether the other hand is visible, to catch a wrong `bound_side` or camera mirroring), and `info().energized` shows actual torque state. Accepted residual risk: with no visible hand there is no first command, so the shared sink's watchdog is not armed. The card's own timer releases torque after `watchdog_ms` (nominal 1000 ms; worst case ~1–1.5 s at the 0.5 s tick). During that window torque 100 holds the last posture without issuing joint commands, so fingers inside the hand can be pinched. Physical stop/pause is the primary mitigation. The input contract therefore does **not** guarantee a visible hand at the instant of energizing. `min_hand_visibility` (default 0.5) can be lowered for a weak/backlit camera.
+`info().input_error` reports missing/invalid/future/stale input; no receipt-time fallback. Show the hand before Start, fix input and retry. Paused samples never re-enable torque.
+
+ControlSink handles normalized-curl admission, freshness, arbitration and watchdog.
+Rate admission happens **before** submit: throttled frames do not advance sink
+state. After nonlinear mapping, actual positions are read and **all ten raw
+joints** are clamped to `max_step` relative to that read. This read is necessary:
+a normalized curl limit cannot guarantee raw-step limits. Fresh identical frames
+continue step-limited targets until reached; deadband does not strand them.
+Read/write failures release torque and stop streams. Values are protocol units,
+not angles or force. Explicit hand/gesture motion pauses **all** hand_imitate instances,
+including another side; the admission lock drains in-flight frames before release
+and blocks restart until explicit motion ends. Confirmed Resume is required.
+Watchdog hold auto-recovers on fresh admitted data. Five consecutive periods
+escalate to the shared sink's recoverable stand-down: torque is released, but the
+subscription, sink and slew baseline are retained, so the next fresh admitted
+frame resumes without rebuilding the card. Only explicit stop or an I/O failure
+tears streams down. Watchdog timing begins at the first admitted sample.
+### Why the deployed `watchdog_ms` is 1000
+
+1000 ms is a budget from nominal pose 12 fps (~83 ms/frame) plus the 0.25 s hand
+interval, with roughly 3x margin over ~0.35 s; it is **not a measured latency**.
+`info().obs_age_ms` reports signed capture-to-admission age (last/max/p99, latest
+200 admitted samples). Compare this on hardware and record any tuning; CI has
+no camera/pose engine. Rejected samples are not included in this statistic.
+
+Old observations over 500 ms are dropped; TTL=`max(200,max_obs_age_ms)` is separate
+from the torque-hold window. This base sink has no future-tolerance option, so
+hand_imitate rejects timestamps more than 50 ms ahead before submission and reports
+their signed age rather than clamping to zero. Rejected future frames cannot
+advance sink sequence or write positions. Pause validates input without commands or watchdog ticks;
+stop tears down streams; neither auto-resumes. The 0.5 s timer releases torque
+at roughly 1.0–1.5 s silence. After five consecutive periods the sink stands
+down in the same recoverable way: torque released, subscription retained, next
+fresh frame resumes. This is not a latch and does not require a card rebuild.
+Residual risk: grip force persists until release; physical stop remains primary.
+5000 ms is configurable only for a deployment that justifies it, not the default.
+Defaults: speed 110, multiplier 3.0, torque 100, max_hz 20, max_step 128,
+observation budget 500 ms, future tolerance 50 ms, watchdog 1000 ms.
+
+**110 is the base-setting cap, not a final safe-speed cap.** The current
+110 x 3.0 sends the four fingers at 255 and the thumb root/sway/roll at
+118/117/146. The operator requests this profile unchanged and the tests lock
+its exact vector, but that is a choice for this installation, not a
+certification that protocol value 255 is safe. No new safety measurement is
+claimed here: an uncalibrated installation must not infer safety from 255.
+
+### Dependency and image-size cost
+
+`pose2d_flexions.py` needs NumPy, so the image carries `numpy==1.26.4`, and
+that is not free: in `release.261207.2134373` the requirements layer is
+17,236,917 compressed bytes for pyserial plus NumPy, against 278,932,281
+compressed bytes of layers in total. Neither figure is a NumPy-only delta or
+an unpacked size. Scalar math would remove the dependency, but replacing the
+float32 norms, dot products and clipping can change the calibrated rounding,
+so a NumPy-free version needs its own numerical and hardware validation plus
+a maintainer decision on the image-size trade-off.
+
+### Config key
+
+The deployment key is the card name: `plugins.hand_imitate` in `config.yaml`,
+`hand_imitate` in `driver.yaml`, `hand_imitate.py` as the module. The open/fist
+calibration is anchored to the `hand` card's, so a recalibration is edited in
+one place and both cards follow it.
+
 This is the active PhanthyMotus driver for the L20 Lite connected through a
 USB-RS485 adapter. It uses Modbus RTU at 115200 baud, 8N1. The configured
 right-hand slave address is `0x27`; the left-hand address is `0x28`. The operator
@@ -14,7 +94,8 @@ low byte of a register. `main.py` uses `modbus_device.py` for the hand card.
 Configure `serial_port` and `side` in `config.yaml`. The driver never moves the
 hand on startup; only explicit MCP `hand` actions do. Every `open`, `close`,
 `reset` or `set_positions` request must include the boolean
-`confirm_motion: true`; missing, false or string values are rejected before
+`confirm_motion: true`; only the boolean `true` is accepted. Missing, false,
+numeric or any string value is rejected before
 opening the serial port. On the canvas, enter `true` in the confirmation field
 after checking that the hand and its surroundings are clear. State reads do
 not need motion confirmation. The lifecycle `stop` action remains available
@@ -125,8 +206,8 @@ the target. `reset` uses the calibrated open pose and always releases torque
 at the target. The former `hold_torque` parameter is no longer accepted;
 update saved canvas workflows that pass it. `stop` releases torque immediately.
 Invalid options are rejected before serial access. Every motion request must
-carry the boolean `confirm_motion=true` (not the string `"true"`); otherwise no
-motion is accepted. If the canvas preserves a previous true value, the operator
+carry an explicit confirmation: only the boolean `true`. `false`, `1`, `"true"`,
+`"True"` and any other value are rejected before serial access. If the canvas preserves a previous true value, the operator
 must still recheck that the hand and its surroundings are safe before running
 another motion. With automatic detection enabled, each motion action
 checks for the sole responding hand on the configured serial port before
@@ -161,10 +242,12 @@ unless `hold_torque=false`. Contact detection is inferred from position
 stall only: the gesture controller does not use the tactile stream, so
 these options do **not** guarantee an object will not be squeezed or dropped.
 
-The new gesture implementation lives in `gesture_device.py` and shares the
-existing driver's USB discovery and serial bus lock. The hand card's
-`modbus_device.py` implementation and its original configuration remain
-unchanged apart from loading this additional plugin. Run offline checks with
+The gesture implementation lives in `gesture_device.py` and shares the
+driver's USB discovery and serial bus lock. `modbus_device.py` is **not**
+unchanged: this PR adds the servo/hand_imitate plugin, external-connection
+registration so discovery sees other cards' serial handles, a shared explicit
+motion admission lock (`is_moving`), and boolean-only `confirm_motion`. These
+affect the existing hand and tactile paths as well. Run offline checks with
 `python3 -m pytest tests/test_linkerhand_l20_lite_gesture.py -q`; these checks
 do not move hardware.
 

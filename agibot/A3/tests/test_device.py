@@ -208,6 +208,7 @@ import yaml  # noqa: E402
 
 import device  # noqa: E402
 import main  # noqa: E402
+from skill_state import TOPIC as SKILL_STATE_TOPIC, SkillStateSubscriber, protobuf_payload  # noqa: E402
 from common.vendor_runtime import DriverBundle  # noqa: E402
 
 
@@ -246,12 +247,9 @@ FULL_PLUGINS = {
     "hand_control": {"enabled": True}, "head_control": {"enabled": True},
     "waist_control": {"enabled": True},
     "motion_play": {"enabled": True}, "tts": {"enabled": True},
-    "audio": {"enabled": True, "max_volume": 70},
     "mic": {"enabled": True}, "ext_mic": {"enabled": True},
-    "speaker": {"enabled": True},
-    "interaction": {"enabled": True},
+    "speaker": {"enabled": True, "max_volume": 70},
     "resources": {"enabled": True}, "face_play": {"enabled": True},
-    "skill_play": {"enabled": True},
     "controlled_spatial": {"enabled": True}, "spatial_map": {"enabled": True},
     "auto_charging": {"enabled": True},
 }
@@ -536,12 +534,32 @@ class ToolInventoryTests(unittest.TestCase):
         by_name = {d["name"]: d["type"] for d in tool_definitions(plugins)}
         expected_actuators = {
             "mc_mode", "loco", "arm_control", "hand_control", "head_control",
-            "waist_control", "motion_play", "tts", "audio", "interaction",
-            "face_play", "skill_play", "controlled_spatial", "spatial_map", "auto_charging",
+            "waist_control", "motion_play", "tts", "speaker",
+            "face_play", "controlled_spatial", "spatial_map", "auto_charging",
             "vision_capture",
         }
         for name in expected_actuators:
             self.assertEqual(by_name[name], "actuator", f"'{name}' must be an actuator tool")
+
+    def test_legacy_audio_config_sets_the_speaker_volume_limit(self):
+        # The legacy block carries the volume limit over, but not the card's own
+        # gate: an absent `plugins.speaker` means off, like every other card.
+        for speaker_config, expected_limit in (
+            ({}, None),
+            ({"speaker": {"enabled": True}}, 35),
+            ({"speaker": {"enabled": True, "max_volume": 45}}, 45),
+            ({"speaker": {"enabled": False}}, None),
+        ):
+            with self.subTest(speaker_config=speaker_config):
+                config = dict(BASE_CONFIG, plugins={
+                    "audio": {"enabled": True, "max_volume": 35}, **speaker_config,
+                })
+                plugins, _ = build_bundle_plugins(config)
+                self.assertNotIn("audio", plugins)
+                if expected_limit is None:
+                    self.assertNotIn("speaker", plugins)
+                else:
+                    self.assertEqual(plugins["speaker"].max_volume, expected_limit)
 
     def test_sensor_and_resource_tools_carry_expected_types(self):
         config = json.loads(json.dumps(BASE_CONFIG))
@@ -563,8 +581,6 @@ class ToolInventoryTests(unittest.TestCase):
         for name in ("battery", "estop"):
             plugin = find_plugin(plugins, name)
             self.assertFalse(plugin.has_stream, f"{name} must not claim a stream without the wheel")
-        skill_play = find_plugin(plugins, "skill_play")
-        self.assertFalse(skill_play.has_stream, "skill_play must not claim a stream without the wheel")
 
     def test_wrapper_command_cards_visible_without_ros2_plugin_proto(self):
         # Degraded startup path: the canvas still gets the complete card inventory;
@@ -586,7 +602,7 @@ class ToolInventoryTests(unittest.TestCase):
             self.assertTrue(nodes.face_play_pub is None)
             # non-wrapper cards all still present
             for name in ("mc_mode", "arm_control", "hand_control", "head_control",
-                         "motion_play", "tts", "skill_play"):
+                         "motion_play", "tts", "auto_charging"):
                 self.assertIn(name, names)
         finally:
             sys.modules.update(saved)
@@ -658,12 +674,13 @@ class ToolInventoryTests(unittest.TestCase):
         before the recording tap stamps it, so the mic gets its own serial group."""
         config = json.loads(json.dumps(BASE_CONFIG))
         config["plugins"] = FULL_PLUGINS
-        plugins, _ = build_bundle_plugins(config)
+        audio_msgs = types.SimpleNamespace(AudioCapture=FakeMsg, AudioPlayback=FakeMsg,
+                                          AudioChunk=FakeMsg)
+        with patch.dict(sys.modules, {"audio_msgs.msg": audio_msgs}):
+            plugins, _ = build_bundle_plugins(config)
         nodes = next(iter(plugins.values())).nodes
         node = nodes.media_robot or nodes.robot
         group = node.callback_groups.get("/audiohal/audio/capture")
-        if not nodes.audio_topics:
-            self.skipTest("audio_msgs not importable in this environment")
         self.assertIsNotNone(group)
         self.assertIs(group, nodes._audio_callback_group)
         self.assertIsNot(group, nodes._media_callback_group)
@@ -890,14 +907,15 @@ class StartStopLifecycleTests(unittest.TestCase):
                 f"{tool_name}'s start/stop must not publish to {topic}",
             )
 
-    def test_every_tool_handles_start_stop_without_side_effects(self):
+    def test_non_mic_tools_handle_start_stop_without_side_effects(self):
         config = json.loads(json.dumps(BASE_CONFIG))
         config["plugins"] = FULL_PLUGINS
         # fresh transport per run so nothing was recorded outside the lifecycle calls
         plugins, transport = build_bundle_plugins(config)
         nodes = next(iter(plugins.values())).nodes
         for name, plugin in plugins.items():
-            self._assert_inert(plugin, name, nodes)
+            if name not in ("mic", "ext_mic"):  # MicLifecycleTests covers source switching.
+                self._assert_inert(plugin, name, nodes)
         self.assertEqual(transport.calls, [], "start/stop must not issue any RPC")
 
         spatial_map = find_plugin(plugins, "spatial_map")
@@ -1185,6 +1203,176 @@ class VisionCaptureTests(unittest.TestCase):
         self.assertIsNone(nodes.latest_frames.age("camera_head_left_fisheye"))
 
 
+class MicLifecycleTests(unittest.TestCase):
+    def setUp(self):
+        config = json.loads(json.dumps(BASE_CONFIG))
+        config["plugins"] = {key: {"enabled": True} for key in ("mic", "ext_mic", "interaction")}
+        audio = types.SimpleNamespace(AudioCapture=FakeMsg, AudioPlayback=FakeMsg, AudioChunk=FakeMsg)
+        with patch.dict(sys.modules, {"audio_msgs.msg": audio}):
+            self.plugins, self.transport = build_bundle_plugins(config)
+        self.mic = self.plugins["mic"]
+        self.ext = self.plugins["ext_mic"]
+        self.nodes = self.mic.nodes
+        self.source = 0
+
+        def hal(url, service):
+            if service.endswith("/SetMicSourceRequest"):
+                self.source = self.transport.calls[-1][1]["mic_source"]
+            self.hal_frame()
+            return {"header": {"code": "0"}, "mic_source": self.source}
+
+        self.transport.handler = hal
+
+    def hal_frame(self, source=None):
+        # The live HDU keeps streaming the selected input; stand in for one frame.
+        source = self.source if source is None else source
+        self.nodes._note_source_frame(("mic", "ext_mic")[int(source)])
+
+    def test_boot_and_discovery_do_not_select_a_source(self):
+        self.assertNotIn("interaction", {d["name"] for d in tool_definitions(self.plugins)})
+        self.assertNotIn("interaction", load_driver_yaml_cards())
+        for card in (self.mic, self.ext):
+            card.start()
+            self.assertEqual(card.dispatch("info", {})["state"], "idle")
+        self.assertEqual(len(self.transport.calls), 1)
+        self.assertEqual(self.transport.calls[0][1], {"enable_voice": False})
+
+    def test_disabled_takeover_has_no_boot_rpc(self):
+        self.nodes.config["disable_builtin_voice"] = False
+        self.ext.start()
+        self.mic.start()
+        self.assertEqual(self.transport.calls, [])
+
+    def test_switch_release_retry_and_duplicate_start(self):
+        arg = {"instance_id": "a"}
+        self.assertEqual(self.ext.dispatch("start", arg)["state"], "running")
+        self.assertEqual(self.source, 1)
+        (url, body), = self.transport.calls_to("HalAudioService", "SetMicSourceRequest")
+        self.assertIn("10.42.10.10:56666", url)
+        self.assertEqual(body["mic_source"], 1)
+        count = len(self.transport.calls)
+        self.ext.dispatch("start", arg)
+        self.ext.dispatch("stop", {"instance_id": "stale"})
+        self.mic.dispatch("stop", {})
+        self.assertEqual(self.mic.dispatch("start", {}),
+                         {"state": "error", "message": "不能同时启用内外置麦"})
+        self.assertEqual(len(self.transport.calls), count)
+        self.ext.dispatch("stop", arg)
+        self.assertEqual(self.mic.dispatch("start", {})["state"], "running")
+        self.assertEqual(self.source, 0)
+        self.mic.stop()
+        self.assertEqual(self.ext.dispatch("start", {})["state"], "running")
+
+    def test_already_selected_and_multiple_instances(self):
+        for name in ("a", "b"):
+            self.assertEqual(self.mic.dispatch("start", {"instance_id": name})["state"], "running")
+        self.assertFalse(self.transport.calls_to("HalAudioService", "SetMicSourceRequest"))
+        self.mic.dispatch("stop", {"instance_id": "a"})
+        self.assertEqual(self.mic.dispatch("info", {"instance_id": "a"})["state"], "idle")
+        self.assertEqual(self.mic.dispatch("info", {"instance_id": "b"})["state"], "running")
+        self.assertEqual(self.ext.dispatch("start", {})["state"], "error")
+        self.mic.dispatch("stop", {"instance_id": "b"})
+        self.assertEqual(self.ext.dispatch("start", {})["state"], "running")
+
+    def test_wrapped_source_and_missing_source(self):
+        self.transport.handler = lambda *_: (self.hal_frame(1), {"data": {"mic_source": "1"}})[1]
+        self.assertEqual(self.ext.dispatch("start", {})["state"], "running")
+        self.ext.dispatch("stop", {})
+        self.transport.handler = lambda *_: {"header": {"code": "0"}}
+        self.assertEqual(self.ext.dispatch("start", {})["state"], "error")
+
+    def test_ext_mic_without_usb_receiver_fails_and_restores_source(self):
+        # The HDU reads back mic_source=1 with no receiver attached, but the
+        # stream keeps the array layout. ext_mic must not claim to run then.
+        self.nodes._source_detect_s = 0.05
+        self.hal_frame = lambda source=None: self.nodes._note_source_frame("mic")
+        result = self.ext.dispatch("start", {"instance_id": "a"})
+        self.assertEqual(result["state"], "error")
+        self.assertIn("未检测到外置麦克风", result["message"])
+        self.assertFalse(result["detected"])
+        sets = [body["mic_source"] for _, body in
+                self.transport.calls_to("HalAudioService", "SetMicSourceRequest")]
+        self.assertEqual(sets, [1, 0])  # switched, then put back for whoever had it
+        self.assertEqual(self.source, 0)
+        self.assertEqual(self.ext.dispatch("info", {})["state"], "idle")
+        self.assertIsNone(self.nodes._mic_key)
+        self.assertEqual(self.mic.dispatch("start", {})["state"], "running")
+
+    def test_info_reports_whether_the_microphone_is_streaming(self):
+        self.assertFalse(self.ext.dispatch("info", {})["detected"])
+        self.assertEqual(self.ext.dispatch("start", {})["state"], "running")
+        self.assertTrue(self.ext.dispatch("info", {})["detected"])
+
+    def test_capture_frames_mark_their_layout_as_detected(self):
+        n = self.nodes
+        info = types.SimpleNamespace(channels=2, sample_rate=16000, sample_format="S16LE", coding_format="PCM")
+        msg = types.SimpleNamespace(mic_channels=1, ref_channels=1, info=info, data=bytes(64))
+        with patch.object(n, "_queue_audio_payload"):
+            n._publish_audio(msg)
+        self.assertTrue(n.source_detected("ext_mic"))
+        self.assertFalse(n.source_detected("mic"))
+
+    def test_concurrent_starts_have_one_owner(self):
+        barrier = threading.Barrier(2)
+        results = {}
+
+        def attempt(card):
+            barrier.wait(timeout=2)
+            results[card.key] = card.dispatch("start", {})
+
+        threads = [threading.Thread(target=attempt, args=(c,)) for c in (self.mic, self.ext)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(3)
+        self.assertCountEqual([r["state"] for r in results.values()], ["running", "error"])
+        self.assertEqual(results[("mic", "ext_mic")[self.source]]["state"], "running")
+        self.assertIn({"state": "error", "message": "不能同时启用内外置麦"}, results.values())
+
+    def test_rejection_or_failed_readback_never_claims_mic(self):
+        with patch.object(self.nodes.rpc, "set_mic_source", side_effect=RuntimeError("offline")):
+            self.assertIn("offline", self.ext.dispatch("start", {})["message"])
+        with patch.object(self.nodes.rpc, "set_mic_source", return_value={}):
+            self.assertEqual(self.ext.dispatch("start", {})["state"], "error")
+        self.assertEqual(self.mic.dispatch("start", {})["state"], "running")
+
+    def test_only_live_session_publishes_and_info_matches_card(self):
+        n = self.nodes
+        n._audio_threads.update(mic=object(), ext_mic=object())
+        pub = n._audio_publishers["ext_mic"]
+        for value in (1, 2):
+            self.ext.dispatch("start", {})
+            info = self.ext.dispatch("info", {})
+            self.assertEqual(info["topic_out"], self.ext.get_tool()["topic_out"])
+            n._queue_audio_payload(pub, "ext_mic", bytes([value]) * 1024)
+            n._queue_audio_payload(n._audio_publishers["mic"], "mic", bytes(1024))
+            if value == 1:
+                self.ext.dispatch("stop", {})
+        self.assertTrue(n._audio_queues["mic"].empty())
+        q = n._audio_queues["ext_mic"]
+        with patch.object(q, "get", side_effect=[q.get_nowait(), q.get_nowait()]):
+            with self.assertRaises(StopIteration):
+                n._audio_pump("ext_mic")
+        (output,) = pub.published
+        self.assertEqual(bytes(output.data), bytes([2]) * 1024)
+
+    def test_stop_drops_partial_frames_and_preserves_recording(self):
+        n = self.nodes
+        tap = n.register_audio_tap()
+        n._audio_threads.update(mic=object(), ext_mic=object())
+        for stamp, card in enumerate((self.mic, self.ext, self.mic), 1):
+            frame = bytes([stamp]) * 256
+            card.dispatch("start", {})
+            n._queue_audio_payload(object(), card.key, frame, stamp)
+            self.assertEqual(tap.get_nowait(), (stamp, frame))
+            self.assertEqual(n._audio_buffers[card.key], frame)
+            card.dispatch("stop", {})
+            n._queue_audio_payload(object(), card.key, frame, stamp)
+            self.assertEqual(tap.get_nowait(), (stamp, frame))
+            self.assertFalse(n._audio_buffers[card.key])
+        n.unregister_audio_tap(tap)
+
+
 class AudioTapTests(unittest.TestCase):
     """The recorder's in-process tap delivers paced PCM and unregisters cleanly."""
 
@@ -1231,6 +1419,231 @@ class AudioTapTests(unittest.TestCase):
 # ---------------------------------------------------------------------------
 # RPC payload / publisher dispatch tests
 # ---------------------------------------------------------------------------
+
+class SpeakerVolumeTests(unittest.TestCase):
+    def setUp(self):
+        self.transport = RecordingTransport()
+        self.rpc = device.A3Rpc(BASE_CONFIG, self.transport)
+        plugin = device.SpeakerPlugin(types.SimpleNamespace(rpc=self.rpc), max_volume=40)
+        self.bundle = DriverBundle([plugin])
+
+    def call(self, action, **args):
+        return self.bundle.dispatch("speaker", {"action": action, **args})
+
+    def volume_state(self, **fields):
+        self.transport.responses["HalAudioService/GetAudioVolume"] = fields
+
+    def test_repeated_mute_then_unmute_restores_original_level(self):
+        self.volume_state(audio_volume=23, is_mute=False)
+        # SetAudioVolume's documented success reply has is_success=false.
+        self.transport.responses["HalAudioService/SetAudioVolume"] = {
+            "header": {"code": "0"}, "is_success": False}
+        self.assertIs(self.call("mute")["is_mute"], True)
+        self.volume_state(isMute=True)  # protobuf omits a zero audio_volume
+        self.call("mute")
+        self.assertEqual(self.call("unmute")["audio_volume"], 23)
+        self.volume_state(audioVolume=17)  # e.g. a later panel adjustment
+        self.assertEqual(self.call("unmute"), self.call("get_volume"))
+        writes = self.transport.calls_to("HalAudioService", "SetAudioVolume")
+        self.assertEqual([body for _, body in writes], [
+            {"audio_volume": level, "is_mute": muted, "type": "SPEAKRE_BUILT_IN"}
+            for level, muted in [(0, True), (0, True), (23, False)]])
+
+    def test_repeated_mute_keeps_first_snapshot_even_if_muted_level_is_nonzero(self):
+        for original_level in (0, 23):
+            with self.subTest(original_level=original_level):
+                self.volume_state(audio_volume=original_level, is_mute=False)
+                self.call("mute")
+                self.volume_state(audio_volume=11, is_mute=True)
+                self.call("mute")
+                self.assertEqual(self.call("unmute")["audio_volume"], original_level)
+
+    def test_default_protobuf_volume_is_unmuted_zero(self):
+        # AimDK VolumeResponse omits default scalars from protobuf JSON.
+        self.volume_state(header={})
+        self.assertEqual(self.call("unmute"), {"header": {}})
+        self.assertFalse(self.transport.calls_to("HalAudioService", "SetAudioVolume"))
+        self.transport.responses["HalAudioService/SetAudioVolume"] = {}
+        self.assertEqual(self.call("set_volume", volume=0)["confirmed_by"], "GetAudioVolume")
+        for bad in ({}, {"header": {}, "error": "unrelated reply"}, {"type": False}):
+            with self.subTest(reply=bad):
+                self.volume_state(**bad)
+                with self.assertRaises(device.RpcError):
+                    self.call("set_volume", volume=0)
+
+    def test_unmute_without_a_snapshot_restores_the_configured_ceiling(self):
+        # `_restore_volume` is in memory only, so a driver restart while muted
+        # loses it. A level the device still reports is honoured (an outside mute
+        # kept it); a reported 0 is this card's own mute, and honouring that would
+        # unmute into silence and report success -- so the ceiling wins there.
+        for reported, expected in ((0, 40), (15, 15), (95, 40)):
+            with self.subTest(reported=reported):
+                self.volume_state(audio_volume=reported, is_mute=True)
+                self.assertEqual(self.call("unmute")["audio_volume"], expected)
+        # With a snapshot, the saved level wins and the cap still applies.
+        self.volume_state(audio_volume=86, is_mute=False)
+        self.call("mute")
+        self.volume_state(audio_volume=0, is_mute=True)
+        self.assertEqual(self.call("unmute")["audio_volume"], 40)
+        self.volume_state(audio_volume=31, is_mute=False)
+        self.call("mute")
+        self.volume_state(audio_volume=0, is_mute=True)
+        self.assertEqual(self.call("unmute")["audio_volume"], 31)
+
+    def test_set_volume_forgets_old_restore_level_only_on_success(self):
+        self.volume_state(audio_volume=18)
+        self.call("mute")
+        self.volume_state(is_mute=True)
+        self.transport.responses["HalAudioService/SetAudioVolume"] = {"header": {"code": 2, "msg": "busy"}}
+        with self.assertRaisesRegex(device.RpcError, "busy"):
+            self.call("set_volume", volume=27)
+        del self.transport.responses["HalAudioService/SetAudioVolume"]
+        self.assertEqual(self.call("unmute")["audio_volume"], 18)
+        self.volume_state(audio_volume=18)
+        self.call("mute")
+        self.call("set_volume", volume="27")
+        self.volume_state(is_mute=True)  # a new mute outside this driver
+        # It reported no level, so the configured ceiling is the only audible
+        # answer; a mute that kept its level is honoured instead.
+        self.assertEqual(self.call("unmute")["audio_volume"], 40)
+        self.volume_state(audio_volume=22, is_mute=True)
+        self.assertEqual(self.call("unmute")["audio_volume"], 22)
+
+    def test_unavailable_snapshot_still_allows_mute(self):
+        self.volume_state(header={"code": 5, "msg": "query unavailable"})
+        self.assertEqual(self.call("mute")["audio_volume"], 0)
+        with self.assertRaisesRegex(device.RpcError, "GetAudioVolume"):
+            self.call("unmute")
+        self.assertEqual(len(self.transport.calls_to("HalAudioService", "SetAudioVolume")), 1)
+
+    def test_invalid_volume_never_writes(self):
+        for args in ({}, {"volume": True}, {"volume": 2.5}, {"volume": -1}, {"volume": 41}):
+            with self.subTest(args=args), self.assertRaisesRegex(ValueError, "volume"):
+                self.call("set_volume", **args)
+        self.assertFalse(self.transport.calls)
+
+    def test_speaker_does_not_list_files_it_cannot_play(self):
+        # `list` belongs to `tts`, which is what plays those files (see
+        # test_resource_list_actions_per_play_card) -- the speaker card only
+        # takes a PCM stream.
+        with self.assertRaisesRegex(ValueError, "speaker: unknown action"):
+            self.call("list")
+        self.assertEqual(self.transport.calls, [])
+
+    def test_canvas_exposes_stream_input_and_volume_actions(self):
+        tool, = self.bundle.get_all_tools()
+        self.assertEqual(tool["name"], "speaker")
+        self.assertEqual(tool["topic_in"], [{"format": "audio/pcm-16k"}])
+        schema = tool["inputSchema"]
+        actions = {"get_volume", "set_volume", "mute", "unmute"}
+        self.assertEqual(set(schema["properties"]["action"]["enum"]), actions)
+        self.assertEqual(set(schema["x-action-params"]), actions)
+        self.assertEqual(set(schema["properties"]), {"action", "input_topic", "volume"})
+        self.assertEqual(schema["x-action-params"]["set_volume"]["params"], ["volume"])
+
+    def test_old_audio_tool_and_stop_play_are_unavailable(self):
+        for action in ("play", "stop_play", "set_volume"):
+            self.assertIsNone(self.bundle.dispatch("audio", {"action": action}))
+        with self.assertRaisesRegex(ValueError, "speaker: unknown action"):
+            self.call("stop_play")
+        self.assertEqual(self.transport.calls, [])
+
+    @staticmethod
+    def http_reply(status, body):
+        from requests import Response
+        reply = Response()
+        reply.status_code = status
+        reply._content = body
+        return reply
+
+    def test_empty_volume_write_is_verified_once_without_replaying(self):
+        self.rpc.transport = None
+        for status, body in ((200, b" \n"), (204, b"")):
+            replies = [self.http_reply(200, b'{"audio_volume":22}'), self.http_reply(status, body),
+                       self.http_reply(200, b'{"isMute":true}')]
+            with self.subTest(status=status), patch("requests.post", side_effect=replies) as post:
+                result = self.call("mute")
+                self.assertEqual(result["confirmed_by"], "GetAudioVolume")
+                self.assertEqual([call.args[0].rsplit("/", 1)[1] for call in post.call_args_list],
+                                 ["GetAudioVolume", "SetAudioVolume", "GetAudioVolume"])
+
+    def test_empty_ack_cannot_hide_a_failed_or_unrelated_readback(self):
+        self.rpc.transport = None
+        for readback in (b'{"audio_volume":5}', b'{"audio_volume":28,"type":"SPEAKER_BLUETOOTH"}',
+                         b'{"error":"unavailable","data":{"audio_volume":28}}',
+                         b'{"header":{"code":"0"}}', b"", b"not JSON"):
+            replies = [self.http_reply(204, b""), self.http_reply(200, readback)]
+            with self.subTest(readback=readback), patch("requests.post", side_effect=replies) as post:
+                with self.assertRaisesRegex(device.RpcError, "SetAudioVolume.*HTTP 204.*GetAudioVolume"):
+                    self.call("set_volume", volume=28)
+                self.assertEqual(post.call_count, 2)
+
+    def test_http_diagnostics_preserve_endpoint_and_status(self):
+        self.rpc.transport = None
+        for status, body, message in ((400, b"invalid enum", "HTTP 400.*invalid enum"),
+                                      (503, b'{"header":{"code":"0"}}', "HTTP 503"),
+                                      (200, b"<html>wrong service</html>", "HTTP 200.*expected JSON")):
+            with self.subTest(status=status), patch("requests.post", return_value=self.http_reply(status, body)) as post:
+                with self.assertRaisesRegex(device.RpcError, "56666/rpc/.*SetAudioVolume.*" + message):
+                    self.call("set_volume", volume=28)
+                post.assert_called_once()
+        for body in (b'{"error":"unknown method"}', b'{"header":{},"error":"unknown method"}'):
+            with self.subTest(body=body), patch("requests.post", return_value=self.http_reply(200, body)) as post:
+                with self.assertRaisesRegex(device.RpcError, "SetAudioVolume.*unknown method"):
+                    self.call("set_volume", volume=28)
+                post.assert_called_once()
+
+
+class RpcHttpClassificationTests(unittest.TestCase):
+    """Every RPC gets the same diagnosis, not just the audio ones.
+
+    The field report behind this ("Expecting value: line 1 column 1") was
+    `requests`' JSON decoder reacting to an empty 2xx body. The volume write is
+    where it was noticed; the other RPCs post to the same vendor HTTP layer, so
+    the classification belongs in `RpcClient.call`, not at the call site.
+    """
+
+    def setUp(self):
+        self.rpc = device.A3Rpc(BASE_CONFIG, None)
+
+    @staticmethod
+    def reply(status, body):
+        from requests import Response
+        reply = Response()
+        reply.status_code = status
+        reply._content = body
+        return reply
+
+    def test_non_audio_rpcs_report_the_endpoint_and_status(self):
+        calls = {
+            "GetResourceList": lambda: self.rpc.list_resources("motion"),
+            "GetAction": lambda: self.rpc.get_action(),
+            "PlayTTS": lambda: self.rpc.play_tts("hello"),
+        }
+        cases = ((502, b"<html>bad gateway</html>", "HTTP 502.*bad gateway"),
+                 (200, b"", "HTTP 200.*empty response"),
+                 (200, b"not json", "HTTP 200.*expected JSON"),
+                 (200, b"[1, 2]", "expected a JSON object"))
+        for method, call in calls.items():
+            for status, body, message in cases:
+                with self.subTest(method=method, status=status):
+                    with patch("requests.post", return_value=self.reply(status, body)):
+                        with self.assertRaisesRegex(device.RpcError, f"{method}.*{message}"):
+                            call()
+
+    def test_a_transport_failure_is_not_a_vendor_rejection(self):
+        import requests
+        with patch("requests.post", side_effect=requests.ConnectionError("MDU unreachable")):
+            with self.assertRaisesRegex(device.RpcTransportError, "GetAction.*MDU unreachable"):
+                self.rpc.get_action()
+        # A rejection is final and stays a plain RpcError, so callers that retry
+        # or report "may already have taken effect" can tell the two apart.
+        with patch("requests.post", return_value=self.reply(200, b'{"header":{"code":"7"}}')):
+            with self.assertRaises(device.RpcError) as caught:
+                self.rpc.get_action()
+        self.assertNotIsInstance(caught.exception, device.RpcTransportError)
+        self.assertEqual(caught.exception.code, "7")
+
 
 class CommandEncodingTests(unittest.TestCase):
     def setUp(self):
@@ -2470,8 +2883,7 @@ class RpcDispatchTests(unittest.TestCase):
         self.assertEqual(msg.name, [f"left_hand_joint_{index}" for index in range(6)])
         self.assertEqual(msg.position, [0] * 6)
 
-    # -- HDU RPCs: tts (absorbs media_play) / audio (absorbs audio_play+volume) /
-    #    interaction (absorbs mic_source) / resources --
+    # -- HDU RPCs: TTS/media playback, audio volume, microphone selection, resources --
 
     def test_tts_speak_posts_to_hdu_59301(self):
         tts = find_plugin(self.plugins, "tts")
@@ -2856,54 +3268,32 @@ class RpcDispatchTests(unittest.TestCase):
         self.assertIn("10.42.10.10:59301", url)
         self.assertEqual(body["file_name"], "welcome.mp3")
 
-    def test_audio_play_posts_play_file(self):
-        audio = find_plugin(self.plugins, "audio")
-        audio.dispatch("play", {"file_name": "ding.wav"})
-        (url, body), = self.transport.calls_to("HalAudioService", "PlayFile")
-        self.assertIn("10.42.10.10:56666", url)
-        self.assertEqual(body["file_name"], "ding.wav")
-
-    def test_audio_volume_clamped_to_hard_max(self):
-        audio = find_plugin(self.plugins, "audio")
+    def test_speaker_volume_respects_the_hard_max(self):
+        speaker = find_plugin(self.plugins, "speaker")
         with self.assertRaises(ValueError):
-            audio.dispatch("set_volume", {"volume": 85})
-        audio.dispatch("set_volume", {"volume": 70})
+            speaker.dispatch("set_volume", {"volume": 85})
+        speaker.dispatch("set_volume", {"volume": 70})
         (url, body), = self.transport.calls_to("HalAudioService", "SetAudioVolume")
         self.assertIn("10.42.10.10:56666", url)
         self.assertEqual(body["audio_volume"], 70)
-        self.assertEqual(body["type"], "SPEAKER_BUILT_IN")
-
-    def test_interaction_mic_external(self):
-        interaction = find_plugin(self.plugins, "interaction")
-        interaction.dispatch("mic_external", {})
-        (url, body), = self.transport.calls_to("HalAudioService", "SetMicSourceRequest")
-        # :59301 returned 404 with an empty body; the service lives on :56666.
-        self.assertIn("10.42.10.10:56666", url)
-        self.assertEqual(body["mic_source"], 1)
-
-    def test_interaction_mode_set(self):
-        interaction = find_plugin(self.plugins, "interaction")
-        interaction.dispatch("mode_only_voice", {})
-        (url, body), = self.transport.calls_to("AgentControlService", "SetAgentPropertiesRequest")
-        self.assertEqual(body["contents"]["properties"]["2"], "only_voice")
+        self.assertEqual(body["type"], "SPEAKRE_BUILT_IN")
 
     def test_resource_list_actions_per_play_card(self):
         # resource_list card dissolved: each play card exposes its own GetResourceList
         # query as a `list` action (ResourceService @ HDU :51049).
-        self.transport.responses["ResourceService"] = {"data": {"resources": ["握手"]}}
         cases = [
             (find_plugin(self.plugins, "face_play"), "list", "RESOURCE_TYPE_EMOTICON"),
-            (find_plugin(self.plugins, "audio"), "list", "RESOURCE_TYPE_AUDIO"),
-            (find_plugin(self.plugins, "skill_play"), "list", "RESOURCE_TYPE_SKILL"),
-            (find_plugin(self.plugins, "skill_play"), "list_offring_work", "RESOURCE_TYPE_OFFRING_WORK"),
+            (find_plugin(self.plugins, "tts"), "list", "RESOURCE_TYPE_AUDIO"),
         ]
-        for plugin, action, expected_type in cases:
-            result = plugin.dispatch(action, {})
-            self.assertEqual(result["resources"], ["握手"])
-            (url, body), = self.transport.calls_to("ResourceService", "GetResourceList")
-            self.assertIn("10.42.10.10:51049", url)
-            self.assertEqual(body["resource_type"], expected_type)
-            self.transport.calls.clear()
+        for reply in ({"resources": ["握手"]}, {"data": {"resources": ["握手"]}}):
+            self.transport.responses["ResourceService"] = reply
+            for plugin, action, expected_type in cases:
+                result = plugin.dispatch(action, {})
+                self.assertEqual(result["resources"], ["握手"])
+                (url, body), = self.transport.calls_to("ResourceService", "GetResourceList")
+                self.assertIn("10.42.10.10:51049", url)
+                self.assertEqual(body["resource_type"], expected_type)
+                self.transport.calls.clear()
 
     # -- MDU motion_play / arm_compliance --
 
@@ -3041,10 +3431,8 @@ class RpcDispatchTests(unittest.TestCase):
             "waist_control": "waist",
             "motion_play": ["base", "arm_l", "arm_r", "hand_l", "hand_r", "waist", "head"],
             "tts": "mouth",
-            "audio": "mouth",
-            "interaction": "mouth",
+            "speaker": "mouth",
             "face_play": "head",
-            "skill_play": ["base", "arm_l", "arm_r", "hand_l", "hand_r", "waist", "head"],
             "controlled_spatial": "base",
             "auto_charging": "base",
         }
@@ -4028,12 +4416,264 @@ class RpcDispatchTests(unittest.TestCase):
                 self.assertEqual(result["waypoint_id"], original["waypoint_id"])
             self.assertEqual(waypoints(spatial, {})["waypoints"], [])
 
+    def test_auto_charging_exposes_read_only_state_query(self):
+        charging = find_plugin(self.plugins, "auto_charging")
+        schema = charging.get_tool()["inputSchema"]
+        self.assertEqual(schema["properties"]["action"]["enum"], ["charge_start", "charge_stop", "reset", "state"])
+        self.assertEqual(schema["x-resource"], "base")
+        self.assertEqual(schema["x-completion"]["actions"], ["charge_start", "charge_stop"])
+        self.assertEqual(schema["x-hooks"]["on_interrupt_motion"]["action"], "interrupt_charge")
+        self.assertEqual(charging.dispatch("state", {}), {"state": "unknown"})
+        self._charging_status("Navigating")
+        self.assertEqual(charging.dispatch("state", {}), {"auto_charging": "AutoChargingState_Navigating"})
+        self.nodes._skill_status_received_at -= 6
+        self.assertEqual(charging.dispatch("state", {}), {"state": "unknown"})
+        self.assertEqual(self.transport.calls, [])
+
+    def _charging_status(self, state):
+        with self.nodes.lock:
+            self.nodes.values["skill_status"] = {"auto_charging": f"AutoChargingState_{state}"}
+            self.nodes._skill_status_received_at = time.monotonic()
+
     def test_auto_charging_start(self):
         charging = find_plugin(self.plugins, "auto_charging")
-        charging.dispatch("charge_start", {})
+        charging._POLL_INTERVAL_S = 0.005
+        self._charging_status("Idle")
+        done = threading.Event()
+        with patch.object(device, "_acp_notify", side_effect=lambda *_: done.set()) as notify:
+            result = charging.dispatch("charge_start", {})
+            self.assertTrue(result["action_id"].startswith("auto_charging_"))
+            self._charging_status("PlugSuccess")
+            self.assertFalse(done.wait(0.03))
+            self._charging_status("Charging")
+            self.assertTrue(done.wait(1))
+            notify.assert_called_once_with(result["action_id"], "completed", {
+                "action": "charge_start", "auto_charging": "AutoChargingState_Charging"}, "auto_charging")
         (url, body), = self.transport.calls_to("SkillPilotService", "AutoCharging")
+        self.assertEqual(url, "http://10.42.10.12:52893/rpc/aimdk.protocol.SkillPilotService/AutoCharging")
         self.assertEqual(body["command"], "AutoChargingCommand_START")
         self.assertEqual(body["trigger"], "AutoChargingTrigger_AGENT")
+        self.assertIn("timestamp", body["header"])
+
+    def test_auto_charging_start_reports_a_lost_response_as_unconfirmed(self):
+        # The MDU may have started moving, so this is not a rejection. It used to
+        # arrive as `requests`' bare ValueError; `RpcClient.call` now classifies
+        # it as RpcTransportError, and this path has to keep treating it the same.
+        charging = find_plugin(self.plugins, "auto_charging")
+        charging._POLL_INTERVAL_S = 0.005
+        self._charging_status("Idle")
+        fallback = RecordingTransport(dict(self.transport.responses))
+
+        def handler(url, service):
+            if service.startswith("SkillPilotService/AutoCharging"):
+                raise device.EmptyRpcResponse(f"{url}: HTTP 200, empty response")
+            return fallback(url, {}, None)
+        self.transport.handler = handler
+        done = threading.Event()
+        with patch.object(device, "_acp_notify", side_effect=lambda *_: done.set()):
+            result = charging.dispatch("charge_start", {})
+            self.assertEqual(result["state"], "start_unconfirmed")
+            self.assertIn("empty response", result["reason"])
+            self.assertTrue(result["action_id"].startswith("auto_charging_"))
+            # Let the tracked action finish so its watcher thread does not outlive
+            # the test and keep polling the shared transport.
+            self._charging_status("Charging")
+            self.assertTrue(done.wait(1))
+
+    def test_auto_charging_stop_waits_for_skillpilot_then_cancels_once(self):
+        charging = find_plugin(self.plugins, "auto_charging")
+        charging._POLL_INTERVAL_S = 0.005
+        self._charging_status("Idle")
+        done = threading.Event()
+        with patch.object(device, "_acp_notify", side_effect=lambda *_: done.set()) as notify:
+            start = charging.dispatch("charge_start", {})
+            self._charging_status("Plugging")
+            self.assertNotIn("action_id", charging.dispatch("charge_stop", {}))
+            self.assertEqual(charging.dispatch("interrupt_charge", {}), {"state": "stopping"})
+            self._charging_status("Charging")
+            self.assertFalse(done.wait(0.03))
+            self._charging_status("Finished")
+            self.assertTrue(done.wait(1))
+            self.assertEqual(charging.dispatch("interrupt_charge", {}), {"state": "idle"})
+            notify.assert_called_once_with(start["action_id"], "cancelled", {
+                "action": "charge_start", "auto_charging": "AutoChargingState_Finished"}, "auto_charging")
+        calls = self.transport.calls_to("SkillPilotService", "AutoCharging")
+        self.assertEqual([body["command"] for _, body in calls],
+                         ["AutoChargingCommand_START", "AutoChargingCommand_STOP"])
+
+    def test_auto_charging_rejects_start_without_skillpilot_status(self):
+        charging = find_plugin(self.plugins, "auto_charging")
+        result = charging.dispatch("charge_start", {})
+        self.assertEqual(result["state"], "rejected")
+        self.assertEqual(result["auto_charging"], "unavailable")
+        self.assertEqual(self.transport.calls_to("SkillPilotService", "AutoCharging"), [])
+        self._charging_status("Idle")
+        self.nodes._skill_status_received_at -= 6
+        self.assertEqual(charging.dispatch("charge_start", {})["auto_charging"], "unavailable")
+        self.assertEqual(self.transport.calls_to("SkillPilotService", "AutoCharging"), [])
+
+    def test_auto_charging_lifecycle_stop_reports_the_stop_it_actually_sent(self):
+        charging = find_plugin(self.plugins, "auto_charging")
+        charging._POLL_INTERVAL_S = 0.005
+        self._charging_status("Idle")
+        # Nothing armed: a lifecycle stop is inert and says so.
+        self.assertEqual(charging.dispatch("stop", {}), {"state": "idle"})
+        self.assertEqual(self.transport.calls_to("SkillPilotService", "AutoCharging"), [])
+        done = threading.Event()
+        with patch.object(device, "_acp_notify", side_effect=lambda *_: done.set()) as notify:
+            start = charging.dispatch("charge_start", {})
+            self._charging_status("Navigating")
+            # The vendor reply is passed through rather than replaced by a fixed
+            # "idle" — the card must not claim it stopped when it has not.
+            self.assertEqual(charging.dispatch("stop", {}), {"header": {"code": "0"}})
+            # A second lifecycle stop while the cancellation is pending must not
+            # send a second STOP.
+            self.assertEqual(charging.dispatch("stop", {}), {"state": "stopping"})
+            calls = self.transport.calls_to("SkillPilotService", "AutoCharging")
+            self.assertEqual([body["command"] for _, body in calls],
+                             ["AutoChargingCommand_START", "AutoChargingCommand_STOP"])
+            notify.assert_not_called()
+            self._charging_status("Idle")
+            self.assertTrue(done.wait(1))
+            notify.assert_called_once_with(start["action_id"], "cancelled", {
+                "action": "charge_start", "auto_charging": "AutoChargingState_Idle"}, "auto_charging")
+
+    def _blocking_start(self, charging):
+        """Patch `_command` so a charge_start parks until the test releases it."""
+        entered, release = threading.Event(), threading.Event()
+        original = charging._command
+
+        def command(action):
+            if action == "charge_start":
+                entered.set()
+                release.wait(2)
+            return original(action)
+
+        return entered, release, patch.object(charging, "_command", side_effect=command)
+
+    def test_auto_charging_stop_during_a_start_submission_is_deferred_not_dropped(self):
+        """A stop in this window must not be answered as a clean shutdown.
+
+        STOP cannot go out under the START — overtaking it would leave the robot
+        docking after a stop was asked for — so it is deferred and sent as soon
+        as START is out. Answering "idle" here and dropping it left the robot
+        driving to the dock with nothing watching it.
+        """
+        charging = find_plugin(self.plugins, "auto_charging")
+        charging._POLL_INTERVAL_S = 0.005
+        self._charging_status("Idle")
+        entered, release, patched = self._blocking_start(charging)
+        done = threading.Event()
+        started = {}
+        with patched, patch.object(device, "_acp_notify", side_effect=lambda *_: done.set()):
+            worker = threading.Thread(
+                target=lambda: started.update(charging.dispatch("charge_start", {})), daemon=True)
+            worker.start()
+            self.assertTrue(entered.wait(1))
+            # Answers immediately — it must not queue behind the start RPC.
+            for call in ("interrupt_charge", "stop"):
+                with self.subTest(call=call):
+                    self.assertEqual(charging.dispatch(call, {})["state"], "stopping")
+            self.assertEqual(charging.dispatch("reset", {})["state"], "rejected")
+            # No STOP on the wire yet: the START has not left.
+            self.assertEqual([body["command"] for _, body in
+                              self.transport.calls_to("SkillPilotService", "AutoCharging")], [])
+            release.set()
+            worker.join(2)
+            self.assertEqual(started["state"], "stopping")
+            self._charging_status("Idle")
+            self.assertTrue(done.wait(1))
+        # STOP followed START rather than overtaking it, and was sent exactly once.
+        self.assertEqual([body["command"] for _, body in
+                          self.transport.calls_to("SkillPilotService", "AutoCharging")],
+                         ["AutoChargingCommand_START", "AutoChargingCommand_STOP"])
+
+    def test_auto_charging_timeout_stop_ignores_a_state_seen_before_stop_went_out(self):
+        """An Idle produced before STOP reached the MDU is not proof it stopped."""
+        charging = find_plugin(self.plugins, "auto_charging")
+        charging.START_TIMEOUT_S = 0.02
+        charging._POLL_INTERVAL_S = 0.005
+        self._charging_status("Idle")
+        entered, release = threading.Event(), threading.Event()
+        original = charging._command
+
+        def command(action):
+            if action == "charge_stop":
+                entered.set()
+                release.wait(2)
+            return original(action)
+
+        done = threading.Event()
+        with patch.object(charging, "_command", side_effect=command), \
+                patch.object(device, "_acp_notify", side_effect=lambda *_: done.set()) as notify:
+            start = charging.dispatch("charge_start", {})
+            # The watcher timed out and is now submitting STOP.
+            self.assertTrue(entered.wait(1))
+            self._charging_status("Idle")        # predates the STOP
+            release.set()
+            self.assertFalse(done.wait(0.05))    # not accepted as confirmation
+            self._charging_status("Finished")    # a genuinely later sample
+            self.assertTrue(done.wait(1))
+            notify.assert_called_once_with(start["action_id"], "error", {
+                "action": "charge_start", "auto_charging": "AutoChargingState_Finished",
+                "error": "charging did not reach Charging before the deadline"}, "auto_charging")
+
+    def test_auto_charging_aimrt_mqtt_packet_unwraps_status(self):
+        metadata = b"\x0c\x00aimrt-pub_ts\x03\x00123"
+        payload = b"\x08\x02\x30\x01"
+        frame = b"\x02pb\x01" + metadata + payload
+        self.assertEqual(protobuf_payload(frame), payload)
+        with self.assertRaisesRegex(ValueError, "metadata"):
+            protobuf_payload(frame[:7])
+        with self.assertRaisesRegex(ValueError, "payload"):
+            protobuf_payload(frame[:-len(payload)])
+
+    def test_auto_charging_invalid_mqtt_payload_does_not_refresh_status(self):
+        charging = find_plugin(self.plugins, "auto_charging")
+
+        def decode(payload):
+            if payload != b"\x30\x01":
+                raise ValueError("could not decode SkillPilotState")
+            self._charging_status("Idle")
+
+        subscriber = SkillStateSubscriber.__new__(SkillStateSubscriber)
+        subscriber._on_payload = decode
+        subscriber._invalid_count = 0
+        subscriber._invalid_logged_at = 0.0
+        message = types.SimpleNamespace(topic=SKILL_STATE_TOPIC, retain=False, payload=b"\x02pb\x00\x30\x01")
+        subscriber._receive(None, None, message)
+        self.assertEqual(charging.dispatch("state", {}), {"auto_charging": "AutoChargingState_Idle"})
+        self.nodes._skill_status_received_at -= 6
+
+        message.payload = b"\x02pb\x00\x30"
+        subscriber._receive(None, None, message)
+        self.assertEqual(charging.dispatch("state", {}), {"state": "unknown"})
+
+    def test_auto_charging_timeout_stops_before_reporting_error(self):
+        charging = find_plugin(self.plugins, "auto_charging")
+        charging.START_TIMEOUT_S = 0.02
+        charging._POLL_INTERVAL_S = 0.005
+        self._charging_status("Idle")
+        stop_sent = threading.Event()
+        done = threading.Event()
+        original_command = charging._command
+
+        def command(action):
+            result = original_command(action)
+            if action == "charge_stop":
+                stop_sent.set()
+            return result
+
+        with patch.object(charging, "_command", side_effect=command), \
+                patch.object(device, "_acp_notify", side_effect=lambda *_: done.set()) as notify:
+            start = charging.dispatch("charge_start", {})
+            self.assertTrue(stop_sent.wait(1))
+            self.assertFalse(done.wait(0.03))
+            self._charging_status("Idle")
+            self.assertTrue(done.wait(1))
+            notify.assert_called_once_with(start["action_id"], "error", {
+                "action": "charge_start", "auto_charging": "AutoChargingState_Idle",
+                "error": "charging did not reach Charging before the deadline"}, "auto_charging")
 
     def test_auto_charging_start_rejected_outside_motion_but_stop_remains_available(self):
         self.transport.responses["MotionControlActionService/GetAction"] = {
@@ -4044,203 +4684,26 @@ class RpcDispatchTests(unittest.TestCase):
         self.assertIn("mc_mode stand", result["suggestion"])
         self.assertEqual(self.transport.calls_to("SkillPilotService", "AutoCharging"), [])
 
-        charging.dispatch("charge_stop", {})
-        (url, body), = self.transport.calls_to("SkillPilotService", "AutoCharging")
-        self.assertEqual(body["command"], "AutoChargingCommand_STOP")
+        charging._POLL_INTERVAL_S = 0.005
+        done = threading.Event()
+        with patch.object(device, "_acp_notify", side_effect=lambda *_: done.set()) as notify:
+            stop = charging.dispatch("charge_stop", {})
+            self.assertEqual(charging.dispatch("reset", {})["state"], "rejected")
+            self._charging_status("Idle")
+            self.assertTrue(done.wait(1))
+            notify.assert_called_once_with(stop["action_id"], "completed", {
+                "action": "charge_stop", "auto_charging": "AutoChargingState_Idle"}, "auto_charging")
+            charging.dispatch("reset", {})
+        calls = self.transport.calls_to("SkillPilotService", "AutoCharging")
+        self.assertEqual([body["command"] for _, body in calls],
+                         ["AutoChargingCommand_STOP", "AutoChargingCommand_RESET"])
 
-    def test_skill_play_start_returns_session(self):
-        skill = find_plugin(self.plugins, "skill_play")
-        self.transport.responses["SkillPilotService"] = {"data": {"session_id": "s-1"}}
-        skill.dispatch("play", {"path": "/agibot/data/resources/default/skill/dance"})
-        skill.dispatch("pause", {"session_id": "s-1"})
-        pause_calls = self.transport.calls_to("SkillPilotService", "SkillPackage")
-        self.assertEqual(pause_calls[-1][1]["command"], "Pause")
-        self.assertEqual(pause_calls[-1][1]["session_id"], "s-1")
-
-    def test_skill_play_state_without_stream_reports_unknown(self):
-        skill = find_plugin(self.plugins, "skill_play")
-        result = skill.dispatch("state", {})
-        self.assertEqual(result, {"state": "unknown"})
-
-    def test_skill_play_schema_declares_x_completion(self):
-        schema = find_plugin(self.plugins, "skill_play").get_tool()["inputSchema"]
-        self.assertEqual(schema["x-completion"], {"actions": ["play"], "timeout": 600})
-
-    def test_skill_play_play_reports_acp_completion(self):
-        # play is a long-running action: dispatch returns immediately with an
-        # action_id and a daemon worker polls the skill_status stream snapshot
-        # until a terminal state, then POSTs the ACP completion.
-        captured = []
-        original_notify = device._acp_notify
-        device._acp_notify = lambda action_id, status, result, tool="": captured.append(
-            (action_id, status, result, tool))
-        try:
-            skill = find_plugin(self.plugins, "skill_play")
-            skill._POLL_INTERVAL_S = 0.02
-            skill.nodes.values["skill_status"] = {"state": "finished"}
-            self.transport.responses["SkillPilotService"] = {"data": {"session_id": "s-9"}}
-            result = skill.dispatch("play", {"path": "/agibot/skills/dance"})
-            self.assertEqual(result["state"], "playing")
-            self.assertTrue(result["action_id"].startswith("skill_play_"))
-            self.assertEqual(result["session_id"], "s-9")
-            deadline = time.time() + 5
-            while not captured and time.time() < deadline:
-                time.sleep(0.02)
-            (action_id, status, payload, tool_name), = captured
-            self.assertEqual(action_id, result["action_id"])
-            self.assertEqual(status, "completed")
-            self.assertEqual(payload["session_id"], "s-9")
-            self.assertEqual(payload["final_state"], "finished")
-            self.assertEqual(tool_name, "skill_play")
-        finally:
-            device._acp_notify = original_notify
-
-    def test_skill_play_stop_play_settles_pending_waiter(self):
-        # stop_play must invalidate the polling worker AND post an immediate
-        # cancelled — a silent id clear leaves the ACP barrier pending to timeout.
-        captured = []
-        original_notify = device._acp_notify
-        device._acp_notify = lambda action_id, status, result, tool="": captured.append(
-            (action_id, status, result, tool))
-        try:
-            skill = find_plugin(self.plugins, "skill_play")
-            skill._POLL_INTERVAL_S = 0.2  # long enough to still be polling
-            skill.nodes.values["skill_status"] = {"state": "running"}
-            self.transport.responses["SkillPilotService"] = {"data": {"session_id": "s-2"}}
-            result = skill.dispatch("play", {"path": "/agibot/skills/dance"})
-            skill.dispatch("stop_play", {"session_id": "s-2"})
-            time.sleep(0.5)
-            (action_id, status, _, tool_name), = captured
-            self.assertEqual(action_id, result["action_id"])
-            self.assertEqual(status, "cancelled")
-            self.assertEqual(tool_name, "skill_play")
-        finally:
-            device._acp_notify = original_notify
-
-    def test_skill_play_framework_stop_stops_last_session(self):
-        # 6th PR review: the framework "stop" action must physically stop the
-        # running skill (SkillPilot Stop with the remembered session_id) and
-        # settle the ACP waiter — stop args carry no session_id.
-        # 7th PR review: settling also means an immediate cancelled post.
-        captured = []
-        original_notify = device._acp_notify
-        device._acp_notify = lambda action_id, status, result, tool="": captured.append(
-            (action_id, status, result, tool))
-        try:
-            skill = find_plugin(self.plugins, "skill_play")
-            skill._POLL_INTERVAL_S = 0.2  # long enough to still be polling
-            skill.nodes.values["skill_status"] = {"state": "running"}
-            self.transport.responses["SkillPilotService"] = {"data": {"session_id": "s-7"}}
-            result = skill.dispatch("play", {"path": "/agibot/skills/dance"})
-            skill.dispatch("stop", {})
-            calls = self.transport.calls_to("SkillPilotService", "SkillPackage")
-            self.assertEqual(calls[-1][1]["command"], "Stop")
-            self.assertEqual(calls[-1][1]["session_id"], "s-7")
-            time.sleep(0.5)
-            (action_id, status, _, tool_name), = captured
-            self.assertEqual(action_id, result["action_id"])
-            self.assertEqual(status, "cancelled")
-            self.assertEqual(tool_name, "skill_play")
-        finally:
-            device._acp_notify = original_notify
-
-    def test_skill_play_second_play_settles_previous_and_stops_old_session(self):
-        # Same concurrency class as motion_play (ThreadingHTTPServer): a second
-        # play must settle the first waiter (immediate cancelled) and physically
-        # Stop the OLD session_id BEFORE the new Start arms — otherwise the
-        # robot runs two skills at once and the first barrier orphans.
-        captured = []
-        original_notify = device._acp_notify
-        device._acp_notify = lambda action_id, status, result, tool="": captured.append(
-            (action_id, status, result, tool))
-        try:
-            skill = find_plugin(self.plugins, "skill_play")
-            skill._POLL_INTERVAL_S = 5.0  # keep both workers polling
-            skill.nodes.values["skill_status"] = {"state": "running"}
-            responses = iter([{"data": {"session_id": "s-1"}},
-                              {"data": {"session_id": "s-2"}}])
-            def skill_handler(url, service):
-                if service.startswith("MotionControlActionService/GetAction"):
-                    return {"info": {"current_action": "MotionControlAction_MOTION"}}
-                if not service.startswith("SkillPilotService/SkillPackage"):
-                    return {"header": {"code": "0"}}
-                body = next(c for u, c in reversed(self.transport.calls)
-                             if "SkillPilotService/SkillPackage" in u)
-                # Start calls consume the queued session_ids; Stop reuses the old one.
-                if body.get("command") == "Start":
-                    return next(responses)
-                return {"data": {"session_id": body.get("session_id", "")}}
-            self.transport.handler = skill_handler
-            first = skill.dispatch("play", {"path": "/agibot/skills/a"})
-            second = skill.dispatch("play", {"path": "/agibot/skills/b"})
-            self.assertEqual(first["session_id"], "s-1")
-            self.assertEqual(second["session_id"], "s-2")
-            self.assertNotEqual(first["action_id"], second["action_id"])
-            time.sleep(0.3)
-            # exactly one post so far: the first action cancelled immediately
-            self.assertEqual([(c[0], c[1], c[3]) for c in captured],
-                             [(first["action_id"], "cancelled", "skill_play")])
-            self.assertEqual(captured[0][2]["reason"], "replaced_by_new_play")
-            # SkillPackage order: Start(path=a) … Stop(s-1) then Start(path=b) —
-            # the replacement stopped the OLD session, never the new one.
-            calls = self.transport.calls_to("SkillPilotService", "SkillPackage")
-            self.assertEqual([(c[1]["command"], c[1].get("session_id"),
-                               c[1].get("path")) for c in calls],
-                             [("Start", "", "/agibot/skills/a"),
-                              ("Stop", "s-1", ""),
-                              ("Start", "", "/agibot/skills/b")])
-            # the second worker is the only one left armed
-            self.assertEqual(skill._play_action_id, second["action_id"])
-            self.assertEqual(skill._last_session_id, "s-2")
-        finally:
-            device._acp_notify = original_notify
-
-    def test_skill_play_simultaneous_plays_never_overlap(self):
-        # 10th PR review: two barrier-released plays must serialise through the
-        # lock-held settle→Stop-old-session→Start→arm transition: distinct ids,
-        # the loser cancelled once, and the OLD session stopped before the new
-        # Start fires.
-        captured = []
-        original_notify = device._acp_notify
-        device._acp_notify = lambda action_id, status, result, tool="": captured.append(
-            (action_id, status, result, tool))
-        try:
-            skill = find_plugin(self.plugins, "skill_play")
-            skill._POLL_INTERVAL_S = 5.0  # keep the survivor polling
-            skill.nodes.values["skill_status"] = {"state": "running"}
-            sessions = iter(["s-a", "s-b"])
-            def skill_handler(url, service):
-                if service.startswith("MotionControlActionService/GetAction"):
-                    return {"info": {"current_action": "MotionControlAction_MOTION"}}
-                if not service.startswith("SkillPilotService/SkillPackage"):
-                    return {"header": {"code": "0"}}
-                body = next(c for u, c in reversed(self.transport.calls)
-                             if "SkillPilotService/SkillPackage" in u)
-                if body.get("command") == "Start":
-                    return {"data": {"session_id": next(sessions)}}
-                return {"data": {"session_id": body.get("session_id", "")}}
-            self.transport.handler = skill_handler
-            first, second = run_concurrently(
-                lambda: skill.dispatch("play", {"path": "/agibot/skills/a"}),
-                lambda: skill.dispatch("play", {"path": "/agibot/skills/b"}))
-            self.assertEqual(len({first["action_id"], second["action_id"]}), 2)
-            loser = captured[0][0]
-            self.assertEqual(captured[0][1], "cancelled")
-            self.assertEqual(captured[0][2]["reason"], "replaced_by_new_play")
-            loser_result = second if loser == second["action_id"] else first
-            survivor_result = second if loser == first["action_id"] else first
-            self.assertEqual(skill._play_action_id, survivor_result["action_id"])
-            # the stopped session is the loser's, stopped BEFORE the new Start
-            calls = self.transport.calls_to("SkillPilotService", "SkillPackage")
-            stop_calls = [c for c in calls if c[1]["command"] == "Stop"]
-            self.assertEqual([c[1]["session_id"] for c in stop_calls], [loser_result["session_id"]])
-            self.assertLess(calls.index(stop_calls[0]), calls.index(calls[-1]))
-            skill.dispatch("stop", {})
-            time.sleep(0.3)
-            for action_id in (first["action_id"], second["action_id"]):
-                self.assertEqual(len([c for c in captured if c[0] == action_id]), 1)
-        finally:
-            device._acp_notify = original_notify
+    def test_auto_charging_propagates_vendor_rejection(self):
+        charging = find_plugin(self.plugins, "auto_charging")
+        self._charging_status("Idle")
+        self.transport.responses["SkillPilotService/AutoCharging"] = {"header": {"code": "8", "msg": "busy"}}
+        with self.assertRaisesRegex(device.RpcError, "busy"):
+            charging.dispatch("charge_start", {})
 
     # -- model resource --
 
@@ -4608,6 +5071,50 @@ class MirrorStreamTests(unittest.TestCase):
         payload = struct.pack("<512h", *([7] * 512))
         self.assertEqual(device.A3Nodes._normalize_audio_payload(msg, payload), payload)
 
+    def test_speaker_fills_the_nested_audio_playback_message(self):
+        """AudioPlayback.data is an AudioData message, and info describes the PCM."""
+        class AudioData:
+            def __init__(self):
+                self.data = []
+
+        class AudioInfo:
+            channels = sample_rate = 0
+            sample_format = coding_format = ""
+
+        class AudioPlayback:
+            def __init__(self):
+                self.stamps = None
+                self.info = AudioInfo()
+                self._data = AudioData()
+                self.pkg_name = self.token_id = ""
+
+            @property
+            def data(self):
+                return self._data
+
+            @data.setter
+            def data(self, value):  # what the generated message refuses
+                if not isinstance(value, AudioData):
+                    raise TypeError("The 'data' field must be a sub message of type 'AudioData'")
+                self._data = value
+
+        published, subscribed = [], {}
+        nodes = device.A3Nodes.__new__(device.A3Nodes)
+        nodes._AudioChunk, nodes._AudioPlayback = object, AudioPlayback
+        nodes.speaker_subscription = None
+        nodes.speaker_pub = types.SimpleNamespace(publish=published.append)
+        nodes.core = types.SimpleNamespace(
+            create_subscription=lambda t, topic, cb, depth: subscribed.setdefault("cb", cb))
+        nodes.speaker_start("/perception/tts")
+        pcm = struct.pack("<3h", 1, -2, 3)
+        subscribed["cb"](types.SimpleNamespace(data=list(pcm), format="audio/pcm-16k",
+                                               header=types.SimpleNamespace(stamp="t0")))
+        out = published[0]
+        self.assertEqual(bytes(out.data.data), pcm)
+        self.assertEqual((out.info.channels, out.info.sample_rate, out.info.sample_format,
+                          out.info.coding_format), (1, 16000, "S16LE", "pcm"))
+        self.assertEqual(out.stamps, "t0")
+
     def test_imu_info_lists_both_topic_out_streams(self):
         # 6th PR review: Agent Core treats info() as authoritative for topic
         # inference — the imu card must advertise both mirrored streams.
@@ -4639,6 +5146,29 @@ class MirrorStreamTests(unittest.TestCase):
                 self.assertEqual(result["state"], "unavailable",
                                  f"{name}.{action} must be explicit in degraded mode")
                 self.assertIn("a3_aimdk", result["reason"])
+
+    def test_hal_mic_switch_routes_each_frame_once_without_reference_audio(self):
+        audio_msgs = types.SimpleNamespace(AudioCapture=FakeMsg, AudioPlayback=FakeMsg,
+                                          AudioChunk=FakeMsg)
+        with patch.dict(sys.modules, {"audio_msgs.msg": audio_msgs}):
+            plugins, _ = build_bundle_plugins(self.config)
+        nodes = find_plugin(plugins, "mic").nodes
+        subscriptions = (nodes.media_robot or nodes.robot).subscriptions
+        capture, = [cb for topic, cb in subscriptions if topic == "/audiohal/audio/capture"]
+        self.assertNotIn("/agent/audio/data/external", dict(subscriptions))
+        with patch.object(nodes, "_queue_audio_payload") as enqueue:
+            for key, channels, refs in (("mic", 8, 2), ("ext_mic", 1, 1), ("ext_mic", 0, 1), ("mic", 8, 2)):
+                samples = [700] * (channels or 1) + [-32000] * refs
+                payload = struct.pack(f"<{len(samples)}h", *samples) * 128
+                msg = types.SimpleNamespace(
+                    mic_channels=channels, ref_channels=refs,
+                    info=types.SimpleNamespace(channels=len(samples), sample_rate=16000),
+                    data=types.SimpleNamespace(data=payload))
+                capture(msg)
+                self.assertEqual(nodes._audio_publishers[key].topic_name, f"/test_ns/{key}/audio")
+                enqueue.assert_called_once_with(nodes._audio_publishers[key], key,
+                                                struct.pack("<h", 700) * 128, None)
+                enqueue.reset_mock()
 
     def test_mic_cards_remain_visible_without_audio_msgs(self):
         config = json.loads(json.dumps(BASE_CONFIG))
@@ -5826,6 +6356,225 @@ class RelayDepthContractTests(unittest.TestCase):
         payload = np.frombuffer(zlib.decompress(bytes(out.data)), dtype=np.uint16)
         self.assertEqual(payload.size, 640 * 480)
         self.assertLess(int(payload.max()), width * height)
+
+
+
+class SpeakerRegressionTests(unittest.TestCase):
+    def setUp(self):
+        class AudioData:
+            def __init__(self):
+                self.data = b""
+
+        class AudioPlayback:
+            def __init__(self):
+                self.data = AudioData()
+                self.info = types.SimpleNamespace()
+                self.stamps = None
+
+            def __setattr__(self, name, value):
+                if name == "data" and not isinstance(value, AudioData):
+                    raise TypeError("data must be an AudioData message")
+                object.__setattr__(self, name, value)
+
+        self.nodes = object.__new__(device.A3Nodes)
+        self.nodes._AudioChunk = FakeMsg
+        self.nodes._AudioPlayback = AudioPlayback
+        self.nodes.robot = FakeNode("robot")
+        self.nodes.core = FakeNode("core")
+        self.destroyed = []
+        destroy = self.nodes.core.destroy_subscription
+
+        def destroy_subscription(subscription):
+            self.destroyed.append(subscription)
+            return destroy(subscription)
+
+        self.nodes.core.destroy_subscription = destroy_subscription
+        self.plugin = device.SpeakerPlugin(self.nodes)
+
+    def send(self, data=(1, 0), fmt="audio/pcm-16k"):
+        self.nodes.core.subscriptions[-1][1](types.SimpleNamespace(
+            data=data, format=fmt, header=types.SimpleNamespace(stamp=123)))
+
+    def test_pcm_conversion_uses_nested_audio_data(self):
+        self.plugin.dispatch("start", {"input_topic": "/tts/audio"})
+        for payload in (bytes([1, 0]), [255, 127], array.array("B", [0, 128])):
+            self.send(payload)
+        messages = self.nodes.speaker_pub.published
+        self.assertEqual([bytes(msg.data.data) for msg in messages],
+                         [bytes([1, 0]), bytes([255, 127]), bytes([0, 128])])
+        self.assertEqual(vars(messages[0].info), dict(channels=1, sample_rate=16000,
+                         sample_format="S16LE", coding_format="pcm"))
+        self.assertEqual(messages[0].stamps, 123)
+        self.assertEqual(self.nodes.speaker_pub.topic, "/audiohal/audio/playback")
+        self.assertEqual(self.nodes.core.subscriptions[-1][0], "/tts/audio")
+
+    def test_invalid_format_log_is_bounded_and_escaped(self):
+        self.plugin.dispatch("start", {"input_topic": "/tts/audio"})
+        with patch("builtins.print") as log:
+            self.send(fmt="bad\n\x1b" + "x" * 10000)
+        line = log.call_args.args[0]
+        self.assertIn(r"bad\n\x1b", line)
+        self.assertLessEqual(len(line.split("unsupported audio format ")[1]), 200)
+        self.assertFalse(self.nodes.speaker_pub.published)
+
+    def test_invalid_chunks_allow_subsequent_valid_audio(self):
+        self.plugin.dispatch("start", {"input_topic": "/tts/audio"})
+        self.send(fmt="audio/mp3")
+        self.send([0])
+        self.send([])
+        self.send([256, 0])
+        self.assertEqual(self.nodes.speaker_pub.published, [])
+        self.send()
+        self.assertEqual(len(self.nodes.speaker_pub.published), 1)
+
+    def test_stop_and_restart_state(self):
+        self.assertEqual(self.plugin.dispatch("start", {})["state"], "ready")
+        for action in ("stop", "interrupt"):
+            self.plugin.dispatch("start", {"input_topic": "/tts/audio"})
+            subscription = self.nodes.speaker_subscription
+            self.plugin.dispatch(action, {})
+            self.assertIn(subscription, self.destroyed)
+            self.assertIsNone(self.nodes.speaker_subscription)
+            self.assertEqual(self.plugin.dispatch("info", {}),
+                             {"state": "idle", "topic": "", "max_volume": 70})
+        self.plugin.dispatch("start", {"input_topic": "/tts/audio"})
+        self.plugin.dispatch("start", {})
+        self.assertEqual(self.plugin.dispatch("info", {})["state"], "running")
+        self.plugin.stop()
+        self.assertEqual(self.plugin.dispatch("info", {})["state"], "idle")
+
+    def test_volume_actions_leave_the_pcm_subscription_running(self):
+        transport = RecordingTransport()
+        self.nodes.rpc = device.A3Rpc(BASE_CONFIG, transport)
+        transport.responses["HalAudioService/GetAudioVolume"] = {"audio_volume": 40}
+        bundle = DriverBundle([self.plugin])
+        bundle.dispatch("speaker", {"action": "start", "input_topic": "/tts/audio"})
+        subscription = self.nodes.speaker_subscription
+
+        result = bundle.dispatch("speaker", {"action": "set_volume", "volume": 40})
+        self.assertEqual(result["audio_volume"], 40)
+        self.assertTrue(bundle.dispatch("speaker", {"action": "mute"})["is_mute"])
+        transport.responses["HalAudioService/GetAudioVolume"] = {"is_mute": True}
+        self.assertEqual(bundle.dispatch("speaker", {"action": "unmute"})["audio_volume"], 40)
+        self.assertIs(self.nodes.speaker_subscription, subscription)
+        self.assertFalse(self.destroyed)
+        self.send()
+        self.assertEqual(len(self.nodes.speaker_pub.published), 1)
+
+    def test_concurrent_starts_keep_topic_and_subscription_consistent(self):
+        first_entered = threading.Event()
+        release_first = threading.Event()
+        second_attempted = threading.Event()
+        second_entered = threading.Event()
+        errors = []
+        lock = threading.RLock()
+
+        class ObservedLock:
+            def __enter__(self):
+                if threading.current_thread().name == "speaker-second":
+                    second_attempted.set()
+                lock.acquire()
+
+            def __exit__(self, *args):
+                lock.release()
+
+        self.plugin._lock = ObservedLock()
+        original_start = self.nodes.speaker_start
+
+        def blocked_start(topic):
+            original_start(topic)
+            if topic == "/first/audio":
+                first_entered.set()
+                if not release_first.wait(5):
+                    raise TimeoutError("first start was not released")
+            else:
+                second_entered.set()
+
+        self.nodes.speaker_start = blocked_start
+
+        def start(topic):
+            try:
+                self.plugin.dispatch("start", {"input_topic": topic})
+            except Exception as exc:
+                errors.append(exc)
+
+        first = threading.Thread(target=start, args=("/first/audio",), daemon=True)
+        second = threading.Thread(target=start, args=("/second/audio",),
+                                  name="speaker-second", daemon=True)
+        first.start()
+        try:
+            self.assertTrue(first_entered.wait(5))
+            second.start()
+            self.assertTrue(second_attempted.wait(5))
+            self.assertFalse(second_entered.is_set())
+        finally:
+            release_first.set()
+            first.join(5)
+            if second.ident is not None:
+                second.join(5)
+        self.assertFalse(first.is_alive())
+        self.assertFalse(second.is_alive())
+        self.assertEqual(errors, [])
+        self.assertEqual(self.plugin.dispatch("info", {}),
+                         {"state": "running", "topic": "/second/audio", "max_volume": 70})
+        self.assertEqual([topic for topic, _ in self.nodes.core.subscriptions],
+                         ["/second/audio"])
+        self.plugin.dispatch("play", {})
+        self.assertEqual([topic for topic, _ in self.nodes.core.subscriptions],
+                         ["/second/audio"])
+        self.send()
+        self.assertEqual(len(self.nodes.speaker_pub.published), 1)
+
+    def test_speaker_requests_best_effort_audio(self):
+        create_subscription = self.nodes.core.create_subscription
+        with patch.object(self.nodes.core, "create_subscription", wraps=create_subscription) as create:
+            self.plugin.dispatch("start", {"input_topic": "/perception/tts/audio"})
+        qos = create.call_args.args[3]
+        self.assertEqual(qos.reliability, FakeQoSReliabilityPolicy.BEST_EFFORT)
+        self.assertEqual(qos.depth, 5)
+
+    def test_bridge_preserves_audio_qos_and_integer_defaults(self):
+        import domain_bridge
+        import rclpy
+        from unittest.mock import MagicMock
+
+        policies = types.SimpleNamespace(BEST_EFFORT="BEST_EFFORT", RELIABLE="RELIABLE")
+
+        class AudioChunk:
+            pass
+
+        for msg_type, requested, expected in (
+            (AudioChunk, FakeQoSProfile(5, policies.BEST_EFFORT), policies.BEST_EFFORT),
+            (AudioChunk, 5, policies.BEST_EFFORT),
+            (type("String", (), {}), 5, policies.RELIABLE),
+        ):
+            with self.subTest(expected=expected):
+                context = MagicMock()
+                domain_bridge._BridgeSubscription(
+                    context, "/unused", 42, "/audio", msg_type, lambda msg: None, requested)
+                args = context.Process.call_args.kwargs["args"]
+                self.assertEqual(args[-1], 5)
+                node = MagicMock()
+                serialization = types.SimpleNamespace(serialize_message=bytes)
+                with (patch.object(rclpy.qos, "ReliabilityPolicy", policies, create=True),
+                      patch.object(sys.modules["rclpy.node"], "Node", return_value=node),
+                      patch.object(rclpy, "init", create=True),
+                      patch.object(rclpy, "ok", return_value=False, create=True),
+                      patch.dict(sys.modules, {"rclpy.serialization": serialization,
+                                               "audio_msgs.msg": types.SimpleNamespace(AudioChunk=AudioChunk)}),
+                      patch.object(os.path, "isfile", return_value=False),
+                      patch.dict(os.environ)):
+                    domain_bridge._run_subscription(*args)
+                qos = node.create_subscription.call_args.args[3]
+                self.assertEqual(qos.depth, 5)
+                self.assertEqual(qos.reliability, expected)
+
+    def test_failed_start_reports_idle(self):
+        self.plugin.dispatch("start", {"input_topic": "/tts/audio"})
+        self.nodes._AudioPlayback = None
+        with self.assertRaises(RuntimeError):
+            self.plugin.dispatch("start", {"input_topic": "/other/audio"})
+        self.assertEqual(self.plugin.dispatch("info", {})["state"], "idle")
 
 
 if __name__ == "__main__":

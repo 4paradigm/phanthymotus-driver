@@ -4,14 +4,22 @@ deep-robotics-lynx-m20:
   network_mode: host
   volumes:
     - /opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro
+  env_file:
+    - /opt/phanthy-motus/.env
   environment:
     - ROS_DOMAIN_ID=42
     - ROS_NAMESPACE=lynx_m20
-    - M20_MODEL_VARIANT=${M20_MODEL_VARIANT:-pro}
+    - M20_MODEL_VARIANT
+    - FASTRTPS_DEFAULT_PROFILES_FILE=/opt/phanthy-motus/dds-local.xml
     - M20_CORE_FASTDDS_PROFILE=/opt/phanthy-motus/dds-local.xml
+    - RMW_IMPLEMENTATION=rmw_fastrtps_cpp
+    - ROS_LOCALHOST_ONLY=0
+    - RCUTILS_COLORIZED_OUTPUT=0
+    - PYTHONUNBUFFERED=1
   logging:
     driver: local
     options:
       max-size: "10m"
       max-file: "3"
-  restart: unless-stopped
+  restart: always
+  stop_grace_period: 30s

@@ -34,6 +34,7 @@ def test_depth_ships_with_existing_helios_cards_and_service():
     svc = template["rokae-helios"]
     assert svc["container_name"] == "embodied-rokae-helios"
     assert {mount for mount in svc["volumes"] if isinstance(mount, str)} == {
+        "/opt/phanthy-motus/data/helios-arm-teach:/var/lib/helios-teach",
         "/dev:/dev:ro", "/run/udev:/run/udev:ro",
         "/opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro",
     }
