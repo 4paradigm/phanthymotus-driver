@@ -2816,6 +2816,45 @@ class RpcDispatchTests(unittest.TestCase):
         self.assertEqual(msg.velocity, [0.0] * 7)
         self.assertEqual(msg.effort, [0.0] * 7)
 
+    def test_arm_control_stop_ends_repeated_frames(self):
+        arm = find_plugin(self.plugins, "arm_control")
+        pub = self.nodes.arm_command_pub
+        for stop in (lambda: arm.dispatch("stop", {}), arm.stop):
+            repeated = threading.Event()
+            original = pub.publish
+
+            def record(msg):
+                original(msg)
+                repeated.set()
+
+            with patch.object(pub, "publish", side_effect=record):
+                arm.dispatch("send", {"left": [0.0] * 7, "duration_ms": 500})
+                repeated.clear()
+                self.assertTrue(repeated.wait(0.3))
+                stop()
+                repeated.clear()
+                self.assertFalse(repeated.wait(0.06))
+
+    def test_arm_control_stop_during_mode_check_suppresses_first_frame(self):
+        arm = find_plugin(self.plugins, "arm_control")
+        args = {"left": [0.0] * 7, "duration_ms": 0}
+        with patch.object(device, "_motion_gate", side_effect=lambda *_: arm.stop()):
+            result = arm.dispatch("send", args)
+        self.assertEqual(result["state"], "cancelled")
+        self.assertFalse(self.nodes.arm_command_pub.published)
+        self.assertEqual(arm.dispatch("send", args)["state"], "published")
+        self.assertEqual(len(self.nodes.arm_command_pub.published), 1)
+
+    def test_arm_control_replacement_ends_old_hold(self):
+        arm = find_plugin(self.plugins, "arm_control")
+        pub = self.nodes.arm_command_pub
+        arm.dispatch("send", {"left": [0.0] * 7, "duration_ms": 500})
+        arm.dispatch("set_position", {"left_shoulder_pitch_joint": 0.1, "duration_ms": 0})
+        count = len(pub.published)
+        time.sleep(0.06)
+        self.assertEqual(len(pub.published), count)
+        self.assertEqual(pub.published[-1].position, [0.1])
+
     def test_arm_control_rejects_wrong_count(self):
         arm = find_plugin(self.plugins, "arm_control")
         with self.assertRaises(ValueError):
