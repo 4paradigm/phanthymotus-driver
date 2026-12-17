@@ -11,8 +11,10 @@ Nav2 stops on distance/angle reached, its own collision check of the local
 costmap, or the goal's time allowance. The base then coasts past the target
 (about 5 cm / 20 deg on Panther). After a goal Nav2 reports as reached, the
 card waits for the base to stop and creeps back toward the target at low speed
-on ``/cmd_vel``, closed loop on ``/odom`` (fine correction). It only ever moves
-back over ground the base has just covered; it never extends a move.
+through the device's streamed-velocity route (``servo_prepare`` /
+``servo_publish``, as ``base_servo``), closed loop on ``/odom`` (fine
+correction). It only ever moves back over ground the base has just covered; it
+never extends a move.
 """
 
 from __future__ import annotations
@@ -23,6 +25,7 @@ import time
 import uuid
 
 from contracts import fresh
+from device import _notify_completion
 
 ACTIONS = ("start", "info", "move_by", "rotate", "cancel", "stop")
 STATUS = {4: "completed", 5: "cancelled", 6: "error"}
@@ -32,6 +35,10 @@ SETTLE_TICK_S = 0.05        # /odom poll period while the base coasts to a stop
 SETTLE_SPEED_MPS = 0.01     # below both rates the base counts as still
 SETTLE_RATE_DEG_S = 1.0
 TRIM_RATE_WINDOW_S = 0.15   # /odom span used to estimate the creep speed
+# Inside the 1 cm / 1.5 deg loop: at the 0.03 m/s creep 0.2 s is 6 mm unobserved.
+LOOP_ODOM_MAX_AGE_S = 0.2
+RESPONSE_WAIT_S = 2.0       # longest a completion waits for its MCP response
+ZERO = (0.0,) * 6
 
 
 def _yaw(q) -> float:
@@ -125,8 +132,11 @@ class BaseMovePlugin:
         self.spin_speed = None
         self.generation = 0
         self._notify = notify
+        self._responses = {}  # action_id -> Event set once its MCP response went out
         self._sleep = time.sleep
         self._spawn = lambda fn: threading.Thread(target=fn, name="base_move_settle", daemon=True).start()
+        self._background = lambda fn: threading.Thread(target=fn, name="base_move_completion",
+                                                       daemon=True).start()
 
     # ── card declaration ────────────────────────────────────────────────
     def get_tool(self) -> dict:
@@ -301,9 +311,7 @@ class BaseMovePlugin:
         The card reads the value; it never changes vendor parameters.
         """
         if self.param_client is None:
-            if self.cfg.get("verify_spin_speed", True):
-                raise RuntimeError("cannot verify the vendor spin speed; set behavior_server")
-            return
+            raise RuntimeError("cannot verify the vendor spin speed; set behavior_server")
         from rcl_interfaces.srv import GetParameters
         request = GetParameters.Request()
         request.names = ["max_rotational_vel"]
@@ -322,9 +330,9 @@ class BaseMovePlugin:
         p = msg.pose.pose
         return (p.position.x, p.position.y, _yaw(p.orientation))
 
-    def _odom_pose(self):
+    def _odom_pose(self, max_age_s=1.0):
         msg, received = self.device._get("odom")
-        if msg is None or not fresh(received, 1.0):
+        if msg is None or not fresh(received, max_age_s):
             return None
         return self._pose(msg)
 
@@ -401,12 +409,16 @@ class BaseMovePlugin:
                       "accept_deadline": time.monotonic() + self.accept_timeout,
                       "start_pose": start_pose, "feedback": None}
             self.goal = record
+            self._responses[record["action_id"]] = threading.Event()
             try:
                 future = self.clients[kind].send_goal_async(
                     goal, feedback_callback=lambda msg: self._feedback(record, msg))
             except Exception:
                 self.goal = None
+                self._responses.pop(record["action_id"], None)
                 raise
+        print(f"[base_move] {record['action_id']} {action} {target} sent to Nav2 {kind}, "
+              f"allowance {allowance:.1f} s", flush=True)
         future.add_done_callback(lambda f: self._accepted(record, f))
         return {"state": "accepted", "action_id": record["action_id"], "action": action,
                 "target": target, "time_allowance_s": round(allowance, 1), "vendor_action": kind}
@@ -444,6 +456,7 @@ class BaseMovePlugin:
                        }.get(status, f"Nav2 terminal status {status}")
         except Exception as exc:
             outcome, message = "error", f"{exc}"
+        print(f"[base_move] {record['action_id']} Nav2 ended: {outcome} ({message})", flush=True)
         self._settle_then_finish(record, outcome, message)
 
     def _settle_then_finish(self, record, status, message):
@@ -459,15 +472,25 @@ class BaseMovePlugin:
             self._finish(record, status, message)
 
     def _settle(self, record, status, message):
-        """Hold the chassis until /odom shows the base still, correct, then finish."""
-        settled = self._wait_still()
-        if settled and status == "completed" and self.trim_enabled:
-            trim = self._trim(record)
-            settled = trim.pop("settled")
-            record["fine_correction"] = trim
-            if trim["reason"] == "cancelled":
-                status, message = "cancelled", "cancelled during fine correction"
-        record["settled"] = settled
+        """Hold the chassis until /odom shows the base still, correct, then finish.
+
+        Runs on its own thread: whatever goes wrong, it must end in _finish, or
+        the chassis gate stays held and the caller never gets a completion.
+        """
+        try:
+            settled = self._wait_still()
+            if settled and status == "completed" and self.trim_enabled:
+                trim = self._trim(record)
+                settled = trim.pop("settled")
+                record["fine_correction"] = trim
+                if trim["reason"] == "cancelled":
+                    status, message = "cancelled", "cancelled during fine correction"
+            record["settled"] = settled
+        except Exception as exc:
+            print(f"[base_move] {record['action_id']} settle/fine correction failed: {exc}", flush=True)
+            record["settled"] = False
+            record.setdefault("fine_correction", {"reason": "failed", "detail": f"{exc}"})
+            status, message = "error", f"fine correction failed: {exc}; check the base"
         self._finish(record, status, message)
 
     def _wait_still(self) -> bool:
@@ -476,7 +499,8 @@ class BaseMovePlugin:
         try:
             for _ in range(max(1, math.ceil(self.settle_timeout / SETTLE_TICK_S))):
                 msg, received = self.device._get("odom")
-                if msg is not None and fresh(received, 1.0) and (last is None or received > last[1]):
+                if (msg is not None and fresh(received, LOOP_ODOM_MAX_AGE_S)
+                        and (last is None or received > last[1])):
                     pose = self._pose(msg)
                     if last is not None:
                         dt = received - last[1]
@@ -514,7 +538,7 @@ class BaseMovePlugin:
         sign = math.copysign(1.0, record["target"]["angle_deg" if spin else "distance_m"])
         passes, settled, reason = 0, True, "within_tolerance"
         while True:
-            pose = self._odom_pose()
+            pose = self._odom_pose(LOOP_ODOM_MAX_AGE_S)
             if record.get("stop_requested"):
                 reason = "cancelled"
                 break
@@ -539,6 +563,9 @@ class BaseMovePlugin:
                     reason = "cancelled"
                     break
                 record["state"] = "trimming"
+            print(f"[base_move] {record['action_id']} fine correction pass {passes}: "
+                  f"{(math.degrees(remaining) if spin else remaining):+.3f} {'deg' if spin else 'm'} to go",
+                  flush=True)
             outcome = self._creep(record, spin)
             settled = self._wait_still()
             if outcome != "done":
@@ -547,22 +574,29 @@ class BaseMovePlugin:
             if not settled:
                 reason = "not_settled"
                 break
-        pose = self._odom_pose()
+        pose = self._odom_pose(LOOP_ODOM_MAX_AGE_S)
         result = {"passes": passes, "reason": reason, "settled": settled}
+        if "trim_detail" in record:
+            result["detail"] = record.pop("trim_detail")
         if pose is not None:
             error = -self._remaining(record, pose)  # + means past the target
             result["error_deg" if spin else "error_m"] = round(math.degrees(error), 2) if spin else round(error, 3)
         return result
 
     def _creep(self, record, spin) -> str:
-        """One correction pass on the base command topic; always ends with zero commands."""
+        """One correction pass on the device's streamed-velocity route; always ends with zeros.
+
+        ``servo_prepare`` checks the robot state, the active base controller and
+        its cmd_vel_timeout (<= 0.5 s, so the base stops by itself if this thread
+        dies), and ``servo_publish`` re-checks state and controller on every
+        nonzero command, as for ``base_servo``.
+        """
         device = self.device
         try:
-            device._select_drive_topic()
-            publisher = device._drive_pub
-        except Exception:
-            return "base_topic_unavailable"
-        twist = device._twist_type
+            device.servo_prepare()
+        except Exception as exc:
+            record["trim_detail"] = f"{exc}"
+            return "base_not_ready"
         speed = self.trim_speed_rad if spin else self.trim_speed_mps
         direction, history, outcome = None, [], "timeout"
         try:
@@ -571,7 +605,7 @@ class BaseMovePlugin:
                     outcome = "cancelled"
                     break
                 msg, received = device._get("odom")
-                if msg is None or not fresh(received, 1.0):
+                if msg is None or not fresh(received, LOOP_ODOM_MAX_AGE_S):
                     outcome = "odom_unavailable"
                     break
                 remaining = self._remaining(record, self._pose(msg))
@@ -586,23 +620,27 @@ class BaseMovePlugin:
                 if remaining * direction <= max(closing, 0.0) * self.trim_lead:
                     outcome = "done"
                     break
-                if not device._drive_publisher_matched(publisher):
-                    outcome = "base_topic_lost"
+                values = list(ZERO)
+                values[5 if spin else 0] = direction * speed
+                try:
+                    device.servo_publish(values)
+                except Exception as exc:
+                    # Stale state, inactive controller or the subscriber gone.
+                    record["trim_detail"] = f"{exc}"
+                    outcome = "base_command_refused"
                     break
-                command = twist()
-                if spin:
-                    command.angular.z = direction * speed
-                else:
-                    command.linear.x = direction * speed
-                with device._drive_lock:
-                    publisher.publish(command)
                 self._sleep(SETTLE_TICK_S)
         finally:
-            for _ in range(self.trim_stop_repeats):
-                with device._drive_lock:
-                    publisher.publish(twist())
-                self._sleep(SETTLE_TICK_S)
+            self._zero_burst()
         return outcome
+
+    def _zero_burst(self):
+        for _ in range(self.trim_stop_repeats):
+            try:
+                self.device.servo_publish(ZERO)
+            except Exception as exc:
+                print(f"[base_move] zero velocity not sent: {exc}", flush=True)
+            self._sleep(SETTLE_TICK_S)
 
     def _measured(self, record):
         end = self._odom_pose()
@@ -637,10 +675,39 @@ class BaseMovePlugin:
             result[key] = round(math.degrees(traveled) if record["kind"] == "spin" else traveled, 3)
         with self.lock:
             self.last_result = {"action_id": record["action_id"], "status": status, **result}
-        notify = self._notify
-        if notify is None:
-            from device import _notify_completion as notify
-        notify(record["action_id"], status, result, self.name)
+        print(f"[base_move] {record['action_id']} {status}: {message}", flush=True)
+        self._deliver(record["action_id"], status, result)
+
+    def response_sent(self, action_id):
+        """MCP response hook: the caller now knows action_id, so its completion may be posted."""
+        with self.lock:
+            event = self._responses.get(action_id)
+        if event is not None:
+            event.set()
+
+    def _deliver(self, action_id, status, result):
+        """Post the completion only after the response carrying action_id went out.
+
+        Agent Core drops completions for action ids it has not registered yet; a
+        Nav2 rejection or watchdog end can beat the MCP response. Without the hook
+        (an older runtime) the completion goes out after RESPONSE_WAIT_S.
+        """
+        notify = self._notify or _notify_completion
+        with self.lock:
+            event = self._responses.get(action_id)
+
+        def post():
+            if event is not None and not event.wait(RESPONSE_WAIT_S):
+                print(f"[base_move] {action_id} response_sent not seen after {RESPONSE_WAIT_S:g} s; "
+                      "posting completion anyway", flush=True)
+            with self.lock:
+                self._responses.pop(action_id, None)
+            notify(action_id, status, result, self.name)
+
+        if event is None or event.is_set():
+            post()
+        else:
+            self._background(post)
 
     def cancel(self) -> dict:
         with self.lock:
@@ -652,8 +719,10 @@ class BaseMovePlugin:
                 # Nav2 has already ended the goal. Skip or end the fine
                 # correction; the card sends zero velocity and waits for the stop.
                 record["stop_requested"] = True
+                print(f"[base_move] {record['action_id']} cancel during {record['state']}", flush=True)
                 return {"state": record["state"], "action_id": record["action_id"]}
             record["state"] = "canceling"
+            print(f"[base_move] {record['action_id']} cancel requested", flush=True)
             handle = record.get("handle")
         if handle is not None and handle.accepted:
             response = self.device._wait_future(handle.cancel_goal_async(), 5.0)

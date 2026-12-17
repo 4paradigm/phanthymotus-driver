@@ -156,9 +156,9 @@ class FakeDevice:
     def __init__(self):
         self._cfg = {"plugins": {"base_drive": {"max_linear_mps": 0.5, "max_angular_deg_s": 45.0,
                                                 "stop_repetitions": 5}}}
-        self._drive_lock = threading.Lock()
-        self._twist_type = Twist
         self._drive_pub = Publisher()
+        self.servo_ready = True
+        self.prepared = 0
         self._base_gate = threading.RLock()
         self._base_servo = None
         self.odom = odom()
@@ -183,12 +183,22 @@ class FakeDevice:
     def base_check_available(self, owner):
         self.checked.append(owner)
 
-    def _select_drive_topic(self):
-        return "/cmd_vel", {"/cmd_vel": 1}
+    def servo_prepare(self, dry_run=False):
+        if not self.servo_ready:
+            raise RuntimeError("controller movebase3_drive_controller is 'inactive', expected 'active'")
+        self.prepared += 1
 
-    @staticmethod
-    def _drive_publisher_matched(publisher):
-        return publisher.get_subscription_count() > 0
+    def servo_publish(self, values):
+        """Like device.servo_publish: nonzero output needs ready state and a subscriber."""
+        matched = self._drive_pub.get_subscription_count() > 0
+        if any(values):
+            self._ensure_motion_ready()
+            if not matched:
+                raise RuntimeError("base command subscriber disappeared or device is closing")
+        msg = Twist()
+        msg.linear.x, msg.angular.z = values[0], values[5]
+        self._drive_pub.publish(msg)
+        return matched
 
 
 def config():
@@ -204,6 +214,15 @@ class BaseMoveTest(unittest.TestCase):
                                              notify=lambda *a: self.notes.append(a))
         # Settle in the calling thread; each tick delivers a fresh /odom sample.
         self.card._spawn = lambda fn: fn()
+        # The MCP runtime calls response_sent once the reply with action_id went out.
+        dispatch = self.card.dispatch
+
+        def dispatched(action, args):
+            reply = dispatch(action, args)
+            if "action_id" in reply:
+                self.card.response_sent(reply["action_id"])
+            return reply
+        self.card.dispatch = dispatched
         self.coast = []
         self.card._sleep = self._tick
         self.plant = None  # set to a lag queue to simulate the base under /cmd_vel
@@ -495,8 +514,72 @@ class BaseMoveTest(unittest.TestCase):
         self.coast = [None] * 12 + [lambda: setattr(self.device._drive_pub, "matched", False)]
         status, result = self.finish_at("spin", odom(yaw=math.radians(-113.6)), angle_deg=-90)
         self.assertEqual(status, "completed")
-        self.assertEqual(result["fine_correction"]["reason"], "base_topic_lost")
+        trim = result["fine_correction"]
+        self.assertEqual(trim["reason"], "base_command_refused")
+        self.assertIn("subscriber disappeared", trim["detail"])
         self.assertEqual(self.device._drive_pub.sent[-5:], [(0.0, 0.0)] * 5)
+
+    def test_stale_robot_state_mid_creep_ends_the_correction(self):
+        self.coast = [None] * 12 + [lambda: setattr(self.device, "ready", False)]
+        status, result = self.finish_at("spin", odom(yaw=math.radians(-113.6)), angle_deg=-90)
+        self.assertEqual(result["fine_correction"]["reason"], "base_command_refused")
+        self.assertIn("fresh joint and hardware state", result["fine_correction"]["detail"])
+        self.assertEqual(self.device._drive_pub.sent[-5:], [(0.0, 0.0)] * 5)
+
+    def test_inactive_controller_skips_the_correction(self):
+        self.device.servo_ready = False
+        status, result = self.finish_at("drive_on_heading", odom(x=0.341), distance_m=0.3)
+        self.assertEqual(status, "completed")
+        trim = result["fine_correction"]
+        self.assertEqual((trim["reason"], trim["passes"]), ("base_not_ready", 1))
+        self.assertIn("inactive", trim["detail"])
+        self.assertEqual(self.device._drive_pub.sent, [])
+
+    def test_stale_odom_mid_creep_stops_the_creep(self):
+        def stall():
+            self.card._sleep = lambda _s: None  # /odom stops arriving
+            self.device.odom_time -= 1.0
+        self.coast = [None] * 12 + [stall]
+        status, result = self.finish_at("spin", odom(yaw=math.radians(-113.6)), angle_deg=-90)
+        self.assertEqual(result["fine_correction"]["reason"], "odom_unavailable")
+        self.assertFalse(result["settled"])
+        self.assertEqual(self.device._drive_pub.sent[-5:], [(0.0, 0.0)] * 5)
+
+    def test_failure_during_correction_still_frees_the_chassis(self):
+        def broken(values):
+            raise OSError("publisher destroyed")
+        self.device.servo_publish = broken
+        status, result = self.finish_at("spin", odom(yaw=math.radians(-113.6)), angle_deg=-90)
+        self.assertEqual(status, "completed")
+        self.assertEqual(result["fine_correction"]["reason"], "base_command_refused")
+        self.assertIsNone(self.card.goal)
+        self.assertEqual(len(self.notes), 1)
+
+    def test_unexpected_settle_error_ends_the_action(self):
+        def boom(record):
+            raise ValueError("odom message malformed")
+        self.card._trim = boom
+        status, result = self.finish_at("spin", odom(yaw=math.radians(-113.6)), angle_deg=-90)
+        self.assertEqual(status, "error")
+        self.assertIn("fine correction failed", result["message"])
+        self.assertFalse(result["settled"])
+        self.assertIsNone(self.card.goal)
+        self.assertEqual(len(self.notes), 1)
+
+    def test_completion_waits_for_the_mcp_response(self):
+        held = []
+        self.card._background = held.append
+        with fake_ros():
+            reply = base_move.BaseMovePlugin.dispatch(self.card, "move_by", {"distance_m": 0.5})
+            handle = Handle()
+            handle.accepted = False
+            self.sent("drive_on_heading")[0][2].set(handle)
+        self.assertIsNone(self.card.goal)       # the chassis is free at once
+        self.assertEqual(self.notes, [])        # but Core has not seen the action id yet
+        self.card.response_sent(reply["action_id"])
+        held[0]()
+        self.assertEqual([(n[0], n[1]) for n in self.notes], [(reply["action_id"], "error")])
+        self.assertEqual(self.card._responses, {})
 
     def test_cancel_before_acceptance_cancels_once_accepted(self):
         with fake_ros():

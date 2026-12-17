@@ -102,8 +102,8 @@ plugins:
       source: "configured"
       provenance: "Operator-selected 0.33 m chassis half-width, checked against vendor CAD; retain vendor Nav2 0.37 m turning radius"
   base_move:
-    # Measured on Panther hardware (README). Off and not listed in driver.yaml
-    # until a Skill needs it and the fine correction is measured on the robot.
+    # Measured on Panther hardware (README), the fine correction included
+    # (2026-12-17). Off and not listed in driver.yaml until a Skill needs it.
     enabled: false
     # Vendor Nav2 behavior server already running on the robot.
     behavior_server: "/behavior_server"
@@ -135,10 +135,14 @@ plugins:
     settle_timeout_s: 3.0
     settle_still_s: 0.3
     # Fine correction after a goal Nav2 reports as reached: creep back over
-    # the overshoot on /cmd_vel, closed loop on /odom, and release the command
-    # trim_lead_s early (the base coasts about speed x 0.35-0.4 s, measured
-    # 2026-12-17). Only overshoots are corrected, so the base re-enters only
-    # ground it has just covered. Speeds are capped by base_drive.
+    # the overshoot through servo_prepare/servo_publish (the base_servo route:
+    # fresh robot state, active controller, cmd_vel_timeout <= 0.5 s), closed
+    # loop on /odom, and release the command trim_lead_s early (the base coasts
+    # about speed x 0.35-0.4 s, measured 2026-12-17). Only overshoots are
+    # corrected, so the base re-enters only ground it has just covered; the
+    # creep is not checked against the costmap. Speeds are capped by
+    # base_drive. Measured 2026-12-17: 90 deg turn 114.8 -> 90.7 deg, 0.3 m
+    # move 0.351 -> 0.303 m, one pass each.
     trim_enabled: true
     trim_tolerance_m: 0.01
     trim_tolerance_deg: 1.5
