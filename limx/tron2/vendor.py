@@ -136,13 +136,13 @@ class RobotReader:
         self._joint_poll_wake = None  # Create on the reader's running loop.
 
     @contextmanager
-    def pose_feedback(self):
+    def pose_feedback(self, interval=POSE_JOINT_POLL_SECONDS):
         """Temporarily sample faster, using the existing single WS reader only.
 
         Keep the same arrival tolerances, sample count and stable-time window.
         A lease changes read-only query cadence, never a motor command or mode.
         """
-        lease = object()
+        lease = (object(), interval)
         self._pose_feedback_leases.add(lease)
         if self._joint_poll_wake is not None:
             self._joint_poll_wake.set()
@@ -155,7 +155,7 @@ class RobotReader:
 
     def joint_poll_interval(self):
         normal = self.settings['poll_interval_seconds']
-        return min(normal, POSE_JOINT_POLL_SECONDS) if self._pose_feedback_leases else normal
+        return min([normal] + [interval for _, interval in self._pose_feedback_leases])
 
     async def _wait_for_joint_poll(self, started):
         if self._joint_poll_wake is None:

@@ -377,6 +377,8 @@ class TrajectoryTests(unittest.IsolatedAsyncioTestCase):
         from device import VERSION
         self.assertEqual(check.VERSION,VERSION)
         self.adapter.registered_id='offline-registered'
+        self.adapter.enabled = ['joints', 'arm_control', 'move_head', 'gripper', 'pose',
+                                'camera', 'camera_left', 'camera_right', 'loco_servo_arm']
         self.reader.send_moveh=AsyncMock()
         self.reader.send_pose_servoj=AsyncMock()
         app=web.Application();app.router.add_get('/health',self.adapter.health)

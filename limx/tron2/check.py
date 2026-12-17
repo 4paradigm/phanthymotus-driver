@@ -111,11 +111,15 @@ def run_check(timeout=20, camera=False):
         raise ValueError('Expected skeleton sensor, optional camera/arm_control and model resource')
     camera_tools = {tool['name']: tool for tool in tools if tool['name'] in CAMERA_SOURCES}
     for name, camera_tool in camera_tools.items():
-        if camera_tool['topic_out'] != [{'topic': CAMERA_SOURCES[name][0], 'format': 'image/jpeg'}] \
+        topic = CAMERA_SOURCES[name][0]
+        ports = [{'topic': topic, 'format': 'image/jpeg',
+                  'camera_info': {'schema': 'motus.camera/1', 'topic': topic, 'id': name}}]
+        if camera_tool['topic_out'] != ports \
                 or camera_tool['inputSchema']['properties']['action']['enum'] != ['info', 'start', 'stop']:
             raise ValueError('Unexpected camera topic, format or lifecycle')
         camera_info = rpc('tools/call', {'name': name, 'arguments': {'action': 'info'}})
-        if camera_info.get('isError') or json.loads(camera_info['content'][0]['text']).get('read_only') is not True:
+        info = {} if camera_info.get('isError') else json.loads(camera_info['content'][0]['text'])
+        if info.get('read_only') is not True or info.get('topic_out') != ports:
             raise ValueError('Camera information request failed')
     if 'model' not in names:
         raise ValueError('Skeleton model resource is missing')

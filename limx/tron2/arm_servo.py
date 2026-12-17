@@ -6,6 +6,7 @@ on the existing asyncio loop. 30 Hz input and target 300 Hz vendor output are
 separate rates. No catch-up bursts, automatic home or success ACK fabrication.
 """
 import asyncio
+from contextlib import nullcontext
 import json
 import math
 import os
@@ -22,11 +23,7 @@ SERVO_LOWER = tuple(ARM_LOWER) + tuple(low for low, _ in HEAD_RAD_LIMITS)
 SERVO_UPPER = tuple(ARM_UPPER) + tuple(high for _, high in HEAD_RAD_LIMITS)
 
 STATE_TOPIC = '/limx_tron2/servo/state'
-# Cap proprioceptive state publishing at 20 Hz (50 ms min interval): TRON2's
-# active joint poll runs at 10 Hz (POSE_JOINT_POLL_SECONDS=0.1) and idle poll
-# at poll_interval_seconds (default 0.5 s) while read_gripper shares the single
-# vendor WebSocket without blocking 300 Hz ServoJ. 20 Hz avoids busy-looping on
-# fast/mock transports while publishing promptly whenever fresh samples arrive.
+# Cap both state publication and its read-only joint poll; retain receipt stamps.
 STATE_MAX_HZ = 20.0
 
 DEFAULT_EXPECTED_HZ = 30.0
@@ -175,6 +172,7 @@ class ArmServoPlugin:
             'input': self.input_topic, 'dry_run': self.dry_run,
             'max_obs_age_ms': self.max_obs_age_ms,
             'state_topic': STATE_TOPIC,
+            'topic_out': [{'topic': STATE_TOPIC, 'format': 'state/joint'}],
             'state_published': self.state_published,
             'state_skipped': self.state_skipped,
             'state_last_error': self.state_last_error,
@@ -370,11 +368,9 @@ class ArmServoPlugin:
         sample = self.reader.sample('joint_state')
         data = skeleton_stream(sample, profile)
         age = sample.get('reception_age_seconds')
-        poll_interval = self.reader.joint_poll_interval() if callable(getattr(self.reader, 'joint_poll_interval', None)) else 0.0
-        max_age = max(MAX_FEEDBACK_AGE, poll_interval * 1.5)
         if (not data['status']['available']
                 or isinstance(age, bool) or not isinstance(age, (int, float))
-                or not math.isfinite(age) or age < 0 or age > max_age):
+                or not math.isfinite(age) or age < 0 or age > MAX_FEEDBACK_AGE):
             raise ValueError('需要新鲜的16关节反馈')
         received_at = sample.get('received_at')
         if isinstance(received_at, bool) or not isinstance(received_at, (int, float)) or not math.isfinite(received_at) or received_at <= 0:
@@ -414,7 +410,12 @@ class ArmServoPlugin:
         }
 
     async def _state_loop(self):
+        # The single WebSocket reader also drains gripper replies during each joint poll.
         period = 1.0 / STATE_MAX_HZ
+        with self.reader.pose_feedback(period) if self._can_publish_state() else nullcontext():
+            await self._publish_states(period)
+
+    async def _publish_states(self, period):
         while self.running:
             started = time.monotonic()
             try:

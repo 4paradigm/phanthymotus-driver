@@ -53,7 +53,7 @@ class Reader:
         return base
 
     @contextmanager
-    def pose_feedback(self):
+    def pose_feedback(self, interval=.1):
         self.lease += 1
         try:
             yield
@@ -399,6 +399,8 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
             error, result = await call(action='info')
             self.assertFalse(error); self.assertEqual(result['state'], 'ready')
             self.assertEqual(result['max_obs_age_ms'], 300)
+            self.assertEqual(result['state_topic'], STATE_TOPIC)
+            self.assertEqual(result['topic_out'], [{'topic': STATE_TOPIC, 'format': 'state/joint'}])
             error, result = await call(action='config')
             self.assertTrue(error)
             for value in (None, 'true', 1):
@@ -719,6 +721,22 @@ class StateAndObsAgeTests(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self):
         await self.card.close()
 
+    async def test_state_poll_lease_does_not_change_other_owners_or_idle_period(self):
+        card, socket = real_transport_plugin()
+        card.publisher = self.bus
+        card.reader.read_gripper = self.reader.read_gripper
+        with card.reader.pose_feedback():
+            try:
+                await card.call({'action': 'start', 'input_topic': '/test/control'})
+                await asyncio.sleep(0)
+                self.assertEqual(card.reader.joint_poll_interval(), 1 / STATE_MAX_HZ)
+                self.assertTrue(self.bus.published)
+                self.assertFalse(socket.packets)
+            finally:
+                await card.close()
+            self.assertEqual(card.reader.joint_poll_interval(), .1)
+        self.assertEqual(card.reader.joint_poll_interval(), .5)
+
     async def test_state_payload_order_gripper_inverse_and_oldest_stamp(self):
         from unittest.mock import patch
         self.reader.q = [round(0.01 * (i + 1), 3) for i in range(16)]
@@ -756,6 +774,10 @@ class StateAndObsAgeTests(unittest.IsolatedAsyncioTestCase):
         while self.card.state_published < 1 and time.monotonic() < deadline:
             await asyncio.sleep(.01)
         self.assertGreaterEqual(self.card.state_published, 1)
+        self.assertEqual(self.reader.lease, 1)
+        self.assertIsNone(self.reader._pose_servo)
+        self.assertEqual(self.reader.sent, [])
+        self.assertEqual(self.reader.gripper_sent, [])
         topic, payload = self.bus.published[-1]
         self.assertEqual(topic, STATE_TOPIC)
         self.assertEqual(payload['dof'], 18)
@@ -777,6 +799,7 @@ class StateAndObsAgeTests(unittest.IsolatedAsyncioTestCase):
         # Stopping cancels the state loop cleanly; no further publishes occur.
         await self.card.call({'action': 'stop'})
         self.assertIsNone(self.card.state_task)
+        self.assertEqual(self.reader.lease, 0)
         count = len(self.bus.published)
         await asyncio.sleep(.08)
         self.assertEqual(len(self.bus.published), count)
@@ -830,6 +853,33 @@ class StateAndObsAgeTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(self.card.state_published, 1)
         self.assertIsNone(self.card.info()['state_last_error'])
         self.assertFalse(self.card.paused)
+
+    async def test_15hz_chunk_then_watchdog_releases_writer(self):
+        from functools import partial
+        from unittest.mock import patch
+        from common.control import ControlSink
+
+        now = 1000  # Drive the sink clock, not the host scheduler, across the 200 ms boundary.
+        await self.card.call({'action': 'config', 'max_obs_age_ms': 1500})
+        with patch('arm_servo.ControlSink', partial(ControlSink, clock=lambda: now)):
+            await self.card.call({'action': 'start', 'input_topic': '/test/control'})
+        obs = int(time.time() * 1000) - 500
+        for seq in range(1, 6):
+            now += 67
+            cmd = message(seq=seq, ttl=500, offset=.001 * seq)
+            cmd['obs_stamp_ms'] = obs
+            self.bus.callback(json.dumps(cmd))
+            await asyncio.sleep(0)  # Drain the ROS mailbox.
+            self.assertEqual(self.card.applied, seq, self.card.last_outcome)
+        self.assertIsNotNone(self.reader._pose_servo, self.card.error)
+        now += 199
+        self.assertIsNone(self.card.sink.tick())
+        now += 1
+        self.assertIn('watchdog', self.card.sink.tick().reason)
+        self.assertIsNone(self.card.target)
+        await asyncio.wait_for(self.card.output_task, 1)
+        self.assertIsNone(self.reader._pose_servo)
+        self.assertEqual(self.reader.lease, 1)  # State only, no writer.
 
     async def test_slow_gripper_state_read_never_blocks_servoj_loop(self):
         self.reader.gripper_delay = .25
