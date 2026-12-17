@@ -28,12 +28,14 @@ class FakeClock:
         self.now += float(dt)
 
 
-class FakeInterruptGroup:
+class StrictInterruptGroup:
+    """Matches real device.MotionInterruptGroup.blocking_outputs() signature (no `exclude` kwarg)."""
+
     def __init__(self, blockers: list[str] | None = None):
         self.blockers = list(blockers or [])
 
-    def blocking_outputs(self, *, exclude=()):
-        return [name for name in self.blockers if name not in exclude]
+    def blocking_outputs(self) -> list[str]:
+        return list(self.blockers)
 
 
 def make_cmd(
@@ -128,7 +130,7 @@ class TestT800LocoServoPlugin(unittest.TestCase):
             clock=self.clock,
         )
         if blockers is not None:
-            plugin.set_interrupt_group(FakeInterruptGroup(blockers))
+            plugin.set_interrupt_group(StrictInterruptGroup(blockers))
         self.addCleanup(plugin.stop)
         return plugin
 
@@ -141,6 +143,11 @@ class TestT800LocoServoPlugin(unittest.TestCase):
         self.assertTrue(tool["inputSchema"]["x-is-dangerous"])
         self.assertEqual(tool["inputSchema"]["x-hooks"]["on_interrupt_motion"]["action"], "pause")
         self.assertIn("configSchema", tool)
+        # P1-3: model surface only exposes pause/resume; safety switches stay in configSchema.
+        self.assertEqual(set(tool["inputSchema"]["x-action-params"].keys()), {"pause", "resume"})
+        self.assertNotIn("config", tool["inputSchema"]["properties"]["action"]["enum"])
+        for switch in ("dry_run", "rotate_only", "require_standing"):
+            self.assertNotIn(switch, tool["inputSchema"]["properties"])
 
         # Missing input_topic is rejected
         err = plugin.dispatch("start", {})
@@ -286,6 +293,134 @@ class TestT800LocoServoPlugin(unittest.TestCase):
         stopped = plugin.dispatch("stop", {})
         self.assertEqual(stopped["state"], "idle")
         self.assertFalse(plugin.output_reserved())
+        self.assertEqual(self.published[-1], (0.0, 0.0, 0.0))
+
+    def test_enabling_rotate_only_mid_motion_immediately_brakes_and_clears_repeat_cache(self):
+        plugin = self._make_plugin({"dry_run": False, "publish_rate_hz": 50.0})
+        started = plugin.dispatch("start", {"input_topic": "/actucore/navi/cmd"})
+        desc = started["control_interface"]
+        plugin.handle_command(make_cmd([0.15, 0.0, 0.0, 0.0, 0.0, 0.0], ts=self.clock(), seq=1, descriptor=desc))
+        self.assertEqual(self.published[-1], (0.15, 0.0, 0.0))
+
+        # Tightening rotate_only must brake immediately and clear _live_twist so the
+        # 50Hz repeat thread never republishes the stale translation command.
+        res = plugin.dispatch("config", {"rotate_only": True})
+        self.assertTrue(res["ok"])
+        self.assertEqual(self.published[-1], (0.0, 0.0, 0.0))
+        count_after_brake = len(self.published)
+        time.sleep(0.06)
+        self.assertEqual(self.published[count_after_brake:], [])
+
+    def test_dry_run_global_halt_never_publishes_zero_velocity(self):
+        plugin = self._make_plugin({"dry_run": True})
+        started = plugin.dispatch("start", {"input_topic": "/actucore/navi/cmd"})
+        desc = started["control_interface"]
+        plugin.handle_command(make_cmd([0.20, 0.0, 0.0, 0.0, 0.0, 0.0], ts=self.clock(), seq=1, descriptor=desc))
+        halted = plugin.halt()
+        self.assertEqual(halted["state"], "paused")
+        self.assertEqual(self.published, [])
+
+    def test_rewiring_topic_stays_blocked_when_zero_brake_fails(self):
+        plugin = self._make_plugin({"dry_run": False})
+        started = plugin.dispatch("start", {"input_topic": "/actucore/navi/cmd"})
+        desc = started["control_interface"]
+        plugin.handle_command(make_cmd([0.15, 0.0, 0.0, 0.0, 0.0, 0.0], ts=self.clock(), seq=1, descriptor=desc))
+        # Simulate a publish failure during old-session teardown when switching topics.
+        plugin._sub_node = object()
+        self.publish_error = RuntimeError("dds brake error")
+        rewired = plugin.dispatch("start", {"input_topic": "/actucore/navi/cmd_v2"})
+        self.assertEqual(rewired["state"], "error")
+        self.assertTrue(rewired["release_failed"])
+        self.assertFalse(plugin._running)
+
+    def test_real_bundle_dispatch_arbitration_and_live_to_dry_run_config(self):
+        import importlib.util
+        import types
+
+        fake_rclpy = types.ModuleType("rclpy")
+        fake_executors = types.ModuleType("rclpy.executors")
+        fake_context = types.ModuleType("rclpy.context")
+        fake_executors.MultiThreadedExecutor = object
+        fake_context.Context = object
+        fake_rclpy.executors = fake_executors
+        fake_yaml = types.ModuleType("yaml")
+        fake_yaml.safe_load = lambda _v: {}
+        injected = {
+            "rclpy": fake_rclpy,
+            "rclpy.executors": fake_executors,
+            "rclpy.context": fake_context,
+            "yaml": fake_yaml,
+        }
+        previous = {k: sys.modules.get(k) for k in injected}
+        try:
+            for k, mod in injected.items():
+                sys.modules.setdefault(k, mod)
+            spec = importlib.util.spec_from_file_location("t800_main_real_bundle_test", T800_DIR / "main.py")
+            main_mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(main_mod)
+        finally:
+            for k, orig in previous.items():
+                if orig is None:
+                    sys.modules.pop(k, None)
+                else:
+                    sys.modules[k] = orig
+
+        # Build a real T800DeviceBundle shell with a strict (no-exclude) interrupt group.
+        bundle = main_mod.T800DeviceBundle.__new__(main_mod.T800DeviceBundle)
+        bundle._motion_events = None
+        loco_active = {"value": True}
+
+        class RealSigInterruptGroup:
+            def __init__(self):
+                self._callbacks = {}
+
+            def register(self, name, cb, is_active):
+                self._callbacks[name] = (cb, is_active)
+
+            def blocking_outputs(self) -> list[str]:
+                return [n for n, (_cb, fn) in self._callbacks.items() if fn()]
+
+        group = RealSigInterruptGroup()
+        group.register("locomotion", lambda: {"state": "stopped"}, lambda: loco_active["value"])
+
+        plugin = self._make_plugin({"dry_run": False})
+        plugin.set_interrupt_group(group)
+        group.register("loco_servo", plugin.halt, plugin.output_reserved)
+
+        class DummyLoco:
+            def get_tool(self):
+                return {"name": "loco", "type": "actuator", "inputSchema": {"type": "object"}}
+
+            def dispatch(self, action, args):
+                return {"state": "called", "action": action}
+
+        bundle._motion_interrupt_group = group
+        bundle._active_plugins = [plugin, DummyLoco()]
+
+        # 1. While locomotion is active, live loco_servo start is blocked!
+        blocked = bundle.dispatch("loco_servo", {"action": "start", "input_topic": "/actucore/navi/cmd"})
+        self.assertIn("error", blocked)
+        self.assertEqual(blocked["blocking_outputs"], ["locomotion"])
+
+        # 2. Once locomotion stops, live loco_servo starts cleanly.
+        loco_active["value"] = False
+        started = bundle.dispatch("loco_servo", {"action": "start", "input_topic": "/actucore/navi/cmd"})
+        self.assertEqual(started["state"], "ready")
+        self.assertTrue(plugin.output_reserved())
+
+        # 3. While loco_servo is live, loco move is blocked by ["loco_servo"].
+        loco_blocked = bundle.dispatch("loco", {"action": "move", "vx": 0.2})
+        self.assertIn("error", loco_blocked)
+        self.assertEqual(loco_blocked["blocking_outputs"], ["loco_servo"])
+
+        # 4. While loco_servo is live, config(dry_run=True) MUST NOT self-block and MUST brake.
+        plugin.handle_command(
+            make_cmd([0.15, 0.0, 0.0, 0.0, 0.0, 0.0], ts=self.clock(), seq=1, descriptor=started["control_interface"])
+        )
+        self.assertEqual(self.published[-1], (0.15, 0.0, 0.0))
+        to_dry = bundle.dispatch("loco_servo", {"action": "config", "dry_run": True})
+        self.assertTrue(to_dry["ok"])
+        self.assertTrue(to_dry["dry_run"])
         self.assertEqual(self.published[-1], (0.0, 0.0, 0.0))
 
     def test_packaging_and_metadata_include_loco_servo(self):

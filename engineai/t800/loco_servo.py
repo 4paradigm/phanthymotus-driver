@@ -363,11 +363,14 @@ class T800LocoServoPlugin:
         """Immediate safe stop without tearing down ROS publisher."""
         with self._lock:
             was_running = self._running
+            was_live = self._active_motion or self._release_failed or not self._dry_run
             if not was_running and not self._active_motion and not self._release_failed:
                 return {"state": "idle", "was_active": False}
             self._paused = True
             self._epoch += 1
-        self._hold(force_live=True)
+        # In dry_run mode (with no active live motion or pending failed release),
+        # never emit a zero BodyVelCmd onto the robot domain.
+        self._hold(force_live=was_live)
         self._rebase_zero()
         with self._lock:
             if self._release_failed:
@@ -416,43 +419,19 @@ class T800LocoServoPlugin:
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["start", "stop", "pause", "resume", "info", "status", "config"],
+                        # `config` is handled by dispatch() for the canvas
+                        # configSchema modal, but deliberately omitted from
+                        # the tool enum and x-action-params so an LLM cannot
+                        # disable dry_run / require_standing / rotate_only.
+                        "enum": ["start", "stop", "pause", "resume", "info"],
                     },
                     "input_topic": {
                         "type": "string",
                         "description": "control/velocity 指令流话题（如 /actucore/navi/cmd）",
                     },
-                    "dry_run": {
-                        "type": "boolean",
-                        "description": "空跑模式：只校验和计数，不向 /motion/body_vel_cmd 发送运动指令",
-                    },
-                    "rotate_only": {
-                        "type": "boolean",
-                        "description": "仅原地转向：将 vx/vy 清零，只执行 wz",
-                    },
-                    "require_standing": {
-                        "type": "boolean",
-                        "description": "要求 T800 处于可行走运控状态（rl_basic/walk/lower_body_balance）才允许执行",
-                    },
                 },
                 "required": ["action"],
                 "x-action-params": {
-                    "start": {
-                        "params": ["input_topic", "dry_run", "rotate_only", "require_standing"],
-                        "description": "订阅 control/velocity 指令流并启动底盘速度伺服",
-                    },
-                    "stop": {
-                        "params": [],
-                        "description": "停稳底盘并取消订阅，退回空闲态",
-                    },
-                    "info": {
-                        "params": [],
-                        "description": "查看当前状态、已执行计数、实时运控状态与安全开关",
-                    },
-                    "status": {
-                        "params": [],
-                        "description": "查看当前状态、已执行计数、实时运控状态与安全开关",
-                    },
                     "pause": {
                         "params": [],
                         "description": "立即停稳底盘并暂停消费指令流",
@@ -460,10 +439,6 @@ class T800LocoServoPlugin:
                     "resume": {
                         "params": [],
                         "description": "恢复消费指令流",
-                    },
-                    "config": {
-                        "params": ["dry_run", "rotate_only", "require_standing"],
-                        "description": "更新安全开关（dry_run / rotate_only / require_standing）",
                     },
                 },
                 "x-hooks": {
@@ -528,9 +503,11 @@ class T800LocoServoPlugin:
         if self._interrupt_group is None:
             return []
         try:
-            return list(self._interrupt_group.blocking_outputs(exclude=("loco_servo",)))
-        except Exception:
-            return []
+            outputs = list(self._interrupt_group.blocking_outputs())
+        except Exception as exc:
+            # Fail closed if the interrupt group cannot be queried.
+            return [f"interrupt_group_error:{exc}"]
+        return [name for name in outputs if name != "loco_servo"]
 
     def _validate_toggles(self, args: dict) -> tuple[dict | None, dict | None]:
         changed = {}
@@ -544,7 +521,8 @@ class T800LocoServoPlugin:
     def _apply_toggles(self, changed: dict, *, check_arbitration: bool = False) -> dict | None:
         if not changed:
             return {}
-        need_stop = False
+        need_stop_force_live = False
+        need_brake = False
         enabled_live = False
         with self._lock:
             will_be_live = (
@@ -564,19 +542,28 @@ class T800LocoServoPlugin:
                     }
             if "dry_run" in changed:
                 if not self._dry_run and changed["dry_run"] and self._running:
-                    need_stop = True
+                    need_stop_force_live = True
                 if self._dry_run and not changed["dry_run"]:
                     enabled_live = True
                 self._dry_run = changed["dry_run"]
             if "rotate_only" in changed:
+                if not self._rotate_only and changed["rotate_only"] and self._running:
+                    need_brake = True
                 self._rotate_only = changed["rotate_only"]
             if "require_standing" in changed:
+                if not self._require_standing and changed["require_standing"] and self._running:
+                    need_brake = True
                 self._require_standing = changed["require_standing"]
         if enabled_live:
             print("[loco_servo] live control enabled (dry_run=False)", flush=True)
-        if need_stop:
+        if need_stop_force_live:
             # Switching live -> dry_run while running must actively brake first.
             self._hold(force_live=True)
+            self._rebase_zero()
+        elif need_brake:
+            # Tightening rotate_only or require_standing must immediately clear
+            # any cached velocity in the 100Hz repeat loop and reset ControlSink.
+            self._hold()
             self._rebase_zero()
         return changed
 
@@ -701,6 +688,13 @@ class T800LocoServoPlugin:
         if old_node is not None:
             self._hold()
             self._close_node(old_node, old_ticker)
+            with self._lock:
+                if self._release_failed:
+                    return {
+                        "state": "error",
+                        "error": f"zero velocity release failed while switching input_topic: {self._release_error}",
+                        "release_failed": True,
+                    }
 
         self._ensure_repeat_thread()
 

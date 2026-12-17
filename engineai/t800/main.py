@@ -476,6 +476,28 @@ class T800DeviceBundle:
                         and bool(args.get("reset_after", False))
                     ):
                         safe_action = False
+                    if tool_name == "loco_servo":
+                        # Allow tightening safety switches (e.g. dry_run=True,
+                        # rotate_only=True) while loco_servo is live; check
+                        # other motion outputs on live start/resume/config.
+                        if action == "config" and args.get("dry_run") is not False:
+                            safe_action = True
+                        elif action in ("start", "resume", "config"):
+                            other_blockers = [
+                                name
+                                for name in interrupt_group.blocking_outputs()
+                                if name != "loco_servo"
+                            ]
+                            if other_blockers and (
+                                action != "start" or args.get("dry_run") is False or not getattr(plugin, "_dry_run", True)
+                            ):
+                                return {
+                                    "error": "motion output is active or still settling",
+                                    "tool": tool_name,
+                                    "action": action,
+                                    "blocking_outputs": other_blockers,
+                                }
+                            safe_action = True
                     if not safe_action:
                         blocking_outputs = interrupt_group.blocking_outputs()
                         if blocking_outputs:
