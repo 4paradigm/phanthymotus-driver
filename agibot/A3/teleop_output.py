@@ -62,14 +62,22 @@ class ArmLease:
     independently before enabling hardware output. Never unlink the lock file:
     doing so could create two separately locked inodes.
     """
-    def __init__(self, path):
+    def __init__(self, path, *, shared_fd=None):
         self.path = Path(path)
+        self.shared_fd = shared_fd
         self.fd = None
 
     def acquire(self):
         if self.fd is not None:
             raise ValueError("arm_lease_already_held")
-        fd = os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        if self.shared_fd is None:
+            fd = os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        else:
+            # dup and pass_fds preserve the same open file description. A new
+            # open(path) here would lose the lock when the coordinator exits.
+            if not os.path.samestat(os.fstat(self.shared_fd), self.path.lstat()):
+                raise ValueError("arm_output_lock_changed")
+            fd = os.dup(self.shared_fd)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BaseException:
@@ -94,6 +102,19 @@ class ControlObservation:
     motion_player_stopped: bool | None
     evidence_id: str
     authority_deadline_ns: int | None = None
+
+
+def decode_motion(response):
+    """Decode the MDU sample identically at admission and publication."""
+    if isinstance(response, dict):
+        header, info = response.get("header"), response.get("info")
+        if (isinstance(header, dict) and str(header.get("code")) == "0"
+                and isinstance(info, dict)):
+            action = info.get("current_action")
+            if isinstance(action, str) and action.startswith("MotionControlAction_"):
+                return (action == "MotionControlAction_MOTION"
+                        and info.get("status") == "MotionControlActionStatus_RUNNING")
+    return None
 
 
 class ControlStateCache:
@@ -129,16 +150,7 @@ class ControlStateCache:
 
     def update_mode(self, response, *, received_ns):
         with self.lock:
-            motion = None
-            if isinstance(response, dict):
-                header, info = response.get("header"), response.get("info")
-                if (isinstance(header, dict) and str(header.get("code")) == "0"
-                        and isinstance(info, dict)):
-                    action, status = info.get("current_action"), info.get("status")
-                    if isinstance(action, str) and action.startswith("MotionControlAction_"):
-                        motion = (action == "MotionControlAction_MOTION"
-                                  and status == "MotionControlActionStatus_RUNNING")
-            self._update("mode", motion, received_ns)
+            self._update("mode", decode_motion(response), received_ns)
 
     def update_estop(self, payload, *, received_ns):
         # Require the three stop switches explicitly. Protobuf adapters must
@@ -184,8 +196,13 @@ class ControlStateCache:
                     value = None
                 values[source] = value
                 stamps.append(stamp)
-            deadline = self.samples.get("authority", (None, 0))[1] + AUTHORITY_AGE_NS
-            stopped = values["authority"] if now < deadline else None
+            authority_deadline = self.samples.get("authority", (None, 0))[1] + AUTHORITY_AGE_NS
+            stopped = values["authority"] if now < authority_deadline else None
+            mode_deadline = self.samples.get("mode", (None, 0))[1] + self.max_ages["mode"]
+            if now >= mode_deadline:
+                values["mode"] = None
+            # Renewals cannot extend a reference already in the bridge queue.
+            deadline = min(authority_deadline, mode_deadline)
             return ControlObservation(self.clock_id, min(stamps), values["mode"], values["estop"],
                 external_writer_absent, stopped, "manager_stop_ack+56444_probe+live_arm_monitor", deadline)
 
@@ -245,7 +262,7 @@ class RobotReferenceBus:
 
     def __init__(self, *, publish, observe, stop_strategy, clock_id, lock_path,
                  clock=time.monotonic_ns, max_observation_age_ns=200_000_000, forward_deadline=False,
-                 begin_output=None):
+                 begin_output=None, lock_fd=None):
         if not all(callable(f) for f in (publish, observe, stop_strategy)):
             raise ValueError("real_output_callbacks_required")
         if not clock_id or type(max_observation_age_ns) is not int or not 0 < max_observation_age_ns <= 5_000_000_000:
@@ -255,7 +272,7 @@ class RobotReferenceBus:
         self.begin_output = begin_output
         self.clock, self.clock_id = clock, clock_id
         self.max_age = max_observation_age_ns
-        self.lease = ArmLease(lock_path)
+        self.lease = ArmLease(lock_path, shared_fd=lock_fd)
         self.lock = threading.RLock()
         self.owner = None
         self.transmitted = False

@@ -560,7 +560,7 @@ class ToolInventoryTests(unittest.TestCase):
             self.assertFalse(motion._play_lock.locked())
 
     def test_failed_motion_reset_keeps_player_reserved_until_successful_retry(self):
-        with patch.object(device, "_acp_notify") as notify:
+        with patch.object(device, "_notify_async") as notify:
             card, motion, transport = self._motion_pair()
             motion._play_action_id = "ongoing"
             transport.responses["MotionCommandService"] = {"state": "CommonState_FAILURE"}
@@ -572,10 +572,13 @@ class ToolInventoryTests(unittest.TestCase):
                 self.assertEqual(result["error"], "motion_play_busy")
                 switch.assert_not_called()
             self.assertEqual(motion._play_action_id, "ongoing")
-            notify.assert_not_called()
+            notify.assert_called_once_with("ongoing", "error", {
+                "reason": "reset", "error": "motion_reset_failed", "reset_confirmed": False}, "motion_play")
+            with self.assertRaises(device.RpcError):
+                motion.dispatch("reset", {})
             transport.responses.clear()
             self.assertEqual(motion.dispatch("stop", {})["state"], "stopped")
-            notify.assert_called_once_with("ongoing", "cancelled", {"reason": "cancelled_by_framework"}, "motion_play")
+            notify.assert_called_once()
             self.assertIsNone(motion._play_action_id)
 
     def test_live_teleop_cannot_switch_player_until_motion_reset_returns(self):
@@ -593,7 +596,7 @@ class ToolInventoryTests(unittest.TestCase):
         def spawn():
             card.process = types.SimpleNamespace(pid=None, poll=lambda: None, wait=lambda timeout: 0)
 
-        with patch.object(device, "_acp_notify") as notify, \
+        with patch.object(device, "_notify_async") as notify, \
                 patch.object(motion.nodes.rpc, "send_motion_command", side_effect=reset_rpc), \
                 patch.object(card.player, "set_running") as switch, \
                 patch.object(card, "_spawn", side_effect=spawn), patch.object(card, "_signal_group"), \
@@ -3663,6 +3666,7 @@ class RpcDispatchTests(unittest.TestCase):
             busy = motion.dispatch("execute", {"skill": "dance"})
             self.assertEqual(busy["reason"], "motion_busy")
             motion.dispatch("stop", {})
+            self._wait_until(lambda: notify.called)
             self.assertEqual(notify.call_args.args[:2], (started["action_id"], "cancelled"))
 
     def test_motion_play_rejects_unknown_or_unplayable_skills(self):
@@ -3705,7 +3709,8 @@ class RpcDispatchTests(unittest.TestCase):
         self.assertFalse(body["cmd_end"])
         self.assertEqual(body["motion_id"], "")
 
-    def test_motion_play_reset_timeout_cannot_release_idle_player_or_overlap_retry(self):
+    @patch.object(device, "_notify_async")
+    def test_motion_play_reset_timeout_cannot_release_idle_player_or_overlap_retry(self, notify):
         motion = self._motion_with_test_catalog()
         release = threading.Event()
 
@@ -3731,8 +3736,57 @@ class RpcDispatchTests(unittest.TestCase):
         self.assertEqual(motion.dispatch("stop", {})["state"], "stopped")
         with motion.reserve_player():
             self.assertIsNone(motion._play_action_id)
+        notify.assert_not_called()
 
-    def test_motion_play_failed_reset_suppresses_estimated_completion_until_retry(self):
+    def test_motion_play_active_reset_timeout_reports_error_without_waiting_for_acp(self):
+        motion = self._motion_with_test_catalog()
+        started = motion.dispatch("execute", {"skill": "wave"})
+        release_rpc, release_acp = threading.Event(), threading.Event()
+        notifying, notified = threading.Event(), threading.Event()
+        posts = []
+
+        def delayed_reset(**kwargs):
+            release_rpc.wait(5.)
+            return {"reset": "confirmed"}
+
+        def delayed_acp(*args):
+            posts.append((*args, motion._play_lock.locked()))
+            notifying.set()
+            release_acp.wait(5.)
+            notified.set()
+
+        with patch.object(device, "_acp_notify", side_effect=delayed_acp), \
+                patch.object(motion, "_RESET_TIMEOUT_S", .05), ThreadPoolExecutor(max_workers=1) as pool:
+            try:
+                with patch.object(motion.nodes.rpc, "send_motion_command", side_effect=delayed_reset):
+                    reset = pool.submit(motion.dispatch, "stop", {})
+                    with self.assertRaisesRegex(device.RpcTransportError, "motion_reset_timeout"):
+                        reset.result(timeout=2.)
+                    self.assertTrue(notifying.wait(1.))
+                    self.assertFalse(notified.is_set())
+                    self.assertEqual(posts, [(started["action_id"], "error", {
+                        "reason": "cancelled_by_framework", "error": "motion_reset_timeout",
+                        "reset_confirmed": False}, "motion_play", False)])
+                    with self.assertRaisesRegex(device.RpcError, "motion_reset_in_progress"):
+                        motion.dispatch("reset", {})
+                    release_rpc.set()
+                    motion._reset_worker.join(timeout=1.)
+                self.assertEqual(motion._play_action_id, started["action_id"])
+                with self.assertRaisesRegex(RuntimeError, "motion_play_busy"), motion.reserve_player():
+                    self.fail("late reset response released the player")
+                self.assertEqual(motion.dispatch("execute", {"skill": "wave"})["reason"], "motion_busy")
+                with patch.object(device, "_notify_async") as retry_notify:
+                    motion.dispatch("reset", {})
+                    retry_notify.assert_not_called()
+            finally:
+                release_rpc.set()
+                release_acp.set()
+            self.assertTrue(notified.wait(1.))
+            self.assertEqual(len(posts), 1)
+        with motion.reserve_player():
+            self.assertIsNone(motion._play_action_id)
+
+    def test_motion_play_failed_reset_suppresses_estimated_completion_and_retry_cancellation(self):
         motion = self._motion_with_test_catalog(wave=1)
         motion._PLAY_WORKER_TICK_S = .01
         resume, finished = threading.Event(), threading.Event()
@@ -3754,10 +3808,12 @@ class RpcDispatchTests(unittest.TestCase):
             finally:
                 resume.set()
             self.assertTrue(finished.wait(2.))
-            notify.assert_not_called()
+            self._wait_until(lambda: notify.called)
+            notify.assert_called_once_with(result["action_id"], "error", {
+                "reason": "reset", "error": "motion_reset_failed", "reset_confirmed": False}, "motion_play")
             self.assertEqual(motion._play_action_id, result["action_id"])
             motion.dispatch("reset", {})
-            notify.assert_called_once_with(result["action_id"], "cancelled", {"reason": "reset"}, "motion_play")
+            notify.assert_called_once()
 
     def test_motion_play_execute_reports_acp_completion(self):
         # A3 exposes no motion-status topic/RPC, so play is async: dispatch returns
@@ -3854,6 +3910,7 @@ class RpcDispatchTests(unittest.TestCase):
             self.assertEqual(motion._play_action_id, started["action_id"])
             notify.assert_not_called()
             motion.dispatch("reset", {})
+            self._wait_until(lambda: notify.called)
             self.assertEqual(notify.call_args.args[:2], (started["action_id"], "cancelled"))
 
     def test_motion_play_execute_rejected_outside_motion_state(self):

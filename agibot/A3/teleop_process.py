@@ -18,7 +18,7 @@ import time
 
 from common.motion.worker import send, receive
 from common.snapshot_archive import CompletionGate, acp_notify
-from .teleop_card import TeleopPreviewCard
+from .teleop_card import TeleopPreviewCard, deployment_mode
 from .teleop_motion_player import MDU_ENV, MotionPlayer, mdu_address
 from .teleop_output import ArmLease, arm_output_lock_path
 from .teleop_replay import validate_speed_scale
@@ -37,10 +37,8 @@ class TeleopProcessCard:
     def __init__(self, plugin_config=None, namespace="agibot_a3", executor=None, *, command=None,
                  lock_path=None, mdu=None):
         self.plugin_config = dict(plugin_config or {})
-        # Resolve once in the parent, before any service handoff. The child
-        # receives this exact decision via A3_TELEOP_DEFAULT_MODE in _spawn.
-        mode = os.environ.get("A3_TELEOP_MODE", self.plugin_config.get("default_mode"))
-        self.plugin_config["default_mode"] = "live" if mode == "live" else "preview"
+        # Resolve once before the handoff, then pin the child's environment.
+        self.plugin_config["default_mode"] = deployment_mode(self.plugin_config.get("default_mode"))
         self.namespace, self.executor = namespace, executor
         self.command = command  # Internal fault fixture injection, never an MCP argument.
         self.lock = threading.Lock()
@@ -50,6 +48,7 @@ class TeleopProcessCard:
         self.player_guard = nullcontext
         self.output_released = True
         self.player_lease = ArmLease(arm_output_lock_path(lock_path or self.plugin_config.get("arm_output_lock")))
+        self._session_file = None
         self.state_lock = threading.Lock()
         self.cancel = threading.Event()
         self.process = self.channel = None
@@ -76,6 +75,7 @@ class TeleopProcessCard:
         return {"state": "error" if error else "idle", "error": error,
             "mode": mode, "preview_only": mode != "live", "output_active": False,
             "physical_confirmed": False, "authority_released": None,
+            "output_released": self.output_released,
             "last_action": self.last_action, "last_recording": self.last_recording,
             "motion_player": self.player.status(),
             "coordinator_pid": None, "topic_in": tool["topic_in"], "topic_out": tool["topic_out"]}
@@ -92,6 +92,11 @@ class TeleopProcessCard:
                 raise RuntimeError("motion_player_arm_output_busy") from exc
             try:
                 self.player.set_running(running)
+                if not running:
+                    # Share this open file description with the coordinator.
+                    # release() below unlocks the handoff. The coordinator can
+                    # then lock/unlock for individual motions, including pauses.
+                    self._session_file = os.fdopen(os.dup(self.player_lease.fd), "r+b", buffering=0)
             finally:
                 self.player_lease.release()
 
@@ -126,13 +131,16 @@ class TeleopProcessCard:
                 env = dict(os.environ)
                 env["A3_RECORDING_DIR"] = str(self.store.directory)
                 env["A3_OUTPUT_LOCK_PATH"] = str(self.player_lease.path)
-                env["A3_TELEOP_DEFAULT_MODE"] = str(self.plugin_config.get("default_mode", "preview"))
+                env["A3_TELEOP_MODE"] = self.plugin_config["default_mode"]
                 # The live bridge inherits exactly the same target as the SSH handoff.
                 env.pop(MDU_ENV, None)
-                if env["A3_TELEOP_DEFAULT_MODE"] == "live":
+                fds = (child.fileno(),)
+                if env["A3_TELEOP_MODE"] == "live":
                     env[MDU_ENV] = mdu_address(self.player.host)
-                self.process = subprocess.Popen([*command, str(child.fileno())],
-                    pass_fds=(child.fileno(),), start_new_session=True, env=env,
+                    if self._session_file is not None:
+                        fds += (self._session_file.fileno(),)
+                self.process = subprocess.Popen([*command, *map(str, fds)],
+                    pass_fds=fds, start_new_session=True, env=env,
                     stdin=subprocess.DEVNULL, stdout=None, stderr=None)
                 self.channel = parent
             child.close()
@@ -180,6 +188,11 @@ class TeleopProcessCard:
             # All descendants belong to the dedicated session/process group.
             self._signal_group(process, signal.SIGKILL)
             process.wait(timeout=1.)
+        # Never unlock or close the parent's last copy on a missing/negative
+        # release receipt. This also covers an RPC failure or child crash.
+        if self.output_released and self._session_file is not None:
+            self._session_file.close()
+            self._session_file = None
 
     def response_sent(self, action_id):
         if isinstance(action_id, _AdmittedReplay):
@@ -473,4 +486,7 @@ def serve_runtime(channel, factory=TeleopPreviewCard):
 
 if __name__ == "__main__":
     with socket.socket(fileno=int(sys.argv[1])) as channel:
-        serve_runtime(channel)
+        lock_fd = int(sys.argv[2]) if deployment_mode() == "live" else None
+        if lock_fd is not None:
+            os.set_inheritable(lock_fd, False)
+        serve_runtime(channel, factory=lambda: TeleopPreviewCard(lock_fd=lock_fd))

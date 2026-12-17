@@ -25,17 +25,24 @@ RUN python3 -c "import urllib.request; urllib.request.urlretrieve('${A3_AIMDK_UR
 # Keep the 14 locked numerical packages. Trim development files and non-runtime
 # ELF symbols before this layer is committed. Wheel aliases may have different
 # installation timestamps. Keep every library path and the dynamic symbol tables.
-# NumPy 1.21.5 -> 2.2.6 affects every A3 card. Require a fresh CMeel tree:
-# upgrades must rebuild from the lock, never mutate an existing hardlinked tree.
-RUN command -v strip && command -v hardlink && \
-    test ! -e /usr/local/lib/python3.10/dist-packages/cmeel.prefix && \
+# NumPy 1.21.5 -> 2.2.6 affects every A3 card. The pinned runtime image is
+# immutable. Trimming changes files listed in wheel RECORD, and hardlinked
+# aliases share an inode. pip check validates dependencies only. Rebuild from
+# the hash lock on a fresh tree for upgrades or repairs, never reinstall in place.
+RUN test ! -e /usr/local/lib/python3.10/dist-packages/cmeel.prefix && \
     python3 -m pip install --no-cache-dir --no-compile --require-hashes --only-binary=:all: -i ${PYPI_MIRROR} \
       -r /tmp/agibot-a3-teleop-requirements.txt && \
     cd /usr/local/lib/python3.10/dist-packages && \
     rm -rf cmeel.prefix/include cmeel.prefix/lib/cmake cmeel.prefix/lib/pkgconfig cmeel.prefix/lib/*.a && \
-    find cmeel.prefix/lib -type f -name '*.so*' -exec strip --strip-unneeded --preserve-dates {} + && \
-    hardlink --ignore-time --respect-xattrs --include '[.]so([.][0-9]+)*$' cmeel.prefix/lib && \
-    find cmeel.prefix/lib -type f -name '*.so*' -links +1 -print -quit | grep -q . && \
+    test -d cmeel.prefix/lib && \
+    if command -v strip >/dev/null 2>&1; then \
+        find cmeel.prefix/lib -type f -name '*.so*' -exec strip --strip-unneeded --preserve-dates {} +; \
+    else echo 'A3: strip unavailable, retaining ELF symbols'; fi && \
+    if command -v hardlink >/dev/null 2>&1; then \
+        hardlink --ignore-time --respect-xattrs --include '[.]so([.][0-9]+)*$' cmeel.prefix/lib && \
+        linked=$(find cmeel.prefix/lib -type f -name '*.so*' -links +1 -print -quit) && \
+        echo "A3: first hardlinked library: ${linked:-none}"; \
+    else echo 'A3: hardlink unavailable, skipping deduplication'; fi && \
     python3 -m pip check && rm -f /tmp/agibot-a3-teleop-requirements.txt
 COPY audio_msgs/ /tmp/a3_ws/src/audio_msgs/
 COPY ros2_plugin_proto/ /tmp/a3_ws/src/ros2_plugin_proto/

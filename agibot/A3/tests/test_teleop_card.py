@@ -193,6 +193,46 @@ class LiveTeleopCardTests(unittest.TestCase):
         self.assertTrue(self.card.info()["last_stop"]["confirmed"])
         self.assertIsNone(self.card.executor.bus.owner)
 
+    def test_mode_expiry_limits_inflight_frames_and_stops_replay_despite_other_fresh_sources(self):
+        self._start_live()
+        self.input.now += 1_100_000_000
+        start = self.input.now
+        events = self.card.bridge.events
+        events.extend([self._mode_event(), self._authority_event(), self._estop_event(), self._feedback_event()])
+        self.card.step()
+        frames = [(i * 10_000_000, tuple(self.positions)) for i in range(200)]
+        self.card.store.read = Mock(return_value=(frames, "sha", {}))
+        self.assertEqual(self.card.dispatch("play", {"filename": "clip", "execute": True})["state"], "running")
+        deadlines = []
+        bus = self.card.executor.bus
+        bus.forward_deadline = True
+        bus.publish = lambda *args, deadline_ns: deadlines.append(deadline_ns)
+        # The next GetAction starts at 500 ms and takes 390 ms. Feedback,
+        # estop and authority continue to arrive even when later polls stall.
+        self._live_tick(count=50)
+        mode = self._mode_event()
+        self._live_tick(count=38)
+        events.append(mode)
+        self._live_tick(count=61)
+        self.assertEqual(len(deadlines), 149)
+        self.assertEqual(deadlines[-1], start + 1_500_000_000)
+        self.assertTrue(self.card.info()["control_ready"])
+        self._live_tick()
+        self.assertEqual(len(deadlines), 149)
+        self.assertFalse(self.card.info()["control_ready"])
+        self.assertEqual(self.card.info()["replay"]["reason"], "real_control_conditions_unverified")
+        self.assertTrue(self.card.info()["last_stop"]["confirmed"])
+        self.assertIsNone(bus.owner)
+
+    def test_mode_without_request_timestamp_cannot_be_retimed_at_drain(self):
+        self._start_live()
+        event = self._mode_event()
+        del event["received_ns"]
+        self.card.bridge.events.append(event)
+        with self.assertRaisesRegex(ValueError, "invalid_control_state_time"):
+            self.card.step()
+        self.assertNotIn("mode", self.card.control_cache.samples)
+
     def test_tracking_does_not_emit_or_record_an_expired_target_at_300_ms(self):
         self._start_live()
         recording = self.card.dispatch("record_start", {})["recording"]

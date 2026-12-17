@@ -24,11 +24,19 @@ import xml.etree.ElementTree as ET
 from .teleop_worker import python_command
 from .teleop_executor import ReferenceExecutor
 from .teleop_kinematics import ARM_REFERENCE_LIMIT_RAD_S, JOINT_NAMES, finite_vector
-from .teleop_output import RosJointReferenceWriter, decode_emergency
+from .teleop_output import RosJointReferenceWriter, decode_emergency, decode_motion
 from .teleop_motion_player import (
     AUTHORITY_AGE_NS, EXTERNAL_QUIET_NS, MDU_ENV, PROBE_PERIOD_S, PlayerListening,
     mdu_address, require_closed_listener,
 )
+
+
+# Match A3 locomotion's GetAction cadence and RPC budget. One poll period,
+# one response and 100 ms scheduling margin fit inside two periods. Age is
+# measured from request start, independently of the arm writer's 100 Hz loop.
+MODE_PERIOD_NS = 500_000_000
+MODE_RPC_TIMEOUT_NS = 400_000_000
+MODE_AGE_NS = 2 * MODE_PERIOD_NS
 
 
 class JointSamples:
@@ -247,10 +255,12 @@ class PreviewBridge:
                         value["sequence"] = self.sequence
                         self.latest[kind] = value
                     elif role == "robot_live" and kind in ("mode", "estop", "authority"):
-                        # A short loss of authority must reach the controller even if
-                        # a later successful probe arrives before the next drain.
-                        if (kind != "authority" or kind not in self.latest
-                                or self.latest[kind].get("motion_player_stopped") is True):
+                        # A negative probe must reach the controller even if
+                        # another successful poll arrives before the next drain.
+                        pending = self.latest.get(kind)
+                        if pending is None or kind == "estop" or (
+                                kind == "authority" and pending.get("motion_player_stopped") is True
+                                or kind == "mode" and decode_motion(pending.get("value")) is True):
                             self.latest[kind] = value
                     elif kind == "arm_stop_ack" and role == "robot_live":
                         self.stop_acks[value.get("seq")] = value
@@ -451,7 +461,7 @@ class _ReferenceRate:
 
 def _get_action(host):
     # Connect directly to the same MDU as the player probe. No proxy or redirects.
-    connection = HTTPConnection(host, 56322, timeout=1.)
+    connection = HTTPConnection(host, 56322, timeout=MODE_RPC_TIMEOUT_NS / 1e9)
     try:
         connection.request("POST", "/rpc/aimdk.protocol.MotionControlActionService/GetAction",
                            body=b"{}", headers={"Content-Type": "application/json"})
@@ -461,6 +471,24 @@ def _get_action(host):
         return json.load(response)
     finally:
         connection.close()
+
+
+def _poll_mode(host, stop, emit):
+    while not stop.is_set():
+        started = time.monotonic_ns()
+        event = {"kind": "mode", "received_ns": started}
+        try:
+            payload = _get_action(host)
+            # HTTPConnection applies its timeout per operation. Reject a late
+            # success too, including time spent connecting and decoding.
+            if time.monotonic_ns() - started >= MODE_RPC_TIMEOUT_NS:
+                raise TimeoutError("motion_mode_timeout")
+            event["value"] = payload
+        except Exception as exc:
+            event.update(value={}, error=str(exc))
+        emit(event)
+        # Never overlap requests or catch up with a burst after a slow reply.
+        stop.wait(max(0, started + MODE_PERIOD_NS - time.monotonic_ns()) / 1e9)
 
 
 def _poll_authority(host, stop, emit):
@@ -566,7 +594,14 @@ def serve(role, protocol):
             own_frame_id = f"motus_teleop_live_{os.getpid()}"
             arm_deadline = publish_ns = None
             rate = _ReferenceRate()
-            authority_deadline = 0
+            authority_deadline = mode_deadline = 0
+
+            def report_mode(event):
+                nonlocal mode_deadline
+                # Revoke in the publishing process before IPC can block.
+                mode_deadline = (event["received_ns"] + MODE_AGE_NS
+                                 if decode_motion(event["value"]) is True else 0)
+                emit(event)
 
             def report_authority(event):
                 nonlocal authority_deadline
@@ -586,6 +621,8 @@ def serve(role, protocol):
                     raise ValueError("bridge_closed")
                 if publish_ns >= authority_deadline:
                     raise ValueError("motion_player_status_unverifiable")
+                if publish_ns >= mode_deadline:
+                    raise ValueError("motion_mode_unverified")
                 if publish_ns < quiet_until_ns:
                     raise ValueError("external_arm_command_detected")
 
@@ -604,16 +641,7 @@ def serve(role, protocol):
                                       "frame_id": getattr(getattr(msg, "header", None), "frame_id", "")})
             subscriptions.append(node.create_subscription(JointState, "/motion/control/arm_joint_command",
                 on_arm_command, qos))
-            def mode_poll():
-                while not stop.is_set():
-                    started = time.monotonic_ns()
-                    try:
-                        payload = _get_action(host)
-                        emit({"kind": "mode", "value": payload, "received_ns": started})
-                    except Exception as exc:
-                        emit({"kind": "mode", "value": {}, "received_ns": started, "error": str(exc)})
-                    stop.wait(4.)  # Mode has a separate 5 s lifetime.
-            threading.Thread(target=mode_poll, daemon=True).start()
+            threading.Thread(target=_poll_mode, args=(host, stop, report_mode), daemon=True).start()
             threading.Thread(target=_poll_authority, args=(host, stop, report_authority), daemon=True).start()
             def arm_reader():
                 nonlocal arm_deadline, rate

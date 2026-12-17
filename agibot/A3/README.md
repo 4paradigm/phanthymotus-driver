@@ -27,7 +27,7 @@ SSH 交接、56444 端口探测与 56322 的 `GetAction` 统一读取 `config.ya
 
 仅在完成上述授权核验的实机上，在该机 Compose 的 `agibot-a3` 服务环境中设置 `A3_TELEOP_MODE=live`。使用随镜像提供的 [部署模板](deploy/service.yml) 时也可将该设置写入该部署专用的 Compose `.env`。旧版独立部署若只依赖镜像内的默认值，升级前须显式配置，否则新容器进入预览模式。
 
-启动时驱动优先读取 `A3_TELEOP_MODE`，未设置时读取 `plugins.teleop_control.default_mode`。只有精确的 `live` 开启实机模式，空值、未知值或缺失配置均使用 `preview`。画布不能覆盖部署模式。重建容器后先查看 Control 的 `info.mode` 和 `output_active`，无需发出动作。切回只读模式时显式设置 `A3_TELEOP_MODE=preview`。
+启动时驱动优先读取 `A3_TELEOP_MODE`，未设置时读取 `plugins.teleop_control.default_mode`。只有精确的 `live` 开启实机模式，空值、未知值或缺失配置均使用 `preview`。主进程把解析结果通过同名变量传给协调进程，原内部变量 `A3_TELEOP_DEFAULT_MODE` 不再生效。画布不能覆盖部署模式。重建容器后先查看 Control 的 `info.mode` 和 `output_active`，无需发出动作。切回只读模式时显式设置 `A3_TELEOP_MODE=preview`。
 
 **升级兼容性**　[数值依赖](PICO_PREVIEW.md#双卡镜像的依赖核对)使 A3 容器内各卡片使用的 NumPy 从 1.21.5 升至 2.2.6。按旧版 NumPy 编译的扩展可能无法加载。现有镜像通过了 ROS 消息序列化测试。宿主 Jazzy 中继有单独的 Python 环境。
 
@@ -36,7 +36,7 @@ SSH 交接、56444 端口探测与 56322 的 `GetAction` 统一读取 `config.ya
 与旧版共存时，请注意以下行为。
 
 - A3 在启动相机中继、创建 DDS 发布者和注册卡片前检查驱动端口。若 15719 正被另一实例占用，本次启动会退出，避免干扰正在运行的实例。
-- `motion_play` 复位时在锁外等待 RPC，最多等待 5 秒。超时报 `motion_reset_timeout`，原请求未结束时重复复位会报 `motion_reset_in_progress`。超时或被拒绝后保留占用，禁止按预计时长报告完成，遥操交接报 `motion_play_busy`。核对现场状态并等原请求结束后，重试 `reset` 或 `stop`，机器人确认复位后才取消原动作并允许交接。
+- `motion_play` 复位时在锁外等待 RPC，最多等待 5 秒。首次复位成功时向 ACP 报告原动作已取消。超时或被拒绝时向 ACP 报告一次 `error` 和 `reset_confirmed=false`，驱动仍保留占用，禁止按预计时长报告完成，遥操交接报 `motion_play_busy`。原请求未结束时重复复位会报 `motion_reset_in_progress`。核对现场状态并等原请求结束后，重试 `reset` 或 `stop`。确认复位后才允许交接，重试不会再次结算原动作。
 - `arm_control.send` 与遥操共用输出锁，其他写入方持锁时返回 `arm_output_busy`。新指令会替换上一条重复发送任务，`arm_control.stop` 会取消该任务。未确认写入线程退出时，画布会收到 `arm_write_thread_stop_unconfirmed`。此锁只约束使用同一锁文件的 Motus 写入方，无法阻止厂商独立发令。
 
 可控时钟[回归测试](tests/test_teleop_timing.py)覆盖求解、结果等待和已安装目标到期。[离线模拟数据](PICO_PREVIEW.md#离线模拟数据)对照了松握、输入中断、不同回放倍速和服务交接期间的消息收发。测试代码和样本均不进入生产镜像。
@@ -53,7 +53,7 @@ SSH 交接、56444 端口探测与 56322 的 `GetAction` 统一读取 `config.ya
 
 启动时即使 56444 已拒绝连接，仍需管理器确认停服。管理器拒绝请求或回执丢失时，驱动报 `motion_player_stop_app_failed`，不会接管双臂。若启动前已拒绝连接且本次启动失败，驱动不会因此开启服务。若运行中发现端口恢复监听，驱动报 `motion_player_handoff_revoked`。确认现场控制权和停臂状态后，先停止项目，再重新启动以取得新回执。重复 `start` 不能重建已失效的交接。
 
-若无法确认双臂已停稳，驱动不会重开服务，请先在现场核实。若已确认停稳但服务重开失败，可再次执行 Control 的 `stop` 重试。详见[交接检查和失败处理](PICO_PREVIEW.md#motion_player-自动启停)。
+若无法确认双臂已停稳，驱动不会重开服务。主进程保留尚未交还的双臂输出锁，协调进程退出也不会放行其他使用同一把锁的写入方。请先在现场核实停稳和控制权，勿删除锁文件或重启驱动绕过保护。若已确认停稳但服务重开失败，可再次执行 Control 的 `stop` 重试。详见[交接检查和失败处理](PICO_PREVIEW.md#motion_player-自动启停)。
 
 项目重启后，如果上次录制已经自动保存，点「结束录制」查看原轨迹，再按需选择「重新录制」。如果上次没有录到有效轨迹，重新建立映射后直接点「开始录制」，空草稿会在录制成功启动时绑定本次遥操。重启本身不会自动录制。
 

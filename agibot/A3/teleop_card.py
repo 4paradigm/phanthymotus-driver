@@ -22,21 +22,28 @@ from common.teleop_contract import FEEDBACK_SCHEMA, MAX_INPUT_AGE_NS, MAX_WIRE_B
 REPLAY_PREFLIGHT_AGE_NS = 200_000_000  # 回放前核对起点沿用原时限，与实时跟踪分开。
 
 
+def deployment_mode(configured=None):
+    """Only an exact live opt-in can enable the hardware path."""
+    return "live" if os.environ.get("A3_TELEOP_MODE", configured) == "live" else "preview"
+
+
 class TeleopPreviewCard:
     def __init__(self, *, pipeline_factory=None, bridge_factory=None, bus_factory=None,
                  motion_player_probe=None, default_mode=None,
-                 clock=time.monotonic_ns, background=True, lock_path=None, recordings_dir=None):
+                 clock=time.monotonic_ns, background=True, lock_path=None, recordings_dir=None,
+                 lock_fd=None):
         self.clock = clock
         boot_id = Path("/proc/sys/kernel/random/boot_id")
         self.clock_id = boot_id.read_text().strip() if boot_id.exists() else "mac-offline"
         self.pipeline_factory, self.bridge_factory = pipeline_factory, bridge_factory
         self.bus_factory = bus_factory
         self.motion_player_probe = motion_player_probe
-        resolved_default = default_mode or os.environ.get("A3_TELEOP_DEFAULT_MODE", "preview")
+        resolved_default = deployment_mode() if default_mode is None else default_mode
         if resolved_default not in ("preview", "live"):
             raise ValueError("unsupported_teleop_mode")
         self.default_mode = resolved_default
         self.lock_path = arm_output_lock_path(lock_path)
+        self.lock_fd = lock_fd
         self.background = background
         self.lock = threading.RLock()
         self.management = threading.Lock()
@@ -310,7 +317,7 @@ class TeleopPreviewCard:
             try:
                 from .teleop_pipeline import OfflinePipeline
                 from .teleop_executor import OfflineBus, OfflineExecutor, ReferenceExecutor
-                from .teleop_bridge import PreviewBridge
+                from .teleop_bridge import MODE_AGE_NS, PreviewBridge
                 from .teleop_output import ControlStateCache, RobotReferenceBus
                 if mode == "live":
                     # A failed bridge cannot be rebuilt on a repeat start
@@ -335,7 +342,7 @@ class TeleopPreviewCard:
                     bridge = (self.bridge_factory or PreviewBridge)(live=True)
                     control_cache = ControlStateCache(
                         clock_id=self.clock_id, clock=self.clock,
-                        mode_age_ns=5_000_000_000, estop_age_ns=500_000_000)
+                        mode_age_ns=MODE_AGE_NS, estop_age_ns=500_000_000)
                     self.control_cache = control_cache
                     self.last_external_command_ns = None
                     self.live_started_ns = self.clock()
@@ -369,8 +376,8 @@ class TeleopPreviewCard:
                         bus = RobotReferenceBus(
                             publish=bridge.send_arm_reference, clock=self.clock,
                             forward_deadline=isinstance(bridge, PreviewBridge),
-                            begin_output=getattr(bridge, "begin_arm_output", None),
-                            max_observation_age_ns=5_000_000_000, **bus_args)
+                            begin_output=getattr(bridge, "begin_arm_output", None), lock_fd=self.lock_fd,
+                            max_observation_age_ns=MODE_AGE_NS, **bus_args)
                     executor = ReferenceExecutor(bus, clock=self.clock, gap_policy="halt", trace=self.trace)
                 if self.cancel.is_set():
                     raise ValueError("preview_start_cancelled")
@@ -492,6 +499,8 @@ class TeleopPreviewCard:
                     self._robot_feedback(event)
                 elif kind in ("mode", "estop") and self.control_cache is not None:
                     stamp = event.get("received_ns")
+                    if kind == "mode" and type(stamp) is not int:
+                        raise ValueError("invalid_control_state_time")
                     if stamp is None:
                         stamp = self.clock()
                     cache = self.control_cache

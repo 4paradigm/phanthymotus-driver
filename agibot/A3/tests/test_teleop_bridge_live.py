@@ -19,6 +19,13 @@ def joint_message():
     return SimpleNamespace(header=SimpleNamespace())
 
 
+def mode_event(stamp, status="RUNNING"):
+    return {"kind": "mode", "received_ns": stamp,
+            "value": {"header": {"code": 0}, "info": {
+                "current_action": "MotionControlAction_MOTION",
+                "status": "MotionControlActionStatus_" + status}}}
+
+
 class LiveBridgeTest(unittest.TestCase):
     def test_mdu_mode_and_probe_use_one_target_and_original_probe_time(self):
         host = "192.0.2.23"
@@ -27,7 +34,7 @@ class LiveBridgeTest(unittest.TestCase):
             client.getresponse.return_value = io.BytesIO(b'{"info": {}}')
             client.getresponse.return_value.status = 200
             self.assertEqual(bridge._get_action(host), {"info": {}})
-            connection.assert_called_once_with(host, 56322, timeout=1.)
+            connection.assert_called_once_with(host, 56322, timeout=.4)
             client.close.assert_called_once()
         stop = Mock()
         stop.is_set.side_effect = [False, False, True]
@@ -39,6 +46,23 @@ class LiveBridgeTest(unittest.TestCase):
         self.assertEqual([c.args for c in stop.wait.call_args_list], [(.2,), (.2,)])
         self.assertEqual([(e["received_ns"], e["motion_player_stopped"]) for e in events],
                          [(10, True), (200_000_010, False)])
+
+    def test_mode_polls_use_request_start_and_reject_late_and_failed_responses(self):
+        stop, events = Mock(), []
+        stop.is_set.side_effect = [False] * 4 + [True]
+        times = [10, 50_000_010, 50_000_010,
+                 500_000_010, 900_000_010, 900_000_010,
+                 1_000_000_010, 1_600_000_010,
+                 1_600_000_010, 1_610_000_010, 1_610_000_010]
+        ok = mode_event(0)["value"]
+        with patch.object(bridge.time, "monotonic_ns", side_effect=times), \
+                patch.object(bridge, "_get_action", side_effect=[ok, ok, OSError("offline"), ok]):
+            bridge._poll_mode("192.0.2.23", stop, events.append)
+        self.assertEqual([call.args[0] for call in stop.wait.call_args_list], [.45, .1, 0., .49])
+        self.assertEqual(events[0], mode_event(10))
+        self.assertEqual(events[1], dict(mode_event(500_000_010), value={}, error="motion_mode_timeout"))
+        self.assertEqual(events[2], dict(mode_event(1_000_000_010), value={}, error="offline"))
+        self.assertEqual(events[3], mode_event(1_600_000_010))
 
     def test_listener_restart_revokes_handoff_even_if_the_port_closes_again(self):
         events = []
@@ -77,6 +101,17 @@ class LiveBridgeTest(unittest.TestCase):
         self.assertEqual([e["id"] for e in events], [5, 3, 7, 6, 1, 4])
         self.assertEqual(events[3]["sequence"], 2)
         self.assertEqual(b.drain(), [])
+
+    def test_mode_loss_survives_a_new_good_reply_before_drain(self):
+        b = object.__new__(bridge.PreviewBridge)
+        b.lock, b.events = threading.Lock(), deque(maxlen=128)
+        b.children, b.latest, b.fault = [], {}, None
+        events = [mode_event(1), mode_event(2, "PREPARE"), mode_event(3)]
+        stream = io.StringIO("".join(json.dumps(e) + "\n" for e in events))
+        b.closed = SimpleNamespace(is_set=lambda: stream.tell() == len(stream.getvalue()))
+        b._read(None, "robot_live", stream)
+        pending, = b.drain()
+        self.assertEqual(pending["received_ns"], 2)
 
     def test_parent_forwards_original_deadline_and_rejects_expired_or_missing(self):
         b = object.__new__(bridge.PreviewBridge)
@@ -118,11 +153,18 @@ class LiveBridgeTest(unittest.TestCase):
     def arm_reader(self, sequence):
         # Stub both ROS and child threads. Only run arm_reader, synchronously.
         def thread(target, **kwargs):
+            if target is bridge._poll_mode:
+                self.report_mode = kwargs["args"][2]
+                def start():
+                    with patch.object(self.protocol, "sendall"):
+                        self.report_mode(mode_event(100))
+                return SimpleNamespace(start=start)
             if target is bridge._poll_authority:
                 self.report_authority = kwargs["args"][2]
                 def start():
                     with patch.object(self.protocol, "sendall"):
-                        self.report_authority({"kind": "authority", "motion_player_stopped": True, "received_ns": 100})
+                        self.report_authority({"kind": "authority", "motion_player_stopped": True,
+                                               "received_ns": bridge.time.monotonic_ns()})
                 return SimpleNamespace(start=start)
             return SimpleNamespace(start=target if target.__name__ == "arm_reader" else lambda: None)
         stream = io.StringIO("".join(json.dumps(cmd) + "\n" for cmd in sequence))
@@ -147,6 +189,32 @@ class LiveBridgeTest(unittest.TestCase):
         publish.assert_called_once()
         self.assertEqual(self.events[1]["reason"], "arm_command_write_failed: motion_player_status_unverifiable")
         self.assertEqual(self.events[2]["kind"], "arm_stop_ack")
+
+    def test_mode_loss_blocks_queued_frame_and_allows_cut_before_coordinator_drain(self):
+        for bad in (mode_event(101, "PREPARE"), dict(mode_event(101), value={}, error="offline")):
+            with self.subTest(event=bad), self.arm_reader([self.command(), self.command(),
+                                                           {"kind": "arm_stop", "seq": 13}]):
+                publish = self.node.create_publisher.return_value.publish
+                publish.side_effect = lambda msg: self.report_mode(bad)
+                with patch.object(bridge.ArmSettle, "cut_and_wait", return_value=(True, 0.)):
+                    bridge.serve("robot_live", self.protocol)
+                publish.assert_called_once()
+                self.assertEqual(self.events[1]["reason"], "arm_command_write_failed: motion_mode_unverified")
+                self.assertEqual(self.events[2]["kind"], "arm_stop_ack")
+                self.assertTrue(self.events[2]["confirmed"])
+
+    def test_mode_expiry_during_position_rate_wait_is_checked_before_publish(self):
+        second = dict(self.command(1_050_000_100), positions=[.02] * 14)
+        with self.arm_reader([self.command(1_050_000_100), second]) as clock:
+            def expire_mode(interval):
+                self.assertAlmostEqual(interval, .01)
+                clock.return_value = 1_000_000_100
+            clock.return_value = 990_000_100
+            publish = self.node.create_publisher.return_value.publish
+            with patch.object(bridge.time, "sleep", side_effect=expire_mode):
+                bridge.serve("robot_live", self.protocol)
+        publish.assert_called_once()
+        self.assertEqual(self.events[0]["reason"], "arm_command_write_failed: motion_mode_unverified")
 
     def test_both_external_command_streams_inhibit_queued_writes_before_parent_drain(self):
         for raw in (False, True):

@@ -2,7 +2,10 @@
 import ast
 import json
 from pathlib import Path
+import shutil
+import subprocess
 import sys
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -44,6 +47,43 @@ class ImageTests(unittest.TestCase):
         self.assertIn("test ! -e /usr/local/lib/python3.10/dist-packages/cmeel.prefix", before_check)
         self.assertIn("-links +1", before_check)
         self.assertNotIn("COPY tests/", dockerfile)
+
+    def _run_trim(self, tools, *, failing=None, library=True):
+        # Run the Dockerfile's actual /bin/sh chain on a disposable fake wheel.
+        # Use echo/false for the optional tools and pip, even on noexec /tmp.
+        text = (A3/"Dockerfile").read_text().replace("\\\n", " ")
+        start = text.index("test -d cmeel.prefix/lib")
+        end = text.index("python3 -m pip check", start) + len("python3 -m pip check")
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            if library:
+                lib = root/"cmeel.prefix/lib"
+                lib.mkdir(parents=True)
+                (lib/"single.so.1").write_bytes(b"one library")
+            (root/"find").symlink_to(shutil.which("find"))
+            for name in (*tools, "python3"):
+                (root/name).symlink_to(shutil.which("false" if name == failing else "echo"))
+            return subprocess.run(["/bin/sh", "-c", text[start:end]], cwd=root, env={"PATH": folder},
+                                  text=True, capture_output=True, timeout=5)
+
+    def test_trim_can_skip_either_tool_and_accepts_no_duplicate_libraries(self):
+        for tools in ((), ("strip",), ("hardlink",), ("strip", "hardlink")):
+            with self.subTest(tools=tools):
+                result = self._run_trim(tools)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("--strip-unneeded" if "strip" in tools else "strip unavailable", result.stdout)
+                self.assertIn("--ignore-time" if "hardlink" in tools else "hardlink unavailable", result.stdout)
+                if "hardlink" in tools:
+                    self.assertIn("first hardlinked library: none", result.stdout)
+                self.assertIn("-m pip check", result.stdout)
+
+    def test_trim_preserves_failures_of_installed_tools_and_dependency_checks(self):
+        for name in ("strip", "hardlink", "python3"):
+            with self.subTest(failing=name):
+                result = self._run_trim(("strip", "hardlink"), failing=name)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn("-m pip check", result.stdout)
+        self.assertNotEqual(self._run_trim((), library=False).returncode, 0)
 
     def test_numeric_dependencies_are_explicitly_versioned(self):
         lines = [line for line in (A3/"requirements-teleop.txt").read_text().splitlines()

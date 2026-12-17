@@ -4722,26 +4722,35 @@ class MotionPlayPlugin:
                     raise RpcError("motion_reset_in_progress")
             elif only_if_active and self._play_action_id is None:
                 return None
+            # The first reset claims the execution's sole ACP result here.
+            # A retry after an error can release the player, but cannot settle
+            # that same execution again. Keep _play_action_id until confirmed.
+            action_id = self._play_action_id if self._reset_worker is None else None
             worker = self._reset_worker = threading.Thread(target=send_reset, daemon=True,
                                                           name="motion-reset")
             self._reset_failed = False
+        error = "motion_reset_failed"
         try:
             worker.start()
             worker.join(timeout=self._RESET_TIMEOUT_S)
             if worker.is_alive():
-                raise RpcTransportError("motion_reset_timeout")
+                error = "motion_reset_timeout"
+                raise RpcTransportError(error)
             response = reply.get_nowait()
             if isinstance(response, Exception):
                 raise response
         except Exception:
             with self._play_lock:
                 self._reset_failed = True
+            if action_id is not None:
+                _notify_async(action_id, "error", {"error": error, "reason": reason,
+                                                   "reset_confirmed": False}, "motion_play")
             raise
         with self._play_lock:
             self._reset_worker = None
-            action_id, self._play_action_id = self._play_action_id, None
+            self._play_action_id = None
         if action_id is not None:
-            _acp_notify(action_id, "cancelled", {"reason": reason}, "motion_play")
+            _notify_async(action_id, "cancelled", {"reason": reason}, "motion_play")
         return jsonable(response)
 
     def stop(self):
