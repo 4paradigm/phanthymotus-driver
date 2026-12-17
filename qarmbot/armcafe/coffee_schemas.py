@@ -38,6 +38,7 @@ _ORDER_OPERATION_OPTIONS: list[dict[str, str]] = [
 _MENU_STATE_OPTIONS: list[dict[str, Any]] = [
     {"const": 1, "title": "On sale"},
     {"const": 0, "title": "Off sale"},
+    {"const": 2, "title": "Available"},
 ]
 
 _INCLUDE_SUB_CORP_OPTIONS: list[dict[str, Any]] = [
@@ -155,12 +156,12 @@ def build_coffee_tools(
     coffee_menu_tool = tool(
         "coffee_menu",
         "sensor",
-        "千臂智能咖啡机常驻菜单传感器（持续同步并发布在售饮品列表，并同步完整菜单供下单/调价下拉刷新；复用 coffee_state 全局配置）",
+        "千臂智能咖啡机常驻菜单传感器（持续同步并发布可制作饮品列表，并同步完整菜单供下单/调价下拉刷新；复用 coffee_state 全局配置）",
         schema=None,
         topic_out=topics["coffee_menu"],
     )
 
-    goods_name_prop = _menu_choice(name_options, "选择当前在售饮品")
+    goods_name_prop = _menu_choice(name_options, "Select an available drink")
 
     maker_schema = action_schema(
         {
@@ -194,7 +195,7 @@ def build_coffee_tools(
             ),
             "menu": (
                 ["state"],
-                "实时拉取在售或下架饮品菜单",
+                "Query the on-sale, off-sale, or available menu",
             ),
             "equipments": (
                 ["include_sub_corp", "page_num", "page_size"],
@@ -277,7 +278,7 @@ def build_coffee_tools(
             "state": _choice(
                 _MENU_STATE_OPTIONS, type="integer",
                 default=1,
-                description="菜单在售状态筛选（默认在售）",
+                description="Filter by On sale, Off sale, or Available (default: On sale)",
             ),
             "otd_uuid": {
                 "type": "string",

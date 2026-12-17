@@ -20,6 +20,14 @@ from qarmbot.armcafe.coffee_client import CoffeeApiClient, CoffeeApiError, compu
 from qarmbot.armcafe.coffee_plugin import CoffeeBusyError, CoffeePlugin
 
 
+def _available_materials():
+    return {"code": 200, "result": {"materialList": [
+        {"materialCode": "cup_hot_10oz", "countWay": 30, "cupStatus": 1},
+        {"materialCode": "bean_hoppers1", "countWay": 30, "cupStatus": 1},
+        {"materialCode": "milk", "remain": 500, "stopThreshold": 5},
+    ]}}
+
+
 def _make_fake_coffee_requester(
     *,
     busy_status: int = 200,
@@ -50,6 +58,8 @@ def _make_fake_coffee_requester(
             }
         if url.endswith("/armCafe/equipment/queryPage"):
             return {"code": 200, "result": {"list": list(default_eqs)}}
+        if url.endswith("/armbot/equipment/material/queryList"):
+            return _available_materials()
         if url.endswith("/armbot/armCafe/makeConfig/queryList"):
             return {"code": 200, "result": list(default_menu)}
         if url.endswith("/order/place/isBusy"):
@@ -338,6 +348,8 @@ def test_coffee_maker_stop_preserves_active_order_and_blocks_concurrent_make():
     def requester(url: str, payload: dict, headers: dict, timeout: float) -> dict:
         if url.endswith("/user/auth/login"):
             return {"code": 200, "result": {"token": "t", "corpUUID": "c", "mobile": "138", "expire": 86400}}
+        if url.endswith("/armbot/equipment/material/queryList"):
+            return _available_materials()
         if url.endswith("/armbot/armCafe/makeConfig/queryList"):
             return {"code": 200, "result": [{"makeConfigId": 101, "mcUUID": "mc1", "goodsName": "拿铁", "price": 18.0}]}
         if url.endswith("/order/place/isBusy"):
@@ -389,6 +401,8 @@ def test_concurrent_coffee_make_rejected_before_network_call():
             entered_is_busy.set()
             release_is_busy.wait(timeout=2.0)
             return {"code": 200, "result": {"status": 200}}
+        if url.endswith("/armbot/equipment/material/queryList"):
+            return _available_materials()
         if url.endswith("/armbot/armCafe/makeConfig/queryList"):
             return {"code": 200, "result": [{"makeConfigId": 101, "mcUUID": "mc1", "goodsName": "拿铁", "price": 18.0}]}
         if url.endswith("/order/place/create"):
@@ -439,6 +453,8 @@ def test_coffee_plugin_shutdown_stops_active_order_worker():
             return {"code": 200, "result": {"token": "t", "corpUUID": "c", "mobile": "138", "expire": 86400}}
         if url.endswith("/order/place/isBusy"):
             return {"code": 200, "result": {"status": 200}}
+        if url.endswith("/armbot/equipment/material/queryList"):
+            return _available_materials()
         if url.endswith("/armbot/armCafe/makeConfig/queryList"):
             return {"code": 200, "result": [{"makeConfigId": 101, "mcUUID": "mc1", "goodsName": "拿铁", "price": 18.0}]}
         if url.endswith("/order/place/create"):
@@ -578,6 +594,8 @@ def test_coffee_live_menu_schema_resolution_and_make():
             return {"code": 200, "result": {"token": "tok", "corpUUID": "corp", "mobile": "138", "expire": 86400}}
         if url.endswith("/order/place/isBusy"):
             return {"code": 200, "result": {"status": 200}}
+        if url.endswith("/armbot/equipment/material/queryList"):
+            return _available_materials()
         if url.endswith("/armbot/armCafe/makeConfig/queryList"):
             return {
                 "code": 200,
@@ -681,6 +699,8 @@ def test_dynamic_menu_oneof_dropdown_zero_network_io():
         calls.append((url, dict(payload)))
         if url.endswith("/user/auth/login"):
             return {"code": 200, "result": {"token": "t", "corpUUID": "c", "mobile": "138", "expire": 86400}}
+        if url.endswith("/armbot/equipment/material/queryList"):
+            return _available_materials()
         if url.endswith("/armbot/armCafe/makeConfig/queryList"):
             if str(payload.get("state", "1")) == "0":
                 return {
@@ -696,6 +716,8 @@ def test_dynamic_menu_oneof_dropdown_zero_network_io():
                     {"id": 3125, "mcUUID": "mc_amer", "nameCn": "冰美式", "price": 12.0, "state": 1},
                 ],
             }
+        if url.endswith("/order/place/isBusy"):
+            return {"code": 200, "result": {"status": 200}}
         raise AssertionError(url)
 
     cfg = {"coffee": {"account": "u", "password": "p", "equipment_id": 12, "menu_poll_interval_s": 60.0}}
@@ -764,6 +786,69 @@ def test_dynamic_menu_oneof_dropdown_zero_network_io():
         coffee.stop()
 
 
+def test_available_menu_and_order_recheck_share_material_rules():
+    def syrup_labels(code):
+        return [{"name": "cup", "items": [{"value": "cup_hot_10oz", "items": [
+            {"name": "syrup", "items": [{"value": code}]},
+        ]}]}]
+
+    menu = [
+        {"id": 1, "nameCn": "冰美式", "name": "iced_coffee"},
+        {"id": 2, "nameCn": "玫瑰美式", "name": "iced_syrup_coffee", "materialLabels": syrup_labels("syrup1")},
+        {"id": 3, "nameCn": "榛果美式", "name": "iced_syrup_coffee", "materialLabels": syrup_labels("syrup2")},
+        {"id": 4, "nameCn": "拿铁", "name": "hot_milk_coffee"},
+        {"id": 5, "nameCn": "季节饮品", "name": "custom"},
+    ]
+    inventory = _available_materials()
+    inventory["result"]["materialList"][-1]["remain"] = 0
+    inventory["result"]["materialList"].extend([
+        {"materialCode": "syrup1", "remain": 100, "stopThreshold": 0},
+        {"materialCode": "syrup2", "remain": 0, "stopThreshold": 0},
+    ])
+    machine_status = 423
+    base_requester, calls = _make_fake_coffee_requester()
+    off_sale = {"id": 6, "nameCn": "澳白咖啡", "name": "hot_milk_coffee", "state": 0}
+
+    def requester(url, payload, headers, timeout):
+        if url.endswith("/armbot/armCafe/makeConfig/queryList"):
+            assert payload["state"] in (0, 1)
+            return {"code": 200, "result": menu if payload["state"] else [off_sale]}
+        if url.endswith("/armbot/equipment/material/queryList"):
+            return inventory
+        if url.endswith("/order/place/isBusy"):
+            return {"code": 200, "result": {"status": machine_status}}
+        return base_requester(url, payload, headers, timeout)
+
+    cfg = {"coffee": {"account": "u", "password": "p", "equipment_id": 12}}
+    coffee = CoffeePlugin(cfg, client=CoffeeApiClient(cfg, requester=requester))
+    bundle = DriverBundle([coffee])
+    available = ["冰美式", "玫瑰美式"]
+
+    stream = bundle.dispatch("coffee_menu", {"action": "status"})
+    assert stream["filter"] == "available"
+    assert [item["nameCn"] for item in stream["menu"]] == available
+    assert coffee.get_tools()[2]["inputSchema"]["properties"]["goods_name"]["enum"] == ["", *available]
+
+    on_sale = bundle.dispatch("coffee_maker", {"action": "menu", "state": "1"})
+    states = [(item["availability"], item["availability_reasons"]) for item in on_sale["menu"]]
+    assert states[:4] == [
+        ("available", []), ("available", []),
+        ("unavailable", ["syrup2 unavailable"]), ("unavailable", ["milk unavailable"]),
+    ]
+    assert states[4][0] == "unknown"
+    assert bundle.dispatch("coffee_maker", {"action": "menu", "state": "0"})["menu"][0]["id"] == 6
+    assert [item["nameCn"] for item in bundle.dispatch("coffee_maker", {"action": "menu", "state": "2"})["menu"]] == available
+
+    machine_status = 415
+    assert bundle.dispatch("coffee_menu", {"action": "status"})["menu"] == []
+    machine_status = 200
+    bundle.dispatch("coffee_menu", {"action": "status"})
+    inventory["result"]["materialList"][0]["cupStatus"] = 0
+    with pytest.raises(ValueError, match="cup_hot_10oz unavailable"):
+        bundle.dispatch("coffee_maker", {"action": "make", "goods_name": "冰美式"})
+    assert not any(url.endswith("/order/place/create") for url, _, _ in calls)
+
+
 def test_latte_art_flower_url_and_print_image_upload_validation(tmp_path):
     import base64
 
@@ -776,6 +861,8 @@ def test_latte_art_flower_url_and_print_image_upload_validation(tmp_path):
             return {"code": 200, "result": {"token": "tok", "corpUUID": "corp", "mobile": "138", "expire": 86400}}
         if url.endswith("/order/place/isBusy"):
             return {"code": 200, "result": {"status": 200}}
+        if url.endswith("/armbot/equipment/material/queryList"):
+            return _available_materials()
         if url.endswith("/armbot/armCafe/makeConfig/queryList"):
             return {"code": 200, "result": [{"id": 101, "mcUUID": "mc1", "nameCn": "拿铁", "price": 18.0}]}
         if url.endswith("/order/place/create"):
@@ -1099,6 +1186,8 @@ def test_price_overrides_config_only_and_blank_replay_safety(monkeypatch):
     def requester(url: str, payload: dict, headers: dict, timeout: float) -> dict:
         if url.endswith("/user/auth/login"):
             return {"code": 200, "result": {"token": "t", "corpUUID": "c", "mobile": "138", "expire": 86400}}
+        if url.endswith("/armbot/equipment/material/queryList"):
+            return _available_materials()
         if url.endswith("/armbot/armCafe/makeConfig/queryList"):
             return {
                 "code": 200,
@@ -1661,6 +1750,8 @@ def test_hardware_op_mutex_blocks_concurrent_make_during_in_flight_op():
             return {"code": 200, "result": {"ok": True}}
         if url.endswith("/order/place/isBusy"):
             return {"code": 200, "result": {"status": 200, "message": "ok"}}
+        if url.endswith("/armbot/equipment/material/queryList"):
+            return _available_materials()
         if url.endswith("/armbot/armCafe/makeConfig/queryList"):
             return {"code": 200, "result": [{"makeConfigId": 101, "mcUUID": "mc1", "goodsName": "拿铁", "price": 18.0}]}
         if url.endswith("/order/place/create"):
@@ -1718,6 +1809,8 @@ def test_order_and_try_make_polling_tolerate_transient_cloud_errors():
             return {"code": 200, "result": {"token": "t", "corpUUID": "c", "mobile": "138", "expire": 86400}}
         if url.endswith("/order/place/isBusy"):
             return {"code": 200, "result": {"status": 200, "message": "ok"}}
+        if url.endswith("/armbot/equipment/material/queryList"):
+            return _available_materials()
         if url.endswith("/armbot/armCafe/makeConfig/queryList"):
             return {"code": 200, "result": [{"makeConfigId": 101, "mcUUID": "mc1", "goodsName": "拿铁", "price": 18.0}]}
         if url.endswith("/order/place/create"):
@@ -1789,6 +1882,8 @@ def test_make_fails_closed_when_menu_item_missing_price():
             return {"code": 200, "result": {"token": "t", "corpUUID": "c", "mobile": "138", "expire": 86400}}
         if url.endswith("/order/place/isBusy"):
             return {"code": 200, "result": {"status": 200}}
+        if url.endswith("/armbot/equipment/material/queryList"):
+            return _available_materials()
         if url.endswith("/armbot/armCafe/makeConfig/queryList"):
             return {"code": 200, "result": [{"id": 101, "mcUUID": "mc1", "nameCn": "无价拿铁"}]}
         if url.endswith("/order/place/create"):
@@ -1871,6 +1966,8 @@ def test_polling_fails_fast_on_permanent_4xx_errors():
                 try_poll_calls[0] += 1
                 raise CoffeeApiError("not found", code=404)
             return {"code": 200, "result": {"status": 200}}
+        if url.endswith("/armbot/equipment/material/queryList"):
+            return _available_materials()
         if url.endswith("/armbot/armCafe/makeConfig/queryList"):
             return {"code": 200, "result": [{"id": 101, "mcUUID": "mc1", "nameCn": "拿铁", "price": 18.0}]}
         if url.endswith("/order/place/create"):
@@ -1951,6 +2048,8 @@ def test_make_missing_otd_uuid_emits_error_not_completed():
             return {"code": 200, "result": {"token": "t", "corpUUID": "c", "mobile": "138", "expire": 86400}}
         if url.endswith("/order/place/isBusy"):
             return {"code": 200, "result": {"status": 200}}
+        if url.endswith("/armbot/equipment/material/queryList"):
+            return _available_materials()
         if url.endswith("/armbot/armCafe/makeConfig/queryList"):
             return {"code": 200, "result": [{"id": 101, "mcUUID": "mc1", "nameCn": "拿铁", "price": 18.0}]}
         if url.endswith("/order/place/create"):
@@ -2020,6 +2119,8 @@ def test_stop_racing_inflight_make_and_try_make_emits_cancelled():
             return {"code": 200, "result": {"token": "t", "corpUUID": "c", "mobile": "138", "expire": 86400}}
         if url.endswith("/order/place/isBusy"):
             return {"code": 200, "result": {"status": 200}}
+        if url.endswith("/armbot/equipment/material/queryList"):
+            return _available_materials()
         if url.endswith("/armbot/armCafe/makeConfig/queryList"):
             return {"code": 200, "result": [{"id": 101, "mcUUID": "mc1", "nameCn": "拿铁", "price": 18.0}]}
         if url.endswith("/order/place/create"):

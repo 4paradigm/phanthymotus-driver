@@ -48,6 +48,87 @@ class CoffeeBusyError(RuntimeError):
     """Raised when coffee_machine already has an active brew/order."""
 
 
+_COFFEE_TYPES = {"hot_coffee", "iced_coffee", "hot_syrup_coffee", "iced_syrup_coffee"}
+_MILK_TYPES = {
+    "hot_milk_coffee", "iced_milk_coffee", "hot_syrup_milk_coffee",
+    "iced_syrup_milk_coffee", "printable_beverage",
+}
+
+
+def _label_values(groups: Any, name: str) -> set[str]:
+    if not isinstance(groups, list):
+        return set()
+    values = set()
+    for group in groups:
+        if not isinstance(group, dict) or not isinstance(group.get("items"), list):
+            continue
+        for option in group["items"]:
+            if not isinstance(option, dict):
+                continue
+            if group.get("name") == name and option.get("value"):
+                values.add(str(option["value"]))
+            values.update(_label_values(option.get("items"), name))
+    return values
+
+
+def _material_availability(row: dict[str, Any]) -> str:
+    if str(row.get("countWay")) == "30":
+        signal = row.get("cupStatus")
+        if str(signal) == "1":
+            return "available"
+        if str(signal) == "0":
+            return "unavailable"
+        return "unknown"
+    try:
+        remain = float(row["remain"])
+        stop = float(row.get("stopThreshold") or 0)
+    except (KeyError, TypeError, ValueError):
+        return "unknown"
+    if not math.isfinite(remain) or not math.isfinite(stop) or stop < 0:
+        return "unknown"
+    return "available" if remain > 0 and remain > stop else "unavailable"
+
+
+def _drink_availability(
+    item: dict[str, Any], materials: dict[str, str], machine_status: int,
+) -> dict[str, Any]:
+    unavailable = []
+    unknown = []
+    if machine_status in (406, 410, 415):
+        unavailable.append(f"Machine status: {machine_status}")
+    elif machine_status not in (200, 423):
+        unknown.append("Machine operating state unknown")
+
+    kind = item.get("name")
+    # Older menu responses can omit the vendor recipe type.
+    display_name = str(item.get("nameCn") or item.get("goodsName") or "")
+    needs_syrup = "syrup" in str(kind) or any(word in display_name for word in ("玫瑰", "榛果"))
+    cups = _label_values(item.get("materialLabels"), "cup")
+    syrup = _label_values(item.get("materialLabels"), "syrup")
+    required = [next(iter(cups)) if len(cups) == 1 else "cup_hot_10oz", "bean_hoppers1"]
+    if len(cups) > 1:
+        unknown.append("Cup selection ambiguous")
+    if kind in _MILK_TYPES or ("拿铁" in display_name or display_name in ("卡布奇诺", "澳白咖啡")):
+        required.append("milk")
+    elif kind not in _COFFEE_TYPES and "美式" not in display_name:
+        unknown.append("Recipe type unknown")
+    if needs_syrup or syrup:
+        if syrup in ({"syrup1"}, {"syrup2"}):
+            required.extend(syrup)
+        else:
+            unknown.append("Syrup mapping unknown")
+    for code in required:
+        status = materials.get(code, "unknown")
+        if status == "unavailable":
+            unavailable.append(f"{code} unavailable")
+        elif status == "unknown":
+            unknown.append(f"{code} status unknown")
+    return {
+        "availability": "unavailable" if unavailable else "unknown" if unknown else "available",
+        "availability_reasons": unavailable + unknown,
+    }
+
+
 class CoffeePlugin:
     """Provides coffee_state (sensor), coffee_menu (sensor), coffee_maker (actuator), and coffee_ops (actuator)."""
 
@@ -230,7 +311,7 @@ class CoffeePlugin:
             if price is not None:
                 meta_parts.append(f"¥{price}")
             title = f"{name} ({', '.join(meta_parts)})" if (name and meta_parts) else (name or f"ID:{mid}")
-            if name and name not in seen_names:
+            if item.get("availability") == "available" and name and name not in seen_names:
                 seen_names.add(name)
                 name_options.append({"const": name, "title": title})
             if mid is not None and mid not in seen_ids:
@@ -470,11 +551,12 @@ class CoffeePlugin:
 
     def _menu_payload(self) -> dict[str, Any]:
         with self._lock:
-            menu = self._menu_with_prices(self._last_menu)
+            menu = self._menu_with_prices(self._available_menu())
             payload: dict[str, Any] = {
                 "timestamp": time.time(),
                 "configured": self.client.configured,
-                "state_filter": 1,
+                "state_filter": 2,
+                "filter": "available",
                 "count": len(menu),
                 "menu": menu,
             }
@@ -517,6 +599,34 @@ class CoffeePlugin:
         self._publish_json(self._state_publisher, payload)
         return payload
 
+    def _available_menu(self) -> list[dict[str, Any]]:
+        return [item for item in self._last_menu if item.get("availability") == "available"]
+
+    def _read_material_availability(self, **target: Any) -> dict[str, str]:
+        materials = self.client.query_materials(**target)
+        statuses: dict[str, str] = {}
+        for row in materials:
+            if not isinstance(row, dict) or not row.get("materialCode"):
+                continue
+            code = str(row["materialCode"])
+            status = _material_availability(row)
+            statuses[code] = status if code not in statuses or statuses[code] == status else "unknown"
+        return statuses
+
+    def _check_menu_availability(self, items: list[dict[str, Any]], **target: Any) -> list[dict[str, Any]]:
+        try:
+            machine_status = self.client.is_busy(**target)["status"]
+        except (CoffeeApiError, OSError):
+            machine_status = 0
+        try:
+            materials = self._read_material_availability(**target)
+        except (CoffeeApiError, OSError):
+            materials = {}
+        return [
+            {**item, **_drink_availability(item, materials, machine_status)}
+            for item in items if isinstance(item, dict)
+        ]
+
     def _refresh_menu(
         self,
         *,
@@ -537,6 +647,7 @@ class CoffeePlugin:
                     return self._menu_payload()
                 off_sale_items: list[dict[str, Any]] | None = None
                 if state_int == 1:
+                    items = self._check_menu_availability(items, corp_uuid=corp_uuid, equipment_id=equipment_id)
                     try:
                         off_sale_items = self.client.query_menu(
                             corp_uuid=corp_uuid,
@@ -566,7 +677,14 @@ class CoffeePlugin:
                     return self._menu_payload()
                 err_label = self._format_cloud_error(exc)
                 with self._lock:
+                    had_available = bool(self._available_menu())
+                    self._last_menu = [
+                        {**item, "availability": "unknown", "availability_reasons": ["Menu refresh failed"]}
+                        for item in self._last_menu
+                    ]
                     self._last_menu_error = err_label
+                if had_available:
+                    self._menu_changed()
                 self._log_error_transition("_last_menu_log_err", "menu poll", err_label)
         if stop_event is not None and stop_event.is_set():
             return self._menu_payload()
@@ -827,11 +945,7 @@ class CoffeePlugin:
             raise ValueError(f"total cups per order must be within [1, {self._max_cups_per_order}]")
 
         menu = self.client.query_menu(corp_uuid=corp_uuid, equipment_id=equipment_id, state=1)
-        with self._lock:
-            self._last_menu = list(menu)
-            self._last_menu_error = None
-
-        default_flower = self._resolve_flower_url(args)
+        materials = self._read_material_availability(corp_uuid=corp_uuid, equipment_id=equipment_id)
 
         by_id: dict[int, dict[str, Any]] = {}
         by_uuid: dict[str, dict[str, Any]] = {}
@@ -876,6 +990,12 @@ class CoffeePlugin:
             if matched is None:
                 raise ValueError(f"menu item not found for {entry}")
 
+            availability = _drink_availability(matched, materials, 200)
+            if availability["availability"] != "available":
+                _, name, _ = self._extract_menu_item_meta(matched)
+                reasons = ", ".join(availability["availability_reasons"])
+                raise ValueError(f"{name}: {reasons}")
+
             matched_id = matched.get("makeConfigId") if matched.get("makeConfigId") is not None else matched.get("id")
             if matched_id is None:
                 raise ValueError(f"menu item missing makeConfigId/id for {entry}")
@@ -901,10 +1021,12 @@ class CoffeePlugin:
                 "price": price,
                 "sum": round(price * cnt, 2),
             }
+            resolved.append(resolved_item)
+        default_flower = self._resolve_flower_url(args)
+        for item, entry in zip(resolved, raw_items):
             flower_url = self._resolve_flower_url(entry, default_flower=default_flower)
             if flower_url:
-                resolved_item["flower"] = flower_url
-            resolved.append(resolved_item)
+                item["flower"] = flower_url
         return resolved, total_cups
 
     def _start_make(self, args: dict[str, Any]) -> dict[str, Any]:
@@ -1400,20 +1522,14 @@ class CoffeePlugin:
             if action == "menu":
                 eq_id = int(args["equipment_id"]) if args.get("equipment_id") is not None else None
                 state_filter = int(args.get("state", 1) if args.get("state") is not None else 1)
-                menu = self.client.query_menu(
-                    corp_uuid=args.get("corp_uuid"),
-                    equipment_id=eq_id,
-                    state=state_filter,
-                )
-                with self._lock:
-                    if state_filter == 1:
-                        self._last_menu = list(menu)
-                        off_existing = [m for m in self._last_full_menu if m.get("_menu_state") == 0]
-                        self._last_full_menu = self._merge_full_menu(list(menu), off_existing)
-                    else:
-                        self._last_full_menu = self._merge_full_menu(list(self._last_menu), list(menu))
-                    self._last_menu_error = None
-                self._menu_changed()
+                if state_filter not in (0, 1, 2):
+                    raise ValueError("state must be 0 (Off sale), 1 (On sale), or 2 (Available)")
+                target = {"corp_uuid": args.get("corp_uuid"), "equipment_id": eq_id}
+                menu = self.client.query_menu(**target, state=min(state_filter, 1))
+                if state_filter:
+                    menu = self._check_menu_availability(menu, **target)
+                    if state_filter == 2:
+                        menu = [item for item in menu if item["availability"] == "available"]
                 return {"state": "ok", "count": len(menu), "menu": self._menu_with_prices(menu)}
             if action == "status":
                 otd_uuid = args.get("otd_uuid")
