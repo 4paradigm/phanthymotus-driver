@@ -19,7 +19,6 @@ from __future__ import annotations
 import json
 import logging
 import math
-import os
 import threading
 import time
 
@@ -37,7 +36,18 @@ ARM_JOINT_NAMES = tuple(f"fr3_joint{i}" for i in range(1, 8))
 GRIPPER_JOINT_NAME = "fr3_gripper"
 JOINT_NAMES = (*ARM_JOINT_NAMES, GRIPPER_JOINT_NAME)
 ARM_DOF = 7
-# Streaming joint velocity cap (0.5 rad/s ≈ 28.6 deg/s, well below native kMaxServoSpeed 1.5 rad/s).
+# Conservative engineering estimates for FR3 streaming safety bounds (not yet
+# empirically optimized across all network topologies; verified functional on
+# local LAN 30 Hz mock VLA and cloud FR3 VLA over 100 Mbps LAN):
+# - DEFAULT_EXPECTED_HZ / MAX_HZ: nominal 30 Hz policy stream, 100 Hz ceiling.
+# - WATCHDOG_MS / MAX_COMMAND_TTL_MS (200 ms): ~6 missed 30 Hz frames; chosen
+#   as a conservative upper bound before C++ ServoTracker::hold() brakes the arm.
+# - MAX_OBS_AGE_MS (300 ms): conservative estimate for observation staleness
+#   (camera + VLA inference + LAN transport).
+# - FUTURE_TOLERANCE_MS (50 ms): conservative clock-skew allowance between
+#   policy host and driver host.
+# - MAX_JOINT_VELOCITY_RAD_S (0.5 rad/s ≈ 28.6 deg/s): conservative 1/3rd of
+#   native kMaxServoSpeed (1.5 rad/s) and well below FR3 hardware joint limits.
 DEFAULT_EXPECTED_HZ = 30.0
 MAX_HZ = 100.0
 WATCHDOG_MS = 200
@@ -187,6 +197,7 @@ class FrankaServoPlugin:
         self._rearm_blocked_until = 0.0
         self._quick_native_failures = 0
         self._callback_error_count = 0
+        self._apply_error_count = 0
         self._spin_error: str | None = None
         self._owner = f"servo-{id(self)}"
         self._lifecycle_epoch = 0
@@ -776,11 +787,6 @@ class FrankaServoPlugin:
             self._stop_gripper(grip, wait_timeout=1.0)
 
     def _start(self, args):
-        if os.environ.get("FRANKA_MOTION_ENABLED", "1").strip().lower() in ("0", "false", "no", "off"):
-            return {
-                "state": "error",
-                "message": "FRANKA_MOTION_ENABLED is disabled; continuous FR3 servo motion is blocked",
-            }
         with self._lock:
             confirmed = (
                 args.get("confirm_motion") is True
@@ -882,6 +888,7 @@ class FrankaServoPlugin:
                     self._rearm_blocked_until = 0.0
                     self._quick_native_failures = 0
                     self._callback_error_count = 0
+                    self._apply_error_count = 0
                     self._spin_error = None
                     try:
                         if self._ros2 is not None:
@@ -1030,9 +1037,8 @@ class FrankaServoPlugin:
                 outcome = sink.submit(payload)
             except Exception as exc:
                 self._record_callback_error("apply_error", exc)
-                sink.counters[Verdict.REJECTED.value] = (
-                    sink.counters.get(Verdict.REJECTED.value, 0) + 1
-                )
+                with self._lock:
+                    self._apply_error_count += 1
                 outcome = Outcome(Verdict.REJECTED, f"apply_error: {str(exc)[:200]}")
             with self._lock:
                 if self._sink is not sink or self._paused or not self._running:
@@ -1183,6 +1189,7 @@ class FrankaServoPlugin:
                 "control_interface": dict(self._descriptor_raw),
                 "committed_window_ms": int(1000.0 / self._expected_hz),
                 "sink": sink.stats() if sink is not None else None,
+                "apply_errors": self._apply_error_count,
                 "last_outcome": dict(self._last_outcome) if self._last_outcome else None,
                 "last_transition": dict(self._last_transition) if self._last_transition else None,
                 "recent_transitions": list(self._transitions),

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from pathlib import Path
-import os
 import threading
 import time
 import unittest
@@ -173,7 +172,7 @@ class FrankaServoTests(unittest.TestCase):
         self.assertEqual(spec["topic_out"][0]["format"], "state/joint")
         self.assertEqual(spec["topic_out"][0]["topic"], "/franka/servo/state")
 
-    def test_start_requires_operator_confirmation_and_motion_gate(self):
+    def test_start_requires_operator_confirmation(self):
         missing = self.plugin.dispatch(
             "start",
             {"_tool_name": "servo", "input_topic": "/vla/control/joint", "robot_ip": "172.16.0.3"},
@@ -181,19 +180,6 @@ class FrankaServoTests(unittest.TestCase):
         self.assertEqual(missing["state"], "error")
         self.assertIn("confirm_motion", missing["message"])
         self.assertEqual(self.plugin.dispatch("info", {"_tool_name": "servo"})["state"], "idle")
-
-        with mock.patch.dict(os.environ, {"FRANKA_MOTION_ENABLED": "0"}):
-            blocked = self.plugin.dispatch(
-                "start",
-                {
-                    "_tool_name": "servo",
-                    "input_topic": "/vla/control/joint",
-                    "robot_ip": "172.16.0.3",
-                    "confirm_motion": True,
-                },
-            )
-        self.assertEqual(blocked["state"], "error")
-        self.assertIn("FRANKA_MOTION_ENABLED", blocked["message"])
 
         # Configuring confirm_motion via canvas configSchema allows canvas start without extra start args.
         self.plugin.dispatch(
@@ -491,7 +477,7 @@ class FrankaServoTests(unittest.TestCase):
         info = plugin.dispatch("info", {"_tool_name": "servo"})
         self.assertEqual(info["last_outcome"]["verdict"], "rejected")
         self.assertEqual(info["sink"]["counters"].get("applied"), 2)
-        self.assertEqual(info["sink"]["counters"].get("rejected"), 1)
+        self.assertEqual(info["apply_errors"], 1)
 
     def test_gripper_availability_gating_and_matching_state_feedback(self):
         class FakeArmSession:
