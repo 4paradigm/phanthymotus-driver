@@ -483,7 +483,10 @@ class CoffeePlugin:
             raise ValueError("price must be a non-negative finite number") from exc
         if not math.isfinite(val) or val < 0:
             raise ValueError("price must be a non-negative finite number")
-        return round(val, 2)
+        rounded = round(val, 2)
+        if abs(val - rounded) > 1e-9:
+            raise ValueError("price must have at most 2 decimal places (sub-cent values are rejected)")
+        return rounded
 
     def _apply_price_overrides_json(self, raw: Any) -> None:
         """Parse and atomically replace price overrides from config/env JSON."""
@@ -579,7 +582,7 @@ class CoffeePlugin:
                 f"{label} is disabled until ARMCAFE_OPS_PASSWORD or coffee_state.ops_password is configured"
             )
         candidate = str(provided or "").strip()
-        if not candidate or not hmac.compare_digest(candidate, expected):
+        if not candidate or not hmac.compare_digest(candidate.encode("utf-8"), expected.encode("utf-8")):
             raise ValueError(f"{label} requires valid ops_password")
 
     @contextlib.contextmanager
@@ -721,6 +724,8 @@ class CoffeePlugin:
             raise ValueError(f"order_timeout_s must be within [10, {int(self._order_timeout_s)}]")
 
         with self._lock:
+            if self._order_shutdown_event.is_set():
+                raise RuntimeError("coffee driver is shutting down")
             if self._order_in_progress or self._active_order is not None:
                 raise CoffeeBusyError("coffee_maker already has an active order")
             self._order_in_progress = True
@@ -872,7 +877,6 @@ class CoffeePlugin:
 
             order_thread = threading.Thread(target=worker, daemon=True, name=f"coffee_{action_id}")
             with self._lock:
-                self._order_shutdown_event.clear()
                 self._order_thread = order_thread
             order_thread.start()
             return {
@@ -907,6 +911,8 @@ class CoffeePlugin:
             raise ValueError(f"order_timeout_s must be within [10, {int(self._order_timeout_s)}]")
 
         with self._lock:
+            if self._order_shutdown_event.is_set():
+                raise RuntimeError("coffee driver is shutting down")
             if self._order_in_progress or self._active_order is not None:
                 raise CoffeeBusyError("coffee_machine already has an active brew/order")
             self._order_in_progress = True
@@ -1004,6 +1010,9 @@ class CoffeePlugin:
                             else:
                                 error_msg = f"try_make polling timed out after {timeout_s:g}s"
                             break
+                    else:
+                        final_status = "cancelled"
+                        error_msg = "driver shut down during try_make polling"
                 except Exception as exc:
                     final_status = "error"
                     error_msg = self._format_cloud_error(exc)
@@ -1032,7 +1041,6 @@ class CoffeePlugin:
 
             order_thread = threading.Thread(target=worker, daemon=True, name=f"coffee_{action_id}")
             with self._lock:
-                self._order_shutdown_event.clear()
                 self._order_thread = order_thread
             order_thread.start()
             out: dict[str, Any] = {

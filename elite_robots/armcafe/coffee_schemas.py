@@ -19,14 +19,14 @@ def build_shared_config_schema() -> dict[str, Any]:
         "properties": {
             "account": {
                 "type": "string",
-                "description": "千臂咖啡云端登录账号（手机号/用户名，必填；填一次即共享给全部咖啡机卡片）",
+                "description": "千臂咖啡云端登录账号（手机号/用户名；填一次即共享给全部咖啡机卡片，也支持通过宿主机环境变量 ARMCAFE_ACCOUNT 注入，启动前须在表单或环境变量中提供）",
                 "scope": "shared",
                 "x-sensitive": True,
             },
             "password": {
                 "type": "string",
                 "format": "password",
-                "description": "千臂咖啡云端登录密码（必填；支持在宿主机通过环境变量 ARMCAFE_PASSWORD 注入）",
+                "description": "千臂咖啡云端登录密码（支持在宿主机通过环境变量 ARMCAFE_PASSWORD 注入，启动前须在表单或环境变量中提供）",
                 "scope": "shared",
                 "x-sensitive": True,
             },
@@ -61,7 +61,7 @@ def build_shared_config_schema() -> dict[str, Any]:
                 "description": (
                     "运维单价覆盖 JSON（仅画布/运维配置生效，不暴露给 LLM 工具调用；直接影响云端下单单价/总额，请谨慎配置；"
                     "格式为 {\"饮品名称或makeConfigId\": 单价}，如 {\"拿铁\": 0.01, \"102\": 5.5}；"
-                    "单价为非负有限数值，设为空对象 \"{}\" 可清除覆盖，留空字符串保持当前配置不变）"
+                    "单价为非负有限数值且最多两位小数（拒绝小于 0.01 的非零小数），设为空对象 \"{}\" 可清除覆盖，留空字符串保持当前配置不变）"
                 ),
                 "scope": "shared",
                 "x-sensitive": True,
@@ -78,7 +78,6 @@ def build_shared_config_schema() -> dict[str, Any]:
                 "x-sensitive": True,
             },
         },
-        "required": ["account", "password"],
     }
 
 
@@ -257,7 +256,7 @@ def build_coffee_tools(
                         },
                         "print_image_path": {
                             "type": "string",
-                            "description": "该杯本地拉花图片路径（可选，须位于允许上传目录如 /tmp 或 ARMCAFE_UPLOAD_DIR 内，JPEG/PNG，大小限位 < 2MB）",
+                            "description": "该杯本地拉花图片路径（可选，须位于允许上传目录如 /tmp/armcafe_uploads 或 ARMCAFE_UPLOAD_DIR 内，JPEG/PNG，大小限位 < 2MB）",
                         },
                         "print_image_base64": {
                             "type": "string",
@@ -285,7 +284,7 @@ def build_coffee_tools(
             },
             "print_image_path": {
                 "type": "string",
-                "description": "默认本地拉花图片文件路径（须位于允许上传目录如 /tmp 或 ARMCAFE_UPLOAD_DIR 内，JPEG/PNG，大小限位 < 2MB）",
+                "description": "默认本地拉花图片文件路径（须位于允许上传目录如 /tmp/armcafe_uploads 或 ARMCAFE_UPLOAD_DIR 内，JPEG/PNG，大小限位 < 2MB）",
             },
             "print_image_base64": {
                 "type": "string",
@@ -505,7 +504,7 @@ def build_coffee_tools(
             },
             "print_image_path": {
                 "type": "string",
-                "description": "本地拉花图片文件路径（须位于允许上传目录如 /tmp 或 ARMCAFE_UPLOAD_DIR 内，仅支持 JPEG/PNG，文件大小限位 < 2MB）",
+                "description": "本地拉花图片文件路径（须位于允许上传目录如 /tmp/armcafe_uploads 或 ARMCAFE_UPLOAD_DIR 内，仅支持 JPEG/PNG，文件大小限位 < 2MB）",
             },
             "print_image_base64": {
                 "type": "string",

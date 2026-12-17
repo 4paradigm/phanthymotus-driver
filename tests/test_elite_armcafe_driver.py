@@ -109,7 +109,7 @@ def test_driver_yaml_and_tool_schemas_contract():
         assert set(s_schema["x-action-params"].keys()) == {"info", "start", "stop", "status"}
 
     state_props = tools["coffee_state"]["configSchema"]["properties"]
-    assert set(tools["coffee_state"]["configSchema"]["required"]) == {"account", "password"}
+    assert not tools["coffee_state"]["configSchema"].get("required")
     assert "base_url" not in state_props
     for sensitive_key in ("account", "password", "corp_uuid", "wxmini_admin_token", "price_overrides_json", "ops_password"):
         assert state_props[sensitive_key].get("x-sensitive") is True
@@ -133,6 +133,8 @@ def test_driver_yaml_and_tool_schemas_contract():
     assert "goods_name" in maker_schema["x-action-params"]["make"]["params"]
     assert "flower" in maker_schema["x-action-params"]["make"]["params"]
     assert "print_image_base64" in maker_schema["x-action-params"]["make"]["params"]
+    assert "/tmp/armcafe_uploads" in maker_schema["properties"]["print_image_path"]["description"]
+    assert "/tmp/armcafe_uploads" in maker_schema["properties"]["items"]["items"]["properties"]["print_image_path"]["description"]
     assert "price" not in maker_schema["x-action-params"]["make"]["params"]
     assert "price_password" not in maker_schema["x-action-params"]["make"]["params"]
     assert "price" not in maker_schema["properties"]
@@ -156,6 +158,7 @@ def test_driver_yaml_and_tool_schemas_contract():
     assert "material_id" in ops_schema["x-action-params"]["material_update_remain"]["params"]
     assert "otd_uuid" in ops_schema["x-action-params"]["order_operate"]["params"]
     assert "print_image_base64" in ops_schema["x-action-params"]["print_image_upload"]["params"]
+    assert "/tmp/armcafe_uploads" in ops_schema["properties"]["print_image_path"]["description"]
     assert "set_price" not in ops_schema["x-action-params"]
     assert "clear_price" not in ops_schema["x-action-params"]
     assert "price_password" not in ops_schema["properties"]
@@ -1826,3 +1829,124 @@ def test_make_missing_otd_uuid_emits_error_not_completed():
         assert coffee._order_in_progress is False
     finally:
         coffee.stop()
+
+def test_ops_password_non_ascii_handled_without_type_error():
+    cfg = {"coffee": {"account": "u", "password": "p", "equipment_id": 12, "ops_password": "运维口令123"}}
+    coffee = CoffeePlugin(cfg)
+    try:
+        coffee.verify_ops_password("运维口令123", "zero_init")
+        with pytest.raises(ValueError, match="valid ops_password"):
+            coffee.verify_ops_password("错误口令", "zero_init")
+        with pytest.raises(ValueError, match="valid ops_password"):
+            coffee.verify_ops_password("wrong-ascii", "zero_init")
+    finally:
+        coffee.stop()
+
+
+def test_price_overrides_reject_sub_cent_values():
+    cfg = {"coffee": {"account": "u", "password": "p", "equipment_id": 12}}
+    coffee = CoffeePlugin(cfg)
+    try:
+        for bad in ('{"拿铁": 0.001}', '{"拿铁": 1.005}', '{"101": 0.0001}'):
+            with pytest.raises(ValueError, match="at most 2 decimal places"):
+                coffee._apply_price_overrides_json(bad)
+        coffee._apply_price_overrides_json('{"拿铁": 0, "美式": 0.01, "101": 5.5}')
+        snap = coffee.price_overrides_snapshot()
+        assert snap["count"] == 3
+        assert snap["by_name"]["拿铁"] == 0.0
+        assert snap["by_name"]["美式"] == 0.01
+        assert snap["by_id"]["101"] == 5.5
+    finally:
+        coffee.stop()
+
+
+def test_stop_racing_inflight_make_and_try_make_emits_cancelled():
+    make_entered = threading.Event()
+    make_release = threading.Event()
+    try_entered = threading.Event()
+    try_release = threading.Event()
+
+    def requester(url: str, payload: dict, headers: dict, timeout: float) -> dict:
+        if url.endswith("/user/auth/login"):
+            return {"code": 200, "result": {"token": "t", "corpUUID": "c", "mobile": "138", "expire": 86400}}
+        if url.endswith("/order/place/isBusy"):
+            return {"code": 200, "result": {"status": 200}}
+        if url.endswith("/armbot/armCafe/makeConfig/queryList"):
+            return {"code": 200, "result": [{"id": 101, "mcUUID": "mc1", "nameCn": "拿铁", "price": 18.0}]}
+        if url.endswith("/order/place/create"):
+            make_entered.set()
+            assert make_release.wait(timeout=3.0)
+            return {
+                "code": 200,
+                "result": {"orderCode": "ORD-RACE", "orderUUID": "ou", "items": [{"otdUUID": "otd-race"}]},
+            }
+        if url.endswith("/armCafe/operate/tryMake"):
+            try_entered.set()
+            assert try_release.wait(timeout=3.0)
+            return {"code": 200, "result": "ok"}
+        raise AssertionError(f"unexpected poll after shutdown: {url}")
+
+    cfg = {"coffee": {"account": "u", "password": "p", "equipment_id": 12}}
+    completions: list[tuple[str, str, dict]] = []
+    done = threading.Event()
+
+    def on_complete(aid: str, st: str, res: dict) -> None:
+        completions.append((aid, st, res))
+        done.set()
+
+    client = CoffeeApiClient(cfg, requester=requester)
+    coffee = CoffeePlugin(cfg, client=client, notify=on_complete)
+    coffee._order_poll_interval_s = 0.02
+    bundle = DriverBundle([coffee])
+
+    # 1. stop() while create_order is in flight
+    make_result: dict = {}
+    make_err: list[Exception] = []
+
+    def run_make() -> None:
+        try:
+            make_result.update(bundle.dispatch("coffee_maker", {"action": "make", "goods_name": "拿铁"}))
+        except Exception as exc:
+            make_err.append(exc)
+
+    t1 = threading.Thread(target=run_make)
+    t1.start()
+    assert make_entered.wait(timeout=2.0)
+    coffee.stop()
+    make_release.set()
+    t1.join(timeout=3.0)
+    assert not make_err
+    coffee.response_sent(make_result["action_id"])
+    assert done.wait(timeout=2.0)
+    assert completions[-1][1] == "cancelled"
+    assert coffee._order_in_progress is False
+
+    # New make / try_make while stopped must be rejected until start() is called.
+    with pytest.raises(RuntimeError, match="shutting down"):
+        bundle.dispatch("coffee_maker", {"action": "make", "goods_name": "拿铁"})
+    with pytest.raises(RuntimeError, match="shutting down"):
+        bundle.dispatch("coffee_ops", {"action": "try_make", "incafe_make_config_id": 101})
+
+    # 2. Restart and verify stop() while try_make is in flight
+    coffee.start()
+    done.clear()
+    try_result: dict = {}
+    try_err: list[Exception] = []
+
+    def run_try_make() -> None:
+        try:
+            try_result.update(bundle.dispatch("coffee_ops", {"action": "try_make", "incafe_make_config_id": 101}))
+        except Exception as exc:
+            try_err.append(exc)
+
+    t2 = threading.Thread(target=run_try_make)
+    t2.start()
+    assert try_entered.wait(timeout=2.0)
+    coffee.stop()
+    try_release.set()
+    t2.join(timeout=3.0)
+    assert not try_err
+    coffee.response_sent(try_result["action_id"])
+    assert done.wait(timeout=2.0)
+    assert completions[-1][1] == "cancelled"
+    assert coffee._order_in_progress is False
