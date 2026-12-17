@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import sys
@@ -360,6 +361,59 @@ class PTZStateLifecycleTests(unittest.TestCase):
         self.assertEqual("RuntimeError", info["last_publish_error"])
         self.assertFalse(info["available"])
         self.assertEqual({"state": "idle"}, card.dispatch("stop", {}))
+
+    def test_http_exception_recovery_info_copy_and_closed_guard(self):
+        client = Mock()
+        client.request.return_value = RAW_NAMESPACED
+        samples: list[dict] = []
+        received = threading.Event()
+
+        def capture(sample: dict) -> None:
+            samples.append(sample)
+            received.set()
+
+        card = PTZStatePlugin(
+            {"enabled": True, "channel_id": 1, "frequency_hz": 10},
+            client,
+            publish=capture,
+        )
+        self.addCleanup(card.stop)
+
+        self.assertEqual("running", card.dispatch("start", {})["state"])
+        self.assertTrue(received.wait(1.0))
+
+        # Mutating returned info must not corrupt internal cached raw_status.
+        snapshot = card.dispatch("info", {})
+        snapshot["raw_status"]["azimuth"] = -999.0
+        self.assertEqual(30.0, card.dispatch("info", {})["raw_status"]["azimuth"])
+
+        # http.client.HTTPException does not inherit OSError; worker must stay alive and recover.
+        client.request.side_effect = http.client.IncompleteRead(b"<PTZ")
+        received.clear()
+        self.assertTrue(received.wait(1.0))
+        self.assertEqual("unavailable", samples[-1]["data_status"])
+        self.assertIsNone(samples[-1]["raw_azimuth"])
+
+        client.request.side_effect = http.client.BadStatusLine("HTTP/1.1")
+        received.clear()
+        self.assertTrue(received.wait(1.0))
+        self.assertEqual("unavailable", samples[-1]["data_status"])
+
+        client.request.side_effect = None
+        received.clear()
+        self.assertTrue(received.wait(1.0))
+        self.assertEqual("fresh", samples[-1]["data_status"])
+        self.assertEqual(30.0, samples[-1]["raw_azimuth"])
+
+        # Bundle shutdown closes the plugin and blocks further queries/starts without network I/O.
+        self.assertEqual({"state": "idle"}, card.stop())
+        calls_after_close = client.request.call_count
+        self.assertEqual({"state": "error", "error": "plugin closed"}, card.dispatch("query", {}))
+        self.assertEqual({"state": "error", "error": "plugin closed"}, card.dispatch("start", {}))
+        closed_info = card.dispatch("info", {})
+        self.assertEqual("closed", closed_info["state"])
+        self.assertEqual("closed", closed_info["stream_state"])
+        self.assertEqual(calls_after_close, client.request.call_count)
 
 
 class PTZStateDeploymentTests(unittest.TestCase):

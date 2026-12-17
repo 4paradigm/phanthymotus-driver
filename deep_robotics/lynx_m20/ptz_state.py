@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import math
 import threading
@@ -197,7 +198,7 @@ class PTZStatePlugin:
                     "received_at_ms": int(self._wall_time() * 1000),
                     **sample,
                 }
-            except (OSError, ValueError, TypeError, KeyError, RuntimeError):
+            except (OSError, http.client.HTTPException, ValueError, TypeError, KeyError, RuntimeError):
                 return self._unavailable_sample()
 
     def _publish_payload(self, payload: dict[str, Any]) -> None:
@@ -359,17 +360,30 @@ class PTZStatePlugin:
                     "last_publish_error": self._last_publish_error,
                 }
             if self._is_running_unlocked():
-                base = (
-                    dict(self._latest)
-                    if self._latest is not None
-                    else {"available": False, "data_status": "waiting"}
-                )
+                if self._latest is not None:
+                    base = dict(self._latest)
+                    if isinstance(base.get("raw_status"), dict):
+                        base["raw_status"] = dict(base["raw_status"])
+                else:
+                    base = {"available": False, "data_status": "waiting"}
                 return {
                     **base,
                     "state": "running",
                     "stream_state": "running",
                     "running": True,
                     "stop_unconfirmed": False,
+                    "topic_out": self._topic_out(),
+                    "published_messages": self._published_count,
+                    "last_publish_error": self._last_publish_error,
+                }
+            if self._closed:
+                return {
+                    "state": "closed",
+                    "stream_state": "closed",
+                    "running": False,
+                    "available": False,
+                    "stop_unconfirmed": False,
+                    "latest": None,
                     "topic_out": self._topic_out(),
                     "published_messages": self._published_count,
                     "last_publish_error": self._last_publish_error,
@@ -397,4 +411,7 @@ class PTZStatePlugin:
             return self._start_stream()
         if action == "info":
             return self.info()
+        with self._lock:
+            if self._closed:
+                return {"state": "error", "error": "plugin closed"}
         return self._read_status()

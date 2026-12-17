@@ -127,6 +127,8 @@ intentionally omits it (matching `odometry`, `navigation`, and `ptz`).
   lane (`prepare_publisher`) and never polls the camera. `info` is passive while
   idle (`state: "ready"`, `stream_state: "idle"`), while `query` performs a live
   read. Failed reads clear previous raw position values (`data_status: "unavailable"`).
-  `stop` halts and joins the local polling thread (and calls publisher `fence()`
-  when supported), latching `stop_unconfirmed: true` if shutdown cannot be confirmed
-  within the bounded timeout. See `acceptance/ptz-state.md`.
+  `stop` halts and joins the local polling thread so no further reads or
+  publishes are enqueued (and calls optional publisher `fence()` when exposed
+  by a bridge; the default `CoreBridge` flushes its 1-slot queue asynchronously
+  without a fence), latching `stop_unconfirmed: true` if shutdown cannot be
+  confirmed within the bounded timeout. See `acceptance/ptz-state.md`.
