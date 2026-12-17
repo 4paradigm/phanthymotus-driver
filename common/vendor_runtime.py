@@ -466,10 +466,7 @@ def run_driver(
     signal.signal(signal.SIGINT, shutdown)
     try:
         # Agent Core can probe MCP as soon as it receives the registration.
-        if registration_refresh is None:
-            start_registration(port, config, driver_id)
-        else:
-            start_registration(port, config, driver_id, refresh_event=registration_refresh)
+        start_registration(port, config, driver_id, refresh_event=registration_refresh)
         server.serve_forever()
     finally:
         shutdown()

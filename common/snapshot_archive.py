@@ -292,6 +292,7 @@ def acp_notify(action_id, status, result, tool, *, retries=0, verify_ack=False,
             return False
         try:
             context = ssl.create_default_context(cafile=cert_path)
+            # The mounted Core certificate lacks a SAN. Keep certificate verification.
             context.check_hostname = False
             context.verify_mode = ssl.CERT_REQUIRED
         except Exception as exc:

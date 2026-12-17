@@ -198,6 +198,7 @@ class CoffeePlugin:
         }
         self._last_menu: list[dict[str, Any]] = []
         self._last_full_menu: list[dict[str, Any]] = []
+        self._off_sale_refresh_at = 0.0
         self._last_menu_error: str | None = None
         self._order_in_progress = False
         self._active_order: dict[str, Any] | None = None
@@ -651,14 +652,20 @@ class CoffeePlugin:
                 off_sale_items: list[dict[str, Any]] | None = None
                 if state_int == 1:
                     items = self._check_menu_availability(items, corp_uuid=corp_uuid, equipment_id=equipment_id)
-                    try:
-                        off_sale_items = self.client.query_menu(
-                            corp_uuid=corp_uuid,
-                            equipment_id=equipment_id,
-                            state=0,
-                        )
-                    except CoffeeApiError:
-                        pass
+                    with self._lock:
+                        refresh_off_sale = time.monotonic() >= self._off_sale_refresh_at
+                        if refresh_off_sale:
+                            # Throttle retries too, while retaining the last good list.
+                            self._off_sale_refresh_at = time.monotonic() + 60
+                    if refresh_off_sale:
+                        try:
+                            off_sale_items = self.client.query_menu(
+                                corp_uuid=corp_uuid,
+                                equipment_id=equipment_id,
+                                state=0,
+                            )
+                        except CoffeeApiError:
+                            pass
                 if stop_event is not None and stop_event.is_set():
                     return self._menu_payload()
                 with self._lock:
@@ -670,6 +677,7 @@ class CoffeePlugin:
                         self._last_full_menu = self._merge_full_menu(list(items), off_sale_items)
                     else:
                         self._last_full_menu = self._merge_full_menu(list(self._last_menu), list(items))
+                        self._off_sale_refresh_at = time.monotonic() + 60
                     self._last_menu_error = None
                     changed = before != (self._last_menu, self._last_full_menu)
                 if changed:
@@ -883,6 +891,7 @@ class CoffeePlugin:
         self,
         args: dict[str, Any],
         *,
+        machine_status: int,
         corp_uuid: str | None = None,
         equipment_id: int | None = None,
     ) -> tuple[list[dict[str, Any]], int]:
@@ -972,7 +981,7 @@ class CoffeePlugin:
                 raise ValueError("make_latte_art requires a printable drink")
             printable_items.append(printable)
 
-            availability = _drink_availability(matched, materials, 200)
+            availability = _drink_availability(matched, materials, machine_status)
             if availability["availability"] != "available":
                 _, name, _ = self._extract_menu_item_meta(matched)
                 reasons = ", ".join(availability["availability_reasons"])
@@ -1043,6 +1052,7 @@ class CoffeePlugin:
 
             resolved_items, total_cups = self._resolve_order_items(
                 args,
+                machine_status=busy_info["status"],
                 corp_uuid=corp_uuid,
                 equipment_id=equipment_id,
             )
@@ -1397,6 +1407,10 @@ class CoffeePlugin:
                     equipment_id=args.get("equipment_id"),
                     lang=args.get("lang"),
                 )
+                if any(args.get(key) for key in ("account", "password", "corp_uuid", "equipment_id", "lang")):
+                    with self._lock:
+                        self._off_sale_refresh_at = 0.0
+                        self._last_full_menu = []
             else:
                 summary = self.client.config_summary()
             return {"state": "configured", "coffee": summary}
@@ -1510,6 +1524,14 @@ class CoffeePlugin:
                     raise ValueError("state must be 0 (Off sale), 1 (On sale), or 2 (Available)")
                 target = {"corp_uuid": args.get("corp_uuid"), "equipment_id": eq_id}
                 menu = self.client.query_menu(**target, state=min(state_filter, 1))
+                if state_filter == 0 and not any(target.values()):
+                    with self._lock:
+                        full_menu = self._merge_full_menu(self._last_menu, menu)
+                        changed = full_menu != self._last_full_menu
+                        self._last_full_menu = full_menu
+                        self._off_sale_refresh_at = time.monotonic() + 60
+                    if changed:
+                        self._menu_changed()
                 if state_filter:
                     menu = self._check_menu_availability(menu, **target)
                     if state_filter == 2:

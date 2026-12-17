@@ -981,7 +981,8 @@ class CoffeeApiClient:
             p = _resolve_upload_path(str(file_path), allowed_dirs)
             if not p.is_file():
                 raise ValueError(f"print image file not found: {file_path}")
-            raw_bytes = p.read_bytes()
+            with p.open("rb") as image:
+                raw_bytes = image.read(MAX_PRINT_IMAGE_BYTES)
             inferred_name = filename or p.name
         else:
             b64_str = str(image_base64 or "").strip()

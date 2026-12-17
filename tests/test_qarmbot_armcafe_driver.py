@@ -744,6 +744,10 @@ def test_dynamic_menu_oneof_dropdown_zero_network_io():
         changed.clear()
         coffee._refresh_menu()
         assert not changed.is_set()
+        assert sum(
+            url.endswith("/makeConfig/queryList") and payload["state"] == 0
+            for url, payload in calls
+        ) == 1
         calls_after_refresh = len(calls)
 
         # get_tools() now exposes direct top-level oneOf dropdowns with zero additional network I/O.
