@@ -93,9 +93,10 @@ def test_config_schema_start_and_resume(rig):
     plugin = rig.make(max_wy=0.12)
     tool = plugin.get_tool()
     schema = tool["inputSchema"]
-    assert "config" in schema["properties"]["action"]["enum"]
+    assert set(schema["x-action-params"]) == {"pause", "resume", "info", "config"}
+    assert set(schema["properties"]["action"]["enum"]) == set(schema["x-action-params"]) | {"start", "stop"}
+    assert {"input_topic", "input_topics"} <= schema["properties"].keys()
     for key in ("max_wy", "max_wz", "max_lead_deg"):
-        assert key in schema["x-action-params"]["start"]["params"]
         assert key in schema["x-action-params"]["config"]["params"]
         assert "default" not in schema["properties"][key]
     assert tool["configSchema"]["properties"]["max_wy"]["default"] == 0.12
@@ -644,7 +645,7 @@ def test_canvas_dry_run_switch_is_idle_only_and_checks_real_hardware(rig, monkey
     field = tool["configSchema"]["properties"]["dry_run"]
     assert field["type"] == "boolean" and field["default"] is True
     actions = tool["inputSchema"]["x-action-params"]
-    assert "dry_run" in actions["config"]["params"] and "dry_run" not in actions["start"]["params"]
+    assert {name for name, spec in actions.items() if "dry_run" in spec["params"]} == {"config"}
     for invalid in (0, "false", None):
         assert not plugin.dispatch("config", {"dry_run": invalid})["ok"]
     assert not plugin.dispatch("config", {"dry_run": False})["ok"]

@@ -18,14 +18,23 @@ from q5_media_bridge import HEAD_ZERO_QUEUE_DEPTH
 CARD = "head_servo"
 # Navi port 2 is separate from the chassis velocity stream on port 0.
 INPUT_FORMAT = "control/head_velocity"
+# Estimated motion limits. A step of 0.05 rad/s takes at least four
+# commands to reach full pitch speed from rest, five for yaw.
 MAX_SPEED_STEP = 0.05  # rad/s per command
 JOINTS = ("neck_pitch_joint", "neck_yaw_joint")
 TICK_S = 0.05
 MAX_INTEGRATION_S = 0.15
+# Provisional timing budgets pending end-to-end measurements. Allow ten
+# 20 Hz ticks without a valid command, or less if the command expires.
 WATCHDOG_MS = 500
+# The observation age budget includes two extra ticks for perception.
 MAX_OBS_AGE_MS = 600
+# At 20 Hz these caps advance pitch/yaw by 0.010/0.0125 rad per tick.
 MAX_SPEED = (0.20, 0.25)
+# Bound accumulated target lead to four nominal full-speed yaw ticks.
 MAX_LEAD_RAD = 0.05
+# Keep targets ~1.72 degrees inside each URDF limit. This is an estimated
+# clearance, not a measured stopping distance.
 SOFT_MARGIN_RAD = 0.03
 CONFIG_LIMITS = {"max_wy": MAX_SPEED[0], "max_wz": MAX_SPEED[1], "max_lead_deg": math.degrees(MAX_LEAD_RAD)}
 CONFIG_DESCRIPTIONS = {
@@ -33,13 +42,16 @@ CONFIG_DESCRIPTIONS = {
     "max_wz": "偏航角速度上限（rad/s）",
     "max_lead_deg": "目标位置相对实际位置的最大领先角度（度）",
 }
+# Independent estimates for local feedback freshness. Joint positions
+# drive each integration step, while the slower state checks gate motion.
 FEEDBACK_AGE_MS = 500
 FSM_AGE_MS = 2500
 LIFECYCLE_MAX_AGE_S = 2.5
 SUBSCRIPTION_TIMEOUT_S = 1.0
 MPC_POLL_S = 0.15
 MPC_MAX_AGE_S = 0.4
-# FaultStatus.msg declares byte constants, while its level field is uint8.
+# vendor/xbot_common_interfaces/msg/FaultStatus.msg defines FATAL=0,
+# CRITICAL=1 and ERROR=2 as byte constants, but level is uint8.
 FAULT_LEVEL_CRITICAL = 1
 FAULT_LEVEL_ERROR = 2
 TOPIC_PATTERN = re.compile(r"(?:/[a-zA-Z_][a-zA-Z0-9_]*)+")
@@ -283,12 +295,12 @@ class Plugin:
                 "x-is-dangerous": True,
                 "x-hooks": {"on_interrupt_motion": {"action": "pause"},
                             "on_interrupt_all": {"action": "pause"}},
+                # The canvas supplies the wired topic on start. Keep start/stop
+                # in the MCP enum but omit them from the LLM action list.
                 "x-action-params": {
                     "config": {"params": list(fields), "description": "调整速度和领先角度上限，停止后可切换空跑模式"},
-                    "start": {"params": ["input_topic", "input_topics", *CONFIG_LIMITS], "description": "订阅头部速度话题"},
                     "pause": {"params": [], "description": "暂停并保持当前位置"},
                     "resume": {"params": [], "description": "重新获取控制权并恢复订阅"},
-                    "stop": {"params": [], "description": "停止速度订阅并释放控制权"},
                     "info": {"params": [], "description": "查看协议、限位及执行状态"},
                 },
             },
@@ -387,6 +399,8 @@ class Plugin:
             raise RuntimeError("Q5 Domain-42 bridge is unavailable")
         self._session_number += 1
         session = self._session_number
+        # Cap sender TTL at the watchdog budget and tolerate up to two
+        # ticks of clock skew (estimated) for timestamps ahead of Q5.
         sink = ControlSink(
             parsed, self._apply, on_watchdog=self._watchdog, on_abort=self._watchdog,
             max_ttl_ms=WATCHDOG_MS, future_tolerance_ms=100, min_stamp_ms=int(time.time() * 1000),
