@@ -95,7 +95,7 @@ class CoreBridge:
         if self._worker is None or not self._worker.is_alive() or self._stop.is_set():
             raise RuntimeError("Core DDS bridge unavailable")
         if self._sub_fault:
-            raise RuntimeError("Core audio subscription state unresolved")
+            raise RuntimeError("Core audio subscription state unresolved; restart Driver")
         try:
             self._commands.put((operation, token, topic, depth), timeout=1)
             reply = self._replies.get(timeout=2)
@@ -103,7 +103,12 @@ class CoreBridge:
                 raise RuntimeError("Core audio subscription rejected")
         except (Empty, Full, RuntimeError):
             self._sub_fault = True
-            raise RuntimeError("Core audio subscription not confirmed") from None
+            # A late reply may still be queued. Never issue another command
+            # against an unknown child subscription state in this process.
+            raise RuntimeError("Core audio subscription not confirmed; restart Driver") from None
+
+    def audio_subscription_fault(self):
+        return self._sub_fault
 
     def create_subscription(self, msg_type, topic, callback, depth):
         # The only inbound lane is the existing Core audio message contract.

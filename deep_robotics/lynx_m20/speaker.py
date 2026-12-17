@@ -11,6 +11,8 @@ _PCM_FORMATS = frozenset((FORMAT, "pcm_16k_16bit_mono"))
 
 
 class SpeakerPlugin:
+    PREFIX = "speaker"
+
     def __init__(self, nodes, cfg):
         self.nodes, self.cfg = nodes, cfg
         self.lock = threading.RLock()
@@ -29,10 +31,18 @@ class SpeakerPlugin:
     def start(self):
         pass
 
+    def _bridge_fault(self):
+        fault = getattr(getattr(self.nodes, "core", None), "audio_subscription_fault", None)
+        status = fault() if callable(fault) else False
+        return status if type(status) is bool else False
+
     def _info(self):
         running = self.worker is not None and self.worker.is_alive() and self.process is not None and self.process.poll() is None and not self.cancel.is_set()
+        bridge_fault = self._bridge_fault()
         return {"state":"running" if running else "idle","input_topic":self.topic,
-                "frames_written":self.frames,"frames_dropped":self.dropped,"last_error":self.error}
+                "frames_written":self.frames,"frames_dropped":self.dropped,"last_error":self.error,
+                "bridge_subscription_fault":bridge_fault,
+                "restart_required":bridge_fault}
 
     def _play(self, process, pending):
         try:
@@ -61,6 +71,8 @@ class SpeakerPlugin:
                 return {"state":"error","error":"valid absolute input_topic required"}
             if self._info()["state"] == "running" and self.topic == topic: return self._info()
             self.stop(cancel_pending=False)
+            if cancelled is not None and cancelled.is_set():
+                return self._info()
             try:
                 argv = command("aplay", self.cfg.get("device"))
                 from audio_msgs.msg import AudioChunk
@@ -189,11 +201,14 @@ class HikvisionSpeakerPlugin(SpeakerPlugin):
 
     def _info(self):
         result = self.audio.info("tx")
+        bridge_fault = self._bridge_fault()
         return {**result, "input_topic": self.topic, "frames_written": result["frames"],
                 "volume": self.audio.get_volume(),
                 "chunks_rejected": self.dropped + result.get("chunks_rejected", 0),
                 "bridge_queue_dropped": self._bridge_drops() - self._bridge_drop_start,
                 "playback_confirmed": False, "last_error": self.error or result["last_error"],
+                "bridge_subscription_fault": bridge_fault,
+                "restart_required": bridge_fault,
                 "topic_in": [{"topic": self.topic, "format": FORMAT, "message_type": MESSAGE_TYPE}]
                 if self.topic else []}
 
@@ -233,7 +248,8 @@ class HikvisionSpeakerPlugin(SpeakerPlugin):
             return self._info()
         except Exception as exc:
             self.stop()
-            self.error = type(exc).__name__
+            self.error = ("core_audio_subscription_unconfirmed_restart_required"
+                          if self._bridge_fault() else type(exc).__name__)
             return {**self._info(), "state": "error"}
 
     def stop(self, *, cancel_pending=True):

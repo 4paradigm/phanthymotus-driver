@@ -6,18 +6,55 @@ occurs at construction. PCM is the existing Core mono 16 kHz S16_LE contract.
 from __future__ import annotations
 
 import ipaddress
+import json
 import queue
 import ssl
 import struct
 import threading
 import time
 import xml.etree.ElementTree as ET
+from pathlib import Path, PurePosixPath
 
 from requests import exceptions as http_errors
 from requests.adapters import HTTPAdapter
 
 from audio_common import FRAME_BYTES
-from hikvision_client import credentials_from_config, tls_settings
+
+
+def credentials_from_config(cfg):
+    """Read the bounded mounted Speaker credential secret."""
+    secret = PurePosixPath(cfg.get("credential_file") or "/run/secrets/m20_hikvision.json")
+    if not secret.is_absolute() or secret.parent != PurePosixPath("/run/secrets"):
+        raise ValueError("mount credential file under /run/secrets")
+    with Path(str(secret)).open("rb") as stream:
+        raw = stream.read(8193)
+    if len(raw) > 8192:
+        raise ValueError("invalid credential file")
+    try:
+        auth = json.loads(raw)
+    except (ValueError, UnicodeError):
+        raise ValueError("invalid credential file") from None
+    if not isinstance(auth, dict) or any(
+            not isinstance(auth.get(key), str) or not auth[key]
+            for key in ("username", "password")):
+        raise ValueError("invalid credential file")
+    return auth["username"], auth["password"]
+
+
+def tls_settings(cfg):
+    """Require a per-device TLS name and a mounted trust certificate."""
+    ipaddress.IPv4Address(cfg.get("host", "10.21.31.64"))
+    name = cfg.get("tls_server_name")
+    if (not isinstance(name, str) or not name or len(name) > 253
+            or any(c in name for c in "/\\:@?#\r\n")):
+        raise ValueError("invalid TLS server name")
+    ca_file = cfg.get("tls_ca_file")
+    if not ca_file:
+        raise ValueError("custom TLS identity requires mounted trust certificate")
+    ca = PurePosixPath(ca_file)
+    if not ca.is_absolute() or ca.parent != PurePosixPath("/run/secrets"):
+        raise ValueError("mount TLS trust certificate under /run/secrets")
+    return name, str(ca_file)
 
 
 class DeviceTLSAdapter(HTTPAdapter):
@@ -94,7 +131,7 @@ class HikvisionTransport:
         session.trust_env = False
         session.auth = HTTPDigestAuth(*values)
         if self.config.get("scheme", "https") == "https":
-            name, ca_file = tls_settings(self.config, require_ca=True)
+            name, ca_file = tls_settings(self.config)
             session.verify = str(ca_file)
             host = str(ipaddress.IPv4Address(self.config.get("host", "10.21.31.64")))
             session.mount(f"https://{host}/", DeviceTLSAdapter(name))
@@ -212,7 +249,9 @@ class HikvisionTransport:
             # This device consumes continuous G.711 bytes on its direct ISAPI
             # connection. HTTP chunk delimiters would become audible payload.
             # Retain the device's zero-length streaming header used in the
-            # physical playback probe; never send both framing headers.
+            # physical playback probe on HM-TD5767T-7/W firmware V5.5.141
+            # build 250821. Never send both framing headers. Recheck this
+            # wire behaviour before upgrading Requests or urllib3.
             prepared.headers.pop("Transfer-Encoding", None)
             try:
                 with session.send(prepared, timeout=(2, 3), allow_redirects=False, stream=True) as response:

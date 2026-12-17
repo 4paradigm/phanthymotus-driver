@@ -4,7 +4,7 @@ import time
 import tempfile
 import unittest
 from pathlib import Path
-from queue import Queue
+from queue import Empty, Queue
 from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock, patch, call
 import yaml
@@ -12,7 +12,7 @@ import yaml
 DRIVER = Path(__file__).resolve().parents[1] / "deep_robotics/lynx_m20"
 sys.path.insert(0, str(DRIVER))
 from domain_bridge import CoreBridge, _publish_core
-from speaker import HikvisionSpeakerPlugin
+from speaker import HikvisionSpeakerPlugin, SpeakerPlugin
 import device
 
 class AudioChunk:
@@ -55,6 +55,15 @@ class DeploymentTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,"ALSA needs"):
                 device.build_plugins({"speaker":{"enabled":True},"audio":{"backend":"alsa"}},"test",None)
         nodes.assert_not_called()
+
+    def test_cancelled_alsa_start_does_not_launch_playback(self):
+        from threading import Event
+        cancelled = Event()
+        cancelled.set()
+        plugin = SpeakerPlugin(Mock(), {"enabled": True})
+        with patch("speaker.subprocess.Popen") as launch:
+            self.assertEqual("idle", plugin._open("/test/audio", cancelled)["state"])
+        launch.assert_not_called()
     def test_bridge_mode_skips_parent_core_participant(self):
         import main as entry
         import os
@@ -65,13 +74,16 @@ class DeploymentTests(unittest.TestCase):
                  patch.object(entry,"configure_body_dds"), patch.object(entry,"run_driver") as run:
                 entry.main()
             self.assertIsNone(run.call_args.kwargs["config"]["ros"]["core_domain_id"])
-    def test_image_builds_existing_audio_message_package(self):
+    def test_image_builds_own_audio_message_package(self):
         manifest = yaml.safe_load((DRIVER / "driver.yaml").read_text(encoding="utf-8"))
-        self.assertIn("../../noetix/bumi/audio_msgs", manifest["build_context_extras"])
-        package = DRIVER / "../../noetix/bumi/audio_msgs"
+        self.assertNotIn("../../noetix/bumi/audio_msgs", manifest["build_context_extras"])
+        package = DRIVER / "resource/audio_msgs"
         self.assertTrue((package / "msg/AudioChunk.msg").is_file())
+        self.assertEqual(
+            ["std_msgs/Header header", "string format", "uint8[] data"],
+            (package / "msg/AudioChunk.msg").read_text(encoding="utf-8").splitlines())
         docker = (DRIVER / "Dockerfile").read_text(encoding="utf-8")
-        self.assertIn("COPY audio_msgs/ /lynx_m20_ws/src/audio_msgs/", docker)
+        self.assertIn("COPY resource/audio_msgs/ /lynx_m20_ws/src/audio_msgs/", docker)
         self.assertIn("colcon build --packages-select drdds audio_msgs", docker)
         self.assertIn("source /lynx_m20_ws/install/setup.bash", docker)
         self.assertNotIn("source /ros_ws/", docker)
@@ -86,6 +98,35 @@ class DeploymentTests(unittest.TestCase):
         self.assertEqual(profile,env["FASTRTPS_DEFAULT_PROFILES_FILE"])
         self.assertEqual(profile,env["M20_CORE_FASTDDS_PROFILE"])
         self.assertEqual("42",env["ROS_DOMAIN_ID"])
+
+    def test_empty_fragment_config_path_loads_image_defaults(self):
+        import os
+        import main as entry
+        from common.vendor_runtime import load_config
+        with patch.dict(os.environ, {"CONFIG_PATH": ""}):
+            entry.select_hikvision_config()
+            self.assertNotIn("CONFIG_PATH", os.environ)
+            config = load_config(str(DRIVER / "main.py"))
+        self.assertFalse(config["speaker"]["enabled"])
+
+    def test_late_audio_subscription_reply_requires_restart(self):
+        with tempfile.TemporaryDirectory() as directory:
+            profile = Path(directory) / "dds.xml"
+            profile.touch()
+            bridge = CoreBridge(profile)
+            bridge._worker = Mock()
+            bridge._worker.is_alive.return_value = True
+            bridge._commands = Queue()
+            bridge._replies = Queue()
+            with patch.object(bridge._replies, "get", side_effect=Empty):
+                with self.assertRaisesRegex(RuntimeError, "restart Driver"):
+                    bridge._command("subscribe", 1, "/tts")
+            bridge._replies.put(("subscribe", 1, True))
+            with self.assertRaisesRegex(RuntimeError, "restart Driver"):
+                bridge._command("subscribe", 2, "/new-tts")
+            self.assertEqual(("subscribe", 1, "/tts", 10), bridge._commands.get_nowait())
+            self.assertTrue(bridge._commands.empty())
+            self.assertTrue(bridge.audio_subscription_fault())
 
     def test_parent_only_accepts_audio_subscription(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -161,6 +202,18 @@ class DeploymentTests(unittest.TestCase):
         self.assertEqual("error",result["state"])
         self.assertEqual("core_subscription_cleanup_unconfirmed",result["last_error"])
         audio.stop.assert_called_once_with("tx")
+
+    def test_speaker_info_exposes_failed_subscription_restart_requirement(self):
+        audio = Mock()
+        audio.info.return_value = {"frames": 0, "frames_dropped": 0,
+                                   "state": "idle", "last_error": None}
+        nodes = SimpleNamespace(core=SimpleNamespace(audio_subscription_fault=lambda: True))
+        speaker = HikvisionSpeakerPlugin(nodes, {"enabled": True}, audio)
+        info = speaker.dispatch("info", {})
+        self.assertTrue(info["bridge_subscription_fault"])
+        self.assertTrue(info["restart_required"])
+        alsa = SpeakerPlugin(nodes, {"enabled": True})
+        self.assertTrue(alsa.dispatch("info", {})["restart_required"])
 
     def test_parent_drops_old_subscription_and_expired_dds_input(self):
         import threading

@@ -9,7 +9,6 @@ mcp_url: "http://localhost:15716/mcp"
 description: "Lynx M20 official ROS 2/Fast DDS motion and perception interfaces, native basic_server TCP/UDP control, and Standard/Pro capability isolation"
 build_context_extras:
   - ../../common
-  - ../../noetix/bumi/audio_msgs
 # Cards available with the default configuration. Optional speaker playback
 # appears through live MCP registration after approved configuration.
 # Pro odometry/navigation remain gated by model_variant.

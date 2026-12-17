@@ -18,6 +18,16 @@ def test_normal_service_has_explicit_optional_hikvision_mounts():
     assert "CONFIG_PATH=${M20_HIKVISION_CONFIG_PATH:-}" in service["environment"]
 
 
+def test_manual_override_only_adds_explicit_pro_configuration():
+    override = yaml.safe_load((DRIVER / "deploy/hikvision.override.yml").read_text(encoding="utf-8"))
+    service = override["services"]["deep-robotics-lynx-m20"]
+    assert "volumes" not in service
+    assert service["environment"] == {
+        "CONFIG_PATH": "/run/secrets/m20_hikvision_driver.yaml",
+        "M20_MODEL_VARIANT": "pro",
+    }
+
+
 
 def test_installed_hikvision_yaml_is_selected_unless_an_explicit_path_is_set(monkeypatch, tmp_path):
     import os

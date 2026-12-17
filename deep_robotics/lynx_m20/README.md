@@ -102,17 +102,22 @@ The normal service fragment mounts a complete Driver YAML at `/run/secrets/m20_h
 When `CONFIG_PATH` is empty, the entry point selects that file only if it is a regular file;
 an explicit `M20_HIKVISION_CONFIG_PATH` takes precedence. Without a mount the image defaults remain active.
 Credential JSON and device certificate are separate read-only binds; never add credentials to YAML or Git.
-`deploy/service.yml` is the Agent Core single-service fragment. `hikvision.override.yml` is a standard
-Compose override for a generated project, consumed with `docker compose -f <generated.yml> -f
-deep_robotics/lynx_m20/deploy/hikvision.override.yml config` before an approved deployment.
-Use the same generated service key `deep-robotics-lynx-m20`; the override is not a standalone service fragment.
+`deploy/service.yml` is the Agent Core single-service fragment and owns the three optional
+read-only mounts. For an approved manual Compose deployment, set all three
+`M20_HIKVISION_{CREDENTIAL,CA,CONFIG}_FILE` paths to existing host files and inspect the
+resolved mounts before starting. The optional `hikvision.override.yml` supplies only
+`M20_MODEL_VARIANT=pro` and an explicit `CONFIG_PATH`; apply it with
+`docker compose -f <generated.yml> -f deep_robotics/lynx_m20/deploy/hikvision.override.yml config`
+when using that manual deployment path. Agent Core does not load this override.
 
 ## Speaker audio
 
 Speaker is off by default. To test it on M20 Pro, use an approved complete YAML with
 `model_variant: pro`, `speaker.enabled: true`, `audio.backend: hikvision` and the
 authorized exclusive audio lease (`audio.hikvision.exclusive: true`). Mount the
-approved credential JSON and device certificate as described above. Alternatively,
+approved credential JSON and device certificate as described above. The complete
+per-robot YAML must supply the verified `audio.hikvision.tls_server_name`; the
+image default intentionally has no device-specific certificate identity. Alternatively,
 local ALSA playback needs an approved `/dev/snd` mapping and configured playback device.
 
 Connect a PCM source to `speaker` and start the project. The advertised input is
@@ -130,5 +135,13 @@ HIKMICRO TX sends raw G.711 bytes in the device's supported HTTP stream and retr
 a transient stream loss within the bounded retry policy. Stop releases the input
 subscription and playback lease. No microphone or other optional payload card
 is registered by this image. ALSA utilities and Requests are scoped to this image;
-the image builds the existing noetix/bumi/audio_msgs source alongside drdds,
+the image builds its own minimal `resource/audio_msgs` package alongside drdds,
 removes temporary build/source/log artifacts, and sources that workspace at startup.
+ALSA utilities add a small runtime dependency for the supported local `aplay`
+backend; their current M20 image installation is required by that optional path.
+
+If the Core audio subscription command times out or receives an unexpected reply,
+`speaker.info` reports `bridge_subscription_fault=true` and `restart_required=true`.
+The current Driver process cannot confirm whether the Core child subscribed.
+Stop playback, inspect the audio channel state, then restart the Driver under the
+approved deployment procedure before starting a new audio subscription.
