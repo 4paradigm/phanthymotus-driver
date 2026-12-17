@@ -809,6 +809,15 @@ class TestT800TeleopControlPlugin(unittest.TestCase):
         schema_props = plugin.get_tool()["configSchema"]["properties"]
         self.assertIn("arm_stiffness", schema_props)
         self.assertIn("arm_damping", schema_props)
+        self.assertGreaterEqual(schema_props["arm_stiffness"]["items"]["minimum"], 5.0)
+        self.assertGreaterEqual(schema_props["arm_damping"]["items"]["minimum"], 0.1)
+        # Zero / below-floor gains must be rejected so live cannot engage with kp=0
+        for bad_gains in (
+            {"arm_stiffness": [0.0] * 10},
+            {"arm_stiffness": [4.9] * 10},
+            {"arm_damping": [0.0] * 10},
+        ):
+            self.assertEqual(plugin.dispatch("config", bad_gains)["state"], "error")
         # Editable while shadow/idle
         updated_kp = [25.0] * 10
         res = plugin.dispatch("config", {"arm_stiffness": updated_kp})

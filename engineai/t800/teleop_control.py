@@ -93,6 +93,10 @@ from teleop_kinematics import (
 # [vendor_baseline] aligned with config.yaml motion_recorder playback_stiffness[1:11].
 DEFAULT_ARM_STIFFNESS = (30.0, 30.0, 15.0, 30.0, 15.0, 40.0, 40.0, 20.0, 40.0, 20.0)
 DEFAULT_ARM_DAMPING = (1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0)
+# [estimated] Non-zero floor preventing zero-stiffness / zero-damping live override
+# (kp=0 with weight=1.0 would drop arm holding torque under gravity).
+MIN_ARM_STIFFNESS = 5.0
+MIN_ARM_DAMPING = 0.1
 
 # Threshold provenance:
 #   - [contract] HOLD_CONFIRM_NS: 1.0 s hold for X+A calibration and Y+B release.
@@ -142,12 +146,12 @@ def _positive_finite(value, name: str, *, lower: float = 0.0, upper: float = 1e6
     return num
 
 
-def _validate_gain_vector(values, name: str, size: int = 10) -> list[float]:
+def _validate_gain_vector(values, name: str, size: int = 10, *, lower: float = MIN_ARM_DAMPING) -> list[float]:
     if not isinstance(values, (list, tuple)) or len(values) != size:
         raise ValueError(f"invalid_{name}")
     out = []
     for item in values:
-        out.append(_positive_finite(item, name, lower=0.0, upper=1000.0, inclusive_lower=True))
+        out.append(_positive_finite(item, name, lower=lower, upper=1000.0, inclusive_lower=True))
     return out
 
 
@@ -603,9 +607,13 @@ class TeleopControlPlugin:
             cfg.get("feedback_hz", 30.0), "feedback_hz", lower=5.0, upper=60.0, inclusive_lower=True
         )
         if "arm_stiffness" in cfg:
-            self._arm_stiffness = _validate_gain_vector(cfg["arm_stiffness"], "arm_stiffness")
+            self._arm_stiffness = _validate_gain_vector(
+                cfg["arm_stiffness"], "arm_stiffness", lower=MIN_ARM_STIFFNESS
+            )
         if "arm_damping" in cfg:
-            self._arm_damping = _validate_gain_vector(cfg["arm_damping"], "arm_damping")
+            self._arm_damping = _validate_gain_vector(
+                cfg["arm_damping"], "arm_damping", lower=MIN_ARM_DAMPING
+            )
 
     # ── Plugin registration & tool schema ─────────────────────────────────────
 
@@ -672,19 +680,19 @@ class TeleopControlPlugin:
                 },
                 "arm_stiffness": {
                     "type": "array",
-                    "items": {"type": "number", "minimum": 0.0, "maximum": 1000.0},
+                    "items": {"type": "number", "minimum": MIN_ARM_STIFFNESS, "maximum": 1000.0},
                     "minItems": 10,
                     "maxItems": 10,
                     "default": list(self._arm_stiffness),
-                    "description": "双臂 10 关节位置刚度 kp（J13..J22，N·m/rad，仅非 live 状态下可调整）",
+                    "description": "双臂 10 关节位置刚度 kp（J13..J22，N·m/rad，>=5.0，仅非 live 状态下可调整）",
                 },
                 "arm_damping": {
                     "type": "array",
-                    "items": {"type": "number", "minimum": 0.0, "maximum": 1000.0},
+                    "items": {"type": "number", "minimum": MIN_ARM_DAMPING, "maximum": 1000.0},
                     "minItems": 10,
                     "maxItems": 10,
                     "default": list(self._arm_damping),
-                    "description": "双臂 10 关节速度阻尼 kd（J13..J22，N·m·s/rad，仅非 live 状态下可调整）",
+                    "description": "双臂 10 关节速度阻尼 kd（J13..J22，N·m·s/rad，>=0.1，仅非 live 状态下可调整）",
                 },
             },
             "T800 PICO 双臂遥操动作",
@@ -734,7 +742,7 @@ class TeleopControlPlugin:
                     },
                     "arm_stiffness": {
                         "type": "array",
-                        "items": {"type": "number", "minimum": 0.0, "maximum": 1000.0},
+                        "items": {"type": "number", "minimum": MIN_ARM_STIFFNESS, "maximum": 1000.0},
                         "minItems": 10,
                         "maxItems": 10,
                         "default": list(self._arm_stiffness),
@@ -743,7 +751,7 @@ class TeleopControlPlugin:
                     },
                     "arm_damping": {
                         "type": "array",
-                        "items": {"type": "number", "minimum": 0.0, "maximum": 1000.0},
+                        "items": {"type": "number", "minimum": MIN_ARM_DAMPING, "maximum": 1000.0},
                         "minItems": 10,
                         "maxItems": 10,
                         "default": list(self._arm_damping),
@@ -1007,10 +1015,14 @@ class TeleopControlPlugin:
                         args["max_joint_speed_rad_s"], "max_joint_speed_rad_s", lower=0.1, upper=5.0, inclusive_lower=True
                     )
                 if "arm_stiffness" in args and args["arm_stiffness"] is not None:
-                    new_stiffness = _validate_gain_vector(args["arm_stiffness"], "arm_stiffness")
+                    new_stiffness = _validate_gain_vector(
+                        args["arm_stiffness"], "arm_stiffness", lower=MIN_ARM_STIFFNESS
+                    )
                     gains_changed = gains_changed or (new_stiffness != self._arm_stiffness)
                 if "arm_damping" in args and args["arm_damping"] is not None:
-                    new_damping = _validate_gain_vector(args["arm_damping"], "arm_damping")
+                    new_damping = _validate_gain_vector(
+                        args["arm_damping"], "arm_damping", lower=MIN_ARM_DAMPING
+                    )
                     gains_changed = gains_changed or (new_damping != self._arm_damping)
             except ValueError as exc:
                 return {"state": "error", "code": str(exc), "error": f"无效配置参数：{exc}"}
