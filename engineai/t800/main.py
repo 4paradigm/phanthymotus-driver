@@ -454,12 +454,15 @@ class T800DeviceBundle:
                 action = args.pop("action", tool_name)
                 args["_tool_name"] = tool_name
                 interrupt_group = getattr(self, "_motion_interrupt_group", None)
+                async_actions = (
+                    definition["inputSchema"].get("x-completion", {}).get("actions", ())
+                )
                 if (
                     interrupt_group is not None
                     and definition["type"] == "actuator"
                     and (tool_name in self._MOTION_OUTPUT_TOOLS or (
                         tool_name == "controlled_spatial"
-                        and action in ("navigate_to_tag", "navigate_to_pose")
+                        and action in async_actions
                     ))
                 ):
                     interrupt_actions = {

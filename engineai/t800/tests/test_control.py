@@ -515,6 +515,48 @@ class RepeatingCommandTests(unittest.TestCase):
         self.assertNotIn(1, published[first_new + 1:])
         stream.stop()
 
+    def test_retarget_updates_command_and_extends_lease_without_stop(self):
+        published = []
+        stops = []
+        stream = RepeatingCommand(
+            lambda cmd: published.append(cmd["value"]),
+            lambda: stops.append(True),
+            rate_hz=100,
+        )
+        stream.start({"value": 1}, 0.08)
+        for value in (2, 3, 4):
+            time.sleep(0.03)
+            stream.retarget({"value": value}, 0.08)
+        self.assertEqual([], stops)
+        self.assertTrue(stream.snapshot().active)
+        self.assertEqual([1, 2, 3, 4], list(dict.fromkeys(published)))
+        # 停止续期后租约到期必须自动触发停止发布。
+        deadline = time.monotonic() + 0.5
+        while stream.snapshot().active and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertFalse(stream.snapshot().active)
+        self.assertEqual([True], stops)
+
+    def test_retarget_publish_failure_stops_stream_fail_closed(self):
+        stops = []
+        calls = 0
+
+        def publish(command):
+            nonlocal calls
+            calls += 1
+            if command["value"] == 2:
+                raise RuntimeError("retarget failed")
+
+        stream = RepeatingCommand(publish, lambda: stops.append(True), rate_hz=100)
+        stream.start({"value": 1}, 1.0)
+        with self.assertRaisesRegex(RuntimeError, "retarget failed"):
+            stream.retarget({"value": 2}, 1.0)
+        snapshot = stream.snapshot()
+        self.assertFalse(snapshot.active)
+        self.assertEqual("retarget failed", snapshot.error)
+        self.assertEqual([True], stops)
+        self.assertGreaterEqual(calls, 2)
+
 
 class NativeSdkManagerTests(unittest.TestCase):
     def test_external_mode_is_observation_only(self):

@@ -126,16 +126,17 @@ plugins:
     max_points: 5000000
     odometry_topic: /manifold/ODIN2/device0/odometry
     pointcloud_topic: /manifold/ODIN2/device0/cloud/slam
-    # 里程计闭环导航参数（无避障，速度上限同时受 loco 护栏约束）
-    navigation_timeout_s: 180
-    nav_arrival_radius_m: 0.30
-    nav_yaw_tolerance_rad: 0.15
-    nav_max_turn_rad_s: 0.6
-    nav_min_speed_m_s: 0.15
-    nav_step_duration_s: 0.5  # 单步速度流上限，不叠加手动行走准备时长
-    nav_loop_interval_s: 0.05  # 单步结束后的可中断等待
-    nav_stall_timeout_s: 60
-    nav_pose_fresh_s: 1.0
+    # 里程计闭环导航参数（无避障，速度上限运行时始终受 loco.speed_limits() 夹紧；
+    # 以下均为未在 T800 真机标定的初始保守值或沿用 g1/驱动默认基准，见 README）
+    navigation_timeout_s: 180      # 沿用 g1 契约初值
+    nav_arrival_radius_m: 0.30     # 沿用 g1 契约初值
+    nav_yaw_tolerance_rad: 0.15    # 沿用 g1 契约初值
+    nav_max_turn_rad_s: 0.6        # 保守初估（待真机标定）
+    nav_min_speed_m_s: 0.15        # 保守初估（待真机标定）
+    nav_step_duration_s: 0.5       # 看门狗单步租约（连续导航期间自动续期，失联超时归零）
+    nav_loop_interval_s: 0.05      # 闭环速度刷新周期（20 Hz，须小于 nav_step_duration_s）
+    nav_stall_timeout_s: 5.0       # 保守初估（无避障下 5s 无位移/转向进度即停机，待真机标定）
+    nav_pose_fresh_s: 1.0          # 沿用 ros.source_timeout_sec=1.0（单次断流超限即 fail-closed 报错）
   controlled_spatial_map:
     enabled: true
     db_path: /opt/phanthy-motus/data/mapping.db

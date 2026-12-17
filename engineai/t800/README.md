@@ -251,20 +251,23 @@ Odin2 里程计闭环航点跟踪：导航线程按位姿误差（先原地转�
 再 P 控制前进）经 `loco` 速度流下发身体系速度指令，复用 loco 的 walk
 状态校验、watchdog 和零速释放；`loco` 卡未启用时导航动作明确报错。
 
-**无避障**： odometer 闭环只跟踪位姿，不会绕开障碍物，路径必须空旷；
-失速（`nav_stall_timeout_s`，默认 60s 无位移）或总超时
+**无避障**：里程计闭环只跟踪位姿，不会绕开障碍物，路径必须空旷；
+失速（`nav_stall_timeout_s`，默认 5.0s 内位移与朝向进度均 ≤ 0.05m/0.05rad）或总超时
 （`navigation_timeout_s`，默认 180s）以 `error` 结束并归零速度流。
 到达判定与 g1 一致：平面距离 ≤ `nav_arrival_radius_m`（默认 0.30m）
-且航向误差 ≤ `nav_yaw_tolerance_rad`（默认 0.15rad），连续两次观测满足且里程计时间戳递增、
-最终零速释放未报错才判定完成。平移速度上限 `speed`（0.2–0.8 m/s，默认 0.5），原地
-转向角速度上限 `nav_max_turn_rad_s`（默认 0.6rad/s）。导航与手动
-`loco` 指令互斥。导航单步不叠加手动行走的准备时长，速度流时长取
-`nav_step_duration_s`、观测剩余有效期、任务剩余时间和同步步长上限中的最小值。
-单步结束后再采样，`nav_loop_interval_s` 是步间等待，不是闭环周期。
+且航向误差 ≤ `nav_yaw_tolerance_rad`（默认 0.15rad），连续两次不同 ROS 里程计时间戳观测满足且
+最终零速释放未报错才判定完成。导航与手动 `loco` 指令严格互斥（导航期间调用手动 `loco` 会提示先调用 `stop_nav`），卡片声明 `x-resource: "base"`。
+速度流采用连续原地更新（`RepeatingCommand.retarget`）：闭环以 `nav_loop_interval_s`（默认 0.05s / 20Hz）刷新速度矢量并续期看门狗租约，不叠加手动行走的准备时长，且步间不会插入零速度停顿；单次租约取 `nav_step_duration_s`（默认 0.5s，须大于 `nav_loop_interval_s`）、观测剩余有效期与任务剩余时间中的最小值，若控制线程挂起或失联则由看门狗到期自动归零。
 `stop_nav` 直接请求归零，释放失败通过错误回执报告，软件回执不能证明物理停车。
-里程计必须有递增的有效时间戳（Odin2 重启导致时间戳回退时需重启驱动以重置单调水位）。重启或里程计坐标系改变后，须先确认原点和方向仍与地图一致。
+里程计必须有递增的有效时间戳（Odin2 重启导致时间戳回退时需重启驱动以重置单调水位）；单次里程计断流超过 `nav_pose_fresh_s`（默认 1.0s）会直接以 `error` 终止本次导航并归零速度流（fail-closed，不保留目标自动续跑）。重启或里程计坐标系改变后，须先确认原点和方向仍与地图一致。
 `get_pose` 返回当前里程计位姿，可用于导航前的目标换算。
-平移与转向速度同时按 `control.max_vx` / `control.max_vyaw` 夹紧。
+平移与转向速度运行时始终按 `loco.speed_limits()`（即 `control.max_vx` / `control.max_vyaw`）夹紧。
+
+默认控制增益与安全阈值依据（**以下均为初始值，尚未在 T800 真机标定**）：
+- 沿用 `unitree/g1` 契约初值：`navigation_timeout_s=180`、`nav_arrival_radius_m=0.30`、`nav_yaw_tolerance_rad=0.15`。
+- 沿用本驱动 `ros.source_timeout_sec` 基准：`nav_pose_fresh_s=1.0`（假设真机 Odin2 里程计发布频率显著高于 1Hz，须在真机实测确认）。
+- 保守估计初值（待真机标定）：`speed` 范围 `0.2–0.8 m/s`（默认 `0.5`，低于默认 `max_vx=2.0` 的 40%）、`nav_min_speed_m_s=0.15`、`nav_max_turn_rad_s=0.6`、P 增益 `_NAV_K_LINEAR=0.5` / `_NAV_K_YAW=1.0`、原地转向阈值 `0.5 rad`、失速超时 `nav_stall_timeout_s=5.0` 与进度阈值 `0.05 m/rad`（无避障场景下避免长时间顶撞）、刷新周期 `0.05s` 与看门狗租约 `0.5s`（上限 `3.0s`）。
+- 设计约束：连续 `2` 帧不同里程计时间戳观测达标（防单帧抖动/重放误报到达）。
 
 ## 运行
 

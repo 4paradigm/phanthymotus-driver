@@ -2818,6 +2818,17 @@ class LocomotionPlugin:
                 self._navigation_owner.set()
             return self._halt_locked()
 
+    def speed_limits(self) -> tuple[float, float, float]:
+        """Return configured (max_vx, max_vy, max_vyaw) velocity limits."""
+        return self._limits
+
+    def _ownership_error_locked(self, owner) -> dict | None:
+        if owner is self._navigation_owner:
+            return None
+        if owner is None and self._navigation_owner is not None:
+            return {"error": "navigation is in control — call stop_nav first"}
+        return {"error": "locomotion ownership changed"}
+
     def claim_navigation(self, cancel):
         with self._lifecycle_lock:
             if self._navigation_owner is not None or self.motion_active():
@@ -2915,8 +2926,9 @@ class LocomotionPlugin:
             )
 
         with self._lifecycle_lock:
-            if owner is not self._navigation_owner:
-                return {"error": "locomotion ownership changed"}
+            ownership_error = self._ownership_error_locked(owner)
+            if ownership_error is not None:
+                return ownership_error
             if owner is not None and owner.is_set():
                 return {"state": "cancelled"}
 
@@ -2944,15 +2956,43 @@ class LocomotionPlugin:
         duration = command["duration"]
         open_loop = command["open_loop"]
         with self._lifecycle_lock:
-            if owner is not self._navigation_owner:
-                return {"error": "locomotion ownership changed"}
+            ownership_error = self._ownership_error_locked(owner)
+            if ownership_error is not None:
+                return ownership_error
             if owner is not None:
                 if owner.is_set():
                     return {"state": "cancelled"}
-                # One bounded step, without a nested ACP or preparation delay.
-                duration = min(duration, expires - time.monotonic(), self._ACP_MIN_DURATION_SEC)
-                if duration <= 0 or self.motion_active():
-                    return {"error": "expired navigation step or busy velocity stream"}
+                existing = self._stream.snapshot()
+                if existing.error:
+                    if existing.error.startswith("stop publish failed:"):
+                        self._release_failed = True
+                        self._release_error = existing.error
+                    return {"error": existing.error, "code": "COMMAND_FAILED"}
+                if self._release_failed:
+                    return {
+                        "error": self._release_error or "zero velocity release failed",
+                        "code": "RELEASE_FAILED",
+                    }
+                # 原地更新活跃速度流并续期租约，避免步间插入零速度停顿，
+                # 同时保持有界看门狗超时且不注册嵌套 ACP。
+                duration = min(duration, expires - time.monotonic())
+                if duration <= 0:
+                    return {"error": "expired navigation step"}
+                self._command_generation += 1
+                snapshot = self._stream.retarget(
+                    {"vx": vx, "vy": vy, "vyaw": vyaw}, duration
+                )
+                return {
+                    "state": "running",
+                    "vx": vx,
+                    "vy": vy,
+                    "vyaw": vyaw,
+                    "duration": duration,
+                    "preparation_duration": 0.0,
+                    "command_duration": duration,
+                    "open_loop": open_loop,
+                    "stream": asdict(snapshot),
+                }
             if self.motion_active():
                 halt_result = self._halt_locked()
                 if "error" in halt_result:
@@ -2962,14 +3002,15 @@ class LocomotionPlugin:
                     }
             command_duration = (
                 duration
-                if owner is not None or duration in (-1, 0)
+                if duration in (-1, 0)
                 else duration + self._prepare_duration_sec
             )
             self._command_generation += 1
             command_generation = self._command_generation
             action_id = None
             if (
-                duration not in (-1, 0)
+                owner is None
+                and duration not in (-1, 0)
                 and command_duration > self._ACP_MIN_DURATION_SEC
             ):
                 action_id = f"t800_loco_{uuid4().hex[:12]}"
@@ -2994,7 +3035,7 @@ class LocomotionPlugin:
             "vyaw": vyaw,
             "duration": duration,
             "preparation_duration": (
-                self._prepare_duration_sec if owner is None and duration not in (-1, 0) else 0.0
+                self._prepare_duration_sec if duration not in (-1, 0) else 0.0
             ),
             "command_duration": command_duration,
             "open_loop": open_loop,
@@ -3010,8 +3051,9 @@ class LocomotionPlugin:
         self, error: str, *, code: str = "INVALID_ARGUMENT", owner=None
     ) -> dict:
         with self._lifecycle_lock:
-            if owner is not self._navigation_owner:
-                return {"error": "locomotion ownership changed"}
+            ownership_error = self._ownership_error_locked(owner)
+            if ownership_error is not None:
+                return ownership_error
             if self._navigation_owner is not None:
                 self._navigation_owner.set()
             self._halt_locked()
@@ -6884,12 +6926,16 @@ class ControlledSpatialPlugin:
     身体系速度指令，到达判定与 stall/超时检测与 g1 一致。
     """
 
-    _NAV_SPEED_MIN_M_S = 0.2
-    _NAV_SPEED_MAX_M_S = 0.8
-    _NAV_K_LINEAR = 0.5          # P 增益：距离 -> 前向速度
-    _NAV_K_YAW = 1.0             # P 增益：航向误差 -> 偏航角速度
-    _NAV_TURN_THRESHOLD_RAD = 0.5  # 朝向误差超过该值先原地转向
-    _NAV_ARRIVAL_HYSTERESIS_STEPS = 2  # 连续满足到达条件后才判定完成
+    # 以下控制增益与阈值均为保守初估值（未在 T800 真机标定）；
+    # 平移与转向速度运行时始终受 loco.speed_limits() 二次夹紧。
+    _NAV_SPEED_MIN_M_S = 0.2              # 保守初估：用户可调速度下限（高于起步死区）
+    _NAV_SPEED_MAX_M_S = 0.8              # 保守初估：用户可调速度上限（<= 默认 max_vx=2.0 的 40%）
+    _NAV_K_LINEAR = 0.5                   # 保守初估 P 增益 (s^-1)：1m 误差给 0.5 m/s，待真机调优
+    _NAV_K_YAW = 1.0                      # 保守初估 P 增益 (s^-1)：待真机原地转向阻尼标定
+    _NAV_TURN_THRESHOLD_RAD = 0.5         # 保守初估 (~28.6°)：偏航过大时先原地转向对准
+    _NAV_ARRIVAL_HYSTERESIS_STEPS = 2     # 设计约束：至少 2 帧递增时间戳观测均达标，防单帧抖动误判
+    _NAV_STALL_MOVE_EPSILON = 0.05        # 保守初估 (0.05m / 0.05rad)：判定“确有移动”的进度阈值
+    _NAV_STEP_LEASE_MAX_S = 3.0           # 保守初估：单步看门狗租约上限，失联最迟 3s 内自动归零
 
     def __init__(self, plugin_config: dict, namespace: str, ros2, locomotion=None):
         self._config = plugin_config
@@ -6910,6 +6956,36 @@ class ControlledSpatialPlugin:
             "pointcloud_topic", "/manifold/ODIN2/device0/cloud/slam"
         )
 
+        # 导航配置与状态：除明确标注沿用 g1 契约或本驱动 ros.source_timeout_sec 外，
+        # 其余默认值均为待 T800 真机标定的保守初估值。
+        # 先校验配置再打开 DB/创建 ROS 节点，避免非法配置泄漏 SQLite 句柄。
+        self._nav_timeout_s = float(plugin_config.get("navigation_timeout_s", 180))  # 沿用 g1 契约初值
+        self._nav_arrival_radius_m = float(plugin_config.get("nav_arrival_radius_m", 0.30))  # 沿用 g1 契约初值
+        self._nav_yaw_tolerance_rad = float(plugin_config.get("nav_yaw_tolerance_rad", 0.15))  # 沿用 g1 契约初值
+        self._nav_max_turn_rad_s = float(plugin_config.get("nav_max_turn_rad_s", 0.6))  # 保守初估（< max_vyaw=2.0）
+        self._nav_step_duration_s = float(plugin_config.get("nav_step_duration_s", 0.5))  # 保守初估：单步看门狗租约
+        self._nav_loop_interval_s = float(plugin_config.get("nav_loop_interval_s", 0.05))  # 保守初估：20Hz 闭环刷新
+        self._nav_stall_timeout_s = float(plugin_config.get("nav_stall_timeout_s", 5.0))  # 保守初估：无避障防顶撞停机
+        self._nav_min_speed_m_s = float(plugin_config.get("nav_min_speed_m_s", 0.15))  # 保守初估：克服起步死区
+        self._pose_fresh_s = float(plugin_config.get("nav_pose_fresh_s", 1.0))  # 沿用 ros.source_timeout_sec=1.0
+        for name, value, bound in (
+            ("navigation_timeout_s", self._nav_timeout_s, 3600),
+            ("nav_arrival_radius_m", self._nav_arrival_radius_m, 5.0),
+            ("nav_yaw_tolerance_rad", self._nav_yaw_tolerance_rad, math.pi),
+            ("nav_max_turn_rad_s", self._nav_max_turn_rad_s, 2.0),
+            ("nav_step_duration_s", self._nav_step_duration_s, self._NAV_STEP_LEASE_MAX_S),
+            ("nav_loop_interval_s", self._nav_loop_interval_s, 1.0),
+            ("nav_stall_timeout_s", self._nav_stall_timeout_s, 3600),
+            ("nav_min_speed_m_s", self._nav_min_speed_m_s, 2.0),
+            ("nav_pose_fresh_s", self._pose_fresh_s, 10.0),
+        ):
+            if not math.isfinite(value) or value <= 0 or value > bound:
+                raise ValueError(f"{name} must be finite within (0, {bound}]")
+        if self._nav_step_duration_s <= self._nav_loop_interval_s:
+            raise ValueError(
+                "nav_step_duration_s must exceed nav_loop_interval_s to keep the velocity stream continuous"
+            )
+
         self._db = _MappingDB(db_path)
 
         self._is_mapping = False
@@ -6921,33 +6997,10 @@ class ControlledSpatialPlugin:
         self._start_time: float | None = None
         self._frame_count = 0
         self._lock = threading.Lock()
-
-        # 导航配置与状态（g1 controlled_spatial 同构）
-        self._nav_timeout_s = float(plugin_config.get("navigation_timeout_s", 180))
-        self._nav_arrival_radius_m = float(plugin_config.get("nav_arrival_radius_m", 0.30))
-        self._nav_yaw_tolerance_rad = float(plugin_config.get("nav_yaw_tolerance_rad", 0.15))
-        self._nav_max_turn_rad_s = float(plugin_config.get("nav_max_turn_rad_s", 0.6))
-        self._nav_step_duration_s = float(plugin_config.get("nav_step_duration_s", 0.5))
-        self._nav_loop_interval_s = float(plugin_config.get("nav_loop_interval_s", 0.05))
-        self._nav_stall_timeout_s = float(plugin_config.get("nav_stall_timeout_s", 60))
-        self._nav_min_speed_m_s = float(plugin_config.get("nav_min_speed_m_s", 0.15))
-        self._pose_fresh_s = float(plugin_config.get("nav_pose_fresh_s", 1.0))
-        for name, value, bound in (
-            ("navigation_timeout_s", self._nav_timeout_s, 3600),
-            ("nav_arrival_radius_m", self._nav_arrival_radius_m, 5.0),
-            ("nav_yaw_tolerance_rad", self._nav_yaw_tolerance_rad, math.pi),
-            ("nav_max_turn_rad_s", self._nav_max_turn_rad_s, 2.0),
-            ("nav_step_duration_s", self._nav_step_duration_s, LocomotionPlugin._ACP_MIN_DURATION_SEC),
-            ("nav_loop_interval_s", self._nav_loop_interval_s, 1.0),
-            ("nav_stall_timeout_s", self._nav_stall_timeout_s, 3600),
-            ("nav_min_speed_m_s", self._nav_min_speed_m_s, 2.0),
-            ("nav_pose_fresh_s", self._pose_fresh_s, 10.0),
-        ):
-            if not math.isfinite(value) or value <= 0 or value > bound:
-                raise ValueError(f"{name} must be finite within (0, {bound}]")
         self._nav_lock = threading.RLock()
         self._odom_stamp = None
         self._nav_stop_error = None
+        self._nav_braked = False
         self._nav_cancel = threading.Event()
         self._nav_thread: threading.Thread | None = None
         self._nav_action_id: str | None = None
@@ -7016,6 +7069,7 @@ class ControlledSpatialPlugin:
                 int(self._nav_timeout_s) + 15,
             ),
         )
+        schema["x-resource"] = "base"
         schema["x-hooks"] = {"on_interrupt_motion": {"action": "stop_nav"}}
         return {
             "name": "controlled_spatial",
@@ -7398,14 +7452,9 @@ class ControlledSpatialPlugin:
         speed = args.get("speed", 0.5)
         if type(speed) not in (float, int) or not self._NAV_SPEED_MIN_M_S <= speed <= self._NAV_SPEED_MAX_M_S:
             return {"error": "speed must be a number within [0.2, 0.8] m/s"}
-        loco_limits = getattr(self._locomotion, "_limits", None)
-        if isinstance(loco_limits, (tuple, list)) and len(loco_limits) == 3:
-            max_vx, _, max_vyaw = loco_limits
-            effective_speed = min(float(speed), float(max_vx))
-            effective_turn = min(self._nav_max_turn_rad_s, float(max_vyaw))
-        else:
-            effective_speed = float(speed)
-            effective_turn = self._nav_max_turn_rad_s
+        max_vx, _, max_vyaw = self._locomotion.speed_limits()
+        effective_speed = min(float(speed), float(max_vx))
+        effective_turn = min(self._nav_max_turn_rad_s, float(max_vyaw))
         if (
             not math.isfinite(effective_speed)
             or not math.isfinite(effective_turn)
@@ -7565,7 +7614,7 @@ class ControlledSpatialPlugin:
                         math.hypot(pose["x"] - stall_pose["x"], pose["y"] - stall_pose["y"]),
                         abs(self._wrap_angle(pose["yaw"] - stall_pose["yaw"])),
                     )
-                    if moved > 0.05:
+                    if moved > self._NAV_STALL_MOVE_EPSILON:
                         stall_pose = pose
                         stall_since = now
                     elif now - stall_since > self._nav_stall_timeout_s:
@@ -7587,7 +7636,7 @@ class ControlledSpatialPlugin:
                 raise RuntimeError(f"loco rejected navigation step: {result['error']}")
             if result.get("state") == "cancelled":
                 return {"status": "cancelled", "reason": "locomotion interrupted"}
-            if result.get("state") != "completed":
+            if result.get("state") != "running":
                 raise RuntimeError("unexpected locomotion step status")
             self._nav_cancel.wait(self._nav_loop_interval_s)
 
@@ -7810,13 +7859,6 @@ class ControlledSpatialPlugin:
         rotated[:, 1] += pose["y"]
         rotated[:, 2] += pose["z"]
         return rotated
-
-    @staticmethod
-    def _quaternion_to_yaw(qx: float, qy: float, qz: float, qw: float) -> float:
-        return math.atan2(
-            2 * (qw * qz + qx * qy),
-            1 - 2 * (qy * qy + qz * qz),
-        )
 
     # ── Save map ─────────────────────────────────────────────────────
 

@@ -43,14 +43,18 @@ class NotifyRecorder:
 class SimulatedLocomotion:
     """Fake loco card: records move commands and advances the odometry pose."""
 
-    def __init__(self, spatial, advance_pose=True):
+    def __init__(self, spatial, advance_pose=True, limits=(2.0, 1.0, 2.0)):
         self._spatial = spatial
         self._advance_pose = advance_pose
+        self._limits = tuple(limits)
         self.moves = []
         self.halt_count = 0
         self.reject_error = None
         self.lock = threading.Lock()
         self._stamp = 0.0
+
+    def speed_limits(self):
+        return self._limits
 
     def claim_navigation(self, cancel):
         self.owner = cancel
@@ -73,7 +77,7 @@ class SimulatedLocomotion:
                 return {"error": error}
             if self._advance_pose:
                 self._advance(args)
-            return {"state": "completed"}
+            return {"state": "running"}
         if action == "stop_move":
             return {"state": "stopped"}
         return {"error": f"unknown action: {action}"}
@@ -151,6 +155,7 @@ class ControlledSpatialNavigationTests(unittest.TestCase):
         completion = schema["x-completion"]
         self.assertEqual(["navigate_to_tag", "navigate_to_pose"], completion["actions"])
         self.assertEqual(195, completion["timeout"])
+        self.assertEqual("base", schema["x-resource"])
         self.assertEqual(
             {"on_interrupt_motion": {"action": "stop_nav"}}, schema["x-hooks"]
         )
@@ -158,6 +163,17 @@ class ControlledSpatialNavigationTests(unittest.TestCase):
         for action in ("navigate_to_tag", "navigate_to_pose"):
             for parameter in schema["x-action-params"][action]["params"]:
                 self.assertIn(parameter, properties, f"{action}.{parameter}")
+        with self.assertRaisesRegex(ValueError, "exceed nav_loop_interval_s"):
+            device.ControlledSpatialPlugin(
+                {
+                    "map_save_dir": str(Path(self._tmp.name) / "bad_maps"),
+                    "db_path": str(Path(self._tmp.name) / "bad.db"),
+                    "nav_step_duration_s": 0.05,
+                    "nav_loop_interval_s": 0.05,
+                },
+                "robot",
+                FakeRos(),
+            )
 
     # ── Guard conditions ─────────────────────────────────────────────
 
@@ -373,7 +389,8 @@ class ControlledSpatialNavigationTests(unittest.TestCase):
         while not loco.motion_active() and time.monotonic() < deadline:
             time.sleep(.005)
         self.assertTrue(loco.motion_active())
-        self.assertIn("error", loco.dispatch("move", {"vx": .2, "duration": -1}))
+        competing = loco.dispatch("move", {"vx": .2, "duration": -1})
+        self.assertIn("stop_nav", competing["error"])
         # Invalid manual command while navigation owns loco must be rejected without halting navigation.
         self.assertIn("error", loco.dispatch("move", {"vx": 999, "duration": 1}))
         self.assertIn("error", loco.dispatch("unknown_action", {}))
@@ -386,9 +403,62 @@ class ControlledSpatialNavigationTests(unittest.TestCase):
         self.assertEqual(["cancelled"], self.notifier.statuses(result["action_id"]))
         self.assertFalse(loco.motion_active())
 
+    def test_real_loco_navigation_streams_continuously_without_mid_move_zeros_and_watchdog_stops(self):
+        from unittest.mock import Mock
+        from test_device_contract import CONFIG
+        loco = device.LocomotionPlugin(CONFIG, "robot", FakeRos(),
+                                       Mock(current_motion=Mock(return_value=("walk", None))))
+        loco.start()
+        self.addCleanup(loco.stop)
+        spatial = self.make_spatial(locomotion=loco, nav_step_duration_s=0.12, nav_loop_interval_s=0.02)
+        spatial._active_map = "map"
+        pose = {"x": 0.0, "y": 0.0, "stamp": time.monotonic()}
+        spatial._on_odometry(odometry_message(x=0.0, y=0.0, stamp=pose["stamp"]))
+
+        orig_publish = loco._publisher.publish
+
+        def advancing_publish(msg):
+            orig_publish(msg)
+            vx = float(msg.linear_velocity[0])
+            if vx > 0.0:
+                pose["x"] += 0.06
+            pose["stamp"] = max(time.monotonic(), pose["stamp"] + 0.01)
+            spatial._on_odometry(odometry_message(x=pose["x"], y=0.0, stamp=pose["stamp"]))
+
+        loco._publisher.publish = advancing_publish
+        result = spatial.dispatch("navigate_to_pose", {"x": 0.9, "y": 0.0, "yaw": 0.0})
+        self.assertTrue(self.wait_for_navigation_end())
+        self.assertEqual(["completed"], self.notifier.statuses(result["action_id"]))
+        velocities = [list(m.linear_velocity) for m in loco._publisher.messages]
+        self.assertEqual([0.0, 0.0], velocities[-1])
+        first_nonzero = next(i for i, v in enumerate(velocities) if v[0] > 0.0)
+        first_stop_after_move = next(
+            i for i in range(first_nonzero, len(velocities)) if velocities[i] == [0.0, 0.0]
+        )
+        # 持续前进阶段内不得穿插零速度停顿包；首次归零后不得再重启前进。
+        self.assertGreater(first_stop_after_move - first_nonzero, 5)
+        self.assertTrue(all(v[0] == 0.0 for v in velocities[first_stop_after_move:]))
+
+        # 短租约失联场景：不再续期时，看门狗到期后必须自动释放并发送零速度。
+        cancel = threading.Event()
+        self.assertTrue(loco.claim_navigation(cancel))
+        try:
+            step = loco.navigation_step(
+                {"vx": 0.2, "vy": 0.0, "vyaw": 0.0, "duration": 0.06},
+                cancel,
+                time.monotonic() + 0.06,
+            )
+            self.assertEqual("running", step["state"])
+            deadline = time.monotonic() + 0.6
+            while loco.motion_active() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertFalse(loco.motion_active())
+            self.assertEqual([0.0, 0.0], list(loco._publisher.messages[-1].linear_velocity))
+        finally:
+            loco.release_navigation(cancel)
+
     def test_stop_action_returns_idle_and_clamps_to_loco_limits(self):
-        loco = SimulatedLocomotion(None)
-        loco._limits = (0.2555, 0.3, 0.2555)
+        loco = SimulatedLocomotion(None, limits=(0.2555, 0.3, 0.2555))
         spatial = self.make_spatial(locomotion=loco, nav_max_turn_rad_s=0.6)
         spatial._active_map = "map"
         loco.publish_pose(0.0, 0.0, 0.0)
