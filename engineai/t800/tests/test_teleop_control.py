@@ -757,12 +757,33 @@ class TestT800TeleopControlPlugin(unittest.TestCase):
                 for xml in (None, "<bad", "<dds/>"):
                     if xml is not None:
                         profile.write_text(xml)
-                    with self.assertRaisesRegex(RuntimeError, "teleop_bridge_unavailable"):
-                        plugin.start()
+                    # Must NOT raise in start() so bundle /health stays 200 for the other cards.
+                    plugin.start()
                     self.assertIsNone(plugin._robot_node)
+                    self.assertFalse(plugin.info()["bridge_available"])
+                    self.assertEqual(plugin.info()["last_error"], "teleop_bridge_unavailable")
                     for action, args in (("config", {"mode": "live"}), ("start", {"input_topic": COMMAND_TOPIC})):
                         self.assertEqual(plugin.dispatch(action, args)["code"], "teleop_bridge_unavailable")
             self.assertEqual(outputs, [])
+            # Verify multi-transport loopback XML parity with pico/4ultra/identity.py
+            multi_loopback = (
+                "<dds><profiles>"
+                "<transport_descriptors>"
+                "<transport_descriptor><transport_id>lo_v4</transport_id><type>UDPv4</type>"
+                "<interfaceWhiteList><address>127.0.0.1</address></interfaceWhiteList></transport_descriptor>"
+                "<transport_descriptor><transport_id>lo_v6</transport_id><type>UDPv4</type>"
+                "<interfaceWhiteList><address>::1</address></interfaceWhiteList></transport_descriptor>"
+                "</transport_descriptors>"
+                "<participant profile_name='p' is_default_profile='true'><rtps>"
+                "<useBuiltinTransports>false</useBuiltinTransports>"
+                "<userTransports><transport_id>lo_v4</transport_id><transport_id>lo_v6</transport_id></userTransports>"
+                "</rtps></participant>"
+                "</profiles></dds>"
+            )
+            profile.write_text(multi_loopback, encoding="utf8")
+            self.assertTrue(teleop._local_dds_profile(profile))
+            profile.write_text(multi_loopback.replace("::1", "10.0.0.2"), encoding="utf8")
+            self.assertFalse(teleop._local_dds_profile(profile))
             reference = REPO_ROOT / "pico/4ultra/dds-local.xml"
             if reference.is_file():
                 self.assertTrue(teleop._local_dds_profile(reference))
@@ -770,6 +791,35 @@ class TestT800TeleopControlPlugin(unittest.TestCase):
                 for changed in (xml.replace("127.0.0.1", "10.0.0.1"), xml.replace(">false<", ">true<")):
                     profile.write_text(changed, encoding="utf8")
                     self.assertFalse(teleop._local_dds_profile(profile))
+
+    def test_defaults_and_gain_visibility_and_live_lock(self):
+        plugin = TeleopControlPlugin(
+            {"topics": {"joint_override": "/motion/joint_override_command"}, "plugins": {"teleop_control": {}}},
+            "t800",
+            ros2=None,
+            state=_FakeState(),
+            clock=_FakeClock(),
+            clock_id="test-boot-clock",
+            auto_loop=False,
+        )
+        info = plugin.info()
+        self.assertEqual(info["max_joint_speed_rad_s"], 1.0)
+        self.assertEqual(len(info["arm_stiffness"]), 10)
+        self.assertEqual(len(info["arm_damping"]), 10)
+        schema_props = plugin.get_tool()["configSchema"]["properties"]
+        self.assertIn("arm_stiffness", schema_props)
+        self.assertIn("arm_damping", schema_props)
+        # Editable while shadow/idle
+        updated_kp = [25.0] * 10
+        res = plugin.dispatch("config", {"arm_stiffness": updated_kp})
+        self.assertEqual(res["arm_stiffness"], updated_kp)
+        # Locked while live session is active
+        p, _, _, _, _, _ = self._engage()
+        orig_kp = list(p.info()["arm_stiffness"])
+        blocked = p.dispatch("config", {"arm_stiffness": [10.0] * 10})
+        self.assertEqual(blocked["state"], "error")
+        self.assertEqual(blocked["code"], "gains_locked_while_live")
+        self.assertEqual(p.info()["arm_stiffness"], orig_kp)
 
     def test_rejected_wire_packet_counted_once(self):
         import json

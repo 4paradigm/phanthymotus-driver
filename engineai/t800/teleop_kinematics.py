@@ -1,13 +1,18 @@
 """Pure-NumPy URDF forward/inverse kinematics and relative pose mapping for T800 teleoperation.
 
-Zero external numerical dependencies beyond NumPy and Python's standard XML parser:
-  * Parses ``resource/serial_t800.urdf`` directly, including the fixed wrist tip
-    offsets (``J_FIXED_WAIST_L`` -> ``LINK_WRIST_END_L`` and
-    ``J_FIXED_WAIST_R`` -> ``LINK_WRIST_END_R``).
-  * Solves damped least-squares (CLIK) IK for T800's 2x5-DOF arms (``J13..J17``
-    and ``J18..J22``) with measured torso yaw (``J12_TORSO_YAW``) held fixed.
-  * Position-priority weighting with soft forearm orientation guidance suits
-    5-DOF arms cleanly without artificial singularities or infeasible 6-DOF locks.
+Design note on ``common/control/`` reuse:
+  * Quaternion normalization reuses ``common.control.rotation.normalize``.
+  * ``common.control.kinematics.ArmChain`` is intentionally NOT used here for
+    two reasons:
+      1. ``ArmChain`` hard-requires ``pinocchio``, which is not installed in
+         ``engineai/t800`` and would grow the container image significantly
+         (violating the minimal-change / zero-image-growth rule).
+      2. ``ArmChain.solve`` targets 6-DOF SE(3) chains, whereas T800's arms are
+         5-DOF underactuated (``J13..J17`` and ``J18..J22`` with measured torso
+         yaw ``J12_TORSO_YAW`` held fixed). This module solves position-priority
+         null-space damped least-squares (CLIK) with soft forearm orientation
+         guidance and parses ``resource/serial_t800.urdf`` directly (including
+         the fixed wrist tips ``LINK_WRIST_END_L`` / ``LINK_WRIST_END_R``).
 """
 
 from __future__ import annotations
@@ -21,6 +26,14 @@ from pathlib import Path
 from typing import Sequence
 
 import numpy as np
+
+try:
+    from common.control.rotation import normalize as _rot_normalize
+except ImportError:  # local checkout without /work on sys.path
+    import sys as _sys
+
+    _sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+    from common.control.rotation import normalize as _rot_normalize
 
 from control import T800_JOINT_INDEX, T800_JOINT_POSITION_LIMITS
 
@@ -78,10 +91,16 @@ def quat_inv(q: Sequence[float]) -> list[float]:
 
 
 def quat_normalize(q: Sequence[float]) -> list[float]:
-    norm = math.sqrt(sum(float(v) * float(v) for v in q))
-    if not math.isfinite(norm) or norm < 1e-12:
+    vals = [float(v) for v in q]
+    if not all(math.isfinite(v) for v in vals):
         return [0.0, 0.0, 0.0, 1.0]
-    return [float(v) / norm for v in q]
+    try:
+        x, y, z, w = _rot_normalize(vals)
+    except ValueError:
+        return [0.0, 0.0, 0.0, 1.0]
+    if not all(math.isfinite(v) for v in (x, y, z, w)):
+        return [0.0, 0.0, 0.0, 1.0]
+    return [x, y, z, w]
 
 
 def quat_rotate(q: Sequence[float], v: Sequence[float]) -> list[float]:
@@ -314,13 +333,6 @@ class T800ArmKinematics:
             cursor = jdef.parent
         chain.reverse()
         return chain
-
-    def limits(self, side: str) -> tuple[np.ndarray, np.ndarray]:
-        return self._limits[side]
-
-    def clamp_arm(self, side: str, q_arm: Sequence[float]) -> np.ndarray:
-        lower, upper = self._limits[side]
-        return np.clip(np.asarray(q_arm, dtype=np.float64), lower, upper)
 
     def _fk_internal(
         self, side: str, q_arm: np.ndarray, torso_yaw: float

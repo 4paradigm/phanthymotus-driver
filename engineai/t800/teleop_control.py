@@ -22,11 +22,20 @@ Safety contract:
       - Release either ``Grip`` / tracking loss / >300 ms stall: hold immediately.
       - ``Y+B`` held 1.0 s (grips released): ramp ``weight`` to 0.0, publish
         explicit override release, and relinquish dual-arm authority.
+
+Design note on ``common/control.ControlSink``:
+  * ``ControlSink`` implements the ``motus.control/1`` streaming actuator
+    contract, whereas PICO teleoperation speaks ``common/teleop_contract.py``
+    (``motus.teleop.command/1`` + ``motus.teleop.feedback/1``, including source
+    locking, ``X+A``/``Grip``/``Y+B`` operator gestures, and 30 Hz AR skeleton
+    feedback). Keeping the teleop session and joint override path here matches
+    the merged ``unitree/g1/teleop_control.py`` architecture.
 """
 
 from __future__ import annotations
 
 import copy
+import ipaddress
 import json
 import math
 import multiprocessing
@@ -81,13 +90,19 @@ from teleop_kinematics import (
 )
 
 # Official T800 dual-arm gains (J13..J17 left arm, J18..J22 right arm),
-# aligned with config.yaml motion_recorder playback_stiffness[1:11].
+# [vendor_baseline] aligned with config.yaml motion_recorder playback_stiffness[1:11].
 DEFAULT_ARM_STIFFNESS = (30.0, 30.0, 15.0, 30.0, 15.0, 40.0, 40.0, 20.0, 40.0, 20.0)
 DEFAULT_ARM_DAMPING = (1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0)
 
-HOLD_CONFIRM_NS = 1_000_000_000  # 1.0 s hold for X+A calibration and Y+B release
-MAX_JOINT_FEEDBACK_AGE_S = 0.2  # G1 #330 ArmStreamExecutor._fresh
-# Retain only the baseline during a brief gap. Never extend output validity.
+# Threshold provenance:
+#   - [contract] HOLD_CONFIRM_NS: 1.0 s hold for X+A calibration and Y+B release.
+#   - [estimated] MAX_JOINT_FEEDBACK_AGE_S: 200 ms joint feedback freshness (aligned with G1 PR #330).
+#   - [contract] JOINT_GAP_FAULT_NS: 300 ms gap ceiling aligned with MAX_INPUT_AGE_NS;
+#     retains only the baseline during a brief gap and never extends output validity.
+#   - [estimated] ALIGN_POS_TOL_M / ALIGN_ROT_TOL_RAD: AR visual alignment cue only
+#     (does not relax joint limits or safety holds).
+HOLD_CONFIRM_NS = 1_000_000_000
+MAX_JOINT_FEEDBACK_AGE_S = 0.2
 JOINT_GAP_FAULT_NS = 300_000_000
 ARM_BOUNDS = np.array([T800_JOINT_POSITION_LIMITS[i] for i in DUAL_ARM_INDICES])
 ALIGN_POS_TOL_M = 0.04
@@ -166,7 +181,7 @@ DEFAULT_FASTDDS_PROFILE = "/opt/phanthy-motus/dds-local.xml"
 
 
 def _local_dds_profile(path):
-    """Match the PICO loopback transport contract before creating any DDS entities."""
+    """Match pico/4ultra's loopback transport contract before creating any DDS entities."""
     try:
         root = ET.parse(path).getroot()
     except (OSError, ET.ParseError, ValueError):
@@ -174,16 +189,30 @@ def _local_dds_profile(path):
     for element in root.iter():
         element.tag = element.tag.split("}")[-1]
     defaults = root.findall(".//participant[@is_default_profile='true']")
-    if len(defaults) != 1 or defaults[0].findtext("rtps/useBuiltinTransports") != "false":
+    if len(defaults) != 1 or (defaults[0].findtext("rtps/useBuiltinTransports") or "").strip().lower() != "false":
         return False
-    transports = root.findall(".//transport_descriptor")
-    ids = defaults[0].findall("rtps/userTransports/transport_id")
-    if len(transports) != 1 or len(ids) != 1:
+    transports = {}
+    for descriptor in root.findall(".//transport_descriptor"):
+        tid = (descriptor.findtext("transport_id") or "").strip()
+        if not tid or tid in transports:
+            return False
+        transports[tid] = descriptor
+    ids = [(node.text or "").strip() for node in defaults[0].findall("rtps/userTransports/transport_id")]
+    if not ids or any(not tid or tid not in transports for tid in ids):
         return False
-    transport = transports[0]
-    return bool(ids[0].text and ids[0].text == transport.findtext("transport_id")
-                and transport.findtext("type") == "UDPv4"
-                and [a.text for a in transport.findall("interfaceWhiteList/*")] == ["127.0.0.1"])
+    for tid in ids:
+        transport = transports[tid]
+        if (transport.findtext("type") or "").strip() != "UDPv4":
+            return False
+        addrs = [(node.text or "").strip() for node in transport.findall("interfaceWhiteList/*")]
+        if not addrs:
+            return False
+        try:
+            if not all(ipaddress.ip_address(addr).is_loopback for addr in addrs):
+                return False
+        except ValueError:
+            return False
+    return True
 
 
 def _fastdds_bridge_worker(profile_path: str, domain_id: int, conn, feedback) -> None:
@@ -481,7 +510,8 @@ class TeleopControlPlugin:
         plugin_cfg = dict((config.get("plugins") or {}).get("teleop_control") or {})
         self._mode = "shadow"
         self._position_scale = 1.0
-        self._max_joint_speed_rad_s = 1.5
+        # [estimated] conservative default joint speed limit (rad/s)
+        self._max_joint_speed_rad_s = 1.0
         self._orientation_weight = 0.12
         self._entry_blend_sec = 0.4
         self._release_ramp_sec = 0.3
@@ -557,7 +587,7 @@ class TeleopControlPlugin:
             cfg.get("position_scale", 1.0), "position_scale", lower=0.1, upper=1.0, inclusive_lower=True
         )
         self._max_joint_speed_rad_s = _positive_finite(
-            cfg.get("max_joint_speed_rad_s", 1.5), "max_joint_speed_rad_s", lower=0.1, upper=5.0, inclusive_lower=True
+            cfg.get("max_joint_speed_rad_s", 1.0), "max_joint_speed_rad_s", lower=0.1, upper=5.0, inclusive_lower=True
         )
         self._orientation_weight = _positive_finite(
             cfg.get("orientation_weight", 0.12), "orientation_weight", lower=0.0, upper=1.0, inclusive_lower=True
@@ -611,8 +641,8 @@ class TeleopControlPlugin:
                 "start": (["input_topic"], "启动 T800 双臂遥操会话（需连接 teleop_device）"),
                 "stop": ([], "停止遥操并立即释放手臂覆盖控制权"),
                 "config": (
-                    ["mode", "position_scale", "max_joint_speed_rad_s"],
-                    "配置影子预览/真机模式、位移缩放与最大关节角速度",
+                    ["mode", "position_scale", "max_joint_speed_rad_s", "arm_stiffness", "arm_damping"],
+                    "配置影子预览/真机模式、位移缩放、最大关节角速度与双臂刚度阻尼",
                 ),
             },
             {
@@ -639,6 +669,22 @@ class TeleopControlPlugin:
                     "maximum": 5.0,
                     "default": self._max_joint_speed_rad_s,
                     "description": "双臂单关节最大角速度限制（rad/s）",
+                },
+                "arm_stiffness": {
+                    "type": "array",
+                    "items": {"type": "number", "minimum": 0.0, "maximum": 1000.0},
+                    "minItems": 10,
+                    "maxItems": 10,
+                    "default": list(self._arm_stiffness),
+                    "description": "双臂 10 关节位置刚度 kp（J13..J22，N·m/rad，仅非 live 状态下可调整）",
+                },
+                "arm_damping": {
+                    "type": "array",
+                    "items": {"type": "number", "minimum": 0.0, "maximum": 1000.0},
+                    "minItems": 10,
+                    "maxItems": 10,
+                    "default": list(self._arm_damping),
+                    "description": "双臂 10 关节速度阻尼 kd（J13..J22，N·m·s/rad，仅非 live 状态下可调整）",
                 },
             },
             "T800 PICO 双臂遥操动作",
@@ -686,6 +732,24 @@ class TeleopControlPlugin:
                         "scope": "instance",
                         "title": "最大关节角速度（rad/s）",
                     },
+                    "arm_stiffness": {
+                        "type": "array",
+                        "items": {"type": "number", "minimum": 0.0, "maximum": 1000.0},
+                        "minItems": 10,
+                        "maxItems": 10,
+                        "default": list(self._arm_stiffness),
+                        "scope": "instance",
+                        "title": "双臂位置刚度 kp（J13..J22）",
+                    },
+                    "arm_damping": {
+                        "type": "array",
+                        "items": {"type": "number", "minimum": 0.0, "maximum": 1000.0},
+                        "minItems": 10,
+                        "maxItems": 10,
+                        "default": list(self._arm_damping),
+                        "scope": "instance",
+                        "title": "双臂速度阻尼 kd（J13..J22）",
+                    },
                 },
             },
             "inputSchema": schema,
@@ -710,13 +774,22 @@ class TeleopControlPlugin:
     # ── Driver bundle lifecycle ───────────────────────────────────────────────
 
     def start(self) -> None:
-        """Bundle startup: initialize ROS handles lazily; stays idle until canvas start."""
+        """Bundle startup: initialize ROS handles lazily; stays idle until canvas start.
+
+        If the FastDDS loopback profile is absent or invalid, stay registered in
+        an unavailable state instead of raising so the remaining T800 cards keep
+        ``GET /health`` healthy (200). ``dispatch("start", ...)`` and switching
+        to ``mode="live"`` still fail closed with ``teleop_bridge_unavailable``.
+        """
         if self._ros2 is None or self._ros_initialized:
             return
         profile = DEFAULT_FASTDDS_PROFILE
         domain = int((self._config.get("ros") or {}).get("core_domain_id", 42))
         if domain != 42 or not _local_dds_profile(profile):
-            raise RuntimeError("teleop_bridge_unavailable")
+            with self._lock:
+                self._last_error = "teleop_bridge_unavailable"
+                self._session_reason = "teleop_bridge_unavailable"
+            return
         from interface_protocol.msg import JointOverrideCommand
         from rclpy.node import Node
         from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
@@ -772,8 +845,11 @@ class TeleopControlPlugin:
                 "session_state": self._session_state,
                 "reason": self._session_reason,
                 "mode": self._mode,
+                "bridge_available": self._bridge_available(),
                 "position_scale": self._position_scale,
                 "max_joint_speed_rad_s": self._max_joint_speed_rad_s,
+                "arm_stiffness": list(self._arm_stiffness),
+                "arm_damping": list(self._arm_damping),
                 "live_authority": self._live_authority,
                 "engaged": self._engaged,
                 "calibrated": self._mapping.anchor is not None,
@@ -912,6 +988,9 @@ class TeleopControlPlugin:
             new_mode = self._mode
             new_scale = self._position_scale
             new_speed = self._max_joint_speed_rad_s
+            new_stiffness = self._arm_stiffness
+            new_damping = self._arm_damping
+            gains_changed = False
 
             try:
                 if "mode" in args and args["mode"] is not None:
@@ -927,8 +1006,22 @@ class TeleopControlPlugin:
                     new_speed = _positive_finite(
                         args["max_joint_speed_rad_s"], "max_joint_speed_rad_s", lower=0.1, upper=5.0, inclusive_lower=True
                     )
+                if "arm_stiffness" in args and args["arm_stiffness"] is not None:
+                    new_stiffness = _validate_gain_vector(args["arm_stiffness"], "arm_stiffness")
+                    gains_changed = gains_changed or (new_stiffness != self._arm_stiffness)
+                if "arm_damping" in args and args["arm_damping"] is not None:
+                    new_damping = _validate_gain_vector(args["arm_damping"], "arm_damping")
+                    gains_changed = gains_changed or (new_damping != self._arm_damping)
             except ValueError as exc:
                 return {"state": "error", "code": str(exc), "error": f"无效配置参数：{exc}"}
+
+            if gains_changed and (self._live_authority or (self._started and self._mode == "live")):
+                return {
+                    **self.info(),
+                    "state": "error",
+                    "code": "gains_locked_while_live",
+                    "error": "live 模式下禁止热修改双臂刚度/阻尼，请先停止或切回 shadow 模式",
+                }
 
             if new_mode == "live" and not self._bridge_available():
                 return {**self.info(), "state": "error", "code": "teleop_bridge_unavailable"}
@@ -962,6 +1055,8 @@ class TeleopControlPlugin:
             self._position_scale = new_scale
             self._mapping.set_scale(new_scale)
             self._max_joint_speed_rad_s = new_speed
+            self._arm_stiffness = list(new_stiffness)
+            self._arm_damping = list(new_damping)
             if need_release:
                 self._engaged = False
                 self._session_state = "hold" if self._started else "idle"
