@@ -364,6 +364,58 @@ class ReconciliationTests(unittest.TestCase):
         self.assertIsInstance(pending['stage_started_at'], float)
         self.assertFalse(self.client.commands)
 
+    def test_fresh_ensure_auto_preserves_persisted_map_transition(self):
+        fresh = ControlledSpatialPlugin(Bundle(), {'db_path': self.temp.name+'/state.db'}, self.client)
+        self.addCleanup(fresh.close)
+        token = {'cancelled': threading.Event()}
+        fresh.bundle._transition = token
+        with self.assertRaisesRegex(RuntimeError, 'manual_mapping_owns_chassis'):
+            fresh.ensure_auto_for_motion(token)
+        self.assertEqual(fresh.store.state('pending')['map_transition'], self.transition)
+        self.assertEqual(fresh._map_pending, self.transition)
+
+    def test_orphaned_saving_session_reconciles_only_after_confirmed_later_boot(self):
+        self.plugin._map_pending = None
+        self.plugin._persist()
+        self.plugin.store.state('last_map_operation', {
+            'operation': 'stop_mapping', 'started_at': time.time() - 3600, 'state': 'error'})
+        original = self.client.native
+        def same_boot(operation, **args):
+            if operation == 'map_runtime_status':
+                return {'boot_id': '00000000-0000-0000-0000-000000000001',
+                        'uptime_s': 7200., 'observed_at': time.time()}
+            return original(operation, **args)
+        with patch.object(self.client, 'native', side_effect=same_boot):
+            result = self.plugin.dispatch('info', {})
+        self.assertEqual(result['state'], 'loading')
+        self.assertEqual(result['mapping_cleanup']['state'], 'waiting')
+        self.assertEqual(self.plugin.store.state('mapping'), self.mapping)
+        self.client.feedback['agvState']['isMapping'] = True
+        self.plugin._mapping_cleanup_retry_at = 0.
+        result = self.plugin.dispatch('info', {})
+        self.assertEqual(result['mapping_cleanup']['state'], 'waiting')
+        self.assertEqual(self.plugin.store.state('mapping'), self.mapping)
+        self.client.feedback['agvState']['isMapping'] = False
+        self.plugin._mapping_cleanup_retry_at = 0.
+        result = self.plugin.dispatch('info', {})
+        self.assertEqual(result['state'], 'ready')
+        self.assertIsNone(self.plugin.store.state('mapping'))
+        self.assertFalse(self.client.commands)
+
+    def test_orphaned_saving_session_allows_stop_mapping_recovery_without_resending_save(self):
+        self.client.grid_maps.append({'fileName': 'failed.pgm'})
+        self.plugin._map_pending = None
+        self.plugin._persist()
+        self.plugin.store.state('last_map_operation', {
+            'operation': 'stop_mapping', 'started_at': time.time() - 10, 'state': 'error'})
+        result = self.plugin.dispatch('stop_mapping', {})
+        self.assertEqual(result['state'], 'executing')
+        wait(lambda: bool(self.bundle.tracker.events), timeout=5)
+        wait(lambda: not self.plugin._workers, timeout=5)
+        self.assertEqual(self.bundle.tracker.events[-1][0], 'completed')
+        self.assertFalse(any(m == 'SaveCartoMap' for m, _ in self.client.commands))
+        self.assertIsNone(self.plugin.store.state('mapping'))
+
 
 class PartialMapDeletionTests(unittest.TestCase):
     def test_error_code_does_not_echo_untrusted_peer_content(self):
@@ -468,6 +520,110 @@ class PartialMapDeletionTests(unittest.TestCase):
         self.assertFalse(client.commands)
         self.assertEqual([call[0] for call in client.calls],['stationary'])
         self.assertFalse(plugin.unresolved())
+
+
+class MapTransitionReconciliationTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.bundle, self.client = Bundle(), Client()
+        self.client.feedback['state'].update(nodeStates=[], edgeStates=[], actionStates=[])
+        self.plugin = ControlledSpatialPlugin(self.bundle, {'db_path': self.temp.name + '/state.db'}, self.client)
+        self.bundle.spatial = self.plugin
+        self.addCleanup(self.plugin.close)
+        self.plugin._restored = True
+
+    def set_transition(self, transition):
+        self.plugin.store.state('mapping', None)
+        self.plugin._map_pending = copy.deepcopy(transition)
+        self.plugin._persist()
+
+    def test_rebooted_load_map_without_name_auto_reconciles_via_info_and_prepare(self):
+        transition = {
+            'operation': 'load_map',
+            'action_id': 'act-load-1',
+            'stage_started_at': time.time() - 300,
+            'chassis_boot_id': '00000000-0000-0000-0000-000000000002',
+            'stage': 'ChangeCartoMap',
+        }
+        self.set_transition(transition)
+        self.plugin.store.state('loaded_map_identity', ['old', 'grid-old:road-old'])
+
+        info = self.plugin.dispatch('info', {})
+        self.assertEqual(info['state'], 'ready')
+        self.assertIsNone(self.plugin._map_pending)
+        self.assertIsNone(self.plugin.store.state('loaded_map_identity'))
+        self.assertIsNone(self.plugin.store.state('pending')['map_transition'])
+        evidence = self.plugin.store.state('last_mapping_reconciliation')
+        self.assertEqual(evidence['previous_transition'], transition)
+        self.assertEqual(evidence['basis'], 'different_chassis_boot_id')
+        self.assertFalse(evidence['motion_command_sent'])
+        self.assertTrue(self.plugin.base_preparation_required)
+
+        self.set_transition(transition)
+        self.plugin._mapping_cleanup_key = None
+        self.plugin._mapping_cleanup_retry_at = 0.
+        self.plugin.store.state('loaded_map_identity', ['old', 'grid-old:road-old'])
+        self.plugin.prepare_chassis()
+        self.assertIsNone(self.plugin._map_pending)
+        self.assertIsNone(self.plugin.store.state('loaded_map_identity'))
+
+    def test_legacy_delete_and_restore_transitions_reconcile_after_later_boot(self):
+        for transition in (
+            {'operation': 'delete_map', 'map_name': 'old', 'stage': 'map_delete', 'stage_started_at': time.time() - 3600},
+            {'operation': 'load_map', 'map_name': 'restored', 'stage': 'map_upload_commit', 'stage_started_at': time.time() - 3600},
+        ):
+            self.set_transition(transition)
+            self.plugin._mapping_cleanup_key = None
+            self.plugin._mapping_cleanup_retry_at = 0.
+            self.plugin.dispatch('info', {})
+            self.assertIsNone(self.plugin._map_pending, transition)
+            self.assertEqual(self.plugin.store.state('last_mapping_reconciliation')['basis'], 'legacy_command_predates_chassis_boot')
+
+    def test_same_boot_and_active_chassis_and_local_delete_stay_blocked(self):
+        same_boot = {
+            'operation': 'load_map',
+            'stage_started_at': time.time() - 300,
+            'chassis_boot_id': '00000000-0000-0000-0000-000000000001',
+            'stage': 'ChangeCartoMap',
+        }
+        self.set_transition(same_boot)
+        info = self.plugin.dispatch('info', {})
+        self.assertEqual(info['state'], 'loading')
+        self.assertIn('mapping_cleanup', info)
+        self.assertEqual(self.plugin._map_pending, same_boot)
+        with self.assertRaisesRegex(RuntimeError, 'previous_chassis_operation_unresolved_stop_first'):
+            self.plugin.prepare_chassis()
+
+        rebooted = dict(same_boot, chassis_boot_id='00000000-0000-0000-0000-000000000002')
+        self.set_transition(rebooted)
+        self.client.feedback['agvState']['isMapping'] = True
+        self.plugin._mapping_cleanup_key = None
+        self.plugin._mapping_cleanup_retry_at = 0.
+        self.plugin.dispatch('info', {})
+        self.assertEqual(self.plugin._map_pending, rebooted)
+
+        self.client.feedback['agvState']['isMapping'] = False
+        self.client.feedback['state']['driving'] = True
+        self.plugin._mapping_cleanup_key = None
+        self.plugin._mapping_cleanup_retry_at = 0.
+        self.plugin.dispatch('info', {})
+        self.assertEqual(self.plugin._map_pending, rebooted)
+
+        self.client.feedback['state']['driving'] = False
+        local_del = {
+            'operation': 'delete_map',
+            'map_name': 'old',
+            'stage': 'delete_local_map',
+            'stage_started_at': time.time() - 3600,
+            'chassis_boot_id': '00000000-0000-0000-0000-000000000002',
+        }
+        self.set_transition(local_del)
+        self.plugin._mapping_cleanup_key = None
+        self.plugin._mapping_cleanup_retry_at = 0.
+        self.assertIsNone(self.plugin._stale_map_transition())
+        self.plugin.dispatch('info', {})
+        self.assertEqual(self.plugin._map_pending, local_del)
 
 
 if __name__ == '__main__':

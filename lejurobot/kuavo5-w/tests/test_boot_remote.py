@@ -191,6 +191,30 @@ class BootRemoteTests(fixtures.unittest.TestCase):
         self.assertFalse(self.ros.sent_services)
         self.assertFalse(self.client.calls)
 
+    def test_boot_waits_for_persisted_map_transition_to_be_proven_inactive(self):
+        spatial = self.bundle.spatial
+        transition = {'operation': 'load_map', 'stage': 'ChangeCartoMap',
+                      'chassis_boot_id': '00000000-0000-0000-0000-000000000002'}
+        spatial.store.state('pending', {'map_transition': transition})
+        state = self.client.feedback['state']
+        state.update(nodeStates=[], edgeStates=[], actionStates=[], driving=True)
+
+        self.assertFalse(self.remote.attempt())
+        self.assertEqual(self.remote.info()['stage'], 'waiting_for_previous_map_operation')
+        self.assertEqual(spatial.store.state('pending')['map_transition'], transition)
+        self.assertIsNone(spatial.store.state('boot_remote:' + self.boot['boot_id']))
+        self.assertFalse(self.ros.sent_services)
+        self.assertFalse(self.client.commands)
+
+        state['driving'] = False
+        spatial._mapping_cleanup_retry_at = 0.
+        self.assertFalse(self.remote.attempt())
+        self.assertIsNone(spatial.store.state('pending')['map_transition'])
+        self.assertFalse(self.ros.sent_services)
+        self.feedback()
+        self.assertTrue(self.remote.attempt())
+        self.assertEqual(self.remote.info()['state'], 'ready', self.remote.info())
+
     def test_enable_probe_pending_does_not_extend_boot_window(self):
         self.feedback(ready_age_s=61.)
         with patch.object(self.bundle.state, 'confirmed_enable', side_effect=RuntimeError('probe pending')):

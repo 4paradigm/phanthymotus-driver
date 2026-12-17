@@ -138,7 +138,7 @@ class BootRemote:
             self.closed.wait(.2)
 
     def attempt(self):
-        """Return False only while waiting for the first terminal boot report."""
+        """Wait for read-only checks before claiming the one-shot handoff."""
         b = self.bundle
         with b.tracker.lock:
             if not self.enabled or not self.enrolled:
@@ -160,49 +160,69 @@ class BootRemote:
             if type(age) in (int, float) and 0 <= age <= self.WINDOW_S:
                 proposed = time.monotonic() + self.WINDOW_S - age
                 self.deadline = proposed if self.deadline is None else min(self.deadline, proposed)
-            # The boot report and enable-verification probe are independent
-            # subscribers. Receiving COMPLETE first is not a failed handoff.
-            # Keep waiting read-only without consuming the controller permit.
-            if (not self.cancelled and not self.closed.is_set()
-                    and type(age) in (int, float) and 0 <= age <= self.WINDOW_S
-                    and (self.deadline is None or time.monotonic() <= self.deadline)
-                    and b._transition is None and not self._unresolved_blocks_boot()
-                    and not b.spatial.mapping_active() and not b.tracker._active):
-                stage = self._readiness(boot)
-                if stage:
-                    self.status = {'state': 'waiting', 'stage': stage,
-                                   'motion_target_sent': False}
-                    return False
-            # An INSERT OR IGNORE transaction claims BEFORE all control writes.
-            # Persist skips as well: operator actions may precede boot feedback.
-            if not b.spatial.store.claim_boot_remote(identity):
-                self.status = {'state': 'skipped', 'reason': 'boot_permit_already_consumed'}
-                return True
-            if (self.cancelled or self.closed.is_set() or type(age) not in (int, float)
-                    or not 0 <= age <= self.WINDOW_S or boot['age_s'] > 1.
-                    or (self.deadline is not None and time.monotonic() > self.deadline)
-                    or b._transition is not None or self._unresolved_blocks_boot()
-                    or b.spatial.mapping_active() or b.tracker._active):
-                self.status = {'state': 'skipped', 'reason': 'boot_window_expired_or_control_already_used'}
-                return True
-            token = None
-            try:
-                # Never resume an already-enabled/manual/external controller.
-                if b.state.confirmed_enable() is not False:
-                    raise RuntimeError('boot_remote_requires_confirmed_initial_pause')
-                token, _, was_blocked = b._begin_control('boot_remote_ready')
-                token['was_blocked'] = was_blocked
-                token['boot_id'], token['tool'] = identity, 'boot_remote_ready'
-                self.token = token
-                self._check(token)
-                self.status = {'state': 'preparing', 'message': 'Preparing G12 remote control; no motion target is sent.'}
-            except Exception as exc:
-                if token is not None:
-                    b.state.motion_blocked = token['was_blocked']
-                    b._end_control(token)
-                self.token = None
-                self.status = {'state': 'skipped', 'reason': str(exc)[:200]}
-                return True
+            b.spatial._restore()
+            recover_mapping = (connection[0] and not self.cancelled and not self.closed.is_set()
+                               and type(age) in (int, float) and 0 <= age <= self.WINDOW_S
+                               and time.monotonic() <= self.deadline and boot['age_s'] <= 1.
+                               and b._transition is None and not b.tracker._active
+                               and (b.spatial._mapping_recovery() or b.spatial._stale_map_transition()))
+            if recover_mapping:
+                self.status = {'state': 'waiting', 'stage': 'waiting_for_previous_map_operation',
+                               'motion_target_sent': False}
+            else:
+                # The boot report and enable-verification probe are independent
+                # subscribers. Receiving COMPLETE first is not a failed handoff.
+                # Keep waiting read-only without consuming the controller permit.
+                if (not self.cancelled and not self.closed.is_set()
+                        and type(age) in (int, float) and 0 <= age <= self.WINDOW_S
+                        and (self.deadline is None or time.monotonic() <= self.deadline)
+                        and b._transition is None and not self._unresolved_blocks_boot()
+                        and not b.spatial.mapping_active() and not b.tracker._active):
+                    stage = self._readiness(boot)
+                    if stage:
+                        self.status = {'state': 'waiting', 'stage': stage,
+                                       'motion_target_sent': False}
+                        return False
+                # An INSERT OR IGNORE transaction claims BEFORE all control writes.
+                # Persist skips as well: operator actions may precede boot feedback.
+                if not b.spatial.store.claim_boot_remote(identity):
+                    self.status = {'state': 'skipped', 'reason': 'boot_permit_already_consumed'}
+                    return True
+                if (self.cancelled or self.closed.is_set() or type(age) not in (int, float)
+                        or not 0 <= age <= self.WINDOW_S or boot['age_s'] > 1.
+                        or (self.deadline is not None and time.monotonic() > self.deadline)
+                        or b._transition is not None or self._unresolved_blocks_boot()
+                        or b.spatial.mapping_active() or b.tracker._active):
+                    reason = ('previous_map_operation_unconfirmed'
+                              if self.status.get('stage') == 'waiting_for_previous_map_operation'
+                              and not self.cancelled and not self.closed.is_set()
+                              and (b.spatial._mapping_recovery() or b.spatial._stale_map_transition())
+                              else 'boot_window_expired_or_control_already_used')
+                    self.status = {'state': 'skipped', 'reason': reason}
+                    return True
+                token = None
+                try:
+                    # Never resume an already-enabled/manual/external controller.
+                    if b.state.confirmed_enable() is not False:
+                        raise RuntimeError('boot_remote_requires_confirmed_initial_pause')
+                    token, _, was_blocked = b._begin_control('boot_remote_ready')
+                    token['was_blocked'] = was_blocked
+                    token['boot_id'], token['tool'] = identity, 'boot_remote_ready'
+                    self.token = token
+                    self._check(token)
+                    self.status = {'state': 'preparing', 'message': 'Preparing G12 remote control; no motion target is sent.'}
+                except Exception as exc:
+                    if token is not None:
+                        b.state.motion_blocked = token['was_blocked']
+                        b._end_control(token)
+                    self.token = None
+                    self.status = {'state': 'skipped', 'reason': str(exc)[:200]}
+                    return True
+        if recover_mapping:
+            # Do chassis I/O outside tracker.lock. Recheck the boot report and
+            # control ownership on the next iteration.
+            b.spatial._auto_reconcile_mapping()
+            return False
         writes_attempted = False
         try:
             # The two ROS masters have no native velocity link. Establish the

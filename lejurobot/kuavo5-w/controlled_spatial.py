@@ -153,9 +153,22 @@ class SpatialStore:
                 row = db.execute('SELECT value FROM state WHERE key=?', (key,)).fetchone()
                 if (json.loads(row[0]) if row else None) != expected:
                     raise RuntimeError('mapping_record_changed_during_reconciliation')
-            updated = dict(pending, map_transition=None)
+            updated = dict(pending or {}, map_transition=None)
             for key, value in (('last_mapping_reconciliation', evidence), ('mapping', None), ('pending', updated)):
                 db.execute('INSERT OR REPLACE INTO state VALUES (?,?)', (key, json.dumps(value)))
+
+    def retire_map_transition(self, pending, transition, evidence):
+        """Audit and clear a detached non-mapping transition atomically."""
+        with self.lock, self.db() as db:
+            for key, expected in (('mapping', None), ('pending', pending)):
+                row = db.execute('SELECT value FROM state WHERE key=?', (key,)).fetchone()
+                if (json.loads(row[0]) if row else None) != expected:
+                    raise RuntimeError('map_transition_changed_during_reconciliation')
+            updated = dict(pending or {}, map_transition=None)
+            for key, value in (('last_mapping_reconciliation', evidence), ('pending', updated)):
+                db.execute('INSERT OR REPLACE INTO state VALUES (?,?)', (key, json.dumps(value)))
+            if isinstance(transition, dict) and transition.get('operation') == 'load_map':
+                db.execute("DELETE FROM state WHERE key='loaded_map_identity'")
 
     def complete_mapping(self, mapping, identity, pending, result, resolutions=None, origin=None):
         """Bind saved POIs and clear both recovery records atomically."""
@@ -541,6 +554,7 @@ class ControlledSpatialPlugin:
         This never loads a map or releases a stop; upper/native handoff follows.
         """
         with self.bundle.tracker.lock:
+            self._restore()
             self.bundle._check_transition(token)
             self._preparation = {'delivery_uncertain': False, 'stage': 'observe_chassis_auto'}
             self._persist()
@@ -608,6 +622,8 @@ class ControlledSpatialPlugin:
             self._settle_held_preparation()
             if self.unresolved():
                 self._recover_manual_preparation(epoch)
+            if self.unresolved():
+                self._auto_reconcile_mapping()
             if self.unresolved():
                 raise RuntimeError('previous_chassis_operation_unresolved_stop_first')
             if not self.bundle.ros1.connection[0]:
@@ -777,8 +793,9 @@ class ControlledSpatialPlugin:
             if action in ('start', 'info', 'list_maps', 'get_pose', 'start_mapping', 'stop_mapping',
                           'load_map', 'delete_map', 'tag_place', 'untag_place', 'list_tags',
                           'navigate_to_pose', 'navigate_to_tag'):
+                had_mapping = self._mapping_recovery() is not None
                 cleanup = self._auto_reconcile_mapping()
-                if action == 'stop_mapping' and cleanup is not None:
+                if action == 'stop_mapping' and had_mapping and cleanup is not None:
                     if cleanup.get('map_saved') is True:
                         return cleanup
                     return {**cleanup, 'completion_basis': 'obsolete_mapping_session_cleared',
@@ -831,7 +848,7 @@ class ControlledSpatialPlugin:
                 if mapping and mapping.get('phase') == 'saving':
                     result['state'] = 'saving'
                     result['message'] = 'Optimizing and saving the map in background. Please wait; do not restart mapping.'
-                recovery = self._mapping_recovery()
+                recovery = self._mapping_recovery() or self._stale_map_transition()
                 if recovery:
                     result['state'] = 'loading'
                     result['message'] = 'Checking the previous mapping operation automatically; waiting for confirmed chassis state.'
@@ -878,7 +895,7 @@ class ControlledSpatialPlugin:
             result = {'state': 'error', 'error': str(exc)[:300].encode('unicode_escape').decode('ascii')[:400]}
             if str(exc) in ('mapping_session_already_exists', 'no_confirmed_mapping_session_inspect_info',
                             'finish_or_reconcile_mapping_before_deleting', 'finish_or_reconcile_mapping_before_loading'):
-                recovery = self._mapping_recovery()
+                recovery = self._mapping_recovery() or self._stale_map_transition()
                 if recovery:
                     result.update(mapping_cleanup=self._mapping_cleanup or {'state': 'waiting'},
                         message='Checking the previous mapping operation automatically; waiting for confirmed chassis state.')
@@ -1294,32 +1311,68 @@ class ControlledSpatialPlugin:
     def _mapping_recovery(self):
         """Identify a detached mapping operation without retiring anything."""
         mapping, transition = self.store.state('mapping'), self._map_pending
-        if (not mapping or not transition or self._map_worker_active()
-                or transition.get('operation') not in ('start_mapping', 'stop_mapping')):
+        if not mapping or self._map_worker_active():
+            return None
+        if transition is not None:
+            operation = transition.get('operation')
+            if operation not in ('start_mapping', 'stop_mapping'):
+                return None
+            stage = transition.get('stage')
+        elif mapping.get('phase') in ('starting', 'saving'):
+            operation = 'stop_mapping' if mapping.get('phase') == 'saving' else 'start_mapping'
+            last_op = self.store.state('last_map_operation')
+            started = last_op.get('started_at') if isinstance(last_op, dict) and last_op.get('operation') == operation else None
+            if type(started) not in (int, float) or not math.isfinite(started):
+                return None
+            stage = None
+        else:
             return None
         return {'action': 'reconcile_mapping', 'map_name': mapping['name'],
-                'phase': mapping.get('phase'), 'operation': transition['operation'],
-                'stage': transition.get('stage'), 'confirm_abandon_required': True,
+                'phase': mapping.get('phase'), 'operation': operation,
+                'stage': stage, 'confirm_abandon_required': True,
+                'previous_chassis_operation_must_be_proven_inactive': True,
+                'container_restart_is_not_evidence': True}
+
+    def _stale_map_transition(self):
+        """Identify a detached non-mapping transition awaiting reboot proof."""
+        transition = self._map_pending
+        if (transition is None or self.store.state('mapping') is not None
+                or self._map_worker_active()):
+            return None
+        operation = transition.get('operation')
+        stage = transition.get('stage')
+        if not (operation == 'load_map'
+                or (operation == 'delete_map' and stage == 'map_delete')
+                or stage == 'map_upload_commit'):
+            return None
+        return {'operation': operation, 'stage': stage,
+                'map_name': transition.get('map_name'),
                 'previous_chassis_operation_must_be_proven_inactive': True,
                 'container_restart_is_not_evidence': True}
 
     def _auto_reconcile_mapping(self):
         """Retire proven obsolete metadata; never retry a factory command."""
-        if not self._mapping_recovery() or not self._operations.acquire(blocking=False):
+        if (not (self._mapping_recovery() or self._stale_map_transition())
+                or not self._operations.acquire(blocking=False)):
             return None
         try:
             recovery = self._mapping_recovery()
-            if not recovery:
+            stale = None if recovery else self._stale_map_transition()
+            if not recovery and not stale:
                 return None
+            active = recovery or stale
             key = json.dumps([self.store.state('mapping'), self._map_pending,
                               self.bundle._stop_epoch, self.bundle.ros1.connection], sort_keys=True)
             if key == self._mapping_cleanup_key and time.monotonic() < self._mapping_cleanup_retry_at:
                 return None
             self._mapping_cleanup_key = key
-            self._mapping_cleanup = {'state': 'checking', 'map_name': recovery['map_name']}
+            self._mapping_cleanup = {'state': 'checking', 'map_name': active.get('map_name')}
             try:
-                if (recovery['operation'] == 'stop_mapping' and recovery['phase'] == 'saving'
-                        and recovery['stage'] in ('AgvSystemRestart', 'ChangeMode')):
+                if stale:
+                    result = self._reconcile_map_transition()
+                elif (recovery['operation'] == 'stop_mapping' and recovery['phase'] == 'saving'
+                        and recovery['stage'] in ('AgvSystemRestart', 'ChangeMode')
+                        and self._map_pending is not None):
                     with self._native_lock:
                         mapping = self.store.state('mapping')
                         transition = dict(self._map_pending)
@@ -1350,7 +1403,7 @@ class ControlledSpatialPlugin:
                 self._mapping_cleanup.update(state='waiting', error_type=type(exc).__name__)
                 self._mapping_cleanup_retry_at = time.monotonic()+2.
                 return None
-            self._mapping_cleanup = {'state': 'completed', 'map_name': recovery['map_name'],
+            self._mapping_cleanup = {'state': 'completed', 'map_name': active.get('map_name'),
                                      'basis': result['basis'], 'files_and_tags_preserved': True,
                                      'motion_command_sent': False}
             self._mapping_cleanup_key = None
@@ -1362,6 +1415,86 @@ class ControlledSpatialPlugin:
     @staticmethod
     def _runtime_identity(runtime):
         return str(UUID(runtime['boot_id']))
+
+    def _prove_transition_inactive(self, transition, expected_op, automatic=False):
+        # No stop/restart/mode/enable calls. A stopped web state alone does
+        # not prove an old synchronous SaveCartoMap or ChangeCartoMap finished.
+        runtime = self.client.native('map_runtime_status')
+        identity = self._runtime_identity(runtime)
+        previous_boot = transition.get('chassis_boot_id') if transition is not None else None
+        evidence_type = 'different_chassis_boot_id'
+        if previous_boot is not None:
+            if self._runtime_identity({'boot_id': previous_boot}) == identity:
+                raise RuntimeError('old_map_operation_may_still_be_running_chassis_reboot_not_confirmed')
+        else:
+            # Legacy or orphaned records lack a persisted boot ID. Require a
+            # clock-consistent chassis boot strictly AFTER the command timestamp.
+            observed = number(runtime.get('observed_at'), 'observed_at')
+            uptime = number(runtime.get('uptime_s'), 'uptime_s', 0)
+            started = transition.get('stage_started_at') if transition is not None else None
+            if started is None:
+                last_op = self.store.state('last_map_operation')
+                if not isinstance(last_op, dict) or (expected_op and last_op.get('operation') != expected_op):
+                    raise RuntimeError('legacy_map_operation_requires_confirmed_later_chassis_boot')
+                started = last_op.get('started_at')
+            started = number(started, 'stage_started_at' if transition is not None else 'started_at')
+            if abs(time.time()-observed) > 5 or observed-uptime <= started+10:
+                raise RuntimeError('legacy_map_operation_requires_confirmed_later_chassis_boot')
+            evidence_type = 'legacy_command_predates_chassis_boot'
+        current = None
+        for _ in range(2):
+            observation = self.client.observe(required=('agvState', 'state'))
+            if (observation['agvState'].get('isMapping') is not False
+                    or observation['state'].get('driving') is not False
+                    or observation['state'].get('nodeStates') or observation['state'].get('edgeStates')
+                    or observation['state'].get('actionStates')
+                    or (automatic and any(observation['state'].get(key) != []
+                                          for key in ('nodeStates', 'edgeStates', 'actionStates')))):
+                raise RuntimeError('chassis_mapping_or_task_still_active')
+            selected = self.client.current_map()
+            if current is not None and selected != current:
+                raise RuntimeError('current_map_changed_during_reconciliation')
+            current = selected
+        if self._runtime_identity(self.client.native('map_runtime_status')) != identity:
+            raise RuntimeError('chassis_rebooted_during_reconciliation')
+        return identity, evidence_type, current
+
+    def _reconcile_map_transition(self):
+        with self._native_lock:
+            with self.bundle.tracker.lock:
+                pending = self.store.state('pending')
+                transition = json.loads(json.dumps(self._map_pending))
+                epoch, connection = self.bundle._stop_epoch, self.bundle.ros1.connection
+                def check():
+                    if (not connection[0] or self.bundle.ros1.connection != connection
+                            or epoch != self.bundle._stop_epoch or self._closed.is_set()
+                            or self._map_worker_active() or self.bundle._transition is not None
+                            or self.bundle.tracker._active or self.keyboard.session is not None
+                            or self._keyboard_pending or self._task is not None or self._uncertain
+                            or self._preparation is not None or self.bundle.state.motion_send_uncertain
+                            or self.bundle._resume_unresolved() or self.bundle._mode_unresolved()
+                            or self.store.state('mapping') is not None or self._map_pending != transition):
+                        raise RuntimeError('mapping_reconciliation_busy_or_state_changed')
+                check()
+                if not self._stale_map_transition():
+                    raise RuntimeError('matching_unconfirmed_map_transition_required')
+            identity, evidence_type, current = self._prove_transition_inactive(
+                transition, transition.get('operation'), automatic=True)
+            evidence = {'state': 'abandoned', 'map_name': transition.get('map_name'), 'at': time.time(),
+                        'previous_mapping': None, 'previous_transition': transition,
+                        'chassis_boot_id': identity, 'basis': evidence_type,
+                        'current_map': current, 'files_and_tags_preserved': True,
+                        'motion_command_sent': False, 'automatic': True}
+            with self.bundle.tracker.lock:
+                check()
+                self.store.retire_map_transition(pending, transition, evidence)
+                self._map_pending = None
+                self.base_preparation_required = True
+                with self._startup_guard:
+                    self._startup_key = None
+            return {'state': 'completed', **{k: evidence[k] for k in
+                    ('map_name', 'basis', 'current_map', 'files_and_tags_preserved', 'motion_command_sent')},
+                    'message': 'Interrupted map transition cleared automatically after confirmed chassis reboot.'}
 
     def _reconcile_mapping(self, args, automatic=False):
         name = safe_name(args.get('map_name'))
@@ -1383,43 +1516,14 @@ class ControlledSpatialPlugin:
                             or self.store.state('mapping') != mapping or self._map_pending != transition):
                         raise RuntimeError('mapping_reconciliation_busy_or_state_changed')
                 check()
-                if (not mapping or mapping.get('name') != name or not transition
-                        or transition.get('operation') not in ('start_mapping', 'stop_mapping')):
+                expected_op = ('stop_mapping' if mapping and mapping.get('phase') == 'saving'
+                               else 'start_mapping' if mapping and mapping.get('phase') == 'starting' else None)
+                if (not mapping or mapping.get('name') != name
+                        or (transition is not None and transition.get('operation') not in ('start_mapping', 'stop_mapping'))
+                        or (transition is None and expected_op is None)):
                     raise RuntimeError('matching_unconfirmed_mapping_session_required')
-            # No stop/restart/mode/enable calls. A stopped web state alone does
-            # not prove an old synchronous SaveCartoMap has finished.
-            runtime = self.client.native('map_runtime_status')
-            identity = self._runtime_identity(runtime)
-            previous_boot = transition.get('chassis_boot_id')
-            evidence_type = 'different_chassis_boot_id'
-            if previous_boot is not None:
-                if self._runtime_identity({'boot_id': previous_boot}) == identity:
-                    raise RuntimeError('old_map_operation_may_still_be_running_chassis_reboot_not_confirmed')
-            else:
-                # Legacy records predate boot IDs. Require a clock-consistent
-                # chassis boot strictly AFTER the persisted command timestamp.
-                observed = number(runtime.get('observed_at'), 'observed_at')
-                uptime = number(runtime.get('uptime_s'), 'uptime_s', 0)
-                started = number(transition.get('stage_started_at'), 'stage_started_at')
-                if abs(time.time()-observed) > 5 or observed-uptime <= started+10:
-                    raise RuntimeError('legacy_map_operation_requires_confirmed_later_chassis_boot')
-                evidence_type = 'legacy_command_predates_chassis_boot'
-            current = None
-            for _ in range(2):
-                observation = self.client.observe(required=('agvState', 'state'))
-                if (observation['agvState'].get('isMapping') is not False
-                        or observation['state'].get('driving') is not False
-                        or observation['state'].get('nodeStates') or observation['state'].get('edgeStates')
-                        or observation['state'].get('actionStates')
-                        or (automatic and any(observation['state'].get(key) != []
-                                              for key in ('nodeStates', 'edgeStates', 'actionStates')))):
-                    raise RuntimeError('chassis_mapping_or_task_still_active')
-                selected = self.client.current_map()
-                if current is not None and selected != current:
-                    raise RuntimeError('current_map_changed_during_reconciliation')
-                current = selected
-            if self._runtime_identity(self.client.native('map_runtime_status')) != identity:
-                raise RuntimeError('chassis_rebooted_during_reconciliation')
+            identity, evidence_type, current = self._prove_transition_inactive(
+                transition, expected_op, automatic=automatic)
             evidence = {'state': 'abandoned', 'map_name': name, 'at': time.time(),
                         'previous_mapping': mapping, 'previous_transition': transition,
                         'chassis_boot_id': identity, 'basis': evidence_type,
@@ -1448,16 +1552,16 @@ class ControlledSpatialPlugin:
             result = {'state': 'ready', 'maps': maps,
                       'current_map': chassis,
                       'chassis_map': chassis}
-            recovery = self._mapping_recovery()
+            recovery = self._mapping_recovery() or self._stale_map_transition()
             if recovery:
                 result.update(mapping_cleanup=self._mapping_cleanup or {'state': 'waiting'},
                     message='Maps are available; checking the previous mapping operation automatically.')
             return result
         mapping = self.store.state('mapping')
         recovering_save = (action == 'stop_mapping' and mapping and mapping.get('phase') == 'saving'
-            and self._map_pending is not None
-            and self._map_pending.get('operation') == 'stop_mapping'
-            and self._map_pending.get('stage') == 'SaveCartoMap'
+            and (self._map_pending is None
+                 or (self._map_pending.get('operation') == 'stop_mapping'
+                     and self._map_pending.get('stage') == 'SaveCartoMap'))
             and not any(w.is_alive() and w.name == 'kuavo-map-operation' for w in self._workers)
             and not self._task and not self._uncertain and self._preparation is None)
         recovering_delete = (action == 'delete_map' and self._map_pending is not None
