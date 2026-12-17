@@ -135,11 +135,12 @@ class NetworkRateTracker:
         with self._lock:
             self._prev = None
 
-    def snapshot(self) -> dict[str, Any]:
+    def snapshot(self, *, advance: bool = True) -> dict[str, Any]:
         try:
             raw = self._reader()
         except Exception:
-            self.reset()
+            if advance:
+                self.reset()
             return {"scope": "driver_network_namespace", "available": False, "status": "unavailable", "interfaces": {}, "default_ipv4_routes": []}
         now = self._monotonic()
         with self._lock:
@@ -157,7 +158,8 @@ class NetworkRateTracker:
                     b, a = (old.get(f"{d}_bytes") if ok else None), item.get(f"{d}_bytes")
                     item[f"{d}_rate_bps"] = 8.0 * (a - b) / dt if isinstance(b, int) and isinstance(a, int) and 0 <= b <= a else None
                 enriched[name] = item
-            self._prev = (now, cur) if raw.get("available") else None
+            if advance:
+                self._prev = (now, cur) if raw.get("available") else None
 
         route = (raw.get("default_ipv4_routes") or [{}])[0]
         primary = route.get("interface") or next(
@@ -357,7 +359,7 @@ class M20CommStatusPlugin:
         if timer is not None:
             self._robot.destroy_timer(timer)
 
-    def _collect(self, tracker: NetworkRateTracker) -> dict[str, Any]:
+    def _collect(self, tracker: NetworkRateTracker, *, advance: bool = True) -> dict[str, Any]:
         now = self._monotonic()
         raw_streams = getattr(self._nodes, "streams", None)
         topics = {str(k): v["robot_topic"] for k, v in (raw_streams.items() if isinstance(raw_streams, dict) else ())
@@ -401,7 +403,7 @@ class M20CommStatusPlugin:
             "tcp": {"status": "unknown", "connected": False}, "udp": {"status": "unknown", "send_count": 0, "error_count": 0},
         }
         return summarize_comm_status(
-            tracker.snapshot(), native_comm, dds_streams, core_errors,
+            tracker.snapshot(advance=advance), native_comm, dds_streams, core_errors,
             ros_graph=ros_graph, stale_after_s=self._stale_s,
             core_worker_alive=alive if isinstance(alive, bool) else None,
         )
@@ -431,7 +433,7 @@ class M20CommStatusPlugin:
         if action in ("query", self.PREFIX):
             return self._collect(self._query_net)
         if action == "info":
-            snap = self._collect(self._query_net)
+            snap = self._collect(self._query_net, advance=False)
             with self._lock:
                 st, pub, err = ("ready" if self._state == "idle" else self._state), self._published, self._last_err
             return {

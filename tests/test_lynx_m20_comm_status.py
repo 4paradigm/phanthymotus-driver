@@ -74,6 +74,14 @@ class CommStatusTests(unittest.TestCase):
                 client.request(100, 100)
         self.assertEqual((False, 1), (client.comm_snapshot()["tcp"]["connected"], client.comm_snapshot()["tcp"]["disconnect_count"]))
 
+        # Expired deadline raises TimeoutError cleanly without passing 0.0 (non-blocking) to settimeout.
+        expired_tcp = Mock()
+        with patch.object(protocol.socket, "create_connection", return_value=expired_tcp), \
+                patch.object(protocol.time, "monotonic", side_effect=[100.0, 102.0]):
+            with self.assertRaises(TimeoutError):
+                client.request(100, 100)
+        self.assertFalse(any(c.args == (0.0,) for c in expired_tcp.settimeout.call_args_list))
+
         fake_udp = Mock()
         with patch.object(protocol.socket, "socket", return_value=fake_udp):
             client.send_velocity(25, {"X": 0.0, "Y": 0.0, "Yaw": 0.0})
@@ -178,6 +186,7 @@ class CommStatusTests(unittest.TestCase):
             info = bundle.dispatch("comm_status", {"action": "info"})
             self.assertEqual(("ready", 1, 1), (info["state"], info["ros_topic_count"], info["ros_node_count"]))
             self.assertEqual([(False, False)], lock_checks)
+            self.assertIsNone(plugin._query_net._prev)
 
             pub = core.create_publisher.return_value
             tick()

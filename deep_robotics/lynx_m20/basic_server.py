@@ -129,10 +129,16 @@ class BasicServerClient:
             try:
                 self._connect_tcp()
                 message_id = self._next_id()
-                self._tcp.settimeout(max(0.0, deadline - time.monotonic()))
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("basic_server TCP 响应超时")
+                self._tcp.settimeout(remaining)
                 self._tcp.sendall(encode_frame(message_id, message_type, command, items))
-                while time.monotonic() < deadline:
-                    self._tcp.settimeout(max(0.0, deadline - time.monotonic()))
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError("basic_server TCP 响应超时")
+                    self._tcp.settimeout(remaining)
                     frames = self._decoder.feed(self._tcp.recv(65536))
                     for _, payload in frames:
                         self._remember(payload)
@@ -140,7 +146,6 @@ class BasicServerClient:
                         body = payload.get("PatrolDevice", {})
                         if received_id == message_id and body.get("Type") == int(message_type) and body.get("Command") == int(command):
                             return payload
-                raise TimeoutError("basic_server TCP 响应超时")
             except (OSError, ValueError):
                 self._close_tcp()
                 raise
