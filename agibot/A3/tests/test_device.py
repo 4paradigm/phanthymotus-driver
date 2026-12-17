@@ -252,6 +252,9 @@ FULL_PLUGINS = {
     "resources": {"enabled": True}, "face_play": {"enabled": True},
     "controlled_spatial": {"enabled": True}, "spatial_map": {"enabled": True},
     "auto_charging": {"enabled": True},
+    "handover": {"enabled": True,
+                 "present_pose": {"right": [0.0] * 7 + [-0.3, -0.2, 0.0, 0.8, 0.0, 0.1, 0.0],
+                                  "left": []}},
 }
 
 
@@ -3047,6 +3050,157 @@ class RpcDispatchTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             hand.dispatch("send", {"left": [0], "hand_type": "RobotHand"})
 
+    # -- arm hold / handover --
+
+    ARM_NAMES = [*device.ARM_JOINTS["left"], *device.ARM_JOINTS["right"]]
+    HOME = [0.0] * 14
+
+    def _arm_feedback(self, values=None):
+        self.nodes._joint_cache["arm_state"] = {"name": list(self.ARM_NAMES),
+                                                "position": list(values or self.HOME)}
+        self.nodes._joint_received["arm_state"] = time.monotonic()
+
+    def _fast_streams(self):
+        for plugin in ("arm_control", "hand_control"):
+            stream = find_plugin(self.plugins, plugin).held.stream
+            patcher = patch.multiple(stream, PERIOD_S=0.002, GATE_PERIOD_S=0.01)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+            self.addCleanup(find_plugin(self.plugins, plugin).stop)
+
+    def _last_arm_frame(self):
+        msg = self.nodes.arm_command_pub.published[-1]
+        return dict(zip(msg.name, msg.position))
+
+    def test_arm_hold_streams_until_release(self):
+        self._fast_streams()
+        arm = find_plugin(self.plugins, "arm_control")
+        result = arm.dispatch("send", {"right": [0.0] * 7, "hold": True})
+        self.assertEqual((result["state"], result["holding"]), ("holding", ["right"]))
+        published = self.nodes.arm_command_pub.published
+        self._wait_until(lambda: len(published) > 20)
+        self.assertEqual(arm.dispatch("info", {})["holders"], {"right": "arm_control"})
+        released = arm.dispatch("release", {})
+        self.assertEqual((released["holding"], released["hold_ended"]), ([], "released"))
+        time.sleep(0.02)
+        count = len(published)
+        time.sleep(0.03)
+        self.assertEqual(len(published), count)
+
+    def _handover(self):
+        self._fast_streams()
+        handover = find_plugin(self.plugins, "handover")
+        self.addCleanup(handover.stop)
+        handover.ARM_STEP_S, handover.arm_speed = 0.001, 1000.0
+        handover.POLL_S, handover.min_wait_s, handover.settle_s = 0.005, 0.02, 0.02
+        handover.give_wait_s = 0.01
+        self._arm_feedback()
+        self._o10_feedback()
+        self.nodes._joint_received["hand_state"] = time.monotonic()
+        return handover
+
+    def _set_right_bends(self, value):
+        state = self.nodes._joint_cache["hand_state"]
+        state["position"] = [value if n.startswith("right_") and "bent" in n else p
+                             for n, p in zip(state["name"], state["position"])]
+        self.nodes._joint_received["hand_state"] = time.monotonic()
+
+    def test_handover_present_without_pose_is_rejected(self):
+        handover = self._handover()
+        result = handover.dispatch("present", {"side": "left"})
+        self.assertEqual((result["state"], result["code"]), ("rejected", "PRESENT_POSE_NOT_CONFIGURED"))
+        self.assertIn("present_pose.left", result["reason"])
+        self.assertEqual(self.nodes.arm_command_pub.published, [])
+        self.assertEqual(self.nodes.hand_command_pub.published, [])
+        self.assertEqual(handover.dispatch("info", {})["phase"], "idle")
+
+    def test_handover_present_holds_arm_pose_and_open_hand(self):
+        handover = self._handover()
+        result = handover.dispatch("present", {})
+        self.assertEqual((result["state"], result["side"]), ("presented", "right"))
+        pose = FULL_PLUGINS["handover"]["present_pose"]["right"]
+        self.assertEqual(self._last_arm_frame(), dict(zip(self.ARM_NAMES, pose)))
+        frame = self._last_hand_frame()
+        self.assertEqual([frame[n] for n in self.O10_NAMES[10:]], list(device.O10_HAND_POSES["right"]["open"]))
+        info = handover.dispatch("info", {})
+        self.assertEqual(info["arm"]["holders"], {"left": "handover", "right": "handover"})
+        self.assertEqual(info["hands"]["holders"], {"right": "handover"})
+
+    def test_handover_grasp_held_when_bends_stop_short(self):
+        handover = self._handover()
+        handover.dispatch("present", {})
+        self._set_right_bends(2000.0)
+        result = handover.dispatch("grasp", {})
+        self.assertEqual((result["state"], result["held"], result["settled"]), ("grasped", True, True))
+        bends = [n for n in self.O10_NAMES[10:] if "bent" in n]
+        self.assertEqual(sorted(result["blocked"]), sorted(bends))
+        self.assertEqual(result["channels"]["right_index_bent_1"], {"command": 0, "actual": 2000.0, "short_by": 2000.0})
+
+    def test_handover_not_grasped_keeps_the_hand_closed(self):
+        handover = self._handover()
+        handover.dispatch("present", {})
+        self._set_right_bends(50.0)
+        result = handover.dispatch("grasp", {})
+        self.assertEqual((result["state"], result["held"], result["code"]), ("not_grasped", False, "NOT_HELD"))
+        self.assertEqual(result["blocked"], [])
+        # No automatic release: the upper layer decides to present again or give.
+        info = handover.dispatch("info", {})
+        self.assertEqual((info["phase"], info["hands"]["holders"]), ("not_grasped", {"right": "handover"}))
+        frame = self._last_hand_frame()
+        self.assertEqual([frame[n] for n in self.O10_NAMES[10:]], list(device.O10_HAND_POSES["right"]["close"]))
+
+    def test_handover_grasp_compares_with_empty_hand_reference(self):
+        # An empty O10Hand does not close all the way to the command; with the
+        # empty-hand stop positions configured, stopping there is not a grasp.
+        handover = self._handover()
+        handover.empty_close = {n: 2300.0 for n in self.O10_NAMES[10:] if "bent" in n}
+        handover.dispatch("present", {})
+        self._set_right_bends(2250.0)
+        result = handover.dispatch("grasp", {})
+        self.assertEqual((result["reference"], result["held"]), ("empty_close", False))
+        self._set_right_bends(2900.0)
+        self.assertTrue(handover.dispatch("grasp", {})["held"])
+
+    def test_handover_give_opens_returns_arm_and_releases(self):
+        handover = self._handover()
+        handover.dispatch("present", {})
+        self._set_right_bends(2000.0)
+        handover.dispatch("grasp", {})
+        opened_before = len(self.nodes.hand_command_pub.published)
+        result = handover.dispatch("give", {})
+        self.assertEqual((result["state"], result["arm_returned"]), ("given", True))
+        opens = [dict(zip(m.name, m.position)) for m in self.nodes.hand_command_pub.published[opened_before:]]
+        self.assertEqual([opens[0][n] for n in self.O10_NAMES[10:]], list(device.O10_HAND_POSES["right"]["open"]))
+        self.assertEqual(self._last_arm_frame(), dict(zip(self.ARM_NAMES, self.HOME)))
+        info = handover.dispatch("info", {})
+        self.assertEqual((info["phase"], info["arm"]["holding"], info["hands"]["holding"]), ("idle", [], []))
+        self.assertEqual(info["arm"]["hold_ended"], "given")
+
+    def test_handover_stop_releases_holds(self):
+        handover = self._handover()
+        handover.dispatch("present", {})
+        self.assertEqual(handover.dispatch("stop", {}), {"state": "idle"})
+        arm = find_plugin(self.plugins, "arm_control").held.stream
+        hand = find_plugin(self.plugins, "hand_control").held.stream
+        self.assertEqual((arm.ended, hand.ended), ("card_stopped", "card_stopped"))
+        self.assertFalse(arm.snapshot()[1] or hand.snapshot()[1])
+        self.assertEqual(handover.dispatch("info", {})["phase"], "idle")
+
+    def test_other_cards_stop_keeps_the_handover_holds(self):
+        handover = self._handover()
+        handover.dispatch("present", {})
+        find_plugin(self.plugins, "hand_control").dispatch("stop", {})
+        find_plugin(self.plugins, "arm_control").dispatch("stop", {})
+        info = handover.dispatch("info", {})
+        self.assertEqual(info["hands"]["holders"], {"right": "handover"})
+        self.assertEqual(info["arm"]["holding"], ["left", "right"])
+
+    def test_handover_grasp_requires_present(self):
+        handover = self._handover()
+        self.assertEqual(handover.dispatch("grasp", {})["code"], "NOT_PRESENTED")
+        self.assertEqual(handover.dispatch("give", {})["code"], "NOT_PRESENTED")
+        self.assertEqual(self.nodes.hand_command_pub.published, [])
+
     def test_readable_hand_and_head_actions(self):
         hand = find_plugin(self.plugins, "hand_control").get_tool()
         head = find_plugin(self.plugins, "head_control").get_tool()
@@ -3610,6 +3764,7 @@ class RpcDispatchTests(unittest.TestCase):
             "mc_mode": ["base", "leg", "arm_l", "arm_r", "hand_l", "hand_r", "waist", "head"],
             "arm_control": ["arm_l", "arm_r"],
             "hand_control": ["hand_l", "hand_r"],
+            "handover": ["arm_l", "arm_r", "hand_l", "hand_r"],
             "head_control": "head",
             "waist_control": "waist",
             "motion_play": ["base", "arm_l", "arm_r", "hand_l", "hand_r", "waist", "head"],
