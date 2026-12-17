@@ -156,6 +156,7 @@ class RelativeController:
     POSITION_TOLERANCE = .08
     CORRECTION_SETTLE_DISTANCE = .06
     ANGLE_TOLERANCE = math.radians(5)
+    CORRECTION_SETTLE_ANGLE = math.radians(3.75)
     SETTLE_SECONDS = .5
     STOP_SPEED = .05
     STOP_YAW_RATE = .05
@@ -183,6 +184,8 @@ class RelativeController:
         self.settle_since = None
         self.position_settling = False
         self.position_correction = False
+        self.angle_settling = False
+        self.angle_correction = False
         self.turn_speed_floor = min_yaw_speed
         self.turn_speed_changed_at = now
         self.best = float('inf')
@@ -209,18 +212,20 @@ class RelativeController:
     def step(self, pose, now):
         ex, ey, ea, distance = self.update_error(pose)
         if self.phase == 'rotate':
-            settling_error = None
-            if abs(ea) <= self.ANGLE_TOLERANCE:
-                settling_error = ('Rotation settling timed out: angle within tolerance, '
-                                  f'speed={pose["speed"]:.3f} m/s, '
-                                  f'angular_speed={pose["angular_speed"]:.3f} rad/s')
-            self._progress(.2 * abs(ea), now, settling_error)
-            if abs(ea) <= self.ANGLE_TOLERANCE:
+            settle_angle = self.CORRECTION_SETTLE_ANGLE if self.angle_correction else self.ANGLE_TOLERANCE
+            if abs(ea) <= settle_angle:
+                self.angle_settling = True
+            self._progress(.2 * abs(ea), now, 'Rotation did not settle' if self.angle_settling else None)
+            if self.angle_settling:
                 self.turn_speed_floor = self.min_yaw_speed
                 self.turn_speed_changed_at = now
-                if self._settled(pose, now):
+                if not self._settled(pose, now):
+                    return (0., 0., 0.), False
+                if abs(ea) <= self.ANGLE_TOLERANCE:
                     self._transition('translate', now)
-                return (0., 0., 0.), False
+                    return (0., 0., 0.), False
+                self.angle_settling = False
+                self.angle_correction = True
             self.settle_since = None
             if now - max(self.progress_time, self.turn_speed_changed_at) >= self.TURN_PROGRESS_WINDOW:
                 self.turn_speed_floor = min(self.yaw_speed, self.turn_speed_floor + self.TURN_SPEED_INCREMENT)
@@ -272,6 +277,8 @@ class RelativeController:
         self.settle_since = None
         self.position_settling = False
         self.position_correction = False
+        self.angle_settling = False
+        self.angle_correction = False
         self.turn_speed_floor = self.min_yaw_speed
         self.turn_speed_changed_at = now
         self.best, self.progress_time = float('inf'), now

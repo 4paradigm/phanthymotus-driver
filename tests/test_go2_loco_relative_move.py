@@ -122,6 +122,26 @@ class TestContract(unittest.TestCase):
 
 
 class TestMotion(unittest.TestCase):
+    def test_turn_boundary_crossing_waits_for_stop_before_correcting(self):
+        initial = dict(x=0., y=0., yaw=0., odom_yaw=0.)
+        target = dict(x=0., y=0., yaw=math.radians(30))
+        controller = RelativeController(initial, target, .2, .4, 0.)
+
+        def step(angle, angular_speed, now):
+            pose = dict(x=0., y=0., yaw=math.radians(angle),
+                        speed=0., angular_speed=angular_speed, odom_stamp=now)
+            return controller.step(pose, now)
+
+        self.assertEqual(step(25.8, .07, 3.85), ((0., 0., 0.), False))
+        self.assertEqual(step(24.8, .06, 4.05), ((0., 0., 0.), False))
+        self.assertEqual(step(24.8, .02, 4.15), ((0., 0., 0.), False))
+        self.assertEqual(step(24.8, .02, 4.75), ((0., 0., .3), False))
+        self.assertEqual(step(25.8, .06, 4.95), ((0., 0., .3), False))
+        self.assertEqual(step(26.5, .06, 5.15), ((0., 0., 0.), False))
+        self.assertEqual(step(25.4, .02, 5.25), ((0., 0., 0.), False))
+        self.assertEqual(step(25.4, .02, 5.85), ((0., 0., 0.), False))
+        self.assertEqual(controller.phase, "translate")
+
     def test_stalled_turn_increases_speed_within_configured_cap(self):
         initial = dict(x=0., y=0., yaw=0., odom_yaw=0.)
         for direction in (1, -1):
