@@ -191,7 +191,10 @@ Sobel 边缘抑制和最近邻上采样均由众擎节点完成。使用 `depth`
 文档 7.2 节启动该深度图节点。
 点云默认转发 `cloud/slam`。Odin2 的 `cloud/raw` 虽然数据稳定，但处于
 传感器坐标系，设备安装俯角会直接体现在画面中；仅做 z 取反不能消除该倾斜。
-`cloud/slam` 是重力对齐的 odom 标准坐标系，适合作为监控页默认源；仍可用
+`cloud/slam` 是重力对齐的 odom 标准坐标系，适合作为监控页默认源。
+
+**camera_pointcloud 状态**　两种模式都通过 `state` 表示生命周期。成功启动后为 `running`，停止后为 `idle`。通过 `data_state` 判断是否出帧，首帧前为 `waiting`，数据正常为 `running`，超时为 `stale`，停止后为 `idle`。
+
 **新版默认模式 fusion** 直接订阅 `topics.vision_cloud_raw` 与 `topics.vision_camera_raw`，按时间戳选取最近图像（默认容差 40 ms），使用与图像尺寸匹配的 FishPoly 标定和 Tcl_0 外参生成 XYZRGB。每隔 3 个像素采样，保留 raw 的时间戳和坐标系。原生输出是融合结果，不能与厂家 depth_cloud 逐字节比较。画布仍只显示 XYZ 高度色。status 增加 mode、image_topic、sync_delta_ms 和 fusion_error。支持 RGB8、BGR8、RGBA8、BGRA8。
 
 融合模式在首对数据到达时启动容器内的独立 Python 子进程，不需要额外服务。父进程保留 ROS 订阅、时间配对和发布，子进程复用标定与投影表。一次仅处理一对输入，忙时仅保留最新待处理帧。停止时中断通信并回收子进程。子进程意外退出后，后续帧会在约一秒退避后触发重建。

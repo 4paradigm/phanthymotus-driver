@@ -3100,7 +3100,7 @@ class DevicePluginContractTests(unittest.TestCase):
         self.assertEqual("running", health["state"])
         self.assertFalse(health["stale"])
 
-    def _fusion_fixture(self, web=False):
+    def _fusion_fixture(self, web=False, deployed=False):
         import camera_pointcloud as camera
 
         folder = tempfile.TemporaryDirectory()
@@ -3115,8 +3115,18 @@ cam_0: {image_width: 126, image_height: 126, cam_model: FishPoly}
 """)
         opts = {"mode": "fusion", "calibration": str(path),
                 "web": {"enabled": web, "port": 0}}
-        config = dict(CONFIG, plugins={"camera_pointcloud": opts})
-        plugin = camera.CameraPointCloudPlugin(config, "robot", self.ros)
+        if deployed:
+            config = yaml.safe_load((ROOT / "config.yaml").read_text())
+            settings = config["plugins"]["camera_pointcloud"]
+            self.assertEqual("fusion", settings["mode"])
+            self.assertEqual("/etc/odin2/calib.yaml", settings["calibration"])
+            # Simulate the container bind mount in a private temporary directory.
+            settings["calibration"] = str(path)
+            settings["web"]["enabled"] = False
+        else:
+            config = dict(CONFIG, plugins={"camera_pointcloud": opts})
+        with mock.patch.dict(os.environ, {"T800_CAMERA_POINTCLOUD_MODE": ""}):
+            plugin = camera.CameraPointCloudPlugin(config, "robot", self.ros)
         self.addCleanup(plugin.stop)
         plugin.start()
         ns = types.SimpleNamespace
@@ -3173,7 +3183,8 @@ cam_0: {image_width: 126, image_height: 126, cam_model: FishPoly}
         old_child = plugin._child
         status = plugin.dispatch("start", {})
         self.assertIsNone(status["fusion_error"])
-        self.assertEqual("waiting", status["state"])
+        self.assertEqual("running", status["state"])
+        self.assertEqual("waiting", status["data_state"])
         self.assertTrue(old_child.cancelled)
         self.assertEqual(2, len(plugin._sub_node.subscriptions))
         self.assertIsNot(old_cloud, plugin._subscription)
@@ -3192,7 +3203,7 @@ cam_0: {image_width: 126, image_height: 126, cam_model: FishPoly}
             deadline = time.monotonic() + 3
             while not plugin._frames and time.monotonic() < deadline:
                 time.sleep(0.01)
-        self.assertEqual("running", plugin.dispatch("status", {})["state"])
+        self.assertEqual("running", plugin.dispatch("status", {})["data_state"])
         self.assertEqual(1, len(plugin._native_color_cloud_pub.messages))
         self.assertEqual(1, len(plugin._color_cloud_pub.messages))
 
@@ -3245,7 +3256,7 @@ cam_0: {image_width: 126, image_height: 126, cam_model: FishPoly}
         old_image(image)
         plugin._subscription.callback(cloud)
         self.assertEqual(0, len(plugin._images))
-        self.assertEqual("waiting", plugin.dispatch("status", {})["state"])
+        self.assertEqual("waiting", plugin.dispatch("status", {})["data_state"])
         self.assertEqual(2, len(plugin._sub_node.subscriptions))
 
     def test_fusion_restart_during_worker_conversion(self):
@@ -3276,7 +3287,7 @@ cam_0: {image_width: 126, image_height: 126, cam_model: FishPoly}
             workers[0].join(2)
             self.assertFalse(workers[0].is_alive())
             publish.assert_called_once()
-            self.assertEqual("waiting", plugin.dispatch("status", {})["state"])
+            self.assertEqual("waiting", plugin.dispatch("status", {})["data_state"])
             self.assertEqual([], plugin._native_color_cloud_pub.messages)
             self.assertEqual([], plugin._color_cloud_pub.messages)
             self.assertIsNone(plugin.dispatch("status", {})["fusion_error"])
@@ -3327,8 +3338,16 @@ cam_0: {image_width: 126, image_height: 126, cam_model: FishPoly}
         self.assertEqual(0, process.wait(timeout=2))
 
     def test_fusion_missing_calibration_reports_error_without_fallback(self):
-        plugin, cloud, image = self._fusion_fixture()
+        self._check_invalid_mount(directory=False)
+
+    def test_fusion_calibration_mounted_as_directory_reports_error(self):
+        self._check_invalid_mount(directory=True)
+
+    def _check_invalid_mount(self, directory):
+        plugin, cloud, image = self._fusion_fixture(deployed=True)
         plugin._calibration.unlink()
+        if directory:
+            plugin._calibration.mkdir()
         plugin._subscription.callback(cloud)
         plugin._image_subscription.callback(image)
         deadline = time.monotonic() + 2
@@ -3337,8 +3356,10 @@ cam_0: {image_width: 126, image_height: 126, cam_model: FishPoly}
             if status["fusion_error"]:
                 break
             time.sleep(0.01)
-        self.assertIn("calib.yaml", status["fusion_error"])
-        self.assertEqual("waiting", status["state"])
+        self.assertIn(str(plugin._calibration), status["fusion_error"])
+        self.assertIn("[Errno 21]" if directory else "[Errno 2]", status["fusion_error"])
+        self.assertEqual("running", status["state"])
+        self.assertEqual("waiting", status["data_state"])
         self.assertEqual([], plugin._native_color_cloud_pub.messages)
         self.assertEqual([], plugin._color_cloud_pub.messages)
 
@@ -3426,7 +3447,9 @@ cam_0: {image_width: 126, image_height: 126, cam_model: FishPoly}
 
         plugin = CameraPointCloudPlugin(CONFIG, "robot", self.ros)
         args = {"_tool_name": "camera_pointcloud"}
-        self.assertEqual("waiting", plugin.dispatch("start", args)["state"])
+        status = plugin.dispatch("start", args)
+        self.assertEqual("running", status["state"])
+        self.assertEqual("waiting", status["data_state"])
         self.assertEqual("/manifold/ODIN2/device0/depth_cloud", plugin._subscription.topic)
         topic_out = [{"topic": "/robot/vision/camera_pointcloud", "format": "sensor/pointcloud"}]
         self.assertEqual(topic_out, plugin.get_tool()["topic_out"])
@@ -3457,13 +3480,21 @@ cam_0: {image_width: 126, image_height: 126, cam_model: FishPoly}
             struct.pack("<II6f", 12, 2, 1.0, 2.0, -3.0, 4.0, 2.0, 5.0),
             bytes(plugin._color_cloud_pub.messages[-1].data),
         )
-        self.assertEqual("running", plugin.dispatch("status", args)["state"])
+        status = plugin.dispatch("status", args)
+        self.assertEqual("running", status["state"])
+        self.assertEqual("running", status["data_state"])
         with mock.patch.object(self.device.time, "monotonic", return_value=time.monotonic() + 10):
-            self.assertEqual("stale", plugin.dispatch("status", args)["state"])
-        self.assertEqual("idle", plugin.dispatch("stop", args)["state"])
+            status = plugin.dispatch("status", args)
+            self.assertEqual("running", status["state"])
+            self.assertEqual("stale", status["data_state"])
+        status = plugin.dispatch("stop", args)
+        self.assertEqual("idle", status["state"])
+        self.assertEqual("idle", status["data_state"])
         plugin._on_cloud(msg)
         self.assertEqual(1, len(plugin._color_cloud_pub.messages))
-        self.assertEqual("waiting", plugin.dispatch("start", args)["state"])
+        status = plugin.dispatch("start", args)
+        self.assertEqual("running", status["state"])
+        self.assertEqual("waiting", status["data_state"])
         self.assertEqual(1, len(plugin._sub_node.subscriptions))
         self.assertEqual(2, len(plugin._pub_node.publishers))
 
@@ -3514,7 +3545,7 @@ cam_0: {image_width: 126, image_height: 126, cam_model: FishPoly}
         # Force the lifecycle change during conversion, before either publish.
         def restart_during_conversion():
             plugin.stop()
-            self.assertEqual("waiting", plugin.dispatch("start", {})["state"])
+            self.assertEqual("running", plugin.dispatch("start", {})["state"])
             return make_preview()
 
         with mock.patch.object(camera, "UInt8MultiArray", side_effect=restart_during_conversion) as build:
@@ -3524,7 +3555,7 @@ cam_0: {image_width: 126, image_height: 126, cam_model: FishPoly}
         self.assertEqual([], plugin._native_color_cloud_pub.messages)
         self.assertEqual([], plugin._color_cloud_pub.messages)
         status = plugin.dispatch("status", {})
-        self.assertEqual("waiting", status["state"])
+        self.assertEqual("waiting", status["data_state"])
         self.assertIsNone(status["age_sec"])
         self.assertEqual(0, status["frames"])
 

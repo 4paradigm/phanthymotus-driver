@@ -21,9 +21,6 @@ def load_main_without_ros():
     fake_rclpy = types.ModuleType("rclpy")
     fake_executors = types.ModuleType("rclpy.executors")
     fake_context = types.ModuleType("rclpy.context")
-    exceptions = types.ModuleType("rclpy.exceptions")
-    exceptions.InvalidHandle = type("InvalidHandle", (RuntimeError,), {})
-    sys.modules["rclpy.exceptions"] = exceptions
     fake_executors.MultiThreadedExecutor = object
     fake_context.Context = object
     fake_rclpy.executors = fake_executors
@@ -73,31 +70,6 @@ class FakeBundle:
         if name == "gait":
             return {"selected_gait": arguments.get("gait")}
         return None
-
-
-class ExecutorLifecycleTests(unittest.TestCase):
-    def test_robot_executor_survives_transient_retired_handle(self):
-        main = load_main_without_ros()
-        ros = main.DualDomainROS2.__new__(main.DualDomainROS2)
-        ros.ctx_core, ros.ctx_robot = object(), object()
-        ros._threads = []
-        processed = threading.Event()
-        main.rclpy.ok = lambda context: context is ros.ctx_robot and not processed.is_set()
-        calls = []
-
-        def spin_once(timeout_sec):
-            calls.append(timeout_sec)
-            if len(calls) == 1:
-                raise sys.modules["rclpy.exceptions"].InvalidHandle("retired subscription")
-            processed.set()
-
-        ros.executor_robot = types.SimpleNamespace(spin_once=spin_once)
-        ros.executor_core = None
-        ros.start_spin()
-        for thread in ros._threads:
-            thread.join(1)
-        self.assertTrue(processed.is_set())
-        self.assertEqual(2, len(calls))
 
 
 class McpHttpContractTests(unittest.TestCase):

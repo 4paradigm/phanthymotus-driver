@@ -351,18 +351,19 @@ class CameraPointCloudPlugin:
         with self._lock:
             age = None if self._updated is None else time.monotonic() - self._updated
             if not self._running:
-                state = "idle"
+                data_state = "idle"
             elif age is None:
-                state = "waiting"
+                data_state = "waiting"
             elif age > self._timeout:
-                state = "stale"
+                data_state = "stale"
             else:
-                state = "running"
+                data_state = "running"
             return {
                 **({"viewer_url": self._viewer.url if self._viewer else None,
                     "viewer_error": self._web_error}
                    if action in ("start", "status", self._NAME) and self._web_options.get("enabled") else {}),
-                "state": state,
+                "state": "running" if self._running else "idle",
+                "data_state": data_state,
                 "age_sec": age,
                 "frames": self._frames,
                 "mode": self._mode,
