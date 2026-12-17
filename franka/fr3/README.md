@@ -32,12 +32,15 @@ the capture card. A photo can be taken from the same source during recording.
 
 The service puts completed files in the persistent
 `/opt/phanthy-motus/data/vision_capture/franka/fr3` directory. The channel
-path in completed results points to the corresponding Core data mount.
+path in completed results points to the corresponding Core data mount. Set
+`PHANTHY_CHANNEL_OUTPUT_DIR` if that mount differs from `/work/resource`.
 
 The FR3 image installs Ubuntu's FFmpeg runtime for libx264 encoding and
 ffprobe validation. The shared ROS base omits these tools. OpenCV's bundled
 libraries do not supply the ffprobe CLI, and the encoder-only wheel used by
-A3 also lacks ffprobe.
+A3 also lacks ffprobe. The earlier ARM64 image comparison measured about
+99 MiB of additional compressed dependencies. FR3 keeps ffprobe so it can
+verify the published file’s codec, dimensions, frame count and duration.
 
 ## PNP Teach
 

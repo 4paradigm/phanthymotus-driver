@@ -16,11 +16,10 @@ import tempfile
 import threading
 import time
 from urllib.parse import urlsplit
-import urllib.request
 from uuid import uuid4
 
 from common.snapshot_archive import (
-    RecordingSlot, build_channel_path, publish_file, terminate_process, write_file_atomic,
+    RecordingSlot, acp_notify, build_channel_path, publish_file, terminate_process, write_file_atomic,
 )
 
 LOG = logging.getLogger(__name__)
@@ -455,14 +454,8 @@ class VisionCapturePlugin:
         if host.hostname in {"phanthy-motus", "localhost", "127.0.0.1", "::1"}:
             # Fleet-local self-signed certs may lack a SAN; verify the mounted CA.
             context.check_hostname = False
-        payload = json.dumps({"action_id": action_id, "status": status, "result": result,
-                              "tool": VisionCapturePlugin.PREFIX, "ts": time.time()}).encode()
-        request = urllib.request.Request(url + "/api/acp/complete", data=payload,
-                                         headers={"Content-Type": "application/json"}, method="POST")
-        with urllib.request.urlopen(request, timeout=3, context=context) as response:
-            reply = json.load(response)
-        if not isinstance(reply, dict) or reply.get("ok") is not True or reply.get("action_id") != action_id:
-            raise RuntimeError("Core did not acknowledge the recording action_id")
+        return acp_notify(action_id, status, result, VisionCapturePlugin.PREFIX,
+                          retries=2, verify_ack=True, url=url, context=context)
 
     def _deliver_terminal(self, action_id, status, result):
         try:
@@ -478,12 +471,10 @@ class VisionCapturePlugin:
                     self._photo.set()
             session = self._recorder.active
             if session is None:
-                state = "stopping" if stop and self._photo is not None else "idle"
-                return {"ok": True, "state": state}
+                return {"ok": True, "state": "idle"}
         result = self._recorder.stop(action_id=session.action_id)
-        with self._lock:
-            if stop and self._photo is not None:
-                result["state"] = "stopping"
+        if stop:
+            result["state"] = "idle"
         return result
 
     def stop(self):

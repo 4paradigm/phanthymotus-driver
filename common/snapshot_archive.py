@@ -85,9 +85,9 @@ def validate_filename(name):
 
 
 def build_channel_path(path, output_dir, *, channel_root=None):
-    """Where the channel layer sees *path*, using an explicit mount when supplied."""
-    root = Path(channel_root if channel_root is not None else
-                os.environ.get("PHANTHY_CHANNEL_OUTPUT_DIR", DEFAULT_CHANNEL_ROOT))
+    """Where the channel layer sees *path*, using the deployment override or the adapter default."""
+    root = Path(os.environ.get("PHANTHY_CHANNEL_OUTPUT_DIR") or
+                (DEFAULT_CHANNEL_ROOT if channel_root is None else channel_root))
     try:
         return str(root / Path(path).relative_to(output_dir))
     except ValueError:
@@ -262,21 +262,23 @@ def write_file_atomic(path, data, *, publish_guard=nullcontext):
 # -- ACP terminal event ---------------------------------------------------------
 
 def acp_notify(action_id, status, result, tool, *, retries=0, verify_ack=False,
-               hostname_whitelist=("localhost", "127.0.0.1")):
+               hostname_whitelist=("localhost", "127.0.0.1"), url=None, context=None):
     """POST one terminal event to Agent Core's ``/api/acp/complete``.
 
     Never raises: a lost callback is logged and reported as False. TLS checks are
     skipped only for https URLs whose host is exactly in *hostname_whitelist*
-    (the local self-signed Core), never by substring.
+    (the local self-signed Core), never by substring. An adapter-supplied
+    *context* is used as-is for the entire delivery, including retries.
     """
-    url = os.environ.get("AGENT_CORE_URL", "https://localhost:15678").rstrip("/")
+    url = (url or os.environ.get("AGENT_CORE_URL", "https://localhost:15678")).rstrip("/")
     payload = json.dumps({"action_id": action_id, "status": status, "result": result,
                           "tool": tool, "ts": time.time()}, default=str).encode()
-    context = ssl.create_default_context()
-    parts = urlsplit(url)
-    if parts.scheme == "https" and parts.hostname in set(hostname_whitelist):
-        context.check_hostname = False
-        context.verify_mode = ssl.CERT_NONE
+    if context is None:
+        context = ssl.create_default_context()
+        parts = urlsplit(url)
+        if parts.scheme == "https" and parts.hostname in hostname_whitelist:
+            context.check_hostname = False
+            context.verify_mode = ssl.CERT_NONE
     failure = None
     for attempt in range(retries + 1):
         if attempt:

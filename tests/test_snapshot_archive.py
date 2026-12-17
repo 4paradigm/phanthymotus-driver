@@ -271,6 +271,14 @@ def test_channel_path_rereads_the_env_on_every_call(tmp_path, monkeypatch):
     assert sa.build_channel_path(path, tmp_path) == "/moved/photos/x.jpg"
 
 
+def test_channel_path_uses_the_adapter_root_as_a_fallback(tmp_path, monkeypatch):
+    path = tmp_path / "photos" / "x.jpg"
+    monkeypatch.delenv("PHANTHY_CHANNEL_OUTPUT_DIR", raising=False)
+    assert sa.build_channel_path(path, tmp_path, channel_root="/adapter") == "/adapter/photos/x.jpg"
+    monkeypatch.setenv("PHANTHY_CHANNEL_OUTPUT_DIR", "/deployment")
+    assert sa.build_channel_path(path, tmp_path, channel_root="/adapter") == "/deployment/photos/x.jpg"
+
+
 def test_channel_path_outside_the_archive_is_returned_unchanged(tmp_path):
     assert sa.build_channel_path("/elsewhere/x.jpg", tmp_path) == "/elsewhere/x.jpg"
 
@@ -665,6 +673,26 @@ def test_stop_cancels_terminates_the_encoder_and_reports_cancelled():
     assert encoder.terminated
     assert events.wait()[1] == "cancelled"
     assert recorder.stop() == {"ok": True, "state": "idle"}
+
+
+def test_stop_for_an_old_action_does_not_cancel_the_current_recording():
+    events, entered = Events(), threading.Event()
+    recorder = slot(events)
+
+    def run(session):
+        entered.set()
+        assert session.cancel_event.wait(3)
+        return {"ok": False, "code": "RECORD_CANCELLED"}
+
+    admitted = recorder.start(run)
+    assert entered.wait(3)
+    try:
+        assert recorder.slot.stop(action_id="previous-take") == {"ok": True, "state": "idle"}
+        assert recorder.slot.active.action_id == admitted["action_id"]
+        assert not recorder.slot.active.cancel_event.is_set()
+    finally:
+        recorder.slot.stop(action_id=admitted["action_id"])
+    assert events.wait()[1] == "cancelled"
 
 
 def test_cancellation_wins_over_a_finished_encode_and_removes_its_file(tmp_path):

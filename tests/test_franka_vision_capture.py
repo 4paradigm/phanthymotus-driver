@@ -12,6 +12,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from common import snapshot_archive as archive
 from franka.fr3 import vision_capture as media
 
 
@@ -248,26 +249,49 @@ def test_tls_keeps_ca_verification_and_checks_ack(monkeypatch):
     import io
     context = SimpleNamespace(check_hostname=True, verify_mode=ssl.CERT_REQUIRED)
     tls = Mock(return_value=context)
-    send = Mock(side_effect=lambda *a, **k: io.BytesIO(b'{"ok":true,"action_id":"take1"}'))
+    ack = b'{"ok":true,"action_id":"take1"}'
+    send = Mock(side_effect=[ConnectionResetError("connection reset"), io.BytesIO(ack)])
     monkeypatch.setenv("AGENT_CORE_URL", "https://phanthy-motus:15678")
     monkeypatch.setenv("AGENT_CORE_CA_CERT", "/cert.pem")
     monkeypatch.setattr(media.ssl, "create_default_context", tls)
-    monkeypatch.setattr(media.urllib.request, "urlopen", send)
-    media.VisionCapturePlugin._notify_core("take1", "cancelled", {})
+    monkeypatch.setattr(archive.urllib.request, "urlopen", send)
+    monkeypatch.setattr(archive.time, "sleep", Mock())
+    assert media.VisionCapturePlugin._notify_core("take1", "cancelled", {})
     tls.assert_called_once_with(cafile="/cert.pem")
     assert context.verify_mode == ssl.CERT_REQUIRED
-    request = send.call_args.args[0]
-    assert request.full_url.endswith("/api/acp/complete")
-    assert json.loads(request.data)["status"] == "cancelled"
-    with pytest.raises(RuntimeError, match="acknowledge"):
-        media.VisionCapturePlugin._notify_core("another-id", "completed", {})
+    assert send.call_count == 2
+    for call in send.call_args_list:
+        request = call.args[0]
+        assert call.kwargs["context"] is context
+        assert request.full_url == "https://phanthy-motus:15678/api/acp/complete"
+        body = json.loads(request.data)
+        assert body["status"] == "cancelled"
+        assert body["action_id"] == "take1"
+
+    send.reset_mock()
+    send.side_effect = lambda *a, **k: io.BytesIO(ack)
+    assert not media.VisionCapturePlugin._notify_core("another-id", "completed", {})
+    assert send.call_count == 3
 
 
-def test_media_path_resolves_to_the_core_data_mount(monkeypatch):
-    monkeypatch.setenv("PHANTHY_CHANNEL_OUTPUT_DIR", "/unrelated")
+def test_stop_disables_capture_while_the_photo_drains(capture):
+    card, _, _ = capture
+    photo = threading.Event()
+    card._photo = photo
+    assert card.stop() == {"ok": True, "state": "idle"}
+    assert photo.is_set()
+    assert card.dispatch("info", {})["state"] == "idle"
+
+
+@pytest.mark.parametrize("root", [None, "/custom/core-data"])
+def test_media_path_resolves_to_the_core_data_mount(monkeypatch, root):
+    monkeypatch.delenv("PHANTHY_CHANNEL_OUTPUT_DIR", raising=False)
+    if root is not None:
+        monkeypatch.setenv("PHANTHY_CHANNEL_OUTPUT_DIR", root)
+    expected_root = root or "/work/resource"
     source = media.Source("wrist", "RGB", "/rgb", "wrist_optical", object(), 15)
     for folder, name, kind in (("photos", "test.jpg", "photo"), ("videos", "test.mp4", "video")):
         path = media.DEFAULT_OUTPUT / folder / name
         result = media.VisionCapturePlugin._media(path, source, kind, "test")
         assert result["file_path"] == str(path)
-        assert result["channel_reply_path"] == f"/work/resource/vision_capture/franka/fr3/{folder}/{name}"
+        assert result["channel_reply_path"] == f"{expected_root}/vision_capture/franka/fr3/{folder}/{name}"
