@@ -339,6 +339,12 @@ def build_plugins(config, namespace, device):
         device._base_servo = servo
         plugins.append(servo)
 
+    if on("base_move"):
+        from base_move import BaseMovePlugin
+        mover = BaseMovePlugin(device, enabled["base_move"], device._executor)
+        device._base_move = mover
+        plugins.append(mover)
+
     if on("base_drive"):
         cfg = enabled["base_drive"]
         schema = _action_schema(

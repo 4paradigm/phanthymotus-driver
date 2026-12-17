@@ -17,6 +17,7 @@ required for discovery.
 - Sensors: `joints`/`model`, compact `robot_state`, `battery`, `imu`, `odom`,
   `laser_scan` point cloud, lazy `camera_color`, and lazy `camera_depth`.
 - Actuators: `base_drive`, `arm_control`, `gripper`, `lifting`, and `head`.
+- Off by default: `base_move` (set-distance moves and turns; measured on hardware, see below).
 - Audio: `mic` publishes `audio/pcm-16k` from the host PulseAudio source;
   `speaker` plays a canvas-connected `audio/pcm-16k` stream through its sink.
 - Media: `vision_capture` takes JPEG photos, records silent MP4 clips, and lists or deletes saved files.
@@ -358,6 +359,147 @@ New captures are refused with `STORAGE_FULL` once saved media reach
 `max_total_mb` (2048 MB by default) or the data mount has less than
 `min_free_mb` (1024 MB) free; delete files to make room.
 
+## Set-distance moves and turns: base_move
+
+`base_move` drives a set distance or turns a set angle, for example to close
+the last half metre to a table, back out of a narrow spot, or square up the
+base before a pick. Each command is one goal to the vendor Nav2 behavior
+server already running on the robot, followed by a slow fine correction the
+card drives itself (below). It does not launch Nav2, change its parameters, or
+need a loaded map.
+
+- `move_by(distance_m, speed_mps)`: `+` forward via `/drive_on_heading`, `-`
+  backward via `/backup`. 0.02–2.0 m; speed defaults to 0.15 m/s and is at most
+  0.3 m/s and never above `base_drive.max_linear_mps`. No sideways moves:
+  Humble `DriveOnHeading` accepts x only.
+- `rotate(angle_deg)`: `+` left (counter-clockwise), `-` right, 1–360° via
+  `/spin`. Humble `Spin` takes no speed; the vendor `behavior_server`
+  `max_rotational_vel` sets it (1.0 rad/s ≈ 57°/s on the robot checked; vendor
+  Nav2 also turns at up to 1.0 rad/s while navigating). The card reads that
+  parameter and refuses to rotate if it is above `max_spin_deg_s` (60°/s);
+  it never changes it. This cap is separate from the 45°/s
+  `base_drive.max_angular_deg_s` for manual turns.
+- `cancel`: cancel the goal, including one still being accepted. `x-hooks`
+  map motion interrupts to `cancel`. `stop` also releases the card's ROS node
+  once Nav2 has ended the goal.
+- `start`: create the card's ROS node and check that `behavior_server` is
+  active and the three action servers are present.
+- `info`: report limits, the vendor spin speed and the last result; after
+  `start` it repeats the Nav2 check live (`nav2.ok`, state `unavailable` on
+  failure). Before `start` it reports `nav2.checked: false`.
+
+Before a goal the card requires fresh robot state, an active
+`movebase3_drive_controller` and fresh `/odom`. Nav2 stops on distance or angle
+reached, on its own local-costmap collision check, or when the goal's time
+allowance (expected time × 2 + 5 s, at most 60 s) runs out; the driver
+also cancels 10 s after that. If Nav2 does not accept a goal within
+`accept_timeout_s` (10 s), or gives no terminal result `result_grace_s` (10 s)
+after the driver's cancel, the action ends as `error` with
+`base_stop_confirmed: false` and the chassis is released; a goal accepted
+after that is cancelled at once. The `x-completion` timeout given to Agent Core
+covers this slowest path (60 + 10 + 10 s, 3 s settling, two correction
+passes of at most 8 + 3 + 0.5 s, 5 s margin = 111 s). Nav2's terminal status is the completion sent to
+Agent Core: succeeded → `completed`, cancelled → `cancelled`, aborted →
+`error` (obstacle ahead, time allowance exceeded or lost odometry; Humble
+gives no reason, see the `behavior_server` log). Each result reports Nav2's
+own distance or angle travelled at its terminal status and the `/odom`
+displacement (along/lateral in metres, or heading change in degrees within
+±180°) from the start to where the base stopped. The base keeps coasting after
+Nav2 ends the goal, so the card holds the chassis (`active.state: settling`;
+`cancel` then answers `settling`) until `/odom` has been still for
+`settle_still_s` (0.3 s), at most `settle_timeout_s` (3 s), and reports
+`settled: true` or `false`.
+
+Fine correction: after a goal Nav2 reports as reached and a settled base, if
+`/odom` shows the base past the target by more than `trim_tolerance_m` (1 cm)
+or `trim_tolerance_deg` (1.5°), the card creeps back at `trim_speed_mps`
+(0.03 m/s) or `trim_speed_deg_s` (8°/s), closed loop on `/odom`, and releases
+the command `trim_lead_s` (0.35 s) of measured motion early because the base
+keeps coasting that long. The creep uses the device's streamed-velocity route,
+as `base_servo` does: `servo_prepare` checks fresh robot state, an active
+`movebase3_drive_controller` and its `cmd_vel_timeout` (at most 0.5 s, so the
+base stops by itself if the card stops sending), and `servo_publish` re-checks
+state and controller on every nonzero command. The loop needs `/odom` younger
+than 0.2 s (6 mm at the creep speed). Each pass ends with zero velocity
+(`base_drive.stop_repetitions`); the card waits to settle again and repeats at
+most `trim_passes` (2) times, each pass at most `trim_pass_timeout_s` (8 s).
+Only an overshoot is corrected, so the base only re-enters ground it has just
+covered; the creep itself is not checked against the costmap. A target not
+reached (Nav2 aborted, cancelled, or `short_of_target`) and an overshoot above
+`trim_max_m` / `trim_max_deg` (0.15 m / 45°) are left alone. While correcting,
+`active.state` is `trimming`; `cancel` ends the creep at the next 50 ms tick
+and the result is `cancelled`. The result's `fine_correction` gives `passes`,
+`reason` (`within_tolerance`, `short_of_target`, `overshoot_too_large`,
+`passes_exhausted`, `not_settled`, `cancelled`, `odom_unavailable`, `timeout`,
+`base_not_ready`, `base_command_refused`, `failed`), a `detail` for the last
+three, and the final `error_m` / `error_deg` (+ past the target). Any failure
+in settling or correcting still ends the action (as `error`) and frees the
+chassis. Accuracy is that of the wheel odometry. Set `trim_enabled: false` to
+report the coasted pose only.
+
+Completions wait for the MCP response that carries their `action_id`
+(`response_sent` hook), at most 2 s, because Agent Core drops completions for
+action ids it has not seen yet; a Nav2 rejection can otherwise beat the reply.
+The card logs one line per state change (goal sent, Nav2 result, correction
+pass, cancel, final status).
+
+`base_move` joins the chassis gate shared by `base_drive`, `base_servo` and
+`controlled_spatial`: a new move pauses a running `base_servo` stream first,
+other base motion is refused while a move is active, and `base_drive`
+`stop`/`cancel` cancels it. Navigation started outside this driver, such as a
+`NavigateToPose` goal sent directly to Nav2, is not seen by the gate; both
+would command `/cmd_vel`.
+
+### Measured on a Panther (2026-12-08, 2026-12-15, 2026-12-17)
+
+- Straight moves: Nav2 reports the target within about 1 cm; at 0.15 m/s the
+  base then coasts another 4–6 cm.
+- Turns: vendor `Spin` turns at a constant 1.0 rad/s and stops only at the
+  target, so the base overshoots by 15–24° (90° asked: 111° and 114°; 40°
+  asked: 62°) before fine correction.
+- Fine correction (2026-12-17, image `release.261217.50bb50a`): 90° right turn
+  coasted to 114.8°, corrected in one pass to 90.73° (8.9 s in all); 0.3 m
+  forward coasted to 0.351 m, corrected in one pass to 0.303 m, 1.1 cm lateral,
+  3.1° heading drift from `DriveOnHeading` (6.1 s in all). Card results matched
+  an independent `/odom` recording. A turn Nav2 aborted (below) got no
+  correction and reported the odometry where it stopped.
+- With the lift at 0.59 m the front lidar sees the grippers about 0.2 m to its
+  sides; on the right the return lies 1–2 cm outside the Nav2 footprint, so a
+  turn was aborted after 32° (`Collision Ahead`). At 0.62 m the returns are
+  gone. Raise the lift before moving the base.
+- Slow commands (2026-12-17, 1 s on `/cmd_vel`): the base moves at 5°/s and
+  0.03 m/s (no dead band), starts after 0.1–0.5 s and coasts about speed ×
+  0.35–0.4 s after the command ends (2.0–2.4° at 5–10°/s, 0.9–1.6 cm at
+  0.03–0.05 m/s), the same lag as the fast overshoot above.
+- Backing up right after start-up is refused (`Collision Ahead`, no motion):
+  the front lidar has not seen behind the base, and Nav2 treats the unknown
+  costmap cells there as obstacles.
+- Cancel: `canceling`, then `cancelled` as soon as Nav2 answers; the base
+  coasts about 5 cm.
+- Obstacles: Nav2 checks the local-costmap footprint (a 0.45 m × 0.65 m
+  rectangle on the robot checked) against lethal cells, looking
+  `simulate_ahead_time` (2 s) ahead but never past the target. A target inside
+  a wall is refused at once without moving (`Collision Ahead`); a move towards
+  a wall stops with the bumper about 0.3 m from it at 0.15 m/s, then coasts. A
+  target short of an obstacle is driven to in full, however close. Turns are
+  checked as well: one was aborted next to an obstacle.
+- Unexplained: one forward move aborted after 0.17 m with nothing in front
+  (2026-12-08); not seen again.
+
+These figures depend on the vendor Nav2 configuration that `controlled_spatial`
+navigation also uses (footprint, costmap, behavior-server speeds); re-measure
+after it changes. At every move the card checks that the behavior server is
+active, the needed action server is present and the spin speed is within
+`max_spin_deg_s`, and refuses with the reason otherwise.
+
+The card is **off by default and not listed in `driver.yaml`** until a Skill
+needs it. The behavior
+server runs in the `odom` frame (no map needed) and publishes `/cmd_vel`
+straight to `movebase3_drive_controller`; there is no `collision_monitor`. To try
+it in a test container, set `plugins.base_move.enabled: true` in
+`/work/config.yaml` and restart the container; add
+`{name: base_move, type: actuator}` to `driver.yaml` once validated.
+
 ## Container dependencies
 
 Runtime Python and ROS dependencies are installed only through apt; there is no
@@ -368,11 +510,11 @@ for these concrete runtime paths:
 | Package | Runtime reason | Image impact policy |
 |---|---|---|
 | `ros-humble-nav-msgs` | `nav_msgs/msg/Odometry` on `/odom` | Required for measured body velocity and pose |
-| `ros-humble-nav2-msgs` | `NavigateToPose` action for `controlled_spatial` | Panther navigation runtime dependency |
-| `ros-humble-lifecycle-msgs` | Check that the host Nav2 navigator is active | Explicit dependency already present in the tested driver image |
+| `ros-humble-nav2-msgs` | `NavigateToPose` for `controlled_spatial`; `DriveOnHeading`/`BackUp`/`Spin` for `base_move` | Panther navigation runtime dependency |
+| `ros-humble-lifecycle-msgs` | Check that the host Nav2 navigator and behavior server are active | Explicit dependency already present in the tested driver image |
 | `ros-humble-std-srvs` | Vendor SLAM `Trigger` / `SetBool` services | Panther mapping/localization runtime dependency |
 | `ros-humble-tf2-ros` | Capture-time camera/IMU transforms and map-frame localization | Panther TF runtime dependency |
-| `ros-humble-rcl-interfaces` | Read `cmd_vel_timeout` before arming `base_servo` | Panther controller-timeout verification dependency |
+| `ros-humble-rcl-interfaces` | Read `cmd_vel_timeout` before arming `base_servo`; read the vendor spin speed for `base_move` | Panther controller-timeout verification dependency |
 | `ros-humble-rmw-cyclonedds-cpp` | Robot-facing domain 0 process | Required |
 | `ros-humble-rmw-fastrtps-cpp` | Agent Core domain 42 bridge process | Required |
 | `python3-numpy`, `python3-opencv` | RGB/depth conversion | Apt-only; no duplicate pip wheels |
