@@ -1,0 +1,503 @@
+"""Offline tests for the S10 Pro vision_capture card (photos + 10 s video).
+
+No ROS, no robot: ``S10Nodes`` is replaced by a fake that keeps the same
+surface the card uses (``front_camera_frame``, ``acquire_camera`` /
+``release_camera`` / ``camera_active``, ``camera_undistortion`` and a real
+``CoreBridge`` tap table). Recording tests drive the taps from a thread and
+encode with the ffmpeg on PATH; they skip when ffmpeg or libx264 is missing.
+
+Run: python3 -m pytest tests/test_s10_vision_capture.py -q
+"""
+from __future__ import annotations
+
+import io
+import shutil
+import struct
+import subprocess
+import sys
+import threading
+import time
+import wave
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+import yaml
+
+ROOT = Path(__file__).resolve().parents[1]
+DRIVER = ROOT / "deep_robotics" / "s10_pro"
+sys.path.insert(0, str(ROOT))
+
+from common import snapshot_archive as sa  # noqa: E402
+from deep_robotics.s10_pro import av_recording, media_collect  # noqa: E402
+from deep_robotics.s10_pro.domain_bridge import CoreBridge  # noqa: E402
+from deep_robotics.s10_pro.vision_capture import (  # noqa: E402
+    ACTIONS, LANE, OWNER, S10VisionCapturePlugin)
+
+
+def _jpeg(width=640, height=360, fill=b"\x00" * 32):
+    """Smallest byte string the card treats as a JPEG with a size header."""
+    sof = b"\xff\xc0" + struct.pack(">HBHHB", 11, 8, height, width, 1) + b"\x01\x11\x00"
+    return b"\xff\xd8" + sof + fill + b"\xff\xd9"
+
+
+def _real_jpeg(index, width=64, height=36):
+    """A decodable JPEG from ffmpeg, so the encoder sees real frames."""
+    colour = "0x%02x%02x%02x" % ((index * 40) % 256, 80, 160)
+    out = subprocess.run(
+        ["ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i",
+         f"color=c={colour}:s={width}x{height}:d=0.04", "-frames:v", "1",
+         "-f", "image2pipe", "-vcodec", "mjpeg", "-"],
+        check=True, capture_output=True)
+    return out.stdout
+
+
+def _have_encoders():
+    if not shutil.which("ffmpeg"):
+        return False
+    out = subprocess.run(["ffmpeg", "-hide_banner", "-encoders"], capture_output=True, text=True).stdout
+    return " libx264 " in out and " aac " in out
+
+
+needs_ffmpeg = pytest.mark.skipif(not _have_encoders(), reason="ffmpeg with libx264/aac not on PATH")
+
+
+class FakeUndistortion:
+    def __init__(self):
+        self.value = 0
+
+    def generation(self, _lane):
+        return self.value
+
+
+class FakeNodes:
+    """The slice of S10Nodes the card touches."""
+
+    def __init__(self, clock=time.monotonic):
+        self.bridge = CoreBridge.__new__(CoreBridge)
+        self.bridge._taps = {}
+        self.bridge._taps_lock = threading.Lock()
+        self.camera_undistortion = FakeUndistortion()
+        self.owners = set()
+        self.events = []
+        self.frame = None
+        self.clock = clock
+
+    def front_camera_frame(self):
+        return self.frame
+
+    def set_frame(self, data, age=0.0):
+        self.frame = (self.camera_undistortion.value, self.clock() - age, data)
+
+    def acquire_camera(self, lane, owner="card"):
+        self.events.append(("acquire", lane, owner))
+        self.owners.add((lane, owner))
+
+    def release_camera(self, lane, owner="card"):
+        self.events.append(("release", lane, owner))
+        self.owners.discard((lane, owner))
+
+    def camera_active(self, lane):
+        return any(item[0] == lane for item in self.owners)
+
+    def publish(self, lane, data, stamp_ns=None):
+        stamp_ns = time.time_ns() if stamp_ns is None else stamp_ns
+        message = SimpleNamespace(
+            header=SimpleNamespace(stamp=SimpleNamespace(
+                sec=stamp_ns // 1_000_000_000, nanosec=stamp_ns % 1_000_000_000)),
+            data=data)
+        self.bridge._run_taps(lane, message)
+
+
+def _plugin(tmp_path, nodes, **settings):
+    config = {"vision_capture": {"output_dir": str(tmp_path / "archive"), **settings}}
+    notified = []
+    slot = sa.RecordingSlot("vision_capture", failure_code="AV_RECORD_FAILED",
+                            notify=lambda *event: notified.append(event),
+                            response_timeout_s=0.2)
+    plugin = S10VisionCapturePlugin(config, nodes, recorder=slot)
+    return plugin, notified
+
+
+def _wait(predicate, timeout=20.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.02)
+    return False
+
+
+# -- contract ---------------------------------------------------------------------
+
+def test_tool_schema_and_dispatch_come_from_one_table(tmp_path):
+    plugin, _ = _plugin(tmp_path, FakeNodes())
+    tool = plugin.get_tool()
+    schema = tool["inputSchema"]
+    assert tool["name"] == "vision_capture" and tool["type"] == "actuator"
+    assert schema["properties"]["action"]["enum"] == list(ACTIONS)
+    assert set(schema["x-action-params"]) == set(ACTIONS)
+    assert schema["x-completion"] == {"actions": ["record_video"], "timeout": 55}
+    for spec in schema["x-action-params"].values():
+        assert set(spec["params"]) <= set(schema["properties"])
+
+
+def test_action_names_match_the_a3_card():
+    """A skill calls every robot's vision_capture the same way."""
+    a3 = (ROOT / "agibot" / "A3" / "vision_capture.py").read_text()
+    for action in ACTIONS:
+        assert f'"{action}"' in a3
+
+
+def test_dispatch_rejects_unknown_actions_and_arguments(tmp_path):
+    plugin, _ = _plugin(tmp_path, FakeNodes())
+    assert plugin.dispatch("teleport", {})["code"] == "UNKNOWN_ACTION"
+    assert plugin.dispatch("list", {"name": "x.jpg"})["code"] == "INVALID_ARGUMENT"
+    assert plugin.dispatch("capture_photo", {"image_name": 7})["code"] == "INVALID_ARGUMENT"
+    assert plugin.dispatch("record_video", {"include_audio": "yes"})["code"] == "INVALID_AUDIO_OPTION"
+    # The bundle and Core inject these; they are not user arguments.
+    assert plugin.dispatch("list", {"_tool_name": "vision_capture", "instance_id": "a"})["ok"]
+
+
+def test_build_plugins_registers_the_card_and_marketplace_lists_it(monkeypatch):
+    monkeypatch.syspath_prepend(str(DRIVER))
+    import importlib.util
+    import tempfile
+    monkeypatch.setenv("S10_CAMERA_UNDISTORT_CONFIG", str(Path(tempfile.mkdtemp()) / "u.json"))
+    spec = importlib.util.spec_from_file_location("s10_device_for_vc_test", DRIVER / "device.py")
+    device = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(device)
+
+    class Native:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+    monkeypatch.setattr(device, "BasicServerClient", Native)
+    config = yaml.safe_load((DRIVER / "config.yaml").read_text())
+    def names_of(plugins):
+        return [tool["name"] for p in plugins
+                for tool in (p.get_tools() if hasattr(p, "get_tools") else [p.get_tool()])]
+
+    names = names_of(device.build_plugins(config))
+    assert names.count("vision_capture") == 1
+    cards = {card["name"] for card in yaml.safe_load((DRIVER / "driver.yaml").read_text())["cards"]}
+    assert "vision_capture" in cards
+
+    config["vision_capture"]["enabled"] = False
+    assert "vision_capture" not in names_of(device.build_plugins(config))
+
+
+def test_dockerfile_ships_the_card_modules():
+    dockerfile = (DRIVER / "Dockerfile").read_text()
+    for name in ("vision_capture.py", "av_recording.py", "media_collect.py"):
+        assert name in dockerfile
+    assert "libx264" in dockerfile
+
+
+# -- bridge taps -------------------------------------------------------------------
+
+def test_bridge_tap_sees_messages_before_the_dds_queue_and_survives_errors():
+    bridge = CoreBridge.__new__(CoreBridge)
+    bridge._taps = {}
+    bridge._taps_lock = threading.Lock()
+    bridge._processes = {}
+    bridge._queues = {}
+    bridge._errors = {}
+    bridge._last_error = {}
+    seen = []
+
+    def broken(_message):
+        raise RuntimeError("boom")
+
+    bridge.add_tap("camera_front", broken)
+    bridge.add_tap("camera_front", seen.append)
+    # The DDS half fails (no lane process in this test); the taps still ran.
+    bridge.publish("camera_front", "/t", SimpleNamespace(__name__="CompressedImage"),
+                   lambda m: b"", "frame-1")
+    assert seen == ["frame-1"]
+    bridge.remove_tap("camera_front", broken)
+    bridge.remove_tap("camera_front", seen.append)
+    assert bridge._taps == {}
+
+
+# -- photos ------------------------------------------------------------------------
+
+def test_capture_photo_saves_the_fresh_front_frame(tmp_path):
+    nodes = FakeNodes()
+    nodes.set_frame(_jpeg(), age=0.1)
+    plugin, _ = _plugin(tmp_path, nodes)
+    result = plugin.dispatch("capture_photo", {"image_name": "gauge_1"})
+    assert result["ok"] and result["state"] == "captured"
+    path = Path(result["file_path"])
+    assert path == tmp_path / "archive" / "photos" / "gauge_1.jpg"
+    assert path.read_bytes() == _jpeg()
+    assert (result["image_width"], result["image_height"]) == (640, 360)
+    assert result["camera"] == "camera_front"
+    assert nodes.events == [("acquire", LANE, OWNER), ("release", LANE, OWNER)]
+    assert plugin.dispatch("capture_photo", {"image_name": "gauge_1"})["code"] == "FILE_EXISTS"
+
+
+def test_capture_photo_waits_for_a_cold_stream(tmp_path):
+    nodes = FakeNodes()
+    plugin, _ = _plugin(tmp_path, nodes, frame_wait_s=2.0)
+    threading.Timer(0.2, lambda: nodes.set_frame(_jpeg())).start()
+    result = plugin.dispatch("capture_photo", {})
+    assert result["ok"], result
+    assert Path(result["filename"]).name.startswith("front_")
+
+
+def test_capture_photo_refuses_stale_or_wrong_generation_frames(tmp_path):
+    nodes = FakeNodes()
+    plugin, _ = _plugin(tmp_path, nodes, frame_wait_s=0.2, max_frame_age_s=1.0)
+    nodes.set_frame(_jpeg(), age=5.0)
+    stale = plugin.dispatch("capture_photo", {})
+    assert stale["code"] == "CAMERA_UNAVAILABLE"
+    nodes.set_frame(_jpeg())
+    nodes.camera_undistortion.value = 1  # undistort toggled after this frame
+    assert plugin.dispatch("capture_photo", {})["code"] == "CAMERA_UNAVAILABLE"
+    assert not nodes.owners  # the lane is released even when the capture fails
+
+
+def test_capture_photo_without_ros_runtime_is_a_structured_error(tmp_path):
+    plugin, _ = _plugin(tmp_path, None)
+    assert plugin.dispatch("capture_photo", {})["code"] == "CAMERA_UNAVAILABLE"
+    assert plugin.dispatch("record_video", {})["code"] == "CAMERA_UNAVAILABLE"
+    assert plugin.dispatch("info", {})["ok"]
+
+
+def test_list_delete_and_info(tmp_path):
+    nodes = FakeNodes()
+    nodes.set_frame(_jpeg())
+    plugin, _ = _plugin(tmp_path, nodes)
+    plugin.dispatch("capture_photo", {"image_name": "a"})
+    listed = plugin.dispatch("list", {})
+    assert [item["filename"] for item in listed["files"]] == ["a.jpg"]
+    info = plugin.dispatch("info", {})
+    assert info["camera"] == "camera_front" and info["frame_fresh"] is True
+    assert info["last_capture"]["status"] == "captured"
+    assert plugin.dispatch("delete", {"name": "a.jpg"})["ok"]
+    assert plugin.dispatch("list", {})["files"] == []
+
+
+# -- audio placement -------------------------------------------------------------------
+
+class _Wav:
+    def __init__(self):
+        self.data = bytearray()
+
+    def setparams(self, _params):
+        pass
+
+    def writeframesraw(self, data):
+        self.data.extend(data)
+
+
+def test_sample_clock_keeps_bunched_arrivals_and_pads_real_gaps():
+    wav = _Wav()
+    origin = 1_000_000_000_000
+    timeline = media_collect.AudioTimeline(wav, origin, 2)
+    assembler = media_collect.SampleClockAssembler(timeline)
+    chunk = struct.pack("<512h", *([1000] * 512))  # 32 ms
+    # Ten chunks arrive in two bunches of five (SSH jitter): nothing is lost.
+    for index in range(10):
+        bunch_end = origin + (5 if index < 5 else 10) * 32_000_000
+        assembler.add(bunch_end + index, chunk)
+    assert timeline.received == 10 * 512 and timeline.trimmed == 0
+    # Then 400 ms of samples never arrive: the clock re-anchors, the gap pads.
+    assembler.add(origin + 10 * 32_000_000 + 400_000_000 + 32_000_000, chunk)
+    info = assembler.finish()
+    assert info["audio_reanchors"] == 1
+    assert info["audio_state"] == "interrupted"
+    assert len(wav.data) == 2 * 16000 * 2
+
+
+# -- recording -------------------------------------------------------------------------
+
+class _Feeder:
+    """Publish front frames at 15 fps and, optionally, mic PCM every 32 ms."""
+
+    def __init__(self, nodes, *, audio=True, frames=None, stop_video_after_s=None):
+        self.nodes = nodes
+        self.audio = audio
+        self.frames = frames or [_jpeg()]
+        self.stop_video_after_s = stop_video_after_s
+        self.stop = threading.Event()
+        self.threads = []
+
+    def __enter__(self):
+        self.threads = [threading.Thread(target=self._video, daemon=True)]
+        if self.audio:
+            self.threads.append(threading.Thread(target=self._audio, daemon=True))
+        for thread in self.threads:
+            thread.start()
+        return self
+
+    def __exit__(self, *_exc):
+        self.stop.set()
+        for thread in self.threads:
+            thread.join(1)
+
+    def _video(self):
+        start = time.monotonic()
+        index = 0
+        while not self.stop.wait(1 / 15):
+            if self.stop_video_after_s and time.monotonic() - start > self.stop_video_after_s:
+                continue
+            self.nodes.publish("camera_front", self.frames[index % len(self.frames)])
+            index += 1
+
+    def _audio(self):
+        # Schedule on absolute time like a sound card: wait(0.032) alone
+        # oversleeps and would starve the take of samples.
+        tone = struct.pack("<512h", *([800, -800] * 256))
+        start = time.monotonic()
+        sent = 0
+        while not self.stop.is_set():
+            due = start + (sent + 1) * 0.032
+            delay = due - time.monotonic()
+            if delay > 0 and self.stop.wait(delay):
+                return
+            self.nodes.publish("mic_audio", tone)
+            sent += 1
+
+
+def _short(monkeypatch, seconds=2):
+    monkeypatch.setattr("deep_robotics.s10_pro.vision_capture.DEFAULT_RECORD_DURATION_S", seconds)
+
+
+def _probe_streams(path):
+    out = subprocess.run(["ffmpeg", "-hide_banner", "-i", str(path)], capture_output=True, text=True).stderr
+    return "Video: h264" in out, "Audio: aac" in out
+
+
+@needs_ffmpeg
+def test_record_video_with_mic_produces_h264_and_aac(tmp_path, monkeypatch):
+    _short(monkeypatch)
+    nodes = FakeNodes()
+    plugin, notified = _plugin(tmp_path, nodes)
+    frames = [_real_jpeg(i) for i in range(4)]
+    with _Feeder(nodes, audio=True, frames=frames):
+        admitted = plugin.dispatch("record_video", {})
+        assert admitted["ok"] and admitted["state"] == "queued"
+        plugin.response_sent(admitted["action_id"])
+        assert _wait(lambda: notified)
+    action_id, status, result = notified[0]
+    assert status == "completed", result
+    assert action_id == admitted["action_id"]
+    path = Path(result["file_path"])
+    assert path.parent == tmp_path / "archive" / "videos" and path.suffix == ".mp4"
+    assert _probe_streams(path) == (True, True)
+    assert result["include_audio"] is True and result["audio_source"] == "mic"
+    assert result["audio_state"] == "ok"
+    assert result["audio_gap_s"] < 0.1 and result["audio_reanchors"] == 0
+    assert result["frames"] >= 20
+    assert result["channel_reply_path"].endswith("videos/" + path.name)
+    assert not nodes.owners and nodes.bridge._taps == {}
+    assert [e[0] for e in nodes.events] == ["acquire", "release"]
+
+
+@needs_ffmpeg
+def test_record_video_without_mic_capture_records_silent_video(tmp_path, monkeypatch):
+    _short(monkeypatch)
+    nodes = FakeNodes()
+    plugin, notified = _plugin(tmp_path, nodes)
+    with _Feeder(nodes, audio=False, frames=[_real_jpeg(1)]):
+        admitted = plugin.dispatch("record_video", {"include_audio": True})
+        plugin.response_sent(admitted["action_id"])
+        assert _wait(lambda: notified)
+    _, status, result = notified[0]
+    assert status == "completed", result
+    assert _probe_streams(result["file_path"]) == (True, False)
+    assert result["include_audio"] is False
+    assert result["audio_state"] == "mic_not_capturing"
+    assert plugin.dispatch("info", {})["last_mic_probe"]["audio_state"] == "mic_not_capturing"
+
+
+@needs_ffmpeg
+def test_include_audio_false_skips_the_probe(tmp_path, monkeypatch):
+    _short(monkeypatch)
+    nodes = FakeNodes()
+    plugin, notified = _plugin(tmp_path, nodes)
+    with _Feeder(nodes, audio=True, frames=[_real_jpeg(2)]):
+        admitted = plugin.dispatch("record_video", {"include_audio": False})
+        plugin.response_sent(admitted["action_id"])
+        assert _wait(lambda: notified)
+    _, status, result = notified[0]
+    assert status == "completed", result
+    assert _probe_streams(result["file_path"]) == (True, False)
+    assert result["audio_state"] == "disabled"
+    assert plugin.dispatch("info", {})["last_mic_probe"] is None
+
+
+def test_one_recording_at_a_time_and_stop_cancels(tmp_path, monkeypatch):
+    _short(monkeypatch, 10)
+    nodes = FakeNodes()
+    plugin, notified = _plugin(tmp_path, nodes)
+    with _Feeder(nodes, audio=False):
+        first = plugin.dispatch("record_video", {"include_audio": False})
+        plugin.response_sent(first["action_id"])
+        busy = plugin.dispatch("record_video", {"include_audio": False})
+        assert busy["code"] == "RECORD_IN_PROGRESS" and busy["action_id"] == first["action_id"]
+        time.sleep(0.5)
+        assert plugin.dispatch("stop", {})["ok"]
+        assert _wait(lambda: notified)
+    _, status, result = notified[0]
+    assert status == "cancelled" and result["code"] == "RECORD_CANCELLED"
+    assert list((tmp_path / "archive" / "videos").glob("*.mp4")) == []
+    assert not nodes.owners and nodes.bridge._taps == {}
+
+
+def test_no_front_frames_fails_with_video_unavailable(tmp_path, monkeypatch):
+    _short(monkeypatch)
+    nodes = FakeNodes()
+    plugin, notified = _plugin(tmp_path, nodes, frame_wait_s=0.5)
+    admitted = plugin.dispatch("record_video", {"include_audio": False})
+    plugin.response_sent(admitted["action_id"])
+    assert _wait(lambda: notified)
+    _, status, result = notified[0]
+    assert status == "error" and result["code"] == "VIDEO_UNAVAILABLE"
+    assert not nodes.owners
+
+
+def test_stalled_camera_fails_with_video_interrupted(tmp_path, monkeypatch):
+    _short(monkeypatch, 6)
+    nodes = FakeNodes()
+    plugin, notified = _plugin(tmp_path, nodes)
+    with _Feeder(nodes, audio=False, stop_video_after_s=0.5):
+        admitted = plugin.dispatch("record_video", {"include_audio": False})
+        plugin.response_sent(admitted["action_id"])
+        assert _wait(lambda: notified)
+    _, status, result = notified[0]
+    assert status == "error" and result["code"] == "VIDEO_INTERRUPTED"
+
+
+def test_input_buffer_rejects_stale_stamps():
+    buffer = av_recording.InputBuffer()
+    buffer.put("video", time.time_ns() - 5_000_000_000, _jpeg())
+    with pytest.raises(media_collect.RecordingError) as raised:
+        buffer.get(0.01)
+    assert raised.value.code == "INVALID_MEDIA_TIMESTAMP"
+
+
+def test_encoder_command_uses_ffmpeg_4_spelling():
+    command = av_recording.encoder_command(Path("frames.ffconcat"), None, Path("o.mp4"), 10)
+    assert "-vsync" in command and "-fps_mode" not in command
+    assert command[command.index("-c:v") + 1] == "libx264"
+    assert "-itsoffset" not in command
+    delayed = av_recording.encoder_command(Path("f"), Path("a.wav"), Path("o.mp4"), 10,
+                                           video_offset_s=0.25)
+    assert delayed[delayed.index("-itsoffset") + 1] == "0.250"
+
+
+def test_concat_list_carries_real_frame_durations(tmp_path):
+    frames = [(0.0, "000000.jpg"), (0.07, "000001.jpg"), (0.2, "000002.jpg")]
+    listing, offset = av_recording.prepare_frames(tmp_path, frames, 1)
+    assert offset == 0.0
+    lines = listing.read_text().splitlines()
+    assert lines == ["ffconcat version 1.0",
+                     "file '000000.jpg'", "duration 0.070",
+                     "file '000001.jpg'", "duration 0.130",
+                     "file '000002.jpg'", "duration 0.800",
+                     "file '000002.jpg'"]
+    with pytest.raises(media_collect.RecordingError):
+        av_recording.prepare_frames(tmp_path, [(0.1, "a"), (0.1, "b")], 1)

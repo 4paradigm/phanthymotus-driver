@@ -1762,4 +1762,7 @@ def build_plugins(config, namespace=None, ros2=None):
         plugins.extend([S10ControlledSpatialPlugin(config, navigation),
                         S10MicPlugin(config, namespace or "", nodes), S10SpeakerPlugin(config),
                         FrontDepthPlugin(config, namespace or "", nodes)])
+    if (config.get("vision_capture") or {}).get("enabled", True):
+        from deep_robotics.s10_pro.vision_capture import S10VisionCapturePlugin
+        plugins.append(S10VisionCapturePlugin(config, nodes))
     return plugins
