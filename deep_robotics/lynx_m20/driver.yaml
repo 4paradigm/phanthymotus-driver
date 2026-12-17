@@ -34,8 +34,8 @@ cards:
   - { name: capabilities,          type: sensor }
   - { name: ros_graph,             type: sensor }
   - { name: motion_events,         type: sensor }
-  - { name: tcp_heartbeat,         type: sensor }
   - { name: motion,                type: actuator }
   - { name: charging,              type: actuator }
   - { name: device,                type: actuator }
   - { name: battery,               type: sensor }
+  - { name: comm_status,           type: sensor }

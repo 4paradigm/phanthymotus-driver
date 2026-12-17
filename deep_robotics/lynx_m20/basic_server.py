@@ -103,6 +103,15 @@ class BasicServerClient:
             "last_response_ms": None,
         }
         self._last_heartbeat_success = None
+        self._tcp_connected = False
+        self._tcp_connect_count = 0
+        self._tcp_disconnect_count = 0
+        self._received_frame_count = 0
+        self._last_frame_mono = None
+        self._udp_send_count = 0
+        self._udp_error_count = 0
+        self._udp_last_send_mono = None
+        self._udp_last_error = None
 
     def _next_id(self) -> int:
         with self._message_id_lock:
@@ -111,39 +120,64 @@ class BasicServerClient:
 
     def _connect_tcp(self):
         if self._tcp is None:
-            self._tcp = socket.create_connection((self.host, self.tcp_port), timeout=self.timeout)
-            self._tcp.settimeout(self.timeout)
+            sock = socket.create_connection((self.host, self.tcp_port), timeout=self.timeout)
+            sock.settimeout(self.timeout)
+            self._tcp = sock
+            with self._state_lock:
+                self._tcp_connected = True
+                self._tcp_connect_count += 1
 
     def _remember(self, payload: dict) -> None:
         body = payload.get("PatrolDevice", {})
         key = f"{body.get('Type')}:{body.get('Command')}"
+        now = time.monotonic()
         with self._state_lock:
             self.latest[key] = payload
+            self._received_frame_count += 1
+            self._last_frame_mono = now
 
     def request(self, message_type: int, command: int, items: dict | None = None) -> dict:
         if not self.enabled:
             return {"state": "disabled"}
-        with self._tcp_lock:
-            self._connect_tcp()
-            message_id = self._next_id()
-            self._tcp.sendall(encode_frame(message_id, message_type, command, items))
-            deadline = time.monotonic() + self.timeout
-            while time.monotonic() < deadline:
-                for received_id, payload in self._decoder.feed(self._tcp.recv(65536)):
-                    self._remember(payload)
-                    body = payload.get("PatrolDevice", {})
-                    if received_id == message_id and body.get("Type") == int(message_type) and body.get("Command") == int(command):
-                        return payload
-            raise TimeoutError("basic_server TCP 响应超时")
+        try:
+            with self._tcp_lock:
+                self._connect_tcp()
+                message_id = self._next_id()
+                self._tcp.sendall(encode_frame(message_id, message_type, command, items))
+                deadline = time.monotonic() + self.timeout
+                while time.monotonic() < deadline:
+                    chunk = self._tcp.recv(65536)
+                    if not chunk:
+                        raise ConnectionResetError("basic_server TCP 对端已关闭连接")
+                    for received_id, payload in self._decoder.feed(chunk):
+                        self._remember(payload)
+                        body = payload.get("PatrolDevice", {})
+                        if received_id == message_id and body.get("Type") == int(message_type) and body.get("Command") == int(command):
+                            return payload
+                raise TimeoutError("basic_server TCP 响应超时")
+        except ConnectionResetError:
+            self._close_tcp()
+            raise
 
     def send_velocity(self, command: int, items: dict) -> dict:
         if not self.enabled:
             return {"state": "disabled"}
-        with self._udp_lock:
-            if self._udp is None:
-                self._udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            message_id = self._next_id()
-            self._udp.sendto(encode_frame(message_id, 2, command, items), (self.host, self.udp_port))
+        try:
+            with self._udp_lock:
+                if self._udp is None:
+                    self._udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                message_id = self._next_id()
+                self._udp.sendto(encode_frame(message_id, 2, command, items), (self.host, self.udp_port))
+        except OSError as exc:
+            with self._state_lock:
+                self._udp_error_count += 1
+                self._udp_last_error = str(exc) or type(exc).__name__
+            raise
+        sent_at = time.monotonic()
+        with self._state_lock:
+            self._udp_send_count += 1
+            self._udp_last_send_mono = sent_at
+            self._udp_last_error = None
         return {"state": "sent", "transport": "udp", "type": 2, "command": command, "message_id": message_id}
 
     def start(self) -> None:
@@ -179,12 +213,13 @@ class BasicServerClient:
                 self._heartbeat["last_response_ms"] = round((completed - started) * 1_000, 1)
                 self._last_heartbeat_success = completed
 
-    def heartbeat_snapshot(self) -> dict:
+    def heartbeat_snapshot(self, now: float | None = None) -> dict:
         stale_after_s = 2 * (HEARTBEAT_INTERVAL_S + self.timeout)
         with self._state_lock:
+            current = time.monotonic() if now is None else float(now)
             age_s = None
             if self._last_heartbeat_success is not None:
-                age_s = time.monotonic() - self._last_heartbeat_success
+                age_s = max(0.0, current - self._last_heartbeat_success)
 
             if not self.enabled:
                 status = "disabled"
@@ -206,18 +241,94 @@ class BasicServerClient:
                 "last_error": self.last_error,
             }
 
+    def comm_snapshot(self, now: float | None = None) -> dict:
+        """Read-only lock-safe snapshot of native basic_server TCP and UDP link health."""
+        stale_after_s = 2 * (HEARTBEAT_INTERVAL_S + self.timeout)
+        with self._state_lock:
+            current = time.monotonic() if now is None else float(now)
+            hb_age_s = (
+                max(0.0, current - self._last_heartbeat_success)
+                if self._last_heartbeat_success is not None
+                else None
+            )
+            frame_age_s = (
+                max(0.0, current - self._last_frame_mono)
+                if self._last_frame_mono is not None
+                else None
+            )
+            udp_age_s = (
+                max(0.0, current - self._udp_last_send_mono)
+                if self._udp_last_send_mono is not None
+                else None
+            )
+
+            if not self.enabled:
+                tcp_status = "disabled"
+                udp_status = "disabled"
+            elif self._stop.is_set():
+                tcp_status = "stopped"
+                udp_status = "stopped"
+            else:
+                if self._heartbeat["consecutive_failures"]:
+                    tcp_status = "failed"
+                elif hb_age_s is None:
+                    tcp_status = "waiting"
+                elif hb_age_s > stale_after_s:
+                    tcp_status = "stale"
+                else:
+                    tcp_status = "healthy"
+
+                if self._udp_last_error is not None:
+                    udp_status = "error"
+                elif self._udp_send_count > 0:
+                    udp_status = "active"
+                else:
+                    udp_status = "idle"
+
+            return {
+                "enabled": self.enabled,
+                "host": self.host,
+                "tcp_port": self.tcp_port,
+                "udp_port": self.udp_port,
+                "tcp": {
+                    **self._heartbeat,
+                    "status": tcp_status,
+                    "connected": self._tcp_connected,
+                    "connect_count": self._tcp_connect_count,
+                    "disconnect_count": self._tcp_disconnect_count,
+                    "received_frame_count": self._received_frame_count,
+                    "last_frame_age_ms": None if frame_age_s is None else round(frame_age_s * 1_000, 1),
+                    "last_success_age_ms": None if hb_age_s is None else round(hb_age_s * 1_000, 1),
+                    "last_error": self.last_error,
+                },
+                "udp": {
+                    "status": udp_status,
+                    "send_count": self._udp_send_count,
+                    "error_count": self._udp_error_count,
+                    "last_send_age_ms": None if udp_age_s is None else round(udp_age_s * 1_000, 1),
+                    "last_error": self._udp_last_error,
+                },
+            }
+
     def snapshot(self) -> dict:
         with self._state_lock:
             latest = dict(self.latest)
-        return {"enabled": self.enabled, "host": self.host, "connected": self._tcp is not None, "last_error": self.last_error, "reports": latest}
+            connected = self._tcp_connected
+            last_error = self.last_error
+        return {"enabled": self.enabled, "host": self.host, "connected": connected, "last_error": last_error, "reports": latest}
 
     def _close_tcp(self):
         with self._tcp_lock:
+            was_connected = self._tcp is not None
             if self._tcp:
                 try: self._tcp.close()
                 except OSError: pass
                 self._tcp = None
             self._decoder = StreamDecoder()
+        with self._state_lock:
+            self._tcp_connected = False
+            if was_connected:
+                self._tcp_disconnect_count += 1
 
     def _close_udp(self):
         with self._udp_lock:

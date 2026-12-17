@@ -49,6 +49,8 @@ class DeploymentTests(unittest.TestCase):
         self.assertIn("domain_bridge.py", dockerfile)
         self.assertIn("fastdds-robot.xml.in", dockerfile)
         self.assertIn("battery_plugin.py", dockerfile)
+        self.assertIn("comm_status.py", dockerfile)
+        self.assertIn("comm_status_plugin.py", dockerfile)
         self.assertIn("COPY deploy/ /deploy/", dockerfile)
         # Logging must remain safe even when started outside Compose.
         image_env = " ".join(line[4:] for line in dockerfile.splitlines() if line.startswith("ENV "))
@@ -146,7 +148,7 @@ class RuntimeIntegrationTests(unittest.TestCase):
                         self.assertEqual(expected | ({"odometry", "navigation"} if variant == "pro" else set()), names)
                         core.start.assert_called_once()
                         self.assertEqual("start", core.method_calls[-1][0])
-                        for name in ("lidar", "lidar_rear", "state"):
+                        for name in ("lidar", "lidar_rear", "state", "comm_status"):
                             self.assertEqual(1, sum(call[0] == "create_publisher" and
                                                     call.args[1] == f"/lynx_m20/lynx_m20/{name}"
                                                     for call in core.method_calls[:-1]))
