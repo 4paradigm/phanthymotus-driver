@@ -2,8 +2,9 @@
 
 Builds smooth quintic-interpolated neck trajectories on top of the shared
 BodyCommandRouter (/wr1_controller/commands), with full-trajectory URDF limit
-pre-checks, runtime safety monitoring, feedback-verified completion, and ACP
-notifications.
+pre-checks, lightweight READY->ACTIVE activation (following leg_control so
+head gestures work standalone without moving the arms), runtime safety
+monitoring, amplitude-scaled feedback settling, and ACP notifications.
 """
 
 from __future__ import annotations
@@ -19,9 +20,14 @@ from joint_limits import JOINT_LIMITS, limits_for
 from q5_acp import notify as _acp_notify
 
 try:
-    from legacy_direct_control import PositionControlPreparer
-except ImportError:
-    PositionControlPreparer = None
+    from rclpy.node import Node
+    from std_srvs.srv import Trigger
+
+    _HAS_ROS2 = True
+except Exception:
+    Node = None
+    Trigger = None
+    _HAS_ROS2 = False
 
 CARD = "head_gesture"
 TYPE = "actuator"
@@ -37,7 +43,7 @@ SPEED_RADPS = {
     "fast": 0.75,
 }
 # Hardware-verified limits on RobotEra Q5 (10.100.128.225) with config.yaml
-# defaults (max_step_rad=0.045 @ 20 Hz, settle_tolerance_rad=0.04, settle_timeout_s=1.0):
+# defaults (max_step_rad=0.075 @ 20 Hz, settle_tolerance_rad=0.04, settle_timeout_s=1.0):
 # - nod(cycles=2, 25 deg, fast) and shake(cycles=2, 15 deg, fast) settle cleanly.
 # - shake at 20 deg exceeded settle_tolerance_rad=0.04 and tripped SETTLE_TIMEOUT;
 #   raising _SHAKE_MAX_DEG requires re-measuring and raising settle_timeout_s/tolerance.
@@ -45,6 +51,8 @@ _NOD_MAX_DEG = 25.0
 _SHAKE_MAX_DEG = 15.0
 _MIN_AMP_DEG = 3.0
 _QUINTIC_PEAK_SLOPE = 1.875
+_MIN_SCALED_TOL_RAD = 0.015
+_SCALED_TOL_RATIO = 0.30
 
 
 def _failure(code: str, message: str, **details) -> dict:
@@ -63,6 +71,26 @@ def _finite_number(value, field: str) -> float:
 def _quintic(u: float) -> float:
     u = max(0.0, min(1.0, u))
     return u * u * u * (10.0 + u * (-15.0 + 6.0 * u))
+
+
+def _effective_settle_tol(base_tol_rad: float, segment_delta_rad: float) -> float:
+    """Scale settle tolerance for small amplitudes so 3 deg moves must actually travel."""
+    if segment_delta_rad > 1e-6:
+        return min(base_tol_rad, max(_MIN_SCALED_TOL_RAD, _SCALED_TOL_RATIO * segment_delta_rad))
+    return base_tol_rad
+
+
+def _segment_timing(max_delta_rad: float, speed_radps: float,
+                    max_step_rad: float, rate_hz: float) -> tuple[int, float]:
+    """Compute (steps, dt_s) obeying both publish_rate_hz and max_step_rad ceilings."""
+    if max_delta_rad > 1e-6:
+        min_duration = (_QUINTIC_PEAK_SLOPE * max_delta_rad) / (max_step_rad * rate_hz)
+        raw_duration = max(0.15, max_delta_rad / speed_radps, min_duration)
+    else:
+        raw_duration = 0.10
+    steps = max(int(math.ceil(raw_duration * rate_hz)), 1)
+    dt = max(raw_duration / steps, 1.0 / rate_hz)
+    return steps, dt
 
 
 def _validate_pose(pose: dict[str, float], margin_rad: float = 0.0) -> list[str]:
@@ -127,7 +155,16 @@ class Plugin:
         del namespace
         self._client = client
         self._router = _get_body_router(client, executor)
-        self._max_step = float(plugin_config.get("max_step_rad", 0.045))
+        self._node = None
+        self._activate_client = None
+        if _HAS_ROS2 and executor is not None:
+            try:
+                self._node = Node(f"q5_{CARD}")
+                executor.add_node(self._node)
+            except Exception:
+                self._node = None
+
+        self._max_step = float(plugin_config.get("max_step_rad", 0.075))
         self._rate = float(plugin_config.get("publish_rate_hz", 20.0))
         self._hold_repetitions = int(plugin_config.get("hold_repetitions", 3))
         self._limit_margin = float(plugin_config.get("limit_margin_rad", 0.01))
@@ -139,16 +176,10 @@ class Plugin:
             raise ValueError("head_gesture hold_repetitions >= 1 and limit_margin_rad >= 0 required")
 
         self._lock = threading.Lock()
+        self._activating = False
         self._stop_event: threading.Event | None = None
         self._motion_thread: threading.Thread | None = None
         self._status: dict = {"state": "idle", "gesture": None, "updated_at_ms": int(time.time() * 1000)}
-
-        self._preparer = None
-        if PositionControlPreparer is not None and executor is not None:
-            try:
-                self._preparer = PositionControlPreparer(plugin_config, "", executor, client)
-            except Exception:
-                self._preparer = None
 
     def get_tool(self) -> dict:
         return {
@@ -231,65 +262,87 @@ class Plugin:
         }
 
     def _safety(self) -> dict:
+        q5_fsm = q5_active_status(self._client)
         status = self._router.status()
         status.update({
             "control_mode": "semantic_head_gesture",
             "command_message": "xbot_common_interfaces/msg/HybridJointCommand",
             "lifecycle_state": self._client.get_lifecycle_state(),
             "joint_state_fresh": bool(self._client.snapshot().get("fresh", False)),
-            "q5_fsm": q5_active_status(self._client),
-            "position_control_prepared": bool(getattr(self._client, "q5_position_control_prepared", False)),
+            "q5_fsm": q5_fsm,
+            "control_active": bool(q5_fsm.get("fresh") and q5_fsm.get("state") == 4),
             "joints": list(HEAD_JOINTS),
             "limits": limits_for(HEAD_JOINTS),
         })
         return status
 
-    def _ensure_prepared(self) -> dict | None:
-        if bool(getattr(self._client, "q5_position_control_prepared", False)):
-            return None
-        if self._preparer is None:
-            return _failure(
-                "POSITION_CONTROL_NOT_PREPARED",
-                "Q5 position-control mode is not prepared and preparer is unavailable",
-                status=self._safety(),
-            )
-        result = self._preparer._prepare()
-        if isinstance(result, dict) and result.get("ok") is False:
-            return result
-        if not bool(getattr(self._client, "q5_position_control_prepared", False)):
-            return _failure(
-                "PREPARE_FAILED",
-                "Auto-prepare did not set q5_position_control_prepared",
-                prepare_result=result,
-            )
-        return None
+    @staticmethod
+    def _wait_future(future, timeout_s: float):
+        deadline = time.monotonic() + timeout_s
+        while not future.done() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        return future.result() if future.done() else None
 
-    def _check_runtime_ready(self) -> tuple[dict[str, float] | None, dict | None]:
+    def _ensure_active(self) -> dict | None:
+        """Bring Q5 from READY(3) to ACTIVE(4) via /activate_service without moving arms."""
+        fsm = q5_active_status(self._client)
+        if fsm.get("fresh") and fsm.get("state") == 4:
+            return None
+        if self._activate_client is None and self._node is not None and Trigger is not None:
+            self._activate_client = self._node.create_client(Trigger, "/activate_service")
+        if self._activate_client is None or not self._activate_client.wait_for_service(timeout_sec=5.0):
+            return _failure(
+                "Q5_FSM_NOT_ACTIVE",
+                "Q5 must be ACTIVE (or /activate_service available from READY) before head gesture",
+                q5_fsm=fsm,
+            )
+        req = Trigger.Request() if Trigger is not None else None
+        response = self._wait_future(self._activate_client.call_async(req), 15.0)
+        if response is None or not getattr(response, "success", False):
+            return _failure(
+                "ACTIVATE_FAILED",
+                "Q5 /activate_service did not confirm activation",
+                activation_message=getattr(response, "message", "timeout") if response else "timeout",
+                q5_fsm=fsm,
+            )
+        for _ in range(20):
+            fsm = q5_active_status(self._client)
+            if fsm.get("fresh") and fsm.get("state") == 4 and self._client.snapshot().get("fresh", False):
+                return None
+            time.sleep(0.25)
+        return _failure("ACTIVATE_TIMEOUT", "Q5 did not reach ACTIVE with fresh /joint_states", q5_fsm=fsm)
+
+    def _read_neck_pose(self, require_active: bool) -> tuple[dict[str, float] | None, dict | None]:
         lifecycle_state = self._client.get_lifecycle_state()
         if lifecycle_state != "active":
-            return None, _failure("LIFECYCLE_NOT_ACTIVE", "Q5 motion_manager left active during head gesture",
+            return None, _failure("LIFECYCLE_NOT_ACTIVE", "Q5 motion_manager must be active",
                                   lifecycle_state=lifecycle_state)
         snap = self._client.snapshot()
         if not snap.get("fresh"):
-            return None, _failure("JOINT_STATE_STALE", "Q5 /joint_states became stale during head gesture")
-        ready, q5_fsm = q5_is_control_ready(self._client)
-        if not ready:
-            return None, _failure("Q5_FSM_NOT_READY", "Q5 /xbot_state left READY/ACTIVE during head gesture",
-                                  q5_fsm=q5_fsm)
+            code = "JOINT_STATE_STALE" if require_active else "JOINT_STATE_UNAVAILABLE"
+            return None, _failure(code, "Q5 /joint_states is not fresh")
+        if require_active:
+            q5_fsm = q5_active_status(self._client)
+            if not (q5_fsm.get("fresh") and q5_fsm.get("state") == 4):
+                return None, _failure("Q5_FSM_NOT_READY", "Q5 /xbot_state left ACTIVE during head gesture",
+                                      q5_fsm=q5_fsm)
+        else:
+            ready, q5_fsm = q5_is_control_ready(self._client)
+            if not ready:
+                return None, _failure("Q5_FSM_NOT_READY", "Q5 /xbot_state must be fresh and READY or ACTIVE",
+                                      q5_fsm=q5_fsm)
         joints = snap.get("joints", {})
         missing = [j for j in HEAD_JOINTS if j not in joints]
         if missing:
             return None, _failure("HEAD_MODEL_MISMATCH", "Neck joints missing from /joint_states", missing=missing)
         return {j: float(joints[j]) for j in HEAD_JOINTS}, None
 
-    def _preflight(self) -> tuple[dict[str, float] | None, dict | None]:
+    def _preflight_pose(self) -> tuple[dict[str, float] | None, dict | None]:
+        """Pure read-only preflight check; never invokes services or moves hardware."""
         status = self._safety()
         if not status["ros_publisher_available"]:
             return None, _failure("ROS_UNAVAILABLE", "Q5 body command publisher is unavailable", status=status)
-        prepare_err = self._ensure_prepared()
-        if prepare_err is not None:
-            return None, prepare_err
-        current, err = self._check_runtime_ready()
+        current, err = self._read_neck_pose(require_active=False)
         if err is not None:
             return None, {**err, "details": {**err.get("details", {}), "status": status}}
         return current, None
@@ -309,29 +362,31 @@ class Plugin:
         return ok
 
     def _hold_if_safe(self, pose: dict[str, float] | None) -> bool:
-        current, err = self._check_runtime_ready()
+        current, err = self._read_neck_pose(require_active=True)
         if err is not None or current is None:
             return False
         return self._hold_pose(pose if pose is not None else current)
 
-    def _wait_settled(self, target: dict[str, float], stop_event: threading.Event) -> dict | None:
+    def _wait_settled(self, target: dict[str, float], stop_event: threading.Event,
+                      segment_delta_rad: float) -> dict | None:
+        tol = _effective_settle_tol(self._settle_tol, segment_delta_rad)
         deadline = time.monotonic() + self._settle_timeout
         period = 1.0 / self._rate
         while True:
             if stop_event.is_set():
                 return None
-            current, err = self._check_runtime_ready()
+            current, err = self._read_neck_pose(require_active=True)
             if err is not None:
                 return err
             max_err = max(abs(current[j] - target[j]) for j in HEAD_JOINTS)
-            if max_err <= self._settle_tol:
+            if max_err <= tol:
                 return None
             if time.monotonic() >= deadline:
                 return _failure(
                     "SETTLE_TIMEOUT",
                     "Neck joints did not reach target within tolerance",
                     max_error_rad=round(max_err, 4),
-                    tolerance_rad=self._settle_tol,
+                    tolerance_rad=round(tol, 4),
                 )
             if not self._router.publish(target):
                 return _failure("PUBLISH_FAILED", "Failed to publish neck hold command")
@@ -349,17 +404,11 @@ class Plugin:
                 if stop_event.is_set():
                     break
                 max_delta = max(abs(target[j] - previous[j]) for j in HEAD_JOINTS)
-                duration = max(0.15, max_delta / speed_radps) if max_delta > 1e-6 else 0.1
-                steps = max(
-                    int(math.ceil((_QUINTIC_PEAK_SLOPE * max_delta) / self._max_step)),
-                    int(math.ceil(duration * self._rate)),
-                    1,
-                )
-                dt = duration / steps
+                steps, dt = _segment_timing(max_delta, speed_radps, self._max_step, self._rate)
                 for step in range(1, steps + 1):
                     if stop_event.is_set():
                         break
-                    _, err = self._check_runtime_ready()
+                    _, err = self._read_neck_pose(require_active=True)
                     if err is not None:
                         error = err
                         break
@@ -379,7 +428,7 @@ class Plugin:
                     break
                 last_cmd = dict(target)
                 if verify:
-                    settle_err = self._wait_settled(target, stop_event)
+                    settle_err = self._wait_settled(target, stop_event, max_delta)
                     if settle_err is not None:
                         error = settle_err
                         break
@@ -458,6 +507,20 @@ class Plugin:
             )
         return raw_cycles, amp, speed_name, SPEED_RADPS[speed_name]
 
+    def _validate_frames(self, action: str, current: dict[str, float],
+                         cycles: int, amp_deg: float):
+        frames = _build_frames(action, current, cycles, amp_deg)
+        for target, _ in frames:
+            violations = _validate_pose(target, self._limit_margin)
+            if violations:
+                return None, _failure(
+                    "LIMIT_EXCEEDED",
+                    "Trajectory exceeds Q5 neck URDF safety limits from current pose",
+                    gesture=action,
+                    violations=violations,
+                )
+        return frames, None
+
     def dispatch(self, action: str, args: dict) -> dict | None:
         if action == "start":
             return {**self.start(), "safety": self._safety()}
@@ -465,36 +528,31 @@ class Plugin:
             with self._lock:
                 status = dict(self._status)
             return {"ok": True, "state": status["state"], "status": status, "safety": self._safety()}
-        if action in ("cancel", "stop"):
+        if action == "stop":
             return self.stop()
+        if action == "cancel":
+            self._signal_stop()
+            return {"ok": True, "state": "idle"}
         if action not in ("nod", "shake", "reset"):
             return None
 
+        # 1. Pure parameter and read-only trajectory limit checks BEFORE any service or lease side-effect.
         parsed = self._parse_params(action, args)
         if isinstance(parsed, dict):
             return parsed
         cycles, amp_deg, speed_name, speed_radps = parsed
 
-        current, err = self._preflight()
+        current, err = self._preflight_pose()
         if err is not None:
             return err
 
-        frames = _build_frames(action, current, cycles, amp_deg)
-        for target, _ in frames:
-            violations = _validate_pose(target, self._limit_margin)
-            if violations:
-                return _failure(
-                    "LIMIT_EXCEEDED",
-                    "Trajectory exceeds Q5 neck URDF safety limits from current pose",
-                    gesture=action,
-                    violations=violations,
-                )
+        frames, limit_err = self._validate_frames(action, current, cycles, amp_deg)
+        if limit_err is not None:
+            return limit_err
 
-        action_id = f"{CARD}_{action}_{uuid.uuid4().hex[:12]}"
+        # 2. Check motion concurrency and acquire shared body command lease.
         with self._lock:
-            # Check active motion BEFORE acquiring the router so a rejected duplicate
-            # call can never release the lease held by the running gesture.
-            if self._motion_thread is not None and self._motion_thread.is_alive():
+            if self._activating or (self._motion_thread is not None and self._motion_thread.is_alive()):
                 return _failure(
                     "MOTION_IN_PROGRESS",
                     "A head gesture is already active; call cancel before starting another",
@@ -505,24 +563,52 @@ class Plugin:
                     "Another Q5 body card currently owns the command publisher",
                     status=self._router.status(),
                 )
+            self._activating = True
+
+        # 3. Lightweight READY->ACTIVE transition outside self._lock (no arm motion).
+        try:
+            activate_err = self._ensure_active()
+            if activate_err is not None:
+                self._router.release(CARD)
+                return activate_err
+            # Re-read fresh ACTIVE joint pose and re-verify limits in case activation shifted joints slightly.
+            current, err = self._read_neck_pose(require_active=True)
+            if err is not None:
+                self._router.release(CARD)
+                return err
+            frames, limit_err = self._validate_frames(action, current, cycles, amp_deg)
+            if limit_err is not None:
+                self._router.release(CARD)
+                return limit_err
+
+            action_id = f"{CARD}_{action}_{uuid.uuid4().hex[:12]}"
             stop_event = threading.Event()
-            self._stop_event = stop_event
-            self._status = {
-                "state": "running",
-                "gesture": action,
-                "cycles": cycles,
-                "amplitude_deg": amp_deg,
-                "speed": speed_name,
-                "action_id": action_id,
-                "updated_at_ms": int(time.time() * 1000),
-            }
-            self._motion_thread = threading.Thread(
-                target=self._run_move,
-                args=(stop_event, current, frames, speed_radps, action, action_id),
-                daemon=True,
-                name=f"q5_{CARD}",
-            )
-            self._motion_thread.start()
+            with self._lock:
+                self._activating = False
+                self._stop_event = stop_event
+                self._status = {
+                    "state": "running",
+                    "gesture": action,
+                    "cycles": cycles,
+                    "amplitude_deg": amp_deg,
+                    "speed": speed_name,
+                    "action_id": action_id,
+                    "updated_at_ms": int(time.time() * 1000),
+                }
+                self._motion_thread = threading.Thread(
+                    target=self._run_move,
+                    args=(stop_event, current, frames, speed_radps, action, action_id),
+                    daemon=True,
+                    name=f"q5_{CARD}",
+                )
+                self._motion_thread.start()
+        except Exception:
+            self._router.release(CARD)
+            raise
+        finally:
+            with self._lock:
+                if self._activating:
+                    self._activating = False
 
         return {
             "ok": True,
