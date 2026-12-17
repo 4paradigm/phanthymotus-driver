@@ -120,7 +120,7 @@ def load_sample(folder):
     return files, manifest
 
 
-def replay_sample(folder, *, target_id="0", place_id="tray", check_motion=False, side="right"):
+def replay_sample(folder, *, target_id="0", target_label=None, place_id="tray", check_motion=False, side="right"):
     files, manifest = load_sample(folder)
     if manifest.get("model_identity") != model_identity():
         raise ValueError("model or mapping code changed; retain original sample and inspect before re-recording")
@@ -138,6 +138,12 @@ def replay_sample(folder, *, target_id="0", place_id="tray", check_motion=False,
     cache.put("camera_chest_front_d457_rgb", files["rgb.jpg"])
     cache.put("camera_chest_front_d457_depth", files["depth.zlib"])
     adapted = adapter.read(vop, meta, profile)
+    if target_label is not None:
+        from .planning import select_target
+        selected = select_target(adapted["observation"]["objects"], target_label, target_id)
+        if not selected["ok"]:
+            return selected
+        target_id = selected["target_id"]
     normalized = normalize_joints(joints, now=replay_time)
     preview = build_preview(adapted["observation"], profile, target_id, place_id, replay_time)
     result = {"ok": True, "sample_origin": manifest["origin"], "replay_time_s": replay_time,

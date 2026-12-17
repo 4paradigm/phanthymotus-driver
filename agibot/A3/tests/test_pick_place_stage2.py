@@ -91,7 +91,7 @@ class CachedInputTests(unittest.TestCase):
         self.assertTrue(result["ok"], result)
         self.assertFalse(result["motion_ready"])
         self.assertEqual(len(result["camera_info"]), 2)
-        self.assertEqual(plugin.dispatch("execute", {})["code"], "HARDWARE_EXECUTION_UNAVAILABLE")
+        self.assertEqual(plugin.dispatch("execute", {})["code"], "HARDWARE_EXECUTION_DISABLED")
 
 
 class A3KinematicsTests(unittest.TestCase):

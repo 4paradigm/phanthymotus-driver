@@ -37,7 +37,11 @@ class OfflineSession:
                 raise ValueError("side must be left or right")
             self.runner, self.plan = None, None
             self.started, self.cancelled = False, False
-            prepared = prepare_sample(sample, side=side)
+            label = args.get("target_label")
+            target_id = args.get("target_id") if label is not None else args.get("target_id", "0")
+            prepared = prepare_sample(sample, side=side, target_id=target_id, target_label=label)
+            if not prepared.get("ok", True):
+                return prepared
             self.plan = prepared["trajectory"]
             self.clock = VirtualClock()
             transport = LoopbackTransport(self.clock, self.plan["start"])

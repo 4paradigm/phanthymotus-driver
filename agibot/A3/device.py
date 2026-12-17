@@ -6732,9 +6732,6 @@ def build_plugins(config, namespace, ros2):
         return bool(plugins_cfg.get(name, {}).get("enabled", False))
 
     plugins = {}
-    if enabled("vision_pick_and_drop"):
-        from pick_place import PickPlacePlugin
-        plugins["vision_pick_and_drop"] = PickPlacePlugin(plugins_cfg.get("vision_pick_and_drop", {}), nodes=nodes)
     if enabled("joints"):
         plugins["joints"] = JointsPlugin(nodes)
     if enabled("joint_state"):
@@ -6781,6 +6778,13 @@ def build_plugins(config, namespace, ros2):
         plugins["arm_control"] = ArmControlPlugin(nodes)
     if enabled("hand_control"):
         plugins["hand_control"] = HandControlPlugin(nodes)
+    if enabled("vision_pick_and_drop"):
+        from pick_place import PickPlacePlugin
+        plugins["vision_pick_and_drop"] = PickPlacePlugin(
+            plugins_cfg.get("vision_pick_and_drop", {}), nodes=nodes,
+            arm_control=plugins.get("arm_control"),
+            hand_control=plugins.get("hand_control"),
+            mode_control=plugins.get("mc_mode"))
     if enabled("head_control"):
         plugins["head_control"] = HeadControlPlugin(nodes)
     if enabled("waist_control") and wrapper_cmds:

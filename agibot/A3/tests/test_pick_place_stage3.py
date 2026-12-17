@@ -115,7 +115,7 @@ class RawJointTests(unittest.TestCase):
         result = plugin.dispatch("normalize_joints", {"joint_snapshot": self.packet})
         self.assertTrue(result["ok"])
         self.assertEqual(len(result["joint_state"]), 63)
-        self.assertEqual(plugin.dispatch("execute", {})["code"], "HARDWARE_EXECUTION_UNAVAILABLE")
+        self.assertEqual(plugin.dispatch("execute", {})["code"], "HARDWARE_EXECUTION_DISABLED")
 
 
 class SampleTests(unittest.TestCase):

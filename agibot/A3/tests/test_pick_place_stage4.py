@@ -194,7 +194,7 @@ class CheckedExecutionTests(unittest.TestCase):
             self.runner.start(self.plan)
         with self.assertRaises(ValueError):
             OfflineExecutor(self.model, self.checker, object(), self.clock)
-        self.assertEqual(PickPlacePlugin().dispatch("execute", {})["code"], "HARDWARE_EXECUTION_UNAVAILABLE")
+        self.assertEqual(PickPlacePlugin().dispatch("execute", {})["code"], "HARDWARE_EXECUTION_DISABLED")
 
     def test_unchecked_or_incomplete_plan_cannot_compile(self):
         with self.assertRaises(ValueError):

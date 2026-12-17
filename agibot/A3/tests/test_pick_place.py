@@ -53,6 +53,23 @@ class PickPlaceTests(unittest.TestCase):
         self.assertFalse(result["motion_ready"])
         self.assertIn("A3_IK", result["unchecked"])
 
+    def test_target_label_selects_and_ambiguity_is_exposed(self):
+        data = deepcopy(self.data)
+        data.pop("target_id")
+        data["target_label"] = "FIXTURE"
+        self.assertEqual(self.plugin.dispatch("preview", data)["target_id"], "object-1")
+        data["target_label"] = "cup"
+        self.assertEqual(self.plugin.dispatch("preview", data)["code"], "TARGET_NOT_FOUND")
+        data["target_label"] = "fixture"
+        other = deepcopy(data["observation"]["objects"][0])
+        other["id"] = "object-2"
+        data["observation"]["objects"].append(other)
+        ambiguous = self.plugin.dispatch("preview", data)
+        self.assertEqual(ambiguous["code"], "TARGET_AMBIGUOUS")
+        self.assertEqual(len(ambiguous["candidates"]), 2)
+        data["target_id"] = "object-2"
+        self.assertEqual(self.plugin.dispatch("preview", data)["target_id"], "object-2")
+
     def test_geometry_reuse_and_invalid_transform(self):
         self.assertEqual(backproject_rectified([1, 1], 1000, self.data["profile"]["K"], depth_scale_m=.001), (0, 0, 1))
         matrix = deepcopy(self.data["profile"]["T_base_camera"])
@@ -97,9 +114,13 @@ class PickPlaceTests(unittest.TestCase):
         self.assertEqual(result["hardware_commands_sent"], 0)
         self.assertEqual(result["verification_level"], "offline_simulation_only")
 
-    def test_hardware_blocked_even_with_config_flag(self):
+    def test_hardware_requires_explicit_supervision_and_dependencies(self):
+        self.assertEqual(self.plugin.dispatch("execute", {})["code"], "HARDWARE_EXECUTION_DISABLED")
         self.plugin.config["hardware_execution_enabled"] = True
-        self.assertEqual(self.plugin.dispatch("execute", {})["code"], "HARDWARE_EXECUTION_UNAVAILABLE")
+        self.assertEqual(self.plugin.dispatch("execute", {})["code"], "SUPERVISION_CONFIRMATION_REQUIRED")
+        result = self.plugin.dispatch("execute", {"confirm": "SOFT_OBJECT_SUPERVISED",
+                                                   "trajectory_id": "not-prepared"})
+        self.assertEqual(result["code"], "HARDWARE_DEPENDENCIES_UNAVAILABLE")
 
     def test_idempotency_and_conflict(self):
         plan = self.preview()
@@ -190,6 +211,20 @@ class PickPlaceTests(unittest.TestCase):
         self.assertEqual(card.PREFIX, "vision_pick_and_drop")
         self.assertEqual(card.get_tool()["name"], card.PREFIX)
         self.assertFalse(card.dispatch("inspect", {})["hardware_execution_enabled"])
+
+    def test_bundle_injects_existing_motion_cards_without_reimplementing_them(self):
+        from test_device import build_bundle_plugins
+        enabled, _ = build_bundle_plugins({"plugins": {
+            "vision_pick_and_drop": {"enabled": True},
+            "mc_mode": {"enabled": True},
+            "arm_control": {"enabled": True},
+            "hand_control": {"enabled": True},
+        }})
+        card = enabled["vision_pick_and_drop"]
+        self.addCleanup(card.stop)
+        self.assertIs(card.mode_control, enabled["mc_mode"])
+        self.assertIs(card.arm_control, enabled["arm_control"])
+        self.assertIs(card.hand_control, enabled["hand_control"])
 
     def test_metadata_and_container_packaging(self):
         import yaml

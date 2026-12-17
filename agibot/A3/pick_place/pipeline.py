@@ -17,8 +17,10 @@ class PreparationRejected(ValueError):
     pass
 
 
-def prepare_sample(folder, *, side="right", target_id="0", place_id="tray"):
-    replay = replay_sample(folder, side=side, target_id=target_id, place_id=place_id, check_motion=True)
+def prepare_sample(folder, *, side="right", target_id="0", target_label=None, place_id="tray"):
+    replay = replay_sample(folder, side=side, target_id=target_id, target_label=target_label, place_id=place_id, check_motion=True)
+    if not replay.get("ok"):
+        return replay
     if not replay["checks"]["checks_passed"]:
         checks = replay["checks"]
         raise PreparationRejected("sample IK or proxy path check rejected: "

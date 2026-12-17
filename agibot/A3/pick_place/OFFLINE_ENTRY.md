@@ -33,6 +33,9 @@ print(card.dispatch("offline", {"operation": "status"}))
 
 普通status/cancel仍属于旧兼容路径，统一流程使用上表的offline操作。准备状态可以替换；正在运行或保留模拟保持时不能另起任务，旧模拟与新流程互斥。完成后重复step不会重启同一轨迹；运行中reset会拒绝。
 
-step没有后台实时定时器，保持只在虚拟tick中演示。physical_stop_confirmed始终null，motion_ready始终false；execute仍固定返回HARDWARE_EXECUTION_UNAVAILABLE。不能通过配置、录制文件或上述操作开放硬件。
+step没有后台实时定时器，保持只在虚拟tick中演示。physical_stop_confirmed始终null，motion_ready始终false。
+离线 prepare 不会自动开放硬件；execute 另受 `hardware_execution_enabled`、右臂限制、现场确认词、
+现有卡片依赖、MOTION 状态、实测手型和起点关节误差共同门控。详见
+[HARDWARE_COMPOSITION.md](HARDWARE_COMPOSITION.md)。
 
 入口专项测试见 tests/test_pick_place_entry.py。本轮只运行新增入口6项和原相关16项回归，不重复全量测试；两组均通过。物理反馈、手指轨迹、真实制动与实际控制仲裁仍待现场确认与实现。

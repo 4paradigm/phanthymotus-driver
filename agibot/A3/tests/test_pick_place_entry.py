@@ -44,6 +44,12 @@ class OfflineEntryTests(unittest.TestCase):
         self.assertEqual(self.call("step")["sent_frames"], count)
         self.assertIsNone(self.call("status")["physical_stop_confirmed"])
 
+    def test_prepare_matches_recorded_vop_class(self):
+        result = self.call("prepare", sample_id="case1", target_label="fixture")
+        self.assertEqual(result["state"], "prepared")
+        result = self.call("prepare", sample_id="case1", target_label="cup")
+        self.assertEqual(result["code"], "TARGET_NOT_FOUND")
+
     def test_prepare_left_arm_through_completion(self):
         prepared = self.call("prepare", sample_id="left_case", side="left")
         self.assertEqual((prepared["state"], prepared["side"]), ("prepared", "left"))
@@ -62,6 +68,26 @@ class OfflineEntryTests(unittest.TestCase):
         self.assertEqual(result["hardware_commands_sent"], 0)
         self.assertEqual(self.call("status")["side"], "left")
         self.assertIsNone(self.call("reset")["side"])
+
+    def test_physical_entry_rejects_left_plan_and_mismatched_right_plan(self):
+        self.card.config.update(
+            hardware_execution_enabled=True,
+            right_hand_open_profile=[0] * 10,
+            right_hand_soft_close_profile=[500] * 10)
+        self.card.arm_control = self.card.hand_control = self.card.mode_control = object()
+        self.card.nodes = object()
+        left = self.call("prepare", sample_id="left_case", side="left")
+        rejected = self.card.dispatch("execute", {
+            "trajectory_id": left["trajectory_id"],
+            "confirm": "SOFT_OBJECT_SUPERVISED",
+        })
+        self.assertEqual(rejected["code"], "RIGHT_ARM_ONLY")
+        right = self.call("prepare", sample_id="case1", side="right")
+        rejected = self.card.dispatch("execute", {
+            "trajectory_id": right["trajectory_id"] + "-changed",
+            "confirm": "SOFT_OBJECT_SUPERVISED",
+        })
+        self.assertEqual(rejected["code"], "TRAJECTORY_MISMATCH")
 
     def test_invalid_side_preserves_prepared_trajectory(self):
         prepared = self.call("prepare", sample_id="case1")
@@ -104,7 +130,7 @@ class OfflineEntryTests(unittest.TestCase):
         self.assertEqual(self.card.dispatch("stop", {}), {"state": "idle"})
         self.assertEqual(self.call("status")["state"], "simulation_cancelled")
         self.assertEqual(self.call("step")["code"], "PLUGIN_STOPPED")
-        self.assertEqual(self.card.dispatch("execute", {})["code"], "HARDWARE_EXECUTION_UNAVAILABLE")
+        self.assertEqual(self.card.dispatch("execute", {})["code"], "PLUGIN_STOPPED")
 
     def test_reset_running_refused_and_schema_contains_unified_entry(self):
         self.call("prepare", sample_id="case1")

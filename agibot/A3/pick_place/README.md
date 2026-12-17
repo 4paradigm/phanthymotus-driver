@@ -1,8 +1,15 @@
-# A3 vision_pick_and_drop：离线预开发
+# A3 vision_pick_and_drop：检查、回放与受监督执行
 
-当前实现可以验证回放输入、三维几何候选、卡片契约和模拟状态机。**没有 A3 实时执行适配，不是可执行抓取轨迹，不产生关节指令。**
+卡片先用录制样本完成 RGB-D 定位、IK、代理碰撞和轨迹检查；默认只允许离线回放。
+显式打开第二道配置锁后，右臂执行入口会编排现有 `mc_mode`、`arm_control`、
+`hand_control` 卡片，并读取现有关节反馈。它不新增 ROS/DDS 发布器，也不修改这些依赖卡片。
 
 ## 当前能力
+
+`preview`、`preview_cached` 和 `offline/prepare` 支持 `target_label`：传入 VOP 标准类别名，
+唯一匹配时自动选择；无目标返回 `TARGET_NOT_FOUND`，多目标返回 `TARGET_AMBIGUOUS` 和候选。
+调用方可附带 `target_id` 消歧；中文同义词、位置描述和用户追问由 Skill 处理。
+离线 prepare 继续使用样本中已保存的同帧 VOP 数据，不会自动调用实时 VOP。
 
 - `inspect`：启动批次、离线模式与能力边界。
 - `preview`：校验带时间和版本的回放观察、深度数据和配置，返回基座坐标点与笛卡尔候选。
@@ -10,7 +17,9 @@
 - `preview_cached`：读取新版 A3 缓存与 VOP 格式，使用离线采集来源元数据，不启动相机。
 - `check_motion`：对当前候选做实际 URDF 的离线 IK 与采样代理碰撞检查，仍不可执行。
 - `status`、`cancel`、`reset_simulation`：查询或管理模拟任务，不控制机器人。
-- `execute`：固定返回 `HARDWARE_EXECUTION_UNAVAILABLE`，修改配置也不能开启硬件。
+- `execute`：仅接受已经 `offline/prepare(side=right)` 复核的同一 `trajectory_id`；
+  还要求现场确认词、MOTION 就绪、实时右臂反馈和本机实测 O10Hand 开/软闭参数。
+  默认 `hardware_execution_enabled=false`，因此部署离线卡片不会自动解锁动作。
 
 输入支持 JSON 回放与既有 LatestFrameCache 两种路径；后者复用 cameras.py 的相机身份、JPEG尺寸、深度契约和声明，但不自动订阅或启动 ext_camera/VOP。采集时间和像素配准仍需记录元数据，不把接收时间或手填 registered=true 当成现场配准证据。
 
@@ -32,16 +41,20 @@ preview 不解 IK、不检查机器人路径碰撞、不生成手指关节目标
 
 ## 卡片集成
 
-config.yaml 新增 `plugins.vision_pick_and_drop.enabled: false`。只在后续部署阶段按需启用该**离线**卡片，构建目录含 pick_place 包；不需要新端口或第二个 ROS 客户端。
+config.yaml 的 `plugins.vision_pick_and_drop.enabled` 默认 false，真机执行开关也独立保持 false。
+构建目录含 pick_place 包；不需要新端口或第二个 ROS 客户端。A3 bundle 只把已经创建的
+`mc_mode`、`arm_control`、`hand_control` 实例注入本卡，依赖卡代码保持不变。
 
-启用后可通过原 A3 tools/list 发现卡片；其动作是当前 A3 草案，尚未与其他型号的 grab_to/grab_by API 兼容。simulate 只返回任务供 status 轮询，不发物理 ACP 完成事件，不交给 Agent 当作真实取放。默认关闭时不改变旧卡片清单。
+启用后可通过原 A3 tools/list 发现卡片；其动作是当前 A3 草案，尚未与其他型号的 grab_to/grab_by API 兼容。离线 simulate 不发物理 ACP 完成事件。execute 的完成只表示命令序列和关节跟踪完成，当前没有视觉闭环，不能据此宣称物体已抓住。
 
-## 后续硬件适配必须完成
+## 当前真机边界与后续工作
 
-1. 连接 ext_camera/VOP/反馈时保留实际来源、时间、分辨率、配准和标定版本，不依赖用户手填几何声明。
-2. 复用 common/control/kinematics.py 的 ArmChain，适配 A3 运动链并检查残差；加入路径和自碰撞检查、手型配置。
-3. 将现有后台固定目标发送改为单一可取消执行器，实际占用与直控卡共享资源；取消轨迹与持续保持分离。
-4. 用真实反馈确认抓起、保持和手物分离，分别定义未知、失败与物理成功。模拟器不能直接换成发布器后宣称完成此阶段。
+1. 本阶段仅右臂、固定工位、软轻物体和现场监护；开/软闭手型必须从目标 A3 实测，代码不猜数值。
+2. 轨迹逐帧离线检查后按固定步长交给现有 arm_control；这仍是代理碰撞检查，不是在线避障。
+3. cancel 只阻止后续卡片调用；正在执行的有界发送最多持续配置的保持窗口。物理急停是最终安全措施。
+4. 关节反馈只能确认手臂跟踪，不能确认物体存在、滑落或放置成功。视觉复核闭环是下一阶段，不在本轮冒充完成。
+
+执行结构、配置和分级验收见 [HARDWARE_COMPOSITION.md](HARDWARE_COMPOSITION.md)。
 
 ## 现场验收清单（本轮不执行）
 
@@ -57,11 +70,11 @@ config.yaml 新增 `plugins.vision_pick_and_drop.enabled: false`。只在后续�
 
 ## 第三阶段：录制与关节状态
 
-离线文件录制/回放、缓存录制钩子、原始JointState单位转换及合并O10模型见 [STAGE3.md](STAGE3.md)。当前默认模型含63坐标（51独立+12 mimic），替代旧手部占位模型。映射来自仓库配置，尚未现场标定；execute仍固定关闭。
+离线文件录制/回放、缓存录制钩子、原始JointState单位转换及合并O10模型见 [STAGE3.md](STAGE3.md)。当前默认模型含63坐标（51独立+12 mimic），替代旧手部占位模型。映射来自仓库配置，尚未现场标定；execute 默认关闭。
 
 ## 第四阶段：经检查的轨迹模拟
 
-样本、IK、代理碰撞与带时间关节执行器已在离线管线串联，见 [STAGE4.md](STAGE4.md)。新入口是 pipeline CLI/库；旧 simulate 仍是兼容的阶段计时演示。真实 execute 未开放，现有真实发布器及硬件仲裁尚未改造。
+样本、IK、代理碰撞与带时间关节执行器已在离线管线串联，见 [STAGE4.md](STAGE4.md)。新入口是 pipeline CLI/库；旧 simulate 仍是兼容的阶段计时演示。真实 execute 仅通过配置门控开放，并复用现有卡片；尚未完成物理抓取验收。
 
 ## 推荐离线入口与现场准备
 

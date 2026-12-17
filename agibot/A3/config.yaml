@@ -32,11 +32,27 @@ disable_builtin_voice: true
 mic_detect_timeout_s: 1.5
 
 plugins:
-  # Offline replay/simulation only. Hardware execution is not implemented.
+  # Checked replay is available when enabled. Physical execution stays
+  # separately locked until a supervised soft-object trial provides the two
+  # site-measured O10Hand profiles below.
   vision_pick_and_drop:
     enabled: false
     # Explicit operator-provided local sample directory, not an MCP argument.
     sample_root: null
+    hardware_execution_enabled: false
+    # Exactly 10 right-hand O10 channels (0..4096), captured from this robot.
+    # Never guess these values: null keeps execute locked.
+    right_hand_open_profile: null
+    right_hand_soft_close_profile: null
+    # vision_pick_and_drop calls the existing arm_control/hand_control cards;
+    # it owns no additional ROS/DDS command publisher.
+    command_stride_frames: 20
+    arm_command_burst_ms: 200
+    start_tolerance_rad: 0.08
+    settle_tolerance_rad: 0.08
+    settle_timeout_s: 5.0
+    hand_duration_ms: 500
+    hand_dwell_s: 0.6
   # --- sensors ---
   joints:
     enabled: true

@@ -21,6 +21,22 @@ def vector(value, size):
     return [number(v) for v in value]
 
 
+def select_target(objects, target_label, target_id=None):
+    """Match a canonical VOP class; leave ambiguous choices to the caller."""
+    if not isinstance(target_label, str) or not target_label.strip():
+        raise ValueError("target_label must be a nonempty VOP class")
+    if not isinstance(objects, list) or any(not isinstance(obj, dict) for obj in objects):
+        raise ValueError("invalid object list")
+    candidates = [obj for obj in objects if isinstance(obj.get("label"), str)
+                  and obj["label"].strip().casefold() == target_label.strip().casefold()]
+    if target_id is not None:
+        candidates = [obj for obj in candidates if obj.get("id") == target_id]
+    if len(candidates) != 1:
+        return {"ok": False, "code": "TARGET_NOT_FOUND" if not candidates else "TARGET_AMBIGUOUS",
+                "target_label": target_label, "candidates": candidates}
+    return {"ok": True, "target_id": candidates[0]["id"], "target": candidates[0]}
+
+
 def build_preview(observation, profile, target_id, place_id, now):
     if not isinstance(observation, dict) or not isinstance(profile, dict):
         raise ValueError("observation and profile must be objects")
