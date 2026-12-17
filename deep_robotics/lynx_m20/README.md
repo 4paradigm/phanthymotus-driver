@@ -95,3 +95,30 @@ source timestamps; `info` reports the stream status. Other BMS fields
 temperatures) are not decoded.
 Consumers of the former `battery_0_*`/`battery_1_*` stream keys must switch
 to `bat1_*`/`bat2_*` respectively. The output topic and units are unchanged.
+
+## Dual-LiDAR Built-in IMU (`lidar_imu`)
+
+The read-only `lidar_imu` sensor card subscribes to both LiDAR built-in IMU
+topics (`/LIDAR/IMU201` and `/LIDAR/IMU202`, `sensor_msgs/msg/Imu`) in the
+robot domain with `BEST_EFFORT + VOLATILE` QoS and publishes flat JSON
+telemetry on `/{namespace}/state/lidar_imu` in the Core domain (at
+`lidar_imu.publish_interval_s`, default 0.25 s, when samples or channel state
+change). Set `lidar_imu.enabled: false` to omit the card.
+
+- Channels are named strictly by vendor sensor ID (`imu201` and `imu202`),
+  without assuming which sensor is physically mounted at the front or rear;
+  verify physical orientation and mounting on-site.
+- Orientation, angular velocity (rad/s), and linear acceleration (m/s²) are
+  validated independently per channel. 6-axis LiDAR IMUs that mark orientation
+  unavailable via `orientation_covariance[0] < 0` report `orientation: null`
+  while keeping `data_quality: "valid"` for finite gyro/accel readings.
+  Non-unit quaternions, non-finite numbers, and booleans are cleared to `null`.
+- Writer endpoint GIDs and DDS liveliness events are tracked per channel:
+  publisher loss or replacement immediately invalidates cached samples
+  (`no_publisher` / `waiting_for_sample`) until a new sample arrives. Samples
+  older than `lidar_imu.stale_after_s` (default 3.0 s) report `stale` and clear
+  readings to `null`. Read-only `info`/`query` calls never mutate cached state.
+- Canvas telemetry uses flat `imu201_*` and `imu202_*` prefixes (matching the
+  `battery` card's `bat1_*`/`bat2_*` convention); `query` returns the nested
+  per-channel snapshot with `source_header`, `received_at_unix_s`, and sample
+  counters. See `acceptance/lidar-imu.md` for hardware checks.

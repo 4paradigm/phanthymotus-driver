@@ -18,6 +18,10 @@ basic_server:
 battery:
   enabled: true
   stale_after_s: 3.0
+lidar_imu:
+  enabled: true
+  stale_after_s: 3.0
+  publish_interval_s: 0.25
 topics:
   battery: "/BATTERY_DATA"
   motion_info: "/MOTION_INFO"
@@ -27,6 +31,8 @@ topics:
   imu: "/IMU"
   lidar: "/LIDAR/POINTS"
   lidar_rear: "/LIDAR/POINTS2"
+  lidar_imu201: "/LIDAR/IMU201"
+  lidar_imu202: "/LIDAR/IMU202"
   hard_estop: "/HES_STATUS"
   charge: "/CHARGE"
   charge_status: "/CHARGE_STATUS"
