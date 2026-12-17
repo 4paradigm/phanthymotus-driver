@@ -11,6 +11,8 @@ deep-robotics-lynx-m20:
       read_only: true
       bind:
         create_host_path: false
+  env_file:
+    - /opt/phanthy-motus/.env
     - type: bind
       source: ${M20_HIKVISION_CA_FILE:-/dev/null}
       target: /run/secrets/m20_hikvision_device_cert.pem
