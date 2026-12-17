@@ -727,7 +727,7 @@ def test_stop_move_interrupts_running_rotate(monkeypatch):
 
 
 def test_rotate_refuses_non_walking_and_protection_modes(monkeypatch):
-    # 模式拒绝与 _do_move 逐字一致：26 → protection；非 2 → workmode + switch_mode 指引。
+    # 模式拒绝与 _do_move 逐字一致：26 → protection；非行走模式 → workmode + stand_up_lie_prone 指引。
     # 两种情况都必须在发出任何指令之前就拒绝（fake.cmds 为空）。
     module, _ = _load_device(monkeypatch)
 
@@ -744,7 +744,7 @@ def test_rotate_refuses_non_walking_and_protection_modes(monkeypatch):
     result = plugin_ready.dispatch(
         'rotate', {'_tool_name': 'loco_relative_move', 'angle_deg': 60})
     assert result['state'] == 'error'
-    assert 'workmode' in result['error'] and 'switch_mode' in result['error']
+    assert 'workmode' in result['error'] and 'stand_up_lie_prone' in result['error']
     assert fake_ready.cmds == []                        # 未发任何指令
 
 
@@ -1523,3 +1523,148 @@ def test_competing_action_reservation_released_after_exception(monkeypatch):
         plugin.dispatch('reset', {'_tool_name': 'semantic_action'})
     plugin.dispatch('rotate', {'_tool_name': 'loco_relative_move', 'angle_deg': 0})
     assert wait_rotate(plugin)['state'] == 'done'
+
+
+class GaitHighCtrl(FakeHighCtrl):
+    """Records the command field; WALK/RUN edges change the walking workmode."""
+    def __init__(self, mode=2, react=True, joint_vel=0.0):
+        super().__init__(mode=mode, gain_deg_per_tick=0)
+        self.actions, self.react, self.joint_vel = [], react, joint_vel
+    def get_joint_state(self):
+        joints = super().get_joint_state()
+        speed = self.joint_vel() if callable(self.joint_vel) else self.joint_vel
+        joints[3].vel = speed
+        return joints
+    def publish_cmd(self, x, y, z, action_cmd, index=0):
+        self.actions.append(action_cmd)
+        if self.react and action_cmd in ("WALK", "RUN") and not (x or y or z):
+            self.mode = {"WALK": 2, "RUN": 3}[action_cmd]
+        super().publish_cmd(x, y, z, action_cmd, index)
+
+
+def _walking_mode(plugin, model):
+    return plugin.dispatch("walking_mode", {"_tool_name": "loco", "walking_model": model})
+
+
+@pytest.mark.parametrize("start, model, edge, target", [
+    (2, "whole_body", "RUN", 3), (3, "lower_body", "WALK", 2)])
+def test_walking_mode_sends_one_sdk_edge_and_confirms(monkeypatch, start, model, edge, target):
+    module, _ = _load_device(monkeypatch)
+    fake = GaitHighCtrl(mode=start)
+    plugin = _rotate_plugin(module, monkeypatch, fake)
+    result = _walking_mode(plugin, model)
+    assert result["state"] == "completed" and result["command_sent"]
+    assert result["workmode"] == target
+    assert fake.actions.count(edge) == 1 and fake.actions[-1] == "DEFAULT"
+    assert not plugin.is_moving()
+
+
+def test_walking_mode_already_selected_sends_nothing(monkeypatch):
+    module, _ = _load_device(monkeypatch)
+    fake = GaitHighCtrl(mode=3)
+    plugin = _rotate_plugin(module, monkeypatch, fake)
+    result = _walking_mode(plugin, "whole_body")
+    assert result["state"] == "completed" and not result["command_sent"]
+    assert "RUN" not in fake.actions and "WALK" not in fake.actions
+
+
+@pytest.mark.parametrize("mode, model, fragment", [
+    (1, "whole_body", "two walking modes"), (26, "whole_body", "protection"),
+    (2, "run", "walking_model")])
+def test_walking_mode_refuses_without_an_edge(monkeypatch, mode, model, fragment):
+    module, _ = _load_device(monkeypatch)
+    fake = GaitHighCtrl(mode=mode)
+    plugin = _rotate_plugin(module, monkeypatch, fake)
+    result = _walking_mode(plugin, model)
+    assert result["state"] == "error" and fragment in result["error"]
+    assert "RUN" not in fake.actions and "WALK" not in fake.actions
+
+
+def test_walking_mode_reports_an_unconfirmed_switch(monkeypatch):
+    module, _ = _load_device(monkeypatch)
+    fake = GaitHighCtrl(mode=2, react=False)
+    plugin = _rotate_plugin(module, monkeypatch, fake)
+    monkeypatch.setattr(module.time, "sleep", lambda s: None)
+    clock = iter(range(1000))
+    monkeypatch.setattr(module.time, "monotonic", lambda: next(clock))
+    result = _walking_mode(plugin, "whole_body")
+    assert result["state"] == "error" and result["command_sent"]
+    assert fake.actions.count("RUN") == 1
+
+
+def _fake_clock(module, monkeypatch, step=0.05):
+    now = [0.0]
+    def sleep(seconds):
+        now[0] += seconds
+    monkeypatch.setattr(module.time, "sleep", sleep)
+    monkeypatch.setattr(module.time, "monotonic", lambda: now[0])
+
+
+def test_walking_mode_refuses_while_the_legs_are_moving(monkeypatch):
+    module, _ = _load_device(monkeypatch)
+    fake = GaitHighCtrl(mode=2, joint_vel=1.2)
+    plugin = _rotate_plugin(module, monkeypatch, fake)
+    _fake_clock(module, monkeypatch)
+    result = _walking_mode(plugin, "whole_body")
+    assert result["state"] == "error" and not result["command_sent"]
+    assert "settle" in result["error"]
+    assert "RUN" not in fake.actions and fake.mode == 2
+
+
+def test_walking_mode_waits_for_the_legs_to_settle(monkeypatch):
+    module, _ = _load_device(monkeypatch)
+    reads = iter([1.2] * 5 + [0.8, 0.1] + [0.05] * 100)
+    fake = GaitHighCtrl(mode=2, joint_vel=lambda: next(reads))
+    plugin = _rotate_plugin(module, monkeypatch, fake)
+    _fake_clock(module, monkeypatch)
+    result = _walking_mode(plugin, "whole_body")
+    assert result["state"] == "completed" and result["command_sent"]
+    assert fake.actions.count("RUN") == 1 and fake.mode == 3
+
+
+@pytest.mark.parametrize("mode, command", [(2, "DEFAULT"), (3, "RUN")])
+def test_move_publishes_the_gait_command_and_stops_on_default(monkeypatch, mode, command):
+    module, _ = _load_device(monkeypatch)
+    fake = GaitHighCtrl(mode=mode, react=False)
+    plugin = _rotate_plugin(module, monkeypatch, fake)
+    result = plugin.dispatch("move", {"_tool_name": "loco", "vx": 0.9, "duration": 0.1})
+    assert result["state"] == "moving"
+    plugin._move_thread.join(2)
+    moving = {cmd for (x, y, z), cmd in zip(fake.cmds, fake.actions) if x}
+    assert moving == {command}
+    assert fake.cmds[-1] == (0, 0, 0) and fake.actions[-1] == "DEFAULT"
+
+
+def test_move_ends_when_the_gait_changes_underneath_it(monkeypatch):
+    module, _ = _load_device(monkeypatch)
+    fake = GaitHighCtrl(mode=3, react=False)
+    plugin = _rotate_plugin(module, monkeypatch, fake)
+    plugin.dispatch("move", {"_tool_name": "loco", "vx": 0.9, "duration": 5})
+    time.sleep(0.1)
+    fake.mode = 2
+    plugin._move_thread.join(2)
+    assert not plugin._move_thread.is_alive()
+    sent = len(fake.cmds)
+    assert fake.cmds[-1] == (0, 0, 0) and fake.actions[-1] == "DEFAULT"
+    time.sleep(0.1)
+    assert len(fake.cmds) == sent
+
+
+def test_rotate_in_whole_body_walking_turns_on_run_frames(monkeypatch):
+    module, _ = _load_device(monkeypatch)
+    fake = GaitHighCtrl(mode=3, react=False)
+    fake.gain = 3.0
+    plugin = _rotate_plugin(module, monkeypatch, fake)
+    plugin.dispatch("rotate", {"_tool_name": "loco_relative_move", "angle_deg": 30})
+    result = wait_rotate(plugin, timeout_s=10)
+    assert result["state"] == "done", result
+    assert {cmd for (x, y, z), cmd in zip(fake.cmds, fake.actions) if z} == {"RUN"}
+
+
+def test_preset_action_from_whole_body_walking_returns_to_walking_first(monkeypatch):
+    module, _ = _load_device(monkeypatch)
+    fake = GaitHighCtrl(mode=3)
+    plugin = _rotate_plugin(module, monkeypatch, fake)
+    prepared = plugin._prepare_workmode(2, "wave")
+    assert prepared["state"] == "completed" and prepared["workmode"] == 2
+    assert [step["command"] for step in prepared["steps"]] == ["WALK"]

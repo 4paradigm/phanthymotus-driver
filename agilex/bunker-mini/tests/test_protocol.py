@@ -109,9 +109,10 @@ def test_remote_controller_switches_sticks_and_counter():
 
 def test_battery_bms_state_and_alarm_frames():
     assert BATTERY_STATE_ID == 0x361
-    assert decode_battery_state(bytes.fromhex("5a550edcfff600fa")) == {
-        "soc_percent": 90, "soh_percent": 85, "voltage_v": 38.04,
-        "current_a": -1.0, "temperature_c": 25.0}
+    # Hardware capture from Bunker Mini 2.0 (0x361): 0x0105 = 261 -> 26.1 V
+    assert decode_battery_state(bytes.fromhex("35630105fffe00ce")) == {
+        "soc_percent": 53, "soh_percent": 99, "voltage_v": 26.1,
+        "current_a": -0.2, "temperature_c": 20.6}
     assert BATTERY_ALARM_ID == 0x362
     assert decode_battery_alarms(bytes.fromhex("04810401")) == {
         "alarm_status_1": 4, "alarm_status_2": 129,

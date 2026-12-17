@@ -8,7 +8,7 @@ control/query, plus rclpy topic mirroring for sensor streams, on top of the same
 `common/vendor_runtime.py` bundle/MCP skeleton as `agibot/AimDK_X2`.
 
 Compute-unit layout (fixed internal IPs, dev guide §3.2):
-  - HDU 10.42.10.10 — interaction: :59301 TTS/AgentControl/MicSource, :56666 HalAudio
+  - HDU 10.42.10.10 — interaction: :59301 TTS/AgentControl, :56666 HalAudio/MicSource
     volume/PlayFile/StopPlay, :51049 ResourceService
   - ADU 10.42.10.11 — :50807 Mapping/Localization/Topo, :53176 PncService navigation,
     :50583 SLAM relocalization
@@ -27,6 +27,7 @@ import base64
 import json
 import math
 import os
+import re
 import sqlite3
 import struct
 import threading
@@ -48,10 +49,14 @@ try:
     from .depth_image import compress_depth
     from .domain_bridge import BridgePublisher, CoreBridge
     from .loco_servo import LocoServoPlugin
+    from .skill_state import TOPIC as SKILL_STATE_TOPIC, SkillStateSubscriber
+    from . import cameras as a3_cameras
 except ImportError:  # main.py loads this module as a top-level file in the image
     from depth_image import compress_depth
     from domain_bridge import BridgePublisher, CoreBridge
     from loco_servo import LocoServoPlugin
+    from skill_state import TOPIC as SKILL_STATE_TOPIC, SkillStateSubscriber
+    import cameras as a3_cameras
 
 
 def _core_topic(namespace: str, suffix: str) -> str:
@@ -154,9 +159,9 @@ def _acp_notify(action_id: str, status: str, result: dict, tool: str = ""):
 # Vendor constants (AimDK v3.2 dev guide §7 — values taken verbatim from the docs)
 # ---------------------------------------------------------------------------
 
-# motion_play duration ceiling — must stay consistent with the 600 s x-completion
-# timeout declared in MotionPlayPlugin.get_tool.
-MOTION_PLAY_MAX_DURATION_MS = 600_000
+# motion_play duration ceiling: below the 600 s x-completion timeout declared in
+# MotionPlayPlugin.get_tool, leaving time for the RPCs and the ACP callback.
+MOTION_PLAY_MAX_DURATION_MS = 590_000
 
 # 14 fixed arm joints (docs §7.1.4) — order matters, matches arm_joint_state.name.
 ARM_JOINTS = {
@@ -303,9 +308,7 @@ HAND_JOINT_ALIASES = {
     "right_pinky_bent_1": "R_pinky_pip_joint",
 }
 
-# Mic source (docs §7.3.5): 0=internal (v3.2 has a known hardware BUG — avoid),
-# 1=external (recommended).
-MIC_SOURCES = {"internal": 0, "external": 1}
+MIC_SOURCES = {"mic": 0, "ext_mic": 1}
 
 # TTS priority levels (docs §7.2.1 PlayTTS): INTERACTION_L6 is the documented example.
 TTS_PRIORITY_LEVELS = {"background": "BACKGROUND_L1", "service": "SERVICE_L2", "interaction": "INTERACTION_L6"}
@@ -356,20 +359,12 @@ RESOURCE_TYPE_NAMES = {
 # back to the activity stream — no image shown), so RGB is re-encoded to JPEG and depth
 # to zlib-compressed uint16 (both per README_dev's recommended patterns; the raw
 # sensor_msgs/Image mirror would also cost 614KB/frame on the depth channel).
+# Derived from cameras.STREAMS, the single A3 camera inventory. A3 runtime names
+# these <side>_fisheye_camera/rgb. The similarly named head_front_*_camera/image
+# paths are documented variants with no publisher on the deployed Ultra unit.
 CAMERA_TOPICS = {
-    # A3 runtime names these as <side>_fisheye_camera/rgb. The similarly named
-    # head_front_*_camera/image paths are documented variants with no publisher
-    # on the deployed Ultra unit.
-    "head_left_fisheye": ("/hal/head_left_fisheye_camera/rgb", "image/jpeg", "头部左鱼眼相机 RGB"),
-    "head_right_fisheye": ("/hal/head_right_fisheye_camera/rgb", "image/jpeg", "头部右鱼眼相机 RGB"),
-    "head_rear_fisheye": ("/hal/head_rear_fisheye_camera/rgb", "image/jpeg", "头部后鱼眼相机 RGB"),
-    "head_stereo_left_fisheye": ("/hal/head_stereo_left_fisheye_camera/rgb", "image/jpeg", "头部双目交互左相机 RGB"),
-    "head_stereo_right_fisheye": ("/hal/head_stereo_right_fisheye_camera/rgb", "image/jpeg", "头部双目交互右相机 RGB"),
-    "armpit_right_fisheye": ("/hal/armpit_right_fisheye_camera/rgb", "image/jpeg", "右腋下鱼眼相机 RGB"),
-    "chest_front_d457_rgb": ("/hal/chest_front_d457_camera/rgb", "image/jpeg", "胸前 D457 相机 RGB"),
-    "chest_front_d457_depth": ("/hal/chest_front_d457_camera/depth", "image/depth-zlib", "胸前 D457 相机深度"),
-    "waist_front_d415_rgb": ("/hal/waist_front_d415_camera/rgb", "image/jpeg", "腰前 D415 相机 RGB"),
-    "waist_front_d415_depth": ("/hal/waist_front_d415_camera/depth", "image/depth-zlib", "腰前 D415 相机深度"),
+    key: (spec["robot_topic"], spec["format"], spec["title"])
+    for key, spec in a3_cameras.STREAMS.items()
 }
 # H265 foxglove CompressedVideo streams exist too, but consumer-side H265 decode support
 # is inconsistent — the raw sensor_msgs/Image feeds are mirrored and re-encoded instead
@@ -614,6 +609,10 @@ class A3Nodes:
         self.media_robot = None
         self._media_ros_executor = None
         self._media_ros_thread = None
+        # Requested vs applied generation of the active camera set; see
+        # set_active_camera_streams / _apply_camera_subscriptions.
+        self._camera_sub_lock = threading.Condition(threading.RLock())
+        self._camera_sub_gen = self._camera_sub_done = 0
         try:
             # Keep large Image/PointCloud2 and audio deserialization out of the
             # state/command executor.  A separate node is required: a node
@@ -632,7 +631,7 @@ class A3Nodes:
                 context=ros2.ctx_robot, num_threads=media_threads)
             self._media_ros_executor.add_node(self.media_robot)
             self._media_ros_thread = threading.Thread(
-                target=self._media_ros_executor.spin, daemon=True,
+                target=self._spin_media, daemon=True,
                 name="a3-media-ros-executor")
             self._media_ros_thread.start()
         except Exception as exc:
@@ -683,6 +682,8 @@ class A3Nodes:
 
         self.lock = threading.RLock()
         self.values = {}
+        self._skill_status_received_at = 0.0
+        self._skill_state_subscriber = None
         self._json_stream_pubs = {}
 
         self._String = String
@@ -692,6 +693,19 @@ class A3Nodes:
         self._AudioPlayback = AudioPlayback
         self._AudioChunk = AudioChunk
         self._UInt8MultiArray = UInt8MultiArray
+        # Serialize competing canvas starts without blocking HAL recording on RPC.
+        self._mic_control = threading.Lock()
+        self._mic_users = set()  # canvas instance IDs sharing the selected card
+        self._mic_key = None
+        self._mic_generation = 0
+        self._voice_configured = False
+        # Monotonic time of the last capture frame per channel layout. The HDU
+        # names no device on /audiohal/audio/capture, so the layout is the only
+        # proof that the selected microphone is really there (USB receiver
+        # plugged in) — mic_source reads back 1 with nothing connected.
+        self._source_seen = {"mic": 0.0, "ext_mic": 0.0}
+        self._source_seen_cond = threading.Condition()
+        self._source_detect_s = float(config.get("mic_detect_timeout_s", 1.5))
         self._audio_buffers = {"mic": bytearray(), "ext_mic": bytearray()}
         self._audio_lock = threading.Lock()
         self._audio_received = {"mic": 0, "ext_mic": 0}
@@ -758,6 +772,22 @@ class A3Nodes:
         self._encoding_keys = set()
         self._media_failures = set()
         self._media_received = {}
+        self._media_published = {}
+        self._media_last_frame = {}
+        self._media_errors = {}
+        # (width, height) last seen on each published camera topic, keyed like
+        # self.streams. Feeds the camera_info declarations.
+        self.camera_frame_sizes = {}
+        # Native size of each raw frame when this process sees it (local mode).
+        self.camera_source_sizes = {}
+        # Camera subscriptions exist only while their stream is active. They
+        # are created/destroyed on the media spin thread (`_spin_media`).
+        self._camera_sub_specs = {}
+        self._camera_subs = {}
+        defer_cameras = bool(config.get("plugins", {}).get("ext_camera", {}).get("enabled", False))
+        # Active camera stream names when gated by ext_camera (None = all active).
+        self._active_camera_streams = set() if defer_cameras else None
+        self.camera_preview_config = _load_camera_preview_config(config)
         self._stream_errors = {}
         # 快照卡的帧源：两条编码路径（relay 转发 / 容器内重编码）都在发布前
         # 写入，快照卡按「不超过 N 秒」读取。缓存只管被卡片登记过的流，时间戳
@@ -845,9 +875,21 @@ class A3Nodes:
                             output.data = list(packet)
                             pub.publish(output)
                     return
+                # Refresh observed dimensions on every frame so mode changes or
+                # stream stop/restart update camera_info immediately; the helper
+                # only logs when the observed size actually changes.
+                if key.startswith("camera_"):
+                    self._observe_camera_frame(key, msg)
+                    if not self.is_camera_stream_active(key):
+                        return
                 if self._jazzy_relay and key.startswith("camera_"):
-                    self.latest_frames.put(key, msg)
-                    pub.publish(msg)
+                    try:
+                        self.latest_frames.put(key, msg)
+                        pub.publish(msg)
+                        self._record_media_published(key)
+                    except Exception as exc:
+                        self._media_errors[key] = f"相机帧转发失败: {exc}"
+                        print(f"[media] relay publish failed key={key} topic={robot_topic}: {exc}", flush=True)
                     return
                 if re_encode is not None:
                     # JPEG/depth conversion can be slower than the camera
@@ -897,11 +939,25 @@ class A3Nodes:
             elif self._jazzy_relay and key.startswith("camera_"):
                 msg_type = self._CompressedImage
                 robot_topic = _core_topic(namespace, key)
-            try:
-                subscription_node.create_subscription(msg_type, robot_topic, callback, qos or sensor_qos, **kwargs)
-            except TypeError:
-                # Test doubles and old rclpy releases may not expose callback_group.
-                subscription_node.create_subscription(msg_type, robot_topic, callback, qos or sensor_qos)
+            sub_qos = qos or sensor_qos
+            if key.startswith("camera_"):
+                stream_name = key[len("camera_"):]
+                self._camera_sub_specs[stream_name] = (
+                    subscription_node, msg_type, robot_topic, callback, sub_qos, kwargs
+                )
+                if not defer_cameras:
+                    try:
+                        sub = subscription_node.create_subscription(msg_type, robot_topic, callback, sub_qos, **kwargs)
+                    except TypeError:
+                        # Test doubles and old rclpy releases may not expose callback_group.
+                        sub = subscription_node.create_subscription(msg_type, robot_topic, callback, sub_qos)
+                    self._camera_subs[stream_name] = (subscription_node, sub)
+            else:
+                try:
+                    subscription_node.create_subscription(msg_type, robot_topic, callback, sub_qos, **kwargs)
+                except TypeError:
+                    # Test doubles and old rclpy releases may not expose callback_group.
+                    subscription_node.create_subscription(msg_type, robot_topic, callback, sub_qos)
             self.streams[key] = {"robot_topic": robot_topic, "topic": core_topic, "format": fmt}
 
         self._encode_and_publish = self._encode_and_publish_frame
@@ -959,7 +1015,7 @@ class A3Nodes:
         if self._pb is not None:
             try:
                 from aimdk.protocol.skill_pilot import skill_pilot_channel_pb2
-                self._pb["skill"] = getattr(skill_pilot_channel_pb2, "SkillPilotStatus", None)
+                self._pb["skill"] = getattr(skill_pilot_channel_pb2, "SkillPilotState", None)
             except (ImportError, AttributeError):
                 self._pb["skill"] = None
             try:
@@ -996,12 +1052,14 @@ class A3Nodes:
                    json_filter=self._decode_bms)
             mirror("estop", wrapper_type, estop_topic, "data/json",
                    json_filter=self._decode_emergency)
-            mirror("skill_status", wrapper_type, "/skill/pilot/skill_status",
-                   "data/json", json_filter=self._decode_skill_status)
             print(f"[state] subscribed battery={bms_topic} estop={estop_topic}", flush=True)
         else:
             missing = "a3_aimdk protobuf" if self._pb is None else "ros2_plugin_proto RosMsgWrapper"
             print(f"[state] battery/estop subscriptions unavailable: missing {missing}", flush=True)
+
+        plugins_cfg = config.get("plugins", {})
+        if plugins_cfg.get("auto_charging", {}).get("enabled"):
+            self._start_skill_state(namespace)
 
         # BMS and emergency channels are event/state reports, not high-rate
         # sensors.  Republish the latest decoded value once per second so the
@@ -1013,27 +1071,19 @@ class A3Nodes:
         self._audio_publishers = {}
         self.speaker_subscription = None
         if AudioCapture is not None and AudioPlayback is not None and AudioChunk is not None:
-            # This A3 firmware has no writer on /agent/process_audio_output;
-            # its live capture endpoint is /audiohal/audio/capture.  Keep the
-            # external card on its own route rather than duplicating internal
-            # microphone audio into it.
-            for key, topic in (("mic", "/audiohal/audio/capture"),
-                               ("ext_mic", "/agent/audio/data/external")):
+            # HAL switches the physical input on one capture topic.
+            topic = "/audiohal/audio/capture"
+            for key in ("mic", "ext_mic"):
                 core_topic = _core_topic(namespace, f"{key}/audio")
-                pub = self.core.create_publisher(AudioChunk, core_topic, 5)
-                self._audio_publishers[key] = pub
-                try:
-                    (self.media_robot or self.robot).create_subscription(
-                        AudioCapture, topic,
-                        lambda msg, pub=pub, key=key: self._publish_audio(pub, key, msg), audio_qos,
-                        callback_group=self._audio_callback_group)
-                except TypeError:
-                    (self.media_robot or self.robot).create_subscription(
-                        AudioCapture, topic,
-                        lambda msg, pub=pub, key=key: self._publish_audio(pub, key, msg), audio_qos)
-                self.audio_topics[key] = {"robot_topic": topic, "topic": core_topic,
-                                          "format": "audio/pcm-16k"}
-
+                self._audio_publishers[key] = self.core.create_publisher(AudioChunk, core_topic, 5)
+                output = {"topic": core_topic, "format": "audio/pcm-16k"}
+                self.audio_topics[key] = {"robot_topic": topic, **output, "topic_out": [output]}
+            node = self.media_robot or self.robot
+            try:
+                node.create_subscription(AudioCapture, topic, self._publish_audio, audio_qos,
+                                         callback_group=self._audio_callback_group)
+            except TypeError:
+                node.create_subscription(AudioCapture, topic, self._publish_audio, audio_qos)
 
         # -- command publishers (robot domain) --
         self.wrapper_available = self._probe_wrapper_type() is not None
@@ -1215,11 +1265,41 @@ class A3Nodes:
             payload = struct.pack("<%dh" % len(resampled), *resampled)
         return payload
 
-    def _publish_audio(self, publisher, key, msg):
-        """Queue PCM and publish ASR-sized 32 ms frames at real-time speed."""
+    def _publish_audio(self, msg):
+        # HDU hal_audio.yaml: inter_mic has 8 mics + 2 references,
+        # outer_mic has 1 mic + 1 reference. Route each frame independently
+        # so a microphone switch needs no driver restart.
+        mics = getattr(msg, "mic_channels", 0)
+        refs = getattr(msg, "ref_channels", 0)
+        if not mics and refs:
+            mics = getattr(getattr(msg, "info", None), "channels", 0) - refs
+        key = "ext_mic" if (mics, refs) == (1, 1) else "mic"
+        self._note_source_frame(key)
+        publisher = self._audio_publishers[key]
         chunk = self._audio_chunk(msg)
         payload = bytes(getattr(chunk, "data", ()))
         self._queue_audio_payload(publisher, key, payload, self._capture_stamp_ns(msg))
+
+    def _note_source_frame(self, key):
+        with self._source_seen_cond:
+            self._source_seen[key] = time.monotonic()
+            self._source_seen_cond.notify_all()
+
+    def wait_for_source(self, key, since, timeout):
+        """True once a capture frame with ``key``'s layout arrives after ``since``."""
+        deadline = time.monotonic() + timeout
+        with self._source_seen_cond:
+            while self._source_seen[key] <= since:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    return False
+                self._source_seen_cond.wait(left)
+            return True
+
+    def source_detected(self, key, window=2.0):
+        with self._source_seen_cond:
+            seen = self._source_seen[key]
+        return bool(seen) and time.monotonic() - seen <= window
 
     @staticmethod
     def _capture_stamp_ns(msg):
@@ -1262,14 +1342,14 @@ class A3Nodes:
         self._audio_received[key] = self._audio_received.get(key, 0) + 1
         if self._audio_received[key] == 1 or self._audio_received[key] % 500 == 0:
             print(f"[audio] received={self._audio_received[key]} key={key} bytes={len(payload)}", flush=True)
-        if key == "mic":
-            # Recording needs every sample, so tap the raw capture payload
-            # before the bounded buffer below drops old audio for live ASR.
-            # Prefer the HAL capture stamp so the tap shares the camera clock;
-            # only fall back to the wall clock when the message carries none.
-            self._fanout_audio_tap(stamp_ns if stamp_ns is not None else time.time_ns(), payload)
+        # Recording follows the selected HAL input. Tap before the bounded
+        # ASR queue drops samples and keep the camera-aligned capture stamp.
+        self._fanout_audio_tap(stamp_ns if stamp_ns is not None else time.time_ns(), payload)
         with self._audio_lock:
-            buffer = self._audio_buffers.setdefault(key, bytearray())
+            if self._mic_key != key:
+                return
+            generation = self._mic_generation
+            buffer = self._audio_buffers[key]
             buffer.extend(payload)
             # Bound latency to roughly 128 ms; old audio is less useful than
             # dropping it when the consumer is behind.
@@ -1286,14 +1366,14 @@ class A3Nodes:
         q = self._audio_queues[key]
         for frame in frames:
             try:
-                q.put_nowait((publisher, frame, None))
+                q.put_nowait((publisher, frame, generation))
             except queue.Full:
                 try:
                     q.get_nowait()
                 except queue.Empty:
                     continue
                 try:
-                    q.put_nowait((publisher, frame, None))
+                    q.put_nowait((publisher, frame, generation))
                 except queue.Full:
                     pass
         with self._audio_thread_lock:
@@ -1307,7 +1387,7 @@ class A3Nodes:
         q = self._audio_queues[key]
         next_deadline = time.monotonic()
         while True:
-            publisher, data, header = q.get()
+            publisher, data, generation = q.get()
             delay = next_deadline - time.monotonic()
             if delay > 0:
                 time.sleep(delay)
@@ -1317,14 +1397,13 @@ class A3Nodes:
                 # timestamp, so downstream buffering tracks this stream.
                 output.header.stamp = self.clock.now().to_msg()
             except (AttributeError, TypeError):
-                if header is not None:
-                    try:
-                        output.header = header
-                    except AttributeError:
-                        pass
+                pass
             output.format = "audio/pcm-16k"
             output.data = list(data)
-            publisher.publish(output)
+            with self._audio_lock:
+                if self._mic_key != key or self._mic_generation != generation:
+                    continue  # The card stopped while this frame was queued.
+                publisher.publish(output)
             # Never catch up by publishing several old frames back-to-back.
             # Once late, restart the real-time clock and discard queued stale
             # frames through the bounded queue instead.
@@ -1334,7 +1413,7 @@ class A3Nodes:
                 next_deadline = now
 
     def register_audio_tap(self):
-        """Return a bounded queue of the same paced 32 ms PCM frames.
+        """Return a bounded queue of raw captured PCM before card gating and pacing.
 
         The recorder consumes this in-process stream instead of subscribing to
         the bridge-published topic, which it cannot discover on the real robot.
@@ -1403,6 +1482,112 @@ class A3Nodes:
         except Exception:
             return None
 
+    def _observe_camera_frame(self, key, msg):
+        """Record frame sizes for `key`, for the camera_info declaration.
+
+        Relay mode: `msg` is the relay's CompressedImage. The published RGB
+        size is read from the JPEG SOF marker. Native sizes come from the
+        relay's source-size file instead (see `camera_source_size`).
+        Local mode: `msg` is the raw sensor_msgs/Image. Its size is the native
+        size, and also the published RGB size, because the local JPEG encoder
+        does not resize. Depth is always published at the 640x480 contract and
+        needs no observation.
+        Never raises. A size that cannot be read keeps the previous value.
+        """
+        size = None
+        try:
+            if self._jazzy_relay:
+                if not key.endswith("_depth"):
+                    size = a3_cameras.jpeg_size(bytes(getattr(msg, "data", b"")[:65536]))
+            else:
+                width, height = int(msg.width), int(msg.height)
+                if width > 0 and height > 0:
+                    self.camera_source_sizes[key] = (width, height)
+                    if not key.endswith("_depth"):
+                        size = (width, height)
+        except Exception:
+            size = None
+        if size is not None:
+            if self.camera_frame_sizes.get(key) != size:
+                print(f"[media] frame size key={key} size={size[0]}x{size[1]}", flush=True)
+            self.camera_frame_sizes[key] = size
+
+    def camera_source_size(self, key):
+        """Native (width, height) of the raw HAL frame behind `key`, or None."""
+        if self._jazzy_relay:
+            size = _relay_source_sizes().get(key[len("camera_"):] if key.startswith("camera_") else key)
+            return tuple(size) if size else None
+        return self.camera_source_sizes.get(key)
+
+    def set_active_camera_streams(self, stream_names):
+        """Subscribe exactly `stream_names` (None = all); stopped streams are released.
+
+        The change is applied on the media spin thread and this call waits for
+        it (≤2 s). Destroying a subscription from any other thread races the
+        executor: on the A3 it killed the spin thread with InvalidHandle and no
+        camera callback ran again. Without a spin thread (tests, fallback node)
+        it is applied inline.
+        """
+        with self._camera_sub_lock:
+            self._active_camera_streams = None if stream_names is None else set(stream_names)
+            self._camera_sub_gen += 1
+            gen, spinner = self._camera_sub_gen, self._media_ros_thread
+            if spinner is None or not spinner.is_alive() or spinner is threading.current_thread():
+                self._apply_camera_subscriptions()
+            elif not self._camera_sub_lock.wait_for(lambda: self._camera_sub_done >= gen, timeout=2.0):
+                print("[media] camera subscription change still pending after 2 s", flush=True)
+
+    def _spin_media(self):
+        """Media executor loop; the only place camera subscriptions change."""
+        executor = self._media_ros_executor
+        ok = getattr(getattr(executor, "context", None), "ok", lambda: True)
+        while ok():
+            try:
+                executor.spin_once(timeout_sec=0.05)
+            except Exception as exc:
+                # A take on a subscription destroyed after dispatch; harmless.
+                if type(exc).__name__ != "InvalidHandle":
+                    raise
+                print(f"[media] dropped callback of a destroyed subscription: {exc}", flush=True)
+            self._apply_camera_subscriptions()
+
+    def _apply_camera_subscriptions(self):
+        with self._camera_sub_lock:
+            if self._camera_sub_done == self._camera_sub_gen:
+                return
+            names = self._active_camera_streams
+            wanted = set(self._camera_sub_specs) if names is None else set(names) & set(self._camera_sub_specs)
+            for name in sorted(set(self._camera_subs) - wanted):
+                sub_node, sub = self._camera_subs.pop(name)
+                self._media_errors.pop(f"camera_{name}", None)
+                try:
+                    sub_node.destroy_subscription(sub)
+                except Exception as exc:
+                    print(f"[media] failed to destroy camera subscription key=camera_{name}: {exc}", flush=True)
+            for name in sorted(wanted - set(self._camera_subs)):
+                sub_node, msg_type, robot_topic, callback, sub_qos, kwargs = self._camera_sub_specs[name]
+                try:
+                    try:
+                        sub = sub_node.create_subscription(msg_type, robot_topic, callback, sub_qos, **kwargs)
+                    except TypeError:
+                        sub = sub_node.create_subscription(msg_type, robot_topic, callback, sub_qos)
+                except Exception as exc:
+                    self._media_errors[f"camera_{name}"] = f"相机订阅创建失败: {exc}"
+                    print(f"[media] failed to create camera subscription key=camera_{name}: {exc}", flush=True)
+                    continue
+                self._media_errors.pop(f"camera_{name}", None)
+                self._camera_subs[name] = (sub_node, sub)
+            self._camera_sub_done = self._camera_sub_gen
+            self._camera_sub_lock.notify_all()
+
+    def is_camera_stream_active(self, key):
+        """Return whether `key` (e.g. `camera_head_left_fisheye`) should encode/publish."""
+        active = self._active_camera_streams
+        if active is None:
+            return True
+        name = key[len("camera_"):] if key.startswith("camera_") else key
+        return name in active
+
     def _clear_encoding(self, key):
         with self._encode_lock:
             self._encoding_keys.discard(key)
@@ -1427,7 +1612,7 @@ class A3Nodes:
     _CV2_COLOR = {"rgb8": "COLOR_RGB2BGR"}
 
     def _encode_rgb(self, msg):
-        """sensor_msgs/Image (rgb8/bgr8) → CompressedImage jpeg (quality 50)."""
+        """sensor_msgs/Image (rgb8/bgr8) → CompressedImage jpeg."""
         try:
             import cv2  # noqa: F401 — presence check only
             import numpy as np
@@ -1448,7 +1633,9 @@ class A3Nodes:
             conversion = self._CV2_COLOR.get(encoding)
             if conversion is not None:
                 img = cv2.cvtColor(img, getattr(cv2, conversion))
-            ok, jpeg = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 50])
+            preview = getattr(self, "camera_preview_config", {})
+            quality = int(preview.get("local_jpeg_quality", 50))
+            ok, jpeg = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, quality])
             if not ok:
                 return None
             out = self._CompressedImage()
@@ -1461,8 +1648,8 @@ class A3Nodes:
     def _encode_depth(self, msg):
         """Publish the fixed Motus image/depth-zlib layout."""
         try:
-            data = compress_depth(msg)
-        except (ImportError, ValueError):
+            data = compress_depth(msg, a3_cameras.depth_to_contract)
+        except (ImportError, ValueError, TypeError, AttributeError):
             return None
         out = self._CompressedImage()
         out.format = "16UC1; compressedDepth zlib"
@@ -1653,24 +1840,57 @@ class A3Nodes:
             "data_size": len(cls._wrapper_bytes(msg)),
         }
 
-    def _decode_skill_status(self, msg):
-        if self._pb is None:
-            return jsonable(msg)
-        status_type = self._pb.get("skill")
+    def _start_skill_state(self, namespace):
+        status_type = (self._pb or {}).get("skill")
         if status_type is None:
-            return jsonable(msg)
-        status = status_type()
+            print("[skill_state] unavailable: missing AimDK SkillPilotState", flush=True)
+            return
+        from google.protobuf.message import DecodeError
+
+        core_topic = _core_topic(namespace, "skill_status")
+        pub = self.core.create_publisher(self._String, core_topic, 5)
+
+        def store(payload):
+            try:
+                status = status_type.FromString(payload)
+            except DecodeError as exc:
+                raise ValueError("could not decode SkillPilotState") from exc
+            value = self._protobuf_json(status)
+            with self.lock:
+                self.values["skill_status"] = value
+                self._skill_status_received_at = time.monotonic()
+            output = self._String()
+            output.data = json.dumps(value, ensure_ascii=False)
+            pub.publish(output)
+
         try:
-            status.ParseFromString(self._wrapper_bytes(msg))
-        except Exception:
-            return jsonable(msg)
-        return jsonable(status)
+            subscription = SkillStateSubscriber(self.rpc.mdu_port, store, self._clear_skill_state)
+        except ImportError:
+            print("[skill_state] unavailable: missing paho-mqtt", flush=True)
+            return
+        self._skill_state_subscriber = subscription
+        self.streams["skill_status"] = {"robot_topic": SKILL_STATE_TOPIC, "topic": core_topic, "format": "data/json"}
+        subscription.start()
+        atexit.register(subscription.close)
+
+    def _clear_skill_state(self):
+        with self.lock:
+            self.values.pop("skill_status", None)
+            self._skill_status_received_at = 0.0
 
     # -- generic mirror callback ------------------------------------------------
 
     def snapshot(self, key):
         with self.lock:
             return self.values.get(key, {})
+
+    def auto_charging_sample(self):
+        with self.lock:
+            # SkillPilot normally publishes every second. An old Idle cannot arm START.
+            if time.monotonic() - self._skill_status_received_at > 5.0:
+                return self._skill_status_received_at, None
+            value = self.values.get("skill_status", {}).get("auto_charging")
+            return self._skill_status_received_at, value
 
     def _publish_joint_streams(self):
         with self._joint_cache_lock:
@@ -1808,20 +2028,35 @@ class A3Nodes:
         output.data = json.dumps(payload, ensure_ascii=False)
         self._imu_pub.publish(output)
 
-    def _encode_and_publish_frame(self, encoder, msg, pub, topic, stream_key=None):
+    def _record_media_published(self, key):
+        self._media_published[key] = self._media_published.get(key, 0) + 1
+        self._media_last_frame[key] = time.monotonic()
+        self._media_errors.pop(key, None)
+
+    def _encode_and_publish_frame(self, encoder, msg, pub, topic, key=None):
         try:
             out = encoder(msg)
             if out is not None:
-                if stream_key is not None:
-                    self.latest_frames.put(stream_key, out)
+                if key is not None:
+                    self.latest_frames.put(key, out)
                 pub.publish(out)
-            elif topic not in self._media_failures:
-                self._media_failures.add(topic)
-                print(f"[media] encoder produced no frame topic={topic} "
-                      f"encoding={getattr(msg, 'encoding', '')} "
-                      f"size={getattr(msg, 'width', 0)}x{getattr(msg, 'height', 0)} "
-                      f"step={getattr(msg, 'step', 0)}", flush=True)
+                if key is not None:
+                    self._record_media_published(key)
+            else:
+                if key is not None:
+                    self._media_errors[key] = (
+                        f"图像编码未产生有效帧 (encoding={getattr(msg, 'encoding', '')}, "
+                        f"size={getattr(msg, 'width', 0)}x{getattr(msg, 'height', 0)})"
+                    )
+                if topic not in self._media_failures:
+                    self._media_failures.add(topic)
+                    print(f"[media] encoder produced no frame topic={topic} "
+                          f"encoding={getattr(msg, 'encoding', '')} "
+                          f"size={getattr(msg, 'width', 0)}x{getattr(msg, 'height', 0)} "
+                          f"step={getattr(msg, 'step', 0)}", flush=True)
         except Exception as exc:
+            if key is not None:
+                self._media_errors[key] = f"图像编码/发布失败: {exc}"
             print(f"[media] encode failed topic={topic}: {exc}", flush=True)
 
     def speaker_start(self, input_topic: str):
@@ -1831,17 +2066,51 @@ class A3Nodes:
         self.speaker_pub = getattr(self, "speaker_pub", None) or self.robot.create_publisher(
             self._AudioPlayback, "/audiohal/audio/playback", 10)
 
+        received = published = rejected = 0
+
         def callback(msg):
+            nonlocal received, published, rejected
+            received += 1
+            try:
+                if msg.format != "audio/pcm-16k":
+                    preview = ascii(msg.format[:200])[:200]
+                    raise ValueError(f"unsupported audio format {preview}")
+                payload = bytes(msg.data)
+                if not payload:
+                    return
+                if len(payload) % 2:
+                    raise ValueError("PCM16 payload must contain complete 16-bit samples")
+            except (TypeError, ValueError) as exc:
+                rejected += 1
+                if rejected == 1 or rejected % 100 == 0:
+                    print(f"[speaker] rejected={rejected} topic={input_topic}: {exc}", flush=True)
+                return
             out = self._AudioPlayback()
             if hasattr(out, "stamps") and hasattr(msg, "header"):
                 out.stamps = msg.header.stamp
-            out.data = msg.data
+            out.info.channels = 1
+            out.info.sample_rate = 16000
+            out.info.sample_format = "S16LE"
+            out.info.coding_format = "pcm"
+            out.data.data = array("B", payload)
             out.pkg_name = "phanthymotus"
             out.token_id = "phanthymotus"
-            self.speaker_pub.publish(out)
+            try:
+                self.speaker_pub.publish(out)
+            except Exception as exc:
+                print(f"[speaker] publish failed topic={input_topic}: {exc}", flush=True)
+                return
+            published += 1
+            if published == 1 or published % 1000 == 0:
+                print(f"[speaker] topic={input_topic} received={received} "
+                      f"published={published} rejected={rejected}", flush=True)
 
+        from rclpy.qos import QoSProfile, QoSReliabilityPolicy
+        # Perception TTS publishes BEST_EFFORT. A RELIABLE reader cannot
+        # match it; BEST_EFFORT also accepts RELIABLE audio writers.
+        qos = QoSProfile(depth=5, reliability=QoSReliabilityPolicy.BEST_EFFORT)
         self.speaker_subscription = self.core.create_subscription(
-            self._AudioChunk, input_topic, callback, 5)
+            self._AudioChunk, input_topic, callback, qos)
 
     def speaker_stop(self):
         sub = getattr(self, "speaker_subscription", None)
@@ -1897,6 +2166,10 @@ class A3Nodes:
         return ET.tostring(root, encoding="unicode")
 
     def close(self):
+        if self._skill_state_subscriber is not None:
+            atexit.unregister(self._skill_state_subscriber.close)
+            self._skill_state_subscriber.close()
+        self.set_active_camera_streams(set())
         self.robot.destroy_node()
         self.core.destroy_node()
         if self.core_bridge is not None:
@@ -1967,7 +2240,14 @@ class A3Rpc:
         payload = {"motion_id": str(motion_id), "duration_ms": int(duration_ms or 0),
                    "cmd_end": bool(cmd_end), "cmd_pause": bool(cmd_pause),
                    "cmd_reset": bool(cmd_reset), "cmd_repeat": bool(cmd_repeat)}
-        return self._unit(self.mdu_port, 56444).call("MotionCommandService", "SendMotionCommand", payload)
+        response = self._unit(self.mdu_port, 56444).call("MotionCommandService", "SendMotionCommand", payload)
+        data = response.get("data")
+        state = response.get("state")
+        if state is None and isinstance(data, dict):
+            state = data.get("state")
+        if state == "CommonState_FAILURE":
+            raise RpcError(f"SendMotionCommand 拒绝请求: motion_id={motion_id!r} state={state}")
+        return response
 
     # -- MDU :50587 HDSService ---------------------------------------------------------
 
@@ -1995,29 +2275,18 @@ class A3Rpc:
     def set_voice_enable(self, enable: bool) -> dict:
         return self._unit(self.hdu_port, 59301).call("AgentControlService", "SetVoiceEnable", {"enable_voice": bool(enable)})
 
-    def get_voice_enable(self) -> dict:
-        return self._unit(self.hdu_port, 59301).call("AgentControlService", "GetVoiceEnable", {})
-
-    def set_agent_properties(self, mode: str) -> dict:
-        # docs §7.3.4: properties {"2": "normal"|"only_voice"}; needs a reboot to apply
-        value = "only_voice" if mode == "only_voice" else "normal"
-        payload = {"contents": {"properties": {"2": value}}}
-        return self._unit(self.hdu_port, 59301).call("AgentControlService", "SetAgentPropertiesRequest", payload)
-
-    def get_agent_properties(self) -> dict:
-        return self._unit(self.hdu_port, 59301).call("AgentControlService", "GetAgentPropertiesRequest", {"property_ids": [2]})
-
     def set_mic_source(self, source: int) -> dict:
-        # Measured 2026-12-02: HalAudioService answers on :56666 (the volume
-        # service port), not :59301 as the SDK table lists.  A :59301 call
-        # returns 404 with an empty body, which surfaced as the opaque
-        # "-32602 Expecting value: line 1 column 1" on every interaction
-        # mic_get / mic_internal / mic_external.
+        # HalAudioService listens on the volume service port, 56666.
         payload = {"header": create_header(), "mic_source": int(source)}
         return self._unit(self.hdu_port, 56666).call("HalAudioService", "SetMicSourceRequest", payload)
 
     def get_mic_source(self) -> dict:
-        return self._unit(self.hdu_port, 56666).call("HalAudioService", "GetMicSourceRequest", {})
+        result = self._unit(self.hdu_port, 56666).call("HalAudioService", "GetMicSourceRequest", {})
+        # HAL revisions wrap mic_source in data or result.
+        for item in (result, result.get("data"), result.get("result")):
+            if isinstance(item, dict) and "mic_source" in item:
+                return item
+        raise ValueError("HDU 未返回拾音源")
 
     # -- HDU :56666 HalAudioService volume / PlayFile --------------------------------
 
@@ -2117,15 +2386,11 @@ class A3Rpc:
     def navi_state(self, task_id: int = 0) -> dict:
         return self._unit(self.adu_port, 53176).call("PncService", "ActionGetState", {"task_id": int(task_id)})
 
-    # -- ADU :50583 SkillPilotService --------------------------------------------------
+    # -- MDU :52893 SkillPilotService --------------------------------------------------
 
     def auto_charging(self, command: str, trigger: str) -> dict:
         payload = {"header": create_header(), "command": command, "trigger": trigger}
-        return self._unit(self.adu_port, 50583).call("SkillPilotService", "AutoCharging", payload)
-
-    def skill_package(self, command: str, path: str, session_id: str = "") -> dict:
-        payload = {"source": "custom", "command": command, "path": path, "session_id": session_id}
-        return self._unit(self.adu_port, 50583).call("SkillPilotService", "SkillPackage", payload)
+        return self._unit(self.mdu_port, 52893).call("SkillPilotService", "AutoCharging", payload)
 
 
 # ---------------------------------------------------------------------------
@@ -2136,27 +2401,132 @@ def _stream_tool(key, stream, description):
     return tool(key, "sensor", description, topic_out=[{"topic": stream["topic"], "format": stream["format"]}])
 
 
-def _set_relay_stream(stream_name, enabled):
-    """Toggle one host-relay encoder through the host-mounted control file."""
+_RELAY_CONTROL_LOCK = threading.RLock()
+
+
+def _update_relay_streams(update):
+    """Serialize driver-side read/modify/replace operations on relay controls."""
     path = os.environ.get("A3_RELAY_CONTROL_FILE", "/opt/phanthy-motus/data/a3-relay/active_streams")
-    try:
+    with _RELAY_CONTROL_LOCK:
         os.makedirs(os.path.dirname(path), exist_ok=True)
         current = set()
         try:
             with open(path, encoding="utf-8") as handle:
                 current = {line.strip() for line in handle if line.strip()}
-        except OSError:
+        except FileNotFoundError:
             pass
-        if enabled:
-            current.add(stream_name)
-        else:
-            current.discard(stream_name)
+        current = update(current)
+        if current is None:
+            return
         temporary = f"{path}.tmp.{os.getpid()}"
         with open(temporary, "w", encoding="utf-8") as handle:
             handle.write("".join(f"{item}\n" for item in sorted(current)))
         os.replace(temporary, path)
+
+
+def _set_relay_stream(stream_name, enabled):
+    """Toggle one host-relay control entry, preserving all other entries."""
+    try:
+        _update_relay_streams(lambda current: (current | {stream_name}) if enabled
+                              else (current - {stream_name}))
     except OSError as exc:
         print(f"[relay] stream activation unavailable: {exc}", flush=True)
+
+
+def _sync_relay_streams(stream_names):
+    """Replace camera controls while preserving map_cloud and other consumers.
+
+    Returns None on success or an error string when the control file cannot be updated.
+    """
+    try:
+        active = set(stream_names)
+        _update_relay_streams(lambda current: (current - set(a3_cameras.STREAMS)) | active)
+        return None
+    except OSError as exc:
+        print(f"[relay] stream activation unavailable: {exc}", flush=True)
+        return f"relay 流同步失败: {exc}"
+
+
+_SOURCE_SIZES_CACHE = {"path": None, "mtime": None, "sizes": {}}
+_RELAY_STATUS_CACHE = {"path": None, "mtime": None, "status": None}
+RELAY_HEARTBEAT_TIMEOUT_SECONDS = 5.0
+
+
+def _load_camera_preview_config(config):
+    """Merge preview encoding defaults with config.yaml and environment overrides."""
+    preview_cfg = config.get("plugins", {}).get("ext_camera", {}).get("preview") or {}
+
+    def _val(env_name, cfg_key, default, cast, minimum=None, maximum=None):
+        raw = os.environ.get(env_name)
+        if raw is None or not str(raw).strip():
+            raw = preview_cfg.get(cfg_key, default)
+        try:
+            value = cast(raw)
+        except (TypeError, ValueError):
+            return default
+        if minimum is not None and value < minimum:
+            return default if cast is float else minimum
+        if maximum is not None and value > maximum:
+            return maximum
+        return value
+
+    return {
+        "max_dimension": _val("A3_RELAY_MAX_DIMENSION", "max_dimension", 384, int, minimum=0),
+        "jpeg_quality": _val("A3_RELAY_JPEG_QUALITY", "jpeg_quality", 30, int, minimum=1, maximum=100),
+        "max_fps": _val("A3_RELAY_MAX_FPS", "max_fps", 6.0, float, minimum=0.1),
+        "local_jpeg_quality": _val("A3_LOCAL_JPEG_QUALITY", "local_jpeg_quality", 50, int, minimum=1, maximum=100),
+    }
+
+
+def _read_cached_json(cache, path, value_key, default, parser):
+    try:
+        mtime = os.stat(path).st_mtime_ns
+    except OSError:
+        return default
+    if cache["path"] != path or cache["mtime"] != mtime:
+        try:
+            with open(path, encoding="utf-8") as handle:
+                cache[value_key] = parser(json.load(handle))
+        except (OSError, ValueError):
+            cache[value_key] = default
+        cache["path"], cache["mtime"] = path, mtime
+    return cache[value_key]
+
+
+def _relay_status():
+    """Latest heartbeat and per-stream counters written by jazzy_relay, or None."""
+    control = os.environ.get("A3_RELAY_CONTROL_FILE", "/opt/phanthy-motus/data/a3-relay/active_streams")
+    path = os.environ.get("A3_RELAY_STATUS_FILE", os.path.join(os.path.dirname(control), "status.json"))
+    return _read_cached_json(_RELAY_STATUS_CACHE, path, "status", None,
+                             lambda data: data if isinstance(data, dict) else None)
+
+
+def _relay_source_sizes():
+    """{stream: [width, height]} of the raw frames, as written by the relay."""
+    control = os.environ.get("A3_RELAY_CONTROL_FILE", "/opt/phanthy-motus/data/a3-relay/active_streams")
+    path = os.environ.get("A3_RELAY_SOURCE_SIZES_FILE", os.path.join(os.path.dirname(control), "source_sizes.json"))
+
+    def _parse(data):
+        sizes = data.get("sizes") if isinstance(data, dict) else None
+        return {k: v for k, v in (sizes or {}).items()
+                if isinstance(v, list) and len(v) == 2 and all(isinstance(x, int) and x > 0 for x in v)}
+
+    return _read_cached_json(_SOURCE_SIZES_CACHE, path, "sizes", {}, _parse)
+
+
+def _camera_info_for(nodes, stream_name):
+    """motus.camera/1 declaration for one camera stream, as published by `nodes`.
+
+    Shared by every camera card (`ext_camera` and the legacy `camera` card).
+    """
+    key = f"camera_{stream_name}"
+    record = nodes.streams[key]
+    relay = getattr(nodes, "_jazzy_relay", False)
+    observed = getattr(nodes, "camera_frame_sizes", {}).get(key)
+    source_size = nodes.camera_source_size(key) if hasattr(nodes, "camera_source_size") else None
+    return a3_cameras.declare(stream_name, record["topic"], observed=observed,
+                              source_size=source_size,
+                              pipeline_extra=["agibot/a3/jazzy_relay"] if relay else [])
 
 
 def _ensure_relay_defaults():
@@ -2166,17 +2536,11 @@ def _ensure_relay_defaults():
     may be absent when the frontend only subscribes to the advertised topic,
     so the relay must have a stable set of inputs before any card is opened.
     """
-    path = os.environ.get("A3_RELAY_CONTROL_FILE", "/opt/phanthy-motus/data/a3-relay/active_streams")
     configured = os.environ.get("A3_RELAY_ACTIVE_STREAMS")
     defaults = configured if configured is not None else ""
     try:
-        if configured is None and os.path.exists(path) and os.path.getsize(path) > 0:
-            return
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        temporary = f"{path}.tmp.{os.getpid()}"
-        with open(temporary, "w", encoding="utf-8") as handle:
-            handle.write("".join(f"{item.strip()}\n" for item in defaults.split(",") if item.strip()))
-        os.replace(temporary, path)
+        _update_relay_streams(lambda current: None if configured is None and current
+                              else {item.strip() for item in defaults.split(",") if item.strip()})
     except OSError as exc:
         print(f"[relay] default activation unavailable: {exc}", flush=True)
 
@@ -2339,11 +2703,13 @@ class CameraPlugin:
         pass
 
     def _resolve(self, args):
+        return self.streams[f"{self.PREFIX}{self._name(args)}"]
+
+    def _name(self, args):
         name = args.get("stream") or next(iter(self.streams))[len(self.PREFIX):]
-        key = f"{self.PREFIX}{name}"
-        if key not in self.streams:
+        if f"{self.PREFIX}{name}" not in self.streams:
             raise ValueError(f"camera: unknown stream {name!r}; available: {self._names()}")
-        return self.streams[key]
+        return name
 
     def dispatch(self, action, args):
         if action == "start":
@@ -2351,46 +2717,367 @@ class CameraPlugin:
         if action == "stop":
             return {"state": "idle"}
         if action == "info":
-            stream = self._resolve(args)
+            name = self._name(args)
+            stream = self.streams[f"{self.PREFIX}{name}"]
             return {"state": "running",
                     "topic_out": [{"topic": stream["topic"], "format": stream["format"]}],
+                    "camera_info": _camera_info_for(self.nodes, name),
                     "streams": {k: s for k, s in self.streams.items()}}
         return {"state": "running", **self._resolve(args)}
 
 
-class CameraStreamPlugin:
-    """One fixed camera card, so canvas can subscribe to several cameras at once."""
+EXT_CAMERA_STATE_FILE = "/opt/phanthy-motus/data/a3-ext-camera.json"
+EXT_CAMERA_STALE_SECONDS = 3.0
+EXT_CAMERA_STARTUP_SECONDS = 10.0
+# Assumed HAL uint16 depth unit (1 mm = 0.001 m); confirm on physical robot.
+EXT_CAMERA_DEPTH_SCALE_M = 0.001
 
-    def __init__(self, nodes, card_name, stream_name):
+
+class ExtCameraPlugin:
+    """Multi-instance A3 camera sensor card: one stream per card, demand-driven subscriptions.
+
+    Only running instances reserve their stream; stopped instances release it so
+    deleted cards cannot block a stream. Which instances are running is saved
+    with their stream choice, so a driver restart resumes them without waiting
+    for the canvas to re-send `start` (lifecycle callbacks are not reliably
+    delivered). A resumed instance does not block another card that starts the
+    same stream: it yields, in case the card was deleted while the driver was
+    down. In relay mode, `frames_received` counts frames received from
+    `jazzy_relay` rather than raw HAL frames.
+    """
+
+    NAME = "ext_camera"
+    _PREFIX = "camera_"
+    _INSTANCE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
+    _PORT_DESC = "所选相机流（RGB 为 image/jpeg，深度为 image/depth-zlib）"
+
+    def __init__(self, nodes, state_file=EXT_CAMERA_STATE_FILE):
         self.nodes = nodes
-        self.card_name = card_name
-        self.stream_name = stream_name
-        self.stream = nodes.streams[f"camera_{stream_name}"]
+        self.state_file = Path(state_file)
+        self._lock = threading.RLock()
+        # Reconciliation runs outside `_lock` (see `_sync_streams`), so it needs
+        # its own lock. Never taken while `_lock` is held — the other order
+        # would deadlock against a reconciliation waiting for `_lock`.
+        self._sync_lock = threading.Lock()
+        self._configs = {}   # instance_id -> stream key
+        self._active = set()
+        # Instances resumed from the state file and not yet confirmed by a
+        # `start`; they yield their stream to any other card that claims it.
+        self._resumed = set()
+        self._started_at = {}
+        self._errors = {}
+        self._relay_error = None
+        self._restore()
+        self._sync_streams()
+
+    def _sync_streams(self):
+        """Reconcile upstream subscriptions with the running instances.
+
+        Must be called with `_lock` released: it creates and destroys ROS
+        subscriptions, and README § Plugin Concurrency forbids holding a
+        plugin lock across that — a `stop` arriving mid-`start` has to be able
+        to cancel it, not queue behind it. `_sync_lock` serializes the
+        reconciliations instead, and each one re-reads the wanted set under
+        `_lock`, so whichever runs last applies the state as it then is.
+        """
+        with self._sync_lock:
+            with self._lock:
+                active = {self._configs[i] for i in self._active if i in self._configs}
+            if hasattr(self.nodes, "set_active_camera_streams"):
+                self.nodes.set_active_camera_streams(active)
+            error = _sync_relay_streams(active) if getattr(self.nodes, "_jazzy_relay", False) else None
+            with self._lock:
+                self._relay_error = error
+
+    def _streams(self):
+        return {k[len(self._PREFIX):]: rec for k, rec in self.nodes.streams.items()
+                if k.startswith(self._PREFIX) and k[len(self._PREFIX):] in a3_cameras.STREAMS}
 
     def get_tool(self):
-        return tool(self.card_name, "sensor", f"A3 {self.stream_name} 相机流",
-                    {"type": "object", "properties": {}},
-                    topic_out=[{"topic": self.stream["topic"], "format": self.stream["format"]}])
+        options = [{"const": k, "title": f"{a3_cameras.STREAMS[k]['title']} · {k}"} for k in self._streams()]
+        return {
+            "name": self.NAME, "type": "sensor", "multiInstance": True,
+            "description": ("A3 相机（多实例）：每张卡在设置里选择一路相机流（头部鱼眼、双目、"
+                            "腋下、胸前 D457、腰前 D415 的 RGB 或深度），输出该流，并在 info() "
+                            "里声明 camera_info。可放多张卡；同一路流同一时间只能被一张运行中的卡使用。"),
+            "inputSchema": {
+                "type": "object",
+                "properties": {"action": {"type": "string", "enum": ["start", "stop", "info"],
+                                          "description": "Action to perform"}},
+                "required": ["action"],
+            },
+            "configSchema": {
+                "type": "object",
+                "required": ["stream"],
+                "properties": {
+                    "stream": {"type": "string", "title": "相机流", "scope": "instance",
+                               "description": "这张卡输出的相机流。深度流输出 image/depth-zlib。",
+                               "oneOf": options or [{"const": "", "title": "无可用相机流"}]},
+                },
+            },
+            "topic_in": [],
+            "topic_out": [{"format": "image/jpeg", "desc": self._PORT_DESC}],
+        }
 
     def start(self):
         pass
 
     def stop(self):
-        pass
+        # Driver shutdown: release streams but keep the saved running set so
+        # the next driver start resumes the same cards.
+        with self._lock:
+            self._active.clear()
+            self._resumed.clear()
+            self._started_at.clear()
+        self._sync_streams()
+
+    def _restore(self):
+        try:
+            data = json.loads(self.state_file.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return
+        except (OSError, ValueError) as exc:
+            print(f"[ext_camera] cannot restore {self.state_file}: {exc}", flush=True)
+            return
+        instances = data.get("instances") if isinstance(data, dict) else None
+        streams = self._streams()
+        now = time.monotonic()
+        for iid, saved in (instances or {}).items():
+            stream = saved.get("stream") if isinstance(saved, dict) else None
+            if self._INSTANCE_ID.fullmatch(str(iid)) and stream in streams:
+                iid = str(iid)
+                self._configs[iid] = stream
+                if saved.get("running") is True and not any(
+                        self._configs.get(o) == stream for o in self._active):
+                    self._active.add(iid)
+                    self._resumed.add(iid)
+                    self._started_at[iid] = now
+        if self._resumed:
+            print(f"[ext_camera] resumed running instances: {sorted(self._resumed)}", flush=True)
+
+    def _save(self):
+        payload = {"version": 1, "instances": {k: {"stream": s, "running": k in self._active}
+                                               for k, s in self._configs.items()}}
+        tmp = self.state_file.with_name(f"{self.state_file.name}.tmp.{os.getpid()}")
+        try:
+            self.state_file.parent.mkdir(parents=True, exist_ok=True)
+            tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, self.state_file)
+        except OSError as exc:
+            print(f"[ext_camera] cannot save {self.state_file}: {exc}", flush=True)
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+
+    def _require_instance(self, instance_id):
+        if not instance_id:
+            raise ValueError("ext_camera 是多实例卡片，调用必须带 instance_id")
+        if not self._INSTANCE_ID.fullmatch(instance_id):
+            raise ValueError(f"ext_camera: 非法 instance_id {instance_id!r}")
+
+    def _require_stream(self, stream):
+        streams = self._streams()
+        if stream not in streams:
+            raise ValueError(f"相机流 {stream!r} 不可用；可选：{'、'.join(streams) or '无'}")
+
+    def _holder(self, instance_id, stream):
+        return next((o for o in sorted(self._active)
+                     if o != instance_id and o not in self._resumed
+                     and self._configs.get(o) == stream), None)
+
+    def _yield_resumed(self, instance_id, stream):
+        """Stop resumed instances holding `stream` for another card; True if any."""
+        yielded = [o for o in self._resumed if o != instance_id and self._configs.get(o) == stream]
+        for other in yielded:
+            self._resumed.discard(other)
+            self._active.discard(other)
+            self._started_at.pop(other, None)
+            print(f"[ext_camera] resumed instance {other} yields {stream} to {instance_id}", flush=True)
+        return bool(yielded)
+
+    def _require_free(self, instance_id, stream):
+        holder = self._holder(instance_id, stream)
+        if holder:
+            raise ValueError(f"相机流 {stream} 已被运行中的卡片 {holder} 使用；"
+                             "请为这张卡选择其他相机流，或先停止那张卡")
+
+    def _port(self, stream):
+        rec = self._streams()[stream]
+        return {"topic": rec["topic"], "format": rec["format"], "desc": a3_cameras.STREAMS[stream]["title"]}
+
+    def _available(self):
+        return [{"stream": k, "title": a3_cameras.STREAMS[k]["title"],
+                 "camera": a3_cameras.STREAMS[k]["camera"],
+                 "format": rec["format"], "topic": rec["topic"]}
+                for k, rec in self._streams().items()]
+
+    def _relay_health(self):
+        if not getattr(self.nodes, "_jazzy_relay", False):
+            return None, None, None
+        status = _relay_status()
+        if not isinstance(status, dict):
+            return False, "relay 未运行（未检测到心跳状态文件）", None
+        ts = status.get("timestamp")
+        if not isinstance(ts, (int, float)) or (time.time() - ts) > RELAY_HEARTBEAT_TIMEOUT_SECONDS:
+            return False, "relay 未运行（心跳超时）", status
+        return True, None, status
+
+    def _output_params(self, stream, relay_status=None):
+        channel = a3_cameras.STREAMS[stream]["channel"]
+        is_relay = getattr(self.nodes, "_jazzy_relay", False)
+        preview = dict(getattr(self.nodes, "camera_preview_config", None) or {
+            "max_dimension": 384, "jpeg_quality": 30, "max_fps": 6.0, "local_jpeg_quality": 50,
+        })
+        if is_relay and isinstance(relay_status, dict) and isinstance(relay_status.get("preview"), dict):
+            preview.update(relay_status["preview"])
+        if channel == "depth":
+            return {"channel": "depth", "encoding": "16UC1", "unit": "mm",
+                    "depth_scale_m": EXT_CAMERA_DEPTH_SCALE_M,
+                    "fps": preview["max_fps"] if is_relay else None,
+                    "jpeg_quality": None, "max_dimension": None}
+        max_dim = preview["max_dimension"] if is_relay else None
+        return {"channel": "rgb", "encoding": "jpeg", "unit": "color", "depth_scale_m": None,
+                "fps": preview["max_fps"] if is_relay else None,
+                "jpeg_quality": preview["jpeg_quality"] if is_relay else preview["local_jpeg_quality"],
+                "max_dimension": max_dim if (max_dim and max_dim > 0) else None}
+
+    def _stream_health(self, instance_id, stream):
+        key = f"{self._PREFIX}{stream}"
+        now = time.monotonic()
+        last_frame = getattr(self.nodes, "_media_last_frame", {}).get(key)
+        base = {
+            "frames_received": getattr(self.nodes, "_media_received", {}).get(key, 0),
+            "frames_published": getattr(self.nodes, "_media_published", {}).get(key, 0),
+            "last_frame_age_s": None if last_frame is None else max(0.0, now - last_frame),
+        }
+        relay_alive, relay_err, relay_status = self._relay_health()
+        if relay_alive is not None:
+            base["relay_alive"] = relay_alive
+            rstream = (relay_status.get("streams") or {}).get(stream) if isinstance(relay_status, dict) else None
+            if isinstance(rstream, dict):
+                base["relay_emitted"] = rstream.get("emitted", 0)
+                base["relay_failures"] = rstream.get("failures", 0)
+
+        if instance_id not in self._active:
+            return {"state": "idle", "readiness": "idle", "fresh": False, "error": None, **base}, relay_status
+
+        started_at = self._started_at.get(instance_id, now)
+        has_frame = last_frame is not None and last_frame >= started_at
+        fresh = has_frame and (now - last_frame) < EXT_CAMERA_STALE_SECONDS
+        error = self._relay_error or relay_err or getattr(self.nodes, "_media_errors", {}).get(key)
+        if not error and has_frame and (now - last_frame) >= EXT_CAMERA_STALE_SECONDS:
+            error = f"相机流 {stream} 断流，超过 {EXT_CAMERA_STALE_SECONDS:.0f} 秒未收到新帧"
+        elif not error and not has_frame and (now - started_at) >= EXT_CAMERA_STARTUP_SECONDS:
+            error = f"相机流 {stream} 启动超时，超过 {EXT_CAMERA_STARTUP_SECONDS:.0f} 秒未收到图像帧"
+
+        if error:
+            state, readiness, fresh = "error", "error", False
+        else:
+            state, readiness = "running", ("running" if fresh else "starting")
+        return {"state": state, "readiness": readiness, "fresh": fresh, "error": error, **base}, relay_status
+
+    def _info(self, instance_id):
+        if not instance_id:
+            ports, declarations = [], []
+            for key in sorted(self._active):
+                stream = self._configs.get(key)
+                if stream in self._streams():
+                    ports.append(self._port(stream))
+                    declarations.extend(_camera_info_for(self.nodes, stream))
+            result = {"state": "running" if ports else "idle", "topic_in": [], "topic_out": ports,
+                      "camera_info": declarations, "available_streams": self._available(),
+                      "active_instances": sorted(self._active)}
+            relay_alive, relay_err, _ = self._relay_health()
+            if relay_alive is not None:
+                result["relay_alive"] = relay_alive
+            if self._relay_error or relay_err:
+                result["relay_error"] = self._relay_error or relay_err
+            return result
+
+        stream = self._configs.get(instance_id)
+        if stream not in self._streams():
+            result = {"state": "idle", "readiness": "idle", "fresh": False, "error": None,
+                      "instance_id": instance_id, "stream": None, "message": "请先在卡片设置中选择相机流",
+                      "frames_received": 0, "frames_published": 0, "last_frame_age_s": None,
+                      "topic_in": [], "topic_out": [{"topic": "", "format": "image/jpeg", "desc": self._PORT_DESC}],
+                      "camera_info": [], "available_streams": self._available()}
+        else:
+            rec = self._streams()[stream]
+            health, relay_status = self._stream_health(instance_id, stream)
+            result = {**health, **self._output_params(stream, relay_status=relay_status),
+                      "instance_id": instance_id, "stream": stream,
+                      "camera": a3_cameras.STREAMS[stream]["camera"],
+                      "title": a3_cameras.STREAMS[stream]["title"],
+                      "robot_topic": rec["robot_topic"],
+                      "topic_in": [], "topic_out": [self._port(stream)],
+                      "camera_info": _camera_info_for(self.nodes, stream),
+                      "available_streams": self._available()}
+            holder = self._holder(instance_id, stream)
+            if holder and instance_id not in self._active:
+                result["warning"] = f"相机流 {stream} 正被运行中的卡片 {holder} 使用，本卡启动会失败"
+        if instance_id in self._errors:
+            result.update(state="error", readiness="error", fresh=False, error=self._errors[instance_id])
+        return result
 
     def dispatch(self, action, args):
-        if action == "stop":
-            # Keep the raw subscription alive across canvas lifecycle events.
-            # The frontend can stop rendering a card without sending a reliable
-            # lifecycle event; removing the DDS subscription here makes the
-            # advertised stream disappear until the next container restart.
-            return {"state": "idle", "topic_out": [{"topic": self.stream["topic"], "format": self.stream["format"]}]}
-        if action == "start":
-            _set_relay_stream(self.stream_name, True)
-            return {"state": "running", **self.stream}
+        instance_id = str(args.get("instance_id") or "")
         if action == "info":
-            return {"state": "running", "topic_out": [{"topic": self.stream["topic"], "format": self.stream["format"]}]}
-        return {"state": "running", **self.stream}
+            with self._lock:
+                return self._info(instance_id)
+        if action == "stop":
+            with self._lock:
+                for key in ([instance_id] if instance_id else list(self._active)):
+                    self._active.discard(key)
+                    self._resumed.discard(key)
+                    self._started_at.pop(key, None)
+                    self._errors.pop(key, None)
+                self._save()
+            self._sync_streams()
+            with self._lock:
+                return self._info(instance_id)
+        if action not in ("config", "start"):
+            return None
+        reconcile = False
+        with self._lock:
+            try:
+                self._require_instance(instance_id)
+                if action == "config":
+                    stream = args.get("stream")
+                    self._require_stream(stream)
+                    self._require_free(instance_id, stream)
+                    if self._configs.get(instance_id) != stream:
+                        self._configs[instance_id] = stream
+                        if instance_id in self._active:
+                            self._yield_resumed(instance_id, stream)
+                            self._started_at[instance_id] = time.monotonic()
+                            reconcile = True
+                        self._save()
+                else:
+                    stream = self._configs.get(instance_id)
+                    if not stream:
+                        raise ValueError("请先在卡片设置中选择相机流")
+                    self._require_stream(stream)
+                    self._require_free(instance_id, stream)
+                    self._yield_resumed(instance_id, stream)
+                    if instance_id not in self._active or self._stream_health(instance_id, stream)[0]["state"] == "error":
+                        self._started_at[instance_id] = time.monotonic()
+                    self._active.add(instance_id)
+                    self._resumed.discard(instance_id)
+                    self._save()
+                    reconcile = True
+            except ValueError as exc:
+                if instance_id:
+                    self._errors[instance_id] = str(exc)
+                if action == "config":
+                    raise
+                return {"state": "error", "error": str(exc), "instance_id": instance_id,
+                        "topic_in": [], "topic_out": []}
+            self._errors.pop(instance_id, None)
+        if reconcile:
+            self._sync_streams()
+        with self._lock:
+            return self._info(instance_id)
 
 
 class LidarCloudPlugin:
@@ -3105,6 +3792,7 @@ class LocoPlugin:
         with self._lock:
             self._motion_revision += 1
             self._blocked = reason
+            self._servo_owner = None
             if self._thread is None:
                 if self._publish_error is None:
                     return True
@@ -3150,7 +3838,7 @@ class LocoPlugin:
         target = {"forward": twist[0], "lateral": twist[1], "angular": math.degrees(twist[5])}
         with self._lock:
             now = time.monotonic()
-            if owner is None or owner is not self._servo_owner:
+            if self._blocked or owner is None or owner is not self._servo_owner:
                 raise RuntimeError("A3 速度流未持有底盘控制权")
             if not math.isfinite(deadline) or not now < deadline <= now + 0.5:
                 raise ValueError("A3 速度指令已过期或有效期超过 500 ms")
@@ -3533,7 +4221,7 @@ class ArmControlPlugin:
       - 需以 100 Hz 持续下发，指令间隔 ≤ 30 ms，否则机械臂将回到阻尼状态；
       - 速度、力矩字段必须为 0（底层按位置插值规划）；
       - 关节速度上限 4 rad/s；
-      - 仅 MOTION 状态下可用；直接控臂前必须先停止 motion_player（见 motion_play 卡片备注）。
+      - 仅 MOTION 状态下可用；直接控臂前必须先停止 motion_player。
     单次调用只发送一帧指令；维持时间由调用方循环下发实现（上层 Agent 按运动规划循环）。
     柔顺模式下手臂可被外力拖动（示教/人机交互安全），关闭后恢复刚度控制。
     """
@@ -3754,17 +4442,17 @@ class HeadControlPlugin:
         if action not in ("look_left", "look_right", "look_up", "look_down", "center", "set_position", "send"):
             raise ValueError(f"head_control: unknown action {action!r}")
         presets = {
-            "look_left": {"yaw": 0.6}, "look_right": {"yaw": -0.6},
-            "look_up": {"pitch": 0.15}, "look_down": {"pitch": -0.3},
+            "look_left": {"yaw": 0.6, "pitch": 0.0}, "look_right": {"yaw": -0.6, "pitch": 0.0},
+            "look_up": {"yaw": 0.0, "pitch": 0.15}, "look_down": {"yaw": 0.0, "pitch": -0.3},
             "center": {"yaw": 0.0, "pitch": 0.0},
         }
-        if action in presets:
-            args = {**presets[action], **args}
+        # A canvas may retain set_position fields when switching actions.
+        target = presets.get(action, args)
         positions = {}
-        if args.get("yaw") is not None:
-            positions["head_yaw_joint"] = float(args["yaw"])
-        if args.get("pitch") is not None:
-            positions["head_pitch_joint"] = float(args["pitch"])
+        if target.get("yaw") is not None:
+            positions["head_yaw_joint"] = float(target["yaw"])
+        if target.get("pitch") is not None:
+            positions["head_pitch_joint"] = float(target["pitch"])
         _require(positions, "至少提供 yaw 或 pitch")
         rejected = _motion_gate(self.nodes.rpc, "head_control")
         if rejected:
@@ -3833,231 +4521,162 @@ class WaistControlPlugin:
 
 
 class MotionPlayPlugin:
-    """motion_play 卡片：动作文件播放控制（示教式回放）+ 动作资源列表。
+    """motion_play 卡片：从机上动作资源库选一个动作，完整播放一次。
 
     对应 MDU MotionCommandService/SendMotionCommand + HDU ResourceService/
-    GetResourceList（motion 类）。注意事项（开发文档 §7.4）：
-      - 播放动作前若 motion_player 在运行，必须先停止：
-        登录 MDU 执行 curl -X POST http://127.0.0.1:50080/json/stop_app -d '{"app_name":"motion_player"}'
-      - 仅 MOTION 状态下可下发；
-      - 同一 motion_id 可重复下发实现连续播放，end 指令提前结束。
+    GetResourceList（motion 类）。播放由 MDU 上的 motion_player 执行，需机器人处于
+    MOTION 状态。A3 没有动作状态反馈，完成时间按资源库记录的时长估算。
     """
 
     ACTIONS = {
-        "list": ([], "列出可用 motion 动作资源（GetResourceList motion 类）"),
-        "play": (["motion_id", "duration_ms"], "播放指定动作（motion_id 为 motion 资源文件绝对路径）"),
-        "pause": ([], "暂停当前动作播放"),
-        "stop_play": ([], "结束当前动作并自动恢复初始姿态（cmd_end）"),
+        "list": ([], "列出动作资源库里可播放的动作（资源 ID、名称、时长）"),
+        "execute": (["skill"], "完整播放一次所选动作（异步：返回 action_id，播完回报 ACP）"),
         "reset": ([], "立即中止当前动作并恢复初始姿态（cmd_reset）"),
-        "resume": ([], "恢复播放（撤销 pause）"),
     }
 
     def __init__(self, nodes):
         self.nodes = nodes
         self._play_action_id = None
         # ThreadingHTTPServer serves MCP calls concurrently — the check-then-set
-        # on _play_action_id (settle prior / arm new) must be atomic.
+        # on _play_action_id must be atomic.
         self._play_lock = threading.Lock()
-        # pause suspends the completion countdown (robot-side player is frozen
-        # by cmd_pause, so the estimated duration no longer elapses in real time).
-        self._paused = threading.Event()
+        # Last catalog read, used for the canvas dropdown. get_tool() runs on
+        # every dispatch, so it never queries the robot itself.
+        self._motions = []
 
     def get_tool(self):
-        schema = action_schema(self.ACTIONS, {
-            "motion_id": {"type": "string",
-                          "description": "动作文件绝对路径（list → motion 取 path 字段；"
-                                         "SendMotionCommand 要求绝对路径）"},
-            "duration_ms": {"type": "integer",
-                            "description": f"播放时长 ms（必填正数，"
-                                           f"1 ≤ duration_ms ≤ {MOTION_PLAY_MAX_DURATION_MS}）"},
-        })
+        skill = {"type": "string", "description": "动作资源 ID（list 返回的 id）"}
+        if self._motions:
+            skill["oneOf"] = [{"const": m["id"], "title": m["name"]} for m in self._motions]
+        schema = action_schema(self.ACTIONS, {"skill": skill})
+        schema["x-action-params"]["execute"]["required"] = ["skill"]
         # A3 exposes no motion-status topic/RPC — completion is duration-based:
         # a daemon worker sleeps duration_ms then POSTs /api/acp/complete.
-        schema["x-completion"] = {"actions": ["play"], "timeout": 600}
+        schema["x-completion"] = {"actions": ["execute"], "timeout": 600}
         # 动作文件驱动全身（底盘+双臂+手+腰+头），声明全通道列表让 ACP 排他仲裁。
         schema["x-resource"] = ["base", "arm_l", "arm_r", "hand_l", "hand_r",
                                 "waist", "head"]
-        return tool("motion_play", "actuator", "播放/暂停/停止动作文件 + 动作资源列表"
-                                              "（SendMotionCommand + GetResourceList RPC；播放前先停止 MDU 上"
-                                              "的 motion_player 应用，且需 MOTION 模式；播放为异步："
-                                              "按 duration_ms 估时回报 ACP 完成事件）",
+        return tool("motion_play", "actuator", "从智元动作资源库选择并完整播放一个动作，可随时复位"
+                                              "（SendMotionCommand + GetResourceList RPC；需 MOTION 模式；"
+                                              "播放为异步：按资源时长估时回报 ACP 完成事件）",
                     schema)
 
     def start(self):
-        pass
+        # Fill the dropdown before Agent Core lists tools; the robot may still
+        # be booting, so keep trying in the background.
+        def load():
+            while True:
+                try:
+                    self._list_motions()
+                    return
+                except Exception:
+                    time.sleep(5)
+        threading.Thread(target=load, daemon=True, name="motion-catalog").start()
+
+    def _list_motions(self):
+        """Playable motions: a resource needs an absolute path and a duration."""
+        response = self.nodes.rpc.resource_list("motion")
+        # AimDK returns resources at the top level; older firmware nests them in data.
+        resources = response.get("resources") or (response.get("data") or {}).get("resources") or []
+        motions = []
+        for r in resources:
+            path, duration = r.get("resource_path") or r.get("path"), r.get("duration")
+            if (r.get("resource_id") in (None, "") or not str(path or "").startswith("/")
+                    or isinstance(duration, bool) or not isinstance(duration, (int, float))
+                    or not 0 < duration <= MOTION_PLAY_MAX_DURATION_MS):
+                continue
+            names = (r.get("motion_extra_info") or {}).get("display_name") or {}
+            motions.append({"id": str(r["resource_id"]),
+                            "name": names.get("zh_CN") or r.get("resource_name") or names.get("en_US") or str(r["resource_id"]),
+                            "path": path, "duration_ms": math.ceil(duration)})
+        self._motions = motions
+        return motions
 
     def _settle_active(self, status, detail):
         """结算挂起的 ACP 等待线程（若有）：清 id 后立刻回报终态。
 
         只清 id 会让 Agent Core 的 barrier 挂到 600 s 超时 —— 取消也必须显式
-        POST cancelled（LocoPlugin._settle_active 同款语义）。调用方须持有
-        _play_lock（除插件生命周期 stop() 自行加锁外）。
-
-        同时清除 pause 标记：pause 只属于被结算的那个动作，若残留会让下一次
-        播放的 worker 在 _paused.wait() 上永久冻结（10th PR review）。
+        POST cancelled（LocoPlugin._settle_active 同款语义）。调用方须持有 _play_lock。
         """
-        self._paused.clear()
         action_id, self._play_action_id = self._play_action_id, None
         if action_id is not None:
             _acp_notify(action_id, status, detail, "motion_play")
 
-    def stop(self):
-        # 插件生命周期卸载：与框架 stop 同款 —— 有动作在跑就先物理停掉并结算，
-        # 避免卸载后悬挂的 worker 再 POST 幽灵 completed（LocoPlugin.stop 先例）。
+    def _reset(self, reason, only_if_active=False):
+        """Settle the ACP action as cancelled, then abort playback on the robot."""
         with self._play_lock:
-            active = self._play_action_id is not None
-            if active:
-                self._settle_active("cancelled", {"reason": "plugin_stopped"})
-        if active:
-            try:
-                self.nodes.rpc.send_motion_command(motion_id="", duration_ms=0, cmd_end=True)
-            except Exception:
-                pass
+            if only_if_active and self._play_action_id is None:
+                return None
+            self._settle_active("cancelled", {"reason": reason})
+        return jsonable(self.nodes.rpc.send_motion_command(
+            motion_id="", cmd_end=False, cmd_reset=True))
+
+    def stop(self):
+        # 插件生命周期卸载：有动作在跑就先物理停掉并结算，
+        # 避免卸载后悬挂的 worker 再 POST 幽灵 completed（LocoPlugin.stop 先例）。
+        try:
+            self._reset("plugin_stopped", only_if_active=True)
+        except Exception:
+            pass
 
     _PLAY_WORKER_TICK_S = 0.2
 
-    def _play_worker(self, action_id, motion_path, duration_ms):
-        # Settle when the originally requested duration elapses; a pause suspends
-        # the countdown (cmd_pause freezes the robot-side player, so wall-clock
-        # time no longer maps to playback progress), a stop/reset invalidates
-        # the waiter entirely. The terminal post is capture-and-clear under the
-        # lock so pause/resume/stop racing the natural finish never double-report.
-        remaining_s = duration_ms / 1000.0
-        while remaining_s > 0:
-            if self._paused.is_set():
-                # Event.wait() 在 set 状态下立即返回，直接用它做暂停等待会
-                # 以满速空转打满一个核（最长 600 s，12th PR review）——
-                # 暂停期间改用同粒度的 sleep 轮询，恢复/停止依然在一拍内被看到。
-                time.sleep(self._PLAY_WORKER_TICK_S)
-            else:
-                self._paused.wait(self._PLAY_WORKER_TICK_S)
+    def _play_worker(self, action_id, result):
+        # stop/reset settle the action themselves; the worker just stops looking.
+        deadline = time.monotonic() + result["duration_ms"] / 1000.0
+        while time.monotonic() < deadline:
+            time.sleep(self._PLAY_WORKER_TICK_S)
             if self._play_action_id != action_id:
-                return  # superseded by a new play, or settled by stop/reset
-            if self._paused.is_set():
-                continue  # frozen this tick — do not consume the countdown
-            remaining_s -= self._PLAY_WORKER_TICK_S
-        if self._finish(action_id, "completed",
-                        {"motion_id": motion_path, "duration_ms": duration_ms}):
-            return
-        # _finish 返回 False 表示已被取消/顶替接管，终态由对方回报。
-
-    def _finish(self, action_id, status, result):
-        """原子终态：锁内确认仍持有该 action_id 才清 id，锁外回报。
-
-        与 TtsPlugin._finish 同款（10th PR review：worker 终态不做原子认领时，
-        并发 stop/reset/顶替可在 check 与 POST 之间清 id 并回报 cancelled，
-        之后 worker 再补一发同一 action 的第二终态事件）。返回是否已认领。
-        """
+                return
         with self._play_lock:
             if self._play_action_id != action_id:
-                return False  # 已被取消/顶替，终态由对方回报
+                return
             self._play_action_id = None
-        _acp_notify(action_id, status, result, "motion_play")
-        return True
+        _acp_notify(action_id, "completed", result, "motion_play")
 
     def dispatch(self, action, args):
-        if action == "start":
-            return {"state": "ready"}
-        if action == "info":
+        if action in ("start", "info"):
             return {"state": "ready"}
         if action == "list":
-            response = self.nodes.rpc.resource_list("motion")
-            return {"resources": (response.get("data") or {}).get("resources", [])}
-        if action == "play":
-            # SendMotionCommand 入参为动作文件绝对路径 + 动作最长运行毫秒数；
-            # cmd_end=true 时播放完自动回初始姿态（默认 True）。
-            # A3 无动作状态反馈通道，异步完成按 duration_ms 估时回报（ACP）。
-            motion_path = str(args.get("motion_id", ""))
-            _require(motion_path, "motion_id 不能为空")
-            duration_ms = int(args.get("duration_ms", 10000))
-            # Bounds must match the declared x-completion timeout (600 s): a
-            # negative or zero value would report completion instantly while the
-            # RPC still runs — with no motion-status feedback channel the A3
-            # cannot observe an open-ended playback, so a positive bound is
-            # required (9th PR review); an over-timeout value would have Agent
-            # Core give up while the robot is still moving.
-            _require(1 <= duration_ms <= MOTION_PLAY_MAX_DURATION_MS,
-                     f"duration_ms={duration_ms} 超出范围 [1, {MOTION_PLAY_MAX_DURATION_MS}]"
-                     f"（必须为正数：0/缺省时长无法被驱动观测，会让 Agent Core 提前"
-                     f"释放全身资源屏障）")
+            return {"motions": [{k: m[k] for k in ("id", "name", "duration_ms")}
+                                for m in self._list_motions()]}
+        if action == "execute":
+            skill = str(args.get("skill") or "").strip()
+            _require(skill, "skill 不能为空（list 返回的资源 ID）")
+            motion = next((m for m in self._list_motions() if m["id"] == skill), None)
+            _require(motion, f"动作库中没有可播放的 {skill!r}，请先执行 list")
             # MOTION-state gate (dev guide §7.1: motion_player is a MOTION-mode
             # application; full-body motion while DAMPING/PASSIVE/LIE_DOWN would
             # command joints that are unpowered). Unknown state fails closed.
             rejected = _motion_gate(self.nodes.rpc, "motion_play")
             if rejected:
                 return rejected
-            # Atomic settle-then-arm: a second concurrent play must cancel the
-            # first (cmd_end + immediate ACP cancelled) instead of silently
-            # orphaning its barrier — the superseded worker would otherwise
-            # exit on the id mismatch and leave Agent Core pending 600 s
-            # (ThreadingHTTPServer makes concurrent play reachable). The prior
-            # motion is ended BEFORE the new SendMotionCommand fires so the
-            # robot never receives two overlapping plays. The whole transition
-            # (settle → physical command → arm) holds the lock: two concurrent
-            # plays can never both observe "no active action" and fire two
-            # overlapping robot commands (10th PR review).
+            # The lock spans check → robot command → arm, so two concurrent
+            # executes can never both send a motion.
             with self._play_lock:
                 if self._play_action_id is not None:
-                    self._settle_active("cancelled", {"reason": "replaced_by_new_play"})
-                    try:
-                        self.nodes.rpc.send_motion_command(
-                            motion_id="", duration_ms=0, cmd_end=True)
-                    except Exception:
-                        pass
+                    return {"state": "rejected", "reason": "motion_busy",
+                            "message": "当前已有动作，请等待完成或 reset 后再执行"}
+                # cmd_end=true：播放完自动回初始姿态。
                 response = jsonable(self.nodes.rpc.send_motion_command(
-                    motion_path, duration_ms, cmd_end=True, cmd_pause=False))
+                    motion["path"], motion["duration_ms"], cmd_end=True))
                 action_id = f"motion_play_{uuid4().hex[:8]}"
                 self._play_action_id = action_id
-                # 每次武装新播放都清 pause 标记：_paused 只属于上一个动作，
-                # 残留会让本动作的 worker 在 _paused.wait() 上永久冻结
-                # （11th PR review）。
-                self._paused.clear()
-            threading.Thread(target=self._play_worker,
-                             args=(action_id, motion_path, duration_ms),
+            result = {"skill": skill, "name": motion["name"], "motion_id": motion["path"],
+                      "duration_ms": motion["duration_ms"]}
+            threading.Thread(target=self._play_worker, args=(action_id, result),
                              daemon=True).start()
-            return {"state": "playing", "action_id": action_id,
-                    "motion_id": motion_path, "duration_ms": duration_ms,
-                    "response": response}
-        if action == "pause":
-            # cmd_pause freezes the robot-side player; the completion waiter
-            # suspends its countdown too (resume continues the same motion) —
-            # otherwise the worker would report completed while the robot is
-            # mid-pose and a resume would move joints with no ACP armed.
-            # No active play → the flag must NOT be set (11th PR review): a
-            # stale _paused with no armed worker would freeze the NEXT play's
-            # countdown forever (pause while idle, then play → barrier hangs
-            # to the 600 s timeout).
-            with self._play_lock:
-                if self._play_action_id is None:
-                    return {"state": "idle"}
-                self._paused.set()
-            return jsonable(self.nodes.rpc.send_motion_command(motion_id="", duration_ms=0, cmd_pause=True))
-        if action == "resume":
-            self._paused.clear()
-            return jsonable(self.nodes.rpc.send_motion_command(motion_id="", duration_ms=0, cmd_pause=False))
-        if action == "stop_play":
-            # Stopping the motion also settles any pending ACP waiter — a
-            # cancelled motion must not be reported as completed later, and
-            # Agent Core must hear the cancellation now (not at its timeout).
-            with self._play_lock:
-                self._settle_active("cancelled", {"reason": "cancelled_by_request"})
-            return jsonable(self.nodes.rpc.send_motion_command(motion_id="", duration_ms=0, cmd_end=True))
+            return {"state": "playing", "action_id": action_id, **result, "response": response}
         if action == "reset":
-            with self._play_lock:
-                self._settle_active("cancelled", {"reason": "reset"})
-            return jsonable(self.nodes.rpc.send_motion_command(motion_id="", duration_ms=0, cmd_reset=True))
+            return self._reset("reset")
         if action == "stop":
             # Framework stop must physically halt the motion — a bare "idle"
             # acknowledgement would leave the robot moving and the ACP worker
             # free to POST a phantom completed event later. With nothing armed
             # the call stays inert (canvas lifecycle toggles must not spam
             # cancellation RPCs when no motion is running).
-            with self._play_lock:
-                if self._play_action_id is None:
-                    return {"state": "idle"}
-                self._settle_active("cancelled", {"reason": "cancelled_by_framework"})
-            response = jsonable(self.nodes.rpc.send_motion_command(motion_id="", duration_ms=0, cmd_end=True))
-            return {"state": "stopped", "response": response}
+            response = self._reset("cancelled_by_framework", only_if_active=True)
+            return {"state": "idle"} if response is None else {"state": "stopped", "response": response}
         raise ValueError(f"motion_play: unknown action {action!r}")
 
 
@@ -4491,34 +5110,107 @@ class MicPlugin:
             return tool(self.key, "sensor", "A3 音频输入不可用（容器缺少 audio_msgs.msg.AudioCapture）",
                         {"type": "object", "properties": {}},
                         topic_out=[{"topic": topic, "format": "audio/pcm-16k"}])
-        return tool(self.key, "sensor", "A3 音频输入流（AudioCapture，16 kHz PCM）",
+        source = "外置麦克风（自动检测 USB 接收器）" if self.key == "ext_mic" else "内置麦克风"
+        return tool(self.key, "sensor", f"A3 {source}（启动时自动切换拾音源，内外置麦不能同时启用，16 kHz PCM）",
                     {"type": "object", "properties": {}},
-                    topic_out=[{"topic": stream["topic"], "format": "audio/pcm-16k"}])
+                    topic_out=stream["topic_out"])
 
     def start(self):
-        pass
+        # DriverBundle initializes both plugins, even with an empty canvas.
+        # Preserve the former voice takeover once, without selecting a mic.
+        n = self.nodes
+        with n._mic_control:
+            if n._voice_configured:
+                return
+            n._voice_configured = True
+            legacy = n.config.get("plugins", {}).get("interaction", {})
+            takeover = legacy.get("enabled", True) and legacy.get("full_takeover", True)
+            if n.config.get("disable_builtin_voice", takeover):
+                try:
+                    n.rpc.set_voice_enable(False)
+                except Exception as exc:
+                    print(f"[warn] failed to disable built-in voice: {exc}", flush=True)
 
     def stop(self):
-        pass
+        self._release(None)
+
+    def _release(self, instance):
+        n = self.nodes
+        with n._mic_control:
+            if n._mic_key != self.key:
+                return
+            if instance is None:
+                n._mic_users.clear()
+            else:
+                n._mic_users.discard(instance)
+            if not n._mic_users:
+                with n._audio_lock:
+                    n._mic_key = None
+                    n._audio_buffers[self.key].clear()
+
+    def _acquire(self, instance):
+        n = self.nodes
+        with n._mic_control:
+            if n._mic_key is not None and n._mic_key != self.key:
+                return {"state": "error", "message": "不能同时启用内外置麦"}
+            if n._mic_key is None:
+                source = MIC_SOURCES[self.key]
+                previous = None
+                since = time.monotonic() - 0.5  # already selected: any recent frame counts
+                try:
+                    current = int(n.rpc.get_mic_source()["mic_source"])
+                    if current != source:
+                        previous, since = current, time.monotonic()
+                        n.rpc.set_mic_source(source)
+                        if int(n.rpc.get_mic_source()["mic_source"]) != source:
+                            raise RuntimeError("HDU 未切换到请求的拾音源")
+                except Exception as exc:
+                    return {"state": "error", "message": f"切换拾音源失败：{exc}"}
+                # Like G1's ext_mic: a card only runs on a microphone that is
+                # actually there. The HAL accepts mic_source=1 with no USB
+                # receiver attached, so wait for that layout on the stream.
+                if not n.wait_for_source(self.key, since, n._source_detect_s):
+                    if previous is not None:
+                        try:
+                            n.rpc.set_mic_source(previous)
+                        except Exception as exc:
+                            print(f"[warn] mic: failed to restore mic_source={previous}: {exc}", flush=True)
+                    what = "外置麦克风（USB 接收器未插或未上电）" if self.key == "ext_mic" else "内置麦克风采集流"
+                    return {"state": "error", "message": f"未检测到{what}",
+                            "detected": False, **n.audio_topics[self.key]}
+                with n._audio_lock:
+                    n._mic_generation += 1
+                    n._mic_key = self.key
+            n._mic_users.add(instance)
+            return {"state": "running", **n.audio_topics[self.key]}
 
     def dispatch(self, action, args):
         stream = self.nodes.audio_topics.get(self.key, {})
-        if not stream:
-            if action in ("info", "query", "start"):
-                return {"state": "unavailable", "reason": "audio_msgs.msg.AudioCapture is not installed",
-                        "topic_out": [{"topic": _core_topic(self.nodes.namespace, f"{self.key}/audio"),
-                                       "format": "audio/pcm-16k"}]}
-            if action == "stop":
-                return {"state": "idle"}
+        instance = str(args.get("instance_id") or "")
         if action == "stop":
+            self._release(instance)
             return {"state": "idle", **stream}
-        return {"state": "running", **stream}
+        if not stream:
+            reason = "audio_msgs.msg.AudioCapture is not installed"
+            if action == "start":
+                return {"state": "error", "message": reason}
+            return {"state": "unavailable", "reason": reason,
+                    "topic_out": [{"topic": _core_topic(self.nodes.namespace, f"{self.key}/audio"),
+                                   "format": "audio/pcm-16k"}]}
+        if action == "start":
+            return self._acquire(instance)
+        with self.nodes._mic_control:
+            running = self.nodes._mic_key == self.key and (
+                not instance or instance in self.nodes._mic_users)
+        return {"state": "running" if running else "idle",
+                "detected": self.nodes.source_detected(self.key), **stream}
 
 
 class SpeakerPlugin:
     def __init__(self, nodes):
         self.nodes = nodes
         self.topic = ""
+        self._lock = threading.RLock()
 
     def get_tool(self):
         return tool("speaker", "actuator", "A3 扬声器（订阅 audio/pcm-16k 并输出到 AudioPlayback）",
@@ -4530,92 +5222,26 @@ class SpeakerPlugin:
         pass
 
     def stop(self):
-        self.nodes.speaker_stop()
-
-    def dispatch(self, action, args):
-        if action in ("start", "play"):
-            self.topic = str(args.get("input_topic") or "")
-            if not self.topic:
-                return {"state": "ready", "message": "等待 input_topic"}
-            self.nodes.speaker_start(self.topic)
-            return {"state": "running", "topic": self.topic}
-        if action in ("stop", "interrupt"):
+        with self._lock:
             self.nodes.speaker_stop()
-            return {"state": "idle"}
-        if action == "info":
-            return {"state": "running" if self.topic else "idle", "topic": self.topic}
-        raise ValueError(f"speaker: unknown action {action!r}")
-
-
-class InteractionPlugin:
-    """interaction 卡片：语音交互开关、工作模式与拾音来源（原 mic_source 卡并入
-    —— 同属 HDU 交互平面 AgentControlService/HalAudioService）。
-
-      - voice_enable / voice_get：语音交互总开关（SetVoiceEnable/GetVoiceEnable）；
-      - mode_normal / mode_only_voice / mode_get：工作模式（property_id=2，
-        only_voice 纯语音 / normal 完整交互；修改需重启机器人后生效）；
-      - mic_get / mic_internal / mic_external：拾音来源（0 机内 / 1 外部；
-        v3.2 机内麦克风存在已知 BUG，推荐外部）。
-    """
-
-    ACTIONS = {
-        "voice_enable": (["enable"], "开/关语音交互总开关"),
-        "voice_get": ([], "查询语音交互总开关状态"),
-        "mode_normal": ([], "设置为完整交互模式（重启后生效）"),
-        "mode_only_voice": ([], "设置为纯语音交互模式（重启后生效）"),
-        "mode_get": ([], "查询当前交互模式"),
-        "mic_get": ([], "查询当前拾音来源（0 机内 / 1 外部）"),
-        "mic_internal": ([], "切换到机内麦克风（v3.2 已知存在 BUG，不推荐）"),
-        "mic_external": ([], "切换到外部麦克风（推荐）"),
-    }
-
-    def __init__(self, nodes):
-        self.nodes = nodes
-
-    def get_tool(self):
-        schema = action_schema(self.ACTIONS, {
-            "enable": {"type": "boolean", "description": "true 开启 / false 关闭语音交互"},
-        })
-        # 拾音/交互配置会改动语音链路状态，与 tts/audio 的扬声器通道同属语音平面。
-        schema["x-resource"] = "mouth"
-        return tool("interaction", "actuator", "语音交互开关/工作模式/拾音来源（AgentControlService + HalAudioService RPC；"
-                                              "模式修改需重启生效；机内麦克风 v3.2 有已知 BUG 推荐外部）",
-                    schema)
-
-    def start(self):
-        if self.nodes.config.get("plugins", {}).get("interaction", {}).get("full_takeover", True):
-            try:
-                self.nodes.rpc.set_voice_enable(False)
-            except Exception as exc:
-                print(f"[warn] failed to disable built-in interaction: {exc}", flush=True)
-
-    def stop(self):
-        pass
+            self.topic = ""
 
     def dispatch(self, action, args):
-        if action == "start":
-            return {"state": "ready"}
-        if action == "stop":
-            return {"state": "idle"}
-        if action == "info":
-            return {"state": "ready"}
-        if action == "voice_enable":
-            return jsonable(self.nodes.rpc.set_voice_enable(bool(args.get("enable", True))))
-        if action == "voice_get":
-            return jsonable(self.nodes.rpc.get_voice_enable())
-        if action == "mode_normal":
-            return jsonable(self.nodes.rpc.set_agent_properties("normal"))
-        if action == "mode_only_voice":
-            return jsonable(self.nodes.rpc.set_agent_properties("only_voice"))
-        if action == "mode_get":
-            return jsonable(self.nodes.rpc.get_agent_properties())
-        if action == "mic_get":
-            return jsonable(self.nodes.rpc.get_mic_source())
-        if action == "mic_internal":
-            return jsonable(self.nodes.rpc.set_mic_source(0))
-        if action == "mic_external":
-            return jsonable(self.nodes.rpc.set_mic_source(1))
-        raise ValueError(f"interaction: unknown action {action!r}")
+        with self._lock:
+            if action in ("start", "play"):
+                topic = str(args.get("input_topic") or self.topic or "").strip()
+                if not topic:
+                    return {"state": "ready", "message": "等待 input_topic"}
+                self.stop()
+                self.nodes.speaker_start(topic)
+                self.topic = topic
+                return {"state": "running", "topic": self.topic}
+            if action in ("stop", "interrupt"):
+                self.stop()
+                return {"state": "idle"}
+            if action == "info":
+                return {"state": "running" if self.topic else "idle", "topic": self.topic}
+            raise ValueError(f"speaker: unknown action {action!r}")
 
 
 class FacePlayPlugin:
@@ -4685,222 +5311,6 @@ class FacePlayPlugin:
             self.nodes.publish_wrapper("face_play_pub", payload)
             return {"state": "published", "is_stop": True}
         raise ValueError(f"face_play: unknown action {action!r}")
-
-
-class SkillPlayPlugin:
-    """skill_play 卡片：技能包（舞蹈）播放控制 + 技能状态查询 + 技能资源列表
-    （原 skill_status 状态卡并入；resource_list 的 skill/offring_work 类散入）。
-
-      - play / pause / stop_play：ADU SkillPilotService/SkillPackage。path 为
-        skill 资源目录（list → skill）；Start 返回 session_id，Pause/Stop
-        需回传。舞蹈播放需要约 2 米安全净空（开发文档要求）。
-      - list / list_offring_work：GetResourceList skill / offring_work 类。
-      - state：查询 /skill/pilot/skill_status 技能状态流最新快照
-        （核数/电池/自主充电状态；流需要 a3_aimdk protobuf wheel + skillpilot
-        开启 ros2 后端，wheel 缺失时返回 unknown）。
-    """
-
-    ACTIONS = {
-        "list": ([], "列出可用 skill 技能包资源（GetResourceList skill 类）"),
-        "list_offring_work": ([], "列出可用演出作品资源（GetResourceList offring_work 类）"),
-        "play": (["path"], "播放技能包（异步：返回 action_id，完成后回报 ACP）"),
-        "pause": (["session_id"], "暂停技能播放"),
-        "stop_play": (["session_id"], "停止技能播放"),
-        "state": ([], "查询技能状态流最新快照（核数/电池/自主充电状态）"),
-    }
-
-    # 技能（舞蹈）时长上界 —— x-completion 超时与之对齐（g1 导航 180 s 的同款思路）。
-    PLAY_TIMEOUT_S = 600
-    _POLL_INTERVAL_S = 1.0
-
-    # /skill/pilot/skill_status 流快照里可视为“技能已结束”的字段（防御式：流是
-    # SkillPilotStatus protobuf，在线文档无法核对字段名，命中任一即终态）。
-    _TERMINAL_STATES = {"idle", "finished", "complete", "completed", "stop",
-                        "stopped", "stop_play", "error", "failed", "failure"}
-
-    def __init__(self, nodes):
-        self.nodes = nodes
-        self.has_stream = "skill_status" in nodes.streams
-        self._play_action_id = None
-        self._last_session_id = None
-        # ThreadingHTTPServer serves MCP calls concurrently — the check-then-set on
-        # _play_action_id / _last_session_id must be atomic (MotionPlayPlugin 同款).
-        self._play_lock = threading.Lock()
-
-    def get_tool(self):
-        topic_out = None
-        if self.has_stream:
-            stream = self.nodes.streams["skill_status"]
-            topic_out = [{"topic": stream["topic"], "format": stream["format"]}]
-        schema = action_schema(self.ACTIONS, {
-            "path": {"type": "string", "description": "skill 资源目录绝对路径（list → skill）"},
-            "session_id": {"type": "string", "description": "技能会话 id（play 返回）"},
-        })
-        # 技能包/舞蹈驱动全身 —— 与 motion_play 同款全通道声明。
-        schema["x-resource"] = ["base", "arm_l", "arm_r", "hand_l", "hand_r",
-                                "waist", "head"]
-        # play 为长时间动作（舞蹈动辄数十秒）：声明 ACP 完成契约，由后台线程
-        # 轮询 skill_status 流快照判定终态后回报（g1/tianyi 导航同款）。
-        schema["x-completion"] = {"actions": ["play"], "timeout": self.PLAY_TIMEOUT_S}
-        return tool("skill_play", "actuator", "技能包/舞蹈播放控制 + 技能资源列表（SkillPackage + GetResourceList RPC；"
-                                             "播放需 ~2m 安全净空，Start 返回 session_id 供暂停/停止使用；"
-                                             "播放为异步：轮询 skill_status 流回报 ACP 完成事件；"
-                                             "state 查询技能状态流）",
-                    schema, topic_out=topic_out)
-
-    def start(self):
-        pass
-
-    def _settle_active(self, status, detail):
-        """结算挂起的 ACP 等待线程（若有）：清 id 后立刻回报终态。
-
-        调用方必须持有 _play_lock。返回被结算的 (action_id, session_id)
-        （None 表示无挂起），供调用方在锁外按旧 session_id 执行物理停止。
-
-        只清 id 会让 Agent Core 的 barrier 挂到 600 s 超时 —— 取消也必须显式
-        POST cancelled（LocoPlugin._settle_active 同款语义）。
-        """
-        action_id, self._play_action_id = self._play_action_id, None
-        if action_id is not None:
-            _acp_notify(action_id, status, detail, "skill_play")
-        return (action_id, self._last_session_id) if action_id is not None else None
-
-    def stop(self):
-        # 插件生命周期卸载：与框架 stop 同款 —— 有技能在跑就先物理停止并结算，
-        # 避免卸载后悬挂的 worker 再 POST 幽灵 completed（LocoPlugin.stop 先例）。
-        with self._play_lock:
-            prior = self._settle_active("cancelled", {"reason": "plugin_stopped",
-                                                      "session_id": self._last_session_id or ""})
-        if prior is not None:
-            try:
-                self.nodes.rpc.skill_package("Stop", "", prior[1] or "")
-            except Exception:
-                pass
-
-    def _snapshot_terminal(self):
-        """Probe the skill_status stream snapshot for a terminal state, defensively.
-
-        The SkillPilotStatus protobuf's field names could not be verified against
-        the online dev guide, so this accepts several shapes: a top-level or
-        nested `state`/`status`/`skill_state`/`session_state` string whose value
-        (name or enum-ish int ≥ 3) marks the skill no longer playing. Anything
-        unrecognized counts as still-playing — the timeout is the backstop.
-        """
-        snapshot = self.nodes.snapshot("skill_status")
-        if not snapshot:
-            return None
-        for key in ("state", "status", "skill_state", "session_state"):
-            value = snapshot.get(key) if isinstance(snapshot, dict) else None
-            if isinstance(value, str) and value.strip().lower() in self._TERMINAL_STATES:
-                return value
-            # Common protobuf enum pattern: 0=IDLE 1=RUNNING 2=PAUSED 3+=done/fail.
-            if isinstance(value, int) and value >= 3:
-                return value
-            nested = snapshot.get("data") if isinstance(snapshot, dict) else None
-            if isinstance(nested, dict):
-                inner = nested.get(key)
-                if isinstance(inner, str) and inner.strip().lower() in self._TERMINAL_STATES:
-                    return inner
-        return None
-
-    def _play_worker(self, action_id, session_id, path):
-        # Superseded guard: a newer play took over the stream — never fire a
-        # stale completion (g1 _acp_wait_nav pattern). Terminal posts are
-        # capture-and-clear under the lock so a concurrent cancel and a natural
-        # finish never double-report.
-        with self._play_lock:
-            if self._play_action_id != action_id:
-                return
-        deadline = time.time() + self.PLAY_TIMEOUT_S
-        result = {"path": path, "session_id": session_id}
-        while time.time() < deadline:
-            time.sleep(self._POLL_INTERVAL_S)
-            with self._play_lock:
-                if self._play_action_id != action_id:
-                    return
-            terminal = self._snapshot_terminal()
-            if terminal is not None:
-                result["final_state"] = terminal
-                self._finish(action_id, "completed", result)
-                return
-        result["error"] = f"skill play not finished within {self.PLAY_TIMEOUT_S}s"
-        self._finish(action_id, "error", result)
-
-    def _finish(self, action_id, status, result):
-        """原子终态：锁内确认仍持有该 action_id 才清 id，锁外回报。"""
-        with self._play_lock:
-            if self._play_action_id != action_id:
-                return  # 已被取消/顶替，终态由对方回报
-            self._play_action_id = None
-        _acp_notify(action_id, status, result, "skill_play")
-
-    def dispatch(self, action, args):
-        if action == "start":
-            return {"state": "ready"}
-        if action == "stop":
-            # Framework stop must physically stop the skill session — otherwise
-            # the skill keeps running and the ACP worker reports completion later.
-            # With nothing armed the call stays inert (canvas lifecycle toggles
-            # must not spam SkillPilot Stop when no skill is playing).
-            with self._play_lock:
-                if self._play_action_id is None:
-                    return {"state": "idle"}
-                prior = self._settle_active(
-                    "cancelled", {"reason": "cancelled_by_framework",
-                                  "session_id": self._last_session_id or ""})
-                stop_session = prior[1] or ""
-            response = jsonable(self.nodes.rpc.skill_package("Stop", "", stop_session))
-            return {"state": "stopped", "response": response}
-        if action == "info":
-            return {"state": "ready", "has_stream": self.has_stream}
-        if action == "list":
-            response = self.nodes.rpc.resource_list("skill")
-            return {"resources": (response.get("data") or {}).get("resources", [])}
-        if action == "list_offring_work":
-            response = self.nodes.rpc.resource_list("offring_work")
-            return {"resources": (response.get("data") or {}).get("resources", [])}
-        if action == "play":
-            path = args.get("path", "")
-            _require(path, "path 不能为空")
-            rejected = _motion_gate(self.nodes.rpc, "skill_play")
-            if rejected:
-                return rejected
-            # 新播放顶替旧播放：先结算旧等待线程（立即 cancelled）并在锁内按旧
-            # session_id 物理停止 —— 顺序不能反，否则 Stop 打断的是新会话
-            # （ThreadingHTTPServer 使并发 play 可达，MotionPlayPlugin 同款）。
-            # 结算→Stop→Start→武装在同一把锁内完成（10th PR review）：并发
-            # play 不会重叠下发，也不会互相顶掉对方的 id。
-            with self._play_lock:
-                prior = self._settle_active("cancelled", {"reason": "replaced_by_new_play"})
-                if prior is not None and prior[1]:
-                    try:
-                        self.nodes.rpc.skill_package("Stop", "", prior[1])
-                    except Exception:
-                        pass
-                response = jsonable(self.nodes.rpc.skill_package("Start", path))
-                session_id = (response.get("data") or {}).get("session_id", "")
-                action_id = f"skill_play_{uuid4().hex[:8]}"
-                self._play_action_id = action_id
-                # 记住当前会话：框架 stop 要按它调用 SkillPilot Stop，
-                # 而 stop 入参里并不会带 session_id。
-                self._last_session_id = session_id
-            threading.Thread(target=self._play_worker,
-                             args=(action_id, session_id, path), daemon=True).start()
-            return {"state": "playing", "action_id": action_id,
-                    "session_id": session_id, "path": path, "response": response}
-        if action == "pause":
-            return jsonable(self.nodes.rpc.skill_package("Pause", "", args.get("session_id", "")))
-        if action == "stop_play":
-            # Stopping the session also settles any pending ACP waiter (an
-            # immediate cancelled post, not a silent id clear).
-            with self._play_lock:
-                self._settle_active("cancelled", {"reason": "cancelled_by_request",
-                                                  "session_id": args.get("session_id", "")})
-            return jsonable(self.nodes.rpc.skill_package("Stop", "", args.get("session_id", "")))
-        if action == "state":
-            snapshot = self.nodes.snapshot("skill_status")
-            return snapshot or {"state": "unknown"}
-        raise ValueError(f"skill_play: unknown action {action!r}")
 
 
 class ControlledSpatialPlugin:
@@ -5597,58 +6007,277 @@ class ControlledSpatialPlugin:
         return self._nav_dispatch(action, "PlanningNaviToGoal", payload)
 
 
-class AutoChargingPlugin:
-    """auto_charging 卡片：自主充电控制（config 门控，默认关闭）。
+@dataclass
+class _ChargingAction:
+    action_id: str
+    action: str
+    after: float
+    deadline: float
+    stopping: bool = False
+    stop_in_flight: bool = False
+    error: str | None = None
 
-    对应 ADU SkillPilotService/AutoCharging。command 取
+
+class AutoChargingPlugin:
+    """auto_charging 卡片：通过 MDU 原厂 SkillPilot HTTP RPC 控制自主充电。
+
+    对应 SkillPilotService/AutoCharging。command 取
     AutoChargingCommand_START/STOP/RESET；trigger 为触发来源
     （AGENT=1 智能体发起 / AIMMASTER=2 App 手动 / LOW_POWER=3 / IDLE_TIMEOUT=4）。
-    失败后先 STOP 再 RESET 复位（不调用则 10s 自动恢复 Idle）。
+    失败后先 STOP 再 RESET 复位。
+
+    两把锁，职责分开，都不跨越对方持有：
+
+    - `_lock` 只保护 `_pending` 和 `_starting`，每段都是几条赋值，绝不包住 RPC。
+    - `_submit` 保证同一时刻只有一条厂家指令在飞，必须包住 HTTP 调用本身 ——
+      两条指令并发就没有顺序可言，STOP 可能先于 START 到达。
+
+    这样 `charge_stop` / `interrupt_charge` 最多等一条 RPC（`rpc.timeout`，默认
+    5 秒），不会排在启动前的状态查询后面；启动提交期间到达的停止请求记在
+    `_stop_requested` 上，由 `_start_charge` 在 START 发出之后立刻补发 STOP ——
+    既不会抢在 START 之前把 STOP 发出去，也绝不把停止请求丢掉。
     """
 
     ACTIONS = {
         "charge_start": ([], "启动自主充电流程（导航至充电桩并插枪）"),
         "charge_stop": ([], "停止自主充电（导航中停止导航；充电中拔枪结束）"),
         "reset": ([], "失败复位（在 charge_stop 之后调用，恢复 Idle 状态）"),
-        "state": ([], "查询技能状态（skill_status 话题缓存）"),
+        "state": ([], "读取原厂 MQTT 回充状态，未收到有效状态时返回 unknown"),
     }
 
     TRIGGERS = {"charge_start": "AutoChargingCommand_START",
                 "charge_stop": "AutoChargingCommand_STOP",
                 "reset": "AutoChargingCommand_RESET"}
+    START_TIMEOUT_S = 180
+    STOP_TIMEOUT_S = 45
+    COMPLETION_TIMEOUT_S = START_TIMEOUT_S + STOP_TIMEOUT_S + 15
+    _POLL_INTERVAL_S = 0.2
+    _IDLE_STATES = {"AutoChargingState_Idle", "AutoChargingState_Finished"}
+    _CHARGING_STATE = "AutoChargingState_Charging"
+    _FAILED_STATE = "AutoChargingState_Failed"
 
     def __init__(self, nodes):
         self.nodes = nodes
+        self._lock = threading.Lock()
+        self._submit = threading.Lock()
+        self._pending: _ChargingAction | None = None
+        self._starting = False
+        self._stop_requested = False
 
     def get_tool(self):
         schema = action_schema(self.ACTIONS, {})
         # 自主充电会驱动底盘导航到充电桩 —— 与 loco/controlled_spatial 同通道。
         schema["x-resource"] = "base"
-        return tool("auto_charging", "actuator", "自主充电控制（SkillPilotService AutoCharging RPC；config 门控模块，"
-                                                "默认关闭；失败后先 stop 再 reset 复位）",
+        schema["x-completion"] = {"actions": ["charge_start", "charge_stop"],
+                                  "timeout": self.COMPLETION_TIMEOUT_S}
+        # Keep the hook separate from the public action: Agent Core clears pending
+        # actions immediately after an LLM call to an interrupt-bound action.
+        schema["x-hooks"] = {"on_interrupt_motion": {"action": "interrupt_charge"}}
+        return tool("auto_charging", "actuator", "自主充电控制（MDU SkillPilotService AutoCharging HTTP RPC；"
+                                                "启动依赖 SkillPilotState 状态反馈；失败后先 charge_stop 再 reset 复位）。"
+                                                "调用 stop 停止本卡片会下发 charge_stop，中断进行中的回充",
                     schema)
 
     def start(self):
         pass
 
     def stop(self):
-        pass
+        self._stop_charge(active_only=True)
+
+    def _command(self, action):
+        return jsonable(self.nodes.rpc.auto_charging(self.TRIGGERS[action], "AutoChargingTrigger_AGENT"))
+
+    def _submit_command(self, action):
+        """One vendor command at a time: ordering matters more than latency."""
+        with self._submit:
+            return self._command(action)
+
+    def _track(self, action, after, timeout):
+        """Create the tracked action and its watcher. Caller holds `_lock`."""
+        pending = _ChargingAction(f"auto_charging_{uuid4().hex}", action, after,
+                                  time.monotonic() + timeout)
+        self._pending = pending
+        threading.Thread(target=self._watch, args=(pending,), daemon=True).start()
+        return pending.action_id
+
+    def _start_charge(self):
+        with self._lock:
+            if self._pending is not None or self._starting:
+                return {"state": "rejected", "reason": "auto_charging already in progress"}
+            self._starting = True
+            self._stop_requested = False
+        try:
+            # Both of these are reads and stay outside every lock: a stop that
+            # arrives while they run must not wait behind them.
+            rejected = _motion_gate(self.nodes.rpc, "auto_charging")
+            if rejected:
+                return rejected
+            _, state = self.nodes.auto_charging_sample()
+            if state not in self._IDLE_STATES:
+                return {"state": "rejected", "reason": "SkillPilotState must report idle or finished",
+                        "auto_charging": state or "unavailable"}
+            after = time.monotonic()
+            try:
+                response = self._submit_command("charge_start")
+            except (OSError, ValueError) as exc:
+                # A lost HTTP response does not show whether the MDU started moving.
+                response = {"state": "start_unconfirmed", "reason": str(exc)}
+            with self._lock:
+                if self._pending is not None:
+                    # A stop raced in between; it owns the tracked action now.
+                    return {**response, "action_id": None}
+                action_id = self._track("charge_start", after, self.START_TIMEOUT_S)
+                tracked, stop_requested = self._pending, self._stop_requested
+            if not stop_requested:
+                return {**response, "action_id": action_id}
+            # A stop arrived while START was being submitted. It could not be
+            # sent then — a STOP overtaking the START leaves the robot docking
+            # after a stop was asked for — so it was deferred to here. The robot
+            # is moving by now, so this must happen before returning, not be
+            # left to the caller to retry.
+            stopped = self._request_stop(tracked)
+            return {**response, "action_id": action_id, "state": "stopping",
+                    "reason": "stop requested while charge start was in flight",
+                    "stop_response": stopped}
+        finally:
+            with self._lock:
+                self._starting = False
+                self._stop_requested = False
+
+    def _request_stop(self, pending):
+        """Ask the vendor to stop a tracked action; never holds `_lock` for the RPC."""
+        with self._lock:
+            if self._pending is not pending:
+                return {"state": "idle"}
+            if pending.stopping or pending.stop_in_flight:
+                return {"state": "stopping"}
+            # Suppress the watcher until the command has actually gone out: a
+            # sample that lands mid-request must not count as a new observation.
+            pending.stop_in_flight = True
+            pending.deadline = time.monotonic() + self.STOP_TIMEOUT_S
+        try:
+            return self._submit_command("charge_stop")
+        finally:
+            with self._lock:
+                pending.after = time.monotonic()
+                pending.stopping = True
+                pending.stop_in_flight = False
+
+    def _stop_charge(self, *, active_only=False):
+        with self._lock:
+            pending = self._pending
+            starting = self._starting
+        if pending is not None:
+            return self._request_stop(pending)
+        if starting:
+            # A START is still being submitted. Sending STOP now could reach the
+            # MDU first, leaving the robot docking after a stop was requested, so
+            # it is recorded and `_start_charge` sends it the moment START is out.
+            # Returning plain "busy" here was a real hole: dispatch("stop")
+            # discards this value and answers "idle", so a canvas lifecycle stop
+            # in this window claimed the card had stopped while the START went on
+            # to drive the robot to the dock with nothing left watching it.
+            with self._lock:
+                if self._starting:
+                    self._stop_requested = True
+                    return {"state": "stopping",
+                            "reason": "charge start is in flight; stop will follow it"}
+            # The start finished while this was deciding: fall through and stop
+            # whatever it armed.
+            return self._stop_charge(active_only=active_only)
+        if active_only:
+            return {"state": "idle"}
+        after = time.monotonic()
+        response = self._submit_command("charge_stop")
+        with self._lock:
+            return {**response, "action_id": self._track("charge_stop", after, self.STOP_TIMEOUT_S)}
+
+    def _watch(self, pending):
+        while True:
+            time.sleep(self._POLL_INTERVAL_S)
+            termination = None
+            stop_now = False
+            with self._lock:
+                if self._pending is not pending:
+                    return
+                if not pending.stop_in_flight:
+                    received_at, state = self.nodes.auto_charging_sample()
+                    fresh = received_at > pending.after
+                    stopping = pending.stopping or pending.action == "charge_stop"
+                    if fresh and state == self._FAILED_STATE:
+                        termination = ("error", pending.error or "SkillPilot reported auto charging failure")
+                    elif fresh and stopping and state in self._IDLE_STATES:
+                        if pending.error:
+                            termination = ("error", pending.error)
+                        else:
+                            termination = ("cancelled" if pending.stopping else "completed", None)
+                    elif fresh and not stopping and state == self._CHARGING_STATE:
+                        termination = ("completed", None)
+                    elif time.monotonic() >= pending.deadline:
+                        if stopping:
+                            error = "SkillPilot did not confirm that charging stopped"
+                            termination = ("error", f"{pending.error}. {error}" if pending.error else error)
+                        else:
+                            # Docking overran: ask the vendor to stop, then keep
+                            # watching. `stop_in_flight` suppresses observation
+                            # until the command is actually out, exactly as
+                            # `_request_stop` does — an Idle produced before STOP
+                            # reached the MDU is not evidence that it stopped, and
+                            # acting on it would release `base` while the robot
+                            # may still be driving to the dock.
+                            pending.error = "charging did not reach Charging before the deadline"
+                            pending.stopping = True
+                            pending.stop_in_flight = True
+                            pending.deadline = time.monotonic() + self.STOP_TIMEOUT_S
+                            stop_now = True
+                if termination is not None:
+                    self._pending = None
+            if stop_now:
+                try:
+                    self._submit_command("charge_stop")
+                except Exception as exc:
+                    # A transport failure can still leave STOP in flight.
+                    with self._lock:
+                        pending.error += f". charge_stop failed: {exc}"
+                finally:
+                    with self._lock:
+                        pending.after = time.monotonic()
+                        pending.stop_in_flight = False
+                continue
+            if termination is None:
+                continue
+            break
+        status, error = termination
+        result = {"action": pending.action, "auto_charging": state or "unavailable"}
+        if error:
+            result["error"] = error
+        _acp_notify(pending.action_id, status, result, "auto_charging")
 
     def dispatch(self, action, args):
         if action == "start":
             return {"state": "ready"}
         if action == "stop":
-            return {"state": "idle"}
+            # Report the real outcome. Hardcoding "idle" here is what let a stop
+            # during a start submission look like a clean shutdown.
+            return self._stop_charge(active_only=True)
+        if action == "interrupt_charge":
+            return self._stop_charge(active_only=True)
         if action == "info":
             return {"state": "ready"}
-        if action in self.TRIGGERS:
-            if action == "charge_start":
-                rejected = _motion_gate(self.nodes.rpc, "auto_charging")
-                if rejected:
-                    return rejected
-            return jsonable(self.nodes.rpc.auto_charging(self.TRIGGERS[action], "AutoChargingTrigger_AGENT"))
         if action == "state":
-            return self.nodes.snapshot("skill_status") or {"state": "unknown"}
+            _, state = self.nodes.auto_charging_sample()
+            return {"auto_charging": state} if state else {"state": "unknown"}
+        if action == "charge_start":
+            return self._start_charge()
+        if action == "charge_stop":
+            return self._stop_charge()
+        if action == "reset":
+            with self._lock:
+                if self._pending is not None or self._starting:
+                    return {"state": "rejected", "reason": "wait for charge_stop to finish before reset"}
+            # Same ordering lock as every other command, but no tracked action:
+            # reset only clears a failed run, it does not move anything.
+            return self._submit_command("reset")
         raise ValueError(f"auto_charging: unknown action {action!r}")
 
 
@@ -6244,9 +6873,8 @@ def build_plugins(config, namespace, ros2):
     Card consolidation: joints merges the three joint-state streams; mc_mode
     absorbs mc_state and enforces the fixed FSM transition map; arm_control
     absorbs arm_compliance; tts absorbs media_play; audio absorbs audio_play +
-    volume + the audio resource list; interaction absorbs mic_source; motion_play /
-    face_play / skill_play absorb their own resource-list queries (resource_list
-    card dissolved); skill_play absorbs skill_status; controlled_spatial merges
+    volume + the audio resource list; motion_play /
+    face_play expose their own resource-list queries; controlled_spatial merges
     mapping + navigation + relocalization + map_get (incl. the map resource
     list); spatial_map is the sensor/mapping visualization card. wakeup dropped
     (AimDK v3.2 exposes no raw mic stream — only wake-word events, useless
@@ -6268,30 +6896,13 @@ def build_plugins(config, namespace, ros2):
         plugins["joint_state"] = JointStatePlugin(nodes)
     if enabled("imu"):
         plugins["imu"] = ImuPlugin(nodes)
-    camera_cfg = plugins_cfg.get("camera", {})
-    selected_cameras = set(camera_cfg.get("streams") or [])
-    if (enabled("camera") or enabled("camera_head_left")) and "head_left_fisheye" in selected_cameras:
-        plugins["camera_head_left"] = CameraStreamPlugin(nodes, "camera_head_left", "head_left_fisheye")
-    if (enabled("camera") or enabled("camera_head_right")) and "head_right_fisheye" in selected_cameras:
-        plugins["camera_head_right"] = CameraStreamPlugin(nodes, "camera_head_right", "head_right_fisheye")
-    fixed_cameras = {
-        "camera_head_rear": "head_rear_fisheye",
-        "camera_head_stereo_left": "head_stereo_left_fisheye",
-        "camera_head_stereo_right": "head_stereo_right_fisheye",
-        "camera_armpit_right": "armpit_right_fisheye",
-        "camera_waist_rgb": "waist_front_d415_rgb",
-        "camera_waist_depth": "waist_front_d415_depth",
-    }
-    for card_name, stream_name in fixed_cameras.items():
-        if (enabled("camera") or enabled(card_name)) and stream_name in selected_cameras:
-            plugins[card_name] = CameraStreamPlugin(nodes, card_name, stream_name)
-    if (enabled("camera") or enabled("camera_chest_rgb")) and "chest_front_d457_rgb" in selected_cameras:
-        plugins["camera_chest_rgb"] = CameraStreamPlugin(nodes, "camera_chest_rgb", "chest_front_d457_rgb")
-    if (enabled("camera") or enabled("camera_chest_depth")) and "chest_front_d457_depth" in selected_cameras:
-        plugins["camera_chest_depth"] = CameraStreamPlugin(nodes, "camera_chest_depth", "chest_front_d457_depth")
     # Keep the legacy multiplexed card available only when explicitly enabled.
-    if enabled("camera") and not any(enabled(name) for name in ("camera_head_left", "camera_chest_rgb", "camera_chest_depth")):
+    if enabled("camera"):
         plugins["camera"] = CameraPlugin(nodes)
+    # One multi-instance card for every stream.
+    if enabled("ext_camera"):
+        plugins["ext_camera"] = ExtCameraPlugin(
+            nodes, state_file=plugins_cfg["ext_camera"].get("state_file", EXT_CAMERA_STATE_FILE))
     if enabled("lidar_cloud"):
         plugins["lidar_cloud"] = LidarCloudPlugin(nodes)
     if enabled("battery"):
@@ -6301,7 +6912,7 @@ def build_plugins(config, namespace, ros2):
     if enabled("vision_capture"):
         from vision_capture import FRAME_KEY, VisionCapturePlugin
         stream = FRAME_KEY.replace("camera_", "", 1)
-        if stream in selected_cameras:
+        if f"camera_{stream}" in nodes.streams:
             # 录像在核心域（domain 42）订阅相机与 mic：/agibot_a3/ 下的话题都在
             # 那里，所以把 executor_core 交给卡片。
             plugins["vision_capture"] = VisionCapturePlugin(
@@ -6345,14 +6956,10 @@ def build_plugins(config, namespace, ros2):
         plugins["ext_mic"] = MicPlugin(nodes, "ext_mic")
     if enabled("speaker"):
         plugins["speaker"] = SpeakerPlugin(nodes)
-    if enabled("interaction"):
-        plugins["interaction"] = InteractionPlugin(nodes)
     if enabled("resources"):
         plugins["model"] = ModelPlugin(nodes)
     if enabled("face_play") and wrapper_cmds:
         plugins["face_play"] = FacePlayPlugin(nodes)
-    if enabled("skill_play"):
-        plugins["skill_play"] = SkillPlayPlugin(nodes)
     # --- advanced modules, config-gated (like X2's slam) ---
     if enabled("controlled_spatial"):
         plugins["controlled_spatial"] = ControlledSpatialPlugin(nodes)
