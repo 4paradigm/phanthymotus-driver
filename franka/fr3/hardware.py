@@ -438,6 +438,7 @@ class RobotSession:
             if type(captured) is int and type(published) is int and 0 < captured <= published <= received_ns:
                 previous = (self._sample or {}).get("captured_ns")
                 sample.update(captured_ns=captured,
+                              capture_timestamp_ms=(time.time_ns() - (received_ns - captured)) // 1_000_000,
                               capture_gap_ms=None if previous is None else round((captured - previous) / 1e6, 1),
                               capture_to_publish_ms=round((published - captured) / 1e6, 1),
                               publish_to_python_ms=round((received_ns - published) / 1e6, 1))

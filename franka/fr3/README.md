@@ -20,9 +20,9 @@ The `servo` card consumes a `control/joint` DDS stream (`motus.control/1`,
 closure in `[0, 1]`) and publishes matching `state/joint` feedback on
 `/<namespace>/servo/state` from the same descriptor.
 
-- **Operator confirmation & motion gate**: `start` requires `confirm_motion: true`
-  in the card configuration and respects `FRANKA_MOTION_ENABLED` (blocking motion
-  when set to `0`/`false`).
+- **Operator confirmation**: `start` requires `confirm_motion: true`.
+- **Arm-only configuration**: Set `servo.gripper: false` in the driver configuration
+  to advertise seven arm joints without a Franka Hand axis.
 - **Safety chain & 200 ms watchdog**: Every incoming command passes through
   `common.control.ControlSink` (freshness, arbitration, step clamping, and hard
   joint limits) before handoff to the native 1 kHz jerk-limited `libfranka`

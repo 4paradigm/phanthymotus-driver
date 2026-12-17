@@ -189,6 +189,7 @@ class GripperSession(RobotSession):
         sdk_ns = record.get("sdk_received_ns")
         if type(sdk_ns) is int and 0 < sdk_ns <= received_ns:
             sample.update(sdk_received_ns=sdk_ns, sdk_read_ms=record.get("sdk_read_ms"),
+                          capture_timestamp_ms=(time.time_ns() - (received_ns - sdk_ns)) // 1_000_000,
                           sdk_to_driver_ms=round((received_ns - sdk_ns) / 1e6, 1))
         with self._lock:
             if self._stop.is_set() or self._connection_broken:

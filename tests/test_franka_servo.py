@@ -122,6 +122,37 @@ class FrankaServoTests(unittest.TestCase):
         self.assertEqual(len(captured.output), 2)
         self.assertNotIn("PRIVATE", "\n".join(captured.output))
 
+    def test_watchdog_escalation_does_not_hold_the_command_lock_during_stop(self):
+        entered = threading.Event()
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        def blocked_stop():
+            entered.set()
+            release.wait(3)
+
+        self.assertEqual(self.plugin.dispatch("start", {
+            "input_topic": "/vla/control/joint", "confirm_motion": True,
+            "robot_ip": "172.16.0.3",
+        })["state"], "running")
+        self.plugin._stop_fn = None
+        self.assertEqual(self.plugin.ingest(
+            make_command(self.clock, self.measured_state)).verdict, Verdict.APPLIED)
+        self.plugin._stop_and_wait = lambda *_: blocked_stop()
+        for _ in range(10):
+            self.clock.advance(250)
+            self.plugin._tick()
+        self.assertTrue(entered.wait(0.5))
+        try:
+            self.assertTrue(self.plugin._command_lock.acquire(blocking=False))
+            self.plugin._command_lock.release()
+            self.assertTrue(self.plugin.dispatch("info", {})["sink"]["stood_down"])
+            self.assertIsNone(self.plugin.ingest(
+                make_command(self.clock, self.measured_state, seq=2)))
+            self.assertEqual(self.plugin.dispatch("resume", {})["state"], "error")
+        finally:
+            release.set()
+
     def test_persistent_ros_executor_failures_degrade_and_exit_cleanly(self):
         stop = mock.Mock()
         stop.is_set.return_value = False
@@ -498,6 +529,7 @@ class FrankaServoTests(unittest.TestCase):
                     "connected": True,
                     "q": [0.1, -0.2, 0.0, -1.5, 0.0, 1.5, 0.0],
                     "timestamp_ms": 2000,
+                    "capture_timestamp_ms": 1900,
                 }
 
         class FakeGripperSession:
@@ -516,6 +548,7 @@ class FrankaServoTests(unittest.TestCase):
                     "width": self.width,
                     "max_width": self.max_width,
                     "timestamp_ms": 1950,
+                    "capture_timestamp_ms": 1925,
                     "motion": {"status": "idle"},
                 }
 
@@ -598,7 +631,7 @@ class FrankaServoTests(unittest.TestCase):
         values, stamp_ms = state
         self.assertEqual(len(values), 8)
         self.assertAlmostEqual(values[7], 0.5, places=6)
-        self.assertEqual(stamp_ms, 1950)
+        self.assertEqual(stamp_ms, 1900)
 
         q_ok = [0.1, -0.2, 0.0, -1.5, 0.0, 1.5, 0.0, 1.0]
         self.assertEqual(ok_plugin.ingest(make_command(clock, q_ok, seq=1)).verdict, Verdict.APPLIED)
@@ -1103,6 +1136,10 @@ class FrankaServoTests(unittest.TestCase):
         self.assertEqual(grip.stops, 1)
         plugin.dispatch("resume", {})
         plugin._on_abort()
+        with plugin._lock:
+            worker = plugin._abort_worker
+        if worker is not None:
+            worker.join(timeout=1)
         self.assertEqual(grip.stops, 2)
         plugin.dispatch("stop", {})
         self.assertEqual(grip.stops, 3)
