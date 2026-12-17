@@ -542,6 +542,36 @@ class PantherDriverTest(unittest.TestCase):
                     "duration_s": 1.0,
                 })
 
+    def test_gripper_rejects_fresh_out_of_range_position(self):
+        from array import array
+
+        class Feedback(SimpleNamespace):
+            def get_fields_and_field_types(self):
+                return vars(self)
+
+        device = object.__new__(device_module.PantherDevice)
+        device._lock = threading.RLock()
+        device._cache = {}
+        device.controller_states = lambda: {
+            "left_unix_gripper3_controller": "active",
+            "right_unix_gripper3_controller": "active",
+        }
+        left = Feedback(name=["joint_lf"], position=array("d", [-32.767]), velocity=[], effort=[])
+        right = Feedback(name=["joint_rf"], position=array("d", [1.0]), velocity=[], effort=[])
+        device._put("gripper_left", left)
+        device._put("gripper_right", right)
+        info = device.gripper({"action": "info"})
+        self.assertEqual(info["state"], "unavailable")
+        self.assertTrue(info["feedback"]["left"]["fresh"])
+        self.assertFalse(info["feedback"]["left"]["position_valid"])
+        self.assertEqual(info["feedback"]["left"]["data"]["position"], [None])
+        self.assertEqual(info["feedback"]["right"]["data"]["position"], [1.0])
+        with self.assertRaisesRegex(RuntimeError, "valid gripper position.*left"):
+            device.gripper({"action": "start"})
+
+        device._put("gripper_left", Feedback(**{**vars(left), "position": array("d", [0.0])}))
+        self.assertEqual(device.gripper({"action": "start"})["state"], "ready")
+
     def test_render_model_and_joint_indices_share_one_snapshot(self):
         device = object.__new__(device_module.PantherDevice)
         device._lock = threading.RLock()
@@ -582,6 +612,10 @@ class PantherDriverTest(unittest.TestCase):
         rows = {joint["name"]: joint["q"] for joint in payload["joints"]}
         self.assertEqual(rows["joint_lf02"], 0.0)
         self.assertAlmostEqual(rows["joint_rf02"], -0.8)
+
+        device._put("gripper_left", feedback(["joint_lf"], [-32.767]))
+        payload = device._joints_payload(feedback(["joint_lf"], [-32.767]), time.monotonic())
+        self.assertIn("joint_lf", payload["missing_display_joints"])
 
         joints = {j.get("name"): j for j in ET.fromstring(model["urdf"]).findall("joint")}
         for arm in ("la", "ra"):
