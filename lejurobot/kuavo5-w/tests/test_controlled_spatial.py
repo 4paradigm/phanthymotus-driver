@@ -1011,6 +1011,8 @@ class SpatialTests(unittest.TestCase):
                          {'x': 1., 'y': 2., 'yaw': .3})
         self.assertEqual(self.plugin.store.tags(identity)[0]['name'], 'entry')
         self.assertEqual(self.client.commands[-1], ('ChangeMode', {'mode':'AUTO'}))
+        self.assertNotIn(('soft_stop', {}), self.client.calls)
+        self.assertFalse(self.client.feedback['agvState']['softwareEstop'])
         self.assertFalse(any(method in ('ChangeCartoMap','ChangeRoadMap') for method, _ in self.client.commands))
         self.assertEqual(self.client.identity[0], 'factory')
         self.assertFalse(self.plugin.unresolved())

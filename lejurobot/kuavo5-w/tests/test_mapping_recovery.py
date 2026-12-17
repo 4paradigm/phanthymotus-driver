@@ -69,7 +69,7 @@ class ReconciliationTests(unittest.TestCase):
             chassis_boot_id='00000000-0000-0000-0000-000000000001')
         self.plugin._map_pending = copy.deepcopy(self.transition)
         self.plugin._persist()
-        self.client.feedback['agvState']['softwareEstop'] = True
+        self.client.feedback['agvState']['softwareEstop'] = False
         result = self.plugin.dispatch('stop_mapping', {})
         self.assertEqual(result['state'], 'completed')
         self.assertTrue(result['map_saved'])
@@ -85,8 +85,8 @@ class ReconciliationTests(unittest.TestCase):
         self.plugin._map_pending = copy.deepcopy(self.transition)
         self.plugin._persist()
         self.pending = self.plugin.store.state('pending')
-        for fault in ('files', 'mapping', 'moving', 'unheld', 'stationary'):
-            self.client.feedback['agvState'].update(isMapping=fault=='mapping',softwareEstop=fault!='unheld')
+        for fault in ('files', 'mapping', 'moving', 'driver_error', 'stationary'):
+            self.client.feedback['agvState'].update(isMapping=fault=='mapping',driverError=fault=='driver_error')
             self.client.feedback['state']['driving'] = fault=='moving'
             self.client.stationary = fault!='stationary'
             original = self.client.native

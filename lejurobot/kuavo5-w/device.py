@@ -1701,7 +1701,7 @@ class KuavoBundle:
                         'controlled_spatial.navigate': {'mpc': 3, 'chassis': 'AUTO', 'velocity_owner': 'native_navigation'},
                         'controlled_spatial.start_mapping': {'mpc': 'preserve', 'chassis': 'MANUAL'},
                         'mapping_console': {'mpc': 'preserve', 'chassis': 'MANUAL', 'velocity_owner': 'factory_RobotMotion'},
-                        'controlled_spatial.stop_mapping': {'mpc': 'preserve', 'chassis': 'MANUAL_then_AUTO_held'},
+                        'controlled_spatial.stop_mapping': {'mpc': 'preserve', 'chassis': 'MANUAL_then_AUTO'},
                         'controlled_spatial.load_map': {'mpc': 'preserve', 'chassis': 'MANUAL_then_AUTO'},
                         'read_preview_tags_audio': {'mpc': 'preserve', 'chassis': 'preserve'}},
                     'boot_remote': self.boot_remote.info(),

@@ -1929,15 +1929,19 @@ class ControlledSpatialPlugin:
                 return False
             if now-previous[1] < 2.:
                 return False
-            observation = self.client.observe(required=('agvState', 'state'))
-            agv, state = observation['agvState'], observation['state']
-            if (agv.get('isMapping') is not False or agv.get('runningMode') != 'AUTO'
-                    or agv.get('softwareEstop') is not True or state.get('driving') is not False
-                    or any(state.get(k) for k in ('nodeStates', 'edgeStates', 'actionStates'))):
-                return False
-            result = self.client.native('stationary')
-            return result.get('success') is True and result.get('stationary') is True
+            return self._saved_chassis_idle()
         self._wait(complete, cancelled, 45, independent=True)
+
+    def _saved_chassis_idle(self):
+        observation = self.client.observe(required=('agvState', 'state'))
+        self._check_chassis_faults(observation)
+        agv, state = observation['agvState'], observation['state']
+        if (agv.get('isMapping') is not False or agv.get('runningMode') != 'AUTO'
+                or state.get('driving') is not False
+                or any(state.get(k) for k in ('nodeStates', 'edgeStates', 'actionStates'))):
+            return False
+        result = self.client.native('stationary')
+        return result.get('success') is True and result.get('stationary') is True
 
     def _mapping_tag_resolutions(self, mapping, identity):
         resolutions = {}
@@ -2098,9 +2102,7 @@ class ControlledSpatialPlugin:
                 return self._finish_saved_mapping(mapping)
             self._wait(lambda: self.client.observe()['agvState'].get('isMapping') is False, cancelled, 60)
             self._command('ChangeMode', {'mode': 'AUTO'}, cancelled)
-            hold = self.client.native('soft_stop')
-            if hold.get('software_estop') is not True or hold.get('stationary') is not True:
-                raise RuntimeError('post_restart_software_stop_unconfirmed')
+            self._wait(self._saved_chassis_idle, cancelled, 45)
             return self._finish_saved_mapping(mapping)
         if action == 'load_map':
             if mapping:
