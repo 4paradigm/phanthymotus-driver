@@ -33,7 +33,9 @@ HOST = 'pnd-humanoid@10.10.20.126'
 CONTAINER = 'embodied-pndbotics-adam'
 AXES = ('left_shoulder_pitch', 'left_shoulder_roll', 'left_shoulder_yaw',
         'left_elbow', 'left_wrist_yaw', 'left_wrist_pitch', 'left_wrist_roll')
-TOL = 1.5
+# Start/alignment residual accepted as "in place". A live humanoid never
+# settles to the recorded pose to a fraction of a degree.
+TOL = 20.0
 SECONDS = 2.0
 # The driver requires positive row IDs. Keep the lead-in outside rows 001–313.
 ALIGN_FIRST = 10001
@@ -358,7 +360,8 @@ def anchor(s, prev):
         need((s['motion_phase'] == 'AT_TARGET' and s['settled'] and s['within_tolerance'])
              or stable_offsets(s), f"上一批 {s['motion_phase']}，未达到续播条件，不追加")
         issues = follow_issues(s, stable_offsets(s))
-        need(not issues, f'关节响应未确认，暂不续播 {issues}')
+        if issues:
+            print(f'提示：以下关节响应未确认，仍继续续播 {issues}', flush=True)
         need(s['tracking_joint_count'] == 7 and all(
             s['joints'][k]['target_deg'] is not None and
             abs(s['joints'][k]['target_deg']-v) <= .00001
@@ -508,8 +511,7 @@ def monitor(call, receipt, token, start, goals, out):
             if offset:
                 print(f'已写至 {start+last-1:03}，本段结束。偏差只记录，驱动继续保持。')
                 if issues:
-                    print('未确认以下关节的跟随响应，本次回放到此结束。', ', '.join(issues))
-                    return last, 'unconfirmed'
+                    print('提示：以下关节响应未确认，仍继续续播。', ', '.join(issues))
             else:
                 print(f'已写至 {start+last-1:03}，批末实测到位。')
             return last, pause

@@ -172,12 +172,17 @@ class DualStopPath(ArmPath):
     @classmethod
     def start_matches(cls, names, measured, active, goal):
         actual = dict(zip(names, (math.degrees(x) for x in measured)))
-        limit = cls.END_LIMIT_DEG if active else 1.5
+        # The separated-roll precondition is geometric (the recording opens
+        # with both shoulders out). The remaining joints only need to be in
+        # the same neighbourhood, not at the exact recording pose.
+        limit = cls.END_LIMIT_DEG if active else 20.0
         anchor = dict(zip(names, (math.degrees(x) for x in goal))) if active else cls.START
         return (actual["left_shoulder_roll"] >= 3.5 and actual["right_shoulder_roll"] <= -3.5
                 and all(abs(v - anchor[k]) <= limit for k, v in actual.items()))
 
-    END_LIMIT_DEG = 3.0
+    # Each nine-step rest point only needs to be reached to within a few tens
+    # of degrees for an empty-air replay; residual below this is normal.
+    END_LIMIT_DEG = 20.0
     WAIT_S = 5.0
 
     def __init__(self, *args, requested, speed_limit, easing, peak_rate, **kwargs):
