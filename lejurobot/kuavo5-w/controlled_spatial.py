@@ -2,6 +2,7 @@
 import json
 import math
 import os
+import re
 from pathlib import Path
 import sqlite3
 import threading
@@ -1350,7 +1351,7 @@ class ControlledSpatialPlugin:
                 'previous_chassis_operation_must_be_proven_inactive': True,
                 'container_restart_is_not_evidence': True}
 
-    def _auto_reconcile_mapping(self):
+    def _auto_reconcile_mapping(self, *, log_attempt=False):
         """Retire proven obsolete metadata; never retry a factory command."""
         if (not (self._mapping_recovery() or self._stale_map_transition())
                 or not self._operations.acquire(blocking=False)):
@@ -1366,10 +1367,13 @@ class ControlledSpatialPlugin:
             if key == self._mapping_cleanup_key and time.monotonic() < self._mapping_cleanup_retry_at:
                 return None
             self._mapping_cleanup_key = key
-            self._mapping_cleanup = {'state': 'checking', 'map_name': active.get('map_name')}
+            map_name = active.get('map_name')
+            self._mapping_cleanup = {'state': 'checking', 'map_name': map_name}
+            progress = {'stage': 'check_local_state'}
+            started = time.monotonic()
             try:
                 if stale:
-                    result = self._reconcile_map_transition()
+                    result = self._reconcile_map_transition(progress)
                 elif (recovery['operation'] == 'stop_mapping' and recovery['phase'] == 'saving'
                         and recovery['stage'] in ('AgvSystemRestart', 'ChangeMode')
                         and self._map_pending is not None):
@@ -1381,7 +1385,9 @@ class ControlledSpatialPlugin:
                                 or self._task or self._uncertain or self._preparation
                                 or self.keyboard.session or self._keyboard_pending):
                             raise RuntimeError('mapping_save_settlement_busy')
+                        progress['stage'] = 'confirm_saved_exit'
                         self._confirm_saved_exit(mapping['name'], threading.Event())
+                        progress['stage'] = 'finish_saved_mapping'
                         identity = self.client.saved_map_identity(mapping['name'])
                         resolutions = self._mapping_tag_resolutions(mapping, identity)
                         origin = self._resolve_mapping_origin(mapping,identity)
@@ -1395,19 +1401,32 @@ class ControlledSpatialPlugin:
                             self._persist()
                 else:
                     result = self._reconcile_mapping({'map_name': recovery['map_name'],
-                                                       'confirm_abandon': True}, automatic=True)
+                                                       'confirm_abandon': True}, automatic=True, progress=progress)
             except Exception as exc:
                 # Unknown/lost feedback is not proof that a save ended. Retry
                 # only these reads on a later request, without asking the user
                 # to clear records or issuing a stop/restart/mode command.
-                self._mapping_cleanup.update(state='waiting', error_type=type(exc).__name__)
+                detail = {'error_type': type(exc).__name__, **progress}
+                if isinstance(exc, NavigationStateUnavailable):
+                    detail['missing_feedback'] = sorted(set(exc.missing) & {'agvState', 'state'})
+                    if exc.reason in ('timeout', 'connection', 'factory_socket_busy'):
+                        detail['reason'] = exc.reason
+                elif re.fullmatch(r'[a-z][a-z0-9_]{0,119}', str(exc)):
+                    detail['reason'] = str(exc)
+                status = {'state': 'waiting', **detail}
                 self._mapping_cleanup_retry_at = time.monotonic()+2.
-                return None
-            self._mapping_cleanup = {'state': 'completed', 'map_name': active.get('map_name'),
-                                     'basis': result['basis'], 'files_and_tags_preserved': True,
-                                     'motion_command_sent': False}
-            self._mapping_cleanup_key = None
-            self._mapping_cleanup_retry_at = 0.
+                result = None
+            else:
+                status = {'state': 'completed', 'basis': result['basis'],
+                          'files_and_tags_preserved': True, 'motion_command_sent': False}
+                self._mapping_cleanup_key = None
+                self._mapping_cleanup_retry_at = 0.
+            self._mapping_cleanup = dict(status, map_name=map_name)
+            if log_attempt:
+                print('[boot_remote] map_reconciliation ' + json.dumps({
+                    **status, 'operation': active['operation'],
+                    'elapsed_s': round(time.monotonic() - started, 3),
+                }), flush=True)
             return result
         finally:
             self._operations.release()
@@ -1416,9 +1435,11 @@ class ControlledSpatialPlugin:
     def _runtime_identity(runtime):
         return str(UUID(runtime['boot_id']))
 
-    def _prove_transition_inactive(self, transition, expected_op, automatic=False):
+    def _prove_transition_inactive(self, transition, expected_op, automatic=False, progress=None):
         # No stop/restart/mode/enable calls. A stopped web state alone does
         # not prove an old synchronous SaveCartoMap or ChangeCartoMap finished.
+        progress = {} if progress is None else progress
+        progress['stage'] = 'read_chassis_boot'
         runtime = self.client.native('map_runtime_status')
         identity = self._runtime_identity(runtime)
         previous_boot = transition.get('chassis_boot_id') if transition is not None else None
@@ -1442,7 +1463,8 @@ class ControlledSpatialPlugin:
                 raise RuntimeError('legacy_map_operation_requires_confirmed_later_chassis_boot')
             evidence_type = 'legacy_command_predates_chassis_boot'
         current = None
-        for _ in range(2):
+        for sample in (1, 2):
+            progress.update(stage='observe_chassis_idle', sample=sample)
             observation = self.client.observe(required=('agvState', 'state'))
             if (observation['agvState'].get('isMapping') is not False
                     or observation['state'].get('driving') is not False
@@ -1451,15 +1473,18 @@ class ControlledSpatialPlugin:
                     or (automatic and any(observation['state'].get(key) != []
                                           for key in ('nodeStates', 'edgeStates', 'actionStates')))):
                 raise RuntimeError('chassis_mapping_or_task_still_active')
+            progress['stage'] = 'read_current_map'
             selected = self.client.current_map()
             if current is not None and selected != current:
                 raise RuntimeError('current_map_changed_during_reconciliation')
             current = selected
+        progress.pop('sample', None)
+        progress['stage'] = 'recheck_chassis_boot'
         if self._runtime_identity(self.client.native('map_runtime_status')) != identity:
             raise RuntimeError('chassis_rebooted_during_reconciliation')
         return identity, evidence_type, current
 
-    def _reconcile_map_transition(self):
+    def _reconcile_map_transition(self, progress):
         with self._native_lock:
             with self.bundle.tracker.lock:
                 pending = self.store.state('pending')
@@ -1479,7 +1504,8 @@ class ControlledSpatialPlugin:
                 if not self._stale_map_transition():
                     raise RuntimeError('matching_unconfirmed_map_transition_required')
             identity, evidence_type, current = self._prove_transition_inactive(
-                transition, transition.get('operation'), automatic=True)
+                transition, transition.get('operation'), automatic=True, progress=progress)
+            progress['stage'] = 'commit_reconciliation'
             evidence = {'state': 'abandoned', 'map_name': transition.get('map_name'), 'at': time.time(),
                         'previous_mapping': None, 'previous_transition': transition,
                         'chassis_boot_id': identity, 'basis': evidence_type,
@@ -1496,7 +1522,7 @@ class ControlledSpatialPlugin:
                     ('map_name', 'basis', 'current_map', 'files_and_tags_preserved', 'motion_command_sent')},
                     'message': 'Interrupted map transition cleared automatically after confirmed chassis reboot.'}
 
-    def _reconcile_mapping(self, args, automatic=False):
+    def _reconcile_mapping(self, args, automatic=False, progress=None):
         name = safe_name(args.get('map_name'))
         if args.get('confirm_abandon') is not True:
             raise ValueError('confirm_abandon_required')
@@ -1523,7 +1549,9 @@ class ControlledSpatialPlugin:
                         or (transition is None and expected_op is None)):
                     raise RuntimeError('matching_unconfirmed_mapping_session_required')
             identity, evidence_type, current = self._prove_transition_inactive(
-                transition, expected_op, automatic=automatic)
+                transition, expected_op, automatic=automatic, progress=progress)
+            if progress is not None:
+                progress['stage'] = 'commit_reconciliation'
             evidence = {'state': 'abandoned', 'map_name': name, 'at': time.time(),
                         'previous_mapping': mapping, 'previous_transition': transition,
                         'chassis_boot_id': identity, 'basis': evidence_type,

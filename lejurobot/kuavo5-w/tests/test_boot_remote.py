@@ -197,23 +197,44 @@ class BootRemoteTests(fixtures.unittest.TestCase):
                       'chassis_boot_id': '00000000-0000-0000-0000-000000000002'}
         spatial.store.state('pending', {'map_transition': transition})
         state = self.client.feedback['state']
-        state.update(nodeStates=[], edgeStates=[], actionStates=[], driving=True)
+        state.update(nodeStates=[], edgeStates=[], actionStates=[])
 
-        self.assertFalse(self.remote.attempt())
+        with patch('builtins.print') as log, patch.object(
+                self.client, 'observe', side_effect=self.read_unavailable(('agvState', 'state'), 'connection')):
+            self.assertFalse(self.remote.attempt())
+        entry = json.loads(log.call_args.args[0].split('map_reconciliation ', 1)[1])
+        self.assertEqual(entry['stage'], 'observe_chassis_idle')
+        self.assertEqual(entry['sample'], 1)
+        self.assertEqual(entry['reason'], 'connection')
+        self.assertEqual(entry['missing_feedback'], ['agvState', 'state'])
+        self.assertGreaterEqual(entry['elapsed_s'], 0)
         self.assertEqual(self.remote.info()['stage'], 'waiting_for_previous_map_operation')
         self.assertEqual(spatial.store.state('pending')['map_transition'], transition)
         self.assertIsNone(spatial.store.state('boot_remote:' + self.boot['boot_id']))
         self.assertFalse(self.ros.sent_services)
         self.assertFalse(self.client.commands)
 
-        state['driving'] = False
         spatial._mapping_cleanup_retry_at = 0.
+        self.feedback(ready_age_s=self.remote.WINDOW_S + 10.)
         self.assertFalse(self.remote.attempt())
         self.assertIsNone(spatial.store.state('pending')['map_transition'])
         self.assertFalse(self.ros.sent_services)
         self.feedback()
         self.assertTrue(self.remote.attempt())
         self.assertEqual(self.remote.info()['state'], 'ready', self.remote.info())
+
+    def test_boot_map_recovery_window_expires_without_control_writes(self):
+        spatial = self.bundle.spatial
+        transition = {'operation': 'load_map', 'stage': 'ChangeCartoMap',
+                      'chassis_boot_id': '00000000-0000-0000-0000-000000000002'}
+        spatial.store.state('pending', {'map_transition': transition})
+        self.bundle.spatial.client.feedback['state']['driving'] = True
+        self.assertFalse(self.remote.attempt())
+        self.feedback(ready_age_s=self.remote.MAP_RECOVERY_WINDOW_S + 1.)
+        self.assertTrue(self.remote.attempt())
+        self.assertEqual(self.remote.info()['reason'], 'previous_map_operation_unconfirmed')
+        self.assertEqual(spatial.store.state('pending')['map_transition'], transition)
+        self.assertFalse(self.ros.sent_services)
 
     def test_enable_probe_pending_does_not_extend_boot_window(self):
         self.feedback(ready_age_s=61.)

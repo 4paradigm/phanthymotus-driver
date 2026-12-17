@@ -15,6 +15,7 @@ from bootstrap import ProvisionError
 
 class BootRemote:
     WINDOW_S = 60.
+    MAP_RECOVERY_WINDOW_S = 180.
     CHASSIS_READ_WAIT_S = 20.
 
     def __init__(self, bundle, enabled=False):
@@ -28,6 +29,7 @@ class BootRemote:
         self.token = None
         self.connection = None
         self.deadline = None
+        self.map_recovery_boot = None
         self.stage = 'waiting_for_controller_boot'
         self.enrolled = not enabled
         if enabled:
@@ -80,7 +82,7 @@ class BootRemote:
         boot = b.state.snapshot()['controller_boot']
         if (self.permit(boot) != token['boot_id'] or boot['age_s'] > 1.
                 or type(boot.get('ready_age_s')) not in (int, float)
-                or not 0 <= boot['ready_age_s'] <= self.WINDOW_S
+                or not 0 <= boot['ready_age_s'] <= self._boot_window(token['boot_id'])
                 or (self.deadline is not None and time.monotonic() > self.deadline)
                 or not isinstance(boot.get('g12_owner'), str) or not boot['g12_owner'].startswith('/')
                 or boot.get('g12_neutral') is not True
@@ -157,27 +159,37 @@ class BootRemote:
                     return True
                 return False
             age = boot.get('ready_age_s')
-            if type(age) in (int, float) and 0 <= age <= self.WINDOW_S:
-                proposed = time.monotonic() + self.WINDOW_S - age
-                self.deadline = proposed if self.deadline is None else min(self.deadline, proposed)
+            now = time.monotonic()
+            if self.map_recovery_boot is not None and self.map_recovery_boot != identity:
+                self.status = {'state': 'skipped', 'reason': 'controller_boot_changed_during_map_recovery'}
+                return True
             b.spatial._restore()
-            recover_mapping = (connection[0] and not self.cancelled and not self.closed.is_set()
-                               and type(age) in (int, float) and 0 <= age <= self.WINDOW_S
-                               and time.monotonic() <= self.deadline and boot['age_s'] <= 1.
-                               and b._transition is None and not b.tracker._active
-                               and (b.spatial._mapping_recovery() or b.spatial._stale_map_transition()))
+            recovery = (connection[0] and not self.cancelled and not self.closed.is_set()
+                        and boot['age_s'] <= 1. and b._transition is None and not b.tracker._active
+                        and (b.spatial._mapping_recovery() or b.spatial._stale_map_transition()))
+            if (recovery and self.map_recovery_boot is None
+                    and type(age) in (int, float) and 0 <= age <= self.WINDOW_S
+                    and (self.deadline is None or now <= self.deadline)):
+                self.map_recovery_boot = identity
+                if self.deadline is not None:
+                    self.deadline += self.MAP_RECOVERY_WINDOW_S - self.WINDOW_S
+            window = self._boot_window(identity)
+            within_window = type(age) in (int, float) and 0 <= age <= window
+            if within_window:
+                proposed = now + window - age
+                self.deadline = proposed if self.deadline is None else min(self.deadline, proposed)
+                within_window = now <= self.deadline
+            recover_mapping = recovery and within_window
             if recover_mapping:
                 self.status = {'state': 'waiting', 'stage': 'waiting_for_previous_map_operation',
                                'motion_target_sent': False}
             else:
+                blocked = (b._transition is not None or b.tracker._active
+                           or self._unresolved_blocks_boot() or b.spatial.mapping_active())
                 # The boot report and enable-verification probe are independent
                 # subscribers. Receiving COMPLETE first is not a failed handoff.
                 # Keep waiting read-only without consuming the controller permit.
-                if (not self.cancelled and not self.closed.is_set()
-                        and type(age) in (int, float) and 0 <= age <= self.WINDOW_S
-                        and (self.deadline is None or time.monotonic() <= self.deadline)
-                        and b._transition is None and not self._unresolved_blocks_boot()
-                        and not b.spatial.mapping_active() and not b.tracker._active):
+                if within_window and not (blocked or self.cancelled or self.closed.is_set()):
                     stage = self._readiness(boot)
                     if stage:
                         self.status = {'state': 'waiting', 'stage': stage,
@@ -188,11 +200,9 @@ class BootRemote:
                 if not b.spatial.store.claim_boot_remote(identity):
                     self.status = {'state': 'skipped', 'reason': 'boot_permit_already_consumed'}
                     return True
-                if (self.cancelled or self.closed.is_set() or type(age) not in (int, float)
-                        or not 0 <= age <= self.WINDOW_S or boot['age_s'] > 1.
+                if (self.cancelled or self.closed.is_set() or not within_window or boot['age_s'] > 1.
                         or (self.deadline is not None and time.monotonic() > self.deadline)
-                        or b._transition is not None or self._unresolved_blocks_boot()
-                        or b.spatial.mapping_active() or b.tracker._active):
+                        or blocked):
                     reason = ('previous_map_operation_unconfirmed'
                               if self.status.get('stage') == 'waiting_for_previous_map_operation'
                               and not self.cancelled and not self.closed.is_set()
@@ -221,7 +231,7 @@ class BootRemote:
         if recover_mapping:
             # Do chassis I/O outside tracker.lock. Recheck the boot report and
             # control ownership on the next iteration.
-            b.spatial._auto_reconcile_mapping()
+            b.spatial._auto_reconcile_mapping(log_attempt=True)
             return False
         writes_attempted = False
         try:
@@ -373,6 +383,10 @@ class BootRemote:
                 b._end_control(token)
                 self.token = None
         return True
+
+    def _boot_window(self, identity):
+        # Only a map recovery seen during the normal window gets extra time.
+        return self.MAP_RECOVERY_WINDOW_S if self.map_recovery_boot == identity else self.WINDOW_S
 
     def start(self):
         if not self.enabled or not self.enrolled or self.thread is not None:
