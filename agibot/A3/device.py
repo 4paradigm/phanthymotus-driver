@@ -4721,6 +4721,10 @@ class TtsPlugin:
         # 长播报动不出数秒不归：声明 ACP（tianyi2.0 tts 180 s 同款）。
         schema["x-completion"] = {"actions": ["speak", "play_media"],
                                   "timeout": TTS_COMPLETION_TIMEOUT_S}
+        # 画布用本卡说话时（原厂音色），agent-core 的沉默播报和打断也要走它：没有这两个
+        # 绑定，播报会发给不存在的 perception tts，用户插话时声音也停不下来（G1/R1 同款）。
+        schema["x-hooks"] = {"on_notify": {"action": "speak"},
+                             "on_interrupt_speak": {"action": "stop"}}
         return tool("tts", "actuator", "语音播报：文本转语音/媒体文件播放/状态查询/按 id 打断"
                                       "（TTSService PlayTTS/PlayMediaFile/GetAudioStatus/StopTTSByTraceId RPC；"
                                       "speak/play_media 为异步：返回 action_id，播报结束后回报 ACP 完成事件）",

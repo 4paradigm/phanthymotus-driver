@@ -6204,6 +6204,12 @@ class FacePlayWiringTests(unittest.TestCase):
         self.assertEqual(fire.call_args_list, [
             call("on_speaking"), call("on_idle", {"after_speech": True})])
 
+    def test_tts_declares_notify_and_interrupt_hooks(self):
+        _, _, plugins = self._face()
+        hooks = find_plugin(plugins, "tts").get_tool()["inputSchema"]["x-hooks"]
+        self.assertEqual(hooks, {"on_notify": {"action": "speak"},
+                                 "on_interrupt_speak": {"action": "stop"}})
+
     def test_tts_speak_error_flag(self):
         # LLM 在报告失败的那句话上标 error：on_speaking 带上它，face_play 先放报错表情。
         _, _, plugins = self._face(None, {"TTSService": {"header": {"code": "0"}, "trace_id": "t-1"}})
