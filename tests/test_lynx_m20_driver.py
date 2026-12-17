@@ -603,12 +603,14 @@ class LynxM20LidarDeploymentTests(unittest.TestCase):
         self.assertEqual(("fresh", "waiting"), (status["odom"]["state"], status["odometry"]["state"]))
         plugin = m20.M20StatePlugin(nodes)
         args = {"_tool_name": "odometry"}
-        for key, topic in (("odom", "/core/state/odom"), ("odometry", "/core/odometry")):
-            nodes.core.errors = Mock(return_value={topic: "worker_exited"})
-            for action in ("info", "start", "odometry"):
-                result = plugin.dispatch(action, args)
-                self.assertEqual(("publish_error", "worker_exited"), (result["stream_state"], result["error"]))
-                self.assertEqual("publish_error", result["stream_status"][key]["state"])
+        nodes.core.errors = Mock(return_value={"/core/odometry": "publish_failed"})
+        self.assertEqual("publish_error", nodes.snapshot()["stream_status"]["odometry"]["state"])
+        self.assertEqual("running", plugin.dispatch("odometry", args)["state"])
+        nodes.core.errors = Mock(return_value={"/core/state/odom": "worker_exited"})
+        for action in ("info", "start", "odometry"):
+            result = plugin.dispatch(action, args)
+            self.assertEqual(("publish_error", "worker_exited"), (result["stream_state"], result["error"]))
+            self.assertEqual("publish_error", result["stream_status"]["odom"]["state"])
         nodes.core.errors = dict
         self.assertEqual("running", plugin.dispatch("odometry", args)["state"])
         nodes.odom_publisher.publish.side_effect = RuntimeError("queue failed")

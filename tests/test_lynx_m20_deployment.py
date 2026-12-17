@@ -174,17 +174,15 @@ class RuntimeIntegrationTests(unittest.TestCase):
                                     if name in cameras:
                                         start = "loading"  # No first frame from the mocked camera worker.
                                     if name == "odometry":
-                                        ports = [
-                                            {"topic": "/lynx_m20/lynx_m20/odometry", "format": "data/odometry"},
-                                            {"topic": "/lynx_m20/lynx_m20/state/odom", "format": "state/odom"},
-                                        ]
-                                        self.assertEqual(ports, card["topic_out"])
-                                        core.create_publisher.assert_any_call(imports["nav_msgs.msg"].Odometry, ports[0]["topic"], 10)
-                                        core.create_publisher.assert_any_call(imports["std_msgs.msg"].String, ports[1]["topic"], 10)
+                                        port = {"topic": "/lynx_m20/lynx_m20/state/odom", "format": "state/odom"}
+                                        self.assertEqual([port], card["topic_out"])
+                                        core.create_publisher.assert_any_call(
+                                            imports["nav_msgs.msg"].Odometry, "/lynx_m20/lynx_m20/odometry", 10)
+                                        core.create_publisher.assert_any_call(imports["std_msgs.msg"].String, port["topic"], 10)
                                         query = bundle.dispatch(name, {})
-                                        self.assertEqual(ports, query["topic_out"])
-                                        self.assertEqual("/ODOM", query["robot_topic"])
-                                        self.assertEqual(ports[0], {k: query[k] for k in ("topic", "format")})
+                                        self.assertEqual([port], query["topic_out"])
+                                        self.assertEqual("/MOTION_INFO", query["robot_topic"])
+                                        self.assertEqual(port, {k: query[k] for k in ("topic", "format")})
                                         self.assertEqual("/MOTION_INFO", query["stream_status"]["odom"]["robot_topic"])
                                     for action, state in (("info", "ready"), ("start", start), ("stop", "idle")):
                                         reply = bundle.dispatch(name, {"action": action})

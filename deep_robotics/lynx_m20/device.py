@@ -599,25 +599,18 @@ class M20StatePlugin:
     def _topic_out(self, name):
         if name == "state":
             return self.nodes.state_output
-        streams = [self.nodes.streams[name]]
-        if name == "odometry":
-            # Existing canvases bind the vendor Odometry port at index 0.
-            streams.append(self.nodes.odom_stream)
-        return [{"topic": stream["topic"], "format": stream["format"]} for stream in streams]
+        stream = self.nodes.odom_stream if name == "odometry" else self.nodes.streams[name]
+        return [{"topic": stream["topic"], "format": stream["format"]}]
 
     def _stream_response(self, name, state=None):
         result = {"state": state, "topic_out": self._topic_out(name)}
         if name != "odometry" and name not in NATIVE_REPORTS:
             return result
-        status = self.nodes.stream_status(name)
+        status = self.nodes.stream_status("odom" if name == "odometry" else name)
         if name == "odometry":
-            odom = self.nodes.stream_status("odom")
-            result["stream_status"] = {"odometry": status, "odom": odom}
+            result["stream_status"] = {"odom": status}
             result["odom_interface"] = self.nodes.odom_interface
-            result.update(self.nodes.streams[name])
-            # Surface either publisher's failure even when the other port is fresh.
-            if "error" in odom or (status["state"] in ("waiting", "stale") and odom["state"] != "waiting"):
-                status = odom
+            result.update(self.nodes.odom_stream)
         result["stream_state"] = "running" if status["state"] == "fresh" else status["state"]
         if "error" in status and state != "idle":
             result.update(state="error", error=status["error"])
