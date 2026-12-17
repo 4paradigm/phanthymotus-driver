@@ -60,6 +60,7 @@ COPY unified_control.py user_motion.py path_capability.py preset.py /work/agilex
 COPY completion.py /work/agilex/piper/
 COPY camera_live.py camera_worker.py camera_owner.py camera_depth.py /work/agilex/piper/
 COPY motion_planner.py /work/agilex/piper/
+COPY usb_keeper.py /work/agilex/piper/
 COPY moveit_bundled.py /work/agilex/piper/
 COPY three_view_card.py /work/agilex/piper/
 COPY resource/ /work/agilex/piper/resource/
