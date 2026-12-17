@@ -15,10 +15,13 @@ class IntegratedEntryContract(unittest.TestCase):
         function = next(n for n in tree.body
                         if isinstance(n, ast.FunctionDef) and n.name == function_name)
         names = ("BatteryCard", "JointsCard", "ExpressionCard", "MicCard",
-                 "PresetPosturesCard", "VendorLink", "LocoCard", "LocoStateCard")
+                 "PresetPosturesCard", "VendorLink", "LocoCard", "LocoStateCard",
+                 "Q1TeleopControlCard", "Q1TeleopLinkClient",
+                 "make_joints_reader", "make_motion_reader")
         scope = {name: Mock(name=name, return_value=name) for name in names}
         scope['MicCard'].from_ros = Mock(return_value='MicCard')
         scope['LocoStateCard'] = Mock(return_value=SimpleNamespace(samples='samples'))
+        scope['JointsCard'] = Mock(return_value=SimpleNamespace(model_path='/opt/phanthy-motus/models/q1/q1_v3.urdf'))
         scope['partial'] = partial
         scope['run_link'] = Mock()
         exec(compile(ast.Module(body=[function], type_ignores=[]), str(path), "exec"), scope)
@@ -30,11 +33,12 @@ class IntegratedEntryContract(unittest.TestCase):
         result, _ = self.build(Q1 / "main.py", "build_plugins")
         self.assertEqual([type(x).__name__ if not isinstance(x, str) else x for x in result],
                          ["SimpleNamespace", "BatteryCard", "PresetPosturesCard", "MicCard",
-                          "LocoCard", "JointsCard", "ExpressionCard"])
+                          "LocoCard", "SimpleNamespace", "Q1TeleopControlCard", "ExpressionCard"])
 
     def test_jetson_serves_both_new_cards_without_robot_bundle(self):
         result, constructors = self.build(Q1 / "deploy/jetson_main.py", "plugins")
-        self.assertEqual(result, ["JointsCard", "ExpressionCard"])
+        self.assertEqual([type(x).__name__ if not isinstance(x, str) else x for x in result],
+                         ["SimpleNamespace", "ExpressionCard"])
         constructors["BatteryCard"].assert_not_called()
         constructors["ExpressionCard"].assert_called_once_with(17)
 

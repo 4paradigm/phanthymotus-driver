@@ -17,7 +17,8 @@ COPY deploy/service.yml /deploy/service.yml
 COPY common/ common/
 COPY main.py battery.py loco_state.py loco.py motion.py relative_motion.py acp.py \
      vendor_link.py sdk_network.py preset_postures.py preset_robot.py mic.py \
-     joints.py joints_reader.py skeleton_model.py expression.py config.yaml primebot/q1/
+     joints.py joints_reader.py skeleton_model.py expression.py \
+     teleop_control.py teleop_kinematics.py teleop_robot.py config.yaml primebot/q1/
 COPY deploy/jetson_main.py /work/primebot/q1/jetson_main.py
 ENV PYTHONPATH=/work PYTHONUNBUFFERED=1 RCUTILS_COLORIZED_OUTPUT=0 RMW_IMPLEMENTATION=rmw_fastrtps_cpp
 ENV HOME=/tmp ROS_LOG_DIR=/tmp/q1-ros-log

@@ -1,0 +1,562 @@
+"""Offline unit tests for PrimeBot Q1 PICO 4 Ultra dual-arm teleop (`teleop_control`)."""
+import math
+import sys
+import time
+import unittest
+from pathlib import Path
+
+import numpy as np
+
+_PARENTS = Path(__file__).resolve().parents
+for _idx in (3, 1):
+    if _idx < len(_PARENTS):
+        _p = str(_PARENTS[_idx])
+        if _p not in sys.path:
+            sys.path.insert(0, _p)
+
+from common.teleop_contract import (
+    COMMAND_FORMAT,
+    COMMAND_SCHEMA,
+    COMMAND_TOPIC,
+    FEEDBACK_FORMAT,
+    STATE_TOPIC,
+    TRACKING_FRAME,
+    validate_feedback,
+)
+from joints import JOINT_NAMES
+from teleop_control import Q1TeleopControlCard
+from teleop_kinematics import DUAL_ARM_INDICES, Q1ArmKinematics, RelativeMapping
+
+
+class _FakeClock:
+    def __init__(self, start_ns: int = 10_000_000_000):
+        self.now_ns = start_ns
+
+    def __call__(self) -> int:
+        return self.now_ns
+
+    def advance_ms(self, ms: int) -> int:
+        self.now_ns += int(ms) * 1_000_000
+        return self.now_ns
+
+
+class _FakeTeleopLink:
+    def __init__(self):
+        self.available = True
+        self.acquires = 0
+        self.commands = []
+        self.releases = []
+
+    def availability(self) -> dict:
+        return {"available": self.available, "reason": "" if self.available else "loco_busy"}
+
+    def acquire(self) -> dict:
+        self.acquires += 1
+        return {"ok": True, "mode": "BIPED_CUSTOM_UPPER"}
+
+    def send_command(self, payload: dict) -> dict:
+        self.commands.append(payload)
+        return {"ok": True}
+
+    def release(self, *, restore_walk: bool = True) -> dict:
+        self.releases.append(restore_walk)
+        return {"ok": True}
+
+
+def _make_frame(
+    seq: int,
+    now_ns: int,
+    *,
+    clock_id: str = "test-clock",
+    instance_id: str = "pico_1",
+    device_id: str = "pico-dev-1",
+    left_pos=(0.25, 0.20, 0.90),
+    right_pos=(0.25, -0.20, 0.90),
+    left_grip: float = 0.0,
+    right_grip: float = 0.0,
+    x: bool = False,
+    a: bool = False,
+    y: bool = False,
+    b: bool = False,
+    tracked: bool = True,
+) -> dict:
+    def _hand(pos, grip, btns):
+        return {
+            "tracked": tracked,
+            "position": list(pos) if tracked else None,
+            "orientation_xyzw": [0.0, 0.0, 0.0, 1.0] if tracked else None,
+            "grip": float(grip),
+            "trigger": 0.0,
+            "controls": {
+                "buttons": {k: {"available": True, "pressed": bool(v)} for k, v in btns.items()},
+                "axes": {},
+            },
+        }
+
+    return {
+        "schema": COMMAND_SCHEMA,
+        "kind": "input",
+        "instance_id": instance_id,
+        "device_id": device_id,
+        "clock_id": clock_id,
+        "sequence": seq,
+        "connection_epoch": 1,
+        "space_epoch": 1,
+        "source_monotonic_ns": now_ns,
+        "received_monotonic_ns": now_ns,
+        "tracking_frame": TRACKING_FRAME,
+        "head_reference": {
+            "tracked": tracked,
+            "position": [0.0, 0.0, 1.5] if tracked else None,
+            "orientation_xyzw": [0.0, 0.0, 0.0, 1.0] if tracked else None,
+        },
+        "left": _hand(left_pos, left_grip, {"x": x, "y": y}),
+        "right": _hand(right_pos, right_grip, {"a": a, "b": b}),
+    }
+
+
+class TestQ1TeleopKinematics(unittest.TestCase):
+    def test_fk_ik_roundtrip_both_arms(self):
+        kin = Q1ArmKinematics(urdf_path=None)  # builtin Q1 v3 fallback
+        q_target_l = [-0.45, 0.35, 0.25, 0.65]
+        q_target_r = [-0.40, -0.30, -0.20, 0.55]
+
+        fk_l = kin.fk_arm("left", q_target_l)
+        fk_r = kin.fk_arm("right", q_target_r)
+
+        res_l = kin.solve_arm_ik("left", fk_l["position"], fk_l["orientation_xyzw"], [0.0, 0.2, 0.0, 0.2])
+        res_r = kin.solve_arm_ik("right", fk_r["position"], fk_r["orientation_xyzw"], [0.0, -0.2, 0.0, 0.2])
+
+        self.assertTrue(res_l.converged)
+        self.assertTrue(res_r.converged)
+        self.assertLess(res_l.position_error_m, 0.005)
+        self.assertLess(res_r.position_error_m, 0.005)
+        self.assertEqual(len(res_l.chain_points), 5)  # 4 arm joints + fixed wrist tip
+
+        # Unreachable target far away
+        far = kin.solve_arm_ik("left", [2.5, 2.5, 2.5], [0.0, 0.0, 0.0, 1.0], [0.0, 0.2, 0.0, 0.2])
+        self.assertFalse(far.reachable)
+
+    def test_relative_mapping_scale(self):
+        mapping = RelativeMapping(scale=0.5)
+        f0 = _make_frame(1, 1000, left_pos=(0.2, 0.2, 1.0), right_pos=(0.2, -0.2, 1.0))
+        robot_poses = [
+            [0.10, 0.15, 0.20, 0.0, 0.0, 0.0, 1.0],
+            [0.10, -0.15, 0.20, 0.0, 0.0, 0.0, 1.0],
+        ]
+        mapping.calibrate(f0, robot_poses)
+        f1 = _make_frame(2, 2000, left_pos=(0.30, 0.20, 1.10), right_pos=(0.20, -0.20, 1.0))
+        targets = mapping.targets(f1)
+        self.assertAlmostEqual(targets["left"][0][0], 0.15, places=4)
+        self.assertAlmostEqual(targets["left"][0][2], 0.25, places=4)
+        self.assertAlmostEqual(targets["right"][0][0], 0.10, places=4)
+
+
+class TestQ1TeleopControl(unittest.TestCase):
+    def _make_card(self, **cfg):
+        clock = _FakeClock()
+        link = _FakeTeleopLink()
+        q_22 = [0.0] * len(JOINT_NAMES)
+        q_22[DUAL_ARM_INDICES[3]] = 0.3  # slight left elbow bend
+        q_22[DUAL_ARM_INDICES[7]] = 0.3  # slight right elbow bend
+        motion_state = {
+            "mode": "BIPED_WALK_RUN",
+            "is_moving": False,
+            "is_fallen": False,
+            "is_lifted": False,
+            "ts": time.time(),
+        }
+        feedbacks = []
+        card = Q1TeleopControlCard(
+            cfg,
+            ros=None,
+            link_client=link,
+            joint_reader=lambda: (list(q_22), None),
+            motion_reader=lambda: dict(motion_state),
+            urdf_path=None,
+            clock=clock,
+            clock_id="test-clock",
+            feedback_sink=feedbacks.append,
+            auto_loop=False,
+        )
+        return card, clock, link, motion_state, feedbacks
+
+    def test_tool_schema_and_shadow_default(self):
+        card, _, _, _, _ = self._make_card()
+        tool = card.get_tool()
+        self.assertEqual(tool["name"], "teleop_control")
+        self.assertEqual(tool["topic_in"][0]["format"], COMMAND_FORMAT)
+        self.assertEqual(tool["topic_in"][0]["topic"], COMMAND_TOPIC)
+        self.assertEqual(tool["topic_out"][0]["format"], FEEDBACK_FORMAT)
+        self.assertEqual(tool["topic_out"][0]["topic"], STATE_TOPIC)
+        self.assertEqual(tool["inputSchema"]["x-resource"], ["arm_l", "arm_r"])
+        self.assertEqual(card.info()["mode"], "shadow")
+
+        # Missing / wrong input_topic rejected
+        self.assertEqual(card.dispatch("start", {})["state"], "error")
+        self.assertEqual(card.dispatch("start", {"input_topic": "/wrong/topic"})["state"], "error")
+
+    def test_shadow_session_calibration_follow_and_valid_feedback(self):
+        card, clock, link, _, feedbacks = self._make_card()
+        res = card.dispatch("start", {"input_topic": COMMAND_TOPIC})
+        self.assertEqual(res["state"], "ready")
+
+        # Hold X+A for 1.0 s (grips released) -> confirm baseline
+        card.receive(_make_frame(1, clock(), x=True, a=True))
+        card.step()
+        clock.advance_ms(200)
+        card.receive(_make_frame(2, clock(), x=True, a=True))
+        card.step()
+        clock.advance_ms(250)
+        card.receive(_make_frame(3, clock(), x=True, a=True))
+        card.step()
+        clock.advance_ms(250)
+        card.receive(_make_frame(4, clock(), x=True, a=True))
+        card.step()
+        clock.advance_ms(250)
+        card.receive(_make_frame(5, clock(), x=True, a=True))
+        card.step()
+        clock.advance_ms(100)
+        card.receive(_make_frame(6, clock(), x=True, a=True))
+        card.step()
+        self.assertTrue(card.info()["calibrated"])
+
+        # Release buttons
+        clock.advance_ms(40)
+        card.receive(_make_frame(7, clock()))
+        card.step()
+
+        # Both grips engaged -> active in shadow mode, valid feedback, ZERO hardware commands!
+        clock.advance_ms(40)
+        card.receive(_make_frame(8, clock(), left_pos=(0.30, 0.20, 0.95), left_grip=0.9, right_grip=0.9))
+        fb = card.step()
+        self.assertEqual(card.info()["session_state"], "active")
+        self.assertTrue(card.info()["engaged"])
+        self.assertEqual(link.commands, [])
+        self.assertIsNotNone(fb)
+        validate_feedback(fb, instance_id="pico_1", clock_id="test-clock", now_ns=clock())
+        self.assertEqual(fb["execution"]["mode"], "shadow")
+        self.assertFalse(fb["execution"]["armed"])
+        self.assertTrue(fb["visualization"]["available"])
+        self.assertEqual(len(fb["visualization"]["ik"]), 2)
+
+    def test_live_mode_admission_follow_hold_and_release(self):
+        card, clock, link, motion_state, _ = self._make_card(mode="live")
+        # Busy base refuses live start
+        link.available = False
+        self.assertEqual(card.dispatch("start", {"input_topic": COMMAND_TOPIC})["state"], "error")
+
+        link.available = True
+        self.assertEqual(card.dispatch("start", {"input_topic": COMMAND_TOPIC})["state"], "ready")
+
+        # X+A 1.0 s calibration
+        seq = 1
+        card.receive(_make_frame(seq, clock(), x=True, a=True))
+        card.step()
+        for _ in range(5):
+            seq += 1
+            clock.advance_ms(210)
+            card.receive(_make_frame(seq, clock(), x=True, a=True))
+            card.step()
+        self.assertTrue(card.info()["calibrated"])
+
+        # Release buttons
+        seq += 1
+        clock.advance_ms(40)
+        card.receive(_make_frame(seq, clock()))
+        card.step()
+
+        # Engage dual grip -> emits McCustomJointCommand payload!
+        seq += 1
+        clock.advance_ms(40)
+        card.receive(_make_frame(seq, clock(), left_pos=(0.32, 0.20, 0.96), left_grip=0.9, right_grip=0.9))
+        card.step()
+        self.assertEqual(card.info()["session_state"], "active")
+        self.assertTrue(card.info()["live_authority"])
+        self.assertEqual(link.acquires, 1)
+        self.assertEqual(len(link.commands), 2)  # 1 hold on button-release + 1 active follow
+        self.assertEqual(len(link.commands[-1]["arm_position"]), 8)
+        self.assertEqual(len(link.commands[-1]["waist_position"]), 2)
+
+        # Release grip -> hold with zero velocity
+        seq += 1
+        clock.advance_ms(40)
+        card.receive(_make_frame(seq, clock(), left_pos=(0.32, 0.20, 0.96), left_grip=0.0, right_grip=0.0))
+        card.step()
+        self.assertEqual(card.info()["session_state"], "hold")
+        self.assertEqual(link.commands[-1]["arm_velocity"], [0.0] * 8)
+
+        # Hold Y+B for 1.0 s -> releases authority back to walk mode
+        for _ in range(6):
+            seq += 1
+            clock.advance_ms(210)
+            card.receive(_make_frame(seq, clock(), y=True, b=True))
+            card.step()
+        self.assertFalse(card.info()["live_authority"])
+        self.assertFalse(card.info()["calibrated"])
+        self.assertEqual(card.info()["reason"], "authority_released")
+        self.assertEqual(link.releases, [True])
+
+        # Re-engage live, then switch live -> shadow immediately releases!
+        card.dispatch("config", {"mode": "shadow"})
+        self.assertEqual(card.info()["mode"], "shadow")
+        card.dispatch("stop", {})
+
+    def test_device_binding_and_tracking_loss_hold(self):
+        card, clock, _, _, _ = self._make_card()
+        card.dispatch("start", {"input_topic": COMMAND_TOPIC})
+        self.assertTrue(card.receive(_make_frame(1, clock(), device_id="pico-dev-1")))
+        with self.assertRaises(ValueError):
+            card.receive(_make_frame(2, clock(), device_id="other-headset"))
+
+        # Tracking loss triggers hold
+        clock.advance_ms(40)
+        card.receive(_make_frame(2, clock(), tracked=False))
+        card.step()
+        self.assertEqual(card.info()["session_state"], "hold")
+        self.assertEqual(card.info()["reason"], "tracking_lost")
+
+    def test_vendor_link_teleop_routing_and_arbitration(self):
+        import vendor_link
+
+        class _FakeTransport:
+            on_common = None
+
+        class _FakeTeleop:
+            def __init__(self):
+                self.active = False
+                self.acquires = 0
+                self.cmds = []
+                self.releases = []
+
+            def acquire(self, timeout_ms=500):
+                self.active = True
+                self.acquires += 1
+                return {"ok": True}
+
+            def command(self, args):
+                self.active = True
+                self.cmds.append(args)
+                return {"ok": True}
+
+            def release(self, restore_walk=True):
+                self.active = False
+                self.releases.append(restore_walk)
+                return {"ok": True}
+
+        replies = []
+        teleop = _FakeTeleop()
+        session = vendor_link.LinkSession(_FakeTransport(), lambda ev: replies.append(ev), teleop=teleop)
+
+        session.handle("teleop", "t1", ("availability", {}), time.monotonic() + 1)
+        self.assertEqual(replies[-1], ("reply", "t1", {"available": True}))
+
+        session.handle("teleop", "t2", ("command", {"arm_position": [0.0] * 8}), time.monotonic() + 1)
+        self.assertTrue(replies[-1][2]["ok"])
+        self.assertTrue(teleop.active)
+
+        # While teleop is active, preset_postures motion is rejected as busy
+        session.handle("motion", "p1", ("wave", "aid-1"), time.monotonic() + 1)
+        self.assertEqual(replies[-1][2]["state"], "busy")
+
+        # Release teleop
+        session.handle("teleop", "t3", ("release", {"restore_walk": True}), time.monotonic() + 1)
+        self.assertTrue(replies[-1][2]["ok"])
+        self.assertFalse(teleop.active)
+
+    def test_pr882_mode_rejection_and_overflow_config(self):
+        card, _, _, _, _ = self._make_card()
+        res = card.dispatch("start", {"input_topic": COMMAND_TOPIC, "mode": "live"})
+        self.assertEqual(res["state"], "error")
+        self.assertEqual(res["code"], "use_config_for_mode")
+
+        for bad in (
+            {"max_joint_speed_rad_s": 10 ** 400},
+            {"max_joint_speed_rad_s": 0.09},
+            {"max_joint_speed_rad_s": 1.5},
+            {"position_scale": 0.09},
+            {"position_scale": 1.5},
+            {"mode": "turbo"},
+        ):
+            self.assertEqual(card.dispatch("config", bad)["state"], "error", bad)
+
+    def test_pr882_live_transition_invalidates_preview_anchor(self):
+        card, clock, link, _, _ = self._make_card()
+        card.dispatch("start", {"input_topic": COMMAND_TOPIC})
+        seq = 1
+        card.receive(_make_frame(seq, clock(), x=True, a=True))
+        card.step()
+        for _ in range(5):
+            seq += 1
+            clock.advance_ms(210)
+            card.receive(_make_frame(seq, clock(), x=True, a=True))
+            card.step()
+        self.assertTrue(card.info()["calibrated"])
+
+        # Switch shadow -> live must clear preview calibration and never emit commands
+        res = card.dispatch("config", {"mode": "live"})
+        self.assertEqual(res["mode"], "live")
+        self.assertFalse(res["calibrated"])
+        seq += 1
+        clock.advance_ms(40)
+        card.receive(_make_frame(seq, clock(), left_grip=1.0, right_grip=1.0))
+        card.step()
+        self.assertFalse(card.info()["calibrated"])
+        self.assertEqual(link.commands, [])
+
+    def test_pr882_combo_while_gripped_holds_and_requires_regrip(self):
+        card, clock, link, _, _ = self._make_card(mode="live")
+        card.dispatch("start", {"input_topic": COMMAND_TOPIC})
+        seq = 1
+        card.receive(_make_frame(seq, clock(), x=True, a=True))
+        card.step()
+        for _ in range(5):
+            seq += 1
+            clock.advance_ms(210)
+            card.receive(_make_frame(seq, clock(), x=True, a=True))
+            card.step()
+        seq += 1
+        clock.advance_ms(40)
+        card.receive(_make_frame(seq, clock()))
+        card.step()
+        seq += 1
+        clock.advance_ms(40)
+        card.receive(_make_frame(seq, clock(), left_grip=1.0, right_grip=1.0))
+        card.step()
+        self.assertTrue(card.info()["engaged"])
+
+        # Press X+A while keeping grips held -> immediate hold with zero velocity, stays unengaged until regrip
+        for i in range(3):
+            seq += 1
+            clock.advance_ms(20)
+            card.receive(_make_frame(seq, clock(), left_grip=1.0, right_grip=1.0, x=(i == 0), a=(i == 0)))
+            card.step()
+            self.assertFalse(card.info()["engaged"])
+            self.assertEqual(link.commands[-1]["arm_velocity"], [0.0] * 8)
+
+        # Fresh release -> double grip re-engages
+        for grip in (0.0, 1.0):
+            seq += 1
+            clock.advance_ms(20)
+            card.receive(_make_frame(seq, clock(), left_grip=grip, right_grip=grip))
+            card.step()
+        self.assertTrue(card.info()["engaged"])
+
+    def test_pr882_input_cannot_cross_session_during_validation(self):
+        from unittest.mock import patch
+        import teleop_control
+
+        card, clock, _, _, _ = self._make_card()
+        queued = _make_frame(1, clock())
+        clock.advance_ms(1)
+        card.dispatch("start", {"input_topic": COMMAND_TOPIC})
+        self.assertFalse(card.receive(queued))
+
+        orig_validate = teleop_control.validate_input
+
+        def restart_mid_validate(*args, **kwargs):
+            card.dispatch("stop", {})
+            card.dispatch("start", {"input_topic": COMMAND_TOPIC})
+            return orig_validate(*args, **kwargs)
+
+        with patch.object(teleop_control, "validate_input", side_effect=restart_mid_validate):
+            self.assertFalse(card.receive(_make_frame(2, clock())))
+        self.assertIsNone(card.info()["bound_device_id"])
+
+    def test_pr882_waist_out_of_bounds_refuses_live_admission(self):
+        from teleop_kinematics import WAIST_INDICES
+
+        clock = _FakeClock()
+        link = _FakeTeleopLink()
+        q_bad = [0.0] * len(JOINT_NAMES)
+        q_bad[WAIST_INDICES[0]] = 5.0  # out of [-0.2618, 0.2618]
+        card = Q1TeleopControlCard(
+            {"mode": "live"},
+            ros=None,
+            link_client=link,
+            joint_reader=lambda: (q_bad, None, 0.02),
+            motion_reader=lambda: {"mode": "BIPED_WALK_RUN", "is_fallen": False, "is_lifted": False, "ts": time.time()},
+            urdf_path=None,
+            clock=clock,
+            clock_id="test-clock",
+            auto_loop=False,
+        )
+        res = card.dispatch("start", {"input_topic": COMMAND_TOPIC})
+        self.assertEqual(res["state"], "error")
+        self.assertEqual(res["code"], "live_admission_refused")
+        self.assertIn("waist_roll_joint", res["error"])
+
+    def test_pr882_no_feedback_before_device_and_recheck_after_solve(self):
+        from unittest.mock import patch
+
+        card, clock, link, motion_state, feedbacks = self._make_card(mode="live")
+        card.dispatch("start", {"input_topic": COMMAND_TOPIC})
+        # No feedback published before any PICO input arrives
+        card.step()
+        self.assertEqual(feedbacks, [])
+
+        # Calibrate & engage
+        seq = 1
+        card.receive(_make_frame(seq, clock(), x=True, a=True))
+        card.step()
+        for _ in range(5):
+            seq += 1
+            clock.advance_ms(210)
+            card.receive(_make_frame(seq, clock(), x=True, a=True))
+            card.step()
+        seq += 1
+        clock.advance_ms(40)
+        card.receive(_make_frame(seq, clock()))
+        card.step()
+        seq += 1
+        clock.advance_ms(40)
+        card.receive(_make_frame(seq, clock(), left_grip=1.0, right_grip=1.0))
+        fb = card.step()
+        self.assertIsNotNone(fb["visualization"]["feedback_age_ms"])
+        self.assertTrue(fb["execution"]["armed"])
+        self.assertTrue(fb["execution"]["ownership_held"])
+        self.assertTrue(fb["execution"]["output_active"])
+
+        # Fault happens DURING IK solve -> must block output and release authority!
+        orig_solve = card._kinematics.solve_arm_ik
+
+        def fault_during_solve(*args, **kwargs):
+            res = orig_solve(*args, **kwargs)
+            motion_state["is_fallen"] = True
+            return res
+
+        seq += 1
+        clock.advance_ms(40)
+        card.receive(_make_frame(seq, clock(), left_pos=(0.35, 0.20, 0.95), left_grip=1.0, right_grip=1.0))
+        cmds_before = len(link.commands)
+        with patch.object(card._kinematics, "solve_arm_ik", side_effect=fault_during_solve):
+            card.step()
+        self.assertEqual(len(link.commands), cmds_before)
+        self.assertEqual(link.releases, [True])
+        self.assertEqual(card.info()["first_fault"], "robot_fallen")
+
+    def test_pr882_loopback_profile_validation(self):
+        import tempfile
+        from teleop_control import check_loopback_profile
+
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "dds-local.xml"
+            with self.assertRaises(ValueError):
+                check_loopback_profile(path, 42)
+            xml = (
+                '<dds><transport_descriptor><transport_id>lo</transport_id><type>UDPv4</type>'
+                '<interfaceWhiteList><address>127.0.0.1</address></interfaceWhiteList></transport_descriptor>'
+                '<participant is_default_profile="true"><rtps><userTransports><transport_id>lo</transport_id>'
+                '</userTransports><useBuiltinTransports>false</useBuiltinTransports></rtps></participant></dds>'
+            )
+            path.write_text(xml, encoding="utf-8")
+            check_loopback_profile(path, 42)
+            with self.assertRaises(ValueError):
+                check_loopback_profile(path, 0)
+            path.write_text(xml.replace("127.0.0.1", "0.0.0.0"), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                check_loopback_profile(path, 42)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
