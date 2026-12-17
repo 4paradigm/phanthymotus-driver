@@ -3,6 +3,8 @@ import os
 import sys
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from queue import Queue
 from unittest.mock import Mock
 from pathlib import Path
 
@@ -150,6 +152,16 @@ class SessionTest(unittest.TestCase):
         session.handle("replay", "d", ("play", {"confirm": True}), deadline)
         self.assertEqual(sent[-1][2]["error"], "motion_busy")
 
+    def test_teaching_probe_is_read_only_and_requires_idle_locomotion_and_presets(self):
+        transport, sent, motion = FakeTransport(), [], Mock()
+        session = LinkSession(transport, sent.append, motion)
+        for state, tracker, idle in (({}, None, False), ({"busy": True}, None, False),
+                                     ({"busy": False}, object(), False), ({"busy": False}, None, True)):
+            motion.state, session.tracker = state, tracker
+            session.handle("reserve_teaching", "r", "record", time.monotonic() + 1)
+            self.assertIs(sent[-1][2]["body_idle"], idle)
+        motion.handle.assert_not_called()
+        self.assertEqual(transport.calls, [])
 
     def test_accept_track_interrupt_and_report_once(self):
         transport, sent = FakeTransport(), []
@@ -218,6 +230,8 @@ def fake_link(domain, conn, cancelled):
             conn.send(("done", payload[1], "completed", {"state": "finished"}))
         elif kind == "hang":
             time.sleep(1)
+        elif kind == "reserve_teaching":
+            conn.send(("reply", rid, {"body_idle": True}))
         else:
             conn.send(("reply", rid, {"state": "ready"}))
 
@@ -235,6 +249,46 @@ class VendorLinkTest(unittest.TestCase):
         while not condition():
             self.assertLess(time.monotonic(), end)
             time.sleep(.05)
+
+    def test_teaching_claim_serializes_admission_without_queueing_moves(self):
+        link = VendorLink(93)
+        self.assertFalse(link.reserve_teaching("offline"))
+        sent = Queue()
+        link._ready, link._conn = True, Mock(send=sent.put)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pending = pool.submit(link.request, "motion", ("wave", "m"), 2)
+            _, rid, _, _ = sent.get(timeout=1)
+            self.assertFalse(link.reserve_teaching("preparing"))
+            link._route(("reply", rid, {"state": "accepted", "tracking": "m"}))
+            pending.result(timeout=1)
+            self.assertFalse(link.reserve_teaching("tracking"))
+            link._route(("done", "m", "completed", {}))
+            link.cancel()
+            for probe in ({"body_idle": False}, {}, {"body_idle": True}):
+                claim = pool.submit(link.reserve_teaching, "record")
+                kind, rid, _, _ = sent.get(timeout=1)
+                self.assertEqual(kind, "reserve_teaching")
+                self.assertEqual(link.request("motion", ("wave", "m2"), 2)["state"], "busy")
+                self.assertFalse(link.request("stop_motion", None, 1)["motion_request_sent"])
+                link._route(("reply", rid, probe))
+                self.assertEqual(claim.result(timeout=1), probe.get("body_idle", False))
+            link.release_teaching("stale")
+            self.assertFalse(link.reserve_teaching("other"))
+            for action in ("move", "move_distance", "rotate"):
+                self.assertIs(link.request("locomotion", (action, {}), 1)["accepted"], False)
+            self.assertFalse(link.request("motion", ("wave", "m3"), 1)["motion_request_sent"])
+            self.assertFalse(link.request("stop_motion", None, 1)["mode_request_sent"])
+            self.assertTrue(sent.empty())
+            for kind, payload in (("tts", ("get_volume", {})), ("status", None), ("light", {}),
+                                  ("locomotion", ("info", {})), ("locomotion", ("stop_move", {}))):
+                control = pool.submit(link.request, kind, payload, 1)
+                _, rid, _, _ = sent.get(timeout=1)
+                if kind == "tts":
+                    # Neither the teaching probe nor speech may clear motion cancellation.
+                    self.assertTrue(link._cancel.is_set())
+                    self.assertFalse(link.busy())
+                link._route(("reply", rid, {"state": "ready"}))
+                self.assertEqual(control.result(timeout=1)["state"], "ready")
 
     def test_requests_battery_completion_and_restart(self):
         link = VendorLink(93, target=fake_link)
@@ -256,9 +310,13 @@ class VendorLinkTest(unittest.TestCase):
             self.assertEqual(link.request("hang", None, .3)["state"], "unknown")
             self.assertEqual(link.request("status", None, 2)["state"], "ready")
             first = link._process.pid
+            self.assertTrue(link.reserve_teaching("record"))
             link.request("die", None, .5)
             self.wait(lambda: link._process is not None and link._process.pid != first
                       and link.state() == "ready", timeout=15)
+            self.assertEqual(link.request("motion", ("wave", "a2"), 2)["state"], "busy")
+            link.release_teaching("record")
+            self.assertEqual(link.request("motion", ("wave", "a2"), 2)["tracking"], "a2")
         finally:
             link.close()
 
