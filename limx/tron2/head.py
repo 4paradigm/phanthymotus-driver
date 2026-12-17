@@ -35,14 +35,15 @@ def arguments(args):
     return target, duration
 
 
-def tool():
+def tool(metadata=None):
     return {'name':'move_head','type':'actuator','multiInstance':False,
         'description':'Move the head to angles relative to its neutral position and report completion on arrival.',
         'inputSchema':{'type':'object','additionalProperties':False,
             'properties':{
                 'pitch_deg':{'type':'number','minimum':CARD_DEG_LIMITS[0][0],'maximum':CARD_DEG_LIMITS[0][1],'title':'Pitch (deg)','description':'Positive is up. Range: -60 to 45 degrees.'},
                 'yaw_deg':{'type':'number','minimum':CARD_DEG_LIMITS[1][0],'maximum':CARD_DEG_LIMITS[1][1],'title':'Yaw (deg)','description':'Positive is to the robot left. Range: -88 to 88 degrees.'},
-                'time':{'type':'number','minimum':0.1,'maximum':60,'default':5,'title':'Duration (s)'}},
+                'time':{'type':'number','minimum':0.1,'maximum':60,'default':5,'title':'Duration (s)'},
+                **(metadata or {})},
             'required':['pitch_deg','yaw_deg'],
             'x-resource':['head','arm_l','arm_r'],
             # No action filter: calls without an action still register ACP.

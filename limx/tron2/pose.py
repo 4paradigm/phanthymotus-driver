@@ -30,13 +30,14 @@ HEAD_CENTER = (.10, 0., .37)
 HEAD_KEEP_OUT = .20  # Skeletal keep-out heuristic, not a collision CAD model.
 
 
-def tool():
+def tool(metadata=None):
     return {'name':'pose','type':'actuator','multiInstance':False,
         'description':'TRON2 preset trajectories: right-arm salute and wave, and dual-arm welcome. The driver confirms or restores the neutral arm pose, centers the head, and runs the trajectory. Wave cycles the right gripper once. Salute and welcome hold for one second before returning home. Start with the robot stationary, unloaded, and the area clear.',
         'inputSchema':{'type':'object','additionalProperties':False,
             'properties':{
                 'pose':{'type':'string','enum':list(LABELS.values()), 'title':'Preset motion',
-                    'oneOf':[{'const':label,'title':label} for label in LABELS.values()]}},
+                    'oneOf':[{'const':label,'title':label} for label in LABELS.values()]},
+                **(metadata or {})},
             'required':['pose'], 'x-resource':['arm_l','arm_r','head'],
             'x-completion':{'timeout':ACP_TIMEOUT}}}
 

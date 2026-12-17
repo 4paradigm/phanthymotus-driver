@@ -29,6 +29,15 @@ class PickAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.a = Adapter(self.bus.append, settings(enabled_cards=cards, serial=''), session=self.session)
         self.a.core_ssl = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
 
+    def test_strict_tool_schemas_declare_core_metadata(self):
+        metadata = {'instance_id', '_trace_id'}
+        for tool in self.a.tools():
+            schema = tool['inputSchema']
+            if schema.get('additionalProperties') is False:
+                with self.subTest(tool=tool['name']):
+                    self.assertLessEqual(metadata, schema['properties'].keys())
+                    self.assertTrue(metadata.isdisjoint(schema.get('required', [])))
+
     async def test_catalog_and_depth_lifecycle_are_read_only(self):
         a = self.a
         cards = yaml.safe_load((ROOT / 'driver.yaml').read_text())['cards']

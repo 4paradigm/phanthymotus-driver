@@ -269,12 +269,12 @@ class Adapter:
         if 'arm_control' in self.enabled:
             tools.append(self._arm_control_tool())
         if 'pose' in self.enabled:
-            tools.append(pose_tool())
+            tools.append(pose_tool(metadata_properties()))
         if 'move_head' in self.enabled:
             # Core may still inject metadata internally; it is not customer input.
-            tools.append(head_tool())
+            tools.append(head_tool(metadata_properties()))
         if 'gripper' in self.enabled:
-            tools.append(combined_tool())
+            tools.append(combined_tool(metadata_properties()))
         for name, side in GRIPPER_SIDES.items():
             if name in self.enabled and 'gripper' not in self.enabled:
                 tools.append(gripper_tool(metadata_properties(), side))
@@ -314,7 +314,7 @@ class Adapter:
                     'properties': metadata_properties()}})
         if 'head_visual_follow' in self.enabled:
             from head_follow.engine import tool as follow_tool
-            tools.append(follow_tool())
+            tools.append(follow_tool(metadata_properties()))
         return tools
 
     def _skeleton_display(self):

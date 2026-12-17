@@ -321,7 +321,7 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
             stream._metadata(json.dumps(dict(cameras=dict(left_wrist=META))).encode())
             bridge = local + offset * 10**9
             reader = asyncio.StreamReader()
-            for age, skew in ((10**9, 0), (999_000_000, 1_000_000), (-50_000_001, 0), (0, 22_000_001)):
+            for age, skew in ((10**9, 0), (999_000_000, 1_000_000), (-501_000_000, 0), (0, 22_000_001)):
                 reader.feed_data(wire(3, pair(bridge - age, skew), 1, bridge))
                 with self.assertRaises(ValueError):
                     await stream._frame(reader)
@@ -339,8 +339,9 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
                     bus.callbacks[ip.DEPTH](image(stamp / 1e9, raw, True))
                     bus.callbacks[ip.OBJECTS](json.dumps(dict(timestamp=now, count=0, objects=[])))
                     inputs.require_ready(CFG)
-                reader.feed_data(wire(3, pair(bridge + 50_000_000), 1, bridge))
-                self.assertEqual(await stream._frame(reader), (Z, local))
+                for lead_ms in (50, 125, 500):
+                    reader.feed_data(wire(3, pair(bridge + lead_ms * 1_000_000), 1, bridge))
+                    self.assertEqual(await stream._frame(reader), (Z, local))
 
     async def test_throttle_before_inflation_and_reject_regressions(self):
         stream = dc.DepthCameraStream('camera_left_depth', Mock())

@@ -112,7 +112,8 @@ class DepthCameraStream(CameraStream):
         if (not 0 < n <= MAX_FRAME or not 0 < m <= MAX_DEPTH or PAIR.size + n + m != len(data)
                 or rgb <= self.rgb_stamp or depth <= self.depth_stamp or abs(rgb - depth) > 22_000_000
                 or not bridge or bridge < self.bridge_stamp
-                or any(cap >= WALL_EPOCH_NS and not -50_000_000 <= bridge - cap < 10**9
+                # On Shanghai DACH_TRON2A_379, librealsense global_time led the bridge clock by up to 123 ms.
+                or any(cap >= WALL_EPOCH_NS and not -500_000_000 <= bridge - cap < 10**9
                        for cap in (rgb, depth))):
             raise ValueError('Invalid or stale RUA1 pair')
         self.bridge_stamp, self.rgb_stamp, self.depth_stamp = bridge, rgb, depth

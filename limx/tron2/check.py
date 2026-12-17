@@ -102,7 +102,8 @@ def run_check(timeout=20, camera=False):
     pose_tool = next((tool for tool in tools if tool['name']=='pose'),None)
     if pose_tool:
         schema=pose_tool['inputSchema']
-        if set(schema['properties'])!={'pose'} or schema['properties']['pose'].get('enum')!=['salute','wave','welcome'] or \
+        if set(schema['properties']) != {'pose','instance_id','_trace_id'} or \
+                schema['properties']['pose'].get('enum')!=['salute','wave','welcome'] or \
                 schema.get('x-completion')!={'timeout':480} or \
                 schema.get('x-resource')!=['arm_l','arm_r','head']:
             raise ValueError('Pose schema or shared physical resources differ')
@@ -159,7 +160,8 @@ def run_check(timeout=20, camera=False):
     head_tool = next((tool for tool in tools if tool['name'] == 'move_head'), None)
     if head_tool:
         schema = head_tool['inputSchema']; props = schema['properties']
-        if set(props) != {'pitch_deg','yaw_deg','time'} or schema.get('x-completion') != {'timeout':120} or \
+        if set(props) != {'pitch_deg','yaw_deg','time','instance_id','_trace_id'} or \
+                schema.get('x-completion') != {'timeout':120} or \
                 schema.get('x-resource') != ['head','arm_l','arm_r'] or \
                 (props['pitch_deg'].get('minimum'),props['pitch_deg'].get('maximum')) != (-60,45) or \
                 (props['yaw_deg'].get('minimum'),props['yaw_deg'].get('maximum')) != (-88,88):

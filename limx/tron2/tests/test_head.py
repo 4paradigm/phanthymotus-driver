@@ -11,7 +11,7 @@ import aiohttp
 from aiohttp import web
 from test_sensors import settings, info, joints
 from head import HeadCompletion, arguments, tool, card_degrees, COORDINATE_CONVENTION
-from device import Adapter
+from device import Adapter, metadata_properties
 from skeleton import JOINT_NAMES
 from state import joint_state
 from vendor import MoveError, RobotReader, validate_moveh, HEAD_RAD_LIMITS
@@ -25,8 +25,8 @@ class HeadValidationTests(unittest.TestCase):
             for actual,expected in zip(card_degrees(target),(pitch,yaw)):
                 self.assertAlmostEqual(actual,expected)
             self.assertEqual(duration,5)
-        props=tool()['inputSchema']
-        self.assertEqual(set(props['properties']),{'pitch_deg','yaw_deg','time'})
+        props=tool(metadata_properties())['inputSchema']
+        self.assertEqual(set(props['properties']),{'pitch_deg','yaw_deg','time','instance_id','_trace_id'})
         self.assertEqual(props['properties']['pitch_deg']['minimum'],-60)
         self.assertEqual(props['properties']['pitch_deg']['maximum'],45)
         self.assertEqual(props['properties']['yaw_deg']['minimum'],-88)
