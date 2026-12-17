@@ -120,3 +120,15 @@ set `M20_GAS_RELAY_EXCLUSIVE=true` in `/opt/phanthy-motus/.env`, which the servi
 loads through `env_file`. The service must not override this variable with a
 Compose interpolation default. An absent value retains the disabled YAML default;
 an explicit false or invalid value always denies access.
+
+### Remote Container Manager
+
+The image declares its deployment requirements in `/deploy/m20-card.json`.
+The workbench resolves this contract against an approved per-robot
+`/opt/phanthy-motus/lynx-m20-cards.json` before replacing the driver. The
+profile is maintained on the robot, never bundled with the image.
+
+For this card the profile must select the Pro variant and explicitly authorize
+`gas_sensor.exclusive_relay`. Image switching does not claim the vendor relay:
+only the card's `start` action registers a receiver. Existing authorized
+standalone Compose deployments may continue to use the service env file.
