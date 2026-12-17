@@ -16,7 +16,6 @@ for p in (str(T800_ROOT), str(REPO_ROOT)):
 from loco_servo import (
     AXIS_NAMES,
     DEFAULT_EXPECTED_HZ,
-    DEFAULT_MOTION_STATE_TIMEOUT_SEC,
     DEFAULT_VX_LIMIT,
     DEFAULT_VY_LIMIT,
     DEFAULT_WZ_LIMIT,
@@ -101,6 +100,12 @@ class FakeState:
             raise RuntimeError("state backend error")
         return self.task, list(self.available)
 
+    def motion_snapshot(self):
+        return self.task, list(self.available), 1
+
+    def joint_positions(self):
+        return [0.0] * 25
+
     def dispatch(self, name: str, _args: dict):
         if self.raise_on_read:
             raise RuntimeError("state dispatch error")
@@ -125,7 +130,7 @@ class FakeLoco:
     def attach_servo(self, servo):
         self.attached = servo
 
-    def is_moving(self):
+    def motion_active(self):
         return self.moving
 
 
@@ -428,17 +433,35 @@ def test_zero_release_failure_is_visible_and_fail_closed():
 # ── 三大热开关（dry_run / rotate_only / require_standing） ───────────────────
 
 
-def test_dry_run_reaches_neither_motion_nor_stop_and_surfaces_in_interface():
+def test_dry_run_reaches_neither_motion_nor_stop_and_throttles_logs(capsys):
     plugin, pub, _, _, clock, _ = _make_plugin(dry_run=True)
     try:
         started = plugin.dispatch("start", {"input_topic": "/actucore/navi/cmd"})
         assert started["dry_run"] is True
         assert started["control_interface"]["dry_run"] is True
+        capsys.readouterr()
 
-        plugin._on_message(_make_cmd([0.12, 0.0, 0.0, 0.0, 0.0, 0.20], seq=1, clock=clock))
+        # 连续 5 条相同目标只打印首条（节流防刷屏）
+        for seq in range(1, 6):
+            clock.advance(0.1)
+            plugin._on_message(_make_cmd([0.12, 0.0, 0.0, 0.0, 0.0, 0.20], seq=seq, clock=clock))
+        dry_lines = [
+            line for line in capsys.readouterr().out.splitlines() if "DRY RUN BodyVelCmd(" in line
+        ]
+        assert len(dry_lines) == 1
+
+        # 目标变化时打印转换行
+        clock.advance(0.1)
+        plugin._on_message(_make_cmd([0.20, 0.0, 0.0, 0.0, 0.0, 0.0], seq=6, clock=clock))
+        dry_lines = [
+            line for line in capsys.readouterr().out.splitlines() if "DRY RUN BodyVelCmd(" in line
+        ]
+        assert len(dry_lines) == 1
+
         assert pub.calls == []
         info = plugin.dispatch("info", {})
-        assert info["applied"] == 1
+        assert info["applied"] == 6
+        assert info["dry_run_commands"] == 6
         assert info["published"] == 0
         assert info["control_interface"]["dry_run"] is True
 
@@ -530,25 +553,17 @@ def test_posture_gate_allows_start_refuses_non_walk_and_stale_then_recovers():
         assert pub.calls[-1] == pytest.approx((0.10, 0.0, 0.0))
         assert plugin.dispatch("info", {})["posture_problem"] == ""
 
-        # 周期抖动（age=2.1s < 默认 3.0s，尽管底层全局 stale=True）不应误刹停
+        # StatePlugin 判定 motion_state 过期（stale=True）立刻拒收并发零刹停
         state.stale = True
-        state.age_sec = 2.1
         clock.advance(0.1)
-        plugin._on_message(_make_cmd([0.11, 0.0, 0.0, 0.0, 0.0, 0.0], seq=3, clock=clock))
-        assert pub.calls[-1] == pytest.approx((0.11, 0.0, 0.0))
-        assert plugin.dispatch("info", {})["posture_problem"] == ""
-
-        # 真正断流超过 motion_state_timeout_sec（默认 3.0s）立刻拒收并发零刹停！
-        state.age_sec = DEFAULT_MOTION_STATE_TIMEOUT_SEC + 0.5
-        clock.advance(0.1)
-        plugin._on_message(_make_cmd([0.12, 0.0, 0.0, 0.0, 0.0, 0.0], seq=4, clock=clock))
+        plugin._on_message(_make_cmd([0.12, 0.0, 0.0, 0.0, 0.0, 0.0], seq=3, clock=clock))
         assert pub.calls[-1] == (0.0, 0.0, 0.0)
-        assert "age=" in plugin.dispatch("info", {})["posture_problem"]
+        assert "过期" in plugin.dispatch("info", {})["posture_problem"]
 
         # 关闭 require_standing 后跳过检查
         plugin.dispatch("config", {"require_standing": False})
         clock.advance(0.1)
-        plugin._on_message(_make_cmd([0.10, 0.0, 0.0, 0.0, 0.0, 0.0], seq=5, clock=clock))
+        plugin._on_message(_make_cmd([0.10, 0.0, 0.0, 0.0, 0.0, 0.0], seq=4, clock=clock))
         assert pub.calls[-1] == pytest.approx((0.10, 0.0, 0.0))
     finally:
         plugin.stop()
@@ -687,20 +702,69 @@ def test_device_locomotion_safe_motion_and_safety_soft_stop_integration():
         def __init__(self):
             self.target_motion_name = ""
 
+    class DummyOverrideMsg:
+        def __init__(self):
+            self.header = types.SimpleNamespace(stamp=None, frame_id="")
+            self.weight = 0.0
+            self.joint_indices = []
+            self.position = []
+            self.velocity = []
+            self.feed_forward_torque = []
+            self.torque = []
+            self.stiffness = []
+            self.damping = []
+
+    class DummyJointCmd:
+        def __init__(self):
+            self.header = types.SimpleNamespace(stamp=None, frame_id="")
+            self.position = []
+            self.velocity = []
+            self.feed_forward_torque = []
+            self.torque = []
+            self.stiffness = []
+            self.damping = []
+            self.parallel_parser_type = 0
+
+    class DummyLcm:
+        def __init__(self):
+            self.packets = []
+
+        def publish(self, channel, data):
+            self.packets.append((channel, data))
+
     try:
         import device
+        from virtual_gamepad import VirtualGamepadPlugin
 
         cfg = _base_config(dry_run=False)
+        cfg["control"]["override_rate_hz"] = 20.0
+        cfg["control"]["low_level_rate_hz"] = 20.0
+        cfg["plugins"]["gait"] = {"enabled": True, "basic_motion_states": ["walk", "rl_basic"]}
         state = FakeState(task="rl_basic")
         ros2 = DummyRos2()
 
         loco = device.LocomotionPlugin(cfg, "t800", ros2, state)
         loco._message_type = DummyBodyVel
         loco._publisher = DummyPub()
+        assert not hasattr(loco, "is_moving")
 
         safe_mode = device.SafeMotionModePlugin(cfg, "t800", ros2, state)
         safe_mode._message_type = DummyMotionReq
         safe_mode._publisher = DummyPub()
+
+        gait = device.GaitPlugin(cfg, safe_mode, state)
+        gait._acp_notify = lambda *_a, **_kw: None
+
+        joint_override = device.JointOverridePlugin(cfg, "t800", ros2, state)
+        joint_override._message_type = DummyOverrideMsg
+        joint_override._publisher = DummyPub()
+
+        joint_bridge = device.JointBridgePlugin(cfg, "t800", ros2, state)
+        joint_bridge._message_type = DummyJointCmd
+        joint_bridge._publisher = DummyPub()
+
+        vgp = VirtualGamepadPlugin({}, "t800", ros2)
+        vgp._lcm = DummyLcm()
 
         safety = device.SafetyControlPlugin(cfg, "t800", ros2, state)
         safety._body_type = DummyBodyVel
@@ -720,6 +784,10 @@ def test_device_locomotion_safe_motion_and_safety_soft_stop_integration():
             wall_clock=clock.wall,
         )
         safe_mode.attach_servo(servo)
+        gait.attach_servo(servo)
+        joint_override.attach_servo(servo)
+        joint_bridge.attach_servo(servo)
+        vgp.attach_servo(servo)
         safety.set_controls([loco, servo])
 
         # 1. loco.move 抢占正在运行的 loco_servo
@@ -761,6 +829,67 @@ def test_device_locomotion_safe_motion_and_safety_soft_stop_integration():
         assert blocked["code"] == "RELEASE_FAILED"
         assert len(safe_mode._publisher.msgs) == before_req
         pub.fail_zero = False
+
+        # 5. 真实 GaitPlugin 抢占 loco_servo 与 RELEASE_FAILED 拦截
+        assert servo.dispatch("resume", {})["state"] == "running"
+        clock.advance(0.1)
+        servo._on_message(_make_cmd([0.12, 0.0, 0.0, 0.0, 0.0, 0.0], seq=5, clock=clock))
+        pub.fail_zero = True
+        gait_blocked = gait.dispatch("select", {"gait": "balanced"})
+        assert gait_blocked["state"] == "error"
+        assert gait_blocked["code"] == "RELEASE_FAILED"
+        pub.fail_zero = False
+
+        assert servo.dispatch("resume", {})["state"] == "running"
+        clock.advance(0.1)
+        servo._on_message(_make_cmd([0.12, 0.0, 0.0, 0.0, 0.0, 0.0], seq=6, clock=clock))
+        gait_ok = gait.dispatch("select", {"gait": "balanced"})
+        assert gait_ok["state"] == "switching"
+        assert servo.dispatch("info", {})["state"] == "paused"
+        assert pub.calls[-1] == (0.0, 0.0, 0.0)
+        gait.halt()
+
+        # 6. JointOverridePlugin：仅覆盖头部(23,24)不抢占；覆盖腿部(0)则抢占
+        state.task = "lower_body_balance"
+        assert servo.dispatch("resume", {})["state"] == "running"
+        clock.advance(0.1)
+        servo._on_message(_make_cmd([0.12, 0.0, 0.0, 0.0, 0.0, 0.0], seq=7, clock=clock))
+        head_ov = joint_override.dispatch(
+            "command", {"joint_indices": [23, 24], "position": [0.0, 0.0], "duration": 0.05}
+        )
+        assert head_ov["state"] == "running"
+        assert servo.dispatch("info", {})["state"] == "running"
+        joint_override.stop()
+
+        leg_ov = joint_override.dispatch(
+            "command", {"joint_indices": [0], "position": [0.0], "duration": 0.05}
+        )
+        assert leg_ov["state"] == "running"
+        assert servo.dispatch("info", {})["state"] == "paused"
+        assert pub.calls[-1] == (0.0, 0.0, 0.0)
+        joint_override.stop()
+
+        # 7. JointBridgePlugin 与 VirtualGamepadPlugin 执行前均抢占 loco_servo
+        assert servo.dispatch("resume", {})["state"] == "running"
+        clock.advance(0.1)
+        servo._on_message(_make_cmd([0.12, 0.0, 0.0, 0.0, 0.0, 0.0], seq=8, clock=clock))
+        jb_res = joint_bridge.dispatch(
+            "command", {"position": [0.0] * 25, "duration": 0.05, "force": True}
+        )
+        assert jb_res["state"] == "running"
+        assert servo.dispatch("info", {})["state"] == "paused"
+        assert pub.calls[-1] == (0.0, 0.0, 0.0)
+        joint_bridge.stop()
+
+        assert servo.dispatch("resume", {})["state"] == "running"
+        clock.advance(0.1)
+        servo._on_message(_make_cmd([0.12, 0.0, 0.0, 0.0, 0.0, 0.0], seq=9, clock=clock))
+        vgp_res = vgp.dispatch("sticks", {"left_y": 0.2, "duration": 0.05})
+        assert vgp_res["state"] == "running"
+        assert servo.dispatch("info", {})["state"] == "paused"
+        assert pub.calls[-1] == (0.0, 0.0, 0.0)
+        vgp.stop()
+
         servo.stop()
     finally:
         for k, v in saved.items():
@@ -876,7 +1005,7 @@ def test_t800_packaging_and_metadata_declare_loco_servo():
     assert servo_cfg["dry_run"] is True
     assert servo_cfg["require_standing"] is True
     assert servo_cfg["max_vyaw"] == 0.8
-    assert servo_cfg["motion_state_timeout_sec"] == 3.0
+    assert "motion_state_timeout_sec" not in servo_cfg
 
     driver_meta = yaml.safe_load((T800_ROOT / "driver.yaml").read_text(encoding="utf-8"))
     card_names = {c["name"] for c in driver_meta["cards"]}
@@ -887,4 +1016,4 @@ def test_t800_packaging_and_metadata_declare_loco_servo():
 
     main_src = (T800_ROOT / "main.py").read_text(encoding="utf-8")
     assert '"loco_servo"' in main_src
-    assert '"pause"' in main_src and '"config"' in main_src
+    assert '(tool_name == "loco_servo" and action == "config")' in main_src

@@ -73,12 +73,28 @@ class VirtualGamepadPlugin:
         self._channel = str(config.get("channel", "virtual_gamepad/gamepad_keys"))
         self._lcm = None
         self._error = None
+        self._servo = None
         self._last_command = {"digital_states": [0] * 12, "analog_states": [0.0] * 6}
         self._stream = RepeatingCommand(
             self._publish,
             self._publish_release,
             rate_hz=float(config.get("rate_hz", 20.0)),
         )
+
+    def attach_servo(self, servo) -> None:
+        """关联 loco_servo，在虚拟手柄介入前先暂停底盘连续速度流。"""
+        self._servo = servo
+
+    def preempt_servo(self, reason: str) -> bool:
+        if self._servo is None:
+            return False
+        return bool(self._servo.pause_for_explicit_command(reason))
+
+    def servo_release_failed(self) -> bool:
+        if self._servo is None:
+            return False
+        active = getattr(self._servo, "motion_active", None)
+        return bool(callable(active) and active())
 
     def get_tool(self) -> dict:
         return {
@@ -164,6 +180,14 @@ class VirtualGamepadPlugin:
                 duration = float(args.get("duration", 1.0))
             else:
                 return {"error": f"unknown virtual gamepad action: {action}"}
+            self.preempt_servo(f"virtual_gamepad.{action}")
+            if self.servo_release_failed():
+                return {
+                    "state": "error",
+                    "code": "RELEASE_FAILED",
+                    "error": "loco_servo zero velocity release failed; refusing virtual gamepad command",
+                    "release_failed": True,
+                }
             snapshot = self._stream.start(command, duration)
             return {
                 "state": "running" if duration else "released",

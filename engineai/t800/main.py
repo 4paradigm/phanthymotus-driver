@@ -142,7 +142,7 @@ class T800DeviceBundle:
     _SAFE_WHILE_MOTION_SETTLING = frozenset({
         "start", "stop", "info", "status", "list", "stop_move",
         "stop_dance", "stop_gesture", "stop_playback", "cancel",
-        "release", "stop_command", "record_stop", "pause", "config",
+        "release", "stop_command", "record_stop",
     })
 
     def __init__(self, config: dict, namespace: str, ros2: DualDomainROS2):
@@ -339,8 +339,44 @@ class T800DeviceBundle:
             )
             if "safe_motion_mode" in instances:
                 instances["safe_motion_mode"].attach_servo(loco_servo)
+            if "joint_override" in instances:
+                joint_override_plugin = instances["joint_override"]
+                joint_override_plugin.attach_servo(loco_servo)
+                from control import T800_JOINT_GROUPS
+                loco_servo.register_conflict_provider(
+                    lambda: (
+                        "joint_override 正在覆盖腿部关节，请先释放后再启动或恢复 loco_servo"
+                        if joint_override_plugin._stream.snapshot().active
+                        and any(
+                            idx in T800_JOINT_GROUPS["legs"]
+                            for idx in joint_override_plugin._last_indices
+                        )
+                        else ""
+                    )
+                )
+            if "joint_bridge" in instances:
+                joint_bridge_plugin = instances["joint_bridge"]
+                joint_bridge_plugin.attach_servo(loco_servo)
+                loco_servo.register_conflict_provider(
+                    lambda: (
+                        "joint_bridge 底层关节流正在运行，请先停止后再启动或恢复 loco_servo"
+                        if joint_bridge_plugin._stream.snapshot().active
+                        else ""
+                    )
+                )
+            if "virtual_gamepad" in instances:
+                vgp_plugin = instances["virtual_gamepad"]
+                vgp_plugin.attach_servo(loco_servo)
+                loco_servo.register_conflict_provider(
+                    lambda: (
+                        "virtual_gamepad 正在发送控制流，请先释放后再启动或恢复 loco_servo"
+                        if vgp_plugin._stream.snapshot().active
+                        else ""
+                    )
+                )
             if "gait" in instances:
                 gait_plugin = instances["gait"]
+                gait_plugin.attach_servo(loco_servo)
                 loco_servo.register_conflict_provider(
                     lambda: (
                         "gait 正在切换或稳定步态，暂不能启动或恢复 loco_servo"
@@ -490,6 +526,7 @@ class T800DeviceBundle:
                     safe_action = (
                         action in interrupt_actions
                         or action in self._SAFE_WHILE_MOTION_SETTLING
+                        or (tool_name == "loco_servo" and action == "config")
                     )
                     if (
                         tool_name == "gesture"

@@ -62,9 +62,8 @@ MAX_HZ = 20.0
 WATCHDOG_MS = 300
 MAX_OBS_AGE_MS = 500
 DEFAULT_REPEAT_HZ = 100.0
-# T800 真机实测 /motion/motion_state 偶发 ~2.1s 周期抖动；单独放宽到 3.0s，
-# 既避免跟人走时频繁误刹停，又保证真断流时 fail-closed。
-DEFAULT_MOTION_STATE_TIMEOUT_SEC = 3.0
+# 100 Hz 持续刷新线程中对姿态状态的短缓存窗口，降低 StatePlugin 锁竞争。
+POSTURE_CACHE_SEC = 0.1
 
 
 def _positive_finite(value, name: str) -> float:
@@ -267,10 +266,6 @@ class LocoServoPlugin:
         self._max_obs_age_ms = int(pconf.get("max_obs_age_ms", MAX_OBS_AGE_MS))
         if self._max_obs_age_ms <= 0:
             raise ValueError("loco_servo.max_obs_age_ms must be positive")
-        self._motion_state_timeout_sec = _positive_finite(
-            pconf.get("motion_state_timeout_sec", DEFAULT_MOTION_STATE_TIMEOUT_SEC),
-            "loco_servo.motion_state_timeout_sec",
-        )
 
         self._dry_run = self._parse_bool(pconf.get("dry_run", True), "loco_servo.dry_run")
         self._rotate_only = self._parse_bool(
@@ -315,6 +310,8 @@ class LocoServoPlugin:
 
         self._suppressed = 0
         self._applied = 0
+        self._dry_run_commands = 0
+        self._last_dry_run_target: tuple[float, float, float] | None = None
         self._published = 0
         self._holds = 0
         self._refused = 0
@@ -324,6 +321,7 @@ class LocoServoPlugin:
         self._release_failed = False
         self._release_error = ""
         self._posture_problem_text = ""
+        self._posture_checked_at = float("-inf")
         self._last_command: dict | None = None
         self._conflict_providers: list[Callable[[], str]] = []
 
@@ -657,6 +655,8 @@ class LocoServoPlugin:
             self._last_applied_at = None
             self._suppressed = 0
             self._applied = 0
+            self._dry_run_commands = 0
+            self._last_dry_run_target = None
             self._published = 0
             self._holds = 0
             self._refused = 0
@@ -664,6 +664,7 @@ class LocoServoPlugin:
             self._last_publish_error = ""
             self._stop_failures = 0
             self._posture_problem_text = ""
+            self._posture_checked_at = float("-inf")
             self._last_command = None
 
         try:
@@ -786,6 +787,7 @@ class LocoServoPlugin:
                 "require_standing": self._require_standing,
                 "suppressed_translations": self._suppressed,
                 "applied": self._applied,
+                "dry_run_commands": self._dry_run_commands,
                 "published": self._published,
                 "holds": self._holds,
                 "refused": self._refused,
@@ -811,10 +813,8 @@ class LocoServoPlugin:
 
     def _chassis_conflict(self) -> str:
         if self._loco is not None:
-            is_moving = getattr(self._loco, "is_moving", None) or getattr(
-                self._loco, "motion_active", None
-            )
-            if callable(is_moving) and is_moving():
+            motion_active = getattr(self._loco, "motion_active", None)
+            if callable(motion_active) and motion_active():
                 return (
                     "loco 卡片正在驱动底盘 —— 两张卡片同时写 /motion/body_vel_cmd "
                     "会互相冲突，请先调用 loco 的 stop_move。"
@@ -825,11 +825,16 @@ class LocoServoPlugin:
                 return reason
         return ""
 
-    def _posture_problem(self) -> str:
-        """按命令执行时实时检查 T800 运动状态与遥测新鲜度。"""
+    def _posture_problem(self, *, force: bool = True) -> str:
+        """按命令执行时实时检查 T800 运动状态与遥测新鲜度（严格遵循 StatePlugin stale）。"""
         if not self._require_standing:
             self._posture_problem_text = ""
+            self._posture_checked_at = self._clock()
             return ""
+        now = self._clock()
+        if not force and (now - self._posture_checked_at) < POSTURE_CACHE_SEC:
+            return self._posture_problem_text
+        self._posture_checked_at = now
         if self._state is None:
             self._posture_problem_text = "未连接 StatePlugin，无法核验 motion_state"
             return self._posture_problem_text
@@ -844,19 +849,10 @@ class LocoServoPlugin:
 
         if isinstance(snapshot, dict):
             task = str(snapshot.get("current_motion_task") or "").strip()
-            age_sec = snapshot.get("age_sec")
-            if isinstance(age_sec, (int, float)) and not isinstance(age_sec, bool) and math.isfinite(age_sec):
-                expired = float(age_sec) > self._motion_state_timeout_sec
-            else:
-                expired = bool(snapshot.get("stale", False))
-            if expired or not task or snapshot.get("state") == "no_data":
-                age_note = (
-                    f"age={float(age_sec):.2f}s > {self._motion_state_timeout_sec:g}s"
-                    if isinstance(age_sec, (int, float)) and not isinstance(age_sec, bool)
-                    else "缺失或已过期"
-                )
+            stale = bool(snapshot.get("stale", False))
+            if stale or not task or snapshot.get("state") == "no_data":
                 self._posture_problem_text = (
-                    f"读不到新鲜的 motion_state 遥测（{age_note}），拒绝下发速度指令"
+                    "读不到新鲜的 motion_state 遥测（缺失或已过期），拒绝下发速度指令"
                 )
                 return self._posture_problem_text
         else:
@@ -940,14 +936,15 @@ class LocoServoPlugin:
                     node.destroy_node()
 
     def _start_repeat_thread(self) -> None:
-        self._repeat_stop = threading.Event()
+        stop_event = threading.Event()
         thread = threading.Thread(
             target=self._repeat_loop,
-            args=(self._repeat_stop,),
+            args=(stop_event,),
             daemon=True,
             name="t800-loco-servo-pub",
         )
         with self._lock:
+            self._repeat_stop = stop_event
             self._repeat_thread = thread
         thread.start()
 
@@ -978,7 +975,7 @@ class LocoServoPlugin:
                 else:
                     self._hold()
                 continue
-            posture = self._posture_problem()
+            posture = self._posture_problem(force=False)
             if posture:
                 self._refuse_posture(posture)
                 continue
@@ -1091,11 +1088,18 @@ class LocoServoPlugin:
             self._applied += 1
 
         if dry_run:
-            print(
-                f"[loco_servo] DRY RUN BodyVelCmd(vx={vx:+.3f}, vy={vy:+.3f}, "
-                f"vyaw={wz:+.3f})",
-                flush=True,
-            )
+            target = (round(vx, 3), round(vy, 3), round(wz, 3))
+            with self._lock:
+                self._dry_run_commands += 1
+                count = self._dry_run_commands
+                changed = target != self._last_dry_run_target
+                self._last_dry_run_target = target
+            if count == 1 or changed or count % 100 == 0:
+                print(
+                    f"[loco_servo] DRY RUN BodyVelCmd(vx={vx:+.3f}, vy={vy:+.3f}, "
+                    f"vyaw={wz:+.3f}) (count={count})",
+                    flush=True,
+                )
             return
 
         is_zero = vx == 0.0 and vy == 0.0 and wz == 0.0

@@ -92,8 +92,9 @@ plugins:
     max_vx: 0.5
     max_vy: 0.3
     max_vyaw: 0.8
-    # T800 /motion/motion_state 偶发 ~2.1s 周期抖动，单独放宽新鲜度阈值避免误刹停
-    motion_state_timeout_sec: 3.0
+    # 初始看门狗与观测新鲜度阈值沿用 R1 标杆（300ms / 500ms），待 T800 实机接入 Navi 后按实测微调。
+    watchdog_ms: 300
+    max_obs_age_ms: 500
   safe_motion_mode:
     enabled: true
   dance:
