@@ -118,13 +118,13 @@ def test_driver_yaml_and_tool_schemas_contract():
     state_props = tools["coffee_state"]["configSchema"]["properties"]
     assert not tools["coffee_state"]["configSchema"].get("required")
     assert "base_url" not in state_props
-    for sensitive_key in ("account", "password", "corp_uuid", "wxmini_admin_token", "price_overrides_json"):
+    assert "price_overrides_json" not in state_props
+    for sensitive_key in ("account", "password", "corp_uuid", "wxmini_admin_token", "ops_password"):
         assert state_props[sensitive_key].get("x-sensitive") is True
         assert state_props[sensitive_key].get("scope") == "shared"
-    assert state_props["ops_password"].get("x-sensitive") is False
-    assert state_props["ops_password"].get("scope") == "shared"
     assert state_props["ops_password"].get("format") == "password"
-    assert state_props["ops_password"].get("default") == "123456"
+    assert "default" not in state_props["ops_password"]
+    assert "123456" not in state_props["ops_password"].get("description", "")
     assert "oneOf" in state_props["lang"]
     assert "price_password" not in state_props
 
@@ -181,8 +181,10 @@ def test_driver_yaml_and_tool_schemas_contract():
     assert "otd_uuid" in ops_schema["x-action-params"]["order_operate"]["params"]
     assert "print_image_base64" in ops_schema["x-action-params"]["print_image_upload"]["params"]
     assert "/tmp/armcafe_uploads" in ops_schema["properties"]["print_image_path"]["description"]
-    assert "set_price" not in ops_schema["x-action-params"]
-    assert "clear_price" not in ops_schema["x-action-params"]
+    assert ops_schema["x-action-params"]["set_price"]["params"] == ["goods_name", "price", "ops_password"]
+    assert ops_schema["x-action-params"]["clear_price"]["params"] == ["goods_name", "ops_password"]
+    assert "goods_name" in ops_schema["properties"]
+    assert ops_schema["properties"]["price"]["minimum"] == 0
     assert "price_password" not in ops_schema["properties"]
     assert ops_schema["x-action-params"]["prices_list"]["params"] == []
     for prop_name, prop_def in ops_schema["properties"].items():
@@ -219,7 +221,7 @@ def test_coffee_maker_multi_cup_acp_and_lifecycle():
         completions.append((aid, status, result))
         done.set()
 
-    cfg = {"coffee": {"account": "u", "password": "p", "equipment_id": 12, "order_poll_interval_s": 0.02}}
+    cfg = {"coffee": {"account": "u", "password": "p", "equipment_id": 12, "order_poll_interval_s": 0.02, "ops_password": "ops_pw"}}
     client = CoffeeApiClient(cfg, requester=requester)
     coffee = CoffeePlugin(cfg, client=client, notify=on_notify)
     coffee._order_poll_interval_s = 0.02
@@ -666,12 +668,29 @@ def test_coffee_equipment_id_auto_discovery_and_config_error():
 
 
 def test_dynamic_menu_oneof_dropdown_zero_network_io():
-    requester, calls = _make_fake_coffee_requester(
-        menu_items=[
-            {"id": 3124, "mcUUID": "mc_tulip", "nameCn": "郁金香拿铁", "price": 18.5},
-            {"id": 3125, "mcUUID": "mc_amer", "nameCn": "冰美式", "price": 12.0},
-        ]
-    )
+    calls: list[tuple[str, dict]] = []
+
+    def requester(url: str, payload: dict, headers: dict, timeout: float) -> dict:
+        calls.append((url, dict(payload)))
+        if url.endswith("/user/auth/login"):
+            return {"code": 200, "result": {"token": "t", "corpUUID": "c", "mobile": "138", "expire": 86400}}
+        if url.endswith("/armbot/armCafe/makeConfig/queryList"):
+            if str(payload.get("state", "1")) == "0":
+                return {
+                    "code": 200,
+                    "result": [
+                        {"id": 3126, "mcUUID": "mc_mocha", "nameCn": "季节限定摩卡", "price": 22.0, "state": 0},
+                    ],
+                }
+            return {
+                "code": 200,
+                "result": [
+                    {"id": 3124, "mcUUID": "mc_tulip", "nameCn": "郁金香拿铁", "price": 18.5, "state": 1},
+                    {"id": 3125, "mcUUID": "mc_amer", "nameCn": "冰美式", "price": 12.0, "state": 1},
+                ],
+            }
+        raise AssertionError(url)
+
     cfg = {"coffee": {"account": "u", "password": "p", "equipment_id": 12, "menu_poll_interval_s": 60.0}}
     client = CoffeeApiClient(cfg, requester=requester)
     coffee = CoffeePlugin(cfg, client=client, notify=lambda *_: None)
@@ -680,15 +699,17 @@ def test_dynamic_menu_oneof_dropdown_zero_network_io():
         # Before menu sync: no examples/oneOf yet, and get_tools() performs zero network I/O.
         tools_before = {t["name"]: t for t in bundle.get_all_tools()}
         assert "make_config_id" not in tools_before["coffee_maker"]["inputSchema"]["properties"]
-        assert "examples" not in tools_before["coffee_maker"]["inputSchema"]["properties"]["goods_name"]
-        assert "oneOf" not in tools_before["coffee_maker"]["inputSchema"]["properties"]["goods_name"]
-        assert "anyOf" not in tools_before["coffee_maker"]["inputSchema"]["properties"]["goods_name"]
-        assert "examples" not in tools_before["coffee_ops"]["inputSchema"]["properties"]["incafe_make_config_id"]
-        assert "oneOf" not in tools_before["coffee_ops"]["inputSchema"]["properties"]["incafe_make_config_id"]
-        assert "anyOf" not in tools_before["coffee_ops"]["inputSchema"]["properties"]["incafe_make_config_id"]
+        for prop in (
+            tools_before["coffee_maker"]["inputSchema"]["properties"]["goods_name"],
+            tools_before["coffee_ops"]["inputSchema"]["properties"]["goods_name"],
+            tools_before["coffee_ops"]["inputSchema"]["properties"]["incafe_make_config_id"],
+        ):
+            assert "examples" not in prop
+            assert "oneOf" not in prop
+            assert "anyOf" not in prop
         assert len(calls) == 0
 
-        # Refresh menu via coffee_menu.status.
+        # Refresh menu via coffee_menu.status (syncs on-sale + off-sale for full menu dropdown).
         st = bundle.dispatch("coffee_menu", {"action": "status"})
         assert st["count"] == 2
         calls_after_refresh = len(calls)
@@ -697,16 +718,23 @@ def test_dynamic_menu_oneof_dropdown_zero_network_io():
         tools_after = {t["name"]: t for t in bundle.get_all_tools()}
         assert len(calls) == calls_after_refresh
         name_prop = tools_after["coffee_maker"]["inputSchema"]["properties"]["goods_name"]
+        ops_name_prop = tools_after["coffee_ops"]["inputSchema"]["properties"]["goods_name"]
         try_make_prop = tools_after["coffee_ops"]["inputSchema"]["properties"]["incafe_make_config_id"]
         assert name_prop["examples"] == ["郁金香拿铁", "冰美式"]
+        assert ops_name_prop["examples"] == ["郁金香拿铁", "冰美式", "季节限定摩卡"]
         assert try_make_prop["examples"] == [3124, 3125]
         assert "anyOf" not in name_prop
+        assert "anyOf" not in ops_name_prop
         assert "anyOf" not in try_make_prop
         name_oneof = name_prop["oneOf"]
+        ops_name_oneof = ops_name_prop["oneOf"]
         try_make_oneof = try_make_prop["oneOf"]
         assert [o["const"] for o in name_oneof] == ["郁金香拿铁", "冰美式"]
+        assert [o["const"] for o in ops_name_oneof] == ["郁金香拿铁", "冰美式", "季节限定摩卡"]
         assert [o["const"] for o in try_make_oneof] == [3124, 3125]
         assert "18.5" in name_oneof[0]["title"]
+        assert "[已下架]" not in ops_name_oneof[0]["title"]
+        assert "[已下架]" in ops_name_oneof[2]["title"]
     finally:
         coffee.stop()
 
@@ -1034,7 +1062,7 @@ def test_price_overrides_config_only_and_blank_replay_safety(monkeypatch):
         raise AssertionError(url)
 
     monkeypatch.setenv("ARMCAFE_PRICE_OVERRIDES_JSON", json.dumps({"拿铁": 0.01}, ensure_ascii=False))
-    cfg = {"coffee": {"account": "u", "password": "p", "equipment_id": 12}}
+    cfg = {"coffee": {"account": "u", "password": "p", "equipment_id": 12, "ops_password": "ops_pw"}}
     client = CoffeeApiClient(cfg, requester=requester)
     coffee = CoffeePlugin(cfg, client=client, notify=lambda *_: done.set())
     coffee._order_poll_interval_s = 0.02
@@ -1061,20 +1089,31 @@ def test_price_overrides_config_only_and_blank_replay_safety(monkeypatch):
         assert created_orders[-1]["items"][0]["price"] == 12.0
         assert created_orders[-1]["items"][0]["sum"] == 24.0
 
-        # 3. LLM-callable set_price / clear_price are removed from coffee_ops.
-        with pytest.raises(ValueError, match="unsupported coffee_ops action"):
-            bundle.dispatch("coffee_ops", {"action": "set_price", "goods_name": "拿铁", "price": 0.01})
-        with pytest.raises(ValueError, match="unsupported coffee_ops action"):
-            bundle.dispatch("coffee_ops", {"action": "clear_price", "clear_all": True})
+        # 3. coffee_state.config rejects price_overrides_json.
+        with pytest.raises(ValueError, match="coffee_ops.set_price"):
+            bundle.dispatch("coffee_state", {"action": "config", "price_overrides_json": '{"拿铁": 2.5}'})
 
-        # 4. coffee_state.config updates overrides by name & numeric ID and rejects invalid inputs.
-        for bad_json in ("not-json", "[1, 2]", json.dumps({"拿铁": -1}), json.dumps({"拿铁": True}), '{"拿铁": NaN}', '{"拿铁": Infinity}'):
+        # 4. coffee_ops.set_price / clear_price require ops_password and reject invalid prices.
+        with pytest.raises(ValueError, match="需要密码"):
+            bundle.dispatch("coffee_ops", {"action": "set_price", "goods_name": "拿铁", "price": 2.5})
+        with pytest.raises(ValueError, match="密码错误"):
+            bundle.dispatch("coffee_ops", {"action": "set_price", "goods_name": "拿铁", "price": 2.5, "ops_password": "wrong"})
+        with pytest.raises(ValueError, match="需要密码"):
+            bundle.dispatch("coffee_ops", {"action": "clear_price"})
+        for bad_price in (-1, True, 0.001, 1.005, float("nan"), float("inf")):
             with pytest.raises(ValueError):
-                bundle.dispatch("coffee_state", {"action": "config", "price_overrides_json": bad_json})
+                bundle.dispatch(
+                    "coffee_ops",
+                    {"action": "set_price", "goods_name": "拿铁", "price": bad_price, "ops_password": "ops_pw"},
+                )
 
         bundle.dispatch(
-            "coffee_state",
-            {"action": "config", "price_overrides_json": json.dumps({"拿铁": 2.5, "102": 5.5}, ensure_ascii=False)},
+            "coffee_ops",
+            {"action": "set_price", "goods_name": "拿铁", "price": 2.5, "ops_password": "ops_pw"},
+        )
+        bundle.dispatch(
+            "coffee_ops",
+            {"action": "set_price", "goods_name": "102", "price": 5.5, "ops_password": "ops_pw"},
         )
         assert bundle.dispatch("coffee_ops", {"action": "prices_list"})["overrides"] == {
             "by_id": {"102": 5.5},
@@ -1082,7 +1121,7 @@ def test_price_overrides_config_only_and_blank_replay_safety(monkeypatch):
             "count": 2,
         }
 
-        # 5. Blank UI form replay preserves existing credentials, equipment_id, and price overrides.
+        # 5. Blank UI form replay preserves existing credentials, equipment_id, ops_password, and price overrides.
         bundle.dispatch(
             "coffee_state",
             {
@@ -1092,7 +1131,7 @@ def test_price_overrides_config_only_and_blank_replay_safety(monkeypatch):
                 "corp_uuid": "",
                 "wxmini_admin_token": "",
                 "equipment_id": 0,
-                "price_overrides_json": "",
+                "ops_password": "",
             },
         )
         assert client.configured is True
@@ -1106,8 +1145,12 @@ def test_price_overrides_config_only_and_blank_replay_safety(monkeypatch):
         assert created_orders[-1]["items"][0]["price"] == 5.5
         assert created_orders[-1]["items"][0]["sum"] == 11.0
 
-        # 6. Explicit "{}" clears all overrides and restores live menu prices.
-        bundle.dispatch("coffee_state", {"action": "config", "price_overrides_json": "{}"})
+        # 6. clear_price with goods_name removes one entry; empty goods_name clears all overrides.
+        res_one = bundle.dispatch("coffee_ops", {"action": "clear_price", "goods_name": "102", "ops_password": "ops_pw"})
+        assert res_one["removed"] is True
+        assert res_one["overrides"]["count"] == 1
+        res_all = bundle.dispatch("coffee_ops", {"action": "clear_price", "ops_password": "ops_pw"})
+        assert res_all["cleared"] == "all"
         assert bundle.dispatch("coffee_ops", {"action": "prices_list"})["overrides"]["count"] == 0
 
         done.clear()
@@ -1458,8 +1501,8 @@ def test_ops_password_fail_closed_and_blank_replay_safety(monkeypatch):
     coffee = CoffeePlugin(cfg, client=client, notify=lambda *_: None)
     bundle = DriverBundle([coffee])
     try:
-        # Default ops_password is "123456" (aligned with controlled_spatial); missing/wrong still rejected.
-        assert bundle.dispatch("coffee_ops", {"action": "info"})["ops_password_configured"] is True
+        # Fail-closed when ops_password is not configured (even "123456" is rejected).
+        assert bundle.dispatch("coffee_ops", {"action": "info"})["ops_password_configured"] is False
         for args in (
             {"action": "operate", "operation": "poweroff"},
             {"action": "zero_init"},
@@ -1467,16 +1510,19 @@ def test_ops_password_fail_closed_and_blank_replay_safety(monkeypatch):
             {"action": "order_refund", "order_uuid": "o1", "otd_uuid": "t1"},
             {"action": "material_delete", "material_id": 1},
             {"action": "print_image_delete", "image_id": 1},
+            {"action": "set_price", "goods_name": "拿铁", "price": 1.0},
+            {"action": "clear_price"},
         ):
-            with pytest.raises(ValueError, match="需要密码"):
+            with pytest.raises(ValueError, match="未配置运维密码"):
                 bundle.dispatch("coffee_ops", args)
-            with pytest.raises(ValueError, match="密码错误"):
-                bundle.dispatch("coffee_ops", {**args, "ops_password": "anything"})
-        coffee.verify_ops_password("123456", "zero_init")
+            with pytest.raises(ValueError, match="未配置运维密码"):
+                bundle.dispatch("coffee_ops", {**args, "ops_password": "123456"})
 
-        # Configure custom ops_password via coffee_state.config (overrides default).
+        # Configure custom ops_password via coffee_state.config.
         bundle.dispatch("coffee_state", {"action": "config", "ops_password": "sec_99"})
         assert bundle.dispatch("coffee_ops", {"action": "info"})["ops_password_configured"] is True
+        with pytest.raises(ValueError, match="需要密码"):
+            coffee.verify_ops_password("", "zero_init")
         with pytest.raises(ValueError, match="密码错误"):
             coffee.verify_ops_password("123456", "zero_init")
         coffee.verify_ops_password("sec_99", "zero_init")
@@ -1710,8 +1756,11 @@ def test_make_fails_closed_when_menu_item_missing_price():
         assert created_orders == []
         assert coffee._order_in_progress is False
 
-        # Explicit price_overrides_json via config allows ordering at the configured price.
-        bundle.dispatch("coffee_state", {"action": "config", "price_overrides_json": '{"无价拿铁": 15.5}'})
+        # Explicit coffee_ops.set_price (with ops_password) allows ordering at the configured price.
+        bundle.dispatch(
+            "coffee_ops",
+            {"action": "set_price", "goods_name": "无价拿铁", "price": 15.5, "ops_password": "ops_pw"},
+        )
         res = bundle.dispatch("coffee_maker", {"action": "make", "goods_name": "无价拿铁"})
         coffee.response_sent(res["action_id"])
         assert done.wait(timeout=2.0)
