@@ -40,12 +40,18 @@ class DeploymentTests(unittest.TestCase):
         self.assertEqual("42", env["ROS_DOMAIN_ID"])
         self.assertEqual("lynx_m20", env["ROS_NAMESPACE"])
         self.assertIn("M20_MODEL_VARIANT", svc["environment"])
-        self.assertEqual("standard", yaml.safe_load((DRIVER / "config.yaml").read_text(encoding="utf-8"))["model_variant"])
+        config = yaml.safe_load((DRIVER / "config.yaml").read_text(encoding="utf-8"))
+        self.assertEqual("standard", config["model_variant"])
+        directory = config["vision_capture"]["output_dir"]
+        self.assertIn(f"{directory}:{directory}", svc["volumes"])
         self.assertIn("/opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro", svc["volumes"])
         self.assertEqual(env["FASTRTPS_DEFAULT_PROFILES_FILE"], env["M20_CORE_FASTDDS_PROFILE"])
         self.assertEqual("always", svc["restart"])
         self.assertEqual("local", svc["logging"]["driver"])
         dockerfile = (DRIVER / "Dockerfile").read_text()
+        self.assertIn("vision_capture.py", dockerfile)
+        self.assertIn("libx264", dockerfile)
+        self.assertIn("ffprobe -version", dockerfile)
         self.assertIn("domain_bridge.py", dockerfile)
         self.assertIn("fastdds-robot.xml.in", dockerfile)
         self.assertIn("battery_plugin.py", dockerfile)
@@ -120,6 +126,7 @@ class DeploymentTests(unittest.TestCase):
 class RuntimeIntegrationTests(unittest.TestCase):
     def test_factory_retains_manifest_and_pro_capabilities(self):
         from common.vendor_runtime import DriverBundle
+        from deep_robotics.lynx_m20.vision_capture import M20VisionCapturePlugin
 
         config = yaml.safe_load((DRIVER / "config.yaml").read_text(encoding="utf-8"))
         manifest = yaml.safe_load((DRIVER / "driver.yaml").read_text(encoding="utf-8"))
@@ -155,6 +162,10 @@ class RuntimeIntegrationTests(unittest.TestCase):
                                                 for call in core.method_calls[:-1]))
                         self.assertTrue(any(call[0] == "create_publisher" for call in core.method_calls[:-1]))
                         self.assertEqual("/lynx_m20/lynx_m20/motion_info", nodes.streams["motion_info"]["topic"])
+                        recorder = next(p for p in plugins if isinstance(p, M20VisionCapturePlugin))
+                        front = DriverBundle(plugins).dispatch("camera_front", {})
+                        self.assertEqual(f"rtsp://{native.host}:8554/video1", recorder.front_url)
+                        self.assertEqual(front.get("source_url", front.get("url")), recorder.front_url)
                         # Exercise every actually registered Card for each model,
                         # not just representative fake state-stream names.
                         bundle = DriverBundle(plugins)

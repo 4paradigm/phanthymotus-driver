@@ -815,6 +815,8 @@ class M20ProNavigationPlugin:
 
 
 def build_plugins(config, namespace, ros2):
+    from deep_robotics.lynx_m20.vision_capture import M20VisionCapturePlugin
+
     config = dict(config)
     config["model_variant"] = resolve_model_variant(config)
     nodes = M20Nodes(config, namespace, ros2)
@@ -827,6 +829,9 @@ def build_plugins(config, namespace, ros2):
             battery = M20BatteryPlugin(nodes, config, namespace)
             battery.prepare_publisher()
             plugins.append(battery)
+        # The camera card may publish a JPEG topic. Record from the original H.265 feed.
+        front_url = f"rtsp://{nodes.native.host}:8554/video1"
+        plugins.append(M20VisionCapturePlugin(front_url, config.get("vision_capture", {})))
         nodes.core.start()
         ros2.executor_robot.add_node(nodes.robot)
     except BaseException:
