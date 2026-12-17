@@ -165,20 +165,16 @@ class RuntimeIntegrationTests(unittest.TestCase):
                                 if card["type"] == "resource":
                                     self.assertIn("urdf", bundle.dispatch(name, {}))
                                     continue
-                                if name == "joints":
-                                    outputs = [
-                                        {"topic": "/lynx_m20/lynx_m20/joints", "format": "data/json"},
-                                        {"topic": "/lynx_m20/lynx_m20/state/joints", "format": "sensor/skeleton"},
-                                    ]
-                                    self.assertEqual(outputs, card["topic_out"])
-                                    for action in ("info", "start"):
-                                        self.assertEqual(outputs, bundle.dispatch(name, {"action": action})["topic_out"])
-                                    reply = bundle.dispatch(name, {"action": "read"})
-                                    self.assertEqual(outputs[0], {k: reply[k] for k in ("topic", "format")})
                                 with self.subTest(card=name):
                                     self.assertEqual("ready", bundle.dispatch(name, {"action": "info"})["state"])
                                     start = "running" if card["type"] == "sensor" else "ready"
-                                    self.assertEqual(start, bundle.dispatch(name, {"action": "start"})["state"])
+                                    started = bundle.dispatch(name, {"action": "start"})
+                                    self.assertEqual(start, started["state"])
+                                    if name == "joints":
+                                        ports = [{"topic": "/lynx_m20/lynx_m20/joints", "format": "data/json"},
+                                                 {"topic": "/lynx_m20/lynx_m20/state/joints", "format": "sensor/skeleton"}]
+                                        self.assertEqual(ports, card["topic_out"])
+                                        self.assertEqual(ports, started["topic_out"])
                                     self.assertEqual("idle", bundle.dispatch(name, {"action": "stop"})["state"])
                             safe_stop.assert_called_once_with(reason="command")
                         native.request.assert_not_called()
