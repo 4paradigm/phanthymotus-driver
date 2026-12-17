@@ -122,6 +122,16 @@ class TestContract(unittest.TestCase):
 
 
 class TestMotion(unittest.TestCase):
+    def test_straight_move_finishes_after_one_settle_within_both_tolerances(self):
+        initial = dict(x=0., y=0., yaw=0., odom_yaw=0.)
+        target = dict(x=.3, y=0., yaw=0.)
+        controller = RelativeController(initial, target, .2, .5, 0.)
+        pose = dict(x=.242, y=0., yaw=math.radians(3.22),
+                    speed=0., angular_speed=0., odom_stamp=4.25)
+        self.assertEqual(controller.step(pose, 4.25), ((0., 0., 0.), False))
+        pose["odom_stamp"] = 4.75
+        self.assertEqual(controller.step(pose, 4.75), ((0., 0., 0.), True))
+
     def run_move(self, args):
         plugin, sim, events = make()
         result = plugin.dispatch("move", args)
@@ -354,6 +364,7 @@ class TestMainWiring(unittest.TestCase):
         self.assertTrue(plugin.faulted)
         self.assertEqual(events[0][1], "error")
         self.assertEqual(events[0][2]["safety_reason"], "remote_control_lost")
+        self.assertEqual(events[0][2]["remote_controller_status"], "unavailable")
         self.assertFalse(events[0][2]["stop_confirmed_by_feedback"])
         self.assertEqual(len(sim.sent), 1)
 
