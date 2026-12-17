@@ -73,9 +73,13 @@ class MicCard:
             QoSProfile(depth=10, reliability=ReliabilityPolicy.BEST_EFFORT),
         )
 
+        block_stamp = None
+
         def publish(pcm):
+            nonlocal block_stamp
             message = AudioChunk()
-            message.header.stamp = node.get_clock().now().to_msg()
+            block_stamp = node.get_clock().now().to_msg()
+            message.header.stamp = block_stamp
             message.format = PCM_FORMAT
             message.data = list(pcm)
             publisher.publish(message)
@@ -92,8 +96,11 @@ class MicCard:
                 String, topic, QoSProfile(depth=10, reliability=ReliabilityPolicy.BEST_EFFORT))
 
             def publish_reference(level):
+                # _read publishes both streams in one critical section.
+                stamp = block_stamp if block_stamp is not None else node.get_clock().now().to_msg()
                 reference.publish(String(data=json.dumps({
-                    "schema": "motus.playback_level/1", "timestamp": time.time(), "rms_s16": level})))
+                    "schema": "motus.playback_level/1", "unit": "s16",
+                    "timestamp": stamp.sec + stamp.nanosec * 1e-9, "rms_s16": level})))
 
             card.publish_reference = publish_reference
             card.topic_out.append({"topic": topic, "format": "data/json"})

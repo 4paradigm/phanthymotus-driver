@@ -1548,6 +1548,8 @@ Each hook entry maps a `hook_id` to an action + params that will be called direc
 
 | Hook ID | Fired When | Typical Binding |
 |---------|-----------|-----------------|
+| `on_speaking` | Opt-in AV speech dispatch, not playback completion | Screen only, never motion |
+| `on_idle` | Turn or tracked speech ends | Reset screen |
 | `on_hearing` | ASR detects voice activity | LED blink / pause TTS |
 | `on_kws_wakeup` | Wake word detected | LED solid / chime |
 | `on_thinking` | LLM turn starts | LED breathe animation |
@@ -2484,3 +2486,15 @@ Checklist before you call it done:
 - [ ] the spec module is listed in the bundle's Dockerfile `COPY` lines
       (`tests/test_dockerfile_copies.py` checks this)
 - [ ] a unit test calls `parse()` on every declaration the driver can emit
+
+### Optional AV data/json contracts
+
+Both use std_msgs/String JSON and synchronized Unix seconds (ROS system clock).
+`motus.playback_level/1` carries schema, timestamp, unit `s16` and rms_s16
+(0–32768 inclusive, combined RMS of channels 1 and 2 of one Q1 block of 512
+frames, no gain). The timestamp is the paired PCM header time. Optional, off
+by default. The receiver accepts an omitted unit as s16 for earlier producers.
+`motus.visible_speaker/1` carries schema, timestamp, track_epoch, audio, reference,
+reason and target. A speaking result has a positive anonymous integer target and
+normalized horizontal x in [0,1], otherwise target is null. Track IDs are local
+to an epoch. See 4paradigm/phanthymotus#521. Land the microphone producer first.

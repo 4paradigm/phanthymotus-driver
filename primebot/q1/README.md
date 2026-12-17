@@ -269,8 +269,8 @@ start the microphone.
 
 Set `mic.publish_playback_level: true` to append a `data/json` output at
 `/<namespace>/mic/playback_level`. Each 512-sample block carries
-`{"schema":"motus.playback_level/1","timestamp":...,"rms_s16":...}`
-with Unix seconds at publication and RMS over both hardware loopback channels
+`{"schema":"motus.playback_level/1","timestamp":...,"unit":"s16","rms_s16":...}`
+with the same ROS-clock timestamp as the associated PCM block and RMS over both hardware loopback channels
 in signed 16-bit sample units. The first PCM port is unchanged. This optional
 sensor output contains no playback audio and makes no speech or motion decisions.
 
@@ -364,13 +364,17 @@ This branch integrates the joints work from #687 and expression work from #688 f
 
 `expression` uses a spawned, long-lived `aimdk_msgs/srv/PlayEmotion` client. Emotion names in the tool schema are English (`calm`, `happy`, `cute`, ...); only these names are accepted. `reset` requests calm. A synchronous `accepted` response only confirms service admission. No animation-finished event or `x-completion` is advertised. Override `Q1_EXPRESSION_SERVICE` only when a compatible vendor gateway is available.
 
-### Speech-accompanying expression and gesture hooks
-
-- `expression` registers standard screen-only lifecycle hooks (`on_kws_wakeup`/`on_hearing` → `listening`, `on_thinking` → `thinking`, `on_speaking` → `speaking`, `on_idle` → `reset`/`calm`, `on_error` → `confused`). These affect only the face screen and never actuate body joints.
-- `preset_postures` keeps automatic speech gestures **disabled by default** (`preset_postures.speak_gesture_enabled: false` in `config.yaml`). When an operator explicitly sets `speak_gesture_enabled: true` in a clear standing area, the card registers `on_speak_gesture` (whitelisted to `speak_a`, `speak_b`, `speak_c` only) and `on_interrupt_speak` (`stop_motion`). Core invokes `on_speak_gesture` with `barrier_aware=True` only when `BODY` resources (including `base`) are idle, and Q1's standing/non-moving guard still gates every execution.
-
 The Dockerfile reuses the same generated vendor message workspace for all cards and keeps the upstream motion message additions. SDK workers select a direct-wired DDS profile from `Q1_ROBOT_IP`; the Core process keeps the fixed loopback DDS profile. The model bind mount is read-only.
 
 Building this branch does not update any running robot container.
 
 The Dockerfile keeps upstream's `ros-base:latest` reference and adds no new base image or ROS 2 package dependency for joints.
+
+### Optional screen feedback
+
+Set `expression.lifecycle_hooks: true` to opt in to screen-only feedback (default off).
+Wake and hearing display listening, thinking and speaking use the corresponding
+screen states, idle resets the face and errors display confused. Speaking signals
+dispatch, not confirmed playback. No TTS hook starts or stops body motion.
+Manual speak_a/b/c still require per-action confirmation and may leave the robot
+in whole-body control. The next walk must prepare walking mode.

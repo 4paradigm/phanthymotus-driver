@@ -117,7 +117,10 @@ def expression_worker(domain, channel, stopping):
 class ExpressionCard:
     PREFIX = "expression"
 
-    def __init__(self, robot_domain):
+    lifecycle_hooks = False
+
+    def __init__(self, robot_domain, *, lifecycle_hooks=False):
+        self.lifecycle_hooks = lifecycle_hooks is True
         ctx = multiprocessing.get_context("spawn")
         self.channel, child = ctx.Pipe()
         self.child = child
@@ -138,7 +141,8 @@ class ExpressionCard:
                                 "reset": ([], "播放平静表情一次，不是硬件复位")},
                                {"emotion": {"type": "string", "enum": list(EMOTIONS),
                                             "description": "内置表情名称；状态类表情仅改变显示，不启动对应功能"}})
-        schema["x-hooks"] = {k: {"action": v["action"], "params": dict(v["params"])}
+        if self.lifecycle_hooks:
+            schema["x-hooks"] = {k: {"action": v["action"], "params": dict(v["params"])}
                              for k, v in LIFECYCLE_HOOKS.items()}
         return tool(self.PREFIX, "actuator",
                     "Q1 内置屏幕表情。播放一次或恢复平静，不驱动身体；支持系统对话生命周期 hook 联动。",

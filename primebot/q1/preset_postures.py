@@ -54,8 +54,6 @@ MOTIONS = {
     "explosive_gunfire": ("EXPLOSIVE_GUNFIRE", "爆裂节拍"),
     "xinbaodao": ("XINBAODAO", "新宝岛"),
 }
-# Only mild standing upper-body speech gestures may be paired with opt-in speech hooks.
-SPEAK_GESTURES = ("speak_a", "speak_b", "speak_c")
 STANDING_MODES = {1002, 1005, 1012}
 MIMIC_MODES = {1003, 1018}
 BASIC_POSTURES = {
@@ -355,14 +353,9 @@ class PresetPosturesCard:
     PREFIX = "preset_postures"
     _notify = staticmethod(acp_notify)
 
-    def __init__(self, link, config=None):
+    def __init__(self, link):
         self.link = link
         self.link.on_done = self._motion_done
-        cfg = config if isinstance(config, dict) else {}
-        gesture = cfg.get("speak_gesture", "speak_a")
-        self._speak_gesture = (gesture if cfg.get("speak_gesture_enabled") is True
-                               and isinstance(gesture, str) and gesture in SPEAK_GESTURES
-                               else None)
         self._lock = threading.Lock()
         self._enabled = True
         self._last = None
@@ -395,12 +388,8 @@ class PresetPosturesCard:
         }]
         schema["x-completion"] = {"actions": movement_actions, "timeout": max(TRACK_TIMEOUT_S.values()) + 10}
         schema["x-resource"] = BODY
-        hooks = {"on_interrupt_motion": {"action": "stop_motion"},
-                 "on_interrupt_all": {"action": "stop_motion"}}
-        if self._speak_gesture is not None:
-            hooks["on_interrupt_speak"] = {"action": "stop_motion"}
-            hooks["on_speak_gesture"] = {"action": self._speak_gesture, "params": {"confirm": True}}
-        schema["x-hooks"] = hooks
+        schema["x-hooks"] = {"on_interrupt_motion": {"action": "stop_motion"},
+                             "on_interrupt_all": {"action": "stop_motion"}}
         schema["properties"]["action"]["description"] = "；".join(
             f"{name}={label}" for name, (_, label) in {**BASIC_POSTURES, **PRESETS, **MOTIONS}.items()
         ) + "；stop_motion=打断当前动作；status=状态查询"

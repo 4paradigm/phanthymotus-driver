@@ -107,6 +107,8 @@ class ExpressionContracts(unittest.TestCase):
 
     def test_lifecycle_hooks_map_to_valid_screen_emotions_only(self):
         card = self.card()
+        self.assertNotIn("x-hooks", card.get_tool()["inputSchema"])
+        card.lifecycle_hooks = True
         hooks = card.get_tool()["inputSchema"]["x-hooks"]
         self.assertEqual(hooks, {
             "on_kws_wakeup": {"action": "play", "params": {"emotion": "listening"}},

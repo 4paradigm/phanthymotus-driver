@@ -42,11 +42,16 @@ class MicTest(unittest.TestCase):
                 self.assertEqual(len(ports), 1 + enabled)
                 if enabled:
                     self.assertEqual(ports[1]["topic"], "/q1/mic/playback_level")
+                    clock = node.get_clock.return_value.now
+                    clock.return_value.to_msg.return_value = SimpleNamespace(sec=123, nanosec=500000000)
+                    card.publish(bytes(1024))
                     card.publish_reference(23)
+                    clock.assert_called_once()
                     msg = node.create_publisher.return_value.publish.call_args.args[0]
                     payload = json.loads(msg.data)
                     self.assertEqual(payload["schema"], "motus.playback_level/1")
-                    self.assertIsInstance(payload["timestamp"], float)
+                    self.assertEqual(payload["timestamp"], 123.5)
+                    self.assertEqual(payload["unit"], "s16")
                     self.assertEqual(payload["rms_s16"], 23)
 
     def test_playback_level_uses_only_loopback_channels(self):
