@@ -35,6 +35,10 @@ from deep_robotics.s10_pro.vision_capture import (  # noqa: E402
     ACTIONS, LANE, OWNER, S10VisionCapturePlugin)
 
 
+def _ours(owner):
+    return owner.startswith(OWNER + ":")
+
+
 def _jpeg(width=640, height=360, fill=b"\x00" * 32):
     """Smallest byte string the card treats as a JPEG with a size header."""
     sof = b"\xff\xc0" + struct.pack(">HBHHB", 11, 8, height, width, 1) + b"\x01\x11\x00"
@@ -80,6 +84,7 @@ class FakeNodes:
         self.camera_undistortion = FakeUndistortion()
         self.owners = set()
         self.events = []
+        self.pull_stops = 0
         self.frame = None
         self.clock = clock
 
@@ -89,13 +94,19 @@ class FakeNodes:
     def set_frame(self, data, age=0.0):
         self.frame = (self.camera_undistortion.value, self.clock() - age, data)
 
+    # Same semantics as S10Nodes: owners are a set per lane, and the RTSP pull
+    # stops (and the cached front frame is dropped) once the set is empty.
     def acquire_camera(self, lane, owner="card"):
         self.events.append(("acquire", lane, owner))
         self.owners.add((lane, owner))
 
     def release_camera(self, lane, owner="card"):
         self.events.append(("release", lane, owner))
+        if (lane, owner) not in self.owners:
+            return
         self.owners.discard((lane, owner))
+        if not self.camera_active(lane):
+            self.pull_stops += 1
 
     def camera_active(self, lane):
         return any(item[0] == lane for item in self.owners)
@@ -233,7 +244,9 @@ def test_capture_photo_saves_the_fresh_front_frame(tmp_path):
     assert path.read_bytes() == _jpeg()
     assert (result["image_width"], result["image_height"]) == (640, 360)
     assert result["camera"] == "camera_front"
-    assert nodes.events == [("acquire", LANE, OWNER), ("release", LANE, OWNER)]
+    (kind1, lane1, owner1), (kind2, lane2, owner2) = nodes.events
+    assert (kind1, lane1, kind2, lane2) == ("acquire", LANE, "release", LANE)
+    assert owner1 == owner2 and _ours(owner1)
     assert plugin.dispatch("capture_photo", {"image_name": "gauge_1"})["code"] == "FILE_EXISTS"
 
 
@@ -338,12 +351,18 @@ class _Feeder:
             thread.join(1)
 
     def _video(self):
+        # Like the real lane: frames flow only while someone holds the pull,
+        # and each published frame also refreshes front_camera_frame().
         start = time.monotonic()
         index = 0
         while not self.stop.wait(1 / 15):
             if self.stop_video_after_s and time.monotonic() - start > self.stop_video_after_s:
                 continue
-            self.nodes.publish("camera_front", self.frames[index % len(self.frames)])
+            if not self.nodes.camera_active("camera_front"):
+                continue
+            frame = self.frames[index % len(self.frames)]
+            self.nodes.set_frame(frame)
+            self.nodes.publish("camera_front", frame)
             index += 1
 
     def _audio(self):
@@ -394,6 +413,30 @@ def test_record_video_with_mic_produces_h264_and_aac(tmp_path, monkeypatch):
     assert result["channel_reply_path"].endswith("videos/" + path.name)
     assert not nodes.owners and nodes.bridge._taps == {}
     assert [e[0] for e in nodes.events] == ["acquire", "release"]
+    assert _ours(nodes.events[0][2]) and nodes.pull_stops == 1
+
+
+@needs_ffmpeg
+def test_photo_during_recording_keeps_the_recording_pull(tmp_path, monkeypatch):
+    """A photo must not release the recording's hold on the front lane."""
+    _short(monkeypatch, 3)
+    nodes = FakeNodes()
+    plugin, notified = _plugin(tmp_path, nodes)
+    frames = [_real_jpeg(i) for i in range(3)]
+    with _Feeder(nodes, audio=False, frames=frames):
+        admitted = plugin.dispatch("record_video", {"include_audio": False})
+        plugin.response_sent(admitted["action_id"])
+        assert _wait(lambda: nodes.camera_active(LANE), 5)
+        time.sleep(0.5)
+        photo = plugin.dispatch("capture_photo", {"image_name": "mid_take"})
+        assert photo["ok"], photo
+        assert nodes.camera_active(LANE) and nodes.pull_stops == 0
+        assert _wait(lambda: notified)
+    _, status, result = notified[0]
+    assert status == "completed", result
+    owners = {owner for _kind, _lane, owner in nodes.events}
+    assert len(owners) == 2 and all(_ours(owner) for owner in owners)
+    assert nodes.pull_stops == 1 and not nodes.owners
 
 
 @needs_ffmpeg

@@ -10,9 +10,11 @@ instead of opening a second RTSP connection:
 * videos tap the bridge lanes ``camera_front`` and ``mic_audio`` in-process
   (``av_recording.py``), keeping the publisher's header stamps.
 
-Both hold the front lane with ``acquire_camera(..., owner="vision_capture")``
-while they run, so a capture works with no canvas preview open and never stops
-one that is.
+Both hold the front lane through ``acquire_camera`` while they run, so a
+capture works with no canvas preview open and never stops one that is. Each
+acquisition uses its own owner token (``vision_capture:<id>``): ``S10Nodes``
+keeps owners in a set, so a shared name would let a photo taken during a
+recording release the recording's hold and stop the RTSP pull.
 
 The microphone card owns ``arecord``; this card never starts it. With
 ``include_audio`` (the default) a take carries an audio track only when the mic
@@ -32,6 +34,7 @@ import sys
 import time
 from array import array
 from pathlib import Path
+from uuid import uuid4
 
 from common import snapshot_archive as sa
 
@@ -48,8 +51,8 @@ OWNER = NAME
 # The front lane republishes at up to 15 fps; a frame older than this means the
 # pull stalled, and an archive must not pass an old picture off as "now".
 DEFAULT_MAX_FRAME_AGE_S = 2.0
-# Cold start: RTSP connect + first decoded keyframe. Measured on the robot in
-# M1; until then the same 5 s budget as the recorder's start timeout.
+# Cold start: RTSP connect + first decoded keyframe. An estimate, not yet
+# measured on the robot; the same 5 s budget as the recorder's start timeout.
 DEFAULT_FRAME_WAIT_S = 5.0
 DEFAULT_RECORD_DURATION_S = 10
 DEFAULT_INCLUDE_AUDIO = True
@@ -80,6 +83,11 @@ PROPERTIES = {
     "include_audio": {"type": "boolean", "default": True,
                       "description": "true 时若麦克风卡正在采集则带音轨，否则录无声视频并在回执说明；false 只录视频。"},
 }
+
+
+def _owner_token():
+    """A camera owner name unique to one photo or one recording."""
+    return f"{OWNER}:{uuid4().hex[:12]}"
 
 
 class _FrontFrames:
@@ -122,9 +130,10 @@ class _FrontFrames:
         acquire = getattr(self._nodes, "acquire_camera", None)
         release = getattr(self._nodes, "release_camera", None)
         held = False
+        owner = _owner_token()
         try:
             if acquire is not None:
-                acquire(LANE, OWNER)
+                acquire(LANE, owner)
                 held = True
             deadline = self._clock() + self._wait_s
             while True:
@@ -139,7 +148,7 @@ class _FrontFrames:
                 self._sleep(0.05)
         finally:
             if held and release is not None:
-                release(LANE, OWNER)
+                release(LANE, owner)
 
     def frame_info(self):
         active = getattr(self._nodes, "camera_active", None)
@@ -291,12 +300,13 @@ class S10VisionCapturePlugin:
         else:
             audio_meta = {"audio_source": "none", "audio_state": "disabled"}
         nodes = self._nodes
+        owner = _owner_token()
         host = module.RecordingHost(
             output_dir=self._output_dir,
             add_tap=bridge.add_tap, remove_tap=bridge.remove_tap,
-            acquire_camera=(lambda: nodes.acquire_camera(LANE, OWNER))
+            acquire_camera=(lambda: nodes.acquire_camera(LANE, owner))
             if hasattr(nodes, "acquire_camera") else None,
-            release_camera=(lambda: nodes.release_camera(LANE, OWNER))
+            release_camera=(lambda: nodes.release_camera(LANE, owner))
             if hasattr(nodes, "release_camera") else None,
             start_timeout_s=self._frame_wait_s)
         result = module.record_av(host, session, collect_audio=collect_audio, audio_meta=audio_meta)
