@@ -49,20 +49,21 @@ def capture(monkeypatch):
     raw = state.raw = NS(color=b'BGR', depth=b'\x01\x00\x02\x00')
 
     class PreviewWorker(device._CameraPreviewWorker):
-        def __init__(self, *args, **kwargs):
-            super().__init__(*args, **kwargs)
-            state.preview_worker = self
+        def __init__(self, *args, publish, **kwargs):
+            self.published = Event()
+
+            def record(result, diagnostics):
+                publish(result, diagnostics)
+                self.published.set()
+
+            super().__init__(*args, publish=record, **kwargs)
 
         def submit(self, *args, **kwargs):
-            result = super().submit(*args, **kwargs)
+            self.published.clear()
+            super().submit(*args, **kwargs)
             if state.wait_preview:
-                # Keep per-frame assertions deterministic while exercising the
-                # real worker, including failures that produce no preview.
-                with self._condition:
-                    assert self._condition.wait_for(
-                        lambda: not self._busy and self._pending is None, timeout=2), (
-                            'preview worker did not finish the simulated frame')
-            return result
+                # The callback also reports processing failures with no JPEG.
+                assert self.published.wait(2), 'preview worker did not finish the simulated frame'
 
     monkeypatch.setattr(device, '_CameraPreviewWorker', PreviewWorker)
 
@@ -668,10 +669,10 @@ def test_camera_routes_d435i_optical_gyro_and_real_intrinsics(capture, monkeypat
     monkeypatch.delenv('BUMI_VISUAL_ODOMETRY', raising=False)
     created, received, processed, order = [], [], [], []
     state.frame_limit = 2
-    calibration = dict(camera_to_body=[0, 0, 0, 1], imu_time_offset_s=0.01, imu_calibrated=True)
+    config = dict(imu_time_offset_s=0.01)
 
     class CameraStabilizer(_PreviewStabilizer):
-        status = {'mode': 'rgbd_imu', 'imu_calibrated': True}
+        status = {'mode': 'rgbd_imu'}
 
         def __init__(self, intr, **kwargs):
             created.append((intr, kwargs))
@@ -679,9 +680,6 @@ def test_camera_routes_d435i_optical_gyro_and_real_intrinsics(capture, monkeypat
         def add_camera_imu(self, samples):
             received.append(samples)
             order.append('gyro')
-
-        def add_imu(self, data):
-            pytest.fail('the camera must not receive controller IMU samples')
 
         def process(self, color, depth, stamp, *, capture_stamp, imu_stamp=None):
             processed.append(capture_stamp)
@@ -694,9 +692,9 @@ def test_camera_routes_d435i_optical_gyro_and_real_intrinsics(capture, monkeypat
 
     state.before_frame = before_frame
     monkeypatch.setitem(sys.modules, 'camera_stabilization', NS(CameraStabilizer=CameraStabilizer))
-    device._camera_subprocess('robot', True, calibration)
+    device._camera_subprocess('robot', True, config)
     assert created[0][0]['fx'] == 600. and created[0][0]['width'] == 640
-    assert created[0][1] == calibration
+    assert created[0][1] == config
     assert received == [[dict(stamp_ns=1_010_000_000, angular_vel=[.1, -.2, .3])],
                         [dict(stamp_ns=1_020_000_000, angular_vel=[.1, -.2, .3])]]
     assert order == ['gyro', 'image', 'gyro', 'image']
@@ -946,7 +944,7 @@ def test_exposure_dropouts_reset_only_imu_and_keep_visual_time_and_raw_media(cap
 def test_camera_info_reports_worker_mode_and_off_switch(capture, monkeypatch):
     device, _ = capture
     plugin = device.CameraPlugin({'stabilize': True}, 'robot', NS(add_node=lambda node: None))
-    mode = {'mode': 'rgbd_imu', 'imu_calibrated': False}
+    mode = {'mode': 'rgbd_imu', 'imu_frame': 'used'}
     line = ('[camera_subprocess] STABILIZATION '+json.dumps(mode)).encode()
     monkeypatch.setattr(device.subprocess, 'Popen', lambda *args, **kwargs: NS(stdout=[line]))
     monkeypatch.setattr(device.threading, 'Thread', lambda target, **kwargs: NS(start=target))
@@ -1180,89 +1178,62 @@ def test_invalid_raw_rate_falls_back_to_the_documented_default(capture, monkeypa
     assert len(seen) == 1 and abs(seen[0]-0.1) < 1e-9
 
 
-@pytest.mark.parametrize('reset_kind', ['reset_visual', 'reset_imu'])
-def test_preview_worker_keeps_latest_frame_and_accumulates_bounded_gyro_and_reset(capture, reset_kind):
-    device, state = capture
-    state.wait_preview = False
-    entered, release = Event(), Event()
-    processed = []
+@pytest.fixture
+def preview_worker(monkeypatch):
+    return _load_device(monkeypatch)._CameraPreviewWorker
+
+
+@pytest.mark.parametrize('reset_kind', ['reset_visual', 'reset_imu', 'toggle'])
+def test_preview_worker_publishes_latest_frame_and_preserves_reset(preview_worker, reset_kind):
+    entered, release, done = Event(), Event(), Event()
+    processed, published = [], []
 
     def process(frame, samples, reset_visual, reset_imu):
         processed.append((frame, samples, reset_visual, reset_imu))
         if frame == 'running':
             entered.set()
-            assert release.wait(2), 'test did not release the running preview'
+            assert release.wait(2)
         return frame
 
-    worker = device._CameraPreviewWorker(process)
+    def publish(result, stats):
+        published.append((result, stats))
+        if result == 'latest':
+            done.set()
+
+    worker = preview_worker(process, publish=publish, passthrough=lambda frame: frame)
     try:
         worker.submit('running', [0])
         assert entered.wait(1)
-        worker.submit('replaced', list(range(300)), **{reset_kind: True})
+        if reset_kind == 'toggle':
+            worker.submit('replaced', [1])
+            worker.set_enabled(False)
+            worker.submit('disabled', [2])
+            worker.set_enabled(True)
+        else:
+            worker.submit('replaced', list(range(300)), **{reset_kind: True})
         worker.submit('latest', [300, 301])
-        with worker._condition:
-            assert worker._pending == 'latest'
-            assert len(worker._samples) == 256
         release.set()
-        with worker._condition:
-            assert worker._condition.wait_for(
-                lambda: not worker._busy and worker._pending is None, timeout=2)
+        assert done.wait(2)
         assert [item[0] for item in processed] == ['running', 'latest']
-        assert processed[1][1] == list(range(46, 302))
-        assert processed[1][2:] == (reset_kind == 'reset_visual', True)
-        assert worker.take_result() == 'latest'
-        assert worker.take_result() is None
+        expected = [300, 301] if reset_kind == 'toggle' else list(range(46, 302))
+        assert processed[-1][1:] == (expected, reset_kind != 'reset_imu', True)
+        # An IMU-only reset preserves the running visual result. A switch
+        # or visual reset invalidates it even if the next frame is replaced.
+        frames = [frame for frame, _ in published]
+        assert frames == (['running', 'latest'] if reset_kind == 'reset_imu' else ['latest'])
+        stats = published[-1][1]
+        assert stats['preview_submitted_frames'] == (4 if reset_kind == 'toggle' else 3)
+        assert stats['preview_processed_frames'] == 2
+        assert stats['preview_dropped_frames'] == (2 if reset_kind == 'toggle' else 1)
+        assert stats['preview_stale_results'] == (0 if reset_kind == 'reset_imu' else 1)
     finally:
         release.set()
         worker.close()
 
 
-def test_preview_worker_disable_reenable_discards_old_inflight_result(capture):
-    device, state = capture
-    state.wait_preview = False
-    old_entered, old_release, new_entered, new_release = Event(), Event(), Event(), Event()
-    processed = []
-
-    def process(frame, samples, reset_visual, reset_imu):
-        processed.append((frame, samples, reset_visual, reset_imu))
-        entered, release = ((old_entered, old_release) if frame == 'old'
-                            else (new_entered, new_release))
-        entered.set()
-        assert release.wait(2), 'test did not release preview processing'
-        return frame
-
-    worker = device._CameraPreviewWorker(process)
-    try:
-        worker.submit('old', [1])
-        assert old_entered.wait(1)
-        worker.submit('stale_pending', [2])
-        worker.set_enabled(False)
-        worker.submit('disabled', [3])
-        assert worker.take_result() is None
-        worker.set_enabled(True)
-        worker.submit('new', [4])
-        old_release.set()
-        assert new_entered.wait(1)
-        # Old processing has returned, but its generation cannot publish now.
-        assert worker.take_result() is None
-        assert [item[0] for item in processed] == ['old', 'new']
-        assert processed[1][1:] == ([4], True, True)
-        new_release.set()
-        with worker._condition:
-            assert worker._condition.wait_for(
-                lambda: not worker._busy and worker._pending is None, timeout=2)
-        assert worker.take_result() == 'new'
-    finally:
-        old_release.set()
-        new_release.set()
-        worker.close()
-
-
-def test_preview_worker_close_is_bounded_and_discards_running_and_pending_results(capture):
-    device, state = capture
-    state.wait_preview = False
+def test_preview_worker_close_is_bounded_and_discards_running_and_pending_results(preview_worker):
     entered, release, closed = Event(), Event(), Event()
-    processed = []
+    processed, published = [], []
 
     def process(frame, samples, reset_visual, reset_imu):
         processed.append(frame)
@@ -1270,7 +1241,8 @@ def test_preview_worker_close_is_bounded_and_discards_running_and_pending_result
         assert release.wait(2), 'test did not release preview processing'
         return frame
 
-    worker = device._CameraPreviewWorker(process)
+    worker = preview_worker(process, publish=lambda frame, stats: published.append(frame),
+                            passthrough=lambda frame: frame)
     closer = None
     try:
         worker.submit('running', [1])
@@ -1287,12 +1259,12 @@ def test_preview_worker_close_is_bounded_and_discards_running_and_pending_result
         assert not release.is_set()
         assert worker._thread.is_alive()
         worker.submit('after_close', [3])
-        assert worker.take_result() is None
+        assert not published
         release.set()
         worker._thread.join(1)
         assert not worker._thread.is_alive()
         assert processed == ['running']
-        assert worker.take_result() is None
+        assert not published
     finally:
         release.set()
         if closer is not None:
@@ -1300,51 +1272,7 @@ def test_preview_worker_close_is_bounded_and_discards_running_and_pending_result
         worker.close()
 
 
-def test_preview_worker_publishes_current_generation_after_switch_and_visual_reset(capture):
-    device, state = capture
-    state.wait_preview = False
-    entered, release, published = Event(), Event(), Event()
-    seen, diagnostics = [], []
-
-    def process(frame, *args):
-        if frame == 'old':
-            entered.set()
-            assert release.wait(2)
-        return frame
-
-    def publish(result, stats):
-        seen.append(result)
-        diagnostics.append(stats)
-        published.set()
-
-    worker = device._CameraPreviewWorker(process, publish=publish)
-    try:
-        worker.submit('old', [])
-        assert entered.wait(1)
-        worker.submit('old_pending', [])
-        worker.set_enabled(False)
-        worker.set_enabled(True)
-        worker.submit('replaced', [])
-        worker.submit('new', [], reset_visual=True)
-        release.set()
-        assert published.wait(1)
-        with worker._condition:
-            assert worker._condition.wait_for(
-                lambda: not worker._busy and worker._pending is None, timeout=1)
-        assert seen == ['new']
-        assert diagnostics[0]['preview_submitted_frames'] == 4
-        assert diagnostics[0]['preview_processed_frames'] == 2
-        assert diagnostics[0]['preview_dropped_frames'] == 2
-        assert diagnostics[0]['preview_stale_results'] == 1
-        assert worker.take_result() is None
-    finally:
-        release.set()
-        worker.close()
-
-
-def test_preview_worker_publish_releases_queue_lock_and_defers_close_cleanup(capture):
-    device, state = capture
-    state.wait_preview = False
+def test_preview_worker_publish_releases_queue_lock_and_defers_close_cleanup(preview_worker):
     entered, release, controls_done, closed, cleaned = (Event() for _ in range(5))
     published = []
 
@@ -1354,8 +1282,8 @@ def test_preview_worker_publish_releases_queue_lock_and_defers_close_cleanup(cap
         assert not cleaned.is_set(), 'ROS cleanup raced an active publish'
         published.append(result)
 
-    worker = device._CameraPreviewWorker(
-        lambda frame, *args: frame, publish=publish, on_close=cleaned.set)
+    worker = preview_worker(lambda frame, *args: frame, publish=publish,
+                            passthrough=lambda frame: frame, on_close=cleaned.set)
     control_thread = close_thread = None
     try:
         worker.submit('active', [])

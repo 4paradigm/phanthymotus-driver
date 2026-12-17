@@ -143,7 +143,8 @@ def test_sway_and_cancelled_rotation_do_not_start_a_pan():
         st._accepted_gyro = cv2.Rodrigues(np.array([0., .01, 0.]))[0]
         motion = np.array([sway-previous-300*math.tan(.01), 0., 0.])
         previous = sway
-        _, st._correction, st._rotation = st._filter(motion, 1/30)
+        _, st._correction, st._rotation = st._filter(
+            motion, 1/30, tracked=True, observed_gyro=st._accepted_gyro)
         assert not st._pan_follow
 
 
@@ -421,17 +422,12 @@ def intrinsics():
     return dict(width=320, height=240, fx=300., fy=301., ppx=159.5, ppy=119.5, coeffs=[0.]*5)
 
 
-def test_gyro_integration_uses_time_offset_and_optical_axes():
-    gyro = GyroBuffer(imu_time_offset_s=0.02)
-    for t in np.arange(1., 1.201, 0.025):
-        assert gyro.add(t, [0., 0., 0.4])
-    # Nominal body Z is optical -Y; scene rays have the opposite rotation.
-    expected = cv2.Rodrigues(np.array([0., 0.04, 0.]))[0]
-    np.testing.assert_allclose(gyro.rotation(1.02, 1.12), expected, atol=1e-8)
+def add_gyro(st, stamp, rate):
+    assert st.add_camera_imu([dict(stamp_ns=round(stamp*1e9), angular_vel=rate)]) == 1
 
 
 def test_gyro_rejects_bad_samples_stale_intervals_and_long_gaps():
-    gyro = GyroBuffer(camera_to_body=[0, 0, 0, 1])
+    gyro = GyroBuffer()
     assert not gyro.add(1, [float('nan'), 0, 0])
     assert not gyro.add(1, [1, 2])
     assert gyro.add(1, [0, 0, 0])
@@ -443,24 +439,20 @@ def test_gyro_rejects_bad_samples_stale_intervals_and_long_gaps():
     assert gyro.rotation(1.3, 1.32) is not None
 
 
-@pytest.mark.parametrize("kwargs", [dict(camera_to_body=[0, 0, 0, 0]),
-                                    dict(camera_to_body=[0, 0, float('nan'), 1]),
-                                    dict(imu_time_offset_s=float('nan')),
-                                    dict(imu_time_offset_s=2)])
-def test_gyro_configuration_validation(kwargs):
+@pytest.mark.parametrize("offset", [float("nan"), 2])
+def test_gyro_configuration_validation(offset):
     with pytest.raises(ValueError):
-        GyroBuffer(**kwargs)
+        CameraStabilizer(imu_time_offset_s=offset)
 
 
-@pytest.mark.parametrize('calibrated', [False, True])
 @pytest.mark.parametrize('affine_failure', [False, True])
-def test_wrong_gyro_axes_cannot_move_a_visually_stationary_camera(calibrated, affine_failure, monkeypatch):
-    stabilizer = CameraStabilizer(intrinsics(), camera_to_body=[0, 0, 0, 1], imu_calibrated=calibrated)
+def test_wrong_gyro_axes_cannot_move_a_visually_stationary_camera(affine_failure, monkeypatch):
+    stabilizer = CameraStabilizer(intrinsics())
     if affine_failure:
         monkeypatch.setattr(cv2, 'estimateAffinePartial2D', lambda *args, **kwargs: (None, None))
     base = scene()
     for t in (100., 100.025, 100.05):
-        stabilizer.gyro.add(t, [0, 0.5, 0])
+        add_gyro(stabilizer, t, [0, 0.5, 0])
     first = stabilizer.process(base, None, 0, capture_stamp=100.)
     output = stabilizer.process(base, None, 1/30, capture_stamp=100.+1/30)
     assert '_imu' not in stabilizer.status['mode']
@@ -468,7 +460,7 @@ def test_wrong_gyro_axes_cannot_move_a_visually_stationary_camera(calibrated, af
 
 
 def test_small_wrong_yaw_cannot_drift_a_stationary_view_after_crop_activates():
-    st = CameraStabilizer(intrinsics(), camera_to_body=[0, 0, 0, 1], imu_calibrated=True)
+    st = CameraStabilizer(intrinsics())
     reference = CameraStabilizer(intrinsics())
     base, dt = scene(), 1/30
     frame = np.roll(base, 5, axis=1)
@@ -476,7 +468,7 @@ def test_small_wrong_yaw_cannot_drift_a_stationary_view_after_crop_activates():
         stamp = index*dt
         # This small inconsistent yaw used to pass the broad residual gate and
         # slowly introduce perspective distortion into a visually static view.
-        st.gyro.add(100.+stamp, [0, .05, 0])
+        add_gyro(st, 100.+stamp, [0, .05, 0])
         image = base if index == 0 else frame
         output = st.process(image, None, stamp, capture_stamp=100.+stamp)
         expected = reference.process(image, None, stamp, capture_stamp=100.+stamp)
@@ -617,14 +609,14 @@ def test_large_unknown_depth_region_does_not_follow_moving_texture():
 
 
 def test_gyro_stabilizes_preview_pitch_without_touching_depth(monkeypatch):
-    st = CameraStabilizer(intrinsics(), camera_to_body=[0, 0, 0, 1], imu_calibrated=True)
+    st = CameraStabilizer(intrinsics())
     base, dt = scene(), 1/30
     depth = np.full((240, 320), 1000, np.uint16)
     depth[100:140, 150:170] = 0
     original_depth = depth.copy()
-    st.gyro.add(100., [0., 0.3, 0.])
+    add_gyro(st, 100., [0., 0.3, 0.])
     first = st.process(base, depth, 0, capture_stamp=100.)
-    st.gyro.add(100.+dt, [0., 0.3, 0.])
+    add_gyro(st, 100.+dt, [0., 0.3, 0.])
     k = np.array([[300., 0, 159.5], [0, 301., 119.5], [0, 0, 1.]])
     projected = lambda angle: cv2.warpPerspective(
         base, k @ cv2.Rodrigues(np.array([0., -angle, 0.]))[0] @ np.linalg.inv(k),
@@ -632,7 +624,7 @@ def test_gyro_stabilizes_preview_pitch_without_touching_depth(monkeypatch):
     # Establish visual agreement before a short missing-feature interval.
     st.process(projected(.3*dt), depth, dt, capture_stamp=100.+dt)
     assert st.status['mode'].endswith('_imu')
-    st.gyro.add(100.+2*dt, [0., 0.3, 0.])
+    add_gyro(st, 100.+2*dt, [0., 0.3, 0.])
     monkeypatch.setattr(st, '_motion', lambda *args: None)
     frame = projected(.3*2*dt)
     output = st.process(frame, depth, 2*dt, capture_stamp=100.+2*dt)
@@ -643,7 +635,7 @@ def test_gyro_stabilizes_preview_pitch_without_touching_depth(monkeypatch):
 
 
 def test_calibrated_gyro_can_bridge_only_a_short_visually_validated_dropout(monkeypatch):
-    st = CameraStabilizer(intrinsics(), camera_to_body=[0, 0, 0, 1], imu_calibrated=True)
+    st = CameraStabilizer(intrinsics())
     base = scene()
     k = np.array([[300., 0, 159.5], [0, 301., 119.5], [0, 0, 1.]])
     def projected(stamp):
@@ -651,7 +643,7 @@ def test_calibrated_gyro_can_bridge_only_a_short_visually_validated_dropout(monk
         return cv2.warpPerspective(base, k @ rotation @ np.linalg.inv(k),
                                    (320, 240), borderMode=cv2.BORDER_REFLECT_101)
     for t in np.arange(100., 100.401, 0.025):
-        st.gyro.add(t, [0, .3, 0])
+        add_gyro(st, t, [0, .3, 0])
     st.process(base, None, 0, capture_stamp=100.)
     st.process(projected(1/30), None, 1/30, capture_stamp=100.+1/30)
     assert st.status['mode'].endswith('_imu')
@@ -666,14 +658,14 @@ def test_calibrated_gyro_can_bridge_only_a_short_visually_validated_dropout(monk
 
 
 def test_small_opposite_yaw_gyro_cannot_bridge_visual_dropout_or_worsen_display(monkeypatch):
-    st = CameraStabilizer(intrinsics(), camera_to_body=[0, 0, 0, 1], imu_calibrated=True)
+    st = CameraStabilizer(intrinsics())
     reference = CameraStabilizer(intrinsics())
     base, rate = scene(), .04
     k = np.array([[300., 0, 159.5], [0, 301., 119.5], [0, 0, 1.]])
     preview_x, reference_x, models = [], [], []
     for index in range(15):
         stamp = index / 30
-        st.gyro.add(100.+stamp, [0., -rate, 0.])
+        add_gyro(st, 100.+stamp, [0., -rate, 0.])
         if index == 12:
             # Exactly three missing visual frames after real small yaw motion.
             for stabilizer in (st, reference):
@@ -693,15 +685,15 @@ def test_small_opposite_yaw_gyro_cannot_bridge_visual_dropout_or_worsen_display(
 
 
 def test_stationary_zero_gyro_does_not_authorize_a_new_rotation_during_visual_dropout(monkeypatch):
-    st = CameraStabilizer(intrinsics(), camera_to_body=[0, 0, 0, 1], imu_calibrated=True)
+    st = CameraStabilizer(intrinsics())
     base = scene()
     for index in range(2):
         stamp = index / 30
-        st.gyro.add(100.+stamp, [0., 0., 0.])
+        add_gyro(st, 100.+stamp, [0., 0., 0.])
         assert st.process(base, None, stamp, capture_stamp=100.+stamp) is base
     monkeypatch.setattr(st, '_motion', lambda *args: None)
     monkeypatch.setattr(st, '_translation', lambda *args: None)
-    st.gyro.add(100.+2/30, [0., .3, 0.])
+    add_gyro(st, 100.+2/30, [0., .3, 0.])
     output = st.process(base, None, 2/30, capture_stamp=100.+2/30)
     assert st.status['motion_model'] != 'gyro_bridge'
     assert not st.status['mode'].endswith('_imu')
@@ -717,7 +709,7 @@ def test_imu_reset_preserves_active_visual_crop_and_continuous_rgb_path(reset_ac
         frame = np.roll(base, index, axis=1)
         if index == 7:
             # Inertial history exists, but this translation is tracked visually.
-            assert st.gyro.add(100.+stamp, [0., .3, 0.])
+            add_gyro(st, 100.+stamp, [0., .3, 0.])
             assert st.status['zoom'] > 1
         if index == 8 and reset_action == 'explicit_reset':
             st.reset_imu()
@@ -732,25 +724,13 @@ def test_imu_reset_preserves_active_visual_crop_and_continuous_rgb_path(reset_ac
             assert not st.gyro.samples
 
 
-def test_uncalibrated_gyro_is_never_used_or_waited_for_even_with_visual_agreement():
-    st = CameraStabilizer(intrinsics(), camera_to_body=[0, 0, 0, 1])
-    base = scene()
-    for t in np.arange(100., 101.01, .025):
-        assert st.add_imu(dict(stamp_ns=round(t*1e9), angular_vel=[0, 0, 0]))
-    for index in range(30):
-        st.process(base, None, index/30, capture_stamp=100.+index/30)
-        assert not st.status['mode'].endswith('_imu')
-        assert st.status['imu_used_pct'] == 0
-        assert not st.needs_preview_imu(100.+index/30)
-
-
 def test_calibrated_gyro_cannot_start_blind_compensation_without_visual_validation(monkeypatch):
-    st = CameraStabilizer(intrinsics(), camera_to_body=[0, 0, 0, 1], imu_calibrated=True)
+    st = CameraStabilizer(intrinsics())
     monkeypatch.setattr(st, '_motion', lambda *args: None)
     monkeypatch.setattr(st, '_translation', lambda *args: None)
     base = scene()
     for t in np.arange(100., 101.01, .025):
-        st.gyro.add(t, [0, .3, 0])
+        add_gyro(st, t, [0, .3, 0])
     for index in range(30):
         assert st.process(base, None, index/30, capture_stamp=100.+index/30) is base
         assert not st.status['mode'].endswith('_imu')
@@ -758,25 +738,25 @@ def test_calibrated_gyro_cannot_start_blind_compensation_without_visual_validati
 
 
 def test_gyro_does_not_interpolate_inside_a_long_sample_gap():
-    gyro = GyroBuffer(camera_to_body=[0, 0, 0, 1])
+    gyro = GyroBuffer()
     gyro.add(1., [0, .2, 0])
     gyro.add(1.3, [0, .2, 0])
     assert gyro.rotation(1.11, 1.14) is None
 
 
 def test_capture_clock_rollback_clears_old_epoch_and_recovers():
-    st = CameraStabilizer(intrinsics(), camera_to_body=[0, 0, 0, 1])
-    st.gyro.add(100., [0, 0, 0])
+    st = CameraStabilizer(intrinsics())
+    add_gyro(st, 100., [0, 0, 0])
     st.process(scene(), None, 0, capture_stamp=100.)
     st.process(scene(), None, 1/30, capture_stamp=90.)
     assert not st.gyro.samples
-    assert st.add_imu(dict(stamp_ns=90010000000, angular_vel=[0, 0, 0]))
+    add_gyro(st, 90.01, [0, 0, 0])
 
 
 @pytest.mark.parametrize('axis', [0, 1, 2])
 @pytest.mark.parametrize('dropout', [False, True])
 def test_inertial_compensation_reduces_projected_rotation_without_double_correction(axis, dropout, monkeypatch):
-    st = CameraStabilizer(intrinsics(), camera_to_body=[0, 0, 0, 1], imu_calibrated=True)
+    st = CameraStabilizer(intrinsics())
     frame_index = 0
     if dropout:
         observe_motion = st._motion
@@ -793,7 +773,7 @@ def test_inertial_compensation_reduces_projected_rotation_without_double_correct
         while next_sample <= t+1e-9:  # 20 Hz, with no future gyro samples.
             rate = np.zeros(3)
             rate[axis] = amplitude*2*math.pi*frequency*math.cos(2*math.pi*frequency*next_sample)
-            st.gyro.add(100.+next_sample, rate)
+            add_gyro(st, 100.+next_sample, rate)
             next_sample += .05
         angle = np.zeros(3)
         angle[axis] = -amplitude*math.sin(2*math.pi*frequency*t)
@@ -927,18 +907,16 @@ def brown_intrinsics():
     return dict(intrinsics(), model="brown_conrady", coeffs=[-.2, .03, .002, -.001, .005])
 
 
-def test_camera_gyro_uses_optical_axes_without_reapplying_the_body_mount():
+def test_camera_gyro_integrates_optical_rates_with_configured_offset():
     st = CameraStabilizer(intrinsics(), imu_time_offset_s=.02)
-    assert st.add_imu(dict(stamp_ns=1_000_000_000, angular_vel=[3, 2, 1]))
-    samples = [dict(stamp_ns=round(t*1e9), angular_vel=[.1, .2, .3])
-               for t in np.arange(10., 10.101, .005)]
+    # Linearly increasing rates make the 20 ms shift observable. The first
+    # 50 ms of gyro time average 1.5 times the initial angular velocity.
+    rate = np.array([.1, .2, .3])
+    samples = [dict(stamp_ns=10_000_000_000+i*5_000_000, angular_vel=rate*(1+i/10))
+               for i in range(21)]
     assert st.add_camera_imu(samples) == len(samples)
-    assert len(st.gyro.samples) == len(samples)  # Old body-clock history is gone.
-    np.testing.assert_allclose(st.gyro.samples[0][1], [.1, .2, .3])
-    expected = cv2.Rodrigues(-np.array([.1, .2, .3])*.05)[0]
+    expected = cv2.Rodrigues(-rate*1.5*.05)[0]
     np.testing.assert_allclose(st.gyro.rotation(10.02, 10.07), expected, atol=1e-9)
-    assert not st.add_imu(dict(stamp_ns=11_000_000_000, angular_vel=[3, 2, 1]))
-    assert st.add_camera_imu([dict(stamp_ns=10_105_000_000, angular_vel=[.1, .2, .3])]) == 1
     st.process(scene(), None, 0, capture_stamp=10.02)
     assert st.status["imu_source"] == "d435i"
     assert st.status["imu_sync"] == "sensor_clock"
@@ -1057,7 +1035,7 @@ def test_sdk_brown_variants_use_the_sdk_projection_and_round_trip(model):
         dy = y+2*intr["coeffs"][3]*x*y+intr["coeffs"][2]*(r2+2*y*y)
         reference.append([dx*intr["fx"]+intr["ppx"], dy*intr["fy"]+intr["ppy"]])
     distorted = st._distort(pixels)
-    rendered = st._distort_render(pixels)
+    rendered = st._distort(pixels, dtype=np.float32)
     np.testing.assert_allclose(distorted, reference, atol=1e-9)
     assert rendered.dtype == np.float32
     np.testing.assert_allclose(rendered, distorted, atol=1e-3)
@@ -1074,7 +1052,7 @@ def test_float32_render_projection_tracks_exact_projection_at_640x480(model):
     rng = np.random.default_rng(2026)
     pixels = np.column_stack((rng.uniform(0, 639, 10000), rng.uniform(0, 479, 10000)))
     exact = st._distort(pixels)
-    rendered = st._distort_render(pixels)
+    rendered = st._distort(pixels, dtype=np.float32)
     assert rendered.dtype == np.float32
     assert np.max(np.abs(exact-rendered)) < 1e-3
 
@@ -1122,11 +1100,13 @@ def test_lens_map_cache_invalidates_transform_zoom_and_intrinsics(monkeypatch):
     st = CameraStabilizer(brown_intrinsics())
     image = scene()
     st.process(image, None, 0)
-    project, calls = st._distort_render, []
-    def counted(points):
+    project, calls = cv2.perspectiveTransform, []
+
+    def counted(points, matrix):
         calls.append(len(points))
-        return project(points)
-    monkeypatch.setattr(st, "_distort_render", counted)
+        return project(points, matrix)
+
+    monkeypatch.setattr(cv2, "perspectiveTransform", counted)
     first, _, _ = st._bounded_transform(np.eye(3), np.array([3., 0.]))
     st._render(image, first)
     changed = np.clip(image.astype(int)+15, 0, 255).astype(np.uint8)
@@ -1161,12 +1141,13 @@ def test_rest_uses_cached_crop_without_changing_fov_and_exits_on_first_motion():
 
 @pytest.mark.parametrize("reason", ["tracking_lost", "gyro_moving"])
 def test_tracking_loss_and_nonzero_gyro_cannot_enter_stationary_fast_path(reason, monkeypatch):
-    st = CameraStabilizer(brown_intrinsics(), camera_to_body=[0, 0, 0, 1], imu_calibrated=True)
+    st = CameraStabilizer(brown_intrinsics())
     base = scene()
     st.process(base, None, 0)
     st.process(np.roll(base, 4, axis=1), None, 1/30)
     st._quiet_s = 1.
-    st.gyro.rotation = lambda *args: cv2.Rodrigues(np.array([0., .01, 0.]))[0]
+    add_gyro(st, 1/30, [0., -.3, 0.])
+    add_gyro(st, 2/30, [0., -.3, 0.])
     monkeypatch.setattr(st, "_motion", lambda *args: None if reason == "tracking_lost" else np.zeros(3))
     monkeypatch.setattr(st, "_translation", lambda *args: None)
     st.process(base, None, 2/30)
@@ -1179,7 +1160,7 @@ def test_stationary_display_snap_is_below_a_tenth_source_pixel_and_keeps_interna
     st = CameraStabilizer(dict(brown_intrinsics(), model=model))
     st.process(scene(), None, 0)
     st._quiet_s = 1.
-    matrix, state, rotation = st._bounded_transform(np.eye(3), np.array([3., 0.]))
+    st._bounded_transform(np.eye(3), np.array([3., 0.]))  # Activate the fixed crop.
     matrix, state, rotation = st._bounded_transform(
         cv2.Rodrigues(np.array([.00001, -.00002, .00001]))[0], np.array([.01, -.01]))
     st._correction, st._rotation = state.copy(), rotation.copy()
@@ -1273,12 +1254,11 @@ def test_layered_depth_validates_rotation_during_translation_parallax(wrong_sign
 
 @pytest.mark.parametrize("rate", [.05, .1, .2])
 def test_real_lk_pure_translation_rejects_gyro_with_matching_mean_flow(rate):
-    st = CameraStabilizer(dict(intrinsics(), fx=285., fy=284.),
-                          camera_to_body=[0, 0, 0, 1], imu_calibrated=True)
+    st = CameraStabilizer(dict(intrinsics(), fx=285., fy=284.))
     base = scene()
     for index in range(20):
         stamp = index/30
-        st.gyro.add(100.+stamp, [0., -rate, 0.])
+        add_gyro(st, 100.+stamp, [0., -rate, 0.])
         st.process(np.roll(base, 3*index, axis=1), None, stamp, capture_stamp=100.+stamp)
         assert st._accepted_gyro is None
         assert st._last_gyro_support == -math.inf

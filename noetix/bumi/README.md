@@ -238,8 +238,7 @@ sudo systemctl start noetix-video-capture.service
 
 部署默认值见 [config.yaml](config.yaml) 的 `plugins.camera`。修改 `stabilization` 后需重启驱动。
 `imu_time_offset_s` 仅供实测后的额外时间偏移，默认 0；不在线猜测 USB 到达延迟或安装姿态。
-旧 `camera_to_body`、`imu_calibrated`、`imu_auto_sync` 参数仅保留算法 API 兼容，
-相机预览的 D435i 输入使用自身外参和时钟，不依赖这些机体参数。
+预览防抖只接收 D435i 在 RGB 光学坐标系下的角速度。相机采集端用 SDK 外参完成一次坐标转换。
 支持无畸变和 SDK 的 Brown-Conrady 系列 RGB 内参；将镜头投影与防抖合成一次重采样，
 运动时在 8 像素网格上计算镜头映射并插值坐标，避免逐帧全图求 Brown 多项式；
 原图仍只采样一次，裁剪边界继续用精确双精度几何判定。

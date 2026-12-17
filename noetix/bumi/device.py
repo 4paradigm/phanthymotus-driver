@@ -2465,7 +2465,7 @@ class SpeakerPlugin:
 class _CameraPreviewWorker:
     """One running preview, one latest pending frame, and bounded gyro history."""
 
-    def __init__(self, process, enabled=True, *, publish=None, passthrough=None, on_close=None):
+    def __init__(self, process, enabled=True, *, publish, passthrough, on_close=None):
         from collections import deque
 
         self._process = process
@@ -2473,13 +2473,12 @@ class _CameraPreviewWorker:
         self._passthrough = passthrough
         self._on_close = on_close
         self._condition = threading.Condition()
-        self._pending = self._result = None
-        self._pending_at = self._received_at = None
+        self._pending = None
         self._samples = deque(maxlen=256)
         self._enabled = bool(enabled)
         self._generation = 0
         self._reset_visual = self._reset_imu = True
-        self._closed = self._busy = False
+        self._closed = False
         self._submitted = self._processed = self._dropped = self._stale = 0
         self._thread = threading.Thread(
             target=self._run, daemon=True, name="bumi_camera_preview")
@@ -2495,14 +2494,13 @@ class _CameraPreviewWorker:
         # Caller owns the condition. Never mutate the active stabilizer here.
         self._generation += 1
         self._dropped += self._pending is not None
-        self._pending = self._result = None
-        self._pending_at = self._received_at = None
+        self._pending = None
         self._samples.clear()
         self._reset_visual = self._reset_imu = True
 
     def submit(self, frame, gyro_samples, reset_visual=False, reset_imu=False, *, received_at=None):
         with self._condition:
-            if self._closed or (not self._enabled and self._passthrough is None):
+            if self._closed:
                 return
             if reset_visual:
                 self._invalidate()
@@ -2514,15 +2512,9 @@ class _CameraPreviewWorker:
             self._samples.extend(gyro_samples)
             self._submitted += 1
             self._dropped += self._pending is not None
-            self._pending = frame
-            self._pending_at = time.monotonic()
-            self._received_at = self._pending_at if received_at is None else received_at
+            now = time.monotonic()
+            self._pending = frame, now, now if received_at is None else received_at
             self._condition.notify()
-
-    def take_result(self):
-        with self._condition:
-            result, self._result = self._result, None
-            return result
 
     def close(self, timeout=0.5):
         with self._condition:
@@ -2547,16 +2539,14 @@ class _CameraPreviewWorker:
                 self._condition.wait_for(lambda: self._closed or self._pending is not None)
                 if self._closed:
                     return
-                frame, self._pending = self._pending, None
-                pending_at, received_at = self._pending_at, self._received_at
-                self._pending_at = self._received_at = None
+                frame, pending_at, received_at = self._pending
+                self._pending = None
                 samples = list(self._samples)
                 self._samples.clear()
                 generation = self._generation
                 enabled = self._enabled
                 reset_visual, reset_imu = self._reset_visual, self._reset_imu
                 self._reset_visual = self._reset_imu = False
-                self._busy = True
             started = time.monotonic()
             try:
                 result = (self._process(frame, samples, reset_visual, reset_imu) if enabled
@@ -2565,22 +2555,19 @@ class _CameraPreviewWorker:
                 # Keep an optional display failure out of the capture thread.
                 print(f"[camera_subprocess] preview worker failed: {exc}", flush=True)
                 result = None
-                reset_visual = True
-            else:
-                reset_visual = False
+                with self._condition:
+                    self._reset_visual = True
             finally:
                 # Release SDK handles before waiting for the next image.
                 frame = samples = None
             with self._condition:
                 self._processed += 1
-                if generation == self._generation and not self._closed:
-                    self._reset_visual |= reset_visual
-                    valid = True
-                    if self._publish is None:
-                        self._result = result
-                else:
+                # Switches and close invalidate all work from the old generation.
+                if generation != self._generation:
                     self._stale += 1
-                    valid = False
+                    continue
+                if result is None:
+                    continue
                 diagnostics = {
                     'preview_submitted_frames': self._submitted,
                     'preview_processed_frames': self._processed,
@@ -2590,21 +2577,12 @@ class _CameraPreviewWorker:
                     'preview_queue_ms': round(max(0., started-pending_at)*1000, 3),
                     'preview_received_at': received_at,
                 }
-            if valid and result is not None and self._publish is not None:
-                # DDS publication must not own the queue lock: even a blocked
-                # preview publisher cannot hold up capture, controls or close.
-                # This final check admits publication. A later switch/close
-                # cannot revoke an already admitted DDS call.
-                with self._condition:
-                    valid = generation == self._generation and not self._closed
-                if valid:
-                    try:
-                        self._publish(result, diagnostics)
-                    except Exception as exc:
-                        print(f"[camera_subprocess] preview publisher failed: {exc}", flush=True)
-            with self._condition:
-                self._busy = False
-                self._condition.notify_all()
+            # An admitted DDS call cannot be revoked. Keep it outside the lock
+            # so even a blocked publisher cannot stall capture, controls or close.
+            try:
+                self._publish(result, diagnostics)
+            except Exception as exc:
+                print(f"[camera_subprocess] preview publisher failed: {exc}", flush=True)
 
 
 def _camera_subprocess(namespace: str, stabilize: bool = False, stabilization_config=None):
@@ -2833,7 +2811,7 @@ def _camera_subprocess(namespace: str, stabilize: bool = False, stabilization_co
                             _streams.get("color"), **(stabilization_config or {}))
                     except (TypeError, ValueError) as exc:
                         print(f"[camera_subprocess] invalid stabilization config: {exc}; "
-                              "using uncalibrated defaults", flush=True)
+                              "using default time offset", flush=True)
                         stabilization_config = {}
                         stabilizer = CameraStabilizer(_streams.get("color"))
                 if gyro_enabled:
@@ -2845,8 +2823,7 @@ def _camera_subprocess(namespace: str, stabilize: bool = False, stabilization_co
                         encode_preview = make_jpeg_encoder()
                     jpeg = encode_preview(preview)
                     frame_id += "_stabilized"
-                status = dict(stabilizer.status)
-                status.update(motion_status)
+                status = {**stabilizer.status, **motion_status, "imu_calibrated": gyro_enabled}
         except Exception as exc:
             stabilizer = None
             jpeg = None
@@ -2860,8 +2837,6 @@ def _camera_subprocess(namespace: str, stabilize: bool = False, stabilization_co
     def publish_preview(result, diagnostics):
         nonlocal preview_failures, preview_published, last_preview_published_at
         jpeg, stamp_ns, frame_id, status, failure = result
-        status = dict(status)
-        diagnostics = dict(diagnostics)
         received_at = diagnostics.pop('preview_received_at')
         publish_started = _time.monotonic()
         published = False
