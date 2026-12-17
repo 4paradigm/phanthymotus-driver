@@ -446,7 +446,8 @@ def test_alsa_mic_command_compiles_with_ebusy_retry_and_shell_cleans_pid():
     assert "time.sleep(0.1)" in script
 
     shell = ld._q5_mic_capture_shell("true")
-    assert "q5_mic_capture" in shell
+    assert "grep -aq '^q5_mic_capture'" in shell
+    assert 'test "$pid" != "$$"' in shell
     assert shell.index("kill ") < shell.index('echo $$ > "$pidfile"')
 
 

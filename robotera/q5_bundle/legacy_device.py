@@ -195,7 +195,7 @@ def _stop_remote_mic_capture() -> None:
     command = f"""pidfile={shlex.quote(_Q5_MIC_PIDFILE)}
 if test -r \"$pidfile\"; then
   pid=$(cat \"$pidfile\" 2>/dev/null || true)
-  if test -n \"$pid\" && test -r \"/proc/$pid/cmdline\" && grep -aq q5_mic_capture \"/proc/$pid/cmdline\"; then
+  if test -n \"$pid\" && test \"$pid\" != \"$$\" && test -r \"/proc/$pid/cmdline\" && grep -aq '^q5_mic_capture' \"/proc/$pid/cmdline\"; then
     kill \"$pid\" 2>/dev/null || true
   fi
   rm -f \"$pidfile\"
@@ -211,7 +211,7 @@ def _q5_mic_capture_shell(command: str) -> str:
     return f"""pidfile={shlex.quote(_Q5_MIC_PIDFILE)}
 if test -r \"$pidfile\"; then
   pid=$(cat \"$pidfile\" 2>/dev/null || true)
-  if test -n \"$pid\" && test -r \"/proc/$pid/cmdline\" && grep -aq q5_mic_capture \"/proc/$pid/cmdline\"; then
+  if test -n \"$pid\" && test \"$pid\" != \"$$\" && test -r \"/proc/$pid/cmdline\" && grep -aq '^q5_mic_capture' \"/proc/$pid/cmdline\"; then
     kill \"$pid\" 2>/dev/null || true
     sleep 0.05
   fi
@@ -610,6 +610,8 @@ class MicPlugin:
                             self._stop_capture()
                             return
                         self._running = True
+                        if self._device is None:
+                            self._resolved_device = device
                         self._frames_sent = 0
                         self._retry_wakeup.set()
                         self._thread = threading.Thread(target=self._pump, daemon=True, name="q5_mic_stream")
@@ -622,9 +624,12 @@ class MicPlugin:
                         if proc is not None and self._process is proc:
                             self._running = False
                             self._process = None
-                        if self._device is None:
+                        superseded = self._generation != start_gen or not self._wanted
+                        if not superseded and self._device is None:
                             self._resolved_device = None
                     self._terminate_process(proc)
+                    if superseded:
+                        return
                     if attempt < 2:
                         self._cancel_event.wait(0.3)
                         with self._lock:
