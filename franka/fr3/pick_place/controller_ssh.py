@@ -1,5 +1,19 @@
 """Invoke an in-memory worker on the verified PNP host."""
 
+# =============================================================================
+# 文件：franka/fr3/pick_place/controller_ssh.py
+# 作用：构造到控制器的 SSH 命令，并提供一个"内存 worker"：反复通过 stdin 送源码+JSON，
+#       从 stdout 读 `FR3_RESULT {json}`，从而在一个常驻进程里执行规划/校验代码。
+#
+# 主要定义：
+#   command_for(controller_ip, username) -> list[str]   生成 sshpass/ssh 命令
+#   planning_worker(endpoint, username, password, domain, cancel) -> callable
+#       功能：起 worker 进程并返回 call(source, payload, timeout)
+#
+# 上游调用本文件的：controller_session.py。
+# 本文件调用的：ssh/sshpass 子进程。
+# =============================================================================
+
 from contextlib import contextmanager
 import ipaddress
 import json

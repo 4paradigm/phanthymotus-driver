@@ -1,5 +1,35 @@
 """Franka FR3 cards sharing one physical session per robot IP."""
 
+# =============================================================================
+# 文件：franka/fr3/device.py
+# 作用：驱动装配层。把"状态卡 / 关节控制卡 / 夹爪卡 / 相机卡 / 视觉抓放卡 / 远程示教卡"
+#       组装成一个插件列表，并提供 ACP 完成回传（把动作结果 POST 回 Agent Core）。
+#
+# 主要定义：
+#   RosPublisher(ros2, topic, hz, callback)                     固定频率把回调结果发到 ROS 话题
+#   FrankaPlugin(config, namespace, ros2, *, manager, ...)      状态卡基类
+#       get_tools()                     -> list[dict]           卡片描述（JSON Schema）
+#       dispatch(action, args)          -> dict|None            处理 info/config/start/stop
+#       _validate(cfg)                  -> dict                 校验并规范化卡片配置
+#       _info(instance_id, instance)    -> dict                 卡片当前状态
+#       _publish(instance, epoch)       -> None                 发布一帧状态 JSON
+#   PnpJointStatesPlugin(...)                                   走 PNP 控制器的关节状态卡（子类）
+#   JointControlPlugin(*args, acp_callback=None, ...)           关节运动卡
+#       _dispatch_card(action, args)    -> dict                 处理 move/move_relative/stop
+#       _prepare_target(action,args,instance) -> (target, opts) 目标点与限速校验
+#       _complete(instance, session, action_id) -> None         一次运动的收尾
+#       _post_completion(action_id, status, result) -> None     POST /api/acp/complete
+#   build_plugins(config, namespace, ros2, access_configured=None) -> list
+#       功能：产出插件列表；有可信 PNP controller host key 时附上视觉抓放卡，否则退化为按 IP 寻址的独立卡。
+#       输入：config（config.yaml 全文）、namespace、ros2（DualDomainROS2）、可选 access 判定函数
+#       输出：插件列表（run_driver 会依次 start 并注册到 MCP）
+#
+# 上游调用本文件的：common/vendor_runtime.py:run_driver（调 build_plugins）；
+#                   franka/fr3/pick_place/__init__.py（把 JointControlPlugin._post_completion 当默认回调）。
+# 本文件调用的：hardware.py、gripper_hardware.py、gripper.py、camera.py、realsense.py、
+#               arm_ip_sync.py、pick_place/__init__.py、pnp_remote_teleop.py、joint_monitor.py。
+# =============================================================================
+
 from __future__ import annotations
 
 from contextlib import ExitStack

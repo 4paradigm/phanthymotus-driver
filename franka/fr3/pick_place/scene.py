@@ -1,4 +1,22 @@
 """Estimate a table and a spherical target from one saved aligned depth image."""
+
+# =============================================================================
+# 文件：franka/fr3/pick_place/scene.py
+# 作用：单帧对齐深度图的场景理解：估计桌面平面、物体球（中心/半径）与可见表面点，
+#       供抓取规划与桌面间隙检查使用。
+#
+# 主要定义：
+#   estimate(observation, position, handeye, *, depth=None) -> dict
+#       功能：把目标点附近的深度点云变换到基座系，拟合桌面与物体，返回
+#             {table_point_base_mm, table_normal_base, visible_surface_base_mm, target..., outline...}
+#       输入：观察结果、归一化目标点、手眼参数、可选已解码深度
+#   fit_points(points, target, camera_origin, pixels=None, outline=None) -> dict   点云拟合主流程
+#   fit_outline(points, target, table, normal, outline) -> dict                   轮廓约束下的拟合
+#
+# 上游调用本文件的：pick_place/__init__.py（run_transfer）。
+# 本文件调用的：geometry.py（locate/transform）、alignment.py（decode_depth）。
+# =============================================================================
+
 from collections import deque
 
 import numpy as np

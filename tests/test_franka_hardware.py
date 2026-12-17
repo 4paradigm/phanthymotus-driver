@@ -22,6 +22,16 @@ while True:
     time.sleep(0.01)
 '''
 
+WRENCH_STREAM = '''
+import json, sys, time
+while True:
+    print(json.dumps(dict(q=[0]*7, dq=[0]*7, tau_J=[0]*7, robot_mode=1,
+                           O_F_ext_hat_K=[1,2,3,4,5,6],
+                           tau_ext_hat_filtered=[7,8,9,10,11,12,13],
+                           capabilities=["joint_position", "external_wrench"])), flush=True)
+    time.sleep(0.01)
+'''
+
 
 def wait_for(predicate, timeout=3):
     deadline = time.monotonic() + timeout
@@ -97,6 +107,35 @@ class SessionTests(unittest.TestCase):
         self.assertGreater(first.snapshot()["timestamp_ms"], 0)
         manager.release("172.16.0.3", ("joint_states", "one"))
         self.assertTrue(second.snapshot()["connected"])
+
+    def test_external_wrench_is_parsed_and_capability_is_published(self):
+        factory = ReaderFactory([WRENCH_STREAM])
+        manager = self.manager(factory)
+        session = manager.acquire("172.16.0.3", ("joint_states", "one"))
+        wait_for(lambda: session.snapshot()["connected"])
+        snapshot = session.snapshot()
+        self.assertEqual(snapshot["O_F_ext_hat_K"], [1, 2, 3, 4, 5, 6])
+        self.assertEqual(snapshot["tau_ext_hat_filtered"], [7, 8, 9, 10, 11, 12, 13])
+        self.assertEqual(snapshot["capabilities"], ["joint_position", "external_wrench"])
+
+    def test_invalid_external_wrench_cannot_mark_robot_connected(self):
+        good = dict(q=[0] * 7, dq=[0] * 7, tau_J=[0] * 7, robot_mode=1,
+                    O_F_ext_hat_K=[1, 2, 3, 4, 5, 6])
+        records = [{**good, "O_F_ext_hat_K": [1] * 5},
+                   {**good, "O_F_ext_hat_K": [float("nan")] * 6},
+                   {**good, "O_F_ext_hat_K": [True] * 6},
+                   {**good, "tau_ext_hat_filtered": [1] * 6},
+                   {**good, "capabilities": "external_wrench"}]
+        for record in records:
+            with self.subTest(record=record):
+                encoded = json.dumps(record)
+                factory = ReaderFactory([f"import time; print({encoded!r}, flush=True); time.sleep(20)"])
+                manager = self.manager(factory, retry_delay=2)
+                session = manager.acquire("172.16.0.3", ("joint_states", "one"))
+                wait_for(lambda session=session: session.snapshot()["error"] is not None)
+                self.assertFalse(session.snapshot()["connected"])
+                self.assertNotIn("q", session.snapshot())
+                manager.close()
 
     def test_stale_sample_disappears_and_reader_is_restarted(self):
         record = json.dumps(dict(q=[0] * 7, dq=[0] * 7, tau_J=[0] * 7, robot_mode=1))

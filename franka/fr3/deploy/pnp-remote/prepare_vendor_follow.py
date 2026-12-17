@@ -1,4 +1,12 @@
 """Prepare a right-side runtime copy with consistent gripper units."""
+
+# =============================================================================
+# 文件：franka/fr3/deploy/pnp-remote/prepare_vendor_follow.py
+# 作用：准备一份右手侧运行时副本，并统一夹爪单位（mm <-> m），避免左右侧单位不一致。
+# 主要定义：prepare(source)
+# 上游：install-pnp.sh / 部署流程；下游：文件系统。
+# =============================================================================
+
 from pathlib import Path
 import sys
 

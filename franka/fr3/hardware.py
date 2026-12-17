@@ -1,5 +1,35 @@
 """One native state/control connection per Franka IP, shared by canvas cards."""
 
+# =============================================================================
+# 文件：franka/fr3/hardware.py
+# 作用：机械臂会话层。为每个机器人 IP 监督一个 native 进程（/usr/local/bin/franka-state-reader <ip>），
+#       解析它的 JSON 状态流、仲裁"同一时刻只允许一条运动"、把 MOVE/PATH/TIMED/STOP 写进它的 stdin。
+#       这是唯一直接与 libfranka 子进程对话的 Python 文件。
+#
+# 主要定义：
+#   canonical_ip(value) -> str                       校验并规范化 IPv4 字面量
+#   _joints(values, name) -> list[float]             校验 7 个有限角度
+#   _vector(values, name, length) -> list[float]     校验 length 个有限数（新版：用于外力 6 维 / 力矩 7 维）
+#   RobotSession(address, *, reader_path=None, ...) 单个机器人的 SDK 会话
+#       snapshot()                    -> dict  非阻塞快照（含 O_F_ext_hat_K、dq、robot_mode、motion）
+#       move(owner, target_rad, ...)  -> str   提交一次 MOVE，返回 command_id
+#       move_path(owner, points,...)  -> str   提交一次 PATH（<=21 控制点的三次样条）
+#       move_timed(owner, segments, speed_rad_s, tolerance_rad, timeout_s) -> str
+#                                              提交一次 TIMED（MoveIt 轨迹的 6×7 控制点，新版守护下降也走它）
+#       motion(command_id=None)       -> dict  查询运动状态 succeeded/failed/cancelled/rejected
+#       wait(command_id, timeout)     -> dict  阻塞等终态
+#       stop_motion(owner=None, command_id=None) -> dict  发 STOP（owner=None 等于机器人级急停）
+#       _accept(line) / _accept_event(event)   解析 native 的 state / motion / stop 行
+#   SessionManager(*, session_factory=None, ...)    按 IP 复用会话并做独占租约
+#       acquire(address, owner, *, exclusive=False) -> RobotSession
+#       release(address, owner) -> None
+#
+# 上游调用本文件的：device.py（状态卡/运动卡）、pick_place/remote_execution.py（local.move_timed、
+#                   stop_motion、motion、snapshot）、gripper_hardware.py（继承 RobotSession）。
+# 本文件调用的：native/read_state.cpp（作为子进程）、native/joint_motion.h（协议定义）、
+#               franka/fr3/arm_ips.py（canonical_ip）。
+# =============================================================================
+
 from __future__ import annotations
 
 import copy
@@ -26,6 +56,14 @@ def _joints(values, name):
             or any(isinstance(v, bool) or not isinstance(v, (int, float))
                    or not math.isfinite(v) for v in values)):
         raise ValueError(f"{name} must contain seven finite numbers")
+    return list(values)
+
+
+def _vector(values, name, length):
+    if (not isinstance(values, (list, tuple)) or len(values) != length
+            or any(isinstance(v, bool) or not isinstance(v, (int, float))
+                   or not math.isfinite(v) for v in values)):
+        raise ValueError(f"{name} must contain {length} finite numbers")
     return list(values)
 
 
@@ -396,6 +434,17 @@ class RobotSession:
                         any(type(v) not in (int, float) or not math.isfinite(v) for v in pose)):
                     raise ValueError(f"Reader {name} must contain sixteen finite numbers")
                 sample[name] = list(pose)
+        # Optional read-only force-library estimates. Older native binaries do
+        # not publish them; the pick-place card falls back explicitly.
+        for name, length in (("O_F_ext_hat_K", 6), ("tau_ext_hat_filtered", 7)):
+            if name in record:
+                sample[name] = _vector(record[name], "Reader " + name, length)
+        capabilities = record.get("capabilities")
+        if capabilities is not None:
+            if (not isinstance(capabilities, list)
+                    or any(not isinstance(value, str) for value in capabilities)):
+                raise ValueError("Reader capabilities must be a list of strings")
+            sample["capabilities"] = list(capabilities)
         with self._lock:
             if self._stop.is_set() or self._connection_broken:
                 return False

@@ -1,4 +1,22 @@
 """Install the image's support sources over an authenticated SSH connection."""
+
+# =============================================================================
+# 文件：franka/fr3/pnp_initialize.py
+# 作用：经认证 SSH 把镜像内自带的支撑源码安装到 PNP 控制器上，并读取从臂配置，
+#       为后续 MoveIt/规划 worker 准备运行环境。
+#
+# 主要定义：
+#   package() / paths() -> ...                      打包镜像内 support 源码与目标路径
+#   authenticated_command(host, password, command, timeout=15, payload=None) -> str
+#                                                   带口令的单次远端命令
+#   read_slave_config(host, password) -> dict       读从臂配置
+#   initialize(host, password, progress, slave_ips=None, read_vendor=True)
+#                                                   完整初始化流程
+#
+# 上游调用本文件的：arm_ip_sync.py。
+# 本文件调用的：pnp_install_remote.py（远端侧的安装脚本）。
+# =============================================================================
+
 import base64
 import hashlib
 import json

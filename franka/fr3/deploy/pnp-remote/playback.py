@@ -1,4 +1,13 @@
 """Run a recorded Teach session through the workstation's Polymetis backend."""
+
+# =============================================================================
+# 文件：franka/fr3/deploy/pnp-remote/playback.py
+# 作用：把一条录制的示教轨迹通过工作站厂商后端（Polymetis 等）回放，含后端起停与反馈新鲜度校验。
+# 主要定义：load_trajectory(name)、_fresh/_ready_joints/_check_backends/_wait_for_feedback/
+#           _start_backends、run(arm, stamps, points)
+# 上游：run_right.py（run_playback_arm）；下游：厂商后端脚本、execution_status.py。
+# =============================================================================
+
 from datetime import datetime
 import math
 from pathlib import Path

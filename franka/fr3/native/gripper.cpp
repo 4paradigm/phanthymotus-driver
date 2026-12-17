@@ -1,3 +1,15 @@
+// ============================================================================
+// 文件：franka/fr3/native/gripper.cpp
+// 作用：Franka Hand 侧常驻进程，对接 franka::Gripper SDK：解析 GRASP/HOME/SET_POSITION/STOP，
+//       执行夹取/回零/定位，并把宽度、is_grasped、时间戳以 JSON 行输出。
+//
+// 主要结构：命令解析、状态轮询线程、命令执行与事件输出（与 read_state.cpp 同一套协议风格）。
+//
+// 输入：stdin 命令行；输出：stdout JSON 状态与事件。
+// 上游（Python 侧）：franka/fr3/gripper_hardware.py:GripperSession。
+// 本文件依赖：libfranka（franka::Gripper）。
+// ============================================================================
+
 // Independent Franka Hand connection; does not acquire the arm's FCI connection.
 // stdin: MOVE id speed width timeout | GRASP id speed width force inner outer timeout
 //        HOME id timeout | STOP id | QUIT. Distances are metres, speeds m/s, forces N.

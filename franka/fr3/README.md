@@ -236,3 +236,34 @@ in the error before connecting to hardware. Optional `min_width_mm` and
 22 mm is converted to SDK inner/outer tolerances of 2 mm each (total span 4 mm).
 An omitted lower/upper bound uses target minus/plus 5 mm, bounded to 0–80 mm.
 The limits describe acceptable grasp width, not extra move commands.
+
+## Guarded placement
+
+`vision_pick_and_drop` can stop the place descent when the table starts carrying
+the object, instead of opening at a fixed planned height. It uses the read-only
+`O_F_ext_hat_K` estimate published by `franka-state-reader`; the control loop is
+unchanged. The default is `place_shadow: true`, which logs the detector output
+but still descends to the planned point. After calibration, set
+`place_shadow: false` to enable the controlled support stop.
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `place_pre_mm` | 30 | Carry stops this far above the planned land |
+| `place_search_mm` | 8 | Maximum guarded search below the planned land |
+| `place_speed_deg_s` | 2 | Guarded descent joint speed |
+| `place_support_alpha` | 0.9 | Fraction of measured object weight required on the table |
+| `place_contact_min_n` | 2 | Below this weight, use the following-error fallback |
+| `place_weight_default_n` | 5 | Fallback only if the measured weight is near zero |
+| `place_open_speed_mm_s` | 8 | Slow release opening speed |
+| `place_debounce` | 4 | Consecutive 30 Hz samples required |
+| `place_following_error_deg` | 0.2 | Light-object joint-deflection threshold |
+| `place_force_sign` | 1 | Flip to -1 if the normal-force estimate has the opposite sign |
+| `place_shadow` | true | Log only; do not stop on support |
+| `on_no_contact` | error | `error`: keep holding; `open`: release at search bottom |
+
+`O_F_ext_hat_K` is an estimate in the robot base frame, not a wrist F/T sensor.
+The detector tares at the pre-place pose and compares the force change along the
+table normal with the object weight measured as
+`|F_loaded - F_empty|`. A release is confirmed by the residual force returning
+to the empty-hand baseline.
+

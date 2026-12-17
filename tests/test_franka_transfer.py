@@ -51,3 +51,4 @@ class TransferTests(unittest.TestCase):
         place = targets['carry'][-1]
         np.testing.assert_allclose(place[:3, :3], transfer.rotation(-normal, np.pi / 4) @ orientation)
         np.testing.assert_allclose(targets['place_lift'][:3, 3] - place[:3, 3], .15 * normal)
+        np.testing.assert_allclose(targets['pre_place'][:3, 3] - place[:3, 3], .03 * normal)

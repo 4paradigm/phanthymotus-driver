@@ -1,5 +1,18 @@
 """Send a bounded joint-goal request to the controller host's MoveIt action."""
 
+# =============================================================================
+# 文件：franka/fr3/pick_place/controller_plan.py
+# 作用：控制器侧 ROS2 脚本（在 worker 里执行）：把请求翻译成 MoveIt 的 FK/IK/关节规划/笛卡尔规划，
+#       返回统一结构的 plan 字典（joint_names、points、code、fraction、succeeded 等）。
+#
+# 主要定义：
+#   wait(node, future, timeout)             等待 ROS future
+#   （模块内脚本函数）fk / ik / plan_joint / plan_cartesian   —— 由 controller_session.call 调用
+#
+# 上游调用本文件的：controller_session.py（远端执行）、controller_ssh.py（打包进 worker）。
+# 本文件调用的：ROS2 / MoveIt（moveit_msgs、tf2）。
+# =============================================================================
+
 from hardware import JOINT_LOWER, JOINT_MARGIN, JOINT_UPPER
 
 JOINT_PATH_BOUNDS = [(lo + .05, hi - .05) for lo, hi in zip(JOINT_LOWER, JOINT_UPPER)]

@@ -1,4 +1,12 @@
 """Read left/right IP assignments from the manufacturer's PNP configuration."""
+
+# =============================================================================
+# 文件：franka/fr3/deploy/pnp-remote/read_vendor_ips.py
+# 作用：从厂商 PNP 配置中读取左右臂 IP 分配（只读）。
+# 主要定义：read_vendor_ips(home=None) -> dict
+# 上游：arm_ip_sync.py 的远端读取路径、run_*.py；下游：标准库。
+# =============================================================================
+
 import ipaddress
 import json
 from pathlib import Path

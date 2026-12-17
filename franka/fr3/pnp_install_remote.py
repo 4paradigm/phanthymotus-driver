@@ -1,4 +1,16 @@
 """Receive and install the authenticated image support package."""
+
+# =============================================================================
+# 文件：franka/fr3/pnp_install_remote.py
+# 作用：远端安装脚本（在 PNP 控制器上执行，由 pnp_initialize.py 通过 SSH 传入）。
+#       校验目标路径后落盘 support 源码包，不做任何机器人运动。
+#
+# 主要定义：模块级流程（无公共函数），入口在文件末尾。
+#
+# 上游调用本文件的：pnp_initialize.py（远端执行）。
+# 本文件调用的：标准库 base64/json/os/ipaddress，以及远端文件系统。
+# =============================================================================
+
 import base64, ipaddress, json, os
 from pathlib import Path
 import subprocess, sys, tempfile

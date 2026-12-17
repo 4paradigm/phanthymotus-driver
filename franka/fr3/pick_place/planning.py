@@ -1,4 +1,22 @@
 """Generate wrist grasp targets for MoveIt."""
+
+# =============================================================================
+# 文件：franka/fr3/pick_place/planning.py
+# 作用：抓取候选位姿生成。围绕物体中心按多个 yaw 角采样"腕部朝下的抓取位姿"，
+#       并按手爪几何算出抓取深度与宽度约束。
+#
+# 主要定义：
+#   rotation(axis, angle) -> np.ndarray        轴角 -> 3x3 旋转
+#   rigid(r, p) -> np.ndarray                  旋转 + 位移 -> 4x4 齐次矩阵
+#   grasp_targets(observation, scene, profile, *, extra_retreat_mm=0, only_yaw=None) -> list[dict]
+#       功能：生成候选抓取（含 poses、yaw_deg、grasp_width_mm、sdk_to_pad_offset_mm 等）
+#       输入：观察、场景、规划配置、可选额外撤退距离与限定 yaw
+#       输出：候选列表（按 yaw 排序）
+#
+# 上游调用本文件的：pick_place/__init__.py（run_transfer 里选候选）、spline_worker.py（复用 rigid/rotation）。
+# 本文件调用的：geometry.py（transform）、hardware.py（关节上下限）。
+# =============================================================================
+
 import math
 
 import numpy as np
