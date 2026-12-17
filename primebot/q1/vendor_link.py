@@ -1,7 +1,7 @@
 """The single process that talks to the Q1 over its vendor Fast DDS network.
 
 Fast DDS profiles are process-wide, so everything on the Q1's domain 0 lives in
-one child process: the BMS subscription, the motion-control state, the SDK
+one child process: the BMS and IMU subscriptions, the motion-control state, the SDK
 service clients and the tracking of a running motion. The driver process keeps
 only Core's domain 42. `VendorLink` is the driver-side handle; it restarts the
 child when it dies and never replays a request.
@@ -48,6 +48,13 @@ class LinkSession:
             self.outcome = self.tracker.update(common, time.monotonic())
 
     def handle(self, kind, rid, payload, deadline):
+        if kind == "reserve_teaching":
+            # Covers locomotion workers and a preset whose reply missed its
+            # caller's deadline (and therefore never entered _tracked).
+            idle = (self.tracker is None and self.motion is not None
+                    and self.motion.state.get("busy") is False)
+            self.send(("reply", rid, {"body_idle": idle}))
+            return
         if kind == "light":
             if self.light is None:
                 self.send(("reply", rid, {"state": "unavailable", "accepted": False,
@@ -124,7 +131,7 @@ class LinkSession:
             self.tracker = self.tracker_id = self.outcome = None
 
 
-def run_link(domain, conn, cancelled, *, loco_state_output=None, locomotion=False):
+def run_link(domain, conn, cancelled, *, loco_state_output=None, imu_output=None, locomotion=False):
     from common import logsafe
     logsafe.install(check_fd=False)
     motion = speech = None
@@ -195,6 +202,11 @@ def run_link(domain, conn, cancelled, *, loco_state_output=None, locomotion=Fals
             # Discovery and RPC endpoint matching happen before any request is
             # accepted, so a cold start never holds a motion for later.
             # Nothing but a close (None) can arrive before "initialized".
+            # Keep publishing IMU even when no motion services are present.
+            if imu_output is not None:
+                from imu_source import PUBLISH_PERIOD_S, forward_imu
+
+                node.create_timer(PUBLISH_PERIOD_S, lambda: forward_imu(transport.imu, imu_output))
             end = time.monotonic() + DISCOVERY_S
             while not all(transport.services().values()) and time.monotonic() < end and rclpy.ok():
                 if closing:
@@ -245,6 +257,7 @@ class VendorLink:
         self._ready = False
         self._pending = {}
         self._tracked = set()
+        self._teaching_id = None  # Owned here, survives vendor-link child restarts.
         self._battery = None
         self._unreachable = None
         self.on_done = lambda action_id, status, result: None
@@ -295,23 +308,68 @@ class VendorLink:
 
     # -- requests --------------------------------------------------------------
 
+    def reserve_teaching(self, action_id):
+        """Claim the idle body for recording or playback in the separate worker."""
+        if not action_id or not self._lock.acquire(blocking=False):
+            return False
+        try:
+            if (not self._ready or self._closing.is_set() or self._teaching_id is not None
+                    or self._call.locked() or self._tracked):
+                return False
+            # Reserve before probing the child so a manual movement cannot
+            # queue behind the probe. Roll back on any failed or lost probe.
+            self._teaching_id = action_id
+            conn = self._conn
+        finally:
+            self._lock.release()
+        reserved = False
+        try:
+            reply = self.request("reserve_teaching", action_id, 1.0)
+            with self._lock:
+                reserved = (reply.get("body_idle") is True and self._conn is conn and self._ready
+                            and not self._closing.is_set() and self._teaching_id == action_id)
+            return reserved
+        finally:
+            if not reserved:
+                self.release_teaching(action_id)
+
+    def release_teaching(self, action_id):
+        with self._lock:
+            if self._teaching_id == action_id:
+                self._teaching_id = None
+
     def request(self, kind, payload, timeout, cancelled=None):
         deadline = time.monotonic() + timeout
         light = kind == "light"
         speech = kind == "tts"
         exclusive = not (light or speech)
+        reserving = kind == "reserve_teaching"
+        # stop_motion can issue DEFAULT_POS or a mode switch. No preset can
+        # be active under a teaching reservation, so never reset the arms here.
+        changes_pose = kind in ("motion", "stop_motion") or (
+            kind == "locomotion" and payload[0] not in ("info", "status", "start", "stop", "stop_move"))
         if exclusive:
             none_sent = {"mode_request_sent": False, "motion_request_sent": False, "execution_confirmed": False}
-            if not self._call.acquire(timeout=timeout):
+            if changes_pose:
+                teaching_busy = {"state": "busy", "accepted": False, **none_sent,
+                                 "message": "Recording or playback is using body control. "
+                                            "No motion command was sent."}
+                with self._lock:
+                    if self._teaching_id is not None:
+                        return teaching_busy
+            if not self._call.acquire(timeout=0 if reserving else timeout):
                 return {"state": "busy", **none_sent, "message": "另一个请求仍在处理，本次未发送"}
         else:
             none_sent = {"accepted": False, "command_sent": False, "execution_confirmed": False}
         rid = None
         try:
-            # A light change never queues behind process startup or a motion RPC.
-            if not self._lock.acquire(blocking=not light):
+            # Light changes and new teaching sessions never wait for startup.
+            if not self._lock.acquire(blocking=not (light or reserving)):
                 return {"state": "busy", **none_sent, "message": "厂家连接正忙，本次未发送"}
             try:
+                # A reservation may have started while we waited for _call.
+                if changes_pose and self._teaching_id is not None:
+                    return teaching_busy
                 if cancelled is not None and cancelled.is_set():
                     return {"state": "cancelled", **none_sent, "message": "卡片已停止，本次未发送"}
                 if not self._ready or self._closing.is_set():
@@ -335,7 +393,7 @@ class VendorLink:
                     slot["progress"].update(accepted=None, command_sent=None)
                 rid = uuid4().hex
                 self._pending[rid] = slot
-                if exclusive:
+                if exclusive and not reserving:
                     self._cancel.clear()
                 try:
                     # Leave the child time to answer its own timeout through the pipe.
