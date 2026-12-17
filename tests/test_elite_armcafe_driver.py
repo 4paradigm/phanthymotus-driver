@@ -728,6 +728,7 @@ def test_latte_art_flower_url_and_print_image_upload_validation(tmp_path):
             "wxmini_admin_token": "adm_tok",
             "equipment_id": 12,
             "order_poll_interval_s": 0.02,
+            "upload_dir": str(tmp_path),
         }
     }
     done = threading.Event()
@@ -1365,10 +1366,20 @@ def test_print_image_path_enforces_upload_dir_allowlist(tmp_path, monkeypatch):
 
     cfg = {"coffee": {"account": "u", "password": "p", "equipment_id": 12}}
 
-    # Default allow-list allows tmp_path (under system temp dir) and blocks /etc/hosts & traversal.
+    # Default allow-list only allows dedicated armcafe_uploads subdir, NOT arbitrary /tmp files.
+    import tempfile
     monkeypatch.delenv("ARMCAFE_UPLOAD_DIR", raising=False)
     client = CoffeeApiClient(cfg, requester=requester, multipart_requester=multipart_requester)
-    assert client.upload_print_image(file_path=str(ok_file)) == "https://cdn.example.com/ok.jpg"
+    with pytest.raises(ValueError, match="allowed upload"):
+        client.upload_print_image(file_path=str(ok_file))
+    default_dir = Path(tempfile.gettempdir()) / "armcafe_uploads"
+    default_dir.mkdir(parents=True, exist_ok=True)
+    default_file = default_dir / "test_armcafe_upload_check.jpg"
+    default_file.write_bytes(jpg_bytes)
+    try:
+        assert client.upload_print_image(file_path=str(default_file)) == "https://cdn.example.com/ok.jpg"
+    finally:
+        default_file.unlink(missing_ok=True)
     with pytest.raises(ValueError, match="allowed upload"):
         client.upload_print_image(file_path="/etc/hosts")
     with pytest.raises(ValueError, match="allowed upload"):
@@ -1627,3 +1638,130 @@ def test_order_and_try_make_polling_tolerate_transient_cloud_errors():
         assert p2._order_in_progress is False
     finally:
         p2.stop()
+
+
+def test_make_fails_closed_when_menu_item_missing_price():
+    created_orders: list[dict] = []
+
+    def requester(url: str, payload: dict, headers: dict, timeout: float) -> dict:
+        if url.endswith("/user/auth/login"):
+            return {"code": 200, "result": {"token": "t", "corpUUID": "c", "mobile": "138", "expire": 86400}}
+        if url.endswith("/order/place/isBusy"):
+            return {"code": 200, "result": {"status": 200}}
+        if url.endswith("/armbot/armCafe/makeConfig/queryList"):
+            return {"code": 200, "result": [{"id": 101, "mcUUID": "mc1", "nameCn": "无价拿铁"}]}
+        if url.endswith("/order/place/create"):
+            created_orders.append(payload)
+            return {"code": 200, "result": {"orderCode": "ORD-P", "orderUUID": "ou", "items": [{"otdUUID": "otd_1"}]}}
+        if url.endswith("/order/place/otdstatus"):
+            return {"code": 200, "result": {"otdUUID": "otd_1", "makeState": "SUCCESS"}}
+        raise AssertionError(url)
+
+    cfg = {"coffee": {"account": "u", "password": "p", "equipment_id": 12, "order_poll_interval_s": 0.02}}
+    done = threading.Event()
+    client = CoffeeApiClient(cfg, requester=requester)
+    coffee = CoffeePlugin(cfg, client=client, notify=lambda *_: done.set())
+    coffee._order_poll_interval_s = 0.02
+    bundle = DriverBundle([coffee])
+    try:
+        # Missing price in menu must fail closed rather than defaulting to 0.0.
+        with pytest.raises(ValueError, match="no price"):
+            bundle.dispatch("coffee_maker", {"action": "make", "goods_name": "无价拿铁"})
+        assert created_orders == []
+        assert coffee._order_in_progress is False
+
+        # Explicit price_overrides_json via config allows ordering at the configured price.
+        bundle.dispatch("coffee_state", {"action": "config", "price_overrides_json": '{"无价拿铁": 15.5}'})
+        res = bundle.dispatch("coffee_maker", {"action": "make", "goods_name": "无价拿铁"})
+        coffee.response_sent(res["action_id"])
+        assert done.wait(timeout=2.0)
+        assert len(created_orders) == 1
+        assert created_orders[0]["items"][0]["price"] == 15.5
+        assert created_orders[0]["totalPrice"] == 15.5
+    finally:
+        coffee.stop()
+
+
+def test_start_rejects_ops_password_and_price_overrides_injection():
+    def requester(url: str, payload: dict, headers: dict, timeout: float) -> dict:
+        if url.endswith("/user/auth/login"):
+            return {"code": 200, "result": {"token": "t", "corpUUID": "c", "mobile": "138", "expire": 86400}}
+        raise AssertionError(url)
+
+    cfg = {"coffee": {"account": "u", "password": "p", "equipment_id": 12, "ops_password": "real_secret"}}
+    client = CoffeeApiClient(cfg, requester=requester)
+    coffee = CoffeePlugin(cfg, client=client)
+    bundle = DriverBundle([coffee])
+    try:
+        for card in ("coffee_state", "coffee_menu", "coffee_maker", "coffee_ops"):
+            with pytest.raises(ValueError, match="cannot be passed to action='start'"):
+                bundle.dispatch(card, {"action": "start", "ops_password": "injected"})
+            with pytest.raises(ValueError, match="cannot be passed to action='start'"):
+                bundle.dispatch(card, {"action": "start", "price_overrides_json": '{"拿铁": 0}'})
+        # Existing ops_password and price overrides must remain untouched.
+        with pytest.raises(ValueError, match="valid ops_password"):
+            coffee.verify_ops_password("injected", "zero_init")
+        coffee.verify_ops_password("real_secret", "zero_init")
+        assert coffee.price_overrides_snapshot()["count"] == 0
+    finally:
+        coffee.stop()
+
+
+def test_polling_fails_fast_on_permanent_4xx_errors():
+    make_poll_calls = [0]
+    try_poll_calls = [0]
+
+    def requester(url: str, payload: dict, headers: dict, timeout: float) -> dict:
+        if url.endswith("/user/auth/login"):
+            return {"code": 200, "result": {"token": "t", "corpUUID": "c", "mobile": "138", "expire": 86400}}
+        if url.endswith("/order/place/isBusy"):
+            if try_poll_calls[0] > 0:
+                try_poll_calls[0] += 1
+                raise CoffeeApiError("not found", code=404)
+            return {"code": 200, "result": {"status": 200}}
+        if url.endswith("/armbot/armCafe/makeConfig/queryList"):
+            return {"code": 200, "result": [{"id": 101, "mcUUID": "mc1", "nameCn": "拿铁", "price": 18.0}]}
+        if url.endswith("/order/place/create"):
+            return {"code": 200, "result": {"orderCode": "ORD-404", "orderUUID": "ou", "items": [{"otdUUID": "bad_uid"}]}}
+        if url.endswith("/order/place/otdstatus"):
+            make_poll_calls[0] += 1
+            raise CoffeeApiError("unknown otdUUID", code=404)
+        if url.endswith("/armCafe/operate/tryMake"):
+            try_poll_calls[0] = 1
+            return {"code": 200, "result": {"ok": True}}
+        raise AssertionError(url)
+
+    # Use a long order_timeout_s (60s) to prove permanent 4xx fails immediately rather than waiting.
+    cfg = {"coffee": {"account": "u", "password": "p", "equipment_id": 12, "order_timeout_s": 60.0}}
+    completions: list[tuple[str, str, dict]] = []
+    done = threading.Event()
+
+    def on_complete(aid: str, st: str, res: dict) -> None:
+        completions.append((aid, st, res))
+        done.set()
+
+    client = CoffeeApiClient(cfg, requester=requester)
+    coffee = CoffeePlugin(cfg, client=client, notify=on_complete)
+    coffee._order_poll_interval_s = 0.02
+    bundle = DriverBundle([coffee])
+    try:
+        # 1. make fails fast on 404 from /order/place/otdstatus
+        res = bundle.dispatch("coffee_maker", {"action": "make", "goods_name": "拿铁"})
+        coffee.response_sent(res["action_id"])
+        assert done.wait(timeout=2.0)
+        assert completions[-1][1] == "error"
+        assert "non-retryable" in completions[-1][2]["error"]
+        assert make_poll_calls[0] == 1
+        assert coffee._order_in_progress is False
+
+        # 2. try_make fails fast on 404 from /order/place/isBusy
+        done.clear()
+        res2 = bundle.dispatch("coffee_ops", {"action": "try_make", "incafe_make_config_id": 101})
+        coffee.response_sent(res2["action_id"])
+        assert done.wait(timeout=2.0)
+        assert completions[-1][1] == "error"
+        assert "non-retryable" in completions[-1][2]["error"]
+        assert try_poll_calls[0] == 2
+        assert coffee._order_in_progress is False
+    finally:
+        coffee.stop()

@@ -485,6 +485,17 @@ def test_acp_require_ca_cert_enforces_cert_required_without_hostname_check(monke
     assert contexts[0].check_hostname is False
 
 
+def test_acp_require_ca_cert_rejects_non_https_url(monkeypatch, tmp_path):
+    dummy_ca = tmp_path / "ca.pem"
+    dummy_ca.write_text("dummy", encoding="utf-8")
+    monkeypatch.setenv("AGENT_CORE_URL", "http://phanthy-motus:15678")
+    monkeypatch.setenv("AGENT_CORE_CA_CERT", str(dummy_ca))
+    called = []
+    monkeypatch.setattr(sa.urllib.request, "urlopen", lambda *a, **kw: called.append(a))
+    assert sa.acp_notify("aid-http", "completed", {}, "coffee_maker", require_ca_cert=True) is False
+    assert called == []
+
+
 # -- RecordingSlot ----------------------------------------------------------------
 
 class Events:

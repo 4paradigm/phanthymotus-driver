@@ -266,15 +266,22 @@ def acp_notify(action_id, status, result, tool, *, retries=0, verify_ack=False,
     Never raises: a lost callback is logged and reported as False. TLS checks are
     skipped only for https URLs whose host is exactly in *hostname_whitelist*
     (the local self-signed Core), never by substring. When *require_ca_cert* is
-    True, HTTPS calls require a valid CA file from ``AGENT_CORE_CA_CERT`` with
-    ``CERT_REQUIRED`` and ``check_hostname = False`` (Agent Core's self-signed
-    cert has no SAN).
+    True, ``AGENT_CORE_URL`` must use ``https://`` and provide a valid CA file
+    from ``AGENT_CORE_CA_CERT`` with ``CERT_REQUIRED`` and ``check_hostname = False``
+    (Agent Core's self-signed cert has no SAN).
     """
     url = os.environ.get("AGENT_CORE_URL", "https://localhost:15678").rstrip("/")
     payload = json.dumps({"action_id": action_id, "status": status, "result": result,
                           "tool": tool, "ts": time.time()}, default=str).encode()
     parts = urlsplit(url)
-    if parts.scheme == "https" and require_ca_cert:
+    if require_ca_cert:
+        if parts.scheme != "https":
+            print(
+                f"[{tool}] ACP callback failed for action {action_id}: "
+                f"require_ca_cert requires an https AGENT_CORE_URL (got scheme={parts.scheme!r})",
+                flush=True,
+            )
+            return False
         cert_path = os.environ.get("AGENT_CORE_CA_CERT", "").strip()
         if not cert_path or not os.path.isfile(cert_path):
             print(

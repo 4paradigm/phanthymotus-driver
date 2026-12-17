@@ -86,8 +86,9 @@ class CoffeePlugin:
         self._menu_poller_running = False
         self._state_stop_event = threading.Event()
         self._menu_stop_event = threading.Event()
-        # Separate event for active cloud-order workers so card-level stop() never drops
-        # an already submitted cloud order or its in-progress lock.
+        # Separate shutdown event for active cloud-order workers: card-level dispatch('stop')
+        # leaves already submitted cloud orders running, while process-level stop() sets this
+        # event to cancel workers on driver exit.
         self._order_shutdown_event = threading.Event()
         self._state_poll_thread: threading.Thread | None = None
         self._menu_poll_thread: threading.Thread | None = None
@@ -141,6 +142,15 @@ class CoffeePlugin:
                 return f"CoffeeApiError(code={exc.code})"
             return "CoffeeApiError"
         return type(exc).__name__
+
+    @staticmethod
+    def _is_transient_poll_error(exc: Exception) -> bool:
+        if isinstance(exc, CoffeeApiError) and exc.code is not None:
+            # 401/403 token refresh is already retried inside CoffeeApiClient._call();
+            # treat other 4xx (except 408/429) as permanent so polling fails fast.
+            if 400 <= exc.code < 500 and exc.code not in (408, 429):
+                return False
+        return True
 
     @classmethod
     def _unknown_busy_state(cls, exc: Exception) -> dict[str, Any]:
@@ -315,6 +325,7 @@ class CoffeePlugin:
             result,
             source,
             retries=2,
+            verify_ack=True,
             require_ca_cert=True,
         )
 
@@ -498,14 +509,24 @@ class CoffeePlugin:
             "count": len(by_id) + len(by_name),
         }
 
-    def _resolve_effective_price(self, make_config_id: int, goods_name: str, menu_price: float) -> float:
+    def _resolve_effective_price(self, make_config_id: int, goods_name: str, menu_price: Any) -> float:
         with self._lock:
             if make_config_id in self._price_overrides_by_id:
                 return self._price_overrides_by_id[make_config_id]
             name_key = goods_name.strip()
             if name_key and name_key in self._price_overrides_by_name:
                 return self._price_overrides_by_name[name_key]
-        return float(menu_price)
+        if menu_price is None or (isinstance(menu_price, str) and not menu_price.strip()):
+            raise ValueError(
+                f"menu item {goods_name or make_config_id!r} has no price; "
+                "refusing to default to 0.0 (configure price_overrides_json or verify cloud menu)"
+            )
+        try:
+            return self._parse_override_price(menu_price)
+        except ValueError as exc:
+            raise ValueError(
+                f"menu item {goods_name or make_config_id!r} has invalid price: {exc}"
+            ) from exc
 
     def is_tool_active(self, tool_name: str) -> bool:
         with self._lock:
@@ -657,7 +678,7 @@ class CoffeePlugin:
             price = self._resolve_effective_price(
                 int(matched_id),
                 str(matched_name),
-                float(matched.get("price", 0.0)),
+                matched.get("price"),
             )
             resolved_item: dict[str, Any] = {
                 "makeConfigId": int(matched_id),
@@ -743,6 +764,7 @@ class CoffeePlugin:
                             all_done = True
                             failed_uid = None
                             transient_error = ""
+                            permanent_error = ""
                             for uid in otd_uuids:
                                 if otd_states[uid] == "SUCCESS":
                                     continue
@@ -753,7 +775,11 @@ class CoffeePlugin:
                                         equipment_id=equipment_id,
                                     )
                                 except Exception as exc:
-                                    transient_error = self._format_cloud_error(exc)
+                                    formatted = self._format_cloud_error(exc)
+                                    if not self._is_transient_poll_error(exc):
+                                        permanent_error = formatted
+                                    else:
+                                        transient_error = formatted
                                     all_done = False
                                     break
                                 st = str(res.get("makeState") or res.get("state") or "WAIT_MAKE").upper()
@@ -763,6 +789,10 @@ class CoffeePlugin:
                                     break
                                 if st != "SUCCESS":
                                     all_done = False
+                            if permanent_error:
+                                final_status = "error"
+                                error_msg = f"order polling failed with non-retryable error: {permanent_error}"
+                                break
                             if transient_error:
                                 last_poll_error = transient_error
                             else:
@@ -918,6 +948,10 @@ class CoffeePlugin:
                             last_poll_error = ""
                         except Exception as exc:
                             last_poll_error = self._format_cloud_error(exc)
+                            if not self._is_transient_poll_error(exc):
+                                final_status = "error"
+                                error_msg = f"try_make polling failed with non-retryable error: {last_poll_error}"
+                                break
                             if time.time() >= deadline:
                                 final_status = "error"
                                 error_msg = (
@@ -1010,7 +1044,7 @@ class CoffeePlugin:
         action = str(action or "status").strip().lower()
         if tool_name not in ("coffee_state", "coffee_menu", "coffee_maker", "coffee_ops"):
             return None
-        if action in ("config", "start"):
+        if action == "config":
             if "base_url" in args and str(args.get("base_url") or "").strip():
                 raise ValueError("base_url can only be configured via ARMCAFE_API_BASE_URL environment variable")
             has_cfg_keys = any(k in args for k in _CONFIG_KEYS)
@@ -1032,8 +1066,15 @@ class CoffeePlugin:
                 )
             else:
                 summary = self.client.config_summary()
-            if action == "config":
-                return {"state": "configured", "coffee": summary}
+            return {"state": "configured", "coffee": summary}
+        if action == "start":
+            if "base_url" in args and str(args.get("base_url") or "").strip():
+                raise ValueError("base_url can only be configured via ARMCAFE_API_BASE_URL environment variable")
+            forbidden = [k for k in _CONFIG_KEYS if k in args]
+            if forbidden:
+                raise ValueError(
+                    f"configuration keys {forbidden} cannot be passed to action='start'; use coffee_state config"
+                )
 
         if tool_name == "coffee_state":
             if action == "info":

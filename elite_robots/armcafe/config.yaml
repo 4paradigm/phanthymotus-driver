@@ -24,4 +24,3 @@ ros:
   # (core_domain_id: null avoids creating a duplicate ROS2 context/executor).
   robot_domain_id: 42
   core_domain_id: null
-  robot_interface: lo

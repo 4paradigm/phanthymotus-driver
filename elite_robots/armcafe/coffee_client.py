@@ -18,6 +18,7 @@ from urllib.request import Request, urlopen
 DEFAULT_BASE_URL = "https://coffee.qarmbot.cn/api"
 PORTAL_APP_CODE = "inCafe"
 MAX_PRINT_IMAGE_BYTES = 2 * 1024 * 1024
+DEFAULT_UPLOAD_SUBDIR = "armcafe_uploads"
 
 BUSY_STATUS_DESCRIPTIONS: dict[int, str] = {
     200: "idle",
@@ -981,7 +982,10 @@ class CoffeeApiClient:
             elif self._configured_upload_dir is not None:
                 allowed_dirs = (self._configured_upload_dir,)
             else:
-                allowed_dirs = (Path("/tmp"), Path(tempfile.gettempdir()))
+                allowed_dirs = (
+                    Path(tempfile.gettempdir()) / DEFAULT_UPLOAD_SUBDIR,
+                    Path("/tmp") / DEFAULT_UPLOAD_SUBDIR,
+                )
             p = _resolve_upload_path(str(file_path), allowed_dirs)
             if not p.is_file():
                 raise ValueError(f"print image file not found: {file_path}")
