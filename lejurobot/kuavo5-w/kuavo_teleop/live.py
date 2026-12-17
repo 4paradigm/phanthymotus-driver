@@ -11,7 +11,7 @@ import threading
 import time
 
 from .model import ARM_NAMES, BODY_NAMES, HEAD_NAMES, PreviewModel, SIDES
-from .teach import Recorder
+from .teach import shared_recorder
 
 ARM_TOPIC = '/kuavo_arm_traj'
 CHANNELS = ('arms', 'lower_body', 'base')
@@ -80,12 +80,8 @@ class LiveExecutor:
         self._last_measured_arm = None
         self._last_commanded_arm = None
         self._limited_joints = 0
-        self.recorder = Recorder(cfg.get('recording_dir') or None)
         # The teaching card drives this same recorder; one owner per bundle.
-        try:
-            self.bundle.teleop_recorder = self.recorder
-        except AttributeError:
-            pass
+        self.recorder = shared_recorder(bundle, cfg.get('recording_dir'))
 
     def _snapshot(self):
         snapshot = self.bundle.sensors.teleop_snapshot()
@@ -206,12 +202,9 @@ class LiveExecutor:
 
     def _require_control(self):
         b = self.bundle
-        if b._closing or b._transition is not None:
-            raise RuntimeError('robot_control_transition_or_shutdown')
-        if b.state.motion_send_uncertain or b._resume_unresolved() or b._mode_unresolved():
-            raise RuntimeError('robot_control_reconciliation_required')
-        if b.spatial.unresolved():
-            raise RuntimeError('spatial_control_busy')
+        blocker = b.control_blocker()
+        if blocker:
+            raise RuntimeError(blocker)
         # Read-only readiness checks. Operator must prepare BaseArm control
         # separately; a grip can never enable a robot or wait for services.
         try:

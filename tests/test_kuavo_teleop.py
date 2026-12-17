@@ -1586,8 +1586,7 @@ class PluginTest(unittest.TestCase):
     def test_teaching_only_configuration_cannot_execute_a_recording(self):
         import tempfile
         bundle_type, ros1 = self._bundle_factory_without_ros()
-        for config_key, explicit_disabled in (('kuavo5w_teaching', False), ('kuavo5w_teaching', True),
-                                             ('teaching', False), ('teaching', True)):
+        for config_key, explicit_disabled in (('kuavo5w_teaching', False), ('kuavo5w_teaching', True)):
             with self.subTest(config_key=config_key, explicit_disabled=explicit_disabled), tempfile.TemporaryDirectory() as folder:
                 plugins = {config_key: {'enabled': True, 'recording_dir': folder}}
                 if explicit_disabled:
@@ -1851,14 +1850,12 @@ class FakeBundle:
     def __init__(self, q):
         self.sensors, self.ros1 = FakeSensors(q), FakeROS1()
         self.tracker, self.state, self.spatial = FakeTracker(), FakeState(), FakeSpatial()
-        self._closing, self._transition = False, None
         self.head_zeroed = 0
+        self.teleop_recorder = None
 
-    def _resume_unresolved(self):
-        return False
-
-    def _mode_unresolved(self):
-        return False
+    def control_blocker(self):
+        # Mirrors KuavoBundle.control_blocker for the state this fake models.
+        return 'robot_control_reconciliation_required' if self.state.motion_send_uncertain else None
 
     def zero_head(self):
         self.head_zeroed += 1

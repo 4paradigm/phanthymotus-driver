@@ -11,9 +11,9 @@ from uuid import uuid4
 from common.skill_workbench import TeachingPlugin
 
 from .model import ARM_NAMES, SIDES
-from .teach import (COMPLETION_TIMEOUT, MAX_BYTES, Player, Recorder, SCHEMA, checked_playback_frames, check_playback_duration,
+from .teach import (COMPLETION_TIMEOUT, MAX_BYTES, Player, SCHEMA, checked_playback_frames, check_playback_duration,
                     list_recordings, read_recording, read_recording_bytes, recording_path, parse_recording, playback_active,
-                    speed_scale_field, validate_speed_scale)
+                    shared_recorder, speed_scale_field, validate_speed_scale)
 
 
 class KuavoTeachingAdapter:
@@ -302,9 +302,7 @@ class KuavoTeachingPlugin:
     def __init__(self, plugin_cfg, namespace, ros2, *, bundle=None, factory=None, control=None):
         if bundle is None:
             raise ValueError("teaching_requires_the_robot_bundle")
-        self.recorder = getattr(bundle, "teleop_recorder", None)
-        if self.recorder is None:
-            self.recorder = bundle.teleop_recorder = Recorder((plugin_cfg or {}).get("recording_dir"))
+        self.recorder = shared_recorder(bundle, (plugin_cfg or {}).get("recording_dir"))
         self.adapter = KuavoTeachingAdapter(bundle, self.recorder, control)
         self.workbench = KuavoTeachingWorkbench(self.adapter, self.recorder.directory.parent / "skills", self.PREFIX)
 
@@ -322,6 +320,9 @@ class KuavoTeachingPlugin:
             return self.workbench.dispatch(action, args or {})
         except (ValueError, RuntimeError, OSError, KeyError) as exc:
             return {"state": "error", "error": str(exc)}
+
+    def playing(self):
+        return bool(self.adapter.player.status()["playing"])
 
     def response_sent(self, action_id):
         self.adapter.player.response_sent(action_id)

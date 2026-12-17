@@ -198,6 +198,26 @@ class DriverContractTests(unittest.TestCase):
 
     def tearDown(self):
         self.bundle.close()
+
+    def test_control_blocker_is_the_public_readiness_check_for_streamed_arms(self):
+        with self.bundle.tracker.lock:
+            self.assertIsNone(self.bundle.control_blocker())
+            self.bundle.state.motion_send_uncertain = True
+            self.assertEqual(self.bundle.control_blocker(), 'robot_control_reconciliation_required')
+            self.bundle.state.motion_send_uncertain = False
+            self.bundle._closing = True
+            self.assertEqual(self.bundle.control_blocker(), 'robot_control_transition_or_shutdown')
+            self.bundle._closing = False
+            with patch.object(self.bundle.spatial, 'unresolved', return_value=True):
+                self.assertEqual(self.bundle.control_blocker(), 'spatial_control_busy')
+            self.assertIsNone(self.bundle.control_blocker())
+
+    def test_playback_active_asks_each_card_through_playing(self):
+        from kuavo_teleop.teach import playback_active
+        self.assertFalse(playback_active(self.bundle))
+        self.bundle.plugins.append(types.SimpleNamespace(PREFIX='replayer', playing=lambda: True,
+                                                         stop=lambda: None))
+        self.assertTrue(playback_active(self.bundle))
         self.callback_patch.stop()
 
     def call(self, card, action, **args):

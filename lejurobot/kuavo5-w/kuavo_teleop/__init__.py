@@ -60,11 +60,10 @@ class KuavoTeleopPlugin:
             except (ValueError, RuntimeError, ImportError) as exc:
                 self._live_error = f"{type(exc).__name__}: {exc}"
                 LOGGER.error("teleop live output disabled: %s", self._live_error)
-        if bundle is not None and getattr(bundle, "teleop_recorder", None) is None:
-            from .teach import Recorder
+        if bundle is not None:
+            from .teach import shared_recorder
             try:
-                bundle.teleop_recorder = Recorder(
-                    live_cfg.get("recording_dir") or None)
+                shared_recorder(bundle, live_cfg.get("recording_dir"))
             except (OSError, ValueError) as exc:
                 LOGGER.error("teleop recorder unavailable: %s", exc)
 
@@ -201,7 +200,7 @@ class KuavoTeleopPlugin:
 
     def _require_replay_idle(self):
         from .teach import playback_active
-        if playback_active(self._bundle) or (self._player and self._player.status().get('playing')):
+        if self.playing() or playback_active(self._bundle):
             raise ValueError('robot_busy_wait_for_completion')
 
     def _inspect(self, name):
@@ -241,7 +240,7 @@ class KuavoTeleopPlugin:
             raise ValueError(self._live_error or "playback_requires_explicit_live_teleop")
         if self.session.engaged:
             raise ValueError("stop_teleop_grips_before_playback")
-        if self._executor is not None and self._executor.recorder.status()["recording"]:
+        if self._executor.recorder.status()["recording"]:
             raise ValueError("stop_recording_before_playback")
         if not name:
             name = latest_recording(self._recording_dir())
@@ -251,6 +250,9 @@ class KuavoTeleopPlugin:
         if self._player is None:
             self._player = Player(self._bundle, self._recording_dir(), await_response=True)
         return self._player.play(name, speed=speed, prepare=self._executor.prepare)
+
+    def playing(self):
+        return bool(self._player is not None and self._player.status().get('playing'))
 
     def response_sent(self, action_id):
         if self._player is not None:
@@ -302,16 +304,15 @@ class KuavoTeleopPlugin:
                 from .teach import list_recordings
                 return {"recordings": list_recordings(self._recording_dir())}
             if action == "inspect":
-                return self._inspect(args.get("filename") or args.get("file"))
+                return self._inspect(args.get("filename"))
             if action == "start_difference":
-                return self._difference(args.get("filename") or args.get("file"))
+                return self._difference(args.get("filename"))
             if action == "play":
                 if args.get("confirm") is not True:
                     raise ValueError("play_requires_explicit_confirmation")
                 from .teach import validate_speed_scale
-                speed = validate_speed_scale(args.get("speed_scale", args.get("speed", 1.)))
-                return self._play(args.get("filename") or args.get("file"),
-                                  speed)
+                speed = validate_speed_scale(args.get("speed_scale", 1.))
+                return self._play(args.get("filename"), speed)
             if action == "action_status":
                 player = self._player
                 status = player.status() if player is not None else {"state": "idle"}

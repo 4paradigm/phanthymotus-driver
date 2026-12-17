@@ -70,5 +70,6 @@ docker run --rm --network none --read-only --tmpfs /tmp \
 脚本读的是挂进来的源码，所以 `kuavo_teleop.offline`、`kuavo_teleop.preview` 和 PICO 的反馈契约都在；
 镜像只提供 ROS Humble。环境变量只表示操作者已选择隔离环境，脚本自己还会检查除 `lo` 外没有 UP 的网卡。
 驱动市场发布和现场部署使用 `lejurobot/kuavo5-w/Dockerfile`，其中只复制运行卡片所需的模块。
+`offline.py`（不接 ROS 的离线演示）和 `preview.py`（独立 ROS 预览进程）只服务于上面的开发自检，不进驱动镜像，`tests/test_main.py` 守着这一点。
 
 这些替身测试无法代替 PICO、ROS1 控制器与真机的现场验收。

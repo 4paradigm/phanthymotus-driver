@@ -48,13 +48,17 @@ def speed_scale_field():
 
 
 def playback_active(bundle):
-    for plugin in getattr(bundle, 'plugins', []):
-        for player in (getattr(plugin, '_player', None),
-                       getattr(getattr(plugin, 'adapter', None), 'player', None)):
-            status = getattr(player, 'status', None)
-            if callable(status) and status().get('playing'):
-                return True
-    return False
+    """Ask every card through its public `playing()`; never read its player."""
+    return any(getattr(plugin, 'playing', lambda: False)() for plugin in getattr(bundle, 'plugins', []))
+
+
+def shared_recorder(bundle, directory=None):
+    """The bundle's single teleop recorder, created by whichever card asks first."""
+    if bundle is None:
+        return Recorder(directory or None)
+    if getattr(bundle, 'teleop_recorder', None) is None:
+        bundle.teleop_recorder = Recorder(directory or None)
+    return bundle.teleop_recorder
 
 
 def check_playback_duration(frames, speed):

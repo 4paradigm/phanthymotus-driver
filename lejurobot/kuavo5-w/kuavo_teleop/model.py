@@ -1,8 +1,9 @@
-"""Dependency-free kinematic preview using the checked-in monitor URDF.
+"""Dependency-free arm FK and damped-least-squares IK for Kuavo 5-W.
 
-This is an offline model, not a calibrated hardware controller. All uncontrolled
-joints are fixed at zero; the two arms start in an explicit synthetic bent pose.
-There is no collision checking or motor output in this module.
+Preview mode loads the checked-in URDF; live mode (`live.py`) rebuilds the model
+from the robot's runtime URDF and uses `solve()` to turn PICO poses into the arm
+targets it streams. This module publishes nothing itself and does no collision
+checking: joint limits, slew and tracking guards live in `live.py`.
 """
 from __future__ import annotations
 

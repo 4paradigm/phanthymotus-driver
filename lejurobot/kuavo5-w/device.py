@@ -1212,6 +1212,9 @@ class KuavoBundle:
         self.plugins = [BaseDrivePlugin(self), ArmPlugin(self), LowerBodyPlugin(self),
                         HeadPlugin(self)]
         plugins_cfg = config.get('plugins', {})
+        # One recorder shared by teleop_control and kuavo5w_teaching, created on
+        # first use by kuavo_teleop.teach.shared_recorder().
+        self.teleop_recorder = None
         teleop_config = plugins_cfg.get('teleop_control')
         if teleop_config is None:
             # Persisted operator configs survive image upgrades. Absence must
@@ -1225,7 +1228,7 @@ class KuavoBundle:
             from kuavo_teleop import KuavoTeleopPlugin
             teleop = KuavoTeleopPlugin(teleop_config, namespace, ros2_node, bundle=self)
             self.plugins.append(teleop)
-        teaching_config = plugins_cfg.get('kuavo5w_teaching', plugins_cfg.get('teaching'))
+        teaching_config = plugins_cfg.get('kuavo5w_teaching')
         if teaching_config is None:
             # Teaching only makes sense next to the teleop card that feeds it.
             teaching_config = {'enabled': self._teleop_loaded}
@@ -1250,7 +1253,6 @@ class KuavoBundle:
             if 'base_drive' not in plugin_config and 'loco' in plugin_config:
                 plugin_config['base_drive'] = plugin_config['loco']
             plugin_config.pop('loco', None)
-            plugin_config.pop('teaching', None)
             if ('controlled_spatial' in plugin_config
                     and plugin_config['controlled_spatial'].get('enabled', True)):
                 plugin_config.setdefault('spatial_map', {'enabled': True})
@@ -1262,7 +1264,6 @@ class KuavoBundle:
         if self._teleop_loaded:
             self._enabled.add('teleop_control')
         if self._teaching_loaded:
-            # Also covers configurations that use the legacy teaching key.
             self._enabled.add('kuavo5w_teaching')
         self._enabled = {aliases.get(name, name) for name in self._enabled if name not in ('state', 'switch_mode', 'waist', 'mic')}
         self._auto_start = [aliases.get(name, name) for name in self._auto_start if name not in ('state', 'switch_mode', 'waist', 'mic')]
@@ -1794,6 +1795,19 @@ class KuavoBundle:
         for plugin in self.plugins:
             if plugin.PREFIX == name:
                 return plugin.dispatch(action, args)
+        return None
+
+    def control_blocker(self):
+        """Why streamed arm commands may not be sent right now, or None.
+
+        Caller holds tracker.lock. Read-only: never prepares or enables anything.
+        """
+        if self._closing or self._transition is not None:
+            return 'robot_control_transition_or_shutdown'
+        if self.state.motion_send_uncertain or self._resume_unresolved() or self._mode_unresolved():
+            return 'robot_control_reconciliation_required'
+        if self.spatial.unresolved():
+            return 'spatial_control_busy'
         return None
 
     def action_response_sent(self, action_id):
