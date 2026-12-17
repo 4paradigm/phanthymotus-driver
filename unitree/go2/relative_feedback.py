@@ -222,6 +222,8 @@ class RelativeController:
                 if not self._settled(pose, now):
                     return (0., 0., 0.), False
                 if abs(ea) <= self.ANGLE_TOLERANCE:
+                    if distance <= self.POSITION_TOLERANCE:
+                        return (0., 0., 0.), True
                     self._transition('translate', now)
                     return (0., 0., 0.), False
                 self.angle_settling = False

@@ -139,8 +139,24 @@ class TestMotion(unittest.TestCase):
         self.assertEqual(step(25.8, .06, 4.95), ((0., 0., .3), False))
         self.assertEqual(step(26.5, .06, 5.15), ((0., 0., 0.), False))
         self.assertEqual(step(25.4, .02, 5.25), ((0., 0., 0.), False))
-        self.assertEqual(step(25.4, .02, 5.85), ((0., 0., 0.), False))
+        self.assertEqual(step(25.4, .02, 5.85), ((0., 0., 0.), True))
+
+    def test_settled_turn_still_corrects_position_outside_tolerance(self):
+        initial = dict(x=0., y=0., yaw=0., odom_yaw=0.)
+        target = dict(x=0., y=0., yaw=math.radians(30))
+        controller = RelativeController(initial, target, .2, .4, 0.)
+        pose = dict(x=.09, y=0., yaw=math.radians(26.), speed=0.,
+                    angular_speed=0., odom_stamp=6.3)
+
+        self.assertEqual(controller.step(pose, 6.3), ((0., 0., 0.), False))
+        pose["odom_stamp"] = 6.9
+        self.assertEqual(controller.step(pose, 6.9), ((0., 0., 0.), False))
         self.assertEqual(controller.phase, "translate")
+        pose["odom_stamp"] = 6.95
+        command, done = controller.step(pose, 6.95)
+        self.assertNotEqual(command[:2], (0., 0.))
+        self.assertEqual(command[2], 0.)
+        self.assertFalse(done)
 
     def test_stalled_turn_increases_speed_within_configured_cap(self):
         initial = dict(x=0., y=0., yaw=0., odom_yaw=0.)
@@ -161,9 +177,7 @@ class TestMotion(unittest.TestCase):
                     self.assertEqual(command[:2], (0., 0.))
                     self.assertAlmostEqual(command[2], direction * speed)
                     self.assertFalse(done)
-                self.assertEqual(step(27, 4.1), ((0., 0., 0.), False))
-                self.assertEqual(step(27, 4.2), ((0., 0., 0.), False))
-                self.assertEqual(step(27, 4.8), ((0., 0., 0.), True))
+                self.assertEqual(step(27, 4.1), ((0., 0., 0.), True))
 
     def test_position_boundary_crossing_waits_for_stop_before_correcting(self):
         initial = dict(x=0., y=0., yaw=0., odom_yaw=0.)
