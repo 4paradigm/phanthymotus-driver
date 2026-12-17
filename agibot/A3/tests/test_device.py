@@ -2896,6 +2896,106 @@ class RpcDispatchTests(unittest.TestCase):
         self.assertEqual([frame[n] for n in self.O10_NAMES[:10]],
                          [4000, 95, 3000, 4095, 3766, 3766, 4095, 3706, 0, 3730])
 
+    def _hold_hand(self):
+        hand = find_plugin(self.plugins, "hand_control")
+        self.addCleanup(hand.stop)
+        patcher = patch.multiple(hand.stream, PERIOD_S=0.002, GATE_PERIOD_S=0.01)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return hand
+
+    def _last_hand_frame(self):
+        msg = self.nodes.hand_command_pub.published[-1]
+        return dict(zip(msg.name, msg.position))
+
+    def test_hand_hold_streams_until_release(self):
+        # The O10Hand returns to its default pose 3-4 s after commands stop, so
+        # a held grasp is streamed by the driver until it is released.
+        self._o10_feedback()
+        hand = self._hold_hand()
+        result = hand.dispatch("close", {"side": "right", "hold": True})
+        self.assertEqual((result["state"], result["holding"]), ("holding", ["right"]))
+        self.assertNotIn("duration_ms", result)
+        published = self.nodes.hand_command_pub.published
+        self._wait_until(lambda: len(published) > 20)
+        self.assertEqual(hand.dispatch("info", {})["holding"], ["right"])
+        released = hand.dispatch("release", {})
+        self.assertEqual((released["state"], released["holding"], released["hold_ended"]),
+                         ("released", [], "released"))
+        time.sleep(0.02)
+        count = len(published)
+        time.sleep(0.03)
+        self.assertEqual(len(published), count)
+
+    def test_hand_timed_command_still_ends(self):
+        self._o10_feedback()
+        hand = self._hold_hand()
+        result = hand.dispatch("open", {"side": "left", "duration_ms": 100})
+        self.assertEqual((result["state"], result["duration_ms"]), ("published", 100))
+        self._wait_until(lambda: hand.stream.ended == "completed")
+        self.assertEqual(hand.dispatch("info", {})["holding"], [])
+
+    def test_hand_hold_survives_command_to_other_hand(self):
+        # Feedback of a hand stopped short on an object is not its command:
+        # refilling the held hand from feedback would loosen the grasp.
+        current = self._o10_feedback()
+        hand = self._hold_hand()
+        hand.dispatch("close", {"side": "right", "hold": True})
+        result = hand.dispatch("open", {"side": "left", "duration_ms": 100})
+        self.assertEqual((result["state"], result["holding"]), ("holding", ["right"]))
+        frame = self._last_hand_frame()
+        self.assertEqual([frame[n] for n in self.O10_NAMES[10:]], [4000, 4000, 0, 0, 0, 0, 0, 0, 4095, 0])
+        self.assertEqual(frame[self.O10_NAMES[0]], 4000)
+        self.assertNotEqual(frame[self.O10_NAMES[12]], current[self.O10_NAMES[12]])
+        time.sleep(0.15)
+        self.assertTrue(hand.stream.snapshot()[1], "the right hand hold must outlive the left command")
+        # Commanding the held hand without hold ends its hold.
+        result = hand.dispatch("open", {"side": "right", "duration_ms": 100})
+        self.assertEqual((result["state"], result["holding"]), ("published", []))
+
+    def test_agihand_release_one_side_keeps_other_hold(self):
+        hand = self._hold_hand()
+        hand.dispatch("close", {"side": "both", "hold": True})
+        result = hand.dispatch("release", {"side": "left"})
+        self.assertEqual(result["holding"], ["right"])
+        published = self.nodes.hand_command_pub.published
+        self._wait_until(lambda: not any(n.startswith("left_") for n in published[-1].name))
+        self.assertTrue(all(v == device.HAND_COMMAND_MAX for v in published[-1].position))
+
+    def test_hand_hold_ends_when_robot_leaves_motion(self):
+        self._o10_feedback()
+        hand = self._hold_hand()
+        hand.dispatch("close", {"side": "right", "hold": True})
+        self.transport.responses["MotionControlActionService/GetAction"] = {
+            "info": {"current_action": "MotionControlAction_PASSIVE"}}
+        self._wait_until(lambda: str(hand.stream.ended).startswith("gate_rejected"))
+        self.assertEqual(hand.dispatch("info", {})["holding"], [])
+
+    def test_hand_hold_tolerates_unreadable_motion_state(self):
+        self._o10_feedback()
+        hand = self._hold_hand()
+        hand.dispatch("close", {"side": "right", "hold": True})
+        calls = []
+
+        def flaky(*_):
+            calls.append(1)
+            return {"state": "rejected", "current": "UNKNOWN", "reason": "rpc"} if len(calls) <= 2 else None
+
+        with patch.object(hand.stream, "gate", side_effect=flaky):
+            self._wait_until(lambda: len(calls) >= 4)
+        self.assertTrue(hand.stream.snapshot()[1], "two unreadable checks in a row must not end the hold")
+        with patch.object(hand.stream, "gate", return_value={"state": "rejected", "current": "UNKNOWN"}):
+            self._wait_until(lambda: hand.stream.ended is not None)
+        self.assertTrue(hand.stream.ended.startswith("gate_rejected"))
+
+    def test_hand_lifecycle_stop_releases_hold(self):
+        self._o10_feedback()
+        hand = self._hold_hand()
+        hand.dispatch("close", {"side": "right", "hold": True})
+        self.assertEqual(hand.dispatch("stop", {}), {"state": "idle"})
+        self.assertEqual(hand.stream.ended, "card_stopped")
+        self.assertFalse(hand.stream.snapshot()[1])
+
     def test_o10hand_rejects_without_full_feedback(self):
         hand = find_plugin(self.plugins, "hand_control")
         with self.assertRaises(ValueError):
