@@ -541,8 +541,11 @@ class S10ControlledSpatialPlugin:
             pose = None
             if tags and self.navigation and self._mapping_before is None:
                 pose, _ = self._localization()
-            return {"ok": True, "map": active, "tags": [
-                self._tag_entry(name, tag, pose) for name, tag in sorted(tags.items())]}
+            entries = [self._tag_entry(name, tag, pose) for name, tag in sorted(tags.items())]
+            summary = [{key: entry[key] for key in ("name", "distance", "bearing") if key in entry}
+                       for entry in entries]
+            return {"ok": True, "tag_count": len(entries), "tag_names": sorted(tags),
+                    "map": active, "tag_summary": summary, "tags": entries}
         name = None
         if action in self.TAG_ACTIONS:
             name = args.get("tag_name" if action == "navigate_to_tag" else "name")

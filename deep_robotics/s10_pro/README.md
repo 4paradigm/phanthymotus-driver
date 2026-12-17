@@ -580,6 +580,8 @@ and the raw `pose` query. Use the following names for new workflows.
   start, on tag operations and before navigation. It does not infer a map from a
   requested prefix or an old tag file. Unscoped legacy tags remain under
   `active` and are not silently moved to the current map.
+- `list_tags` puts `tag_count` and `tag_names` first for small canvas previews.
+  `tag_summary` includes distance (meters) and bearing when localized; `tags` retains full details.
 - `list_maps` puts `active_map`, `map_count` and `map_summary` before full
   `maps` and `data` details. Successful lists omit duplicate raw command output.
   After a successful stop command, `map_name`, `saved` and `activated` report

@@ -1881,6 +1881,21 @@ def test_spatial_map_summary_precedes_details(spatial_card, monkeypatch):
     assert list(listed).index("map_summary") < list(listed).index("maps")
 
 
+def test_spatial_tag_preview(spatial_card):
+    card = spatial_card()
+    assert card.dispatch("list_tags", {})["tag_names"] == []
+    for name in ("B", "A"):
+        assert card.dispatch("tag_place", {"name": name, "description": "x" * 80})["ok"]
+    result = card.dispatch("list_tags", {})
+    assert list(result)[:3] == ["ok", "tag_count", "tag_names"]
+    assert result["tag_count"] == 2 and result["tag_names"] == ["A", "B"]
+    assert [entry["name"] for entry in result["tag_summary"]] == ["A", "B"]
+    assert all(set(entry) == {"name", "distance", "bearing"} for entry in result["tag_summary"])
+    assert result["tags"][1]["x"] == 1
+    card.navigation.pose = {}
+    assert card.dispatch("list_tags", {})["tag_summary"] == [{"name": "A"}, {"name": "B"}]
+
+
 def test_controlled_spatial_pose_and_relative_tags(spatial_card):
     card = spatial_card()
     raw = card.navigation.pose
@@ -2033,7 +2048,9 @@ def test_controlled_spatial_no_activate_keeps_previous_tags(spatial_card):
     assert card.dispatch("list_tags", {}) == before
     assert spatial_card().dispatch("list_tags", {}) == before
     assert card.dispatch("map_activate", {"map_name": "survey-1234", "confirm": True})["ok"]
-    assert spatial_card().dispatch("list_tags", {}) == {"ok": True, "map": "survey-1234", "tags": []}
+    assert spatial_card().dispatch("list_tags", {}) == {
+        "ok": True, "map": "survey-1234", "tags": [], "tag_count": 0, "tag_names": [], "tag_summary": [],
+    }
 
 
 def test_controlled_spatial_pose_schema_exposes_radians(spatial_card):
