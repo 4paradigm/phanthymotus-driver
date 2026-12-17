@@ -14,6 +14,7 @@ import threading
 import time
 import unittest
 import xml.etree.ElementTree as ET
+from unittest import mock
 from unittest.mock import patch
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -309,6 +310,7 @@ class PantherDriverTest(unittest.TestCase):
             device._lock = threading.RLock()
             device._arm_lock = threading.RLock()
             device._arm_active = None
+            device._arm_fault = None
             names = [*contracts.LEFT_ARM_JOINTS, *contracts.RIGHT_ARM_JOINTS]
             device._model_joint_limits = (model_limits or
                                           dict.fromkeys(names, (-math.pi, math.pi)))
@@ -326,6 +328,7 @@ class PantherDriverTest(unittest.TestCase):
                 captured.update(targets)
                 with device._arm_lock:
                     device._arm_active = None
+                    device._arm_fault = None
                 completed.set()
 
             device._run_arm = capture
@@ -392,6 +395,7 @@ class PantherDriverTest(unittest.TestCase):
             device._lock = threading.RLock()
             device._arm_lock = threading.RLock()
             device._arm_active = None
+            device._arm_fault = None
             device._model_joint_limits = vendor_limits
             device._joint_limits = dict.fromkeys(names, (-math.pi, math.pi))
             joint_msg = SimpleNamespace(name=names, position=[0.0] * len(names))
@@ -522,6 +526,7 @@ class PantherDriverTest(unittest.TestCase):
         device._lock = threading.RLock()
         device._arm_lock = threading.RLock()
         device._arm_active = None
+        device._arm_fault = None
         names = [*contracts.LEFT_ARM_JOINTS, *contracts.RIGHT_ARM_JOINTS]
         device._model_joint_limits = contracts.parse_joint_limits(
             (DRIVER / "resource" / "panther.urdf").read_text()
@@ -1247,6 +1252,192 @@ class PantherDriverTest(unittest.TestCase):
         self.assertEqual(old.start_controllers, ["a"])
         self.assertEqual(old.stop_controllers, ["b"])
         self.assertTrue(old.start_asap)
+
+
+class PantherArmClaimTest(unittest.TestCase):
+    """Arm claims, trajectories, the controller fault latch and the body lock on a real
+    PantherDevice, with ROS messages, controller switching and feedback stubbed."""
+
+    def setUp(self):
+        ros = {name: mock.MagicMock() for name in (
+            "builtin_interfaces", "builtin_interfaces.msg", "control_msgs", "control_msgs.action",
+            "trajectory_msgs", "trajectory_msgs.msg", "sensor_msgs", "sensor_msgs.msg")}
+        patcher = patch.dict(sys.modules, ros)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        limits = contracts.parse_joint_limits((DRIVER / "resource" / "panther.urdf").read_text())
+        device = object.__new__(device_module.PantherDevice)
+        device._lock = threading.RLock()
+        device._base_gate = threading.RLock()
+        device._closed = False
+        device._base_servo = device._controlled_spatial = None
+        device._drive_stop_request = device._drive_action_id = None
+        device.lift = 0.6
+        device.lift_fresh = True
+        device.odom = {"frame_id": "odom", "x": 0.0, "y": 0.0, "yaw": 0.0}
+        device._lifting_pub = mock.Mock()
+        device._node = mock.MagicMock()
+        device._require_controller = mock.Mock()
+        device._lifting_limits = lambda: (0.0, 1.0, "test", "lift")
+        device._arm_actions = {"right": mock.Mock()}
+        device._arm_lock = threading.RLock()
+        device._arm_active = None
+        device._arm_fault = None
+        device._joint_limits = dict(limits)
+        device._model_joint_limits = dict(limits)
+        device._cfg = {"plugins": {"arm_control": {"max_speed_deg_s": 30.0}, "lifting": {}}}
+        device._ensure_motion_ready = mock.Mock()
+        device.switches = []
+        device.switch_error = None
+        device.switch_ignored = False
+        device.states = {"dual_arm_forward_position_controller": "active",
+                         "right_arm_joint_trajectory_position_controller": "inactive"}
+        message = SimpleNamespace(name=list(contracts.RIGHT_ARM_JOINTS),
+                                  position=[-1.12, 0, 0.05, 0, 0, 0, 0, 0])
+        device._get = lambda key: (message, time.monotonic())
+        device.controller_states = lambda max_cache_age_s=2.0: dict(device.states)
+        device.lifting_state = lambda: {"fresh": device.lift_fresh, "position": [device.lift]}
+        device.odom_pose = lambda: None if device.odom is None else dict(device.odom)
+        device._wait_future = lambda future, timeout_s: future
+        device._require_controllers = lambda states, names: None
+
+        def switch(activate, deactivate):
+            device.switches.append((list(activate), list(deactivate)))
+            if device.switch_error:
+                raise RuntimeError(device.switch_error)
+            if not device.switch_ignored:
+                device.states.update({name: "active" for name in activate})
+                device.states.update({name: "inactive" for name in deactivate})
+
+        device._switch_controllers_exact = switch
+        self.device = device
+
+    def test_claim_switches_once_and_blocks_arm_control(self):
+        claim = self.device.claim_arm("right", "vision_pick_and_drop")
+        self.assertEqual(self.device.switches, [(["right_arm_joint_trajectory_position_controller"],
+                                                 ["dual_arm_forward_position_controller"])])
+        self.assertIs(self.device._arm_active, claim)
+        with self.assertRaises(RuntimeError):
+            self.device.claim_arm("right", "other")
+        self.device.release_arm(claim)
+        self.assertEqual(self.device.switches[-1], (["dual_arm_forward_position_controller"],
+                                                    ["right_arm_joint_trajectory_position_controller"]))
+        self.assertIsNone(self.device._arm_active)
+
+    def test_failed_restore_blocks_arm_motion_until_a_verified_recover(self):
+        claim = self.device.claim_arm("right", "vision_pick_and_drop")
+        self.device.switch_error = "switch_controller timed out"
+        with self.assertRaises(RuntimeError):
+            self.device.release_arm(claim)
+        self.assertIsNone(self.device._arm_active)
+        # Nothing may claim or move the arm while the controller mode is unknown.
+        with self.assertRaises(device_module.ArmControllerFault) as raised:
+            self.device.claim_arm("right", "vision_pick_and_drop")
+        self.assertEqual(raised.exception.code, "ARM_CONTROLLER_FAULT")
+        with self.assertRaises(device_module.ArmControllerFault):
+            self.device.arm({"action": "move", "side": "right", "positions_deg": [0.0] * 8})
+        info = self.device.arm({"action": "info"})
+        self.assertEqual(info["state"], "fault")
+        self.assertIn("switch_controller timed out", info["controller_fault"]["error"])
+        # A recover whose switch fails, or whose read-back disagrees, keeps the fault.
+        with self.assertRaises(RuntimeError):
+            self.device.arm({"action": "recover"})
+        self.device.switch_error = None
+        self.device.switch_ignored = True
+        with self.assertRaises(device_module.ArmControllerFault):
+            self.device.arm({"action": "recover"})
+        with self.assertRaises(device_module.ArmControllerFault):
+            self.device.claim_arm("right", "vision_pick_and_drop")
+        # Only a verified recover lets the arm move again.
+        self.device.switch_ignored = False
+        recovered = self.device.arm({"action": "recover"})
+        self.assertTrue(recovered["recovered"])
+        self.assertEqual(recovered["controllers"],
+                         {"dual_arm_forward_position_controller": "active",
+                          "right_arm_joint_trajectory_position_controller": "inactive"})
+        self.assertIsNone(self.device._arm_fault)
+        self.assertFalse(self.device.arm({"action": "recover"})["recovered"])
+        self.device.release_arm(self.device.claim_arm("right", "vision_pick_and_drop"))
+
+    def test_rejects_out_of_limit_waypoints_fast_segments_and_bad_times(self):
+        claim = self.device.claim_arm("right", "vision_pick_and_drop")
+        cancel = threading.Event()
+        inside = [0.0, -0.5, -0.2, 0.0, -1.0, 0.0, 0.0, 0.0]
+        outside = list(inside)
+        outside[0] = -1.12  # the vendor rest value of joint_ra0
+        with self.assertRaises(ValueError):
+            self.device.follow_arm_trajectory(claim, [outside], [10.0], cancel)
+        with self.assertRaises(ValueError):
+            self.device.follow_arm_trajectory(claim, [inside], [0.5], cancel)  # far too fast
+        with self.assertRaises(ValueError):
+            self.device.follow_arm_trajectory(claim, [inside, inside], [10.0, 10.0], cancel)
+        cancel.set()
+        with self.assertRaises(RuntimeError):
+            self.device.follow_arm_trajectory(claim, [inside], [10.0], cancel)
+
+    def goal(self, during=lambda: None):
+        """A FollowJointTrajectory goal that calls ``during`` while running, then ends."""
+        handle = mock.Mock(accepted=True)
+        result = mock.Mock()
+        polls = []
+
+        def done():
+            polls.append(1)
+            if len(polls) == 1:
+                during()
+                return False
+            return True
+
+        result.done.side_effect = done
+        result.result.return_value = SimpleNamespace(status=4, result=SimpleNamespace(error_code=0, error_string=""))
+        handle.get_result_async.return_value = result
+        client = self.device._arm_actions["right"]
+        client.wait_for_server.return_value = True
+        client.send_goal_async.return_value = handle
+        return handle
+
+    def test_claim_holds_the_base_and_lift_until_release(self):
+        claim = self.device.claim_arm("right", "vision_pick_and_drop")
+        with self.assertRaisesRegex(RuntimeError, "vision_pick_and_drop"):
+            self.device.base_check_available("base_drive")
+        with self.assertRaisesRegex(RuntimeError, "lifting waits"):
+            self.device.lifting({"action": "set_position", "position_m": 0.5})
+        self.device._lifting_pub.publish.assert_not_called()
+        self.device.release_arm(claim)
+        self.device.base_check_available("base_drive")
+        self.assertEqual(self.device.lifting({"action": "set_position", "position_m": 0.5})["state"],
+                         "commanded")
+        self.device._lifting_pub.publish.assert_called_once()
+
+    def test_claim_waits_for_a_moving_base_and_needs_body_feedback(self):
+        self.device._drive_action_id = "base_drive_1"
+        with self.assertRaisesRegex(RuntimeError, "base_drive"):
+            self.device.claim_arm("right", "vision_pick_and_drop")
+        self.device._drive_action_id = None
+        self.device.lift_fresh = False
+        with self.assertRaisesRegex(RuntimeError, "lift feedback"):
+            self.device.claim_arm("right", "vision_pick_and_drop")
+        self.assertEqual(self.device.switches, [])
+        self.assertIsNone(self.device._arm_active)
+
+    def test_body_motion_cancels_the_running_trajectory(self):
+        claim = self.device.claim_arm("right", "vision_pick_and_drop")
+        inside = [0.0, -0.5, -0.2, 0.0, -1.0, 0.0, 0.0, 0.0]
+        handle = self.goal(lambda: self.device.odom.update(x=0.05))
+        with self.assertRaisesRegex(device_module.BodyMoved, "base moved"):
+            self.device.follow_arm_trajectory(claim, [inside], [10.0], threading.Event())
+        handle.cancel_goal_async.assert_called_once()
+
+    def test_lift_moved_after_a_segment_refuses_the_next_one(self):
+        claim = self.device.claim_arm("right", "vision_pick_and_drop")
+        inside = [0.0, -0.5, -0.2, 0.0, -1.0, 0.0, 0.0, 0.0]
+        self.goal()
+        self.assertEqual(self.device.follow_arm_trajectory(claim, [inside], [10.0], threading.Event())
+                         ["error_code"], 0)
+        self.device.lift += 0.01  # e.g. moved from outside this driver between segments
+        with self.assertRaisesRegex(device_module.BodyMoved, "lift moved"):
+            self.device.follow_arm_trajectory(claim, [inside], [10.0], threading.Event())
+        self.assertEqual(self.device._arm_actions["right"].send_goal_async.call_count, 1)
 
 
 if __name__ == "__main__":

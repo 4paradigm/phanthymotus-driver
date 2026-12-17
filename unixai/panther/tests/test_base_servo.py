@@ -16,6 +16,7 @@ from device import PantherDevice
 
 class Device:
     base_check_available = PantherDevice.base_check_available
+    _body_holder = PantherDevice._body_holder
     drive = PantherDevice.drive
 
     def __init__(self):
@@ -23,6 +24,8 @@ class Device:
         self._cfg = {'plugins': {'base_drive': {'max_linear_mps': .5, 'max_angular_deg_s': 45.}}}
         self._base_servo = self._controlled_spatial = None
         self._drive_action_id = self._drive_stop_request = None
+        self._arm_lock = threading.RLock()
+        self._arm_active = None
         self._closed = False
         self.output = []
         self.matched = True
@@ -209,6 +212,10 @@ class StreamTest(unittest.TestCase):
         self.device._controlled_spatial.nav = None
         self.device._drive_stop_request = {'state': 'pending'}
         with self.assertRaisesRegex(RuntimeError, 'still active'):
+            self.device.base_check_available('base_servo')
+        self.device._drive_stop_request = None
+        self.device._arm_active = {'action': 'vision_pick_and_drop', 'body': {'lift_m': .6}}
+        with self.assertRaisesRegex(RuntimeError, 'vision_pick_and_drop'):
             self.device.base_check_available('base_servo')
 
     def test_config_requires_confirmed_pause_and_atomic_boolean_validation(self):

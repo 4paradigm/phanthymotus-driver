@@ -161,6 +161,31 @@ def imu_packet(message, matrix, camera_frame, epoch):
                 angular_velocity=vectors[:3], linear_acceleration=vectors[3:])
 
 
+# How far the base and lift may move before arm motion planned in body_link is
+# void: from the photograph to the last arm segment, and while any segment runs.
+# Estimates, not measured: a 1 deg turn moves a point 0.6 m away (the far end of
+# Panther's reach) by 10 mm, matching the 10 mm base shift; a 3 mm lift change
+# stays well inside the 8 mm finger-to-table clearance of a side grasp.
+BODY_SHIFT_M = 0.01
+BODY_TURN_RAD = math.radians(1.0)
+LIFT_SHIFT_M = 0.003
+
+
+def body_drift(before_lift, before_odom, lift, odom):
+    """"lift" or "base" if that part moved beyond the limits above, else None.
+
+    Poses are ``{"frame_id", "x", "y", "yaw"}``; a changed odometry frame counts
+    as base motion.
+    """
+    if abs(lift - before_lift) > LIFT_SHIFT_M:
+        return "lift"
+    turn = abs((odom["yaw"] - before_odom["yaw"] + math.pi) % (2 * math.pi) - math.pi)
+    if (odom["frame_id"] != before_odom["frame_id"] or turn > BODY_TURN_RAD
+            or math.hypot(odom["x"] - before_odom["x"], odom["y"] - before_odom["y"]) > BODY_SHIFT_M):
+        return "base"
+    return None
+
+
 def odom_pose(message, segment):
     """Keep the ROS pose's own precise measurement time; never fabricate pose."""
     stamp = stamp_ns(message)

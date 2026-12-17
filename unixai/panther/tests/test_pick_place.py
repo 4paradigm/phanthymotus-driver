@@ -1,0 +1,1261 @@
+"""vision_pick_and_drop: kinematics, gripper curve, depth scene and the MCP/ACP contract.
+
+No ROS or robot: the arm, gripper and camera are a fake ``PantherDevice`` and a
+synthetic registered depth image rendered from a known table and box.
+"""
+import math
+import sys
+import threading
+import time
+import unittest
+import zlib
+from pathlib import Path
+from types import SimpleNamespace as NS
+from unittest import mock
+
+import numpy as np
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(ROOT), str(ROOT.parents[1])]
+
+from contracts import RIGHT_ARM_JOINTS, parse_joint_limits  # noqa: E402
+from pick_place import PickPlacePlugin  # noqa: E402
+from pick_place.gripper import CLOSED_POSITION, GripperCurve, feedback_position  # noqa: E402
+from pick_place.inputs import ObservationInputs, ObservationTimeout, _forward, resolve_topics  # noqa: E402
+from pick_place.kinematics import (Chain, IKError, side_rotation, straight_path, timed,  # noqa: E402
+                                   top_down_rotation)
+from pick_place.scene import (SceneError, check_place_area, estimate_object, finger_obstacles,  # noqa: E402
+                              image_directions, swept_obstacles, table_point)
+from pick_place.transfer import (SIDE_GRASP_SEEDS_DEG, BodyStateUnavailable, TransferRejected,  # noqa: E402
+                                 check_clear_joint_move, check_unchanged, plan, require_body_state)
+
+URDF = (ROOT / "resource" / "panther.urdf").read_text()
+LIMITS = parse_joint_limits(URDF)
+TOOL = (-0.013, 0.0, -0.133)
+K = np.array([[522.754, 0, 323.204], [0, 522.828, 242.012], [0, 0, 1.0]])
+WIDTH, HEIGHT = 640, 480
+# Top-grasp scene: a desk low enough for a vertical hand with the 133 mm tool.
+TABLE_Z = -0.568
+BOX = {"centre": (0.40, -0.20), "size": (0.070, 0.040, 0.060), "yaw": math.radians(30)}
+RGB_TOPIC, DEPTH_TOPIC = "/ns/panther/camera/rgb", "/ns/panther/camera/depth"
+LONG_AXIS = np.array([math.cos(BOX["yaw"]), math.sin(BOX["yaw"])])
+NARROW_AXIS = np.array([-math.sin(BOX["yaw"]), math.cos(BOX["yaw"])])
+
+
+def beside(along_mm, across_mm=0.0, size=(0.02, 0.02, 0.05)):
+    """A separate box offset from BOX along its narrow (closing) and long axes."""
+    centre = np.array(BOX["centre"]) + NARROW_AXIS * along_mm / 1000 + LONG_AXIS * across_mm / 1000
+    return {"centre": tuple(centre), "size": size, "yaw": BOX["yaw"]}
+
+
+def chain():
+    return Chain(URDF, "body_link", "right_connector", RIGHT_ARM_JOINTS, TOOL)
+
+
+def camera_pose(position=(0.10, -0.03, 0.25), pitch_deg=62.0):
+    """Optical frame in body_link: looking forward and down, image right = body -Y."""
+    c, s = math.cos(math.radians(pitch_deg)), math.sin(math.radians(pitch_deg))
+    z_axis = np.array([c, 0.0, -s])
+    x_axis = np.array([0.0, -1.0, 0.0])
+    y_axis = np.cross(z_axis, x_axis)
+    pose = np.eye(4)
+    pose[:3, :3] = np.column_stack((x_axis, y_axis, z_axis))
+    pose[:3, 3] = position
+    return pose
+
+
+def render(camera, boxes=(BOX,), table_z=TABLE_Z):
+    """Axial depth (mm) of a level table with standing boxes."""
+    u, v = np.meshgrid(np.arange(WIDTH), np.arange(HEIGHT))
+    rays = np.stack(((u - K[0, 2]) / K[0, 0], (v - K[1, 2]) / K[1, 1], np.ones_like(u, float)), -1)
+    directions = rays @ camera[:3, :3].T
+    origin = camera[:3, 3]
+    t = (table_z - origin[2]) / directions[..., 2]
+    t[t <= 0] = np.inf
+    for box in boxes:
+        cx, cy = box["centre"]
+        length, width, height = box["size"]
+        cos, sin = math.cos(box["yaw"]), math.sin(box["yaw"])
+        rotation = np.array([[cos, -sin, 0], [sin, cos, 0], [0, 0, 1]])
+        local_origin = rotation.T @ (origin - [cx, cy, table_z])
+        local_dir = directions @ rotation
+        low = np.array([-length / 2, -width / 2, 0.0])
+        high = np.array([length / 2, width / 2, height])
+        with np.errstate(divide="ignore", invalid="ignore"):
+            t1 = (low - local_origin) / local_dir
+            t2 = (high - local_origin) / local_dir
+        near = np.nanmax(np.minimum(t1, t2), axis=-1)
+        far = np.nanmin(np.maximum(t1, t2), axis=-1)
+        hit = (near <= far) & (near > 0)
+        t = np.where(hit & (near < t), near, t)
+    depth = np.where(np.isfinite(t), t * 1000, 0)  # rays are unit-z, so t is axial depth
+    return np.clip(depth, 0, 65535).astype("<u2")
+
+
+def normalized(camera, point):
+    local = camera[:3, :3].T @ (np.asarray(point) - camera[:3, 3])
+    x = K[0, 0] * local[0] / local[2] + K[0, 2]
+    y = K[1, 1] * local[1] / local[2] + K[1, 2]
+    return [x * 2 / WIDTH - 1, y * 2 / HEIGHT - 1]
+
+
+def observation(camera=None, boxes=(BOX,), table_z=TABLE_Z):
+    camera = camera_pose() if camera is None else camera
+    depth = render(camera, boxes, table_z)
+    return {"result": {"observation_id": "obs-1", "input_identity": {"topics": [], "session_id": "s"}},
+            "metadata": {"width": WIDTH, "height": HEIGHT, "intrinsics": {"K": K.ravel().tolist()},
+                         "camera_pose": camera.tolist(), "lift_position_m": 0.6,
+                         "odom_pose": {"frame_id": "odom", "x": 0.0, "y": 0.0, "yaw": 0.0}},
+            "depth_zlib": zlib.compress(depth.tobytes()), "jpeg": b"\xff\xd8"}
+
+
+CONFIG = {"grasp_mode": "top", "joint_speed_deg_s": 15.0, "linear_speed_mm_s": 40.0, "approach_height_mm": 100.0,
+          "grasp_depth_mm": 25.0, "squeeze_mm": 5.0, "open_margin_mm": 15.0,
+          "place_release_height_mm": 10.0, "abort_on_missed_grasp": True, "observe_after_transfer": False,
+          "ready_joints_deg": "", "observation_joints_deg": ""}
+
+
+def ready_pose():
+    """A raised pose above the workspace, solved once for the tests."""
+    target = np.eye(4)
+    target[:3, :3] = top_down_rotation([1, 0, 0])
+    target[:3, 3] = [0.40, -0.25, -0.40]
+    seed = np.radians([33, -92, -2, -140, -100, 68, -11, 39])
+    return chain().solve(target, seed, LIMITS)
+
+
+READY = None
+
+
+def ready():
+    global READY
+    if READY is None:
+        READY = ready_pose()
+    return READY
+
+
+# Side grasp scene: the measured desk height on the robot (0.37 m below body_link at lift 0.62)
+# and a 65 mm square, 150 mm tall bottle-like box ahead of the right arm.
+SIDE_TABLE_Z = -0.37
+BOTTLE = {"centre": (0.58, -0.22), "size": (0.065, 0.065, 0.150), "yaw": 0.0}
+SIDE_PLACE = (0.58, -0.06)
+SIDE_READY = None
+
+
+def side_ready():
+    """Fingers level, 20 cm over the desk, back from the bottle."""
+    global SIDE_READY
+    if SIDE_READY is None:
+        target = np.eye(4)
+        target[:3, :3] = side_rotation([1, 0, 0], [0, 1, 0])
+        target[:3, 3] = [0.45, -0.25, SIDE_TABLE_Z + 0.20]
+        SIDE_READY = chain().solve(target, np.radians(SIDE_GRASP_SEEDS_DEG[0]), LIMITS)
+    return SIDE_READY
+
+
+def side_observation(boxes=(BOTTLE,)):
+    return observation(boxes=boxes, table_z=SIDE_TABLE_Z)
+
+
+class KinematicsTests(unittest.TestCase):
+    def test_zero_pose_hangs_the_hand_below_the_shoulder(self):
+        pose = chain().fk(np.zeros(8))
+        np.testing.assert_allclose(pose[:3, :3], np.eye(3), atol=1e-9)
+        self.assertLess(pose[2, 3], -0.6)
+        self.assertLess(pose[1, 3], -0.2)
+
+    def test_rejects_a_chain_with_other_movable_joints(self):
+        with self.assertRaises(ValueError):
+            Chain(URDF, "base_link", "right_connector", RIGHT_ARM_JOINTS)
+
+    def test_inverse_round_trip_inside_limits(self):
+        arm = chain()
+        rng = np.random.default_rng(3)
+        lower = np.array([LIMITS[name][0] for name in RIGHT_ARM_JOINTS])
+        upper = np.array([LIMITS[name][1] for name in RIGHT_ARM_JOINTS])
+        for _ in range(5):
+            q = lower + (upper - lower) * rng.uniform(0.2, 0.8, 8)
+            target = arm.fk(q)
+            seed = np.clip(q + rng.normal(0, 0.15, 8), lower, upper)
+            solved = arm.solve(target, seed, LIMITS)
+            np.testing.assert_allclose(arm.fk(solved)[:3, 3], target[:3, 3], atol=0.001)
+            self.assertTrue(np.all(solved >= lower) and np.all(solved <= upper))
+
+    def test_top_grasp_in_front_is_reachable_and_far_one_is_not(self):
+        arm = chain()
+        target = np.eye(4)
+        target[:3, :3] = top_down_rotation([1, 0, 0])
+        target[:3, 3] = [0.40, -0.20, -0.45]
+        solved = arm.solve(target, np.radians([48, -92, -1, -157, -126, 47, 8, 39]), LIMITS)
+        np.testing.assert_allclose(arm.fk(solved)[:3, 3], target[:3, 3], atol=0.001)
+        target[:3, 3] = [1.5, -0.2, -0.45]
+        with self.assertRaises(IKError):
+            arm.solve(target, solved, LIMITS)
+
+    def test_straight_descent_stays_on_the_line(self):
+        arm = chain()
+        start = ready()
+        top = arm.fk(start)
+        bottom = top.copy()
+        bottom[2, 3] -= 0.08
+        points = straight_path(arm, start, top, bottom, LIMITS)
+        self.assertGreaterEqual(len(points), 8)
+        for point in points:
+            position = arm.fk(point)[:3, 3]
+            self.assertLess(np.linalg.norm(position[:2] - top[:2, 3]), 0.0015)
+
+    def test_times_increase_and_respect_joint_speed(self):
+        start = np.zeros(8)
+        points = [np.full(8, 0.1 * i) for i in range(1, 6)]
+        times = timed(points, start, max_joint_speed=math.radians(15))
+        self.assertTrue(all(b > a for a, b in zip([0] + times, times)))
+        previous_t, previous = 0.0, start
+        for moment, point in zip(times, points):
+            self.assertLessEqual(np.max(np.abs(point - previous)) / (moment - previous_t), math.radians(15) * 1.001)
+            previous_t, previous = moment, point
+        self.assertGreaterEqual(timed([start], start, max_joint_speed=1.0)[0], 1.0)
+
+
+class SideKinematicsTests(unittest.TestCase):
+    def test_side_rotation_points_the_fingers_along_the_approach(self):
+        approach = np.array([math.cos(0.3), math.sin(0.3), 0.0])
+        closing = np.cross([0, 0, 1], approach)
+        rotation = side_rotation(approach, closing)
+        np.testing.assert_allclose(rotation[:, 2], -approach, atol=1e-9)  # fingertips along tool -Z
+        np.testing.assert_allclose(rotation[:, 1], closing, atol=1e-9)
+        self.assertAlmostEqual(np.linalg.det(rotation), 1.0)
+        with self.assertRaises(ValueError):
+            side_rotation([0, 0, 1], [0, 1, 0])
+
+    def test_level_grasp_over_the_desk_is_reachable_with_the_bundled_limits(self):
+        arm = chain()
+        target = np.eye(4)
+        target[:3, :3] = side_rotation([1, 0, 0], [0, 1, 0])
+        target[:3, 3] = [0.60, -0.20, SIDE_TABLE_Z + 0.05]
+        q = arm.solve(target, np.radians(SIDE_GRASP_SEEDS_DEG[0]), LIMITS)
+        np.testing.assert_allclose(arm.fk(q)[:3, 3], target[:3, 3], atol=0.001)
+
+
+class GripperTests(unittest.TestCase):
+    def test_curve_matches_measured_points(self):
+        curve = GripperCurve()
+        for position, width in ((0.0, 97), (0.316, 73), (0.67, 27), (CLOSED_POSITION, 0)):
+            self.assertAlmostEqual(curve.width(position), width, delta=1.5)
+        self.assertAlmostEqual(curve.width(0.5), 50, delta=3)
+        for width in (90, 60, 30, 5):
+            self.assertAlmostEqual(curve.width(curve.position(width)), width, places=6)
+        self.assertEqual(curve.position(200), 0.0)
+        self.assertEqual(curve.position(-5), CLOSED_POSITION)
+
+    def test_rejects_non_monotonic_curve(self):
+        with self.assertRaises(ValueError):
+            GripperCurve({"rate_rad": 4.0})
+
+    def test_feedback_ignores_implausible_and_stale_values(self):
+        self.assertEqual(feedback_position({"fresh": True, "data": {"position": [0.42]}}), 0.42)
+        self.assertIsNone(feedback_position({"fresh": True, "data": {"position": [-32.748]}}))
+        self.assertIsNone(feedback_position({"fresh": False, "data": {"position": [0.42]}}))
+        self.assertIsNone(feedback_position({"fresh": True, "data": {"position": []}}))
+
+
+class SceneTests(unittest.TestCase):
+    def setUp(self):
+        self.camera = camera_pose()
+        self.depth = render(self.camera)
+        point = [*BOX["centre"], TABLE_Z + BOX["size"][2]]
+        x, y = normalized(self.camera, point)
+        self.assertTrue(-1 < x < 1 and -1 < y < 1)
+        self.pixel = [round((x + 1) * WIDTH / 2), round((y + 1) * HEIGHT / 2)]
+
+    def test_measures_box_footprint_height_and_narrow_axis(self):
+        scene = estimate_object(self.depth, K, self.camera, self.pixel)
+        self.assertAlmostEqual(scene["width_m"], 0.040, delta=0.004)
+        self.assertAlmostEqual(scene["length_m"], 0.070, delta=0.006)
+        self.assertAlmostEqual(scene["height_m"], 0.060, delta=0.004)
+        np.testing.assert_allclose(scene["centre"][:2], BOX["centre"], atol=0.005)
+        self.assertAlmostEqual(scene["centre"][2], TABLE_Z, delta=0.003)
+        narrow = np.array([-math.sin(BOX["yaw"]), math.cos(BOX["yaw"]), 0])
+        self.assertGreater(abs(scene["closing_axis"] @ narrow), math.cos(math.radians(5)))
+
+    def test_flat_point_and_missing_table_are_rejected(self):
+        table_pixel = [320, 300]
+        with self.assertRaises(SceneError):
+            estimate_object(self.depth, K, self.camera, table_pixel)
+        with self.assertRaises(SceneError):
+            estimate_object(np.zeros_like(self.depth), K, self.camera, self.pixel)
+
+    def test_touching_neighbour_is_rejected(self):
+        neighbour = {"centre": (0.40, -0.135), "size": (0.07, 0.09, 0.05), "yaw": BOX["yaw"]}
+        depth = render(self.camera, (BOX, neighbour))
+        with self.assertRaises(SceneError):
+            estimate_object(depth, K, self.camera, self.pixel)
+
+    def test_table_point_directions_and_place_check(self):
+        scene = estimate_object(self.depth, K, self.camera, self.pixel)
+        normal, table = scene["table_normal"], scene["table_point"]
+        target = [0.40, -0.05, TABLE_Z]
+        x, y = normalized(self.camera, target)
+        hit = table_point(K, self.camera, [(x + 1) * WIDTH / 2, (y + 1) * HEIGHT / 2], table, normal)
+        np.testing.assert_allclose(hit, target, atol=0.004)
+        right, down = image_directions(self.camera, normal)
+        np.testing.assert_allclose(right, [0, -1, 0], atol=0.02)
+        np.testing.assert_allclose(down, [-1, 0, 0], atol=0.02)
+        check_place_area(scene, K, self.camera, (WIDTH, HEIGHT), np.array(target), 0.05)
+        # Moving 30 mm overlaps the box's own footprint; that is allowed.
+        check_place_area(scene, K, self.camera, (WIDTH, HEIGHT), scene["centre"] + right * 0.03, 0.05)
+        other = {"centre": (0.40, -0.05), "size": (0.05, 0.05, 0.04), "yaw": 0.0}
+        busy = estimate_object(render(self.camera, (BOX, other)), K, self.camera, self.pixel)
+        with self.assertRaises(SceneError):
+            check_place_area(busy, K, self.camera, (WIDTH, HEIGHT), np.array(target), 0.05)
+        with self.assertRaises(SceneError):
+            check_place_area(scene, K, self.camera, (WIDTH, HEIGHT), np.array([2.5, -0.2, TABLE_Z]), 0.05)
+
+
+    def test_finger_paths_find_a_neighbour_beside_the_object(self):
+        # 40 mm box, fingers open to 55 mm: each finger sweeps 27.5..42.5 mm from the centre.
+        scene = estimate_object(self.depth, K, self.camera, self.pixel)
+
+        def check(scene, opening=0.055, tip=0.035, finger=(0.015, 0.030)):
+            return finger_obstacles(scene, scene["centre"], scene["closing_axis"], (opening, opening), tip, finger)
+
+        seen, obstacle = check(scene)
+        self.assertGreater(seen, 30)
+        self.assertIsNone(obstacle)
+        # A 50 mm box 14 mm past the far face: separate from the object, but in a finger's path.
+        depth = render(self.camera, (BOX, beside(-44)))
+        scene = estimate_object(depth, K, self.camera, self.pixel)
+        self.assertAlmostEqual(scene["width_m"], 0.040, delta=0.004)
+        self.assertAlmostEqual(check(scene)[1], 0.050, delta=0.005)
+        # Fingertips stopping above it, or a narrower opening that misses it, clear it.
+        self.assertIsNone(check(scene, tip=0.056)[1])
+        self.assertIsNone(check(scene, opening=0.044, finger=(0.006, 0.030))[1])
+
+
+class SweptObstacleTests(unittest.TestCase):
+    def scene(self, boxes):
+        camera = camera_pose()
+        depth = render(camera, boxes, SIDE_TABLE_Z)
+        x, y = normalized(camera, [*BOTTLE["centre"], SIDE_TABLE_Z + 0.15])
+        return estimate_object(depth, K, camera, [round((x + 1) * WIDTH / 2), round((y + 1) * HEIGHT / 2)])
+
+    def check(self, scene):
+        tip = scene["centre"] + np.array([0.0025, 0, 0.075])
+        return swept_obstacles(scene, tip, [1, 0, 0], (-0.14, 0.004), 0.057, 0.06)
+
+    def test_finds_what_stands_in_the_hands_way_only(self):
+        seen, obstacle = self.check(self.scene((BOTTLE,)))
+        self.assertGreater(seen, 30)
+        self.assertIsNone(obstacle)  # the bottle itself is not an obstacle
+        cup = {"centre": (0.48, -0.22), "size": (0.04, 0.04, 0.09), "yaw": 0.0}
+        self.assertAlmostEqual(self.check(self.scene((BOTTLE, cup)))[1], 0.09, delta=0.006)
+        # Lower than the fingers' lower edge, off to the side, or behind the bottle: clear.
+        low = dict(cup, size=(0.04, 0.04, 0.04))
+        aside = dict(cup, centre=(0.48, -0.32))
+        behind = dict(cup, centre=(0.68, -0.22))
+        for other in (low, aside, behind):
+            self.assertIsNone(self.check(self.scene((BOTTLE, other)))[1], other)
+
+
+class SidePlanTests(unittest.TestCase):
+    def setUp(self):
+        self.camera = camera_pose()
+        self.observation = side_observation()
+        self.pick = normalized(self.camera, [*BOTTLE["centre"], SIDE_TABLE_Z + 0.15])
+        self.place = normalized(self.camera, [*SIDE_PLACE, SIDE_TABLE_Z])
+
+    def make(self, **kwargs):
+        args = dict(selected=[self.pick, self.place])
+        args.update(kwargs)
+        return plan(self.observation, dict(CONFIG, grasp_mode="side"), chain(), LIMITS, np.zeros(8),
+                    side_ready(), GripperCurve(), **args)
+
+    def test_level_fingers_at_half_height_pushed_in_from_the_robot_side(self):
+        planned = self.make()
+        self.assertEqual(planned["grasp_mode"], "side")
+        self.assertAlmostEqual(planned["object_width_mm"], 65, delta=5)
+        self.assertAlmostEqual(planned["grasp_height_mm"], 75, delta=4)
+        approach = np.array(planned["approach_axis"])
+        self.assertGreater(approach[0], math.cos(math.radians(45)))  # away from the robot
+        arm = chain()
+        segments = planned["segments"]
+        self.assertEqual(list(segments), ["to_ready", "to_pick", "pick_descend", "pick_lift", "move_to_place",
+                                          "place_descend", "place_lift", "return_ready"])
+        for segment in segments.values():
+            for point in segment["waypoints"]:
+                for name, value in zip(RIGHT_ARM_JOINTS, point):
+                    low, high = LIMITS[name]
+                    self.assertTrue(low <= value <= high, name)
+        grasp = arm.fk(segments["pick_descend"]["waypoints"][-1])
+        np.testing.assert_allclose(grasp[:3, 3] * 1000, planned["pick_mm"], atol=1.0)
+        np.testing.assert_allclose(grasp[:3, 2], -approach, atol=0.01)  # fingers level, pointing forward
+        # Tips at (within depth noise) or just past the bottle's centre, never past its far face.
+        reach = (grasp[:3, 3] - np.array([*BOTTLE["centre"], SIDE_TABLE_Z])) @ approach
+        self.assertTrue(-0.004 <= reach < 0.0325 - 0.004, reach)
+        # The push in is level at grasp height; the hand starts it outside the bottle.
+        start = arm.fk(segments["pick_descend"]["waypoints"][0])[:3, 3]
+        front = (start - np.array([*BOTTLE["centre"], SIDE_TABLE_Z])) @ approach
+        self.assertLess(front, -0.0325)
+        # After releasing, the hand backs out before rising.
+        place_lift = [arm.fk(q)[:3, 3] for q in segments["place_lift"]["waypoints"]]
+        released = arm.fk(segments["place_descend"]["waypoints"][-1])[:3, 3]
+        self.assertAlmostEqual(place_lift[0][2], released[2], delta=0.003)
+        self.assertLess((place_lift[-1] - released) @ approach, -0.05)
+        np.testing.assert_allclose(planned["place_mm"][:2] - (np.array(SIDE_PLACE) * 1000),
+                                   (approach[:2] * (reach * 1000)), atol=6)
+
+    def test_too_short_object_needs_a_top_grasp(self):
+        self.observation = side_observation((dict(BOTTLE, size=(0.065, 0.065, 0.024)),))
+        self.pick = normalized(self.camera, [*BOTTLE["centre"], SIDE_TABLE_Z + 0.024])
+        with self.assertRaisesRegex(TransferRejected, "side grasp needs at least 28 mm"):
+            self.make()
+
+    def test_object_in_front_blocks_the_push_and_one_behind_does_not(self):
+        cup = {"centre": (0.48, -0.20), "size": (0.04, 0.04, 0.09), "yaw": 0.0}
+        self.observation = side_observation((BOTTLE, cup))
+        with self.assertRaisesRegex(TransferRejected, "would hit something 9\\d mm high in front of the object"):
+            self.make()
+        behind = dict(cup, centre=(0.70, -0.22))
+        self.observation = side_observation((BOTTLE, behind))
+        self.assertEqual(self.make()["grasp_mode"], "side")
+
+    def test_long_box_is_gripped_across_its_narrow_side(self):
+        # 70 x 40 mm box turned -5 deg, 50 mm fingers: several approaches fit; straight from the shoulder
+        # would close across about 50 mm, so the hand turns to approach along its length instead.
+        box = {"centre": BOTTLE["centre"], "size": (0.070, 0.040, 0.120), "yaw": math.radians(-5)}
+        self.observation = side_observation((box,))
+        self.pick = normalized(self.camera, [*BOTTLE["centre"], SIDE_TABLE_Z + 0.12])
+        self.place = normalized(self.camera, [0.62, -0.36, SIDE_TABLE_Z])
+        planned = self.make(finger_length_m=0.05)
+        self.assertAlmostEqual(planned["object_width_mm"], 40, delta=5)
+        long_axis = np.array([math.cos(box["yaw"]), math.sin(box["yaw"]), 0])
+        self.assertGreater(abs(np.array(planned["approach_axis"]) @ long_axis), math.cos(math.radians(5)))
+
+    def test_joint_move_that_dips_to_the_table_is_rejected(self):
+        scene = estimate_object(decode_side_depth(self.observation), K, self.camera,
+                                [round((self.pick[0] + 1) * WIDTH / 2), round((self.pick[1] + 1) * HEIGHT / 2)])
+        arm = chain()
+        low = np.eye(4)
+        low[:3, :3] = side_rotation([1, 0, 0], [0, 1, 0])
+        low[:3, 3] = [0.55, -0.20, SIDE_TABLE_Z + 0.01]
+        dipped = arm.solve(low, side_ready(), LIMITS)
+        check_clear_joint_move(arm, side_ready(), side_ready(), scene)
+        with self.assertRaisesRegex(IKError, "fingertips"):
+            check_clear_joint_move(arm, side_ready(), dipped, scene)
+
+
+def decode_side_depth(observation_):
+    return np.frombuffer(zlib.decompress(observation_["depth_zlib"]), "<u2").reshape(HEIGHT, WIDTH)
+
+
+class PlanTests(unittest.TestCase):
+    def setUp(self):
+        self.observation = observation()
+        self.camera = camera_pose()
+        self.pick = normalized(self.camera, [*BOX["centre"], TABLE_Z + 0.06])
+        self.place = normalized(self.camera, [0.40, -0.05, TABLE_Z])
+
+    def make(self, **kwargs):
+        args = dict(selected=[self.pick, self.place])
+        args.update(kwargs)
+        return plan(self.observation, dict(CONFIG), chain(), LIMITS, np.zeros(8), ready(), GripperCurve(), **args)
+
+    def test_grab_to_plan_widths_heights_and_segments(self):
+        planned = self.make()
+        self.assertAlmostEqual(planned["object_width_mm"], 40, delta=4)
+        self.assertAlmostEqual(planned["open_width_mm"], planned["object_width_mm"] + 15, delta=0.01)
+        self.assertAlmostEqual(planned["close_width_mm"], planned["object_width_mm"] - 5, delta=0.01)
+        curve = GripperCurve()
+        self.assertAlmostEqual(curve.width(planned["close_position"]), planned["close_width_mm"], delta=0.01)
+        # Fingertips 25 mm under the 60 mm top: 35 mm above the table.
+        self.assertAlmostEqual(planned["pick_mm"][2], (TABLE_Z + 0.035) * 1000, delta=4)
+        self.assertAlmostEqual(planned["place_mm"][2], (TABLE_Z + 0.045) * 1000, delta=4)
+        np.testing.assert_allclose(planned["place_mm"][:2], [400, -50], atol=5)
+        arm = chain()
+        segments = planned["segments"]
+        self.assertEqual(list(segments), ["to_ready", "to_pick", "pick_descend", "pick_lift", "move_to_place",
+                                          "place_descend", "place_lift", "return_ready"])
+        for segment in segments.values():
+            times = segment["times"]
+            self.assertTrue(all(b > a for a, b in zip([0] + times, times)))
+            for point in segment["waypoints"]:
+                for name, value in zip(RIGHT_ARM_JOINTS, point):
+                    low, high = LIMITS[name]
+                    self.assertTrue(low <= value <= high, name)
+        bottom = arm.fk(segments["pick_descend"]["waypoints"][-1])
+        np.testing.assert_allclose(bottom[:3, 3] * 1000, planned["pick_mm"], atol=1.0)
+        self.assertGreater(bottom[2, 2], math.cos(math.radians(1)))  # tool Z up = fingers down
+
+    def test_grab_by_moves_along_photo_directions(self):
+        planned = self.make(selected=[self.pick], displacement_mm=[0, -60])
+        # Photo up = away from the robot (+X in body_link).
+        self.assertAlmostEqual(planned["place_mm"][0] - planned["pick_mm"][0], 60, delta=3)
+        self.assertAlmostEqual(planned["place_mm"][1] - planned["pick_mm"][1], 0, delta=3)
+
+    def test_rotation_turns_the_place_closing_axis_clockwise(self):
+        planned = self.make(rotation_deg=45)
+        pick, place = np.array(planned["closing_axis"]), np.array(planned["place_closing_axis"])
+        self.assertAlmostEqual(math.degrees(math.atan2(np.cross(pick, place)[2], pick @ place)), -45, delta=0.5)
+
+    def test_unreachable_and_occupied_requests_are_rejected_before_motion(self):
+        far = normalized(self.camera, [0.95, -0.2, TABLE_Z])
+        with self.assertRaises(TransferRejected):
+            self.make(selected=[self.pick, far])
+        other = {"centre": (0.40, -0.05), "size": (0.05, 0.05, 0.04), "yaw": 0.0}
+        self.observation = observation(boxes=(BOX, other))
+        with self.assertRaises(TransferRejected):
+            self.make()
+        wide = {"centre": BOX["centre"], "size": (0.12, 0.10, 0.05), "yaw": 0.0}
+        self.observation = observation(boxes=(wide,))
+        with self.assertRaises(TransferRejected):
+            self.make()
+
+    def test_neighbour_in_a_finger_path_is_rejected_and_one_off_the_end_is_not(self):
+        self.observation = observation(boxes=(BOX, beside(-44)))
+        with self.assertRaisesRegex(TransferRejected, "fingers would hit something 5\\d mm high"):
+            self.make()
+        self.observation = observation(boxes=(BOX, beside(0, -60)))
+        self.assertAlmostEqual(self.make()["object_width_mm"], 40, delta=4)
+
+    def test_fingers_opening_at_the_placement_are_checked(self):
+        # A 50 x 40 mm box leaves a 40 mm placement radius; the fingers opening to 55 mm reach 46 mm.
+        # An 8 mm pole 41..49 mm out along the closing axis is outside the area check but under a finger.
+        square = dict(BOX, size=(0.050, 0.040, 0.060))
+        pole = {"centre": tuple(np.array([0.40, -0.05]) + NARROW_AXIS * 0.045), "size": (0.008, 0.008, 0.08),
+                "yaw": BOX["yaw"]}
+        self.observation = observation(boxes=(square, pole))
+        self.assertAlmostEqual(self.make(fingers_m=(0.001, 0.001))["object_width_mm"], 40, delta=4)
+        with self.assertRaisesRegex(TransferRejected, "fingers would hit something 80 mm high at the placement"):
+            self.make()
+
+    def test_base_or_lift_motion_voids_the_photograph(self):
+        check_unchanged(self.observation, 0.6005, {"frame_id": "odom", "x": 0.002, "y": 0, "yaw": 0})
+        with self.assertRaises(TransferRejected):
+            check_unchanged(self.observation, 0.61, {"frame_id": "odom", "x": 0, "y": 0, "yaw": 0})
+        with self.assertRaises(TransferRejected):
+            check_unchanged(self.observation, 0.6, {"frame_id": "odom", "x": 0.05, "y": 0, "yaw": 0})
+        with self.assertRaises(TransferRejected):
+            check_unchanged(self.observation, 0.6, None)
+        with self.assertRaises(TransferRejected):
+            check_unchanged(self.observation, None, {"frame_id": "odom", "x": 0, "y": 0, "yaw": 0})
+
+    def test_a_photograph_without_body_references_is_never_used(self):
+        here = {"frame_id": "odom", "x": 0.0, "y": 0.0, "yaw": 0.0}
+        for key in ("lift_position_m", "odom_pose"):
+            self.observation["metadata"][key], saved = None, self.observation["metadata"][key]
+            with self.assertRaisesRegex(TransferRejected, "no lift or base odometry reference"):
+                check_unchanged(self.observation, 0.6, here)
+            self.observation["metadata"][key] = saved
+        require_body_state(0.6, here)
+        with self.assertRaisesRegex(BodyStateUnavailable, "lift and base odometry"):
+            require_body_state(None, None)
+
+
+class FakeDevice:
+    """The PantherDevice surface used by the card."""
+
+    def __init__(self, stop_width_mm=40.0, holding=(BOX["centre"], TABLE_Z + 0.06)):
+        self.topics = {"camera_color": {"topic": RGB_TOPIC}, "camera_depth": {"topic": DEPTH_TOPIC}}
+        self.joints = dict(zip(RIGHT_ARM_JOINTS, [-1.12, 0.0, 0.05, 0.0, 0.0, 0.0, 0.0, 0.0]))
+        self.joints.update(joint_head0=0.3, joint_head1=0.0)
+        self.calls = []
+        self.claimed = None
+        self.gripper_position = 0.0
+        self.stop_position = GripperCurve().position(stop_width_mm) if stop_width_mm else None
+        self.trajectory_gate = None
+        self.release_error = None
+        self.feedback_lost_after = None  # gripper feedback goes stale after this many gripper commands
+        self.lift_fresh = True
+        self.lift_position = 0.6
+        self.odom = {"frame_id": "odom", "x": 0.0, "y": 0.0, "yaw": 0.0}
+        self.holding = holding  # object centre on the table and the height under which the fingers reach it
+
+    def schema_joint_limits_deg(self):
+        return {name: (math.degrees(lo), math.degrees(hi)) for name, (lo, hi) in LIMITS.items()}
+
+    def live_robot_description(self):
+        return URDF
+
+    def arm_limits(self, side):
+        return {name: LIMITS[name] for name in RIGHT_ARM_JOINTS}
+
+    def joint_positions(self, max_age_s=0.5):
+        return dict(self.joints)
+
+    def lifting_state(self):
+        return {"fresh": self.lift_fresh, "position": [self.lift_position]}
+
+    def odom_pose(self):
+        return None if self.odom is None else dict(self.odom)
+
+    def camera_info(self, kind):
+        return {"K": K.ravel().tolist(), "width": WIDTH, "height": HEIGHT,
+                "vendor": {"registration": "registered_rectified", "frame_id": "camera_color_optical_frame"}}
+
+    def camera_transform(self, parent, frame_id, stamp, wait_s=0.0):
+        self.calls.append(("camera_transform", parent, frame_id))
+        assert wait_s > 0  # head TF lags the image on the robot
+        return camera_pose(), "tf"
+
+    def claim_arm(self, side, owner):
+        assert self.claimed is None
+        self.claimed = {"side": side, "owner": owner}
+        self.calls.append(("claim", side))
+        return self.claimed
+
+    def release_arm(self, claim):
+        assert claim is self.claimed
+        self.claimed = None
+        self.calls.append(("release",))
+        if self.release_error is not None:
+            raise RuntimeError(self.release_error)
+
+    def follow_arm_trajectory(self, claim, waypoints, times, cancel):
+        assert claim is self.claimed
+        if self.trajectory_gate is not None:
+            self.trajectory_gate(cancel)
+        if cancel.is_set():
+            raise RuntimeError("arm motion cancelled")
+        self.calls.append(("arm", len(waypoints)))
+        self.joints.update(zip(RIGHT_ARM_JOINTS, waypoints[-1]))
+        return {"error_code": 0}
+
+    def gripper(self, args):
+        assert args["action"] == "set" and args["side"] == "right"
+        position = args["position"]
+        if self.stop_position is not None and position > self.stop_position and self.holding_zone():
+            position = self.stop_position
+        self.gripper_position = position
+        self.calls.append(("gripper", round(args["position"], 3)))
+        return {"state": "commanded"}
+
+    def holding_zone(self):
+        tip = chain().fk([self.joints[name] for name in RIGHT_ARM_JOINTS])[:3, 3]
+        centre, top = self.holding
+        return np.linalg.norm(tip[:2] - centre) < 0.02 and tip[2] < top
+
+    def gripper_state(self):
+        sent = sum(1 for call in self.calls if call[0] == "gripper")
+        if self.feedback_lost_after is not None and sent > self.feedback_lost_after:
+            return {"right": {"fresh": False, "data": {"position": [self.gripper_position]}}}
+        return {"right": {"fresh": True, "data": {"position": [self.gripper_position]}}}
+
+
+class FakeInputs:
+    def __init__(self, photo):
+        self.photo = photo
+
+    def topics(self):
+        return [{"format": "image/depth-zlib", "desc": "深度图像"}, {"format": "image/jpeg", "desc": "RGB 图像"},
+                {"format": "data/json", "desc": "VOP 物品列表"}]
+
+    def start(self, args=None, cancel=None):
+        return self.info()
+
+    def stop(self):
+        pass
+
+    def info(self):
+        return {"state": "running", "fresh": True, "error": None, "missing": []}
+
+    def identity(self):
+        return {"topics": [RGB_TOPIC, DEPTH_TOPIC, RGB_TOPIC + "/objects"], "session_id": "s"}
+
+    def snapshot(self, after, cancel, check, deadline=None, diagnostics=None):
+        assert check() is not None
+        if self.photo is None:
+            raise ObservationTimeout("No stationary RGB-D frame with a matching VOP result arrived in time",
+                                     diagnostics)
+        return dict(self.photo)
+
+
+class PluginTests(unittest.TestCase):
+    def setUp(self):
+        self.device = FakeDevice()
+        camera = camera_pose()
+        self.pick = normalized(camera, [*BOX["centre"], TABLE_Z + 0.06])
+        self.place = normalized(camera, [0.40, -0.05, TABLE_Z])
+        depth = render(camera)
+        photo = {"jpeg": b"\xff\xd8jpeg", "depth_zlib": zlib.compress(depth.tobytes()),
+                 "captured_at": time.time(), "depth_captured_at": time.time(), "rgb_stamp_ns": 1, "rgb_header_stamp_ns": 1,
+                 "depth_stamp_ns": 1, "frame_id": "camera_color_optical_frame", "width": WIDTH, "height": HEIGHT,
+                 "intrinsics": {"K": K.ravel().tolist(), "model": "pinhole", "D": [0.0] * 5},
+                 "depth_scale_m": 0.001, "objects": [{"name": "box", "position": self.pick, "confidence": 0.9}],
+                 "objects_timestamp": time.time(), "synchronization": {"mode": "stationary_window"},
+                 "input_identity": FakeInputs(None).identity()}
+        self.completions = []
+        self.done = threading.Event()
+
+        def notify(action_id, status, result, tool):
+            self.completions.append((action_id, status, result, tool))
+            self.done.set()
+
+        self.plugin = PickPlacePlugin(self.device, {"side": "right"}, notify, inputs=FakeInputs(photo))
+        ready_text = ",".join(f"{math.degrees(v):.3f}" for v in ready())
+        # This scene is a low box in reach from above; SidePluginTests covers the default side grasp.
+        self.assertTrue(self.plugin.dispatch("config", {"ready_joints_deg": ready_text,
+                                                        "grasp_mode": "top"})["ok"])
+
+    def wait(self):
+        self.assertTrue(self.done.wait(60), "no ACP completion")
+        self.done.clear()
+        return self.completions[-1]
+
+    def observe(self):
+        reply = self.plugin.dispatch("observe", {"confirm_motion": True})
+        self.assertEqual(reply["state"], "running")
+        _, status, result, tool = self.wait()
+        self.assertEqual((status, tool), ("completed", "vision_pick_and_drop"))
+        return result
+
+    def test_schema_matches_the_rm75_contract(self):
+        definition = self.plugin.get_tools()[0]
+        schema = definition["inputSchema"]
+        self.assertEqual(definition["name"], "vision_pick_and_drop")
+        self.assertEqual(definition["type"], "actuator")
+        self.assertEqual(schema["properties"]["action"]["enum"], ["observe", "grab_to", "grab_by", "cancel"])
+        self.assertEqual(schema["x-completion"], {"actions": ["observe", "grab_to", "grab_by"]})
+        self.assertEqual(schema["x-resource"], ["arm_r", "hand_r"])
+        self.assertTrue(schema["x-is-dangerous"])
+        self.assertEqual(len(definition["topic_in"]), 3)
+        self.assertIn("ready_joints_deg", definition["configSchema"]["properties"])
+
+    def test_motion_requires_confirmation_observation_and_ready_pose(self):
+        self.assertEqual(self.plugin.dispatch("observe", {})["code"], "CONFIRMATION_REQUIRED")
+        reply = self.plugin.dispatch("grab_to", {"start_point_x": 0, "start_point_y": 0, "target_point_x": 0,
+                                                 "target_point_y": 0, "confirm_motion": True})
+        self.assertEqual(reply["code"], "OBSERVATION_REQUIRED")
+        self.observe()
+        self.plugin.dispatch("config", {"ready_joints_deg": ""})
+        self.observe()
+        reply = self.plugin.dispatch("grab_by", {"start_point_x": 0, "start_point_y": 0, "delta_x": 10,
+                                                 "delta_y": 0, "confirm_motion": True})
+        self.assertEqual(reply["code"], "CONFIG_REQUIRED")
+        self.assertEqual(self.device.calls.count(("claim", "right")), 0)
+
+    def test_config_validation(self):
+        bad = self.plugin.dispatch("config", {"ready_joints_deg": "0,0,0"})
+        self.assertEqual(bad["code"], "INVALID_CONFIG")
+        bad = self.plugin.dispatch("config", {"ready_joints_deg": "0,0,0,0,0,0,0,170"})
+        self.assertEqual(bad["code"], "INVALID_CONFIG")
+        self.assertEqual(self.plugin.dispatch("config", {"squeeze_mm": 40})["code"], "INVALID_CONFIG")
+        self.assertEqual(self.plugin.dispatch("config", {"unknown": 1})["code"], "INVALID_CONFIG")
+        self.assertEqual(self.plugin.dispatch("config", {"grasp_mode": "front"})["code"], "INVALID_CONFIG")
+        fresh = PickPlacePlugin(self.device, {}, lambda *a: None, inputs=FakeInputs(None))
+        self.assertEqual(fresh._config["grasp_mode"], "side")
+        prop = fresh.get_tools()[0]["configSchema"]["properties"]["grasp_mode"]
+        self.assertEqual((prop["enum"], prop["default"]), (["side", "top"], "side"))
+        top = PickPlacePlugin(self.device, {"grasp_mode": "top"}, lambda *a: None, inputs=FakeInputs(None))
+        self.assertEqual(top._config["grasp_mode"], "top")
+        with self.assertRaises(ValueError):
+            PickPlacePlugin(self.device, {"finger_length_mm": 0}, lambda *a: None, inputs=FakeInputs(None))
+        with self.assertRaises(ValueError):
+            PickPlacePlugin(self.device, {"finger_width_mm": 0}, lambda *a: None, inputs=FakeInputs(None))
+
+    def test_card_stays_off_and_unlisted_until_validated_on_the_robot(self):
+        import yaml
+        config = yaml.safe_load((ROOT / "config.yaml").read_text())
+        self.assertIs(config["plugins"]["vision_pick_and_drop"]["enabled"], False)
+        self.assertNotIn("vision_pick_and_drop", (ROOT / "driver.yaml").read_text())
+
+    def test_observe_does_not_move_without_observation_pose(self):
+        result = self.observe()
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["count"], 1)
+        self.assertEqual(result["camera_pose_source"], "tf")
+        self.assertFalse(result["observation_required"])
+        self.assertNotIn(("claim", "right"), self.device.calls)
+        self.assertIn(("camera_transform", "body_link", "camera_color_optical_frame"), self.device.calls)
+
+    def test_observe_times_out_with_what_kept_it_waiting(self):
+        self.plugin._inputs = FakeInputs(None)
+        jitter = iter([0.0, 0.01, 0.0])
+
+        def joints(max_age_s=0.5):
+            values = dict(self.device.joints)
+            values["joint_head1"] += next(jitter, 0.0)  # 0.57 deg: above the 0.2 deg still limit
+            return values
+
+        self.device.joint_positions = joints
+        reply = self.plugin.dispatch("observe", {"confirm_motion": True})
+        self.assertEqual(reply["state"], "running")
+        _, status, result, _ = self.wait()
+        self.assertEqual(status, "error")
+        self.assertEqual(result["code"], "OBSERVATION_TIMEOUT")
+        self.assertTrue(result["observation_required"])
+        diagnostics = result["diagnostics"]
+        self.assertEqual(diagnostics["window_restarts"]["robot_moved"], 1)
+        self.assertEqual(diagnostics["largest_motion"]["joint_head1"], {"change": 0.573, "unit": "deg"})
+        self.assertIsNone(self.plugin._observation)
+
+    def test_observe_timeout_is_configurable_within_bounds(self):
+        self.assertEqual(self.plugin.dispatch("config", {"observe_timeout_s": 30})["observe_timeout_s"], 30.0)
+        self.assertEqual(self.plugin.dispatch("config", {"observe_timeout_s": 2})["code"], "INVALID_CONFIG")
+
+    def test_grab_to_runs_the_full_sequence_with_bounded_squeeze(self):
+        self.observe()
+        reply = self.plugin.dispatch("grab_to", {"start_point_x": self.pick[0], "start_point_y": self.pick[1],
+                                                 "target_point_x": self.place[0], "target_point_y": self.place[1],
+                                                 "confirm_motion": True})
+        self.assertEqual(reply["state"], "running")
+        _, status, result, _ = self.wait()
+        self.assertEqual(status, "completed", result)
+        self.assertTrue(result["ok"])
+        self.assertTrue(result["transfer_completed"] and result["release_completed"])
+        self.assertFalse(result["holding_object_possible"])
+        self.assertTrue(result["grasp"]["detected"])
+        self.assertTrue(result["observation_required"])
+        kinds = [call[0] for call in self.device.calls if call[0] in ("claim", "arm", "gripper", "release")]
+        # The hand is raised before the gripper opens, and the claim is released.
+        self.assertEqual(kinds[:4], ["claim", "arm", "gripper", "arm"])
+        self.assertEqual(kinds[-1], "release")
+        grips = [call[1] for call in self.device.calls if call[0] == "gripper"]
+        curve = GripperCurve()
+        self.assertAlmostEqual(curve.width(grips[1]), result["object_width_mm"] - 5, delta=0.1)
+        self.assertLess(grips[1], 0.9)  # never the crushing full close while holding
+        self.assertEqual(grips[-1], round(CLOSED_POSITION, 3))
+        again = self.plugin.dispatch("grab_to", {"start_point_x": self.pick[0], "start_point_y": self.pick[1],
+                                                 "target_point_x": self.place[0], "target_point_y": self.place[1],
+                                                 "confirm_motion": True})
+        self.assertEqual(again["code"], "OBSERVATION_REQUIRED")
+
+    def test_rejected_plan_keeps_the_photograph(self):
+        self.observe()
+        far = normalized(camera_pose(), [0.95, -0.2, TABLE_Z])
+        self.plugin.dispatch("grab_to", {"start_point_x": self.pick[0], "start_point_y": self.pick[1],
+                                         "target_point_x": far[0], "target_point_y": far[1], "confirm_motion": True})
+        _, status, result, _ = self.wait()
+        self.assertEqual((status, result["code"]), ("error", "REJECTED"))
+        self.assertFalse(result["observation_required"])
+        self.assertNotIn(("claim", "right"), self.device.calls)
+
+    def test_missed_grasp_returns_empty_and_reports(self):
+        self.device.stop_position = None  # nothing between the fingers
+        self.observe()
+        self.plugin.dispatch("grab_by", {"start_point_x": self.pick[0], "start_point_y": self.pick[1],
+                                         "delta_x": 0, "delta_y": -60, "confirm_motion": True})
+        _, status, result, _ = self.wait()
+        self.assertEqual((status, result["code"]), ("error", "GRASP_NOT_DETECTED"))
+        self.assertFalse(result["holding_object_possible"])
+        self.assertFalse(result["recovery_required"])
+        self.assertFalse(result["transfer_completed"])
+        self.assertEqual(self.device.calls[-1], ("release",))
+
+    def test_observe_needs_fresh_lift_and_odometry(self):
+        for missing in ("lift", "odom"):
+            with self.subTest(missing=missing):
+                self.device.lift_fresh, self.device.odom = missing != "lift", (
+                    None if missing == "odom" else {"frame_id": "odom", "x": 0.0, "y": 0.0, "yaw": 0.0})
+                self.device.calls.clear()
+                self.assertEqual(self.plugin.dispatch("observe", {"confirm_motion": True})["state"], "running")
+                _, status, result, _ = self.wait()
+                self.assertEqual((status, result["code"]), ("error", "BODY_STATE_UNAVAILABLE"))
+                self.assertNotIn("arm", [call[0] for call in self.device.calls])
+                again = self.plugin.dispatch("grab_to", {"start_point_x": self.pick[0],
+                                                         "start_point_y": self.pick[1],
+                                                         "target_point_x": self.place[0],
+                                                         "target_point_y": self.place[1], "confirm_motion": True})
+                self.assertEqual(again["code"], "OBSERVATION_REQUIRED")
+
+    def test_transfer_needs_fresh_lift_and_odometry(self):
+        for missing in ("lift", "odom"):
+            with self.subTest(missing=missing):
+                self.device.lift_fresh, self.device.odom = True, {"frame_id": "odom", "x": 0.0, "y": 0.0, "yaw": 0.0}
+                self.observe()
+                if missing == "lift":
+                    self.device.lift_fresh = False
+                else:
+                    self.device.odom = None
+                self.device.calls.clear()
+                self.plugin.dispatch("grab_to", {"start_point_x": self.pick[0], "start_point_y": self.pick[1],
+                                                 "target_point_x": self.place[0], "target_point_y": self.place[1],
+                                                 "confirm_motion": True})
+                _, status, result, _ = self.wait()
+                self.assertEqual((status, result["code"]), ("error", "REJECTED"))
+                self.assertNotIn(("claim", "right"), self.device.calls)
+
+    def test_body_motion_during_planning_stops_before_the_arm_moves(self):
+        import pick_place
+        original = pick_place.plan
+        for moved in ("lift", "base"):
+            with self.subTest(moved=moved):
+                self.device.odom = {"frame_id": "odom", "x": 0.0, "y": 0.0, "yaw": 0.0}
+                self.device.lift_position = 0.6
+                self.observe()
+
+                def plan_while_moving(*args, **kwargs):
+                    planned = original(*args, **kwargs)
+                    if moved == "lift":
+                        self.device.lift_position = 0.62
+                    else:
+                        self.device.odom = {"frame_id": "odom", "x": 0.05, "y": 0.0, "yaw": 0.0}
+                    return planned
+
+                self.device.calls.clear()
+                with mock.patch("pick_place.plan", side_effect=plan_while_moving):
+                    self.plugin.dispatch("grab_to", {"start_point_x": self.pick[0], "start_point_y": self.pick[1],
+                                                     "target_point_x": self.place[0],
+                                                     "target_point_y": self.place[1], "confirm_motion": True})
+                    _, status, result, _ = self.wait()
+                self.assertEqual((status, result["code"]), ("error", "REJECTED"))
+                self.assertIn("moved", result["message"])
+                self.assertNotIn("arm", [call[0] for call in self.device.calls])
+                self.assertNotIn("gripper", [call[0] for call in self.device.calls])
+                self.assertEqual(self.device.calls[-1], ("release",))
+                self.assertTrue(result["controllers_restored"])
+
+    def test_no_gripper_feedback_stops_before_touching_the_object(self):
+        self.device.feedback_lost_after = 0
+        self.observe()
+        self.plugin.dispatch("grab_to", {"start_point_x": self.pick[0], "start_point_y": self.pick[1],
+                                         "target_point_x": self.place[0], "target_point_y": self.place[1],
+                                         "confirm_motion": True})
+        _, status, result, _ = self.wait()
+        self.assertEqual((status, result["code"]), ("error", "GRIPPER_FEEDBACK_UNAVAILABLE"))
+        self.assertEqual(result["stage"], "pick_open")
+        self.assertFalse(result["holding_object_possible"])
+        self.assertFalse(result["recovery_required"])
+        self.assertFalse(result["transfer_completed"])
+        moves = [call for call in self.device.calls if call[0] == "arm"]
+        self.assertEqual(len(moves), 1)  # only to the ready pose
+        self.assertEqual(self.device.calls[-1], ("release",))
+
+    def test_feedback_lost_while_closing_never_carries_the_object(self):
+        self.device.feedback_lost_after = 1  # fresh after opening, stale once the close is sent
+        self.observe()
+        self.plugin.dispatch("grab_to", {"start_point_x": self.pick[0], "start_point_y": self.pick[1],
+                                         "target_point_x": self.place[0], "target_point_y": self.place[1],
+                                         "confirm_motion": True})
+        _, status, result, _ = self.wait()
+        self.assertEqual((status, result["code"]), ("error", "GRIPPER_FEEDBACK_UNAVAILABLE"))
+        self.assertIsNone(result["grasp"]["detected"])
+        self.assertFalse(result["transfer_completed"])
+        self.assertFalse(result["release_completed"])
+        self.assertTrue(result["holding_object_possible"])
+        self.assertTrue(result["recovery_required"])
+        # Close, then reopen at the pick point; no stow close afterwards.
+        grips = [call[1] for call in self.device.calls if call[0] == "gripper"]
+        self.assertEqual(len(grips), 3)
+        self.assertEqual(grips[2], grips[0])
+        # to_ready, to_pick, pick_descend, pick_lift, back to ready: never towards the place point.
+        moves = [call for call in self.device.calls if call[0] == "arm"]
+        self.assertEqual(len(moves), 5)
+        tip = chain().fk([self.device.joints[name] for name in RIGHT_ARM_JOINTS])[:3, 3]
+        self.assertGreater(np.linalg.norm(tip[:2] - np.array([0.40, -0.05])), 0.05)
+        self.assertEqual(self.device.calls[-1], ("release",))
+
+    def test_cancel_mid_transfer_requests_recovery(self):
+        self.observe()
+        moves = []
+
+        def gate(cancel):
+            moves.append(1)
+            if len(moves) == 5:  # after the pick descent and close
+                self.plugin.dispatch("cancel", {})
+
+        self.device.trajectory_gate = gate
+        self.plugin.dispatch("grab_to", {"start_point_x": self.pick[0], "start_point_y": self.pick[1],
+                                         "target_point_x": self.place[0], "target_point_y": self.place[1],
+                                         "confirm_motion": True})
+        _, status, result, _ = self.wait()
+        self.assertEqual(status, "cancelled")
+        self.assertTrue(result["holding_object_possible"])
+        self.assertTrue(result["recovery_required"])
+        self.assertIn("recovery_message", result)
+        self.assertEqual(self.device.calls[-1], ("release",))
+
+    def test_stop_mid_transfer_reports_cancelled_and_restores_the_arm(self):
+        self.observe()
+        moves, during, stopped = [], [], []
+
+        def gate(cancel):
+            moves.append(1)
+            if len(moves) == 5:  # after the pick descent and close
+                during.append(self.plugin.start())
+                stopper = threading.Thread(target=lambda: stopped.append(self.plugin.stop()))
+                stopper.start()
+                during.append(stopper)
+                cancel.wait(5)
+
+        self.device.trajectory_gate = gate
+        self.plugin.dispatch("grab_to", {"start_point_x": self.pick[0], "start_point_y": self.pick[1],
+                                         "target_point_x": self.place[0], "target_point_y": self.place[1],
+                                         "confirm_motion": True})
+        _, status, result, _ = self.wait()
+        busy, stopper = during
+        stopper.join(5)
+        self.assertEqual(busy["state"], "error")
+        self.assertEqual(stopped, [{"state": "idle"}])
+        self.assertEqual(status, "cancelled")
+        self.assertTrue(result["recovery_required"])
+        self.assertIsNone(self.device.claimed)
+        self.assertEqual(self.device.calls[-1], ("release",))
+        self.assertEqual(self.plugin.dispatch("grab_to", {"start_point_x": self.pick[0],
+                                                          "start_point_y": self.pick[1],
+                                                          "target_point_x": self.place[0],
+                                                          "target_point_y": self.place[1],
+                                                          "confirm_motion": True})["code"],
+                         "OBSERVATION_REQUIRED")
+
+
+    def grab_to(self):
+        return self.plugin.dispatch("grab_to", {"start_point_x": self.pick[0], "start_point_y": self.pick[1],
+                                                "target_point_x": self.place[0], "target_point_y": self.place[1],
+                                                "confirm_motion": True})
+
+    def test_controller_restore_failure_after_transfer_is_an_error(self):
+        self.observe()
+        self.device.release_error = "switch_controller timed out"
+        self.assertEqual(self.grab_to()["state"], "running")
+        _, status, result, _ = self.wait()
+        self.assertEqual(status, "error")
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["code"], "CONTROLLER_RESTORE_FAILED")
+        self.assertFalse(result["controllers_restored"])
+        self.assertIn("switch_controller timed out", result["restore_error"])
+        self.assertTrue(result["transfer_completed"])
+        self.assertFalse(result["recovery_required"])
+        self.assertTrue(result["observation_required"])
+        self.assertIsNone(self.device.claimed)
+
+    def test_controller_restore_failure_keeps_the_grasp_recovery_flag(self):
+        self.observe()
+        self.device.release_error = "switch_controller timed out"
+        moves = []
+
+        def gate(cancel):
+            moves.append(1)
+            if len(moves) == 5:  # after the pick descent and close
+                self.plugin.dispatch("cancel", {})
+
+        self.device.trajectory_gate = gate
+        self.grab_to()
+        _, status, result, _ = self.wait()
+        self.assertEqual(status, "error")
+        self.assertNotIn("code", result)
+        self.assertFalse(result["controllers_restored"])
+        self.assertTrue(result["holding_object_possible"])
+        self.assertTrue(result["recovery_required"])
+
+    def test_controller_restore_failure_after_observe_voids_the_photograph(self):
+        ready_text = ",".join(f"{math.degrees(v):.3f}" for v in ready())
+        self.assertTrue(self.plugin.dispatch("config", {"observation_joints_deg": ready_text})["ok"])
+        self.device.release_error = "switch_controller timed out"
+        self.assertEqual(self.plugin.dispatch("observe", {"confirm_motion": True})["state"], "running")
+        _, status, result, _ = self.wait()
+        self.assertEqual(status, "error")
+        self.assertEqual(result["code"], "CONTROLLER_RESTORE_FAILED")
+        self.assertFalse(result["controllers_restored"])
+        self.assertTrue(result["observation_required"])
+        self.assertIsNone(self.plugin._observation)
+        self.assertEqual(self.grab_to()["code"], "OBSERVATION_REQUIRED")
+
+    def test_latched_arm_fault_rejects_the_transfer_with_its_code(self):
+        from device import ArmControllerFault
+
+        self.observe()
+
+        def blocked(side, owner):
+            raise ArmControllerFault("arm controllers were not restored; run arm_control recover")
+
+        self.device.claim_arm = blocked
+        self.grab_to()
+        _, status, result, _ = self.wait()
+        self.assertEqual((status, result["code"]), ("error", "ARM_CONTROLLER_FAULT"))
+        self.assertFalse(result["recovery_required"])
+        self.assertNotIn(("arm", 1), self.device.calls[-3:])
+
+    def test_body_motion_mid_transfer_stops_the_remaining_segments(self):
+        from device import BodyMoved
+
+        self.observe()
+        moves = []
+
+        def gate(cancel):
+            moves.append(1)
+            if len(moves) == 2:  # the device saw the base move during the second segment
+                raise BodyMoved("the base moved during the arm motion")
+
+        self.device.trajectory_gate = gate
+        self.grab_to()
+        _, status, result, _ = self.wait()
+        self.assertEqual((status, result["code"]), ("error", "BODY_MOVED_DURING_ARM_MOTION"))
+        self.assertEqual(len(moves), 2)
+        self.assertEqual(sum(1 for call in self.device.calls if call[0] == "arm"), 1)
+        self.assertEqual(self.device.calls[-1], ("release",))
+
+    def test_successful_transfer_reports_restored_controllers(self):
+        self.observe()
+        self.grab_to()
+        _, status, result, _ = self.wait()
+        self.assertEqual(status, "completed")
+        self.assertTrue(result["controllers_restored"])
+
+
+ROBOT_CLOCK_OFFSET_NS = 3600 * 1_000_000_000
+
+
+class SidePluginTests(unittest.TestCase):
+    def test_default_side_grab_runs_level_and_backs_out_after_release(self):
+        # Depth edges make the 65 mm bottle measure a few millimetres wider; the fingers stop on it.
+        device = FakeDevice(stop_width_mm=66.0, holding=(BOTTLE["centre"], SIDE_TABLE_Z + 0.15))
+        camera = camera_pose()
+        pick = normalized(camera, [*BOTTLE["centre"], SIDE_TABLE_Z + 0.15])
+        place = normalized(camera, [*SIDE_PLACE, SIDE_TABLE_Z])
+        depth = render(camera, (BOTTLE,), SIDE_TABLE_Z)
+        photo = {"jpeg": b"\xff\xd8jpeg", "depth_zlib": zlib.compress(depth.tobytes()),
+                 "captured_at": time.time(), "depth_captured_at": time.time(), "rgb_stamp_ns": 1,
+                 "rgb_header_stamp_ns": 1, "depth_stamp_ns": 1, "frame_id": "camera_color_optical_frame",
+                 "width": WIDTH, "height": HEIGHT, "intrinsics": {"K": K.ravel().tolist(), "model": "pinhole",
+                                                                  "D": [0.0] * 5},
+                 "depth_scale_m": 0.001, "objects": [{"name": "bottle", "position": pick, "confidence": 0.9}],
+                 "objects_timestamp": time.time(), "synchronization": {"mode": "stationary_window"},
+                 "input_identity": FakeInputs(None).identity()}
+        done, completions = threading.Event(), []
+
+        def notify(action_id, status, result, tool):
+            completions.append((status, result))
+            done.set()
+
+        plugin = PickPlacePlugin(device, {"side": "right"}, notify, inputs=FakeInputs(photo))
+        ready_text = ",".join(f"{math.degrees(v):.3f}" for v in side_ready())
+        self.assertTrue(plugin.dispatch("config", {"ready_joints_deg": ready_text})["ok"])
+        for action, args in (("observe", {}), ("grab_to", {"start_point_x": pick[0], "start_point_y": pick[1],
+                                                           "target_point_x": place[0],
+                                                           "target_point_y": place[1]})):
+            self.assertEqual(plugin.dispatch(action, dict(args, confirm_motion=True))["state"], "running")
+            self.assertTrue(done.wait(60), "no ACP completion")
+            done.clear()
+            self.assertEqual(completions[-1][0], "completed", completions[-1][1])
+        result = completions[-1][1]
+        self.assertEqual(result["grasp_mode"], "side")
+        self.assertTrue(result["grasp"]["detected"] and result["release_completed"])
+        self.assertAlmostEqual(result["object_height_mm"], 150, delta=5)
+
+
+class InputTests(unittest.TestCase):
+    def test_topics_must_be_this_cameras_and_vop_on_the_same_rgb(self):
+        topics = [DEPTH_TOPIC, RGB_TOPIC, RGB_TOPIC + "/objects"]
+        self.assertEqual(resolve_topics({"input_topics": topics}, (RGB_TOPIC, DEPTH_TOPIC)),
+                         [RGB_TOPIC, DEPTH_TOPIC, RGB_TOPIC + "/objects"])
+        with self.assertRaises(ValueError):
+            resolve_topics({"input_topics": ["/other/rgb", "/other/depth", "/other/rgb/objects"]},
+                           (RGB_TOPIC, DEPTH_TOPIC))
+        with self.assertRaises(ValueError):
+            resolve_topics({"input_topics": [RGB_TOPIC, DEPTH_TOPIC, "/x/rgb/objects"]})
+
+    def test_snapshot_pairs_settled_rgbd_with_a_later_detection(self):
+        import cv2
+
+        inputs = ObservationInputs(lambda: FakeDevice().camera_info("rgb"))
+        inputs._topics = [RGB_TOPIC, DEPTH_TOPIC, RGB_TOPIC + "/objects"]
+        jpeg = cv2.imencode(".jpg", np.zeros((HEIGHT, WIDTH, 3), np.uint8))[1].tobytes()
+        depth = zlib.compress(render(camera_pose()).tobytes())
+        stop = threading.Event()
+
+        def feed():
+            while not stop.is_set():
+                now = time.time()
+                stamp = int(now * 1e9)
+                header = stamp - ROBOT_CLOCK_OFFSET_NS  # robot ROS timeline, unrelated to wall time
+                inputs.receive("rgb", {"format": "jpeg", "data": jpeg, "frame_id": "camera_color_optical_frame",
+                                       "stamp_ns": stamp, "header_stamp_ns": header, "received_at": now})
+                inputs.receive("depth", {"format": "16UC1; compressedDepth zlib", "data": depth,
+                                         "frame_id": "camera_color_optical_frame", "stamp_ns": stamp + 1000,
+                                         "header_stamp_ns": header + 1000, "received_at": now})
+                inputs.receive("objects", {"data": '{"timestamp": %f, "latency_ms": 50, "count": 1, "objects": '
+                                                   '[{"name": "box", "position": [0.1, 0.2], "confidence": 0.8}]}'
+                                                   % time.time(), "received_at": now})
+                time.sleep(0.1)
+
+        thread = threading.Thread(target=feed, daemon=True)
+        thread.start()
+        try:
+            # The card's own readiness check: discarding pre-window frames must not read as a stale stream.
+            photo = inputs.snapshot(time.time() + 0.15, threading.Event(), lambda: inputs.info()["fresh"],
+                                    deadline=time.time() + 5)
+        finally:
+            stop.set()
+            thread.join()
+        self.assertEqual(photo["objects"][0]["name"], "box")
+        self.assertEqual((photo["width"], photo["height"]), (WIDTH, HEIGHT))
+        self.assertLessEqual(photo["synchronization"]["rgb_depth_skew_ms"], 200)
+        self.assertGreater(photo["captured_at"], photo["synchronization"]["settled_after"])
+        # Freshness and pairing used the DDS source clock; the header stamp is kept for TF only.
+        self.assertEqual(photo["synchronization"]["timestamp_source"], "dds_source_timestamp")
+        self.assertAlmostEqual((photo["rgb_stamp_ns"] - photo["rgb_header_stamp_ns"]) / 1e9, 3600.0)
+
+    def test_snapshot_times_out_and_says_which_pairing_failed(self):
+        import cv2
+
+        inputs = ObservationInputs(lambda: FakeDevice().camera_info("rgb"))
+        inputs._topics = [RGB_TOPIC, DEPTH_TOPIC, RGB_TOPIC + "/objects"]
+        jpeg = cv2.imencode(".jpg", np.zeros((HEIGHT, WIDTH, 3), np.uint8))[1].tobytes()
+        stop = threading.Event()
+
+        def feed():  # RGB and VOP keep coming; depth never does
+            while not stop.is_set():
+                now = time.time()
+                inputs.receive("rgb", {"format": "jpeg", "data": jpeg, "frame_id": "camera_color_optical_frame",
+                                       "stamp_ns": int(now * 1e9), "header_stamp_ns": 1, "received_at": now})
+                inputs.receive("objects", {"data": '{"timestamp": %f, "latency_ms": 50, "count": 0, "objects": []}'
+                                                   % time.time(), "received_at": now})
+                time.sleep(0.1)
+
+        thread = threading.Thread(target=feed, daemon=True)
+        thread.start()
+        try:
+            with self.assertRaises(ObservationTimeout) as raised:
+                inputs.snapshot(time.time() + 0.15, threading.Event(), lambda: True, deadline=time.time() + 1.5)
+        finally:
+            stop.set()
+            thread.join()
+        diagnostics = raised.exception.diagnostics
+        self.assertGreater(diagnostics["rgb_frames_checked"], 5)
+        self.assertGreater(diagnostics["vop_results_after_settle"], 0)
+        self.assertGreater(diagnostics["vop_results_unpaired"]["no_depth_within_0_2_s"], 0)
+        self.assertEqual(diagnostics["window_restarts"]["scene_changed"], 0)
+
+    def test_forward_keeps_the_dds_source_and_header_stamps_apart(self):
+        import queue as queue_module
+
+        header = NS(sec=12, nanosec=345)
+        message = NS(format="jpeg", data=b"\xff\xd8", header=NS(frame_id="camera_color_optical_frame", stamp=header))
+        for info in ({"source_timestamp": 1_700_000_000_000_000_000}, NS(source_timestamp=1_700_000_000_000_000_000)):
+            outbox = queue_module.Queue(maxsize=4)
+            _forward(outbox, "rgb", message, info)
+            name, value = outbox.get_nowait()
+            self.assertEqual(name, "rgb")
+            self.assertEqual(value["stamp_ns"], 1_700_000_000_000_000_000)
+            self.assertEqual(value["header_stamp_ns"], 12_000_000_345)
+
+    def test_frames_need_a_fresh_source_stamp_whatever_the_header_says(self):
+        import cv2
+
+        inputs = ObservationInputs(lambda: None)
+        inputs._topics = [RGB_TOPIC, DEPTH_TOPIC, RGB_TOPIC + "/objects"]
+        jpeg = cv2.imencode(".jpg", np.zeros((8, 8, 3), np.uint8))[1].tobytes()
+        now = time.time()
+        fresh_header = int(now * 1e9)
+        inputs.receive("rgb", {"format": "jpeg", "data": jpeg, "stamp_ns": None, "header_stamp_ns": fresh_header})
+        self.assertIn("source timestamp", inputs._errors["rgb"])
+        inputs.receive("rgb", {"format": "jpeg", "data": jpeg, "stamp_ns": int((now - 5) * 1e9),
+                               "header_stamp_ns": fresh_header})
+        self.assertIn("source timestamp", inputs._errors["rgb"])
+        inputs.receive("rgb", {"format": "jpeg", "data": jpeg, "stamp_ns": int(now * 1e9),
+                               "header_stamp_ns": fresh_header - ROBOT_CLOCK_OFFSET_NS})
+        self.assertNotIn("rgb", inputs._errors)
+        self.assertEqual(len(inputs._buffers["rgb"]), 1)
+
+    def test_receive_rejects_wrong_formats(self):
+        inputs = ObservationInputs(lambda: None)
+        inputs._topics = [RGB_TOPIC, DEPTH_TOPIC, RGB_TOPIC + "/objects"]
+        now = time.time()
+        inputs.receive("rgb", {"format": "png", "data": b"\x89PNG", "stamp_ns": int(now * 1e9)})
+        inputs.receive("depth", {"format": "16UC1", "data": b"x", "stamp_ns": int(now * 1e9)})
+        inputs.receive("objects", {"data": '{"timestamp": 1, "latency_ms": 1, "count": 0, "objects": []}'})
+        self.assertEqual(set(inputs._errors), {"rgb", "depth", "objects"})
+        self.assertEqual(inputs.info()["state"], "error")
+
+
+if __name__ == "__main__":
+    unittest.main()

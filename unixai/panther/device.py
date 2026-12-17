@@ -49,10 +49,22 @@ from common.odom import build_sample, mean_twist, resolve_stamp_ms
 from core_bridge import BridgeWorker, XYZ_POINT_STEP, output_topics
 from joint_display import dedicated_row, display_gripper_row, joint_row, render_model
 from panther_media import VisionCapture
-from spatial_inputs import odom_pose, stamp_ns
+from spatial_inputs import body_drift, odom_pose, stamp_ns
 
 
 MODEL_PATH = Path(__file__).with_name("resource") / "panther.urdf"
+
+
+class ArmControllerFault(RuntimeError):
+    """An arm action could not put the controllers back; arm motion stays blocked."""
+
+    code = "ARM_CONTROLLER_FAULT"
+
+
+class BodyMoved(RuntimeError):
+    """The base or lift moved, or stopped reporting, while an arm claim held the body frame."""
+
+    code = "BODY_MOVED_DURING_ARM_MOTION"
 
 
 def _notify_completion(action_id, status: str, result: dict, tool: str) -> None:
@@ -219,6 +231,7 @@ class PantherDevice:
         self._controller_query_lock = threading.Lock()
         self._arm_lock = threading.RLock()
         self._arm_active = None
+        self._arm_fault = None
         self._head_lock = threading.RLock()
         self._head_active = None
         self._closed = False
@@ -1134,6 +1147,34 @@ class PantherDevice:
             raise RuntimeError("Nav2 owns the chassis; stop navigation and await its terminal result")
         if self._drive_stop_request is not None or (owner != "base_drive" and self._drive_action_id is not None):
             raise RuntimeError("base_drive motion or its zero-output stop is still active")
+        holder = self._body_holder()
+        if holder is not None:
+            raise RuntimeError(f"{holder} is moving an arm in the body frame; base motion waits until it ends")
+
+    def _body_holder(self):
+        """The owner of an arm claim that holds the base and lift still, if any."""
+        with self._arm_lock:
+            active = self._arm_active
+            return active["action"] if active is not None and active.get("body") is not None else None
+
+    def _body_reference(self):
+        """Lift position and odometry pose now, or None when either is not fresh."""
+        lift = self.lifting_state()
+        values = lift.get("position") or []
+        odom = self.odom_pose()
+        if not lift.get("fresh") or not values or values[0] is None or odom is None:
+            return None
+        return {"lift_m": float(values[0]), "odom": odom}
+
+    def _check_body_still(self, active) -> None:
+        """Raise BodyMoved when the body left the pose recorded by claim_arm."""
+        reference = active["body"]
+        now = self._body_reference()
+        if now is None:
+            raise BodyMoved("base odometry or lift feedback went stale during the arm motion")
+        moved = body_drift(reference["lift_m"], reference["odom"], now["lift_m"], now["odom"])
+        if moved is not None:
+            raise BodyMoved(f"the {moved} moved during the arm motion")
 
     def servo_prepare(self, dry_run=False):
         if not dry_run:
@@ -1340,15 +1381,20 @@ class PantherDevice:
                 raise RuntimeError("fresh /joint_states is required for arm_control")
             if not self._joint_limits:
                 raise RuntimeError("live /robot_description limits are required for arm_control")
-            return {"state": "moving" if active else "ready", "active": active,
-                    "controllers": states,
+            with self._arm_lock:
+                fault = dict(self._arm_fault) if self._arm_fault else None
+            return {"state": "fault" if fault else ("moving" if active else "ready"), "active": active,
+                    "controller_fault": fault, "controllers": states,
                     "joint_state_fresh": fresh(self._get("joints")[1]),
                     "limits_loaded": bool(self._joint_limits)}
         if action in ("stop", "cancel"):
             return self._stop_arm("cancelled_by_request", wait_s=10.0)
+        if action == "recover":
+            return self._recover_arm_controllers()
         if action not in ("move", "move_separate", "home"):
             raise ValueError(f"unsupported arm_control action: {action}")
         self._ensure_motion_ready()
+        self._check_arm_fault()
         cfg = self._cfg["plugins"]["arm_control"]
         max_duration = float(cfg["max_duration_s"])
         side = "both" if action == "move_separate" else args.get(
@@ -1461,6 +1507,7 @@ class PantherDevice:
         with self._arm_lock:
             if self._arm_active:
                 raise RuntimeError("an arm move is already active; call stop first")
+            self._check_arm_fault()
             action_id = str(args.get("action_id") or f"panther_arm_{uuid4().hex[:12]}")
             active = {"action_id": action_id, "action": action, "side": side,
                       "duration_s": duration, "stop": threading.Event(), "handles": {},
@@ -1546,11 +1593,54 @@ class PantherDevice:
             except Exception as exc:
                 result["controllers_restored"] = False
                 result["restore_error"] = f"{type(exc).__name__}: {exc}"
+                self._latch_arm_fault(result["restore_error"], restore_activate, restore_deactivate)
                 status = "error"
             with self._arm_lock:
                 if self._arm_active is active:
                     self._arm_active = None
             _notify_completion(action_id, status, result, "arm_control")
+
+    def _latch_arm_fault(self, error: str, activate, deactivate) -> None:
+        """Remember the controller modes a failed restore owed; arm motion waits for recover."""
+        with self._arm_lock:
+            fault = self._arm_fault or {"expected": {}}
+            expected = dict(fault["expected"])
+            expected.update({name: "active" for name in activate})
+            expected.update({name: "inactive" for name in deactivate})
+            self._arm_fault = {"error": error, "expected": expected, "at_ms": int(time.time() * 1000)}
+        print(f"[arm_control] controller restore failed, arm motion blocked until recover: {error}", flush=True)
+
+    def _check_arm_fault(self) -> None:
+        with self._arm_lock:
+            fault = self._arm_fault
+        if fault:
+            raise ArmControllerFault(
+                f"arm controllers were not restored after an earlier arm action ({fault['error']}); "
+                "check them, then run arm_control recover before moving the arms")
+
+    def _recover_arm_controllers(self) -> dict:
+        """Put the controllers back in the modes the failed restore owed, and verify before unblocking."""
+        with self._arm_lock:
+            if self._arm_active:
+                raise RuntimeError("an arm move is active; call stop first")
+            fault = self._arm_fault
+        if fault is None:
+            return {"state": "ready", "recovered": False, "message": "no arm controller fault is latched"}
+        expected = fault["expected"]
+        states = self.controller_states(max_cache_age_s=0.0)
+        self._require_controllers(states, expected)
+        self._switch_controllers_exact(
+            [name for name, mode in expected.items() if mode == "active" and states[name] != "active"],
+            [name for name, mode in expected.items() if mode == "inactive" and states[name] == "active"])
+        states = self.controller_states(max_cache_age_s=0.0)
+        wrong = {name: states.get(name) for name, mode in expected.items()
+                 if (states.get(name) == "active") != (mode == "active")}
+        if wrong:
+            raise ArmControllerFault(f"arm controllers are still not in the expected modes: {wrong}")
+        with self._arm_lock:
+            if self._arm_fault is fault:
+                self._arm_fault = None
+        return {"state": "ready", "recovered": True, "controllers": {name: states[name] for name in expected}}
 
     def _stop_arm(self, reason: str, wait_s: float) -> dict:
         with self._arm_lock:
@@ -1652,7 +1742,11 @@ class PantherDevice:
         message.header.stamp = self._node.get_clock().now().to_msg()
         message.name = [""]; message.position = [position]
         message.velocity = []; message.effort = []
-        self._lifting_pub.publish(message)
+        with self._arm_lock:  # claim_arm sets the body hold under this lock
+            holder = self._body_holder()
+            if holder is not None:
+                raise RuntimeError(f"{holder} is moving an arm in the body frame; lifting waits until it ends")
+            self._lifting_pub.publish(message)
         return {"state": "commanded", "action": action, "position_m": position,
                 "limits_m": [minimum, maximum], "limit_source": limit_source,
                 "joint_name": joint_name}
@@ -1784,6 +1878,185 @@ class PantherDevice:
             thread.join(timeout=wait_s)
         return {"state": "idle" if not thread or not thread.is_alive() else "stopping",
                 "stopped": True, "reason": reason, "action_id": action_id}
+
+    # ── Arm access for the same-driver vision_pick_and_drop card ─────────────
+    # The card plans its own joint waypoints. These methods keep every ROS
+    # command, controller switch and limit check in this adapter, and share
+    # arm_control's exclusivity record: neither card can move an arm while the
+    # other does, and arm_control stop/interrupt also stops the card's motion.
+
+    def live_robot_description(self) -> str:
+        with self._lock:
+            return self._urdf
+
+    def arm_limits(self, side: str) -> dict[str, tuple[float, float]]:
+        names = LEFT_ARM_JOINTS if side == "left" else RIGHT_ARM_JOINTS
+        with self._lock:
+            live = dict(self._joint_limits)
+        if not live:
+            raise RuntimeError("live /robot_description limits are required")
+        return intersect_joint_limits(names, self._model_joint_limits, live)
+
+    def joint_positions(self, max_age_s: float = 0.5) -> dict[str, float]:
+        message, received = self._get("joints")
+        if message is None or not fresh(received, max_age_s):
+            raise RuntimeError("fresh /joint_states is required")
+        return {name: float(value) for name, value in zip(message.name, message.position)}
+
+    def ensure_motion_ready(self) -> None:
+        self._ensure_motion_ready()
+
+    def odom_pose(self) -> dict | None:
+        message, received = self._get("odom")
+        if message is None or not fresh(received):
+            return None
+        position = message.pose.pose.position
+        q = message.pose.pose.orientation
+        yaw = math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z))
+        return {"frame_id": message.header.frame_id, "x": float(position.x),
+                "y": float(position.y), "yaw": float(yaw)}
+
+    def claim_arm(self, side: str, owner: str) -> dict:
+        """Reserve one arm and activate its trajectory controller until release_arm.
+
+        The claim also holds the body: its trajectories are planned in body_link, so
+        base and lift commands are refused until release_arm, and follow_arm_trajectory
+        stops if the base or lift moves anyway (for example from outside this driver).
+        """
+        if side not in ("left", "right"):
+            raise ValueError("side must be left or right")
+        with self._base_gate, self._arm_lock:
+            if self._arm_active:
+                raise RuntimeError("an arm move is already active; call stop first")
+            self._check_arm_fault()
+            self.base_check_available(owner)
+            body = self._body_reference()
+            if body is None:
+                raise RuntimeError("fresh base odometry and lift feedback are required to claim an arm")
+            active = {"action_id": f"{owner}_{uuid4().hex[:12]}", "action": owner, "side": side,
+                      "duration_s": None, "stop": threading.Event(), "handles": {},
+                      "thread": threading.current_thread(), "restore": None, "body": body}
+            self._arm_active = active
+        try:
+            states = self.controller_states()
+            forward = "dual_arm_forward_position_controller"
+            trajectory = f"{side}_arm_joint_trajectory_position_controller"
+            self._require_controllers(states, (forward, trajectory))
+            activate = [trajectory] if states.get(trajectory) != "active" else []
+            deactivate = [forward] if states.get(forward) == "active" else []
+            self._switch_controllers_exact(activate, deactivate)
+            active["restore"] = (deactivate, activate)
+        except Exception:
+            with self._arm_lock:
+                if self._arm_active is active:
+                    self._arm_active = None
+            raise
+        return active
+
+    def release_arm(self, active: dict) -> None:
+        """Restore the controllers claim_arm switched; a failure latches an arm fault."""
+        try:
+            restore = active.get("restore")
+            if restore and (restore[0] or restore[1]):
+                try:
+                    self._switch_controllers_exact(*restore)
+                except Exception as exc:
+                    self._latch_arm_fault(f"{type(exc).__name__}: {exc}", *restore)
+                    raise
+        finally:
+            with self._arm_lock:
+                if self._arm_active is active:
+                    self._arm_active = None
+
+    def follow_arm_trajectory(self, active: dict, waypoints, times, cancel) -> dict:
+        """Run one multi-point joint trajectory on a claimed arm and wait for it.
+
+        Every waypoint is an explicit eight-joint target, so each must lie inside
+        the vendor/live URDF overlap with no hold tolerance, and no segment may
+        exceed arm_control.max_speed_deg_s.
+        """
+        from builtin_interfaces.msg import Duration
+        from control_msgs.action import FollowJointTrajectory
+        from trajectory_msgs.msg import JointTrajectory, JointTrajectoryPoint
+
+        side = active["side"]
+        names = LEFT_ARM_JOINTS if side == "left" else RIGHT_ARM_JOINTS
+        with self._arm_lock:
+            if self._arm_active is not active:
+                raise RuntimeError("arm claim was released")
+        if not waypoints or len(waypoints) != len(times):
+            raise ValueError("trajectory needs one time per waypoint")
+        self._ensure_motion_ready()
+        limits = self.arm_limits(side)
+        current = self.joint_positions()
+        targets = [validate_joint_target(names, point, limits, current) for point in waypoints]
+        cfg = self._cfg["plugins"]["arm_control"]
+        max_speed = math.radians(float(cfg.get("max_speed_deg_s", ARM_MAX_SPEED_DEG_S)))
+        previous_time = 0.0
+        previous = [current[name] for name in names]
+        for target, moment in zip(targets, times):
+            moment = finite_number(moment, "time_from_start")
+            if moment <= previous_time:
+                raise ValueError("trajectory times must increase")
+            fastest = max(abs(a - b) for a, b in zip(target, previous)) / (moment - previous_time)
+            if fastest > max_speed * 1.01:
+                raise ValueError(f"trajectory segment needs {math.degrees(fastest):.1f} deg/s, "
+                                 f"above {math.degrees(max_speed):g} deg/s")
+            previous_time, previous = moment, target
+        if cancel.is_set() or active["stop"].is_set():
+            raise RuntimeError("arm motion cancelled")
+        self._check_body_still(active)
+        client = self._arm_actions[side]
+        if not client.wait_for_server(timeout_sec=3.0):
+            raise RuntimeError(f"{side} FollowJointTrajectory action is unavailable")
+        trajectory = JointTrajectory()
+        trajectory.joint_names = list(names)
+        for target, moment in zip(targets, times):
+            point = JointTrajectoryPoint()
+            point.positions = list(target)
+            point.time_from_start = Duration(sec=int(moment), nanosec=int((moment % 1.0) * 1_000_000_000))
+            trajectory.points.append(point)
+        goal = FollowJointTrajectory.Goal()
+        goal.trajectory = trajectory
+        handle = self._wait_future(client.send_goal_async(goal), 5.0)
+        if not handle.accepted:
+            raise RuntimeError(f"{side} trajectory goal was rejected")
+        with self._arm_lock:
+            active["handles"][side] = handle
+        result = handle.get_result_async()
+        deadline = time.monotonic() + previous_time + 8.0
+        cancelled = False
+        moved = None
+        try:
+            while not result.done():
+                if not cancelled:
+                    try:
+                        self._check_body_still(active)
+                    except BodyMoved as exc:
+                        moved = exc
+                if not cancelled and (moved is not None or cancel.is_set() or active["stop"].is_set()):
+                    handle.cancel_goal_async()
+                    cancelled = True
+                    deadline = min(deadline, time.monotonic() + 5.0)
+                if time.monotonic() > deadline:
+                    raise TimeoutError(f"{side} trajectory result did not arrive")
+                time.sleep(0.02)
+        finally:
+            with self._arm_lock:
+                active["handles"].pop(side, None)
+        if moved is not None:
+            raise moved
+        wrapped = result.result()
+        if cancelled or active["stop"].is_set():
+            raise RuntimeError("arm motion cancelled")
+        if wrapped.result.error_code != 0:
+            raise RuntimeError(f"{side} trajectory failed: {wrapped.result.error_string}")
+        return {"status": int(wrapped.status), "error_code": int(wrapped.result.error_code),
+                "duration_s": previous_time}
+
+    def camera_transform(self, parent_frame: str, frame_id: str, stamp_ns_value: int, wait_s: float = 0.0):
+        """``parent_from_optical`` at one capture time, by the body_mount TF/CAD rule."""
+        return self._camera.capture_transform(parent_frame, frame_id, stamp_ns_value, wait_s=wait_s)
 
     def camera_info(self, kind):
         card = "camera_color" if kind == "rgb" else "camera_depth"
