@@ -28,7 +28,7 @@ def build_plugins(config, namespace, ros):
                       target=partial(run_link, loco_state_output=state.samples,
                                      imu_output=imu.samples, locomotion=True))
     mic = MicCard.from_ros(namespace, ros, config.get("mic", {}))
-    speaker = SpeakerCard(ros, link, config.get("speaker", {}))
+    speaker = SpeakerCard(ros, link, config.get("speaker", {}), mic_server=mic.pulse_server)
     # Reverse shutdown closes BatteryCard's vendor link before the telemetry queues.
     return [
         state,

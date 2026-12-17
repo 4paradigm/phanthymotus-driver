@@ -20,7 +20,7 @@ class IntegratedEntryContract(unittest.TestCase):
         scope = {name: Mock(name=name, return_value=name) for name in names}
         # Cards whose attributes are read need named objects instead of strings.
         scope['MicCard'].from_ros = Mock(
-            return_value=type('MicCard', (), {'pulse_server': None, 'source': None})())
+            return_value=type('MicCard', (), {'pulse_server': 'tcp:test-mic', 'source': None})())
         scope['LocoStateCard'] = Mock(
             return_value=type('LocoStateCard', (), {'samples': 'samples'})())
         scope['ImuCard'] = Mock(
@@ -45,7 +45,9 @@ class IntegratedEntryContract(unittest.TestCase):
         link = constructors["VendorLink"].return_value
         constructors["ActionRecordingCard"].assert_called_once_with(17, motion_link=link)
         constructors["NativeTtsCard"].assert_called_once_with(link, speaker=constructors["SpeakerCard"].return_value)
-        self.assertIs(constructors["SpeakerCard"].call_args.args[1], link)
+        speaker = constructors["SpeakerCard"].call_args
+        self.assertIs(speaker.args[1], link)
+        self.assertIs(speaker.kwargs["mic_server"], constructors["MicCard"].from_ros.return_value.pulse_server)
 
     def test_jetson_serves_both_new_cards_without_robot_bundle(self):
         result, constructors = self.build(Q1 / "deploy/jetson_main.py", "plugins")

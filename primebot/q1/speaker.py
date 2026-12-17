@@ -19,7 +19,6 @@ OUTPUT_RATE = 48000
 INPUT_BYTES_PER_SECOND = 32000  # 16 kHz mono S16LE.
 BLOCK_BYTES = 640  # 20 ms of mono PCM16 at 16 kHz
 FILE_MAX_BLOCKS = 200
-LIVE_MIC_TOPIC = "/remote_control/mic"
 LIVE_BLOCK_BYTES = 1024  # One 32 ms remote_mic frame.
 LIVE_MAX_QUEUE_AGE_S = 0.08
 LIVE_PULSE_PREROLL_S = 0.112  # Absorb a late Wi-Fi burst before the first write.
@@ -346,13 +345,16 @@ class Stream:
 class SpeakerCard:
     PREFIX = "speaker"
 
-    def __init__(self, ros, link, config):
+    def __init__(self, ros, link, config, *, mic_server=""):
         self.ros = ros
         self.configured_host = (os.environ.get("Q1_SPEAKER_HOST") or config.get("host") or "").strip()
         self.port = int(config.get("port", 6001))
         self.timeout = float(config.get("timeout_s", 2))
-        self.pulse_sink = os.environ.get("Q1_PULSE_PLAYBACK_SINK", "")
-        self.volume = RobotVolume(link, self.timeout, pulse_sink=self.pulse_sink)
+        self.live_topics = config.get("live_topics", [])
+        self.pulse_sink = (os.environ.get("Q1_PULSE_PLAYBACK_SINK") or config.get("pulse_sink") or "").strip()
+        self.pulse_server = (os.environ.get("Q1_SPEAKER_PULSE_SERVER") or config.get("pulse_server")
+                             or os.environ.get("PULSE_SERVER") or mic_server or "").strip()
+        self.volume = RobotVolume(link, self.timeout, pulse_sink=self.pulse_sink, pulse_server=self.pulse_server)
         self.lock = Lock()
         self.node = self.stream = self.topic = None
         self.speech_traces = set()
@@ -373,13 +375,14 @@ class SpeakerCard:
 
     def get_tool(self):
         schema = action_schema({
-            "start": (["input_topic"], "订阅已连接的 PCM-16k 音频"),
+            "start": (["input_topic", "live"], "订阅已连接的 PCM-16k 音频"),
             "stop": ([], "停止接收并清空播放队列"),
             "info": ([], "查看播放状态"),
             "get_volume": ([], "读取扬声器音量"),
             "set_volume": (["volume"], "设置扬声器音量"),
         }, {
             "input_topic": {"type": "string"},
+            "live": {"type": "boolean", "description": "实时源启用低延迟播放，省略时使用 speaker.live_topics 配置"},
             "volume": {"type": "integer", "minimum": 0, "maximum": 100},
         })
         schema["x-resource"] = "mouth"
@@ -423,12 +426,11 @@ class SpeakerCard:
         if self.pulse_sink:
             from pulse_playback import PulsePlayback
 
-            return PulsePlayback(self.pulse_sink, self.timeout,
-                                 write_timeout=None if live else self.timeout)
+            return PulsePlayback(self.pulse_sink, self.timeout, server=self.pulse_server, live=live)
         target, source_address = self._tcp_endpoint()
         return socket.create_connection(target, self.timeout, source_address=source_address)
 
-    def _attach(self, topic):
+    def _attach(self, topic, live):
         from audio_msgs.msg import AudioChunk
         from rclpy.exceptions import InvalidTopicNameException
         from rclpy.node import Node
@@ -441,13 +443,14 @@ class SpeakerCard:
             validate_full_topic_name(topic)
         except InvalidTopicNameException as exc:
             raise SpeakerError("PCM-16k 输入话题名称无效") from exc
-        if topic == self.topic and self.stream.thread.is_alive():
+        if type(live) is not bool:
+            raise SpeakerError("live 必须是布尔值")
+        if topic == self.topic and live == self.stream.live and self.stream.thread.is_alive():
             return
         self._detach()
         self.node = Node("primebot_q1_speaker", context=self.ros.ctx_core,
                          start_parameter_services=False)
         try:
-            live = topic == LIVE_MIC_TOPIC
             self.stream = Stream(lambda: self._open_output(live), live=live,
                                  open_immediately=live and bool(self.pulse_sink))
             qos = qos_profile_sensor_data
@@ -470,6 +473,7 @@ class SpeakerCard:
                 state = "paused"
         return {
             "state": state,
+            "live": bool(stream and stream.live),
             "topic_in": [{**AUDIO_INPUT, "topic": self.topic}] if self.topic else [],
             "output_sample_rate_hz": OUTPUT_RATE,
             "input_samples": stream.received if stream else 0,
@@ -488,17 +492,18 @@ class SpeakerCard:
         }
 
     def dispatch(self, action, args):
+        if action in ("set_volume", "get_volume"):
+            result = self.volume.call(action, args)
+            if result["ret"]:
+                return {**result, "state": "error"}
+            return result
         try:
-            if action in ("set_volume", "get_volume"):
-                level = args.get("volume") if action == "set_volume" else None
-                if action == "set_volume" and (type(level) is not int or not 0 <= level <= 100):
-                    raise SpeakerError("音量必须是 0 到 100 的整数")
-                return {"ret": 0, "volume": self.volume.call(level)}
             with self.lock:
                 if action == "start":
                     if self.speech_traces:
                         raise SpeakerError("Q1 正在语音播报，请在播报结束后启动扬声器")
-                    self._attach(args.get("input_topic"))
+                    topic = args.get("input_topic")
+                    self._attach(topic, args.get("live", topic in self.live_topics))
                     return {**self._info(), "state": "ready"}
                 elif action == "stop":
                     self._detach()

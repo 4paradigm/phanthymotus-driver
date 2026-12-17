@@ -3,7 +3,7 @@ services:
     volumes:
       - "${Q1_PULSE_DIR}:/run/q1-pulse:ro"
     environment:
-      PULSE_SERVER: unix:/run/q1-pulse/native
+      Q1_SPEAKER_PULSE_SERVER: "${Q1_SPEAKER_PULSE_SERVER:-unix:/run/q1-pulse/native}"
       Q1_PULSE_PLAYBACK_SINK: ${Q1_PULSE_PLAYBACK_SINK}
     logging:
       driver: local

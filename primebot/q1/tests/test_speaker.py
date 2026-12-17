@@ -287,6 +287,61 @@ class SpeakerTest(unittest.TestCase):
         self.assertEqual(writes, [77])
         self.assertEqual((stream.received, stream.dropped, stream.sent), (2, 0, 6))
 
+    def test_start_selects_live_policy_and_rebinds_only_when_it_changes(self):
+        qos, node = Mock(), Mock()
+        modules = {"audio_msgs.msg": Mock(), "rclpy.node": node, "rclpy.qos": qos,
+                   "rclpy.exceptions": Mock(), "rclpy.validate_full_topic_name": Mock()}
+        with patch.dict(sys.modules, modules), patch("speaker.Thread"), patch.dict(os.environ, {}, clear=True):
+            card = SpeakerCard(Mock(), Mock(), {"live_topics": ["/legacy/mic"]})
+            self.addCleanup(card.stop)
+            schema = card.get_tool()["inputSchema"]
+            self.assertIn("live", schema["x-action-params"]["start"]["params"])
+            self.assertEqual(schema["properties"]["live"]["type"], "boolean")
+            topic = {"input_topic": "/another/mic"}
+            self.assertFalse(card.dispatch("start", topic)["live"])
+            self.assertTrue(card.dispatch("start", {**topic, "live": True})["live"])
+            qos.QoSProfile.assert_called_once_with(depth=12, reliability=qos.ReliabilityPolicy.BEST_EFFORT)
+            self.assertIsInstance(card.stream.blocks, LiveQueue)
+            stream = card.stream
+            card.dispatch("start", {**topic, "live": True})
+            self.assertEqual(card.dispatch("start", {**topic, "live": "false"})["state"], "error")
+            self.assertIs(card.stream, stream)
+            self.assertEqual(node.Node.call_count, 2)
+            legacy = {"input_topic": "/legacy/mic"}
+            self.assertTrue(card.dispatch("start", legacy)["live"])
+            self.assertFalse(card.dispatch("start", {**legacy, "live": False})["live"])
+            self.assertIs(node.Node.return_value.create_subscription.call_args.args[3],
+                          qos.qos_profile_sensor_data)
+
+    def test_pulse_playback_and_volume_use_the_same_server(self):
+        config = {"pulse_sink": "board", "pulse_server": "tcp:board"}
+        for env, server, sink in (
+            ({"Q1_SPEAKER_PULSE_SERVER": "unix:/override", "Q1_PULSE_PLAYBACK_SINK": "out"},
+             "unix:/override", "out"),
+            ({"PULSE_SERVER": "unix:/default"}, "tcp:board", "board"),
+            ({}, "tcp:board", "board"),
+        ):
+            with self.subTest(env=env), patch.dict(os.environ, env, clear=True), \
+                    patch("pulse_playback.PulsePlayback") as playback, patch("volume_rpc.run") as run:
+                card = SpeakerCard(Mock(), Mock(), config, mic_server="tcp:mic")
+                card._open_output(live=True)
+                playback.assert_called_once_with(sink, 2, server=server, live=True)
+                run.return_value.stdout = json.dumps([{"name": sink, "volume": {"mono": {"value": 0}}}])
+                self.assertEqual(card.dispatch("set_volume", {"volume": 0}), {"ret": 0, "volume": 0})
+                self.assertEqual([c.kwargs["env"]["PULSE_SERVER"] for c in run.call_args_list], [server, server])
+                self.assertEqual(dict(os.environ), env)
+
+    def test_server_fallback_does_not_enable_pulse_without_a_sink(self):
+        with patch.dict(os.environ, {}, clear=True), patch("pulse_playback.PulsePlayback") as playback:
+            card = SpeakerCard(Mock(), Mock(), {}, mic_server="tcp:mic")
+            self.assertFalse(card.pulse_sink)
+            config = {"pulse_sink": "board"}
+            SpeakerCard(Mock(), Mock(), config, mic_server="tcp:mic")._open_output(False)
+            playback.assert_called_with("board", 2, server="tcp:mic", live=False)
+            os.environ["PULSE_SERVER"] = "unix:/old"
+            SpeakerCard(Mock(), Mock(), config, mic_server="tcp:mic")._open_output(False)
+            playback.assert_called_with("board", 2, server="unix:/old", live=False)
+
     def test_volume_uses_shared_tts_services_and_checks_mismatched_readback(self):
         from tts import TtsSession
 
@@ -296,14 +351,22 @@ class SpeakerTest(unittest.TestCase):
         link.request.return_value = {"ret": 0, "volume": 0}
         self.assertEqual(card.dispatch("set_volume", {"volume": 0}), {"ret": 0, "volume": 0})
         link.request.assert_called_once_with("tts", ("set_volume", {"volume": 0}), 2)
-        self.assertEqual(card.dispatch("set_volume", {"volume": True})["state"], "error")
+        for level in (True, None, -1, 101, "30"):
+            with self.subTest(level=level), self.assertRaisesRegex(ValueError, "volume"):
+                card.dispatch("set_volume", {"volume": level})
         self.assertEqual(link.request.call_count, 1)
         # Firmware may return an in-range volume that differs from the one requested.
         response = Mock(audio_volume=35)
         response.response.header.code = 0
         response.response.status.value = 1
         link.request.return_value = TtsSession.result("set_volume", {"volume": 30}, response)
-        self.assertEqual(card.dispatch("set_volume", {"volume": 30})["state"], "error")
+        result = card.dispatch("set_volume", {"volume": 30})
+        self.assertEqual(result, {**link.request.return_value, "state": "error"})
+        self.assertEqual(result["error"], "volume_not_applied")
+        link.request.return_value = {"state": "unknown", "message": "timeout"}
+        self.assertEqual(card.dispatch("set_volume", {"volume": 30}),
+                         {"ret": 1, "error": "unknown", "message": "timeout",
+                          "execution_uncertain": True, "state": "error"})
         link.request.return_value = TtsSession.result("get_volume", {}, response)
         self.assertEqual(card.dispatch("get_volume", {}), {"ret": 0, "volume": 35})
         link.request.assert_called_with("tts", ("get_volume", {}), 2)
@@ -332,7 +395,10 @@ class SpeakerTest(unittest.TestCase):
                     channels = {k: {"value": round(v * 65536 / 100)}
                                 for k, v in (("left", left), ("right", right))}
                     run.return_value.stdout = json.dumps([{"name": "local", "volume": channels}])
-                    self.assertEqual(card.dispatch("set_volume", {"volume": 30})["state"], "error")
+                    result = card.dispatch("set_volume", {"volume": 30})
+                    self.assertEqual((result["ret"], result["state"]), (1, "error"))
+                    self.assertTrue(result["error"] and result["message"])
+                    self.assertTrue(result["execution_uncertain"])
             self.assertEqual(card.dispatch("get_volume", {})["state"], "error")
 
     def test_pause_discards_queued_audio_and_the_block_in_preroll(self):
@@ -458,7 +524,8 @@ class SpeakerTest(unittest.TestCase):
         pa.pa_stream_write.side_effect = write
         with patch("pulse_playback._pulse", return_value=pa), patch("pulse_playback.time") as clock:
             clock.monotonic.return_value = 10.0
-            output = PulsePlayback("test-sink", timeout=1, write_timeout=0.05)
+            output = PulsePlayback("test-sink", timeout=0.05, server="unix:/board", live=False)
+            self.assertEqual(pa.pa_context_connect.call_args.args[1], b"unix:/board")
             self.addCleanup(output.close)
             # Eight bytes of room fit one complete six-byte resampled input sample.
             pa.pa_stream_writable_size.side_effect = [8, 0, 0, 12]
@@ -492,12 +559,15 @@ class SpeakerTest(unittest.TestCase):
             response.audio_volume = volume
             return response
 
-        def rpc(method, **params):
+        def rpc(method, *, error_code=None, **params):
             request = Request("http://127.0.0.1:15748/mcp", headers={"Content-Type": "application/json"},
                               data=json.dumps({"jsonrpc": "2.0", "id": 1, "method": method,
                                                "params": params}).encode())
             with urlopen(request, timeout=20) as response:
                 payload = json.load(response)
+            if error_code is not None:
+                self.assertEqual(payload["error"]["code"], error_code)
+                return
             self.assertNotIn("error", payload)
             return payload["result"]
 
@@ -553,7 +623,8 @@ class SpeakerTest(unittest.TestCase):
                     time.sleep(0.1)
                 self.assertEqual(reply, {"ret": 0, "volume": 26})
                 self.assertEqual(call("set_volume", volume=0), {"ret": 0, "volume": 0})
-                self.assertEqual(call("set_volume", volume=101)["state"], "error")
+                rpc("tools/call", name="speaker", arguments={"action": "set_volume", "volume": 101},
+                    error_code=-32602)
                 self.assertEqual(call("get_volume")["volume"], 0)
                 self.assertEqual(call("start", input_topic="/bad topic")["state"], "error")
                 self.assertEqual(call("start", input_topic=topic)["state"], "ready")

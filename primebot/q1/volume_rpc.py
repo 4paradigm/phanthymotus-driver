@@ -1,8 +1,11 @@
 """Q1 volume control for vendor DDS and board-local Pulse output."""
 
 import json
+import os
 from subprocess import CalledProcessError, TimeoutExpired, run
 from threading import Lock
+
+import tts
 
 
 class SpeakerError(Exception):
@@ -10,32 +13,42 @@ class SpeakerError(Exception):
 
 
 class RobotVolume:
-    def __init__(self, link, timeout, *, pulse_sink=""):
+    def __init__(self, link, timeout, *, pulse_sink="", pulse_server=""):
         self.link, self.timeout = link, timeout
         self.pulse_sink = pulse_sink
+        self.pulse_server = pulse_server
         self.lock = Lock()
 
-    def call(self, level):
+    def call(self, action, args):
+        payload = tts.request_payload(action, args)
         if not self.lock.acquire(blocking=False):
-            raise SpeakerError("音量接口正在处理上一次请求")
+            return tts.failure("busy", "音量接口正在处理上一次请求")
         try:
             if self.pulse_sink:
-                return self._call_pulse(level)
+                return {"ret": 0, "volume": self._call_pulse(payload.get("volume"))}
             # Reuse the vendor worker's TTS clients independently of the TTS card's lifecycle.
-            request = ("get_volume", {}) if level is None else ("set_volume", {"volume": level})
-            reply = self.link.request("tts", request, self.timeout)
+            reply = self.link.request("tts", (action, payload), self.timeout)
+            if "ret" not in reply:
+                state = reply.get("state", "invalid_response")
+                return tts.failure(state, reply.get("message") or "Q1 音量服务未返回结果", state == "unknown")
+            if reply["ret"] != 0:
+                return reply
             volume = reply.get("volume")
-            if reply.get("ret") != 0 or type(volume) is not int or not 0 <= volume <= 100:
-                raise SpeakerError(reply.get("message") or "Q1 音量服务返回了无效音量")
-            return volume
+            if type(volume) is not int or not 0 <= volume <= 100:
+                return tts.failure("invalid_response", "Q1 音量服务返回了无效音量", action == "set_volume")
+            return reply
+        except (SpeakerError, OSError, RuntimeError, ValueError) as exc:
+            return tts.failure("volume_error", str(exc), action == "set_volume")
         finally:
             self.lock.release()
 
     def _call_pulse(self, level):
+        env = {**os.environ, "PULSE_SERVER": self.pulse_server} if self.pulse_server else None
+
         def pactl(*arguments):
             try:
                 return run(["pactl", *arguments], capture_output=True, encoding="utf-8",
-                           timeout=self.timeout, check=True).stdout
+                           timeout=self.timeout, check=True, env=env).stdout
             except TimeoutExpired as exc:
                 raise SpeakerError("Q1 本机音量接口超时，请先读取当前音量") from exc
             except CalledProcessError as exc:

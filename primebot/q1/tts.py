@@ -30,7 +30,7 @@ class SpeechAction(PipeAction):
     """A sentence accepted by the firmware, awaiting its terminal status."""
 
 
-def _payload(action, args):
+def request_payload(action, args):
     """Validate the public arguments of *action*; return the IPC payload."""
     if not isinstance(args, dict):
         raise ValueError("arguments must be an object")
@@ -103,7 +103,7 @@ class NativeTtsCard:
             return {"state": "ready" if action == "start" else "idle"}
         if action not in (*SERVICES, "interrupt_all"):
             return None
-        payload = _payload(action, args)
+        payload = request_payload(action, args)
         # A stopped card refuses new speech but can still silence what it said.
         with self._lock:
             cancelled = None if action in STOPPING else self._cancelled

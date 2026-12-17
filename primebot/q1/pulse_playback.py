@@ -2,7 +2,6 @@
 
 from contextlib import contextmanager
 import ctypes as c
-import os
 from threading import Event
 import time
 
@@ -74,12 +73,12 @@ def _pulse():
 class PulsePlayback:
     """Keep one live stream open and write only the space requested by the server."""
 
-    def __init__(self, sink, timeout, *, write_timeout=None):
+    def __init__(self, sink, timeout, *, server, live):
         self._pa = _pulse()
         self._loop = self._context = self._stream = None
         self._loop_started = False
         self._sink = sink.encode()
-        self._write_timeout = _WRITE_WAIT_S if write_timeout is None else write_timeout
+        self._write_timeout = _WRITE_WAIT_S if live else timeout
         self._writable = Event()
         self._write_callback = _WRITE_CALLBACK(self._on_write_request)
         self.target_buffer_ms = None
@@ -95,14 +94,13 @@ class PulsePlayback:
                 self._context = pa.pa_context_new(pa.pa_threaded_mainloop_get_api(self._loop), b"Motus-Q1")
                 if not self._context:
                     raise OSError("Cannot create PulseAudio context")
-                server = os.environ.get("PULSE_SERVER")
                 if pa.pa_context_connect(self._context, server.encode() if server else None, _NOAUTOSPAWN, None) < 0:
                     raise self._failure("Connect to PulseAudio")
             deadline = time.monotonic() + min(timeout, 1.5)
             self._wait_ready(pa.pa_context_get_state, self._context, _CONTEXT_READY, deadline)
 
             spec = _SampleSpec(_S16LE, 48000, 1)
-            prebuffer_ms = 32 if write_timeout is None else 0
+            prebuffer_ms = 32 if live else 0
             attrs = _BufferAttr(128 * _BYTES_PER_MS, 80 * _BYTES_PER_MS, prebuffer_ms * _BYTES_PER_MS,
                                 8 * _BYTES_PER_MS, _UINT(-1).value)
             with self._locked():

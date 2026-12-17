@@ -471,12 +471,17 @@ firmware and has no PCM output. The speaker receives ROS 2
 `audio_msgs/msg/AudioChunk` messages and
 converts 16 kHz mono S16LE PCM to the 48 kHz mono S16LE format used for playback.
 
-- `start` subscribes to the canvas-provided `input_topic`. `stop` unsubscribes,
-  discards queued audio and closes the playback connection.
+- `start` subscribes to the canvas-provided `input_topic`. Pass `live: true` for
+  a microphone or `live: false` for paced playback of files and synthesized
+  speech. Changing the mode on the same topic replaces the subscription.
+  `stop` unsubscribes, discards queued audio and closes the playback connection.
 - `get_volume` reads the output volume (the highest channel on Pulse).
   `set_volume` takes an integer from 0 to 100 and checks the readback.
-  Pulse must report the requested percentage on every channel.
-- `info` reports the input topic, sample counts, dropped samples and playback
+  Pulse must report the requested percentage on every channel. As on `tts`,
+  success returns `ret: 0` and `volume`. Device failures return `ret: 1`,
+  `error`, `message` and `execution_uncertain`. The speaker also keeps
+  `state: error` on failure. Invalid levels produce MCP error `-32602`.
+- `info` reports the input topic, `live`, sample counts, dropped samples and playback
   errors. With Pulse it also reports the negotiated buffer duration.
 
 Native `tts.speak` takes priority over PCM. Before sending a sentence to the
@@ -486,7 +491,13 @@ A new `start` is refused while native speech owns the output. After the last
 sentence ends, fails or is cancelled, playback resumes on fresh input unless
 `speaker.stop` was called. A rejected request releases its hold immediately.
 
-For live input on `/remote_control/mic`, DDS and the playback queue each
+For canvases that supply only `input_topic`, list the microphone topics in
+`speaker.live_topics` in `config.yaml`. The bundled configuration lists
+`/remote_control/mic`. For custom configurations, add the topics you use.
+Unlisted topics use paced playback unless `live: true` is supplied.
+An explicit `live` value always takes priority.
+
+For live input, DDS and the playback queue each
 hold up to twelve 32 ms blocks so two browser bursts can briefly overlap.
 Chunks arriving less than 16 ms apart share a schedule for up to one burst.
 A later packet starts its own schedule, even when earlier audio arrived late.
@@ -525,8 +536,22 @@ board's audio user to identify the speaker. Apply the optional
 [Pulse override](deploy/compose.pulse.yaml) to the host's existing Compose
 project. Set `Q1_PULSE_DIR` to the directory containing the audio user's
 `native` socket and `Q1_PULSE_PLAYBACK_SINK` to the selected sink name.
-The override mounts the socket directory and sets `PULSE_SERVER` for the Q1
-service. The container needs permission to connect to that socket.
+The override mounts the socket directory and defaults `Q1_SPEAKER_PULSE_SERVER`
+to `unix:/run/q1-pulse/native`. The container needs permission to connect to that socket.
+
+A sink selects Pulse playback. Set it through `Q1_PULSE_PLAYBACK_SINK` or
+`speaker.pulse_sink` in `config.yaml`. With neither set, playback stays on TCP.
+Playback and `pactl` use the first configured server in this order:
+
+1. `Q1_SPEAKER_PULSE_SERVER`
+2. `speaker.pulse_server` in `config.yaml`
+3. `PULSE_SERVER` in the container (legacy deployments)
+4. The mic server (`Q1_MIC_PULSE_SERVER` or `mic.pulse_server`)
+5. The PulseAudio client default
+
+Set the playback server explicitly when recording and playback use different
+hosts. Playback settings do not enable recording. To record from the same
+mounted socket, set `Q1_MIC_PULSE_SERVER=unix:/run/q1-pulse/native` as well.
 Board-local playback uses `libpulse0` and volume control uses `pactl` from
 `pulseaudio-utils`.
 
