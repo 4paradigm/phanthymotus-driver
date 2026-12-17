@@ -9,11 +9,17 @@ import threading
 import time
 
 from common.vendor_runtime import tool
+from deep_robotics.lynx_m20 import camera_specs
 
 
 def _ffmpeg_command(url: str) -> list[str]:
     # Wait for a keyframe on every connection before emitting JPEGs.
-    video_filter = r"select=if(key\,st(0\,1)\,ld(0)),scale='min(480,iw)':-2:flags=fast_bilinear"
+    width, height = camera_specs.WIDTH, camera_specs.HEIGHT
+    video_filter = (
+        r"select=if(key\,st(0\,1)\,ld(0)),"
+        f"scale='min({width},iw)':'min({height},ih)':force_original_aspect_ratio=decrease:"
+        f"force_divisible_by=2:flags=fast_bilinear,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2"
+    )
     return [
         "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-xerror",
         "-rtsp_transport", "tcp", "-stimeout", "5000000", "-threads", "2",
@@ -41,6 +47,7 @@ class M20CameraPlugin:
         self.url = url
         topic = f"/{namespace}/lynx_m20/{name}"
         self.topic_out = [{"topic": topic, "format": "image/jpeg"}]
+        self.camera_info = camera_specs.declare(name, topic, self.topic_out[0]["format"])
         self.publisher = nodes.core.create_publisher(CompressedImage, topic, 2)
         self._lifecycle = threading.Lock()
         self._lock = threading.Lock()
@@ -79,7 +86,9 @@ class M20CameraPlugin:
             if self._power_is_off(side):
                 position = "前" if side == "Front" else "后"
                 result["error"] = f"机器人上报{position}相机电源关闭。{result['error']}"
-        if action == self.name:
+        if action == "info":
+            result["camera_info"] = self.camera_info
+        elif action == self.name:
             result.update(source_url=self.url, source_format="video/h265")
         return result
 

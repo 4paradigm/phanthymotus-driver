@@ -44,7 +44,7 @@ Agent Core 收到注册后会立即探测 MCP，所以共享运行时先绑定 H
 - 选配自主充电：开始、退出和异常强制复位。
 - 设备与状态：前后灯、常规/导航/辅助模式、休眠与自动休眠、16 关节反馈、双电池、温度和错误列表。
 - 原生状态卡把心跳触发的 `1002/4`、`1002/5`、`1002/6` 有效上报以 `data/json` 发布到画布。自接收起满 3 秒即过期。错误响应记录在 `state.basic_server.report_errors` 中，不覆盖有效样本或延长其有效期。
-- 双路相机在启动卡片时拉取 H.265 RTSP `video1`/`video2`，按原比例缩放至最大宽度 480 像素。查询中的 `source_url` 和 `source_format` 描述输入源，`topic_out` 只发布 `image/jpeg`。编码上限为 30 FPS，低帧率输入不补帧。断流后自动重连。重复启动不延长首帧等待时间，停止时工作线程尚未退出会返回 `stream_state=stopping`。
+- 双路相机在启动卡片时拉取 H.265 RTSP `video1`/`video2`，等比缩小并按需补边，输出 480×360 JPEG。`info` 在启动前即可返回 `motus.camera/1` 声明，视场角未标定，`half_fov_rad` 为 `null`，`source` 为 `unknown`。查询中的 `source_url` 和 `source_format` 描述输入源，`topic_out` 只发布 `image/jpeg`。编码上限为 30 FPS，低帧率输入不补帧。断流后自动重连。重复启动不延长首帧等待时间，停止时工作线程尚未退出会返回 `stream_state=stopping`。
 - M20 Pro 额外开放里程计、定位初始化、单点导航、取消和状态查询。`odometry` 卡的第一个端口保留 `/<ns>/lynx_m20/odometry`（`data/odometry`），转发原始 `/ODOM`。第二个端口 `/<ns>/lynx_m20/state/odom`（`state/odom`）以 `motus.odom/1` 发布 `/MOTION_INFO` 测得的机体前向、侧向和偏航速度。定位异常不影响速度输出。快照和卡片查询的 `stream_status` 分别用 `odometry` 和 `odom` 记录两路状态。
 
 ## 型号边界

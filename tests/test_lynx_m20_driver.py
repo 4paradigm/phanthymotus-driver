@@ -190,6 +190,8 @@ class LynxM20ContractTests(unittest.TestCase):
             self.assertEqual(static_topics[name], info["topic_out"])
 
     def test_front_and_rear_camera_lifecycle_and_jpeg_output(self):
+        from common.camera_info import parse
+
         frame = b"\xff\xd8jpeg\xff\xd9"
         for name, path in (("camera_front", "video1"), ("camera_rear", "video2")):
             with self.subTest(camera=name):
@@ -205,8 +207,18 @@ class LynxM20ContractTests(unittest.TestCase):
                     camera = m20.M20CameraPlugin(nodes, "host", name, f"rtsp://10.21.31.103:8554/{path}")
                     output = [{"topic": f"/host/lynx_m20/{name}", "format": "image/jpeg"}]
                     self.assertEqual(output, camera.get_tool()["topic_out"])
-                    self.assertEqual({"state": "ready", "stream_state": "idle", "topic_out": output},
-                                     camera.dispatch("info", {}))
+                    info = camera.dispatch("info", {})
+                    declarations = info.pop("camera_info")
+                    self.assertEqual({"state": "ready", "stream_state": "idle", "topic_out": output}, info)
+                    declaration, = declarations
+                    self.assertEqual("motus.camera/1", declaration["schema"])
+                    self.assertIsNone(declaration["half_fov_rad"])
+                    self.assertEqual("unknown", declaration["source"])
+                    spec = parse(declaration)
+                    self.assertEqual(f"deep_robotics/lynx_m20/{name}", spec.id)
+                    self.assertEqual((output[0]["topic"], "image/jpeg"), (spec.topic, spec.format))
+                    self.assertEqual((480, 360), (spec.width, spec.height))
+                    self.assertFalse(spec.known)
                     started = camera.dispatch("start", {})
                     self.assertEqual({"state": "loading", "stream_state": "waiting", "topic_out": output,
                                       "message": "等待相机首帧"}, started)
@@ -216,6 +228,7 @@ class LynxM20ContractTests(unittest.TestCase):
                     clock.return_value = 1 + camera.STARTUP_SECONDS
                     timeout = camera.dispatch("info", {})
                     self.assertEqual(("error", output), (timeout["state"], timeout["topic_out"]))
+                    self.assertEqual(declarations, timeout.pop("camera_info"))
                     self.assertEqual(timeout, camera.dispatch("start", {}))
                     worker.assert_called_once()
                     camera._process = Mock()
@@ -234,6 +247,7 @@ class LynxM20ContractTests(unittest.TestCase):
                     self.assertEqual(("jpeg", frame), (published.format, published.data.tobytes()))
                     self.assertEqual("running", camera.dispatch(name, {})["state"])
                     recovered = camera.dispatch("info", {})
+                    self.assertEqual(declarations, recovered["camera_info"])
                     self.assertEqual(("running", output), (recovered["state"], recovered["topic_out"]))
                     nodes.core.errors.return_value = {output[0]["topic"]: "publish_failed"}
                     failed = camera.dispatch("info", {})
