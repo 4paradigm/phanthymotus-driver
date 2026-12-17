@@ -13,18 +13,37 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
 from ext_vr.tls_files import open_tls_directory, read_tls_file
 
-try:
-    from common.teleop_contract import validate_loopback_dds_profile
-except ImportError:  # local checkout without /work on sys.path
-    import sys as _sys
-
-    _sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-    from common.teleop_contract import validate_loopback_dds_profile
-
 
 def validate_dds_profile(path):
     """Do not let a missing profile silently expand the local control domain."""
-    validate_loopback_dds_profile(path, error="pico_dds_requires_loopback_profile")
+    import xml.etree.ElementTree as ET
+
+    root = ET.parse(path).getroot()
+    for element in root.iter():
+        element.tag = element.tag.split("}")[-1]
+    defaults = [
+        p for p in root.iter("participant") if p.get("is_default_profile") == "true"
+    ]
+    if (
+        len(defaults) != 1
+        or defaults[0].findtext("rtps/useBuiltinTransports") != "false"
+    ):
+        raise ValueError("pico_dds_requires_loopback_profile")
+    ids = [p.text for p in defaults[0].findall("rtps/userTransports/transport_id")]
+    definitions = {
+        p.findtext("transport_id"): p for p in root.iter("transport_descriptor")
+    }
+    if not ids:
+        raise ValueError("pico_dds_requires_loopback_profile")
+    for name in ids:
+        descriptor = definitions.get(name)
+        if descriptor is None or descriptor.findtext("type") != "UDPv4":
+            raise ValueError("pico_dds_requires_loopback_profile")
+        addresses = [a.text for a in descriptor.findall("interfaceWhiteList/address")]
+        if not addresses or any(
+            not ipaddress.ip_address(a).is_loopback for a in addresses
+        ):
+            raise ValueError("pico_dds_requires_loopback_profile")
 
 
 def prepare_config(config):

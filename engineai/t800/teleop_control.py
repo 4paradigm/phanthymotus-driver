@@ -35,6 +35,7 @@ Design note on ``common/control.ControlSink``:
 from __future__ import annotations
 
 import copy
+import ipaddress
 import json
 import math
 import multiprocessing
@@ -43,6 +44,7 @@ import os
 import secrets
 import threading
 import time
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Callable, Sequence
 
@@ -60,7 +62,6 @@ try:
         binding_from_topic,
         canonical_instance,
         validate_input,
-        validate_loopback_dds_profile,
     )
 except ImportError:  # local checkout without /work on sys.path
     import sys as _sys
@@ -77,7 +78,6 @@ except ImportError:  # local checkout without /work on sys.path
         binding_from_topic,
         canonical_instance,
         validate_input,
-        validate_loopback_dds_profile,
     )
 
 from control import T800_JOINT_NAMES, T800_JOINT_POSITION_LIMITS, action_schema, validate_joint_positions
@@ -184,12 +184,42 @@ def _operator_controls(frame):
 DEFAULT_FASTDDS_PROFILE = "/opt/phanthy-motus/dds-local.xml"
 
 
-def _local_dds_profile(path) -> bool:
-    """Reuse the shared loopback DDS profile check from ``common.teleop_contract``."""
+def _local_dds_profile(path):
+    """Match pico/4ultra's loopback transport contract before creating any DDS entities.
+
+    Kept local to ``engineai/t800`` so this PR does not modify ``common/`` or
+    ``pico/4ultra/`` outside the T800 driver scope.
+    """
     try:
-        validate_loopback_dds_profile(path)
-    except ValueError:
+        root = ET.parse(path).getroot()
+    except (OSError, ET.ParseError, ValueError):
         return False
+    for element in root.iter():
+        element.tag = element.tag.split("}")[-1]
+    defaults = root.findall(".//participant[@is_default_profile='true']")
+    if len(defaults) != 1 or (defaults[0].findtext("rtps/useBuiltinTransports") or "").strip().lower() != "false":
+        return False
+    transports = {}
+    for descriptor in root.findall(".//transport_descriptor"):
+        tid = (descriptor.findtext("transport_id") or "").strip()
+        if not tid or tid in transports:
+            return False
+        transports[tid] = descriptor
+    ids = [(node.text or "").strip() for node in defaults[0].findall("rtps/userTransports/transport_id")]
+    if not ids or any(not tid or tid not in transports for tid in ids):
+        return False
+    for tid in ids:
+        transport = transports[tid]
+        if (transport.findtext("type") or "").strip() != "UDPv4":
+            return False
+        addrs = [(node.text or "").strip() for node in transport.findall("interfaceWhiteList/*")]
+        if not addrs:
+            return False
+        try:
+            if not all(ipaddress.ip_address(addr).is_loopback for addr in addrs):
+                return False
+        except ValueError:
+            return False
     return True
 
 
