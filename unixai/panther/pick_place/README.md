@@ -216,7 +216,7 @@ width_mm = 44.5 + 53.8 × cos(0.22 + 2.51 × position)
 
 `config.yaml` 的 `vision_pick_and_drop` 段保存硬件相关的值：`side`、`base_link`、`tip_link`、
 `tool_offset_m`（夹爪连接件到两指尖中点）、`gripper_curve`、`finger_thickness_mm` / `finger_width_mm`
-（手指沿闭合方向的厚度和横向宽度：厚度 18 mm 为 12-17 实测，宽度 30 mm 仍是偏保守的估计）、`finger_length_mm`
+（手指沿闭合方向的厚度和横向宽度：厚度 10 mm 为 12-17 实测，宽度 30 mm 仍是偏保守的估计）、`finger_length_mm`
 （指尖到夹爪掌心，12-17 实测约 82 mm、取 80 mm，决定侧抓能伸多深、多深的物体放得进手指），以及 `grasp_mode` 和两个姿态的默认值。
 
 ## 上机前
@@ -238,7 +238,7 @@ docker restart embodied-unixai-panther
 2. **工具点**：确认 `tool_offset_m` 对应两指尖中点：让夹爪悬在已知高度的桌面上方，比较 FK 与实测。
 3. **相机安装偏移**：Driver 目前把 `link_rgbd` 与 Orbbec `camera_link` 当作重合（CAD 估计）。
    用一个已知位置的标记物测出偏移，填入 `camera.estimated_body_mount`，所有使用相机位姿的卡片同时受益。
-4. **手指尺寸**：厚度和长度已于 12-17 实测（18 mm、约 82 mm），全开时两指内侧间距约 90 mm；
+4. **手指尺寸**：厚度和长度已于 12-17 实测（10 mm、约 82 mm），全开时两指内侧间距约 100 mm（与 `gripper_curve` 的约 98 mm 相符）；
    还需量手指横向宽度，更新 `finger_width_mm`。
 5. 首次搬运用低速（如 `joint_speed_deg_s: 5`、`linear_speed_mm_s: 15`）和硬质、宽 3～6 cm 的物体。
 6. 以上都通过后，提交测得的值，把 `enabled` 改为 `true`，并在 `driver.yaml` 的 `cards` 中列出本卡片。
