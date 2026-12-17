@@ -46,6 +46,7 @@ class _FakeTeleopLink:
         self.acquires = 0
         self.commands = []
         self.releases = []
+        self.next_command_reply = {"ok": True}
 
     def availability(self) -> dict:
         return {"available": self.available, "reason": "" if self.available else "loco_busy"}
@@ -56,7 +57,7 @@ class _FakeTeleopLink:
 
     def send_command(self, payload: dict) -> dict:
         self.commands.append(payload)
-        return {"ok": True}
+        return dict(self.next_command_reply)
 
     def release(self, *, restore_walk: bool = True) -> dict:
         self.releases.append(restore_walk)
@@ -274,7 +275,7 @@ class TestQ1TeleopControl(unittest.TestCase):
         self.assertEqual(card.info()["session_state"], "active")
         self.assertTrue(card.info()["live_authority"])
         self.assertEqual(link.acquires, 1)
-        self.assertEqual(len(link.commands), 2)  # 1 hold on button-release + 1 active follow
+        self.assertGreaterEqual(len(link.commands), 2)
         self.assertEqual(len(link.commands[-1]["arm_position"]), 8)
         self.assertEqual(len(link.commands[-1]["waist_position"]), 2)
 
@@ -556,6 +557,225 @@ class TestQ1TeleopControl(unittest.TestCase):
             path.write_text(xml.replace("127.0.0.1", "0.0.0.0"), encoding="utf-8")
             with self.assertRaises(ValueError):
                 check_loopback_profile(path, 42)
+
+    def test_p0_release_during_post_ik_check_blocks_motion_command(self):
+        """P0-1: A grip release arriving during the post-IK admission check must never emit motion."""
+        from unittest.mock import patch
+
+        card, clock, link, _, _ = self._make_card(mode="live")
+        card.dispatch("start", {"input_topic": COMMAND_TOPIC})
+        seq = 1
+        card.receive(_make_frame(seq, clock(), x=True, a=True))
+        card.step()
+        for _ in range(5):
+            seq += 1
+            clock.advance_ms(210)
+            card.receive(_make_frame(seq, clock(), x=True, a=True))
+            card.step()
+        seq += 1
+        clock.advance_ms(40)
+        card.receive(_make_frame(seq, clock()))
+        card.step()
+        seq += 1
+        clock.advance_ms(40)
+        card.receive(_make_frame(seq, clock(), left_grip=1.0, right_grip=1.0))
+        card.step()
+        self.assertTrue(card.info()["engaged"])
+
+        # Next tick: inject a grip-release frame DURING the post-IK _check_live_admission call!
+        seq += 1
+        clock.advance_ms(40)
+        card.receive(_make_frame(seq, clock(), left_pos=(0.38, 0.20, 0.96), left_grip=1.0, right_grip=1.0))
+        orig_check = card._check_live_admission
+        injected = {"done": False, "call_n": 0}
+
+        def inject_release_on_second_check(q_22=None):
+            res = orig_check(q_22)
+            injected["call_n"] += 1
+            if injected["call_n"] == 2 and not injected["done"]:
+                injected["done"] = True
+                clock.advance_ms(5)
+                card.receive(_make_frame(seq + 1, clock(), left_pos=(0.38, 0.20, 0.96), left_grip=0.0, right_grip=0.0))
+            return res
+
+        cmds_before = len(link.commands)
+        with patch.object(card, "_check_live_admission", side_effect=inject_release_on_second_check):
+            card.step()
+        self.assertTrue(injected["done"])
+        # Zero new motion command emitted after grip release arrived!
+        self.assertEqual(len(link.commands), cmds_before)
+
+    def test_p0_joints_reader_rejects_stale_and_invalid_source_stamp(self):
+        """P0-2: make_joints_reader must enforce vendor header.stamp <= 200ms, not just local receive time."""
+        import threading
+        from types import SimpleNamespace
+        from teleop_control import make_joints_reader
+
+        joints_rows = [{"name": n, "q": 0.0} for n in JOINT_NAMES]
+        now_wall = time.time()
+        fake_card = SimpleNamespace(
+            lock=threading.Lock(),
+            error=None,
+            sample=(time.monotonic(), {
+                "joints": joints_rows,
+                "stamp": {"sec": int(now_wall - 5.0), "nanosec": 0},
+                "stamp_valid": True,
+            }),
+        )
+        reader = make_joints_reader(fake_card)
+        q, err, _ = reader()
+        self.assertIsNone(q)
+        self.assertEqual(err, "joint_source_stamp_stale")
+
+        # Invalid source stamp rejected
+        fake_card.sample = (time.monotonic(), {
+            "joints": joints_rows,
+            "stamp": {"sec": 0, "nanosec": 0},
+            "stamp_valid": False,
+        })
+        q, err, _ = reader()
+        self.assertIsNone(q)
+        self.assertEqual(err, "joint_source_stamp_invalid")
+
+        # Fresh source stamp accepted
+        now_wall = time.time()
+        sec = int(now_wall)
+        nsec = int((now_wall - sec) * 1e9)
+        fake_card.sample = (time.monotonic(), {
+            "joints": joints_rows,
+            "stamp": {"sec": sec, "nanosec": nsec},
+            "stamp_valid": True,
+        })
+        q, err, age = reader()
+        self.assertIsNotNone(q)
+        self.assertIsNone(err)
+        self.assertLessEqual(age, 0.2)
+
+    def test_p1_acquire_failure_rolls_back_custom_upper_mode(self):
+        """P1-3: If SetMcInputSource fails after switching to 1014, backend rolls back to 1002."""
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        import teleop_robot
+
+        backend = teleop_robot.UpperBodyTeleopBackend.__new__(teleop_robot.UpperBodyTeleopBackend)
+        import threading
+        backend._lock = threading.Lock()
+        backend._authority = False
+        backend._mode_entered = False
+        backend._source_registered = False
+        mode_state = {"desc": "BIPED_WALK_RUN"}
+        switches = []
+
+        backend._sample_getter = lambda: (
+            time.monotonic(),
+            SimpleNamespace(action_info=SimpleNamespace(action_desc=mode_state["desc"])),
+        )
+        backend._check_standing = lambda require_custom_upper=False: SimpleNamespace(action_desc=mode_state["desc"])
+
+        def fake_switch(desc, code, timeout_s=8.0):
+            switches.append((desc, code))
+            mode_state["desc"] = desc
+
+        def fail_add(action_value, *, missing_ok=False, timeout_ms=500):
+            if not missing_ok:
+                raise RuntimeError("input_source_add_failed")
+
+        backend._switch_mode = fake_switch
+        backend._input_source = fail_add
+
+        fake_mc_action = SimpleNamespace(INPUTACTION_DELETE=2, INPUTACTION_ADD=1)
+        fake_aimdk = SimpleNamespace(McInputAction=fake_mc_action)
+        with patch.dict(sys.modules, {"aimdk_msgs": SimpleNamespace(msg=fake_aimdk), "aimdk_msgs.msg": fake_aimdk}):
+            res = backend.acquire(timeout_ms=500)
+
+        self.assertFalse(res["ok"])
+        self.assertFalse(backend.active)
+        self.assertEqual(mode_state["desc"], "BIPED_WALK_RUN")
+        self.assertEqual(switches, [("BIPED_CUSTOM_UPPER", 1014), ("BIPED_WALK_RUN", 1002)])
+
+    def test_p1_failed_hold_command_faults_and_releases_authority(self):
+        """P1-4: A failed hold command must record first_fault and release authority, never be ignored."""
+        card, clock, link, _, _ = self._make_card(mode="live")
+        card.dispatch("start", {"input_topic": COMMAND_TOPIC})
+        seq = 1
+        card.receive(_make_frame(seq, clock(), x=True, a=True))
+        card.step()
+        for _ in range(5):
+            seq += 1
+            clock.advance_ms(210)
+            card.receive(_make_frame(seq, clock(), x=True, a=True))
+            card.step()
+        seq += 1
+        clock.advance_ms(40)
+        card.receive(_make_frame(seq, clock()))
+        card.step()
+        seq += 1
+        clock.advance_ms(40)
+        card.receive(_make_frame(seq, clock(), left_grip=1.0, right_grip=1.0))
+        card.step()
+        self.assertTrue(card.info()["engaged"])
+
+        # Make hold command fail when grip is released
+        link.next_command_reply = {"ok": False, "error": "dds_send_failed"}
+        seq += 1
+        clock.advance_ms(40)
+        card.receive(_make_frame(seq, clock(), left_grip=0.0, right_grip=0.0))
+        card.step()
+
+        info = card.info()
+        self.assertEqual(info["first_fault"], "dds_send_failed")
+        self.assertEqual(info["reason"], "hold_command_failed")
+        self.assertFalse(info["live_authority"])
+        self.assertEqual(link.releases, [True])
+
+    def test_p1_first_baseline_rechecks_live_admission_before_and_after_acquire(self):
+        """P1-5: Falling just before X+A reaches 1.0 s must block acquire and calibration."""
+        card, clock, link, motion_state, _ = self._make_card(mode="live")
+        card.dispatch("start", {"input_topic": COMMAND_TOPIC})
+        seq = 1
+        card.receive(_make_frame(seq, clock(), x=True, a=True))
+        card.step()
+        for _ in range(4):
+            seq += 1
+            clock.advance_ms(210)
+            card.receive(_make_frame(seq, clock(), x=True, a=True))
+            card.step()
+        # Robot falls right before X+A completes 1.0 s
+        motion_state["is_fallen"] = True
+        seq += 1
+        clock.advance_ms(210)
+        card.receive(_make_frame(seq, clock(), x=True, a=True))
+        card.step()
+
+        self.assertEqual(link.acquires, 0)
+        self.assertFalse(card.info()["calibrated"])
+        self.assertEqual(card.info()["first_fault"], "robot_fallen")
+
+    def test_p1_holding_xa_after_calibration_keeps_refreshing_hold_commands(self):
+        """P1-6: Holding X+A for 700 ms after calibration must keep refreshing hold commands."""
+        card, clock, link, _, _ = self._make_card(mode="live")
+        card.dispatch("start", {"input_topic": COMMAND_TOPIC})
+        seq = 1
+        card.receive(_make_frame(seq, clock(), x=True, a=True))
+        card.step()
+        for _ in range(5):
+            seq += 1
+            clock.advance_ms(210)
+            card.receive(_make_frame(seq, clock(), x=True, a=True))
+            card.step()
+        self.assertTrue(card.info()["calibrated"])
+        self.assertTrue(card.info()["live_authority"])
+        cmds_at_cal = len(link.commands)
+        self.assertGreaterEqual(cmds_at_cal, 1)
+
+        # Operator keeps holding X+A for another 700 ms -> hold commands keep refreshing!
+        for _ in range(7):
+            seq += 1
+            clock.advance_ms(100)
+            card.receive(_make_frame(seq, clock(), x=True, a=True))
+            card.step()
+        self.assertEqual(len(link.commands), cmds_at_cal + 7)
+        self.assertEqual(link.commands[-1]["arm_velocity"], [0.0] * 8)
 
 
 if __name__ == "__main__":

@@ -195,7 +195,13 @@ def _validate_upper_body_bounds(q_22: Sequence[float]) -> str | None:
 
 
 def make_joints_reader(joints_card) -> Callable[[], tuple[list[float] | None, str | None, float | None]]:
-    """Read fresh 22-joint positions (rad) and sample age (s) from Q1's JointsCard."""
+    """Read fresh 22-joint positions (rad) and sample age (s) from Q1's JointsCard.
+
+    Validates BOTH local receive freshness AND the vendor header.stamp so a
+    republished or DDS-backlogged historical joint message can never pass.
+    """
+    from joints import STAMP_MAX_FUTURE
+
     def _read():
         with joints_card.lock:
             sample = joints_card.sample
@@ -205,9 +211,18 @@ def make_joints_reader(joints_card) -> Callable[[], tuple[list[float] | None, st
         if sample is None:
             return None, "joint_state_waiting", None
         received, data = sample
-        age = max(0.0, time.monotonic() - received)
-        if age > MAX_JOINT_FEEDBACK_AGE_S:
-            return None, "joint_state_stale", age
+        local_age = max(0.0, time.monotonic() - received)
+        if local_age > MAX_JOINT_FEEDBACK_AGE_S:
+            return None, "joint_state_stale", local_age
+        if not isinstance(data, dict) or not data.get("stamp_valid", False):
+            return None, "joint_source_stamp_invalid", local_age
+        stamp = data.get("stamp") or {}
+        source_age = time.time() - (stamp.get("sec", 0) + stamp.get("nanosec", 0) / 1e9)
+        if source_age < -STAMP_MAX_FUTURE:
+            return None, "joint_source_stamp_future", local_age
+        if source_age > MAX_JOINT_FEEDBACK_AGE_S:
+            return None, "joint_source_stamp_stale", max(local_age, source_age)
+        age = max(local_age, max(0.0, source_age))
         rows = data.get("joints") or []
         by_name = {row.get("name"): row.get("q") for row in rows if isinstance(row, dict)}
         if len(by_name) < len(JOINT_NAMES):
@@ -937,6 +952,7 @@ class Q1TeleopControlCard:
             return self._maybe_publish_feedback(frame, measured_fk, now_ns, stale=stale or not tracked)
 
         if combo:
+            refresh_hold = False
             with self._lock:
                 if generation != self._generation or self._closed.is_set():
                     return None
@@ -948,9 +964,15 @@ class Q1TeleopControlCard:
                     elif measured_fk is None:
                         self._session_state, self._session_reason = "hold", joint_err
                     else:
-                        self._confirm_baseline(frame, measured_fk, q_22)
+                        self._confirm_baseline(frame, measured_fk, q_22, now_ns)
                 elif since is not None and (combo == "reset" or was_live or was_engaged):
                     self._enter_hold(f"holding_{combo}_combo", q_22=q_22, now_ns=now_ns)
+                elif since is None and combo == "confirm" and self._live_authority and mode == "live":
+                    # P1-6: Keep refreshing hold command while operator continues holding X+A
+                    # after calibration so Q1's 500 ms input-source lease does not expire.
+                    refresh_hold = True
+            if refresh_hold:
+                self._refresh_live_hold(q_22=q_22, now_ns=now_ns)
             return self._maybe_publish_feedback(frame, measured_fk, now_ns, stale=False)
 
         if not both_gripped:
@@ -1022,25 +1044,32 @@ class Q1TeleopControlCard:
             self._enter_hold("ik_target_unreachable", q_22=q_22, now_ns=now_ns)
             return self._maybe_publish_feedback(frame, measured_fk, now_ns, stale=False)
 
-        # PR #882: re-check joint feedback, live health, and input deadline AFTER IK solve
-        # so solver latency or a fault during IK can never emit a stale/unsafe command.
+        # PR #882 / P0-1: re-check joint feedback, live health, input deadline, AND
+        # generation/input_pause AFTER IK solve so a release/tracking-loss frame or
+        # fault arriving during IK or admission check can never emit motion.
         current_q, current_err, _ = self._read_joints()
         post_problem = current_err or self._check_live_admission(current_q)
         if post_problem is not None:
             self._fault("live_admission_lost", post_problem)
             return self._maybe_publish_feedback(frame, None, self._clock(), stale=True)
-        now_ns = self._clock()
-        if not 0 <= now_ns - int(frame["received_monotonic_ns"]) < MAX_INPUT_AGE_NS:
-            with self._lock:
+        with self._lock:
+            if self._closed.is_set() or generation != self._generation or self._input_pause is not None:
+                return None
+            now_ns = self._clock()
+            if not 0 <= now_ns - int(frame["received_monotonic_ns"]) < MAX_INPUT_AGE_NS:
                 self._ready_after_release = True
+                stale_ik = True
+            else:
+                stale_ik = False
+        if stale_ik:
             self._enter_hold("ik_stale", q_22=current_q, now_ns=now_ns)
             return self._maybe_publish_feedback(frame, measured_fk, now_ns, stale=False)
 
         target_arms = np.array(ik_left.q_arm + ik_right.q_arm, dtype=np.float64)
-        self._emit_live_target(target_arms, current_q, now_ns, freshly_engaged=not was_engaged)
+        self._emit_live_target(target_arms, current_q, now_ns, freshly_engaged=not was_engaged, generation=generation)
         return self._maybe_publish_feedback(frame, measured_fk, now_ns, stale=False)
 
-    def _confirm_baseline(self, frame: dict, measured_fk: dict, q_22: list[float]) -> None:
+    def _confirm_baseline(self, frame: dict, measured_fk: dict, q_22: list[float], now_ns: int) -> None:
         self._generation += 1
         self._engaged = False
         self._ready_after_release = True
@@ -1048,29 +1077,51 @@ class Q1TeleopControlCard:
         if self._live_authority and not self._release_authority():
             self._mapping.clear()
             return
-        if self._mode == "live" and hasattr(self._link, "acquire"):
-            acq = self._link.acquire()
-            if not (isinstance(acq, dict) and acq.get("ok")):
-                err = (acq or {}).get("error") or "acquire_custom_upper_failed"
-                self._first_fault = self._first_fault or err
-                self._last_error = err
-                self._mapping.clear()
-                self._session_state, self._session_reason = "hold", "live_admission_lost"
+        use_q = q_22
+        use_fk = measured_fk
+        if self._mode == "live":
+            # P1-5: Full live admission check BEFORE acquire(), then re-read fresh
+            # measured joints and re-check admission AFTER acquire().
+            pre_problem = self._check_live_admission(q_22)
+            if pre_problem is not None:
+                self._fault("live_admission_lost", pre_problem)
                 return
-            self._live_authority = True
-        self._mapping.calibrate(frame, measured_fk["poses"])
+            if hasattr(self._link, "acquire"):
+                acq = self._link.acquire()
+                if not (isinstance(acq, dict) and acq.get("ok")):
+                    err = (acq or {}).get("error") or "acquire_custom_upper_failed"
+                    self._fault("live_admission_lost", err)
+                    return
+                self._live_authority = True
+            fresh_q, fresh_err, _ = self._read_joints()
+            post_problem = fresh_err or self._check_live_admission(fresh_q)
+            if post_problem is not None:
+                self._fault("live_admission_lost", post_problem)
+                return
+            use_q = fresh_q
+            use_fk = self._kinematics.fk_dual_arm(fresh_q)
+        self._mapping.calibrate(frame, use_fk["poses"])
         self._operator_session_id = secrets.token_hex(12)
-        self._commanded_arms = np.array([q_22[i] for i in DUAL_ARM_INDICES], dtype=np.float64)
-        self._held_waist = [float(q_22[i]) for i in WAIST_INDICES]
+        self._commanded_arms = np.array([use_q[i] for i in DUAL_ARM_INDICES], dtype=np.float64)
+        self._held_waist = [float(use_q[i]) for i in WAIST_INDICES]
         self._session_state, self._session_reason = "ready", "release_buttons_then_regrip"
+        if self._mode == "live" and self._live_authority:
+            # P1-6: Immediately prime the 500 ms input-source lease with a zero-velocity hold.
+            self._refresh_live_hold(q_22=use_q, now_ns=now_ns)
 
     def _emit_live_target(
-        self, target_arms: np.ndarray, q_22: list[float], now_ns: int, *, freshly_engaged: bool
+        self,
+        target_arms: np.ndarray,
+        q_22: list[float],
+        now_ns: int,
+        *,
+        freshly_engaged: bool,
+        generation: int,
     ) -> None:
         measured_arms = np.array([q_22[i] for i in DUAL_ARM_INDICES], dtype=np.float64)
         bounds = self._kinematics.arm_bounds
         with self._lock:
-            if self._closed.is_set():
+            if self._closed.is_set() or generation != self._generation or self._input_pause is not None:
                 return
             if target_arms.shape != measured_arms.shape or not np.isfinite(target_arms).all():
                 raise ValueError("invalid_ik_target")
@@ -1088,11 +1139,15 @@ class Q1TeleopControlCard:
             vel = delta / dt if dt > 0 else np.zeros_like(delta)
             waist = list(self._held_waist) if self._held_waist is not None else [float(q_22[i]) for i in WAIST_INDICES]
 
-        res = self._send_upper_body(waist, next_arms.tolist(), vel.tolist())
+        res = self._send_upper_body(waist, next_arms.tolist(), vel.tolist(), expected_generation=generation)
+        if res.get("stale_generation"):
+            return
         if not res.get("ok"):
             self._fault("sdk_command_failed", res.get("error") or "McCustomJointCommand failed")
             return
         with self._lock:
+            if self._closed.is_set() or generation != self._generation or self._input_pause is not None:
+                return
             self._commanded_arms = next_arms
             self._live_authority = True
             self._engaged = True
@@ -1100,11 +1155,9 @@ class Q1TeleopControlCard:
             self._session_reason = None
             self._last_cmd_pub_ns = now_ns
 
-    def _enter_hold(self, reason: str, *, q_22: list[float] | None, now_ns: int) -> None:
+    def _refresh_live_hold(self, *, q_22: list[float] | None, now_ns: int) -> None:
+        """Send a zero-velocity hold command in live mode without changing session_state."""
         with self._lock:
-            self._engaged = False
-            self._session_state = "hold"
-            self._session_reason = reason
             live_active = self._live_authority
             mode = self._mode
             hold_arms = (
@@ -1118,13 +1171,36 @@ class Q1TeleopControlCard:
                 else ([float(q_22[i]) for i in WAIST_INDICES] if q_22 is not None else None)
             )
         if live_active and mode == "live" and hold_arms is not None and hold_waist is not None:
-            self._send_upper_body(hold_waist, hold_arms, [0.0] * len(DUAL_ARM_JOINTS))
+            res = self._send_upper_body(hold_waist, hold_arms, [0.0] * len(DUAL_ARM_JOINTS))
+            if not (isinstance(res, dict) and res.get("ok")):
+                # P1-4: Never silently ignore a failed hold command; fault and release.
+                self._fault("hold_command_failed", (res or {}).get("error") or "hold command failed")
+                return
             with self._lock:
                 self._last_cmd_pub_ns = now_ns
 
-    def _send_upper_body(self, waist_pos: Sequence[float], arm_pos: Sequence[float], arm_vel: Sequence[float]) -> dict:
-        if self._closed.is_set():
-            return {"ok": False, "error": "teleop_session_closing"}
+    def _enter_hold(self, reason: str, *, q_22: list[float] | None, now_ns: int) -> None:
+        with self._lock:
+            self._engaged = False
+            self._session_state = "hold"
+            self._session_reason = reason
+        self._refresh_live_hold(q_22=q_22, now_ns=now_ns)
+
+    def _send_upper_body(
+        self,
+        waist_pos: Sequence[float],
+        arm_pos: Sequence[float],
+        arm_vel: Sequence[float],
+        *,
+        expected_generation: int | None = None,
+    ) -> dict:
+        with self._lock:
+            if self._closed.is_set():
+                return {"ok": False, "error": "teleop_session_closing"}
+            if expected_generation is not None and (
+                expected_generation != self._generation or self._input_pause is not None
+            ):
+                return {"ok": False, "stale_generation": True}
         payload = {
             "waist_position": [float(v) for v in waist_pos],
             "arm_position": [float(v) for v in arm_pos],

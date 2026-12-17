@@ -53,12 +53,13 @@ class UpperBodyTeleopBackend:
             McCustomJointCommand, "/aima/mc/custom/joint/command", qos_profile_sensor_data
         )
         self._authority = False
+        self._mode_entered = False
         self._source_registered = False
 
     @property
     def active(self) -> bool:
         with self._lock:
-            return self._authority
+            return self._authority or self._mode_entered or self._source_registered
 
     def _call(self, client, request, timeout_s: float = 2.0):
         from aimdk_msgs.srv import SetMcAction
@@ -141,21 +142,8 @@ class UpperBodyTeleopBackend:
         raise RuntimeError(f"等待 {mode_desc} 就绪超时")
 
     def acquire(self, *, timeout_ms: int = DEFAULT_SOURCE_TIMEOUT_MS) -> dict:
-        from aimdk_msgs.msg import McInputAction
-
         with self._lock:
-            try:
-                info = self._check_standing(require_custom_upper=False)
-                if info.action_desc != CUSTOM_UPPER_MODE:
-                    self._switch_mode(CUSTOM_UPPER_MODE, CUSTOM_UPPER_CODE)
-                if not self._source_registered:
-                    self._input_source(McInputAction.INPUTACTION_DELETE, missing_ok=True)
-                    self._input_source(McInputAction.INPUTACTION_ADD, timeout_ms=timeout_ms)
-                    self._source_registered = True
-                self._authority = True
-                return {"ok": True, "mode": CUSTOM_UPPER_MODE}
-            except Exception as exc:
-                return {"ok": False, "error": str(exc)}
+            return self._acquire_unlocked(int(timeout_ms))
 
     def command(self, payload: dict) -> dict:
         from aimdk_msgs.msg import JointCommand, McCustomJointCommand
@@ -196,10 +184,15 @@ class UpperBodyTeleopBackend:
     def _acquire_unlocked(self, timeout_ms: int) -> dict:
         from aimdk_msgs.msg import McInputAction
 
+        switched_now = False
         try:
             info = self._check_standing(require_custom_upper=False)
             if info.action_desc != CUSTOM_UPPER_MODE:
                 self._switch_mode(CUSTOM_UPPER_MODE, CUSTOM_UPPER_CODE)
+                self._mode_entered = True
+                switched_now = True
+            else:
+                self._mode_entered = True
             if not self._source_registered:
                 self._input_source(McInputAction.INPUTACTION_DELETE, missing_ok=True)
                 self._input_source(McInputAction.INPUTACTION_ADD, timeout_ms=timeout_ms)
@@ -207,28 +200,44 @@ class UpperBodyTeleopBackend:
             self._authority = True
             return {"ok": True, "mode": CUSTOM_UPPER_MODE}
         except Exception as exc:
-            return {"ok": False, "error": str(exc)}
+            err = str(exc)
+            if switched_now or self._mode_entered or self._source_registered:
+                rollback = self._release_unlocked(restore_walk=True)
+                if not rollback.get("ok"):
+                    err = f"{err}; rollback failed: {rollback.get('error')}"
+            return {"ok": False, "error": err}
 
     def release(self, *, restore_walk: bool = True) -> dict:
+        with self._lock:
+            return self._release_unlocked(restore_walk=restore_walk)
+
+    def _release_unlocked(self, *, restore_walk: bool = True) -> dict:
         from aimdk_msgs.msg import McInputAction
 
-        with self._lock:
-            errors = []
-            if self._source_registered:
-                try:
-                    self._input_source(McInputAction.INPUTACTION_DELETE, missing_ok=True)
-                except Exception as exc:
-                    errors.append(str(exc))
+        errors = []
+        if self._source_registered:
+            try:
+                self._input_source(McInputAction.INPUTACTION_DELETE, missing_ok=True)
                 self._source_registered = False
-            was_auth = self._authority
-            self._authority = False
-            if was_auth and restore_walk:
-                try:
-                    sample = self._sample_getter()
-                    if sample is not None and sample[1].action_info.action_desc == CUSTOM_UPPER_MODE:
-                        self._switch_mode(RELEASE_MODE, RELEASE_CODE, timeout_s=5.0)
-                except Exception as exc:
-                    errors.append(str(exc))
-            if errors:
-                return {"ok": False, "error": "; ".join(errors)}
-            return {"ok": True}
+            except Exception as exc:
+                errors.append(str(exc))
+        was_auth = self._authority
+        was_mode = self._mode_entered
+        self._authority = False
+        if (was_auth or was_mode) and restore_walk:
+            try:
+                sample = self._sample_getter()
+                in_custom = (
+                    sample is not None
+                    and sample[1].action_info.action_desc == CUSTOM_UPPER_MODE
+                )
+                if in_custom or was_mode:
+                    self._switch_mode(RELEASE_MODE, RELEASE_CODE, timeout_s=5.0)
+                self._mode_entered = False
+            except Exception as exc:
+                errors.append(str(exc))
+        elif not restore_walk:
+            self._mode_entered = False
+        if errors:
+            return {"ok": False, "error": "; ".join(errors)}
+        return {"ok": True}
