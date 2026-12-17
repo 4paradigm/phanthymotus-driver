@@ -95,3 +95,32 @@ source timestamps; `info` reports the stream status. Other BMS fields
 temperatures) are not decoded.
 Consumers of the former `battery_0_*`/`battery_1_*` stream keys must switch
 to `bat1_*`/`bat2_*` respectively. The output topic and units are unchanged.
+
+## PTZ Control (`ptz`)
+
+The opt-in `ptz` actuator card is registered **only on M20 Pro**
+(`model_variant: pro`) when `ptz.enabled: true` is set in an approved
+deployment configuration. Standard deployments and default `config.yaml`
+(`ptz.enabled: false`) do not register `ptz`, and `driver.yaml` intentionally
+omits it (matching `odometry` and `navigation`).
+
+- **Optional Compose override**: Use `deploy/hikvision.override.yml` to mount
+  existing, read-only host files (`create_host_path: false`) for credentials
+  (`/run/secrets/m20_hikvision.json`), device CA certificate
+  (`/run/secrets/m20_hikvision_device_cert.pem`), and Pro driver YAML
+  (`/run/secrets/m20_hikvision_driver.yaml`). `deploy/service.yml` remains
+  unchanged so non-PTZ robots run without Hikvision files.
+- **Transport security**: `hikvision_client.py` enforces Digest-only auth,
+  explicit IPv4 device address, TLS hostname verification via
+  `DeviceHTTPSConnection` against the mounted CA under `/run/secrets`,
+  no HTTP redirects or proxies, bounded secret/response reads, and DTD-free
+  XML parsing. Plain HTTP fails closed unless `allow_plain_http: true`.
+- **Bounded motion & fail-closed stop**: `move` and `zoom` send device-timed
+  ISAPI `/momentary` pulses (`100`–`1000` ms, integer speeds within
+  `speed_limit <= 20`). `move_to` validates installation `absolute_limits` and
+  live `/absoluteEx/capabilities`, sends `PUT /absoluteEx`, and synchronously
+  polls `/absoluteEx` within a 2.0 s deadline (under the 3 s ACP threshold).
+  All motion commands are strictly serialized behind one command lock, check
+  `stop_event` before sending writes, always transmit zero-velocity
+  `/continuous` in `finally`, latch `stop_unconfirmed` if stop fails, and
+  report `physical_confirmed: false`. See `acceptance/ptz.md`.
