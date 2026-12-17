@@ -216,22 +216,32 @@ class CartesianVelController {
 // Lock-free single-writer, single-reader seqlock for 1 kHz RT target updates.
 class CartVelMailbox {
  public:
+  CartVelMailbox() noexcept { reset(); }
+
   void reset() noexcept {
     seq_.store(0, std::memory_order_relaxed);
-    slot_ = Twist{};
+    for (auto& lane : slot_) {
+      lane.store(0.0, std::memory_order_relaxed);
+    }
   }
 
   void write(const Twist& value) noexcept {
     const std::uint64_t v = seq_.load(std::memory_order_relaxed);
-    seq_.store(v + 1, std::memory_order_release);  // odd: write in progress
-    slot_ = value;
+    seq_.store(v + 1, std::memory_order_relaxed);  // odd: write in progress
+    std::atomic_thread_fence(std::memory_order_release);
+    for (std::size_t i = 0; i < 6; ++i) {
+      slot_[i].store(value[i], std::memory_order_relaxed);
+    }
     seq_.store(v + 2, std::memory_order_release);  // even: stable
   }
 
   bool try_read(std::uint64_t& last_seq, Twist& out) const noexcept {
     const std::uint64_t v1 = seq_.load(std::memory_order_acquire);
     if ((v1 & 1U) != 0U || v1 == last_seq) return false;
-    const Twist copy = slot_;
+    Twist copy{};
+    for (std::size_t i = 0; i < 6; ++i) {
+      copy[i] = slot_[i].load(std::memory_order_relaxed);
+    }
     std::atomic_thread_fence(std::memory_order_acquire);
     const std::uint64_t v2 = seq_.load(std::memory_order_relaxed);
     if (v1 != v2) return false;
@@ -242,7 +252,7 @@ class CartVelMailbox {
 
  private:
   std::atomic<std::uint64_t> seq_{0};
-  Twist slot_{};
+  std::array<std::atomic<double>, 6> slot_{};
 };
 
 }  // namespace fr3

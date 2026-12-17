@@ -436,6 +436,8 @@ class RobotSession:
         if self._active is not None:
             record = self._motions[self._active]
             record.update(status=status, error=error)
+            if record.get("_kind") == "cartesian_vel":
+                record["consumed"] = True
             self._active = None
             self._changed.notify_all()
 

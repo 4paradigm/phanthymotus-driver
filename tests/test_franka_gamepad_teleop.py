@@ -552,6 +552,20 @@ class RobotSessionMutualExclusionTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "already has an active motion"):
             session.start_cartesian_vel(("gamepad_teleop", "left"), 0.18, 0.65, 150.0)
 
+    def test_cartesian_vel_survives_more_than_256_deadman_cycles(self):
+        session, reader = self._make_pipe_session()
+        owner = ("gamepad_teleop", "left")
+        for _ in range(300):
+            cid = session.start_cartesian_vel(owner, 0.18, 0.65, 150.0)
+            reader.readline()
+            session.stop_cartesian_vel(owner, cid)
+            reader.readline()
+            session._accept_event({"event": "motion", "command_id": cid, "status": "cancelled"})
+        self.assertLessEqual(len(session._motions), 65)
+        # Joint move still succeeds after 300 deadman cycles
+        move_cid = session.move(("joint_control", "jc"), [0.0, 0.0, 0.0, -1.5, 0.0, 1.5, 0.0])
+        self.assertIsNotNone(move_cid)
+
 
 class ManifestAndDockerfileTests(unittest.TestCase):
     def test_driver_yaml_registers_gamepad_teleop(self):
