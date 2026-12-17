@@ -16,14 +16,28 @@ import yaml
 
 DRIVER_DIR = Path(__file__).resolve().parent.parent
 REPO_ROOT = DRIVER_DIR.parent.parent
-for _p in (str(DRIVER_DIR), str(REPO_ROOT)):
-    if _p not in sys.path:
-        sys.path.insert(0, _p)
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 
-import device  # noqa: E402
-import evdev_reader  # noqa: E402
-import main as driver_main  # noqa: E402
-import ros2  # noqa: E402
+# Load bare driver modules without polluting sys.path / sys.modules for other
+# drivers (e.g. franka/fr3/device.py) when pytest collects multiple suites.
+_DRIVER_MODS = ("evdev_reader", "ros2", "device", "main")
+_saved_modules = {name: sys.modules.pop(name, None) for name in _DRIVER_MODS}
+_added_driver_path = str(DRIVER_DIR) not in sys.path
+if _added_driver_path:
+    sys.path.insert(0, str(DRIVER_DIR))
+try:
+    import evdev_reader  # noqa: E402
+    import ros2  # noqa: E402
+    import device  # noqa: E402
+    import main as driver_main  # noqa: E402
+finally:
+    if _added_driver_path and str(DRIVER_DIR) in sys.path:
+        sys.path.remove(str(DRIVER_DIR))
+    for _name in _DRIVER_MODS:
+        sys.modules.pop(_name, None)
+        if _saved_modules[_name] is not None:
+            sys.modules[_name] = _saved_modules[_name]
 from common.teleop_contract import (  # noqa: E402
     COMMAND_SCHEMA,
     GAMEPAD_AXES,
