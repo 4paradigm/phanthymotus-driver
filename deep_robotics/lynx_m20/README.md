@@ -42,7 +42,8 @@ Agent Core 收到注册后会立即探测 MCP，所以共享运行时先绑定 H
 - 运动：起立、趴下、软急停、4 种官方步态、归一化轴控制、导航速度与停止。`axis`/`velocity` 支持 `duration`：留空默认 1 秒，大于 0 时持续刷新并到期自动归零，明确设为 0 时持续到独立 `stop`；底层 0.5 秒失联看门狗保持生效。ROS 2 起立会按文档等待反馈后执行 `state=1 → state=17`。
 - 运动事件：新增只读 `motion_events` Sensor，发布动作请求/接受、真实运动状态与步态变化、运动开始/更新/停止、定时结束和命令失败；请求接受与真实反馈确认分开记录。
 - 选配自主充电：开始、退出和异常强制复位。
-- 设备与状态：前后灯、常规/导航/辅助模式、休眠与自动休眠、16 关节反馈、双电池、温度和错误列表。
+- 照明灯：独立 `lights` Actuator 卡片（Standard / Pro 均注册），直接提供 `front` 和 `rear` 两个 `off`/`on` 开关参数（无额外 `action` 选择栏），下发原生 `basic_server` 命令 `1101/2`；详见下文 [Lights](#lights)。
+- 设备与状态：常规/导航/辅助模式、休眠与自动休眠、16 关节反馈、双电池、温度和错误列表（灯光控制已从 `device` 迁出至独立 `lights` 卡片，`device` 不再提供或接受灯光动作）。
 - 原生状态卡把心跳触发的 `1002/4`、`1002/5`、`1002/6` 有效上报以 `data/json` 发布到画布。自接收起满 3 秒即过期。错误响应记录在 `state.basic_server.report_errors` 中，不覆盖有效样本或延长其有效期。
 - 双路相机在启动卡片时拉取 H.265 RTSP `video1`/`video2`，等比缩小并按需补边，输出 480×360 JPEG。`info` 在启动前即可返回 `motus.camera/1` 声明，视场角未标定，`half_fov_rad` 为 `null`，`source` 为 `unknown`。查询中的 `source_url` 和 `source_format` 描述输入源，`topic_out` 只发布 `image/jpeg`。编码上限为 30 FPS，低帧率输入不补帧。断流后自动重连。重复启动不延长首帧等待时间，停止时工作线程尚未退出会返回 `stream_state=stopping`。
 - M20 Pro 额外开放里程计、定位初始化、单点导航、取消和状态查询。`odometry` 卡的第一个端口保留 `/<ns>/lynx_m20/odometry`（`data/odometry`），转发原始 `/ODOM`。第二个端口 `/<ns>/lynx_m20/state/odom`（`state/odom`）以 `motus.odom/1` 发布 `/MOTION_INFO` 测得的机体前向、侧向和偏航速度。定位异常不影响速度输出。快照和卡片查询的 `stream_status` 分别用 `odometry` 和 `odom` 记录两路状态。
@@ -96,3 +97,29 @@ source timestamps; `info` reports the stream status. Other BMS fields
 temperatures) are not decoded.
 Consumers of the former `battery_0_*`/`battery_1_*` stream keys must switch
 to `bat1_*`/`bat2_*` respectively. The output topic and units are unchanged.
+
+## Lights
+
+The standalone `lights` actuator card is registered on both Lynx M20 Standard
+and Pro variants. Because native `basic_server` command `1101/2` always writes
+both lamps together (`{"Front": 0|1, "Back": 0|1}`) and M20 Pro firmware
+provides no verified lamp readback (`1002/5` returns `ErrorCode: 57347`), the
+card exposes two required switch dropdowns directly without an extra `action`
+field:
+
+- `front`: `"off"` or `"on"` (default `"off"`)
+- `rear`: `"off"` or `"on"` (default `"off"`)
+
+Responses preserve the native reply, classify `acknowledged` (only on explicit
+zero `ErrorCode`), `rejected`, `unconfirmed` (timeout, transport error, or
+missing result), `invalid_reply`, or `disabled` (when `basic_server.enabled` is
+`false`), and always report `physical_state_confirmed: false`. Card lifecycle
+calls (`start`, `info`, `stop`) return `ready`/`idle` without transmitting lamp
+commands.
+
+**Breaking change:** the `device` card no longer exposes or dispatches `lights`,
+`front`, or `rear`, and the switch values changed from booleans to `"off"`/`"on"`.
+A canvas or Solution that switched lamps through `device` fails with
+`Unsupported device action: lights` after upgrading; replace that step with the
+standalone `lights` card. See
+`acceptance/basic-lights.md` for hardware acceptance checks.
