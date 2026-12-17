@@ -71,7 +71,6 @@ COPY main.py device.py cameras.py face_play.py spatial_cloud.py vision_capture.p
 # A3 image tests compare this list with all runtime teleop_*.py files.
 COPY teleop_bridge.py teleop_card.py teleop_executor.py teleop_kinematics.py teleop_local_ik.py teleop_mapping.py teleop_output.py teleop_pipeline.py teleop_process.py teleop_selfcheck.py teleop_session.py teleop_trace.py teleop_worker.py /work/agibot/A3/
 COPY teleop_motion_player.py teleop_replay.py teleop_trajectory.py teaching.py prepare_joint_msgs.sh start.sh /work/agibot/A3/
-COPY skill_workbench/ /work/agibot/A3/skill_workbench/
 COPY zenoh_bridge.sh jazzy_relay.py jazzy_relay.sh /work/agibot/A3/
 RUN chmod 0755 /work/agibot/A3/zenoh_bridge.sh /work/agibot/A3/jazzy_relay.sh \
                /work/agibot/A3/start.sh /work/agibot/A3/prepare_joint_msgs.sh

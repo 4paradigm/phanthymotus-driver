@@ -1,10 +1,14 @@
 # A3 Ultra 双臂遥操部署与验证
 
-A3 的[两张卡片](README.md#画布操作)使用 T3D0 双臂跟踪，每臂控制 7 个关节。[示教适配器](teaching.py)继承[公共工作台](../../common/skill_workbench/)的服务，复用动作包校验、草稿和技能存储。[A3 页面](skill_workbench/workbench.html)保留录制改名、覆盖和删除确认以及试运行倍速。已保存技能按名称选择，每次执行均需确认，预览时确定倍速，回放中保持不变。
+A3 的[两张卡片](README.md#画布操作)使用 T3D0 双臂跟踪，每臂控制 7 个关节。
 
-### A3 示教页面的功能范围
+### 共用示教工作台
 
-公共服务负责技能生命周期。A3 操作员还需要查看双臂起点差值、对同名录制选择改名或确认覆盖、删除前检查引用关系，并在试运行前确认本次倍速。保存后可回看轨迹、连续录制下一个技能。公共页面目前没有完整覆盖这些操作，直接替换会丢失功能。A3 保留专用页面，并用[页面测试](tests/test_a3_workbench.js)和[示教测试](tests/test_teaching.py)核对预览确认、导入、覆盖和删除。公共页面后续的修复仍需检查 A3 是否适用。
+[A3TeachingPlugin](teaching.py) 与 G1、Kuavo 共用 [TeachingPlugin](../../common/skill_workbench/service.py) 的草稿管理、技能保存和动作包导入导出流程，动作包由[公共模块](../../common/skill_workbench/package.py)校验。
+
+三款驱动使用[同一页面](../../common/skill_workbench/workbench.html)。A3 在 `presentation` 中启用 `manage_recordings` 和 `trial_speed`，支持录制命名、同名覆盖确认、删除确认和试运行前设置倍速。保存后可查看完整录制文件名、返回轨迹页或直接录制下一个技能。[页面测试](tests/test_a3_workbench.js)分别核对三款驱动的操作和请求参数。
+
+运行已保存技能时，在 Teaching 卡片按名称选择 `asset_id`。`preview` 只检查并返回有效期 60 秒的 `preview_id`，不会移动双臂。每次 `run` 都需使用同一技能、同一请求倍速和本次预览编号，并明确确认活动空间、移至起点和回放的完整路径及双臂接管。换技能或改倍速后须重新预览。A3 不提供持久免确认授权，详见[示教测试](tests/test_teaching.py)。
 
 握把手势与 G1 有相似之处。[A3 会话](teleop_session.py)逐帧检查输入来源、连接代次和标定代次，使用本次控制意图丢弃迟到的求解结果。G1 的接管依赖其 SDK 租约与预览流程。两套驱动分别负责自己的控制权交接。
 
@@ -22,6 +26,8 @@ A3 的[两张卡片](README.md#画布操作)使用 T3D0 双臂跟踪，每臂控
 实时跟踪的手柄输入、关节反馈和逆运动学求解时限均为 300 ms，首个目标最多等待 300 ms。每个目标取原始输入、原始反馈和求解任务各自截止时间中的最早值。求解完成、收到新反馈或开始录制都不会给旧目标重新计时。无新输入时，双臂可能在剩余有效期内继续向最后一个目标移动。
 
 保持 100 Hz 调度。已经发令后，单次调度间隔超过 30 ms 会停发。桥接进程沿用原始指令截止时间。回放前的起点检查仍使用 200 ms 内的反馈，回放发令仍要求关节反馈小于 150 ms，停发确认仍使用 200 ms 内的低速观测。
+
+桥接进程在下一帧完成限速检查前，持续回传上一帧已完成的等待时长。这样，反馈线程在等待期间采样时也能看到积压。无需等待的帧通过检查后，等待值回到零。若最早允许发布时间已到或超过截止时间，仍会拒发。此时在 `timing_trace.first_fault.events` 查找 `arm_command_rate_limit`，其中 `deadline_conflict` 表示时间窗不足，`early_wake` 表示等待返回时仍早于允许时间。对照 `submitted_ns`、`read_ns`、`earliest_ns`、`deadline_ns` 与 `previous_wait_ns` 可检查排队与限速等待。
 
 12 月 16 日两次旧版 `executor_target_expired` 的输入帧龄分别约 167.0 和 162.7 ms。按相同时间戳复现，统一时限后分别余约 125.4 和 137.3 ms。
 
@@ -67,6 +73,14 @@ TCP 拒绝连接只能说明当时没有可连接的监听者，不能证明进�
 [AimDK 关节控制说明](https://open.agibot.com/docs/aimdk/a3-ultra/v3_3/dev_guide/07-01-motion_control)描述位置流和状态话题。断流回执的语义限于已停发和已观测到低速，不保证固件已清空目标或立即刹停。
 
 ## 双卡实机测试记录
+
+### 2026 年 12 月 17 日 · f9a4840b 实时跟随录制
+
+A3 Ultra `a3-016`，镜像 `release.261217.df19587`。北京时间 20:34:22 观察到 `motion_player` 已停止，20:34:27 控制就绪。20:35:57 跟随录制因 `arm_command_write_failed: arm_command_rate_limit` 停止。保存的 862 帧跨度 8.610 秒，861 个相邻间隔中有 653 个的最大单关节指令变化率接近 0.5 rad/s。录制按提交时间计数，不能从帧数确定桥接进程拒发的具体指令。
+
+停发回执为 `peak_reference_rad_s=0.49763`、`confirmed=true`、`write_error=arm_command_write_failed`。当时 `output_active=false`，后续采样中 `output_released` 为空。该记录对应一次跟随故障，不能作为回放或完整交权的通过记录。该镜像的两种限速拒发共用一个错误码，无法从旧日志区分。
+
+复测时在同一提交上记录机身标识、镜像、开始和结束时间。先核对交接就绪并复测长段录制，再由现场操作员确认每次动作路径与接管，分别执行实际 1 倍、2 倍回放。按动作 ID 核对 `replay_completed` 和 `last_stop`，指令峰值分别应不高于 0.5、2.0 rad/s，停止应有 `confirmed=true`、`write_error=null`。关闭智能控制后另核对 `output_released=true` 和服务恢复。实际倍率被下调时，按实际值记录。
 
 ### 2026 年 12 月 17 日 · fdae9a45 现场记录
 

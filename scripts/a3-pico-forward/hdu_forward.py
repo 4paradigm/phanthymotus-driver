@@ -17,6 +17,36 @@ UPSTREAM = ("10.42.10.11", PORT)
 STATE_DIR = Path.home() / ".local/state/a3-pico-forward"
 
 
+# 手动模式的日志由后台进程自己轮转，SSH 启动器退出后仍生效。
+MANUAL_LOG = r"""
+from logging.handlers import RotatingFileHandler
+import os
+import sys
+
+
+class RelayLog(RotatingFileHandler):
+    def _open(self):
+        def opener(path, flags):
+            return os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+        return open(self.baseFilename, "a", encoding="utf-8", errors="backslashreplace", opener=opener)
+
+    def write(self, text):
+        # stdout/stderr can contain long tracebacks. Count encoded bytes and
+        # split large writes without breaking a UTF-8 character.
+        with self.lock:
+            for offset in range(0, len(text), 65536):
+                chunk = text[offset:offset + 65536]
+                if self.stream.tell() + len(chunk.encode("utf-8", "backslashreplace")) > self.maxBytes:
+                    self.doRollover()
+                self.stream.write(chunk)
+            self.stream.flush()
+        return len(text)
+
+
+sys.stdout = sys.stderr = RelayLog(sys.argv[5], maxBytes=1024 * 1024, backupCount=3)
+"""
+
+
 # SSH 以 python3 - 运行本文件，HDU 上没有可再次打开的源码路径。
 # 后台解释器运行固定源码，监听套接字通过 pass_fds 传递，参数不拼入源码。
 DAEMON = r"""
@@ -135,22 +165,22 @@ def start(path, address, *, foreground=False):
             control.bind(str(path))
             control.listen()
             fds = (listener.fileno(), control.fileno())
-            command = [sys.executable, "-c", DAEMON, str(fds[0]), str(fds[1]), UPSTREAM[0], str(UPSTREAM[1])]
+            source = DAEMON if foreground else MANUAL_LOG + DAEMON
+            command = [sys.executable, "-c", source, str(fds[0]), str(fds[1]), UPSTREAM[0], str(UPSTREAM[1])]
             if foreground:
                 # 原 PID 直接运行中继，保留 systemd 的标准流。启动锁随 exec 释放。
                 # 开机时 ADU 可能尚未就绪，由 relay 在每次有客户端连接时再拨号。
                 for fd in fds:
                     os.set_inheritable(fd, True)
                 os.execv(sys.executable, command)
-            with (STATE_DIR / "relay.log").open("a") as log:
-                child = subprocess.Popen(
-                    command,
-                    pass_fds=fds,
-                    start_new_session=True,
-                    stdin=subprocess.DEVNULL,
-                    stdout=log,
-                    stderr=subprocess.STDOUT,
-                )
+            child = subprocess.Popen(
+                [*command, str(STATE_DIR / "relay.log")],
+                pass_fds=fds,
+                start_new_session=True,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
     # 先关闭启动器持有的监听副本，避免后台启动失败时仍可连接到空队列。
     try:
         if not control_request(path, b"status"):

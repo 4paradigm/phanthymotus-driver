@@ -85,6 +85,7 @@ class RelayTests(unittest.TestCase):
                 self.assertEqual(peer.recv(1), b"")
         self.command("status", 3)
         self.assertFalse((self.state / "control.sock").exists())
+        self.assertFalse((self.state / "relay.log").exists())
 
     def test_serve_sigterm_releases_listeners(self):
         process = self.serve()
@@ -117,6 +118,33 @@ class RelayTests(unittest.TestCase):
         self.command("status", 3)
         self.command("start")
         self.command("status")
+
+    def test_manual_log_rotates_during_one_run_and_preserves_utf8(self):
+        self.addCleanup(self.command, "stop")
+        # A single write larger than the active log and all three backups.
+        probe = (
+            "import sys\n"
+            "sys.stdout.write('转发' * (1024 * 1024))\n"
+            "print('last error', file=sys.stderr, flush=True)\n"
+        )
+        self.command("start", setup=f"DAEMON = {probe!r} + DAEMON")
+        self.command("status")
+        logs = sorted(self.state.glob("relay.log*"))
+        self.assertEqual([p.name for p in logs], ["relay.log", "relay.log.1", "relay.log.2", "relay.log.3"])
+        for log in logs:
+            self.assertLessEqual(log.stat().st_size, 1024 * 1024)
+            self.assertEqual(log.stat().st_mode & 0o777, 0o600)
+            self.assertIn("转发", log.read_text(encoding="utf-8"))
+        self.assertTrue(logs[0].read_text(encoding="utf-8").endswith("last error\n"))
+
+    def test_manual_log_does_not_follow_symlink(self):
+        self.addCleanup(self.command, "stop")
+        other = self.state / "unrelated"
+        other.write_text("keep")
+        (self.state / "relay.log").symlink_to(other)
+        self.command("start", 1)
+        self.assertEqual(other.read_text(), "keep")
+        self.command("status", 3)
 
     def test_round_trip_and_idempotent_controls(self):
         self.command("status", 3)

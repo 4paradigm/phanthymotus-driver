@@ -67,6 +67,7 @@ class TeleopPreviewCard:
         self.preparing = False
         self.store = trajectory_store(recordings_dir or os.environ.get("A3_RECORDING_DIR", DEFAULT_RECORDING_DIR))
         self.last_recording = None
+        self._fault_receipt = (None, None)
         self.replay = None
         self.replay_epoch = None
         self.output_released = False
@@ -389,6 +390,7 @@ class TeleopPreviewCard:
                     self.control_cache = control_cache
                     self.instance_id = args.get("instance_id") or "teleop_control"
                     self.running, self.error = True, None
+                    self._fault_receipt = (None, None)
                     self.output_released = False
                     self.replay = None
                     self.last_result = self.first_rejection = None
@@ -476,6 +478,26 @@ class TeleopPreviewCard:
             self.trace.observe("card_step_wall", self.clock()-start)
             self.trace.observe("card_step_cpu", time.thread_time_ns()-cpu_start)
 
+    def _trace_rejected_command(self, timing):
+        from .teleop_kinematics import ARM_REFERENCE_LIMIT_RAD_S, START_SPEED_RAD_S, TRACKING_SPEED_RAD_S
+        stage = timing.get("stage") if isinstance(timing, dict) else None
+        if stage not in ("after_decode", "before_publish", "deadline_conflict", "early_wake"):
+            return
+        keys = ("submitted_ns", "deadline_ns", "read_ns", "decoded_ns", "checked_ns",
+                "previous_publish_ns", "previous_return_ns", "earliest_ns", "previous_wait_ns")
+        fields = {k: timing[k] for k in keys if type(timing.get(k)) is int}
+        if self.replay:
+            fields.update(self.replay.command_timing(fields.get("submitted_ns"), fields.get("deadline_ns")))
+        if stage in ("deadline_conflict", "early_wake"):
+            limit = timing.get("rate_limit_rad_s")
+            if limit in (START_SPEED_RAD_S, TRACKING_SPEED_RAD_S, ARM_REFERENCE_LIMIT_RAD_S):
+                fields["rate_limit_rad_s"] = limit
+            self.trace.event("arm_command_rate_limit", stage=stage, **fields)
+        else:
+            if "deadline_ns" in fields and "checked_ns" in fields:
+                fields["late_ns"] = fields["checked_ns"] - fields["deadline_ns"]
+            self.trace.event("arm_command_expired", stage=stage, **fields)
+
     def _step(self, start_ns):
         from .teleop_executor import ExecutionContext, OfflineTarget
         with self.lock:
@@ -520,16 +542,7 @@ class TeleopPreviewCard:
                     self.last_external_command_ns = self.clock()
                     self._pause_tracking("external_arm_command_detected")
                 elif kind == "fault":
-                    timing = event.get("deadline_timing")
-                    if isinstance(timing, dict) and timing.get("stage") in ("after_decode", "before_publish"):
-                        keys = ("submitted_ns", "deadline_ns", "read_ns", "decoded_ns", "checked_ns",
-                                "previous_publish_ns", "previous_return_ns")
-                        fields = {k: timing[k] for k in keys if type(timing.get(k)) is int}
-                        if "deadline_ns" in fields and "checked_ns" in fields:
-                            fields["late_ns"] = fields["checked_ns"] - fields["deadline_ns"]
-                        if self.replay:
-                            fields.update(self.replay.command_timing(fields.get("submitted_ns"), fields.get("deadline_ns")))
-                        self.trace.event("arm_command_expired", stage=timing["stage"], **fields)
+                    self._trace_rejected_command(event.get("deadline_timing"))
                     raise ValueError(event.get("reason") or "preview_bridge_overflow_or_fault")
                 else:
                     raise ValueError("preview_bridge_overflow_or_fault")
@@ -697,6 +710,9 @@ class TeleopPreviewCard:
         else:
             with self.lock:
                 if self.pipeline is pipeline and self.error != "arm_stop_unconfirmed":
+                    # Recording faults have no Replay object to retain the receipt.
+                    if executor and not executor.bus.offline:
+                        self._fault_receipt = (executor.bus.fault, executor.bus.last_stop)
                     self.pipeline = self.bridge = self.executor = self.thread = None
 
     def stop(self):
@@ -743,6 +759,7 @@ class TeleopPreviewCard:
             if replay and bus:
                 replay["released"] = bus.owner is None
                 output_active = bus.transmitted
+            output_fault, last_stop = (bus.fault, bus.last_stop) if bus else self._fault_receipt
             capture = self.executor.capture if self.executor else None
             tool = self.get_tool()
             return {"state": "error" if self.error else "ready" if self.running else "idle",
@@ -752,7 +769,7 @@ class TeleopPreviewCard:
                     "motion_player_stopped": obs.motion_player_stopped if obs else None,
                     "input_fresh": self._input_fresh(), "feedback_fresh": fresh, "control_ready": ready,
                     "recording": capture.status() if capture else None,
-                    "output_fault": bus.fault if bus else None, "last_stop": bus.last_stop if bus else None,
+                    "output_fault": output_fault, "last_stop": last_stop,
                     "last_recording": self.last_recording, "replay": replay,
                     "first_rejection": self.first_rejection,
                     "last_accepted_result": self.last_accepted_result,

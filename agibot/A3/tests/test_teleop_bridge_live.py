@@ -2,6 +2,7 @@
 from collections import deque
 from contextlib import contextmanager
 import io
+from itertools import count
 import json
 from pathlib import Path
 import sys
@@ -27,6 +28,30 @@ def mode_event(stamp, status="RUNNING"):
 
 
 class LiveBridgeTest(unittest.TestCase):
+    def test_feedback_keeps_last_completed_wait_until_an_unsaturated_frame(self):
+        rate = bridge._ReferenceRate()
+        sampled = []
+        stamps = [0, 1_000_000, 10_500_000, 10_600_000, 21_000_000, 22_000_000]
+        with patch.object(bridge.time, "monotonic_ns", side_effect=stamps), \
+                patch.object(bridge.time, "sleep", side_effect=lambda _: sampled.append(rate.wait_ns)):
+            for q in (0., .005, .010):
+                rate.check([q], 30_000_000)
+            self.assertEqual(sampled, [0, 9_500_000])
+            self.assertEqual(rate.wait_ns, 10_400_000)
+            rate.check([.010], 30_000_000)
+            self.assertEqual(rate.wait_ns, 0)
+
+    def test_early_wake_does_not_admit_a_fast_frame(self):
+        rate = bridge._ReferenceRate()
+        with patch.object(bridge.time, "monotonic_ns", side_effect=[0, 100, 9_999_999]), \
+                patch.object(bridge.time, "sleep"):
+            rate.check([0.], 20_000_000)
+            with self.assertRaises(bridge._RateLimit) as error:
+                rate.check([.005], 20_000_000)
+        self.assertEqual(error.exception.stage, "early_wake")
+        self.assertEqual(error.exception.earliest_ns, 10_000_000)
+        self.assertEqual(rate.previous, (0, [0.]))
+
     def test_mdu_mode_and_probe_use_one_target_and_original_probe_time(self):
         host = "192.0.2.23"
         with patch.object(bridge, "HTTPConnection") as connection:
@@ -179,10 +204,10 @@ class LiveBridgeTest(unittest.TestCase):
                 patch.object(bridge, "subscribe_pnc_raw_monitor") as pnc, patch("sys.stdin", stream), \
                 patch.object(bridge, "decode_emergency", side_effect=lambda msg: msg), \
                 patch.object(bridge.threading, "Thread", thread), \
-                patch.object(bridge.time, "monotonic", side_effect=range(100)), \
-                patch.object(bridge.time, "monotonic_ns", return_value=100) as clock:
+                patch.object(bridge, "time", SimpleNamespace(monotonic=count().__next__,
+                             monotonic_ns=Mock(return_value=100), sleep=bridge.time.sleep)):
             self.pnc = pnc
-            yield clock
+            yield bridge.time.monotonic_ns
 
     def command(self, deadline=300):
         return {"kind": "arm_command", "names": JOINT_NAMES, "positions": [0.] * 14,
@@ -224,12 +249,17 @@ class LiveBridgeTest(unittest.TestCase):
                 self.assertEqual(self.events[0]["kind"], "fault")
 
     def test_normal_replay_rejects_frame_if_earliest_publish_is_at_deadline(self):
-        second = dict(self.command(10_000_100), positions=[.005] * 14)
+        second = dict(self.command(10_000_100), positions=[.005] * 14, submitted_ns=90)
         with self.arm_reader([self.command(), second]), patch.object(bridge.time, "sleep") as sleep:
             bridge.serve("robot_live", self.protocol)
             self.node.create_publisher.return_value.publish.assert_called_once()
             sleep.assert_not_called()
             self.assertIn("arm_command_rate_limit", self.events[0]["reason"])
+            self.assertEqual(self.events[0]["deadline_timing"], {
+                "stage": "deadline_conflict", "submitted_ns": 90, "deadline_ns": 10_000_100,
+                "read_ns": 100, "decoded_ns": 100, "checked_ns": 100, "earliest_ns": 10_000_100,
+                "previous_publish_ns": 100, "previous_return_ns": 100, "previous_wait_ns": 0,
+                "rate_limit_rad_s": .5})
 
     def test_feedback_reports_only_rate_wait_for_current_lease(self):
         for restart in (False, True):

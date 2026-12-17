@@ -235,6 +235,12 @@ class TeachingTests(TeachingFixture):
         self.assertEqual(set(schema["x-action-params"]), {"start", "info", "preview", "run", "stop", "import", "export"})
         page = self.call("ui")
         self.assertEqual(page["protocol"], schema["x-workbench"]["protocol"])
+        shared = Path(__file__).resolve().parents[3] / "common/skill_workbench/workbench.html"
+        self.assertEqual(page["html"], shared.read_text(encoding="utf-8"))
+        info = self.call("info")
+        self.assertIs(info["presentation"]["manage_recordings"], True)
+        self.assertIs(info["presentation"]["trial_speed"], True)
+        self.assertIs(info["execution_policy"]["supported"], False)
         self.assertIn('id="trial-speed"', page["html"])
         self.assertIn('id="delete-recording-btn"', page["html"])
         for action in ("name_recording", "delete_recording"):

@@ -104,6 +104,27 @@ class ReplayTempoTest(ReplayFixture):
         self.assertLessEqual(rate.peak, .5)
         self.assertLess(max(lags), 10_000_000)
 
+    def test_sustained_tracking_with_feedback_sampled_during_each_wait(self):
+        from agibot.A3.teleop_executor import reference_step_seconds
+        rate = teleop_bridge._ReferenceRate()
+        now, tick = self.now + 3_000_000, 10_000_000
+        def sleep(seconds):
+            nonlocal now
+            # The ROS snapshot thread runs while the writer is asleep.
+            self.bus.rate_wait_ns = rate.wait_ns
+            now += round(seconds * 1e9) + 480_000
+        q = 0.
+        with patch.object(teleop_bridge.time, "monotonic_ns", side_effect=lambda: now), \
+                patch.object(teleop_bridge.time, "sleep", side_effect=sleep):
+            rate.check([q], self.now + 256_000_000)
+            for i in range(1000):
+                self.now += tick
+                now = max(now, self.now + 100_000)
+                q += (.5 if i % 200 < 100 else -.5) * reference_step_seconds(tick, self.bus)
+                rate.check([q], self.now + 256_000_000)
+                self.assertLess(now - self.now, tick)
+        self.assertLessEqual(rate.peak, .5)
+
     def test_double_speed_resamples_straight_lines_but_preserves_reversals_and_corners(self):
         # The straight path reaches 2 rad/s. A small third-axis motion must not hide a corner.
         straight = [pose(.005 * i, -.01 * i) for i in range(11)]

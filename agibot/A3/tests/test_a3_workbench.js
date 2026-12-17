@@ -1,17 +1,20 @@
 // node --test agibot/A3/tests/test_a3_workbench.js
-// Exercise the A3 page through its message port. No SDK or network.
+// Exercise the shared page through its message port. No SDK or network.
 const {test} = require('node:test');
 const assert = require('node:assert/strict');
 const path = require('node:path');
 const html = require('node:fs').readFileSync(
-  path.resolve(__dirname, '../skill_workbench/workbench.html'), 'utf8');
+  path.resolve(__dirname, '../../../common/skill_workbench/workbench.html'), 'utf8');
 
-async function importedDraft() {
+const a3 = {session_start:'controller', manage_recordings:true, trial_speed:true};
+const metadata = {name:'技能', conditions:'路径畅通'};
+
+async function workbench(presentation, {imported=false, automatic=false}={}) {
   const elements = {};
   const element = () => ({
-    classList: {add(){}, remove(){}, toggle(){}}, options: [{}], value: '',
+    classList: {add(){}, remove(){}, toggle(){}}, options: [{}], value: '', dataset:{},
     get valueAsNumber() { return Number(this.value); },
-    append(){}, focus(){}, setAttribute(){}, replaceChildren(){},
+    append(){}, focus(){}, select(){}, setAttribute(){}, replaceChildren(...items){ this.options=items; },
   });
   for (const [tag, id] of html.matchAll(/<[^<>]*\bid="([^"]+)"[^<>]*>/g)) {
     elements[id] = Object.assign(element(), {
@@ -20,49 +23,163 @@ async function importedDraft() {
   }
   const document = {
     getElementById: id => elements[id], querySelectorAll: () => [], querySelector: element,
-    createElementNS: element, addEventListener(){},
+    createElementNS: element, createElement: element, createTextNode: String, addEventListener(){},
   };
   const parent = {}, window = {scrollTo(){}, addEventListener(name, fn){ this[name] = fn; }};
+  let poll;
   require('node:vm').runInNewContext(html.match(/<script>([\s\S]*?)<\/script>/)[1], {
-    parent, window, document, clearTimeout(){}, setTimeout(){},
+    parent, window, document, clearTimeout(){}, setTimeout(fn, ms){ if (ms===1000) poll=fn; },
+    Option: class { constructor(text, value){ Object.assign(this, {text, value}); } },
   });
-  const recording = {filename:'file', duration_seconds:1};
-  const draft = {id:'draft', recording, imported:{metadata:{name:'技能',conditions:'路径畅通'}}};
-  const info = {draft, busy:false, presentation:{manage_recordings:true},
-                execution_policy:{supported:false}};
+  const recording = {filename:'clip.json', duration_seconds:1, complete:true};
+  const info = {draft:imported ? {id:'imported', recording, imported:{metadata}} : {},
+                busy:false, can_record:true, presentation, execution_policy:{supported:automatic}};
+  let sequence = 0;
+  function respond(method, args) {
+    if (method==='context') return {};
+    if (method==='save') {
+      info.saved = {name:args.name, conditions:args.conditions};
+      return {asset_id:info.draft.id};
+    }
+    const draft = info.draft;
+    switch (args.action) {
+      case 'info': return info;
+      case 'check': return {ready:true, checks:[{id:'feedback', label:'反馈', ok:true}]};
+      case 'new':
+        info.saved = null;
+        info.draft = {id:'draft-'+(++sequence)};
+        return info.draft;
+      case 'record':
+        draft.teleop_id = 'session';
+        info.recording = {recording:true};
+        return {};
+      case 'finish':
+        info.recording = draft.recording = {...recording};
+        info.recordings = [draft.recording];
+        return draft.recording;
+      case 'name_recording':
+        return Object.assign(draft.recording, {name:args.name, filename:args.name+'-clip.json'});
+      case 'inspect': return {recording:draft.recording, start:{can_trial:true}};
+      case 'begin': return {preview_id:'begin-token'};
+      case 'trial':
+        if (args.execute) draft.trial = {action_id:'trial', status:'completed'};
+        // A recording can cap the actual speed below the requested speed.
+        if (args.speed_scale===undefined) return {preview_id:'token'};
+        return {preview_id:'token', requested_speed_scale:args.speed_scale, speed_scale:Math.min(1.5, args.speed_scale)};
+      default: throw new Error('Unexpected action: '+args.action);
+    }
+  }
   const calls = [];
   const port = {postMessage({id, method, args}) {
-    calls.push({method, args});
-    let result = {};
-    if (args?.action === 'info') result = info;
-    if (args?.action === 'inspect') result = {recording, start:{can_trial:true}};
-    if (args?.action === 'trial') {
-      result = {preview_id:'token', requested_speed_scale:args.speed_scale, speed_scale:args.speed_scale};
-      if (args.execute) draft.trial = {action_id:'trial', status:'completed'};
-    }
+    calls.push(structuredClone({method, args}));
+    const result = respond(method, args);
     port.onmessage({data:{id, result:structuredClone(result)}});
   }};
   await window.message({source:parent, data:{protocol:'motus.workbench/1'}, ports:[port]});
-  return {el:elements, calls};
+  const sent = action => calls.filter(c => (c.method==='call' ? c.args.action : c.method)===action).map(c => c.args);
+  async function click(id) {
+    assert.ok(!elements[id].hidden && !elements[id].disabled, id+' unavailable');
+    await elements[id].onclick();
+    assert.ok(elements.error.hidden, elements.error.textContent);
+  }
+  function check(id) {
+    assert.ok(!elements[id].disabled, id+' disabled');
+    elements[id].checked = true;
+    elements[id].onchange({target:elements[id]});
+  }
+  return {el:elements, sent, click, check, poll:()=>poll()};
 }
 
-test('A3 confirms imported trials at the selected speed and saves without auto-execution', async () => {
-  const {el, calls} = await importedDraft();
-  assert.equal(el['trial-speed'].hidden, false);
-  assert.equal(el['delete-recording-btn'].hidden, false);
-  assert.equal(el['import-auto-execute'], undefined);
-  assert.equal(el['trial-btn'].disabled, false);
-  el['speed-scale'].value = '2';
-  await el['trial-btn'].onclick();
-  const trial = calls.filter(c => c.args?.action === 'trial').map(c => c.args);
-  assert.deepEqual(trial.map(a => a.execute), [false, true]);
-  assert.equal(trial[1].preview_id, 'token');
-  assert.equal(trial[1].take_control, true);
-  assert.equal(trial[1].workspace_clear, true);
-  for (const args of trial) assert.equal(args.speed_scale, 2);
-  assert.equal(el['import-enable-btn'].disabled, false);
-  await el['import-enable-btn'].onclick();
-  const save = calls.find(c => c.method === 'save').args;
-  assert.equal(save.auto_execute, undefined);
-  assert.equal(save.effect_confirmed, true);
+function assertTrial(sent, draft_id, speed_scale) {
+  const args = {action:'trial', draft_id};
+  if (speed_scale!==undefined) args.speed_scale = speed_scale;
+  assert.deepEqual(sent('trial'), [{...args, execute:false},
+    {...args, execute:true, preview_id:'token', workspace_clear:true, take_control:true}]);
+}
+
+for (const [model, presentation, automatic] of [
+  ['A3', a3, false], ['G1', {session_start:'controller'}, true], ['Kuavo', {session_start:'controller'}, false],
+]) {
+  const managed = presentation.manage_recordings===true;
+  const speed = presentation.trial_speed===true;
+
+  test(model+' imported draft needs a local trial and preserves its execution policy', async () => {
+    const {el, sent, click, check} = await workbench(presentation, {imported:true, automatic});
+    assert.equal(el['import-enable-btn'].disabled, true);
+    for (const id of ['import-auto-row','import-auto-hint','save-auto-row']) assert.equal(el[id].hidden, !automatic);
+    assert.equal(el['import-auto-execute'].checked, false);
+    if (automatic) check('import-auto-execute');
+    if (speed) el['speed-scale'].value = '2';
+    await click('trial-btn');
+    assertTrial(sent, 'imported', speed ? 2 : undefined);
+    await click('import-enable-btn');
+    assert.deepEqual(sent('save'), [{draft_id:'imported', effect_confirmed:true, ...metadata,
+      ...(automatic ? {auto_execute:true} : {})}]);
+    assert.equal(el['saved-asset-id'].value, 'imported');
+  });
+
+  test(model+' recording, preview, confirmed playback and save', async () => {
+    const {el, sent, click, check, poll} = await workbench(presentation, {automatic});
+    for (const id of ['check-btn','next-btn','record-btn','finish-btn']) await click(id);
+    assert.equal(el['begin-btn'].hidden, true);
+    assert.equal(el.review.hidden, false);
+    assert.equal(el['trial-speed'].hidden, !speed);
+    for (const id of ['recording-name-dialog','delete-recording-btn','rename-recording-btn'])
+      assert.equal(el[id].hidden, !managed, id);
+    if (managed) {
+      await click('recording-name-cancel');
+      await click('rename-recording-btn');
+      el['recording-name'].value = '抬右臂';
+      await click('recording-name-save');
+      assert.equal(el['recording-name-dialog'].hidden, true);
+      assert.equal(el['recording-title'].textContent, '抬右臂');
+    }
+    assert.equal(sent('name_recording').length, managed ? 1 : 0);
+    assert.deepEqual(sent('delete_recording'), []);
+    await click('trial-btn');
+    assert.deepEqual(sent('trial').map(a => a.execute), [false]);
+    assert.equal(el.confirm.hidden, false);
+    assert.equal(el['confirm-speed'].hidden, !speed);
+    assert.equal(el['confirm-go'].disabled, true);
+    check('confirm-control');
+    await click('confirm-go');
+    assertTrial(sent, 'draft-1', speed ? 1 : undefined);
+    assert.equal(el['to-save-btn'].disabled, true);
+    check('effect');
+    await click('to-save-btn');
+    el['skill-name'].value = metadata.name;
+    el['skill-conditions'].value = metadata.conditions;
+    if (automatic) check('save-auto-execute');
+    await click('save-btn');
+    assert.deepEqual(sent('save'), [{draft_id:'draft-1', effect_confirmed:true, ...metadata,
+      ...(automatic ? {auto_execute:true} : {})}]);
+    assert.equal(el['confirmation-result'].hidden, false);
+    assert.equal(el['saved-asset-id'].value, 'draft-1');
+    assert.equal(el['recording-file'].hidden, !managed);
+    assert.equal(el['new-skill-btn'].hidden, !managed);
+    if (managed) {
+      assert.equal(el['recording-filename'].textContent, '抬右臂-clip.json');
+      await click('back-btn');
+      await poll();
+      assert.equal(el.review.hidden, false);
+      await click('to-save-btn');
+      await click('new-skill-btn');
+      assert.equal(el.prepare.hidden, false);
+      assert.equal(el['recording-file'].hidden, true);
+      for (const id of ['check-btn','next-btn','record-btn']) await click(id);
+      assert.deepEqual(sent('record').map(a=>a.draft_id), ['draft-1','draft-2']);
+    }
+  });
+}
+
+test('default workbench requires confirmation before starting teleop', async () => {
+  const {el, sent, click, check} = await workbench({});
+  for (const id of ['check-btn','next-btn','begin-btn']) await click(id);
+  assert.deepEqual(sent('begin'), [{action:'begin', draft_id:'draft-1', execute:false}]);
+  assert.equal(el.confirm.hidden, false);
+  assert.equal(el['confirm-go'].disabled, true);
+  check('confirm-control');
+  await click('confirm-go');
+  assert.deepEqual(sent('begin')[1], {action:'begin', draft_id:'draft-1', execute:true,
+    preview_id:'begin-token', workspace_clear:true, take_control:true});
 });

@@ -3,7 +3,6 @@
 import json
 import math
 import os
-from pathlib import Path
 import re
 import secrets
 import stat
@@ -11,7 +10,7 @@ import threading
 import time
 
 from common.skill_workbench import TeachingPlugin
-from common.skill_workbench.service import ASSET_SCHEMA, PROTOCOL
+from common.skill_workbench.service import ASSET_SCHEMA
 from .teleop_replay import COMPLETION_TIMEOUT, MAX_SPEED_SCALE, MIN_SPEED_SCALE, validate_speed_scale
 
 
@@ -35,11 +34,13 @@ class A3TeachingAdapter:
         "joint_groups": [{"label": "左臂", "count": 7}, {"label": "右臂", "count": 7}],
         "grippers": False,
         "manage_recordings": True,
+        "trial_speed": True,
         "recording_label": "双臂 · 14 关节",
         "prepare_hint": "先连接 PICO 与 teleop_control 并启动画布项目，再检查本体反馈和运控状态。",
         "next_hint": "松开双握把，长按 X+A 一秒确认基准，松键后开始录制。",
         "record_hint": "松握暂停，双松后可长按 X+A 重新标定。松键再双握续录。单段 10 分钟，暂停不计时。",
         "trial_hint": "双臂先低速移至起点，再按预设倍速回放。请确认全程路径畅通。",
+        "trial_running_hint": "回放期间暂停手柄控制和头显遥操状态更新。请观察真机，必要时停止动作。",
         "conditions_placeholder": "例如：物体位置与示教时一致，双臂移至起点和回放的路径畅通。",
     }
     replay_instruction = ("先在画布启动 A3 遥操。执行时双臂先低速移动到录制起点，再回放轨迹。"
@@ -531,10 +532,6 @@ class A3TeachingPlugin(TeachingPlugin):
         # 画布切换动作后可能仍带有隐藏的倍速字段。
         if "speed_scale" in args and action not in ("preview", "run", "trial"):
             args = {key: value for key, value in args.items() if key != "speed_scale"}
-        if action == "ui":
-            self._validate(action, args)
-            page = Path(__file__).with_name("skill_workbench") / "workbench.html"
-            return {"protocol": PROTOCOL, "html": page.read_text(encoding="utf-8")}
         if action in ("new", "draft_open", "import"):
             with self.lock:
                 if action == "new" and "draft_id" in args:

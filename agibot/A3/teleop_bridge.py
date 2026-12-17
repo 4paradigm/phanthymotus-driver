@@ -425,6 +425,14 @@ class _ExpiredCommand(ValueError):
         self.checked_ns = checked_ns
 
 
+class _RateLimit(ValueError):
+    def __init__(self, stage, checked_ns, earliest_ns):
+        super().__init__("arm_command_rate_limit")
+        self.stage = stage
+        self.checked_ns = checked_ns
+        self.earliest_ns = earliest_ns
+
+
 def _check_arm_deadline(deadline_ns):
     if type(deadline_ns) is not int:
         raise ValueError("arm_command_expired")
@@ -446,26 +454,29 @@ class _ReferenceRate:
                 or rate_limit_rad_s not in (START_SPEED_RAD_S, TRACKING_SPEED_RAD_S, ARM_REFERENCE_LIMIT_RAD_S)):
             raise ValueError("invalid_arm_rate_limit")
         now = _check_arm_deadline(deadline_ns)
-        self.wait_ns = 0
+        # The feedback thread samples while the reader sleeps. Keep the last
+        # completed wait visible until this frame has passed the rate check.
+        wait_ns = 0
         if self.previous is not None:
             stamp, prior = self.previous
             delta = max(abs(p - q) for p, q in zip(positions, prior))
             if delta:
                 earliest = stamp + math.ceil(delta * 1e9 / rate_limit_rad_s)
                 if earliest >= deadline_ns:
-                    raise ValueError("arm_command_rate_limit")
+                    raise _RateLimit("deadline_conflict", now, earliest)
                 if now < earliest:
                     started = now
                     time.sleep((earliest - now) / 1e9)
                     now = _check_arm_deadline(deadline_ns)
-                    self.wait_ns = now - started
+                    wait_ns = now - started
                     if now < earliest:
-                        raise ValueError("arm_command_rate_limit")
+                        raise _RateLimit("early_wake", now, earliest)
                 speed = delta * 1e9 / (now - stamp)
             else:
                 speed = 0.
             self.peak = max(self.peak or 0., speed)
         self.previous = now, positions
+        self.wait_ns = wait_ns
         return now
 
 
@@ -720,12 +731,15 @@ def serve(role, protocol):
                         expired = isinstance(exc, _ExpiredCommand)
                         write_error = write_error or ("arm_command_expired" if expired else "arm_command_write_failed")
                         fault = {"kind": "fault", "reason": "arm_command_write_failed: "+str(exc)}
-                        if expired:
+                        if expired or isinstance(exc, _RateLimit):
                             fault["deadline_timing"] = {
                                 "stage": "after_decode" if decoded_ns is None else "before_publish",
                                 "submitted_ns": cmd.get("submitted_ns"), "deadline_ns": arm_deadline,
                                 "read_ns": read_ns, "decoded_ns": decoded_ns, "checked_ns": exc.checked_ns,
                                 "previous_publish_ns": previous_publish_ns, "previous_return_ns": previous_return_ns}
+                            if isinstance(exc, _RateLimit):
+                                fault["deadline_timing"].update(stage=exc.stage, earliest_ns=exc.earliest_ns,
+                                    previous_wait_ns=rate.wait_ns, rate_limit_rad_s=arm_limit)
                         emit(fault)
             threading.Thread(target=arm_reader, daemon=True).start()
     emit({"kind": "ready"})

@@ -267,6 +267,39 @@ class LiveTeleopCardTests(unittest.TestCase):
         self.assertIsNone(self.card.executor.bus.owner)
         return status
 
+    def test_rate_fault_stops_recording_and_retains_publish_window(self):
+        self._start_live(grip=True)
+        mapping = self.card.info()["session"]["mapping_epoch"]
+        self.card.dispatch("record_start", {"expected_mapping": mapping})
+        self.card.pipeline.future.result(timeout=2)
+        self._live_tick(count=3)
+        count = len(self.published)
+        self.assertGreater(count, 0)
+        now = self.input.now
+        timing = {"stage": "deadline_conflict", "checked_ns": now, "submitted_ns": now - 8_000_000,
+                  "deadline_ns": now + 1_000_000, "earliest_ns": now + 2_000_000,
+                  "previous_wait_ns": 9_500_000, "rate_limit_rad_s": .5}
+        self.card.bridge.events.append({"kind": "fault", "deadline_timing": dict(timing, positions=[1]),
+                                        "reason": "arm_command_write_failed: arm_command_rate_limit"})
+        self.card.bridge.stop_arm_output = lambda: {"confirmed": True, "write_error": "arm_command_write_failed"}
+        with patch.object(self.card.cancel, "wait", side_effect=[False, True]):
+            self.card._run()
+        info = self.card.info()
+        self.assertFalse(info["output_active"])
+        self.assertTrue(info["last_stop"]["confirmed"])
+        self.assertEqual(info["last_stop"]["write_error"], "arm_command_write_failed")
+        self.assertEqual(info["output_fault"], "arm_command_write_failed")
+        self.assertEqual(info["last_recording"]["reason"], "preview_fault")
+        self.assertTrue(info["last_recording"]["complete"])
+        self.assertEqual(len(self.published), count)
+        events = info["timing_trace"]["first_fault"]["events"]
+        rejected, = [e for e in events if e["kind"] == "arm_command_rate_limit"]
+        self.assertEqual({k: rejected[k] for k in timing}, timing)
+        self.assertNotIn("positions", rejected)
+        self._start_live()
+        self.assertIsNone(self.card.info()["last_stop"])
+        self.assertIsNone(self.card.info()["output_fault"])
+
     def test_child_expiry_stops_replay_and_retains_timing_and_cut_receipt(self):
         self._start_live()
         self.input.now += 1_100_000_000
