@@ -1,21 +1,23 @@
 # M20 Pro Hikvision PTZ Control (`ptz`)
 
-Actuator card for bounded rotation, zoom, absolute positioning and explicit stop on the Lynx M20 Pro Hikvision gimbal over ISAPI (`PUT /ISAPI/PTZCtrl/channels/{channel}/continuous` and `/absolute`).
+Opt-in, safety-gated actuator card for the Lynx M20 Pro Hikvision/HIKMICRO ISAPI gimbal (`hikvision_client.py`, `ptz.py`). Standard M20 deployments never register `ptz`, and `config.yaml` defaults `ptz.enabled: false` with all safety gates disabled.
 
-## Safety contract
+## ISAPI endpoints and bounds
 
-- Lifecycle actions (`start`, `info`, `stop`) never initiate gimbal motion; `stop` cancels any active timed rotation and issues a zero-velocity stop if moving.
-- `rotate` always executes for a bounded duration (`0.1`–`5.0` s) and sends an explicit zero-velocity stop frame in `finally`.
-- If a trailing stop frame fails or times out, the card latches `stop_unconfirmed_lock` and blocks further `rotate`/`move_to` calls until `stop_ptz` is acknowledged.
-- Failed writes are never automatically retried. HTTP acknowledgement does not claim physical stop or arrival (`physical_stop_confirmed: false` / `physical_arrival_confirmed: false`).
+- **Relative pulses (`move`, `zoom`)**: `PUT /ISAPI/PTZCtrl/channels/{channel_id}/momentary` with `<PTZData>` (`pan`, `tilt`, `zoom` integers bounded by verified `speed_limit` in `[1, 20]`) and `<Momentary><duration>` (`100`–`1000` ms, default `200` ms), followed by a mandatory zero-velocity `PUT /ISAPI/PTZCtrl/channels/{channel_id}/continuous` in `finally`.
+- **Absolute targeting (`move_to`)**: Checks configured installation `absolute_limits` (`azimuth`, `elevation`, `absoluteZoom`) and live `GET /ISAPI/PTZCtrl/channels/{channel_id}/absoluteEx/capabilities`, sends `PUT /ISAPI/PTZCtrl/channels/{channel_id}/absoluteEx`, polls `GET /absoluteEx` within a synchronous 2.0 s deadline (under the 3 s ACP threshold) for target arrival within `0.1` native units, and always issues a trailing zero-velocity `/continuous` stop in `finally`.
+- **Explicit stop (`stopmotion`, `stop`)**: Signals `stop_event` immediately to wake any active pulse or poll, serializes behind the command lock (3 s timeout), and issues zero-velocity `/continuous`. Failed stops latch `stop_unconfirmed=true` and block all further motion until an explicit `stopmotion` / `stop` is acknowledged.
 
-## Configuration
+## Security and deployment
 
-Configure gimbal host, protocol/port, channel and credentials via the card's Canvas config gear (`config` action — all credential and private endpoint fields are marked sensitive) or `/opt/phanthy-motus/.env` (`M20_PTZ_HOST`, `M20_PTZ_SCHEME`, `M20_PTZ_PORT`, `M20_PTZ_CHANNEL`, `M20_PTZ_USERNAME`, `M20_PTZ_PASSWORD`, `M20_PTZ_TLS_CA_FILE`, `M20_PTZ_TLS_SERVER_NAME`, `M20_PTZ_ALLOW_INSECURE_TLS`, `M20_PTZ_CREDENTIAL_FILE`).
+- Mount operator-approved credentials (`/run/secrets/m20_hikvision.json`), device CA certificate (`/run/secrets/m20_hikvision_device_cert.pem`), and Pro driver config (`/run/secrets/m20_hikvision_driver.yaml`) read-only via `deploy/hikvision.override.yml` (`bind.create_host_path: false`).
+- Transport enforces Digest auth only, IPv4 device host, TLS verification against the configured `tls_server_name` + CA file (`DeviceHTTPSConnection`), no redirects, no environment proxies, bounded response sizes, DTD-free strict XML parsing, and `request_timeout_s` in `[0.1, 1.0]` s. Plain HTTP fails closed unless `allow_plain_http: true` is explicitly configured.
+- Motion requires all four deployment flags (`enabled`, `allow_control`, `exclusive_control_verified`, `installation_clearance_verified`), plus `momentary_verified` for `move`/`zoom` or `absolute_stop_verified` + `absolute_limits` for `move_to`, and per-call `confirm: true`.
 
-## Acceptance checks
+## Acceptance checks (on M20 Pro hardware)
 
-1. Deploy on M20 Pro with gimbal credentials configured. Confirm `info` returns `state: "ready"` without moving the gimbal.
-2. With clear clearance around the gimbal, select `rotate` with dropdowns (`direction="left"`, `speed="slow"`, `duration_s="0.5"`), then `"right"`, `"up"`, `"down"`. Confirm each move starts and stops automatically within the requested window.
-3. Execute `stop_ptz` and verify `stop_confirmed: true`.
-4. Test `move_to` with safe angles within the gimbal's mechanical range and verify against visual observation or `ptz_state`.
+1. Confirm `model_variant: standard` never registers `ptz`, and `model_variant: pro` with default `ptz.enabled: false` does not register `ptz`.
+2. Deploy on M20 Pro with `deploy/hikvision.override.yml` and verified secrets/limits. Confirm `info`, `start`, and idle `stop` emit zero HTTP writes.
+3. With verified mechanical clearance, run `move` (`pan=2, duration_ms=200, confirm=true`) and `zoom` (`zoom=1, duration_ms=200, confirm=true`). Confirm the gimbal stops automatically and returns `stop_acknowledged: true, physical_confirmed: false`.
+4. Issue `stopmotion` during a 1000 ms `move` or `move_to` and confirm immediate interruption and stop acknowledgement.
+5. Verify `move_to` rejects out-of-range targets without sending `PUT`, and confirms reported target within the 2 s window for small verified moves.

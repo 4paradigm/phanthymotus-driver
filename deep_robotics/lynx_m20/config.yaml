@@ -19,13 +19,23 @@ battery:
   enabled: true
   stale_after_s: 3.0
 ptz:
-  enabled: true
+  enabled: false
   host: "10.21.31.64"
   scheme: "https"
-  port: 443
-  channel: 1
-  timeout_s: 2.0
-  allow_insecure_tls: false
+  https_port: 443
+  tls_server_name: "f74c63dd8978f53f1d0e7766cc6c7a5d"
+  tls_ca_file: "/run/secrets/m20_hikvision_device_cert.pem"
+  allow_plain_http: false
+  credential_file: "/run/secrets/m20_hikvision.json"
+  channel_id: null
+  allow_control: false
+  exclusive_control_verified: false
+  momentary_verified: false
+  absolute_stop_verified: false
+  installation_clearance_verified: false
+  speed_limit: null
+  absolute_limits: {}
+  request_timeout_s: 0.5
 topics:
   battery: "/BATTERY_DATA"
   motion_info: "/MOTION_INFO"
