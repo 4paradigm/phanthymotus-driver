@@ -7,6 +7,11 @@ import numpy as np
 
 
 class RealSenseCapture:
+    """Keep RGB-D on the SDK's synchronous pipeline and its native clock settings.
+
+    Only the optional motion sensor uses a callback. Never request global time
+    on the video sensors: those settings also affect navigation and odometry.
+    """
     _NATIVE = ('hardware_clock', 'global_time')
     _ERRORS = (AttributeError, RuntimeError, TypeError, ValueError, OverflowError)
     _HISTORY, _MAX_GAP = 2., .25
@@ -15,8 +20,8 @@ class RealSenseCapture:
         self.rs, self.pipeline = rs, rs.pipeline()
         self._lock = threading.Lock()
         self._samples = deque(maxlen=1024)
-        self._queue = self._profile = self._rotation = None
-        self._clock, self._fallback = 'not_requested', 'gyro_unavailable'
+        self._sensor = self._profile = self._rotation = None
+        self._fallback = 'gyro_unavailable'
         self._clear_epoch()
         self.motion_status = self._status('not_started')
 
@@ -26,86 +31,70 @@ class RealSenseCapture:
 
     def _status(self, cause):
         return dict(imu_source='d435i' if self.gyro_enabled else 'none', imu_capture=cause,
-                    imu_domain=self._domain or 'unknown', imu_clock=self._clock)
-
-    def _config(self, gyro=False):
-        rs = self.rs
-        config = rs.config()
-        config.enable_stream(rs.stream.color, 640, 480, rs.format.bgr8, 30)
-        config.enable_stream(rs.stream.depth, 640, 480, rs.format.z16, 30)
-        if gyro:
-            config.enable_stream(rs.stream.gyro, rs.format.motion_xyz32f, 200)
-        return config
-
-    def _request_global_time(self):
-        try:
-            option = self.rs.option.global_time_enabled
-            sensors = self._profile.get_device().query_sensors()
-        except Exception:
-            return 'global_time_api_unavailable'
-        streams = self.rs.stream
-        relevant = (streams.color, streams.depth, streams.gyro)
-        outcomes = set()
-        for sensor in sensors:
-            try:
-                if not any(p.stream_type() in relevant for p in sensor.get_stream_profiles()):
-                    continue
-                if sensor.supports(option):
-                    sensor.set_option(option, 1.)
-                    outcomes.add('requested')
-                else:
-                    outcomes.add('unsupported')
-            except Exception:
-                outcomes.add('request_failed')
-        if 'requested' in outcomes and len(outcomes) > 1:
-            return 'global_time_partial'
-        if 'request_failed' in outcomes:
-            return 'global_time_request_failed'
-        return 'global_time_' + next(iter(outcomes), 'sensors_unavailable')
+                    imu_domain=self._domain or 'unknown', imu_clock='sdk_default')
 
     def start(self):
-        if self._profile is not None:
-            return self._profile
-        self._fallback = 'gyro_start_failed'
+        if self._profile is None:
+            rs = self.rs
+            config = rs.config()
+            config.enable_stream(rs.stream.color, 640, 480, rs.format.bgr8, 30)
+            config.enable_stream(rs.stream.depth, 640, 480, rs.format.z16, 30)
+            self._profile = self.pipeline.start(config)
+        return self._profile
+
+    def set_gyro(self, enabled):
+        if not enabled:
+            self._stop_gyro()
+            return
+        if self._sensor is not None:
+            return
+        rs = self.rs
+        self._fallback = 'gyro_unavailable'
         try:
-            self._queue = self.rs.frame_queue(1, keep_frames=True)
-            self._profile = self.pipeline.start(self._config(gyro=True), self._on_frame)
+            device = self._profile.get_device()
+            sensor, gyro = next((s, p) for s in device.query_sensors() for p in s.get_stream_profiles()
+                                if p.stream_type() == rs.stream.gyro and p.fps() == 200
+                                and p.format() == rs.format.motion_xyz32f)
             self._fallback = 'gyro_extrinsics_failed'
-            gyro = self._profile.get_stream(self.rs.stream.gyro)
-            color = self._profile.get_stream(self.rs.stream.color)
+            color = self._profile.get_stream(rs.stream.color)
             # The SDK returns a column-major rotation from gyro to RGB axes.
             rot = np.asarray(gyro.get_extrinsics_to(color).rotation, float).reshape(3, 3).T
             if (not np.allclose(rot @ rot.T, np.eye(3), atol=.02, rtol=0)
                     or abs(np.linalg.det(rot)-1) > .02):
                 raise ValueError('invalid gyro extrinsics')
-            self._clock = self._request_global_time()
+            self._fallback = 'gyro_start_failed'
+            sensor.open(gyro)
+            self._sensor = sensor
+            sensor.start(self._on_frame)
             with self._lock:
                 self._rotation = rot
                 self.motion_status = self._status('gyro_pending')
         except Exception:
-            # A failed optional gyro must leave the original video path usable.
-            self._queue = self._profile = None
-            try:
-                self.pipeline.stop()
-            except Exception:
-                pass
+            self._stop_gyro()
             self.motion_status = self._status(self._fallback)
-            self._profile = self.pipeline.start(self._config())
-        return self._profile
 
-    def stop(self):
+    def _stop_gyro(self):
         with self._lock:
-            self._queue = self._rotation = None
+            sensor, self._sensor = self._sensor, None
+            self._rotation = None
             self._clear_epoch()
             self.motion_status = self._status('stopped')
+        # stop() may wait for a callback that needs the lock.
+        if sensor is not None:
+            for release in (sensor.stop, sensor.close):
+                try:
+                    release()
+                except RuntimeError:
+                    pass
+
+    def stop_video(self):
+        """The capture loop owns video. The preview worker owns the gyro."""
         if self._profile is not None:
             self._profile = None
             self.pipeline.stop()
 
     def wait_for_frames(self, timeout_ms=1000):
-        if self._queue is None:
-            return self.pipeline.wait_for_frames(timeout_ms=timeout_ms)
-        return self._queue.wait_for_frame(timeout_ms).as_frameset()
+        return self.pipeline.wait_for_frames(timeout_ms=timeout_ms)
 
     def _clear_samples(self):
         self._samples.clear()
@@ -125,11 +114,6 @@ class RealSenseCapture:
 
     def _on_frame(self, frame):
         try:
-            if frame.is_frameset():
-                queue = self._queue
-                if queue is not None:
-                    queue.enqueue(frame)
-                return
             if not frame.is_motion_frame() or frame.get_profile().stream_type() != self.rs.stream.gyro:
                 return
             stamp, domain = self._time(frame)

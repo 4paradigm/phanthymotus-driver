@@ -185,10 +185,10 @@ sudo systemctl start noetix-video-capture.service
 
 ## `camera_preview` 预览防抖
 
-在画布中打开 `camera_preview` 的“查看数据流”，可观看 640×480 JPEG 预览（`/<namespace>/camera/preview`）。
-在 `camera` 卡片设置里打开“预览防抖”（`stabilize`，默认关闭），保存后生效。首次运动时四边各裁约 6%，停稳后保持视野。
+在 `camera` 卡片设置中打开“预览防抖”（`stabilize`，默认关闭）并保存，再到 `camera_preview` 查看 640×480 JPEG 预览。
+关闭后停止发布 `/<namespace>/camera/preview`，原始画面仍可在 `camera` 查看。首次运动时四边各裁约 6%，停稳后保持视野。
 
-预览沿用彩色帧的采集时间。防抖结合背景光流、深度和 D435i 陀螺仪，惯性数据不可用时自动回退到视觉。
+预览沿用彩色帧的采集时间。防抖结合背景光流、深度和 D435i 陀螺仪，陀螺仪不可用或时钟不匹配时自动回退到视觉。
 打开 `info` 查看 `stabilization`，`imu_frame=used` 表示本帧使用了陀螺仪，`crop_limited=true` 表示补偿受裁剪范围限制。
 预览处理跟不上时会跳帧，可查看 `preview_fps` 和 `preview_dropped_frames`。
 

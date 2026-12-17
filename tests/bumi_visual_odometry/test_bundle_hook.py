@@ -31,7 +31,7 @@ def _load_device(monkeypatch):
 def capture(monkeypatch):
     device = _load_device(monkeypatch)
     state = NS(iterations=0, frame_limit=1, published={}, stopped=False, raw_seen=[],
-               aligned=False, spin_calls=0, sync=False, done=Event())
+               aligned=False, spin_calls=0, sync=False, done=Event(), gyro=[])
     raw = state.raw = NS(color=b'BGR', depth=b'\x01\x00\x02\x00')
     monkeypatch.setattr(device.time, 'time_ns', lambda: 2_000_000_000 + 33_000_000*state.iterations)
 
@@ -45,7 +45,7 @@ def capture(monkeypatch):
         def submit(self, *args, **kwargs):
             state.done.clear()
             super().submit(*args, **kwargs)
-            if state.sync:
+            if state.sync and self._enabled:
                 assert state.done.wait(2)
 
     monkeypatch.setattr(device, '_CameraPreviewWorker', PreviewWorker)
@@ -61,7 +61,7 @@ def capture(monkeypatch):
                   get_depth_frame=lambda: frame(raw.depth, getattr(state, 'depth_ms', ms)))
 
     class RealSenseCapture:
-        gyro_enabled = True
+        gyro_enabled = False
         motion_status = {'imu_source': 'd435i'}
 
         def __init__(self, rs):
@@ -69,6 +69,11 @@ def capture(monkeypatch):
 
         def start(self):
             pass
+
+        def set_gyro(self, enabled):
+            self.gyro_enabled = enabled
+            state.gyro.append(enabled)
+            state.checkpoint('gyro')
 
         def motion_for(self, color):
             self.visual_stamp = color.get_timestamp()/1000
@@ -89,7 +94,7 @@ def capture(monkeypatch):
             state.source = frames()
             return state.source
 
-        def stop(self):
+        def stop_video(self):
             state.stopped = True
 
     def align(source):
@@ -204,6 +209,25 @@ def preview(capture, monkeypatch):
     return device, state
 
 
+def test_default_preview_is_silent(preview, capsys):
+    device, state = preview
+    state.sync, state.frame_limit = True, 6
+    device._camera_subprocess('robot')
+    assert len(state.raw_seen) == 6
+    assert all(len(state.published['/robot/camera/'+s]) == 6 for s in ('color', 'depth'))
+    assert not state.gyro and not state.seen and not state.published['/robot/camera/preview']
+    assert 'STABILIZATION' not in capsys.readouterr().out
+
+
+def test_missing_rgb_does_not_spam_waiting_status(preview, monkeypatch, capsys):
+    device, state = preview
+    state.sync, state.frame_limit, state.raw.color = True, 6, None
+    monkeypatch.setattr(device.time, 'monotonic', lambda: float(state.iterations))
+    device._camera_subprocess('robot', True)
+    assert len(state.published['/robot/camera/depth']) == 6
+    assert capsys.readouterr().out.count('STABILIZATION') == 1
+
+
 def test_preview_switch_capture_time_and_raw_geometry(preview):
     device, state = preview
     state.frame_limit = 4
@@ -212,20 +236,20 @@ def test_preview_switch_capture_time_and_raw_geometry(preview):
     state.before_frame = lambda: setattr(state, 'depth_ms', 995.+33*state.iterations)
     device._camera_subprocess('robot', False, {'imu_time_offset_s': .01})
     color, depth, images = (state.published['/robot/camera/'+s] for s in ('color', 'depth', 'preview'))
-    assert [bytes(m.data) for m in images] == [b'BGR', b'stable']*2
+    assert [bytes(m.data) for m in images] == [b'stable']*2
     assert [bytes(m.data) for m in color] == [b'BGR']*4
     assert all(zlib.decompress(m.data) == state.raw.depth for m in depth)
     assert len(state.raw_seen) == 4 and state.config == (600., .01) and state.packets == [2, 4]
     assert all(abs(rgb-imu-.008) < 1e-9 for rgb, imu, _ in state.seen)
-    for c, d, p in zip(color, depth, images):
-        assert c.header.stamp == p.header.stamp
+    assert [p.header.stamp for p in images] == [c.header.stamp for c in color[1::2]]
+    for c, d in zip(color, depth):
         assert c.header.stamp.nanosec-d.header.stamp.nanosec == 5_000_000
         assert c.header.frame_id == d.header.frame_id == 'robot_rgb_optical'
     assert images[1].header.frame_id == 'robot_rgb_optical_stabilized'
 
 
-@pytest.mark.parametrize('stage', ['stabilize', 'encode', 'publish'])
-@pytest.mark.parametrize('fail', [False, True])
+@pytest.mark.parametrize('stage,fail', [('gyro', False)] + [
+    (stage, fail) for stage in ('stabilize', 'encode', 'publish') for fail in (False, True)])
 def test_slow_or_failed_preview_does_not_block_rgb_depth_or_odometry(preview, stage, fail, capsys):
     device, state = preview
     entered, release, captured = Event(), Event(), Event()
@@ -261,6 +285,27 @@ def test_slow_or_failed_preview_does_not_block_rgb_depth_or_odometry(preview, st
         assert 'preview fault' in capsys.readouterr().out
 
 
+def test_video_closes_even_if_preview_publication_is_blocked(preview):
+    device, state = preview
+    entered, release, closed = Event(), Event(), Event()
+
+    def checkpoint(stage):
+        if stage == 'publish':
+            entered.set()
+            release.wait(4)
+        elif stage == 'gyro' and not state.gyro[-1]:
+            closed.set()
+
+    state.checkpoint = checkpoint
+    state.before_frame = lambda: entered.wait(2) if state.iterations == 2 else None
+    try:
+        device._camera_subprocess('robot', True)
+        assert entered.is_set() and state.stopped and not closed.is_set()
+    finally:
+        release.set()
+    assert closed.wait(2) and state.gyro == [True, False]
+
+
 def test_preview_rejects_duplicate_rgb_and_falls_back_on_bad_depth(preview):
     device, state = preview
     state.sync, state.frame_limit = True, 4
@@ -281,6 +326,8 @@ def test_preview_config_and_geometry(capture):
     device, _ = capture
     plugin = device.CameraPlugin({}, 'robot', NS(add_node=lambda node: None))
     tools = {tool['name']: tool for tool in plugin.get_tools()}
+    assert plugin.dispatch('config', {'_tool_name': 'camera_preview'})['state'] == 'configured'
+    assert plugin.dispatch('config', {'_tool_name': 'camera_preview', 'stabilize': True})['state'] == 'error'
     assert tools['camera']['configSchema']['properties']['stabilize']['default'] is False
     assert 'configSchema' not in tools['camera_preview'] and 'configSchema' not in tools['depth']
     for enabled in (True, False):
@@ -288,11 +335,21 @@ def test_preview_config_and_geometry(capture):
         assert plugin._frame_node.published[-1].data is enabled
         for name in ('camera', 'depth', 'camera_preview'):
             info = plugin.dispatch('info', {'_tool_name': name})
+            if name != 'depth':
+                assert info['stabilization']['mode'] == ('waiting' if enabled else 'off')
             assert info['topic_out'] == tools[name]['topic_out']
             vendor = info['camera_info'][0]['vendor']
             assert ('body_mount' in vendor) == (name != 'camera_preview')
             assert vendor['timestamp_semantics'] == 'source_capture_mapped'
     assert plugin.dispatch('config', {'stabilize': 'false'})['state'] == 'error'
+
+
+@pytest.mark.parametrize('options', [{'typo': 0}, {'imu_time_offset_s': float('nan')}, [], {'imu_time_offset_s': 2}])
+def test_invalid_preview_options_are_reported_at_startup(capture, capsys, options):
+    device, _ = capture
+    plugin = device.CameraPlugin({'stabilization': options}, 'robot', NS(add_node=lambda node: None))
+    assert 'invalid camera.stabilization' in capsys.readouterr().out
+    assert plugin._stabilization_config == {'imu_time_offset_s': 0.}
 
 
 @pytest.mark.parametrize('rate', [None, '5', '0', '-5', 'nan', 'inf', 'not-a-number', ''])

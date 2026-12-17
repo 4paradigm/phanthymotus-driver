@@ -2465,16 +2465,14 @@ class SpeakerPlugin:
 class _CameraPreviewWorker:
     """One running frame and one replaceable frame. Never hold the lock during EIS or DDS."""
 
-    def __init__(self, process, enabled=True, *, publish, passthrough, on_close=None):
-        from collections import deque
+    def __init__(self, process, enabled, *, publish, on_switch, on_close):
         self._process, self._publish = process, publish
-        self._passthrough, self._on_close = passthrough, on_close
+        self._on_switch, self._on_close = on_switch, on_close
         self._condition = threading.Condition()
-        self._samples = deque(maxlen=256)
         self._enabled, self._closed = bool(enabled), False
         self._pending = None
         self._generation = self._submitted = self._processed = self._dropped = self._stale = 0
-        self._reset_visual = self._reset_imu = True
+        self._reset_visual = True
         self._thread = threading.Thread(target=self._run, daemon=True, name="bumi_camera_preview")
         self._thread.start()
 
@@ -2482,29 +2480,24 @@ class _CameraPreviewWorker:
         self._generation += 1
         self._dropped += self._pending is not None
         self._pending = None
-        self._samples.clear()
-        self._reset_visual = self._reset_imu = True
+        self._reset_visual = True
 
     def set_enabled(self, enabled):
         with self._condition:
             if self._enabled != enabled:
                 self._enabled = enabled
                 self._invalidate()
+                self._condition.notify()
 
-    def submit(self, frame, gyro_samples, reset_visual=False, reset_imu=False, *, received_at=None):
+    def submit(self, frame, *, reset_visual, received_at):
         with self._condition:
-            if self._closed:
+            if self._closed or not self._enabled:
                 return
             if reset_visual:
                 self._invalidate()
-            elif reset_imu:
-                self._samples.clear()
-                self._reset_imu = True
-            self._samples.extend(gyro_samples)
             self._submitted += 1
             self._dropped += self._pending is not None
-            now = time.monotonic()
-            self._pending = frame, now, now if received_at is None else received_at
+            self._pending = frame, time.monotonic(), received_at
             self._condition.notify()
 
     def close(self, timeout=.5):
@@ -2516,26 +2509,33 @@ class _CameraPreviewWorker:
             self._thread.join(timeout)
 
     def _run(self):
+        active = False
         try:
             while True:
                 with self._condition:
-                    self._condition.wait_for(lambda: self._closed or self._pending is not None)
+                    self._condition.wait_for(lambda: self._closed or active != self._enabled
+                                             or self._pending is not None)
                     if self._closed:
                         return
-                    frame, queued, received = self._pending
-                    self._pending = None
-                    epoch, enabled = self._generation, self._enabled
-                    args = list(self._samples), self._reset_visual, self._reset_imu
-                    self._samples.clear()
-                    self._reset_visual = self._reset_imu = False
+                    enabled = self._enabled
+                    if active == enabled:
+                        frame, queued, received = self._pending
+                        self._pending = None
+                        epoch, reset = self._generation, self._reset_visual
+                        self._reset_visual = False
+                if active != enabled:
+                    # Opening or closing a USB sensor must not stall RGB-D capture.
+                    self._on_switch(enabled)
+                    active = enabled
+                    continue
                 start = time.monotonic()
                 try:
-                    result = self._process(frame, *args) if enabled else self._passthrough(frame)
+                    result = self._process(frame, reset, received)
                 except Exception as exc:
                     print(f"[camera_subprocess] preview worker failed: {exc}", flush=True)
                     result = None
                 finally:
-                    frame = args = None  # Release SDK handles before blocking again.
+                    frame = None  # Release SDK handles before blocking again.
                 with self._condition:
                     self._processed += 1
                     if epoch != self._generation:
@@ -2554,7 +2554,10 @@ class _CameraPreviewWorker:
                     print(f"[camera_subprocess] preview publisher failed: {exc}", flush=True)
         finally:
             # A blocked publish may outlive close(). ROS must outlive that publish.
-            if self._on_close:
+            try:
+                if active:
+                    self._on_switch(False)
+            finally:
                 self._on_close()
 
 
@@ -2638,7 +2641,6 @@ def _camera_subprocess(namespace: str, stabilize: bool = False, stabilization_co
         capture.start()
     except Exception as e:
         print(f"[camera_subprocess] Realsense pipeline start failed: {e}", flush=True)
-        capture.stop()
         close_ros()
         return
 
@@ -2737,36 +2739,39 @@ def _camera_subprocess(namespace: str, stabilize: bool = False, stabilization_co
     color_clock, depth_clock = CaptureClock("color"), CaptureClock("depth")
     frame_count = 0
     preview_failures = preview_published = 0
-    last_publish = None
+    last_publish = preview_start = None
     last_mode, last_report = "off", -math.inf
 
-    def process_preview(frame, samples, reset_visual, reset_imu):
-        nonlocal stabilizer, stabilization_config, encode_preview
+    def switch_preview(enabled):
+        nonlocal stabilizer, last_publish, preview_start, preview_published, last_mode
+        stabilizer = last_publish = None
+        preview_start, preview_published, last_mode = _time.monotonic(), 0, 'off'
+        capture.set_gyro(enabled)
+
+    def process_preview(frame, reset_visual, arrived):
+        nonlocal stabilizer, encode_preview
         # The SDK handles own the memory backing these NumPy views.
-        handles, color, depth, jpeg, stamp, rgb_time, imu_time, arrived, status, gyro = frame
-        if color is None or reset_visual:
+        handles, color, depth, jpeg, stamp = frame
+        if reset_visual:
             stabilizer = None
         if color is None:
             return None, stamp, optical_frame, {"mode": "waiting"}, None
         try:
-            if stabilizer is None:
+            imu_time, samples, reset = capture.motion_for(handles[0])
+            if stabilizer is None or reset:
                 from camera_stabilization import CameraStabilizer
-                try:
-                    stabilizer = CameraStabilizer(_streams.get("color"), **(stabilization_config or {}))
-                except (TypeError, ValueError) as exc:
-                    print(f"[camera_subprocess] invalid stabilization config: {exc}; using defaults", flush=True)
-                    stabilization_config = {}
-                    stabilizer = CameraStabilizer(_streams.get("color"))
-            elif reset_imu:
+                stabilizer = CameraStabilizer(_streams.get("color"), **(stabilization_config or {}))
+            elif capture.motion_status.get("imu_reset"):
                 stabilizer.reset_imu()
+            gyro = capture.gyro_enabled
             if gyro:
                 stabilizer.add_camera_imu(samples)
-            image = stabilizer.process(color, depth, arrived, capture_stamp=rgb_time, imu_stamp=imu_time)
+            image = stabilizer.process(color, depth, arrived, capture_stamp=capture.visual_stamp, imu_stamp=imu_time)
             frame_id = optical_frame
             if image is not color:
                 encode_preview = encode_preview or make_jpeg_encoder()
                 jpeg, frame_id = encode_preview(image), optical_frame+"_stabilized"
-            return jpeg, stamp, frame_id, {**stabilizer.status, **status, "imu_calibrated": gyro}, None
+            return jpeg, stamp, frame_id, {**stabilizer.status, **capture.motion_status, "imu_calibrated": gyro}, None
         except Exception as exc:
             stabilizer = None
             return None, stamp, optical_frame, {"mode": "error"}, str(exc)
@@ -2794,20 +2799,16 @@ def _camera_subprocess(namespace: str, stabilize: bool = False, stabilization_co
                 interval = round((now-last_publish)*1000, 3)
             last_publish = now
         mode = status["mode"]
-        transition = mode != last_mode and {mode, last_mode}.intersection(("off", "waiting"))
-        if now-last_report >= 1 or transition:
+        if last_mode == 'off' or now-last_report >= (1 if mode != last_mode else 15):
             status.update(stats, preview_published_frames=preview_published, preview_publish_interval_ms=interval,
                           preview_publish_ms=round((now-start)*1000, 3), preview_frame_age_source="host_receive",
                           preview_frame_age_ms=round(max(0., now-received)*1000, 3),
-                          preview_fps=round(preview_published/max(now-t_start, 1e-6), 3))
+                          preview_fps=round(preview_published/max(now-preview_start, 1e-6), 3))
             print("[camera_subprocess] STABILIZATION " + json.dumps(status), flush=True)
             last_mode, last_report = mode, now
 
-    def passthrough(frame):
-        return frame[3], frame[4], optical_frame, {"mode": "off"}, None
-
     preview_worker = _CameraPreviewWorker(process_preview, stabilize, publish=publish_preview,
-                                          passthrough=passthrough, on_close=close_ros)
+                                          on_switch=switch_preview, on_close=close_ros)
     node.create_subscription(Bool, f"/{namespace}/camera/stabilize",
                              lambda msg: preview_worker.set_enabled(msg.data), _CONTROL_QOS)
     t_start = _time.monotonic()
@@ -2841,7 +2842,9 @@ def _camera_subprocess(namespace: str, stabilize: bool = False, stabilization_co
 
             depth_frame = frames.get_depth_frame()
             if depth_frame:
-                # One hardware-clock offset preserves the actual RGB/depth skew.
+                # Both streams come out of one frameset: anchoring depth on its
+                # own first frame would replace their real skew with a constant
+                # bias between the two published topics.
                 depth_clock.adopt_offset(color_clock)
                 depth_stamp_ns, depth_reason = depth_clock.map(depth_frame, received_ns)
                 if depth_stamp_ns is not None:
@@ -2853,6 +2856,8 @@ def _camera_subprocess(namespace: str, stabilize: bool = False, stabilization_co
                 try:
                     raw_inputs.publish(source_frames, frames)
                 except Exception as _e:
+                    # Throttled: the capture loop is 30 Hz and a persistent
+                    # failure must not turn into 30 rotated-log records/second.
                     raw_publish_failures += 1
                     if raw_publish_failures == 1 or raw_publish_failures % 100 == 0:
                         detail = ' '.join(str(_e).split())[:300]
@@ -2872,25 +2877,9 @@ def _camera_subprocess(namespace: str, stabilize: bool = False, stabilization_co
             # Skip rejected RGB timestamps without disturbing an in-flight
             # preview or resetting the crop on a single duplicate frame.
             if not color_frame or color_stamp_ns is not None:
-                captured_at, imu_stamp, gyro_samples = arrived, arrived, []
-                reset_visual, reset_imu = color_image is None, False
-                if color_image is not None:
-                    try:
-                        # RGB and gyro use the same native camera clock; USB/DDS
-                        # receipt jitter must not become an IMU synchronization offset.
-                        sensor_stamp, gyro_samples, epoch_reset = capture.motion_for(color_frame)
-                        if sensor_stamp is not None:
-                            captured_at = capture.visual_stamp
-                            imu_stamp = sensor_stamp
-                        reset_visual = epoch_reset
-                        reset_imu = bool(capture.motion_status.get("imu_reset"))
-                    except (RuntimeError, ValueError, TypeError):
-                        reset_visual = reset_imu = True
-                frame = ((color_frame, depth_frame), color_image, depth_image,
-                         jpeg_bytes, color_stamp_ns, captured_at, imu_stamp, arrived,
-                         dict(capture.motion_status), capture.gyro_enabled)
-                preview_worker.submit(frame, gyro_samples, reset_visual=reset_visual,
-                                      reset_imu=reset_imu, received_at=arrived)
+                preview_worker.submit(((color_frame, depth_frame), color_image, depth_image,
+                                       jpeg_bytes, color_stamp_ns), reset_visual=color_image is None,
+                                      received_at=arrived)
 
             frame_count += 1
             # Log every 300 frames (~15s at 20fps)
@@ -2908,7 +2897,7 @@ def _camera_subprocess(namespace: str, stabilize: bool = False, stabilization_co
         print(f"[camera_subprocess] error: {e}", flush=True)
     finally:
         preview_worker.close()
-        capture.stop()
+        capture.stop_video()
 
 
 class _CameraFrameNode(Node):
@@ -2983,7 +2972,14 @@ class CameraPlugin:
         executor.add_node(self._frame_node)
         from std_msgs.msg import Bool
         self._stabilize = plugin_config.get("stabilize", False) is True
-        self._stabilization_config = plugin_config.get("stabilization") or {}
+        options = plugin_config.get("stabilization", {})
+        offset = options.get("imu_time_offset_s", 0.) if isinstance(options, dict) else None
+        if (type(offset) not in (float, int) or not -1 <= offset <= 1
+                or options.keys() - {"imu_time_offset_s"}):
+            print("[camera] invalid camera.stabilization: expected only imu_time_offset_s "
+                  "between -1 and 1. Using 0.", flush=True)
+            offset = 0.
+        self._stabilization_config = {"imu_time_offset_s": float(offset)}
         self._stabilization_status = {"mode": "waiting" if self._stabilize else "off"}
         self._stabilize_pub = self._frame_node.create_publisher(
             Bool, f"/{namespace}/camera/stabilize",
@@ -3041,7 +3037,7 @@ class CameraPlugin:
                  for name, description in descriptions.items()]
         tools[0]["configSchema"] = {"type": "object", "properties": {"stabilize": {
             "type": "boolean", "title": "预览防抖", "default": False, "scope": "shared",
-            "description": "稳定独立预览；运动时固定裁剪四边各约 6%。",
+            "description": "开启后发布独立防抖预览，运动时裁剪四边各约 6%。",
         }}}
         return tools
 
@@ -3063,9 +3059,17 @@ class CameraPlugin:
 
             for line in self._proc.stdout:
                 text = line.decode(errors='replace').rstrip()
-                # Printed either way: the declaration is what the cards serve,
-                # but the line itself is what somebody debugging a wrong field
-                # of view will grep for in `docker logs`.
+                marker = "[camera_subprocess] STABILIZATION "
+                if text.startswith(marker):
+                    try:
+                        status = json.loads(text[len(marker):])
+                        if isinstance(status, dict):
+                            with self._intrinsics_lock:
+                                if self._stabilize:
+                                    self._stabilization_status = status
+                    except ValueError:
+                        pass
+                    continue  # Private diagnostics for info(), not a periodic driver log.
                 print(text, flush=True)
                 payload = parse_intrinsics_line(text)
                 if payload:
@@ -3073,15 +3077,6 @@ class CameraPlugin:
                         self._intrinsics = payload
                     print("[camera] adopted RealSense intrinsics for "
                           + ", ".join(sorted(payload)), flush=True)
-                marker = "[camera_subprocess] STABILIZATION "
-                if text.startswith(marker):
-                    try:
-                        status = json.loads(text[len(marker):])
-                        if isinstance(status, dict):
-                            with self._intrinsics_lock:
-                                self._stabilization_status = status
-                    except ValueError:
-                        pass
         threading.Thread(target=_fwd, daemon=True).start()
 
     def stop(self) -> None:
@@ -3096,15 +3091,20 @@ class CameraPlugin:
         return self._frame_node.wait_for_frame(after_sequence, timeout_s)
 
     def dispatch(self, action: str, args: dict) -> dict | None:
+        if action == "config" and args.get('_tool_name') == 'camera_preview':
+            if 'stabilize' in args:
+                return {"state": "error", "error": "set stabilize on the camera card"}
+            return {"state": "configured"}
         if action == "config" and args.get('_tool_name', 'camera') == 'camera':
             if 'stabilize' in args:
                 if type(args['stabilize']) is not bool:
                     return {"state": "error", "error": "stabilize must be a boolean"}
                 from std_msgs.msg import Bool
-                if self._stabilize != args['stabilize']:
-                    self._stabilization_status = {"mode": "waiting" if args['stabilize'] else "off"}
-                self._stabilize = args['stabilize']
-                self._stabilize_pub.publish(Bool(data=self._stabilize))
+                with self._intrinsics_lock:
+                    if self._stabilize != args['stabilize']:
+                        self._stabilization_status = {"mode": "waiting" if args['stabilize'] else "off"}
+                    self._stabilize = args['stabilize']
+                    self._stabilize_pub.publish(Bool(data=self._stabilize))
             return {"state": "configured", "stabilize": self._stabilize}
         if action == "start":
             return {"state": "running"}
@@ -3119,9 +3119,9 @@ class CameraPlugin:
                 info["camera_info"] = self._camera_info(
                     tool_name, outputs[0]["topic"], outputs[0]["format"])
                 if tool_name != "depth":
-                    info["stabilize"] = self._stabilize
-                    info["stabilization"] = (dict(self._stabilization_status)
-                                             if self._stabilize else {"mode": "off"})
+                    with self._intrinsics_lock:
+                        info["stabilize"] = self._stabilize
+                        info["stabilization"] = dict(self._stabilization_status)
             return info
         return None
 
