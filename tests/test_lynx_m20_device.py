@@ -1,4 +1,4 @@
-"""Offline unit tests for the hardened, light-free Lynx M20 device actuator card."""
+"""Offline unit tests for the Lynx M20 `loco` actuator card."""
 
 from __future__ import annotations
 
@@ -46,7 +46,7 @@ def _sleep_reply(sleep=0, auto=0, minutes=5, error_code=None) -> dict:
     return {"PatrolDevice": {"Type": 1101, "Command": 7, "Items": items}}
 
 
-class DeviceCardTests(unittest.TestCase):
+class LocoCardTests(unittest.TestCase):
     def setUp(self):
         self.native = Mock()
         self.motion = {"state": 4, "fresh": True, "age_s": 0.1}
@@ -55,15 +55,16 @@ class DeviceCardTests(unittest.TestCase):
             _active_motion=None,
             motion_summary=lambda: dict(self.motion),
         )
-        self.plugin = device.M20DevicePlugin(self.nodes)
+        self.plugin = device.M20LocoPlugin(self.nodes)
         self.bundle = DriverBundle([self.plugin])
 
     def call(self, **arguments):
-        return self.bundle.dispatch("device", arguments)
+        return self.bundle.dispatch("loco", arguments)
 
     def test_schema_excludes_lights_and_lifecycle_never_writes(self):
         tool_def, = self.bundle.get_all_tools()
-        self.assertEqual(("device", "actuator"), (tool_def["name"], tool_def["type"]))
+        self.assertEqual(("loco", "actuator"), (tool_def["name"], tool_def["type"]))
+        self.assertIsNone(self.bundle.dispatch("device", {"action": "check"}))
         schema = tool_def["inputSchema"]
         self.assertIs(True, schema["x-is-dangerous"])
         actions = list(schema["x-action-params"])

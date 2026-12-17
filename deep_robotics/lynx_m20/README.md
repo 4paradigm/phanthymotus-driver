@@ -43,7 +43,7 @@ Agent Core 收到注册后会立即探测 MCP，所以共享运行时先绑定 H
 - 运动事件：新增只读 `motion_events` Sensor，发布动作请求/接受、真实运动状态与步态变化、运动开始/更新/停止、定时结束和命令失败；请求接受与真实反馈确认分开记录。
 - 选配自主充电：开始、退出和异常强制复位。
 - 照明灯：独立 `lights` Actuator 卡片（Standard / Pro 均注册），直接提供 `front` 和 `rear` 两个 `off`/`on` 开关参数（无额外 `action` 选择栏），下发原生 `basic_server` 命令 `1101/2`；详见下文 [Lights](#lights)。
-- 设备与状态：常规/导航/辅助模式、休眠与自动休眠、16 关节反馈、双电池、温度和错误列表（灯光控制已从 `device` 迁出至独立 `lights` 卡片，`device` 不再提供或接受灯光动作）。
+- 设备与状态：常规/导航/辅助模式、休眠与自动休眠、16 关节反馈、双电池、温度和错误列表（使用模式与休眠管理使用 `loco` 卡，灯光控制使用 `lights` 卡）。
 - 双路相机：返回官方 H.265 RTSP 地址 `video1`/`video2`；文档明确相机不发布 ROS 2/DDS 话题。
 - M20 Pro：将 `model_variant` 改为 `pro` 后，额外开放里程计、定位初始化、单点导航、取消和状态查询。
 
@@ -116,16 +116,15 @@ missing result), `invalid_reply`, or `disabled` (when `basic_server.enabled` is
 calls (`start`, `info`, `stop`) return `ready`/`idle` without transmitting lamp
 commands.
 
-**Breaking change:** the `device` card no longer exposes or dispatches `lights`,
-`front`, or `rear`, and the switch values changed from booleans to `"off"`/`"on"`.
-A canvas or Solution that switched lamps through `device` fails with
-`Unsupported device action: lights` after upgrading; replace that step with the
-standalone `lights` card. See
+Existing canvases or Solutions that call `device` for lamp control should
+use the standalone `lights` card with `"off"`/`"on"` switches. See
 `acceptance/basic-lights.md` for hardware acceptance checks.
 
-## 使用模式与休眠管理（`device`）
+## 使用模式与休眠管理（`loco`）
 
-山猫 M20 标准版和 Pro 均可在画布上单独使用这张执行卡。首次打开时默认选择
+山猫 M20 标准版和 Pro 均可在画布上单独使用这张执行卡。升级后，请将画布和
+Solution 中原有的 `device` 模式切换与休眠操作改用 `loco`。MCP 调用也使用
+`loco`，动作与参数沿用原定义。首次打开时默认选择
 **检查休眠条件（只读）**。执行后只查看本地记录，不向机器人发指令。
 结果开头的 `state` 和 `message` 给出判断和下一步。灯光控制请使用独立的 `lights` 卡。
 

@@ -842,7 +842,7 @@ def _device_write_reply(result: dict, message: str, **fields) -> dict:
     return response
 
 
-class M20DevicePlugin:
+class M20LocoPlugin:
     def __init__(self, nodes):
         self.nodes = nodes
         self._sleep_lock = threading.Lock()
@@ -881,7 +881,7 @@ class M20DevicePlugin:
         )
         schema["x-is-dangerous"] = True
         return tool(
-            "device",
+            "loco",
             "actuator",
             "山猫 M20 使用模式切换、休眠条件检查和休眠管理",
             schema,
@@ -963,7 +963,7 @@ class M20DevicePlugin:
             return self._sleep_status(args)
         if action in ("sleep", "wake", "auto_sleep"):
             return self._sleep_command(action, args)
-        raise ValueError(f"Unsupported device action: {action}")
+        raise ValueError(f"Unsupported loco action: {action}")
 
     def _set_mode(self, args):
         mode = args.get("mode")
@@ -1192,7 +1192,7 @@ def build_plugins(config, namespace, ros2):
     config = dict(config)
     config["model_variant"] = resolve_model_variant(config)
     nodes = M20Nodes(config, namespace, ros2)
-    plugins = [M20StatePlugin(nodes), M20MotionPlugin(nodes), M20MotionEventsPlugin(nodes), M20ChargePlugin(nodes), M20DevicePlugin(nodes), M20LightsPlugin(nodes)]
+    plugins = [M20StatePlugin(nodes), M20MotionPlugin(nodes), M20MotionEventsPlugin(nodes), M20ChargePlugin(nodes), M20LocoPlugin(nodes), M20LightsPlugin(nodes)]
     if nodes.is_pro: plugins.append(M20ProNavigationPlugin(nodes))
     try:
         if config.get("battery", {}).get("enabled", True) is True:
