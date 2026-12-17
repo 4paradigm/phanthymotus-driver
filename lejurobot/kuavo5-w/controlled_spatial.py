@@ -9,6 +9,7 @@ import threading
 import time
 from uuid import UUID, uuid4
 
+from bootstrap import ProvisionError
 from spatial_client import (JatenClient, MapCommandRejected, NavigationStateUnavailable,
                             transform_pose, coordinate_origin_key)
 from map_storage import MapArchive, migrate_database, safe_name
@@ -847,6 +848,7 @@ class ControlledSpatialPlugin:
                 result['last_map_localization'] = self.store.state('last_map_localization')
                 result['last_navigation_stop'] = self.store.state('last_navigation_stop')
                 result['last_navigation_completion'] = self.store.state('last_navigation_completion')
+                result['last_navigation_failure'] = self.store.state('last_navigation_failure')
                 result['last_preparation_recovery'] = self.store.state('last_preparation_recovery')
                 result['last_preparation_failure'] = self.store.state('last_preparation_failure')
                 if self._map_pending and self._map_pending.get('stage_started_at'):
@@ -966,6 +968,7 @@ class ControlledSpatialPlugin:
 
         def worker():
             submitted = False
+            stage = 'preflight'
             try:
                 # A fresh socket can time out even while other snapshots are
                 # healthy. Retry read-only preflight once, before any goal RPC.
@@ -980,6 +983,7 @@ class ControlledSpatialPlugin:
                             raise
                 if self._identity() != identity:
                     raise RuntimeError('map_changed_before_native_submit')
+                stage = 'submit'
                 with self._native_lock:
                     if cancelled.is_set():
                         return
@@ -1024,6 +1028,7 @@ class ControlledSpatialPlugin:
                     self._uncertain = False
                     self._persist()
                 while not cancelled.wait(.2):
+                    stage = 'monitor'
                     with self.bundle.tracker.lock:
                         if not self.bundle.tracker.current('base', aid):
                             return
@@ -1047,6 +1052,7 @@ class ControlledSpatialPlugin:
                         return
                     # Status reads cannot mutate the controller. Do not hold
                     # the submit/cancel ordering lock across a slow status RPC.
+                    stage = 'read_task_status'
                     status = self.client.native('check', task_id=task_id)
                     if status.get('success') is not True:
                         raise RuntimeError('task_status_query_failed')
@@ -1058,7 +1064,17 @@ class ControlledSpatialPlugin:
                     if code == 3:
                         raise RuntimeError('native_navigation_failed')
                     if code == 2 and status.get('arrived') is True:
-                        pose, observation = self._observation(navigable=True, identity=identity, held=arrived_while_held)
+                        stage = 'arrival_pose'
+                        for attempt in range(2):
+                            try:
+                                pose, observation = self._observation(
+                                    navigable=True, identity=identity, held=arrived_while_held)
+                                break
+                            except NavigationStateUnavailable:
+                                if attempt:
+                                    raise
+                                if cancelled.wait(.2):
+                                    return
                         if observation['state'].get('driving') is not False:
                             continue
                         error = math.hypot(pose['x'] - target['x'], pose['y'] - target['y'])
@@ -1066,7 +1082,15 @@ class ControlledSpatialPlugin:
                                                    math.cos(pose['yaw'] - target['yaw'])))
                         if error > .15 or yaw_error > .15:
                             raise RuntimeError('native_arrival_pose_mismatch')
-                        stationary = self.client.native('stationary')
+                        stage = 'arrival_stationary'
+                        try:
+                            stationary = self.client.native('stationary')
+                        except ProvisionError as exc:
+                            if str(exc) not in ('ssh_operation_timeout', 'ssh_auth_host_key_or_remote_access_failed'):
+                                raise
+                            if cancelled.wait(.2):
+                                return
+                            stationary = self.client.native('stationary')
                         if stationary.get('success') is not True or stationary.get('stationary') is not True:
                             continue
                         with self.bundle.tracker.lock:
@@ -1085,6 +1109,16 @@ class ControlledSpatialPlugin:
                 detail = str(exc)[:160].encode('unicode_escape').decode('ascii')[:200]
                 if not submitted:
                     detail = 'preflight_failed_no_goal_sent: ' + detail
+                with self.bundle.tracker.lock:
+                    if self.bundle.tracker.current('base', aid):
+                        try:
+                            self.store.state('last_navigation_failure', {
+                                'action_id': aid, 'task_id': record['task_id'], 'stage': stage,
+                                'reason': detail, 'at': time.time(),
+                                'native_status': record.get('native_status'),
+                                'native_arrived': record.get('native_arrived')})
+                        except sqlite3.Error:
+                            pass  # Diagnostics must not prevent the stop.
                 self.bundle.pause('native_navigation_failed_or_unconfirmed: ' + detail,
                                   status='error', expected=('base', aid))
             finally:

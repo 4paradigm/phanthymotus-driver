@@ -552,6 +552,9 @@ class SpatialTests(unittest.TestCase):
         status, result = self.completed()
         self.assertEqual(status, 'error')
         self.assertIn('arrival_pose_mismatch', result['reason'])
+        failure = self.plugin.store.state('last_navigation_failure')
+        self.assertEqual(failure['stage'], 'arrival_pose')
+        self.assertIs(failure['native_arrived'], True)
 
     def test_failure_after_native_acceptance_still_cancels_the_goal(self):
         self.client.navigate = {'success': False, 'stage': 'resume_new_tracker',
@@ -614,6 +617,24 @@ class SpatialTests(unittest.TestCase):
         self.assertFalse(self.bundle.tracker.events)
         self.client.stationary = True
         self.assertEqual(self.completed()[0], 'completed')
+
+    def test_arrival_pose_read_can_recover_without_pausing(self):
+        observe = self.plugin._observation
+        missed = False
+
+        def observation(**kwargs):
+            nonlocal missed
+            if not missed and any(op == 'check' for op, _ in self.client.calls):
+                missed = True
+                raise NavigationStateUnavailable(('pose2d',))
+            return observe(**kwargs)
+
+        with patch.object(self.plugin, '_observation', side_effect=observation):
+            self.assertEqual(self.navigate()['state'], 'executing')
+            self.assertEqual(self.completed()[0], 'completed')
+        self.assertTrue(missed)
+        self.assertFalse(self.bundle.pauses)
+        self.assertFalse(self.plugin.unresolved())
 
     def test_navigation_can_prepare_from_a_held_auto_chassis_without_bypassing_localization(self):
         self.client.feedback['agvState']['softwareEstop'] = True
