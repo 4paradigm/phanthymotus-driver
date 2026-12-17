@@ -326,6 +326,16 @@ class T800DeviceBundle:
             except Exception as e:
                 print(f"[bundle] ControlledSpatialMapPlugin load skipped: {e}", flush=True)
 
+        # 拍照卡：只读 camera 卡已转发的双目 JPEG，写文件，不驱动任何关节。
+        if plugins.get("vision_capture", {}).get("enabled", False):
+            try:
+                from vision_capture import VisionCapturePlugin
+                instance = VisionCapturePlugin(config, namespace, ros2)
+                instances["vision_capture"] = instance
+                self._plugins.append(instance)
+            except Exception as exc:
+                print(f"[bundle] VisionCapturePlugin init failed, vision_capture disabled: {exc}", flush=True)
+
         if "safety" in instances:
             instances["safety"].set_controls(
                 [
