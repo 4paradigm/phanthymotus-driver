@@ -2,7 +2,7 @@
 
 import asyncio
 import base64
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.request import Request, urlopen
 import json
@@ -227,6 +227,52 @@ def point_cloud_pub(cb, x=1):
         sensor.stop()
 
 
+@pytest.mark.parametrize("missing", ["map_manager", "point_cloud"])
+def test_incomplete_spatial_sdk_reports_the_missing_module(vmr_sensor, missing):
+    sensor = vmr_sensor
+    (sensor._sdk / f"{missing}.py").unlink()
+    error = sensor.dispatch("start", {})["error"]
+    assert missing in error and "HELIOS_VMR_SDK_DIR" in error
+    assert sensor._process is None and not sensor._users
+
+
+def test_worker_timeout_is_a_card_error(vmr_sensor, monkeypatch):
+    sensor = vmr_sensor
+    future = Mock()
+    future.result.side_effect = FutureTimeout()
+    monkeypatch.setattr("rokae.helios.spatial_map.Future", lambda: future)
+    assert "VMR command timed out" in sensor.dispatch("list_maps", {})["error"]
+    assert not sensor._pending
+
+
+def test_cloud_snapshot_excludes_writes_until_packing_finishes(vmr_sensor):
+    sensor = vmr_sensor
+    reading, release = threading.Event(), threading.Event()
+
+    class Voxels(dict):
+        def values(self):
+            points = iter(super().values())
+            yield next(points)
+            reading.set()
+            assert release.wait(3)
+            yield from points
+
+    sensor.recording = "survey"
+    first, second = XYZ.pack(1, 2, 3), XYZ.pack(4, 5, 6)
+    sensor.voxels = Voxels({(10, 20, 30): first})
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        snapshot = pool.submit(sensor._points, "survey")
+        try:
+            assert reading.wait(2)
+            assert not sensor._lock.acquire(blocking=False)
+        finally:
+            release.set()
+        with sensor._lock:
+            sensor.voxels[(40, 50, 60)] = second
+        assert snapshot.result(timeout=2) == first
+    assert sensor._points("survey") == first + second
+
+
 def test_card_info_tracks_each_user_of_the_worker(vmr_sensor):
     sensor = vmr_sensor
     bundle = DriverBundle([sensor])
@@ -347,14 +393,14 @@ def test_g1_mapping_workflow(vmr_sensor, monkeypatch):
     assert control("stop_mapping")["status"] == "stopped"
     assert control("load_map", map_name="hall")["status"] == "loaded"
     assert view("select_map", map_name="lab")["active_map"] == "lab"
-    wait_for(lambda: sensor._points("lab")[1] == "local_pcd")
+    wait_for(lambda: sensor._points("lab") == XYZ.pack(1, 2, 3))
     sensor._tick()
     frame = bytes(sensor._map_publisher.publish.call_args.args[0].data)
-    _, _, _, flags, count = struct.unpack_from("<fffBI", frame)
-    meta = json.loads(frame[17 + 12*count + 4:])
-    assert flags == 7 and meta["active_map"] == "lab" and meta["map_points"] == 1
-    assert not meta["robot"]["pose_available"]
-    assert {row["name"] for row in meta["maps"]} == {"lab", "hall"}
+    assert struct.unpack("<fffBIfff", frame) == (0, 0, 0, 3, 1, 1, 2, 3)
+    catalog = view("list_maps")
+    assert catalog["active_map"] == "lab"
+    tags = {row["name"]: [t["name"] for t in row["tags"]] for row in catalog["maps"]}
+    assert tags == {"lab": [], "hall": ["door"]}
     assert "current map" in control("delete_map", map_name="hall")["error"]
     assert control("list_tags")["map"] == "hall"
     assert control("load_map", map_name="lab")["status"] == "loaded"
@@ -369,12 +415,45 @@ def test_g1_mapping_workflow(vmr_sensor, monkeypatch):
     assert stopped["was_recording"] and stopped["saved"]
     assert "error" in view("record_cloud", map_name="survey", overwrite=False)
     assert view("select_map", map_name="survey")["active_map"] == "survey"
-    wait_for(lambda: sensor._points("survey")[1] == "cached_cloud")
+    with sensor.cloud_path("survey").open("rb") as cloud:
+        expected = read_pcd(cloud)
+    wait_for(lambda: sensor._points("survey") == expected)
     assert "preview-only" in control("load_map", map_name="survey")["error"]
     assert "error" in control("delete_map", map_name="survey")
     assert view("stop")["state"] == "idle"
     assert control("stop")["state"] == "idle"
     assert sensor._process is None
+
+
+@pytest.mark.parametrize("caller", ["controlled_spatial", "controlled_spatial_map"])
+def test_workbench_info_during_relocalization(vmr_sensor, mcp_http, caller):
+    sensor = vmr_sensor
+    marker = sensor._sdk / "relocating"
+    release = sensor._sdk / "release"
+    with (sensor._sdk / "localization.py").open("a") as sdk:
+        sdk.write(f"""
+from pathlib import Path
+original = relocate
+def relocate(seed):
+    Path({str(marker)!r}).touch()
+    deadline = time.monotonic() + 6
+    while not Path({str(release)!r}).exists() and time.monotonic() < deadline:
+        time.sleep(.01)
+    original(seed)
+""")
+    control, _ = mcp_http
+    def info():
+        return control("info", tool_name=sensor.PREFIX)
+    assert info()["busy"] is False and sensor._process is None
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        task = pool.submit(control, "relocalize", tool_name=caller, map_name="lab", x=2, y=-1, yaw=0)
+        try:
+            wait_for(marker.exists)
+            assert pool.submit(info).result(timeout=2)["busy"] is True
+        finally:
+            release.touch()
+        assert task.result(timeout=3)["status"] == "localized"
+    assert info()["busy"] is False
 
 
 def test_relocalization_workbench_uses_the_active_native_map_without_an_initial_pose(vmr_sensor, mcp_http, monkeypatch):
@@ -442,27 +521,27 @@ def test_mapping_and_recording_share_scans_until_both_stop(vmr_sensor, monkeypat
     assert control("start_mapping", map_name="shared")["status"] == "mapping"
     wait_for(lambda: bool(sensor.voxels))
     with sensor._lock:
-        before_record = dict(sensor.voxels)
+        before_record = set(sensor.voxels)
+        recorded_points = set(XYZ.iter_unpack(sensor._points("shared")))
     assert view("record_cloud", map_name="shared")["status"] == "recording"
-    assert before_record.keys() <= sensor.voxels.keys()
+    assert before_record <= sensor.voxels.keys()
     if stop_mapping_first:
         assert control("stop_mapping")["status"] == "stopped"
         after_stop = set(sensor.voxels)
-        assert before_record.keys() <= after_stop
+        assert before_record <= after_stop
         wait_for(lambda: bool(sensor.voxels.keys() - after_stop))
         assert view("stop_record_cloud")["saved"]
     else:
         assert view("stop_record_cloud")["saved"]
         after_stop = set(sensor.voxels)
-        assert before_record.keys() <= after_stop
+        assert before_record <= after_stop
         wait_for(lambda: bool(sensor.voxels.keys() - after_stop))
         assert control("stop_mapping")["status"] == "stopped"
     assert not sensor.voxels
     with sensor.cloud_path("shared").open("rb") as recorded:
         saved_points = read_pcd(recorded)
-        assert set(before_record.values()) <= set(XYZ.iter_unpack(saved_points))
-    wait_for(lambda: sensor._points("shared")[0] == saved_points)
-    assert sensor._points("shared")[1] == "cached_cloud"
+        assert recorded_points <= set(XYZ.iter_unpack(saved_points))
+    wait_for(lambda: sensor._points("shared") == saved_points)
     assert fetch.call_count == 1
 
 
@@ -478,12 +557,16 @@ def test_loaded_map_tags_and_exported_preview(vmr_sensor, monkeypatch):
     assert "localization" in control("tag_place", name="desk")["error"]
     assert control("list_tags")["tags"] == []
     sensor.chassis.snapshot.return_value["chassis"]["located"] = True
+    sensor.chassis.snapshot.return_value["chassis"]["mapping"] = None
+    assert "localization" in control("tag_place", name="desk")["error"]
+    assert "localization" in control("navigate_to_pose", x=1, y=0, yaw=0)["error"]
+    sensor.chassis.snapshot.return_value["chassis"]["mapping"] = False
     assert control("tag_place", name="desk")["status"] == "tagged"
 
     sensor._cloud_message, sensor._map_publisher = SimpleNamespace, Mock()
     assert bundle.dispatch(sensor.PREFIX, {"action": "start"})["state"] == "running"
     assert bundle.dispatch(sensor.PREFIX, {"action": "refresh"})["state"] == "ready"
-    wait_for(lambda: sensor._points("lab")[0] == struct.pack("<fff", 4, 5, 6))
+    wait_for(lambda: sensor._points("lab") == struct.pack("<fff", 4, 5, 6))
     assert fetch.call_count == 1
 
     assert control("start_mapping", map_name="hall")["status"] == "mapping"
@@ -612,7 +695,7 @@ def test_repeat_record_keeps_the_same_unsaved_points(vmr_sensor, monkeypatch):
     first = sensor.dispatch("record_cloud", args)
     assert first["status"] == "recording"
     wait_for(lambda: bool(sensor.voxels))
-    before = set(sensor.voxels.values())
+    before = set(XYZ.iter_unpack(sensor._points("survey")))
     assert sensor.dispatch("record_cloud", args) == first
     assert "error" in sensor.dispatch("record_cloud", {"map_name": "other"})
     assert sensor.dispatch("save_cloud", {})["saved"]
@@ -896,11 +979,14 @@ def test_g1_navigation_workflow(vmr_sensor, acp_posts, mcp_http):
         assert "error" in control("navigate_to_tag", tag_name="station", **args)
     first = control("navigate_to_tag", tag_name="station", mode=0)
     assert first["target"] == "station"
+    assert control("info", tool_name=sensor.PREFIX)["busy"] is True
     assert control("pause_nav") == {"status": "paused"}
     assert acp_posts.empty()
+    assert control("info", tool_name=sensor.PREFIX)["busy"] is True
     assert control("resume_nav") == {"status": "resumed"}
     assert control("stop_nav") == {"status": "stopped"}
     outcome(first, "cancelled")
+    assert control("info", tool_name=sensor.PREFIX)["busy"] is False
     second = control("navigate_to_pose", x=1, y=0, yaw=0)
     assert second["target_pose"] == {"x": 1, "y": 0, "yaw": 0}
     assert outcome(second, "completed")["pose"]["x"] == 0

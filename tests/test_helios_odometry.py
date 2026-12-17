@@ -266,6 +266,8 @@ def test_chassis_localization_validity_and_replay():
     assert parse(frame()) is None
     assert parse(msg.SerializeToString()) == {"located": True, "mapping": False}
     assert parse(msg.SerializeToString()) is None
+    msg.robot_base.data_pool = "{}"
+    assert parse(msg.SerializeToString()) == {"located": True, "mapping": None}
     msg.robot_base.data_pool = '{"mapping":1}'
     assert parse(msg.SerializeToString()) == {"located": True, "mapping": True}
     loc.locate = 3

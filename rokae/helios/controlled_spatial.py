@@ -257,5 +257,6 @@ class ControlledSpatial:
 
     def require_localization(self, sensor):
         chassis = sensor.chassis.snapshot()
-        if self.building or not chassis["available"] or not chassis["chassis"].get("located") or chassis["chassis"].get("mapping"):
+        if (self.building or not chassis["available"] or not chassis["chassis"].get("located")
+                or chassis["chassis"].get("mapping") is not False):
             raise ValueError("Load a map and wait for chassis localization")

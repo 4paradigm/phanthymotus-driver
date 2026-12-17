@@ -3,7 +3,7 @@
 from array import array
 import asyncio
 import base64
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError as FutureTimeout
 import json
 import math
 import os
@@ -62,7 +62,7 @@ class HeliosSpatialMap:
         self._stop_count = 0
         self._python = Path(os.getenv("HELIOS_SDK_PYTHON_DIR", "/opt/sdk-python")) / "bin/python3.12"
         self._sdk = Path("/opt/helios-spatial-sdk") / "lib"
-        self._host = os.getenv("HELIOS_VMR_HOST") or config.get("spatial_map_sdk_host", "192.168.0.100")
+        self._host = os.getenv("HELIOS_VMR_HOST") or config.get("spatial_map_sdk_host") or endpoint.hostname
         self._port = int(config.get("spatial_map_sdk_port", 9003))
         self._lock = threading.RLock()
         self._users = set()
@@ -119,6 +119,10 @@ class HeliosSpatialMap:
             raise
 
     def _launch(self):
+        for module in ("map_manager", "point_cloud", "nav", "localization", "py_client_common"):
+            if not any(p.suffix in (".so", ".py") and p.is_file() for p in self._sdk.glob(f"{module}.*")):
+                raise FileNotFoundError(
+                    f"Missing {module} in {self._sdk}. Mount the full Helios VMR SDK via HELIOS_VMR_SDK_DIR")
         env = dict(os.environ, PYTHONPATH=os.pathsep.join((str(self._sdk), str(Path(__file__).resolve().parents[2]))),
                    LD_LIBRARY_PATH=os.pathsep.join((str(self._sdk), str(self._python.parent.parent / "lib"))))
         reader, writer = os.pipe()
@@ -153,15 +157,17 @@ class HeliosSpatialMap:
                         result = data.get("result", {})
                         if result.get("action_id") == ident:
                             self._navigation = result["action_id"] = NavigationId(ident)
-                        future = self._pending.pop(ident, None)
-                        if future:
+                        pending = self._pending.pop(ident, None)
+                        if pending:
+                            _, future = pending
                             future.set_result(data)
                         continue
                     scan = data.pop("scan", "")
                     if scan and (self.control.building or self.recording):
-                        for pt in XYZ.iter_unpack(base64.b64decode(scan)):
-                            cell = tuple(math.floor(v * 10) for v in pt)
-                            self.voxels[cell] = pt
+                        raw = base64.b64decode(scan)
+                        for offset in range(0, len(raw), XYZ.size):
+                            cell = tuple(math.floor(v * 10) for v in XYZ.unpack_from(raw, offset))
+                            self.voxels[cell] = raw[offset:offset + XYZ.size]
                             if len(self.voxels) > MAX_POINTS:
                                 self.voxels.pop(next(iter(self.voxels)))
                     if not data:
@@ -204,7 +210,7 @@ class HeliosSpatialMap:
             self._finish_navigation({"action_id": str(self._navigation), "state": "error",
                                      "error": "VMR connection closed before the navigation outcome was known",
                                      "outcome_unknown": True})
-        for future in self._pending.values():
+        for _, future in self._pending.values():
             future.set_exception(ConnectionError("VMR connection closed; check chassis state before retrying"))
         self._pending.clear()
         if proc is not None:
@@ -267,14 +273,14 @@ class HeliosSpatialMap:
                     raise ConnectionError("VMR worker unavailable")
                 if action == "navigate" and self._completion is None:
                     self._completion = NavigationCompletion()
-                self._pending[ident] = future
+                self._pending[ident] = (action, future)
                 proc.stdin.write(json.dumps({"id": ident, "action": action, **args}) + "\n")
                 proc.stdin.flush()
             reply = future.result(timeout=25)
             if "error" in reply:
                 raise ValueError(reply["error"])
             return reply["result"]
-        except TimeoutError as exc:
+        except FutureTimeout as exc:
             raise RuntimeError("VMR command timed out; check chassis state before retrying") from exc
         finally:
             with self._lock:
@@ -318,14 +324,15 @@ class HeliosSpatialMap:
         return self.recording or self.control.building or self.preview_map or self.payload()["map_name"]
 
     def _points(self, name):
-        if self.recording or self.control.building:
-            return b"".join(XYZ.pack(*pt) for pt in self.voxels.values()), "recording" if self.recording else "dds"
-        if not name:
-            return b"", "none"
-        if self._unsaved_cloud and self._unsaved_cloud[0] == name:
-            return self._unsaved_cloud[1], "recording"
-        source, points = self.cloud.read(name, self.cloud_path(name), self.native_path(name))
-        return points, source
+        with self._lock:
+            if self.recording or self.control.building:
+                # Each voxel holds one packed XYZ record from the worker.
+                return b"".join(self.voxels.values())
+            if not name:
+                return b""
+            if self._unsaved_cloud and self._unsaved_cloud[0] == name:
+                return self._unsaved_cloud[1]
+            return self.cloud.read(name, self.cloud_path(name), self.native_path(name))
 
     def _save(self):
         with self._lock:
@@ -333,7 +340,7 @@ class HeliosSpatialMap:
                 name, points = self._unsaved_cloud
             else:
                 name = self.display_name()
-                points, _ = self._points(name)
+                points = self._points(name)
         if not name or not points:
             return False
         save_pcd(self.cloud_path(name), points)
@@ -352,7 +359,7 @@ class HeliosSpatialMap:
             if recording:
                 # Freeze the final scan even on disconnect. Mapping can keep filling voxels.
                 with self._lock:
-                    points, _ = self._points(name)
+                    points = self._points(name)
                     self.recording = None
                     if points:
                         self._unsaved_cloud = (name, points)
@@ -366,20 +373,19 @@ class HeliosSpatialMap:
             return
         current = self.payload()
         name = self.display_name()
-        points, source = self._points(name)
         pose = current["localization"] if self.control.building or self.recording or name == current["map_name"] else None
-        status = "recording" if self.recording else "mapping" if self.control.building else "localized" if pose else "idle"
-        path = self.native_path(name) if name in self._map_names else self.cloud_path(name) if name else None
-        frame = mapping_frame(points, pose, self.control.tags(name), name, maps=self.maps(tags=True),
-                              point_source=source, map_status=status, native_pcd_path=str(path) if path else None,
-                              local_pcd_available=bool(path and path.is_file()))
+        frame = mapping_frame(self._points(name), pose, self.control.tags(name))
         message = self._cloud_message()
         message.data = array("B", frame)
         self._map_publisher.publish(message)
 
     def _info(self, state):
-        return {"state": state, "topic_out": self.get_tool()["topic_out"], **self._catalog_info(len(self.maps())),
-                "slam_info_count": self._sample_count, "startup_error": self._data.get("message")}
+        with self._lock:
+            busy = bool(self._navigation) or any(
+                action in ("navigate", "relocalize") for action, _ in self._pending.values())
+            return {"state": state, "busy": busy, "topic_out": self.get_tool()["topic_out"],
+                    **self._catalog_info(len(self.maps())), "slam_info_count": self._sample_count,
+                    "startup_error": self._data.get("message")}
 
     def _catalog_info(self, count):
         return {"active_map": self.display_name(), "cloud_dir": str(self.control.path.parent),
@@ -435,8 +441,6 @@ class HeliosSpatialMap:
 
     def _enable(self, key):
         with self._lock:
-            if not self._sdk.is_dir():
-                raise ValueError("Helios spatial VMR SDK is unavailable")
             self.control.open()
             if self._process is None:
                 self._data = {"state": "waiting"}
@@ -514,9 +518,10 @@ class HeliosSpatialMap:
                     with self._operations:
                         return self._stop_navigation(args)
                 return self._stop_navigation(args)
+            # The workbench asks for busy while another request awaits the VMR reply.
+            if action == "info":
+                return self._card_info(key)
             with self._operations:
-                if action == "info":
-                    return self._card_info(key)
                 if action == "config":
                     return {"state": "configured"}
                 if action == "stop":

@@ -111,8 +111,8 @@ def load_native_cloud(origin, name, path):
 def load_cloud(origin, name, recorded_path, native_path):
     if recorded_path.is_file():
         with recorded_path.open("rb") as stream:
-            return "cached_cloud", read_pcd(stream)
-    return "local_pcd", load_native_cloud(origin, name, native_path)
+            return read_pcd(stream)
+    return load_native_cloud(origin, name, native_path)
 
 
 class SavedCloud:
@@ -142,9 +142,11 @@ class SavedCloud:
                 self.pending, self.retry_at = None, time.monotonic() + 5
         if not self.pending and time.monotonic() >= self.retry_at:
             self.pending = self.pool.submit(load_cloud, self.origin, name, recorded_path, native_path)
-        return "none", b""
+        return b""
 
-def mapping_frame(points, pose, tags, map_name, **metadata):
+
+def mapping_frame(points, pose, tags):
+    """Core sensor/mapping v2: full XYZ cloud including tag markers, yaw in display coordinates."""
     markers = bytearray()
     for tag in tags:
         if len(markers) >= 12000 * XYZ.size:
@@ -159,12 +161,6 @@ def mapping_frame(points, pose, tags, map_name, **metadata):
     count = len(points) // XYZ.size
     if count > capacity:
         points = b"".join(points[(i*count//capacity)*12:(i*count//capacity)*12+12] for i in range(capacity))
-    robot = {"x": 0., "y": 0., "yaw": 0., "pose_available": bool(pose)}
-    if pose:
-        robot.update(x=pose["x"], y=pose["y"], yaw=pose["theta"])
-    meta = json.dumps({"version": 3, "active_map": map_name, "robot": robot, "tags": tags,
-                       "map_points": len(points)//12, "tag_overlay_points": len(markers)//12,
-                       "view_guard_points": 0, **metadata}, ensure_ascii=False, allow_nan=False).encode()
-    return (struct.pack("<fffBI", robot["x"], robot["y"], -robot["yaw"], 7,
-                        (len(points) + len(markers)) // 12) + points + markers
-            + struct.pack("<I", len(meta)) + meta)
+    x, y, yaw = (pose["x"], pose["y"], -pose["theta"]) if pose else (0., 0., 0.)
+    count = (len(points) + len(markers)) // XYZ.size
+    return struct.pack("<fffBI", x, y, yaw, 0x03, count) + points + markers

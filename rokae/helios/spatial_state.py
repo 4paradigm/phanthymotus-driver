@@ -29,8 +29,7 @@ class ChassisMapState:
         pool = json.loads(base.data_pool or "{}")
         if not isinstance(pool, dict):
             raise ValueError("invalid chassis data pool")
-        mode = pool.get("mapping")
-        mapping = str(mode) == "1" if mode is not None else None
+        mapping = {"0": False, "1": True}.get(str(pool.get("mapping")))
         pose = loc.current_state
         located = (loc.locate == 1 and loc.HasField("current_state")
                    and all(math.isfinite(v) for v in (pose.x, pose.y, pose.theta)))

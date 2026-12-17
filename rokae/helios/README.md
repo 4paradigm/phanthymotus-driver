@@ -32,11 +32,13 @@
 
 如果原厂 SDK 未回传取消结果，导航以结果未知结束。操作员在原厂界面确认旧任务结束且底盘已安全停止后，可执行 `stop_nav(confirm_inactive=true)` 解除阻塞。
 
-地图卡用 `select_map` 预览已存地图，选择预览图不切换底盘地图。监控页显示原厂 PCD 或按地图坐标转换的二维占据栅格。建图时预览跟随新图。通过 `record_cloud(map_name)`、`stop_record_cloud` 和 `save_cloud` 可录制或保存本地预览点云。仅在本地录制的点云可以选择和显示；底盘定位使用通过建图流程创建的原厂地图。
+地图卡用 `select_map` 预览已存地图，选择预览图不切换底盘地图。监控页按 `sensor/mapping` v2 显示原厂 PCD 或按地图坐标转换的二维占据栅格。帧头携带车身位姿，XYZ 点集包含标签位置和朝向标记。地图目录和各图标签通过地图卡的 `list_maps` 获取，控制卡的 `list_tags` 查询当前地图的点位。建图时预览跟随新图。通过 `record_cloud(map_name)`、`stop_record_cloud` 和 `save_cloud` 可录制或保存本地预览点云。仅在本地录制的点云可以选择和显示；底盘定位使用通过建图流程创建的原厂地图。
 
-底盘停稳且导航空闲时，在运行中的画布选择地图卡的「重定位」并执行。工作台会打开底盘当前加载的原厂地图。从车身所在位置拖向车头方向，再点击确认。
+底盘停稳且导航空闲时，在运行中的画布选择地图卡的「重定位」并执行。工作台会打开底盘当前加载的原厂地图。从车身所在位置拖向车头方向，再点击确认。导航执行、暂停或重定位期间，地图卡的 `info` 返回 `busy=true`，工作台等待操作结束后再关闭。
 
-部署清单将完整 VMR SDK 挂载到 `/opt/helios-spatial-sdk`，主机默认目录为 `/opt/phanthy-motus/vendor/vmr-runtime/vmr-sdk`，可用 `HELIOS_VMR_SDK_DIR` 覆盖。地图标签与缓存位于 `/var/lib/helios-spatial`。导航与手臂控制共用 Core 的只读证书挂载。部署前确认 `HELIOS_CORE_CA_FILE`（默认 `/opt/phanthy-motus/data/certs/cert.pem`）指向 Core 公共证书。
+空间卡使用与车载控制器匹配的完整 VMR SDK。将主机的 `HELIOS_VMR_SDK_DIR` 指向厂商对应版本的目录（默认 `/opt/phanthy-motus/vendor/vmr-runtime/vmr-sdk`），部署清单将它只读挂载到 `/opt/helios-spatial-sdk`。其 `lib/` 下须有适用于 Linux arm64、CPython 3.12 的 `map_manager`、`point_cloud`、`nav`、`localization` 和 `py_client_common`。镜像内的里程计运行库不含前两个模块。VMR 地址默认沿用 AGVInfo 主机，端口为 9003，可通过 `HELIOS_VMR_HOST` 或 `spatial_map_sdk_host`、`spatial_map_sdk_port` 覆盖。标签库由 `spatial_db` 指定，点云缓存在同一目录。
+
+导航与手臂控制共用 Core 的只读证书挂载。部署前确认 `HELIOS_CORE_CA_FILE`（默认 `/opt/phanthy-motus/data/certs/cert.pem`）指向 Core 公共证书。导航通过回环地址回调时，按官方 Core 证书中的 `phanthy-motus` 校验服务器名称。使用非回环地址时，证书须匹配 URL 中的主机名。
 
 ## 手臂控制 `arm_control`
 

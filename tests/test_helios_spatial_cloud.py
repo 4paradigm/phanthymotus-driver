@@ -1,5 +1,4 @@
 import io
-import json
 import math
 import struct
 from types import SimpleNamespace
@@ -20,11 +19,18 @@ def test_saved_native_xyz_matches_core_wire_format():
         z.writestr("lidmap/lab/map.pcd", header + records)
     kind, points = read_map(data, "lab")
     assert kind == "pcd"
-    frame = mapping_frame(points, {"x": 1, "y": -3, "theta": 0.5}, [], "lab")
-    assert struct.unpack_from("<fffBI", frame) == (1, -3, -0.5, 7, 2)
-    assert list(XYZ.iter_unpack(frame[17:41])) == [(1, 2, 3), (-1, -2, -3)]
-    length, = struct.unpack_from("<I", frame, 41)
-    assert len(frame[45:]) == length and json.loads(frame[45:])["active_map"] == "lab"
+    frame = mapping_frame(points, {"x": 1, "y": -3, "theta": 0.5}, [])
+    assert struct.unpack_from("<fffBI", frame) == (1, -3, -0.5, 3, 2)
+    assert list(XYZ.iter_unpack(frame[17:])) == [(1, 2, 3), (-1, -2, -3)]
+
+
+def test_v2_tag_markers_fit_the_core_point_budget():
+    points = XYZ.pack(1, 2, 3) * 80000
+    frame = mapping_frame(points, None, [{"x": 4, "y": 5, "yaw": math.pi / 2}])
+    assert struct.unpack_from("<fffBI", frame) == (0, 0, 0, 3, 80000)
+    assert len(frame) == 17 + 80000 * XYZ.size
+    assert XYZ.unpack_from(frame, 17) == (1, 2, 3)
+    assert XYZ.unpack_from(frame, -XYZ.size) == pytest.approx((4, 5.36, .12))
 
 
 def test_grid_only_archive_uses_yaml_origin_and_occupied_cell_centres():

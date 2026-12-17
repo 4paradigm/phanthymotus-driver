@@ -4,7 +4,20 @@
 
 同一份七步调用在 G1 和 Helios 的卡片分发入口执行：建图、途中打点、查询标签、保存、加载、查看地图目录、移除标签。测试用模拟硬件反馈，读取相同的回包字段。Helios 专项另验证原厂图与预览图隔离、地图删除归属、点云保存与读回，以及导航到达、失败、取消、暂停恢复、任务替换和停滞的 HTTPS ACP 回调。
 
-机载 VMR 已核对 `NavigateParams`、自由导航和 `delete_map` 签名。当前双卡画布的现场建图、重定位及底盘实际行驶待验收。
+## ROKAE Helios-2.1 真机验证
+
+开发者在 Helios-2.1 上完成两项导航实测。按坐标调用 `navigate_to_pose`，底盘行驶至指定目标。另一次导航途中调用 `pause_nav`，底盘停止，调用 `resume_nav` 后继续行驶并到达原目标。上述结果为现场定性观察，未记录该轮镜像标签和末点误差。
+
+机上完整 VMR SDK 的 `lib/` 目录已核对地图、点云、导航和定位模块。导航回调使用 Core 挂载的公共证书，机上 Core 与官方稳定版 Core 的证书均通过以下名称校验。
+
+```bash
+cert="${HELIOS_CORE_CA_FILE:-/opt/phanthy-motus/data/certs/cert.pem}"
+openssl verify -CAfile "$cert" -verify_hostname phanthy-motus "$cert"
+```
+
+## 空间卡离线回归
+
+`tests/test_helios_spatial_cloud.py` 按监控端的 v2 帧头和点数解码位姿、点云与标签标记。`tests/test_helios_spatial_map.py` 通过回环 MCP 验证工作台忙闲切换、暂停恢复的动作标识、取消终态、证书不受信或名称不匹配时拒绝回调等行为。
 
 ## 自动验证
 
