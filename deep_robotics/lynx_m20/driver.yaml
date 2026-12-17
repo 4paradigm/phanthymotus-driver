@@ -38,3 +38,4 @@ cards:
   - { name: charging,              type: actuator }
   - { name: device,                type: actuator }
   - { name: battery,               type: sensor }
+  - { name: gas_sensor,            type: sensor }
