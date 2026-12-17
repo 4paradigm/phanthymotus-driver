@@ -10,7 +10,7 @@ DRIVER = Path(__file__).resolve().parents[1] / "deep_robotics" / "lynx_m20"
 sys.path.insert(0, str(DRIVER))
 try:
     from heading_hold import HeadingHold
-    from device import M20MotionPlugin, M20Nodes
+    from device import M20ChargePlugin, M20MotionPlugin, M20Nodes
     from heading_hold_plugin import HeadingHoldPlugin
     from common.vendor_runtime import DriverBundle
     import device
@@ -159,6 +159,20 @@ def test_canvas_stopping_enable_releases_heading_hold(driver):
     assert not states[-1]["active"]
     assert bundle.dispatch("heading_hold_enable", {"action": "stop"}) == {"state": "idle"}
     assert len(frames) == 3
+
+
+def test_charging_lifecycle_is_inert_and_actual_charge_is_arbitrated(driver):
+    nodes, bundle, _, _, frames, _, requests = driver
+    bundle.plugins.append(M20ChargePlugin(nodes))
+    assert enable(bundle)["active"]
+    assert bundle.dispatch("charging", {"action": "start"}) == {"state": "ready"}
+    assert bundle.dispatch("charging", {"action": "stop"}) == {"state": "idle"}
+    with pytest.raises(ValueError, match="chassis busy: heading_hold"):
+        bundle.dispatch("charging", {"action": "start_charging"})
+    assert requests == frames == []
+    bundle.dispatch("heading_hold_disable", {})
+    bundle.dispatch("charging", {"action": "start_charging"})
+    assert requests == [(2, 24, {"Charge": 1})]
 
 
 def test_mcp_rejects_other_nav_publisher(driver):

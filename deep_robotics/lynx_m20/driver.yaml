@@ -40,3 +40,5 @@ cards:
   - { name: heading_hold_disable,  type: actuator }
   - { name: charging,              type: actuator }
   - { name: device,                type: actuator }
+  - { name: lights,                type: actuator }
+  - { name: battery,               type: sensor }

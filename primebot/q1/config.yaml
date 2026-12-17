@@ -4,8 +4,19 @@ ros_namespace: primebot_q1
 ros:
   robot_domain_id: 0
   core_domain_id: 42
+light:
+  # The firmware uses the chest strip for its own low-battery indication at 25%
+  # and 15%. Writes are refused at or below this percentage so the card cannot
+  # paint over that warning; lower it to 15 to only respect the second stage.
+  low_battery_percent: 25
 mic:
   pulse_server: ""
   source: alsa_input.platform-aw89403_sound.pro-input-0
 vision_capture:
   rtsp_url: "rtsp://127.0.0.1:2554/live_head_monocular_centra"
+camera_rgb:
+  relay_port: 15848
+  isp_fps: 15
+  isp_jpeg_quality: 80
+  max_width: 640
+  autostart: true
