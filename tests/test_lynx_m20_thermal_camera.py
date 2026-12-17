@@ -11,6 +11,13 @@ class CardTest(unittest.TestCase):
         self.assertNotIn('name: thermal_camera,', (DRIVER/"driver.yaml").read_text(encoding="utf-8"))
         self.assertIn('thermal_camera.py', (DRIVER/"Dockerfile").read_text(encoding="utf-8"))
         self.assertIn('thermal_camera:', (DRIVER/"config.yaml").read_text(encoding="utf-8"))
+        self.assertNotIn('thermometry.py', (DRIVER/"Dockerfile").read_text(encoding="utf-8"))
+        self.assertNotIn('thermometry', (DRIVER/"device.py").read_text(encoding="utf-8"))
+
+        import yaml
+        config = yaml.safe_load((DRIVER / "config.yaml").read_text(encoding="utf-8"))
+        self.assertEqual(201, config["thermal_camera"]["snapshot_channel_id"])
+        self.assertEqual(202, config["thermal_camera"]["rtsp_channel_id"])
 
     def test_no_boot_capture(self):
         card=build(None,"test",{})
