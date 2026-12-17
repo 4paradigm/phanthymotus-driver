@@ -7,6 +7,7 @@ import json
 import math
 import os
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -407,6 +408,55 @@ def test_plugin_lifecycle_50hz_and_failsafe_stop() -> None:
     assert published[-1]["active"] is False
     assert published[-1]["connected"] is False
     assert published[-1]["axes"] == evdev_reader.ZERO_AXES
+
+
+def test_concurrent_stop_during_start_cleans_up_reader_and_publisher() -> None:
+    entered_start = threading.Event()
+    release_start = threading.Event()
+    pub_closed = threading.Event()
+
+    class SlowPublisher(ros2.GamepadRosPublisher):
+        def start(self) -> None:
+            entered_start.set()
+            release_start.wait(timeout=2.0)
+            super().start()
+
+        def close(self) -> None:
+            super().close()
+            pub_closed.set()
+
+    reader = evdev_reader.DualSenseReader(
+        device_path="/nonexistent/dualsense",
+        reconnect_interval_s=0.05,
+    )
+    pub = SlowPublisher(publish_fn=lambda _raw: None)
+    plugin = device.DualSensePlugin({"publish_hz": 50}, reader=reader, publisher=pub)
+
+    start_result: dict = {}
+
+    def run_start() -> None:
+        start_result.update(plugin.start())
+
+    t = threading.Thread(target=run_start, daemon=True)
+    t.start()
+    assert entered_start.wait(timeout=2.0)
+
+    # Call stop() while start() is blocked inside publisher.start()
+    stop_res = plugin.stop()
+    assert stop_res["state"] == "idle"
+    pub_closed.clear()
+
+    # Let start() finish publisher.start() and reader.start()
+    release_start.set()
+    t.join(timeout=2.0)
+    assert not t.is_alive()
+
+    # Aborted start() must stop reader and close publisher, leaking nothing
+    assert start_result["state"] == "idle"
+    assert plugin.running is False
+    assert pub.started is False
+    assert pub_closed.is_set()
+    assert reader._thread is None
 
 
 def test_mcp_http_server_health_and_rpc_lifecycle() -> None:

@@ -121,11 +121,20 @@ class DualSensePlugin:
             name=f"dualsense-pub-{gen}",
             daemon=True,
         )
+        aborted = False
+        cleanup_needed = False
         with self._lock:
             if self._generation != gen or not self._running:
-                stop_event.set()
-                return self._status_locked()
-            self._pub_thread = thread
+                aborted = True
+                cleanup_needed = not self._running
+            else:
+                self._pub_thread = thread
+        if aborted:
+            stop_event.set()
+            if cleanup_needed:
+                self._reader.stop(timeout=2.0)
+                self._publisher.close()
+            return self.info()
         thread.start()
         print(f"[dualsense] gamepad sensor started ({self.publish_hz:.0f} Hz -> {self.topic})", flush=True)
         return self.info()
