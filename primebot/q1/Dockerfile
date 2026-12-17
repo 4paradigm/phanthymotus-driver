@@ -32,6 +32,10 @@ RUN command -v parec >/dev/null && /bin/bash -ec 'source /opt/ros/humble/setup.b
 RUN gst-inspect-1.0 v4l2src >/dev/null && gst-inspect-1.0 jpegenc >/dev/null \
     && gst-inspect-1.0 videorate >/dev/null && gst-inspect-1.0 videoscale >/dev/null \
     && /usr/bin/python3 -c "from primebot.q1 import camera_rgb, camera_relay"
+# The image test runner replaces CMD, so the loader must see the ROS
+# libraries before it starts Python. Keep schema tools off the runtime path.
+ENV LD_LIBRARY_PATH=/q1_ws/install/aimdk_msgs/lib:/ros_ws/install/audio_msgs/lib:/opt/ros/humble/lib:/opt/ros/humble/lib/aarch64-linux-gnu:/opt/ros/humble/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}
+RUN python3 -m pip install --no-cache-dir --target /opt/q1-test-deps 'jsonschema>=4.17,<5'
 EXPOSE 15748
 ENTRYPOINT []
 CMD ["/bin/bash", "-c", "source /opt/ros/humble/setup.bash && source /ros_ws/install/setup.bash && source /q1_ws/install/setup.bash && exec /usr/bin/python3 /work/primebot/q1/main.py"]
