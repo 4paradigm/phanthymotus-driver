@@ -381,14 +381,7 @@ class S10ControlledSpatialPlugin:
             if action == "stop_nav":
                 with self._dispatch_lock:
                     self._cancel_epoch += 1
-                    response = self.navigation.dispatch("cancel", args)
-                items = response.get("PatrolDevice", {}).get("Items", {})
-                if "ErrorCode" in items:
-                    if items["ErrorCode"] == 0:
-                        return {**response, "status": "stopped", "api_result": response}
-                    return {**response, "ok": False, "code": "CANCEL_FAILED",
-                            "error": "native cancellation failed", "api_result": response}
-                return response
+                    return self.navigation.dispatch("cancel", args)
             return self.navigation.dispatch(action, args)
         if action == "info":
             return {"state": "ready", "mode": self.mode,

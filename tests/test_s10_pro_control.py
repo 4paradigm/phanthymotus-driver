@@ -1349,7 +1349,7 @@ def test_navigation_cancel_reports_one_terminal_callback(monkeypatch):
                 started.set()
                 assert release.wait(1)
                 return {"state": "finished"}
-            return {"state": "cancel_sent"}
+            return {"ErrorCode": 0x2302}
 
     native = BlockingNative({"navigation_task_timeout": 2})
     plugin = device.S10NavigationPlugin(native)
@@ -1361,7 +1361,7 @@ def test_navigation_cancel_reports_one_terminal_callback(monkeypatch):
     assert conflict["code"] == "ACTION_IN_PROGRESS"
     from common.vendor_runtime import marked_strings
     assert not marked_strings(conflict)
-    assert plugin.dispatch("cancel", {}) == {"state": "cancel_sent"}
+    assert plugin.dispatch("cancel", {})["status"] == "cancelled"
     assert terminals == []
     plugin.response_sent(accepted["action_id"])
     plugin.response_sent(accepted["action_id"])
@@ -1381,7 +1381,7 @@ def test_navigation_request_timeout_reports_acp_error(monkeypatch):
         def request(self, *args, **kwargs):
             self.calls.append((args, kwargs))
             if args[1] == 0x00100004:
-                return {"state": "cancel_sent"}
+                return {"ErrorCode": 0}
             raise TimeoutError("navigation task timed out")
 
     plugin = device.S10NavigationPlugin(FailingNative({"navigation_task_timeout": 1}))
@@ -1938,11 +1938,40 @@ def test_controlled_spatial_native_speed_and_stop_response(spatial_card):
     goal = {"x": 1, "y": 2, "yaw_degrees": 0, "confirm": True}
     assert card.dispatch("goal", dict(goal, speed=0.5))["code"] == "INVALID_ARGUMENT"
     assert card.dispatch("goal", dict(goal, speed=1))["args"]["speed"] == 1
-    response = {"PatrolDevice": {"Items": {"ErrorCode": 0}}}
-    card.navigation.dispatch = lambda action, args: response
-    assert card.dispatch("stop_nav", {"confirm": True})["status"] == "stopped"
-    response["PatrolDevice"]["Items"]["ErrorCode"] = 1
-    assert card.dispatch("stop_nav", {"confirm": True})["code"] == "CANCEL_FAILED"
+
+
+@pytest.mark.parametrize("active", [False, True])
+@pytest.mark.parametrize("code, status", [
+    (0, "cancel_requested"), ("0", "cancel_requested"), ("0x0", "cancel_requested"),
+    (0x2300, "completed"), ("0x2302", "cancelled"), ("8962", "cancelled"),
+    (1, None), (None, None), ("invalid", None), (TimeoutError("timeout"), None),
+])
+def test_spatial_cancel_response(spatial_card, monkeypatch, active, code, status):
+    device = _load_device(monkeypatch)
+    card = spatial_card()
+    nav = card.navigation = device.S10NavigationPlugin(FakeNative({}))
+    events = []
+    nav._acp_callback = lambda *args: events.append(args)
+    if active:
+        nav._active_goal = pending = device._NavigationActionId(nav)
+
+    def request(*args):
+        assert args == (0x00100003, 0x00100004)
+        if isinstance(code, Exception):
+            raise code
+        return {"PatrolDevice": {"Items": {} if code is None else {"ErrorCode": code}}}
+
+    nav.native.request = request
+    reply = card.dispatch("stop_nav", {"confirm": True})
+    if status:
+        assert reply["status"] == status
+    else:
+        assert reply["code"] == "CANCEL_FAILED" and reply["ok"] is False
+    assert not events
+    if active:
+        nav.response_sent(pending)
+        expected = "completed" if status == "completed" else "cancelled" if status else "error"
+        assert len(events) == 1 and events[0][:2] == (pending, expected)
 
 
 def test_controlled_spatial_delete_only_removes_verified_map_tags(spatial_card, monkeypatch):
@@ -2070,6 +2099,7 @@ def test_controlled_spatial_corrupt_storage_is_preserved(spatial_card):
     path.write_text("{", encoding="utf-8")
     card = spatial_card()
     assert card.dispatch("tag_place", {"name": "dock"})["code"] == "PERSISTENCE_FAILED"
+    assert card.dispatch("list_tags", {})["code"] == "PERSISTENCE_FAILED"
     assert path.read_text(encoding="utf-8") == "{"
 
 
@@ -2169,6 +2199,7 @@ def test_controlled_spatial_stop_cancels_owned_goal_once(monkeypatch, spatial_ca
     device = _load_device(monkeypatch)
     card = spatial_card()
     nav = card.navigation = device.S10NavigationPlugin(FakeNative({}))
+    nav.native.request = lambda *args: {"ErrorCode": 0x2302}
     nav._active_goal = pending = device._NavigationActionId(nav)
     nav.response_sent(pending)
     events = []

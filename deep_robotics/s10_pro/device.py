@@ -1477,7 +1477,7 @@ class S10NavigationPlugin:
         return True
 
     @staticmethod
-    def _response_error(response):
+    def _response_code(response):
         body = response.get("PatrolDevice", response) if isinstance(response, dict) else {}
         items = body.get("Items", body) if isinstance(body, dict) else {}
         code = items.get("ErrorCode") if isinstance(items, dict) else None
@@ -1488,6 +1488,11 @@ class S10NavigationPlugin:
             value = int(raw_code, 16 if raw_code.startswith("0x") else 10)
         except (TypeError, ValueError):
             return str(code)
+        return value
+
+    @classmethod
+    def _response_error(cls, response):
+        value = cls._response_code(response)
         return None if value in {0, 0x2300, 0x2302} else value
 
     def _run_goal(self, action_id, items, timeout):
@@ -1563,29 +1568,38 @@ class S10NavigationPlugin:
             return "error", {"message": "navigation task failed", "status": raw}
         return None
 
-    def _cancel_goal(self, expected_id=None, failure=None):
+    def _cancel_goal(self, expected_id=None, failure=None, *, explicit=False):
         # Retain ownership until the cancellation request returns. A late timeout
         # from an earlier worker must never cancel the next goal.
         with self._goal_lock:
             action_id = self._active_goal
-            if action_id is None or (expected_id is not None and expected_id != action_id):
+            if (action_id is None and not explicit) or (expected_id is not None and expected_id != action_id):
                 return None
             result = {"state": "cancelled", "reason": "navigation_cancelled"}
+            response = None
             try:
                 response = self.native.request(0x00100003, 0x00100004)
-                error = self._response_error(response)
-                if error is not None:
-                    raise RuntimeError(f"cancel rejected: {error}")
+                code = self._response_code(response)
+                if code is None:
+                    raise RuntimeError("missing cancellation ErrorCode")
+                statuses = {0: "cancel_requested", 0x2300: "completed", 0x2302: "cancelled"}
+                if code not in statuses:
+                    raise RuntimeError(f"cancel rejected: {code}")
+                reply = {**response, "status": statuses[code], "api_result": response}
+                if code == 0x2300:
+                    result = {"state": "completed", "response": response}
                 if failure is not None:
                     result = {"state": "error", "message": failure}
             except Exception as exc:
                 result = {"state": "error", "reason": "navigation_cancel_failed", "message": str(exc)}
                 if failure is not None:
                     result["cause"] = failure
-                response = result
+                reply = {**result, "ok": False, "code": "CANCEL_FAILED", "error": str(exc),
+                         "api_result": response}
             self._active_goal = None
-        self._notify_after_reply(action_id, result["state"], result)
-        return response
+        if action_id is not None:
+            self._notify_after_reply(action_id, result["state"], result)
+        return reply
 
     def start(self): pass
     def stop(self):
@@ -1611,8 +1625,7 @@ class S10NavigationPlugin:
         if action == "info": return {"state": "ready"}
         if action == "status": return self.native.request(0x00100003, 0x00100001)
         if action == "cancel":
-            response = self._cancel_goal()
-            return response if response is not None else self.native.request(0x00100003, 0x00100004)
+            return self._cancel_goal(explicit=True)
         if action == "pose":
             response = self.native.request(0x00100003, 0x00200001)
             body = response.get("PatrolDevice", {}) if isinstance(response, dict) else {}
