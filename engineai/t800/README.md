@@ -56,6 +56,7 @@ Domain 69；Agent Core 数据流使用 Domain 42。驱动兼容两种部署方�
 | `native_node_control` | actuator | Native SDK 已注册 LogicNode 的动态 start/stop |
 | `virtual_gamepad` | actuator | Native SDK LCM 虚拟手柄：12 按键、6 模拟量和 7 种官方组合键 |
 | `safety` | actuator | 零速度、覆盖释放、关节阻尼及 passive/idle/stand 组合动作 |
+| `controlled_spatial` | actuator | 手动遥控建图（Odin2 里程计点云累积 → `.pcd`）、语义标记、地图管理与里程计闭环导航（`navigate_to_tag`/`navigate_to_pose`/`stop_nav`，无避障） |
 | `native_sdk` | actuator | Native SDK status/start/stop/restart |
 
 所有动作差异通过 `x-action-params` 声明。`loco` 始终要求机器人处于
@@ -233,6 +234,32 @@ PulseAudio——这是官方「aplay 播放 + pactl 音量」模型成立的前�
 缓冲会造成明显延迟）。`aplay` 带 `--buffer-time=100000 --period-time=20000`
 压低读前缓冲；部署侧设置 `PULSE_LATENCY_MSEC=40` 控制 PulseAudio
 tsched 延迟上限（见 `deploy/service.yml`）。
+
+### controlled_spatial：建图、语义标记与里程计导航
+
+人工遥控行走（遥控器/`virtual_gamepad`/`loco`）时按 Odin2 里程计位姿累积
+Odin2 SLAM 点云，生成并保存 `.pcd` 地图；支持语义标记（`tag_place`）、
+地图管理与 `load_map`（T800 无 SLAM 重定位，加载后需手动把机器人放回
+地图原点附近）。
+
+导航（`navigate_to_tag` / `navigate_to_pose`）复用 unitree/g1 的工具契约
+与 ACP 到达回调模式：动作立即返回 `action_id` 并异步执行，到达后经 ACP
+completion 回调 `completed`；`stop_nav` 取消（也是 `on_interrupt_motion`
+hook，`loco.stop_move` 等运动中断会同时取消导航）。T800 厂商栈没有
+Nav2（panther/unixai 走 vendor `NavigateToPose` action），因此后端为
+Odin2 里程计闭环航点跟踪：导航线程按位姿误差（先原地转向对准目标，
+再 P 控制前进）经 `loco` 速度流下发身体系速度指令，复用 loco 的 walk
+状态校验、watchdog 和零速释放；`loco` 卡未启用时导航动作明确报错。
+
+**无避障**： odometer 闭环只跟踪位姿，不会绕开障碍物，路径必须空旷；
+失速（`nav_stall_timeout_s`，默认 60s 无位移）或总超时
+（`navigation_timeout_s`，默认 180s）以 `error` 结束并归零速度流。
+到达判定与 g1 一致：平面距离 ≤ `nav_arrival_radius_m`（默认 0.30m）
+且航向误差 ≤ `nav_yaw_tolerance_rad`（默认 0.15rad），连续两个控制周期
+满足才判定完成。平移速度上限 `speed`（0.2–0.8 m/s，默认 0.5），原地
+转向角速度上限 `nav_max_turn_rad_s`（默认 0.6rad/s）。导航与手动
+`loco` 指令共用同一条速度流，导航期间请勿并发下发 `loco.move`。
+`get_pose` 返回当前里程计位姿，可用于导航前的目标换算。
 
 ## 运行
 

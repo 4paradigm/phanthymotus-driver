@@ -126,6 +126,15 @@ plugins:
     max_points: 5000000
     odometry_topic: /manifold/ODIN2/device0/odometry
     pointcloud_topic: /manifold/ODIN2/device0/cloud/slam
+    # 里程计闭环导航参数（无避障，速度上限同时受 loco 护栏约束）
+    navigation_timeout_s: 180
+    nav_arrival_radius_m: 0.30
+    nav_yaw_tolerance_rad: 0.15
+    nav_max_turn_rad_s: 0.6
+    nav_min_speed_m_s: 0.15
+    nav_step_duration_s: 0.5
+    nav_stall_timeout_s: 60
+    nav_pose_fresh_s: 1.0
   controlled_spatial_map:
     enabled: true
     db_path: /opt/phanthy-motus/data/mapping.db

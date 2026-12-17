@@ -6688,6 +6688,13 @@ class _MappingDB:
         self._conn.row_factory = sqlite3.Row
         self._migrate()
 
+    def close(self) -> None:
+        with threading.Lock():
+            try:
+                self._conn.close()
+            except sqlite3.Error:
+                pass
+
     def _migrate(self) -> None:
         self._conn.executescript(
             """
@@ -6828,13 +6835,27 @@ class ControlledSpatialPlugin:
 
     通过 Odin2 里程计位姿累积激光点云生成 .pcd 地图，支持开始/停止/取消建图、
     状态查询、地图管理、语义标记（tag）管理和已保存地图加载。
-    暂不包含 navigation（navigate_to_tag / navigate_to_pose）。
+    导航（navigate_to_tag / navigate_to_pose / stop_nav / get_pose）复用
+    unitree/g1 的工具契约与 ACP 到达回调模式。T800 厂商栈没有 Nav2
+    （panther/unixai 走 vendor NavigateToPose action），因此后端为
+    Odin2 里程计闭环航点跟踪：导航线程按位姿误差经 loco 速度流下发
+    身体系速度指令，到达判定与 stall/超时检测与 g1 一致。
     """
 
-    def __init__(self, plugin_config: dict, namespace: str, ros2):
+    _NAV_SPEED_MIN_M_S = 0.2
+    _NAV_SPEED_MAX_M_S = 0.8
+    _NAV_K_LINEAR = 0.5          # P 增益：距离 -> 前向速度
+    _NAV_K_YAW = 1.0             # P 增益：航向误差 -> 偏航角速度
+    _NAV_TURN_THRESHOLD_RAD = 0.5  # 朝向误差超过该值先原地转向
+    _NAV_ARRIVAL_HYSTERESIS_STEPS = 2  # 连续满足到达条件后才判定完成
+
+    def __init__(self, plugin_config: dict, namespace: str, ros2, locomotion=None):
         self._config = plugin_config
         self._ns = namespace
         self._ros2 = ros2
+        # 导航复用 loco 的速度流与安全护栏（walk 状态校验、watchdog、零速释放）；
+        # 未启用 loco 卡时导航动作明确报错而不是静默失效。
+        self._locomotion = locomotion
 
         self._map_save_dir = plugin_config.get("map_save_dir", "/opt/phanthy-motus/data/maps")
         db_path = plugin_config.get("db_path", "/opt/phanthy-motus/data/mapping.db")
@@ -6859,6 +6880,38 @@ class ControlledSpatialPlugin:
         self._frame_count = 0
         self._lock = threading.Lock()
 
+        # 导航配置与状态（g1 controlled_spatial 同构）
+        self._nav_timeout_s = float(plugin_config.get("navigation_timeout_s", 180))
+        self._nav_arrival_radius_m = float(plugin_config.get("nav_arrival_radius_m", 0.30))
+        self._nav_yaw_tolerance_rad = float(plugin_config.get("nav_yaw_tolerance_rad", 0.15))
+        self._nav_max_turn_rad_s = float(plugin_config.get("nav_max_turn_rad_s", 0.6))
+        self._nav_step_duration_s = float(plugin_config.get("nav_step_duration_s", 0.5))
+        self._nav_loop_interval_s = float(plugin_config.get("nav_loop_interval_s", 0.05))
+        self._nav_stall_timeout_s = float(plugin_config.get("nav_stall_timeout_s", 60))
+        self._nav_min_speed_m_s = float(plugin_config.get("nav_min_speed_m_s", 0.15))
+        self._pose_fresh_s = float(plugin_config.get("nav_pose_fresh_s", 1.0))
+        for name, value, bound in (
+            ("navigation_timeout_s", self._nav_timeout_s, 3600),
+            ("nav_arrival_radius_m", self._nav_arrival_radius_m, 5.0),
+            ("nav_yaw_tolerance_rad", self._nav_yaw_tolerance_rad, math.pi),
+            ("nav_max_turn_rad_s", self._nav_max_turn_rad_s, 2.0),
+            ("nav_step_duration_s", self._nav_step_duration_s, 5.0),
+            ("nav_loop_interval_s", self._nav_loop_interval_s, 1.0),
+            ("nav_stall_timeout_s", self._nav_stall_timeout_s, 3600),
+            ("nav_min_speed_m_s", self._nav_min_speed_m_s, 2.0),
+            ("nav_pose_fresh_s", self._pose_fresh_s, 10.0),
+        ):
+            if not math.isfinite(value) or value <= 0 or value > bound:
+                raise ValueError(f"{name} must be finite within (0, {bound}]")
+        self._nav_lock = threading.Lock()
+        self._nav_cancel = threading.Event()
+        self._nav_thread: threading.Thread | None = None
+        self._nav_action_id: str | None = None
+        self._nav_target: dict | None = None
+        self._nav_label: str | None = None
+        self._last_navigation: dict | None = None
+        self._pose_ts = 0.0  # monotonic stamp，导航用位姿新鲜度判定
+
         # 启动时从 DB 恢复上次的 active_map（持久化）
         saved_active = self._db.get_state("active_map")
         if saved_active and self._db.get_map(saved_active):
@@ -6879,42 +6932,68 @@ class ControlledSpatialPlugin:
         )
 
     def get_tool(self) -> dict:
+        schema = action_schema(
+            {
+                "start_mapping": (["map_name", "overwrite"], "开始建图，用遥控器或 loco 控制机器人行走。若同名地图已存在需 overwrite=true 才允许覆盖"),
+                "stop_mapping": ([], "停止建图，体素下采样后保存 .pcd 地图"),
+                "cancel_mapping": ([], "取消建图，丢弃已累积点云，不保存"),
+                "mapping_status": ([], "查询当前建图状态、实时位姿和已累积点数"),
+                "list_maps": ([], "列出所有已保存地图"),
+                "delete_map": (["map_name"], "删除指定地图及 .pcd 文件"),
+                "tag_place": (["name", "description"], "在当前位置打语义标记，关联到活动地图"),
+                "untag_place": (["name"], "删除指定名称的位置标记"),
+                "list_tags": ([], "列出当前活动地图的所有标记，含相对机器人的距离和方位"),
+                "load_map": (["map_name"], "加载已保存地图为活动地图（不做重定位，需手动将机器人放置在地图原点附近）"),
+                "navigate_to_tag": (["tag_name", "speed"], "导航到指定语义标记，异步执行，到达后经 ACP 回调完成（里程计闭环，无避障）"),
+                "navigate_to_pose": (["x", "y", "yaw", "speed"], "导航到地图坐标（活动地图的里程计系），异步执行，到达后经 ACP 回调完成"),
+                "stop_nav": ([], "停止并取消当前导航"),
+                "get_pose": ([], "查询当前里程计位姿"),
+            },
+            {
+                "map_name": {"type": "string", "description": "地图名称"},
+                "overwrite": {"type": "boolean", "description": "地图已存在时是否覆盖（默认 false，防止误操作覆盖已有地图）", "default": False},
+                "name": {"type": "string", "description": "标记名称"},
+                "description": {"type": "string", "description": "标记描述（可选）"},
+                "tag_name": {"type": "string", "description": "导航目标标记名称（需与 tag_place 名称完全一致）"},
+                "x": {"type": "number", "description": "目标 X 坐标，米（活动地图里程计系）"},
+                "y": {"type": "number", "description": "目标 Y 坐标，米（活动地图里程计系）"},
+                "yaw": {"type": "number", "description": "目标朝向，rad"},
+                "speed": {
+                    "type": "number",
+                    "minimum": self._NAV_SPEED_MIN_M_S,
+                    "maximum": self._NAV_SPEED_MAX_M_S,
+                    "default": 0.5,
+                    "description": "导航平移速度上限 m/s（默认 0.5）",
+                },
+            },
+            "建图与导航动作",
+            completion=(
+                ["navigate_to_tag", "navigate_to_pose"],
+                int(self._nav_timeout_s) + 15,
+            ),
+        )
+        schema["x-hooks"] = {"on_interrupt_motion": {"action": "stop_nav"}}
         return {
             "name": "controlled_spatial",
             "type": "actuator",
             "multiInstance": False,
             "description": (
-                "T800 人工控制建图与语义标记卡片（与 unitree/g1 controlled_spatial 对齐）。"
+                "T800 人工控制建图、语义标记与里程计导航卡片（与 unitree/g1 controlled_spatial 对齐）。"
                 "人工遥控行走时按 Odin2 里程计位姿累积点云，生成并保存 .pcd 地图。"
-                "支持开始/停止/取消建图、状态查询、地图管理、语义标记（tag）管理和已保存地图加载。"
+                "支持开始/停止/取消建图、状态查询、地图管理、语义标记（tag）管理、已保存地图加载，"
+                "以及基于里程计闭环的 navigate_to_tag / navigate_to_pose 导航（无避障，需空旷场地）。"
             ),
-            "inputSchema": action_schema(
-                {
-                    "start_mapping": (["map_name", "overwrite"], "开始建图，用遥控器或 loco 控制机器人行走。若同名地图已存在需 overwrite=true 才允许覆盖"),
-                    "stop_mapping": ([], "停止建图，体素下采样后保存 .pcd 地图"),
-                    "cancel_mapping": ([], "取消建图，丢弃已累积点云，不保存"),
-                    "mapping_status": ([], "查询当前建图状态、实时位姿和已累积点数"),
-                    "list_maps": ([], "列出所有已保存地图"),
-                    "delete_map": (["map_name"], "删除指定地图及 .pcd 文件"),
-                    "tag_place": (["name", "description"], "在当前位置打语义标记，关联到活动地图"),
-                    "untag_place": (["name"], "删除指定名称的位置标记"),
-                    "list_tags": ([], "列出当前活动地图的所有标记，含相对机器人的距离和方位"),
-                    "load_map": (["map_name"], "加载已保存地图为活动地图（不做重定位，需手动将机器人放置在地图原点附近）"),
-                },
-                {
-                    "map_name": {"type": "string", "description": "地图名称"},
-                    "overwrite": {"type": "boolean", "description": "地图已存在时是否覆盖（默认 false，防止误操作覆盖已有地图）", "default": False},
-                    "name": {"type": "string", "description": "标记名称"},
-                    "description": {"type": "string", "description": "标记描述（可选）"},
-                },
-                "建图动作",
-            ),
+            "inputSchema": schema,
         }
 
     def start(self) -> None:
         pass
 
     def stop(self) -> None:
+        self.stop_nav()
+        thread = self._nav_thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=3.0)
         if self._is_mapping:
             self._destroy_cloud_subscription()
             print("[controlled_spatial] driver shutdown, mapping stopped without saving", flush=True)
@@ -6924,11 +7003,22 @@ class ControlledSpatialPlugin:
             self._node.destroy_node()
         except Exception:
             pass
+        self._db.close()
 
     def dispatch(self, action: str, args: dict) -> dict:
-        if action in ("start", "info"):
+        if action in ("start",):
             return {"state": "ready"}
+        if action == "info":
+            with self._nav_lock:
+                nav = {
+                    "state": "navigating" if self._nav_thread_is_active() else "idle",
+                    "target": self._nav_target,
+                    "label": self._nav_label,
+                    "last_navigation": self._last_navigation,
+                }
+            return {"state": "ready", "navigation": nav}
         if action == "stop":
+            self.stop_nav()
             return {"state": "idle"}
         if action == "start_mapping":
             return self._start_mapping(args.get("map_name", ""), args.get("overwrite", False))
@@ -6950,6 +7040,14 @@ class ControlledSpatialPlugin:
             return self._list_tags()
         if action == "load_map":
             return self._load_map(args.get("map_name", ""))
+        if action == "navigate_to_tag":
+            return self._navigate_to_tag(args)
+        if action == "navigate_to_pose":
+            return self._navigate_to_pose(args)
+        if action == "stop_nav":
+            return self.stop_nav()
+        if action == "get_pose":
+            return self._get_pose_action()
         return {"error": f"unknown controlled_spatial action: {action}"}
 
     # ── Action handlers ──────────────────────────────────────────────
@@ -7194,6 +7292,252 @@ class ControlledSpatialPlugin:
             "note": "T800 无 SLAM 重定位服务，请手动将机器人放置在地图原点附近",
         }
 
+    # ── Navigation（里程计闭环，g1 契约）─────────────────────────────
+
+    def _navigate_to_tag(self, args: dict) -> dict:
+        tag_name = str(args.get("tag_name", "")).strip()
+        if not tag_name:
+            return {"error": "tag_name is required"}
+        active_map = self._active_map
+        if not active_map:
+            return {"error": "no active map; call start_mapping or load_map first"}
+        pois = self._db.list_pois(active_map)
+        poi = next((p for p in pois if p["name"] == tag_name), None)
+        if poi is None:
+            return {
+                "error": f"tag '{tag_name}' not found in map '{active_map}'",
+                "available": [p["name"] for p in pois],
+            }
+        target = {
+            "x": float(poi["x"]),
+            "y": float(poi["y"]),
+            "yaw": float(poi.get("yaw", 0.0)),
+        }
+        return self._start_navigation(target, tag_name, args)
+
+    def _navigate_to_pose(self, args: dict) -> dict:
+        active_map = self._active_map
+        if not active_map:
+            return {"error": "no active map; call start_mapping or load_map first"}
+        try:
+            target = {key: float(args.get(key)) for key in ("x", "y", "yaw")}
+        except (TypeError, ValueError):
+            return {"error": "x, y and yaw must be numbers"}
+        if not all(math.isfinite(value) for value in target.values()):
+            return {"error": "x, y and yaw must be finite"}
+        return self._start_navigation(
+            target, f"pose({target['x']:g},{target['y']:g})", args
+        )
+
+    def _start_navigation(self, target: dict, label: str, args: dict) -> dict:
+        if self._locomotion is None:
+            return {
+                "error": "locomotion card is disabled; "
+                "navigation requires the loco velocity stream",
+            }
+        if self._is_mapping:
+            return {"error": "cannot navigate while mapping; call stop_mapping first"}
+        try:
+            speed = float(args.get("speed", 0.5))
+        except (TypeError, ValueError):
+            return {"error": "speed must be a number"}
+        speed = min(max(speed, self._NAV_SPEED_MIN_M_S), self._NAV_SPEED_MAX_M_S)
+        with self._nav_lock:
+            if self._nav_thread_is_active():
+                return {
+                    "error": "navigation already active; call stop_nav first",
+                    "action_id": self._nav_action_id,
+                }
+            self._nav_cancel.clear()
+            action_id = f"t800_nav_{uuid4().hex[:12]}"
+            self._nav_action_id = action_id
+            self._nav_target = dict(target)
+            self._nav_label = label
+            thread = threading.Thread(
+                target=self._nav_loop,
+                args=({
+                    "action_id": action_id,
+                    "target": dict(target),
+                    "speed": speed,
+                    "label": label,
+                },),
+                daemon=True,
+                name="t800-controlled-spatial-nav",
+            )
+            self._nav_thread = thread
+        thread.start()
+        print(
+            f"[controlled_spatial] navigation started '{label}' -> "
+            f"{target} (speed cap {speed:g} m/s)",
+            flush=True,
+        )
+        return {
+            "status": "navigating",
+            "action_id": action_id,
+            "label": label,
+            "target": dict(target),
+            "speed_cap_m_s": speed,
+            "note": "里程计闭环导航无避障，请确保路径空旷；stop_nav 可随时取消",
+        }
+
+    def _nav_loop(self, nav: dict) -> None:
+        status = "error"
+        result: dict = {}
+        try:
+            result = self._navigate_steps(nav)
+            status = result.pop("status")
+        except Exception as exc:
+            status, result = "error", {"error": str(exc)}
+        finally:
+            # 无论结果如何都确保底盘归零；导航线程是速度流的唯一所有者
+            try:
+                self._locomotion.halt()
+            except Exception as exc:
+                if status == "completed":
+                    status = "error"
+                    result = {"error": f"final zero-velocity release failed: {exc}"}
+        payload = {"target": nav["target"], **result}
+        with self._nav_lock:
+            if self._nav_action_id == nav["action_id"]:
+                self._nav_action_id = None
+                self._nav_target = None
+                self._nav_label = None
+                self._last_navigation = {
+                    "action_id": nav["action_id"],
+                    "status": status,
+                    **payload,
+                }
+        _notify_acp_completion(
+            "controlled_spatial", nav["action_id"], status, payload,
+            self._nav_timeout_s + 15,
+        )
+        print(
+            f"[controlled_spatial] navigation '{nav.get('label', '')}' "
+            f"finished: {status} {result}",
+            flush=True,
+        )
+
+    def _navigate_steps(self, nav: dict) -> dict:
+        target = nav["target"]
+        deadline = time.monotonic() + self._nav_timeout_s
+        stall_pose: dict | None = None
+        stall_since = time.monotonic()
+        arrival_steps = 0
+        while True:
+            if self._nav_cancel.is_set():
+                return {"status": "cancelled", "reason": "stop_nav"}
+            now = time.monotonic()
+            if now > deadline:
+                return {
+                    "status": "error",
+                    "error": f"navigation timed out after {self._nav_timeout_s:g}s",
+                }
+            pose = self._fresh_pose()
+            if pose is None:
+                return {"status": "error", "error": "odometry pose is missing or stale"}
+            dist = math.hypot(target["x"] - pose["x"], target["y"] - pose["y"])
+            yaw_error = self._wrap_angle(target["yaw"] - pose["yaw"])
+
+            if dist <= self._nav_arrival_radius_m:
+                if abs(yaw_error) <= self._nav_yaw_tolerance_rad:
+                    # 连续两个控制周期都在容差内才判定到达，避免位姿毛刺
+                    arrival_steps += 1
+                    if arrival_steps >= self._NAV_ARRIVAL_HYSTERESIS_STEPS:
+                        return {
+                            "status": "completed",
+                            "pose": pose,
+                            "distance": round(dist, 3),
+                        }
+                    vx = vy = vyaw = 0.0
+                else:
+                    arrival_steps = 0
+                    vyaw = clamp(self._NAV_K_YAW * yaw_error, -self._nav_max_turn_rad_s, self._nav_max_turn_rad_s)
+                    vx = vy = 0.0
+            else:
+                arrival_steps = 0
+                heading_error = self._wrap_angle(
+                    math.atan2(target["y"] - pose["y"], target["x"] - pose["x"]) - pose["yaw"]
+                )
+                if abs(heading_error) > self._NAV_TURN_THRESHOLD_RAD:
+                    # 先原地转向，避免走弧线绕远
+                    vyaw = clamp(self._NAV_K_YAW * heading_error, -self._nav_max_turn_rad_s, self._nav_max_turn_rad_s)
+                    vx = vy = 0.0
+                else:
+                    vx = min(max(self._NAV_K_LINEAR * dist, self._nav_min_speed_m_s), nav["speed"])
+                    vyaw = clamp(self._NAV_K_YAW * heading_error, -self._nav_max_turn_rad_s, self._nav_max_turn_rad_s)
+                    vy = 0.0
+
+            # 失速检测：有速度指令但位姿（平移或朝向）长时间不动视为受阻
+            moving = (vx != 0.0 or vy != 0.0 or vyaw != 0.0) and arrival_steps == 0
+            if moving:
+                if stall_pose is None:
+                    stall_pose = pose
+                    stall_since = now
+                else:
+                    moved = max(
+                        math.hypot(pose["x"] - stall_pose["x"], pose["y"] - stall_pose["y"]),
+                        abs(self._wrap_angle(pose["yaw"] - stall_pose["yaw"])),
+                    )
+                    if moved > 0.05:
+                        stall_pose = pose
+                        stall_since = now
+                    elif now - stall_since > self._nav_stall_timeout_s:
+                        return {
+                            "status": "error",
+                            "error": (
+                                f"navigation stalled: no movement for "
+                                f"{self._nav_stall_timeout_s:g}s (blocked by obstacle?)"
+                            ),
+                            "pose": pose,
+                        }
+
+            self._nav_step_move(vx, vy, vyaw)
+            time.sleep(self._nav_loop_interval_s)
+
+    def _nav_step_move(self, vx: float, vy: float, vyaw: float) -> None:
+        result = self._locomotion.dispatch("move", {
+            "vx": round(vx, 3),
+            "vy": round(vy, 3),
+            "vyaw": round(vyaw, 3),
+            "duration": self._nav_step_duration_s,
+        })
+        if isinstance(result, dict) and result.get("error"):
+            raise RuntimeError(f"loco rejected navigation step: {result['error']}")
+
+    def _fresh_pose(self) -> dict | None:
+        with self._lock:
+            if not self._current_pose or not self._pose_ts:
+                return None
+            if time.monotonic() - self._pose_ts > self._pose_fresh_s:
+                return None
+            return dict(self._current_pose)
+
+    def _get_pose_action(self) -> dict:
+        pose = self._fresh_pose()
+        if pose is None:
+            return {"error": "no fresh odometry pose", "pose": self._get_pose()}
+        return {"pose": pose}
+
+    def _nav_thread_is_active(self) -> bool:
+        thread = self._nav_thread
+        return thread is not None and thread.is_alive()
+
+    def nav_active(self) -> bool:
+        with self._nav_lock:
+            return self._nav_thread_is_active() and not self._nav_cancel.is_set()
+
+    def stop_nav(self) -> dict:
+        with self._nav_lock:
+            if not self._nav_thread_is_active():
+                return {"state": "idle"}
+            self._nav_cancel.set()
+            action_id = self._nav_action_id
+        return {"state": "canceling", "action_id": action_id}
+
+    @staticmethod
+    def _wrap_angle(angle: float) -> float:
+        return math.atan2(math.sin(angle), math.cos(angle))
+
     # ── Helpers ──────────────────────────────────────────────────────
 
     def _get_pose(self) -> dict | None:
@@ -7272,6 +7616,7 @@ class ControlledSpatialPlugin:
                 "qw": float(orientation.w),
                 "yaw": round(yaw, 4),
             }
+            self._pose_ts = time.monotonic()
 
     def _on_pointcloud(self, msg) -> None:
         with self._lock:

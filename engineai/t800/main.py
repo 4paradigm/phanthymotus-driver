@@ -311,9 +311,18 @@ class T800DeviceBundle:
         controlled_spatial_config = plugins.get("controlled_spatial", {})
         if controlled_spatial_config.get("enabled", False):
             try:
-                instance = ControlledSpatialPlugin(controlled_spatial_config, namespace, ros2)
+                instance = ControlledSpatialPlugin(
+                    controlled_spatial_config,
+                    namespace,
+                    ros2,
+                    locomotion=instances.get("locomotion"),
+                )
                 instances["controlled_spatial"] = instance
                 self._plugins.append(instance)
+                # 导航占用 loco 速度流：loco 的 stop_move / 运动中断会取消导航
+                motion_interrupt_group.register(
+                    "controlled_spatial", instance.stop_nav, instance.nav_active
+                )
             except Exception as exc:
                 print(f"[bundle] ControlledSpatialPlugin init failed, controlled_spatial disabled: {exc}", flush=True)
 
