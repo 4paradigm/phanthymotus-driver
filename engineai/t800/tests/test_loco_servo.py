@@ -52,6 +52,7 @@ def _base_config(**servo_overrides):
             "motion_request": "/motion/set_motion_state",
             "joint_command": "/hardware/joint_command",
             "joint_override": "/motion/joint_override_command",
+            "joint_plan_request": "/motion/joint_motion_plan/request",
         },
         "plugins": {
             "loco_servo": {
@@ -441,18 +442,20 @@ def test_dry_run_reaches_neither_motion_nor_stop_and_throttles_logs(capsys):
         assert started["control_interface"]["dry_run"] is True
         capsys.readouterr()
 
-        # 连续 5 条相同目标只打印首条（节流防刷屏）
+        # 连续 5 条有浮点微变的非零目标仍只打印首条（彻底消除 10 Hz 导航流刷屏）
         for seq in range(1, 6):
             clock.advance(0.1)
-            plugin._on_message(_make_cmd([0.12, 0.0, 0.0, 0.0, 0.0, 0.20], seq=seq, clock=clock))
+            plugin._on_message(
+                _make_cmd([0.10 + seq * 0.01, 0.0, 0.0, 0.0, 0.0, 0.15 + seq * 0.01], seq=seq, clock=clock)
+            )
         dry_lines = [
             line for line in capsys.readouterr().out.splitlines() if "DRY RUN BodyVelCmd(" in line
         ]
         assert len(dry_lines) == 1
 
-        # 目标变化时打印转换行
+        # 从非零切换到显式零速时打印转换行
         clock.advance(0.1)
-        plugin._on_message(_make_cmd([0.20, 0.0, 0.0, 0.0, 0.0, 0.0], seq=6, clock=clock))
+        plugin._on_message(_make_cmd([0.0, 0.0, 0.0, 0.0, 0.0, 0.0], seq=6, clock=clock))
         dry_lines = [
             line for line in capsys.readouterr().out.splitlines() if "DRY RUN BodyVelCmd(" in line
         ]
@@ -615,7 +618,7 @@ def test_start_requires_input_topic_and_supports_input_topics_fallback():
         plugin.stop()
 
 
-def test_device_locomotion_safe_motion_and_safety_soft_stop_integration():
+def test_device_locomotion_safe_motion_and_safety_soft_stop_integration(tmp_path):
     # 使用无 ROS stub 加载 device.py 验证真实 LocomotionPlugin / SafeMotionModePlugin / SafetyControlPlugin 集成
     fake_rclpy = types.ModuleType("rclpy")
     fake_node_mod = types.ModuleType("rclpy.node")
@@ -624,6 +627,9 @@ def test_device_locomotion_safe_motion_and_safety_soft_stop_integration():
     class DummyNode:
         def __init__(self, *_a, **_kw):
             pass
+
+        def create_publisher(self, *_a, **_kw):
+            return DummyPub()
 
         def get_clock(self):
             class _C:
@@ -740,6 +746,10 @@ def test_device_locomotion_safe_motion_and_safety_soft_stop_integration():
         cfg["control"]["override_rate_hz"] = 20.0
         cfg["control"]["low_level_rate_hz"] = 20.0
         cfg["plugins"]["gait"] = {"enabled": True, "basic_motion_states": ["walk", "rl_basic"]}
+        cfg["plugins"]["motion_recorder"] = {
+            "enabled": True,
+            "recordings_dir": str(tmp_path / "recordings"),
+        }
         state = FakeState(task="rl_basic")
         ros2 = DummyRos2()
 
@@ -754,6 +764,31 @@ def test_device_locomotion_safe_motion_and_safety_soft_stop_integration():
 
         gait = device.GaitPlugin(cfg, safe_mode, state)
         gait._acp_notify = lambda *_a, **_kw: None
+
+        joint_plan = device.JointPlanPlugin(cfg, "t800", ros2, state)
+
+        class DummyPlanReq:
+            REQUEST_CANCEL = 0
+            REQUEST_PLAN_EXECUTE = 1
+            REQUEST_RESET = 2
+
+            def __init__(self):
+                self.request_id = 0
+                self.request_type = 0
+                self.use_gravity_compensation = False
+                self.joint_indices = []
+                self.target_positions = []
+                self.target_velocities = []
+                self.execution_time = 0.0
+                self.stiffness = []
+                self.damping = []
+
+        joint_plan._request_type = DummyPlanReq
+        joint_plan._publisher = DummyPub()
+
+        recorder = device.MotionRecorderPlugin(cfg, "t800", ros2)
+        recorder.set_joint_plan(joint_plan)
+        recorder.set_reset_controls(state, safe_mode)
 
         joint_override = device.JointOverridePlugin(cfg, "t800", ros2, state)
         joint_override._message_type = DummyOverrideMsg
@@ -785,6 +820,8 @@ def test_device_locomotion_safe_motion_and_safety_soft_stop_integration():
         )
         safe_mode.attach_servo(servo)
         gait.attach_servo(servo)
+        joint_plan.attach_servo(servo)
+        recorder.attach_servo(servo)
         joint_override.attach_servo(servo)
         joint_bridge.attach_servo(servo)
         vgp.attach_servo(servo)
@@ -886,9 +923,56 @@ def test_device_locomotion_safe_motion_and_safety_soft_stop_integration():
         servo._on_message(_make_cmd([0.12, 0.0, 0.0, 0.0, 0.0, 0.0], seq=9, clock=clock))
         vgp_res = vgp.dispatch("sticks", {"left_y": 0.2, "duration": 0.05})
         assert vgp_res["state"] == "running"
+        assert vgp.motion_active() is True
         assert servo.dispatch("info", {})["state"] == "paused"
         assert pub.calls[-1] == (0.0, 0.0, 0.0)
         vgp.stop()
+
+        # 8. JointPlanPlugin：仅规划头部不抢占；规划腿部(0)抢占并支持 RELEASE_FAILED 拦截
+        assert servo.dispatch("resume", {})["state"] == "running"
+        clock.advance(0.1)
+        servo._on_message(_make_cmd([0.12, 0.0, 0.0, 0.0, 0.0, 0.0], seq=10, clock=clock))
+        head_plan = joint_plan.dispatch(
+            "plan", {"joint_indices": [23], "target_positions": [0.1], "duration": 0.5}
+        )
+        assert "request_id" in head_plan
+        assert servo.dispatch("info", {})["state"] == "running"
+        joint_plan.dispatch("cancel", {"request_id": head_plan["request_id"]})
+
+        pub.fail_zero = True
+        leg_plan_err = joint_plan.dispatch(
+            "plan", {"joint_indices": [0], "target_positions": [0.1], "duration": 0.5}
+        )
+        assert leg_plan_err["state"] == "error"
+        assert leg_plan_err["code"] == "RELEASE_FAILED"
+        pub.fail_zero = False
+
+        assert servo.dispatch("resume", {})["state"] == "running"
+        clock.advance(0.1)
+        servo._on_message(_make_cmd([0.12, 0.0, 0.0, 0.0, 0.0, 0.0], seq=11, clock=clock))
+        leg_plan_ok = joint_plan.dispatch(
+            "plan", {"joint_indices": [0], "target_positions": [0.1], "duration": 0.5}
+        )
+        assert "request_id" in leg_plan_ok
+        assert servo.dispatch("info", {})["state"] == "paused"
+        assert pub.calls[-1] == (0.0, 0.0, 0.0)
+
+        # 9. MotionRecorderPlugin：play / record_start 抢占并支持 RELEASE_FAILED 拦截
+        assert servo.dispatch("resume", {})["state"] == "running"
+        clock.advance(0.1)
+        servo._on_message(_make_cmd([0.12, 0.0, 0.0, 0.0, 0.0, 0.0], seq=12, clock=clock))
+        pub.fail_zero = True
+        play_err = recorder.dispatch("play", {"name": "demo"})
+        assert play_err["state"] == "error"
+        assert play_err["code"] == "RELEASE_FAILED"
+        pub.fail_zero = False
+
+        assert servo.dispatch("resume", {})["state"] == "running"
+        clock.advance(0.1)
+        servo._on_message(_make_cmd([0.12, 0.0, 0.0, 0.0, 0.0, 0.0], seq=13, clock=clock))
+        recorder.dispatch("play", {"name": "nonexistent_recording"})
+        assert servo.dispatch("info", {})["state"] == "paused"
+        assert pub.calls[-1] == (0.0, 0.0, 0.0)
 
         servo.stop()
     finally:
@@ -998,6 +1082,65 @@ def test_conflict_provider_blocks_start_and_resume_when_gait_or_dance_active():
         plugin.stop()
 
 
+def test_conflict_provider_exception_fails_closed():
+    plugin, _, _, _, _, _ = _make_plugin(dry_run=True)
+    plugin.register_conflict_provider(lambda: (_ for _ in ()).throw(RuntimeError("probe boom")))
+    err = plugin.dispatch("start", {"input_topic": "/actucore/navi/cmd"})
+    assert err["state"] == "error"
+    assert "fail-closed" in err["message"]
+
+
+def test_bundle_dispatch_allows_loco_servo_config_and_pause_while_settling():
+    import importlib.util
+
+    fake_rclpy = types.ModuleType("rclpy")
+    fake_exec = types.ModuleType("rclpy.executors")
+    fake_ctx = types.ModuleType("rclpy.context")
+    fake_exec.MultiThreadedExecutor = object
+    fake_ctx.Context = object
+    fake_rclpy.executors = fake_exec
+
+    saved = {k: sys.modules.get(k) for k in ("rclpy", "rclpy.executors", "rclpy.context")}
+    sys.modules["rclpy"] = fake_rclpy
+    sys.modules["rclpy.executors"] = fake_exec
+    sys.modules["rclpy.context"] = fake_ctx
+    try:
+        spec = importlib.util.spec_from_file_location("t800_main_behavior", T800_ROOT / "main.py")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                sys.modules.pop(k, None)
+            else:
+                sys.modules[k] = v
+
+    plugin, _, _, _, _, _ = _make_plugin(dry_run=True)
+
+    class SettlingGroup:
+        def blocking_outputs(self):
+            return ["gait"]
+
+    bundle = mod.T800DeviceBundle.__new__(mod.T800DeviceBundle)
+    bundle._active_plugins = [plugin]
+    bundle._motion_events = None
+    bundle._motion_interrupt_group = SettlingGroup()
+
+    assert "pause" not in bundle._SAFE_WHILE_MOTION_SETTLING
+    assert "config" not in bundle._SAFE_WHILE_MOTION_SETTLING
+
+    # settling 期间：loco_servo.config 与 pause 放行，resume 必须被拦截
+    cfg_res = bundle.dispatch("loco_servo", {"action": "config", "rotate_only": True})
+    assert cfg_res["ok"] is True
+    assert cfg_res["rotate_only"] is True
+
+    pause_res = bundle.dispatch("loco_servo", {"action": "pause"})
+    assert pause_res["state"] == "idle"
+
+    resume_res = bundle.dispatch("loco_servo", {"action": "resume"})
+    assert "active or still settling" in resume_res["error"]
+
+
 def test_t800_packaging_and_metadata_declare_loco_servo():
     cfg = yaml.safe_load((T800_ROOT / "config.yaml").read_text(encoding="utf-8"))
     servo_cfg = cfg["plugins"]["loco_servo"]
@@ -1013,7 +1156,3 @@ def test_t800_packaging_and_metadata_declare_loco_servo():
 
     dockerfile = (T800_ROOT / "Dockerfile").read_text(encoding="utf-8")
     assert "loco_servo.py" in dockerfile
-
-    main_src = (T800_ROOT / "main.py").read_text(encoding="utf-8")
-    assert '"loco_servo"' in main_src
-    assert '(tool_name == "loco_servo" and action == "config")' in main_src

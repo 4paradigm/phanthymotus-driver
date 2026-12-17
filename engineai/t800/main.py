@@ -339,18 +339,33 @@ class T800DeviceBundle:
             )
             if "safe_motion_mode" in instances:
                 instances["safe_motion_mode"].attach_servo(loco_servo)
+            if "joint_plan" in instances:
+                joint_plan_plugin = instances["joint_plan"]
+                joint_plan_plugin.attach_servo(loco_servo)
+                loco_servo.register_conflict_provider(
+                    lambda: (
+                        "joint_plan 正在执行涉及腿部的关节规划，请等待完成或取消后再启动或恢复 loco_servo"
+                        if joint_plan_plugin.legs_active()
+                        else ""
+                    )
+                )
+            if "motion_recorder" in instances:
+                recorder_plugin = instances["motion_recorder"]
+                recorder_plugin.attach_servo(loco_servo)
+                loco_servo.register_conflict_provider(
+                    lambda: (
+                        "motion_recorder 正在录制或回放全身轨迹，请先停止后再启动或恢复 loco_servo"
+                        if recorder_plugin.motion_active()
+                        else ""
+                    )
+                )
             if "joint_override" in instances:
                 joint_override_plugin = instances["joint_override"]
                 joint_override_plugin.attach_servo(loco_servo)
-                from control import T800_JOINT_GROUPS
                 loco_servo.register_conflict_provider(
                     lambda: (
                         "joint_override 正在覆盖腿部关节，请先释放后再启动或恢复 loco_servo"
-                        if joint_override_plugin._stream.snapshot().active
-                        and any(
-                            idx in T800_JOINT_GROUPS["legs"]
-                            for idx in joint_override_plugin._last_indices
-                        )
+                        if joint_override_plugin.legs_active()
                         else ""
                     )
                 )
@@ -360,7 +375,7 @@ class T800DeviceBundle:
                 loco_servo.register_conflict_provider(
                     lambda: (
                         "joint_bridge 底层关节流正在运行，请先停止后再启动或恢复 loco_servo"
-                        if joint_bridge_plugin._stream.snapshot().active
+                        if joint_bridge_plugin.motion_active()
                         else ""
                     )
                 )
@@ -370,7 +385,7 @@ class T800DeviceBundle:
                 loco_servo.register_conflict_provider(
                     lambda: (
                         "virtual_gamepad 正在发送控制流，请先释放后再启动或恢复 loco_servo"
-                        if vgp_plugin._stream.snapshot().active
+                        if vgp_plugin.motion_active()
                         else ""
                     )
                 )

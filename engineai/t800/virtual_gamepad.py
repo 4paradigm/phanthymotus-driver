@@ -96,6 +96,9 @@ class VirtualGamepadPlugin:
         active = getattr(self._servo, "motion_active", None)
         return bool(callable(active) and active())
 
+    def motion_active(self) -> bool:
+        return self._stream.snapshot().active
+
     def get_tool(self) -> dict:
         return {
             "name": "virtual_gamepad",

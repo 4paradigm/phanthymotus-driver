@@ -36,13 +36,14 @@ from control import WALK_MOTION_STATES
 AXIS_NAMES = ["vx", "vy", "vz", "wx", "wy", "wz"]
 DOF = 6
 
-# 保守室内连续导航默认上限（m/s 与 rad/s）。可通过 plugins.loco_servo 覆盖，
-# 但绝不超过 config.yaml 中 control.max_* 的底盘安全天花板。
+# 保守室内连续导航默认上限（m/s 与 rad/s，estimate, pending calibration on T800）。
+# 可通过 plugins.loco_servo 覆盖，但绝不超过 config.yaml 中 control.max_* 的安全天花板。
 DEFAULT_VX_LIMIT = 0.5
 DEFAULT_VY_LIMIT = 0.3
 DEFAULT_WZ_LIMIT = 0.8
 
-# 每帧加速度步长上限（对应 expected_hz），防止策略突发跳变冲击底盘。
+# 每帧加速度步长上限（对应 expected_hz，estimate, pending calibration on T800），
+# 防止策略突发跳变冲击底盘。
 VX_ACCEL = 0.15
 VY_ACCEL = 0.15
 WZ_ACCEL = 0.30
@@ -199,7 +200,6 @@ class LocoServoPlugin:
     """T800 底盘连续速度伺服卡片：一卡、一订阅、一 ControlSink、一定频发布循环。"""
 
     _TOGGLES = ("dry_run", "rotate_only", "require_standing")
-    _is_chassis_velocity_control = True
 
     def __init__(
         self,
@@ -311,7 +311,7 @@ class LocoServoPlugin:
         self._suppressed = 0
         self._applied = 0
         self._dry_run_commands = 0
-        self._last_dry_run_target: tuple[float, float, float] | None = None
+        self._last_dry_run_moving: bool | None = None
         self._published = 0
         self._holds = 0
         self._refused = 0
@@ -361,6 +361,7 @@ class LocoServoPlugin:
                 "properties": {
                     "action": {
                         "type": "string",
+                        # config 仅用于画布/MCP 表单热更新；x-action-params 仅向 LLM 暴露 pause/resume。
                         "enum": ["start", "stop", "pause", "resume", "info", "config"],
                     },
                     "input_topic": {
@@ -656,7 +657,7 @@ class LocoServoPlugin:
             self._suppressed = 0
             self._applied = 0
             self._dry_run_commands = 0
-            self._last_dry_run_target = None
+            self._last_dry_run_moving = None
             self._published = 0
             self._holds = 0
             self._refused = 0
@@ -819,62 +820,84 @@ class LocoServoPlugin:
                     "loco 卡片正在驱动底盘 —— 两张卡片同时写 /motion/body_vel_cmd "
                     "会互相冲突，请先调用 loco 的 stop_move。"
                 )
-        for provider in list(self._conflict_providers):
-            reason = provider()
+        with self._lock:
+            providers = list(self._conflict_providers)
+        for provider in providers:
+            try:
+                reason = provider()
+            except Exception as exc:  # noqa: BLE001
+                return f"底盘互斥检查失败（fail-closed）：{exc}"
             if reason:
                 return reason
         return ""
 
     def _posture_problem(self, *, force: bool = True) -> str:
         """按命令执行时实时检查 T800 运动状态与遥测新鲜度（严格遵循 StatePlugin stale）。"""
-        if not self._require_standing:
-            self._posture_problem_text = ""
-            self._posture_checked_at = self._clock()
-            return ""
         now = self._clock()
-        if not force and (now - self._posture_checked_at) < POSTURE_CACHE_SEC:
-            return self._posture_problem_text
-        self._posture_checked_at = now
-        if self._state is None:
-            self._posture_problem_text = "未连接 StatePlugin，无法核验 motion_state"
-            return self._posture_problem_text
+        with self._lock:
+            if not self._require_standing:
+                self._posture_problem_text = ""
+                self._posture_checked_at = now
+                return ""
+            if not force and (now - self._posture_checked_at) < POSTURE_CACHE_SEC:
+                return self._posture_problem_text
+            state = self._state
+
+        if state is None:
+            problem = "未连接 StatePlugin，无法核验 motion_state"
+            with self._lock:
+                self._posture_problem_text = problem
+                self._posture_checked_at = now
+            return problem
 
         snapshot = None
-        if hasattr(self._state, "dispatch"):
+        if hasattr(state, "dispatch"):
             try:
-                snapshot = self._state.dispatch("motion_state", {})
+                snapshot = state.dispatch("motion_state", {})
             except Exception as exc:  # noqa: BLE001
-                self._posture_problem_text = f"读取 motion_state 失败（{exc}）"
-                return self._posture_problem_text
+                problem = f"读取 motion_state 失败（{exc}）"
+                with self._lock:
+                    self._posture_problem_text = problem
+                    self._posture_checked_at = now
+                return problem
 
         if isinstance(snapshot, dict):
             task = str(snapshot.get("current_motion_task") or "").strip()
             stale = bool(snapshot.get("stale", False))
             if stale or not task or snapshot.get("state") == "no_data":
-                self._posture_problem_text = (
-                    "读不到新鲜的 motion_state 遥测（缺失或已过期），拒绝下发速度指令"
-                )
-                return self._posture_problem_text
+                problem = "读不到新鲜的 motion_state 遥测（缺失或已过期），拒绝下发速度指令"
+                with self._lock:
+                    self._posture_problem_text = problem
+                    self._posture_checked_at = now
+                return problem
         else:
             try:
-                task, _ = self._state.current_motion()
+                task, _ = state.current_motion()
                 task = str(task or "").strip()
             except Exception as exc:  # noqa: BLE001
-                self._posture_problem_text = f"读取 motion_state 失败（{exc}）"
-                return self._posture_problem_text
+                problem = f"读取 motion_state 失败（{exc}）"
+                with self._lock:
+                    self._posture_problem_text = problem
+                    self._posture_checked_at = now
+                return problem
             if not task:
-                self._posture_problem_text = "当前 motion_state 未知，拒绝下发速度指令"
-                return self._posture_problem_text
+                problem = "当前 motion_state 未知，拒绝下发速度指令"
+                with self._lock:
+                    self._posture_problem_text = problem
+                    self._posture_checked_at = now
+                return problem
 
         if task not in WALK_MOTION_STATES:
-            self._posture_problem_text = (
+            problem = (
                 f"机器人当前 motion_state={task}，不在可行走状态 {WALK_MOTION_STATES}，"
                 "不执行速度指令。请先切换到行走/下肢平衡状态"
             )
-            return self._posture_problem_text
-
-        self._posture_problem_text = ""
-        return ""
+        else:
+            problem = ""
+        with self._lock:
+            self._posture_problem_text = problem
+            self._posture_checked_at = now
+        return problem
 
     def pause_for_explicit_command(self, reason: str = "") -> bool:
         """由显式底盘/姿态卡片在执行前调用：显式人控指令优先于运行中的策略流。"""
@@ -1088,13 +1111,13 @@ class LocoServoPlugin:
             self._applied += 1
 
         if dry_run:
-            target = (round(vx, 3), round(vy, 3), round(wz, 3))
+            moving = vx != 0.0 or vy != 0.0 or wz != 0.0
             with self._lock:
                 self._dry_run_commands += 1
                 count = self._dry_run_commands
-                changed = target != self._last_dry_run_target
-                self._last_dry_run_target = target
-            if count == 1 or changed or count % 100 == 0:
+                transition = moving != self._last_dry_run_moving
+                self._last_dry_run_moving = moving
+            if count == 1 or transition or count % 100 == 0:
                 print(
                     f"[loco_servo] DRY RUN BodyVelCmd(vx={vx:+.3f}, vy={vy:+.3f}, "
                     f"vyaw={wz:+.3f}) (count={count})",

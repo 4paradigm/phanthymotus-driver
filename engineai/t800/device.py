@@ -3546,7 +3546,7 @@ class DancePlugin:
 _JOINT_PLAN_COMPLETED_PROGRESS_MIN = 0.999
 
 
-class JointPlanPlugin:
+class JointPlanPlugin(_ServoPreemptMixin):
     _LIMIT_MARGIN_RAD = 0.0
     # The native planner converges to values such as 0.999838584 instead of
     # publishing an exact 1.0.  Treat that as complete only together with the
@@ -3649,6 +3649,25 @@ class JointPlanPlugin:
 
     def dispatch(self, action: str, args: dict) -> dict:
         return self._dispatch_owned("joint_plan", action, args)
+
+    def legs_active(self) -> bool:
+        """当前是否存在涉及腿部（0..11）或全机 reset 的未完成规划。"""
+        with self._state_lock:
+            last_req = dict(self._last_request)
+            last_state = dict(self._last_state)
+        if not last_req:
+            return False
+        req_action = last_req.get("action")
+        req_indices = last_req.get("joint_indices") or []
+        involves_legs = req_action == "reset" or bool(
+            set(req_indices) & set(T800_JOINT_GROUPS["legs"])
+        )
+        if not involves_legs:
+            return False
+        status = last_state.get("status")
+        if self._state_type is not None and status is not None:
+            return int(status) != int(self._state_type.IDLE)
+        return status not in (None, 1)
 
     def _dispatch_owned(self, owner: str, action: str, args: dict) -> dict:
         if action == "start":
@@ -3881,6 +3900,16 @@ class JointPlanPlugin:
         else:
             indices = []
         controls_head = action == "reset" or bool(set(indices) & set(T800_JOINT_GROUPS["head"]))
+        controls_legs = action == "reset" or bool(set(indices) & set(T800_JOINT_GROUPS["legs"]))
+        if controls_legs:
+            self.preempt_servo(f"joint_plan.{action}")
+            if self.servo_release_failed():
+                return {
+                    "state": "error",
+                    "code": "RELEASE_FAILED",
+                    "error": "loco_servo zero velocity release failed; refusing leg joint plan",
+                    "release_failed": True,
+                }
         owner = owner or "joint_plan"
         # head 执行期间独占整个 planner：任何非所属请求一律拒绝，
         # 避免非 head 关节的 plan 抬高 request_id 导致 head 被 superseded
@@ -5272,6 +5301,12 @@ class JointOverridePlugin(_JointStreamBase):
         duration = float(args.get("duration", 1.0))
         return {"state": "running", "stream": asdict(self._stream.start(payload, duration)), "duration": duration}
 
+    def legs_active(self) -> bool:
+        """覆盖流正在运行且包含腿部关节（0..11）时返回 True。"""
+        return self._stream.snapshot().active and any(
+            index in T800_JOINT_GROUPS["legs"] for index in self._last_indices
+        )
+
     def _publish(self, payload: dict) -> None:
         msg = self._message_type()
         msg.header.stamp = self._node.get_clock().now().to_msg()
@@ -5374,6 +5409,9 @@ class JointBridgePlugin(_JointStreamBase):
             }
         duration = float(args.get("duration", 1.0))
         return {"state": "running", "stream": asdict(self._stream.start(payload, duration)), "duration": duration}
+
+    def motion_active(self) -> bool:
+        return self._stream.snapshot().active
 
     def _publish(self, payload: dict) -> None:
         size = len(T800_JOINT_NAMES)
@@ -5681,10 +5719,11 @@ class SafetyControlPlugin:
         if action not in ("soft_stop", "emergency_passive", "idle", "stand"):
             return {"error": f"unknown safety action: {action}"}
         stopped_streams = []
+        from loco_servo import LocoServoPlugin
+
         for control in self._controls:
-            if action == "soft_stop" and not (
-                isinstance(control, LocomotionPlugin)
-                or getattr(control, "_is_chassis_velocity_control", False)
+            if action == "soft_stop" and not isinstance(
+                control, (LocomotionPlugin, LocoServoPlugin)
             ):
                 continue
             halt = getattr(control, "halt", None)
@@ -7734,15 +7773,8 @@ class GaitPlugin(_ServoPreemptMixin):
                 "available": available,
             }
 
-        if self._servo is not None:
-            self.preempt_servo(f"gait.select->{target}")
-            release_failed = self.servo_release_failed()
-        elif isinstance(self._motion_mode, SafeMotionModePlugin):
-            self._motion_mode.preempt_servo(f"gait.select->{target}")
-            release_failed = self._motion_mode.servo_release_failed()
-        else:
-            release_failed = False
-        if release_failed:
+        self.preempt_servo(f"gait.select->{target}")
+        if self.servo_release_failed():
             return {
                 "state": "error",
                 "code": "RELEASE_FAILED",
@@ -8070,7 +8102,7 @@ class GaitPlugin(_ServoPreemptMixin):
         return str(current), list(available), -1
 
 
-class MotionRecorderPlugin:
+class MotionRecorderPlugin(_ServoPreemptMixin):
     """Record, save, and replay T800 joint trajectories.
 
     Recording captures joint positions from the robot's joint state topic
@@ -8365,10 +8397,26 @@ class MotionRecorderPlugin:
                 duration = self._record_duration(args)
             except ValueError as exc:
                 return {"error": str(exc), "code": "INVALID_ARGUMENT"}
+            self.preempt_servo("motion_recorder.record_start")
+            if self.servo_release_failed():
+                return {
+                    "state": "error",
+                    "code": "RELEASE_FAILED",
+                    "error": "loco_servo zero velocity release failed; refusing motion recording",
+                    "release_failed": True,
+                }
             return self._prepare_record_start(args, duration)
         if action == "record_stop":
             return self._record_stop_action()
         if action == "play":
+            self.preempt_servo("motion_recorder.play")
+            if self.servo_release_failed():
+                return {
+                    "state": "error",
+                    "code": "RELEASE_FAILED",
+                    "error": "loco_servo zero velocity release failed; refusing motion playback",
+                    "release_failed": True,
+                }
             return self._play(args)
         if action == "stop_playback":
             if self._interrupt_group is not None:
