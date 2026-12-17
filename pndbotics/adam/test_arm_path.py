@@ -134,14 +134,41 @@ class ReviewSpeedTests(unittest.TestCase):
         self.assertEqual(r.observe(r.begin(1, 1))['motion_phase'], 'AT_TARGET')
         r.sleep(.16)
 
-    def test_first_takeover_unchanged(self):
+    def test_first_takeover_uses_axis_limits_including_first_write(self):
+        for sign in (1., -1.):
+            with rig() as r:
+                s = self.sample(r, {self.HIP: sign*5.36839, self.KNEE: -sign*7.})
+                self.assertEqual(s['review_speed_limits_deg_s'], {self.HIP: 7., self.KNEE: 7.})
+                plan = r.plan(1, 1)
+                self.assertTrue(plan['initial_takeover'])
+                self.sample(r, {self.HIP: sign*7., self.KNEE: -sign*7.})
+                self.assertTrue(r.call('commit_step', step_id=plan['step_id'])['write_confirmed'])
+                self.assertTrue(r.writes)
+
+    def test_initial_limits_for_every_axis(self):
         with rig() as r:
-            r.sleep(.2)
-            self.sample(r, {self.HIP: 5.48767, self.KNEE: -6.06602})
-            error = r.plan(1, 1)
-            self.assertEqual(error['code'], 'NOT_STILL')
-            self.assertEqual(error['limits_deg_s'], {self.HIP: 5., self.KNEE: 5.})
+            for name in device.ADAM_PRO_JOINTS:
+                limit = 7. if name in (self.HIP, self.KNEE) else 5.
+                for sign in (1., -1.):
+                    self.sample(r, {name: sign*limit})
+                    self.assertIsNone(r.controller._measurement_error())
+                    self.sample(r, {name: sign*(limit+.00001)})
+                    e = r.controller._measurement_error()
+                    self.assertEqual(e['code'], 'NOT_STILL')
+                    self.assertEqual(e['limits_deg_s'], {name: limit})
             self.assertFalse(r.writes)
+
+    def test_independent_step_and_active_review(self):
+        with rig() as r:
+            self.sample(r, {self.HIP: 5.36839})
+            p = r.call('prepare_step', joints=Q[1], duration_s=3., arrival_mode='fixed')
+            self.sample(r, {self.KNEE: -6.5})
+            self.assertTrue(r.call('commit_step', step_id=p['step_id'])['write_confirmed'])
+            r.sleep(5.)
+            s = self.sample(r, {self.HIP: 5.36839, self.KNEE: -7.})
+            self.assertTrue(s['ready_for_next'])
+            s = self.sample(r, {self.KNEE: -7.001})
+            self.assertEqual(s['next_block']['code'], 'NOT_STILL')
 
     def test_review_allows_isolated_samples_up_to_seven_in_both_directions(self):
         with rig() as r:
@@ -166,25 +193,22 @@ class ReviewSpeedTests(unittest.TestCase):
             self.assertEqual(error['limits_deg_s'],
                              {name: 7. if name in (self.HIP, self.KNEE) else 5. for name in speeds})
 
-    def test_consecutive_spikes_or_motion_cancel_each_exception_independently(self):
+    def test_consecutive_frames_keep_named_limits(self):
         with rig() as r:
             self.hold(r)
-            self.sample(r, {self.HIP: 5.48767})
-            s = self.sample(r, {self.HIP: -5.48767, self.KNEE: -6.06602})
-            self.assertEqual(s['next_block']['over_limit_deg_s'], {self.HIP: -5.48767})
-            self.sample(r, {})
-            s = self.sample(r, {self.KNEE: 6.}, positions={self.KNEE: math.radians(.03)})
-            self.assertEqual(s['next_block']['over_limit_deg_s'], {self.KNEE: 6.})
+            for sign in (1., -1., 1.):
+                s = self.sample(r, {self.HIP: sign*5.36839, self.KNEE: -sign*6.06602})
+                self.assertTrue(s['ready_for_next'])
+                self.assertEqual(s['review_speed_limits_deg_s'], {self.HIP: 7., self.KNEE: 7.})
 
-    def test_missing_history_after_gap_rejects_spike(self):
+    def test_gap_keeps_limits_but_invalidates_arrival(self):
         with rig() as r:
             self.hold(r)
             s = self.sample(r, {self.KNEE: -6.06602}, gap=.06)
-            # The gap also invalidates the independent arrival observation.
             self.assertEqual(s['next_block']['code'], 'OBSERVING')
             self.assertFalse(s['ready_for_next'])
-            self.assertEqual(s['review_speed_limits_deg_s'][self.KNEE], 5.)
-            self.assertEqual(r.controller._measurement_error()['code'], 'NOT_STILL')
+            self.assertEqual(s['review_speed_limits_deg_s'][self.KNEE], 7.)
+            self.assertIsNone(r.controller._measurement_error())
 
     def test_commit_rechecks_new_feedback(self):
         with rig() as r:
@@ -192,7 +216,7 @@ class ReviewSpeedTests(unittest.TestCase):
             self.sample(r, {self.KNEE: -6.06602})
             plan = r.plan(2, 1)
             self.assertTrue(plan['success'])
-            self.sample(r, {self.KNEE: -6.06602})
+            self.sample(r, {self.KNEE: -7.00001})
             self.assertEqual(r.call('commit_step', step_id=plan['step_id'])['code'], 'NOT_STILL')
             self.assertEqual(len(r.commits), 1)
 

@@ -84,7 +84,7 @@ class TerminalTests(unittest.TestCase):
     def test_speed_checked_on_latest_frame_only(self):
         with self.arm._lock:
             for sign in (1., -1.):
-                for v, passes in ((5.00001, False), (5., True), (6.2, False), (0., True)):
+                for v, passes in ((7.00001, False), (7., True), (6.2, True), (5., True), (0., True)):
                     sample = self.reader.Read(.01)
                     sample.tick = self.arm._tick + 1
                     sample.motor_state[9].dq = math.radians(sign * v)
@@ -98,7 +98,7 @@ class TerminalTests(unittest.TestCase):
 
     def test_overspeed_after_prepare_still_blocks_commit(self):
         plan = self.plan()
-        self.reader.dq[0] = math.radians(5.0953)
+        self.reader.dq[0] = math.radians(7.0953)
         until(lambda: not self.arm._speed_ok)
         self.assertEqual(self.commit(plan)["code"], "NOT_STILL")
         self.assertEqual(self.plan()["code"], "NOT_STILL")
@@ -121,7 +121,7 @@ class TerminalTests(unittest.TestCase):
 
     def test_speed_changes_during_first_frame_construction(self):
         def speed_spike():
-            self.reader.dq[9] = math.radians(-6.197)
+            self.reader.dq[9] = math.radians(-7.197)
             self.arm._feed(self.reader.Read(.01))
         self.check_rejected_takeover(speed_spike, "NOT_STILL")
         self.reader.dq[9] = 0.
@@ -630,7 +630,7 @@ class TerminalTests(unittest.TestCase):
                 cli.send({"left_elbow": -.3}, .1)
             self.assertIn("±1.50°", out.getvalue())
             self.assertIn("可申请下一段=True", out.getvalue())
-            self.reader.dq[9] = math.radians(6.197)
+            self.reader.dq[9] = math.radians(7.197)
             until(lambda: not self.arm._speed_ok)
             cli.show(cli.state())
             self.assertIn("kneePitch_Right", out.getvalue())
@@ -812,7 +812,7 @@ class TerminalTests(unittest.TestCase):
         self.offset_fixture()
         until(lambda: self.phase() == "STABLE_OFFSET")
         p = self.hold_plan()
-        self.reader.dq[9] = math.radians(-6.197)
+        self.reader.dq[9] = math.radians(-7.197)
         until(lambda: not self.arm._speed_ok)
         self.assertEqual(self.accept_hold(p)["code"], "NOT_STILL")
         self.assertEqual(self.hold_plan()["code"], "NOT_STILL")

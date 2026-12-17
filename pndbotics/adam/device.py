@@ -1671,8 +1671,7 @@ class ArmControlPlugin:
         self._reader_thread = self._power_thread = None
         self._tick = self._sample_time = None
         self._speed_ok = False
-        self._review_still = {}
-        self._review_limits = {}
+        self._review_limits = {i: self._REVIEW_SPEED for i in self._REVIEW_LEGS}
         self._over_speed = {}
         self._motor_flags = {}
         self._feedback_error = "waiting for rt/lowstate"
@@ -1747,14 +1746,11 @@ class ArmControlPlugin:
     _FRESH_S = 0.25
     # Whole-body admission and target-joint arrival have separate limits.
     _QUIET_SPEED = math.radians(5.0)
-    # Experimental admission limits only while holding a completed arm path.
-    # Takeover, ordinary terminal steps and the other 29 axes keep the base limit.
+    # Named exceptions apply to admission from the first valid sample,
+    # including initial takeover, ordinary steps and path handoffs.
     _REVIEW_LEGS = (ADAM_PRO_JOINTS.index("hipPitch_Left"),
                     ADAM_PRO_JOINTS.index("kneePitch_Right"))
     _REVIEW_SPEED = math.radians(7.0)
-    _REVIEW_STILL_S = .10
-    _REVIEW_MAX_GAP_S = .05
-    _REVIEW_SPAN = math.radians(.02)
     _ARRIVAL_S = 0.10
     _ARRIVAL_SPEED = math.radians(2.0)
     # Observe a plateau after the final command. Never infer contact-free
@@ -1805,38 +1801,12 @@ class ArmControlPlugin:
         self._state_ready.clear()
         self._feedback_error = reason
         self._speed_ok = False
-        self._review_still.clear()
-        self._review_limits.clear()
         self._settled_since = self._prepared = None
         if self._active:
             self._fault(reason)
 
-    def _check_admission_speed(self, now, q, dq, flags):
-        """Run once per accepted LowState, before replacing the previous sample."""
-        self._review_limits.clear()
-        holding = (self._active and self._terminal and self._final_at is not None
-                   and self._path and not isinstance(self._path, DualStopPath)
-                   and self._path.done and not self._path.reason
-                   and not self._pending_takeover and self._release_started_at is None
-                   and not flags and not self._last_error)
-        if (not holding or self._sample_time is None
-                or now - self._sample_time > self._REVIEW_MAX_GAP_S):
-            self._review_still.clear()
-        if holding:
-            for i in self._REVIEW_LEGS:
-                since, low, high = self._review_still.get(i, (now, q[i], q[i]))
-                low, high = min(low, q[i]), max(high, q[i])
-                consecutive = (abs(dq[i]) > self._QUIET_SPEED and self._current_dq is not None
-                               and abs(self._current_dq[i]) > self._QUIET_SPEED)
-                if high - low > self._REVIEW_SPAN or consecutive:
-                    self._review_still.pop(i, None)
-                    continue
-                if now - since >= self._REVIEW_STILL_S:
-                    self._review_limits[i] = self._REVIEW_SPEED
-                if abs(dq[i]) > self._review_limits.get(i, self._QUIET_SPEED):
-                    self._review_still.pop(i, None)
-                else:
-                    self._review_still[i] = since, low, high
+    def _check_admission_speed(self, dq, flags):
+        """Evaluate every accepted frame. Arrival and tracking are independent."""
         self._over_speed = {
             i: v for i, v in enumerate(dq)
             if abs(v) > self._review_limits.get(i, self._QUIET_SPEED)
@@ -1862,7 +1832,7 @@ class ArmControlPlugin:
             if self._sample_time is None or now - self._sample_time > self._PLATEAU_GAP:
                 self._quiet_since = None
                 self._settled_since = None
-            self._check_admission_speed(now, q, dq, flags)
+            self._check_admission_speed(dq, flags)
             self._tick, self._sample_time = tick, now
             self._current_q, self._current_dq, self._motor_flags = q, dq, flags
             self._feedback_error = None
@@ -2408,8 +2378,6 @@ class ArmControlPlugin:
                 self._state_ready.clear()
                 self._sample_time = self._settled_since = None
                 self._speed_ok = False
-                self._review_still.clear()
-                self._review_limits.clear()
                 if self._last_error:
                     return self._error("RELEASE_UNCONFIRMED", self._last_error)
                 return {"success": True, "state": "idle", "message": "Final release frame written locally"}
@@ -2728,8 +2696,6 @@ class ArmControlPlugin:
             return None
 
     def _stage_locked(self, targets, preferred_span=None, velocity_limit=None, *, hold=False):
-        self._review_still.clear()
-        self._review_limits.clear()
         if not self._active:
             self._hold_q = self._current_q.copy()
             self._seg_current = self._hold_q.copy()
