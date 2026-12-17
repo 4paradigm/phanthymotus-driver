@@ -15,10 +15,14 @@ class PickExecutionTests(unittest.TestCase):
     def setUp(self):
         self.card = fixtures.ObserveTests().dual_plugin()
         self.card.enabled = True
-        self.decode_depth = self.enterContext(patch(
-            'franka.fr3.pick_place.alignment.decode_depth', return_value=np.zeros((1, 1))))
-        self.destination = self.enterContext(patch(
-            'franka.fr3.pick_place.transfer.destination', return_value=np.zeros(3)))
+        decode_depth_patch = patch(
+            'franka.fr3.pick_place.alignment.decode_depth', return_value=np.zeros((1, 1)))
+        self.decode_depth = decode_depth_patch.start()
+        self.addCleanup(decode_depth_patch.stop)
+        destination_patch = patch(
+            'franka.fr3.pick_place.transfer.destination', return_value=np.zeros(3))
+        self.destination = destination_patch.start()
+        self.addCleanup(destination_patch.stop)
         self.card.config['force_n'] = 30
         self.card.planning_profile['handeye']['accepted'] = True
         self.card.controller_configuration = Mock()

@@ -155,7 +155,7 @@ class GripperSessionTests(PipeSessionCase):
         self.assertIs(session, manager.acquire("::ffff:172.16.0.3", other))
         second = manager.acquire("172.16.0.2", ("gripper", "third"))
         self.assertIsNot(session, second)
-        eventually(lambda: second.snapshot()["connected"])
+        self.wait_connected(second)
         session.command(owner, "set_position", width_m=.02)
         with self.assertRaisesRegex(RuntimeError, "active motion"):
             session.command(other, "grasp", width_m=.03)
@@ -229,7 +229,8 @@ class GripperSessionTests(PipeSessionCase):
         _, session, factory, owner = self.session("disconnect")
         command_id = session.command(owner, "homing")
         self.assertEqual(session.wait(command_id, 2)["status"], "failed")
-        eventually(lambda: len(factory.calls) >= 2 and session.snapshot()["connected"])
+        eventually(lambda: len(factory.calls) >= 2)
+        self.wait_connected(session)
         self.assertEqual(factory.commands(), [["HOME", command_id, "30"]])
 
     def test_state_validation_and_unhomed_feedback(self):
