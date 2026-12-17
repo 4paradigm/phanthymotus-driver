@@ -216,7 +216,9 @@ python scripts/check_service_yml.py rokae/helios
 
 ## 单臂语义动作 `arm_gesture`
 
-使用 `point2point_teach` 为实际安装的手臂记录点位，并按下表在同一侧保存点位或序列。左臂和右臂分别示教。每段路径都应按真机布局检查，包括从当前姿态到首点的过渡。可以先用示教卡的 `preview` 查看目标和软限位余量。
+卡片优先使用本机 `point2point_teach` 保存的同侧同名点位或序列。对应记录缺失时，从镜像内的 `resource/arm_gesture_presets.json` 读取默认路径。含预设的镜像可用于同型号、同关节标定及末端配置的 Helios-2.1。现场需核对运动空间、末端和点位间的过渡，再确认执行。
+
+需要调整本机动作时，按下表在 `point2point_teach` 保存点位或序列。左臂和右臂分别示教。可以先用示教卡的 `preview` 查看目标和软限位余量。
 
 | 动作 | 示教名称 | 点位顺序 |
 |---|---|---|
@@ -226,7 +228,13 @@ python scripts/check_service_yml.py rokae/helios
 
 调用示例 `{"action":"welcome","side":"right","cycles":2,"speed_pct":5,"confirm":true}`。默认右臂、两次摆动、5% 速度，三种动作都需要 `confirm=true`。开始后返回 `action_id`，ACP 回传完成、取消或错误。可用 `status` 查询进度。点 `cancel` 或中断项目时，驱动请求 iNex 停止本卡动作并检查规划器状态。要回正，可在取消完成后单独调用 `reset`。
 
-卡片使用现有示教数据库、iNex 路点通道和 ACP 证书。缺少对应点位、序列或关节角无效时，调用返回错误。示教与动作卡共享会话锁，并由 iNex 非抢占控制权保护手臂。
+卡片使用现有示教数据库、iNex 路点通道和 ACP 证书。本机记录和发布预设同时缺少对应动作，或关节角无效时，调用返回错误。示教与动作卡共享会话锁，并由 iNex 非抢占控制权保护手臂。
+
+发布团队共用的预设时，在 Driver 源码环境运行以下命令。导出只读访问 SQLite，筛选两侧的挥手、举手和回正记录。导出成功后，将 JSON 作为 `rokae/helios/resource/arm_gesture_presets.json` 随 Driver 提交并构建镜像。
+
+```bash
+python3 -m rokae.helios.arm_gesture /path/to/points.db > /tmp/arm_gesture_presets.json
+```
 
 ## 单臂点位示教 `point2point_teach`
 

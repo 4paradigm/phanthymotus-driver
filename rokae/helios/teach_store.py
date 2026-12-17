@@ -14,6 +14,10 @@ def label(value):
     return value.strip()
 
 
+class TeachEntryNotFound(ValueError):
+    """A point or sequence is absent for the requested arm."""
+
+
 class TeachStore:
     def __init__(self, path):
         self.path = Path(path)
@@ -62,17 +66,21 @@ class TeachStore:
 
     def get(self, side, kind, name):
         with closing(self.connect()) as db:
-            if kind == "point":
-                rows = db.execute("SELECT name, angles FROM points WHERE side=? AND name=?", (side, name)).fetchall()
-            elif kind == "sequence":
-                rows = db.execute("""
-                    SELECT p.name, p.angles FROM steps s JOIN points p
-                    ON s.side=p.side AND s.point=p.name WHERE s.side=? AND s.sequence=? ORDER BY s.idx
-                """, (side, name)).fetchall()
-            else:
-                raise ValueError("kind 必须是 point 或 sequence")
+            return self.read_points(db, side, kind, name)
+
+    @staticmethod
+    def read_points(db, side, kind, name):
+        if kind == "point":
+            rows = db.execute("SELECT name, angles FROM points WHERE side=? AND name=?", (side, name)).fetchall()
+        elif kind == "sequence":
+            rows = db.execute("""
+                SELECT p.name, p.angles FROM steps s JOIN points p
+                ON s.side=p.side AND s.point=p.name WHERE s.side=? AND s.sequence=? ORDER BY s.idx
+            """, (side, name)).fetchall()
+        else:
+            raise ValueError("kind 必须是 point 或 sequence")
         if not rows:
-            raise ValueError(f"未找到 {side} {kind} {name}")
+            raise TeachEntryNotFound(f"未找到 {side} {kind} {name}")
         return [{"name": point, "joints_deg": json.loads(angles)} for point, angles in rows]
 
     def list(self, side):

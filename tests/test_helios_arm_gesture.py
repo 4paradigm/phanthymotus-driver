@@ -1,10 +1,12 @@
+import json
 import threading
 import time
 
 import pytest
 
 from common.vendor_runtime import DriverBundle
-from rokae.helios.arm_gesture import ArmGesture
+from rokae.helios import arm_gesture
+from rokae.helios.arm_gesture import ArmGesture, export_presets
 from rokae.helios.arm_teach import ArmTeach
 from test_helios_arm_teach import Robot
 
@@ -40,7 +42,8 @@ def rig(tmp_path):
     bundle.stop_all()
 
 
-def test_gesture_validates_before_connecting(rig):
+def test_gesture_validates_before_connecting(rig, tmp_path, monkeypatch):
+    monkeypatch.setattr(arm_gesture, "PRESETS_PATH", tmp_path / "missing-presets.json")
     robot, _, bundle, call, _, _ = rig
     definition = next(tool for tool in bundle.get_all_tools() if tool["name"] == "arm_gesture")
     assert definition["inputSchema"]["x-completion"]["actions"] == ["welcome", "raise", "reset"]
@@ -102,3 +105,51 @@ def test_waypoint_outside_live_limits_is_never_sent(rig):
     assert results[0]["state"] == "error"
     assert "软限位" in results[0]["message"]
     assert not any(method == "robot/load_joint_waypoints" for method, _ in robot.calls)
+
+
+def test_export_includes_only_supported_gestures_in_taught_order(rig):
+    _, teach, _, _, _, _ = rig
+    teach.store.record("right", "unrelated", [0] * 7)
+    right = teach.store.list("right")
+    for name in right["points"]:
+        teach.store.record("left", name, [7] * 7)
+    for name, points in right["sequences"].items():
+        teach.store.save_sequence("left", name, points)
+    original = teach.store.path.read_bytes()
+
+    presets = export_presets(teach.store.path)
+
+    assert teach.store.path.read_bytes() == original
+    assert set(presets) == {"left", "right"}
+    assert set(presets["right"]) == {"welcome", "raise", "reset"}
+    assert [point["name"] for point in presets["right"]["welcome"]] == right["sequences"]["arm_gesture_welcome"]
+    assert presets["left"]["reset"] == [{"name": "arm_gesture_reset", "joints_deg": [7] * 7}]
+    assert "unrelated" not in json.dumps(presets)
+
+
+def test_bundle_uses_presets_for_empty_arm_and_keeps_local_override(rig, tmp_path, monkeypatch):
+    robot, _, bundle, call, completed, results = rig
+    presets = tmp_path / "arm_gesture_presets.json"
+    presets.write_text(json.dumps({
+        "left": {"reset": [{"name": "arm_gesture_reset", "joints_deg": [1] * 7}]},
+        "right": {"reset": [{"name": "arm_gesture_reset", "joints_deg": [2] * 7}]},
+    }))
+    monkeypatch.setattr(arm_gesture, "PRESETS_PATH", presets)
+
+    for side in ("left", "right"):
+        completed.clear()
+        accepted = call("reset", side=side, confirm=True)
+        bundle.action_response_sent(accepted["action_id"])
+        assert completed.wait(2)
+        assert results[-1]["state"] == "completed"
+        assert results[-1]["already_at_target"] is True
+    assert not robot.started.is_set()
+
+
+def test_shipped_presets_cover_both_arms_on_a_clean_install(tmp_path):
+    gesture = ArmGesture({"state_url": "ws://localhost/ws"}, store_path=tmp_path / "teach.db")
+    for side in ("left", "right"):
+        reset = arm_gesture.validate_points("reset", gesture.gesture_points(side, "reset"))
+        for action in ("welcome", "raise"):
+            points = arm_gesture.validate_points(action, gesture.gesture_points(side, action))
+            assert points[-1] == reset[0]
