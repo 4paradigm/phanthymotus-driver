@@ -17,7 +17,7 @@
 - **高危运维密码保护**：受保护运维操作（`operate(poweroff/armreset/turnOff)`、`zero_init`、`unit_door(close)`、`material_init`、`material_save`、`material_delete`、`order_refund`、`print_image_delete`、`print_images_batch_delete`、`set_price`、`clear_price`）在 `coffee_ops` 中必须先向操作者索取密码并通过 `ops_password` 参数传入。`ops_password` 无默认密码且标记为 `x-sensitive: true`，未在 `coffee_state` 或 `ARMCAFE_OPS_PASSWORD` 中配置真实密码前，受保护操作一律 fail-closed 拒绝。
 - **价格与下单安全**：`coffee_maker` 不接受调用方传入单价，且下单下拉列表仅展示在售饮品（`state=1`）；运维侧 `coffee_ops.set_price` / `clear_price` 展示完整菜单下拉列表（含在售与 `[已下架]` 饮品）并受 `ops_password` 保护，也可通过启动环境变量 `ARMCAFE_PRICE_OVERRIDES_JSON` 预置。若单价覆盖与云端菜单单价均缺失则 fail-closed 拒绝下单。
 - **拉花图片上传安全**：`print_image_path` 仅允许读取 `/tmp/armcafe_uploads`（或 `ARMCAFE_UPLOAD_DIR`）目录内的真实 JPEG/PNG 文件且小于 2MB；`print_image_base64` 同样校验魔数与 2MB 限位。
-- **ACP 异步完成**：`coffee_maker.make` / `make_latte_art` / `make_batch` 与 `coffee_ops.try_make` 均采用 `common/snapshot_[invalid URL]` 的 `CompletionGate` + `acp_notify(..., verify_ack=True, require_ca_cert=True)`。
+- **ACP 异步完成**：`coffee_maker.make` / `make_latte_art` / `make_batch` 与 `coffee_ops.try_make` 均采用 `common/snapshot_archive.py` 的 `CompletionGate` + `acp_notify(..., verify_ack=True, require_ca_cert=True)`。
 - **DDS 隔离与日志轮转**：`deploy/service.yml` 固定 `ROS_DOMAIN_ID=42`、FastDDS loopback profile 与 `local` 10m×3 日志轮转。
 
 ## 本地验证

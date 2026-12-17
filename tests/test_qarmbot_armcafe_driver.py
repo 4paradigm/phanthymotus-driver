@@ -1743,7 +1743,15 @@ def test_make_fails_closed_when_menu_item_missing_price():
             return {"code": 200, "result": {"otdUUID": "otd_1", "makeState": "SUCCESS"}}
         raise AssertionError(url)
 
-    cfg = {"coffee": {"account": "u", "password": "p", "equipment_id": 12, "order_poll_interval_s": 0.02}}
+    cfg = {
+        "coffee": {
+            "account": "u",
+            "password": "p",
+            "equipment_id": 12,
+            "order_poll_interval_s": 0.02,
+            "ops_password": "ops_pw",
+        }
+    }
     done = threading.Event()
     client = CoffeeApiClient(cfg, requester=requester)
     coffee = CoffeePlugin(cfg, client=client, notify=lambda *_: done.set())

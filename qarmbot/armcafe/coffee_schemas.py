@@ -98,19 +98,12 @@ def build_shared_config_schema() -> dict[str, Any]:
                 "description": "接口语言（默认中文 zh_cn）",
                 "scope": "shared",
             },
-            "price_overrides_json": {
-                "type": "string",
-                "description": '饮品单价覆盖 JSON（可选，仅云端菜单缺价或测试改价时填写，如 {"拿铁": 0.01}；填 {} 清空，留空保持不变）',
-                "scope": "shared",
-                "x-sensitive": True,
-            },
             "ops_password": {
                 "type": "string",
                 "format": "password",
-                "default": "123456",
-                "description": "受保护高危运维操作（关机/复位/停运/归零/强制关门/退款/物料重置与增删/删图）所需的密码，初始密码为 123456",
+                "description": "受保护高危运维操作（关机/复位/停运/归零/强制关门/退款/物料重置与增删/删图/调价）所需的密码；无默认密码，未配置前受保护操作一律拒绝（也可通过环境变量 ARMCAFE_OPS_PASSWORD 注入）",
                 "scope": "shared",
-                "x-sensitive": False,
+                "x-sensitive": True,
             },
         },
     }
@@ -154,6 +147,7 @@ def build_coffee_tools(
     order_timeout_s: float,
     name_options: list[dict[str, Any]],
     id_options: list[dict[str, Any]],
+    full_name_options: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Build all 4 ArmCafe MCP tool definitions."""
     # Sensors stream continuously via topic_out without exposing executable action forms.
@@ -170,7 +164,7 @@ def build_coffee_tools(
     coffee_menu_tool = tool(
         "coffee_menu",
         "sensor",
-        "千臂智能咖啡机常驻菜单传感器（持续同步并发布在售饮品列表，同步后自动刷新下单下拉菜单；复用 coffee_state 全局配置）",
+        "千臂智能咖啡机常驻菜单传感器（持续同步并发布在售饮品列表，并同步完整菜单供下单/调价下拉刷新；复用 coffee_state 全局配置）",
         schema=None,
         topic_out=topics["coffee_menu"],
     )
@@ -337,6 +331,11 @@ def build_coffee_tools(
         id_options,
     )
 
+    full_goods_name_prop = _build_menu_name_prop(
+        "选择要设置或清除单价覆盖的饮品（完整菜单，含在售与已下架饮品；菜单同步后自动刷新为实时下拉列表）",
+        full_name_options if full_name_options is not None else name_options,
+    )
+
     ops_schema = action_schema(
         {
             "info": ([], "查看咖啡机运维控制卡说明与当前配置摘要"),
@@ -402,7 +401,15 @@ def build_coffee_tools(
             "print_images_copy": (["image_ids", "target_devices"], "将指定拉花打印图片复制到目标设备列表"),
             "print_image_delete": (["image_id", "ops_password"], "删除指定拉花打印图片（需传密码）"),
             "print_images_batch_delete": (["image_ids", "ops_password"], "批量删除指定拉花打印图片（需传密码）"),
-            "prices_list": ([], "只读查看当前在 coffee_state 全局配置中生效的饮品单价覆盖列表"),
+            "prices_list": ([], "只读查看当前生效的饮品单价覆盖列表"),
+            "set_price": (
+                ["goods_name", "price", "ops_password"],
+                "设置指定饮品的单价覆盖（完整菜单下拉选品，需传密码）",
+            ),
+            "clear_price": (
+                ["goods_name", "ops_password"],
+                "清除指定饮品或全部饮品的单价覆盖（goods_name 留空清空全部，需传密码）",
+            ),
         },
         {
             "operation": {
@@ -413,7 +420,13 @@ def build_coffee_tools(
             "ops_password": {
                 "type": "string",
                 "format": "password",
-                "description": "🔒 向操作者索取密码后传入。执行受保护操作（关机/复位/停运/归零/强制关门/退款/物料重置与增删/删图）时必须提供。",
+                "description": "🔒 向操作者索取密码后传入。执行受保护操作（关机/复位/停运/归零/强制关门/退款/物料重置与增删/删图/调价）时必须提供。",
+            },
+            "goods_name": full_goods_name_prop,
+            "price": {
+                "type": "number",
+                "minimum": 0,
+                "description": "饮品单价（元，非负有限数值且最多两位小数，拒绝小于 0.01 的非零小数；设为 0 表示免费）",
             },
             "door_action": {
                 "type": "string",
@@ -617,7 +630,7 @@ def build_coffee_tools(
     coffee_ops_tool = tool(
         "coffee_ops",
         "actuator",
-        "⚠ 受保护高危操作需要密码：执行 operate(poweroff/armreset/turnOff)、zero_init、unit_door(close)、material_init、material_save、material_delete、order_refund、print_image_delete、print_images_batch_delete 前，必须先向操作者索取密码并通过 ops_password 参数传入。\n\n千臂智能咖啡机全量云端运维控制卡（设备启停/复位/清洗/门控/迎宾/试做、物料管理、订单运维与退款、拉花图库管理；复用 coffee_state 全局配置）",
+        "⚠ 受保护高危操作需要密码：执行 operate(poweroff/armreset/turnOff)、zero_init、unit_door(close)、material_init、material_save、material_delete、order_refund、print_image_delete、print_images_batch_delete、set_price、clear_price 前，必须先向操作者索取密码并通过 ops_password 参数传入。\n\n千臂智能咖啡机全量云端运维控制卡（设备启停/复位/清洗/门控/迎宾/试做、物料管理、订单运维与退款、拉花图库管理、饮品单价覆盖管理；复用 coffee_state 全局配置）",
         schema=ops_schema,
     )
     return [coffee_state_tool, coffee_menu_tool, coffee_maker_tool, coffee_ops_tool]
