@@ -3,16 +3,50 @@ import math
 import json
 import os
 from pathlib import Path
+from collections import deque
 import threading
 import time
 from uuid import uuid4
-
-from common.relative_motion import MotionTrace
 
 try:
     from .relative_feedback import RelativeController, MotionSafety, SafetyViolation
 except ImportError:
     from relative_feedback import RelativeController, MotionSafety, SafetyViolation
+
+
+class MotionTrace:
+    """Recent preview plus full history for the time-limited task; no per-tick stdout."""
+    def __init__(self, initial, target, settings):
+        self.started = time.monotonic()
+        self.wall_time = time.time()
+        self.records = deque(maxlen=400)
+        self.total = 0
+        self.all_records = []
+        self.initial, self.target, self.settings = dict(initial), dict(target), settings
+
+    def add(self, event, **fields):
+        now = time.monotonic()
+        record = dict(event=event, elapsed_s=now - self.started, **fields)
+        self.records.append(record)
+        self.all_records.append(record)
+        self.total += 1
+        return record
+
+    def export(self, full=False):
+        def clean(value):
+            if isinstance(value, float) and not math.isfinite(value):
+                return None
+            if isinstance(value, dict):
+                return {key: clean(item) for key, item in value.items()}
+            if isinstance(value, (list, tuple, deque)):
+                return [clean(item) for item in value]
+            return value
+        return clean(dict(version=1, started_unix_s=self.wall_time,
+                          started_monotonic_s=self.started,
+                          time_basis='local_callback_receive; source_capture_time_unavailable',
+                          initial=self.initial, requested_target=self.target, settings=self.settings,
+                          record_count=self.total, dropped_records=0 if full else max(0, self.total - len(self.records)),
+                          records=self.all_records if full else self.records))
 
 
 class LocoRelativeMovePlugin:
