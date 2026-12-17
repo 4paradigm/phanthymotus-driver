@@ -13,6 +13,12 @@ motion_arm_ips:
   left: 172.16.0.3
   right: 172.16.0.2
 
+gamepad_teleop:
+  linear_speed_m_s: 0.08
+  angular_speed_rad_s: 0.35
+  boost_linear_m_s: 0.18
+  boost_angular_rad_s: 0.65
+
 joint_states:
   # Table-up direction in each installed robot's base frame, for display only.
   display_up_base:

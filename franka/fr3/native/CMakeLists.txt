@@ -13,6 +13,11 @@ if(BUILD_TESTING)
   add_executable(franka-joint-motion-test test_joint_motion.cpp)
   target_compile_features(franka-joint-motion-test PRIVATE cxx_std_17)
   add_test(NAME franka-joint-motion COMMAND franka-joint-motion-test)
+
+  add_executable(franka-cartesian-vel-test test_cartesian_vel.cpp)
+  target_compile_features(franka-cartesian-vel-test PRIVATE cxx_std_17)
+  target_compile_options(franka-cartesian-vel-test PRIVATE -Wall -Wextra -Wpedantic)
+  add_test(NAME franka-cartesian-vel COMMAND franka-cartesian-vel-test)
 endif()
 
 add_executable(franka-gripper gripper.cpp)

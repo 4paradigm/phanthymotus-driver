@@ -10,6 +10,7 @@ external RealSense cameras over USB. It registers with Agent Core as
 | `model` | Resource | FR3 URDF used by the skeleton renderer |
 | `joint_control` | Actuator | Absolute joint targets, single-axis jog, and controlled stop |
 | `gripper` | Actuator | Franka Hand opening, grasp, calibration, and stop |
+| `gamepad_teleop` | Actuator | 1 kHz Cartesian-velocity PS5 DualSense teleop with Franka Hand trigger |
 | `ext_camera` | Sensor | RGB, depth, or left near-infrared from a selected RealSense |
 
 ## PNP Teach
@@ -159,6 +160,16 @@ margin and rejects trajectories exceeding the 120 s motion budget. Joint
 limits do not model obstacles in the workcell.
 
 `joint_states` publishes joint feedback for monitoring.
+
+## Gamepad Teleop
+
+`gamepad_teleop` consumes `motus.gamepad/1` (`format: "data/gamepad-cmd"`) from `sony/dualsense` over ROS 2 (`BEST_EFFORT + KEEP_LAST(1) + VOLATILE`) and drives single-arm or dual-arm FR3 + Franka Hand at 1 kHz using `libfranka` `CartesianVelocities` under the shared single-owner `RobotSession` motion lock.
+
+- **Deadman & arm routing**: hold `L1` (`deadman_left`) for left arm, `R1` (`deadman_right`) for right arm (in single-arm mode either `L1` or `R1` engages). Releasing deadman or missing packets for > 150 ms ramps velocity smoothly to zero (0.8 m/s² linear, 2.5 rad/s² angular) and exits control cleanly.
+- **Axes (base frame)**: `ly` -> `+vx`, `lx` -> `-vy`, `(r2 - l2)` -> `+vz/-vz`; `dpad_x` -> `wx` (roll), `ry` -> `wy` (pitch), `rx` -> `wz` (yaw).
+- **Speed limits**: default `0.08 m/s` linear and `0.35 rad/s` angular; hold `boost` (`L3`/`R3`) or press `triangle` to toggle up to `0.18 m/s` / `0.65 rad/s` (hard-clamped below the native `0.25 m/s` and `0.80 rad/s` ceilings).
+- **Franka Hand**: rising edge of `cross` toggles open/close (`circle` open, `square` close) asynchronously without stalling the velocity feed.
+- **Emergency stop**: pressing `ps` immediately stops all active arms and latches an abort state until `start` is called again.
 
 ## Franka Hand
 

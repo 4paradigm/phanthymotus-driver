@@ -18,6 +18,10 @@ import uuid
 JOINT_LOWER = (-2.9007, -1.8361, -2.9007, -3.077, -2.8763, 0.4398, -3.0508)
 JOINT_UPPER = (2.9007, 1.8361, 2.9007, -0.1169, 2.8763, 4.6216, 3.0508)
 JOINT_MARGIN = 0.01
+CART_VEL_HARD_MAX_LIN = 0.25
+CART_VEL_HARD_MAX_ANG = 0.80
+CART_VEL_MIN_WATCHDOG_MS = 10.0
+CART_VEL_MAX_WATCHDOG_MS = 500.0
 TERMINAL_STATUSES = frozenset(("succeeded", "cancelled", "failed", "rejected"))
 
 
@@ -209,6 +213,104 @@ class RobotSession:
                   *(value for end, controls in segments for value in
                     (end, *(q for point in controls for q in point))))
         return self._submit_motion(owner, segments[-1][1][-1], "TIMED", fields, timeout_s)
+
+    def start_cartesian_vel(self, owner, max_lin_m_s=0.18, max_ang_rad_s=0.65, watchdog_ms=150.0):
+        """Start a 1 kHz Cartesian-velocity teleop stream under the single-owner motion lock."""
+        for name, value, low, high, strict_low in (
+            ("max_lin_m_s", max_lin_m_s, 0.0, CART_VEL_HARD_MAX_LIN, True),
+            ("max_ang_rad_s", max_ang_rad_s, 0.0, CART_VEL_HARD_MAX_ANG, True),
+            ("watchdog_ms", watchdog_ms, CART_VEL_MIN_WATCHDOG_MS, CART_VEL_MAX_WATCHDOG_MS, False),
+        ):
+            if (isinstance(value, bool) or not isinstance(value, (int, float))
+                    or not math.isfinite(value)
+                    or (value <= low if strict_low else value < low)
+                    or value > high):
+                raise ValueError(f"{name} is outside its permitted range")
+        max_lin = float(max_lin_m_s)
+        max_ang = float(max_ang_rad_s)
+        watchdog = float(watchdog_ms)
+        with self._changed:
+            if owner not in self._owners:
+                raise RuntimeError("Control card does not own this session")
+            if self._closing or self._stop.is_set():
+                raise RuntimeError("Franka session is stopping")
+            if (self._state != "connected" or self._connection_broken
+                    or self._received is None
+                    or time.monotonic() - self._received > self._stale_after):
+                raise RuntimeError("Fresh robot state is required before motion")
+            if not self._sample.get("control_ready", False):
+                raise RuntimeError(self._sample.get("control_error")
+                                   or "Native backend does not support motion control")
+            if self._active is not None:
+                raise RuntimeError("This robot already has an active motion; stop it before another move")
+            for key in list(self._motions):
+                if len(self._motions) < 64:
+                    break
+                if self._motions[key]["consumed"]:
+                    del self._motions[key]
+            if len(self._motions) >= 256:
+                raise RuntimeError("Collect previous motion results before submitting another move")
+            command_id = uuid.uuid4().hex
+            self._motions[command_id] = {
+                "command_id": command_id, "status": "submitted",
+                "target": {"mode": "cartesian_vel", "max_lin_m_s": max_lin,
+                           "max_ang_rad_s": max_ang, "watchdog_ms": watchdog},
+                "owner": owner, "error": None, "consumed": False,
+                "_kind": "cartesian_vel", "_max_lin": max_lin, "_max_ang": max_ang,
+                "_deadline": math.inf,
+            }
+            self._active = self._latest_motion = command_id
+            self._had_motion = True
+            self._send_locked("CART_VEL_START " + command_id + " " + " ".join(
+                format(v, ".17g") for v in (max_lin, max_ang, watchdog)))
+            return command_id
+
+    def send_cartesian_vel(self, owner, command_id, vx, vy, vz, wx, wy, wz):
+        """Stream a clamped 6-DoF base-frame Cartesian velocity to the active teleop loop."""
+        raw = (vx, vy, vz, wx, wy, wz)
+        if any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) for v in raw):
+            raise ValueError("Cartesian velocity components must be finite numbers")
+        with self._changed:
+            if owner not in self._owners:
+                raise RuntimeError("Control card does not own this session")
+            if self._closing or self._stop.is_set():
+                raise RuntimeError("Franka session is stopping")
+            if self._active != command_id:
+                raise RuntimeError("Cartesian velocity stream is not active")
+            record = self._motions[command_id]
+            if record["owner"] != owner:
+                raise RuntimeError("This motion belongs to another control card")
+            if record.get("_kind") != "cartesian_vel":
+                raise RuntimeError("Active motion is not a Cartesian velocity stream")
+            if record["status"] in ("stopping", *TERMINAL_STATUSES):
+                raise RuntimeError("Cartesian velocity stream is stopping or already finished")
+            max_lin = record["_max_lin"]
+            max_ang = record["_max_ang"]
+            clamped = tuple(
+                max(-bound, min(bound, float(v)))
+                for v, bound in zip(raw, (max_lin, max_lin, max_lin, max_ang, max_ang, max_ang))
+            )
+            self._send_locked("CART_VEL " + " ".join(format(v, ".17g") for v in clamped))
+            return clamped
+
+    def stop_cartesian_vel(self, owner, command_id=None):
+        """Request a smooth ramp-to-zero stop for an active Cartesian velocity stream."""
+        with self._changed:
+            selected = command_id or self._active
+            if selected is None:
+                return {"status": "idle"}
+            if selected not in self._motions:
+                raise ValueError("Unknown motion command_id")
+            record = self._motions[selected]
+            if record["owner"] != owner:
+                raise RuntimeError("This motion belongs to another control card")
+            if record.get("_kind") != "cartesian_vel":
+                raise RuntimeError("Active motion is not a Cartesian velocity stream")
+            if record["status"] not in ("stopping", *TERMINAL_STATUSES):
+                record["status"] = "stopping"
+                record["_stop_deadline"] = time.monotonic() + self._motion_stop_timeout
+                self._send_locked("CART_VEL_STOP " + selected)
+            return self._motion_locked(selected)
 
     def _submit_motion(self, owner, target, verb, fields, timeout_s, *, validate=None, stop=False):
         """Atomically validate ownership/state and submit one non-replayed command."""
