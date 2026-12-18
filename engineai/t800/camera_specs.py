@@ -20,7 +20,9 @@ for _parent in Path(__file__).resolve().parents:
 
 CAMERA_ID_LEFT = "engineai/t800/odin2_left"
 CAMERA_ID_RIGHT = "engineai/t800/odin2_right"
-CAMERA_ID_DEPTH = "engineai/t800/odin2_depth"
+# pcd2depth_ros2_node projects LiDAR points into cam_0 (odin2_left), so depth
+# shares the exact same camera identity as camera_left (required by Navi).
+CAMERA_ID_DEPTH = CAMERA_ID_LEFT
 
 DEPTH_W, DEPTH_H = 640, 480
 
