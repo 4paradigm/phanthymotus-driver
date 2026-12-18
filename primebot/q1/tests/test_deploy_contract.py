@@ -61,7 +61,11 @@ class DeployContract(unittest.TestCase):
             dockerfile,
         )
         self.assertIn(
-            'RUN /usr/bin/python3 -c \"import rclpy; from aimdk_msgs.msg import Bms',
+            'RUN PYTHONPATH=/work:/work/primebot/q1 /usr/bin/python3 -c \"import common.vendor_runtime; import action_recording;',
+            dockerfile,
+        )
+        self.assertIn(
+            'export PYTHONPATH=\\\"/work:/work/primebot/q1:${PYTHONPATH:-}\\\"',
             dockerfile,
         )
         self.assertNotIn('ldconfig', dockerfile)

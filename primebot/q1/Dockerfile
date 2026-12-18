@@ -79,7 +79,7 @@ for _path in _OVERLAY_PYTHON:
 PY
 RUN cp /usr/local/lib/python3.10/dist-packages/sitecustomize.py \
       /usr/lib/python3/dist-packages/sitecustomize.py
-RUN /usr/bin/python3 -c "import rclpy; from aimdk_msgs.msg import Bms; print('Q1 direct ROS imports: ok')"
+RUN PYTHONPATH=/work:/work/primebot/q1 /usr/bin/python3 -c "import common.vendor_runtime; import action_recording; import rclpy; from aimdk_msgs.msg import Bms; print('Q1 entrypoint imports: ok')"
 ENV HOME=/tmp ROS_LOG_DIR=/tmp/q1-ros-log
 RUN command -v parec >/dev/null && /bin/bash -ec \
     'source /opt/ros/humble/setup.bash && source /ros_ws/install/setup.bash && /usr/bin/python3 -c "from audio_msgs.msg import AudioChunk"'
@@ -88,4 +88,4 @@ RUN gst-inspect-1.0 v4l2src >/dev/null && gst-inspect-1.0 jpegenc >/dev/null \
     && /usr/bin/python3 -c "from primebot.q1 import camera_rgb, camera_relay"
 EXPOSE 15748
 ENTRYPOINT []
-CMD ["/bin/bash", "-c", "source /opt/ros/humble/setup.bash && source /ros_ws/install/setup.bash && source /q1_ws/install/setup.bash && exec /usr/bin/python3 /work/primebot/q1/main.py"]
+CMD ["/bin/bash", "-c", "source /opt/ros/humble/setup.bash && source /ros_ws/install/setup.bash && source /q1_ws/install/setup.bash && export PYTHONPATH=\"/work:/work/primebot/q1:${PYTHONPATH:-}\" && exec /usr/bin/python3 /work/primebot/q1/main.py"]
