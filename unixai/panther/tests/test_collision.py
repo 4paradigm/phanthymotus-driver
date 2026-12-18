@@ -2,15 +2,13 @@
 
 import math
 import pathlib
+import sys
 import xml.etree.ElementTree as ET
 
 import pytest
 
-from unixai.panther.collision import (
-    PantherCollision,
-    Primitive,
-    _pair_distance,
-)
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
+from collision import PantherCollision, Primitive, _box_box
 
 # Use the bundled single runtime URDF with embedded box collision geometry.
 _HERE = pathlib.Path(__file__).resolve().parent
@@ -77,7 +75,17 @@ def test_mesh_collision_model_rejects_missing_required_boxes(link_name):
 def test_parallel_box_distance_skips_degenerate_cross_axes():
     box = Primitive(hx=0.5, hy=0.5, hz=0.5)
     identity = ((1, 0, 0), (0, 1, 0), (0, 0, 1))
-    assert _pair_distance(box, (0, 0, 0), identity, box, (2.2, 0, 0), identity) == pytest.approx(1.2)
+    assert _box_box(box, (0, 0, 0), identity, box, (2.2, 0, 0), identity) == pytest.approx(1.2)
+
+
+def test_check_state_rejects_non_finite_inputs():
+    checker = _checker()
+    joints = dict.fromkeys(PantherCollision.ARM_JOINT_NAMES, 0.0)
+    for bad in (float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="joint joint_la0 must be finite"):
+            checker.check_state({**joints, "joint_la0": bad}, 0.5)
+        with pytest.raises(ValueError, match="lifting height must be finite"):
+            checker.check_state(joints, bad)
 
 
 def test_neutral_pose_clear():

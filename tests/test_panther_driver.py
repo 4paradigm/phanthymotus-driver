@@ -153,14 +153,19 @@ class PantherDriverTest(unittest.TestCase):
         with patch.dict(sys.modules, {"sensor_msgs": sensor_msgs, "sensor_msgs.msg": sensor_msgs.msg}):
             device.lifting(lift_request)
         start = device._lift_active["published_at"]
-        grace = device_module.LIFT_START_GRACE_S
         with patch.object(device_module, "fresh", return_value=True):
-            feedback(grace - 0.1, 0.5)
-            feedback(grace + 0.0, 0.5)
-            feedback(grace + 5.0, 0.5)  # Feedback resumed; the gap does not count.
+            for dt in (3.1, 3.4, 3.7, 8.0, 8.3, 8.6):
+                feedback(dt, 0.5)
             reject_arm()
-            feedback(grace + 5.3, 0.5)
-            feedback(grace + 5.6, 0.5)
+            with patch.dict(sys.modules, {"sensor_msgs": sensor_msgs, "sensor_msgs.msg": sensor_msgs.msg}):
+                with self.assertRaisesRegex(RuntimeError, "lifting is already active"):
+                    device.lifting({"action": "home"})
+            feedback(8.7, 0.52, 0.01)
+            feedback(9.0, 0.55)
+            feedback(11.0, 0.55)  # Feedback resumed; the gap does not count.
+            reject_arm()
+            feedback(11.3, 0.55)
+            feedback(11.6, 0.55)
         device._run_arm = lambda *_: None
         self.assertFalse(device.lifting({"action": "stop"})["lift_active"])
         self.assertEqual(device.arm(arm_request)["state"], "queued")

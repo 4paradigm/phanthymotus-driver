@@ -452,8 +452,7 @@ convex boxes, and the `lifting` card translates the moving assembly vertically
 with the arms held fixed. Target-only checking is the approved policy for this
 card and was validated on the real robot across the full lift range. An initial
 envelope overlap does not by itself prevent recovery.
-Arm moves and `lifting.set_position` are mutually exclusive.
-`set_position` also excludes gripper commands in both directions. Each commanded
+Both lift actions are mutually exclusive with arm and gripper commands. Each commanded
 gripper blocks lift reservation until fresh post-command feedback is stable
 for 0.5 s at the target or after observed motion (including contact with an
 object). Missing feedback and `stop` do not clear this reservation. A new
@@ -463,11 +462,23 @@ The lift reserves the interlock before checking clearance and releases it only
 after 0.5 s of fresh low-velocity feedback, even away from the target. The
 position span over the entire settling window must be at most 1.5 mm to
 allow the 1 mm quantization observed on the robot without accepting drift.
-A stationary request already within 1 mm of the target is a no-op. When no
-start is observed, the driver allows a 3 s startup window before looking for
-a stable stop. A feedback gap does not count toward settling; the interlock
-can recover when live feedback resumes and confirms stability. The lift
-card's `stop` does not cancel the controller's position command.
+A stationary request already within 1 mm of the target is a no-op. After
+publication, settling starts on measured motion or feedback within 1 mm of
+the target. A feedback gap restarts the settling window. The operator measured
+controller startup within 3 s; this observation is not an unlock timer.
+
+### Recovery
+
+Restore the affected controller and its joint-state stream. For a gripper,
+reissue the intended command when the controller is operational to start a new
+feedback window. If a lift command was dropped and remains pending, isolate
+motion, confirm the controller has stopped and cleared its pending commands,
+then restart the Panther driver and check `info` for fresh feedback before
+resuming operation. Card `stop` does not cancel a physical position command.
+The collision check applies to lift targets; `arm_control` trajectories are
+outside its scope.
+
+### Model and validation
 Runtime kinematics and collision geometry are loaded from the single bundled
 `resource/panther.urdf`. Its embedded link-local `<collision>` boxes are
 conservative envelopes generated from 48 Panther Pro STL meshes in the robot's
@@ -498,12 +509,20 @@ requires active controllers and returns `waiting_for_data` with
 `feedback_unavailable_sides` when feedback is unavailable, without treating
 either side as settled.
 
-Hardware validation was completed on the real Panther Pro robot (优里奇,
-`10.100.129.74`) by the operator. All functionality in this PR was validated on
-that machine, including `lifting.set_position` collision and floor-clearance
-checks over the approved `0.00–0.84 m` range, arm/lift/gripper interlocks,
-gripper feedback filtering and settling, lift settling when stopping short of
-a target, and `lifting.home` through the same collision gate and interlocks.
+The operator reports hardware acceptance on the UniX AI Panther Pro across
+the configured 0.00–0.84 m range. The operator treats the physical lift target
+as convex for the fixed-arm vertical motion. The gate evaluates the target
+only; the stacked box model does not certify intermediate clearance.
+
+Recorded observations (2026-12-16, UTC+8): Canvas accepted targets of 0.80 m
+at 16:00:12 and 0.64 m at 16:00:25. At 16:01:00 the lift was rejected while
+the right gripper was settling. At 16:02:52 the 0.84 m target was commanded;
+this is a command receipt, not a height measurement. At 18:25:50 measured
+lift was 0.620 m, gripper feedback was 0.926/0.034 and arm joints la3/la5
+were about -90°/+90°. Replaying this snapshot reported left finger/base
+overlap (lf03: 6.0 mm, lf13: 9.9 mm) and no floor violation. The floor
+reference was restored to 0.0 m after reported ground contact with -0.047 m.
+The latest interlock revision is covered by offline regression tests.
 Threshold basis:
 
 - `clearance_m: 0.005` and `floor_z_m: 0.0`: configured guard/reference values

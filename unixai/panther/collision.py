@@ -44,8 +44,6 @@ class LinkNode:
     axis: Tuple[float, float, float]  # joint axis in the joint frame
     origin_xyz: Tuple[float, float, float]  # joint origin in parent frame
     origin_rot: Tuple[Tuple[float, float, float], ...] = _IDENTITY
-    origin: Tuple[float, float, float] = (0.0, 0.0, 0.0)
-    rot: Tuple[Tuple[float, float, float], ...] = _IDENTITY
 
 
 def _parse_floats(s: str) -> List[float]:
@@ -142,13 +140,6 @@ def _box_box(prim_a: Primitive, center_a: Tuple[float, float, float],
                _box_projections(prim_a, center_a, rot_a, prim_b, center_b, rot_b))
 
 
-def _pair_distance(prim_a: Primitive, center_a: Tuple[float, float, float],
-                   rot_a: Tuple[Tuple[float, float, float], ...],
-                   prim_b: Primitive, center_b: Tuple[float, float, float],
-                   rot_b: Tuple[Tuple[float, float, float], ...]) -> float:
-    return _box_box(prim_a, center_a, rot_a, prim_b, center_b, rot_b)
-
-
 class PantherCollision:
     """Kinematic collision checker for the Panther platform."""
 
@@ -159,8 +150,17 @@ class PantherCollision:
         "joint_ra4", "joint_ra5", "joint_ra6", "joint_ra7",
     )
     BODY_JOINT_NAME = "body_joint"
-    HEAD_JOINT_NAMES = ("joint_head0", "joint_head1")
     GRIPPER_JOINT_NAMES = ("joint_lf", "joint_rf")
+    LEFT_ARM_LINKS = frozenset(f"link_la{i}" for i in range(8))
+    RIGHT_ARM_LINKS = frozenset(f"link_ra{i}" for i in range(8))
+    LEFT_HAND_LINKS = frozenset({
+        "left_connector", "link_lf", "link_lf01", "link_lf02", "link_lf03",
+        "link_lf11", "link_lf12", "link_lf13",
+    })
+    RIGHT_HAND_LINKS = frozenset({
+        "right_connector", "link_rf", "link_rf01", "link_rf02", "link_rf03",
+        "link_rf11", "link_rf12", "link_rf13",
+    })
 
     def __init__(self, urdf_text: str, clearance_m: float = CLEARANCE_DEFAULT,
                  floor_z_m: float = FLOOR_Z_DEFAULT):
@@ -307,14 +307,22 @@ class PantherCollision:
     # ------------------------------------------------------------------
     def pose(self, joints: JointMap, lifting_m: float) -> Dict[str, Tuple[Tuple[float, float, float], Tuple[float, float, float]]]:
         """Return {link: (frame origin, rotation)} in base_link coordinates."""
+        try:
+            lift_value = float(lifting_m)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("lifting height must be a finite number") from exc
+        if not math.isfinite(lift_value):
+            raise ValueError("lifting height must be finite")
         q: Dict[str, float] = {}
-        for name in self.ARM_JOINT_NAMES:
+        for name in self.ARM_JOINT_NAMES + self.GRIPPER_JOINT_NAMES:
             if name in joints:
-                q[name] = float(joints[name])
-        q[self.BODY_JOINT_NAME] = float(lifting_m)
-        for name in self.HEAD_JOINT_NAMES + self.GRIPPER_JOINT_NAMES:
-            if name in joints:
-                q[name] = float(joints[name])
+                try:
+                    q[name] = float(joints[name])
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(f"joint {name} must be a finite number") from exc
+                if not math.isfinite(q[name]):
+                    raise ValueError(f"joint {name} must be finite")
+        q[self.BODY_JOINT_NAME] = lift_value
 
         def joint_value(name, seen=frozenset()):
             if name in seen:
@@ -328,9 +336,7 @@ class PantherCollision:
         for name in self.nodes:
             node = self.nodes[name]
             if node.parent is None:
-                node.origin = (0.0, 0.0, 0.0)
-                node.rot = _IDENTITY
-                out[name] = (node.origin, node.rot)
+                out[name] = ((0.0, 0.0, 0.0), _IDENTITY)
                 continue
             po, pr = out[node.parent]
             joint_name = self.joint_for_child.get(name)
@@ -344,9 +350,8 @@ class PantherCollision:
                 parent_offset = _matvec(pr, tuple(node.origin_xyz[i] + axis_offset[i] for i in range(3)))
             else:  # fixed joint
                 rot = _matmul(pr, node.origin_rot)
-            node.rot = rot
-            node.origin = tuple(po[i] + parent_offset[i] for i in range(3))
-            out[name] = (node.origin, node.rot)
+            origin = tuple(po[i] + parent_offset[i] for i in range(3))
+            out[name] = (origin, rot)
         return out
 
     # ------------------------------------------------------------------
@@ -360,15 +365,10 @@ class PantherCollision:
         for a, b in self.moveable_pairs:
             if a not in pose or b not in pose:
                 continue
-            arm, gripper = (a, b) if a.startswith("link_l") and b.startswith("link_lf") else (
-                (b, a) if b.startswith("link_l") and a.startswith("link_lf") else (None, None))
-            if arm and gripper:
-                # The palm/fingers are a fitted tool assembly on the same
-                # arm; their close reach envelopes are not self-collision pairs.
-                continue
-            arm, gripper = (a, b) if a.startswith("link_r") and b.startswith("link_rf") else (
-                (b, a) if b.startswith("link_r") and a.startswith("link_rf") else (None, None))
-            if arm and gripper:
+            # Only the fitted palm/fingers are exempt. Connectors retain
+            # the same adjacency rule as other rigid housings.
+            if ((a in self.LEFT_HAND_LINKS and a != "left_connector" and b in self.LEFT_ARM_LINKS)
+                    or (a in self.RIGHT_HAND_LINKS and a != "right_connector" and b in self.RIGHT_ARM_LINKS)):
                 continue
             if "body_link" in (a, b):
                 arm_link = b if a == "body_link" else a
@@ -434,9 +434,7 @@ class PantherCollision:
         if violations:
             raise ValueError(f"lifting target state: {self._violation_error(violations)}")
 
-    def _violation_error(self, violations: List[Dict]) -> ValueError:
+    def _violation_error(self, violations: List[Dict]) -> str:
         parts = [f"{v['pair'][0]} / {v['pair'][1]}: {v['distance_m']:.4f} m"
                  for v in violations[:3]]
-        return ValueError(
-            "collision clearance violated; first violation(s):\n  " + "\n  ".join(parts)
-        )
+        return "collision clearance violated; first violation(s):\n  " + "\n  ".join(parts)

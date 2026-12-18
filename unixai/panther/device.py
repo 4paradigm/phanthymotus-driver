@@ -62,7 +62,6 @@ LIFT_SETTLE_SPAN_M = 0.0015
 # Low-velocity guard threshold; exercised during real-robot validation.
 LIFT_SETTLE_VELOCITY_M_S = 0.001
 LIFT_SETTLE_TIME_S = 0.5
-LIFT_START_GRACE_S = 3.0
 GRIPPER_SETTLE_TIME_S = 0.5
 # Normalized controller travel/velocity guard thresholds (not metres);
 # exercised during real-robot validation.
@@ -592,7 +591,7 @@ class PantherDevice:
             active["last_feedback_at"] = received
             position = msg.position[0] if msg.position else math.nan
             velocity = msg.velocity[0] if msg.velocity else 0.0
-            if not fresh(received) or not (math.isfinite(position) and math.isfinite(velocity)):
+            if not (math.isfinite(position) and math.isfinite(velocity)):
                 active["settled"] = None
                 return
             if abs(velocity) > LIFT_SETTLE_VELOCITY_M_S:
@@ -601,9 +600,9 @@ class PantherDevice:
                 return
             if abs(position - active["initial_position"]) > LIFT_SETTLE_SPAN_M:
                 active["motion_seen"] = True
-            # After the startup grace, fresh stationary feedback can also
-            # clear a command that the controller did not execute.
-            if not active["motion_seen"] and received - active["published_at"] < LIFT_START_GRACE_S:
+            # A short move can reach the target within the encoder noise band.
+            if not active["motion_seen"] and abs(position - active["target"]) > LIFT_SETTLE_POSITION_M:
+                active["settled"] = None
                 return
             settled = active["settled"]
             if settled is None or (previous is not None and received - previous > LIFT_SETTLE_TIME_S):
@@ -1049,26 +1048,35 @@ class PantherDevice:
     def _check_lifting_motion(self, target_m: float) -> None:
         try:
             checker = self._collision_checker()
-            with self._lock:
-                joints, joints_at = self._get("joints")
-                lift, lift_at = self._get("lifting")
-                grippers = [(side, name, *self._get(f"gripper_{side}"))
-                            for side, name in zip(("left", "right"), PantherCollision.GRIPPER_JOINT_NAMES)]
-            if joints is None or not fresh(joints_at):
-                raise ValueError("fresh arm joint feedback is required")
-            if lift is None or not fresh(lift_at) or not lift.position:
-                raise ValueError("fresh lifting feedback is required")
-            measured = dict(zip(joints.name, joints.position))
-            required = (*LEFT_ARM_JOINTS, *RIGHT_ARM_JOINTS)
-            current = {name: finite_number(measured[name], name) for name in required}
-            for side, name, msg, received in grippers:
-                row = dedicated_row(msg, name, gripper=True) if msg is not None and fresh(received) else None
-                if row is None:
-                    raise ValueError(f"fresh valid {side} gripper feedback is required")
-                current[name] = display_gripper_row(row)["q"]
-            finite_number(lift.position[0], "lifting feedback")
-            checker.check_lifting_target(current, target_m)
         except Exception as exc:
+            raise RuntimeError(f"motion rejected by collision check: {str(exc)[:400]}") from exc
+        with self._lock:
+            joints, joints_at = self._get("joints")
+            lift, lift_at = self._get("lifting")
+            grippers = [(side, name, *self._get(f"gripper_{side}"))
+                        for side, name in zip(("left", "right"), PantherCollision.GRIPPER_JOINT_NAMES)]
+        if joints is None or not fresh(joints_at):
+            raise RuntimeError("fresh arm joint feedback is required")
+        if lift is None or not fresh(lift_at) or not lift.position:
+            raise RuntimeError("fresh lifting feedback is required")
+        measured = dict(zip(joints.name, joints.position))
+        required = (*LEFT_ARM_JOINTS, *RIGHT_ARM_JOINTS)
+        missing = [name for name in required if name not in measured]
+        if missing:
+            raise RuntimeError("missing arm joint feedback: " + ", ".join(missing))
+        try:
+            current = {name: finite_number(measured[name], name) for name in required}
+            finite_number(lift.position[0], "lifting feedback")
+        except ValueError as exc:
+            raise RuntimeError(f"invalid joint or lifting feedback: {exc}") from exc
+        for side, name, msg, received in grippers:
+            row = dedicated_row(msg, name, gripper=True) if msg is not None and fresh(received) else None
+            if row is None:
+                raise RuntimeError(f"fresh valid {side} gripper feedback is required")
+            current[name] = display_gripper_row(row)["q"]
+        try:
+            checker.check_lifting_target(current, target_m)
+        except ValueError as exc:
             raise RuntimeError(f"motion rejected by collision check: {str(exc)[:400]}") from exc
 
     def _ensure_motion_ready(self) -> None:
@@ -1827,7 +1835,7 @@ class PantherDevice:
                 raise RuntimeError(f"gripper feedback not settled ({sides}); wait before lifting")
             if self._lift_active is not None:
                 raise RuntimeError("lifting is already active; wait for it to settle")
-            active = {"initial_position": None, "motion_seen": False, "published_at": None,
+            active = {"initial_position": None, "target": position, "motion_seen": False, "published_at": None,
                       "last_feedback_at": None, "settled": None}
             self._lift_active = active
         try:
