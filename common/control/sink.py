@@ -155,12 +155,8 @@ class ControlSink:
     Args:
         descriptor: the driver's declaration; a dict is parsed, a `Descriptor`
             is used as-is.
-        apply: optional `(values: tuple[float, ...], gripper: float | None) -> None`.
+        apply: `(values: tuple[float, ...], gripper: float | None) -> None`.
             Called only for commands that pass every check.
-        apply_with_message: optional `(values, gripper, message) -> None` callback.
-            Use this instead of `apply` when the driver needs the exact admitted
-            message without storing it in shared mutable state. One callback is
-            required.
         on_watchdog: called once when `watchdog_ms` elapses with no valid
             command. Defaults to a no-op meaning "hold"; a driver that can do
             better — decelerate to a stop, return to a safe pose — should pass
@@ -189,9 +185,8 @@ class ControlSink:
     def __init__(
         self,
         descriptor,
-        apply=None,
+        apply,
         *,
-        apply_with_message=None,
         on_watchdog=None,
         on_abort=None,
         escalate_after: int = 5,
@@ -224,10 +219,7 @@ class ControlSink:
         # G1 的 1 自由度腰上就是这样：25 步全数在 waist_roll 的 ±0.02 处被拒。
         self._advisory_indices = self.descriptor.advisory_indices
 
-        if apply is None and apply_with_message is None:
-            raise TypeError("ControlSink requires apply or apply_with_message")
         self._apply = apply
-        self._apply_with_message = apply_with_message
         self._on_watchdog = on_watchdog
         self._on_abort = on_abort if on_abort is not None else on_watchdog
         self._escalate_after = escalate_after
@@ -303,15 +295,7 @@ class ControlSink:
             return self._count(outcome)
 
         gripper = message.get("gripper")
-        # This is shared safety behavior: only a command whose apply succeeded
-        # may transfer the holder, consume its source sequence, or refresh the
-        # holder lease. A hard-limit rejection must leave all three unchanged.
-        gripper = float(gripper) if gripper is not None else None
-        if self._apply_with_message is None:
-            self._apply(values, gripper)
-        else:
-            self._apply_with_message(values, gripper, message)
-        self._commit_arbitration(message, now)
+        self._apply(values, float(gripper) if gripper is not None else None)
 
         self._last_values = values
         self._last_apply_ms = now
@@ -643,15 +627,14 @@ class ControlSink:
                 f"{self._holder_priority}",
             )
 
-        return None
-
-    def _commit_arbitration(self, message: dict, now: int) -> None:
-        """Record ownership only after every command check has passed."""
-        source = message["source"]
+        # Record the seq only once the message has won arbitration; an outranked
+        # source must not advance its own counter, or the command it sends after
+        # winning the channel back would look like a replay.
         self._seq_by_source[source] = message["seq"]
         self._holder = source
-        self._holder_priority = int(message.get("priority", 0))
+        self._holder_priority = priority
         self._holder_seen_ms = now
+        return None
 
     def _clamp_step(self, values: tuple[float, ...]):
         """4. Limit how far one step may move. Clamp, do not reject.
@@ -727,15 +710,6 @@ class ControlSink:
                     Verdict.REJECTED,
                     f"{self.descriptor.joint_names[i]} at {value} outside "
                     f"[{lo}, {hi}]",
-                )
-
-        for radial in self.descriptor.radial_limits:
-            norm = math.sqrt(sum(values[index] ** 2 for index in radial.indices))
-            if norm > radial.max_norm:
-                axes = ", ".join(self.descriptor.joint_names[index] for index in radial.indices)
-                return Outcome(
-                    Verdict.REJECTED,
-                    f"radial norm of {axes} is {norm:.3f} (limit {radial.max_norm:.3f})",
                 )
 
         max_velocity = self.descriptor.max_velocity

@@ -40,7 +40,7 @@ def build_plugins(config, namespace, ros):
         NativeTtsCard(link),
         mic,
         LocoCard(link),
-        LocoServoCard(ros, link),
+        LocoServoCard(ros),
         JointsCard(namespace, ros, config["ros"]["robot_domain_id"]),
         ExpressionCard(config["ros"]["robot_domain_id"]),
         CameraRgbCard(namespace, ros, config.get("camera_rgb", {})),

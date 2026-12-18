@@ -23,7 +23,6 @@ primebot-q1:
     ROS_LOG_DIR: /tmp/q1-ros-log
     FASTRTPS_DEFAULT_PROFILES_FILE: /opt/phanthy-motus/dds-local.xml
     Q1_ROBOT_IP: ${Q1_ROBOT_IP:-10.1.1.100}
-    Q1_ENABLE_LIVE_SERVO: ${Q1_ENABLE_LIVE_SERVO:-0}
     Q1_MIC_PULSE_SERVER: "${Q1_MIC_PULSE_SERVER:-}"
     Q1_MIC_SOURCE: "${Q1_MIC_SOURCE:-}"
     Q1_VISION_RTSP_URL: "${Q1_VISION_RTSP_URL:-}"

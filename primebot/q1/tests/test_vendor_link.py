@@ -123,11 +123,9 @@ class SessionTest(unittest.TestCase):
     def test_teaching_probe_is_read_only_and_requires_idle_locomotion_and_presets(self):
         transport, sent, motion = FakeTransport(), [], Mock()
         session = LinkSession(transport, sent.append, motion)
-        cases = (({}, None, False, False), ({"busy": True}, None, False, False),
-                 ({"busy": False}, object(), False, False), ({"busy": False}, None, True, False),
-                 ({"busy": False}, None, False, True))
-        for state, tracker, servo_active, idle in cases:
-            motion.state, session.tracker, motion.servo_active = state, tracker, servo_active
+        for state, tracker, idle in (({}, None, False), ({"busy": True}, None, False),
+                                     ({"busy": False}, object(), False), ({"busy": False}, None, True)):
+            motion.state, session.tracker = state, tracker
             session.handle("reserve_teaching", "r", "record", time.monotonic() + 1)
             self.assertIs(sent[-1][2]["body_idle"], idle)
         motion.handle.assert_not_called()
@@ -174,69 +172,6 @@ class SessionTest(unittest.TestCase):
         self.assertIn("error", sent[-1][2])
         motion.handle.assert_not_called()
         completion.close.assert_called_once()
-
-    def test_posture_guard_is_held_until_tracker_finishes(self):
-        transport, sent, motion = FakeTransport(), [], Mock()
-        motion.state = {"busy": False}
-        motion.begin_external_motion.return_value = {"accepted": True}
-        session = LinkSession(transport, sent.append, motion)
-        tracker = Mock()
-        session._tracker_type = Mock(return_value=tracker)
-        controller = Mock()
-        controller.execute.side_effect = [
-            {"state": "accepted", "task_id": 7, "previous_action": {"value": 1005}},
-            {"state": "accepted"},
-        ]
-        session._controller = lambda *_args: controller
-        deadline = time.monotonic() + 5
-
-        session.handle("motion", "r1", ("wave", "a1"), deadline)
-        self.assertEqual(sent[-1][2]["tracking"], "a1")
-        motion.begin_external_motion.assert_called_once_with()
-        motion.end_external_motion.assert_not_called()
-
-        # A second posture request is refused without acquiring or releasing
-        # the guard owned by the already-running tracker.
-        session.handle("motion", "r2", ("boxing", "a2"), deadline)
-        self.assertEqual(sent[-1][2]["state"], "busy")
-        motion.begin_external_motion.assert_called_once_with()
-        motion.end_external_motion.assert_not_called()
-
-        # Stopping an active posture must retain the same guard through the
-        # stop RPC; tick() releases it only after tracker completion is seen.
-        tracker.update.return_value = ("cancelled", {"execution_confirmed": True})
-        session.handle("stop_motion", "r3", None, deadline)
-        motion.end_external_motion.assert_not_called()
-        session.tick()
-        motion.end_external_motion.assert_called_once_with()
-        self.assertIsNone(session.tracker)
-        self.assertEqual(sent[-1][0:3], ("done", "a1", "cancelled"))
-
-    def test_controller_setup_failure_releases_temporary_servo_guard(self):
-        transport, sent, motion = FakeTransport(), [], Mock()
-        motion.state = {"busy": False}
-        motion.begin_external_motion.return_value = {"accepted": True}
-        session = LinkSession(transport, sent.append, motion)
-        session._controller = Mock(side_effect=RuntimeError("controller setup failed"))
-
-        with self.assertRaisesRegex(RuntimeError, "controller setup failed"):
-            session.handle("stop_motion", "r1", None, time.monotonic() + 5)
-
-        motion.end_external_motion.assert_called_once_with()
-
-    def test_stop_without_tracker_releases_its_temporary_servo_guard(self):
-        transport, sent, motion = FakeTransport(), [], Mock()
-        motion.state = {"busy": False}
-        motion.begin_external_motion.return_value = {"accepted": True}
-        session = LinkSession(transport, sent.append, motion)
-        controller = Mock()
-        controller.execute.return_value = {"state": "accepted"}
-        session._controller = lambda *_args: controller
-
-        session.handle("stop_motion", "r1", None, time.monotonic() + 5)
-
-        motion.begin_external_motion.assert_called_once_with()
-        motion.end_external_motion.assert_called_once_with()
 
     def test_rejected_request_is_not_tracked(self):
         transport, sent = FakeTransport(mode=2), []
@@ -297,15 +232,10 @@ class VendorLinkTest(unittest.TestCase):
             self.assertFalse(link.reserve_teaching("tracking"))
             link._route(("done", "m", "completed", {}))
             link.cancel()
-            frame = {"seq": 1, "values": [0.2, 0.0, 0.0]}
             for probe in ({"body_idle": False}, {}, {"body_idle": True}):
-                link.offer_velocity(frame)
                 claim = pool.submit(link.reserve_teaching, "record")
                 kind, rid, _, _ = sent.get(timeout=1)
                 self.assertEqual(kind, "reserve_teaching")
-                link.offer_velocity(frame)
-                link._send_latest_velocity(link._conn)
-                self.assertTrue(sent.empty())
                 self.assertEqual(link.request("motion", ("wave", "m2"), 2)["state"], "busy")
                 self.assertFalse(link.request("stop_motion", None, 1)["motion_request_sent"])
                 link._route(("reply", rid, probe))
@@ -354,73 +284,6 @@ class VendorLinkTest(unittest.TestCase):
             self.assertEqual(link.request("motion", ("wave", "a2"), 2)["tracking"], "a2")
         finally:
             link.close()
-
-    def test_velocity_ack_uses_link_request_id_and_releases_next_frame(self):
-        link = VendorLink(93)
-        transport, child_events, motion = FakeTransport(), [], Mock()
-        motion.set_servo_velocity.return_value = {"accepted": True}
-        session = LinkSession(transport, child_events.append, motion)
-        conn = Mock()
-        try:
-            first = {"seq": 9001, "values": [0.2, 0.0, 0.0]}
-            self.assertFalse(link.offer_velocity(first))
-            link._route(("initialized",))
-            link._send_latest_velocity(conn)
-            conn.send.assert_not_called()  # Cold frames must not wait for the vendor process.
-            self.assertTrue(link.offer_velocity(first))
-            link._send_latest_velocity(conn)
-            kind, first_rid, payload, deadline = conn.send.call_args.args[0]
-            self.assertEqual((kind, payload), ("velocity", first))
-            self.assertNotEqual(first_rid, payload["seq"])
-
-            session.handle(kind, first_rid, payload, deadline)
-            first_ack = child_events.pop()
-            self.assertEqual(first_ack[:2], ("velocity_ack", first_rid))
-            link._route(first_ack)
-            self.assertEqual(link.velocity_status(), {
-                "last_ack": {"seq": 9001, "accepted": True, "reason": None},
-                "rejected_count": 0,
-                "dropped_count": 1,
-                "dropped_reasons": {"not_ready": 1},
-            })
-
-            motion.set_servo_velocity.return_value = {"accepted": False, "reason": "base is not ready"}
-            second = {"seq": 9002, "values": [0.0, 0.0, 0.0]}
-            link.offer_velocity(second)
-            link._send_latest_velocity(conn)
-            self.assertEqual(conn.send.call_count, 2)
-            kind, second_rid, payload, deadline = conn.send.call_args_list[-1].args[0]
-            self.assertEqual((kind, payload), ("velocity", second))
-            self.assertNotEqual(second_rid, payload["seq"])
-
-            session.handle(kind, second_rid, payload, deadline)
-            second_ack = child_events.pop()
-            self.assertEqual(second_ack[:2], ("velocity_ack", second_rid))
-            link._route(second_ack)
-            self.assertEqual(link.velocity_status(), {
-                "last_ack": {"seq": 9002, "accepted": False, "reason": "base is not ready"},
-                "rejected_count": 1,
-                "dropped_count": 1,
-                "dropped_reasons": {"not_ready": 1},
-            })
-            link._route(("velocity_ack", first_rid, {"accepted": False, "reason": "late"}))
-            self.assertEqual(link.velocity_status()["rejected_count"], 1)
-        finally:
-            link.close()
-
-    def test_velocity_pipe_write_does_not_hold_link_lock(self):
-        link = VendorLink(93)
-        conn = Mock()
-        link._route(("initialized",))
-        first = {"seq": 9101, "values": [0.2, 0.0, 0.0]}
-        second = {"seq": 9102, "values": [0.0, 0.0, 0.0]}
-        self.assertTrue(link.offer_velocity(first))
-        conn.send.side_effect = lambda _message: self.assertTrue(link.offer_velocity(second))
-
-        link._send_latest_velocity(conn)
-
-        self.assertEqual(link._velocity_inflight[1], first["seq"])
-        self.assertEqual(link._velocity_latest[1], second)
 
     def test_a_dead_link_reports_its_running_motion_as_unknown(self):
         link = VendorLink(93, target=lost_link)

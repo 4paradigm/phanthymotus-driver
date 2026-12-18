@@ -104,60 +104,23 @@ The display stream is `/primebot_q1/loco/state` (`data/json`). The standard
 freshness and the card publishes at up to 10 Hz. Replace any saved `odom` card
 with `loco_state` and reconnect its display stream.
 
-## Continuous velocity card
+## Continuous velocity card (dry-run only)
 
 Add **Actuator → `loco_servo`** from the PrimeBot Q1 Explorer Bundle on port
-`15748`. Connect a `control/velocity` producer such as `navi`, or supply an
-absolute `input_topic` on the Core DDS domain. The card expects `motus.control/1`
-`twist` frames. It validates source priority, sequence, observation freshness,
-command TTL, and slew. After arbitration, the shared `ControlSink` step-clamps admitted values,
-then applies the radial norm check to the clamped vector. A command is rejected only
-when that applied vector still exceeds the declared `0.30 m/s` envelope. The source
-keeps ownership and sequence state when a frame is rejected because arbitration is
-committed only after the apply callback succeeds. Yaw changes
-are clamped per step and values above the `0.30 rad/s` envelope are rejected once
-step clamping cannot bring them within the limit. Nonzero `vz`, `wx`, or `wy` are
-rejected.
-The descriptor leaves `min_magnitude` at zero because Q1 deadband has not been
-measured; gait deadband handling remains with the controller. The `0.20` step
-value is an estimated `MAX_ACCEL_STEP`, not a measured deadband.
+`15748`. The card runs in the Q1 Driver container and shares its ROS runtime.
+Do not deploy a separate `q1_loco_servo` service. The card never claims the
+chassis or sends commands to the vendor link. `dry_run: false` is rejected.
 
-`start` defaults to dry-run while `Q1_ENABLE_LIVE_SERVO=0` (the deployment
-default). Setting `Q1_ENABLE_LIVE_SERVO=1` is the sole live-mode authorization;
-Agent Core starts connected cards with their input topic and does not forward
-additional start switches. In dry-run mode `info` reports simulated output and
-command status. Accepted live frames pass through the Q1 Driver's
-existing vendor process pipe. The shared sink owns frame freshness and speed policy;
-the vendor controller checks the motion state, fresh upright biped WALK telemetry,
-and chassis ownership before sending a command. `loco`, `loco_relative_move`, and `preset_postures` share this chassis
-with `loco_servo`. All three base motion tools expose the same interrupt path;
-a motion interrupt calls `stop_move` on the timed and relative cards and pauses
-the velocity stream, while full interrupt uses the same stop actions. A platform
-interrupt pauses the subscription and sends zero;
-`resume` keeps the same subscription. A fresh zero frame is still required to
-re-arm after another motion card takes ownership of the chassis.
+Use `start` with an absolute `input_topic` connected to a `control/velocity`
+producer. The card checks `motus.control/1` twist frames for source priority,
+sequence, timestamps, observation age, rate, TTL and per-frame slew. Only `vx`,
+`vy` and `wz` may be nonzero. The simulated output caps planar speed at
+`0.30 m/s` and yaw at `0.30 rad/s`, then clears components below `0.20`.
 
-`stop` sends zero in live mode and destroys the subscription. The shared `ControlSink` watchdog enters a
-recoverable hold on expiry. The vendor process has an independent command lease.
-The current values are commissioning starting points and have not been measured
-on a Q1 or confirmed against a Q1 vendor safety specification.
-
-| Limit | Current value | Basis |
-| --- | --- | --- |
-| Minimum command magnitude | `0` | Q1 deadband has not been measured; controller owns gait deadband |
-| Linear and yaw caps | `0.30 m/s` and `0.30 rad/s` | Initial software envelope, not Q1-validated |
-| Command lease | `300 ms` | Starting value copied from the R1 watchdog, not Q1-validated |
-| Observation age | `300 ms` | Capped at the command lease; not Q1-validated |
-
-At the linear cap, 300 ms permits 9 cm of constant-speed travel before braking.
-Keep `Q1_ENABLE_LIVE_SERVO=0` until attended testing on an identified Q1 records
-live start and motion, stream-loss/watchdog stop, explicit stop, handoff to `loco`
-and preset motion, command/observation timing, and measured stopping distance.
-`info.output` reports the velocity accepted by the sink; gait deadband remains
-controller-owned. A newly started stream reports `idle` until its first command.
-While the watchdog holds or stands down, `info.state` reports
-`holding` or `stood_down` instead of `running`.
-
+Use `info` to inspect the holder, last command and simulated `[vx, vy, wz]`.
+A 50 ms timer checks the shared `ControlSink` watchdog (500 ms). An expired
+command or stale observation clears the output until a fresh command arrives.
+`stop` removes the subscription. Motion and full interrupts also call `stop`.
 
 ## Factory motions with `preset_postures`
 
@@ -539,7 +502,7 @@ The ROS-free admission and shared-sink checks run on a laptop:
 
 ```bash
 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest tests/test_control_sink.py -q
-PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest primebot/q1/tests/test_loco_servo.py primebot/q1/tests/test_motion_servo.py primebot/q1/tests/test_vendor_link.py -q
+PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest primebot/q1/tests/test_loco_servo.py primebot/q1/tests/test_integration.py primebot/q1/tests/test_vendor_link.py -q
 ```
 
 The battery, full locomotion, DDS and vendor message integration tests require

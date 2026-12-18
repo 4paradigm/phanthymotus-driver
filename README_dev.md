@@ -1643,7 +1643,6 @@ from it.
         "lower": [...], "upper": [...],         # required
         "max_velocity": [...],                  # optional
         "max_delta_per_step": [...],            # optional
-        "radial": [{"axes": ["vx", "vy"], "max_norm": 0.3}], # optional norm bound
     },
     "frame": "base_link",           # eef_pose / twist only
     "end_effector": {"type": "gripper_2f", "range": [0.0, 0.09], "units": "m"},
@@ -1951,7 +1950,6 @@ from common.control import ControlSink
 self._sink = ControlSink(
     DESCRIPTOR,
     self._apply,                       # (values, gripper) -> None
-    # Or: apply_with_message=self._apply_frame for the admitted raw message.
     on_watchdog=self._decelerate_to_stop,
     on_abort=self._return_to_safe_pose,
 )
@@ -1974,7 +1972,7 @@ The chain, in order:
 | 2 | ttl expiry, stale observation, seq regression | **DROPPED** |
 | 3 | priority arbitration between sources | **DROPPED** |
 | 4 | `max_delta_per_step` | **CLAMPED** (applied) |
-| 5 | position bounds, `limits.radial`, `max_velocity` | **REJECTED** |
+| 5 | position bounds, `max_velocity` | **REJECTED** |
 | 6 | collision re-validation | *not implemented — see below* |
 | 7 | per-axis force-torque threshold | **ABORTED** |
 | 8 | continuity / committed window | *your controller's job — see below* |

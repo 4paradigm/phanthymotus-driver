@@ -79,7 +79,7 @@ for _path in _OVERLAY_PYTHON:
 PY
 RUN cp /usr/local/lib/python3.10/dist-packages/sitecustomize.py \
       /usr/lib/python3/dist-packages/sitecustomize.py
-RUN PYTHONPATH=/work:/work/primebot/q1 /usr/bin/python3 -c "import common.vendor_runtime; import action_recording; import rclpy; from aimdk_msgs.msg import Bms; print('Q1 entrypoint imports: ok')"
+RUN PYTHONPATH=/work:/work/primebot/q1 /usr/bin/python3 -c "import common.vendor_runtime; import action_recording; from loco_servo import LocoServoCard; from std_msgs.msg import String; import rclpy; from aimdk_msgs.msg import Bms; print('Q1 entrypoint imports: ok')"
 ENV HOME=/tmp ROS_LOG_DIR=/tmp/q1-ros-log
 RUN command -v parec >/dev/null && /bin/bash -ec \
     'source /opt/ros/humble/setup.bash && source /ros_ws/install/setup.bash && /usr/bin/python3 -c "from audio_msgs.msg import AudioChunk"'
