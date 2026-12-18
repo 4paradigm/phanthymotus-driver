@@ -403,7 +403,6 @@ class OfflineExecutor:
                     "has_emitted": self.has_emitted,
                     "first_fault": self.first_fault,
                     "last_target_install": self.last_target_install,
-                    "holding_reference": False,  # Preserve the existing status payload.
                     "local_lease_held": self.lease is not None}
 
 
