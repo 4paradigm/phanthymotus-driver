@@ -1,0 +1,188 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 18px; background: #f3f5f7; color: #1f2937; font: 14px system-ui, sans-serif; }
+  main { max-width: 840px; margin: auto; }
+  .tools, .actions { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin-bottom: 12px; }
+  label { display: inline-flex; gap: 6px; align-items: center; }
+  select, button, input { font: inherit; }
+  button, select { padding: 8px 12px; background: white; border: 1px solid #cbd5e1; border-radius: 6px; }
+  button { cursor: pointer; }
+  button:disabled { opacity: .55; cursor: default; }
+  #send { background: #075985; border-color: #075985; color: white; }
+  canvas { display: block; width: 100%; height: auto; background: black; border-radius: 7px; touch-action: none; cursor: crosshair; }
+  .actions { margin: 12px 0; }
+  #status { margin: 0; min-height: 40px; color: #475569; white-space: pre-wrap; overflow-wrap: anywhere; }
+</style>
+<main>
+  <div class="tools">
+    <label>工具 <select id="mode"><option value="polyline">自由笔</option><option value="line">直线</option><option value="rectangle">矩形</option><option value="circle">圆形</option><option value="arrow">箭头</option></select></label>
+    <label>笔色 <input id="color" type="color" value="#ffffff"></label>
+    <label>线宽 <input id="width" type="range" min="1" max="40" value="5"><output id="size">5</output></label>
+    <label>背景 <input id="background" type="color" value="#000000"></label>
+    <button id="undo">撤销</button><button id="clear">清空画板</button>
+  </div>
+  <canvas id="board" width="800" height="480" aria-label="800×480 临时手绘板"></canvas>
+  <div class="actions">
+    <button id="send" disabled>显示到 Q1</button>
+    <button id="reset" disabled>恢复平静表情</button>
+    <button id="info" disabled>查询请求</button>
+  </div>
+  <p id="status" role="status">连接 Q1 工作台中…</p>
+</main>
+<script>
+  const $ = id => document.getElementById(id);
+  const board = $('board'), ctx = board.getContext('2d');
+  const shapes = [];
+  let draft = null, port = null, serial = 0, busy = false;
+  let pointer = null;
+  const pending = new Map();
+  const distance = (a, b) => Math.hypot(a[0]-b[0], a[1]-b[1]);
+
+  function paint(shape) {
+    ctx.strokeStyle = ctx.fillStyle = shape.color;
+    ctx.lineWidth = shape.width;
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    ctx.beginPath();
+    if (shape.type === 'rectangle') {
+      const [x,y] = shape.start, [ex,ey] = shape.end;
+      ctx.rect(x,y,ex-x,ey-y);
+    } else if (shape.type === 'circle') {
+      ctx.arc(...shape.center, shape.radius, 0, Math.PI*2);
+    } else {
+      const [first, ...rest] = shape.points;
+      if (rest.every(p => distance(first, p) === 0)) {
+        ctx.arc(...first, shape.width / 2, 0, Math.PI*2);
+        ctx.fill();
+        return;
+      }
+      ctx.moveTo(...first);
+      rest.forEach(p => ctx.lineTo(...p));
+      if (shape.type === 'arrow') {
+        const end = rest[0], angle = Math.atan2(end[1]-first[1],end[0]-first[0]);
+        const len = Math.min(Math.max(12,shape.width*4),distance(first,end));
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.moveTo(...end);
+        for (const delta of [-.45,.45])
+          ctx.lineTo(end[0]-len*Math.cos(angle+delta),end[1]-len*Math.sin(angle+delta));
+        ctx.closePath(); ctx.fill();
+        return;
+      }
+    }
+    ctx.stroke();
+  }
+
+  function redraw() {
+    ctx.fillStyle = $('background').value;
+    ctx.fillRect(0,0,800,480);
+    shapes.forEach(paint);
+    if (draft) paint(draft);
+    $('undo').disabled = !shapes.length || pointer !== null;
+  }
+
+  function position(event) {
+    const r = board.getBoundingClientRect();
+    return [
+      Math.max(0, Math.min(799, Math.round((event.clientX-r.left)*800/r.width))),
+      Math.max(0, Math.min(479, Math.round((event.clientY-r.top)*480/r.height)))
+    ];
+  }
+
+  function update(p) {
+    if (draft.type === 'rectangle') draft.end = p;
+    else if (draft.type === 'circle') draft.radius = Math.max(1, Math.round(distance(draft.center,p)));
+    else if (draft.type === 'polyline') {
+      if (draft.points.length < 1000 && distance(draft.points.at(-1),p) >= 3) draft.points.push(p);
+    } else draft.points[1] = p;
+  }
+
+  board.addEventListener('pointerdown', event => {
+    if (pointer !== null || event.button !== 0) return;
+    if (shapes.length >= 200) { $('status').textContent = '已达 200 个图元，请撤销或清空。'; return; }
+    pointer = event.pointerId;
+    board.setPointerCapture(pointer);
+    const p = position(event), type = $('mode').value;
+    draft = {type, color:$('color').value, width:Number($('width').value)};
+    if (type === 'rectangle') Object.assign(draft,{start:p,end:p});
+    else if (type === 'circle') Object.assign(draft,{center:p,radius:1});
+    else draft.points = [p,p];
+    redraw();
+  });
+  board.addEventListener('pointermove', event => {
+    if (pointer !== event.pointerId) return;
+    update(position(event)); redraw();
+  });
+  board.addEventListener('pointerup', event => {
+    if (pointer !== event.pointerId) return;
+    update(position(event));
+    if (draft.type !== 'arrow' || distance(...draft.points) > 0) shapes.push(draft);
+    draft = null; pointer = null; redraw();
+  });
+  function cancelPointer(event) {
+    if (pointer !== event.pointerId) return;
+    draft = null; pointer = null; redraw();
+  }
+  board.addEventListener('pointercancel', cancelPointer);
+  board.addEventListener('lostpointercapture', cancelPointer);
+  $('background').oninput = redraw;
+  $('width').oninput = () => $('size').textContent = $('width').value;
+  $('undo').onclick = () => { shapes.pop(); redraw(); };
+  $('clear').onclick = () => { if (pointer === null) { shapes.length = 0; redraw(); } };
+
+  function call(action, args={}) {
+    return new Promise((resolve,reject) => {
+      const id = String(++serial);
+      const timeout = setTimeout(() => { pending.delete(id); reject(new Error('响应超时，请查询请求状态。')); }, 25000);
+      pending.set(id,{resolve,reject,timeout});
+      port.postMessage({id,method:'call',args:{action,...args}});
+    });
+  }
+
+  async function run(action,args) {
+    if (!port || busy) return;
+    busy = true;
+    for (const id of ['send','reset','info']) $(id).disabled = true;
+    $('status').textContent = '请求处理中…';
+    try {
+      const result = await call(action,args);
+      const last = result.last_request;
+      $('status').textContent = result.message || result.state || '已返回';
+      if (last) $('status').textContent += '\n最近请求：'+last.card+' / '+last.action+' / '+last.state;
+      if (result.accepted === true) $('status').textContent += '\n请目视确认 Q1 屏幕效果。';
+    } catch (error) {
+      $('status').textContent = error.message;
+    } finally {
+      busy = false;
+      for (const id of ['send','reset','info']) $(id).disabled = false;
+    }
+  }
+
+  $('send').onclick = () => {
+    if (pointer !== null) return;
+    const drawing = JSON.stringify(shapes);
+    // Leave room for JSON escaping and arguments within Core's 40000-character workbench limit.
+    if (new TextEncoder().encode(drawing).length > 33000) {
+      $('status').textContent = '画板内容过多，请撤销一些笔画。'; return;
+    }
+    run('draw',{drawing,background:$('background').value});
+  };
+  $('reset').onclick = () => run('reset');
+  $('info').onclick = () => run('info');
+  window.addEventListener('message', event => {
+    if (port || event.source !== parent || event.data?.protocol !== 'motus.workbench/1' || !event.ports[0]) return;
+    port = event.ports[0];
+    port.onmessage = event => {
+      const item = pending.get(event.data?.id);
+      if (!item) return;
+      clearTimeout(item.timeout); pending.delete(event.data.id);
+      if (event.data.error) item.reject(new Error(event.data.error)); else item.resolve(event.data.result);
+    };
+    run('info');
+  });
+  redraw();
+</script>
+</html>

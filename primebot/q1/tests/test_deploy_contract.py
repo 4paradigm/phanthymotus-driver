@@ -30,6 +30,16 @@ class DeployContract(unittest.TestCase):
     def test_dashboard_fragment(self):
         self.check((HERE / 'deploy' / 'service.yml').read_text())
 
+    def test_deployments_pass_optional_screen_overrides(self):
+        import yaml
+        for fragment in ("service.yml", "compose.jetson.yaml"):
+            document = yaml.safe_load((HERE / "deploy" / fragment).read_text())
+            service = document.get("services", document)["primebot-q1"]
+            for name in ("Q1_SCREEN_IMAGE_HOST", "Q1_SCREEN_IMAGE_PORT", "Q1_SPEAKING_EMOTION",
+                         "Q1_SPEAKING_E_PATH", "Q1_SPEAKING_REPEAT", "Q1_SPEAKING_IDLE_E_PATH",
+                         "Q1_SPEAKING_IDLE_HOLD"):
+                self.assertEqual(service["environment"][name], "${" + name + ":-}")
+
     def test_reader_and_deployment_are_ros2_only(self):
         dockerfile = (HERE / 'Dockerfile').read_text()
         service = (HERE / 'deploy' / 'service.yml').read_text()
@@ -43,6 +53,20 @@ class DeployContract(unittest.TestCase):
     def test_dockerfile_keeps_asserting_the_microphone_dependency(self):
         dockerfile = (HERE / 'Dockerfile').read_text()
         self.assertIn('from audio_msgs.msg import AudioChunk', dockerfile)
+
+    def test_dockerfile_copies_and_imports_screen_and_entry_modules(self):
+        dockerfile = (HERE / 'Dockerfile').read_text().replace('\\\n', ' ')
+        copy_lines = ' '.join(line for line in dockerfile.splitlines() if line.startswith('COPY '))
+        for module in ('main.py', 'deploy/jetson_main.py', 'speech_face.py',
+                       'expression.py', 'screen_media.py', 'screen_media.html', 'tts.py'):
+            self.assertIn(module, copy_lines.split())
+        import_check = next(line for line in dockerfile.splitlines()
+                            if 'import main, jetson_main' in line)
+        for setup in ('/opt/ros/humble/setup.bash', '/ros_ws/install/setup.bash',
+                      '/q1_ws/install/setup.bash', 'cd /work/primebot/q1'):
+            self.assertIn(setup, import_check)
+        self.assertIn('/usr/bin/python3 -B -c', import_check)
+        self.assertIn('import main, jetson_main, speech_face, expression, screen_media, tts', import_check)
 
 
 

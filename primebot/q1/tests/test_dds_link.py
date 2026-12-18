@@ -7,11 +7,15 @@ import json
 import math
 import os
 import sys
+import tempfile
 import threading
 import time
 import unittest
+from io import BytesIO
 from multiprocessing import Pipe
 from pathlib import Path
+from unittest.mock import call, patch
+from urllib.request import urlopen
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -114,7 +118,7 @@ class DdsLinkTest(unittest.TestCase):
         from rclpy.qos import qos_profile_sensor_data
         from aimdk_msgs.msg import TtsStatus
         from aimdk_msgs.srv import PlayTts
-        from tts import DOMAIN, TtsSession
+        from tts import BEGIN, DOMAIN, END, PLAYING, TtsSession
 
         rclpy.init(domain_id=93)
         firmware = rclpy.create_node("q1_fake_tts")
@@ -123,7 +127,8 @@ class DdsLinkTest(unittest.TestCase):
         executor.add_node(firmware)
         executor.add_node(driver)
         replies = []
-        session = TtsSession(driver, replies.append)
+        with patch("tts._HookSender") as hook_sender:
+            session = TtsSession(driver, replies.append)
 
         def play(request, response):
             response.tts_resp.is_success = True
@@ -147,11 +152,21 @@ class DdsLinkTest(unittest.TestCase):
                                "_completion": writer}), time.monotonic() + 4)
                 wait(lambda: bool(replies))
                 self.assertTrue(replies[-1][2]["accepted"])
+                hook_sender.return_value.fire.assert_not_called()
                 result = TtsStatus(domain=DOMAIN, trace_id="test")
-                result.tts_status.value = 4
+                result.tts_status.value = BEGIN
+                status.publish(result)
+                wait(lambda: hook_sender.return_value.fire.call_count == 1)
+                result.tts_status.value = PLAYING
+                status.publish(result)
+                result.tts_status.value = END
                 status.publish(result)
                 wait(reader.poll)
                 self.assertEqual(reader.recv()["state"], "completed")
+                self.assertEqual(hook_sender.return_value.fire.call_args_list, [
+                    call("on_speaking", {"q1_native_trace": "test"}),
+                    call("on_idle", {"after_speech": True, "q1_native_trace": "test"}),
+                ])
         finally:
             session.close()
             executor.shutdown()
@@ -287,6 +302,89 @@ class DdsLinkTest(unittest.TestCase):
             spinner.join(timeout=3)
             node.destroy_node()
             rclpy.shutdown()
+
+    def test_screen_media_uses_shared_playemotion_and_fetchable_png(self):
+        import rclpy
+        from ament_index_python.packages import get_package_share_directory
+        from aimdk_msgs.srv import PlayEmotion
+        from PIL import Image
+        from expression import ExpressionCard, SERVICE
+        from screen_media import ScreenMediaCard
+        from sdk_network import vendor_node, write_wired_profile
+
+        # Force both the fixture and spawned worker onto loopback, even in a Q1 image.
+        default_profile = Path(get_package_share_directory("aimdk_msgs")) / "config/fastdds_profiles.xml"
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ):
+            profile = Path(directory) / "loopback.xml"
+            write_wired_profile(default_profile, "127.0.0.1", profile)
+            os.environ.pop("Q1_ROBOT_IP", None)
+            os.environ["Q1_FASTDDS_PROFILE"] = str(profile)
+            os.environ["ROS_LOCALHOST_ONLY"] = "1"
+            os.environ["ROS_AUTOMATIC_DISCOVERY_RANGE"] = "LOCALHOST"
+            with vendor_node("q1_fake_screen", 93) as node:
+                calls, fetched = [], []
+
+                def play(request, response):
+                    calls.append((request.type, list(request.emotion_ids), list(request.file_paths),
+                                  request.priority, request.loop_count))
+                    if request.type == "image" and request.file_paths[0].startswith("http://127.0.0.1:"):
+                        with urlopen(request.file_paths[0], timeout=2) as image_response:
+                            fetched.append(Image.open(BytesIO(image_response.read())).size)
+                    response.header.header.code = 0
+                    response.header.status.value = 1
+                    return response
+
+                node.create_service(PlayEmotion, SERVICE, play)
+                stopping = threading.Event()
+
+                def spin():
+                    while not stopping.is_set():
+                        rclpy.spin_once(node, timeout_sec=.05)
+
+                spinner = threading.Thread(target=spin)
+                screen = ExpressionCard(93, {"effects": {"on_speaking": {"emotion": "speaking", "repeat": 0}}})
+                media = ScreenMediaCard(screen, {"image_host": "127.0.0.1", "image_port": 0})
+                spinner.start()
+                try:
+                    screen.start()
+                    deadline = time.monotonic() + 12
+                    while not media.dispatch("info", {}).get("service_ready"):
+                        self.assertLess(time.monotonic(), deadline, "PlayEmotion DDS discovery timed out")
+                        time.sleep(.1)
+                    self.assertTrue(screen.dispatch("play", {"emotion": "happy"})["accepted"])
+                    self.assertTrue(media.dispatch("play_video", {"path": "/fixture.mp4", "loop_count": 3})["accepted"])
+                    self.assertTrue(media.dispatch("draw", {"drawing": "[]"})["accepted"])
+                    self.assertTrue(media.dispatch("reset", {})["accepted"])
+                    self.assertEqual(calls[0], ("emotion", [3003], [], 0, 1))
+                    self.assertEqual(calls[1], ("file", [], ["/fixture.mp4"], 0, 3))
+                    self.assertEqual(calls[2][0], "image")
+                    self.assertEqual(fetched, [(800, 480)])
+                    self.assertEqual(calls[3], ("emotion", [3001], [], 0, 1))
+                    status = media.dispatch("info", {})["last_request"]
+                    self.assertEqual(status["action"], "reset")
+                    self.assertIsNone(status["playback_completed"])
+
+                    self.assertTrue(screen.dispatch("effect", {"hook_id": "on_speaking",
+                                                               "q1_native_trace": "fixture"})["accepted"])
+                    self.assertEqual(calls[-1], ("emotion", [3027], [], 0, 0))
+                    self.assertEqual(screen.dispatch("effect", {"hook_id": "on_idle"})["state"], "skipped")
+                    self.assertEqual(screen.dispatch("effect", {"hook_id": "on_idle", "after_speech": True,
+                                                               "q1_native_trace": "fixture"})["state"], "scheduled")
+                    release_deadline = time.monotonic() + 4
+                    while True:
+                        release = media.dispatch("info", {})
+                        if (release.get("last_request", {}).get("action") == "on_idle"
+                                and release["speech_effect"]["showing"] is None):
+                            break
+                        self.assertLess(time.monotonic(), release_deadline, "Speech face release timed out")
+                        time.sleep(.05)
+                    self.assertEqual(len(calls), 6)
+                    self.assertEqual(calls[-1], ("emotion", [3001], [], 0, 1))
+                finally:
+                    media.stop()
+                    screen.stop()
+                    stopping.set()
+                    spinner.join(timeout=2)
 
 
 if __name__ == "__main__":

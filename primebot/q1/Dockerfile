@@ -17,8 +17,9 @@ COPY recording_interfaces/srv/*.srv src/aimdk_msgs/srv/
 COPY tts_interfaces/msg/*.msg src/aimdk_msgs/msg/
 COPY tts_interfaces/srv/*.srv src/aimdk_msgs/srv/
 RUN . /opt/ros/humble/setup.sh && MAKEFLAGS=-j3 colcon build --packages-select aimdk_msgs --event-handlers console_direct+ --cmake-args -DBUILD_TESTING=OFF && rm -rf build log
-RUN if ! command -v ffmpeg >/dev/null || ! dpkg -s gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good >/dev/null 2>&1; then \
-      apt-get update && apt-get install -y --no-install-recommends ffmpeg gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good && rm -rf /var/lib/apt/lists/*; \
+# WenQuanYi Micro Hei covers Chinese text while keeping the font payload small.
+RUN if ! command -v ffmpeg >/dev/null || ! dpkg -s gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good python3-pil fonts-wqy-microhei >/dev/null 2>&1; then \
+      apt-get update && apt-get install -y --no-install-recommends ffmpeg gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good python3-pil fonts-wqy-microhei && rm -rf /var/lib/apt/lists/*; \
     fi
 WORKDIR /work
 COPY deploy/service.yml deploy/camera-relay.yml /deploy/
@@ -26,15 +27,24 @@ COPY common/ common/
 COPY camera_rgb.py camera_isp.py camera_relay.py primebot/q1/
 COPY main.py battery.py led.py led_robot.py loco_state.py loco.py motion.py relative_motion.py acp.py action_recording.py recording_robot.py \
      vendor_link.py sdk_network.py imu.py imu_source.py preset_postures.py preset_robot.py mic.py tts.py \
-     joints.py joints_reader.py skeleton_model.py expression.py vision_capture.py config.yaml primebot/q1/
+     joints.py joints_reader.py skeleton_model.py expression.py speech_face.py screen_media.py screen_media.html vision_capture.py config.yaml primebot/q1/
 COPY deploy/jetson_main.py /work/primebot/q1/jetson_main.py
-RUN /bin/bash -ec 'source /opt/ros/humble/setup.bash && source /q1_ws/install/setup.bash && python3 -c "from aimdk_msgs.srv import PlayTts, GetVolume, SetVolume, StopTtsTraceId; from aimdk_msgs.msg import TtsStatus; from rclpy.type_support import check_for_type_support; [check_for_type_support(t) for t in (PlayTts, GetVolume, SetVolume, StopTtsTraceId, TtsStatus)]"'
+RUN /bin/bash -ec 'source /opt/ros/humble/setup.bash && source /q1_ws/install/setup.bash && python3 -B -c "from aimdk_msgs.srv import PlayTts, GetVolume, SetVolume, StopTtsTraceId; from aimdk_msgs.msg import TtsStatus; from rclpy.type_support import check_for_type_support; [check_for_type_support(t) for t in (PlayTts, GetVolume, SetVolume, StopTtsTraceId, TtsStatus)]"'
 ENV PYTHONPATH=/work PYTHONUNBUFFERED=1 RCUTILS_COLORIZED_OUTPUT=0 RMW_IMPLEMENTATION=rmw_fastrtps_cpp
 ENV HOME=/tmp ROS_LOG_DIR=/tmp/q1-ros-log
-RUN command -v parec >/dev/null && /bin/bash -ec 'source /opt/ros/humble/setup.bash && source /ros_ws/install/setup.bash && /usr/bin/python3 -c "from audio_msgs.msg import AudioChunk"'
+# Import both entry points from their deployed directory to catch missing COPY files.
+# The guarded __main__ bodies are not executed, so this requires no robot or DDS traffic.
+RUN command -v parec >/dev/null && /bin/bash -ec 'source /opt/ros/humble/setup.bash && source /ros_ws/install/setup.bash && source /q1_ws/install/setup.bash && cd /work/primebot/q1 && /usr/bin/python3 -B -c "from audio_msgs.msg import AudioChunk; import main, jetson_main, speech_face, expression, screen_media, tts"'
 RUN gst-inspect-1.0 v4l2src >/dev/null && gst-inspect-1.0 jpegenc >/dev/null \
     && gst-inspect-1.0 videorate >/dev/null && gst-inspect-1.0 videoscale >/dev/null \
-    && /usr/bin/python3 -c "from primebot.q1 import camera_rgb, camera_relay"
+    && /usr/bin/python3 -B -c "from primebot.q1 import camera_rgb, camera_relay"
+RUN /usr/bin/python3 -B -c "from io import BytesIO; from pathlib import Path; \
+    from primebot.q1 import screen_media; from PIL import Image, ImageFont; \
+    assert Path(screen_media.__file__).with_name('screen_media.html').is_file(), 'Q1 drawing workbench missing'; \
+    png = screen_media.render_text({'text':'\u6b22\u8fce Q1'}, screen_media.FONT_PATH); \
+    assert Image.open(BytesIO(png)).size == (800, 480), 'Q1 screen image dimensions mismatch'; \
+    font = ImageFont.truetype(screen_media.FONT_PATH, 48); missing = bytes(font.getmask(chr(0x10ffff))); \
+    assert all(mask.getbbox() and bytes(mask) != missing for mask in map(font.getmask, '\u6b22\u8fce\u4e2d\u6587')), 'Q1 font missing required Chinese glyphs'"
 EXPOSE 15748
 ENTRYPOINT []
 CMD ["/bin/bash", "-c", "source /opt/ros/humble/setup.bash && source /ros_ws/install/setup.bash && source /q1_ws/install/setup.bash && exec /usr/bin/python3 /work/primebot/q1/main.py"]

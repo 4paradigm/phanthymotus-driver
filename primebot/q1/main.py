@@ -6,6 +6,7 @@ from action_recording import ActionRecordingCard
 from battery import BatteryCard
 from camera_rgb import CameraRgbCard
 from expression import ExpressionCard
+from screen_media import ScreenMediaCard
 from imu import ImuCard
 from joints import JointsCard
 from led import LedCard
@@ -27,6 +28,7 @@ def build_plugins(config, namespace, ros):
                       target=partial(run_link, loco_state_output=state.samples,
                                      imu_output=imu.samples, locomotion=True))
     mic = MicCard.from_ros(namespace, ros, config.get("mic", {}))
+    screen = ExpressionCard(config["ros"]["robot_domain_id"], config.get("expression", {}))
     # Reverse shutdown closes BatteryCard's vendor link before the telemetry queues.
     return [
         state,
@@ -39,7 +41,8 @@ def build_plugins(config, namespace, ros):
         mic,
         LocoCard(link),
         JointsCard(namespace, ros, config["ros"]["robot_domain_id"]),
-        ExpressionCard(config["ros"]["robot_domain_id"]),
+        screen,
+        ScreenMediaCard(screen, config.get("screen_media", {})),
         CameraRgbCard(namespace, ros, config.get("camera_rgb", {})),
         VisionCaptureCard(config.get("vision_capture", {}),
                           pulse_server=mic.pulse_server, pulse_source=mic.source),

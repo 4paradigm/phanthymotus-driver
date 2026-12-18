@@ -463,6 +463,15 @@ stop or pre-emption, and completion otherwise. A stop by the vendor assistant
 can therefore be labelled completed on firmware that reports only STOP.
 ERROR, NOT_INQUE and a missing terminal event after 120 seconds report an error.
 
+Native TTS also forwards speech lifecycle hooks to Agent Core over
+`AGENT_CORE_URL` (`/api/hooks/fire`). The first trace-matched DDS BEGIN or
+PLAYING status emits `on_speaking` with `q1_native_trace`. A matching END, STOP,
+failure, timeout or session close emits `on_idle` with `after_speech=true` and
+the same trace if that sentence owns the current speaking state. The sender runs
+outside the DDS loop and reports delivery errors in the logs. An admitted TTS
+request alone does not establish actual speech. See [Speaking face effect](#speaking-face-effect-opt-in)
+for screen integration.
+
 ## Photos and video with `vision_capture`
 
 Add **PrimeBot Q1 Explorer Bundle → vision_capture**. `capture_photo` grabs one frame
@@ -534,3 +543,270 @@ The Dockerfile reuses the same generated vendor message workspace for all cards 
 Building this branch does not update any running robot container.
 
 The Dockerfile keeps upstream's `ros-base:latest` reference and adds no new base image or ROS 2 package dependency for joints.
+
+### Speaking face effect (opt-in)
+
+The expression card can subscribe to Agent Core's `on_speaking` and `on_idle`
+hooks, following the speaking portion of the A3 face arbiter. Automatic screen
+effects are disabled by default. To enable the provisional built-in Q1 speaking
+animation, set the following configuration in `config.yaml` (or
+`deploy/config.jetson.yaml` for the standalone Jetson entry).
+
+```yaml
+expression:
+  effects:
+    on_speaking:
+      emotion: speaking
+      e_path: ""
+      repeat: 0
+  idle_e_path: ""
+  idle_hold: false
+```
+
+Choose one nonempty value of `emotion` or `e_path`. The speaking effect uses
+`repeat: 0` for continuous playback until the matching speech-end transition.
+The card accepts finite loops through manual video playback. To use a
+custom speaking animation, clear `emotion` and set `e_path` to a Q1-local absolute
+MP4 path that the firmware can read. The provisional built-in effect uses
+`speaking` (3027). Without `idle_e_path`, speech-end requests `calm` (3001) once.
+A configured `idle_e_path` requests one play of that MP4 when the automatic
+speaking effect is released. `idle_hold: true` requires `idle_e_path` and
+requests continuous playback of that file. The startup path does not play idle
+media. Keep the configuration empty or omit the speaking effect to disable the
+hook bindings.
+An invalid configuration disables automatic effects and reports the reason in
+`info.speech_effect.config_error`. Manual screen commands remain available.
+
+The standard driver service and standalone Jetson Compose deployment accept
+environment overrides. Set `Q1_SPEAKING_EMOTION=speaking` when starting the
+driver to enable the built-in effect without editing the image's config file.
+For custom media, use `Q1_SPEAKING_E_PATH` instead. `Q1_SPEAKING_REPEAT` (0),
+`Q1_SPEAKING_IDLE_E_PATH` and `Q1_SPEAKING_IDLE_HOLD` (true/false) override
+those individual settings. Nonempty environment values take precedence over
+the corresponding YAML values; the two speaking media selectors are exclusive.
+
+This driver does not bundle the original A3 speaking or idle image/video assets.
+Use the Q1 built-in animations above until the actual media files are supplied
+and prepared on the Q1. Paths from an A3 deployment or the driver container do
+not automatically identify files readable by Q1 firmware.
+
+The normal Q1 bundle supplies native TTS lifecycle events with a trace marker
+and uses Core's existing hook path. Perception speech can continue to issue the
+ordinary unmarked `on_speaking` and `on_idle` events. While native speech owns
+the effect, unmarked idle events and older trace terminals are ignored. A 0.3 s
+grace period delays the speech-end transition, allowing a newer speaking event
+to supersede the scheduled release. Repeated speaking events while the effect
+is already showing and starts within the 0.5 s throttle interval do not restart
+the animation.
+If the shared screen lock is busy, conversation hooks return a scheduled state
+and are processed in order outside Core's HTTP request. Automatic SDK calls
+use a one-second reply budget; a slow or lost reply remains unknown, and the
+matching speech-end event still participates in screen ownership arbitration.
+
+For a Core reached over HTTPS, `AGENT_CORE_CA_CERT` selects its trusted CA
+certificate. The locally hosted Core can use its self-signed certificate with
+the existing loopback fallback when no CA is configured.
+
+Both `expression` and `screen_media` continue to use the same SDK client and
+screen request lock. A manual request with an accepted or unknown admission
+result takes screen ownership and prevents the current speech-end hook from
+overwriting it. A finite manual request suppresses new automatic effects for
+10 s per repetition, up to 120 s. An infinite manual video (`loop_count: 0`)
+holds the screen until a replacement manual request or `reset`. Manual `reset`
+clears the hold and requests calm. Stopping the expression card on the canvas
+attempts to release the automatic effect with a one-second reply budget. A busy
+screen schedules that release and reports `state=stopping` until it finishes.
+Core polls `info` to observe the pending state and release result. An unknown or
+rejected release is reported explicitly so the operator can check or reset the screen.
+Manual screen content stays in place. Driver shutdown also attempts to release the automatic
+speaking effect, with a one-second reply budget. It does not wait for an
+in-flight screen request, so a busy or unavailable service can leave an
+animation looping. Restore calm with `reset`
+after reconnecting if necessary. The standalone Jetson entry does not register
+native TTS. It can receive speech hooks from the Core it is connected to.
+
+Both cards expose `info.speech_effect` for the configured state, including
+whether the effect is enabled, whether speech is active, which effect the driver
+tracks, and whether speech carries a native trace. Delivery failures or firmware
+rejection can prevent the visible transition. Use a manual `reset` if recovery
+is needed. The hook state and `PlayEmotion` admission still require direct visual
+verification on Q1, especially video looping, priority and replacement.
+
+## Q1 screen media
+
+The `screen_media` actuator uses the same long-lived PlayEmotion client and request
+lock as `expression`. Both normal Q1 and standalone Jetson entries expose the
+cards. All requests use vendor priority 0. A concurrent manual request receives
+`state=busy` and can be retried by the caller. Once the service has replied,
+either card can request replacement content. `reset` requests the built-in
+`calm` expression. Canvas start/stop for `screen_media` leave the physical
+display in place. With the speaking effect enabled, stopping the `expression`
+card releases an active automatic effect.
+
+| Action | Parameters | Effect |
+| --- | --- | --- |
+| `show_image` | `path` | Q1-local absolute JPG/PNG/WEBP/BMP path, or HTTP(S) image URL |
+| `play_video` | `path`, `loop_count` (default 1) | Q1-local absolute MP4 path; 0 requests infinite looping |
+| `show_text` | `text`, `font_size` (48), `color`, `background` | Wrapped, centered text, including Chinese |
+| `draw` | `drawing`, `background` | Render a JSON array string of graphical primitives |
+| `show_drawing` | `image_base64`, `background` | Decode a PNG/JPEG/WEBP/BMP image and fit it onto the display |
+| `reset` | — | Request calm, replacing the previous media |
+| `info` | — | Query vendor readiness and the last submitted request from either card |
+| `ui` | — | Open the built-in Motus drawing workbench |
+
+The [official Q1 SDK service definition](https://github.com/PrimebotTech/primebot-q1-sdk/blob/618d995d4362f981ab5945624f8be9343c2cb68b/aimdk_msgs/interaction/srv/PlayEmotion.srv)
+documents the three playback modes, device-local file paths, HTTP(S) image
+URLs and nonpositive repeat counts for continuous playback. Its
+[Python example](https://github.com/PrimebotTech/primebot-q1-sdk/blob/618d995d4362f981ab5945624f8be9343c2cb68b/examples/python/play_emotion.py)
+also uses the `image` and `file` modes. Actual firmware behavior on the Q1
+Explorer still needs the physical display checks below.
+
+For every play request, `accepted=true` means the vendor service admitted the
+request. The SDK has no screen readback or playback-completion notification.
+`playback_completed` remains null; a lost response gives unknown status without
+automatic retry. The local `request_id`, when available, links a reply to
+`info.last_request`. Both cards query service readiness through the shared
+worker and return its busy/status snapshot; the query leaves screen contents
+in place. Invalid inputs to the existing expression actions retain their
+MCP validation error contract, while screen_media reports errors in its
+workbench reply. Existing firmware screen priorities or external clients can
+replace content independently. The optional speaking effect and its manual
+override behavior are described in [Speaking face effect](#speaking-face-effect-opt-in).
+
+### Drawing and text
+
+The canvas coordinates are pixels within 800×480, with (0,0) at the top left.
+Colors are opaque CSS color names or #RRGGBB. The default background is black.
+`draw` accepts a JSON array encoded as a string, containing up to 200 shapes and
+36 KB of UTF-8 JSON. An empty array displays the background. Supported shapes:
+
+```json
+[
+  {"type":"line", "points":[[40,50],[250,50]], "color":"#ffffff", "width":4},
+  {"type":"polyline", "points":[[40,90],[90,120],[150,90]], "color":"#00ffff"},
+  {"type":"rectangle", "start":[40,150], "end":[240,260], "fill":"#114477"},
+  {"type":"circle", "center":[340,200], "radius":55, "color":"yellow"},
+  {"type":"arrow", "points":[[410,200],[650,200]], "color":"#ffcc00", "width":8},
+  {"type":"text", "position":[40,300], "text":"欢迎参观 Q1", "font_size":48}
+]
+```
+
+`show_text` and draw text use the image's compact WenQuanYi Micro Hei font for
+Chinese and Latin text. An alternate font with broader glyph coverage can be
+selected with `screen_media.font_path`. `show_drawing` accepts raw Base64
+without the data-URL prefix, limited to 2 MiB of decoded image bytes
+and 4 million source pixels. The image is fitted with preserved aspect ratio.
+
+In a Core version supporting `motus.workbench/1`, select `ui` on the card and
+execute to open the 800×480 drawing board. Use a mouse or touch to draw freehand
+or add shapes, then click **显示到 Q1**. Each explicit display action renders a
+new PNG. The board also provides undo, clearing, reset and request status. Drawing
+locally does not send requests until **显示到 Q1** is clicked.
+The workbench declares `info` and `stop` alongside the drawing actions. The
+`ui` response contains the `motus.workbench/1` protocol and HTML, and `info`
+reports a Boolean `busy` field for Core's close check.
+
+Use a direct MCP call with a string for multiline text or the literal strings
+`true` and `false` if the generic canvas field trims or coerces those values.
+
+### Image delivery
+
+The original PlayEmotion protocol accepts image URLs but only local video paths.
+A container path is valid only if the Q1 firmware process can see that same
+path. For generated text, vector drawings and supplied images, the driver renders
+PNG in memory and lazily starts a small HTTP server bound to the local IPv4
+selected by the SDK's direct wired link to `Q1_ROBOT_IP`. The default port is 15849. Set
+`screen_media.image_host` to an explicit local IPv4 reachable by the Q1 if needed,
+and `screen_media.image_port` to a free port. Host networking is already used by
+the Q1 deployment. The Compose service also exposes `Q1_SCREEN_IMAGE_HOST` and
+`Q1_SCREEN_IMAGE_PORT` (the nonempty environment values override YAML).
+Only generated PNG content is served, via unique URLs; the latest 16 images
+are retained in memory and cleared when the driver stops. The listener lasts
+for the driver process's lifetime. Canvas stop leaves the displayed media and
+its temporary URL available to the firmware until the driver shuts down.
+The robot must be able to fetch this address. The loopback address is usable
+for a verified host-local Q1 or a local fixture, while a remote Q1 needs an
+address reachable over its network. User-supplied image URLs are fetched by
+the Q1 firmware; use image URLs intended for the robot to access.
+When an explicit `Q1_FASTDDS_PROFILE` bypasses the SDK's wired-link discovery,
+configure `screen_media.image_host` if automatic image-address detection fails.
+The service does not transfer MP4
+files: prepare video on a path available to the vendor firmware.
+
+### Offline and hardware verification
+
+From the driver repository root, run:
+
+```bash
+python -m unittest discover -s primebot/q1/tests -p 'test_screen_media.py' -v
+python -m unittest discover -s primebot/q1/tests -p 'test_expression.py' -v
+python -m unittest discover -s primebot/q1/tests -p 'test_speech_face.py' -v
+python -m unittest discover -s primebot/q1/tests -p 'test_integration.py' -v
+```
+
+Run the native TTS hook and existing speech lifecycle tests in a supported
+Linux environment with pytest installed.
+
+```bash
+python -m pytest primebot/q1/tests/test_tts.py -q
+```
+
+The screen tests render actual PNGs, fetch them over local HTTP, verify shared
+request serialization, exercise error paths, and inspect the vendor request
+using a simulated ROS service. They do not confirm the firmware's physical output.
+For Linux tests install `fonts-wqy-microhei` so the configured font is available.
+The speaking arbiter and native TTS hook delivery tests use simulated events
+and mocked transport. They can check stale traces, duplicate events, terminal
+cleanup and manual ownership without starting the robot or Agent Core.
+
+With the compiled Q1 SDK ROS message package sourced, the following optional
+test runs the production screen worker against a fake PlayEmotion service on
+domain 93 and fetches the generated PNG over loopback:
+
+```bash
+Q1_RUN_DDS_TESTS=1 python -m unittest discover -s primebot/q1/tests -p 'test_dds_link.py' -k screen_media -v
+```
+
+After the normal driver build and robot access are approved, use Q1 Explorer
+with the current image and Core, record the service response and actual screen
+for each case:
+
+1. Existing expression happy and reset, followed by a Q1-local PNG and a robot-reachable HTTP image.
+2. A prepared 800×480 short MP4 on the Q1: play once, three times, then infinite
+   looping followed by reset. Record actual repetitions and interruption.
+3. Chinese/English text and a second text update, then every vector type in a
+   single drawing. Confirm position, color, text, dimensions and replacing content.
+4. A supplied Base64 drawing and mouse/touch workbench drawing, including clear
+   and redraw. Check that the vendor actually fetches the unique PNG URLs.
+5. Switch between both cards during playback and submit concurrent requests.
+   Confirm busy handling, no duplicate vendor requests, and visible calm reset.
+6. Invalid input, unreachable image URL, unreadable Q1-local MP4, and service
+   interruption. Capture errors and ensure status does not claim physical success.
+7. Check affected existing Q1 functions and the previous display behavior with
+   optional expression hooks disabled. Preserve and restore the agreed site setup.
+8. Enable `expression.effects.on_speaking` in the approved configuration, place
+   the `expression` and native `tts` cards on the active canvas, and query
+   `info.speech_effect`. Confirm the configuration registers the speech hooks.
+   Speak two short sentences through native TTS. Correlate the first BEGIN/PLAYING
+   and matching terminal statuses by trace, and visually check speaking and
+   speech-end animations. Record the transition timing and actual loop behavior.
+9. Interrupt a longer native sentence by its trace and verify the release.
+   Test consecutive or preempted speech and stale terminal events in the
+   supported setup. Confirm that a previous sentence's terminal cannot clear
+   the current one. Exercise failure and timeout cleanup with the simulated
+   transport where normal hardware operation cannot safely produce those events.
+10. During a speaking animation, display a text or image with `screen_media` or
+    select a manual `expression` and check that the ensuing speech-end hook
+    leaves it visible. Verify that the hold suppresses subsequent starts within
+    its configured duration. Then reset and verify that the next new speaking
+    event outside the throttle interval can play. Stop the expression card while
+    the automatic effect owns the display and check that it is released. Repeat
+    with manual content visible.
+11. Where Perception speech is present, verify the same speaking and idle
+    transitions with the ordinary Core events. Once the original MP4 assets are
+    available on the Q1, repeat the speaking and idle checks using `e_path`,
+    `idle_e_path` and `idle_hold` and verify each file visibly plays.
+
+The physical image/file capability, latency, video loop behavior, priority,
+speech synchronization and simultaneous firmware display behavior remain to be
+verified on the actual Q1.

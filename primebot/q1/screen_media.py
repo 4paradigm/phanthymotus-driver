@@ -1,0 +1,364 @@
+"""Render Q1 screen media and hand off temporary images to the robot over HTTP."""
+import base64
+from collections import OrderedDict
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from io import BytesIO
+from ipaddress import IPv4Address
+import json
+import math
+import os
+from pathlib import Path
+import threading
+import uuid
+
+from PIL import Image, ImageColor, ImageDraw, ImageFont, ImageOps
+
+WIDTH, HEIGHT = 800, 480
+MAX_IMAGE_BYTES = 2 * 1024 * 1024
+MAX_IMAGE_PIXELS = 4_000_000
+MAX_DRAWING_BYTES = 36_000
+FONT_PATH = "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc"
+PROTOCOL = "motus.workbench/1"
+
+
+def integer(value, lower, upper, label):
+    if type(value) is not int or not lower <= value <= upper:
+        raise ValueError(f"{label} 必须是 {lower} 至 {upper} 的整数")
+    return value
+
+
+def color(value):
+    if not isinstance(value, str) or len(value) > 32:
+        raise ValueError("颜色须为颜色名称或 #RRGGBB")
+    rgb = ImageColor.getrgb(value)
+    if len(rgb) != 3:
+        raise ValueError("请使用不透明颜色")
+    return rgb
+
+
+def point(value):
+    if not isinstance(value, list) or len(value) != 2:
+        raise ValueError("坐标须为 [x,y]")
+    return (integer(value[0], 0, WIDTH - 1, "x"),
+            integer(value[1], 0, HEIGHT - 1, "y"))
+
+
+def font(size, font_path):
+    if not isinstance(font_path, str) or not font_path:
+        raise ValueError("font_path 须为可读字体文件路径")
+    return ImageFont.truetype(font_path, integer(size, 8, 160, "font_size"))
+
+
+def text_value(value):
+    if not isinstance(value, str) or not value.strip() or len(value) > 500:
+        raise ValueError("请输入 1 至 500 字符的文字")
+    return value
+
+
+def png(image):
+    output = BytesIO()
+    image.save(output, format="PNG")
+    return output.getvalue()
+
+
+def render_text(args, font_path):
+    image = Image.new("RGB", (WIDTH, HEIGHT), color(args.get("background", "#000000")))
+    draw = ImageDraw.Draw(image)
+    face = font(args.get("font_size", 48), font_path)
+    lines = []
+    for paragraph in text_value(args.get("text")).splitlines():
+        line = ""
+        for char in paragraph:
+            if line and draw.textlength(line + char, font=face) > WIDTH - 48:
+                lines.append(line)
+                line = ""
+            line += char
+        lines.append(line)
+    text = "\n".join(lines)
+    box = draw.multiline_textbbox((0, 0), text, font=face, align="center", spacing=8)
+    if box[3] - box[1] > HEIGHT - 32:
+        raise ValueError("文字超出屏幕，请缩小字号或减少字数")
+    draw.multiline_text(((WIDTH - box[2] + box[0]) / 2 - box[0],
+                         (HEIGHT - box[3] + box[1]) / 2 - box[1]),
+                        text, font=face, fill=color(args.get("color", "#ffffff")),
+                        align="center", spacing=8)
+    return png(image)
+
+
+def render_drawing(args, font_path):
+    raw = args.get("drawing")
+    if not isinstance(raw, str) or len(raw.encode("utf-8")) > MAX_DRAWING_BYTES:
+        raise ValueError("drawing 须为不超过 36 KB 的 JSON 数组字符串")
+    shapes = json.loads(raw)
+    if not isinstance(shapes, list) or len(shapes) > 200:
+        raise ValueError("drawing 须包含 0 至 200 个图元")
+    image = Image.new("RGB", (WIDTH, HEIGHT), color(args.get("background", "#000000")))
+    draw = ImageDraw.Draw(image)
+    for shape in shapes:
+        if not isinstance(shape, dict):
+            raise ValueError("每个图元须为 JSON 对象")
+        kind = shape.get("type")
+        ink = color(shape.get("color", "#ffffff"))
+        width = integer(shape.get("width", 4), 1, 40, "width")
+        if kind in ("line", "polyline", "arrow"):
+            points = shape.get("points")
+            if not isinstance(points, list) or not 2 <= len(points) <= 1000:
+                raise ValueError("线条须包含 2 至 1000 个坐标")
+            points = [point(p) for p in points]
+            if kind != "polyline" and len(points) != 2:
+                raise ValueError("线段和箭头需要两个坐标")
+            draw.line(points, fill=ink, width=width, joint="curve")
+            if width > 1:
+                # Match the round caps used by the browser, including a single pen tap.
+                for x, y in (points[0], points[-1]):
+                    left, top = x - width // 2, y - width // 2
+                    draw.ellipse((left, top, left + width - 1, top + width - 1), fill=ink)
+            if kind == "arrow":
+                (x1, y1), (x2, y2) = points
+                if (x1, y1) == (x2, y2):
+                    raise ValueError("箭头起点和终点须不同")
+                angle = math.atan2(y2 - y1, x2 - x1)
+                length = min(max(12, width * 4), math.hypot(x2 - x1, y2 - y1))
+                head = [(x2, y2)] + [(x2 - length * math.cos(angle + delta),
+                                      y2 - length * math.sin(angle + delta))
+                                     for delta in (-0.45, 0.45)]
+                draw.polygon(head, fill=ink)
+        elif kind in ("rectangle", "circle"):
+            fill = color(shape["fill"]) if "fill" in shape else None
+            if kind == "rectangle":
+                x1, y1 = point(shape.get("start"))
+                x2, y2 = point(shape.get("end"))
+                draw.rectangle((min(x1, x2), min(y1, y2), max(x1, x2), max(y1, y2)),
+                               fill=fill, outline=ink, width=width)
+            else:
+                x, y = point(shape.get("center"))
+                radius = integer(shape.get("radius"), 1, int(math.hypot(WIDTH, HEIGHT)), "radius")
+                draw.ellipse((x - radius, y - radius, x + radius, y + radius),
+                             fill=fill, outline=ink, width=width)
+        elif kind == "text":
+            draw.text(point(shape.get("position")), text_value(shape.get("text")),
+                      font=font(shape.get("font_size", 32), font_path), fill=ink)
+        else:
+            raise ValueError("图元类型须为 line、polyline、arrow、rectangle、circle 或 text")
+    return png(image)
+
+
+def render_image(args):
+    raw = args.get("image_base64")
+    if not isinstance(raw, str) or len(raw) > 4 * ((MAX_IMAGE_BYTES + 2) // 3):
+        raise ValueError("请输入不超过 2 MiB 的图片 Base64 数据")
+    data = base64.b64decode(raw, validate=True)
+    if len(data) > MAX_IMAGE_BYTES:
+        raise ValueError("图片不得超过 2 MiB")
+    with Image.open(BytesIO(data), formats=["PNG", "JPEG", "WEBP", "BMP"]) as src:
+        if src.width * src.height > MAX_IMAGE_PIXELS:
+            raise ValueError("图片不得超过 400 万像素")
+        image = ImageOps.contain(ImageOps.exif_transpose(src).convert("RGBA"), (WIDTH, HEIGHT))
+        background = Image.new("RGB", (WIDTH, HEIGHT), color(args.get("background", "#000000")))
+        background.paste(image, ((WIDTH - image.width) // 2, (HEIGHT - image.height) // 2), image)
+        return png(background)
+
+
+class TemporaryImages:
+    """Serve only generated PNGs, under unguessable URLs, with bounded memory."""
+
+    def __init__(self, config):
+        self.host = config.get("image_host")
+        self.port = config.get("image_port", 15849)
+        self.images = OrderedDict()
+        self.lock = threading.Lock()
+        self.server = None
+        self.thread = None
+        self.closed = False
+
+    def publish(self, data):
+        with self.lock:
+            if self.closed:
+                raise RuntimeError("临时图片服务已关闭")
+            if self.server is None:
+                self._start()
+            key = f"/{uuid.uuid4().hex}.png"
+            self.images[key] = data
+            while len(self.images) > 16:
+                self.images.popitem(last=False)
+            return f"http://{self.server.server_address[0]}:{self.server.server_port}{key}"
+
+    def _start(self):
+        port_env = os.environ.get("Q1_SCREEN_IMAGE_PORT")
+        if port_env:
+            if not port_env.isascii() or not port_env.isdecimal():
+                raise ValueError("Q1_SCREEN_IMAGE_PORT 必须是 0 至 65535 的整数")
+            port = integer(int(port_env), 0, 65535, "Q1_SCREEN_IMAGE_PORT")
+        else:
+            port = integer(self.port, 0, 65535, "image_port")
+        host_env = os.environ.get("Q1_SCREEN_IMAGE_HOST")
+        host = host_env or self.host
+        host_label = "Q1_SCREEN_IMAGE_HOST" if host_env else "image_host"
+        auto_host = host is None or host == ""
+        robot = os.environ.get("Q1_ROBOT_IP")
+        endpoint = None
+        if auto_host:
+            if not robot:
+                raise RuntimeError("请配置 Q1_ROBOT_IP、Q1_SCREEN_IMAGE_HOST 或 screen_media.image_host 以发布临时图片")
+            from sdk_network import wired_endpoint
+            try:
+                endpoint = wired_endpoint(robot)
+            except (OSError, ValueError, RuntimeError) as exc:
+                raise RuntimeError("无法自动确定图片地址，请配置 Q1_SCREEN_IMAGE_HOST 或 screen_media.image_host 为 Q1 可访问的本机 IPv4 地址") from exc
+            host = endpoint[1] if endpoint else robot
+        if not isinstance(host, str):
+            raise ValueError(f"{host_label} 须为 Q1 可访问的本机 IPv4 地址")
+        try:
+            address = IPv4Address(host)
+        except ValueError as exc:
+            raise ValueError(f"{host_label} 须为 Q1 可访问的本机 IPv4 地址") from exc
+        if address.is_unspecified:
+            raise ValueError(f"{host_label} 须为 Q1 可访问的本机 IPv4 地址")
+        if address.is_loopback and robot:
+            # A loopback URL only works for firmware on this host. The SDK
+            # reports an external endpoint when the driver runs beside the Q1.
+            if not auto_host:
+                from sdk_network import wired_endpoint
+                try:
+                    endpoint = wired_endpoint(robot)
+                except (OSError, ValueError, RuntimeError) as exc:
+                    raise RuntimeError(f"无法确认 Q1 是否与驱动同机，请将 {host_label} 设为 Q1 可访问的本机 IPv4 地址") from exc
+            if endpoint is not None:
+                raise ValueError(f"外接 Q1 无法访问回环地址，请使用 Q1 可访问的本机 IPv4 地址作为 {host_label}")
+        images = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def setup(self):
+                self.request.settimeout(5)
+                super().setup()
+
+            def do_GET(self):
+                self.send_image(True)
+
+            def do_HEAD(self):
+                self.send_image(False)
+
+            def send_image(self, body):
+                with images.lock:
+                    data = images.images.get(self.path)
+                if data is None:
+                    self.send_error(404)
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "image/png")
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                if body:
+                    self.wfile.write(data)
+
+            def log_message(self, *_):
+                pass
+
+        server = ThreadingHTTPServer((str(address), port), Handler)
+        try:
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+        except Exception:
+            server.server_close()
+            raise
+        self.server, self.thread = server, thread
+
+    def stop(self):
+        with self.lock:
+            self.closed = True
+            self.images.clear()
+            server, thread = self.server, self.thread
+            self.server = self.thread = None
+        if server is not None:
+            server.shutdown()
+            server.server_close()
+            thread.join()
+
+
+class ScreenMediaCard:
+    """Media rendering and temporary PNGs atop the shared ExpressionCard screen service."""
+
+    PREFIX = "screen_media"
+
+    def __init__(self, screen, config):
+        config = {} if config is None else config
+        self.screen = screen
+        self.images = TemporaryImages(config)
+        self.font_path = config.get("font_path", FONT_PATH)
+
+    def get_tool(self):
+        from common.vendor_runtime import action_schema, tool
+
+        actions = {
+            "info": ([], "查询共享屏幕服务与最近一次请求"),
+            "show_image": (["path"], "显示 Q1 本机图片或 HTTP(S) 图片"),
+            "play_video": (["path", "loop_count"], "播放 Q1 本机 MP4"),
+            "show_text": (["text", "font_size", "color", "background"], "渲染并显示文字"),
+            "draw": (["drawing", "background"], "渲染并显示 JSON 图元"),
+            "show_drawing": (["image_base64", "background"], "接收已绘制的 PNG/JPEG/WEBP/BMP 图片 Base64"),
+            "reset": ([], "请求恢复平静表情"),
+            "ui": ([], "打开临时手绘工作台"),
+            "stop": ([], "画布停止；保留当前屏幕内容，临时 PNG 图片服务继续运行至驱动关闭"),
+        }
+        schema = action_schema(actions, {
+            "path": {"type": "string", "description": "Q1 本机绝对路径；图片可使用 HTTP(S) URL"},
+            "loop_count": {"type": "integer", "minimum": 0, "maximum": 2147483647, "default": 1,
+                           "description": "循环次数，0 为无限循环"},
+            "text": {"type": "string", "description": "1 至 500 字符的待显示文字，支持换行"},
+            "font_size": {"type": "integer", "minimum": 8, "maximum": 160, "default": 48,
+                          "description": "文字像素字号"},
+            "color": {"type": "string", "default": "#ffffff", "description": "文字颜色名或 #RRGGBB"},
+            "background": {"type": "string", "default": "#000000", "description": "背景颜色名或 #RRGGBB"},
+            "drawing": {"type": "string", "description": (
+                'JSON 图元数组字符串，800×480 像素，左上角 [0,0]，最大 [799,479]。'
+                'line / arrow 使用 points:[[x1,y1],[x2,y2]]；polyline 使用 2 至 1000 个坐标；'
+                'rectangle 使用 start:[x1,y1],end:[x2,y2]；circle 使用 center:[x,y],radius:半径；'
+                'text 使用 position:[x,y],text:文字,font_size:字号。每项含 type，'
+                '可选 color（颜色名或 #RRGGBB）、width（1 至 40），矩形和圆还可选 fill。'
+                '例如 [{"type":"arrow","points":[[80,240],[650,240]],"color":"#ffcc00","width":8}]。'
+                '最多 200 个图元，[] 表示清空为背景色。')},
+            "image_base64": {"type": "string", "description": "图片原始 Base64（不含 data: 前缀，解码后不超过 2 MiB）"},
+        })
+        schema["x-workbench"] = {"protocol": PROTOCOL, "kind": "screen-drawing",
+                                 "title": "Q1 临时画板", "entry": "ui",
+                                 "actions": ["info", "draw", "reset", "stop"]}
+        for internal in ("ui", "stop"):
+            schema["x-action-params"].pop(internal)
+        for action, key in (("show_image", "path"), ("play_video", "path"), ("show_text", "text"),
+                            ("draw", "drawing"), ("show_drawing", "image_base64")):
+            schema["x-action-params"][action]["required"] = [key]
+        schema["x-action-params"]["info"]["readOnly"] = True
+        return tool(self.PREFIX, "actuator", "Q1 屏幕图片、视频、文字、绘图及恢复表情；回执仅确认请求受理。", schema)
+
+    def start(self):
+        pass
+
+    def stop(self):
+        self.images.stop()
+
+    def dispatch(self, action, args):
+        if action in ("start", "stop"):
+            return {"state": "ready" if action == "start" else "idle", "request_sent": False}
+        if action == "ui":
+            return {"protocol": PROTOCOL, "html": Path(__file__).with_name("screen_media.html").read_text(encoding="utf-8")}
+        try:
+            if action in ("info", "show_image", "play_video", "reset"):
+                return self.screen.submit(action, args, self.PREFIX)
+            if action not in ("show_text", "draw", "show_drawing"):
+                return None
+
+            def prepare():
+                if action == "show_text":
+                    data = render_text(args, self.font_path)
+                elif action == "draw":
+                    data = render_drawing(args, self.font_path)
+                else:
+                    data = render_image(args)
+                return {"path": self.images.publish(data)}
+
+            result = self.screen.submit("show_image", {}, self.PREFIX, requested_action=action, prepare=prepare)
+            return {**result, "requested_action": action}
+        except (ValueError, OSError, RuntimeError, Image.DecompressionBombError) as exc:
+            return {"state": "error", "accepted": False, "request_sent": False,
+                    "playback_completed": None, "message": str(exc)}
