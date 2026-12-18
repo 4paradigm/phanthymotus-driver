@@ -778,7 +778,7 @@ def test_untimed_path_obeys_speed_limit_and_rejects_short_deadline(bundled):
     backend, result, sdk, clock = bundled
     for point in result.planned_trajectory.joint_trajectory.points:
         point.time_from_start.nanosec = 0
-    backend.speed_percent = 10
+    backend.speed_percent = 0
     backend.deadline = 5
     # The refusal happens before any command: a 6 s interpolation can never
     # fit the execution budget, at any deadline execute_target would grant.
@@ -787,7 +787,8 @@ def test_untimed_path_obeys_speed_limit_and_rejects_short_deadline(bundled):
     assert not sdk.calls
     backend.speed_percent = 100
     backend._result(result, 1)
-    assert 1.05 <= clock.now() < 1.6
+    # 2 deg at 15 deg/s peak interpolation + 0.5 s arrival settle.
+    assert 0.6 <= clock.now() < 1.0
 
 
 def test_bundled_controller_rejection_never_sends_a_followup_hold(bundled):

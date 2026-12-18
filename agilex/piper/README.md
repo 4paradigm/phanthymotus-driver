@@ -76,7 +76,7 @@ or a SocketCAN interface (`PIPER_CAN_INTERFACE`); the planner picks its own adap
   deployment 60°). Long paths are also refused — before any command — when the current speed
   cannot finish them inside the execution budget, so raise the speed percentage for far targets.
 - On first use the driver starts `move_group` with measured joints and gripper width. The controller
-  must be idle before planning and execution. SDK interpolation uses 0.5–5°/s and 1–10% SDK speed.
+  must be idle before planning and execution. SDK interpolation uses 0.5-15 deg/s (linear in speed_percent) and 1-100% SDK speed, capped at the firmware-reported 17.2 deg/s joint limit.
   Segment times are lower bounds. MoveIt velocities and accelerations are ignored.
   A commanded endpoint requires fresh idle feedback within 0.5° for 0.5 seconds.
 - Use Stop trajectory to cancel. Wait for the terminal result before starting another motion.

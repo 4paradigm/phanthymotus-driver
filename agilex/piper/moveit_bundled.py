@@ -90,6 +90,24 @@ def segment_times(points, path, speed):
             for i, (start, end) in enumerate(zip(path, path[1:]))]
 
 
+# Peak joint speed this backend interpolates at speed_percent=100, deg/s. The
+# firmware's 0x473 frame reports max_joint_spd = 300 (0.001 rad/s = 17.2 deg/s)
+# for these motors, so 15 deg/s stays under the controller's own ceiling. The
+# old mapping topped out at 5 deg/s and a 10% SDK speed rate, which is why a
+# card set to 100% moved no faster than a third of what the arm allows.
+MAX_INTERP_SPEED_DEG_S = 15.0
+
+
+def interp_speed(speed_percent):
+    """Peak interpolation speed in deg/s for a 0–100 card percentage."""
+    return max(.5, MAX_INTERP_SPEED_DEG_S * max(0, min(100, speed_percent)) / 100.)
+
+
+def controller_speed_rate(speed_percent):
+    """Speed rate for MotionCtrl_2: 1–100 %, linear in the card percentage."""
+    return max(1, min(100, int(math.ceil(speed_percent))))
+
+
 def intermediate_joints(driver, path, durations):
     # Never catch up with a jump after a scheduling pause. execute_target
     # submits the last point and waits for fresh, stable feedback once.
@@ -385,7 +403,7 @@ class BundledMoveItBackend(MoveItBackend):
         # Start interpolation from measured feedback so small planning drift
         # cannot turn into an instantaneous first step.
         path[0] = actual
-        durations = segment_times(trajectory.points, path, max(.5, self.speed_percent / 20.))
+        durations = segment_times(trajectory.points, path, interp_speed(self.speed_percent))
         # execute_target owns a hard 60 s movement budget. Refuse here, before
         # any command, what that budget could only abandon mid-air.
         budget = min(self.deadline - time.monotonic(), MOVEMENT_TIMEOUT_SECONDS - 5)
@@ -395,7 +413,7 @@ class BundledMoveItBackend(MoveItBackend):
         traversed = any(abs(goal - q) > .05 for point in path[1:] for goal, q in zip(point, actual))
         if traversed:
             outcome = execute_target(
-                driver, path[-1], max(1, min(10, math.ceil(self.speed_percent / 10.))), 'joints',
+                driver, path[-1], controller_speed_rate(self.speed_percent), 'joints',
                 require_permission=self.runtime.require_motion_permission, check_progress=check_progress,
                 intermediate_joints=intermediate_joints(driver, path, durations),
                 clock=time.monotonic, sleep=time.sleep)
