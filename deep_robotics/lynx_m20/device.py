@@ -10,6 +10,7 @@ import struct
 import threading
 import time
 from array import array
+from functools import wraps
 
 from basic_server import BasicServerClient
 from common.vendor_runtime import action_schema, jsonable, tool
@@ -108,6 +109,8 @@ class M20Nodes:
         self.native_velocity_command = 25
         self._motion_condition = threading.Condition(threading.Lock())
         self._motion_command = None
+        self.relativeloco = None
+        self._stand_transition = None
         self._motion_shutdown = False
         self.motion_event_topic = f"/{namespace}/lynx_m20/motion_events"
         self.motion_event_pub = self.core.create_publisher(String, self.motion_event_topic, 50)
@@ -408,6 +411,7 @@ class M20Nodes:
 
     def stop_velocity(self, reason="command"):
         with self._motion_condition:
+            self._stand_transition = None
             command = self._motion_command
             active = command["motion"] if command else self._active_motion
             if command:
@@ -477,8 +481,11 @@ class M20Nodes:
         self._closed = True
         with self._motion_condition:
             self._motion_shutdown = True
+            self._stand_transition = None
             self._motion_condition.notify_all()
         try:
+            if self.relativeloco is not None:
+                self.relativeloco.stop()
             if stop_motion:
                 self.stop_velocity(reason="driver_shutdown")
         finally:
@@ -541,6 +548,26 @@ class M20StatePlugin:
         }
 
 
+def _base_actions(*writes, interrupts=()):
+    """Keep other base writers out while a relative navigation task is pending."""
+    def decorate(dispatch):
+        @wraps(dispatch)
+        def guarded(self, action, args):
+            card = vars(self.nodes).get("relativeloco")
+            if card is None or (action not in writes and action not in interrupts):
+                return dispatch(self, action, args)
+            with card.other_control(interrupt=action in interrupts) as active:
+                if action == "cancel" and active:
+                    # The owner sends the one global native cancellation, if needed.
+                    return {"state": "cancelling"}
+                result = dispatch(self, action, args)
+                if action == "stopmotion" and active:
+                    return {"state": "cancelling", "velocity_stop": result}
+                return result
+        return guarded
+    return decorate
+
+
 class M20MotionPlugin:
     ACTIONS = {
         "stand": (["transport"], "起立；原生协议自动推进状态机，ROS 2 按 1→17 推进"),
@@ -553,6 +580,7 @@ class M20MotionPlugin:
     }
     def __init__(self, nodes):
         self.nodes = nodes
+        self._stand_lock = vars(nodes).get("_motion_condition") or threading.Lock()
     def get_tool(self):
         return tool("motion", "actuator", "山猫 M20 官方运动状态、步态和速度控制", action_schema(self.ACTIONS, {
             "transport": {"type": "string", "enum": ["native", "ros2"], "default": "native", "description": "控制通道；推荐 native，axis 仅支持 native"},
@@ -576,6 +604,8 @@ class M20MotionPlugin:
     }))
     def start(self): pass
     def stop(self): self.nodes.stop_velocity()
+    @_base_actions("stand", "lie", "gait", "axis", "velocity",
+                   interrupts=("stop", "stopmotion", "soft_estop"))
     def dispatch(self, action, args):
         try:
             return self._dispatch(action, args)
@@ -588,6 +618,9 @@ class M20MotionPlugin:
 
     def _dispatch(self, action, args):
         if action in ("start", "info"): return {"state": "ready"}
+        if action in ("soft_estop", "lie", "stop", "stopmotion"):
+            with self._stand_lock:
+                self.nodes._stand_transition = None
         if action == "stop":
             self.nodes.stop_velocity(reason="command")
             return {"state": "idle"}
@@ -599,17 +632,9 @@ class M20MotionPlugin:
                 result = self.nodes.native.request(2, 22, {"MotionParam": target})
                 self.nodes.publish_motion_event("motion_request_accepted", action=action, transport=transport, response=result)
                 return result
-            result = self.nodes.publish_motion_state(target)
-            if action == "stand":
-                def enter_rl():
-                    deadline = time.monotonic() + 10
-                    while time.monotonic() < deadline:
-                        if self.nodes.motion_summary()["state"] == 1:
-                            self.nodes.publish_motion_state(17); return
-                        time.sleep(0.1)
-                threading.Thread(target=enter_rl, daemon=True).start()
-                result["transition"] = [1, 17]
-            return result
+            if action != "stand":
+                return self.nodes.publish_motion_state(target)
+            return self._stand_ros()
         if action == "gait":
             gait = GAITS[args["gait"]]
             result = self.nodes.native.request(2, 23, {"GaitParam": gait}) if transport == "native" else self.nodes.publish_gait(gait)
@@ -630,6 +655,39 @@ class M20MotionPlugin:
             if transport == "native":
                 return self.nodes.set_native_velocity(25, values, duration)
             return self.nodes.set_ros_velocity(values["X"], values["Y"], values["Yaw"], duration)
+
+
+    def _stand_ros(self):
+        token = object()
+
+        def enter_rl():
+            try:
+                deadline = time.monotonic() + 10
+                while time.monotonic() < deadline:
+                    standing = self.nodes.motion_summary()["state"] == 1
+                    with self._stand_lock:
+                        if self.nodes._stand_transition is not token:
+                            return
+                        if standing:
+                            self.nodes.publish_motion_state(17)
+                            return
+                    time.sleep(0.1)
+            finally:
+                with self._stand_lock:
+                    if self.nodes._stand_transition is token:
+                        self.nodes._stand_transition = None
+
+        with self._stand_lock:
+            if vars(self.nodes).get("_motion_shutdown"):
+                raise ValueError("驱动正在停止")
+            self.nodes._stand_transition = token
+            try:
+                result = self.nodes.publish_motion_state(1)
+                threading.Thread(target=enter_rl, daemon=True).start()
+            except Exception:
+                self.nodes._stand_transition = None
+                raise
+        return dict(result, transition=[1, 17])
 
 
 class M20MotionEventsPlugin:
@@ -659,6 +717,7 @@ class M20ChargePlugin:
         ))
     def start(self): pass
     def stop(self): pass
+    @_base_actions("start_charging", "stop_charging", "reset")
     def dispatch(self, action, args):
         if action in ("start", "info"): return {"state": "ready"}
         if action == "stop": return {"state": "idle"}
@@ -779,6 +838,7 @@ class M20DevicePlugin:
         ))
     def start(self): pass
     def stop(self): pass
+    @_base_actions("mode", "sleep", "wake", "auto_sleep")
     def dispatch(self, action, args):
         if action in ("start", "info"): return {"state": "ready"}
         if action == "stop": return {"state": "idle"}
@@ -802,6 +862,7 @@ class M20ProNavigationPlugin:
         ))
     def start(self): pass
     def stop(self): pass
+    @_base_actions("goal", "localize", interrupts=("cancel",))
     def dispatch(self, action, args):
         if action in ("start", "info"): return {"state": "ready"}
         if action == "stop": return {"state": "idle"}
@@ -821,6 +882,11 @@ def build_plugins(config, namespace, ros2):
     plugins = [M20StatePlugin(nodes), M20MotionPlugin(nodes), M20MotionEventsPlugin(nodes), M20ChargePlugin(nodes), M20DevicePlugin(nodes), M20LightsPlugin(nodes)]
     if nodes.is_pro: plugins.append(M20ProNavigationPlugin(nodes))
     try:
+        if config.get("relativeloco", {}).get("enabled", True) is True:
+            from deep_robotics.lynx_m20.relativeloco import RelativeLoco
+
+            nodes.relativeloco = RelativeLoco(nodes)
+            plugins.append(nodes.relativeloco)
         if config.get("battery", {}).get("enabled", True) is True:
             from deep_robotics.lynx_m20.battery_plugin import M20BatteryPlugin
 

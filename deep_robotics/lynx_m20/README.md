@@ -1,6 +1,8 @@
-# 云深处山猫 M20 Driver
+# 云深处山猫 M20 驱动
 
-本 Driver 依据供应商《山猫 M20 开发指南》（适用系统版本 V1.1.8）实现。
+[直接查看山猫相对移动卡的上机步骤](#山猫-m20-pro-相对移动-relativeloco)
+
+本驱动依据供应商《山猫 M20 开发指南》（适用系统版本 V1.1.8）实现。
 
 ## 固定版本构建依赖
 
@@ -42,10 +44,40 @@ Agent Core 收到注册后会立即探测 MCP，所以共享运行时先绑定 H
 - 运动：起立、趴下、软急停、4 种官方步态、归一化轴控制、导航速度与停止。`axis`/`velocity` 支持 `duration`：留空默认 1 秒，大于 0 时持续刷新并到期自动归零，明确设为 0 时持续到独立 `stop`；底层 0.5 秒失联看门狗保持生效。ROS 2 起立会按文档等待反馈后执行 `state=1 → state=17`。
 - 运动事件：新增只读 `motion_events` Sensor，发布动作请求/接受、真实运动状态与步态变化、运动开始/更新/停止、定时结束和命令失败；请求接受与真实反馈确认分开记录。
 - 选配自主充电：开始、退出和异常强制复位。
-- 照明灯：独立 `lights` Actuator 卡片（Standard / Pro 均注册），直接提供 `front` 和 `rear` 两个 `off`/`on` 开关参数（无额外 `action` 选择栏），下发原生 `basic_server` 命令 `1101/2`；详见下文 [Lights](#lights)。
+- 照明灯：独立 `lights` Actuator 卡片（Standard / Pro 均注册），直接提供 `front` 和 `rear` 两个 `off`/`on` 开关参数（无额外 `action` 选择栏），下发原生 `basic_server` 命令 `1101/2`；详见下文 [前后照明灯](#lights)。
 - 设备与状态：常规/导航/辅助模式、休眠与自动休眠、16 关节反馈、双电池、温度和错误列表（灯光控制已从 `device` 迁出至独立 `lights` 卡片，`device` 不再提供或接受灯光动作）。
 - 双路相机：返回官方 H.265 RTSP 地址 `video1`/`video2`；文档明确相机不发布 ROS 2/DDS 话题。
 - M20 Pro：将 `model_variant` 改为 `pro` 后，额外开放里程计、定位初始化、单点导航、取消和状态查询。
+
+## 山猫 M20 Pro 相对移动 `relativeloco`
+
+用一张卡指定目标相对当前位置的距离和最终朝向。**选 `run` 点执行就会请求真机移动，没有二次确认。**
+
+1. **准备。** 确认已建图且定位正常，在平地站稳、路线无障碍、硬急停可用，并由本驱动独占底盘。将 `relativeloco` 拖入空白画布，手动操作不用接线或改配置。点「开启智能控制」。点卡片右上角 ⓘ 可以检查反馈和最近任务。
+2. **移动。** 选 `run`，只填需要的方向，检查其他框没有上次残留值，再点一次「执行」。例如只填 `X_M=0.1`，目标在机身正前方 10 厘米，保持原朝向。受理后不要重复点击，点 ⓘ 核对任务结果，再现场确认位置、朝向和停稳情况。
+3. **停止。** 选 `stop` 并点「执行」，请求取消本卡任务。核对原厂任务和实际停稳情况。断线或提示停稳未确认时禁止重发，现场确认已停止后再次执行 `stop` 复核。软件取消不能代替物理急停。
+
+| 画布参数 | 单位和方向 | 留空 |
+| --- | --- | --- |
+| `X_M` | 米，前正后负 | 0 |
+| `Y_M` | 米，左正右负 | 0 |
+| `YAW_DEG` | 度，相对起始朝向左正右负 | 终点保持起始朝向 |
+
+平面位移合计最多 3 米，转角范围为 −180° 至 180°，三个值全为 0 时拒绝执行。每次执行取新的地图起点，换算为一个携带最终朝向的低速避障任务点。路径和转向时机由原厂规划，负位移不保证倒走。原地转向及终点精度待现场验证。
+
+### 不能移动时
+
+- 查看 ⓘ。硬急停从 `/HES_STATUS` 或原厂 `1002/6` 的 `HES` 读取，至少一路新鲜且没有冲突才可执行。均缺失或过期时，核对 `hard_estop` 和 `native_basic_status` 两张状态卡。未收到反馈不能当成急停已解除。
+- 机器人须已站稳，`/MOTION_INFO` 有新反馈且处于状态 17。起立命令显示 `published` 仅表示已发布。请核对实际姿态、状态码和速度，本卡不自动起立或复位。
+- 卡片默认注册，旧挂载缺少新字段也会注册。显式禁用 `relativeloco.enabled` 并重启驱动后隐藏。仅部署正确识别为 Pro 且启用 `basic_server` 才可运行。地图编号为 0，不自动建图或初始化定位。
+
+### 接入 Agent 和核对结果
+
+有明确移动授权时才将 `decision_core` 的“连接执行器”端口连到本卡。调用 `run` 传入本次的 `x_m`、`y_m`、`yaw_deg`。画布的 `stop` 对应业务动作 `cancel`，与项目生命周期的 `stop` 分开。启动和查看详情都不发运动指令。
+
+`queued` 只表示受理。按 `action_id` 核对 `info.last` 或异步回调。匹配完成回执并连续核验位置、朝向和静止反馈后才返回 `completed` 与 `arrival_verified=true`。位置和朝向误差上限为 0.10 米和 5°，非零位移及转角的误差还各自限制为请求量的一半。任务超时为 90 秒。原厂取消作用于全局，断线或目标归属不明时保留联锁并提示核实。
+
+[原厂急停接口](https://developer.deeprobotics.cn/docs/m20/interfaces/device/estop/) · [定位接口](https://developer.deeprobotics.cn/docs/m20/interfaces/navigation/localization/) · [导航任务接口](https://developer.deeprobotics.cn/docs/m20/interfaces/navigation/task/)
 
 ## 型号边界
 
@@ -70,55 +102,33 @@ Compose 读取宿主机的 `/opt/phanthy-motus/.env`（安装脚本创建，与�
 
 当前合并版本尚待真机回归，Fast DDS 发现、真实状态机、速度方向、选配件存在性、充电及 Pro 导航仍需真机验真。首次联调前请确认系统版本为 V1.1.8、外接主机接入 `10.21.31.x` 或 `10.21.33.x` 网段，并确保没有与 `planner` 或 `charge_manager` 并发发布 `/NAV_CMD`。
 
-## Battery
+<a id="battery"></a>
 
-The read-only `battery` sensor uses `/BATTERY_DATA` (`drdds/msg/BatteryData`)
-in the robot domain and publishes JSON on `/{namespace}/state/battery` in the
-Core domain. Use `query` for the latest sample and `info` for source and stream
-status. Canvas `start` and `stop` control publication. Set
-`battery.enabled: false` to omit the card.
+## 电池状态 `battery`
 
-The card reports SOC and confirmed units per slot (V, A, Ah). Empty slots
-report null SOC. The source timestamp is populated when the vendor sets it.
-Receipt time and freshness use the local wall and monotonic clocks,
-respectively. After three seconds without a frame, the card reports stale
-and clears measurements until a new frame arrives. The stream follows
-the BMS cadence (about 1 Hz). Aggregate SOC and temperature unit are unknown.
-The monitor and topic contract are based on PR #799.
+只读卡从机器人域的 `/BATTERY_DATA` 读取 `drdds/msg/BatteryData`，在 Core 域向 `/{namespace}/state/battery` 发布 JSON。用 `query` 查最新采样、每个电池槽的完整快照和时间戳，用 `info` 查来源和数据流状态。Canvas 的 `start` 和 `stop` 控制发布。配置 `battery.enabled: false` 可隐藏本卡。
 
-Canvas telemetry uses flat `bat1_` and `bat2_` prefixes for vendor slots 0
-and 1. Each exposes state, SOC (%), voltage (V), current (A), remaining and
-nominal capacity (Ah), and cycle count. The stream also includes freshness,
-data quality, SOC/voltage differences and minimum SOC. Field issues appear
-only when present. `query` adds the nested per-slot snapshot, receipt and
-source timestamps; `info` reports the stream status. Other BMS fields
-(production date, balancing, MOS, cell/NTC counts, serial number,
-temperatures) are not decoded.
-Consumers of the former `battery_0_*`/`battery_1_*` stream keys must switch
-to `bat1_*`/`bat2_*` respectively. The output topic and units are unchanged.
+- 厂商槽位 0、1 分别对应画布字段前缀 `bat1_`、`bat2_`。每个槽位提供状态、电量百分比（SOC）、电压（V）、电流（A）、剩余和标称容量（Ah）、循环次数。空槽的 SOC 返回 `null`。
+- 数据流跟随电池管理系统（BMS）的采样频率，约每秒一次。厂商提供源时间戳时才记录该值。接收时刻用本机时钟，数据新鲜度用单调时钟。连续 3 秒没有新帧会标记为 `stale` 并清空测量值，收到新帧后恢复。
+- 同时报告新鲜度、数据质量、两槽电量差和电压差、最低电量。有异常时才列出字段问题。总电量和温度单位尚未确定。未解码生产日期、均衡、MOS、电芯及 NTC 数量、序列号和温度等字段。
+- 监控和话题约定沿用 PR #799。仍使用 `battery_0_*`、`battery_1_*` 的程序需分别改用 `bat1_*`、`bat2_*`，输出话题和单位不变。
 
-## Lights
+<a id="lights"></a>
 
-The standalone `lights` actuator card is registered on both Lynx M20 Standard
-and Pro variants. Because native `basic_server` command `1101/2` always writes
-both lamps together (`{"Front": 0|1, "Back": 0|1}`) and M20 Pro firmware
-provides no verified lamp readback (`1002/5` returns `ErrorCode: 57347`), the
-card exposes two required switch dropdowns directly without an extra `action`
-field:
+## 前后照明灯 `lights`
 
-- `front`: `"off"` or `"on"` (default `"off"`)
-- `rear`: `"off"` or `"on"` (default `"off"`)
+标准版和 Pro 都提供独立照明灯卡。分别为前灯 `front` 和后灯 `rear` 选择 `off`（关，默认）或 `on`（开），再执行。两项都要选，无需另选动作。原厂 `basic_server` 的 `1101/2` 命令总是同时写入两盏灯，使用 `{"Front": 0|1, "Back": 0|1}`。
 
-Responses preserve the native reply, classify `acknowledged` (only on explicit
-zero `ErrorCode`), `rejected`, `unconfirmed` (timeout, transport error, or
-missing result), `invalid_reply`, or `disabled` (when `basic_server.enabled` is
-`false`), and always report `physical_state_confirmed: false`. Card lifecycle
-calls (`start`, `info`, `stop`) return `ready`/`idle` without transmitting lamp
-commands.
+M20 Pro 的 `1002/5` 查询返回 `ErrorCode: 57347`，尚无法可靠读回实际灯态。卡片保留原厂回复，始终报告 `physical_state_confirmed: false`，请现场查看两盏灯。
 
-**Breaking change:** the `device` card no longer exposes or dispatches `lights`,
-`front`, or `rear`, and the switch values changed from booleans to `"off"`/`"on"`.
-A canvas or Solution that switched lamps through `device` fails with
-`Unsupported device action: lights` after upgrading; replace that step with the
-standalone `lights` card. See
-`acceptance/basic-lights.md` for hardware acceptance checks.
+| 返回值 | 含义 |
+| --- | --- |
+| `acknowledged` | 原厂明确返回 `ErrorCode=0` |
+| `rejected` | 原厂拒绝 |
+| `unconfirmed` | 超时、传输异常或缺少结果 |
+| `invalid_reply` | 回复格式无效 |
+| `disabled` | `basic_server.enabled` 为 `false` |
+
+生命周期调用 `start`、`info`、`stop` 返回 `ready` 或 `idle`，不会发送灯光命令。
+
+**旧画布升级**　`device` 卡已移除 `lights`、`front` 和 `rear`。若旧画布或方案出现 `Unsupported device action: lights`，请将原步骤换成独立的 `lights` 卡，并把布尔开关改为 `off` 或 `on`。真机验收步骤见 [照明灯验收说明](acceptance/basic-lights.md)。
