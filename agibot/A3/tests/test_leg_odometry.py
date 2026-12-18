@@ -28,7 +28,8 @@ def _vector(x, y, z):
 def make_msg(vx=0.0, vy=0.0, vz=0.0, wx=0.0, wy=0.0, wz=0.0,
              x=0.0, y=0.0, z=0.0, yaw_deg=0.0, stamp_ms=0,
              frame_id="odom", child_frame_id="base_link"):
-    """One nav_msgs/Odometry-shaped message; `yaw_deg` is the orientation about z."""
+    """One nav_msgs/Odometry-shaped message. `vx`/`vy` are in the odometry frame,
+    as the real node publishes them; `yaw_deg` is the robot's heading in that frame."""
     half = math.radians(yaw_deg) / 2
     stamp = types.SimpleNamespace(sec=int(stamp_ms // 1000),
                                   nanosec=int((stamp_ms % 1000) * 1e6))
@@ -103,6 +104,43 @@ class TestSample:
         pose = stream.sample()["pose"]
         assert (pose["x"], pose["y"], pose["z"]) == (1.25, -0.5, 0.02)
         assert pose["yaw"] == pytest.approx(math.radians(yaw_deg))
+
+    def test_twist_is_rotated_from_the_odometry_frame_by_each_readings_yaw(self, stream):
+        # The node states its twist in the odometry frame. A robot facing +y and
+        # moving along +y, then facing -x and moving along -x, is walking straight
+        # forward both times.
+        stream.collect(make_msg(vx=0.0, vy=0.3, yaw_deg=90))
+        stream.collect(make_msg(vx=-0.3, vy=0.0, yaw_deg=180))
+        sample = stream.sample()
+        assert odom_format.axis(sample, "vx") == pytest.approx(0.3)
+        assert odom_format.axis(sample, "vy") == pytest.approx(0.0)
+        assert sample["vendor"]["twist_odom"] == [-0.3, 0.0, 0.0]
+        assert sample["vendor"]["yaw"] == pytest.approx(math.pi)
+
+    def test_rotation_holds_when_the_heading_crosses_180_degrees(self, stream):
+        # Each reading is rotated by its own yaw, so the ±180° seam in the
+        # reported heading cannot split one straight walk into two directions.
+        for yaw_deg in (179.0, -179.5):
+            stream.collect(make_msg(vx=math.cos(math.radians(yaw_deg)),
+                                    vy=math.sin(math.radians(yaw_deg)), yaw_deg=yaw_deg))
+        sample = stream.sample()
+        assert odom_format.axis(sample, "vx") == pytest.approx(1.0)
+        assert odom_format.axis(sample, "vy") == pytest.approx(0.0)
+
+    def test_measured_forward_walk_reports_forward_not_sideways(self, stream):
+        """The robot measurement of 2026-12-18: a straight walk whose velocity
+        integral in the odometry frame equalled its position change."""
+        yaw_deg = math.degrees(math.atan2(-2.471, -1.221))
+        seconds, readings = 43.7, 419
+        for i in range(readings):
+            walked = i / (readings - 1)
+            stream.collect(make_msg(vx=-1.221 / seconds, vy=-2.471 / seconds, yaw_deg=yaw_deg,
+                                    x=-1.226 * walked, y=-2.469 * walked))
+        sample = stream.sample()
+        assert odom_format.axis(sample, "vx") == pytest.approx(2.756 / seconds, rel=1e-3)
+        assert odom_format.axis(sample, "vy") == pytest.approx(0.0, abs=1e-6)
+        pose = sample["pose"]
+        assert math.hypot(pose["x"], pose["y"]) == pytest.approx(2.756, rel=1e-3)
 
     def test_no_reading_means_no_sample(self, stream):
         assert stream.sample() is None

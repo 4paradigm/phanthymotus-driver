@@ -12,11 +12,16 @@ compensation.
 
 Only vx/vy/wz are declared. They are the axes this leg odometry is used for
 (walking and turning); vz, wx and wy are published as null until they have been
-measured against a known trajectory on the robot. The body frame itself still
-has to be checked the same way: nav_msgs/Odometry states the twist in
-``child_frame_id``, and that this is the A3's body frame with x forward and y
-left is an assumption until a tape-measured walk and a turn in place confirm the
-axis signs (README_dev.md, "Verifying `frame`").
+measured against a known trajectory on the robot.
+
+The node states its twist in the odometry frame, not in ``child_frame_id`` as
+nav_msgs/Odometry prescribes. Measured on the robot (2026-12-18): over one
+straight walk the integral of the twist equalled the change in pose to 5 mm,
+``(-1.22, -2.47)`` m for both. Passed on unchanged, that split a forward walk
+into -1.22 m forward and -2.47 m left. So each reading's twist is rotated by
+that reading's own yaw into the body frame before the window is averaged. That
+this body frame has x forward and y left is still to be confirmed on the robot
+by a strafe and a turn in place (README_dev.md, "Verifying `frame`").
 """
 
 from __future__ import annotations
@@ -40,6 +45,10 @@ MAX_QUAT_NORM_SQ = 1.1
 def _finite(*values) -> bool:
     return all(isinstance(v, (int, float)) and not isinstance(v, bool)
                and math.isfinite(v) for v in values)
+
+
+def _yaw(w, qx, qy, qz, norm_sq) -> float:
+    return math.atan2(2 * (w * qz + qx * qy), norm_sq - 2 * (qy * qy + qz * qz))
 
 
 class LegOdometryStream:
@@ -94,6 +103,12 @@ class LegOdometryStream:
         norm_sq = w * w + qx * qx + qy * qy + qz * qz
         if not MIN_QUAT_NORM_SQ <= norm_sq <= MAX_QUAT_NORM_SQ:
             return False
+        # The twist arrives in the odometry frame; rotate it by the reading's own
+        # yaw so vx/vy describe motion relative to the robot, whichever way it faces.
+        yaw = _yaw(w, qx, qy, qz, norm_sq)
+        cos_yaw, sin_yaw = math.cos(yaw), math.sin(yaw)
+        body_vx = cos_yaw * vx + sin_yaw * vy
+        body_vy = -sin_yaw * vx + cos_yaw * vy
         # Quote the robot's stamp when it is a plausible wall clock close to
         # ours, so a reading delayed in transport keeps its true age; otherwise
         # publish the arrival time. Either way the provenance says which.
@@ -102,8 +117,8 @@ class LegOdometryStream:
         with self._lock:
             # Unmeasured axes stay None: zero would claim the robot measured no
             # vertical motion, roll rate or pitch rate.
-            self._burst.append([vx, vy, None, None, None, wz])
-            self._latest = {"pose": (x, y, z), "q": (w, qx, qy, qz), "norm_sq": norm_sq,
+            self._burst.append([body_vx, body_vy, None, None, None, wz])
+            self._latest = {"pose": (x, y, z), "yaw": yaw, "twist_odom": (vx, vy, wz),
                             "frame_id": header.frame_id,
                             "child_frame_id": msg.child_frame_id,
                             "stamp_ms": stamp_ms, "provenance": provenance}
@@ -120,9 +135,7 @@ class LegOdometryStream:
             latest = self._latest
         if not burst or latest is None:
             return None
-        w, qx, qy, qz = latest["q"]
-        norm_sq = latest["norm_sq"]
-        yaw = math.atan2(2 * (w * qz + qx * qy), norm_sq - 2 * (qy * qy + qz * qz))
+        yaw = latest["yaw"]
         x, y, z = latest["pose"]
         sample = odom_format.build_sample(
             stamp_ms=latest["stamp_ms"],
@@ -134,6 +147,9 @@ class LegOdometryStream:
                     "child_frame_id": latest["child_frame_id"],
                     # How many raw readings the mean came from.
                     "samples": len(burst),
+                    # The node's own twist and the yaw it was rotated by.
+                    "twist_odom": list(latest["twist_odom"]),
+                    "yaw": yaw,
                     **latest["provenance"]})
         with self._lock:
             self._last_sample = sample

@@ -42,10 +42,14 @@ newest pose, so every reading is averaged rather than sampled.
 - Only `vx`/`vy`/`wz` are declared. The node also fills `vz`/`wx`/`wy`; they are
   published as `null` until they have been measured against a known trajectory
   on the robot.
-- `frame: body` assumes the node's `child_frame_id` is the A3 body frame with x
-  forward and y left. **Not yet verified on the robot**: check it with a
-  tape-measured straight walk and a turn in place (README_dev.md "Verifying
-  `frame`") and record the result here.
+- The node publishes its twist in the **odometry frame**, not in
+  `child_frame_id`. Measured on the robot (2026-12-18): over one straight walk
+  the integral of the twist equalled the change in pose to 5 mm, `(-1.22,
+  -2.47)` m for both. The card rotates each reading's twist by that reading's
+  own yaw into the body frame, so `frame: body` describes what it publishes;
+  the node's own values are in `vendor.twist_odom`, with the yaw used in
+  `vendor.yaw`. **Still to confirm on the robot**: that this body frame has x
+  forward and y left, with a strafe and a turn in place.
 - `pose` is dead reckoning from wherever the node started (`pose_drift`:
   `unbounded`), in the node's own frame (`vendor.frame_id`). It is not a map
   pose; `controlled_spatial` is the card for that.
