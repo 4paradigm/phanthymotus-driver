@@ -549,6 +549,31 @@ class TestT800NaviCameraAndOdomContracts(unittest.TestCase):
         self.assertEqual(left.width, 1280)
         self.assertAlmostEqual(left.fx, 680.0)
 
+        fishpoly_text = (
+            "cam_model: FishPoly\n"
+            "cam_0:\n"
+            "        cam_model: FishPoly\n"
+            "        image_width: 640\n"
+            "        image_height: 544\n"
+            "        k2: 4.5588e-02\n"
+            "        k3: 1.10397e-01\n"
+            "        k4: 7.34457e-01\n"
+            "        k5: -1.040845\n"
+            "        A11: 231.654591\n"
+            "        A22: 231.6402425\n"
+            "        u0: 311.6715565\n"
+            "        v0: 263.5159765\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            calib = Path(tmp) / "calib.yaml"
+            calib.write_text(fishpoly_text, encoding="utf-8")
+            fp_left, _ = camera_specs.load_odin2_calibration(calib)
+        self.assertIsNotNone(fp_left)
+        self.assertEqual(fp_left.distortion_model, "fisheye")
+        self.assertEqual(fp_left.width, 640)
+        self.assertEqual(fp_left.height, 544)
+        self.assertAlmostEqual(fp_left.fx, 231.654591)
+
     def test_odom_interface_and_sample_parse_with_common_odom(self):
         from common.odom import build_interface, build_sample, parse_interface
 

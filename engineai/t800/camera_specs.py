@@ -133,7 +133,7 @@ class Intrinsics:
 
 def _normalize_distortion_model(raw: str | None) -> str:
     lowered = str(raw or "").strip().lower()
-    if "fisheye" in lowered or "kannala" in lowered:
+    if "fish" in lowered or "kannala" in lowered:
         return "fisheye"
     if "equidistant" in lowered:
         return "equidistant"
@@ -152,10 +152,10 @@ def _parse_odin2_cam_block(block: dict, *, frame_id: str) -> Intrinsics | None:
         if isinstance(res, (list, tuple)) and len(res) >= 2:
             width, height = res[0], res[1]
 
-    fx = block.get("fx")
-    fy = block.get("fy")
-    cx = block.get("cx")
-    cy = block.get("cy")
+    fx = block.get("fx") if block.get("fx") is not None else block.get("A11")
+    fy = block.get("fy") if block.get("fy") is not None else block.get("A22")
+    cx = block.get("cx") if block.get("cx") is not None else block.get("u0")
+    cy = block.get("cy") if block.get("cy") is not None else block.get("v0")
     if None in (fx, fy, cx, cy):
         intr = block.get("intrinsics")
         if isinstance(intr, (list, tuple)) and len(intr) >= 4:
@@ -167,9 +167,18 @@ def _parse_odin2_cam_block(block: dict, *, frame_id: str) -> Intrinsics | None:
     if None in (width, height, fx, fy, cx, cy):
         return None
 
-    raw_coeffs = block.get("distortion_coeffs") or block.get("D") or block.get("coeffs") or (0.0, 0.0, 0.0, 0.0)
-    coeffs = tuple(float(c) for c in raw_coeffs)
-    model = _normalize_distortion_model(block.get("distortion_model") or block.get("camera_model"))
+    raw_coeffs = block.get("distortion_coeffs") or block.get("D") or block.get("coeffs")
+    if raw_coeffs is not None:
+        coeffs = tuple(float(c) for c in raw_coeffs)
+    elif any(k in block for k in ("k2", "k3", "k4", "k5")):
+        coeffs = tuple(
+            float(block[k]) for k in ("k2", "k3", "k4", "k5", "k6", "k7") if k in block
+        )
+    else:
+        coeffs = (0.0, 0.0, 0.0, 0.0)
+    model = _normalize_distortion_model(
+        block.get("distortion_model") or block.get("camera_model") or block.get("cam_model")
+    )
     return Intrinsics(
         width=int(width),
         height=int(height),
