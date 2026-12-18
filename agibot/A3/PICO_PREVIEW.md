@@ -77,7 +77,7 @@ A3 的[两张卡片](README.md#画布操作)使用 T3D0 双臂跟踪，每臂控
 | Control | 使用 PICO 遥操，观察双臂跟随 | 通过 |
 | Teaching | 录制示教动作，以 2 倍速回放 | 通过 |
 
-同一提交的 [A3 镜像自动化测试](https://github.com/4paradigm/phanthymotus-driver/pull/815#issuecomment-7828473180)通过 656 项。[此前发布的两段视频](https://github.com/4paradigm/phanthymotus-driver/pull/815#issuecomment-7827843665)展示双臂动作，第二段为现场操作员确认的 2 倍回放。视频记录实际动作。下节的速度数据来自另一次独立采样。
+同一提交的 [A3 镜像自动化测试](https://github.com/4paradigm/phanthymotus-driver/pull/815#issuecomment-7828473180)通过 656 项。[此前发布的两段视频](https://github.com/4paradigm/phanthymotus-driver/pull/815#issuecomment-7827843665)展示双臂动作，第二段为现场操作员确认的 2 倍回放。
 
 ### 加速回放的参数与测量
 
@@ -90,8 +90,6 @@ A3 的[两张卡片](README.md#画布操作)使用 T3D0 双臂跟踪，每臂控
 | 发布前参考变化率峰值 | 桥接进程按相邻发布前时间和 14 轴参考位置差计算，取最大绝对值 | 1.95065 |
 | 关节反馈采样峰值 | 取同一输出周期内各有效反馈帧中 14 轴 `velocity` 的最大绝对值 | 1.16483 |
 | 停稳末帧速度 | 取停稳回执末帧的 14 轴最大绝对速度 | 0.03663 |
-
-上述统计仅对应该次轨迹和该版桥接实现。`9c7a715` 的验收记录覆盖操作结果，未采集全程关节速度。规划速度、发布前的指令变化率、关节反馈和停稳末帧分别计量。
 
 ## 离线模拟数据
 
