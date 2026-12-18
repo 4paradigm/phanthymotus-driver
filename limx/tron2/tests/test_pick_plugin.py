@@ -10,13 +10,13 @@ from unittest.mock import AsyncMock, Mock, mock_open, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from pick_place import PickPlacePlugin
 from pick_place.inputs import topic_in
-from pick_place.press_button import PressButtonPlugin
+from pick_place.press import PressPlugin
 
 
 class PickPluginTests(unittest.IsolatedAsyncioTestCase):
     async def test_offline_right_discovery_never_authorizes_motion(self):
         adapter = SimpleNamespace(reader=SimpleNamespace(connected=False), publisher=Mock())
-        for cls in (PickPlacePlugin, PressButtonPlugin):
+        for cls in (PickPlacePlugin, PressPlugin):
             with self.subTest(card=cls.name), patch.object(Path, 'open', mock_open(read_data=b'{"arm":"right"}')):
                 card = cls(adapter)
                 right = topic_in('right', card.require_objects)
@@ -43,7 +43,7 @@ class PickPluginTests(unittest.IsolatedAsyncioTestCase):
             self.assertIs(resolve('right'), depth.camera_meta.return_value)
             return {'arm': 'right'}
 
-        for cls in (PickPlacePlugin, PressButtonPlugin):
+        for cls in (PickPlacePlugin, PressPlugin):
             with self.subTest(card=cls.name), patch('pick_place.load_config', side_effect=load):
                 card = cls(adapter)
                 right, left = (topic_in(side, card.require_objects) for side in ('right', 'left'))
@@ -67,13 +67,13 @@ class PickPluginTests(unittest.IsolatedAsyncioTestCase):
     async def test_endpoint_error_is_logged_only(self):
         detail = 'MoveP residual 6.5 mm / 0.021 rad'
         report = AsyncMock(return_value=True)
-        card = PressButtonPlugin(SimpleNamespace(_report_completion=report))
+        card = PressPlugin(SimpleNamespace(_report_completion=report))
         error = ValueError(detail + '\r\n\tforged' + 'x' * 300)
         motion = SimpleNamespace(press=AsyncMock(side_effect=error), motion_sent=True,
                                  motion_blocked=True, holding_object_possible=False)
         job = card.active = dict(action='press', action_id='press-42', state='admitted', motion=motion,
                                  cancel=asyncio.Event(), binding=({'serial': 'private-device'},))
-        with (patch.object(card, '_check'), patch('pick_place.press_button.plan_press'),
+        with (patch.object(card, '_check'), patch('pick_place.press.plan_press'),
               self.assertLogs('tron2', level='WARNING') as logs):
             await card._run(job, motion, {'_trace_id': 'private-trace'}, {'id': 'obs', 'depth': b'private-image'})
 
@@ -81,12 +81,12 @@ class PickPluginTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(record.exc_info)
         self.assertEqual(record.levelname, 'WARNING')
         self.assertEqual(record.getMessage().split('ValueError: ')[1], (detail + ' forged' + 'x' * 300)[:240])
-        for field in ('press_button', 'press-42', 'pressing', 'ValueError', detail):
+        for field in ('press action_id=press-42', 'pressing', 'ValueError', detail):
             self.assertIn(field, record.getMessage())
         self.assertNotIn('private-', record.getMessage())
         report.assert_awaited_once()
         name, action_id, status, result = report.await_args.args
-        self.assertEqual((name, action_id, status), ('press_button', 'press-42', 'error'))
+        self.assertEqual((name, action_id, status), ('press', 'press-42', 'error'))
         self.assertEqual(result['message'], 'Action interrupted or checks failed; do not retry automatically')
         info = await card.dispatch({'action': 'info'})
         self.assertEqual(info['last_result']['result'], result)
@@ -98,7 +98,7 @@ class PickPluginTests(unittest.IsolatedAsyncioTestCase):
         for timed_out, status, level in ((False, 'cancelled', 'INFO'), (True, 'error', 'WARNING')):
             with self.subTest(timed_out=timed_out):
                 report = AsyncMock(return_value=True)
-                card = PressButtonPlugin(SimpleNamespace(_report_completion=report))
+                card = PressPlugin(SimpleNamespace(_report_completion=report))
                 motion = SimpleNamespace(motion_sent=False, motion_blocked=False, holding_object_possible=False)
                 job = dict(action='observe', action_id='observe-42', state='admitted', cancel=asyncio.Event(),
                            timed_out=timed_out)

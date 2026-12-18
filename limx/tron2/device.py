@@ -24,14 +24,14 @@ from head import HeadCompletion, tool as head_tool, arguments as head_arguments,
 from camera import CameraStream, CAMERA_SOURCES
 from depth_camera import DEPTH_SOURCES, DepthCameraStream, depth_tool
 from pick_place import PickPlacePlugin
-from pick_place.press_button import PressButtonPlugin
+from pick_place.press import PressPlugin
 from gripper import Gripper, tool as gripper_tool, command as gripper_command, MOTION_ACTIONS, recovery_arguments, normalize_arguments, GRIPPER_SIDES, combined_tool, combined_arguments
 
 LOG = logging.getLogger('tron2')
 VERSION = '0.26.0'
 IMAGE_SOURCES = {**CAMERA_SOURCES, **DEPTH_SOURCES}
 ACTUATORS = {'loco_servo_arm', 'loco_leg', 'arm_control', 'move_head', 'gripper', 'pose',
-             'head_visual_follow', 'vision_pick_and_drop', 'press_button', *GRIPPER_SIDES}
+             'head_visual_follow', 'vision_pick_and_drop', 'press', *GRIPPER_SIDES}
 PORT = 15791
 SERVER_NAME = 'LimX TRON2 Sensors and Arm Control'
 TOPICS = {name: '/limx_tron2/' + name for name in
@@ -92,8 +92,8 @@ class Adapter:
                          for name, side in GRIPPER_SIDES.items()}
         self.depth_cameras = {name: DepthCameraStream(name, publish) for name in DEPTH_SOURCES}
         self.pick_place = PickPlacePlugin(self)
-        self.press_button = PressButtonPlugin(self)
-        self.vision_motions = {'vision_pick_and_drop': self.pick_place, 'press_button': self.press_button}
+        self.press = PressPlugin(self)
+        self.vision_motions = {'vision_pick_and_drop': self.pick_place, 'press': self.press}
         self.motion.peers = [*self.grippers.values(), self.head, *self.vision_motions.values()]
         self.head.peers = [*self.grippers.values(), self.motion, *self.vision_motions.values()]
         for owner in self.grippers.values():
@@ -294,8 +294,8 @@ class Adapter:
             tools.append(vision_capture.tool(metadata_properties()))
         if 'vision_pick_and_drop' in self.enabled:
             tools.append(self.pick_place.tool())
-        if 'press_button' in self.enabled:
-            tools.append(self.press_button.tool())
+        if 'press' in self.enabled:
+            tools.append(self.press.tool())
         for name in self.enabled:
             if name not in SENSOR_TOPICS:
                 continue
@@ -379,7 +379,7 @@ class Adapter:
         if name in GRIPPER_SIDES:
             allowed |= {'opening_mm', 'opening', 'speed', 'force'}
         # Vision tools validate their own action-specific fields.
-        if not isinstance(args, dict) or (name not in ('vision_pick_and_drop', 'press_button', 'vision_capture')
+        if not isinstance(args, dict) or (name not in ('vision_pick_and_drop', 'press', 'vision_capture')
                                           and set(args) - allowed):
             raise ValueError('Only action and Core instance_id/_trace_id metadata are accepted')
         # Core injects both fields after the model has selected a tool. Accept
@@ -413,7 +413,7 @@ class Adapter:
                 if form_number(args.get('vy'),'vy',0)!=0:raise ValueError('Lateral travel is not supported; remove the legacy vy field or set it to 0')
                 return {'status':'validated','duration':value,**{k:form_number(args.get(k),k,0) for k in ('vx','vyaw')}}
             return {'status':'validated'}
-        if name in ('head_visual_follow', 'vision_pick_and_drop', 'press_button'):
+        if name in ('head_visual_follow', 'vision_pick_and_drop', 'press'):
             if name not in self.enabled:
                 raise ValueError('Unknown tool')
             return {'status':'validated','motion_sent':False}
@@ -610,7 +610,7 @@ class Adapter:
         data = self.call(name, args)
         if name == 'vision_capture':
             return await self.vision_capture.dispatch(data)
-        if name in ('vision_pick_and_drop', 'press_button'):
+        if name in ('vision_pick_and_drop', 'press'):
             return await self.vision_motions[name].dispatch(args)
         if name == 'loco_leg':
             if args.get('action') == 'stop':
@@ -620,7 +620,7 @@ class Adapter:
             action = args.get('action', 'info')
             if action in ('info', 'start'):
                 return data
-            if ('vision_pick_and_drop' in self.enabled or 'press_button' in self.enabled) and any(
+            if ('vision_pick_and_drop' in self.enabled or 'press' in self.enabled) and any(
                     peer.active is not None or peer.closed for peer in self.vision_motions.values()):
                 raise ValueError('Vision motion owns the robot or requires operator recovery')
             if action in ('stand_down', 'sit_down'):

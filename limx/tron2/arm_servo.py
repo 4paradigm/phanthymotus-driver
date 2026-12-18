@@ -153,9 +153,9 @@ class ArmServoPlugin:
         pick = getattr(self.adapter, 'pick_place', None)
         if pick is not None and (pick.active is not None or pick.closed):
             raise ValueError('视觉抓放占用控制权，禁止流式输出')
-        press = getattr(self.adapter, 'press_button', None)
+        press = getattr(self.adapter, 'press', None)
         if press is not None and (press.active is not None or press.closed):
-            raise ValueError('视觉按键占用控制权，禁止流式输出')
+            raise ValueError('视觉按压占用控制权，禁止流式输出')
         for owner in getattr(self.adapter, 'grippers', {}).values():
             if owner.active or owner.recovering or owner.pose_step or owner.waiting:
                 raise ValueError('夹爪动作正在占用控制权')

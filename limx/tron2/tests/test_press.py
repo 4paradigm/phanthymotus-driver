@@ -1,4 +1,4 @@
-"""Offline press_button: real geometry, inputs, Adapter and motion; no ROS or sockets."""
+"""Offline press: real geometry, inputs, Adapter and motion; no ROS or sockets."""
 import asyncio
 import io
 import json
@@ -20,7 +20,7 @@ from test_pick_inputs import FakeBus, image, jpeg, Z
 from test_pick_motion import CLAW, MOVE, fake_robot
 from test_sensors import settings
 
-PRESS, PICK = 'press_button', 'vision_pick_and_drop'
+PRESS, PICK = 'press', 'vision_pick_and_drop'
 POINT = dict(point_x=0., point_y=0.)
 OBSERVE = dict(action='observe', confirm_motion=True)
 REQUEST = dict(action='press', confirm_motion=True, **POINT)
@@ -90,7 +90,7 @@ class PressGeometry(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, '^Press depth reaches calibrated table surface$'):
             plan_press(args, obs, cfg)
 
-    def test_five_mm_remote_and_overhang(self):
+    def test_five_mm_target_and_overhang(self):
         cfg, obs = dict(profile(), press_offset_m=.02), observation()
         obs['aligned_depth'].fill(.345)
         steps = plan_press(dict(POINT, point_x=.25), obs, cfg)
@@ -252,7 +252,7 @@ class PressDriver(unittest.IsolatedAsyncioTestCase):
         a.publisher = Bus()
         depth = a.depth_cameras['camera_left_depth']
         depth.meta = bridge_meta(cfg)
-        self.addAsyncCleanup(a.press_button.close)
+        self.addAsyncCleanup(a.press.close)
         self.addAsyncCleanup(a.pick_place.close)
         await a.execute_tool(PRESS, dict(action='start', input_topics=TOPICS))
         data = zlib.compress(b'\x59\x01' * (640 * 480))  # 345 mm: 5 mm above table
@@ -270,7 +270,7 @@ class PressDriver(unittest.IsolatedAsyncioTestCase):
         count = self.post.call_count
         accepted = await self.a.execute_tool(name, args)
         self.assertEqual(accepted['state'], 'running', accepted)
-        owner = self.a.press_button if name == PRESS else self.a.pick_place
+        owner = self.a.press if name == PRESS else self.a.pick_place
         await asyncio.wait_for(owner.task, 8)
         self.assertEqual(self.post.call_count, count + 1)
         acp = self.post.call_args.kwargs['json']
@@ -286,7 +286,7 @@ class PressDriver(unittest.IsolatedAsyncioTestCase):
         info = await call(PRESS, {'action': 'info'})
         self.assertEqual(info['config_overrides'], applied['config'])
         self.assertEqual(info['config']['press_offset_m'], .024)
-        self.assertEqual(set(info['config']), set(self.a.press_button.config_fields))
+        self.assertEqual(set(info['config']), set(self.a.press.config_fields))
         pick = await call(PICK, {'action': 'info'})
         self.assertEqual(pick['config_overrides'], {})
         self.assertEqual(pick['config']['speed'], profile()['speed'])
@@ -313,7 +313,7 @@ class PressDriver(unittest.IsolatedAsyncioTestCase):
 
     async def test_skewed_observe_and_camera_jitter_after_press_admission(self):
         self.timer.cancel()
-        card = self.a.press_button
+        card = self.a.press
         snapshot = card.inputs.snapshot
 
         async def staggered(after, cancel):
@@ -375,7 +375,7 @@ class PressDriver(unittest.IsolatedAsyncioTestCase):
         commands = len(self.reader.commands)
         wrong = await self.a.execute_tool(PRESS, dict(REQUEST, observation_id='other'))
         self.assertEqual(wrong['code'], 'OBSERVATION_MISMATCH')
-        self.a.press_button.observation['expires'] = time.monotonic() - 1
+        self.a.press.observation['expires'] = time.monotonic() - 1
         self.assertEqual((await self.a.execute_tool(PRESS, REQUEST))['code'], 'OBSERVATION_REQUIRED')
         self.assertEqual(len(self.reader.commands), commands)
         await self.run_job(OBSERVE)
@@ -442,7 +442,7 @@ class PressDriver(unittest.IsolatedAsyncioTestCase):
 
     async def test_long_press_sent_once_at_limited_speed(self):
         await self.run_job(OBSERVE)
-        self.a.press_button.observation['aligned_depth'].fill(.338)  # 12 mm above table
+        self.a.press.observation['aligned_depth'].fill(.338)  # 12 mm above table
 
         def lag(title, reply):
             if title == MOVE and self.ws.pos[2] <= -.429:
@@ -471,12 +471,12 @@ class PressDriver(unittest.IsolatedAsyncioTestCase):
             dict(steps)['pre_contact'][2] = -.423  # 26 mm to the nominal press.
             return steps
 
-        with patch('pick_place.press_button.plan_press', side_effect=extended):
+        with patch('pick_place.press.plan_press', side_effect=extended):
             result = await self.run_job(REQUEST, 'error')
         moves = [m['data']['pos'][2] for m in self.reader.commands if m['title'] == MOVE]
         self.assertAlmostEqual(min(moves), -.423)
         self.assertFalse(result['motion_blocked'] or result['recovery_required'])
-        self.assertIsNone(self.a.press_button.active)
+        self.assertIsNone(self.a.press.active)
 
     async def test_press_caps_pre_contact_bias_and_checks_unbiased_goal(self):
         await self.run_job(OBSERVE)
@@ -499,7 +499,7 @@ class PressDriver(unittest.IsolatedAsyncioTestCase):
         self.assertAlmostEqual(stroke[0], .425)
         self.assertAlmostEqual(stroke[2], -.449)
         self.assertTrue(result['motion_blocked'] and result['recovery_required'])
-        self.assertTrue(self.a.press_button.blocked)
+        self.assertTrue(self.a.press.blocked)
 
     async def _check_rigid_press(self, dz, *, pre_lag=0., dx=.002, blocked=False):
         await self.run_job(OBSERVE)
@@ -528,8 +528,8 @@ class PressDriver(unittest.IsolatedAsyncioTestCase):
         expected = [-.395, -.437, -.451]  # Approach, pre-contact, single nominal 14 mm press.
         if blocked:
             self.assertTrue(result['motion_blocked'] and result['recovery_required'])
-            self.assertTrue(self.a.press_button.blocked)
-            self.assertIsNotNone(self.a.press_button.active)
+            self.assertTrue(self.a.press.blocked)
+            self.assertIsNotNone(self.a.press.active)
             self.assertFalse(held)
         else:
             self.assertTrue(result['press_motion_completed'] and result['return_completed'])
@@ -573,10 +573,10 @@ class PressDriver(unittest.IsolatedAsyncioTestCase):
             callbacks = self.post.call_count
             unconfirmed = await self.a.execute_tool(PRESS, dict(action='recover'))
             self.assertEqual(unconfirmed['code'], 'CONFIRMATION_REQUIRED')
-            self.assertIsNotNone(self.a.press_button.active)
+            self.assertIsNotNone(self.a.press.active)
             recovered = await self.a.execute_tool(PRESS, dict(action='recover', confirm_recovery=True))
             self.assertTrue(recovered['ok'], recovered)
-            self.assertIsNone(self.a.press_button.active)
+            self.assertIsNone(self.a.press.active)
             self.assertEqual(count, [len(self.reader.commands)])
             self.assertEqual(callbacks, self.post.call_count)
             self.assertNotIn(CLAW, [m['title'] for m in self.reader.commands])
@@ -586,7 +586,7 @@ class PressDriver(unittest.IsolatedAsyncioTestCase):
         await self.a.execute_tool(PICK, dict(action='start', input_topics=list(ip.TOPICS)))
         await self.run_job(OBSERVE)
         await self.run_job(OBSERVE, name=PICK)
-        self.assertIsNone(self.a.press_button.observation)
+        self.assertIsNone(self.a.press.observation)
 
         def empty(title, reply):
             if title == CLAW:
@@ -607,7 +607,7 @@ class PressDriver(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((await a.execute_tool(PRESS, OBSERVE))['state'], 'error')
         with patch.object(a.walk, 'task', asyncio.current_task()):
             self.assertEqual((await a.execute_tool(PRESS, OBSERVE))['state'], 'error')
-        with patch.object(a.press_button, 'active', {}):
+        with patch.object(a.press, 'active', {}):
             self.assertEqual((await a.execute_tool(PICK, OBSERVE))['state'], 'error')
             for tool, args in [('arm_control', dict(action='move', joint=[0.]*14)),
                                ('move_head', dict(pitch_deg=0, yaw_deg=0)),

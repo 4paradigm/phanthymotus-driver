@@ -29,7 +29,7 @@ ENV ROS_DOMAIN_ID=42
 ENV RMW_IMPLEMENTATION=rmw_fastrtps_cpp
 ENV ROS_LOG_DIR=/tmp/ros-log
 # Import from the actual /work image layout; no robot or DDS participant is opened.
-RUN /bin/bash -c "source /opt/ros/humble/setup.bash && python3 -c 'import main, device, vendor, state, ros2, rclpy; import head_follow.engine, head_follow.runtime; import vision_capture, PIL.Image, depth_camera, pick_place.geometry, pick_place.inputs, pick_place.motion, pick_place.press_button; from std_msgs.msg import String; from sensor_msgs.msg import CompressedImage'"
+RUN /bin/bash -c "source /opt/ros/humble/setup.bash && python3 -c 'import main, device, vendor, state, ros2, rclpy; import head_follow.engine, head_follow.runtime; import vision_capture, PIL.Image, depth_camera, pick_place.geometry, pick_place.inputs, pick_place.motion, pick_place.press; from std_msgs.msg import String; from sensor_msgs.msg import CompressedImage'"
 EXPOSE 15791
 STOPSIGNAL SIGTERM
 CMD ["/bin/bash", "-c", "source /opt/ros/humble/setup.bash && exec python3 /work/main.py"]

@@ -72,7 +72,7 @@ def _near(a, b, metres=.003, radians=.025):
 
 
 def _press_contact(tcp, goal, start_z):
-    # A rigid button can stop the TCP above the virtual target, but it must have descended.
+    # A rigid surface can stop the TCP above the virtual target, but it must have descended.
     return (tcp[2] < start_z - .001
             and goal[2] - .006 - 1e-12 <= tcp[2] <= goal[2] + .020 + 1e-12
             and math.dist(tcp[:2], goal[:2]) <= .010 + 1e-12
@@ -419,7 +419,7 @@ class Motion:
         await self.verify_observation_closed(observation)
         self.peer_q = observation['q'][self._peer_slice]
         with self.reader.pose_feedback():
-            with self.reader.pose_servo({'motion_tool': 'press_button'}) as token:
+            with self.reader.pose_servo({'motion_tool': 'press'}) as token:
                 self.token = token
                 pre_contact_bias = None
                 try:
@@ -441,7 +441,7 @@ class Motion:
                 finally:
                     self.token = None
                     if self.contact_possible:
-                        # Stationary feedback cannot prove that the tool is clear of the button.
+                        # Stationary feedback cannot prove that the tool is clear of the target.
                         self.motion_blocked = True
                         self.clean_cancel = False
             await self._joint(self.target)

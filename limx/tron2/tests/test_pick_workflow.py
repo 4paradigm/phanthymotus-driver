@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import pick_place as pick
-from pick_place.press_button import PressButtonPlugin
+from pick_place.press import PressPlugin
 from test_pick_geometry import profile
 
 RECOVER = dict(action='recover', confirm_recovery=True)
@@ -135,7 +135,7 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
     async def test_config_is_instance_only_and_not_a_model_action(self):
         common = {'observation_q', 'table_z_m', 'table_z_min_m', 'speed', 'force'}
         for card, extra in [(self.card, {'grasp_offset_m', 'approach_m', 'lift_m', 'open_mm', 'close_mm'}),
-                            (PressButtonPlugin(self.adapter), {'press_offset_m', 'press_close_mm'})]:
+                            (PressPlugin(self.adapter), {'press_offset_m', 'press_close_mm'})]:
             tool = card.tool()
             schema, action = tool['configSchema'], tool['inputSchema']
             self.assertEqual(schema['type'], 'object')

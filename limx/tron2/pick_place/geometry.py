@@ -476,7 +476,7 @@ def plan_press(args, observation, cfg) -> list:
     # Allow local slope and depth noise around the nominal table; _path still enforces the TCP floor.
     height = button[2] - cfg['table_z_m']
     if not -.010 - 1e-12 <= height <= .25 + 1e-12:
-        raise ValueError('Button height outside the calibrated range')
+        raise ValueError('Press target height outside the calibrated range')
     if height - depth_mm / 1000 < -.010 - 1e-12:
         raise ValueError('Press depth reaches calibrated table surface')
     contact = button + [0, 0, cfg.get('press_offset_m', cfg['grasp_offset_m'])]
