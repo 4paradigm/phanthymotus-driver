@@ -119,6 +119,56 @@ with all Linux capabilities dropped and `no-new-privileges`. It grants no host
 the CAN interface on the host before starting the driver. The standard fragment
 keeps camera permission at 0 and needs no camera node to exist.
 
+### Recover joint feedback after a restart
+
+Choose the mode used by the deployed PiPER image. Identify the USB adapter
+wired to this arm before running either command. Both modes leave the driver
+image, device permissions and motion configuration as supplied by the site.
+
+**Host SocketCAN.** Use this mode when a `gs_usb` interface exists on the host
+but remains DOWN after boot. Use the same interface name in the PiPER driver's
+`can_interface` setting (or `PIPER_CAN_INTERFACE` override). Run on the Linux
+host with the arm idle. This mode requires Python 3.9+, iproute2, systemd and udev.
+
+```bash
+ip -details link show type can
+sudo python3 agilex/piper/deploy/configure_feedback.py socketcan can1
+ip -details link show dev can1
+journalctl -b -u phanthy-piper-can1.service --no-pager
+```
+
+The systemd hook matches the selected interface and its USB serial at startup
+and on device add, then brings a down link up at 1,000,000 bit/s. If the kernel
+assigns a different interface name, update the driver selection and reinstall
+the hook for that name. An active link with conflicting settings or a bus-off
+state is reported and left alone.
+
+**Linux USB direct.** Use this mode with an image that implements
+`PIPER_USB_CAN_SERIAL`. A planner's per-action adapter selection does not
+configure the adapter used by `joints` and Arm control. Select the wired
+candleLight adapter by its host USB topology port. The example port is a
+placeholder.
+
+```bash
+python3 agilex/piper/deploy/configure_feedback.py usb-direct 1-2.3 \
+  --output piper-usb-joints.json
+docker compose -p "$piper_project" -f "$piper_compose" -f piper-usb-joints.json \
+  up -d --no-deps --pull never agilex-piper
+```
+
+Use the existing Compose project and all of its current Compose files, then
+append this override. Keep the override with the site deployment and include
+it on later recreations. It sets the selected USB serial and clears the
+conflicting SocketCAN override. The script rejects missing and duplicate
+serials. An invalid selection leaves an existing override intact.
+
+For verification, keep the arm still and confirm the canvas `joints` stream
+delivers successive timestamps with six joint values per frame. Repeat the
+check after a planned host restart to verify persistence. For SocketCAN, also
+confirm that the selected link is UP at 1,000,000 bit/s.
+
+### Optional color camera
+
 For camera-enabled deployments, merge `deploy/camera.compose.yml` into the site's
 Compose configuration and set `PIPER_CAMERA_DEVICE` to the explicitly bound color
 V4L2 path, matching `camera.device` in the driver configuration. For example,
