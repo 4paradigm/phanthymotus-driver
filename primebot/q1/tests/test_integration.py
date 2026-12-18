@@ -10,6 +10,33 @@ Q1 = Path(__file__).resolve().parents[1]
 
 
 class IntegratedEntryContract(unittest.TestCase):
+    def test_dockerfile_copies_all_local_modules_reachable_from_main(self):
+        dockerfile = (Q1 / "Dockerfile").read_text(encoding="utf-8")
+        copied = set()
+        for line in dockerfile.replace("\\\n", " ").splitlines():
+            fields = line.split()
+            if fields and fields[0].upper() == "COPY" and fields[-1] == "primebot/q1/":
+                copied.update(Path(src).name for src in fields[1:-1])
+
+        local = {path.stem: path for path in Q1.glob("*.py")}
+        pending = {"main"}
+        visited = set()
+        while pending:
+            module = pending.pop()
+            visited.add(module)
+            tree = ast.parse(local[module].read_text(encoding="utf-8"), filename=str(local[module]))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    names = [alias.name for alias in node.names]
+                elif isinstance(node, ast.ImportFrom):
+                    names = [node.module]
+                else:
+                    continue
+                pending.update(name for name in names if name in local and name not in visited)
+
+        missing = {local[name].name for name in visited} - copied
+        self.assertFalse(missing, f"Dockerfile COPY missing: {', '.join(sorted(missing))}")
+
     def build(self, path, function_name):
         tree = ast.parse(path.read_text())
         function = next(n for n in tree.body

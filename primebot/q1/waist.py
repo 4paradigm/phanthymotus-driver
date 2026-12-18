@@ -21,6 +21,8 @@ UPPER_JOINTS = tuple(JOINT_NAMES[12:])
 # Software limits inside the SDK's ±90° yaw and ±15° roll. Roll overshoots under
 # gravity (5° commanded measured 7.5° on the robot), so it stays at ±5° until a
 # larger roll has been measured.
+# waist_targets and card_angles both multiply by the direction sign in field 5.
+# Set the sign for each new joint to avoid reversing its direction.
 WAIST = {
     # Positive is the robot's left for both. Observed on the robot: +waist_yaw_joint
     # turns left but +waist_roll_joint leans right, so roll is sent negated.

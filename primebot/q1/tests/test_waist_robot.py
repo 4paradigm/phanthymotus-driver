@@ -302,6 +302,34 @@ class WaistRobotTest(unittest.TestCase):
             for name in waist.UPPER_JOINTS:
                 self.assertAlmostEqual(frame[name], STAND[name])
 
+    def test_entry_not_confirmed_gives_up_after_two_seconds(self):
+        self.robot.destroy_service(self.set_mode_service)
+
+        def accept_without_entry(req, res):
+            action = req.command.action_desc
+            self.mode_requests.append(action)
+            if action != CUSTOM:
+                self.mode = action
+            res.response.state.value = CommonState.SUCCESS
+            return res
+
+        self.robot.create_service(SetMcAction, "/aimdk_5Fmsgs/srv/SetMcAction", accept_without_entry)
+        began = time.monotonic()
+        reply = self.call("turn", yaw_deg=10)
+        result = self.expect(reply, "failed")
+        elapsed = time.monotonic() - began
+        self.assertIn("超时", result["message"])
+        self.assertLess(elapsed, 4)
+        self.assertGreater(elapsed, 1.5)
+        self.assertEqual(self.mode_requests, [WALK, CUSTOM])
+        self.assertEqual(self.mode, WALK)
+        frames = self.frames()
+        self.assertTrue(frames)
+        for mode, frame, _ in frames:
+            self.assertEqual(mode, WALK)
+            for name in waist.UPPER_JOINTS:
+                self.assertAlmostEqual(frame[name], STAND[name])
+
     def test_shutdown_mid_turn_returns_and_leaves_custom_upper_in_time(self):
         self.call("turn", yaw_deg=-40, duration_s=10, hold_s=5)
         self.wait(lambda: self.call("status")["state"] == "turning")

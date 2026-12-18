@@ -349,7 +349,9 @@ and run `turn` for one bounded excursion:
 While still in `BIPED_WALK_RUN`, the card reads the ten joints from `/aima/hal/joint/state`
 as the start pose and waits up to 1 s for the MC to subscribe to the command topic. It then
 requests `BIPED_CUSTOM_UPPER` with frames holding that pose already streaming (the MC ignores
-them until it enters the mode), so the arms are commanded from the first moment. It eases the waist to the target
+them until it enters the mode), so the arms are commanded from the first moment. If the MC
+does not report `BIPED_CUSTOM_UPPER` within 2 s, the card reports `error` and switches back
+to `BIPED_WALK_RUN`. On successful entry, it eases the waist to the target
 at 100 Hz (stiffness 20, damping 3, as in the SDK example), holds, eases back to the start
 pose and switches back to `BIPED_WALK_RUN`. Only then is the action `completed`. The result
 reports `target_yaw_deg`, `target_roll_deg`, `transition_s`, `transition_completed` (the
@@ -362,10 +364,22 @@ The card shares the locomotion worker, so a turn is refused while `loco`,
 `loco_relative_move`, a preset or an `action_recording` session is running, and the reverse. It declares `x-resource`
 `base`, `waist`, `arm_l` and `arm_r`, and binds `on_interrupt_motion` / `on_interrupt_all`
 to `stop_move`, which ends the hold early and eases back before leaving the mode; a stopped
-turn reports `cancelled`. If the robot falls, is lifted, the MC state goes stale or another
-controller switches the mode away, the card stops moving the waist (within 0.1 s of the last MC
-state, which arrives at 50 Hz), holds the pose while it asks for `BIPED_WALK_RUN`, stops
-publishing and reports `error` without trying to take the mode back. With no complete joint state, or no subscriber on the
+turn reports `cancelled`.
+
+- If the robot falls, is lifted or another controller changes the mode, the card stops
+  turning the waist within 0.1 s (MC state arrives at 50 Hz). It sends at most one more
+  frame, stops publishing and reports `error`. It sends no `SetMcAction`, so the robot
+  stays in `BIPED_CUSTOM_UPPER` or in the mode the other controller selected.
+- If the MC state goes stale, the card stops turning the waist. While the last sample is
+  less than 0.5 s old, the card streams hold frames and requests `BIPED_WALK_RUN` once.
+  It cannot confirm the mode switch until updates resume. If the sample reaches 0.5 s
+  without an update, the card stops publishing and reports `error`.
+
+To recover, use the remote control to switch to `BIPED_WALK_RUN` or the MC's damping or
+standing mode. Check that the robot is standing steadily before sending another command.
+The card does not try to take the mode back on its own.
+
+With no complete joint state, or no subscriber on the
 command topic, it sends no joint command and never leaves `BIPED_WALK_RUN`. If the driver
 shuts down mid-turn, the card stops the turn, eases back at the speed cap (at most 2.8 s) and
 waits at most 3 s for `BIPED_WALK_RUN`, inside the 7 s the vendor link allows its child.

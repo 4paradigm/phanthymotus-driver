@@ -17,6 +17,9 @@ SOURCE = "phanthymotus_q1"
 WALK = "BIPED_WALK_RUN"
 WALK_ACTION = 1002
 SHUTDOWN_WAIT_S = 3  # longest wait for a mode switch once the driver is closing
+# On the robot the MC reports BIPED_CUSTOM_UPPER 12–14 ms after the request.
+# Until then the MC ignores hold frames and stop_move cannot interrupt the wait.
+ENTRY_WAIT_S = 2
 # Stationary biped modes with a direct SDK transition to WALK.
 STANDING_MODES = {"BIPED_STAND_DEFAULT", "BIPED_WHOLE_BODY_CTRL", "BIPED_CUSTOM_UPPER",
                   "BIPED_WALK_RUN_DEFAULT", "BIPED_BLIND_TERRAIN", "BIPED_RUN"}
@@ -353,7 +356,7 @@ class MotionController:
             stream["pose"] = start
             requested = True
             # Not cancellable once requested: a stop still leaves through the return path below.
-            self.switch_mode(*waist.CUSTOM_UPPER, (WALK,), keep=keep)
+            self.switch_mode(*waist.CUSTOM_UPPER, (WALK,), keep=keep, timeout=ENTRY_WAIT_S)
             target = {**start, **waist.waist_targets(args)}
             span = waist.transition_time(start, target, args["duration_s"])
             with self.lock:
@@ -396,7 +399,7 @@ class MotionController:
                 self.node.destroy_subscription(feed)
                 self.node.destroy_publisher(publisher)
 
-    def switch_mode(self, desc, value, origins, *, keep=None):
+    def switch_mode(self, desc, value, origins, *, keep=None, timeout=15):
         """Request one SDK transition and wait until both telemetry and GetMcAction confirm it.
 
         Not cancellable: a stop during a turn still has to leave through this path. On
@@ -421,7 +424,7 @@ class MotionController:
                 rpc = self.read_mode()
                 if rpc.action_desc == desc and rpc.status.value == McActionStatus.RUNNING:
                     return
-            limit = SHUTDOWN_WAIT_S if self.closing.is_set() else 15
+            limit = min(timeout, SHUTDOWN_WAIT_S) if self.closing.is_set() else timeout
             if time.monotonic() - started >= limit:
                 raise RuntimeError(f"等待 {desc} 就绪超时，请确认机器人状态")
             time.sleep(1 / waist.RATE_HZ)
