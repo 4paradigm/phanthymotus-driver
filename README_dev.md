@@ -1548,6 +1548,8 @@ Each hook entry maps a `hook_id` to an action + params that will be called direc
 
 | Hook ID | Fired When | Typical Binding |
 |---------|-----------|-----------------|
+| `on_speaking` | Opt-in AV speech dispatch, not playback completion | Screen only, never motion |
+| `on_idle` | Turn or tracked speech ends | Reset screen |
 | `on_hearing` | ASR detects voice activity | LED blink / pause TTS |
 | `on_kws_wakeup` | Wake word detected | LED solid / chime |
 | `on_thinking` | LLM turn starts | LED breathe animation |
@@ -2486,3 +2488,38 @@ Checklist before you call it done:
 - [ ] the spec module is listed in the bundle's Dockerfile `COPY` lines
       (`tests/test_dockerfile_copies.py` checks this)
 - [ ] a unit test calls `parse()` on every declaration the driver can emit
+
+## Microphone playback level (`motus.playback_level/1`)
+
+An optional, off-by-default `data/json` contract produced by the Q1 microphone
+card (`primebot/q1/mic.py`, enabled with `mic.publish_playback_level: true`).
+It is the only AV data/json contract this driver owns. The matching
+speaker-visibility contract (`motus.visible_speaker/1`) is produced *and*
+consumed entirely inside phanthymotus/perception (`avspeaker` → `asr`); it is
+specified in that repo (`perception/plugins/avspeaker/README.md`,
+4paradigm/phanthymotus#521) and deliberately not documented here, because no
+driver emits or reads it.
+
+Both contracts use std_msgs/String JSON and synchronized Unix seconds (ROS
+system clock). `motus.playback_level/1` carries schema, timestamp, unit `s16`
+and rms_s16 (0–32768 inclusive, combined RMS of the two loopback channels of
+one Q1 block of 512 frames, no gain). The timestamp is the paired PCM header
+time. The receiver accepts an omitted unit as s16 for earlier producers.
+
+**Calibrate the channel mapping on a real Q1 before enabling — this check is
+not optional.** The loopback indices inherit the SDK `record_audio.py`
+convention and are uncalibrated, and the consumer's initial threshold (50) is
+below ordinary speech energy. If channels 0/1 turn out to be microphone
+channels instead of speaker loopback, the driver reports `playback` whenever a
+person talks and the dialogue loop treats human speech as the robot's own
+output — nothing in the driver can catch that. Play a known tone and read the
+published `rms_s16` for channels 0/1 vs 4/5; only then set
+`publish_playback_level: true`.
+
+**Clock desync silently disables the consumer, not just telemetry.** The
+Perception side rejects any timestamp outside `0 <= now - stamp <= 0.3` s and
+treats an empty level stream as "no reference available", so an unsynchronized
+driver/perception clock pair stops visible-speaker events entirely. The
+symptom (no `/perception/avspeaker/events` at all) looks like a perception
+fault; keep the hosts clock-synced (chrony/NTP) when they are separate
+machines.

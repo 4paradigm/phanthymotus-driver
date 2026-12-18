@@ -4,3 +4,5 @@ ros_namespace: primebot_q1
 ros:
   robot_domain_id: 0
   core_domain_id: 42
+expression:
+  lifecycle_hooks: false

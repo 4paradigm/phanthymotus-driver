@@ -445,6 +445,30 @@ Speak into the onboard microphone and confirm that `asr` transcribes the utteran
 Stop the card and check that `info` reports `idle`. Card registration alone does not
 start the microphone.
 
+Set `mic.publish_playback_level: true` (as a YAML boolean, not a quoted `"true"` string) to append a `data/json` output at
+`/<namespace>/mic/playback_level` whose `topic_out` entry declares `"schema": "motus.playback_level/1"`. Each 512-sample block carries
+`{"schema":"motus.playback_level/1","timestamp":...,"unit":"s16","rms_s16":...}`
+with the same ROS-clock timestamp as the associated PCM block and RMS over both hardware loopback channels
+in signed 16-bit sample units. The first PCM port is unchanged. This optional
+sensor output contains no playback audio and makes no speech or motion decisions.
+
+The matching [Perception consumer and tests](https://github.com/4paradigm/phanthymotus/pull/521)
+use raw S16 counts (0 through 32768 inclusive), not dB or normalized amplitudes.
+Merge the driver first with this option off. Once the consumer is deployed,
+enable the port and wire it to the optional JSON input of `avspeaker` alongside
+JPEG and mono PCM. Enabling this output alone does not suppress playback.
+The loopback channel indices (0 and 1) inherit the SDK `record_audio.py` convention;
+the resulting RMS scale and the consumer's initial threshold (50) have not yet been
+calibrated on a physical Q1. **Calibration on a real Q1 is required before enabling
+`publish_playback_level`, not optional**: play a known tone and compare the published
+`rms_s16` for channels 0/1 against 4/5 — if 0/1 are microphone channels rather than
+speaker loopback, the consumer will treat human speech as the robot's own playback,
+and nothing in the driver can catch that. The consumer's 300 ms freshness check
+compares Unix wall clocks and rejects everything outside the window, so an
+unsynchronized driver/Perception host pair stops visible-speaker events entirely
+(it looks like a Perception fault, not a clock problem); keep the hosts clock-synced
+when deployed on separate machines.
+
 ## Native speech with `tts`
 
 Add **PrimeBot Q1 Explorer Bundle → tts**. The card uses the Q1 vendor DDS link.
@@ -534,3 +558,20 @@ The Dockerfile reuses the same generated vendor message workspace for all cards 
 Building this branch does not update any running robot container.
 
 The Dockerfile keeps upstream's `ros-base:latest` reference and adds no new base image or ROS 2 package dependency for joints.
+
+### Optional screen feedback
+
+Set `expression.lifecycle_hooks: true` to opt in to screen-only feedback (default off).
+Use `config.yaml` for the integrated bundle or `deploy/config.jetson.yaml` for
+the standalone Jetson entry. Use a YAML boolean, not a quoted string.
+Agent Core registers `x-hooks` at device registration keyed by the stable `mcp_id`
+and does not unregister them when a driver restarts; once this flag has been enabled,
+turning it back to `false` requires restarting Agent Core as well to clear the registered
+bindings.
+Wake and hearing display listening, thinking and speaking use the corresponding
+screen states, idle resets the face and errors display confused. Speaking signals
+dispatch, not confirmed playback. Deferring `on_idle` until active speech finishes
+requires `phanthymotus#521`; enabling this flag against an older Agent Core may reset
+the face to `calm` while speech is still playing. No TTS hook starts or stops body motion.
+Manual speak_a/b/c still require per-action confirmation and may leave the robot
+in whole-body control. The next walk must prepare walking mode.
