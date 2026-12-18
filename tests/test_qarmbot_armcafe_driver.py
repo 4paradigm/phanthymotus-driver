@@ -2505,3 +2505,96 @@ def test_info_surfaces_acp_readiness(tmp_path, monkeypatch):
         info = bundle.dispatch(card, {"action": "info"})
         assert info["acp_ready"] is True
         assert info["acp_error"] is None
+
+
+def test_reconfigure_wakes_backed_off_menu_poller_immediately():
+    refreshed_eq13 = threading.Event()
+    base, _ = _make_fake_coffee_requester()
+
+    def requester(url, payload, headers, timeout):
+        if url.endswith("/armbot/armCafe/makeConfig/queryList"):
+            eq_id = payload.get("equipmentId")
+            if eq_id == 13:
+                if payload.get("state") == 1:
+                    refreshed_eq13.set()
+                    return {"code": 200, "result": [{"id": 201, "mcUUID": "mc201", "goodsName": "美式", "price": 12.0}]}
+                return {"code": 200, "result": []}
+        return base(url, payload, headers, timeout)
+
+    # Use a long poll interval (30s) so the test proves config wakes the sleeping poller immediately.
+    cfg = {"coffee": {"account": "u", "password": "p", "equipment_id": 12, "menu_poll_interval_s": 30.0}}
+    coffee = CoffeePlugin(cfg, client=CoffeeApiClient(cfg, requester=requester))
+    bundle = DriverBundle([coffee])
+    try:
+        bundle.dispatch("coffee_maker", {"action": "start"})
+        bundle.dispatch("coffee_ops", {"action": "config", "equipment_id": 13})
+        assert refreshed_eq13.wait(timeout=2.0)
+        # Wait briefly for _refresh_menu to finish updating _last_menu.
+        deadline = time.time() + 2.0
+        while time.time() < deadline:
+            props = next(t for t in coffee.get_tools() if t["name"] == "coffee_maker")["inputSchema"]["properties"]
+            if "美式" in props["goods_name"]["enum"]:
+                break
+            time.sleep(0.02)
+        props = next(t for t in coffee.get_tools() if t["name"] == "coffee_maker")["inputSchema"]["properties"]
+        assert "美式" in props["goods_name"]["enum"]
+    finally:
+        coffee.stop()
+
+
+def test_make_batch_skips_top_level_image_upload_when_entries_provide_own_images(monkeypatch):
+    uploads: list[str] = []
+    base, _ = _make_fake_coffee_requester()
+
+    def requester(url, payload, headers, timeout):
+        if url.endswith("/armbot/armCafe/makeConfig/queryList"):
+            return {
+                "code": 200,
+                "result": [
+                    {
+                        "id": 105,
+                        "mcUUID": "mc105",
+                        "name": "printable_beverage",
+                        "goodsName": "印花拿铁",
+                        "price": 22.0,
+                    }
+                ],
+            }
+        return base(url, payload, headers, timeout)
+
+    cfg = {"coffee": {"account": "u", "password": "p", "equipment_id": 12}}
+    client = CoffeeApiClient(cfg, requester=requester)
+
+    def fake_upload(*, file_path=None, image_base64=None, filename=None):
+        uploads.append(str(image_base64 or file_path))
+        return f"https://cdn.example.com/art_{len(uploads)}.png"
+
+    monkeypatch.setattr(client, "upload_print_image", fake_upload)
+    coffee = CoffeePlugin(cfg, client=client, notify=lambda *_: None)
+    resolved, total_cups = coffee._resolve_order_items(
+        {
+            "action": "make_batch",
+            "print_image_base64": "TOP_LEVEL_UNUSED",
+            "items": [
+                {"goods_name": "印花拿铁", "count": 1, "print_image_base64": "ENTRY_1"},
+                {"goods_name": "印花拿铁", "count": 1, "print_image_base64": "ENTRY_2"},
+            ],
+        },
+        machine_status=200,
+    )
+    assert total_cups == 2
+    assert uploads == ["ENTRY_1", "ENTRY_2"]
+    assert [item["flower"] for item in resolved] == [
+        "https://cdn.example.com/art_1.png",
+        "https://cdn.example.com/art_2.png",
+    ]
+
+
+def test_device_operation_lists_stay_in_sync():
+    from qarmbot.armcafe.coffee_client import SIMPLE_DEVICE_OPERATIONS
+    from qarmbot.armcafe.coffee_ops import HARDWARE_OP_ALLOWED_STATUSES
+    from qarmbot.armcafe.coffee_schemas import _OPERATION_OPTIONS
+
+    schema_ops = {opt["const"] for opt in _OPERATION_OPTIONS}
+    assert schema_ops == SIMPLE_DEVICE_OPERATIONS
+    assert SIMPLE_DEVICE_OPERATIONS.issubset(HARDWARE_OP_ALLOWED_STATUSES.keys())

@@ -202,6 +202,7 @@ class CoffeePlugin:
         self._menu_refresh_lock = threading.RLock()
         self._active_tools: set[str] = set()
         self._menu_stop_event = threading.Event()
+        self._menu_wake_event = threading.Event()
         # Separate shutdown event for active cloud-order workers: card-level dispatch('stop')
         # leaves already submitted cloud orders running, while process-level stop() sets this
         # event to cancel workers on driver exit.
@@ -406,6 +407,7 @@ class CoffeePlugin:
             self._active_tools.clear()
             self._order_shutdown_event.set()
             self._menu_stop_event.set()
+            self._menu_wake_event.set()
             menu_thread = self._menu_poll_thread
             order_thread = self._order_thread
         if menu_thread is not None and menu_thread is not threading.current_thread():
@@ -462,9 +464,23 @@ class CoffeePlugin:
         except ValueError as exc:
             return {"acp_ready": False, "acp_error": str(exc)}
 
-    def _menu_poll_loop(self, stop_event: threading.Event) -> None:
+    def _menu_poll_loop(
+        self,
+        stop_event: threading.Event,
+        wake_event: threading.Event | None = None,
+    ) -> None:
         interval = self._menu_poll_interval_s
-        while not stop_event.wait(interval):
+        while True:
+            if wake_event is None:
+                if stop_event.wait(interval):
+                    break
+            else:
+                woke = wake_event.wait(interval)
+                if stop_event.is_set():
+                    break
+                if woke:
+                    wake_event.clear()
+                    interval = self._menu_poll_interval_s
             if not self.client.configured:
                 interval = min(self._menu_poll_max_interval_s, interval * 2)
                 continue
@@ -797,10 +813,12 @@ class CoffeePlugin:
                 self._active_tools.add(tool_name)
                 if self._menu_poll_thread is None or self._menu_stop_event.is_set():
                     stop_event = threading.Event()
+                    wake_event = threading.Event()
                     self._menu_stop_event = stop_event
+                    self._menu_wake_event = wake_event
                     self._menu_poll_thread = threading.Thread(
                         target=self._menu_poll_loop,
-                        args=(stop_event,),
+                        args=(stop_event, wake_event),
                         daemon=True,
                         name="armcafe-menu-refresh",
                     )
@@ -809,6 +827,7 @@ class CoffeePlugin:
                 self._active_tools.discard(tool_name)
                 if not self._active_tools:
                     self._menu_stop_event.set()
+                    self._menu_wake_event.set()
 
     def start_card(self, tool_name: str) -> None:
         if not self.client.configured:
@@ -1081,13 +1100,18 @@ class CoffeePlugin:
             }
             resolved.append(resolved_item)
         if any(printable_items):
-            default_flower = self._resolve_flower_url(args)
+            default_flower: str | None = None
             for item, entry, printable in zip(resolved, raw_items, printable_items):
-                if printable:
-                    flower_url = self._resolve_flower_url(entry, default_flower=default_flower)
-                    if not flower_url:
-                        raise ValueError("A custom image is required for printable drinks")
-                    item["flower"] = flower_url
+                if not printable:
+                    continue
+                flower_url = self._resolve_flower_url(entry)
+                if not flower_url:
+                    if default_flower is None:
+                        default_flower = self._resolve_flower_url(args)
+                    flower_url = default_flower
+                if not flower_url:
+                    raise ValueError("A custom image is required for printable drinks")
+                item["flower"] = flower_url
         return resolved, total_cups
 
     def _start_make(self, args: dict[str, Any]) -> dict[str, Any]:
@@ -1518,7 +1542,9 @@ class CoffeePlugin:
                         self._last_full_menu = []
                         self._last_menu = []
                         self._last_menu_success = None
+                        wake_event = self._menu_wake_event
                     self._menu_changed()
+                    wake_event.set()
             else:
                 summary = self.client.config_summary()
             return {"state": "configured", "coffee": summary}
