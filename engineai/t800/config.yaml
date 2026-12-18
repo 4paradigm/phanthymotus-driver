@@ -94,7 +94,7 @@ plugins:
     max_vy: 0.3
     max_wz: 1.0
     min_vx: 0.15
-    min_wz: 0.25
+    min_wz: 0.50               # 实机实测：0.3/0.4 rad/s 原地不转，0.5 rad/s 稳定起转
     footprint_half_width: 0.35
     footprint_half_length: 0.26
     footprint_height: 1.73

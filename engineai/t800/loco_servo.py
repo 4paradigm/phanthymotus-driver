@@ -66,10 +66,11 @@ PINNED_ACCEL = 1e-6
 
 DEFAULT_MIN_VX = 0.15
 DEFAULT_MIN_VY = 0.15
-DEFAULT_MIN_WZ = 0.25
+# Measured on T800 rl_basic: 0.3/0.4 rad/s produces no standstill turn; 0.5 rad/s turns reliably.
+DEFAULT_MIN_WZ = 0.50
 DEFAULT_MIN_VX_MOVING = 0.10
 DEFAULT_MIN_VY_MOVING = 0.10
-DEFAULT_MIN_WZ_MOVING = 0.10
+DEFAULT_MIN_WZ_MOVING = 0.15
 
 _ZERO_TWIST = (0.0, 0.0, 0.0)
 

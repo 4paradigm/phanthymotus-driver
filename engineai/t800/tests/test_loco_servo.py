@@ -197,8 +197,8 @@ class TestT800LocoServoPlugin(unittest.TestCase):
         plugin = self._make_plugin({"dry_run": False, "rotate_only": True})
         started = plugin.dispatch("start", {"input_topic": "/actucore/navi/cmd"})
         desc = started["control_interface"]
-        plugin.handle_command(make_cmd([0.20, 0.10, 0.0, 0.0, 0.0, 0.25], ts=self.clock(), seq=1, descriptor=desc))
-        self.assertEqual(self.published[-1], (0.0, 0.0, 0.25))
+        plugin.handle_command(make_cmd([0.20, 0.10, 0.0, 0.0, 0.0, 0.50], ts=self.clock(), seq=1, descriptor=desc))
+        self.assertEqual(self.published[-1], (0.0, 0.0, 0.50))
         info = plugin.dispatch("info", {})
         self.assertEqual(info["suppressed_translations"], 1)
 
