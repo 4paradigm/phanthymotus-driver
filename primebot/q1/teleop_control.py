@@ -56,8 +56,9 @@ from common.teleop_contract import (
     canonical_instance,
     validate_input,
 )
-from teleop_input import (
-    admit_frame, check_loopback_profile, host_clock_id, operator_controls, positive_finite, unique_json_pairs,
+from common.teleop_input import (
+    admit_frame, check_loopback_profile, consume_operator_hold, host_clock_id,
+    operator_controls, positive_finite, track_operator_hold, unique_json_pairs,
 )
 from common.vendor_runtime import action_schema
 from joints import JOINT_NAMES
@@ -74,7 +75,6 @@ from teleop_kinematics import (
     RelativeMapping,
 )
 
-HOLD_CONFIRM_NS = 1_000_000_000  # 1.0 s hold for X+A calibration and Y+B release
 MAX_JOINT_FEEDBACK_AGE_S = 0.2
 MAX_MOTION_STATE_AGE_S = 0.3
 MAX_TRAJECTORY_STEP_S = 0.05
@@ -821,10 +821,8 @@ class Q1TeleopControlCard:
                 self._input_pause = self._input_pause or "operator_pause"
                 if combo:
                     self._ready_after_release = True
-            if combo not in self._button_since or gap or not tracked:
-                self._button_since.clear()
-            if tracked and combo in ("confirm", "reset"):
-                self._button_since.setdefault(combo, stamp)
+            track_operator_hold(self._button_since, combo if tracked else None, stamp,
+                                interrupted=gap or not tracked)
             if self._input_pause:
                 self._generation += 1
             self._latest_frame = frame
@@ -938,10 +936,9 @@ class Q1TeleopControlCard:
             with self._lock:
                 if generation != self._generation or self._closed.is_set():
                     return None
-                since = self._button_since.get(combo)
-                confirmed = since is not None and frame["received_monotonic_ns"] - since >= HOLD_CONFIRM_NS
-                if confirmed:
-                    self._button_since[combo] = None
+                since, confirmed = consume_operator_hold(
+                    self._button_since, combo, frame["received_monotonic_ns"]
+                )
                 refresh_hold = since is None and combo == "confirm" and self._live_authority and mode == "live"
             if confirmed:
                 if combo == "reset":
@@ -989,14 +986,34 @@ class Q1TeleopControlCard:
             )
             ori_w = self._orientation_weight
 
-        ik_left = self._kinematics.solve_arm_ik(
-            "left", targets["left"][0], targets["left"][1], seed_all[:4],
-            waist=waist, orientation_weight=ori_w,
-        )
-        ik_right = self._kinematics.solve_arm_ik(
-            "right", targets["right"][0], targets["right"][1], seed_all[4:],
-            waist=waist, orientation_weight=ori_w,
-        )
+        deadline_ns = frame["received_monotonic_ns"] + MAX_INPUT_AGE_NS
+        try:
+            ik_left = self._kinematics.solve_arm_ik(
+                "left", targets["left"][0], targets["left"][1], seed_all[:4],
+                waist=waist, orientation_weight=ori_w, deadline_ns=deadline_ns, clock_ns=self._clock,
+            )
+            ik_right = self._kinematics.solve_arm_ik(
+                "right", targets["right"][0], targets["right"][1], seed_all[4:],
+                waist=waist, orientation_weight=ori_w, deadline_ns=deadline_ns, clock_ns=self._clock,
+            )
+            if self._clock() >= deadline_ns:
+                raise TimeoutError("ik_timeout")
+        except TimeoutError:
+            with self._lock:
+                if self._closed.is_set() or generation != self._generation:
+                    return None
+                self._ready_after_release = True
+                self._last_ik = None
+            now_ns = self._clock()
+            fresh_q, fresh_err, fresh_age = self._read_joints()
+            if fresh_q is not None and fresh_age is not None:
+                self._joint_stamp_ns = now_ns - round(fresh_age * 1e9)
+            problem = (fresh_err or self._check_live_admission(fresh_q, probe=False)) if was_live else None
+            if problem:
+                self._fault("live_admission_lost", problem)
+            else:
+                self._enter_hold("ik_stale", q_22=fresh_q, now_ns=now_ns)
+            return self._maybe_publish_feedback(frame, measured_fk, now_ns, stale=True)
         with self._lock:
             if self._closed.is_set() or generation != self._generation:
                 return None

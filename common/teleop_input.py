@@ -113,3 +113,23 @@ def admit_frame(frame, identity, bound_instance, bound_device, previous_identity
     if frame["sequence"] <= sequence:
         return False
     return previous is None or frame["received_monotonic_ns"] >= previous["received_monotonic_ns"]
+
+
+HOLD_CONFIRM_NS = 1_000_000_000
+
+
+def track_operator_hold(since, combo, stamp_ns, *, interrupted):
+    """Maintain a continuous confirm/reset hold across input frames."""
+    if combo not in since or interrupted:
+        since.clear()
+    if combo in ("confirm", "reset"):
+        since.setdefault(combo, stamp_ns)
+
+
+def consume_operator_hold(since, combo, stamp_ns):
+    """Return the hold start and consume a completed gesture exactly once."""
+    started = since.get(combo)
+    confirmed = started is not None and stamp_ns - started >= HOLD_CONFIRM_NS
+    if confirmed:
+        since[combo] = None
+    return started, confirmed

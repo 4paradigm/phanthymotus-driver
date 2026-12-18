@@ -13,6 +13,7 @@ class TeleopLinkSession(LinkSession):
         super().__init__(transport, send, motion, light)
         self.teleop = teleop
         self._acquire_cancel = acquire_cancel
+        self._next_cleanup = 0.0
 
     def handle(self, kind, rid, payload, deadline):
         if kind == "teleop":
@@ -91,6 +92,13 @@ class TeleopLinkSession(LinkSession):
                                   "execution_confirmed": False,
                                   "message": "双臂遥操正在运行，请先释放遥操控制权"}))
 
+
+    def tick(self):
+        super().tick()
+        now = time.monotonic()
+        if now >= self._next_cleanup and self.teleop is not None and self.teleop.cleanup_pending:
+            self._next_cleanup = now + 0.5
+            self.teleop.release()
 
     @property
     def streaming(self):

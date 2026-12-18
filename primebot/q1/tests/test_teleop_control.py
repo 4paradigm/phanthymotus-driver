@@ -165,6 +165,12 @@ def _make_frame(
 
 
 class TestQ1TeleopKinematics(unittest.TestCase):
+    def test_ik_stops_at_input_deadline(self):
+        kin = Q1ArmKinematics(urdf_path=None)
+        with self.assertRaisesRegex(TimeoutError, "ik_timeout"):
+            kin.solve_arm_ik("left", [0.1, 0.1, 0.1], [0, 0, 0, 1], [0] * 4,
+                             deadline_ns=10, clock_ns=lambda: 10)
+
     def test_fk_ik_roundtrip_both_arms(self):
         kin = Q1ArmKinematics(urdf_path=None)  # builtin Q1 v3 fallback
         q_target_l = [-0.45, 0.35, 0.25, 0.65]
@@ -444,6 +450,36 @@ class TestQ1TeleopControl(unittest.TestCase):
             action_desc=CUSTOM_UPPER_MODE, status=info.status)
         with self.assertRaisesRegex(RuntimeError, "模式正在变化"):
             controller.confirmed_mode(CUSTOM_UPPER_MODE)
+
+    def test_motion_flag_waived_only_for_existing_upper_body_stream(self):
+        from importlib import import_module
+        from types import SimpleNamespace as NS
+        from unittest.mock import patch
+        from teleop_robot import CUSTOM_UPPER_MODE
+
+        modules = {name: Mock() for name in (
+            "rclpy", "rclpy.executors", "aimdk_msgs.msg", "aimdk_msgs.srv"
+        )}
+        with patch.dict(sys.modules, modules):
+            sys.modules.pop("motion", None)
+            motion = import_module("motion")
+        controller = object.__new__(motion.MotionController)
+        info = NS(action_desc=CUSTOM_UPPER_MODE, switch_ready=True,
+                  status=NS(value=motion.McActionStatus.RUNNING))
+        sample = NS(action_info=info, lift_state=NS(is_lifted=False),
+                    form_state=NS(current_form=motion.McFormState.BIPEDAL),
+                    posture=NS(roll=0, pitch=0), is_fallen=False, is_moving=True,
+                    motion_status=NS(player_state=NS(value=0)))
+        controller.observe(sample)
+        controller.read_mode = Mock(return_value=info)
+        self.assertIs(controller.standing_mode(target=CUSTOM_UPPER_MODE), info)
+        with self.assertRaisesRegex(ValueError, "正在移动"):
+            controller.confirmed_mode(CUSTOM_UPPER_MODE)
+        with self.assertRaisesRegex(ValueError, "正在移动"):
+            controller.standing_mode()
+        info.action_desc = motion.WALK
+        with self.assertRaisesRegex(ValueError, "正在移动"):
+            controller.standing_mode(target=CUSTOM_UPPER_MODE)
 
     def test_failed_delete_is_retried_on_next_admission(self):
         from threading import Lock
@@ -1071,6 +1107,40 @@ class TestQ1TeleopControl(unittest.TestCase):
         card.step()
         t.join(2.0)
         self.assertTrue(release_finished.is_set())
+
+    def test_cancelled_takeover_retries_rollback_after_late_mode_change(self):
+        from threading import Event, Lock
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from teleop_robot import CUSTOM_UPPER_MODE, UpperBodyTeleopBackend
+
+        backend = object.__new__(UpperBodyTeleopBackend)
+        backend._lock = Lock()
+        backend._authority = backend._source_registered = False
+        backend._restore_mode = None
+        backend._mode_transition_pending = False
+        mode = "BIPED_STAND_DEFAULT"
+        backend._check_standing = Mock(return_value=SimpleNamespace(
+            action_desc=mode, current_action=SimpleNamespace(value=42)))
+        backend._current_mode_desc = Mock(side_effect=[mode, CUSTOM_UPPER_MODE])
+        backend._input_source = Mock()
+        cancelled = Event()
+
+        def switch(desc, code, timeout_s=8.0, *, check_cancel=None):
+            if desc == CUSTOM_UPPER_MODE:
+                cancelled.set()
+                check_cancel()
+
+        backend._switch_mode = Mock(side_effect=switch)
+        with patch.dict(sys.modules, {"aimdk_msgs.msg": SimpleNamespace(McInputAction=Mock())}):
+            self.assertFalse(backend.acquire(cancelled=cancelled)["ok"])
+            self.assertEqual(backend._restore_mode, (mode, 42))
+            self.assertTrue(backend.cleanup_pending)
+            session = TeleopLinkSession(Mock(), Mock(), teleop=backend)
+            session.tick()
+        backend._switch_mode.assert_called_with(mode, 42, timeout_s=5.0)
+        backend._input_source.assert_not_called()
+        self.assertFalse(backend.active)
 
     def test_p1_mode_switch_timeout_still_rolls_back_when_robot_entered_custom_upper(self):
         """If SetMcAction entered 1014 but GetMcAction timed out, acquire() still rolls back to 1002."""
