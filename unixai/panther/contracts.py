@@ -27,6 +27,7 @@ def odom_interface(topic: str) -> dict:
 
 LEFT_ARM_JOINTS = tuple(f"joint_la{i}" for i in range(8))
 RIGHT_ARM_JOINTS = tuple(f"joint_ra{i}" for i in range(8))
+GRIPPER_JOINT_NAMES = ("joint_lf", "joint_rf")
 # Short canvas/API field names. Values remain degrees; the range description
 # carries the unit so the narrow card does not waste label width on ``_deg``.
 ARM_JOINT_FIELDS = (
@@ -110,6 +111,17 @@ def head_target_from_degrees(args: dict, current: dict[str, float]) -> list[floa
         current.get(HEAD_YAW_JOINT) if yaw is None else degrees_to_radians(yaw, "yaw_deg"),
         current.get(HEAD_PITCH_JOINT) if pitch is None else degrees_to_radians(pitch, "pitch_deg"),
     ]
+
+
+def rpy_rotation(rpy) -> tuple:
+    """URDF fixed-axis rotation: Rz(yaw) * Ry(pitch) * Rx(roll)."""
+    roll, pitch, yaw = rpy
+    cr, sr = math.cos(roll), math.sin(roll)
+    cp, sp = math.cos(pitch), math.sin(pitch)
+    cy, sy = math.cos(yaw), math.sin(yaw)
+    return ((cy * cp, cy * sp * sr - sy * cr, cy * sp * cr + sy * sr),
+            (sy * cp, sy * sp * sr + cy * cr, sy * sp * cr - cy * sr),
+            (-sp, cp * sr, cp * cr))
 
 
 def parse_joint_limits(urdf: str) -> dict[str, tuple[float, float]]:
