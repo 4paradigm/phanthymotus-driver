@@ -64,6 +64,10 @@ class JointTableTest(unittest.TestCase):
 
 
 class ProfileTest(unittest.TestCase):
+    def test_no_distance_takes_no_time(self):
+        # A stop before the first frame must not keep the mode for duration_s.
+        self.assertEqual(waist.transition_time(STAND, dict(STAND), 10), 0.0)
+
     def test_transition_never_exceeds_speed_limit(self):
         target = {**STAND, "waist_yaw_joint": math.radians(60)}
         span = waist.transition_time(STAND, target, .5)

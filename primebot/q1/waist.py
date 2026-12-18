@@ -50,6 +50,8 @@ def smooth_step(alpha):
 def transition_time(start, target, requested):
     """Never faster than MAX_SPEED_RAD_S at the cosine profile's peak."""
     largest = max((abs(target[name] - start[name]) for name in target), default=0.0)
+    if not largest:
+        return 0.0  # already there, e.g. a stop before the first frame: nothing to ease
     return max(requested, math.pi / 2 * largest / MAX_SPEED_RAD_S)
 
 

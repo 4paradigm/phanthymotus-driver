@@ -82,11 +82,27 @@ def move_parameters(args):
     return values
 
 
-class LocoCard:
-    PREFIX = "loco"
+class MotionCard:
+    """What the cards on the one motion worker share: the link request and the lifecycle."""
 
     def __init__(self, link):
         self.link = link
+
+    def start(self):
+        pass
+
+    def stop(self):
+        pass
+
+    def request(self, action, values):
+        result = self.link.request("locomotion", (action, values), 2)
+        if "message" in result and "error" not in result and result.get("state") in {"initializing", "unknown"}:
+            return {**result, "error": result["message"]}
+        return result
+
+
+class LocoCard(MotionCard):
+    PREFIX = "loco"
 
     def get_tools(self):
         timed = action_schema({**TIMED, **CONTROLS}, {
@@ -106,12 +122,6 @@ class LocoCard:
             schema["x-completion"] = {"actions": list(actions), "timeout": 90}
         return [tool("loco", "actuator", "Q1 速度与时间开环移动，收步后上报完成。", timed),
                 tool(RELATIVE_TOOL, "actuator", "Q1 里程计闭环平移与原地转向。", relative)]
-
-    def start(self):
-        pass
-
-    def stop(self):
-        pass
 
     def response_sent(self, action_id):
         if isinstance(action_id, LocoAction):
@@ -155,14 +165,8 @@ class LocoCard:
         receiver.close()
         return reply
 
-    def request(self, action, values):
-        result = self.link.request("locomotion", (action, values), 2)
-        if "message" in result and "error" not in result and result.get("state") in {"initializing", "unknown"}:
-            return {**result, "error": result["message"]}
-        return result
 
-
-class WaistCard(LocoCard):
+class WaistCard(MotionCard):
     """Waist turns share the base's motion worker, so they exclude loco and presets."""
 
     PREFIX = waist.TOOL

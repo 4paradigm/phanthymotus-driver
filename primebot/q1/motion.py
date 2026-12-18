@@ -22,6 +22,19 @@ STANDING_MODES = {"BIPED_STAND_DEFAULT", "BIPED_WHOLE_BODY_CTRL", "BIPED_CUSTOM_
 ZERO = (0.0, 0.0, 0.0)
 
 
+def body_fault(sample):
+    """Why no motion path may drive the robot now: "stale", "down", or None.
+
+    The one guard shared by walking and the waist; add any new protection flag here.
+    """
+    if sample is None or time.monotonic() - sample[0] > .5:
+        return "stale"
+    msg = sample[1]
+    if msg.lift_state.is_lifted or msg.is_fallen or msg.form_state.current_form != McFormState.BIPEDAL:
+        return "down"
+    return None
+
+
 class MotionCancelled(Exception):
     """The driver stopped dispatching an active mode transition."""
 
@@ -50,7 +63,8 @@ class MotionController:
 
     def standing_mode(self, *, transitioning=False):
         sample = self.sample
-        if sample is None or time.monotonic() - sample[0] > .5:
+        fault = body_fault(sample)
+        if fault == "stale":
             raise ValueError("未收到新鲜的 Q1 运控状态，请检查连接并确认机器人已站稳")
         msg = sample[1]
         info = msg.action_info
@@ -59,7 +73,7 @@ class MotionController:
             raise ValueError("机器人已折叠，请先将 Q1 展开并站稳，再执行 move")
         if mode != WALK and mode not in STANDING_MODES:
             raise ValueError(f"当前模式 {mode or '未知'} 无法移动，请先让 Q1 稳定站立")
-        if msg.lift_state.is_lifted or msg.is_fallen or msg.form_state.current_form != McFormState.BIPEDAL:
+        if fault == "down":
             raise ValueError("请将 Q1 双脚着地并站稳，待提起或跌倒状态解除后再移动")
         roll, pitch = msg.posture.roll, msg.posture.pitch
         if not (math.isfinite(roll) and math.isfinite(pitch) and math.cos(roll) * math.cos(pitch) > .85):
@@ -116,7 +130,10 @@ class MotionController:
 
     def run(self, action, args, completion):
         try:
-            result = (self.turn_waist(args) if action == waist.ACTION else self.move(action, args)) or {}
+            if action == waist.ACTION:
+                result = self.turn_waist(args)
+            else:
+                result = self.move(action, args) or {}
             outcome = {"state": "failed" if result.get("message") else "completed", "busy": False, **result}
         except MotionCancelled:
             outcome = {"state": "stopped", "busy": False}
@@ -350,6 +367,8 @@ class MotionController:
             try:
                 with self.lock:
                     self.state = {**self.state, "state": "leaving_custom_upper"}
+                # Keep the start pose streaming until WALK is confirmed. A few frames then
+                # reach the MC after it left BIPED_CUSTOM_UPPER, where it ignores them.
                 self.switch_mode(WALK, WALK_ACTION, (waist.CUSTOM_UPPER[0],),
                                  keep=lambda: self.publish_upper(publisher, stream))
             except Exception as exc:
@@ -399,11 +418,12 @@ class MotionController:
     def custom_state(self, allowed):
         """Fresh, upright and in one of *allowed*; the waist never runs on a fallen or lifted robot."""
         sample = self.sample
-        if sample is None or time.monotonic() - sample[0] > .5:
+        fault = body_fault(sample)
+        if fault == "stale":
             raise RuntimeError("Q1 运控状态过期，已停止腰部控制")
-        msg = sample[1]
-        if msg.is_fallen or msg.lift_state.is_lifted or msg.form_state.current_form != McFormState.BIPEDAL:
+        if fault == "down":
             raise RuntimeError("Q1 报告跌倒、被提起或非双足形态，已停止腰部控制")
+        msg = sample[1]
         if msg.action_info.action_desc not in allowed:
             raise RuntimeError(f"机器人已切换到 {msg.action_info.action_desc or '未知模式'}，已停止腰部控制")
         return msg.action_info
@@ -430,11 +450,16 @@ class MotionController:
         publisher.publish(msg)
 
     def tick(self, publisher, stream, next_tick):
+        """Publish one frame at *next_tick* and return the time of the next one.
+
+        The profile advances one step per frame, so a frame that comes late must not be
+        made up for: resynchronising stretches the transition instead of sending a burst.
+        """
+        time.sleep(max(0, next_tick - time.monotonic()))
         self.publish_upper(publisher, stream)
         self.executor.spin_once(timeout_sec=0)
         self.custom_state((waist.CUSTOM_UPPER[0],))
-        time.sleep(max(0, next_tick - time.monotonic()))
-        return next_tick + 1 / waist.RATE_HZ
+        return max(next_tick, time.monotonic()) + 1 / waist.RATE_HZ
 
     def ease(self, publisher, stream, start, target, span, *, abortable):
         """Cosine profile at 100 Hz; on stop it halts where it is and returns False."""
