@@ -1,0 +1,8 @@
+mgiteach-prepall:
+  image: __IMAGE__
+  container_name: embodied-mgiteach-prepall
+  network_mode: host
+  environment:
+    - PREPALL_MODE
+    - PREPALL_ISW_URL
+  restart: always
