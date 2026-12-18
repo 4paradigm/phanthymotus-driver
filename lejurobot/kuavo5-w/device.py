@@ -1213,7 +1213,8 @@ class KuavoBundle:
         self.startup_checks = StartupChecks(config.get('host_runtime', {}).get('enabled', True),
                                            config.get('provisioning', {}))
         self.peripherals = Peripherals(ros1, ros2_node, namespace, media_factory=media_factory,
-            camera_ensure=self.startup_checks.ensure_camera if self.startup_checks.enabled else None)
+            camera_ensure=self.startup_checks.ensure_camera if self.startup_checks.enabled else None,
+            scan_topic=config.get('sensors', {}).get('scan_topic'))
         self.speaker = Speaker(ros2_node, media_factory,
             ensure=self.startup_checks.ensure_speaker if self.startup_checks.enabled else None)
         self.microphones = Microphones(ros2_node, namespace, self.startup_checks.provisioner,

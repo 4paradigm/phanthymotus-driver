@@ -45,6 +45,7 @@ class BootRemote:
 
     def info(self):
         with self.bundle.tracker.lock:
+            # cancel() replaces self.status atomically with a new dict without taking tracker.lock.
             return dict(self.status)
 
     def cancel(self, reason):

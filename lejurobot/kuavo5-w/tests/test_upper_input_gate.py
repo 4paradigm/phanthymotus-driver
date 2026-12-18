@@ -49,3 +49,44 @@ class InputGateTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError,'card_publisher_missing'):
             self.gate.select('card')
         self.assertFalse(any(method=='publisherUpdate' for _,method,_ in self.calls))
+
+    def test_partial_select_records_only_mutated_consumers_and_restore_clears_them(self):
+        base = self.gate.query
+        def fail_second(uri, method, *args):
+            if method == 'publisherUpdate' and uri == 'uri:/mobile_manipulator_sqp_mpc_node':
+                raise RuntimeError('upper_bridge_input_gate_rpc_failed')
+            return base(uri, method, *args)
+        self.gate.query = fail_second
+        with self.assertRaisesRegex(RuntimeError, 'rpc_failed'):
+            self.gate.select('hold')
+        self.assertEqual(set(self.gate.original),
+                         {('uri:/nodelet_manager', '/cmd_vel'), ('uri:/nodelet_manager', '/cmd_vel_world')})
+        self.gate.query = base
+        self.calls.clear()
+        self.gate.restore()
+        restored = [(uri, args[0]) for uri, method, args in self.calls if method == 'publisherUpdate']
+        self.assertEqual(set(restored),
+                         {('uri:/nodelet_manager', '/cmd_vel'), ('uri:/nodelet_manager', '/cmd_vel_world')})
+        self.assertEqual(self.gate.original, {})
+
+    def test_bus_info_confirmation_waits_for_stale_connection_drop_or_times_out(self):
+        base = self.gate.query
+        polls = [0]
+        def stale_once(uri, method, *args):
+            if method == 'getBusInfo':
+                polls[0] += 1
+                if polls[0] == 1:
+                    return [[0, 'uri:/external', 'i', 'TCPROS', '/cmd_vel', True]]
+            return base(uri, method, *args)
+        self.gate.query = stale_once
+        with patch.object(gate_module.time, 'sleep'):
+            self.gate.select('card')
+        self.assertGreaterEqual(polls[0], 3)
+        self.gate.query = lambda uri, method, *args: (
+            [[0, 'uri:/external', 'i', 'TCPROS', '/cmd_vel', True]] if method == 'getBusInfo'
+            else base(uri, method, *args))
+        clock = iter([0., 0., 0.5, 1.1])
+        with patch.object(gate_module.time, 'monotonic', side_effect=lambda: next(clock)), \
+                patch.object(gate_module.time, 'sleep'):
+            with self.assertRaisesRegex(RuntimeError, 'connections_unconfirmed'):
+                self.gate.select('card')

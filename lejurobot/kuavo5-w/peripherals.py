@@ -89,11 +89,12 @@ def battery_sample(message, now_ms):
 
 
 class Peripherals:
-    def __init__(self, ros1, node, namespace, media_factory=None, camera_ensure=None):
+    def __init__(self, ros1, node, namespace, media_factory=None, camera_ensure=None, scan_topic=None):
         self.ros1, self.node = ros1, node
         self._lock = threading.RLock()
         self._closed = False
         self._camera_ensure = camera_ensure
+        self._scan_topic = scan_topic or '/motus/kuavo5w/chassis/scan'
         self._generation = None
         self._running, self._data, self._seen = set(), {}, {}
         self._images, self._last_image_publish = {}, {}
@@ -127,8 +128,7 @@ class Peripherals:
         self._image_pubs = {card: node.create_publisher(CompressedImage, self.topics[card], latest_qos()) for card in CAMERAS}
         self._legacy_depth_pub = node.create_publisher(CompressedImage, self._legacy_depth_topic, latest_qos())
         ros1.subscribe('/motus/kuavo5w/battery', 'std_msgs/String', self._on_battery)
-        ros1.subscribe('/scan', 'sensor_msgs/LaserScan', self._on_scan, throttle_ms=200)
-        ros1.subscribe('/motus/kuavo5w/chassis/scan', 'sensor_msgs/LaserScan', self._on_scan, throttle_ms=200)
+        ros1.subscribe(self._scan_topic, 'sensor_msgs/LaserScan', self._on_scan, throttle_ms=200)
         ros1.subscribe('/motus/kuavo5w/body_mount', 'std_msgs/String', self._on_mount)
         for card, topic in INFO_TOPICS.items():
             ros1.subscribe(topic, 'sensor_msgs/CameraInfo',

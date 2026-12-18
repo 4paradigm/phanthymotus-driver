@@ -49,8 +49,9 @@ class UpperInputGate:
             uri=self.query(self.master,'lookupNode',name)
             for topic in TOPICS:
                 if name not in subs.get(topic,[]):raise RuntimeError('upper_bridge_mpc_subscription_missing')
-                self.original[(uri,topic)]=[self.query(self.master,'lookupNode',p) for p in pubs.get(topic,[])]
+                original=[self.query(self.master,'lookupNode',p) for p in pubs.get(topic,[])]
                 self.query(uri,'publisherUpdate',topic,sorted(expected[topic]))
+                self.original[(uri,topic)]=original
         # Acknowledgement is not sufficient: old TCPROS links must be gone.
         end=time.monotonic()+1.
         while time.monotonic()<end:
@@ -71,7 +72,8 @@ class UpperInputGate:
         # Re-query the master rather than restoring dead publisher URIs.
         graph=self.query(self.master,'getSystemState')
         pubs=dict(graph[0])
-        for uri,topic in self.original:
+        for uri,topic in list(self.original):
             peers=[self.query(self.master,'lookupNode',p) for p in pubs.get(topic,[])]
             self.query(uri,'publisherUpdate',topic,peers)
+            self.original.pop((uri,topic),None)
         self.owner=None

@@ -29,6 +29,14 @@ class PeripheryTests(unittest.TestCase):
 
     def test_chassis_scan_has_explicit_telemetry_subscription(self):
         self.assertIn('/motus/kuavo5w/chassis/scan',self.ros.subscriptions)
+        self.assertNotIn('/scan',self.ros.subscriptions)
+        custom_ros = FakeRos1()
+        custom = Peripherals(custom_ros, FakeNode(), 'test', scan_topic='/scan')
+        try:
+            self.assertIn('/scan', custom_ros.subscriptions)
+            self.assertNotIn('/motus/kuavo5w/chassis/scan', custom_ros.subscriptions)
+        finally:
+            custom.close()
 
     def setUp(self):
         self.ros = FakeRos1()
