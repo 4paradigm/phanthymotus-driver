@@ -4054,13 +4054,16 @@ class LocoPlugin:
     def submit_velocity_stream(self, owner, twist, deadline):
         """Refresh one short-lived velocity target using the existing 20 Hz loop."""
         target = {"forward": twist[0], "lateral": twist[1], "angular": math.degrees(twist[5])}
+        wants_motion = any(target.values())
         with self._lock:
             now = time.monotonic()
             if self._blocked or owner is None or owner is not self._servo_owner:
                 raise RuntimeError("A3 速度流未持有底盘控制权")
             if not math.isfinite(deadline) or not now < deadline <= now + 0.5:
                 raise ValueError("A3 速度指令已过期或有效期超过 500 ms")
-            if self._thread is None and now - self._state_at >= self.MONITOR_S:
+            # Idle zero never starts a publisher or renews the posture cache.
+            if (self._thread is None and (wants_motion or self._task is not None)
+                    and now - self._state_at >= self.MONITOR_S):
                 try:
                     info = _mc_info(self.nodes.rpc, timeout=self.MONITOR_RPC_TIMEOUT_S)
                 except Exception as exc:
@@ -4076,12 +4079,12 @@ class LocoPlugin:
                     raise ValueError(f"A3 速度 {axis}={value:g} 超出固件或卡片范围")
             if self._task is not None:
                 if self._task["ending"] is not None:
-                    if any(target.values()):
+                    if wants_motion:
                         raise RuntimeError("A3 上一条速度正在减速，请重新启动速度流")
                     return
                 self._task["target"] = target
                 self._task["deadline"] = deadline
-            elif any(target.values()):
+            elif wants_motion:
                 self._task = {"id": None, "target": target, "request": target,
                               "duration": None, "turn": None, "deadline": deadline,
                               "ending": None}

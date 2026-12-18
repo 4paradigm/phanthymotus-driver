@@ -2613,6 +2613,30 @@ class RpcDispatchTests(unittest.TestCase):
             loco.submit_velocity_stream(owner, (0.1, 0, 0, 0, 0, 0), time.monotonic() + 0.2)
         self.assertEqual(self._loco_payloads(), [])
 
+    def test_loco_servo_idle_zero_does_not_wait_for_motion_state(self):
+        loco = self.plugins["loco"]
+        owner = loco.open_velocity_stream()
+        now = loco._state_at + loco.MONITOR_S + 1.0
+        state_at = loco._state_at
+
+        def slow_motion_state(*args, **kwargs):
+            nonlocal now
+            now += 0.407
+            return {"action": "MOTION", "status": "RUNNING"}
+
+        with patch.object(device, "time", types.SimpleNamespace(monotonic=lambda: now)), \
+                patch.object(device, "_mc_info", side_effect=slow_motion_state) as motion_state:
+            loco.submit_velocity_stream(owner, (0, 0, 0, 0, 0, 0), now + 0.16)
+            motion_state.assert_not_called()
+            self.assertEqual(loco._state_at, state_at)
+            self.assertIsNone(loco._thread)
+
+            with self.assertRaisesRegex(RuntimeError, "速度指令在校验时已过期"):
+                loco.submit_velocity_stream(owner, (0.03, 0, 0, 0, 0, 0), now + 0.16)
+            motion_state.assert_called_once_with(loco.nodes.rpc, timeout=loco.MONITOR_RPC_TIMEOUT_S)
+            self.assertIsNone(loco._thread)
+            self.assertEqual(self._loco_payloads(), [])
+
     def test_loco_servo_backend_rejects_firmware_limit_and_honors_loco_stop(self):
         self.transport.responses["MotionControlMotionService/GetVelocityLimitValue"] = {
             "vel_limit_value": dict(FIRMWARE_VEL_LIMITS, angular_velocity_limit_max=0.1)}
