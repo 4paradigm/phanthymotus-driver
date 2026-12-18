@@ -139,6 +139,12 @@ class ArmPath:
                 'motion_observed': self.observed, 'motion_requested': self.motion_requested}
 
 
+# Generic 14-axis replay: same joint set as DualStopPath (both arms) but no
+# digest lock, no rest-point stillness and no hand cues. The batch interpolates
+# through the plain ArmPath path, so arbitrary sim-exported arm waypoints replay.
+GENERIC_DUAL_PROFILE = "dual_air_generic"
+
+
 class DualStopPath(ArmPath):
     """Supervised two-arm batch. Each node is a rest point, not a fly-through."""
     PROFILE = "dual_air_v2"

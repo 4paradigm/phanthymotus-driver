@@ -30,7 +30,7 @@ from pathlib import Path
 
 import numpy as np
 
-from arm_path import ArmPath, DualStopPath
+from arm_path import ArmPath, DualStopPath, GENERIC_DUAL_PROFILE
 from estop import EStopPlugin
 from leg_odometry import AdamLegOdometry, odom_interface as leg_odom_interface
 from battery_status import BatteryStatusReceiver
@@ -2180,7 +2180,7 @@ class ArmControlPlugin:
                 if review is not None:
                     error = self._ready_error() or self._measurement_error()
                     if not error and "air_start" in review:
-                        _, names, ids, goals, _ = review["path"]
+                        _, names, ids, goals, _, _ = review["path"]
                         if not DualStopPath.start_matches(names, [self._current_q[i] for i in ids],
                                                           False, goals[0]):
                             error = self._error("REVIEW_CHANGED", "Start changed before first write")
@@ -2488,7 +2488,8 @@ class ArmControlPlugin:
         # Same localhost-only review/commit and same DDS publisher as manual steps.
         fields = {"points", "first", "previous", "duration_s"}
         dual = args.get("profile") == DualStopPath.PROFILE
-        if dual:
+        generic_dual = args.get("profile") == GENERIC_DUAL_PROFILE
+        if dual or generic_dual:
             fields.add("profile")
         if set(args) - {"_tool_name"} != fields:
             return self._error("INVALID_ARGUMENT", "Unexpected path arguments")
@@ -2496,12 +2497,12 @@ class ArmControlPlugin:
         if (type(first) is not int or first < 1 or not isinstance(points, list)
                 or not 1 <= len(points) <= ArmPath.MAX_POINTS):
             return self._error("INVALID_ARGUMENT", "Expected 1-10 points and a positive row number")
-        names = tuple(k for k in ARM_JOINT_CONTROLS if dual or k.startswith("left_"))
+        names = tuple(k for k in ARM_JOINT_CONTROLS if dual or generic_dual or k.startswith("left_"))
         ids = tuple(self._joint_index(ARM_JOINT_CONTROLS[k][1]) for k in names)
         def read_row(row):
             if (not isinstance(row, dict) or set(row) != set(names)
                     or any(type(v) not in (float, int) for v in row.values())):
-                if dual:
+                if dual or generic_dual:
                     raise ValueError("Expected exactly 14 arm angles")
                 raise ValueError("Each point needs exactly seven left-arm absolute angles")
             return tuple(_arm_target_radians(k, row[k])[1] for k in names)
@@ -2550,11 +2551,13 @@ class ArmControlPlugin:
             reply = self._review_step(targets, args["duration_s"], None, points[-1], "fixed")
             if not reply.get("success"):
                 return reply
-            self._prepared["path"] = (first, names, ids, goals, dual)
+            self._prepared["path"] = (first, names, ids, goals, dual, generic_dual)
             if dual:
                 self._prepared["air_start"] = hand_start
                 reply.update(profile=DualStopPath.PROFILE, endpoint_limit_deg=DualStopPath.END_LIMIT_DEG,
                              hand_cues={str(k): v for k, v in DualStopPath.CUES.items()})
+            elif generic_dual:
+                reply.update(profile=GENERIC_DUAL_PROFILE)
             reply.update(path_api=1, first=first, points=[row.copy() for row in points],
                          previous=args["previous"].copy(), seconds=args["duration_s"])
             return reply
@@ -2691,7 +2694,7 @@ class ArmControlPlugin:
             if not self._thread or not self._thread.is_alive():
                 return self._error("ARM_STOPPED", "Start the feedback and writer threads first")
             if review and "air_start" in review:
-                _, names, ids, goals, _ = review["path"]
+                _, names, ids, goals, _, _ = review["path"]
                 if not DualStopPath.start_matches(names, [self._current_q[i] for i in ids],
                                                   self._active, goals[0]):
                     return self._error("REVIEW_CHANGED", "Start left the separated range")
@@ -2703,7 +2706,7 @@ class ArmControlPlugin:
             self._prepared = None
             self._path = None
             if review and "path" in review:
-                first, names, ids, goals, dual = review["path"]
+                first, names, ids, goals, dual, generic_dual = review["path"]
                 start = self._seg_current if self._active else self._current_q
                 profile = DualStopPath if dual else ArmPath
                 extra = dict(requested=preferred_span, easing=self._ease,
