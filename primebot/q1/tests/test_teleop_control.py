@@ -43,6 +43,18 @@ class TeleopLinkSessionTest(unittest.TestCase):
         self.assertFalse(link._call.locked())
 
 
+    def test_cancelled_acquire_signals_vendor_worker_and_releases_request_slot(self):
+        from threading import Event
+
+        link = TeleopVendorLink(93)
+        cancelled = Event()
+        link._ready, link._conn = True, Mock()
+        link._conn.send.side_effect = lambda _: cancelled.set()
+        self.assertTrue(link.request("teleop", ("acquire", {}), 10, cancelled)["cancelled"])
+        self.assertTrue(link._acquire_cancel.is_set())
+        self.assertFalse(link._call.locked())
+        self.assertFalse(link._pending)
+
     def test_expired_acquire_never_reaches_sdk(self):
         backend = Mock()
         send = Mock()
@@ -84,7 +96,7 @@ class _FakeTeleopLink:
     def availability(self) -> dict:
         return {"available": self.available, "reason": "" if self.available else "loco_busy"}
 
-    def acquire(self) -> dict:
+    def acquire(self, cancelled=None) -> dict:
         self.acquires += 1
         return {"ok": True, "mode": "BIPED_CUSTOM_UPPER"}
 
@@ -236,7 +248,7 @@ class TestQ1TeleopControl(unittest.TestCase):
         self.assertEqual(tool["topic_in"][0]["topic"], COMMAND_TOPIC)
         self.assertEqual(tool["topic_out"][0]["format"], FEEDBACK_FORMAT)
         self.assertEqual(tool["topic_out"][0]["topic"], STATE_TOPIC)
-        self.assertEqual(tool["inputSchema"]["x-resource"], ["arm_l", "arm_r"])
+        self.assertEqual(tool["inputSchema"]["x-resource"], ["base", "arm_l", "arm_r"])
         self.assertEqual(card.info()["mode"], "shadow")
 
         # Missing / wrong input_topic rejected
@@ -414,9 +426,7 @@ class TestQ1TeleopControl(unittest.TestCase):
         with patch.dict(sys.modules, modules):
             sys.modules.pop("motion", None)
             motion = import_module("motion")
-        from teleop_vendor_link import teleop_motion_controller
-        controller_type = teleop_motion_controller(motion)
-        controller = object.__new__(controller_type)
+        controller = object.__new__(motion.MotionController)
         info = SimpleNamespace(action_desc=motion.WALK, switch_ready=False,
                                status=SimpleNamespace(value=motion.McActionStatus.RUNNING))
         controller.observe(SimpleNamespace(
@@ -427,13 +437,13 @@ class TestQ1TeleopControl(unittest.TestCase):
         ))
         controller.read_mode = Mock(return_value=info)
         with self.assertRaisesRegex(ValueError, "模式可切换"):
-            controller.teleop_confirmed_mode(CUSTOM_UPPER_MODE)
+            controller.confirmed_mode(CUSTOM_UPPER_MODE)
         info.switch_ready = True
-        self.assertIs(controller.teleop_confirmed_mode(CUSTOM_UPPER_MODE), info)
+        self.assertIs(controller.confirmed_mode(CUSTOM_UPPER_MODE), info)
         controller.read_mode.return_value = SimpleNamespace(
             action_desc=CUSTOM_UPPER_MODE, status=info.status)
         with self.assertRaisesRegex(RuntimeError, "模式正在变化"):
-            controller.teleop_confirmed_mode(CUSTOM_UPPER_MODE)
+            controller.confirmed_mode(CUSTOM_UPPER_MODE)
 
     def test_failed_delete_is_retried_on_next_admission(self):
         from threading import Lock
@@ -931,6 +941,39 @@ class TestQ1TeleopControl(unittest.TestCase):
         self.assertEqual(info["reason"], "hold_command_failed")
         self.assertFalse(info["live_authority"])
         self.assertEqual(link.releases, [True])
+
+    def test_stop_can_close_session_while_takeover_rpc_is_pending(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+
+        card, clock, link, _, _ = self._make_card(mode="live")
+        card.dispatch("start", {"input_topic": COMMAND_TOPIC})
+        entered, finish_rpc = Event(), Event()
+
+        def acquire(cancelled):
+            entered.set()
+            self.assertTrue(finish_rpc.wait(2))
+            self.assertTrue(cancelled.is_set())
+            return {"ok": False, "cancelled": True}
+
+        link.acquire = acquire
+        for seq in range(1, 6):
+            card.receive(_make_frame(seq, clock(), x=True, a=True))
+            card.step()
+            clock.advance_ms(210)
+        card.receive(_make_frame(6, clock(), x=True, a=True))
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            tick = pool.submit(card.step)
+            try:
+                self.assertTrue(entered.wait(1))
+                reply = pool.submit(card.dispatch, "stop", {}).result(timeout=1)
+                self.assertEqual(reply["session_state"], "idle")
+                self.assertFalse(reply["live_authority"])
+                self.assertEqual(link.releases, [True])
+            finally:
+                finish_rpc.set()
+            tick.result(timeout=1)
+        self.assertFalse(link.commands)
 
     def test_p1_first_baseline_rechecks_live_admission_before_and_after_acquire(self):
         """P1-5: Falling just before X+A reaches 1.0 s must block acquire and calibration."""

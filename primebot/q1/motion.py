@@ -79,7 +79,7 @@ class MotionController:
     def observe(self, msg):
         self.sample = (time.monotonic(), msg)
 
-    def standing_mode(self, *, transitioning=False):
+    def standing_mode(self, *, transitioning=False, target=WALK, following=False):
         sample = self.sample
         fault = body_fault(sample)
         if fault == "stale":
@@ -96,10 +96,10 @@ class MotionController:
         roll, pitch = msg.posture.roll, msg.posture.pitch
         if not (math.isfinite(roll) and math.isfinite(pitch) and math.cos(roll) * math.cos(pitch) > .85):
             raise ValueError("机身尚未直立，请先站稳再移动")
-        if msg.is_moving or msg.motion_status.player_state.value != 0:
+        if (msg.is_moving and not following) or msg.motion_status.player_state.value != 0:
             raise ValueError("机器人正在移动或执行姿态动作，请等动作结束并站稳后再试")
         if not transitioning and (info.status.value != McActionStatus.RUNNING or
-                                  (mode != WALK and not info.switch_ready)):
+                                  (mode != target and not info.switch_ready)):
             raise ValueError("运控尚未就绪，请等机器人站稳且模式可切换后再试")
         return info
 
@@ -277,23 +277,30 @@ class MotionController:
         rpc = self.read_mode(keep)
         return rpc.action_desc == desc and rpc.status.value == McActionStatus.RUNNING
 
-    def prepare_walking(self):
+    def confirmed_mode(self, target):
         rpc = self.read_mode()
-        native = self.standing_mode()
+        native = self.standing_mode(target=target)
         if (rpc.action_desc, rpc.status.value) != (native.action_desc, native.status.value):
             raise RuntimeError("运控模式正在变化，请等 Q1 站稳后重试")
+        return native
+
+    def request_mode(self, source, mode, code):
+        req = SetMcAction.Request()
+        req.source = source
+        req.command.action_desc = mode
+        req.command.action.value = code
+        response = self.call(self.set_mode, req).response
+        if response.header.code or response.state.value != CommonState.SUCCESS:
+            raise RuntimeError(f"切换 {mode} 被拒绝（code={response.header.code}, "
+                               f"state={response.state.value}, reason={response.state.reason}）")
+
+    def prepare_walking(self):
+        native = self.confirmed_mode(WALK)
         if native.action_desc == WALK:
             return
         if self.cancel.is_set():
             raise MotionCancelled()
-        req = SetMcAction.Request()
-        req.source = SOURCE
-        req.command.action_desc = WALK
-        req.command.action.value = WALK_ACTION
-        response = self.call(self.set_mode, req).response
-        if response.header.code or response.state.value != CommonState.SUCCESS:
-            raise RuntimeError(f"切换行走模式被拒绝，请确认 Q1 已站稳（code={response.header.code}, "
-                               f"state={response.state.value}, reason={response.state.reason}）")
+        self.request_mode(SOURCE, WALK, WALK_ACTION)
         deadline = time.monotonic() + 30
         while not self.cancel.is_set():
             live = self.standing_mode(transitioning=True)
@@ -306,13 +313,13 @@ class MotionController:
             self.cancel.wait(.1)
         raise MotionCancelled()
 
-    def input_source(self, action, missing_ok=False):
+    def input_source(self, action, missing_ok=False, *, source=SOURCE, timeout_ms=1000):
         req = SetMcInputSource.Request()
         req.action.value = action
-        req.input_source.name = SOURCE
+        req.input_source.name = source
         if action == McInputAction.INPUTACTION_ADD:
             req.input_source.priority = 60
-            req.input_source.timeout = 1000
+            req.input_source.timeout = timeout_ms
         response = self.call(self.source, req).response
         if not missing_ok and (response.header.code or response.state.value not in (CommonState.UNKNOWN, CommonState.SUCCESS)):
             raise RuntimeError(f"SetMcInputSource({action}) 返回 code={response.header.code}, state={response.state.value}")
