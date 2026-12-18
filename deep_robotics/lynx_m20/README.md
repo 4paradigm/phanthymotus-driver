@@ -126,4 +126,4 @@ standalone `lights` card. See
 ## 导航任务反馈（`navigation`）
 
 M20 Pro 可在画布使用 `navigation` 查看原厂导航状态、下发单点目标、取消和初始化定位。
-默认操作为只读状态查询。下发目标和初始化定位需显式确认。参阅[使用方法和验收步骤](acceptance/navigation-feedback.md)。
+默认操作为只读状态查询。下发目标和初始化定位需显式确认。目标报文发出后即可查询或取消，查询中可查看同一报文 ID 的回执。参阅[使用方法和验收步骤](acceptance/navigation-feedback.md)。

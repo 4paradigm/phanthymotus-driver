@@ -11,7 +11,7 @@ import threading
 import time
 from array import array
 
-from basic_server import BasicServerClient
+from basic_server import NAVIGATION_GOAL, BasicServerClient
 from common.vendor_runtime import action_schema, jsonable, tool
 
 
@@ -799,7 +799,7 @@ NAV_ACTIONS = {
     "cancel": ([], "取消当前导航"),
     "localize": (["x", "y", "z", "yaw", "confirm"], "初始化定位"),
 }
-NAV_REQUEST_TYPES = {"goal": 1003, "cancel": 1004, "status": 1007, "localize": 2101}
+NAV_REQUEST_TYPES = {"goal": NAVIGATION_GOAL[0], "cancel": 1004, "status": 1007, "localize": 2101}
 NAV_STATES = {
     0: ("idle", "空闲"),
     1: ("leaving_dock", "正在退出充电桩"),
@@ -1101,36 +1101,68 @@ class M20ProNavigationPlugin:
         return result
 
     def _request(self, action: str, items: dict | None = None) -> dict:
-        request_type = NAV_REQUEST_TYPES[action]
+        native = self.nodes.native
         try:
-            reply = (
-                self.nodes.native.request(request_type, 1)
-                if items is None
-                else self.nodes.native.request(request_type, 1, items)
-            )
-            reply = _state_json_value(reply)
+            if action == "goal":
+                reply = native.submit_navigation_goal(items)
+                if reply["state"] == "submitted":
+                    return {
+                        **reply,
+                        "message": "目标已发送。可查询状态或取消当前导航。",
+                        "action": action,
+                        "task_state": "unknown",
+                        "arrival_confirmed": False,
+                    }
+            else:
+                request_type = NAV_REQUEST_TYPES[action]
+                reply = (
+                    native.request(request_type, 1)
+                    if items is None
+                    else native.request(request_type, 1, items)
+                )
+            result = _navigation_reply(action, _state_json_value(reply))
         except TimeoutError:
-            reason = "reply_timeout"
-            message = "等待设备回执超时。请查询任务状态，核对后再执行。"
-        except OSError:
-            reason = "transport_error"
-            message = "与机器人控制服务通信失败，请检查连接并核对状态。"
-        except (AttributeError, ValueError, RecursionError):
-            reason = "invalid_reply"
-            message = "无法读取设备应答，请查询任务状态。"
-        else:
-            return _navigation_reply(
-                action, reply, items["Value"] if action == "goal" else None
+            message = (
+                "下发导航目标超时，请查询任务状态后再操作。"
+                if action == "goal"
+                else "等待设备回执超时，请查询任务状态。"
             )
+            result = {
+                "state": "unconfirmed",
+                "reason": "send_timeout" if action == "goal" else "reply_timeout",
+                "message": message,
+            }
+        except OSError:
+            result = {
+                "state": "unconfirmed",
+                "reason": "transport_error",
+                "message": "与机器人控制服务通信失败，请检查连接并核对状态。",
+            }
+        except (ValueError, RecursionError):
+            result = {
+                "state": "unconfirmed",
+                "reason": "invalid_reply",
+                "message": "无法处理设备报文，请查询任务状态。",
+            }
 
-        result = {
-            "state": "unconfirmed",
-            "message": message,
-            "action": action,
-            "reason": reason,
-        }
+        result.setdefault("action", action)
         if action in ("goal", "status"):
-            result.update(task_state="unknown", arrival_confirmed=False)
+            result.setdefault("task_state", "unknown")
+            result.setdefault("arrival_confirmed", False)
+        if action == "status":
+            last_goal = native.navigation_goal_feedback()
+            if last_goal is not None:
+                receipt = {
+                    key: last_goal[key]
+                    for key in ("request_id", "target_value", "reply_state")
+                }
+                if last_goal["reply_state"] == "received":
+                    receipt["result"] = _navigation_reply(
+                        "goal",
+                        _state_json_value(last_goal["reply"]),
+                        last_goal["target_value"],
+                    )
+                result["last_goal"] = receipt
         return result
 
 
