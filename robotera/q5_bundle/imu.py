@@ -130,6 +130,7 @@ class Plugin:
         self._hz = float(rate) if isinstance(rate, (int, float)) and not isinstance(rate, bool) and rate > 0 else HZ
         self._node = None
         self._pub = None
+        self._publish_errors = 0
         if _HAS_ROS2 and executor is not None:
             try:
                 self._node = Node(NODE)
@@ -149,13 +150,15 @@ class Plugin:
             return
         try:
             payload = json.dumps(self._data(), ensure_ascii=False, allow_nan=False)
+            msg = String()
+            msg.data = payload
+            self._pub.publish(msg)
+            self._publish_errors = 0
         except Exception as exc:
             # An exception escaping a timer callback stops the bundle's executor.
-            print(f"[{CARD}] publish skipped: {exc}", flush=True)
-            return
-        msg = String()
-        msg.data = payload
-        self._pub.publish(msg)
+            self._publish_errors += 1
+            if self._publish_errors == 1 or self._publish_errors % 100 == 0:
+                print(f"[{CARD}] publish skipped ({self._publish_errors}): {exc}", flush=True)
 
     def get_tool(self):
         return {

@@ -227,8 +227,11 @@ class Q5CameraImuTests(unittest.TestCase):
         class _Pub:
             def __init__(self):
                 self.sent = []
+                self.fail = False
 
             def publish(self, msg):
+                if self.fail:
+                    raise RuntimeError("publisher invalidated")
                 self.sent.append(msg.data)
 
         class _Msg:
@@ -236,13 +239,27 @@ class Q5CameraImuTests(unittest.TestCase):
 
         pub = _Pub()
         plugin._pub = pub
-        with mock.patch.object(imu, "String", create=True, side_effect=lambda: _Msg()):
+        with mock.patch.object(imu, "String", create=True, side_effect=lambda: _Msg()), \
+                mock.patch("builtins.print") as log:
             plugin._tick()
             self.assertEqual(len(pub.sent), 1)
 
+            # Exceptions from _pub.publish() must not escape the timer callback, and logs are throttled.
+            pub.fail = True
+            for _ in range(105):
+                plugin._tick()
+            self.assertEqual(len(pub.sent), 1)
+            self.assertEqual(log.call_count, 2)  # logged on errors #1 and #100 only
+
+            # A successful publish resets the failure streak so a later error logs again.
+            pub.fail = False
+            plugin._tick()
+            self.assertEqual(len(pub.sent), 2)
+
             plugin._client = None  # makes _data() raise inside the timer callback
             plugin._tick()
-            self.assertEqual(len(pub.sent), 1)
+            self.assertEqual(len(pub.sent), 2)
+            self.assertEqual(log.call_count, 3)
 
     def test_plugin_lifecycle_and_bus_bridge_registration(self):
         client = q5_sdk_client.Q5SdkClient()
