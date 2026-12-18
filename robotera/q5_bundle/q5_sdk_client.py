@@ -16,6 +16,8 @@ import time
 
 # 消息新鲜度阈值（ms）
 STALE_THRESHOLD_MS = 5000
+# 10 Hz camera IMU stream expires after 1 s (~10 missed publish periods).
+IMU_STALE_THRESHOLD_MS = 1000
 
 _SENSOR_TOPICS = {
     "battery": "/battery_state",
@@ -189,7 +191,13 @@ class Q5SdkClient:
         value = getattr(msg, field, None)
         if value is None:
             return None
-        return {"x": float(value.x), "y": float(value.y), "z": float(value.z)}
+        try:
+            coords = (float(value.x), float(value.y), float(value.z))
+        except (TypeError, ValueError):
+            return None
+        if not all(math.isfinite(axis) for axis in coords):
+            return None
+        return {"x": coords[0], "y": coords[1], "z": coords[2]}
 
     def _on_battery(self, msg):
         received_at_ms = int(time.time() * 1000)
@@ -234,6 +242,8 @@ class Q5SdkClient:
         self._update_imu("angular_velocity", self._vector(msg, "angular_velocity"), msg)
 
     def _update_imu(self, field, value, msg):
+        if value is None:
+            return
         received_at_ms = int(time.time() * 1000)
         now_monotonic = time.monotonic()
         frame_id = getattr(getattr(msg, "header", None), "frame_id", None)
@@ -287,9 +297,9 @@ class Q5SdkClient:
 
         return snap
 
-    def _imu_snapshot(self, now_monotonic=None) -> dict:
+    def _imu_snapshot(self) -> dict:
         """Return per-vector IMU snapshots with independent frames and freshness."""
-        now = time.monotonic() if now_monotonic is None else float(now_monotonic)
+        now = time.monotonic()
         with self._lock:
             raw_streams = {k: dict(v) for k, v in self._imu_streams.items()}
 
@@ -310,8 +320,8 @@ class Q5SdkClient:
                     "value": None,
                 }
                 continue
-            age_ms = max(0, int((now - entry["received_monotonic"]) * 1000))
-            fresh = age_ms <= STALE_THRESHOLD_MS
+            age_ms = max(0, round((now - entry["received_monotonic"]) * 1000))
+            fresh = age_ms <= IMU_STALE_THRESHOLD_MS
             streams[field] = {
                 "available": True,
                 "fresh": fresh,
@@ -345,15 +355,13 @@ class Q5SdkClient:
             "stale": stale,
             "age_ms": age_ms,
             "received_at_ms": max(received_times) if received_times else None,
-            "linear_acceleration": streams["linear_acceleration"]["value"],
-            "angular_velocity": streams["angular_velocity"]["value"],
             "streams": streams,
         }
 
-    def sensor_snapshot(self, name: str, *, now_monotonic=None) -> dict:
+    def sensor_snapshot(self, name: str) -> dict:
         """Return a sensor snapshot with a local receive-age/freshness verdict."""
         if name == "imu":
-            return self._imu_snapshot(now_monotonic=now_monotonic)
+            return self._imu_snapshot()
         with self._lock:
             snap = dict(self._sensor_snapshots.get(name, {}))
             received = self._last_sensor_received.get(name)

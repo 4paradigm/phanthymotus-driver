@@ -1,15 +1,14 @@
 """Read-only Q5 RealSense camera IMU sensor card.
 
 Consumes `/camera/camera/accel/sample` and `/camera/camera/gyro/sample` via
-`Q5SdkClient.sensor_snapshot("imu")`, keeping per-vector frame_id, timestamps,
-and freshness strictly independent. RealSense D455 exposes a 6-axis IMU without
-orientation, so `orientation_xyzw` and `euler_rpy_rad` are always `None`.
+`Q5SdkClient.sensor_snapshot("imu")`, passing through the client's per-stream
+freshness verdict. RealSense D455 exposes a 6-axis IMU without orientation, so
+`orientation_xyzw` and `euler_rpy_rad` are always `None`.
 """
 
 from __future__ import annotations
 
 import json
-import math
 import time
 
 from sensor_contract import topic_out
@@ -39,68 +38,55 @@ SOURCE_TOPICS = {
 DESC = "Q5 相机 IMU：RealSense 线加速度与角速度实时数据（10 Hz，只读，无姿态输出）"
 
 
-def _finite_float(value):
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return None
-    result = float(value)
-    return result if math.isfinite(result) else None
+def _empty_stream(default_topic: str) -> dict:
+    return {
+        "available": False,
+        "fresh": False,
+        "stale": False,
+        "age_ms": None,
+        "received_at_ms": None,
+        "message_timestamp_ms": None,
+        "frame_id": None,
+        "source_topic": default_topic,
+    }
 
 
-def _vec3(raw):
-    if isinstance(raw, dict):
-        axes = (_finite_float(raw.get("x")), _finite_float(raw.get("y")), _finite_float(raw.get("z")))
-    elif isinstance(raw, (list, tuple)) and len(raw) == 3:
-        axes = tuple(_finite_float(item) for item in raw)
-    else:
-        return None
-    return list(axes) if all(item is not None for item in axes) else None
-
-
-def _clean_frame_id(raw):
-    return raw if isinstance(raw, str) and raw else None
-
-
-def _normalize_stream(stream: dict | None, default_topic: str) -> tuple[dict, list[float] | None]:
-    stream = stream if isinstance(stream, dict) else {}
-    raw_vec = _vec3(stream.get("value"))
-    available = bool(stream.get("available", False))
-    fresh = bool(stream.get("fresh", False)) and available and raw_vec is not None
-    stale = bool(stream.get("stale", False)) if available else False
-    if available and not fresh and not stale and raw_vec is None:
-        available = False
+def _split_stream(stream: dict | None, default_topic: str) -> tuple[dict, list[float] | None]:
+    if not isinstance(stream, dict):
+        return _empty_stream(default_topic), None
+    raw_val = stream.get("value")
+    vec = (
+        [raw_val["x"], raw_val["y"], raw_val["z"]]
+        if isinstance(raw_val, dict) else None
+    )
     meta = {
-        "available": available,
-        "fresh": fresh,
-        "stale": stale,
-        "age_ms": stream.get("age_ms") if available else None,
-        "received_at_ms": stream.get("received_at_ms") if available else None,
-        "message_timestamp_ms": stream.get("message_timestamp_ms") if available else None,
-        "frame_id": _clean_frame_id(stream.get("frame_id")) if available else None,
+        "available": bool(stream.get("available", False)),
+        "fresh": bool(stream.get("fresh", False)),
+        "stale": bool(stream.get("stale", False)),
+        "age_ms": stream.get("age_ms"),
+        "received_at_ms": stream.get("received_at_ms"),
+        "message_timestamp_ms": stream.get("message_timestamp_ms"),
+        "frame_id": stream.get("frame_id"),
         "source_topic": stream.get("source_topic") or default_topic,
     }
-    return meta, (raw_vec if fresh else None)
+    return meta, vec
 
 
 def build(snap: dict | None) -> dict:
-    raw_streams = snap.get("streams") if isinstance(snap, dict) and isinstance(snap.get("streams"), dict) else {}
-    accel_meta, accel_vec = _normalize_stream(
+    snap = snap if isinstance(snap, dict) else {}
+    raw_streams = snap.get("streams") if isinstance(snap.get("streams"), dict) else {}
+    accel_meta, accel_vec = _split_stream(
         raw_streams.get("linear_acceleration"), SOURCE_TOPICS["linear_acceleration"])
-    gyro_meta, gyro_vec = _normalize_stream(
+    gyro_meta, gyro_vec = _split_stream(
         raw_streams.get("angular_velocity"), SOURCE_TOPICS["angular_velocity"])
 
     streams = {
         "linear_acceleration": accel_meta,
         "angular_velocity": gyro_meta,
     }
-    present = [meta for meta in streams.values() if meta["available"]]
-    live = [meta for meta in streams.values() if meta["fresh"]]
-    available = bool(present)
-    stale = any(meta["stale"] for meta in present)
-    # Require both accel and gyro streams to be live before marking the combined IMU payload fresh.
-    fresh = accel_meta["fresh"] and gyro_meta["fresh"]
-
-    ages = [meta["age_ms"] for meta in present if meta["age_ms"] is not None]
-    received_times = [meta["received_at_ms"] for meta in present if meta["received_at_ms"] is not None]
+    available = bool(snap.get("available", False))
+    fresh = bool(snap.get("fresh", False))
+    stale = bool(snap.get("stale", False))
 
     # Only report a top-level frame_id when both live vectors share the exact same frame.
     common_frame = (
@@ -109,13 +95,12 @@ def build(snap: dict | None) -> dict:
         else None
     )
 
-    source_topics = [accel_meta["source_topic"], gyro_meta["source_topic"]]
     data = {
         "timestamp_ms": int(time.time() * 1000),
-        "received_at_ms": max(received_times) if received_times else None,
+        "received_at_ms": snap.get("received_at_ms"),
         "fresh": fresh,
         "available": available,
-        "age_ms": max(ages) if ages else None,
+        "age_ms": snap.get("age_ms"),
         "stale": stale,
         "frame_id": common_frame,
         "accel_frame_id": accel_meta["frame_id"],
@@ -126,13 +111,12 @@ def build(snap: dict | None) -> dict:
         "linear_acceleration_m_s2": accel_vec,
         "angular_velocity_rad_s": gyro_vec,
         "streams": streams,
-        "source_topic": ", ".join(source_topics),
-        "source_topics": source_topics,
+        "source_topics": [accel_meta["source_topic"], gyro_meta["source_topic"]],
     }
 
     if not available:
         data["message"] = "未收到相机 IMU 消息（/camera/camera/accel/sample、/camera/camera/gyro/sample）"
-    elif stale and live:
+    elif stale and (accel_meta["fresh"] or gyro_meta["fresh"]):
         expired = [name for name, meta in streams.items() if meta["stale"]]
         data["message"] = f"相机 IMU 部分数据已过期: {', '.join(expired)}"
     elif stale:

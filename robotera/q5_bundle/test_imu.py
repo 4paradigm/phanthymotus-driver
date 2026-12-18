@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import unittest
+from unittest import mock
 
 import imu
 import q5_bus_bridge
@@ -35,7 +36,10 @@ class Q5CameraImuTests(unittest.TestCase):
             gyro=(0.01, -0.02, 0.03),
         ))
 
-        data = imu.build(client.sensor_snapshot("imu"))
+        snap = client.sensor_snapshot("imu")
+        self.assertNotIn("linear_acceleration", snap)
+        self.assertNotIn("angular_velocity", snap)
+        data = imu.build(snap)
 
         self.assertTrue(data["available"])
         self.assertTrue(data["fresh"])
@@ -49,6 +53,11 @@ class Q5CameraImuTests(unittest.TestCase):
         self.assertEqual(data["streams"]["angular_velocity"]["message_timestamp_ms"], 100250)
         self.assertEqual(data["linear_acceleration_m_s2"], [0.12, -9.78, 0.34])
         self.assertEqual(data["angular_velocity_rad_s"], [0.01, -0.02, 0.03])
+        self.assertEqual(data["source_topics"], [
+            "/camera/camera/accel/sample",
+            "/camera/camera/gyro/sample",
+        ])
+        self.assertNotIn("source_topic", data)
         self.assertIsNone(data["orientation_xyzw"])
         self.assertIsNone(data["euler_rpy_rad"])
         self.assertNotIn("message", data)
@@ -89,22 +98,40 @@ class Q5CameraImuTests(unittest.TestCase):
         self.assertIn("等待加速度计", data["message"])
         json.dumps(data, allow_nan=False)
 
-    def test_expired_accel_is_not_masked_by_fresh_gyro_updates(self):
+    def test_independent_stream_ages_and_expiry_via_monotonic_clock(self):
+        now = [100.0]
         client = q5_sdk_client.Q5SdkClient()
-        client._on_imu_accel(_make_imu_msg(
-            frame_id="camera_accel_optical_frame",
-            accel=(0.1, -9.8, 0.2),
-        ))
-        client._on_imu_gyro(_make_imu_msg(
-            frame_id="camera_gyro_optical_frame",
-            gyro=(0.01, 0.02, 0.03),
-        ))
-        stale_seconds = (q5_sdk_client.STALE_THRESHOLD_MS / 1000.0) + 1.5
-        client._imu_streams["linear_acceleration"]["received_monotonic"] -= stale_seconds
+        with mock.patch("q5_sdk_client.time.monotonic", side_effect=lambda: now[0]):
+            client._on_imu_accel(_make_imu_msg(
+                frame_id="camera_accel_optical_frame",
+                accel=(0.1, -9.8, 0.2),
+            ))
+            now[0] = 100.5
+            client._on_imu_gyro(_make_imu_msg(
+                frame_id="camera_gyro_optical_frame",
+                gyro=(0.01, 0.02, 0.03),
+            ))
+            now[0] = 100.75
 
-        snap = client.sensor_snapshot("imu")
-        data = imu.build(snap)
+            live_snap = client.sensor_snapshot("imu")
+            self.assertTrue(live_snap["fresh"])
+            self.assertEqual(live_snap["streams"]["linear_acceleration"]["age_ms"], 750)
+            self.assertEqual(live_snap["streams"]["angular_velocity"]["age_ms"], 250)
+            self.assertEqual(live_snap["age_ms"], 750)
 
+            # Advance past IMU_STALE_THRESHOLD_MS for accel while gyro keeps updating.
+            now[0] = 100.0 + (q5_sdk_client.IMU_STALE_THRESHOLD_MS / 1000.0) + 0.5
+            client._on_imu_gyro(_make_imu_msg(
+                frame_id="camera_gyro_optical_frame",
+                gyro=(0.04, 0.05, 0.06),
+            ))
+
+            snap = client.sensor_snapshot("imu")
+            data = imu.build(snap)
+
+        self.assertTrue(snap["available"])
+        self.assertFalse(snap["fresh"])
+        self.assertTrue(snap["stale"])
         self.assertTrue(data["available"])
         self.assertFalse(data["fresh"])
         self.assertTrue(data["stale"])
@@ -114,14 +141,16 @@ class Q5CameraImuTests(unittest.TestCase):
         self.assertIsNone(data["linear_acceleration_m_s2"])
         self.assertTrue(data["streams"]["angular_velocity"]["fresh"])
         self.assertFalse(data["streams"]["angular_velocity"]["stale"])
-        self.assertEqual(data["angular_velocity_rad_s"], [0.01, 0.02, 0.03])
+        self.assertEqual(data["streams"]["angular_velocity"]["age_ms"], 0)
+        self.assertEqual(data["angular_velocity_rad_s"], [0.04, 0.05, 0.06])
         self.assertIsNone(data["orientation_xyzw"])
         self.assertIsNone(data["euler_rpy_rad"])
         self.assertIn("linear_acceleration", data["message"])
         json.dumps(data, allow_nan=False)
 
-    def test_empty_and_non_finite_readings_are_handled_safely(self):
-        empty = imu.build({"available": False, "fresh": False, "age_ms": None})
+    def test_empty_and_non_finite_vectors_are_rejected_at_client_source(self):
+        client = q5_sdk_client.Q5SdkClient()
+        empty = imu.build(client.sensor_snapshot("imu"))
         self.assertFalse(empty["available"])
         self.assertFalse(empty["fresh"])
         self.assertIsNone(empty["linear_acceleration_m_s2"])
@@ -130,11 +159,21 @@ class Q5CameraImuTests(unittest.TestCase):
         self.assertIsNone(empty["euler_rpy_rad"])
         self.assertIn("未收到相机 IMU 消息", empty["message"])
 
-        client = q5_sdk_client.Q5SdkClient()
         client._on_imu_accel(_make_imu_msg(frame_id="camera_accel_optical_frame", accel=(0.0, -9.8, 0.0)))
         client._on_imu_gyro(_make_imu_msg(frame_id="camera_gyro_optical_frame", gyro=(float("nan"), 0.0, 0.0)))
-        data = imu.build(client.sensor_snapshot("imu"))
-        self.assertFalse(data["fresh"])
+        client._on_imu_gyro(_make_imu_msg(frame_id="camera_gyro_optical_frame", gyro=(0.0, float("inf"), 0.0)))
+
+        snap = client.sensor_snapshot("imu")
+        # Client verdict itself must reject non-finite vectors and match imu.build().
+        self.assertTrue(snap["available"])
+        self.assertFalse(snap["fresh"])
+        self.assertFalse(snap["streams"]["angular_velocity"]["available"])
+        self.assertFalse(snap["streams"]["angular_velocity"]["fresh"])
+        self.assertIsNone(snap["streams"]["angular_velocity"]["value"])
+
+        data = imu.build(snap)
+        self.assertEqual(data["available"], snap["available"])
+        self.assertEqual(data["fresh"], snap["fresh"])
         self.assertEqual(data["linear_acceleration_m_s2"], [0.0, -9.8, 0.0])
         self.assertIsNone(data["angular_velocity_rad_s"])
         json.dumps(data, allow_nan=False)
