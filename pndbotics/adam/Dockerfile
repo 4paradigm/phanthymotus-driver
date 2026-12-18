@@ -44,6 +44,8 @@ COPY resource/      /work/resource/
 COPY common/ /work/common/
 COPY main.py        /work/main.py
 COPY device.py      /work/device.py
+COPY arm_terminal.py /work/arm_terminal.py
+COPY arm_path.py    /work/arm_path.py
 COPY adam_mic.py    /work/adam_mic.py
 COPY adam_mic_alsa.py /work/adam_mic_alsa.py
 COPY estop.py       /work/estop.py

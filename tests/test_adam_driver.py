@@ -63,6 +63,8 @@ class AdamStatePluginTests(unittest.TestCase):
         node = types.SimpleNamespace(
             _topic_skeleton="/adam/state/joints",
             _topic_motor_state="/adam/state/motors",
+            _topic_leg_odom_json="/adam/state/leg_odometry",
+            _topic_leg_odom="/adam/state/odom",
             _topic_robot_state="/adam/state/robot",
             _topic_imu="/adam/state/imu",
             _topic_battery="/adam/state/battery",
