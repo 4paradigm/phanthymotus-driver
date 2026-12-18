@@ -1,6 +1,7 @@
 """Recording admission, ACP delivery and real ffmpeg checks without ROS hardware."""
 import os
 import shutil
+import struct
 import subprocess
 import tempfile
 import threading
@@ -56,6 +57,20 @@ class RecordingTests(unittest.TestCase):
             self.assertEqual(self.call('record_video')['code'], 'ENCODER_UNAVAILABLE')
         self.assertFalse(self.events)
         self.assertFalse(self.videos.exists())
+
+    @patch('shutil.which', return_value='/fake/ffmpeg')
+    def test_odd_resolution_is_reported_without_starting_encoder(self, _):
+        image = b'\xff\xd8\xff\xc0' + struct.pack('>HBHHB', 8, 8, 480, 641, 0) + b'\xff\xd9'
+        with patch.object(self.bundle.peripherals, 'rgb_frame',
+                          side_effect=lambda card: (True, (time.monotonic(), image))), \
+                patch.object(vision.subprocess, 'Popen') as spawn:
+            aid = self.admit()
+            self.bundle.action_response_sent(aid)
+            result = self.event(aid, 'error')
+            self.assertEqual(result['code'], 'UNSUPPORTED_RESOLUTION')
+            self.assertIn('641x480', result['message'])
+            spawn.assert_not_called()
+        self.assertFalse(list(self.videos.iterdir()))
 
     @patch('shutil.which', return_value='/fake/ffmpeg')
     def test_fast_failure_waits_for_admission_and_busy_reply_cannot_release_it(self, _):

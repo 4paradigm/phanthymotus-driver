@@ -23,6 +23,11 @@ DEFAULT_DURATION_S = 5
 MAX_DURATION_S = 300
 MAX_VIDEO_BYTES = 128 * 1024**2
 MIN_FREE_BYTES = 64 * 1024**2
+ARCHIVE_SUBDIR = 'kuavo5w'
+
+
+class UnsupportedResolution(archive.FrameUnavailable):
+    """The RGB stream dimensions cannot be encoded with this video format."""
 
 
 def _video_limit(duration_s):
@@ -85,7 +90,7 @@ class VisionCapturePlugin:
         self._peripherals = peripherals
         self._cameras = tuple(cameras)
         self._root = Path(os.environ.get('KUAVO_DATA_DIR', '/opt/phanthy-motus/data')) / self.PREFIX
-        self._output = self._root / 'kuavo5w'
+        self._output = self._root / ARCHIVE_SUBDIR
         self._recorder = archive.RecordingSlot(self.PREFIX)
         self._lifecycle = threading.Lock()
         self._stopped = threading.Event()
@@ -177,7 +182,7 @@ class VisionCapturePlugin:
             raise OSError('Media directories must not be symbolic links')
 
     def _channel_root(self):
-        return Path(os.environ.get('PHANTHY_CHANNEL_OUTPUT_DIR', archive.DEFAULT_CHANNEL_ROOT)) / 'kuavo5w'
+        return Path(os.environ.get('PHANTHY_CHANNEL_OUTPUT_DIR', archive.DEFAULT_CHANNEL_ROOT)) / ARCHIVE_SUBDIR
 
     def _archive(self, action, name):
         self._check_dirs()
@@ -244,6 +249,8 @@ class VisionCapturePlugin:
             session.set_temp_output(tmp.name)
             try:
                 _encode(session, source, tmp.name)
+            except UnsupportedResolution as exc:
+                return archive.error('UNSUPPORTED_RESOLUTION', str(exc))
             except archive.FrameUnavailable as exc:
                 return archive.error('CAMERA_UNAVAILABLE', str(exc))
             if session.cancelled:
@@ -266,7 +273,7 @@ def _encode(session, source, output):
     first = source.take_frame()
     width, height = source.dimensions
     if width * height > 4096 * 2160 or width % 2 or height % 2:
-        raise archive.FrameUnavailable('Unsupported RGB resolution')
+        raise UnsupportedResolution(f'RGB resolution {width}x{height} requires even dimensions and at most 8847360 pixels')
     count = session.duration_s * FPS
     command = [
         'ffmpeg', '-nostdin', '-loglevel', 'error', '-xerror', '-y',

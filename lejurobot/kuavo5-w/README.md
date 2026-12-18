@@ -273,6 +273,13 @@ WebSocket 使用 CPython 严格 UTF-8 解码和 JSON 校验，避免纯 Python �
 共用存档新增可选的 `channel_root` 参数，把此机型子目录映射到渠道挂载点；拍照和列表在生成结果时直接使用该映射。
 现有调用未传参数时，仍按 `PHANTHY_CHANNEL_OUTPUT_DIR` 或原有默认路径生成结果。
 这是对 `common/snapshot_archive.py` 的共用接口扩展，用于避免驱动覆盖共用模块生成的路径。
+存档子目录由 `ARCHIVE_SUBDIR` 统一定义，磁盘路径和渠道路径使用同一名称。
+
+本 PR 的验证记录按版本区分。`dc6d178` 和 `c0ea613` 的真机记录涵盖三路拍照、20–30 秒录像及文件列表。
+其中 `list_cameras` 仅是 `dc6d178` 的历史接口，当前卡片通过 `info.cameras` 返回机位。
+`197c701` 才新增 300 秒上限与动态空间预算，`07ada06` 修复麦克风测试的 PID 发布及启动心跳竞争，
+`0566a22` 引入录制中断钩子和显式渠道挂载映射。这些后续改动的验证依据是离线测试，
+不能用先前真机日志代替新版或 5 分钟真机验收。
 
 录像使用 FFmpeg 编码无声 H.264 MP4，按 10 帧/秒采样。单次只允许一路录像，开录前需至少
 64 MiB 的保留空间加本次视频预算。短视频预算至少 24 MiB，随时长增加，5 分钟预算最高 128 MiB，开录最多需要 192 MiB 可用空间。拍照前需至少 66 MiB。存档不会自动轮换，请定期用 `list` 和 `delete` 管理。断流超过 0.5 秒、分辨率变化或编码跟不上时，录像失败并清理临时文件。0.5 秒按 10 帧/秒下五个采样周期选取，用于容忍短时抖动并拒绝冻结画面，属于工程阈值，尚未测量相机延迟分布。
@@ -804,15 +811,20 @@ Dockerfile 已按此布局配置，并将部署片段放入镜像 `/deploy/servi
 基础镜像已提供 `python3-pip`；Dockerfile 仅在缺失时安装 ROS2 FastDDS RMW、`std_msgs` 和 `sensor_msgs`，
 并条件补充openssh-client/sshpass，分别用于DDS participant、遥测/图像及跨机自动部署。
 `vision_capture` 在容器内用 FFmpeg 编码 H.264。
-如果基础镜像缺少 FFmpeg，构建时从 `PYPI_MIRROR` 安装 `requirements.media.lock` 锁定版本和 SHA-256 的
+如果基础镜像缺少 FFmpeg，构建时从 `PYPI_MIRROR` 安装 `common/requirements.media.lock` 锁定版本和 SHA-256 的
 Linux ARM64 独立编码器包，构建时用一帧测试图检查 libx264。
 容器内 `du -sk /usr/local/lib/python3.10/dist-packages/imageio_ffmpeg*` 测得包目录为
 127,944 KiB（约 124.95 MiB），其中编码器可执行文件为 130,865,896 字节。
 该值表示解包后的编码器目录占用，完整镜像的压缩层增量另行测量。
 以 `e3440851` 为对照，用相同 ARM64 基础镜像和构建参数构建原版及本卡版本，
 通过 `docker image save` 导出并逐一累加 `manifest.json` 所引用的 gzip 层大小，
-测得原版为 263,797,334 字节，本卡版本为 328,097,402 字节，增加 64,300,068 字节（约 61.32 MiB）。
+测得原版为 263,797,334 字节，本卡版本为 328,098,060 字节，增加 64,300,726 字节（约 61.32 MiB）。
 统计不包含镜像配置与签名，也不代表注册表请求的协议开销。
+FFmpeg 的版本和 ARM64 wheel 哈希统一保存在 `common/requirements.media.lock`。
+Kuavo 与 A3 从各自已有的 `common/` 构建上下文读取同一文件，原来两个驱动内的重复锁文件已删除。
+A3 只调整锁文件来源，保留安装参数和编码器检查，编码器版本与哈希均不变。
+这是本次涉及 A3 Dockerfile 的原因，不增加它原有的编码器依赖。
+
 编码器是 MP4 输出所需依赖。当前基础镜像缺少它，因此此版本会增加镜像体积；
 选择仓库已采用的独立 wheel，保留哈希校验并避免安装 Ubuntu 图形依赖。
 不安装本地 ROS2 `geometry_msgs`：

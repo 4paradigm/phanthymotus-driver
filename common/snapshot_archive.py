@@ -12,7 +12,8 @@ Contract for every card built on this module:
 * Writes are atomic (hidden temp file, fsync, rename); a failed write leaves no file.
 * Every synchronous result is ``{"ok": True, "state": ...}`` or
   ``{"ok": False, "state": "error", "code": ..., "message": ...}``.
-* ``channel_reply_path`` re-reads ``PHANTHY_CHANNEL_OUTPUT_DIR`` on every call.
+* ``channel_reply_path`` uses an explicit ``channel_root`` when supplied.
+  Otherwise it re-reads ``PHANTHY_CHANNEL_OUTPUT_DIR`` on every call.
 * The photo name parameter is ``image_name``; ``photo_name`` is accepted as a
   transition alias for cards that used that name.
 

@@ -33,7 +33,7 @@ RUN set -eu; \
     python3 -c 'import yaml, websocket'
 # vision_capture only needs the executable. The self-contained ARM64 wheel
 # avoids installing Ubuntu's graphics stack on a headless robot.
-COPY requirements.media.lock /tmp/kuavo-requirements.media.lock
+COPY common/requirements.media.lock /tmp/kuavo-requirements.media.lock
 RUN set -eu; \
     if ! command -v ffmpeg >/dev/null; then \
         pip3 install --no-cache-dir --no-deps --only-binary=:all: --require-hashes \
