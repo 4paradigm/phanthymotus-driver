@@ -429,16 +429,31 @@ class CameraStabilizer:
                 reduced, translation = cv2.Rodrigues(angles*scale)[0], shift*scale
             inverse = self._k @ reduced.T @ self._ki
             target = requested_center-self._project(self._k @ reduced @ self._ki, self._center[None])[0]
-            # Recover each axis independently within the remaining border margin.
-            for axis in range(2):
-                candidate = translation.copy()
-                candidate[axis] = target[axis]
-                if fits(inverse, candidate, zoom):
-                    translation = candidate
-                else:
-                    delta = candidate-translation
-                    translation += delta*fraction(lambda t: fits(inverse, translation+delta*t, zoom))
-            return self._matrix(reduced, translation), reduced
+            # Roll couples both axes. Pinning X first can cancel Y entirely at
+            # a side edge. Project onto the violated source edge instead.
+            if self._distortion is None:
+                planes = self._planes @ inverse
+                normals = planes[:, :2]
+                # For every cropped corner p, normal @ (p - shift) + c >= 0.
+                limits = (self._edges[zoom] @ normals.T).min(0) + planes[:, 2] - 1e-6
+                for _ in range(4):
+                    excess = normals @ target-limits
+                    i = excess.argmax()
+                    if excess[i] <= 0:
+                        return self._matrix(reduced, target), reduced
+                    n = normals[i]
+                    target -= n*(excess[i]/max(n @ n, 1e-15))
+
+            # For curved edges or a tight corner, grow both axes together
+            # from the safe position, stopping each at its requested offset.
+            delta = target-translation
+            span = self._center*np.max(np.abs(delta)/self._center)
+
+            def candidate(t):
+                return translation+np.clip(delta, -span*t, span*t)
+
+            scale = fraction(lambda t: fits(inverse, candidate(t), zoom))
+            return self._matrix(reduced, candidate(scale)), reduced
 
         self._crop_limited = not fits(full_inverse, shift, self._zoom)
         display = requested
@@ -473,13 +488,16 @@ class CameraStabilizer:
         if (duration < .125 or abs(net) < .55*travel or abs(dx) < .15
                 or net*correction >= 0 or net*dx <= 0):
             return 0.
-        # Keep half the horizontal margin for gait oscillations.
         margin = self._center[0]*(1-1/self._ZOOM)-2
         if margin <= 0 or abs(net) <= 1.1*margin:
             return 0.
         gain = min(1., (abs(net)-1.1*margin)/(.3*margin))
         speed = abs(net)/max(.25, min(duration, window))
+        # Reserve more crop for footfalls when the turn would traverse the
+        # margin twice in one smoothing interval.
         deadband = margin/(2*self._SMOOTHING_S)
+        if speed > 4*deadband:
+            deadband *= max(.5, 4*deadband/speed)
         release = min(2*abs(dx), gain*max(0., speed-deadband)*dt)
         return min(1., release/abs(correction))
 

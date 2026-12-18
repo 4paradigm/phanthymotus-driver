@@ -109,6 +109,22 @@ def test_single_pass_distorted_crop_and_bounds(model, size, monkeypatch):
     assert len(maps) == 4
 
 
+@pytest.mark.parametrize('model', [INTR, BROWN])
+@pytest.mark.parametrize('direction', [-1, 1])
+def test_rolled_turn_keeps_vertical_compensation_at_side_limit(model, direction):
+    st, frame = CameraStabilizer(model), texture()
+    st.process(frame, None, 0)
+    roll = cv2.Rodrigues(np.array([0., 0., direction*math.radians(2)]))[0]
+    offsets = []
+    for x in (12., 14., 15., 16., 18., 22.):
+        matrix, _, _ = st._bounded_transform(roll, np.array([direction*x, 6.]))
+        offsets.append((st._project(matrix, st._center[None])[0]-st._center)*.88)
+        assert st._render(frame, matrix).min() > 0
+    assert st._crop_limited
+    assert min(y for x, y in offsets) > 5.5
+    assert abs(offsets[-1][0]) > 12.
+
+
 @pytest.mark.parametrize('direction', [-1, 0, 1])
 def test_only_visually_verified_gyro_bridges_short_dropouts(direction, monkeypatch):
     st, base = CameraStabilizer(INTR), texture()
