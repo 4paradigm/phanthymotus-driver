@@ -14,6 +14,8 @@ def _ffmpeg_command(url: str) -> list[str]:
     # Wait for a keyframe on every connection before emitting JPEGs.
     video_filter = (
         r"select=if(key\,st(0\,1)\,ld(0)),"
+        # One frame per 30 Hz tick. Allow for rounding at exact frame boundaries.
+        r"select=isnan(prev_selected_t)+gt(floor(t*30+1e-6)\,floor(prev_selected_t*30+1e-6)),"
         f"scale='min({WIDTH},iw)':'min({HEIGHT},ih)':force_original_aspect_ratio=decrease:"
         f"force_divisible_by=2:flags=fast_bilinear,pad={WIDTH}:{HEIGHT}:(ow-iw)/2:(oh-ih)/2"
     )
@@ -22,8 +24,7 @@ def _ffmpeg_command(url: str) -> list[str]:
         "-rtsp_transport", "tcp", "-stimeout", "5000000", "-threads", "2",
         "-fflags", "+discardcorrupt", "-flags", "low_delay", "-err_detect", "explode",
         "-filter_threads", "1", "-i", url,
-        # VFR emits at most one frame per 1/30 s tick without filling gaps.
-        "-map", "0:v:0", "-an", "-vf", video_filter, "-vsync", "vfr", "-enc_time_base", "1:30",
+        "-map", "0:v:0", "-an", "-vf", video_filter, "-vsync", "vfr",
         "-threads", "1", "-q:v", "5", "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1",
     ]
 
@@ -203,7 +204,9 @@ class M20CameraPlugin:
     def _status(self, action):
         if self._stop.is_set():
             if self._thread and self._thread.is_alive():
-                return dict(state="error", stream_state="stopping", error="相机仍在停止")
+                if action == "start":
+                    return dict(state="error", stream_state="stopping", error="相机仍在停止")
+                return dict(state="idle", stream_state="stopping")
             return dict(state="ready", stream_state="idle") if action == "info" else dict(state="idle")
         failure = self.core.errors().get(self.topic) or self._publish_failure
         if failure:

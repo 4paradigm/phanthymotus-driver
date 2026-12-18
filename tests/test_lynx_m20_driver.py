@@ -243,9 +243,10 @@ class LynxM20ContractTests(unittest.TestCase):
                                  dispatch("info"))
                 nodes.core.errors.return_value = {}
                 self.assertEqual("running", dispatch("info")["state"])
-                for action in ("stop", "info", "start"):
-                    reply = dispatch(action)
-                    self.assertEqual(("error", "stopping"), (reply["state"], reply["stream_state"]))
+                for action in ("stop", "info"):
+                    self.assertEqual({"state": "idle", "stream_state": "stopping"}, dispatch(action))
+                self.assertEqual("error", dispatch("start")["state"])
+                worker.assert_called_once()
                 worker.return_value.is_alive.return_value = False
                 self.assertEqual({"state": "idle"}, dispatch("stop"))
                 self.assertEqual(loading, dispatch("start"))
@@ -612,7 +613,9 @@ class LynxM20LidarDeploymentTests(unittest.TestCase):
         plugin = m20.M20StatePlugin(nodes)
         args = {"_tool_name": "odometry"}
         nodes.core.errors = Mock(return_value={"/core/odometry": "publish_failed"})
-        self.assertEqual("publish_error", nodes.snapshot()["stream_status"]["odometry"]["state"])
+        raw = plugin.dispatch("info", {"_tool_name": "odometry_raw"})
+        self.assertEqual("publish_error", raw["stream_state"])
+        self.assertNotIn("odom_interface", raw)
         self.assertEqual("running", plugin.dispatch("odometry", args)["state"])
         nodes.core.errors = Mock(return_value={"/core/state/odom": "worker_exited"})
         for action in ("info", "start", "odometry"):
@@ -661,6 +664,21 @@ class LynxM20LidarDeploymentTests(unittest.TestCase):
             receive(good)
             self.assertEqual(2, publisher.publish.call_count)
             self.assertEqual({}, nodes.native.snapshot()["report_errors"])
+
+    def test_tcp_timeout_preserves_reports_until_expiry(self):
+        client = self.nodes.native
+        client._tcp = Mock()
+        client._tcp.recv.side_effect = TimeoutError()
+        with patch.object(time, "monotonic", return_value=1) as clock:
+            for command, items in ((6, {"BasicStatus": {"Gait": 0}}), (7, {"LocationStatus": {"Location": 1}})):
+                client._remember({"PatrolDevice": {"Type": 1002, "Command": command, "Items": items}})
+            with self.assertRaises(TimeoutError):
+                client.request(1101, 2)
+            self.assertIn("PatrolDevice", client.report(6))
+            self.assertEqual(1, client.localization()["code"])
+            clock.return_value += protocol.REPORT_STALE_AFTER_S
+            self.assertEqual("stale", client.report(6)["state"])
+            self.assertEqual("stale", client.localization()["report_state"])
 
     def test_tcp_disconnect_invalidates_pending_reports_until_reconnected(self):
         nodes, name, publisher = self.nodes, "native_basic_status", Mock()

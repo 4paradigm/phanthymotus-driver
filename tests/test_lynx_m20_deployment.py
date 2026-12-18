@@ -4,6 +4,8 @@ from __future__ import annotations
 import importlib.util
 import os
 import queue
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -32,6 +34,20 @@ with patch.dict(sys.modules, {"device": device}):
 bridge = load("lynx_m20_foundation_bridge", DRIVER / "domain_bridge.py")
 
 class DeploymentTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("ffmpeg"), "FFmpeg required for the JPEG rate check")
+    def test_camera_caps_fast_input_without_duplicating_slow_frames(self):
+        from deep_robotics.lynx_m20.camera import _ffmpeg_command
+
+        command = _ffmpeg_command("rtsp://camera")
+        output = command[command.index("-i") + 2:]
+        for rate in (15, 30, 60):
+            with self.subTest(fps=rate):
+                source = f"testsrc2=size=320x240:rate={rate}:duration=3"
+                data = subprocess.check_output([
+                    "ffmpeg", "-v", "error", "-filter_threads", "1", "-f", "lavfi", "-i", source, *output,
+                ], timeout=15)
+                self.assertEqual(3 * min(rate, 30), data.count(b"\xff\xd9"))
+
     def test_fragment_matches_company_runtime_and_image(self):
         svc, = yaml.safe_load((DRIVER / "deploy/service.yml").read_text()).values()
         env = dict(item.partition("=")[::2] for item in svc["environment"])
@@ -50,6 +66,7 @@ class DeploymentTests(unittest.TestCase):
         self.assertIn("fastdds-robot.xml.in", dockerfile)
         self.assertIn("battery_plugin.py", dockerfile)
         self.assertIn("camera.py", dockerfile)
+        self.assertIn("camera_specs.py", dockerfile)
         self.assertRegex(dockerfile, r"ffmpeg -hide_banner -decoders \| grep .*hevc")
         self.assertIn("COPY deploy/ /deploy/", dockerfile)
         # Logging must remain safe even when started outside Compose.
@@ -149,7 +166,7 @@ class RuntimeIntegrationTests(unittest.TestCase):
                     try:
                         bundle = DriverBundle(plugins)
                         cards = bundle.get_all_tools()
-                        extra = {"odometry", "navigation"} if variant == "pro" else set()
+                        extra = {"odometry", "odometry_raw", "navigation"} if variant == "pro" else set()
                         self.assertCountEqual(expected | extra, [card["name"] for card in cards])
                         core.start.assert_called_once()
                         self.assertEqual("start", core.method_calls[-1][0])
@@ -182,10 +199,13 @@ class RuntimeIntegrationTests(unittest.TestCase):
                                         start = "loading"  # No first frame from the mocked camera worker.
                                     if name == "odometry":
                                         self.assertEqual([port], card["topic_out"])
+                                    if name == "odometry_raw":
+                                        self.assertEqual([{"topic": f"{base}/odometry", "format": "data/odometry"}],
+                                                         card["topic_out"])
                                     for action, state in (("info", "ready"), ("start", start), ("stop", "idle")):
                                         reply = bundle.dispatch(name, {"action": action})
                                         self.assertEqual(state, reply["state"])
-                                        if name == "odometry" or name in sensors:
+                                        if name in ("odometry", "odometry_raw") or name in sensors:
                                             self.assertEqual(card["topic_out"], reply["topic_out"])
                             safe_stop.assert_called_once_with(reason="command")
                         native.request.assert_not_called()
@@ -199,7 +219,7 @@ class RuntimeIntegrationTests(unittest.TestCase):
                 core.destroy_node.assert_called_once()
 
     def test_startup_failure_cleans_up_without_sending_stop_command(self):
-        nodes = Mock(is_pro=True)
+        nodes = Mock(is_pro=True, streams={})
         nodes.core.start.side_effect = RuntimeError("worker unavailable")
         with patch.dict(os.environ, {"M20_MODEL_VARIANT": "pro"}, clear=True), patch.object(device, "M20Nodes", return_value=nodes), patch.dict(
                 sys.modules, {"std_msgs.msg": SimpleNamespace(String=type("String", (), {})),

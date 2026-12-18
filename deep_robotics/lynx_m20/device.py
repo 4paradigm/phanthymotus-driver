@@ -582,20 +582,30 @@ class M20Nodes:
 
 class M20StatePlugin:
     LIFECYCLE_STATES = {"info": "ready", "start": "running", "stop": "idle"}
+    ODOM_KEYS = {"odometry": "odom", "odometry_raw": "odometry"}
 
-    def __init__(self, nodes): self.nodes = nodes
+    def __init__(self, nodes):
+        self.nodes = nodes
+        self.streams = nodes.streams.copy()
+        if "odometry" in self.streams:
+            # Separate cards keep the raw ROS port bindable without adding a second monitor to odometry.
+            self.streams["odometry_raw"] = self.streams["odometry"]
+            self.streams["odometry"] = nodes.odom_stream
 
     def _topic_out(self, name):
         if name == "state":
             return self.nodes.state_output
-        stream = self.nodes.odom_stream if name == "odometry" else self.nodes.streams[name]
+        stream = self.streams[name]
         return [{"topic": stream["topic"], "format": stream["format"]}]
 
     def _stream_response(self, name, state=None):
         result = {"state": state, "topic_out": self._topic_out(name)}
-        if name == "odometry":
-            status = self.nodes.stream_status("odom")
-            result.update(self.nodes.odom_stream, stream_status={"odom": status}, odom_interface=self.nodes.odom_interface)
+        if name in self.ODOM_KEYS:
+            key = self.ODOM_KEYS[name]
+            status = self.nodes.stream_status(key)
+            result.update(self.streams[name], stream_status={key: status})
+            if name == "odometry":
+                result["odom_interface"] = self.nodes.odom_interface
         elif name in NATIVE_REPORTS:
             status = self.nodes.stream_status(name)
         else:
@@ -612,7 +622,7 @@ class M20StatePlugin:
         result.extend(
             tool(key, "sensor", item.get("description", f"山猫 M20 {key} 数据流"),
                  topic_out=self._topic_out(key))
-            for key, item in self.nodes.streams.items()
+            for key, item in self.streams.items()
         )
         result.extend([
             tool("errors", "sensor", "查询设备异常列表（Type=1002 Cmd=3）"),
@@ -625,23 +635,23 @@ class M20StatePlugin:
         name = args.get("_tool_name")
         state = self.LIFECYCLE_STATES.get(action)
         if state:
-            if name == "state" or name in self.nodes.streams:
+            if name == "state" or name in self.streams:
                 return self._stream_response(name, state)
             return {"state": "idle" if action == "stop" else "ready"}
         if name == "state": return self.nodes.snapshot()
         if name in NATIVE_REPORTS:
             return _state_json_value(self.nodes.native.report(NATIVE_REPORTS[name][0]))
-        if name == "odometry" and name in self.nodes.streams:
+        if name in self.ODOM_KEYS and name in self.streams:
             return self._stream_response(name)
-        if name in LIDAR_CARDS: return {**self.nodes.streams[name], **self.nodes.lidar_status(name)}
-        if name in self.nodes.streams: return {"state": "running", **self.nodes.streams[name]}
+        if name in LIDAR_CARDS: return {**self.streams[name], **self.nodes.lidar_status(name)}
+        if name in self.streams: return {"state": "running", **self.streams[name]}
         if name == "errors": return self.nodes.native.request(1002, 3)
         if name == "ros_graph": return {"topics": self.nodes.robot.get_topic_names_and_types(), "nodes": self.nodes.robot.get_node_names_and_namespaces()}
         if name == "capabilities": return {
             "model": "DEEPRobotics Lynx M20 Pro" if self.nodes.is_pro else "DEEPRobotics Lynx M20",
             "firmware_documented": "V1.1.8", "ros_middleware": "Fast DDS", "native_protocol": "basic_server TCP/UDP",
             "standard": ["stand", "lie", "soft_estop", "four_gaits", "normalized_axis", "navigation_velocity", "usage_mode", "sleep", "front_rear_lights", "motion_state", "sixteen_joint_state", "dual_battery_state", "temperature", "errors", "front_rear_rtsp", "lidar", "imu", "hard_estop", "optional_gps", "optional_autonomous_charging"],
-            "pro_only_enabled": ["odometry", "localization", "navigation"] if self.nodes.is_pro else [],
+            "pro_only_enabled": [*self.ODOM_KEYS, "localization", "navigation"] if self.nodes.is_pro else [],
             "unsupported_by_supplied_document": ["dance", "custom_stunt", "joint_position_control"],
             "hardware_validated": False,
         }

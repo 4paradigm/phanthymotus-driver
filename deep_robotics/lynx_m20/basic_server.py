@@ -209,7 +209,10 @@ class BasicServerClient:
             tcp.sendall(encode_frame(message_id, message_type, command, items))
             deadline = time.monotonic() + self.timeout
             while time.monotonic() < deadline:
-                data = tcp.recv(65536)
+                try:
+                    data = tcp.recv(65536)
+                except TimeoutError:
+                    break  # Keep the session and partial frame. Late replies have their own message ID.
                 if not data:
                     raise ConnectionError("basic_server TCP 连接已关闭")
                 response = None
@@ -219,7 +222,7 @@ class BasicServerClient:
                         response = payload
                 if response is not None:
                     return response
-            raise TimeoutError("basic_server TCP 响应超时")
+        raise TimeoutError("basic_server TCP 响应超时")
 
     def send_velocity(self, command: int, items: dict) -> dict:
         if not self.enabled:
