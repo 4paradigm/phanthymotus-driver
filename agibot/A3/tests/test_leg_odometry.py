@@ -165,6 +165,16 @@ class TestSample:
         assert stream.sample() is None
         assert stream.stats()["samples"] == 1
 
+    def test_sample_age_never_reads_negative_on_a_fast_robot_clock(self, stream, monkeypatch):
+        # Within 2 s of ours the sample quotes the robot's stamp, here 1.5 s
+        # ahead; ageing by that stamp would read a sample from the future.
+        host_ms = WALL_CLOCK_MS
+        monkeypatch.setattr(time, "time", lambda: host_ms / 1000)
+        stream.collect(make_msg(stamp_ms=host_ms + 1500))
+        assert stream.sample()["vendor"]["stamp_source"] == "robot"
+        monkeypatch.setattr(time, "time", lambda: (host_ms + 400) / 1000)
+        assert stream.stats()["last_sample_ago_ms"] == 400
+
     def test_vendor_names_the_robot_frames(self, stream):
         stream.collect(make_msg(frame_id="odom", child_frame_id="pelvis"))
         vendor = stream.sample()["vendor"]
@@ -264,10 +274,13 @@ class TestNaviContract:
             assert self.navi_axis(sample, axis) == pytest.approx(value)
         assert self.navi_axis(sample, "vz") is None
 
-    def test_navi_ages_samples_by_its_own_receipt_time(self, stream):
-        # With no timing declared, navi falls back to its own receipt time
-        # (plugin.py `_adopt_odom_interface`), so a fast robot clock cannot get
-        # a sample dropped as "from the future".
+    def test_interface_declares_no_timing_even_though_navi_rejects_it(self, stream):
+        # Which clock a sample quotes is decided per reading, so no stamp_source
+        # can be declared. navi does not treat `timing` as optional yet: its
+        # `_adopt_odom_interface` rejects a declaration without it and only then
+        # ages samples by its own receipt time, dropping the declaration and
+        # reporting a degradation (see the README). Declaring `robot` would be
+        # worse: a robot clock ahead of navi's gets its samples dropped.
         timing = stream.interface.get("timing") or {}
         assert timing.get("stamp_source") not in ("robot", "received")
 
@@ -321,6 +334,24 @@ class TestWiring:
         assert info["topic_out"][0]["format"] == "state/odom"
         assert info["samples"] == 0
         assert info["last_sample_ago_ms"] is None
+        assert "frame=body" in info["odom_measured"]
+
+    @pytest.mark.parametrize("scale, accepted",
+                             [(0.94, False), (0.95, True), (1.04, True), (1.06, False)])
+    def test_stream_and_loco_share_one_orientation_envelope(self, stream, harness, scale, accepted):
+        # The loco card's turn confirmation reads the same orientation through
+        # LocoOdometry.from_odometry; both take the envelope from one helper.
+        msg = make_msg(yaw_deg=30, stamp_ms=WALL_CLOCK_MS)
+        q = msg.pose.pose.orientation
+        q.w, q.x, q.y, q.z = q.w * scale, q.x * scale, q.y * scale, q.z * scale
+        assert stream.collect(msg) is accepted
+        sample = stream.sample()
+        loco = harness.device.LocoOdometry.from_odometry(msg, WALL_CLOCK_MS * 1_000_000)
+        if not accepted:
+            assert sample is None and loco is None
+            return
+        assert math.degrees(sample["pose"]["yaw"]) == pytest.approx(30)
+        assert loco.yaw_deg == pytest.approx(30)
 
     def test_readings_reach_the_topic_once_per_timer_tick(self, harness):
         card = self.build(harness)["odom"]

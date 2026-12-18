@@ -20,8 +20,10 @@ straight walk the integral of the twist equalled the change in pose to 5 mm,
 ``(-1.22, -2.47)`` m for both. Passed on unchanged, that split a forward walk
 into -1.22 m forward and -2.47 m left. So each reading's twist is rotated by
 that reading's own yaw into the body frame before the window is averaged. That
-this body frame has x forward and y left is still to be confirmed on the robot
-by a strafe and a turn in place (README_dev.md, "Verifying `frame`").
+this body frame has x forward and y left was confirmed on the robot the same
+day by a strafe and by a walk after a turn; the scale of the twist and of the
+pose against ground truth is not measured yet (README_dev.md, "Verifying
+`frame`").
 """
 
 from __future__ import annotations
@@ -37,7 +39,8 @@ AXES = ("vx", "vy", "wz")
 DEFAULT_RATE_HZ = 10.0
 # Above this the publish timer would only replay the vendor stream's own rate.
 MAX_RATE_HZ = 50.0
-# Same orientation envelope as LocoOdometry.from_odometry in device.py.
+# The orientation envelope of LocoOdometry.from_odometry in device.py, which
+# reads the same orientation through orientation_yaw.
 MIN_QUAT_NORM_SQ = 0.9
 MAX_QUAT_NORM_SQ = 1.1
 
@@ -47,12 +50,21 @@ def _finite(*values) -> bool:
                and math.isfinite(v) for v in values)
 
 
-def _yaw(w, qx, qy, qz, norm_sq) -> float:
-    return math.atan2(2 * (w * qz + qx * qy), norm_sq - 2 * (qy * qy + qz * qz))
+def orientation_yaw(w, x, y, z):
+    """Yaw in radians of a quaternion inside the orientation envelope, else None."""
+    norm_sq = w * w + x * x + y * y + z * z
+    if not MIN_QUAT_NORM_SQ <= norm_sq <= MAX_QUAT_NORM_SQ:
+        return None
+    return math.atan2(2 * (w * z + x * y), norm_sq - 2 * (y * y + z * z))
 
 
 class LegOdometryStream:
     """Buffers raw leg-odometry readings; `sample()` drains them into one sample."""
+
+    # What the robot test of 2026-12-18 settled, surfaced by the card's info().
+    MEASURED = ("frame=body 已于 2026-12-18 在 A3 真机确认（左横移 1.03 m 读作左移 1.01 m；"
+                "右转约 80° 后直行，读数始终为前进）。速度和位姿相对真实距离、wz 相对真实角度的"
+                "比例尚未用卷尺和原地整圈验证。")
 
     def __init__(self, config=None):
         config = config or {}
@@ -76,6 +88,7 @@ class LegOdometryStream:
         self._latest = None
         self._last_sample = None
         self._published = 0
+        self._published_ms = None
 
     def collect(self, msg) -> bool:
         """Record one nav_msgs/Odometry message; False when it cannot be trusted.
@@ -100,12 +113,11 @@ class LegOdometryStream:
         if not _finite(*values) or not math.isfinite(source_stamp_ms):
             return False
         vx, vy, vz, wx, wy, wz, x, y, z, w, qx, qy, qz = values
-        norm_sq = w * w + qx * qx + qy * qy + qz * qz
-        if not MIN_QUAT_NORM_SQ <= norm_sq <= MAX_QUAT_NORM_SQ:
+        yaw = orientation_yaw(w, qx, qy, qz)
+        if yaw is None:
             return False
         # The twist arrives in the odometry frame; rotate it by the reading's own
         # yaw so vx/vy describe motion relative to the robot, whichever way it faces.
-        yaw = _yaw(w, qx, qy, qz, norm_sq)
         cos_yaw, sin_yaw = math.cos(yaw), math.sin(yaw)
         body_vx = cos_yaw * vx + sin_yaw * vy
         body_vy = -sin_yaw * vx + cos_yaw * vy
@@ -153,6 +165,7 @@ class LegOdometryStream:
                     **latest["provenance"]})
         with self._lock:
             self._last_sample = sample
+            self._published_ms = int(time.time() * 1000)
             self._published += 1
         return sample
 
@@ -162,9 +175,13 @@ class LegOdometryStream:
             return self._last_sample
 
     def stats(self):
-        """How many samples were published and how old the newest one is."""
+        """How many samples were published and how old the newest one is.
+
+        The age counts from the moment the sample was published here: `stamp_ms`
+        may quote a robot clock running ahead of the host's and would read negative.
+        """
         with self._lock:
-            published, last = self._published, self._last_sample
+            published, published_ms = self._published, self._published_ms
         return {"samples": published,
-                "last_sample_ago_ms": None if last is None
-                else int(time.time() * 1000) - last["stamp_ms"]}
+                "last_sample_ago_ms": None if published_ms is None
+                else max(0, int(time.time() * 1000) - published_ms)}

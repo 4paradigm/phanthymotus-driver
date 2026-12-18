@@ -3453,6 +3453,8 @@ class OdomPlugin:
             # odom_interface tells a consumer which axes this card measures (motus.odom/1).
             return {"state": "running", "topic_out": self.stream,
                     "odom_interface": self.nodes.leg_odom.interface,
+                    # What the robot test settled, where the next person looks.
+                    "odom_measured": self.nodes.leg_odom.MEASURED,
                     **self.nodes.leg_odom.stats()}
         # A direct call answers with the latest sample, like the imu card does.
         return {"state": "running", "topic_out": self.stream,
@@ -3850,6 +3852,7 @@ class LocoOdometry:
 
     @classmethod
     def from_odometry(cls, msg, clock_ns):
+        from leg_odometry import orientation_yaw
         stamp = msg.header.stamp
         stamp_ns = stamp.sec * 1_000_000_000 + stamp.nanosec
         age = (clock_ns - stamp_ns) / 1e9
@@ -3857,11 +3860,10 @@ class LocoOdometry:
         if stamp_ns <= 0 or not -0.05 <= age <= cls.MAX_AGE_S or not all(frames):
             return None
         q = msg.pose.pose.orientation
-        norm_sq = q.w**2 + q.x**2 + q.y**2 + q.z**2
         rate = math.degrees(msg.twist.twist.angular.z)
-        if not 0.9 <= norm_sq <= 1.1 or not math.isfinite(rate):
+        yaw = orientation_yaw(q.w, q.x, q.y, q.z)
+        if yaw is None or not math.isfinite(rate):
             return None
-        yaw = math.atan2(2 * (q.w * q.z + q.x * q.y), norm_sq - 2 * (q.y**2 + q.z**2))
         return cls(stamp_ns, time.monotonic() - max(0.0, age), frames, math.degrees(yaw), rate)
 
 
@@ -7377,7 +7379,8 @@ def build_plugins(config, namespace, ros2):
     resource list; speaker handles PCM playback and volume/mute; motion_play and
     face_play expose their own resource-list queries; controlled_spatial merges
     mapping + navigation + relocalization + map_get (incl. the map resource
-    list); spatial_map is the sensor/mapping visualization card. wakeup dropped
+    list); spatial_map is the sensor/mapping visualization card; odom republishes
+    the leg odometry as motus.odom/1 for navi. wakeup dropped
     (AimDK v3.2 exposes no raw mic stream — only wake-word events, useless
     without audio access). loco/waist_control need ros2_plugin_proto
     (dev-kit prebuilt) to publish their RosMsgWrapper commands and are withheld

@@ -160,11 +160,16 @@ newest pose, so every reading is averaged rather than sampled.
   -2.47)` m for both. The card rotates each reading's twist by that reading's
   own yaw into the body frame, so `frame: body` describes what it publishes;
   the node's own values are in `vendor.twist_odom`, with the yaw used in
-  `vendor.yaw`. Confirmed on the robot the same day with the rotated output: x
-  is forward and y is left. A 2.98 m walk integrated to 2.93 m forward and
-  0.16 m left, a 1.03 m strafe left integrated to 1.01 m left, a left turn of
-  about 100° read +102° in both pose and integrated `wz`, and a right turn of
-  about 80° read -83° and -80°.
+  `vendor.yaw`. `frame: body` rests on a robot test the same day, which settles
+  the rotation but not the scale: every distance and angle in it is the node's
+  own reading. A 1.03 m strafe left integrated to 1.01 m left and -0.18 m
+  forward, and a walk after a right turn integrated to 1.61 m forward and
+  0.03 m right while the heading changed by -83°, so the twist follows the
+  robot and not a fixed axis. A 2.98 m walk integrated to 2.93 m forward and
+  0.16 m left. A left turn read +102° in pose and +102° integrated, a right
+  turn -83° and -80°. **Not yet measured**: the scale of the twist and of the
+  pose against ground truth, which takes a tape-measured walk and a full turn
+  in place (README_dev.md, "Verifying `frame`").
 - `pose` is dead reckoning from wherever the node started (`pose_drift`:
   `unbounded`), in the node's own frame (`vendor.frame_id`). It is not a map
   pose; `controlled_spatial` is the card for that.
@@ -173,15 +178,26 @@ newest pose, so every reading is averaged rather than sampled.
   reading delayed in transport keeps its true age; otherwise the host receive
   time is published. `vendor.stamp_source`, `vendor.stamp_reason` and
   `vendor.stamp_skew_ms` say which one arrived. Because the source is decided
-  per reading, the interface declares no `timing`; navi then ages samples by
-  its own receipt time and says so in `degraded`.
+  per reading, the interface declares no `timing`. **Known gap**: README_dev.md
+  makes `timing` optional, but navi's `_adopt_odom_interface` does not treat it
+  as optional. Given a declaration without `timing` it reports `odom_interface
+  的 schema/topic/timing 声明无效`, drops the declaration (with `provides` and
+  `rate_hz`) and ages samples by its own receipt time. Nothing sees this yet,
+  because agent-core does not forward `info()["odom_interface"]` to navi.
+  Declaring `stamp_source: robot` is not the fix: the robot's clock may run up
+  to 2 s ahead of the host, and navi drops a sample stamped after its own
+  clock. navi should accept a declaration without `timing` as receipt-time
+  semantics; that change belongs to phanthymotus.
 
 The subscription is shared with `loco`, which reads the same topic to confirm
 relative turns; it exists when either card is enabled.
 
-`info()` reports `samples` (published since the driver started) and
-`last_sample_ago_ms`. A robot standing still still publishes leg odometry, so
-`samples` staying at 0 means the topic is not arriving.
+`info()` reports `samples` (published since the driver started),
+`last_sample_ago_ms` and `odom_measured`, the outcome of the robot test. The age
+counts from the moment this driver published the sample, not from `stamp_ms`,
+which may quote a robot clock ahead of the host's. A robot standing still still
+publishes leg odometry, so `samples` staying at 0 means the topic is not
+arriving.
 
 ## Cameras: `ext_camera`
 
